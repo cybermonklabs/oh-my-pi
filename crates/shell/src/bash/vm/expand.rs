@@ -1125,8 +1125,10 @@ impl<'e, 'c> Expander<'e, 'c> {
 			Part::Quoted(b) => sink.lit(b, true),
 			Part::Param(p) => {
 				// bash's `extract_dollar_brace_string` re-parses what the
-				// `${ … }` holds even where it does not expand it.
-				if super::killed::reports_due(self.vp) && param_reparsed(unit, p) {
+				// `${ … }` holds even where it does not expand it. The
+				// `${ … }` test first: `reports_due` reads every job, which a
+				// plain `$name` beside thousands of kept jobs must not pay.
+				if param_reparsed(unit, p) && super::killed::reports_due(self.vp) {
 					super::killed::expanded(self.k, self.cx, self.vp, self.line);
 				}
 				self.param(unit, p, sink, inq || p.quoted, rhs)?;
@@ -3423,9 +3425,11 @@ fn dynamic_compute(
 		b"DIRSTACK" => DynVal::List(super::builtins::dirstack::dirstack_value(cx.store, vp)?),
 		// bash: the shell's own process outside a subshell, `$$`; a
 		// subshell's own (here its vpid). A nested in-engine shell's `$$` is
-		// its vpid already.
-		b"BASHPID" => DynVal::Str(match vp.parent {
-			None => match state::record(
+		// its vpid already. While a command's redirections are expanded in
+		// its child ([`Kernel::redirs_child_pid`]), the child's.
+		b"BASHPID" => DynVal::Str(match (k.redirs_child_pid, vp.parent) {
+			(Some(pid), _) => BString::from(pid.0.format_into(&mut NumBuffer::new())),
+			(None, None) => match state::record(
 				cx.store,
 				vp,
 				crate::bash::store::Key::Misc(crate::bash::store::MiscKey::ShellPid),
@@ -3433,7 +3437,7 @@ fn dynamic_compute(
 				Some(crate::bash::store::Record::Misc(v)) => v.clone(),
 				_ => BString::from(k.shell_pid.format_into(&mut NumBuffer::new())),
 			},
-			Some(_) => BString::from(vp.vpid.0.format_into(&mut NumBuffer::new())),
+			(None, Some(_)) => BString::from(vp.vpid.0.format_into(&mut NumBuffer::new())),
 		}),
 		b"BASH_SUBSHELL" => {
 			DynVal::Str(BString::from(super::subshell_depth(vp).format_into(&mut NumBuffer::new())))
@@ -4440,8 +4444,8 @@ fn subscript_error(e: Stop) -> Stop {
 
 /// Evaluate already-expanded arithmetic text (`let`, `declare -i`
 /// values, array subscripts set by builtins). Under
-/// [`Ctx::arith_once`](super::builtins::Ctx::arith_once) a run again takes
-/// the first run's result instead, so the text's own assignments
+/// [`Ctx::arith_argument`](super::builtins::Ctx::arith_argument) a run again
+/// takes the first run's result instead, so the text's own assignments
 /// (`w++`) and `RANDOM` draws happen once; a result the first run did
 /// not reach (an error) is evaluated.
 pub fn arith_value(

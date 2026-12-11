@@ -393,7 +393,7 @@ pub struct Fired {
 	pub swept:  Option<Result<Vec<ProcInfo>, String>>,
 }
 
-/// Where an abandon escalation records what it does ([`Escalation`]): in
+/// Where an abandon escalation records what it does (`Escalation`): in
 /// test builds only, a no-op otherwise.
 #[derive(Clone)]
 struct Journal(#[cfg(test)] Arc<Mutex<Escalation>>);
@@ -2346,7 +2346,7 @@ fn open_max() -> i32 {
 /// else each descriptor `/proc/self/fd` lists (a kernel without
 /// `close_range`, or a seccomp profile that refuses it); else every number
 /// below the descriptor limit (no `/proc`, and macOS). Tests force the
-/// slower ways ([`force_sweep`]).
+/// slower ways (`force_sweep`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sweep {
 	CloseRange,
@@ -2906,7 +2906,7 @@ fn reap(pid: i32) -> libc::rusage {
 
 /// The usage `wait4` reported for a reaped child. Instructions, cycles and the
 /// peak footprint stay 0: only macOS reports them, and
-/// [`ExtProc::usage`] fills them in from [`apple_usage`] there.
+/// [`ExtProc::usage`] fills them in from `apple_usage` there.
 fn proc_usage(ru: &libc::rusage) -> ProcUsage {
 	let ns = |tv: libc::timeval| {
 		(tv.tv_sec.max(0) as u64) * 1_000_000_000 + (tv.tv_usec.max(0) as u64) * 1_000

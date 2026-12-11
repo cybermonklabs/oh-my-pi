@@ -18,7 +18,7 @@ use bstr::{BStr, BString};
 use hashbrown::DefaultHashBuilder;
 use serde::{Deserialize, Serialize};
 
-use super::proc::{GetoptsState, JobTable, LastBg, SavedStatus, Vproc};
+use super::proc::{GetoptsState, JobList, JobTable, LastBg, SavedStatus, Vproc};
 pub use crate::bash::store::Var;
 use crate::bash::{
 	Image,
@@ -250,12 +250,107 @@ impl Var {
 /// assignment, and the default hasher dominated the dispatch loop.
 pub type VarMap = HashMap<BString, Option<Var>, DefaultHashBuilder>;
 
+/// A scope's [`VarMap`], shared until either side writes, as an [`Image`]
+/// is: a copy of a vproc's scopes (a fork's, a child pass's:
+/// [`super::redir::enter_child`]) costs a pointer per scope, and
+/// [`Self::same`] tells an untouched scope from its copy without reading
+/// it. Reads go through `Deref`; every write through the methods here,
+/// which copy the map first when another holder still shares it. Stored and
+/// imaged as the map itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScopeVars(std::sync::Arc<VarMap>);
+
+impl ScopeVars {
+	/// The map, for a write: copied first when it is still shared.
+	pub fn make_mut(&mut self) -> &mut VarMap {
+		std::sync::Arc::make_mut(&mut self.0)
+	}
+
+	/// Whether `self` and `other` are one map, untouched since one was
+	/// copied from the other.
+	pub fn same(&self, other: &Self) -> bool {
+		std::sync::Arc::ptr_eq(&self.0, &other.0)
+	}
+
+	/// Bind `name` to `var` (`None`: declared local, unset).
+	pub fn insert(&mut self, name: BString, var: Option<Var>) {
+		self.make_mut().insert(name, var);
+	}
+
+	/// Remove `name`'s binding; a map that does not bind it is not copied.
+	pub fn remove(&mut self, name: &[u8]) {
+		if self.0.contains_key(name) {
+			self.make_mut().remove(name);
+		}
+	}
+
+	/// `name`'s variable, for a change in place (`None`: not bound, or
+	/// declared and unset); a map that does not bind it is not copied.
+	pub fn var_mut(&mut self, name: &[u8]) -> Option<&mut Var> {
+		if !self.0.contains_key(name) {
+			return None;
+		}
+		self.make_mut().get_mut(name)?.as_mut()
+	}
+
+	/// Remove every binding.
+	pub fn clear(&mut self) {
+		if !self.0.is_empty() {
+			self.make_mut().clear();
+		}
+	}
+}
+
+impl std::ops::Deref for ScopeVars {
+	type Target = VarMap;
+
+	fn deref(&self) -> &VarMap {
+		&self.0
+	}
+}
+
+impl From<VarMap> for ScopeVars {
+	fn from(vars: VarMap) -> Self {
+		Self(std::sync::Arc::new(vars))
+	}
+}
+
+impl<'a> IntoIterator for &'a ScopeVars {
+	type IntoIter = <&'a VarMap as IntoIterator>::IntoIter;
+	type Item = (&'a BString, &'a Option<Var>);
+
+	fn into_iter(self) -> Self::IntoIter {
+		self.0.iter()
+	}
+}
+
+impl IntoIterator for ScopeVars {
+	type IntoIter = <VarMap as IntoIterator>::IntoIter;
+	type Item = (BString, Option<Var>);
+
+	fn into_iter(self) -> Self::IntoIter {
+		std::sync::Arc::unwrap_or_clone(self.0).into_iter()
+	}
+}
+
+impl Serialize for ScopeVars {
+	fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+		self.0.serialize(s)
+	}
+}
+
+impl<'de> Deserialize<'de> for ScopeVars {
+	fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+		VarMap::deserialize(d).map(Self::from)
+	}
+}
+
 /// A function's local scope, or the temporary environment of a builtin
 /// (`IFS=: read …`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Scope {
 	/// Local variables (`None`: declared local, unset).
-	pub vars:       VarMap,
+	pub vars:       ScopeVars,
 	/// Positional parameters of a function call (`None`: inherited).
 	pub positional: Option<Vec<BString>>,
 	/// Function name (`FUNCNAME`); `None` for a temporary environment.
@@ -315,7 +410,8 @@ pub struct Root {
 	/// Whether a root variable (global or scope-local) may be a name
 	/// reference: set by every write of one, recomputed from the store on
 	/// invalidation. While it is clear, the root vproc's lookups read a
-	/// variable once and [`deref`] answers [`Deref::Plain`] without reading.
+	/// variable once and [`deref`](fn@deref) answers [`Deref::Plain`] without
+	/// reading.
 	namerefs:          bool,
 	/// Empty temporary-environment scopes on top of those (every builtin
 	/// runs in one, most without prefix assignments): written to the store
@@ -358,6 +454,10 @@ pub struct Root {
 	/// code that holds the root but not the kernel (a zsh function's trap
 	/// scope ending as its frame pops names its `TRAPNAL` functions by it).
 	platform:          crate::bash::ids::Platform,
+	/// While a child pass runs on the root vproc ([`Self::begin_child`]):
+	/// each record it wrote, with the value the record had before its first
+	/// write (`None`: absent), to be put back ([`Self::end_child`]).
+	child_pass:        Option<Vec<(KeyBuf, Option<Record>)>>,
 }
 
 /// The root vproc's fields the interpreter updates in place (`vp.status = …`
@@ -572,9 +672,108 @@ impl Root {
 	/// Apply `change` to the store now; a failure is kept
 	/// ([`Self::fail`]).
 	pub fn write(&mut self, store: &mut dyn StateStore, change: Change<'_>) {
+		if self.child_pass.is_some() {
+			debug_assert!(!matches!(change, Change::Del(Key::Scope(_))), "a child pass pops no scope");
+			self.journal_prior(store, change.key());
+		}
 		self.note(&change);
 		if let Err(err) = store.apply(change) {
 			self.fail(err);
+		}
+	}
+
+	/// Keep what `key` holds before a child pass's first write to it
+	/// ([`Self::child_pass`]). A scope record is not kept: a pass pushes and
+	/// pops none, and a lazy scope it made real ([`Self::materialize`])
+	/// holds nothing either way.
+	#[cold]
+	#[inline(never)]
+	fn journal_prior(&mut self, store: &mut dyn StateStore, key: Key<'_>) {
+		if matches!(key, Key::Scope(_))
+			|| self
+				.child_pass
+				.as_ref()
+				.is_some_and(|j| j.iter().any(|(k, _)| key == k.as_key()))
+		{
+			return;
+		}
+		let prior = match store.get(key) {
+			Ok(rec) => rec.cloned(),
+			Err(err) => {
+				self.fail(err);
+				return;
+			},
+		};
+		if let Some(journal) = self.child_pass.as_mut() {
+			journal.push((key.to_buf(), prior));
+		}
+	}
+
+	/// Start a child pass on the root vproc ([`super::redir::enter_child`]):
+	/// the records of `writes`, what the command's child wrote in its
+	/// earlier passes (`None`: removed), are written, and every write until
+	/// [`Self::end_child`] is put back then. The pass reads and writes the
+	/// root's own state, so it copies nothing and costs what it writes.
+	pub fn begin_child(
+		&mut self,
+		store: &mut dyn StateStore,
+		writes: Vec<(KeyBuf, Option<Record>)>,
+	) {
+		debug_assert!(self.child_pass.is_none(), "child passes do not nest");
+		self.child_pass = Some(Vec::with_capacity(writes.len()));
+		for (key, rec) in writes {
+			let change = match rec {
+				Some(r) => Change::Put(key.as_key(), r),
+				None => Change::Del(key.as_key()),
+			};
+			self.write(store, change);
+			self.forget_derived(key.as_key());
+		}
+	}
+
+	/// End the child pass [`Self::begin_child`] started: each record it
+	/// wrote goes back to what it held before, and what the pass left there
+	/// is returned for the next pass.
+	pub fn end_child(&mut self, store: &mut dyn StateStore) -> Vec<(KeyBuf, Option<Record>)> {
+		let Some(journal) = self.child_pass.take() else {
+			return Vec::new();
+		};
+		let mut wrote = Vec::with_capacity(journal.len());
+		for (key, prior) in journal {
+			let now = match store.get(key.as_key()) {
+				Ok(rec) => rec.cloned(),
+				Err(err) => {
+					self.fail(err);
+					None
+				},
+			};
+			let change = match prior {
+				Some(r) => Change::Put(key.as_key(), r),
+				None => Change::Del(key.as_key()),
+			};
+			self.write(store, change);
+			self.forget_derived(key.as_key());
+			wrote.push((key, now));
+		}
+		wrote
+	}
+
+	/// Drop the facts derived from `key`, written as a plain record (a child
+	/// pass's write or its undo): [`Self::set_var`] and [`Self::set_record`]
+	/// keep them for the engine's other writes.
+	fn forget_derived(&mut self, key: Key<'_>) {
+		match key {
+			Key::Var(name) if is_locale_name(name) => self.locale_gen += 1,
+			Key::Opt(opt) => {
+				self.opts_known &= !opt_bit(opt);
+				self.opts_gen += 1;
+			},
+			Key::ZshOpt(opt) => {
+				self.zopts_known.set(opt, false);
+				self.opts_gen += 1;
+			},
+			Key::Misc(MiscKey::DisabledBuiltins) => self.builtins_disabled = None,
+			_ => {},
 		}
 	}
 
@@ -1173,7 +1372,7 @@ pub fn deref(
 
 /// A variable as `vp` sees it: its scopes first, then its global state,
 /// through name references (a reference to an array element,
-/// or a circular one, reads as unset here; see [`deref`]). A
+/// or a circular one, reads as unset here; see [`deref`](fn@deref)). A
 /// declared-but-unset ([`Attrs::INVISIBLE`]) variable is `None` (it still
 /// hides outer ones).
 ///
@@ -1330,8 +1529,9 @@ pub enum VarEdit<'e> {
 	/// (`a+=(x y)`); clears [`Attrs::INVISIBLE`].
 	Push(Vec<BString>),
 	/// Insert `key` into an associative array at the front of its bucket
-	/// among `buckets` ([`AssocArray::insert_front`]: zsh's hash order);
-	/// clears [`Attrs::INVISIBLE`].
+	/// among `buckets`
+	/// ([`AssocArray::insert_front`](crate::bash::store::AssocArray::insert_front):
+	/// zsh's hash order); clears [`Attrs::INVISIBLE`].
 	Insert {
 		/// The key (absent; a present one takes the value in place).
 		key:     &'e [u8],
@@ -1647,7 +1847,7 @@ pub fn edit_seen(
 ) -> Result<bool, StoreError> {
 	match level_at(root, store, vp, name, level)? {
 		Some(In::Vec(i)) => {
-			return Ok(match vp.scopes[i].vars.get_mut(name).and_then(Option::as_mut) {
+			return Ok(match vp.scopes[i].vars.var_mut(name) {
 				Some(var) => {
 					edit.apply(var);
 					true
@@ -3006,10 +3206,10 @@ fn read_scope(store: &mut dyn StateStore, vp: &Vproc, i: usize) -> Result<Scope,
 		vars.insert(name, var);
 	}
 	Ok(Scope {
-		vars,
+		vars:       vars.into(),
 		positional: scope_positional(store, vp, i)?,
-		func: scope_func(store, vp, i)?,
-		zsh: scope_zsh(store, vp, i)?,
+		func:       scope_func(store, vp, i)?,
+		zsh:        scope_zsh(store, vp, i)?,
 	})
 }
 
@@ -3134,67 +3334,85 @@ fn decode_rlimits(words: &[BString]) -> Vec<(Rlimit, Option<u64>, Option<u64>)> 
 		.collect()
 }
 
-/// Write the root job table's changes since the last sync: each job is
+/// Write the root job table's changes since the last sync: each job from
+/// the lowest index any of them changed at ([`JobList::take_changed`]) is
 /// compared with its store record (the store holds what was written last,
-/// so the engine keeps no copy of the table), jobs gone from the table are
-/// deleted. A job's facts ([`Job::facts`]) are a record of their own,
-/// written with the job's record when it changes, and when they change
-/// without it (a pipeline's processes start and end while the job runs,
-/// [`Job::procs`]): those of a job that has any are compared with their
-/// record too. A job's facts never go, so one without any has none written.
-fn write_jobs(root: &mut Root, store: &mut dyn StateStore, jobs: &JobTable) {
+/// so the engine keeps no copy of the table), and jobs gone from there are
+/// deleted; the jobs before it are as they were. So a step costs the jobs
+/// it changed, not every job a `lastpipe` stage or a function substitution
+/// keeps (one more per fork in a loop of externals). A job's facts
+/// ([`crate::bash::store::Job::facts`]) are a record of their own, written
+/// with the job's record when it changes, and when they change without it
+/// (a pipeline's processes start and end while the job runs,
+/// [`crate::bash::store::Job::procs`]): those of a job that has any are
+/// compared with their record too. A job's facts never go, so one without
+/// any has none written.
+fn write_jobs(root: &mut Root, store: &mut dyn StateStore, jobs: &mut JobTable) {
+	let changed = jobs.list.take_changed();
 	let mut ids = std::mem::take(&mut root.synced.job_ids);
-	let same_ids =
-		ids.len() == jobs.list.len() && ids.iter().zip(&jobs.list).all(|(id, j)| *id == j.id);
-	if !same_ids {
-		for id in &ids {
-			if !jobs.list.iter().any(|j| j.id == *id) {
-				root.write(store, Change::Del(Key::Job(*id)));
-				root.write(store, Change::Del(Key::JobFacts(*id)));
+	if let Some(from) = changed.map(|at| at.min(ids.len()).min(jobs.list.len())) {
+		// Each id written from `from` on that the table no longer holds there
+		// goes: a lookup per id, not a scan of the table per id.
+		if ids.len() > from {
+			let live: std::collections::HashSet<JobId> =
+				jobs.list[from..].iter().map(|j| j.id).collect();
+			for id in &ids[from..] {
+				if !live.contains(id) {
+					root.write(store, Change::Del(Key::Job(*id)));
+					root.write(store, Change::Del(Key::JobFacts(*id)));
+				}
 			}
 		}
-		ids.clear();
-		ids.extend(jobs.list.iter().map(|j| j.id));
-	}
-	root.synced.job_ids = ids;
-	for job in &jobs.list {
-		let written = match store.get(Key::Job(job.id)) {
-			Ok(Some(Record::Job(have))) => job.same_record(have),
-			Ok(_) => false,
-			Err(err) => {
-				root.fail(err);
-				return;
-			},
-		};
-		if !written {
-			root.write(store, Change::Put(Key::Job(job.id), Record::Job(job.record())));
-		}
-		let facts_written = if !written {
-			false
-		} else if !job.has_facts() {
-			true
-		} else {
-			match store.get(Key::JobFacts(job.id)) {
-				Ok(Some(Record::JobFacts(have))) => job.same_facts(have),
+		ids.truncate(from);
+		ids.extend(jobs.list[from..].iter().map(|j| j.id));
+		let mut fault = None;
+		for job in &jobs.list[from..] {
+			let written = match store.get(Key::Job(job.id)) {
+				Ok(Some(Record::Job(have))) => job.same_record(have),
 				Ok(_) => false,
 				Err(err) => {
-					root.fail(err);
-					return;
+					fault = Some(err);
+					break;
 				},
+			};
+			if !written {
+				root.write(store, Change::Put(Key::Job(job.id), Record::Job(job.record())));
 			}
-		};
-		if !facts_written {
-			let facts = job.facts();
-			root.write(
-				store,
-				if facts.is_empty() {
-					Change::Del(Key::JobFacts(job.id))
-				} else {
-					Change::Put(Key::JobFacts(job.id), Record::JobFacts(facts))
-				},
-			);
+			let facts_written = if !written {
+				false
+			} else if !job.has_facts() {
+				true
+			} else {
+				match store.get(Key::JobFacts(job.id)) {
+					Ok(Some(Record::JobFacts(have))) => job.same_facts(have),
+					Ok(_) => false,
+					Err(err) => {
+						fault = Some(err);
+						break;
+					},
+				}
+			};
+			if !facts_written {
+				let facts = job.facts();
+				root.write(
+					store,
+					if facts.is_empty() {
+						Change::Del(Key::JobFacts(job.id))
+					} else {
+						Change::Put(Key::JobFacts(job.id), Record::JobFacts(facts))
+					},
+				);
+			}
+		}
+		if let Some(err) = fault {
+			// Written again in full from `from` at the next sync.
+			root.fail(err);
+			jobs.list.unsynced(from);
+			root.synced.job_ids = ids;
+			return;
 		}
 	}
+	root.synced.job_ids = ids;
 	let (current, previous, chld) = root.synced.job_marks;
 	for (key, new, was) in [
 		(MiscKey::JobCurrent, jobs.current, current),
@@ -3252,8 +3470,9 @@ pub fn clear_statuses(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vpro
 /// (`$?`, `PIPESTATUS`, `$!`, the job table, `getopts` progress, `ulimit`
 /// values). Called at the end of every `step` (the one returning a
 /// `Step::Call` included), by `externalize` and by `restore`: the store
-/// contract's granularity for these fields.
-pub fn sync_root(root: &mut Root, store: &mut dyn StateStore, vp: &Vproc) {
+/// contract's granularity for these fields. `vp` is mutable for its job
+/// table's record of what changed ([`JobList::take_changed`]).
+pub fn sync_root(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc) {
 	debug_assert!(vp.image.is_none(), "only the root vproc's fields are in the store");
 	if vp.status != root.synced.status {
 		root.synced.status = vp.status;
@@ -3274,22 +3493,22 @@ pub fn sync_root(root: &mut Root, store: &mut dyn StateStore, vp: &Vproc) {
 		});
 		root.set_record(store, KeyBuf::Misc(MiscKey::LastBg), rec);
 	}
-	// Jobs are compared with their records: only an empty table that was
-	// written empty is skipped without a read.
+	// The jobs that changed are compared with their records: a table
+	// without a change since the last sync costs nothing.
 	let marks = (vp.jobs.current, vp.jobs.previous, vp.jobs.chld);
 	if !vp.jobs.list.is_empty() || !root.synced.job_ids.is_empty() || marks != root.synced.job_marks
 	{
-		write_jobs(root, store, &vp.jobs);
+		write_jobs(root, store, &mut vp.jobs);
 	}
-	if vp.getopts != root.synced.getopts {
-		root.synced.getopts.clone_from(&vp.getopts);
-		let rec = (vp.getopts != GetoptsState::default())
-			.then(|| Record::Words(encode_getopts(&vp.getopts)));
+	if *vp.getopts() != root.synced.getopts {
+		root.synced.getopts.clone_from(vp.getopts());
+		let rec =
+			(*vp.getopts() != GetoptsState::NONE).then(|| Record::Words(encode_getopts(vp.getopts())));
 		root.set_record(store, KeyBuf::Misc(MiscKey::Getopts), rec);
 	}
-	if vp.rlimits != root.synced.rlimits {
-		root.synced.rlimits.clone_from(&vp.rlimits);
-		let rec = (!vp.rlimits.is_empty()).then(|| Record::Words(encode_rlimits(&vp.rlimits)));
+	if vp.rlimits() != root.synced.rlimits.as_slice() {
+		root.synced.rlimits = vp.rlimits().to_vec();
+		let rec = (!vp.rlimits().is_empty()).then(|| Record::Words(encode_rlimits(vp.rlimits())));
 		root.set_record(store, KeyBuf::Misc(MiscKey::Rlimits), rec);
 	}
 }
@@ -3340,9 +3559,13 @@ pub fn load_root(
 			list.push(job.clone());
 		}
 	})?;
+	// Each facts record finds its job by an index, not a scan of the jobs:
+	// a store can hold thousands of kept foreground jobs, each with facts.
+	let at: std::collections::HashMap<JobId, usize> =
+		list.iter().enumerate().map(|(i, j)| (j.id, i)).collect();
 	store.scan(Table::JobFacts, &mut |key, rec| {
 		if let (Key::JobFacts(id), Record::JobFacts(facts)) = (key, rec)
-			&& let Some(job) = list.iter_mut().find(|j| j.id == id)
+			&& let Some(job) = at.get(&id).and_then(|&i| list.get_mut(i))
 		{
 			job.set_facts(facts);
 		}
@@ -3364,7 +3587,7 @@ pub fn load_root(
 	bgp.sort_by_key(|s| s.seq);
 	let bgp = (!bgp.is_empty()).then(|| Box::new(bgp.into_iter().collect()));
 	vp.jobs = JobTable {
-		list,
+		list: JobList::synced(list),
 		current: misc(store, MiscKey::JobCurrent)?.and_then(|s| parse(&s)),
 		previous: misc(store, MiscKey::JobPrevious)?.and_then(|s| parse(&s)),
 		chld: misc(store, MiscKey::ChldOwed)?
@@ -3372,18 +3595,20 @@ pub fn load_root(
 			.unwrap_or(0),
 		subshell: false,
 		comsub: super::proc::Comsub::No,
+		freeze: super::proc::Freeze::No,
+		stage_words: false,
 		bgp,
 	};
-	vp.getopts = decode_getopts(&words(store, MiscKey::Getopts)?);
-	vp.rlimits = decode_rlimits(&words(store, MiscKey::Rlimits)?);
+	vp.set_getopts(decode_getopts(&words(store, MiscKey::Getopts)?));
+	vp.set_rlimits(decode_rlimits(&words(store, MiscKey::Rlimits)?));
 	root.synced = Synced {
 		status:     vp.status,
 		pipestatus: vp.pipestatus.clone(),
 		last_bg:    vp.last_bg,
 		job_ids:    vp.jobs.list.iter().map(|j| j.id).collect(),
 		job_marks:  (vp.jobs.current, vp.jobs.previous, vp.jobs.chld),
-		getopts:    vp.getopts.clone(),
-		rlimits:    vp.rlimits.clone(),
+		getopts:    vp.getopts().clone(),
+		rlimits:    vp.rlimits().to_vec(),
 	};
 	Ok(())
 }
@@ -4099,7 +4324,7 @@ mod tests {
 		let bound = |func: Option<&str>, value: &str, attrs: Attrs| {
 			let mut vars = VarMap::default();
 			vars.insert(BString::from("x"), Some(Var::scalar(value, attrs)));
-			Scope { vars, func: func.map(BString::from), ..Scope::default() }
+			Scope { vars: vars.into(), func: func.map(BString::from), ..Scope::default() }
 		};
 		let temp = || bound(None, "3", Attrs::EXPORT);
 		let call = || bound(Some("f"), "3", Attrs::EXPORT.with(Attrs::TEMP));
@@ -4177,7 +4402,7 @@ mod tests {
 			store_var(&mut root, &mut store, v, b"BASH_TRAPSIG", seven, Level::Global);
 			let mut vars = VarMap::default();
 			vars.insert(BString::from("BASH_TRAPSIG"), Some(Var::scalar("10", Attrs::NONE)));
-			push_scope(&mut root, &mut store, v, Scope { vars, ..Scope::default() });
+			push_scope(&mut root, &mut store, v, Scope { vars: vars.into(), ..Scope::default() });
 			unset_var(&mut root, &mut store, v, b"BASH_TRAPSIG", OwnLocals);
 			assert_eq!(lookup(&root, &mut store, v, b"BASH_TRAPSIG").unwrap(), None, "the trap's");
 			assert!(
@@ -4261,7 +4486,7 @@ mod tests {
 	#[test]
 	fn sync_root_writes_what_changed_and_load_root_reads_it_back() {
 		let (mut store, mut root, mut vp) = shell();
-		sync_root(&mut root, &mut store, &vp);
+		sync_root(&mut root, &mut store, &mut vp);
 		assert!(store.is_empty(), "nothing changed since the defaults");
 		vp.status = 3;
 		vp.pipestatus = vec![0, 3];
@@ -4271,9 +4496,9 @@ mod tests {
 			.add(JobId(4), Vpid(1 << 30), "sleep 1 &".into(), false, "/".into());
 		vp.jobs.get_mut(1).unwrap().os_pid = Some(4242);
 		vp.jobs.chld = 2;
-		vp.getopts = GetoptsState { optind: Some("2".into()), next: Some((1, 2)), at: None };
-		vp.rlimits = vec![(Rlimit::Nofile, Some(64), None)];
-		sync_root(&mut root, &mut store, &vp);
+		vp.set_getopts(GetoptsState { optind: Some("2".into()), next: Some((1, 2)), at: None });
+		vp.set_rlimits(vec![(Rlimit::Nofile, Some(64), None)]);
+		sync_root(&mut root, &mut store, &mut vp);
 		let misc = |store: &crate::bash::MemStore, key| store.record(Key::Misc(key)).cloned();
 		assert_eq!(misc(&store, MiscKey::Status), Some(Record::Misc("3".into())));
 		// `$!` keeps the OS pid its job is known by.
@@ -4287,7 +4512,7 @@ mod tests {
 		assert!(matches!(store.record(Key::Job(JobId(4))), Some(Record::Job(j)) if j.number == 1));
 		// A job's state change rewrites that job only; a removed job goes.
 		vp.jobs.get_mut(1).unwrap().state = JobState::Stopped(Signal::Tstp);
-		sync_root(&mut root, &mut store, &vp);
+		sync_root(&mut root, &mut store, &mut vp);
 		let stopped = |store: &crate::bash::MemStore| {
 			matches!(
 				store.record(Key::Job(JobId(4))),
@@ -4303,17 +4528,17 @@ mod tests {
 		assert_eq!(fresh.pipestatus, vp.pipestatus);
 		assert_eq!(fresh.last_bg, vp.last_bg);
 		assert_eq!(fresh.jobs, vp.jobs);
-		assert_eq!(fresh.getopts, vp.getopts);
-		assert_eq!(fresh.rlimits, vp.rlimits);
+		assert_eq!(fresh.getopts(), vp.getopts());
+		assert_eq!(fresh.rlimits(), vp.rlimits());
 		// Loaded fields count as written: no rewrite.
 		let before = store.clone();
-		sync_root(&mut root2, &mut store, &fresh);
+		sync_root(&mut root2, &mut store, &mut fresh);
 		assert_eq!(store, before);
 		vp.jobs.remove(1);
 		vp.jobs.chld = 0;
-		vp.getopts = GetoptsState::default();
-		vp.rlimits.clear();
-		sync_root(&mut root, &mut store, &vp);
+		vp.set_getopts(GetoptsState::NONE);
+		vp.set_rlimits(Vec::new());
+		sync_root(&mut root, &mut store, &mut vp);
 		assert_eq!(store.record(Key::Job(JobId(4))), None);
 		assert_eq!(misc(&store, MiscKey::JobCurrent), None);
 		assert_eq!(misc(&store, MiscKey::ChldOwed), None);

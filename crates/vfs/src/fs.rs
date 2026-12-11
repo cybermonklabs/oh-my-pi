@@ -618,6 +618,12 @@ pub(crate) const fn truncates(options: &OpenOptions) -> bool {
 		&& (options.is_truncate() || options.get_custom_flags() & libc::O_TRUNC != 0)
 }
 
+/// Whether a FIFO open can be read through the gVisor look helper.
+#[cfg(unix)]
+pub(crate) const fn reads_only(options: &OpenOptions) -> bool {
+	options.is_read() && !options.is_writable()
+}
+
 /// `options` for a pinned FIFO's helper's open of the name: without
 /// `O_TRUNC` for an open whose helper applies it itself ([`truncates`]).
 #[cfg(unix)]
@@ -662,20 +668,21 @@ fn start_fifo(
 	// The helper's open takes its own share of a retained directory, which
 	// ends with that open, before its result is delivered: the caller may
 	// close the directory for its next open.
+	let read_only = reads_only(options);
+	let (o_creat, o_trunc) = (creates(options), truncates(options));
 	let (scope, target, options) = (scope.clone(), target.owned(), options.clone());
-	Ok(FifoOpen::start_pinned(
-		pin,
-		name,
-		creates(&options),
-		truncates(&options),
-		move |path, pinned| {
-			if pinned {
-				native_open(&scope, path, &reopen_options(&options))
-			} else {
-				native_open_target(&scope, &target, &by_name_options(&options))
-			}
-		},
-	))
+	let open = move |path: &Path, pinned: bool| {
+		if pinned {
+			native_open(&scope, path, &reopen_options(&options))
+		} else {
+			native_open_target(&scope, &target, &by_name_options(&options))
+		}
+	};
+	Ok(if read_only {
+		FifoOpen::start_pinned_reading(pin, name, o_creat, open, |end| Ok(File::from(end)))
+	} else {
+		FifoOpen::start_pinned(pin, name, o_creat, o_trunc, open)
+	})
 }
 
 /// Waits for a FIFO open on this thread, checking `token` every poll slice.

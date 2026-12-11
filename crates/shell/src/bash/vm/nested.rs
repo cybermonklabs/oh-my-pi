@@ -679,7 +679,7 @@ fn fresh_shell(
 	};
 	let mut child =
 		Vproc::new(vpid, Some(vp.vpid), vp.fds.clone(), vp.cwd.clone(), Some(image), true);
-	child.clock = Some(Box::new(super::proc::Clock {
+	child.clock = Some(super::proc::Clock {
 		rand: state::Random::new((cx.host.random() & 0xffff_ffff) as u32),
 		reseed: false,
 		start_ns: cx.host.now_ns(),
@@ -687,8 +687,8 @@ fn fresh_shell(
 		seconds_plain: false,
 		random_plain: false,
 		cells_plain: 0,
-	}));
-	child.rlimits.clone_from(&vp.rlimits);
+	});
+	child.set_rlimits(vp.rlimits().to_vec());
 	child.lineage = vp.lineage;
 	child.source_snapshot.clone_from(&vp.source_snapshot);
 	// A new shell's options, then the invocation's.

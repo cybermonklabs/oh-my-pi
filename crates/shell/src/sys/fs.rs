@@ -468,6 +468,55 @@ pub(crate) fn set_nonblocking(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<()>
 	}
 	Ok(())
 }
+/// Test only: socket and descriptor probes for the engine's tests, whose
+/// module forbids `unsafe`.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod test_probe {
+	use std::os::fd::{AsRawFd, RawFd};
+
+	/// `SIOCATMARK` (Linux `asm-generic/sockios.h`).
+	const SIOCATMARK: libc::c_ulong = 0x8905;
+
+	/// Whether this system carries TCP urgent data (`MSG_OOB`) end to end: a
+	/// control on a connection of its own, whose other end must see it
+	/// (`POLLPRI`) within a second. gVisor sends it but never signals it.
+	pub(crate) fn urgent_data_is_carried() -> bool {
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+		let (server, _) = listener.accept().unwrap();
+		// SAFETY: a valid one-byte buffer.
+		let sent =
+			unsafe { libc::send(client.as_raw_fd(), b"!".as_ptr().cast(), 1, libc::MSG_OOB) == 1 };
+		sent && urgent_arrives(&server, 1_000)
+	}
+
+	/// Whether urgent data arrives at `fd` within `ms` milliseconds
+	/// (`POLLPRI`).
+	pub(crate) fn urgent_arrives(fd: &impl AsRawFd, ms: i32) -> bool {
+		let mut p = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLPRI, revents: 0 };
+		// SAFETY: one `pollfd`, valid for the call.
+		let n = unsafe { libc::poll(&raw mut p, 1, ms) };
+		n == 1 && p.revents & libc::POLLPRI != 0
+	}
+
+	/// Whether `fd`'s read position is at the urgent mark (`SIOCATMARK`).
+	pub(crate) fn at_mark(fd: &impl AsRawFd) -> bool {
+		let mut at: libc::c_int = 0;
+		// SAFETY: `SIOCATMARK` writes one `c_int`.
+		let r = unsafe { libc::ioctl(fd.as_raw_fd(), SIOCATMARK, &raw mut at) };
+		assert_eq!(r, 0, "SIOCATMARK: {}", std::io::Error::last_os_error());
+		at != 0
+	}
+
+	/// The bytes queued to read at `fd` (`FIONREAD`).
+	pub(crate) fn queued(fd: RawFd) -> usize {
+		let mut n: libc::c_int = 0;
+		// SAFETY: `FIONREAD` writes one `c_int`.
+		let r = unsafe { libc::ioctl(fd, libc::FIONREAD, &raw mut n) };
+		assert_eq!(r, 0, "FIONREAD: {}", std::io::Error::last_os_error());
+		usize::try_from(n).unwrap()
+	}
+}
 
 /// Reopen a Linux pipe through procfs, producing a distinct non-blocking open
 /// file description. `dup` would share the flags with an external child.
@@ -1060,7 +1109,7 @@ impl File for StdFile {
 /// than a lookup relative to the process's working directory; nor does an
 /// empty path, as on every platform `open("")` is `ENOENT`. On Windows a
 /// POSIX alias (`/dev/null`, `/tmp`, Git's `/usr/bin`) is the file it names
-/// ([`omp_vfs::msys::native`]).
+/// (`omp_vfs::msys::native`).
 pub fn host_path(p: &[u8]) -> io::Result<Cow<'_, Path>> {
 	if p.is_empty() || crate::bash::fs::url_root_len(p).is_some() {
 		return Err(io::Error::from(io::ErrorKind::NotFound));
@@ -1404,35 +1453,39 @@ mod fifo {
 		};
 		#[cfg(test)]
 		let name = host.to_path_buf();
-		let open =
-			FifoOpen::start(&host, &meta, nofollow, creates, truncates, move |path, pinned| {
-				#[cfg(test)]
-				{
-					ROUTES.lock().push((name.clone(), pinned));
-					let hook = {
-						let mut hooks = BEFORE_OPEN.lock();
-						let at = hooks.iter().position(|(path, _)| *path == name);
-						at.map(|at| hooks.remove(at).1)
-					};
-					if let Some(hook) = hook {
-						hook();
-					}
-				}
-				let opened = if pinned {
-					// A pin is checked not to be a symbolic link already, and its
-					// `/proc/self/fd/N` always is one.
-					let mut opts = options(flags, mode);
-					opts.custom_flags(custom_flags(flags) & !libc::O_NOFOLLOW);
-					opts.open(path)
-				} else {
-					// The path, opened as the plain open of it opens it but for
-					// a write's `O_TRUNC`, which the helper applies itself.
-					create_with_mode(path, by_path, mode, umask, false)
+		let open = move |path: &std::path::Path, pinned: bool| {
+			#[cfg(test)]
+			{
+				ROUTES.lock().push((name.clone(), pinned));
+				let hook = {
+					let mut hooks = BEFORE_OPEN.lock();
+					let at = hooks.iter().position(|(path, _)| *path == name);
+					at.map(|at| hooks.remove(at).1)
 				};
-				#[cfg(test)]
-				OPENED.lock().push(name);
-				opened
-			});
+				if let Some(hook) = hook {
+					hook();
+				}
+			}
+			let opened = if pinned {
+				// A pin is checked not to be a symbolic link already, and its
+				// `/proc/self/fd/N` always is one.
+				let mut opts = options(flags, mode);
+				opts.custom_flags(custom_flags(flags) & !libc::O_NOFOLLOW);
+				opts.open(path)
+			} else {
+				// The path, opened as the plain open of it opens it but for
+				// a write's `O_TRUNC`, which the helper applies itself.
+				create_with_mode(path, by_path, mode, umask, false)
+			};
+			#[cfg(test)]
+			OPENED.lock().push(name);
+			opened
+		};
+		let open = if write {
+			FifoOpen::start(&host, &meta, nofollow, creates, truncates, open)
+		} else {
+			FifoOpen::start_reading(&host, &meta, nofollow, creates, open, Ok)
+		};
 		Ok(Some(Box::new(Pending(open))))
 	}
 
@@ -2808,13 +2861,132 @@ mod tests {
 			node.path
 		}
 
-		fn pending(p: FsPoll<Box<dyn File>>) -> Box<dyn crate::bash::FsPending<Box<dyn File>>> {
+		/// Dropping a test's last copy of a pipe or FIFO end is not yet the
+		/// last close of it: while a sibling test of this process starts a
+		/// child (as `in_blocking_writer_process` does), the child shares
+		/// every descriptor of the process until its `exec` closes them. A
+		/// test that needs the end closed waits for the effect itself, here
+		/// the end of file: the verdict is the event; the 10 s bound only
+		/// ends a test that never sees it.
+		fn read_to_end_of_file(reader: &mut fs::File) -> Vec<u8> {
+			let deadline = Instant::now() + Duration::from_secs(10);
+			let mut got = Vec::new();
+			let mut buf = [0u8; 4096];
+			loop {
+				match reader.read(&mut buf) {
+					Ok(0) => return got,
+					Ok(n) => got.extend_from_slice(&buf[..n]),
+					// A write end is still open somewhere.
+					Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+						assert!(Instant::now() < deadline, "DEADLINE: no end of file within 10 s");
+						thread::sleep(Duration::from_millis(5));
+					},
+					Err(e) => panic!("reading the FIFO: {e}"),
+				}
+			}
+		}
+
+		/// A one-way open of a FIFO with no other end must pend. `Ready` is
+		/// either an open that completed, because another end was open, or one
+		/// that failed, and those have nothing in common, so the panic says
+		/// which it was and what the path is at that moment: [`StdFs::open`]
+		/// is `Ready` for a one-way open only where [`fifo::pending`] found no
+		/// FIFO at the path, which is `fs::metadata` failing or finding
+		/// something else. A run of the whole library in one process once hit
+		/// this and left nothing to read.
+		fn pending(
+			path: &BStr,
+			p: FsPoll<Box<dyn File>>,
+		) -> Box<dyn crate::bash::FsPending<Box<dyn File>>> {
 			match p {
 				FsPoll::Pending(p) => p,
-				FsPoll::Ready(_) => {
-					panic!("a one-way FIFO open with no other end must not complete synchronously")
+				FsPoll::Ready(r) => {
+					let outcome = match r {
+						Ok(f) => format!("completed, opening a {:?}", f.kind()),
+						Err(e) => format!("failed with {e}"),
+					};
+					panic!(
+						"a one-way FIFO open with no other end must not complete synchronously: it \
+						 {outcome}; {}",
+						now(path)
+					)
 				},
 			}
+		}
+
+		/// What `path` names at this moment, for a panic that must say why an
+		/// open found no FIFO there.
+		fn now(path: &BStr) -> String {
+			let Ok(host) = host_path(path) else {
+				return format!("{path:?} is no host path");
+			};
+			match fs::symlink_metadata(&host) {
+				Err(e) => format!("{host:?} does not stat: {e}"),
+				Ok(m) => format!(
+					"{host:?} is {:?}, mode {:o}, {} link(s)",
+					kind_of(m.file_type()),
+					std::os::unix::fs::MetadataExt::mode(&m),
+					std::os::unix::fs::MetadataExt::nlink(&m)
+				),
+			}
+		}
+		/// A read-only open of a FIFO goes through `FifoOpen::start_reading`:
+		/// under gVisor bytes another reader left, with no writer, end it
+		/// (the look's first limit, which only a look gives); on Linux it
+		/// waits for a writer. `PI_VFS_TEST_KERNEL` names the kernel (the
+		/// Jobs set it from the pod's runtime); unset, nothing is checked.
+		#[test]
+		fn a_read_open_is_looked_at_only_on_gvisor() {
+			let Ok(kernel) = std::env::var("PI_VFS_TEST_KERNEL") else {
+				eprintln!("UNKNOWN: PI_VFS_TEST_KERNEL is not set; nothing was checked");
+				return;
+			};
+			let path = fifo();
+			let host = host_path(&path).unwrap().to_path_buf();
+			let other = fs::OpenOptions::new()
+				.read(true)
+				.custom_flags(libc::O_NONBLOCK)
+				.open(&host)
+				.unwrap();
+			let mut writer = fs::OpenOptions::new()
+				.write(true)
+				.custom_flags(libc::O_NONBLOCK)
+				.open(&host)
+				.unwrap();
+			writer.write_all(b"ab").unwrap();
+			drop(writer);
+			// A child a sibling test forks holds a copy of that writer until
+			// its `exec`, which would end the open on Linux too.
+			thread::sleep(Duration::from_millis(100));
+			let mut p =
+				pending(path.as_bstr(), StdFs::default().open(path.as_bstr(), OpenFlags::READ, 0));
+			let waker = Waker::from(Arc::new(Unpark(thread::current())));
+			let mut cx = Context::from_waker(&waker);
+			let deadline = Instant::now() + Duration::from_secs(2);
+			let took = loop {
+				if let Poll::Ready(r) = p.poll(&mut cx) {
+					break Some(r.unwrap());
+				}
+				if Instant::now() >= deadline {
+					break None;
+				}
+				thread::park_timeout(Duration::from_millis(20));
+			};
+			let looked = took.is_some();
+			// A writer ends an open that waits.
+			let writer = fs::OpenOptions::new()
+				.write(true)
+				.custom_flags(libc::O_NONBLOCK)
+				.open(&host)
+				.unwrap();
+			let end = took.unwrap_or_else(|| finish(&mut p));
+			drop((end, p, writer, other));
+			fs::remove_file(&host).unwrap();
+			assert_eq!(
+				looked,
+				kernel == "gvisor",
+				"the open ended with no writer, with PI_VFS_TEST_KERNEL={kernel}"
+			);
 		}
 
 		fn finish(p: &mut Box<dyn crate::bash::FsPending<Box<dyn File>>>) -> Box<dyn File> {
@@ -2853,7 +3025,8 @@ mod tests {
 		#[test]
 		fn reading_a_fifo_is_pending_until_a_writer_opens() {
 			let path = fifo();
-			let mut p = pending(StdFs::default().open(path.as_bstr(), OpenFlags::READ, 0));
+			let mut p =
+				pending(path.as_bstr(), StdFs::default().open(path.as_bstr(), OpenFlags::READ, 0));
 			assert!(
 				p.poll(&mut Context::from_waker(Waker::noop())).is_pending(),
 				"no writer yet: Pending"
@@ -2895,7 +3068,8 @@ mod tests {
 		#[test]
 		fn writing_a_fifo_is_pending_until_a_reader_opens() {
 			let path = fifo();
-			let mut p = pending(StdFs::default().open(path.as_bstr(), OpenFlags::WRITE, 0));
+			let mut p =
+				pending(path.as_bstr(), StdFs::default().open(path.as_bstr(), OpenFlags::WRITE, 0));
 			let host = host_path(&path).unwrap().to_path_buf();
 			let reader = thread::spawn(move || {
 				let mut s = String::new();
@@ -2931,7 +3105,8 @@ mod tests {
 				.custom_flags(libc::O_NONBLOCK)
 				.open(&host)
 				.unwrap();
-			let mut w = pending(StdFs::default().open(path.as_bstr(), OpenFlags::WRITE, 0));
+			let mut w =
+				pending(path.as_bstr(), StdFs::default().open(path.as_bstr(), OpenFlags::WRITE, 0));
 			let mut writer = finish(&mut w);
 			let waker = Waker::noop();
 			assert!(matches!(
@@ -2939,8 +3114,7 @@ mod tests {
 				Poll::Ready(Ok(1))
 			));
 			drop(writer);
-			let mut got = Vec::new();
-			reader.read_to_end(&mut got).unwrap();
+			let got = read_to_end_of_file(&mut reader);
 			assert_eq!(got, b"x");
 			fs::remove_file(&host).unwrap();
 		}
@@ -2952,8 +3126,10 @@ mod tests {
 		#[test]
 		fn both_ends_of_a_fifo_on_one_thread_never_block() {
 			let path = fifo();
-			let mut w = pending(StdFs::default().open(path.as_bstr(), OpenFlags::WRITE, 0));
-			let mut r = pending(StdFs::default().open(path.as_bstr(), OpenFlags::READ, 0));
+			let mut w =
+				pending(path.as_bstr(), StdFs::default().open(path.as_bstr(), OpenFlags::WRITE, 0));
+			let mut r =
+				pending(path.as_bstr(), StdFs::default().open(path.as_bstr(), OpenFlags::READ, 0));
 			let mut reader = finish(&mut r);
 			let mut writer = finish(&mut w);
 			assert_eq!(reader.kind(), FileKind::Pipe);
@@ -3069,6 +3245,21 @@ mod tests {
 
 			let (writer, reader) = pipe_with_free(0);
 			drop(reader);
+			// A sibling test's fork can hold a copy until exec; wait for
+			// the kernel to observe the last reader's close.
+			let deadline = Instant::now() + Duration::from_secs(10);
+			loop {
+				let mut p = libc::pollfd { fd: writer.file.as_raw_fd(), events: 0, revents: 0 };
+				// SAFETY: one pollfd, valid for the call.
+				let n = unsafe { libc::poll(&raw mut p, 1, 100) };
+				if n < 0 {
+					let e = io::Error::last_os_error();
+					assert_eq!(e.kind(), io::ErrorKind::Interrupted, "poll: {e}");
+				} else if p.revents & libc::POLLERR != 0 {
+					break;
+				}
+				assert!(Instant::now() < deadline, "DEADLINE: the read end was not gone within 10 s");
+			}
 			assert_eq!(
 				crate::sys::ready::write_room(writer.file.as_raw_fd()),
 				crate::sys::ready::WRITE_CHUNK
@@ -3859,7 +4050,8 @@ mod tests {
 
 			let path = fifo();
 			let host = host_path(&path).unwrap().to_path_buf();
-			let mut r = pending(StdFs::default().open(path.as_bstr(), OpenFlags::READ, 0));
+			let mut r =
+				pending(path.as_bstr(), StdFs::default().open(path.as_bstr(), OpenFlags::READ, 0));
 			// The read open's helper waits in `open(2)` until this open.
 			let writer = fs::OpenOptions::new().write(true).open(&host).unwrap();
 			let mut reader = finish(&mut r);
@@ -4020,11 +4212,17 @@ mod tests {
 				.with(OpenFlags::CREATE)
 				.with(OpenFlags::TRUNC);
 			for round in 0..200 {
-				drop(pending(StdFs::default().open(path.as_bstr(), OpenFlags::READ, 0)));
+				drop(pending(
+					path.as_bstr(),
+					StdFs::default().open(path.as_bstr(), OpenFlags::READ, 0),
+				));
 				assert!(!fifo::has_reader(&host), "round {round}: a reader is left on the FIFO");
-				drop(pending(StdFs::default().open(path.as_bstr(), OpenFlags::WRITE, 0)));
+				drop(pending(
+					path.as_bstr(),
+					StdFs::default().open(path.as_bstr(), OpenFlags::WRITE, 0),
+				));
 				assert!(!fifo::has_writer(&host), "round {round}: a writer is left on the FIFO");
-				drop(pending(StdFs::default().open(path.as_bstr(), redirect, 0o666)));
+				drop(pending(path.as_bstr(), StdFs::default().open(path.as_bstr(), redirect, 0o666)));
 				assert!(!fifo::has_writer(&host), "round {round}: a `>` writer is left on the FIFO");
 			}
 			fs::remove_file(&host).unwrap();

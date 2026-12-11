@@ -15,13 +15,13 @@ use std::{
 	},
 	panic::{AssertUnwindSafe, catch_unwind},
 	path::{Path, PathBuf},
-	sync::Arc,
+	sync::{Arc, Weak, mpsc},
 	task::{Context, Poll, Waker},
 	thread,
 	time::{Duration, Instant},
 };
 
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, MutexGuard};
 
 use crate::file::POLL_SLICE;
 
@@ -131,10 +131,190 @@ use crate::file::POLL_SLICE;
 /// `fs.protected_fifos` when the name names a FIFO, and `O_CREAT` creates a
 /// missing file in the same `open(2)`. Removing that file afterwards would
 /// remove by its name a file the helper cannot prove is the one it created.
+///
+/// Read-only opens started with [`FifoOpen::start_reading`] use a single
+/// process-wide watch thread under gVisor. A helper can remain asleep after
+/// its writer wrote and closed; the watch opens a non-blocking read end,
+/// keeps it open between looks, and adopts it once bytes arrive. Linux
+/// retains its blocking-open rule and does not use this look. On gVisor the
+/// look can also take bytes left by an earlier reader without a live writer;
+/// a writer that closes without writing still leaves nothing to observe.
+///
+/// The watch backs off from [`FIRST_PROBE`] to [`LAST_PROBE`]. A helper left
+/// asleep after its result was rescued is given [`RESCUED_JOIN`] to finish
+/// during drop, then counted in [`LEFT`]; at [`MAX_LEFT`] no new opens are
+/// looked at. A drop waits for an in-flight look and closes its retained end.
+/// Linux holds the drop's release peer on a private descriptor-table thread
+/// where possible, so a concurrent fork cannot retain that temporary peer.
 pub struct FifoOpen<T> {
 	shared: Arc<Shared<T>>,
 	node:   Arc<Node>,
 	helper: Option<thread::JoinHandle<()>>,
+}
+
+/// How long a read-only open waits in `open(2)` before it first looks for a
+/// writer the helper missed ([`FifoOpen::start_reading`]).
+pub const FIRST_PROBE: Duration = Duration::from_millis(50);
+
+/// The longest wait between two looks.
+pub const LAST_PROBE: Duration = Duration::from_secs(1);
+
+/// How a read end found by the look becomes the open's result.
+type Adopt<T> = Box<dyn FnOnce(fs::File) -> io::Result<T> + Send>;
+
+/// How many write opens the look makes to wake a helper it took the open
+/// from, at most ([`FifoOpen`]).
+pub const WAKES: u32 = 100;
+
+/// The wait between two of those write opens.
+pub const WAKE_GAP: Duration = Duration::from_millis(10);
+
+/// The look of one read-only open ([`FifoOpen::start_reading`]).
+struct Look<T> {
+	/// The FIFO it looks at.
+	node:  Arc<Node>,
+	/// Makes the look's read end the open's result: taken when it does, and
+	/// the look then wakes the helper.
+	adopt: Option<Adopt<T>>,
+	/// The look's read end that does not wait: opened by the first look and
+	/// kept until the open is over, so a writer it let out of `open(2)` has a
+	/// reader. Closed under the slot's lock, so no drop finds it afterwards.
+	held:  Option<fs::File>,
+	/// The wait before the next look.
+	wait:  Duration,
+	/// Write opens left to wake the helper, once the look took the open.
+	wakes: u32,
+}
+
+impl<T> Look<T> {
+	const fn new(node: Arc<Node>, adopt: Adopt<T>) -> Self {
+		Self { node, adopt: Some(adopt), held: None, wait: FIRST_PROBE, wakes: 0 }
+	}
+}
+
+/// One open the watch looks at ([`Watch`]).
+trait Looked: Send + Sync {
+	/// One step of its look (or of its wake-up of the helper): `Some(wait)`
+	/// when the next step is due after `wait`, `None` when the look is over.
+	fn step(&self) -> Option<Duration>;
+}
+
+/// The one thread that makes the looks of every read-only open under
+/// gVisor, each step when it is due. With a thread started for each open,
+/// even one that never looked, obash's `{ echo a; } > f & mapfile -t l < f`
+/// under gVisor hung or ended on `SIGPIPE` where it did not with no such
+/// thread.
+struct Watch {
+	/// The opens and when each one's next step is due. Weak: an open whose
+	/// `FifoOpen` and helper are gone is not looked at again.
+	due:  Mutex<Vec<(Instant, Weak<dyn Looked>)>>,
+	/// Notified when an open is added.
+	more: Condvar,
+}
+
+static WATCH: Watch = Watch { due: Mutex::new(Vec::new()), more: Condvar::new() };
+
+/// Whether the watch's thread runs: started by the first open looked at.
+static WATCHING: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+	thread::Builder::new()
+		.name("fifo-watch".to_owned())
+		.stack_size(64 << 10)
+		.spawn(|| WATCH.run())
+		.is_ok()
+});
+
+impl Watch {
+	/// Makes `open`'s first step due after `wait`; false when the watch's
+	/// thread could not be started, so nothing looks at it.
+	fn add(&self, open: Weak<dyn Looked>, wait: Duration) -> bool {
+		if !*WATCHING {
+			return false;
+		}
+		self.due.lock().push((Instant::now() + wait, open));
+		self.more.notify_one();
+		true
+	}
+
+	/// The watch's thread: the steps due, in turn, without the list's lock.
+	fn run(&self) {
+		let mut due = self.due.lock();
+		loop {
+			let now = Instant::now();
+			let mut ready = Vec::new();
+			due.retain(|(at, open)| {
+				let now_due = *at <= now;
+				if now_due {
+					ready.push(open.clone());
+				}
+				!now_due
+			});
+			if ready.is_empty() {
+				match due.iter().map(|(at, _)| *at).min() {
+					Some(at) => {
+						self.more.wait_until(&mut due, at);
+					},
+					None => self.more.wait(&mut due),
+				}
+				continue;
+			}
+			let again: Vec<_> = MutexGuard::unlocked(&mut due, || {
+				ready
+					.into_iter()
+					.filter_map(|open| {
+						let open = open.upgrade()?;
+						let wait = open.step()?;
+						Some((Instant::now() + wait, Arc::downgrade(&open)))
+					})
+					.collect()
+			});
+			due.extend(again);
+		}
+	}
+}
+
+/// Helpers a drop left after the look took their open, that have not ended
+/// ([`FifoOpen`]): on gVisor each is a thread asleep in `open(2)` until a
+/// writer of its FIFO comes, if one ever does, or one on its way to its last
+/// check, where it ends.
+static LEFT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The most helpers left at once: past it a read-only open is not looked at
+/// ([`FifoOpen::start_reading`] then opens as [`FifoOpen::start`]), so no
+/// more are left. Each holds a 64 KiB stack and its open's pin (an `O_PATH`
+/// descriptor on Linux), no end of the FIFO, until its `open(2)` returns.
+pub const MAX_LEFT: usize = 64;
+
+/// Whether a read-only open may be looked at with `left` helpers left.
+const fn may_look(left: usize) -> bool {
+	left < MAX_LEFT
+}
+
+/// Whether this process runs under gVisor, read once: the release uname(2)
+/// gives ends in `-gvisor` ([`gvisor_release`]). gVisor gives
+/// `4.19.0-gvisor` (`5.15.0-gvisor` with RDMA) since google/gvisor@ee08a593,
+/// and `/proc/version` repeats that release with no other mark of gVisor, so
+/// it adds nothing; uname needs no `/proc`. Older gVisor gives `4.4.0` and is
+/// not found: its read opens are not looked at, as before.
+fn on_gvisor() -> bool {
+	static ON_GVISOR: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+		let mut name = std::mem::MaybeUninit::<libc::utsname>::uninit();
+		// SAFETY: uname fills the struct it is handed, which outlives the call.
+		if unsafe { libc::uname(name.as_mut_ptr()) } != 0 {
+			return false;
+		}
+		// SAFETY: uname succeeded, so it filled the struct.
+		let name = unsafe { name.assume_init() };
+		// SAFETY: uname's `release` is a NUL-terminated string in the struct.
+		let release = unsafe { CStr::from_ptr(name.release.as_ptr()) };
+		gvisor_release(release.to_bytes())
+	});
+	*ON_GVISOR
+}
+
+/// Whether a kernel release uname(2) gives is gVisor's: it ends in
+/// `-gvisor`, as a distribution's kernel ends in `-generic` or `-azure`.
+fn gvisor_release(release: &[u8]) -> bool {
+	release.ends_with(b"-gvisor")
 }
 
 /// What an open and its helper share.
@@ -165,10 +345,23 @@ struct Slot<T> {
 	in_open:   bool,
 	/// The helper has ended.
 	exited:    bool,
+	/// The helper returned from `open(2)`.
+	returned:  bool,
+	/// A helper left by a rescued open counts until it ends.
+	counted:   bool,
+	/// The look provided the result rather than the helper.
+	rescued:   bool,
+	look:      Option<Look<T>>,
+	/// A look step is outside the lock; drop waits for it.
+	looking:   bool,
+	#[cfg(test)]
+	looks:     usize,
 	/// Test hook: after its check, the helper waits until the drop is about
 	/// to join it.
 	#[cfg(test)]
 	hold:      bool,
+	#[cfg(test)]
+	hold_long: bool,
 	/// Test hook: the drop holds its end of the FIFO and is about to join the
 	/// helper.
 	#[cfg(test)]
@@ -186,6 +379,16 @@ struct Slot<T> {
 	/// helper a test holds stops holding.
 	#[cfg(test)]
 	left:      bool,
+	#[cfg(test)]
+	stuck:     bool,
+	#[cfg(test)]
+	stay:      bool,
+	#[cfg(test)]
+	first:     Option<Duration>,
+	#[cfg(test)]
+	pause:     bool,
+	#[cfg(test)]
+	paused:    bool,
 }
 
 impl<T> Default for Slot<T> {
@@ -200,8 +403,17 @@ impl<T> Default for Slot<T> {
 			#[cfg(test)]
 			in_open:                false,
 			exited:                 false,
+			returned:               false,
+			counted:                false,
+			rescued:                false,
+			look:                   None,
+			looking:                false,
+			#[cfg(test)]
+			looks:                  0,
 			#[cfg(test)]
 			hold:                   false,
+			#[cfg(test)]
+			hold_long:              false,
 			#[cfg(test)]
 			joining:                false,
 			#[cfg(test)]
@@ -210,7 +422,24 @@ impl<T> Default for Slot<T> {
 			peer_held:              None,
 			#[cfg(test)]
 			left:                   false,
+			#[cfg(test)]
+			stuck:                  false,
+			#[cfg(test)]
+			stay:                   false,
+			#[cfg(test)]
+			first:                  None,
+			#[cfg(test)]
+			pause:                  false,
+			#[cfg(test)]
+			paused:                 false,
 		}
+	}
+}
+
+impl<T> Slot<T> {
+	/// Whether the open has ended for the look.
+	const fn over(&self) -> bool {
+		self.result.is_some() || self.finished || self.cancelled || self.returned || self.exited
 	}
 }
 
@@ -382,13 +611,11 @@ impl FifoName {
 		})
 	}
 
-	/// Opens the FIFO at the name for reading and writing without blocking.
-	fn open_both_ends(&self) -> io::Result<fs::File> {
+	/// Open the name without waiting, with the given access mode.
+	fn open_without_wait(&self, access: libc::c_int) -> io::Result<fs::File> {
 		let (dir, name, follow) = self.dir_and_name()?;
-		let flags = libc::O_RDWR
-			| libc::O_NONBLOCK
-			| libc::O_CLOEXEC
-			| if follow { 0 } else { libc::O_NOFOLLOW };
+		let flags =
+			access | libc::O_NONBLOCK | libc::O_CLOEXEC | if follow { 0 } else { libc::O_NOFOLLOW };
 		// SAFETY: `name` is NUL-terminated.
 		let raw = unsafe { libc::openat(dir, name.as_ptr(), flags) };
 		if raw < 0 {
@@ -463,16 +690,19 @@ impl Node {
 		}
 	}
 
-	/// Opens the pinned FIFO for reading and writing without blocking: the
-	/// drop's peer. Through the pin's `/proc/self/fd/N`, else by name while
-	/// the name names the pinned FIFO. `None` when nothing is pinned, or
-	/// when the open fails or reaches another file.
+	/// The drop's peer, opened without waiting.
 	fn peer(&self) -> Option<fs::File> {
+		self.open_pinned(libc::O_RDWR)
+	}
+
+	/// Open the pinned FIFO without waiting: a read end for the look, a
+	/// write end to wake its helper, or both for the drop's peer.
+	fn open_pinned(&self, access: libc::c_int) -> Option<fs::File> {
 		let pin = self.pin.as_ref()?;
 		let peer = if let Some(reopen) = &self.reopen {
 			fs::OpenOptions::new()
-				.read(true)
-				.write(true)
+				.read(access != libc::O_WRONLY)
+				.write(access != libc::O_RDONLY)
 				.custom_flags(libc::O_NONBLOCK)
 				.open(reopen)
 				.ok()?
@@ -481,11 +711,20 @@ impl Node {
 				return None;
 			}
 			#[cfg(test)]
-			hooks::run_before_peer_open(self.name.path());
-			self.name.open_both_ends().ok()?
+			if access == libc::O_RDWR {
+				hooks::run_before_peer_open(self.name.path());
+			}
+			self.name.open_without_wait(access).ok()?
 		};
 		// A peer of another FIFO is closed at once.
 		pin.is(peer.as_fd()).then_some(peer)
+	}
+
+	/// Whether a thread with an empty private descriptor table can reach
+	/// this FIFO, through the pin's procfs path or a plain path.
+	#[cfg(target_os = "linux")]
+	const fn peer_needs_no_descriptor(&self) -> bool {
+		self.reopen.is_some() || matches!(self.name, FifoName::Path { .. })
 	}
 
 	/// Whether the drop keeps waiting for a helper that opens the name: while
@@ -527,7 +766,43 @@ impl<T: TruncateRegular + Send + 'static> FifoOpen<T> {
 	where
 		F: FnOnce(&Path, bool) -> io::Result<T> + Send + 'static,
 	{
-		Self::start_node(Node { truncates, ..Node::new(path, meta, nofollow, creates) }, open)
+		Self::start_node(Node { truncates, ..Node::new(path, meta, nofollow, creates) }, open, None)
+	}
+
+	/// [`FifoOpen::start`] for a read-only open, which truncates nothing,
+	/// that under gVisor ([`on_gvisor`]) does not depend on its `open(2)`
+	/// being woken (see [`FifoOpen`]): a read end the look finds is made the
+	/// open's result by `adopt`. Elsewhere it is [`FifoOpen::start`].
+	pub fn start_reading<F, A>(
+		path: &Path,
+		meta: &fs::Metadata,
+		nofollow: bool,
+		creates: bool,
+		open: F,
+		adopt: A,
+	) -> Self
+	where
+		F: FnOnce(&Path, bool) -> io::Result<T> + Send + 'static,
+		A: FnOnce(fs::File) -> io::Result<T> + Send + 'static,
+	{
+		Self::start_reading_on(path, meta, nofollow, creates, open, adopt, on_gvisor())
+	}
+
+	/// [`FifoOpen::start_reading`] as on gVisor (`gvisor`) or elsewhere.
+	fn start_reading_on<F, A>(
+		path: &Path,
+		meta: &fs::Metadata,
+		nofollow: bool,
+		creates: bool,
+		open: F,
+		adopt: A,
+		gvisor: bool,
+	) -> Self
+	where
+		F: FnOnce(&Path, bool) -> io::Result<T> + Send + 'static,
+		A: FnOnce(fs::File) -> io::Result<T> + Send + 'static,
+	{
+		Self::start_node(Node::new(path, meta, nofollow, creates), open, looked_at(adopt, gvisor))
 	}
 
 	/// Starts opening the FIFO pinned as `pin` (`None`: nothing was pinned,
@@ -548,15 +823,41 @@ impl<T: TruncateRegular + Send + 'static> FifoOpen<T> {
 	where
 		F: FnOnce(&Path, bool) -> io::Result<T> + Send + 'static,
 	{
-		Self::start_node(Node { truncates, ..Node::pinned(pin, name, creates) }, open)
+		Self::start_node(Node { truncates, ..Node::pinned(pin, name, creates) }, open, None)
 	}
 
-	fn start_node<F>(node: Node, open: F) -> Self
+	/// [`FifoOpen::start_pinned`] for a read-only open, which truncates
+	/// nothing, that under gVisor does not depend on its `open(2)` being
+	/// woken, as [`FifoOpen::start_reading`]. With no pin nothing identifies
+	/// the FIFO, so it is not looked at.
+	pub(crate) fn start_pinned_reading<F, A>(
+		pin: Option<FifoPin>,
+		name: FifoName,
+		creates: bool,
+		open: F,
+		adopt: A,
+	) -> Self
+	where
+		F: FnOnce(&Path, bool) -> io::Result<T> + Send + 'static,
+		A: FnOnce(fs::File) -> io::Result<T> + Send + 'static,
+	{
+		Self::start_node(Node::pinned(pin, name, creates), open, looked_at(adopt, on_gvisor()))
+	}
+
+	fn start_node<F>(node: Node, open: F, adopt: Option<Adopt<T>>) -> Self
 	where
 		F: FnOnce(&Path, bool) -> io::Result<T> + Send + 'static,
 	{
 		let node = Arc::new(node);
-		let shared = Arc::new(Shared { slot: Mutex::new(Slot::default()), done: Condvar::new() });
+		let look = adopt
+			.filter(|_| {
+				node.pin.is_some() && may_look(LEFT.load(std::sync::atomic::Ordering::Relaxed))
+			})
+			.map(|adopt| Look::new(Arc::clone(&node), adopt));
+		let shared = Arc::new(Shared {
+			slot: Mutex::new(Slot { look, ..Slot::default() }),
+			done: Condvar::new(),
+		});
 		let helper = match spawn_helper(Arc::clone(&shared), &node, open) {
 			Ok(helper) => Some(helper),
 			Err(e) => {
@@ -569,6 +870,164 @@ impl<T: TruncateRegular + Send + 'static> FifoOpen<T> {
 		};
 		Self { shared, node, helper }
 	}
+}
+/// The look's `adopt` for a read-only open: only on gVisor (`gvisor`).
+fn looked_at<T, A>(adopt: A, gvisor: bool) -> Option<Adopt<T>>
+where
+	A: FnOnce(fs::File) -> io::Result<T> + Send + 'static,
+{
+	gvisor.then(|| Box::new(adopt) as Adopt<T>)
+}
+
+impl<T: Send + 'static> Looked for Shared<T> {
+	/// While the helper is in `open(2)`: a look ([`Shared::look`]). Once the
+	/// look took the open: a wake-up of the helper ([`Shared::wake`]).
+	fn step(&self) -> Option<Duration> {
+		let waking = self.slot.lock().look.as_ref()?.adopt.is_none();
+		if waking { self.wake() } else { self.look() }
+	}
+}
+
+impl<T: Send + 'static> Shared<T> {
+	/// One look: the look's read end of the pinned FIFO (opened by the first
+	/// look) is asked how many bytes wait in the FIFO. None: the end is kept,
+	/// and the next look is due twice as late, up to [`LAST_PROBE`]. Some: a
+	/// writer came, so the end, made blocking, becomes the open's result
+	/// through `adopt`, and the wake-ups of the helper start. Over once the
+	/// open is.
+	fn look(&self) -> Option<Duration> {
+		let (node, held) = {
+			let mut s = self.slot.lock();
+			let over = s.over();
+			let look = s.look.as_mut()?;
+			if over {
+				drop(look.held.take());
+				return None;
+			}
+			let node = Arc::clone(&look.node);
+			let held = look.held.take();
+			#[cfg(test)]
+			{
+				s.looks += 1;
+			}
+			s.looking = true;
+			(node, held)
+		};
+		let held = held.or_else(|| node.open_pinned(libc::O_RDONLY));
+		#[cfg(test)]
+		{
+			let mut s = self.slot.lock();
+			while s.pause {
+				s.paused = true;
+				self.done.wait_for(&mut s, Duration::from_millis(10));
+			}
+			s.paused = false;
+		}
+		let found = held
+			.as_ref()
+			.is_some_and(|end| bytes_wait(end) && made_blocking(end));
+		let mut s = self.slot.lock();
+		let over = s.over();
+		if !found || over {
+			// Kept for the next look; closed under the lock once the open is
+			// over.
+			let wait = match s.look.as_mut() {
+				Some(look) if !over => {
+					look.held = held;
+					look.wait = (look.wait * 2).min(LAST_PROBE);
+					Some(look.wait)
+				},
+				_ => {
+					drop(held);
+					None
+				},
+			};
+			s.looking = false;
+			drop(s);
+			self.done.notify_all();
+			return wait;
+		}
+		let adopt = s.look.as_mut().and_then(|look| look.adopt.take());
+		drop(s);
+		// Still `looking`: a drop waits for this step, so the end never
+		// outlives it.
+		let adopted = held.zip(adopt).map(|(end, adopt)| adopt(end));
+		let mut s = self.slot.lock();
+		s.looking = false;
+		let (wait, waker) = match adopted {
+			Some(Ok(result)) if !s.over() => {
+				s.result = Some(Ok(result));
+				s.rescued = true;
+				if let Some(look) = s.look.as_mut() {
+					look.wakes = WAKES;
+				}
+				(Some(Duration::ZERO), s.waker.take())
+			},
+			// The open ended meanwhile, or the end was not adopted: what the
+			// look got is closed.
+			other => {
+				drop(other);
+				(None, None)
+			},
+		};
+		drop(s);
+		self.done.notify_all();
+		if let Some(w) = waker {
+			w.wake();
+		}
+		wait
+	}
+
+	/// One wake-up of a helper still in `open(2)` once the look took the
+	/// open: a write end of the pinned FIFO that does not wait, opened and
+	/// closed (the helper is a reader, so the open succeeds). At most
+	/// [`WAKES`], [`WAKE_GAP`] apart, until the helper's `open(2)` returns,
+	/// the helper ends or the open is dropped. A helper gVisor leaves asleep
+	/// each time stays until a writer comes, then closes what it gets.
+	fn wake(&self) -> Option<Duration> {
+		let node = {
+			let mut s = self.slot.lock();
+			if s.returned || s.exited || s.cancelled {
+				return None;
+			}
+			let look = s.look.as_mut()?;
+			look.wakes = look.wakes.checked_sub(1)?;
+			let node = Arc::clone(&look.node);
+			s.looking = true;
+			node
+		};
+		drop(node.open_pinned(libc::O_WRONLY));
+		let mut s = self.slot.lock();
+		s.looking = false;
+		let more = !s.returned
+			&& !s.exited
+			&& !s.cancelled
+			&& s.look.as_ref().is_some_and(|look| look.wakes > 0);
+		drop(s);
+		self.done.notify_all();
+		more.then_some(WAKE_GAP)
+	}
+}
+
+/// Whether bytes wait in the FIFO `end` reads.
+fn bytes_wait(end: &fs::File) -> bool {
+	use std::os::fd::AsRawFd as _;
+	let mut waiting: libc::c_int = 0;
+	// SAFETY: FIONREAD writes one int through the pointer, which outlives the
+	// call; the descriptor is `end`'s, open.
+	let asked = unsafe { libc::ioctl(end.as_raw_fd(), libc::FIONREAD as _, &raw mut waiting) };
+	asked >= 0 && waiting > 0
+}
+
+/// Makes `end` blocking, as the helper's open would leave it; false when it
+/// cannot.
+fn made_blocking(end: &fs::File) -> bool {
+	use std::os::fd::AsRawFd as _;
+	let fd = end.as_raw_fd();
+	// SAFETY: F_GETFL reads the status flags of our own open descriptor.
+	let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+	// SAFETY: F_SETFL sets the status flags of our own open descriptor.
+	flags >= 0 && unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } >= 0
 }
 
 /// What a FIFO open's `open` returns: a file its helper can truncate.
@@ -618,23 +1077,43 @@ impl<T> FifoOpen<T> {
 
 	/// The open's result, once the helper has it or `timeout` has passed.
 	pub fn wait_for(&mut self, timeout: Duration) -> Option<io::Result<T>> {
+		let deadline = Instant::now() + timeout;
 		let mut s = self.shared.slot.lock();
-		if s.result.is_none() {
-			self.shared.done.wait_for(&mut s, timeout);
-		}
+		while s.result.is_none() && !self.shared.done.wait_until(&mut s, deadline).timed_out() {}
 		let result = s.result.take();
 		s.finished |= result.is_some();
 		result
 	}
 }
 
-/// Marks the helper ended when it returns or unwinds.
+/// Marks the helper ended when it returns or unwinds. A helper the drop
+/// left before its last check ends here without an `open(2)`: it stops
+/// counting in [`LEFT`] here.
 struct Exit<T>(Arc<Shared<T>>);
 
 impl<T> Drop for Exit<T> {
 	fn drop(&mut self) {
-		self.0.slot.lock().exited = true;
+		{
+			let mut s = self.0.slot.lock();
+			s.exited = true;
+			stop_counting(&mut s);
+		}
 		self.0.done.notify_all();
+	}
+}
+
+/// The helper is out of `open(2)`: a helper the drop left stops counting in
+/// [`LEFT`].
+fn helper_returned<T>(s: &mut Slot<T>) {
+	s.returned = true;
+	stop_counting(s);
+}
+
+/// A helper the drop left ([`Slot::counted`]) stops counting in [`LEFT`].
+fn stop_counting<T>(s: &mut Slot<T>) {
+	if s.counted {
+		s.counted = false;
+		LEFT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
 	}
 }
 
@@ -673,7 +1152,7 @@ where
 			let _end = hooks::End(name);
 			#[cfg(test)]
 			let after = seam::before_open();
-			let node = {
+			let (node, first) = {
 				let mut s = shared.slot.lock();
 				// Not cancelled: the open has not been dropped, so its node
 				// is still there to take.
@@ -687,14 +1166,26 @@ where
 					return;
 				};
 				s.opening = true;
-				node
+				#[cfg(test)]
+				{
+					if let (Some(first), Some(look)) = (s.first, s.look.as_mut()) {
+						look.wait = first;
+					}
+				}
+				let first = s.look.as_ref().map(|look| look.wait);
+				(node, first)
 			};
+			if let Some(first) = first
+				&& !WATCH.add(Arc::downgrade(&shared) as Weak<dyn Looked>, first)
+			{
+				shared.slot.lock().look = None;
+			}
 			#[cfg(test)]
 			{
 				let seam_hold = seam::reached_after_check();
 				let held = || {
 					let s = shared.slot.lock();
-					(s.hold || seam_hold) && !s.joining && !s.left
+					(s.hold || seam_hold) && (s.hold_long || (!s.joining && !s.left))
 				};
 				while held() {
 					thread::yield_now();
@@ -704,6 +1195,23 @@ where
 					let peer_held = probe(node.path());
 					shared.slot.lock().peer_held = Some(peer_held);
 					if !peer_held {
+						return;
+					}
+				}
+				if shared.slot.lock().stuck {
+					let asleep = fs::OpenOptions::new()
+						.read(true)
+						.custom_flags(libc::O_NONBLOCK)
+						.open(node.path());
+					let mut s = shared.slot.lock();
+					while (s.result.is_none() && !s.finished && !s.cancelled) || s.stay {
+						shared.done.wait_for(&mut s, Duration::from_millis(10));
+					}
+					let cancelled = s.cancelled;
+					drop(s);
+					drop(asleep);
+					if cancelled {
+						helper_returned(&mut shared.slot.lock());
 						return;
 					}
 				}
@@ -735,9 +1243,12 @@ where
 				after(opened.is_ok());
 			}
 			let mut s = shared.slot.lock();
-			if s.cancelled {
-				// A helper whose open was dropped, or that the drop has left:
-				// what it opened is closed here, unchanged.
+			helper_returned(&mut s);
+			if let Some(look) = s.look.as_mut() {
+				drop(look.held.take());
+			}
+			if s.cancelled || s.result.is_some() || s.finished {
+				// An open dropped or taken over by the look closes this end.
 				return;
 			}
 			// The caller's `O_TRUNC` for an open of the name, applied under
@@ -833,6 +1344,12 @@ fn restore_mask(old: &libc::sigset_t) {
 	}
 }
 
+/// How long a drop waits for a helper the look took the open from to return
+/// from its `open(2)` once the drop's own end is open: gVisor left it asleep
+/// through its writer and the look's wake-ups, and may leave it asleep
+/// through this one too ([`FifoOpen`]).
+const RESCUED_JOIN: Duration = Duration::from_millis(100);
+
 impl<T> Drop for FifoOpen<T> {
 	/// See [`FifoOpen`]. A result the helper stored that was not taken is
 	/// closed, and a helper that has not passed its check of the cancel opens
@@ -846,25 +1363,59 @@ impl<T> Drop for FifoOpen<T> {
 	///   the peer is open, and, while it waits, once the name names another file
 	///   or [`LEAVE_AFTER`] has passed.
 	///
+	/// A helper the look took the open from ([`FifoOpen::start_reading`]) is
+	/// released even when the open's result was taken, and is waited for
+	/// only while it returns within [`RESCUED_JOIN`] once the peer is open;
+	/// else it is left, and counts in [`LEFT`] until it ends. On Linux a
+	/// writer's open wakes the helper, so a look does not take the open.
+	///
 	/// A helper it leaves opens nothing if it has not passed its last check.
 	/// One in `open(2)` of the pinned FIFO is completed by the peer, where
 	/// there is one, and closes what it got, maybe a moment after the drop
 	/// returned; with no peer it waits until the FIFO's other end opens. One
 	/// in `open(2)` of another FIFO waits there. Those helpers aside, the drop
-	/// leaves no end of the FIFO behind once it returns.
+	/// leaves no end of the FIFO behind once it returns: a step of the look
+	/// in flight ends first, none starts after it, and the look's end is
+	/// closed.
 	fn drop(&mut self) {
-		{
+		self.release();
+		let mut s = self.shared.slot.lock();
+		s.cancelled = true;
+		while s.looking {
+			self.shared.done.wait(&mut s);
+		}
+		// Release the look's pin as well: a helper not past its first check
+		// holds the node only weakly and must not retain its descriptors.
+		drop(s.look.take());
+	}
+}
+
+impl<T> FifoOpen<T> {
+	/// The drop's release of the helper ([`FifoOpen`]'s `Drop`).
+	fn release(&mut self) {
+		let rescued = {
 			let mut s = self.shared.slot.lock();
-			if s.finished {
+			// A taken result leaves nothing to release, but for a helper whose
+			// open the look took.
+			if s.finished && !s.rescued {
 				return;
 			}
 			s.cancelled = true;
 			let unclaimed = s.result.take();
-			if unclaimed.is_some() || !s.opening {
+			if (unclaimed.is_some() && !s.rescued) || !s.opening {
 				return;
 			}
+			s.rescued
+		};
+		// A helper the look took the open from that is out of `open(2)` ends
+		// at once, closing what it got.
+		if rescued && self.shared.slot.lock().returned {
+			if let Some(helper) = self.helper.take() {
+				let _ = helper.join();
+			}
+			return;
 		}
-		let peer = self.node.peer();
+		let peer = Peer::open(&self.node);
 		#[cfg(test)]
 		seam::after_release(peer.is_some());
 		let (Some(peer), Some(helper)) = (peer, self.helper.take()) else {
@@ -882,12 +1433,131 @@ impl<T> Drop for FifoOpen<T> {
 			self.shared.slot.lock().joining = true;
 			hooks::run_when_joining(self.node.name.path());
 		}
+		if rescued {
+			let deadline = Instant::now() + RESCUED_JOIN;
+			let mut s = self.shared.slot.lock();
+			while !s.returned
+				&& !s.exited
+				&& !self.shared.done.wait_until(&mut s, deadline).timed_out()
+			{}
+			if !s.returned && !s.exited {
+				s.counted = true;
+				LEFT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+				drop(s);
+				self.leave();
+				return;
+			}
+		}
 		if by_name && !self.wait_by_name() {
 			self.leave();
 			return;
 		}
 		let _ = helper.join();
 		drop(peer);
+	}
+}
+
+/// The drop's own end of the FIFO ([`Node::peer`]), held until the helper
+/// has ended or been left.
+///
+/// On Linux it is opened and held on a thread of its own, whose descriptor
+/// table is its own and starts empty (`close_range` with
+/// `CLOSE_RANGE_UNSHARE`). A process another thread forks copies that
+/// thread's table, so it gets no copy of this end. A copy would outlive the
+/// drop in the child, until its `exec` or its exit: the FIFO's next reader
+/// would then open against it as against a writer and read end of file once
+/// it closed, and the next real writer would wait for a reader that has gone.
+/// The table starts empty, so the thread holds no copy of another descriptor
+/// of the process either. `/proc/self/fd/N` still reaches the pin there: it
+/// goes by the table of the process's first thread. Where that table cannot
+/// be had or serve (off Linux, a thread that cannot start, a kernel or filter
+/// without `close_range`'s unshare, a FIFO reached only through a directory's
+/// descriptor: `Node::peer_needs_no_descriptor`), the end is opened and
+/// held on the dropping thread, open to such a fork.
+enum Peer {
+	/// Held on its own thread; dropping it closes it there and waits.
+	Private { release: Option<mpsc::Sender<()>>, thread: Option<thread::JoinHandle<()>> },
+	/// Held in the process's descriptor table.
+	Shared { _end: fs::File },
+}
+
+impl Peer {
+	/// Opens the drop's end of `node`; `None` as for [`Node::peer`].
+	fn open(node: &Arc<Node>) -> Option<Self> {
+		#[cfg(target_os = "linux")]
+		if node.peer_needs_no_descriptor()
+			&& let Ok(held) = Self::private(node)
+		{
+			return held;
+		}
+		node.peer().map(|end| Self::Shared { _end: end })
+	}
+
+	/// [`Peer::open`] on a thread with a private, empty descriptor table;
+	/// `Err` when that table cannot be had.
+	#[cfg(target_os = "linux")]
+	fn private(node: &Arc<Node>) -> Result<Option<Self>, ()> {
+		/// `CLOSE_RANGE_UNSHARE` (`<linux/close_range.h>`): the caller's
+		/// descriptor table is unshared before the range is closed, and the
+		/// kernel copies none of the range into the new table.
+		const CLOSE_RANGE_UNSHARE: libc::c_uint = 1 << 1;
+		let (opened_tx, opened_rx) = mpsc::channel::<Option<bool>>();
+		let (release, released) = mpsc::channel::<()>();
+		let node = Arc::clone(node);
+		let thread = thread::Builder::new()
+			.name("fifo-release".to_owned())
+			.stack_size(64 << 10)
+			.spawn(move || {
+				// SAFETY: close_range takes scalars; it gives this thread a
+				// descriptor table of its own and closes nothing of the
+				// process's.
+				let own = unsafe {
+					libc::syscall(
+						libc::SYS_close_range,
+						0 as libc::c_uint,
+						libc::c_uint::MAX,
+						CLOSE_RANGE_UNSHARE,
+					)
+				} == 0;
+				if !own {
+					let _ = opened_tx.send(None);
+					return;
+				}
+				let peer = node.peer();
+				if opened_tx.send(Some(peer.is_some())).is_ok() && peer.is_some() {
+					// Until the drop is done with it: the sender's drop ends
+					// the wait.
+					let _ = released.recv();
+				}
+				drop(peer);
+			})
+			.map_err(|_| ())?;
+		match opened_rx.recv() {
+			Ok(Some(true)) => {
+				Ok(Some(Self::Private { release: Some(release), thread: Some(thread) }))
+			},
+			Ok(Some(false)) => {
+				let _ = thread.join();
+				Ok(None)
+			},
+			Ok(None) | Err(_) => {
+				let _ = thread.join();
+				Err(())
+			},
+		}
+	}
+}
+
+impl Drop for Peer {
+	/// Closes the end; a private one is closed by its thread, which this
+	/// waits for, so the end is closed once the drop returns.
+	fn drop(&mut self) {
+		if let Self::Private { release, thread } = self {
+			release.take();
+			if let Some(thread) = thread.take() {
+				let _ = thread.join();
+			}
+		}
 	}
 }
 
@@ -1169,7 +1839,7 @@ pub(crate) mod hooks {
 #[cfg(test)]
 mod tests {
 	use std::{
-		io::Read,
+		io::{Read, Write},
 		os::unix::ffi::OsStrExt,
 		sync::atomic::{AtomicUsize, Ordering},
 	};
@@ -1260,10 +1930,652 @@ mod tests {
 	}
 
 	fn helper(path: &Path, slot: Slot<fs::File>, creates: bool, open: Open) -> FifoOpen<fs::File> {
+		started(path, slot, creates, open, false)
+	}
+
+	/// A read-only open of `path` that looks for a writer its helper missed
+	/// ([`FifoOpen::start_reading`]), its slot starting as `slot`.
+	fn reading(path: &Path, slot: Slot<fs::File>) -> FifoOpen<fs::File> {
+		started(path, slot, false, read_end, true)
+	}
+
+	fn started(
+		path: &Path,
+		slot: Slot<fs::File>,
+		creates: bool,
+		open: Open,
+		looked: bool,
+	) -> FifoOpen<fs::File> {
 		let node = Arc::new(Node::new(path, &fs::metadata(path).unwrap(), false, creates));
-		let shared = Arc::new(Shared { slot: Mutex::new(slot), done: Condvar::new() });
+		let adopt: Adopt<fs::File> = Box::new(Ok);
+		let look = looked.then(|| Look::new(Arc::clone(&node), adopt));
+		let shared =
+			Arc::new(Shared { slot: Mutex::new(Slot { look, ..slot }), done: Condvar::new() });
 		let helper = spawn_helper(Arc::clone(&shared), &node, open).unwrap();
 		FifoOpen { shared, node, helper: Some(helper) }
+	}
+
+	/// Waits at most 10 s until nothing but the test holds `shared`: the
+	/// helper has ended, and the watch holds the open only while one of its
+	/// steps runs.
+	fn released(shared: &Arc<Shared<fs::File>>) -> bool {
+		let deadline = std::time::Instant::now() + Duration::from_secs(10);
+		while Arc::strong_count(shared) > 1 {
+			if std::time::Instant::now() >= deadline {
+				return false;
+			}
+			thread::sleep(Duration::from_millis(1));
+		}
+		true
+	}
+
+	/// Reads `end` to its end of file: what it read, and when the end came.
+	fn drain(mut end: fs::File) -> (Vec<u8>, std::time::Instant) {
+		let mut got = Vec::new();
+		end.read_to_end(&mut got).unwrap();
+		(got, std::time::Instant::now())
+	}
+
+	/// Linux unchanged: a reader whose writer opens 2 s later waits for it,
+	/// as a plain open does. The looks meanwhile find no bytes and change
+	/// nothing: the result is the helper's.
+	#[test]
+	fn a_reader_waits_for_a_writer_two_seconds_late() {
+		let (_dir, path) = new_fifo();
+		let mut opened = reading(&path, Slot::default());
+		assert!(opened.wait_for(Duration::from_secs(2)).is_none(), "the open ended with no writer");
+		assert!(opened.shared.slot.lock().looks >= 3, "no look in 2 s");
+		let mut writer = fs::OpenOptions::new().write(true).open(&path).unwrap();
+		writer.write_all(b"x").unwrap();
+		let reader = opened
+			.wait_for(Duration::from_secs(10))
+			.expect("no result 10 s after the writer opened")
+			.unwrap();
+		drop(writer);
+		assert_eq!(drain(reader).0, b"x");
+		assert!(!opened.shared.slot.lock().rescued, "a look took the open");
+	}
+
+	/// Linux unchanged: a reader no writer comes for keeps waiting; the looks
+	/// change nothing, and the drop still ends both threads and leaves no end
+	/// of the FIFO.
+	#[test]
+	fn a_reader_with_no_writer_keeps_waiting() {
+		let (_dir, path) = new_fifo();
+		let mut opened = reading(&path, Slot::default());
+		assert!(opened.wait_for(Duration::from_secs(3)).is_none(), "the open ended with no writer");
+		assert!(opened.shared.slot.lock().looks >= 4, "no look in 3 s");
+		assert!(!opened.shared.slot.lock().rescued);
+		let shared = Arc::clone(&opened.shared);
+		drop(opened);
+		assert!(released(&shared), "the helper or the watch kept the open after the drop");
+		assert!(!has_reader(&path), "a reader is left");
+		assert!(!has_writer(&path), "a writer is left");
+	}
+
+	/// A release names gVisor by its `-gvisor` suffix only: gVisor's own
+	/// (also with RDMA) does, and Linux distributions' and older gVisor's
+	/// (`4.4.0`) do not.
+	#[test]
+	fn a_release_names_gvisor_by_its_suffix() {
+		for release in ["4.19.0-gvisor", "5.15.0-gvisor"] {
+			assert!(gvisor_release(release.as_bytes()), "{release} is gVisor's");
+		}
+		for release in ["6.8.0-1017-gcp", "6.12.0-generic", "4.4.0", "6.1.0-gvisor-like", ""] {
+			assert!(!gvisor_release(release.as_bytes()), "{release} is not gVisor's");
+		}
+	}
+
+	/// The probe gives this kernel's answer. The Jobs that run these tests set
+	/// `PI_VFS_TEST_KERNEL` to `gvisor` or `linux` from the pod's runtime, not
+	/// from uname; unset, nothing is checked.
+	#[test]
+	fn the_gvisor_probe_answers_for_this_kernel() {
+		let Ok(kernel) = std::env::var("PI_VFS_TEST_KERNEL") else {
+			eprintln!("UNKNOWN: PI_VFS_TEST_KERNEL is not set; nothing was checked");
+			return;
+		};
+		assert_eq!(on_gvisor(), kernel == "gvisor", "the probe, with PI_VFS_TEST_KERNEL={kernel}");
+	}
+
+	/// A read-only open is looked at on gVisor only.
+	#[test]
+	fn a_read_only_open_is_looked_at_only_on_gvisor() {
+		for gvisor in [false, true] {
+			let (_dir, path) = new_fifo();
+			let meta = fs::metadata(&path).unwrap();
+			let opened = FifoOpen::start_reading_on(&path, &meta, false, false, read_end, Ok, gvisor);
+			assert_eq!(
+				opened.shared.slot.lock().look.is_some(),
+				gvisor,
+				"on gVisor {gvisor}: the look"
+			);
+		}
+	}
+
+	/// A reader of `path` that holds bytes a writer wrote and left: `ab` waits
+	/// in the FIFO, which has no writer.
+	fn leftover(path: &Path) -> fs::File {
+		let other = fs::OpenOptions::new()
+			.read(true)
+			.custom_flags(libc::O_NONBLOCK)
+			.open(path)
+			.unwrap();
+		let mut writer = fs::OpenOptions::new()
+			.write(true)
+			.custom_flags(libc::O_NONBLOCK)
+			.open(path)
+			.unwrap();
+		writer.write_all(b"ab").unwrap();
+		drop(writer);
+		other
+	}
+
+	/// The kernel's rule the look must keep off gVisor: a plain blocking read
+	/// open of a FIFO that holds bytes another reader left, with no writer,
+	/// waits for a writer.
+	#[test]
+	fn a_plain_open_waits_though_another_reader_left_bytes() {
+		let (_dir, path) = new_fifo();
+		let other = leftover(&path);
+		let at = path.clone();
+		let (opened_tx, opened) = std::sync::mpsc::channel();
+		let reader = thread::spawn(move || {
+			let end = fs::OpenOptions::new().read(true).open(&at);
+			let _ = opened_tx.send(());
+			end
+		});
+		let waited = opened.recv_timeout(Duration::from_secs(1)).is_err();
+		let writer = fs::OpenOptions::new()
+			.write(true)
+			.custom_flags(libc::O_NONBLOCK)
+			.open(&path)
+			.unwrap();
+		let end = reader.join().unwrap();
+		drop((writer, end, other));
+		assert!(waited, "the plain open returned with no writer");
+	}
+
+	/// Off gVisor a read-only open keeps that rule: it waits for a writer
+	/// though bytes another reader left wait in the FIFO.
+	#[test]
+	fn off_gvisor_a_reader_waits_though_another_reader_left_bytes() {
+		let (_dir, path) = new_fifo();
+		let other = leftover(&path);
+		let meta = fs::metadata(&path).unwrap();
+		let mut opened = FifoOpen::start_reading_on(&path, &meta, false, false, read_end, Ok, false);
+		let took = opened.wait_for(Duration::from_secs(1)).is_some();
+		// A writer ends the open.
+		let writer = fs::OpenOptions::new()
+			.write(true)
+			.custom_flags(libc::O_NONBLOCK)
+			.open(&path)
+			.unwrap();
+		let end = if took {
+			None
+		} else {
+			opened.wait_for(Duration::from_secs(10))
+		};
+		drop((writer, end, opened, other));
+		assert!(!took, "the open ended with bytes another reader left, and no writer");
+	}
+
+	/// On gVisor that is the look's limit: the first look takes bytes another
+	/// reader left, with no writer.
+	#[test]
+	fn on_gvisor_a_look_takes_bytes_another_reader_left() {
+		let (_dir, path) = new_fifo();
+		let other = leftover(&path);
+		let meta = fs::metadata(&path).unwrap();
+		let mut opened = FifoOpen::start_reading_on(&path, &meta, false, false, read_end, Ok, true);
+		let end = opened
+			.wait_for(Duration::from_secs(10))
+			.expect("no look took the open in 10 s")
+			.unwrap();
+		assert!(opened.shared.slot.lock().rescued, "the result is not the look's");
+		drop((opened, other));
+		assert_eq!(drain(end).0, b"ab");
+	}
+
+	/// An open that ends within the look's first wait is not looked at.
+	/// The first wait is 10 s here (the `first` hook), so a loaded node that
+	/// holds the writer back past [`FIRST_PROBE`] does not fail it.
+	#[test]
+	fn an_open_that_ends_within_the_first_wait_is_not_looked_at() {
+		let (_dir, path) = new_fifo();
+		let slot = Slot { first: Some(Duration::from_secs(10)), ..Slot::default() };
+		let mut opened = reading(&path, slot);
+		thread::sleep(Duration::from_millis(20));
+		let writer = fs::OpenOptions::new().write(true).open(&path).unwrap();
+		let reader = opened
+			.wait_for(Duration::from_secs(10))
+			.expect("no result 10 s after the writer opened")
+			.unwrap();
+		assert_eq!(opened.shared.slot.lock().looks, 0, "the open was looked at");
+		drop((writer, reader));
+	}
+
+	/// A helper left asleep after its writer wrote (the `stuck` hook, as
+	/// gVisor leaves one) does not keep the open from its bytes: a look takes
+	/// the open with its end made blocking, as the helper's would be, and
+	/// the look's write opens wake the helper before the drop does; the
+	/// helper closes what it gets.
+	#[test]
+	fn a_look_takes_an_open_whose_helper_was_left_asleep() {
+		let (_dir, path) = new_fifo();
+		let mut opened = reading(&path, Slot { stuck: true, ..Slot::default() });
+		while !opened.shared.slot.lock().opening {
+			thread::yield_now();
+		}
+		// The stuck helper holds a read end, so this open does not wait.
+		let mut writer = loop {
+			match fs::OpenOptions::new()
+				.write(true)
+				.custom_flags(libc::O_NONBLOCK)
+				.open(&path)
+			{
+				Ok(writer) => break writer,
+				Err(e) if e.raw_os_error() == Some(libc::ENXIO) => thread::yield_now(),
+				Err(e) => panic!("{e}"),
+			}
+		};
+		writer.write_all(b"ab").unwrap();
+		drop(writer);
+		let reader = opened
+			.wait_for(Duration::from_secs(10))
+			.expect("no result 10 s after the writer wrote")
+			.unwrap();
+		assert!(opened.shared.slot.lock().rescued, "the result is not the look's");
+		// SAFETY: F_GETFL reads the status flags of the test's own descriptor.
+		let flags = unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&reader), libc::F_GETFL) };
+		assert!(
+			flags >= 0 && flags & libc::O_NONBLOCK == 0,
+			"the look's end does not block: flags {flags:#o}"
+		);
+		assert_eq!(drain(reader).0, b"ab");
+		// The look's write opens end the helper's `open(2)` before the drop,
+		// whose own end would end it too.
+		let deadline = std::time::Instant::now() + Duration::from_secs(10);
+		while !opened.shared.slot.lock().returned {
+			assert!(std::time::Instant::now() < deadline, "the look's wake-up did not end the open");
+			thread::sleep(Duration::from_millis(10));
+		}
+		let shared = Arc::clone(&opened.shared);
+		drop(opened);
+		assert!(shared.slot.lock().returned, "the helper is still asleep");
+		assert!(released(&shared), "the helper or the watch kept the open after the drop");
+	}
+
+	/// A drop that comes while a look has its end of the FIFO open (the
+	/// `pause` hook holds the look there) waits for that look, and the end
+	/// is closed when the drop returns.
+	#[test]
+	fn a_drop_waits_for_a_look_in_flight() {
+		let (_dir, path) = new_fifo();
+		let opened = reading(&path, Slot { pause: true, ..Slot::default() });
+		let shared = Arc::clone(&opened.shared);
+		let deadline = std::time::Instant::now() + Duration::from_secs(10);
+		while !shared.slot.lock().paused {
+			assert!(std::time::Instant::now() < deadline, "no look in 10 s");
+			thread::sleep(Duration::from_millis(1));
+		}
+		let (sent, dropped) = std::sync::mpsc::channel();
+		let dropper = thread::spawn(move || {
+			drop(opened);
+			let _ = sent.send(());
+		});
+		let waited = dropped.recv_timeout(Duration::from_millis(200)).is_err();
+		shared.slot.lock().pause = false;
+		shared.done.notify_all();
+		let ended = dropped.recv_timeout(Duration::from_secs(10)).is_ok();
+		dropper.join().unwrap();
+		let reader_left = has_reader(&path);
+		assert!(waited, "the drop did not wait for the look in flight");
+		assert!(ended, "the drop did not return once the look went on");
+		assert!(!reader_left, "the look's end outlived the drop");
+	}
+
+	/// The look's end goes once the helper's `open(2)` returns, not when the
+	/// open is dropped: once the caller closes the helper's end, a writer of
+	/// the FIFO has no reader and its write fails with `EPIPE`, as after a
+	/// plain open.
+	#[test]
+	fn the_looks_end_closes_when_the_helpers_open_returns() {
+		let (_dir, path) = new_fifo();
+		let mut opened = reading(&path, Slot::default());
+		let deadline = std::time::Instant::now() + Duration::from_secs(10);
+		while {
+			let s = opened.shared.slot.lock();
+			s.looks == 0 || s.looking
+		} {
+			assert!(std::time::Instant::now() < deadline, "no look in 10 s");
+			thread::sleep(Duration::from_millis(1));
+		}
+		assert!(
+			opened
+				.shared
+				.slot
+				.lock()
+				.look
+				.as_ref()
+				.is_some_and(|look| look.held.is_some()),
+			"the first look did not keep its end"
+		);
+		let mut writer = fs::OpenOptions::new()
+			.write(true)
+			.custom_flags(libc::O_NONBLOCK)
+			.open(&path)
+			.unwrap();
+		let reader = opened
+			.wait_for(Duration::from_secs(10))
+			.expect("no result 10 s after the writer opened")
+			.unwrap();
+		assert!(!opened.shared.slot.lock().rescued, "a look took the open");
+		drop(reader);
+		let wrote = writer.write_all(b"x");
+		drop((opened, writer));
+		assert_eq!(
+			wrote.as_ref().map_err(io::Error::kind).err(),
+			Some(io::ErrorKind::BrokenPipe),
+			"a write after the caller closed its end: {wrote:?}"
+		);
+	}
+
+	/// A writer the look's read end lets out of `open(2)` has a reader to
+	/// write to: the look keeps that end open until the open is over, and
+	/// the writer's bytes become the open's result. The helper here never
+	/// enters `open(2)` (the `hold` hook, as a helper thread descheduled
+	/// after its check), so the look's end is the FIFO's only reader. The
+	/// writer writes 200 ms after the first look let it go (at 50 ms), between
+	/// the looks at 150 ms and 350 ms.
+	#[test]
+	fn a_writer_the_look_lets_go_has_a_reader() {
+		let (_dir, path) = new_fifo();
+		let mut opened = reading(&path, Slot { hold: true, ..Slot::default() });
+		while !opened.shared.slot.lock().opening {
+			thread::yield_now();
+		}
+		let writer = thread::spawn(move || -> io::Result<()> {
+			// Waits for a reader: the look's end is the first.
+			let mut writer = fs::OpenOptions::new().write(true).open(&path)?;
+			thread::sleep(Duration::from_millis(200));
+			writer.write_all(b"a\n")
+		});
+		let wrote = writer.join().unwrap();
+		assert!(
+			wrote.is_ok(),
+			"the look let the writer go and closed its end before the helper was a reader: {wrote:?}"
+		);
+		let reader = opened
+			.wait_for(Duration::from_secs(10))
+			.expect("no result 10 s after the writer wrote")
+			.unwrap();
+		assert!(opened.shared.slot.lock().rescued, "the result is not the look's");
+		assert_eq!(drain(reader).0, b"a\n", "the writer's bytes are not the open's");
+	}
+
+	/// The looks of every open are made by one thread for the process, not
+	/// a thread per open: four opens that have each been looked at leave
+	/// one thread named `fifo-watch`.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn one_thread_looks_at_every_open() {
+		let fifos: Vec<_> = (0..4).map(|_| new_fifo()).collect();
+		let opens: Vec<_> = fifos
+			.iter()
+			.map(|(_, path)| reading(path, Slot::default()))
+			.collect();
+		for open in &opens {
+			let deadline = std::time::Instant::now() + Duration::from_secs(10);
+			while open.shared.slot.lock().looks == 0 {
+				assert!(std::time::Instant::now() < deadline, "an open was not looked at in 10 s");
+				thread::sleep(Duration::from_millis(10));
+			}
+		}
+		let watchers = fs::read_dir("/proc/self/task")
+			.unwrap()
+			.filter_map(|task| fs::read_to_string(task.ok()?.path().join("comm")).ok())
+			.filter(|comm| comm.trim_end() == "fifo-watch")
+			.count();
+		drop(opens);
+		assert_eq!(watchers, 1, "threads named fifo-watch while four opens are looked at");
+	}
+
+	/// Lets a helper the `stay` hook holds go when dropped, so a test that
+	/// fails before it lets the helper go fails instead of hanging in the
+	/// drop's join. It holds no reference that counts: tests count them.
+	struct LetGo(std::sync::Weak<Shared<fs::File>>);
+
+	impl Drop for LetGo {
+		fn drop(&mut self) {
+			if let Some(shared) = self.0.upgrade() {
+				shared.slot.lock().stay = false;
+				shared.done.notify_all();
+			}
+		}
+	}
+
+	/// A drop does not wait for a helper the look took the open from when the
+	/// drop's own end does not wake it either (the `stay` hook: gVisor leaves
+	/// it asleep): the drop returns within a second, and the helper, once it
+	/// returns, closes its end and leaves no reader.
+	#[test]
+	fn a_drop_leaves_a_helper_the_look_could_not_wake() {
+		let (_dir, path) = new_fifo();
+		let mut opened = reading(&path, Slot { stuck: true, stay: true, ..Slot::default() });
+		let _let_go = LetGo(Arc::downgrade(&opened.shared));
+		while !opened.shared.slot.lock().opening {
+			thread::yield_now();
+		}
+		// The stuck helper opens its read end after it set `opening`: until
+		// then a write open that does not wait fails with ENXIO.
+		let mut writer = loop {
+			match fs::OpenOptions::new()
+				.write(true)
+				.custom_flags(libc::O_NONBLOCK)
+				.open(&path)
+			{
+				Ok(writer) => break writer,
+				Err(e) if e.raw_os_error() == Some(libc::ENXIO) => thread::yield_now(),
+				Err(e) => panic!("{e}"),
+			}
+		};
+		writer.write_all(b"ab").unwrap();
+		drop(writer);
+		let reader = opened
+			.wait_for(Duration::from_secs(10))
+			.expect("no result 10 s after the writer wrote")
+			.unwrap();
+		assert!(opened.shared.slot.lock().rescued, "the result is not the look's");
+		let shared = Arc::clone(&opened.shared);
+		// The drop runs on its own thread: one that waits for the helper is
+		// released after 2 s (the helper let go), so the test fails instead of
+		// hanging.
+		let (sent, done) = std::sync::mpsc::channel();
+		let dropper = thread::spawn(move || {
+			drop(opened);
+			let _ = sent.send(());
+		});
+		let waited = done.recv_timeout(Duration::from_secs(2)).is_err();
+		// Read before the helper is let go: once it returns it stops counting.
+		let (returned_meanwhile, counted) = {
+			let s = shared.slot.lock();
+			(s.returned, s.counted)
+		};
+		shared.slot.lock().stay = false;
+		shared.done.notify_all();
+		dropper.join().unwrap();
+		assert!(!waited, "the drop waited for a helper that does not wake");
+		assert!(!returned_meanwhile, "the helper returned while it was held asleep");
+		assert!(counted, "the left helper is not counted");
+		let deadline = std::time::Instant::now() + Duration::from_secs(10);
+		while Arc::strong_count(&shared) > 1 {
+			assert!(std::time::Instant::now() < deadline, "the helper did not end once released");
+			thread::sleep(Duration::from_millis(10));
+		}
+		assert!(shared.slot.lock().returned);
+		assert!(!shared.slot.lock().counted, "the helper that returned still counts as left");
+		assert_eq!(drain(reader).0, b"ab");
+		assert!(!has_reader(&path), "a reader is left");
+	}
+
+	/// A helper the drop leaves counts in [`LEFT`] only until it ends, also
+	/// one the drop leaves before its last check, which ends without an
+	/// `open(2)`. The `hold` and `hold_long` hooks keep the helper after its
+	/// check of the cancel through the drop's wait of [`RESCUED_JOIN`], so
+	/// the drop leaves it; the count is read while it is held, then it is let
+	/// go. In a process of its own, so no other test's helper moves [`LEFT`]
+	/// meanwhile.
+	#[test]
+	fn a_helper_the_drop_leaves_stops_counting_when_it_ends() {
+		if crate::dir_handle::alone(
+			"fifo::tests::a_helper_the_drop_leaves_stops_counting_when_it_ends",
+		) {
+			return;
+		}
+		let left = || LEFT.load(std::sync::atomic::Ordering::Relaxed);
+		let before = left();
+		let (_dir, path) = new_fifo();
+		let mut opened = reading(&path, Slot { hold: true, hold_long: true, ..Slot::default() });
+		while !opened.shared.slot.lock().opening {
+			thread::yield_now();
+		}
+		// The helper is not in `open(2)`: the look's end lets this writer go.
+		let wp = path.clone();
+		let writer = thread::spawn(move || -> io::Result<()> {
+			let mut w = fs::OpenOptions::new().write(true).open(&wp)?;
+			w.write_all(b"a\n")
+		});
+		writer.join().unwrap().unwrap();
+		let reader = opened
+			.wait_for(Duration::from_secs(10))
+			.expect("no result 10 s after the writer wrote")
+			.unwrap();
+		assert!(opened.shared.slot.lock().rescued, "the look did not take the open");
+		let shared = Arc::clone(&opened.shared);
+		// The drop runs on its own thread: one that waits for the held helper
+		// is released after 5 s (the helper let go), so the test fails instead
+		// of hanging.
+		let (sent, done) = std::sync::mpsc::channel();
+		let dropper = thread::spawn(move || {
+			drop(opened);
+			let _ = sent.send(());
+		});
+		let waited = done.recv_timeout(Duration::from_secs(5)).is_err();
+		let during = left();
+		shared.slot.lock().hold_long = false;
+		dropper.join().unwrap();
+		assert!(!waited, "the drop waited for a helper held after its check");
+		assert_eq!(during, before + 1, "the drop did not leave the helper");
+		// A writer for a helper that goes on into `open(2)` once let go.
+		let wp = path;
+		thread::spawn(move || {
+			let _ = fs::OpenOptions::new().write(true).open(&wp);
+		});
+		let deadline = std::time::Instant::now() + Duration::from_secs(10);
+		while Arc::strong_count(&shared) > 1 {
+			assert!(std::time::Instant::now() < deadline, "the helper did not end once let go");
+			thread::sleep(Duration::from_millis(10));
+		}
+		drop(reader);
+		assert_eq!(left(), before, "a helper the drop left still counts in LEFT after it ended");
+	}
+
+	/// Past [`MAX_LEFT`] helpers left, a read-only open is not looked at, so
+	/// no more are left.
+	#[test]
+	fn no_look_past_the_left_helper_cap() {
+		assert!(may_look(0));
+		assert!(may_look(MAX_LEFT - 1));
+		assert!(!may_look(MAX_LEFT));
+	}
+
+	/// The look's wake-up of a helper left asleep ends no other reader of
+	/// the FIFO early: a reader waiting in `open(2)` for a writer that comes
+	/// 300 ms later gets all of that writer's bytes, and its end of file only
+	/// once the writer closed.
+	#[test]
+	fn a_look_ends_no_other_reader_before_its_writer() {
+		let (_dir, path) = new_fifo();
+		let other_path = path.clone();
+		let other =
+			thread::spawn(move || drain(fs::OpenOptions::new().read(true).open(&other_path).unwrap()));
+		let opened = reading(&path, Slot { stuck: true, ..Slot::default() });
+		thread::sleep(Duration::from_millis(300));
+		let mut writer = fs::OpenOptions::new().write(true).open(&path).unwrap();
+		writer.write_all(b"x").unwrap();
+		thread::sleep(Duration::from_millis(200));
+		writer.write_all(b"y").unwrap();
+		// Read before the close: the other reader's end of file may come
+		// before this thread runs again.
+		let closed = std::time::Instant::now();
+		drop(writer);
+		let (got, ended) = other.join().unwrap();
+		drop(opened);
+		assert!(ended >= closed, "the other reader read end of file before its writer closed");
+		assert!(!got.is_empty(), "the other reader got none of its writer's bytes");
+	}
+	/// A process another thread forks while the drop holds its end of the
+	/// FIFO gets no copy of that end. A copy outlived the drop in the child:
+	/// the FIFO's next reader opened against it as against a writer and read
+	/// end of file once the child ended, while the next real writer waited for
+	/// a reader for ever: omp-shell's `cat < f & kill %%; /bin/cat < f &` then
+	/// `echo hi > f`, while a sibling test forked. The child here is forked
+	/// from the dropping thread once the drop holds its end, and keeps what it
+	/// got until the test has looked at the FIFO. For a helper that opens the
+	/// pin, and one that opens the path (an open that creates).
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_process_forked_while_the_drop_holds_its_end_gets_no_copy_of_it() {
+		use std::{
+			io::Write as _,
+			os::fd::AsRawFd as _,
+			sync::atomic::{AtomicI32, Ordering},
+		};
+		for creates in [false, true] {
+			for (open, end_left, what) in [
+				(read_end as Open, has_writer as fn(&Path) -> bool, "writer"),
+				(write_end, has_reader, "reader"),
+			] {
+				let (_dir, path) = new_fifo();
+				let opened = helper(&path, Slot { hold: true, ..Slot::default() }, creates, open);
+				while !opened.shared.slot.lock().opening {
+					thread::yield_now();
+				}
+				let (go_r, mut go_w) = std::io::pipe().unwrap();
+				let child = Arc::new(AtomicI32::new(0));
+				let (child_pid, go) = (Arc::clone(&child), go_r.as_raw_fd());
+				hooks::when_joining(&path, move || {
+					// SAFETY: the child only reads one byte and exits, both
+					// async-signal-safe.
+					let pid = unsafe { libc::fork() };
+					if pid == 0 {
+						let mut byte = 0u8;
+						// SAFETY: reads one byte into a local from a descriptor
+						// the child holds.
+						unsafe {
+							libc::read(go, (&raw mut byte).cast(), 1);
+							libc::_exit(0);
+						}
+					}
+					child_pid.store(pid, Ordering::SeqCst);
+				});
+				drop(opened);
+				let pid = child.load(Ordering::SeqCst);
+				assert!(pid > 0, "creates {creates}: the hook did not fork: {pid}");
+				let left = end_left(&path);
+				go_w.write_all(&[1]).unwrap();
+				let mut status = 0;
+				// SAFETY: `pid` is this test's child; `status` is writable.
+				assert_eq!(unsafe { libc::waitpid(pid, &raw mut status, 0) }, pid, "waitpid");
+				drop(go_r);
+				assert!(
+					!left,
+					"creates {creates}: a {what} of the FIFO outlived the drop in a process forked \
+					 during it"
+				);
+			}
+		}
 	}
 
 	/// A helper that finds the open cancelled opens nothing: it ends

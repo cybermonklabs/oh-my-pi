@@ -612,7 +612,7 @@ impl PiHost {
 
 	/// Serve externals the paths `vfs` aliases: a `scheme://` argument,
 	/// program or working directory the filesystem backs with a host file is
-	/// handed to the external as that file (see [`PiHost::spawn`]).
+	/// handed to the external as that file (see `PiHost::spawn`).
 	pub fn set_vfs(&mut self, vfs: Option<crate::vfs::VfsFs>) {
 		// Each route reports to the filesystem it was registered for.
 		self.touch_active.close_routes();
@@ -699,8 +699,8 @@ impl crate::bash::Host for PiHost {
 	/// command lines), the other extras, the shells the engine runs itself
 	/// (`sh`, `bash`, `zsh`: [`loopback`]), the run's session commands
 	/// ([`crate::commands`], which the engine asks for before functions and
-	/// aliases: [`Self::preempts_functions`]), then `PATH`. A name with a slash
-	/// is only ever a path; `exec` searches `PATH` without asking.
+	/// aliases: [`crate::bash::Host::preempts_functions`]), then `PATH`. A name
+	/// with a slash is only ever a path; `exec` searches `PATH` without asking.
 	fn resolve(&mut self, name: &BStr, mode: ModeId, why: ResolveCtx) -> Resolved {
 		if why.has_slash {
 			return Resolved::NotFound;

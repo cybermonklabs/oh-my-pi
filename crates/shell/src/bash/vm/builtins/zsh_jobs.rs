@@ -364,20 +364,22 @@ pub fn bin_fg(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString], func: JobFunc)
 						out.extend_from_slice(b")\n");
 						jobctl::notice(ctx.k, ctx.vp, &out);
 					}
-					jobctl::give_terminal(ctx.k, ctx.cx, vpid);
-				}
-				if stopped {
-					ControlHandle(ctx.k.ctl.clone()).signal(SigTarget::Job(id), Signal::Cont);
-				}
-				if f == JobFunc::Fg {
+					// zsh `bin_fg` prints the job, then gives it the terminal
+					// (`attachtty`) and continues it: both wait behind the
+					// notices ([`Wait::fg`]).
 					let wait = Wait {
 						children: vec![vpid],
 						all:      false,
 						any:      false,
 						into:     None,
 						force:    false,
+						fg:       Some((vpid, stopped.then_some(id))),
 					};
 					return Ok(Outcome { status: 0, control: Control::Wait(wait) });
+				}
+				// The job line is out before the job runs on.
+				if stopped {
+					jobctl::continue_job(ctx.k, id);
 				}
 				if func == JobFunc::Disown {
 					disown(ctx, job);
