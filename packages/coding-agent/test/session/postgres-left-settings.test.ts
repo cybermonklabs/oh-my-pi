@@ -1652,6 +1652,7 @@ describe("SQL session store under a session setting another client left on Postg
 	describe("the server-log rule", () => {
 		const fixture = path.join(import.meta.dir, "fixtures", "postgres-settings", "pg16-statement-log.txt");
 		const FIXTURE_MARKER = "/* left-setting-test */";
+		const generatedOpening = pgOpening("write", new Set());
 
 		const load = async () => {
 			const log = await Bun.file(fixture).text();
@@ -1698,6 +1699,50 @@ describe("SQL session store under a session setting another client left on Postg
 				[64, "42704", PG_APPLICATION_NAME],
 			]);
 		});
+
+		test("accepts a combined first message with the previous client's app and records its full generated opening", async () => {
+			const { log, openings } = await load();
+			const combined = log.replace(openings[0] ?? "", `${generatedOpening}; SELECT 1`);
+			const verdict = checkServerLog(combined, new Map([[46, { messages: 3 }]]), [generatedOpening], FIXTURE_MARKER);
+			expect(verdict.flagged).toEqual([]);
+			expect(verdict.counts).toEqual([]);
+			expect(verdict.openings).toEqual([generatedOpening]);
+			expect(verdict.debugPrint).toEqual([]);
+		});
+
+		for (const [name, statement] of [
+			["flags work before an otherwise exact generated opening", `SELECT 1; ${generatedOpening}; SELECT 2`],
+			[
+				"flags a partial generated opening",
+				`${generatedOpening.slice(0, generatedOpening.lastIndexOf("; "))}; SELECT 1`,
+			],
+			["flags an exact generated opening after leading whitespace", ` ${generatedOpening}; SELECT 1`],
+			[
+				"flags an exact generated opening without a space after the delimiter's semicolon",
+				`${generatedOpening};SELECT 1`,
+			],
+			[
+				"flags an exact generated opening with a tab instead of the delimiter's space",
+				`${generatedOpening};\tSELECT 1`,
+			],
+			["flags an exact generated opening without the delimiter's semicolon", `${generatedOpening} SELECT 1`],
+		] as const) {
+			test(name, async () => {
+				const { log, openings, lineOf } = await load();
+				const first = lineOf(/pid=46 .*statement: BEGIN/);
+				const malformed = first.replace(openings[0] ?? "", statement);
+				const verdict = checkServerLog(
+					log.replace(first, malformed),
+					new Map([[46, { messages: 3 }]]),
+					[generatedOpening],
+					FIXTURE_MARKER,
+				);
+				expect(verdict.flagged.map(line => line.line)).toEqual([malformed]);
+				expect(verdict.counts).toEqual([]);
+				expect(verdict.openings).toEqual([]);
+				expect(verdict.debugPrint).toEqual([]);
+			});
+		}
 
 		test("flags another client's statement and a FATAL on store backends, and a count short of the lines", async () => {
 			const { log, openings, lineOf } = await load();
