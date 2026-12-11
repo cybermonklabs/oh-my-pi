@@ -1,6 +1,7 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import * as vm from "node:vm";
 import {
+	deepEqualsAnyDepth,
 	jsonDeepEquals,
 	stableStringifyJson,
 	stringifyDeepJson,
@@ -417,6 +418,13 @@ describe("stringifyDeepJson", () => {
 	}, 20_000);
 });
 
+/** `bottom` nested 50,000 levels, alternating objects and arrays: past where `Bun.deepEquals` runs out of stack. */
+function alternatingChain(bottom: unknown): unknown {
+	let node = bottom;
+	for (let level = 0; level < 50_000; level++) node = level % 2 === 0 ? { next: node } : [node];
+	return node;
+}
+
 // Session code compares messages (a reload, the fallback model's fit, an RPC terminal frame, an Anthropic
 // request) by `Bun.deepEquals`, which recurses; an answer that differs from its answer changes what those
 // callers decide.
@@ -428,6 +436,28 @@ describe("jsonDeepEquals", () => {
 	class Point {
 		constructor(readonly x: number) {}
 	}
+	const selfCycle = (): Record<string, unknown> => {
+		const node: Record<string, unknown> = { a: 1 };
+		node.self = node;
+		return node;
+	};
+	// Two objects like `selfCycle`'s, each referring to the other.
+	const pairCycle = (): Record<string, unknown> => {
+		const first: Record<string, unknown> = { a: 1 };
+		first.self = { a: 1, self: first };
+		return first;
+	};
+	const arrayCycle = (): unknown[] => {
+		const list: unknown[] = [1];
+		list.push(list);
+		return list;
+	};
+	const backReference = (): Record<string, unknown> => {
+		const child: Record<string, unknown> = { name: "child" };
+		const parent = { child };
+		child.parent = parent;
+		return parent;
+	};
 	const cases: Record<string, readonly [unknown, unknown]> = {
 		nan: [Number.NaN, Number.NaN],
 		negativeZero: [0, -0],
@@ -467,6 +497,12 @@ describe("jsonDeepEquals", () => {
 		nestedDiffers: [{ a: [{ b: [1, 2] }] }, { a: [{ b: [1, 3] }] }],
 		nestedEqual: [{ a: [{ b: [1, { c: "x" }] }] }, { a: [{ b: [1, { c: "x" }] }] }],
 		extraKey: [{ a: 1 }, { a: 1, b: 2 }],
+		// A live value (a tool's `details`, say) can refer to itself, which JSON cannot.
+		selfCycles: [selfCycle(), selfCycle()],
+		arrayCycles: [arrayCycle(), arrayCycle()],
+		backReferences: [backReference(), backReference()],
+		cycleShapes: [selfCycle(), pairCycle()],
+		cycleOneLevelDown: [selfCycle(), { a: 1, self: selfCycle() }],
 	};
 	const answers = (equals: (a: unknown, b: unknown) => boolean): Record<string, readonly [boolean, boolean]> =>
 		Object.fromEntries(Object.entries(cases).map(([name, [a, b]]) => [name, [equals(a, b), equals(b, a)]]));
@@ -477,12 +513,41 @@ describe("jsonDeepEquals", () => {
 
 	// A transcript line nests 400,000 levels; `Bun.deepEquals` runs out of stack near 16,000.
 	it("compares values nested 50,000 levels", () => {
-		const chain = (bottom: unknown): unknown => {
-			let node = bottom;
-			for (let level = 0; level < 50_000; level++) node = level % 2 === 0 ? { next: node } : [node];
-			return node;
+		expect(jsonDeepEquals(alternatingChain({ leaf: "a" }), alternatingChain({ leaf: "a" }))).toBe(true);
+		expect(jsonDeepEquals(alternatingChain({ leaf: "a" }), alternatingChain({ leaf: "b" }))).toBe(false);
+	});
+
+	// A cycle sits as deep as a transcript line nests, past where `Bun.deepEquals` runs out of stack.
+	it("answers cycles 50,000 levels long as Bun.deepEquals answers short ones", () => {
+		// `length` objects each holding the next, the last holding the first.
+		const ring = (length: number): Record<string, unknown> => {
+			const first: Record<string, unknown> = {};
+			let node = first;
+			for (let index = 1; index < length; index++) {
+				const next: Record<string, unknown> = {};
+				node.next = next;
+				node = next;
+			}
+			node.next = first;
+			return first;
 		};
-		expect(jsonDeepEquals(chain({ leaf: "a" }), chain({ leaf: "a" }))).toBe(true);
-		expect(jsonDeepEquals(chain({ leaf: "a" }), chain({ leaf: "b" }))).toBe(false);
+		expect([jsonDeepEquals(ring(2), ring(2)), jsonDeepEquals(ring(2), ring(1))]).toEqual([
+			Bun.deepEquals(ring(2), ring(2)),
+			Bun.deepEquals(ring(2), ring(1)),
+		]);
+		expect(jsonDeepEquals(ring(50_000), ring(50_000))).toBe(true);
+		expect(jsonDeepEquals(ring(50_000), ring(25_000))).toBe(false);
+	});
+});
+
+describe("deepEqualsAnyDepth", () => {
+	// A context hook's untouched message is told from an edited one by this comparison before each request; a
+	// message nested past `Bun.deepEquals`' stack must get an answer, not fail the request with a RangeError.
+	it("compares values nested 50,000 levels, past where Bun.deepEquals runs out of stack", () => {
+		expect(() => Bun.deepEquals(alternatingChain({ leaf: "a" }), alternatingChain({ leaf: "a" }))).toThrow(
+			RangeError,
+		);
+		expect(deepEqualsAnyDepth(alternatingChain({ leaf: "a" }), alternatingChain({ leaf: "a" }))).toBe(true);
+		expect(deepEqualsAnyDepth(alternatingChain({ leaf: "a" }), alternatingChain({ leaf: "b" }))).toBe(false);
 	});
 });

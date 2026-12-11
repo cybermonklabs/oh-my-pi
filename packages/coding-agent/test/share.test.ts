@@ -316,6 +316,36 @@ describe("buildShareSnapshot", () => {
 		expect(snapshot).toEqual(shared(init));
 	});
 
+	test("redacts the live build a subagent parked with as it redacts its system prompt", () => {
+		const secret = "livebuildleak-QWERTY";
+		const init: SessionInitEntry = {
+			type: "session_init",
+			id: "si",
+			parentId: null,
+			timestamp: "2026-12-01T00:00:00.000Z",
+			systemPrompt: [`stored prompt ${secret}`],
+			task: "work",
+			tools: ["read"],
+			livePromptBuild: { promptDigest: "5d2a9c0e41b7f3a8", build: [`live build ${secret}`] },
+		};
+		const sm = {
+			getHeader: () => sessionData([], "x").header,
+			getEntries: () => [init],
+			getLeafId: () => "si",
+		} as unknown as SessionManager;
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }]);
+
+		const snapshot = JSON.parse(JSON.stringify(buildShareSnapshot(sm, { obfuscator }))) as SessionData;
+		const shared = snapshot.entries[0] as SessionInitEntry;
+
+		expect(JSON.stringify(snapshot)).not.toContain(secret);
+		// Each block keeps what the system prompt's keeps, and the digest is no prompt text.
+		expect(shared.livePromptBuild?.build[0]?.startsWith("live build ")).toBe(true);
+		expect(shared.systemPrompt[0]?.startsWith("stored prompt ")).toBe(true);
+		expect(shared.livePromptBuild?.promptDigest).toBe("5d2a9c0e41b7f3a8");
+		expect(JSON.stringify(init)).toContain(secret);
+	});
+
 	test("redacts tool calls, errors, and bash metadata and drops opaque provider replay", () => {
 		const secret = "asst-secret-ABCDE";
 		const entries = [

@@ -942,7 +942,8 @@ describe("IRC", () => {
 
 			const outcome = await session.deliverIrcMessage(inbound("msg-1", "wake up"));
 			expect(outcome).toBe("woken");
-			await until(() => promptSpy.mock.calls.length > 0, "the wake turn to start after the delivery window");
+			// waitForIdle covers both the idle delivery window and the wake's policy preparation.
+			await session.waitForIdle();
 			expect(promptSpy).toHaveBeenCalledTimes(1);
 			// The idle wake routes through #wakeForIrc, which batches records into one prompt —
 			// even a lone incoming message is delivered as a one-element array.

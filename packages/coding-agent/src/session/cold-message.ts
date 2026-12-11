@@ -1,4 +1,6 @@
-import type { ModeChangeEntry } from "./session-entries";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { ModeChangeEntry, SessionMessageEntry } from "./session-entries";
+import type { StoredPromptSummary } from "./stored-system-prompt";
 
 /**
  * The mark a cold session entry's message carries (`convertToColdEntry` in
@@ -91,3 +93,97 @@ export function approvedPlanFileOf(entry: ModeChangeEntry): string | null {
 	const planFile = entry.data?.approvedPlanFilePath;
 	return typeof planFile === "string" ? planFile : null;
 }
+
+/**
+ * The mark a cold `message` entry of an assistant turn carries: whether the
+ * turn calls `eval` ({@link isEvalActivity}), decided as the entry went cold.
+ * A session tells the model that the eval state of an earlier process was not
+ * restored when its branch holds eval activity, which it checks on every
+ * display-context rebuild; a call is told by the turn's `content`, which a
+ * cold entry reads back from the store, and a call its process died in left
+ * no result to tell it by. The mark answers for it from memory. Kept here, as
+ * {@link COLD_OWNER} is, so the session can read it without importing the
+ * store.
+ */
+export const COLD_EVAL_CALL = Symbol("omp.coldEvalCall");
+
+/** The hidden slot of a cold `message` entry of an assistant turn. */
+export interface ColdAssistantEntrySlots {
+	[COLD_EVAL_CALL]?: boolean;
+}
+
+/** {@link COLD_EVAL_CALL} of `entry`; undefined unless it is a cold `message` entry of an assistant turn. */
+export function coldEvalCallMark(entry: object): boolean | undefined {
+	const slots: ColdAssistantEntrySlots = entry;
+	return slots[COLD_EVAL_CALL];
+}
+
+/** True for transcript messages that create, use, or report on eval runtime state. */
+export function isEvalActivity(message: AgentMessage): boolean {
+	if (message.role === "pythonExecution" || (message.role === "toolResult" && message.toolName === "eval")) {
+		return true;
+	}
+	return (
+		message.role === "assistant" &&
+		Array.isArray(message.content) &&
+		message.content.some(block => block.type === "toolCall" && block.name === "eval")
+	);
+}
+
+/**
+ * {@link isEvalActivity} of the message `entry` holds: for a cold assistant turn from its mark, so no record is read.
+ * Every other message tells it by its `role` and `toolName`, which a cold message keeps in memory.
+ */
+export function isEvalActivityEntry(entry: SessionMessageEntry): boolean {
+	const mark = coldEvalCallMark(entry);
+	if (mark !== undefined) return mark;
+	return isEvalActivity(entry.message);
+}
+
+/**
+ * The mark a cold `system-prompt` custom entry carries: what the session's
+ * lookup of a stored prompt reads of the record without its blocks, the digest
+ * it finds the record under and the request switches the prompt was sent with
+ * ({@link StoredPromptSummary}), or null when it stores no prompt a resumed
+ * process may send again (an append-only model's record, which names its
+ * model, or a malformed one), decided as the entry went cold by the lookup's
+ * own rule (`storedPromptOfEntry` in `stored-system-prompt.ts`). The lookup
+ * scans each new branch view from its start, at a resume and at each leaf
+ * change, and asks for a record's switches before it stores a prompt again;
+ * both are in the entry's `data`, which a cold entry reads back from the
+ * store. The mark answers for them from memory, so only the record whose
+ * blocks or listing the session takes is read. Kept here, as
+ * {@link COLD_OWNER} is, so the lookup can read it without importing the
+ * store.
+ */
+export const COLD_STORED_PROMPT_SUMMARY = Symbol("omp.coldStoredPromptSummary");
+
+/** The hidden slot of a cold `system-prompt` custom entry. */
+export interface ColdStoredPromptSlots {
+	[COLD_STORED_PROMPT_SUMMARY]?: StoredPromptSummary | null;
+}
+
+/** {@link COLD_STORED_PROMPT_SUMMARY} of `entry`; undefined unless it is a cold `system-prompt` custom entry. */
+export function coldStoredPromptSummaryMark(entry: object): StoredPromptSummary | null | undefined {
+	const slots: ColdStoredPromptSlots = entry;
+	return slots[COLD_STORED_PROMPT_SUMMARY];
+}
+
+/** The hidden slots of every mark a cold entry can carry ({@link COLD_ENTRY_MARKS}). */
+export type ColdEntryMarkSlots = ColdCustomMessageSlots &
+	ColdModeChangeSlots &
+	ColdAssistantEntrySlots &
+	ColdStoredPromptSlots;
+
+/**
+ * Every mark a cold entry can carry, each set as the entry went cold
+ * (`convertToColdEntry` in `cold-entries.ts`): a copy of the entry takes each
+ * one it has, and an entry made whole again drops them all.
+ */
+export const COLD_ENTRY_MARKS: readonly (keyof ColdEntryMarkSlots)[] = [
+	COLD_ROLLOVER_REQUEST,
+	COLD_LIVE_VOICE_SCOPE,
+	COLD_APPROVED_PLAN_FILE,
+	COLD_EVAL_CALL,
+	COLD_STORED_PROMPT_SUMMARY,
+];

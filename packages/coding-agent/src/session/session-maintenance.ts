@@ -1613,6 +1613,7 @@ export class SessionMaintenance {
 			this.#tokenizer,
 			this.#withPlanProtection({
 				...DEFAULT_PRUNE_CONFIG,
+				model,
 				pruneUseless: this.#compactionSettings.dropUseless,
 				// Cache-stable boundary: never re-write the warm, already-sent prefix
 				// (deep stale/age victims) or summarized-away entries every turn.
@@ -1655,6 +1656,7 @@ export class SessionMaintenance {
 			branchEntries,
 			this.#tokenizer,
 			this.#withPlanProtection({
+				model,
 				supersedeKey: supersedeReads ? readToolSupersedeKey : undefined,
 				supersedeComplete: isCompleteReadResult,
 				pruneUseless: dropUseless,

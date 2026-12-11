@@ -40,6 +40,7 @@ import { isJudgmentApi } from "@oh-my-pi/pi-ai/judgment";
 import { getProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { anthropicHostRunsTool } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { isOpenAICodexWebSocketPreferred } from "@oh-my-pi/pi-ai/providers/openai-codex-transport";
+import { filterAppendOnlyMessages } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { serviceTierFamily } from "@oh-my-pi/pi-ai/types";
@@ -307,7 +308,7 @@ import { kUsageLimitRequestProvider } from "./session/turn-recovery";
 import { getReadableCompactionEntry, getRestorableSessionModels } from "./session/session-context";
 import { completionRecord, journalCompletion } from "./session/model-usage-journal";
 import { SessionManager } from "./session/session-manager";
-import type { ModelFallbackCause } from "./session/session-entries";
+import type { LivePromptBuild, ModelFallbackCause } from "./session/session-entries";
 import { memoryRecallScope } from "./session/session-memory";
 import { cfgOffline } from "./config/auxiliary-model-policy";
 import { SHAPE_RULE } from "./spotlight/shape";
@@ -1141,6 +1142,12 @@ export interface CreateAgentSessionOptions {
 	 * the change goes out. The digest it compares is read from the session itself.
 	 */
 	tanParent?: AgentSession;
+	/**
+	 * A `/tan` clone's parent's live build ({@link AgentSession.livePromptBuild}), given beside the clone's fixed
+	 * `systemPrompt`, a copy of what the parent sends: while the clone's base has the bytes of the parent's, the clone's
+	 * instruction-section notices tell the live texts of that build, not the copy's.
+	 */
+	livePromptBuild?: LivePromptBuild;
 	/** Pre-allocated agent identity for IRC routing. Default: "Main" for top-level, parentTaskPrefix-derived for sub. */
 	agentId?: string;
 	/** Display name for the agent in IRC. Default: "main" or "sub". */
@@ -5016,12 +5023,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			});
 		};
 
-		// Resolve the inline-descriptors setting of `source` against the active model.
+		// Resolve the inline-descriptors setting of `source` against `forModel`, the model a build renders for.
 		// `auto` enforces the per-model policy (inline for Gemini, off otherwise), so
 		// a mid-session model switch re-decides it. Prompt and agent (description
 		// pruning) must agree: every prompt rebuild re-syncs the agent's pruning.
-		const resolveInlineToolDescriptors = (source: Settings): boolean =>
-			shouldInlineToolDescriptors(cfgInlineToolDescriptors.get(source), (agent?.state.model ?? model)?.id);
+		const resolveInlineToolDescriptors = (source: Settings, forModel: Model | undefined): boolean =>
+			shouldInlineToolDescriptors(cfgInlineToolDescriptors.get(source), forModel?.id);
 		// The settings the requests read: the live ones, or while a held settings change keeps the bound prompt, the
 		// ones it was sent with.
 		const requestSettings = (): Settings => (hasSession ? session.requestSettings : settings);
@@ -5084,7 +5091,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			tools,
 			toolCommands,
 			listedSkills,
+			promptModel,
 		): Promise<BuildSystemPromptResult & { pruneToolDescriptions: boolean; intentTracing: boolean }> => {
+			// The model this build renders for, read before the first await (`SessionTools` passes the one it records
+			// the prompt as rendered for): the Model line, the template, the delegation wording, the tool dialect and the
+			// inline-descriptor decision are all that model's, whichever model serves once the awaits below end.
+			const renderModel = promptModel ?? agent?.state.model ?? model;
 			const promptCwd = sessionManager.getCwd();
 			// The settings this build renders from: the session's, or inside a settings frame (`ToolSession.settings`:
 			// a build `SessionTools` makes with a change's settings set back) the frame's. A setting whose change
@@ -5165,7 +5177,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// tool-availability caveat lives in the wrapper template.
 			advisorMemoryPrompt = formatAdvisorMemoryPrompt(backendInstructions);
 			if (hasSession) session.setAdvisorMemoryPrompt(advisorMemoryPrompt);
-			const inlineToolDescriptors = resolveInlineToolDescriptors(renderSettings);
+			const inlineToolDescriptors = resolveInlineToolDescriptors(renderSettings, renderModel);
 			// Report the request switches with the build, rather than mutating the agent while rendering a candidate.
 			// SessionTools applies them only when that prompt commits; a held rebuild keeps the bound prompt's switches.
 			const intentTracing = intentTracingActive(renderSettings);
@@ -5292,8 +5304,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const appendPrompt = composeAppendPrompt(appendParts, options.appendSystemPrompt);
 			// Owned/in-band tool dialects (non-native) require the full functions-
 			// namespace catalog; native tool calling lets the compact name list suffice.
-			const nativeTools =
-				resolveDialect(cfgToolsFormat.get(renderSettings), agent?.state.model ?? model) === undefined;
+			const nativeTools = resolveDialect(cfgToolsFormat.get(renderSettings), renderModel) === undefined;
 			const includeWorkspaceTree = cfgIncludeWorkspaceTree.get(renderSettings);
 			if (includeWorkspaceTree && !options.workspaceTree) {
 				const treeRoot = path.resolve(promptCwd);
@@ -5373,7 +5384,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				eagerTasksAlways: agentKind === "main" && cfgTaskEager.get(renderSettings) === "always",
 				taskBatch: cfgTaskBatch.get(renderSettings),
 				scoutAvailable: isScoutSpawnable(cfgTaskDisabledAgents.get(renderSettings), options.spawns ?? "*"),
-				delegationBias: sessionDelegationBias(toolSession),
+				delegationBias: sessionDelegationBias(toolSession, renderModel),
 				taskIrcEnabled:
 					!restrictToolNames && isIrcEnabled(renderSettings, options.taskDepth ?? 0, isSubagentSession),
 				autoQaEnabled: !restrictToolNames && isAutoQaEnabled(settings),
@@ -5391,7 +5402,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				outReplies: outRepliesActive(settings, tuiTranscript),
 				crossInstanceAgents: cfgTaskCrossInstance.get(settings),
 				evalPreludes: toolSession.getAdvertisedEvalPreludes?.(),
-				model: getActiveModelString(),
+				model: renderModel && formatModelStringWithRouting(renderModel),
 				includeModelInPrompt: cfgIncludeModelInPrompt.get(renderSettings),
 				personality:
 					agentKind === "sub" || options.printMode === true ? "none" : cfgPersonality.get(renderSettings),
@@ -5450,9 +5461,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		};
 		// Each build reports every setting it read, with the value it read: a bound prompt holds a change of any of
 		// them, whether or not a listener rebuilds the prompt for it (`SessionTools.holdToolDeclarationChange`).
-		const rebuildSystemPrompt: SystemPromptRebuilder = async (toolNames, tools, toolCommands, listedSkills) => {
+		const rebuildSystemPrompt: SystemPromptRebuilder = async (
+			toolNames,
+			tools,
+			toolCommands,
+			listedSkills,
+			promptModel,
+		) => {
 			const { value, read } = await trackSettingsReads(settings, () =>
-				renderSystemPrompt(toolNames, tools, toolCommands, listedSkills),
+				renderSystemPrompt(toolNames, tools, toolCommands, listedSkills, promptModel),
 			);
 			return { ...value, settingsRead: read };
 		};
@@ -5695,7 +5712,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const current = messages.some(isLegacyImageDescription)
 				? messages.filter(message => !isLegacyImageDescription(message))
 				: messages;
-			const withContext = await extensionRunner.emitContext(current, signal);
+			// Instruction-section notices of a restored prompt the session released go no further: the system prompt
+			// carries the current texts. Nor do prompt changes and tool additions recorded for another model or epoch.
+			const sent = session?.withoutReleasedSectionNotices(current) ?? current;
+			const withContext = await extensionRunner.emitContext(sent, signal);
 			return wrapSteeringForModel(withContext);
 		};
 		// Per-request provider-context transforms. Obfuscate FIRST so secrets are
@@ -5764,7 +5784,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			): Promise<Context> => {
 				const clamp = request?.sideRequest ? sideImageClamp : imageClamp;
 				// First, so the obfuscator also redacts secrets a description read off an image.
-				let transformed = await imageDescriptions.transform(context, transformModel, signal);
+				const messages = filterAppendOnlyMessages(context.messages, transformModel);
+				let transformed = await imageDescriptions.transform(
+					messages === context.messages ? context : { ...context, messages },
+					transformModel,
+					signal,
+				);
 				transformed = obfuscateProviderContext(secrets.obfuscator, transformed);
 				// The archive was sized for the model active at the last context build; a model switch may have lowered the budget.
 				transformed = capArchiveFrameBytes(transformed, transformModel);
@@ -6062,11 +6087,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					provider: streamModel.provider,
 					cacheModelKey: promptCacheModelKey(streamModel, merged.kimiApiFormat),
 				};
+				const openAIResponsesPrefix = session.openAIResponsesPrefix(streamModel, context);
 				const stream = primaryStreamFn(streamModel, context, {
 					...merged,
+					openAIResponsesPrefix,
 					...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
 					onPayload: (payload, payloadModel, signal) => {
 						session.markPromptCacheDispatched(context);
+						session.recordDispatchedSystemPrompt(streamModel, context);
 						return onPayload?.(payload, payloadModel, signal);
 					},
 				});
@@ -6080,7 +6108,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// loop (side-channel, advisor, and maintenance requests use
 				// dedicated wrappers), so it owns the warmer. The replay omits the
 				// one-shot fallback-credit redemption.
-				session.startCacheWarming(streamModel, context, merged);
+				session.startCacheWarming(
+					streamModel,
+					context,
+					openAIResponsesPrefix ? { ...merged, openAIResponsesPrefix } : merged,
+				);
 				return stream;
 			},
 			cursorExecHandlers,
@@ -6124,7 +6156,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// Recovery only fires on turns without tool calls and appends a new one,
 			// so streamed calls (and their speculation sessions) are never rewritten.
 			transformAssistantMessagePreservesToolCalls: true,
-			resolveFallbackTool: resolveToolCommandTool,
+			resolveFallbackTool: (name, advertised) => {
+				const refusal = session?.withdrawnResponsesToolRefusal(name);
+				return refusal === undefined
+					? resolveToolCommandTool(name, advertised)
+					: createHeldToolStandIn(name, refusal);
+			},
 			suggestFallbackToolNames: suggestToolCommandNames,
 			intentTracing,
 			intentDescription: spotlightExperiment ? SPOTLIGHT_INTENT_DESCRIPTION : undefined,
@@ -6422,21 +6459,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 			: undefined;
 		// The prompt inputs the operator gives explicitly: a resumed transcript's stored prompt is sent again only
-		// while they are unchanged (`SessionTools`); a `/tan` clone compares its parent's instead (`tanParent`). A
-		// prompt function cannot be compared, so it never is.
-		const operatorPromptDigest =
-			typeof options.systemPrompt === "function"
-				? undefined
-				: Bun.hash
-						.wyhash(
-							JSON.stringify([
-								options.systemPrompt,
-								options.customSystemPrompt,
-								options.systemPromptTemplate,
-								options.appendSystemPrompt,
-							]),
-						)
-						.toString(16);
+		// while they are unchanged (`SessionTools`), or while all but the appended text are, whose changed sections
+		// the model is told of; a `/tan` clone compares its parent's instead (`tanParent`). A prompt function cannot
+		// be compared, so it never is.
+		const operatorFrame = [options.systemPrompt, options.customSystemPrompt, options.systemPromptTemplate];
+		const comparable = typeof options.systemPrompt !== "function";
+		const operatorPromptDigest = comparable
+			? Bun.hash.wyhash(JSON.stringify([...operatorFrame, options.appendSystemPrompt])).toString(16)
+			: undefined;
+		const operatorFrameDigest = comparable ? Bun.hash.wyhash(JSON.stringify(operatorFrame)).toString(16) : undefined;
 		// Owned only when this session created the manager; subagents receive a
 		// parent's manager via `options.mcpManager` and MUST NOT disconnect it.
 		// Settings can opt into a synchronous startup reader while other setup yields.
@@ -6553,7 +6584,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			systemPromptSources,
 			baseSettingsRead,
 			operatorPromptDigest,
+			operatorFrameDigest,
 			tanParent: options.tanParent,
+			livePromptBuild: options.livePromptBuild,
 			getToolCommandEntries: () => (toolSession.toolCommands ? toolCommandEntries(toolSession.toolCommands) : []),
 			toolCommands: toolSession.toolCommands,
 			presentationPinnedToolNames,

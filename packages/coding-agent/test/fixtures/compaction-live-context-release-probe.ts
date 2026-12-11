@@ -55,13 +55,6 @@ const STEERED_TURNS = new Set([1, 2]);
 const BODY_BYTES = 32 * 1024;
 /** A heap string this large is a body or a copy of one. */
 const LARGE_STRING_BYTES = BODY_BYTES;
-/**
- * Kinds of body no heap string may hold once the messages are before the cut. The assistant's (ANSWER,
- * CALL, ARGS) are left out: the cold store keeps the records it read last (`ColdEntryStore.materialize`,
- * 8 at most), and each context rebuild reads every assistant entry's content (the eval state snapshot looks
- * for eval calls in the whole branch).
- */
-const RELEASED_STRING_KINDS: Record<string, true> = { PROMPT: true, RESULT: true, STEER: true, NOTE: true };
 /** How long a release reading polls for every expected value to be collected. */
 const RELEASE_DEADLINE_MS = 10_000;
 const MARKER = /\[\[([A-Z]+)-(\d+)\]\]/;
@@ -445,9 +438,6 @@ const kept = markersIn(
 	JSON.stringify(fromCut.filter(entry => entry.type === "message" || entry.type === "custom_message")),
 );
 const preCut = new Set([...everyMarker].filter(marker => !kept.has(marker)));
-const releasedStringMarkers = new Set(
-	[...preCut].filter(marker => RELEASED_STRING_KINDS[marker.slice(0, marker.indexOf("-"))] === true),
-);
 // The turns of the last request before the compaction that the compacted history no longer holds.
 const liveTurns = new Set(
 	providerTurns(convertMessagesForContextView(session.agent.state.messages).map(({ message }) => message)).map(turnId),
@@ -468,7 +458,7 @@ const appendOnlyLogAtCompaction = [
 ]
 	.filter(marker => preCut.has(marker))
 	.sort();
-const atCompaction = readHeap(releasedStringMarkers, () => heldKeyTargets(preCutIds, preCutTurns));
+const atCompaction = readHeap(preCut, () => heldKeyTargets(preCutIds, preCutTurns));
 const heapStringsAtCompaction = atCompaction.markers;
 
 // A non-message entry moves the leaf, so the next request's persistence builds the persisted-message index
@@ -481,7 +471,7 @@ mock.reset();
 await collect(() => reachable(preCut).length === 0 && !injectionReachable());
 const reachableAfterNextRequest = reachable(preCut);
 const dateCwdInjectionAfterNextRequest = injectionReachable();
-const afterNextRequest = readHeap(releasedStringMarkers, () => heldKeyTargets(preCutIds, preCutTurns));
+const afterNextRequest = readHeap(preCut, () => heldKeyTargets(preCutIds, preCutTurns));
 const heapStringsAfterNextRequest = afterNextRequest.markers;
 
 const preCutEntries = sessionManager

@@ -413,6 +413,15 @@ async function sendCompactionV2Streaming(
 	throw lastError ?? new Error("V2 compaction failed after max retries");
 }
 
+/**
+ * `/responses/compact` (V1 remote compaction) does not accept the effort updates that normal turns replay. V2
+ * re-issues the turn on `/responses`, which takes them, and keeps them to read the turn's cached prefix.
+ */
+export function withoutConfigurationUpdates<T>(input: T[]): T[] {
+	const isUpdate = (item: T) => isRecord(item) && item.type === "configuration_update";
+	return input.some(isUpdate) ? input.filter(item => !isUpdate(item)) : input;
+}
+
 async function attemptCompactionV2Streaming(
 	endpoint: string,
 	apiKey: string,

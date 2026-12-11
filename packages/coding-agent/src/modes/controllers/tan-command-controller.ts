@@ -207,6 +207,10 @@ export class TanCommandController {
 		const baseState = session.baseSystemPromptState;
 		const promptState =
 			withheldPromptBuild ?? (sameItems(systemPrompt, baseState.systemPrompt) ? baseState : undefined);
+		// That prompt is a copy of what the parent sends. Where the parent's base keeps other bytes in place of its live
+		// build (a kept restored transcript prompt, or one a release kept), the clone reads its instruction sections'
+		// live texts from that build, given beside it.
+		const livePromptBuild = session.livePromptBuild;
 		// The copied prompt carries the parent's memory recall; the clone inherits it as delivered.
 		const parentMnemopiSessionState = session.getMnemopiSessionState?.();
 		// A held change's build lists the tools available once that change goes out.
@@ -255,6 +259,8 @@ export class TanCommandController {
 		const sessionDir = parentFile.slice(0, -6);
 		const settings = createSubagentSettings(this.ctx.settings);
 		const enableLsp = cfgTaskEnableLsp.get(this.ctx.settings) !== false;
+		// Persist the policy the clone runs with, rather than taking the old-record fallback on cold revive.
+		const spawns = "*";
 		const agentRegistry = AgentRegistry.global();
 		const label = `/tan ${previewWork(trimmedWork)}`;
 		const naming = generateTanName(session, trimmedWork);
@@ -335,6 +341,7 @@ export class TanCommandController {
 								systemPromptRequestSwitches: promptState,
 								systemPromptSources: promptState?.sources,
 								tanParent: restoresParentPrompt ? session : undefined,
+								livePromptBuild,
 								toolNames,
 								mountedToolNames,
 								advertiseHeadlessAsk: activeToolNames.includes("ask"),
@@ -345,6 +352,7 @@ export class TanCommandController {
 								taskPromptCacheKey,
 								modelRegistry,
 								authStorage: modelRegistry.authStorage,
+								spawns,
 								settings,
 								hasUI: false,
 								enableMCP: false,
@@ -385,6 +393,7 @@ export class TanCommandController {
 							task: trimmedWork,
 							tools: clone.getEnabledToolNames(),
 							mountedTools: clone.getMountedToolCommandNames(),
+							spawns,
 						});
 						const abortClone = () => {
 							void clone?.abort();

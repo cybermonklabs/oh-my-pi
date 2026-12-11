@@ -13,6 +13,7 @@
 import { compactionKeptStart } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { SYSTEM_PROMPT_CUSTOM_TYPE } from "./append-only-system-prompt";
 import { CONTEXT_NOTES_ENTRY_TYPE, contextNotesEntriesRead } from "./context-notes";
 import { SESSION_EXIT_CUSTOM_TYPE, TOOL_EXECUTION_START_CUSTOM_TYPE } from "./exit-diagnostics";
 import { getReadableCompactionEntry, isRolloverRequestEntry } from "./session-context";
@@ -105,6 +106,11 @@ function coldKinds(): ColdKindTable {
 			[TODO_HUD_STATE_CUSTOM_TYPE, STORED_PAST_CUT],
 			// The context reads only the notebook revisions it builds from, kept whole by position.
 			[CONTEXT_NOTES_ENTRY_TYPE, GOES_COLD],
+			// Append-only requests read only the prompts since the newest compaction or `/clear`, which lie after the cut;
+			// a resume's lookup of a stored prompt tells each record's digest and request switches from its mark
+			// (`COLD_STORED_PROMPT_SUMMARY`). A resume reads back only the record it may restore and the one whose
+			// digest matches a committed rebuild's new base prompt, for what that prompt lists.
+			[SYSTEM_PROMPT_CUSTOM_TYPE, GOES_COLD],
 		]),
 	};
 	return coldKindTable;

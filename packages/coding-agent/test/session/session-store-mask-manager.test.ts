@@ -1350,6 +1350,7 @@ const SESSION_INIT_ENTRY: StoredRecord = {
 	skills: ["keep-skill"],
 	hiddenSkills: ["keep-hidden-skill"],
 	workPoolYieldItems: [{ id: HELD, index: 0 }],
+	livePromptBuild: { promptDigest: "5d2a9c0e41b7f3a8", build: [HELD] },
 };
 const USER_MESSAGE: StoredRecord = messageEntry({
 	role: "user",
@@ -2055,7 +2056,7 @@ const KEEP_ROWS: readonly KeepRow[] = [
 			"skills.0",
 			"hiddenSkills.0",
 		],
-		masked: ["systemPrompt.0", "task", "workPoolYieldItems.0.id"],
+		masked: ["systemPrompt.0", "task", "workPoolYieldItems.0.id", "livePromptBuild.build.0"],
 	},
 	{
 		rule: "KR3",

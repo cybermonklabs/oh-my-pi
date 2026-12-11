@@ -190,18 +190,21 @@ export function planStableOpenAIEffort<TItem extends AnchorableItem, TEffort ext
 	input: Array<TItem | ConfigurationUpdateItem>,
 	requested: TEffort,
 	minimized?: TEffort,
+	retainSentTransitions = false,
 ): TEffort {
-	syncOpenAIEffortControlState(state, input);
+	if (!retainSentTransitions) syncOpenAIEffortControlState(state, input);
 	if (state.baseEffort === undefined) {
 		state.baseEffort = requested;
 		state.currentEffort = requested;
 		return requested;
 	}
 	const effort = minimized ?? requested;
-	if (state.currentEffort !== effort) {
-		const last = input[input.length - 1];
-		const index = last && "role" in last && last.role === "user" ? input.length - 1 : input.length;
-		const existing = state.transitions.find(transition => transition.index === index);
+	const last = input[input.length - 1];
+	const index = last && "role" in last && last.role === "user" ? input.length - 1 : input.length;
+	const existing = state.transitions.find(transition => transition.index === index);
+	// The persistent caller selects the epoch. It can neither replace a sent
+	// transition nor insert a second, adjacent update at the same position.
+	if (state.currentEffort !== effort && !(retainSentTransitions && existing)) {
 		if (existing) {
 			existing.effort = effort;
 		} else {

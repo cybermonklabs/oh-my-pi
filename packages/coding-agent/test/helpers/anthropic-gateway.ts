@@ -67,6 +67,8 @@ export interface ReplyUsage {
 	inputTokens?: number;
 	/** Tokens it wrote to the prompt cache; 0 unless given. */
 	cacheWriteTokens?: number;
+	/** The entry lifetime the reply reports its cache write under (`usage.cache_creation`); no split unless given. */
+	cacheWriteTtl?: "5m" | "1h";
 }
 
 /** A streamed reply of one content block, the gateway's `turn`th. */
@@ -75,7 +77,7 @@ export function streamedAnswer(
 	block: Record<string, unknown>,
 	deltas: unknown[],
 	stopReason: string,
-	{ inputTokens = 10, cacheWriteTokens = 0 }: ReplyUsage = {},
+	{ inputTokens = 10, cacheWriteTokens = 0, cacheWriteTtl }: ReplyUsage = {},
 ): Response {
 	const events = [
 		{
@@ -93,6 +95,13 @@ export function streamedAnswer(
 					output_tokens: 0,
 					cache_read_input_tokens: 0,
 					cache_creation_input_tokens: cacheWriteTokens,
+					cache_creation:
+						cacheWriteTtl === undefined
+							? undefined
+							: {
+									ephemeral_5m_input_tokens: cacheWriteTtl === "5m" ? cacheWriteTokens : 0,
+									ephemeral_1h_input_tokens: cacheWriteTtl === "1h" ? cacheWriteTokens : 0,
+								},
 				},
 			},
 		},
@@ -155,6 +164,17 @@ export function textOf(value: unknown): string {
 	return [record.text, record.content].map(textOf).join("\n");
 }
 
+/** The opening of the hidden notice of an instruction section a kept restored prompt's own build changed. */
+export const INSTRUCTION_SECTION_NOTICE = '<system-notice id="instruction-section">';
+
+/** Each instruction-section notice the messages of `request` carry, from its opening to its closing tag, oldest first. */
+export function instructionSectionNotices(request: MessagesRequest): string[] {
+	return textOf(request.messages)
+		.split(INSTRUCTION_SECTION_NOTICE)
+		.slice(1)
+		.map(rest => `${INSTRUCTION_SECTION_NOTICE}${rest.slice(0, rest.indexOf("</system-notice>"))}</system-notice>`);
+}
+
 /** The tool result a request carries for the call `toolUseId`. */
 export function toolResultOf(
 	request: MessagesRequest | undefined,
@@ -185,6 +205,42 @@ export function continuesCachedPrompt(earlier: MessagesRequest, later: MessagesR
 		withoutCacheControl(later.system) === withoutCacheControl(earlier.system) &&
 		withoutCacheControl(later.messages.slice(0, earlier.messages.length)) === withoutCacheControl(earlier.messages)
 	);
+}
+
+/** The parts of a request in the order a prompt cache reads them. */
+const CACHE_ORDER = ["tools", "system", "messages"] as const;
+
+const utf8 = new TextEncoder();
+
+/**
+ * Where `later` stops sending `earlier`'s prompt in the order {@link continuesCachedPrompt} reads it, each tool, system
+ * block and message without its cache breakpoints, as `first difference at byte <n> in <part> block <i>`: the UTF-8
+ * offset into that serialization, and the item there (of the part that comes first where the two have items of different
+ * parts). Undefined when `later` sends all of it. A row that asserts {@link continuesCachedPrompt} prints it on failure.
+ */
+export function firstPromptDifference(earlier: MessagesRequest, later: MessagesRequest): string | undefined {
+	const items = (request: MessagesRequest) =>
+		CACHE_ORDER.flatMap(part => {
+			const value: unknown = request[part] ?? [];
+			return (Array.isArray(value) ? value : [value]).map((item: unknown, block) => ({
+				part,
+				block,
+				bytes: utf8.encode(withoutCacheControl(item)),
+			}));
+		});
+	const after = items(later);
+	let offset = 0;
+	for (const [index, was] of items(earlier).entries()) {
+		const now = after[index] ?? { part: was.part, block: was.block, bytes: new Uint8Array() };
+		let shared = 0;
+		while (shared < was.bytes.length && was.bytes[shared] === now.bytes[shared]) shared++;
+		if (now.part !== was.part || shared !== was.bytes.length || now.bytes.length !== was.bytes.length) {
+			const named = CACHE_ORDER.indexOf(now.part) < CACHE_ORDER.indexOf(was.part) ? now : was;
+			return `first difference at byte ${offset + shared} in ${named.part} block ${named.block}`;
+		}
+		offset += was.bytes.length;
+	}
+	return undefined;
 }
 
 /** The requests a {@link mockGatewayFetch} gateway received. */
