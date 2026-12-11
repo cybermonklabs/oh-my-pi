@@ -30,12 +30,12 @@ import {
 	markPerCallContextMessage,
 	setStreamingPartialJson,
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
-import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { AssistantMessageEventStream, type EventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { HarmonyDetection } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import * as harmonyLeak from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { withTimeout } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
-import { createAssistantMessage, createHarmonyMitigationModel, createUserMessage } from "./helpers";
+import { createAssistantMessage, createHarmonyMitigationModel, createUserMessage, refusalOwner } from "./helpers";
 import { DEEP_LEVELS, nestedChain, nestedChainJson, nestingOf } from "../../ai/test/helpers/deep-nesting";
 
 declare module "@oh-my-pi/pi-agent-core/types" {
@@ -80,6 +80,30 @@ function makeEchoTool(executions: string[]) {
 		},
 	};
 	return tool;
+}
+
+/** Refusal values a run's record keeps as given, `undefined` included. */
+const runRefusalValues = [
+	["an Error", new Error("memory refused the request")],
+	["a string", "memory refused the request"],
+	["undefined", undefined],
+] as const;
+
+/** Drains a run's events and settles on its result or its raw rejection, `undefined` included. */
+function settleRun(run: EventStream<AgentEvent, AgentMessage[]>) {
+	const events: AgentEvent[] = [];
+	const drained = (async () => {
+		try {
+			for await (const event of run) events.push(event);
+		} catch {
+			// The outcome below keeps the original rejection.
+		}
+	})();
+	const outcome = run.result().then(
+		messages => ({ kind: "result" as const, messages }),
+		error => ({ kind: "rejected" as const, error }),
+	);
+	return { events, settled: outcome.then(async result => (await drained, result)) };
 }
 
 const harmonyMitigationModel = createHarmonyMitigationModel();
@@ -316,6 +340,268 @@ describe("agentLoop with AgentMessage", () => {
 			}
 		},
 	);
+
+	// The record-only control above records a stale draft's input after refreshing it once. An accepted run refusal
+	// starts no further preparation and commits no draft not yet accepted: the run records its direct input once,
+	// leaves the queued steer to its host and ends with the refusal value.
+	for (const arrival of [
+		"while the turn's context syncs",
+		"at the provider gate",
+		"during the record-only refresh",
+	] as const) {
+		it.each(runRefusalValues)(
+			`records input without an unaccepted draft after a run refusal of %s arrives ${arrival}`,
+			async (_label, refusal) => {
+				const { owner, refuse } = refusalOwner();
+				const mock = createMockModel({ handler: { content: ["must not send"] } });
+				const context: AgentContext = { systemPrompt: ["Test"], messages: [], tools: [] };
+				const input = createUserMessage("staged input");
+				const steer = createUserMessage("queued steer");
+				const companion = createUserMessage("draft companion");
+				const refreshing = Promise.withResolvers<void>();
+				const releaseRefresh = Promise.withResolvers<void>();
+				let revision = 0;
+				let steered = false;
+				const effects = { preparedAfterRefusal: 0, commits: 0, cancels: 0 };
+				const preview = () => {
+					const current = revision;
+					return {
+						systemPrompt: context.systemPrompt,
+						baseSystemPrompt: context.systemPrompt,
+						claimsRecall: false,
+						messages: [companion],
+						isCurrent: () => revision === current,
+						commit: () => {
+							effects.commits++;
+							return true;
+						},
+					};
+				};
+				const observed = settleRun(
+					agentLoop(
+						[input],
+						context,
+						{
+							model: mock.model,
+							convertToLlm: identityConverter,
+							runRefusal: () => owner,
+							getSteeringMessages: async () => {
+								if (steered) return [];
+								steered = true;
+								return [steer];
+							},
+							syncContextBeforeModelCall:
+								arrival === "while the turn's context syncs" ? () => refuse(refusal) : undefined,
+							getInputPreparations: () => [
+								{
+									owners: [input],
+									initial: preview(),
+									isOwned: () => true,
+									prepare: async (_base, _signal, forProvider) => {
+										if (owner.refusal) effects.preparedAfterRefusal++;
+										if (arrival === "during the record-only refresh" && !forProvider) {
+											refreshing.resolve();
+											await releaseRefresh.promise;
+										}
+										return preview();
+									},
+								},
+							],
+							cancelPreparedInput: () => {
+								effects.cancels++;
+							},
+							beforeModelCall: () => {
+								// The draft goes stale at the gate, as in the record-only control.
+								revision++;
+								if (arrival === "at the provider gate") refuse(refusal);
+								return arrival === "during the record-only refresh" ? { stop: true } : undefined;
+							},
+						},
+						undefined,
+						mock.stream,
+					),
+				);
+				try {
+					if (arrival === "during the record-only refresh") {
+						await refreshing.promise;
+						refuse(refusal);
+						releaseRefresh.resolve();
+					}
+					const outcome = await observed.settled;
+					const recorded = observed.events.flatMap(event =>
+						event.type === "message_end" && event.message.role === "user" ? [event.message] : [],
+					);
+					expect({ ...effects, recorded, calls: mock.calls.length }).toEqual({
+						preparedAfterRefusal: 0,
+						commits: 0,
+						cancels: 0,
+						recorded: [input],
+						calls: 0,
+					});
+					expect(outcome).toEqual({ kind: "rejected", error: refusal });
+				} finally {
+					releaseRefresh.resolve();
+					await observed.settled;
+				}
+			},
+		);
+	}
+
+	for (const preparation of ["a current draft", "no preparation"] as const) {
+		it.each(runRefusalValues)(
+			`restores a queued steer with ${preparation} after a run refusal of %s without recording it`,
+			async (_label, refusal) => {
+				const { owner, refuse } = refusalOwner();
+				const mock = createMockModel({ handler: { content: ["must not send"] } });
+				const input = createUserMessage("direct input");
+				const steer = createUserMessage("queued steer");
+				const agent = new Agent({ initialState: { model: mock.model }, streamFn: mock.stream });
+				agent.runRefusal = () => owner;
+				const commit = vi.fn(() => true);
+				const prepare = vi.fn(() => ({
+					systemPrompt: [""],
+					baseSystemPrompt: [""],
+					claimsRecall: false,
+					messages: [],
+					isCurrent: () => true,
+					commit,
+				}));
+				if (preparation === "a current draft") {
+					agent.prepareQueuedMessages = () => ({
+						commit: () => [],
+						inputContext: { owners: [steer], initial: prepare(), isOwned: () => true, prepare },
+					});
+				}
+				const entered = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				agent.addBeforeModelCall(async () => {
+					entered.resolve();
+					await release.promise;
+				});
+				const recorded: AgentMessage[] = [];
+				agent.subscribe(event => {
+					if (event.type === "message_end" && event.message.role === "user") recorded.push(event.message);
+				});
+				agent.steer(steer);
+				const running = agent.prompt(input);
+				try {
+					await entered.promise;
+					refuse(refusal);
+					release.resolve();
+					await running;
+					expect(commit).not.toHaveBeenCalled();
+					expect(recorded.filter(message => message === steer)).toHaveLength(0);
+					expect(recorded).toEqual([input]);
+					expect(agent.peekSteeringQueue()).toEqual([steer]);
+					expect(mock.calls).toHaveLength(0);
+				} finally {
+					release.resolve();
+					await running;
+				}
+			},
+		);
+	}
+
+	// A refusal aborts no loop signal, so neither wait before the provider start ends the run. The start itself must
+	// read the run's refusal before it publishes, commits or emits anything for the request.
+	for (const wait of ["pause gate", "key read"] as const) {
+		it.each(runRefusalValues)(
+			`starts no provider input after a run refusal of %s accepted while the provider start waits on the ${wait}`,
+			async (_label, refusal) => {
+				const { owner, refuse } = refusalOwner();
+				const mock = createMockModel({ handler: { content: ["must not send"] } });
+				const context: AgentContext = { systemPrompt: ["Test"], messages: [], tools: [] };
+				const input = createUserMessage("staged input");
+				const waiting = Promise.withResolvers<void>();
+				const releaseKey = Promise.withResolvers<void>();
+				const effects = {
+					publishes: 0,
+					stagedCommits: 0,
+					providerEmits: 0,
+					deliveryCommits: 0,
+					thinkingCommits: 0,
+				};
+				const preview = () => ({
+					systemPrompt: context.systemPrompt,
+					baseSystemPrompt: context.systemPrompt,
+					claimsRecall: false,
+					messages: [],
+					delivery: {
+						commit: () => {
+							effects.deliveryCommits++;
+						},
+					},
+					isCurrent: () => true,
+					commit: () => {
+						effects.stagedCommits++;
+						return true;
+					},
+				});
+				const observed = settleRun(
+					agentLoop(
+						[input],
+						context,
+						{
+							model: mock.model,
+							convertToLlm: identityConverter,
+							runRefusal: () => owner,
+							getInputPreparations: () => [
+								{ owners: [input], initial: preview(), isOwned: () => true, prepare: preview },
+							],
+							prepareInputSettlement: () => ({
+								publish: () => {
+									effects.publishes++;
+									return undefined;
+								},
+								finish: () => {},
+							}),
+							onInputMessagesEmitted: (_messages, _replacements, forProvider) => {
+								if (forProvider) effects.providerEmits++;
+							},
+							commitInputThinking: () => {
+								effects.thinkingCommits++;
+								return undefined;
+							},
+							getApiKey: async () => {
+								if (wait === "pause gate") {
+									agentPauseGate.pause();
+								} else {
+									waiting.resolve();
+									await releaseKey.promise;
+								}
+								return "test-key";
+							},
+							onPauseChange: paused => {
+								if (paused) waiting.resolve();
+							},
+						},
+						undefined,
+						mock.stream,
+					),
+				);
+				try {
+					await waiting.promise;
+					refuse(refusal);
+					agentPauseGate.resume();
+					releaseKey.resolve();
+					const outcome = await observed.settled;
+					expect({ ...effects, calls: mock.calls.length }).toEqual({
+						publishes: 0,
+						stagedCommits: 0,
+						providerEmits: 0,
+						deliveryCommits: 0,
+						thinkingCommits: 0,
+						calls: 0,
+					});
+					expect(outcome).toEqual({ kind: "rejected", error: refusal });
+				} finally {
+					agentPauseGate.resume();
+					releaseKey.resolve();
+					await observed.settled;
+				}
+			},
+		);
+	}
 
 	it("re-samples when an assistant turn ends with a pause_turn stop", async () => {
 		const context: AgentContext = { systemPrompt: ["You are helpful."], messages: [], tools: [] };

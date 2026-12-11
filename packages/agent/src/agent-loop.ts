@@ -1404,6 +1404,7 @@ async function composeStagedTurnInput(
 	replacements?: InputMessageReplacements | null,
 	signal?: AbortSignal,
 	forProvider = false,
+	owner?: AgentRunRefusal,
 ): Promise<StagedTurnInput | undefined> {
 	const recordAborted = signal?.aborted === true;
 	const previews: PreparedInputContext[] = [];
@@ -1412,13 +1413,14 @@ async function composeStagedTurnInput(
 	let delivery: PreparedInputDelivery | undefined;
 	for (const preparation of preparations) {
 		if (!ownsInputPreparation(config, preparation, inputs, replacements, recordAborted)) return undefined;
+		if (owner?.refusal !== undefined) return undefined;
 		// A claimed direct input can already belong to the transcript on abort. Use
 		// only its existing preview; don't start recall or run an extension now.
 		const candidate = recordAborted
 			? preparation.initial
 			: preparation.prepare(recallOwner?.baseSystemPrompt, signal, forProvider);
 		const preview = candidate instanceof Promise ? await candidate : candidate;
-		if (!preview || (!recordAborted && signal?.aborted)) return undefined;
+		if (!preview || owner?.refusal !== undefined || (!recordAborted && signal?.aborted)) return undefined;
 		previews.push(preview);
 		if (preview.claimsRecall) recallOwner = preview;
 		promptOwner = preview;
@@ -1588,6 +1590,10 @@ async function runLoopBody(
 			emitInputs(recordedInput(inputs), replacements);
 			return;
 		}
+		if (owner?.refusal !== undefined) {
+			recordWithoutStalePreview(inputs, replacements);
+			return;
+		}
 		const recordAborted = signal?.aborted === true;
 		if (recordAborted) {
 			inputs = recordedInput(inputs).filter(message => !config.isUndeliveredQueuedMessage?.(message));
@@ -1602,9 +1608,18 @@ async function runLoopBody(
 			if (retained.length !== preparations.length) batch = undefined;
 			let refreshed = false;
 			while (retained.length > 0) {
+				// Even a current draft stays uncommitted once the run accepts a refusal.
+				if (owner?.refusal !== undefined) {
+					recordWithoutStalePreview(inputs, replacements);
+					return;
+				}
 				if (!batch) {
-					batch = await composeStagedTurnInput(config, inputs, retained, replacements, signal);
+					batch = await composeStagedTurnInput(config, inputs, retained, replacements, signal, false, owner);
 					companions = undefined;
+				}
+				if (owner?.refusal !== undefined) {
+					recordWithoutStalePreview(inputs, replacements);
+					return;
 				}
 				if (!recordAborted && signal?.aborted) {
 					// The async refresh lost the run, not the direct input already
@@ -2040,8 +2055,20 @@ async function runLoopBody(
 					}
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
 					if (preparations?.length) {
-						staged = await composeStagedTurnInput(config, turnMessages, preparations, undefined, signal, true);
-						if (!staged) rejectPreparedInput(config);
+						staged = await composeStagedTurnInput(
+							config,
+							turnMessages,
+							preparations,
+							undefined,
+							signal,
+							true,
+							owner,
+						);
+						if (!staged) {
+							// A refusal ends the run as itself; cancelling the prepared input would end it as a cancellation.
+							throwIfRunRefused(owner);
+							rejectPreparedInput(config);
+						}
 						stagedMessages = [];
 						stagedHistory = staged.delivery?.history;
 						const removeHistory = staged.delivery?.removeHistory;
@@ -2290,6 +2317,9 @@ async function runLoopBody(
 						preparedProviderCall,
 						promptCacheKey,
 						() => {
+							// A refusal accepted during the key read or a pause wait (it aborts no loop signal) starts
+							// no publication, commit or input emission, on each start and each start after a rebuild.
+							throwIfRunRefused(owner);
 							if (staged || config.isUndeliveredQueuedMessage || settled) signal?.throwIfAborted();
 							if (
 								(settled && turnMessages.some(message => config.isInputSuppressed?.(message))) ||
