@@ -1961,7 +1961,7 @@ export class SessionManager {
 			observer(value);
 		} catch (callbackError) {
 			logger.warn("Session persistence observer failed", {
-				error: toError(callbackError).message,
+				error: callbackError,
 			});
 		}
 	}
@@ -4331,7 +4331,7 @@ export class SessionManager {
 			try {
 				callback(entry);
 			} catch (err) {
-				logger.warn("collab entry hook failed", { error: String(err) });
+				logger.warn("collab entry hook failed", { error: err });
 			}
 		}
 	}

@@ -6,6 +6,8 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON, AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
 import { MnemopiSessionState, setMnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -13,6 +15,8 @@ import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { refusalDisplayRows } from "../../agent/test/helpers";
 
 async function flushMicrotasks(): Promise<void> {
 	await Promise.resolve();
@@ -65,6 +69,78 @@ describe("AgentSession concurrent disposal", () => {
 		});
 		return session;
 	}
+
+	it.each(refusalDisplayRows())(
+		"finishes disposal after the shutdown error listener throws %s",
+		async (_label, failure) => {
+			const runtime = new ExtensionRuntime();
+			const extension = await loadExtensionFromFactory(
+				pi => {
+					pi.on("session_shutdown", () => {
+						throw new Error("shutdown handler failed");
+					});
+				},
+				tempDir.path(),
+				new EventBus(),
+				runtime,
+				"shutdown-failure",
+			);
+			const sessionDir = tempDir.join("sessions");
+			const manager = SessionManager.create(tempDir.path(), sessionDir);
+			manager.appendMessage({
+				role: "user",
+				content: "Persist this session before disposal.",
+				timestamp: Date.now(),
+			});
+			await manager.ensureOnDisk();
+			const sessionFile = manager.getSessionFile();
+			if (!sessionFile) throw new Error("Expected a persistent session");
+			const registry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
+			const runner = new ExtensionRunner([extension], runtime, tempDir.path(), manager, registry);
+			runner.onError(() => {
+				throw failure;
+			});
+			const mock = createMockModel({ responses: [] });
+			const current = new AgentSession({
+				agent: new Agent({
+					initialState: { model: mock.model, tools: [], systemPrompt: ["Test"] },
+					streamFn: mock.stream,
+				}),
+				sessionManager: manager,
+				settings: Settings.isolated({ "compaction.enabled": false }),
+				modelRegistry: registry,
+				extensionRunner: runner,
+			});
+			const occupied = await SessionManager.open(sessionFile, sessionDir);
+			try {
+				expect(occupied.isOwnedElsewhere(), "The live session must still own its journal").toBe(true);
+			} finally {
+				await occupied.close();
+			}
+			let nextOwner: SessionManager | undefined;
+			try {
+				const rejected = await current.dispose().then(
+					() => false,
+					() => true,
+				);
+				nextOwner = await SessionManager.open(sessionFile, sessionDir);
+				expect(
+					nextOwner.isOwnedElsewhere(),
+					"Disposal must release the journal so another session can take ownership",
+				).toBe(false);
+				nextOwner.appendCustomEntry("resumed-after-shutdown-listener-failure");
+				await nextOwner.flush();
+				expect(nextOwner.getSessionFile()).toBe(sessionFile);
+				expect(await Bun.file(sessionFile).text()).toContain(
+					'"customType":"resumed-after-shutdown-listener-failure"',
+				);
+				expect(rejected).toBe(false);
+			} finally {
+				await manager.close();
+				await nextOwner?.close();
+			}
+		},
+	);
 
 	it("tags an owner's jobs with the shutdown reason before disposing the manager", async () => {
 		// Regression: `#disposeOwnedAsyncJobs` pre-cancels the owner's jobs via

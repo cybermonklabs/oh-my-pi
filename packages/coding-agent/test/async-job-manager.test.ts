@@ -4,6 +4,7 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { AsyncJobError, AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { buildAsyncResultBatchMessage } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
 import { plainTurnAbortReason } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
+import { refusalDisplayRows } from "../../agent/test/helpers";
 
 async function waitForJobEviction(manager: AsyncJobManager, jobId: string): Promise<void> {
 	const deadline = Date.now() + 2_000;
@@ -114,6 +115,112 @@ describe("AsyncJobManager", () => {
 		expect(manager.getJob(jobId)?.status).toBe("failed");
 		expect(manager.getJob(jobId)?.errorText).toBe("command failed");
 	});
+
+	test.each(refusalDisplayRows())(
+		"marks a job failed and tells its owner when its body throws %s",
+		async (_label, failure) => {
+			const manager = new AsyncJobManager({});
+			const delivered: string[] = [];
+			manager.registerDeliverySink("owner", async (_id, text) => {
+				delivered.push(text);
+			});
+			const id = manager.register(
+				"task",
+				"failing body",
+				async () => {
+					throw failure;
+				},
+				{ ownerId: "owner" },
+			);
+			try {
+				const rejected = await manager.waitForAll().then(
+					() => false,
+					() => true,
+				);
+				expect(manager.getJob(id)?.status, "A failed body must leave the running state").toBe("failed");
+				expect(rejected).toBe(false);
+				await manager.drainDeliveries();
+				expect(delivered).toEqual([manager.getJob(id)?.errorText]);
+				expect(typeof delivered[0]).toBe("string");
+				expect(await manager.waitForOwnerJobs("owner")).toBe(true);
+			} finally {
+				manager.acknowledgeDeliveries([id]);
+				await manager.dispose().catch(() => {});
+			}
+		},
+	);
+
+	test.each(refusalDisplayRows())(
+		"notifies later job-settle listeners after a listener throws %s",
+		async (_label, failure) => {
+			const manager = new AsyncJobManager({});
+			let later = 0;
+			const first = manager.onJobSettled(() => {
+				throw failure;
+			});
+			const second = manager.onJobSettled(() => {
+				later++;
+			});
+			manager.register("task", "settling", async () => "done");
+			try {
+				const rejected = await manager.waitForAll().then(
+					() => false,
+					() => true,
+				);
+				expect(later).toBe(1);
+				expect(rejected).toBe(false);
+			} finally {
+				first();
+				second();
+				await manager.dispose().catch(() => {});
+			}
+		},
+	);
+
+	for (const where of ["sink", "delivery listener"] as const) {
+		test.each(refusalDisplayRows())(
+			`finishes delivery settlement when a ${where} throws %s`,
+			async (_label, failure) => {
+				const manager = new AsyncJobManager({});
+				const entered = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				let later = 0;
+				manager.registerDeliverySink("owner", async () => {
+					entered.resolve();
+					await release.promise;
+					if (where === "sink") throw failure;
+				});
+				const first = manager.onDeliverySettled(() => {
+					if (where === "delivery listener") throw failure;
+				});
+				const second = manager.onDeliverySettled(() => {
+					later++;
+				});
+				const id = manager.register("task", "delivery", async () => "done", { ownerId: "owner" });
+				let draining: Promise<boolean> | undefined;
+				try {
+					await entered.promise;
+					draining = manager.drainDeliveries().then(
+						value => value,
+						() => false,
+					);
+					// Suppress a retry of the failed sink: this case proves the first attempt's owner notification.
+					manager.acknowledgeDeliveries([id]);
+					release.resolve();
+					const drained = await draining;
+					expect(later, "The later delivery-settle listener must still run").toBe(1);
+					expect(drained).toBe(true);
+					expect(manager.isDeliveryPending(id)).toBe(false);
+				} finally {
+					release.resolve();
+					first();
+					second();
+					await draining;
+					await manager.dispose();
+				}
+			},
+		);
+	}
 
 	test("retains structured output from a job body result", async () => {
 		const completions: Array<{ jobId: string; text: string }> = [];

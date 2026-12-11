@@ -133,7 +133,6 @@ import {
 	stringifyDeepJson,
 	stringProperty,
 	structuredCloneDeep,
-	toError,
 	untilAborted,
 	withTimeout,
 	withFileLock,
@@ -908,6 +907,15 @@ export class SessionBusyError extends Error {
 	constructor(action: string) {
 		super(`Cannot ${action} while session maintenance or user work is still running`);
 		this.name = "SessionBusyError";
+	}
+}
+
+/** Text of a caught value supplied by outside code, even when it cannot be printed. */
+function caughtValueText(value: unknown): string {
+	try {
+		return value instanceof Error ? value.message : String(value);
+	} catch {
+		return "<unprintable value>";
 	}
 }
 
@@ -3243,7 +3251,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				turnError = error;
 				logger.warn("IRC wake turn failed", { error });
 				// A record the failed turn never wrote to the transcript is discarded; one it wrote settled there.
-				this.#discardIrcRecords(records, toError(error));
+				this.#discardIrcRecords(records, error instanceof Error ? error : new Error(caughtValueText(error)));
 			}
 		} finally {
 			releaseOpeners?.();
@@ -5208,7 +5216,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			try {
 				await this.#tools.reconcileThinkTool();
 			} catch (error) {
-				this.emitNotice("error", `Failed to apply external thinking: ${error}`);
+				this.emitNotice("error", `Failed to apply external thinking: ${caughtValueText(error)}`);
 			}
 		});
 		this.#skillfulApplied = cfgSkillful.get(this.settings);
@@ -6726,7 +6734,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// publishing the settle. Without it the run never reports idle and every
 			// surface keeps showing a working turn that will never finish.
 			logger.error("agent_end maintenance failed", { error });
-			const message = toError(error).message;
+			const message = caughtValueText(error);
 			this.emitNotice("warning", `Post-turn maintenance failed: ${message}`, "agent-end");
 			if (!this.#settledAgentEnds.has(event)) {
 				// A superseded end keeps its own copy; the live array may hold the newer run's messages.
@@ -14218,7 +14226,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (!withdrawn && !signal.aborted && start.selectionIsCurrent()) {
 					this.emitNotice(
 						"warning",
-						`Prewalk: could not restore ${restore.model.provider}/${restore.model.id}: ${error instanceof Error ? error.message : String(error)}`,
+						`Prewalk: could not restore ${restore.model.provider}/${restore.model.id}: ${caughtValueText(error)}`,
 						"prewalk",
 					);
 				}
@@ -14969,7 +14977,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#extensionRunner.emitError({
 				extensionPath: `command:${commandName}`,
 				event: "command",
-				error: err instanceof Error ? err.message : String(err),
+				error: caughtValueText(err),
 			});
 			return "failed";
 		}
@@ -15115,7 +15123,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#extensionRunner.emitError({
 					extensionPath: `custom-command:${commandName}`,
 					event: "command",
-					error: err instanceof Error ? err.message : String(err),
+					error: caughtValueText(err),
 				});
 			} else {
 				logger.error("Custom command failed", { commandName, error: err });
@@ -21184,13 +21192,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						rollbackFailure = "cwd rollback was rejected";
 					}
 				} catch (rollbackError) {
-					rollbackFailure = `cwd rollback failed: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`;
+					rollbackFailure = `cwd rollback failed: ${caughtValueText(rollbackError)}`;
 				}
 				if (rollbackFailure) {
 					this.beginDispose();
 					this.#bash.finishSessionTransition(bashTransition, false);
 					logger.warn("Failed to restore cwd after session switch", { cwd: previousSessionState.cwd });
-					const original = error instanceof Error ? error.message : String(error);
+					const original = caughtValueText(error);
 					throw new Error(`${original} (${rollbackFailure}; the process may remain in ${cwdChangeTarget})`);
 				}
 			}

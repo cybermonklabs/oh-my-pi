@@ -51,6 +51,7 @@ import * as settingsStream from "@oh-my-pi/pi-coding-agent/session/settings-stre
 import { sharpshooterBackend } from "@oh-my-pi/pi-coding-agent/sharpshooter/backend";
 import { sharpshooterMemoryFilePath } from "@oh-my-pi/pi-coding-agent/sharpshooter/paths";
 import { getAgentDir, logger, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { refusalDisplayRows } from "../../agent/test/helpers";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { flush } from "./helpers/fake-clock";
 import { asGlobalFetch } from "./helpers/fetch-mock";
@@ -3590,6 +3591,56 @@ describe("advisor memory context", () => {
 		expect(requests.length).toBeGreaterThan(0);
 		for (const request of requests) expect(request).not.toContain("CLEARED-MANUAL-CASCADE-MEMORY");
 	});
+
+	// Failure mode: printing a manual end subscriber's throw replaces the accepted refusal and skips cleanup.
+	it.each(refusalDisplayRows())(
+		"keeps a refused manual compaction and its cleanup when a %s end subscriber throws",
+		async (_label, failure) => {
+			tempDir = TempDir.createSync("@pi-memory-manual-subscriber-");
+			const requests = captureMemoryRequests();
+			vi.spyOn(localBackend, "start").mockImplementation(() => {});
+			await Bun.write(summaryFile(), "CLEARED-MANUAL-SUBSCRIBER-MEMORY");
+			const advised = await createAdvisedSession("local", SessionManager.inMemory(tempDir.path()), undefined, {
+				"compaction.enabled": true,
+				"compaction.asyncEnabled": false,
+				"compaction.methodOrder": ["soft"],
+				"compaction.keepRecentTokens": 1,
+				"compaction.autoContinue": false,
+				"retry.enabled": false,
+			});
+			session = advised;
+			advised.setAdvisorEnabled(false);
+			await advised.prompt("First turn to compact.");
+			await advised.prompt("A retained second turn.");
+			await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+			const repair = failingRepair();
+			repair.failing = true;
+			const originals = recordMemoryRefusals();
+			const later: Array<{ aborted: boolean; errorMessage?: string }> = [];
+			const first = advised.subscribe(event => {
+				if (event.type === "manual_compaction_end") throw failure;
+			});
+			const second = advised.subscribe(event => {
+				if (event.type === "manual_compaction_end") later.push(event);
+			});
+			try {
+				const reason = compactionRefusalOf(await outcomeOf(advised.compact()));
+				expect(originals).toHaveLength(1);
+				expect({
+					originalRefusal: reason === originals[0],
+					laterEnds: later.length,
+					compacting: advised.isCompacting,
+				}).toEqual({ originalRefusal: true, laterEnds: 1, compacting: false });
+				expect(later[0]).toMatchObject({ aborted: false, errorMessage: expect.stringContaining(MEMORY_REFUSAL) });
+				repair.failing = false;
+				await expectUsableAfter(advised, requests, "Usable after the failed end subscriber.");
+			} finally {
+				first();
+				second();
+				repair.failing = false;
+			}
+		},
+	);
 
 	it.each(["accepted primary refusal", "ordinary primary failure (control)"] as const)(
 		"preserves an automatic %s through the real extension handler and onError listener",

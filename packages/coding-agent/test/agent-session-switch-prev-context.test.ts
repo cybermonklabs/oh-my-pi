@@ -6,10 +6,13 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { BashRunner, type BashSessionTransition } from "@oh-my-pi/pi-coding-agent/session/bash-runner";
 import type { BuildSessionContextOptions, SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { refusalDisplayRows } from "../../agent/test/helpers";
 
 /**
  * Regression for issue #3846: in-TUI `/resume` rebuilt the *previous*
@@ -41,6 +44,7 @@ describe("AgentSession.switchSession previous-context build", () => {
 	});
 
 	afterEach(async () => {
+		vi.restoreAllMocks();
 		while (sessions.length > 0) {
 			await sessions.pop()?.dispose();
 		}
@@ -54,6 +58,7 @@ describe("AgentSession.switchSession previous-context build", () => {
 	function buildSession(
 		tempDir: TempDir,
 		extensionRunner?: ExtensionRunner,
+		options: Pick<AgentSessionConfig, "rebuildSystemPrompt"> = {},
 	): { session: AgentSession; sessionManager: SessionManager } {
 		const sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
 		const agent = new Agent({
@@ -70,6 +75,7 @@ describe("AgentSession.switchSession previous-context build", () => {
 			settings: Settings.isolated({ "compaction.enabled": false }),
 			modelRegistry,
 			extensionRunner,
+			...options,
 		});
 		sessions.push(session);
 		return { session, sessionManager };
@@ -277,6 +283,123 @@ describe("AgentSession.switchSession previous-context build", () => {
 		expect(sessionManager.getCwd()).toBe(sourceDir.path());
 		expect(session.isDisposed).toBe(true);
 	});
+
+	for (const where of ["rollback", "original"] as const) {
+		it.each(refusalDisplayRows())(
+			`finishes fail-closed cwd cleanup when the ${where} callback throws %s`,
+			async (_label, failure) => {
+				const sourceDir = TempDir.createSync("@pi-switch-unprintable-source-");
+				const targetDir = TempDir.createSync("@pi-switch-unprintable-target-");
+				tempDirs.push(sourceDir, targetDir);
+				const { session } = buildSession(sourceDir);
+				const target = SessionManager.create(targetDir.path(), targetDir.path());
+				target.appendMessage({ role: "user", content: "target", timestamp: 2 });
+				await target.ensureOnDisk();
+				await target.flush();
+				const file = target.getSessionFile();
+				await target.close();
+				if (!file) throw new Error("Expected target session file");
+				let calls = 0;
+				let transition: BashSessionTransition | undefined;
+				const begin = BashRunner.prototype.beginSessionTransition;
+				vi.spyOn(BashRunner.prototype, "beginSessionTransition").mockImplementation(
+					function (this: BashRunner, options) {
+						transition = begin.call(this, options);
+						return transition;
+					},
+				);
+				const outcome = await session
+					.switchSession(file, {
+						onCwdChange: async () => {
+							if (calls++ === 0) throw where === "original" ? failure : new Error("settings reload failed");
+							throw where === "rollback" ? failure : new Error("cwd restore denied");
+						},
+					})
+					.then(
+						() => undefined,
+						reason => reason,
+					);
+				// beginDispose must run before the failure is reported; no further prompt may claim this session.
+				expect(session.isDisposed, "The failed cwd rollback must fail closed").toBe(true);
+				expect(transition?.newTarget.destination?.kind, "Bash ownership must settle after the failed switch").toBe(
+					"current",
+				);
+				expect(transition?.newTarget.pending).toBeUndefined();
+				expect(calls).toBe(2);
+				expect(outcome).toBeInstanceOf(Error);
+				expect((outcome as Error).message).toContain("cwd rollback failed");
+				expect((outcome as Error).message).toContain("process may remain in");
+			},
+		);
+	}
+
+	for (const where of ["committed reconciler", "committed prompt", "rollback reconciler"] as const) {
+		it.each(refusalDisplayRows())(
+			`settles switch ownership after the ${where} throws %s`,
+			async (_label, failure) => {
+				const sourceDir = TempDir.createSync("@pi-switch-report-source-");
+				const targetDir = TempDir.createSync("@pi-switch-report-target-");
+				tempDirs.push(sourceDir, targetDir);
+				let armed = false;
+				const { session, sessionManager } = buildSession(sourceDir, undefined, {
+					rebuildSystemPrompt: async () => {
+						if (armed && where === "committed prompt") throw failure;
+						return { systemPrompt: ["Test"] };
+					},
+				});
+				const previous = session.sessionId;
+				const target = SessionManager.create(targetDir.path(), targetDir.path());
+				target.appendMessage({ role: "user", content: "target", timestamp: 2 });
+				await target.ensureOnDisk();
+				await target.flush();
+				const file = target.getSessionFile();
+				await target.close();
+				if (!file) throw new Error("Expected target session file");
+				let transition: BashSessionTransition | undefined;
+				const begin = BashRunner.prototype.beginSessionTransition;
+				vi.spyOn(BashRunner.prototype, "beginSessionTransition").mockImplementation(
+					function (this: BashRunner, options) {
+						transition = begin.call(this, options);
+						return transition;
+					},
+				);
+				if (where !== "committed prompt")
+					session.setSessionSwitchReconciler(async () => {
+						throw failure;
+					});
+				const original = new Error("switch rejected after cwd adoption");
+				let cwdCalls = 0;
+				armed = true;
+				const outcome = await session
+					.switchSession(file, {
+						onCwdChange: async () => {
+							cwdCalls++;
+							if (where === "rollback reconciler" && cwdCalls === 1) throw original;
+							return true;
+						},
+					})
+					.then(
+						value => ({ resolved: true, value, reason: undefined }),
+						reason => ({ resolved: false, value: false, reason }),
+					);
+				expect(
+					transition?.newTarget.destination?.kind,
+					"Bash ownership must settle despite the failed report",
+				).toBe("current");
+				expect(transition?.newTarget.pending).toBeUndefined();
+				if (where === "rollback reconciler") {
+					expect(outcome.reason).toBe(original);
+					expect(cwdCalls).toBe(2);
+					expect(session.sessionId).toBe(previous);
+				} else {
+					expect(outcome).toMatchObject({ resolved: true, value: true });
+					expect(session.sessionFile).toBe(file);
+					expect(sessionManager.getCwd()).toBe(targetDir.path());
+				}
+				expect(session.isDisposed).toBe(false);
+			},
+		);
+	}
 	it("rejects reload when the session-before-switch hook cancels", async () => {
 		const tempDir = TempDir.createSync("@pi-switch-reload-cancel-");
 		tempDirs.push(tempDir);

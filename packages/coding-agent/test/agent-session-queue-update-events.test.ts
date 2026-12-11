@@ -58,6 +58,7 @@ import { setKeybindings } from "@oh-my-pi/pi-tui";
 import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { refusalDisplayRows } from "../../agent/test/helpers";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./collab/helpers/in-memory-relay";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 import { userTexts } from "./helpers/user-texts";
@@ -196,6 +197,249 @@ describe("AgentSession queue_update events", () => {
 			return original(messages, signal, preparedQueue);
 		};
 		return { started: started.promise, release: () => release.resolve() };
+	}
+
+	it.each(refusalDisplayRows())(
+		"notifies later session subscribers when a %s subscriber throws",
+		(_label, failure) => {
+			const target = createSession([]);
+			const received: string[] = [];
+			const first = target.subscribe(event => {
+				if (event.type === "notice") throw failure;
+			});
+			const second = target.subscribe(event => {
+				if (event.type === "notice") received.push(event.message);
+			});
+			let threw = false;
+			try {
+				try {
+					target.emitNotice("info", "Subscriber containment.");
+				} catch {
+					threw = true;
+				}
+				expect(received).toEqual(["Subscriber containment."]);
+				expect(threw).toBe(false);
+			} finally {
+				first();
+				second();
+			}
+		},
+	);
+
+	it.each(refusalDisplayRows())(
+		"contains a %s session subscriber rejection without rejecting its catch child",
+		async (_label, failure) => {
+			const target = createSession([]);
+			const rejection = Promise.withResolvers<void>();
+			const settled = Promise.withResolvers<boolean>();
+			const originalCatch = rejection.promise.catch.bind(rejection.promise);
+			const spy = vi.spyOn(rejection.promise, "catch").mockImplementation(onRejected => {
+				const child = originalCatch(onRejected);
+				void child.then(
+					() => settled.resolve(true),
+					() => settled.resolve(false),
+				);
+				return child;
+			});
+			const received: string[] = [];
+			const first = target.subscribe(event => {
+				if (event.type === "notice") return rejection.promise;
+			});
+			const second = target.subscribe(event => {
+				if (event.type === "notice") received.push(event.message);
+			});
+			try {
+				target.emitNotice("info", "Rejected subscriber containment.");
+				rejection.reject(failure);
+				expect(await settled.promise, "The subscriber containment catch must fulfill").toBe(true);
+				expect(received).toEqual(["Rejected subscriber containment."]);
+			} finally {
+				first();
+				second();
+				spy.mockRestore();
+			}
+		},
+	);
+
+	it.each(refusalDisplayRows())(
+		"notifies later run-state listeners when a %s listener throws",
+		async (_label, failure) => {
+			const target = createSession([{ content: ["done"] }]);
+			const received: string[] = [];
+			const first = target.subscribeRunState(state => {
+				if (state === "running") throw failure;
+			});
+			const second = target.subscribeRunState(state => received.push(state));
+			try {
+				const outcome = await target.prompt("hello").then(
+					() => false,
+					() => true,
+				);
+				await target.waitForIdle();
+				expect(received).toEqual(["running", "idle"]);
+				expect(outcome).toBe(false);
+				expect(target.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+			} finally {
+				first();
+				second();
+			}
+		},
+	);
+
+	it.each(refusalDisplayRows())(
+		"notifies later session-change callbacks when a %s callback throws",
+		async (_label, failure) => {
+			const target = createSession([{ content: ["done"] }]);
+			const previous = target.sessionId;
+			const received: string[] = [];
+			const first = target.registerSessionChangeCallback(() => {
+				throw failure;
+			});
+			const second = target.registerSessionChangeCallback(() => received.push(target.sessionId));
+			try {
+				const outcome = await target.newSession().then(
+					started => started,
+					() => false,
+				);
+				expect(received).toEqual([target.sessionId]);
+				expect(outcome).toBe(true);
+				expect(target.sessionId).not.toBe(previous);
+				await target.prompt("Usable after session change.");
+				expect(target.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+			} finally {
+				first();
+				second();
+			}
+		},
+	);
+
+	it.each(refusalDisplayRows())(
+		"finishes a new session after its mode reconciler throws %s",
+		async (_label, failure) => {
+			const target = createSession([{ content: ["done"] }]);
+			await target.steer("outgoing steer", undefined, { holdUntilNextRun: true });
+			target.setSessionSwitchReconciler(async () => {
+				throw failure;
+			});
+			const outcome = await target.newSession().then(
+				value => ({ resolved: true, value }),
+				() => ({ resolved: false }),
+			);
+			expect(outcome).toEqual({ resolved: true, value: true });
+			expect(target.getQueuedMessages().steering).toEqual([]);
+			await target.prompt("New-session work after reconciliation failure.");
+			expect(target.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+		},
+	);
+
+	for (const mode of ["throw", "reject"] as const) {
+		it.each(refusalDisplayRows())(
+			`delivers later steers when a %s onTaken sender ${mode}s`,
+			async (_label, failure) => {
+				const target = createSession([{ content: ["done"] }]);
+				const rejection = Promise.withResolvers<void>();
+				const settled = Promise.withResolvers<boolean>();
+				const originalCatch = rejection.promise.catch.bind(rejection.promise);
+				const spy = vi.spyOn(rejection.promise, "catch").mockImplementation(onRejected => {
+					const child = originalCatch(onRejected);
+					void child.then(
+						() => settled.resolve(true),
+						() => settled.resolve(false),
+					);
+					return child;
+				});
+				let later = 0;
+				const recorded: string[] = [];
+				const unsubscribe = target.subscribe(event => {
+					if (event.type === "message_end" && event.message.role === "user")
+						recorded.push(...userTexts([event.message]));
+				});
+				try {
+					await target.steer("first", undefined, {
+						holdUntilNextRun: true,
+						onTaken: () => {
+							if (mode === "throw") throw failure;
+							rejection.reject(failure);
+							return rejection.promise;
+						},
+					});
+					await target.steer("second", undefined, {
+						holdUntilNextRun: true,
+						onTaken: () => {
+							later++;
+						},
+					});
+					const outcome = await target.prompt("Take the steers.").then(
+						() => false,
+						() => true,
+					);
+					if (mode === "reject") expect(await settled.promise, "The sender catch must fulfill").toBe(true);
+					expect(later).toBe(1);
+					expect(outcome).toBe(false);
+					expect(target.getQueuedMessages().steering).toEqual([]);
+					expect(recorded, "Later session subscribers must see the taken steer").toContain("first");
+				} finally {
+					unsubscribe();
+					spy.mockRestore();
+				}
+			},
+		);
+
+		it.each(refusalDisplayRows())(
+			`keeps held input usable when a %s onHeld sender ${mode}s`,
+			async (_label, failure) => {
+				const target = createSession([{ content: ["first reply"] }, { content: ["done"] }]);
+				const rejection = Promise.withResolvers<void>();
+				const settled = Promise.withResolvers<boolean>();
+				const originalCatch = rejection.promise.catch.bind(rejection.promise);
+				const spy = vi.spyOn(rejection.promise, "catch").mockImplementation(onRejected => {
+					const child = originalCatch(onRejected);
+					void child.then(
+						() => settled.resolve(true),
+						() => settled.resolve(false),
+					);
+					return child;
+				});
+				let later = 0;
+				try {
+					const outcome = await target
+						.prompt("first held steer", {
+							streamingBehavior: "steer",
+							idleSteer: {
+								queueId: "first-held",
+								onTaken: () => {},
+								onHeld: () => {
+									if (mode === "throw") throw failure;
+									rejection.reject(failure);
+									return rejection.promise;
+								},
+							},
+						})
+						.then(
+							() => false,
+							() => true,
+						);
+					if (mode === "reject") expect(await settled.promise, "The sender catch must fulfill").toBe(true);
+					await target.prompt("second held steer", {
+						streamingBehavior: "steer",
+						idleSteer: {
+							queueId: "second-held",
+							onTaken: () => {},
+							onHeld: () => {
+								later++;
+							},
+						},
+					});
+					expect(later).toBe(1);
+					expect(outcome).toBe(false);
+					await target.prompt("Take held input.");
+					expect(target.getQueuedMessages().steering).toEqual([]);
+					expect(target.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+				} finally {
+					spy.mockRestore();
+				}
+			},
+		);
 	}
 
 	it("shows both queued follow-ups, then one after removal, then empty after delivery", async () => {

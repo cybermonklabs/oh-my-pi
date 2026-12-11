@@ -39,6 +39,15 @@ import { tinyTitleClient } from "../tiny/title-client";
 import { cfgRetryModelFallback } from "../session/settings";
 import { DEFAULT_SPINNER_INTERVAL_MS, SPINNER_INTERVAL_STATIC } from "@oh-my-pi/pi-tui/spinner-clock";
 
+/** Keep title failure reports printable without changing ordinary Error messages. */
+function titleFailureText(value: unknown): string {
+	try {
+		return value instanceof Error ? value.message : String(value);
+	} catch {
+		return "<unprintable title failure>";
+	}
+}
+
 const TITLE_SYSTEM_PROMPT = prompt.render(titleSystemPrompt);
 const TITLE_MARKER_INSTRUCTION = prompt.render(titleMarkerInstruction);
 
@@ -519,7 +528,7 @@ async function generateTitleOnlineWithModels(
 				logger.debug("title-generator: aborted", {
 					...modelContext,
 					reason: "aborted",
-					error: err instanceof Error ? err.message : String(err),
+					error: titleFailureText(err),
 				});
 				return null;
 			}
@@ -527,7 +536,7 @@ async function generateTitleOnlineWithModels(
 			logger.warn("title-generator: error", {
 				...modelContext,
 				reason: "exception",
-				error: err instanceof Error ? err.message : String(err),
+				error: titleFailureText(err),
 			});
 		}
 	}

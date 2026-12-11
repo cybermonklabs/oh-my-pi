@@ -40,6 +40,7 @@ import { SessionProviderBoundary } from "@oh-my-pi/pi-coding-agent/session/sessi
 import { toolsDigestOfEntry } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { refusalDisplayRows } from "../../agent/test/helpers";
 
 import { cfgMnemopiInjectionTokenLimit } from "@oh-my-pi/pi-coding-agent/mnemopi/settings";
 
@@ -195,6 +196,68 @@ describe("queued user delivery policy", () => {
 			},
 		};
 	}
+
+	it.each(refusalDisplayRows())(
+		"settles a scheduled continuation with its failure after an error listener throws %s",
+		async (_label, failure) => {
+			const f = setup();
+			let first = true;
+			f.pausePreparation(async () => {
+				if (first) {
+					first = false;
+					throw new Error("extension preparation failed");
+				}
+			});
+			session.extensionRunner?.onError(() => {
+				throw failure;
+			});
+			const observed: unknown[] = [];
+			session.setIrcWakeTurnObserver(() => error => {
+				observed.push(error);
+			});
+			await session.steer("Queued continuation whose preparation fails.");
+			await session.waitForIdle();
+			expect(observed, "The continuation must return its failed outcome to the turn observer").toEqual([failure]);
+			f.pausePreparation(async () => {});
+			await session.prompt("Usable after a failed scheduled continuation.");
+			expect(f.requests).toHaveLength(1);
+		},
+	);
+
+	it.each(refusalDisplayRows())(
+		"preserves a recorded IRC wake and later work when its preparation error listener throws %s",
+		async (_label, failure) => {
+			const f = setup();
+			let failing = true;
+			f.pausePreparation(async () => {
+				if (failing) throw new Error("wake preparation failed");
+			});
+			session.extensionRunner?.onError(() => {
+				if (failing) throw failure;
+			});
+			const body = "A peer wake retained after failed preparation.";
+			const outcome = await session
+				.deliverIrcMessage({
+					id: "failed-preparation-wake",
+					from: "peer",
+					to: MAIN_AGENT_ID,
+					body,
+					ts: Date.now(),
+				})
+				.then(
+					result => ({ resolved: true, result }),
+					() => ({ resolved: false }),
+				);
+			await session.waitForIdle();
+			expect(outcome).toEqual({ resolved: true, result: "woken" });
+			expect(f.delivered.filter(message => JSON.stringify(message).includes(body))).toHaveLength(1);
+			expect(f.requests).toHaveLength(0);
+			failing = false;
+			await session.prompt("Work after a failed IRC preparation.");
+			expect(f.requests).toHaveLength(1);
+			expect(JSON.stringify(f.requests[0].messages)).toContain(body);
+		},
+	);
 
 	async function setupMemory(
 		backendId: "mnemopi" | "hindsight",

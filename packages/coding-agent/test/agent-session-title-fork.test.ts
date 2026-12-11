@@ -11,6 +11,7 @@ import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TodoTool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { refusalDisplayRows } from "../../agent/test/helpers";
 
 let session: AgentSession | undefined;
 let authStorage: AuthStorage | undefined;
@@ -44,7 +45,11 @@ async function createSession(
 	main: MockModel,
 	side: MockModel,
 	settings: Record<string, unknown> = {},
-	{ autoTitle = true, todo = false }: { autoTitle?: boolean; todo?: boolean } = {},
+	{
+		autoTitle = true,
+		todo = false,
+		sideFailure,
+	}: { autoTitle?: boolean; todo?: boolean; sideFailure?: { value: unknown } } = {},
 ): Promise<AgentSession> {
 	authStorage = await AuthStorage.create(":memory:");
 	authStorage.keys.setRuntime("anthropic", "test-key");
@@ -82,7 +87,11 @@ async function createSession(
 		settings: sessionSettings,
 		modelRegistry: new ModelRegistry(authStorage),
 		toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
-		sideStreamFn: side.stream,
+		sideStreamFn: sideFailure
+			? async () => {
+					throw sideFailure.value;
+				}
+			: side.stream,
 		autoTitle,
 	});
 	return session;
@@ -151,6 +160,42 @@ describe("AgentSession title fork", () => {
 		expect(titleInputs[0]).toContain(FIRST_MESSAGE);
 		expect(titleInputs[1]).toContain("Fix flaky park tests");
 	});
+
+	it.each(refusalDisplayRows())(
+		"names the session with the fallback after a title fork throws %s",
+		async (_label, failure) => {
+			const main = createMockModel({ responses: [{ content: ["Reading the park tests first."] }] });
+			const side = createMockModel({ responses: [] });
+			const target = await createSession(main, side, {}, { sideFailure: { value: failure } });
+			const replies = ["<title>Fix flaky park tests</title>", "<title>🧪 FLAKY</title>"];
+			const fallback = vi
+				.spyOn(ai, "completeSimple")
+				.mockImplementation(async () => createAssistantMessage(replies.shift() ?? "<title/>"));
+			const settled = Promise.withResolvers<void>();
+			const generate = vi.spyOn(target, "generateTitle");
+			const ephemeral = target.runEphemeralTurn;
+			vi.spyOn(target, "runEphemeralTurn").mockImplementation(function (this: AgentSession, options) {
+				const promise = ephemeral.call(this, options);
+				const originalThen = promise.then.bind(promise);
+				vi.spyOn(promise, "then").mockImplementation((onFulfilled, onRejected) => {
+					const child = originalThen(onFulfilled, onRejected);
+					void child.then(
+						() => settled.resolve(),
+						() => settled.resolve(),
+					);
+					return child;
+				});
+				return promise;
+			});
+			const titled = nextTitle(target);
+			await target.prompt(FIRST_MESSAGE);
+			await settled.promise;
+			expect(generate.mock.calls.length, "The failed fork must start the fallback title request").toBeGreaterThan(0);
+			await titled;
+			expect(target.sessionName).toBe("🧪 FLAKY: Fix flaky park tests");
+			expect(fallback).toHaveBeenCalledTimes(2);
+		},
+	);
 
 	it.each([
 		["omits the code", '<title nf="nf-md-flask" emoji="🧪">Fix flaky park tests</title>'],

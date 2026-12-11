@@ -46,6 +46,15 @@ function formatError(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
+/** Receipt failures must remain printable even when a dispatcher throws an unprintable value. */
+function yieldFailureText(value: unknown): string {
+	try {
+		return value instanceof Error ? value.message : String(value);
+	} catch {
+		return "<unprintable yield failure>";
+	}
+}
+
 export class YieldQueue {
 	readonly #options: YieldQueueOptions;
 	readonly #dispatchers = new Map<string, StoredDispatcher>();
@@ -259,9 +268,9 @@ export class YieldQueue {
 				try {
 					stale = dispatcher.isStale(entry.value);
 				} catch (error) {
-					const staleError = toError(error);
+					const staleError = error instanceof Error ? error : new Error(yieldFailureText(error));
 					entry.reject?.(staleError);
-					logger.warn("Yield queue stale check failed", { kind, error: formatError(error) });
+					logger.warn("Yield queue stale check failed", { kind, error });
 					continue;
 				}
 				if (stale) {
@@ -280,9 +289,9 @@ export class YieldQueue {
 			}
 			return { message, entries: survivors };
 		} catch (error) {
-			const buildError = toError(error);
+			const buildError = error instanceof Error ? error : new Error(yieldFailureText(error));
 			this.#rejectEntries(survivors, buildError);
-			logger.warn("Yield queue build failed", { kind, error: formatError(error) });
+			logger.warn("Yield queue build failed", { kind, error });
 			return null;
 		}
 	}

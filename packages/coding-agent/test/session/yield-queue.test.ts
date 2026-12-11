@@ -3,6 +3,7 @@ import { type AgentMessage, ASIDE_MESSAGE_COMMIT, type CommittableAsideMessage }
 import { YieldQueue } from "@oh-my-pi/pi-coding-agent/session/yield-queue";
 import { liveAfterGc } from "../helpers/gc";
 import { rejectionOf } from "../helpers/rejection";
+import { refusalDisplayRows } from "../../../agent/test/helpers";
 
 type Entry = {
 	id: string;
@@ -151,6 +152,55 @@ async function commitDuringTurnOneEntry(
 }
 
 describe("YieldQueue", () => {
+	for (const where of ["stale check", "build"] as const) {
+		test.each(refusalDisplayRows())(
+			`rejects drained receipts when the ${where} throws %s`,
+			async (_label, failure) => {
+				const harness = createHarness(true);
+				harness.queue.register<Entry>("broken", {
+					isStale:
+						where === "stale check"
+							? () => {
+									throw failure;
+								}
+							: undefined,
+					build: () => {
+						if (where === "build") throw failure;
+						return userMessage("never delivered");
+					},
+				});
+				harness.queue.register<Entry>("later", { build: () => userMessage("later delivery") });
+				const outcomes: Array<{ rejected: boolean; reason?: unknown }> = [];
+				const receipt = harness.queue.enqueueWithReceipt("broken", { id: "failed" }).then(
+					() => {
+						outcomes.push({ rejected: false });
+					},
+					reason => {
+						outcomes.push({ rejected: true, reason });
+					},
+				);
+				const later = harness.queue.enqueueWithReceipt("later", { id: "later" });
+				try {
+					const threw = await harness.queue.flush("streaming").then(
+						() => false,
+						() => true,
+					);
+					expect(outcomes, "The drained entry's receipt must reject instead of remaining pending").toEqual([
+						{ rejected: true, reason: expect.any(Error) },
+					]);
+					expect(threw).toBe(false);
+					if (failure instanceof Error) expect(outcomes[0].reason).toBe(failure);
+					await receipt;
+					await later;
+					expect(harness.streamingMessages.map(messageText)).toEqual(["later delivery"]);
+				} finally {
+					harness.queue.clear();
+					await later.catch(() => {});
+				}
+			},
+		);
+	}
+
 	test("enqueue while streaming defers until streaming flush", async () => {
 		const harness = createHarness(true);
 		harness.queue.register<Entry>("items", {

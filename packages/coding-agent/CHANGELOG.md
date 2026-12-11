@@ -89,6 +89,7 @@
 
 ### Fixed
 
+- Unprintable extension and listener failures no longer skip later listeners, replace a refused compaction or title, interrupt command results and session-switch cleanup, or leave background-job results and yield receipts unsettled ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - A memory refusal during queued or wake preparation keeps its original error when model rollback fails; rollback failures are logged and the preparation's thinking and fallback-routing changes are still undone ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - Recursive compaction fallbacks no longer report a discarded optional-summary refusal instead of a later cancellation or notification failure. Unprintable recorded refusals display safely without replacing the original value, and genuine non-Error automatic failures retain their existing fallback text ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))
 - A memory summary that startup consolidation writes in the background no longer changes the prompt of a session that has already sent a request, and advisors only see memory their session adopted. ([#22228](https://github.com/can1357/oh-my-pi/pull/22228) by [@sjawhar](https://github.com/sjawhar))

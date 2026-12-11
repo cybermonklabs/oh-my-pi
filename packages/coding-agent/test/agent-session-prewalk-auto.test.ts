@@ -12,10 +12,12 @@ import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/ex
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { PREWALK_MODEL_CHANGE_ROLE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionTools } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import { cfgPrewalkAuto } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { EAGER_TODO_PRELUDE_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/todo-tracker";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
@@ -24,6 +26,7 @@ import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { gatewaySessionOptions } from "./helpers/anthropic-gateway";
 import { asGlobalFetch } from "./helpers/fetch-mock";
+import { createUserMessage, refusalDisplayRows } from "../../agent/test/helpers";
 
 /**
  * `prewalk.auto`: the native judge decides per user task whether to arm the
@@ -169,6 +172,9 @@ describe("AgentSession auto-prewalk", () => {
 		/** `todo.eager`, which adds a first-turn reminder before the judge answers. */
 		todoEager?: "preferred" | "always";
 		beforeStream?: (context: Context, options?: SimpleStreamOptions) => Promise<void>;
+		rebuildSystemPrompt?: AgentSessionConfig["rebuildSystemPrompt"];
+		createThinkTool?: AgentSessionConfig["createThinkTool"];
+		externalThinking?: boolean;
 	}
 
 	function prepareFixture(options: FixtureOptions) {
@@ -193,6 +199,7 @@ describe("AgentSession auto-prewalk", () => {
 			"compaction.enabled": false,
 			"prewalk.enabled": false,
 			modelRoles: { judge: "typesafe/jev-1.14.0" },
+			...(options.externalThinking ? { externalThinking: true } : {}),
 			...(options.auto ? { "prewalk.auto": options.auto } : {}),
 			...(options.todoEager ? { "todo.eager": options.todoEager } : {}),
 		});
@@ -243,6 +250,8 @@ describe("AgentSession auto-prewalk", () => {
 			prewalk: startupTarget ? { target: startupTarget, thinkingLevel: Effort.Low } : undefined,
 			agentKind: options.agentKind,
 			suppressAutoPrewalk: options.suppressAutoPrewalk,
+			rebuildSystemPrompt: options.rebuildSystemPrompt,
+			createThinkTool: options.createThinkTool,
 		});
 		session = created;
 		const notices: string[] = [];
@@ -996,6 +1005,124 @@ describe("AgentSession auto-prewalk", () => {
 			expect(f.nudges[boundary]?.filter(nudge => nudge === "prewalk-plan")).toHaveLength(1);
 			expect(f.contexts[boundary]).toContain("task two");
 		});
+
+		it.each(refusalDisplayRows())(
+			"continues tagged work and emits a notice when temporary-model restoration throws %s",
+			async (_label, failure) => {
+				stubJudge([PREWALK, DIRECT]);
+				const f = createFixture([...cycle(), done("two")], { auto: "on" });
+				await f.session.prompt("task one");
+				expect(f.session.model?.id).toBe(f.target.id);
+				f.session.setClientBridge({ capabilities: {}, deferAgentInitiatedTurns: true });
+				vi.spyOn(f.modelRegistry, "refreshSelectedModelMetadata").mockRejectedValueOnce(failure);
+				f.session.agent.followUp({ ...createUserMessage("task two"), tag: "restoration-failure" });
+				const boundary = f.requested.length;
+				// The queued task awaits ready, then still prepares and delivers after restoration fails.
+				const rejected = await f.session.agent.continue().then(
+					() => false,
+					() => true,
+				);
+				expect(f.notices.some(message => message.includes("could not restore"))).toBe(true);
+				expect(rejected).toBe(false);
+				expect(f.requested.slice(boundary)).toEqual([f.target.id]);
+				expect(f.contexts.at(-1)).toContain("task two");
+			},
+		);
+
+		for (const where of ["restored view", "think tool"] as const) {
+			it.each(refusalDisplayRows())(
+				`finishes withdrawn prewalk cleanup when the ${where} callback throws %s`,
+				async (_label, failure) => {
+					stubJudge([PREWALK, PREWALK, DIRECT]);
+					const credentialsEntered = Promise.withResolvers<void>();
+					const credentials = Promise.withResolvers<string>();
+					let failing = false;
+					let restoredBuilds = 0;
+					const f = createFixture([...cycle(), done("later")], {
+						auto: "on",
+						externalThinking: where === "think tool",
+						createThinkTool: async () => {
+							if (failing) throw failure;
+							return null;
+						},
+						rebuildSystemPrompt: async () => {
+							if (failing) {
+								restoredBuilds++;
+								if (where === "restored view") throw failure;
+							}
+							return { systemPrompt: ["Test"] };
+						},
+					});
+					await f.session.prompt("task one");
+					expect(f.session.model?.id).toBe(f.target.id);
+					// Observe only promises returned by real model switches. Consume the fulfillment-only
+					// bookkeeping child's rejection without changing the promise abort() itself awaits.
+					const track = SessionTools.prototype.trackModelSwitch;
+					vi.spyOn(SessionTools.prototype, "trackModelSwitch").mockImplementation(function <T>(
+						this: SessionTools,
+						work: () => Promise<T>,
+					): Promise<T> {
+						const promise = track.call(this, work) as Promise<T>;
+						const originalCatch = promise.catch.bind(promise);
+						vi.spyOn(promise, "catch").mockImplementation(onRejected => {
+							const result = originalCatch(onRejected);
+							const originalThen = result.then.bind(result);
+							vi.spyOn(result, "then").mockImplementation((onFulfilled, onRejected) => {
+								const child = originalThen(onFulfilled, onRejected);
+								void child.catch(() => {});
+								return child;
+							});
+							return result;
+						});
+						return promise;
+					});
+					f.session.setClientBridge({ capabilities: {}, deferAgentInitiatedTurns: true });
+					f.session.agent.getApiKey = () => () => {
+						credentialsEntered.resolve();
+						return credentials.promise;
+					};
+					f.session.agent.followUp({ ...createUserMessage("task two"), tag: "withdraw-restore-failure" });
+					const running = f.session.agent.continue().then(
+						() => {},
+						() => {},
+					);
+					let aborting: Promise<boolean> | undefined;
+					try {
+						await Promise.race([
+							credentialsEntered.promise,
+							running.then(() => {
+								throw new Error("Expected held credentials");
+							}),
+						]);
+						// The new run chose the planning route, but sent none of the tagged task.
+						expect(f.session.model?.id).toBe(f.primary.id);
+						f.session.agent.abort();
+						credentials.resolve("test-key");
+						await running;
+						await f.session.waitForIdle();
+						failing = true;
+						f.session.withdrawQueued(["withdraw-restore-failure"], { forInterrupt: true });
+						aborting = f.session.abort({ reason: USER_INTERRUPT_LABEL }).then(
+							() => true,
+							() => false,
+						);
+						expect(await aborting, "The withdrawal's reporting catch must let abort cleanup finish").toBe(true);
+						expect(
+							restoredBuilds,
+							"The restored view rebuild after think reconciliation must run",
+						).toBeGreaterThan(0);
+						failing = false;
+						await f.session.prompt("Usable after withdrawn restoration.");
+						expect(f.contexts.at(-1)).toContain("Usable after withdrawn restoration.");
+					} finally {
+						credentials.resolve("test-key");
+						failing = false;
+						await aborting;
+						await running;
+					}
+				},
+			);
+		}
 
 		it("drops an auto arm its task never used and judges the next task afresh", async () => {
 			const calls = stubJudge([PREWALK, PRIMARY]);

@@ -11,12 +11,14 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { readArchiveEntries } from "@oh-my-pi/pi-utils/ar";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { DEEP_LEVELS, nestedChain, nestingOf } from "../../../ai/test/helpers/deep-nesting";
+import { refusalDisplayRows } from "../../../agent/test/helpers";
 
 function subagentJsonl(id: string, userText: string | null): string {
 	const lines = [
@@ -48,7 +50,7 @@ describe("AgentSession.dumpSessionArchiveToTmpDir", () => {
 	let session: AgentSession;
 	const archives: string[] = [];
 
-	function createSession(prompt: string): AgentSession {
+	function createSession(prompt: string, convertToLlm?: AgentSessionConfig["convertToLlm"]): AgentSession {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected bundled anthropic model");
 		const authStorage = createInMemoryAuthStorage();
@@ -65,6 +67,7 @@ describe("AgentSession.dumpSessionArchiveToTmpDir", () => {
 			settings: Settings.isolated({ "compaction.enabled": false }),
 			modelRegistry: new ModelRegistry(authStorage),
 			advisorTools: [],
+			convertToLlm,
 		});
 	}
 
@@ -108,6 +111,31 @@ describe("AgentSession.dumpSessionArchiveToTmpDir", () => {
 		expect(text("subagents/Scout/Helper.md")).toContain("helper task");
 		expect(JSON.parse(text("llm-request.json")).messages).toHaveLength(1);
 	});
+
+	it.each(refusalDisplayRows())(
+		"still archives the transcript when the optional request converter throws %s",
+		async (_label, failure) => {
+			await session.dispose();
+			session = createSession("Transcript preserved after converter failure.", async () => {
+				throw failure;
+			});
+			const outcome = await session.dumpSessionArchiveToTmpDir().then(
+				archive => ({ archive }),
+				() => ({ archive: undefined }),
+			);
+			expect(outcome.archive?.files, "The transcript archive must still be returned").toEqual(["session.md"]);
+			if (!outcome.archive) throw new Error("Expected transcript archive");
+			archives.push(outcome.archive.path);
+			const entries = await readArchiveEntries({
+				bytes: await Bun.file(outcome.archive.path).bytes(),
+				format: "zip",
+			});
+			expect(new TextDecoder().decode(entries.get("session.md"))).toContain(
+				"Transcript preserved after converter failure.",
+			);
+			expect(entries.has("llm-request.json")).toBe(false);
+		},
+	);
 
 	it("includes a live subagent's unpersisted in-flight turn and pending tools", async () => {
 		const sessionFile = session.sessionManager.getSessionFile();

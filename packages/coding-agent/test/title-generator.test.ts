@@ -23,6 +23,7 @@ import { setNativeRendering } from "@oh-my-pi/pi-tui/native/state";
 import { isWsl, logger, setTerminalHeadless } from "@oh-my-pi/pi-utils";
 import { provider } from "./helpers/completion-provider";
 import { mockWindowsConsoleTitle, type WindowsConsoleTitleMock } from "./terminal-title-test-utils";
+import { refusalDisplayRows } from "../../agent/test/helpers";
 
 function getModelOrThrow(id: string): Model<Api> {
 	const model = getBundledModel("anthropic", id);
@@ -661,6 +662,35 @@ describe("title generator", () => {
 
 			expect({ title, sent, asked }).toEqual({ title: null, sent: [], asked: 1 });
 		});
+
+		it.each(refusalDisplayRows())(
+			"returns no title after recording %s refusal before cancellation without a fallback request",
+			async (_label, refusal) => {
+				const controller = new AbortController();
+				const asked: string[] = [];
+				vi.spyOn(ai, "completeSimple").mockImplementation(async (model, _context, options) => {
+					asked.push(model.id);
+					options?.onDispatchRefusal?.(refusal);
+					controller.abort(new Error("cancel after accepted refusal"));
+					throw refusal;
+				});
+				const outcome = await generateSessionTitle(
+					"Investigate the resolver",
+					registry(),
+					settings(),
+					"refused-title",
+					undefined,
+					undefined,
+					undefined,
+					controller.signal,
+				).then(
+					title => ({ resolved: true, title }),
+					() => ({ resolved: false }),
+				);
+				expect(outcome).toEqual({ resolved: true, title: null });
+				expect(asked).toEqual([primary.id]);
+			},
+		);
 
 		// Control: a genuine failure of the first model still moves to the fallback.
 		it("moves to the fallback model after the first one's error turn (control)", async () => {

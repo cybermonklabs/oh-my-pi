@@ -28,6 +28,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/tool-result-prunes";
 import type { SessionTitleUpdate } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { UnleasedSessionStorage } from "./helpers/unleased-session-storage";
+import { refusalDisplayRows } from "../../agent/test/helpers";
 
 interface DetachableWriter extends SessionStorageWriter {
 	detach(): void;
@@ -1182,6 +1183,33 @@ describe("SessionManager atomic entry batches", () => {
 		expect(manager.getBranch().at(-1)).toMatchObject({ type: "custom", customType: "committed-terminal" });
 		await manager.close();
 	});
+
+	it.each(refusalDisplayRows())(
+		"persists an appended entry despite a collab hook throwing %s",
+		async (_label, failure) => {
+			const storage = new MemorySessionStorage();
+			const manager = SessionManager.create("/cwd", "/sessions", storage);
+			manager.onEntryAppended = () => {
+				throw failure;
+			};
+			let threw = false;
+			try {
+				try {
+					manager.appendCustomEntry("recorded-despite-collab-failure");
+				} catch {
+					threw = true;
+				}
+				expect(threw, "An entry hook must not interrupt the append").toBe(false);
+				await manager.ensureOnDisk();
+				await manager.flush();
+				const file = manager.getSessionFile();
+				if (!file) throw new Error("Expected session file");
+				expect(await storage.readText(file)).toContain('"customType":"recorded-despite-collab-failure"');
+			} finally {
+				await manager.close();
+			}
+		},
+	);
 
 	it("reparents and durably preserves a concurrent append when the staged batch rolls back", async () => {
 		const storage = new GatedAtomicFailureStorage();

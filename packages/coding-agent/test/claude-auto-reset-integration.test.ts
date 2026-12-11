@@ -27,6 +27,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { __resetDirsFromEnvForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { servedByCredential } from "./helpers/served-by-credential";
+import { refusalDisplayRows } from "../../agent/test/helpers";
 
 import { cfgClaudeResetsAutoRedeem } from "@oh-my-pi/pi-coding-agent/session/settings";
 
@@ -937,6 +938,47 @@ describe("Claude saved-reset trigger integration", () => {
 		expect(coordinator.attemptedKeys.size).toBe(0);
 		expect(cfgClaudeResetsAutoRedeem.get(session.settings)).toBe("unset");
 	});
+
+	it.each(refusalDisplayRows())(
+		"preserves the no-spend reset outcome when the consent selector throws %s",
+		async (_label, failure) => {
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const { session, coordinator, targets } = buildSession({
+				report: claudeReport(1),
+				status: claudeStatus(true),
+				streamErrorFirst: true,
+				autoRedeem: "unset",
+				consent: async () => {
+					entered.resolve();
+					await release.promise;
+					throw failure;
+				},
+			});
+			const running = session.prompt("Request whose saved-reset prompt fails.").then(
+				() => {},
+				() => {},
+			);
+			try {
+				await Promise.race([
+					entered.promise,
+					running.then(() => {
+						throw new Error("Expected reset consent");
+					}),
+				]);
+				const recovery = coordinator.inFlightByAccount.values().next().value;
+				if (!recovery) throw new Error("Expected the shared reset recovery");
+				release.resolve();
+				expect(await recovery, "A failed consent must not authorize a reset").toMatchObject({ restored: false });
+				await running;
+				expect(targets).toEqual([]);
+				expect(coordinator.inFlightByAccount.size).toBe(0);
+			} finally {
+				release.resolve();
+				await running;
+			}
+		},
+	);
 
 	it("still asks before spending an imminent reset when a prompt UI is available", async () => {
 		const status = claudeStatus(false);

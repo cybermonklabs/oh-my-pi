@@ -5,6 +5,7 @@ import {
 	type SessionStorageIndexEntry,
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { refusalDisplayRows } from "../../agent/test/helpers";
 
 /**
  * Backend that accepts every lookup but fails the fire-and-forget publish.
@@ -69,6 +70,28 @@ async function createManagerWithFailingPublish(): Promise<{
 }
 
 describe("SessionManager persistence latch on drain-only failures", () => {
+	it.each(refusalDisplayRows())(
+		"keeps the persistence failure and later observer when an observer throws %s",
+		async (_label, failure) => {
+			const { backend, storage, manager } = await createManagerWithFailingPublish();
+			const observed: Error[] = [];
+			manager.onPersistenceError(() => {
+				throw failure;
+			});
+			manager.onPersistenceError(error => observed.push(error));
+			storage.writeTextSync("/sessions/observer.jsonl", '{"type":"session"}\\n');
+			const reason = await manager.flush().then(
+				() => undefined,
+				error => error,
+			);
+			expect(observed, "The next persistence observer must receive the original disk failure").toEqual([
+				backend.failure,
+			]);
+			expect(reason).toBe(backend.failure);
+			await manager.close().catch(() => {});
+		},
+	);
+
 	it("latches a close() drain failure and notifies observers before rejecting", async () => {
 		const { backend, storage, manager } = await createManagerWithFailingPublish();
 

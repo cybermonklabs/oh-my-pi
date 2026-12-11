@@ -1,7 +1,7 @@
 import { afterAll, afterEach, expect, it, vi } from "bun:test";
 import { scheduler } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage, type AgentRunRefusal, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import * as compaction from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockHandler, type MockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
@@ -33,6 +33,7 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-tui/chat/messages";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { flush } from "@oh-my-pi/pi-utils/logger";
+import { refusalDisplayRows } from "../../agent/test/helpers";
 import { activateTodoTool, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { failMemoryRepairs } from "./helpers/memory-repair";
 
@@ -1904,5 +1905,78 @@ it.each(["continue", "block"] as const)(
 			steer: requestContains(f, 1, LIVE_STEER),
 			queued: f.session.getQueuedMessages().steering,
 		}).toEqual({ request: true, hidden: false, steer: true, queued: [] });
+	},
+);
+
+it.each(refusalDisplayRows())(
+	"keeps a refused turn and runs the later stop handler when the first throws %s",
+	async (_label, failure) => {
+		const refusal = new Error("terminal request refusal");
+		const f = await setup([reply(NEXT)], "block", {
+			onStop: () => {
+				throw failure;
+			},
+		});
+		const errors: string[] = [];
+		f.session.extensionRunner?.onError(error => errors.push(error.error));
+		let owner: AgentRunRefusal | undefined;
+		let starts = 0;
+		f.session.agent.streamFn = async (_model, _context, options) => {
+			starts++;
+			owner = f.session.agent.runRefusal?.();
+			f.session.primaryRunRefusalRecorder()(refusal);
+			options?.onDispatchRefusal?.(refusal);
+			throw refusal;
+		};
+		await f.session.prompt("A refused turn.").catch(() => {});
+		await idle(f);
+		expect(
+			f.events.filter(event => event.kind === "second handler"),
+			"Later session_stop handlers must still run",
+		).toHaveLength(1);
+		expect(owner?.refusal?.error).toBe(refusal);
+		expect(starts).toBe(1);
+		expect(f.session.messages.at(-1)).toMatchObject({
+			role: "assistant",
+			stopReason: "error",
+			errorMessage: refusal.message,
+		});
+		expect(errors).toHaveLength(1);
+		expect(typeof errors[0]).toBe("string");
+	},
+);
+
+it.each(refusalDisplayRows())(
+	"publishes the maintenance notice and terminal end after an error listener throws %s",
+	async (_label, failure) => {
+		const refusal = new Error("terminal request refusal");
+		const f = await setup([reply(NEXT)], "observe", {
+			onStop: () => {
+				throw new Error("stop handler failed");
+			},
+		});
+		f.session.extensionRunner?.onError(error => {
+			if (error.event === "session_stop") throw failure;
+		});
+		const notices: string[] = [];
+		const unsubscribe = f.session.subscribe(event => {
+			if (event.type === "notice" && event.source === "agent-end") notices.push(event.message);
+		});
+		let owner: AgentRunRefusal | undefined;
+		f.session.agent.streamFn = async (_model, _context, options) => {
+			owner = f.session.agent.runRefusal?.();
+			f.session.primaryRunRefusalRecorder()(refusal);
+			options?.onDispatchRefusal?.(refusal);
+			throw refusal;
+		};
+		try {
+			await f.session.prompt("A refused turn with a failing error listener.").catch(() => {});
+			expect(notices, "Maintenance failure must emit its notice before terminal settlement").toHaveLength(1);
+			await idle(f);
+			expect(f.sessionEvents.findLast(event => event.type === "agent_end")).toMatchObject({ isTerminal: true });
+			expect(owner?.refusal?.error).toBe(refusal);
+		} finally {
+			unsubscribe();
+		}
 	},
 );

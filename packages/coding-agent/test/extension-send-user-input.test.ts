@@ -72,6 +72,7 @@ import {
 import { streamedAnswer } from "./helpers/anthropic-gateway";
 import { ONE_PIXEL_PNG } from "./helpers/skill-image-vision";
 
+import { refusalDisplayRows } from "../../agent/test/helpers";
 type Host = "runtime-init" | "interactive" | "interactive-reinit" | "acp" | "no-runner" | "unwired";
 
 interface Harness {
@@ -265,7 +266,7 @@ describe("pi.sendUserInput", () => {
 			promptTemplates: options?.promptTemplates,
 			customCommands:
 				options?.host === "no-runner"
-					? [
+					? (options?.customCommands ?? [
 							{
 								path: "inspect-withdrawal.ts",
 								resolvedPath: path.resolve("inspect-withdrawal.ts"),
@@ -278,7 +279,7 @@ describe("pi.sendUserInput", () => {
 									},
 								},
 							},
-						]
+						])
 					: options?.customCommands,
 		});
 		session = created;
@@ -373,6 +374,45 @@ describe("pi.sendUserInput", () => {
 				return interruptResult;
 			},
 		};
+	}
+
+	for (const host of ["no-runner", "unwired"] as const) {
+		it.each(refusalDisplayRows())(
+			`returns the handled custom-command failure with ${host} when execute throws %s`,
+			async (_label, failure) => {
+				const { session: target, mock } = await start({
+					host,
+					customCommands: [
+						{
+							path: "broken.ts",
+							resolvedPath: path.resolve("broken.ts"),
+							source: "user",
+							command: {
+								name: "broken",
+								description: "Fail this command",
+								execute: async () => {
+									throw failure;
+								},
+							},
+						},
+					],
+				});
+				const errors: string[] = [];
+				target.extensionRunner?.onError(error => errors.push(error.error));
+				const outcome = await target.prompt("/broken").then(
+					() => ({ rejected: false }),
+					() => ({ rejected: true }),
+				);
+				expect(outcome).toEqual({ rejected: false });
+				expect(mock.calls).toHaveLength(0);
+				if (host !== "no-runner") {
+					expect(errors).toHaveLength(1);
+					expect(typeof errors[0]).toBe("string");
+				}
+				await target.prompt("Work after the failed custom command.");
+				expect(target.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+			},
+		);
 	}
 
 	it("submits plain text as a user turn whose message carries the caller's tag", async () => {
