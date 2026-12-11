@@ -1,6 +1,6 @@
 import { type AnswerFor, type ChoiceQuestion, judgeQuestions, renderQuestion } from "@oh-my-pi/pi-ai";
 import { stripRetentionProtocolMarkers } from "../hindsight/content";
-import type { ChainJudge } from "../judgment";
+import { type ChainJudge, kindOf } from "../judgment";
 import questionFile from "../prompts/judge/memory-relevance.json" with { type: "json" };
 
 const QUESTION = judgeQuestions(questionFile).relevance;
@@ -23,7 +23,7 @@ export interface RelevanceFilterOptions {
 export async function filterRelevantMemories<T extends { content: string }>(
 	task: string,
 	candidates: readonly T[],
-	judge: Pick<ChainJudge, "withCandidate">,
+	judge: Pick<ChainJudge, "withCandidate" | "primaryModel">,
 	{ signal, timeoutMs, nativeOnly = false }: RelevanceFilterOptions,
 ): Promise<T[]> {
 	signal?.throwIfAborted();
@@ -39,17 +39,17 @@ export async function filterRelevantMemories<T extends { content: string }>(
 	// Requests stop at the deadline; the chain itself only stops for the caller, so the answers an
 	// on-device judge gave before the deadline survive it.
 	const request = { signal: signal ? AbortSignal.any([signal, timeout]) : timeout };
-	let nativeAttempted = false;
+	const primary = nativeOnly ? judge.primaryModel() : undefined;
+	const nativePrimary = primary !== undefined && kindOf(primary) === "native";
 	const answers = await judge.withCandidate(
 		async (candidate, kind) => {
 			if (nativeOnly && kind !== "native") {
-				// Keep native-provider failures on the chain's normal fallback path.
-				if (nativeAttempted) throw new Error("memory relevance: the judge role has no native backend");
+				// A native primary can fail or be skipped before its callback (credentials or cooldown).
+				if (nativePrimary) throw new Error("memory relevance: the judge role has no native backend");
 				// An ineligible primary is an empty selection, not a failed lookup to retry next turn.
 				const empty: Record<string, AnswerFor<ChoiceQuestion>> = {};
 				return empty;
 			}
-			if (kind === "native") nativeAttempted = true;
 			if (kind !== "local") return (await candidate.judge({ state, questions }, request)).answers;
 			// An on-device model answers a few tokens per request, so it gets one question at a time.
 			const answered: Record<string, AnswerFor<ChoiceQuestion>> = {};

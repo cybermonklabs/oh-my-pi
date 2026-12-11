@@ -213,7 +213,7 @@ export interface MnemopiSessionStateOptions {
 	lastRetainedTurn?: number;
 	hasRecalledForFirstTurn?: boolean;
 	/** Override the judge-role chain that `mnemopi.recallRelevance` consults. */
-	automaticRecallJudge?: Pick<ChainJudge, "withCandidate">;
+	automaticRecallJudge?: Pick<ChainJudge, "withCandidate" | "primaryModel">;
 	/** Override how long automatic recall waits for each of its query embedding and relevance check. */
 	automaticRecallTimeoutMs?: number;
 	/**
@@ -294,7 +294,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 	/** Load of the retained-turn cursor from the retain bank; cleared when the conversation changes. */
 	#retentionCursor: Promise<void> | undefined;
 	#recallGeneration = 0;
-	readonly #automaticRecallJudge?: Pick<ChainJudge, "withCandidate">;
+	readonly #automaticRecallJudge?: Pick<ChainJudge, "withCandidate" | "primaryModel">;
 	readonly #automaticRecallTimeoutMs: number;
 	/** Aborted as the memories this state owns close, so what they still hold for `/pause` fails instead of sending on resume. */
 	readonly #closing = new AbortController();

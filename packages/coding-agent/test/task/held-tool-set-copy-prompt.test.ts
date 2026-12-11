@@ -71,13 +71,9 @@ function inventory(request: MessagesRequest | undefined): string[] {
 	const lines = textOf(request?.system).split("\n");
 	const start = lines.indexOf("# Tool Inventory");
 	if (start === -1) throw new Error("Expected the prompt's tool inventory");
-	const names: string[] = [];
-	for (const line of lines.slice(start + 1)) {
-		const name = /^- (?:.*: )?`([^`]+)`$/.exec(line)?.[1];
-		if (!name) break;
-		names.push(name);
-	}
-	return names;
+	const names = lines[start + 1];
+	if (!names) throw new Error("Expected the prompt's comma-separated tool names");
+	return names.split(", ");
 }
 
 function declared(request: MessagesRequest | undefined): string[] {
