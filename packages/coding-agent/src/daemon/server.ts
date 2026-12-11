@@ -46,6 +46,7 @@ import {
 import { DaemonStartError, recordStartFailure } from "./start-failure";
 import { DaemonStore } from "./store";
 import { type UnitConnection, UnitTable } from "./units";
+import { parseDaemonRequest } from "./wire";
 
 /** Control lines carry whole launch environments; tunnels are unframed. */
 const MAX_FRAME_BYTES = 16 * 1024 * 1024;
@@ -144,13 +145,6 @@ function parseHello(line: string): DaemonHello {
 		throw new Error("Malformed daemon hello client");
 	}
 	return value as unknown as DaemonHello;
-}
-
-function parseRequest(value: unknown): DaemonRequest {
-	if (!isRecord(value) || typeof value.id !== "string" || typeof value.op !== "string") {
-		throw new Error("Malformed daemon request");
-	}
-	return value as unknown as DaemonRequest;
 }
 
 async function readOrCreateToken(): Promise<string> {
@@ -381,7 +375,7 @@ class Daemon {
 			const decoded: unknown = JSON.parse(line);
 			// Correlate before validating so a request this build cannot parse still fails its caller.
 			if (isRecord(decoded) && typeof decoded.id === "string") id = decoded.id;
-			const request = parseRequest(decoded);
+			const request = parseDaemonRequest(decoded);
 			if (this.#closing) throw new Error("Daemon is restarting");
 			if (request.op === "attach") {
 				await this.#attach(state, request);

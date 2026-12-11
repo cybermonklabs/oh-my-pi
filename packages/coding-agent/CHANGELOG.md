@@ -113,6 +113,7 @@
 
 ### Fixed
 
+- Shared Chromium now stops shortly after its last browser consumer releases it, including failed attaches and cancelled opens, without closing browsers still held by another client.
 - Prompt and triggered-message admission now follows extension preparation and checks the prepared route; continued work prepares a fresh wake only after its governing turn ends.
 - Hidden next-turn context survives setup failure without duplication, and withdrawn preparation does not overwrite later model or thinking choices.
 - Restored sessions retain the failed-turn history needed by later requests, while Retry removes only its selected failure and paired tool results.

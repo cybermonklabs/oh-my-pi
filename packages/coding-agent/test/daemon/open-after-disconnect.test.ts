@@ -2,7 +2,7 @@
  * A lease taken by a connection that closed while its `open` was still waiting for the unit to be created
  * is dropped as a lost connection's, instead of pinning the unit forever.
  */
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -110,3 +110,33 @@ describe("daemon open after its connection closed", () => {
 		expect((await unit()).idleAt).toBeGreaterThanOrEqual(closedAt + LEASE_GRACE_MS);
 	});
 });
+
+it.each([-120_000, 120_000])(
+	"keeps an active disconnect deadline on the monotonic clock across a wall-clock step of %dms and a second adoption",
+	async step => {
+		const { table, finishOpen, unit, disconnect } = await startTable();
+		const holder = connection();
+		const opening = table.open(holder, OPEN);
+		finishOpen();
+		await opening;
+		const lostAt = performance.now();
+		disconnect(holder);
+		// Unlike open-after-disconnect's waiter, this first timer is already armed before the adopter arrives.
+		expect((await unit()).idleAt).toBeDefined();
+		const now = Date.now.bind(Date);
+		const wall = spyOn(Date, "now").mockImplementation(() => now() + step);
+		try {
+			const adopter = connection();
+			const adopted = await table.open(adopter, OPEN);
+			expect((await unit()).idleAt).toBeUndefined();
+			table.release(adopter, adopted.lease!);
+			const displayed = (await unit()).idleAt!;
+			const expected = Date.now() + LEASE_GRACE_MS - (performance.now() - lostAt);
+			expect(displayed).toBeGreaterThanOrEqual(expected - 50);
+			expect(displayed).toBeLessThanOrEqual(expected + 50);
+			expect((await unit()).state).not.toBe("stopping");
+		} finally {
+			wall.mockRestore();
+		}
+	},
+);

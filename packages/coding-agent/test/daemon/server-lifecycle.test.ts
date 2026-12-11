@@ -282,7 +282,10 @@ describe.skipIf(process.platform === "win32")("daemon startup and shutdown bound
 			for (const key of ["orphan-a", "orphan-b"]) {
 				const child = Bun.spawn(["sleep", "60"], { detached: true, stdio: ["ignore", "ignore", "ignore"] });
 				children.push(child);
-				expect(Process.fromPid(child.pid)?.groupId()).toBe(child.pid);
+				const processRef = Process.fromPid(child.pid);
+				expect(processRef?.groupId()).toBe(child.pid);
+				const processStart = processRef?.startMark;
+				if (!processStart) throw new Error("The recovery fixture requires a kernel process start mark");
 				const identity = { id: key, kind: "proc", scope: GLOBAL_SCOPE, key, label: key };
 				store.saveUnit({
 					...identity,
@@ -299,6 +302,7 @@ describe.skipIf(process.platform === "win32")("daemon startup and shutdown bound
 						generation: key,
 						state: "running",
 						pids: [child.pid],
+						processStart,
 						createdAt: 1,
 						startedAt: 1,
 						restartCount: 0,
