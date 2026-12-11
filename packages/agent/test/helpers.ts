@@ -1,6 +1,6 @@
-import type { AssistantMessage, AssistantMessageEvent, Model, Usage, UserMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Model, Usage, UserMessage } from "@oh-my-pi/pi-ai";
 import { recordDispatchRefusal } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
-import type { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { AgentRunRefusal } from "../src/types";
 
@@ -112,23 +112,21 @@ export function refusalResponse(
 	message: AssistantMessage,
 	path: "terminal event" | "trailing result",
 ): AssistantMessageEventStream {
-	const events: AssistantMessageEvent[] = [{ type: "start", partial: message }];
+	const stream = new AssistantMessageEventStream();
+	stream.push({ type: "start", partial: message });
 	for (const [contentIndex, block] of message.content.entries()) {
 		if (block.type === "toolCall") {
-			events.push({ type: "toolcall_end", contentIndex, toolCall: block, partial: message });
+			stream.push({ type: "toolcall_end", contentIndex, toolCall: block, partial: message });
 		}
 	}
 	if (path === "terminal event") {
-		events.push(
+		stream.push(
 			message.stopReason === "error" || message.stopReason === "aborted"
 				? { type: "error", reason: message.stopReason, error: message }
 				: { type: "done", reason: message.stopReason, message },
 		);
+	} else {
+		stream.end(message);
 	}
-	return {
-		result: async () => message,
-		async *[Symbol.asyncIterator]() {
-			yield* events;
-		},
-	} as AssistantMessageEventStream;
+	return stream;
 }

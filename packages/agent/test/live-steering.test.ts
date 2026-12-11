@@ -753,7 +753,14 @@ describe("opening failures after an accepted run refusal", () => {
 					runRefusal: () => owner,
 					chooseRoute:
 						route === "stopped route"
-							? async () => ({ blocked: { code: "no_route", reason: "no route available" } })
+							? async () => ({
+									blocked: {
+										code: "no_route",
+										reason: "no route available",
+										retryable: false,
+										route: `${mock.model.provider}/${mock.model.id}`,
+									},
+								})
 							: undefined,
 					getSteeringMessages: async () => {
 						entered.resolve();
@@ -765,7 +772,7 @@ describe("opening failures after an accepted run refusal", () => {
 						// This callback is record-only cleanup, after the dequeue error was caught.
 						refuse(refusal);
 						if (order === "refusal first") controller.abort(new Error("cancellation after refusal"));
-						return null;
+						return undefined;
 					},
 				};
 				const observed = observeRefusalRun(

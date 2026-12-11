@@ -13,7 +13,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, type AgentTool, type StreamFn } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, DispatchHold, StopReason } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, DeveloperMessage, DispatchHold, StopReason } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockHandler, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { CodexSteerPump } from "@oh-my-pi/pi-ai/providers/openai-codex/live-steering";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
@@ -1103,7 +1103,11 @@ describe("AgentSession queue_update events", () => {
 				origin: "inside",
 				attribution: "agent",
 				streamingBehavior: "steer",
-				idleSteer: {},
+				idleSteer: {
+					queueId: "held-automatic-steer",
+					onTaken: () => {},
+					onHeld: () => {},
+				},
 			});
 			await target.deliverIrcMessage({
 				id: "idle-steer-origin-wake",
@@ -1505,14 +1509,16 @@ describe("AgentSession queue_update events", () => {
 			const manager = new AsyncJobManager({});
 			const vibe = VibeSessionRegistry.global();
 			vibe.registerRecordForTests({ id, ownerId, state: "idle" });
-			const parent = {
+			const parent: ToolSession = {
 				cwd: tempDir,
+				hasUI: false,
 				settings: target.settings,
 				asyncJobManager: manager,
 				getAgentId: () => ownerId,
 				getSessionId: () => "test-parent-session",
 				getSessionFile: () => null,
-			} as ToolSession;
+				getSessionSpawns: () => null,
+			};
 			const entered = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
 			const setItems = target.setWorkPoolYieldItems.bind(target);
@@ -1526,7 +1532,8 @@ describe("AgentSession queue_update events", () => {
 			});
 			try {
 				const first = await vibe.send(parent, { session: id, message: "idle vibe assignment" });
-				if (first.mode !== "turn") throw new Error("Expected an idle worker's new turn");
+				if (first.mode !== "turn" || first.jobId === undefined)
+					throw new Error("Expected an idle worker's new turn");
 				await entered.promise;
 				expect(await vibe.send(parent, { session: id, message: "queued vibe assignment" })).toEqual({
 					id,
@@ -1912,7 +1919,8 @@ describe("AgentSession queue_update events", () => {
 					expect(await executeBuiltinSlashCommand("/ratchet the inbox router", runtime)).toBe(true);
 				});
 				const kickoff = target.messages.filter(
-					message => message.role === "developer" && JSON.stringify(message.content).includes("inbox router"),
+					(message): message is DeveloperMessage =>
+						message.role === "developer" && JSON.stringify(message.content).includes("inbox router"),
 				);
 				expect({
 					kickoff: kickoff.map(message => ({
@@ -2178,7 +2186,7 @@ describe("AgentSession queue_update events", () => {
 			{ label: "string", value: "old queue attempt failed" },
 			{ label: "undefined", value: undefined },
 		];
-		const orders = ["before", "after"] as const;
+		const orders: ("before" | "after")[] = ["before", "after"];
 		const rows = failures.flatMap(failure => orders.map(order => ({ ...failure, order })));
 
 		/** Deliveries, not provider history replays: a retained input must enter the transcript exactly once. */
