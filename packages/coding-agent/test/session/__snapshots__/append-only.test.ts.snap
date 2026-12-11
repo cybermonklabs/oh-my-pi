@@ -2775,13 +2775,14 @@ exports[`notice-kinds instruction-section-notice / claude-opus-5-5 1`] = `
     ],
   },
   {
-    "bytes": 23718,
+    "bytes": 23975,
     "messages": [
       "user",
       "assistant",
       "user",
+      "system",
     ],
-    "sha256": "637d516217dd14badef8e541bf23b4bb6fc3ba012b9a61ff23fa0b3e293732dc",
+    "sha256": "eebb58cea679c4f0fca093f8246cbf045b107307965b73c3fe27a4fc4b44111c",
     "systemBlocks": 4,
     "tools": [
       "read",
@@ -3274,13 +3275,15 @@ exports[`fx2-lapse-release / claude-opus-5-5 1`] = `
     ],
   },
   {
-    "bytes": 18424,
+    "bytes": 18913,
     "messages": [
       "user",
       "assistant",
       "user",
+      "user",
+      "system",
     ],
-    "sha256": "0ad61da604ef69136d9481d1fd7330de61dc96b5f440bdd693e5b04dd9300c8f",
+    "sha256": "ef2676acce54f616870fed60c6286046a3bc5174a0326c296b4fe5c5a3ae36b3",
     "systemBlocks": 2,
     "tools": [
       "read",
@@ -3368,13 +3371,15 @@ exports[`fx2-released-notices / claude-opus-5-5 1`] = `
     ],
   },
   {
-    "bytes": 18424,
+    "bytes": 18913,
     "messages": [
       "user",
       "assistant",
       "user",
+      "user",
+      "system",
     ],
-    "sha256": "0ad61da604ef69136d9481d1fd7330de61dc96b5f440bdd693e5b04dd9300c8f",
+    "sha256": "ef2676acce54f616870fed60c6286046a3bc5174a0326c296b4fe5c5a3ae36b3",
     "systemBlocks": 2,
     "tools": [
       "read",
@@ -3462,13 +3467,15 @@ exports[`fx2-one-message / claude-opus-5-5 1`] = `
     ],
   },
   {
-    "bytes": 18424,
+    "bytes": 18913,
     "messages": [
       "user",
       "assistant",
       "user",
+      "user",
+      "system",
     ],
-    "sha256": "0ad61da604ef69136d9481d1fd7330de61dc96b5f440bdd693e5b04dd9300c8f",
+    "sha256": "ef2676acce54f616870fed60c6286046a3bc5174a0326c296b4fe5c5a3ae36b3",
     "systemBlocks": 2,
     "tools": [
       "read",
@@ -3586,13 +3593,14 @@ exports[`restart-appended-text / claude-opus-5-5 1`] = `
     ],
   },
   {
-    "bytes": 18404,
+    "bytes": 18650,
     "messages": [
       "user",
       "assistant",
       "user",
+      "system",
     ],
-    "sha256": "c3b588ead37159f1e70d9cc5bfa9e8a369b4c9c51e5144a582504c18f89f89cf",
+    "sha256": "088bf705fb70c774d9b38118a4b27c1828704c66305316bacdd26b7ac06188db",
     "systemBlocks": 2,
     "tools": [
       "read",
@@ -4125,7 +4133,7 @@ exports[`restart-no-record / claude-opus-5-5 1`] = `
     ],
   },
   {
-    "bytes": 18279,
+    "bytes": 18573,
     "messages": [
       "user",
       "assistant",
@@ -4137,8 +4145,9 @@ exports[`restart-no-record / claude-opus-5-5 1`] = `
       "assistant",
       "system",
       "user",
+      "system",
     ],
-    "sha256": "72c9a38bfc225e663a4fdc33fc352999765c815e730597b1089b00524dcfb0b6",
+    "sha256": "3d0e882e16fd9e70064c4af329e9c478a9d44c208bac6774f26f8167df75894e",
     "systemBlocks": 2,
     "tools": [
       "read",

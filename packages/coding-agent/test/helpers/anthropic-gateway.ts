@@ -164,6 +164,17 @@ export function textOf(value: unknown): string {
 	return [record.text, record.content].map(textOf).join("\n");
 }
 
+/** The opening of the hidden notice of an instruction section a kept restored prompt's own build changed. */
+export const INSTRUCTION_SECTION_NOTICE = '<system-notice id="instruction-section">';
+
+/** Each instruction-section notice the messages of `request` carry, from its opening to its closing tag, oldest first. */
+export function instructionSectionNotices(request: MessagesRequest): string[] {
+	return textOf(request.messages)
+		.split(INSTRUCTION_SECTION_NOTICE)
+		.slice(1)
+		.map(rest => `${INSTRUCTION_SECTION_NOTICE}${rest.slice(0, rest.indexOf("</system-notice>"))}</system-notice>`);
+}
+
 /** The tool result a request carries for the call `toolUseId`. */
 export function toolResultOf(
 	request: MessagesRequest | undefined,

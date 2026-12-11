@@ -312,7 +312,7 @@ import { kUsageLimitRequestProvider } from "./session/turn-recovery";
 import { getReadableCompactionEntry, getRestorableSessionModels } from "./session/session-context";
 import { completionRecord, journalCompletion } from "./session/model-usage-journal";
 import { SessionManager } from "./session/session-manager";
-import type { ModelFallbackCause } from "./session/session-entries";
+import type { LivePromptBuild, ModelFallbackCause } from "./session/session-entries";
 import { memoryRecallScope } from "./session/session-memory";
 import { cfgOffline } from "./config/auxiliary-model-policy";
 import { SHAPE_RULE } from "./spotlight/shape";
@@ -1146,6 +1146,12 @@ export interface CreateAgentSessionOptions {
 	 * the change goes out. The digest it compares is read from the session itself.
 	 */
 	tanParent?: AgentSession;
+	/**
+	 * A `/tan` clone's parent's live build ({@link AgentSession.livePromptBuild}), given beside the clone's fixed
+	 * `systemPrompt`, a copy of what the parent sends: while the clone's base has the bytes of the parent's, the clone's
+	 * instruction-section notices tell the live texts of that build, not the copy's.
+	 */
+	livePromptBuild?: LivePromptBuild;
 	/** Pre-allocated agent identity for IRC routing. Default: "Main" for top-level, parentTaskPrefix-derived for sub. */
 	agentId?: string;
 	/** Display name for the agent in IRC. Default: "main" or "sub". */
@@ -5682,8 +5688,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const current = messages.some(isLegacyImageDescription)
 				? messages.filter(message => !isLegacyImageDescription(message))
 				: messages;
-			// Prompt changes and tool additions recorded for another model or epoch go no further.
-			const sent = session?.withoutStaleAppendOnlyMessages(current) ?? current;
+			// Instruction-section notices of a restored prompt the session released go no further: the system prompt
+			// carries the current texts. Nor do prompt changes and tool additions recorded for another model or epoch.
+			const sent = session?.withoutReleasedSectionNotices(current) ?? current;
 			const withContext = await extensionRunner.emitContext(sent, signal);
 			return wrapSteeringForModel(withContext);
 		};
@@ -6430,21 +6437,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 			: undefined;
 		// The prompt inputs the operator gives explicitly: a resumed transcript's stored prompt is sent again only
-		// while they are unchanged (`SessionTools`); a `/tan` clone compares its parent's instead (`tanParent`). A
-		// prompt function cannot be compared, so it never is.
-		const operatorPromptDigest =
-			typeof options.systemPrompt === "function"
-				? undefined
-				: Bun.hash
-						.wyhash(
-							JSON.stringify([
-								options.systemPrompt,
-								options.customSystemPrompt,
-								options.systemPromptTemplate,
-								options.appendSystemPrompt,
-							]),
-						)
-						.toString(16);
+		// while they are unchanged (`SessionTools`), or while all but the appended text are, whose changed sections
+		// the model is told of; a `/tan` clone compares its parent's instead (`tanParent`). A prompt function cannot
+		// be compared, so it never is.
+		const operatorFrame = [options.systemPrompt, options.customSystemPrompt, options.systemPromptTemplate];
+		const comparable = typeof options.systemPrompt !== "function";
+		const operatorPromptDigest = comparable
+			? Bun.hash.wyhash(JSON.stringify([...operatorFrame, options.appendSystemPrompt])).toString(16)
+			: undefined;
+		const operatorFrameDigest = comparable ? Bun.hash.wyhash(JSON.stringify(operatorFrame)).toString(16) : undefined;
 		// Owned only when this session created the manager; subagents receive a
 		// parent's manager via `options.mcpManager` and MUST NOT disconnect it.
 		// Settings can opt into a synchronous startup reader while other setup yields.
@@ -6560,7 +6561,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			systemPromptSources,
 			baseSettingsRead,
 			operatorPromptDigest,
+			operatorFrameDigest,
 			tanParent: options.tanParent,
+			livePromptBuild: options.livePromptBuild,
 			getToolCommandEntries: () => (toolSession.toolCommands ? toolCommandEntries(toolSession.toolCommands) : []),
 			toolCommands: toolSession.toolCommands,
 			presentationPinnedToolNames,

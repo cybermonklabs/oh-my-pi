@@ -10,6 +10,7 @@ import {
 	answer,
 	gatewayModelsYml,
 	gatewaySessionOptions,
+	instructionSectionNotices,
 	type MessagesRequest,
 	mockGatewayFetch,
 	withoutCacheControl,
@@ -54,8 +55,10 @@ function newestMessageId(sessionManager: SessionManager, role: "user" | "assista
 
 // A change the system prompt withholds to keep the cached prefix goes out at the first request five minutes after the
 // change at the latest, a restart included: the branch records when the change began (a `system-prompt-hold` entry),
-// and a resumed process that restores the withholding prompt keeps the change no longer than that. `/tree` moves the
-// session onto another branch of the same transcript, and the change is still withheld there.
+// and a resumed process that restores the withholding prompt keeps the change no longer than that. A restored prompt
+// that holds no setting withholds only instruction sections it tells the model of in full (instruction-section notices),
+// so its records carry `toldInFull` and no age bounds it. `/tree` moves the session onto another branch of the same
+// transcript, and the change is still withheld there, and told there.
 describe("a withheld prompt change after /tree and a restart", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
@@ -70,7 +73,7 @@ describe("a withheld prompt change after /tree and a restart", () => {
 		agentsMd: string,
 		sessionFile: string | undefined,
 		steps: (step: ProcessStep) => Promise<void>,
-	): Promise<{ requests: MessagesRequest[]; sessionFile: string }> {
+	): Promise<{ requests: MessagesRequest[]; sessionFile: string; holds: unknown[]; promptDigest: unknown }> {
 		const overlay = tempDir.join("overlay.yml");
 		const settings = await Settings.loadIsolated({
 			cwd: tempDir.path(),
@@ -106,7 +109,18 @@ describe("a withheld prompt change after /tree and a restart", () => {
 			});
 			const file = sessionManager.getSessionFile();
 			if (!file) throw new Error("Expected a persisted session");
-			return { requests, sessionFile: file };
+			// Every hold record of the session file, on any branch, oldest first.
+			const holds = sessionManager
+				.getEntries()
+				.flatMap(entry =>
+					entry.type === "custom" && entry.customType === "system-prompt-hold" ? [entry.data] : [],
+				);
+			// The newest `system-prompt-digest` record on the branch: the prompt the process's last reply was produced under.
+			const newest = sessionManager
+				.getBranchView()
+				.findLast(entry => entry.type === "custom" && entry.customType === "system-prompt-digest");
+			const promptDigest = newest?.type === "custom" ? newest.data : undefined;
+			return { requests, sessionFile: file, holds, promptDigest };
 		} finally {
 			await session.dispose();
 			authStorage.close();
@@ -114,7 +128,9 @@ describe("a withheld prompt change after /tree and a restart", () => {
 		}
 	}
 
-	it("sends this process's own build five minutes after a restore whose record /tree left on another branch", async () => {
+	// The context file changed while no process ran, and no setting is held: the restored prompt's change is told in
+	// full, on whichever branch `/tree` moves to, and a restart resuming the other branch keeps it past five minutes.
+	it("keeps a told-in-full restore past five minutes after /tree and a restart, and tells the change on both branches", async () => {
 		using tempDir = TempDir.createSync("@pi-withheld-off-branch-");
 		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
 		await Bun.write(tempDir.join("overlay.yml"), OVERLAY);
@@ -122,9 +138,8 @@ describe("a withheld prompt change after /tree and a restart", () => {
 			await session.prompt("first");
 		});
 
-		// The context file changed while no process ran. At minute 0 a process resumes the transcript, keeps its stored
-		// prompt for the live cache entry, sends one prompt, then the user rewinds to edit that prompt (`/tree` on it)
-		// and sends another at minute 1.
+		// At minute 0 a process resumes the transcript, keeps its stored prompt for the live cache entry, sends one
+		// prompt, then the user rewinds to edit that prompt (`/tree` on it) and sends another at minute 1.
 		setClock(0);
 		const restored = await runProcess(
 			tempDir,
@@ -137,22 +152,38 @@ describe("a withheld prompt change after /tree and a restart", () => {
 				await session.prompt("run the lexer tests");
 			},
 		);
-		// The process restarts at minute 3 and sends a prompt at minutes 3 and 5.
+		// The process restarts at minute 3 and sends a prompt at minutes 3 and 6, past five minutes after the restore.
 		setClock(3 * MINUTE_MS);
 		const restarted = await runProcess(tempDir, "Build with ninja.", restored.sessionFile, async ({ session }) => {
 			await session.prompt("three minutes after the restore");
-			setClock(5 * MINUTE_MS);
-			await session.prompt("five minutes after the restore");
+			setClock(6 * MINUTE_MS);
+			await session.prompt("six minutes after the restore");
 		});
 
 		const stored = systemOf(live.requests[0]);
-		// Precondition: the edited context file was withheld from minute 0, on both branches.
+		// The edited context file is withheld from minute 0, on both branches, and told on each: the branch `/tree`
+		// moved to does not hold the first branch's notice, so its first request carries one of its own.
 		expect(restored.requests.map(systemOf)).toEqual([stored, stored]);
-		expect(systemOf(restarted.requests[0])).toBe(stored);
-		// Five minutes after the change began to be withheld, this process's own build goes out.
-		const atBound = systemOf(restarted.requests[1]);
-		expect(atBound).toContain("Build with ninja.");
-		expect(atBound).not.toContain("Build with make.");
+		for (const request of restored.requests) {
+			const notices = instructionSectionNotices(request);
+			expect(notices).toHaveLength(1);
+			expect(notices[0]).toContain(tempDir.join("AGENTS.md"));
+			expect(notices[0]).toContain("Build with ninja.");
+		}
+		// Each branch records the change told in full, dated from the restore.
+		expect(restored.holds).toEqual([
+			{ digest: live.promptDigest, since: expect.any(Number), toldInFull: true },
+			{ digest: live.promptDigest, since: expect.any(Number), toldInFull: true },
+		]);
+		const [onFirstBranch, onSecondBranch] = restored.holds as Array<{ since: number }>;
+		expect(onSecondBranch?.since).toBe(onFirstBranch?.since);
+		// The restart on the second branch keeps the stored prompt past five minutes after the restore, and sends no
+		// second notice: the branch's own notice still tells the change. The restore ran: the replies were produced
+		// under the digest the transcript recorded.
+		expect(restarted.requests.map(systemOf)).toEqual([stored, stored]);
+		expect(restarted.requests.map(request => instructionSectionNotices(request).length)).toEqual([1, 1]);
+		expect(restarted.promptDigest).toBe(live.promptDigest);
+		expect(restarted.holds).toEqual(restored.holds);
 	}, 60_000);
 
 	it("sends a held settings change five minutes after it was made when /tree left its record on another branch", async () => {

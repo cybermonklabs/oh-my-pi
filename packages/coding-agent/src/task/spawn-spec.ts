@@ -255,6 +255,8 @@ export type SpawnSpecRuntimeField = keyof SpawnSpecRuntimeValues;
  *   parent session's value, the root session's where the parent is not live.
  * - `S+held+L`: built from the stored prompt inputs, the transcript's held base prompt and the live
  *   default blocks (`systemPrompt`).
+ * - `held`: read at a revive from the transcript's newest `session_init`, as the session parked; absent at the
+ *   spawn's first build.
  * - `S+P`: stored at spawn, plus the writes of the run that only a warm revive holds.
  * - `launch`: passed by the spawn's first build only; absent (or false) at a revive.
  * - `nested`: a member whose own type's map classes its members.
@@ -271,6 +273,7 @@ export type InputClass =
 	| "S over L"
 	| "S, cold L parent"
 	| "S+held+L"
+	| "held"
 	| "S+P"
 	| "launch"
 	| "nested";
@@ -397,6 +400,8 @@ const createAgentSessionOptionClasses: InputClasses<CreateAgentSessionOptions> =
 	parentMnemopiSessionState: "L",
 	// Set only by `/tan` for its clone (the forked session that withholds a change); no subagent build passes it.
 	tanParent: "N",
+	// The live build the session parked with (`session_init.livePromptBuild`); `/tan` passes its parent's to a clone.
+	livePromptBuild: "held",
 	agentId: "S",
 	agentDisplayName: "S",
 	agentName: "S",

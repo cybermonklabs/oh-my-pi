@@ -58,6 +58,7 @@ import type { SystemPromptSources } from "./context-usage";
 import type { ToolSession } from "../tools";
 import type { ToolCommandState } from "../tools/tool-commands";
 import type { CodexAutoRedeemCoordinator } from "./codex-auto-reset";
+import type { LivePromptBuild } from "./session-entries";
 import type { SettingsGatedToolDelta, SystemPromptRebuilder } from "./session-tools";
 import type { AdvisorToolFactory } from "./session-advisors";
 import type { CostGateApi } from "./cost-gate";
@@ -439,15 +440,28 @@ export interface AgentSessionConfig {
 	baseSettingsRead?: ReadonlyMap<AnySetting, unknown>;
 	/**
 	 * Digest of the prompt inputs the operator gives explicitly, or undefined when they cannot be compared; a
-	 * resumed transcript's stored prompt is sent again only while it is unchanged.
+	 * resumed transcript's stored prompt is sent again only while it is unchanged, or while {@link operatorFrameDigest}
+	 * is.
 	 */
 	operatorPromptDigest?: string;
+	/**
+	 * Digest of the operator's prompt inputs but the appended text (the system prompt, the custom system prompt and
+	 * the template), or undefined when they cannot be compared: a resumed transcript's stored prompt is sent again
+	 * while it is unchanged, the appended text's changed sections told to the model at the request's tail.
+	 */
+	operatorFrameDigest?: string;
 	/**
 	 * The session a `/tan` clone forks while that session withholds a change (`TanCommandController`): the clone's
 	 * fixed system prompt is that session's build, so a prompt the copied transcript stores is restored under that
 	 * session's operator inputs, not the clone's.
 	 */
 	tanParent?: AgentSession;
+	/**
+	 * A `/tan` clone's parent's live build ({@link AgentSession.livePromptBuild}), beside the clone's fixed system
+	 * prompt: the live texts of the instruction sections the clone's notices tell while its base has the bytes of the
+	 * parent's.
+	 */
+	livePromptBuild?: LivePromptBuild;
 	/** Names pinned top-level during runtime repartitioning. */
 	presentationPinnedToolNames?: ReadonlySet<string>;
 	/** Whether enabled MCP tools present as eval namespaces (`mcp.evalNamespaces`); read at every apply. */

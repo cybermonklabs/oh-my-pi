@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
+import { reset as resetCapabilities } from "@oh-my-pi/pi-coding-agent/capability";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { type CreateAgentSessionOptions, type CustomTool, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -13,10 +14,14 @@ import { reloadOverlay } from "./helpers/agent-session-setup";
 import {
 	answer,
 	continuesCachedPrompt,
+	copiesIn,
+	firstPromptDifference,
 	gatewayModelsYml,
 	gatewaySessionOptions,
+	instructionSectionNotices,
 	type MessagesRequest,
 	mockGatewayFetch,
+	mockHindsightGatewayFetch,
 	withoutCacheControl,
 	textOf,
 } from "./helpers/anthropic-gateway";
@@ -34,11 +39,21 @@ interface ProcessInputs extends Pick<
 	| "toolNames"
 	| "mcpTools"
 > {
-	agentsMd: string;
+	/**
+	 * The context file's text, given to the process; absent, the process reads its context files from disk (`AGENTS.md`
+	 * in its working directory), as `/new` reads them again.
+	 */
+	agentsMd?: string;
 	appendSystemPrompt: string;
 	overlay?: string;
 	inlineToolDescriptors?: "on" | "off" | "auto";
 	intentTracing?: boolean;
+	/** The gateway model the process runs on; claude-opus-5-5 unless given. */
+	modelId?: string;
+	/** What the Hindsight server answers each recall with; the overlay names the server and bank. */
+	recall?: string;
+	/** The entry lifetime the gateway's replies report their cache writes under; no split unless given. */
+	cacheWriteTtl?: "5m" | "1h";
 }
 
 interface ProcessRun {
@@ -48,7 +63,10 @@ interface ProcessRun {
 	promptDigests: unknown[];
 	/** The prompt-cache entry the transcript left, as the process judged it before its first request. */
 	cacheEntryAtStart: ObservedPromptCacheEntry | undefined;
+	/** The prompts the branch stores for a resumed process to send again (`system-prompt` records) at exit. */
 	storedPrompts: Record<string, unknown>[];
+	/** The `system-prompt-hold` records on the branch when the process exits. */
+	holds: unknown[];
 }
 
 const ROLE = "You review the parser changes of this repository.";
@@ -70,6 +88,47 @@ const PROBE: CustomTool = {
 /** An overlay that asks for the one-hour cache entries every reply writes. */
 const OVERLAY = "providers:\n  cacheRetention: long\n";
 
+/**
+ * {@link OVERLAY}, and a `/compact` that asks the model for a summary and keeps the newest 2,000 tokens of history as
+ * they are, as the default keeps 20,000: {@link LONG_OPENING} is summarized, the turns after it are kept.
+ */
+const COMPACTING_OVERLAY = `${OVERLAY}compaction:\n  methodOrder: [soft]\n  keepRecentTokens: 2000\n`;
+
+/** A first prompt of several thousand tokens, which a compaction that keeps 2,000 summarizes. */
+const LONG_OPENING = `first: ${"Read the parser module and list each function it exports. ".repeat(500)}`;
+
+const HOUR_MS = 60 * 60_000;
+
+/** How many instruction-section notices the session's context holds (the transcript's, not what a request sends). */
+function contextSectionNotices(session: AgentSession): number {
+	return session.messages.filter(
+		message => message.role === "custom" && message.customType === "instruction-section-notice",
+	).length;
+}
+
+/** The Hindsight server a memory overlay names; the `fetch` spy answers it, so no request leaves the process. */
+const HINDSIGHT_URL = "http://127.0.0.1:1";
+
+/** An overlay on one-hour cache entries whose memory backend is Hindsight, reading `bank`. */
+function hindsightOverlay(bank: string): string {
+	return `${OVERLAY}memory:
+  backend: hindsight
+hindsight:
+  apiUrl: ${HINDSIGHT_URL}
+  bankId: ${bank}
+  scoping: per-project-tagged
+  recallTypes: [world, experience, observation]
+  recallMaxTokens: 2000
+  retainMode: last-turn
+  retainEveryNTurns: 1
+  retainOverlapTurns: 0
+  mentalModelsEnabled: false
+`;
+}
+
+/** The gateway's models: claude-opus-5-5, which binds its thinking to the prompt, and claude-sonnet-4-6, which does not. */
+const MODELS_WITH_UNBOUND_YML = `${gatewayModelsYml()}      - {id: claude-sonnet-4-6, name: Claude Sonnet 4.6, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 128000, cost: {input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75}}\n`;
+
 const MINUTE_MS = 60_000;
 
 /** The real clock, read before any test moves it. */
@@ -78,6 +137,36 @@ const realNow = Date.now.bind(Date);
 /** Moves the clock `offsetMs` ahead of real time from now on. */
 function setClock(offsetMs: number): void {
 	vi.spyOn(Date, "now").mockImplementation(() => realNow() + offsetMs);
+}
+
+/**
+ * The system prompt `request` carries, exactly: the text of each of its `system` blocks, one per prompt block (a fixed
+ * string prompt is one block, an array one block per element), joined by a line break. {@link textOf} ends each text
+ * block with a line break of its own, so it cannot compare a whole prompt.
+ */
+function systemTextOf(request: MessagesRequest | undefined): string {
+	const system = request?.system;
+	if (!Array.isArray(system)) throw new Error("Expected the request's system blocks");
+	return system
+		.map(block => {
+			if (!isRecord(block) || block.type !== "text" || typeof block.text !== "string") {
+				throw new Error("Expected a text block in the request's system prompt");
+			}
+			return block.text;
+		})
+		.join("\n");
+}
+
+/** The data of each `customType` record on the session's current branch, oldest first. */
+function branchRecords(sessionManager: SessionManager, customType: string): unknown[] {
+	return sessionManager
+		.getBranchView()
+		.flatMap(entry => (entry.type === "custom" && entry.customType === customType ? [entry.data] : []));
+}
+
+/** Appended operator text of two sections, `# Role` and `# Rules`, its rules section `rules`. */
+function roleAndRules(rules: string): string {
+	return `# Role\n${ROLE}\n\n# Rules\n${rules}`;
 }
 
 describe("system prompt of a resumed session", () => {
@@ -97,11 +186,15 @@ describe("system prompt of a resumed session", () => {
 		startup?: (session: AgentSession, sessionManager: SessionManager, settings: Settings) => Promise<void>,
 	): Promise<ProcessRun> {
 		// Each reply writes the prompt cache, so a reopened transcript says what its newest reply left there.
-		const { requests, restore: restoreFetch } = mockGatewayFetch(turn => answer(turn, { cacheWriteTokens: 100 }));
+		const { requests, restore: restoreFetch } =
+			inputs.recall === undefined
+				? mockGatewayFetch(turn => answer(turn, { cacheWriteTokens: 100, cacheWriteTtl: inputs.cacheWriteTtl }))
+				: mockHindsightGatewayFetch([{ id: "m1", text: inputs.recall, type: "world" }], { origin: HINDSIGHT_URL });
 		const authStorage = await AuthStorage.create(tempDir.join("auth.db"));
 		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
-		const model = modelRegistry.find("anthropic", "claude-opus-5-5");
-		if (!model) throw new Error("Expected the gateway's claude-opus-5-5");
+		const modelId = inputs.modelId ?? "claude-opus-5-5";
+		const model = modelRegistry.find("anthropic", modelId);
+		if (!model) throw new Error(`Expected the gateway's ${modelId}`);
 		const sessionManager = sessionFile
 			? await SessionManager.open(sessionFile)
 			: SessionManager.create(tempDir.path(), tempDir.join("sessions"));
@@ -128,20 +221,18 @@ describe("system prompt of a resumed session", () => {
 			customSystemPrompt: inputs.customSystemPrompt,
 			toolNames: inputs.toolNames,
 			mcpTools: inputs.mcpTools,
-			contextFiles: [{ path: tempDir.join("AGENTS.md"), content: inputs.agentsMd }],
+			contextFiles:
+				inputs.agentsMd === undefined ? undefined : [{ path: tempDir.join("AGENTS.md"), content: inputs.agentsMd }],
 			skills: [],
 		});
 		try {
+			if (inputs.recall !== undefined) await session.settleMemoryBackend();
 			await startup?.(session, sessionManager, settings);
 			const cacheEntryAtStart = session.observedPromptCacheEntry();
 			for (const text of prompts) await session.prompt(text);
 			const file = sessionManager.getSessionFile();
 			if (!file) throw new Error("Expected a persisted session");
-			const promptDigests = sessionManager
-				.getBranchView()
-				.flatMap(entry =>
-					entry.type === "custom" && entry.customType === "system-prompt-digest" ? [entry.data] : [],
-				);
+			const promptDigests = branchRecords(sessionManager, "system-prompt-digest");
 			const storedPrompts = sessionManager
 				.getBranchView()
 				.flatMap(entry =>
@@ -149,7 +240,8 @@ describe("system prompt of a resumed session", () => {
 						? [entry.data]
 						: [],
 				);
-			return { requests, sessionFile: file, promptDigests, cacheEntryAtStart, storedPrompts };
+			const holds = branchRecords(sessionManager, "system-prompt-hold");
+			return { requests, sessionFile: file, promptDigests, cacheEntryAtStart, storedPrompts, holds };
 		} finally {
 			await session.dispose();
 			authStorage.close();
@@ -343,7 +435,7 @@ describe("system prompt of a resumed session", () => {
 				["refresh a fixed prompt without a generated inventory"],
 				live.sessionFile,
 			);
-			expect(textOf(refreshed.requests[0]?.system)).toBe(
+			expect(systemTextOf(refreshed.requests[0])).toBe(
 				Array.isArray(systemPrompt) ? systemPrompt.join("\n") : systemPrompt,
 			);
 			expectPairedRequest(refreshed.requests[0], false, true);
@@ -407,7 +499,7 @@ describe("system prompt of a resumed session", () => {
 			["after callback resume"],
 			live.sessionFile,
 		);
-		expect(textOf(resumed.requests[0]?.system)).toBe("Callback paired-state instructions.");
+		expect(systemTextOf(resumed.requests[0])).toBe("Callback paired-state instructions.");
 		expectPairedRequest(resumed.requests[0], false, true);
 		expect(textOf(resumed.requests[0]?.messages)).toContain("before callback resume");
 	}, 60_000);
@@ -540,47 +632,132 @@ describe("system prompt of a resumed session", () => {
 		expect(system).toContain("Build with ninja.");
 	}, 30_000);
 
-	it("builds the system prompt afresh when the operator's appended prompt changed", async () => {
+	// A relaunch whose operator text changed in one section (a role prompt or the deployment instructions) keeps the
+	// stored prompt for the transcript's live cache entry; the changed section reaches the model at the request's tail.
+	it("R4: a restart after one appended section changed sends the stored system prompt and one section notice", async () => {
 		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
 		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
-		const live = await runProcess(tempDir, { agentsMd: "Build with make.", appendSystemPrompt: ROLE }, ["first"]);
-		const newRole = "You write the lexer of this repository.";
+		const live = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with make.", appendSystemPrompt: roleAndRules("Run the parser tests before each commit.") },
+			["first"],
+		);
 		const resumed = await runProcess(
 			tempDir,
-			{ agentsMd: "Build with make.", appendSystemPrompt: newRole },
+			{ agentsMd: "Build with make.", appendSystemPrompt: roleAndRules("Run the parser tests after each commit.") },
 			["second"],
 			live.sessionFile,
 		);
 
-		const system = withoutCacheControl(resumed.requests[0]?.system);
-		expect(system).toContain(newRole);
-		expect(system).not.toContain(ROLE);
+		const lastBefore = live.requests.at(-1);
+		const [first] = resumed.requests;
+		if (!lastBefore || !first) throw new Error("Expected both processes' requests");
+		expect({
+			continues: continuesCachedPrompt(lastBefore, first),
+			difference: firstPromptDifference(lastBefore, first),
+		}).toEqual({ continues: true, difference: undefined });
+		expect(withoutCacheControl(first.system)).toBe(withoutCacheControl(lastBefore.system));
+		// The restore ran: the resumed reply was produced under the digest the transcript recorded.
+		expect(resumed.promptDigests.at(-1)).toBe(live.promptDigests.at(-1));
+		const notices = instructionSectionNotices(first);
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toContain("`Rules`");
+		expect(notices[0]).toContain("Run the parser tests after each commit.");
+		// The unchanged section is told by the system prompt alone.
+		expect(notices[0]).not.toContain("`Role`");
+		expect(notices[0]).not.toContain(ROLE);
 	}, 30_000);
 
-	// The stored prompt is kept for the transcript's live cache entry, but what this process's own build would change
-	// (here a context file edited between the processes) waits at most five minutes, however often calls keep the
-	// entry warm; a further restart does not start the five minutes again.
-	it("sends this process's own build at the first request five minutes after the restore, a restart included", async () => {
+	// What the stored prompt withholds from a context file edited between the processes is told in full by the section
+	// notice, so the stored prompt is kept as long as the cache entry lives, past five minutes and a further restart,
+	// until the next compaction rewrites the conversation anyway. The compaction keeps the newest turns, the notice's
+	// among them, but the request after it carries the file's text in its system prompt and leaves the notice out.
+	it("R4: a restored prompt whose context file changed is kept past five minutes and released at the compaction", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		const overlay = tempDir.join("overlay.yml");
+		await Bun.write(overlay, COMPACTING_OVERLAY);
+		const live = await runProcess(tempDir, { agentsMd: "Build with make.", appendSystemPrompt: ROLE, overlay }, [
+			LONG_OPENING,
+		]);
+		const inputs = { agentsMd: "Build with ninja.", appendSystemPrompt: ROLE, overlay };
+		// The newest `system-prompt-digest` record after each process's calls.
+		const digests: unknown[] = [];
+		// A call every minute keeps the one-hour entry warm.
+		const callEveryMinute =
+			(from: number, to: number) => async (session: AgentSession, sessionManager: SessionManager) => {
+				for (let minute = from; minute <= to; minute++) {
+					setClock(minute * MINUTE_MS);
+					await session.prompt(`a call at minute ${minute}`);
+				}
+				digests.push(branchRecords(sessionManager, "system-prompt-digest").at(-1));
+			};
+		const restored = await runProcess(tempDir, inputs, [], live.sessionFile, callEveryMinute(0, 2));
+		let keptNotices = 0;
+		const restarted = await runProcess(tempDir, inputs, [], live.sessionFile, async (session, sessionManager) => {
+			await callEveryMinute(3, 6)(session, sessionManager);
+			await session.compact();
+			await session.prompt("after the compaction");
+			keptNotices = contextSectionNotices(session);
+		});
+
+		const lastBefore = live.requests.at(-1);
+		const calls = [...restored.requests, ...restarted.requests.slice(0, 4)];
+		const lastCall = calls.at(-1);
+		const afterCompaction = restarted.requests.at(-1);
+		if (!lastBefore || !lastCall || !afterCompaction) throw new Error("Expected the requests around the restarts");
+		expect(calls.map(call => firstPromptDifference(lastBefore, call))).toEqual(Array<undefined>(7).fill(undefined));
+		// The restore ran in both processes.
+		expect(digests).toEqual([live.promptDigests.at(-1), live.promptDigests.at(-1)]);
+		const notices = instructionSectionNotices(lastCall);
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toContain(tempDir.join("AGENTS.md"));
+		expect(notices[0]).toContain("Build with ninja.");
+		// The compaction releases the stored prompt: the system prompt takes the file's text. It kept the turns after
+		// the opening, the notice among them, in the context; the request leaves the notice out.
+		expect(copiesIn(afterCompaction.messages, "a call at minute 0")).toBe(1);
+		expect(copiesIn(afterCompaction.messages, "Read the parser module")).toBe(0);
+		expect(keptNotices).toBe(1);
+		const system = withoutCacheControl(afterCompaction.system);
+		expect(system).toContain("Build with ninja.");
+		expect(system).not.toContain("Build with make.");
+		expect(instructionSectionNotices(afterCompaction)).toEqual([]);
+	}, 60_000);
+
+	// A lapse of the cache entry releases the stored prompt too: the request writes the whole prompt either way, so it
+	// takes the current texts, and the notice that told them while the prompt was kept stays in the transcript but is
+	// no longer sent.
+	it("R4: a restored prompt whose context file changed is released when its cache entry lapses, with no section notice left in the request", async () => {
 		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
 		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
 		const live = await runProcess(tempDir, { agentsMd: "Build with make.", appendSystemPrompt: ROLE }, ["first"]);
-		const inputs = { agentsMd: "Build with ninja.", appendSystemPrompt: ROLE };
-		// A call every minute keeps the one-hour entry warm.
-		const callEveryMinute = (from: number, to: number) => async (session: AgentSession) => {
-			for (let minute = from; minute <= to; minute++) {
-				setClock(minute * MINUTE_MS);
-				await session.prompt(`a call at minute ${minute}`);
-			}
-		};
-		const restored = await runProcess(tempDir, inputs, [], live.sessionFile, callEveryMinute(0, 2));
-		const restarted = await runProcess(tempDir, inputs, [], live.sessionFile, callEveryMinute(3, 5));
+		let keptNotices = 0;
+		const resumed = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with ninja.", appendSystemPrompt: ROLE },
+			[],
+			live.sessionFile,
+			async session => {
+				await session.prompt("while the entry lives");
+				// Past the one-hour entry's life.
+				setClock(2 * HOUR_MS);
+				await session.prompt("after the entry lapsed");
+				keptNotices = contextSectionNotices(session);
+			},
+		);
 
-		const stored = withoutCacheControl(live.requests[0]?.system);
-		const sent = [...restored.requests, ...restarted.requests].map(request => withoutCacheControl(request.system));
-		expect(sent).toHaveLength(6);
-		expect(sent.slice(0, 5)).toEqual(Array<string>(5).fill(stored));
-		expect(sent[5]).toContain("Build with ninja.");
-		expect(sent[5]).not.toContain("Build with make.");
+		const [stored] = live.requests;
+		const [kept, lapsed] = resumed.requests;
+		if (!stored || !kept || !lapsed) throw new Error("Expected both processes' requests");
+		// Precondition: the restored prompt was kept, and its notice told the file's change.
+		expect(withoutCacheControl(kept.system)).toBe(withoutCacheControl(stored.system));
+		expect(instructionSectionNotices(kept)).toHaveLength(1);
+		const system = withoutCacheControl(lapsed.system);
+		expect(system).toContain("Build with ninja.");
+		expect(system).not.toContain("Build with make.");
+		expect(instructionSectionNotices(lapsed)).toEqual([]);
+		// The transcript keeps the notice.
+		expect(keptNotices).toBe(1);
 	}, 30_000);
 
 	// A settings change held on the bound prompt when the first process stopped is still withheld by the prompt the
@@ -612,5 +789,862 @@ describe("system prompt of a resumed session", () => {
 		const [beforeBound, atBound] = resumed.requests.map(request => withoutCacheControl(request.system));
 		expect(beforeBound).toBe(bound);
 		expect(atBound).toBe(withoutCacheControl(fresh.requests[0]?.system));
+	}, 60_000);
+
+	// R4's cases where Oh My Pi sends this process's own build after a restart, because a stored prompt saves nothing
+	// there or would break another rule. Each resumes within the transcript's cache entry with a context file edited
+	// between the processes, so the stored prompt and this process's own build differ.
+
+	it("R4 v4: a changed cache tier sends this process's own build after a restart", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		const shortTier = tempDir.join("short.yml");
+		await Bun.write(shortTier, "providers:\n  cacheRetention: short\n");
+		// The first process's replies report one-hour entries, as the provider does; the resumed process asks for
+		// five-minute ones, which read none of them.
+		const live = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with make.", appendSystemPrompt: ROLE, cacheWriteTtl: "1h" },
+			["first"],
+		);
+		const resumed = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with ninja.", appendSystemPrompt: ROLE, overlay: shortTier, cacheWriteTtl: "5m" },
+			["second"],
+			live.sessionFile,
+		);
+
+		const [first] = resumed.requests;
+		if (!first) throw new Error("Expected the resumed process's request");
+		const system = withoutCacheControl(first.system);
+		expect(system).toContain("Build with ninja.");
+		expect(system).not.toContain("Build with make.");
+		expect(resumed.promptDigests.at(-1)).not.toBe(live.promptDigests.at(-1));
+		expect(instructionSectionNotices(first)).toEqual([]);
+	}, 30_000);
+
+	it("R4 v4: a model whose thinking does not bind to the prompt sends this process's own build after a restart", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), MODELS_WITH_UNBOUND_YML);
+		const modelId = "claude-sonnet-4-6";
+		const live = await runProcess(tempDir, { agentsMd: "Build with make.", appendSystemPrompt: ROLE, modelId }, [
+			"first",
+		]);
+		const resumed = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with ninja.", appendSystemPrompt: ROLE, modelId },
+			["second"],
+			live.sessionFile,
+		);
+
+		const [first] = resumed.requests;
+		if (!first) throw new Error("Expected the resumed process's request");
+		const system = withoutCacheControl(first.system);
+		expect(system).toContain("Build with ninja.");
+		expect(system).not.toContain("Build with make.");
+		expect(instructionSectionNotices(first)).toEqual([]);
+	}, 30_000);
+
+	it("R4 v4: a stored prompt with no operator digest is not sent again", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		// A prompt function cannot be compared, so the first process stores no prompt with an operator digest.
+		const live = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with make.", appendSystemPrompt: ROLE, systemPrompt: prompt => prompt },
+			["first"],
+		);
+		const resumed = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with ninja.", appendSystemPrompt: ROLE },
+			["second"],
+			live.sessionFile,
+		);
+
+		const [first] = resumed.requests;
+		if (!first) throw new Error("Expected the resumed process's request");
+		expect(live.storedPrompts).toHaveLength(0);
+		const system = withoutCacheControl(first.system);
+		expect(system).toContain("Build with ninja.");
+		expect(system).not.toContain("Build with make.");
+		expect(instructionSectionNotices(first)).toEqual([]);
+	}, 30_000);
+
+	// The memory recall a first request sends is the stored prompt's last block. Another bank's recall is not the
+	// conversation's, so the stored prompt that ends with it is not sent again even while its cache entry lives:
+	// `agent-session-resumed-recall-other-bank.test.ts` resumes after the entry lapsed, where the lapse decides first.
+	it("R4 v4: a stored prompt that ends with a recall the conversation does not carry is not sent again within the entry's life", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		const fleetBank = tempDir.join("fleet-bank.yml");
+		await Bun.write(fleetBank, hindsightOverlay("fleet-bank"));
+		const otherBank = tempDir.join("other-bank.yml");
+		await Bun.write(otherBank, hindsightOverlay("other-bank"));
+		const oldRecall = "The deploy host is alpha-7.";
+		const live = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with make.", appendSystemPrompt: ROLE, overlay: fleetBank, recall: oldRecall },
+			["first"],
+		);
+		const resumed = await runProcess(
+			tempDir,
+			{
+				agentsMd: "Build with ninja.",
+				appendSystemPrompt: ROLE,
+				overlay: otherBank,
+				recall: "The staging host is beta-3.",
+			},
+			["second"],
+			live.sessionFile,
+		);
+
+		const [stored] = live.requests;
+		const [first] = resumed.requests;
+		if (!stored || !first) throw new Error("Expected both processes' requests");
+		// Precondition: the stored prompt ends with the old bank's recall.
+		expect(copiesIn(stored.system, oldRecall)).toBe(1);
+		expect(copiesIn(first, oldRecall)).toBe(0);
+		const system = withoutCacheControl(first.system);
+		expect(system).toContain("Build with ninja.");
+		expect(system).not.toContain("Build with make.");
+		expect(instructionSectionNotices(first)).toEqual([]);
+	}, 60_000);
+
+	// A setting changed in the configuration while no process ran is held by no record and told by no notice, and the
+	// instruction-section notices tell only the instruction texts: the restore is not told in full, so the five-minute
+	// bound holds and the change goes out five minutes after the restore at the latest, however warm the entry stays.
+	it("R5: a setting changed in the config while no process ran goes out within five minutes of the restore", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		const overlay = tempDir.join("overlay.yml");
+		await Bun.write(overlay, OVERLAY);
+		const inputs = { agentsMd: "Build with make.", appendSystemPrompt: ROLE, overlay };
+		const live = await runProcess(tempDir, inputs, ["first"]);
+		await Bun.write(overlay, `${OVERLAY}personality: pragmatic\n`);
+		// What a process started on the changed settings sends.
+		const fresh = await runProcess(tempDir, inputs, ["a fresh session"]);
+		// A call every minute keeps the one-hour entry warm.
+		setClock(0);
+		const resumed = await runProcess(tempDir, inputs, [], live.sessionFile, async session => {
+			for (let minute = 0; minute <= 5; minute++) {
+				setClock(minute * MINUTE_MS);
+				await session.prompt(`a call at minute ${minute}`);
+			}
+		});
+
+		const stored = withoutCacheControl(live.requests[0]?.system);
+		const changed = withoutCacheControl(fresh.requests[0]?.system);
+		// Precondition: the changed setting moves the prompt.
+		expect(changed).not.toBe(stored);
+		const sent = resumed.requests.map(request => withoutCacheControl(request.system));
+		expect(sent.slice(0, 5)).toEqual(Array<string>(5).fill(stored));
+		expect(sent[5]).toBe(changed);
+		// The hold the restore recorded is bounded: it carries no told-in-full mark.
+		expect(resumed.holds).toEqual([{ digest: live.promptDigests.at(-1), since: expect.any(Number) }]);
+	}, 60_000);
+
+	// A change is told by its section notices while the stored prompt is kept; when it is reverted before a later
+	// restart, that process's own build is the stored prompt again, so nothing is restored, but the notices that gave
+	// the changed texts are still in the context. Each section they told is told reverted after them, which keeps the
+	// prefix, and the changed texts are never given as current again.
+	it("R4: a change reverted before a later restart gives one reverted notice per changed section, and keeps the prefix", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		const original = {
+			agentsMd: "Build with make.",
+			appendSystemPrompt: roleAndRules("Run the parser tests before each commit."),
+		};
+		const live = await runProcess(tempDir, original, ["first"]);
+		const changed = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with ninja.", appendSystemPrompt: roleAndRules("Run the parser tests after each commit.") },
+			["second"],
+			live.sessionFile,
+		);
+		const reverted = await runProcess(tempDir, original, ["third", "fourth"], live.sessionFile);
+
+		const told = changed.requests.at(-1);
+		const [third, fourth] = reverted.requests;
+		if (!told || !third || !fourth) throw new Error("Expected the three processes' requests");
+		// Preconditions: the changed process restored the stored prompt and told both sections' new texts.
+		const changedNotices = instructionSectionNotices(told);
+		expect(changedNotices).toHaveLength(2);
+		expect(changedNotices[0]).toContain("Build with ninja.");
+		expect(changedNotices[1]).toContain("after each commit");
+		// The reverted process sends the stored prompt as its own build, and each request continues the one before.
+		expect(withoutCacheControl(third.system)).toBe(withoutCacheControl(live.requests[0]?.system));
+		for (const [earlier, later] of [
+			[told, third],
+			[third, fourth],
+		] as const) {
+			expect({
+				continues: continuesCachedPrompt(earlier, later),
+				difference: firstPromptDifference(earlier, later),
+			}).toEqual({ continues: true, difference: undefined });
+		}
+		// After the two notices of the changed texts come one reverted notice per section, at the first request.
+		const notices = instructionSectionNotices(third);
+		expect(notices.slice(0, 2)).toEqual(changedNotices);
+		expect(notices).toHaveLength(4);
+		const [file, rules] = notices.slice(2);
+		expect(file).toContain(tempDir.join("AGENTS.md"));
+		expect(rules).toContain("`Rules`");
+		for (const notice of [file, rules]) {
+			expect(notice).toContain("applies as your system prompt gives it");
+			expect(notice).not.toContain("Build with ninja.");
+			expect(notice).not.toContain("after each commit");
+		}
+		// No later request gives the changed texts as current again, nor repeats the reverted notices.
+		expect(instructionSectionNotices(fourth)).toEqual(notices);
+	}, 60_000);
+
+	// The same revert, where each process's tools register late (as a CLI process's extension tools do, with the
+	// startup rebuild after them): the last process's startup build lacks them, so it differs from the stored prompt
+	// and the process restores that prompt; the late tools' rebuild then renders the stored bytes, which become this
+	// process's own build before its first request. The notices that gave the changed texts are told reverted all the
+	// same.
+	it("R4: a reverted change is told reverted when a late tool makes the restored prompt this process's own build", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		const original = {
+			agentsMd: "Build with make.",
+			appendSystemPrompt: roleAndRules("Run the parser tests before each commit."),
+		};
+		const lateTools = async (session: AgentSession) => {
+			await registerExtensionTools(session);
+			await session.refreshBaseSystemPrompt();
+		};
+		const live = await runProcess(tempDir, original, ["first"], undefined, registerExtensionTools);
+		const changed = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with ninja.", appendSystemPrompt: roleAndRules("Run the parser tests after each commit.") },
+			["second"],
+			live.sessionFile,
+			lateTools,
+		);
+		// What the last process withholds before its tools register, and after.
+		const withheld: Array<string[] | undefined> = [];
+		const reverted = await runProcess(tempDir, original, ["third", "fourth"], live.sessionFile, async session => {
+			withheld.push(session.withheldPromptBuild);
+			await lateTools(session);
+			withheld.push(session.withheldPromptBuild);
+		});
+
+		const told = changed.requests.at(-1);
+		const [third, fourth] = reverted.requests;
+		if (!told || !third || !fourth) throw new Error("Expected the three processes' requests");
+		// Preconditions: the changed process told both sections' new texts; the last process restored the stored prompt
+		// in place of its startup build, and the late tools' rebuild made the stored bytes its own build.
+		const changedNotices = instructionSectionNotices(told);
+		expect(changedNotices).toHaveLength(2);
+		expect(withheld[0]).toBeDefined();
+		expect(withheld[1]).toBeUndefined();
+		expect(withoutCacheControl(third.system)).toBe(withoutCacheControl(live.requests[0]?.system));
+		for (const [earlier, later] of [
+			[told, third],
+			[third, fourth],
+		] as const) {
+			expect({
+				continues: continuesCachedPrompt(earlier, later),
+				difference: firstPromptDifference(earlier, later),
+			}).toEqual({ continues: true, difference: undefined });
+		}
+		// After the two notices of the changed texts come one reverted notice per section, at the first request.
+		const notices = instructionSectionNotices(third);
+		expect(notices.slice(0, 2)).toEqual(changedNotices);
+		expect(notices).toHaveLength(4);
+		const [file, rules] = notices.slice(2);
+		expect(file).toContain(tempDir.join("AGENTS.md"));
+		expect(rules).toContain("`Rules`");
+		for (const notice of [file, rules]) {
+			expect(notice).toContain("applies as your system prompt gives it");
+			expect(notice).not.toContain("Build with ninja.");
+			expect(notice).not.toContain("after each commit");
+		}
+		expect(instructionSectionNotices(fourth)).toEqual(notices);
+	}, 60_000);
+
+	// A restored prompt that holds a setting gives a changed section by its notice. The setting is then set back, so
+	// the stored bytes are this process's own build but for the section that notice gives: when the held change is
+	// due, the release keeps them as the base. The notice still gives the live text, so it stays in each request, no
+	// section is told reverted, and the prefix holds.
+	it("R4: a restored prompt whose held setting was set back keeps its section notice through the release, with no reverted notice", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		const overlay = tempDir.join("overlay.yml");
+		const builtUnder = `${OVERLAY}personality: default\n`;
+		await Bun.write(overlay, builtUnder);
+		setClock(0);
+		// A `personality` change is held on the bound prompt; the process exits.
+		const live = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with make.", appendSystemPrompt: ROLE, overlay },
+			[],
+			undefined,
+			async (session, _sessionManager, settings) => {
+				await session.prompt("first");
+				await reloadOverlay({ session, settings, overlay }, `${OVERLAY}personality: pragmatic\n`);
+				setClock(MINUTE_MS);
+				await session.prompt("after the change");
+			},
+		);
+		// The context file changed while no process ran. The resumed process restores the stored prompt, which holds
+		// `personality`; the configuration sets it back, and six minutes after the change the held change is due.
+		setClock(2 * MINUTE_MS);
+		// What the resumed process withholds after its first request, after the set back, and after the release.
+		const withheld: Array<string[] | undefined> = [];
+		const resumed = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with ninja.", appendSystemPrompt: ROLE, overlay },
+			[],
+			live.sessionFile,
+			async (session, _sessionManager, settings) => {
+				await session.prompt("after the resume");
+				withheld.push(session.withheldPromptBuild);
+				await reloadOverlay({ session, settings, overlay }, builtUnder);
+				withheld.push(session.withheldPromptBuild);
+				setClock(3 * MINUTE_MS);
+				await session.prompt("after the set back");
+				setClock(6 * MINUTE_MS);
+				await session.prompt("after the held change is due");
+				withheld.push(session.withheldPromptBuild);
+				setClock(7 * MINUTE_MS);
+				await session.prompt("after the release");
+			},
+		);
+
+		const [stored] = live.requests;
+		const [restored, setBack, released, after] = resumed.requests;
+		if (!stored || !restored || !setBack || !released || !after) throw new Error("Expected both processes' requests");
+		// Preconditions: the resumed process restored the stored prompt, holding `personality` from its own build, and
+		// the notice gave the file's new text; the set back made the stored prompt the build that goes out with it, and
+		// the release ended the change it withheld.
+		const storedSystem = withoutCacheControl(stored.system);
+		expect(resumed.requests.map(request => withoutCacheControl(request.system))).toEqual(
+			Array<string>(4).fill(storedSystem),
+		);
+		expect(withheld[0]?.join("\n")).toContain("Build with ninja.");
+		expect(withheld[1]?.join("\n")).toContain("Build with make.");
+		expect(withheld[1]?.join("\n")).not.toContain("Build with ninja.");
+		expect(withheld[2]).toBeUndefined();
+		const notices = instructionSectionNotices(restored);
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toContain(tempDir.join("AGENTS.md"));
+		expect(notices[0]).toContain("Build with ninja.");
+		for (const [earlier, later] of [
+			[restored, setBack],
+			[setBack, released],
+			[released, after],
+		] as const) {
+			expect({
+				continues: continuesCachedPrompt(earlier, later),
+				difference: firstPromptDifference(earlier, later),
+			}).toEqual({ continues: true, difference: undefined });
+		}
+		// The notice stands in each request from the release on, and no notice tells the section reverted.
+		expect(instructionSectionNotices(released)).toEqual(notices);
+		expect(instructionSectionNotices(after)).toEqual(notices);
+	}, 60_000);
+
+	/**
+	 * A first process whose overlay is `base` with `personality: default`, which builds the stored prompt at its first
+	 * prompt `opening` with `inputs` (the context file `Build with make.` unless given), then holds a `personality`
+	 * change on it at minute 0 and sends one more prompt at minute 1. The overlay is then set back, as a sync between the
+	 * processes would: a resumed process restores the stored prompt for the held setting, and the held change is due
+	 * five minutes after it was made.
+	 */
+	async function holdPersonalityThenSetBack(
+		tempDir: TempDir,
+		overlay: string,
+		{
+			base = OVERLAY,
+			opening = "first",
+			inputs = {},
+		}: { base?: string; opening?: string; inputs?: Partial<ProcessInputs> } = {},
+	) {
+		const builtUnder = `${base}personality: default\n`;
+		await Bun.write(overlay, builtUnder);
+		setClock(0);
+		const live = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with make.", appendSystemPrompt: ROLE, overlay, ...inputs },
+			[],
+			undefined,
+			async (session, _sessionManager, settings) => {
+				await session.prompt(opening);
+				await reloadOverlay({ session, settings, overlay }, `${base}personality: pragmatic\n`);
+				setClock(MINUTE_MS);
+				await session.prompt("after the change");
+			},
+		);
+		await Bun.write(overlay, builtUnder);
+		return live;
+	}
+
+	// A process restores the stored prompt for a context file changed X → Y and tells Y, then holds a setting on that
+	// prompt. The file and the setting both go back before a later restart, whose own build is the stored prompt but
+	// which restores it for the held setting; the held change is due at its first prompt, so the release keeps the
+	// stored bytes before that process told anything. The context still gives Y: the request tells the file reverted
+	// after that notice, and keeps the prefix.
+	it("R4: a set-back release at a restart's first prompt tells reverted what an earlier process's notice changed", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		const overlay = tempDir.join("overlay.yml");
+		const builtUnder = `${OVERLAY}personality: default\n`;
+		await Bun.write(overlay, builtUnder);
+		const original = { agentsMd: "Build with make.", appendSystemPrompt: ROLE, overlay };
+		setClock(0);
+		const live = await runProcess(tempDir, original, ["first"]);
+		// At minute 1 the next process restores the stored prompt for the edited file, tells its new text, then holds
+		// a `personality` change on that prompt.
+		setClock(MINUTE_MS);
+		const changed = await runProcess(
+			tempDir,
+			{ ...original, agentsMd: "Build with ninja." },
+			[],
+			live.sessionFile,
+			async (session, _sessionManager, settings) => {
+				await session.prompt("after the resume");
+				await reloadOverlay({ session, settings, overlay }, `${OVERLAY}personality: pragmatic\n`);
+				await session.prompt("after the change");
+			},
+		);
+		// Both go back while no process ran. The last process starts at minute 2 and prompts at minute 7, when the held
+		// change is due. What it withholds before its first prompt, and after.
+		await Bun.write(overlay, builtUnder);
+		setClock(2 * MINUTE_MS);
+		const withheld: Array<string[] | undefined> = [];
+		const reverted = await runProcess(tempDir, original, [], live.sessionFile, async session => {
+			withheld.push(session.withheldPromptBuild);
+			setClock(7 * MINUTE_MS);
+			await session.prompt("after the held change is due");
+			withheld.push(session.withheldPromptBuild);
+			await session.prompt("after the release");
+		});
+
+		const told = changed.requests.at(-1);
+		const [first, next] = reverted.requests;
+		if (!told || !first || !next) throw new Error("Expected the three processes' requests");
+		// Preconditions: the changed process told the file's new text; the last process restored the stored prompt for
+		// the held setting, and its first prompt released it, keeping the stored bytes.
+		const changedNotices = instructionSectionNotices(told);
+		expect(changedNotices).toHaveLength(1);
+		expect(changedNotices[0]).toContain("Build with ninja.");
+		expect(withheld[0]).toBeDefined();
+		expect(withheld[1]).toBeUndefined();
+		expect(withoutCacheControl(first.system)).toBe(withoutCacheControl(live.requests[0]?.system));
+		for (const [earlier, later] of [
+			[told, first],
+			[first, next],
+		] as const) {
+			expect({
+				continues: continuesCachedPrompt(earlier, later),
+				difference: firstPromptDifference(earlier, later),
+			}).toEqual({ continues: true, difference: undefined });
+		}
+		// After the earlier process's notice comes a reverted notice of the file, at the first request.
+		const notices = instructionSectionNotices(first);
+		expect(notices).toHaveLength(2);
+		expect(notices[0]).toBe(changedNotices[0]);
+		expect(notices[1]).toContain(tempDir.join("AGENTS.md"));
+		expect(notices[1]).toContain("applies as your system prompt gives it");
+		expect(notices[1]).not.toContain("Build with ninja.");
+		expect(instructionSectionNotices(next)).toEqual(notices);
+	}, 60_000);
+
+	// A setting held on the stored prompt is set back, and a context file changed X → Z, while no process ran. The
+	// resumed process restores the stored prompt for the held setting, and the held change is due at its first prompt:
+	// the release keeps the stored bytes before any notice went out. The system prompt still gives X, so that request
+	// gives Z in one notice, and keeps the prefix.
+	it("R4: a set-back release before any notice gives the changed context file's new text in one notice", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		const overlay = tempDir.join("overlay.yml");
+		const live = await holdPersonalityThenSetBack(tempDir, overlay);
+		// The process starts at minute 2 and prompts at minute 6, when the held change is due. What it withholds before
+		// its first prompt, and after.
+		setClock(2 * MINUTE_MS);
+		const withheld: Array<string[] | undefined> = [];
+		const resumed = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with bazel.", appendSystemPrompt: ROLE, overlay },
+			[],
+			live.sessionFile,
+			async session => {
+				withheld.push(session.withheldPromptBuild);
+				setClock(6 * MINUTE_MS);
+				await session.prompt("after the held change is due");
+				withheld.push(session.withheldPromptBuild);
+				await session.prompt("after the release");
+			},
+		);
+
+		const lastBefore = live.requests.at(-1);
+		const [first, next] = resumed.requests;
+		if (!lastBefore || !first || !next) throw new Error("Expected both processes' requests");
+		// Preconditions: the process restored the stored prompt for the held setting, and its first prompt released it,
+		// keeping the stored bytes.
+		expect(withheld[0]?.join("\n")).toContain("Build with make.");
+		expect(withheld[1]).toBeUndefined();
+		expect(withoutCacheControl(first.system)).toBe(withoutCacheControl(live.requests[0]?.system));
+		for (const [earlier, later] of [
+			[lastBefore, first],
+			[first, next],
+		] as const) {
+			expect({
+				continues: continuesCachedPrompt(earlier, later),
+				difference: firstPromptDifference(earlier, later),
+			}).toEqual({ continues: true, difference: undefined });
+		}
+		const notices = instructionSectionNotices(first);
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toContain(tempDir.join("AGENTS.md"));
+		expect(notices[0]).toContain("Build with bazel.");
+		expect(instructionSectionNotices(next)).toEqual(notices);
+	}, 60_000);
+
+	// After such a release, which keeps the stored bytes, `/tree` moves the session to a branch that holds none of this
+	// process's notices. That branch's context does not give the file's new text, so its next request does.
+	it("R4: after a set-back release, a /tree move to a branch without this process's notice gets the notice it lacks", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		const overlay = tempDir.join("overlay.yml");
+		const live = await holdPersonalityThenSetBack(tempDir, overlay);
+		// The process starts at minute 2 and tells the file's new text; at minute 6 the held change is due, and the
+		// user then rewinds to edit the process's first prompt (`/tree` on it). What it withholds after the release.
+		setClock(2 * MINUTE_MS);
+		let withheld: string[] | undefined;
+		const resumed = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with bazel.", appendSystemPrompt: ROLE, overlay },
+			[],
+			live.sessionFile,
+			async (session, sessionManager) => {
+				await session.prompt("after the resume");
+				const resumePrompt = sessionManager
+					.getBranchView()
+					.findLast(entry => entry.type === "message" && entry.message.role === "user");
+				if (!resumePrompt) throw new Error("Expected the resumed process's prompt on the branch");
+				setClock(6 * MINUTE_MS);
+				await session.prompt("after the held change is due");
+				withheld = session.withheldPromptBuild;
+				await session.navigateTree(resumePrompt.id);
+				await session.prompt("in place of the first prompt");
+			},
+		);
+
+		const lastBefore = live.requests.at(-1);
+		const [restored, released, moved] = resumed.requests;
+		if (!lastBefore || !restored || !released || !moved) throw new Error("Expected both processes' requests");
+		// Preconditions: the restored prompt's notice gave the file's new text on the first branch, and stood through the
+		// release, which kept the stored bytes; the branch `/tree` moved to holds none of this process's turns.
+		const stored = withoutCacheControl(live.requests[0]?.system);
+		expect(resumed.requests.map(request => withoutCacheControl(request.system))).toEqual([stored, stored, stored]);
+		const notices = instructionSectionNotices(restored);
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toContain(tempDir.join("AGENTS.md"));
+		expect(notices[0]).toContain("Build with bazel.");
+		expect(instructionSectionNotices(released)).toEqual(notices);
+		expect(withheld).toBeUndefined();
+		expect(copiesIn(moved.messages, "after the resume")).toBe(0);
+		expect({
+			continues: continuesCachedPrompt(lastBefore, moved),
+			difference: firstPromptDifference(lastBefore, moved),
+		}).toEqual({ continues: true, difference: undefined });
+		// The moved branch's request gives the file's new text in a notice of its own.
+		const movedNotices = instructionSectionNotices(moved);
+		expect(movedNotices).toHaveLength(1);
+		expect(movedNotices[0]).toContain(tempDir.join("AGENTS.md"));
+		expect(movedNotices[0]).toContain("Build with bazel.");
+	}, 60_000);
+
+	// A process restores the stored prompt for a held setting, which is set back, while the context file it reads from
+	// disk went X → Z, so its notice tells Z. The file then goes back to X, and `/new` while the stored prompt is kept
+	// reads it again: the rebuild renders the stored bytes, which stay the base, and the new conversation's first
+	// request, where the set-back release falls, carries X in its system prompt and no notice of Z.
+	it("R4: /new after the context file went back sends no notice of the text it no longer has", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		const overlay = tempDir.join("overlay.yml");
+		const agentsMd = tempDir.join("AGENTS.md");
+		await Bun.write(agentsMd, "Build with make.\n");
+		const live = await holdPersonalityThenSetBack(tempDir, overlay, { inputs: { agentsMd: undefined } });
+		await Bun.write(agentsMd, "Build with bazel.\n");
+		// A new process reads the file afresh: this one's file cache goes, as the process's own would.
+		resetCapabilities();
+		// The process starts at minute 2 and tells the file's new text at minute 3; the file goes back, and `/new`.
+		setClock(2 * MINUTE_MS);
+		const withheld: Array<string[] | undefined> = [];
+		const resumed = await runProcess(
+			tempDir,
+			{ appendSystemPrompt: ROLE, overlay },
+			[],
+			live.sessionFile,
+			async session => {
+				setClock(3 * MINUTE_MS);
+				await session.prompt("after the resume");
+				await Bun.write(agentsMd, "Build with make.\n");
+				await session.newSession();
+				withheld.push(session.withheldPromptBuild);
+				await session.prompt("a new task");
+				withheld.push(session.withheldPromptBuild);
+			},
+		);
+
+		const [restored, fresh] = resumed.requests;
+		if (!restored || !fresh) throw new Error("Expected the resumed process's requests");
+		// Preconditions: the process restored the stored prompt and told the file's text Z; `/new` left the stored bytes
+		// the base, and the new conversation's first prompt released them.
+		const stored = withoutCacheControl(live.requests[0]?.system);
+		expect(withoutCacheControl(restored.system)).toBe(stored);
+		const told = instructionSectionNotices(restored);
+		expect(told).toHaveLength(1);
+		expect(told[0]).toContain("Build with bazel.");
+		expect(withheld[0]).toBeDefined();
+		expect(withheld[1]).toBeUndefined();
+		expect(copiesIn(fresh.messages, "after the resume")).toBe(0);
+		// The new conversation's request gives the file as it is on disk, and nothing of Z.
+		expect(withoutCacheControl(fresh.system)).toBe(stored);
+		expect(copiesIn(fresh, "Build with bazel.")).toBe(0);
+		expect(instructionSectionNotices(fresh)).toEqual([]);
+	}, 60_000);
+
+	// The same restore, kept while the file goes back to X and a skill and command refresh reads it again: the rebuild
+	// renders the stored bytes, which stay the base, and that render is this process's own build from then on. The
+	// next request tells the file reverted after the notice of Z, keeps the prefix, and gives Z as current no more. The
+	// row holds that a rebuild which renders the stored bytes into the kept base moves the stand-in build with it, so the
+	// live sections are read again from that render rather than from the build read before it.
+	it("R4: a skill and command refresh that renders the stored bytes into the kept base, after the context file went back, tells the file reverted", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		const overlay = tempDir.join("overlay.yml");
+		const agentsMd = tempDir.join("AGENTS.md");
+		await Bun.write(agentsMd, "Build with make.\n");
+		const live = await holdPersonalityThenSetBack(tempDir, overlay, { inputs: { agentsMd: undefined } });
+		await Bun.write(agentsMd, "Build with bazel.\n");
+		// A new process reads the file afresh: this one's file cache goes, as the process's own would.
+		resetCapabilities();
+		// The process starts at minute 2 and tells the file's new text at minute 3; the file goes back, and at minute 4,
+		// before the held change is due, the session's skills and commands are read again.
+		setClock(2 * MINUTE_MS);
+		const withheld: Array<string[] | undefined> = [];
+		const resumed = await runProcess(
+			tempDir,
+			{ appendSystemPrompt: ROLE, overlay },
+			[],
+			live.sessionFile,
+			async session => {
+				setClock(3 * MINUTE_MS);
+				await session.prompt("after the resume");
+				await Bun.write(agentsMd, "Build with make.\n");
+				setClock(4 * MINUTE_MS);
+				await session.refreshSkillsAndCommands();
+				withheld.push(session.withheldPromptBuild);
+				await session.prompt("after the refresh");
+			},
+		);
+
+		const [restored, refreshed] = resumed.requests;
+		if (!restored || !refreshed) throw new Error("Expected the resumed process's requests");
+		// Preconditions: the process restored the stored prompt and told the file's text Z; the refresh left the stored
+		// prompt kept, its build now the stored bytes.
+		const stored = withoutCacheControl(live.requests[0]?.system);
+		expect(withoutCacheControl(restored.system)).toBe(stored);
+		const told = instructionSectionNotices(restored);
+		expect(told).toHaveLength(1);
+		expect(told[0]).toContain("Build with bazel.");
+		expect(withheld[0]?.join("\n")).toContain("Build with make.");
+		expect(withheld[0]?.join("\n")).not.toContain("Build with bazel.");
+		expect({
+			continues: continuesCachedPrompt(restored, refreshed),
+			difference: firstPromptDifference(restored, refreshed),
+		}).toEqual({ continues: true, difference: undefined });
+		// After the notice of Z comes a reverted notice of the file.
+		const notices = instructionSectionNotices(refreshed);
+		expect(notices).toHaveLength(2);
+		expect(notices[0]).toBe(told[0]);
+		expect(notices[1]).toContain(tempDir.join("AGENTS.md"));
+		expect(notices[1]).toContain("applies as your system prompt gives it");
+		expect(notices[1]).not.toContain("Build with bazel.");
+	}, 60_000);
+
+	// The same file X → Z → X, where a tool taken off the roster (it stays declared, so the cache entry still reads)
+	// freezes the roster before the refresh: the refresh renders the base against the roster it was committed with,
+	// which has the stored bytes, so the base keeps them. That render is this process's own build, whether the stored
+	// prompt is still kept or a set-back release kept its bytes as the base. The next request tells the file reverted
+	// after the notice of Z, and keeps the prefix.
+	for (const released of [false, true]) {
+		const state = released ? "after the set-back release" : "while the stored prompt is kept";
+		it(`R4: a refresh under a held roster after the context file went back tells the file reverted, ${state}`, async () => {
+			using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+			await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+			const overlay = tempDir.join("overlay.yml");
+			const agentsMd = tempDir.join("AGENTS.md");
+			await Bun.write(agentsMd, "Build with make.\n");
+			const live = await holdPersonalityThenSetBack(tempDir, overlay, { inputs: { agentsMd: undefined } });
+			await Bun.write(agentsMd, "Build with bazel.\n");
+			// A new process reads the file afresh: this one's file cache goes, as the process's own would.
+			resetCapabilities();
+			// The process starts at minute 2 and tells the file's new text at minute 3, then takes a tool off the roster;
+			// after the set-back release at minute 6, or before it, the file goes back and the skills and commands are
+			// read again.
+			setClock(2 * MINUTE_MS);
+			const withheld: Array<string[] | undefined> = [];
+			const resumed = await runProcess(
+				tempDir,
+				{ appendSystemPrompt: ROLE, overlay },
+				[],
+				live.sessionFile,
+				async session => {
+					setClock(3 * MINUTE_MS);
+					await session.prompt("after the resume");
+					const active = session.getActiveToolNames();
+					await session.setActiveToolsByName(active.slice(0, -1));
+					if (released) {
+						setClock(6 * MINUTE_MS);
+						await session.prompt("after the held change is due");
+					}
+					withheld.push(session.withheldPromptBuild);
+					await Bun.write(agentsMd, "Build with make.\n");
+					await session.refreshSkillsAndCommands();
+					setClock((released ? 7 : 4) * MINUTE_MS);
+					await session.prompt("after the refresh");
+				},
+			);
+
+			const [restored] = resumed.requests;
+			const beforeRefresh = resumed.requests.at(-2);
+			const refreshed = resumed.requests.at(-1);
+			if (!restored || !beforeRefresh || !refreshed) throw new Error("Expected the resumed process's requests");
+			// Preconditions: the process restored the stored prompt and told the file's text Z; the stored prompt is still
+			// kept, or the release kept its bytes, and each request sends them.
+			const stored = withoutCacheControl(live.requests[0]?.system);
+			expect(resumed.requests.map(request => withoutCacheControl(request.system))).toEqual(
+				resumed.requests.map(() => stored),
+			);
+			const told = instructionSectionNotices(restored);
+			expect(told).toHaveLength(1);
+			expect(told[0]).toContain("Build with bazel.");
+			if (released) expect(withheld[0]).toBeUndefined();
+			else expect(withheld[0]).toBeDefined();
+			expect({
+				continues: continuesCachedPrompt(beforeRefresh, refreshed),
+				difference: firstPromptDifference(beforeRefresh, refreshed),
+			}).toEqual({ continues: true, difference: undefined });
+			// After the notice of Z comes a reverted notice of the file.
+			const notices = instructionSectionNotices(refreshed);
+			expect(notices).toHaveLength(2);
+			expect(notices[0]).toBe(told[0]);
+			expect(notices[1]).toContain(tempDir.join("AGENTS.md"));
+			expect(notices[1]).toContain("applies as your system prompt gives it");
+			expect(notices[1]).not.toContain("Build with bazel.");
+		}, 60_000);
+	}
+
+	// A set-back release that falls at the compaction itself: the process restores the stored prompt for a held setting,
+	// set back since, while the context file went X → Z, and compacts before the held change is due. Nothing of the
+	// cached prefix is left to keep, so the release takes this process's own build: the first request after the
+	// compaction carries Z in its system prompt and no section notice.
+	it("R4: a set-back release at the compaction itself puts the live texts in the system prompt, with no section notice", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		const overlay = tempDir.join("overlay.yml");
+		const live = await holdPersonalityThenSetBack(tempDir, overlay, {
+			base: COMPACTING_OVERLAY,
+			opening: LONG_OPENING,
+		});
+		// The process starts at minute 1, tells the file's new text at minute 2 and compacts at minute 3, under five
+		// minutes after the change it holds.
+		setClock(MINUTE_MS);
+		const withheld: Array<string[] | undefined> = [];
+		let keptNotices = 0;
+		const resumed = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with bazel.", appendSystemPrompt: ROLE, overlay },
+			[],
+			live.sessionFile,
+			async session => {
+				setClock(2 * MINUTE_MS);
+				await session.prompt("after the resume");
+				withheld.push(session.withheldPromptBuild);
+				setClock(3 * MINUTE_MS);
+				await session.compact();
+				withheld.push(session.withheldPromptBuild);
+				await session.prompt("after the compaction");
+				withheld.push(session.withheldPromptBuild);
+				keptNotices = contextSectionNotices(session);
+			},
+		);
+
+		const [restored] = resumed.requests;
+		const afterCompaction = resumed.requests.at(-1);
+		if (!restored || !afterCompaction) throw new Error("Expected the resumed process's requests");
+		// Preconditions: the stored prompt was restored for the held setting, set back, and its notice gave the file's
+		// new text; it was still kept at the compaction, and the compaction summarized the opening.
+		expect(withoutCacheControl(restored.system)).toBe(withoutCacheControl(live.requests[0]?.system));
+		expect(withheld[0]?.join("\n")).toContain("Build with make.");
+		expect(withheld[1]).toBeDefined();
+		expect(copiesIn(afterCompaction.messages, "Read the parser module")).toBe(0);
+		// The first request after the compaction carries the file's text in its system prompt, and no notice.
+		const system = withoutCacheControl(afterCompaction.system);
+		expect(system).toContain("Build with bazel.");
+		expect(system).not.toContain("Build with make.");
+		expect(instructionSectionNotices(afterCompaction)).toEqual([]);
+		expect(withheld[2]).toBeUndefined();
+		// The notice that told Z before is still in the context; the request leaves it out.
+		const told = instructionSectionNotices(restored);
+		expect(told).toHaveLength(1);
+		expect(told[0]).toContain("Build with bazel.");
+		expect(keptNotices).toBe(1);
+	}, 60_000);
+
+	// A set-back release keeps the stored bytes, and its notice gives the context file's new text. The next compaction
+	// rewrites the conversation anyway, so the system prompt takes the live texts there, and no notice is left to send.
+	it("R4: a compaction after a set-back release puts the live texts in the system prompt, with no section notice", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		const overlay = tempDir.join("overlay.yml");
+		const live = await holdPersonalityThenSetBack(tempDir, overlay, {
+			base: COMPACTING_OVERLAY,
+			opening: LONG_OPENING,
+		});
+		// The process starts at minute 2; at minute 6 the held change is due, and at minute 7 the session compacts.
+		setClock(2 * MINUTE_MS);
+		let withheld: string[] | undefined;
+		let keptNotices = 0;
+		const resumed = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with bazel.", appendSystemPrompt: ROLE, overlay },
+			[],
+			live.sessionFile,
+			async session => {
+				setClock(6 * MINUTE_MS);
+				await session.prompt("after the held change is due");
+				withheld = session.withheldPromptBuild;
+				setClock(7 * MINUTE_MS);
+				await session.compact();
+				await session.prompt("after the compaction");
+				keptNotices = contextSectionNotices(session);
+			},
+		);
+
+		const [released] = resumed.requests;
+		const afterCompaction = resumed.requests.at(-1);
+		if (!released || !afterCompaction) throw new Error("Expected the resumed process's requests");
+		// Preconditions: the release kept the stored bytes; the compaction summarized the opening.
+		expect(withoutCacheControl(released.system)).toBe(withoutCacheControl(live.requests[0]?.system));
+		expect(withheld).toBeUndefined();
+		expect(copiesIn(afterCompaction.messages, "Read the parser module")).toBe(0);
+		// The request after the compaction carries the file's text in its system prompt, and no notice.
+		const system = withoutCacheControl(afterCompaction.system);
+		expect(system).toContain("Build with bazel.");
+		expect(system).not.toContain("Build with make.");
+		expect(instructionSectionNotices(afterCompaction)).toEqual([]);
+		// Until then the release's notice gave the file's new text; the compaction kept it in the context, among the
+		// turns after the opening, and the request leaves it out.
+		const notices = instructionSectionNotices(released);
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toContain("Build with bazel.");
+		expect(keptNotices).toBe(1);
 	}, 60_000);
 });

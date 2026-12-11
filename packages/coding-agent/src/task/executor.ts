@@ -5378,6 +5378,9 @@ export async function buildSubagentSession(input: SubagentBuildInput): Promise<A
 			// A launch prompts its assignment only after setup; a revive's turns are its IRC wakes.
 			awaitingAssignment: launch !== undefined,
 			systemPrompt: subagentSystemPrompt(inputs, held, launch?.workPoolYieldItems),
+			// The live build the session parked with beside the prompt it replays (`session_init.livePromptBuild`): the
+			// live texts of the instruction sections that prompt's notices tell, as a `/tan` clone reads its parent's.
+			livePromptBuild: heldInit?.livePromptBuild,
 		});
 		let startupModelFallback: CreateAgentSessionResult["startupModelFallback"];
 		created = await settle(creation);

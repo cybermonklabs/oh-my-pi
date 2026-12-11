@@ -12,16 +12,19 @@ import { type CustomTool, createAgentSession } from "@oh-my-pi/pi-coding-agent/s
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { createInMemoryAuthStorage, setClock } from "./helpers/agent-session-setup";
 import {
 	answer,
 	copiesIn,
+	firstPromptDifference,
 	gatewayModelsYml,
 	gatewaySessionOptions,
 	type MessagesRequest,
 	mockGatewayFetch,
 	withoutCacheControl,
 } from "./helpers/anthropic-gateway";
+
+const MINUTE_MS = 60_000;
 
 /** An extension-style tool mounted as a bash command by its default discoverable load mode. */
 const WEATHER: CustomTool = {
@@ -49,7 +52,7 @@ describe("tool-command mount notice on a resumed process's kept transcript promp
 		sessionFile: string | undefined,
 		customTools: CustomTool[],
 		steps: (session: AgentSession) => Promise<void>,
-	): Promise<{ requests: MessagesRequest[]; sessionFile: string; mounted: string[] }> {
+	): Promise<{ requests: MessagesRequest[]; sessionFile: string; mounted: string[]; promptDigest: unknown }> {
 		const gateway = mockGatewayFetch(turn => answer(turn, { cacheWriteTokens: 100 }));
 		const authStorage = createInMemoryAuthStorage();
 		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
@@ -79,7 +82,16 @@ describe("tool-command mount notice on a resumed process's kept transcript promp
 			await steps(session);
 			const file = sessionManager.getSessionFile();
 			if (!file) throw new Error("Expected a persisted session");
-			return { requests: gateway.requests, sessionFile: file, mounted };
+			// The newest `system-prompt-digest` record: the prompt the process's last reply was produced under.
+			const promptDigest = sessionManager
+				.getBranchView()
+				.findLast(entry => entry.type === "custom" && entry.customType === "system-prompt-digest");
+			return {
+				requests: gateway.requests,
+				sessionFile: file,
+				mounted,
+				promptDigest: promptDigest?.type === "custom" ? promptDigest.data : undefined,
+			};
 		} finally {
 			await session.dispose();
 			authStorage.close();
@@ -88,7 +100,7 @@ describe("tool-command mount notice on a resumed process's kept transcript promp
 	}
 
 	it("announces a command a resumed process mounts that the kept prompt does not list", async () => {
-		const tempDir = TempDir.createSync("@pi-restored-prompt-xdev-notice-");
+		const tempDir = TempDir.createSync("@pi-restored-prompt-tool-command-notice-");
 		cleanups.push(() => tempDir.remove());
 		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
 		const live = await runProcess(tempDir, undefined, [], async session => {
@@ -110,8 +122,37 @@ describe("tool-command mount notice on a resumed process's kept transcript promp
 		expect(copiesIn(first.messages, "- `weather_lookup` —")).toBe(1);
 	}, 30_000);
 
+	it("D1: a command mounted while no process ran gives the mount notice, and the system prompt stays as stored past five minutes", async () => {
+		const tempDir = TempDir.createSync("@pi-restored-prompt-tool-command-notice-");
+		cleanups.push(() => tempDir.remove());
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		const live = await runProcess(tempDir, undefined, [], async session => {
+			await session.prompt("First.");
+		});
+		// The extension that brings the command is installed between the processes; a call every minute keeps the
+		// one-hour entry warm.
+		const resumed = await runProcess(tempDir, live.sessionFile, [WEATHER], async session => {
+			for (let minute = 0; minute <= 6; minute++) {
+				setClock(minute * MINUTE_MS);
+				await session.prompt(`A call at minute ${minute}.`);
+			}
+		});
+
+		const last = live.requests.at(-1);
+		const newest = resumed.requests.at(-1);
+		if (!last || !newest) throw new Error("Expected both processes' requests");
+		expect(resumed.mounted).toEqual(["weather_lookup"]);
+		expect(resumed.requests.map(request => firstPromptDifference(last, request))).toEqual(
+			Array<undefined>(7).fill(undefined),
+		);
+		// The restore ran: the resumed replies were produced under the digest the transcript recorded.
+		expect(resumed.promptDigest).toBe(live.promptDigest);
+		// The mount notice the first request carried tells the model of the command for as long as the prompt is kept.
+		expect(copiesIn(newest.messages, "- `weather_lookup` —")).toBe(1);
+	}, 30_000);
+
 	it("withdraws a command the kept prompt lists that the resumed process no longer mounts", async () => {
-		const tempDir = TempDir.createSync("@pi-restored-prompt-xdev-notice-");
+		const tempDir = TempDir.createSync("@pi-restored-prompt-tool-command-notice-");
 		cleanups.push(() => tempDir.remove());
 		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
 		const live = await runProcess(tempDir, undefined, [WEATHER], async session => {
