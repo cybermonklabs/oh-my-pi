@@ -26,7 +26,7 @@ import { SessionPublisher } from "@oh-my-pi/pi-coding-agent/thread/session-publi
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { logger } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
-import { createTestSession, disposeTestSessions, harnessDir, sonnet } from "./helpers/t-agent-session-7";
+import { createTestSession, disposeTestSessions, harnessDir, onDispose, sonnet } from "./helpers/t-agent-session-7";
 import { COLLECT_DEADLINE_MS, collected } from "./helpers/gc";
 import { userMsg as user } from "./utilities";
 
@@ -116,12 +116,13 @@ class InstrumentedFileSessionStorage extends FileSessionStorage {
 afterEach(async () => {
 	vi.restoreAllMocks();
 	await disposeTestSessions();
-});
+}, 50_000);
 
 /** Session whose only prune candidate is a big useless result inside the cache-warm window. */
 function setup() {
 	const storage = new InstrumentedFileSessionStorage();
 	const sessionManager = SessionManager.create(harnessDir().path(), harnessDir().path(), storage);
+	onDispose(() => sessionManager.close());
 	[
 		user(FIRST_PROMPT),
 		grepCall(BIG_CALL_ID, "TODO"),

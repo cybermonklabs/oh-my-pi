@@ -23,7 +23,6 @@ import {
 	normalizeAppArgs,
 	pickElectronTarget,
 	probeCdpStatus,
-	waitForCdp,
 	waitForMainFrame,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
 import {
@@ -56,7 +55,7 @@ import {
 	TimeoutError,
 } from "puppeteer-core";
 import { rejectionOf } from "../helpers/rejection";
-import { chromiumAvailable } from "./chromium-probe";
+import { chromiumAvailable, chromiumDevToolsListening } from "./chromium-probe";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
 let sharedHeadless: BrowserHandle | undefined;
@@ -260,8 +259,15 @@ async function spawnChromium(prefix: string, flags: string[] = []) {
 	const profile = root.join("profile");
 	const port = await findFreeCdpPort();
 	const child = Bun.spawn(
-		[exe, ...CHROME_FLAGS, ...flags, `--user-data-dir=${profile}`, `--remote-debugging-port=${port}`],
-		{ stdin: "ignore", stdout: "ignore", stderr: "ignore" },
+		[
+			exe,
+			...CHROME_FLAGS,
+			...flags,
+			`--user-data-dir=${profile}`,
+			`--remote-debugging-port=${port}`,
+			...(flags.includes("--no-startup-window") ? [] : ["about:blank"]),
+		],
+		{ stdin: "ignore", stdout: "ignore", stderr: "pipe" },
 	);
 	const dispose = async () => {
 		await gracefulKillTreeOnce(child.pid);
@@ -269,7 +275,7 @@ async function spawnChromium(prefix: string, flags: string[] = []) {
 		await root.remove();
 	};
 	const cdpUrl = `http://127.0.0.1:${port}`;
-	await waitForCdp(cdpUrl, 15_000).catch(async error => {
+	await chromiumDevToolsListening(child).catch(async error => {
 		await dispose();
 		throw error;
 	});
@@ -1350,7 +1356,6 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("a connected browser's tab takes the viewpo
 			await using chromium = await spawnChromium("omp-connected-start-", [
 				"--window-size=900,700",
 				"--force-device-scale-factor=2",
-				"about:blank",
 			]);
 			await using prelude = makePrelude("connected-start");
 			const { invoke } = prelude;

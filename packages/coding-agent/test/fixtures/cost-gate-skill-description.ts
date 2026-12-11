@@ -156,12 +156,8 @@ try {
 				},
 			],
 		});
-		// Background compression finishes after startup returns; give it a bounded chance to be metered.
-		if (mode === "metered") {
-			const giveUp = setTimeout(() => recorded.resolve(), 5_000);
-			await recorded.promise;
-			clearTimeout(giveUp);
-		}
+		// Wait for the cost being tested; the parent test bounds a fixture that never records it.
+		if (mode === "metered") await recorded.promise;
 		await session.dispose();
 		console.log(JSON.stringify({ calls, spent: session.costGate.spent }));
 	}

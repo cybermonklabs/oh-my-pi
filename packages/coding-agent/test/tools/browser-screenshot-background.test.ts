@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { findFreeCdpPort, gracefulKillTreeOnce, waitForCdp } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
+import { findFreeCdpPort, gracefulKillTreeOnce } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
 import { ensureChromiumExecutable, RENDERER_PRIORITY_ARGS } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import {
 	acquireBrowser,
@@ -12,7 +12,7 @@ import {
 import { decodePng } from "@oh-my-pi/pi-coding-agent/tools/browser/screenshot";
 import { acquireTab, releaseTab, runInTab } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { Page } from "puppeteer-core";
-import { chromiumAvailable } from "./chromium-probe";
+import { chromiumAvailable, chromiumDevToolsListening } from "./chromium-probe";
 import { toolSession } from "../helpers/ucodingagen7";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
@@ -66,7 +66,7 @@ async function connectedBrowser(): Promise<PuppeteerBrowserHandle> {
 			`--user-data-dir=${root}`,
 			`--remote-debugging-port=${port}`,
 		],
-		{ stdin: "ignore", stdout: "ignore", stderr: "ignore" },
+		{ stdin: "ignore", stdout: "ignore", stderr: "pipe" },
 	);
 	cleanups.push(async () => {
 		await gracefulKillTreeOnce(child.pid);
@@ -74,7 +74,7 @@ async function connectedBrowser(): Promise<PuppeteerBrowserHandle> {
 		await fs.rm(root, { recursive: true, force: true });
 	});
 	const cdpUrl = `http://127.0.0.1:${port}`;
-	await waitForCdp(cdpUrl, 15_000);
+	await chromiumDevToolsListening(child);
 	const handle = await acquireBrowser({ kind: "connected", cdpUrl }, { cwd: process.cwd() });
 	if (!("browser" in handle)) throw new Error("Expected a Puppeteer browser");
 	cleanups.push(() => releaseBrowser(handle, { kill: false }));

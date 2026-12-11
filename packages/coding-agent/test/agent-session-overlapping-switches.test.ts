@@ -168,6 +168,43 @@ describe("overlapping session switches", () => {
 		30_000,
 	);
 
+	it("drops an aside sent before a transition whose unawaited nested switch is refused after it commits", async () => {
+		const target = createSession();
+		const normalizing = Promise.withResolvers<void>();
+		const normalized = Promise.withResolvers<void>();
+		onDispose(() => normalized.resolve());
+		spyOn(imageLoading, "normalizeModelContextImages").mockImplementationOnce(async images => {
+			normalizing.resolve();
+			await normalized.promise;
+			return images;
+		});
+		const delivery = target.sendCustomMessage(
+			{
+				customType: "test-plugin",
+				content: [
+					{ type: "text", text: BODY },
+					{ type: "image", data: PIXEL_PNG, mimeType: "image/png" },
+				],
+				display: false,
+			},
+			{ deliverAs: "aside" },
+		);
+		await normalizing.promise;
+		const nested = onFirstReconcile(target, () => startRefusedSwitch(target, "nested"));
+		const file = await createSessionFile("outer");
+		expect(await target.switchSession(file)).toBe(true);
+		const pending = await nested;
+		pending.refuse();
+		expect(await pending.done).toBe(false);
+		normalized.resolve();
+		expect(await delivery).toBe(false);
+		await target.waitForIdle();
+		await target.prompt("go on");
+		await target.waitForIdle();
+		expect(target.sessionManager.getSessionFile()).toBe(file);
+		expect(mentions(target, BODY)).toBe(0);
+	}, 30_000);
+
 	it("runs a transition that calls back into its session through another session's transition", async () => {
 		const outer = createSession();
 		const other = createSession();

@@ -2241,9 +2241,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #admittedTurnRequestingAsides = new Set<TurnRequestingAsideAdmission>();
 	/** Latest `session_init` of the transcript the model calls ran on; `init` is null when it has none. */
 	#sessionInit: { sessionFile: string | undefined; init: PersistedSessionInit | null } | undefined;
-	/** Settles when switchSession commits or restores its previous generation on rollback.
+	/** Each switch's generation change stays pending until it commits or rolls back. Nested
+	 *  unawaited switches can settle in any order, so a switch removes only its own promise.
 	 *  newSession never rolls its generation back, so it does not delay stale aside/SDK calls. */
-	#sessionGenerationSettled: Promise<void> | undefined;
+	readonly #pendingSessionGenerationChanges = new Set<Promise<void>>();
 	/** Readiness barrier for the outermost session/transcript transition, including all
 	 *  hooks and rollback reconciliation, independently of when its generation settles. */
 	#sessionTransitionSettled: Promise<void> | undefined;
@@ -2700,16 +2701,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Re-validates a #sessionGeneration snapshot captured before an aside/SDK call's await.
 	 *  A mismatch alone does not mean the record's source session is gone —
 	 *  switchSession() restores the exact prior generation on rollback — so wait out any in-flight
-	 *  generation change (#sessionGenerationSettled) and recheck rather than discarding immediately.
+	 *  generation change (#pendingSessionGenerationChanges) and recheck rather than discarding immediately.
 	 *  Returns true when the caller should drop its record (no in-flight transition to wait for, or
 	 *  the generation is still different once one settles); false once the generation matches again. */
 	async #sessionGenerationChanged(sessionGeneration: number): Promise<boolean> {
 		while (this.#sessionGeneration !== sessionGeneration) {
-			const settled = this.#sessionGenerationSettled;
-			if (!settled) return true;
-			await settled;
+			if (this.#pendingSessionGenerationChanges.size === 0) return true;
+			// Only pending promises remain here; racing an already settled one would starve timers.
+			await Promise.race(this.#pendingSessionGenerationChanges);
 		}
 		return false;
+	}
+
+	/** Track one switch's generation until it commits or restores its predecessor on rollback. */
+	#beginSessionGenerationChange(): Disposable & { settle: () => void } {
+		const change = Promise.withResolvers<void>();
+		this.#pendingSessionGenerationChanges.add(change.promise);
+		const settle = (): void => {
+			this.#pendingSessionGenerationChanges.delete(change.promise);
+			change.resolve();
+		};
+		return { settle, [Symbol.dispose]: settle };
 	}
 
 	/** Wake a turn for incoming IRC — idle delivery and stranded-aside resume both route here. The
@@ -20525,9 +20537,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousIrcPending = this.#discardOutgoingIrcRecords(false);
 		this.#ircRollbackSnapshots.add(previousIrcPending);
 		const previousSessionGeneration = this.#sessionGeneration++;
-		const generationSettled = Promise.withResolvers<void>();
-		const previousSessionGenerationSettled = this.#sessionGenerationSettled;
-		this.#sessionGenerationSettled = generationSettled.promise;
+		using generationChange = this.#beginSessionGenerationChange();
 		this.#pendingNextTurnMessages = [];
 		// As with /new, no prepared run crosses the transcript boundary, including on rollback.
 		this.#preparedRun = undefined;
@@ -20821,8 +20831,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (previousSessionState.sessionId !== this.sessionManager.getSessionId()) {
 				this.#notifySessionChangeCallbacks();
 			}
-			generationSettled.resolve();
-			this.#sessionGenerationSettled = previousSessionGenerationSettled;
+			generationChange.settle();
 			if (modelFallbackWarning) {
 				if (options?.onModelFallback) options.onModelFallback(modelFallbackWarning);
 				else this.emitNotice("warning", modelFallbackWarning);
@@ -20863,8 +20872,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#ircRollbackSnapshots.delete(previousIrcPending);
 			this.#irc.restorePending(previousIrcPending);
 			this.#sessionGeneration = previousSessionGeneration;
-			generationSettled.resolve();
-			this.#sessionGenerationSettled = previousSessionGenerationSettled;
+			generationChange.settle();
 			// The records are back in the live session, but the abort above ran while the agent was
 			// disconnected, so its own stranded-aside drain refused them and nothing else resumes
 			// them: they would ride the next unrelated prompt into context, and a record promised a

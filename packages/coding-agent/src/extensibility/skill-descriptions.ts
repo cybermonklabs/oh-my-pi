@@ -214,7 +214,30 @@ function pendingForStore(store: SkillDescriptionStore): Promise<void>[] {
 	return [...inFlight].filter(([key]) => key.startsWith(prefix)).map(([, pending]) => pending);
 }
 
-let shared: SkillDescriptionStore | null | undefined;
+/**
+ * Open on first use and share the result. A failed open is logged once and leaves callers
+ * using their placeholders; later renders do not retry it.
+ */
+export function openOnFirstUse(open: () => SkillDescriptionStore): () => SkillDescriptionStore | undefined {
+	let store: SkillDescriptionStore | null | undefined;
+	return () => {
+		if (store === undefined) {
+			try {
+				store = open();
+			} catch (error) {
+				logger.warn("Skill description cache unavailable", { error: String(error) });
+				store = null;
+			}
+		}
+		return store ?? undefined;
+	};
+}
+
+const openSharedStore = openOnFirstUse(() => {
+	const store = SkillDescriptionStore.open();
+	postmortem.register("skill-descriptions-db", () => store.close(), { exitOnly: true });
+	return store;
+});
 
 /**
  * Process-wide store at {@link getSkillDescriptionsDbPath}, opened on first use
@@ -226,17 +249,7 @@ let shared: SkillDescriptionStore | null | undefined;
  */
 export function sharedSkillDescriptionStore(): SkillDescriptionStore | undefined {
 	if (isBunTestRuntime()) return undefined;
-	if (shared === undefined) {
-		try {
-			const store = SkillDescriptionStore.open();
-			postmortem.register("skill-descriptions-db", () => store.close(), { exitOnly: true });
-			shared = store;
-		} catch (error) {
-			logger.warn("Skill description cache unavailable", { error: String(error) });
-			shared = null;
-		}
-	}
-	return shared ?? undefined;
+	return openSharedStore();
 }
 
 /**
