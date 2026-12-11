@@ -40,6 +40,7 @@ import { isJudgmentApi } from "@oh-my-pi/pi-ai/judgment";
 import { getProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { anthropicHostRunsTool } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { isOpenAICodexWebSocketPreferred } from "@oh-my-pi/pi-ai/providers/openai-codex-transport";
+import { filterAppendOnlyMessages } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { serviceTierFamily } from "@oh-my-pi/pi-ai/types";
@@ -5681,7 +5682,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const current = messages.some(isLegacyImageDescription)
 				? messages.filter(message => !isLegacyImageDescription(message))
 				: messages;
-			const withContext = await extensionRunner.emitContext(current, signal);
+			// Prompt changes and tool additions recorded for another model or epoch go no further.
+			const sent = session?.withoutStaleAppendOnlyMessages(current) ?? current;
+			const withContext = await extensionRunner.emitContext(sent, signal);
 			return wrapSteeringForModel(withContext);
 		};
 		// Per-request provider-context transforms. Obfuscate FIRST so secrets are
@@ -5750,7 +5753,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			): Promise<Context> => {
 				const clamp = request?.sideRequest ? sideImageClamp : imageClamp;
 				// First, so the obfuscator also redacts secrets a description read off an image.
-				let transformed = await imageDescriptions.transform(context, transformModel, signal);
+				const messages = filterAppendOnlyMessages(context.messages, transformModel);
+				let transformed = await imageDescriptions.transform(
+					messages === context.messages ? context : { ...context, messages },
+					transformModel,
+					signal,
+				);
 				transformed = obfuscateProviderContext(secrets.obfuscator, transformed);
 				// The archive was sized for the model active at the last context build; a model switch may have lowered the budget.
 				transformed = capArchiveFrameBytes(transformed, transformModel);
@@ -6050,11 +6058,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					provider: streamModel.provider,
 					cacheModelKey: promptCacheModelKey(streamModel, merged.kimiApiFormat),
 				};
+				const openAIResponsesPrefix = session.openAIResponsesPrefix(streamModel, context);
 				const stream = primaryStreamFn(streamModel, context, {
 					...merged,
+					openAIResponsesPrefix,
 					...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
 					onPayload: (payload, payloadModel, signal) => {
 						session.markPromptCacheDispatched(context);
+						session.recordDispatchedSystemPrompt(streamModel, context);
 						return onPayload?.(payload, payloadModel, signal);
 					},
 				});
@@ -6068,7 +6079,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// loop (side-channel, advisor, and maintenance requests use
 				// dedicated wrappers), so it owns the warmer. The replay omits the
 				// one-shot fallback-credit redemption.
-				session.startCacheWarming(streamModel, context, merged);
+				session.startCacheWarming(
+					streamModel,
+					context,
+					openAIResponsesPrefix ? { ...merged, openAIResponsesPrefix } : merged,
+				);
 				return stream;
 			},
 			cursorExecHandlers,
@@ -6112,7 +6127,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// Recovery only fires on turns without tool calls and appends a new one,
 			// so streamed calls (and their speculation sessions) are never rewritten.
 			transformAssistantMessagePreservesToolCalls: true,
-			resolveFallbackTool: resolveToolCommandTool,
+			resolveFallbackTool: (name, advertised) => {
+				const refusal = session?.withdrawnResponsesToolRefusal(name);
+				return refusal === undefined
+					? resolveToolCommandTool(name, advertised)
+					: createHeldToolStandIn(name, refusal);
+			},
 			suggestFallbackToolNames: suggestToolCommandNames,
 			intentTracing,
 			intentDescription: spotlightExperiment ? SPOTLIGHT_INTENT_DESCRIPTION : undefined,

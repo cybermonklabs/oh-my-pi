@@ -97,6 +97,8 @@ import { clearAnthropicFastModeFallback } from "@oh-my-pi/pi-ai/providers/anthro
 import { noteClaudeCacheActivity } from "@oh-my-pi/pi-ai/providers/anthropic-cache-keepalive";
 import { resetOpenAICodexHistoryAfterCompaction } from "@oh-my-pi/pi-ai/providers/openai-codex-state";
 import { sendsConfigurationUpdates } from "@oh-my-pi/pi-ai/providers/openai-configuration-update";
+import type { OpenAIResponsesPrefixStore } from "@oh-my-pi/pi-ai/providers/openai-responses-prefix";
+import { filterAppendOnlyMessages, isAppendOnlyModel } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { onProviderFallback } from "@oh-my-pi/pi-ai/providers/provider-fallbacks";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { wireModel } from "@oh-my-pi/pi-ai/providers/wire-model";
@@ -419,6 +421,7 @@ import type {
 	UsageFallbackConfirmer,
 } from "./agent-session-types";
 import { SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "./agent-session-types";
+import { AppendOnlyResponses } from "./append-only-responses";
 import { writeArtifact } from "./artifacts";
 import { type PowerAssertionHandle, startPowerAssertion } from "./power-assertion-backend";
 import { renderAttachmentSourceNotice } from "./attachment-source-notice";
@@ -1368,6 +1371,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	readonly #models: ModelControls;
 	readonly #tools: SessionTools;
+	readonly #appendOnlyResponses: AppendOnlyResponses;
 	readonly #prewalk: PrewalkCoordinator;
 
 	readonly #providerBoundary: SessionProviderBoundary;
@@ -3454,6 +3458,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			deliverRuleWarning: (content, ruleNames) => this.#deliverRuleWarning(content, ruleNames),
 			sessionGeneration: () => this.#sessionGeneration,
 		};
+		this.#appendOnlyResponses = new AppendOnlyResponses(
+			this.sessionManager,
+			() => this.#tools.appendOnlyPrompt.epoch,
+			(model, tools) => this.agent.normalizeNativeTools(model, tools),
+		);
 		this.#ttsr = new TtsrCoordinator(ttsrHost, config.ttsrManager);
 		this.#extensionRunner?.setToolCallPreflight?.({
 			before: (toolCallId, tool, args) => this.#ttsr.beforeBridgedToolCall(toolCallId, tool, args),
@@ -3886,7 +3895,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// What came due by its time since the prompt's notices were written waits a request, as they say;
 					// an entry that lapsed meanwhile (or that this request cannot read) is written whole anyway.
 					// Nothing withheld, nothing to release: the lapse check is skipped.
-					if (!this.#tools.withholdsPromptChange || !this.#maintenance.promptCacheLapsed()) return;
+					if (!this.#tools.keepsStoredPromptBytes || !this.#maintenance.promptCacheLapsed()) return;
 				}
 				return this.#releaseWithheldPromptChangesIfDue();
 			}),
@@ -7039,7 +7048,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * the whole prompt anyway), and what came due by its time goes out at the run's next request.
 	 */
 	async #releaseWithheldPromptChangesIfDue(): Promise<void> {
-		if (!this.#tools.withholdsPromptChange) return;
+		if (!this.#tools.keepsStoredPromptBytes) return;
 		const lapsed = this.#maintenance.promptCacheLapsed();
 		try {
 			await this.#tools.replaceRestoredPromptIfDue(lapsed);
@@ -7517,6 +7526,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	markPromptCacheDispatched(context: Context): void {
 		this.#promptCacheDispatch.get(context)?.();
+	}
+
+	/** Keeps the first system prompt dispatched on each append-only model. */
+	recordDispatchedSystemPrompt(model: Model, context: Context): void {
+		if (isAppendOnlyModel(model)) this.#tools.appendOnlyPrompt.record(model, context.systemPrompt ?? []);
+	}
+
+	openAIResponsesPrefix(model: Model, context: Context): OpenAIResponsesPrefixStore | undefined {
+		return isAppendOnlyModel(model) ? this.#appendOnlyResponses.store(model, context) : undefined;
+	}
+
+	withdrawnResponsesToolRefusal(name: string): string | undefined {
+		const model = this.model;
+		return model && isAppendOnlyModel(model) ? this.#appendOnlyResponses.refusal(model, name) : undefined;
 	}
 
 	/**
@@ -9540,6 +9563,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (vibeMode && this.#branchCarriesTransientModeNote(this.#vibeModeNoteSentAfter)) missing.push(vibeMode);
 		}
 		missing.push(...this.#tools.missingContextNotices(byType, context.systemPrompt, enabledToolNames));
+		const model = this.model;
+		if (model && isAppendOnlyModel(model)) {
+			const { appendOnlyPrompt } = this.#tools;
+			const change = appendOnlyPrompt.change(model, context.systemPrompt, context.messages);
+			if (change) missing.push(change);
+			const addition = this.#appendOnlyResponses.addition(model, context.tools ?? [], context.messages);
+			if (addition) missing.push(addition);
+			context.systemPrompt = appendOnlyPrompt.leading(model) ?? context.systemPrompt;
+		}
 		return missing;
 	}
 
@@ -9924,7 +9956,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async convertMessagesToLlm(messages: AgentMessage[], signal?: AbortSignal, model = this.model): Promise<Message[]> {
 		const readable = model ? await this.#maintenance.messagesForModel(messages, model) : messages;
-		return await this.#providerBoundary.convertMessagesToLlm(readable, model, signal);
+		return filterAppendOnlyMessages(
+			await this.#providerBoundary.convertMessagesToLlm(readable, model, signal),
+			model,
+		);
+	}
+
+	/**
+	 * `messages` as a request's context sends them, before the extensions' `context` hooks read it: on an append-only
+	 * model, without the prompt changes and tool additions recorded for another model or before the branch's latest
+	 * compaction or reset.
+	 */
+	withoutStaleAppendOnlyMessages(messages: AgentMessage[]): AgentMessage[] {
+		const model = this.model;
+		if (!model || !isAppendOnlyModel(model)) return messages;
+		return this.#appendOnlyResponses.filter(this.#tools.appendOnlyPrompt.filter(messages, model), model);
 	}
 
 	/** Apply session-level stream hooks to a direct side request. */
@@ -11895,6 +11941,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			// Maintenance can absorb a delta into the prompt. Derive notices only afterwards.
 			const hiddenNotices = [
+				this.model && isAppendOnlyModel(this.model)
+					? this.#tools.appendOnlyPrompt.change(this.model, this.agent.state.systemPrompt, this.messages)
+					: undefined,
+				this.model && isAppendOnlyModel(this.model)
+					? this.#appendOnlyResponses.addition(this.model, this.agent.state.tools, this.messages)
+					: undefined,
 				this.#tools.takeToolCommandMountNotice(previewToolCommandMountNotice),
 				this.#tools.takeToolRosterNotice(),
 				...(isUserQueuedMessage(message) ? this.#tools.historyNotices() : []),
@@ -17806,9 +17858,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				reserveTokens: cfgBranchSummaryReserveTokens.get(this.settings),
 				metadata: this.agent.metadataForProvider(model.provider),
 				convertToLlm: messages =>
-					this.#providerBoundary.convertToLlmForSideRequest(messages, model, {
-						withImageDescriptions: !!describeFor,
-					}),
+					filterAppendOnlyMessages(
+						this.#providerBoundary.convertToLlmForSideRequest(messages, model, {
+							withImageDescriptions: !!describeFor,
+						}),
+						model,
+					),
 				telemetry: resolveTelemetry(this.agent.telemetry, this.sessionId),
 				// Same per-provider concurrency cap rationale as the compaction
 				// path above (chatgpt-codex review on #3751).

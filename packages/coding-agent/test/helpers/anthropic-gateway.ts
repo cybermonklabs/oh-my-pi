@@ -67,6 +67,8 @@ export interface ReplyUsage {
 	inputTokens?: number;
 	/** Tokens it wrote to the prompt cache; 0 unless given. */
 	cacheWriteTokens?: number;
+	/** The entry lifetime the reply reports its cache write under (`usage.cache_creation`); no split unless given. */
+	cacheWriteTtl?: "5m" | "1h";
 }
 
 /** A streamed reply of one content block, the gateway's `turn`th. */
@@ -75,7 +77,7 @@ export function streamedAnswer(
 	block: Record<string, unknown>,
 	deltas: unknown[],
 	stopReason: string,
-	{ inputTokens = 10, cacheWriteTokens = 0 }: ReplyUsage = {},
+	{ inputTokens = 10, cacheWriteTokens = 0, cacheWriteTtl }: ReplyUsage = {},
 ): Response {
 	const events = [
 		{
@@ -93,6 +95,13 @@ export function streamedAnswer(
 					output_tokens: 0,
 					cache_read_input_tokens: 0,
 					cache_creation_input_tokens: cacheWriteTokens,
+					cache_creation:
+						cacheWriteTtl === undefined
+							? undefined
+							: {
+									ephemeral_5m_input_tokens: cacheWriteTtl === "5m" ? cacheWriteTokens : 0,
+									ephemeral_1h_input_tokens: cacheWriteTtl === "1h" ? cacheWriteTokens : 0,
+								},
 				},
 			},
 		},
