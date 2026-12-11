@@ -2,20 +2,24 @@
  * End to end through the daemon `mcp` module: `MCPManager` → `HostLink` →
  * a real daemon in a private runtime dir → real fixture server processes. The
  * servers are units on the daemon board, one modern server serves sessions of
- * separate OS processes, and nothing outlives the sessions that used it.
+ * separate OS processes, and nothing outlives the sessions that used it. A
+ * handshake-era HTTP server in this process makes the daemon ask a session for
+ * fresh credentials across its tunnel.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { daemonClient } from "@oh-my-pi/pi-coding-agent/daemon/client";
 import type { UnitSnapshot } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
-import { holdSharedMcp } from "@oh-my-pi/pi-coding-agent/mcp/host/access";
+import { holdSharedMcp, mcpHostAccess } from "@oh-my-pi/pi-coding-agent/mcp/host/access";
 import { MCP_MODULE_KIND } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import { disposeLocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
+import { HostLink } from "@oh-my-pi/pi-coding-agent/mcp/link";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPTool } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { IsolatedDaemon, isAlive, waitFor } from "../fixtures/daemon-harness";
 import { TOOL_NAME as LEGACY_TOOL, TOOL_RESULT as LEGACY_RESULT } from "../fixtures/instructions-mcp";
+import { rejectionOf } from "../helpers/rejection";
 
 const MODERN_FIXTURE = path.join(import.meta.dir, "..", "fixtures", "modern-mcp.ts");
 const LEGACY_FIXTURE = path.join(import.meta.dir, "..", "fixtures", "instructions-mcp.ts");
@@ -60,6 +64,71 @@ await manager.disconnectAll();
 shared.release();
 process.exit(0);
 `;
+
+const SSE = { headers: { "Content-Type": "text/event-stream" } };
+
+/** One request an {@link serveExpiring} server received. */
+interface ExpiringRequest {
+	method: string;
+	/** JSON-RPC method of a POST. */
+	rpc: unknown;
+	auth: string | null;
+	cursor: string | null;
+	session: string | null;
+}
+
+/**
+ * A handshake-era Streamable HTTP server whose `tools/call` stream names
+ * `stream-1` and ends before the answer. The GET resuming it is answered only
+ * when it carries `accepted`, and refused with 401 otherwise: the token expired
+ * after the POST was accepted. A plain 400 to any other request, such as the
+ * era probe's `server/discover`, is what a handshake-era server answers.
+ */
+function serveExpiring(accepted: string | null): {
+	server: Bun.Server<undefined>;
+	url: string;
+	seen: ExpiringRequest[];
+} {
+	const seen: ExpiringRequest[] = [];
+	let cut: unknown;
+	const server = Bun.serve({
+		port: 0,
+		idleTimeout: 0,
+		async fetch(request) {
+			const text = await request.text();
+			const body: Record<string, unknown> = text.length > 0 ? JSON.parse(text) : {};
+			const auth = request.headers.get("Authorization");
+			const cursor = request.headers.get("Last-Event-ID");
+			const session = request.headers.get("Mcp-Session-Id");
+			seen.push({ method: request.method, rpc: body.method, auth, cursor, session });
+			if (request.method === "DELETE") return new Response(null, { status: 204 });
+			if (request.method === "GET") {
+				if (cursor === null) return new Response(null, { status: 405 });
+				if (auth !== accepted) return new Response("expired", { status: 401 });
+				const answer = { jsonrpc: "2.0", id: cut, result: { content: [{ type: "text", text: "resumed" }] } };
+				return new Response(`id: stream-2\ndata: ${JSON.stringify(answer)}\n\n`, SSE);
+			}
+			if (body.method === "initialize") {
+				const result = {
+					protocolVersion: "2025-11-25",
+					capabilities: {},
+					serverInfo: { name: "expiring", version: "1" },
+				};
+				return Response.json(
+					{ jsonrpc: "2.0", id: body.id, result },
+					{ headers: { "Mcp-Session-Id": "session-1" } },
+				);
+			}
+			if (body.method === "tools/call") {
+				cut = body.id;
+				return new Response("id: stream-1\nretry: 10\ndata:\n\n", SSE);
+			}
+			if (body.id === undefined) return new Response(null, { status: 202 });
+			return new Response("Bad Request", { status: 400 });
+		},
+	});
+	return { server, url: `http://127.0.0.1:${server.port}/mcp`, seen };
+}
 
 describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 	let harness: IsolatedDaemon;
@@ -204,6 +273,58 @@ describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 			expect(isAlive(modernPid)).toBe(true);
 			await waitFor(() => !isAlive(modernPid), "modern server exit after the idle window", WAIT_MS);
 			expect(Date.now() - disconnectedAt).toBeGreaterThanOrEqual(IDLE_MS - 100);
+		},
+		DAEMON_TEST_TIMEOUT_MS,
+	);
+
+	it.each([
+		["accepts them", "Bearer fresh"],
+		["refuses them too", null],
+	] as const)(
+		"resumes a handshake-era HTTP stream the server refused with the session's fresh credentials when it %s",
+		async (_outcome, accepted) => {
+			const { server, url, seen } = serveExpiring(accepted);
+			const access = await mcpHostAccess();
+			harness.track((await daemonClient()).welcome.daemon.pid);
+			// The unit lives in the daemon: the host's question for credentials crosses its tunnel.
+			expect(access.shared).toBe(true);
+			const link = new HostLink({
+				name: "expiring",
+				spec: { transport: "http", url, headers: { Authorization: "Bearer stale" }, timeoutMs: 10_000 },
+				instance: "daemon-resume",
+				roots: () => [],
+				idleMs: 0,
+				access,
+			});
+			let refreshes = 0;
+			link.onAuthError = async () => {
+				refreshes++;
+				return { Authorization: "Bearer fresh" };
+			};
+			const resumes = () => seen.filter(entry => entry.cursor !== null);
+			const calls = () => seen.filter(entry => entry.rpc === "tools/call");
+			try {
+				await link.connect();
+				const call = link.request<{ content: unknown }>("tools/call", { name: "deploy", arguments: {} });
+				if (accepted) expect((await call).content).toEqual([{ type: "text", text: "resumed" }]);
+				else expect(await rejectionOf(call)).toMatchObject({ failure: "eof", retryable: false, code: undefined });
+
+				// One POST and one refresh: the daemon sent only the GET again, on the same stream and session.
+				expect(calls()).toHaveLength(1);
+				expect(resumes().map(entry => entry.auth)).toEqual(["Bearer stale", "Bearer fresh"]);
+				for (const entry of resumes()) expect([entry.cursor, entry.session]).toEqual(["stream-1", "session-1"]);
+				expect(refreshes).toBe(1);
+				expect(link.spec).toMatchObject({ headers: { Authorization: "Bearer fresh" } });
+				if (accepted) {
+					// Later requests carry the fresh credentials, without another refresh.
+					await link.request("tools/call", { name: "again", arguments: {} });
+					expect(calls().map(entry => entry.auth)).toEqual(["Bearer stale", "Bearer fresh"]);
+					expect(refreshes).toBe(1);
+				}
+			} finally {
+				await link.close();
+				await server.stop(true);
+			}
 		},
 		DAEMON_TEST_TIMEOUT_MS,
 	);

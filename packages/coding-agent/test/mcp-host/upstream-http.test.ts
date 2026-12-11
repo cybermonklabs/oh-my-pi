@@ -4,12 +4,19 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { MCPTransportError } from "@oh-my-pi/pi-coding-agent/mcp/errors";
-import { type McpRemoteSpec, mcpIdentity, mcpPublicIdentity } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
+import {
+	MCP_CREDENTIALS_METHOD,
+	type McpHostAccess,
+	type McpRemoteSpec,
+	type McpTunnel,
+	mcpIdentity,
+	mcpPublicIdentity,
+} from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import { encodeMcpHeaderValue, HttpUpstream } from "@oh-my-pi/pi-coding-agent/mcp/host/http-upstream";
 import { LocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
 import type { McpPeer } from "@oh-my-pi/pi-coding-agent/mcp/host/peer";
 import { mcpUpstreams } from "@oh-my-pi/pi-coding-agent/mcp/host/peers";
-import { McpStore } from "@oh-my-pi/pi-coding-agent/mcp/host/store";
+import { MCP_LEGACY_TTL_MS, McpStore } from "@oh-my-pi/pi-coding-agent/mcp/host/store";
 import { HostLink } from "@oh-my-pi/pi-coding-agent/mcp/link";
 import { analyzeAuthError } from "@oh-my-pi/pi-coding-agent/mcp/oauth-discovery";
 import {
@@ -550,7 +557,7 @@ describe("x-mcp-header on Streamable HTTP", () => {
 	});
 });
 
-function hostLink(host: LocalMcpHost, spec: McpRemoteSpec, instance = "first", timeout?: number): HostLink {
+function hostLink(host: McpHostAccess, spec: McpRemoteSpec, instance = "first", timeout?: number): HostLink {
 	return new HostLink({ name: "fixture", spec, instance, roots: () => [], idleMs: 0, timeout, access: host });
 }
 
@@ -1514,4 +1521,466 @@ describe("HostLink deadlines through real handshake-era HTTP", () => {
 			}
 		},
 	);
+});
+
+describe("HostLink resume credentials through real handshake-era HTTP", () => {
+	const RESUMED = { tools: [{ name: "resumed", inputSchema: { type: "object" } }] };
+	const STALE = { Authorization: "Bearer stale" };
+	const FRESH = { Authorization: "Bearer fresh" };
+	const hosts: LocalMcpHost[] = [];
+	const links: HostLink[] = [];
+
+	afterEach(async () => {
+		for (const link of links.splice(0)) await link.close();
+		for (const host of hosts.splice(0)) await host.dispose();
+	});
+
+	/** Answers the POST of request `id` with a stream that names `stream-1` and ends before the result. */
+	type Cut = (id: unknown, retryMs?: number) => Response;
+
+	/**
+	 * A handshake-era server whose POSTs `respond` answers. A GET resuming the
+	 * stream it last cut gets `RESUMED` only when it carries `accepted`, and 401
+	 * otherwise: the token expired after the POST was accepted.
+	 */
+	function serveExpiring(
+		respond: (seen: Seen, cut: Cut) => Response | Promise<Response>,
+		accepted: string | null = FRESH.Authorization,
+		status: 401 | 403 = 401,
+	): { url: string; seen: Seen[] } {
+		let cutId: unknown;
+		const cut: Cut = (id, retryMs = 10) => {
+			cutId = id;
+			return new Response(`id: stream-1\nretry: ${retryMs}\ndata:\n\n`, SSE);
+		};
+		const listener = (entry: Seen): Response => {
+			if (!entry.headers.has("Last-Event-ID")) return new Response(null, { status: 405 });
+			if (entry.headers.get("Authorization") !== accepted) return new Response("expired", { status });
+			const answer = { jsonrpc: "2.0", id: cutId, result: RESUMED };
+			return new Response(`id: stream-2\ndata: ${JSON.stringify(answer)}\n\n`, SSE);
+		};
+		return serveLegacy(entry => respond(entry, cut), { listener });
+	}
+
+	/** A `respond` for {@link serveExpiring} that cuts the stream of each `method` request and answers the rest. */
+	function cutting(method: string): (seen: Seen, cut: Cut) => Response {
+		return ({ body }, cut) => (body.method === method ? cut(body.id) : json(body.id, {}));
+	}
+
+	const resumesOf = (seen: Seen[]) => seen.filter(entry => entry.headers.has("Last-Event-ID"));
+	const postsOf = (seen: Seen[], method: string) => seen.filter(entry => entry.body.method === method);
+
+	/** A local host that already knows the server of `spec` as handshake-era. */
+	function legacyHost(spec: McpRemoteSpec, store = McpStore.memory()): LocalMcpHost {
+		store.setEra(mcpPublicIdentity(spec), "legacy");
+		const host = new LocalMcpHost({ store, upstreams: mcpUpstreams });
+		hosts.push(host);
+		return host;
+	}
+
+	/**
+	 * `host` as a link reaches it, calling `arrived` right after the link
+	 * handled a line from the host that contains `text`. Bytes pass unchanged.
+	 */
+	function observingAccess(host: LocalMcpHost, text: string, arrived: () => void): McpHostAccess {
+		const decoder = new TextDecoder();
+		return {
+			shared: host.shared,
+			resolve: (spec, signal) => host.resolve(spec, signal),
+			onReconnect: () => host.onReconnect(),
+			attach: async (request, signal) => {
+				const { tunnel, release } = await host.attach(request, signal);
+				const start: McpTunnel["start"] = (onData, onClose) => {
+					tunnel.start(chunk => {
+						onData(chunk);
+						if (decoder.decode(chunk).includes(text)) arrived();
+					}, onClose);
+				};
+				return {
+					release,
+					tunnel: {
+						send: data => tunnel.send(data),
+						drained: () => tunnel.drained(),
+						close: () => tunnel.close(),
+						start,
+					},
+				};
+			},
+		};
+	}
+
+	/** A link of `host` whose refresh hook counts its calls and answers `refresh()`. */
+	function refreshingLink(
+		host: McpHostAccess,
+		spec: McpRemoteSpec,
+		refresh: () => Promise<Record<string, string> | null> = async () => FRESH,
+		timeout = 0,
+	): { link: HostLink; refreshes: number } {
+		const link = hostLink(host, spec, "resume", timeout);
+		links.push(link);
+		const session = { link, refreshes: 0 };
+		link.onAuthError = () => {
+			session.refreshes++;
+			return refresh();
+		};
+		return session;
+	}
+
+	it("refreshes auth on a 401 resume GET without replaying the POST", async () => {
+		const { url, seen } = serveExpiring(cutting("tools/list"));
+		const spec = httpSpec(url, STALE);
+		const session = refreshingLink(legacyHost(spec), spec);
+		await session.link.connect();
+
+		const result = await session.link.request<{ tools: unknown }>("tools/list");
+
+		expect(result).toEqual({
+			...RESUMED,
+			resultType: "complete",
+			ttlMs: MCP_LEGACY_TTL_MS,
+			cacheScope: "private",
+		});
+		// One POST only: replaying it after the server accepted the request
+		// could double-execute a state-changing tool.
+		expect(postsOf(seen, "tools/list")).toHaveLength(1);
+		const resumes = resumesOf(seen);
+		expect(resumes).toHaveLength(2);
+		expect(resumes.map(entry => entry.headers.get("Authorization"))).toEqual(["Bearer stale", "Bearer fresh"]);
+		// The same cursor, session and negotiated version: the GET is resent, nothing else.
+		for (const entry of resumes) {
+			expect(entry.headers.get("Last-Event-ID")).toBe("stream-1");
+			expect(entry.headers.get("Mcp-Session-Id")).toBe("session-1");
+			expect(entry.headers.get("MCP-Protocol-Version")).toBe("2025-11-25");
+		}
+		expect(session.refreshes).toBe(1);
+
+		// The session keeps the fresh credentials for what it sends next.
+		await session.link.request("tools/call", { name: "after", arguments: {} });
+		expect(postsOf(seen, "tools/call")[0].headers.get("Authorization")).toBe("Bearer fresh");
+		expect(session.link.spec).toMatchObject({ headers: FRESH });
+		expect(session.refreshes).toBe(1);
+		expect(postsOf(seen, "tools/list")).toHaveLength(1);
+	});
+
+	it("never replays the POST when a resume GET stays unauthorized", async () => {
+		const { url, seen } = serveExpiring(cutting("tools/call"), null);
+		const spec = httpSpec(url, STALE);
+		// A live refresh would tempt the session to send the request again if
+		// the accepted request's failure read as an auth failure.
+		const session = refreshingLink(legacyHost(spec), spec);
+		await session.link.connect();
+
+		const error = await rejectionOf(session.link.request("tools/call", { name: "deploy", arguments: {} }));
+
+		expect(error).toMatchObject({ failure: "eof", retryable: false, code: undefined });
+		// The server accepted the POST once; auth refresh happens inside the
+		// resume GET only, and the originating POST is never replayed.
+		expect(postsOf(seen, "tools/call")).toHaveLength(1);
+		expect(resumesOf(seen)).toHaveLength(2);
+		expect(session.refreshes).toBe(1);
+	});
+
+	it("bounds resumed-stream auth refresh by the original request deadline", async () => {
+		// The deadline runs from the POST, not from the resume: part of it passes before the server
+		// accepts the request, and the rest runs out while the auth refresh is pending.
+		const spentBeforeAcceptMs = 30;
+		const postReceived = Promise.withResolvers<void>();
+		const acceptPost = Promise.withResolvers<void>();
+		const refreshStarted = Promise.withResolvers<void>();
+		const refresh = Promise.withResolvers<Record<string, string> | null>();
+		const { url, seen } = serveExpiring(async ({ body }, cut) => {
+			if (body.method !== "tools/call") return json(body.id, {});
+			postReceived.resolve();
+			await acceptPost.promise;
+			return cut(body.id, 0);
+		});
+		// The binding has no timeout: only the session's deadline can end the waits.
+		const spec = { ...httpSpec(url, STALE), timeoutMs: 0 };
+		const host = legacyHost(spec);
+		const warm = hostLink(host, spec, "resume", 0);
+		links.push(warm);
+		const startRefresh = () => {
+			refreshStarted.resolve();
+			return refresh.promise;
+		};
+		const { link } = refreshingLink(host, spec, startRefresh, 50);
+		const savedTimeout = Bun.env.OMP_MCP_TIMEOUT_MS;
+		delete Bun.env.OMP_MCP_TIMEOUT_MS;
+		try {
+			// Start the shared upstream without measuring cold startup against the deadline.
+			await warm.connect();
+			await warm.request("ping");
+			await link.connect();
+			const fetched = observeFetches();
+			vi.useFakeTimers();
+			const startedAt = Date.now();
+			let settled = false;
+			const request = rejectionOf(link.request("tools/call", { name: "deploy", arguments: {} })).finally(() => {
+				settled = true;
+			});
+			await postReceived.promise;
+			vi.advanceTimersByTime(spentBeforeAcceptMs);
+			acceptPost.resolve();
+			await refreshStarted.promise;
+			const resume = await fetched(1);
+			const signal = resume.signal;
+			if (!signal) throw new Error("the resume GET has no cancellation signal");
+			const aborted = Promise.withResolvers<void>();
+			signal.addEventListener("abort", () => aborted.resolve(), { once: true });
+			// Stop 1 ms short of the deadline, measured on the fake clock from the request start.
+			vi.advanceTimersByTime(startedAt + 50 - 1 - Date.now());
+			await nextTask();
+			expect(settled).toBe(false);
+			expect(signal.aborted).toBe(false);
+			vi.advanceTimersByTime(1);
+			// The refresh answers only after the deadline: a link that waited for
+			// it instead of the deadline reports the failed refresh, not the timeout.
+			refresh.resolve(null);
+
+			expect(await request).toMatchObject({ failure: "timeout", retryable: false });
+			// The cancellation crosses the tunnel to the host before it aborts the resume.
+			await aborted.promise;
+			expect(signal.aborted).toBe(true);
+			expect(postsOf(seen, "tools/call")).toHaveLength(1);
+		} finally {
+			acceptPost.resolve();
+			refresh.resolve(null);
+			vi.useRealTimers();
+			if (savedTimeout === undefined) delete Bun.env.OMP_MCP_TIMEOUT_MS;
+			else Bun.env.OMP_MCP_TIMEOUT_MS = savedTimeout;
+		}
+	});
+
+	it.each(["abort", "close"] as const)(
+		"ends a pending resume refresh on %s and drops the credentials that come late",
+		async ending => {
+			const refreshStarted = Promise.withResolvers<void>();
+			const refresh = Promise.withResolvers<Record<string, string> | null>();
+			const { url, seen } = serveExpiring(cutting("tools/call"));
+			const spec = httpSpec(url, STALE);
+			const startRefresh = () => {
+				refreshStarted.resolve();
+				return refresh.promise;
+			};
+			const session = refreshingLink(legacyHost(spec), spec, startRefresh);
+			await session.link.connect();
+			await session.link.request("ping");
+			const fetched = observeFetches();
+			const caller = new AbortController();
+			const reason = new Error("caller gave up");
+			const request = rejectionOf(
+				session.link.request("tools/call", { name: "deploy", arguments: {} }, { signal: caller.signal }),
+			);
+			await refreshStarted.promise;
+			const signal = (await fetched(1)).signal;
+			if (!signal) throw new Error("the resume GET has no cancellation signal");
+			const aborted = Promise.withResolvers<void>();
+			signal.addEventListener("abort", () => aborted.resolve(), { once: true });
+
+			if (ending === "abort") caller.abort(reason);
+			else await session.link.close();
+
+			if (ending === "abort") expect(await request).toBe(reason);
+			else expect(await request).toMatchObject({ failure: "closed", message: "Transport closed" });
+			await aborted.promise;
+			refresh.resolve(FRESH);
+			await nextTask();
+			expect(resumesOf(seen)).toHaveLength(1);
+			expect(session.link.spec).toMatchObject({ headers: STALE });
+			expect(session.refreshes).toBe(1);
+			if (ending === "abort") {
+				await session.link.request("ping");
+				expect(postsOf(seen, "ping").at(-1)?.headers.get("Authorization")).toBe("Bearer stale");
+			}
+		},
+	);
+
+	it("asks a session whose request still waits for a shared fetch and keeps its credentials to it", async () => {
+		const posted = Promise.withResolvers<void>();
+		const accept = Promise.withResolvers<void>();
+		const { url, seen } = serveExpiring(async ({ body }, cut) => {
+			if (body.method !== "tools/list") return json(body.id, {});
+			posted.resolve();
+			await accept.promise;
+			return cut(body.id);
+		});
+		const spec = httpSpec(url, STALE);
+		const store = McpStore.memory();
+		const host = legacyHost(spec, store);
+		// Two sessions of one manager: the same handshake-era unit serves both.
+		const first = refreshingLink(host, spec);
+		const second = refreshingLink(host, spec);
+		await first.link.connect();
+		await second.link.connect();
+		await first.link.request("ping");
+
+		const leaving = new AbortController();
+		const started = rejectionOf(first.link.request("tools/list", undefined, { signal: leaving.signal }));
+		await posted.promise;
+		const joined = second.link.request<{ tools: unknown }>("tools/list");
+		// The second request joins the fetch the first one started, which then leaves.
+		await nextTask();
+		leaving.abort(new Error("first caller left"));
+		await started;
+		await nextTask();
+		accept.resolve();
+
+		expect((await joined).tools).toEqual(RESUMED.tools);
+		expect(first.refreshes).toBe(0);
+		expect(second.refreshes).toBe(1);
+		expect(postsOf(seen, "tools/list")).toHaveLength(1);
+		expect(resumesOf(seen).map(entry => entry.headers.get("Authorization"))).toEqual([
+			"Bearer stale",
+			"Bearer fresh",
+		]);
+
+		// The unit keeps the identity and headers it was created with; only the session that asked moves.
+		expect(first.link.spec).toMatchObject({ headers: STALE });
+		expect(mcpIdentity(first.link.spec)).toBe(mcpIdentity(spec));
+		expect(mcpIdentity(second.link.spec)).toBe(mcpIdentity({ ...spec, headers: FRESH }));
+		expect(store.get(mcpIdentity(spec), "tools/list", "{}")).toBeUndefined();
+		await first.link.request("ping");
+		await second.link.request("ping");
+		expect(
+			postsOf(seen, "ping")
+				.slice(-2)
+				.map(entry => entry.headers.get("Authorization")),
+		).toEqual(["Bearer stale", "Bearer fresh"]);
+	});
+
+	it("uses a live shared waiter when the session asked for credentials leaves during its refresh", async () => {
+		const refreshStarted = Promise.withResolvers<void>();
+		const late = Promise.withResolvers<Record<string, string> | null>();
+		const posted = Promise.withResolvers<void>();
+		const accept = Promise.withResolvers<void>();
+		const { url, seen } = serveExpiring(async ({ body }, cut) => {
+			if (body.method !== "tools/list") return json(body.id, {});
+			posted.resolve();
+			await accept.promise;
+			return cut(body.id);
+		});
+		const spec = httpSpec(url, STALE);
+		const host = legacyHost(spec);
+		const first = refreshingLink(host, spec, () => {
+			refreshStarted.resolve();
+			return late.promise;
+		});
+		const second = refreshingLink(host, spec);
+		await first.link.connect();
+		await second.link.connect();
+		const leaving = new AbortController();
+		const started = rejectionOf(first.link.request("tools/list", undefined, { signal: leaving.signal }));
+		await posted.promise;
+		const joined = second.link.request<{ tools: unknown }>("tools/list");
+		await nextTask();
+		accept.resolve();
+		await refreshStarted.promise;
+
+		leaving.abort(new Error("the session refreshing credentials left"));
+		await started;
+		expect((await joined).tools).toEqual(RESUMED.tools);
+		late.resolve(FRESH);
+		await nextTask();
+
+		expect(first.refreshes).toBe(1);
+		expect(second.refreshes).toBe(1);
+		expect(first.link.spec).toMatchObject({ headers: STALE });
+		expect(second.link.spec).toMatchObject({ headers: FRESH });
+		expect(postsOf(seen, "tools/list")).toHaveLength(1);
+		expect(resumesOf(seen)).toHaveLength(2);
+	});
+
+	it("refreshes a 403 resume GET without replaying the accepted POST", async () => {
+		const { url, seen } = serveExpiring(cutting("tools/call"), FRESH.Authorization, 403);
+		const spec = httpSpec(url, STALE);
+		const session = refreshingLink(legacyHost(spec), spec);
+		await session.link.connect();
+
+		expect((await session.link.request<{ tools: unknown }>("tools/call")).tools).toEqual(RESUMED.tools);
+		expect(postsOf(seen, "tools/call")).toHaveLength(1);
+		expect(resumesOf(seen)).toHaveLength(2);
+		expect(session.refreshes).toBe(1);
+	});
+
+	it("keeps an accepted request that asks while an ordinary refresh is under way, refreshing once", async () => {
+		const refreshStarted = Promise.withResolvers<void>();
+		const refresh = Promise.withResolvers<Record<string, string> | null>();
+		const acceptList = Promise.withResolvers<void>();
+		const asked = Promise.withResolvers<void>();
+		const { url, seen } = serveExpiring(async ({ body, headers }, cut) => {
+			if (body.method === "tools/list") {
+				await acceptList.promise;
+				return cut(body.id);
+			}
+			// Refused outright, so never accepted: the session may send it again.
+			if (body.method === "tools/call" && headers.get("Authorization") !== FRESH.Authorization) {
+				return new Response("expired", { status: 401 });
+			}
+			return json(body.id, { content: [] });
+		});
+		const spec = httpSpec(url, STALE);
+		const access = observingAccess(legacyHost(spec), MCP_CREDENTIALS_METHOD, asked.resolve);
+		const startRefresh = () => {
+			refreshStarted.resolve();
+			return refresh.promise;
+		};
+		const session = refreshingLink(access, spec, startRefresh);
+		await session.link.connect();
+		await session.link.request("ping");
+
+		const accepted = session.link.request<{ tools: unknown }>("tools/list");
+		const refused = session.link.request("tools/call", { name: "refused", arguments: {} });
+		// The refused request starts the refresh; only then is the accepted one's resume refused, and it asks.
+		await refreshStarted.promise;
+		acceptList.resolve();
+		await asked.promise;
+		refresh.resolve(FRESH);
+
+		expect((await accepted).tools).toEqual(RESUMED.tools);
+		expect(await refused).toMatchObject({ content: [] });
+		expect(session.refreshes).toBe(1);
+		expect(postsOf(seen, "tools/list")).toHaveLength(1);
+		const auth = (entry: Seen) => entry.headers.get("Authorization");
+		expect(resumesOf(seen).map(auth)).toEqual(["Bearer stale", "Bearer fresh"]);
+		expect(postsOf(seen, "tools/call").map(auth)).toEqual(["Bearer stale", "Bearer fresh"]);
+		expect(session.link.spec).toMatchObject({ headers: FRESH });
+	});
+
+	it("keeps the session's other accepted requests running while it moves to the refreshed credentials", async () => {
+		const slowAccepted = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { url, seen } = serveExpiring(({ body }, cut) => {
+			if (body.method === "tools/list") return cut(body.id);
+			if (body.method !== "tools/call") return json(body.id, {});
+			slowAccepted.resolve();
+			const answer = { jsonrpc: "2.0", id: body.id, result: { content: [] } };
+			return new Response(
+				new ReadableStream<Uint8Array>({
+					start(controller) {
+						controller.enqueue(encoder.encode(": accepted\n\n"));
+						void release.promise.then(() => {
+							controller.enqueue(encoder.encode(`data: ${JSON.stringify(answer)}\n\n`));
+							controller.close();
+						});
+					},
+				}),
+				SSE,
+			);
+		});
+		const spec = httpSpec(url, STALE);
+		const session = refreshingLink(legacyHost(spec), spec);
+		await session.link.connect();
+		const slow = session.link.request("tools/call", { name: "slow", arguments: {} });
+		await slowAccepted.promise;
+
+		expect((await session.link.request<{ tools: unknown }>("tools/list")).tools).toEqual(RESUMED.tools);
+		expect(session.link.spec).toMatchObject({ headers: FRESH });
+		release.resolve();
+
+		expect(await slow).toMatchObject({ content: [] });
+		expect(postsOf(seen, "tools/call")).toHaveLength(1);
+		await session.link.request("ping");
+		expect(postsOf(seen, "ping").at(-1)?.headers.get("Authorization")).toBe("Bearer fresh");
+		expect(session.refreshes).toBe(1);
+	});
 });
