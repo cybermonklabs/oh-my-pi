@@ -51,7 +51,7 @@ function harness(frontmatter: string, { retryTaskFirst = false }: { retryTaskFir
 		} as unknown as Agent,
 		sessionManager: {
 			getCwd: () => "/tmp",
-			appendCustomMessageEntry: vi.fn(),
+			appendCustomMessage: vi.fn(),
 			appendTtsrInjection: vi.fn(),
 		} as unknown as SessionManager,
 		emitSessionEvent: vi.fn(async () => undefined),
@@ -59,6 +59,7 @@ function harness(frontmatter: string, { retryTaskFirst = false }: { retryTaskFir
 			postPromptTask = task;
 		},
 		scheduleAgentContinue,
+		hasDrainableQueuedMessages: () => queued.length > 0,
 		promptGeneration: () => 0,
 	} as unknown as TtsrCoordinatorHost;
 	const manager = new TtsrManager({ interruptMode: "always", repeatMode: "once" });

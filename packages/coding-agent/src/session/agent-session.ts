@@ -3458,6 +3458,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			emitSessionEvent: event => this.#emitSessionEvent(event),
 			schedulePostPromptTask: (task, options) => this.#schedulePostPromptTask(task, options),
 			scheduleAgentContinue: options => this.#scheduleAgentContinue(options),
+			hasDrainableQueuedMessages: () => this.#hasDrainableQueuedMessages(),
 			promptGeneration: () => this.#promptGeneration,
 			ruleJudge: () => this.ruleJudge(),
 			deliverRuleWarning: (content, ruleNames) => this.#deliverRuleWarning(content, ruleNames),
@@ -3685,6 +3686,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#pendingNextTurnMessages = this.#pendingNextTurnMessages.filter(message => !isAdvisorCard(message));
 			},
 			preserveAdvisorCard: card => this.#preserveAdvisorCard(card),
+			hasDrainableQueuedMessages: () => this.#hasDrainableQueuedMessages(),
 			hasPendingNextTurnMessages: () => this.#pendingNextTurnMessages.length > 0,
 			convertToLlmForSideRequest: (messages, reader) =>
 				this.#providerBoundary.convertToLlmForSideRequest(messages, reader),
@@ -4685,12 +4687,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Whether something besides the current turn starts this agent's next one: queued input
-	 * (steering, follow-up, IRC), a live service it owns, or a {@link wakeSources} entry. A
-	 * background job of a subagent that waits on this agent does not count: it cannot settle
-	 * before this agent acts. Without one, the agent stays idle once its turn ends until messaged.
+	 * that starts a turn of its own (a follow-up, a steer other than a next-run steer, IRC), a
+	 * live service it owns, or a {@link wakeSources} entry. A next-run steer starts none: it waits
+	 * for whoever drives the agent. A background job of a subagent that waits on this agent does
+	 * not count: it cannot settle before this agent acts. Without one, the agent stays idle once
+	 * its turn ends until messaged.
 	 */
 	hasWakeAfterTurn(): boolean {
-		if (this.agent.hasQueuedMessages() || this.#irc.hasPending()) return true;
+		if (this.#hasDrainableQueuedMessages() || this.#irc.hasPending()) return true;
 		if (this.#evalToolSession && hasLiveOwnedService(this.#evalToolSession)) return true;
 		const sources = this.#wakeSources();
 		if (!sources) return false;

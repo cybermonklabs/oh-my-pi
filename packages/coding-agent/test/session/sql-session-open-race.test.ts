@@ -1,13 +1,12 @@
 /**
  * Opening a SQL session by path with `throwIfMissing` (as `--resume <path>`,
- * export and share do) streams a transcript at or above the 8 MiB streaming
- * threshold in chunks (`visitSessionFile` in session-loader.ts), and reads it
- * again from its start when a full rewrite replaced it between two chunks
- * (`SessionManager`'s `#loadTranscript`, through `retryRacedRead`). Another
- * process that holds the session may rewrite it while that read runs. The
- * open must then come up with one whole body (the old or the new), never fail
- * with the read race. Each case runs against SQLite always and against
- * PostgreSQL when `OMP_TEST_SQL_POSTGRES_URL` names a database.
+ * export and share do) reads a transcript under the 8 MiB streaming threshold
+ * twice: once whole, then once more in chunks to check that nothing changed
+ * in between. Another process that holds the session may rewrite it while the
+ * second read runs. The open must then read the transcript again and come up
+ * with one whole body (the old or the new), never fail with the read race.
+ * Each case runs against SQLite always and against PostgreSQL when
+ * `OMP_TEST_SQL_POSTGRES_URL` names a database.
  */
 import { describe, expect, it, spyOn } from "bun:test";
 import * as path from "node:path";
@@ -18,17 +17,14 @@ const ID = "01a1f000-0000-7000-8000-0000000000d1";
 const MiB = 1024 * 1024;
 const TIMESTAMP = "2026-11-17T00:00:00.000Z";
 
-/**
- * A 9 MiB transcript of session {@link ID}, past the 8 MiB threshold at which an open streams it: its header and
- * first turn, then three 3 MiB lines of `fill`.
- */
+/** A 3 MiB transcript of session {@link ID}: its header and first turn, then three 1 MiB lines of `fill`. */
 function body(fill: string): string[] {
 	return [
 		transcript(ID, "first"),
 		...Array.from(
 			{ length: 3 },
 			(_, n) =>
-				`${JSON.stringify({ type: "custom", customType: "pad", id: `p${n}`, parentId: null, timestamp: TIMESTAMP, data: fill.repeat(3 * MiB) })}\n`,
+				`${JSON.stringify({ type: "custom", customType: "pad", id: `p${n}`, parentId: null, timestamp: TIMESTAMP, data: fill.repeat(MiB) })}\n`,
 		),
 	];
 }

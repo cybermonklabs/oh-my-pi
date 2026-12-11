@@ -69,12 +69,13 @@ function makeHost(tools: readonly TtsrTool[] = []): CoordinatorHostBundle {
 		sessionManager: {
 			getCwd: () => "/tmp",
 			appendTtsrInjection: vi.fn(),
-			appendCustomMessageEntry: vi.fn(),
+			appendCustomMessage: vi.fn(),
 		} as unknown as SessionManager,
 		settings: {} as Settings,
 		emitSessionEvent,
 		schedulePostPromptTask,
 		scheduleAgentContinue,
+		hasDrainableQueuedMessages: hasQueuedMessages,
 		promptGeneration: () => 0,
 	} as unknown as TtsrCoordinatorHost;
 	return {
@@ -273,6 +274,39 @@ describe("TTSR stream buffers", () => {
 		await coordinator.checkMessageUpdate(textDelta(second, CONDITION));
 		coordinator.onAssistantMessageEnd({ ...second, stopReason: "stop" } as AssistantMessage);
 		expect(host.agent.followUp).toHaveBeenCalledTimes(2);
+	});
+
+	it("does not continue for held-only steers after its deferred injection leaves the queue", async () => {
+		const { host, followUp, scheduleAgentContinue } = makeHost();
+		let drainable = true;
+		host.hasDrainableQueuedMessages = () => drainable;
+		const manager = new TtsrManager({
+			enabled: true,
+			contextMode: "discard",
+			interruptMode: "never",
+			repeatMode: "after-gap",
+			repeatGap: 6,
+		});
+		expect(manager.addRule(makeRule("text"))).toBe(true);
+		const coordinator = new TtsrCoordinator(host, manager);
+		const queueMatch = async () => {
+			const message = assistantMessage();
+			coordinator.onAssistantMessageStart();
+			await coordinator.checkMessageUpdate(textDelta(message, CONDITION));
+			coordinator.onAssistantMessageEnd({ ...message, stopReason: "stop" } as AssistantMessage);
+		};
+		await queueMatch();
+
+		// Its follow-up has left the queue, but a held steer remains. No turn may start for that steer alone.
+		drainable = false;
+		expect(host.agent.hasQueuedMessages()).toBe(true);
+		expect(scheduleAgentContinue.mock.calls[0]?.[0].shouldContinue?.()).toBe(false);
+
+		// Skipping that continuation releases the old delivery's reservation, so a later match still injects.
+		drainable = true;
+		await queueMatch();
+		expect(followUp).toHaveBeenCalledTimes(2);
+		expect(scheduleAgentContinue.mock.calls[1]?.[0].shouldContinue?.()).toBe(true);
 	});
 
 	it("releases a reservation when a queued delivery is discarded", async () => {

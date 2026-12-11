@@ -450,7 +450,7 @@ Current core-owned values include:
 | `tool_approval_resolved` | `{ toolCallId: string, toolName: string, approved: boolean, reason?: string, resolvedAt: string }` | Ends that wait: approved, denied (`reason: "denied by user"`), aborted, or refused because no interactive UI is available. |
 | `user_todo_edit`         | `{ phases: TodoPhase[] }`                                                                                                                                                                                                                                | SDK/UI todo editing persists the complete phase snapshot. Todo restoration scans backward for the latest snapshot (or a successful `todo` tool result) and restores its phases.                                                                                                                                                                                                                                                                                        |
 | `tool_result_prune` | `{ results: Array<{ entryId: string, notice: string, prunedAt: number }> }` | Prune passes append records naming the tool results they blanked. Whole-file readers replay them after migration and before blob resolution. |
-| `entry_patch` | `{ patches: EntryPatch[] }` | `SessionManager.patchEntries()` appends field updates. Loads apply them after prune records; full rewrites write the effects inline and the patch list empty. |
+| `entry_patch` | `{ patches: Array<{ entryId: string, entry?: { warning?: string, tokensAfter?: number, preserveData?: object, content?: string \| ContentBlock[] }, message?: { retryRecovery?: object, continued?: true, contextSnapshot?: object, elidedOutputTokens?: number, prunedAt?: number, content?: string \| ContentBlock[] } }> }` | `SessionManager.patchEntries()` appends field updates. Loads apply them in file order after prune records and before blob resolution, so the newest value of a field wins; full rewrites write the effects inline and the patch list empty. |
 | `scheduled_prompts`      | Latest-wins snapshot `{ nextId, prompts: { id, text, dueAt, createdAt }[] }` of the prompts `/schedule` will send (epoch ms); the newest entry anywhere in the file wins.                                                                                |
 | `vibe-session-lifecycle` | Version-1 event with `{ version: 1, id, ownerId, parentSessionId, action, ... }`; `spawn` adds `cli`, `agent`, `childSessionFile`, and `createdAt`; turn events add `turn`; tombstone events add `reason`.                                               | Vibe runtime persists and replays child spawn, turn-started/settled, tombstone, and tombstone-revoked transitions to recover owned child sessions and in-flight state. Invalid or out-of-scope events are ignored.                                                                                                                                                                                                                                                     |
 | `autoresearch-control`   | `{ mode: "on" \| "off" \| "clear", goal?: string }`                                                                                                                                                                                                      | The built-in autoresearch command writes mode/goal changes, and experiment-limit shutdown writes `mode: "off"`. `reconstructControlState()` replays valid records on resume to restore whether autoresearch is active and its goal; `clear` removes the goal. See [Autoresearch](./autoresearch.md).                                                                                                                                                                   |
@@ -602,13 +602,19 @@ custom tool, the LSP, IRC, MCP, Python-preflight and cache-warming values, the p
 the settings overlay the spawn wrote (with its `subagent:<id>` retry-fallback role), the inputs
 of the subagent's prompt block, the wake-turn inputs (agent, description, index, spawning tool
 call id and `maxRuntimeMs`), and the names of the live inputs the spawn passed. Every later
-`session_init` carries its transcript projection. The first build and the in-memory revive use
-the original runtime recipe, not a JSON round trip: callable schemas, TypeBox symbol metadata,
-own `undefined` values, cycles, `BigInt`, `Date` and `Map` values stay intact. A projection whose
-schemas, agent definition, custom-tool descriptors or settings need such process-local values
-names those fields in `processLocal`. A warm revive retains the original runtime recipe;
-a transcript-only revive refuses that record rather than dropping a schema or changing its
-validation. Ordinary JSON recipes need no process-local exceptions.
+`session_init` carries its transcript projection. The first build uses the original runtime
+recipe, not a JSON round trip: callable schemas, TypeBox symbol metadata, own `undefined`
+values, cycles, `BigInt`, `Date` and `Map` values stay intact. A projection whose schemas,
+agent definition, custom-tool descriptors or settings need such process-local values names
+those fields in `processLocal`. A warm revive rereads ordinary recipe fields from the
+transcript. Its parked state keeps shared live inputs, a small cache, the stored projection's
+digest and only the exceptional runtime fields that the transcript cannot preserve, not the
+whole recipe. It restores those exceptions only after checking the reread projection's digest
+and their availability. A transcript-only revive refuses a record requiring process-local
+values rather than dropping a schema or changing its validation. Ordinary JSON recipes need
+no process-local exceptions. The cache also keeps the runs' settings writes, distinguishing
+a removed own key from an own `undefined` value and preserving nested runtime values and own
+`__proto__` data keys.
 A declared task-policy effort ceiling can be rebuilt from its stored global cap and the live
 owner's per-model limits. An arbitrary effort callback still requires the original process.
 Published version-1 records used boolean cache-warming values. The stored-data reader converts

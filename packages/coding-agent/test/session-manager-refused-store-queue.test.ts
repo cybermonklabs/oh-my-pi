@@ -15,7 +15,12 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	FileSessionStorage,
+	MemorySessionStorage,
+	type SessionStorageWriteOptions,
+	type WriteTextAtomicOptions,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
@@ -546,5 +551,76 @@ describe("a held send never replaces a file another writer changed", () => {
 		await next.close();
 		expect(client.writes.filter(write => write === file).length).toBe(writes);
 		await client.end();
+	});
+});
+
+/**
+ * A memory store (a queue of its own) that refuses writes while `full` is set, as a full disk does, and parks
+ * the next atomic rewrite of `parkPath` until {@link releasePark}.
+ */
+class ParkingFullStorage extends MemorySessionStorage {
+	full = false;
+	parkPath: string | undefined;
+	readonly parked = Promise.withResolvers<void>();
+	readonly #release = Promise.withResolvers<void>();
+
+	releasePark(): void {
+		this.#release.resolve();
+	}
+
+	override appendSync(path: string, chunk: string): void {
+		if (this.full) throw fsError("ENOSPC", "ENOSPC: no space left on device, write");
+		super.appendSync(path, chunk);
+	}
+
+	override writeTextSync(path: string, content: string, options?: SessionStorageWriteOptions): void {
+		if (this.full) throw fsError("ENOSPC", "ENOSPC: no space left on device, write");
+		super.writeTextSync(path, content, options);
+	}
+
+	override async writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void> {
+		if (path === this.parkPath) {
+			this.parkPath = undefined;
+			this.parked.resolve();
+			await this.#release.promise;
+		}
+		await super.writeTextAtomic(path, content, options);
+	}
+}
+
+describe("a send another write supersedes keeps its session queued", () => {
+	it("a live session's send that its own refused write supersedes stays queued, and a later landed write sends it", async () => {
+		const storage = new ParkingFullStorage();
+		const child = SessionManager.create("/cwd", "/sessions/child", storage);
+		child.appendMessage(assistant("Child: first answer"));
+		await child.flush();
+		const file = child.getSessionFile() as string;
+		storage.full = true;
+		child.appendMessage(assistant("Child: refused answer"));
+		const stored = (): string[] => storedIds(storage.readTextSync(file));
+		expect(stored()).not.toEqual(heldIds(child));
+
+		// The store accepts writes again: the parent's first write lands and sends the child, whose rewrite parks.
+		storage.full = false;
+		storage.parkPath = file;
+		const parent = SessionManager.create("/cwd", "/sessions/parent", storage);
+		parent.appendMessage(assistant("the parent's write lands"));
+		await storage.parked.promise;
+
+		// The store refuses again while it is parked. The child's next answer supersedes the send with a
+		// synchronous rewrite, which is refused; the parked rewrite, superseded, stores nothing.
+		storage.full = true;
+		child.appendMessage(assistant("Child: answer during the send"));
+		storage.full = false;
+		storage.releasePark();
+
+		// Storage holds neither later answer, so the child is still queued: a write that lands sends them.
+		for (let landed = 0; landed < 200 && !Bun.deepEquals(stored(), heldIds(child)); landed++) {
+			parent.appendMessage(assistant(`the parent's write ${landed} lands`));
+			await nextTurn();
+		}
+		expect(stored()).toEqual(heldIds(child));
+		await parent.close();
+		await child.close();
 	});
 });

@@ -179,4 +179,35 @@ describe("AgentSession run held open by a child agent", () => {
 		expect(runEvents).toEqual(["end"]);
 		expect(runStates).toEqual(["running", "idle"]);
 	});
+
+	it("counts a next-run steer as nothing that wakes Main: it starts no turn", async () => {
+		await session.steer("Also check the README.", undefined, { holdUntilNextRun: true });
+
+		expect(modelCalls).toBe(0);
+		expect(session.hasWakeAfterTurn()).toBe(false);
+		expect(session.hasPendingWake).toBe(false);
+	});
+
+	it("names a waiting child although a next-run steer is queued, since the steer starts no turn", async () => {
+		registerRunningChild();
+		registerRunningChild("Runner");
+		childAwaitsMain();
+		await promptUntilIdle("Ask the child, then wait");
+		expect(modelCalls).toBe(1);
+		expect(session.wakeSources?.agents).toEqual(["Runner"]);
+
+		// Queued while the run pauses on Runner, the steer waits for whoever drives Main next.
+		await session.steer("Also check the README.", undefined, { holdUntilNextRun: true });
+		expect(modelCalls).toBe(1);
+
+		// Runner stops without writing: only the stall guard's notice continues the run.
+		registry.setStatus("Runner", "idle");
+		await session.waitForRunEnd();
+
+		expect(modelCalls).toBe(2);
+		const [notice, ...rest] = stallNotices();
+		expect(rest).toEqual([]);
+		expect(notice).toContain("`Child`");
+		expect(notice).toContain("waiting for your next message");
+	});
 });
