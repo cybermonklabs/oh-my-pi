@@ -3,7 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { discoverAndLoadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { __closeExtensionParseCacheForTests } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
-import { getAgentDir, getPluginsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, getPluginsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 
 const currentPiCodingAgentPath = Bun.resolveSync("@oh-my-pi/pi-coding-agent", import.meta.dir);
 const currentPiExtensionsPath = Bun.resolveSync("@oh-my-pi/pi-coding-agent/extensibility/extensions", import.meta.dir);
@@ -22,14 +22,15 @@ describe("plugin extension discovery", () => {
 	let project: TempDir;
 	let home: TempDir;
 	let homedir: { mockRestore(): void };
-	const originalAgentDir = getAgentDir();
-	const originalXdg = new Map<string, string | undefined>();
+	let restoreDirs: () => void;
+	const originalRootEnv = new Map<string, string | undefined>();
 
 	beforeEach(() => {
+		restoreDirs = __saveDirsForTests();
 		project = TempDir.createSync("@pi-plugin-project-");
 		home = TempDir.createSync("@pi-plugin-home-");
-		for (const key of ["XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"]) {
-			originalXdg.set(key, process.env[key]);
+		for (const key of ["XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "OMP_CONFIG_ROOT", "OMP_DOWNLOAD_ROOT"]) {
+			originalRootEnv.set(key, process.env[key]);
 			delete process.env[key];
 		}
 		homedir = spyOn(os, "homedir").mockReturnValue(home.path());
@@ -38,11 +39,11 @@ describe("plugin extension discovery", () => {
 
 	afterEach(() => {
 		homedir.mockRestore();
-		for (const [key, value] of originalXdg) {
+		for (const [key, value] of originalRootEnv) {
 			if (value === undefined) delete process.env[key];
 			else process.env[key] = value;
 		}
-		setAgentDir(originalAgentDir);
+		restoreDirs();
 		__closeExtensionParseCacheForTests(); // Release the temp home's cache DB before deleting it on Windows.
 		project.removeSync();
 		home.removeSync();

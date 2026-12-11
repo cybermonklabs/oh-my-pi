@@ -13,6 +13,9 @@ saveTextLockfile = true
 ".lark" = "text"
 
 [test]
+# Scrub ambient configuration before any test imports product modules.
+preload = ["./scripts/test-preload.ts"]
+
 # bun test does NOT honor .gitignore; prune robomp's repo clones and
 # scratch dirs so a root-level `bun test` doesn't walk into them.
 #

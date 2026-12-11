@@ -9,7 +9,11 @@ describe("TripleStore default data-directory handling", () => {
 		using root = TempDir.createSync();
 		const legacy = root.join("home", ".hermes", "mnemopi", "data", "triples.db");
 		const expected = root.join("configured-data", "triples.db");
-		using _settings = env({ HOME: root.join("home"), MNEMOPI_DATA_DIR: root.join("configured-data") });
+		using _settings = env({
+			HOME: root.join("home"),
+			MNEMOPI_DATA_DIR: root.join("configured-data"),
+			OMP_CONFIG_ROOT: undefined,
+		});
 		if (withLegacy) {
 			using store = closing(new TripleStore(legacy));
 			store.add("legacy-subject", "legacy-predicate", "legacy-object", { validFrom: "2026-05-08" });
@@ -22,6 +26,21 @@ describe("TripleStore default data-directory handling", () => {
 		expect(store.query({ subject: "legacy-subject" }).map(row => row.object)).toEqual(
 			withLegacy ? ["legacy-object"] : [],
 		);
+	});
+
+	it("never reads the legacy home database under a relocated omp config root", () => {
+		using root = TempDir.createSync();
+		const home = root.join("home");
+		const configRoot = root.join("config");
+		const legacyDb = root.join("home", ".hermes", "mnemopi", "data", "triples.db");
+		using _settings = env({ HOME: home, MNEMOPI_DATA_DIR: undefined, OMP_CONFIG_ROOT: configRoot });
+		{
+			using legacy = closing(new TripleStore(legacyDb));
+			legacy.add("legacy-subject", "legacy-predicate", "legacy-object", { validFrom: "2026-05-08" });
+		}
+		using store = closing(new TripleStore());
+		expect(store.dbPath).toBe(root.join("config", "mnemopi", "data", "triples.db"));
+		expect(store.query({ subject: "legacy-subject" })).toEqual([]);
 	});
 
 	it("supports single-current-truth CRUD and historical queries", () => {

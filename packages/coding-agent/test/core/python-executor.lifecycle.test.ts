@@ -531,7 +531,7 @@ describe("executePython (per-call)", () => {
 		});
 		stubStarts(kernel);
 		const controller = new AbortController();
-		const pending = perCall({ timeoutMs: 2000, signal: controller.signal });
+		const pending = perCall({ idleTimeoutMs: 2000, signal: controller.signal });
 		await executionStarted.promise;
 		controller.abort(named("TimeoutError", "execution deadline elapsed"));
 		const result = await pending;

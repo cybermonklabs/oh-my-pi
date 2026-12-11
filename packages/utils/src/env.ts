@@ -286,9 +286,11 @@ export function parseEnvFile(filePath: string): Record<string, string> {
 	return result;
 }
 
-// Eagerly parse the user's $HOME/.env and the launch project's .env
-const homeEnv = parseEnvFile(path.join(homeDir, ".env"));
-const piEnv = parseEnvFile(path.join(getConfigRootDir(), ".env"));
+// Test processes must not refill the names the preload scrubbed from home dotenv files.
+// Their agent directory and launch project are still read, preserving explicit test fixtures.
+const readsHomeDotenv = !isBunTestRuntime();
+const homeEnv = readsHomeDotenv ? parseEnvFile(path.join(homeDir, ".env")) : {};
+const piEnv = readsHomeDotenv ? parseEnvFile(path.join(getConfigRootDir(), ".env")) : {};
 const agentEnv = parseEnvFile(path.join(getAgentDir(), ".env"));
 const projectEnv = parseEnvFile(path.join(launchProjectDir, ".env"));
 

@@ -54,20 +54,30 @@ function startupMarker(text) {
 	}
 }
 
+/**
+ * An absolute override directory (`~` expanded), or null for relative and empty values.
+ * @param {string | undefined} value
+ * @returns {string | null}
+ */
+function resolveAbsoluteDir(value) {
+	let dir = value?.trim();
+	if (!dir) return null;
+	if (dir === "~") dir = os.homedir();
+	else if (dir.startsWith("~/") || dir.startsWith("~\\")) dir = os.homedir() + dir.slice(1);
+	return path.isAbsolute(dir) ? path.normalize(dir) : null;
+}
+
 function getNativesDir() {
-	// Match pi-utils directory overrides without depending on pi-utils.
-	const override = process.env.PI_NATIVES_DIR?.trim();
-	if (override) {
-		let dir = override;
-		if (dir === "~") dir = os.homedir();
-		else if (dir.startsWith("~/") || dir.startsWith("~\\")) dir = os.homedir() + dir.slice(1);
-		if (path.isAbsolute(dir)) return path.normalize(dir);
-	}
+	// Match pi-utils without depending on it: explicit natives, downloads, XDG, config.
+	const override = resolveAbsoluteDir(process.env.PI_NATIVES_DIR);
+	if (override) return override;
+	const downloads = resolveAbsoluteDir(process.env.OMP_DOWNLOAD_ROOT);
+	if (downloads) return path.join(downloads, "natives");
 	const xdgDataHome = process.env.XDG_DATA_HOME;
 	if (xdgDataHome && fs.existsSync(path.join(xdgDataHome, "omp"))) {
 		return path.join(xdgDataHome, "omp", "natives");
 	}
-	return path.join(os.homedir(), ".omp", "natives");
+	return path.join(resolveAbsoluteDir(process.env.OMP_CONFIG_ROOT) ?? path.join(os.homedir(), ".omp"), "natives");
 }
 
 /**

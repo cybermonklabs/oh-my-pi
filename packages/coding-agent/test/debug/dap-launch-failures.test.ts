@@ -19,8 +19,11 @@ import {
 	TEST_DAP_ADAPTER as TEST_ADAPTER,
 	tempDir,
 } from "../helpers/tcodingagen38";
+import { drive } from "../helpers/fake-clock";
+import { dialAndHold, livenessListener } from "../helpers/liveness-listener";
 
 afterEach(async () => {
+	vi.useRealTimers();
 	vi.restoreAllMocks();
 	await cleanupTempDirs();
 });
@@ -270,20 +273,20 @@ server.stop();
 		}
 	});
 
-	/** Spawns an adapter that records its pid and never becomes reachable; asserts it is killed. */
+	/** Wait for adapter startup before expiring readiness, then observe its process connection close. */
 	async function expectWedgedAdapterKilled(error: RegExp): Promise<void> {
-		const cwd = await tempDir("omp-debug-leak-");
-		const pidFile = path.join(cwd, "adapter.pid");
-		const { adapter } = await scriptAdapter(
-			"wedged-adapter",
-			`await Bun.write(${JSON.stringify(pidFile)}, String(process.pid));\nawait Bun.sleep(60_000);\n`,
-			"socket",
-		);
-		await expect(DapClient.spawn({ adapter, cwd, socketReadyTimeoutMs: 300 })).rejects.toThrow(error);
-		await Bun.sleep(500);
-		const pid = Number(await Bun.file(pidFile).text());
-		expect(Number.isFinite(pid)).toBe(true);
-		expect(() => process.kill(pid, 0)).toThrow();
+		using liveness = livenessListener();
+		const { cwd, adapter } = await scriptAdapter("wedged-adapter", dialAndHold(liveness.port), "socket");
+		vi.useFakeTimers();
+		try {
+			const spawned = DapClient.spawn({ adapter, cwd, socketReadyTimeoutMs: 300 });
+			await liveness.started;
+			await drive(spawned).catch(() => undefined);
+			await expect(spawned).rejects.toThrow(error);
+		} finally {
+			vi.useRealTimers();
+		}
+		await liveness.exited;
 	}
 
 	it.skipIf(process.platform !== "linux")(

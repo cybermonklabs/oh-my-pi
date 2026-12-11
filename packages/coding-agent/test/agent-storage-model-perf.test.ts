@@ -42,6 +42,8 @@ function isolatedProfile() {
 			PI_PROFILE: "",
 			PI_CODING_AGENT_DIR: agentDir,
 			PI_CONFIG_DIR: ".omp",
+			OMP_CONFIG_ROOT: undefined,
+			OMP_DOWNLOAD_ROOT: undefined,
 		},
 	};
 }
@@ -255,6 +257,8 @@ describe("AgentStorage model perf aggregates", () => {
 			...Bun.env,
 			HOME: harnessDir().path(),
 			USERPROFILE: harnessDir().path(),
+			OMP_CONFIG_ROOT: undefined,
+			OMP_DOWNLOAD_ROOT: undefined,
 		});
 		// A referenced batch timer would hold the process open for the whole window.
 		expect(Date.now() - startedAt).toBeLessThan(MODEL_PERF_FLUSH_DELAY_MS / 2);

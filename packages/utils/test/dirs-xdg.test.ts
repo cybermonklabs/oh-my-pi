@@ -1,10 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, type Mock, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
 	__resetProfileSnapshotForTests,
-	getAgentDir,
+	__saveDirsForTests,
 	getDaemonDir,
 	getForeignConfigReviewedPath,
 	getPredictStateDir,
@@ -23,30 +23,39 @@ describe("XDG-aware runtime paths", () => {
 	let tempRoot = "";
 	let configDir = "";
 	let defaultAgentDir = "";
-	let originalAgentDir = "";
-	let originalProfile: string | undefined;
+	let restoreDirs: () => void;
 	let restoreEnv: () => void;
+	let homedirSpy: Mock<typeof os.homedir> | undefined;
 
 	beforeEach(async () => {
-		originalAgentDir = getAgentDir();
-		originalProfile = process.env.OMP_PROFILE ?? process.env.PI_PROFILE;
-		restoreEnv = saveEnv("OMP_PROFILE", "PI_PROFILE", "PI_CONFIG_DIR", "PI_CODING_AGENT_DIR", ...XDG_KEYS);
+		restoreDirs = __saveDirsForTests();
+		restoreEnv = saveEnv(
+			"OMP_PROFILE",
+			"PI_PROFILE",
+			"PI_CONFIG_DIR",
+			"PI_CODING_AGENT_DIR",
+			"OMP_CONFIG_ROOT",
+			"OMP_DOWNLOAD_ROOT",
+			...XDG_KEYS,
+		);
 		tempRoot = path.join(os.tmpdir(), "pi-utils-dirs-xdg", Snowflake.next());
+		// The config root is `<home>/<configDir>`: a home of this test's own, not the one
+		// the test process runs in (whose root the preload replaced).
+		homedirSpy = spyOn(os, "homedir").mockReturnValue(path.join(tempRoot, "home"));
 		configDir = `.omp-dirs-xdg-${Snowflake.next()}`;
 		defaultAgentDir = path.join(os.homedir(), configDir, "agent");
 		await fs.mkdir(tempRoot, { recursive: true });
 		process.env.PI_CONFIG_DIR = configDir;
-		for (const key of ["PI_CODING_AGENT_DIR", ...XDG_KEYS]) delete process.env[key];
+		for (const key of ["PI_CODING_AGENT_DIR", "OMP_CONFIG_ROOT", "OMP_DOWNLOAD_ROOT", ...XDG_KEYS])
+			delete process.env[key];
 		__resetProfileSnapshotForTests();
 	});
 
 	afterEach(async () => {
-		setProfile(undefined);
 		restoreEnv();
-		if (originalProfile) setProfile(originalProfile);
-		setAgentDir(originalAgentDir);
+		homedirSpy?.mockRestore();
+		restoreDirs();
 		await fs.rm(tempRoot, { recursive: true, force: true });
-		await fs.rm(path.join(os.homedir(), configDir), { recursive: true, force: true });
 	});
 
 	async function setupXdg(key: (typeof XDG_KEYS)[number], name: string) {

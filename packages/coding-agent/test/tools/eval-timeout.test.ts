@@ -16,6 +16,7 @@ afterAll(async () => {
 	await disposeAllVmContexts();
 });
 afterEach(() => {
+	vi.useRealTimers();
 	vi.restoreAllMocks();
 });
 
@@ -38,6 +39,8 @@ it("bounds a compute cell (no agent/completion) by a plain wall-clock timeout", 
 });
 
 it("reports a dead JS worker instead of waiting for the cell timeout", async () => {
+	// Freeze the host watchdog until the independently clocked worker exits.
+	vi.useFakeTimers();
 	const { text, cell } = await run(makeTool(), "process.exit(0);", 1);
 	expect(text).toContain("JS eval worker exited");
 	expect(text).not.toContain("timed out");

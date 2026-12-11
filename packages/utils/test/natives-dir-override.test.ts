@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { __resetDirsFromEnvForTests, getAgentDir, getNativesDir } from "@oh-my-pi/pi-utils/dirs";
+import { __resetDirsFromEnvForTests, __saveDirsForTests, getAgentDir, getNativesDir } from "@oh-my-pi/pi-utils/dirs";
 
 const ENV_KEYS = [
 	"HOME",
@@ -12,6 +12,8 @@ const ENV_KEYS = [
 	"PI_CONFIG_DIR",
 	"PI_CODING_AGENT_DIR",
 	"PI_NATIVES_DIR",
+	"OMP_CONFIG_ROOT",
+	"OMP_DOWNLOAD_ROOT",
 	"XDG_DATA_HOME",
 	"XDG_STATE_HOME",
 	"XDG_CACHE_HOME",
@@ -21,8 +23,10 @@ describe("native directory override", () => {
 	let tempRoot = "";
 	let home = "";
 	let originalEnv: Record<string, string | undefined> = {};
+	let restoreDirs: () => void;
 
 	beforeEach(async () => {
+		restoreDirs = __saveDirsForTests();
 		originalEnv = Object.fromEntries(ENV_KEYS.map(key => [key, process.env[key]]));
 		for (const key of ENV_KEYS) delete process.env[key];
 		tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-utils-natives-dir-"));
@@ -40,7 +44,7 @@ describe("native directory override", () => {
 			if (originalEnv[key] === undefined) delete process.env[key];
 			else process.env[key] = originalEnv[key];
 		}
-		__resetDirsFromEnvForTests();
+		restoreDirs();
 		await fs.rm(tempRoot, { recursive: true, force: true });
 	});
 
@@ -81,5 +85,14 @@ describe("native directory override", () => {
 	])("resolves the override %j", (override, expected) => {
 		process.env.PI_NATIVES_DIR = override;
 		expect(getNativesDir()).toBe(expected());
+	});
+
+	it("takes the download root's natives below PI_NATIVES_DIR", () => {
+		const downloads = path.join(tempRoot, "downloads");
+		process.env.OMP_DOWNLOAD_ROOT = downloads;
+		process.env.OMP_CONFIG_ROOT = path.join(tempRoot, "config");
+		expect(getNativesDir()).toBe(path.join(downloads, "natives"));
+		process.env.PI_NATIVES_DIR = path.join(tempRoot, "shared");
+		expect(getNativesDir()).toBe(path.join(tempRoot, "shared"));
 	});
 });
