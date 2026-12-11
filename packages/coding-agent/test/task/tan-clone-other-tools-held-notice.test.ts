@@ -143,14 +143,16 @@ async function cloneOfHeldSession(initial: string, synced: string): Promise<Clon
 			showStatus: () => {},
 		} as unknown as InteractiveModeContext;
 		const parentRequests = gateway.requests.length;
-		cloneFirstTurn = parentRequests + 1;
 		setClock(2 * MINUTE_MS);
 		await new TanCommandController(context).start("Check the deploy host");
+		// start() finishes the background-agent naming request before registering the conversation job.
+		const cloneRequests = gateway.requests.length;
+		cloneFirstTurn = cloneRequests + 1;
 		if (!runJob) throw new Error("Tan did not register its job");
 		await runJob();
 
 		const parentHeld = gateway.requests[parentRequests - 1];
-		const [cloneFirst, cloneLate] = gateway.requests.slice(parentRequests);
+		const [cloneFirst, cloneLate] = gateway.requests.slice(cloneRequests);
 		if (!parentHeld || !cloneFirst || !cloneLate) throw new Error("Expected the session's and the clone's requests");
 		return { parentHeld, cloneFirst, cloneLate };
 	} finally {

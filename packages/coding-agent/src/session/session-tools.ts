@@ -73,6 +73,7 @@ import { resolveMemoryBackend } from "../memory-backend/resolve";
 import { MEMORY_BACKEND_TOOL_NAMES } from "../memory-backend/tool-names";
 import { invalidateToolSchemaMetadata, type SystemPromptSources } from "./context-usage";
 import type { MemoryBackendStartOptions, MemoryPromptPreparation } from "../memory-backend/types";
+import { getAgentDiscoverySources } from "../task/discovery";
 import { publishedAgentDiscovery } from "../task/discovery-snapshots";
 import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "../task/model-approval";
 import { cfgTaskDisabledAgents, perCallModelEnabled } from "../task/settings";
@@ -2314,11 +2315,12 @@ export class SessionTools {
 
 	/**
 	 * Derives the candidate surface from live state without publishing it. Discovered agents fall back to the
-	 * committed list while no scan is published under the current cwd and extension roots, so a scan a subagent
-	 * publishes there later reaches the model by {@link takeTaskAgentNotice} instead of the task description. The
-	 * skill hints follow `skills`, the skills the prompt lists: the session's prompt skills unless given.
+	 * committed list while no scan is published under the current cwd, extension roots and provider switches
+	 * (`agentSources`, read now unless given), so a scan a subagent publishes there later reaches the model by
+	 * {@link takeTaskAgentNotice} instead of the task description. The skill hints follow `skills`, the skills the
+	 * prompt lists: the session's prompt skills unless given.
 	 */
-	#derivePromptSurface(skills: readonly Skill[] = this.#promptSkills): PromptSurface {
+	#derivePromptSurface(skills: readonly Skill[] = this.#promptSkills, agentSources?: number): PromptSurface {
 		return {
 			skillHintVisible: cfgSkillful.get(this.#host.settings) === true && skills.length > 0,
 			findHintVisible: this.getEnabledToolNames().includes("find"),
@@ -2335,8 +2337,11 @@ export class SessionTools {
 			mcpRoutes: this.#mountedMCPRouteSignature(),
 			securityEnabled: cfgSecurityEnabled.get(this.#host.settings) === true,
 			discoveredAgents:
-				publishedAgentDiscovery(this.#host.sessionManager.getCwd(), this.#host.effectiveExtensionRoots()) ??
-				this.#promptSurface?.discoveredAgents,
+				publishedAgentDiscovery(
+					this.#host.sessionManager.getCwd(),
+					this.#host.effectiveExtensionRoots(),
+					agentSources,
+				) ?? this.#promptSurface?.discoveredAgents,
 			perCallModels: this.#perCallModelsAdvertised()
 				? getPerCallModelAdvertisement(this.#host.settings, this.#host.model(), this.#host.modelRegistry)
 				: undefined,
@@ -3397,7 +3402,12 @@ export class SessionTools {
 		const mounted = new Set(commandTransportActive ? eligible.map(({ name }) => name) : []);
 		const transportDemotedNames = new Set(commandTransportActive ? [] : eligible.map(({ name }) => name));
 		const tools = selected.filter(({ name }) => !mounted.has(name) && !evalBound.has(name)).map(({ tool }) => tool);
-		if (!commandTransportActive) {
+		// While the base withholds a change, the request declares the bound prompt's roster byte for byte: a `bash` that
+		// roster listed stays declared (the provider declares a withdrawn tool again), so the special tools stay
+		// commands, as they were sent, until the change goes out and the live roster places them.
+		const frozenBashDeclared =
+			this.withholdsPromptChange && this.#basePromptRoster?.toolNames.includes("bash") === true;
+		if (!commandTransportActive && !frozenBashDeclared) {
 			const planModeEnabled = this.#host.planModeEnabled();
 			for (const name of SPECIAL_TOOL_NAMES) {
 				const special = this.#toolRegistry.get(name);
@@ -6314,9 +6324,17 @@ export class SessionTools {
 		return moving.filter(change => movers.has(change));
 	}
 
-	/** The settings {@link #derivePromptSurface} reads: their changes ride the surface's own notices. */
+	/**
+	 * The settings {@link #derivePromptSurface} reads: their changes ride the surface's own notices. The provider
+	 * switches are read before the tracked derivation: they only pick which published agent scan the surface lists,
+	 * and a scan under other switches reaches the model by {@link takeTaskAgentNotice}. Counted here, they would keep
+	 * `disabledProviders` out of every hold, though it also moves the prompt through the context files it gates.
+	 */
 	async #promptSurfaceReads(): Promise<ReadonlyMap<AnySetting, unknown>> {
-		const { read } = await trackSettingsReads(this.#host.settings, async () => this.#derivePromptSurface());
+		const agentSources = getAgentDiscoverySources();
+		const { read } = await trackSettingsReads(this.#host.settings, async () =>
+			this.#derivePromptSurface(this.#promptSkills, agentSources),
+		);
 		return read;
 	}
 

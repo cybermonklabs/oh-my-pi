@@ -109,6 +109,12 @@ describe("/tan clone cleanup storage", () => {
 					sessionId: "parent-session",
 					configuredThinkingLevel: () => undefined,
 					systemPrompt: ["system prompt"],
+					baseSystemPromptState: {
+						systemPrompt: ["system prompt"],
+						sources: undefined,
+						pruneToolDescriptions: false,
+						intentTracing: false,
+					},
 					getActiveToolNames: () => ["read"],
 					getEnabledToolNames: () => ["read"],
 					getMountedToolCommandNames: () => [],
