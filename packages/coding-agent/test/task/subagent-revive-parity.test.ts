@@ -5,7 +5,7 @@
  * worker's exit does, and revives it cold through the persisted reviver factory; each option of the
  * spawn input inventory then has its own case, so a failure names the option.
  */
-import { afterAll, beforeAll, describe, expect, it, vi } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import type { EffectiveExtensionRoots } from "@oh-my-pi/pi-coding-agent/capability/types";
 import { formatModelStringWithRouting } from "@oh-my-pi/pi-coding-agent/config/model-resolver";

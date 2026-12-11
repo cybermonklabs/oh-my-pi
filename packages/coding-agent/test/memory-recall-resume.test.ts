@@ -857,6 +857,8 @@ describe("Mnemopi automatic recall across sessions sharing a bank", () => {
 			);
 			expect((await firstTurn(live)).block).toBeUndefined();
 			expect(local.requests).toEqual([]);
+			expect(live.hasRecalledForFirstTurn).toBe(true);
+			expect(live.session.emitNotice).not.toHaveBeenCalled();
 		});
 	});
 

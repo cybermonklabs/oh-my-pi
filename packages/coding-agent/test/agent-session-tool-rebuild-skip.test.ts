@@ -250,7 +250,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 				if (!options.exposeToolCommandCatalog) return { systemPrompt: [base, ...append] };
 				const catalog = commands ? [...commands.mountedNames] : [];
 				return {
-					systemPrompt: [`${base}\ntool commands: ${catalog.join(",")}`, ...append],
+					systemPrompt: [`${base}\n# Tool Commands\n${catalog.join(",")}`, ...append],
 					toolCommandCatalogNames: catalog,
 				};
 			},
@@ -991,6 +991,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 			toolCommands: true,
 			responses: 1,
 			exposeToolCommandCatalog: true,
+			appendBlock: "<project-context>other instructions</project-context>",
 			beforeAgentStartSystemPrompt: base => [base[0], ...base.slice(1).map(() => "rewritten"), "extension policy"],
 		});
 		await session.refreshMCPTools([SEARCH]);
@@ -1001,14 +1002,15 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 
 	it.each([
 		["keeps", (base: string[]) => [...base, "extension policy"], 0],
+		["keeps only", (base: string[]) => ["replacement header", ...base.slice(1)], 0],
 		["rewrites", (base: string[]) => [base[0]!, ...base.slice(1).map(() => "rewritten")], 1],
 	])(
-		"announces a routed command only when a before_agent_start override %s the route block",
+		"reconciles routed-command notices when a before_agent_start override %s the route block",
 		async (_shape, override, notices) => {
 			const { session, contexts } = newSession({
 				toolCommands: true,
 				responses: 1,
-				appendBlock: "mcp routes",
+				appendBlock: "<project-context>mcp routes</project-context>",
 				beforeAgentStartSystemPrompt: override,
 			});
 			await session.refreshMCPTools([SEARCH]);

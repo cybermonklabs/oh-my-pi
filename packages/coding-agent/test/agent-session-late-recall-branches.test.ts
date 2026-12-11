@@ -10,7 +10,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { findDeliveredRecall } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
 import { mnemopiBackend } from "@oh-my-pi/pi-coding-agent/mnemopi/backend";
 import { cfgMnemopiDbPath } from "@oh-my-pi/pi-coding-agent/mnemopi/settings";
-import { getMnemopiSessionState, MnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
+import { getMnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -62,13 +62,6 @@ describe("a late Mnemopi recall outside the branch that delivered it", () => {
 			started.resolve();
 		});
 		let storeDown = true;
-		const lookup = MnemopiSessionState.prototype.collectScopedRecallResults;
-		vi.spyOn(MnemopiSessionState.prototype, "collectScopedRecallResults").mockImplementation(function (
-			this: MnemopiSessionState,
-			query: string,
-		) {
-			return storeDown ? Promise.reject(new Error("memory store unavailable")) : lookup.call(this, query);
-		});
 		const settings = Settings.isolated({
 			"providers.cacheRetention": "long",
 			"compaction.enabled": false,
@@ -100,6 +93,14 @@ describe("a late Mnemopi recall outside the branch that delivered it", () => {
 			authStorage.close();
 		});
 		await started.promise;
+		const state = getMnemopiSessionState(session);
+		const bank = state?.getScopedRecallTargets()[0]?.memory;
+		if (!bank) throw new Error("Expected the global recall bank");
+		// Automatic recall reads the bank directly, not the public explicit-search wrapper.
+		const lookup = bank.recallEnhanced.bind(bank);
+		vi.spyOn(bank, "recallEnhanced").mockImplementation((...args) =>
+			storeDown ? Promise.reject(new Error("memory store unavailable")) : lookup(...args),
+		);
 		return {
 			session,
 			settings,
@@ -114,8 +115,9 @@ describe("a late Mnemopi recall outside the branch that delivered it", () => {
 	async function deliverLateRecall(harness: Harness): Promise<void> {
 		const state = getMnemopiSessionState(harness.session);
 		if (!state) throw new Error("Expected Mnemopi to start");
-		state.rememberScoped(DEPLOY_MEMORY);
+		await state.rememberScoped(DEPLOY_MEMORY);
 		await harness.session.prompt("Where is the deploy host?");
+		expect(state.hasRecalledForFirstTurn).toBe(false);
 		harness.storeUp();
 		await harness.session.prompt("And where is the deploy host now?");
 		const delivered = findDeliveredRecall(harness.session.sessionManager.getBranchView());
@@ -167,7 +169,7 @@ describe("a late Mnemopi recall outside the branch that delivered it", () => {
 		await harness.session.settleMemoryBackend();
 		const moved = getMnemopiSessionState(harness.session);
 		if (!moved) throw new Error("Expected Mnemopi to restart on the other database");
-		moved.rememberScoped(BUILD_MEMORY);
+		await moved.rememberScoped(BUILD_MEMORY);
 		await harness.session.prompt("Where is the build host?");
 		await harness.session.prompt("And the build host again?");
 

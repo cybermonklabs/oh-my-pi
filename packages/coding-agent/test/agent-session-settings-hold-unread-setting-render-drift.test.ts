@@ -186,6 +186,7 @@ describe("a settings change the prompt does not read while a fresh render differ
 				artifactsDir: path.join(root, "artifacts"),
 				agent: { name: "task", description: "test", systemPrompt: "test", source: "bundled" },
 				task: "report done",
+				outputSchema: { type: "string" },
 				index: 0,
 				id: AGENT_ID,
 				modelOverride: "anthropic/claude-opus-5-5",

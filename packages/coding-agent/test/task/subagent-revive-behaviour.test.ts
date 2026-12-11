@@ -9,6 +9,7 @@
  * provider received it.
  */
 import { afterAll, beforeAll, describe, expect, it, type Mock, vi } from "bun:test";
+import { type } from "@oh-my-pi/omptype";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -31,6 +32,7 @@ import { cfgSecretsEnabled } from "@oh-my-pi/pi-coding-agent/secrets/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { promptSourcesForBlocks } from "@oh-my-pi/pi-coding-agent/session/context-usage";
 import { buildSessionContextView } from "@oh-my-pi/pi-coding-agent/session/context-view";
 import { CostGate } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
 import { recordSessionActivation } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
@@ -1850,10 +1852,10 @@ it("persists a same-text skill re-point once and restores its new context-view p
 		await fs.rename(skill.baseDir, newDir);
 		await rediscoverSkills(session.skillRediscoveryHost());
 		expect(session.skills.find(item => item.name === skill.name)?.filePath).toBe(newPath);
-		expect(session.baseSystemPrompt).toEqual(initial.systemPrompt);
+		expect(initial.systemPrompt).toEqual(session.baseSystemPrompt);
 
 		const request = await env.wake(session, id);
-		expect(request.system).toEqual(initial.systemPrompt);
+		expect(initial.systemPrompt).toEqual(request.system);
 		await session.sessionManager.flush();
 		const updated = await sessionInitRecords(spawned.sessionFile);
 		expect(updated).toHaveLength(before.length + 1);
@@ -1876,6 +1878,67 @@ it("persists a same-text skill re-point once and restores its new context-view p
 		);
 		const skills = buildSessionContextView(cold.session).categories.find(category => category.id === "skills");
 		expect(skills?.entries.find(entry => entry.label === skill.name)?.path).toBe(newPath);
+	} finally {
+		await env.close();
+	}
+}, 30_000);
+
+it("keeps an override base's full stored sources after a different mid-turn base commits", async () => {
+	const { env, root } = await openTestProcess();
+	const id = "OverrideSourceCommit";
+	try {
+		const contextFile = env.fixtures.contextFiles[0];
+		if (!contextFile) throw new Error("Expected the fixture context file");
+		root.preparedExtensions?.push({
+			path: "<inline-prompt-policy>",
+			resolvedPath: "<inline-prompt-policy>",
+			scope: "inline",
+			error: null,
+			factory: pi => {
+				pi.on("before_agent_start", event => ({
+					systemPrompt: [...event.systemPrompt, "Extension policy for this turn."],
+				}));
+			},
+		});
+		const spawned = await env.spawn(
+			taskSpawn(env, root.toolSession, id, {
+				customTools: [
+					{
+						name: "refresh_context",
+						label: "Refresh context",
+						description: "Refreshes the fixture's context while the turn keeps its extension prompt.",
+						parameters: type({}),
+						loadMode: "essential",
+						async execute() {
+							contextFile.content += " New instructions committed during the tool call.";
+							await liveSession(id).refreshBaseSystemPrompt();
+							return { content: [{ type: "text", text: "Context refreshed." }] };
+						},
+					},
+				],
+			}),
+		);
+		const session = liveSession(id);
+		const originalBlocks = [...session.baseSystemPrompt];
+		await session.sessionManager.flush();
+		const before = await sessionInitRecords(spawned.sessionFile);
+		const originalSources = session.systemPromptSources?.sources;
+		if (!originalSources?.length) throw new Error("Expected the spawn's instruction and skill sources");
+		expect(before.at(-1)?.systemPromptSources).toEqual(originalSources);
+
+		env.turns = { ...env.turns, wakeToolCall: { name: "refresh_context", arguments: {} } };
+		const request = await env.wake(session, id);
+		expect(request.system.at(-1)).toBe("Extension policy for this turn.");
+		expect(env.requests.at(-1)?.system).toEqual(request.system);
+		expect(session.baseSystemPrompt).not.toEqual(originalBlocks);
+		const matched = promptSourcesForBlocks(originalBlocks, session.systemPromptSources);
+		if (!matched) throw new Error("Expected the mid-turn build's source metadata");
+		expect(matched.length).toBeGreaterThan(0);
+		expect(matched.length).toBeLessThan(originalSources.length);
+		await session.sessionManager.flush();
+		const after = await sessionInitRecords(spawned.sessionFile);
+		expect(after).toHaveLength(before.length);
+		expect(after.at(-1)?.systemPromptSources).toEqual(originalSources);
 	} finally {
 		await env.close();
 	}

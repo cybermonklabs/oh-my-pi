@@ -1429,6 +1429,8 @@ interface ToolCommandMountNoticePreview {
 interface PromptListing {
 	readonly toolNames: readonly string[];
 	readonly toolCommandNames: ReadonlySet<string>;
+	/** Committed catalog and route blocks, for per-turn overrides that keep only part of the base. */
+	readonly toolCommandBlocks?: ReadonlyMap<string, Iterable<string>>;
 	/**
 	 * The skills a prompt whose bytes the branch stores lists ({@link SessionTools.#storedPrompt}), each with the
 	 * description it gives. Undefined for one it does not store, which lists {@link SessionTools.promptSkills}.
@@ -1680,7 +1682,7 @@ export class SessionTools {
 	 */
 	#turnSystemPromptOverride: string[] | undefined;
 	/** The latest per-turn override and the base its hook was given; kept after the turn ends. */
-	#lastTurnSystemPromptOverride: { prompt: string[]; base: string[] } | undefined;
+	#lastTurnSystemPromptOverride: { prompt: string[]; base: string[]; listing: PromptListing } | undefined;
 	#lastAppliedToolSignature: string | undefined;
 	/** Tool signature matching the startup `baseSystemPrompt`, used by no-op reconciles before the first commit. */
 	#initialToolSignature: string | undefined;
@@ -2056,7 +2058,20 @@ export class SessionTools {
 	 */
 	setTurnSystemPromptOverride(prompt: string[], base: string[]): void {
 		this.#turnSystemPromptOverride = prompt;
-		this.#lastTurnSystemPromptOverride = { prompt, base };
+		const known = new Set<string>();
+		const listing = this.#basePromptListing;
+		if (base.every(block => prompt.some(part => part.includes(block)))) {
+			for (const name of listing.toolCommandNames) known.add(name);
+		} else if (listing.toolCommandBlocks) {
+			for (const [block, names] of listing.toolCommandBlocks) {
+				if (prompt.some(part => part.includes(block))) for (const name of names) known.add(name);
+			}
+		}
+		this.#lastTurnSystemPromptOverride = {
+			prompt,
+			base,
+			listing: { ...this.#startupListing, toolCommandNames: known },
+		};
 		this.#host.agent.setSystemPrompt(prompt);
 	}
 
@@ -3413,6 +3428,10 @@ export class SessionTools {
 		const tools = selectedTools.map(tool => this.#wrapToolForAcpPermission(tool));
 
 		const previousMounted = new Set(this.#toolCommands?.mountedNames ?? []);
+		// A later MCP/tool refresh must not uninstall commands that still owe the hold's refusal.
+		for (const name of previousMounted) {
+			if (this.#heldSettingsRebuild?.disabledTools.has(name)) mountNames.add(name);
+		}
 		const previousActiveToolNames = this.getActiveToolNames();
 		const previousEnabledToolNames = this.#enabledToolNames;
 		const previousEvalBoundNames = this.#evalBoundNames;
@@ -3662,15 +3681,27 @@ export class SessionTools {
 		toolCommandCatalogNames: readonly string[] | undefined,
 	): void {
 		const stored = this.#storedPrompt(systemPromptDigest(this.#baseSystemPrompt));
-		this.#basePromptListing = stored
-			? storedPromptListing(stored)
-			: {
-					toolNames: [...toolNames],
-					toolCommandNames: new Set([
-						...(toolCommandCatalogNames ?? []),
-						...this.#routedSummaryToolCommandNames(),
-					]),
-				};
+		if (stored) {
+			this.#basePromptListing = storedPromptListing(stored);
+		} else {
+			const routed = this.#routedSummaryToolCommandNames();
+			const names = new Set([...(toolCommandCatalogNames ?? []), ...routed]);
+			const catalogBlock = this.#baseSystemPrompt.find(block => block.includes("# Tool Commands"));
+			const routeBlock = this.#baseSystemPrompt.find(block => block.startsWith("<project-context>"));
+			let blocks: Map<string, Iterable<string>> | undefined;
+			if (catalogBlock !== undefined && toolCommandCatalogNames?.length) {
+				blocks = new Map([[catalogBlock, toolCommandCatalogNames]]);
+			}
+			if (routeBlock !== undefined && routed.size > 0) {
+				blocks ??= new Map();
+				blocks.set(routeBlock, routeBlock === catalogBlock ? names : routed);
+			}
+			this.#basePromptListing = {
+				toolNames: [...toolNames],
+				toolCommandNames: names,
+				toolCommandBlocks: blocks,
+			};
+		}
 		this.#recordPromptRoster(this.#basePromptListing.toolNames);
 	}
 
@@ -4549,12 +4580,12 @@ export class SessionTools {
 	}
 
 	/**
-	 * What a request's prompt tells the model of. A per-turn override is not credited with a later rebuilt base's
-	 * catalog: it stands in for the startup prompt, and each change since reaches the model as a notice.
+	 * What a request's prompt tells the model of. An override keeps only commands whose committed catalog or
+	 * route block it still carries; later base rebuilds cannot credit it with commands it never sent.
 	 */
 	#promptListing(systemPrompt: readonly string[]): PromptListing {
 		if (systemPrompt !== this.#baseSystemPrompt && systemPrompt === this.#lastTurnSystemPromptOverride?.prompt) {
-			return this.#startupListing;
+			return this.#lastTurnSystemPromptOverride.listing;
 		}
 		return this.#basePromptListing;
 	}

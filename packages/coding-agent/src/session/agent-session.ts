@@ -9044,7 +9044,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const persistedItems = init.workPoolYieldItems ?? [];
 		const blocksEqual =
 			base.length === init.systemPrompt.length && base.every((block, index) => block === init.systemPrompt[index]);
-		const sources = promptSourcesForBlocks(base, state.sources);
+		const matchedSources = promptSourcesForBlocks(base, state.sources);
+		// A mid-turn commit can describe other bytes than an override's unchanged base.
+		// Keep that base's stored attribution instead of replacing it with a partial match.
+		const sources = blocksEqual && matchedSources !== state.sources?.sources ? undefined : matchedSources;
 		if (
 			blocksEqual &&
 			(sources === undefined || Bun.deepEquals(sources, init.systemPromptSources)) &&

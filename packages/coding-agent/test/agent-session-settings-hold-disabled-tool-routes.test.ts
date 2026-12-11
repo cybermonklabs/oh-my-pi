@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CursorExecHandlers } from "@oh-my-pi/pi-coding-agent/cursor";
@@ -52,6 +53,8 @@ interface HeldSwitchRun {
 	toolNames?: string[];
 	/** The UI that answers approval prompts; without it the session has none. */
 	ui?: ExtensionUIContext;
+	/** Load the SDK's lazy Cursor bridge on a Cursor request before the held settings switch. */
+	initializeCursorBridge?: boolean;
 	/** The gateway's reply to its `turn`th request. */
 	reply(turn: number): Response;
 	/** Runs once the switch is held. */
@@ -70,7 +73,7 @@ describe("a tool a held settings change disables, reached other than by a direct
 	async function withHeldSwitch(
 		before: string,
 		after: string,
-		{ toolNames, ui, reply, run }: HeldSwitchRun,
+		{ toolNames, ui, initializeCursorBridge, reply, run }: HeldSwitchRun,
 	): Promise<MessagesRequest[]> {
 		using dir = TempDir.createSync("@pi-settings-hold-disabled-tool-routes-");
 		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
@@ -94,6 +97,24 @@ describe("a tool a held settings change disables, reached other than by a direct
 			skills: [],
 		});
 		try {
+			if (initializeCursorBridge) {
+				const cursor = getBundledModel("cursor", "composer-1.5");
+				if (!cursor) throw new Error("Expected the bundled Cursor model");
+				authStorage.keys.setRuntime("cursor", "test-key");
+				let captured: CursorExecHandlers | undefined;
+				const stream = vi.spyOn(session.agent, "streamFn").mockImplementation((_model, _context, options) => {
+					captured = options?.cursorExecHandlers as CursorExecHandlers | undefined;
+					throw new Error("Captured the lazy Cursor bridge before transport");
+				});
+				try {
+					await session.setModel(cursor);
+					await session.prompt("Initialize the Cursor bridge.");
+					if (!captured) throw new Error("Expected Cursor to load the SDK bridge");
+				} finally {
+					stream.mockRestore();
+					await session.setModel(model);
+				}
+			}
 			if (ui) {
 				await initializeExtensions(session, {
 					reportSendError: () => {},
@@ -237,9 +258,10 @@ describe("a tool a held settings change disables, reached other than by a direct
 	it("refuses a Cursor bridge call to it with the reason a direct call gets", async () => {
 		let result: ToolResultMessage | undefined;
 		await withHeldSwitch(MNEMOPI_ON, MNEMOPI_OFF, {
+			initializeCursorBridge: true,
 			reply: turn => answer(turn, { cacheWriteTokens: 100 }),
 			run: async session => {
-				// Each provider call gets the session's Cursor exec bridge, through which Cursor's MCP frames call tools.
+				// A bridge loaded by a Cursor request remains available to subsequent provider calls.
 				const stream = vi.spyOn(session.agent, "streamFn");
 				await session.prompt("go on");
 				const handlers = stream.mock.calls[0]?.[2]?.cursorExecHandlers as CursorExecHandlers | undefined;

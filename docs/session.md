@@ -579,6 +579,8 @@ Older files store one joined string, which is read as a single block.
 `systemPromptSources` attributes instruction files and skills only to unchanged blocks at their built indexes.
 A rebuild without source metadata keeps the stored attribution when every block is unchanged, including
 when work-pool items change; changed blocks without replacement metadata drop the old attribution.
+If filtering a later build for other bytes drops ranges, a per-turn override that still sends the stored
+base keeps that base's attribution instead of replacing it with the partial match.
 Source-only changes are compared by value, so unchanged paths and ranges do not add duplicate records.
 `spawnSpec` (absent from older files and `/tan` clones) records, as plain data
 with a version `v`, the inputs the subagent was spawned with: the exact model it started on, its
