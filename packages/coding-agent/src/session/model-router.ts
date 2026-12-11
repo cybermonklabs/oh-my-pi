@@ -107,13 +107,23 @@ export interface CoolingRoute {
 	cause: string | undefined;
 }
 
+/** A candidate the effort cap passed over before the one that serves: its route and the reason naming the cap. */
+export interface CappedRoute {
+	route: string;
+	reason: string;
+}
+
 export type RouteAnswer<T extends RouteCandidate> =
-	/** `passedOver`: why the first candidate passed over did not serve (no credential, spent usage, a cooldown). */
-	| { kind: "model"; candidate: T; apiKey: string | undefined; passedOver?: string }
+	/**
+	 * `passedOver`: why the first candidate passed over did not serve (no credential, spent usage, a cooldown, the
+	 * effort cap). `capped`: each candidate the effort cap passed over before `candidate`, in order, that first one
+	 * included when the cap passed it over.
+	 */
+	| { kind: "model"; candidate: T; apiKey: string | undefined; passedOver?: string; capped?: readonly CappedRoute[] }
 	| { kind: "wait"; cooling: CoolingRoute }
 	| { kind: "blocked"; cooling: CoolingRoute }
-	/** `passedOver`, with `keyless` only: as a model answer's, for the keyless candidate a host serves. */
-	| { kind: "none"; keyless?: readonly T[]; passedOver?: string }
+	/** `passedOver` and `capped`, with `keyless` only: as a model answer's, for the keyless candidate a host serves. */
+	| { kind: "none"; keyless?: readonly T[]; passedOver?: string; capped?: readonly CappedRoute[] }
 	| { kind: "aborted" };
 
 /** What a run asks the router: see the module's doc comment. */
@@ -342,6 +352,9 @@ export class ModelRouter {
 		const passOver = (reason: string): void => {
 			passedOver ??= reason;
 		};
+		// Each candidate the effort cap passed over, once per route: a route change records each one.
+		const capped: CappedRoute[] = [];
+		const cappedSoFar = (): readonly CappedRoute[] | undefined => (capped.length > 0 ? capped : undefined);
 		const cooling = (candidate: T): boolean => {
 			const found = this.cooldownOf(candidate);
 			if (!found) return false;
@@ -356,7 +369,7 @@ export class ModelRouter {
 			if (request.key === false) {
 				// The host's test may have awaited: a cooldown recorded meanwhile passes the candidate over.
 				if (cooling(candidate)) return undefined;
-				return { kind: "model", candidate, apiKey: undefined, passedOver };
+				return { kind: "model", candidate, apiKey: undefined, passedOver, capped: cappedSoFar() };
 			}
 			// A key read that rejects or throws (a pooled key lookup refused) passes the candidate over like no key.
 			const apiKey = await abortable(
@@ -374,7 +387,7 @@ export class ModelRouter {
 				keyless.push(candidate);
 				return undefined;
 			}
-			return { kind: "model", candidate, apiKey, passedOver };
+			return { kind: "model", candidate, apiKey, passedOver, capped: cappedSoFar() };
 		};
 		// Candidates at their usage reserve serve only when no candidate past them can (`admits` answers "reserve").
 		const reserved: T[] = [];
@@ -384,6 +397,8 @@ export class ModelRouter {
 			const overCap = this.#overEffortCap(request, candidate);
 			if (overCap) {
 				passOver(overCap);
+				const route = formatModelStringWithRouting(candidate.model);
+				if (!capped.some(entry => entry.route === route)) capped.push({ route, reason: overCap });
 				continue;
 			}
 			if (cooling(candidate)) continue;
@@ -406,7 +421,7 @@ export class ModelRouter {
 			if (answer) return answer;
 		}
 		const answer = this.#waitOrBlock(soonest, keyless);
-		return answer.kind === "none" && answer.keyless ? { ...answer, passedOver } : answer;
+		return answer.kind === "none" && answer.keyless ? { ...answer, passedOver, capped: cappedSoFar() } : answer;
 	}
 
 	/**

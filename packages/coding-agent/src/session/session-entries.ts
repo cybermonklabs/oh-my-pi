@@ -355,12 +355,17 @@ export interface ModelChangeEntry extends SessionEntryBase {
 }
 
 /**
- * Whether the router wrote `entry` for its route: a move to a fallback (flagged `resolvedModelIsFallback`) or the
- * return to the requested model ({@link ModelChangeEntry.fallbackReturn}). Restores pass over these, so the requested
- * model's own entry, under its own role, decides what a resumed or revived session uses.
+ * Whether the router wrote `entry` for its route: under the fallback role ({@link EPHEMERAL_MODEL_CHANGE_ROLE}), a
+ * move to a fallback (flagged `resolvedModelIsFallback`) or the return to the requested model
+ * ({@link ModelChangeEntry.fallbackReturn}). Restores pass over these, so the requested model's own entry, under its
+ * own role, decides what a resumed or revived session uses. A flagged entry of another role (an older build's
+ * startup replacement under the role it was started for) is no router record: restores read it as before.
  */
 export function isRouterModelChange(entry: ModelChangeEntry): boolean {
-	return entry.resolvedModelIsFallback === true || entry.fallbackReturn === true;
+	return (
+		entry.role === EPHEMERAL_MODEL_CHANGE_ROLE &&
+		(entry.resolvedModelIsFallback === true || entry.fallbackReturn === true)
+	);
 }
 
 /** Agent sampling knobs that users can override for one session. */
