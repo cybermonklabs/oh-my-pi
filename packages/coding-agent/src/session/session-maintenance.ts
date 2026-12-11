@@ -1521,6 +1521,7 @@ export class SessionMaintenance {
 		onCommitted?: () => void,
 		memoryRefusals: DispatchRefusalRecord = recordDispatchRefusal(undefined),
 	): Promise<CompactionResult> {
+		if (memoryRefusals.refusal) throw memoryRefusals.refusal.error;
 		const ownsCompactionController = retryController === undefined;
 		if (
 			this.#handoffCleanup ||
@@ -1908,6 +1909,9 @@ export class SessionMaintenance {
 						compactionCandidates,
 						memoryRefusals,
 					);
+					// Every primary request has settled. A record on a resolved result belongs only to the
+					// optional display summary, not to the commit or its observers.
+					if (memoryRefusals.refusal) memoryRefusals = recordDispatchRefusal(undefined);
 					summary = result.summary;
 					shortSummary = result.shortSummary;
 					firstKeptEntryId = result.firstKeptEntryId;
@@ -1963,7 +1967,8 @@ export class SessionMaintenance {
 			};
 			options?.onComplete?.(compactionResult);
 			return finish(compactionResult);
-		} catch (error) {
+		} catch (caught) {
+			const error = compactionCommitted ? caught : memoryRefusals.outcome(caught);
 			manualCompactionError = error;
 			const err = toError(error);
 			if (error instanceof ManualCompactionNoOpError) rejectedAsNoOp = true;
@@ -2000,7 +2005,12 @@ export class SessionMaintenance {
 					throw fallbackError;
 				}
 			}
-			options?.onError?.(err);
+			try {
+				options?.onError?.(err);
+			} catch (observerError) {
+				if (compactionCommitted || memoryRefusals.refusal === undefined) throw observerError;
+				logger.warn("Manual compaction error callback failed after a memory refusal", { error: observerError });
+			}
 			throw error;
 		} finally {
 			if (ownsCompactionController) {
@@ -2011,7 +2021,7 @@ export class SessionMaintenance {
 						manualCompactionResult,
 						manualCompactionError,
 						compactionAbortController.signal.aborted,
-						memoryRefusals,
+						compactionCommitted ? undefined : memoryRefusals,
 					);
 				}
 				if (this.#compactionAbortController === compactionAbortController) {
@@ -2052,12 +2062,11 @@ export class SessionMaintenance {
 		result: CompactionResult | undefined,
 		error: unknown,
 		signalAborted: boolean,
-		refusals: DispatchRefusalRecord,
+		refusals: DispatchRefusalRecord | undefined,
 	): Promise<void> {
-		const refused = refusals.refusal !== undefined;
-		if (result && !refused)
-			return this.#emitLifecycleEvent({ type: "manual_compaction_end", result, aborted: false }, false);
-		const failure = refusals.outcome(error);
+		const refused = refusals?.refusal !== undefined;
+		if (result) return this.#emitLifecycleEvent({ type: "manual_compaction_end", result, aborted: false }, false);
+		const failure = refusals ? refusals.outcome(error) : error;
 		const errorMessage =
 			failure instanceof Error ? failure.message : failure === undefined ? "Compaction failed" : String(failure);
 		if (!refused && failure instanceof ManualCompactionNoOpError) {
@@ -4105,7 +4114,9 @@ export class SessionMaintenance {
 		precomputedCandidates: Model[] | undefined,
 		memoryRefusals: DispatchRefusalRecord,
 	): Promise<CompactionResult> {
+		if (memoryRefusals.refusal) throw memoryRefusals.refusal.error;
 		const memoryReady = await this.#host.prepareMemoryRequest(signal, memoryRefusals.refuse);
+		if (memoryRefusals.refusal) throw memoryRefusals.refusal.error;
 		const candidates =
 			precomputedCandidates ?? this.#getCompactionModelCandidates(this.#host.modelRegistry.getAvailable());
 		const telemetry = resolveTelemetry(this.#host.agent.telemetry, this.#host.sessionId());
@@ -4119,7 +4130,9 @@ export class SessionMaintenance {
 			let candidate: Model | undefined;
 			try {
 				candidate = await this.#host.chooseSideRoute(candidates, signal, triedRoutes);
+				if (memoryRefusals.refusal) throw memoryRefusals.refusal.error;
 			} catch (error) {
+				if (memoryRefusals.refusal) throw memoryRefusals.refusal.error;
 				if (signal.aborted) throw error;
 				cooling = error;
 				break;
@@ -4127,6 +4140,7 @@ export class SessionMaintenance {
 			if (!candidate) break;
 			triedRoutes.add(formatModelStringWithRouting(candidate));
 			const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
+			if (memoryRefusals.refusal) throw memoryRefusals.refusal.error;
 			if (!apiKey) continue;
 			if (
 				nativeCompactionFailure &&
@@ -5690,7 +5704,8 @@ export class SessionMaintenance {
 			!suppressContinuation && options.autoContinue !== false && compactionSettings.autoContinue !== false;
 		const startIndex = options.methodIndex ?? 0;
 		// The pass's record, made by its first frame, above its memory admissions, candidates and methods.
-		const memoryRefusals = options.memoryRefusals ?? recordDispatchRefusal(undefined);
+		let memoryRefusals = options.memoryRefusals ?? recordDispatchRefusal(undefined);
+		if (memoryRefusals.refusal) throw memoryRefusals.refusal.error;
 		let methodIndex = -1;
 		let method: CompactionMethod | undefined;
 		for (let index = startIndex; index < methods.length; index++) {
@@ -6367,7 +6382,9 @@ export class SessionMaintenance {
 					let candidate: Model | undefined;
 					try {
 						candidate = await this.#host.chooseSideRoute(candidates, autoCompactionSignal, triedRoutes);
+						if (memoryRefusals.refusal) throw memoryRefusals.refusal.error;
 					} catch (error) {
+						if (memoryRefusals.refusal) throw memoryRefusals.refusal.error;
 						if (autoCompactionSignal.aborted) throw error;
 						lastError ??= error;
 						break;
@@ -6375,6 +6392,7 @@ export class SessionMaintenance {
 					if (!candidate) break;
 					triedRoutes.add(formatModelStringWithRouting(candidate));
 					const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
+					if (memoryRefusals.refusal) throw memoryRefusals.refusal.error;
 					if (!apiKey) continue;
 					if (
 						nativeCompactionFailure &&
@@ -6387,10 +6405,12 @@ export class SessionMaintenance {
 					let attempt = 0;
 					while (true) {
 						try {
+							if (memoryRefusals.refusal) throw memoryRefusals.refusal.error;
 							const memoryReady = await this.#host.prepareMemoryRequest(
 								autoCompactionSignal,
 								memoryRefusals.refuse,
 							);
+							if (memoryRefusals.refusal) throw memoryRefusals.refusal.error;
 							compactResult = await compact(
 								this.#host.obfuscatePreparationForProvider(preparation),
 								candidate,
@@ -6439,6 +6459,9 @@ export class SessionMaintenance {
 									completeImpl: this.#completeOnSideStream,
 								},
 							);
+							// A resolved primary has no outstanding writer: only its optional display
+							// summary can have refused. Later methods and commit observers own new work.
+							if (memoryRefusals.refusal) memoryRefusals = recordDispatchRefusal(undefined);
 							break;
 						} catch (error) {
 							// A memory refusal this pass recorded is final: no retry and no other candidate sends the
@@ -6733,17 +6756,25 @@ export class SessionMaintenance {
 					memoryRefusals,
 				});
 			}
-			await this.#emitLifecycleEvent(
-				{
-					type: "auto_compaction_end",
-					action,
-					result: undefined,
-					aborted: false,
-					willRetry: false,
-					errorMessage: contextErrorMessage,
-				},
-				options.detachPostCommit === true,
-			);
+			try {
+				await this.#emitLifecycleEvent(
+					{
+						type: "auto_compaction_end",
+						action,
+						result: undefined,
+						aborted: false,
+						willRetry: false,
+						errorMessage: contextErrorMessage,
+					},
+					options.detachPostCommit === true,
+				);
+			} catch (notificationError) {
+				if (memoryRefusals.refusal === undefined) throw notificationError;
+				logger.warn("Automatic compaction end notification failed after a memory refusal", {
+					error: notificationError,
+				});
+				throw memoryRefusals.refusal.error;
+			}
 		} finally {
 			if (this.#autoCompactionAbortController === autoCompactionAbortController) {
 				this.#autoCompactionAbortController = undefined;

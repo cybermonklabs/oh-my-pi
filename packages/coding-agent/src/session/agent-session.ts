@@ -12964,7 +12964,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (idleSteer) {
 			await this.steer(text, options?.images, {
 				attribution: options?.attribution,
-				origin: options?.origin,
+				origin: options?.origin ?? (options?.synthetic === true ? "inside" : undefined),
 				holdUntilNextRun: true,
 				queueId: idleSteer.queueId,
 				onTaken: idleSteer.onTaken,

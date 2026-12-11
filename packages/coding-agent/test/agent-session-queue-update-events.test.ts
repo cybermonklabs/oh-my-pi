@@ -1132,6 +1132,60 @@ describe("AgentSession queue_update events", () => {
 			expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
 		});
 
+		it.each([
+			["automatic synthetic input", undefined, true, false],
+			["explicit outside synthetic input", "outside", true, true],
+			["explicit inside synthetic input", "inside", true, false],
+			["ordinary unflagged input", undefined, false, true],
+		] as const)("preserves a held idle steer's provenance for %s", async (_label, origin, synthetic, released) => {
+			const { target, calls } = await refuseSteer();
+			let held = 0;
+			let taken = 0;
+			await target.prompt("held provenance steer", {
+				origin,
+				synthetic,
+				attribution: "agent",
+				streamingBehavior: "steer",
+				idleSteer: {
+					queueId: "held-provenance-steer",
+					onTaken: () => {
+						taken++;
+					},
+					onHeld: () => {
+						held++;
+					},
+				},
+			});
+			expect({ held, taken, calls: calls.length }).toEqual({ held: 1, taken: 0, calls: 1 });
+			await target.deliverIrcMessage({
+				id: "idle-steer-provenance-wake",
+				from: "peer",
+				to: MAIN_AGENT_ID,
+				body: "automatic provenance wake",
+				ts: Date.now(),
+			});
+			await target.waitForIdle();
+			expect({
+				delivered: recordedInput(target, "held provenance steer"),
+				carried: occurrences(calls.slice(1).flat(), "use tabs") > 0,
+				...steerState(target),
+				held,
+				taken,
+			}).toEqual({
+				delivered: [{ role: "user", attribution: "agent", userInitiated: undefined }],
+				carried: released,
+				queued: released ? [] : ["use tabs"],
+				recorded: released ? 1 : 0,
+				held: 1,
+				taken: 1,
+			});
+			await target.prompt("Outside input after provenance steering.", { origin: "outside" });
+			await target.waitForIdle();
+			await target.prompt("No duplicate retained input after provenance steering.");
+			await target.waitForIdle();
+			expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
+		});
+
 		for (const via of ["prompt", "custom prompt", "custom message", "extension user message"] as const) {
 			it.each([
 				["outside", "outside"],

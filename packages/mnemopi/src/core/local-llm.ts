@@ -171,7 +171,7 @@ export async function callConfiguredCompletion(
 ): Promise<string | null> {
 	const completion = activeCustomCompletion();
 	if (completion !== undefined) {
-		const raw = await completion(prompt, {
+		const completionOptions: MnemopiLlmCompleteOptions = {
 			maxTokens: opts.maxTokens ?? llmMaxTokens(),
 			temperature,
 			timeout: opts.timeout,
@@ -180,8 +180,13 @@ export async function callConfiguredCompletion(
 			task: opts.task,
 			beforeDispatch: activeDispatchHold(),
 			onDispatchRefusal: opts.onDispatchRefusal,
-		});
-		return typeof raw === "string" ? raw : null;
+		};
+		try {
+			const raw = await completion(prompt, completionOptions);
+			return typeof raw === "string" ? raw : null;
+		} catch {
+			return null;
+		}
 	}
 	const model = activePiAiModel();
 	if (model === undefined) {

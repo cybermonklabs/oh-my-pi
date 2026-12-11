@@ -12,6 +12,7 @@ import {
 } from "@oh-my-pi/pi-mnemopi/core/llm-backends";
 import {
 	buildHostPrompt,
+	callConfiguredCompletion,
 	callRemoteLlm,
 	chunkMemoriesByBudget,
 	cleanOutput,
@@ -294,6 +295,116 @@ describe("local LLM TypeScript port", () => {
 		}
 	});
 
+	for (const failure of ["synchronous throw", "asynchronous rejection"] as const) {
+		it.each(completionRefusals)(
+			`stops later chunks and reduction after a configured completion reports %s then fails by ${failure}`,
+			async (_kind, refusal) => {
+				const invoked: string[] = [];
+				const sent: string[] = [];
+				const reported: unknown[] = [];
+				let refused = false;
+				const hold: DispatchHold = () => {
+					if (refused || sent.length !== 1) return;
+					refused = true;
+					throw refusal;
+				};
+				const scope = {
+					beforeDispatch: hold,
+					llm: {
+						complete: (
+							prompt: string,
+							opts?: { beforeDispatch?: DispatchHold; onDispatchRefusal?: (error: unknown) => void },
+						) => {
+							invoked.push(summaryPart(prompt));
+							try {
+								opts?.beforeDispatch?.();
+							} catch (error) {
+								reported.push(error);
+								opts?.onDispatchRefusal?.(error);
+								const cleanupError = new Error("custom completion cleanup failed");
+								if (failure === "synchronous throw") throw cleanupError;
+								return Promise.reject(cleanupError);
+							}
+							sent.push(summaryPart(prompt));
+							return summaryReply(prompt);
+						},
+					},
+				};
+				const run = () => withMnemopiRuntimeOptions(scope, () => summarizeMemories(CHUNKED_MEMORIES));
+				const summary = await run().catch(error => ({ unexpectedRejection: error }));
+				expect({ summary, invoked, sent, reported }).toEqual({
+					summary: null,
+					invoked: ["alpha", "beta"],
+					sent: ["alpha"],
+					reported: [refusal],
+				});
+				invoked.length = 0;
+				sent.length = 0;
+				expect({ summary: await run(), invoked, sent }).toEqual({
+					summary: "final summary",
+					invoked: ["alpha", "beta", "gamma", "reduction"],
+					sent: ["alpha", "beta", "gamma", "reduction"],
+				});
+			},
+		);
+
+		it(`reduces later chunks after an ordinary configured completion ${failure} without a refusal (control)`, async () => {
+			const invoked: string[] = [];
+			let failed = false;
+			const scope = {
+				llm: {
+					complete: (prompt: string) => {
+						invoked.push(summaryPart(prompt));
+						if (!failed) {
+							failed = true;
+							const error = new Error("custom completion unavailable");
+							if (failure === "synchronous throw") throw error;
+							return Promise.reject(error);
+						}
+						if (summaryPart(prompt) === "reduction") {
+							expect(prompt).not.toContain("summary of alpha");
+							expect(prompt).toContain("summary of beta");
+							expect(prompt).toContain("summary of gamma");
+						}
+						return summaryReply(prompt);
+					},
+				},
+			};
+			const summary = await withMnemopiRuntimeOptions(scope, () => summarizeMemories(CHUNKED_MEMORIES)).catch(
+				error => ({ unexpectedRejection: error }),
+			);
+			expect({ summary, invoked }).toEqual({
+				summary: "final summary",
+				invoked: ["alpha", "beta", "gamma", "reduction"],
+			});
+			expect(await withMnemopiRuntimeOptions(scope, () => complete("gamma: later valid call"))).toBe(
+				"summary of gamma",
+			);
+		});
+	}
+
+	it("does not swallow option getter failures as custom invocation misses", async () => {
+		const configurationFailure = new Error("maxTokens configuration getter failed");
+		let invoked = 0;
+		const pending = withMnemopiRuntimeOptions(
+			{
+				llm: {
+					complete: () => {
+						invoked++;
+						return "must not be called";
+					},
+				},
+			},
+			() =>
+				callConfiguredCompletion("configuration control", 0.3, {
+					get maxTokens(): number {
+						throw configurationFailure;
+					},
+				}),
+		);
+		expect(await pending.catch(error => error)).toBe(configurationFailure);
+		expect(invoked).toBe(0);
+	});
 	// Failure mode: the host backend is handed the instance's hold and a channel for the refusals it meets
 	// (`opts.onDispatchRefusal`). It reports the refusal there and returns null, and summarizeMemories() went on to its
 	// later chunks and to the reduction, which the hold then admitted. A later call is a new request.

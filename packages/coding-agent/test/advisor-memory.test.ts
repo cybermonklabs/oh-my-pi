@@ -2,13 +2,15 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTes
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Agent, type AgentMessage, type StreamFn } from "@oh-my-pi/pi-agent-core";
-import { shouldUseAnthropicNativeCompaction } from "@oh-my-pi/pi-agent-core/compaction";
+import { type CompactionResult, shouldUseAnthropicNativeCompaction } from "@oh-my-pi/pi-agent-core/compaction";
+import { agentPauseGate } from "@oh-my-pi/pi-agent-core/pause";
 import {
 	type AssistantMessage,
 	type Context,
 	type DispatchHold,
 	type LiveSteerClaim,
 	type Model,
+	type SimpleStreamOptions,
 	streamSimple,
 } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
@@ -321,13 +323,16 @@ describe("advisor memory context", () => {
 	function captureMemoryRequests(
 		hooks: {
 			beforeNative?: (context: Context) => Promise<void>;
-			respond?: () => Promise<MockResponse | undefined>;
+			beforeDispatch?: (context: Context, options?: SimpleStreamOptions) => Promise<void>;
+			respond?: (context: Context, options?: SimpleStreamOptions) => Promise<MockResponse | undefined>;
 			onRequest?: (request: string) => void;
 		} = {},
 	): string[] {
 		const requests: string[] = [];
 		const answer: MockResponse = { content: [{ type: "text", text: "## Goal\n\nKeep the current task." }] };
-		const mock = createMockModel({ handler: async () => (await hooks.respond?.()) ?? answer });
+		const mock = createMockModel({
+			handler: async (context, options) => (await hooks.respond?.(context, options)) ?? answer,
+		});
 		const factory = settingsStream.createSettingsAwareStreamFn;
 		vi.spyOn(settingsStream, "createSettingsAwareStreamFn").mockImplementation((settings, _base, slow) =>
 			factory(
@@ -338,6 +343,7 @@ describe("advisor memory context", () => {
 						// The real provider holds the request at its own send.
 						return streamSimple(model, context, { ...options, fetch: globalThis.fetch });
 					}
+					if (hooks.beforeDispatch) await hooks.beforeDispatch(context, options);
 					await dispatchWhenOpen(options?.beforeDispatch, options?.signal, () => {
 						reportDispatch(options?.beforeDispatch);
 						const request = JSON.stringify(context);
@@ -3287,6 +3293,553 @@ describe("advisor memory context", () => {
 		expect(requests.length).toBeGreaterThan(0);
 		for (const request of requests) expect(request).not.toContain("CLEARED-MANUAL-CASCADE-MEMORY");
 	});
+
+	it.each(["accepted primary refusal", "ordinary primary failure (control)"] as const)(
+		"preserves an automatic %s through the real extension handler and onError listener",
+		async kind => {
+			tempDir = TempDir.createSync("@pi-memory-auto-notification-error-");
+			let failing = false;
+			let notify = true;
+			const requests = captureMemoryRequests({
+				respond: async () =>
+					failing ? { stopReason: "error", errorMessage: "400 genuine automatic primary failure" } : undefined,
+			});
+			vi.spyOn(localBackend, "start").mockImplementation(() => {});
+			const handlerFailure = new Error("automatic compaction extension handler failed");
+			const notificationFailure = new Error("automatic compaction error listener failed");
+			const advised = await createAdvisedSession(
+				"local",
+				SessionManager.inMemory(tempDir.path()),
+				undefined,
+				{
+					"compaction.enabled": true,
+					"compaction.asyncEnabled": false,
+					"compaction.methodOrder": ["soft"],
+					"compaction.keepRecentTokens": 1,
+					"compaction.autoContinue": false,
+					"retry.enabled": false,
+				},
+				[
+					pi => {
+						pi.on("auto_compaction_end", () => {
+							if (notify) throw handlerFailure;
+						});
+					},
+				],
+			);
+			session = advised;
+			advised.setAdvisorEnabled(false);
+			const runner = advised.extensionRunner;
+			if (!runner) throw new Error("Expected the real extension runner");
+			const observed: string[] = [];
+			const unsubscribe = runner.onError(event => {
+				if (event.event !== "auto_compaction_end") return;
+				observed.push(event.error);
+				throw notificationFailure;
+			});
+			const originals: unknown[] = [];
+			const refuse = publication.refuseMemoryRequest;
+			vi.spyOn(publication, "refuseMemoryRequest").mockImplementation(onRefusal => {
+				const error = refuse(onRefusal);
+				originals.push(error);
+				return error;
+			});
+			const repair = failingRepair();
+			const warn = vi.spyOn(logger, "warn");
+			try {
+				await advised.prompt("Establish the automatic notification source branch.");
+				await advised.prompt("Leave another turn for automatic notification compaction.");
+				if (kind === "accepted primary refusal") {
+					await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+					repair.failing = true;
+				} else {
+					failing = true;
+				}
+				const outcome = await advised.runIdleCompaction().then(
+					() => ({ rejected: false, reason: undefined }),
+					reason => ({ rejected: true, reason }),
+				);
+				expect(observed).toEqual([handlerFailure.message]);
+				expect(outcome.rejected).toBe(true);
+				if (kind === "accepted primary refusal") {
+					expect(originals).toHaveLength(1);
+					expect(outcome.reason).toBe(originals[0]);
+					expect(warn.mock.calls.some(([, context]) => context?.error === notificationFailure)).toBe(true);
+				} else {
+					expect(originals).toEqual([]);
+					expect(outcome.reason).toBe(notificationFailure);
+				}
+				expect(advised.isCompacting).toBe(false);
+				notify = false;
+				repair.failing = failing = false;
+				const before = requests.length;
+				const messagesBefore = advised.messages.length;
+				const laterPrompt = "A usable answer after the automatic notification failure.";
+				await advised.prompt(laterPrompt);
+				expect(
+					requests
+						.slice(before)
+						.flatMap(request => userTextsIn((JSON.parse(request) as Context).messages))
+						.filter(text => text === laterPrompt),
+				).toEqual([laterPrompt]);
+				expect(
+					advised.messages
+						.slice(messagesBefore)
+						.flatMap(message =>
+							message.role === "assistant" ? [{ stopReason: message.stopReason, content: message.content }] : [],
+						),
+				).toEqual([{ stopReason: "stop", content: [{ type: "text", text: "## Goal\n\nKeep the current task." }] }]);
+				await advised.compact();
+				expect(advised.sessionManager.getBranch().at(-1)?.type).toBe("compaction");
+			} finally {
+				unsubscribe();
+			}
+		},
+	);
+
+	it.each(["committed result", "commit failure", "completion observer failure", "error observer failure"] as const)(
+		"keeps an optional display-summary refusal separate from the manual %s",
+		async ending => {
+			tempDir = TempDir.createSync("@pi-memory-optional-manual-summary-");
+			const live: { session?: AgentSession } = {};
+			let refuseDisplay = false;
+			const originals: unknown[] = [];
+			const refuse = publication.refuseMemoryRequest;
+			vi.spyOn(publication, "refuseMemoryRequest").mockImplementation(onRefusal => {
+				const error = refuse(onRefusal);
+				originals.push(error);
+				return error;
+			});
+			const requests = captureMemoryRequests({
+				beforeDispatch: async (_context, options) => {
+					if (!refuseDisplay || options?.disableReasoning !== true || !live.session) return;
+					refuseDisplay = false;
+					await localBackend.clear(tempDir.path(), tempDir.path(), live.session);
+				},
+			});
+			vi.spyOn(localBackend, "start").mockImplementation(() => {});
+			const advised = await createAdvisedSession("local", SessionManager.inMemory(tempDir.path()), undefined, {
+				"compaction.enabled": true,
+				"compaction.asyncEnabled": false,
+				"compaction.methodOrder": ["soft"],
+				"compaction.keepRecentTokens": 1,
+				"compaction.autoContinue": false,
+				"retry.enabled": false,
+			});
+			session = live.session = advised;
+			advised.setAdvisorEnabled(false);
+			await advised.prompt("Establish the optional-summary source branch.");
+			await advised.prompt("Leave another turn to summarize.");
+			const ends: Array<{ result?: CompactionResult; aborted: boolean; errorMessage?: string }> = [];
+			advised.subscribe(event => {
+				if (event.type === "manual_compaction_end") {
+					ends.push({ result: event.result, aborted: event.aborted, errorMessage: event.errorMessage });
+				}
+			});
+			const genuine = new Error(`genuine ${ending}`);
+			const errorObserverFailure = new Error("genuine optional-summary error observer failure");
+			const observerErrors: Error[] = [];
+			const append = advised.sessionManager.appendCompaction.bind(advised.sessionManager);
+			const committing = vi.spyOn(advised.sessionManager, "appendCompaction").mockImplementation((...args) => {
+				if (ending === "commit failure") throw genuine;
+				return append(...args);
+			});
+			refuseDisplay = true;
+			const outcome = await advised
+				.compact(undefined, {
+					onComplete: () => {
+						if (ending === "completion observer failure" || ending === "error observer failure") throw genuine;
+					},
+					onError: error => {
+						observerErrors.push(error);
+						if (ending === "error observer failure") throw errorObserverFailure;
+					},
+				})
+				.then(
+					result => ({ result }),
+					error => ({ error }),
+				);
+			expect(originals).toHaveLength(1);
+			expect(originals[0]).toMatchObject({ name: "MemoryPublicationError" });
+			expect(advised.isCompacting).toBe(false);
+			if (ending === "committed result") {
+				if (!("result" in outcome)) throw outcome.error;
+				expect(outcome.result.summary).toContain("Keep the current task");
+				expect(outcome.result.shortSummary).toBeUndefined();
+				expect(ends).toEqual([{ result: outcome.result, aborted: false, errorMessage: undefined }]);
+				expect(observerErrors).toEqual([]);
+			} else {
+				expect(outcome).toEqual({ error: ending === "error observer failure" ? errorObserverFailure : genuine });
+				expect(observerErrors).toEqual([genuine]);
+				expect(ends).toEqual([{ result: undefined, aborted: false, errorMessage: genuine.message }]);
+			}
+			committing.mockRestore();
+			const before = requests.length;
+			const messagesBefore = advised.messages.length;
+			const laterPrompt = "A usable session after optional display refusal.";
+			await advised.prompt(laterPrompt);
+			expect(
+				requests
+					.slice(before)
+					.flatMap(request => userTextsIn((JSON.parse(request) as Context).messages))
+					.filter(text => text === laterPrompt),
+			).toEqual([laterPrompt]);
+			expect(
+				advised.messages
+					.slice(messagesBefore)
+					.flatMap(message =>
+						message.role === "assistant" ? [{ stopReason: message.stopReason, content: message.content }] : [],
+					),
+			).toEqual([{ stopReason: "stop", content: [{ type: "text", text: "## Goal\n\nKeep the current task." }] }]);
+		},
+	);
+
+	it.each(["accepted primary refusal", "ordinary primary failure (control)"] as const)(
+		"preserves a manual %s when the real synchronous onError callback throws",
+		async kind => {
+			tempDir = TempDir.createSync("@pi-memory-manual-error-observer-");
+			let failing = false;
+			const requests = captureMemoryRequests({
+				respond: async () =>
+					failing ? { stopReason: "error", errorMessage: "400 genuine primary failure" } : undefined,
+			});
+			vi.spyOn(localBackend, "start").mockImplementation(() => {});
+			const advised = await createAdvisedSession("local", SessionManager.inMemory(tempDir.path()), undefined, {
+				"compaction.enabled": true,
+				"compaction.asyncEnabled": false,
+				"compaction.methodOrder": ["soft"],
+				"compaction.keepRecentTokens": 1,
+				"compaction.autoContinue": false,
+				"retry.enabled": false,
+			});
+			session = advised;
+			advised.setAdvisorEnabled(false);
+			await advised.prompt("Establish the error-observer source branch.");
+			await advised.prompt("Leave another turn for the observer compaction.");
+			const originals: unknown[] = [];
+			const refuse = publication.refuseMemoryRequest;
+			vi.spyOn(publication, "refuseMemoryRequest").mockImplementation(onRefusal => {
+				const error = refuse(onRefusal);
+				originals.push(error);
+				return error;
+			});
+			const repair = failingRepair();
+			if (kind === "accepted primary refusal") {
+				await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+				repair.failing = true;
+			} else {
+				failing = true;
+			}
+			const callbackFailure = new Error("synchronous manual error observer failed");
+			const observed: Error[] = [];
+			const warn = vi.spyOn(logger, "warn");
+			const outcome = await outcomeOf(
+				advised.compact(undefined, {
+					onError: error => {
+						observed.push(error);
+						throw callbackFailure;
+					},
+				}),
+			);
+			expect(observed).toHaveLength(1);
+			if (kind === "accepted primary refusal") {
+				expect(originals).toHaveLength(1);
+				expect(outcome).toBe(originals[0]);
+				expect(observed[0]).toBe(originals[0]);
+				expect(warn.mock.calls.some(([, context]) => context?.error === callbackFailure)).toBe(true);
+			} else {
+				expect(originals).toEqual([]);
+				expect(observed[0]?.message).toContain("genuine primary failure");
+				expect(outcome).toBe(callbackFailure);
+			}
+			expect(advised.isCompacting).toBe(false);
+			repair.failing = failing = false;
+			const before = requests.length;
+			const messagesBefore = advised.messages.length;
+			const laterPrompt = "Later usable session after the real manual callback.";
+			await advised.prompt(laterPrompt);
+			expect(
+				requests
+					.slice(before)
+					.flatMap(request => userTextsIn((JSON.parse(request) as Context).messages))
+					.filter(text => text === laterPrompt),
+			).toEqual([laterPrompt]);
+			expect(
+				advised.messages
+					.slice(messagesBefore)
+					.flatMap(message =>
+						message.role === "assistant" ? [{ stopReason: message.stopReason, content: message.content }] : [],
+					),
+			).toEqual([{ stopReason: "stop", content: [{ type: "text", text: "## Goal\n\nKeep the current task." }] }]);
+			await advised.compact();
+			expect(advised.sessionManager.getBranch().at(-1)?.type).toBe("compaction");
+		},
+	);
+
+	it("reports a later genuine primary failure after an optional-only no-reduction summary", async () => {
+		tempDir = TempDir.createSync("@pi-memory-optional-no-reduction-");
+		const live: { session?: AgentSession } = {};
+		let compacting = false;
+		let refuseDisplay = true;
+		let handoffStarted = false;
+		const originals: unknown[] = [];
+		const refuse = publication.refuseMemoryRequest;
+		vi.spyOn(publication, "refuseMemoryRequest").mockImplementation(onRefusal => {
+			const error = refuse(onRefusal);
+			originals.push(error);
+			return error;
+		});
+		const requests = captureMemoryRequests({
+			beforeDispatch: async (_context, options) => {
+				if (!compacting || !refuseDisplay || options?.disableReasoning !== true || !live.session) return;
+				refuseDisplay = false;
+				await localBackend.clear(tempDir.path(), tempDir.path(), live.session);
+			},
+			respond: async () => {
+				if (!compacting) return undefined;
+				if (handoffStarted)
+					return { stopReason: "error", errorMessage: "400 genuine later handoff primary failure" };
+				return { content: ["oversized summary ".repeat(20_000)] };
+			},
+		});
+		vi.spyOn(localBackend, "start").mockImplementation(() => {});
+		const advised = await createAdvisedSession("local", SessionManager.inMemory(tempDir.path()), undefined, {
+			"compaction.enabled": true,
+			"compaction.asyncEnabled": false,
+			"compaction.methodOrder": ["soft", "handoff"],
+			"compaction.keepRecentTokens": 1,
+			"compaction.autoContinue": false,
+			"compaction.handoffSaveToDisk": false,
+			"retry.enabled": false,
+		});
+		session = live.session = advised;
+		advised.setAdvisorEnabled(false);
+		await advised.prompt("First turn before the no-reduction test.");
+		await advised.prompt("Second turn before the no-reduction test.");
+		const ends: Array<{ action: string; errorMessage?: string; result?: CompactionResult }> = [];
+		advised.subscribe(event => {
+			if (event.type === "auto_compaction_start" && event.action === "handoff") handoffStarted = true;
+			if (event.type === "auto_compaction_end") {
+				ends.push({ action: event.action, errorMessage: event.errorMessage, result: event.result });
+			}
+		});
+		compacting = true;
+		await advised.runIdleCompaction();
+		expect(originals).toHaveLength(1);
+		expect(originals[0]).toMatchObject({ name: "MemoryPublicationError" });
+		expect(ends).toEqual([
+			{
+				action: "context-full",
+				result: undefined,
+				errorMessage: expect.stringContaining("would not reduce context"),
+			},
+			{
+				action: "handoff",
+				result: undefined,
+				errorMessage: expect.stringContaining("genuine later handoff primary failure"),
+			},
+		]);
+		expect(ends[1]?.errorMessage).not.toContain(MEMORY_REFUSAL);
+		expect(advised.sessionManager.getBranch().some(entry => entry.type === "compaction")).toBe(false);
+		expect(advised.isCompacting).toBe(false);
+		compacting = false;
+		const before = requests.length;
+		const messagesBefore = advised.messages.length;
+		const laterPrompt = "A valid later turn after no-reduction fallback.";
+		await advised.prompt(laterPrompt);
+		expect(
+			requests
+				.slice(before)
+				.flatMap(request => userTextsIn((JSON.parse(request) as Context).messages))
+				.filter(text => text === laterPrompt),
+		).toEqual([laterPrompt]);
+		expect(
+			advised.messages
+				.slice(messagesBefore)
+				.flatMap(message =>
+					message.role === "assistant" ? [{ stopReason: message.stopReason, content: message.content }] : [],
+				),
+		).toEqual([{ stopReason: "stop", content: [{ type: "text", text: "## Goal\n\nKeep the current task." }] }]);
+	});
+
+	it.each(["late primary refusal", "ordinary sibling failure (control)", "outer cancellation (control)"] as const)(
+		"joins the real split-summary lifetime for %s before later methods or admissions",
+		async ending => {
+			tempDir = TempDir.createSync("@pi-memory-split-summary-lifetime-");
+			let compacting = false;
+			let summaryEntries = 0;
+			let primarySends = 0;
+			let admissions = 0;
+			let settled = false;
+			const firstSent = Promise.withResolvers<void>();
+			const siblingHeld = Promise.withResolvers<void>();
+			const firstFailed = Promise.withResolvers<void>();
+			const releaseEnd = Promise.withResolvers<void>();
+			const originals: unknown[] = [];
+			const methods: string[] = [];
+			const ends: Array<{ action: string; errorMessage?: string }> = [];
+			const refuse = publication.refuseMemoryRequest;
+			vi.spyOn(publication, "refuseMemoryRequest").mockImplementation(onRefusal => {
+				const error = refuse(onRefusal);
+				originals.push(error);
+				return error;
+			});
+			const requests = captureMemoryRequests({
+				beforeDispatch: async (_context, options) => {
+					if (!compacting || options?.disableReasoning === true || ++summaryEntries !== 2) return;
+					await firstSent.promise;
+					agentPauseGate.pause();
+					siblingHeld.resolve();
+				},
+				onRequest: () => {
+					if (compacting) {
+						primarySends++;
+						firstSent.resolve();
+					}
+				},
+				respond: async () => {
+					if (!compacting) return undefined;
+					if (primarySends === 1) {
+						await siblingHeld.promise;
+						firstFailed.resolve();
+						return { stopReason: "error", errorMessage: "400 original split primary failure" };
+					}
+					if (ending === "ordinary sibling failure (control)") {
+						return { stopReason: "error", errorMessage: "400 second split primary failure" };
+					}
+					return undefined;
+				},
+			});
+			vi.spyOn(localBackend, "start").mockImplementation(() => {});
+			const advised = await createAdvisedSession(
+				"local",
+				SessionManager.inMemory(tempDir.path()),
+				undefined,
+				{
+					"compaction.enabled": true,
+					"compaction.asyncEnabled": false,
+					"compaction.methodOrder": ending === "late primary refusal" ? ["soft", "handoff"] : ["soft"],
+					"compaction.keepRecentTokens": 1,
+					"compaction.autoContinue": false,
+					"compaction.handoffSaveToDisk": false,
+					"retry.enabled": false,
+				},
+				[
+					pi => {
+						pi.on("auto_compaction_end", async event => {
+							if (event.errorMessage?.includes("original split primary failure")) await releaseEnd.promise;
+						});
+					},
+				],
+			);
+			session = advised;
+			advised.setAdvisorEnabled(false);
+			await advised.prompt("History before the split turn.");
+			await advised.prompt("The user prefix of the split turn.");
+			const prepare = SessionMemory.prototype.prepareMemoryRequest;
+			vi.spyOn(SessionMemory.prototype, "prepareMemoryRequest").mockImplementation(
+				function (this: SessionMemory, signal, onRefusal) {
+					if (compacting) admissions++;
+					return prepare.call(this, signal, onRefusal);
+				},
+			);
+			advised.subscribe(event => {
+				if (event.type === "auto_compaction_start") methods.push(event.action);
+				if (event.type === "auto_compaction_end")
+					ends.push({ action: event.action, errorMessage: event.errorMessage });
+			});
+			onTestFinished(() => {
+				agentPauseGate.resume();
+				releaseEnd.resolve();
+			});
+			compacting = true;
+			const pending = (ending === "late primary refusal" ? advised.runIdleCompaction() : advised.compact())
+				.then(
+					result => ({ result }),
+					error => ({ error }),
+				)
+				.finally(() => {
+					settled = true;
+				});
+			try {
+				await siblingHeld.promise;
+				await firstFailed.promise;
+				await flush();
+				const beforeSiblingSettles = {
+					settled,
+					methods: [...methods],
+					ends: ends.length,
+					admissions,
+					primarySends,
+					refusals: originals.length,
+				};
+				if (ending === "outer cancellation (control)") {
+					await advised.abort();
+				} else {
+					if (ending === "late primary refusal") await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+					agentPauseGate.resume();
+				}
+				await flush();
+				releaseEnd.resolve();
+				const outcome = await pending;
+				if (ending === "late primary refusal") {
+					expect(originals[0]).toMatchObject({ name: "MemoryPublicationError" });
+				}
+				expect(beforeSiblingSettles).toEqual({
+					settled: false,
+					methods: ending === "late primary refusal" ? ["context-full"] : [],
+					ends: 0,
+					admissions: 1,
+					primarySends: 1,
+					refusals: 0,
+				});
+				if (ending === "late primary refusal") {
+					expect({ methods, admissions, primarySends }).toEqual({
+						methods: ["context-full"],
+						admissions: 1,
+						primarySends: 1,
+					});
+					expect(ends).toEqual([
+						{ action: "context-full", errorMessage: expect.stringContaining(MEMORY_REFUSAL) },
+					]);
+				} else if (ending === "ordinary sibling failure (control)") {
+					expect(outcome).toMatchObject({
+						error: { message: expect.stringContaining("original split primary failure") },
+					});
+					expect(primarySends).toBe(2);
+					expect(originals).toEqual([]);
+				} else {
+					expect(advised.isCompacting).toBe(false);
+					expect(primarySends).toBe(1);
+					expect(originals).toEqual([]);
+				}
+				expect(advised.isCompacting).toBe(false);
+				agentPauseGate.resume();
+				compacting = false;
+				const before = requests.length;
+				const messagesBefore = advised.messages.length;
+				const laterPrompt = "Valid later use after the split-summary join.";
+				await advised.prompt(laterPrompt);
+				expect(
+					requests
+						.slice(before)
+						.flatMap(request => userTextsIn((JSON.parse(request) as Context).messages))
+						.filter(text => text === laterPrompt),
+				).toEqual([laterPrompt]);
+				expect(
+					advised.messages
+						.slice(messagesBefore)
+						.flatMap(message =>
+							message.role === "assistant" ? [{ stopReason: message.stopReason, content: message.content }] : [],
+						),
+				).toEqual([{ stopReason: "stop", content: [{ type: "text", text: "## Goal\n\nKeep the current task." }] }]);
+			} finally {
+				agentPauseGate.resume();
+				releaseEnd.resolve();
+				await pending;
+			}
+		},
+	);
 
 	// Failure mode: a speculative native compaction that memory refuses at its send marks native compaction failed for
 	// the session, so the next speculation, once memory is republished, summarizes locally instead of natively.
