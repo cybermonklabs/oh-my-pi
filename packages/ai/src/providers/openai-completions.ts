@@ -6,7 +6,14 @@ import { resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { ResolvedOpenAICompat } from "@oh-my-pi/pi-catalog/types";
 import { clinePassClientHeaders } from "@oh-my-pi/pi-catalog/wire/cline-pass";
-import { $env, isRecord, logger, parseStreamingJson, parseStreamingJsonThrottled } from "@oh-my-pi/pi-utils";
+import {
+	$env,
+	isRecord,
+	logger,
+	parseStreamingJson,
+	parseStreamingJsonThrottled,
+	stringifyDeepJson,
+} from "@oh-my-pi/pi-utils";
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
 import { renderDemotedThinking } from "../dialect/demotion";
 import * as AIError from "../error";
@@ -587,10 +594,13 @@ function normalizeStreamingContentText(content: unknown): string {
 	return "";
 }
 
+/** Replayed arguments can nest past the native JSON writer's stack. */
+const TOOL_ARGUMENTS_JSON = { probeDepth: true } as const;
+
 function serializeToolArguments(value: unknown): string {
 	if (value && typeof value === "object" && !Array.isArray(value)) {
 		try {
-			return JSON.stringify(value);
+			return stringifyDeepJson(value, TOOL_ARGUMENTS_JSON) ?? "{}";
 		} catch {
 			return "{}";
 		}
@@ -602,7 +612,7 @@ function serializeToolArguments(value: unknown): string {
 		try {
 			const parsed = JSON.parse(trimmed);
 			if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-				return JSON.stringify(parsed);
+				return stringifyDeepJson(parsed, TOOL_ARGUMENTS_JSON) ?? "{}";
 			}
 		} catch {}
 		return "{}";

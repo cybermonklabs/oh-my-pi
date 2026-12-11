@@ -36,6 +36,7 @@ import {
 	logger,
 	parseImageMetadata,
 	type ServerSentEvent,
+	stringifyDeepJson,
 	stringifyJson,
 	USER_AGENT,
 } from "@oh-my-pi/pi-utils";
@@ -2814,6 +2815,9 @@ function ensureRequiredResponsesReasoningReplay(
 	return changed ? repaired : items;
 }
 
+/** Rebuilt arguments retain bigint-as-string handling at any JSON depth. */
+const REBUILT_ARGUMENTS_JSON = { bigintAsString: true, probeDepth: true } as const;
+
 export function convertResponsesAssistantMessage<TApi extends Api>(
 	assistantMsg: AssistantMessage,
 	model: Model<TApi>,
@@ -2979,7 +2983,7 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
 			call_id: normalized.callId,
 			name: encodeResponsesToolName(functionName, toolNaming),
 			...(block.namespace ? { namespace: block.namespace } : {}),
-			arguments: stringifyJson(block.arguments) ?? "null",
+			arguments: stringifyDeepJson(block.arguments, REBUILT_ARGUMENTS_JSON) ?? "null",
 		});
 	}
 

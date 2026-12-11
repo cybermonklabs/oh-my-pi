@@ -2,6 +2,7 @@ export * from "@oh-my-pi/pi-catalog/effort";
 export * from "@oh-my-pi/pi-catalog/types";
 
 import type { Type } from "@oh-my-pi/omptype";
+import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import type { ToolEffect } from "./tool-effects";
 import type { AnthropicSlowModeHooks } from "./providers/anthropic-slow-mode";
 import type { OpenAIResponsesPrefixStore } from "./providers/openai-responses-prefix";
@@ -1275,6 +1276,14 @@ export interface ImageContent {
 	 * turn differs byte-wise).
 	 */
 	url?: string;
+}
+
+/**
+ * Recognize unchecked image blocks, including persisted blob references.
+ * This checks only the discriminant and string data, not an embedded image's MIME type or bytes.
+ */
+export function isImageBlock(value: unknown): value is { type: "image"; data: string } {
+	return isRecord(value) && value.type === "image" && typeof value.data === "string";
 }
 
 export type ComputerAction =

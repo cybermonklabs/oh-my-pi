@@ -25,6 +25,8 @@ import {
 	parseStreamingJsonThrottled,
 	readSseEvents,
 	runNested,
+	stringifyDeepJson,
+	structuredCloneDeep,
 } from "@oh-my-pi/pi-utils";
 import { NO_AUTH_SENTINEL } from "../auth-retry";
 import { renderDemotedThinking } from "../dialect/demotion";
@@ -756,15 +758,24 @@ const ANTHROPIC_STREAM_ERROR_STATUS: Readonly<Record<string, number>> = {
 };
 
 /**
- * A `rate_limit_error` the API streamed in an `error` frame of a 200 response:
- * the HTTP 429 refusal, which the provider loop below does not send again
- * itself. Turn recovery owns that wait (the wait the message states, its
- * backoff, `retry.maxRetries`, the fallback chain), so each of its attempts is
- * one request; the loop's own backoff would resend the whole request up to
- * {@link PROVIDER_MAX_RETRIES} times against the same per-minute limit first.
- * An HTTP 429 response is not this error and keeps the loop's retry.
+ * A streamed 429, or a 429/529 inside an open message, with the response's headers.
+ * A streamed rate limit belongs to caller recovery, not the provider's retry loop.
+ * An in-message overload stays a 529 until replay-unsafe content makes it a cut
+ * stream instead. Ignored blocks and fallback markers alone do not commit output.
  */
-class AnthropicStreamRateLimitError extends AIError.ProviderHttpError {}
+class AnthropicStreamRefusalError extends AIError.ProviderHttpError {
+	readonly truncation: AIError.AnthropicStreamEnvelopeError | undefined;
+
+	constructor(
+		message: string,
+		status: number,
+		options: AIError.ProviderHttpErrorOptions,
+		truncation: AIError.AnthropicStreamEnvelopeError | undefined,
+	) {
+		super(message, status, options);
+		this.truncation = truncation;
+	}
+}
 
 /**
  * In-stream `error` SSE frames carry an Anthropic error envelope:
@@ -774,7 +785,7 @@ class AnthropicStreamRateLimitError extends AIError.ProviderHttpError {}
  * the message so `isProviderRetryableError`'s classification keys off the
  * structured type rather than incidental JSON substrings. A type in
  * {@link ANTHROPIC_STREAM_ERROR_STATUS} becomes a {@link AIError.ProviderHttpError}
- * with that status and the type as its code, as the HTTP response would.
+ * with that status, the type as its code and the response's headers.
  *
  * `midMessage` marks a frame that lands inside an open message envelope — after
  * `message_start`, before the terminal frame (`message_stop`, or a
@@ -789,21 +800,14 @@ class AnthropicStreamRateLimitError extends AIError.ProviderHttpError {}
  * Codex native-lane steer rejection uses, so a gateway-cut stream is
  * identifiable after the `Error` instance is gone.
  *
- * Only frame types the provider loop already retries take the truncation path,
- * and a rate limit never does. A deterministic rejection
- * (`invalid_request_error`, `authentication_error`, `billing_error`,
- * `permission_error`, an account cap) is a decision the provider made about the
- * request, not a cut wire: rewriting it as a truncation would replay a request
- * that can never succeed and, once text is committed, continue a turn the
- * provider refused. The gate is {@link AIError.isProviderRetryableError} on the
- * very error that is otherwise thrown, so a frame keeps exactly the verdict it
- * had before this classification existed — the retry decision moves nowhere,
- * only the shape of a retryable failure changes. A `rate_limit_error` is also
- * the provider's decision, about the request rate: it stays the 429 refusal
- * wherever it lands, so turn recovery waits on this model for the window to
- * clear instead of re-sending the whole context at once as a resumed truncation.
+ * A rate limit stays a 429 wherever it arrives. An in-message overload carries
+ * both its 529 refusal and a truncation: the provider uses the truncation only
+ * after replay-unsafe content, regardless of `x-should-retry`. Before that,
+ * slow mode and retry timing need the 529 and its headers. Errors with no mapped
+ * status become truncations only when `isProviderRetryableError` permits retry;
+ * deterministic rejections remain terminal.
  */
-function createAnthropicSseStreamError(data: string, midMessage: boolean): Error {
+function createAnthropicSseStreamError(data: string, midMessage: boolean, headers: Headers): Error {
 	let parsed: { error?: { type?: unknown; code?: unknown; message?: unknown } } | undefined;
 	try {
 		parsed = JSON.parse(data) as typeof parsed;
@@ -824,20 +828,27 @@ function createAnthropicSseStreamError(data: string, midMessage: boolean): Error
 		errorType !== undefined && Object.hasOwn(ANTHROPIC_STREAM_ERROR_STATUS, errorType)
 			? ANTHROPIC_STREAM_ERROR_STATUS[errorType]
 			: undefined;
-	const HttpError = httpStatus === 429 ? AnthropicStreamRateLimitError : AIError.ProviderHttpError;
+	const options = { code: errorType, headers };
 	const rejection =
 		httpStatus === undefined
 			? new AIError.ProviderResponseError(text, { provider: "anthropic", kind: "output" })
-			: new HttpError(text, httpStatus, { code: errorType });
-	if (!midMessage || httpStatus === 429 || !AIError.isProviderRetryableError(rejection)) {
-		return rejection;
+			: httpStatus === 429
+				? new AnthropicStreamRefusalError(text, httpStatus, options, undefined)
+				: new AIError.ProviderHttpError(text, httpStatus, options);
+	if (!midMessage) return rejection;
+	const truncates = httpStatus === undefined ? AIError.isProviderRetryableError(rejection) : httpStatus !== 429;
+	let truncation: AIError.AnthropicStreamEnvelopeError | undefined;
+	if (truncates) {
+		const fields = [errorType ? `type=${errorType}` : undefined, errorCode ? `code=${errorCode}` : undefined]
+			.filter(field => field !== undefined)
+			.join(" ");
+		truncation = new AIError.AnthropicStreamEnvelopeError(
+			`error frame received before message_stop${fields ? ` (${fields})` : ""}: ${message ?? data}`,
+		);
 	}
-	const fields = [errorType ? `type=${errorType}` : undefined, errorCode ? `code=${errorCode}` : undefined]
-		.filter(field => field !== undefined)
-		.join(" ");
-	return new AIError.AnthropicStreamEnvelopeError(
-		`error frame received before message_stop${fields ? ` (${fields})` : ""}: ${message ?? data}`,
-	);
+	return httpStatus === undefined
+		? (truncation ?? rejection)
+		: new AnthropicStreamRefusalError(text, httpStatus, options, truncation);
 }
 
 /** Anthropic SSE events of a raw Response, pings kept for liveness; malformed envelopes are logged and skipped. */
@@ -857,7 +868,11 @@ async function* iterateAnthropicEvents(
 	for await (const sse of readSseEvents(response.body, signal, onSseEvent ? { captureRaw: true } : undefined)) {
 		notifyRawSseEvent(onSseEvent, sse);
 		if (sse.event === "error") {
-			throw createAnthropicSseStreamError(sse.data, sawMessageStart && !sawMessageEnd && !sawTerminalDelta);
+			throw createAnthropicSseStreamError(
+				sse.data,
+				sawMessageStart && !sawMessageEnd && !sawTerminalDelta,
+				response.headers,
+			);
 		}
 		if (sse.event === "ping") {
 			yield ANTHROPIC_PING_EVENT;
@@ -1028,7 +1043,7 @@ function isDeclinedBeforeFallback(
 
 /** The refused response's content as the continuation prefix (no client tool calls, trailing text trimmed). */
 function refusalContinuationPrefix(content: AssistantMessage["content"]): AssistantMessage["content"] {
-	const prefix = structuredClone(content.filter(block => block.type !== "toolCall"));
+	const prefix = structuredCloneDeep(content.filter(block => block.type !== "toolCall"));
 	const last = prefix.at(-1);
 	if (last?.type === "text") last.text = last.text.trimEnd();
 	return prefix;
@@ -1054,7 +1069,7 @@ function fallbackCreditRequestBody(
 	targetModelId: string,
 	continuation: ContentBlockParam[] | undefined,
 ): MessageCreateParamsStreaming {
-	const body = structuredClone(redemption.params);
+	const body = structuredCloneDeep(redemption.params);
 	body.model = targetModelId;
 	body.fallback_credit_token = redemption.token;
 	delete body.fallbacks;
@@ -2022,7 +2037,7 @@ const streamAnthropicOnce = (
 					const finalJson =
 						block[kStreamingPartialJson].length > 0
 							? block[kStreamingPartialJson]
-							: JSON.stringify(block.arguments ?? {});
+							: (stringifyDeepJson(block.arguments ?? {}, { probeDepth: true }) as string);
 					// Keep malformed calls non-fatal, but never execute their auto-closed previews.
 					block.arguments = parseToolCallArguments(finalJson);
 					if (isRecord(block.arguments) && "__parseError" in block.arguments) {
@@ -2035,8 +2050,8 @@ const streamAnthropicOnce = (
 				}
 			};
 			stream.push({ type: "start", partial: output });
-			// Provider transport/rate-limit failures retry only before any content
-			// starts; malformed envelopes only before replay-unsafe content is visible.
+			// Transport/rate-limit failures retry only before content starts.
+			// Envelopes and in-message overloads retry only before replay-unsafe content.
 			let providerRetryAttempt = 0;
 			const firstEventTimeoutAbortError = new AIError.StreamTimeoutError(
 				"Anthropic stream timed out while waiting for the first event",
@@ -2548,6 +2563,15 @@ const streamAnthropicOnce = (
 								compactionPayload = parseAnthropicCompactionBlock(contentBlock, sourceModel.provider);
 								openBlock(event.index, "compaction");
 							} else {
+								// Even omitted server-tool blocks can represent work that a resend would repeat.
+								const blockType: string = contentBlock.type;
+								if (
+									blockType === "server_tool_use" ||
+									blockType === "mcp_tool_use" ||
+									blockType.endsWith("_tool_result")
+								) {
+									streamedReplayUnsafeContent = true;
+								}
 								openBlock(event.index, "ignored");
 							}
 						} else if (event.type === "content_block_delta") {
@@ -2669,11 +2693,11 @@ const streamAnthropicOnce = (
 										output.fallbackCreditHandle = {
 											token: stopDetails.fallback_credit_token,
 											prefillClaim: stopDetails.fallback_has_prefill_claim,
-											params: structuredClone(params),
+											params: structuredCloneDeep(params),
 											betas: Array.from(requestExtraBetas),
 											betaHeader: sentBetaHeader,
 											expiresAt: Date.now() + FALLBACK_CREDIT_TTL_MS,
-											refusedContent: output.content ? structuredClone(output.content) : undefined,
+											refusedContent: output.content ? structuredCloneDeep(output.content) : undefined,
 											demotedReasoningBlocks,
 										};
 									}
@@ -2736,10 +2760,14 @@ const streamAnthropicOnce = (
 					break;
 				} catch (streamError) {
 					const localAbortReason = activeAbortTracker.getLocalAbortReason();
-					if (transport) {
-						throw AIError.status(streamError) !== undefined ? streamError : (localAbortReason ?? streamError);
-					}
-					const streamFailure = localAbortReason ?? streamError;
+					const preserveTransportStatus = transport && AIError.status(streamError) !== undefined;
+					const caughtFailure = preserveTransportStatus ? streamError : (localAbortReason ?? streamError);
+					// Only committed content turns an in-message overload into a cut stream.
+					const streamFailure =
+						streamedReplayUnsafeContent && caughtFailure instanceof AnthropicStreamRefusalError
+							? (caughtFailure.truncation ?? caughtFailure)
+							: caughtFailure;
+					if (transport) throw streamFailure;
 					const streamFailureMessage =
 						streamFailure instanceof Error ? streamFailure.message : String(streamFailure);
 					// Every rung below replays only a request that streamed no content yet
@@ -2947,7 +2975,12 @@ const streamAnthropicOnce = (
 						await replay("fresh", "keepTransformations");
 						continue;
 					}
-					if (slowMode && beforeContent && !activeAbortTracker.wasCallerAbort()) {
+					if (
+						slowMode &&
+						(beforeContent || streamFailure instanceof AnthropicStreamRefusalError) &&
+						!streamedReplayUnsafeContent &&
+						!activeAbortTracker.wasCallerAbort()
+					) {
 						const failureStatus = (streamFailure as { status?: unknown } | null)?.status;
 						const httpStatus = typeof failureStatus === "number" ? failureStatus : undefined;
 						const slowRetry = await slowMode.onFailure({
@@ -3002,8 +3035,10 @@ const streamAnthropicOnce = (
 					const canRetry =
 						(isTransientEnvelopeFailure && !streamedReplayUnsafeContent) ||
 						(!isLocalIdleTimeout &&
-							beforeContent &&
-							!(streamFailure instanceof AnthropicStreamRateLimitError) &&
+							(beforeContent ||
+								(streamFailure instanceof AnthropicStreamRefusalError && streamFailure.status !== 429)) &&
+							!streamedReplayUnsafeContent &&
+							!(streamFailure instanceof AnthropicStreamRefusalError && streamFailure.status === 429) &&
 							AIError.isProviderRetryableError(streamFailure));
 					if (activeAbortTracker.wasCallerAbort() || providerRetryAttempt >= PROVIDER_MAX_RETRIES || !canRetry) {
 						throw streamFailure;

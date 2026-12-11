@@ -8,6 +8,7 @@ import {
 	streamMock,
 } from "@oh-my-pi/pi-ai/providers/mock";
 import type { AssistantMessage, Context, StreamOptions } from "@oh-my-pi/pi-ai/types";
+import { nestedChain, nestedChainJson, nestingOf, DEEP_LEVELS } from "./helpers/deep-nesting";
 
 const context = (...texts: string[]): Context => ({
 	systemPrompt: [],
@@ -44,6 +45,20 @@ describe("mock provider", () => {
 		expect(ends).toMatchObject([{ name: "read", arguments: { path: "/x" } }]);
 		expect(ends[0]?.id).toMatch(/^mock-tc-\d+$/);
 		expect((await stream.result()).stopReason).toBe("toolUse");
+	});
+
+	test("streams deeply nested scripted arguments without losing the leaf", async () => {
+		const mock = createMockModel({
+			responses: [{ content: [{ type: "toolCall", name: "inspect", arguments: nestedChain() }] }],
+		});
+		const stream = mock.stream(mock.model, context());
+		const deltas: string[] = [];
+		for await (const event of stream) if (event.type === "toolcall_delta") deltas.push(event.delta);
+		expect(deltas.join("")).toBe(nestedChainJson());
+		const result = await stream.result();
+		expect(result.stopReason).toBe("toolUse");
+		const call = result.content.find(block => block.type === "toolCall");
+		expect(call && nestingOf(call.arguments)).toEqual({ levels: DEEP_LEVELS, bottom: { leaf: "bottom" } });
 	});
 
 	test("scripts a sequence, then falls back to the handler with the context and options", async () => {

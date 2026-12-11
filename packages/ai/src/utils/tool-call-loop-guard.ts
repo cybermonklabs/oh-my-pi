@@ -1,9 +1,12 @@
+import { ContainerPath, type NestedWalk, runNested, stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { AssistantMessage, ToolCall, ToolResultMessage } from "../types";
 
 const LEGACY_INTENT_FIELD = "__intent";
 const RESULT_SUMMARY_LIMIT = 200;
 const ARGUMENT_SUMMARY_LIMIT = 400;
+/** Tool arguments can nest past the native JSON writer's stack. */
+const CANONICAL_JSON = { probeDepth: true } as const;
 const PATH_ARGUMENT_KEY =
 	/(?:^|[_-])(?:paths?|files?|filepaths?|filenames?|dirs?|directories?|cwd|urls?|uris?)(?:[_-]|$)/i;
 /** Argument keys whose changing value advances through a result set instead of repeating it. */
@@ -46,19 +49,28 @@ export interface RepeatedToolCallDetection {
 }
 
 function canonicalizeToolCallValue(value: unknown): unknown {
-	if (Array.isArray(value)) {
-		return value.map(item => canonicalizeToolCallValue(item));
-	}
-	if (!value || typeof value !== "object") {
-		return value;
-	}
+	return value && typeof value === "object" ? runNested(canonicalToolCallNode(value, new ContainerPath())) : value;
+}
 
+/** Sort object keys and omit intent fields without recursing on the JavaScript stack. */
+function* canonicalToolCallNode(value: object, path: ContainerPath): NestedWalk {
+	path.enter(value);
+	if (Array.isArray(value)) {
+		const items: unknown[] = [];
+		for (const item of value) {
+			items.push(item && typeof item === "object" ? yield canonicalToolCallNode(item, path) : item);
+		}
+		path.leave(value);
+		return items;
+	}
 	const input = value as Record<string, unknown>;
 	const output: Record<string, unknown> = {};
 	for (const key of Object.keys(input).sort()) {
 		if (key === INTENT_FIELD || key === LEGACY_INTENT_FIELD) continue;
-		output[key] = canonicalizeToolCallValue(input[key]);
+		const item = input[key];
+		output[key] = item && typeof item === "object" ? yield canonicalToolCallNode(item, path) : item;
 	}
+	path.leave(value);
 	return output;
 }
 
@@ -71,26 +83,47 @@ function normalizeStringDigits(value: string): string {
 }
 
 function normalizeToolCallValue(value: unknown, key?: string): unknown {
-	if (Array.isArray(value)) {
-		return value.map(item => normalizeToolCallValue(item, key));
-	}
+	return value && typeof value === "object"
+		? runNested(normalizedToolCallNode(value, new ContainerPath(), key))
+		: normalizeToolCallScalar(value, key);
+}
+
+function normalizeToolCallScalar(value: unknown, key?: string): unknown {
 	const snakeKey = key?.replace(/([a-z0-9])([A-Z])/g, "$1_$2");
 	const verbatimValue =
 		snakeKey !== undefined && (PATH_ARGUMENT_KEY.test(snakeKey) || PROGRESS_ARGUMENT_KEY.test(snakeKey));
 	if (typeof value === "string") {
 		return ["string", verbatimValue ? value : normalizeStringDigits(value)];
 	}
-	if (typeof value === "number") return verbatimValue ? value : ["number"];
-	if (!value || typeof value !== "object") {
-		return value;
-	}
+	return typeof value === "number" && !verbatimValue ? ["number"] : value;
+}
 
+/** Keep the current path/pagination and prose-digit policy for deeply nested arguments too. */
+function* normalizedToolCallNode(value: object, path: ContainerPath, key?: string): NestedWalk {
+	path.enter(value);
+	if (Array.isArray(value)) {
+		const items: unknown[] = [];
+		for (const item of value) {
+			items.push(
+				item && typeof item === "object"
+					? yield normalizedToolCallNode(item, path, key)
+					: normalizeToolCallScalar(item, key),
+			);
+		}
+		path.leave(value);
+		return items;
+	}
 	const input = value as Record<string, unknown>;
 	const output: Record<string, unknown> = {};
 	for (const key of Object.keys(input).sort()) {
 		if (key === INTENT_FIELD || key === LEGACY_INTENT_FIELD) continue;
-		output[key] = normalizeToolCallValue(input[key], key);
+		const item = input[key];
+		output[key] =
+			item && typeof item === "object"
+				? yield normalizedToolCallNode(item, path, key)
+				: normalizeToolCallScalar(item, key);
 	}
+	path.leave(value);
 	return output;
 }
 
@@ -195,11 +228,11 @@ export class ToolCallLoopGuard {
 		}
 
 		const canonicalCalls = toolCalls
-			.map(tc => JSON.stringify([tc.name, canonicalizeToolCallValue(tc.arguments)]))
+			.map(tc => stringifyDeepJson([tc.name, canonicalizeToolCallValue(tc.arguments)], CANONICAL_JSON))
 			.sort();
 		const turnHash = JSON.stringify(canonicalCalls);
 		const normalizedCalls = toolCalls
-			.map(tc => JSON.stringify([tc.name, normalizeToolCallValue(tc.arguments)]))
+			.map(tc => stringifyDeepJson([tc.name, normalizeToolCallValue(tc.arguments)], CANONICAL_JSON))
 			.sort();
 		const normalizedHash = JSON.stringify(normalizedCalls);
 		const assistantText = normalizeAssistantText(turn.message);
@@ -245,7 +278,7 @@ export class ToolCallLoopGuard {
 			count,
 			resultSummary: summarizeToolResult(turn.toolResults, reportCall.id),
 			argumentsSummary: summarizeText(
-				JSON.stringify(canonicalizeToolCallValue(reportCall.arguments)),
+				stringifyDeepJson(canonicalizeToolCallValue(reportCall.arguments), CANONICAL_JSON) ?? "",
 				ARGUMENT_SUMMARY_LIMIT,
 			),
 		};

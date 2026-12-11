@@ -7,7 +7,7 @@ import {
 	parseAnthropicSlowModeHeaders,
 } from "@oh-my-pi/pi-ai/providers/anthropic-slow-mode";
 import { withOfficialAnthropicEndpoint } from "./helpers";
-import { textEvents } from "./helpers/tai10-anthropic";
+import { type AnthropicEvent, messageStart, textEvents } from "./helpers/tai10-anthropic";
 import { testModel } from "./helpers/uai2";
 
 withOfficialAnthropicEndpoint();
@@ -36,6 +36,18 @@ function rateLimited(headers: Record<string, string>): Response {
 		{ type: "error", error: { type: "rate_limit_error", message: "rate_limit_error test" } },
 		{ status: 429, headers: unified(headers) },
 	);
+}
+
+/** A 200 SSE response with the slow-lane headers and an in-band refusal. */
+function streamedErrorResponse(
+	type: string,
+	headers: Record<string, string>,
+	preamble: AnthropicEvent[] = [],
+): Response {
+	const events = [...preamble, { type: "error", error: { type, message: `${type} test` } }];
+	return new Response(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), {
+		headers: { "content-type": "text/event-stream", ...unified(headers) },
+	});
 }
 
 /**
@@ -161,6 +173,40 @@ describe("Anthropic provider slow mode", () => {
 			{ lane: "cred:7", httpStatus: 429, sentSlow: true, attempts: 0, waitedMs: 0 },
 		]);
 		expect(run.observed.map(signal => signal.status)).toEqual(["active"]);
+	});
+
+	it.each<[string, string, number, "slot_busy" | "active", AnthropicEvent[]]>([
+		["a slot_busy rate limit before message_start", "rate_limit_error", 429, "slot_busy", []],
+		["an overload inside the opened message", "overloaded_error", 529, "active", [messageStart()]],
+		[
+			"a slot_busy rate limit after a block that showed nothing",
+			"rate_limit_error",
+			429,
+			"slot_busy",
+			[messageStart(), { type: "content_block_start", index: 0, content_block: { type: "future_block" } }],
+		],
+	])("hands slow mode the status and headers for %s", async (_case, type, status, lane, preamble) => {
+		const waits: number[] = [];
+		const run = await runSlowMode(
+			[
+				() => streamedErrorResponse(type, { "slow-status": lane, "slow-retry-after": "20" }, preamble),
+				() => successResponse(unified({ "slow-status": "active" })),
+			],
+			() => true,
+			failure =>
+				failure.httpStatus === status && failure.signal?.status === lane
+					? { delayMs: 12_345, capacityWait: true }
+					: undefined,
+			{ providerRetryWait: async delayMs => void waits.push(delayMs) },
+		);
+		expect(run.result.stopReason).toBe("stop");
+		expect(waits).toEqual([12_345]);
+		expect(run.failures).toHaveLength(1);
+		expect(run.failures[0]).toMatchObject({
+			httpStatus: status,
+			overloaded: status === 529,
+			signal: { status: lane, retryAfterMs: 20_000 },
+		});
 	});
 
 	it("resends immediately with the slow header when the hook accepts a session-limit offer", async () => {
