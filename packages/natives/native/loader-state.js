@@ -214,17 +214,17 @@ export function resolveLoaderCandidates({
 // =========================================================================
 
 /**
- * Hex digits of the embedded addons' digest that name a compiled build's cache
- * directory, `<version>-<digest prefix>`: 48 bits, so two builds do not collide by
- * chance.
+ * Hex digits of a Windows leaf package's addon-set digest that name its staging
+ * directory, `<version>-<digest prefix>`: 48 bits, so two installs do not collide
+ * by chance.
  */
 const BUILD_DIGEST_PREFIX_LENGTH = 12;
 
 /**
  * The names of addon cache directories: `<major.minor.patch>-<digest prefix>`, a
- * compiled build's or a Windows install's own, and `<major.minor.patch>`, where
- * loaders before addon digests extracted and staged. Every other entry
- * (`grammars`, prerelease names, files) is never cleaned up.
+ * Windows install's own, and `<major.minor.patch>`, which holds compiled builds'
+ * `embedded-<sha256>` directories and older loaders' flat copies. Every other
+ * entry (`grammars`, prerelease names, files) is never cleaned up.
  */
 const NATIVE_CACHE_DIR_NAME = new RegExp(`^\\d+\\.\\d+\\.\\d+(?:-[0-9a-f]{${BUILD_DIGEST_PREFIX_LENGTH}})?$`);
 
