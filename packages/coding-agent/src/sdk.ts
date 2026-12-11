@@ -7447,8 +7447,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					cwdResolver: () => sessionManager.getCwd(),
 					convertToLlm: convertToLlmFinal,
 					transformContext: async messages => wrapSteeringForModel(restoreLeftOutTurns(messages)),
-					// cached prompt; a drop of its own (a forced count drop, its byte-clamp drops) stays its own, out of
-					// the session's record.
+					// The capture uses the primary's chain, reminder placements and count-clamp image drops to match its
+					// cached prompt. Its own forced count drops and byte-clamp drops stay out of the session's record.
 					transformProviderContext: createTransformProviderContext(
 						new DateCwdReminderInjector({
 							...createSessionDateCwdReminderJournal(sessionManager),
