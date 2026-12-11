@@ -7942,6 +7942,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!cfgRetryUsageAwareFallback.get(this.settings) && this.#requestedRoutePending) {
 			await this.#serveRequestedModel();
 		}
+		await this.applyPendingPrompt("stored prompt first request");
 		const epochBefore = this.#runEpoch;
 		const preparedBefore = this.#preparedRun;
 		this.#continueNeedsWakePreparation = true;
@@ -9374,11 +9375,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * and the next request is taken to send the current tool definitions and
 	 * base prompt. `promptDigest` names another base prompt for it, the one a
 	 * resumed process may restore while its tools are not all in yet (tools
-	 * that register late): the tool definitions are not compared then.
+	 * that register late): the tool definitions are not compared then. When
+	 * omitted, it can use the pending transcript digest captured at open.
 	 */
 	#inferredPromptCacheEntry(promptDigest?: string): ObservedPromptCacheEntry | undefined {
 		const observed = this.#branchPromptCacheObservation();
 		if (!observed) return undefined;
+		promptDigest ??= this.#tools.pendingTranscriptPromptDigest;
 		const { reply } = observed;
 		// A server-side fallback retags the reply with the served model; the cache entry is the requested one's.
 		const model = this.#modelRegistry.find(reply.provider, requestedModelId(reply));
@@ -9966,6 +9969,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	async #doDispose(options: AgentSessionDisposeOptions = {}): Promise<void> {
 		this.beginDispose();
+		// Disposal may already be marked; only the captured prompt apply is allowed to finish for parked state.
+		let promptApplyError: { error: unknown } | undefined;
+		try {
+			await this.#tools.applyPendingPrompt("stored prompt dispose", true);
+		} catch (error) {
+			promptApplyError = { error };
+		}
 		// Stop cache warming before the drain windows below: an armed tick firing
 		// mid-dispose would issue a paid warm request and persist usage into the
 		// closing session writer.
@@ -10134,7 +10144,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// instruction-section notices read the live texts from, as a `/tan` clone's do.
 		const withheldPromptBuild = this.#tools.withheldPromptBuild;
 		const livePromptBuild = this.#tools.livePromptBuild;
-		if (withheldPromptBuild || livePromptBuild) {
+		if (!promptApplyError && (withheldPromptBuild || livePromptBuild)) {
 			this.#recordModelCallSystemPrompt(withheldPromptBuild ?? this.#tools.baseSystemPrompt, {
 				heldChangeBase: this.#tools.withheldSettingsBase,
 				livePromptBuild,
@@ -10212,6 +10222,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// their receipts, as `/new` discards what the outgoing session leaves.
 		this.#settleDiscardedIrcRecords(this.#irc.clearPending(), RECORDS_LEFT_WITH_DISPOSED_SESSION);
 		if (closeError) throw closeError.error;
+		if (promptApplyError) throw promptApplyError.error;
 	}
 
 	/**
@@ -10781,6 +10792,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Base system prompt blocks the next turn builds on, before any `before_agent_start` override. */
 	get baseSystemPrompt(): string[] {
 		return this.#tools.baseSystemPrompt;
+	}
+
+	/** Settle the stored prompt before an API returns or persists provider-facing prompt bytes. */
+	applyPendingPrompt(reason: string): Promise<void> {
+		return this.#tools.applyPendingPrompt(reason);
 	}
 
 	/**
@@ -11449,8 +11465,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Compact the active session history. */
-	compact(customInstructions?: string, options?: CompactOptions): Promise<CompactionResult> {
-		return this.#inLogContext(() => this.#maintenance.compact(customInstructions, options));
+	async compact(customInstructions?: string, options?: CompactOptions): Promise<CompactionResult> {
+		return this.#inLogContext(async () => {
+			await this.applyPendingPrompt("stored prompt compact");
+			return this.#maintenance.compact(customInstructions, options);
+		});
 	}
 
 	/** Cancel active manual, automatic, and handoff maintenance, preserving an optional source reason. */
@@ -13698,6 +13717,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				logger.debug("Turn started before MCP discovery finished", { error: String(error) });
 			});
 		}
+		await this.applyPendingPrompt("stored prompt first request");
+		if (!isCurrent()) return cancelled;
 		const cache: NonNullable<typeof staging>["cache"] = staging && (staging.cache ?? {});
 		const ownsMemory = staging ? () => (handedOff ? isAttached() : isCurrent()) : isCurrent;
 		for (let attempt = 0; attempt < AGENT_START_POLICY_MAX_ATTEMPTS; attempt++) {
@@ -18531,8 +18552,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * @param options Handoff execution options
 	 * @returns The handoff document text, or undefined if cancelled/failed
 	 */
-	handoff(customInstructions?: string, options?: SessionHandoffOptions): Promise<HandoffResult | undefined> {
-		return this.#inLogContext(() => this.#maintenance.handoff(customInstructions, options));
+	async handoff(customInstructions?: string, options?: SessionHandoffOptions): Promise<HandoffResult | undefined> {
+		return this.#inLogContext(async () => {
+			await this.applyPendingPrompt("stored prompt handoff");
+			return this.#maintenance.handoff(customInstructions, options);
+		});
 	}
 
 	#isTerminalYieldToolResult(event: { toolName: string; isError?: boolean; result?: { details?: unknown } }): boolean {
@@ -19389,6 +19413,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// replaces the session this turn was asked for, and the readiness check
 		// below is what catches it.
 		const sessionGeneration = this.#sessionGeneration;
+		await this.applyPendingPrompt("stored prompt ephemeral turn");
 		// Every hold of this turn ends on either of two lifetimes: the caller's
 		// signal and this session's. `/pause` is released by a human, so without
 		// the session's own lifetime a disposed session kept a side turn parked

@@ -140,6 +140,7 @@ function createHarness(options?: { hangPrompt?: boolean; asyncJobManager?: Async
 		} as AgentSessionEvent);
 	};
 	const session = {
+		applyPendingPrompt: async (_reason: string) => {},
 		state: { messages },
 		agent: { state: { systemPrompt: ["test"] } },
 		model: undefined,

@@ -508,6 +508,7 @@ export async function buildSubagentSession(input: SubagentBuildInput): Promise<A
 			await settle(session.setActiveToolsByName(subagentToolNames));
 		}
 	}
+	await session.applyPendingPrompt("stored prompt subagent beforeExtensions");
 	if (launch) {
 		await launch.beforeExtensions(session);
 	} else if (revive?.heldInit?.workPoolYieldItems) {

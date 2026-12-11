@@ -158,7 +158,7 @@ function appendEveryKind(session: SessionManager, round: number) {
 		skills: [],
 		operatorDigest: "o",
 	});
-	// An append-only prompt record of the same digest, which `#storedPrompt` passes over.
+	// An append-only prompt record of the same digest, ignored by resident and range-based stored-prompt readers.
 	session.appendCustomEntry("system-prompt", { modelKey: "k", digest: `d${round % 2}`, blocks: [`append ${round}`] });
 	session.appendCustomEntry("system-prompt-digest", `d${round % 2}`);
 	session.appendCustomEntry("tool-definitions-digest", `t${round}`);
@@ -646,6 +646,37 @@ describe("compaction resume records", () => {
 		expect(noEntry).toBeUndefined();
 		// A record without its id set (one past its cap) is read: the older entries load before an id is minted.
 		expect(changed(record => delete record.ids)).toBeDefined();
+	});
+
+	// If this regresses, a record an earlier build wrote without its store mask rule identity, whose states hold the
+	// values as that build's mask wrote them, is read at open and before extensions bind instead of the stored lines.
+	it("refuses a record whose store mask rule identity is missing or malformed, before and after extensions bind", () => {
+		const session = SessionManager.inMemory();
+		session.appendMessage(user("older", NOW));
+		const compaction = session.getEntry(
+			session.appendCompaction("one", undefined, session.appendMessage(user("kept", NOW + 1)), 10),
+		) as CompactionEntry;
+		const sessionId = session.getSessionId();
+		expect(compaction.resume!.storeMaskRules).toBe("off");
+		const read = (change: (record: ResumeRecord) => void) => {
+			const record = structuredClone(compaction.resume!);
+			change(record);
+			const changed = { ...compaction, resume: record };
+			return {
+				deferred: readResumeRecord(changed, sessionId, { deferDeclarations: true }) !== undefined,
+				strict: readResumeRecord(changed, sessionId) !== undefined,
+			};
+		};
+		const refused = { deferred: false, strict: false };
+		expect(read(record => Reflect.deleteProperty(record, "storeMaskRules"))).toEqual(refused);
+		expect(read(record => (record.storeMaskRules = `on:${"A".repeat(64)}`))).toEqual(refused);
+		expect(read(record => (record.storeMaskRules = `on:${"a".repeat(63)}`))).toEqual(refused);
+		expect(read(record => (record.storeMaskRules = `on:${"a".repeat(65)}`))).toEqual(refused);
+		expect(read(record => (record.storeMaskRules = [`on:${"a".repeat(64)}`] as never))).toEqual(refused);
+		// Built with masking off, or on under a regex rule set: both read before and after extensions bind.
+		const admitted = { deferred: true, strict: true };
+		expect(read(() => {})).toEqual(admitted);
+		expect(read(record => (record.storeMaskRules = `on:${"0123456789abcdef".repeat(4)}`))).toEqual(admitted);
 	});
 
 	it("carries an extension's records by the key and expiry it declares", () => {

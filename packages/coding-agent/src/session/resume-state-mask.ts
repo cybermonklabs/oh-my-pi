@@ -8,8 +8,6 @@ import {
 	isCodes,
 } from "../hindsight/retain-entry";
 import type { SessionStoreMask } from "../secrets/session-store-mask";
-import { decodeEncodedJson } from "./session-reducers";
-import { promptRecordsReducer } from "./session-tools";
 
 export type ResumeStateMaskChange = "base-state-literal" | "encoded-state-literal" | "state-decode-failed";
 
@@ -58,14 +56,6 @@ export function resumeStateMaskChange(
 	if (hasLiteral(state, mask)) return "base-state-literal";
 	if (!isRecord(state)) return undefined;
 	try {
-		if (id === promptRecordsReducer.id && Array.isArray(state.stored)) {
-			for (const item of state.stored) {
-				if (isRecord(item) && typeof item.prompt === "string") {
-					// Search the raw parse, including unknown fields that prompt normalization would discard.
-					if (hasLiteral(decodeEncodedJson(item.prompt), mask)) return "encoded-state-literal";
-				}
-			}
-		}
 		if (id === "pi-envoy.answers" && Array.isArray(state.records)) {
 			for (const item of state.records) {
 				if (!isRecord(item) || !Array.isArray(item.words)) continue;

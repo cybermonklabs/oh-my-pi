@@ -1,16 +1,27 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime, vi } from "bun:test";
+import { type } from "@oh-my-pi/omptype";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
-import { readResumeRecord } from "@oh-my-pi/pi-coding-agent/session/resume-record";
+import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
+import { readRpcPromptState } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
+import * as promptBuilder from "@oh-my-pi/pi-coding-agent/system-prompt";
 import { systemPromptDigest } from "@oh-my-pi/pi-coding-agent/session/append-only-system-prompt";
 import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
-import type { CompactionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { promptRecordsReducer } from "@oh-my-pi/pi-coding-agent/session/session-tools";
-import { storedPromptDigestOf, storedPromptOfEntry } from "@oh-my-pi/pi-coding-agent/session/stored-system-prompt";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { promptRecordsReducer, readStoredPrompt } from "@oh-my-pi/pi-coding-agent/session/session-tools";
+import { decodeReducerState, encodeReducerState } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
+import { storedPromptDigestOf } from "@oh-my-pi/pi-coding-agent/session/stored-system-prompt";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
+import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
+import {
+	installMemoryTranscript,
+	MEMORY_STORES,
+	memoryWindowStore,
+	type ReadCounts,
+} from "../helpers/memory-window-store";
 import { RELOAD_CALLS, reloadOverlay } from "../helpers/agent-session-setup";
 import { answer, type MessagesRequest, textOf, withoutCacheControl } from "../helpers/anthropic-gateway";
 import { COLLECT_DEADLINE_MS, collected } from "../helpers/gc";
@@ -30,6 +41,7 @@ import {
 
 const ROLE = "You review the parser changes of this repository.";
 const BODY = "x".repeat(4096);
+const requireAllStores = process.env.OMP_TEST_MEMORY_REQUIRE_ALL_STORES === "1";
 const cachedAnswer = (turn: number) => answer(turn, { cacheWriteTokens: 100, cacheWriteTtl: "1h" });
 /**
  * The replies of a later process on a seeded session, numbered from `base`. The clock is fixed, so a reply whose id
@@ -38,21 +50,20 @@ const cachedAnswer = (turn: number) => answer(turn, { cacheWriteTokens: 100, cac
  */
 const answerFrom = (base: number) => (turn: number) => cachedAnswer(base + turn);
 
-/** Base64 zstd JSON of `value`, as a compaction's resume record stores a reducer state and a kept prompt's copy. */
-function encoded(value: unknown): string {
-	return Buffer.from(Bun.zstdCompressSync(Buffer.from(JSON.stringify(value)))).toString("base64");
-}
-
-function decoded(text: string): Record<string, unknown> {
-	return JSON.parse(Buffer.from(Bun.zstdDecompressSync(Buffer.from(text, "base64"))).toString("utf8"));
-}
-
-/** Damage to the copy of one kept prompt in a resume record whose reducer states all still decode. */
-const DAMAGED_PROMPT_COPIES: Record<string, (copy: string) => string> = {
-	"bytes that are no compressed JSON": () => Buffer.from("not a zstd frame").toString("base64"),
-	"a decoded value that is no stored prompt": copy => encoded({ ...decoded(copy), blocks: "not a list" }),
-	"a decoded prompt of another digest than the record it is kept under": copy =>
-		encoded({ ...decoded(copy), digest: "another-digest" }),
+/** Deliberately damaged responses of an exact-range reader; the fallback sees the real stored transcript. */
+const DAMAGED_PROMPT_RANGES: Record<string, (entry: SessionEntry) => void> = {
+	"another entry id": entry => {
+		entry.id = "bad-id00";
+	},
+	"another stored digest": entry => {
+		if (entry.type === "custom") entry.data = { ...(entry.data as object), digest: "another-digest" };
+	},
+	"actual blocks disagree with the digest": entry => {
+		if (entry.type === "custom") entry.data = { ...(entry.data as object), blocks: ["unchecked blocks"] };
+	},
+	"malformed prompt shape": entry => {
+		if (entry.type === "custom") entry.data = { ...(entry.data as object), blocks: "not blocks" };
+	},
 };
 
 function options(dir: TempDir, context: string): Partial<CreateAgentSessionOptions> {
@@ -84,18 +95,18 @@ function appendStoredPrompt(manager: SessionManager, label: string) {
 }
 
 /** Read the resume record's prompt through the live reducer cache, keeping only a weak reference to its blocks. */
-function weakResumedBlocks(manager: SessionManager, digest: string): WeakRef<object> {
-	const stored = manager.readReducer(promptRecordsReducer, digest).storedPrompt;
+async function weakResumedBlocks(manager: SessionManager, digest: string): Promise<WeakRef<object>> {
+	const stored = await readStoredPrompt(manager, digest);
 	if (!stored) throw new Error("Expected the resume record to serve the stored prompt");
 	return new WeakRef(stored.blocks);
 }
 
 /**
  * A real provider-recorded prompt with its sole record before a compaction's cut. The file exceeds the partial-open
- * threshold. With `trim`, three later stored prompts push that prompt past the reducer's bound; a reply after the
- * cut returns to it, without recording its blocks twice.
+ * threshold. With `trim`, three later prompts make the original an older stored digest; a reply after the cut
+ * returns to it without recording its blocks twice.
  */
-async function seedPrompt(dir: TempDir, trim: boolean) {
+async function seedPrompt(dir: TempDir, trim: boolean, inputs: Partial<CreateAgentSessionOptions> = {}) {
 	const manager = SessionManager.create(dir.path(), dir.join("sessions"), new FileSessionStorage(), {
 		suppressBreadcrumb: true,
 	});
@@ -104,10 +115,19 @@ async function seedPrompt(dir: TempDir, trim: boolean) {
 		"",
 		dir.path(),
 		new FileSessionStorage(),
-		{ ...options(dir, "Build with make."), sessionManager: manager },
+		{ ...options(dir, "Build with make."), ...inputs, sessionManager: manager },
 		cachedAnswer,
 	);
 	try {
+		if (inputs.extensions)
+			await initializeExtensions(opened.session, {
+				reportSendError: (_action, error) => {
+					throw error;
+				},
+				reportRuntimeError: error => {
+					throw new Error(JSON.stringify(error));
+				},
+			});
 		await opened.session.prompt("first");
 		await opened.session.prompt("second");
 		const digest = manager.readReducer(promptRecordsReducer, undefined).recordedPromptDigest;
@@ -132,11 +152,9 @@ async function seedPrompt(dir: TempDir, trim: boolean) {
 		await manager.flush();
 		expect(isColdEntry(source)).toBe(true);
 		expect(manager.getBranchView().filter(entry => storedPromptDigestOf(entry) === digest)).toHaveLength(1);
-		if (trim) {
-			expect(() => readFromRecord(manager, compaction, promptRecordsReducer, digest)).toThrow(
-				SessionHistoryNotLoadedError,
-			);
-		}
+		expect(readFromRecord(manager, compaction, promptRecordsReducer, { record: digest }).storedPromptRecord?.id).toBe(
+			source.id,
+		);
 		const file = manager.getSessionFile();
 		if (!file) throw new Error("Expected a persisted session");
 		return {
@@ -155,20 +173,13 @@ async function seedPrompt(dir: TempDir, trim: boolean) {
 const UNBOUND_MODEL = "claude-sonnet-4-6";
 /** The gateway's model that binds its thinking to the prompt: the session stores and restores a prompt for it. */
 const BOUND_MODEL = "claude-opus-5-5";
-
-/**
- * What a compaction's record answers for the prompt of a digest: its copy, no stored prompt, or a read past its bound,
- * for a stored prompt whose copy the record dropped.
- */
-type PromptAnswer = "copy" | "none" | "dropped";
+/** What the record can locate without reading a stored body, for old and recent prompts alike. */
+type PromptAnswer = "range" | "none";
 
 function promptAnswer(manager: SessionManager, compaction: string, digest: string): PromptAnswer {
-	try {
-		return readFromRecord(manager, compaction, promptRecordsReducer, digest).storedPrompt ? "copy" : "none";
-	} catch (error) {
-		if (error instanceof SessionHistoryNotLoadedError) return "dropped";
-		throw error;
-	}
+	return readFromRecord(manager, compaction, promptRecordsReducer, { record: digest }).storedPromptRecord
+		? "range"
+		: "none";
 }
 
 /** The prompts a session {@link seedPrompts} writes records before a compaction's cut. */
@@ -316,33 +327,34 @@ async function storedOutcome(dir: TempDir, file: string): Promise<StoredOutcome>
 }
 
 /**
- * The newest reply's prompt as a compaction's record holds it, with what the record answers for the newest digest and
- * for the first prompt of another build. Unstored after three stored prompts (the record dropped the oldest one's
- * copy and stores no prompt of the newest digest), and its two controls: stored after three (the record keeps the
- * newest one's copy), and unstored after one (the record dropped no copy).
+ * The newest reply's prompt and an older stored prompt. An unstored newest digest must answer "none", while every
+ * stored digest remains range-addressable regardless of how many newer prompts the branch stores.
  */
 const NEWEST_PROMPTS = [
 	{
 		name: "newest prompt unstored after three stored ones, under a model that binds no prompt",
 		shape: { model: UNBOUND_MODEL, before: 3, after: 0, replyAfterCut: true },
 		recorded: "none",
-		other: "dropped",
+		other: "range",
 	},
 	{
 		name: "newest prompt stored after three stored ones, under a model that binds its prompt",
 		shape: { model: BOUND_MODEL, before: 3, after: 0, replyAfterCut: true },
-		recorded: "copy",
-		other: "dropped",
+		recorded: "range",
+		other: "range",
 	},
 	{
 		name: "newest prompt unstored after one stored one, under a model that binds no prompt",
 		shape: { model: UNBOUND_MODEL, before: 1, after: 0, replyAfterCut: true },
 		recorded: "none",
-		other: "copy",
+		other: "range",
 	},
 ] as const;
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+	vi.restoreAllMocks();
+	setSystemTime();
+});
 
 describe("stored prompts after a resume-record partial open", () => {
 	it("releases decoded record blocks and blocks whose loaded source later goes cold, without reading cold records to find a digest", async () => {
@@ -355,10 +367,10 @@ describe("stored prompts after a resume-record partial open", () => {
 		expect(SessionManager.transcriptLoads.partial).toBe(before + 1);
 		expect(manager.isHistoryLoaded()).toBe(false);
 		try {
-			const blocks = weakResumedBlocks(manager, fixture.digest);
+			const blocks = await weakResumedBlocks(manager, fixture.digest);
 			expect(await collected(blocks, COLLECT_DEADLINE_MS)).toBe(true);
 			// The live reducer cache remains reachable across collection and still answers from the record.
-			expect(manager.readReducer(promptRecordsReducer, fixture.digest).storedPrompt?.digest).toBe(fixture.digest);
+			expect((await readStoredPrompt(manager, fixture.digest))?.digest).toBe(fixture.digest);
 		} catch (error) {
 			await manager.close();
 			throw error;
@@ -393,7 +405,7 @@ describe("stored prompts after a resume-record partial open", () => {
 		}
 	}, 60_000);
 
-	it("restores the sole pre-cut prompt after pastReducerBound loads history, and sends its original bytes", async () => {
+	it("restores the sole pre-cut prompt lazily by range without loading history, and sends its original bytes", async () => {
 		using dir = TempDir.createSync("@omp-resume-prompt-fence-");
 		const fixture = await seedPrompt(dir, true);
 		const before = SessionManager.transcriptLoads.partial;
@@ -413,58 +425,56 @@ describe("stored prompts after a resume-record partial open", () => {
 		);
 		try {
 			expect(opened.path).toBe("partial");
-			expect(manager.isHistoryLoaded()).toBe(true);
-			expect(loadHistory).toHaveBeenCalledTimes(1);
-			expect(isColdEntry(manager.getEntry(fixture.sourceId)!)).toBe(true);
+			expect(manager.isHistoryLoaded()).toBe(false);
+			expect(loadHistory).not.toHaveBeenCalled();
 			await opened.session.prompt("resume after the fence");
 			expect(withoutCacheControl(opened.requests[0]?.system)).toBe(fixture.system);
-			expect(manager.getBranchView().filter(entry => storedPromptDigestOf(entry) === fixture.digest)).toHaveLength(
-				1,
-			);
+			expect(manager.isHistoryLoaded()).toBe(false);
+			expect((await storedOutcome(dir, fixture.file)).storedPrompts).toBe(4);
 		} finally {
 			await opened.close();
 		}
 	}, 60_000);
 
-	for (const [damage, damaged] of Object.entries(DAMAGED_PROMPT_COPIES)) {
-		it(`refuses a resume record whose kept prompt copy holds ${damage}, and restores the prompt from the whole history`, async () => {
+	for (const [damage, damaged] of Object.entries(DAMAGED_PROMPT_RANGES)) {
+		it(`uses one recorded integrity fallback for ${damage}, and sends a real full open's prompt`, async () => {
 			using dir = TempDir.createSync("@omp-resume-prompt-damaged-");
 			const fixture = await seedPrompt(dir, false);
-			await rewriteCompaction(fixture.file, fixture.compaction, compaction => {
-				const states = compaction.resume!.reducers.states;
-				const state = decoded(states["core.prompt-records"]!) as { stored: { digest: string; prompt: string }[] };
-				const kept = state.stored.find(record => record.digest === fixture.digest);
-				if (!kept) throw new Error("Expected the resume record to keep the prompt's copy");
-				kept.prompt = damaged(kept.prompt);
-				states["core.prompt-records"] = encoded(state);
-			});
-			const before = SessionManager.transcriptLoads.partial;
-			const manager = await SessionManager.open(fixture.file, undefined, new FileSessionStorage(), {
-				suppressBreadcrumb: true,
-			});
-			expect(SessionManager.transcriptLoads.partial).toBe(before + 1);
-			expect(manager.isHistoryLoaded()).toBe(false);
-			// Precondition: the record and every reducer state still decode; only the kept prompt's copy is damaged.
-			const compaction = manager.getEntry(fixture.compaction) as CompactionEntry;
-			expect(readResumeRecord(compaction, manager.getSessionId(), { deferDeclarations: true })).toBeDefined();
-			expect(readResumeRecord(compaction, manager.getSessionId())).toBeUndefined();
+			const storage = new FileSessionStorage();
 			const opened = await openAgentSession(
 				fixture.file,
 				dir.path(),
-				new FileSessionStorage(),
-				{ ...options(dir, "Build with ninja."), sessionManager: manager },
+				storage,
+				options(dir, "Build with ninja."),
 				cachedAnswer,
 			);
+			const original = storage.readBytesRange.bind(storage);
+			const ranges = vi.spyOn(storage, "readBytesRange").mockImplementation(async (file, start, bytes) => {
+				const raw = await original(file, start, bytes);
+				const entry = JSON.parse(new TextDecoder().decode(raw)) as SessionEntry;
+				damaged(entry);
+				const body = JSON.stringify(entry);
+				const length = Buffer.byteLength(body);
+				if (length >= bytes) throw new Error("Damage must fit in the original physical line");
+				return new TextEncoder().encode(`${body}${" ".repeat(bytes - length - 1)}\n`);
+			});
+			const warn = vi.spyOn(logger, "warn");
+			const fallbacks = Object.values(SessionManager.historyFallbacks).reduce((sum, count) => sum + count, 0);
 			try {
-				expect(manager.isHistoryLoaded()).toBe(true);
-				const source = manager.getEntry(fixture.sourceId)!;
-				expect(isColdEntry(source)).toBe(true);
-				expect(storedPromptOfEntry(source)?.digest).toBe(fixture.digest);
-				await opened.session.prompt("resume after the refused record");
+				await opened.session.prompt("resume after the refused range");
 				expect(withoutCacheControl(opened.requests[0]?.system)).toBe(fixture.system);
+				expect(opened.manager.isHistoryLoaded()).toBe(false);
+				expect(ranges).toHaveBeenCalledTimes(1);
+				expect(Object.values(SessionManager.historyFallbacks).reduce((sum, count) => sum + count, 0)).toBe(
+					fallbacks + 1,
+				);
 				expect(
-					manager.getBranchView().filter(entry => storedPromptDigestOf(entry) === fixture.digest),
-				).toHaveLength(1);
+					warn.mock.calls.some(
+						([message]) => message === "Session stored prompt first request window disagrees with transcript",
+					),
+				).toBe(true);
+				await opened.session.applyPendingPrompt("later boundary");
+				expect(ranges).toHaveBeenCalledTimes(1);
 			} finally {
 				await opened.close();
 			}
@@ -506,7 +516,7 @@ describe("prompt records after a resume-record partial open", () => {
 		}, 120_000);
 	}
 
-	it("newest prompt stored with the copy the record dropped, resumed under a model that binds no prompt: the skipped startup read leaves the history unread, and the first request equals a full open's", async () => {
+	it("an older stored prompt resumed under a non-restoring model adds no startup read, and the first request equals a full open's", async () => {
 		using dir = TempDir.createSync("@omp-resume-prompt-skip-");
 		const seed = await seedPrompts(dir, {
 			model: BOUND_MODEL,
@@ -516,7 +526,7 @@ describe("prompt records after a resume-record partial open", () => {
 			lastModel: UNBOUND_MODEL,
 		});
 		expect(seed.recorded).toBe(seed.own);
-		expect(seed.answers.recorded).toBe("dropped");
+		expect(seed.answers.recorded).toBe("range");
 		const bytes = await Bun.file(seed.file).bytes();
 		const answers: { system: string; messages: string }[] = [];
 		for (const [storage, path] of [
@@ -543,7 +553,7 @@ describe("prompt records after a resume-record partial open", () => {
 		using dir = TempDir.createSync("@omp-resume-prompt-switch-");
 		const seed = await seedPrompts(dir, NEWEST_PROMPTS[0].shape);
 		expect(seed.answers.recorded).toBe("none");
-		expect(seed.answers.other).toBe("dropped");
+		expect(seed.answers.other).toBe("range");
 		const bytes = await Bun.file(seed.file).bytes();
 		const systems: string[] = [];
 		const outcomes: StoredOutcome[] = [];
@@ -588,7 +598,7 @@ describe("prompt records after a resume-record partial open", () => {
 	it("a tool-set change after a partial open under a model that binds no prompt commits its rebuilt prompt without reading the history, and the next request equals a full open's", async () => {
 		using dir = TempDir.createSync("@omp-resume-prompt-tools-");
 		const seed = await seedPrompts(dir, NEWEST_PROMPTS[0].shape);
-		expect(seed.answers.other).toBe("dropped");
+		expect(seed.answers.other).toBe("range");
 		const bytes = await Bun.file(seed.file).bytes();
 		const systems: string[] = [];
 		for (const [storage, path] of [
@@ -615,11 +625,11 @@ describe("prompt records after a resume-record partial open", () => {
 		expect(partial).toBe(full);
 	}, 120_000);
 
-	it("newest prompt stored with its copy kept, this process's operator inputs changed: the first reply stores the new prompt and reads no history, as after a full open", async () => {
+	it("changed operator inputs send and store the new prompt without loading history, as after a full open", async () => {
 		using dir = TempDir.createSync("@omp-resume-prompt-changed-");
 		const seed = await seedPrompts(dir, NEWEST_PROMPTS[1].shape);
-		expect(seed.answers.recorded).toBe("copy");
-		expect(seed.answers.other).toBe("dropped");
+		expect(seed.answers.recorded).toBe("range");
+		expect(seed.answers.other).toBe("range");
 		const bytes = await Bun.file(seed.file).bytes();
 		const answers: { system: string; messages: string }[] = [];
 		const outcomes: StoredOutcome[] = [];
@@ -668,11 +678,11 @@ describe("prompt records after a resume-record partial open", () => {
 		expect(outcomes[0]).toEqual(outcomes[1]!);
 	}, 120_000);
 
-	it("this process's own build is a stored prompt whose copy the record dropped: the first reply stores it no second time and reads no history, a rebuild of those bytes reads the history first, awaited and reported, and both requests equal a full open's", async () => {
+	it("returns to an older pre-cut prompt by range, stores no redundant prompt and matches a full open", async () => {
 		using dir = TempDir.createSync("@omp-resume-prompt-dropped-");
 		const seed = await seedPrompts(dir, { model: BOUND_MODEL, before: 0, after: 3, replyAfterCut: false });
-		expect(seed.answers.own).toBe("dropped");
-		expect(seed.answers.recorded).toBe("copy");
+		expect(seed.answers.own).toBe("range");
+		expect(seed.answers.recorded).toBe("range");
 		const bytes = await Bun.file(seed.file).bytes();
 		const systems: string[][] = [];
 		const outcomes: StoredOutcome[] = [];
@@ -688,18 +698,16 @@ describe("prompt records after a resume-record partial open", () => {
 				const loadHistory = vi.spyOn(manager, "loadHistory");
 				const loads = SessionManager.transcriptLoads.history;
 				await session.prompt("resume");
-				// The branch stores the reply's prompt already, which the record answers without its copy.
+				// Digest membership needs no body read and prevents a redundant prompt append.
 				expect(endsWithReply(manager)).toBe(true);
 				expect(manager.isHistoryLoaded()).toBe(path === "full");
 				if (path === "partial") expect(loadHistory).not.toHaveBeenCalled();
-				// The commit lists what the stored prompt of the same bytes lists, whose copy only the whole history holds.
+				// The commit resolves the stored listing from its exact range, not a whole-history preload.
 				await session.refreshBaseSystemPrompt();
-				expect(manager.isHistoryLoaded()).toBe(true);
+				expect(manager.isHistoryLoaded()).toBe(path === "full");
 				if (path === "partial") {
-					expect(loadHistory.mock.calls.map(([reason]) => reason)).toEqual([
-						expect.stringContaining("core.prompt-records"),
-					]);
-					expect(SessionManager.transcriptLoads.history).toBe(loads + 1);
+					expect(loadHistory).not.toHaveBeenCalled();
+					expect(SessionManager.transcriptLoads.history).toBe(loads);
 				}
 				await session.prompt("after the rebuild");
 				expect(endsWithReply(manager)).toBe(true);
@@ -853,3 +861,479 @@ describe("the holds a kept prompt's change goes on from after a resume-record pa
 		expect(partial).toEqual(full!);
 	}, 120_000);
 });
+
+/** Declared hooks stand in for late tool activation and startup resources_discover skill discovery. */
+const rangeStartupExtension: ExtensionFactory = pi => {
+	pi.registerSessionReducer({
+		id: "test.prompt-range-startup",
+		version: 1,
+		scope: "path",
+		retains: "the number of entries seen by the startup fixture",
+		init: () => ({ count: 0 }),
+		step(state) {
+			state.count++;
+		},
+		read: state => state.count,
+		validate: (state): state is { count: number } =>
+			typeof state === "object" && state !== null && "count" in state && typeof state.count === "number",
+	});
+	pi.on("session_start", async () => {
+		pi.registerTool({
+			name: "range_status",
+			label: "Range status",
+			description: "Reports the current fixture phase.",
+			parameters: type({}),
+			defaultInactive: true,
+			async execute() {
+				return { content: [{ type: "text", text: "phase recorded" }] };
+			},
+		});
+		await pi.setActiveTools([...pi.getActiveTools(), "range_status"]);
+	});
+	pi.on("resources_discover", (_event, ctx) => ({ skillPaths: [`${ctx.cwd}/range-skills`] }));
+};
+
+for (const backend of MEMORY_STORES.filter(store => store.kind !== "redis")) {
+	describe.skipIf(backend.kind !== "file" && backend.kind !== "sqlite" && !backend.url && !requireAllStores)(
+		`${backend.kind} stored-prompt ranges`,
+		() => {
+			for (const firstBoundary of ["first request", "state response"] as const) {
+				it(`c-resume-reads stored prompt: ${firstBoundary} reads one exact line after startup renders, then reuses it`, async () => {
+					using dir = TempDir.createSync("@omp-prompt-range-phases-");
+					await Bun.write(
+						dir.join("range-skills/check/SKILL.md"),
+						"---\nname: range-check\ndescription: Inspect the current parser state.\n---\nInspect parser state.\n",
+					);
+					const inputs = { extensions: [rangeStartupExtension], mergeDiscoveredSkillPaths: true };
+					const fixture = await seedPrompt(dir, false, inputs);
+					const original = await Bun.file(fixture.file).bytes();
+					const store = await memoryWindowStore(backend.kind, backend.url);
+					try {
+						await installMemoryTranscript(store, original);
+						const phases: Array<{ phase: string } & ReadCounts> = [];
+						const capture = (phase: string) => phases.push({ phase, ...store.counter.stop() });
+						store.counter.start();
+						const manager = await SessionManager.open(store.target, dir.path(), store.storage, {
+							suppressBreadcrumb: true,
+						});
+						capture("open");
+						const chunks = vi.spyOn(store.storage, "readChunks");
+						const whole = vi.spyOn(store.storage, "readText");
+						const readRange = store.storage.readBytesRange!.bind(store.storage);
+						const ranges = vi.spyOn(store.storage, "readBytesRange");
+						const render = vi.spyOn(promptBuilder, "buildSystemPrompt");
+						store.counter.start();
+						const opened = await openAgentSession(
+							store.target,
+							dir.path(),
+							store.storage,
+							{
+								...options(dir, "Build with ninja."),
+								...inputs,
+								sessionManager: manager,
+							},
+							answerFrom(4000),
+						);
+						capture("SDK");
+						try {
+							expect(ranges).not.toHaveBeenCalled();
+							expect(chunks).not.toHaveBeenCalled();
+							expect(whole).not.toHaveBeenCalled();
+							store.counter.start();
+							const rendersBeforeHooks = render.mock.calls.length;
+							await initializeExtensions(opened.session, {
+								reportSendError: (_action, error) => {
+									throw error;
+								},
+								reportRuntimeError: error => {
+									throw new Error(JSON.stringify(error));
+								},
+							});
+							await opened.session.runToolRegistryMutation(() =>
+								opened.session.setActiveToolPresentation(["read", "range_status"], []),
+							);
+							capture("hooks");
+							expect(render.mock.calls.length).toBeGreaterThan(rendersBeforeHooks);
+							expect(ranges).not.toHaveBeenCalled();
+							expect(chunks).not.toHaveBeenCalled();
+							expect(whole).not.toHaveBeenCalled();
+							const line = manager.readReducer(promptRecordsReducer, { record: fixture.digest })
+								.storedPromptRecord?.line;
+							if (!line) throw new Error("Expected the prompt's physical range");
+							const hooks = opened.session.extensionRunner;
+							if (!hooks) throw new Error("Expected the declared startup extension");
+							const beforeAgent = vi.spyOn(hooks, "emitBeforeAgentStart");
+							store.counter.start(true);
+							if (firstBoundary === "state response") {
+								const entered = Promise.withResolvers<void>();
+								const release = Promise.withResolvers<void>();
+								ranges.mockImplementation(async (file, start, bytes) => {
+									entered.resolve();
+									await release.promise;
+									return readRange(file, start, bytes);
+								});
+								const first = readRpcPromptState(opened.session);
+								await entered.promise;
+								const second = readRpcPromptState(opened.session);
+								release.resolve();
+								for (const state of await Promise.all([first, second])) {
+									expect(withoutCacheControl(state.systemPrompt.map(text => ({ type: "text", text })))).toBe(
+										fixture.system,
+									);
+									expect(state.dumpTools.map(tool => tool.name)).toContain("range_status");
+								}
+								capture("state response");
+								store.counter.start(true);
+							}
+							await opened.session.prompt("one measured stored-prompt turn");
+							capture("first request");
+							expect(ranges.mock.calls.map(([, start, bytes]) => ({ start, bytes }))).toEqual([line]);
+							const measured = phases.filter(
+								phase => phase.phase === "first request" || phase.phase === "state response",
+							);
+							expect(measured.reduce((sum, phase) => sum + phase.bytes, 0)).toBe(line.bytes);
+							expect(beforeAgent.mock.calls[0]?.[2]).toEqual(opened.session.baseSystemPrompt);
+							expect(withoutCacheControl(opened.requests[0]?.system)).toBe(fixture.system);
+							expect(manager.isHistoryLoaded()).toBe(false);
+							expect(chunks).not.toHaveBeenCalled();
+							expect(whole).not.toHaveBeenCalled();
+							await opened.session.applyPendingPrompt("stored prompt later response");
+							expect(ranges).toHaveBeenCalledTimes(1);
+							const actual = withoutCacheControl(opened.requests[0]?.system);
+							render.mockRestore();
+							await opened.close();
+							const fullManager = await openFullReference(fixture.file, dir.path(), original);
+							const full = await openAgentSession(
+								"",
+								dir.path(),
+								store.storage,
+								{ ...options(dir, "Build with ninja."), ...inputs, sessionManager: fullManager },
+								answerFrom(5000),
+							);
+							try {
+								await initializeExtensions(full.session, {
+									reportSendError: (_action, error) => {
+										throw error;
+									},
+									reportRuntimeError: error => {
+										throw new Error(JSON.stringify(error));
+									},
+								});
+								await full.session.setActiveToolPresentation(["read", "range_status"], []);
+								await full.session.prompt("one measured stored-prompt turn");
+								expect(actual).toBe(withoutCacheControl(full.requests[0]?.system));
+							} finally {
+								await full.close();
+							}
+						} catch (error) {
+							render.mockRestore();
+							await opened.close();
+							throw error;
+						}
+						console.log(`stored-prompt read phases ${backend.kind}: ${JSON.stringify(phases)}`);
+					} finally {
+						await store.close();
+					}
+				}, 240_000);
+			}
+		},
+	);
+}
+
+it("rejects legacy copied-body prompt state and opens the real complete transcript", async () => {
+	using dir = TempDir.createSync("@omp-prompt-range-old-state-");
+	const fixture = await seedPrompt(dir, false);
+	await rewriteCompaction(fixture.file, fixture.compaction, compaction => {
+		const snapshot = compaction.resume!.reducers;
+		const state = decodeReducerState(snapshot, promptRecordsReducer.id) as { stored: Array<Record<string, unknown>> };
+		state.stored[0]!.prompt = encodeReducerState({ blocks: ["legacy copied blocks"] });
+		snapshot.states[promptRecordsReducer.id] = encodeReducerState(state);
+	});
+	const storage = new FileSessionStorage();
+	const ranges = vi.spyOn(storage, "readBytesRange");
+	const opened = await openAgentSession(
+		fixture.file,
+		dir.path(),
+		storage,
+		options(dir, "Build with ninja."),
+		cachedAnswer,
+	);
+	try {
+		expect(opened.manager.isHistoryLoaded()).toBe(true);
+		await opened.session.prompt("resume from the incompatible state");
+		expect(withoutCacheControl(opened.requests[0]?.system)).toBe(fixture.system);
+		expect(ranges).not.toHaveBeenCalled();
+	} finally {
+		await opened.close();
+	}
+}, 60_000);
+
+/** Two real rendered prompts; B's stored listing deliberately differs from today's render metadata. */
+async function seedPromptPair(dir: TempDir) {
+	const manager = SessionManager.create(dir.path(), dir.join("sessions"), new FileSessionStorage(), {
+		suppressBreadcrumb: true,
+	});
+	manager.appendModelChange(`anthropic/${BOUND_MODEL}`);
+	const opened = await openAgentSession(
+		"",
+		dir.path(),
+		new FileSessionStorage(),
+		{ ...options(dir, "Build with make."), toolNames: ["read", "write", "bash"], sessionManager: manager },
+		cachedAnswer,
+	);
+	try {
+		await opened.session.setActiveToolPresentation(["read", "write"], [], true);
+		await opened.session.prompt("store initial prompt B");
+		const bDigest = manager.readReducer(promptRecordsReducer, undefined).recordedPromptDigest!;
+		const b = manager.readReducer(promptRecordsReducer, bDigest).storedPrompt;
+		if (!b) throw new Error("Expected the first rendered prompt");
+		const bId = manager.appendCustomEntry("system-prompt", {
+			...b,
+			toolNames: ["stored-only-tool"],
+			xdevNames: ["stored-only-device"],
+			skills: [{ name: "stored-only-skill", description: "The skill this recorded prompt listed." }],
+		});
+		await opened.session.setActiveToolPresentation([], [], true);
+		await opened.session.prompt("store initial prompt A");
+		const aDigest = manager.readReducer(promptRecordsReducer, undefined).recordedPromptDigest!;
+		expect(aDigest).not.toBe(bDigest);
+		for (let index = 0; index < 160; index++) {
+			manager.appendMessage(user(`old question ${index} ${BODY}`));
+			manager.appendMessage(assistant(`old answer ${index} ${BODY}`, "anthropic"));
+		}
+		const keep = manager.appendMessage(user("keep the current A request"));
+		manager.appendCompaction("summary with both prompt ranges", undefined, keep, 1000);
+		opened.session.agent.replaceMessages(opened.session.buildDisplaySessionContext().messages);
+		await opened.session.prompt("after both prompts moved before the cut");
+		await manager.flush();
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("Expected a persisted session");
+		return { file, bytes: await Bun.file(file).bytes(), aDigest, bDigest, bId };
+	} finally {
+		await opened.close();
+	}
+}
+
+for (const backend of MEMORY_STORES.filter(store => store.kind !== "redis")) {
+	it.skipIf(backend.kind !== "file" && backend.kind !== "sqlite" && !backend.url && !requireAllStores)(
+		`${backend.kind}: initial A then post-apply B uses B's recorded roster, devices and skills and reads B's exact range once`,
+		async () => {
+			using dir = TempDir.createSync("@omp-prompt-range-distinct-");
+			const undo = deterministic();
+			const fixture = await seedPromptPair(dir);
+			const store = await memoryWindowStore(backend.kind, backend.url);
+			try {
+				await installMemoryTranscript(store, fixture.bytes);
+				const opened = await openAgentSession(
+					store.target,
+					dir.path(),
+					store.storage,
+					{
+						...options(dir, "Build with make."),
+						toolNames: ["read", "write", "bash"],
+					},
+					answerFrom(7000),
+				);
+				const range = vi.spyOn(store.storage, "readBytesRange");
+				const chunks = vi.spyOn(store.storage, "readChunks");
+				const whole = vi.spyOn(store.storage, "readText");
+				let actual: { system: string; tools: string; messages: string };
+				try {
+					const aLine = opened.manager.readReducer(promptRecordsReducer, { record: fixture.aDigest })
+						.storedPromptRecord?.line;
+					const bLine = opened.manager.readReducer(promptRecordsReducer, { record: fixture.bDigest })
+						.storedPromptRecord?.line;
+					if (!aLine || !bLine) throw new Error("Expected both physical prompt ranges");
+					await readRpcPromptState(opened.session);
+					expect(range.mock.calls.map(([, start, bytes]) => ({ start, bytes }))).toEqual([aLine]);
+					store.counter.start(true);
+					await opened.session.setActiveToolPresentation(["read", "write"], [], true);
+					const read = store.counter.stop();
+					expect(range.mock.calls.map(([, start, bytes]) => ({ start, bytes }))).toEqual([aLine, bLine]);
+					expect(read.bytes).toBe(bLine.bytes);
+					expect(read.perCallBytes).toEqual([bLine.bytes]);
+					await opened.session.setActiveToolPresentation(["read", "write"], [], true);
+					await opened.session.applyPendingPrompt("stored prompt later A boundary");
+					expect(range).toHaveBeenCalledTimes(2);
+					expect(chunks).not.toHaveBeenCalled();
+					expect(whole).not.toHaveBeenCalled();
+					await opened.session.prompt("send B with its recorded listing");
+					expect(textOf(opened.requests[0]!.messages)).toContain("stored-only-tool");
+					expect(textOf(opened.requests[0]!.messages)).toContain("stored-only-skill");
+					expect(textOf(opened.requests[0]!.messages)).toContain("stored-only-device");
+					expect(
+						opened.manager.getBranchFromCut().filter(entry => storedPromptDigestOf(entry) === fixture.bDigest),
+					).toHaveLength(0);
+					expect(opened.manager.isHistoryLoaded()).toBe(false);
+					actual = {
+						system: withoutCacheControl(opened.requests[0]?.system),
+						tools: withoutCacheControl(opened.requests[0]?.tools),
+						messages: withoutCacheControl(opened.requests[0]?.messages),
+					};
+				} finally {
+					await opened.close();
+				}
+				const manager = await openFullReference(fixture.file, dir.path(), fixture.bytes);
+				const full = await openAgentSession(
+					"",
+					dir.path(),
+					store.storage,
+					{
+						...options(dir, "Build with make."),
+						toolNames: ["read", "write", "bash"],
+						sessionManager: manager,
+					},
+					answerFrom(8000),
+				);
+				try {
+					await full.session.applyPendingPrompt("full reference state");
+					await full.session.setActiveToolPresentation(["read", "write"], [], true);
+					await full.session.setActiveToolPresentation(["read", "write"], [], true);
+					await full.session.prompt("send B with its recorded listing");
+					expect(actual).toEqual({
+						system: withoutCacheControl(full.requests[0]?.system),
+						tools: withoutCacheControl(full.requests[0]?.tools),
+						messages: withoutCacheControl(full.requests[0]?.messages),
+					});
+				} finally {
+					await full.close();
+				}
+			} finally {
+				await store.close();
+				undo();
+			}
+		},
+		240_000,
+	);
+}
+
+it("uses the open-time hold decision when a state response first applies the prompt six minutes later", async () => {
+	using dir = TempDir.createSync("@omp-prompt-range-open-clock-");
+	const fixture = await seedHeldChange(dir);
+	const undo = deterministic(REOPEN_IDS);
+	const storage = new FileSessionStorage();
+	const ranges = vi.spyOn(storage, "readBytesRange");
+	let opened: OpenedSession | undefined;
+	try {
+		opened = await openAgentSession(
+			fixture.file,
+			dir.path(),
+			storage,
+			{
+				...options(dir, "Build with make."),
+				settings: await overlaySettings(dir, fixture.overlay),
+			},
+			answerFrom(9000),
+		);
+		expect(ranges).not.toHaveBeenCalled();
+		setSystemTime(new Date(Date.now() + 6 * 60_000));
+		await opened.session.applyPendingPrompt("stored prompt RPC get_state");
+		expect(withoutCacheControl(opened.session.systemPrompt.map(text => ({ type: "text", text })))).toBe(
+			fixture.system,
+		);
+		expect(ranges).toHaveBeenCalledTimes(1);
+	} finally {
+		try {
+			await opened?.close();
+		} finally {
+			ranges.mockRestore();
+			undo();
+		}
+	}
+}, 120_000);
+
+it("applies after beginDispose and persists the same parked prompt and live build as a real full open", async () => {
+	using dir = TempDir.createSync("@omp-prompt-range-dispose-");
+	const fixture = await seedPrompt(dir, false);
+	const writer = await SessionManager.open(fixture.file, dir.path(), new FileSessionStorage(), {
+		suppressBreadcrumb: true,
+	});
+	await writer.loadHistory();
+	writer.appendSessionInit({
+		systemPrompt: ["the prior parked prompt"],
+		task: "resume the parser review",
+		tools: ["read"],
+	});
+	await writer.flush();
+	await writer.close();
+	const bytes = await Bun.file(fixture.file).bytes();
+	const results: unknown[] = [];
+	for (const full of [false, true]) {
+		const manager = full
+			? await openFullReference(fixture.file, dir.path(), bytes)
+			: await SessionManager.open(fixture.file, dir.path(), new FileSessionStorage(), { suppressBreadcrumb: true });
+		const opened = await openAgentSession(
+			fixture.file,
+			dir.path(),
+			manager.getStorage(),
+			{
+				...options(dir, "Build with ninja."),
+				sessionManager: manager,
+			},
+			answerFrom(10000),
+		);
+		const parked = vi.spyOn(manager, "appendSessionInit");
+		const range = vi.spyOn(manager.getStorage(), "readBytesRange");
+		await opened.session.refreshBaseSystemPrompt();
+		expect(range).not.toHaveBeenCalled();
+		opened.session.beginDispose();
+		await opened.close();
+		expect(parked).toHaveBeenCalledTimes(1);
+		const saved = parked.mock.calls[0]![0];
+		expect(JSON.stringify(saved.systemPrompt)).toContain("Build with ninja.");
+		results.push({
+			systemPrompt: saved.systemPrompt,
+			heldChangeBase: saved.heldChangeBase,
+			livePromptBuild: saved.livePromptBuild,
+		});
+		if (!full) expect(range).toHaveBeenCalledTimes(1);
+	}
+	expect(results[0]).toEqual(results[1]);
+}, 120_000);
+
+it("awaits and labels a settings-change body read, then sends a full open's prompt after the setting is set back", async () => {
+	using dir = TempDir.createSync("@omp-prompt-range-settings-");
+	const fixture = await seedHeldChange(dir);
+	const bytes = await Bun.file(fixture.file).bytes();
+	const requests: Array<{ system: string; messages: string }> = [];
+	for (const [storage, path] of [
+		[new FileSessionStorage(), "partial"],
+		[new FullReadStorage(), "full"],
+	] as const) {
+		await Bun.write(fixture.overlay, personalityConfig("friendly"));
+		const settings = await overlaySettings(dir, fixture.overlay);
+		await reopen(
+			dir,
+			fixture.file,
+			bytes,
+			storage,
+			async opened => {
+				const ranges = vi.spyOn(opened.manager.getStorage(), "readBytesRange");
+				const windows = vi.spyOn(opened.manager, "readReducerWindow");
+				await reloadOverlay(
+					{ session: opened.session, settings, overlay: fixture.overlay },
+					personalityConfig("default"),
+					RELOAD_CALLS,
+				);
+				if (path === "partial") {
+					expect(ranges).toHaveBeenCalledTimes(1);
+					expect(
+						windows.mock.calls.filter(([reducer]) => reducer.id === promptRecordsReducer.id).map(call => call[5]),
+					).toEqual([expect.stringContaining("settings-change")]);
+				}
+				await readRpcPromptState(opened.session);
+				await opened.session.prompt("after setting the held value back");
+				requests.push({
+					system: withoutCacheControl(opened.requests[0]?.system),
+					messages: withoutCacheControl(opened.requests[0]?.messages),
+				});
+				expect(opened.manager.isHistoryLoaded()).toBe(path === "full");
+			},
+			{
+				settings,
+				contextFiles: [{ path: dir.join("AGENTS.md"), content: "Build with ninja." }],
+			},
+		);
+	}
+	expect(requests[0]).toEqual(requests[1]);
+}, 240_000);

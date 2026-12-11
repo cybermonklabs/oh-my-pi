@@ -17,6 +17,12 @@ The provider-facing prompt is an ordered block array. Static, cwd-independent bl
 
 On Anthropic, the system cache breakpoint lands on the last block before the first `<project-context>` (or `<memories>`) block, so sessions and subagent spawns of the same agent in different directories (for example one git worktree per task) share the static prompt as a cached prefix. Other providers receive the same ordered blocks.
 
+After a partial resume, an older stored prompt is represented by its digests, entry id and exact stored byte range, not another copy of its text. Construction and startup hooks read no older prompt body. Startup rebuilds render normally, but decide whether to keep the stored prefix when it is applied before the first request's agent-start hooks, or before an earlier prompt-returning or writing operation such as RPC `get_state`, a side turn, compaction, handoff, `/tan`, subagent initialization or disposal.
+
+The first such operation reads and verifies only the selected stored line on file and SQL storage. Later operations reuse that answer. A later rebuild that reproduces a different stored prompt reads its recorded tool/device/skill listing once; those cached listings keep no historical prompt blocks. Full opens and prompts resident after the compaction cut restore synchronously as before. Older resume records containing copied prompt text require a full open before a new compatible record is written. Redis keeps its existing full-open behavior.
+
+Storage masking has a separate digest for the actual stored blocks. A successful range verification still applies the same provider-prefix acceptance rule as a full open: masked blocks that no longer match the live prompt digest are not silently substituted for the provider's cached prefix. A damaged range reports an integrity warning and uses one operation-local full read.
+
 ## Inputs and precedence
 
 | Input                                   | Source                 | Effect                                                                                                                             |

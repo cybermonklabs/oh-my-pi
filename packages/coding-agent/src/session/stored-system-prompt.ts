@@ -4,7 +4,7 @@
  * session's lookup of a stored prompt (`session-tools.ts`) and for the mark a
  * record keeps as it goes cold (`convertToColdEntry` in `cold-entries.ts`),
  * which imports nothing of the session's tools; and the models the session
- * stores them for ({@link isPromptRestoringModel}), which `sdk.ts` reads too.
+ * stores them for ({@link isPromptRestoringModel}).
  */
 import type { Model } from "@oh-my-pi/pi-ai";
 import { isAppendOnlyModel } from "@oh-my-pi/pi-ai/providers/openai-shared";

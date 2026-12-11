@@ -107,7 +107,6 @@ import {
 	promptDigestOfEntry,
 	type PromptRecordsAnswer,
 	promptRecordsReducer,
-	type StoredPromptRecord,
 	toolsDigestOfEntry,
 } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import { storedPromptOfEntry } from "@oh-my-pi/pi-coding-agent/session/stored-system-prompt";
@@ -638,27 +637,10 @@ export interface FullHistoryReadChecks {
 }
 
 /**
- * The prompt a `{ record }` read's `record` gives its callers (`SessionTools.#storedPrompt`), read through the
- * reducer's own prompt read (`promptOfRecord` in session-tools.ts): a bounded record's compressed copy decoded, else
- * the entry the fold read the record from. A record whose copy the bound dropped refuses that read past its bound; a
- * caller holding every entry, as a whole-history session does, then reads the entry the record names by id.
- */
-function storedRecordPrompt(record: StoredPromptRecord, entries: readonly SessionEntry[], now: number) {
-	const history = entriesReader(entries);
-	try {
-		return promptRecordsReducer.read({ stored: [record], holds: {} }, now, record.digest, history).storedPrompt;
-	} catch (error) {
-		if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
-		const [entry] = history([record.id]);
-		return entry && storedPromptOfEntry(entry);
-	}
-}
-
-/**
  * `answer` of the reducer `reducerId` as its callers read it, for the comparison with the record-free full fold; the
- * answer of any other reducer whole. `core.prompt-records`: a `{ record }` read's record by its digest and id, with the
- * prompt it resolves to ({@link storedRecordPrompt}) in place of the compressed copy a bounded state stores, which
- * callers read only through that resolution. `core.session-facts`: the conversation tip by its own enumerable
+ * answer of any other reducer whole. `core.prompt-records`: a `{ record }` read by its live digest and id with the
+ * prompt resolved through the same body reader consumers use. Physical ranges and stored-form digests are storage
+ * provenance, not consumer prompt content. `core.session-facts`: the conversation tip by its own enumerable
  * string-keyed values (`cloneJsonTree`). A stored state holds a JSON copy of the tip, without the symbol-keyed tags of
  * a live message (`kPersistedSessionEntryId`, its request's provider and image placeholder), which `Bun.deepEquals`
  * compares and no caller reads: `getConversationTip` gives the tip to `ui-helpers.ts`, which reads its timestamp.
@@ -668,7 +650,12 @@ function callerAnswer(reducerId: string, answer: unknown, entries: readonly Sess
 		const prompts = answer as PromptRecordsAnswer;
 		const record = prompts.storedPromptRecord;
 		if (!record) return answer;
-		const resolvedPrompt = storedRecordPrompt(record, entries, now);
+		const resolvedPrompt = promptRecordsReducer.read(
+			{ stored: [record], holds: {} },
+			now,
+			record.digest,
+			entriesReader(entries),
+		).storedPrompt;
 		return { ...prompts, storedPromptRecord: { digest: record.digest, id: record.id, resolvedPrompt } };
 	}
 	if (reducerId === sessionFactsReducer.id) {

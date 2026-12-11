@@ -46,6 +46,7 @@ import { HINDSIGHT_APPEND_PENDING_ENTRY_TYPE } from "../hindsight/append-entry";
 import { carryRetainPosition, HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE } from "../hindsight/retain-entry";
 import { messageVersions } from "../hindsight/transcript";
 import { hasStoredMemoryTranscriptRanges, sealMemoryTranscriptRanges } from "../hindsight/memory-transcript";
+import { hasStoredPromptRanges, sealStoredPromptRanges } from "./session-tools";
 import {
 	coalesceStoredSessionLines,
 	storedSessionLine,
@@ -1432,11 +1433,12 @@ interface SessionLineLayout {
 	readonly resumes: Map<string, ResumeRecord | undefined>;
 	readonly complete: boolean;
 	/**
-	 * A whole-body walk only, reset at the start of each walk: how many entries its masking pass has masked, and how
-	 * many leading ones of them came back as the same object (the entry-identity check). A loaded record's line comes after
-	 * every entry before its cut, so a full rewrite reads this for them without masking any entry again.
+	 * A whole-body walk only, reset at the start of each walk: how many entries its masking pass has masked, how many
+	 * leading ones came back as the same object (`same`, the entry-identity check for loaded records), and how many
+	 * leading ones either came back unchanged or were written by this manager at the current mask epoch (`storedSame`).
+	 * A compaction's line comes after every entry before its cut, so a full rewrite reads these without masking again.
 	 */
-	readonly maskPass?: { walked: number; same: number };
+	readonly maskPass?: { walked: number; same: number; storedSame: number };
 }
 
 /**
@@ -1519,7 +1521,7 @@ function findTailCut(records: readonly FileEntry[], sessionId: string): TailCut 
 				if (!record || !ids || Buffer.byteLength(JSON.stringify(entry.resume), "utf8") > RESUME_RECORD_MAX_BYTES) {
 					return "full";
 				}
-				if (!hasStoredMemoryTranscriptRanges(record)) return "full";
+				if (!hasStoredMemoryTranscriptRanges(record) || !hasStoredPromptRanges(record)) return "full";
 				const keptId = entry.firstKeptEntryId === "" ? entry.providerReplayThroughEntryId : entry.firstKeptEntryId;
 				if (!keptId) return { cutIndex: cursor, compactionIndex: cursor, record, ids };
 				compaction = { index: cursor, record, ids, keptId };
@@ -2075,8 +2077,9 @@ export class SessionManager {
 	 */
 	static readonly transcriptLoads = { partial: 0, full: 0, history: 0, recovery: 0 };
 	/**
-	 * Full-history retries by the reason the bounded reader could not answer, and memory operations' operation-local
-	 * whole reads by the reason their window was refused ({@link readReducerWindow}).
+	 * Full-history retries by the reason the bounded reader could not answer, and reducer-window operations' local
+	 * whole reads by the reason their window was refused ({@link readReducerWindow}). Keys are refusal reasons, not
+	 * operation labels; a byte-limit reason includes its operation label when constructed.
 	 */
 	static readonly historyFallbacks: Record<string, number> = {};
 
@@ -4681,7 +4684,15 @@ export class SessionManager {
 					this.#omitRestoredProvenance(source.id);
 					const { resume: _resume, ...withoutRecord } = source;
 					source = withoutRecord;
-				} else if ((built !== undefined && built.epoch !== epoch) || (built === undefined && mask !== null)) {
+				} else if (
+					(built !== undefined && built.epoch !== epoch) ||
+					(built === undefined && mask !== null) ||
+					(withoutPatches &&
+						layout.complete &&
+						mask !== null &&
+						layout.maskPass !== undefined &&
+						(cut === -1 || layout.maskPass.storedSame < cut))
+				) {
 					// Mask-off rewrites of loaded records remain unchanged while provenance holds; a record built here must match even while off.
 					const rewriting = withoutPatches && (built === undefined || this.#lineMaskEpochs.has(entry));
 					proven =
@@ -4710,14 +4721,12 @@ export class SessionManager {
 		if (layout && source.type === "compaction") {
 			let resume = source.resume;
 			if (resume) {
-				resume = sealMemoryTranscriptRanges(
-					resume,
-					id =>
-						id === source.id && lineStart !== undefined
-							? { start: lineStart, bytes: 0 }
-							: (layout.lines.get(id) ?? (layout.complete ? undefined : this.#storedLines.get(id))),
-					layout.complete,
-				);
+				const lineOf = (id: string) =>
+					id === source.id && lineStart !== undefined
+						? { start: lineStart, bytes: 0 }
+						: (layout.lines.get(id) ?? (layout.complete ? undefined : this.#storedLines.get(id)));
+				resume = sealMemoryTranscriptRanges(resume, lineOf, layout.complete);
+				if (resume) resume = sealStoredPromptRanges(resume, lineOf, layout.complete);
 				if (resume) resume = recordWithinCap(resume);
 			}
 			if (proven && resume) SessionManager.storeMaskRewriteKeptRecords++;
@@ -4732,6 +4741,16 @@ export class SessionManager {
 		const pass = layout?.maskPass;
 		if (pass) {
 			if (masked === source && pass.same === pass.walked) pass.same++;
+			if (pass.storedSame === pass.walked) {
+				if (masked === source) {
+					pass.storedSame++;
+				} else {
+					const writtenEpoch = this.#lineMaskEpochs.get(entry)?.epoch;
+					const writtenAtEpoch =
+						writtenEpoch !== undefined ? writtenEpoch === storeMaskEpoch(mask) : this.#recordedHere.has(entry);
+					if (writtenAtEpoch) pass.storedSame++;
+				}
+			}
 			pass.walked++;
 		}
 		return `${persistedEntryText(masked, this.#blobs)}\n`;
@@ -4974,7 +4993,7 @@ export class SessionManager {
 		const entries = this.#entries;
 		const entryCount = entries.length;
 		const manager = this;
-		const maskPass = { walked: 0, same: 0 };
+		const maskPass = { walked: 0, same: 0, storedSame: 0 };
 		const layout: SessionLineLayout = {
 			lines: new Map(),
 			maskEpochs: new Map(),
@@ -4993,6 +5012,7 @@ export class SessionManager {
 				layout.resumes.clear();
 				maskPass.walked = 0;
 				maskPass.same = 0;
+				maskPass.storedSame = 0;
 				let bytesSinceGc = 0;
 				for (const line of [titleLine, headerLine]) {
 					const lineBytes = Buffer.byteLength(line, "utf8");
@@ -9461,11 +9481,12 @@ export class SessionManager {
 	 * A reducer operation's captured answer with older bodies and named mutations read only by exact stored byte
 	 * ranges into an operation-local map. Never mutates `#entries`, branch, index or history load state. Storage
 	 * failures throw `SessionHistoryNotLoadedError`. A refused plan or read runs one operation-local full read instead
-	 * ({@link #memoryReducerFallback}), so no valid memory operation is permanently refused. Besides the first Hindsight
-	 * full-session retain ({@link readFullRetentionMessages}), these are the memory operations' whole reads: a
-	 * record/transcript disagreement, reported as a defect, and a Hindsight first append whose window reaches past the
-	 * tool results the record kept (`FIRST_APPEND_PAST_KEPT_RESULTS` in hindsight/memory-transcript.ts), a planned read
-	 * past the record's bound.
+	 * ({@link #memoryReducerFallback}), so no valid reducer-window operation is permanently refused. Memory and stored
+	 * prompts share this reader; `operation` labels its logs and errors, defaulting to "memory" for existing callers.
+	 * Besides the first Hindsight full-session retain ({@link readFullRetentionMessages}), memory's whole reads include
+	 * a record/transcript disagreement, reported as a defect, and a Hindsight first append whose window reaches past
+	 * the tool results the record kept (`FIRST_APPEND_PAST_KEPT_RESULTS` in hindsight/memory-transcript.ts), a planned
+	 * read past the record's bound.
 	 */
 	async readReducerWindow<State, Answer, Query>(
 		reducer: SessionReducer<State, Answer, Query>,
@@ -9473,6 +9494,7 @@ export class SessionManager {
 		planOf: (state: State, query: Query) => SessionReducerWindowPlan,
 		now = Date.now(),
 		cache?: SessionReducerWindowCache,
+		operation = "memory",
 	): Promise<Answer> {
 		const history = this.#history;
 		if (!history) return this.readReducer(reducer, query, now);
@@ -9489,6 +9511,7 @@ export class SessionManager {
 				now,
 				{ kind: "admission", reason: "record admission changed" },
 				cache,
+				operation,
 			);
 		}
 		const branch = this.#index.branchView(false);
@@ -9515,6 +9538,7 @@ export class SessionManager {
 				now,
 				error,
 				cache,
+				operation,
 			);
 		}
 		const bodies = new Map<string, SessionEntry>();
@@ -9540,6 +9564,7 @@ export class SessionManager {
 					now,
 					error,
 					cache,
+					operation,
 				);
 			}
 		}
@@ -9550,7 +9575,17 @@ export class SessionManager {
 		const leafId = this.#index.leafId();
 		const operationQuery = structuredCloneDeep(query);
 		const fallback = (cause: MemoryReducerFallbackCause) =>
-			this.#memoryReducerFallback(reducer, operationQuery, history, tailSnapshot, leafId, now, cause, cache);
+			this.#memoryReducerFallback(
+				reducer,
+				operationQuery,
+				history,
+				tailSnapshot,
+				leafId,
+				now,
+				cause,
+				cache,
+				operation,
+			);
 		const revision = this.#bodyRevision;
 		const digest = sessionReducersDigest();
 		const current = () =>
@@ -9570,7 +9605,7 @@ export class SessionManager {
 		}
 		const coalesced = coalesceStoredSessionLines(rangesInput, plan.coalesceGap);
 		if (coalesced.bytes > plan.byteLimit) {
-			return fallback({ kind: "byte-limit", reason: "memory ranges exceed byte limit" });
+			return fallback({ kind: "byte-limit", reason: `${operation} ranges exceed byte limit` });
 		}
 
 		const fetched = new Map<string, SessionEntry>();
@@ -9588,9 +9623,10 @@ export class SessionManager {
 			try {
 				bytes = await readRange.call(this.#storage, history.file, range.start, range.bytes);
 			} catch (error) {
-				throw new SessionHistoryNotLoadedError(`read a memory range (${toError(error).message})`);
+				throw new SessionHistoryNotLoadedError(`read a ${operation} range (${toError(error).message})`);
 			}
-			if (!current()) throw new SessionHistoryNotLoadedError("finish a memory range after its snapshot changed");
+			if (!current())
+				throw new SessionHistoryNotLoadedError(`finish a ${operation} range after its snapshot changed`);
 			if (bytes.byteLength !== range.bytes) {
 				return fallback("short stored range read");
 			}
@@ -9715,8 +9751,15 @@ export class SessionManager {
 		};
 	}
 
-	/** A full logical transcript for one memory operation, never published into the session's arrays or index. */
-	async #memoryOperationEntries(history: SessionHistory, tail: SessionEntry[]): Promise<SessionEntry[]> {
+	/**
+	 * A full logical transcript for one reducer-window operation, never published into the session's arrays or index.
+	 * `operation` labels read errors and defaults to "memory", including the first full-session retain.
+	 */
+	async #memoryOperationEntries(
+		history: SessionHistory,
+		tail: SessionEntry[],
+		operation = "memory",
+	): Promise<SessionEntry[]> {
 		const branch = this.#index.branchView(false);
 		const revision = this.#bodyRevision;
 		const entries: SessionEntry[] = [];
@@ -9737,7 +9780,7 @@ export class SessionManager {
 				},
 			);
 		} catch (error) {
-			throw new SessionHistoryNotLoadedError(`read a memory transcript (${toError(error).message})`);
+			throw new SessionHistoryNotLoadedError(`read a ${operation} transcript (${toError(error).message})`);
 		}
 		if (
 			this.#history !== history ||
@@ -9745,7 +9788,7 @@ export class SessionManager {
 			this.#index.branchView(false) !== branch ||
 			headerId !== history.sessionId
 		) {
-			throw new SessionHistoryNotLoadedError("read a memory transcript after its snapshot changed");
+			throw new SessionHistoryNotLoadedError(`read a ${operation} transcript after its snapshot changed`);
 		}
 		entries.push(...tail);
 		applyToolResultPrunes(entries);
@@ -9758,10 +9801,11 @@ export class SessionManager {
 	}
 
 	/**
-	 * One operation-local full read for a refused memory window. A read past the record's bound, changed admission,
+	 * One operation-local full read for a refused reducer window. A read past the record's bound, changed admission,
 	 * unavailable range capability or a byte-limit refusal logs at info with its reason. An id, digest, parse or
-	 * stored-range disagreement keeps the warning "Session memory window disagrees with transcript". Every read
-	 * counts in {@link SessionManager.historyFallbacks} under the unchanged refusal reason.
+	 * stored-range disagreement warns with the operation label; the default "memory" preserves "Session memory window
+	 * disagrees with transcript". Every read counts in {@link SessionManager.historyFallbacks} under its refusal
+	 * reason, not the operation label; the byte-limit reason includes that label when constructed.
 	 */
 	async #memoryReducerFallback<State, Answer, Query>(
 		reducer: SessionReducer<State, Answer, Query>,
@@ -9772,6 +9816,7 @@ export class SessionManager {
 		now: number,
 		cause: MemoryReducerFallbackCause,
 		cache?: SessionReducerWindowCache,
+		operation = "memory",
 	): Promise<Answer> {
 		const reason = typeof cause === "string" ? cause : cause instanceof Error ? cause.message : cause.reason;
 		const kind =
@@ -9786,21 +9831,21 @@ export class SessionManager {
 		const detail = { reducer: reducer.id, compactionId: history.compactionId, reason };
 		switch (kind) {
 			case "bound":
-				logger.info("Session memory window past the record's bound: planned whole read", detail);
+				logger.info(`Session ${operation} window past the record's bound: planned whole read`, detail);
 				break;
 			case "admission":
-				logger.info("Session memory record admission changed: whole read", detail);
+				logger.info(`Session ${operation} record admission changed: whole read`, detail);
 				break;
 			case "capability":
-				logger.info("Session memory range reader unavailable: whole read", detail);
+				logger.info(`Session ${operation} range reader unavailable: whole read`, detail);
 				break;
 			case "byte-limit":
-				logger.info("Session memory ranges exceed read-byte limit: whole read", detail);
+				logger.info(`Session ${operation} ranges exceed read-byte limit: whole read`, detail);
 				break;
 			case "disagreement":
-				logger.warn("Session memory window disagrees with transcript", detail);
+				logger.warn(`Session ${operation} window disagrees with transcript`, detail);
 		}
-		const entries = await this.#memoryOperationEntries(history, tail);
+		const entries = await this.#memoryOperationEntries(history, tail, operation);
 		if (cache) cache.fullPrefix = entries.slice(0, entries.length - tail.length);
 		const byId = new Map(entries.map(entry => [entry.id, entry]));
 		const leaf = leafId === null ? undefined : byId.get(leafId);
@@ -10665,8 +10710,7 @@ export class SessionManager {
 			maskRulesChanged:
 				mask === null
 					? undefined
-					: stored =>
-							(stored ?? "off") !== ruleIdentity && this.#rejectMaskedBase("base-rule-changed", compaction.id),
+					: stored => stored !== ruleIdentity && this.#rejectMaskedBase("base-rule-changed", compaction.id),
 			stateMaskChanged:
 				mask === null
 					? undefined

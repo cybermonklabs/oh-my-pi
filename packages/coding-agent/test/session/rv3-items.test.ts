@@ -626,7 +626,7 @@ describe("open-time eval and stored-prompt readers", () => {
 		s.appendCustomEntry("system-prompt", { ...prompt, modelKey: "anthropic/claude-sonnet-4-5" });
 		const c = s.appendCompaction("one", undefined, s.appendMessage(user("kept")), 100);
 		const v = view(s, c);
-		// session-tools.ts `#storedPrompt`: the newest entry on the path that `storedPromptOfEntry` reads for the digest.
+		// Resident and range-based stored-prompt readers select the newest valid entry on the path for the digest.
 		const stored = (branch: readonly SessionEntry[]) =>
 			branch.findLast(
 				entry =>

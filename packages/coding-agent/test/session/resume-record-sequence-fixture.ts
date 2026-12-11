@@ -829,7 +829,7 @@ function readersAt(path: readonly SessionEntry[], entries: readonly SessionEntry
 					fullReadSessionReducer(reducer, entries, path, Date.now(), undefined),
 			},
 		} as unknown as SessionStatsTrackerHost).getTokenTotals(),
-		// `#storedPrompt` looks a prompt up by its digest.
+		// Stored-prompt readers resolve the newest valid prompt on the branch by digest, resident or by stored range.
 		storedPrompts: [...storedPrompts].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
 		hindsight: BANKS.map(bank => ({
 			retained: retainedEntryId(entries, bank),

@@ -18,6 +18,7 @@ import { dropSessionStoreTables } from "./sql-session-storage";
 export interface ReadCounts {
 	calls: number;
 	bytes: number;
+	rows: number;
 	perCallBytes: number[];
 }
 
@@ -26,12 +27,14 @@ export class MemoryReadCounter {
 	enabled = false;
 	calls = 0;
 	bytes = 0;
+	rows = 0;
 	perCallBytes: number[] = [];
 	rangeOnly = false;
 
 	start(rangeOnly = false): void {
 		this.calls = 0;
 		this.bytes = 0;
+		this.rows = 0;
 		this.perCallBytes = [];
 		this.rangeOnly = rangeOnly;
 		this.enabled = true;
@@ -39,13 +42,14 @@ export class MemoryReadCounter {
 
 	stop(): ReadCounts {
 		this.enabled = false;
-		return { calls: this.calls, bytes: this.bytes, perCallBytes: [...this.perCallBytes] };
+		return { calls: this.calls, bytes: this.bytes, rows: this.rows, perCallBytes: [...this.perCallBytes] };
 	}
 
 	record(value: unknown, range = false): void {
 		if (!this.enabled || (this.rangeOnly && !range)) return;
 		const before = this.bytes;
 		this.calls++;
+		if (Array.isArray(value)) this.rows += value.length;
 		this.#note(value);
 		this.perCallBytes.push(this.bytes - before);
 	}

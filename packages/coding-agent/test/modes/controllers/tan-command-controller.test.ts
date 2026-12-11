@@ -142,6 +142,7 @@ function createContext(overrides?: {
 		},
 	);
 	const session = {
+		applyPendingPrompt: async (_reason: string) => {},
 		isStreaming: overrides?.isStreaming ?? false,
 		agent: { promptCacheKey: overrides?.parentPromptCacheKey },
 		model: overrides?.model ?? model,

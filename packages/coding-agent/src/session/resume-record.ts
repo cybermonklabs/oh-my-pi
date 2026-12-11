@@ -101,7 +101,7 @@ export interface ResumeRecordSource {
 	/** Masking on/off and regex-rule identity of this build; never includes held literal values. */
 	readonly storeMaskRules?: string;
 	/** With masking on, report whether a base's stored rule identity differs; the caller logs omission or fallback. */
-	readonly maskRulesChanged?: (stored: string | undefined) => boolean;
+	readonly maskRulesChanged?: (stored: string) => boolean;
 	/** Search a private decode of a base state for literals, including encoded copied text; never change the state. */
 	readonly stateMaskChanged?: (id: string, state: unknown) => boolean;
 	/** Whether the base compaction's journal provenance is unverified; runs with masking on or off. */

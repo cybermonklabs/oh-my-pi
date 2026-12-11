@@ -34,7 +34,7 @@ export function positionOf(entry: SessionEntry): SessionEntry {
  */
 export type SessionEntryReader = (ids: readonly string[]) => readonly (SessionEntry | undefined)[];
 
-/** A memory operation's immutable id/range plan, captured before its first asynchronous read. */
+/** A memory or stored-prompt operation's immutable id/range plan, captured before its first asynchronous read. */
 export interface SessionReducerWindowPlan {
 	readonly entries: readonly {
 		readonly id: string;
@@ -46,7 +46,7 @@ export interface SessionReducerWindowPlan {
 	readonly byteLimit: number;
 }
 
-/** Bodies live only for one memory operation; a held retry must not retain this cache. */
+/** Bodies live only for one reducer-window operation; a held retry must not retain this cache. */
 export class SessionReducerWindowCache {
 	readonly entries = new Map<string, SessionEntry>();
 	fullPrefix: SessionEntry[] | undefined;

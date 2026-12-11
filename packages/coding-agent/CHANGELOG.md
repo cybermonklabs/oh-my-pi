@@ -75,6 +75,7 @@
 
 ### Changed
 
+- Partial resumes no longer copy older system prompts into compaction records; file and SQL sessions read the selected prompt's verified stored range when first needed, and reuse it afterward. The `core.prompt-records` v3-to-v4 digest change refuses older resume records, so affected sessions read full history until a new compaction writes a compatible record.
 - `--continue`, RPC `open_session`, the continuation search, `seance` and the ACP session lists read only the sessions they need from a SQL session store: a directory's sessions newest first until the first that is not empty, the heads of later files together, the id table for a session id, and the modification-time groups needed for the sessions a list returns (which can include ties, skipped candidates, and unreadable newer files)
 - A start or resume finds a whole session id through the store's id table: it reads the role's own session directory first (the files named for the id, with or without an id row, then the files with no id in their names together with any other file under it that the table names for the id), then only the files the table names elsewhere under the sessions root, at any depth, those named for the id first, each counted once its header names the id. The table is read after the directory's load, and each file it names is read by its key, so a file written between the two is found. The CLI loads only the role's session directory before the lookup, and no start walks the sessions root or loads every session; a new `--session-id` reads the id table twice, a stored one once. Two answers change: a file with no id in its name in another project's directory, which the id table does not name, is not read, and `--session-id` no longer follows a replaced file in another project's directory, so such a launch starts a new session
 - `findSessionFiles` with a lower-case prefix of a canonical session id, and the check a claimless SQL store makes for another session of the same id, read the id table and match the id each file's header names, with no load of every session
@@ -121,6 +122,7 @@
 ### Fixed
 
 - Sessions using `secrets.maskSessionStore` resume partially under a stable mask without copying newly masked values into new resume records.
+- Resume records without a store-mask rule identity are refused with masking on or off; the session reads its full transcript until a new compaction writes a checked record.
 - Copied and forked sessions omit unusable resume records from the source session.
 - Fixed the browser extension opening multiple connections at startup and reconnecting after saving its browser id, which could make newly opened tabs disappear
 - Fixed tabs missing or remaining listed after an extension reconnect, stale hellos replacing newer tab lists, and interrupted attaches remaining hidden or unattached

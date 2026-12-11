@@ -18,11 +18,12 @@ import { systemPromptDigest } from "@oh-my-pi/pi-coding-agent/session/append-onl
 import { registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
 import type { SessionStorageChunk } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { sessionFactsReducer } from "@oh-my-pi/pi-coding-agent/session/open-facts";
+import { readResumeRecord } from "@oh-my-pi/pi-coding-agent/session/resume-record";
 import type { CompactionEntry, FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
-	decodeEncodedJson,
 	decodeReducerState,
+	encodeReducerState,
 	sessionReducerIdentities,
 } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import {
@@ -31,7 +32,10 @@ import {
 	type SessionStorageWriteOptions,
 	type WriteTextAtomicOptions,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { promptRecordsReducer } from "@oh-my-pi/pi-coding-agent/session/session-tools";
+import { promptRecordsReducer, readStoredPrompt } from "@oh-my-pi/pi-coding-agent/session/session-tools";
+import { cfgProvidersCacheRetention } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { storedPromptOfEntry } from "@oh-my-pi/pi-coding-agent/session/stored-system-prompt";
+import { answer, withoutCacheControl } from "../helpers/anthropic-gateway";
 import { todoReducer } from "@oh-my-pi/pi-coding-agent/tools/todo";
 import { isRecord, logger, TempDir } from "@oh-my-pi/pi-utils";
 import { plainYml, YML_MARKER } from "../helpers/masker-sources";
@@ -49,6 +53,7 @@ import {
 	openAgentSession,
 	openFullReference,
 	REOPEN_IDS,
+	rewriteCompaction,
 	user,
 	withoutResumeRecords,
 } from "./resume-tail-fixture";
@@ -197,11 +202,6 @@ function noRawRecords(text: string, secrets: readonly string[] = [SECRET, JOINED
 			// Inspect decoded states, not just the compressed/base64 wire values.
 			const state = decodeReducerState(entry.resume.reducers, id);
 			noRaw(state, secrets);
-			if (id === promptRecordsReducer.id && isRecord(state) && Array.isArray(state.stored)) {
-				for (const item of state.stored) {
-					if (isRecord(item) && typeof item.prompt === "string") noRaw(decodeEncodedJson(item.prompt), secrets);
-				}
-			}
 		}
 	}
 }
@@ -218,7 +218,7 @@ async function answers(manager: SessionManager, digest?: string) {
 		facts: manager.readReducer(sessionFactsReducer),
 		usage: manager.getUsageStatistics(),
 		todo: manager.readReducer(todoReducer, undefined),
-		...(digest && { prompt: manager.readReducer(promptRecordsReducer, digest).storedPrompt }),
+		...(digest && { prompt: await readStoredPrompt(manager, digest) }),
 		window: await readMemoryTranscript(manager, { recallTurns: 3 }),
 	};
 }
@@ -661,6 +661,14 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 					isRecord(item) && isRecord(item.line) && typeof item.line.start === "number" ? [item.line.start] : [],
 				);
 			};
+			const promptStart = (text: string): number => {
+				const state = decodeReducerState(record(text, data.compaction!).resume!.reducers, promptRecordsReducer.id);
+				if (!isRecord(state) || !Array.isArray(state.stored)) throw new Error("Expected prompt ranges");
+				const prompt = state.stored.find(item => isRecord(item) && item.digest === data.digest);
+				if (!isRecord(prompt) || !isRecord(prompt.line) || typeof prompt.line.start !== "number")
+					throw new Error("Expected a prompt line");
+				return prompt.line.start;
+			};
 			const kept = SessionManager.storeMaskRewriteKeptRecords;
 			const writer = await openManager(store.target, store.storage, dir, configuration);
 			expect(writer.isHistoryLoaded()).toBe(false);
@@ -673,8 +681,10 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 			expect(record(rewritten, data.compaction!).resume).toBeDefined();
 			expect(SessionManager.storeMaskRewriteKeptRecords).toBeGreaterThan(kept);
 			const resealed = itemStarts(rewritten);
+			const resealedPromptStart = promptStart(rewritten);
 			expect(resealed.length).toBeGreaterThan(0);
 			expect(resealed).not.toEqual(itemStarts(new TextDecoder().decode(data.bytes)));
+			expect(resealedPromptStart).not.toBe(promptStart(new TextDecoder().decode(data.bytes)));
 			noRaw(rewritten);
 			noRawRecords(rewritten);
 			const fallbacks = { ...SessionManager.historyFallbacks };
@@ -689,8 +699,8 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 			try {
 				await opened.manager.admitHistory();
 				expect(opened.manager.isHistoryLoaded()).toBe(false);
-				// From the kept record's compressed copy: no read of the session.
-				expect(opened.manager.readReducer(promptRecordsReducer, data.digest).storedPrompt?.blocks).toEqual([
+				// The shared reader fetches only the resealed stored prompt line and verifies its stored-form digest.
+				expect((await readStoredPrompt(opened.manager, data.digest))?.blocks).toEqual([
 					"stored prompt [REDACTED:secrets.yml:global#1]",
 				]);
 				await opened.session.prompt("the first request after a masked rewrite");
@@ -704,7 +714,7 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 			expect(SessionManager.historyFallbacks).toEqual(fallbacks);
 			expect(SessionManager.transcriptLoads.history).toBe(historyLoads);
 			expect(rangeStarts.length).toBeGreaterThan(0);
-			for (const start of rangeStarts) expect(resealed).toContain(start);
+			for (const start of rangeStarts) expect([...resealed, resealedPromptStart]).toContain(start);
 			await fullParity(store.target, store.storage, dir, configuration, false);
 			const omitted = omissions() - before;
 			generated.stableSessions++;
@@ -934,27 +944,43 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 			expect(memory.unfinishedRetain?.transcript).toBe(transcript);
 		}, 120_000);
 
-		it("check 4 searches the raw decompressed prompt copy before composing a record", async () => {
+		it("composes a body-free prompt range after a literal rotates, while an explicit rewrite masks the old line and drops its changed record", async () => {
 			const dir = directory();
 			const configuration = await settings(dir);
 			const data = await seed(dir, configuration, { promptValue: JOINED });
 			const base = record(new TextDecoder().decode(data.bytes), data.compaction!).resume!;
 			const state = decodeReducerState(base.reducers, promptRecordsReducer.id);
-			expect(JSON.stringify(state)).not.toContain(JOINED);
+			noRaw(state, [JOINED]);
 			if (!isRecord(state) || !Array.isArray(state.stored)) throw new Error("Expected the stored prompt state");
-			const prompt = state.stored[0];
-			if (!isRecord(prompt) || typeof prompt.prompt !== "string") throw new Error("Expected a kept prompt copy");
-			expect(JSON.stringify(decodeEncodedJson(prompt.prompt))).toContain(JOINED);
+			for (const prompt of state.stored) {
+				expect(Object.keys(prompt).sort()).toEqual(["digest", "id", "line", "storedDigest"]);
+			}
 			const store = await seededStore(kind.kind, kind.url, data.bytes);
 			await joinMask(dir);
 			const manager = await openManager(store.target, store.storage, dir, configuration);
 			expect(manager.isHistoryLoaded()).toBe(false);
+			const logged = logs();
 			const before = SessionManager.storeMaskRecordOmissions["encoded-state-literal"];
-			const kept = manager.appendMessage(user("kept after the encoded prompt"));
-			const id = manager.appendCompaction("prompt summary", undefined, kept, 100);
+			const kept = manager.appendMessage(user("kept after the body-free prompt"));
+			const id = manager.appendCompaction("prompt range summary", undefined, kept, 100);
 			await manager.flush();
-			expect(record((await store.storage.readText(store.target))!, id).resume).toBeUndefined();
-			expect(SessionManager.storeMaskRecordOmissions["encoded-state-literal"]).toBe(before + 1);
+			const composed = (await store.storage.readText(store.target))!;
+			expect(record(composed, id).resume).toBeDefined();
+			expect(SessionManager.storeMaskRecordOmissions["encoded-state-literal"]).toBe(before);
+			noRawRecords(composed, [JOINED]);
+			noRaw(composed.slice(new TextDecoder().decode(data.bytes).length), [JOINED]);
+			const full = await openFullReference(store.target, dir.path(), composed);
+			try {
+				expect(await readStoredPrompt(manager, data.digest)).toEqual(await readStoredPrompt(full, data.digest));
+			} finally {
+				await full.close();
+			}
+			for (const log of logged) noRaw(log.mock.calls, [JOINED]);
+			await manager.rewriteEntries();
+			const rewritten = (await store.storage.readText(store.target))!;
+			noRaw(rewritten, [JOINED]);
+			expect(record(rewritten, data.compaction!).resume).toBeUndefined();
+			expect(record(rewritten, id).resume).toBeUndefined();
 			await manager.close();
 			await fullParity(store.target, store.storage, dir, configuration, true);
 		}, 120_000);
@@ -1260,6 +1286,45 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 			await fullParity(store.target, store.storage, dir, configuration, false);
 		}, 120_000);
 
+		for (const masking of [true, false]) {
+			// If this regresses, a resume starts from a record an earlier build wrote without its rule identity: its to-do
+			// state holds the marker that build's mask wrote, while the older stored line, and a full open, hold the value.
+			it(`refuses a pre-check masked record without storeMaskRules with masking ${masking ? "on" : "off"}, and answers from the stored lines as a full open does`, async () => {
+				const dir = directory();
+				const configuration = await settings(dir);
+				const data = await seed(dir, configuration, { raw: true });
+				const marker = "[REDACTED:secrets.yml:global#2]";
+				const legacy = dir.join("pre-check-record.jsonl");
+				await Bun.write(legacy, data.bytes);
+				// As the earlier build wrote it: the copies masked under a mask that held JOINED, and no rule identity.
+				await rewriteCompaction(legacy, data.compaction!, entry => {
+					const resume = entry.resume!;
+					const todo = JSON.stringify(decodeReducerState(resume.reducers, todoReducer.id));
+					expect(todo).toContain(JOINED);
+					resume.reducers.states[todoReducer.id] = encodeReducerState(JSON.parse(todo.replaceAll(JOINED, marker)));
+					Reflect.deleteProperty(resume, "storeMaskRules");
+				});
+				const bytes = await Bun.file(legacy).bytes();
+				const text = new TextDecoder().decode(bytes);
+				const compaction = record(text, data.compaction!);
+				expect(compaction.resume).toBeDefined();
+				expect(Object.hasOwn(compaction.resume!, "storeMaskRules")).toBe(false);
+				expect(JSON.stringify(decodeReducerState(compaction.resume!.reducers, todoReducer.id))).toContain(marker);
+				const todoLine = rows(text).find(entry => entry.type === "custom" && entry.customType === "user_todo_edit");
+				expect(JSON.stringify(todoLine)).toContain(JOINED);
+				const store = await seededStore(kind.kind, kind.url, bytes);
+				// The mask the earlier build wrote the record under; it never rewrote the older line.
+				await joinMask(dir);
+				cfgSecretsMaskSessionStore.override(configuration, masking);
+				const reopened = await fullParity(store.target, store.storage, dir, configuration, true);
+				const sessionId = reopened.getSessionId();
+				expect(readResumeRecord(compaction, sessionId, { deferDeclarations: true })).toBeUndefined();
+				expect(readResumeRecord(compaction, sessionId)).toBeUndefined();
+				expect(reopened.isHistoryLoaded()).toBe(true);
+				expect(reopened.readReducer(todoReducer, undefined).phases[0]?.name).toBe(JOINED);
+			}, 120_000);
+		}
+
 		for (const change of ["runtime cwd", "recorded cwd", "setting off", "setting on"] as const) {
 			it(`omits a record after ${change} changes its snapshot without rewriting the older lines`, async () => {
 				const dir = directory();
@@ -1309,6 +1374,54 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 			await manager.flush();
 			expect(record((await store.storage.readText(file))!, id).resume).toBeDefined();
 			await manager.close();
+			await fullParity(file, store.storage, dir, configuration, false);
+		}, 120_000);
+
+		it("lazy moveTo drops a pre-move compaction record on materialization, writes a fresh post-move record, stores no raw values, and keeps full-open parity", async () => {
+			const dir = directory();
+			const configuration = await settings(dir);
+			await declareResumeExtensions(dir.path());
+			const store = await memoryWindowStore(kind.kind, kind.url);
+			cleanup.push(() => store.close());
+			const manager = SessionManager.create(
+				dir.path(),
+				path.join(path.dirname(store.target), "lazy-move-source"),
+				store.storage,
+				{ suppressBreadcrumb: true },
+			);
+			bind(manager, dir, configuration);
+			cleanup.push(() => manager.close());
+			// No ensureOnDisk() and no assistant message: nothing is on disk, so moveTo takes its lazy branch.
+			manager.appendModelChange("anthropic/claude-sonnet-4-6");
+			for (let index = 0; index < 4; index++) manager.appendCustomEntry(PADDING, { text: "x ".repeat(160_000) });
+			manager.appendCustomEntry("user_todo_edit", {
+				phases: [{ name: JOINED, tasks: [{ content: `keep the task ${SECRET}`, status: "pending" }] }],
+			});
+			const keptBefore = manager.appendMessage(user("kept before the lazy move"));
+			const beforeId = manager.appendCompaction("summary before the lazy move", undefined, keptBefore, 100);
+			const built = manager.getEntry(beforeId);
+			expect(built?.type === "compaction" ? built.resume : undefined).toBeDefined();
+			const oldFile = manager.getSessionFile()!;
+			expect(await store.storage.exists(oldFile)).toBe(false);
+			const destination = dir.join("lazy-moved-cwd");
+			await Bun.write(path.join(destination, ".omp", "secrets.yml"), plainYml(JOINED));
+			// Keep SQL's disposable session key tree inside its own namespace.
+			await manager.moveTo(destination, path.join(path.dirname(store.target), "lazy-moved"));
+			const file = manager.getSessionFile()!;
+			// Still not on disk: the move took the lazy branch, not the rewrite at the destination.
+			expect(await store.storage.exists(file)).toBe(false);
+			manager.appendMessage(assistant("answer at the destination", "anthropic", "claude-sonnet-4-6"));
+			const keptAfter = manager.appendMessage(user("kept after the lazy move"));
+			await manager.flush();
+			const afterId = manager.appendCompaction("summary after the lazy move", undefined, keptAfter, 100);
+			await manager.flush();
+			await manager.close();
+			const stored = (await store.storage.readText(file))!;
+			expect(record(stored, beforeId).resume).toBeUndefined();
+			expect(record(stored, afterId).resume).toBeDefined();
+			noRaw(stored);
+			noRawRecords(stored);
+			// The header names the destination, so the reopen masks with its project secrets as the writer did.
 			await fullParity(file, store.storage, dir, configuration, false);
 		}, 120_000);
 
@@ -1722,6 +1835,86 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 			const reopened = await fullParity(file, store.storage, dir, configuration, true);
 			expect(reopened.readReducer(todoReducer, undefined).phases[0]?.name).toBe(GLOBAL_YML_MARKER);
 		}, 120_000);
+
+		// If this regresses, a compaction appended while this manager's own whole rewrite at another mask epoch is still
+		// pending folds the pre-rewrite lines into a record stored after the rewritten body, holding what the body masks.
+		it.skipIf(kind.kind === "file")(
+			"omits a record built while its own pending whole rewrite writes another mask epoch, though every pre-cut line matches the current one",
+			async () => {
+				expect(EQUAL_LENGTH_SECRET.length).toBe(GLOBAL_YML_MARKER.length);
+				const dir = directory();
+				const configuration = await settings(dir, EQUAL_LENGTH_SECRET);
+				await declareResumeExtensions(dir.path());
+				const store = await memoryWindowStore(kind.kind, kind.url);
+				cleanup.push(() => store.close());
+				// SQLite, PostgreSQL and MariaDB queue the publish: the rewrite stays pending after serializing its body.
+				expect(store.storage.defersSyncPublish).toBe(true);
+				cfgSecretsMaskSessionStore.override(configuration, false);
+				const manager = SessionManager.create(
+					dir.path(),
+					path.join(path.dirname(store.target), "pending-whole-epoch"),
+					store.storage,
+					{ suppressBreadcrumb: true },
+				);
+				bind(manager, dir, configuration);
+				cleanup.push(() => manager.close());
+				manager.appendModelChange("anthropic/claude-sonnet-4-6");
+				await manager.ensureOnDisk();
+				for (let index = 0; index < 4; index++) {
+					manager.appendCustomEntry(PADDING, { text: "x ".repeat(160_000) });
+				}
+				manager.appendCustomEntry("user_todo_edit", {
+					phases: [{ name: EQUAL_LENGTH_SECRET, tasks: [{ content: "keep the task", status: "pending" }] }],
+				});
+				for (let turn = 1; turn <= 3; turn++) {
+					manager.appendMessage(user(`pending whole question ${turn}`));
+					manager.appendMessage(assistant(`pending whole answer ${turn}`, "anthropic", "claude-sonnet-4-6"));
+				}
+				const kept = manager.appendMessage(user("kept before the pending rewrite"));
+				await manager.flush();
+				const file = manager.getSessionFile()!;
+				expect((await store.storage.readText(file))!).toContain(EQUAL_LENGTH_SECRET);
+
+				const started = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				// Reverse cleanup releases the rewrite before manager.close() waits on it if an assertion fails.
+				cleanup.push(() => release.resolve());
+				const writeLinesAtomic = store.storage.writeLinesAtomic?.bind(store.storage);
+				if (!writeLinesAtomic) throw new Error("Expected the store's streaming atomic write");
+				let parked = false;
+				vi.spyOn(store.storage, "writeLinesAtomic").mockImplementation(async (fpath, lines, options) => {
+					if (!parked && fpath === file) {
+						parked = true;
+						started.resolve();
+						await release.promise;
+					}
+					return writeLinesAtomic(fpath, lines, options);
+				});
+
+				// Masking on: the rewrite serializes its body at this epoch, then parks before publishing it.
+				cfgSecretsMaskSessionStore.override(configuration, true);
+				const rewriting = manager.rewriteEntries();
+				await started.promise;
+				// Masking off: the current epoch is again the one every pre-cut line was written at.
+				cfgSecretsMaskSessionStore.override(configuration, false);
+				const before = SessionManager.storeMaskRecordOmissions["written-entry-epoch"];
+				const id = manager.appendCompaction("summary while the rewrite is pending", undefined, kept, 100);
+
+				release.resolve();
+				await rewriting;
+				await manager.flush();
+				await manager.close();
+
+				const stored = (await store.storage.readText(file))!;
+				expect(record(stored, id).resume).toBeUndefined();
+				expect(SessionManager.storeMaskRecordOmissions["written-entry-epoch"]).toBe(before + 1);
+				noRaw(stored, [EQUAL_LENGTH_SECRET]);
+				noRawRecords(stored, [EQUAL_LENGTH_SECRET]);
+				const reopened = await fullParity(file, store.storage, dir, configuration, true);
+				expect(reopened.readReducer(todoReducer, undefined).phases[0]?.name).toBe(GLOBAL_YML_MARKER);
+			},
+			120_000,
+		);
 
 		// Prevents a manager left in restored state after a failed final rollbackMove rewrite from trusting its stale snapshot.
 		it("omits a record after rollbackMove fails its final rewrite", async () => {
@@ -2323,3 +2516,153 @@ describe("file: superseded atomic rewrite", () => {
 		await fullParity(file, new FileSessionStorage(), dir, configuration, false);
 	}, 120_000);
 });
+
+/** Exercise SessionTools' real live-prompt append and the writer's stored-form masking, with no fixture hash repair. */
+async function seedBoundMaskedPrompt(dir: TempDir, configuration: Settings, changesPrompt: boolean) {
+	cfgProvidersCacheRetention.override(configuration, "long");
+	const manager = SessionManager.create(dir.path(), dir.join("bound-seed"), new FileSessionStorage(), {
+		suppressBreadcrumb: true,
+	});
+	bind(manager, dir, configuration);
+	manager.appendModelChange("anthropic/claude-opus-5-5");
+	const inputs = {
+		settings: configuration,
+		appendSystemPrompt: changesPrompt ? `Review the parser with ${SECRET}.` : "Review the parser.",
+		toolNames: ["read"],
+		contextFiles: [{ path: dir.join("AGENTS.md"), content: "Build with make." }],
+	};
+	const opened = await openAgentSession(
+		"",
+		dir.path(),
+		manager.getStorage(),
+		{ ...inputs, sessionManager: manager },
+		turn => answer(turn, { cacheWriteTokens: 100, cacheWriteTtl: "1h" }),
+	);
+	try {
+		await opened.session.prompt("write the real bound prompt");
+		for (let index = 0; index < 4; index++) manager.appendCustomEntry(PADDING, { text: "x ".repeat(160_000) });
+		const kept = manager.appendMessage(user("keep the current request"));
+		const compaction = manager.appendCompaction("summary before the restored bound prompt", undefined, kept, 1000);
+		opened.session.agent.replaceMessages(opened.session.buildDisplaySessionContext().messages);
+		await opened.session.prompt("leave a cached reply after the cut");
+		const digest = manager.readReducer(promptRecordsReducer, undefined).recordedPromptDigest;
+		if (!digest) throw new Error("Expected the real primary call's live prompt identity");
+		await manager.flush();
+		const file = manager.getSessionFile()!;
+		return { bytes: await Bun.file(file).bytes(), file, digest, compaction, inputs };
+	} finally {
+		await opened.close();
+	}
+}
+
+for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
+	const available = kind.kind === "file" || kind.kind === "sqlite" || kind.url !== undefined;
+	for (const shape of [
+		{ name: "masking changes the prompt", changesPrompt: true, rewrite: false },
+		{ name: "masking leaves the prompt unchanged", changesPrompt: false, rewrite: false },
+		{ name: "a stable masked rewrite moves the unchanged prompt", changesPrompt: false, rewrite: true },
+	]) {
+		it.skipIf(!available && !requireAllStores)(
+			`${kind.kind}: real writer ${shape.name}: one verified range and full-open prefix decision and first request`,
+			async () => {
+				const dir = directory();
+				const configuration = await settings(dir);
+				const data = await seedBoundMaskedPrompt(dir, configuration, shape.changesPrompt);
+				const store = await seededStore(kind.kind, kind.url, data.bytes);
+				let storedText = new TextDecoder().decode(data.bytes);
+				if (shape.rewrite) {
+					const writer = await openManager(store.target, store.storage, dir, configuration);
+					const before = SessionManager.storeMaskRewriteKeptRecords;
+					await writer.setSessionName("a title that moves the stored prompt's physical range", "user");
+					await writer.rewriteEntries();
+					await writer.close();
+					storedText = (await store.storage.readText(store.target))!;
+					expect(SessionManager.storeMaskRewriteKeptRecords).toBeGreaterThan(before);
+				}
+				const state = decodeReducerState(
+					record(storedText, data.compaction).resume!.reducers,
+					promptRecordsReducer.id,
+				);
+				if (!isRecord(state) || !Array.isArray(state.stored)) throw new Error("Expected body-free prompt metadata");
+				const located = state.stored.find(item => isRecord(item) && item.digest === data.digest);
+				if (
+					!isRecord(located) ||
+					!isRecord(located.line) ||
+					typeof located.line.start !== "number" ||
+					typeof located.line.bytes !== "number"
+				) {
+					throw new Error("Expected a stored prompt range");
+				}
+				const expectedLine = { start: located.line.start, bytes: located.line.bytes };
+				const source = rows(storedText).find(entry => entry.type === "custom" && entry.id === located.id);
+				if (source?.type !== "custom") throw new Error("Expected the real stored system-prompt entry");
+				const stored = storedPromptOfEntry(source);
+				if (!stored) throw new Error("Expected normalized stored prompt blocks");
+				expect(located.storedDigest).toBe(systemPromptDigest(stored.blocks));
+				expect(located.storedDigest !== located.digest).toBe(shape.changesPrompt);
+				if (shape.rewrite) {
+					const old = decodeReducerState(
+						record(new TextDecoder().decode(data.bytes), data.compaction).resume!.reducers,
+						promptRecordsReducer.id,
+					);
+					if (!isRecord(old) || !Array.isArray(old.stored)) throw new Error("Expected the original range");
+					const previous = old.stored.find(item => isRecord(item) && item.digest === data.digest);
+					if (!isRecord(previous)) throw new Error("Expected the original prompt entry");
+					expect(located.line).not.toEqual(previous.line);
+				}
+				const observed: unknown[] = [];
+				for (const full of [false, true]) {
+					const reset = deterministic(REOPEN_IDS);
+					const manager = full ? await openFullReference(store.target, dir.path(), storedText) : undefined;
+					const opened = await openAgentSession(
+						store.target,
+						dir.path(),
+						store.storage,
+						{
+							...data.inputs,
+							contextFiles: [{ path: dir.join("AGENTS.md"), content: "Build with ninja." }],
+							sessionManager: manager,
+						},
+						turn => answer(1000 + turn, { cacheWriteTokens: 100, cacheWriteTtl: "1h" }),
+					);
+					const range = vi.spyOn(store.storage, "readBytesRange");
+					const chunks = vi.spyOn(store.storage, "readChunks");
+					const whole = vi.spyOn(store.storage, "readText");
+					const warn = vi.spyOn(logger, "warn");
+					const fallbacks = { ...SessionManager.historyFallbacks };
+					try {
+						await opened.session.applyPendingPrompt("stored prompt RPC get_state");
+						const adopted = JSON.stringify(opened.session.baseSystemPrompt) === JSON.stringify(stored.blocks);
+						expect(adopted).toBe(!shape.changesPrompt);
+						await opened.session.prompt("the first request under the verified stored form");
+						if (!full) {
+							expect(range.mock.calls.map(([, start, bytes]) => ({ start, bytes }))).toEqual([expectedLine]);
+							expect(chunks).not.toHaveBeenCalled();
+							expect(whole).not.toHaveBeenCalled();
+							expect(opened.manager.isHistoryLoaded()).toBe(false);
+						}
+						expect(SessionManager.historyFallbacks).toEqual(fallbacks);
+						expect(warn.mock.calls.filter(([message]) => String(message).includes("window disagrees"))).toEqual(
+							[],
+						);
+						observed.push({
+							adopted,
+							system: withoutCacheControl(opened.requests[0]?.system),
+							tools: withoutCacheControl(opened.requests[0]?.tools),
+							messages: withoutCacheControl(opened.requests[0]?.messages),
+						});
+					} finally {
+						range.mockRestore();
+						chunks.mockRestore();
+						whole.mockRestore();
+						warn.mockRestore();
+						await opened.close();
+						reset();
+					}
+				}
+				expect(observed[0]).toEqual(observed[1]);
+			},
+			240_000,
+		);
+	}
+}

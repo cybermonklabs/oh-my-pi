@@ -246,6 +246,7 @@ describe("subagent spawn spec", () => {
 			});
 			const ctx = {
 				session: {
+					applyPendingPrompt: async (_reason: string) => {},
 					isStreaming: false,
 					agent: {},
 					model: { provider: "mock", id: "mock-model" },

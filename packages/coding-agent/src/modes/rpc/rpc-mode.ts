@@ -1547,6 +1547,22 @@ export function registerRpcPersistenceSurface(
 	};
 }
 
+/** The prompt/tool portion of get_state, after its stored prompt has been applied. */
+export async function readRpcPromptState(
+	session: AgentSession,
+): Promise<Required<Pick<RpcSessionState, "systemPrompt" | "dumpTools">>> {
+	await session.applyPendingPrompt("stored prompt RPC get_state");
+	return {
+		systemPrompt: session.systemPrompt,
+		dumpTools: session.agent.state.tools.map(tool => ({
+			name: tool.name,
+			description: tool.description,
+			parameters: toolWireSchema(tool),
+			examples: tool.examples,
+		})),
+	};
+}
+
 /** Startup options for {@link runRpcMode}. */
 export interface RpcModeOptions {
 	/** `--mode rpc-ui`: route tool UI (e.g. ask) over the protocol, independently of headless extensions. */
@@ -2443,6 +2459,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			case "get_state": {
 				// A goal exit triggered by the last turn restores tools asynchronously; report after it.
 				await goalController.settled();
+				const promptState = await readRpcPromptState(session);
 				const queuedMessages = session.getQueuedMessages();
 				const state: RpcSessionState = {
 					model: session.model,
@@ -2475,13 +2492,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					slowModeScope: session.getSlowModeScope(),
 					usageLimit: session.getUsageLimitState(),
 					messageCount: session.messages.length,
-					systemPrompt: session.systemPrompt,
-					dumpTools: session.agent.state.tools.map(tool => ({
-						name: tool.name,
-						description: tool.description,
-						parameters: toolWireSchema(tool),
-						examples: tool.examples,
-					})),
+					...promptState,
 					contextUsage: session.getContextUsage(),
 					goal: session.getGoalModeState() ?? null,
 				};

@@ -279,13 +279,10 @@ import { type LivePromptBuild, MODEL_CANDIDATES_ENTRY_TYPE } from "./session/ses
 import {
 	collectMountedMCPToolRoutes,
 	projectMountedMCPXdevGuidance,
-	promptRecordsReducer,
-	readStoredPromptAhead,
 	type SettingsChangeOptions,
 	type SettingsGatedToolDelta,
 	type SystemPromptRebuilder,
 } from "./session/session-tools";
-import { isPromptRestoringModel } from "./session/stored-system-prompt";
 import { anthropicSlowModeHasNoSiblingHeadroom } from "./session/anthropic-slow-mode";
 import { CacheWarmer } from "./session/cache-warmer";
 import { createSettingsAwareStreamFn, promptCacheModelKey, resolveKimiApiFormat } from "./session/settings-stream-fn";
@@ -5708,16 +5705,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			? Bun.hash.wyhash(JSON.stringify([...operatorFrame, options.appendSystemPrompt])).toString(16)
 			: undefined;
 		const operatorFrameDigest = comparable ? Bun.hash.wyhash(JSON.stringify(operatorFrame)).toString(16) : undefined;
-		// The prompt the transcript's newest reply was sent with, which the session restores as it is built
-		// (`SessionTools`, under `agent.state.model`): a prompt whose copy the resume record dropped is read from the
-		// whole history. A model the session restores no prompt for skips the read, which would load that history for
-		// nothing.
-		if (isPromptRestoringModel(agent.state.model)) {
-			await sessionManager.withHistory(() => {
-				const digest = sessionManager.readReducer(promptRecordsReducer, undefined).recordedPromptDigest;
-				if (digest !== undefined) readStoredPromptAhead(sessionManager, digest);
-			});
-		}
 		// Owned only when this session created the manager; subagents receive a
 		// parent's manager via `options.mcpManager` and MUST NOT disconnect it.
 		// Advisor spend recorded before this resume is restored off the critical

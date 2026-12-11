@@ -324,6 +324,12 @@ it("strictly rejects invalid records for partial reads and folds complete histor
 				record.reducers.states[usageReducer.id] = "unreadable";
 			},
 		],
+		[
+			"missing store mask rules",
+			record => {
+				Reflect.deleteProperty(record, "storeMaskRules");
+			},
+		],
 	];
 	for (const [label, corrupt] of cases) {
 		const session = SessionManager.inMemory();

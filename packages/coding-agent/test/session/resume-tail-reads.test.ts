@@ -11,12 +11,23 @@
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, setSystemTime, vi } from "bun:test";
 import * as path from "node:path";
+import { type } from "@oh-my-pi/omptype";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { readRpcPromptState } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
+import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
+import { registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import * as sessionLoader from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as sessionMigrations from "@oh-my-pi/pi-coding-agent/session/session-migrations";
-import { RACED_READ_RETRIES, SessionReadConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	FileSessionStorage,
+	RACED_READ_RETRIES,
+	SessionReadConflictError,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { promptRecordsReducer } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import { usageReducer } from "@oh-my-pi/pi-coding-agent/session/session-usage";
 import {
 	SqlSessionStorage,
@@ -25,8 +36,11 @@ import {
 	type SqlSessionStorageResult,
 	type SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { storedPromptDigestOf } from "@oh-my-pi/pi-coding-agent/session/stored-system-prompt";
+import * as promptBuilder from "@oh-my-pi/pi-coding-agent/system-prompt";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
+import { answer, withoutCacheControl } from "../helpers/anthropic-gateway";
 import { byteSize } from "../helpers/longest-value";
 import { dropSessionStoreTables } from "../helpers/sql-session-storage";
 import { type FullHistoryReadChecks, watchFullHistoryReads } from "./reducer-readers";
@@ -41,12 +55,14 @@ import {
 	MiB,
 	openAgentSession,
 	type OpenedSession,
+	openFullReference,
 	pathSince,
 	recordsWithOffsets,
 	REOPEN_IDS,
 	registerFoldedCards,
 	rewriteCompaction,
 	shapeOf,
+	user,
 	withoutResumeRecords,
 } from "./resume-tail-fixture";
 import { reserveWrapped } from "./sql-session-lease-fixture";
@@ -60,6 +76,173 @@ const TIMEOUT = 600_000;
 /** Bytes of each part a long session's appends store. */
 const PART_BYTES = 64 * KiB;
 const FIRST_WINDOW = sessionLoader.SESSION_TAIL_FIRST_WINDOW_BYTES;
+const READS_VARIANT_PADDING = "test.reads-variant.padding";
+const VARIANT_PREFIX_END = 1_200_000;
+const VARIANT_PART_LINE = 66_000;
+const VARIANT_TAIL_PARTS = 8;
+const VARIANT_TOTAL_SIZE = 1_788_000;
+registerCarryRule(READS_VARIANT_PADDING, "none");
+
+const cachedAnswerFrom = (base: number) => (turn: number) =>
+	answer(base + turn, { cacheWriteTokens: 100, cacheWriteTtl: "1h" });
+
+/** Stand-in extension matching startup session_start default-inactive tool activation. */
+const readsToolActivationExtension: ExtensionFactory = pi => {
+	pi.registerSessionReducer({
+		id: "test.reads-variant.tool-activation",
+		version: 1,
+		scope: "path",
+		retains: "entry count for the tool-activation stand-in",
+		init: () => ({ count: 0 }),
+		step(state) {
+			state.count++;
+		},
+		read: state => state.count,
+		validate: (state): state is { count: number } =>
+			typeof state === "object" && state !== null && "count" in state && typeof state.count === "number",
+	});
+	pi.on("session_start", async () => {
+		pi.registerTool({
+			name: "reads_variant_status",
+			label: "Reads variant status",
+			description: "Stand-in tool activated during session_start.",
+			parameters: type({}),
+			defaultInactive: true,
+			async execute() {
+				return { content: [{ type: "text", text: "status recorded" }] };
+			},
+		});
+		await pi.setActiveTools([...pi.getActiveTools(), "reads_variant_status"]);
+	});
+};
+
+/** Stand-in extension matching startup resources_discover skill directory discovery. */
+const readsSkillDiscoveryExtension: ExtensionFactory = pi => {
+	pi.registerSessionReducer({
+		id: "test.reads-variant.skill-discovery",
+		version: 1,
+		scope: "path",
+		retains: "entry count for the skill-discovery stand-in",
+		init: () => ({ count: 0 }),
+		step(state) {
+			state.count++;
+		},
+		read: state => state.count,
+		validate: (state): state is { count: number } =>
+			typeof state === "object" && state !== null && "count" in state && typeof state.count === "number",
+	});
+	pi.on("resources_discover", (_event, ctx) => ({ skillPaths: [`${ctx.cwd}/variant-skills`] }));
+};
+
+function variantOptions(workDir: string, context: string): Partial<CreateAgentSessionOptions> {
+	return {
+		appendSystemPrompt: "You review the parser changes of this repository.",
+		contextFiles: [{ path: path.join(workDir, "AGENTS.md"), content: context }],
+		toolNames: ["read"],
+		extensions: [readsToolActivationExtension, readsSkillDiscoveryExtension],
+		mergeDiscoveredSkillPaths: true,
+		settings: Settings.isolated({
+			"providers.cacheRetention": "long",
+			"compaction.enabled": false,
+			"retry.enabled": false,
+		}),
+	};
+}
+
+interface VariantSession {
+	file: string;
+	digest: string | undefined;
+	system: string;
+}
+
+/**
+ * Seed one >1 MiB session through the real writer with a compaction near the end and identical tail part layout:
+ * `withPrompt: true` uses a prefix-bound model that writes a `system-prompt` entry before the cut; `false` writes none.
+ */
+async function seedReadsVariant(workDir: string, withPrompt: boolean): Promise<VariantSession> {
+	const storage = new FileSessionStorage();
+	const manager = SessionManager.create(workDir, path.join(workDir, withPrompt ? "prompted" : "baseline"), storage, {
+		suppressBreadcrumb: true,
+	});
+	manager.appendModelChange(withPrompt ? "anthropic/claude-opus-5-5" : "anthropic/claude-sonnet-4-6");
+	const opened = await openAgentSession(
+		"",
+		workDir,
+		storage,
+		{ ...variantOptions(workDir, "Build with make."), sessionManager: manager },
+		cachedAnswerFrom(withPrompt ? 100 : 500),
+	);
+	try {
+		await initializeExtensions(opened.session, {
+			reportSendError: (_action, error) => {
+				throw error;
+			},
+			reportRuntimeError: error => {
+				throw new Error(JSON.stringify(error));
+			},
+		});
+		await opened.session.prompt("first");
+		await opened.session.prompt("second");
+		// Every reply records its prompt's digest; only a prefix-bound model also stores the prompt's blocks.
+		const recorded = manager.readReducer(promptRecordsReducer, undefined).recordedPromptDigest;
+		if (!recorded) throw new Error("Expected each reply to record its prompt digest");
+		const storedOnBranch = manager.getBranchView().filter(entry => storedPromptDigestOf(entry) !== undefined);
+		if (withPrompt) {
+			if (!storedOnBranch.some(entry => storedPromptDigestOf(entry) === recorded)) {
+				throw new Error("Expected the prefix-bound model to store the system-prompt entry before the cut");
+			}
+		} else if (storedOnBranch.length > 0) {
+			throw new Error("Expected the no-prompt baseline to store no system-prompt entry");
+		}
+		const digest = withPrompt ? recorded : undefined;
+		await manager.flush();
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("Expected a persisted variant session");
+		// Pad to an exact part-aligned prefix boundary above 1 MiB so both variants share identical tail parts.
+		while (Bun.file(file).size < VARIANT_PREFIX_END - 190_000) {
+			manager.appendCustomEntry(READS_VARIANT_PADDING, { text: "p".repeat(60_000) });
+			await manager.flush();
+		}
+		const beforeProbe = Bun.file(file).size;
+		manager.appendCustomEntry(READS_VARIANT_PADDING, { text: "p".repeat(60_000) });
+		await manager.flush();
+		const afterProbe = Bun.file(file).size;
+		const overhead = afterProbe - beforeProbe - 60_000;
+		const prefixNeed = VARIANT_PREFIX_END - afterProbe - overhead;
+		if (prefixNeed < PART_BYTES) {
+			throw new Error(`Expected alignment padding >= PART_BYTES, got ${prefixNeed}`);
+		}
+		manager.appendCustomEntry(READS_VARIANT_PADDING, { text: "p".repeat(prefixNeed) });
+		await manager.flush();
+		expect(Bun.file(file).size).toBe(VARIANT_PREFIX_END);
+		for (let index = 0; index < VARIANT_TAIL_PARTS; index++) {
+			manager.appendCustomEntry(READS_VARIANT_PADDING, { text: "p".repeat(VARIANT_PART_LINE - overhead) });
+		}
+		const keep = manager.appendMessage(user("keep this request"));
+		manager.appendCompaction("summary of the earlier turns", undefined, keep, 1000);
+		opened.session.agent.replaceMessages(opened.session.buildDisplaySessionContext().messages);
+		await opened.session.prompt("after the compaction");
+		if (withPrompt) {
+			expect(manager.getBranchView().filter(entry => storedPromptDigestOf(entry) === digest)).toHaveLength(1);
+		}
+		await manager.flush();
+		const beforeTrail = Bun.file(file).size;
+		const trailNeed = VARIANT_TOTAL_SIZE - beforeTrail - overhead;
+		if (trailNeed < 0) {
+			throw new Error(`Tail exceeded VARIANT_TOTAL_SIZE (${beforeTrail} > ${VARIANT_TOTAL_SIZE})`);
+		}
+		manager.appendCustomEntry(READS_VARIANT_PADDING, { text: "p".repeat(trailNeed) });
+		await manager.flush();
+		expect(Bun.file(file).size).toBe(VARIANT_TOTAL_SIZE);
+		return {
+			file,
+			digest,
+			system: withoutCacheControl(opened.requests.at(-1)?.system),
+		};
+	} finally {
+		await opened.close();
+	}
+}
 
 /** Rows, values' bytes and statements a store's client returned while `counting` is on. */
 class Counter {
@@ -433,7 +616,11 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 								history: SessionManager.transcriptLoads.history - before.history,
 								recovery: SessionManager.transcriptLoads.recovery - before.recovery,
 								fences: SessionManager.historyFenceHits.total - beforeFences,
+								rows: db.counter.rows,
+								bytes: db.counter.bytes,
+								statements: db.counter.statements,
 							});
+						capture("open");
 						if (item.partial) {
 							opened = await openAgentSession(target, root.path(), reader, { sessionManager: manager });
 							capture("SDK");
@@ -527,6 +714,228 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 					await db.close();
 				}
 				expect(observed).toEqual(expected);
+			},
+			TIMEOUT,
+		);
+	}
+
+	let variantFixtures:
+		| { workDir: string; baseline: VariantSession; prompted: VariantSession; fullSystem: string }
+		| undefined;
+	const loadVariantFixtures = async () => {
+		if (variantFixtures) return variantFixtures;
+		const workDir = path.join(root.path(), "stored-prompt-variant");
+		await Bun.write(
+			path.join(workDir, "variant-skills/check/SKILL.md"),
+			"---\nname: reads-variant-check\ndescription: Inspect the parser state for the reads variant.\n---\nInspect parser state.\n",
+		);
+		const baseline = await seedReadsVariant(workDir, false);
+		const prompted = await seedReadsVariant(workDir, true);
+		expect(prompted.system).toContain("Build with make.");
+		expect(prompted.system).not.toContain("Build with ninja.");
+		const fullManager = await openFullReference(prompted.file, workDir, await Bun.file(prompted.file).bytes());
+		const full = await openAgentSession(
+			"",
+			workDir,
+			fullManager.getStorage(),
+			{ ...variantOptions(workDir, "Build with ninja."), sessionManager: fullManager },
+			cachedAnswerFrom(6000),
+		);
+		let fullSystem: string;
+		try {
+			expect(fullManager.isHistoryLoaded()).toBe(true);
+			await initializeExtensions(full.session, {
+				reportSendError: (_action, error) => {
+					throw error;
+				},
+				reportRuntimeError: error => {
+					throw new Error(JSON.stringify(error));
+				},
+			});
+			await full.session.prompt("one measured stored-prompt turn");
+			fullSystem = withoutCacheControl(full.requests[0]?.system);
+		} finally {
+			await full.close();
+		}
+		variantFixtures = { workDir, baseline, prompted, fullSystem };
+		return variantFixtures;
+	};
+
+	for (const { adapter, url } of BACKENDS) {
+		it.skipIf(!url)(
+			`reads zero extra rows or bytes at open for a stored prompt before the cut, then one exact clamped range at get_state or first request (${adapter})`,
+			async () => {
+				const { workDir, baseline, prompted, fullSystem } = await loadVariantFixtures();
+				const db = new Db(adapter, url ?? "");
+				const report: string[] = [];
+				interface PhaseCounts {
+					phase: string;
+					rows: number;
+					bytes: number;
+					statements: number;
+					totalRows: number;
+					totalBytes: number;
+					totalStatements: number;
+				}
+				try {
+					const storage = await db.open();
+					for (const boundary of ["first request", "get_state"] as const) {
+						const measure = async (
+							variant: "no-prompt" | "stored-prompt",
+							session: VariantSession,
+							target: string,
+							replyBase: number,
+						) => {
+							await store(storage, session.file, target);
+							const reader = await db.open();
+							const byPhase: Record<string, PhaseCounts> = Object.create(null);
+							let prev = { rows: 0, bytes: 0, statements: 0 };
+							const capture = (phase: string) => {
+								const current = {
+									rows: db.counter.rows,
+									bytes: db.counter.bytes,
+									statements: db.counter.statements,
+								};
+								const entry: PhaseCounts = {
+									phase,
+									rows: current.rows - prev.rows,
+									bytes: current.bytes - prev.bytes,
+									statements: current.statements - prev.statements,
+									totalRows: current.rows,
+									totalBytes: current.bytes,
+									totalStatements: current.statements,
+								};
+								prev = current;
+								byPhase[phase] = entry;
+								report.push(
+									`${adapter} | ${variant} | ${boundary} | ${phase} | ${entry.rows} rows (cum ${entry.totalRows}) | ${entry.bytes} bytes (cum ${entry.totalBytes}) | ${entry.statements} statements (cum ${entry.totalStatements})`,
+								);
+							};
+							db.counter.reset();
+							db.counter.counting = true;
+							const manager = await SessionManager.open(target, "/sessions/m6", reader, {
+								suppressBreadcrumb: true,
+							});
+							capture("open");
+							const ranges = vi.spyOn(reader, "readBytesRange");
+							const chunks = vi.spyOn(reader, "readChunks");
+							const whole = vi.spyOn(reader, "readText");
+							const render = vi.spyOn(promptBuilder, "buildSystemPrompt");
+							const opened = await openAgentSession(
+								target,
+								workDir,
+								reader,
+								{ ...variantOptions(workDir, "Build with ninja."), sessionManager: manager },
+								cachedAnswerFrom(replyBase),
+							);
+							capture("SDK");
+							try {
+								const rendersBeforeHooks = render.mock.calls.length;
+								const errors: unknown[] = [];
+								await initializeExtensions(opened.session, {
+									reportSendError: (_action, error) => errors.push(error),
+									reportRuntimeError: error => errors.push(error),
+								});
+								expect(errors).toEqual([]);
+								capture("hooks");
+								expect(render.mock.calls.length).toBeGreaterThan(rendersBeforeHooks);
+								expect(opened.session.getActiveToolNames()).toContain("reads_variant_status");
+								let rpcState:
+									| { systemPrompt: readonly string[]; dumpTools: ReadonlyArray<{ name: string }> }
+									| undefined;
+								if (boundary === "get_state") {
+									rpcState = await readRpcPromptState(opened.session);
+									capture("get_state");
+								}
+								await opened.session.prompt("one measured stored-prompt turn");
+								expect(opened.requests).toHaveLength(1);
+								capture("first request");
+								return {
+									byPhase,
+									rangeCalls: ranges.mock.calls.map(([, start, bytes]) => ({ start, bytes })),
+									chunksCalls: chunks.mock.calls.length,
+									wholeCalls: whole.mock.calls.length,
+									loaded: manager.isHistoryLoaded(),
+									line: session.digest
+										? manager.readReducer(promptRecordsReducer, { record: session.digest }).storedPromptRecord
+												?.line
+										: undefined,
+									system: withoutCacheControl(opened.requests[0]?.system),
+									rpcState,
+								};
+							} finally {
+								db.counter.counting = false;
+								ranges.mockRestore();
+								chunks.mockRestore();
+								whole.mockRestore();
+								render.mockRestore();
+								await opened.close();
+							}
+						};
+
+						const tag = boundary === "get_state" ? "get" : "req";
+						const baselineResult = await measure(
+							"no-prompt",
+							baseline,
+							`/sessions/m6/v-base-${tag}.jsonl`,
+							boundary === "get_state" ? 4000 : 5000,
+						);
+						const promptedResult = await measure(
+							"stored-prompt",
+							prompted,
+							`/sessions/m6/v-prmt-${tag}.jsonl`,
+							boundary === "get_state" ? 2000 : 3000,
+						);
+						for (const phase of ["open", "SDK", "hooks"] as const) {
+							expect(promptedResult.byPhase[phase]!.rows).toBe(baselineResult.byPhase[phase]!.rows);
+							expect(promptedResult.byPhase[phase]!.bytes).toBe(baselineResult.byPhase[phase]!.bytes);
+							expect(promptedResult.byPhase[phase]!.statements).toBe(baselineResult.byPhase[phase]!.statements);
+						}
+						expect(promptedResult.byPhase.SDK).toMatchObject({ rows: 0, bytes: 0, statements: 0 });
+						expect(promptedResult.byPhase.hooks).toMatchObject({ rows: 0, bytes: 0, statements: 0 });
+						expect(baselineResult.rangeCalls).toEqual([]);
+						if (boundary === "get_state") {
+							expect(baselineResult.byPhase.get_state).toMatchObject({ rows: 0, bytes: 0, statements: 0 });
+						}
+						expect(baselineResult.byPhase["first request"]).toMatchObject({ rows: 0, bytes: 0, statements: 0 });
+						const line = promptedResult.line;
+						if (!line) throw new Error("Expected the stored prompt's physical range");
+						expect(line.start + line.bytes).toBeLessThan(VARIANT_PREFIX_END);
+						expect(promptedResult.rangeCalls).toEqual([line]);
+						expect(promptedResult.chunksCalls).toBe(0);
+						expect(promptedResult.wholeCalls).toBe(0);
+						const applyPhase = promptedResult.byPhase[boundary]!;
+						expect(applyPhase.statements).toBe(1);
+						expect(applyPhase.bytes).toBe(line.bytes);
+						expect(applyPhase.rows).toBeGreaterThanOrEqual(2);
+						expect(applyPhase.rows).toBeLessThanOrEqual(3);
+						if (boundary === "get_state") {
+							expect(promptedResult.byPhase["first request"]).toMatchObject({
+								rows: 0,
+								bytes: 0,
+								statements: 0,
+							});
+							expect(
+								withoutCacheControl(
+									promptedResult.rpcState!.systemPrompt.map(text => ({ type: "text", text })),
+								),
+							).toBe(prompted.system);
+							expect(promptedResult.rpcState!.dumpTools.map(tool => tool.name)).toContain(
+								"reads_variant_status",
+							);
+						}
+						expect(promptedResult.loaded).toBe(false);
+						expect(baselineResult.loaded).toBe(false);
+						expect(baselineResult.system).toContain("Build with ninja.");
+						expect(promptedResult.system).toBe(prompted.system);
+						expect(promptedResult.system).toBe(fullSystem);
+					}
+				} finally {
+					console.log(
+						`stored-prompt variant (${adapter} | variant | boundary | phase | rows | bytes | statements):\n${report.join("\n")}`,
+					);
+					await db.close();
+				}
 			},
 			TIMEOUT,
 		);
