@@ -75,6 +75,8 @@ try {
 		settings: Settings.isolated({ "providers.cacheRetention": "long" }),
 		model,
 		toolNames: input.toolNames ?? ["read", "edit"],
+		// Those tools alone: an unrestricted list also gets the session-managed built-ins.
+		restrictToolNames: true,
 		contextFiles: [{ path: path.join(input.dir, "AGENTS.md"), content: input.agentsMd }],
 		skills: [],
 	});
