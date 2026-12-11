@@ -13,7 +13,7 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { type AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { OAuthError } from "@oh-my-pi/pi-ai/error";
 import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
@@ -34,14 +34,6 @@ import {
 	timedOutAskDialogResult,
 } from "../../extensibility/extensions";
 import {
-	type BuiltSkillPromptMessage,
-	loadSkillPrompt,
-	parseSkillInvocation,
-	type Skill,
-	type SkillPromptInput,
-	type SkillRediscoverySource,
-} from "../../extensibility/skills";
-import {
 	choiceValue,
 	defaultFormData,
 	type HtmlFormData,
@@ -50,6 +42,8 @@ import {
 	textValue,
 } from "../../tools/html-form/data";
 import { type ChoiceField, type HtmlForm, parseHtmlForm, type TextField } from "../../tools/html-form/parse";
+import { loadSkillPrompt } from "../../extensibility/skills";
+import { type RpcSkillCommandSession, resolveRpcSkillInvocation, runRpcSkillCommand } from "./rpc-skill-invocation";
 import { AgentLifecycleManager } from "../../registry/agent-lifecycle";
 import {
 	type WordCompletionEngine,
@@ -64,7 +58,7 @@ import { agentMesh } from "../../irc/mesh";
 import { disposeLocalMcpHost } from "../../mcp/host/local";
 import type { MCPManager } from "../../mcp/manager";
 import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
-import type { InputOrigin, RestoredQueuedMessage } from "../../session/agent-session-types";
+import type { RestoredQueuedMessage } from "../../session/agent-session-types";
 import { CACHE_WARMING_MODES } from "../../session/cache-warmer";
 import type { NewSessionOptions } from "../../session/session-entries";
 import {
@@ -75,7 +69,6 @@ import {
 } from "../../session/session-listing";
 import { probeSessionLeases } from "../../session/session-storage";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
-import { createSkillPromptMessage } from "../skill-command";
 import {
 	assertSessionsOnDisk,
 	NO_SESSION_LEASE_REASON,
@@ -85,6 +78,7 @@ import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins
 import { buildAvailableSlashCommands } from "../../slash-commands/available-commands";
 import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
 import { cfgSttEnabled } from "../../stt/settings";
+import type { SlashCommandHost } from "../../slash-commands/types";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import type { EventBus } from "../../utils/event-bus";
 import { selectRpcEntries } from "./rpc-compat";
@@ -280,58 +274,7 @@ export type RpcSessionChangeResult =
 
 export type RpcSessionChangeSession = Pick<AgentSession, "newSession" | "switchSession" | "branch" | "fork">;
 
-export type RpcSkillCommandSession = Pick<
-	AgentSession,
-	"buildUserSkillPrompt" | "renderUserSkillPrompt" | "promptCustomMessage" | "skills" | "skillsSettings"
-> &
-	SkillRediscoverySource;
 export type RpcSkillCommandResult = { agentInvoked: true };
-
-export interface RpcSkillInvocation extends SkillPromptInput {
-	skill: Skill;
-}
-
-/**
- * Fast in-memory pre-check for a skill invocation: settings gate, text shape,
- * and skill lookup. Returns null when the message is not a runnable skill
- * command. Performs no I/O — safe to run on the RPC serial queue.
- */
-export function resolveRpcSkillInvocation(session: RpcSkillCommandSession, text: string): RpcSkillInvocation | null {
-	if (!session.skillsSettings?.enableSkillCommands) return null;
-	const parsed = parseSkillInvocation(text, [text]);
-	if (!parsed) return null;
-	const { name, ...input } = parsed;
-	const skill = session.skills.find(candidate => candidate.name === name);
-	return skill ? { skill, ...input } : null;
-}
-
-/**
- * Slow half of a skill invocation: builds the skill prompt message (file I/O)
- * and dispatches it through the full prompt pipeline (usage preflight,
- * compaction checks, provider calls). Resolves once the turn is scheduled.
- * Must not run on the RPC serial queue's response path — register it with
- * watchAndReportPromptResult and answer the command once it is admitted.
- */
-export async function runRpcSkillCommand(
-	session: RpcSkillCommandSession,
-	invocation: RpcSkillInvocation,
-	streamingBehavior: "steer" | "followUp" = "steer",
-	prebuilt?: BuiltSkillPromptMessage,
-	onPromptAdmitted?: () => void,
-	images?: ImageContent[],
-	onPromptQueued?: (queued: readonly AgentMessage[]) => void,
-	origin?: InputOrigin,
-): Promise<boolean> {
-	const built = prebuilt ?? (await session.buildUserSkillPrompt(invocation.skill, invocation));
-	return session.promptCustomMessage(createSkillPromptMessage(built, images), {
-		streamingBehavior,
-		queueChipText: built.details.prompt,
-		onPromptAdmitted,
-		onPromptQueued,
-		throwOnDrop: true,
-		origin,
-	});
-}
 
 /**
  * Skill branch of the `prompt` command: resolves the invocation cheaply, then
@@ -371,16 +314,14 @@ export async function dispatchRpcSkillPrompt(input: {
 	await watchAndReportPromptResult({
 		ticket: input.ticket,
 		startPrompt: onPromptAdmitted =>
-			runRpcSkillCommand(
-				input.session,
-				invocation,
-				input.streamingBehavior ?? "steer",
-				built,
+			runRpcSkillCommand(input.session, invocation, {
+				streamingBehavior: input.streamingBehavior,
+				prebuilt: built,
 				onPromptAdmitted,
-				input.images,
-				queued => input.results.queued(input.ticket, queued),
-				"outside",
-			),
+				images: input.images,
+				onPromptQueued: queued => input.results.queued(input.ticket, queued),
+				origin: "outside",
+			}),
 		results: input.results,
 		onError: input.onError,
 		extensionUserMessageTracker: input.extensionUserMessageTracker,
@@ -397,7 +338,7 @@ export async function tryRunRpcSkillCommand(
 	const invocation = resolveRpcSkillInvocation(session, text);
 	if (!invocation) return false;
 	// An RPC client's command: input from outside the session.
-	await runRpcSkillCommand(session, invocation, streamingBehavior, undefined, undefined, images, undefined, "outside");
+	await runRpcSkillCommand(session, invocation, { streamingBehavior, images, origin: "outside" });
 	return { agentInvoked: true };
 }
 
@@ -1800,7 +1741,15 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const hostToolBridge = new RpcHostToolBridge(output);
 	const hostUriBridge = new RpcHostUriBridge(output);
 	// Live frames go straight to `output`, so `set_event_filter` (session events only) never drops them.
-	const liveBridge = new RpcLiveBridge(session, output, createLiveSession);
+	// The start checks live in the bridge, so a `live_start` frame and a typed `/live on` both make them.
+	const liveBridge = new RpcLiveBridge(session, output, {
+		createSession: createLiveSession,
+		startRefusal: () => {
+			if (sessionDictationBridge.active) return "End dictation before starting live voice";
+			if (sessionChangesInProgress > 0 || shutdownState.requested) return "Session is changing or shutting down";
+			return undefined;
+		},
+	});
 	let lastDictationError: { message: string } | undefined;
 	const sessionDictationBridge = new RpcDictationBridge(
 		session,
@@ -2087,17 +2036,57 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	};
 	inputRead.then(rejectStartupDialogs, rejectStartupDialogs);
 
-	// Output all agent events as JSON; prompt results follow the frame that settled them.
-	// Subscribed before extension startup so a turn a `session_start` handler triggers
-	// streams to the client from its first event instead of appearing only once startup returns.
+	// Subscribe before extension startup so a turn a session_start handler triggers streams from its first event.
 	session.subscribe(event => {
 		sessionEvents.forward(event);
-		// Before the prompt-result and settle reports: a goal continuation decided at this
-		// agent_end is scheduled (and reported as pending) before either reads settlement.
+		// A goal continuation is scheduled before prompt-result and settlement reports read its state.
 		goalController.observe(event);
 		promptResults.observe(event);
 		settleWatcher.observe(event);
 	});
+	const getAvailableCommands = async () => buildAvailableSlashCommands(session);
+	const reloadPluginState = async () => {
+		const cwd = session.sessionManager.getCwd();
+		const projectPath = await resolveActiveProjectRegistryPath(cwd);
+		clearPluginRootsAndCaches(projectPath ? [projectPath] : undefined);
+		await session.refreshSkillsAndCommands();
+		await emitAvailableCommandsUpdate();
+	};
+	const emitAvailableCommandsUpdate = async () => {
+		output({ type: "available_commands_update", commands: await getAvailableCommands() });
+	};
+	// What a built-in reports to the client and the MCP manager `/mcp` works on, for a typed `prompt` and for an
+	// extension's `sendUserInput` alike; defined before `initializeExtensions` because `session_start` handlers
+	// can already send input.
+	const slashCommandHost: SlashCommandHost = {
+		mcpManager: options.mcpManager,
+		// `/mcp reauth` writes config-file credentials; RPC mode wires no tools-changed
+		// callback, so refresh the session binding once the reconnect recovers tools.
+		reconnectMcpServer: options.mcpManager
+			? async (mcpName, selected) => {
+					const manager = options.mcpManager!;
+					const state = await reconnectMcpManagerServer(manager, mcpName, selected);
+					if (state) await session.refreshMCPTools(manager.getTools());
+					return state;
+				}
+			: undefined,
+		output: commandOutput => output({ type: "command_output", text: commandOutput }),
+		refreshCommands: emitAvailableCommandsUpdate,
+		reloadPlugins: reloadPluginState,
+		notifyTitleChanged: async () => {
+			output({
+				type: "session_info_update",
+				title: session.sessionName,
+				sessionId: session.sessionManager.getSessionId(),
+			});
+		},
+		notifyConfigChanged: async () => {
+			output({ type: "config_update", model: session.model, thinkingLevel: session.thinkingLevel });
+		},
+		// `/live on|off|status` typed as a `prompt`, or sent through `sendUserInput`, drive this server's live call.
+		live: liveBridge,
+	};
+
 	// Set up extensions with RPC-based UI context
 	await initializeExtensions(session, {
 		mode: "rpc",
@@ -2155,6 +2144,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		// extension dialog that turn raises gets its response read) instead of waiting
 		// for the whole turn.
 		drainSends: false,
+		slashCommandHost,
 	});
 
 	await goalController.reconcile();
@@ -2212,17 +2202,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		process.exit(0);
 	};
 
-	const getAvailableCommands = async () => buildAvailableSlashCommands(session);
-	const reloadPluginState = async () => {
-		const cwd = session.sessionManager.getCwd();
-		const projectPath = await resolveActiveProjectRegistryPath(cwd);
-		clearPluginRootsAndCaches(projectPath ? [projectPath] : undefined);
-		await session.refreshSkillsAndCommands();
-		await emitAvailableCommandsUpdate();
-	};
-	const emitAvailableCommandsUpdate = async () => {
-		output({ type: "available_commands_update", commands: await getAvailableCommands() });
-	};
 	session.subscribeCommandMetadataChanged(() => {
 		void emitAvailableCommandsUpdate();
 	});
@@ -2298,38 +2277,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						sessionManager: session.sessionManager,
 						settings: session.settings,
 						cwd: session.sessionManager.getCwd(),
-						output: commandOutput => output({ type: "command_output", text: commandOutput }),
-						refreshCommands: emitAvailableCommandsUpdate,
-						reloadPlugins: reloadPluginState,
-						mcpManager: options.mcpManager,
-						reconnectMcpServer: options.mcpManager
-							? async (mcpName, selected) => {
-									const manager = options.mcpManager!;
-									const state = await reconnectMcpManagerServer(manager, mcpName, selected);
-									if (state) {
-										// RPC mode wires no tools-changed callback; refresh the
-										// session binding so later prompts see the recovered tools.
-										await session.refreshMCPTools(manager.getTools());
-									}
-									return state;
-								}
-							: undefined,
+						...slashCommandHost,
 						signal: builtinAbort.signal,
 						// An RPC client's command: input from outside the session.
 						origin: "outside",
 						runCommandInBackground: task => {
 							backgroundedBuiltin = true;
 							shutdownCoordinator.track(task().finally(() => builtinCommandAborts.delete(builtinAbort)));
-						},
-						notifyTitleChanged: async () => {
-							output({
-								type: "session_info_update",
-								title: session.sessionName,
-								sessionId: session.sessionManager.getSessionId(),
-							});
-						},
-						notifyConfigChanged: async () => {
-							output({ type: "config_update", model: session.model, thinkingLevel: session.thinkingLevel });
 						},
 					});
 					if (!backgroundedBuiltin) builtinCommandAborts.delete(builtinAbort);
@@ -2826,9 +2780,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (command.type === "live_connect" && (typeof sdpOffer !== "string" || !sdpOffer.trim())) {
 					return error(id, command.type, "live_connect requires a non-empty sdpOffer");
 				}
-				if (dictationBridge.active) return error(id, command.type, "End dictation before starting live voice");
-				if (sessionChangesInProgress > 0 || shutdownState.requested)
-					return error(id, command.type, "Session is changing or shutting down");
 				try {
 					return success(
 						id,

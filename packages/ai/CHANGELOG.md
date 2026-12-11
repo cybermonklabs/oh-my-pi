@@ -8,6 +8,7 @@
 
 ### Added
 
+- `UserMessage` has an optional `tag`, a caller correlation id that stays with the message and is never sent to providers ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar))
 - Added `relocateDemotedReasoning` to `StreamOptions`: after a switch to Claude, structured notes from other models' reasoning move into their turns' tool results instead of being left out
 - `new AssistantMessageEventStream(false)` leaves thinking durations to a proxy server instead of measuring client delivery time; the default still measures direct provider events.
 - `addModelCallGuard({ refuse, settled }, scope?)` registers a check on model calls, and `runInModelCallScope(scope, fn)` runs `fn` in a scope; a guard with a scope sees only its own scope's calls and the calls made outside every scope: `stream`, `streamSimple` (and so `complete` and `completeSimple`), `generateImage`, `synthesizeSpeech` and native judgments of a catalog model consult every guard before the request is built, return a held call as an error (or reject with `ModelCallRefusedError`) without sending anything, and report how each call they let through ended

@@ -113,6 +113,7 @@ import type {
 	RegisteredTool,
 	ResourcesDiscoverEvent,
 	ResourcesDiscoverResult,
+	SendUserInputResult,
 	SessionBeforeBranchResult,
 	SessionBeforeCompactResult,
 	SessionBeforeShutdownResult,
@@ -175,6 +176,10 @@ function throwUnsupportedServiceTierAction(): never {
 
 function throwUnsupportedAgentsAction(): never {
 	throw new Error("This extension host does not support agents actions");
+}
+
+async function answerSendUserInputUnavailable(): Promise<SendUserInputResult> {
+	return { handled: "unavailable" };
 }
 
 export function testSetExtensionHandlerTimeoutMs(timeoutMs: number): void {
@@ -1064,6 +1069,7 @@ export class ExtensionRunner {
 		// Copy actions into the shared runtime (all extension APIs reference this)
 		this.runtime.sendMessage = actions.sendMessage;
 		this.runtime.sendUserMessage = actions.sendUserMessage;
+		this.runtime.sendUserInput = actions.sendUserInput ?? answerSendUserInputUnavailable;
 		this.runtime.appendEntry = actions.appendEntry;
 		this.runtime.agentsList = actions.agentsList ?? throwUnsupportedAgentsAction;
 		this.runtime.agentsGet = actions.agentsGet ?? throwUnsupportedAgentsAction;

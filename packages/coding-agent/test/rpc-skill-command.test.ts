@@ -3,11 +3,8 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { buildSkillPromptMessage, renderSkillPromptMessage } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
-import {
-	dispatchRpcSkillPrompt,
-	type RpcSkillCommandSession,
-	tryRunRpcSkillCommand,
-} from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
+import { dispatchRpcSkillPrompt, tryRunRpcSkillCommand } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
+import type { RpcSkillCommandSession } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-skill-invocation";
 import {
 	RpcExtensionUserMessageTracker,
 	RpcPromptResults,

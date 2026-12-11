@@ -17,7 +17,9 @@ import {
 	type LiveClientMessage,
 	type LiveServerEvent,
 } from "./protocol";
+import { OPENAI_LIVE_ROUTE, OpenAILiveTransport } from "./openai-transport";
 import { OUTPUT_ACTIVE_LEVEL, OutputActivity } from "./output-activity";
+import { cfgLiveProvider } from "./settings";
 import { CODEX_LIVE_ROUTE, type LiveEndpoint, LiveTransport, resolveLiveEndpoint } from "./transport";
 import type { LivePhase } from "../modes/view-model/apps/live-visualizer";
 import { DEFAULT_LIVE_VOICE } from "./voices";
@@ -29,11 +31,12 @@ const OUTPUT_ECHO_RATIO = 0.65;
 /**
  * Why the live call to `route` may send nothing now, or `undefined` when it may. The call carries the session's text,
  * so while the session tree's cyber-policy closure is active (OpenAI refused the tree's content) none of the
- * session's text goes out and no call opens; the hold's
- * message names `route`, the route the call goes to. It is read where each of those sends happens: the transport
- * reads it (`LiveTransportOptions.holdReason`) in the same synchronous step as the signaling POST that opens the call
- * (it carries the instructions) and as every sideband frame but `session.close`; the controller reads it before it
- * builds the transport and again once the call has connected, before any audio or text, and closes a held call.
+ * session's text goes out and no call opens; the hold's message names `route`, the route the call goes to (Codex
+ * realtime, a `live.endpoint` server, or GPT-Live with the `openai` provider's key, `OPENAI_LIVE_ROUTE`). It is read
+ * where each of those sends happens: the transport reads it (`holdReason` in either transport's options) in the same
+ * synchronous step as the request that opens the call (it carries the instructions), as GPT-Live's sideband attach
+ * (it carries the key), and as every sideband frame but `session.close`; the controller reads it before it builds
+ * the transport and again once the call has connected, before any audio or text, and closes a held call.
  * `session.close`, which only ends the call, is not held.
  */
 export function liveCallHoldReason(
@@ -42,6 +45,9 @@ export function liveCallHoldReason(
 ): string | undefined {
 	return session.cyberPolicyClosure.active ? cyberPolicyHoldMessage(route) : undefined;
 }
+
+/** Why a start ends when a stop is asked for before the call is up. */
+const STOPPED_WHILE_CONNECTING = "The live call was stopped while it connected";
 
 /** Incremental or final transcript for one realtime conversational turn. */
 export interface LiveTranscript {
@@ -116,9 +122,18 @@ export class LiveSessionController {
 	readonly #instructionsTemplate: string;
 	readonly #sdpOffer: string | undefined;
 
-	#transport: LiveTransport | undefined;
-	/** The custom server set by `live.endpoint`, resolved at start; unset uses Codex. */
+	#transport: LiveTransport | OpenAILiveTransport | undefined;
+	/** Whether the call runs on GPT-Live's API (`live.provider: openai`), read at start. */
+	#openai = false;
+	/**
+	 * The custom server set by `live.endpoint`, resolved at start; unset uses Codex. GPT-Live's route takes the
+	 * `openai` provider's base URL instead, so the endpoint is not resolved for it.
+	 */
 	#endpoint: LiveEndpoint | undefined;
+	/**
+	 * Passed to the transport as its `signal`. A stop before the call is up aborts it, which ends the request that
+	 * opens the call and the sideband's attempts at once; a stop aborts it before closing the transport in any case.
+	 */
 	readonly #transportAbort = new AbortController();
 	readonly #callId = Symbol("live voice call");
 	#recorder: AudioCapture | undefined;
@@ -144,6 +159,12 @@ export class LiveSessionController {
 	#userTranscriptTurn = 0;
 	#assistantTranscriptTurn = 0;
 	#lastTranscript: LiveTranscript | undefined;
+	/**
+	 * Whether the route can repeat a line it has finished (Codex), so the same text right after it is
+	 * dropped. GPT-Live's transport delivers each event once and finishes a line only when the other
+	 * speaker starts, so there the same text again is a new line, such as a second "yes".
+	 */
+	#finishedLinesRepeat = true;
 	readonly #outputActivity = new OutputActivity(() =>
 		this.#guardEvent(() => {
 			if (!this.#activeDelegationId) this.#refreshAudioPhase();
@@ -193,7 +214,11 @@ export class LiveSessionController {
 		}
 
 		try {
-			this.#endpoint = await resolveLiveEndpoint(this.#session.settings);
+			const openai = cfgLiveProvider.get(this.#session.settings) === "openai";
+			this.#openai = openai;
+			this.#finishedLinesRepeat = !openai;
+			// `live.endpoint` replaces Codex; GPT-Live's route takes the `openai` provider's base URL instead.
+			this.#endpoint = openai ? undefined : await resolveLiveEndpoint(this.#session.settings);
 			if (this.#stopped) {
 				throw this.#failure ?? new Error("The live session stopped while starting.");
 			}
@@ -201,27 +226,44 @@ export class LiveSessionController {
 			this.#unsubscribeSession = this.#session.subscribe(event =>
 				this.#guardEvent(() => this.#handleSessionEvent(event)),
 			);
-			// The call carries this tree's text even when a custom endpoint relays it.
-			const route = this.#endpoint ? { provider: "live", id: this.#endpoint.baseUrl } : CODEX_LIVE_ROUTE;
+			// The call carries this tree's text on every route, also when a custom endpoint relays it.
+			const route = openai
+				? OPENAI_LIVE_ROUTE
+				: this.#endpoint
+					? { provider: "live", id: this.#endpoint.baseUrl }
+					: CODEX_LIVE_ROUTE;
 			const held = liveCallHoldReason(this.#session, route);
 			if (held) throw new Error(held);
 			const user = currentUser();
 			const instructions = prompt.render(this.#instructionsTemplate, user);
-			const transport = new LiveTransport({
-				authStorage: this.#session.modelRegistry.authStorage,
-				endpoint: this.#endpoint,
-				sessionId: this.#session.sessionId,
-				instructions,
-				voice: this.#voice,
-				sdpOffer: this.#sdpOffer,
-				signal: this.#transportAbort.signal,
-				callbacks: {
-					onEvent: event => this.#guardEvent(() => this.#handleLiveEvent(event)),
-					onOutputLevel: level => this.#guardEvent(() => this.#handleOutputLevel(level)),
-				},
-				// Read by the transport in the step of the signaling POST and of every frame but `session.close`.
-				holdReason: () => liveCallHoldReason(this.#session, route),
-			});
+			const callbacks = {
+				onEvent: (event: LiveServerEvent) => this.#guardEvent(() => this.#handleLiveEvent(event)),
+				onOutputLevel: (level: number) => this.#guardEvent(() => this.#handleOutputLevel(level)),
+			};
+			// Read by the transport in the step of each send to OpenAI: the request that opens the call, GPT-Live's
+			// sideband attach (it carries the key), and every frame but `session.close`.
+			const holdReason = () => liveCallHoldReason(this.#session, route);
+			const transport = openai
+				? new OpenAILiveTransport({
+						registry: this.#session.modelRegistry,
+						sessionId: this.#session.sessionId,
+						instructions,
+						sdpOffer: this.#sdpOffer,
+						signal: this.#transportAbort.signal,
+						callbacks,
+						holdReason,
+					})
+				: new LiveTransport({
+						authStorage: this.#session.modelRegistry.authStorage,
+						endpoint: this.#endpoint,
+						sessionId: this.#session.sessionId,
+						instructions,
+						voice: this.#voice,
+						sdpOffer: this.#sdpOffer,
+						signal: this.#transportAbort.signal,
+						callbacks,
+						holdReason,
+					});
 			this.#transport = transport;
 			await transport.connect();
 			if (this.#stopped) {
@@ -258,6 +300,11 @@ export class LiveSessionController {
 			this.#recorder = recorder;
 			this.#refreshAudioPhase();
 		} catch (cause) {
+			// A stop asked for during the start is not a failure: the stop ends the call, clean, and the start says why.
+			if (this.#stopped) {
+				await this.stop();
+				throw this.#failure ?? new Error(STOPPED_WHILE_CONNECTING);
+			}
 			const error = toError(cause);
 			this.#reportFailure(error);
 			await this.stop();
@@ -290,12 +337,10 @@ export class LiveSessionController {
 	async #stop(): Promise<void> {
 		this.#stopped = true;
 		if (this.#session.activeVoiceCall === this.#callId) this.#session.activeVoiceCall = undefined;
-		if (
-			this.#phase === "connecting" ||
-			(cfgOffline.get(this.#session.settings) && this.#session.model?.provider !== "openai-codex")
-		) {
-			this.#transportAbort.abort();
-		}
+		// A stop before the call is up cancels its connect at once; an open call is told to close below, unless
+		// offline mode no longer allows its provider.
+		if (!this.#transport?.connected) this.#transportAbort.abort(new Error(STOPPED_WHILE_CONNECTING));
+		else if (this.#offlineForbidsRoute()) this.#transportAbort.abort();
 		this.#outputActivity.dispose();
 		this.#unsubscribeSession?.();
 		this.#unsubscribeSession = undefined;
@@ -315,15 +360,13 @@ export class LiveSessionController {
 		const transport = this.#transport;
 		this.#transport = undefined;
 		if (transport) {
-			try {
-				if (
-					!this.#transportAbort.signal.aborted &&
-					(!cfgOffline.get(this.#session.settings) || this.#session.model?.provider === "openai-codex")
-				) {
+			// Only a call that is up can be told to close; a stop before then ends clean, as an open call's stop does.
+			if (transport.connected && !this.#transportAbort.signal.aborted && !this.#offlineForbidsRoute()) {
+				try {
 					await transport.send(buildSessionClose());
+				} catch (cause) {
+					cleanupError ??= toError(cause);
 				}
-			} catch (cause) {
-				cleanupError ??= toError(cause);
 			}
 			try {
 				this.#transportAbort.abort();
@@ -402,10 +445,23 @@ export class LiveSessionController {
 
 	/** Offline mode reaches only the session's provider, unless `live.endpoint` names the voice server. */
 	#assertProviderAllowed(): void {
-		if (this.#endpoint || !cfgOffline.get(this.#session.settings)) return;
-		if (this.#session.model?.provider !== "openai-codex") {
-			throw new Error("Live audio requires the openai-codex session provider or live.endpoint in offline mode.");
-		}
+		if (this.#endpoint || !this.#offlineForbidsRoute()) return;
+		throw new Error(
+			this.#openai
+				? "Live audio on GPT-Live (live.provider openai) requires the openai session provider in offline mode."
+				: "Live audio requires the openai-codex session provider or live.endpoint in offline mode.",
+		);
+	}
+
+	/**
+	 * Whether offline mode (`models.offline`) forbids the call's provider now: offline, a call reaches only the
+	 * session's own provider, `openai` for GPT-Live and `openai-codex` for Codex. {@link #assertProviderAllowed}
+	 * exempts a `live.endpoint` server.
+	 */
+	#offlineForbidsRoute(): boolean {
+		if (!cfgOffline.get(this.#session.settings)) return false;
+		const provider = this.#openai ? OPENAI_LIVE_ROUTE.provider : CODEX_LIVE_ROUTE.provider;
+		return this.#session.model?.provider !== provider;
 	}
 
 	#handleSessionEvent(event: AgentSessionEvent): void {
@@ -486,7 +542,7 @@ export class LiveSessionController {
 			this.#startTranscriptTurn(role);
 			next = text;
 		} else if (wasFinal) {
-			if (text === current || current.endsWith(text)) return;
+			if (this.#finishedLinesRepeat && (text === current || current.endsWith(text))) return;
 			this.#startTranscriptTurn(role);
 			next = text;
 		} else if (text.startsWith(current)) {
@@ -506,7 +562,7 @@ export class LiveSessionController {
 		if (!current) {
 			this.#startTranscriptTurn(role);
 		} else if (wasFinal) {
-			if (text === current) return;
+			if (this.#finishedLinesRepeat && text === current) return;
 			this.#startTranscriptTurn(role);
 		}
 		const next = !wasFinal && current.startsWith(text) && current.length > text.length ? current : text;

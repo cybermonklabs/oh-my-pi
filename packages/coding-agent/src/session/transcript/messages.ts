@@ -292,6 +292,8 @@ export interface CustomMessage<T = unknown> {
 	attribution?: MessageAttribution;
 	/** Rendered and saved, never sent to the model (like `!!` bash rows). */
 	excludeFromContext?: boolean;
+	/** Caller correlation id for the input this message came from (an extension's `sendUserInput` `tag`). */
+	tag?: string;
 	timestamp: number;
 }
 
