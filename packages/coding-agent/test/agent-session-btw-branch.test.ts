@@ -1,5 +1,7 @@
 import { afterEach, expect, it, vi } from "bun:test";
-import type { AssistantMessage, ImageContent, Model } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, Message, Model } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { parseSessionFile } from "@oh-my-pi/omp-stats/parser";
 import { loadAdvisorTranscriptCosts } from "@oh-my-pi/pi-coding-agent/advisor/transcript-recorder";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type {
@@ -7,7 +9,12 @@ import type {
 	SessionBeforeBranchEvent,
 	SessionBeforeBranchResult,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { RpcBtwController } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-btw";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { BtwAssistantMessage } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
+import { runBtwTurn } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { withTimeout } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { createTestImageDescriptions } from "./helpers/image-description";
 import {
@@ -23,8 +30,18 @@ import {
 
 const BUSY = "Cannot branch /btw while session maintenance or user work is still running";
 const CHANGED = "Cannot branch /btw: session changed since /btw started";
+const BILLING_MISMATCH = "Cannot branch /btw: the answer's billed side call is not recorded at this branch point";
+const SIDE_QUESTION = "Side question.";
 const THINKING = "Check the failure mode first.";
 const ANSWER = "The fix is to branch the side answer.";
+const PAID_USAGE = {
+	input: 100,
+	output: 1,
+	cacheRead: 0,
+	cacheWrite: 0,
+	totalTokens: 101,
+	cost: { input: 0.01, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.01 },
+};
 
 function btwAssistant(): AssistantMessage {
 	return {
@@ -40,6 +57,11 @@ function btwAssistant(): AssistantMessage {
 
 /** The branch ends with the user's question and the /btw answer stripped of signatures and provider payload. */
 function expectPromoted(session: AgentSession, question: string): void {
+	expect(
+		session.sessionManager
+			.getBranch()
+			.findLast(entry => entry.type === "message" && entry.message.role === "assistant")?.copyOf,
+	).toBeUndefined();
 	expect(session.messages.slice(-2)).toEqual([
 		expect.objectContaining({ role: "user", content: [{ type: "text", text: question }], attribution: "user" }),
 		expect.objectContaining({
@@ -102,6 +124,341 @@ async function expectBusy({ session, originalFile }: { session: AgentSession; or
 	await expect(branch(session)).rejects.toThrow(BUSY);
 	expect(session.sessionFile).toBe(originalFile);
 }
+
+it("bills a paid /btw reply once through promotion while replayed topic history carries zero usage", async () => {
+	let replayed: Message | undefined;
+	const sideMock = createMockModel({
+		handler: context => {
+			replayed = context.messages.find(
+				message =>
+					message.role === "assistant" &&
+					message.content.some(block => block.type === "text" && block.text === "Earlier side answer."),
+			);
+			return { content: ["The paid side answer."], usage: PAID_USAGE, responseId: "paid-btw-reply" };
+		},
+	});
+	const { session: activeSession } = createTestSession({
+		sessionManager: "persisted",
+		config: { sideStreamFn: sideMock.stream },
+	});
+	const manager = activeSession.sessionManager;
+	const now = Date.now();
+	const leafId = manager.appendMessage({ role: "user", content: "Seed.", timestamp: now });
+	activeSession.agent.replaceMessages(manager.buildSessionContext().messages);
+	await manager.ensureOnDisk();
+	await manager.flush();
+	const sourceFile = manager.getSessionFile();
+	if (!sourceFile) throw new Error("Expected the source journal");
+	const sourceId = manager.getSessionId();
+	const before = manager.getUsageStatistics();
+	const originalEntries = manager.getEntries().map(entry => entry.id);
+	const originalMessages = [...activeSession.messages];
+	const answer = await runBtwTurn(activeSession, {
+		question: "What should I do next?",
+		history: [
+			{
+				question: "What happened earlier?",
+				answer: "Earlier side answer.",
+				status: "complete",
+				createdAt: now - 2,
+				updatedAt: now - 1,
+			},
+		],
+		conversationKey: "btw:first-write",
+		onTextDelta: () => {},
+		signal: new AbortController().signal,
+	});
+	expect(replayed?.role === "assistant" ? replayed.usage : undefined).toEqual({
+		input: 0,
+		output: 0,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: 0,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	});
+	expect(answer.assistantMessage).toMatchObject({ responseId: "paid-btw-reply", usage: PAID_USAGE });
+	const billed = manager.getEntries().slice(originalEntries.length);
+	expect(billed).toMatchObject([
+		{
+			type: "model_usage",
+			parentId: leafId,
+			activeLeafId: leafId,
+			purpose: "btw",
+			usage: PAID_USAGE,
+			completion: { reply: "The paid side answer." },
+		},
+	]);
+	const usageEntry = billed[0]!;
+	expect(usageEntry.copyOf).toBeUndefined();
+	const accountedEntries = [...originalEntries, usageEntry.id];
+	expect(manager.getEntries().map(entry => entry.id)).toEqual(accountedEntries);
+	expect(manager.getBranch().map(entry => entry.id)).toEqual(originalEntries);
+	expect(activeSession.messages).toEqual(originalMessages);
+	expect(manager.getLeafId()).toBe(leafId);
+	const accountedUsage = manager.getUsageStatistics();
+	expect(accountedUsage).toMatchObject({ input: 100, output: 1, totalTokens: 101, cost: 0.01 });
+	expect(before).toMatchObject({ input: 0, output: 0, totalTokens: 0, cost: 0 });
+	const result = await activeSession.branchFromBtw(
+		"What should I do next?",
+		{ ...answer.assistantMessage },
+		leafId,
+		sourceId,
+	);
+	expect(result.cancelled).toBe(false);
+	const promoted = manager.getBranch().filter(entry => entry.type === "message" && entry.message.role === "assistant");
+	expect(promoted).toHaveLength(1);
+	expect(promoted[0]?.id).not.toBe(usageEntry.id);
+	expect(promoted[0]?.copyOf).toBe(usageEntry.id);
+	expect(manager.getBranch().filter(entry => entry.type === "model_usage")).toEqual([]);
+	expect(manager.getUsageStatistics()).toMatchObject({ input: 100, output: 1, totalTokens: 101, cost: 0.01 });
+	expect(activeSession.getSessionStats()).toMatchObject({
+		tokens: { input: 100, output: 1, total: 101 },
+		cost: 0.01,
+	});
+	await manager.flush();
+	const file = manager.getSessionFile();
+	if (!file || file === sourceFile) throw new Error("Expected a new promoted journal");
+	const source = await SessionManager.open(sourceFile);
+	const reopened = await SessionManager.open(file);
+	try {
+		expect(source.getEntries().map(entry => entry.id)).toEqual(accountedEntries);
+		expect(source.getUsageStatistics()).toEqual(accountedUsage);
+		expect(source.getEntry(usageEntry.id)?.copyOf).toBeUndefined();
+		expect(reopened.getUsageStatistics()).toEqual(manager.getUsageStatistics());
+		expect(reopened.getEntry(promoted[0]!.id)?.type).toBe("message");
+		expect(reopened.getEntry(promoted[0]!.id)?.copyOf).toBe(usageEntry.id);
+		expect(reopened.getEntry(promoted[0]!.id)?.timestamp).toBe(usageEntry.timestamp);
+	} finally {
+		await reopened.close();
+		await source.close();
+	}
+});
+
+it("promotes the selected side call's origin rather than the newest billed /btw call", async () => {
+	const sideMock = createMockModel({
+		responses: [
+			{ content: ["Selected answer."], usage: PAID_USAGE },
+			{ content: ["Later answer."], usage: PAID_USAGE },
+		],
+	});
+	const { session } = createTestSession({ sessionManager: "persisted", config: { sideStreamFn: sideMock.stream } });
+	const manager = session.sessionManager;
+	const leafId = manager.appendMessage({ role: "user", content: "Seed.", timestamp: Date.now() });
+	session.agent.replaceMessages(manager.buildSessionContext().messages);
+	await manager.ensureOnDisk();
+	const sourceId = manager.getSessionId();
+	const args = {
+		question: "Side question.",
+		conversationKey: "btw:chosen-origin",
+		onTextDelta: () => {},
+		signal: new AbortController().signal,
+	};
+	const selected = await runBtwTurn(session, args);
+	await runBtwTurn(session, { ...args, conversationKey: "btw:later-origin" });
+	const billed = manager.getEntries().filter(entry => entry.type === "model_usage");
+	expect(billed).toHaveLength(2);
+	expect(manager.getUsageStatistics()).toMatchObject({ input: 200, output: 2, totalTokens: 202, cost: 0.02 });
+	expect(manager.getLeafId()).toBe(leafId);
+
+	const result = await session.branchFromBtw(args.question, selected.assistantMessage, leafId, sourceId);
+
+	expect(result.cancelled).toBe(false);
+	const promoted = manager.getBranch().filter(entry => entry.type === "message" && entry.message.role === "assistant");
+	expect(promoted).toHaveLength(1);
+	expect(promoted[0]).toMatchObject({
+		copyOf: billed[0]!.id,
+		message: { content: [{ type: "text", text: "Selected answer." }] },
+	});
+	expect(promoted[0]?.copyOf).not.toBe(billed[1]!.id);
+	expect(manager.getUsageStatistics()).toMatchObject({ input: 100, output: 1, totalTokens: 101, cost: 0.01 });
+});
+
+/** A persisted session whose default /btw answer was billed once, off the path, at `leafId`. */
+async function billedSideAnswer() {
+	const sideMock = createMockModel({
+		responses: [{ content: ["Paid side answer."], usage: PAID_USAGE, responseId: "paid-json-reply" }],
+	});
+	const { session } = createTestSession({ sessionManager: "persisted", config: { sideStreamFn: sideMock.stream } });
+	const manager = session.sessionManager;
+	const leafId = manager.appendMessage({ role: "user", content: "Seed.", timestamp: Date.now() });
+	session.agent.replaceMessages(manager.buildSessionContext().messages);
+	await manager.ensureOnDisk();
+	const sourceFile = manager.getSessionFile();
+	if (!sourceFile) throw new Error("Expected the source journal");
+	const sourceId = manager.getSessionId();
+	const answer = await runBtwTurn(session, {
+		question: SIDE_QUESTION,
+		conversationKey: "btw:serialized",
+		onTextDelta: () => {},
+		signal: new AbortController().signal,
+	});
+	const usage = manager.getEntries().at(-1);
+	if (usage?.type !== "model_usage") throw new Error("Expected the side call's billing row");
+	expect(manager.getLeafId()).toBe(leafId);
+	return { session, manager, leafId, sourceFile, sourceId, answer, usage };
+}
+
+it("promotes a JSON round trip of a billed /btw answer as that call, counted once by the journal and by stats", async () => {
+	const { session, manager, leafId, sourceFile, sourceId, answer, usage } = await billedSideAnswer();
+	// The answer as a caller that serialized it (to a file, over a wire) hands it back.
+	const message: BtwAssistantMessage = JSON.parse(JSON.stringify(answer.assistantMessage));
+	expect(message.btwUsageOrigin).toEqual({
+		sessionId: sourceId,
+		entryId: usage.id,
+		parentId: leafId,
+		timestamp: usage.timestamp,
+	});
+
+	const result = await session.branchFromBtw(SIDE_QUESTION, message, leafId, sourceId);
+
+	expect(result.cancelled).toBe(false);
+	const promoted = manager.getBranch().filter(entry => entry.type === "message" && entry.message.role === "assistant");
+	expect(promoted).toHaveLength(1);
+	expect(promoted[0]).toMatchObject({
+		copyOf: usage.id,
+		timestamp: usage.timestamp,
+		message: { responseId: "paid-json-reply", usage: PAID_USAGE },
+	});
+	// The binding is transport metadata: neither the conversation nor the journal keeps it.
+	expect(promoted[0]?.type === "message" ? promoted[0].message : undefined).not.toHaveProperty("btwUsageOrigin");
+	expect(session.messages.at(-1)).not.toHaveProperty("btwUsageOrigin");
+	expect(manager.getUsageStatistics()).toMatchObject({ input: 100, output: 1, totalTokens: 101, cost: 0.01 });
+	await manager.flush();
+	const file = manager.getSessionFile();
+	if (!file || file === sourceFile) throw new Error("Expected a new promoted journal");
+	expect(await Bun.file(file).text()).not.toContain("btwUsageOrigin");
+	const reopened = await SessionManager.open(file);
+	try {
+		expect(reopened.getUsageStatistics()).toMatchObject({ input: 100, output: 1, totalTokens: 101, cost: 0.01 });
+	} finally {
+		await reopened.close();
+	}
+	// `omp stats` counts a call once per `(origin, timestamp)`: the source's billing row and the promoted reply share it.
+	const rows = [...(await parseSessionFile(sourceFile)).stats, ...(await parseSessionFile(file)).stats];
+	expect(rows.map(row => [row.origin ?? row.entryId, row.timestamp, row.usage.totalTokens])).toEqual([
+		[usage.id, Date.parse(usage.timestamp), 101],
+		[usage.id, Date.parse(usage.timestamp), 101],
+	]);
+});
+
+it.each<[string, (message: BtwAssistantMessage) => BtwAssistantMessage]>([
+	["is not an object", message => ({ ...message, btwUsageOrigin: "billed" as never })],
+	[
+		"names another journal",
+		message => ({ ...message, btwUsageOrigin: { ...message.btwUsageOrigin!, sessionId: "x" } }),
+	],
+	["names no recorded row", message => ({ ...message, btwUsageOrigin: { ...message.btwUsageOrigin!, entryId: "x" } })],
+	["rides on another call's usage", message => ({ ...message, usage: { ...message.usage, output: 2 } })],
+	["rides on another reply time", message => ({ ...message, timestamp: message.timestamp + 1 })],
+])("refuses a serialized /btw answer whose billing binding %s, writing nothing", async (_label, tamper) => {
+	const { session, manager, leafId, sourceId, answer } = await billedSideAnswer();
+	const entries = manager.getEntries().map(entry => entry.id);
+	const usage = manager.getUsageStatistics();
+
+	await expect(
+		session.branchFromBtw(
+			SIDE_QUESTION,
+			tamper(JSON.parse(JSON.stringify(answer.assistantMessage))),
+			leafId,
+			sourceId,
+		),
+	).rejects.toThrow(BILLING_MISMATCH);
+
+	expect(manager.getSessionId()).toBe(sourceId);
+	expect(manager.getEntries().map(entry => entry.id)).toEqual(entries);
+	expect(manager.getUsageStatistics()).toEqual(usage);
+});
+
+it("bills the real RPC /btw default path even when its answer is never promoted", async () => {
+	const sideMock = createMockModel({ responses: [{ content: ["Unpromoted answer."], usage: PAID_USAGE }] });
+	const { session } = createTestSession({ sessionManager: "persisted", config: { sideStreamFn: sideMock.stream } });
+	const manager = session.sessionManager;
+	const leafId = manager.appendMessage({ role: "user", content: "Main conversation.", timestamp: Date.now() });
+	session.agent.replaceMessages(manager.buildSessionContext().messages);
+	const before = manager.getEntries().map(entry => entry.id);
+	const completed = Promise.withResolvers<void>();
+	const controller = new RpcBtwController(session, frame => {
+		if (frame.type !== "btw_record" || frame.record.status === "running") return;
+		if (frame.record.status === "complete") completed.resolve();
+		else completed.reject(new Error(`Unexpected side-turn status: ${frame.record.status}`));
+	});
+	onDispose(() => controller.close());
+	await controller.ask("A side question.");
+	await withTimeout(completed.promise, 1_000, "Expected the RPC side answer");
+	await controller.close();
+
+	const billed = manager.getEntries().slice(before.length);
+	expect(billed).toMatchObject([
+		{ type: "model_usage", parentId: leafId, activeLeafId: leafId, purpose: "btw", usage: PAID_USAGE },
+	]);
+	expect(manager.getEntries().map(entry => entry.id)).toEqual([...before, billed[0]!.id]);
+	expect(manager.getLeafId()).toBe(leafId);
+	expect(manager.getBranch().map(entry => entry.id)).toEqual(before);
+	expect(session.messages).toEqual(manager.buildSessionContext().messages);
+	expect(manager.getUsageStatistics()).toMatchObject({ input: 100, output: 1, totalTokens: 101, cost: 0.01 });
+	expect(await controller.history()).toMatchObject([{ status: "complete", answer: "Unpromoted answer." }]);
+});
+
+it.each(["conversation message", "unrelated model usage"] as const)(
+	"does not let a billed /btw answer authorize promotion past an intervening %s",
+	async change => {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const sideMock = createMockModel({
+			handler: async () => {
+				entered.resolve();
+				await release.promise;
+				return { content: ["Paid side answer."], usage: PAID_USAGE };
+			},
+		});
+		const { session } = createTestSession({ sessionManager: "persisted", config: { sideStreamFn: sideMock.stream } });
+		const manager = session.sessionManager;
+		const leafId = manager.appendMessage({ role: "user", content: "Seed.", timestamp: Date.now() });
+		session.agent.replaceMessages(manager.buildSessionContext().messages);
+		await manager.ensureOnDisk();
+		const sourceId = manager.getSessionId();
+		const turn = runBtwTurn(session, {
+			question: "Side question.",
+			conversationKey: "btw:intervening-change",
+			onTextDelta: () => {},
+			signal: new AbortController().signal,
+		});
+		await entered.promise;
+		const message = createAssistantMessage("Unrelated call.");
+		const changedId =
+			change === "conversation message"
+				? manager.appendMessage({ role: "user", content: "Intervening edit.", timestamp: Date.now() })
+				: manager.appendModelUsage(
+						{
+							purpose: "unrelated",
+							api: message.api,
+							provider: message.provider,
+							model: message.model,
+							usage: message.usage,
+							stopReason: message.stopReason,
+						},
+						{ sessionId: sourceId, parentId: leafId },
+					);
+		if (!changedId) throw new Error("Expected the intervening entry");
+		release.resolve();
+		const answer = await turn;
+		const entries = manager.getEntries().map(entry => entry.id);
+		expect(manager.getLeafId()).toBe(changedId);
+		expect(manager.getEntries().at(-1)).toMatchObject({
+			type: "model_usage",
+			purpose: "btw",
+			parentId: leafId,
+			activeLeafId: changedId,
+			usage: PAID_USAGE,
+		});
+		await expect(session.branchFromBtw("Side question.", answer.assistantMessage, leafId, sourceId)).rejects.toThrow(
+			CHANGED,
+		);
+		expect(manager.getSessionId()).toBe(sourceId);
+		expect(manager.getEntries().map(entry => entry.id)).toEqual(entries);
+		expect(manager.getLeafId()).toBe(changedId);
+	},
+);
 
 it.each<[string, BtwOptions["onBranch"]]>([
 	["creates a persisted branch with the /btw user input and complete assistant message", undefined],

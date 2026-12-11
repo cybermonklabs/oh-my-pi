@@ -738,7 +738,9 @@ export interface SessionMaintenanceHost {
 		options: HandoffGenerationOptions,
 	): Promise<string | undefined>;
 	removeAssistantMessageFromActiveContext(message: AssistantMessage): void;
-	dropPersistedAssistantTurn(message: AssistantMessage): Promise<string | undefined>;
+	dropPersistedAssistantTurn(message: AssistantMessage): Promise<void>;
+	/** Drop the turn with a durable branch marker and copies of the rows kept after it. */
+	dropPersistedAssistantTurnDurably(message: AssistantMessage): Promise<void>;
 	/**
 	 * Keep a terminal failure whose turn was dropped from history visible to
 	 * post-settle readers (`AgentSession.getLastAssistantMessage`) until the next run.
@@ -4125,12 +4127,11 @@ export class SessionMaintenance {
 				if (this.#incompleteRecoveryAttempts >= INCOMPLETE_RECOVERY_MAX_RETRIES) {
 					const attempts = this.#incompleteRecoveryAttempts;
 					this.#incompleteRecoveryAttempts = 0;
-					const droppedEntryId = await this.#host.dropPersistedAssistantTurn(assistantMessage);
 					// Reparenting the live branch is insufficient when this terminal path
 					// appends no successor: on restart, the loader selects the last physical
 					// journal entry and revives the discarded length turn. Persist the branch
-					// marker/rewrite before blocking further continuation.
-					if (droppedEntryId) await this.#host.sessionManager.discardEntryDurably(droppedEntryId);
+					// marker before blocking further continuation.
+					await this.#host.dropPersistedAssistantTurnDurably(assistantMessage);
 					const finalError = `Length-stop recovery gave up after ${attempts} consecutive \`length\` responses from ${assistantMessage.provider}/${assistantMessage.model} with no text or tool call. Try switching models or raising the model's max output tokens.`;
 					logger.warn("response.incomplete recovery cap reached; halting retries", {
 						model: `${assistantMessage.provider}/${assistantMessage.model}`,

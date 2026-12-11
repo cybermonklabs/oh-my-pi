@@ -1,5 +1,6 @@
 import { afterEach, beforeAll, describe, expect, it, type Mock, vi } from "bun:test";
 import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -15,6 +16,7 @@ import { Shell, type TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import { replaceTabs } from "@oh-my-pi/pi-coding-agent/utils/text-width";
 import { jsx, type UiNode } from "@oh-my-pi/pi-tui";
+import { withTimeout } from "@oh-my-pi/pi-utils";
 import {
 	btwShellMembers,
 	historySheet,
@@ -26,6 +28,7 @@ import {
 } from "../../helpers/btw-ui";
 import { nativeShell } from "../../helpers/native-shell";
 import { assistantMessage } from "../../helpers/tcodingagen17";
+import { createTestSession, disposeTestSessions } from "../../helpers/t-agent-session-7";
 
 interface TurnArgs {
 	promptText: string;
@@ -161,6 +164,7 @@ function track(controller: BtwController): BtwController {
 afterEach(async () => {
 	vi.restoreAllMocks();
 	for (const controller of controllers.splice(0)) await controller.dispose();
+	await disposeTestSessions();
 });
 
 describe("BtwController under Tern", () => {
@@ -196,7 +200,101 @@ describe("BtwController under Tern", () => {
 	});
 });
 
+const SIDE_USAGE = {
+	input: 7,
+	output: 3,
+	cacheRead: 0,
+	cacheWrite: 0,
+	totalTokens: 10,
+	cost: { input: 0.2, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.2 },
+};
+
+/** A persisted session whose default /btw call is billed once, asked and completed through a real controller. */
+async function paidSideAnswer() {
+	const side = createMockModel({ responses: [{ content: ["Paid side answer."], usage: SIDE_USAGE }] });
+	const { session } = createTestSession({ sessionManager: "persisted", config: { sideStreamFn: side.stream } });
+	const manager = session.sessionManager;
+	const leafId = manager.appendMessage({ role: "user", content: "Seed.", timestamp: Date.now() });
+	session.agent.replaceMessages(manager.buildSessionContext().messages);
+	const ctx = makeCtx(session);
+	ctx.sessionManager = manager;
+	const branch = vi.fn(
+		async (question: string, message: AssistantMessage, leaf: string, sessionId: string, images?: ImageContent[]) => {
+			await session.branchFromBtw(question, message, leaf, sessionId, images);
+		},
+	);
+	ctx.handleBtwBranch = branch;
+	const completed = Promise.withResolvers<void>();
+	const upsert = BtwHistoryStore.prototype.upsert;
+	vi.spyOn(BtwHistoryStore.prototype, "upsert").mockImplementation(async function (this: BtwHistoryStore, record) {
+		await upsert.call(this, record);
+		if (record.status === "complete") completed.resolve();
+	});
+	const controller = track(new BtwController(ctx));
+	await controller.start("A paid side question.");
+	await withTimeout(completed.promise, 1_000, "Expected the TUI side answer");
+	const billed = manager.getEntries().filter(entry => entry.type === "model_usage");
+	expect(billed).toMatchObject([{ purpose: "btw", usage: SIDE_USAGE, parentId: leafId, activeLeafId: leafId }]);
+	expect(manager.getUsageStatistics()).toMatchObject({ totalTokens: 10, cost: 0.2 });
+	expect(manager.getLeafId()).toBe(leafId);
+	return { session, manager, leafId, ctx, controller, branch, usage: billed[0]! };
+}
+
+/** The branch holds one promoted assistant, bound to the billed call, which the journal counts once. */
+function expectPromotedOnce(manager: SessionManager, usage: { id: string; timestamp: string }): void {
+	const promoted = manager.getBranch().filter(entry => entry.type === "message" && entry.message.role === "assistant");
+	expect(promoted).toHaveLength(1);
+	expect(promoted[0]?.copyOf).toBe(usage.id);
+	expect(promoted[0]?.timestamp).toBe(usage.timestamp);
+	expect(manager.getUsageStatistics()).toMatchObject({ totalTokens: 10, cost: 0.2 });
+}
+
 describe("BtwController", () => {
+	it("promotes a real default side answer after billing it, carrying that call's origin through the TUI copy", async () => {
+		const { manager, ctx, controller, usage } = await paidSideAnswer();
+		expect(controller.canBranch()).toBe(true);
+
+		expect(await controller.handleBranch()).toBe(true);
+
+		expectPromotedOnce(manager, usage);
+		expect(ctx.showError).not.toHaveBeenCalled();
+	});
+
+	it("keeps a paid answer bound to its billed call when the same journal is reloaded before promotion", async () => {
+		const { session, manager, leafId, ctx, controller, usage } = await paidSideAnswer();
+		await manager.flush();
+		// An extension's `ctx.reload()` reopens the file without settling side requests: entries are read anew.
+		await session.reload();
+		expect(manager.getEntry(usage.id)).not.toBe(usage);
+		expect(manager.getEntry(usage.id)).toMatchObject({ type: "model_usage", timestamp: usage.timestamp });
+		// The off-path usage row's recorded leaf keeps the captured branch point after the reload.
+		expect(manager.getLeafId()).toBe(leafId);
+		expect(manager.getUsageStatistics()).toMatchObject({ totalTokens: 10, cost: 0.2 });
+		expect(controller.canBranch()).toBe(true);
+
+		expect(await controller.handleBranch()).toBe(true);
+
+		expectPromotedOnce(manager, usage);
+		expect(ctx.showError).not.toHaveBeenCalled();
+	});
+
+	it("offers no promotion of a paid answer restored from saved history after a restart", async () => {
+		const { manager, ctx, controller, branch } = await paidSideAnswer();
+		await controller.dispose();
+		const entries = manager.getEntries().map(entry => entry.id);
+		const restored = track(new BtwController(ctx));
+		await restored.start("");
+		const records = (await BtwHistoryStore.open(manager.getArtifactsDir()!)).getRecords();
+		expect(records).toMatchObject([{ status: "complete", answer: "Paid side answer." }]);
+
+		expect(restored.canBranch()).toBe(false);
+		expect(await restored.handleBranch()).toBe(false);
+
+		expect(branch).not.toHaveBeenCalled();
+		expect(manager.getEntries().map(entry => entry.id)).toEqual(entries);
+		expect(manager.getUsageStatistics()).toMatchObject({ totalTokens: 10, cost: 0.2 });
+	});
+
 	it("opens history without a model request, returning focus to whichever prompt holds it when it closes", async () => {
 		const turn = answering();
 		const ctx = makeCtx(fakeSession(turn));

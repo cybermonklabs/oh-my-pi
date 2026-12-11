@@ -1285,6 +1285,7 @@
         const tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
         const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
         const models = new Set();
+        const usageOrigins = new Set();
 
         for (const entry of entryList) {
           if (entry.type === 'message') {
@@ -1294,7 +1295,9 @@
             if (msg.role === 'assistant') {
               assistantMessages++;
               if (msg.model) models.add(msg.provider ? `${msg.provider}/${msg.model}` : msg.model);
-              if (msg.usage) {
+              const origin = entry.copyOf ?? entry.id;
+              if (msg.usage && (origin === undefined || !usageOrigins.has(origin))) {
+                if (origin !== undefined) usageOrigins.add(origin);
                 tokens.input += msg.usage.input || 0;
                 tokens.output += msg.usage.output || 0;
                 tokens.cacheRead += msg.usage.cacheRead || 0;
