@@ -41,7 +41,7 @@
 - `omp gc --archive` finishes a move a killed run left half-done instead of failing with `archive destination exists` on every later run
 - `omp gc --restore` refuses an id prefix that matches two archived sessions, says in dry run what `--apply` would refuse, and exits non-zero when a session's artifacts did not come back
 - Resuming an archived session waits for a running `omp gc` instead of failing, and a damaged archive is reported as unreadable instead of as a session that does not exist
-- Session opens that require an existing file preserve `ENOENT` without waiting for unrelated `omp gc` when both the file and its recovery sources are absent; real archives and unfinished recovery records still trigger recovery
+- Opening or switching to a missing session no longer creates a blank session in its place when its archive restore fails or its moved transcript's archive is offline: it opens the moved session or fails with the cause and retry command. Sessions with no archive or recovery record still report `ENOENT` or start new without waiting for `omp gc`
 - `omp gc --restore` rejects blank targets and incompatible phase flags, including `--strip`, before running maintenance
 - Resuming an archived session loads turns added while it waited for storage maintenance
 - Restoring archived artifacts preserves read-only directory permissions and newer live files, including after a killed restore is retried

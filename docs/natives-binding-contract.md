@@ -57,7 +57,17 @@ Recovery runs before merge. A creation record deliberately has no inode identity
 
 Opening a live transcript also retries its retained archive through the same GC lock before the manager adopts the session. A stable session-id record finds recovery after a move; SQL and other non-file storage keys do not inherit filesystem recovery. A readable matching session opens with an archive-recovery notice and a logged warning whenever completion cannot be verified, including explicit archive requests and temporarily unavailable archives. The notice names retained sources and `omp gc --restore <archive path> --apply`; it does not claim completion. An explicit request for archived A refuses a conflicting B at A's destination. A direct request for B opens B without A's notice or lineage and leaves A's recovery record and sources unchanged.
 
-With `throwIfMissing: true`, `SessionManager.open` preserves the original `ENOENT` for a genuinely missing live path with neither a paired archive nor recovery metadata, without acquiring `gc.lock`. Archive-bound pending metadata still finds a moved session when its original live path is missing and its archive is offline.
+`SessionManager.open` (with or without `throwIfMissing`) and `setSessionFile` share one recovery decision:
+
+| Requested path and evidence | Outcome |
+| --- | --- |
+| Archive A | Restore, or fail with the original cause and retry command; an occupant B at A's live destination is an identity conflict |
+| Live path; no restore record, inspection absent, no paired archive | Ordinary loading: `ENOENT` with `throwIfMissing`, otherwise a new session; `gc.lock` is not acquired |
+| Live path; a by-id or legacy record, a pending bound to its paired archive (a moved session whose original path is missing), or an existing paired archive | Restore; a moved session resolves through its pending even while the archive is offline |
+| Restore failure, or unknown lookup, inspection or archive access | Open the requested live file as itself only after a readable session-header check and a fresh valid load, and only when it is not durably incomplete; an identity conflict opens B only as B without A's notice or lineage |
+| Any other failure | Fail with the original cause and retry command; a failed switch keeps the previous session |
+
+No route writes a new blank session over a missing path that has archive evidence. Unknown record state, including an unrelated invalid pending record, is not absence.
 
 Local recovery uses `<sessions>/.restore/<session-id-key>.jsonl` as its record prefix. The key uses the ownership lease's safe-id/hash naming rule; the real session id is validated separately, and the filename hash is never a content proof. Version-3 pending JSON contains a fresh `restoreId` (one UUID per pending publication), `sessionId`, the relative `archive` path, `archiveDigest`, `initialPath`, `artifactsExpected` and `snapshot: { bytes, digest, headerDigest }`. Only version-3 pending records are read. `archiveDigest` is SHA-256 of the complete strictly inflated archive, including its header. `digest` hashes the exact raw entry-byte prefix of length `bytes` after the physical session-header line. `headerDigest` separately hashes the exact raw header representation, including its whitespace and terminating newline. Only the fixed mutable title slot is excluded. These hashes include message/tool contents, unknown header/entry fields, malformed records, whitespace and newlines; there is no id-only, parsed-JSON, truncating or blob-writing normalization. The current header must retain the bound real session id. A transcript-only restore still needs no metadata write when it verifies and completes without artifact or directory recovery work.
 

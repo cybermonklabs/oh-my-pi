@@ -102,7 +102,7 @@ import {
 	type TtsrInjectionEntry,
 	type UsageStatistics,
 } from "./session-entries";
-import { readSessionHeaderIdSync } from "./session-header-id";
+import { readSessionHeaderIdSync, readSessionHeaderPrefix } from "./session-header-id";
 import { type SubagentTreeSpend, sessionSpend } from "./session-spend";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
 import {
@@ -113,7 +113,6 @@ import {
 	archiveRestoreCommand,
 	inspectSessionRestoreState,
 	isArchivedSessionPath,
-	liveSessionPathForArchive,
 	type RestoredSession,
 	restoreArchivedSession,
 	recordSessionRestoreMove,
@@ -995,6 +994,17 @@ export class ForkSourceNotFoundError extends Error {
 		this.name = "ForkSourceNotFoundError";
 	}
 }
+
+/**
+ * What opening or switching to a requested file must do about archive recovery.
+ * `live` is an availability fallback: recovery failed or its state is unknown, but
+ * the requested live file has a readable session header. Its `failure` is thrown
+ * if the fresh load fails, so a fallback never mints a blank session.
+ */
+type SessionRecovery =
+	| { kind: "none" }
+	| { kind: "restored"; restored: RestoredSession }
+	| { kind: "live"; failure: Error };
 
 /**
  * Stores and navigates an append-only conversation journal.
@@ -2854,121 +2864,197 @@ export class SessionManager {
 		await this.#setSessionFile(sessionFile);
 	}
 
-	async #archiveAccessFailure(
-		live: string,
-		archiveFile: string,
+	/**
+	 * The one archive-recovery decision for {@link open} (with or without
+	 * `throwIfMissing`) and {@link setSessionFile}:
+	 *
+	 * - A requested archive restores, or fails with its cause and retry command.
+	 *   An occupant B at its live destination is an identity conflict.
+	 * - A live path without evidence (no restore record, absent inspection, no
+	 *   paired archive) keeps ordinary loading: ENOENT or a new session.
+	 * - A live path with evidence (a by-id or legacy record, including a pending
+	 *   bound to its paired archive after a move, or an existing paired archive)
+	 *   restores. A failure falls back to the requested file only after proving a
+	 *   readable header and a fresh valid load, and only if it is not durably
+	 *   incomplete. An identity conflict opens an existing B only as B.
+	 * - Unknown lookup, inspection or archive access falls back the same way.
+	 *
+	 * A missing path with archive evidence therefore never becomes a blank session.
+	 * Remote backends and unrelated paths have no filesystem pair.
+	 */
+	static async #resolveSessionRecovery(requestedFile: string, storage: SessionStorage): Promise<SessionRecovery> {
+		if (!(storage instanceof FileSessionStorage)) return { kind: "none" };
+		if (isArchivedSessionPath(requestedFile)) {
+			try {
+				return { kind: "restored", restored: await restoreArchivedSession(requestedFile) };
+			} catch (error) {
+				throw SessionManager.#recoveryError("Cannot finish archive recovery", requestedFile, requestedFile, error);
+			}
+		}
+		const paired = archivedSessionPathForLive(requestedFile);
+		const inspectionFailure = (error: unknown) =>
+			SessionManager.#recoveryError("Cannot inspect local archive recovery state", requestedFile, paired, error);
+		let archiveFile: string | undefined;
+		try {
+			archiveFile = await archiveForSessionRestore(requestedFile);
+		} catch (error) {
+			const inspection = await inspectSessionRestoreState(requestedFile).catch(() => {
+				throw inspectionFailure(error);
+			});
+			if (inspection.state === "incomplete") throw inspectionFailure(error);
+			return SessionManager.#openRequestedLive(requestedFile, inspectionFailure(error), {
+				message: "Cannot inspect local archive recovery state",
+				path: inspection.state === "unknown" ? inspection.path : requestedFile,
+				error,
+			});
+		}
+		let incomplete = archiveFile !== undefined;
+		if (!incomplete) {
+			const inspection = await inspectSessionRestoreState(requestedFile).catch(error => {
+				throw inspectionFailure(error);
+			});
+			if (inspection.state === "unknown") {
+				return SessionManager.#openRequestedLive(requestedFile, inspectionFailure(inspection.error), {
+					message: "Cannot inspect local archive recovery state",
+					path: inspection.path,
+					error: inspection.error,
+				});
+			}
+			incomplete = inspection.state === "incomplete";
+			archiveFile = paired;
+		}
+		if (!archiveFile) return { kind: "none" };
+		if (!incomplete) {
+			try {
+				if (!(await storage.exists(archiveFile))) return { kind: "none" };
+			} catch (error) {
+				return SessionManager.#afterRecoveryFailure(requestedFile, archiveFile, error);
+			}
+		}
+		try {
+			return { kind: "restored", restored: await restoreArchivedSession(archiveFile, undefined, requestedFile) };
+		} catch (error) {
+			return SessionManager.#afterRecoveryFailure(requestedFile, archiveFile, error);
+		}
+	}
+
+	/** Re-inspect after a failure: a record it left behind, or one already there, is never bypassed. */
+	static async #afterRecoveryFailure(
 		requestedFile: string,
+		archiveFile: string,
 		error: unknown,
-	): Promise<false> {
-		if (error instanceof ArchiveRestoreIdentityError && requestedFile !== archiveFile) return false;
-		const inspection = await inspectSessionRestoreState(live);
+	): Promise<SessionRecovery> {
+		const failure = SessionManager.#recoveryError(
+			"Cannot finish archive recovery",
+			requestedFile,
+			archiveFile,
+			error,
+		);
+		if (error instanceof ArchiveRestoreIdentityError)
+			return SessionManager.#openRequestedLive(requestedFile, failure);
+		const inspection = await inspectSessionRestoreState(requestedFile).catch(() => {
+			throw failure;
+		});
 		if (inspection.state === "unknown") {
 			logger.warn(`Cannot inspect local archive recovery state: ${toError(inspection.error).message}`, {
 				path: inspection.path,
 				error: inspection.error,
 			});
 		}
-		if (inspection.state !== "incomplete" && archiveFile !== requestedFile) {
-			logger.warn(`Cannot access paired archive; opening the readable live session: ${toError(error).message}`, {
-				path: archiveFile,
-				error,
+		if (inspection.state === "incomplete") throw failure;
+		return SessionManager.#openRequestedLive(requestedFile, failure, {
+			message: "Cannot access paired archive",
+			path: archiveFile,
+			error,
+		});
+	}
+
+	/** Prove a readable session header before offering the requested live file as a fallback. */
+	static async #openRequestedLive(
+		requestedFile: string,
+		failure: Error,
+		warning?: { message: string; path: string; error: unknown },
+	): Promise<SessionRecovery> {
+		const readable = await readSessionHeaderPrefix(requestedFile).catch(() => undefined);
+		if (!readable) throw failure;
+		if (warning) {
+			logger.warn(`${warning.message}; opening the readable live session: ${toError(warning.error).message}`, {
+				path: warning.path,
+				error: warning.error,
 			});
-			return false;
 		}
-		throw new Error(
-			`Cannot finish archive recovery for "${live}": ${toError(error).message}. Retry with \`${archiveRestoreCommand(archiveFile)}\`.`,
+		return { kind: "live", failure };
+	}
+
+	static #recoveryError(
+		action: string,
+		requestedFile: string,
+		archiveFile: string | undefined,
+		error: unknown,
+	): Error {
+		return new Error(
+			`${action} for "${requestedFile}": ${toError(error).message}.` +
+				(archiveFile ? ` Retry with \`${archiveRestoreCommand(archiveFile)}\`.` : ""),
 			{ cause: error },
 		);
 	}
 
-	async #finishArchivedPair(archiveFile: string, requestedFile: string): Promise<RestoredSession | false | undefined> {
-		const live = archiveFile === requestedFile ? liveSessionPathForArchive(archiveFile) : requestedFile;
-		if (!live) return restoreArchivedSession(archiveFile);
-		const inspection = await inspectSessionRestoreState(live);
-		if (inspection.state === "unknown") {
-			if (archiveFile === requestedFile) {
-				throw new Error(
-					`Cannot inspect local archive recovery state for "${live}": ${toError(inspection.error).message}. Retry with \`${archiveRestoreCommand(archiveFile)}\`.`,
-					{ cause: inspection.error },
+	/** A recovery result always requires a fresh, non-empty valid load, never new-session loading. */
+	static async #loadSessionAfterRecovery(
+		requestedFile: string,
+		storage: SessionStorage,
+		recovery: SessionRecovery,
+		throwIfMissing = false,
+	): Promise<SessionLoadResult> {
+		const restored = recovery.kind === "restored" ? recovery.restored : undefined;
+		const loadPath = restored?.sessionPath ?? requestedFile;
+		try {
+			const loaded = await loadSessionFile(loadPath, storage, {
+				throwIfMissing: throwIfMissing || recovery.kind !== "none",
+				contentSnapshotBytes: restored?.lineage?.snapshot.bytes,
+			});
+			if (recovery.kind !== "none") {
+				if (loaded.invalidHeader) {
+					throw new Error(`Cannot resume session "${loadPath}": the session header is missing or malformed.`);
+				}
+				if (loaded.entries.length === 0) {
+					throw new Error(`Cannot resume session "${loadPath}": the session file holds no entries.`);
+				}
+			}
+			return loaded;
+		} catch (error) {
+			if (recovery.kind === "live") throw recovery.failure;
+			if (restored) {
+				throw SessionManager.#recoveryError(
+					"Cannot finish archive recovery",
+					requestedFile,
+					restored.archivePath,
+					error,
 				);
 			}
-			logger.warn(
-				`Cannot inspect local archive recovery state; opening the readable live session: ${toError(inspection.error).message}`,
-				{ path: inspection.path, error: inspection.error },
-			);
-			return false;
-		}
-		if (inspection.state !== "incomplete" && archiveFile !== requestedFile) {
-			try {
-				if (!(await this.#storage.exists(archiveFile))) return undefined;
-			} catch (error) {
-				return this.#archiveAccessFailure(live, archiveFile, requestedFile, error);
-			}
-		}
-		try {
-			return await restoreArchivedSession(
-				archiveFile,
-				undefined,
-				archiveFile === requestedFile ? undefined : requestedFile,
-			);
-		} catch (error) {
-			return this.#archiveAccessFailure(live, archiveFile, requestedFile, error);
+			throw error;
 		}
 	}
 
 	async #setSessionFile(
 		sessionFile: string,
 		loadedSession?: SessionLoadResult,
-		options?: { throwIfMissing?: boolean; newSession?: NewSessionOptions; restoredSession?: RestoredSession },
+		options?: { throwIfMissing?: boolean; newSession?: NewSessionOptions; recovery?: SessionRecovery },
 	): Promise<void> {
 		await this.#drainAndCloseWriter();
-		this.#clearDiskError();
-		this.#draftOnlySessionCleanupArmed = false;
-		// A failed restore can leave the transcript live while its artifacts
-		// remain archived. Finish the owned pair even when resume resolved the
-		// live name; remote backends and unrelated paths have no filesystem pair.
 		const requestedFile = path.resolve(sessionFile);
 		let resolvedSessionFile = requestedFile;
 		let archiveNotice: SessionArchiveRestoreNotice | undefined;
 		let archiveLineage: ArchiveRestoreLineage | undefined;
-		let archiveFile: string | undefined;
-		let archiveLookupFailed = false;
-		if (this.#storage instanceof FileSessionStorage) {
-			if (isArchivedSessionPath(requestedFile)) {
-				archiveFile = requestedFile;
-			} else {
-				const paired = archivedSessionPathForLive(requestedFile);
-				try {
-					archiveFile = (await archiveForSessionRestore(requestedFile)) ?? paired;
-				} catch (error) {
-					const inspection = await inspectSessionRestoreState(requestedFile);
-					if (inspection.state === "incomplete") {
-						throw new Error(
-							`Cannot inspect local archive recovery state for "${requestedFile}": ${toError(error).message}.` +
-								(paired ? ` Retry with \`${archiveRestoreCommand(paired)}\`.` : ""),
-							{ cause: error },
-						);
-					}
-					const failure = inspection.state === "unknown" ? inspection.error : error;
-					logger.warn(
-						`Cannot inspect local archive recovery state; opening the readable live session: ${toError(failure).message}`,
-						{ path: inspection.state === "unknown" ? inspection.path : requestedFile, error: failure },
-					);
-					archiveLookupFailed = true;
-				}
-			}
-		}
-		const restored = archiveLookupFailed
-			? false
-			: (options?.restoredSession ??
-				(archiveFile ? await this.#finishArchivedPair(archiveFile, requestedFile) : undefined));
-		if (restored === false) {
-			// An availability failure can follow a lock wait; adopt a fresh
-			// readable live snapshot, not the one loaded before that wait.
-			loadedSession = await loadSessionFile(requestedFile, this.#storage, {
-				throwIfMissing: options?.throwIfMissing,
-			});
-		}
+		const recovery =
+			options?.recovery ?? (await SessionManager.#resolveSessionRecovery(requestedFile, this.#storage));
+		loadedSession ??= await SessionManager.#loadSessionAfterRecovery(
+			requestedFile,
+			this.#storage,
+			recovery,
+			options?.throwIfMissing,
+		);
+		const restored = recovery.kind === "restored" ? recovery.restored : undefined;
 		if (restored) {
 			if (restored.notRestored.length > 0) {
 				archiveNotice = {
@@ -2981,12 +3067,6 @@ export class SessionManager {
 				};
 			}
 			resolvedSessionFile = restored.sessionPath;
-			// `open` may have read the gzip before waiting for the maintenance
-			// lock. Another resume can restore and append while it waits.
-			loadedSession = await loadSessionFile(resolvedSessionFile, this.#storage, {
-				throwIfMissing: options?.throwIfMissing,
-				contentSnapshotBytes: restored.lineage?.snapshot.bytes,
-			});
 			if (restored.lineage && Bun.deepEquals(loadedSession.contentSnapshot, restored.lineage.snapshot)) {
 				archiveLineage = { ...restored.lineage };
 			}
@@ -2996,7 +3076,7 @@ export class SessionManager {
 				this.#sessionDir = path.dirname(resolvedSessionFile);
 			}
 		}
-		const loaded = loadedSession ?? (await loadSessionFile(resolvedSessionFile, this.#storage));
+		const loaded = loadedSession;
 		const sourceSize =
 			loaded.sourceSize !== undefined
 				? loaded.sourceSize
@@ -3008,6 +3088,8 @@ export class SessionManager {
 				`Cannot resume session "${resolvedSessionFile}": the session header is missing or malformed. The file was not modified.`,
 			);
 		}
+		this.#clearDiskError();
+		this.#draftOnlySessionCleanupArmed = false;
 
 		// A switch gives up the previous file only once the target has loaded with a valid header.
 		// Opening claims nothing: the first write does, so inspecting a session never counts as owning it.
@@ -5336,41 +5418,13 @@ export class SessionManager {
 	): Promise<SessionManager> {
 		// Restore through bounded streams before loading. In particular, a moved
 		// readable session must not first require allocating/reading its old gzip.
-		let restoredSession =
-			storage instanceof FileSessionStorage && isArchivedSessionPath(filePath)
-				? await restoreArchivedSession(path.resolve(filePath)).catch((error: unknown) => {
-						throw new Error(
-							`Cannot finish archive recovery for "${filePath}": ${toError(error).message}. Retry with \`${archiveRestoreCommand(filePath)}\`.`,
-							{ cause: error },
-						);
-					})
-				: undefined;
-		let loadPath = restoredSession?.sessionPath ?? filePath;
-		const probed = await loadSessionFile(loadPath, storage, { throwIfMissing: options?.throwIfMissing }).catch(
-			async error => {
-				if (restoredSession || !(storage instanceof FileSessionStorage) || !isEnoent(error)) throw error;
-				const live = path.resolve(filePath);
-				const paired = archivedSessionPathForLive(live);
-				if (!paired) throw error;
-				// Ordinary missing files have nothing to recover and must keep their
-				// original ENOENT, even while unrelated GC holds the maintenance lock.
-				if (
-					(await inspectSessionRestoreState(live)).state === "absent" &&
-					!(await storage.exists(paired)) &&
-					!(await archiveForSessionRestore(live))
-				) {
-					throw error;
-				}
-				try {
-					restoredSession = await restoreArchivedSession(paired, undefined, live);
-					loadPath = restoredSession.sessionPath;
-				} catch (restoreError) {
-					if (!(restoreError instanceof ArchiveRestoreIdentityError)) throw restoreError;
-					// A real B may have arrived since the missing-file probe.
-					// A direct request still loads B, never a replacement from A.
-				}
-				return loadSessionFile(loadPath, storage, { throwIfMissing: options?.throwIfMissing });
-			},
+		const recovery = await SessionManager.#resolveSessionRecovery(path.resolve(filePath), storage);
+		const loadPath = recovery.kind === "restored" ? recovery.restored.sessionPath : filePath;
+		const probed = await SessionManager.#loadSessionAfterRecovery(
+			filePath,
+			storage,
+			recovery,
+			options?.throwIfMissing,
 		);
 		const header = probed.entries.find(entry => entry.type === "session") as SessionHeader | undefined;
 		// Resume into the session's recorded cwd only when it is verifiably
@@ -5395,11 +5449,11 @@ export class SessionManager {
 		// closed here (ENOENT / holds-no-entries, without minting) instead of
 		// reviving stale history. Other callers keep the single probe read.
 		const loaded = options?.throwIfMissing
-			? await loadSessionFile(loadPath, storage, { throwIfMissing: true })
+			? await SessionManager.#loadSessionAfterRecovery(filePath, storage, recovery, true)
 			: probed;
 		await manager.#setSessionFile(filePath, loaded, {
 			throwIfMissing: options?.throwIfMissing,
-			restoredSession,
+			recovery,
 			newSession: { parentSession: options?.parentSession, forkTrigger: options?.forkTrigger },
 		});
 		return manager;
