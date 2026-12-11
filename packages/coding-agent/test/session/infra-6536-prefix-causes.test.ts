@@ -644,6 +644,15 @@ async function runSideEffortCase(side: "native compaction" | "handoff" | "/btw")
 			if (nativeCompaction && turn === 5) {
 				return streamedAnswer(turn, { type: "compaction", content: "Summary", signature: "sig" }, [], "compaction");
 			}
+			if (side === "handoff" && turn === 5) {
+				return streamedAnswer(
+					turn,
+					{ type: "text", text: "" },
+					[{ type: "text_delta", text: "## Goal\nContinue from the last answer at low effort." }],
+					"end_turn",
+					{ cacheWriteTokens: 100 },
+				);
+			}
 			return answer(turn, { cacheWriteTokens: 100 });
 		},
 		async (session, requests) => {
@@ -731,23 +740,36 @@ it("Row F: an effort change after an empty 429 keeps the failed request's top-le
 
 it("Row G: a tool change after an empty 429 keeps the failed request's tool declaration", async () => {
 	await withMaintenanceSession(
-		{ "compaction.enabled": false },
+		{ "compaction.enabled": false, "goal.enabled": true, "dev.autoqa": true },
 		"Probe result.",
 		turn => (turn === 1 ? emptyRateLimit() : answer(turn)),
 		async (session, requests) => {
 			await promptWithEmptyRateLimit(session);
+			expect(session.getActiveToolNames().sort()).toEqual([PROBE, "read", "report_issue"]);
 			await session.setActiveToolsByName([PROBE]);
+			expect(session.getActiveToolNames().sort()).toEqual([PROBE, "report_issue"]);
 			await session.prompt("Answer without read");
 
 			expect(requests).toHaveLength(2);
 			const [failed, next] = requests;
-			expect(failed.tools?.map(tool => tool.name).sort()).toEqual([PROBE, "read"]);
+			// Goal is declared on standby; Auto-QA keeps report_issue top-level while bash is unavailable.
+			expect(failed.tools?.map(tool => tool.name).sort()).toEqual(["goal", PROBE, "read", "report_issue"]);
+			expect(failed.tools?.find(tool => tool.name === "goal")).toMatchObject({ defer_loading: true });
 			expect(next.tools).toEqual(failed.tools);
-			expect(next.messages.map(message => message.role)).toEqual(["user", "user", "user", "system"]);
-			expect(next.messages[3]).toEqual({
+			expect(failed.messages.map(message => message.role)).toEqual(["user"]);
+			// U can absorb the roster notice into its first base rebuild; neither user input may disappear.
+			expect(
+				next.messages.filter(message => message.role === "user").map(message => textOf(message.content).trim()),
+			).toEqual([expect.stringContaining("Refused prompt"), "Answer without read"]);
+			expect(withoutCacheControl(next.messages.slice(0, failed.messages.length))).toBe(
+				withoutCacheControl(failed.messages),
+			);
+			const readRemoval = {
 				role: "system",
 				content: [{ type: "tool_removal", tool: { type: "tool_reference", name: "read" } }],
-			});
+			};
+			expect(next.messages.filter(message => message.role !== "user")).toEqual([readRemoval]);
+			expect(next.messages.at(-1)).toEqual(readRemoval);
 		},
 		{ toolNames: [PROBE, "read"] },
 	);
