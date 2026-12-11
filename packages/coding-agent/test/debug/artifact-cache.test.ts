@@ -34,37 +34,43 @@ const exists = (target: string) =>
 	);
 
 describe("artifact cache", () => {
-	it("removes a stale session's spills and the folders they leave empty, but keeps transcripts and project folders", async () => {
+	it("removes stale spills and their empty subfolders, but keeps session, transcript and project paths", async () => {
 		const root = await tempDir("omp-artifact-cache-");
 		const stale = await session(root, "-old-project", "stale", 60);
 		const fresh = await session(root, "-old-project", "fresh", 1);
 		await age(path.join(root, "-old-project"), 60);
 
 		expect(await clearArtifactCache(root, 30)).toEqual({ removed: 1 });
-		expect(await exists(stale)).toBe(false);
+		expect(await exists(stale)).toBe(true);
+		expect(await exists(path.join(stale, "local"))).toBe(false);
+		expect(await exists(path.join(root, "-old-project"))).toBe(true);
 		expect(await exists(`${stale}.jsonl`)).toBe(true);
 		expect(await exists(fresh)).toBe(true);
 		expect(await exists(`${fresh}.jsonl`)).toBe(true);
 	});
 
-	it("keeps artifacts of a session whose transcript was written recently", async () => {
+	it("removes old artifacts even when their session transcript was written recently", async () => {
 		const root = await tempDir("omp-artifact-cache-");
 		const resumed = await session(root, "-project", "resumed", 60);
 		await age(`${resumed}.jsonl`, 0);
 
-		expect(await clearArtifactCache(root, 30)).toEqual({ removed: 0 });
-		expect(await exists(path.join(resumed, "local", "1.log"))).toBe(true);
+		const stats = await getArtifactCacheStats(root, 30);
+		expect(stats.count).toBe(1);
+		expect(await clearArtifactCache(root, 30)).toEqual({ removed: stats.count });
+		expect(await exists(path.join(resumed, "local", "1.log"))).toBe(false);
+		expect(await exists(resumed)).toBe(true);
+		expect(await Bun.file(`${resumed}.jsonl`).text()).toBe("{}\n");
 	});
 
-	it("reports spills, not transcripts, in the stats", async () => {
+	it("reports only expired spills, not fresh spills or transcripts, in the stats", async () => {
 		const root = await tempDir("omp-artifact-cache-");
 		await session(root, "-a", "one", 40);
 		await session(root, "-b", "two", 2);
 		await Bun.write(path.join(root, "-b", "no-artifacts.jsonl"), "{}\n".repeat(100));
 
-		const stats = await getArtifactCacheStats(root);
-		expect(stats.count).toBe(2);
-		expect(stats.totalSize).toBe(10);
+		const stats = await getArtifactCacheStats(root, 30);
+		expect(stats.count).toBe(1);
+		expect(stats.totalSize).toBe(5);
 		expect(Date.now() - (stats.oldestDate?.getTime() ?? 0)).toBeGreaterThan(39 * DAY_MS);
 	});
 
@@ -173,9 +179,9 @@ describe("artifact cache", () => {
 			await fs.utimes(dir, when, when);
 		}
 
-		expect(await getArtifactCacheStats(root)).toEqual({
-			count: 4,
-			totalSize: 10,
+		expect(await getArtifactCacheStats(root, 30)).toEqual({
+			count: 3,
+			totalSize: 6,
 			oldestDate: new Date(now - 60 * DAY_MS),
 		});
 		expect(await clearArtifactCache(root, 30)).toEqual({ removed: 3 });
@@ -228,8 +234,8 @@ describe("artifact cache", () => {
 		expect(await exists(linkedTranscript)).toBe(true);
 	});
 
-	/** A recent subagent transcript keeps the whole session fresh for clearing and stats. */
-	it("keeps a session whose resumed subagent wrote its transcript recently", async () => {
+	/** A recent subagent transcript cannot change which individual spills pass the cutoff. */
+	it.each([0, 60])("filters a %i-day-old spill independently of a resumed subagent's transcript", async days => {
 		const root = await tempDir("omp-artifact-cache-");
 		const stale = path.join(root, "-project", "stale");
 		const transcript = `${stale}.jsonl`;
@@ -238,13 +244,18 @@ describe("artifact cache", () => {
 		await Bun.write(transcript, "{}\n");
 		await Bun.write(spill, "hello");
 		await Bun.write(path.join(stale, "Explore.jsonl"), '{"id":"Explore"}\n');
+		await age(spill, days);
 		await age(transcript, 60);
 		await age(stale, 60);
 
-		expect(await clearArtifactCache(root, 30)).toEqual({ removed: 0 });
-		expect(await exists(spill)).toBe(true);
-		const stats = await getArtifactCacheStats(root);
-		expect(stats.count).toBe(1);
-		expect(stats.oldestDate?.getTime() ?? 0).toBeGreaterThan(Date.now() - DAY_MS);
+		const stats = await getArtifactCacheStats(root, 30);
+		expect(stats.count).toBe(days > 30 ? 1 : 0);
+		expect(await clearArtifactCache(root, 30)).toEqual({ removed: stats.count });
+		expect(await exists(spill)).toBe(days <= 30);
+		if (days > 30) {
+			expect(stats.oldestDate?.getTime() ?? 0).toBeLessThan(Date.now() - 59 * DAY_MS);
+		} else {
+			expect(stats.oldestDate).toBeNull();
+		}
 	});
 });

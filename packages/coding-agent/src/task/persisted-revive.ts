@@ -36,6 +36,7 @@ import { rpcSync } from "../thread/rpc";
 import { subagentWorkerPool } from "../thread/subagent-worker";
 import type { PersistedSessionInit } from "../session/session-entries";
 import { extractSessionInit, hasConversationalHistory, SessionManager } from "../session/session-manager";
+import { defaultSessionStorage, type SessionStorage } from "../session/session-storage";
 import type { EventBus } from "../utils/event-bus";
 import {
 	attachIrcWakeTurnMonitor,
@@ -92,6 +93,8 @@ export interface PersistedSubagentReviveContext {
 	 * MCP config themselves, even when it returns `undefined`.
 	 */
 	mcpManager?: () => MCPManager | undefined;
+	/** Storage holding the top-level session's subagent transcripts; defaults to the configured session storage. */
+	storage?: SessionStorage;
 }
 
 /**
@@ -104,6 +107,7 @@ export interface PersistedReviveSpec {
 	readonly displayName: string;
 	readonly parentId: string | undefined;
 	readonly sessionFile: string;
+	readonly storage?: SessionStorage;
 	/** Depth derived from the persisted parent chain (drives capability gating). */
 	readonly taskDepth: number;
 	/** The live top-level session revived agents join (cwd, extension roots, parent grants). */
@@ -217,7 +221,8 @@ export function createPersistedSubagentReviverFactory(
 	const factory: PersistedSubagentReviverFactory = async ref => {
 		const sessionFile = ref.sessionFile;
 		if (!sessionFile) return undefined;
-		const peek = await SessionManager.peekSessionInit(sessionFile);
+		const storage = ctx.storage ?? defaultSessionStorage();
+		const peek = await SessionManager.peekSessionInit(sessionFile, storage);
 		// No persisted contract (pre-session_init file) or the recorded workspace
 		// is gone (isolated/merged worktree, moved dir): leave it transcript-only
 		// (history://) rather than resurrect a wrong or broken session.
@@ -263,6 +268,7 @@ export function createPersistedSubagentReviverFactory(
 				displayName: ref.displayName,
 				parentId: ref.parentId,
 				sessionFile,
+				storage,
 				taskDepth,
 				root,
 				rootAgentId: ctx.session.getAgentId?.() ?? MAIN_AGENT_ID,
@@ -285,7 +291,7 @@ export function createPersistedSubagentReviverFactory(
 				agentIdleTtlMs: root.agentActionsScope?.idleTtlMs,
 			};
 			// Worker mode: a revival is placed like a fresh spawn (main thread or a worker).
-			const pool = subagentWorkerPool(ctx.settings);
+			const pool = subagentWorkerPool(ctx.settings, storage);
 			return pool
 				? revivePersistedPlaced(pool, spec, expectedRef, revivePersistedSubagent)
 				: revivePersistedSubagent(spec, expectedRef);
@@ -330,7 +336,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	const registry = AgentRegistry.global();
 	// Re-open fresh on every revive: park closes the writer, so this takes
 	// the single-writer lock cleanly and restores the full message history.
-	const reopened = await SessionManager.open(sessionFile, undefined, undefined, {
+	const reopened = await SessionManager.open(sessionFile, undefined, spec.storage, {
 		suppressBreadcrumb: true,
 		throwIfMissing: true,
 	});

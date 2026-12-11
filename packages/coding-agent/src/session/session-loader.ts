@@ -26,9 +26,9 @@ import { buildSessionContext } from "./session-context";
 import type { FileEntry, RawFileEntry, SessionEntry, SessionHeader } from "./session-entries";
 import { migrateToCurrentVersion } from "./session-migrations";
 import { isExternalizableImagePosition, isPersistenceTruncatedString } from "./session-persistence";
-import { FileSessionStorage, type SessionStorage } from "./session-storage";
+import { defaultSessionStorage, FileSessionStorage, type SessionStorage } from "./session-storage";
 import { enotdir } from "./session-storage-errors";
-import { readSessionHeaderPrefix } from "./session-header-id";
+import { readSessionHeaderPrefix, sessionIdFromContent } from "./session-header-id";
 import {
 	parseTitleSlotFromContent,
 	parseTitleSlotLine,
@@ -126,6 +126,14 @@ export interface VisitEntriesFromFileStreamOptions {
 	 * callers derive the exact snapshot size without re-stating the file.
 	 */
 	onBytesConsumed?: (bytes: number) => void;
+	/**
+	 * Storage holding the transcript. Only a file backend streams; a
+	 * key-indexed one (`session.storage: sql`) has no stream to open, so its
+	 * record is read whole and fed through the same parser. Defaults to the
+	 * configured storage, which is what a resumed session's own transcripts
+	 * live in.
+	 */
+	storage?: SessionStorage;
 }
 
 /** Controls how a missing session file is handled. */
@@ -189,13 +197,48 @@ export function parseSessionContent(content: string): SessionLoadResult {
 	};
 }
 
-/** Read the session id from the header without parsing the rest of the transcript. */
-export async function readSessionHeaderId(filePath: string): Promise<string | undefined> {
+/** Read the session id from a bounded header prefix in the storage holding it. */
+export async function readSessionHeaderId(
+	filePath: string,
+	storage: SessionStorage = defaultSessionStorage(),
+): Promise<string | undefined> {
 	try {
-		return (await readSessionHeaderPrefix(filePath))?.header.id;
+		if (storage instanceof FileSessionStorage) return (await readSessionHeaderPrefix(filePath))?.header.id;
+		const [prefix] = await storage.readTextSlices(filePath, 1024 * 1024, 0);
+		return sessionIdFromContent(prefix);
 	} catch (err) {
 		if (isEnoent(err) || isEnotdir(err) || isEisdir(err)) return undefined;
 		throw err;
+	}
+}
+
+/**
+ * Read a file through one reused buffer, stopping at its opened size and byte
+ * budget. Other backends supply their transcript through the storage API.
+ */
+async function* transcriptByteChunks(
+	filePath: string,
+	storage: SessionStorage,
+	maxBytes: number,
+): AsyncGenerator<Uint8Array> {
+	if (!(storage instanceof FileSessionStorage)) {
+		yield new TextEncoder().encode(await storage.readText(filePath)).subarray(0, maxBytes);
+		return;
+	}
+	const handle = await fs.open(filePath, "r");
+	try {
+		let unread = Math.min(maxBytes, (await handle.stat()).size);
+		const buffer = Buffer.allocUnsafe(Math.min(STREAM_READ_BYTES, unread));
+		let readSize = STREAM_FIRST_READ_BYTES;
+		while (unread > 0) {
+			const { bytesRead } = await handle.read(buffer, 0, Math.min(readSize, unread), null);
+			if (bytesRead === 0) break;
+			readSize = Math.min(readSize * 2, STREAM_READ_BYTES);
+			unread -= bytesRead;
+			yield buffer.subarray(0, bytesRead);
+		}
+	} finally {
+		await handle.close();
 	}
 }
 
@@ -347,25 +390,10 @@ export async function visitEntriesFromFileStream(
 		sink.consume(consumed);
 	};
 
-	let handle: fs.FileHandle | undefined;
 	try {
-		// One reused buffer read through the file handle, not Bun.file().stream(),
-		// whose chunk size depends on the platform. sink.append copies each chunk,
-		// so the next read may overwrite it. Reading stops at the size the file had
-		// when opened: records appended while the visitor runs are left for the next
-		// load, as are bytes past the byte budget.
-		handle = await fs.open(filePath, "r");
-		let unread = Math.min(maxBytes, (await handle.stat()).size);
-		const readBuffer = Buffer.allocUnsafe(Math.min(STREAM_READ_BYTES, unread));
-		let readSize = STREAM_FIRST_READ_BYTES;
-		while (unread > 0 && !stopped) {
-			const { bytesRead } = await handle.read(readBuffer, 0, Math.min(readSize, unread), null);
-			if (bytesRead === 0) break;
-			readSize = Math.min(readSize * 2, STREAM_READ_BYTES);
-			const chunk = readBuffer.subarray(0, bytesRead);
-			unread -= bytesRead;
-			bytesSinceYield += bytesRead;
-			options.onBytesConsumed?.(bytesRead);
+		for await (const chunk of transcriptByteChunks(filePath, options.storage ?? defaultSessionStorage(), maxBytes)) {
+			bytesSinceYield += chunk.byteLength;
+			options.onBytesConsumed?.(chunk.byteLength);
 			// Parsing before the chunk closes a line re-scans the unfinished record
 			// on every chunk, which is quadratic for large records.
 			if (chunk.lastIndexOf(0x0a) === -1) {
@@ -405,6 +433,7 @@ export async function visitEntriesFromFileStream(
 			// sink keeps that remainder for the next chunk.
 			await drain();
 			await yieldToMacrotask();
+			if (stopped) break;
 		}
 		// A trailing record without a final newline: terminate it so the parser
 		// can complete it (readline yielded it; parseChunk needs the delimiter).
@@ -421,8 +450,6 @@ export async function visitEntriesFromFileStream(
 			return undefined;
 		}
 		throw err;
-	} finally {
-		await handle?.close();
 	}
 
 	return titleSlot;
@@ -430,7 +457,7 @@ export async function visitEntriesFromFileStream(
 /** Exported for testing — the ≥8MiB streaming path (works on any file size). */
 export async function loadEntriesFromFileStream(
 	filePath: string,
-	options?: Pick<VisitEntriesFromFileStreamOptions, "throwIfMissing">,
+	options?: Pick<VisitEntriesFromFileStreamOptions, "throwIfMissing" | "storage">,
 ): Promise<SessionLoadResult> {
 	const entries: FileEntry[] = [];
 	let malformedRecords = 0;
@@ -448,6 +475,7 @@ export async function loadEntriesFromFileStream(
 			onBytesConsumed: bytes => {
 				bytesConsumed += bytes;
 			},
+			storage: options?.storage,
 		},
 	);
 	return {
@@ -473,7 +501,7 @@ async function loadWithKnownSize(
 	options?: { throwIfMissing?: boolean },
 ): Promise<{ loaded: SessionLoadResult; sourceSize: number }> {
 	if (shouldStreamEntries(storage, size)) {
-		const loaded = await loadEntriesFromFileStream(filePath, { throwIfMissing: options?.throwIfMissing });
+		const loaded = await loadEntriesFromFileStream(filePath, { throwIfMissing: options?.throwIfMissing, storage });
 		const sourceSize = loaded.sourceSize ?? 0;
 		return { loaded: loaded.invalidHeader ? { ...loaded, entries: [] } : loaded, sourceSize };
 	}
@@ -508,7 +536,7 @@ export async function hasFileAsPathComponent(filePath: string): Promise<boolean>
 /** Load and validate a session while retaining malformed-record diagnostics. */
 export async function loadSessionFile(
 	filePath: string,
-	storage: SessionStorage = new FileSessionStorage(),
+	storage: SessionStorage = defaultSessionStorage(),
 	options: LoadSessionOptions = {},
 ): Promise<SessionLoadResult> {
 	try {
@@ -548,7 +576,7 @@ export async function loadSessionFile(
  */
 export async function loadEntriesFromFile(
 	filePath: string,
-	storage: SessionStorage = new FileSessionStorage(),
+	storage: SessionStorage = defaultSessionStorage(),
 	options?: { throwIfMissing?: boolean },
 ): Promise<FileEntry[]> {
 	return (await loadSessionFile(filePath, storage, options)).entries;
@@ -561,18 +589,22 @@ export async function loadEntriesFromFile(
 export async function visitEntriesFromFile(
 	filePath: string,
 	visit: (entry: FileEntry) => void | boolean,
-	storage: SessionStorage = new FileSessionStorage(),
+	storage: SessionStorage = defaultSessionStorage(),
 ): Promise<void> {
 	const size = storage.statSync(filePath).size;
 	if (shouldStreamEntries(storage, size)) {
 		let sawFirstEntry = false;
-		await visitEntriesFromFileStream(filePath, entry => {
-			if (!sawFirstEntry) {
-				sawFirstEntry = true;
-				if (!isValidSessionHeader(entry)) return false;
-			}
-			return visit(entry);
-		});
+		await visitEntriesFromFileStream(
+			filePath,
+			entry => {
+				if (!sawFirstEntry) {
+					sawFirstEntry = true;
+					if (!isValidSessionHeader(entry)) return false;
+				}
+				return visit(entry);
+			},
+			{ storage },
+		);
 		return;
 	}
 
@@ -770,9 +802,13 @@ export function resolveBlobRefsInEntriesSync(entries: FileEntry[], blobStore: Bl
  * latest compaction) so failed/aborted tail turns stay visible, unlike the
  * provider-context builder which drops them. Does NOT create a writer or take
  * the session lock — safe to call against a file another session is writing.
+ * Reads through `storage`, the storage holding the transcript.
  */
-export async function loadSessionMessagesReadOnly(filePath: string): Promise<AgentMessage[]> {
-	const entries = await loadEntriesFromFile(filePath);
+export async function loadSessionMessagesReadOnly(
+	filePath: string,
+	storage: SessionStorage = defaultSessionStorage(),
+): Promise<AgentMessage[]> {
+	const entries = await loadEntriesFromFile(filePath, storage);
 	if (entries.length === 0) return [];
 	migrateToCurrentVersion(entries);
 	for (const entry of entries) repairTruncatedSnapcompactFrames(entry);

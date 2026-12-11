@@ -48,6 +48,7 @@ import { cancelAgentRegistration } from "../async/job-control";
 import { AGENT_KILL_LABEL } from "../session/messages";
 import { hasResolvableTranscript } from "../internal-urls/registry-helpers";
 import { type DiscoveryResult, discoverAgents, getAgentDiscoverySources } from "./discovery";
+import { sessionTreeStorage } from "../session/session-storage";
 import { createEvalCustomTools, describeEvalTools, evalToolsEnabled } from "./eval-tools";
 import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "./model-approval";
 import { generateTaskName } from "./name-generator";
@@ -984,6 +985,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		if (!manager) {
 			manager = new AgentOutputManager(this.session.getArtifactsDir ?? (() => null), {
 				settings: this.session.settings,
+				storage: sessionTreeStorage(this.session),
 			});
 			this.session.agentOutputManager = manager;
 		}
@@ -1597,7 +1599,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			const isolated = spawnParams.isolated === true;
 			// A failed or killed run may never have written the transcript a revival
 			// reads, so a resumable-looking ref alone does not make it messageable.
-			const transcriptAvailable = await hasResolvableTranscript(agentId);
+			const transcriptAvailable = await hasResolvableTranscript(agentId, sessionTreeStorage(this.session));
 			const ref = AgentRegistry.global().get(agentId);
 			return `\n\n${prompt.render(taskFollowUpTemplate, {
 				agentId,

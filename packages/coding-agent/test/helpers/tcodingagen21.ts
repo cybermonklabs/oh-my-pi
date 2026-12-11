@@ -79,6 +79,7 @@ export function hostContext(
 		settings: Settings.isolated(),
 		sessionManager: {
 			getSessionId: () => snapshot.header.id,
+			getSessionFile: () => undefined,
 			getCwd: () => snapshot.header.cwd,
 			snapshotForReplication: () => snapshot,
 			onEntryAppended: undefined,

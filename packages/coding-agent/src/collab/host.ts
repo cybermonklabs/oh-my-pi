@@ -30,6 +30,7 @@ import type { AgentSessionEvent } from "../session/agent-session";
 import { toWireEvent } from "../session/loop-end-wire";
 import { stripImagesFromMessage, USER_INTERRUPT_LABEL } from "../session/messages";
 import type { SessionEntry as StoredSessionEntry } from "../session/session-entries";
+import { FileSessionStorage, readSessionTextFrom, sessionTreeStorage } from "../session/session-storage";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL, TASK_SUBAGENT_PROGRESS_CHANNEL } from "../task/types";
 import { generateRoomKey, generateWriteToken, importRoomKey } from "./crypto";
 import { collabDisplayName } from "./display-name";
@@ -1531,8 +1532,47 @@ export class CollabHost {
 			reply("", fromByte, "no transcript available");
 			return;
 		}
-		const file = ref.sessionFile;
 		try {
+			const file = ref.sessionFile;
+			// A file-less session's subagents live in the default store, not its private in-memory store.
+			const storage = sessionTreeStorage({
+				getSessionFile: () => this.#ctx.sessionManager.getSessionFile() ?? null,
+				sessionManager: this.#ctx.sessionManager,
+			});
+			if (!(storage instanceof FileSessionStorage)) {
+				const lead = atRecordStart && fromByte > 0 ? 1 : 0;
+				const { text, size } = await readSessionTextFrom(
+					storage,
+					file,
+					fromByte - lead,
+					TRANSCRIPT_READ_CAP + lead,
+				);
+				if (lastFile && (lastFile.dev || lastFile.ino || lastFile.birthtimeNs)) {
+					reply("", 0);
+					return;
+				}
+				if (size < fromByte) {
+					reply("", size, undefined, {});
+					return;
+				}
+				if (lead && text[0] !== "\n") {
+					reply("", 0);
+					return;
+				}
+				const page = text.slice(lead);
+				if (fromByte + TRANSCRIPT_READ_CAP >= size) {
+					reply(page, size, undefined, {});
+					return;
+				}
+				const lastNewline = page.lastIndexOf("\n");
+				if (lastNewline < 0) {
+					reply("", fromByte, TRANSCRIPT_ENTRY_TOO_LARGE_ERROR);
+					return;
+				}
+				const complete = page.slice(0, lastNewline + 1);
+				reply(complete, fromByte + Buffer.byteLength(complete, "utf8"), undefined, {});
+				return;
+			}
 			// The size, the identity and the bytes all come from this one open file, whatever lands on the path.
 			const handle = await fs.open(file, "r");
 			try {

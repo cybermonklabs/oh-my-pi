@@ -11,7 +11,11 @@ import {
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { SqlSessionStorage, type SqlSessionStorageClient } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import {
+	SqlSessionStorage,
+	type SqlSessionStorageClient,
+	type SqlSessionStorageTransaction,
+} from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { isEnoent } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { createFakeRedis } from "../helpers/session-dirs-2";
@@ -87,21 +91,31 @@ function failOnceRemoveBackend(sessionPath: string, initial: string): SessionSto
 	};
 }
 
-/** Real SQLite-backed store whose DELETE rejects when `failDeletePath.current` matches the bound path. */
-async function createFailingSqlStorage(failDeletePath: { current: string | undefined }) {
+/** Real SQLite-backed store whose DELETE rejects when `fault.deletePath` matches, or after commit when requested. */
+async function createFailingSqlStorage(fault: { deletePath?: string; afterCommit?: boolean }) {
 	const raw = new SQL("sqlite::memory:");
 	sqlClients.push(raw);
+	const guardUnsafe = async (target: SqlSessionStorageTransaction, query: string, values?: unknown[]) => {
+		const targetPath = fault.deletePath;
+		if (targetPath !== undefined && query.startsWith("DELETE") && values?.[0] === targetPath) {
+			throw new Error(`sql delete failed for ${targetPath}`);
+		}
+		const result = await target.unsafe(query, values);
+		if (query === "COMMIT" && fault.afterCommit) {
+			fault.afterCommit = false;
+			throw new Error("sql commit reply lost");
+		}
+		return result;
+	};
 	const client: SqlSessionStorageClient = {
 		options: raw.options,
-		unsafe(query, values) {
-			const target = failDeletePath.current;
-			if (target !== undefined && query.startsWith("DELETE") && values?.[0] === target) {
-				return Promise.reject(new Error(`sql delete failed for ${target}`));
-			}
-			return raw.unsafe(query, values);
-		},
+		unsafe: (query, values) => guardUnsafe(raw, query, values),
 		transaction(callback) {
-			return raw.transaction(tx => callback(tx));
+			return raw.transaction(tx =>
+				callback({
+					unsafe: (query, values) => guardUnsafe(tx, query, values),
+				}),
+			);
 		},
 	};
 	return { raw, storage: await SqlSessionStorage.create({ client }) };
@@ -161,22 +175,39 @@ describe("deleteSessionWithArtifacts purge order", () => {
 		expect(stores()).toEqual({ history: [marker, "other prompt"], stats: [keepPath] });
 	});
 
-	it("purges history and stats when SQL removal deletes the transcript and then fails on an artifact", async () => {
+	it("keeps history, stats and a live session when SQL removal rolls back on an artifact failure", async () => {
 		const { sessionPath, keepPath, dbs, content, stores } = await setup();
 		const artifactPath = path.join(sessionPath.slice(0, -".jsonl".length), "artifact.txt");
-		const failDeletePath: { current: string | undefined } = { current: undefined };
-		const { raw, storage } = await createFailingSqlStorage(failDeletePath);
+		const fault: { deletePath?: string; afterCommit?: boolean } = {};
+		const { raw, storage } = await createFailingSqlStorage(fault);
 		await storage.writeText(sessionPath, content);
 		await storage.writeText(artifactPath, "artifact");
 
-		failDeletePath.current = artifactPath;
+		fault.deletePath = artifactPath;
 		await expect(storage.deleteSessionWithArtifacts(sessionPath, dbs)).rejects.toThrow("sql delete failed");
-		expect(await raw.unsafe("SELECT path FROM omp_session_files ORDER BY path")).toEqual([{ path: artifactPath }]);
-		expect(stores()).toEqual({ history: ["other prompt"], stats: [keepPath] });
+		expect(await raw.unsafe("SELECT path FROM omp_session_files ORDER BY path")).toEqual([
+			{ path: sessionPath },
+			{ path: artifactPath },
+		]);
+		expect(stores()).toEqual({ history: [marker, "other prompt"], stats: [sessionPath, keepPath] });
 
-		// Clearing the fault lets a retry finish removing the remaining artifact; rows stay purged.
-		failDeletePath.current = undefined;
+		// Clearing the fault lets a retry remove both rows and purge history/stats.
+		fault.deletePath = undefined;
 		await storage.deleteSessionWithArtifacts(sessionPath, dbs);
+		expect(await raw.unsafe("SELECT path FROM omp_session_files ORDER BY path")).toEqual([]);
+		expect(stores()).toEqual({ history: ["other prompt"], stats: [keepPath] });
+	});
+
+	it("purges history and stats when SQL removal commits the delete and then loses its reply", async () => {
+		const { sessionPath, keepPath, dbs, content, stores } = await setup();
+		const artifactPath = path.join(sessionPath.slice(0, -".jsonl".length), "artifact.txt");
+		const fault: { deletePath?: string; afterCommit?: boolean } = {};
+		const { raw, storage } = await createFailingSqlStorage(fault);
+		await storage.writeText(sessionPath, content);
+		await storage.writeText(artifactPath, "artifact");
+
+		fault.afterCommit = true;
+		await expect(storage.deleteSessionWithArtifacts(sessionPath, dbs)).rejects.toThrow("sql commit reply lost");
 		expect(await raw.unsafe("SELECT path FROM omp_session_files ORDER BY path")).toEqual([]);
 		expect(stores()).toEqual({ history: ["other prompt"], stats: [keepPath] });
 	});
@@ -184,12 +215,12 @@ describe("deleteSessionWithArtifacts purge order", () => {
 	it("keeps history, stats and a live session when SQL removal fails before deleting the transcript row", async () => {
 		const { sessionPath, keepPath, dbs, content, stores } = await setup();
 		const artifactPath = path.join(sessionPath.slice(0, -".jsonl".length), "artifact.txt");
-		const failDeletePath: { current: string | undefined } = { current: undefined };
-		const { storage } = await createFailingSqlStorage(failDeletePath);
+		const fault: { deletePath?: string; afterCommit?: boolean } = {};
+		const { storage } = await createFailingSqlStorage(fault);
 		await storage.writeText(sessionPath, content);
 		await storage.writeText(artifactPath, "artifact");
 
-		failDeletePath.current = sessionPath;
+		fault.deletePath = sessionPath;
 		await expect(storage.deleteSessionWithArtifacts(sessionPath, dbs)).rejects.toThrow("sql delete failed");
 		expect(stores()).toEqual({ history: [marker, "other prompt"], stats: [sessionPath, keepPath] });
 
@@ -205,7 +236,7 @@ describe("deleteSessionWithArtifacts purge order", () => {
 		}
 	});
 
-	it("purges history and stats when Redis removal deletes file keys and then fails on metadata", async () => {
+	it("purges history and stats when Redis removal runs its delete script and then loses its reply", async () => {
 		const { sessionPath, keepPath, dbs, content, stores } = await setup();
 		const artifactPath = path.join(sessionPath.slice(0, -".jsonl".length), "artifact.txt");
 		const redis = createFakeRedis();
@@ -213,13 +244,14 @@ describe("deleteSessionWithArtifacts purge order", () => {
 		await storage.writeText(sessionPath, content);
 		await storage.writeText(artifactPath, "artifact");
 
-		redis.failNext("hdel", new Error("redis hdel failed"));
-		await expect(storage.deleteSessionWithArtifacts(sessionPath, dbs)).rejects.toThrow("redis hdel failed");
+		const send = redis.send.bind(redis);
+		redis.send = async (command, args) => {
+			const result = await send(command, args);
+			if (args[0]?.includes("OMP_REMOVE")) throw new Error("redis remove reply lost");
+			return result;
+		};
+		await expect(storage.deleteSessionWithArtifacts(sessionPath, dbs)).rejects.toThrow("redis remove reply lost");
 		expect(redis.strings.size).toBe(0);
-		expect([...redis.hashes.values()].some(hash => hash.has(sessionPath))).toBe(true);
-		expect(stores()).toEqual({ history: ["other prompt"], stats: [keepPath] });
-
-		await storage.deleteSessionWithArtifacts(sessionPath, dbs);
 		expect([...redis.hashes.values()].every(hash => hash.size === 0)).toBe(true);
 		expect(stores()).toEqual({ history: ["other prompt"], stats: [keepPath] });
 	});

@@ -29,6 +29,7 @@ import { isSessionTreeRef, registerPersistedSubagents } from "../registry/persis
 import type { AgentSession } from "../session/agent-session";
 import { computeSessionContextBreakdownWithSavings } from "../session/context-usage-runtime";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
+import type { SessionStorage } from "../session/session-storage";
 
 function toExtensionAgentInfo(ref: AgentRef): ExtensionAgentInfo {
 	return {
@@ -69,6 +70,13 @@ export interface ExtensionAgentActionsScope {
 	 */
 	getScopeSessionFile?: () => string | null;
 	/**
+	 * Storage holding this session's transcript tree, where `ensureLive`'s
+	 * `parentSessionFile` rescan reads its persisted children. Resolved on
+	 * every rescan, like {@link getScopeSessionFile}. Omitted, the rescan reads
+	 * the default session storage.
+	 */
+	getScopeStorage?: () => SessionStorage | undefined;
+	/**
 	 * Session-scoped cold-revive support for a host that cannot install one
 	 * process-global {@link PersistedSubagentReviverFactory} (ACP: concurrent
 	 * top-level sessions each need their own ambient auth/model/settings).
@@ -88,7 +96,7 @@ export function createExtensionAgentActions(
 	scope: ExtensionAgentActionsScope = {},
 ): Required<Pick<ExtensionActions, "agentsList" | "agentsGet" | "agentsEnsureLive" | "agentsPrompt">> {
 	const registry = AgentRegistry.global();
-	const { scopeAgentId, getScopeSessionFile, reviverFactory, idleTtlMs } = scope;
+	const { scopeAgentId, getScopeSessionFile, getScopeStorage, reviverFactory, idleTtlMs } = scope;
 	const inScope = (id: string): boolean =>
 		scopeAgentId === undefined || collectAgentFamily(registry, scopeAgentId).has(id);
 	/**
@@ -210,6 +218,7 @@ export function createExtensionAgentActions(
 				await registerPersistedSubagents(registry, parentSessionFile, {
 					rootParentId: scopeAgentId,
 					shouldContinue: ownsCurrentTranscript,
+					storage: getScopeStorage?.(),
 				});
 			}
 			// Revalidate after the scan: a scan the predicate above cut short can
@@ -403,6 +412,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 				...agentActionsScope,
 				scopeAgentId: session.getAgentId() ?? MAIN_AGENT_ID,
 				getScopeSessionFile: () => session.sessionManager?.getSessionFile?.() ?? null,
+				getScopeStorage: () => session.sessionManager?.getStorage?.(),
 			}),
 			setLabel: (targetId, label) => {
 				session.sessionManager.appendLabelChange(targetId, label);

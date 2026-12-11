@@ -1,3 +1,4 @@
+import { SQL } from "bun";
 import { describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
@@ -10,6 +11,12 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	defaultSessionStorage,
+	FileSessionStorage,
+	setDefaultSessionStorage,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import type { AgentSideConnection } from "@oh-my-pi/pi-utils/acp";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { localSession } from "./helpers/local-session";
@@ -18,9 +25,18 @@ import { quietWorkerSettings, useMockWorkspace } from "./helpers/Ucodingagen10";
 describe("ACP task descendants' extension agents API", () => {
 	const workspace = useMockWorkspace("@omp-acp-descendant-revive-", "test/acp-descendant-extension-revive");
 
-	it.each(["fresh", "reinitialized", "warm-revived"] as const)(
-		"lets a %s task child revive and prompt its persisted child, but not its siblings or another ACP family's agents",
-		async transition => {
+	it.each([
+		["fresh", "file"],
+		["reinitialized", "file"],
+		["warm-revived", "file"],
+		["fresh", "sql"],
+	] as const)(
+		"lets a %s task child (%s storage) revive and prompt its persisted children, but not its siblings or another ACP family's agents",
+		async (transition, storageKind) => {
+			// The process default stays file storage, so SQL-kept transcripts are found only through their sessions' storage.
+			const sqlClient = storageKind === "sql" ? new SQL("sqlite::memory:") : undefined;
+			const storage = sqlClient ? await SqlSessionStorage.create({ client: sqlClient }) : undefined;
+			const previousStorage = defaultSessionStorage();
 			const authStorage = createInMemoryAuthStorage();
 			authStorage.keys.setRuntime("mock", "test-key");
 			const model = createMockModel({ handler: () => ({ content: ["done"] }) });
@@ -65,7 +81,7 @@ describe("ACP task descendants' extension agents API", () => {
 					model,
 					settings,
 					agentId: `acp:descendant-root-${roots.length}`,
-					sessionManager: SessionManager.create(cwd, workspace.join("sessions")),
+					sessionManager: SessionManager.create(cwd, workspace.join("sessions"), storage),
 					toolNames: ["task"],
 					skills: [],
 					contextFiles: [],
@@ -95,7 +111,11 @@ describe("ACP task descendants' extension agents API", () => {
 				return api;
 			};
 			const persistChild = async (parent: AgentSession) => {
-				const manager = SessionManager.create(parent.sessionManager.getCwd(), fileOf(parent).slice(0, -6));
+				const manager = SessionManager.create(
+					parent.sessionManager.getCwd(),
+					fileOf(parent).slice(0, -6),
+					parent.sessionManager.getStorage(),
+				);
 				const file = manager.getSessionFile();
 				if (!file) throw new Error("Expected a persisted descendant transcript");
 				try {
@@ -120,6 +140,7 @@ describe("ACP task descendants' extension agents API", () => {
 			};
 
 			try {
+				setDefaultSessionStorage(new FileSessionStorage());
 				const cwd = workspace.join("home", "work");
 				await acp.newSession({ cwd, mcpServers: [] });
 				await acp.newSession({ cwd, mcpServers: [] });
@@ -172,6 +193,16 @@ describe("ACP task descendants' extension agents API", () => {
 						content: expect.arrayContaining([{ type: "text", text: "Continue this child's saved work." }]),
 					}),
 				);
+				// A child saved after the root's rescan is found only by the task child's own rescan.
+				const late = await persistChild(child);
+				expect(await agents.ensureLive(late.id, { parentSessionFile: fileOf(child) })).toMatchObject({
+					id: late.id,
+					status: "idle",
+					sessionFile: late.file,
+				});
+				expect(registry.get(late.id)?.parentId).toBe("Child");
+				// Transcripts live only where the sessions' storage keeps them.
+				expect(await Bun.file(late.file).exists()).toBe(storage === undefined);
 				for (const outside of [sibling, foreign]) {
 					expect(agents.get(outside.id)).toBeUndefined();
 					expect(agents.list().some(ref => ref.id === outside.id)).toBe(false);
@@ -184,6 +215,9 @@ describe("ACP task descendants' extension agents API", () => {
 				await AgentLifecycleManager.global().dispose();
 				await acp.dispose();
 				authStorage.close();
+				setDefaultSessionStorage(previousStorage);
+				await storage?.drain();
+				await sqlClient?.end();
 			}
 		},
 		60_000,

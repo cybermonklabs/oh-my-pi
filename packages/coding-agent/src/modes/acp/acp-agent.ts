@@ -3403,6 +3403,8 @@ export class AcpAgent implements Agent {
 			// Use this session's configured servers, including its explicit ACP
 			// opt-ins. Do not discover additional workspace servers during revival.
 			mcpManager: () => record.mcpManager,
+			// Reopen this session's persisted subagents from the storage that holds its transcripts.
+			storage: record.session.sessionManager.getStorage(),
 		});
 		const agentIdleTtlMs = Math.trunc(Number(cfgTaskAgentIdleTtlMs.get(record.session.settings)) || 0);
 		// Even a root without extensions must pass its own reviver to task descendants.
@@ -3441,6 +3443,7 @@ export class AcpAgent implements Agent {
 				...createExtensionAgentActions({
 					scopeAgentId,
 					getScopeSessionFile: () => record.session.sessionManager?.getSessionFile?.() ?? null,
+					getScopeStorage: () => record.session.sessionManager?.getStorage?.(),
 					reviverFactory,
 					idleTtlMs: agentIdleTtlMs,
 				}),
