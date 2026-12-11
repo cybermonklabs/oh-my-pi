@@ -118,6 +118,7 @@
 - Restored sessions retain the failed-turn history needed by later requests, while Retry removes only its selected failure and paired tool results.
 - `/btw` preserves instruction-notice placement across follow-ups and restarts, and idle work waits for a background handoff to commit.
 - Tool-free turns start no speculative subagent work, and side requests retain the live reasoning controls and cached tool inventory.
+- Fixed the redirection words of a command bash forks for first (an external program, a command not found, `command NAME`, a null command that redirects fd 0 or a `{var}`) and of a `( … )` changing the `bash` tool's shell: as in bash, their `${name:=value}` assignments and arithmetic side effects stay in the forked child, where a later word and a `$( )`, `${ }` or `${| }` in them see them (`> f$((x++)) 2> f$((x++))` names `f0` and `f1`), `$BASHPID` there names the child and `$RANDOM` draws from the child's generator
 - Fixed resolving a conflict to an empty side (`@ours`, `@theirs` or `@both` with no lines) through a `conflict://` write leaving a stray blank line where the conflict was; an empty line you type yourself is still kept ([#17839](https://github.com/can1357/oh-my-pi/pull/17839) by [@sjawhar](https://github.com/sjawhar))
 - Forking a session that strips stale replay metadata now reports the same body-revision change as resuming it.
 - Proxy-backed sessions now report successful response headers to the configured response observer.

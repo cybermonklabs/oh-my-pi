@@ -154,6 +154,17 @@ fn record(
 			missed = Some((i, miss));
 		}
 	}
+	// A screen that changes after the last step was recorded, with no key
+	// typed, is the case's too: wait 2 s and compare. A step's own wait ends
+	// as soon as its screen holds, so it cannot see a change that comes
+	// later.
+	if missed.is_none() && !steps.is_empty() {
+		let last = pty.screen().contents();
+		thread::sleep(Duration::from_secs(2));
+		if pty.screen().contents() != last {
+			missed = Some((steps.len() - 1, Miss::Changed));
+		}
+	}
 	Ok((text, missed))
 }
 
@@ -883,4 +894,49 @@ fn wait_drawn_records_the_screen_at_the_bound() -> io::Result<()> {
 	assert_eq!((miss, recorded(&mut pty, miss).contents()), (Some(Miss::Late), "one".to_owned()));
 	assert!(waited < DRAWN, "a step with a 200 ms bound missed after {waited:?}");
 	Ok(())
+}
+
+/// A listing step draws without a stall: the line editor answers
+/// [`Pty::zle_sync`] (once it has drawn the list and the line again and waits
+/// for a key) within `LIST_BOUND` of the key, for a list of three words that
+/// costs a shell no measurable work, with the plain listing and with
+/// zsh/complist's. A snapshot case cannot tell: its step waits up to
+/// [`STEP`] for the output to settle and up to [`DRAWN`] for the snapshot's
+/// screen.
+#[test]
+fn a_listing_step_draws_without_a_stall() {
+	const LIST_BOUND: Duration = Duration::from_millis(750);
+	for complist in [false, true] {
+		let rc = format!(
+			"{}_l() {{ compadd alpha alpine altitude }}\nzle -C l complete-word _l\nbindkey '^T' \
+			 l\n. ~/{}\nprint -r -- RE''ADY\n",
+			if complist {
+				"zmodload zsh/complist\n"
+			} else {
+				""
+			},
+			pty_support::ZLE_SYNC_SCRIPT,
+		);
+		let mut pty = shell()
+			.args(["-f", "-i"])
+			.env("PS1", "%% ")
+			.rc_file(".zshrc", rc)
+			.zle_sync()
+			.size(24, 80)
+			.spawn()
+			.expect("spawn");
+		pty.wait_raw(STARTUP).expect("the first prompt");
+		pty.write(". ~/.zshrc\r").expect("write");
+		pty.read_until("READY", STARTUP).expect("the rc file");
+		pty.zle_sync(STARTUP).expect("sync");
+		pty.write(": al").expect("write");
+		pty.zle_sync(STEP).expect("sync");
+		let start = Instant::now();
+		pty.write("\x14").expect("write");
+		pty.zle_sync(STEP).expect("sync");
+		let took = start.elapsed();
+		let screen = pty.screen().contents();
+		assert!(screen.contains("alpine"), "complist={complist}: no list:\n{screen}");
+		assert!(took < LIST_BOUND, "complist={complist}: the listing step took {took:?}");
+	}
 }

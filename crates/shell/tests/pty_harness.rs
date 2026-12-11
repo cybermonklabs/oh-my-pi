@@ -238,3 +238,38 @@ fn wait_for_sleep(pty: &Pty) -> io::Result<()> {
 	}
 	Ok(())
 }
+
+/// The resize comes while the shell waits for a child that reads the
+/// terminal: `cat` runs in the terminal's session, and it and the shell are
+/// blocked (`cat` in its read, the shell in its wait for it), and both
+/// screens agree.
+#[test]
+fn a_resize_while_the_shell_waits_for_a_child_is_seen_by_both() -> io::Result<()> {
+	if !have_real_zsh() {
+		return Ok(());
+	}
+	let script = "cat; stty size";
+	let (obash, zsh) = differential(
+		Spawn::zsh().args(["-f", "-c", script]),
+		Spawn::real_zsh().args(["-f", "-c", script]),
+		|pty| {
+			let deadline = Instant::now() + TIMEOUT;
+			while !proc::session_members(pty.pid())?
+				.iter()
+				.any(|p| p.name == "cat" && p.state != proc::ProcState::Zombie)
+			{
+				if Instant::now() >= deadline {
+					return Err(io::Error::new(io::ErrorKind::TimedOut, "`cat` never ran"));
+				}
+				std::thread::sleep(Duration::from_millis(5));
+			}
+			pty_support::wait_blocked(pty.pid());
+			pty.resize(30, 100)?;
+			pty.write("\r\x04")?;
+			pty.read_until("30 100", TIMEOUT)?;
+			pty.wait(TIMEOUT).map(drop)
+		},
+	)?;
+	assert_eq!(obash, zsh);
+	Ok(())
+}
