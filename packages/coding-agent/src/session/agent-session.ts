@@ -8171,7 +8171,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// already durable, and close() (scheduled post-seal) still flushes and
 		// closes the writer.
 		this.sessionManager.seal();
-		await this.sessionManager.close();
+		try {
+			await this.sessionManager.close();
+		} finally {
+			// beginDispose wrote interrupts, asides and idle wakes, but deferred wakes and records queued during
+			// teardown have no remaining turn to take them, even when the final close fails.
+			this.#settleDiscardedIrcRecords(this.#irc.clearPending(), RECORDS_LEFT_WITH_DISPOSED_SESSION);
+		}
 
 		// Release retained conversation memory. dispose() is terminal, and every
 		// revival path reopens the transcript from disk (AgentLifecycleManager
@@ -8204,9 +8210,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#accountPoolScope?.release();
 			})().catch(error => logger.warn("Deferred dispose finalization failed", { error: String(error) }));
 		}
-		// beginDispose wrote interrupts, asides and idle wakes, but deferred wakes and records queued during
-		// teardown have no remaining turn to take them.
-		this.#settleDiscardedIrcRecords(this.#irc.clearPending(), RECORDS_LEFT_WITH_DISPOSED_SESSION);
 	}
 
 	/** Drop the in-memory conversation state and edit snapshots after the terminal dispose flush. */

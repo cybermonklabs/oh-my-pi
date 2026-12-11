@@ -868,6 +868,40 @@ describe("AgentSession aside delivery", () => {
 		await settled;
 	}, 15_000);
 
+	it("discards a parked job result's receipt when the final session close fails during dispose", async () => {
+		const parked = Promise.withResolvers<void>();
+		const { current, mock, settled, outcome, discardReason } = await deliverJobResultDuringAnotherRun(
+			{ content: ["working"], delayMs: 60_000 },
+			undefined,
+			async () => {
+				// A pooled contract published during the wake's preparation parks its records as a deferred wake.
+				if (!pooledSession) throw new Error("Expected the session before its parked wake prepares");
+				await pooledSession.setWorkPoolYieldItems([{ id: "pool#1", index: 1 }]);
+				parked.resolve();
+			},
+		);
+		const pooledSession = current;
+		expect(outcome()).toBeUndefined();
+
+		await current.abort();
+		await parked.promise;
+		for (let turn = 0; turn < 50 && !current.ircWakesPending; turn++) await setImmediate();
+		expect(current.ircWakesPending).toBe(true);
+		expect(outcome()).toBeUndefined();
+		expect(mock.calls).toHaveLength(1);
+
+		spyOn(current.sessionManager, "close").mockImplementation(async () => {
+			throw new Error("session close failed");
+		});
+		const disposed = current.dispose();
+		session = undefined;
+		await expect(disposed).rejects.toThrow("session close failed");
+		expect(outcome()).toBe("discarded");
+		expect(discardReason()).toBe("Session disposed before the records reached it");
+		await settled;
+		expect(JSON.stringify(current.agent.state.messages)).not.toContain("BUILD_RESULT_TEXT");
+	}, 15_000);
+
 	it("discards a job result's receipt when the session is disposed while its turn's preparation waits for the deferred extensions and no other run streams", async () => {
 		const manager = new AsyncJobManager({});
 		const { session: current, mock } = createSession({
