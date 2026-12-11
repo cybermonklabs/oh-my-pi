@@ -44,27 +44,8 @@ mod stdio;
 /// (`timeout`, `nohup`): compiled in every build, as `extras` is.
 mod locale;
 /// Writes test programs from a child, so no fork holds them busy.
-#[cfg(all(
-	test,
-	any(
-		all(unix, feature = "util.rsync"),
-		all(
-			target_os = "linux",
-			any(
-				feature = "util.column",
-				feature = "util.date",
-				feature = "util.df",
-				feature = "util.du",
-				feature = "util.env",
-				feature = "util.fold",
-				feature = "util.grep",
-				feature = "util.sed",
-				feature = "util.sort",
-				feature = "util.uniq"
-			)
-		)
-	)
-))]
+/// Linux locale tests need these even when no utility feature is enabled.
+#[cfg(all(test, any(target_os = "linux", all(unix, feature = "util.rsync"))))]
 mod testprog;
 /// GNU `QUOTING_STYLE` names, shared by the utilities that honor them.
 #[cfg(any(feature = "util.du", feature = "util.env"))]
