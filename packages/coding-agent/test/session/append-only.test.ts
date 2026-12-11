@@ -1032,11 +1032,10 @@ for (const added of [true, false]) {
 }
 
 /**
- * The base's warmer decides an 11-second entry's refresh one second after the send, but refuses any decision taken
- * later than ten seconds before expiry (`CACHE_WARMING_EXPIRY_MARGIN_MS`, src/session/cache-warmer.ts:138, checked at
- * :1261), which that real-time timer always is. As the base's own warmer tests pin `Date.now` against the margin
- * (test/cache-warmer.test.ts:418, :433), the rows turn the session clock back a minute once the main request was
- * sent: the entry's touch is already taken, and the refresh decision then reads a clock inside the margin.
+ * An 11-second cache entry is refreshed after one second, exactly at the ten-second expiry margin.
+ * Timer drift can put the warmer past that margin. Rewind the session clock after the main prompt resolves,
+ * before the warmer's timer fires: dispatch and any strict-fallback retry have recorded the entry's touch,
+ * so only the refresh decision reads the earlier clock.
  */
 function cacheWarmingFixture(): Pick<Row, "bindPrompt" | "modelsYml" | "options"> {
 	const extension: ExtensionFactory = pi => {
@@ -1061,12 +1060,10 @@ inventory(
 	() => {
 		let recordsAfterMain: SessionEntry[];
 		let replayRefusals = 0;
-		let rewindClock: (() => void) | undefined;
 		return {
 			...cacheWarmingFixture(),
 			customPrefix: true,
 			reply(request, turn) {
-				if (turn === 2) rewindClock?.();
 				if (turn === 1 || turn === 3) return undefined;
 				const tool = request.tools?.find(tool => isRecord(tool) && tool.strict === true);
 				if (!isRecord(tool)) return undefined;
@@ -1077,7 +1074,6 @@ inventory(
 				);
 			},
 			async drive({ session, settings, setClock }) {
-				rewindClock = () => setClock(-1);
 				await session.prompt("Record the initial strict declarations.");
 				const replay = Promise.withResolvers<void>();
 				const unsubscribe = session.subscribe(event => {
@@ -1086,6 +1082,7 @@ inventory(
 				try {
 					cfgProvidersCacheWarming.override(settings, "idle");
 					await session.prompt("Reject a kept strict declaration.");
+					setClock(-1);
 					recordsAfterMain = responsePrefixRecords(session);
 					await withTimeout(replay.promise, 8_000, "Warmer did not finish its replay");
 				} finally {
@@ -1116,18 +1113,15 @@ inventory(
 	"cache warmer replays the kept prefix",
 	() => {
 		const replayed = Promise.withResolvers<void>();
-		let rewindClock: (() => void) | undefined;
 		return {
 			...cacheWarmingFixture(),
 			count: 3,
 			customPrefix: true,
 			reply(_request, turn) {
-				if (turn === 2) rewindClock?.();
 				if (turn === 3) replayed.resolve();
 				return undefined;
 			},
 			async drive({ session, settings, setClock }) {
-				rewindClock = () => setClock(-1);
 				session.setThinkingLevel(ThinkingLevel.High);
 				await session.prompt("Before adding a tool and changing effort.");
 				await session.refreshRpcHostTools([lookupTool()]);
@@ -1135,6 +1129,7 @@ inventory(
 				cfgProvidersCacheWarming.override(settings, "idle");
 				// The live agent turn uses timers itself. Wait for the real replay's fetch, not a fixed sleep.
 				await session.prompt("After adding the tool and changing effort.");
+				setClock(-1);
 				try {
 					await withTimeout(replayed.promise, 8_000, "Warmer did not send a replay");
 				} catch (cause) {
@@ -1195,7 +1190,6 @@ inventory("model-switch retry.fallbackChains", target => {
 				"retry.maxRetries": 1,
 				"retry.baseDelayMs": 1,
 				"retry.fallbackChains": { default: [`openai/${alternate}`] },
-				"retry.fallbackRevertPolicy": "cooldown-expiry",
 			}),
 		},
 		reply(_request, turn) {
