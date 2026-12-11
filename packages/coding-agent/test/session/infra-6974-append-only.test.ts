@@ -2502,3 +2502,82 @@ for (const front of [HOOK_CONTEXT, { role: "developer", content: "Context the ho
 		FULL_REQUEST_TARGETS,
 	);
 }
+
+// An exceptional request, and the first ordinary request after an exceptional first request, which holds no prefix:
+// each sends the kept system items, with the hook's developer item among them, exactly once.
+for (const kind of ["credential", "forced named tool"] as const) {
+	for (const exceptionalFirst of [false, true]) {
+		inventory(
+			`a hook's developer item and a ${kind} ${exceptionalFirst ? "first request" : "request"} send the system items once`,
+			() => {
+				const forcedTurn = exceptionalFirst ? 1 : 2;
+				let exceptional = false;
+				const extension: ExtensionFactory = pi => {
+					pi.on("before_provider_request", event => {
+						const payload = event.payload as WireRequest;
+						const tools =
+							exceptional && kind === "credential"
+								? [...(payload.tools ?? []), { ...MCP_SERVER, authorization: MCP_CREDENTIAL }]
+								: payload.tools;
+						return {
+							...payload,
+							tools,
+							input: [{ role: "developer", content: "Context the hook puts first." }, ...(payload.input ?? [])],
+						};
+					});
+				};
+				return {
+					count: kind === "credential" || exceptionalFirst ? 3 : 4,
+					customPrefix: true,
+					options: { extensions: [extension] },
+					modelsYml:
+						kind === "credential"
+							? undefined
+							: models =>
+									models.replace(
+										"compat: {supportsDeveloperRole: true}",
+										"compat: {supportsDeveloperRole: true, supportsNamedToolChoice: false}",
+									),
+					reply(_request, turn) {
+						if (kind === "credential" || turn !== forcedTurn) return undefined;
+						return responsesToolCallAnswer(turn, "read", { i: "Read the fixture", path: "note.txt" });
+					},
+					async drive({ session, dir }) {
+						await Bun.write(dir.join("note.txt"), "The fixture note.\n");
+						if (!exceptionalFirst) await session.prompt("Ordinary request.");
+						exceptional = true;
+						if (kind === "credential") {
+							await session.prompt("Request whose tools carry an MCP credential.");
+						} else {
+							session.setForcedToolChoice("read");
+							await session.prompt("Read the fixture with the forced tool.");
+						}
+						exceptional = false;
+						await session.prompt("Ordinary request after the exceptional one.");
+						if (exceptionalFirst && kind === "credential") await session.prompt("Another ordinary request.");
+					},
+					assert(requests) {
+						const sent = logical(requests);
+						if (kind === "forced named tool") {
+							expect(sent[forcedTurn - 1]!.tool_choice, "a string-only host forces the tool as required").toBe(
+								"required",
+							);
+						}
+						const system = leadingDeveloperTexts(sent[0]!);
+						for (const [index, request] of sent.entries()) {
+							const contents = (request.input ?? []).map(item => item.content);
+							for (const block of system) {
+								expect(
+									contents.filter(content => content === block),
+									`request ${index + 1} did not send a kept system item exactly once`,
+								).toHaveLength(1);
+							}
+						}
+						expectInputSequence(sent);
+					},
+				};
+			},
+			FULL_REQUEST_TARGETS,
+		);
+	}
+}
