@@ -775,9 +775,11 @@ describe("OpenAI responses history payload", () => {
 					maxTokens: 16_000,
 				}) as unknown as ResponsesModel;
 				const structuredNote = "- `src/abi.h:12`: `OvnfsCtrlHdr` is 16 bytes";
+				const nativeTrace = "native foreign Gemini trace";
 				const foreignWithSpec = assistant(
 					[
-						thinkingBlock(`WHOA!\n${structuredNote}`),
+						thinkingBlock(nativeTrace),
+						textBlock(`<think>\nWHOA!\n${structuredNote}\n</think>`),
 						{ type: "toolCall", id: "call_spec", name: "read", arguments: { path: "abi.h" } },
 					],
 					{ api: "openrouter", provider: "openrouter", model: "google/gemini-4-neon", stopReason: "toolUse" },
@@ -785,6 +787,7 @@ describe("OpenAI responses history payload", () => {
 				const foreignProseOnly = assistant(
 					[
 						thinkingBlock("Let's check the next file!"),
+						textBlock("<think>Let's check the next file!</think>"),
 						{ type: "toolCall", id: "call_prose", name: "read", arguments: { path: "next.h" } },
 					],
 					{ api: "openrouter", provider: "openrouter", model: "google/gemini-4-neon", stopReason: "toolUse" },
@@ -809,6 +812,7 @@ describe("OpenAI responses history payload", () => {
 				// Only the same-model Claude turn's native encrypted reasoning item replays;
 				// zero synthetic "reasoning unavailable" items and zero duplicate foreign reasoning items.
 				expect(reasoningItems(payload.input)).toEqual([nativeOwnItem]);
+				expect(JSON.stringify(payload.input)).not.toContain(nativeTrace);
 				const outputs = (payload.input ?? []).filter(item => item.type === "function_call_output");
 				expect(String(outputs[0]?.output ?? "")).toContain(structuredNote);
 				expect(String(outputs[0]?.output ?? "")).not.toContain("WHOA");
@@ -817,6 +821,7 @@ describe("OpenAI responses history payload", () => {
 				// Without the opt-in the structured context is left out cleanly.
 				const omitted = await capture(model, context, undefined, { reasoning: Effort.Medium });
 				expect(reasoningItems(omitted.input)).toEqual([nativeOwnItem]);
+				expect(JSON.stringify(omitted.input)).not.toContain(nativeTrace);
 				const omittedOutputs = (omitted.input ?? []).filter(item => item.type === "function_call_output");
 				expect(String(omittedOutputs[0]?.output ?? "")).toBe("abi.h contents");
 			},
