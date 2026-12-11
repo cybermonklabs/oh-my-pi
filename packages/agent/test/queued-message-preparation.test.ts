@@ -75,6 +75,7 @@ describe("queued message preparation", () => {
 		await agent.continue();
 		expect(mock.calls).toHaveLength(0);
 		expect(agent.peekUndeliveredQueuedMessages()).toEqual([input]);
+		expect(agent.hasQueuedMessages()).toBe(true);
 		expect(userTexts(agent.state.messages)).toEqual([]);
 		expect(preparations).toBe(1);
 		expect(commits).toBe(0);
@@ -85,7 +86,103 @@ describe("queued message preparation", () => {
 		expect(userTexts(agent.state.messages)).toEqual(["queued", "prepared companion", "additional"]);
 		expect(preparations).toBe(1);
 		expect(commits).toBe(1);
+		expect(agent.hasQueuedMessages()).toBe(false);
 	});
+
+	it("reset clears partial-handoff queue priority before independent new input", async () => {
+		async function freshAfterReset(partial: boolean): Promise<string[][]> {
+			const mock = createMockModel({ handler: { content: ["done"] } });
+			const agent = new Agent({
+				streamFn: mock.stream,
+				initialState: { model: mock.model },
+				steeringMode: "all",
+				followUpMode: "all",
+			});
+			agent.replaceMessages([createAssistantMessage([{ type: "text", text: "ready" }])]);
+			agent.prepareQueuedMessages = messages => {
+				const owners = userTexts(messages).join("+");
+				const preview = {
+					systemPrompt: ["test policy"],
+					baseSystemPrompt: ["test policy"],
+					claimsRecall: false,
+					messages: [createUserMessage(`preview:${owners}`)],
+					isCurrent: () => true,
+					commit: () => true,
+				};
+				return {
+					commit: () => [createUserMessage(`additional:${owners}`)],
+					inputContext: { owners: messages, initial: preview, isOwned: () => true, prepare: () => preview },
+				};
+			};
+			if (partial) {
+				const remove = agent.addBeforeModelCall(() => ({ stop: true, requeueUndelivered: true }));
+				const a = createUserMessage("old-A");
+				const b = createUserMessage("old-B");
+				agent.followUp(a);
+				agent.followUp(b);
+				await agent.continue();
+				expect(agent.withdrawUndeliveredQueuedMessages(message => message === a).followUp).toEqual([a]);
+				remove();
+			}
+			agent.reset();
+			agent.replaceMessages([createAssistantMessage([{ type: "text", text: "new session" }])]);
+			agent.steer(createUserMessage("NEW-STEER"));
+			agent.followUp(createUserMessage("NEW-FOLLOWUP"));
+			await agent.continue();
+			return mock.calls.map(call => userTexts(call.context.messages));
+		}
+
+		const control = await freshAfterReset(false);
+		expect(control[0]).toEqual(["NEW-STEER", "preview:NEW-STEER", "additional:NEW-STEER"]);
+		expect(await freshAfterReset(true)).toEqual(control);
+	});
+
+	it.each(["clear", "replace", "remove", "pop"] as const)(
+		"discarding the last partial-handoff follow-up by %s cannot prioritize later input",
+		async operation => {
+			const mock = createMockModel({ handler: { content: ["done"] } });
+			const agent = new Agent({
+				streamFn: mock.stream,
+				initialState: { model: mock.model },
+				steeringMode: "all",
+				followUpMode: "all",
+			});
+			agent.replaceMessages([createAssistantMessage([{ type: "text", text: "ready" }])]);
+			agent.prepareQueuedMessages = messages => {
+				const preview = {
+					systemPrompt: ["test"],
+					baseSystemPrompt: ["test"],
+					claimsRecall: false,
+					messages: [],
+					isCurrent: () => true,
+					commit: () => true,
+				};
+				return {
+					commit: () => [],
+					inputContext: { owners: messages, initial: preview, isOwned: () => true, prepare: () => preview },
+				};
+			};
+			const removeGate = agent.addBeforeModelCall(() => ({ stop: true, requeueUndelivered: true }));
+			const a = createUserMessage("old-A");
+			const b = createUserMessage("old-B");
+			agent.followUp(a);
+			agent.followUp(b);
+			await agent.continue();
+			expect(agent.withdrawUndeliveredQueuedMessages(message => message === a).followUp).toEqual([a]);
+			removeGate();
+			if (operation === "clear") agent.clearFollowUpQueue();
+			else if (operation === "replace") agent.replaceQueue("followUp", []);
+			else if (operation === "pop") expect(agent.popLastFollowUp()).toBe(b);
+			else {
+				agent.followUp(createUserMessage("NEW-FOLLOWUP"));
+				agent.removePendingQueuedMessages(new Set([b]));
+			}
+			if (operation !== "remove") agent.followUp(createUserMessage("NEW-FOLLOWUP"));
+			agent.steer(createUserMessage("NEW-STEER"));
+			await agent.continue();
+			expect(userTexts(mock.calls[0]!.context.messages)).toEqual(["NEW-STEER"]);
+		},
+	);
 
 	it("prepares a fresh opening steering batch after independent gates and appends context exactly once", async () => {
 		const mock = createMockModel({ handler: { content: ["done"] } });

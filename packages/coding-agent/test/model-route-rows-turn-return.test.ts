@@ -14,8 +14,11 @@ import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import type { AgentSession, RouteHolds } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { CostCapRefusal, CostGateApi } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
+import { SessionAdvisors } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
+import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { withTimeout } from "@oh-my-pi/pi-utils";
+import * as logger from "@oh-my-pi/pi-utils/logger";
 import { modelSupportsEffortCeiling } from "@oh-my-pi/pi-tui/thinking";
 import {
 	clockAt,
@@ -465,6 +468,160 @@ it("keeps an unaccepted tagged steer withdrawable when the handoff continuation 
 	expect(routesOf(requests)).toEqual([SOL_ROUTE]);
 	expect(withdrawn).toEqual(["parked"]);
 	expect(JSON.stringify(live.sessionManager.buildSessionContext().messages)).not.toContain("PARKED-STEER");
+});
+
+it.each(["steer", "next-run-steer", "followUp", "suppressed-tagged", "suppressed-untagged"] as const)(
+	"drains an eligible parked %s after a model-return continuation is skipped during a history rewrite",
+	async delivery => {
+		const start = Date.now();
+		clockAt(start);
+		const until = start + MINUTE_MS;
+		rows.registry.suppressSelector(OPUS_ROUTE, until);
+		const executed: number[] = [];
+		const isSteer = delivery === "steer" || delivery === "next-run-steer";
+		const input = `SKIPPED-${delivery}`;
+		let queued: Promise<unknown> | undefined;
+		const skipped = Promise.withResolvers<void>();
+		let rewriting = false;
+		let suppressResume = false;
+		const advisorDescriptor = Object.getOwnPropertyDescriptor(SessionAdvisors.prototype, "autoResumeSuppressed")!;
+		Object.defineProperty(SessionAdvisors.prototype, "autoResumeSuppressed", {
+			...advisorDescriptor,
+			get() {
+				return suppressResume || advisorDescriptor.get!.call(this);
+			},
+		});
+		rows.onCleanup(() => {
+			Object.defineProperty(SessionAdvisors.prototype, "autoResumeSuppressed", advisorDescriptor);
+		});
+		const descriptor = Object.getOwnPropertyDescriptor(SessionMaintenance.prototype, "isRewritingHistory")!;
+		Object.defineProperty(SessionMaintenance.prototype, "isRewritingHistory", {
+			...descriptor,
+			get() {
+				return rewriting || descriptor.get!.call(this);
+			},
+		});
+		rows.onCleanup(() => {
+			Object.defineProperty(SessionMaintenance.prototype, "isRewritingHistory", descriptor);
+		});
+		vi.spyOn(logger, "debug").mockImplementation((message, context) => {
+			if (message === "agent.continue skipped after scheduling" && context?.source === "model-return") {
+				rewriting = false;
+				skipped.resolve();
+			}
+		});
+		const { live, requests } = rows.session({
+			model: rows.opus,
+			chains: OPUS_TO_SOL,
+			tools: [
+				advanceTool(
+					() => until + 1,
+					executed,
+					async () => {
+						if (delivery === "steer") {
+							await sendSessionUserInput(live, input, { tag: "skipped-input", deliverAs: "steer" });
+						} else if (delivery === "next-run-steer") {
+							await live.steer(input, undefined, { holdUntilNextRun: true });
+						}
+					},
+				),
+			],
+			answer: (model, attempt) => {
+				if (routeOf(model) !== SOL_ROUTE) return { content: ["done"] };
+				if (isSteer) return ADVANCE;
+				if (attempt === 1) {
+					clockAt(until + 1);
+					queued =
+						delivery === "suppressed-untagged"
+							? live.followUp(input)
+							: sendSessionUserInput(live, input, { tag: "skipped-input", deliverAs: "followUp" });
+				}
+				return { content: ["done"], delayMs: 30 };
+			},
+		});
+		live.agent.subscribe(event => {
+			if (event.type === "agent_end" && requests.length === 1) {
+				rewriting = true;
+				suppressResume = delivery.startsWith("suppressed");
+			}
+		});
+		const running = turn(live, "ONE-PROMPT");
+		await withTimeout(skipped.promise, 5_000, "The model-return continuation was not skipped");
+		await running;
+		await queued;
+		if (delivery === "suppressed-untagged" || delivery === "next-run-steer") {
+			expect(routesOf(requests)).toEqual([SOL_ROUTE]);
+			expect(live.agent.hasQueuedMessages()).toBe(true);
+			await turn(live, "RESUME-PROMPT");
+		}
+		expect(routesOf(requests)).toEqual([SOL_ROUTE, OPUS_ROUTE]);
+		expect(executed).toEqual(isSteer ? [1] : []);
+		expect(occurrences(requestText(requests[1]), input)).toBe(1);
+		expect(occurrences(JSON.stringify(live.sessionManager.buildSessionContext().messages), input)).toBe(1);
+		expect(occurrences(requestText(requests[1]), "ONE-PROMPT")).toBe(1);
+	},
+);
+
+it("newSession removes a parked partial follow-up's priority before new steering", async () => {
+	async function afterNewSession(withParkedPartial: boolean): Promise<string[][]> {
+		const start = Date.now();
+		clockAt(start);
+		if (withParkedPartial) rows.registry.suppressSelector(OPUS_ROUTE, start + MINUTE_MS);
+		const queued: Promise<unknown>[] = [];
+		const session = rows.session({
+			model: rows.opus,
+			chains: OPUS_TO_SOL,
+			answer: () => {
+				if (withParkedPartial && session.requests.length === 1) {
+					clockAt(start + MINUTE_MS + 1);
+					queued.push(sendSessionUserInput(session.live, "old-A", { tag: "old-a", deliverAs: "followUp" }));
+					queued.push(sendSessionUserInput(session.live, "old-B", { tag: "old-b", deliverAs: "followUp" }));
+					return { content: ["previous task done"], delayMs: 30 };
+				}
+				return { content: ["done"] };
+			},
+		});
+		session.live.setFollowUpMode("all", false);
+		if (withParkedPartial) {
+			let replacement: Promise<boolean> | undefined;
+			const unsubscribe = session.live.agent.subscribe(event => {
+				if (event.type !== "agent_end" || replacement) return;
+				expect(session.live.agent.peekUndeliveredQueuedMessages()).toHaveLength(2);
+				expect(
+					session.live.withdrawQueued(["old-a"], { forInterrupt: true }).withdrawn.map(input => input.tag),
+				).toEqual(["old-a"]);
+				replacement = session.live.newSession();
+			});
+			await settle(turn(session.live, "old prompt"));
+			await Promise.all(queued);
+			expect(await replacement).toBe(true);
+			unsubscribe();
+		} else {
+			expect(await session.live.newSession()).toBe(true);
+		}
+		const before = session.requests.length;
+		session.live.agent.steer({ role: "user", content: "NEW-STEER", timestamp: Date.now() });
+		session.live.agent.followUp({ role: "user", content: "NEW-FOLLOWUP", timestamp: Date.now() });
+		await session.live.agent.continue();
+		await session.live.waitForIdle();
+		return session.requests
+			.slice(before)
+			.map(request =>
+				request.context.messages
+					.flatMap(message =>
+						message.role !== "user"
+							? []
+							: typeof message.content === "string"
+								? [message.content]
+								: message.content.flatMap(block => (block.type === "text" ? [block.text] : [])),
+					)
+					.filter(text => text.includes("NEW-STEER") || text.includes("NEW-FOLLOWUP")),
+			);
+	}
+
+	const control = await afterNewSession(false);
+	expect(control[0]).toEqual(["NEW-STEER"]);
+	expect(await afterNewSession(true)).toEqual(control);
 });
 
 describe("c-boundary: the return loses and repeats no work", () => {

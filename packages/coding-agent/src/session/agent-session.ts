@@ -15365,9 +15365,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A prior interrupt leaves ordinary follow-ups dormant. Only a fresh tagged
 		// input in the actual delivery batch may provisionally authorize this wake.
 		if (this.#advisors.autoResumeSuppressed) {
-			return this.#canWakeForTaggedFollowUp(this.agent.peekNextFollowUpBatch());
+			const parked = this.agent.peekHandedOffQueuedBatch("followUp");
+			const queued = this.agent.peekNextFollowUpBatch();
+			const batch =
+				parked && this.agent.getFollowUpMode() === "all" && queued.length
+					? [...parked, ...queued]
+					: (parked ?? queued);
+			return this.#canWakeForTaggedFollowUp(batch);
 		}
-		if (this.agent.peekFollowUpQueue().length === 0) return false;
+		if (this.agent.peekFollowUpQueue().length === 0 && !this.agent.hasHandedOffQueuedMessages("followUp")) {
+			return false;
+		}
 		// Follow-up-only resume has no steer to inject, so Agent.continue() continues from the
 		// existing context tail — which must itself be a valid provider tail. An injected
 		// non-conversational tail (advisor card → `developer`, bash/python execution) would make
@@ -15397,7 +15405,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		for (const message of this.agent.peekSteeringQueue()) {
 			if (!this.#nextRunSteers.has(message)) return true;
 		}
-		return false;
+		return (
+			this.agent.hasHandedOffQueuedMessages("steering") &&
+			this.agent.hasHandedOffQueuedMessages("steering", message => !this.#nextRunSteers.has(message))
+		);
 	}
 
 	/**
@@ -15407,7 +15418,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * or frame-rescue continuation starts a turn for it alone.
 	 */
 	#hasDrainableQueuedMessages(): boolean {
-		return this.agent.peekFollowUpQueue().length > 0 || this.#hasDrainableSteer();
+		return (
+			this.agent.peekFollowUpQueue().length > 0 ||
+			this.agent.hasHandedOffQueuedMessages("followUp") ||
+			this.#hasDrainableSteer()
+		);
 	}
 
 	queueDeferredMessage(message: CustomMessage): void {

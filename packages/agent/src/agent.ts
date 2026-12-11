@@ -602,8 +602,8 @@ export class Agent {
 	/** Dequeued originals remain recoverable until their transcript events arrive. `additional` is
 	 *  the context preparation appended after them, which the transcript records with them. */
 	#queuedMessageDeliveries = new Set<QueuedMessageDelivery>();
-	/** Queues with a partially withdrawn handoff that must open on a fresh preparation. */
-	#handoffReprepare = new Set<QueuedMessageQueue>();
+	/** Partially withdrawn handoff inputs that must open on a fresh preparation. */
+	#handoffReprepare = new Map<QueuedMessageQueue, Set<AgentMessage>>();
 	#queuedMessageOrder = new WeakMap<AgentMessage, number>();
 	#nextQueuedMessageOrder = 0;
 	/**
@@ -1622,6 +1622,7 @@ export class Agent {
 
 	#cancelQueuedMessagePreparation(queue: QueuedMessageQueue, restore = false): void {
 		if (!restore) {
+			this.#handoffReprepare.delete(queue);
 			if (this.#retryQueuedMessageClaims) delete this.#retryQueuedMessageClaims[queue];
 			for (const delivery of this.#queuedMessageDeliveries) {
 				if (delivery.queue === queue) this.#queuedMessageDeliveries.delete(delivery);
@@ -1732,12 +1733,21 @@ export class Agent {
 		if (!retry.steering.length && !retry.followUp.length) return;
 		this.queuedMessageGate?.release([...retry.steering, ...retry.followUp]);
 		for (const queue of ["steering", "followUp"] as const) {
-			if (retry[queue].length) this.#handoffReprepare.add(queue);
+			if (retry[queue].length) {
+				let pending = this.#handoffReprepare.get(queue);
+				if (!pending) this.#handoffReprepare.set(queue, (pending = new Set()));
+				for (const message of retry[queue]) pending.add(message);
+			}
 		}
 		this.#steeringQueue = [...retry.steering, ...this.#steeringQueue];
 		this.#followUpQueue = [...retry.followUp, ...this.#followUpQueue];
 		if (retry.steering.length) this.#notifySteeringWaiters();
 		this.#emitQueueChanged();
+	}
+
+	#forgetHandoffReprepare(queue: QueuedMessageQueue, message: AgentMessage): void {
+		const pending = this.#handoffReprepare.get(queue);
+		if (pending?.delete(message) && pending.size === 0) this.#handoffReprepare.delete(queue);
 	}
 
 	/** Adopt parked deliveries before the next route is chosen; that run rebuilds their context. */
@@ -1762,11 +1772,24 @@ export class Agent {
 		return messages;
 	}
 
-	#hasHandedOffQueuedMessages(): boolean {
+	/** Whether a stopped run has parked unaccepted input in `queue` for its continuation. */
+	hasHandedOffQueuedMessages(queue?: QueuedMessageQueue, matches?: (message: AgentMessage) => boolean): boolean {
 		for (const delivery of this.#queuedMessageDeliveries) {
-			if (delivery.handoff) return true;
+			if (!delivery.handoff || (queue !== undefined && delivery.queue !== queue)) continue;
+			for (let index = delivery.next; index < delivery.messages.length; index++) {
+				if (!matches || matches(delivery.messages[index])) return true;
+			}
 		}
 		return false;
+	}
+
+	/** The oldest parked batch of a queue, for the same eligibility checks as a queued batch. */
+	peekHandedOffQueuedBatch(queue: QueuedMessageQueue): readonly AgentMessage[] | undefined {
+		for (const delivery of this.#queuedMessageDeliveries) {
+			if (!delivery.handoff || delivery.queue !== queue || delivery.next >= delivery.messages.length) continue;
+			return delivery.next === 0 ? delivery.messages : delivery.messages.slice(delivery.next);
+		}
+		return undefined;
 	}
 
 	#restoreUndeliveredQueuedMessages(controller: AbortController): void {
@@ -2339,6 +2362,7 @@ export class Agent {
 			}
 			if (queue === "steering") this.#steeringQueue = remaining;
 			else this.#followUpQueue = remaining;
+			for (const message of removed) this.#forgetHandoffReprepare(queue, message);
 			if (cancelClaim) this.#cancelQueuedMessageClaim(queue);
 			if (queue === "steering") this.#notifySteeringWaiters();
 			changed = true;
@@ -2496,6 +2520,8 @@ export class Agent {
 		this.#liveSteered = [];
 		this.#cancelQueuedMessagePreparation("steering");
 		this.#cancelQueuedMessagePreparation("followUp");
+		this.#queuedMessageOrder = new WeakMap();
+		this.#nextQueuedMessageOrder = 0;
 		this.#notifySteeringWaiters();
 		this.clearDeferredToolDirectives();
 		this.#emitQueueChanged();
@@ -2506,7 +2532,8 @@ export class Agent {
 			this.#steeringQueue.length > 0 ||
 			this.#followUpQueue.length > 0 ||
 			this.#queuedMessageClaims.steering !== undefined ||
-			this.#queuedMessageClaims.followUp !== undefined
+			this.#queuedMessageClaims.followUp !== undefined ||
+			this.hasHandedOffQueuedMessages()
 		);
 	}
 
@@ -2656,6 +2683,7 @@ export class Agent {
 			const pending = queue === "steering" ? this.#steeringQueue : this.#followUpQueue;
 			const kept = pending.filter(message => !drop.has(message));
 			if (kept.length === pending.length) break;
+			for (const message of veto) this.#forgetHandoffReprepare(queue, message);
 			for (const message of batch) if (!drop.has(message)) (claimedEarlier ??= []).push(message);
 			if (queue === "steering") this.#steeringQueue = kept;
 			else this.#followUpQueue = kept;
@@ -2690,7 +2718,10 @@ export class Agent {
 	popLastSteer(): AgentMessage | undefined {
 		if (this.#steeringQueue.length === 0) this.#cancelQueuedMessagePreparation("steering", true);
 		const popped = this.#steeringQueue.pop();
-		if (popped !== undefined) this.#emitQueueChanged();
+		if (popped !== undefined) {
+			this.#forgetHandoffReprepare("steering", popped);
+			this.#emitQueueChanged();
+		}
 		return popped;
 	}
 
@@ -2701,7 +2732,10 @@ export class Agent {
 	popLastFollowUp(): AgentMessage | undefined {
 		if (this.#followUpQueue.length === 0) this.#cancelQueuedMessagePreparation("followUp", true);
 		const popped = this.#followUpQueue.pop();
-		if (popped !== undefined) this.#emitQueueChanged();
+		if (popped !== undefined) {
+			this.#forgetHandoffReprepare("followUp", popped);
+			this.#emitQueueChanged();
+		}
 		return popped;
 	}
 
@@ -2852,7 +2886,11 @@ export class Agent {
 			const messages = this.#state.messages;
 			if (!followUpWake && this.#handoffReprepare.size > 0 && !unpairedToolCallTail(messages)) {
 				for (const queue of ["steering", "followUp"] as const) {
-					if (!this.#handoffReprepare.delete(queue)) continue;
+					const pending = this.#handoffReprepare.get(queue);
+					if (!pending) continue;
+					this.#handoffReprepare.delete(queue);
+					const queued = queue === "steering" ? this.#steeringQueue : this.#followUpQueue;
+					if (!queued.some(message => pending.has(message))) continue;
 					const batch = await this.#dequeueQueuedMessagesAfterHooks(queue, dequeueSignal);
 					if (batch.length > 0 && this.#abortController === continuationAbortController) {
 						await this.#runLoop([], { dequeued: { queue, messages: batch }, firstTurnToolChoice }, signal, true);
@@ -2860,7 +2898,7 @@ export class Agent {
 					}
 				}
 			}
-			if (!followUpWake && this.#hasHandedOffQueuedMessages()) {
+			if (!followUpWake && this.hasHandedOffQueuedMessages()) {
 				// A model-return continuation can start on an assistant tail because
 				// its opening inputs still belong to the queue, not the transcript.
 				await this.#runLoop(unpairedToolCallTail(messages) ? undefined : [], { firstTurnToolChoice }, signal, true);
@@ -2870,6 +2908,28 @@ export class Agent {
 				// This wake is authorized only by its opening input, not by prior
 				// history or a different batch left behind after a withdrawal.
 				if (unpairedToolCallTail(messages)) return;
+				const parked = this.peekHandedOffQueuedBatch("followUp");
+				if (parked) {
+					const queued = this.#followUpMode === "all" ? this.peekNextFollowUpBatch() : [];
+					if (!followUpWake.accept(queued.length ? [...parked, ...queued] : parked)) return;
+					const batch = queued.length
+						? await this.#dequeueQueuedMessagesAfterHooks("followUp", dequeueSignal)
+						: [];
+					const current = this.peekHandedOffQueuedBatch("followUp");
+					const eligible = current && (batch.length ? [...current, ...batch] : current);
+					if (eligible && followUpWake.accept(eligible) && this.#abortController === continuationAbortController) {
+						await this.#runLoop(
+							[],
+							{
+								dequeued: { queue: "followUp", messages: batch, onClaimed: followUpWake.onClaimed },
+								firstTurnToolChoice,
+							},
+							signal,
+							true,
+						);
+					}
+					return;
+				}
 				const batch = await this.#dequeueQueuedMessagesAfterHooks("followUp", dequeueSignal, followUpWake.accept);
 				if (batch.length > 0 && this.#abortController === continuationAbortController) {
 					await this.#runLoop(
