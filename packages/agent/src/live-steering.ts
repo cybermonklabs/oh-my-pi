@@ -75,9 +75,7 @@ export class LiveSteeringChannel implements LiveSteering {
 			messages = await this.#queue.take(signal);
 		} catch (error) {
 			// The queue restores what it could not hand over.
-			logger.debug("Live steering dequeue failed", {
-				error: error instanceof Error ? error.message : String(error),
-			});
+			logger.debug("Live steering dequeue failed", { error });
 			return undefined;
 		}
 		if (messages.length === 0) return undefined;
@@ -85,9 +83,7 @@ export class LiveSteeringChannel implements LiveSteering {
 		try {
 			provider = await this.#queue.toProvider(messages, signal);
 		} catch (error) {
-			logger.debug("Live steering conversion failed", {
-				error: error instanceof Error ? error.message : String(error),
-			});
+			logger.debug("Live steering conversion failed", { error });
 		}
 		if (!provider) {
 			this.deferred.push(...messages);

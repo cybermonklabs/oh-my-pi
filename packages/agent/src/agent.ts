@@ -3477,11 +3477,18 @@ export class Agent {
 			const refused = owner?.refusal;
 			const stoppedForAbort = loopSignal.aborted && !refused;
 			const failure = refused ? refused.error : err;
-			const errorMessage = stoppedForAbort
-				? abortReasonText(loopSignal)
-				: failure instanceof Error
-					? failure.message
-					: String(failure);
+			let errorMessage: string;
+			try {
+				errorMessage = stoppedForAbort
+					? abortReasonText(loopSignal)
+					: failure instanceof Error
+						? failure.message
+						: String(failure);
+			} catch (conversionError) {
+				if (!refused) throw conversionError;
+				// Display cannot replace a recorded refusal or prevent the run's terminal event.
+				errorMessage = "Request refused";
+			}
 			// A credential source that produced no key (a failed key command, stored
 			// credentials that cannot serve now, a transient OAuth refresh failure)
 			// keeps its Transient flag so turn recovery retries it: the key may come

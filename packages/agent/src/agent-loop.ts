@@ -1289,7 +1289,15 @@ function resolveAsides(entries: AsideMessage[] | undefined, owner: AgentRunRefus
 				if (typeof entry !== "function") out.push(entry);
 			}
 		}
-		discardAsides(out, toError(error));
+		let discardError: Error;
+		try {
+			discardError = toError(error);
+		} catch (conversionError) {
+			if (!owner?.refusal) throw conversionError;
+			// Cleanup needs an Error, but converting the captured refusal must not prevent releasing its asides.
+			discardError = new Error("Request refused");
+		}
+		discardAsides(out, discardError);
 		throw error;
 	}
 	return out;

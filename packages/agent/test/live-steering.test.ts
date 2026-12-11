@@ -678,6 +678,20 @@ const refusalValues = [
 	["undefined", undefined],
 ] as const;
 
+const refusalConversionError = new Error("refusal conversion failed");
+const conversionRefusalValues = [
+	["Error", new Error("dispatch refused")],
+	["null-prototype", Object.create(null) as object],
+	[
+		"throwing-toString",
+		{
+			toString(): string {
+				throw refusalConversionError;
+			},
+		},
+	],
+] as const;
+
 describe("opening failures after an accepted run refusal", () => {
 	it.each(refusalValues)(
 		"does not mark an Agent's accepted %s refusal as missing credentials",
@@ -2018,5 +2032,307 @@ describe("aside discard failure still completes mandatory loop cleanup", () => {
 				await observed.settled;
 			}
 		});
+	}
+});
+
+describe("original refusal values that cannot be converted to text", () => {
+	it.each(conversionRefusalValues)("keeps a direct loop's live %s refusal by identity", async (_kind, refusal) => {
+		const { owner, refuse } = refusalOwner();
+		const mock = createMockModel({ responses: [] });
+		let calls = 0;
+		const observed = observeRefusalRun(
+			agentLoop(
+				[createUserMessage("request")],
+				{ systemPrompt: [""], messages: [], tools: [] },
+				{
+					model: mock.model,
+					convertToLlm,
+					runRefusal: () => owner,
+				},
+				undefined,
+				() => {
+					calls++;
+					refuse(refusal);
+					const stream = new AssistantMessageEventStream();
+					stream.fail(new Error("later provider failure"));
+					return stream;
+				},
+			),
+		);
+		const outcome = await observed.settled;
+		expect(calls).toBe(1);
+		expect(outcome).toEqual({ kind: "refusal", error: refusal });
+		if (outcome.kind === "refusal") expect(outcome.error).toBe(refusal);
+		expect(observed.events.some(event => event.type === "agent_end")).toBe(false);
+	});
+
+	it.each(conversionRefusalValues)(
+		"projects one safe Agent end for a live %s refusal and accepts a later request",
+		async (kind, refusal) => {
+			const { owner, refuse } = refusalOwner();
+			const events: AgentEvent[] = [];
+			let calls = 0;
+			const mock = createMockModel({ responses: [{ content: ["later explicit request"] }] });
+			const agent = new Agent({
+				initialState: { model: mock.model, systemPrompt: [""], tools: [] },
+				streamFn: () => {
+					calls++;
+					refuse(refusal);
+					const stream = new AssistantMessageEventStream();
+					stream.fail(new Error("later provider failure"));
+					return stream;
+				},
+			});
+			agent.runRefusal = () => owner;
+			agent.subscribe(event => events.push(event));
+			const outcome = await agent.prompt("request").then(
+				() => ({ kind: "result" as const }),
+				error => ({ kind: "error" as const, error }),
+			);
+			expect(outcome).toEqual({ kind: "result" });
+			expect(owner.refusal?.error).toBe(refusal);
+			expect(calls).toBe(1);
+			expect(events.filter(event => event.type === "agent_end")).toHaveLength(1);
+			const failed = agent.state.messages.at(-1);
+			if (failed?.role !== "assistant") throw new Error("Expected terminal assistant");
+			expect(failed.stopReason).toBe("error");
+			expect(typeof failed.errorMessage).toBe("string");
+			if (kind === "Error") expect(failed.errorMessage).toBe("dispatch refused");
+			else expect(failed.errorMessage).toMatch(/refus/i);
+			expect(failed.errorMessage).not.toContain(refusalConversionError.message);
+			expect(failed.credentialUnavailable).toBeUndefined();
+			expect(failed.errorId).toBeUndefined();
+			expect(agent.state.isStreaming).toBe(false);
+			agent.runRefusal = undefined;
+			agent.streamFn = mock.stream;
+			await agent.prompt("new explicit request");
+			expect(mock.calls).toHaveLength(1);
+			expect(agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+			expect(events.filter(event => event.type === "agent_end")).toHaveLength(2);
+		},
+	);
+
+	it.each(conversionRefusalValues)(
+		"discards already-produced asides before rethrowing a %s refusal",
+		async (_kind, refusal) => {
+			const { owner, refuse } = refusalOwner();
+			const discarded: string[] = [];
+			const discardErrors: Error[] = [];
+			let committed = 0;
+			let laterThunks = 0;
+			const ready = createUserMessage("ready conversion aside");
+			const produced = createUserMessage("produced conversion aside");
+			for (const [name, message] of [
+				["ready", ready],
+				["produced", produced],
+			] as const) {
+				Object.defineProperties(message, {
+					[ASIDE_MESSAGE_COMMIT]: {
+						value: () => {
+							committed++;
+						},
+					},
+					[ASIDE_MESSAGE_DISCARD]: {
+						value: (error: Error) => {
+							discarded.push(name);
+							discardErrors.push(error);
+						},
+					},
+				});
+			}
+			const mock = createMockModel({ responses: [{ content: ["completed before aside refusal"] }] });
+			const observed = observeRefusalRun(
+				agentLoop(
+					[createUserMessage("request")],
+					{ systemPrompt: [""], messages: [], tools: [] },
+					{
+						model: mock.model,
+						convertToLlm,
+						runRefusal: () => owner,
+						getAsideMessages: async () => [
+							ready,
+							() => produced,
+							() => {
+								refuse(refusal);
+								throw refusal;
+							},
+							() => {
+								laterThunks++;
+								return null;
+							},
+						],
+					},
+					undefined,
+					mock.stream,
+				),
+			);
+			const outcome = await observed.settled;
+			expect({ discarded, committed, laterThunks }).toEqual({
+				discarded: ["ready", "produced"],
+				committed: 0,
+				laterThunks: 0,
+			});
+			expect(discardErrors.every(error => error instanceof Error)).toBe(true);
+			if (refusal instanceof Error) expect(discardErrors).toEqual([refusal, refusal]);
+			expect(outcome).toEqual({ kind: "refusal", error: refusal });
+			if (outcome.kind === "refusal") expect(outcome.error).toBe(refusal);
+			expect(mock.calls).toHaveLength(1);
+		},
+	);
+
+	it.each(conversionRefusalValues.slice(1))(
+		"does not hide an Agent's ordinary %s conversion failure",
+		async (kind, failure) => {
+			const { owner } = refusalOwner();
+			const events: AgentEvent[] = [];
+			const mock = createMockModel({ responses: [{ content: ["later ordinary request"] }] });
+			const agent = new Agent({ initialState: { model: mock.model }, streamFn: mock.stream });
+			agent.runRefusal = () => owner;
+			agent.subscribe(event => events.push(event));
+			agent.setRouteHook(async () => {
+				throw failure;
+			});
+			const outcome = await agent.prompt("ordinary failure").then(
+				() => ({ kind: "result" as const }),
+				error => ({ kind: "error" as const, error }),
+			);
+			expect(outcome.kind).toBe("error");
+			if (outcome.kind === "error") {
+				if (kind === "null-prototype") expect(outcome.error).toBeInstanceOf(TypeError);
+				else expect(outcome.error).toBe(refusalConversionError);
+			}
+			expect(owner.refusal).toBeUndefined();
+			expect(events.filter(event => event.type === "agent_end")).toHaveLength(0);
+			expect(agent.state.isStreaming).toBe(false);
+			agent.setRouteHook(undefined);
+			await agent.prompt("new explicit request");
+			expect(mock.calls).toHaveLength(1);
+			expect(events.filter(event => event.type === "agent_end")).toHaveLength(1);
+		},
+	);
+
+	it.each(conversionRefusalValues.slice(1))(
+		"does not hide an aside thunk's ordinary %s conversion failure",
+		async (kind, failure) => {
+			const { owner } = refusalOwner();
+			const mock = createMockModel({ responses: [{ content: ["done"] }] });
+			const observed = observeRefusalRun(
+				agentLoop(
+					[createUserMessage("request")],
+					{ systemPrompt: [""], messages: [], tools: [] },
+					{
+						model: mock.model,
+						convertToLlm,
+						runRefusal: () => owner,
+						getAsideMessages: async () => [
+							createUserMessage("ready ordinary aside"),
+							() => {
+								throw failure;
+							},
+						],
+					},
+					undefined,
+					mock.stream,
+				),
+			);
+			const outcome = await observed.settled;
+			expect(outcome.kind).toBe("refusal");
+			if (outcome.kind === "refusal") {
+				if (kind === "null-prototype") expect(outcome.error).toBeInstanceOf(TypeError);
+				else expect(outcome.error).toBe(refusalConversionError);
+				expect(outcome.error).not.toBe(failure);
+			}
+			expect(owner.refusal).toBeUndefined();
+			expect(mock.calls).toHaveLength(1);
+		},
+	);
+});
+
+describe("live claim diagnostics preserve recoverable failure and message custody", () => {
+	for (const boundary of ["dequeue", "provider conversion"] as const) {
+		for (const decision of ["ordinary failure", "accepted refusal"] as const) {
+			it.each([...refusalValues, ...conversionRefusalValues.slice(1)] as const)(
+				`returns no live claim for %s at ${boundary} with ${decision} and retains its steering`,
+				async (_kind, failure) => {
+					const { owner, refuse } = refusalOwner();
+					const steer = createUserMessage("diagnostic steer");
+					const later = createUserMessage("later cohort steer");
+					const events: AgentEvent[] = [];
+					const mock = createMockModel({ handler: { content: ["response"] } });
+					let requestingClaim = false;
+					let failed = false;
+					let requests = 0;
+					let claimOutcome: { kind: "result"; claimed: boolean } | { kind: "error"; error: unknown } | undefined;
+					const agent = new Agent({
+						initialState: { model: mock.model },
+						steeringMode: "all",
+						convertToLlm,
+						transformContext: async messages => {
+							if (boundary === "provider conversion" && requestingClaim && !failed) {
+								failed = true;
+								if (decision === "accepted refusal") refuse(failure);
+								throw failure;
+							}
+							return messages;
+						},
+						streamFn: async (model, context, options) => {
+							requests++;
+							if (requests === 1) {
+								if (!options?.liveSteering || !options.signal) throw new Error("Expected live steering");
+								agent.steer(steer);
+								requestingClaim = true;
+								claimOutcome = await options.liveSteering.claim(options.signal).then(
+									claim => ({ kind: "result" as const, claimed: claim !== undefined }),
+									error => ({ kind: "error" as const, error }),
+								);
+								requestingClaim = false;
+								agent.steer(later);
+							}
+							return mock.stream(model, context, options);
+						},
+					});
+					agent.runRefusal = () => owner;
+					agent.prepareQueuedMessages = async () => {
+						if (boundary === "dequeue" && requestingClaim && !failed) {
+							failed = true;
+							if (decision === "accepted refusal") refuse(failure);
+							throw failure;
+						}
+						return undefined;
+					};
+					agent.subscribe(event => events.push(event));
+					const outcome = await agent.prompt("start").then(
+						() => ({ kind: "result" as const }),
+						error => ({ kind: "error" as const, error }),
+					);
+					expect(failed).toBe(true);
+					expect(claimOutcome).toEqual({ kind: "result", claimed: false });
+					expect(outcome).toEqual({ kind: "result" });
+					if (decision === "accepted refusal") {
+						expect(owner.refusal?.error).toBe(failure);
+						expect(requests).toBe(1);
+						expect(agent.peekSteeringQueue()).toEqual([steer, later]);
+						expect(events.filter(event => event.type === "agent_end")).toHaveLength(1);
+						expect(agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "error" });
+						agent.runRefusal = undefined;
+						await agent.prompt("explicitly release retained steering");
+					} else {
+						expect(owner.refusal).toBeUndefined();
+						expect(requests).toBe(2);
+					}
+					expect(agent.peekSteeringQueue()).toEqual([]);
+					expect(agent.state.messages.filter(message => message === steer)).toHaveLength(1);
+					expect(agent.state.messages.filter(message => message === later)).toHaveLength(1);
+					expect(liveSteeredTexts(agent.state.messages)).toEqual([]);
+					const delivered = mock.calls.at(-1)?.context.messages.map(textOf) ?? [];
+					expect(
+						delivered.filter(
+							text => text === "<user>diagnostic steer</user>" || text === "<user>later cohort steer</user>",
+						),
+					).toEqual(["<user>diagnostic steer</user>", "<user>later cohort steer</user>"]);
+					expect(agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+				},
+			);
+		}
 	}
 });
