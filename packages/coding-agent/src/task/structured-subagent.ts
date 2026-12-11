@@ -386,13 +386,6 @@ export function normalizeModelSelector<T>(model: T): T | undefined {
 	return Array.isArray(model) && model.length === 0 ? undefined : model;
 }
 
-export function isBlankModelPlaceholder(model: unknown): boolean {
-	return (
-		normalizeModelSelector(model) === undefined ||
-		(Array.isArray(model) && model.every(value => typeof value === "string" && value.trim().length === 0))
-	);
-}
-
 /**
  * Why a per-call `model` cannot be used before dispatch: the `task.perCallModel` gate first, so a
  * caller is never told to fix a selector it may not send, then anything but one exact
