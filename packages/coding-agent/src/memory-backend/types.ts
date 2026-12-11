@@ -102,6 +102,8 @@ export interface MemoryPromptPreparation {
 	 * rather than recalled again: the transcript's requests carried it.
 	 */
 	reused?: boolean;
+	/** Deliver `context` as a hidden recall message, never by changing the system prompt. */
+	hidden?: true;
 	/**
 	 * Model-facing note delivered with this turn's user message, e.g. what changed in the
 	 * memories a reused recall holds. Persisted in the transcript as a hidden custom message

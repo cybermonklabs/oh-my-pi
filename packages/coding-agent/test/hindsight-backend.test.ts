@@ -2,7 +2,7 @@
  * Backend behavioural contract tests, driven through a fake session whose
  * `subscribe` we dispatch manually; HindsightApi is spied on its prototype.
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -11,7 +11,7 @@ import {
 	rebindMemoryBackendForCwd,
 	reloadMentalModelsForSession,
 } from "@oh-my-pi/pi-coding-agent/hindsight/backend";
-import { HindsightApi } from "@oh-my-pi/pi-coding-agent/hindsight/client";
+import { HindsightApi, type RecallResponse } from "@oh-my-pi/pi-coding-agent/hindsight/client";
 import type { HindsightScoping } from "@oh-my-pi/pi-coding-agent/hindsight/config";
 import {
 	cfgHindsightApiUrl,
@@ -22,6 +22,7 @@ import {
 	cfgHindsightRetainMission,
 	cfgHindsightScoping,
 } from "@oh-my-pi/pi-coding-agent/hindsight/settings";
+import { findDeliveredRecall } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
 import { HindsightRetainQueue, type HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
 import type { AgentSession, AgentSessionEventListener } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -59,6 +60,7 @@ beforeEach(() => {
 	vi.spyOn(HindsightApi.prototype, "createBank").mockResolvedValue({} as never);
 });
 afterEach(async () => {
+	setSystemTime();
 	vi.restoreAllMocks();
 	setAgentDir(originalAgentDir);
 	await agentDir.remove();
@@ -305,19 +307,23 @@ describe("hindsightBackend first-turn injection", () => {
 	});
 
 	it("retries a failed recall on the next turn, adopting only the successful preparation", async () => {
-		const session = await startSession(hsSettings({ "hindsight.mentalModelsEnabled": false }), {
-			sessionId: "s-failed-recall",
-		});
+		const session = await startSession(
+			hsSettings({ "hindsight.mentalModelsEnabled": false, "hindsight.recallCooldownMs": 0 }),
+			{ sessionId: "s-failed-recall" },
+		);
 		vi.spyOn(HindsightApi.prototype, "recall")
 			.mockRejectedValueOnce(new Error("recall request timed out after 30s"))
 			.mockResolvedValue({ results: [{ id: "0", text: "The deploy host is alpha-7." }] } as never);
 
 		const first = await hindsightBackend.beforeAgentStartPrompt?.(session as never, "first prompt");
-		expect(first).toBeUndefined();
+		expect(first?.context).toBeUndefined();
+		expect(typeof first?.commit).toBe("function");
 		expect(state(session).hasRecalledForFirstTurn).toBe(false);
 
 		const second = await hindsightBackend.beforeAgentStartPrompt?.(session as never, "second prompt");
 		expect(second?.context).toContain("alpha-7");
+		expect(state(session).hasRecalledForFirstTurn).toBe(false);
+		expect(first?.commit()).toBe(false);
 		expect(state(session).hasRecalledForFirstTurn).toBe(false);
 		expect(second?.commit()).toBe(true);
 		expect(state(session).hasRecalledForFirstTurn).toBe(true);
@@ -736,6 +742,7 @@ it("delivers a real Hindsight retry after new content without changing the answe
 				"compaction.enabled": false,
 				"hindsight.mentalModelsEnabled": false,
 				"hindsight.autoRetain": false,
+				"hindsight.recallCooldownMs": 0,
 			}),
 			toolNames: ["read"],
 			contextFiles: [],
@@ -755,6 +762,108 @@ it("delivers a real Hindsight retry after new content without changing the answe
 		expect(withoutCacheControl(third.system)).toBe(withoutCacheControl(first.system));
 		expect(continuesCachedPrompt(second, third)).toBe(true);
 	} finally {
+		await session?.dispose();
+		authStorage.close();
+		gateway.restore();
+	}
+}, 30_000);
+
+it("keeps a newer failure paused after a stale first-turn success, then delivers recovery outside the cached prefix", async () => {
+	using dir = TempDir.createSync("@hindsight-cooldown-late-recall-");
+	await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+	const failedAt = Date.parse("2026-01-01T00:00:00.000Z");
+	setSystemTime(failedAt);
+	const entered = Promise.withResolvers<void>();
+	const pending = Promise.withResolvers<RecallResponse>();
+	const started = Promise.withResolvers<void>();
+	const start = hindsightBackend.start;
+	vi.spyOn(hindsightBackend, "start").mockImplementation(async options => {
+		await start.call(hindsightBackend, options);
+		started.resolve();
+	});
+	const recall = vi
+		.spyOn(HindsightApi.prototype, "recall")
+		.mockImplementationOnce(() => {
+			entered.resolve();
+			return pending.promise;
+		})
+		.mockRejectedValueOnce(new Error("memory server unavailable"))
+		.mockResolvedValue({ results: [{ id: "current-host", text: "The current deploy host is beta-9." }] });
+	const gateway = mockGatewayFetch(turn => answer(turn, { cacheWriteTokens: 100 }));
+	const authStorage = createInMemoryAuthStorage();
+	let session: AgentSession | undefined;
+	try {
+		const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
+		const model = modelRegistry.find("anthropic", "claude-opus-5-5");
+		if (!model) throw new Error("Expected the gateway's prefix-bound model");
+		({ session } = await createAgentSession({
+			...gatewaySessionOptions(dir),
+			sessionManager: SessionManager.create(dir.path(), dir.join("sessions")),
+			authStorage,
+			modelRegistry,
+			model,
+			settings: hsSettings({
+				"providers.cacheRetention": "long",
+				"compaction.enabled": false,
+				"hindsight.mentalModelsEnabled": false,
+				"hindsight.autoRetain": false,
+			}),
+			toolNames: ["read"],
+			contextFiles: [],
+			skills: [],
+		}));
+		await started.promise;
+		const runtime = session.getHindsightSessionState();
+		if (!runtime) throw new Error("Expected Hindsight to start");
+		const stale = runtime.beforeAgentStartPrompt("Where was the old deploy host?");
+		await entered.promise;
+		runtime.resetConversationTracking();
+
+		await session.prompt("Where is the current deploy host?");
+		expect(recall).toHaveBeenCalledTimes(2);
+		expect(runtime.hasRecalledForFirstTurn).toBe(true);
+		const afterFailure = session.sessionManager.getBranch();
+		expect(
+			afterFailure.filter(entry => entry.type === "custom" && entry.customType === "memory_recall_failure"),
+		).toEqual([
+			expect.objectContaining({
+				data: expect.objectContaining({ at: failedAt, failures: 1, error: "memory server unavailable" }),
+			}),
+		]);
+
+		pending.resolve({ results: [{ id: "old-host", text: "The old deploy host was alpha-7." }] });
+		expect(await stale).toBeUndefined();
+		expect(session.sessionManager.getBranch()).toEqual(afterFailure);
+
+		setSystemTime(failedAt + runtime.config.recallCooldownMs - 1);
+		await session.prompt("The memory server has recovered, but the pause still runs.");
+		expect(recall).toHaveBeenCalledTimes(2);
+		expect(gateway.requests).toHaveLength(2);
+		for (const request of gateway.requests) {
+			expect(withoutCacheControl(request)).not.toContain("beta-9");
+			expect(withoutCacheControl(request)).not.toContain("alpha-7");
+		}
+
+		setSystemTime(failedAt + runtime.config.recallCooldownMs);
+		await session.prompt("Try the memory server after the pause.");
+		await session.refreshBaseSystemPrompt();
+		await session.prompt("Keep using the recovered memory.");
+		expect(recall).toHaveBeenCalledTimes(3);
+		expect(gateway.requests).toHaveLength(4);
+		const [first, paused, recovered, rebuilt] = gateway.requests;
+		if (!first || !paused || !recovered || !rebuilt) throw new Error("Expected four requests");
+		for (const request of [paused, recovered, rebuilt]) {
+			expect(withoutCacheControl(request.system)).toBe(withoutCacheControl(first.system));
+			expect(withoutCacheControl(request)).not.toContain("alpha-7");
+		}
+		expect(continuesCachedPrompt(first, paused)).toBe(true);
+		expect(continuesCachedPrompt(paused, recovered)).toBe(true);
+		expect(continuesCachedPrompt(recovered, rebuilt)).toBe(true);
+		expect(withoutCacheControl(recovered.messages.slice(paused.messages.length))).toContain("beta-9");
+		expect(findDeliveredRecall(session.sessionManager.getBranchView())).toContain("beta-9");
+		expect(runtime.lastRecallSnippet).toContain("beta-9");
+	} finally {
+		pending.resolve({ results: [] });
 		await session?.dispose();
 		authStorage.close();
 		gateway.restore();

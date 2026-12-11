@@ -26,6 +26,7 @@ import {
 } from "./mental-models";
 import { countUserTurns, extractMessages, retentionStart } from "./transcript";
 import { type DrainResult, HindsightOutbox, type RetainInput } from "./outbox";
+import { RecallFailureWait, recallSkippedNotice } from "./recall-wait";
 
 /** `notice` source of Hindsight recall/retain failures; print mode writes these to stderr. */
 export const HINDSIGHT_NOTICE_SOURCE = "Hindsight";
@@ -45,6 +46,8 @@ const RETAIN_KIND_RANK: Record<RetainKind, number> = { auto: 0, remaining: 1, fo
 interface RecallOutcome {
 	context: string | null;
 	ok: boolean;
+	/** Cause of a failure whose generation is current, as its notice shows it. */
+	failure?: string;
 }
 /**
  * What a subagent alias reads from its parent state: the routing it copies and the
@@ -252,6 +255,7 @@ export interface HindsightConversationTracking {
 	readonly lastRetainedTurn: number;
 	readonly hasRecalledForFirstTurn: boolean;
 	readonly lastRecallSnippet: string | undefined;
+	readonly retryRecallAfterFailure: boolean;
 	readonly lastRetainedMessageIndex: number;
 	readonly cachedTranscript: string;
 	readonly lastRetainedPrefixKey: string;
@@ -299,6 +303,10 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	hasRecalledForFirstTurn: boolean;
 	lastRecallSnippet?: string;
 	#recallGeneration = 0;
+	/** A delivered failed recall may recover later without reopening first-turn injection. */
+	#retryRecallAfterFailure = false;
+	/** Pause after a failed automatic recall (`hindsight.recallCooldownMs`). */
+	readonly #recallWait: RecallFailureWait;
 	/** Cached `<mental_models>` block injected into developer instructions. */
 	mentalModelsSnippet?: string;
 	/** When the current bootstrap/boundary load settled; gates the first-turn race. */
@@ -325,6 +333,10 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		this.config = options.config;
 		this.session = options.session;
 		this.banksSet = options.banksSet;
+		this.#recallWait = new RecallFailureWait(this.config.recallCooldownMs, () => ({
+			sessionManager: this.session.sessionManager,
+			scope: hindsightRecallScope(this.config, this),
+		}));
 		this.lastRetainedTurn = options.lastRetainedTurn ?? 0;
 		this.#lastRetainedMessageIndex = 0;
 		this.#cachedTranscript = "";
@@ -356,6 +368,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		this.lastRetainedTurn = 0;
 		this.hasRecalledForFirstTurn = false;
 		this.lastRecallSnippet = undefined;
+		this.#retryRecallAfterFailure = false;
 		this.#lastRetainedMessageIndex = 0;
 		this.#cachedTranscript = "";
 		this.#lastRetainedPrefixKey = "";
@@ -368,6 +381,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			lastRetainedTurn: this.lastRetainedTurn,
 			hasRecalledForFirstTurn: this.hasRecalledForFirstTurn,
 			lastRecallSnippet: this.lastRecallSnippet,
+			retryRecallAfterFailure: this.#retryRecallAfterFailure,
 			lastRetainedMessageIndex: this.#lastRetainedMessageIndex,
 			cachedTranscript: this.#cachedTranscript,
 			lastRetainedPrefixKey: this.#lastRetainedPrefixKey,
@@ -387,6 +401,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		this.lastRetainedTurn = tracking.lastRetainedTurn;
 		this.hasRecalledForFirstTurn = tracking.hasRecalledForFirstTurn;
 		this.lastRecallSnippet = tracking.lastRecallSnippet;
+		this.#retryRecallAfterFailure = tracking.retryRecallAfterFailure;
 		this.#lastRetainedMessageIndex = tracking.lastRetainedMessageIndex;
 		this.#cachedTranscript = tracking.cachedTranscript;
 		this.#lastRetainedPrefixKey = tracking.lastRetainedPrefixKey;
@@ -444,17 +459,38 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			// A cancelled turn (Esc) is not a failure.
 			if (signal?.aborted) return { context: null, ok: false };
 			const errorText = err instanceof Error ? err.message : String(err);
-			logger.warn("Hindsight: recall failed", { bankId: this.bankId, error: errorText });
 			// A conversation reset or session switch since the request makes its failure stale.
-			if (this.#recallGeneration === generation) {
-				this.session.emitNotice(
-					"warning",
-					`Memory recall failed: ${memoryNoticeErrorText(errorText)}`,
-					HINDSIGHT_NOTICE_SOURCE,
-				);
-			}
-			return { context: null, ok: false };
+			const failure = this.#recallGeneration === generation ? memoryNoticeErrorText(errorText) : undefined;
+			const retryAt = failure !== undefined ? this.#recallWait.retryAtAfterFailure(Date.now()) : undefined;
+			const retryAfter = retryAt !== undefined ? new Date(retryAt).toISOString() : undefined;
+			logger.warn("Hindsight: recall failed", { bankId: this.bankId, error: errorText, retryAfter });
+			if (failure === undefined) return { context: null, ok: false };
+			this.session.emitNotice("warning", `Memory recall failed: ${failure}`, HINDSIGHT_NOTICE_SOURCE);
+			return { context: null, ok: false, failure };
 		}
+	}
+
+	/**
+	 * Whether an automatic recall waits out a recent failure; the first skip of a failure
+	 * in this process logs and notifies, later ones stay quiet.
+	 */
+	#skipRecallAfterFailure(): boolean {
+		const now = Date.now();
+		const skip = this.#recallWait.skip(now);
+		if (!skip) return false;
+		if (skip.first) {
+			// The stored cause comes from the session file, which can hold what the write side removed.
+			const cause = memoryNoticeErrorText(skip.failure.error);
+			logger.warn("Hindsight: recall skipped after a recent failure", {
+				bankId: this.bankId,
+				failedAt: new Date(skip.failure.at).toISOString(),
+				retryAfter: new Date(skip.retryAt).toISOString(),
+				failures: skip.failure.failures,
+				error: cause,
+			});
+			this.session.emitNotice("warning", recallSkippedNotice(skip.retryAt, cause, now), HINDSIGHT_NOTICE_SOURCE);
+		}
+		return true;
 	}
 
 	#sessionSourceTimestamp(): Date | undefined {
@@ -659,7 +695,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			await Promise.race([this.mentalModelsLoadPromise, Bun.sleep(MENTAL_MODEL_FIRST_TURN_DEADLINE_MS)]);
 		}
 
-		if (!this.config.autoRecall || this.hasRecalledForFirstTurn) return undefined;
+		if (signal?.aborted || !this.config.autoRecall || this.hasRecalledForFirstTurn) return undefined;
 
 		const latestPrompt = promptText.trim();
 		if (!latestPrompt) return undefined;
@@ -674,7 +710,47 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				commit: () => this.#commitRecall(generation, persisted.text, false),
 			};
 		}
+		if (this.#skipRecallAfterFailure()) {
+			// A paused first turn consumes injection, but unlike an actual failure does not arm a late retry.
+			return { context: undefined, commit: () => this.#commitRecall(generation, "", false) };
+		}
 
+		const outcome = await this.#recallForPrompt(latestPrompt, generation, signal);
+		if (!outcome) return undefined;
+		const { context, ok } = outcome;
+		// Consume first-turn injection on delivery. Recovery uses the separate late-recall path.
+		if (!ok) return { context: undefined, commit: () => this.#commitRecall(generation, "", false, true) };
+
+		return {
+			context: context ?? undefined,
+			commit: () => this.#commitRecall(generation, context ?? "", true),
+		};
+	}
+
+	/**
+	 * Retries an actual failed turn after its pause, not a first turn merely delivered during
+	 * a pause. The session sends a late success after new content, never in the system prompt.
+	 */
+	async beforeLateRecall(promptText: string, signal?: AbortSignal): Promise<MemoryPromptPreparation | undefined> {
+		if (signal?.aborted || !this.config.autoRecall || !this.#retryRecallAfterFailure) return undefined;
+		const latestPrompt = promptText.trim();
+		if (!latestPrompt || this.#skipRecallAfterFailure()) return undefined;
+		const generation = ++this.#recallGeneration;
+		const outcome = await this.#recallForPrompt(latestPrompt, generation, signal);
+		if (!outcome?.ok) return undefined;
+		return {
+			context: outcome.context ?? undefined,
+			hidden: true,
+			commit: () => this.#commitRecall(generation, outcome.context ?? "", true),
+		};
+	}
+
+	/** Query composition and outcome recording shared by first-turn injection and late recovery. */
+	async #recallForPrompt(
+		latestPrompt: string,
+		generation: number,
+		signal?: AbortSignal,
+	): Promise<RecallOutcome | undefined> {
 		const history = extractMessages(this.session.sessionManager.getEntries());
 		const queryMessages = [...history, { role: "user" as const, content: latestPrompt }];
 		const query = composeRecallQuery(latestPrompt, queryMessages, this.config.recallContextTurns);
@@ -684,24 +760,19 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			this.config.recallMaxQueryChars,
 			HINDSIGHT_RECALL_MAX_QUERY_TOKENS,
 		);
-		const { context, ok } = await this.recallForContext(truncated, signal);
-		// A cancelled turn sends nothing, so the next prompt is still the first turn.
-		if (signal?.aborted) return undefined;
-		// Nothing was adopted on failure. A later turn may retry; the session sends a late success as
-		// a hidden memory-recall message rather than rewriting an answered prompt.
-		if (!ok) return undefined;
-
-		return {
-			context: context ?? undefined,
-			commit: () => this.#commitRecall(generation, context ?? "", true),
-		};
+		const outcome = await this.recallForContext(truncated, signal);
+		// Neither an aborted turn nor a stale success may change a newer failure's pause.
+		if (signal?.aborted || this.#recallGeneration !== generation) return undefined;
+		this.#recallWait.record(outcome, Date.now());
+		return outcome;
 	}
 
 	/** Adopts a first-turn recall unless a newer turn or reset superseded it; `""` means it found nothing. */
-	#commitRecall(generation: number, context: string, persist: boolean): boolean {
+	#commitRecall(generation: number, context: string, persist: boolean, retry = false): boolean {
 		if (this.#recallGeneration !== generation) return false;
 		this.hasRecalledForFirstTurn = true;
 		if (context) this.lastRecallSnippet = context;
+		this.#retryRecallAfterFailure = retry;
 		if (persist) {
 			persistRecall(this.session.sessionManager, hindsightRecallScope(this.config, this), {
 				text: context,
@@ -714,7 +785,9 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	async recallForCompaction(messages: HindsightMessage[], signal?: AbortSignal): Promise<string | undefined> {
 		const lastUser = messages.findLast(m => m.role === "user");
 		if (!lastUser) return undefined;
+		if (this.#skipRecallAfterFailure()) return undefined;
 
+		const generation = this.#recallGeneration;
 		const query = composeRecallQuery(lastUser.content, messages, this.config.recallContextTurns);
 		const truncated = truncateRecallQuery(
 			query,
@@ -722,7 +795,9 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			this.config.recallMaxQueryChars,
 			HINDSIGHT_RECALL_MAX_QUERY_TOKENS,
 		);
-		const { context } = await this.recallForContext(truncated, signal);
+		const { context, ok, failure } = await this.recallForContext(truncated, signal);
+		if (signal?.aborted || this.#recallGeneration !== generation) return undefined;
+		this.#recallWait.record({ ok, failure }, Date.now());
 		return context ?? undefined;
 	}
 

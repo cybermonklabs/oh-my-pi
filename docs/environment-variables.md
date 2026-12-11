@@ -611,8 +611,17 @@ are ignored.
 | `HINDSIGHT_REQUEST_TIMEOUT_MS`     | `hindsight.requestTimeoutMs`    | Integer milliseconds; default `30000`                                             |
 | `HINDSIGHT_REFLECT_TIMEOUT_MS`     | `hindsight.reflectTimeoutMs`    | Integer milliseconds; default `120000`                                            |
 | `HINDSIGHT_RECALL_TIMEOUT_MS`      | `hindsight.recallTimeoutMs`     | Integer milliseconds; default `30000`                                             |
+| `HINDSIGHT_RECALL_COOLDOWN_MS`     | `hindsight.recallCooldownMs`    | Integer milliseconds; default `1800000`; `0` or less turns the pause off          |
 | `HINDSIGHT_RETAIN_TIMEOUT_MS`      | `hindsight.retainTimeoutMs`     | Integer milliseconds; default `60000`                                             |
 | `HINDSIGHT_MENTAL_MODEL_MAX_TOKENS` | `hindsight.mentalModelMaxTokens` | Integer `256`–`8192`; unset by default (each built-in seed keeps its `max_tokens`, `4096`). Applies only when a seed is created |
+
+After a failed automatic Hindsight recall, this cooldown holds first-turn, later-turn recovery,
+and compaction recalls. Further consecutive failures double the pause up to 16 times its initial
+length; a success resets it. The session file preserves the pause across a process restart.
+Explicit `recall` tool calls are not paused. Once the pause ends, a pending recovery may retry
+on a later turn; its result travels as a hidden message on every model, leaving the cached
+system prompt unchanged. Delivering a first turn skipped during an existing pause
+consumes first-turn recall without scheduling recovery of its own.
 
 `PI_NO_PTY` is also set internally when CLI `--no-pty` is used.
 

@@ -104,11 +104,14 @@ export const hindsightBackend: MemoryBackend = {
 		const state = session.getHindsightSessionState();
 		if (!state) return undefined;
 
-		const preparation = await state.beforeAgentStartPrompt(promptText, signal);
+		const preparation = state.hasRecalledForFirstTurn
+			? await state.beforeLateRecall(promptText, signal)
+			: await state.beforeAgentStartPrompt(promptText, signal);
 		if (!preparation) return undefined;
 		return {
 			context: preparation.context,
 			reused: preparation.reused,
+			hidden: preparation.hidden,
 			commit: () => session.getHindsightSessionState() === state && preparation.commit(),
 		};
 	},

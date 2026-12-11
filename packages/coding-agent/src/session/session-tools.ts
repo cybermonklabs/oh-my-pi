@@ -6968,15 +6968,18 @@ export class SessionTools {
 				};
 			}
 			// A recall a system block would carry only by rewriting the cached prompt rides the conversation as a hidden
-			// message (`adoptMemoryRecall`): a reused one the branch delivered that way, even on resume, and a fresh
-			// one after a prefix-bound model answered a prompt sent without it (or while a call sent with that prompt is
-			// in flight), where a new block would have the provider write the whole conversation to its cache again
+			// message (`adoptMemoryRecall`): an explicit late recovery, a reused one the branch delivered that way, even
+			// on resume, and a fresh one after a prefix-bound model answered a prompt sent without it (or while a call
+			// sent with that prompt is in flight), where a new block would rewrite the whole conversation's cache
 			// and drop its replayed thinking. Each request sends it where its context lacks it, and a prompt rebuild
 			// leaves it out of the memory instructions (`recallDelivered`).
-			const hidden = memory.reused
-				? findDeliveredRecall(this.#host.sessionManager.getBranchView(), () => this.#host.memoryRecallScope()) !==
-					undefined
-				: this.#promptBound;
+			const hidden =
+				memory.hidden === true ||
+				(memory.reused
+					? findDeliveredRecall(this.#host.sessionManager.getBranchView(), () =>
+							this.#host.memoryRecallScope(),
+						) !== undefined
+					: this.#promptBound);
 			if (hidden) {
 				return {
 					systemPrompt: this.#baseSystemPrompt,
