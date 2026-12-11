@@ -51,7 +51,13 @@ async function runTwoPrompts(
 		sessionManager: SessionManager.create(tempDir.path(), tempDir.join("sessions")),
 		authStorage,
 		modelRegistry,
-		settings: Settings.isolated({ "providers.cacheRetention": "long" }),
+		// Goal mode declares a standby `goal` tool from the first request, and Auto-QA puts `report_issue` on a roster
+		// without `bash`: with both off, the requests declare the tools these runs name and nothing else.
+		settings: Settings.isolated({
+			"providers.cacheRetention": "long",
+			"goal.enabled": false,
+			"dev.autoqa": false,
+		}),
 		model,
 		toolNames: ["read", "debug"],
 		contextFiles: [],
