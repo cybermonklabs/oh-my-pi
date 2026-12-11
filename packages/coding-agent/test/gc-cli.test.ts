@@ -24,6 +24,7 @@ import {
 	sessionStagingPath,
 	tryAcquireSessionLease,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import * as fsPublication from "@oh-my-pi/pi-natives/fs-publication";
 import {
 	getBlobsDir,
 	getCustomSessionFilesDir,
@@ -1567,8 +1568,12 @@ describe("runGcCommand cold-session archive", () => {
 	test("does not publish a partial restored journal when the rollback destination fails", async () => {
 		const { session, archive } = await writeSessionWithArtifact("rollback-write");
 		const original = await Bun.file(session).bytes();
-		beforeRename((_source, destination) => {
+		// Restored transcripts publish without replacement; fail that real publisher
+		// (before any unsupported-filesystem link fallback) at the session path.
+		const publish = fsPublication.renameNoReplace;
+		spyOn(fsPublication, "renameNoReplace").mockImplementation(async (source, destination) => {
 			if (destination === session) throw new Error("rollback publish failed");
+			return publish(source, destination);
 		});
 		const cpSpy = spyOn(fs, "cp").mockImplementation(async () => {
 			throw new Error("artifact move failed");
