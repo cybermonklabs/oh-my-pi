@@ -20,7 +20,7 @@ import {
 const QUIET_MNEMOPI =
 	"providers:\n  cacheRetention: long\nmnemopi:\n  noEmbeddings: true\n  llmMode: none\n  autoRecall: false\n  autoRetain: false\n";
 
-/** Mnemopi on: its memory tools are mounted as `xd://` devices, as `tools.xdev` (on by default) mounts them. */
+/** Mnemopi on: its memory tools are mounted as tool commands, which `bash` (on by default) runs. */
 const MNEMOPI_ON = `${QUIET_MNEMOPI}memory:\n  backend: mnemopi\n`;
 
 /** {@link MNEMOPI_ON} with memory switched off, which withdraws the memory tools. */
@@ -40,7 +40,7 @@ function toolResultOf(request: MessagesRequest | undefined, toolUseId: string): 
 		.find(block => block.type === "tool_result" && block.tool_use_id === toolUseId);
 }
 
-describe("a memory device a held backend switch disables", () => {
+describe("a memory command a held backend switch disables", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
 	});
@@ -51,15 +51,10 @@ describe("a memory device a held backend switch disables", () => {
 		const overlay = dir.join("overlay.yml");
 		await Bun.write(overlay, MNEMOPI_ON);
 		const settings = await Settings.loadIsolated({ cwd: dir.path(), agentDir: dir.path(), configFiles: [overlay] });
-		// The second request is answered with a call to the `recall` device.
+		// The second request is answered with a `bash` call of the `recall` command.
 		const { requests } = mockGatewayFetch(turn =>
 			turn === 2
-				? toolCallAnswer(
-						turn,
-						"write",
-						{ path: "xd://recall", content: JSON.stringify({ query: "deploy host" }) },
-						{ cacheWriteTokens: 100 },
-					)
+				? toolCallAnswer(turn, "bash", { command: "recall --query 'deploy host'" }, { cacheWriteTokens: 100 })
 				: answer(turn, { cacheWriteTokens: 100 }),
 		);
 		const authStorage = createInMemoryAuthStorage();
@@ -88,17 +83,17 @@ describe("a memory device a held backend switch disables", () => {
 		}
 
 		const [first, withCall, withResult] = requests;
-		if (!first || !withCall || !withResult) throw new Error("Expected the requests around the device call");
-		// Preconditions: the switch is held (the prompt is kept and the system prompt lists `xd://recall`), and the
-		// notice told the model that calls to `recall` are refused.
+		if (!first || !withCall || !withResult) throw new Error("Expected the requests around the command call");
+		// Preconditions: the switch is held (the prompt is kept and the system prompt lists the `recall` command), and
+		// the notice told the model that calls to `recall` are refused.
 		expect(withoutCacheControl(withResult.system)).toBe(withoutCacheControl(first.system));
-		expect(withoutCacheControl(first.system)).toContain("xd://recall");
+		expect(withoutCacheControl(first.system)).toContain("`recall`");
 		expect(textOf(withCall.messages.slice(first.messages.length))).toContain(
 			"calls to them are refused from now on: `retain`, `recall`",
 		);
 
-		// The call is refused with "No such tool: xd://recall", next to a device list that still names `recall`,
-		// instead of the held reason a top-level call to the tool gets.
+		// The command call is refused with the held reason, not reported as a command that is no longer available,
+		// as a top-level call to the tool is.
 		const result = textOf(toolResultOf(withResult, "toolu_2")?.content);
 		expect(result).toContain("`recall` is disabled by a settings change");
 	}, 60_000);

@@ -277,6 +277,32 @@ describe("per-call model advertisement", () => {
 		});
 	});
 
+	it("uses the same committed per-call model advertisement for task and eval before the legacy fallback", async () => {
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [], projectAgentsDir: null });
+		const settings = Settings.isolated({
+			"task.perCallModel": "on",
+			modelRoles: { default: "mock/target" },
+		});
+		const committed = getPerCallModelAdvertisement(settings, undefined, registry);
+		settings.setModelRole("default", "mock/other");
+		const toolSession = {
+			cwd: "/tmp/omp-percallmodel-committed",
+			hasUI: false,
+			settings,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			isToolActive: () => false,
+			advertisedPerCallModels: () => committed,
+			advertisedPerCallModel: () => getPerCallModelAdvertisement(settings, undefined, registry),
+		} as unknown as ToolSession;
+		const task = await TaskTool.create(toolSession);
+		const evalTool = new EvalTool(toolSession);
+		for (const description of [task.description, evalTool.description]) {
+			expect(description).toContain("`mock/target` (default)");
+			expect(description).not.toContain("`mock/other` (default)");
+		}
+	});
+
 	it("keeps the rendered task and eval descriptions byte-stable across a role edit", async () => {
 		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [], projectAgentsDir: null });
 		const settings = Settings.isolated({

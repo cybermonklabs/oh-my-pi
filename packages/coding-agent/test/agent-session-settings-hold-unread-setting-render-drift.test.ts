@@ -1,6 +1,6 @@
 /**
  * A settings change that moves nothing the session's prompt renders (`tui.reactions` in a headless session,
- * `task.maxConcurrency` in a session with no `task` tool, `personality` in a task subagent) must be neither held nor
+ * `task.batch` in a session with no `task` tool, `personality` in a task subagent) must be neither held nor
  * announced. The prompt build also reads state outside the settings on every rebuild (the one git checkout directly
  * under a cwd outside any repository), so a fresh render can differ from the bound prompt for a reason of its own.
  * Such a render does not make the change one the prompt moves with: no hidden settings notice may name it.
@@ -134,9 +134,9 @@ describe("a settings change the prompt does not read while a fresh render differ
 	}, 60_000);
 
 	it("is not announced as held when the build reads it but renders nothing of it", async () => {
-		// The build reads `task.maxConcurrency`, but renders it only in the delegation guidance a session with no
+		// The build reads `task.batch`, but renders it only in the delegation guidance a session with no
 		// `task` tool leaves out.
-		expect(await headlessNotices("task:\n  maxConcurrency: 4\n")).not.toContain(SETTINGS_NOTICE);
+		expect(await headlessNotices("task:\n  batch: false\n")).not.toContain(SETTINGS_NOTICE);
 	}, 60_000);
 
 	it("is not announced as held in a task subagent", async () => {

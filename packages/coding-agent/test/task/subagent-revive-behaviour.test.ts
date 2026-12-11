@@ -21,6 +21,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { formatModelStringWithRouting } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { cfgDisabledProviders } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { rediscoverSkills } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import * as lspModule from "@oh-my-pi/pi-coding-agent/lsp";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
@@ -30,6 +31,7 @@ import { cfgSecretsEnabled } from "@oh-my-pi/pi-coding-agent/secrets/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { buildSessionContextView } from "@oh-my-pi/pi-coding-agent/session/context-view";
 import { CostGate } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
 import { recordSessionActivation } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -1828,3 +1830,157 @@ describe("a nested subagent whose parent is parked, the root session's workspace
 		expect(env?.kernels.calls).toEqual([]);
 	}, 30_000);
 });
+
+it("persists a same-text skill re-point once and restores its new context-view path on cold revival", async () => {
+	const { env, root } = await openTestProcess();
+	const id = "RepointedSkillSources";
+	try {
+		const spawned = await env.spawn(taskSpawn(env, root.toolSession, id));
+		const session = liveSession(id);
+		await session.sessionManager.flush();
+		const before = await sessionInitRecords(spawned.sessionFile);
+		const initial = before.at(-1);
+		const skill = session.skills.find(skill => skill.name === "fixture-skill");
+		if (!initial || !skill) throw new Error("Expected the fixed fixture skill and its spawn record");
+		expect(initial.systemPromptSources).toContainEqual(
+			expect.objectContaining({ kind: "skills", path: skill.filePath }),
+		);
+		const newDir = path.join(env.cwd, ".omp", "skills", "repointed-fixture-skill");
+		const newPath = path.join(newDir, "SKILL.md");
+		await fs.rename(skill.baseDir, newDir);
+		await rediscoverSkills(session.skillRediscoveryHost());
+		expect(session.skills.find(item => item.name === skill.name)?.filePath).toBe(newPath);
+		expect(session.baseSystemPrompt).toEqual(initial.systemPrompt);
+
+		const request = await env.wake(session, id);
+		expect(request.system).toEqual(initial.systemPrompt);
+		await session.sessionManager.flush();
+		const updated = await sessionInitRecords(spawned.sessionFile);
+		expect(updated).toHaveLength(before.length + 1);
+		expect(updated.at(-1)?.systemPrompt).toEqual(initial.systemPrompt);
+		expect(updated.at(-1)?.systemPromptSources).toContainEqual(
+			expect.objectContaining({ kind: "skills", path: newPath }),
+		);
+		expect(updated.at(-1)?.systemPromptSources).not.toContainEqual(
+			expect.objectContaining({ kind: "skills", path: skill.filePath }),
+		);
+		// A fresh render allocates new source records with identical values, not another provenance change.
+		await session.refreshBaseSystemPrompt();
+		await env.wake(session, id);
+		await session.sessionManager.flush();
+		expect(await sessionInitRecords(spawned.sessionFile)).toHaveLength(updated.length);
+		await env.park(id);
+		const cold = await reviveCold(env, id);
+		expect(cold.session.systemPromptSources?.sources).toContainEqual(
+			expect.objectContaining({ kind: "skills", path: newPath }),
+		);
+		const skills = buildSessionContextView(cold.session).categories.find(category => category.id === "skills");
+		expect(skills?.entries.find(entry => entry.label === skill.name)?.path).toBe(newPath);
+	} finally {
+		await env.close();
+	}
+}, 30_000);
+
+it("persists same-text startup skill replacement before the first user message", async () => {
+	const { env, root } = await openTestProcess();
+	const id = "StartupSkillSources";
+	try {
+		const inherited = env.fixtures.skills[0];
+		if (!inherited) throw new Error("Expected the inherited fixture skill");
+		const contributedDir = path.join(env.root, "child-skills");
+		const newPath = path.join(contributedDir, inherited.name, "SKILL.md");
+		await Bun.write(newPath, await Bun.file(inherited.filePath).text());
+		root.preparedExtensions?.push({
+			path: "<inline-child-skills>",
+			resolvedPath: "<inline-child-skills>",
+			scope: "inline",
+			error: null,
+			factory: pi => {
+				pi.on("resources_discover", () => ({ skillPaths: [contributedDir] }));
+			},
+		});
+		await env.spawn(taskSpawn(env, root.toolSession, id, { mergeDiscoveredSkillPaths: true }));
+		const entries = liveSession(id).sessionManager.getEntries();
+		const inits = entries.filter(entry => entry.type === "session_init");
+		expect(inits).toHaveLength(2);
+		expect(inits[1]?.systemPrompt).toEqual(inits[0]?.systemPrompt);
+		expect(inits[0]?.systemPromptSources).toContainEqual(
+			expect.objectContaining({ kind: "skills", path: inherited.filePath }),
+		);
+		expect(inits[1]?.systemPromptSources).toContainEqual(expect.objectContaining({ kind: "skills", path: newPath }));
+		const updatedIndex = entries.indexOf(inits[1]!);
+		const userIndex = entries.findIndex(entry => entry.type === "message" && entry.message.role === "user");
+		expect(userIndex).toBeGreaterThan(updatedIndex);
+	} finally {
+		await env.close();
+	}
+}, 30_000);
+
+it.each([false, true])(
+	"work-pool republish without source metadata retains same-byte attribution and clears changed blocks (%s)",
+	async changedBlocks => {
+		const env = await openReviveEnv();
+		let session: AgentSession | undefined;
+		try {
+			env.respond = () => ({ content: ["done"] });
+			let blocks = ["Rules for the work-pool source-retention regression."];
+			const sources = [
+				{
+					id: "rules",
+					kind: "instruction-files" as const,
+					label: "CONTEXT.md",
+					path: env.fixtures.contextFiles[0]!.path,
+					block: 0,
+					start: 0,
+					end: blocks[0]!.length,
+				},
+			];
+			const manager = SessionManager.create(env.cwd, path.join(env.root, "workpool-sources"));
+			session = new AgentSession({
+				agent: new Agent({
+					initialState: { model: env.spawnModel, systemPrompt: blocks, tools: [] },
+					streamFn: env.spawnModel.stream,
+					convertToLlm,
+				}),
+				sessionManager: manager,
+				settings: env.settings,
+				modelRegistry: env.modelRegistry,
+				rebuildSystemPrompt: async () => ({
+					systemPrompt: blocks,
+					pruneToolDescriptions: false,
+					intentTracing: false,
+				}),
+			});
+			manager.appendSessionInit({
+				systemPrompt: blocks,
+				systemPromptRequestSwitches: {
+					pruneToolDescriptions: session.agent.pruneToolDescriptions,
+					intentTracing: session.agent.intentTracing,
+				},
+				systemPromptSources: sources,
+				task: "Check the source-retention contract.",
+				tools: [],
+			});
+			await manager.ensureOnDisk();
+			await session.prompt("One status line.");
+			expect(session.systemPromptSources).toBeUndefined();
+			expect(manager.getEntries().filter(entry => entry.type === "session_init")).toHaveLength(1);
+			if (changedBlocks) blocks = ["Different rules without replacement source metadata."];
+			const items = [{ id: "source-retention#1", index: 1 }];
+			await session.setWorkPoolYieldItems(items);
+			expect(session.baseSystemPrompt).toEqual(blocks);
+			const sessionFile = manager.getSessionFile();
+			if (!sessionFile) throw new Error("Expected a persisted work-pool session");
+			await session.dispose();
+			const inits = await sessionInitRecords(sessionFile);
+			expect(inits).toHaveLength(2);
+			expect(inits.at(-1)?.systemPrompt).toEqual(blocks);
+			expect(inits.at(-1)?.workPoolYieldItems).toEqual(items);
+			expect(inits.at(-1)?.systemPromptSources).toEqual(changedBlocks ? undefined : sources);
+		} finally {
+			await session?.dispose();
+			await env.close();
+		}
+	},
+	30_000,
+);

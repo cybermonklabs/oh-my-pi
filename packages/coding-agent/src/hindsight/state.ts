@@ -687,8 +687,9 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		const { context, ok } = await this.recallForContext(truncated, signal);
 		// A cancelled turn sends nothing, so the next prompt is still the first turn.
 		if (signal?.aborted) return undefined;
-		// A failed recall still consumes the first turn: a later success would change the cached system prompt (#21424).
-		if (!ok) return { context: undefined, commit: () => this.#commitRecall(generation, "", false) };
+		// Nothing was adopted on failure. A later turn may retry; the session sends a late success as
+		// a hidden memory-recall message rather than rewriting an answered prompt.
+		if (!ok) return undefined;
 
 		return {
 			context: context ?? undefined,

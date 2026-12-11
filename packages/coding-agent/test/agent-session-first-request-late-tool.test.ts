@@ -42,7 +42,7 @@ interface LateToolCase {
 
 const CASES: LateToolCase[] = [
 	{ label: "top-level tool", tool: lookupTool("essential"), marker: "Now available: mcp__docs_lookup." },
-	{ label: "xd:// device", tool: lookupTool("discoverable"), marker: "- xd://mcp__docs_lookup —" },
+	{ label: "tool command", tool: lookupTool("discoverable"), marker: "- `mcp__docs_lookup` —" },
 ];
 
 // An MCP server that answers after the session's first request went out (the first turn waits for discovery only so

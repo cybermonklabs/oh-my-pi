@@ -5,7 +5,7 @@
  * worker's exit does, and revives it cold through the persisted reviver factory; each option of the
  * spawn input inventory then has its own case, so a failure names the option.
  */
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import type { EffectiveExtensionRoots } from "@oh-my-pi/pi-coding-agent/capability/types";
 import { formatModelStringWithRouting } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
@@ -72,7 +72,8 @@ let acceptedDifferencesPrinted = false;
  * parent settings by identity; `session`, the reopened session by its file; `ref`, the claimed registry
  * ref by its id; `tools`, tools by name, label, description, parameters and load mode; `roots`, a provider
  * function by what it returns; `prompt`, the system prompt builder by its output on one default prompt
- * right after the revive; `accepted`, an accepted difference, named and not compared.
+ * right after the revive; `callback`, a build-local function's presence, with its behavior tested below;
+ * `accepted`, an accepted difference, named and not compared.
  */
 type Compare =
 	| "data"
@@ -85,6 +86,7 @@ type Compare =
 	| "tools"
 	| "roots"
 	| "prompt"
+	| "callback"
 	| "accepted";
 
 /**
@@ -230,7 +232,7 @@ const OPTION_COMPARES = {
 	telemetry: "data",
 	mcpTools: "tools",
 	mcpToolScope: "data",
-	syncMCPTools: "data",
+	syncMCPTools: "callback",
 	sessionManager: "session",
 	expectedAgentRef: "ref",
 	// Stored descriptors, built over the live parent's eval kernel.
@@ -302,9 +304,15 @@ function normalized(value: unknown, tags: Tags, seen = new Set<object>()): unkno
 	if (typeof value !== "object" || value === null) return value;
 	if (!isPlainData(value) || seen.has(value)) return tag(value, tags);
 	seen.add(value);
-	if (Array.isArray(value)) return value.map(item => normalized(item, tags, seen));
-	const members = Object.entries(value).filter(([, member]) => member !== undefined);
-	return Object.fromEntries(members.map(([key, member]) => [key, normalized(member, tags, seen)]));
+	const result = Array.isArray(value)
+		? value.map(item => normalized(item, tags, seen))
+		: Object.fromEntries(
+				Object.entries(value)
+					.filter(([, member]) => member !== undefined)
+					.map(([key, member]) => [key, normalized(member, tags, seen)]),
+			);
+	seen.delete(value);
+	return result;
 }
 
 function toolShapes(tools: unknown, tags: Tags): unknown {
@@ -346,6 +354,8 @@ function optionValue(revived: RevivedSubagent, option: OptionName, compare: Comp
 			return normalized(options.extensionRoots?.(), tags);
 		case "prompt":
 			return normalized(revived.prompt, tags);
+		case "callback":
+			return typeof options[option];
 		case "accepted":
 			return undefined;
 	}
@@ -486,6 +496,7 @@ const ROUTES: ParityRoute[] = [
 	},
 	{
 		title: "a vibe worker",
+		settings: { "task.maxRecursionDepth": 2 },
 		// The root's explicit extension root holds an agent (`<root>/agents/*.md`) its own spawns can name.
 		roots: async env => {
 			const explicitRoot = path.join(env.root, "explicit-root");
@@ -785,3 +796,75 @@ describe("builds after the first model call of a revive", () => {
 		expect(newest?.spawnSpec).toEqual(first?.spawnSpec);
 	}, 30_000);
 });
+
+it("warm and cold MCP sync updates only the revived session's scoped tools and catalog", async () => {
+	const env = await openReviveEnv({ "tools.commands": true });
+	const id = "McpSync";
+	const siblingId = "McpSyncSibling";
+	const initialName = "mcp__fixture__initial";
+	const siblingName = "mcp__fixture__sibling";
+	const inventory = (session: RevivedSubagent["session"]) => ({
+		enabled: session.getEnabledToolNames().filter(name => name.startsWith("mcp__fixture__")),
+		mounted: session
+			.getToolCommandEntries()
+			.map(entry => entry.name)
+			.filter(name => name.startsWith("mcp__fixture__")),
+	});
+	try {
+		const root = env.createLiveParent();
+		env.installColdReviver(root);
+		env.mcp.setFixtureTools(["initial"]);
+		for (const agentId of [id, siblingId]) {
+			await env.spawn({ ...spawnerOptions(root.toolSession), ...env.subagentInputs(agentId) });
+			await env.park(agentId);
+		}
+		const sibling = await env.revive(siblingId);
+		const siblingScope = sibling.build.options.mcpToolScope;
+		const syncSibling = sibling.build.options.syncMCPTools;
+		if (siblingScope === undefined || !syncSibling) throw new Error("The sibling has no scoped MCP sync");
+		expect(siblingScope).toBe(sibling.session.sessionManager.getSessionId());
+		env.mcp.setFixtureToolsForScope(siblingScope, ["sibling"]);
+		await syncSibling();
+		const siblingInventory = { enabled: [siblingName], mounted: [siblingName] };
+		expect(inventory(sibling.session)).toEqual(siblingInventory);
+
+		let previousName = initialName;
+		for (const cold of [false, true]) {
+			if (cold) env.dropWarmReviver(id);
+			const revived = await env.revive(id);
+			const { syncMCPTools, mcpToolScope } = revived.build.options;
+			if (mcpToolScope === undefined || !syncMCPTools) throw new Error("The revive has no scoped MCP sync");
+			expect(mcpToolScope).toBe(revived.session.sessionManager.getSessionId());
+			expect(mcpToolScope).not.toBe(siblingScope);
+			const before = { enabled: [previousName], mounted: [previousName] };
+			expect(inventory(revived.session)).toEqual(before);
+			const tool = cold ? "cold" : "warm";
+			const currentName = `mcp__fixture__${tool}`;
+			// No notification can update either session before its own real callback runs.
+			env.mcp.setFixtureToolsForScope(mcpToolScope, [tool]);
+			expect(inventory(revived.session)).toEqual(before);
+			expect(inventory(sibling.session)).toEqual(siblingInventory);
+
+			await syncMCPTools();
+			const after = { enabled: [currentName], mounted: [currentName] };
+			expect(inventory(revived.session)).toEqual(after);
+			expect(inventory(sibling.session)).toEqual(siblingInventory);
+			const ownRequest = await env.wake(revived.session, id);
+			const siblingRequest = await env.wake(sibling.session, siblingId);
+			// A revived prompt may keep its stored blocks; the actual request must still advertise
+			// the changed command through its catalog/notice, never the sibling scope's command.
+			const ownCatalog = JSON.stringify(ownRequest);
+			const siblingCatalog = JSON.stringify(siblingRequest);
+			expect(ownCatalog).toContain(currentName);
+			expect(ownCatalog).not.toContain(siblingName);
+			expect(siblingCatalog).toContain(siblingName);
+			expect(siblingCatalog).not.toContain(currentName);
+			expect(inventory(revived.session)).toEqual(after);
+			expect(inventory(sibling.session)).toEqual(siblingInventory);
+			await env.park(id);
+			previousName = currentName;
+		}
+	} finally {
+		await env.close();
+	}
+}, 30_000);

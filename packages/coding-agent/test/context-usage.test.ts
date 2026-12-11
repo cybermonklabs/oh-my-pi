@@ -27,6 +27,7 @@ import {
 	estimateToolSchemaTokens,
 	getToolSchemaMetadataRevision,
 	invalidateToolSchemaMetadata,
+	promptSourcesForBlocks,
 } from "../src/session/context-usage";
 
 const tokenizer = new Tokenizer();
@@ -419,6 +420,26 @@ describe("computeNonMessageBreakdown skills filtering", () => {
 		expect(computeNonMessageTokens(source, tokenizer)).toBe(
 			tokenizer.countTokens(source.systemPrompt) + b.toolsTokens,
 		);
+	});
+
+	it("keeps only source ranges whose own built blocks still match, without copying an unchanged list", async () => {
+		const built = await session([readTool], [visible]);
+		const range = built.systemPromptSources?.sources.find(source => source.kind === "skills");
+		if (!range) throw new Error("Expected the real prompt builder's skill range");
+		const block = built.systemPrompt[range.block]!;
+		const sources = [
+			{ ...range, id: "first", block: 0 },
+			{ ...range, id: "changed", block: 1 },
+			{ ...range, id: "last", block: 2 },
+		];
+		const metadata = { blocks: [block, block, block], sources };
+		expect(promptSourcesForBlocks([...metadata.blocks], metadata)).toBe(sources);
+		expect(promptSourcesForBlocks([block, "different middle block", block], metadata)).toEqual([
+			sources[0],
+			sources[2],
+		]);
+		expect(promptSourcesForBlocks(["changed", "changed", "changed"], metadata)).toEqual([]);
+		expect(promptSourcesForBlocks(metadata.blocks, undefined)).toBeUndefined();
 	});
 });
 

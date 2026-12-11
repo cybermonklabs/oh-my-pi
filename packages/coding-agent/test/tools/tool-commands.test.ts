@@ -271,6 +271,16 @@ describe("dispatchToolCommand", () => {
 		expect(dispatch).toMatchObject({ tool: "no_such_tool", exitCode: 1 });
 	});
 
+	it("leaves a mounted name with no tool, a command a held settings change disabled, out of the commands it lists", async () => {
+		const state = stateOf([queryTool("kept")], { mounted: ["kept", "held"] });
+
+		const { result } = await dispatchToolCommand(state, "no_such_tool", {}, "call-held-listing");
+
+		const text = result.content.map(part => (part.type === "text" ? part.text : "")).join("");
+		expect(text).toContain("Mounted commands: kept.");
+		expect(text).not.toContain("held");
+	});
+
 	// #12871: a lenient tool owns its refusal, so it receives the raw arguments.
 	it("hands raw arguments to a lenient tool on a schema mismatch, minus forged sentinels", async () => {
 		const execute = vi.fn<AgentTool<typeof querySchema>["execute"]>(async () => ({

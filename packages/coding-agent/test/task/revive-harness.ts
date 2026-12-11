@@ -36,7 +36,6 @@ import type { EvalToolDescriptor, EvalToolInvokeResult } from "@oh-my-pi/pi-codi
 import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
 import type { PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
-import { sessionLocalProtocolOptions } from "@oh-my-pi/pi-coding-agent/internal-urls/context";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { MCPManager, type MCPToolScope } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { AgentLifecycleManager, type AgentReviver } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
@@ -54,6 +53,8 @@ import {
 } from "@oh-my-pi/pi-coding-agent/task/executor";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
+import { spawnRootSessionId } from "@oh-my-pi/pi-coding-agent/task/root-session";
+import { subagentLiveInputs, subagentSpawnerPolicy } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import { type AgentDefinition, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { ContextFileEntry, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import * as toolsModule from "@oh-my-pi/pi-coding-agent/tools";
@@ -395,10 +396,12 @@ export function editStoredSpawnSpecs(
 /** A process MCP manager with no servers, whose tool set a test changes as a server's `tools/list` change would. */
 export class FixtureMcpManager extends MCPManager {
 	#tools: CustomTool<TSchema, MCPToolDetails>[] = [];
+	readonly #fixtureToolsByScope = new Map<MCPToolScope, CustomTool<TSchema, MCPToolDetails>[]>();
 	readonly #listeners = new Set<() => void>();
 
 	override getTools(scope?: MCPToolScope): CustomTool<TSchema, MCPToolDetails>[] {
-		return [...super.getTools(scope), ...this.#tools];
+		const fixtureTools = (scope === undefined ? undefined : this.#fixtureToolsByScope.get(scope)) ?? this.#tools;
+		return [...super.getTools(scope), ...fixtureTools];
 	}
 
 	override addToolsChangedListener(listener: () => void): () => void {
@@ -414,6 +417,14 @@ export class FixtureMcpManager extends MCPManager {
 	setFixtureTools(names: string[]): void {
 		this.#tools = names.map(name => fixtureMcpTool(name));
 		for (const listener of this.#listeners) listener();
+	}
+
+	/** Change what one scope's next explicit sync reads, without emitting a tools-changed notification. */
+	setFixtureToolsForScope(scope: MCPToolScope, names: string[]): void {
+		this.#fixtureToolsByScope.set(
+			scope,
+			names.map(name => fixtureMcpTool(name)),
+		);
 	}
 }
 
@@ -523,43 +534,22 @@ export type SpawnInputs = Pick<
 export function spawnerOptions(session: ToolSession, restrictToolNames = false): SpawnerOptions {
 	const enableMCP = !restrictToolNames && (session.enableMCP ?? true);
 	return {
+		...subagentLiveInputs(session),
+		...subagentSpawnerPolicy(session),
 		cwd: session.cwd,
-		costGate: session.costGate,
-		cyberPolicyClosure: session.cyberPolicyClosure,
-		additionalDirectories: session.additionalDirectories,
-		getApiKey: session.getApiKey,
-		credentialSourceSessionId: session.getCredentialSourceSessionId?.(),
 		taskDepth: session.taskDepth ?? 0,
 		restrictToolNames,
-		allowRestrictedExtensionTools: session.allowRestrictedExtensionTools,
 		// `task.enableLsp` is off by default, so a spawner turns LSP off for its subagent.
 		enableLsp: false,
 		eventBus: session.eventBus,
 		subagentEventBus: session.subagentEventBus,
-		authStorage: session.authStorage,
-		modelRegistry: session.modelRegistry,
-		settings: session.settings,
-		asyncJobManager: session.asyncJobManager,
-		inheritedSessionAgents: session.getSessionAgents?.(),
 		mcpManager: enableMCP ? (session.mcpManager ?? MCPManager.instance()) : undefined,
 		mcpToolScope: session.mcpToolScope,
 		enableMCP,
-		contextFiles: session.contextFiles,
-		noContextFiles: session.noContextFiles,
-		skills: [...(session.skills ?? [])],
-		workspaceTree: session.workspaceTree,
-		promptTemplates: session.promptTemplates,
-		rules: session.rules,
-		extensionRoots: session.effectiveExtensionRoots,
 		preloadedExtensionPaths: restrictToolNames ? [] : session.extensionPaths,
-		preloadedPreparedExtensions: session.preparedExtensions,
 		preloadedCustomToolPaths: restrictToolNames ? [] : session.customToolPaths,
-		localProtocolOptions: sessionLocalProtocolOptions(session),
-		parentArtifactManager: session.getArtifactManager?.() ?? undefined,
-		parentHindsightSessionState: session.getHindsightSessionState?.(),
-		parentMnemopiSessionState: session.getMnemopiSessionState?.(),
-		parentTelemetry: session.getTelemetry?.(),
 		parentAgentId: session.getAgentId?.() ?? MAIN_AGENT_ID,
+		rootSessionId: spawnRootSessionId(session),
 		parentPromptCacheKey: session.getPromptCacheKey?.(),
 		parentServiceTier: session.getServiceTierByFamily ? (session.getServiceTierByFamily() ?? null) : undefined,
 	};
@@ -802,6 +792,7 @@ export class ReviveEnv {
 			hasUI: false,
 			settings,
 			getSessionFile: () => null,
+			getSessionId: () => sessionId,
 			getSessionSpawns: () => "*",
 			getAgentId: () => MAIN_AGENT_ID,
 			taskDepth: 0,

@@ -115,6 +115,7 @@ import type { AgentSessionDisposeOptions, HandedOffJob } from "../session/agent-
 import { type ArtifactManagerApi, writeArtifact } from "../session/artifacts";
 import { ASYNC_RESULT_MESSAGE_TYPE } from "../session/async-job-delivery";
 import type { AuthStorage } from "../session/auth-storage";
+import { promptSourcesForBlocks } from "../session/context-usage";
 import { type CostCapRefusal, CostCapError, type CostGateApi } from "../session/cost-gate";
 import type { CyberPolicyClosureApi } from "../session/cyber-policy-closure";
 import { type ContinuingSubagents, INTERRUPTED_TURN_ERROR } from "../session/exit-diagnostics";
@@ -1501,17 +1502,17 @@ export function compactionThresholdSettings(
  * under, unless `task.enableLsp` opts in: the per-edit writethrough is the cost
  * that setting gates, while the `lsp` tool itself stays available on demand.
  */
-export function subagentLspWritethroughSettings(settings: Settings): Readonly<Record<string, unknown>> | undefined {
+export function subagentLspWritethroughSettings(settings: Settings): Readonly<SubagentOverlayOverrides> | undefined {
 	return cfgTaskEnableLsp.get(settings)
 		? undefined
 		: { "lsp.formatOnWrite": false, "lsp.diagnosticsOnWrite": false, "lsp.diagnosticsOnEdit": false };
 }
 
 /** Overrides for an agent with `memory: false`: no recall, memory tools, or autolearn writes into the bank. */
-export const MEMORY_OFF_SETTINGS: Readonly<Record<string, unknown>> = {
+export const MEMORY_OFF_SETTINGS = {
 	"memory.backend": "off",
 	"autolearn.enabled": false,
-};
+} as const satisfies Readonly<SubagentOverlayOverrides>;
 
 export function createSubagentSettings(
 	baseSettings: SubagentChainSettings,
@@ -1596,6 +1597,11 @@ export const SUBAGENT_OVERLAY_SETTINGS = [
 	"tools.approvalMode",
 	"advisor.enabled",
 	"read.summarize.enabled",
+	"lsp.formatOnWrite",
+	"lsp.diagnosticsOnWrite",
+	"lsp.diagnosticsOnEdit",
+	"memory.backend",
+	"autolearn.enabled",
 	// `installRetryFallbackRole` writes the `subagent:<id>` role through setting handles, so these two are its
 	// handles' ids, each typed as its literal id.
 	cfgModelRoles.id,
@@ -7030,14 +7036,20 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 					// handler can append entries of its own. The session is an argument so
 					// this closure does not capture `session` (see below).
 					persistSessionInit = started => {
+						const prompt = started.agent.state.systemPrompt;
+						const blocksEqual =
+							spawnPromptState !== undefined && Bun.deepEquals(prompt, spawnPromptState.systemPrompt);
+						const sources =
+							promptSourcesForBlocks(prompt, started.systemPromptSources) ??
+							(blocksEqual ? promptSourcesForBlocks(prompt, spawnPromptState?.sources) : undefined);
 						started.sessionManager.appendSessionInit({
 							// Blocks as sent; the session appends a newer session_init whenever a model call's base changes.
-							systemPrompt: started.agent.state.systemPrompt,
+							systemPrompt: prompt,
 							systemPromptRequestSwitches: {
 								pruneToolDescriptions: started.agent.pruneToolDescriptions,
 								intentTracing: started.agent.intentTracing,
 							},
-							systemPromptSources: started.systemPromptSources?.sources,
+							systemPromptSources: sources,
 							task,
 							tools: persistedSubagentTools,
 							mountedTools: mountedToolNames,
@@ -7101,7 +7113,7 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 				// when a `resources_discover` handler contributed a directory, and a
 				// cold-revived session (persisted-revive.ts) replays the latest
 				// `session_init` verbatim: append a newer one when discovery changed the
-				// prompt. `initializeExtensions` runs this inside its startup hold, before
+				// prompt or its source paths. `initializeExtensions` runs this inside its startup hold, before
 				// any held startup send dispatches, and passes the session in.
 				afterStartupDiscovery: started => {
 					const state = started.baseSystemPromptState;
@@ -7111,7 +7123,12 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 						state.pruneToolDescriptions === initial.pruneToolDescriptions &&
 						state.intentTracing === initial.intentTracing &&
 						state.systemPrompt.length === initial.systemPrompt.length &&
-						state.systemPrompt.every((block, index) => block === initial.systemPrompt[index])
+						state.systemPrompt.every((block, index) => block === initial.systemPrompt[index]) &&
+						(state.sources === undefined ||
+							Bun.deepEquals(
+								promptSourcesForBlocks(state.systemPrompt, state.sources),
+								promptSourcesForBlocks(initial.systemPrompt, initial.sources),
+							))
 					) {
 						return;
 					}

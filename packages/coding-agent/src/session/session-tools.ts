@@ -5962,11 +5962,11 @@ export class SessionTools {
 	 * renders, whatever setting it is ({@link #holdMovingChanges}): the prompt and the declarations stay as sent, the
 	 * settings notice names the change, it goes out within five minutes, and calls run as declared. A setting a tool
 	 * definition renders (`tools.maxTimeout` in the `bash` and `eval` descriptions, `task.enableEffort` in the `task`
-	 * schema), or one only the prompt renders (`task.maxConcurrency`), starts no rebuild of its own, so without this
-	 * the next request would send the new definition, or the next rebuild that changes nothing else would send the new
-	 * prompt. A change of a setting the base's build did not read is recorded first, for a later hold whose build
-	 * renders it ({@link #recordUnreadChanges}). Before anything binds the prompt, a change of a setting its build read
-	 * rebuilds it at once instead ({@link #rebuildUnboundPrompt}).
+	 * schema) starts no rebuild of its own, so without this the next request would send the new definition. A
+	 * setting only the prompt renders that no prompt-input listener covers would likewise send the new prompt with
+	 * the next rebuild that changes nothing else. A change of a setting the base's build did not read is recorded
+	 * first, for a later hold whose build renders it ({@link #recordUnreadChanges}). Before anything binds the prompt,
+	 * a change of a setting its build read rebuilds it at once instead ({@link #rebuildUnboundPrompt}).
 	 */
 	holdToolDeclarationChange(settingsChange: readonly SettingChange[]): Promise<void> {
 		this.#recordUnreadChanges(settingsChange);
@@ -6241,7 +6241,7 @@ export class SessionTools {
 	 * - any other moves the prompt only where a build with it set back renders otherwise than `live`: alone, or, for
 	 *   a setting the prompt renders only beside another changed one, when it alone keeps its value now while the
 	 *   others are set back, as {@link #declarationMovers} tells the declarations' movers. A setting the build does
-	 *   not read, or reads and renders nothing of (`task.maxConcurrency` without the `task` tool), moves nothing,
+	 *   not read, or reads and renders nothing of (`task.batch` without the `task` tool), moves nothing,
 	 *   whatever else makes `live` differ from the base. A setting `liveRead` lacks is not set back alone: that build
 	 *   reads every other setting at its value now, so it takes the live build's path, never reads it, and gives `live`.
 	 */

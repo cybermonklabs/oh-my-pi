@@ -18,6 +18,7 @@ import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import pragmaticPersonality from "../../src/prompts/system/personalities/pragmatic.md" with { type: "text" };
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import {
 	answer,
@@ -37,7 +38,7 @@ const OVERLAY =
 const PRAGMATIC = `${OVERLAY}personality: pragmatic\n`;
 
 /** The first line the `pragmatic` personality renders into the system prompt. */
-const PRAGMATIC_TEXT = "Pragmatic, effective senior engineer.";
+const PRAGMATIC_TEXT = pragmaticPersonality.split("\n", 1)[0] ?? "";
 
 /** The opening of the hidden settings notice. */
 const SETTINGS_NOTICE = '<system-notice id="settings">';

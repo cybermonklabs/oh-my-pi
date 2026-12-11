@@ -139,7 +139,10 @@ export function createToolCommandHandler(options: {
 		const tool = special ?? (state ? resolveMountedToolCommand(state, name) : undefined);
 		if (!state || !tool) {
 			onDispatch?.(fallback, index);
-			return { stdout: "", stderr: `${name}: command is no longer available\n`, exitCode: 1 };
+			// A command a held settings change disabled stays installed until the rebuild: a call to it is refused with
+			// the hold's reason, as a direct call to the tool is, not reported as gone.
+			const reason = session.heldToolRefusal?.(name) ?? `${name}: command is no longer available`;
+			return { stdout: "", stderr: `${reason}\n`, exitCode: 1 };
 		}
 		const dispatchState = special ? specialCommandState(state, special) : state;
 

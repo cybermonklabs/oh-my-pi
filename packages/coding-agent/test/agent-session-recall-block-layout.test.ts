@@ -204,8 +204,8 @@ describe("a system prompt whose first-turn recall went out as its last block", (
 		setClock(0);
 		const { requests } = await runProcess(dir, HINDSIGHT_MEMORY, undefined, async (session, reload) => {
 			await session.prompt("first");
-			// The prompt renders `task.maxConcurrency` only with the `task` tool, which this session lacks.
-			await reload(`${HINDSIGHT_MEMORY}task:\n  maxConcurrency: 4\n`);
+			// The prompt renders `task.batch` only with the `task` tool, which this session lacks.
+			await reload(`${HINDSIGHT_MEMORY}task:\n  batch: false\n`);
 			setClock(MINUTE_MS);
 			await session.prompt("after the change");
 			setClock(6 * MINUTE_MS);
@@ -215,7 +215,7 @@ describe("a system prompt whose first-turn recall went out as its last block", (
 		const [first, second, third] = requests;
 		if (!first || !second || !third) throw new Error("Expected three requests");
 		expect(copiesIn(first.system, MEMORY)).toBe(1);
-		expect(textOf(second.messages.slice(first.messages.length))).not.toContain("task.maxConcurrency");
+		expect(textOf(second.messages.slice(first.messages.length))).not.toContain("task.batch");
 		expect(withoutCacheControl(third.system)).toBe(withoutCacheControl(first.system));
 	}, 60_000);
 
@@ -239,7 +239,7 @@ describe("a system prompt whose first-turn recall went out as its last block", (
 			state.rememberScoped(`The deploy host runbook: ${"drain the queue, then rotate the keys. ".repeat(5)}`);
 			state.rememberScoped(`The deploy host checklist: ${"restart the workers, then watch the logs. ".repeat(5)}`);
 			await session.prompt("Where is the deploy host?");
-			await reload(`${memory}task:\n  maxConcurrency: 4\n`);
+			await reload(`${memory}task:\n  batch: false\n`);
 			setClock(MINUTE_MS);
 			await session.prompt("after the change");
 			setClock(6 * MINUTE_MS);
@@ -250,7 +250,7 @@ describe("a system prompt whose first-turn recall went out as its last block", (
 		if (!first || !second || !third) throw new Error("Expected three requests");
 		// Precondition: the first-turn recall, cut to the budget, went out in the system prompt.
 		expect(copiesIn(first.system, "Treat recalled memories as background knowledge")).toBe(1);
-		expect(textOf(second.messages.slice(first.messages.length))).not.toContain("task.maxConcurrency");
+		expect(textOf(second.messages.slice(first.messages.length))).not.toContain("task.batch");
 		expect(withoutCacheControl(third.system)).toBe(withoutCacheControl(first.system));
 	}, 60_000);
 });

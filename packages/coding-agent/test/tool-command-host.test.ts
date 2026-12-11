@@ -205,6 +205,33 @@ describe("createToolCommandHandler", () => {
 		expect(dispatches).toEqual([expect.objectContaining({ tool: "fake", exitCode: 1 })]);
 	});
 
+	it("refuses a command a held settings change disabled with the hold's reason, help included, without executing", async () => {
+		const executed: unknown[] = [];
+		const reason = "`fake` is disabled by a settings change: `fake.enabled`: `true` → `false`.";
+		const session = commandSession([fakeTool(executed)], {
+			heldToolRefusal: name => (name === "fake" ? reason : undefined),
+		});
+		const dispatches: ToolCommandDispatch[] = [];
+		const handler = createToolCommandHandler({
+			session,
+			toolCallId: "call",
+			onDispatch: dispatch => dispatches.push(dispatch),
+		});
+		// The hold took the tool off the registry; the command stays installed until the prompt is rebuilt.
+		session.toolCommands?.tools.delete("fake");
+
+		const run = await handler(request("fake", ["--flag", "v"]));
+		const help = await handler(request("fake", ["--help"]));
+
+		for (const reply of [run, help]) {
+			expect(reply.exitCode).toBe(1);
+			expect(reply.stdout).toBe("");
+			expect(reply.stderr).toBe(`${reason}\n`);
+		}
+		expect(executed).toEqual([]);
+		expect(dispatches.map(dispatch => dispatch.mode)).toEqual(["execute", "help"]);
+	});
+
 	it("runs resolve, reject and propose through the same path and records them", async () => {
 		const invocations: unknown[] = [];
 		const proposals: string[] = [];

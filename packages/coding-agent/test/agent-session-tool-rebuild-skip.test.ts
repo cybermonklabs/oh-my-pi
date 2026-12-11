@@ -798,7 +798,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 	});
 
 	it("never notices catalog tools the rebuild exposes, nor ones unmounted before delivery (#7139)", async () => {
-		const { session, contexts } = newSession({ toolCommands: true, responses: 3, exposeToolCommandCatalog: true });
+		const { session, contexts } = newSession({ toolCommands: true, responses: 4, exposeToolCommandCatalog: true });
 		// The pending add is only marked announced at delivery, so an unmount coalesces it away.
 		await session.refreshMCPTools([FETCH]);
 		await session.refreshMCPTools([]);
@@ -812,6 +812,11 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		await session.refreshBaseSystemPrompt();
 		await session.prompt("third");
 		expect(session.systemPrompt.join("\n")).toContain(FETCH.name);
+		// An unmount whose rebuild renders the catalog without the command needs no notice either.
+		await session.refreshMCPTools([SEARCH]);
+		await session.refreshBaseSystemPrompt();
+		await session.prompt("fourth");
+		expect(session.systemPrompt.join("\n")).not.toContain(FETCH.name);
 		expect(contexts.flatMap(messages => mountNoticesIn(messages))).toEqual([]);
 		expect(noticeMessages(session)).toHaveLength(0);
 	});

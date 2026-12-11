@@ -4,6 +4,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import pragmaticPersonality from "../src/prompts/system/personalities/pragmatic.md" with { type: "text" };
 import { createInMemoryAuthStorage, reloadOverlay } from "./helpers/agent-session-setup";
 import {
 	answer,
@@ -17,9 +18,12 @@ import {
 /** One-hour cache entries. */
 const LONG_ENTRIES = "providers:\n  cacheRetention: long\n";
 
-// `task.maxConcurrency` renders into the system prompt ("Max N concurrent subagents") and no listener rebuilds the
-// prompt for it. Changed before the first request, nothing is cached and nothing binds the prompt yet: the change
-// belongs in the prompt the first request sends, not in one a later rebuild sends after the first reply bound it.
+/** The first line the `pragmatic` personality renders into the system prompt. */
+const PRAGMATIC_TEXT = pragmaticPersonality.split("\n", 1)[0] ?? "";
+
+// `personality` renders into the system prompt only (it moves no tool definition). Changed before the first request,
+// nothing is cached and nothing binds the prompt yet: the change belongs in the prompt the first request sends, not
+// in one a later rebuild sends after the first reply bound it.
 describe("a configuration reload of a setting only the system prompt renders, before the first request", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
@@ -52,7 +56,8 @@ describe("a configuration reload of a setting only the system prompt renders, be
 			skills: [],
 		});
 		try {
-			await reloadOverlay({ session, settings, overlay }, `${LONG_ENTRIES}task:\n  maxConcurrency: 3\n`, [
+			await reloadOverlay({ session, settings, overlay }, `${LONG_ENTRIES}personality: pragmatic\n`, [
+				"refreshBaseSystemPrompt",
 				"holdToolDeclarationChange",
 			]);
 			await session.prompt("first");
@@ -68,7 +73,7 @@ describe("a configuration reload of a setting only the system prompt renders, be
 		const [first, second] = gateway.requests;
 		if (!first || !second) throw new Error("Expected two requests");
 		// The first request already carries the setting as now set.
-		expect(textOf(first.system)).toContain("Max 3 concurrent subagents");
+		expect(textOf(first.system)).toContain(PRAGMATIC_TEXT);
 		// The prompt the first reply bound stays: a new one would rewrite the whole cached prompt a moment after its
 		// first write.
 		expect(withoutCacheControl(second.system)).toBe(withoutCacheControl(first.system));

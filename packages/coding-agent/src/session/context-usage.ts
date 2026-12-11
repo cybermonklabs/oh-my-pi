@@ -167,6 +167,25 @@ export interface SystemPromptSources {
 	readonly sources: readonly SystemPromptSource[];
 }
 
+/** Keep only ranges paired with unchanged blocks; reuse the list when every range still applies. */
+export function promptSourcesForBlocks(
+	effective: readonly (string | undefined)[],
+	metadata: SystemPromptSources | undefined,
+): readonly SystemPromptSource[] | undefined {
+	if (!metadata) return undefined;
+	if (effective === metadata.blocks) return metadata.sources;
+	let kept: SystemPromptSource[] | undefined;
+	for (let index = 0; index < metadata.sources.length; index++) {
+		const source = metadata.sources[index]!;
+		if (effective[source.block] !== metadata.blocks[source.block]) {
+			kept ??= metadata.sources.slice(0, index);
+		} else {
+			kept?.push(source);
+		}
+	}
+	return kept ?? metadata.sources;
+}
+
 /** Attribution of built sources in an effective system prompt. */
 export interface PromptSourceClaims {
 	/** Sources of each block the effective prompt holds unchanged at its built index, in block order. */

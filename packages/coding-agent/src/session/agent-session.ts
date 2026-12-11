@@ -262,7 +262,7 @@ import { getMnemopiSessionState, type MnemopiSessionState, setMnemopiSessionStat
 import { MAGIC_KEYWORDS, type MagicKeywordContext, type MagicKeywordId } from "../modes/magic-keywords";
 import { containsMagicKeyword } from "./magic-keywords";
 import { parseTurnBudget } from "../modes/turn-budget";
-import { computeNonMessageTokens, type SystemPromptSources } from "./context-usage";
+import { computeNonMessageTokens, promptSourcesForBlocks, type SystemPromptSources } from "./context-usage";
 import { type PlanApprovalDetails, resolveApprovedPlan } from "../plan-mode/approved-plan";
 import { listPlanFiles, readPlanFile, resolvePlanFilePath } from "../plan-mode/plan-files";
 import { loadOverallPlanReference } from "../plan-mode/plan-handoff";
@@ -633,7 +633,6 @@ import type { SessionObserverRegistry } from "../task/session-observer-registry"
 import {
 	type BasePromptRebuildOptions,
 	type BaseSystemPromptState,
-	type CommittedPromptRequestSwitches,
 	customMessagesByType,
 	customMessagesOf,
 	promptDigestOfEntry,
@@ -964,6 +963,7 @@ function historyRevision(messages: readonly AgentMessage[], length: number): num
 }
 
 /**
+ * `level` as the cached prefix tells thinking levels apart on `model`, read on the model its requests go out as
  * ({@link wireModel}, in the Kimi Code API format `kimiApiFormat` they go out in: a wrapper transport's inner model, as
  * Factory Droid's Responses route for its GPT models): where that model takes the level per message (Anthropic's
  * per-message effort, {@link takesPerMessageEffort}; an OpenAI `configuration_update`, which only the Responses and
@@ -3429,7 +3429,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// session's record and the call's digests follow what the request sends.
 			this.#providerFallbacks.sync();
 			const requestSwitches = this.#tools.recordPrimaryModelCall(prompt);
-			this.#recordModelCallSystemPrompt(prompt, requestSwitches);
+			this.#recordModelCallSystemPrompt(prompt, {
+				...requestSwitches,
+				sources: this.#tools.baseSystemPromptState.sources,
+			});
 		});
 		this.#secrets =
 			config.secrets ??
@@ -8441,7 +8444,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#sessionChangeCallbacks.clear();
 		this.#secrets.dispose();
 		const withheldPromptBuild = this.#tools.withheldPromptBuildState;
-		if (withheldPromptBuild) this.#recordModelCallSystemPrompt(withheldPromptBuild.systemPrompt, withheldPromptBuild);
+		if (withheldPromptBuild) {
+			this.#recordModelCallSystemPrompt(withheldPromptBuild.systemPrompt, withheldPromptBuild);
+		}
 
 		// Event handlers can reopen the append writer while they persist their
 		// terminal message; that pipeline has drained (or hit the deadline).
@@ -9006,8 +9011,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * The tools the session has once the change its base withholds goes out, at the top level (`active`) or under
-	 * `xd://` (`mounted`); its own while it withholds none ({@link SessionTools.toolSetAfterHold}). A `/tan` clone starts
+	 * The tools the session has once the change its base withholds goes out, at the top level (`active`) or as
+	 * tool commands (`mounted`); its own while it withholds none ({@link SessionTools.toolSetAfterHold}). A `/tan` clone starts
 	 * with them, the tools the build it sends lists.
 	 */
 	toolSetAfterHold(): { enabled: string[]; active: string[]; mounted: string[] } {
@@ -9015,13 +9020,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Keeps a subagent transcript's latest `session_init` on the base prompt, exact request switches and work-pool
-	 * yield items its model calls are built from, appending a newer one when they change: signed thinking is
-	 * bound to the system prompt and tools, so cold revival must replay them. A per-turn override is
-	 * stored as the base its hook was given, since the revived turn re-runs the hook. Transcripts
-	 * without a `session_init` are left alone.
+	 * Keeps a subagent transcript's latest `session_init` on the base prompt, the source ranges and exact request
+	 * switches of the build those blocks come from, and work-pool yield items its model calls are built from,
+	 * appending a newer one when they change: signed thinking is bound to the system prompt and tools, so cold
+	 * revival must replay them. A per-turn override is stored as the base its hook was given, since the revived turn
+	 * re-runs the hook. Transcripts without a `session_init` are left alone. `state.sources` is the ranges of
+	 * `prompt`, the committed base's or a withheld build's own, never one for the other.
 	 */
-	#recordModelCallSystemPrompt(prompt: string[], requestSwitches: CommittedPromptRequestSwitches): void {
+	#recordModelCallSystemPrompt(
+		prompt: string[],
+		state: Pick<BaseSystemPromptState, "sources" | "pruneToolDescriptions" | "intentTracing">,
+	): void {
 		const sessionFile = this.sessionManager.getSessionFile();
 		let cached = this.#sessionInit;
 		if (!cached || cached.sessionFile !== sessionFile) {
@@ -9033,11 +9042,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const base = this.#tools.baseOfSystemPrompt(prompt);
 		const items = this.#workPoolYieldItems;
 		const persistedItems = init.workPoolYieldItems ?? [];
+		const blocksEqual =
+			base.length === init.systemPrompt.length && base.every((block, index) => block === init.systemPrompt[index]);
+		const sources = promptSourcesForBlocks(base, state.sources);
 		if (
-			base.length === init.systemPrompt.length &&
-			base.every((block, index) => block === init.systemPrompt[index]) &&
-			init.systemPromptRequestSwitches?.pruneToolDescriptions === requestSwitches.pruneToolDescriptions &&
-			init.systemPromptRequestSwitches.intentTracing === requestSwitches.intentTracing &&
+			blocksEqual &&
+			(sources === undefined || Bun.deepEquals(sources, init.systemPromptSources)) &&
+			init.systemPromptRequestSwitches?.pruneToolDescriptions === state.pruneToolDescriptions &&
+			init.systemPromptRequestSwitches.intentTracing === state.intentTracing &&
 			items.length === persistedItems.length &&
 			items.every(
 				(item, index) => item.id === persistedItems[index]?.id && item.index === persistedItems[index]?.index,
@@ -9049,10 +9061,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			...init,
 			systemPrompt: base,
 			systemPromptRequestSwitches: {
-				pruneToolDescriptions: requestSwitches.pruneToolDescriptions,
-				intentTracing: requestSwitches.intentTracing,
+				pruneToolDescriptions: state.pruneToolDescriptions,
+				intentTracing: state.intentTracing,
 			},
-			systemPromptSources: this.#tools.baseSystemPromptState.sources?.sources,
+			systemPromptSources: sources ?? (blocksEqual ? init.systemPromptSources : undefined),
 			workPoolYieldItems: items.length > 0 ? [...items] : undefined,
 		};
 		this.sessionManager.appendSessionInit(cached.init);
@@ -9099,7 +9111,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Why a call to the tool or `xd://` device `name` is refused while a held settings change keeps it listed
+	 * Why a call to the tool or mounted command `name` is refused while a held settings change keeps it listed
 	 * ({@link SessionTools.heldToolRefusal}); undefined when calls to it run.
 	 */
 	heldToolRefusal(name: string): string | undefined {
@@ -9404,7 +9416,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *   never carried one, such as one an extension started before any prompt, gets none, as the prompt path adds
 	 *   them at each prompt ({@link #branchCarriesCustomMessage}, {@link #branchCarriesVibeModeNote});
 	 * - the notices of what changed since the prompt the model holds that the context no longer tells it, the top-level
-	 *   tools and `xd://` devices included ({@link SessionTools.missingContextNotices}).
+	 *   tools and mounted tool commands included ({@link SessionTools.missingContextNotices}).
 	 * The call sends them after its newest content, and later calls replay them from there.
 	 */
 	async #missingContextMessages(context: AgentContext): Promise<AgentMessage[]> {
