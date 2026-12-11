@@ -1176,8 +1176,9 @@ impl Process {
 	/// and the root, then optionally waits up to `graceful_ms` for the tree to
 	/// exit before escalating to `KILL_SIGNAL`. Pass `graceful_ms < 0` to skip
 	/// the wait entirely (the polite signal is still emitted). The polite wave
-	/// is sent even when `ct` has already fired. Returns `true` when the tree
-	/// has exited by the end of the hard wave's wait window.
+	/// is sent even when `ct` has already fired. Cancellation during the grace
+	/// wait returns its error before the hard wave is sent. Otherwise returns
+	/// `true` when the tree has exited by the hard wave's wait window.
 	///
 	/// On Linux each wave stops a tree in a process group of its own, top-down,
 	/// before it reads it, and resumes it once signalled, so a process cannot
@@ -1185,10 +1186,10 @@ impl Process {
 	/// outlive the termination, moved to init when its parent died. A stopped
 	/// process that blocks the wave's signal is stepped until it unblocks it,
 	/// so a child it forks in that window (dash blocks every signal around
-	/// each vfork) is read too; stepping one process ends after 100 ms, so a
-	/// process that blocks the signal and sleeps or runs longer than that
-	/// before it forks still leaves its child running, and one that waits for
-	/// the signal with it blocked (tini) takes those 100 ms. Where no signal
+	/// each vfork) is read too; stepping one process ends after 100 ms of wall
+	/// time, including time waiting for a CPU. A process that keeps the signal
+	/// blocked longer can therefore fork after the walk resumes it. One that
+	/// waits with the signal blocked (tini) takes those 100 ms. Where no signal
 	/// masks are shown (gVisor), a stopped process is read as it is, so one
 	/// stopped while it blocks the signal forks on after the wave resumes it
 	/// until it unblocks the signal, and those children outlive the

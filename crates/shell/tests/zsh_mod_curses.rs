@@ -37,6 +37,21 @@ const DRAWN: &str = "\x1b]9999;drawn\x07";
 /// The script line that prints [`DRAWN`].
 const PRINT_DRAWN: &str = "print -rn -- $'\\e]9999;drawn\\a'";
 
+/// Printed after `zcurses input` takes its key and finishes its drawing.
+const DONE: &str = "\x1b]9999;done\x07";
+const PRINT_DONE: &str = "print -rn -- $'\\e]9999;done\\a'";
+
+/// Let input's later drawing reach the screen before typing its key.
+fn settle(pty: &mut Pty, quiet: std::time::Duration) -> io::Result<()> {
+	let deadline = std::time::Instant::now() + TIMEOUT;
+	while pty.read_some(quiet).is_ok() {
+		if std::time::Instant::now() >= deadline {
+			return Err(io::Error::new(io::ErrorKind::TimedOut, "the screen never went quiet"));
+		}
+	}
+	Ok(())
+}
+
 /// Windows, a border, attributes, colors and wide characters, shown while
 /// `zcurses input` waits.
 #[test]
@@ -87,12 +102,16 @@ zcurses refresh
 zcurses touch w
 zcurses refresh w
 {PRINT_DRAWN}
-zcurses input w"
+zcurses input w
+{PRINT_DONE}"
 	);
 	let Some((obash, zsh)) = both(&script, |pty| {
 		pty.wait_screen_contains("colors=", TIMEOUT)?;
 		pty.write("\r")?;
-		pty.read_until(DRAWN, TIMEOUT).map(drop)
+		pty.read_until(DRAWN, TIMEOUT)?;
+		settle(pty, std::time::Duration::from_millis(300))?;
+		pty.write("q")?;
+		pty.read_until(DONE, TIMEOUT).map(drop)
 	})?
 	else {
 		return Ok(());

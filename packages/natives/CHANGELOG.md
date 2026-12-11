@@ -15,6 +15,14 @@
 
 ### Fixed
 
+- The embedded bash shell now discards a declaration command when its quoted array value cannot be parsed, reports the `array assign` input and source line, and preserves bash's POSIX and `set -e` exit rules
+- `unset` in the embedded bash shell removes prefix-assignment temporaries, revealing the variable underneath, while preserving real locals and zsh's scoped-binding rules
+- Forked bash compound commands run their own EXIT traps only for the command kinds and pipeline/background combinations where bash runs them
+- A subshell whose final operation reports a fatal expansion error now finishes after its diagnostic is written, including when stderr is a pipe, socket or terminal
+- A negated compound command whose own redirection fails now returns status 1, and subshell redirection failures populate `PIPESTATUS` as in bash
+- An arithmetic `for` header error now ends only that loop, allowing commands after it to run
+- Linux process waits, process-group signalling and X11 input-device ownership now keep treating a process as live when its leader thread exited but other threads remain
+- Git configuration booleans now accept `INT_MIN` and its `k`/`m`/`g` forms as git 2.50 and later do
 - Fixed writes by the bash tool's shell and its built-in utilities to a full pipe, FIFO or terminal waiting in the kernel on a thread that the rest of the shell needs, so that nothing else on that thread ran until the reader made room. Under gVisor (GKE Sandbox) a pipe reports room with one byte free, and a write of at most 4 KiB then waited until all of it fitted; on any system a status line or a utility's help text written to a full output pipe could do the same. These writes no longer wait on those threads on any platform: on Linux a pipe is written through a non-blocking reopen of it, and every other such write (macOS, Windows, terminals and sockets) goes to a writer thread of the descriptor's own or to the blocking pool; a write whose descriptor cannot be duplicated fails with that error and never waits on those threads
 - Fixed the embedded shell losing up to 64 KiB written through a zsh multios redirection (`{ ... } >&1 >/dev/null`, `exec >&1 >/dev/null`) by `syswrite`, `sysread -o` or a builtin whose output went out at once: the tee only queued the bytes, the writer counted them as written, and the queue was dropped when the redirection or the run ended. Each write through the tee now ends once every target of the tee has it
 - `rm -r` keeps an empty directory swapped in after it checked the operand or a subdirectory, reporting `Not a directory` without `-f` and keeping it silently with `-f`

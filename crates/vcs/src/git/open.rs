@@ -315,7 +315,11 @@ fn git_env_bool(name: &str, value: &OsStr) -> Result<bool> {
 }
 
 /// Match `git_parse_int`: strtoimax's whitespace/sign/radix, binary units, and
-/// int bounds.
+/// `INT_MIN..=INT_MAX` bounds, as git reads them since 2.50.0.
+///
+/// Older git versions refuse `INT_MIN` when they read their configuration.
+/// This uses the newer bound without running git to choose its semantics;
+/// an older git still reports its own refusal when invoked.
 fn git_parse_int(value: &str) -> Option<i64> {
 	let unsigned = value.trim_start_matches([' ', '\t', '\n', '\u{b}', '\u{c}', '\r']);
 	let (negative, unsigned) = match unsigned.as_bytes().first() {
@@ -351,8 +355,8 @@ fn git_parse_int(value: &str) -> Option<i64> {
 		"g" | "G" => 1 << 30,
 		_ => return None,
 	};
-	let max = i64::from(i32::MAX);
-	if (number < 0 && -max / factor > number) || (number > 0 && max / factor < number) {
+	let (min, max) = (i64::from(i32::MIN), i64::from(i32::MAX));
+	if (number < 0 && min / factor > number) || (number > 0 && max / factor < number) {
 		return None;
 	}
 	Some(number * factor)
@@ -419,13 +423,19 @@ mod tests {
 		("1x", None),
 		("2g", None),
 		("2147483648", None),
-		("-2147483648", None),
+		("-2147483649", None),
+		("-2097153k", None),
 		("99999999999999999999", None),
 	];
 
+	/// Git 2.50.0 and later accept INT_MIN in each supported unit.
+	const INT_MIN_CASES: &[&str] = &["-2147483648", "-2097152k", "-2048m", "-2g"];
+	const INT_MIN_SINCE: (u32, u32) = (2, 50);
+
 	#[test]
 	fn git_env_bool_reads_each_class_as_git_does() {
-		for &(value, expected) in NOSYSTEM_CASES {
+		let int_min = INT_MIN_CASES.iter().map(|&value| (value, Some(true)));
+		for (value, expected) in NOSYSTEM_CASES.iter().copied().chain(int_min) {
 			let parsed = git_env_bool("GIT_CONFIG_NOSYSTEM", value.as_ref());
 			match expected {
 				Some(expected) => {
@@ -444,7 +454,12 @@ mod tests {
 		let temp = tempfile::tempdir().unwrap();
 		let system = temp.path().join("system-gitconfig");
 		fs::write(&system, "[probe]\n\tsystem = read\n").unwrap();
-		for &(value, expected) in NOSYSTEM_CASES {
+		let version = Command::new("git").arg("--version").output().unwrap();
+		assert!(version.status.success(), "git --version: {version:?}");
+		let version = git_version(&String::from_utf8_lossy(&version.stdout));
+		let int_min = (version >= INT_MIN_SINCE).then_some(true);
+		let int_min = INT_MIN_CASES.iter().map(|&value| (value, int_min));
+		for (value, expected) in NOSYSTEM_CASES.iter().copied().chain(int_min) {
 			let output = Command::new("git")
 				.args(["config", "--list"])
 				.current_dir(temp.path())
@@ -461,8 +476,32 @@ mod tests {
 			} else {
 				None
 			};
-			assert_eq!(git, expected, "GIT_CONFIG_NOSYSTEM={value:?}");
+			assert_eq!(git, expected, "GIT_CONFIG_NOSYSTEM={value:?} with git {version:?}");
 		}
+	}
+
+	/// The `(major, minor)` release of a `git --version` answer.
+	fn git_version(answer: &str) -> (u32, u32) {
+		let numbers = answer.trim().strip_prefix("git version ");
+		let parsed = numbers.and_then(|numbers| {
+			let mut numbers = numbers.split(['.', ' ']).map(str::parse);
+			Some((numbers.next()?.ok()?, numbers.next()?.ok()?))
+		});
+		parsed.unwrap_or_else(|| panic!("not a git version: {answer:?}"))
+	}
+
+	#[test]
+	fn git_version_reads_each_release_form() {
+		assert_eq!(git_version("git version 2.43.0\n"), (2, 43));
+		assert_eq!(git_version("git version 2.39.5 (Apple Git-154)\n"), (2, 39));
+		assert_eq!(git_version("git version 2.47.1.windows.1\n"), (2, 47));
+		assert_eq!(git_version("git version 2.50.0.rc0\n"), (2, 50));
+	}
+
+	#[test]
+	#[should_panic(expected = "not a git version")]
+	fn git_version_refuses_an_answer_without_one() {
+		git_version("git: command not found\n");
 	}
 
 	#[test]
@@ -490,6 +529,25 @@ mod tests {
 				global_override: GlobalConfigOverride::Absent,
 			}),
 			permissions::Config { system: false, ..permissions::Config::all() }
+		);
+	}
+
+	#[test]
+	fn set_global_drops_the_home_scopes() {
+		let read = |global_override: GlobalConfigOverride| {
+			ConfigScopes { system: true, global_override }
+				.apply(open_options_with(Permission::Deny), || Some("/system-gitconfig".into()))
+				.permissions
+				.config
+		};
+		let without_home =
+			permissions::Config { git: false, user: false, ..permissions::Config::all() };
+		assert_eq!(read(GlobalConfigOverride::Disabled), without_home);
+		// The explicit global file takes the system slot, moving system
+		// configuration to the installation slot read with `git_binary`.
+		assert_eq!(
+			read(GlobalConfigOverride::File("/global-gitconfig".into())),
+			permissions::Config { git_binary: true, ..without_home }
 		);
 	}
 

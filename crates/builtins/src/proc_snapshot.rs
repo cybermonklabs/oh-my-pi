@@ -481,6 +481,10 @@ mod proc_snapshot {
 			self.stat.comm.clone()
 		}
 
+		/// Whether the process still runs. A leader that reads `Z` with
+		/// `num_threads` above one exited before another thread of its
+		/// process. Linux and gVisor count the exited leader and every thread
+		/// not yet released, including threads exiting or held by a tracer.
 		pub fn status(&self) -> ProcessStatus {
 			match read_stat(self.pid) {
 				Some(stat) if still_runs(&stat, self.stat.start_time) => ProcessStatus::Running,
@@ -615,14 +619,13 @@ mod proc_snapshot {
 		stat.start_time == start_time && !has_exited(stat)
 	}
 
-	/// Whether the process that `stat` reads has exited. A zombie (`Z`) has
-	/// exited, and so has a process in state `X` (dead): its parent's wait took
-	/// the zombie, or nobody waits for it, and it is being released
-	/// (`task_state_array` in fs/proc/array.c; `wait_task_zombie` and
-	/// `exit_notify` in kernel/exit.c). gVisor writes `X (dead)` for its dead
-	/// tasks too (pkg/sentry/kernel/task_sched.go).
+	/// Whether the whole process has exited. `Z` with more than one thread
+	/// is an exited leader of a process that still runs. `X` is dead
+	/// regardless of the thread count (`task_state_array` in fs/proc/array.c;
+	/// `wait_task_zombie` and `exit_notify` in kernel/exit.c). gVisor uses
+	/// `X (dead)` for its dead tasks too (pkg/sentry/kernel/task_sched.go).
 	const fn has_exited(stat: &Stat) -> bool {
-		matches!(stat.state, 'Z' | 'X')
+		stat.state == 'X' || (stat.state == 'Z' && stat.threads <= 1)
 	}
 
 	fn status_ids(pid: i32, prefix: &str) -> Option<(u32, u32)> {

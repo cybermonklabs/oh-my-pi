@@ -456,3 +456,47 @@ fn a_handler_while_the_listing_question_waits_redraws_as_zsh() {
 	same_steps(rc, &[Step::AsksThenHandler("echo \x18q\x01\x18q\x1bx\r")]);
 	same_steps("", &[Step::AsksThenHandler("echo x\x1bx\x04")]);
 }
+
+/// Exercise the editor's default terminal-only wait, without the harness's
+/// `zle -F` handler. Restore it after the step to read the completed screen.
+fn without_the_handler(rc: &str, step: impl Fn(&mut Pty) -> io::Result<()>) {
+	let (ours, real) = match screens(rc, |pty| {
+		pty.type_keys("zle -F $_zle_sync_fd; print -r -- NO''HANDLER\r", KEY)?;
+		pty.read_until("NOHANDLER", TIMEOUT)?;
+		pty_support::wait_blocked(pty.pid());
+		step(pty)?;
+		pty_support::wait_blocked(pty.pid());
+		pty.type_keys("\x15zle -F $_zle_sync_fd _zle_sync\r", KEY)?;
+		pty.zle_sync(TIMEOUT)
+	}) {
+		Ok(s) => s,
+		Err(e) => panic!("pty session failed: {e}"),
+	};
+	if let Some(real) = real {
+		assert_eq!(ours, real, "obash screen:\n{ours}\n--- zsh screen:\n{real}");
+	}
+}
+
+/// The question and listing work without an installed handler.
+#[test]
+fn a_long_listing_question_with_no_handler() {
+	let rc =
+		"LISTMAX=5\n_lm() { compadd word{01..60} }\nzle -C lm complete-word _lm\nbindkey '^T' lm\n";
+	without_the_handler(rc, |pty| {
+		pty.type_keys(": word\x14", KEY)?;
+		pty.wait_screen_contains(" lines)?", TIMEOUT)?;
+		pty_support::wait_blocked(pty.pid());
+		pty.type_keys("y", KEY)?;
+		pty.wait_screen_contains("word60", TIMEOUT)
+	});
+}
+
+/// A key that also starts a longer sequence runs once KEYTIMEOUT passes.
+#[test]
+fn keytimeout_with_no_handler() {
+	let rc = "w() { zle -M fired }\nzle -N w\nbindkey '^X' w\n";
+	without_the_handler(rc, |pty| {
+		pty.type_keys("echo x\x18", KEY)?;
+		pty.wait_screen_contains("fired", TIMEOUT)
+	});
+}

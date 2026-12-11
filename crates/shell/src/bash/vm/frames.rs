@@ -60,7 +60,7 @@ use crate::bash::{
 /// Raised with every change to it (a field of a serialized type, an enum
 /// variant), and when [`IntrinsicId`](crate::bash::ids::IntrinsicId) gains
 /// a variant: an exec target holds it by index.
-pub const FRAMES_VERSION: u32 = 41;
+pub const FRAMES_VERSION: u32 = 42;
 
 const MAGIC: [u8; 4] = *b"OBF1";
 
@@ -275,9 +275,9 @@ struct ProcImage {
 	pending_traps: SigSet,
 	stopped:       bool,
 	transient:     bool,
-	/// This vproc's EXIT trap has already been started (a forked subshell
-	/// has no `Run` to keep the flag on).
-	exit_trap_run: bool,
+	/// The fork's EXIT trap is still due; false after it starts and for
+	/// compounds bash ends with `sh_exit`.
+	exit_trap_due: bool,
 	procsubs:      Vec<(u32, i32)>,
 	coprocs:       Vec<super::proc::Coproc>,
 	restore_opts:  Vec<BString>,
@@ -290,6 +290,10 @@ struct ProcImage {
 	/// trap action that runs after the restore still names the trapped
 	/// command.
 	command:       Option<(UnitId, u32)>,
+	/// bash's `this_command_name` ([`Vproc::command_name`]).
+	command_name:  Option<super::proc::CommandName>,
+	/// bash's `trap_saved_exit_value` ([`Vproc::trap_saved`]).
+	trap_saved:    i32,
 	/// Pushes onto bash's call-stack arrays.
 	calls:         Vec<super::callstack::Call>,
 	/// The pseudo-signal traps the vproc set itself.
@@ -714,7 +718,7 @@ impl Shell {
 				pending_traps: p.pending_traps,
 				stopped: p.stopped,
 				transient: p.transient,
-				exit_trap_run: p.exit_trap_run,
+				exit_trap_due: p.exit_trap_due,
 				procsubs: p.procsubs.clone(),
 				coprocs: p.coprocs.clone(),
 				restore_opts: p.restore_opts.clone(),
@@ -722,6 +726,8 @@ impl Shell {
 				subshell: p.subshell,
 				outer_loops: p.outer_loops,
 				command,
+				command_name: p.command_name,
+				trap_saved: p.trap_saved,
 				calls: p.calls.clone(),
 				own_traps: p.own_traps,
 				pending_break: p.pending_break.as_deref().copied(),
@@ -1031,7 +1037,7 @@ impl Shell {
 			vp.out = p.out.into();
 			vp.pending_traps = p.pending_traps;
 			vp.stopped = p.stopped;
-			vp.exit_trap_run = p.exit_trap_run;
+			vp.exit_trap_due = p.exit_trap_due;
 			vp.procsubs = p.procsubs;
 			vp.coprocs = p.coprocs;
 			vp.restore_opts = p.restore_opts;
@@ -1046,6 +1052,8 @@ impl Shell {
 			vp.zsh = p.zsh;
 			vp.lineage = p.lineage;
 			vp.clock = p.clock.map(Box::new);
+			vp.command_name = p.command_name;
+			vp.trap_saved = p.trap_saved;
 			if let Some((id, node)) = p.command {
 				let unit = load_unit(
 					engine,
@@ -1414,7 +1422,7 @@ fn valid(u: &Unit) -> bool {
 				Part::Lit(_)
 				| Part::Quoted(_)
 				| Part::Arith { .. }
-				| Part::BadSubst(_)
+				| Part::BadSubst(..)
 				| Part::AnsiC(_)
 				| Part::Zsh(_)
 				| Part::ComsubSyntax { .. } => true,
@@ -1440,7 +1448,8 @@ fn valid(u: &Unit) -> bool {
 						| OpIr::Indirect
 						| OpIr::PrefixNames { .. }
 						| OpIr::Substr { .. }
-						| OpIr::Transform(_) => true,
+						| OpIr::Transform(_)
+						| OpIr::BadTransform(..) => true,
 					};
 					index_ok && op_ok
 				},

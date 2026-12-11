@@ -1138,6 +1138,8 @@ mod tests {
 		assert_eq!(err.code, 5);
 	}
 
+	/// Cancellation of a client waiting for the daemon's greeting returns
+	/// the signal status within 10 s; the server never writes a reply.
 	#[test]
 	fn cancellation_during_greeting_maps_to_signal() {
 		let cancel = Arc::new(AtomicBool::new(false));
@@ -1151,12 +1153,22 @@ mod tests {
 			// the daemon's.
 			line(&mut BufReader::new(&mut server.reader));
 			handshake.wait_asleep("the handshake to block on the reply", Duration::from_millis(100));
+			let cancelled_at = Instant::now();
 			flag.store(true, Ordering::Relaxed);
-			server
+			(cancelled_at, server)
 		});
 		let (logger, ..) = test_logger();
 		let err = daemon_handshake(&mut conn, &base_cfg(&args, &fs), &logger).unwrap_err();
-		drop(canceller.join().unwrap());
+		let ended = Instant::now();
+		drop(conn);
+		let (cancelled_at, _server) = canceller.join().unwrap();
 		assert_eq!(err.code, crate::rsync::exit::RERR_SIGNAL);
+		// The longest measured cancel-to-return was 3.4 s, alone and
+		// beside 64 busy loops on gVisor/runc as root and uid 1000.
+		let took = ended.saturating_duration_since(cancelled_at);
+		assert!(
+			took < Duration::from_secs(10),
+			"the greeting's wait ended {took:?} after the cancel, past 10 s"
+		);
 	}
 }

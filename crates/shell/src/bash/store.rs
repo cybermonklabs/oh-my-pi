@@ -360,7 +360,9 @@ impl hashbrown::Equivalent<KeyBuf> for Key<'_> {
 	}
 }
 
-/// Record key (owned), ordered by table first.
+/// Record key (owned), ordered by table first. A store image
+/// (`MemStore::to_bytes`) keeps it by its variant's index, so a new variant
+/// goes last, as for [`MiscKey`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum KeyBuf {
 	/// See [`Key::Var`].
@@ -1396,6 +1398,11 @@ pub enum TrapKey {
 }
 
 /// Miscellaneous scalar and list state.
+///
+/// A store image (`MemStore::to_bytes`) and the frames keep a key by its index
+/// here, so a new key goes last: inserting one before another makes older
+/// stores read that one's records as the new key. Keep an existing layout's
+/// order when adding or renaming keys.
 #[derive(
 	Clone,
 	Copy,
