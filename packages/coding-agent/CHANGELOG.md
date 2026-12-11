@@ -112,7 +112,6 @@
 - Fixed opening a tab without automatic attach returning the id of a tab that had become hidden, discarded or refused
 - Fixed a debugger attachment staying held after an extension reconnect when its release waited on a detach of the old connection
 - Fixed an attach that Chrome did not answer in time hiding the tab as refused until it navigated
-- Context hooks allocate less memory when processing long conversations without changing their message isolation
 - Eval-state notices no longer reread compacted message bodies on each context rebuild
 - Stored system prompts before the current compaction can leave memory, and append-only ones are not reread on resume
 - A steer or follow-up parked for a model-return continuation is drained when that continuation is skipped and the session can resume; next-run steers and interrupt-suppressed follow-ups keep their usual eligibility rules.
