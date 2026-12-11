@@ -14,6 +14,8 @@ import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import type { AgentSession, RouteHolds } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { CostCapRefusal, CostGateApi } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
+import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { withTimeout } from "@oh-my-pi/pi-utils";
 import { modelSupportsEffortCeiling } from "@oh-my-pi/pi-tui/thinking";
 import {
 	clockAt,
@@ -305,6 +307,164 @@ describe("a typed model switch during a run takes effect at the next turn", () =
 		expect(session.requests[1]!.context.messages.filter(message => message.role === "toolResult")).toHaveLength(1);
 		if (cooling) expect(rows.coolingUntil(routeOf(third))).toBe(until + MINUTE_MS);
 	});
+
+	it("keeps a cooling selection pending until a later turn can serve it", async () => {
+		const start = Date.now();
+		clockAt(start);
+		const third = rows.model("anthropic", "claude-sonnet-4-5");
+		rows.registry.suppressSelector(OPUS_ROUTE, start + 10 * MINUTE_MS);
+		rows.registry.suppressSelector(routeOf(third), start + 20 * MINUTE_MS);
+		const executed: number[] = [];
+		const { live, requests } = rows.session({
+			model: rows.opus,
+			chains: OPUS_TO_SOL,
+			tools: [
+				advanceTool(
+					call => start + (call === 1 ? 15 : 21) * MINUTE_MS,
+					executed,
+					async call => {
+						if (call === 1) await sendSessionUserInput(live, `/model ${routeOf(third)}`, { origin: "outside" });
+					},
+				),
+			],
+			answer: model => (routeOf(model) === SOL_ROUTE && executed.length < 2 ? ADVANCE : { content: ["done"] }),
+		});
+		await turn(live, "Continue when the selected model is ready");
+		expect(routesOf(requests)).toEqual([SOL_ROUTE, SOL_ROUTE, routeOf(third)]);
+		expect(requests.map(request => request.run)).toEqual([1, 1, 2]);
+		expect(executed).toEqual([1, 2]);
+		expect(routeOf(requestedOf(live)!)).toBe(routeOf(third));
+	});
+});
+
+it("returns at the next turn even when tagged steering arrives at every tool boundary with auto-prewalk enabled", async () => {
+	const start = Date.now();
+	const until = start + MINUTE_MS;
+	rows.registry.suppressSelector(OPUS_ROUTE, until);
+	const executed: number[] = [];
+	const { live, requests } = rows.session({
+		model: rows.opus,
+		chains: OPUS_TO_SOL,
+		settings: { "prewalk.auto": "on" },
+		tools: [
+			advanceTool(
+				() => until + 1,
+				executed,
+				async call => {
+					await sendSessionUserInput(live, `STEER-${call}`, { tag: `steer-${call}`, deliverAs: "steer" });
+				},
+			),
+		],
+		answer: () => (executed.length < 4 ? ADVANCE : { content: ["done"] }),
+	});
+
+	await turn(live, "Work while messages arrive");
+
+	expect(routesOf(requests)).toEqual([SOL_ROUTE, OPUS_ROUTE, OPUS_ROUTE, OPUS_ROUTE, OPUS_ROUTE]);
+	expect(executed).toEqual([1, 2, 3, 4]);
+	for (let n = 1; n <= 4; n++) {
+		const delivered = requests.find(request => requestText(request).includes(`STEER-${n}`));
+		expect(delivered?.route).toBe(OPUS_ROUTE);
+		expect(occurrences(JSON.stringify(live.sessionManager.buildSessionContext().messages), `STEER-${n}`)).toBe(1);
+	}
+});
+
+it.each(["return readiness", "new run credentials"] as const)(
+	"preserves the rest of a mixed tagged batch when one input is withdrawn during %s",
+	async phase => {
+		const start = Date.now();
+		clockAt(start);
+		const until = start + MINUTE_MS;
+		rows.registry.suppressSelector(OPUS_ROUTE, until);
+		const executed: number[] = [];
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		rows.onCleanup(() => release.resolve());
+		const getApiKey = rows.registry.getApiKey.bind(rows.registry);
+		if (phase === "return readiness") {
+			vi.spyOn(rows.registry, "getApiKey").mockImplementation(async (model, ...args) => {
+				if (routeOf(model) === OPUS_ROUTE && executed.length > 0) {
+					entered.resolve();
+					await release.promise;
+				}
+				return getApiKey(model, ...args);
+			});
+		}
+		const { live, requests } = rows.session({
+			model: rows.opus,
+			chains: OPUS_TO_SOL,
+			tools: [
+				advanceTool(
+					() => until + 1,
+					executed,
+					async () => {
+						await sendSessionUserInput(live, "WITHDRAW-THIS", { tag: "withdraw", deliverAs: "steer" });
+						await sendSessionUserInput(live, "KEEP-THIS", { tag: "keep", deliverAs: "steer" });
+					},
+				),
+			],
+			answer: model => (routeOf(model) === SOL_ROUTE ? ADVANCE : { content: ["done"] }),
+		});
+		live.agent.setSteeringMode("all");
+		if (phase === "new run credentials") {
+			live.agent.getApiKey = model => async () => {
+				if (routeOf(model) === OPUS_ROUTE) {
+					entered.resolve();
+					await release.promise;
+				}
+				return "test-key";
+			};
+		}
+		const running = turn(live, "Work with mixed input");
+		await withTimeout(entered.promise, 5_000, `No ${phase} lookup`);
+		const withdrawal = live.withdrawQueued(["withdraw"], { forInterrupt: true });
+		expect(withdrawal.withdrawn.map(input => input.tag)).toEqual(["withdraw"]);
+		release.resolve();
+		await settle(running);
+		await live.waitForIdle();
+		const stored = JSON.stringify(live.sessionManager.buildSessionContext().messages);
+		expect(stored).not.toContain("WITHDRAW-THIS");
+		expect(occurrences(stored, "KEEP-THIS")).toBe(1);
+		const delivered = requests.find(request => requestText(request).includes("KEEP-THIS"));
+		expect(delivered?.route).toBe(OPUS_ROUTE);
+		expect(requestText(delivered)).not.toContain("WITHDRAW-THIS");
+		expect(executed).toEqual([1]);
+	},
+);
+
+it("keeps an unaccepted tagged steer withdrawable when the handoff continuation is aborted", async () => {
+	const start = Date.now();
+	const until = start + MINUTE_MS;
+	rows.registry.suppressSelector(OPUS_ROUTE, until);
+	const executed: number[] = [];
+	const { live, requests } = rows.session({
+		model: rows.opus,
+		chains: OPUS_TO_SOL,
+		tools: [
+			advanceTool(
+				() => until + 1,
+				executed,
+				async () => {
+					await sendSessionUserInput(live, "PARKED-STEER", { tag: "parked", deliverAs: "steer" });
+				},
+			),
+		],
+		answer: model => (routeOf(model) === SOL_ROUTE ? ADVANCE : { content: ["done"] }),
+	});
+	let interrupted: Promise<void> | undefined;
+	let withdrawn: string[] | undefined;
+	live.agent.subscribe(event => {
+		if (event.type === "agent_end" && !interrupted) {
+			withdrawn = live.withdrawQueued(["parked"], { forInterrupt: true }).withdrawn.map(input => input.tag);
+			interrupted = live.abort({ reason: USER_INTERRUPT_LABEL });
+		}
+	});
+	await settle(turn(live, "Work before interrupt"));
+	await interrupted;
+	await live.waitForIdle();
+	expect(routesOf(requests)).toEqual([SOL_ROUTE]);
+	expect(withdrawn).toEqual(["parked"]);
+	expect(JSON.stringify(live.sessionManager.buildSessionContext().messages)).not.toContain("PARKED-STEER");
 });
 
 describe("c-boundary: the return loses and repeats no work", () => {

@@ -36,6 +36,57 @@ function trackQueueViews(agent: Agent): { views: QueueView[]; latest: () => Queu
 }
 
 describe("queued message preparation", () => {
+	it("hands an unaccepted preparation to the next run without recording or preparing it twice", async () => {
+		const mock = createMockModel({ handler: { content: ["done"] } });
+		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });
+		agent.replaceMessages([createAssistantMessage([{ type: "text", text: "ready" }])]);
+		const input = { ...createUserMessage("queued"), tag: "handoff" };
+		const additional = createUserMessage("additional");
+		const companion = createUserMessage("prepared companion");
+		let preparations = 0;
+		let commits = 0;
+		const preview = {
+			systemPrompt: ["prepared policy"],
+			baseSystemPrompt: ["prepared policy"],
+			claimsRecall: false,
+			messages: [companion],
+			isCurrent: () => true,
+			commit: () => {
+				commits++;
+				return true;
+			},
+		};
+		agent.prepareQueuedMessages = messages => {
+			preparations++;
+			return {
+				commit: () => [additional],
+				inputContext: {
+					owners: messages,
+					initial: preview,
+					isOwned: () => true,
+					prepare: () => preview,
+				},
+			};
+		};
+		let gateCalls = 0;
+		agent.addBeforeModelCall(() => (++gateCalls === 1 ? { stop: true, requeueUndelivered: true } : undefined));
+		agent.followUp(input);
+
+		await agent.continue();
+		expect(mock.calls).toHaveLength(0);
+		expect(agent.peekUndeliveredQueuedMessages()).toEqual([input]);
+		expect(userTexts(agent.state.messages)).toEqual([]);
+		expect(preparations).toBe(1);
+		expect(commits).toBe(0);
+
+		await agent.continue();
+		expect(mock.calls).toHaveLength(1);
+		expect(userTexts(mock.calls[0]!.context.messages)).toEqual(["queued", "prepared companion", "additional"]);
+		expect(userTexts(agent.state.messages)).toEqual(["queued", "prepared companion", "additional"]);
+		expect(preparations).toBe(1);
+		expect(commits).toBe(1);
+	});
+
 	it("prepares a fresh opening steering batch after independent gates and appends context exactly once", async () => {
 		const mock = createMockModel({ handler: { content: ["done"] } });
 		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model }, steeringMode: "all" });

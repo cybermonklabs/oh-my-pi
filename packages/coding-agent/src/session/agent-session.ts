@@ -1607,6 +1607,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * serves that choice.
 	 */
 	#runContinueSource: string | undefined;
+	/** Leave a model-return handoff's route to the next run's hook, including later selections made before it starts. */
+	#modelReturnPending: { session: number; prompt: number } | undefined;
 	/** Entries of tools mounted under `xd://`; empty when virtual devices are unmounted. */
 	getXdevToolEntries: () => Array<{ name: string; summary: string }>;
 	readonly yieldQueue: YieldQueue;
@@ -2019,6 +2021,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** OAuth account pools enforced on this session's key lookups; lifted on dispose. */
 	#accountPoolScope: SessionAccountPoolScope | undefined;
 	#inheritedProviderPromptCacheKey: string | undefined;
+	#pendingPrewalkCacheRestore: { model: Model; key: string; revision: number; session: number } | undefined;
 	#autolearnCaptureAbortController: AbortController | undefined;
 	#autolearnCaptureTask: Promise<void> | undefined;
 	#isDisposed = false;
@@ -5655,7 +5658,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const requested = this.#requestedModel ?? serving;
 			const answer = await this.#router.choose({ ...this.#recovery.routeRequest(requested), signal });
 			if (answer.kind !== "aborted" && (this.#requestedModel ?? serving) !== requested) continue;
-			if (answer.kind !== "wait" && answer.kind !== "aborted") this.#requestedRoutePending = false;
+			if (answer.kind !== "wait" && answer.kind !== "aborted") {
+				this.#requestedRoutePending = false;
+				this.#modelReturnPending = undefined;
+			}
 			switch (answer.kind) {
 				case "model":
 					this.#routePassReason = answer.passedOver;
@@ -5771,6 +5777,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#usagePreflightReadyForNextModelCall = true;
 				this.#usagePreflightReadyModel = this.model;
 			}
+			this.#restorePendingPrewalkCache(to);
 			return undefined;
 		}
 		const stop: AgentRouteStop = {
@@ -5867,16 +5874,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (served.changed) {
 			await this.#tools.syncAfterModelChange(previousEditMode, previousModel, { retryFallback: hop });
 		}
+		this.#restorePendingPrewalkCache(served.model);
 		return served.changed;
 	}
 
 	/**
 	 * The synchronous part of {@link #serveRequestedModel}: the switch to the likely route and its publication
-	 * ({@link #publishModelSwitch}), without the view rebuild; undefined while a run is in flight or the session
-	 * requests no model.
+	 * ({@link #publishModelSwitch}), without the view rebuild. A run in flight or a model-return handoff leaves the
+	 * route for the next run's hook; undefined also when the session requests no model.
 	 */
 	#serveRequestedRoute(isCurrent?: () => boolean): { model: Model; changed: boolean } | undefined {
-		if (this.agent.state.isStreaming) return undefined;
+		if (this.agent.state.isStreaming || this.#hasPendingModelReturn()) return undefined;
 		const candidate = this.#likelyRoute();
 		if (!candidate) return undefined;
 		const currentModel = this.model;
@@ -5884,6 +5892,29 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.setModel(candidate.model);
 		this.#applyRouteLevel(this.#candidateLevel(candidate));
 		return { model: candidate.model, changed: this.#publishModelSwitch(currentModel, candidate.model, isCurrent) };
+	}
+
+	#hasPendingModelReturn(): boolean {
+		const pending = this.#modelReturnPending;
+		return pending?.session === this.#sessionGeneration && pending.prompt === this.#promptGeneration;
+	}
+
+	#restorePendingPrewalkCache(model: Model): void {
+		const pending = this.#pendingPrewalkCacheRestore;
+		if (!pending) return;
+		if (
+			pending.revision !== this.#modelSelectionRevision ||
+			pending.session !== this.#sessionGeneration ||
+			this.#requestedModel !== pending.model
+		) {
+			this.#pendingPrewalkCacheRestore = undefined;
+			return;
+		}
+		if (formatModelStringWithRouting(model) !== formatModelStringWithRouting(pending.model)) return;
+		this.#pendingPrewalkCacheRestore = undefined;
+		if (this.agent.promptCacheKey === undefined) {
+			this.agent.promptCacheKey = this.#inheritedProviderPromptCacheKey = pending.key;
+		}
 	}
 
 	/** The agent runs at `level`: its effort, and reasoning off for an explicit `off`. */
@@ -8109,7 +8140,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Later requests are checked at step 4 of {@link #admitModelCall}.
 	 */
 	#continuationKeepsModel(): boolean {
-		if (this.#pendingWithdrawnBatchRestore) return false;
+		if (this.#pendingWithdrawnBatchRestore || this.#hasPendingModelReturn()) return false;
 		const messages = this.agent.state.messages;
 		const tail = messages.at(-1);
 		const startsOnQueued = !tail || (tail.role === "assistant" && !unpairedToolCallTail(messages));
@@ -8440,11 +8471,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		) {
 			return undefined;
 		}
+		// Do not pre-install the between-run view: the next run's route hook must fit the chosen route.
+		this.#modelReturnPending = { session: this.#sessionGeneration, prompt: this.#promptGeneration };
 		logger.debug("The run hands the task to the requested model at a turn boundary", {
 			from: formatModelStringWithRouting(call.model),
 			to: requestedRoute,
 		});
-		return { stop: true, reason: `${requestedRoute} can serve: the task goes on on it in a new run.` };
+		return {
+			stop: true,
+			requeueUndelivered: true,
+			reason: `${requestedRoute} can serve: the task goes on on it in a new run.`,
+		};
 	}
 
 	#scheduleAgentContinue(options: ScheduledAgentContinueOptions): void {
@@ -13776,6 +13813,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						if (restoredRoute) await this.#reconcileModelDependentState(restoredRoute, stillRestoring);
 						if (!stillRestoring()) return;
 						await this.#tools.syncAfterModelChange(editMode, routeBeforeRestore, { isCurrent: stillRestoring });
+						if (inheritedCacheKey !== undefined && restoredRoute === undefined) {
+							this.#pendingPrewalkCacheRestore = {
+								model: previousModel,
+								key: inheritedCacheKey,
+								revision: restoredRevision,
+								session: generation,
+							};
+						}
 						// A change to the base prompt clears inherited affinity. Restore it only
 						// after the rebuild, and only if no newer selection or key took over.
 						if (
