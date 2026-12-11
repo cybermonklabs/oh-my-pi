@@ -62,7 +62,8 @@ const RUNTIME = "runtime-provider/runtime-model";
 const RUNTIME_FALLBACK = "runtime-provider/runtime-fallback-model";
 const SONNET = "anthropic/claude-sonnet-4-5";
 const MISSING = "missing-provider/missing-model";
-const RESTORE_FAILED = `Could not restore model ${MISSING}`;
+const UNAVAILABLE = "anthropic/missing-model";
+const RESTORE_FAILED = `Could not restore model ${UNAVAILABLE}`;
 const zeroCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 
 const modelKey = (model?: { provider: string; id: string }) => model && `${model.provider}/${model.id}`;
@@ -2021,7 +2022,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 	/** A transcript saved on an unavailable model, with the settings default available. */
 	function resumeOptions() {
 		const sessionManager = SessionManager.inMemory();
-		sessionManager.appendModelChange(MISSING);
+		sessionManager.appendModelChange(UNAVAILABLE);
 		return {
 			...authed(["anthropic"]),
 			sessionManager,
@@ -2050,7 +2051,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 
 	test.each([
 		{
-			name: "keeps the fallback warning and settings default for interactive resume",
+			name: "keeps the fallback warning for an unavailable model of a present provider on interactive resume",
 			hasUI: true,
 			parts: [RESTORE_FAILED],
 		},
@@ -2076,6 +2077,105 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		else expect(modelKey(session.model)).toBe(SONNET);
 		if (parts) for (const part of parts) expect(modelFallbackMessage).toContain(part);
 		else expect(modelFallbackMessage).toBeUndefined();
+	});
+
+	test("migrates a retired saved selector to the same model under its new provider", async () => {
+		const options = resumeOptions();
+		options.authStorage.keys.setRuntime("openai", "test-key");
+		options.sessionManager = SessionManager.inMemory();
+		options.sessionManager.appendModelChange("retired-gateway/openai/gpt-4o-mini");
+		options.settings = withRoles(
+			{ default: SONNET },
+			{ "retry.fallbackChains": { "retired-gateway/openai/gpt-4o-mini": ["openai/gpt-4o-mini"] } },
+		);
+		const { session, modelFallbackMessage } = await start({ ...options, hasUI: true });
+		expect(modelKey(session.model)).toBe("openai/gpt-4o-mini");
+		expect(modelFallbackMessage).toBeUndefined();
+	});
+
+	test("refuses a retired selector whose chain leads to a different model", async () => {
+		const options = resumeOptions();
+		options.sessionManager = SessionManager.inMemory();
+		options.sessionManager.appendModelChange("retired-gateway/openai/gpt-4o-mini");
+		options.settings = withRoles(
+			{ default: SONNET },
+			{ "retry.fallbackChains": { "retired-gateway/openai/gpt-4o-mini": [SONNET] } },
+		);
+		await expect(start({ ...options, hasUI: true })).rejects.toThrow(
+			"Could not restore model retired-gateway/openai/gpt-4o-mini",
+		);
+	});
+
+	test("migrates a retired preferred role before an older saved default", async () => {
+		const options = resumeOptions();
+		options.authStorage.keys.setRuntime("openai", "test-key");
+		options.sessionManager = SessionManager.inMemory();
+		options.sessionManager.appendModelChange(SONNET);
+		options.sessionManager.appendModelChange("retired-gateway/openai/gpt-4o-mini", "task");
+		options.settings = withRoles(
+			{ default: SONNET },
+			{ "retry.fallbackChains": { "retired-gateway/openai/gpt-4o-mini": ["openai/gpt-4o-mini"] } },
+		);
+		const { session } = await start({ ...options, hasUI: true });
+		expect(modelKey(session.model)).toBe("openai/gpt-4o-mini");
+	});
+
+	test("discovers a cold migration target before resuming a retired selector", async () => {
+		const options = resumeOptions();
+		options.sessionManager = SessionManager.inMemory();
+		options.sessionManager.appendModelChange("retired-provider/cached-runtime-model");
+		options.settings = withRoles(
+			{ default: SONNET },
+			{
+				"retry.fallbackChains": {
+					"retired-provider/cached-runtime-model": ["runtime-provider/cached-runtime-model"],
+				},
+			},
+		);
+		const { session } = await start({ ...options, hasUI: true, extensions: [dynamicOnlyProviderExtension] });
+		expect(modelKey(session.model)).toBe("runtime-provider/cached-runtime-model");
+	});
+
+	test.each([
+		{ name: "wildcard", chains: { "retired-gateway/*": ["openai/gpt-4o-mini"] } },
+		{ name: "role", chains: { default: ["openai/gpt-4o-mini"] } },
+	])("refuses a retired selector matched only by a $name key", async ({ chains }) => {
+		const options = resumeOptions();
+		options.authStorage.keys.setRuntime("openai", "test-key");
+		options.sessionManager = SessionManager.inMemory();
+		options.sessionManager.appendModelChange("retired-gateway/openai/gpt-4o-mini");
+		options.settings = withRoles({ default: SONNET }, { "retry.fallbackChains": chains });
+		await expect(start({ ...options, hasUI: true })).rejects.toThrow(
+			"Could not restore model retired-gateway/openai/gpt-4o-mini",
+		);
+	});
+
+	test("names the migration key only when the saved provider was removed", async () => {
+		await expect(start(resumeOptions())).rejects.toThrow(
+			/Could not restore model anthropic\/missing-model\. Use --model to choose a model\.$/,
+		);
+		const removed = resumeOptions();
+		removed.sessionManager = SessionManager.inMemory();
+		removed.sessionManager.appendModelChange("retired-gateway/openai/gpt-4o-mini");
+		await expect(start(removed)).rejects.toThrow(/retry\.fallbackChains/);
+	});
+
+	test("refuses an interactive resume when every exact migration target is unusable", async () => {
+		const options = resumeOptions();
+		hideEnvAuth(options.authStorage);
+		options.sessionManager = SessionManager.inMemory();
+		options.sessionManager.appendModelChange("retired-provider/retired-model");
+		options.settings = withRoles(
+			{ default: SONNET },
+			{
+				"retry.fallbackChains": {
+					"retired-provider/retired-model": ["anthropic/missing-model", "google/gemini-2.5-pro"],
+				},
+			},
+		);
+		await expect(start({ ...options, hasUI: true })).rejects.toThrow(
+			"Could not restore model retired-provider/retired-model",
+		);
 	});
 
 	test.each([
@@ -2136,7 +2236,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		...resumeOptions(),
 		sessionManager: SessionManager.create(tempDir, path.join(tempDir, "sessions")),
 	});
-	const unavailableTarget = () => writeSession([MISSING], { message: true });
+	const unavailableTarget = () => writeSession([UNAVAILABLE], { message: true });
 
 	test.each(strictHosts)(
 		"keeps a %s session when switching to one whose saved model is unavailable",
@@ -2168,6 +2268,47 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		await session.switchSession(await unavailableTarget(), { onModelFallback: message => reported.push(message) });
 		expect(reported).toEqual([warning]);
 		expect(notices).toHaveLength(1);
+	});
+
+	test("switches through a retired selector to the same model under its new provider", async () => {
+		const options = switchOptions();
+		options.authStorage.keys.setRuntime("openai", "test-key");
+		options.settings = withRoles(
+			{ default: SONNET },
+			{ "retry.fallbackChains": { "retired-gateway/openai/gpt-4o-mini": ["openai/gpt-4o-mini"] } },
+		);
+		const { session } = await start({ ...options, hasUI: true });
+		const target = await writeSession(["retired-gateway/openai/gpt-4o-mini"], { message: true });
+		await expect(session.switchSession(target)).resolves.toBe(true);
+		expect(modelKey(session.model)).toBe("openai/gpt-4o-mini");
+	});
+
+	test("keeps the current session when a retired selector has no exact migration key", async () => {
+		const options = switchOptions();
+		options.authStorage.keys.setRuntime("openai", "test-key");
+		options.settings = withRoles(
+			{ default: SONNET },
+			{ "retry.fallbackChains": { default: ["openai/gpt-4o-mini"], "retired-provider/*": ["openai/gpt-4o-mini"] } },
+		);
+		const { session } = await start({ ...options, hasUI: true });
+		const previousFile = session.sessionFile;
+		const target = await writeSession(["retired-provider/retired-model"], { message: true });
+		await expect(session.switchSession(target)).rejects.toThrow(
+			"Could not restore model retired-provider/retired-model",
+		);
+		expect(session.sessionFile).toBe(previousFile);
+		expect(session.messages).toEqual([]);
+		expect(modelKey(session.model)).toBe(SONNET);
+	});
+
+	test("reloads the current session past a retired selector with no migration key and keeps its model", async () => {
+		const { session } = await start(switchOptions());
+		const target = await writeSession([SONNET], { message: true });
+		await expect(session.switchSession(target)).resolves.toBe(true);
+		session.sessionManager.appendModelChange("retired-provider/retired-model");
+		await expect(session.switchSession(target)).resolves.toBe(true);
+		expect(session.sessionFile).toBe(target);
+		expect(modelKey(session.model)).toBe(SONNET);
 	});
 
 	test("restores an extension-discovered model when switching before discovery ran", async () => {

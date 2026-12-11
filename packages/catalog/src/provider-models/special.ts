@@ -484,7 +484,8 @@ export function typesafeModelManagerOptions(config: TypeSafeModelManagerConfig =
 	const staticModels = seedModels<"typesafe">("typesafe").map(model => ({ ...model, baseUrl }));
 	return {
 		providerId: "typesafe",
-		cacheProviderId: resolveModelCacheProviderId("typesafe"),
+		// Match the startup read's namespace for the configured endpoint.
+		cacheProviderId: resolveModelCacheProviderId("typesafe", { baseUrl: config.baseUrl }),
 		staticModels,
 		...(apiKey ? { dynamicModelsAuthoritative: true } : undefined),
 		...(apiKey

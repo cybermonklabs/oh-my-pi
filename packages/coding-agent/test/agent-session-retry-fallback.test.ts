@@ -5311,20 +5311,37 @@ describe("AgentSession retry fallback", () => {
 		expect(session.model && formatModelStringWithRouting(session.model)).toBe("openrouter/z-ai/glm-tiered@cerebras");
 	});
 
-	it("surfaces deferred unknown chain-key warnings once, with a config_warnings_changed event", () => {
+	it("surfaces an unresolved retired-key chain at construction without warning for valid model keys", () => {
 		const warning = "retry.fallbackChains key references unknown model: nonexistent-provider/nonexistent-model";
-		const chains = { "nonexistent-provider/nonexistent-model": [MINI], [MINI]: [GPT4O] };
-		const session = chainSession(h, h.registry, chains, true);
-		const events = recordEvents(session);
-
-		expect(session.configWarnings).not.toContain(warning);
-		session.validateRetryFallbackChains();
-		session.validateRetryFallbackChains();
-
-		expect(session.configWarnings.filter(message => message === warning)).toHaveLength(1);
+		const chains = {
+			"nonexistent-provider/nonexistent-model": [MINI, "openai/missing-model"],
+			[MINI]: [GPT4O],
+		};
+		const session = chainSession(h, h.registry, chains);
+		expect(session.configWarnings).toContain(warning);
 		expect(session.configWarnings.filter(message => message.includes(MINI))).toEqual([]);
-		expect(events("config_warnings_changed")).toHaveLength(1);
 	});
+
+	it.each([
+		{ name: "an unresolved target", chain: [MINI, "openai/missing-model"] },
+		{ name: "an empty chain", chain: [] },
+	])(
+		"surfaces deferred unknown chain-key warnings once for $name, with a config_warnings_changed event",
+		({ chain }) => {
+			const warning = "retry.fallbackChains key references unknown model: nonexistent-provider/nonexistent-model";
+			const chains = { "nonexistent-provider/nonexistent-model": chain, [MINI]: [GPT4O] };
+			const session = chainSession(h, h.registry, chains, true);
+			const events = recordEvents(session);
+
+			expect(session.configWarnings).not.toContain(warning);
+			session.validateRetryFallbackChains();
+			session.validateRetryFallbackChains();
+
+			expect(session.configWarnings.filter(message => message === warning)).toHaveLength(1);
+			expect(session.configWarnings.filter(message => message.includes(MINI))).toEqual([]);
+			expect(events("config_warnings_changed")).toHaveLength(1);
+		},
+	);
 
 	it("normalizes suppression by base selector, and a model refresh keeps it until its deadline", async () => {
 		h.registry.suppressSelector("openai/gpt-4o:max", Date.now() + 60_000);
