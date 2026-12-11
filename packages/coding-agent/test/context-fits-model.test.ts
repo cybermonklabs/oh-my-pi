@@ -2,14 +2,22 @@
  * Contract: `SessionMaintenance.contextFitsModel(model)` judges the request `model` itself would receive.
  * Native Responses reasoning replays only to its producing model while its session replays native history,
  * so a different retry candidate is not charged the active model's replayed reasoning.
+ * Binding controls compare transmitted content with SessionStatsTracker's final token count, including
+ * the known non-Claude visible-thinking exception and the classifier policy applied by the tokenizer.
  */
 import { describe, expect, it } from "bun:test";
 import { cloneJsonTree } from "@oh-my-pi/pi-utils";
 import { Agent, type AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import { findTranscriptUsageAnchor } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, ImageContent, Model, ProviderSessionState } from "@oh-my-pi/pi-ai";
+import { convertAnthropicMessages } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { convertCodexResponsesMessages } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
-import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import {
+	latestHistoryRewriteAt,
+	transformMessages,
+	withoutUnreplayedBlocks,
+} from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
@@ -20,6 +28,7 @@ import {
 	type SessionStatsTrackerHost,
 } from "@oh-my-pi/pi-coding-agent/session/session-stats";
 import { nestedChain } from "../../ai/test/helpers/deep-nesting";
+import { testModel } from "../../ai/test/helpers/uai2";
 
 const active = getBundledModel<"openai-codex-responses">("openai-codex", "gpt-6.1-sol");
 // Same encoding, another model: it gets the turns re-encoded without their reasoning.
@@ -527,8 +536,121 @@ describe("SessionMaintenance.contextFitsModel", () => {
 				usageTokens: kind === "thinking" ? 5_200 : 2_200,
 			};
 			const target = kind === "thinking" ? opus : sibling;
+			const requestBlocks = (model: Model) =>
+				transformMessages([answer], model).flatMap(message =>
+					message.role === "assistant" ? message.content : [],
+				);
+			const nativeType = kind === "thinking" ? "thinking" : "anthropicServerTool";
+			expect(requestBlocks(target).filter(block => block.type === nativeType)).toEqual(content);
+			expect(requestBlocks(candidate).filter(block => block.type === nativeType)).toEqual([]);
 			expect(maintenance(retained, options).contextFitsModel({ ...target, contextWindow: 2_000 })).toBe(false);
 			expect(maintenance(retained, options).contextFitsModel(candidate)).toBe(true);
+			if (kind === "thinking") {
+				// The non-active producer above still replays its own reasoning. Its active sibling's
+				// classifier omits it instead of demoting it, so the same small window holds the rest.
+				expect(requestBlocks(sibling)).toEqual([{ type: "text", text: "Done." }]);
+				expect(maintenance(retained, options).contextFitsModel({ ...sibling, contextWindow: 2_000 })).toBe(true);
+				expect(requestBlocks(candidate).filter(block => block.type === "text")).toEqual([
+					expect.objectContaining({ text: expect.stringContaining("Check the call sites.") }),
+					{ type: "text", text: "Done." },
+				]);
+			}
 		},
 	);
 });
+
+for (const boundary of ["credential", "prefix"] as const) {
+	it.each([
+		{ label: "known non-Claude", model: "moonshotai/kimi-k3", keepsBoundThinking: true },
+		{ label: "Claude", model: "anthropic/claude-sonnet-4-6", keepsBoundThinking: false },
+		{ label: "unclassified", model: "house-default", keepsBoundThinking: false },
+	])(`counts $label thinking across a ${boundary} binding only when the request sends it`, source => {
+		const target =
+			boundary === "credential"
+				? testModel("anthropic-messages", "shared-gateway", "reasoning-model-v2", {
+						compat: { signingEndpoint: true },
+					})
+				: testModel("openai-responses", "shared-gateway", "gpt-6.2-sol");
+		if (target.api === "anthropic-messages") expect(target.compat.signingEndpoint).toBe(true);
+		else expect(target.thinking?.prefixBinding).toBe(true);
+		const classifier = getBundledModel<"anthropic-messages">("anthropic", "claude-opus-5-5");
+		const reasoning = "Prior reasoning about the migration. ".repeat(100);
+		const visible = { type: "text" as const, text: "The migration is ready." };
+		for (const invalidated of [false, true]) {
+			const credentialId = boundary === "credential" && invalidated ? 3 : 7;
+			const base = codexTurn("", 50);
+			const answer: AssistantMessage = {
+				...base,
+				api: "openai-completions",
+				// A shared provider and a present signature must not disqualify known non-Claude text.
+				provider: target.provider,
+				model: source.model,
+				credentialId: 7,
+				providerPayload: undefined,
+				content: [
+					{ type: "thinking", thinking: reasoning, thinkingSignature: "signed-prior-reasoning" },
+					{ type: "redactedThinking", data: "opaque-prior-reasoning" },
+					visible,
+				],
+				usage: { ...base.usage, input: 100, totalTokens: 6_100 },
+			};
+			const messages = [
+				{
+					...user("Retained session summary."),
+					historyRewriteAt: boundary === "prefix" ? (invalidated ? 50 : 49) : undefined,
+				},
+				answer,
+				user("Continue.", 100),
+			];
+			const agent = new Agent({
+				initialState: { model: target, systemPrompt: [], tools: [], messages },
+			});
+			const stats = new SessionStatsTracker({
+				session: {},
+				agent,
+				sessionManager: SessionManager.inMemory(),
+				model: () => target,
+				modelRegistry: {
+					authStorage: { oauth: { accounts: () => [{ active: true, credentialId }] } },
+				},
+			} as unknown as SessionStatsTrackerHost);
+			const replay = withoutUnreplayedBlocks(answer, target, {
+				credentialId,
+				historyRewrittenAt: latestHistoryRewriteAt(messages, 1),
+			});
+			if (invalidated) {
+				expect(replay.content.some(block => block.type === "thinking")).toBe(source.keepsBoundThinking);
+				expect(replay.content.filter(block => block.type === "redactedThinking")).toEqual([]);
+			}
+			const wire =
+				target.api === "anthropic-messages"
+					? convertAnthropicMessages(messages, target, false, { credentialId })
+					: buildParams(target, { messages }, undefined, undefined).params.input;
+			const sent = JSON.stringify(wire);
+			expect(sent).toContain(visible.text);
+			const tokenizer = agent.tokenizer;
+			const counted = stats.getContextAnswer({ model: target, tokenizer })?.readerTokens;
+			const visibleTokens = tokenizer.countLatestTurn({ ...answer, content: [visible] });
+			if (!invalidated || source.keepsBoundThinking) {
+				expect(sent).toContain(reasoning);
+				expect(counted).toBeGreaterThan(visibleTokens);
+			} else {
+				expect(sent).not.toContain(reasoning);
+				expect(counted).toBe(visibleTokens);
+			}
+			expect(sent).not.toContain("signed-prior-reasoning");
+			expect(sent).not.toContain("opaque-prior-reasoning");
+
+			// The accounting projection deliberately leaves foreign-model policy to the tokenizer.
+			// Check that final count, not projection equality, against a classifier target's wire.
+			const classifierSent = JSON.stringify(convertAnthropicMessages(messages, classifier, false, { credentialId }));
+			const classifierTokenizer = new Tokenizer(classifier);
+			expect(classifierSent).toContain(visible.text);
+			expect(classifierSent).not.toContain(reasoning);
+			expect(classifierSent).not.toContain("opaque-prior-reasoning");
+			expect(stats.getContextAnswer({ model: classifier, tokenizer: classifierTokenizer })?.readerTokens).toBe(
+				classifierTokenizer.countLatestTurn({ ...answer, content: [visible] }),
+			);
+		}
+	});
+}

@@ -3437,7 +3437,9 @@ impl Live {
 // this composition. Its memory bench measures Vproc 584 B (x86-64 Linux),
 // versus the published Vproc's 568 B: upstream's `source_snapshot` and
 // `usage` fields add one pointer each, 16 B together. The Vproc bound is
-// that measured size; the other layout bounds remain unchanged.
+// that measured size. The ExecState bound tightens from the published
+// 392 B to 384 B; Frame (256 B), Scratch (216 B), and Job (96 B) keep
+// their published bounds.
 const _: () = assert!(size_of::<Vproc>() <= 584, "Vproc grew (idle vproc ≤ 2,048 B back to back)");
 const _: () = assert!(size_of::<Frame>() <= 256, "Frame grew (idle vproc ≤ 2,048 B back to back)");
 const _: () =

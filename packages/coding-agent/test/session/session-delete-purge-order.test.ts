@@ -9,6 +9,7 @@ import {
 	type SessionStorageBackend,
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
+import { CURRENT_SESSION_VERSION, type FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import {
@@ -55,12 +56,19 @@ async function setup() {
 	stats.run("INSERT INTO messages (session_file) VALUES (?), (?)", [sessionPath, keepPath]);
 	stats.close();
 
-	const content = [
-		{ type: "session", id: sessionId, timestamp: "2025-01-01T00:00:00Z", cwd: tempDir },
-		{ type: "message", id: "m1", message: { role: "user", content: marker } },
-	]
-		.map(entry => `${JSON.stringify(entry)}\n`)
-		.join("");
+	// Reopening must not need a migration rewrite while the DELETE fault is still active.
+	const timestamp = "2025-01-01T00:00:00Z";
+	const entries: FileEntry[] = [
+		{ type: "session", version: CURRENT_SESSION_VERSION, id: sessionId, timestamp, cwd: tempDir },
+		{
+			type: "message",
+			id: "m1",
+			parentId: null,
+			timestamp,
+			message: { role: "user", content: marker, timestamp: Date.parse(timestamp) },
+		},
+	];
+	const content = entries.map(entry => `${JSON.stringify(entry)}\n`).join("");
 	const stores = () => ({
 		history: column(dbs.historyDbPath, "SELECT prompt FROM history ORDER BY id"),
 		stats: column(dbs.statsDbPath, "SELECT session_file FROM messages ORDER BY rowid"),

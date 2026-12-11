@@ -12,9 +12,8 @@
  * - the metadata index keeps `existsSync`/`statSync`/`listFilesSync`
  *   coherent with `writeText`/`writer.append`;
  * - `drain()` waits for fire-and-forget background writes;
- * - `deleteSessionWithArtifacts` removes both the JSONL key and any sidecar
- *   keys under the artifacts prefix, a key another client set there after the
- *   store's refresh included;
+ * - `deleteSessionWithArtifacts` removes the JSONL key, late-created descendants and their metadata together,
+ *   or leaves the whole deletion set intact when removal is invalid; unrelated siblings stay unchanged;
  * - `refresh()` re-loads the keyspace, so a peer process's writes become
  *   visible after an explicit re-scan;
  * - a move takes the key's mtime and title with it, `renameNoReplace`
@@ -1115,36 +1114,90 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 		expect(await client.hget(`${prefix}meta`, "/s/c.jsonl")).not.toBeNull();
 	}, 30_000);
 
-	it("deleting a session removes, in one command, every key and its metadata under the directory", async () => {
-		await using cleanup = new AsyncDisposableStack();
-		const { client, prefix, connect } = open(cleanup);
-		const storage = await RedisSessionStorage.create({ client, prefix });
-		const other = await RedisSessionStorage.create({ client: connect(), prefix });
-		await storage.writeText("/s/p.jsonl", "parent\n");
-		// Set by another client after this store loaded its view, and never refreshed into it.
-		await other.writeText("/s/p/Late*[x].jsonl", "late\n");
-		await other.writeText("/s/p-sibling.jsonl", "sibling\n");
-		const send = client.send.bind(client);
-		const commands: string[] = [];
-		const scripts: string[] = [];
-		client.send = (command: string, args: string[]) => {
-			commands.push(command);
-			if (command === "EVAL" && typeof args[0] === "string") scripts.push(args[0].split("\n", 1)[0] ?? "");
-			return send(command, args);
-		};
-		storage.refresh = async () => {};
+	it.each([
+		{ label: "removes the whole deletion set", invalidHash: undefined },
+		{ label: "leaves the whole deletion set intact with an invalid meta hash", invalidHash: "meta" },
+		{ label: "leaves the whole deletion set intact with an invalid title hash", invalidHash: "title" },
+		{ label: "leaves the whole deletion set intact with an invalid generation hash", invalidHash: "generation" },
+	] as const)(
+		"deleteSessionWithArtifacts $label",
+		async ({ invalidHash }) => {
+			await using cleanup = new AsyncDisposableStack();
+			const { client, prefix, connect } = open(cleanup);
+			const storage = await RedisSessionStorage.create({ client, prefix });
+			const observer = connect();
+			const other = await RedisSessionStorage.create({ client: observer, prefix });
+			const parent = "/s/p.jsonl";
+			const removed = [parent, "/s/p/Late*[x].jsonl", "/s/p/sub/notes.txt"] as const;
+			const sibling = "/s/p-sibling.jsonl";
+			const paths = [...removed, sibling];
+			await storage.writeText(parent, bodyOf("parent"));
+			// These descendants never enter the deleting store's view. The removal must find them itself.
+			await other.writeText(removed[1], bodyOf("late"));
+			await other.writeText(removed[2], bodyOf("notes"));
+			await other.writeText(sibling, bodyOf("sibling"));
+			for (const path of paths) {
+				await observer.hset(
+					`${prefix}title`,
+					path,
+					JSON.stringify({ title: path, source: "user", updatedAt: "t1" }),
+				);
+			}
+			const stat = storage.statSync(parent);
+			const hashes = ["meta", "title", "generation"];
+			const siblingHashes: Record<string, Record<string, string>> = {};
+			for (const hash of hashes) {
+				const fields = { ...(await observer.hgetall(`${prefix}${hash}`)) };
+				expect(Object.keys(fields).sort()).toEqual([...paths].sort());
+				siblingHashes[hash] = { [sibling]: fields[sibling]! };
+			}
+			if (invalidHash) await observer.set(`${prefix}${invalidHash}`, "not a hash");
+			const held = async (): Promise<Record<string, unknown>> => {
+				const state: Record<string, unknown> = {
+					files: await Promise.all(paths.map(path => observer.get(`${prefix}file:${path}`))),
+				};
+				for (const hash of hashes) {
+					state[hash] =
+						hash === invalidHash
+							? await observer.get(`${prefix}${hash}`)
+							: { ...(await observer.hgetall(`${prefix}${hash}`)) };
+				}
+				return state;
+			};
+			const before = await held();
+			expect(before.files).toEqual([bodyOf("parent"), bodyOf("late"), bodyOf("notes"), bodyOf("sibling")]);
+			const after = invalidHash ? before : { files: [null, null, null, bodyOf("sibling")], ...siblingHashes };
+			const observations: Array<Record<string, unknown>> = [];
+			const send = client.send.bind(client);
+			client.send = async (command, args) => {
+				// Another connection can observe between commands, but must never see only part of the set removed.
+				observations.push(await held());
+				try {
+					return await send(command, args);
+				} finally {
+					observations.push(await held());
+				}
+			};
+			storage.refresh = async () => {};
 
-		await storage.deleteSessionWithArtifacts("/s/p.jsonl");
+			if (invalidHash) {
+				await expect(storage.deleteSessionWithArtifacts(parent)).rejects.toThrow(/WRONGTYPE/);
+				expect(storage.statSync(parent)).toEqual(stat);
+			} else {
+				await storage.deleteSessionWithArtifacts(parent);
+				expect(storage.existsSync(parent)).toBe(false);
+			}
 
-		// Capture the transcript once before removal for the history/stats purge.
-		// The removal itself stays one atomic EVAL command removing every key and metadata entry.
-		expect(commands).toEqual(["EVAL", "EVAL"]);
-		expect(scripts).toEqual(["-- OMP_READ_FULL", "-- OMP_REMOVE"]);
-		expect(await client.exists(`${prefix}file:/s/p.jsonl`)).toBe(false);
-		expect(await client.exists(`${prefix}file:/s/p/Late*[x].jsonl`)).toBe(false);
-		expect(await client.hget(`${prefix}meta`, "/s/p/Late*[x].jsonl")).toBeNull();
-		expect(await client.get(`${prefix}file:/s/p-sibling.jsonl`)).toBe("sibling\n");
-	}, 30_000);
+			expect(await held()).toEqual(after);
+			const states = observations.map(state =>
+				Bun.deepEquals(state, before) ? "intact" : Bun.deepEquals(state, after) ? "removed" : "partly removed",
+			);
+			expect(states.filter((state, index) => index === 0 || state !== states[index - 1])).toEqual(
+				invalidHash ? ["intact"] : ["intact", "removed"],
+			);
+		},
+		30_000,
+	);
 
 	it("refuses a title update for a removed session and clears a title left at a path before an append starts a session there", async () => {
 		await using cleanup = new AsyncDisposableStack();
