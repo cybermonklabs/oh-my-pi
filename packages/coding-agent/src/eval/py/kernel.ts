@@ -10,12 +10,22 @@
  */
 import * as path from "node:path";
 import type { Subprocess } from "bun";
-import { $env, $flag, getSafeProjectCwd, isBunTestRuntime, isRecord, logger, Snowflake } from "@oh-my-pi/pi-utils";
+import {
+	$env,
+	$flag,
+	getSafeProjectCwd,
+	isBunTestRuntime,
+	isRecord,
+	logger,
+	ptree,
+	Snowflake,
+} from "@oh-my-pi/pi-utils";
 import { Settings } from "../../config/settings";
 import { registerOnBoard } from "../../daemon/client";
 import { withTimeoutSignal } from "../../utils/fetch-timeout";
 import {
 	BaseKernel,
+	createAbortError,
 	getRemainingTimeMs,
 	type KernelExecuteOptions,
 	type KernelExecuteResult,
@@ -470,24 +480,43 @@ export class PythonKernel extends BaseKernel {
 		if (interruptEvent) spawnEnv[PYTHON_INTERRUPT_EVENT_ENV] = interruptEvent.name;
 		kernel.#interruptEvent = interruptEvent;
 
+		const startup = { signal: options.signal, deadlineMs: options.deadlineMs };
+		const startupBudget = Math.min(getRemainingTimeMs(startup.deadlineMs) ?? STARTUP_TIMEOUT_MS, STARTUP_TIMEOUT_MS);
+		// Bound the launcher too: a runtime that stalls before Python starts must not strand this startup.
+		const launch = new AbortController();
+		const onAbort = () => launch.abort(startup.signal?.reason);
+		if (startup.signal?.aborted) onAbort();
+		else startup.signal?.addEventListener("abort", onAbort, { once: true });
+		const launchTimer = setTimeout(
+			() => launch.abort(createAbortError("TimeoutError", "Python kernel launch timed out")),
+			startupBudget,
+		);
 		let proc: Subprocess<"pipe", "pipe", "pipe">;
 		try {
-			proc = Bun.spawn([runtime.pythonPath, "-u", scriptPath], {
-				// See probePythonKernelAvailability: survive a removed session cwd.
-				cwd: getSafeProjectCwd(options.cwd),
-				detached: shouldDetachKernel(process.platform),
-				env: spawnEnv,
-				stdin: "pipe",
-				stdout: "pipe",
-				stderr: "pipe",
-				windowsHide: shouldHideKernelWindow({
-					platform: process.platform,
-					hostHasInheritableConsole: hostHasInheritableConsole(),
-				}),
-			});
+			// Set the adjustment before Python's startup hooks, not just before the runner's first statement.
+			proc = await ptree.spawnToolProcess(
+				[runtime.pythonPath, "-u", scriptPath],
+				{
+					// See probePythonKernelAvailability: survive a removed session cwd.
+					cwd: getSafeProjectCwd(options.cwd),
+					detached: shouldDetachKernel(process.platform),
+					env: spawnEnv,
+					stdin: "pipe",
+					stdout: "pipe",
+					stderr: "pipe",
+					windowsHide: shouldHideKernelWindow({
+						platform: process.platform,
+						hostHasInheritableConsole: hostHasInheritableConsole(),
+					}),
+				},
+				{ signal: launch.signal },
+			);
 		} catch (err) {
 			interruptEvent?.close();
 			throw err;
+		} finally {
+			clearTimeout(launchTimer);
+			startup.signal?.removeEventListener("abort", onAbort);
 		}
 
 		kernel.setProcess(proc);
@@ -503,9 +532,6 @@ export class PythonKernel extends BaseKernel {
 			board.dispose();
 			interruptEvent?.close();
 		});
-
-		const startup = { signal: options.signal, deadlineMs: options.deadlineMs };
-		const startupBudget = Math.min(getRemainingTimeMs(startup.deadlineMs) ?? STARTUP_TIMEOUT_MS, STARTUP_TIMEOUT_MS);
 
 		try {
 			const initScript = buildInitScript(options.cwd, options.env);

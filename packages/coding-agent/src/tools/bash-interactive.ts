@@ -91,7 +91,11 @@ function watchInputWait(command: string, settings: Settings, session: PtySession
 	};
 }
 
-/** Run `application` with `args` on a pseudo-terminal the user drives through an overlay showing `command`. */
+/**
+ * Run `application` with `args` on a pseudo-terminal the user drives through an overlay showing `command`.
+ * Production callers use `shellProcessCommand`: that worker sets its own tool OOM adjustment in the CLI
+ * before loading the embedded engine, without wrapping arbitrary argv or changing PTY spawn errors.
+ */
 export async function runInteractiveBashPty(
 	ui: Pick<ExtensionHostUIContext, "custom">,
 	options: {

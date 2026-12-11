@@ -36,6 +36,15 @@ frames (a `view` pretty-prints text the cell already printed).
 
 from __future__ import annotations
 
+# A tool process: the host's launcher sets this before Python's own startup
+# (`site`, `sitecustomize`). Set it here too, best effort, where that launcher
+# could not run. Children inherit it; the host keeps its own adjustment.
+try:
+    with open("/proc/self/oom_score_adj", "w") as _oom_score_adj:
+        _oom_score_adj.write("1000")
+except OSError:
+    pass
+
 import ast
 import asyncio
 import base64

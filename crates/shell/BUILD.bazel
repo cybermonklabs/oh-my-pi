@@ -230,7 +230,8 @@ rust_test_suite(
             "tests/minimizer_fixtures.rs",
             "tests/session_commands.rs",
             "tests/vfs.rs",
-            # Its own target below.
+            # Their own targets below.
+            "tests/vfork_child.rs",
             "tests/zsh_computil_args_pty.rs",
         ] + ["tests/" + f + ".rs" for f in _LONG_INTEGRATION_TESTS],
     ),
@@ -260,6 +261,25 @@ rust_test(
     proc_macro_deps = _INTEGRATION_PROC_MACRO_DEPS,
     rustc_flags = _INTEGRATION_RUSTC_FLAGS,
     deps = _INTEGRATION_DEPS,
+)
+
+# The allocator-lock test compiles the real vfork module directly, so both
+# source files and the module's builtins dependency must be sandbox inputs.
+rust_test(
+    name = "shell_integration_tests_tests/vfork_child_test",
+    srcs = [
+        "src/sys/spawn/unix/vfork.rs",
+        "tests/vfork_child.rs",
+    ] + _INTEGRATION_SHARED_SRCS,
+    aliases = aliases(),
+    crate_name = "shell_integration_tests_tests_vfork_child_test",
+    crate_root = "tests/vfork_child.rs",
+    data = _INTEGRATION_DATA,
+    edition = "2024",
+    env = _INTEGRATION_ENV,
+    proc_macro_deps = _INTEGRATION_PROC_MACRO_DEPS,
+    rustc_flags = _INTEGRATION_RUSTC_FLAGS,
+    deps = _INTEGRATION_DEPS + ["//crates/builtins"],
 )
 
 [

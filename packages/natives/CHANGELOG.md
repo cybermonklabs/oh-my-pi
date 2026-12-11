@@ -10,6 +10,7 @@
 
 ### Changed
 
+- Untracked Linux shell commands now start through a per-thread vfork launcher without copying the host's page tables. File-change-tracked commands keep their fork/listener handshake; both paths set the tool's OOM adjustment before exec.
 - A directory walk that does not follow symlinks no longer reads a `.gitignore`, `.ignore` or `.git/info/exclude` inside the walked directory that is a symbolic link, as git reads no symlinked `.gitignore`; git does follow a symlinked `.git/info/exclude`, so there the walk now differs from git
 - Embedded-shell `timeout` and `nohup` start commands with less temporary copying.
 
@@ -23,6 +24,8 @@
 - An arithmetic `for` header error now ends only that loop, allowing commands after it to run
 - Linux process waits, process-group signalling and X11 input-device ownership now keep treating a process as live when its leader thread exited but other threads remain
 - Git configuration booleans now accept `INT_MIN` and its `k`/`m`/`g` forms as git 2.50 and later do
+- Linux shell commands preserve the spawning thread's raw signal mask, including signals 32 and 33, and start with those signals at their default unless the host ignores them. An ignore inherited before glibc installs its handlers is retained when observed at load on glibc 2.34 or later.
+- Reading the process umask on Linux or Android without a `Umask` line in `/proc/self/status` now first uses a clone that copies neither memory nor descriptors, preserving the caller's signal mask. A refused clone still falls back to a forked probe, and successful reads remain cached.
 - Fixed writes by the bash tool's shell and its built-in utilities to a full pipe, FIFO or terminal waiting in the kernel on a thread that the rest of the shell needs, so that nothing else on that thread ran until the reader made room. Under gVisor (GKE Sandbox) a pipe reports room with one byte free, and a write of at most 4 KiB then waited until all of it fitted; on any system a status line or a utility's help text written to a full output pipe could do the same. These writes no longer wait on those threads on any platform: on Linux a pipe is written through a non-blocking reopen of it, and every other such write (macOS, Windows, terminals and sockets) goes to a writer thread of the descriptor's own or to the blocking pool; a write whose descriptor cannot be duplicated fails with that error and never waits on those threads
 - Fixed the embedded shell losing up to 64 KiB written through a zsh multios redirection (`{ ... } >&1 >/dev/null`, `exec >&1 >/dev/null`) by `syswrite`, `sysread -o` or a builtin whose output went out at once: the tee only queued the bytes, the writer counted them as written, and the queue was dropped when the redirection or the run ended. Each write through the tee now ends once every target of the tee has it
 - `rm -r` keeps an empty directory swapped in after it checked the operand or a subdirectory, reporting `Not a directory` without `-f` and keeping it silently with `-f`

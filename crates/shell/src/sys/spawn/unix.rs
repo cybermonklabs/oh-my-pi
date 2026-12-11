@@ -1,19 +1,41 @@
 //! Unix spawning.
 //!
-//! **Paths.** `posix_spawn` (macOS; Linux with glibc ≥ 2.29) whenever it can
-//! express the spec: placement via `POSIX_SPAWN_SETSID`/`SETPGROUP`, stdio
-//! and extra fds via `adddup2`, cwd via `addchdir_np`, every signal not to be
-//! ignored reset to its default (`SETSIGDEF`, which restores `SIGPIPE` that
-//! Rust hosts ignore), an empty signal mask, and on macOS
-//! `POSIX_SPAWN_CLOEXEC_DEFAULT` so no stray host fd leaks into the child.
-//! It cannot set a umask or *ignore* a signal, so a spec whose umask differs
-//! from the process's, or that ignores a signal the host does not ignore,
-//! takes the fork path: std's `Command` with an async-signal-safe `pre_exec`
-//! hook (umask, extra fds, dispositions, `setsid`). A spec with
-//! redirections for the process to apply ([`SpawnSpec::redirs`]) takes a
-//! bare `fork`: std's `Command` and `posix_spawn` both wait for the exec,
-//! and an open in the child may wait for a FIFO's other end, which only the
-//! child may do (`fork_redirs`).
+//! **Paths.** On Linux an external starts in a vfork child (`vfork`): a
+//! `clone(CLONE_VM | CLONE_VFORK)` child, cloned by a launcher thread of the
+//! spawning thread (whose own signal mask never changes), that, on data
+//! prepared before the clone, places itself, takes a foreground job's
+//! terminal, sets the umask and cwd, installs the fds, sets every signal's
+//! disposition, empties its signal mask, sets its OOM adjustment and the
+//! resource limits, and execs the program. The clone copies none of the
+//! host's memory, and the kernel lets a vfork child set its own OOM
+//! adjustment without changing the host's. The adjustment, 1000, has the
+//! kernel kill the external and what it starts before the host when it
+//! picks one process to kill for lack of memory; it does not spare the host
+//! when a cgroup is killed as a whole (`memory.oom.group=1`).
+//!
+//! On macOS, `posix_spawn` whenever it can express the spec: placement via
+//! `POSIX_SPAWN_SETSID`/`SETPGROUP`, stdio and extra fds via `adddup2`, cwd
+//! via `addchdir_np`, every signal not to be ignored reset to its default
+//! (`SETSIGDEF`, which restores `SIGPIPE` that Rust hosts ignore), an empty
+//! signal mask, and `POSIX_SPAWN_CLOEXEC_DEFAULT` so no stray host fd leaks
+//! into the child. It cannot set a umask or *ignore* a signal, so a spec
+//! whose umask differs from the process's, or that ignores a signal the host
+//! does not ignore, takes the fork path: std's `Command` with an
+//! async-signal-safe `pre_exec` hook (umask, extra fds, dispositions,
+//! `setsid`), the only path on other Unix systems.
+//! Linux spawns that track file changes also keep this fork path, with the
+//! OOM adjustment set before the filter's existing listener handshake.
+//!
+//! A spec with redirections for the process to apply
+//! ([`SpawnSpec::redirs`]) takes a bare `fork`: the other paths wait for the
+//! exec, and an open in the child may wait for a FIFO's other end, which
+//! only the child may do (`fork_redirs`). On Linux that child sets its OOM
+//! adjustment too.
+//!
+//! **glibc's own signals**, 32 and 33, reach every external as bash's fork
+//! and exec leaves them: ignored when the process ignores them, else at
+//! their default (`internal`). An ignore the process inherited is passed
+//! on only on glibc 2.34 or later (see `internal`).
 //!
 //! **Placement** follows [`Sessions`]: `Detach` makes every external a
 //! session leader; `Share` uses the `setpgid` leader idiom (`New` leads a
@@ -24,13 +46,13 @@
 //! then targets the child's pid alone (a [`Scope`]). A job-controlled spawn
 //! (`PgroupSpec::Job`, under `Share` or `Inherit`) is placed like a `Share`
 //! one; a foreground job's child also takes the shell's terminal before it
-//! execs (the fork path: `posix_spawn` cannot), and the parent places it
-//! and hands over the terminal again after the spawn, so neither side
-//! races the other.
+//! execs (the vfork child on Linux, the fork path elsewhere), and the parent
+//! places it and hands over the terminal again after the spawn, so neither
+//! side races the other.
 //!
-//! **Busy programs.** On the `posix_spawn` and fork paths an exec that fails
-//! with `ETXTBSY` comes back at once as [`super::Started::Busy`], no process
-//! left of it, with the spawn kept for another try after a wait on the
+//! **Busy programs.** On the vfork, `posix_spawn` and fork paths an exec
+//! that fails with `ETXTBSY` comes back at once as [`super::Started::Busy`], no
+//! process left of it, with the spawn kept for another try after a wait on the
 //! caller's timer ([`super::Started::settle`]); or, as the spec asks
 //! ([`OnBusy`]), as `ETXTBSY` at once, or through `fork_redirs` with no
 //! redirections. The child of `fork_redirs`, whose exec the parent does not
@@ -44,6 +66,8 @@
 //! Linux, so its peak resident set is its own rather than the host's
 //! (`measure`).
 
+#[cfg(target_os = "macos")]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
 	cell::RefCell,
 	ffi::{CString, OsStr, c_char},
@@ -55,10 +79,7 @@ use std::{
 	},
 	path::Path,
 	process::{Command, Stdio},
-	sync::{
-		Arc, LazyLock,
-		atomic::{AtomicU64, Ordering},
-	},
+	sync::{Arc, LazyLock},
 	task::{Context, Poll},
 	thread,
 	time::{Duration, Instant},
@@ -181,17 +202,12 @@ fn next_wait(mb: &Arc<Mailbox>) -> Option<Wait> {
 
 /// Platform state of a spawner.
 pub(super) struct State {
-	/// The process umask when the spawner was created: `posix_spawn` cannot
-	/// set one, so specs asking for another take the fork path.
+	/// The process umask when the spawner was created. On macOS,
+	/// `posix_spawn` cannot set another, so such specs take the fork path.
 	umask:       Option<u32>,
 	groups:      Mutex<Groups>,
-	/// Optional libc extension: without it `posix_spawn` cannot set the cwd
-	/// (glibc < 2.29), so such libcs take the fork path. The gate also keeps
-	/// `POSIX_SPAWN_SETSID` (glibc 2.26+) off libcs older than that, where
-	/// `Place::Session` spawns would be refused with `EINVAL`. Never relax it
-	/// into "the cwd is already right, skip `addchdir`": glibc 2.17–2.25 would
-	/// then reach `posix_spawn` and fail every `Place::Session` spawn.
-	#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+	/// The libc extension that lets `posix_spawn` set the child's cwd.
+	#[cfg(target_os = "macos")]
 	add_chdir:   Option<posix::AddChdir>,
 	/// The record of every abandon escalation, in the order the externals
 	/// were dropped.
@@ -438,7 +454,7 @@ impl State {
 		Self {
 			umask: umask.or_else(process_umask),
 			groups: Mutex::new(Groups { list: Vec::new(), next_sweep: SWEEP }),
-			#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+			#[cfg(target_os = "macos")]
 			add_chdir: posix::add_chdir(),
 			#[cfg(test)]
 			escalations: Mutex::new(Vec::new()),
@@ -489,10 +505,7 @@ impl State {
 	/// Whether `posix_spawn` can express a spec with this umask and these
 	/// ignored signals (it can neither set a umask nor ignore a signal; the
 	/// child inherits both from the host).
-	#[cfg_attr(
-		not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))),
-		allow(dead_code, reason = "no posix_spawn path on this target")
-	)]
+	#[cfg(target_os = "macos")]
 	fn posix_eligible(&self, umask: u32, ign: SigSet) -> bool {
 		self.umask == Some(umask) && ign.iter().all(host_ignores)
 	}
@@ -708,19 +721,23 @@ fn ignored(ign: SigSet) -> [bool; NSIG] {
 
 /// Generation of the process's signal dispositions, bumped by
 /// [`dispositions_changed`].
+#[cfg(target_os = "macos")]
 static DISPOSITIONS: AtomicU64 = AtomicU64::new(1);
 
 /// The signals the process ignores, as [`host_ignored`] last read them, and
 /// the [`DISPOSITIONS`] generation of that reading.
+#[cfg(target_os = "macos")]
 static HOST_IGNORED: Mutex<(u64, [bool; NSIG])> = Mutex::new((0, [false; NSIG]));
 
 /// See [`crate::sys::dispositions_changed`].
+#[cfg(target_os = "macos")]
 pub(super) fn dispositions_changed() {
 	DISPOSITIONS.fetch_add(1, Ordering::Release);
 }
 
 /// The signals the process ignores (`true` at their numbers): read once per
 /// generation of the dispositions, not per spawn.
+#[cfg(target_os = "macos")]
 fn host_ignored() -> [bool; NSIG] {
 	let generation = DISPOSITIONS.load(Ordering::Acquire);
 	let mut cached = HOST_IGNORED.lock();
@@ -740,9 +757,137 @@ fn host_ignored() -> [bool; NSIG] {
 
 /// Whether the host itself ignores `sig` (children inherit that through
 /// `posix_spawn`).
+#[cfg(target_os = "macos")]
 fn host_ignores(sig: Signal) -> bool {
 	let n = usize::from(sig.number(Platform::current()));
 	host_ignored().get(n).copied().unwrap_or(false)
+}
+
+/// glibc's own signals, 32 (`SIGCANCEL`) and 33 (`SIGSETXID`), which its
+/// `sigaction`, `signal` and `sigaddset` refuse: read and set with the
+/// system call, and put in the vfork child's signal set by bit
+/// ([`internal::ignored_bits`]). An external starts with each ignored when
+/// the process ignores it ([`internal::ignored`]), else at its default, on
+/// every path. An ignore the process inherited and glibc then replaced with
+/// its own handler is passed on only on glibc 2.34 or later
+/// ([`internal::IGNORED_AT_LOAD`]). Only on `x86_64` and aarch64, whose
+/// layouts below are checked: elsewhere the vfork child gives both their
+/// default.
+#[cfg(all(
+	target_os = "linux",
+	target_env = "gnu",
+	any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod internal {
+	use std::{
+		io, ptr,
+		sync::atomic::{AtomicU8, Ordering},
+	};
+
+	/// The signals, in the order of [`ignored`]'s answer.
+	pub(super) const SIGNALS: [i32; 2] = [32, 33];
+
+	/// The kernel's `struct sigaction` on `x86_64` and aarch64, as words:
+	/// handler, flags, restorer, mask.
+	pub(super) type Action = [usize; 4];
+
+	/// The handler's word of an [`Action`].
+	pub(super) const HANDLER: usize = 0;
+
+	/// An action with `handler`, no flags and an empty mask.
+	pub(super) const fn with_handler(handler: libc::sighandler_t) -> Action {
+		[handler, 0, 0, 0]
+	}
+
+	/// `sig`'s action, replaced by `new` when given. Async-signal-safe.
+	pub(super) fn action(sig: i32, new: Option<&Action>) -> io::Result<Action> {
+		let mut old: Action = [0; 4];
+		// SAFETY: `new` is null or a valid action, `old` is writable and as
+		// large as the kernel's struct, and the kernel's sigset is 8 bytes.
+		let rc = unsafe {
+			libc::syscall(
+				libc::SYS_rt_sigaction,
+				sig,
+				new.map_or(ptr::null(), ptr::from_ref),
+				&raw mut old,
+				size_of::<u64>(),
+			)
+		};
+		if rc == 0 {
+			Ok(old)
+		} else {
+			Err(io::Error::last_os_error())
+		}
+	}
+
+	/// Set once read: [`IGNORED_AT_LOAD`] holds the reading at load.
+	pub(super) const READ: u8 = 0x80;
+
+	/// Bit `i` set: the process ignored `SIGNALS[i]` when it was loaded
+	/// ([`READ`] marks the reading done).
+	pub(super) static IGNORED_AT_LOAD: AtomicU8 = AtomicU8::new(0);
+
+	/// Fills [`IGNORED_AT_LOAD`] when the program or library is loaded. On
+	/// glibc 2.34 or later, glibc gives `SIGSETXID` a handler of its own at
+	/// the process's first thread (and `SIGCANCEL` at its first
+	/// `pthread_cancel`), so a later reading cannot see it was ignored; a
+	/// program reads before any thread. A library loaded into a process
+	/// that already runs threads reads that process's handler, and its
+	/// children get the default. On glibc 2.33 and older, libpthread
+	/// installs both handlers in its preinit function, which runs before
+	/// every other initializer (`-z initfirst`), so this reading never sees
+	/// an inherited ignore and children get both at the default. obash's
+	/// `--fault-mode=exec` re-exec loses the reading too: the exec resets
+	/// glibc's handlers to the default before the new image reads.
+	#[used]
+	#[unsafe(link_section = ".init_array")]
+	static READ_AT_LOAD: extern "C" fn() = read_at_load;
+
+	extern "C" fn read_at_load() {
+		let mut bits = READ;
+		for (i, sig) in SIGNALS.into_iter().enumerate() {
+			if action(sig, None).is_ok_and(|a| a[HANDLER] == libc::SIG_IGN) {
+				bits |= 1 << i;
+			}
+		}
+		IGNORED_AT_LOAD.store(bits, Ordering::Relaxed);
+	}
+
+	/// Whether an external starts with each of [`SIGNALS`] ignored: when
+	/// the process ignores it, or ignored it at load and glibc has given it
+	/// a handler since (bash starts no thread, so its children keep it
+	/// ignored).
+	pub(super) fn ignored() -> [bool; 2] {
+		// The address keeps the object holding the load-time reading in
+		// every program that spawns.
+		let _ = std::hint::black_box(&raw const READ_AT_LOAD);
+		let at_load = IGNORED_AT_LOAD.load(Ordering::Relaxed);
+		std::array::from_fn(|i| {
+			action(SIGNALS[i], None).is_ok_and(|a| {
+				let handler = a[HANDLER];
+				handler == libc::SIG_IGN || (handler != libc::SIG_DFL && at_load & (1 << i) != 0)
+			})
+		})
+	}
+
+	/// [`ignored`] as the vfork child reads it: bit `n - 1` of the kernel's
+	/// signal set for signal `n`, set for each one to start ignored.
+	pub(super) fn ignored_bits() -> u64 {
+		SIGNALS
+			.into_iter()
+			.zip(ignored())
+			.filter(|&(_, ign)| ign)
+			.fold(0, |set, (sig, _)| set | (1 << (sig - 1)))
+	}
+
+	/// In a forked child: give the signals the dispositions [`ignored`]
+	/// read before the fork. Async-signal-safe.
+	pub(super) fn apply(ignored: [bool; 2]) {
+		for (sig, ign) in SIGNALS.into_iter().zip(ignored) {
+			let handler = if ign { libc::SIG_IGN } else { libc::SIG_DFL };
+			let _ = action(sig, Some(&with_handler(handler)));
+		}
+	}
 }
 
 /// Everything `launch` needs besides the fds.
@@ -756,7 +901,7 @@ struct Program<'a> {
 	/// `(resource, soft, hard)` set in the child before exec.
 	rlimits: &'a [(Rlimit, Option<u64>, Option<u64>)],
 	/// A foreground job's terminal: the child makes its group the
-	/// terminal's foreground before it execs ([`attach_tty`]).
+	/// terminal's foreground before it execs (`attach_tty` on the fork paths).
 	tty:     Option<RawFd>,
 	/// Targets the child gets closed ([`StdioSpec::Closed`]): each is
 	/// installed from a null-device placeholder, then closed.
@@ -1208,7 +1353,7 @@ fn launch(
 ) -> io::Result<(i32, Place)> {
 	// `posix_spawn` cannot set resource limits either, nor hand a terminal
 	// to the child's group before the exec, nor install a seccomp filter.
-	#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+	#[cfg(target_os = "macos")]
 	if seccomp.is_none()
 		&& prog.rlimits.is_empty()
 		&& prog.tty.is_none()
@@ -1216,21 +1361,33 @@ fn launch(
 		&& let Some(add_chdir) = state.add_chdir
 	{
 		let exec = Exec::new(prog)?;
-		return retry_join(place, |p| posix::spawn(&exec, fds, prog.closed, p, prog.ign, add_chdir));
+		return retry_join(
+			place,
+			|p| posix::spawn(&exec, fds, prog.closed, p, prog.ign, add_chdir),
+			|error: &io::Error| error.raw_os_error() == Some(libc::EPERM),
+		);
 	}
-	#[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
+	#[cfg(not(target_os = "macos"))]
 	let _ = state;
+	#[cfg(target_os = "linux")]
+	if seccomp.is_none() {
+		return vfork_exec(prog, fds, place);
+	}
+	// Keep file-change tracking's existing fork handshake: its child installs
+	// the listener after all setup, before exec, and receives the same OOM
+	// adjustment.
 	fork_exec(prog, fds, place, seccomp.cloned())
 }
 
-/// Run `spawn` at `place`; a join refused with `EPERM` (the group emptied
-/// or moved sessions since `joinable`) retries as the leader of a new group.
-fn retry_join(
+/// Retry only a refused group join before exec. A failure after the program
+/// ran must never start the program again.
+fn retry_join<E>(
 	place: Place,
-	mut spawn: impl FnMut(Place) -> io::Result<i32>,
-) -> io::Result<(i32, Place)> {
+	mut spawn: impl FnMut(Place) -> Result<i32, E>,
+	refused_join: impl Fn(&E) -> bool,
+) -> Result<(i32, Place), E> {
 	match spawn(place) {
-		Err(e) if place.joins() && e.raw_os_error() == Some(libc::EPERM) => {
+		Err(e) if place.joins() && refused_join(&e) => {
 			let lead = Place::Group(0);
 			spawn(lead).map(|pid| (pid, lead))
 		},
@@ -1339,6 +1496,62 @@ impl Exec {
 	}
 }
 
+/// The Linux path: a vfork child (`vfork`) that sets up and execs the
+/// program from what is prepared here, before the clone. A spawn that failed
+/// after the program's exec fails with an error [`vfork::program_ran`] tells
+/// apart, and is not retried.
+#[cfg(target_os = "linux")]
+fn vfork_exec(prog: &Program<'_>, fds: &[(i32, Source)], place: Place) -> io::Result<(i32, Place)> {
+	let exec = Exec::new(prog)?;
+	let fds: Vec<(i32, RawFd)> = fds.iter().map(|(t, fd)| (*t, fd.as_raw_fd())).collect();
+	let limits = limits(prog);
+	let ignored_set = ignored(prog.ign)
+		.iter()
+		.enumerate()
+		.skip(1)
+		.filter(|&(_, &ign)| ign)
+		.fold(0u64, |set, (n, _)| set | (1 << (n - 1)));
+	// No `SigSet` holds glibc's own signals: the child gets them as the
+	// process has them (`internal`).
+	#[cfg(all(
+		target_os = "linux",
+		target_env = "gnu",
+		any(target_arch = "x86_64", target_arch = "aarch64")
+	))]
+	let ignored_set = ignored_set | internal::ignored_bits();
+	let mut child = vfork::Child {
+		path:    exec.path(),
+		argv:    exec.argv.as_ptr().cast(),
+		envp:    exec.env.ptrs.as_ptr().cast(),
+		cwd:     exec.cwd(),
+		session: false,
+		group:   None,
+		tty:     prog.tty,
+		umask:   prog.umask as libc::mode_t,
+		fds:     &fds,
+		closed:  prog.closed,
+		ignored: ignored_set,
+		limits:  &limits,
+	};
+	// The thread's launcher starts before the spawn: its start allocates.
+	vfork::prepare()?;
+	retry_join(
+		place,
+		|p| {
+			(child.session, child.group) = match p {
+				Place::Session => (true, None),
+				Place::Group(pgid) => (false, Some(pgid)),
+				Place::Inherit => (false, None),
+			};
+			// SAFETY: `child` points into `exec`, `fds`, `limits` and `prog`,
+			// alive for the call.
+			unsafe { vfork::spawn(&child) }
+		},
+		vfork::Failure::refused_join,
+	)
+	.map_err(io::Error::from)
+}
+
 /// The fork path: std's `Command` (fork, stdio, cwd, process group) plus an
 /// async-signal-safe `pre_exec` that finishes the setup and calls `execve`
 /// itself. std would `execvp`, whose libc retries a file without `#!` as a
@@ -1374,6 +1587,12 @@ fn fork_exec(
 	let limits = limits(prog);
 	let session = place == Place::Session;
 	let tty = prog.tty;
+	#[cfg(all(
+		target_os = "linux",
+		target_env = "gnu",
+		any(target_arch = "x86_64", target_arch = "aarch64")
+	))]
+	let internal_ignored = internal::ignored();
 	if let Place::Group(pgid) = place {
 		cmd.process_group(pgid);
 	}
@@ -1386,6 +1605,8 @@ fn fork_exec(
 			// capture that field (a bare `Vec<*mut c_char>`, not `Send`) instead
 			// of the `Exec` whose `Send`/`Sync` covers the pointers.
 			let exec = &exec;
+			#[cfg(target_os = "linux")]
+			omp_builtins::prefer_oom_kill();
 			// std placed the child in its group already; it takes the
 			// terminal while it still has the shell's dispositions.
 			if let Some(tty) = tty {
@@ -1407,6 +1628,12 @@ fn fork_exec(
 				}
 				libc::signal(n, if ign { libc::SIG_IGN } else { libc::SIG_DFL });
 			}
+			#[cfg(all(
+				target_os = "linux",
+				target_env = "gnu",
+				any(target_arch = "x86_64", target_arch = "aarch64")
+			))]
+			internal::apply(internal_ignored);
 			if session && libc::setsid() < 0 {
 				return Err(io::Error::last_os_error());
 			}
@@ -1424,13 +1651,17 @@ fn fork_exec(
 			Err(io::Error::last_os_error())
 		});
 	}
-	retry_join(place, |p| {
-		if let Place::Group(pgid) = p {
-			cmd.process_group(pgid);
-		}
-		// Dropping the `Child` neither waits nor kills; the waiter owns it.
-		cmd.spawn().map(|child| child.id() as i32)
-	})
+	retry_join(
+		place,
+		|p| {
+			if let Place::Group(pgid) = p {
+				cmd.process_group(pgid);
+			}
+			// Dropping the `Child` neither waits nor kills; the waiter owns it.
+			cmd.spawn().map(|child| child.id() as i32)
+		},
+		|error: &io::Error| error.raw_os_error() == Some(libc::EPERM),
+	)
 }
 
 /// The resource limits to set in the child; resources this platform lacks
@@ -1794,6 +2025,12 @@ fn fork_redirs(
 		.filter(|&n| n > 0)
 		.unwrap_or(1 << 16);
 	let ignore = ignored(prog.ign);
+	#[cfg(all(
+		target_os = "linux",
+		target_env = "gnu",
+		any(target_arch = "x86_64", target_arch = "aarch64")
+	))]
+	let internal_ignored = internal::ignored();
 	let mask = prog.umask as libc::mode_t;
 	let limits = limits(prog);
 	let raw: Vec<(i32, RawFd)> = fds.iter().map(|(t, fd)| (*t, fd.as_raw_fd())).collect();
@@ -1858,6 +2095,10 @@ fn fork_redirs(
 	if pid == 0 {
 		// SAFETY: as above (the forked child).
 		unsafe {
+			// A fork child has memory of its own: this changes only its own
+			// adjustment.
+			#[cfg(target_os = "linux")]
+			omp_builtins::prefer_oom_kill();
 			match place {
 				Place::Session => {
 					libc::setsid();
@@ -1900,6 +2141,12 @@ fn fork_redirs(
 				}
 				libc::signal(n, if ign { libc::SIG_IGN } else { libc::SIG_DFL });
 			}
+			#[cfg(all(
+				target_os = "linux",
+				target_env = "gnu",
+				any(target_arch = "x86_64", target_arch = "aarch64")
+			))]
+			internal::apply(internal_ignored);
 			// Only now may pending signals arrive: they act as on the program.
 			let empty = std::mem::zeroed::<libc::sigset_t>();
 			libc::sigprocmask(libc::SIG_SETMASK, &raw const empty, std::ptr::null_mut());
@@ -2297,7 +2544,7 @@ unsafe fn count_close(keep: &[i32], open_max: i32) {
 	}
 }
 
-#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+#[cfg(target_os = "macos")]
 mod posix {
 	use std::{cell::RefCell, io, mem::MaybeUninit, os::fd::AsRawFd};
 
@@ -2371,38 +2618,14 @@ mod posix {
 		*const libc::c_char,
 	) -> libc::c_int;
 
-	#[cfg(target_os = "macos")]
-	#[allow(clippy::unnecessary_wraps, reason = "the libc extension is optional on Linux")]
+	#[allow(clippy::unnecessary_wraps, reason = "tests exercise the path without this extension")]
 	pub(super) const fn add_chdir() -> Option<AddChdir> {
 		Some(libc::posix_spawn_file_actions_addchdir_np)
 	}
 
-	#[cfg(target_os = "linux")]
-	pub(super) fn add_chdir() -> Option<AddChdir> {
-		// A direct reference prevents loading on glibc < 2.29 before the
-		// spawner can choose its existing fork fallback.
-		static ADD_CHDIR: std::sync::LazyLock<Option<AddChdir>> = std::sync::LazyLock::new(|| {
-			// SAFETY: RTLD_DEFAULT and this NUL-terminated symbol name are valid.
-			let symbol = unsafe {
-				libc::dlsym(libc::RTLD_DEFAULT, c"posix_spawn_file_actions_addchdir_np".as_ptr())
-			};
-			if symbol.is_null() {
-				None
-			} else {
-				// SAFETY: the resolved libc function has the AddChdir signature
-				// and remains available for the lifetime of the process.
-				Some(unsafe { std::mem::transmute::<*mut libc::c_void, AddChdir>(symbol) })
-			}
-		});
-		*ADD_CHDIR
-	}
-
 	/// `POSIX_SPAWN_SETSID` (`<sys/spawn.h>`, macOS 10.15+; absent from the
 	/// libc crate).
-	#[cfg(target_os = "macos")]
 	const SETSID: libc::c_int = 0x0400;
-	#[cfg(target_os = "linux")]
-	const SETSID: libc::c_int = libc::POSIX_SPAWN_SETSID as libc::c_int;
 
 	fn check(rc: libc::c_int) -> io::Result<()> {
 		if rc == 0 {
@@ -2510,10 +2733,7 @@ mod posix {
 				},
 				Place::Inherit => {},
 			}
-			#[cfg(target_os = "macos")]
-			{
-				flags |= libc::POSIX_SPAWN_CLOEXEC_DEFAULT;
-			}
+			flags |= libc::POSIX_SPAWN_CLOEXEC_DEFAULT;
 			// SAFETY: sigset_t is plain data, initialized by sigemptyset below.
 			let mut empty: libc::sigset_t = unsafe { std::mem::zeroed() };
 			// SAFETY: as above.
@@ -3109,6 +3329,8 @@ pub(super) fn kill_leftovers(shared: &Shared) -> io::Result<Vec<Leftover>> {
 mod measure;
 #[cfg(target_os = "linux")]
 pub(crate) mod seccomp;
+#[cfg(target_os = "linux")]
+mod vfork;
 
 /// Whether spawns can track their process tree's file changes.
 #[allow(clippy::missing_const_for_fn, reason = "probes the kernel at runtime on Linux")]

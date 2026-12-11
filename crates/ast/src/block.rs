@@ -1508,7 +1508,9 @@ mod tests {
 				continue;
 			}
 			if used + len > budget {
-				break;
+				// A file added before this point must not end the entire stride
+				// sample.
+				continue;
 			}
 			used += len;
 			picked.push(path.clone());
