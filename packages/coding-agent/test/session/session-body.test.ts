@@ -965,50 +965,49 @@ describe("IndexedSessionStorage full writes of lines a generator yields", () => 
 });
 
 describe("streamed full-write review regressions", () => {
-	it.each(["spool", "memory", "failed spool"] as const)(
-		"rechecks a commit guard at the end of a body from %s",
-		async mode => {
-			const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "omp-body-guard-"));
-			vi.spyOn(os, "tmpdir").mockReturnValue(tmp);
-			vi.spyOn(logger, "warn").mockImplementation(() => {});
-			const errors = vi.spyOn(logger, "error").mockImplementation(() => {});
-			if (mode === "memory") withoutAccountId();
-			if (mode === "failed spool") {
-				const blocker = path.join(tmp, "not-a-directory");
-				fs.writeFileSync(blocker, "");
-				vi.spyOn(os, "tmpdir").mockReturnValue(path.join(blocker, "tmp"));
-			}
-			try {
-				const backend = new StreamingMemoryBackend();
-				const storage = new IndexedSessionStorage(backend);
-				await storage.initialize();
-				const target = "/guarded.jsonl";
-				await storage.writeText(target, "previous body\n");
-				let allowed = true;
-				const write = backend.writeFullStream.bind(backend);
-				vi.spyOn(backend, "writeFullStream").mockImplementation(async (file, chunks, length) => {
-					async function* invalidated(): AsyncGenerator<Uint8Array> {
-						for await (const chunk of chunks) {
-							yield chunk;
-							allowed = false;
+	for (const mode of ["spool", "memory", "failed spool"] as const) {
+		it.skipIf(mode !== "memory" && process.getuid === undefined)(
+			`rechecks a commit guard at the end of a body from ${mode}`,
+			async () => {
+				const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "omp-body-guard-"));
+				vi.spyOn(os, "tmpdir").mockReturnValue(tmp);
+				vi.spyOn(logger, "warn").mockImplementation(() => {});
+				const errors = vi.spyOn(logger, "error").mockImplementation(() => {});
+				if (mode === "memory") withoutAccountId();
+				const disk = mode === "failed spool" ? fillDiskUnder(tmp) : undefined;
+				try {
+					const backend = new StreamingMemoryBackend();
+					const storage = new IndexedSessionStorage(backend);
+					await storage.initialize();
+					const target = "/guarded.jsonl";
+					await storage.writeText(target, "previous body\n");
+					let allowed = true;
+					const write = backend.writeFullStream.bind(backend);
+					vi.spyOn(backend, "writeFullStream").mockImplementation(async (file, chunks, length) => {
+						async function* invalidated(): AsyncGenerator<Uint8Array> {
+							for await (const chunk of chunks) {
+								yield chunk;
+								allowed = false;
+							}
 						}
-					}
-					await write(file, invalidated(), length);
-				});
-				await storage.writeLinesAtomic(target, [`${"x".repeat(1024 * 1024)}\n`], {
-					commitGuard: () => allowed,
-				});
-				expect(allowed).toBe(false);
-				expect(backend.sessions.get(target)).toBe("previous body\n");
-				expect(backend.streamedBytes).toEqual([]);
-				expect(errors.mock.calls).toEqual([]);
-				expect(storage.statSync(target).size).toBe(Buffer.byteLength("previous body\n"));
-			} finally {
-				vi.restoreAllMocks();
-				await fsp.rm(tmp, { recursive: true, force: true });
-			}
-		},
-	);
+						await write(file, invalidated(), length);
+					});
+					await storage.writeLinesAtomic(target, [`${"x".repeat(1024 * 1024)}\n`], {
+						commitGuard: () => allowed,
+					});
+					expect(allowed).toBe(false);
+					expect(backend.sessions.get(target)).toBe("previous body\n");
+					expect(backend.streamedBytes).toEqual([]);
+					expect(errors.mock.calls).toEqual([]);
+					if (disk) expect(disk.refused()).toBe(1);
+					expect(storage.statSync(target).size).toBe(Buffer.byteLength("previous body\n"));
+				} finally {
+					vi.restoreAllMocks();
+					await fsp.rm(tmp, { recursive: true, force: true });
+				}
+			},
+		);
+	}
 
 	it("requires exact bytes to confirm a failed publish", async () => {
 		const backend = new StreamingMemoryBackend();

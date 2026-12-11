@@ -207,7 +207,19 @@ export class SessionStatsTracker {
 		return capped(count({ ...replayed, content: generated })) + count({ ...replayed, content: results });
 	}
 
-	/** Apply the request's credential, history-binding, malformed-call and redaction rules before counting. */
+	/**
+	 * Assistant turn `message`, at `index` in the transcript `messages`, as
+	 * `model`'s request replays it (`withoutUnreplayedBlocks`): redacted when
+	 * the session's `secrets.enabled` redacts its requests, and with the
+	 * session's active OAuth credential for `model`'s provider (when any) and
+	 * the newest history rewrite before the turn. Because the credential comes
+	 * from `oauth.accounts` and the rewrite from the transcript, the count
+	 * keeps reasoning the request drops when the session has not used or pinned
+	 * an OAuth account for the provider, when the active credential is a stored
+	 * API key or environment key, when the request rotates credentials at send
+	 * time, or when a rewrite is stamped only on the request's copy of a
+	 * message.
+	 */
 	#replayedAnswer(
 		message: AssistantMessage,
 		index: number,

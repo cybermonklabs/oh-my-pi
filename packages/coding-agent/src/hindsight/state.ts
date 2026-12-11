@@ -368,10 +368,12 @@ export interface HindsightConversationTracking {
 	readonly lastRetainedPrefixKey: string;
 	readonly mentalModelsSnippet: string | undefined;
 	readonly mentalModelsLoadedAt: number | undefined;
+	/** The entries the full-session transcript cache covers; undefined when it covers none. */
+	readonly retainedEntries: RetainedEntries | undefined;
 }
 
 /** Entries in the retention span already covered by the full-session transcript cache. */
-interface RetainedEntries {
+export interface RetainedEntries {
 	start: number;
 	first: SessionEntry;
 	last: SessionEntry;
@@ -537,6 +539,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			lastRetainedPrefixKey: this.#lastRetainedPrefixKey,
 			mentalModelsSnippet: this.mentalModelsSnippet,
 			mentalModelsLoadedAt: this.mentalModelsLoadedAt,
+			retainedEntries: this.#retainedEntries,
 		};
 	}
 
@@ -555,7 +558,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		this.#lastRetainedMessageIndex = tracking.lastRetainedMessageIndex;
 		this.#cachedTranscript = tracking.cachedTranscript;
 		this.#lastRetainedPrefixKey = tracking.lastRetainedPrefixKey;
-		this.#retainedEntries = undefined;
+		this.#retainedEntries = tracking.retainedEntries;
 		this.mentalModelsSnippet = tracking.mentalModelsSnippet;
 		this.mentalModelsLoadedAt = tracking.mentalModelsLoadedAt;
 	}

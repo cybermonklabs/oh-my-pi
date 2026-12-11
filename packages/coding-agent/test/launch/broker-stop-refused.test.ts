@@ -74,18 +74,12 @@ describe.skipIf(process.platform === "win32")("a daemon stop whose terminate rej
 		);
 	}, 20_000);
 
-	it("fails the stop when the walk could not read the whole tree and the daemon still runs", async () => {
+	it("fails the stop whatever the refusal says, while the daemon still runs", async () => {
 		await withRefusingDaemon(
-			() =>
-				Promise.reject(
-					new Error(
-						"cannot list the threads of process 1: Too many open files: signalled 0 processes of the tree, " +
-							"but one the walk could not read may not have been",
-					),
-				),
+			() => Promise.reject(Object.assign(new Error("the terminate was aborted"), { name: "AbortError" })),
 			async (client, daemonPid) => {
 				await expect(client.request({ op: "stop", unit: NAME, timeoutMs: 500 })).rejects.toThrow(
-					"the walk could not read",
+					"the terminate was aborted",
 				);
 				expect(Process.fromPid(daemonPid)?.status()).toBe(ProcessStatus.Running);
 			},

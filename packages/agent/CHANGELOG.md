@@ -27,6 +27,7 @@
 - Added `errorDisplayMessage` and `errorRetryAfterMs` to proxy error events, keeping shown diagnostics and header retry timing separate from provider text ([#17656](https://github.com/can1357/oh-my-pi/pull/17656) by [@sjawhar](https://github.com/sjawhar))
 - Added `PruneResult.pruned`, a list of exported `ToolResultPrune` records (each blanked tool result's entry id, notice, and `prunedAt`), and `blankToolResult()`, which applies one record to a loaded copy of its tool result.
 - Added `AgentOptions.imagePlaceholder`, `Agent.imagePlaceholderFor()` and `TokenizerOptions.imagePlaceholder` so image-block counts follow the text a request sends instead of pixels.
+- `prepareBranchEntries` takes the summary request's transcript (`BranchTranscript`) and keeps the newest entries whose transcript fits the budget
 - Added `AgentLoopConfig.onToolFreeTurn` and `Agent.toolFreeTurn` so hosts can suppress work triggered by streamed tool calls during a turn that accepts no tools
 - Added `Agent.lastTurnToolChoice` and `AgentContinueOptions.toolChoice` so an empty-turn retry keeps its original tool choice ahead of queued directives
 - Added `Agent.sentToolDefinition()`, `Agent.restoreSentToolDefinitions()` and `SentToolDefinitions.get()` for restoring the exact tool definitions a resumed conversation declared

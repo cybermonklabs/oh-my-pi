@@ -130,7 +130,11 @@ export interface SessionStorageBackend {
 	/**
 	 * {@link writeFull} of the UTF-8 bytes `chunks` yields, `byteLength` in all,
 	 * without holding them whole; the same size check, and the content replaced
-	 * all at once. A stream that fails, or ends short, replaces nothing.
+	 * all at once. Read the stream until it reports done before committing,
+	 * also once `byteLength` bytes have come: the storage checks a guarded
+	 * rewrite's commit guard again at that end, and fails the stream when the
+	 * guard no longer passes. A stream that fails or yields a different byte
+	 * count replaces nothing.
 	 * Optional: without it the storage reads the spooled body back whole and
 	 * calls {@link writeFull}, and a full rewrite whose spool cannot be used
 	 * fails.
