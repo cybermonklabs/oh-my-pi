@@ -76,11 +76,18 @@ for (const backend of backends) {
 			await storage.load?.({ dirs: [localDir] });
 			const reads: string[] = [];
 			const store = storage as unknown as Record<string, unknown>;
-			for (const method of ["readTextSlices", "readText", "readChunks", "readTextHeads"]) {
+			for (const method of [
+				"readTextSlices",
+				"readStoredSlices",
+				"readText",
+				"readChunks",
+				"readTextHeads",
+				"readStoredHeads",
+			]) {
 				const original = store[method];
 				if (typeof original !== "function") continue;
 				store[method] = function (this: unknown, ...args: unknown[]) {
-					if (method === "readTextHeads") {
+					if (method === "readTextHeads" || method === "readStoredHeads") {
 						for (const file of args[0] as string[]) reads.push(file);
 					} else reads.push(String(args[0]));
 					return (original as (...callArgs: unknown[]) => unknown).apply(this, args);

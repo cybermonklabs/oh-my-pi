@@ -106,6 +106,7 @@ async function openStore(
 				client.close();
 			}
 		});
+		await RedisSessionStorage.enablePathIndex({ client, prefix });
 		storage = await RedisSessionStorage.create({ client, prefix });
 		stored = async file => (await client.get(`${prefix}file:${file}`)) ?? undefined;
 	} else {

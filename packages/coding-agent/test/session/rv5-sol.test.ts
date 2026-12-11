@@ -84,9 +84,14 @@ async function fixture(
 				client.close();
 			}
 		});
+		await RedisSessionStorage.enablePathIndex({ client, prefix });
 	}
-	const open = (wrapClient?: typeof wrap) =>
-		db ? db.open({ claims: false, wrap: wrapClient }) : RedisSessionStorage.create({ client: client!, prefix });
+	const open = async (wrapClient?: typeof wrap) => {
+		if (db) return db.open({ claims: false, wrap: wrapClient });
+		const storage = await RedisSessionStorage.create({ client: client!, prefix });
+		await storage.refresh();
+		return storage;
+	};
 	if (c.noIndex && db) {
 		// The first store creates the tables; both test stores must observe the missing index at open.
 		await (await open()).drain();

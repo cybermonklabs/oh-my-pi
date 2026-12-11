@@ -191,6 +191,16 @@ export interface SessionStorageBackend {
 		prefixBytes: number,
 	): Promise<Map<string, { head: string; title: SessionStorageReadTitle }>>;
 	/**
+	 * {@link readHeads} with a leading U+FEFF kept, as {@link readSlices} with
+	 * `keepBom` reads the stored head. Optional and separate from the display
+	 * decoding of {@link readHeads}: without it stored heads use per-file
+	 * {@link readSlices} with `keepBom`, even when {@link readHeads} exists.
+	 */
+	readStoredHeads?(
+		paths: readonly string[],
+		prefixBytes: number,
+	): Promise<Map<string, { head: string; title: SessionStorageReadTitle }>>;
+	/**
 	 * A window of the stored bytes, the session's stored size in bytes, and
 	 * its title metadata, all from one read of the backing store; `null` when
 	 * `path` holds no session. The title the read finds picks the window:
@@ -1837,7 +1847,17 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * {@link SessionStorageBackend.readHeads} can read them together (SQL, one statement per 100 paths);
 	 * other backends read {@link SessionStorageBackend.readSlices} each. A path the store does not hold is left out.
 	 */
-	async readTextHeads(paths: readonly string[], prefixBytes: number): Promise<Map<string, string>> {
+	readTextHeads(paths: readonly string[], prefixBytes: number): Promise<Map<string, string>> {
+		return this.#readHeads(paths, prefixBytes, false);
+	}
+
+	/** Physical heads for strict header checks, with a leading U+FEFF kept and no title overlay. */
+	readStoredHeads(paths: readonly string[], prefixBytes: number): Promise<Map<string, string>> {
+		return this.#readHeads(paths, prefixBytes, true);
+	}
+
+	/** Both head views share path loading, bounded reads and per-file error handling. */
+	async #readHeads(paths: readonly string[], prefixBytes: number, stored: boolean): Promise<Map<string, string>> {
 		if (this.#deferredOpen) await this.pendingOpen();
 		await this.#loadPaths(paths);
 		const held = uniquePaths(paths).filter(file => this.#index.has(file));
@@ -1849,12 +1869,13 @@ export class IndexedSessionStorage implements SessionStorage {
 		}
 		await Promise.all(held.map(file => this.#awaitPath(file)));
 		let read: Map<string, { head: string; title: SessionStorageReadTitle }>;
-		if (this.#backend.readHeads) {
-			read = held.length > 0 ? await this.#backend.readHeads(held, prefixLimit) : new Map();
+		const readHeads = stored ? this.#backend.readStoredHeads : this.#backend.readHeads;
+		if (readHeads) {
+			read = held.length > 0 ? await readHeads.call(this.#backend, held, prefixLimit) : new Map();
 		} else {
 			const { results } = await mapWithConcurrencyLimitAllSettled(held, 16, async file => {
 				try {
-					const [head, , title] = await this.#backend.readSlices(file, prefixLimit, 0);
+					const [head, , title] = await this.#backend.readSlices(file, prefixLimit, 0, stored);
 					return { head, title };
 				} catch (err) {
 					if (!isEnoent(err)) throw err;
@@ -1869,7 +1890,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			}
 		}
 		for (const [file, { head, title }] of read) {
-			heads.set(file, title ? overlayTitleSlotPrefix(head, prefixLimit, title) : head);
+			heads.set(file, !stored && title ? overlayTitleSlotPrefix(head, prefixLimit, title) : head);
 		}
 		return heads;
 	}

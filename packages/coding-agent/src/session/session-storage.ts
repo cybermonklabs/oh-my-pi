@@ -708,6 +708,15 @@ export interface SessionStorage {
 	 */
 	readTextHeads?(paths: readonly string[], prefixBytes: number): Promise<Map<string, string>>;
 	/**
+	 * The physical head window of each of `paths`, keyed by path, with a leading
+	 * U+FEFF kept and no title laid over it, as {@link readStoredSlices} reads it.
+	 * Missing paths are left out. Optional, separately from {@link readTextHeads}:
+	 * without it a caller reads each head through {@link readStoredSlices}, never
+	 * through a display-head method that may ignore a stored-view argument.
+	 * Wrappers that expose it must forward this capability too.
+	 */
+	readStoredHeads?(paths: readonly string[], prefixBytes: number): Promise<Map<string, string>>;
+	/**
 	 * The UTF-8 text from byte `offset` to the end, and the size in bytes the
 	 * read observed; an offset at or past the end reads as `""`. Optional:
 	 * {@link readSessionTextFrom} falls back to a whole read on backends that

@@ -131,16 +131,32 @@ for (const kind of kinds)
 					reads.push(args[0]);
 					return originalSlices(...args);
 				});
+				const originalStoredSlices = w.storage.readStoredSlices?.bind(w.storage);
+				const storedSlices = originalStoredSlices
+					? spyOn(w.storage, "readStoredSlices").mockImplementation((...args) => {
+							reads.push(args[0]);
+							return originalStoredSlices(...args);
+						})
+					: undefined;
 				const originalHeads = w.storage.readTextHeads?.bind(w.storage);
 				const heads = originalHeads
-					? spyOn(w.storage, "readTextHeads").mockImplementation((files, bytes) => {
-							for (const file of files) reads.push(file);
-							return originalHeads(files, bytes);
+					? spyOn(w.storage, "readTextHeads").mockImplementation((...args) => {
+							for (const file of args[0]) reads.push(file);
+							return originalHeads(...args);
+						})
+					: undefined;
+				const originalStoredHeads = w.storage.readStoredHeads?.bind(w.storage);
+				const storedHeads = originalStoredHeads
+					? spyOn(w.storage, "readStoredHeads").mockImplementation((...args) => {
+							for (const file of args[0]) reads.push(file);
+							return originalStoredHeads(...args);
 						})
 					: undefined;
 				const result = await resolveResumableSession(X.slice(0, 8), w.cwd, undefined, w.storage);
 				slices.mockRestore();
+				storedSlices?.mockRestore();
 				heads?.mockRestore();
+				storedHeads?.mockRestore();
 				console.log(
 					"LOCAL_PREFIX",
 					kind,

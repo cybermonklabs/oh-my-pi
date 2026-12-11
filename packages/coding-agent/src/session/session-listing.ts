@@ -934,15 +934,15 @@ async function* sessionGroups(
 }
 
 /**
- * The first {@link SESSION_LIST_PREFIX_BYTES} of each of `files` that reads, keyed by file, as a listing's
- * read gives them: in one read for each 100 files where the storage reads heads together
- * ({@link SessionStorage.readTextHeads}), else one read each. A failed batch falls back to individual
- * reads, so only unreadable files are omitted.
+ * The first {@link SESSION_LIST_PREFIX_BYTES} of each readable file, as stored,
+ * with a leading U+FEFF kept and no title projection: in batches where the storage
+ * supports {@link SessionStorage.readStoredHeads}, else through {@link readStoredSlices}
+ * for each file. A failed batch falls back to individual physical reads.
  */
 async function readSessionHeads(files: readonly string[], storage: SessionStorage): Promise<Map<string, string>> {
-	if (storage.readTextHeads) {
+	if (storage.readStoredHeads) {
 		try {
-			return await storage.readTextHeads(files, SESSION_LIST_PREFIX_BYTES);
+			return await storage.readStoredHeads(files, SESSION_LIST_PREFIX_BYTES);
 		} catch {
 			// Isolate unreadable files as the per-file path does.
 		}
@@ -952,7 +952,7 @@ async function readSessionHeads(files: readonly string[], storage: SessionStorag
 		getSessionListWorkerCount(files.length),
 		async file => {
 			try {
-				return (await storage.readTextSlices(file, SESSION_LIST_PREFIX_BYTES, 0))[0];
+				return (await readStoredSlices(storage, file, SESSION_LIST_PREFIX_BYTES, 0))[0];
 			} catch {
 				return undefined;
 			}

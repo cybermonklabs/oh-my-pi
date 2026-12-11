@@ -152,16 +152,26 @@ for (const kind of backends)
 				const unrelatedReads: Array<{ method: string; via: string; args: unknown[]; continuation: boolean }> = [];
 				const store = w.storage as unknown as Record<string, unknown>;
 				const restores: Array<() => void> = [];
-				for (const method of ["readTextSlices", "readText", "readChunks", "readTextHeads"]) {
+				for (const method of [
+					"readTextSlices",
+					"readStoredSlices",
+					"readText",
+					"readChunks",
+					"readTextHeads",
+					"readStoredHeads",
+				]) {
 					const original = store[method];
 					if (typeof original !== "function") continue;
 					store[method] = function (this: unknown, ...args: unknown[]) {
-						const batched = method === "readTextHeads" && Array.isArray(args[0]) && args[0].includes(unrelated);
+						const batched =
+							(method === "readTextHeads" || method === "readStoredHeads") &&
+							Array.isArray(args[0]) &&
+							args[0].includes(unrelated);
 						if (args[0] === unrelated || batched) {
 							const continuation = (new Error().stack ?? "").includes("continuationsAfter");
-							// A requested batched head is the same per-path prefix read, with no tail.
+							// Display and stored heads observe the same physical prefix read, with no tail.
 							unrelatedReads.push({
-								method: batched ? "readTextSlices" : method,
+								method: batched || method === "readStoredSlices" ? "readTextSlices" : method,
 								via: method,
 								args: batched ? [args[1], 0] : args.slice(1),
 								continuation,

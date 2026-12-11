@@ -6048,10 +6048,27 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * {@link SessionStorageBackend.readHeads}: the head windows of `paths`, in one statement per
 	 * {@link HEAD_READ_BATCH} of them, each with the title metadata of its session row.
 	 */
-	async readHeads(
+	readHeads(
 		paths: readonly string[],
 		prefixBytes: number,
 	): Promise<Map<string, { head: string; title: SessionStorageReadTitle }>> {
+		return this.#readHeads(paths, prefixBytes, false);
+	}
+
+	/** The same batched head windows, decoded with a leading U+FEFF kept for stored-header validation. */
+	readStoredHeads(
+		paths: readonly string[],
+		prefixBytes: number,
+	): Promise<Map<string, { head: string; title: SessionStorageReadTitle }>> {
+		return this.#readHeads(paths, prefixBytes, true);
+	}
+
+	async #readHeads(
+		paths: readonly string[],
+		prefixBytes: number,
+		keepBom: boolean,
+	): Promise<Map<string, { head: string; title: SessionStorageReadTitle }>> {
+		const decoder = keepBom ? utf8DecoderKeepingBom : utf8Decoder;
 		const heads = new Map<string, { head: string; title: SessionStorageReadTitle }>();
 		for (const batch of batches(paths, HEAD_READ_BATCH)) {
 			const query = this.#q.readHeads(batch.length);
@@ -6073,7 +6090,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			for (const [path, session] of sessions) {
 				this.#measured(path, session.byte_len);
 				heads.set(path, {
-					head: utf8Decoder.decode(joinSliceBytes(session.head, parts.get(path) ?? [])),
+					head: decoder.decode(joinSliceBytes(session.head, parts.get(path) ?? [])),
 					title: rowTitle(session),
 				});
 			}

@@ -1953,6 +1953,12 @@ const OPERATIONS = {
 		},
 		sites: [[/^SELECT 0 AS kind, path, 0 AS start_offset, /, "read"]],
 	},
+	readStoredHeads: {
+		async drive(fake) {
+			await (await claiming(fake)).readStoredHeads([FILE, OTHER_FILE], 64);
+		},
+		sites: [[/^SELECT 0 AS kind, path, 0 AS start_offset, /, "read"]],
+	},
 	readFrom: {
 		async drive(fake) {
 			await (await claiming(fake)).readTextFrom(FILE, 0, 64);
