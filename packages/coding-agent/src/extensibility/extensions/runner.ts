@@ -770,6 +770,7 @@ export class ExtensionRunner {
 	 */
 	#nativeToolResolver?: (name: string) => { tool: AgentTool; makeContext: () => AgentToolContext } | undefined;
 	#toolCallPreflight?: ToolCallPreflight;
+	#beforeSessionStart?: () => Promise<void>;
 
 	/** Wires the native-tool resolver used by {@link invokeNativeTool}. */
 	setNativeToolResolver(
@@ -780,6 +781,10 @@ export class ExtensionRunner {
 
 	setToolCallPreflight(preflight: ToolCallPreflight | undefined): void {
 		this.#toolCallPreflight = preflight;
+	}
+
+	setBeforeSessionStart(hook: (() => Promise<void>) | undefined): void {
+		this.#beforeSessionStart = hook;
 	}
 
 	async runToolCallPreflightBefore(
@@ -2138,6 +2143,7 @@ export class ExtensionRunner {
 		) {
 			await this.sessionManager.loadHistory("extension hook without a reducer");
 		}
+		if (event.type === "session_start") await this.#beforeSessionStart?.();
 		// Defer the per-event context allocation (and the Promise.race/Bun.sleep
 		// timeout machinery) to the first matching handler. Streaming sessions emit
 		// message_update / tool_execution_* per delta with usually no extension

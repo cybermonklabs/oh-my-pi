@@ -4195,6 +4195,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			cancel: toolCallId => this.#ttsr.cancelBridgedToolCall(toolCallId),
 		});
 		this.agent.setOnBeforeYield(() => this.#ttsr.settleJudgments());
+		// A stored prompt settles before `session_start` hooks, so they read the prompt a full open gives them.
+		// A failed apply prevents hook delivery and leaves the plan pending for a later retry.
+		this.#extensionRunner?.setBeforeSessionStart?.(() => this.applyPendingPrompt("stored prompt session_start"));
 		this.agent.setOnModelCallSystemPrompt(prompt => {
 			if (!this.#unsubscribeAgent) return;
 			this.#tools.recordPrimaryModelCall(prompt);

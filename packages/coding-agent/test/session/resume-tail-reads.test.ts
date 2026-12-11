@@ -13,7 +13,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, setSystemTime, vi
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import type { ExtensionContext, ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { readRpcPromptState } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -39,6 +39,7 @@ import {
 import { storedPromptDigestOf } from "@oh-my-pi/pi-coding-agent/session/stored-system-prompt";
 import * as promptBuilder from "@oh-my-pi/pi-coding-agent/system-prompt";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import type { ContextUsage } from "@oh-my-pi/pi-tui/status-line/types";
 import { SQL } from "bun";
 import { answer, withoutCacheControl } from "../helpers/anthropic-gateway";
 import { byteSize } from "../helpers/longest-value";
@@ -86,6 +87,9 @@ registerCarryRule(READS_VARIANT_PADDING, "none");
 const cachedAnswerFrom = (base: number) => (turn: number) =>
 	answer(base + turn, { cacheWriteTokens: 100, cacheWriteTtl: "1h" });
 
+/** Each hook receives the same manager facade as its runner's createContext call. */
+const readsStartupObservers = new WeakMap<ExtensionContext["sessionManager"], (ctx: ExtensionContext) => void>();
+
 /** Stand-in extension matching startup session_start default-inactive tool activation. */
 const readsToolActivationExtension: ExtensionFactory = pi => {
 	pi.registerSessionReducer({
@@ -114,6 +118,7 @@ const readsToolActivationExtension: ExtensionFactory = pi => {
 		});
 		await pi.setActiveTools([...pi.getActiveTools(), "reads_variant_status"]);
 	});
+	pi.on("session_start", (_event, ctx) => readsStartupObservers.get(ctx.sessionManager)?.(ctx));
 };
 
 /** Stand-in extension matching startup resources_discover skill directory discovery. */
@@ -134,12 +139,35 @@ const readsSkillDiscoveryExtension: ExtensionFactory = pi => {
 	pi.on("resources_discover", (_event, ctx) => ({ skillPaths: [`${ctx.cwd}/variant-skills`] }));
 };
 
-function variantOptions(workDir: string, context: string): Partial<CreateAgentSessionOptions> {
+/** Read-only startup hooks leave the SDK's initial prompt unchanged. */
+const readsSameInputExtension: ExtensionFactory = pi => {
+	pi.registerSessionReducer({
+		id: "test.reads-variant.same-input",
+		version: 1,
+		scope: "path",
+		retains: "entry count for the same-input startup reader",
+		init: () => ({ count: 0 }),
+		step(state) {
+			state.count++;
+		},
+		read: state => state.count,
+		validate: (state): state is { count: number } =>
+			typeof state === "object" && state !== null && "count" in state && typeof state.count === "number",
+	});
+	pi.on("session_start", (_event, ctx) => {
+		ctx.getSystemPrompt();
+		ctx.getContextUsage();
+	});
+	pi.on("session_start", (_event, ctx) => readsStartupObservers.get(ctx.sessionManager)?.(ctx));
+	pi.on("resources_discover", () => ({ skillPaths: [] }));
+};
+
+function variantOptions(workDir: string, context: string, sameInputs = false): Partial<CreateAgentSessionOptions> {
 	return {
 		appendSystemPrompt: "You review the parser changes of this repository.",
 		contextFiles: [{ path: path.join(workDir, "AGENTS.md"), content: context }],
 		toolNames: ["read"],
-		extensions: [readsToolActivationExtension, readsSkillDiscoveryExtension],
+		extensions: sameInputs ? [readsSameInputExtension] : [readsToolActivationExtension, readsSkillDiscoveryExtension],
 		mergeDiscoveredSkillPaths: true,
 		settings: Settings.isolated({
 			"providers.cacheRetention": "long",
@@ -159,7 +187,7 @@ interface VariantSession {
  * Seed one >1 MiB session through the real writer with a compaction near the end and identical tail part layout:
  * `withPrompt: true` uses a prefix-bound model that writes a `system-prompt` entry before the cut; `false` writes none.
  */
-async function seedReadsVariant(workDir: string, withPrompt: boolean): Promise<VariantSession> {
+async function seedReadsVariant(workDir: string, withPrompt: boolean, sameInputs = false): Promise<VariantSession> {
 	const storage = new FileSessionStorage();
 	const manager = SessionManager.create(workDir, path.join(workDir, withPrompt ? "prompted" : "baseline"), storage, {
 		suppressBreadcrumb: true,
@@ -169,7 +197,7 @@ async function seedReadsVariant(workDir: string, withPrompt: boolean): Promise<V
 		"",
 		workDir,
 		storage,
-		{ ...variantOptions(workDir, "Build with make."), sessionManager: manager },
+		{ ...variantOptions(workDir, "Build with make.", sameInputs), sessionManager: manager },
 		cachedAnswerFrom(withPrompt ? 100 : 500),
 	);
 	try {
@@ -719,30 +747,62 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 		);
 	}
 
-	let variantFixtures:
-		| { workDir: string; baseline: VariantSession; prompted: VariantSession; fullSystem: string }
-		| undefined;
-	const loadVariantFixtures = async () => {
-		if (variantFixtures) return variantFixtures;
-		const workDir = path.join(root.path(), "stored-prompt-variant");
+	const variantFixtures = new Map<
+		string,
+		{
+			workDir: string;
+			baseline: VariantSession;
+			prompted: VariantSession;
+			fullSystem: string;
+			hookSystem: string[] | undefined;
+			hookUsage: ContextUsage | undefined;
+		}
+	>();
+	const loadVariantFixtures = async (context: string, sameInputs: boolean) => {
+		const cached = variantFixtures.get(context);
+		if (cached) return cached;
+		const workDir = path.join(root.path(), sameInputs ? "same-prompt-variant" : "stored-prompt-variant");
 		await Bun.write(
 			path.join(workDir, "variant-skills/check/SKILL.md"),
 			"---\nname: reads-variant-check\ndescription: Inspect the parser state for the reads variant.\n---\nInspect parser state.\n",
 		);
-		const baseline = await seedReadsVariant(workDir, false);
-		const prompted = await seedReadsVariant(workDir, true);
+		if (variantFixtures.size === 0) {
+			// Reducer declarations are process-wide: warm all variants before caching their first records.
+			// The same factories keep their owners even when a scenario loads them at different inline indices.
+			const storage = new FileSessionStorage();
+			const declarations = await openAgentSession("", workDir, storage, {
+				extensions: [readsToolActivationExtension, readsSkillDiscoveryExtension, readsSameInputExtension],
+				sessionManager: SessionManager.create(workDir, path.join(workDir, "declarations"), storage, {
+					suppressBreadcrumb: true,
+				}),
+			});
+			await declarations.close();
+		}
+		const baseline = await seedReadsVariant(workDir, false, sameInputs);
+		const prompted = await seedReadsVariant(workDir, true, sameInputs);
 		expect(prompted.system).toContain("Build with make.");
 		expect(prompted.system).not.toContain("Build with ninja.");
+		let hookSystem: string[] | undefined;
+		let hookUsage: ContextUsage | undefined;
 		const fullManager = await openFullReference(prompted.file, workDir, await Bun.file(prompted.file).bytes());
 		const full = await openAgentSession(
 			"",
 			workDir,
 			fullManager.getStorage(),
-			{ ...variantOptions(workDir, "Build with ninja."), sessionManager: fullManager },
+			{
+				...variantOptions(workDir, context, sameInputs),
+				sessionManager: fullManager,
+			},
 			cachedAnswerFrom(6000),
 		);
+		const hookManager = full.session.extensionRunner?.createContext().sessionManager;
 		let fullSystem: string;
 		try {
+			if (!hookManager) throw new Error("Expected the declared startup extension");
+			readsStartupObservers.set(hookManager, ctx => {
+				hookSystem = ctx.getSystemPrompt();
+				hookUsage = ctx.getContextUsage();
+			});
 			expect(fullManager.isHistoryLoaded()).toBe(true);
 			await initializeExtensions(full.session, {
 				reportSendError: (_action, error) => {
@@ -755,17 +815,27 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 			await full.session.prompt("one measured stored-prompt turn");
 			fullSystem = withoutCacheControl(full.requests[0]?.system);
 		} finally {
+			if (hookManager) readsStartupObservers.delete(hookManager);
 			await full.close();
 		}
-		variantFixtures = { workDir, baseline, prompted, fullSystem };
-		return variantFixtures;
+		const fixture = { workDir, baseline, prompted, fullSystem, hookSystem, hookUsage };
+		variantFixtures.set(context, fixture);
+		return fixture;
 	};
 
-	for (const { adapter, url } of BACKENDS) {
+	for (const { adapter, url, context, sameInputs } of BACKENDS.flatMap(backend =>
+		[
+			{ context: "Build with ninja.", sameInputs: false },
+			{ context: "Build with make.", sameInputs: true },
+		].map(scenario => ({ ...backend, ...scenario })),
+	)) {
 		it.skipIf(!url)(
-			`reads zero extra rows or bytes at open for a stored prompt before the cut, then one exact clamped range at get_state or first request (${adapter})`,
+			`reads zero extra rows or bytes at open for a stored prompt before the cut, ${sameInputs ? "and zero through same-input hooks" : "then one exact clamped range before session_start"} (${adapter})`,
 			async () => {
-				const { workDir, baseline, prompted, fullSystem } = await loadVariantFixtures();
+				const { workDir, baseline, prompted, fullSystem, hookSystem, hookUsage } = await loadVariantFixtures(
+					context,
+					sameInputs,
+				);
 				const db = new Db(adapter, url ?? "");
 				const report: string[] = [];
 				interface PhaseCounts {
@@ -821,15 +891,26 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 							const chunks = vi.spyOn(reader, "readChunks");
 							const whole = vi.spyOn(reader, "readText");
 							const render = vi.spyOn(promptBuilder, "buildSystemPrompt");
+							let startupSystem: string[] | undefined;
+							let startupUsage: ContextUsage | undefined;
 							const opened = await openAgentSession(
 								target,
 								workDir,
 								reader,
-								{ ...variantOptions(workDir, "Build with ninja."), sessionManager: manager },
+								{
+									...variantOptions(workDir, context, sameInputs),
+									sessionManager: manager,
+								},
 								cachedAnswerFrom(replyBase),
 							);
+							const hookManager = opened.session.extensionRunner?.createContext().sessionManager;
 							capture("SDK");
 							try {
+								if (!hookManager) throw new Error("Expected the declared startup extension");
+								readsStartupObservers.set(hookManager, ctx => {
+									startupSystem = ctx.getSystemPrompt();
+									startupUsage = ctx.getContextUsage();
+								});
 								const rendersBeforeHooks = render.mock.calls.length;
 								const errors: unknown[] = [];
 								await initializeExtensions(opened.session, {
@@ -838,8 +919,10 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 								});
 								expect(errors).toEqual([]);
 								capture("hooks");
-								expect(render.mock.calls.length).toBeGreaterThan(rendersBeforeHooks);
-								expect(opened.session.getActiveToolNames()).toContain("reads_variant_status");
+								if (!sameInputs) {
+									expect(render.mock.calls.length).toBeGreaterThan(rendersBeforeHooks);
+									expect(opened.session.getActiveToolNames()).toContain("reads_variant_status");
+								}
 								let rpcState:
 									| { systemPrompt: readonly string[]; dumpTools: ReadonlyArray<{ name: string }> }
 									| undefined;
@@ -862,8 +945,11 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 										: undefined,
 									system: withoutCacheControl(opened.requests[0]?.system),
 									rpcState,
+									startupSystem,
+									startupUsage,
 								};
 							} finally {
+								if (hookManager) readsStartupObservers.delete(hookManager);
 								db.counter.counting = false;
 								ranges.mockRestore();
 								chunks.mockRestore();
@@ -886,13 +972,15 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 							`/sessions/m6/v-prmt-${tag}.jsonl`,
 							boundary === "get_state" ? 2000 : 3000,
 						);
-						for (const phase of ["open", "SDK", "hooks"] as const) {
+						for (const phase of sameInputs ? ["open", "SDK", "hooks"] : ["open", "SDK"]) {
 							expect(promptedResult.byPhase[phase]!.rows).toBe(baselineResult.byPhase[phase]!.rows);
 							expect(promptedResult.byPhase[phase]!.bytes).toBe(baselineResult.byPhase[phase]!.bytes);
 							expect(promptedResult.byPhase[phase]!.statements).toBe(baselineResult.byPhase[phase]!.statements);
 						}
 						expect(promptedResult.byPhase.SDK).toMatchObject({ rows: 0, bytes: 0, statements: 0 });
-						expect(promptedResult.byPhase.hooks).toMatchObject({ rows: 0, bytes: 0, statements: 0 });
+						if (sameInputs) {
+							expect(promptedResult.byPhase.hooks).toMatchObject({ rows: 0, bytes: 0, statements: 0 });
+						}
 						expect(baselineResult.rangeCalls).toEqual([]);
 						if (boundary === "get_state") {
 							expect(baselineResult.byPhase.get_state).toMatchObject({ rows: 0, bytes: 0, statements: 0 });
@@ -901,32 +989,41 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 						const line = promptedResult.line;
 						if (!line) throw new Error("Expected the stored prompt's physical range");
 						expect(line.start + line.bytes).toBeLessThan(VARIANT_PREFIX_END);
-						expect(promptedResult.rangeCalls).toEqual([line]);
+						expect(promptedResult.rangeCalls).toEqual(sameInputs ? [] : [line]);
 						expect(promptedResult.chunksCalls).toBe(0);
 						expect(promptedResult.wholeCalls).toBe(0);
-						const applyPhase = promptedResult.byPhase[boundary]!;
-						expect(applyPhase.statements).toBe(1);
-						expect(applyPhase.bytes).toBe(line.bytes);
-						expect(applyPhase.rows).toBeGreaterThanOrEqual(2);
-						expect(applyPhase.rows).toBeLessThanOrEqual(3);
+						if (!sameInputs) {
+							const applyPhase = promptedResult.byPhase.hooks!;
+							expect(applyPhase.statements).toBe(1);
+							expect(applyPhase.bytes).toBe(line.bytes);
+							expect(applyPhase.rows).toBeGreaterThanOrEqual(2);
+							expect(applyPhase.rows).toBeLessThanOrEqual(3);
+						}
+						expect(promptedResult.byPhase["first request"]).toMatchObject({ rows: 0, bytes: 0, statements: 0 });
+						expect(hookSystem).toBeDefined();
+						expect(promptedResult.startupSystem).toBeDefined();
+						if (!sameInputs) {
+							expect(hookUsage).toBeDefined();
+							expect(promptedResult.startupUsage).toBeDefined();
+						}
+						expect(promptedResult.startupSystem).toEqual(hookSystem);
+						expect(promptedResult.startupUsage).toEqual(hookUsage);
 						if (boundary === "get_state") {
-							expect(promptedResult.byPhase["first request"]).toMatchObject({
-								rows: 0,
-								bytes: 0,
-								statements: 0,
-							});
+							expect(promptedResult.byPhase.get_state).toMatchObject({ rows: 0, bytes: 0, statements: 0 });
 							expect(
 								withoutCacheControl(
 									promptedResult.rpcState!.systemPrompt.map(text => ({ type: "text", text })),
 								),
 							).toBe(prompted.system);
-							expect(promptedResult.rpcState!.dumpTools.map(tool => tool.name)).toContain(
-								"reads_variant_status",
-							);
+							if (!sameInputs) {
+								expect(promptedResult.rpcState!.dumpTools.map(tool => tool.name)).toContain(
+									"reads_variant_status",
+								);
+							}
 						}
 						expect(promptedResult.loaded).toBe(false);
 						expect(baselineResult.loaded).toBe(false);
-						expect(baselineResult.system).toContain("Build with ninja.");
+						expect(baselineResult.system).toContain(context);
 						expect(promptedResult.system).toBe(prompted.system);
 						expect(promptedResult.system).toBe(fullSystem);
 					}
