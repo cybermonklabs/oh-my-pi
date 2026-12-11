@@ -846,7 +846,7 @@ export class RelayBridge {
 			this.#pendingRpc.delete(key);
 		}
 		const codePrefix = `${inst.code}:`;
-		for (const entry of [...this.#keys.values()]) {
+		for (const entry of this.#keys.values()) {
 			if (!entry.key.startsWith(codePrefix)) continue;
 			for (const sent of entry.attaches) if (sent.socket === socket) entry.attaches.delete(sent);
 			if (entry.committed?.socket === socket) entry.committed = null;
@@ -1011,14 +1011,20 @@ export class RelayBridge {
 	 * before it retires anything, so the sessions of the tabs its list omits or shows discarded, and the children of a
 	 * tab it shows unattached, still get their events. Each event replays under that token, so an object a replayed
 	 * report creates counts as that hello's.
+	 *
+	 * Counted reports still lift refusals in wire order. Their URL history starts from `known`, each tab the relay knew
+	 * before the hello with its URL then, and advances with each counted upsert, preserving navigation away and back
+	 * without restoring the reports' stale tab fields.
 	 */
-	#applyEarlyEvents(socket: RelaySocket, superseded = 0, hello: number): void {
+	#applyEarlyEvents(socket: RelaySocket, superseded = 0, hello: number, known: ReadonlyMap<string, string>): void {
 		const early = this.#earlyEvents.get(socket);
 		const instanceId = this.#socketInstance.get(socket);
 		this.#earlyEvents.delete(socket);
 		if (!early || instanceId === undefined) return;
 		const inst = this.#instances.get(instanceId);
 		if (!inst || inst.socket !== socket) return;
+		// URL history at the replay position: counted creations and removals may change its keys.
+		const urls = new Map(known);
 		let skip = superseded;
 		for (const event of early) {
 			if (skip > 0 && isTabEvent(event)) {
@@ -1027,7 +1033,16 @@ export class RelayBridge {
 				// Keep recipients until the remaining debugger events have replayed.
 				if (event.t === "tabRemoved") {
 					inst.removedTabIds.add(event.tabId);
-					this.#endCleanupAuthority(tabKeyOf(inst.code, event.tabId));
+					const key = tabKeyOf(inst.code, event.tabId);
+					this.#endCleanupAuthority(key);
+					urls.delete(key);
+				} else if (!inst.removedTabIds.has(event.tab.tabId)) {
+					// Keep navigation's refusal reset without restoring the report's stale tab fields.
+					const key = tabKeyOf(inst.code, event.tab.tabId);
+					const tab = this.#tabs.get(key);
+					const urlChanged = event.t === "tabUpdated" && event.urlChanged === true;
+					if (tab) this.#onNavigation(tab, urls.get(key), event.tab.url, urlChanged);
+					urls.set(key, event.tab.url);
 				}
 				continue;
 			}
@@ -1115,8 +1130,9 @@ export class RelayBridge {
 		// untouched, which is what lets Chrome and Edge share one relay.
 		const seen = new Set<number>();
 		const attachedNow = new Set(msg.attachedTabIds);
-		const known = new Set<string>();
-		for (const tab of this.#tabs.values()) if (tab.instanceId === instanceId) known.add(tab.tabKey);
+		// Each tab the relay knew before the hello, with its URL then: survivor repair reads its keys, replay its URLs.
+		const known = new Map<string, string>();
+		for (const tab of this.#tabs.values()) if (tab.instanceId === instanceId) known.set(tab.tabKey, tab.url);
 		for (const snap of msg.tabs) {
 			seen.add(snap.tabId);
 			this.#onTabUpsert(snap, instanceId, { silent: true, hello });
@@ -1140,7 +1156,7 @@ export class RelayBridge {
 			if (tab.attempt && tab.attempt.socket !== socket) tab.attempt = null;
 		}
 		// Then the events sent before the hello, while every session and child they were sent to is still there.
-		this.#applyEarlyEvents(socket, msg.tabEventsBeforeSnapshot, hello);
+		this.#applyEarlyEvents(socket, msg.tabEventsBeforeSnapshot, hello, known);
 		// Only then retire listed targets that replay removed or made unavailable, without a debugger-detached notice
 		// for a hidden snapshot survivor. Counted removals also override a stale listed snapshot.
 		for (const tab of listed) {
@@ -2450,6 +2466,16 @@ export class RelayBridge {
 		for (const conn of this.#conns.values()) conn.claims.delete(tabKey);
 	}
 
+	/**
+	 * Clear refusal and invalidate older attach answers on a known URL change or an explicit navigation marker.
+	 * An unknown prior URL alone is not evidence of navigation.
+	 */
+	#onNavigation(tab: TabState, prior: string | undefined, url: string, urlChanged = false): void {
+		if (!urlChanged && (prior === undefined || prior === url)) return;
+		tab.refusal = undefined;
+		tab.attachGeneration++;
+	}
+
 	#onTabUpsert(
 		snap: TabSnapshot,
 		instanceId: string,
@@ -2467,11 +2493,7 @@ export class RelayBridge {
 			tab = new TabState(instanceId, inst.code, snap.tabId, snap, opts.hello ?? 0);
 			this.#tabs.set(key, tab);
 		} else {
-			// A new page: an attach answer about the previous one no longer decides whether Chrome refuses the tab.
-			if (tab.url !== snap.url) {
-				tab.refusal = undefined;
-				tab.attachGeneration++;
-			}
+			this.#onNavigation(tab, tab.url, snap.url);
 			// A replayed report this hello accepted restores a key its tab list omitted.
 			if (opts.replaying) tab.omittedClosing = false;
 			// The user dragging a tab out of the omp group is an opt-out; the

@@ -146,7 +146,11 @@ export type ExtToRelayMessage =
 	| { t: "cdpEvent"; tabId: number; sessionId?: string; method: string; params?: Record<string, unknown> }
 	| { t: "detached"; tabId: number; reason: string; relayInitiated?: boolean }
 	| { t: "tabCreated"; tab: TabSnapshot }
-	| { t: "tabUpdated"; tab: TabSnapshot }
+	/**
+	 * `urlChanged`: Chrome's update named a URL (`changeInfo.url`), so the tab navigated, maybe back to the URL it left.
+	 * Absent from the tab's other reports and in older extensions; an older relay ignores it.
+	 */
+	| { t: "tabUpdated"; tab: TabSnapshot; urlChanged?: true }
 	| { t: "tabRemoved"; tabId: number }
 	| { t: "rpcResult"; id: number; ok: boolean; result?: unknown; error?: string }
 	| { t: "ping" };

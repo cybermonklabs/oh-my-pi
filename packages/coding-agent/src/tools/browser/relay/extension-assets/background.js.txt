@@ -1,4 +1,4 @@
-// packages/coding-agent/src/tools/browser/relay/protocol.ts
+// ../coding-agent/src/tools/browser/relay/protocol.ts
 var EXTENSION_RELOAD_PROTOCOL_VERSION = 1;
 var FOREIGN_FRAME_REFUSAL = /chrome-extension:\/\/ URL of different extension/i;
 var ALREADY_ATTACHED = /Another debugger is already attached/i;
@@ -7,7 +7,7 @@ function isTabEvent(msg) {
   return msg.t === "tabCreated" || msg.t === "tabUpdated" || msg.t === "tabRemoved";
 }
 
-// packages/browser-relay/extension/debugger-ownership.ts
+// extension/debugger-ownership.ts
 async function ownedDebuggerTabs(targets, probe) {
   const owned = await Promise.all(targets.map(async (target) => {
     if (!target.attached || target.tabId === undefined)
@@ -25,7 +25,7 @@ async function ownsDebugger(tabId, probe) {
   }
 }
 
-// packages/browser-relay/extension/download-pairing.ts
+// extension/download-pairing.ts
 var DOWNLOAD_PAIRING_MS = 5000;
 var DOWNLOAD_LOOKUP_MS = 60000;
 
@@ -76,7 +76,7 @@ class DownloadPairing {
   }
 }
 
-// packages/browser-relay/extension/foreign-frames.ts
+// extension/foreign-frames.ts
 var RETRY_DELAYS_MS = [50, 100, 200, 400];
 var sweeps = new Map;
 async function pastForeignFrames(tabId, request) {
@@ -138,7 +138,7 @@ async function neutralizeForeignFrames(tabId) {
   }
 }
 
-// packages/browser-relay/extension/background.ts
+// extension/background.ts
 var DEFAULT_PORT = 9224;
 var PING_INTERVAL_MS = 20000;
 var RECONNECT_MIN_MS = 1000;
@@ -474,11 +474,11 @@ chrome.tabs.onCreated.addListener((tab) => {
   if (snap)
     post({ t: "tabCreated", tab: snap });
 });
-chrome.tabs.onUpdated.addListener((tabId, _changeInfo, tab) => {
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   tabRevision.set(tabId, ++moment);
   const snap = snapshot(tab);
   if (snap)
-    post({ t: "tabUpdated", tab: snap });
+    post({ t: "tabUpdated", tab: snap, urlChanged: changeInfo.url !== undefined ? true : undefined });
 });
 chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
   const activatedAt = ++moment;

@@ -441,10 +441,10 @@ chrome.tabs.onCreated.addListener(tab => {
 	if (snap) post({ t: "tabCreated", tab: snap });
 });
 
-chrome.tabs.onUpdated.addListener((tabId, _changeInfo, tab) => {
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 	tabRevision.set(tabId, ++moment);
 	const snap = snapshot(tab);
-	if (snap) post({ t: "tabUpdated", tab: snap });
+	if (snap) post({ t: "tabUpdated", tab: snap, urlChanged: changeInfo.url !== undefined ? true : undefined });
 });
 
 chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
