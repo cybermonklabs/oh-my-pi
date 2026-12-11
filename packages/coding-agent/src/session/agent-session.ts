@@ -548,11 +548,13 @@ import {
 	isAdvisorCard,
 	isDisplayableQueuedMessage,
 	isHiddenUserCompanion,
+	isSessionAgentNotice,
 	isUserAuthoredQueuedMessage,
 	isUserQueuedMessage,
 	queueChipRichText,
 	queueChipText,
 	readMessageRichText,
+	SESSION_AGENT_NOTICE_TYPE,
 	toRestoredQueuedMessage,
 } from "./queued-messages";
 import { checkCodexBalance, logResetSpend, readResetMarker, resetLockPath, withResetFence } from "./reset-fence";
@@ -1476,6 +1478,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #heldQueuedMessages = new Set<AgentMessage>();
 	/** Held messages the editor took back meanwhile; their holder does not put them back. */
 	readonly #withdrawnHeldMessages = new WeakSet<AgentMessage>();
+	/** Session-agent notices whose message is still being prepared for a queue ({@link #holdPreparingNotices}). */
+	readonly #preparingSessionAgentNotices = new Set<CustomMessage>();
+	/**
+	 * Session-agent notices a model call took from {@link #missingContextMessages} that the transcript has not recorded
+	 * yet. Each leaves at its `message_end`; a run's start or end drops one an earlier run never recorded, so the next
+	 * call or queued message announces its agents again. Queued-notice builders count them as told.
+	 */
+	readonly #inFlightSessionAgentNotices = new Set<AgentMessage>();
 	/** Queued extension/agent messages that an editor-restoring interrupt withdrew
 	 *  (`clearQueue({ forInterrupt: true })`). The abort that follows takes them out of the
 	 *  queues and records them in the transcript without starting a turn. */
@@ -5343,6 +5353,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.agent.abort(TERMINAL_TOOL_RESULT_ABORT_REASON);
 			}
 		}
+		if (event.type === "message_end") this.#inFlightSessionAgentNotices.delete(event.message);
+		else if (event.type === "agent_start" || event.type === "agent_end") this.#inFlightSessionAgentNotices.clear();
 		if (event.type !== "agent_end") {
 			const processing = this.#processAgentEvent(event);
 			if ((event.type === "message_start" || event.type === "message_end") && isAdvisorCard(event.message)) {
@@ -9419,7 +9431,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *   never carried one, such as one an extension started before any prompt, gets none, as the prompt path adds
 	 *   them at each prompt ({@link #branchCarriesCustomMessage}, {@link #branchCarriesVibeModeNote});
 	 * - the notices of what changed since the prompt the model holds that the context no longer tells it, the top-level
-	 *   tools and mounted tool commands included ({@link SessionTools.missingContextNotices}).
+	 *   tools and mounted tool commands included ({@link SessionTools.missingContextNotices}); a session-agent notice
+	 *   a queued message carries counts as told, since it reaches the model with that message
+	 *   ({@link #queuedSessionAgentNotices}).
 	 * The call sends them after its newest content, and later calls replay them from there.
 	 */
 	async #missingContextMessages(context: AgentContext): Promise<AgentMessage[]> {
@@ -9478,8 +9492,59 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const vibeMode = this.#buildVibeModeMessage();
 			if (vibeMode && this.#branchCarriesTransientModeNote(this.#vibeModeNoteSentAfter)) missing.push(vibeMode);
 		}
-		missing.push(...this.#tools.missingContextNotices(byType, context.systemPrompt, enabledToolNames));
+		const queuedNotices = this.#queuedSessionAgentNotices();
+		const told =
+			queuedNotices.length > 0
+				? new Map(byType).set(SESSION_AGENT_NOTICE_TYPE, [
+						...customMessagesOf(byType, SESSION_AGENT_NOTICE_TYPE),
+						...queuedNotices,
+					])
+				: byType;
+		const notices = this.#tools.missingContextNotices(told, context.systemPrompt, enabledToolNames);
+		for (const notice of notices) {
+			if (isSessionAgentNotice(notice)) this.#inFlightSessionAgentNotices.add(notice);
+		}
+		missing.push(...notices);
 		return missing;
+	}
+
+	/**
+	 * The session-agent notices queued messages carry: each announces the `m<N>` agents its message's `^` mention
+	 * tagged and rides ahead of that message ({@link #takeQueuedSessionAgentNotice}), so a model call that goes out
+	 * before the message must not announce them too. A message counts while it is prepared for a queue
+	 * ({@link #holdPreparingNotices}), waits in a queue, is held out of one, is on its way into a request, or waits as
+	 * an aside; one withdrawn or dropped takes its notice along.
+	 */
+	#queuedSessionAgentNotices(): CustomMessage[] {
+		const notices = [...this.#preparingSessionAgentNotices];
+		const queues: Iterable<AgentMessage>[] = [
+			this.agent.peekUndeliveredQueuedMessages(),
+			this.agent.peekSteeringQueue(),
+			this.agent.peekFollowUpQueue(),
+			this.#heldQueuedMessages,
+			this.#irc.peekAsides(),
+		];
+		for (const queue of queues) {
+			for (const message of queue) {
+				if (isSessionAgentNotice(message)) notices.push(message);
+			}
+		}
+		return notices;
+	}
+
+	/**
+	 * Counts the session-agent notices among `messages` as queued until the returned handle is disposed: from when
+	 * they are built until their message is on its queue or dropped. Preparing the message awaits (image
+	 * normalization, a session change check), and a model call in that gap must not announce those agents first.
+	 */
+	#holdPreparingNotices(messages: readonly AgentMessage[]): Disposable {
+		const notices = messages.filter(isSessionAgentNotice);
+		for (const notice of notices) this.#preparingSessionAgentNotices.add(notice);
+		return {
+			[Symbol.dispose]: () => {
+				for (const notice of notices) this.#preparingSessionAgentNotices.delete(notice);
+			},
+		};
 	}
 
 	/**
@@ -10921,13 +10986,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// session-agent notice (which tells the model about the alias) must ride
 		// with the message via prependMessages — not as a separate steer — so the
 		// model sees both in the same turn (#14093). A queued prompt announces only
-		// the aliases it references and nothing queued ahead of it announces.
-		const sessionAgentNotice = options?.synthetic
-			? undefined
-			: this.isStreaming
-				? this.#takeQueuedSessionAgentNotice(expandedText, options?.streamingBehavior)
-				: this.#tools.takeSessionAgentNotice();
-		const prependNotices = sessionAgentNotice ? [...keywordNotices, sessionAgentNotice] : keywordNotices;
+		// the aliases it references and nothing queued ahead of it announces. The notice
+		// is built where its message is queued, after every await above, and counts as
+		// coming for any model call until the message is queued ({@link #holdPreparingNotices}).
+		const queuedNotices = (takeNotice: () => CustomMessage | undefined): CustomMessage[] => {
+			const notice = options?.synthetic ? undefined : takeNotice();
+			return notice ? [...keywordNotices, notice] : keywordNotices;
+		};
 
 		// Agent-initiated synthetic prompts (auto-continue, plan, reminders) are not user turns.
 		if (options?.userInitiated ?? !options?.synthetic) this.#noteUserTurn();
@@ -10950,7 +11015,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const queued = await this.#queueUserMessage(expandedText, options?.images, streamingBehavior, {
 				timestamp: submittedAt,
 				attribution: promptAttribution,
-				prependMessages: prependNotices,
+				prependMessages: queuedNotices(() => this.#takeQueuedSessionAgentNotice(expandedText, streamingBehavior)),
 				rawText: typedText,
 				onPromptQueued: options?.onPromptQueued,
 				onPromptAdmitted: onPromptQueuedAdmitted,
@@ -11024,7 +11089,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const queued = await this.#queueUserMessage(expandedText, options?.images, streamingBehavior, {
 				timestamp: submittedAt,
 				attribution: promptAttribution,
-				prependMessages: prependNotices,
+				prependMessages: queuedNotices(() =>
+					this.#tools.takeSessionAgentNotice([...this.agent.state.messages, ...this.#inFlightSessionAgentNotices]),
+				),
 				rawText: typedText,
 				preprocessed: { images: normalizedImages },
 				preparedInput: input,
@@ -11229,19 +11296,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				? readSkillPromptDetails(message.details)
 				: undefined;
 		const textContent = projectSkillPromptText(message.content, skillDetails, this.#obfuscator);
-		let keywordNotices: CustomMessage[] = [];
+		const keywordNotices = skillDetails ? this.#createMagicKeywordNotices(skillDetails.args ?? "") : [];
 		// Queued deliveries bypass the idle-turn notice injection, so a queued user
 		// skill prompt carries the session-agent notice itself, like a queued typed
-		// prompt (#14093).
-		let queuedNotices: CustomMessage[] = keywordNotices;
-		if (skillDetails) {
-			keywordNotices = this.#createMagicKeywordNotices(skillDetails.args ?? "");
-			const sessionAgentNotice =
-				options?.queueOnly || this.isStreaming
-					? this.#takeQueuedSessionAgentNotice(textContent, options?.streamingBehavior)
-					: this.#tools.takeSessionAgentNotice();
-			queuedNotices = sessionAgentNotice ? [...keywordNotices, sessionAgentNotice] : keywordNotices;
-		}
+		// prompt (#14093), built where it is queued as #dispatchPrompt builds it.
+		const queuedNotices = (takeNotice: () => CustomMessage | undefined): CustomMessage[] => {
+			const notice = skillDetails ? takeNotice() : undefined;
+			return notice ? [...keywordNotices, notice] : keywordNotices;
+		};
 
 		if (options?.queueOnly || this.isStreaming) {
 			const streamingBehavior = options?.streamingBehavior;
@@ -11255,7 +11317,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			const queued = await this.#queueCustomMessage(message, streamingBehavior, {
 				queueChipText: options?.queueChipText,
-				prependMessages: queuedNotices,
+				prependMessages: queuedNotices(() => this.#takeQueuedSessionAgentNotice(textContent, streamingBehavior)),
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
 			});
@@ -11308,7 +11370,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const queued = await this.#queueCustomMessage(message, streamingBehavior, {
 				queueChipText: options?.queueChipText,
 				preprocessed: { content: preparedMessage.content },
-				prependMessages: queuedNotices,
+				prependMessages: queuedNotices(() =>
+					this.#tools.takeSessionAgentNotice([...this.agent.state.messages, ...this.#inFlightSessionAgentNotices]),
+				),
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
 			});
@@ -11405,7 +11469,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#models.applyChillax(promptText);
 				if (referenced.size === 0) return additional;
 				const notice = this.#tools.takeSessionAgentNotice(
-					[...this.agent.peekUndeliveredQueuedMessages(), ...messages, ...additional],
+					[
+						...this.#inFlightSessionAgentNotices,
+						...this.agent.peekUndeliveredQueuedMessages(),
+						...messages,
+						...additional,
+					],
 					referenced,
 				);
 				return notice ? [...additional, notice] : additional;
@@ -12132,9 +12201,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * The session-agent notice for a user message queued now in `mode`: the `m<N>` agents its
-	 * expanded `text` references that no notice in context or queued ahead of it announces.
-	 * Other roster changes ride the next direct prompt, so a message queued in another queue
-	 * never repeats them.
+	 * expanded `text` references that no notice in context, in a model call still in flight, or
+	 * queued ahead of it announces. Other roster changes ride the next direct prompt, so a
+	 * message queued in another queue never repeats them.
 	 */
 	#takeQueuedSessionAgentNotice(
 		text: string,
@@ -12142,7 +12211,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): CustomMessage | undefined {
 		const referenced = referencedModelAgents(text);
 		if (referenced.size === 0) return undefined;
-		return this.#tools.takeSessionAgentNotice(this.#queuedAhead(mode), referenced);
+		return this.#tools.takeSessionAgentNotice(
+			[...this.#inFlightSessionAgentNotices, ...this.#queuedAhead(mode)],
+			referenced,
+		);
 	}
 
 	/**
@@ -12382,6 +12454,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				? this.#takeQueuedSessionAgentNotice(input.model, mode)
 				: undefined;
 		const prependMessages = options?.prependMessages ?? (notice ? [notice] : []);
+		// Callers that pass notices pass their prepared input too, so no await precedes this hold.
+		using _preparingNotices = this.#holdPreparingNotices(prependMessages);
 		// A queued user message (RPC/SDK/collab steer or follow-up, or a typed message
 		// while streaming) is a deliberate resume; re-enable advisor auto-resume that
 		// a user interrupt suppressed. An aside is non-interrupting by design — it must
@@ -13045,6 +13119,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.activeVoiceCall) markDuringLiveCall(appMessage);
 		const preprocessed = options?.preprocessed;
 		const prependMessages = options?.prependMessages ?? [];
+		using _preparingNotices = this.#holdPreparingNotices(prependMessages);
 		const onPromptAdmitted = options?.onPromptAdmitted;
 		const onPromptQueued = options?.onPromptQueued;
 		const normalizedAppMessage = preprocessed

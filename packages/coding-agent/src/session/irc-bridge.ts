@@ -80,6 +80,11 @@ export class IrcBridge {
 		return this.#asides.length > 0;
 	}
 
+	/** The asides queued for step-boundary injection, oldest first, left in place. */
+	peekAsides(): readonly AgentMessage[] {
+		return this.#asides;
+	}
+
 	/**
 	 * Whether a queued record wakes a turn once the session idles. Parked deferred wakes do
 	 * not: they wait for a turn of their own after the driven run or pooled contract that
