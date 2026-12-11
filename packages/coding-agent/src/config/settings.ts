@@ -30,6 +30,7 @@ import {
 	MAIN_CONFIG_FILENAMES,
 	pathIsWithinLexical,
 	procmgr,
+	stringProperty,
 } from "@oh-my-pi/pi-utils";
 import { pollFile } from "@oh-my-pi/pi-natives/file-poll";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
@@ -193,31 +194,32 @@ export interface SettingsOptions {
 // ═══════════════════════════════════════════════════════════════════════════
 
 /**
- * Get a nested value from an object by path segments.
+ * Get a nested value from an object by path segments. Only own keys are read: a `__proto__` segment (a
+ * model role of that name, say) names that entry, never the prototype.
  */
 export function getByPath(obj: RawSettings, segments: readonly string[]): unknown {
 	let current: unknown = obj;
 	for (const segment of segments) {
-		if (current === null || current === undefined || typeof current !== "object") {
-			return undefined;
-		}
+		if (current === null || typeof current !== "object" || !Object.hasOwn(current, segment)) return undefined;
 		current = (current as Record<string, unknown>)[segment];
 	}
 	return current;
 }
 
 /**
- * Set a nested value in an object by path segments.
+ * Set a nested value in an object by path segments, each as an own key ({@link setOwn}).
  * Creates intermediate objects as needed, replacing whatever non-record (a malformed `[]` included) is in the way.
  */
 export function setByPath(obj: RawSettings, segments: readonly string[], value: unknown): void {
 	let current = obj;
 	for (let i = 0; i < segments.length - 1; i++) {
 		const segment = segments[i];
-		if (!isRecord(current[segment])) current[segment] = {};
-		current = current[segment] as RawSettings;
+		const existing = Object.hasOwn(current, segment) ? current[segment] : undefined;
+		const next: RawSettings = isRecord(existing) ? existing : {};
+		if (next !== existing) setOwn(current, segment, next);
+		current = next;
 	}
-	current[segments[segments.length - 1]] = value;
+	setOwn(current, segments[segments.length - 1], value);
 }
 
 /**
@@ -225,7 +227,7 @@ export function setByPath(obj: RawSettings, segments: readonly string[], value: 
  * `__proto__` key (an agent name, say) would replace the prototype instead,
  * silently dropping that entry.
  */
-function setOwn(obj: RawSettings, key: string, value: unknown): void {
+export function setOwn(obj: RawSettings, key: string, value: unknown): void {
 	if (key === "__proto__") {
 		Object.defineProperty(obj, key, { value, enumerable: true, writable: true, configurable: true });
 	} else {
@@ -240,7 +242,7 @@ function setOwn(obj: RawSettings, key: string, value: unknown): void {
 export function deleteByPath(obj: RawSettings, segments: readonly string[]): void {
 	const containers: RawSettings[] = [obj];
 	for (let i = 0; i < segments.length - 1; i++) {
-		const next = containers[i][segments[i]];
+		const next = Object.hasOwn(containers[i], segments[i]) ? containers[i][segments[i]] : undefined;
 		if (!isRecord(next)) return;
 		containers.push(next);
 	}
@@ -1076,7 +1078,7 @@ export class Settings {
 				// operator's own layers resurface in the authority view.
 				const operatorRoles: Record<string, unknown> = {};
 				for (const [role, value] of Object.entries(roles)) {
-					if (!this.#untrustedRuntimeModelRoles.has(role)) operatorRoles[role] = value;
+					if (!this.#untrustedRuntimeModelRoles.has(role)) setOwn(operatorRoles, role, value);
 				}
 				layers.overrides = { ...this.#overrides, modelRoles: operatorRoles };
 			}
@@ -2130,7 +2132,7 @@ export class Settings {
 			if (!Object.hasOwn(value, role)) continue;
 			const modelId = modelRoleValueFromUnknown(value[role]);
 			if (modelId !== undefined) {
-				roles[role] = modelId;
+				setOwn(roles, role, modelId);
 			}
 		}
 		return roles;
@@ -2164,11 +2166,11 @@ export class Settings {
 		for (const role in value) {
 			if (!Object.hasOwn(value, role)) continue;
 			if (value[role] === null) {
-				roles[role] = null;
+				setOwn(roles, role, null);
 				continue;
 			}
 			const modelId = modelRoleValueFromUnknown(value[role]);
-			if (modelId !== undefined) roles[role] = modelId;
+			if (modelId !== undefined) setOwn(roles, role, modelId);
 		}
 		return roles;
 	}
@@ -2181,7 +2183,7 @@ export class Settings {
 		if (modelId === undefined) {
 			delete nextRuntimeOverride[role];
 		} else {
-			nextRuntimeOverride[role] = modelId;
+			setOwn(nextRuntimeOverride, role, modelId);
 			this.#untrustedRuntimeModelRoles.delete(role);
 		}
 		this.#setRuntimeModelRoleOverrides(nextRuntimeOverride);
@@ -2220,7 +2222,7 @@ export class Settings {
 			if (originalValue === undefined) {
 				delete runtimeRoles[role];
 			} else {
-				runtimeRoles[role] = originalValue;
+				setOwn(runtimeRoles, role, originalValue);
 			}
 		}
 		return overrides;
@@ -2230,7 +2232,7 @@ export class Settings {
 		const prev = cfgModelRoles.get(this);
 		const projectRoles = getByPath(this.#project, ["modelRoles"]);
 		const current: Record<string, unknown> = isRecord(projectRoles) ? { ...projectRoles } : {};
-		current[role] = modelId;
+		setOwn(current, role, modelId);
 		setByPath(this.#project, ["modelRoles"], current);
 		this.#modifiedProjectModelRoles.add(role);
 		this.#persistedMutationGeneration++;
@@ -2260,11 +2262,11 @@ export class Settings {
 		// the runtime-override sync below still applies.
 		if (!this.#globalWriteIsNoop(["modelRoles", role], modelId)) {
 			const current = this.#modelRolesFromLayer(this.#global);
-			this.#captureGlobalMutation(role, this.#modifiedGlobalModelRoleMutations, current[role]);
+			this.#captureGlobalMutation(role, this.#modifiedGlobalModelRoleMutations, getByPath(current, [role]));
 			if (modelId === undefined) {
 				delete current[role];
 			} else {
-				current[role] = modelId;
+				setOwn(current, role, modelId);
 			}
 			// Persist per-role rather than marking the whole `modelRoles` path
 			// modified: #saveNow merges only the changed role into the re-read
@@ -2366,7 +2368,7 @@ export class Settings {
 	 * Get a model role from only the global settings layer (an {@link overlay}'s own, else its parent's).
 	 */
 	getGlobalModelRole(role: ModelRole | string): string | undefined {
-		const modelId = this.#modelRolesFromLayer(this.#global)[role];
+		const modelId = stringProperty(this.#modelRolesFromLayer(this.#global), role);
 		return modelId || this.#parent?.getGlobalModelRole(role);
 	}
 
@@ -2374,7 +2376,7 @@ export class Settings {
 	 * Get a model role from only the current project settings layer (an {@link overlay}'s own, else its parent's).
 	 */
 	getProjectModelRole(role: ModelRole | string): string | undefined {
-		const modelId = this.#modelRolesFromLayer(this.#project)[role];
+		const modelId = stringProperty(this.#modelRolesFromLayer(this.#project), role);
 		return modelId || this.#parent?.getProjectModelRole(role);
 	}
 
@@ -2448,7 +2450,7 @@ export class Settings {
 			if (!Object.hasOwn(roles, role)) continue;
 			const modelId = modelRoleValueFromUnknown(roles[role]);
 			if (modelId !== undefined) {
-				normalized[role] = modelId;
+				setOwn(normalized, role, modelId);
 			}
 		}
 		return normalized;
@@ -2462,7 +2464,7 @@ export class Settings {
 		const next = this.#runtimeModelRoleOverridesForEdit();
 		for (const [role, modelId] of Object.entries(roles)) {
 			if (modelId) {
-				next[role] = modelId;
+				setOwn(next, role, modelId);
 				this.#savedRuntimeModelRoleOverrides.delete(role);
 				this.#untrustedRuntimeModelRoles.delete(role);
 			}
@@ -4293,7 +4295,7 @@ export class Settings {
 						mutation !== undefined &&
 						mutation.generation.kind !== "unreadable" &&
 						(yamlGenerationsMatch(mutation.generation, loaded.generation) ||
-							Bun.deepEquals(currentRoleValues[role], mutation.baseValue));
+							Bun.deepEquals(getByPath(currentRoleValues, [role]), mutation.baseValue));
 					if (canApply) return true;
 					logger.warn("Settings: skipped stale change after external config edit", {
 						path: configPath,
@@ -4305,14 +4307,14 @@ export class Settings {
 					const mergedRoles: Record<string, unknown> = { ...currentRoleValues };
 					for (const role of rolesToApply) {
 						if (Object.hasOwn(globalRolesAtStart, role)) {
-							mergedRoles[role] = globalRolesAtStart[role];
+							setOwn(mergedRoles, role, globalRolesAtStart[role]);
 						} else {
 							delete mergedRoles[role];
 						}
 					}
 					for (const role of rolesToPreserve) {
 						if (Object.hasOwn(latestGlobalRoles, role)) {
-							mergedRoles[role] = latestGlobalRoles[role];
+							setOwn(mergedRoles, role, latestGlobalRoles[role]);
 						} else {
 							delete mergedRoles[role];
 						}
@@ -4429,7 +4431,7 @@ export class Settings {
 			const targetRoles = getByPath(target, ["modelRoles"]);
 			const roles: Record<string, unknown> = isRecord(targetRoles) ? targetRoles : {};
 			for (const role of this.#modifiedGlobalModelRoles) {
-				if (isRecord(liveRoles) && Object.hasOwn(liveRoles, role)) roles[role] = liveRoles[role];
+				if (isRecord(liveRoles) && Object.hasOwn(liveRoles, role)) setOwn(roles, role, liveRoles[role]);
 				else delete roles[role];
 			}
 			setByPath(target, ["modelRoles"], roles);
@@ -4445,7 +4447,7 @@ export class Settings {
 	#applyPendingProjectWrites(target: RawSettings): void {
 		const liveRoles = getByPath(this.#project, ["modelRoles"]);
 		for (const role of this.#modifiedProjectModelRoles) {
-			setByPath(target, ["modelRoles", role], isRecord(liveRoles) ? liveRoles[role] : undefined);
+			setByPath(target, ["modelRoles", role], isRecord(liveRoles) ? getByPath(liveRoles, [role]) : undefined);
 		}
 	}
 
@@ -4486,7 +4488,7 @@ export class Settings {
 
 				const projectRoles = getByPath(this.#project, ["modelRoles"]);
 				for (const role of modifiedModelRoles) {
-					const value = isRecord(projectRoles) ? projectRoles[role] : undefined;
+					const value = isRecord(projectRoles) ? getByPath(projectRoles, [role]) : undefined;
 					setByPath(projectSettings, ["modelRoles", role], value);
 				}
 

@@ -4,7 +4,7 @@ import type { ModelRegistry } from "../config/model-registry";
 import { cfgModelRoles } from "../config/model-settings";
 import { formatModelSelectorValue, parseModelString } from "../config/model-selector";
 import { formatModelString, formatModelStringWithRouting } from "../config/model-resolver";
-import type { Settings } from "../config/settings";
+import { setOwn, type Settings } from "../config/settings";
 import {
 	AUTO_THINKING,
 	clampThinkingLevelToCeiling,
@@ -195,7 +195,10 @@ export function expandDefaultRetryFallbackChains(
 	const defaultChain = chains.default;
 	if (!Array.isArray(defaultChain)) return chains;
 	for (const role of roleNames) {
-		if (role !== "default" && !isKindRole(role) && chains[role] === undefined) chains[role] = defaultChain;
+		// Only an own chain counts: `chains.__proto__` and `chains.constructor` read inherited values.
+		if (role !== "default" && !isKindRole(role) && (!Object.hasOwn(chains, role) || chains[role] === undefined)) {
+			setOwn(chains, role, defaultChain);
+		}
 	}
 	return chains;
 }
@@ -241,14 +244,14 @@ export function installRetryFallbackRole(
 	const existingRoles = settings.getModelRoles();
 	for (const key in existingRoles) {
 		const selector = existingRoles[key];
-		if (selector) modelRoles[key] = selector;
+		if (selector) setOwn(modelRoles, key, selector);
 	}
-	modelRoles[role] = primary;
+	setOwn(modelRoles, role, primary);
 	cfgModelRoles.override(settings, modelRoles);
 	const fallbackChains: RetryFallbackChains = { [role]: chain };
 	const existingChains = cfgRetryFallbackChains.get(settings);
 	for (const key in existingChains) {
-		if (key !== role) fallbackChains[key] = existingChains[key];
+		if (key !== role) setOwn(fallbackChains, key, existingChains[key]);
 	}
 	cfgRetryFallbackChains.override(settings, fallbackChains);
 }

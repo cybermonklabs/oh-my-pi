@@ -612,9 +612,11 @@ digest and only the exceptional runtime fields that the transcript cannot preser
 whole recipe. It restores those exceptions only after checking the reread projection's digest
 and their availability. A transcript-only revive refuses a record requiring process-local
 values rather than dropping a schema or changing its validation. Ordinary JSON recipes need
-no process-local exceptions. The cache also keeps the runs' settings writes, distinguishing
-a removed own key from an own `undefined` value and preserving nested runtime values and own
-`__proto__` data keys.
+no process-local exceptions. The cache also keeps the runs' settings writes beyond the stored
+layers, as `Settings.overlayLayers()` copies them (a structured clone: copies, never the objects
+the runs wrote), and the revive checks every restored setting as `overlay()` checks its
+overrides. A setting a run removed stays removed, and a record setting such as `modelRoles`
+keeps an own `undefined` member that the stored JSON drops and an own `__proto__` key as own keys.
 A declared task-policy effort ceiling can be rebuilt from its stored global cap and the live
 owner's per-model limits. An arbitrary effort callback still requires the original process.
 Published version-1 records used boolean cache-warming values. The stored-data reader converts

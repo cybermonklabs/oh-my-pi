@@ -54,7 +54,7 @@ import type { PromptTemplate } from "../config/prompt-templates";
 import { resolveAgentServiceTierOverride, type ServiceTierInheritSettingValue } from "../config/service-tier";
 import type { CompactionThresholdPair } from "../config/compaction-threshold";
 import { type OAuthAccountPools, SessionAccountPoolScope } from "../config/account-pools";
-import { Settings } from "../config/settings";
+import { getByPath, Settings } from "../config/settings";
 
 import type { EvalToolDescriptor } from "../eval/types";
 import type { ToolPathWithSource } from "../extensibility/custom-tools";
@@ -411,8 +411,10 @@ function resolveSubagentInheritedRetryFallbackChain(
 ): string[] | undefined {
 	const configuredChains = cfgRetryFallbackChains.get(settings);
 	// An explicitly emptied role chain means "no fallbacks", not "inherit
-	// default" — mirrors expandDefaultRetryFallbackChains.
-	const fallbackChain = (role !== undefined ? configuredChains?.[role] : undefined) ?? configuredChains?.default;
+	// default" — mirrors expandDefaultRetryFallbackChains. Only the role's own
+	// chain counts, so a role named `__proto__` without one inherits `default`.
+	const roleChain = role !== undefined ? getByPath(configuredChains, [role]) : undefined;
+	const fallbackChain = roleChain ?? configuredChains?.default;
 	if (!Array.isArray(fallbackChain) || !fallbackChain.every(entry => typeof entry === "string")) {
 		return undefined;
 	}

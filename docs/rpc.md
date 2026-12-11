@@ -1107,7 +1107,7 @@ durable entry id. An unknown `since` fails explicitly with
 node lists its child nodes in `children`, two JSON levels under it, so the
 answer for a long session nests tens of thousands of levels deep: a chain of
 50,000 entries nests about 100,000 levels. Many JSON readers stop at a depth
-limit (Rust's `serde_json` at 128 levels, Go's `encoding/json` at 10,000,
+limit (Rust's `serde_json` at 127 levels, Go's `encoding/json` at 10,000,
 Python's `json` at its recursion limit), and a reader, walk or free that
 recurses once per level can overflow its stack, so a host must read, walk and
 free this answer without recursion. The Python, Go and Rust SDKs read it at
