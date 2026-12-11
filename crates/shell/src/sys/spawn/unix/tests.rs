@@ -3105,15 +3105,30 @@ fn signal_the_host_ignores_after_a_spawn_is_reset_in_later_children() {
 	any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod glibc_signals {
-	use std::{ffi::CStr, io, os::unix::process::CommandExt as _, ptr, sync::atomic::Ordering};
+	use std::{
+		ffi::CStr,
+		io,
+		os::unix::process::CommandExt as _,
+		path::PathBuf,
+		ptr,
+		sync::{
+			Arc,
+			atomic::{AtomicBool, Ordering},
+		},
+	};
+
+	use omp_vfs::{ChangeSink, Fs};
 
 	use super::{
-		super::internal::{self, IGNORED_AT_LOAD, READ, SIGNALS},
+		super::{
+			internal::{self, IGNORED_AT_LOAD, READ, SIGNALS},
+			seccomp,
+		},
 		GLIBC_SIGNALS, NEW, change_mask, sh, spec, thread_mask, wait,
 	};
 	use crate::{
 		bash::{ChildRedirs, EnvView, ExitStatus},
-		sys::spawn::NativeSpawner,
+		sys::spawn::{NativeSpawner, SpawnChanges},
 	};
 
 	/// Set in the processes [`isolated`] starts.
@@ -3129,6 +3144,12 @@ mod glibc_signals {
 	fn isolated(name: &str, entry: libc::sighandler_t) -> bool {
 		if let Some(how) = std::env::var_os(CHILD) {
 			assert!(how != "refused" || clone3_refused(), "clone3 is not refused");
+			if !seccomp::supported() {
+				eprintln!(
+					"seccomp tracking unavailable: the additional tracked fork row is skipped; the \
+					 changed-umask vfork row still runs"
+				);
+			}
 			return true;
 		}
 		let entry = internal::with_handler(entry);
@@ -3244,12 +3265,34 @@ mod glibc_signals {
 		/// The spec as given: the vfork child.
 		Given,
 		/// A umask the process does not have, which the vfork child sets too.
+		Umask,
+		/// std's tracked fork, with the same changed umask. A reported
+		/// marker write proves tracking did not fall back to vfork.
 		Fork,
 		/// The bare fork: redirections left to the process.
 		BareFork,
 	}
 
-	const PATHS: [Path; 3] = [Path::Given, Path::Fork, Path::BareFork];
+	const PATHS: [Path; 4] = [Path::Given, Path::Umask, Path::Fork, Path::BareFork];
+
+	/// The tracked fork's marker creation, reported only if its filter ran.
+	struct ForkWrite {
+		path:     PathBuf,
+		reported: AtomicBool,
+	}
+
+	impl ChangeSink for ForkWrite {
+		fn wants(&self, path: &std::path::Path) -> bool {
+			path == self.path
+		}
+
+		fn changed(&self, path: PathBuf, before: Option<Vec<u8>>, after: Option<Vec<u8>>) {
+			assert_eq!(path, self.path);
+			assert_eq!(before, None);
+			assert_eq!(after.as_deref(), Some(b"tracked\n".as_slice()));
+			self.reported.store(true, Ordering::Relaxed);
+		}
+	}
 
 	/// `sh -c "kill -s SIG $$; exit 7"` started by `path`: its status.
 	fn kill_self(s: &NativeSpawner, path: Path, sig: i32) -> ExitStatus {
@@ -3265,23 +3308,62 @@ mod glibc_signals {
 		before: impl FnOnce(),
 	) -> ExitStatus {
 		let env = EnvView::default();
-		let a = sh(&format!("kill -s {sig} $$; exit 7"));
+		let tracked = (path == Path::Fork).then(|| {
+			let dir = tempfile::tempdir().unwrap();
+			let log = Arc::new(ForkWrite {
+				path:     dir.path().canonicalize().unwrap().join("marker"),
+				reported: AtomicBool::new(false),
+			});
+			let collector = Fs::native()
+				.with_change_sink(log.clone())
+				.change_collector()
+				.unwrap();
+			(dir, log, collector)
+		});
+		let mut a = sh(&format!(
+			"{}kill -s {sig} $$; exit 7",
+			if tracked.is_some() {
+				"echo tracked > \"$0\"; "
+			} else {
+				""
+			}
+		));
+		if let Some((_, log, _)) = &tracked {
+			a.push(log.path.as_os_str().as_encoded_bytes().into());
+		}
 		let mut sp = spec(&a, &env, NEW);
 		match path {
 			Path::Given => {},
-			Path::Fork => sp.umask = if sp.umask == 0o077 { 0o022 } else { 0o077 },
+			Path::Umask | Path::Fork => sp.umask = if sp.umask == 0o077 { 0o022 } else { 0o077 },
 			Path::BareFork => {
 				sp.redirs = Some(ChildRedirs { list: Vec::new(), exec_diag: "test: sh: ".into() });
 			},
 		}
 		before();
-		wait(&mut s.spawn(sp).unwrap())
+		let mut child = match &tracked {
+			Some((_, _, collector)) => {
+				s.spawn_tracked(sp, Some(SpawnChanges::Shared(collector.clone())))
+			},
+			None => s.spawn(sp),
+		}
+		.unwrap();
+		let status = wait(&mut child);
+		if let Some((_, log, collector)) = &tracked {
+			collector.flush();
+			assert!(
+				log.reported.load(Ordering::Relaxed),
+				"the tracked fork's marker was not reported: the spawn fell back to an untracked path"
+			);
+		}
+		status
 	}
 
-	/// Each path and signal with `status(path, signal)`.
+	/// Each path and signal with `status(path, signal)`. Only the additional
+	/// tracked fork needs seccomp support; every original row always runs.
 	fn rows(mut status: impl FnMut(Path, i32) -> ExitStatus) -> Vec<(Path, i32, ExitStatus)> {
 		PATHS
 			.into_iter()
+			.filter(|&path| path != Path::Fork || seccomp::supported())
 			.flat_map(|path| SIGNALS.map(|sig| (path, sig)))
 			.map(|(path, sig)| (path, sig, status(path, sig)))
 			.collect()

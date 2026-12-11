@@ -2573,10 +2573,10 @@ mod tests {
 	}
 	/// A builtin on the fast path (`echo 42`) with fd 1 on the terminal,
 	/// while the line editor's end of line is still in the terminal's writer
-	/// thread (the editor flushes once at the end of a line and goes on):
-	/// the output comes after the editor's bytes, as zsh's blocking writes
-	/// order them. Written at once by the fast path, the output came first,
-	/// as in the interactive prompt test's `bash-5.3$ echo $((6 * 7))42`.
+	/// thread: the output comes after the editor's bytes, as zsh's blocking
+	/// writes order them. Written at once by the fast path, the output came
+	/// first, as in the interactive prompt test's
+	/// `bash-5.3$ echo $((6 * 7))42`.
 	#[test]
 	fn a_fast_builtins_output_reaches_the_terminal_after_the_editors_bytes() {
 		crate::sys::in_blocking_writer_process(
