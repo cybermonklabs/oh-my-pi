@@ -14,11 +14,18 @@ import {
 	recordText,
 } from "./conversation-tree";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
+import {
+	applyEntryPatches,
+	ENTRY_PATCH_CUSTOM_TYPE,
+	type EntryPatchRecord,
+	entryPatchRecordsIn,
+	isEntryPatchRecord,
+} from "@oh-my-pi/pi-utils/entry-patches";
 import { hasFsCode, isEacces, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils/fs-error";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { parseJsonlLenient } from "@oh-my-pi/pi-utils/stream";
-import { toError } from "@oh-my-pi/pi-utils/type-guards";
+import { isRecord, toError } from "@oh-my-pi/pi-utils/type-guards";
 import { EVAL_STATE_CONTEXT_TYPE } from "../eval/state";
 import {
 	parseSessionForkTrigger,
@@ -36,6 +43,8 @@ import {
 	defaultSessionStorage,
 	FileSessionStorage,
 	isSessionLeaseHeld,
+	RACED_READ_RETRIES,
+	SessionReadConflictError,
 	retryRacedRead,
 	type SessionStorage,
 	type SessionStorageStat,
@@ -277,6 +286,7 @@ export async function readSessionPaths(
 				logger.debug("Family session unreadable", { path, error: String(err) });
 				return undefined;
 			}
+			applyEntryPatches(ordered);
 			// The leaf a resume continues from, by the same rule as the session manager's load.
 			const entries = new Map(ordered.map(entry => [entry.id, entry]));
 			const steps: ConversationStep[] = [];
@@ -300,7 +310,7 @@ export async function readSessionPaths(
  * skipped. An assistant reply without an identity leaves the model unknown; nothing
  * older stands in for it.
  */
-function deriveSessionTail(suffix: string): SessionTail {
+function deriveSessionTail(suffix: string, records: readonly EntryPatchRecord[]): SessionTail {
 	const tail: SessionTail = { status: "unknown" };
 	let statusFound = false;
 	let modelFound = false;
@@ -332,6 +342,7 @@ function deriveSessionTail(suffix: string): SessionTail {
 		} catch {
 			continue;
 		}
+		if (records.length > 0 && entry.type === "message") applyEntryPatches<object>([entry, ...records]);
 		const message = entry.type === "message" ? entry.message : undefined;
 		if (!message) continue;
 		if (!statusFound) {
@@ -473,6 +484,22 @@ function countAssistantMarkers(content: string): number {
 	return countRoleMarkers(content, "assistant");
 }
 
+interface TurnEntry {
+	type: "message";
+	message: Message;
+}
+
+/** Parse only a line that can hold a patch record; malformed lines stay skipped. */
+function parseEntryPatchLine(line: string): EntryPatchRecord | undefined {
+	if (!line.includes(ENTRY_PATCH_CUSTOM_TYPE)) return undefined;
+	try {
+		const value: unknown = JSON.parse(line);
+		return isRecord(value) && isEntryPatchRecord(value) ? value : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 /**
  * The message of a complete `message` record line when it is a user or
  * assistant turn. JSON escapes quotes inside strings, so a bare `"user"` or
@@ -480,7 +507,7 @@ function countAssistantMarkers(content: string): number {
  * parse, and large non-turn records (memory recall, tool results) cost one
  * substring scan. Malformed or partial lines return undefined.
  */
-function parseTurnLine(line: string): Message | undefined {
+function parseTurnLine(line: string): TurnEntry | undefined {
 	if (!line.includes('"user"') && !line.includes('"assistant"')) return undefined;
 	let record: { type?: unknown; message?: Message };
 	try {
@@ -490,7 +517,7 @@ function parseTurnLine(line: string): Message | undefined {
 	}
 	if (record.type !== "message") return undefined;
 	const role = record.message?.role;
-	return role === "user" || role === "assistant" ? record.message : undefined;
+	return role === "user" || role === "assistant" ? (record as TurnEntry) : undefined;
 }
 
 /**
@@ -647,6 +674,31 @@ async function scanSessionFile(
 	withStatus: boolean,
 	knownStat?: SessionStorageStat,
 ): Promise<SessionInfo | undefined> {
+	let passes = 0;
+	try {
+		return await retryRacedRead(() => {
+			passes++;
+			return scanSessionFileOnce(
+				file,
+				storage,
+				withStatus,
+				passes === 1 ? knownStat : undefined,
+				passes > RACED_READ_RETRIES,
+			);
+		});
+	} catch {
+		return undefined;
+	}
+}
+
+/** Retry the complete scan after a raced line read, so its header, prompt and cache stamp describe one body. */
+async function scanSessionFileOnce(
+	file: string,
+	storage: SessionStorage,
+	withStatus: boolean,
+	knownStat: SessionStorageStat | undefined,
+	lastPass: boolean,
+): Promise<SessionInfo | undefined> {
 	let stat: SessionStorageStat;
 	try {
 		stat = knownStat ?? storage.statSync(file);
@@ -670,6 +722,8 @@ async function scanSessionFile(
 		);
 		const { size, mtime } = stat;
 		const entries = parseJsonlLenient<Record<string, unknown>>(content);
+		const tailRecords = entryPatchRecordsIn(suffix);
+		applyEntryPatches<object>(tailRecords.length > 0 ? [...entries, ...tailRecords] : entries);
 		const header = parseSessionListHeader(content, entries);
 		if (!header) {
 			// Cache the negative result too: an unparseable file stays unparseable
@@ -730,31 +784,39 @@ async function scanSessionFile(
 		const needTurn = assistantTurns === 0;
 		if ((needPrompt || needTurn) && size > SESSION_LIST_PREFIX_BYTES) {
 			/** What one pass over the transcript's lines found: its first prompt and whether it holds a reply. */
-			const found = { prompt: "", turn: false };
+			const found: { prompt: string; promptEntry?: TurnEntry; turn: boolean } = { prompt: "", turn: false };
+			const scannedRecords: EntryPatchRecord[] = [];
 			const recover = (line: string): boolean => {
-				const wantPrompt = needPrompt && !found.prompt;
+				const record = needPrompt ? parseEntryPatchLine(line) : undefined;
+				if (record) {
+					scannedRecords.push(record);
+					return false;
+				}
+				const wantPrompt = needPrompt && !found.prompt && !found.promptEntry;
 				// A skill-started session's first record holds the whole SKILL.md, past the prefix window.
 				const invocation = wantPrompt ? skillInvocationLine(line) : undefined;
 				if (invocation) {
 					found.prompt = invocation;
 				} else {
-					const message = parseTurnLine(line);
-					if (message?.role === "assistant" && needTurn) {
+					const entry = parseTurnLine(line);
+					if (entry?.message.role === "assistant" && needTurn) {
 						found.turn = true;
-					} else if (message?.role === "user" && wantPrompt) {
-						// Cap at what a prompt read from the prefix could hold.
-						const prompt = recordText(message.content);
-						// A substring can retain the whole backing string in the scan cache.
-						found.prompt =
-							prompt.length <= SESSION_LIST_PREFIX_BYTES
-								? prompt
-								: Buffer.from(prompt.slice(0, SESSION_LIST_PREFIX_BYTES), "utf16le").toString("utf16le");
+					} else if (entry?.message.role === "user" && wantPrompt && recordText(entry.message.content)) {
+						found.promptEntry = entry;
 					}
 				}
-				return (!needPrompt || found.prompt !== "") && (!needTurn || found.turn);
+				return (!needPrompt || found.prompt !== "" || found.promptEntry !== undefined) && (!needTurn || found.turn);
 			};
 			const apply = (): void => {
 				if (found.turn) assistantTurns = 1;
+				if (found.promptEntry) {
+					applyEntryPatches<object>([found.promptEntry, ...scannedRecords, ...tailRecords]);
+					const prompt = recordText(found.promptEntry.message.content);
+					found.prompt =
+						prompt.length <= SESSION_LIST_PREFIX_BYTES
+							? prompt
+							: Buffer.from(prompt.slice(0, SESSION_LIST_PREFIX_BYTES), "utf16le").toString("utf16le");
+				}
 				if (found.prompt) {
 					firstMessage = found.prompt;
 					allMessages.unshift(found.prompt);
@@ -774,17 +836,18 @@ async function scanSessionFile(
 			} else if (storage.scanLines) {
 				const scanLines = storage.scanLines.bind(storage);
 				try {
-					// A full rewrite between two chunks fails the scan: scan again from the
-					// start, so the prompt and the reply it finds come from one body.
-					await retryRacedRead(async () => {
+					await scanLines(file, recover);
+				} catch (error) {
+					if (error instanceof SessionReadConflictError) {
+						if (!lastPass) throw error;
 						found.prompt = "";
+						found.promptEntry = undefined;
 						found.turn = false;
-						await scanLines(file, recover);
-					});
-					apply();
-				} catch {
-					// Backend unreadable, or raced past the retries: keep the bounded-window evidence.
+						scannedRecords.length = 0;
+					}
+					// Other read errors keep what the scan found before it failed.
 				}
+				apply();
 			}
 		}
 		firstMessage ||= extractFirstDisplayMessageFromPrefix(content) ?? "";
@@ -806,13 +869,14 @@ async function scanSessionFile(
 			size,
 			firstMessage: firstMessage || "(no messages)",
 			allMessagesText: allMessages.length > 0 ? allMessages.join(" ") : firstMessage,
-			...(withStatus ? deriveSessionTail(suffix) : { status: undefined }),
+			...(withStatus ? deriveSessionTail(suffix, tailRecords) : { status: undefined }),
 		};
 		// The cache keeps its own shallow copy; hits also hand out copies, so
 		// callers can never mutate the shared cached object.
 		cache.set(cacheKey, { mtimeMs: stat.mtimeMs, size: stat.size, info: { ...info } });
 		return info;
-	} catch {
+	} catch (error) {
+		if (error instanceof SessionReadConflictError) throw error;
 		return undefined;
 	}
 }

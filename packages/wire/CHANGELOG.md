@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added context-only reset and notebook entries plus live `EntryPatchEntry` records to collab wire contracts.
+
+
 ## [19.4.8] - 2026-12-07
 
 ### Added

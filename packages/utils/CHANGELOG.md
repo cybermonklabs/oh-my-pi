@@ -4,6 +4,8 @@
 
 ### Added
 
+- Added `@oh-my-pi/pi-utils/entry-patches` for transcript patch validation, whole-file application and cross-window replay, including duplicate target ids and records read before their targets.
+- Added `readFileRange` for positioned reads through one held file descriptor and a bounded `limit` option for `stringifyJsonIteratively`.
 - Added `sleepLong(..., { ref: false })` for unreferenced long waits and cancellable ACP form elicitations through `AgentSideConnection.unstable_createElicitationWithCancel`; cancellation reaches the client handler's abort signal.
 - Added a `ref` option to `sleepLong()`: `{ ref: false }` arms every chunk unreferenced, so a day-scale deadline does not by itself keep the process alive ([#17400](https://github.com/can1357/oh-my-pi/pull/17400) by [@sjawhar](https://github.com/sjawhar))
 - Added `getAgentCacheDir()`, the agent cache root (`$XDG_CACHE_HOME/omp/cache` when XDG caching is enabled), for regenerable per-agent files ([#22145](https://github.com/can1357/oh-my-pi/pull/22145) by [@Parsifa1](https://github.com/Parsifa1)).

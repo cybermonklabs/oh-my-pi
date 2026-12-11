@@ -7,7 +7,8 @@
  * session.
  */
 import { SQL } from "bun";
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { buildStage1RolloutItems, collectThreads } from "@oh-my-pi/pi-coding-agent/memories";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -32,6 +33,7 @@ const previous = defaultSessionStorage();
 const clients: SQL[] = [];
 
 afterEach(async () => {
+	vi.restoreAllMocks();
 	setDefaultSessionStorage(previous);
 	for (const client of clients.splice(0)) await client.end();
 });
@@ -167,6 +169,110 @@ describe("memories over the session storage", () => {
 			backend.readFullPaths.length = 0;
 			expect(await buildStage1RolloutItems(rollout, limit, storage)).toBe(referenceItems(raw, limit));
 			expect({ limit, fullReads: backend.readFullPaths.length }).toEqual({ limit, fullReads: 1 });
+		}
+	});
+	it("builds one body's stage-1 input when a full write replaces a chunked rollout between its two reads", async () => {
+		// If this regresses, a memory extracted from a session another process rewrote between the
+		// read of its records and the read of its messages applies the old transcript's records to the
+		// new transcript's messages: the extraction model gets the output the new transcript's record elided.
+		const client = new SQL("sqlite::memory:");
+		clients.push(client);
+		const storage = await SqlSessionStorage.create({ client });
+		setDefaultSessionStorage(new FileSessionStorage());
+		const rollout = "/sessions/project/rollout.jsonl";
+		const result = (text: string) =>
+			JSON.stringify({
+				type: "message",
+				id: "t1",
+				message: { role: "toolResult", toolName: "bash", content: [{ type: "text", text }] },
+			});
+		const elided = JSON.stringify({
+			type: "custom",
+			customType: "entry_patch",
+			id: "p1",
+			data: { patches: [{ entryId: "t1", message: { content: [{ type: "text", text: "elided" }] } }] },
+		});
+		const body = (...lines: string[]) =>
+			`${['{"type":"session","id":"s"}', messageLine(0, "go"), ...lines].join("\n")}\n`;
+		await storage.writeText(rollout, body(result("first output")));
+		const readChunks = storage.readChunks.bind(storage);
+		let reads = 0;
+		spyOn(storage, "readChunks").mockImplementation((chunkPath: string, fromByte?: number) =>
+			(async function* () {
+				// The full write lands after the first read of the rollout ends, before the second starts.
+				if (chunkPath === rollout && ++reads === 2) await storage.writeText(rollout, body(result("HEAVY"), elided));
+				yield* readChunks(chunkPath, fromByte);
+			})(),
+		);
+
+		const built = await buildStage1RolloutItems(rollout, 10_000_000, storage);
+
+		expect({ raced: reads > 1, built }).toEqual({
+			raced: true,
+			built: referenceItems(body(result("elided")), 10_000_000),
+		});
+	});
+
+	it("builds one file's stage-1 input when another file is renamed over the rollout between its record scan and its message reads", async () => {
+		// If this regresses, a memory extracted from a session file another process replaced meanwhile
+		// applies the old file's records to the new file's messages, and the extraction model gets the
+		// output the new file's record elided.
+		using tmp = TempDir.createSync("@omp-memories-storage-");
+		setDefaultSessionStorage(new FileSessionStorage());
+		const rollout = tmp.join("sessions", "project", "rollout.jsonl");
+		const result = (id: string, text: string) =>
+			JSON.stringify({
+				type: "message",
+				id,
+				message: { role: "toolResult", toolName: "bash", content: [{ type: "text", text }] },
+			});
+		const elide = (recordId: string, entryId: string) =>
+			JSON.stringify({
+				type: "custom",
+				customType: "entry_patch",
+				id: recordId,
+				data: { patches: [{ entryId, message: { content: [{ type: "text", text: "elided" }] } }] },
+			});
+		const body = (...lines: string[]) =>
+			`${['{"type":"session","id":"s"}', messageLine(0, "go"), ...lines].join("\n")}\n`;
+		// The old file is the longer one, so a read sized by it takes all of the new one.
+		const oldFile = body(result("t1", "o".repeat(4096)), elide("p1", "t1"));
+		const newFile = body(result("t1", "fresh output"), result("t2", "HEAVY"), elide("p2", "t2"));
+		await Bun.write(rollout, oldFile);
+		// Every read of the rollout goes through the `read` of its file handle, wherever the runtime defines it.
+		const probe = await fs.promises.open(rollout, "r");
+		await probe.close();
+		let owner: fs.promises.FileHandle = Object.getPrototypeOf(probe);
+		while (!Object.hasOwn(owner, "read")) owner = Object.getPrototypeOf(owner);
+		const realRead = owner.read;
+		let replaced = false;
+		// The record scan's first read, then the new file renamed over the rollout, synchronously, before the
+		// scan goes on and before any message is read.
+		vi.spyOn(owner, "read").mockImplementation(async function (
+			this: fs.promises.FileHandle,
+			...args: Parameters<typeof realRead>
+		) {
+			const read = await realRead.apply(this, args);
+			if (!replaced) {
+				replaced = true;
+				fs.writeFileSync(`${rollout}.new`, newFile);
+				fs.renameSync(`${rollout}.new`, rollout);
+			}
+			return read;
+		});
+
+		// The whole input from the front, and a budget whose tail is read from the back.
+		for (const limit of [10_000_000, 20]) {
+			await Bun.write(rollout, oldFile);
+			replaced = false;
+
+			const built = await buildStage1RolloutItems(rollout, limit, new FileSessionStorage());
+
+			expect({ limit, replaced }).toEqual({ limit, replaced: true });
+			expect([
+				referenceItems(body(result("t1", "elided")), limit),
+				referenceItems(body(result("t1", "fresh output"), result("t2", "elided")), limit),
+			]).toContain(built);
 		}
 	});
 });

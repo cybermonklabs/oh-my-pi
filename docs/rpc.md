@@ -1137,6 +1137,13 @@ recurses once per level can overflow its stack, so a host must read, walk and
 free this answer without recursion. The Python, Go and Rust SDKs read it at
 any depth.
 
+The server lists `entry_patch` records in `get_entries` and `get_tree`. `RpcClient`
+and the SDK clients hide them, splice their tree nodes out, and relink children
+and `leafId` to the records' parents (none when a record has no `parentId`).
+The clients do not apply these records again: the server's live entries already
+hold their fields, and replaying an older record could restore content a later
+rewrite-only pass removed.
+
 `get_available_thinking_levels` returns `{ levels }`: the selectable levels
 for the live model with `"off"` first (it is accepted by
 `set_thinking_level` but excluded from the effort-only model helper). OMP-only
@@ -1168,10 +1175,18 @@ message entries. Only complete newline-terminated records are consumed; reuse
 If `fromByte` exceeds the current file size, or no record ends right before it
 (the transcript was rewritten since the last read), reading restarts at byte
 zero and reports `reset: true`; drop what the earlier reads returned.
-Entries and messages carry the fields that the
-`entry_patch` records among the entries read set (see
-[session format](./session.md)); a record that names an entry before
-`fromByte` is listed in `entries` as written, for the client to apply.
+The server applies the `entry_patch` records among the entries it read to those
+entries (see [session format](./session.md)), and lists the records in `entries`
+as written. A record naming an entry before `fromByte` changes nothing in this
+response. The clients (`RpcClient.getSubagentMessages` in TypeScript and the SDK
+equivalents) apply the response's records and hide them. They return each patch
+whose target the response lacks, in file order, as `entryPatches` (`entry_patches`
+in Python and Rust, `EntryPatches` in Go). An entry whose parent is a hidden
+record takes that record's parent, also across replies of the same session file.
+Clients keep each hidden record's id and parent per file, clearing that map on a
+read from byte zero or `reset: true`. A caller retaining earlier entries applies
+these patches in order with `entryAcceptsPatch` and `setPatchedFields` from
+`@oh-my-pi/pi-utils/entry-patches`, or the SDK's equivalents.
 One response returns at most 8 MiB of the transcript (more only when a single
 record is longer than 4 MiB), so a client reading a long transcript repeats
 the request from `nextByte` until `nextByte` stops advancing.

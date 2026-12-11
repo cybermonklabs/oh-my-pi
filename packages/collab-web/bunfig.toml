@@ -3,3 +3,7 @@
 # Scrubs ambient configuration and marks every child a test spawns as a test child; see
 # scripts/test-preload.ts.
 preload = ["../../scripts/test-preload.ts"]
+
+# The app's shared JSON helpers need the same browser shims as the export viewer.
+[serve.static]
+plugins = ["@oh-my-pi/omp-stats/client-bundle"]

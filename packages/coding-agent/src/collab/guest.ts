@@ -23,6 +23,8 @@ import * as path from "node:path";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, AssistantMessageEvent, ImageContent } from "@oh-my-pi/pi-ai";
 import { getConfigRootDir, logger, toError } from "@oh-my-pi/pi-utils";
+import { isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
+import { applyEntryPatches } from "../session/entry-patches";
 import { takeAutoRejoin } from "@oh-my-pi/pi-wire";
 import type { AgentHubRemote, AgentHubRemoteTranscript } from "../modes/view-model/overlays/agent-hub";
 import type { InteractiveModeContext } from "../modes/types";
@@ -30,7 +32,7 @@ import { AgentRegistry } from "../registry/agent-registry";
 import { settingsStoreMask } from "../secrets/session-store-mask";
 import type { AgentSessionEvent } from "../session/agent-session";
 import { fromWireEvent } from "../session/loop-end-wire";
-import type { SessionEntry } from "../session/session-entries";
+import { type SessionEntry, sessionEntryLeafId } from "../session/session-entries";
 import { maskSessionEntry } from "../session/session-entry-mask";
 import { mintSessionId, SessionManager } from "../session/session-manager";
 import { shouldDisableReasoning, toReasoningEffort } from "../thinking/levels";
@@ -546,6 +548,13 @@ export class CollabGuestLink {
 			forkTrigger: "collab",
 			providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(pending.header),
 		};
+		// Older hosts linked entries through runtime-only parents guests never receive.
+		const held = new Set(pending.entries.map(entry => entry.id));
+		let leafId: string | null = null;
+		for (const entry of pending.entries) {
+			if (entry.parentId !== null && !held.has(entry.parentId)) entry.parentId = leafId;
+			leafId = sessionEntryLeafId(entry);
+		}
 		// The replica is this guest's session store, so its own session's setting and agent dir mask it,
 		// as `createAgentSession` binds that session's manager.
 		const mask = settingsStoreMask(this.#ctx.settings, this.#ctx.sessionManager.getCwd());
@@ -667,19 +676,23 @@ export class CollabGuestLink {
 	#applyFrame(frame: CollabFrame): void {
 		switch (frame.t) {
 			case "entry": {
+				const entry = frame.entry;
+				const sessionManager = this.#ctx.sessionManager;
+				if (entry.parentId !== null && !sessionManager.getEntry(entry.parentId)) {
+					entry.parentId = sessionManager.getLeafId();
+				}
 				// Entries are never rendered directly — rendering is events-only
 				// (prevents double-render). They keep the replica file, the agent's
 				// message array (/dump, context estimates), and todos current.
-				this.#ctx.sessionManager.ingestReplicatedEntry(frame.entry);
-				if (frame.entry.type === "message") {
-					this.#ctx.session.agent.replaceMessages([...this.#ctx.session.messages, frame.entry.message]);
-				} else if (frame.entry.type === "compaction" || frame.entry.type === "branch_summary") {
-					// Compaction/branch entries rewrite the host's model context: the
-					// pre-boundary transcript collapses behind a summary. Appending
-					// the entry alone leaves the replica holding the stale full
-					// history, so rebuild the message array from the ingested entries
-					// exactly as the host does after appendCompaction/branchWithSummary
-					// (session-maintenance.ts, agent-session.ts).
+				sessionManager.ingestReplicatedEntry(entry);
+				if (isEntryPatchRecord(entry)) {
+					if (applyEntryPatches([entry], { get: id => sessionManager.getEntry(id) })) {
+						this.#ctx.session.agent.replaceMessages(this.#ctx.session.buildDisplaySessionContext().messages);
+					}
+				} else if (entry.type === "message") {
+					this.#ctx.session.agent.replaceMessages([...this.#ctx.session.messages, entry.message]);
+				} else if (entry.type !== "model_change" && entry.type !== "thinking_level_change") {
+					// Boundaries, summaries and context notes rebuild rather than append the model context.
 					this.#ctx.session.agent.replaceMessages(this.#ctx.session.buildDisplaySessionContext().messages);
 				}
 				break;

@@ -9,26 +9,26 @@
  * reasoning (`preserveData`), and an elide pass replaces heavy content with
  * placeholders. `SessionManager.patchEntries` sets those fields on the live
  * entries and appends one record listing them ({@link toEntryPatchData}), so
- * the write's size follows the patched fields, not the transcript. The
- * original lines stay in the file, so every reader that loads a whole session
- * file calls {@link applyEntryPatches} after migration and after
- * `applyToolResultPrunes`: `SessionManager` resume and `forkFrom`,
- * `loadSessionMessagesReadOnly` (`history://` for parked agents), and the HTML
- * sub-session export. A `SessionManager` that keeps the entries another writer
- * appended to its file applies the records among them to the entries it holds.
+ * the write's size follows the patched fields, not the transcript. Readers
+ * apply them through `@oh-my-pi/pi-utils/entry-patches`; this module adds
+ * logging, message-cache invalidation, typed session fields and store masking.
  *
- * The readers that show a subagent's transcript as they read it, the RPC
- * subagent transcript and the Agent Hub transcript viewer, read a byte range
- * of the file and call {@link applyEntryPatchesInWindow} on its entries, so
- * each entry they return carries every record the range holds. A record
- * written after a reader returned its target does not change that entry: the
- * RPC result lists the record among its raw entries. The viewer applies the
- * records of the window it renders: on a transcript over 8 MiB it reads 8 MiB
- * windows, so a record in a later window does not patch an entry it already
- * rendered from an earlier one. On a shorter transcript it shows the field
- * when it next reads the file from its start (on opening it, or after a
- * rewrite). The collab agent drawer and binaries older than the record show
- * the fields as first written.
+ * Whole-file readers replay records after migration and tool-result prunes.
+ * Transcript viewers keep an EntryPatchReplay across windows, updating
+ * previously shown entries and holding a record read before its target.
+ * RPC subagent reads apply records within each window and retain the raw
+ * records for clients holding earlier windows; get_entries/get_tree clients
+ * hide records without applying their values again over the server's live
+ * entries. Memory extraction scans records before reading messages, through
+ * one file descriptor or verified matching storage bodies.
+ *
+ * Activity and parked-agent readers update the rows, tool counts and output
+ * attribution derived from patched assistant content. The session picker
+ * applies records found in its bounded prefix, tail and fallback line scan;
+ * records outside those reads remain unseen. Collab guests apply live records
+ * to their replicas, while snapshots already hold patched fields. GC strip
+ * reaches patched content too, preserving the latest replay turn and leaving
+ * malformed records intact. Binaries older than the record show original fields.
  *
  * A later full rewrite writes every patched field inline and writes each
  * record with no patches ({@link withoutEntryPatches}), so a field that a
@@ -42,7 +42,21 @@
  */
 import { invalidateMessageCache } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantRetryRecovery, ContextSnapshot, Message } from "@oh-my-pi/pi-ai";
-import { cloneJsonTree, isRecord, logger } from "@oh-my-pi/pi-utils";
+import { cloneJsonTree, logger } from "@oh-my-pi/pi-utils";
+import {
+	applyEntryPatches as applyPatchRecords,
+	type EntryFieldsPatch as StoredEntryFieldsPatch,
+	type EntryPatch as StoredEntryPatch,
+	type EntryPatchContent,
+	type EntryPatchHooks,
+	type EntryPatchSkip,
+	type EntryPatchTargets as StoredEntryPatchTargets,
+	isEntryPatchData,
+	isEntryPatchRecord,
+	type MessageFieldsPatch as StoredMessageFieldsPatch,
+	patchFitsMessageRole,
+	setPatchedFields as setStoredPatchFields,
+} from "@oh-my-pi/pi-utils/entry-patches";
 import type { SessionStoreMask } from "../secrets/session-store-mask";
 import type { CustomEntry, CustomMessageEntry, FileEntry, SessionEntry } from "./session-entries";
 import {
@@ -53,32 +67,21 @@ import {
 	maskStoredData,
 } from "./session-entry-mask";
 
-export const ENTRY_PATCH_CUSTOM_TYPE = "entry_patch";
+export { ENTRY_PATCH_CUSTOM_TYPE, entryAcceptsPatch, isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
 
 /** Top-level entry fields a patch may set. */
-export interface EntryFieldsPatch {
-	/** `warning` of a `compaction` entry: the dead-end warning on its divider. */
-	readonly warning?: string;
-	/** `tokensAfter` of a `compaction` entry, projected again after rescue tiers ran. */
-	readonly tokensAfter?: number;
-	/** `preserveData` of a `compaction` entry (the snapcompact archive without reasoning). */
+export interface EntryFieldsPatch extends StoredEntryFieldsPatch {
 	readonly preserveData?: Record<string, unknown>;
 	/** `content` of a `custom_message` entry an elide pass shortened. */
 	readonly content?: CustomMessageEntry["content"];
 }
 
 /** Fields of a `message` entry's message a patch may set. */
-export interface MessageFieldsPatch {
+export interface MessageFieldsPatch extends StoredMessageFieldsPatch {
 	/** Assistant `retryRecovery`: how a retry saga settled the attempt. */
 	readonly retryRecovery?: AssistantRetryRecovery;
-	/** Assistant `continued`: a later turn continued from this failed turn, which stays in model context. */
-	readonly continued?: true;
 	/** Assistant `contextSnapshot`: the usage anchor's record of tokens a history rewrite removed. */
 	readonly contextSnapshot?: ContextSnapshot;
-	/** Assistant `elidedOutputTokens`. */
-	readonly elidedOutputTokens?: number;
-	/** Tool result `prunedAt`. */
-	readonly prunedAt?: number;
 	/** `content` of a user, developer, assistant or tool-result message an elide pass shortened. */
 	readonly content?: Message["content"];
 }
@@ -142,191 +145,40 @@ export function toEntryPatchData(patches: readonly EntryPatch[]): EntryPatchData
 	};
 }
 
-/**
- * Message roles whose `content` an elide pass shortens, each with whether that
- * `content` may be a string; assistant and tool-result `content` is always a
- * list of blocks.
- */
-const CONTENT_TAKES_STRING: Record<Message["role"], boolean> = {
-	user: true,
-	developer: true,
-	assistant: false,
-	toolResult: false,
+/** A session's entries by id, including cold entries whose fields load on demand. */
+export type EntryPatchTargets = StoredEntryPatchTargets<SessionEntry>;
+
+function warnSkipped(skip: EntryPatchSkip): void {
+	switch (skip.reason) {
+		case "malformed":
+			logger.warn("Skipping malformed entry patch record", { id: skip.recordId });
+			return;
+		case "missing-target":
+			logger.warn("Entry patch record targets no matching entry", { id: skip.recordId, target: skip.entryId });
+			return;
+		case "misfit":
+			logger.warn("Skipping entry patch that does not fit its target", { id: skip.recordId, target: skip.entryId });
+			return;
+	}
+}
+
+export const SESSION_ENTRY_PATCH_HOOKS: EntryPatchHooks<FileEntry> = {
+	onSkip: warnSkipped,
+	onMessageContentSet: entry => {
+		if (entry.type === "message") invalidateMessageCache(entry.message);
+	},
 };
 
-function isContentRole(role: string): role is Message["role"] {
-	return Object.hasOwn(CONTENT_TAKES_STRING, role);
-}
+/** A window may omit an earlier target; malformed records and misfits still warn. */
+export const WINDOW_ENTRY_PATCH_HOOKS: EntryPatchHooks<FileEntry> = {
+	onSkip: skip => {
+		if (skip.reason !== "missing-target") warnSkipped(skip);
+	},
+	onMessageContentSet: SESSION_ENTRY_PATCH_HOOKS.onMessageContentSet,
+};
 
-/** Whether every field `patch` names exists on `entry`'s kind, with a `content` of the shape its role holds. */
-export function entryAcceptsPatch(entry: SessionEntry, patch: EntryPatch): boolean {
-	const fields = patch.entry;
-	if (fields) {
-		const compactionFields =
-			fields.warning !== undefined || fields.tokensAfter !== undefined || fields.preserveData !== undefined;
-		if (compactionFields && entry.type !== "compaction") return false;
-		if (fields.content !== undefined && entry.type !== "custom_message") return false;
-	}
-	const message = patch.message;
-	if (!message) return true;
-	if (entry.type !== "message") return false;
-	const role = entry.message.role;
-	const assistantFields =
-		message.retryRecovery !== undefined ||
-		message.continued !== undefined ||
-		message.contextSnapshot !== undefined ||
-		message.elidedOutputTokens !== undefined;
-	if (assistantFields && role !== "assistant") return false;
-	if (message.prunedAt !== undefined && role !== "toolResult") return false;
-	if (message.content === undefined) return true;
-	return isContentRole(role) && (CONTENT_TAKES_STRING[role] || typeof message.content !== "string");
-}
-
-/**
- * `value` for `holder[key]`: `value` itself when `holder` already holds it
- * there, else a copy. Reads `key`'s own data descriptor, so no accessor runs
- * to answer the identity check.
- */
-function ownCopy<H extends object, K extends keyof H>(holder: H, key: K, value: H[K]): H[K] {
-	return Object.getOwnPropertyDescriptor(holder, key)?.value === value ? value : cloneJsonTree(value);
-}
-
-/**
- * Set `patch`'s fields on `entry`, which {@link entryAcceptsPatch} accepted.
- * Each object value is copied ({@link cloneJsonTree}, which shares the
- * immutable strings) unless `entry` already holds that very value, so `entry`
- * never shares an object with a record: a later in-place write to `entry`,
- * such as an elide or prune pass writing into `content`, leaves the record as
- * written and succeeds when the record's data was read back frozen.
- */
 export function setPatchedFields(entry: SessionEntry, patch: EntryPatch): void {
-	const fields = patch.entry;
-	if (fields && entry.type === "compaction") {
-		if (fields.warning !== undefined) entry.warning = fields.warning;
-		if (fields.tokensAfter !== undefined) entry.tokensAfter = fields.tokensAfter;
-		if (fields.preserveData !== undefined) entry.preserveData = ownCopy(entry, "preserveData", fields.preserveData);
-	}
-	if (fields?.content !== undefined && entry.type === "custom_message") {
-		entry.content = ownCopy(entry, "content", fields.content);
-	}
-	const patched = patch.message;
-	if (!patched || entry.type !== "message") return;
-	const message = entry.message;
-	if (message.role === "assistant") {
-		if (patched.retryRecovery !== undefined) {
-			message.retryRecovery = ownCopy(message, "retryRecovery", patched.retryRecovery);
-		}
-		if (patched.continued !== undefined) message.continued = patched.continued;
-		if (patched.contextSnapshot !== undefined) {
-			message.contextSnapshot = ownCopy(message, "contextSnapshot", patched.contextSnapshot);
-		}
-		if (patched.elidedOutputTokens !== undefined) message.elidedOutputTokens = patched.elidedOutputTokens;
-	}
-	if (patched.prunedAt !== undefined && message.role === "toolResult") message.prunedAt = patched.prunedAt;
-	if (
-		patched.content !== undefined &&
-		"content" in message &&
-		Object.getOwnPropertyDescriptor(message, "content")?.value !== patched.content
-	) {
-		// `entryAcceptsPatch` admits only roles whose `content` is one member of
-		// `Message["content"]`; TypeScript cannot narrow the assignment across the union.
-		const target: { content: Message["content"] } = message;
-		target.content = cloneJsonTree(patched.content);
-		// The message keeps its identity across context rebuilds; drop its cached estimate.
-		invalidateMessageCache(message);
-	}
-}
-
-function isContent(value: unknown): value is Message["content"] {
-	return (
-		typeof value === "string" ||
-		(Array.isArray(value) && value.every(block => isRecord(block) && typeof block.type === "string"))
-	);
-}
-
-function isEntryFields(value: unknown): value is EntryFieldsPatch {
-	return (
-		isRecord(value) &&
-		(value.warning === undefined || typeof value.warning === "string") &&
-		(value.tokensAfter === undefined || typeof value.tokensAfter === "number") &&
-		(value.preserveData === undefined || isRecord(value.preserveData)) &&
-		(value.content === undefined || isContent(value.content))
-	);
-}
-
-function isMessageFields(value: unknown): value is MessageFieldsPatch {
-	return (
-		isRecord(value) &&
-		(value.retryRecovery === undefined || isRecord(value.retryRecovery)) &&
-		(value.continued === undefined || value.continued === true) &&
-		(value.contextSnapshot === undefined || isRecord(value.contextSnapshot)) &&
-		(value.elidedOutputTokens === undefined || typeof value.elidedOutputTokens === "number") &&
-		(value.prunedAt === undefined || typeof value.prunedAt === "number") &&
-		(value.content === undefined || isContent(value.content))
-	);
-}
-
-function isEntryPatch(value: unknown): value is EntryPatch {
-	return (
-		isRecord(value) &&
-		typeof value.entryId === "string" &&
-		(value.entry === undefined || isEntryFields(value.entry)) &&
-		(value.message === undefined || isMessageFields(value.message))
-	);
-}
-
-function isEntryPatchData(value: unknown): value is EntryPatchData {
-	return isRecord(value) && Array.isArray(value.patches) && value.patches.every(isEntryPatch);
-}
-
-/** Whether `entry` is an `entry_patch` record. */
-export function isEntryPatchRecord(entry: FileEntry): entry is CustomEntry {
-	return entry.type === "custom" && entry.customType === ENTRY_PATCH_CUSTOM_TYPE;
-}
-
-/** A session's entries by id: where a patch or prune record finds the entry it names. */
-export interface EntryPatchTargets {
-	get(entryId: string): SessionEntry | undefined;
-}
-
-function entriesById(entries: readonly FileEntry[]): Map<string, SessionEntry> {
-	const byId = new Map<string, SessionEntry>();
-	for (const entry of entries) if (entry.type !== "session") byId.set(entry.id, entry);
-	return byId;
-}
-
-function applyRecords(
-	entries: readonly FileEntry[],
-	targets: EntryPatchTargets | undefined,
-	warnMissingTarget: boolean,
-): boolean {
-	let lookup = targets;
-	let changed = false;
-	for (const entry of entries) {
-		if (!isEntryPatchRecord(entry)) continue;
-		const data = entry.data;
-		if (!isEntryPatchData(data)) {
-			logger.warn("Skipping malformed entry patch record", { id: entry.id });
-			continue;
-		}
-		lookup ??= entriesById(entries);
-		for (const patch of data.patches) {
-			const target = lookup.get(patch.entryId);
-			if (!target) {
-				if (warnMissingTarget) {
-					logger.warn("Entry patch record targets no matching entry", { id: entry.id, target: patch.entryId });
-				}
-				continue;
-			}
-			if (!entryAcceptsPatch(target, patch)) {
-				logger.warn("Skipping entry patch that does not fit its target", { id: entry.id, target: patch.entryId });
-				continue;
-			}
-			setPatchedFields(target, patch);
-			changed = true;
-		}
-	}
-	return changed;
+	setStoredPatchFields<FileEntry>(entry, patch, SESSION_ENTRY_PATCH_HOOKS);
 }
 
 /**
@@ -340,7 +192,7 @@ function applyRecords(
  * field was set.
  */
 export function applyEntryPatches(entries: readonly FileEntry[], targets?: EntryPatchTargets): boolean {
-	return applyRecords(entries, targets, true);
+	return applyPatchRecords(entries, { ...SESSION_ENTRY_PATCH_HOOKS, targets });
 }
 
 /**
@@ -350,7 +202,13 @@ export function applyEntryPatches(entries: readonly FileEntry[], targets?: Entry
  * where the reader returned it earlier.
  */
 export function applyEntryPatchesInWindow(entries: readonly FileEntry[]): void {
-	applyRecords(entries, undefined, false);
+	applyPatchRecords(entries, WINDOW_ENTRY_PATCH_HOOKS);
+}
+
+/** Content an accepted patch sets on an assistant turn, for readers that store derived rows. */
+export function assistantTurnContent(patch: StoredEntryPatch): EntryPatchContent | undefined {
+	const content = patch.message?.content;
+	return content !== undefined && patchFitsMessageRole(patch, "assistant") ? content : undefined;
 }
 
 /** `data` of an `entry_patch` record that sets no field. */
@@ -406,11 +264,11 @@ export function maskEntryPatchRecord(
 	if (mask === null || mask.empty) return record;
 	const data = record.data;
 	if (!isEntryPatchData(data)) return maskSessionEntry(record, mask, form);
-	let patches: EntryPatch[] | undefined;
+	let patches: StoredEntryPatch[] | undefined;
 	for (let index = 0; index < data.patches.length; index++) {
 		const patch = data.patches[index]!;
 		const target = targets.get(patch.entryId);
-		let masked: EntryPatch | undefined;
+		let masked: StoredEntryPatch | undefined;
 		if (target) {
 			masked = maskFields(patch, (key, value) => {
 				// Kept, as the entry's own `id` is.

@@ -10,6 +10,20 @@ import {
 	stringifyJsonLine,
 } from "@oh-my-pi/pi-utils/json";
 
+describe("bounded JSON display", () => {
+	it("writes a complete small value but stops before reading members beyond a display prefix", () => {
+		const value = {
+			head: "a".repeat(128),
+			get unreachable(): never {
+				throw new Error("read beyond display prefix");
+			},
+		};
+		expect(stringifyJsonIteratively(value, { limit: 32 })).toBe(`{"head":"${"a".repeat(128)}"`);
+		expect(stringifyJsonIteratively({ head: [1, true] }, { limit: 32 })).toBe('{"head":[1,true]}');
+		expect(() => stringifyJsonIteratively(value)).toThrow("read beyond display prefix");
+	});
+});
+
 describe("stableStringifyJson", () => {
 	it("canonicalizes nested object key order while preserving array order", () => {
 		const left = { settings: { beta: 2, alpha: { z: true, a: false } }, args: ["--b", "--a"] };

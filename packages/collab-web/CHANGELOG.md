@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- Live sessions and subagent drawers replay entry patches across frames and polling windows, repaint shortened content, and hide patch records.
+- Generic tool cards show bounded JSON for deeply nested arguments rather than overflowing the browser's stack.
 - An HTML export's trace view shows a span's raw entry nested more than 1,000 levels deep on one line instead of indented; an entry nested past the browser's `JSON.stringify` stack limit is shown, and its copy buttons copy it, instead of failing to render the span's details; a shallower entry is indented as before
 - Task cards in shared sessions and HTML exports now show metadata-backed missing-yield warnings without mistaking warning-looking report text for a protocol failure; outcome counts still follow the subagent's exit status ([#16928](https://github.com/can1357/oh-my-pi/pull/16928) by [@sjawhar](https://github.com/sjawhar))
 

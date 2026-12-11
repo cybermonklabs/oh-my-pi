@@ -1,6 +1,8 @@
 import { expect, it } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ToolView, type ToolViewProps } from "../src/tool-render/ToolView";
+import { argsDigest } from "../src/tool-render/util";
+import { nestedChain } from "../../ai/test/helpers/deep-nesting";
 
 function render(name: string, props: Omit<ToolViewProps, "name"> = {}): string {
 	return renderToStaticMarkup(<ToolView name={name} defaultOpen {...props} />);
@@ -211,4 +213,18 @@ it("shows checkout notices for both a single edit result and individual files in
 			checkout.checkoutNotice,
 		);
 	}
+});
+
+it("renders a bounded JSON prefix for deeply nested generic arguments instead of overflowing or showing Object text", () => {
+	const args = { deep: nestedChain({ leaf: "BOTTOMMARK" }) };
+	const digest = argsDigest(args);
+	expect(digest).toStartWith('{"deep":{"next":');
+	expect(digest.length).toBeLessThanOrEqual(97);
+	expect(digest).not.toContain("BOTTOMMARK");
+	const html = render("unregistered_deep_tool", { args });
+	expect(html).toContain("next");
+	expect(html).toContain("…");
+	expect(html).not.toContain("[object Object]");
+	expect(html).not.toContain("BOTTOMMARK");
+	expect(html.length).toBeLessThan(20_000);
 });

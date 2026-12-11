@@ -9,13 +9,16 @@ import type { BunPlugin } from "bun";
  * resolves to the browser checks in `client/node-util-types.ts`, so the
  * pi-utils JSON writer the client shows entries with runs in the browser.
  */
-export const clientBundlePlugins: BunPlugin[] = [
-	{
-		name: "browser-node-util-types",
-		setup(build) {
-			build.onResolve({ filter: /^node:util\/types$/ }, () => ({
-				path: path.join(import.meta.dir, "client", "node-util-types.ts"),
-			}));
-		},
+const browserNodeUtilTypes: BunPlugin = {
+	name: "browser-node-util-types",
+	setup(build) {
+		build.onResolve({ filter: /^node:util\/types$/ }, () => ({
+			path: path.join(import.meta.dir, "client", "node-util-types.ts"),
+		}));
 	},
-];
+};
+
+export const clientBundlePlugins: BunPlugin[] = [browserNodeUtilTypes];
+
+/** Bun's static dev server loads a plugin module's default export. */
+export default browserNodeUtilTypes;

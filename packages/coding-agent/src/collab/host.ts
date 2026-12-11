@@ -13,6 +13,8 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import * as fs from "node:fs/promises";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
+import { type EntryPatchRecord, isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
+import { CONTEXT_NOTES_ENTRY_TYPE } from "../session/context-notes";
 import type {
 	BusChannel,
 	CollabUiRequest,
@@ -108,13 +110,14 @@ const WIRE_AGENT_EVENT_TYPES: Record<WireAgentEvent["type"], true> = {
 	thinking_level_changed: true,
 };
 
-const WIRE_SESSION_ENTRY_TYPES: Record<WireSessionEntry["type"], true> = {
+const WIRE_SESSION_ENTRY_TYPES: Record<Exclude<WireSessionEntry["type"], "custom">, true> = {
 	message: true,
 	custom_message: true,
 	compaction: true,
 	branch_summary: true,
 	model_change: true,
 	thinking_level_change: true,
+	reset_boundary: true,
 };
 const COLLAB_BUS_CHANNELS = [
 	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
@@ -126,14 +129,15 @@ function isWireAgentEvent(event: AgentSessionEvent): event is AgentSessionEvent 
 }
 
 function isWireSessionEntry(entry: StoredSessionEntry): entry is StoredSessionEntry & WireSessionEntry {
-	return entry.type in WIRE_SESSION_ENTRY_TYPES;
+	return entry.type === "custom"
+		? entry.customType === CONTEXT_NOTES_ENTRY_TYPE
+		: entry.type in WIRE_SESSION_ENTRY_TYPES;
 }
 
 /**
- * The nearest of entry `id` and its ancestors that guests receive ({@link isWireSessionEntry}); `id` itself when
- * the host holds no such entry. Null when the walk reaches the root, a `/clear` boundary (the host's context
- * starts after it, and guests never receive it), or the first repeat of a parent cycle, which a corrupt file can
- * hold and where the host's own walks stop too.
+ * The nearest ancestor guests receive; an unknown id stays unchanged and a
+ * parent cycle ends at null. Patch records are skipped even in live links,
+ * so older guests and guests that missed an oversized patch keep their chain.
  */
 function wireAncestorId(id: string | null, getEntry: (id: string) => StoredSessionEntry | undefined): string | null {
 	let current = id;
@@ -141,7 +145,6 @@ function wireAncestorId(id: string | null, getEntry: (id: string) => StoredSessi
 	while (current !== null) {
 		const entry = getEntry(current);
 		if (!entry || isWireSessionEntry(entry)) return current;
-		if (entry.type === "reset_boundary") return null;
 		seen ??= new Set();
 		if (seen.has(current)) return null;
 		seen.add(current);
@@ -155,8 +158,8 @@ function wireAncestorId(id: string | null, getEntry: (id: string) => StoredSessi
  * ancestor guests receive. Guests receive no other entry (the `tool_execution_start` record before each tool
  * result, model usage, a mode change), so a link to one would name an entry no guest holds, and each walk of a
  * guest's parent links (the replica a guest resumes, the context it builds again after a compaction) would stop
- * there. The host holds the whole tree, so the link follows the host's own branch, also after a `/tree` move,
- * and is null past a `/clear` boundary, where the host's context starts ({@link wireAncestorId}).
+ * there. The host holds the whole tree, so the link follows the host's own branch, also after a `/tree` move.
+ * Guests receive `/clear` boundaries and apply their usual context-reset rule.
  * Returns a copy when a link changes, else `entry` itself; never changes `entry`.
  */
 function linkToWireAncestors<E extends StoredSessionEntry>(
@@ -164,10 +167,41 @@ function linkToWireAncestors<E extends StoredSessionEntry>(
 	getEntry: (id: string) => StoredSessionEntry | undefined,
 ): E {
 	const parentId = wireAncestorId(entry.parentId, getEntry);
-	if (typeof entry.activeLeafId !== "string") return parentId === entry.parentId ? entry : { ...entry, parentId };
-	const activeLeafId = wireAncestorId(entry.activeLeafId, getEntry);
-	if (parentId === entry.parentId && activeLeafId === entry.activeLeafId) return entry;
-	return { ...entry, parentId, activeLeafId };
+	const activeLeafId =
+		typeof entry.activeLeafId === "string" ? wireAncestorId(entry.activeLeafId, getEntry) : entry.activeLeafId;
+	const linked =
+		parentId === entry.parentId && activeLeafId === entry.activeLeafId ? entry : { ...entry, parentId, activeLeafId };
+	if (linked.type !== "compaction") return linked;
+	const firstKeptEntryId = firstKeptIdForGuests(linked, getEntry);
+	const replayThrough = linked.providerReplayThroughEntryId;
+	const providerReplayThroughEntryId = replayThrough
+		? (wireAncestorId(replayThrough, getEntry) ?? replayThrough)
+		: replayThrough;
+	return firstKeptEntryId === linked.firstKeptEntryId && providerReplayThroughEntryId === replayThrough
+		? linked
+		: { ...linked, firstKeptEntryId, providerReplayThroughEntryId };
+}
+
+/** If compaction keeps an unsent entry, point to the next sent entry on its retained path. */
+function firstKeptIdForGuests(
+	compaction: ReplicatedEntry & { type: "compaction" },
+	getEntry: (id: string) => StoredSessionEntry | undefined,
+): string {
+	const { firstKeptEntryId } = compaction;
+	const kept = firstKeptEntryId ? getEntry(firstKeptEntryId) : undefined;
+	if (!kept || isWireSessionEntry(kept)) return firstKeptEntryId;
+	let nearest: string | undefined;
+	const seen = new Set<string>();
+	let cursor = compaction.parentId;
+	while (cursor !== null && !seen.has(cursor)) {
+		if (cursor === firstKeptEntryId) return nearest ?? firstKeptEntryId;
+		seen.add(cursor);
+		const entry = getEntry(cursor);
+		if (!entry) break;
+		if (isWireSessionEntry(entry)) nearest = cursor;
+		cursor = entry.parentId;
+	}
+	return firstKeptEntryId;
 }
 
 /**
@@ -635,6 +669,8 @@ export class CollabHost {
 					this.#send({ t: "event", event: oversizedEntryNotice(entry.type) });
 				}
 				this.#socket?.send(encodeEntryFrame(bounded.json));
+			} else if (isEntryPatchRecord(entry) && this.#broadcastAllowed()) {
+				this.#broadcastEntryPatchRecord(entry);
 			}
 			// Model/thinking/title changes land as entries while idle; refresh
 			// guest state promptly (debounce + JSON diff dedupe).
@@ -870,6 +906,20 @@ export class CollabHost {
 		if (event.type === "notice") socket?.broadcastAdvisory(frame);
 		else if (event.type === "message_update") socket?.sendLatest(`message_update:${this.#messageSeq}`, frame);
 		else socket?.send(frame);
+	}
+
+	/**
+	 * Send a patch whole or not at all. Snapshot entries already hold patched fields;
+	 * old guests accept custom entries without showing them, so no protocol bump is needed.
+	 */
+	#broadcastEntryPatchRecord(record: StoredSessionEntry & EntryPatchRecord): void {
+		const parentId = wireAncestorId(record.parentId, id => this.#ctx.sessionManager.getEntry(id));
+		const json = JSON.stringify(parentId === record.parentId ? record : { ...record, parentId });
+		if (Buffer.byteLength(json, "utf-8") > MAX_REPLICATED_PAYLOAD_BYTES) {
+			this.#send({ t: "event", event: oversizedEntryNotice(record.customType) });
+			return;
+		}
+		this.#socket?.send(encodeEntryFrame(json));
 	}
 
 	#handleFrame(frame: CollabFrame, fromPeer: number): void {

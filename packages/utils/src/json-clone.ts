@@ -1,3 +1,4 @@
+import { stringifyDeepJson } from "./json";
 import { ContainerPath, isStackOverflow, type NestedWalk, runNested } from "./nested-walk";
 import { isJsonRecord, isNonNullObject } from "./type-guards";
 
@@ -5,6 +6,11 @@ function isPlainObject(val: object): val is Record<string, unknown> {
 	return Object.getPrototypeOf(val) === Object.prototype || Array.isArray(val);
 }
 
+/**
+ * Copy arrays and plain objects through `structuredCloneDeep`, preserving a
+ * Date or Map inside them. Values structuredClone refuses fall back to JSON,
+ * which drops function and symbol members, at any depth JSON.parse reads.
+ */
 export function structuredCloneJSON<T>(value: T): T {
 	// primitives|null|undefined, copy
 	if (!value || typeof value !== "object") {
@@ -14,12 +20,12 @@ export function structuredCloneJSON<T>(value: T): T {
 	// deep clone
 	if (isPlainObject(value)) {
 		try {
-			return structuredClone(value);
+			return structuredCloneDeep(value);
 		} catch {
-			// might still fail due to nested structures
+			// A function or symbol inside, which the JSON copy leaves out.
 		}
 	}
-	return JSON.parse(JSON.stringify(value)) as T;
+	return JSON.parse(stringifyDeepJson(value) as string) as T;
 }
 
 /**

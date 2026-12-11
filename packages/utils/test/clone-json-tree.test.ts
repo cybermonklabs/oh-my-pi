@@ -4,6 +4,7 @@ import {
 	cloneJsonTree,
 	isStackOverflow,
 	structuredCloneDeep,
+	structuredCloneJSON,
 } from "@oh-my-pi/pi-utils";
 import { DEEP_LEVELS, nestedChain, nestingOf } from "../../ai/test/helpers/deep-nesting";
 
@@ -291,5 +292,24 @@ describe("cloneContainersKeepingSymbolKeys", () => {
 		bottom.leaf = "changed";
 
 		expect(nestingOf(copy)).toEqual({ levels: DEEP_LEVELS, bottom: { leaf: "bottom" } });
+	});
+});
+
+describe("structuredCloneJSON at transcript depth", () => {
+	test("keeps structured values next to a deep JSON branch when structured cloning accepts the value", () => {
+		const source = { deep: nestedChain(), date: new Date(0), map: new Map([["x", 1]]) };
+		const copied = structuredCloneJSON(source);
+		source.map.set("x", 2);
+		expect(copied.date).toBeInstanceOf(Date);
+		expect(copied.date.getTime()).toBe(0);
+		expect(copied.map).toEqual(new Map([["x", 1]]));
+		expect(nestingOf(copied.deep)).toEqual({ levels: DEEP_LEVELS, bottom: { leaf: "bottom" } });
+	});
+
+	test("drops an uncloneable function through the JSON fallback even beside a deep branch", () => {
+		const copied = structuredCloneJSON({ deep: nestedChain(), omitted: () => 1, kept: "text" });
+		expect(Object.hasOwn(copied, "omitted")).toBe(false);
+		expect(copied.kept).toBe("text");
+		expect(nestingOf(copied.deep)).toEqual({ levels: DEEP_LEVELS, bottom: { leaf: "bottom" } });
 	});
 });
