@@ -466,7 +466,9 @@ function* logLines(log: string): Generator<ParsedLine> {
  * Judge each line of the store's backends (`pids`) in `log`. A line is
  * allowed when it shows `app=` {@link PG_APPLICATION_NAME}, or is a
  * `statement:` line whose text is one of `openings`, `COMMIT`, `ROLLBACK` or
- * begins with `marker`. On a backend of a {@link DEBUG_PRINT_ENTRIES} case, a
+ * begins with `marker`. A complete exact opening at position 0 immediately
+ * followed by literal `"; "` also allows a combined statement and records
+ * that opening. On a backend of a {@link DEBUG_PRINT_ENTRIES} case, a
  * `LOG` line holding a parse tree, a rewritten parse tree or a plan is
  * allowed too, with the `DETAIL` and `STATEMENT` records that directly follow
  * it on that backend. Every other line of those backends is flagged. Each
@@ -498,7 +500,13 @@ export function checkServerLog(
 			lines.set(line.pid, (lines.get(line.pid) ?? 0) + 1);
 		}
 		if (line.level === "ERROR") errors.push(line);
-		if (statement !== undefined && allowed.has(statement)) seen.add(statement);
+		let opening: string | undefined;
+		if (statement !== undefined) {
+			opening = allowed.has(statement)
+				? statement
+				: openings.find(opening => statement.startsWith(opening) && statement.startsWith("; ", opening.length));
+		}
+		if (opening !== undefined) seen.add(opening);
 		const followers = follows.get(line.pid) ?? [];
 		follows.delete(line.pid);
 		const follower = followers.indexOf(line.level);
@@ -509,7 +517,7 @@ export function checkServerLog(
 		if (line.app === PG_APPLICATION_NAME) continue;
 		if (
 			statement !== undefined &&
-			(own || statement === "COMMIT" || statement === "ROLLBACK" || allowed.has(statement))
+			(own || statement === "COMMIT" || statement === "ROLLBACK" || opening !== undefined)
 		) {
 			continue;
 		}
