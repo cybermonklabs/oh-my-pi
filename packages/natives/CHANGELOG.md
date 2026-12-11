@@ -33,6 +33,7 @@
 
 ### Fixed
 
+- Fixed built-in `rm -ri` removing a directory without confirmation after a successful empty-directory probe and a later traversal error ([#22560](https://github.com/can1357/oh-my-pi/pull/22560) by [@sjawhar](https://github.com/sjawhar)).
 - `grep` of a file over 4 MiB that a URL scheme serves (such as `pr://…/diff/all`) streams it in 64 KiB reads, as it streams a host file, instead of holding a whole copy of the file for each call.
 - The bash tool's built-in `rsync --timeout=N` no longer skips a keepalive while it waits on a quiet peer on a busy machine. The check after a keepalive was timed from the check that queued it, not from when the keepalive was written, so a keepalive written late left the next check short of half the timeout: that check sent none, the peer heard nothing for about the whole timeout, and the check after it could end the transfer with `[sender] io timeout after N seconds -- exiting` (exit 30). The next check now comes a whole check interval after the keepalive is written, as rsync 3.5.1's does.
 - A subshell, command substitution, background job or pipeline stage that a fatal expansion error ends (`( : ${x:?u} ); echo "st=$?"`) no longer leaves the shell waiting for it for ever when the shell cannot reopen its standard error: on Linux a terminal, a socket or a pipe another user made, on macOS any pipe, socket or terminal. It ends once its message is out, with bash's status.
