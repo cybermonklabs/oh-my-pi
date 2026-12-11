@@ -2470,3 +2470,35 @@ inventory(
 	},
 	APPEND_ONLY_TARGETS,
 );
+
+// A user item in front leaves no developer item at `input[0]`; a developer item in front joins the kept items' run.
+for (const front of [HOOK_CONTEXT, { role: "developer", content: "Context the hook puts first." }]) {
+	inventory(
+		`payload hook puts a ${front.role} item first from the first request`,
+		() => {
+			const extension: ExtensionFactory = pi => {
+				pi.on("before_provider_request", event => {
+					const payload = event.payload as WireRequest;
+					return { ...payload, input: [front, ...(payload.input ?? [])] };
+				});
+			};
+			return {
+				count: 2,
+				customPrefix: true,
+				options: { extensions: [extension] },
+				async drive(fixture) {
+					await fixture.session.prompt("First request.");
+					await changePersonality(fixture);
+					await fixture.session.prompt("After the prompt change.");
+				},
+				assert(requests, { session }) {
+					const [first, changed] = logical(requests);
+					expect(responsePrefixRecords(session), "the session kept no prefix").toHaveLength(1);
+					expectPromptChange(first!, changed!, session, PRAGMATIC);
+					expectInputSequence([first!, changed!]);
+				},
+			};
+		},
+		FULL_REQUEST_TARGETS,
+	);
+}
