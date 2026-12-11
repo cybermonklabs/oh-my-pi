@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { ColdEntryStore } from "@oh-my-pi/pi-coding-agent/session/cold-entry-store";
+import { assertStoredSessionRange } from "@oh-my-pi/pi-coding-agent/session/session-entry-ranges";
 import { loadSessionFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { type ColdStoreStats, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
@@ -58,7 +59,10 @@ function fileMissing(file: string): Error {
  * A stream from a byte past the start is a resume's suffix probe, a window
  * read back from the end to find the newest compaction
  * (`SessionManager.#readTranscriptTail`): it counts in `probes`, apart from
- * the load's `passes`, and `probeRaced` names the probes raced as above.
+ * the load's `passes`, and `probeRaced` names the probes raced as above. A
+ * resume reads those windows only from a storage that also reads an exact
+ * stored range (`readBytesRange`, `canReadSessionTail`): this one reads the
+ * same stored bytes its streams read, unraced and uncounted.
  */
 class RacedStorage extends MemorySessionStorage {
 	passes = 0;
@@ -74,6 +78,12 @@ class RacedStorage extends MemorySessionStorage {
 		super();
 	}
 
+	/** The transcript's stored UTF-8 bytes as they are now; a missing transcript fails with ENOENT. */
+	#storedBytes(path: string): Buffer {
+		if (!this.existsSync(path)) throw fileMissing(path);
+		return Buffer.from(super.readTextSync(path), "utf8");
+	}
+
 	/** Both views read the stored text, which holds its own title; the stored view takes a limit. */
 	async *readChunks(path: string, fromByte = 0, view?: "stored", maxBytes?: number): AsyncGenerator<Uint8Array> {
 		// A probe: its own count and race rule. A load pass: the pass's.
@@ -86,13 +96,18 @@ class RacedStorage extends MemorySessionStorage {
 			this.onPass?.(pass);
 			raced = this.raced(pass);
 		}
-		if (!this.existsSync(path)) throw fileMissing(path);
 		const end = view === "stored" && maxBytes !== undefined ? fromByte + maxBytes : undefined;
-		const bytes = Buffer.from(super.readTextSync(path), "utf8").subarray(fromByte, end);
+		const bytes = this.#storedBytes(path).subarray(fromByte, end);
 		for (let start = 0; start < bytes.byteLength; start += MiB) {
 			if (start > 0 && raced) throw this.conflict ? await this.conflict(path) : new SessionReadConflictError(path);
 			yield bytes.subarray(start, start + MiB);
 		}
+	}
+
+	/** Only `[start, start + bytes)` of the stored bytes, fewer past their end, as file storage reads a range. */
+	async readBytesRange(path: string, start: number, bytes: number): Promise<Uint8Array> {
+		assertStoredSessionRange(start, bytes);
+		return new Uint8Array(this.#storedBytes(path).subarray(start, start + bytes));
 	}
 }
 

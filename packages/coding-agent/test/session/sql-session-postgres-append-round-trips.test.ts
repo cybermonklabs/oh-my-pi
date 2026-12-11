@@ -87,7 +87,8 @@ interface Rig extends AsyncDisposable {
 
 /**
  * `connection`: start parameters of the store's connections (a superuser may set `max_stack_depth` there);
- * `statementBytes`: the store's `pgAppendStatementBytes`.
+ * `statementBytes`: the store's `pgAppendStatementBytes`. The store has loaded every row (`refresh()`), as
+ * `db.open()` loads its stores, before any measurement: the cases open writers synchronously on paths not written yet.
  */
 async function openRig(
 	url: string,
@@ -109,6 +110,7 @@ async function openRig(
 		lease: STILL,
 		pgAppendStatementBytes: options.statementBytes,
 	});
+	await storage.refresh();
 	const file = path.join(db.dir.path(), "sessions", "-append-", `2026-12-05T00-00-00-000Z_${ID}.jsonl`);
 	const release = claims ? await storage.acquireSessionClaim?.(ID, file) : undefined;
 	if (claims && !release) throw new Error("the store did not claim the session");
@@ -773,6 +775,8 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in three roun
 					table: rig.db.table,
 					createTable: false,
 				});
+				// A store loads no row when it opens: its writer's path is loaded by a read, which the default allows.
+				await refusing.load({ paths: [rig.file] });
 				const readOnlyWriter = refusing.openWriter(rig.file);
 				const error = await rejection(readOnlyWriter.append(line(1)));
 				expect(String(error)).toContain("default_transaction_read_only");
@@ -805,6 +809,8 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in three roun
 					table: rig.db.table,
 					createTable: false,
 				});
+				// Loaded by a read before the measurement starts (see above).
+				await refusing.load({ paths: [rig.file] });
 				const readOnlyWriter = refusing.openWriter(rig.file);
 				rig.proxy.reset();
 				const error = await rejection(readOnlyWriter.append(line(1)));
@@ -860,6 +866,8 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in three roun
 					createTable: false,
 					lease: STILL,
 				});
+				// Loaded by a read before the timer starts (see above); the read waits for no lock.
+				await refusing.load({ paths: [rig.file] });
 				const readOnlyWriter = refusing.openWriter(rig.file);
 				const started = performance.now();
 				const error = await rejection(readOnlyWriter.append(line(1)));
@@ -1273,6 +1281,8 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in three roun
 					table: rig.db.table,
 					createTable: false,
 				});
+				// Loaded by a read (see above).
+				await refusing.load({ paths: [rig.file] });
 				const readOnlyWriter = refusing.openWriter(rig.file);
 				const error = await rejection(readOnlyWriter.append(line(2)));
 				expect(String(error)).toContain("default_transaction_read_only");

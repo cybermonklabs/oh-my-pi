@@ -73,7 +73,7 @@ for (const variant of variants)
 			const client: RedisSessionStorageClient = {
 				async send(command, args) {
 					const value = await redis!.send(command, args);
-					return command === "EVAL" && args[0].includes("OMP_PATH_ROWS") ? await gate(value) : value;
+					return command === "EVAL" && args[0].includes("OMP_SCOPE_ROWS") ? await gate(value) : value;
 				},
 				get: key => redis!.get(key),
 				getrange: (key, start, end) => redis!.getrange(key, start, end),

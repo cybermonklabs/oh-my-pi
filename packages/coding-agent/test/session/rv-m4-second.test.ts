@@ -77,7 +77,10 @@ async function fenceWaiter(db: LeaseDb): Promise<number> {
 	return pid as number;
 }
 
-/** A claimed store on its own one-connection pool, its session's header written by a first append. */
+/**
+ * A claimed store on its own one-connection pool, its session's header written by a first append. The store loads
+ * the session's path (no row yet) before it opens the writer: a store loads no row when it opens.
+ */
 async function claimedStore(db: LeaseDb, n: number, text: string) {
 	const client = new SQL(db.dsn, { max: 1, idleTimeout: 0 });
 	const storage = await SqlSessionStorage.create({
@@ -88,6 +91,7 @@ async function claimedStore(db: LeaseDb, n: number, text: string) {
 		lease: STILL,
 	});
 	const file = fileIn(db, n);
+	await storage.load({ paths: [file] });
 	const release = await storage.acquireSessionClaim?.(ID, file);
 	if (!release) throw new Error("no claim");
 	const header = transcript(ID, text);

@@ -275,7 +275,12 @@ for (const store of ENC_STORES) {
 							client.close();
 						}
 					};
-					storage = await RedisSessionStorage.create({ client, prefix });
+					// The id rows are the path index's: a store keeps them only for a prefix the operator's step enabled.
+					// A store loads no key when it opens: this one loads every key (none yet) before its writers open.
+					await RedisSessionStorage.enablePathIndex({ client, prefix });
+					const redis = await RedisSessionStorage.create({ client, prefix });
+					await redis.refresh();
+					storage = redis;
 					stored = async file => (await client.get(`${prefix}file:${file}`)) ?? undefined;
 					row = async file => (await client.hget(`${prefix}ids`, file)) ?? undefined;
 					fill = async bodies => {
@@ -284,7 +289,8 @@ for (const store of ENC_STORES) {
 							await client.set(`${fillPrefix}file:${file}`, body);
 							await client.hset(`${fillPrefix}meta`, file, "1796462400000");
 						}
-						await RedisSessionStorage.create({ client, prefix: fillPrefix, scanCount: 200 });
+						// Opening a store fills nothing: the operator's step fills the id rows of the keys stored before.
+						await RedisSessionStorage.enablePathIndex({ client, prefix: fillPrefix, scanCount: 200 });
 						const out = new Map<string, { stored?: string; row?: string }>();
 						for (const file of bodies.keys()) {
 							out.set(file, {
@@ -404,7 +410,12 @@ for (const store of ENC_STORES) {
 				if (store.kind === "redis") {
 					const client = new RedisClient(store.url as string);
 					const prefix = `rv5-stale:${crypto.randomUUID()}:`;
-					open = () => RedisSessionStorage.create({ client, prefix });
+					// A store loads no key when it opens: each one loads every key before any write, as `db.open()` does.
+					open = async () => {
+						const storage = await RedisSessionStorage.create({ client, prefix });
+						await storage.refresh();
+						return storage;
+					};
 					dispose = async () => {
 						try {
 							await dropKeys(client, prefix);

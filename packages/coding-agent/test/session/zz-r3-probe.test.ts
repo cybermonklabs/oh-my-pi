@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime, spyOn } from "bun:test";
 import * as path from "node:path";
 import { compactionKeptStart } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
@@ -26,6 +26,7 @@ import {
 import { sessionFactsReducer } from "@oh-my-pi/pi-coding-agent/session/open-facts";
 import {
 	buildResumeRecord,
+	buildResumeRecordCandidate,
 	RESUME_RECORD_MAX_BYTES,
 	readResumeRecord,
 } from "@oh-my-pi/pi-coding-agent/session/resume-record";
@@ -608,17 +609,71 @@ describe("P-H expiry exactly at the compaction's time", () => {
 describe("P-L near the cap", () => {
 	const blob = (bytes: number) => "x".repeat(bytes);
 	const size = (record: ResumeRecord | undefined) => Buffer.byteLength(JSON.stringify(record) ?? "", "utf8");
+	/** {@link size} of `record` with its id set left out, as the writer measures it before it leaves the set out. */
+	const withoutIds = (record: ResumeRecord) => size({ ...record, ids: undefined });
+	/** The `n`th of a fixed sequence of UUIDs: entry ids are their last 8 characters. */
+	const fixedUuid = (n: number): `${string}-${string}-${string}-${string}-${string}` =>
+		`00000000-0000-4000-8000-${n.toString(16).padStart(12, "0")}`;
+	/**
+	 * `compaction`'s record as the writer builds it before its size cap ({@link buildResumeRecordCandidate}): from the
+	 * entries before it, built on the newest record before it, at the session's fixed time.
+	 */
+	function uncapped(s: SessionManager, compaction: CompactionEntry): ResumeRecord {
+		const all = s.getEntries();
+		const record = buildResumeRecordCandidate({
+			sessionId: s.getSessionId(),
+			entries: all.slice(0, all.indexOf(compaction)),
+			path: s.getBranch(compaction.parentId!),
+			compaction,
+			copy: clone,
+			held: id => s.getEntry(id),
+			now: NOW,
+		});
+		if (!record) throw new Error(`compaction ${compaction.id} has no record to measure`);
+		return record;
+	}
+	/**
+	 * Many small entries so the id set has weight, then big unruled entries up to near the cap (`c1`, under it with its
+	 * id set); then a big unruled entry of `text` characters (`c2`) and a small one (`c3`), each compaction keeping the
+	 * newest user turn. The entry ids and the time are fixed, so two such sessions differ only by `text`: the reducers'
+	 * compressed states hold entry ids, and their stored size moves by a base64 step or two with them.
+	 */
+	function nearCap(text: number) {
+		setSystemTime(new Date(NOW));
+		let next = 0;
+		const ids = spyOn(crypto, "randomUUID").mockImplementation(() => fixedUuid(next++));
+		try {
+			const s = SessionManager.inMemory();
+			s.appendModelChange("anthropic/claude-sonnet-4-5");
+			for (let n = 0; n < 3000; n++)
+				s.appendCustomEntry("tool_execution_start", { toolCallId: `c${n}`, toolName: "bash" });
+			for (let n = 0; n < 19; n++) s.appendCustomEntry(BIG, { n, text: blob(9_700) });
+			const kept1 = s.appendMessage(user("kept 1"));
+			const c1 = s.getEntry(s.appendCompaction("one", undefined, kept1, 100)) as CompactionEntry;
+			s.appendCustomEntry(BIG, { n: 100, text: blob(text) });
+			const kept2 = s.appendMessage(user("kept 2"));
+			const c2 = s.getEntry(s.appendCompaction("two", undefined, kept2, 100)) as CompactionEntry;
+			s.appendCustomEntry(BIG, { n: 101, text: blob(10) });
+			const kept3 = s.appendMessage(user("kept 3"));
+			const c3 = s.getEntry(s.appendCompaction("three", undefined, kept3, 100)) as CompactionEntry;
+			return { s, c1, c2, c3 };
+		} finally {
+			ids.mockRestore();
+		}
+	}
 	it("L1 records just under and just over the cap, with and without the id set", () => {
-		const s = SessionManager.inMemory();
-		s.appendModelChange("anthropic/claude-sonnet-4-5");
-		// Many small entries so the id set has weight, then big unruled entries up to near the cap. The reducers' states
-		// take about 50 KB here (Hindsight's transcript state holds the one turn the 3,000 tool start markers lie in), so
-		// 19 big entries leave the record about 18 KB under the cap with its id set.
-		for (let n = 0; n < 3000; n++)
-			s.appendCustomEntry("tool_execution_start", { toolCallId: `c${n}`, toolName: "bash" });
-		for (let n = 0; n < 19; n++) s.appendCustomEntry(BIG, { n, text: blob(9_700) });
-		const kept1 = s.appendMessage(user("kept 1"));
-		const c1 = s.getEntry(s.appendCompaction("one", undefined, kept1, 100)) as CompactionEntry;
+		// The text of c2's big entry, measured on a session where it is empty: each character adds one byte to
+		// c2's record and to c3's, which is built on it. The text takes the middle of the span where c2's record
+		// passes the cap with its id set only, and c3's record, without one, still fits it. The reducers' states
+		// and the carried copies are as they are now: no fixed size of theirs is assumed.
+		const probe = nearCap(0);
+		const second = uncapped(probe.s, probe.c2);
+		const thirdGrowth = withoutIds(uncapped(probe.s, probe.c3)) - withoutIds(second);
+		const fewest = Math.max(0, RESUME_RECORD_MAX_BYTES + 1 - size(second));
+		const most = RESUME_RECORD_MAX_BYTES - withoutIds(second) - Math.max(0, thirdGrowth);
+		console.log("L1 probe c2 bytes", size(second), "without ids", withoutIds(second), "c3 growth", thirdGrowth);
+		expect(fewest, "the id set outweighs c3's growth").toBeLessThanOrEqual(most);
+		const { s, c1, c2, c3 } = nearCap(Math.floor((fewest + most) / 2));
 		console.log(
 			"L1 c1 bytes",
 			size(c1.resume),
@@ -628,17 +683,15 @@ describe("P-L near the cap", () => {
 			RESUME_RECORD_MAX_BYTES,
 		);
 		expect(c1.resume?.ids).toBeDefined();
-		// Push it over only with the id set.
-		s.appendCustomEntry(BIG, { n: 100, text: blob(20_900) });
-		const kept2 = s.appendMessage(user("kept 2"));
-		const c2 = s.getEntry(s.appendCompaction("two", undefined, kept2, 100)) as CompactionEntry;
+		// Over only with the id set: before the cap, c2's record passes it, and fits it without its id set.
+		const c2Uncapped = uncapped(s, c2);
+		console.log("L1 c2 bytes before the cap", size(c2Uncapped), "without ids", withoutIds(c2Uncapped));
+		expect(size(c2Uncapped)).toBeGreaterThan(RESUME_RECORD_MAX_BYTES);
+		expect(withoutIds(c2Uncapped)).toBeLessThanOrEqual(RESUME_RECORD_MAX_BYTES);
 		console.log("L1 c2 bytes", size(c2.resume), "has ids", c2.resume?.ids !== undefined);
 		expect(c2.resume).toBeDefined();
 		expect(c2.resume?.ids).toBeUndefined();
 		// One more: is a record without ids built on, and does a reader over it agree?
-		s.appendCustomEntry(BIG, { n: 101, text: blob(10) });
-		const kept3 = s.appendMessage(user("kept 3"));
-		const c3 = s.getEntry(s.appendCompaction("three", undefined, kept3, 100)) as CompactionEntry;
 		console.log("L1 c3 bytes", size(c3.resume), "has ids", c3.resume?.ids !== undefined);
 		for (const c of [c1, c2, c3]) {
 			expect(c.resume, `compaction ${c.id} must retain a record`).toBeDefined();
@@ -653,6 +706,7 @@ describe("P-L near the cap", () => {
 		for (let n = 0; n < 3; n++) s.appendCustomEntry(BIG, { n: 200 + n, text: blob(10_000) });
 		const kept4 = s.appendMessage(user("kept 4"));
 		const c4 = s.getEntry(s.appendCompaction("four", undefined, kept4, 100)) as CompactionEntry;
+		expect(withoutIds(uncapped(s, c4))).toBeGreaterThan(RESUME_RECORD_MAX_BYTES);
 		expect(c4.resume).toBeUndefined();
 	});
 });

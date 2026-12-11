@@ -221,7 +221,14 @@ for (const [kind, url] of configs) {
 			await writer.writeText(file, before);
 			await reader.refresh?.();
 			const oldDigest = await sessionContentDigest(file, reader);
+			// The write of Y races the open's read of the stored header, which the same-size title slot hides from the
+			// reader's view. SQL: the open's preliminary probe reads the stored text (`readText`), and Y lands after that
+			// read, so the open must find its preloaded snapshot stale and adopt what storage now holds. Redis: the open
+			// takes no probe; its one read is the refreshing capped read it adopts (`readTextRefreshingCapped`), and Y
+			// lands as that read starts, so the open must take Y's bytes from the store, not the reader's view, which
+			// still holds X's row of the same size from the refresh above. Only a reader that has that read gets it.
 			let fired = false;
+			const capped = reader.readTextRefreshingCapped;
 			const wrapped = proxied(reader, {
 				readText: async (...args: unknown[]) => {
 					const result = await Reflect.apply(reader.readText, reader, args);
@@ -231,6 +238,15 @@ for (const [kind, url] of configs) {
 					}
 					return result;
 				},
+				...(capped && {
+					readTextRefreshingCapped: async (...args: unknown[]) => {
+						if (!fired) {
+							fired = true;
+							await writer.writeText(file, after);
+						}
+						return await Reflect.apply(capped, reader, args);
+					},
+				}),
 			});
 			const manager = await SessionManager.open(file, dir, wrapped, {
 				throwIfMissing: true,

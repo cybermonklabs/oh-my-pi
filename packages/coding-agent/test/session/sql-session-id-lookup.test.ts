@@ -117,9 +117,12 @@ async function world(home: TempDir, options: { claims?: boolean } = {}): Promise
 	};
 }
 
-/** The files `storage` read (a header or tail window) while `run` ran. */
+/**
+ * The files `storage` read (a header or tail window) while `run` ran. An identity-selecting scan reads a candidate's
+ * stored head, no title laid over it (`readStoredSlices`), not the display head of `readTextSlices`.
+ */
 async function filesRead<T>(storage: SqlSessionStorage, run: () => Promise<T>): Promise<{ result: T; read: string[] }> {
-	const slices = spyOn(storage, "readTextSlices");
+	const slices = spyOn(storage, "readStoredSlices");
 	try {
 		const result = await run();
 		return { result, read: [...new Set(slices.mock.calls.map(([file]) => String(file)))].sort() };

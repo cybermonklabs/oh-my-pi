@@ -177,7 +177,11 @@ export interface RvRig extends AsyncDisposable {
 	measure(run: () => Promise<unknown>): Promise<RvCounts>;
 }
 
-/** A store on its own pool through an {@link RvProxy}, on `db` (a new `openLeaseDb` when not given). */
+/**
+ * A store on its own pool through an {@link RvProxy}, on `db` (a new `openLeaseDb` when not given). The store has
+ * loaded every row (`refresh()`), as `db.open()` loads its stores: a case opens writers synchronously on paths it
+ * names later, which the store then knows to be absent. The load runs before any measurement resets the proxy.
+ */
 export async function openRvRig(
 	url: string,
 	options: {
@@ -208,6 +212,7 @@ export async function openRvRig(
 		claims: options.claims ?? true,
 		lease: STILL,
 	});
+	await storage.refresh();
 	return {
 		db,
 		proxy,

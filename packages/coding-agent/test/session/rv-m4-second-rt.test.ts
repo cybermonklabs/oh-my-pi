@@ -45,6 +45,8 @@ describe.skipIf(!URL_ENV)("PostgreSQL appends: byte length after batches of seve
 		const file = path.join(db.dir.path(), "sessions", "-rt-", `2026-12-05T00-00-00-000Z_${ID}.jsonl`);
 		const release = await storage.acquireSessionClaim?.(ID, file);
 		try {
+			// A store loads no row when it opens: load the path's (none yet), before any measurement resets the proxy.
+			await storage.load({ paths: [file] });
 			const writer = storage.openWriter(file);
 			const header = transcript(ID, "rt");
 			await writer.append(header);
