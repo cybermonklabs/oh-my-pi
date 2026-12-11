@@ -930,7 +930,7 @@ def partition_selftest():
         rows.append(("a partition with no report", "UNKNOWN (no JUnit report for repeat 1)", verdict([a, b])))
         failing = leg(3, 1, ["a::x", "a::y"], ["pass", "fail"])
         rows.append(("a partition with no report beside a failing one: the failure stands",
-                     "FAIL (1 failed: pi-shell a::y) run=3 ignored=0 (no JUnit report for repeat 1)", verdict([failing, b])))
+                     "FAIL (1 failed: omp-shell a::y) run=3 ignored=0 (no JUnit report for repeat 1)", verdict([failing, b])))
         # The jobs API's answer for the run, one job per line (the report job's "The run's jobs").
         jobs = Path(d) / "jobs.jsonl"
         jobs.write_text("\n".join(json.dumps(j) for j in [
@@ -942,13 +942,13 @@ def partition_selftest():
         rows.append(("the run's jobs: only runner_id 0 is a job that never got a runner", "macos / test head user 4",
                      ", ".join(sorted(no_runner))))
         rows.append(("a missing partition beside a failing one: the failure stands, the partition is UNKNOWN",
-                     "FAIL (1 failed: pi-shell a::y) run=2 ignored=0 (no test list for partition 2 of 2: its tests are UNKNOWN) "
+                     "FAIL (1 failed: omp-shell a::y) run=2 ignored=0 (no test list for partition 2 of 2: its tests are UNKNOWN) "
                      "(leg 6: no results (the leg failed early, or the scan refused its logs))",
                      verdict([failing, gone(6, 2)], no_runner)))
         rows.append(("  the failure is a test row", "FAIL 0/1",
-                     f"{tests[('pi-shell', 'a::y')]['verdict']} {tests[('pi-shell', 'a::y')]['passed']}/1"))
+                     f"{tests[('omp-shell', 'a::y')]['verdict']} {tests[('omp-shell', 'a::y')]['passed']}/1"))
         rows.append(("a missing partition beside a timeout: the timeout stands",
-                     "TIMEOUT (1 past the time bound: pi-shell a::y) run=2 ignored=0 (no test list for partition 2 of 2",
+                     "TIMEOUT (1 past the time bound: omp-shell a::y) run=2 ignored=0 (no test list for partition 2 of 2",
                      verdict([leg(5, 1, ["a::x", "a::y"], ["pass", "timeout"]), gone(6, 2)])))
         passing = leg(5, 1, ["a::x", "a::y"], ["pass", "pass"])
         rows.append(("a missing partition beside a passing one: UNKNOWN, never PASS",
@@ -962,7 +962,7 @@ def partition_selftest():
                      "UNKNOWN (no test list: no archive, the list failed, or the leg did not run) run=? ignored=? "
                      "(leg 4: the job never got a runner; leg 6: no results", verdict([gone(4, 1), gone(6, 2)], no_runner)))
         rows.append(("a missing leg of a partition split over two legs: the other leg's failure stands",
-                     "FAIL (1 failed: pi-shell a::y) run=2 ignored=0 (no JUnit report for repeat 2) (leg 7: no results",
+                     "FAIL (1 failed: omp-shell a::y) run=2 ignored=0 (no JUnit report for repeat 2) (leg 7: no results",
                      verdict([failing, gone(7, 1, offset=1)], repeat=2)))
     bad = 0
     for name, want, got in rows:
