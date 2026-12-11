@@ -1658,12 +1658,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #queuedPrewalkSwitches = new WeakMap<AgentMessage, TaggedPrewalkSwitch>();
 	readonly #prewalkRollbacks = new Set<Promise<void>>();
 	#modelSelectionRevision = 0;
-	/**
-	 * The selection revision ({@link #modelSelectionRevision}) whose requested model the run in flight chose its route
-	 * for ({@link #chooseRoute}). A return to the requested model at a turn boundary undoes only a fallback of that
-	 * requested model ({@link #returnToRequestedModel}): a model chosen during the run is the next run's.
-	 */
-	#runRouteRevision: number | undefined;
 
 	readonly #providerBoundary: SessionProviderBoundary;
 	#promptTemplates: PromptTemplate[];
@@ -5661,7 +5655,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const requested = this.#requestedModel ?? serving;
 			const answer = await this.#router.choose({ ...this.#recovery.routeRequest(requested), signal });
 			if (answer.kind !== "aborted" && (this.#requestedModel ?? serving) !== requested) continue;
-			this.#runRouteRevision = this.#modelSelectionRevision;
 			if (answer.kind !== "wait" && answer.kind !== "aborted") this.#requestedRoutePending = false;
 			switch (answer.kind) {
 				case "model":
@@ -8405,9 +8398,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * The return to the requested model at a turn boundary (the session's `Agent.addBeforeModelCall` gate). A run that
-	 * serves a route other than the requested model ends before the request that opens its next turn
-	 * ({@link AgentModelCall.turnBoundary}) once the router would choose the requested model's route for it:
+	 * The handoff to the requested model at a turn boundary (the session's `Agent.addBeforeModelCall` gate). A run that
+	 * serves a route other than the requested model, including one selected during the run, ends before the request
+	 * that opens its next turn ({@link AgentModelCall.turnBoundary}) once the router would choose that route:
 	 * `ModelRouter.choose` over `TurnRecovery.routeRequest`, the request the next run's hook asks ({@link #chooseRoute}),
 	 * so the requested model is not cooling (a walk-only record holds a return too), not held back by the turn's walk
 	 * (a refused model, a held route, a signer retry, a refusal credit), within the effort cap, its usage admitted and
@@ -8422,9 +8415,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		signal: AbortSignal | undefined,
 	): Promise<AgentPreModelCallResult> {
 		const requested = this.#requestedModel;
-		// A model chosen during the run (a person's, an extension's, prewalk's) is the next run's: only a fallback this
-		// run's route choice made for the requested model in force is undone here.
-		if (!call.turnBoundary || !requested || this.#runRouteRevision !== this.#modelSelectionRevision) return undefined;
+		if (!call.turnBoundary || !requested) return undefined;
 		const requestedRoute = formatModelStringWithRouting(requested);
 		if (formatModelStringWithRouting(call.model) === requestedRoute) return undefined;
 		// A capped session stops at the cost cap's gate, whichever gate runs first, and starts nothing.
@@ -8449,11 +8440,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		) {
 			return undefined;
 		}
-		logger.debug("A fallback run hands the task to the requested model at a turn boundary", {
+		logger.debug("The run hands the task to the requested model at a turn boundary", {
 			from: formatModelStringWithRouting(call.model),
 			to: requestedRoute,
 		});
-		return { stop: true, reason: `${requestedRoute} can serve again: the task goes on on it in a new run.` };
+		return { stop: true, reason: `${requestedRoute} can serve: the task goes on on it in a new run.` };
 	}
 
 	#scheduleAgentContinue(options: ScheduledAgentContinueOptions): void {

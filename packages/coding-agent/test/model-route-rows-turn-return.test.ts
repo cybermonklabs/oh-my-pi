@@ -232,6 +232,81 @@ describe("c-return-in-run: a fallback run hands off to the requested model at th
 	});
 });
 
+describe("a typed model switch during a run takes effect at the next turn", () => {
+	it.each([
+		{
+			label: "fallback to the recovered requested model",
+			fallback: true,
+			target: "opus",
+			cooling: false,
+			want: OPUS_ROUTE,
+		},
+		{
+			label: "fallback to a third model",
+			fallback: true,
+			target: "third",
+			cooling: false,
+			want: "anthropic/claude-sonnet-4-5",
+		},
+		{ label: "third model cooling", fallback: true, target: "third", cooling: true, want: SOL_ROUTE },
+		{ label: "select the serving model", fallback: true, target: "sol", cooling: false, want: SOL_ROUTE },
+		{
+			label: "switch without a fallback",
+			fallback: false,
+			target: "third",
+			cooling: false,
+			want: "anthropic/claude-sonnet-4-5",
+		},
+	] as const)("$label", async ({ fallback, target, cooling, want }) => {
+		const start = Date.now();
+		clockAt(start);
+		const until = start + 10 * MINUTE_MS;
+		const third = rows.model("anthropic", "claude-sonnet-4-5");
+		const selected = target === "opus" ? rows.opus : target === "sol" ? rows.sol : third;
+		if (fallback) rows.registry.suppressSelector(OPUS_ROUTE, until, "error: 503 Service Unavailable");
+		if (cooling) rows.registry.suppressSelector(routeOf(third), until + MINUTE_MS, "error: cooling");
+		const executed: number[] = [];
+		let inputHandled: string | undefined;
+		const session = rows.session({
+			model: rows.opus,
+			chains: OPUS_TO_SOL,
+			tools: [
+				advanceTool(
+					() => until + 1,
+					executed,
+					async () => {
+						inputHandled = (
+							await sendSessionUserInput(session.live, `/model ${routeOf(selected)}`, {
+								origin: "outside",
+								tag: "switch-model",
+								deliverAs: "steer",
+							})
+						).handled;
+						await session.live.steer("QUEUED-ONCE");
+					},
+				),
+			],
+			answer: (_model, attempt) => (attempt === 1 && executed.length === 0 ? ADVANCE : { content: ["done"] }),
+		});
+		const runs = countRuns(session.live);
+		await turn(session.live, "ONE-PROMPT");
+
+		expect(inputHandled).toBe("command");
+		expect(routeOf(requestedOf(session.live)!)).toBe(routeOf(selected));
+		const serving = fallback ? SOL_ROUTE : OPUS_ROUTE;
+		expect(routesOf(session.requests)).toEqual([serving, want]);
+		const switched = serving !== want;
+		expect(session.requests.map(request => request.run)).toEqual(switched ? [1, 2] : [1, 1]);
+		expect(runs()).toBe(switched ? 2 : 1);
+		expect(executed).toEqual([1]);
+		expect(session.stops.every(stop => stop === undefined)).toBe(true);
+		expect(occurrences(requestText(session.requests[1]), "ONE-PROMPT")).toBe(1);
+		expect(occurrences(requestText(session.requests[1]), "QUEUED-ONCE")).toBe(1);
+		expect(session.requests[1]!.context.messages.filter(message => message.role === "toolResult")).toHaveLength(1);
+		if (cooling) expect(rows.coolingUntil(routeOf(third))).toBe(until + MINUTE_MS);
+	});
+});
+
 describe("c-boundary: the return loses and repeats no work", () => {
 	it("(2) a steering message, a follow-up and an aside queued during the fallback's tool run each reach the returned model once", async () => {
 		const start = Date.now();
