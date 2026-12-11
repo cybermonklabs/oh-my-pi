@@ -87,8 +87,8 @@ function compactionRefusalOf(failure: unknown): unknown {
 	return failure instanceof Error && failure.name === "NativeCompactionError" ? failure.cause : failure;
 }
 
-function recordMemoryRefusals(): unknown[] {
-	const originals: unknown[] = [];
+function recordMemoryRefusals(): Error[] {
+	const originals: Error[] = [];
 	const refuse = publication.refuseMemoryRequest;
 	vi.spyOn(publication, "refuseMemoryRequest").mockImplementation(onRefusal => {
 		const error = refuse(onRefusal);
@@ -4396,7 +4396,7 @@ describe("recursive compaction refusal-record retirement", () => {
 						: route === "failed handoff"
 							? ["snapcompact", "handoff", "soft"]
 							: ["handoff", "soft"];
-		const originals: unknown[] = [];
+		const originals: Error[] = [];
 		const refuse = publication.refuseMemoryRequest;
 		vi.spyOn(publication, "refuseMemoryRequest").mockImplementation(onRefusal => {
 			const error = refuse(onRefusal);
