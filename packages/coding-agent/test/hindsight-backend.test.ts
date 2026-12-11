@@ -824,12 +824,12 @@ it("keeps a newer failure paused after a stale first-turn success, then delivers
 		expect(runtime.hasRecalledForFirstTurn).toBe(true);
 		const afterFailure = session.sessionManager.getBranch();
 		expect(
-			afterFailure.filter(entry => entry.type === "custom" && entry.customType === "memory_recall_failure"),
-		).toEqual([
-			expect.objectContaining({
-				data: expect.objectContaining({ at: failedAt, failures: 1, error: "memory server unavailable" }),
-			}),
-		]);
+			afterFailure.filter(
+				entry =>
+					entry.type === "custom" &&
+					(entry.customType === "memory_recall" || entry.customType === "memory_recall_failure"),
+			),
+		).toEqual([]);
 
 		pending.resolve({ results: [{ id: "old-host", text: "The old deploy host was alpha-7." }] });
 		expect(await stale).toBeUndefined();
