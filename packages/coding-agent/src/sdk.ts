@@ -5419,6 +5419,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					intentTracing,
 				};
 			}
+			const catalogBlock =
+				defaultPrompt.toolCommandCatalogNames === undefined ? undefined : defaultPrompt.systemPrompt[0];
 			const customPrompt = options.systemPrompt(defaultPrompt.systemPrompt);
 			const captured = typeof customPrompt === "object" && !Array.isArray(customPrompt) ? customPrompt : undefined;
 			const blocks =
@@ -5430,13 +5432,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const inventory = defaultPrompt.inlinedToolInventory;
 			const carriesInventory = inventory !== undefined && blocks.some(block => block.includes(inventory));
 			// Compare the whole section: unrelated skills may change block 0, but extra commands must break the match.
+			// Without that heading, compare the exact rendered block; a docs substring can hide extra commands.
 			const catalogSection =
-				defaultPrompt.toolCommandCatalogNames === undefined
-					? undefined
-					: TOOL_COMMANDS_PROMPT_SECTION.exec(defaultPrompt.systemPrompt[0] ?? "")?.[1];
+				catalogBlock === undefined ? undefined : TOOL_COMMANDS_PROMPT_SECTION.exec(catalogBlock)?.[1];
 			const keepsCatalog =
-				catalogSection !== undefined &&
-				blocks.some(block => TOOL_COMMANDS_PROMPT_SECTION.exec(block)?.[1] === catalogSection);
+				catalogBlock !== undefined &&
+				(catalogSection === undefined
+					? blocks.includes(catalogBlock)
+					: blocks.some(block => TOOL_COMMANDS_PROMPT_SECTION.exec(block)?.[1] === catalogSection));
 			return {
 				systemPrompt: withRecallBlock(blocks),
 				// The viewer attributes only default blocks the callback left unchanged.
