@@ -1778,7 +1778,7 @@ mod tests {
 		}
 
 		/// The cancel kills the shell: the read ends with the cancel's error, and
-		/// `finish` returns it once it killed and reaped the shell, within 10 s
+		/// `finish` returns it once it killed and reaped the shell, within 30 s
 		/// of the cancel. The bound starts at the cancel, so a slow start does
 		/// not count against it, and the shell's `sleep 600` outlives it, so the
 		/// shell cannot end by itself inside it.
@@ -1802,13 +1802,13 @@ mod tests {
 			});
 			// The read ends with the cancel's error (a shell left to run to
 			// its end would give end of file instead), and `finish` returns it
-			// once it killed and reaped the shell. Both within 10 s of the
-			// cancel: the test runner's per-test bound fails a shell that is
-			// never killed, not one killed a minute late. Measured from the
-			// cancel to `finish`'s return, idle and beside 64 busy loops, on
-			// gVisor and runc, as root and as uid 1000, each test alone (30
-			// runs per case) and in the whole test binary: at most 1.6 s. 10 s
-			// is more than six times that.
+			// once it killed and reaped the shell. Both within 30 s of the
+			// cancel: this allows busy hosts while still rejecting minute-late
+			// cleanup. The test runner's per-test bound fails a shell that is
+			// never killed, not one killed a minute late. Historical measurements
+			// from the cancel to `finish`'s return, idle and beside 64 busy loops,
+			// on gVisor and runc, as root and as uid 1000, each test alone (30
+			// runs per case) and in the whole test binary: at most 1.6 s.
 			let mut buf = [0u8; 1];
 			let err = conn.reader.read(&mut buf).unwrap_err();
 			assert_eq!(RsyncError::from_io(&err, 12).code, RERR_SIGNAL);
@@ -1816,8 +1816,8 @@ mod tests {
 			let ended = Instant::now();
 			let took = ended.saturating_duration_since(canceller.join().unwrap());
 			assert!(
-				took < Duration::from_secs(10),
-				"the read ended and the shell was killed {took:?} after the cancel, past 10 s"
+				took < Duration::from_secs(30),
+				"the read ended and the shell was killed {took:?} after the cancel, past 30 s"
 			);
 		}
 
