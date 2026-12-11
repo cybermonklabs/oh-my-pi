@@ -15,6 +15,7 @@ import {
 	parseLiveEndpointCallId,
 	resolveLiveEndpoint,
 } from "@oh-my-pi/pi-coding-agent/live/transport";
+import { CyberPolicyClosure } from "@oh-my-pi/pi-coding-agent/session/cyber-policy-closure";
 
 /** Headers only Codex calls carry besides {@link OPENAI_HEADERS}; a custom endpoint must never see any. */
 const CODEX_ONLY_HEADERS = ["x-oai-attestation", "openai-alpha", "x-session-id"];
@@ -230,6 +231,8 @@ describe("live session offline mode", () => {
 			model: { provider: "anthropic" },
 			settings,
 			sessionId: "s1",
+			// Every AgentSession has its tree's cyber-policy closure; none holds these calls.
+			cyberPolicyClosure: new CyberPolicyClosure(),
 			subscribe: () => () => {},
 			sendCustomMessage: async () => {},
 		} as unknown as LiveSessionControllerOptions["session"];
