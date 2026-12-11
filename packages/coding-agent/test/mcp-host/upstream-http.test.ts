@@ -1466,6 +1466,8 @@ describe("HostLink deadlines through real handshake-era HTTP", () => {
 				await link.connect();
 				const fetched = observeFetches();
 				vi.useFakeTimers();
+				// The deadline counts from the request's start on the fake clock; the boundary below is measured from it.
+				const startedAt = Date.now();
 				let settled = false;
 				const outcome = rejectionOf(link.request("tools/list")).finally(() => {
 					settled = true;
@@ -1489,7 +1491,7 @@ describe("HostLink deadlines through real handshake-era HTTP", () => {
 				const aborted = Promise.withResolvers<void>();
 				signal.addEventListener("abort", () => aborted.resolve(), { once: true });
 
-				vi.advanceTimersByTime(50 - spentBeforeHeaders - 1);
+				vi.advanceTimersByTime(startedAt + 50 - 1 - Date.now());
 				await nextTask();
 				expect(settled).toBe(false);
 				expect(signal.aborted).toBe(false);
@@ -1526,6 +1528,8 @@ describe("HostLink deadlines through real handshake-era HTTP", () => {
 describe("HostLink resume credentials through real handshake-era HTTP", () => {
 	const RESUMED = { tools: [{ name: "resumed", inputSchema: { type: "object" } }] };
 	const STALE = { Authorization: "Bearer stale" };
+	/** A `tools/list` result as the host's legacy adapter completes it. */
+	type LegacyToolsList = typeof RESUMED & { resultType: string; ttlMs: number; cacheScope: string };
 	const FRESH = { Authorization: "Bearer fresh" };
 	const hosts: LocalMcpHost[] = [];
 	const links: HostLink[] = [];
@@ -1632,7 +1636,7 @@ describe("HostLink resume credentials through real handshake-era HTTP", () => {
 		const session = refreshingLink(legacyHost(spec), spec);
 		await session.link.connect();
 
-		const result = await session.link.request<{ tools: unknown }>("tools/list");
+		const result = await session.link.request<LegacyToolsList>("tools/list");
 
 		expect(result).toEqual({
 			...RESUMED,
