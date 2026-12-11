@@ -1,7 +1,7 @@
 /**
- * The loop records a main request's per-call messages after the transport sends, or from provider response evidence.
- * `streamProxy` must preserve that dispatch barrier and report the proxy's response headers. A request stopped after
- * its hold answers but before its actual send must not settle its changed per-call note.
+ * The loop takes a main request's per-call record from the provider's response (`onResponse`), not from its local
+ * dispatch notification. `streamProxy` must report the proxy's response headers and preserve its dispatch barrier:
+ * a refusal there sends nothing, and an abort or async fetch rejection before the proxy answers is no record.
  */
 import { describe, expect, it, vi } from "bun:test";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
@@ -91,7 +91,7 @@ describe("streamProxy as an Agent's stream function", () => {
 		);
 	});
 
-	it("keeps a changed note per-call after a request the user stopped before it reached the proxy", async () => {
+	it("keeps a changed note per-call after an abort in the proxy's pre-send hold", async () => {
 		const server = proxyServer();
 		const sent: Context[] = [];
 		let note = "status: idle";
@@ -133,6 +133,49 @@ describe("streamProxy as an Agent's stream function", () => {
 		expect(sent).toHaveLength(3);
 		expect(server.requests).toBe(2);
 		expect(sent[2]?.messages[0]?.content).toBe("status: busy");
+		expect(isPerCallContextMessage(sent[2]?.messages[0])).toBe(true);
+	});
+
+	it("keeps a changed note per-call after a request the user stopped before it reached the proxy", async () => {
+		const server = proxyServer();
+		const sent: Context[] = [];
+		let note = "status: idle";
+		let stopBeforeWire = false;
+		const agent: Agent = new Agent({
+			initialState: { model: createMockModel().model },
+			streamFn: (model, context, options) => {
+				sent.push(context);
+				return streamProxy(model, context, {
+					...options,
+					authToken: "not-a-secret",
+					proxyUrl: PROXY_URL,
+					// The connection opens after the dispatch hold answered. Its async rejection reaches no proxy.
+					fetch: (async (input, init) => {
+						if (!stopBeforeWire) return server.fetch(input, init);
+						agent.abort();
+						throw init?.signal?.reason ?? new DOMException("The operation was aborted.", "AbortError");
+					}) as FetchImpl,
+				});
+			},
+			transformContext: async messages => {
+				const status: AgentMessage = { role: "user", content: note, timestamp: 0 };
+				markPerCallContextMessage(status);
+				return [status, ...messages];
+			},
+		});
+
+		await agent.prompt("first");
+		note = "status: busy";
+		stopBeforeWire = true;
+		await agent.prompt("second");
+		stopBeforeWire = false;
+		await agent.prompt("third");
+
+		// Preconditions: three requests were prepared, and the second never reached the proxy.
+		expect(sent).toHaveLength(3);
+		expect(server.requests).toBe(2);
+		expect(sent[2]?.messages[0]?.content).toBe("status: busy");
+		// No request the proxy answered carried the changed note: it stays per-call.
 		expect(isPerCallContextMessage(sent[2]?.messages[0])).toBe(true);
 	});
 

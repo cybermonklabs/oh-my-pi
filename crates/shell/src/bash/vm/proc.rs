@@ -86,8 +86,7 @@ pub struct Vproc {
 	/// nested shell) in its low 24 bits ([`super::subshell_depth`]), and the
 	/// vproc's [`Fork`] in its top byte ([`Vproc::fork`]). A field, not an
 	/// image record: a record would cost every subshell a ~530-byte map
-	/// allocation (idle vproc ≤ 2 KiB, which leaves no byte for a field of
-	/// its own).
+	/// allocation (idle vproc ≤ 2,048 B back to back).
 	pub subshell:        u32,
 	/// Loops of the shell that forked this vproc that its code runs inside
 	/// (bash's inherited `loop_level`, zsh's `loops`), set by
@@ -132,7 +131,7 @@ pub struct Vproc {
 	/// Set by `exec::ignore_async_signals`, read by `exec::async_ignored`;
 	/// its forks inherit it (`exec::fork_async_ignored`). A field, not an
 	/// overlay record: a record would cost every asynchronous vproc a
-	/// ~530-byte map allocation (idle vproc ≤ 2 KiB).
+	/// ~530-byte map allocation (idle vproc ≤ 2,048 B back to back).
 	pub async_ignored:   AsyncIgnored,
 	/// Trap-action frames ([`ScriptKind::Trap`]) on `frames`: zero lets
 	/// the per-op checks (cancellation, `BASH_COMMAND`, a trap inside its
@@ -2322,7 +2321,7 @@ pub struct Frame {
 	/// when the function made `OPTIND` local (bash
 	/// `sh_getopt_save_istate`/`sh_getopt_restore_istate`). `None` is the
 	/// default state: no allocation per call, and 40 bytes less per frame
-	/// (idle vproc ≤ 2 KiB).
+	/// (idle vproc ≤ 2,048 B back to back).
 	pub getopts:           Option<Box<GetoptsState>>,
 }
 
@@ -2703,8 +2702,8 @@ pub struct PipelineWait {
 /// probes, PATH search, fd reads and pathname-expansion walks. Most ops need
 /// none of it (an idle background job's parked `Exec` neither), so a
 /// [`Scratch`] holds it boxed and creates it on first use: 232 bytes less per
-/// scratch (idle vproc ≤ 2 KiB). A recycled scratch keeps it cleared, so
-/// an op that redirects or probes in a loop allocates it once.
+/// scratch (idle vproc ≤ 2,048 B back to back). A recycled scratch keeps it
+/// cleared, so an op that redirects or probes in a loop allocates it once.
 #[derive(Default)]
 pub struct ScratchIo {
 	/// Progress of a `Redir` op or the redirection stage of an `Exec`.
@@ -3407,10 +3406,10 @@ impl Live {
 	}
 }
 
-// Size guards for the idle-vproc target (≤ 2 KiB): an idle background job
-// holds one boxed `Vproc`, one `Frame`, one boxed `Scratch` and one boxed
-// `ExecState`, so every byte here is a byte per idle vproc. Raise a bound
-// only with the testkit `memory` bench's numbers in hand.
+// Size guards for the idle-vproc target (≤ 2,048 B back to back): an idle
+// background job holds one boxed `Vproc`, one `Frame`, one boxed `Scratch` and
+// one boxed `ExecState`, so every byte here is a byte per idle vproc. Raise a
+// bound only with the testkit `memory` bench's numbers in hand.
 // zsh support added the boxed zsh side table `Vproc::zsh` (8 B; `Frame` is
 // unchanged, its zsh state lives there and in `FrameKind`): the memory
 // bench measured 1,785 B per idle vproc with it (target ≤ 2,048).
@@ -3435,12 +3434,17 @@ impl Live {
 // `VprocRare` moves 144 bytes of rarely used state behind one pointer.
 // The published Cut16 measurements were 1,892 bytes back to back and 318
 // retained bytes. Those are historical measurements, not a measurement of
-// this composition. Keep its existing layout bounds unchanged below.
-const _: () = assert!(size_of::<Vproc>() <= 688, "Vproc grew (idle vproc ≤ 2 KiB)");
-const _: () = assert!(size_of::<Frame>() <= 256, "Frame grew (idle vproc ≤ 2 KiB)");
-const _: () = assert!(size_of::<Scratch>() <= 216, "Scratch grew (idle vproc ≤ 2 KiB)");
-const _: () = assert!(size_of::<ExecState>() <= 384, "ExecState grew (idle vproc ≤ 2 KiB)");
-const _: () = assert!(size_of::<Job>() <= 96, "Job grew (idle vproc ≤ 2 KiB)");
+// this composition. Its memory bench measures Vproc 584 B (x86-64 Linux),
+// versus the published Vproc's 568 B: upstream's `source_snapshot` and
+// `usage` fields add one pointer each, 16 B together. The Vproc bound is
+// that measured size; the other layout bounds remain unchanged.
+const _: () = assert!(size_of::<Vproc>() <= 584, "Vproc grew (idle vproc ≤ 2,048 B back to back)");
+const _: () = assert!(size_of::<Frame>() <= 256, "Frame grew (idle vproc ≤ 2,048 B back to back)");
+const _: () =
+	assert!(size_of::<Scratch>() <= 216, "Scratch grew (idle vproc ≤ 2,048 B back to back)");
+const _: () =
+	assert!(size_of::<ExecState>() <= 384, "ExecState grew (idle vproc ≤ 2,048 B back to back)");
+const _: () = assert!(size_of::<Job>() <= 96, "Job grew (idle vproc ≤ 2,048 B back to back)");
 // An op that redirects or probes keeps a `ScratchIo` (cleared per op): its
 // zsh-only progress lives in the boxed `ScratchZsh` (zsh support grew it by one
 // pointer only; `RedirProgress` not at all).

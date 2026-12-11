@@ -135,6 +135,51 @@ fn async_commands_list_traps_set_between_them() {
 	assert_eq!(run_on(ModeId::Bash, Platform::Windows, bash), "trap -- 'echo t' SIGTERM\ndone\n");
 }
 
+/// bash's asynchronous commands forked before and after the shell set a
+/// trap both ignore `INT`, on a Windows engine as on Linux: a `kill -INT` of
+/// itself does nothing in either.
+/// [`async_commands_list_traps_set_between_them`] reads only what `trap -p`
+/// lists, which is the same whether `INT` is ignored or not.
+#[test]
+fn async_commands_forked_before_and_after_a_trap_ignore_int() {
+	let src = "( kill -INT $BASHPID; echo a1 ) & wait; trap 'echo t' TERM; ( kill -INT $BASHPID; \
+	           echo a2 ) & wait; echo done";
+	for platform in [Platform::Windows, Platform::Linux] {
+		let windows = platform == Platform::Windows;
+		assert_eq!(run_on(ModeId::Bash, platform, src), "a1\na2\ndone\n", "windows={windows}");
+	}
+}
+
+/// bash's asynchronous command ignores `INT` on a Windows engine as on
+/// Linux: a `kill -INT` of itself does nothing, and a program it starts
+/// gets `INT` ignored (bash 5.3 `setup_async_signals`).
+/// [`async_commands_ignore_interrupts`] reads only what `trap` lists, which
+/// is the same whether `INT` is ignored or not.
+#[test]
+fn an_asynchronous_bash_command_ignores_int_on_every_platform() {
+	use std::sync::{Arc, Mutex};
+
+	use crate::bash::{Signal, SpawnSpec};
+
+	let src = "( kill -INT $BASHPID; echo a1 ) & wait; echo done";
+	for platform in [Platform::Windows, Platform::Linux] {
+		let windows = platform == Platform::Windows;
+		assert_eq!(run_on(ModeId::Bash, platform, src), "a1\ndone\n", "windows={windows}");
+		let seen = Arc::new(Mutex::new(Vec::new()));
+		let masks = Arc::clone(&seen);
+		let host = FakeHost::new().with_spawner(Box::new(move |spec: SpawnSpec<'_>| {
+			masks.lock().unwrap().push(spec.sigmask_ign);
+			Err(std::io::ErrorKind::NotFound.into())
+		}));
+		let init = ShellInit { mode: ModeId::Bash, argv0: "bash".into(), ..ShellInit::default() };
+		let cfg = EngineConfig { platform, ..EngineConfig::default() };
+		let mut rig = Rig::with_config(host, init, cfg);
+		rig.run(Script::command(b"( /x/p ) & wait".to_vec()), Fault::None);
+		let masks = seen.lock().unwrap().clone();
+		assert!(masks.len() == 1 && masks[0].contains(Signal::Int), "windows={windows}: {masks:?}");
+	}
+}
+
 /// Windows `CreateProcessW` surfaces memory/pagefile exhaustion as raw OS
 /// errors `ERROR_NOT_ENOUGH_MEMORY` (8), `ERROR_OUTOFMEMORY` (14) and
 /// `ERROR_COMMITMENT_LIMIT` (1455), which Rust leaves uncategorized rather

@@ -686,6 +686,21 @@ mod proc_snapshot {
 			assert!(!still_runs(&running, 987_655), "the control: another process at the pid");
 			assert!(!snapshot(running).is_zombie(), "the control: a running process in a snapshot");
 		}
+
+		/// A leader that reads `Z` with another thread of its process left
+		/// still runs; `X` (dead) has exited whatever the thread count.
+		#[test]
+		fn a_zombie_leader_with_another_thread_still_runs() {
+			let runs = |state: &str, threads: u32| {
+				let line = format!(
+					"4242 (sleep) {state} 1 4242 4242 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 {threads} 0 987654 0 0\n"
+				);
+				still_runs(&parse_stat(&line).expect("parses"), 987_654)
+			};
+			assert!(runs("Z", 2), "the leader exited, a thread runs");
+			assert!(!runs("Z", 1), "only the exited leader is left");
+			assert!(!runs("X", 2), "X (dead) has exited");
+		}
 	}
 }
 

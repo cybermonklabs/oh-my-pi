@@ -644,7 +644,9 @@ pub(crate) fn by_name_options(options: &OpenOptions) -> OpenOptions {
 /// it would without a token: once the other end connects. It opens the pin's
 /// `/proc/self/fd/N` with [`reopen_options`], or the target (its path, or its
 /// entry of the retained directory) with [`by_name_options`] when the open
-/// has `O_CREAT` ([`creates`]) or no `/proc/self/fd/N` reaches the pin.
+/// has `O_CREAT` ([`creates`]) or no `/proc/self/fd/N` reaches the pin. Under
+/// gVisor a read-only open ([`reads_only`]) also looks for a writer its helper
+/// missed ([`FifoOpen::start_reading`]).
 ///
 /// Once the token fires, the open fails with [`crate::cancelled`], and
 /// dropping it releases the helper, so it leaves no end of the FIFO behind

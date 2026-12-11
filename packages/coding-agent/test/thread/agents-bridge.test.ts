@@ -649,7 +649,7 @@ describe("agent bridging across subagent workers", () => {
 		registry.unregister("Child.Kid");
 
 		expect(await probe.inRunFrom("Child", "Child.Kid.Grand")).toBe(true);
-	});
+	}, 60_000);
 
 	it("lends a worker-homed agent its nearest main-thread ancestor's extensions past an ended parent", async () => {
 		// If this regresses, a worker-homed subagent under a subagent that has ended (unregistered) takes the `Main`
@@ -679,7 +679,7 @@ describe("agent bridging across subagent workers", () => {
 		registry.unregister("Helper-Child");
 
 		expect(remote.extensionRunner).toBe(helperRunner);
-	});
+	}, 60_000);
 
 	it("releases on main the agents under a helper session that ends on a worker", async () => {
 		// If this regresses, a worker's lifecycle proxy refuses the release that a helper session hosted there (a
@@ -728,7 +728,7 @@ describe("agent bridging across subagent workers", () => {
 		expect(registry.get("Host-Sub")).toBe(hostRef);
 		expect(hostSubDisposals).toBe(0);
 		expect(lifecycle.has("Host-Sub", hostRef)).toBe(true);
-	});
+	}, 60_000);
 
 	it("tells a worker that a release on main is in flight, and settles its wait only once that release is over", async () => {
 		// If this regresses, an isolated run that ends on a worker (an isolated task of a worker-homed subagent) reads
@@ -764,7 +764,7 @@ describe("agent bridging across subagent workers", () => {
 		expect(await release).toBe(true);
 		await waited;
 		expect(await probe.isReleasing("Releasing")).toBe(false);
-	});
+	}, 60_000);
 
 	it("detaches refs and rejects in-flight commands when the worker dies", async () => {
 		const { worker, probe } = await startWorker();

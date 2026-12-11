@@ -35,7 +35,9 @@
 //! **glibc's own signals**, 32 and 33, reach every external as bash's fork
 //! and exec leaves them: ignored when the process ignores them, else at
 //! their default (`internal`). An ignore the process inherited is passed
-//! on only on glibc 2.34 or later (see `internal`).
+//! on only on glibc 2.34 or later (see `internal`). Every fork child clears
+//! its signal mask through [`crate::sys::restore_mask`], whose Linux system
+//! call also unblocks 32 and 33; libc's mask setters leave those two untouched.
 //!
 //! **Placement** follows [`Sessions`]: `Detach` makes every external a
 //! session leader; `Share` uses the `setpgid` leader idiom (`New` leads a
@@ -1598,7 +1600,8 @@ fn fork_exec(
 	}
 	// SAFETY: the hook runs in the forked child before exec and calls only
 	// async-signal-safe functions (umask, dup2, close, signal, setsid,
-	// execve) on data prepared before the fork, without allocating.
+	// signal-mask restoration, execve) on data prepared before the fork,
+	// without allocating.
 	unsafe {
 		cmd.pre_exec(move || {
 			// Use the whole value: a closure naming only `exec.argv` would
@@ -1634,6 +1637,10 @@ fn fork_exec(
 				any(target_arch = "x86_64", target_arch = "aarch64")
 			))]
 			internal::apply(internal_ignored);
+			// Dispositions are now the program's: unblock every signal,
+			// including glibc's own signals 32 and 33.
+			let empty = std::mem::zeroed::<libc::sigset_t>();
+			crate::sys::restore_mask(&empty);
 			if session && libc::setsid() < 0 {
 				return Err(io::Error::last_os_error());
 			}
@@ -2148,8 +2155,9 @@ fn fork_redirs(
 			))]
 			internal::apply(internal_ignored);
 			// Only now may pending signals arrive: they act as on the program.
+			// The raw mask restore also unblocks glibc's signals 32 and 33.
 			let empty = std::mem::zeroed::<libc::sigset_t>();
-			libc::sigprocmask(libc::SIG_SETMASK, &raw const empty, std::ptr::null_mut());
+			crate::sys::restore_mask(&empty);
 			for (res, lim) in &limits {
 				if libc::setrlimit(*res, lim) != 0 {
 					child_fail(&exec_diag, errno(), 126, texts);

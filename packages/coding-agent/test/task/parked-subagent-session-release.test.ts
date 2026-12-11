@@ -51,7 +51,6 @@ import { runSubagentFollowUpTurn, runSubprocess } from "@oh-my-pi/pi-coding-agen
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { getAgentDir, isRecord } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
-import { COLLECT_DEADLINE_MS, collected } from "../helpers/gc";
 import { localSession } from "../helpers/local-session";
 import { quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10";
 
@@ -60,7 +59,9 @@ const TASK_AGENT: AgentDefinition = { name: "task", description: "test", systemP
 const MOCK_API_SOURCE = "test/parked-subagent-session-release";
 /**
  * Set only in the process {@link checkReleaseInItsOwnProcess} starts, as `<what>:<reference>`: which release its probe
- * row checks (`roster`: the peer roster the transcript recorded; `settings`: the run's settings overlay), and which
+ * row checks (`session`: the parked subagent's session; `roster`: the peer roster the transcript recorded; `settings`:
+ * the run's settings overlay; `model`: the model the registry replaced after the park; `skills`: the copy of a parent's
+ * skill list that a released child held; `live`: the live inputs that parked children of one parent share), and which
  * reference the row keeps to it (`dropped`: none; `held`: one of its own, the control).
  */
 const RELEASE_PROBE = process.env.OMP_TEST_PARKED_RELEASE_PROBE;
@@ -86,11 +87,17 @@ function weakRefToLiveSession(id: string): WeakRef<AgentSession> {
 /**
  * Runs this file's probe row for `what` in a process of its own with concurrent JIT compilation off, and checks that
  * the row ran and passed. In a process whose earlier test files warmed the subagent code, an optimizing-JIT compile
- * plan on a background thread can keep the parked subagent's roster, or its settings overlay through the extension
- * runner that holds it, reachable past any deadline the check sets. So a collection there says nothing about what the
- * parked state holds: in whole `bun test` runs each check failed or passed with the set of test files before it.
+ * plan on a background thread can keep the object a probe row watches (the parked subagent's session or roster, its
+ * settings overlay through the extension runner that holds it, the model the registry replaced, the copy of a parent's
+ * skill list) reachable past any deadline the check sets. So a collection there says nothing about what the parked
+ * state holds: in whole `bun test` runs each check failed or passed with the set of test files before it.
+ * `offline` also checks the session release with the `models.offline` dispatch guard.
  */
-async function checkReleaseInItsOwnProcess(what: "roster" | "settings", reference: "dropped" | "held"): Promise<void> {
+async function checkReleaseInItsOwnProcess(
+	what: "session" | "roster" | "settings" | "model" | "skills" | "live",
+	reference: "dropped" | "held",
+	offline = false,
+): Promise<void> {
 	const env: Record<string, string> = {};
 	for (const [key, value] of Object.entries(process.env)) if (value !== undefined) env[key] = value;
 	// The probe's own beforeEach makes its own home; it starts from the environment this file's beforeEach replaced.
@@ -101,6 +108,7 @@ async function checkReleaseInItsOwnProcess(what: "roster" | "settings", referenc
 	}
 	env.BUN_JSC_useConcurrentJIT = "0";
 	env.OMP_TEST_PARKED_RELEASE_PROBE = `${what}:${reference}`;
+	env.OMP_TEST_PARKED_RELEASE_OFFLINE = offline ? "1" : "0";
 	const child = Bun.spawn(
 		[process.execPath, "test", import.meta.path, "--test-name-pattern", `parked ${what} probe`],
 		{
@@ -293,21 +301,44 @@ async function runKeptAliveSubagent(
 	};
 }
 
-it.each([
+// If this regresses, every parked subagent keeps its disposed session for as long as it stays revivable.
+for (const { name, offline } of [
 	{ name: "default", offline: false },
 	{ name: "models.offline dispatch guard", offline: true },
-])(
-	"releases a parked keep-alive subagent's session while the agent stays revivable ($name)",
-	async ({ offline }) => {
-		const run = await runKeptAliveSubagent({ offline });
+]) {
+	it.skipIf(RELEASE_PROBE !== undefined)(
+		`releases a parked keep-alive subagent's session while the agent stays revivable (${name})`,
+		async () => {
+			await checkReleaseInItsOwnProcess("session", "dropped", offline);
+		},
+		30_000,
+	);
+
+	it.skipIf(RELEASE_PROBE !== undefined)(
+		`finds a parked subagent's session alive while something else still holds it (control, ${name})`,
+		async () => {
+			await checkReleaseInItsOwnProcess("session", "held", offline);
+		},
+		30_000,
+	);
+}
+
+// Runs only in the process checkReleaseInItsOwnProcess starts. With `held`, the row keeps the session itself and must
+// find it alive, so a check that cannot see a reference fails.
+it.skipIf(!RELEASE_PROBE?.startsWith("session:"))(
+	"parked session probe",
+	async () => {
+		const run = await runKeptAliveSubagent({ offline: process.env.OMP_TEST_PARKED_RELEASE_OFFLINE === "1" });
 		try {
 			const sessionRef = weakRefToLiveSession(AGENT_ID);
+			if (RELEASE_PROBE === "session:held") heldByProbe.push(sessionRef.deref() ?? {});
 			await AgentLifecycleManager.global().park(AGENT_ID);
 			expect(AgentRegistry.global().get(AGENT_ID)).toMatchObject({ status: "parked", session: null });
 			expect(AgentLifecycleManager.global().has(AGENT_ID)).toBe(true);
 
 			run.release();
-			expect(await collected(sessionRef, COLLECT_DEADLINE_MS)).toBe(true);
+			await collectFromFreshTurns();
+			expect(sessionRef.deref() === undefined).toBe(RELEASE_PROBE === "session:dropped");
 			// Still adopted after collection: the release did not come from dropping the reviver.
 			expect(AgentLifecycleManager.global().has(AGENT_ID)).toBe(true);
 		} finally {
@@ -782,42 +813,66 @@ function registryReplaced(modelRegistry: ModelRegistry, model: WeakRef<Model<Api
 // own copy of that model for the rest of the process once the model registry rebuilds its catalog after the park, as
 // it does when its configuration or credentials change; or a revived subagent runs on a model other than the one it
 // parked with.
-it("keeps no model the registry replaced after the park, and revives on the registry's equal one", async () => {
-	const models: Model<Api>[] = [];
-	registerCustomApi(REGISTRY_MODEL_API, answeringStream(models), MOCK_API_SOURCE);
-	const run = await runKeptAliveSubagent({ provider: { name: REGISTRY_PROVIDER, config: registryProvider } });
-	try {
-		expect(models.length).toBeGreaterThan(0);
-		const parked = observeRegistryModel(run.modelRegistry);
-		await AgentLifecycleManager.global().park(AGENT_ID);
-		run.release();
-		models.length = 0;
+it.skipIf(RELEASE_PROBE !== undefined)(
+	"keeps no model the registry replaced after the park, and revives on the registry's equal one",
+	async () => {
+		await checkReleaseInItsOwnProcess("model", "dropped");
+	},
+	30_000,
+);
 
-		// A catalog rebuild: the registry replaces its model objects with equal copies.
-		await run.modelRegistry.refresh("offline", { refreshCommandCredentials: true });
-		expect(registryReplaced(run.modelRegistry, parked.model)).toBe(true);
-		expect(await collected(parked.model, COLLECT_DEADLINE_MS)).toBe(true);
+it.skipIf(RELEASE_PROBE !== undefined)(
+	"finds a model the registry replaced alive while something else still holds it (control)",
+	async () => {
+		await checkReleaseInItsOwnProcess("model", "held");
+	},
+	30_000,
+);
 
-		const followUp = await runSubagentFollowUpTurn({
-			id: AGENT_ID,
-			agent: TASK_AGENT,
-			message: "anything else?",
-			storeMaskCwd: workspace.join("home", "work"),
-		});
-		expect(followUp.exitCode).toBe(0);
-		const revivedModel = models.at(-1);
-		// Equal in every field to the row the registry holds: the revive takes the model from the registry under
-		// the identity its spawn spec stores, and keeps none of its own. Not the same object, because session
-		// startup recomposes the catalog after the build resolved it; that copy dies with the revived session,
-		// and its next park keeps no model the registry holds an equal one of (the collection above).
-		expect(Bun.deepEquals(revivedModel, run.modelRegistry.find(REGISTRY_PROVIDER, REGISTRY_MODEL_ID), true)).toBe(
-			true,
-		);
-		expect(Bun.deepEquals(revivedModel, parked.fields, true)).toBe(true);
-	} finally {
-		run.close();
-	}
-}, 30_000);
+// Runs only in the process checkReleaseInItsOwnProcess starts. With `held`, the row keeps the replaced model itself
+// and must find it alive, so a check that cannot see a reference fails.
+it.skipIf(!RELEASE_PROBE?.startsWith("model:"))(
+	"parked model probe",
+	async () => {
+		const models: Model<Api>[] = [];
+		registerCustomApi(REGISTRY_MODEL_API, answeringStream(models), MOCK_API_SOURCE);
+		const run = await runKeptAliveSubagent({ provider: { name: REGISTRY_PROVIDER, config: registryProvider } });
+		try {
+			expect(models.length).toBeGreaterThan(0);
+			const parked = observeRegistryModel(run.modelRegistry);
+			if (RELEASE_PROBE === "model:held") heldByProbe.push(parked.model.deref() ?? {});
+			await AgentLifecycleManager.global().park(AGENT_ID);
+			run.release();
+			models.length = 0;
+
+			// A catalog rebuild: the registry replaces its model objects with equal copies.
+			await run.modelRegistry.refresh("offline", { refreshCommandCredentials: true });
+			expect(registryReplaced(run.modelRegistry, parked.model)).toBe(true);
+			await collectFromFreshTurns();
+			expect(parked.model.deref() === undefined).toBe(RELEASE_PROBE === "model:dropped");
+
+			const followUp = await runSubagentFollowUpTurn({
+				id: AGENT_ID,
+				agent: TASK_AGENT,
+				message: "anything else?",
+				storeMaskCwd: workspace.join("home", "work"),
+			});
+			expect(followUp.exitCode).toBe(0);
+			const revivedModel = models.at(-1);
+			// Equal in every field to the row the registry holds: the revive takes the model from the registry under
+			// the identity its spawn spec stores, and keeps none of its own. Not the same object, because session
+			// startup recomposes the catalog after the build resolved it; that copy dies with the revived session,
+			// and its next park keeps no model the registry holds an equal one of (the collection above).
+			expect(Bun.deepEquals(revivedModel, run.modelRegistry.find(REGISTRY_PROVIDER, REGISTRY_MODEL_ID), true)).toBe(
+				true,
+			);
+			expect(Bun.deepEquals(revivedModel, parked.fields, true)).toBe(true);
+		} finally {
+			run.close();
+		}
+	},
+	30_000,
+);
 
 /** Answers `done` (through `yield` when the run offers it), or `label` to the task label call, which offers no tools. */
 const doneHandler: MockHandler = context => {
@@ -1043,9 +1098,10 @@ async function revivedSkillNames(id: string): Promise<string[]> {
 	return namesOf(localSession(await AgentLifecycleManager.global().ensureLive(id)).skills);
 }
 
-/** Observes weakly the skill list child `id`'s live session holds (outside the test body). */
-function weakRefToLiveSkills(id: string): WeakRef<readonly Skill[]> {
-	return new WeakRef(localSession(AgentRegistry.global().get(id)?.session).skills);
+/** Observes weakly the skill list child `id`'s live session holds, and whether it is frozen (outside the test body). */
+function observeLiveSkills(id: string): { ref: WeakRef<readonly Skill[]>; frozen: boolean } {
+	const skills = localSession(AgentRegistry.global().get(id)?.session).skills;
+	return { ref: new WeakRef(skills), frozen: Object.isFrozen(skills) };
 }
 
 /** Writes a skill file for each of `names` in the user's skill directory, where a session's discovery finds it. */
@@ -1186,35 +1242,60 @@ it("spawns children that autoload a skill their parent lacks with one list when 
 }, 60_000);
 // If this regresses, a parent that empties its skill list in place keeps its copy of the old list in memory for as long
 // as the list lives, even once no child holds that copy.
-it("lets the copy of a parent's skill list go once a child spawns from the emptied list", async () => {
-	const alpha = skillNamed("alpha");
-	const beta = skillNamed("beta");
-	const parentSkills = [alpha, beta];
-	const parent = await skillParent(() => parentSkills);
-	try {
-		const first = await parent.spawn("EvictedFirst");
-		const copyRef = weakRefToLiveSkills("EvictedFirst");
-		// End the only child holding the copy, with its reviver.
-		const released = await AgentLifecycleManager.global().release("EvictedFirst");
-		parentSkills.length = 0;
-		const emptied = await parent.spawn("EvictedSecond");
-		parent.releaseRecordings();
-		// The parent's list is still live here, so the copy is collected only if nothing keeps it for that list.
-		const copyCollected = await collected(copyRef, COLLECT_DEADLINE_MS);
-		// Refilled with the same skills, in the same order.
-		parentSkills.push(alpha, beta);
-		const refilled = await parent.spawn("EvictedThird");
-		expect({ first, released, emptied, copyCollected, refilled }).toEqual({
-			first: ["alpha", "beta"],
-			released: true,
-			emptied: [],
-			copyCollected: true,
-			refilled: ["alpha", "beta"],
-		});
-	} finally {
-		parent.close();
-	}
-}, 60_000);
+it.skipIf(RELEASE_PROBE !== undefined)(
+	"lets the copy of a parent's skill list go once a child spawns from the emptied list",
+	async () => {
+		await checkReleaseInItsOwnProcess("skills", "dropped");
+	},
+	60_000,
+);
+
+it.skipIf(RELEASE_PROBE !== undefined)(
+	"finds the copy of a parent's skill list alive while something else still holds it (control)",
+	async () => {
+		await checkReleaseInItsOwnProcess("skills", "held");
+	},
+	60_000,
+);
+
+// Runs only in the process checkReleaseInItsOwnProcess starts. With `held`, the row keeps the copy itself and must
+// find it alive, so a check that cannot see a reference fails.
+it.skipIf(!RELEASE_PROBE?.startsWith("skills:"))(
+	"parked skills probe",
+	async () => {
+		const alpha = skillNamed("alpha");
+		const beta = skillNamed("beta");
+		const parentSkills = [alpha, beta];
+		const parent = await skillParent(() => parentSkills);
+		try {
+			const first = await parent.spawn("EvictedFirst");
+			const copy = observeLiveSkills("EvictedFirst");
+			if (RELEASE_PROBE === "skills:held") heldByProbe.push(copy.ref.deref() ?? {});
+			// End the only child holding the copy, with its reviver.
+			const released = await AgentLifecycleManager.global().release("EvictedFirst");
+			parentSkills.length = 0;
+			const emptied = await parent.spawn("EvictedSecond");
+			parent.releaseRecordings();
+			// The parent's list is still live here, so the copy is collected only if nothing keeps it for that list.
+			await collectFromFreshTurns();
+			const copyCollected = copy.ref.deref() === undefined;
+			// Refilled with the same skills, in the same order.
+			parentSkills.push(alpha, beta);
+			const refilled = await parent.spawn("EvictedThird");
+			expect({ first, frozen: copy.frozen, released, emptied, copyCollected, refilled }).toEqual({
+				first: ["alpha", "beta"],
+				frozen: true,
+				released: true,
+				emptied: [],
+				copyCollected: RELEASE_PROBE === "skills:dropped",
+				refilled: ["alpha", "beta"],
+			});
+		} finally {
+			parent.close();
+		}
+	},
+	60_000,
+);
 
 // If this regresses, a Vibe worker lists a skill its parent's session hid from the listing (`ctx.hideSkill`), though
 // docs/extensions.md says subagents spawned afterwards see it hidden too, or it can no longer read that skill.
@@ -1252,7 +1333,8 @@ const WARMUP_CHILDREN = 8;
 const MEASURED_CHILDREN = 32;
 /**
  * Lists a census may count that no parked child keeps: an object let go just before a census can stay reachable for a
- * few seconds (see {@link COLLECT_DEADLINE_MS}). A copy for each child adds {@link MEASURED_CHILDREN} lists.
+ * few seconds (see `COLLECT_DEADLINE_MS` in `test/helpers/gc.ts`). A copy for each child adds {@link MEASURED_CHILDREN}
+ * lists.
  */
 const TRANSIENT_LISTS = MEASURED_CHILDREN / 4;
 

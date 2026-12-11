@@ -172,7 +172,7 @@ interface UnitEntry {
 	leases: Set<string>;
 	lastUsed: number;
 	idleTimer?: NodeJS.Timeout;
-	/** The idle timer fires no earlier than this: a lease holder's connection dropped and it may reconnect. */
+	/** Monotonic reconnect-grace deadline, retained across intervening leases and idle timer arms. */
 	idleNotBefore?: number;
 	pidStartedAt?: number;
 	outputOffset: number;
@@ -611,7 +611,7 @@ export class UnitTable {
 		await this.#initModules(signal);
 		if (signal?.aborted) return;
 		if (this.#resumed) {
-			this.#holdIdleUntil = Date.now() + this.#leaseGraceMs;
+			this.#holdIdleUntil = performance.now() + this.#leaseGraceMs;
 			// The daemon's own idle exit is held too; look again once the grace ends.
 			setTimeout(() => this.#onLivenessChange(), this.#leaseGraceMs + 50);
 			for (const fd of this.#readInheritedFds()) this.#inheritedFds.add(fd);
@@ -653,7 +653,7 @@ export class UnitTable {
 
 	/** Whether a unit other than a `hold: "detached"` one is live, or restored units still wait for their clients. */
 	keepsDaemonAlive(): boolean {
-		if (Date.now() < this.#holdIdleUntil) return true;
+		if (performance.now() < this.#holdIdleUntil) return true;
 		for (const entry of this.#units.values()) {
 			if (entry.externalConnection !== undefined) continue;
 			if (!isTerminal(entry.snapshot.state) && entry.snapshot.policy.hold !== "detached") return true;
@@ -703,6 +703,19 @@ export class UnitTable {
 		}
 		let entry = this.#byIdentity.get(id);
 		let created = false;
+		if (request.unitId !== undefined || request.startedAt !== undefined || request.generation !== undefined) {
+			if (
+				!entry ||
+				isTerminal(entry.snapshot.state) ||
+				entry.snapshot.state === "stopping" ||
+				request.replace ||
+				(request.unitId !== undefined && entry.snapshot.id !== request.unitId) ||
+				(request.startedAt !== undefined && entry.snapshot.startedAt !== request.startedAt) ||
+				(request.generation !== undefined && entry.snapshot.generation !== request.generation)
+			) {
+				throw new Error(`Unit ${request.key} no longer has the requested browser generation`);
+			}
+		}
 		if (request.adopt !== undefined && entry && !isTerminal(entry.snapshot.state)) {
 			throw new Error(`Service ${request.key} already exists`);
 		}
@@ -727,17 +740,24 @@ export class UnitTable {
 			this.#dropConnectionLeases(connection.client.connectionId);
 			lease = undefined;
 		}
+		const generation = entry.snapshot.generation;
 		if (request.awaitReady !== false) {
 			try {
 				if (entry.procRuntime && entry.proc?.ready) {
 					const target = entry;
 					await this.#waitFor(
 						target,
-						() => target.snapshot.readyAt !== undefined || isTerminal(target.snapshot.state),
+						() =>
+							target.snapshot.generation !== generation ||
+							target.snapshot.readyAt !== undefined ||
+							isTerminal(target.snapshot.state),
 						entry.proc.ready.timeoutMs,
 					);
 				} else {
 					await entry.ready;
+				}
+				if (entry.snapshot.generation !== generation) {
+					throw new Error(`Unit ${request.key} was restarted while opening`);
 				}
 			} catch (error) {
 				if (lease !== undefined) this.#dropLease(lease);
@@ -764,7 +784,7 @@ export class UnitTable {
 	async stop(operation: Op<"stop">): Promise<DaemonResults["stop"]> {
 		const entry = this.#resolve(operation.unit);
 		if (operation.generation === undefined || operation.generation === entry.snapshot.generation) {
-			await this.#stopEntry(entry, operation.timeoutMs, "stopped");
+			await this.#stopEntry(entry, operation.timeoutMs, "stopped", false, operation.generation);
 			this.#assertNotDetached(entry);
 		}
 		return { unit: copySnapshot(entry.snapshot) };
@@ -1822,7 +1842,7 @@ export class UnitTable {
 
 	/** Drop a lost connection's leases. Not a release: each unit waits out the reconnect grace before idling. */
 	#dropConnectionLeases(connectionId: string): void {
-		const graceUntil = Date.now() + this.#leaseGraceMs;
+		const graceUntil = performance.now() + this.#leaseGraceMs;
 		for (const leaseId of this.#connectionLeases.get(connectionId) ?? []) {
 			const entry = this.#leases.get(leaseId)?.entry;
 			if (entry) entry.idleNotBefore = Math.max(entry.idleNotBefore ?? 0, graceUntil);
@@ -1872,18 +1892,23 @@ export class UnitTable {
 		}
 	}
 
-	/** Arm or clear the idle timer from the unit's policy, leases, and in-flight work. */
-	#evaluateIdle(entry: UnitEntry): void {
-		const policy = entry.snapshot.policy;
-		const eligible =
+	#idleEligible(entry: UnitEntry): boolean {
+		return (
 			!this.#shuttingDown &&
-			policy.hold === "leases" &&
+			this.#units.get(entry.snapshot.id) === entry &&
+			entry.snapshot.policy.hold === "leases" &&
 			entry.leases.size === 0 &&
 			entry.externalConnection === undefined &&
 			!isSettled(entry.snapshot.state) &&
 			entry.snapshot.state !== "stopping" &&
-			entry.snapshot.state !== "starting";
-		if (!eligible) {
+			entry.snapshot.state !== "starting"
+		);
+	}
+
+	/** Arm or clear the idle timer from the unit's policy, leases, and in-flight work. */
+	#evaluateIdle(entry: UnitEntry): void {
+		const policy = entry.snapshot.policy;
+		if (!this.#idleEligible(entry)) {
 			clearTimeout(entry.idleTimer);
 			entry.idleTimer = undefined;
 			entry.snapshot.idleAt = undefined;
@@ -1901,22 +1926,22 @@ export class UnitTable {
 		}
 		if (entry.snapshot.idleAt !== undefined && entry.idleTimer) return;
 		clearTimeout(entry.idleTimer);
-		const now = Date.now();
-		const at = Math.max(now + Math.max(0, policy.idleMs), this.#holdIdleUntil, entry.idleNotBefore ?? 0);
-		entry.idleNotBefore = undefined;
-		entry.snapshot.idleAt = at;
+		const now = performance.now();
+		const delay = Math.max(policy.idleMs, this.#holdIdleUntil - now, (entry.idleNotBefore ?? 0) - now);
+		const generation = entry.snapshot.generation;
+		entry.snapshot.idleAt = Math.ceil(Date.now() + delay);
 		entry.idleTimer = setTimeout(() => {
 			entry.idleTimer = undefined;
 			entry.snapshot.idleAt = undefined;
-			if (entry.leases.size > 0 || isSettled(entry.snapshot.state)) return;
+			if (!this.#idleEligible(entry) || entry.snapshot.generation !== generation) return;
 			if (this.#busy(entry)) {
 				this.#evaluateIdle(entry);
 				return;
 			}
-			void this.#stopEntry(entry, 2_000, "idle", policy.onIdle === "flush-stop").catch(error =>
+			void this.#stopEntry(entry, 2_000, "idle", policy.onIdle === "flush-stop", generation).catch(error =>
 				logger.warn("Idle stop failed", { id: entry.snapshot.id, error: errorMessage(error) }),
 			);
-		}, at - now);
+		}, delay);
 	}
 
 	// ── proc supervision ───────────────────────────────────────────────────
@@ -2518,7 +2543,15 @@ export class UnitTable {
 		for (const entry of terminal.slice(MAX_TERMINAL_UNITS_PER_SCOPE)) this.#removeEntry(entry);
 	}
 
-	async #stopEntry(entry: UnitEntry, timeoutMs: number, reason: string, flush = false): Promise<void> {
+	async #stopEntry(
+		entry: UnitEntry,
+		timeoutMs: number,
+		reason: string,
+		flush = false,
+		generation?: string,
+	): Promise<void> {
+		if (generation !== undefined && entry.snapshot.generation !== generation) return;
+		if (reason === "idle" && (!this.#idleEligible(entry) || this.#busy(entry))) return;
 		clearTimeout(entry.idleTimer);
 		entry.idleTimer = undefined;
 		entry.snapshot.idleAt = undefined;
@@ -2551,6 +2584,9 @@ export class UnitTable {
 			return;
 		}
 		await this.#refreshDetached(entry);
+		// Detached output refresh yields: an adopter or a restart may have won while the idle stop waited.
+		if (generation !== undefined && entry.snapshot.generation !== generation) return;
+		if (reason === "idle" && (!this.#idleEligible(entry) || this.#busy(entry))) return;
 		if (entry.removedByDetach || isTerminal(entry.snapshot.state)) return;
 		runtime.stopRequested = true;
 		runtime.stopReason = reason;
@@ -2735,7 +2771,7 @@ export class UnitTable {
 			}
 			entry.snapshot.supervised = false;
 			// Its clients' leases died with the last daemon: give them time to reconnect and retake them.
-			entry.idleNotBefore = Date.now() + this.#leaseGraceMs;
+			entry.idleNotBefore = performance.now() + this.#leaseGraceMs;
 			runtime.notify = this.#armNotify(entry);
 			if (proc?.ready?.port !== undefined && entry.snapshot.state !== "ready") {
 				void this.#pollPort(entry, runtime.launch, proc.ready);

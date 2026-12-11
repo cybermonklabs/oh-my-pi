@@ -53,6 +53,8 @@ const SHARED_BROWSER_POLICY: Partial<UnitPolicy> = {
 /** Longest one client holds the profile claim through a cold start (ready and answer waits plus IPC slack). */
 const PROFILE_CLAIM_WAIT_MS = READY_TIMEOUT_MS + FRESH_ANSWER_WAIT_MS + 15_000;
 const PROFILE_CLAIM_RETRY_MS = 100;
+/** Bound describe/open retries when another client replaces the generation during adoption. */
+const ENSURE_ATTEMPTS = 3;
 /** Grace given to Chrome to exit before the daemon kills it; matches `omp ps stop`. */
 const STOP_TIMEOUT_MS = 5_000;
 /** Hard bound on one post-cleanup reachability check (both probes and the stop), so its single-flight entry clears. */
@@ -158,34 +160,61 @@ export async function ensureSharedBrowser(opts: {
 	};
 	const claim = await claimProfile(userDataDir, opts.signal);
 	try {
-		const existing = await describeUnit(client, identity, opts.signal);
 		let reason: string | undefined;
-		if (isLiveUnit(existing)) {
-			const adopted = await openShared(client, request, projectDir, launch.executablePath, false, opts.signal);
-			if (!("reason" in adopted)) return adopted;
-			reason = `the running Chrome (pid ${existing?.pids[0] ?? "?"}) was unusable (${adopted.reason}), so it was stopped`;
-		}
-		// Without the claim the profile cannot be prepared (an unprepared start restores the stale session).
-		if (!claim) {
-			throw new ToolError(
-				`Shared browser daemon unavailable: ${reason ? `${reason}, and ` : ""}another omp process held the shared browser profile while starting Chrome. \`omp ps\` lists the ${name} unit.`,
+		for (let attempt = 0; attempt < ENSURE_ATTEMPTS; attempt++) {
+			const existing = await describeUnit(client, identity, opts.signal);
+			// An unanswered describe proves nothing about who is writing to this profile.
+			if (existing === null) continue;
+			if (existing?.state === "stopping") {
+				await stopUnit(client, existing, opts.signal);
+				continue;
+			}
+			if (existing && isLiveUnit(existing)) {
+				const adopted = await openShared(
+					client,
+					{ ...request, unitId: existing.id, startedAt: existing.startedAt, generation: existing.generation },
+					projectDir,
+					launch.executablePath,
+					false,
+					opts.signal,
+				);
+				if (!("reason" in adopted)) return adopted;
+				if (adopted.retry) continue;
+				reason = `the running Chrome (pid ${existing.pids[0] ?? "?"}) was unusable (${adopted.reason}), so it was stopped`;
+				// Describe again before touching the profile: a replacement may already be running.
+				continue;
+			}
+			// Without the claim the profile cannot be prepared (an unprepared start restores the stale session).
+			if (!claim) {
+				throw new ToolError(
+					`Shared browser daemon unavailable: ${reason ? `${reason}, and ` : ""}another omp process held the shared browser profile while starting Chrome. \`omp ps\` lists the ${name} unit.`,
+				);
+			}
+			await seedOwnedProfilePreferences(userDataDir);
+			await discardOwnedProfileSessions(userDataDir);
+			const started = await openShared(
+				client,
+				request,
+				projectDir,
+				launch.executablePath,
+				reason !== undefined,
+				opts.signal,
 			);
-		}
-		await seedOwnedProfilePreferences(userDataDir);
-		await discardOwnedProfileSessions(userDataDir);
-		const replace = reason !== undefined;
-		const started = await openShared(client, request, projectDir, launch.executablePath, replace, opts.signal);
-		if (!("reason" in started)) return started;
-		// A live instance on the profile refuses the new Chrome, which exits 21 (profile in use). The daemon adopts
-		// no Chromium it did not start, such as the one a pre-19.0 omp's per-project broker runs.
-		const holder = started.exited ? await findProfileLockOwner(userDataDir) : null;
-		if (holder) {
+			if (!("reason" in started)) return started;
+			if (started.retry) continue;
+			// A Chrome outside the daemon may hold this profile; never adopt or stop it.
+			const holder = started.exited ? await findProfileLockOwner(userDataDir) : null;
+			if (holder) {
+				throw new ToolError(
+					`Shared browser daemon unavailable: ${reason ? `${reason}, and ` : ""}its profile ${userDataDir} is held by ${holder.executable} (pid ${holder.owner.pid}), which the omp daemon does not manage: the shared browser of an older omp version, or another process. Close it, or end the older omp sessions in this project, then retry.`,
+				);
+			}
 			throw new ToolError(
-				`Shared browser daemon unavailable: ${reason ? `${reason}, and ` : ""}its profile ${userDataDir} is held by ${holder.executable} (pid ${holder.owner.pid}), which the omp daemon does not manage: the shared browser of an older omp version, or another process. Close it, or end the older omp sessions in this project, then retry.`,
+				`Shared browser daemon unavailable: ${reason ? `${reason}; its replacement failed: ` : ""}${started.reason}. \`omp ps\` lists the ${name} unit.`,
 			);
 		}
 		throw new ToolError(
-			`Shared browser daemon unavailable: ${reason ? `${reason}; its replacement failed: ` : ""}${started.reason}. \`omp ps\` lists the ${name} unit.`,
+			`Shared browser daemon unavailable: the daemon could not confirm a stable browser generation for ${name}; retry the open.`,
 		);
 	} finally {
 		claim?.release();
@@ -203,7 +232,7 @@ async function openShared(
 	executablePath: string,
 	replace: boolean,
 	signal?: AbortSignal,
-): Promise<SharedBrowserEndpoint | { reason: string; exited: boolean }> {
+): Promise<SharedBrowserEndpoint | { reason: string; exited: boolean; retry?: boolean }> {
 	let opened: OpenResult;
 	try {
 		opened = await client.open({ ...request, replace }, signal);
@@ -211,7 +240,12 @@ async function openShared(
 		throwIfAborted(signal);
 		const message = errorMessage(error);
 		logger.debug("Shared browser open failed", { name: request.key, error: message });
-		return { reason: `the daemon refused to start Chrome (${executablePath}): ${message}`, exited: false };
+		if (/no longer has the requested browser generation|was (?:restarted|replaced) while opening/.test(message)) {
+			return { reason: message, exited: false, retry: true };
+		}
+		throw new ToolError(
+			`Shared browser daemon unavailable: the daemon refused to start Chrome (${executablePath}): ${message}`,
+		);
 	}
 	const lease = new UnitLease(client, request, opened);
 	const unit = lease.unit;

@@ -73,6 +73,93 @@ async function liveKeys(conn: DaemonConn): Promise<string[]> {
 }
 
 describe.skipIf(process.platform === "win32")("daemon unit lifecycle", () => {
+	it("ignores another connection's release and keeps two owners' process until the last owned lease is released", async () => {
+		const { daemon: d, conn: first, root } = await startDaemon();
+		const second = await d.connect();
+		const proc = shProc("exec sleep 60", root);
+		const [a, b] = await Promise.all([
+			first.openProc("two-owners", proc, { policy: { idleMs: 0 } }),
+			second.openProc("two-owners", proc, { policy: { idleMs: 0 } }),
+		]);
+		expect(a.unit.pids).toEqual(b.unit.pids);
+		await second.request({ op: "release", lease: a.lease! });
+		expect((await first.describe("two-owners")).leases).toBe(2);
+		await first.request({ op: "release", lease: a.lease! });
+		await first.request({ op: "release", lease: a.lease! });
+		expect(await waitExit(first, "two-owners", 150)).toMatchObject({ matched: false, unit: { leases: 1 } });
+		expect(pidAlive(a.unit.pids[0])).toBe(true);
+		await second.request({ op: "release", lease: b.lease! });
+		expect(await waitExit(first, "two-owners")).toMatchObject({ matched: true, unit: { exitReason: "idle" } });
+	}, 30_000);
+
+	it("an adopter cannot change the lifetime policy of the process it adopts", async () => {
+		const { daemon: d, conn, root } = await startDaemon();
+		const other = await d.connect();
+		const proc = shProc("exec sleep 60", root);
+		const original = await conn.openProc("creation-policy", proc, {
+			policy: { hold: "persist", survive: "detached" },
+		});
+		await conn.request({ op: "release", lease: original.lease! });
+		const adopted = await other.openProc("creation-policy", proc, {
+			policy: { hold: "leases", idleMs: 0, onIdle: "flush-stop", survive: "none" },
+		});
+		expect(adopted.created).toBe(false);
+		expect(adopted.unit.policy).toEqual(original.unit.policy);
+		await other.request({ op: "release", lease: adopted.lease! });
+		expect(await waitExit(conn, original.unit.id, 150)).toMatchObject({ matched: false, unit: { leases: 0 } });
+		expect(pidAlive(original.unit.pids[0])).toBe(true);
+	}, 30_000);
+
+	it("retains an already-armed disconnect grace when a second adopter opens and releases", async () => {
+		const { daemon: d, conn: holder, root } = await startDaemon(LEASE_GRACE_ENV);
+		const observer = await d.connect();
+		const proc = shProc("exec sleep 60", root);
+		const original = await holder.openProc("grace-cancellation", proc, { policy: { idleMs: 0 } });
+		const closedAt = performance.now();
+		await holder.close();
+		const armed = await until(async () => {
+			const unit = await observer.describe(original.unit.id);
+			return unit.idleAt !== undefined ? unit : undefined;
+		}, "the first idle timer to arm after disconnect");
+		const adopted = await observer.openProc("grace-cancellation", proc);
+		expect(adopted.unit.idleAt).toBeUndefined();
+		await observer.request({ op: "release", lease: adopted.lease! });
+		const rearmed = await observer.describe(original.unit.id);
+		expect(rearmed.idleAt!).toBeGreaterThanOrEqual(armed.idleAt! - 2);
+		expect(await waitExit(observer, original.unit.id, 150)).toMatchObject({ matched: false });
+		expect(await waitExit(observer, original.unit.id)).toMatchObject({ matched: true, unit: { exitReason: "idle" } });
+		expect(performance.now() - closedAt).toBeGreaterThanOrEqual(LEASE_GRACE_MS);
+	}, 30_000);
+
+	it("rejects stale fenced opens after replacement, restart, exit and for an unknown identity without starting anything", async () => {
+		const { daemon: d, conn, root } = await startDaemon();
+		const other = await d.connect();
+		const proc = shProc("exec sleep 60", root);
+		const original = await conn.openProc("fenced", proc);
+		const fence = {
+			unitId: original.unit.id,
+			startedAt: original.unit.startedAt,
+			generation: original.unit.generation,
+		};
+		const replacement = await other.openProc("fenced", proc, { replace: true });
+		await conn.request({ op: "release", lease: original.lease! });
+		await conn.request({ op: "stop", unit: replacement.unit.id, generation: fence.generation, timeoutMs: 100 });
+		await expect(conn.openProc("fenced", proc, fence)).rejects.toThrow("requested browser generation");
+		expect(await conn.describe("fenced")).toMatchObject({
+			generation: replacement.unit.generation,
+			leases: 1,
+			state: "running",
+		});
+		await conn.request({ op: "restart", unit: replacement.unit.id });
+		await expect(conn.openProc("fenced", proc, { generation: replacement.unit.generation })).rejects.toThrow(
+			"generation",
+		);
+		await conn.request({ op: "stop", unit: replacement.unit.id, timeoutMs: 1_000 });
+		await expect(conn.openProc("fenced", proc, fence)).rejects.toThrow("generation");
+		await expect(conn.openProc("never-created", proc, fence)).rejects.toThrow("generation");
+		expect((await conn.request({ op: "list" })).units.some(unit => unit.key === "never-created")).toBe(false);
+	}, 30_000);
+
 	it("releasing the last lease of an idleMs 0 unit stops it right away instead of leaking the process", async () => {
 		const { conn, root } = await startDaemon();
 		const opened = await conn.openProc("leased", shProc("exec sleep 30", root), { policy: { idleMs: 0 } });

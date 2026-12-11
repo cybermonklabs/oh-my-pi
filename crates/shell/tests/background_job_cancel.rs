@@ -9,11 +9,13 @@ use omp_shell::{Shell, ShellOptions, ShellRunOptions, cancel::CancelToken, testk
 /// Each `&` job had a token of its own that the run's token did not reach, so
 /// the cancelled run sat in `wait` until the host's grace aborted it.
 ///
-/// The shell's cancel grace is widened past the test runner's own bound
-/// ([`ShellOptions::cancel_grace`]), so the run can only end through the
-/// cancel reaching its background job: a run that still waits for the grace
-/// never returns, and the runner fails the test rather than a wall-clock
-/// assertion that a loaded host beats. The jobs outlive that bound too.
+/// The shell's cancel grace ([`ShellOptions::cancel_grace`]) widens its inner
+/// TERM and reader grace past the test runner's own bound, not the fixed outer
+/// abort of the run task (`CANCEL_RUN_GRACE`). A run whose cancel never
+/// reaches its background job, or whose output shutdown waits for the reader
+/// grace, hits that abort, which marks its output incomplete. Asserting
+/// `!result.output_incomplete` rejects that fallback rather than a wall-clock
+/// assertion that a loaded host beats. Each job outlives the runner's bound.
 #[tokio::test(flavor = "multi_thread")]
 async fn cancelled_run_stops_waiting_on_its_background_job() {
 	let secs = testkit::child::LIFETIME.as_secs();
@@ -38,5 +40,9 @@ async fn cancelled_run_stops_waiting_on_its_background_job() {
 
 		assert!(!output.contains("after"), "`{script}` kept running: {output:?}");
 		assert_eq!((result.exit_code, result.timed_out), (None, true), "`{script}`");
+		assert!(
+			!result.output_incomplete,
+			"`{script}` did not complete cancellation and output shutdown: {result:?}"
+		);
 	}
 }

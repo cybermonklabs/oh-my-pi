@@ -2912,7 +2912,8 @@ interface PreparedProviderCall {
 	/** Steering source offered to the provider for this call. */
 	liveSteering?: LiveSteeringChannel;
 	/**
-	 * Records this call's per-call messages once a transport send or a provider response proves the request went out.
+	 * Records this call's per-call messages once the provider answers the request (`onResponse`), or a legacy
+	 * stream function supplies equivalent response evidence. A transport's local send notification is not enough.
 	 */
 	perCallMessagesSent?: () => void;
 }
@@ -3250,7 +3251,10 @@ async function streamAssistantResponse(
 
 	// Wrap the user-supplied onResponse so we always observe response headers
 	// for telemetry (`ChatUsageEvent.headers`, gateway auto-detection) without
-	// stealing them from the configured hook.
+	// stealing them from the configured hook. Only a provider answer makes this
+	// request the previous one for per-call messages: a dispatch notification
+	// can precede an abort during payload preparation or an async fetch rejection
+	// before the request reaches the provider.
 	let capturedHeaders: Readonly<Record<string, string>> | undefined;
 	let recordSent = providerCall.perCallMessagesSent;
 	const recordPerCallMessagesSent = recordSent
@@ -3332,7 +3336,8 @@ async function streamAssistantResponse(
 	// provider. Holding here covers those awaits and the retries the stream
 	// layer dispatches itself (re-sample, rotated credential). The caller's
 	// own hold is asked again after each wait on the gate, so what it checks
-	// is checked after the pause rather than before it.
+	// is checked after the pause rather than before it. Passing the hold does
+	// not settle per-call messages; the provider's answer does that.
 	const callerHold = config.beforeDispatch;
 	const beforeDispatch: DispatchHold = async () => {
 		for (;;) {
@@ -3353,10 +3358,9 @@ async function streamAssistantResponse(
 	// the request.
 	beforeDispatch.isClosed = () =>
 		agentPauseGate.paused || finalRequestSignal?.aborted === true || callerHold?.isClosed?.() === true;
-	// A hold answering does not prove a send. The transport reports after its actual send operation returns.
-	if (recordSent || callerHold?.onDispatch) {
+	// Keep the caller's transport observer separate from response-backed per-call settlement.
+	if (callerHold?.onDispatch) {
 		beforeDispatch.onDispatch = () => {
-			recordPerCallMessagesSent?.();
 			callerHold?.onDispatch?.();
 		};
 	}

@@ -196,10 +196,11 @@ pub struct ShellOptions {
 	/// the run. A host that shares its runtime with other work gives them
 	/// one of their own, so a long walk cannot hold every worker it has.
 	pub extras:        Option<tokio::runtime::Handle>,
-	/// How long a cancel waits before it ends a run by force: between TERM and
-	/// KILL of its processes, and before it closes the run's output readers.
+	/// The grace between TERM and KILL of its processes, and before closing
+	/// the run's output readers. It does not extend the separate outer
+	/// run-task bound, `CANCEL_RUN_GRACE`.
 	/// `None`: pi's ([`TERM_GRACE`](crate::host::TERM_GRACE), 1.25 s for the
-	/// readers). A test that drives what happens inside the grace widens it
+	/// readers). A test that drives what happens inside this grace widens it
 	/// for its own shell.
 	pub cancel_grace:  Option<Duration>,
 }
@@ -847,13 +848,12 @@ struct StoppedRun {
 }
 
 /// A deadline that finds the command ended bounds only its output drain.
-/// Explicit cancellation still stops the run within `grace`.
+/// Explicit cancellation still stops the run within `CANCEL_RUN_GRACE`.
 async fn await_run(
 	task: &mut tokio::task::JoinHandle<Result<CommandResult>>,
 	ct: &CancelToken,
 	deadline: &RunDeadline,
 	cancel: &CancellationToken,
-	grace: Duration,
 ) -> std::result::Result<
 	std::result::Result<Result<CommandResult>, tokio::task::JoinError>,
 	StoppedRun,
@@ -869,7 +869,7 @@ async fn await_run(
 		};
 	}
 	cancel.cancel();
-	let graceful = time::timeout(grace, &mut *task).await;
+	let graceful = time::timeout(CANCEL_RUN_GRACE, &mut *task).await;
 	let usable = matches!(graceful, Ok(Ok(Ok(_))));
 	let output_incomplete = match &graceful {
 		Ok(Ok(Ok(result))) => result.output_incomplete,
@@ -935,15 +935,7 @@ async fn run_shell_session(
 		}
 	});
 
-	let res = match await_run(
-		&mut run_task,
-		ct,
-		&deadline,
-		&tokio_cancel,
-		cancel_grace.unwrap_or(CANCEL_RUN_GRACE),
-	)
-	.await
-	{
+	let res = match await_run(&mut run_task, ct, &deadline, &tokio_cancel).await {
 		Ok(res) => res,
 		Err(stopped) => {
 			abort_state.clear(run).await;
@@ -989,7 +981,7 @@ async fn run_shell_oneshot(
 		}
 	});
 
-	let joined = match await_run(&mut task, &ct, &deadline, &tokio_cancel, CANCEL_RUN_GRACE).await {
+	let joined = match await_run(&mut task, &ct, &deadline, &tokio_cancel).await {
 		Ok(result) => result,
 		Err(stopped) => {
 			return Ok(deadline.finish(cancelled_result(stopped.reason, stopped.output_incomplete)));
@@ -1018,7 +1010,7 @@ async fn run_shell_oneshot_streams(
 		}
 	});
 
-	let joined = match await_run(&mut task, &ct, &deadline, &tokio_cancel, CANCEL_RUN_GRACE).await {
+	let joined = match await_run(&mut task, &ct, &deadline, &tokio_cancel).await {
 		Ok(result) => result,
 		Err(stopped) => {
 			return Ok(deadline.finish(cancelled_result(stopped.reason, stopped.output_incomplete)));

@@ -273,12 +273,14 @@ describe("AgentSession retry recovery", () => {
 	const thinking: MockResponse["content"] = [{ type: "thinking", thinking: "partial plan for the edit" }];
 	const drop: MockResponse = { content: thinking, stopReason: "error", errorMessage: SOCKET_CLOSE_MID_STREAM };
 	const bareDrop: MockResponse = { stopReason: "error", errorMessage: SOCKET_CLOSE_MID_STREAM };
+	const refusal: MockResponse = { ...drop, stopDetails: { type: "refusal" }, errorMessage: "socket is closed" };
 	const steer: MockResponse = { content: thinking, stopReason: "error", errorMessage: CODEX_STEER_REJECTION };
 	type Route = "primary" | "fallback";
 	type RecoveryRow = [string, typeof codex, MockResponse[], number, Route[], number[]?];
 
-	// Statusless wire cuts keep two retries on the model. Capacity, timeout, refusal and
-	// failures already retried by a provider still advance the chain immediately.
+	// Statusless wire cuts keep two retries on the model. Classifier refusals have their own
+	// bounded same-model retries before walking the chain. Capacity, timeout and failures
+	// already retried by a provider still advance the chain immediately.
 	// Rest-tuple params keep fn.length 0 so Bun cannot use done for an absent expectedDelays column.
 	it.each<RecoveryRow>([
 		["socket drop after reasoning retries the same model", sonnetToGpt, [drop], 2, ["primary"]],
@@ -332,11 +334,12 @@ describe("AgentSession retry recovery", () => {
 			["fallback"],
 		],
 		[
-			"refusal wire wording falls back",
+			"refusal wire wording retries the same model before falling back",
 			sonnetToGpt,
-			[{ ...drop, stopDetails: { type: "refusal" }, errorMessage: "socket is closed" }],
+			[refusal, refusal, refusal],
 			2,
-			["fallback"],
+			["primary", "primary", "fallback"],
+			[0, 0, 0],
 		],
 		[
 			"unreplayed contentless cut retries",

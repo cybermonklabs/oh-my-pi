@@ -6,7 +6,7 @@ import { withTimeout } from "@oh-my-pi/pi-utils";
 import { daemonClient, probeDaemon } from "../../src/daemon/client";
 import type { DaemonClient, UnitSnapshot } from "../../src/daemon/protocol";
 import { startDaemonFromEnvironment } from "../../src/daemon/server";
-import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
+import { daemonLockHeld, IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
 
 const NAME = "clockstep";
 const STEP_MS = 5_000;
@@ -27,21 +27,56 @@ async function ended(pid: number): Promise<void> {
 
 async function startDaemon(): Promise<{ client: DaemonClient; finished: Promise<void> }> {
 	const finished = startDaemonFromEnvironment();
-	const client = await waitFor(probeDaemon, "in-process daemon to listen");
+	let ended = false;
+	let failure: unknown;
+	void finished.then(
+		() => {
+			ended = true;
+		},
+		error => {
+			ended = true;
+			failure = error;
+		},
+	);
+	const client = await waitFor(async () => {
+		// A probe never spawns or reconnects to a replacement daemon.
+		const client = await probeDaemon();
+		if (!ended && client?.welcome.daemon.pid === process.pid) return client;
+		// A holder may have acquired the lock before its listener is ready.
+		if (!client && (!ended || daemonLockHeld())) return undefined;
+		const holder = client?.welcome.daemon.pid;
+		const other = holder !== undefined && holder !== process.pid ? natives.Process.fromPid(holder) : null;
+		try {
+			if (holder !== undefined && holder !== process.pid) {
+				await client?.request({ op: "shutdown" }).catch(() => undefined);
+			}
+		} finally {
+			client?.close();
+		}
+		await waitFor(
+			() => !daemonLockHeld() && other?.status() !== natives.ProcessStatus.Running,
+			`refused daemon's scope and process ${holder ?? "none"} to end`,
+			5_000,
+		);
+		throw failure ?? new Error(`In-process daemon did not claim its scope: process ${holder ?? "none"} held it`);
+	}, "in-process daemon to listen");
 	return { client, finished };
 }
 
 async function withDaemon(body: (client: DaemonClient, projectDir: string) => Promise<void>): Promise<void> {
 	const isolated = await IsolatedDaemon.create();
 	const previousTitle = process.title;
-	const { client, finished } = await startDaemon();
 	try {
-		await body(client, isolated.dir);
+		const { client, finished } = await startDaemon();
+		try {
+			await body(client, isolated.dir);
+		} finally {
+			await client.request({ op: "stop", unit: NAME, timeoutMs: 1_000 }).catch(() => undefined);
+			await client.request({ op: "shutdown" }).catch(() => undefined);
+			client.close();
+			await finished;
+		}
 	} finally {
-		await client.request({ op: "stop", unit: NAME, timeoutMs: 1_000 }).catch(() => undefined);
-		await client.request({ op: "shutdown" }).catch(() => undefined);
-		client.close();
-		await finished;
 		process.title = previousTitle;
 		await isolated.dispose();
 	}
@@ -119,8 +154,9 @@ describe("daemon after a forward step of the wall clock", () => {
 				await first.finished;
 			}
 			const stepped = stepTheWallClock();
-			const second = await startDaemon();
+			let second: { client: DaemonClient; finished: Promise<void> } | undefined;
 			try {
+				second = await startDaemon();
 				const recovered = (await snapshotOf(second.client))?.state;
 				const aliveAfterRecovery = signalReaches(pid);
 				await second.client.request({ op: "stop", unit: NAME, timeoutMs: 1_000 });
@@ -128,9 +164,11 @@ describe("daemon after a forward step of the wall clock", () => {
 				expect({ recovered, aliveAfterRecovery }).toEqual({ recovered: "running", aliveAfterRecovery: true });
 			} finally {
 				stepped.undo();
-				await second.client.request({ op: "shutdown" }).catch(() => undefined);
-				second.client.close();
-				await second.finished;
+				if (second) {
+					await second.client.request({ op: "shutdown" }).catch(() => undefined);
+					second.client.close();
+					await second.finished;
+				}
 			}
 		} finally {
 			if (pid !== undefined && signalReaches(pid)) process.kill(pid, "SIGKILL");

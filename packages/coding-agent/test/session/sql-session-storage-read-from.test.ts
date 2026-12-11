@@ -252,9 +252,9 @@ for (const { adapter, url } of BACKENDS) {
 			});
 		}, 60_000);
 
-		// If this regresses, a tail or a page of a renamed session that starts at, inside or past its title slot, or
-		// its head or tail slice, shows other bytes or another size than the session's own text, or the old title: on
-		// the store that renamed it, on one that opened it before the rename, or on one opened after.
+		// If this regresses, a tail or a page of a renamed session that starts at, inside or past its title slot,
+		// its head or tail slice, a chunked read or a line scan shows other bytes or another size than the session's
+		// own text, or the old title: on the store that renamed it, on one opened before the rename, or on one after.
 		it("shows the title the store holds in every window and slice of a renamed session, at, inside and past its title slot", async () => {
 			await using db = connect();
 			const storage = await db.open();
@@ -290,6 +290,7 @@ for (const { adapter, url } of BACKENDS) {
 				[text.byteLength, 4],
 				[text.byteLength + 9, undefined],
 			];
+			const chunkStarts = [0, 10, 255, 256, 300] as const;
 
 			const views = { renamer: storage, openedBefore, openedAfter: await db.open() };
 			const seen: Record<string, unknown> = {};
@@ -299,11 +300,25 @@ for (const { adapter, url } of BACKENDS) {
 				for (const [offset, maxBytes] of windows) {
 					reads.push({ offset, maxBytes, read: await readSessionTextFrom(view, path, offset, maxBytes) });
 				}
+				const chunks: Array<{ from: number; text: string }> = [];
+				for (const from of chunkStarts) {
+					chunks.push({
+						from,
+						text: Buffer.concat(await Array.fromAsync(view.readChunks(path, from))).toString("utf8"),
+					});
+				}
+				const lines: string[] = [];
+				await view.scanLines(path, line => {
+					lines.push(line);
+					return false;
+				});
 				seen[name] = {
 					windows: reads,
 					head: (await view.readTextSlices(path, 300, 0))[0],
 					tail: (await view.readTextSlices(path, 0, 20))[1],
 					whole: await view.readText(path),
+					chunks,
+					lines,
 				};
 				expected[name] = {
 					windows: windows.map(([offset, maxBytes]) => ({
@@ -319,13 +334,15 @@ for (const { adapter, url } of BACKENDS) {
 					head: text.subarray(0, 300).toString("utf8"),
 					tail: text.subarray(text.byteLength - 20).toString("utf8"),
 					whole: text.toString("utf8"),
+					chunks: chunkStarts.map(from => ({ from, text: text.subarray(from).toString("utf8") })),
+					lines: text.toString("utf8").split("\n"),
 				};
 			}
 			expect(seen).toEqual(expected);
 		}, 60_000);
 
 		// If this regresses, a titled session whose stored body is empty (its writer emptied it, then it was renamed)
-		// reads with a size under its title slot's, or a window or slice of it shows other bytes than the slot.
+		// reads with a size under its title slot's, or a window, chunk or slice of it shows other bytes than the slot.
 		it("reads a titled session with an empty stored body as its title slot alone", async () => {
 			await using db = connect();
 			const storage = await db.open();
@@ -350,6 +367,10 @@ for (const { adapter, url } of BACKENDS) {
 				text: await storage.readText(path),
 				windows,
 				slices: await storage.readTextSlices(path, 300, 10),
+				chunks: [
+					Buffer.concat(await Array.fromAsync(storage.readChunks(path))).toString("utf8"),
+					Buffer.concat(await Array.fromAsync(storage.readChunks(path, 200))).toString("utf8"),
+				],
 			}).toEqual({
 				text: slot.toString("utf8"),
 				windows: [
@@ -362,6 +383,7 @@ for (const { adapter, url } of BACKENDS) {
 				],
 				// The suffix is the stored one.
 				slices: [slot.toString("utf8"), ""],
+				chunks: [slot.toString("utf8"), slot.subarray(200).toString("utf8")],
 			});
 		}, 60_000);
 

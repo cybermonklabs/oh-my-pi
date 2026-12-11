@@ -1,10 +1,11 @@
 /**
  * A per-call message rebuilt equal to the one the previous request sent at the same position goes out as history.
- * "Previous" must mean a request that reached the provider. The loop records a request's per-call messages as it calls
- * the stream function, before the stream function's own work: an abort that lands there (the transport's dispatch hold
- * throws on the aborted signal) or a refusal there (a spend cap checked again as the request goes out) keeps the
- * request from going out, yet its per-call messages became the record, so the next request sent the new note as
- * history although no request ever carried it.
+ * "Previous" must mean a request that reached the provider. The loop once recorded a request's per-call messages as it
+ * called the stream function, before the stream function's own work: a refusal there (a spend cap checked again as the
+ * request goes out) kept the request from going out, yet its per-call messages became the record. The next request
+ * sent the new note as history although no request carried it. The record is now taken from the provider's response,
+ * including equivalent evidence from legacy streams. The pre-dispatch abort case below keeps its guard coverage;
+ * per-call-messages-abort-before-wire.test.ts covers the real provider abort during awaited payload preparation.
  */
 import { describe, expect, it } from "bun:test";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
@@ -20,15 +21,16 @@ type Unsent = "abort" | "refuse";
 /** Three prompts; the second request is kept from going out by `unsent`. Returns the contexts the provider received. */
 async function runWithUnsentSecondRequest(unsent: Unsent): Promise<Context[]> {
 	const sent: Context[] = [];
+	// Report the provider's response, rather than treating an answered dispatch hold as proof of a request.
 	const mock = createMockModel({
 		responses: [
 			context => {
 				sent.push(context);
-				return { content: ["first"] };
+				return { content: ["first"], responseHeaders: {} };
 			},
 			context => {
 				sent.push(context);
-				return { content: ["third"] };
+				return { content: ["third"], responseHeaders: {} };
 			},
 		],
 	});

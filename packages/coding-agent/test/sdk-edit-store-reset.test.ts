@@ -1,13 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { getEditStore } from "@oh-my-pi/pi-coding-agent/edit/store";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EditStore, hashlineFileHash } from "@oh-my-pi/pi-natives";
-import { LeanSessionKit } from "./helpers/sdk-lean-session";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { LEAN_STARTUP } from "./helpers/sdk-lean-session";
 
 const ADVISOR_MODEL = "anthropic/claude-sonnet-4-5";
 const ADVISOR_ROSTER = [{ name: "reviewer", model: ADVISOR_MODEL }];
@@ -18,16 +23,36 @@ const advisorRead = (session: AgentSession) =>
 	session.getAdvisorAgent()?.state.tools.find(tool => tool.name === "read");
 
 describe("sdk edit-store session reset", () => {
-	let kit: LeanSessionKit;
+	let dir: TempDir;
+	let authStorage: AuthStorage;
+	let modelRegistry: ModelRegistry;
+	let releases: Array<() => void | Promise<void>> = [];
 	let file: string;
 	beforeEach(() => {
-		kit = new LeanSessionKit("@omp-edit-store-reset-", { keys: ["anthropic"] });
-		file = kit.dir.join("a.rs");
+		dir = TempDir.createSync("@omp-edit-store-reset-");
+		releases.push(() => dir.remove());
+		authStorage = createInMemoryAuthStorage();
+		releases.push(() => authStorage.close());
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
+		file = dir.join("a.rs");
 	});
-	afterEach(() => kit[Symbol.asyncDispose](), 60_000);
+	afterEach(async () => {
+		const pending = releases.reverse();
+		releases = [];
+		const failures: unknown[] = [];
+		for (const release of pending) {
+			try {
+				await release();
+			} catch (error) {
+				failures.push(error);
+			}
+		}
+		if (failures.length > 0) throw new AggregateError(failures, "Releasing what the test acquired failed");
+	}, 60_000);
 
-	function createSession(): Promise<AgentSession> {
-		const dir = kit.dir.path();
+	async function createSession(): Promise<AgentSession> {
+		const cwd = dir.path();
 		const settings = Settings.isolated({
 			"async.enabled": false,
 			"browser.enabled": false,
@@ -36,14 +61,26 @@ describe("sdk edit-store session reset", () => {
 			"todo.enabled": false,
 		});
 		settings.setModelRole("default", ADVISOR_MODEL);
-		return kit.start({
-			sessionManager: SessionManager.create(dir, dir),
+		const sessionManager = SessionManager.create(cwd, cwd);
+		// Register before construction: a failed SDK startup returns no session to dispose.
+		releases.push(() => sessionManager.close());
+		const { session } = await createAgentSession({
+			...LEAN_STARTUP,
+			cwd,
+			agentDir: cwd,
+			authStorage,
+			modelRegistry,
+			sessionManager,
 			agentRegistry: new AgentRegistry(),
 			settings,
 			model: getBundledModel("anthropic", "claude-sonnet-4-5"),
-			workspaceTree: { rootPath: dir, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
+			workspaceTree: { rootPath: cwd, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
 			skipPythonPreflight: undefined,
 		});
+		releases.push(async () => {
+			if (!session.isDisposed) await session.dispose();
+		});
+		return session;
 	}
 
 	/** Starts the session's default advisor and returns the edit store its `read` records into. */

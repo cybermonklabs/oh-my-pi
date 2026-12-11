@@ -2096,7 +2096,10 @@ describe("AgentSession retry fallback", () => {
 						model: current.model?.id,
 						requested: current.requestedModel?.id,
 						events: fallbackEvents.length,
-						entries: fallbackEntries().length,
+						entries: current.sessionManager
+							.getEntries()
+							.filter(entry => entry.type === "model_change" && entry.role === EPHEMERAL_MODEL_CHANGE_ROLE)
+							.length,
 						calls: mock.calls.length,
 						cooling: modelRegistry.selectorSuppression(primarySelector) !== undefined,
 					}).toEqual({
@@ -3274,10 +3277,10 @@ describe("AgentSession retry fallback", () => {
 	});
 
 	// An automatic retry never restores the primary; the cooldown-expiry revert
-	// runs on the next turn. After a retry turn that settles aborted the saga's
-	// attempt counter is still running, and a queued follow-up drains without
-	// a prompt reset, so only the restore's own clear keeps the fallback's
-	// record off the restored primary.
+	// runs on the next turn. A retry turn that settles aborted ends its saga
+	// (`Retry cancelled`), and a queued follow-up drains without a prompt reset
+	// into a new saga; the restore's own clear also keeps the fallback's record
+	// off the restored primary.
 	it("trusts a credential switch on the primary a queued follow-up restores after its cooldown", async () => {
 		// The primary's first failure finds no free sibling and falls back; every
 		// later failure claims a switch to a free sibling.
@@ -3728,6 +3731,73 @@ describe("AgentSession retry fallback", () => {
 
 			expect(omits).toEqual([...requests]);
 			expect(lastAssistant(run.session).content).toEqual([{ type: "text", text: answer }]);
+		});
+
+		it.each([
+			{
+				maxRetries: 1,
+				requests: [`${SONNET} omit=false`, `${SONNET} omit=true`, `${MINI} omit=false`],
+			},
+			{
+				maxRetries: 4,
+				requests: [
+					`${SONNET} omit=false`,
+					`${SONNET} omit=true`,
+					`${SONNET} omit=true`,
+					`${SONNET} omit=true`,
+					`${MINI} omit=false`,
+				],
+			},
+		])(
+			"repairs demoted reasoning before spending the shared unchanged-resend allowance (maxRetries=$maxRetries)",
+			async ({ maxRetries, requests }) => {
+				const omits: string[] = [];
+				const run: FallbackRun = h.fallback({
+					chains: [MINI],
+					settings: { "retry.maxRetries": maxRetries },
+					respond: (model, { attempt }) => {
+						omits.push(`${sel(model)} omit=${run.session.omitsDemotedReasoning(model)}`);
+						if (sel(model) === MINI) return { content: ["GPT answer"] };
+						return reasoningRefusal(attempt === 0 ? 2 : 0);
+					},
+				});
+
+				await turn(run.session, "Recover from repeated reasoning extraction refusals");
+
+				expect(omits).toEqual([...requests]);
+				expect(run.events("auto_retry_start").map(event => event.delayMs)).toEqual(
+					Array<number>(requests.length - 1).fill(0),
+				);
+				expect(run.events("retry_fallback_applied")).toEqual([
+					applied(SONNET, MINI, "default", "Refusal (reasoning_extraction)"),
+				]);
+				expect(lastAssistant(run.session).content).toEqual([{ type: "text", text: "GPT answer" }]);
+			},
+		);
+
+		it.each([
+			{ name: "demoted-reasoning repair", demotedReasoningBlocks: 2 },
+			{ name: "mid-stream resample", demotedReasoningBlocks: 0 },
+		])("does not let a $name bypass an account-policy denial", async ({ demotedReasoningBlocks }) => {
+			const denial = "OAuth authentication is currently not allowed for this organization.";
+			const rotate = vi.spyOn(h.authStorage.limits, "rotate").mockResolvedValue({ switched: false });
+			const refusal = { ...reasoningRefusal(demotedReasoningBlocks), errorMessage: denial };
+			const { session, requested, events } = h.fallback({
+				settings: { "retry.maxRetries": 4, "retry.modelFallback": false },
+				respond: { [SONNET]: refusal },
+			});
+
+			await turn(session, "Stop on a policy denial that also carries refusal metadata");
+
+			expect(rotate).toHaveBeenCalledTimes(1);
+			expect(requested).toEqual([SONNET]);
+			expect(events("auto_retry_start")).toEqual([]);
+			expect(events("retry_fallback_applied")).toEqual([]);
+			expect(session.getLastAssistantMessage()).toMatchObject({
+				stopReason: "error",
+				errorMessage: denial,
+				stopDetails: refusal.stopDetails,
+			});
 		});
 
 		it("recovers a gateway Claude id the catalog does not recognize, and only for that model (#21172)", async () => {

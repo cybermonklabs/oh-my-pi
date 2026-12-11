@@ -86,6 +86,10 @@ export interface OpenRequest {
 	owner?: string;
 	/** Stop a live unit with this identity and start a new one. */
 	replace?: boolean;
+	/** Adopt only this existing unit/process; a mismatch must never create or lease a replacement. */
+	unitId?: string;
+	startedAt?: number;
+	generation?: string;
 	/** `false` answers once the unit launches; follow with `wait`. Default true. */
 	awaitReady?: boolean;
 	/** Take a connection-bound lease. Default true; released by `release` or when the connection closes. */

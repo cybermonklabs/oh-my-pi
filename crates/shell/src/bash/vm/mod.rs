@@ -464,7 +464,7 @@ pub struct Shell {
 	k:         Kernel,
 	/// Boxed: a `Vproc` is ~650 bytes and the vector doubles, so idle
 	/// subshells would pay up to twice that in spare capacity (target:
-	/// ≤ 2 KiB per idle vproc).
+	/// ≤ 2,048 B per idle vproc back to back).
 	#[expect(clippy::vec_box, reason = "slack capacity of 8-byte slots, not of whole vprocs")]
 	procs:     Vec<Box<Vproc>>,
 	rr:        usize,
@@ -604,7 +604,8 @@ pub struct Kernel {
 	/// [`Kernel::proc_collect`]). Boxed as `Shell::procs` holds them:
 	/// adoption moves pointers, and the capacity a burst leaves behind is 8
 	/// bytes a slot, not a whole vproc (`cmd &` in a loop spawns ~200 per
-	/// slice: that kept ~600 bytes per idle vproc; the target is ≤ 2 KiB).
+	/// slice: that kept ~600 bytes per idle vproc; the target is ≤ 2,048 B back
+	/// to back).
 	#[expect(clippy::vec_box, reason = "slack capacity of 8-byte slots, not of whole vprocs")]
 	pub spawned:            Vec<Box<Vproc>>,
 	/// The records an asynchronous command's signal ignores
@@ -4878,9 +4879,9 @@ fn signal_lives(p: &mut Vproc, sig: Signal, cont: bool) {
 /// or its `( … )` (with that command's redirections, `( list ) >file &`)
 /// before it exits (the job vproc of `a | b &`; bash: only a pipeline or a
 /// `( … )` that is its whole command, which bash runs in that process,
-/// `( ( … ) )`), and the signal reaches those too (`children`: a job, label
-/// or broadcast target, or a pid target that [`Shell::deliver`] forwards to
-/// its `( … )`); `None` otherwise.
+/// `( ( … ) )`, but not a timed one in a `( … )`), and the signal reaches
+/// those too (`children`: a job, label or broadcast target, or a pid target
+/// that [`Shell::deliver`] forwards to its `( … )`); `None` otherwise.
 pub(super) fn transparent(p: &Vproc, children: bool) -> Option<bool> {
 	if !p.transient || p.own_traps.has(crate::bash::store::TrapKey::Exit) {
 		return None;
@@ -4931,9 +4932,18 @@ pub(super) fn transparent(p: &Vproc, children: bool) -> Option<bool> {
 						start -= 1;
 					}
 				}
-				let whole =
-					killed::base_spawn(unit, frame.pc).is_some_and(|(s, i)| s.stages[i].entry == start);
-				if !whole {
+				let (own, i) = killed::base_spawn(unit, frame.pc)?;
+				if own.stages[i].entry != start {
+					return None;
+				}
+				// A `( … )` forks the one its body is when that one is timed:
+				// `CMD_TIME_PIPELINE` keeps `execute_in_subshell` from giving
+				// it `CMD_NO_FORK` (`execute_cmd.c:1799`). A job's or a stage's
+				// `( … )` is that process, timed or not.
+				if own.kind == ir::SpawnKind::Subshell
+					&& spawn.kind == ir::SpawnKind::Subshell
+					&& killed::subshell_time(unit, spawn, op.node).is_some()
+				{
 					return None;
 				}
 			}
@@ -4974,10 +4984,11 @@ fn stands_for_nested(p: &Vproc) -> Option<Vpid> {
 /// subshell, job or pipeline stage that runs it: that body's entry is the
 /// `( … )`'s `Enter`, or the `Redir` of its redirections before it
 /// (`[Redir] Enter Spawn … Leave [PopRedir] SubExit`; [`transparent`]
-/// checks the end). bash runs such a `( … )` in the process of that body
-/// (`execute_in_subshell` gives a body that is one `cm_subshell`
-/// `CMD_NO_FORK`, and does its redirections first); after another
-/// command, as in `( :; ( list ) )`, it forks.
+/// checks the end, and that a `( … )`'s timed one forks). bash runs such a
+/// `( … )` in the process of that body (`execute_in_subshell` gives a body
+/// that is one untimed `cm_subshell` `CMD_NO_FORK`, and does its
+/// redirections first); after another command, as in `( :; ( list ) )`, it
+/// forks.
 fn whole_stage(unit: &Unit, pc: u32) -> bool {
 	let code_at = |pc: u32| unit.ops.get(pc as usize).map(|op| op.code);
 	let Some(enter) = pc
@@ -5425,7 +5436,7 @@ impl Vproc {
 		// an EXIT trap action keeps that trap's ([`exec::fork_level`]).
 		frame.flags.set_parse_level(exec::fork_level(store, self));
 		// Room for exactly this frame: a `Frame` is ~300 bytes and a first
-		// push reserves four (idle vproc ≤ 2 KiB); calls grow it.
+		// push reserves four (idle vproc ≤ 2,048 B back to back); calls grow it.
 		vp.frames.reserve_exact(1);
 		vp.frames.push(frame);
 		vp

@@ -23,8 +23,21 @@ use crate::obash_support::{command, output};
 /// The sessions of the fixture: user, terminal line, host (empty: local),
 /// login time (2023-11-14 22:13:20 UTC, and a minute later).
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-const SESSIONS: [(&str, &str, &str, i32); 2] =
-	[("alice", "pts/7", "host.example", 1_700_000_000), ("bob", "tty2", "", 1_700_000_060)];
+const SESSIONS: [(&str, &str, &str, i32); 4] = [
+	("alice", "pts/7", "host.example", 1_700_000_000),
+	("bob", "tty2", "", 1_700_000_060),
+	("dave", "pts/9", LONG_HOST, 1_700_000_120),
+	("erin", "pts/10", FULL_HOST, 1_700_000_180),
+];
+
+/// A host name past 16 bytes, as an ssh session from a cloud machine has:
+/// real login records hold longer hosts than the short ones above.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const LONG_HOST: &str = "ec2-54-210-167-204.compute-1.amazonaws.com";
+
+/// A host that fills `ut_host` (256 bytes) with no NUL after it.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const FULL_HOST: &str = "node-01234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890";
 
 /// Write the fixture database to `path`: the [`SESSIONS`] as
 /// `USER_PROCESS` entries, between a `LOGIN_PROCESS` (a getty) and a
@@ -158,6 +171,16 @@ fn zsh_mod_watch_log_matches_zsh() {
 		"zmodload zsh/watch; watch=(all); WATCHFMT='%n|%a|%l|%m|%M|%T|%t|%W|%D|%w|%D{%Y \
 		 %H:%M:%S}|%(m.remote.local)|%F{red}%f'; log",
 		"alice|logged on|pts/7|host|host.example|",
+	);
+	same_as_zsh(
+		&db,
+		"zmodload zsh/watch; watch=(all); WATCHFMT='%n|%M|%m|%l'; log",
+		"dave|ec2-54-210-167-204.compute-1.amazonaws.com|ec2-54-210-167-204|pts/9",
+	);
+	same_as_zsh(
+		&db,
+		"zmodload zsh/watch; watch=(erin); WATCHFMT='%n|%M|%l'; log",
+		&format!("erin|{FULL_HOST}|pts/10"),
 	);
 	same_as_zsh(
 		&db,

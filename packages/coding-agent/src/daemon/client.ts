@@ -53,6 +53,7 @@ import {
 	type UnitSnapshot,
 } from "./protocol";
 import { daemonAddress, readStartFailure, startBackoffError, startRetryAt } from "./start-failure";
+import { validateDaemonResult, validateUnitSnapshot } from "./wire";
 
 export { canonicalProjectDir };
 
@@ -112,43 +113,6 @@ interface PendingRequest {
 	reject: (error: Error) => void;
 	timer: NodeJS.Timeout;
 	removeAbort?: () => void;
-}
-
-/** Validate the optional kernel identity carried by a unit snapshot. */
-function validateUnitProcessStart(unit: unknown): void {
-	if (!isRecord(unit)) return;
-	const mark = unit.processStart;
-	if (mark !== undefined && (typeof mark !== "string" || mark.length === 0)) {
-		throw new Error("unit.processStart must be a non-empty string");
-	}
-}
-
-/** Validate process identity and launch timing without interpreting module-owned payloads. */
-function validateDaemonResultProcessFields(op: DaemonOp["op"], result: unknown): void {
-	if (!isRecord(result)) return;
-	const age = result.launchedMsAgo;
-	if (op === "open" && age !== undefined && (typeof age !== "number" || !Number.isFinite(age))) {
-		throw new Error("result.launchedMsAgo must be a finite number");
-	}
-	switch (op) {
-		case "list":
-			if (Array.isArray(result.units)) {
-				for (const unit of result.units) validateUnitProcessStart(unit);
-			}
-			return;
-		case "open":
-		case "describe":
-		case "stop":
-		case "detach":
-		case "restart":
-		case "mode":
-		case "logs":
-		case "wait":
-		case "send":
-		case "attach":
-		case "register":
-			validateUnitProcessStart(result.unit);
-	}
 }
 
 /**
@@ -647,7 +611,7 @@ class DaemonConnection implements DaemonClient {
 					return;
 				}
 				try {
-					validateDaemonResultProcessFields("attach", response.result);
+					validateDaemonResult("attach", response.result);
 				} catch (error) {
 					settle(toError(error));
 					return;
@@ -692,16 +656,19 @@ class DaemonConnection implements DaemonClient {
 			}
 			this.#updateRef();
 			this.#publishSubscription();
+			this.#cancelReconnectIfUnused();
 		};
 	}
 
 	onNotify(owner: string, sink: (event: DaemonNotifyEvent) => void): () => void {
 		this.#notifySinks.set(owner, sink);
 		this.#updateRef();
+		this.#scheduleReconnect();
 		return () => {
 			if (this.#notifySinks.get(owner) !== sink) return;
 			this.#notifySinks.delete(owner);
 			this.#updateRef();
+			this.#cancelReconnectIfUnused();
 		};
 	}
 
@@ -712,13 +679,16 @@ class DaemonConnection implements DaemonClient {
 		return () => {
 			if (!this.#unitSinks.delete(sink)) return;
 			this.#updateRef();
+			this.#cancelReconnectIfUnused();
 		};
 	}
 
 	onReconnect(sink: () => void): () => void {
 		this.#reconnectSinks.add(sink);
+		this.#scheduleReconnect();
 		return () => {
 			this.#reconnectSinks.delete(sink);
+			this.#cancelReconnectIfUnused();
 		};
 	}
 
@@ -952,6 +922,8 @@ class DaemonConnection implements DaemonClient {
 
 	/** Send the owner set (with pending unsubscribes and replay requests). */
 	#publishSubscription(): void {
+		// A lost connection already dropped its subscriptions. Do not redial just to unsubscribe its last sink.
+		if ((!this.#link || this.#link.conn.closed) && !this.#hasEventSinks() && this.#reconnectSinks.size === 0) return;
 		if (this.#closed) return;
 		const unsubscribes = [...this.#unsubscribes];
 		const requested = [...this.#replays];
@@ -1016,6 +988,12 @@ class DaemonConnection implements DaemonClient {
 		else conn.unref();
 	}
 
+	#cancelReconnectIfUnused(): void {
+		if (this.#hasEventSinks() || this.#reconnectSinks.size > 0) return;
+		clearTimeout(this.#reconnectTimer);
+		this.#reconnectTimer = undefined;
+	}
+
 	#scheduleReconnect(): void {
 		if (
 			this.#closed ||
@@ -1030,6 +1008,7 @@ class DaemonConnection implements DaemonClient {
 		this.#reconnectDelayMs = Math.min(delay * 2, RECONNECT_MAX_MS);
 		this.#reconnectTimer = setTimeout(() => {
 			this.#reconnectTimer = undefined;
+			if (!this.#hasEventSinks() && this.#reconnectSinks.size === 0) return;
 			this.#ensureConnected().catch(error => {
 				logger.debug("Daemon reconnect failed", { error: toError(error).message });
 				this.#scheduleReconnect();
@@ -1063,7 +1042,7 @@ class DaemonConnection implements DaemonClient {
 					case "unit":
 					case "completed":
 					case "notify":
-						validateUnitProcessStart(message.unit);
+						validateUnitSnapshot(message.unit);
 				}
 			} catch (error) {
 				logger.warn("Ignoring invalid daemon event", { error: toError(error).message });
@@ -1077,14 +1056,14 @@ class DaemonConnection implements DaemonClient {
 			if (!this.#abandonedOpens.delete(message.id)) return;
 			if (message.ok) {
 				try {
-					validateDaemonResultProcessFields("open", message.result);
+					validateDaemonResult("open", message.result);
 				} catch (error) {
 					logger.warn("Invalid abandoned daemon open result", { error: toError(error).message });
 				}
 			}
 			// The caller gave up, but the daemon granted the lease: give it back or it lives as long as this connection.
-			const lease = message.ok ? (message.result as OpenResult).lease : undefined;
-			if (lease !== undefined) {
+			const lease = message.ok && isRecord(message.result) ? message.result.lease : undefined;
+			if (typeof lease === "string") {
 				void this.release(lease).catch(error =>
 					logger.debug("Failed to release an abandoned daemon lease", { error: toError(error).message }),
 				);
@@ -1097,7 +1076,7 @@ class DaemonConnection implements DaemonClient {
 		pending.removeAbort?.();
 		if (message.ok) {
 			try {
-				validateDaemonResultProcessFields(pending.op, message.result);
+				validateDaemonResult(pending.op, message.result);
 				pending.resolve(message.result);
 			} catch (error) {
 				pending.reject(toError(error));

@@ -23,6 +23,16 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
 import * as attach from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
 import * as launch from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
+import * as orphans from "@oh-my-pi/pi-coding-agent/tools/browser/orphan-registry";
+import {
+	acquireBrowser,
+	getBrowsersMapForTest,
+	holdBrowser,
+	releaseBrowser,
+} from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
+import { UnitLease } from "@oh-my-pi/pi-coding-agent/tools/browser/unit-lease";
+import { ToolAbortError, ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
+import type { Browser, default as Puppeteer } from "puppeteer-core";
 import {
 	ensureSharedBrowser,
 	type SharedBrowserEndpoint,
@@ -111,6 +121,15 @@ class StubDaemon implements DaemonClient {
 		this.opens.push(request);
 		const current = this.units.get(request.key);
 		const live = current && current.state !== "exited" && current.state !== "failed";
+		if (
+			(request.unitId !== undefined || request.startedAt !== undefined || request.generation !== undefined) &&
+			(!live ||
+				current.state === "stopping" ||
+				(request.unitId !== undefined && request.unitId !== current.id) ||
+				(request.startedAt !== undefined && request.startedAt !== current.startedAt) ||
+				(request.generation !== undefined && request.generation !== current.generation))
+		)
+			throw new Error("Unit no longer has the requested browser generation");
 		let unit: UnitSnapshot;
 		let created = false;
 		if (live && !request.replace) {
@@ -480,4 +499,270 @@ it.each([false, true])("stops a silent endpoint only if its generation is unchan
 	expect(probes).toBe(2);
 	expect(stub.stops).toEqual([{ unit: `unit-${NAME}`, generation: "g-wedged" }]);
 	if (replaced) expect(stub.units.get(NAME)).toMatchObject({ generation: "g-fresh", state: "running" });
+});
+
+describe("shared browser fenced adoption", () => {
+	it("re-describes a generation replaced between describe and open without writing the live profile", async () => {
+		seedLiveUnit(9701, "before");
+		answering.add(9702);
+		const prepare = spyOn(launch, "seedOwnedProfilePreferences");
+		const discard = spyOn(launch, "discardOwnedProfileSessions");
+		let replaced = false;
+		stub.beforeOpen = () => {
+			if (!replaced) {
+				replaced = true;
+				seedLiveUnit(9702, "after");
+			}
+		};
+		const endpoint = await attachShared();
+		try {
+			expect(endpoint.lease.unit.generation).toBe("after");
+			expect(stub.opens.map(open => open.generation)).toEqual(["before", "after"]);
+			expect(prepare).not.toHaveBeenCalled();
+			expect(discard).not.toHaveBeenCalled();
+			expect(stub.leases.size).toBe(1);
+		} finally {
+			await endpoint.lease.release();
+		}
+	});
+
+	it("prepares the profile before starting when the described generation exits during adoption", async () => {
+		seedLiveUnit(9703);
+		answering.add(9704);
+		const prepare = spyOn(launch, "seedOwnedProfilePreferences");
+		stub.launch = () => ({ readyMatch: devtools(9704) });
+		let exited = false;
+		stub.beforeOpen = request => {
+			if (!exited) {
+				exited = true;
+				stub.units.get(NAME)!.state = "exited";
+			} else {
+				expect(request.generation).toBeUndefined();
+				expect(prepare).toHaveBeenCalledTimes(1);
+			}
+		};
+		const endpoint = await attachShared();
+		expect(new URL(endpoint.wsEndpoint).port).toBe("9704");
+		await endpoint.lease.release();
+	});
+
+	it("does not prepare or launch a profile after unanswered describes", async () => {
+		const prepare = spyOn(launch, "seedOwnedProfilePreferences");
+		const discard = spyOn(launch, "discardOwnedProfileSessions");
+		spyOn(stub, "request").mockRejectedValue(new Error("daemon connection reset"));
+		await expect(attachShared()).rejects.toThrow("stable browser generation");
+		expect(prepare).not.toHaveBeenCalled();
+		expect(discard).not.toHaveBeenCalled();
+		expect(stub.opens).toEqual([]);
+	});
+
+	it("finishes stopping the exact described generation before preparing a new launch", async () => {
+		seedLiveUnit(9705, "stopping").state = "stopping";
+		answering.add(9706);
+		stub.launch = () => ({ readyMatch: devtools(9706) });
+		const endpoint = await attachShared();
+		expect(stub.stops).toEqual([{ unit: `unit-${NAME}`, generation: "stopping" }]);
+		expect(stub.opens).toHaveLength(1);
+		expect(endpoint.lease.unit.generation).not.toBe("stopping");
+		await endpoint.lease.release();
+	});
+});
+
+describe("shared browser lease retake races", () => {
+	it("returns a retake granted after release and never retakes the disposed consumer again", async () => {
+		seedLiveUnit(9801);
+		answering.add(9801);
+		const endpoint = await attachShared();
+		const granted = Promise.withResolvers<void>();
+		const answer = Promise.withResolvers<void>();
+		const open = stub.open.bind(stub);
+		spyOn(stub, "open").mockImplementation(async request => {
+			const result = await open(request);
+			granted.resolve();
+			await answer.promise;
+			return result;
+		});
+		try {
+			stub.restart();
+			await granted.promise;
+			await endpoint.lease.release();
+			answer.resolve();
+			await drainMicrotasks();
+			expect(stub.leases.size).toBe(0);
+			const opens = stub.opens.length;
+			stub.restart();
+			await drainMicrotasks();
+			expect(stub.opens).toHaveLength(opens);
+		} finally {
+			answer.resolve();
+			await endpoint.lease.release();
+		}
+	});
+
+	it("returns an older overlapping retake grant without overwriting the newest acquisition", async () => {
+		seedLiveUnit(9802);
+		answering.add(9802);
+		const endpoint = await attachShared();
+		const granted = Promise.withResolvers<void>();
+		const answer = Promise.withResolvers<void>();
+		const open = stub.open.bind(stub);
+		let first = true;
+		let staleLease: string | undefined;
+		spyOn(stub, "open").mockImplementation(async request => {
+			if (!first) return open(request);
+			first = false;
+			// The old request's answer crosses a later reconnect.
+			granted.resolve();
+			await answer.promise;
+			const result = await open(request);
+			staleLease = result.lease;
+			return result;
+		});
+		try {
+			stub.restart();
+			await granted.promise;
+			const describes = stub.describes;
+			stub.restart();
+			await settleRetake(stub, describes);
+			const newest = [...stub.leases.keys()];
+			expect(newest).toHaveLength(1);
+			answer.resolve();
+			await drainMicrotasks();
+			expect(stub.released).toContain(staleLease!);
+			expect([...stub.leases.keys()]).toEqual(newest);
+			await endpoint.lease.release();
+			expect(stub.leases.size).toBe(0);
+		} finally {
+			answer.resolve();
+			await endpoint.lease.release();
+		}
+	});
+
+	it("refuses a replacement racing the retake's describe instead of leasing its new process", async () => {
+		seedLiveUnit(9803, "original");
+		answering.add(9803);
+		const endpoint = await attachShared();
+		stub.beforeOpen = () => {
+			seedLiveUnit(9804, "replacement");
+		};
+		const describes = stub.describes;
+		stub.restart();
+		await settleRetake(stub, describes);
+		expect(stub.leases.size).toBe(0);
+		expect(stub.units.get(NAME)?.generation).toBe("replacement");
+		await endpoint.lease.release();
+	});
+
+	it("rejects a browser acquisition with no granted lease before subscribing for reconnect", () => {
+		const unit = seedLiveUnit(9805);
+		const reconnect = spyOn(stub, "onReconnect");
+		expect(
+			() => new UnitLease(stub, { kind: "proc", scope: unit.scope, key: NAME }, { unit, created: false }),
+		).toThrow("granted lease");
+		expect(reconnect).not.toHaveBeenCalled();
+	});
+});
+
+describe("shared headless registry ownership", () => {
+	const kind = { kind: "headless", headless: true } as const;
+	let browser: Browser;
+
+	beforeEach(() => {
+		seedLiveUnit(9901);
+		answering.add(9901);
+		let connected = true;
+		browser = {
+			get connected() {
+				return connected;
+			},
+			disconnect() {
+				connected = false;
+			},
+			close: vi.fn(),
+			wsEndpoint: () => "ws://127.0.0.1:9901/devtools/browser/test",
+		} as unknown as Browser;
+		spyOn(piUtils, "isCompiledBinary").mockReturnValue(true);
+		spyOn(launch, "loadPuppeteer").mockResolvedValue({} as typeof Puppeteer);
+		spyOn(launch, "connectPuppeteer").mockResolvedValue(browser);
+		spyOn(orphans, "reapOrphanSharedTargets").mockResolvedValue(0);
+	});
+
+	it("disposal releases exactly its acquisition and ignores kill without closing another consumer's browser", async () => {
+		const owner = await attachShared();
+		const handle = await acquireBrowser(kind, { cwd: projectDir });
+		holdBrowser(handle);
+		try {
+			await releaseBrowser(handle, { kill: true });
+			await releaseBrowser(handle, { kill: true });
+			expect(stub.released).toHaveLength(1);
+			expect(stub.leases.size).toBe(1);
+			expect(browser.connected).toBe(false);
+			expect(browser.close).not.toHaveBeenCalled();
+			expect(stub.stops).toEqual([]);
+			expect(stub.units.get(NAME)?.state).toBe("running");
+		} finally {
+			await releaseBrowser(handle, { kill: false });
+			await owner.lease.release();
+		}
+	});
+
+	it("returns the acquisition on failed attach even though no handle reaches the caller", async () => {
+		spyOn(launch, "connectPuppeteer").mockRejectedValue(new Error("CDP attach failed"));
+		await expect(acquireBrowser(kind, { cwd: projectDir })).rejects.toThrow("CDP attach failed");
+		expect(stub.leases.size).toBe(0);
+		expect(stub.released).toHaveLength(1);
+		expect(getBrowsersMapForTest().size).toBe(0);
+	});
+
+	it("does not publish an attach completed after abort and returns its lease", async () => {
+		const entered = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		spyOn(launch, "connectPuppeteer").mockImplementation(async () => {
+			entered.resolve();
+			await finish.promise;
+			return browser;
+		});
+		const controller = new AbortController();
+		const opening = acquireBrowser(kind, { cwd: projectDir, signal: controller.signal }).catch(
+			(error: unknown) => error,
+		);
+		try {
+			await entered.promise;
+			controller.abort();
+			finish.resolve();
+			expect(await opening).toBeInstanceOf(ToolAbortError);
+			expect(stub.leases.size).toBe(0);
+			expect(stub.released).toHaveLength(1);
+			expect(browser.connected).toBe(false);
+			expect(getBrowsersMapForTest().size).toBe(0);
+		} finally {
+			finish.resolve();
+			await opening;
+		}
+	});
+
+	it("rejects a lease-less open answer instead of attaching or falling back to a private browser", async () => {
+		const local = spyOn(launch, "launchHeadlessBrowser");
+		const unit = stub.units.get(NAME)!;
+		spyOn(stub, "open").mockResolvedValue({ unit, created: false });
+		await expect(acquireBrowser(kind, { cwd: projectDir })).rejects.toThrow("granted lease");
+		expect(launch.connectPuppeteer).not.toHaveBeenCalled();
+		expect(local).not.toHaveBeenCalled();
+		expect(getBrowsersMapForTest().size).toBe(0);
+	});
+
+	it("surfaces a daemon's open refusal without a lease-less or private browser or stopping its existing owner", async () => {
+		const local = spyOn(launch, "launchHeadlessBrowser");
+		stub.beforeOpen = () => {
+			throw new Error("Unknown daemon operation");
+		};
+		const error = await acquireBrowser(kind, { cwd: projectDir }).catch((failure: unknown) => failure);
+		expect(error).toBeInstanceOf(ToolError);
+		expect((error as Error).message).toContain("Unknown daemon operation");
+		expect(launch.connectPuppeteer).not.toHaveBeenCalled();
+		expect(local).not.toHaveBeenCalled();
+		expect(stub.stops).toEqual([]);
+		expect(stub.units.get(NAME)?.state).toBe("running");
+		expect(getBrowsersMapForTest().size).toBe(0);
+	});
 });
