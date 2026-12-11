@@ -896,14 +896,17 @@ const streamOpenAIResponsesOnce = (
 				applyReasoningEffortFallbackForRequest(payload);
 				// A request whose tools carry MCP credentials keeps no prefix: it goes out as the hook left it, except
 				// that the effort change it planned rides `reasoning`, and the next request places the item.
-				if (held && carriesToolCredentials(payload.tools)) {
+				const credentialed = held !== undefined && carriesToolCredentials(payload.tools);
+				if (credentialed) {
 					if (built.plannedEffortUpdate) withoutPlannedEffortUpdate(payload, built.plannedEffortUpdate);
 				} else if (held) {
 					applyResponsesPrefixFields(payload, held);
-					// A delta request carries no leading items. A full one sends the kept ones, whatever the hook left there.
-					if (built.systemPrompt && requestParams.previous_response_id == null) {
-						restoreSystemPrompt(payload, built.systemPrompt);
-					}
+				}
+				// A delta request carries no leading items. A full one sends the kept ones, whatever the hook left there,
+				// once its model keeps them, also when the request itself keeps no prefix.
+				const restores = (held !== undefined && !credentialed) || appendOnlyStore?.keepsSystemPrompt === true;
+				if (restores && built.systemPrompt && requestParams.previous_response_id == null) {
+					restoreSystemPrompt(payload, built.systemPrompt);
 				}
 				return payload;
 			};

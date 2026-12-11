@@ -97,6 +97,7 @@ export class AppendOnlyResponses {
 			get previous() {
 				return previous;
 			},
+			keepsSystemPrompt: this.prompt.leading(model) !== undefined,
 			recordSystemPrompt: (sent, built) => {
 				if (current()) this.prompt.record(model, sent, built);
 			},

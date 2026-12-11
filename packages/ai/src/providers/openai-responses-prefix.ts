@@ -14,6 +14,8 @@ export interface OpenAIResponsesPrefix {
 /** The main session supplies its current model's record and stores accepted changes. */
 export interface OpenAIResponsesPrefixStore {
 	previous: OpenAIResponsesPrefix | undefined;
+	/** The model keeps its leading developer items: the request is built with them and sends them once. */
+	readonly keepsSystemPrompt: boolean;
 	record(prefix: OpenAIResponsesPrefix): void;
 	/**
 	 * Keep the leading developer items an accepted full main request sent, any request that keeps no prefix
