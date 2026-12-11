@@ -42,11 +42,13 @@ use crate::file::POLL_SLICE;
 /// check is in `open(2)`, or about to enter it: the drop holds the FIFO open
 /// for reading and writing, which never waits on a FIFO and completes that
 /// open whether it waits already or not yet, until the helper has ended,
-/// closing what it got. The FIFO's real other end can observe that brief
-/// peer, as it can every release: a writer that comes and goes reads as end
-/// of file, a reader that comes and goes makes a writer's first write fail
-/// with `EPIPE`. Other opens of the same end waiting at that moment are
-/// released with it.
+/// closing what it got. On Linux it holds that end on a thread whose
+/// descriptor table is its own ([`Peer`]), so a process another thread forks
+/// meanwhile gets no copy of it to keep past the drop. The FIFO's real other
+/// end can observe that brief peer, as it can every release: a writer that
+/// comes and goes reads as end of file, a reader that comes and goes makes a
+/// writer's first write fail with `EPIPE`. Other opens of the same end
+/// waiting at that moment are released with it.
 ///
 /// The FIFO is the one the open started on ([`FifoPin`]). Where
 /// `/proc/self/fd` is there (Linux with `/proc`), the drop opens it through
@@ -132,20 +134,54 @@ use crate::file::POLL_SLICE;
 /// missing file in the same `open(2)`. Removing that file afterwards would
 /// remove by its name a file the helper cannot prove is the one it created.
 ///
-/// Read-only opens started with [`FifoOpen::start_reading`] use a single
-/// process-wide watch thread under gVisor. A helper can remain asleep after
-/// its writer wrote and closed; the watch opens a non-blocking read end,
-/// keeps it open between looks, and adopts it once bytes arrive. Linux
-/// retains its blocking-open rule and does not use this look. On gVisor the
-/// look can also take bytes left by an earlier reader without a live writer;
-/// a writer that closes without writing still leaves nothing to observe.
+/// The helper's own end is in the process's descriptor table from its
+/// `open(2)` returning until it sees the cancel and drops it: a process
+/// another thread forks in that window gets a copy, which outlives the drop
+/// in the child. For a write-only open (a `>` or `>>` redirection) that copy
+/// is a writer, so the FIFO's next reader can read end of file when the child
+/// ends, as with a killed reader's release before; the window is the
+/// helper's few steps between `open(2)` and its check. Where `close_range`
+/// cannot give the drop's thread a descriptor table of its own (a kernel or
+/// seccomp filter that refuses it), the drop holds its end on the dropping
+/// thread, as before, without an error, and a process forked meanwhile can
+/// copy that end too.
 ///
-/// The watch backs off from [`FIRST_PROBE`] to [`LAST_PROBE`]. A helper left
-/// asleep after its result was rescued is given [`RESCUED_JOIN`] to finish
-/// during drop, then counted in [`LEFT`]; at [`MAX_LEFT`] no new opens are
-/// looked at. A drop waits for an in-flight look and closes its retained end.
-/// Linux holds the drop's release peer on a private descriptor-table thread
-/// where possible, so a concurrent fork cannot retain that temporary peer.
+/// A read-only open started with [`FifoOpen::start_reading`] (or
+/// [`FifoOpen::start_pinned_reading`]) under gVisor ([`on_gvisor`]) does
+/// not depend on its `open(2)` being woken. gVisor before
+/// google/gvisor@d6786915 can leave a reader in `open(2)` after a writer
+/// opened, wrote and closed. While the helper is still in `open(2)` after
+/// [`FIRST_PROBE`] (then twice as long each time, up to [`LAST_PROBE`]), the
+/// open looks at the pinned FIFO, the way the drop reaches it, through a read
+/// end that does not wait. The first look opens that end, and it stays open
+/// until the open is over, so a writer it lets out of `open(2)` always has a
+/// reader to write to. Bytes in the FIFO make that end, made blocking, the
+/// open's result, and write opens that do not wait (the sleeping helper is a
+/// reader, so they succeed) wake the helper, whose end is closed. One thread
+/// for the process makes the looks of every such open ([`Watch`]); an open
+/// starts no thread for them, and the caller's thread does nothing for them.
+/// A helper the look took the open from that even the drop's end does not
+/// wake within [`RESCUED_JOIN`] is left: it holds no end of the FIFO until
+/// its `open(2)` returns, and then closes that end. Such helpers are counted
+/// ([`LEFT`]); past [`MAX_LEFT`] a read-only open is not looked at, so no
+/// more are left. A drop waits for an in-flight look and closes its retained
+/// end.
+///
+/// Elsewhere nothing looks: on Linux a blocking reader waits for a writer
+/// even when bytes wait in the FIFO, and a look would take them. Under gVisor
+/// the look takes whatever bytes it finds, so these are its limits:
+/// - a FIFO that holds bytes another reader left, with no writer, gives them to
+///   the open at the first look, where Linux waits for a writer;
+/// - gVisor keeps a FIFO's bytes after every end of it closed, where Linux
+///   frees them (bytes written through an end opened for reading and writing,
+///   or left unread by a reader that closed): the first look takes those too,
+///   where Linux waits for a writer;
+/// - a writer that closes without writing leaves no bytes to see: the helper
+///   can wait as before;
+/// - once the look took the open, its write opens (up to [`WAKES`],
+///   [`WAKE_GAP`] apart, until the helper's `open(2)` returns) are each a
+///   writer that comes and goes for another reader waiting in `open(2)` on the
+///   same FIFO at that moment, which then reads end of file.
 pub struct FifoOpen<T> {
 	shared: Arc<Shared<T>>,
 	node:   Arc<Node>,
