@@ -9,6 +9,7 @@
 
 ### Added
 
+- `Agent.withdrawUndeliveredQueuedMessages` can remove matching messages before an abort while leaving other inputs with the run. A filtered withdrawal leaves live steering with the run once the socket sends it. Removing one message from the opening queue batch leaves the rest eligible for the same continuation.
 - `CustomMessage` has an optional `tag`, a caller correlation id that stays with the message ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar))
 - Added `decideContextCut()`, which decides whether an automatic context cut runs now or waits until the prompt-cache reads it saves pay for the cache write it causes, and `meanPromptGrowth()` for its prompt-growth input; an unbounded threshold (`Number.POSITIVE_INFINITY`, nothing compacts the context) counts the saved reads over every later request
 - Added an `admit` gate to `pruneToolOutputs()` and `pruneSupersededToolResults()` configs: it sees where a pass would first change the history and what it would save, and a refused pass blanks nothing
@@ -39,6 +40,8 @@
 - Counting a stored custom message whose content is neither text nor blocks no longer throws
 - After a compaction that kept no entry (an Anthropic native compaction that summarizes everything), the prune and shake passes start at that compaction, or at the turns added while it ran, instead of walking, and reading, the whole history on every pass
 - OpenAI V1 remote compaction (`/responses/compact`) omits `configuration_update` items. Append-only models keep tool results intact between compactions.
+- Prepared input and its companions stay together. Live steering defers the whole group when its companions must wait. If a preview goes stale, the loop rebuilds it once without counting a model call. If the new preview is still stale, nothing is sent: the loop records claimed input without the invalid preview and returns undelivered input to its queue.
+- Native turns announce `turn_start` before credential lookup. If the only input is a withdrawable queued message or aside, losing it before request start does not open an empty turn.
 - A thrown provider failure keeps the model identity of the request that failed, even when the agent's selected model changes while that request is in flight.
 - Cancelling a run while its awaited route-change callback is running no longer leaves that unadmitted route installed. The run restores the prior model and effort and sends no provider request.
 - A per-call context message (`markPerCallContextMessage`) that a main request repeats with the bytes the previous main request had at the same position is now sent as history, so Anthropic prompt caching keeps both rolling breakpoints instead of anchoring one before it; side requests (`buildSideRequestContext`) keep the marks as set, and only a request the provider dispatched (its `beforeDispatch`) counts as the previous one: one a `beforeModelCall` stop, an abort, or a refusal inside the stream function (a spend cap checked again as the request goes out, a model check) kept from going out does not

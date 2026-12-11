@@ -1,6 +1,6 @@
 /** Provider-facing message, image, secret, and stream normalization for a session. */
 
-import type { Agent, AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { Agent, AgentMessage, InputMessageReplacements, PreparedInputSettlement } from "@oh-my-pi/pi-agent-core";
 import type { CompactionPreparation } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, ImageContent, Message, Model, SimpleStreamOptions, TextContent } from "@oh-my-pi/pi-ai";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
@@ -309,6 +309,26 @@ export class SessionProviderBoundary {
 		}
 
 		return preparedOptions;
+	}
+
+	/** Claim artifacts for an input without describing its images before request time. */
+	bindImageDescriptionFiles(message: AgentMessage): void {
+		this.#host.imageDescriptions?.bindInput(message);
+	}
+
+	/** Accept a record-only input's complete artifacts without starting a description request. */
+	settleImageDescriptionFiles(messages: readonly AgentMessage[]): InputMessageReplacements | undefined {
+		return this.#host.imageDescriptions?.settleInputs(messages);
+	}
+
+	/** Publish files in the same synchronous boundary as provider-bound input acceptance. */
+	prepareImageDescriptionSettlement(messages: readonly AgentMessage[]): PreparedInputSettlement | undefined {
+		return this.#host.imageDescriptions?.prepareInputSettlement(messages);
+	}
+
+	/** Discard only the withdrawn input's claim; shared accepted artifacts remain. */
+	discardImageDescriptionFiles(message: AgentMessage | undefined): void {
+		if (message) this.#host.imageDescriptions?.discardInput(message);
 	}
 
 	/** Normalizes image payloads for `model`, by default the serving route. */

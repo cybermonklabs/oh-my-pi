@@ -8,7 +8,7 @@
 import type { type as ArkType } from "@oh-my-pi/omptype";
 import type * as TypeBox from "@oh-my-pi/omptype/typebox";
 import type * as zod from "@oh-my-pi/omptype/zod";
-import type { ExtensionUIContext } from "../extensions/types";
+import type { ExtensionContext, ExtensionUIContext } from "../extensions/types";
 import type { ExecOptions, ExecResult, HookCommandContext } from "../../extensibility/hooks/types";
 import type { AutocompleteItem } from "../../autocomplete/autocomplete";
 import type * as PiCodingAgent from "../../index";
@@ -21,6 +21,7 @@ export interface CustomCommandContext extends HookCommandContext {
 	ui: ExtensionUIContext;
 	/** Aborts when the session is aborted while the command runs; pass it to work the command waits on. */
 	signal?: AbortSignal;
+	withdrawQueued?: ExtensionContext["withdrawQueued"];
 }
 
 /**

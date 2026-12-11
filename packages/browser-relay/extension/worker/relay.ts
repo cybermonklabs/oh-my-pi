@@ -15,6 +15,7 @@ import {
 	DOWNLOADS_PROTOCOL_VERSION,
 	EXTENSION_RELOAD_PROTOCOL_VERSION,
 	type ExtToRelayMessage,
+	isTabEvent,
 	OVERLAY_PROTOCOL_VERSION,
 	type OverlayInput,
 	PANEL_PROTOCOL_VERSION,
@@ -24,7 +25,7 @@ import {
 	type TabSnapshot,
 } from "../../../coding-agent/src/tools/browser/relay/protocol";
 import { ownedDebuggerTabs } from "../debugger-ownership";
-import { adoptOrphans, releaseLink } from "./attachments";
+import { adoptOrphans, probeDebugger, releaseLink, watchDetaches } from "./attachments";
 import {
 	type FromNativeHost,
 	NATIVE_HOST,
@@ -70,6 +71,10 @@ export interface RelayHandlers {
 /** A link epoch and the extension → relay calls in flight on it. */
 class Link implements RelayLink {
 	readonly calls = new RelayCalls();
+	/** How many tab events this link has sent; its hello says how many of them came before it read the tabs. */
+	tabEventsSent = 0;
+	/** The moment ({@link nextMoment}) this link's hello query for the tabs answered; undefined until then. */
+	tabsReadAt: number | undefined;
 	#open = true;
 
 	get open(): boolean {
@@ -82,6 +87,18 @@ class Link implements RelayLink {
 		this.calls.failAll(reason);
 		releaseLink(this);
 	}
+}
+
+/**
+ * Orders moments that run in different tasks: a tab event or activation firing, and a link's tab query answering. Each
+ * takes the next number where it runs, and the worker runs one task or reaction at a time, so the smaller number came
+ * first.
+ */
+let moment = 0;
+
+/** The next moment: see {@link moment}. */
+export function nextMoment(): number {
+	return ++moment;
 }
 
 let handlers: RelayHandlers | null = null;
@@ -97,17 +114,18 @@ let deadlineTimer: NodeJS.Timeout | null = null;
 /** Reasons the worker is doing work an extension reload would destroy. */
 const busyReasons = new Set<string>();
 
-/** Send `message` to the relay; false while unlinked. */
+/** Send `message` to the relay; false while unlinked. A tab event counts toward the link's hello. */
 export function post(message: ExtToRelayMessage): boolean {
 	if (!link || !hostPort) return false;
 	const frame: ToNativeHost = { t: "relay", line: JSON.stringify(message) };
 	try {
 		hostPort.postMessage(frame);
-		return true;
 	} catch {
 		// The host is gone; its onDisconnect ends the link.
 		return false;
 	}
+	if (isTabEvent(message)) link.tabEventsSent++;
+	return true;
 }
 
 /**
@@ -150,44 +168,58 @@ async function setBadge(connected: boolean): Promise<void> {
 	}
 }
 
-/** The hello `origin` opens with; it adopts the attachments it reports (`adoptOrphans`). */
+/**
+ * The hello `origin` opens with; it adopts the attachments it reports (`adoptOrphans`), except those Chrome ended
+ * after the hello read them: that detach reaches the relay too, and wins over the hello's list.
+ */
 async function buildHello(origin: Link): Promise<ExtToRelayMessage> {
-	const [tabs, targets] = await Promise.all([
-		chrome.tabs.query({}),
-		chrome.debugger.getTargets(),
-	]);
-	const snapshots: TabSnapshot[] = [];
-	for (const tab of tabs) {
-		const snap = snapshot(tab);
-		if (snap) snapshots.push(snap);
+	const detaches = watchDetaches();
+	try {
+		// The tab events the link sent before Chrome answered the query are older than its answer. Count them, and
+		// mark the moment, in the answer's own reaction, a microtask: no tab listener can post first, since each runs
+		// in a task of its own.
+		let tabEventsBeforeSnapshot = 0;
+		const [tabs, targets] = await Promise.all([
+			chrome.tabs.query({}).then(tabs => {
+				tabEventsBeforeSnapshot = origin.tabEventsSent;
+				origin.tabsReadAt = nextMoment();
+				return tabs;
+			}),
+			chrome.debugger.getTargets(),
+		]);
+		const snapshots: TabSnapshot[] = [];
+		for (const tab of tabs) {
+			const snap = snapshot(tab);
+			if (snap) snapshots.push(snap);
+		}
+		const owned = await ownedDebuggerTabs(targets, probeDebugger);
+		const versionMatch = /Chrome\/[\d.]+/.exec(navigator.userAgent);
+		return {
+			t: "hello",
+			instanceId: await ensureInstanceId(),
+			browserSession: await ensureBrowserSession(),
+			userAgent: navigator.userAgent,
+			browserVersion: versionMatch?.[0] ?? "Chrome/unknown",
+			discardedTabsProtocol: 1, // Keep in sync with the relay protocol version.
+			ompVersion:
+				typeof OMP_INSTALL_VERSION === "string" ? OMP_INSTALL_VERSION : undefined,
+			ompBuild:
+				typeof OMP_INSTALL_BUILD === "string" ? OMP_INSTALL_BUILD : undefined,
+			reloadProtocol: EXTENSION_RELOAD_PROTOCOL_VERSION,
+			// A degraded worker (no downloads API) omits the capability, so the relay answers lookups with
+			// the actionable "predates download tracking" error instead of a generic not-found.
+			downloadsProtocol:
+				chrome.downloads === undefined ? undefined : DOWNLOADS_PROTOCOL_VERSION,
+			overlayProtocol: OVERLAY_PROTOCOL_VERSION,
+			panelProtocol: PANEL_PROTOCOL_VERSION,
+			tabs: snapshots,
+			// Last, right before the hello goes out: another link may have taken a tab meanwhile.
+			attachedTabIds: adoptOrphans(owned, origin, detaches.ended),
+			tabEventsBeforeSnapshot,
+		};
+	} finally {
+		detaches.stop();
 	}
-	// `attached` is true for DevTools or another extension too; only our own attachment answers a command.
-	const owned = await ownedDebuggerTabs(targets, (tabId) =>
-		chrome.debugger.sendCommand({ tabId }, "Target.getTargetInfo"),
-	);
-	const versionMatch = /Chrome\/[\d.]+/.exec(navigator.userAgent);
-	return {
-		t: "hello",
-		instanceId: await ensureInstanceId(),
-		browserSession: await ensureBrowserSession(),
-		userAgent: navigator.userAgent,
-		browserVersion: versionMatch?.[0] ?? "Chrome/unknown",
-		discardedTabsProtocol: 1, // Keep in sync with the relay protocol version.
-		ompVersion:
-			typeof OMP_INSTALL_VERSION === "string" ? OMP_INSTALL_VERSION : undefined,
-		ompBuild:
-			typeof OMP_INSTALL_BUILD === "string" ? OMP_INSTALL_BUILD : undefined,
-		reloadProtocol: EXTENSION_RELOAD_PROTOCOL_VERSION,
-		// A degraded worker (no downloads API) omits the capability, so the relay answers lookups with
-		// the actionable "predates download tracking" error instead of a generic not-found.
-		downloadsProtocol:
-			chrome.downloads === undefined ? undefined : DOWNLOADS_PROTOCOL_VERSION,
-		overlayProtocol: OVERLAY_PROTOCOL_VERSION,
-		panelProtocol: PANEL_PROTOCOL_VERSION,
-		tabs: snapshots,
-		// Last, right before the hello goes out: another link may have taken a tab meanwhile.
-		attachedTabIds: adoptOrphans(owned, origin),
-	};
 }
 
 function handleRelayLine(raw: string, origin: Link, sendReply: (message: ExtToRelayMessage) => void): void {
@@ -233,15 +265,25 @@ function handleRelayLine(raw: string, origin: Link, sendReply: (message: ExtToRe
 	}
 }
 
-const chatLinks = new Set<(message: ExtToRelayMessage) => void>();
+/** Chat links, by link epoch, with the send that carries each one's messages. */
+const chatLinks = new Map<Link, (message: ExtToRelayMessage) => void>();
 
-/** Forward browser lifecycle events to each bridge tracking this Chrome profile. */
-export function broadcastRelayEvent(message: ExtToRelayMessage): void {
-	post(message);
-	for (const send of chatLinks) send(message);
+/**
+ * Forward browser lifecycle events to each bridge tracking this Chrome profile. `firedAt` is the moment
+ * ({@link nextMoment}) of the event a report describes when the report goes out only later, from Chrome's answer: a
+ * link whose hello read the tabs after that moment already lists what the report would bring back, so it gets none.
+ */
+export function broadcastRelayEvent(message: ExtToRelayMessage, firedAt?: number): void {
+	const listed = (origin: Link): boolean =>
+		firedAt !== undefined && origin.tabsReadAt !== undefined && origin.tabsReadAt > firedAt;
+	if (link && !listed(link)) post(message);
+	for (const [origin, send] of chatLinks) if (!listed(origin)) send(message);
 }
 
-/** Bind browser traffic to an already-open chat port, independently of the discovery relay. */
+/**
+ * Bind browser traffic to an already-open chat port, independently of the discovery relay. Its events flow from the
+ * start, ahead of its hello, which says how many of them its tab list already shows.
+ */
 export function connectChatRelay(port: chrome.runtime.Port): { receive(line: string): void; close(): void } {
 	const origin = new Link();
 	const send = (message: ExtToRelayMessage): void => {
@@ -250,17 +292,19 @@ export function connectChatRelay(port: chrome.runtime.Port): { receive(line: str
 			port.postMessage({ t: "relay", line: JSON.stringify(message) } satisfies ToNativeHost);
 		} catch {
 			close();
+			return;
 		}
+		if (isTabEvent(message)) origin.tabEventsSent++;
 	};
 	const close = (): void => {
 		origin.close("chat relay disconnected");
-		chatLinks.delete(send);
+		chatLinks.delete(origin);
 	};
-	void buildHello(origin).then(hello => {
-		if (!origin.open) return;
-		chatLinks.add(send);
-		send(hello);
-	}).catch(() => port.disconnect());
+	chatLinks.set(origin, send);
+	void buildHello(origin).then(hello => send(hello)).catch(() => {
+		close();
+		port.disconnect();
+	});
 	return { receive: line => handleRelayLine(line, origin, send), close };
 }
 

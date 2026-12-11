@@ -3202,6 +3202,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getSessionAgents: () => session?.getSessionAgents() ?? [],
 			getNamedSecrets: () => (secrets.enabled ? (secrets.obfuscator?.getNamedSecrets() ?? []) : []),
 			secretKeyDir,
+			authorizeModelAliasForToolCall: name => session?.authorizeModelAliasForToolCall(name),
 			advertisedSessionAgents: () => session?.getAdvertisedSessionAgents() ?? [],
 			advertisedDiscoveredAgents: () => session?.getAdvertisedDiscoveredAgents(),
 			advertisedPerCallModel: () => session?.getAdvertisedPerCallModel(),

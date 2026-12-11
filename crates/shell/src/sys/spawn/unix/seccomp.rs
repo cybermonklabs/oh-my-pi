@@ -466,10 +466,12 @@ impl ParentChannel {
 		let sock = self.sock;
 		// Without the thread the socket closes, and with it any listener in
 		// flight: the calls the filter traps then fail with `ENOSYS`.
-		let _ = thread::Builder::new()
-			.name("omp-seccomp".to_owned())
-			.stack_size(128 << 10)
-			.spawn(move || supervisor_loop(sock, collector));
+		let _ = crate::sys::thread::spawn_helper(
+			thread::Builder::new()
+				.name("omp-seccomp".to_owned())
+				.stack_size(128 << 10),
+			move || supervisor_loop(sock, collector),
+		);
 	}
 }
 

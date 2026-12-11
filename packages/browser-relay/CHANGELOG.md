@@ -5,6 +5,11 @@
 ### Fixed
 
 - Fixed opening or driving a tab failing with "Another debugger is already attached" while another omp session (a side panel chat or scheduled run) drives the same Chrome; the sessions now share the tab
+- Fixed the relay dropping the tab changes the extension sends while its hello is on its way, which left a tab closed in that moment listed or a tab opened in it missing; the hello now says how many of those changes its tab list already shows, and the relay applies only the later ones
+- Fixed a chat session's relay missing the tab changes made while its hello was being built
+- Fixed a late answer about a tab's activation bringing back an older URL, title or selection after a reconnect
+- Fixed the extension taking any "Another debugger is already attached" refusal as its own attachment; it now adopts the tab only when a probe shows the attachment is its own
+- Fixed a tab the extension kept as attached after Chrome ended its attachment while omp was attaching it or reconnecting, so omp's next commands on it failed with "Debugger is not attached"
 
 ## [19.4.8] - 2026-12-07
 

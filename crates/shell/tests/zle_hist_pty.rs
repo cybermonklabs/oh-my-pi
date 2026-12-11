@@ -5,27 +5,28 @@
 //!
 //! Cases end where the screen shows what the widget did (the line, the
 //! cursor, the incremental search status line, `zle -M` messages from
-//! hooks), or run a command printing the editor state afterwards.
+//! hooks), or run a command printing the editor state afterwards. Each
+//! screen is read once the line editor has handled every key typed and
+//! waits for the next one ([`Pty::zle_sync`]; zsh serves `zle -F` handlers
+//! in every key read, an incremental search's too).
 
 #![cfg(unix)]
 
 mod pty_support;
+mod zsh_oracle;
 
-use std::{io, time::Duration};
+use std::io;
 
 use pty_support::{Pty, Spawn, TIMEOUT, ZLE_SYNC_SCRIPT, differential, have_real_zsh};
 
-/// The pause between keys.
-const KEY: Duration = Duration::from_millis(60);
-/// Incremental searches can remain in a recursive key read.
-const QUIET: Duration = Duration::from_millis(300);
-
-/// The history file every case starts with (oldest first).
-const HIST: &str = "echo café crème\necho one\necho two\nls -l /tmp\necho three\nprint -r -- Two \
+/// The history file every case starts with (oldest first). Its `ls` line
+/// lists only `/`, which every machine has.
+const HIST: &str = "echo café crème\necho one\necho two\nls -d /\necho three\nprint -r -- Two \
                     Words\necho two\ngit status\n";
 
 /// `zsh -f -i` with the history file, `PS1`/`RPS1` and the rc file `rc`
-/// (sourced with `.` as the first command, since `-f` skips `.zshrc`).
+/// (sourced with `.` as the first command, since `-f` skips `.zshrc`), in
+/// its own home directory.
 fn spawn(real: bool, rc: &str) -> Spawn {
 	let s = if real {
 		Spawn::real_zsh()
@@ -37,20 +38,21 @@ fn spawn(real: bool, rc: &str) -> Spawn {
 		"HISTSIZE=100\nfc -R ~/hist\nq() {{ BUFFER='cat ~/log'; zle .accept-line }}\nzle -N \
 		 q\nbindkey -M emacs '^Xq' q\nbindkey -M viins '^Xq' q\nbindkey -M vicmd '^Xq' q\n{rc}"
 	);
+	let home = s.home().to_owned();
 	s.args(["-f", "-i"])
 		.env("PS1", "%~ %# ")
 		.env("RPS1", "[%?]")
 		.rc_file("hist", HIST)
 		.rc_file(".zshrc", format!("{rc}\n. ~/{ZLE_SYNC_SCRIPT}\nprint -r -- RCDONE\n"))
 		.zle_sync()
-		.cwd("/tmp")
+		.cwd(home)
 		.size(24, 80)
 }
 
-/// Type `text` key by key.
+/// Type `text`, a line at a time, and wait until the line editor has
+/// handled it ([`Pty::type_lines`]).
 fn keys(pty: &mut Pty, text: &str) -> io::Result<()> {
-	pty.type_keys(text, KEY)?;
-	pty.zle_sync(TIMEOUT)
+	pty.type_lines(text, TIMEOUT)
 }
 
 /// The final screens of `drive` against both shells after sourcing the rc
@@ -63,7 +65,7 @@ fn screens(
 		// Do not send input until the line editor, rather than the kernel's
 		// canonical/echoing line discipline, owns the terminal.
 		pty.wait_raw(TIMEOUT)?;
-		pty.type_keys(". ~/.zshrc\r", KEY)?;
+		pty.write(". ~/.zshrc\r")?;
 		pty.read_until("RCDONE", TIMEOUT)?;
 		pty.zle_sync(TIMEOUT)?;
 		// A clean screen for the case itself.
@@ -79,32 +81,30 @@ fn screens(
 	Ok((ours, Some(real)))
 }
 
-/// Assert both screens (with the cursor position) are the same.
-fn same(rc: &str, typed: &str) {
-	same_with(rc, typed, false);
+/// Assert both screens (with the cursor position) are the same; zsh's
+/// screen when the screens were compared.
+fn same(rc: &str, typed: &str) -> Option<String> {
+	same_steps(rc, &[typed])
 }
 
-fn same_with(rc: &str, typed: &str, returns_to_main: bool) {
-	let (ours, real) = match screens(rc, |pty| {
-		if returns_to_main {
-			keys(pty, typed)
-		} else {
-			pty.type_keys(typed, KEY)?;
-			pty.settle(QUIET, TIMEOUT)
-		}
-	}) {
+/// [`same`] with the keys typed in steps, each once the line editor has
+/// handled the one before: a key that runs a command (not `\r`) ends a
+/// step, so the keys after it come once the command has run.
+fn same_steps(rc: &str, steps: &[&str]) -> Option<String> {
+	let (ours, real) = match screens(rc, |pty| steps.iter().try_for_each(|s| keys(pty, s))) {
 		Ok(s) => s,
 		Err(e) => panic!("pty session failed: {e}"),
 	};
-	if let Some(real) = real {
-		assert_eq!(ours, real, "obash screen:\n{ours}\n--- zsh screen:\n{real}");
+	if let Some(real) = &real {
+		assert_eq!(&ours, real, "obash screen:\n{ours}\n--- zsh screen:\n{real}");
 	}
+	real
 }
 
 /// [`same`], then `~/log` shown in place of the line: what the widgets
-/// logged on the way.
-fn same_log(rc: &str, typed: &str) {
-	same_with(rc, &format!("{typed}\x18q"), true);
+/// logged on the way. zsh's screen when the screens were compared.
+fn same_log(rc: &str, typed: &str) -> Option<String> {
+	same(rc, &format!("{typed}\x18q"))
 }
 
 /// A widget logging `BUFFER`, `CURSOR` and `HISTNO` to `~/log`, bound to
@@ -174,15 +174,20 @@ fn history_beginning_search_with_histfindnodups() {
 	same_log(&rc, "echo t\x14\x18p\x14\x18p\x14\x18p");
 }
 
+/// The widgets come from each shell's own `$fpath` (zsh's compiled-in one,
+/// obash's from the installed zsh), so the case runs them rather than
+/// their absence.
 #[test]
 fn history_beginning_search_end_functions() {
 	let rc = format!(
-		"{SHOW}fpath=(/usr/share/zsh/5.9/functions)\nautoload -Uz history-search-end\nzle -N \
-		 history-beginning-search-backward-end history-search-end\nzle -N \
-		 history-beginning-search-forward-end history-search-end\nbindkey '^T' \
-		 history-beginning-search-backward-end\nbindkey '^Y' history-beginning-search-forward-end\n"
+		"{SHOW}autoload -Uz history-search-end\nzle -N history-beginning-search-backward-end \
+		 history-search-end\nzle -N history-beginning-search-forward-end \
+		 history-search-end\nbindkey '^T' history-beginning-search-backward-end\nbindkey '^Y' \
+		 history-beginning-search-forward-end\n"
 	);
-	same_log(&rc, "echo t\x14\x18p\x14\x18p\x19\x18p");
+	if let Some(real) = same_log(&rc, "echo t\x14\x18p\x14\x18p\x19\x18p") {
+		assert!(!real.contains("function definition file not found"), "{real}");
+	}
 }
 
 #[test]
@@ -306,8 +311,9 @@ fn history_beginning_search_multibyte_cursor() {
 
 #[test]
 fn incremental_search_accept_and_hold() {
-	// ESC-a is accept-and-hold: the match runs and comes back.
-	same_log(SHOW, "\x12thr\x1ba\x18p");
+	// ESC-a is accept-and-hold: the match runs and comes back. The keys
+	// after it go once the match has run ([`same_steps`]).
+	same_steps(SHOW, &["\x12thr\x1ba", "\x18p\x18q"]);
 }
 
 #[test]
@@ -361,7 +367,7 @@ fn insert_last_word_from_the_line_itself() {
 #[test]
 fn infer_next_history_and_accept_and_infer() {
 	let rc = format!("{SHOW}bindkey '^T' accept-and-infer-next-history\n");
-	same(&rc, "ls -l /tmp\x18\x0e\x18p\x15ls -l /tmp\x14");
+	same(&rc, "ls -d /\x18\x0e\x18p\x15ls -d /\x14");
 }
 
 #[test]
@@ -429,4 +435,23 @@ fn edited_history_lines_are_kept_until_accept() {
 #[test]
 fn edited_history_lines_are_forgotten_after_accept() {
 	same_log(SHOW, "\x10\x10XX\x0e\x0eecho hi\r\x10\x10\x10\x18p");
+}
+
+/// The keys reach the line editor however long the rc file takes: with an
+/// rc file that sleeps 2 s first, `^R` still starts an incremental search,
+/// whose status line each shell shows. The harness waits for the rc file's
+/// end (`RCDONE`) and for the line editor ([`Pty::zle_sync`]). One that
+/// typed once the output had gone quiet typed into the terminal's line
+/// discipline while the rc file ran, in both shells alike, so the two
+/// screens matched with no search on either.
+#[test]
+fn a_slow_rc_file_still_gets_the_keys_to_the_line_editor() {
+	let (ours, real) = match screens("sleep 2\n", |pty| keys(pty, "\x12ech")) {
+		Ok(s) => s,
+		Err(e) => panic!("pty session failed: {e}"),
+	};
+	assert!(ours.contains("bck-i-search: ech"), "obash screen:\n{ours}");
+	if let Some(real) = real {
+		assert!(real.contains("bck-i-search: ech"), "zsh screen:\n{real}");
+	}
 }

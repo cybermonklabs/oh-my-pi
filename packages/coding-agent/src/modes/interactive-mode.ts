@@ -5263,7 +5263,8 @@ export class InteractiveMode implements InteractiveModeContext {
 				const compactionPrompt = prompt.render(planModeCompactInstructionsPrompt, {
 					planFilePath: options.planFilePath,
 				});
-				// Pinned before compaction so messages queued during it see the approved plan.
+				// Approve before compaction so the turns flushed during that wait can carry this approval.
+				// Compaction resets delivery, not the approval itself.
 				this.session.setPlanReferencePath(options.planFilePath);
 				// `internalGuidance`, not `customInstructions`, which extensions read as user focus (#4359).
 				const readerModel =
@@ -5289,7 +5290,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			previousPresentation.mounted,
 			previousPresentation.registered,
 		);
-		this.session.setPlanReferencePath(options.planFilePath);
+		if (!options.preserveContext || !options.compactBeforeExecute) {
+			this.session.setPlanReferencePath(options.planFilePath);
+		}
 		this.sessionManager.appendModeChange("none", { approvedPlanFilePath: options.planFilePath });
 		try {
 			const autosaved = await autosaveApprovedPlan({

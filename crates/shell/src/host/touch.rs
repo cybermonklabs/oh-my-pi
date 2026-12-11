@@ -200,6 +200,10 @@ impl ExtProc for Logged {
 	fn usage(&mut self) -> Option<ProcUsage> {
 		self.child.usage()
 	}
+
+	fn release(&mut self) {
+		self.child.release();
+	}
 }
 
 #[cfg(test)]
@@ -283,5 +287,80 @@ mod tests {
 		drop(next);
 		assert_eq!(take(), change("three\n", "four\n"));
 		assert!(!send());
+	}
+
+	/// The shell's end lets a touch-tracked external ([`Logged`]) outlive
+	/// its handle ([`ExtProc::release`]): the wrapper hands the release on,
+	/// so the process runs on after the drop, past the spawner's
+	/// `TERM`/`KILL` grace. Control: one not released is ended at its drop.
+	#[cfg(unix)]
+	#[test]
+	fn a_released_touch_tracked_external_runs_on_after_its_drop() {
+		use std::time::{Duration, Instant};
+
+		use crate::{
+			bash::{CmdTag, JobId, Lineage, PgroupSpec, RunId, SigSet, StdioSpec, Vpid},
+			sys::{
+				NativeSpawner, SpawnConfig,
+				proc::{self, ProcState},
+			},
+		};
+		const LONG: Duration = Duration::from_secs(20);
+		let spawner = NativeSpawner::new(SpawnConfig {
+			grace: Duration::from_millis(100),
+			..SpawnConfig::default()
+		});
+		let command = env(&[("PI_TOUCH_ID", "shell-test-released-external")]);
+		let fs = omp_vfs::Fs::native().with_change_sink(Arc::new(Heard::default()));
+		let active: Arc<TouchActive> = Arc::default();
+		let argv = [BString::from("/bin/sleep"), BString::from("30")];
+		let child_env = EnvView::default();
+		let spawn = || {
+			let child = spawner
+				.spawn(SpawnSpec {
+					path:        argv[0].as_bstr(),
+					argv:        &argv,
+					env:         &child_env,
+					cwd:         b"/".as_bstr(),
+					stdio:       [StdioSpec::Null, StdioSpec::Null, StdioSpec::Null],
+					extra_fds:   Vec::new(),
+					pgroup:      PgroupSpec::New(JobId(1)),
+					tag:         CmdTag { run: RunId(1), vpid: Vpid(Vpid::BASE), seq: 1 },
+					vpid:        Vpid(Vpid::BASE),
+					umask:       0o022,
+					sigmask_ign: SigSet::EMPTY,
+					rlimits:     &[],
+					lineage:     Lineage::default(),
+					redirs:      None,
+					ctty:        None,
+				})
+				.expect("spawn /bin/sleep");
+			TouchLog::start(&command, fs.clone(), &active)
+				.expect("a touch route")
+				.watch(child)
+		};
+		let running = |pid: i32| proc::info(pid).is_some_and(|p| p.state != ProcState::Zombie);
+		let ended = |pid: i32| {
+			let start = Instant::now();
+			while running(pid) {
+				assert!(start.elapsed() < LONG, "pid {pid} still runs after {LONG:?}");
+				std::thread::sleep(Duration::from_millis(5));
+			}
+		};
+
+		let mut released = spawn();
+		let pid = i32::try_from(released.pid()).expect("a pid fits i32");
+		released.release();
+		drop(released);
+		std::thread::sleep(Duration::from_millis(400));
+		assert!(running(pid), "released, not ended after the grace");
+		// SAFETY: plain syscall; the spawner reaps the pid only once it exits.
+		assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+		ended(pid);
+
+		let kept = spawn();
+		let pid = i32::try_from(kept.pid()).expect("a pid fits i32");
+		drop(kept);
+		ended(pid);
 	}
 }

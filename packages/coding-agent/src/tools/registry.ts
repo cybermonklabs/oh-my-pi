@@ -173,6 +173,12 @@ export interface FileChangeReport {
 	agent?: { agent: string; parent?: string };
 }
 
+/** The exact session alias authorized by the response that accepted its live input. */
+export interface AcceptedModelAlias {
+	readonly agent: AgentDefinition;
+	isValid(): boolean;
+}
+
 /** Session context for tool factories */
 export interface ToolSession {
 	/** Current working directory */
@@ -433,6 +439,8 @@ export interface ToolSession {
 	getSessionSpawns: () => string | null;
 	/** Session-scoped agent definitions (user-tagged model pseudonyms) merged after discovered agents. */
 	getSessionAgents?: () => readonly AgentDefinition[];
+	/** The named alias, restricted to the originating tool invocation's accepted input. */
+	authorizeModelAliasForToolCall?: (name: string) => AcceptedModelAlias | undefined;
 	/** Explicit grants passed into the child registry, never into its task prompt. */
 	getNamedSecrets?: () => readonly NamedSecretEntry[];
 	/** Parent's placeholder key location, when separate from the installation default. */

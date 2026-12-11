@@ -5,6 +5,7 @@
 #![cfg(unix)]
 
 mod pty_support;
+mod zsh_oracle;
 
 use std::{
 	io,
@@ -123,6 +124,8 @@ fn a_resize_is_seen_by_both() -> io::Result<()> {
 		Spawn::zsh().args(["-f", "-c", script]),
 		Spawn::real_zsh().args(["-f", "-c", script]),
 		|pty| {
+			// `stty size` reads the size once `read` returns: the resize
+			// may come before the shell even started.
 			pty.read_until("24 80", TIMEOUT)?;
 			pty.resize(30, 100)?;
 			pty.write("\r")?;

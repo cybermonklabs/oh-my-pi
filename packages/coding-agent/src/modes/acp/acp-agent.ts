@@ -3584,6 +3584,7 @@ export class AcpAgent implements Agent {
 				setSkillHidden: (name, hidden) => record.session.setSkillHidden(name, hidden),
 				getContextBreakdown: () => computeSessionContextBreakdownWithSavings(record.session),
 				runEphemeralTurn: args => record.session.runEphemeralTurn(args),
+				withdrawQueued: (tags, options) => record.session.withdrawQueued(tags, options),
 				compact: instructionsOrOptions => runExtensionCompact(record.session, instructionsOrOptions),
 			},
 			{

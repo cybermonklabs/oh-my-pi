@@ -8,13 +8,14 @@ import { createMockModel, type MockModel, type MockResponse } from "@oh-my-pi/pi
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import { AgentSession, type AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as titleDriftClassifier from "@oh-my-pi/pi-coding-agent/session/title-drift-classifier";
 import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools";
-import { logger, setInteractiveHost, TempDir } from "@oh-my-pi/pi-utils";
+import { logger, setInteractiveHost, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 
 const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
@@ -72,8 +73,8 @@ describe("AgentSession eager todo enforcement", () => {
 		settingsOverride: Record<string, unknown> = {},
 		sessionOverride: Partial<AgentSessionConfig> = {},
 	): Promise<void> {
-		// The bundled model keeps real Anthropic tool-choice handling; the mock only scripts and records turns.
 		mock = createMockModel({ handler: { content: ["done"] } });
+		const useThink = settingsOverride.externalThinking === true;
 		const settings = Settings.isolated({
 			"compaction.enabled": false,
 			"todo.enabled": true,
@@ -92,9 +93,16 @@ describe("AgentSession eager todo enforcement", () => {
 			// Mirrors sdk.ts wiring: TodoTool commits phases during execute (#6148 removed the message_end replay).
 			setTodoPhases: phases => session?.setTodoPhases(phases),
 		}) as unknown as AgentTool;
+		const thinkTool: AgentTool = { ...bashTool, name: "think", label: "Think" };
+		const tools = [todoTool, bashTool, ...(useThink ? [thinkTool] : [])];
 		const agent = new Agent({
 			getApiKey: () => "test-key",
-			initialState: { model, systemPrompt: ["Test"], tools: [todoTool, bashTool], messages: [] },
+			initialState: {
+				model: useThink ? { ...model, reasoning: false } : model,
+				systemPrompt: ["Test"],
+				tools,
+				messages: [],
+			},
 			convertToLlm,
 			getToolChoice: () => session?.nextToolChoiceDirective(),
 			streamFn: mock.stream,
@@ -104,7 +112,7 @@ describe("AgentSession eager todo enforcement", () => {
 			sessionManager,
 			settings,
 			modelRegistry,
-			toolRegistry: new Map([todoTool, bashTool].map(tool => [tool.name, tool])),
+			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
 			...sessionOverride,
 		});
 	}
@@ -139,6 +147,30 @@ describe("AgentSession eager todo enforcement", () => {
 		vi.restoreAllMocks();
 		setInteractiveHost(false);
 	});
+
+	it.each([
+		{ externalThinking: false, expected: "todo" },
+		{ externalThinking: true, expected: "think" },
+	])(
+		"gives a tagged opener the ordinary eager $expected choice and observation",
+		async ({ externalThinking, expected }) => {
+			await createSession({ externalThinking });
+			const observation: string[] = [];
+			const settled = Promise.withResolvers<void>();
+			session.setIrcWakeTurnObserver(records => {
+				observation.push(...records.map(messageText));
+				return () => settled.resolve();
+			});
+			expect(await sendSessionUserInput(session, "list all work trees", { tag: "bridge-msg-1" })).toEqual({
+				handled: "prompt",
+			});
+			await withTimeout(settled.promise, 2_000, "opening prompt was not observed");
+			expect(observedCalls()[0]?.toolChoice).toEqual({ type: "tool", name: expected });
+			expect(observation).toEqual(["list all work trees"]);
+			expect(session.toolChoiceQueue.inspect()).not.toContain("eager-todo");
+			expect(session.toolChoiceQueue.inspect()).not.toContain("external-thinking");
+		},
+	);
 
 	it.each([
 		["always", { type: "tool" as const, name: "todo" }],

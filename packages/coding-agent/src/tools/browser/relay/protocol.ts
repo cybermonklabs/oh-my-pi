@@ -208,7 +208,8 @@ export const FOREIGN_FRAME_REFUSAL = /chrome-extension:\/\/ URL of different ext
 
 /**
  * Chrome's refusal of `chrome.debugger.attach` on a tab the calling extension already debugs. DevTools or another
- * extension debugging the tab never causes it: Chrome lets each client attach beside the others.
+ * extension debugging the tab never causes it: Chrome lets each client attach beside the others. The refusal text
+ * alone names no owner, so the extension adopts the attachment only once a probe it sends on it answers.
  */
 export const DEBUGGER_ALREADY_ATTACHED = /Another debugger is already attached/i;
 
@@ -322,6 +323,13 @@ export type ExtToRelayMessage =
 			downloadsProtocol?: number;
 			overlayProtocol?: number;
 			panelProtocol?: number;
+			/**
+			 * How many tab events (`tabCreated`, `tabUpdated`, `tabRemoved`) this link had sent when Chrome answered
+			 * the query that `tabs` comes from. `tabs` already shows those events, so the relay, which keeps the events
+			 * a link sends before its hello, drops that many and applies the rest after the hello. Absent in older
+			 * extensions, whose early events the relay applies all; an older relay ignores it.
+			 */
+			tabEventsBeforeSnapshot?: number;
 	  }
 	/** A side-panel request; the relay answers with `callResult` on the same socket. */
 	| { t: "call"; id: number; call: PanelCall }
@@ -337,6 +345,13 @@ export type ExtToRelayMessage =
 	/** A download Chrome created or changed; `tabId` names the driven tab whose page reported it, when one did. */
 	| { t: "download"; download: RelayDownloadItem; tabId?: number }
 	| ({ t: "rpcResult" } & RequestResult);
+
+/** The tab events a hello's `tabEventsBeforeSnapshot` counts. */
+export type TabEvent = Extract<ExtToRelayMessage, { t: "tabCreated" | "tabUpdated" | "tabRemoved" }>;
+
+export function isTabEvent(msg: ExtToRelayMessage): msg is TabEvent {
+	return msg.t === "tabCreated" || msg.t === "tabUpdated" || msg.t === "tabRemoved";
+}
 
 /** Native messaging host name registered by `omp browser-relay install`. */
 export const NATIVE_HOST = "sh.omp.browser";

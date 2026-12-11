@@ -8,7 +8,8 @@
 //! measured against bash 5.2.21 and 5.3.20 both ways; the bashes agree on
 //! each, except the error message of a function run in a background
 //! subshell, which bash 5.2.21 names `environment: line 1:` under `-c`
-//! (5.3.20 the shell's name). The rows print errors as `SH: …` either way.
+//! (5.3.20 the shell's name), and the `${ }` rows, which only bash 5.3 has.
+//! The rows print errors as `SH: …` either way.
 
 #![cfg(unix)]
 
@@ -215,9 +216,9 @@ fn a_fatal_expansion_error_reports_the_times() {
 }
 
 /// A function run in a background subshell: the report comes as well. Its
-/// status is bash's 127 (an untimed `f &` gives the same), here 1: that
-/// difference is the fatal error's, not `time`'s, so the row reads no
-/// status.
+/// status is bash's, 127 under `-c` and 1 from a script, as for an untimed
+/// `f &`; the row reads no status, which is the fatal error's, not
+/// `time`'s.
 #[test]
 fn a_fatal_expansion_error_in_a_background_function_reports_the_times() {
 	assert_rows(&[(
@@ -226,6 +227,28 @@ fn a_fatal_expansion_error_in_a_background_function_reports_the_times() {
 		"SH: x: u\nreport\ndone\n",
 		0,
 	)]);
+}
+
+/// A timed job whose compound command's own redirection fails: bash makes
+/// those redirections in the job's fork before it times the command
+/// (`execute_in_subshell`), so the fork ends with no report, 127 under
+/// `-c` and 1 from a script; a pipeline stage's `time` is the shell's, which
+/// reports as the pipeline ends.
+#[test]
+fn a_jobs_own_redirection_fails_before_its_time() {
+	const C: &str = "SH: zz: u\nw=127\n";
+	const S: &str = "SH: zz: u\nw=1\n";
+	assert_rows_by_mode(&[
+		("group job", "time { echo in; } < ${zz?u} & wait $!; echo w=$?", (C, 0), (S, 0)),
+		("timed group in a job", "{ time echo in; } < ${zz?u} & wait $!; echo w=$?", (C, 0), (S, 0)),
+		("subshell job", "time ( echo in ) < ${zz?u} & wait $!; echo w=$?", (C, 0), (S, 0)),
+		(
+			"pipeline stage",
+			"time { echo in; } < ${zz?u} | cat; echo ps=${PIPESTATUS[*]}",
+			("SH: zz: u\nreport\nps=127 0\n", 0),
+			("SH: zz: u\nreport\nps=1 0\n", 0),
+		),
+	]);
 }
 
 /// `exit` and `set -e` leave through `time` too; the report comes before
@@ -696,6 +719,60 @@ fn break_and_continue_report_the_times() {
 			"return in eval",
 			"f() { for i in 1 2; do eval 'time { echo $i; return 3; }'; done; }; f; echo r=$?",
 			"1\nr=3\n",
+			0,
+		),
+	]);
+}
+
+/// `break` and `continue` that wait in `${ }` or leave a fork's own loops
+/// for its forking shell's (a command or process substitution) end the
+/// timed commands they leave, which report, as bash's `breaking` lets each
+/// command return. A count reaches the loops past an `eval` too. The
+/// `${ }` rows are bash 5.3's; bash 5.2 has no `${ }`.
+#[test]
+fn a_break_that_waits_or_leaves_a_fork_reports_the_times() {
+	assert_rows(&[
+		(
+			"${ } body",
+			"for i in 1 2; do echo \"x=${ time break; }\"; done; echo end",
+			"report\nx=\nend\n",
+			0,
+		),
+		(
+			"${ } group",
+			"for i in 1 2; do x=${ time { break; }; echo no; }; echo \"x=[$x]\"; done; echo end",
+			"report\nend\n",
+			0,
+		),
+		(
+			"${ } in a timed group",
+			"for i in 1 2; do time { x=${ break; }; echo in; }; echo out; done; echo end",
+			"report\nend\n",
+			0,
+		),
+		(
+			"command substitution",
+			"for i in 1; do echo \"[$(time break)]\"; done; echo end",
+			"report\n[]\nend\n",
+			0,
+		),
+		(
+			"command substitution's eval",
+			"for i in 1; do echo \"$(time { eval 'break'; })\"; echo n; done; echo end",
+			"report\n\nn\nend\n",
+			0,
+		),
+		(
+			"process substitution",
+			"for i in 1; do cat <(time break); done; echo end",
+			"report\nend\n",
+			0,
+		),
+		(
+			"a count past two evals",
+			"for i in 1; do time eval 'eval \"for j in 1; do break 2; done\"'; echo no; done; echo \
+			 end",
+			"report\nend\n",
 			0,
 		),
 	]);

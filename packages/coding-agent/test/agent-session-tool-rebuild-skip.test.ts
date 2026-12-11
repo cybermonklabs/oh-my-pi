@@ -245,6 +245,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 							return { systemPrompt: typeof override === "function" ? override(systemPrompt) : override };
 						},
 						emit: async () => undefined,
+						hasHandlers: () => false,
 					} as unknown as ExtensionRunner)
 				: undefined,
 			rebuildSystemPrompt: async (toolNames, tools, commands) => {
@@ -938,6 +939,37 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 
 		// Nothing was sent, so no signed thinking is bound to the prompt that listed `find`.
 		expect(systemPrompts.at(-1)?.join("\n")).not.toContain("find");
+	});
+
+	it.each(["direct", "follow-up"] as const)("reports the mount hidden by a %s override", async origin => {
+		const override = ["private absolute override"];
+		const { session, contexts, systemPrompts } = newSession({
+			toolCommands: true,
+			responses: 1,
+			exposeToolCommandCatalog: true,
+			beforeAgentStartSystemPrompt: override,
+		});
+		await session.refreshMCPTools([SEARCH]);
+		expect(session.systemPrompt.join("\n")).toContain(SEARCH.name);
+		if (origin === "direct") {
+			await session.prompt("use the mounted device", { tag: "opening-mount" });
+		} else {
+			session.agent.followUp({
+				role: "user",
+				content: "use the mounted device",
+				tag: "staged-mount",
+				timestamp: 1,
+			});
+			await session.agent.continue();
+		}
+		await session.waitForIdle();
+		expect(systemPrompts).toEqual([override]);
+		expectOneNotice(contexts[0], [SEARCH.name]);
+		const wire = JSON.stringify(contexts[0]);
+		const notice = wire.indexOf(SEARCH.name);
+		const input = wire.indexOf("use the mounted device");
+		expect(input).toBeGreaterThanOrEqual(0);
+		expect(origin === "direct" ? notice < input : notice > input).toBe(true);
 	});
 
 	it.each([

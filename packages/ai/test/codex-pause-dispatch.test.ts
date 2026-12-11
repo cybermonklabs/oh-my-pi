@@ -217,6 +217,7 @@ function untilAborted(signal: AbortSignal): Promise<void> {
 function typedSteering(text: string, observe: (event: string) => void) {
 	const queued = Promise.withResolvers<void>();
 	let claimed = false;
+	let sent = false;
 	let outcome: "accepted" | "rejected" | undefined;
 	const source: LiveSteering = {
 		wait: signal => (claimed ? untilAborted(signal) : Promise.race([queued.promise, untilAborted(signal)])),
@@ -226,6 +227,9 @@ function typedSteering(text: string, observe: (event: string) => void) {
 			observe("claim");
 			return {
 				messages: [{ role: "user", content: text, timestamp: Date.now() }],
+				markSent: () => {
+					sent = true;
+				},
 				accept: () => {
 					outcome = "accepted";
 				},
@@ -235,7 +239,7 @@ function typedSteering(text: string, observe: (event: string) => void) {
 			};
 		},
 	};
-	return { source, queue: () => queued.resolve(), claimed: () => claimed, settled: () => outcome };
+	return { source, queue: () => queued.resolve(), claimed: () => claimed, sent: () => sent, settled: () => outcome };
 }
 
 let gate: PauseGate;
@@ -852,6 +856,7 @@ describe("Codex tells the raw-stream observer of a frame only once it is on the 
 			{ event: "wire:response.create", closed: false },
 			{ event: "told:response.create", closed: false },
 		]);
+		expect(steering.sent()).toBe(false);
 		expect(steering.settled()).toBe("rejected");
 		expect(message.stopReason).toBe("stop");
 	});
@@ -873,7 +878,10 @@ describe("Codex tells the raw-stream observer of a frame only once it is on the 
 			},
 		});
 		const steering = typedSteering("use tabs", () => {});
-		const result = startStreaming(event => timeline.push(event.raw[0]!), steering.source);
+		const result = startStreaming(event => {
+			if (event.event === "response.steer") timeline.push(`marked sent: ${steering.sent()}`);
+			timeline.push(event.raw[0]!);
+		}, steering.source);
 		await created.promise;
 		await nextTurn();
 		steering.queue();
@@ -882,7 +890,11 @@ describe("Codex tells the raw-stream observer of a frame only once it is on the 
 		const steer = timeline.indexOf(": ws → response.steer");
 		expect(timeline.slice(0, 2)).toEqual([": ws → response.create", ": ws ← response.created"]);
 		expect(steer).toBeGreaterThan(1);
-		expect(timeline.slice(steer, steer + 2)).toEqual([": ws → response.steer", ": ws ← response.steer.accepted"]);
+		expect(timeline.slice(steer - 1, steer + 2)).toEqual([
+			"marked sent: true",
+			": ws → response.steer",
+			": ws ← response.steer.accepted",
+		]);
 		expect(steering.settled()).toBe("accepted");
 		expect(message.stopReason).toBe("stop");
 	});

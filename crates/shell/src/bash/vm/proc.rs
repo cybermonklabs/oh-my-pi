@@ -412,7 +412,8 @@ pub struct VprocZsh {
 	/// first ([`super::owe_chld`]): each run takes the first as its own.
 	#[serde(default)]
 	pub chld_jobs:          VecDeque<Vpid>,
-	/// The job whose end runs the `CHLD` trap now. zsh 5.9 adds its status
+	/// The job whose end runs the `CHLD` trap now; `None` once the trap's
+	/// frame is gone ([`super::exec::pop_frame`]). zsh 5.9 adds its status
 	/// to the background statuses only once the trap is over: while it runs,
 	/// `wait` takes that job for no child of the shell (another finished
 	/// job is one).
@@ -449,6 +450,8 @@ impl VprocZsh {
 			&& self.glob_hook.is_none()
 			&& !self.in_place
 			&& self.died_of.is_none()
+			&& self.chld_jobs.is_empty()
+			&& self.chld_own.is_none()
 	}
 }
 
@@ -2823,8 +2826,10 @@ pub const fn vproc_layout() -> [(&'static str, usize); 5] {
 
 #[cfg(test)]
 mod tests {
-	use super::{BGP_MAX, JobTable};
-	use crate::bash::ids::Vpid;
+	use bstr::BString;
+
+	use super::{BGP_MAX, JobTable, Vproc};
+	use crate::bash::{fd::FdTable, ids::Vpid};
 
 	// Failure mode: past `BGP_MAX` the status of the smallest vproc number
 	// went, not the oldest kept (bash's circular `bgpids.storage` overwrites
@@ -2847,5 +2852,39 @@ mod tests {
 		assert_eq!(gone.map(|s| s.vpid), Some(Vpid(top - 2)));
 		assert_eq!(jobs.bgp_search(Vpid(top - 1)), Some(3));
 		assert_eq!(jobs.bgp.as_ref().map_or(0, |list| list.len()), BGP_MAX);
+	}
+
+	// Failure mode: the zsh side table counted the jobs owed a `CHLD` run as
+	// nothing, so the end of a frame with nothing to restore (a function the
+	// trap called, or an earlier run's trap frame) dropped it: a run took no
+	// job as its own, and its `wait` took that job's status.
+	#[test]
+	fn queued_chld_jobs_outlive_an_unrelated_frame_end() {
+		let mut vp = Vproc::new(Vpid(1), None, FdTable::default(), BString::from("/"), None, false);
+		let held = |p: &Vproc| {
+			p.zsh
+				.as_deref()
+				.map(|z| (z.chld_own, z.chld_jobs.iter().copied().collect::<Vec<_>>()))
+		};
+		vp.zsh_state().chld_jobs.extend([Vpid(5), Vpid(6)]);
+		assert!(vp.take_restore(1).is_none());
+		assert_eq!(held(&vp), Some((None, vec![Vpid(5), Vpid(6)])));
+		// The first run takes its job (`exec::run_slice`); a frame ends in it.
+		let z = vp.zsh_state();
+		z.chld_own = z.chld_jobs.pop_front();
+		assert!(vp.take_restore(2).is_none());
+		assert_eq!(held(&vp), Some((Some(Vpid(5)), vec![Vpid(6)])));
+		// That run is over (`exec::pop_frame`); the second still waits.
+		vp.zsh_state().chld_own = None;
+		assert!(vp.take_restore(1).is_none());
+		assert_eq!(held(&vp), Some((None, vec![Vpid(6)])));
+		// The second run takes its job; once it is over the table goes.
+		let z = vp.zsh_state();
+		z.chld_own = z.chld_jobs.pop_front();
+		assert!(vp.take_restore(2).is_none());
+		assert_eq!(held(&vp), Some((Some(Vpid(6)), Vec::new())));
+		vp.zsh_state().chld_own = None;
+		assert!(vp.take_restore(1).is_none());
+		assert_eq!(held(&vp), None);
 	}
 }

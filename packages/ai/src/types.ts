@@ -1031,6 +1031,8 @@ export interface LiveSteering {
  */
 export interface LiveSteerClaim {
 	readonly messages: readonly UserMessage[];
+	/** Optional notification of a successful socket send, before observers or an acknowledgment. */
+	markSent?(): void;
 	/** The server owns the input: the caller records it right after the current response. */
 	accept(): void;
 	/** Not delivered: the caller sends the input with its next request. */

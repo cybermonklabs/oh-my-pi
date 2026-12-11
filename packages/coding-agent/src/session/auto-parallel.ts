@@ -30,6 +30,13 @@ export interface AutoParallelHost {
 	planParallel(request: string, signal: AbortSignal): Promise<ParallelPlan | undefined>;
 }
 
+/** A candidate hint and notice owned by an input until that input reaches delivery. */
+export interface AutoParallelPreparation {
+	readonly message: AgentMessage | undefined;
+	isCurrent(): boolean;
+	commit(): void;
+}
+
 /** One line per subtask's first item, cut to {@link NOTICE_PREVIEW_WIDTH}, `+N` for the items after it. */
 function describe(plan: ParallelPlan): string {
 	if (plan.subtasks.length < 2) return "no split";
@@ -73,29 +80,48 @@ export class AutoParallelCoordinator {
 	 * more subtasks returns the hint for the caller to deliver with the prompt.
 	 */
 	apply(plan: ParallelPlan | undefined): AgentMessage | undefined {
+		const prepared = this.prepare(plan);
+		prepared?.commit();
+		return prepared?.message;
+	}
+
+	/** Preview without publishing a suggestion; a changed dispatch policy invalidates this preview. */
+	prepare(plan: ParallelPlan | undefined): AutoParallelPreparation | undefined {
+		if (!plan) return undefined;
 		const mode = this.#mode();
-		if (!plan || mode === "off") return undefined;
-		if (mode === "suggest") {
-			this.#host.emitNotice("info", `Auto-parallel: ${describe(plan)}`, "task");
-			return undefined;
-		}
-		if (plan.subtasks.length < 2) {
-			logger.debug("auto-parallel: no split", { items: plan.items.length });
-			return undefined;
-		}
+		const taskTool =
+			mode === "on" && plan.subtasks.length >= 2 ? toolWireName(this.#host.toolRegistry(), "task") : undefined;
 		const text = (items: readonly number[]) => items.map(item => plan.items[item]);
+		const message: AgentMessage | undefined =
+			taskTool === undefined
+				? undefined
+				: {
+						role: "custom",
+						customType: AUTO_PARALLEL_MESSAGE_TYPE,
+						content: prompt.render(autoParallelPrompt, {
+							subtasks: plan.subtasks.map(text),
+							context: text(plan.context),
+							wrapup: text(plan.wrapup),
+							taskTool,
+						}),
+						display: false,
+						attribution: "agent",
+						timestamp: Date.now(),
+					};
+		const isCurrent = () =>
+			this.#mode() === mode &&
+			(taskTool === undefined || toolWireName(this.#host.toolRegistry(), "task") === taskTool);
+		let committed = false;
 		return {
-			role: "custom",
-			customType: AUTO_PARALLEL_MESSAGE_TYPE,
-			content: prompt.render(autoParallelPrompt, {
-				subtasks: plan.subtasks.map(text),
-				context: text(plan.context),
-				wrapup: text(plan.wrapup),
-				taskTool: toolWireName(this.#host.toolRegistry(), "task"),
-			}),
-			display: false,
-			attribution: "agent",
-			timestamp: Date.now(),
+			message,
+			isCurrent,
+			commit: () => {
+				if (committed || !isCurrent()) return;
+				committed = true;
+				if (mode === "suggest") this.#host.emitNotice("info", `Auto-parallel: ${describe(plan)}`, "task");
+				else if (mode === "on" && plan.subtasks.length < 2)
+					logger.debug("auto-parallel: no split", { items: plan.items.length });
+			},
 		};
 	}
 }

@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import { scheduler } from "node:timers/promises";
 import { Agent, AgentBusyError, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
@@ -10,6 +11,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import {
@@ -40,8 +42,9 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import * as logger from "@oh-my-pi/pi-utils/logger";
-import { activateTodoTool } from "./helpers/agent-session-setup";
-import { flush as flushEventLoop, until } from "./helpers/fake-clock";
+import { tagOf } from "./fixtures/queued-withdrawal";
+import { activateTodoTool, createAssistantMessage, sessionContextTokens } from "./helpers/agent-session-setup";
+import { drive, flush as flushEventLoop, until } from "./helpers/fake-clock";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 
 /** Parks a prompt inside its awaited `before_agent_start` hook. */
@@ -174,6 +177,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 	let sessionManager: SessionManager;
 	let authStorage: AuthStorage;
 	let modelRegistry: ModelRegistry;
+	let useSummaryMethod: boolean;
 	beforeAll(async () => {
 		tempDir = TempDir.createSync("@pi-auto-compaction-queue-");
 		authStorage = await AuthStorage.create(":memory:");
@@ -185,6 +189,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 	beforeEach(async () => {
 		vi.useFakeTimers();
 		hooks = { signals: [] };
+		useSummaryMethod = false;
 		const runtime = new ExtensionRuntime();
 		const extension = await loadExtensionFromFactory(
 			pi => {
@@ -192,6 +197,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 					hooks.signals.push("before_compact:enter");
 					if (hooks.compactGate) await hooks.compactGate;
 					if (hooks.compactCancel) return { cancel: true };
+					if (useSummaryMethod) return undefined;
 					const { firstKeptEntryId, tokensBefore } = event.preparation;
 					return {
 						compaction: {
@@ -884,6 +890,70 @@ describe("AgentSession auto-compaction queue resume", () => {
 		expect(await autoAborted.promise).toBe(true);
 		expect(appendCompactionSpy).not.toHaveBeenCalled();
 	});
+
+	function seedPrePromptThreshold(historyOwned: boolean): string {
+		const filler = "A short sentence for the saved conversation. ".repeat(400);
+		for (let turn = 0; turn < 4; turn++) {
+			sessionManager.appendMessage({ role: "user", content: `${turn}: ${filler}`, timestamp: Date.now() });
+			sessionManager.appendMessage(createAssistantMessage(`Answer ${turn}`));
+		}
+		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+		const prompt = "Please consider this new information. ".repeat(500);
+		const pending: AgentMessage = { role: "user", content: prompt, timestamp: Date.now() };
+		const stored = sessionContextTokens(session, session.messages);
+		const withPrompt = sessionContextTokens(session, [...session.messages, pending]);
+		const threshold = Math.floor(historyOwned ? 0.9 * stored : (stored + withPrompt) / 2);
+		expect(withPrompt).toBeGreaterThan(threshold);
+		expect(stored > threshold).toBe(historyOwned);
+		cfgCompactionThresholdTokens.set(session.settings, threshold);
+		cfgCompactionKeepRecentTokens.set(session.settings, 1);
+		cfgCompactionMethodOrder.set(session.settings, ["soft"]);
+		cfgContextPromotionEnabled.set(session.settings, false);
+		return prompt;
+	}
+
+	it.each([false, true])(
+		"runs ordinary pre-prompt compaction for a tagged opener (history also over threshold: %s)",
+		async historyOwned => {
+			const prompt = seedPrePromptThreshold(historyOwned);
+			const summarize = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+				summary: "Saved history summary",
+				shortSummary: undefined,
+				firstKeptEntryId: preparation.firstKeptEntryId,
+				tokensBefore: preparation.tokensBefore,
+				details: {},
+			}));
+			const mainProvider = createMockModel({ provider: "anthropic", handler: { content: ["reply"] } });
+			useSummaryMethod = true;
+			session.agent.streamFn = mainProvider.stream;
+			const gate = Promise.withResolvers<void>();
+			hooks.compactGate = gate.promise;
+			const tag = "bridge-msg-compact";
+			const sending = drive(sendSessionUserInput(session, prompt, { tag }));
+			try {
+				await Promise.race([
+					until(() => hooks.signals.includes("before_compact:enter"), "pre-prompt compaction hook"),
+					sending.then(() => {
+						throw new Error("Prompt finished before the compaction hook");
+					}),
+				]);
+				expect(hooks.signals).toContain("compaction:start:threshold");
+				expect(summarize).not.toHaveBeenCalled();
+				expect(session.withdrawQueued([tag], { forInterrupt: true })).toEqual({ withdrawn: [], taken: [tag] });
+			} finally {
+				gate.resolve();
+				await sending;
+			}
+			expect(await sending).toEqual({ handled: "prompt" });
+			expect(summarize).toHaveBeenCalledTimes(1);
+			expect(sessionManager.getEntries()).toContainEqual(
+				expect.objectContaining({ type: "compaction", summary: expect.stringContaining("Saved history summary") }),
+			);
+			expect(hooks.signals).toContain("compaction:end:ok");
+			expect(mainProvider.calls).toHaveLength(1);
+			expect(session.messages.map(tagOf)).toContain(tag);
+		},
+	);
 
 	function activateGoal(): void {
 		const now = Date.now();
