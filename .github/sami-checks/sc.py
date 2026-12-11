@@ -37,7 +37,10 @@ its output (then it passes and is listed as partial), it passed as the other use
 known-failures.txt names each of its skip lines for that row and user (`skips: `; then it reads
 KNOWN). A test that started and never ended is named. A failure with a `flaky: ` entry reads KNOWN
 only when the test passed in a retry of its whole unit in the same job (the unit's command again,
-at most twice; on the platform rows, nextest's own retry of the test's own process).
+at most twice; on the platform rows, nextest's own retry of the test's own process). A JUnit
+report whose only fault is bytes that are not UTF-8 is read with each one as U+FFFD, and its
+unit's note names each one: the unit reads FAIL only when the report holds a failure the
+known-failure list does not name, and otherwise UNKNOWN, never PASS or KNOWN.
 """
 
 import json
@@ -516,7 +519,42 @@ def nextest_attempts(flaky, rerun, out):
     return ["fail"] * rerun
 
 
-def junit_cases(path):
+# A byte that is not UTF-8, as bytes.decode("utf-8", "surrogateescape") keeps it: one of U+DC80 to
+# U+DCFF for each such byte.
+NOT_UTF8_BYTE = re.compile("[\udc80-\udcff]")
+
+
+def junit_root(path, damage=None):
+    """The root element of the JUnit report at PATH, parsed strictly. With DAMAGE a list, a report
+    whose only fault is bytes that are not UTF-8 is parsed again with each such byte read as U+FFFD,
+    and each is added to DAMAGE as (line, column, byte), counted as expat counts the place of its
+    error (line from 1, column from 0, in characters). Bun 1.4.5 wrote a lone 0xC3, the first byte
+    of the `×` of `$w×$h`, into two passing tests' names (sami-checks runs 47799972297 and 47878850828,
+    ts-ca shard 9, at line 3552, column 49 and line 3553, column 48), and the strict parse rejected
+    the whole report, so the shard's five failures were not read. Those bytes are the report's only
+    fault when the strict parse stopped at the first of them and the report parses with each one
+    replaced. Any other fault raises the strict parse's ET.ParseError, as every fault does with
+    DAMAGE None."""
+    try:
+        return ET.parse(path).getroot()
+    except ET.ParseError as e:
+        if damage is None:
+            raise
+        strict = e
+    text = open(path, "rb").read().decode("utf-8", "surrogateescape")
+    found = [(n, m.start(), ord(m.group()) - 0xDC00)
+             for n, line in enumerate(text.split("\n"), 1) for m in NOT_UTF8_BYTE.finditer(line)]
+    if not found or found[0][:2] != strict.position:
+        raise strict
+    try:
+        root = ET.fromstring(NOT_UTF8_BYTE.sub("\ufffd", text).encode("utf-8"))
+    except ET.ParseError:
+        raise strict from None
+    damage += found
+    return root
+
+
+def junit_cases(path, damage=None):
     """(full name, kind, seconds, output, (retries, first failure, nextest's retry elements)) of
     each <testcase> once. bun nests a <testsuite> per describe block, so walking every suite's
     cases would count a nested case once per enclosing suite. kind is ok, failed, skipped or flaky.
@@ -525,8 +563,8 @@ def junit_cases(path):
     failed every attempt) give `flaky` (failed, then passed: not a pass) and the retries' outcomes
     after the first attempt (nextest_attempts), with the first failure's message. A case with
     <failure> as well as flaky attempts (nextest's flaky-fail) is `failed`: the runner counted it
-    failed."""
-    root = ET.parse(path).getroot()
+    failed. DAMAGE: junit_root's."""
+    root = junit_root(path, damage)
     parent = {c: p for p in root.iter() for c in p}
     for case in root.iter("testcase"):
         name = case.get("name", "?")
@@ -577,10 +615,18 @@ def parse_junit(junit, exit_code, secs, row, unit, who, ok_exits, fail_exits, pa
         code = None
     if not os.path.exists(junit):
         return result(row, unit, who, "UNKNOWN", exit_code, secs, note=f"exit {exit_code}, and no JUnit report")
+    damage = []
     try:
-        cases = list(junit_cases(junit))
+        cases = list(junit_cases(junit, damage))
     except ET.ParseError as e:
         return result(row, unit, who, "UNKNOWN", exit_code, secs, note=f"the JUnit report does not parse: {e}")
+    # A report whose only fault is bytes that are not UTF-8 (junit_root) is read with each one as
+    # U+FFFD, and its note names each one. It reads FAIL when it holds a failure, with every failure
+    # it holds, and UNKNOWN when it holds none: a case its damage hid may have failed. The summary
+    # reads it UNKNOWN, not KNOWN, when every failure is on the known-failure list.
+    damage_note = (f"the JUnit report holds {len(damage)} byte(s) that are not UTF-8, each read as U+FFFD "
+                   "(line:column, the column from 0): " + ", ".join(f"0x{b:02x} at {n}:{c}" for n, c, b in damage)
+                   if damage else "")
     passed = sum(1 for c in cases if c[1] == "ok")
     # A flaky case failed first and passed on nextest's own retry: it is a failure the known-failure
     # list's `flaky: ` rule reads with its retries; the runner counted it passed, so the exit check
@@ -607,8 +653,11 @@ def parse_junit(junit, exit_code, secs, row, unit, who, ok_exits, fail_exits, pa
                               "scope": "own-process", "first_failure": first} for i, o in enumerate(outcomes, 1)]
 
     def r(s, note=""):
-        return result(row, unit, who, s, exit_code, secs, passed, len(failures), ignored, failures, tests, note, skipped,
-                      partial, skip_lines, retries)
+        res = result(row, unit, who, s, exit_code, secs, passed, len(failures), ignored, failures, tests,
+                     "; ".join(n for n in (damage_note, note) if n), skipped, partial, skip_lines, retries)
+        if damage:
+            res["damaged"] = [list(b) for b in damage]
+        return res
 
     if code not in ok_exits + fail_exits:
         return r("UNKNOWN", f"exit {exit_code}: the run did not finish")
@@ -621,6 +670,8 @@ def parse_junit(junit, exit_code, secs, row, unit, who, ok_exits, fail_exits, pa
         return r("UNKNOWN", "a flaky case has no recorded retry: " + ", ".join(unrecorded[:12]))
     if (code in ok_exits) != (not hard):
         return r("UNKNOWN", f"exit {exit_code} with {len(hard)} failed")
+    if damage and not failures:
+        return r("UNKNOWN", "it holds no failure, and a damaged report never reads PASS: a case its damage hid may have failed")
     return skip_verdict(r("FAIL" if failures else "PASS"))
 
 
@@ -631,16 +682,18 @@ def parse_bun(junit, log, exit_code, secs, row, unit):
         text = ""
     res = parse_junit(junit, exit_code, secs, row, unit, "runner", (0,), (1,))
     m = re.search(r"^Ran (\d+) tests? across (\d+) files?\.", text, re.M)
+    # A damaged report's note (parse_junit) names its bytes: it stays, before the reason here.
     if res["status"] != "UNKNOWN" and not m:
         res["status"] = "UNKNOWN"
-        res["note"] = "bun ended without its summary line (`Ran N tests across M files.`), so the files after its last output never ran"
+        res["note"] = "; ".join(n for n in (res["note"], "bun ended without its summary line (`Ran N tests across M files.`), "
+                                            "so the files after its last output never ran") if n)
         return res
     # bun's own counts must agree with what the JUnit reader counted.
     own = {k: int(n) for n, k in re.findall(r"^\s*(\d+) (pass|fail)\s*$", text, re.M)}
     if res["status"] != "UNKNOWN" and (own.get("pass"), own.get("fail", 0)) != (res["passed"] + len(res["self_skipped"]), res["failed"]):
         res["status"] = "UNKNOWN"
-        res["note"] = (f"bun counts {own.get('pass')} pass and {own.get('fail', 0)} fail, the JUnit report "
-                       f"{res['passed'] + len(res['self_skipped'])} and {res['failed']}")
+        res["note"] = "; ".join(n for n in (res["note"], f"bun counts {own.get('pass')} pass and {own.get('fail', 0)} fail, the "
+                                            f"JUnit report {res['passed'] + len(res['self_skipped'])} and {res['failed']}") if n)
     return res
 
 
@@ -1372,7 +1425,8 @@ def cmd_summary(results_dir, build_dir, known_path=None):
                  "runner did not end normally (libtest 0/101, nextest 0/100, bun 0/1 with its summary line, clippy "
                  "0/101), when a passing test printed a skip marker and passed as no other user (even when every "
                  "failure of the unit is known), when a clean clippy crate's planted control was not caught, when the "
-                 "platform checks gave its platform no verdict, or when no job (or more than one) reported it; its "
+                 "platform checks gave its platform no verdict, when its JUnit report holds bytes that are not UTF-8 (each named) "
+                 "and every failure in it, if any, is on the known-failure list, or when no job (or more than one) reported it; its "
                  "row is then UNKNOWN too. A test whose only skip lines are sub-cases the partial-skip list names for "
                  "it, with that entry's witness line in its output, passes and is listed as partial. A self-skip the "
                  "known-failure list names (`skips: `, for that row and user) reads KNOWN; a failure with a `flaky: ` "
@@ -1413,11 +1467,16 @@ def cmd_summary(results_dir, build_dir, known_path=None):
                     else:
                         r.update(status="PASS", note=f"{len(r['self_skipped'])} test(s) skipped themselves as {r['who']} and passed as {', '.join(others)}")
             # Known failures make a unit KNOWN only when nothing else is open: a test that skipped
-            # itself here, passed as no other user and is not a known skip makes it UNKNOWN.
+            # itself here, passed as no other user and is not a known skip makes it UNKNOWN, and so
+            # does a JUnit report read with bytes that are not UTF-8 (parse_junit's damaged): a case
+            # its damage hid may have failed.
             if r["status"] == "FAIL" and r["failures"] and all(failure_reason(r, key, f)[0] for f in r["failures"]):
                 if unlisted:
                     r = dict(r, status="UNKNOWN", note=f"every failure is known, but {len(unlisted)} test(s) skipped themselves here "
                                                        "and passed as no other user: " + ", ".join(unlisted[:12]))
+                elif r.get("damaged"):
+                    r = dict(r, status="UNKNOWN", note=f"every failure is known, but {r['note']}; a case its damage hid "
+                                                       "may have failed")
                 else:
                     r = dict(r, status="KNOWN")
             rs.append(r)
@@ -1441,6 +1500,9 @@ def cmd_summary(results_dir, build_dir, known_path=None):
         for r in rs:
             if r["status"] == "UNKNOWN":
                 details.append(f"- **{title}** `{r['unit']}` ({r['who']}): UNKNOWN: {r['note']}")
+            elif r.get("damaged"):
+                # A damaged report that reads FAIL (parse_junit): its note names each byte read as U+FFFD.
+                details.append(f"- **{title}** `{r['unit']}` ({r['who']}): {r['status']}: {r['note']}")
             for f in r["failures"]:
                 details.append(f"- **{title}** `{r['unit']}` ({r['who']}): FAILED `{f}`: {failure_reason(r, key, f)[1]}")
             for f in r.get("baseline_fell", []):
@@ -1662,6 +1724,49 @@ def selftest():
     with open(blog2, "w") as f:
         f.write(" 2 pass\n 1 fail\nRan 3 tests across 1 file. [2.00s]\n")
     check("bun counts that differ from the JUnit report", parse_bun(ju, blog2, "1", 1, "ts-small", "u")["status"], "UNKNOWN")
+    # A JUnit report whose only fault is bytes that are not UTF-8 (junit_root): bun 1.4.5 wrote a lone
+    # 0xC3, the first byte of the `×` of `$w×$h`, into two passing tests' names (sami-checks runs
+    # 47799972297 and 47878850828, ts-ca shard 9), the strict parse rejected the report, and the shard
+    # read UNKNOWN with its five failures unread. Read with each such byte as U+FFFD, a report with a
+    # failure reads FAIL with every failure, its note naming each byte; one with no failure reads
+    # UNKNOWN; bun's own counts are still compared; and a report with any other fault reads UNKNOWN
+    # as the strict parse reads it. The summary's reading of one whose every failure is known is below.
+    jd, jl = os.path.join(d, "damaged.xml"), os.path.join(d, "damaged.log")
+
+    def damaged(body, log, exit_code="1"):
+        with open(jd, "wb") as f:
+            f.write(b'<?xml version="1.0" encoding="UTF-8"?>\n<testsuites><testsuite name="a.test.ts">\n' + body)
+        with open(jl, "w") as f:
+            f.write(log)
+        return parse_bun(jd, jl, exit_code, 1, "ts-ca", f"shard 9/{CODING_AGENT_SHARDS}")
+
+    pics = (b'<testcase classname="pic" name="the $w\xc3480 picture" time="1"/>\n'
+            b'<testcase classname="pic" name="a $w\xc3100 picture" time="1"/>\n')
+    failed_case = b'<testcase classname="pic" name="f" time="1"><failure message="x"/></testcase>\n'
+    end = b"</testsuite></testsuites>\n"
+    bytes_note = ("the JUnit report holds 2 byte(s) that are not UTF-8, each read as U+FFFD (line:column, the column "
+                  "from 0): 0xc3 at 3:38, 0xc3 at 4:36")
+    damaged_fail = damaged(pics + failed_case + end, " 2 pass\n 1 fail\nRan 3 tests across 1 file. [1.00s]\n")
+    check("bun: a report damaged only by bytes that are not UTF-8, with a failure, reads FAIL with it, each byte named",
+          tuple(damaged_fail[k] for k in ("status", "failures", "passed", "failed", "note", "damaged")),
+          ("FAIL", ["pic::f"], 2, 1, bytes_note, [[3, 38, 0xC3], [4, 36, 0xC3]]))
+    check("bun: a damaged report's names read with U+FFFD", [n for n, _ in damaged_fail["tests"]],
+          ["pic::the $w\ufffd480 picture", "pic::a $w\ufffd100 picture", "pic::f"])
+    r = damaged(pics + failed_case + end, " 3 pass\n 1 fail\nRan 4 tests across 1 file. [1.00s]\n")
+    check("bun: a damaged report whose counts differ from bun's reads UNKNOWN, its bytes still named", (r["status"], r["note"]),
+          ("UNKNOWN", f"{bytes_note}; bun counts 3 pass and 1 fail, the JUnit report 2 and 1"))
+    r = damaged(pics + end, " 2 pass\nRan 2 tests across 1 file. [1.00s]\n", "0")
+    check("bun: a damaged report with no failure reads UNKNOWN, never PASS", (r["status"], r["passed"], r.get("skip_only"), r["note"]),
+          ("UNKNOWN", 2, None, f"{bytes_note}; it holds no failure, and a damaged report never reads PASS: a case its "
+                               "damage hid may have failed"))
+    for label, body, place in (("cut short after its bytes", pics + failed_case + b"</testsuite>\n", "line 3, column 38"),
+                               ("with a fault before its bytes", b'<testcase name="a & b"/>\n' + pics + failed_case + end,
+                                "line 3, column 19"),
+                               ("cut short, with no byte that is not UTF-8", failed_case + b"</testsuite>\n", "line 5, column 0")):
+        r = damaged(body, " 2 pass\n 1 fail\nRan 3 tests across 1 file. [1.00s]\n")
+        check(f"bun: a report {label} reads UNKNOWN as the strict parse reads it",
+              (r["status"], r["failures"], "damaged" in r, r["note"].startswith("the JUnit report does not parse: "),
+               r["note"].rsplit(": ", 1)[-1]), ("UNKNOWN", [], False, True, place))
     check("check:ts timed out", parse_plain("124", 1, "checkts", "check:ts", blog)["status"], "UNKNOWN")
     check("check:ts could not run", parse_plain("127", 1, "checkts", "check:ts", blog)["status"], "UNKNOWN")
     check("check:ts failed", parse_plain("2", 1, "checkts", "check:ts", blog)["status"], "FAIL")
@@ -1954,6 +2059,24 @@ def selftest():
     open(known_file, "w").write("set-runner\trunner\tomp-shell::zle_pty\tk\tthe host's zsh\n")
     rc, out = summary()
     check("a listed failure is KNOWN", ("FAILED `k`: KNOWN (the host's zsh)" in out, "| omp-shell set (runner) | **KNOWN** |" in out, rc), (True, True, 0))
+    # A damaged report (parse_junit's damaged: bytes that are not UTF-8, read as U+FFFD) reads FAIL with
+    # a failure the list does not name, each byte named; with every failure known it reads UNKNOWN, not
+    # KNOWN: a case its damage hid may have failed.
+    ca9 = paths[("ts-ca", f"shard 9/{CODING_AGENT_SHARDS}", "runner")]
+    ca_title = next(t for t, k in ROWS if k == "ts-ca")
+    json.dump(damaged_fail, open(ca9, "w"))
+    rc, out = summary()
+    check("summary: a damaged report with a failure the list does not name reads FAIL, each byte named",
+          (f"| {ca_title} | **FAIL** |" in out, "FAILED `pic::f`: **NEW**" in out,
+           f"- **{ca_title}** `shard 9/{CODING_AGENT_SHARDS}` (runner): FAIL: {bytes_note}" in out, rc), (True, True, True, 1))
+    open(known_file, "a").write("ts-ca\trunner\t*\tpic::f\tthe report's own\n")
+    rc, out = summary()
+    check("summary: a damaged report whose every failure is known reads UNKNOWN, not KNOWN",
+          (f"| {ca_title} | **UNKNOWN** |" in out, f"`shard 9/{CODING_AGENT_SHARDS}` (runner): UNKNOWN: every failure is "
+           f"known, but {bytes_note}; a case its damage hid may have failed" in out, rc), (True, True, 1))
+    json.dump(result("ts-ca", f"shard 9/{CODING_AGENT_SHARDS}", "runner", "PASS", 0, 1, passed=1, tests=[("t", 1.0)]),
+              open(ca9, "w"))
+    open(known_file, "w").write("set-runner\trunner\tomp-shell::zle_pty\tk\tthe host's zsh\n")
     # Known failures do not hide a self-skip: a unit whose failures are all known and in which a test
     # skipped itself and passed as no other user is UNKNOWN (the zsh_zcompile probe on gVisor's root
     # set); with the test passed as root it is KNOWN.
@@ -2724,7 +2847,8 @@ def selftest():
         for f in fails:
             print(f"SELFTEST FAIL {f}")
         sys.exit(1)
-    print("SELFTEST OK: libtest (60 s warning, hang, kill, self-skip), nextest, bun and clippy counters, the "
+    print("SELFTEST OK: libtest (60 s warning, hang, kill, self-skip), nextest, bun and clippy counters, a JUnit "
+          "report damaged by bytes that are not UTF-8 (with a failure, with none, broken, every failure known), the "
           "platform report reader, the tree's real skip lines and partial passes, the shard assignment and "
           "per-user weights, the summary's UNKNOWN for a unit no job or two jobs reported, the known and flaky "
           "entries, skip-forms and skip-lines with their controls, the gVisor rows and their known skips, the "
