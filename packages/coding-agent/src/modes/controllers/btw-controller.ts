@@ -28,7 +28,7 @@ import { BTW_INJECT_LABEL, type BtwInjectState } from "../view-model/overlays/bt
 import { type BtwNoteAction, type BtwNoteHost } from "../view-model/overlays/btw-note";
 import { sanitizeErrorLine } from "../view-model/chrome/error-block";
 import type { AgentViewSession, AgentViewSessionManager } from "../../session/agent-session-handle";
-import type { DroppedPrompt } from "../../session/agent-session-types";
+import type { DroppedPrompt, SideConversationNotices } from "../../session/agent-session-types";
 import { cfgBtwInject } from "../settings";
 import type { InteractiveModeContext } from "../types";
 
@@ -46,6 +46,8 @@ interface BtwRequest extends BtwTurnStart {
 	store: BtwHistoryStore;
 	/** At least one checkpoint belongs to this request; later failures must block lifecycle changes. */
 	persisted: boolean;
+	/** Notice placement from the answered turn, retained through a failed terminal checkpoint. */
+	notices?: SideConversationNotices;
 	/** `btw.inject` eligibility when asked, fixed so instruction, highlighted block, and inject key agree. */
 	injectEnabled: boolean;
 	/** Set when the request completed while active with visible text: what copy and branch act on. */
@@ -792,7 +794,9 @@ export class BtwController {
 	}
 
 	#persist(request: BtwRequest, retry = false): Promise<boolean> {
-		const pending = retry ? request.store.retry(request.record) : request.store.upsert(request.record);
+		const pending = retry
+			? request.store.retry(request.record, request.notices)
+			: request.store.upsert(request.record, request.notices);
 		const write = pending.then(
 			() => {
 				request.persisted = true;
@@ -827,13 +831,15 @@ export class BtwController {
 
 	async #runRequest(request: BtwRequest): Promise<void> {
 		try {
-			const { replyText, assistantMessage } = await runBtwTurn(request.session, {
+			const { replyText, assistantMessage, notices } = await runBtwTurn(request.session, {
 				question: request.question,
 				images: request.images,
 				history: request.history,
 				// The same eligibility as the block and the key: no instruction where a block could never be sent.
 				inject: request.injectEnabled,
 				conversationKey: request.conversationKey,
+				topicId: request.record.id,
+				notices: request.store.getNotices(request.record.id),
 				onTextDelta: delta => {
 					const latest = getBtwLatestTurn(request.record);
 					if (latest.status !== "running") return;
@@ -846,6 +852,7 @@ export class BtwController {
 			});
 			if (!isRunning(request.record)) return;
 			this.#updateRequest(request, { answer: replyText, status: "complete", updatedAt: Date.now() });
+			request.notices = notices;
 			// Only an answer asked with the inject instruction can be sent, even if the setting is turned on later.
 			if (request.injectEnabled && getBtwRecordInject(request.record) !== undefined) {
 				this.#injects.set(getBtwTurnKey(request.record), "ready");

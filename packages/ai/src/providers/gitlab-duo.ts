@@ -227,6 +227,7 @@ export function streamGitLabDuo(
 								: undefined,
 							reasoning: anthropicReasoningEffort,
 							toolChoice: mapAnthropicToolChoice(options.toolChoice),
+							toolFreeTurn: options.toolFreeTurn,
 							waitForTerminalDrain: options.waitForTerminalDrain,
 						})
 					: upstreamModel.api === "openai-responses"

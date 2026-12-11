@@ -73,6 +73,8 @@ export interface CustomMessageEntry<T = unknown> extends SessionEntryBase {
 	attribution?: MessageAttribution;
 	/** Rendered and saved, never sent to the model (like `!!` bash rows). */
 	excludeFromContext?: boolean;
+	/** True only when this persisted custom input actually initiated a model turn. */
+	startedTurn?: boolean;
 }
 
 export interface CustomEntry<T = unknown> extends SessionEntryBase {

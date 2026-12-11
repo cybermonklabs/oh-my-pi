@@ -38,6 +38,7 @@ describe("AgentSession todo reminder async-job deferral", () => {
 			}),
 			emitBeforeAgentStart: vi.fn().mockResolvedValue(undefined),
 			hasHandlers: vi.fn((eventType: string) => eventType === "session_stop"),
+			hasHandlersThatMaySwitchModel: () => false,
 			emitSessionStop: vi.fn().mockResolvedValue(undefined),
 		} as unknown as ExtensionRunner;
 		const settings = { "todo.enabled": true, "todo.reminders": true, "todo.remindersMax": 3 };

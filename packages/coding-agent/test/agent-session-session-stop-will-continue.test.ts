@@ -20,6 +20,7 @@ it("marks extension agent_end willContinue when session_stop schedules a hidden 
 		},
 		emitBeforeAgentStart: async () => undefined,
 		hasHandlers: (eventType: string) => eventType === "session_stop",
+		hasHandlersThatMaySwitchModel: () => false,
 		// Only the first settle schedules a continuation; later settles are terminal.
 		emitSessionStop: async () =>
 			++sessionStopCalls === 1 ? { continue: true, additionalContext: "hook says continue" } : undefined,

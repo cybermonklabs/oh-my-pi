@@ -13,6 +13,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { untilAborted } from "@oh-my-pi/pi-utils";
 
 // Real RPC mode and AgentSession with a scripted model and extension hooks:
 // - a prompt starting with "hold-start:" pauses inside before_agent_start (after
@@ -25,6 +26,8 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 //   until the next abort; every other call reports unknown usage health at once;
 // - input containing "hold-preflight" arms the same hold immediately, so an idle
 //   queued-message drain can be aborted before agent_start;
+// - input containing "refuse-step4" or "hold-step4" prepares a drain whose first check and route choice pass;
+//   its fresh pre-call check then reports reserve or holds until abort after notifying "step4 held";
 // - a prompt containing "agent-followup" queues an agent-attributed follow-up on
 //   turn_start and notifies the client once it is queued;
 // - a model call whose last user message contains "long turn" stays open until the
@@ -60,6 +63,8 @@ let goalHookRelease: PromiseWithResolvers<void> | undefined;
 let resumeHoldRequested = false;
 let preflightHoldArmed = false;
 let agentFollowUpRequested = false;
+let step4Plan: "refuse" | "hold" | undefined;
+let step4Calls = 0;
 const extension = await loadExtensionFromFactory(
 	pi => {
 		pi.on("before_agent_start", async event => {
@@ -74,6 +79,15 @@ const extension = await loadExtensionFromFactory(
 			if (event.text.includes("hold-resume")) resumeHoldRequested = true;
 			if (event.text.includes("hold-preflight")) preflightHoldArmed = true;
 			if (event.text.includes("agent-followup")) agentFollowUpRequested = true;
+			const plan = event.text.includes("refuse-step4")
+				? "refuse"
+				: event.text.includes("hold-step4")
+					? "hold"
+					: undefined;
+			if (plan) {
+				step4Plan = plan;
+				step4Calls = 0;
+			}
 			return undefined;
 		});
 		pi.on("turn_start", () => {
@@ -132,6 +146,7 @@ const session = new AgentSession({
 		"compaction.enabled": false,
 		"retry.enabled": false,
 		"retry.usageAwareFallback": true,
+		"retry.usageReservePolicy": "fail-closed",
 	}),
 	modelRegistry,
 	extensionRunner,
@@ -139,15 +154,34 @@ const session = new AgentSession({
 	...(jobs ? { agentId: "Main", ownedAsyncJobManager: jobs } : {}),
 });
 jobs?.register("bash", "wake the run", ({ signal }) => delay(600_000, "job finished", { signal }), { ownerId: "Main" });
+function holdUntilAbort(signal: AbortSignal | undefined, notice: string): Promise<never> {
+	const pending = untilAborted(signal, Promise.withResolvers<never>().promise);
+	session.emitNotice("info", notice);
+	return pending;
+}
 authStorage.health.model = (_provider, { signal }) => {
+	if (step4Plan) {
+		if (++step4Calls === 3) {
+			const plan = step4Plan;
+			step4Plan = undefined;
+			if (plan === "hold") return holdUntilAbort(signal, "step4 held");
+			return Promise.resolve({
+				state: "reserve" as const,
+				accounts: [
+					{
+						credentialId: 1,
+						credentialType: "oauth" as const,
+						state: "reserve" as const,
+						remainingFraction: 0.05,
+					},
+				],
+			});
+		}
+		return Promise.resolve({ state: "unknown" as const, accounts: [] });
+	}
 	if (!preflightHoldArmed) return Promise.resolve({ state: "unknown" as const, accounts: [] });
 	preflightHoldArmed = false;
-	const aborted = Promise.withResolvers<never>();
-	const release = () => aborted.reject(signal?.reason);
-	if (signal?.aborted) release();
-	else signal?.addEventListener("abort", release, { once: true });
-	session.emitNotice("info", "preflight held");
-	return aborted.promise;
+	return holdUntilAbort(signal, "preflight held");
 };
 const originalAbort = session.abort.bind(session);
 session.abort = async (...args) => {

@@ -9,6 +9,8 @@ import {
 	type BtwHistoryTurn,
 	getBtwCopyText,
 } from "@oh-my-pi/pi-coding-agent/session/btw-history";
+import type { SideConversationNotices } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { acquireFileLock, withFileLock } from "@oh-my-pi/pi-utils";
 
 const MAX_DATE = 8.64e15;
@@ -50,6 +52,35 @@ describe("BtwHistoryStore", () => {
 		vi.restoreAllMocks();
 		await fs.rm(directory, { recursive: true, force: true });
 	});
+
+	function notices(text: string): SideConversationNotices {
+		return {
+			promptDigest: "prompt-digest",
+			baseLength: 2,
+			baseEntryId: "main-entry",
+			notices: [
+				{
+					turn: 0,
+					message: {
+						role: "custom",
+						customType: "instruction-section-notice",
+						content: `<system-notice>${text}</system-notice>`,
+						details: {
+							digest: "prompt-digest",
+							kind: "file",
+							name: "AGENTS.md",
+							ordinal: 1,
+							change: "changed",
+							text,
+						},
+						attribution: "agent",
+						display: false,
+						timestamp: 3,
+					},
+				},
+			],
+		};
+	}
 
 	it("retains every entry after reopen, newest first, without changing the main journal", async () => {
 		const journalPath = `${artifactsDir}.jsonl`;
@@ -193,6 +224,83 @@ describe("BtwHistoryStore", () => {
 		await store.upsert(record("reused"));
 		expect(await Bun.file(entryPath("reused", "title")).exists()).toBe(false);
 		expect(await reopen()).toEqual([record("reused"), record("unreadable")]);
+	});
+
+	it("keeps the notices a topic's turns sent in entry-<id>.notices beside its record, which a records reader skips", async () => {
+		const store = await BtwHistoryStore.open(artifactsDir);
+		const topic = record("noticed", { status: "running", answer: "" });
+		await store.upsert(topic);
+		const sent = notices("Build with ninja.");
+		await store.upsert({ ...topic, answer: "Ninja", status: "complete" }, sent);
+		// A checkpoint that brings no notices (a cancelled or failed follow-up) keeps the file.
+		const followUp = { question: "Next?", answer: "", status: "cancelled" as const, createdAt: 4, updatedAt: 5 };
+		await store.upsert({ ...topic, answer: "Ninja", status: "complete", followUps: [followUp] });
+
+		const historyDir = path.join(artifactsDir, "btw-history");
+		expect(await Bun.file(path.join(historyDir, "entry-noticed.notices")).json()).toEqual(sent);
+		// The record keeps its format, and the only `.json` name is the record's: an older build reads every `.json`
+		// name as a record.
+		expect(await Bun.file(path.join(historyDir, "entry-noticed.json")).json()).toEqual({
+			...topic,
+			answer: "Ninja",
+			status: "complete",
+			followUps: [followUp],
+		});
+		expect((await fs.readdir(historyDir)).filter(name => name.endsWith(".json"))).toEqual(["entry-noticed.json"]);
+		expect(store.getNotices("noticed")).toEqual(sent);
+		const reopened = await BtwHistoryStore.open(artifactsDir);
+		expect(reopened.getNotices("noticed")).toEqual(sent);
+		expect(reopened.getNotices("missing")).toBeUndefined();
+
+		// A turn that kept none removes the file.
+		await reopened.upsert(
+			{ ...topic, answer: "Ninja", status: "complete", followUps: [{ ...followUp, status: "complete" }] },
+			{ ...sent, notices: [] },
+		);
+		expect(await Bun.file(path.join(historyDir, "entry-noticed.notices")).exists()).toBe(false);
+		expect(reopened.getNotices("noticed")).toBeUndefined();
+	});
+
+	it("opens history beside an unreadable notices file, which only loses the notices", async () => {
+		const historyDir = path.join(artifactsDir, "btw-history");
+		await Bun.write(path.join(historyDir, "entry-unreadable.json"), JSON.stringify(record("unreadable")));
+		await Bun.write(path.join(historyDir, "entry-unreadable.notices"), JSON.stringify({ notices: "none" }));
+		await Bun.write(path.join(historyDir, "entry-orphan.notices"), JSON.stringify(notices("Orphaned.")));
+
+		const store = await BtwHistoryStore.open(artifactsDir);
+		expect(store.getRecords()).toEqual([record("unreadable")]);
+		expect(store.getNotices("unreadable")).toBeUndefined();
+		expect(store.getNotices("orphan")).toBeUndefined();
+	});
+
+	it("does not place a new topic's notices with a vanished record's leftover notices file", async () => {
+		const historyDir = path.join(artifactsDir, "btw-history");
+		await Bun.write(path.join(historyDir, "entry-reused.notices"), JSON.stringify(notices("Stale.")));
+		const store = await BtwHistoryStore.open(artifactsDir);
+		await store.upsert(record("reused"));
+
+		expect(await Bun.file(path.join(historyDir, "entry-reused.notices")).exists()).toBe(false);
+		expect(store.getNotices("reused")).toBeUndefined();
+		expect((await BtwHistoryStore.open(artifactsDir)).getNotices("reused")).toBeUndefined();
+	});
+
+	it("deletes a topic's notices file with the topic when its session is deleted", async () => {
+		const manager = SessionManager.create(directory, path.join(directory, "sessions"));
+		manager.appendMessage({ role: "user", content: "Main task", timestamp: 1 });
+		await manager.ensureOnDisk();
+		const sessionFile = manager.getSessionFile();
+		const sessionArtifacts = manager.getArtifactsDir();
+		if (!sessionFile || !sessionArtifacts) throw new Error("Expected a persisted session");
+		const store = await BtwHistoryStore.open(sessionArtifacts);
+		await store.upsert(record("doomed"), notices("Build with ninja."));
+		const noticesPath = path.join(sessionArtifacts, "btw-history", "entry-doomed.notices");
+		const recordPath = path.join(sessionArtifacts, "btw-history", "entry-doomed.json");
+		// Precondition: the topic and its notices are on disk.
+		expect([await Bun.file(recordPath).exists(), await Bun.file(noticesPath).exists()]).toEqual([true, true]);
+		await manager.close();
+
+		await SessionManager.deleteSessionFile(sessionFile);
+		expect([await Bun.file(recordPath).exists(), await Bun.file(noticesPath).exists()]).toEqual([false, false]);
 	});
 
 	it("captures streaming snapshots before queued writes and keeps old views stable", async () => {

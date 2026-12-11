@@ -77,6 +77,8 @@ function makeHost(tools: readonly TtsrTool[] = []): CoordinatorHostBundle {
 		scheduleAgentContinue,
 		hasDrainableQueuedMessages: hasQueuedMessages,
 		promptGeneration: () => 0,
+		persistAppendedMessage: vi.fn(),
+		recordDroppedTurn: vi.fn(),
 	} as unknown as TtsrCoordinatorHost;
 	return {
 		host,
@@ -711,5 +713,8 @@ describe("TTSR interrupt retry", () => {
 		expect(finalMessages[1]).toBe(queuedFollowUp);
 		expect(finalMessages[2]).toMatchObject({ role: "custom", customType: "ttsr-injection" });
 		expect(scheduleAgentContinue).toHaveBeenCalledTimes(1);
+		expect(host.recordDroppedTurn).toHaveBeenCalledTimes(2);
+		expect(host.recordDroppedTurn).toHaveBeenCalledWith(interrupted);
+		expect(host.recordDroppedTurn).toHaveBeenCalledWith(abortedTail);
 	});
 });

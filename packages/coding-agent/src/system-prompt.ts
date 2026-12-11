@@ -950,6 +950,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 			: logger.time("resolveActiveRepoContext", () => resolveActiveRepoContext(resolvedCwd));
 	// "none" (explicit off — and every subagent and print run) omits the block and skips the file lookup.
 	const bundledPersonality = personality === "none" ? "" : PERSONALITY_SPECS[personality].trim();
+	// This text is outside compared instruction sections. A late read cannot be replayed as a section notice.
 	const personalityPromise: Promise<string> =
 		personality === "none"
 			? Promise.resolve("")
@@ -988,7 +989,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		withDeadline("loadSkills", skillsPromise, prepDefaults.skills),
 		withDeadline("buildWorkspaceTree", workspaceTreePromise, prepDefaults.workspaceTree),
 		withDeadline("resolveActiveRepoContext", activeRepoContextPromise, prepDefaults.activeRepoContext),
-		withDeadline("loadPersonalityOverride", personalityPromise, bundledPersonality),
+		personalityPromise,
 	]);
 	clearTimeout(deadlineTimer);
 	const agentsMdFiles = noContextFiles

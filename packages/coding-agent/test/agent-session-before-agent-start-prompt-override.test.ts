@@ -43,6 +43,7 @@ function createSession(
 				return beforeAgentStart();
 			},
 			emit: async () => undefined,
+			hasHandlersThatMaySwitchModel: () => true,
 		} as unknown as ExtensionRunner,
 		rebuildSystemPrompt: async () => ({ systemPrompt: [rebuiltBase] }),
 	});

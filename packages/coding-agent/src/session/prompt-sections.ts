@@ -18,7 +18,7 @@ export type PromptSectionKind = "heading" | "file" | "skills" | "preamble" | "ta
 
 /** Whether `value` names a {@link PromptSectionKind}. */
 export function isPromptSectionKind(value: unknown): value is PromptSectionKind {
-	return value === "heading" || value === "file" || value === "skills" || value === "preamble";
+	return value === "heading" || value === "file" || value === "skills" || value === "preamble" || value === "tag";
 }
 
 /** Which section of the instruction texts: its kind, its name, and which of the sections of that name it is. */
@@ -64,7 +64,8 @@ const CRITICAL_CLOSE = "</critical>";
 const REPO_RULES_OPEN = "<repo-rules>";
 const REPO_RULES_CLOSE = "</repo-rules>";
 const SKILLS_OPEN = "<skills>";
-const SKILLS_CLOSE = "</skills>";
+const TEMPLATE_TAG_OPENS: readonly string[] = [SKILLS_OPEN, "<generic-rules>", "<domain-rules>"];
+const PROJECT_TAG_OPENS: readonly string[] = ["<dir-context>"];
 
 /** The skills list's section: a prompt holds one at most. */
 export const SKILLS_SECTION: PromptSectionRef = { kind: "skills", name: SKILLS_OPEN, ordinal: 1 };
@@ -164,6 +165,24 @@ function addContextFiles(list: SectionList, lines: readonly string[], end: numbe
 			path = match[1];
 			start = index;
 		}
+	}
+}
+
+/** Adds complete instruction tag sections in their prompt order. */
+function addTagSections(
+	list: SectionList,
+	lines: readonly string[],
+	opens: readonly string[],
+	from: number,
+	end: number,
+): void {
+	for (let index = from; index < end; index++) {
+		const open = lines[index];
+		if (!opens.includes(open)) continue;
+		const close = lineIndex(lines, `</${open.slice(1)}`, index + 1, end);
+		if (close < 0) continue;
+		list.add(open === SKILLS_OPEN ? "skills" : "tag", open, lines, index, close + 1);
+		index = close;
 	}
 }
 
@@ -270,12 +289,8 @@ export function promptSections(
 	}
 	if (template !== undefined && !template.startsWith(PROJECT_BLOCK_START)) {
 		const lines = template.split("\n");
-		const open = lineIndex(lines, SKILLS_OPEN, 0);
-		const close = open < 0 ? -1 : lineIndex(lines, SKILLS_CLOSE, open + 1);
-		if (close >= 0) {
-			list.enterBlock(0, lines);
-			list.add("skills", SKILLS_OPEN, lines, open, close + 1);
-		}
+		list.enterBlock(0, lines);
+		addTagSections(list, lines, TEMPLATE_TAG_OPENS, 0, lines.length);
 	}
 	const projectIndex = blocks.findIndex(block => block.startsWith(PROJECT_BLOCK_START));
 	if (projectIndex >= 0) {
@@ -284,6 +299,8 @@ export function promptSections(
 		if (frame) {
 			list.enterBlock(projectIndex, lines);
 			addContextFiles(list, lines, frame.contextEnd);
+			const afterContextFiles = lines.lastIndexOf(REPO_RULES_CLOSE, frame.contextEnd - 1) + 1;
+			addTagSections(list, lines, PROJECT_TAG_OPENS, afterContextFiles, frame.contextEnd);
 			addAppendedText(list, lines, frame.criticalEnd + 1);
 		}
 	}

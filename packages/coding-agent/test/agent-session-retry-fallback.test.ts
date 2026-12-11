@@ -30,7 +30,11 @@ import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensi
 import { USER_INTERRUPT_LABEL, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { CONTINUE_REMINDER_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-context";
-import { cfgPersonality, cfgRetryUsageReservePolicy } from "@oh-my-pi/pi-coding-agent/session/settings";
+import {
+	cfgPersonality,
+	cfgRetryEnabled,
+	cfgRetryUsageReservePolicy,
+} from "@oh-my-pi/pi-coding-agent/session/settings";
 import { computerTurnInFlight, registerComputerController } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
 import { editVariantForModel } from "@oh-my-pi/pi-coding-agent/utils/edit-mode";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -65,7 +69,7 @@ import {
 	thinkingLoopErrorStream,
 } from "./helpers/retry-fallback-harness";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { createCodexProviderStreamError } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
@@ -1157,11 +1161,13 @@ describe("AgentSession retry fallback", () => {
 		expect(sel(session.model!)).toBe(MINI);
 		expect(stats.rebuilds).toBe(0);
 		expect(contexts.map(context => context.systemPrompt)).toEqual([[`model:${SONNET}`], [`model:${SONNET}`]]);
-		// A deliberate switch after the hop compares against the model the prompt describes, so it
-		// still renders the fallback's policy.
+		// Selecting the serving fallback keeps the prompt; moving requests to another model renders its policy.
 		await session.setModel(bundled(MINI));
+		expect(stats.rebuilds).toBe(0);
+		expect(session.agent.state.systemPrompt).toEqual([`model:${SONNET}`]);
+		await session.setModel(bundled(GPT4O));
 		expect(stats.rebuilds).toBe(1);
-		expect(session.agent.state.systemPrompt).toEqual([`model:${MINI}`]);
+		expect(session.agent.state.systemPrompt).toEqual([`model:${GPT4O}`]);
 	});
 
 	// The hop kept the primary's prompt, but a rebuild while on the fallback (memory recall, a tool
@@ -2671,13 +2677,14 @@ describe("AgentSession retry fallback", () => {
 		expect(requested).toEqual([SONNET]);
 	});
 
-	it("rechecks fail-closed usage health when prompt setup changes the model", async () => {
+	it("checks fail-closed usage health on the model prompt setup switches to", async () => {
 		const setupTarget = bundled("anthropic/claude-sonnet-4-6");
 		const { health, checks } = spyReserveForModel(h, setupTarget.id);
 		const created = Promise.withResolvers<AgentSession>();
 		const extensionRunner = {
 			emit: vi.fn().mockResolvedValue(undefined),
 			hasHandlers: vi.fn().mockReturnValue(false),
+			hasHandlersThatMaySwitchModel: () => true,
 			emitBeforeAgentStart: vi.fn(async () => {
 				const target = await created.promise;
 				await target.setModelTemporary(setupTarget, undefined, { ephemeral: true });
@@ -2689,10 +2696,9 @@ describe("AgentSession retry fallback", () => {
 
 		await session.prompt("Change models during setup");
 
-		// The run's route hook reads the usage once more: the fail-closed reserve passes over the only candidate, so the
-		// run ends with the route stop `no_route` before any pre-call check or request.
-		expect(health).toHaveBeenCalledTimes(2);
-		expect(checks).toEqual(["claude-sonnet-4-5", setupTarget.id]);
+		// The route hook checks the prepared model and refuses before any pre-call check or request.
+		expect(health).toHaveBeenCalledTimes(1);
+		expect(checks).toEqual([setupTarget.id]);
 		expect(session.lastRouteStop?.code).toBe("no_route");
 		expect(requested).toEqual([]);
 	});
@@ -4173,6 +4179,7 @@ describe("AgentSession retry fallback", () => {
 			emit: vi.fn().mockResolvedValue(undefined),
 			emitBeforeAgentStart: vi.fn().mockResolvedValue(undefined),
 			hasHandlers: vi.fn((eventType: string) => eventType === "session_stop"),
+			hasHandlersThatMaySwitchModel: () => false,
 			emitSessionStop: vi.fn((event: { last_assistant_message?: AssistantMessage }) => {
 				stops.push({ requests: run.requested.length, last: event.last_assistant_message });
 				return Promise.resolve(undefined);
@@ -5776,5 +5783,438 @@ describe("AgentSession retry fallback", () => {
 
 		expect(routes).toContain("openrouter/z-ai/glm-4.7@chutes");
 		expect(lastAssistant(session).stopReason).not.toBe("error");
+	});
+	describe("a continued run that the usage check refuses under fail-closed", () => {
+		const { fallback } = h;
+		const HARD_ERROR: MockResponse = { throw: "unrecoverable model quirk" };
+		const DENIAL = "OAuth authentication is currently not allowed for this organization.";
+		const ACCOUNT_POLICY_DENIAL: MockResponse = { stopReason: "error", errorMessage: DENIAL };
+		const NO_ROUTE = `No model this turn can use may serve it: ${SONNET} and the models of its chain are passed over by the turn (spent usage, a usage reserve the policy keeps, a model the turn holds back), and none is cooling, so the turn ends without a request.`;
+		const HARD_FAILURE = String(HARD_ERROR.throw);
+		type Summary = [role: string, stopReason: string | null, errorMessage: string | null];
+		const summary = (message: AgentMessage): Summary => [
+			message.role,
+			"stopReason" in message ? (message.stopReason ?? null) : null,
+			"errorMessage" in message ? (message.errorMessage ?? null) : null,
+		];
+
+		/**
+		 * Usage health that reports reserve for `reserveModelId` from its second read on. Its first read is the route
+		 * choice after the primary's failure, which under `fail-closed` passes over a fallback at its reserve (sami
+		 * 50581373): the account reaches the reserve after the walk chose the fallback, before the retry's own check.
+		 */
+		function spyReserveForModel(reserveModelId: string): void {
+			let reads = 0;
+			vi.spyOn(authStorage.health, "model").mockImplementation(async (_provider, options) =>
+				usageHealthReport(options?.modelId === reserveModelId && reads++ > 0),
+			);
+		}
+
+		/** What the session leaves from here on: its run and retry events, the state's messages, the file's message entries. */
+		function observe(target: AgentSession, sessionManager: SessionManager) {
+			const trace: string[] = [];
+			target.subscribe(event => {
+				if (event.type === "agent_start" || event.type === "auto_retry_start" || event.type === "auto_retry_end") {
+					trace.push(event.type);
+				}
+			});
+			return {
+				trace,
+				state: () => target.messages.map(summary),
+				entries: () =>
+					sessionManager.getEntries().flatMap(entry => (entry.type === "message" ? [summary(entry.message)] : [])),
+			};
+		}
+
+		/** An extension whose `before_agent_start` handler appends a block, keeps the model and records each reason. */
+		async function guideExtension(sessionManager: SessionManager, reasons: string[]): Promise<ExtensionRunner> {
+			const runtime = new ExtensionRuntime();
+			const extension = await loadExtensionFromFactory(
+				pi => {
+					pi.on("before_agent_start", event => {
+						reasons.push(event.reason);
+						return { systemPrompt: [...event.systemPrompt, "Guide."] };
+					});
+				},
+				tempDir.path(),
+				new EventBus(),
+				runtime,
+				"guide",
+			);
+			return new ExtensionRunner([extension], runtime, tempDir.path(), sessionManager, modelRegistry);
+		}
+
+		/** A user follow-up, as the queue holds it. */
+		const userFollowUp = (): AgentMessage => ({
+			role: "user",
+			content: [{ type: "text", text: "A user follow-up" }],
+			timestamp: Date.now(),
+		});
+
+		/** Queues a user follow-up as the agent's next run ends, after the loop's last read of the queue. */
+		function queueUserFollowUpAtRunEnd(agent: Agent): void {
+			const unsubscribe = agent.subscribe(event => {
+				if (event.type !== "agent_end") return;
+				unsubscribe();
+				agent.followUp(userFollowUp());
+			});
+		}
+
+		it.each([{ handler: "no before_agent_start handler" }, { handler: "a before_agent_start handler" }])(
+			"refuses an automatic retry at its route boundary before any request, leaving no reply, with $handler",
+			async ({ handler }) => {
+				spyReserveForModel("gpt-4o-mini");
+				const sessionManager = SessionManager.inMemory();
+				const reasons: string[] = [];
+				const extensionRunner =
+					handler === "a before_agent_start handler" ? await guideExtension(sessionManager, reasons) : undefined;
+				// The walk takes the chain's only fallback while its account is healthy; it reaches the reserve before the
+				// retry's run chooses its route (see spyReserveForModel).
+				const { session, requested, events } = fallback({
+					chains: [MINI],
+					settings: FAIL_CLOSED,
+					respond: { [SONNET]: ACCOUNT_POLICY_DENIAL },
+					session: { sessionManager, extensionRunner },
+				});
+				const seen = observe(session, sessionManager);
+
+				await turn(session, "Fail on the primary");
+
+				expect(requested).toEqual([SONNET]);
+				// sami 50581373 and 7aa98165: the retry's run chooses its route once, at its boundary, through the router,
+				// which under fail-closed admits no route at its reserve. The run starts and stops with the router's
+				// `no_route` stop before any request; no route is installed, so no `retry_fallback_applied` is announced.
+				expect(events("retry_fallback_applied").map(event => event.to)).toEqual([]);
+				expect(seen.trace).toEqual(["agent_start", "auto_retry_start", "agent_start", "auto_retry_end"]);
+				expect(events("auto_retry_end")).toMatchObject([{ success: false, finalError: NO_ROUTE }]);
+				expect(session.lastRouteStop).toEqual({
+					code: "no_route",
+					reason: NO_ROUTE,
+					route: SONNET,
+					retryable: false,
+				});
+				expect(seen.state()).toEqual([["user", null, null]]);
+				expect(seen.entries()).toEqual([
+					["user", null, null],
+					["assistant", "error", DENIAL],
+				]);
+				expect(reasons).toEqual(extensionRunner ? ["prompt"] : []);
+			},
+		);
+
+		it("refuses an automatic retry at its route boundary and records a waiting user follow-up with the stop, with a before_agent_start handler", async () => {
+			spyReserveForModel("gpt-4o-mini");
+			const sessionManager = SessionManager.inMemory();
+			const reasons: string[] = [];
+			const extensionRunner = await guideExtension(sessionManager, reasons);
+			const { session, requested, events, agent } = fallback({
+				chains: [MINI],
+				settings: FAIL_CLOSED,
+				respond: { [SONNET]: ACCOUNT_POLICY_DENIAL },
+				session: { sessionManager, extensionRunner },
+			});
+			const seen = observe(session, sessionManager);
+			// sami 7aa98165 makes the old queued-follow-up assertion moot: a route stop records every waiting input
+			// with the stopped run instead of leaving it to another run the same stop would end.
+			queueUserFollowUpAtRunEnd(agent);
+
+			await turn(session, "Fail on the primary");
+
+			expect(requested).toEqual([SONNET]);
+			expect(events("retry_fallback_applied").map(event => event.to)).toEqual([]);
+			expect(seen.trace).toEqual(["agent_start", "auto_retry_start", "agent_start", "auto_retry_end"]);
+			expect(events("auto_retry_end")).toMatchObject([{ success: false, finalError: NO_ROUTE }]);
+			expect(session.lastRouteStop).toEqual({ code: "no_route", reason: NO_ROUTE, route: SONNET, retryable: false });
+			expect(seen.state()).toEqual([
+				["user", null, null],
+				["user", null, null],
+			]);
+			expect(seen.entries()).toEqual([
+				["user", null, null],
+				["assistant", "error", DENIAL],
+				["user", null, null],
+			]);
+			expect(reasons).toEqual(["prompt", "prompt"]);
+			expect(agent.peekFollowUpQueue()).toHaveLength(0);
+		});
+
+		it("refuses an automatic retry after its turn's preparation ended at its route boundary, leaving no reply, with no before_agent_start handler", async () => {
+			spyReserveForModel("gpt-4o-mini");
+			const { session, sessionManager, settings, requested, events } = fallback({
+				chains: [MINI],
+				settings: { ...FAIL_CLOSED, "retry.enabled": false },
+				respond: { [SONNET]: [HARD_ERROR, ACCOUNT_POLICY_DENIAL] },
+			});
+			await turn(session, "Fail without a retry");
+			cfgRetryEnabled.override(settings, true);
+			const seen = observe(session, sessionManager);
+
+			// The manual retry ends its preparation before the automatic retry starts. sami 7aa98165 chooses the
+			// route before that retry prepares a wake, and 50581373 refuses the newly reserved fallback there.
+			const retryEnded = untilEvent(session, event => event.type === "auto_retry_end");
+			expect(await session.retry()).toBe(true);
+			await withTimeout(retryEnded, 4_000, "The retry did not end");
+			await session.waitForIdle();
+
+			expect(requested).toEqual([SONNET, SONNET]);
+			expect(events("retry_fallback_applied").map(event => event.to)).toEqual([]);
+			expect(seen.trace).toEqual(["agent_start", "auto_retry_start", "agent_start", "auto_retry_end"]);
+			expect(events("auto_retry_end")).toMatchObject([{ success: false, finalError: NO_ROUTE }]);
+			expect(session.lastRouteStop).toEqual({ code: "no_route", reason: NO_ROUTE, route: SONNET, retryable: false });
+			expect(seen.state()).toEqual([["user", null, null]]);
+			expect(seen.entries()).toEqual([
+				["user", null, null],
+				["assistant", "error", HARD_FAILURE],
+				["assistant", "error", DENIAL],
+			]);
+		});
+
+		it("refuses an automatic retry after its turn's preparation ended at its route boundary before its wake, with a before_agent_start handler", async () => {
+			spyReserveForModel("gpt-4o-mini");
+			const sessionManager = SessionManager.inMemory();
+			const reasons: string[] = [];
+			const extensionRunner = await guideExtension(sessionManager, reasons);
+			const { session, settings, requested, events } = fallback({
+				chains: [MINI],
+				settings: { ...FAIL_CLOSED, "retry.enabled": false },
+				respond: { [SONNET]: [HARD_ERROR, ACCOUNT_POLICY_DENIAL] },
+				session: { sessionManager, extensionRunner },
+			});
+			await turn(session, "Fail without a retry");
+			cfgRetryEnabled.override(settings, true);
+			const seen = observe(session, sessionManager);
+
+			const retryEnded = untilEvent(session, event => event.type === "auto_retry_end");
+			expect(await session.retry()).toBe(true);
+			await withTimeout(retryEnded, 4_000, "The retry did not end");
+			await session.waitForIdle();
+
+			// The old after-wake refusal is moot under sami 7aa98165/50581373: this route choice precedes the wake
+			// and finds no admissible route, so it ends without preparing or sending another request.
+			expect(requested).toEqual([SONNET, SONNET]);
+			expect(reasons).toEqual(["prompt", "wake"]);
+			expect(seen.trace).toEqual(["agent_start", "auto_retry_start", "agent_start", "auto_retry_end"]);
+			expect(events("auto_retry_end")).toMatchObject([{ success: false, finalError: NO_ROUTE }]);
+			expect(session.lastRouteStop).toEqual({ code: "no_route", reason: NO_ROUTE, route: SONNET, retryable: false });
+			expect(seen.state()).toEqual([["user", null, null]]);
+			expect(seen.entries()).toEqual([
+				["user", null, null],
+				["assistant", "error", HARD_FAILURE],
+				["assistant", "error", DENIAL],
+			]);
+		});
+
+		it("stops an automatic retry at its route boundary and records a waiting user follow-up with that stop", async () => {
+			spyReserveForModel("gpt-4o-mini");
+			const sessionManager = SessionManager.inMemory();
+			const reasons: string[] = [];
+			const extensionRunner = await guideExtension(sessionManager, reasons);
+			const { session, settings, requested, agent, events } = fallback({
+				chains: [MINI],
+				settings: { ...FAIL_CLOSED, "retry.enabled": false },
+				respond: { [SONNET]: [HARD_ERROR, ACCOUNT_POLICY_DENIAL] },
+				session: { sessionManager, extensionRunner },
+			});
+			await turn(session, "Fail without a retry");
+			cfgRetryEnabled.override(settings, true);
+			const seen = observe(session, sessionManager);
+			// Queued while the automatic retry the manual retry's failure schedules waits out its backoff, when no
+			// drain can start.
+			const unsubscribe = session.subscribe(event => {
+				if (event.type !== "auto_retry_start") return;
+				unsubscribe();
+				agent.followUp(userFollowUp());
+			});
+
+			const retryEnded = untilEvent(session, event => event.type === "auto_retry_end");
+			expect(await session.retry()).toBe(true);
+			await withTimeout(retryEnded, 4_000, "The retry did not end");
+			await session.waitForIdle();
+
+			// sami 7aa98165 makes the old after-wake refusal/queued-follow-up assertions moot: the stopped run records
+			// waiting input, without a request or another error reply. 50581373 passes over the reserved fallback.
+			expect(requested).toEqual([SONNET, SONNET]);
+			expect(reasons).toEqual(["prompt", "wake", "prompt"]);
+			expect(seen.trace).toEqual(["agent_start", "auto_retry_start", "agent_start", "auto_retry_end"]);
+			expect(events("auto_retry_end")).toMatchObject([{ success: false, finalError: NO_ROUTE }]);
+			expect(session.lastRouteStop).toEqual({ code: "no_route", reason: NO_ROUTE, route: SONNET, retryable: false });
+			expect(seen.state()).toEqual([
+				["user", null, null],
+				["user", null, null],
+			]);
+			expect(seen.entries().filter(([, stopReason]) => stopReason === "error")).toEqual([
+				["assistant", "error", HARD_FAILURE],
+				["assistant", "error", DENIAL],
+			]);
+			expect(seen.entries().at(-1)).toEqual(["user", null, null]);
+			expect(agent.peekFollowUpQueue()).toHaveLength(0);
+		});
+
+		it("stops the drain after refusing a drain of agent-only follow-ups at the model call, after its wake, leaving the next follow-up queued", async () => {
+			let useReserve = false;
+			vi.spyOn(authStorage.health, "model").mockImplementation(async () => usageHealthReport(useReserve));
+			const sessionManager = SessionManager.inMemory();
+			const reasons: string[] = [];
+			const extensionRunner = await guideExtension(sessionManager, reasons);
+			const { session, requested, agent } = fallback({
+				settings: FAIL_CLOSED,
+				session: { sessionManager, extensionRunner },
+			});
+			await turn(session, "Answer once");
+			const seen = observe(session, sessionManager);
+			useReserve = true;
+
+			// Two agent notes, one batch each. The first batch's wake could switch the model, so step 4 refuses its run;
+			// the refusal holds the queue, so no drain delivers the second note and no second error turn appears.
+			agent.followUp({
+				role: "developer",
+				content: [{ type: "text", text: "A first agent note" }],
+				attribution: "agent",
+				timestamp: Date.now(),
+				synthetic: true,
+			});
+			await session.followUp("A second agent note", undefined, { synthetic: true });
+			await session.waitForIdle();
+
+			expect(requested).toEqual([SONNET]);
+			expect(reasons).toEqual(["prompt", "wake"]);
+			expect(seen.trace).toEqual(["agent_start"]);
+			// sami c91f4bff accepts a dequeued batch only at provider start. Step 4 refuses before that boundary:
+			// the first note is restored, not recorded, while the second remains queued.
+			expect(seen.state().map(([role]) => role)).toEqual(["user", "assistant", "assistant"]);
+			expect(seen.state().filter(([, stopReason]) => stopReason === "error")).toEqual([
+				["assistant", "error", expect.stringContaining("Usage preflight blocked: ")],
+			]);
+			expect(seen.entries().filter(([, stopReason]) => stopReason === "error")).toHaveLength(1);
+			expect(agent.peekFollowUpQueue()).toHaveLength(2);
+		});
+
+		it("refuses a continuation that an empty reply schedules inside the prompt's turn before it dispatches, leaving no turn", async () => {
+			let useReserve = false;
+			vi.spyOn(authStorage.health, "model").mockImplementation(async () => usageHealthReport(useReserve));
+			const { session, sessionManager, requested } = fallback({
+				settings: FAIL_CLOSED,
+				respond: () => {
+					// An empty reply schedules a continuation once it lands.
+					useReserve = true;
+					return { content: [], stopReason: "stop" };
+				},
+			});
+			const seen = observe(session, sessionManager);
+
+			await turn(session, "Retry the empty reply");
+
+			expect(requested).toEqual([SONNET]);
+			expect(seen.trace).toEqual(["agent_start"]);
+			expect(seen.entries().filter(([, stopReason]) => stopReason === "error")).toEqual([]);
+			expect(seen.state().filter(([, stopReason]) => stopReason === "error")).toEqual([]);
+		});
+
+		it("refuses a continuation that an empty reply schedules inside the prompt's turn before it dispatches, leaving no turn and a user follow-up queued, with a before_agent_start handler", async () => {
+			let useReserve = false;
+			vi.spyOn(authStorage.health, "model").mockImplementation(async () => usageHealthReport(useReserve));
+			const sessionManager = SessionManager.inMemory();
+			const reasons: string[] = [];
+			const extensionRunner = await guideExtension(sessionManager, reasons);
+			const { session, requested, agent } = fallback({
+				settings: FAIL_CLOSED,
+				respond: () => {
+					// An empty reply schedules a continuation once it lands.
+					useReserve = true;
+					return { content: [], stopReason: "stop" };
+				},
+				session: { sessionManager, extensionRunner },
+			});
+			const seen = observe(session, sessionManager);
+			// The continuation runs from its nudge, so its first request takes no follow-up: the open turn's
+			// preparation governs it, and nothing can switch its model.
+			queueUserFollowUpAtRunEnd(agent);
+
+			await turn(session, "Retry the empty reply");
+
+			expect(requested).toEqual([SONNET]);
+			expect(reasons).toEqual(["prompt"]);
+			expect(seen.trace).toEqual(["agent_start"]);
+			expect(seen.entries().filter(([, stopReason]) => stopReason === "error")).toEqual([]);
+			expect(seen.state().filter(([, stopReason]) => stopReason === "error")).toEqual([]);
+			expect(agent.peekFollowUpQueue()).toHaveLength(1);
+		});
+
+		it("refuses a drain of agent-only follow-ups before it dispatches, leaving no turn, with no before_agent_start handler", async () => {
+			let useReserve = false;
+			vi.spyOn(authStorage.health, "model").mockImplementation(async () => usageHealthReport(useReserve));
+			const { session, sessionManager, requested } = fallback({ settings: FAIL_CLOSED });
+			await turn(session, "Answer once");
+			const seen = observe(session, sessionManager);
+			useReserve = true;
+
+			// The drain delivers the agent's own note alone: no preparation of its can change the model.
+			await session.followUp("An agent note", undefined, { synthetic: true });
+			await session.waitForIdle();
+
+			expect(requested).toEqual([SONNET]);
+			expect(seen.trace).toEqual([]);
+			expect(seen.entries().filter(([, stopReason]) => stopReason === "error")).toEqual([]);
+			expect(seen.state().filter(([, stopReason]) => stopReason === "error")).toEqual([]);
+		});
+
+		it("refuses a drain of a user follow-up before it dispatches, leaving no turn and the follow-up queued, when nothing can switch the model", async () => {
+			let useReserve = false;
+			vi.spyOn(authStorage.health, "model").mockImplementation(async () => usageHealthReport(useReserve));
+			const { session, sessionManager, requested, agent } = fallback({ settings: FAIL_CLOSED });
+			await turn(session, "Answer once");
+			const seen = observe(session, sessionManager);
+			useReserve = true;
+
+			// No before_agent_start handler and no prewalk move: the follow-up's preparation cannot change the model.
+			await session.followUp("A user follow-up");
+			await session.waitForIdle();
+
+			expect(requested).toEqual([SONNET]);
+			expect(seen.trace).toEqual([]);
+			expect(seen.state().map(([role]) => role)).toEqual(["user", "assistant"]);
+			expect(seen.entries().map(([role]) => role)).toEqual(["user", "assistant"]);
+			expect(agent.peekFollowUpQueue()).toHaveLength(1);
+		});
+
+		it("refuses a drain of a user follow-up at step 4 after a first check that only holds, and keeps the queue blocked, when a before_agent_start handler that keeps the model could switch it", async () => {
+			// Once armed: reserve for the drain's first check, healthy for the run's route choice, reserve at the model call.
+			let armed = false;
+			const reads: string[] = [];
+			vi.spyOn(authStorage.health, "model").mockImplementation(async (_provider, options) => {
+				if (!armed) return usageHealthReport(false);
+				reads.push(String(options?.modelId));
+				return usageHealthReport(reads.length !== 2);
+			});
+			const sessionManager = SessionManager.inMemory();
+			const reasons: string[] = [];
+			const extensionRunner = await guideExtension(sessionManager, reasons);
+			const { session, requested, agent } = fallback({
+				settings: FAIL_CLOSED,
+				session: { sessionManager, extensionRunner },
+			});
+			await turn(session, "Answer once");
+			const seen = observe(session, sessionManager);
+			armed = true;
+
+			// The handler could switch the model, so the drain's first check only holds before the dequeue: its reserve
+			// answer neither refuses the run nor marks the route checked. The run's route hook admits the route, and step 4
+			// checks it afresh after the first follow-up's preparation and refuses it: the run ends in one error turn,
+			// "Usage preflight blocked: reserve reached for …". No request goes out, and the refusal blocks the queue as
+			// 54e755b0's check does: no drain takes the second follow-up.
+			await session.followUp("A first user follow-up");
+			await session.followUp("A second user follow-up");
+			await session.waitForIdle();
+
+			expect(requested).toEqual([SONNET]);
+			expect(reads).toEqual(["claude-sonnet-4-5", "claude-sonnet-4-5", "claude-sonnet-4-5"]);
+			expect(reasons).toEqual(["prompt", "prompt"]);
+			expect(seen.trace).toEqual(["agent_start"]);
+			expect(seen.state().filter(([, stopReason]) => stopReason === "error")).toEqual([
+				["assistant", "error", expect.stringContaining(`Usage preflight blocked: reserve reached for ${SONNET}`)],
+			]);
+			expect(seen.entries().filter(([, stopReason]) => stopReason === "error")).toHaveLength(1);
+			expect(agent.peekFollowUpQueue()).toHaveLength(1);
+		});
 	});
 });

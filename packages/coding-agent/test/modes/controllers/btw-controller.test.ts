@@ -5,6 +5,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
+import type { SideConversationNotices } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { BtwController } from "@oh-my-pi/pi-coding-agent/modes/controllers/btw-controller";
 import { cfgBtwInject } from "@oh-my-pi/pi-coding-agent/modes/settings";
@@ -16,6 +17,7 @@ import { Shell, type TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import { replaceTabs } from "@oh-my-pi/pi-coding-agent/utils/text-width";
 import { jsx, type UiNode } from "@oh-my-pi/pi-tui";
+import * as atomicFile from "@oh-my-pi/pi-coding-agent/utils/atomic-file";
 import { withTimeout } from "@oh-my-pi/pi-utils";
 import {
 	btwShellMembers,
@@ -33,12 +35,15 @@ import { createTestSession, disposeTestSessions } from "../../helpers/t-agent-se
 interface TurnArgs {
 	promptText: string;
 	promptImages?: ImageContent[];
+	topicId?: string;
+	notices?: SideConversationNotices;
 	onTextDelta?: (delta: string) => void;
 	signal?: AbortSignal;
 }
 interface TurnResult {
 	replyText: string;
 	assistantMessage: AssistantMessage;
+	notices?: SideConversationNotices;
 }
 type Turn = Mock<(args: TurnArgs) => Promise<TurnResult>>;
 type Session = InteractiveModeContext["session"];
@@ -768,6 +773,154 @@ describe("BtwController", () => {
 			expect(copy).toHaveBeenCalledWith("Saved side answer");
 			expect(panel.text(120)).toContain("Copied");
 		});
+	});
+
+	it("saves the notices a turn sent beside its topic and hands them to the topic's next turn after a restart", async () => {
+		const directory = await fs.mkdtemp(path.join(os.tmpdir(), "omp-btw-notices-controller-"));
+		const manager = SessionManager.create(directory, directory);
+		const sent: SideConversationNotices = {
+			promptDigest: "prompt-digest",
+			baseLength: 1,
+			baseEntryId: "main-entry",
+			notices: [
+				{
+					turn: 0,
+					message: {
+						role: "custom",
+						customType: "instruction-section-notice",
+						content: "<system-notice>Build with ninja.</system-notice>",
+						display: false,
+						timestamp: 3,
+					},
+				},
+			],
+		};
+		const calls: TurnArgs[] = [];
+		const ctx = makeCtx(
+			fakeSession(
+				vi.fn(async (args: TurnArgs) => {
+					calls.push(args);
+					return { replyText: "Side answer", assistantMessage: assistantMessage("Side answer"), notices: sent };
+				}),
+			),
+		);
+		ctx.sessionManager = manager;
+		const controller = new BtwController(ctx);
+		const restored = new BtwController(ctx);
+		try {
+			manager.appendMessage({ role: "user", content: "Main task", timestamp: Date.now() });
+			await manager.ensureOnDisk();
+			await controller.start("Side question");
+			await drain();
+			await controller.flush();
+			const artifacts = manager.getArtifactsDir()!;
+			const [topic] = (await BtwHistoryStore.open(artifacts)).getRecords();
+			if (!topic) throw new Error("Expected the saved topic");
+			expect(topic.status).toBe("complete");
+			const noticesPath = path.join(artifacts, "btw-history", `entry-${topic.id}.notices`);
+			expect(await Bun.file(noticesPath).json()).toEqual(sent);
+			await controller.dispose();
+
+			// A new controller reads the topic from disk, as after a restart, and hands its next turn the saved notices.
+			expect(await restored.startFollowUp(topic.id, "Follow-up question")).toBe(true);
+			await drain();
+			await restored.flush();
+			expect(calls.map(call => [call.topicId, call.notices])).toEqual([
+				[topic.id, undefined],
+				[topic.id, sent],
+			]);
+		} finally {
+			await restored.dispose();
+			await controller.dispose();
+			await manager.flush();
+			await fs.rm(directory, { recursive: true, force: true });
+		}
+	});
+
+	it("retries a failed terminal checkpoint with the notices its turn sent, which the topic's next turn gets after a restart", async () => {
+		const directory = await fs.mkdtemp(path.join(os.tmpdir(), "omp-btw-notices-retry-"));
+		const manager = SessionManager.create(directory, directory);
+		const sent: SideConversationNotices = {
+			promptDigest: "prompt-digest",
+			baseLength: 1,
+			baseEntryId: "main-entry",
+			notices: [
+				{
+					turn: 0,
+					message: {
+						role: "custom",
+						customType: "instruction-section-notice",
+						content: "<system-notice>Build with ninja.</system-notice>",
+						display: false,
+						timestamp: 3,
+					},
+				},
+			],
+		};
+		const calls: TurnArgs[] = [];
+		const answered = Promise.withResolvers<TurnResult>();
+		const ctx = makeCtx(
+			fakeSession(
+				vi.fn(async (args: TurnArgs) => {
+					calls.push(args);
+					if (calls.length === 1) return answered.promise;
+					return { replyText: "Follow-up answer", assistantMessage: assistantMessage("Follow-up answer") };
+				}),
+			),
+		);
+		ctx.sessionManager = manager;
+		const controller = new BtwController(ctx);
+		const restored = new BtwController(ctx);
+		const writeFileAtomically = atomicFile.writeFileAtomically;
+		let unavailable = false;
+		try {
+			manager.appendMessage({ role: "user", content: "Main task", timestamp: Date.now() });
+			await manager.ensureOnDisk();
+			const artifacts = manager.getArtifactsDir()!;
+			const historyDir = path.join(artifacts, "btw-history");
+			vi.spyOn(atomicFile, "writeFileAtomically").mockImplementation(async (file, content, mode) => {
+				if (unavailable && file.startsWith(historyDir)) throw new Error("EACCES: btw history unavailable");
+				return writeFileAtomically(file, content, mode);
+			});
+			await controller.start("Side question");
+			// The question's running checkpoint is on disk; the storage fails before its answer's checkpoint.
+			unavailable = true;
+			answered.resolve({
+				replyText: "Side answer",
+				assistantMessage: assistantMessage("Side answer"),
+				notices: sent,
+			});
+			await drain();
+			await expect(controller.flush()).rejects.toThrow("EACCES");
+			const [topic] = (await BtwHistoryStore.open(artifacts)).getRecords();
+			if (!topic) throw new Error("Expected the running topic");
+			const noticesPath = path.join(historyDir, `entry-${topic.id}.notices`);
+			// Precondition: the failed checkpoint saved neither the answer (the record on disk is still the running one,
+			// which a reader shows as interrupted) nor its notices.
+			expect([topic.status, topic.answer]).toEqual(["interrupted", ""]);
+			expect(await Bun.file(noticesPath).exists()).toBe(false);
+
+			// The storage recovers: the next flush retries the checkpoint, with the notices the turn sent.
+			unavailable = false;
+			await controller.flush();
+			expect(await Bun.file(noticesPath).json()).toEqual(sent);
+			await controller.dispose();
+
+			// A new controller reads the topic from disk, as after a restart, and hands its next turn the saved notices.
+			expect(await restored.startFollowUp(topic.id, "Follow-up question")).toBe(true);
+			await drain();
+			await restored.flush();
+			expect(calls.map(call => [call.topicId, call.notices])).toEqual([
+				[topic.id, undefined],
+				[topic.id, sent],
+			]);
+		} finally {
+			unavailable = false;
+			await restored.dispose();
+			await controller.dispose();
+			await manager.flush();
+			await fs.rm(directory, { recursive: true, force: true });
+		}
 	});
 
 	it("persists cancellation and ignores late output after switching sessions", async () => {

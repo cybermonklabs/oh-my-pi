@@ -3,7 +3,12 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { CONTEXT_NOTES_ENTRY_TYPE } from "../../src/session/context-notes";
-import { type CompactionSummaryMessage, INTERRUPTED_THINKING_MESSAGE_TYPE } from "../../src/session/messages";
+import {
+	type CompactionSummaryMessage,
+	INTERRUPTED_THINKING_MESSAGE_TYPE,
+	kPersistedSessionEntryId,
+	type PersistedAssistantMessage,
+} from "../../src/session/messages";
 import {
 	buildSessionContext,
 	type BuildSessionContextOptions,
@@ -184,6 +189,55 @@ describe("buildSessionContext failed replay tails", () => {
 
 		const failedTool = buildSessionContext(chain(...failedToolTurn), undefined, undefined, transcript).messages;
 		expect(shape(failedTool)).toEqual(["user:go", "assistant:error", "toolResult"]);
+	});
+
+	// The screen finds a reply's block by the stored message object (`/btw` note placement, the in-place `/tree`
+	// rewind), so a display transcript hands out each stored message itself, a failed, stopped or cut-off reply too.
+	it("hands out each stored message itself in transcript mode", () => {
+		const entries = chain(
+			user("go"),
+			assistant("error", text("rejected")),
+			user("again"),
+			assistant("aborted", text("partial")),
+			user("more"),
+			assistant("length", text("cut off")),
+		);
+		const messages = buildSessionContext(entries, undefined, undefined, { transcript: true }).messages;
+		expect(messages).toHaveLength(entries.length);
+		for (const [i, entry] of entries.entries()) {
+			expect(messages[i]).toBe((entry as Extract<SessionEntry, { type: "message" }>).message);
+		}
+	});
+
+	// Retry, bare Resume and drop find a failed, stopped or cut-off reply by its entry id even when a projection
+	// changes its text. The stored message itself is never written to.
+	it("hands out a failed, stopped or cut-off reply as a copy that knows its entry in model context", () => {
+		const failed = assistant("error", text("rejected"));
+		if (failed.role !== "assistant") throw new Error("Expected assistant");
+		failed.continued = true;
+		const entries = chain(
+			user("go"),
+			assistant("aborted", text("partial")),
+			continuity,
+			user("again"),
+			failed,
+			user("more"),
+			assistant("length", text("cut off")),
+			user("next"),
+			assistant("stop", text("done")),
+		);
+		const stored = entries.flatMap(entry =>
+			entry.type === "message" && entry.message.role === "assistant" ? [entry.message] : [],
+		);
+
+		const replies = buildSessionContext(entries).messages.filter(
+			(message): message is PersistedAssistantMessage => message.role === "assistant",
+		);
+
+		expect(replies.map(reply => reply[kPersistedSessionEntryId])).toEqual(["e1", "e4", "e6", undefined]);
+		expect(replies.map((reply, i) => reply === stored[i])).toEqual([false, false, false, true]);
+		expect(replies.map(reply => reply.content)).toEqual(stored.map(message => message.content));
+		for (const message of stored) expect(kPersistedSessionEntryId in message).toBe(false);
 	});
 });
 

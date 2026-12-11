@@ -1044,6 +1044,7 @@ describe("AgentSession retry delay cap", () => {
 			},
 			emitBeforeAgentStart: async () => undefined,
 			hasHandlers: () => false,
+			hasHandlersThatMaySwitchModel: () => false,
 			emitSessionStop: async () => undefined,
 		} as unknown as ExtensionRunner;
 		const { session } = await run({

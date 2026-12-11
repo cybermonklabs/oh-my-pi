@@ -130,6 +130,32 @@ describe("RPC /btw", () => {
 		expect(injects.slice(2)).toEqual([undefined, undefined]);
 	}, 30_000);
 
+	test("saves the notices a turn sent beside its topic and hands them to the topic's next turn", async () => {
+		const { rpc, settled } = await start();
+		const first = await rpc.btw("a notice question");
+		const answered = await settled(first.id);
+		expect(answered.status).toBe("complete");
+		// Reading the history lands the terminal checkpoint, which the record frame comes before.
+		await rpc.getBtwHistory();
+		const sessionFile = (await rpc.getState()).sessionFile!;
+		const noticesPath = path.join(sessionFile.replace(/\.jsonl$/, ""), "btw-history", `entry-${first.id}.notices`);
+		const saved = await Bun.file(noticesPath).json();
+		expect(saved).toMatchObject({
+			promptDigest: "prompt-digest",
+			notices: [{ turn: 0, message: { content: "<system-notice>Build with ninja.</system-notice>" } }],
+		});
+		// The turn was asked under its topic, with no saved notices yet.
+		expect(answered.answer).toBe(`Topic ${first.id} handed null`);
+
+		// The follow-up reads the topic from disk and hands its turn the saved notices.
+		await rpc.btw("another notice question", first.id);
+		const done = await settled(first.id);
+		expect(done.followUps?.[0]).toMatchObject({
+			status: "complete",
+			answer: `Topic ${first.id} handed ${JSON.stringify(saved)}`,
+		});
+	}, 30_000);
+
 	test("one side question runs at a time and can be cancelled", async () => {
 		const { rpc, deltas, slow: startSlow, settled } = await start();
 		const slow = await startSlow();

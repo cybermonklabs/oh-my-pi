@@ -1780,6 +1780,11 @@ export class ExtensionRunner {
 		return false;
 	}
 
+	/** Whether an active handler can change the model during preparation. */
+	hasHandlersThatMaySwitchModel(eventType: string): boolean {
+		return this.hasHandlers(eventType);
+	}
+
 	getMessageRenderer(customType: string): MessageRenderer | undefined {
 		for (const ext of this.extensions) {
 			const renderer = ext.messageRenderers.get(customType);

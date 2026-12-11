@@ -296,6 +296,7 @@ function fakeRunner(handled: string, overrides: Record<string, unknown> = {}): E
 		emit: vi.fn().mockResolvedValue(undefined),
 		emitBeforeAgentStart: vi.fn().mockResolvedValue(undefined),
 		hasHandlers: vi.fn((eventType: string) => eventType === handled),
+		hasHandlersThatMaySwitchModel: vi.fn((eventType: string) => eventType === handled),
 		emitSessionStop: vi.fn().mockResolvedValue(undefined),
 		...overrides,
 	} as unknown as ExtensionRunner;

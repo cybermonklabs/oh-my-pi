@@ -299,6 +299,8 @@ export interface CustomMessage<T = unknown> {
 	excludeFromContext?: boolean;
 	/** Caller correlation id for the input this message came from (an extension's `sendUserInput` `tag`). */
 	tag?: string;
+	/** Durable evidence that a model turn actually took this custom message as input. */
+	startedTurn?: boolean;
 	timestamp: number;
 }
 

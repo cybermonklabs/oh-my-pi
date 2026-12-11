@@ -1013,6 +1013,13 @@ export interface StreamOptions {
 	 * so callers gate it on `isPromptCachePrewarmSupported`.
 	 */
 	prewarm?: boolean;
+	/**
+	 * With a `none` tool choice: the caller declines any tool call the reply makes itself, so the Anthropic Messages
+	 * adapter sends no `tool_choice` (the one the cached messages are keyed on) unless the request as sent, after
+	 * `onPayload`, declares a tool the provider runs itself, which only `tool_choice: none` stops. Other adapters send
+	 * `none` as given.
+	 */
+	toolFreeTurn?: boolean;
 }
 
 /**
@@ -1394,6 +1401,10 @@ export interface AnthropicMessagePayload {
  * Controls an Anthropic request declared, recorded on its response so later
  * requests over the same transcript replay a byte-identical prefix.
  * Written by the Anthropic provider; read by it and by the Agent's inactive-tool lookup.
+ * A failed turn's controls are replayed too: a session rebuild that leaves the
+ * turn out of its context hands it on with the message before it, and the
+ * conversion puts it back where a later turn follows (`getLeftOutTurns` in
+ * `utils/block-symbols`).
  */
 export interface AnthropicRequestControls {
 	/**

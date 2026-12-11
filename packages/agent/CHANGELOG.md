@@ -6,6 +6,8 @@
 
 - `AgentBeforeModelCall` takes a third argument, `AgentModelCall` (`model`, the request's route, and `turnBoundary`, true when the request opens a new turn: no turn open, not the run's first request, and not the rest of the turn the last reply left open, such as a `pause_turn` re-sample (also once the paused reply's tool calls ran), a continuation after an output-limit cut or a soft tool requirement's forced turn, whatever steer or aside joins it); `Agent`'s gate composition passes it to the host gate and to every `addBeforeModelCall` gate. A caller that invokes a gate itself must pass it. A gate that stops at a turn boundary ends the run with the turn's input recorded and no turn left open, so a host can go on in a new run on another route.
 - Removed `PruneResult.undo()` from `pruneToolOutputs` and `pruneSupersededToolResults`; persist `PruneResult.pruned` instead of rolling the prune back when saving it fails.
+- Removed `HandoffFromContextOptions.thinkingLevel`: `generateHandoffFromContext` sends the live request's `streamOptions.reasoning`, `disableReasoning` and `thinkingBudgets`; `generateHandoff` still resolves its `thinkingLevel`
+- `Agent.continue()` takes `AgentContinueOptions`: follow-up wake callers pass `{ followUpWake: { accept, onClaimed } }` instead of flat wake fields; `queuedOnly` remains supported
 
 ### Added
 
@@ -25,6 +27,11 @@
 - Added `errorDisplayMessage` and `errorRetryAfterMs` to proxy error events, keeping shown diagnostics and header retry timing separate from provider text ([#17656](https://github.com/can1357/oh-my-pi/pull/17656) by [@sjawhar](https://github.com/sjawhar))
 - Added `PruneResult.pruned`, a list of exported `ToolResultPrune` records (each blanked tool result's entry id, notice, and `prunedAt`), and `blankToolResult()`, which applies one record to a loaded copy of its tool result.
 - Added `AgentOptions.imagePlaceholder`, `Agent.imagePlaceholderFor()` and `TokenizerOptions.imagePlaceholder` so image-block counts follow the text a request sends instead of pixels.
+- Added `AgentLoopConfig.onToolFreeTurn` and `Agent.toolFreeTurn` so hosts can suppress work triggered by streamed tool calls during a turn that accepts no tools
+- Added `Agent.lastTurnToolChoice` and `AgentContinueOptions.toolChoice` so an empty-turn retry keeps its original tool choice ahead of queued directives
+- Added `Agent.sentToolDefinition()`, `Agent.restoreSentToolDefinitions()` and `SentToolDefinitions.get()` for restoring the exact tool definitions a resumed conversation declared
+- Added `Agent.onEmptyQueuedMessageDequeue` for releasing preparation state when before-dequeue hooks leave no accepted batch, and `Agent.peekNextQueuedBatch()` for previewing the next delivery unit
+- Added `CustomMessage.startedTurn` and `CustomMessageEntry.startedTurn` to retain durable turn-start evidence through compaction entry projection
 
 ### Changed
 
@@ -34,6 +41,11 @@
 
 - Compaction summaries and native OpenAI history serialize tool arguments nested past the native JSON writer's stack.
 - Image token estimates validate optional resolution hints on unchecked image blocks, while blocked images keep their placeholder-text charge.
+- Tool-free turns on Messages keep the tool inventory for cache reuse, decline every client tool call, start no argument previews or speculation, and make at most one hard-none continuation after a tool-call ending or an output-limit cut after a call
+- Handoff requests mirror live thinking settings, preserve cached tools, discard stray tool calls and use one hard-none continuation on Messages when a reply ends on a tool call; auto-only refusals keep their bounded retry behavior
+- Provider-native compaction with thinking off now forwards `disableReasoning`, rather than reusing the effort earlier requests left in force
+- A context hook that changes the model and thinking settings cannot pair the previous model with the new reasoning, budgets or tier: the request captures them together before the hook
+- Restored failed turns contribute their tool declarations, and omitted-reply provenance survives core message projection and append-only fingerprinting
 - Counting a tool call whose arguments nest more than 40,000 levels deep (a resumed session can hold one) no longer fails with `Maximum call stack size exceeded`, which failed the first prompt after the resume, each turn's end, compaction and every context-usage reading
 - With `provider.appendOnlyContext` on, a request no longer fails with `Maximum call stack size exceeded` when the conversation holds a tool call whose arguments nest more than 40,000 levels deep
 - With full message-content capture on, a request whose history holds a tool call or result nested more than about 40,000 levels deep no longer fails with `Maximum call stack size exceeded` while its input messages are recorded, nor spends 1.5 s or more on each request recording them, and a tool span records such a tool call's arguments and result as JSON instead of `[object Object]`

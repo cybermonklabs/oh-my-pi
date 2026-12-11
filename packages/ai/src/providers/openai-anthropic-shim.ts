@@ -134,6 +134,7 @@ export function streamOpenAIAnthropicShim(
 					thinkingBudgetTokens: thinkingBudget,
 					reasoning: config.anthropicThinkingMode ? reasoningEffort : undefined,
 					toolChoice: mapAnthropicToolChoice(options?.toolChoice),
+					toolFreeTurn: options?.toolFreeTurn,
 					serviceTier: options?.serviceTier,
 					waitForTerminalDrain: options?.waitForTerminalDrain,
 				});

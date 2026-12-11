@@ -1,5 +1,6 @@
 import type { Context, Tool } from "@oh-my-pi/pi-ai";
 import type { AnthropicToolControls } from "@oh-my-pi/pi-ai/providers/anthropic-tool-declaration";
+import { getLeftOutTurns, messageAfterLeftOutTurns } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { isProviderRefusalMessage } from "./replay-policy";
 import type { AgentMessage } from "./types";
 
@@ -9,16 +10,31 @@ export type RecordedToolDeclaration = AnthropicToolControls;
 /**
  * The tool declaration the newest response in `messages` that recorded one holds (`requestControls.tools`);
  * undefined when none did. A provider refusal is skipped: the replay drops it ({@link isProviderRefusalMessage}), so
- * the next request keeps the declaration of the response before it.
+ * the next request keeps the declaration of the response before it. The failed turns a session rebuild left out after
+ * a message (`getLeftOutTurns`) count after it, as they did in the live context, unless an assistant turn follows
+ * them: a retry dropped them before it asked again.
  */
 export function latestToolDeclaration(messages: readonly AgentMessage[]): RecordedToolDeclaration | undefined {
 	for (let index = messages.length - 1; index >= 0; index--) {
 		const message = messages[index];
-		if (message?.role === "assistant" && message.requestControls?.tools && !isProviderRefusalMessage(message)) {
-			return message.requestControls.tools;
+		const leftOut = getLeftOutTurns(message);
+		if (leftOut?.length && messageAfterLeftOutTurns(messages, index)?.role !== "assistant") {
+			for (let turn = leftOut.length - 1; turn >= 0; turn--) {
+				const declaration = toolDeclarationOf(leftOut[turn]);
+				if (declaration) return declaration;
+			}
 		}
+		const declaration = toolDeclarationOf(message);
+		if (declaration) return declaration;
 	}
 	return undefined;
+}
+
+/** The tool declaration `message` recorded, when it is a response that is no provider refusal. */
+function toolDeclarationOf(message: AgentMessage | undefined): RecordedToolDeclaration | undefined {
+	return message?.role === "assistant" && message.requestControls?.tools && !isProviderRefusalMessage(message)
+		? message.requestControls.tools
+		: undefined;
 }
 
 /**
@@ -39,6 +55,11 @@ export class SentToolDefinitions {
 	record(tools: readonly Tool[]): void {
 		for (const tool of tools) this.#byName.set(tool.name, tool);
 		this.#revision++;
+	}
+
+	/** The definition last sent for the tool `name`; undefined when none was. */
+	get(name: string): Tool | undefined {
+		return this.#byName.get(name);
 	}
 
 	/**

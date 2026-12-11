@@ -804,6 +804,66 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		expect(promptText(session)).toContain("drained_registration_tool");
 	});
 
+	// Aborting the turn stops waiting for the handler, but only the handler's own budget cancels its tool activation.
+	it("still cancels a handler's tool activation when the handler's budget runs out after an abort", async () => {
+		const budgetMs = 400;
+		const toolName = "turn_start_tool";
+		let registered = false;
+		grantAuth("openai");
+		const session = await open({
+			extensions: [
+				pi => {
+					pi.on("before_agent_start", () => {
+						if (registered) return;
+						registered = true;
+						pi.registerTool(def(toolName));
+					});
+				},
+			],
+		});
+		const releaseActivation = Promise.withResolvers<void>();
+		cleanups.push(() => releaseActivation.resolve());
+		vi.spyOn(session.agent, "streamFn").mockImplementation(
+			createMockModel({ handler: { content: [{ type: "text", text: "done" }] } }).stream,
+		);
+		const activationEntered = Promise.withResolvers<AbortSignal | undefined>();
+		const originalSetPresentation = session.setActiveToolPresentation.bind(session);
+		vi.spyOn(session, "setActiveToolPresentation").mockImplementation(async (...args) => {
+			if (args[0].includes(toolName)) {
+				activationEntered.resolve(args[3]);
+				await releaseActivation.promise;
+			}
+			return originalSetPresentation(...args);
+		});
+		const errors = collectErrors(session);
+		testSetExtensionHandlerTimeoutMs(budgetMs);
+		vi.useFakeTimers();
+		let cancelledByAbort: boolean | undefined;
+		let budgetRanOut: boolean | undefined;
+		try {
+			const prompted = session.prompt("hi");
+			const signal = await activationEntered.promise;
+			if (!signal) throw new Error("Expected the activation to run under a signal");
+			await session.abort();
+			await prompted;
+			cancelledByAbort = signal.aborted;
+			vi.advanceTimersByTime(budgetMs);
+			budgetRanOut = signal.aborted;
+			vi.useRealTimers();
+			releaseActivation.resolve();
+			await session.runToolRegistryMutation(async () => {});
+		} finally {
+			vi.useRealTimers();
+			releaseActivation.resolve();
+		}
+		expect({ cancelledByAbort, budgetRanOut, errors }).toEqual({
+			cancelledByAbort: false,
+			budgetRanOut: true,
+			errors: [],
+		});
+		expect(session.getToolByName(toolName)).toBeUndefined();
+	});
+
 	it("releases a timed-out activation so later lifecycle registrations can proceed", async () => {
 		const session = await open({
 			extensions: [

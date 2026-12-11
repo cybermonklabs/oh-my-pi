@@ -1,13 +1,19 @@
 import { afterAll, afterEach, describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, type AgentOptions, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, UserMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { getLeftOutTurns, setLeftOutTurns } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import {
+	convertToLlm,
+	kPersistedSessionEntryId,
+	type PersistedAssistantMessage,
+	USER_INTERRUPT_LABEL,
+} from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
@@ -25,7 +31,7 @@ const stalledWrite: MockResponse = {
 };
 
 const isAssistant = (message: AgentMessage): message is AssistantMessage => message.role === "assistant";
-const user = (content: string): AgentMessage => ({ role: "user", content, timestamp: Date.now() });
+const user = (content: string): UserMessage => ({ role: "user", content, timestamp: Date.now() });
 const assistant = (overrides: Partial<AssistantMessage>): AssistantMessage => ({
 	...createAssistantMessage(""),
 	content: [],
@@ -80,6 +86,23 @@ type StartOptions = Pick<AgentOptions, "getToolChoice" | "convertToLlm"> & {
 	sessionManager?: SessionManager;
 };
 
+const STARTED_TURN_ROWS = [
+	["a rule injection", "ttsr-injection", "Output interrupted: violated user-defined rule."],
+	["a background result", "async-result", "Background job bg_1 finished: build ok"],
+] as const;
+
+function startedTurnRow(customType: string, content: string): AgentMessage {
+	return {
+		role: "custom",
+		customType,
+		content,
+		display: false,
+		attribution: "agent",
+		startedTurn: true,
+		timestamp: Date.now(),
+	};
+}
+
 describe("AgentSession manual retry", () => {
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("anthropic", "test-key");
@@ -122,6 +145,127 @@ describe("AgentSession manual retry", () => {
 		await session.prompt(text);
 		await session.waitForIdle();
 	}
+
+	it("retries only the selected carried reply when masking changed its text, preserving an identical earlier entry", async () => {
+		const manager = SessionManager.inMemory();
+		const promptMessage = user("retry the latest failed custom turn");
+		manager.appendMessage(promptMessage);
+		const failed = assistant({
+			content: [{ type: "text", text: "masked partial reply" }],
+			stopReason: "error",
+			errorMessage: "request failed",
+			timestamp: 2,
+		});
+		const firstId = manager.appendMessage(failed);
+		manager.appendCustomMessageEntry(
+			"peer-card",
+			"another turn",
+			false,
+			undefined,
+			"agent",
+			3,
+			undefined,
+			undefined,
+			true,
+		);
+		const selectedId = manager.appendMessage({ ...failed });
+		const restoredContent = [{ type: "text" as const, text: "restored partial reply" }];
+		const first: PersistedAssistantMessage = {
+			...failed,
+			content: restoredContent,
+			[kPersistedSessionEntryId]: firstId,
+		};
+		const selected: PersistedAssistantMessage = {
+			...failed,
+			content: restoredContent,
+			[kPersistedSessionEntryId]: selectedId,
+		};
+		const carrier = { ...promptMessage };
+		const custom = startedTurnRow("peer-card", "another turn");
+		setLeftOutTurns(carrier, [first]);
+		setLeftOutTurns(custom, [selected]);
+		const mock = createMockModel({ responses: [{ content: ["recovered"], stopReason: "stop" }] });
+		const session = startSession(mock, { sessionManager: manager, messages: [carrier, custom] });
+
+		expect(await session.retry()).toBe(true);
+		await session.waitForIdle();
+
+		const remaining = getLeftOutTurns(session.agent.state.messages[0]);
+		expect(remaining).toEqual([first]);
+		expect(getLeftOutTurns(session.agent.state.messages[1])).toBeUndefined();
+		const markers = manager
+			.getBranch()
+			.flatMap(entry => (entry.type === "custom" && entry.customType === "retry-replaced-turn" ? [entry.data] : []));
+		expect(markers).toEqual([{ entryId: selectedId }]);
+		expect(mock.calls).toHaveLength(1);
+		expect(lastAgentMessage(session).content).toEqual([{ type: "text", text: "recovered" }]);
+	});
+
+	it.each(STARTED_TURN_ROWS)(
+		"retries an aborted tool-call turn past %s no answer followed",
+		async (_label, customType, content) => {
+			const executed: string[] = [];
+			const mock = createMockModel({ responses: [{ content: ["retried past the row"], stopReason: "stop" }] });
+			const session = startSession(mock, {
+				tools: [recordingTool("ask", executed)],
+				messages: [
+					user("ask me"),
+					...interruptedToolTurn("ask", { value: "which?" }, "Ask tool was cancelled by the user"),
+					startedTurnRow(customType, content),
+				],
+			});
+			expect(session.hasAbortedToolCallTail).toBe(true);
+			await expect(session.retry()).resolves.toBe(true);
+			await session.waitForIdle();
+			expect(executed).toEqual([]);
+			expect(mock.calls).toHaveLength(1);
+			const messages = session.agent.state.messages;
+			expect(messages.map(message => message.role)).toEqual([
+				"user",
+				"assistant",
+				"toolResult",
+				"custom",
+				"assistant",
+			]);
+			const kept = messages[3];
+			expect(kept.role === "custom" ? kept.customType : undefined).toBe(customType);
+			expect(lastAgentMessage(session).content).toContainEqual({ type: "text", text: "retried past the row" });
+		},
+	);
+
+	it.each(STARTED_TURN_ROWS)(
+		"retries a stored failed tool-call turn past %s no answer followed, after a reopen",
+		async (_label, customType, content) => {
+			const mock = createMockModel({
+				responses: [stalledWrite, { content: ["recovered past the row"], stopReason: "stop" }],
+			});
+			const sessionManager = SessionManager.inMemory();
+			let session = startSession(mock, { sessionManager });
+			await prompt(session, "write before the row");
+			sessionManager.appendCustomMessageEntry(
+				customType,
+				content,
+				false,
+				undefined,
+				"agent",
+				Date.now(),
+				undefined,
+				undefined,
+				true,
+			);
+			const reopenedManager = SessionManager.inMemory();
+			reopenedManager.restoreState(sessionManager.captureState());
+			await session.dispose();
+			const restoredMessages = reopenedManager.buildSessionContext().messages;
+			expect(restoredMessages.map(message => message.role)).toEqual(["user", "custom"]);
+			session = startSession(mock, { sessionManager: reopenedManager, messages: restoredMessages });
+			expect(session.hasAbortedToolCallTail).toBe(true);
+			await expect(session.retry()).resolves.toBe(true);
+			await session.waitForIdle();
+			expect(mock.calls).toHaveLength(2);
+			expect(lastAgentMessage(session).content).toContainEqual({ type: "text", text: "recovered past the row" });
+		},
+	);
 
 	it.each([
 		{

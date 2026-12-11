@@ -1950,7 +1950,10 @@ describe("system prompt of a resumed session", () => {
 		}, 30_000);
 	}
 
-	it("R4: a restart without a top-level tool the stored prompt lists sends this process's own build, which lists the tool nowhere", async () => {
+	// A top-level tool the stored record names that this process never registers (its extension is not loaded): the
+	// request declares it from the definition the transcript stores, as the transcript's last request did, so the cache
+	// entry stays readable and the stored prompt goes out, and the request's tail tells the model the tool is gone.
+	it("R4: a restart without a top-level tool the stored prompt lists keeps the stored prompt and tells the model the tool is gone", async () => {
 		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
 		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
 		const live = await runProcess(
@@ -1975,13 +1978,12 @@ describe("system prompt of a resumed session", () => {
 		if (!lastBefore || !first) throw new Error("Expected both processes' requests");
 		expect(lastBefore.tools?.map(tool => tool.name)).toContain("fixture_report");
 		expect(evalNames(lastBefore)).toContain("fixture_report");
-		expect(first.tools?.map(tool => tool.name)).not.toContain("fixture_report");
-		expect(evalNames(first)).not.toContain("fixture_report");
-		const system = withoutCacheControl(first.system);
-		expect(system).not.toContain("fixture_report");
-		expect(system).toContain("Build with ninja.");
-		expect(instructionSectionNotices(first)).toEqual([]);
-		expect(textOf(first.messages)).not.toContain("Tool availability changed.");
+		expect(firstPromptDifference(lastBefore, first)).toBeUndefined();
+		const gone = lastBefore.tools?.at(-1)?.name;
+		expect(copiesIn(first.messages.slice(lastBefore.messages.length), `No longer available: ${gone}.`)).toBe(1);
+		const notices = instructionSectionNotices(first);
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toContain("Build with ninja.");
 	}, 30_000);
 
 	it("R4: a restart without a command the stored prompt lists keeps the stored prompt and tells the model the command is gone", async () => {
@@ -2057,23 +2059,14 @@ describe("system prompt of a resumed session", () => {
 			expect(copiesIn(opening.messages, removal)).toBe(0);
 			expect(copiesIn(withdrawn.messages, removal)).toBe(1);
 			expect(evalNames(withdrawn)).toContain("bash");
-			if (available) {
-				expect(withoutCacheControl(first.tools)).toBe(withoutCacheControl(withdrawn.tools));
-				expect(withoutCacheControl(first.system)).toBe(withoutCacheControl(withdrawn.system));
-				expect(copiesIn(first.messages, removal)).toBe(1);
-				expect(copiesIn(first.messages.slice(withdrawn.messages.length), removal)).toBe(0);
-				expect(copiesIn(first.messages.slice(withdrawn.messages.length), addition)).toBe(1);
-				expect(firstPromptDifference(withdrawn, first)).toBeUndefined();
-				expect(instructionSectionNotices(first)).toEqual([expect.stringContaining("Build with ninja.")]);
-			} else {
-				expect(textOf(first.system)).toContain("Build with ninja.");
-				expect(first.tools?.map(tool => tool.name)).toEqual(["read", "eval"]);
-				expect(evalDescription(first)).toBeDefined();
-				expect(evalNames(first)).not.toContain("bash");
-				const tail = first.messages.slice(withdrawn.messages.length);
-				expect(copiesIn(tail, removal)).toBe(0);
-				expect(copiesIn(tail, addition)).toBe(0);
-			}
+			expect(withoutCacheControl(first.tools)).toBe(withoutCacheControl(withdrawn.tools));
+			expect(withoutCacheControl(first.system)).toBe(withoutCacheControl(withdrawn.system));
+			expect(firstPromptDifference(withdrawn, first)).toBeUndefined();
+			expect(instructionSectionNotices(first)).toEqual([expect.stringContaining("Build with ninja.")]);
+			const tail = first.messages.slice(withdrawn.messages.length);
+			expect(copiesIn(first.messages, removal)).toBe(1);
+			expect(copiesIn(tail, removal)).toBe(0);
+			expect(copiesIn(tail, addition)).toBe(available ? 1 : 0);
 		}, 30_000);
 	}
 

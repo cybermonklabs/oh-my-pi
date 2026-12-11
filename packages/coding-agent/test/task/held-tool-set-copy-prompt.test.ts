@@ -80,6 +80,16 @@ function declared(request: MessagesRequest | undefined): string[] {
 	return (request?.tools ?? []).map(tool => tool.name);
 }
 
+function removedTools(request: MessagesRequest | undefined): string[] {
+	return (request?.messages ?? []).flatMap(message =>
+		Array.isArray(message.content)
+			? (message.content as Array<{ type?: string; tool?: { name?: string } }>).flatMap(block =>
+					block.type === "tool_removal" && typeof block.tool?.name === "string" ? [block.tool.name] : [],
+				)
+			: [],
+	);
+}
+
 /**
  * Rewrites the overlay and reloads it as the config watcher does, then waits for the prompt rebuild, the tool reconcile
  * and the hold the change starts.
@@ -213,13 +223,17 @@ describe("a copy of a session that holds a change disabling a tool", () => {
 		const [first] = gateway.requests;
 		const clone = gateway.requests[cloneRequests];
 		if (!clone) throw new Error("Expected the clone's request");
-		// Preconditions: the session's first prompt lists and declares `grep`; the clone, under the gate, declares no
-		// `grep`.
+		// Preconditions: the session's first prompt lists and declares `grep`; the clone, under the gate, keeps `grep`
+		// declared from the stored tool definitions and removes it through a `tool_removal` control.
 		expect(inventory(first)).toContain("grep");
 		expect(declared(first)).toContain("grep");
-		expect(declared(clone)).not.toContain("grep");
+		expect(declared(clone)).toContain("grep");
+		expect(removedTools(clone)).toContain("grep");
 
-		expect(inventory(clone).filter(name => !declared(clone).includes(name))).toEqual([]);
+		expect(inventory(clone)).not.toContain("grep");
+		expect(
+			inventory(clone).filter(name => !declared(clone).includes(name) || removedTools(clone).includes(name)),
+		).toEqual([]);
 	}, 60_000);
 
 	it("revives a parked subagent cold on a prompt that lists only the tools it declares", async () => {
@@ -297,12 +311,16 @@ describe("a copy of a session that holds a change disabling a tool", () => {
 		const [first] = gateway.requests;
 		const woken = gateway.requests[before];
 		if (!woken) throw new Error("Expected the revived subagent's request");
-		// Preconditions: the subagent's first prompt lists and declares `grep`; the revived one, under the gate,
-		// declares no `grep`.
+		// Preconditions: the subagent's first prompt lists and declares `grep`; the revived one, under the gate, keeps
+		// `grep` declared from the stored tool definitions and removes it through a `tool_removal` control.
 		expect(inventory(first)).toContain("grep");
 		expect(declared(first)).toContain("grep");
-		expect(declared(woken)).not.toContain("grep");
+		expect(declared(woken)).toContain("grep");
+		expect(removedTools(woken)).toContain("grep");
 
-		expect(inventory(woken).filter(name => !declared(woken).includes(name))).toEqual([]);
+		expect(inventory(woken)).not.toContain("grep");
+		expect(
+			inventory(woken).filter(name => !declared(woken).includes(name) || removedTools(woken).includes(name)),
+		).toEqual([]);
 	}, 60_000);
 });

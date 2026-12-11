@@ -87,6 +87,30 @@ session.runEphemeralTurn = async args => {
 		);
 		return promise;
 	}
+	if (args.promptText.includes("notice")) {
+		const text = `Topic ${args.topicId} handed ${JSON.stringify(args.notices ?? null)}`;
+		args.onTextDelta?.(text);
+		return {
+			...reply(text),
+			notices: {
+				promptDigest: "prompt-digest",
+				baseLength: 0,
+				baseEntryId: null,
+				notices: [
+					{
+						turn: 0,
+						message: {
+							role: "custom" as const,
+							customType: "instruction-section-notice",
+							content: "<system-notice>Build with ninja.</system-notice>",
+							display: false,
+							timestamp: 3,
+						},
+					},
+				],
+			},
+		};
+	}
 	const text = `Answer with ${args.history?.length ?? 0} context messages.`;
 	args.onTextDelta?.(text.slice(0, 7));
 	args.onTextDelta?.(text.slice(7));

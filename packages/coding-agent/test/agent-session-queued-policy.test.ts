@@ -891,6 +891,36 @@ describe("queued user delivery policy", () => {
 		expect(fx.recalls()).toBe(1);
 	});
 
+	it("recovers a real failed hindsight recall after its pause as hidden context without changing the cached system prompt", async () => {
+		const failedAt = Date.now();
+		setSystemTime(failedAt);
+		const fx = await setupMemory("hindsight", attempt => {
+			if (attempt === 1) throw new Error("recall unavailable");
+			return "late recovered recall";
+		});
+		await session.prompt("first lookup fails");
+		expect(fx.recalls()).toBe(1);
+		const originalPrompt = fx.requests[0]?.systemPrompt;
+
+		setSystemTime(failedAt + 61_000);
+		await session.prompt("retry the lookup after the pause");
+		expect(fx.recalls()).toBe(2);
+		expect(fx.requests[1]?.systemPrompt).toEqual(originalPrompt);
+		expect(JSON.stringify(fx.requests[1]?.messages).match(/late recovered recall/g)).toHaveLength(1);
+		expect(JSON.stringify(originalPrompt)).not.toContain("late recovered recall");
+		expect(
+			fx.manager
+				.getEntries()
+				.filter(entry => entry.type === "custom" && entry.customType === MEMORY_RECALL_ENTRY_TYPE),
+		).toHaveLength(1);
+
+		await session.refreshBaseSystemPrompt();
+		await session.prompt("keep using the recovered context");
+		expect(fx.recalls()).toBe(2);
+		expect(fx.requests[2]?.systemPrompt).toEqual(originalPrompt);
+		expect(JSON.stringify(fx.requests[2]?.messages).match(/late recovered recall/g)).toHaveLength(1);
+	});
+
 	it("pauses compaction recall after a failed first-turn recall without rewriting the prompt", async () => {
 		const fx = await setupMemory("hindsight", async attempt => {
 			if (attempt === 1) throw new Error("recall unavailable");
