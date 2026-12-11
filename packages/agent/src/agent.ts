@@ -1529,10 +1529,6 @@ export class Agent {
 		return () => this.#pauseListeners.delete(listener);
 	}
 
-	#runRefused(): AgentRunRefusal["refusal"] {
-		return this.runRefusal?.()?.refusal;
-	}
-
 	/** Register an independently removable hook that runs before a batch is consumed from `queue`. */
 	addBeforeQueuedMessageDequeueHook(hook: BeforeQueuedMessageDequeueHook): () => void {
 		const registration: BeforeQueuedMessageDequeueHook = (signal, queue) => hook(signal, queue);
@@ -1562,8 +1558,13 @@ export class Agent {
 		signal: AbortSignal | undefined,
 		context: AgentContext,
 		dependsOnWithdrawableInput: boolean,
+		owner: AgentRunRefusal | undefined,
 	): Promise<void> {
-		for (const hook of this.#beforeModelCallHooks) await hook(signal, context, dependsOnWithdrawableInput);
+		for (const hook of this.#beforeModelCallHooks) {
+			const refused = owner?.refusal;
+			if (refused) throw refused.error;
+			await hook(signal, context, dependsOnWithdrawableInput);
+		}
 	}
 
 	async #runBeforeQueuedMessageDequeueHooks(signal: AbortSignal, queue: QueuedMessageQueue): Promise<void> {
@@ -1573,16 +1574,19 @@ export class Agent {
 	async #dequeueQueuedMessagesAfterHooks(
 		queue: QueuedMessageQueue,
 		signal: AbortSignal,
+		owner: AgentRunRefusal | undefined,
 		accept?: (batch: readonly AgentMessage[]) => boolean,
 	): Promise<AgentMessage[]> {
 		const empty = queue === "steering" ? !this.#hasDeliverableSteering() : !this.#hasDeliverableFollowUp();
 		if (signal.aborted || empty) return [];
 		await this.#runBeforeQueuedMessageDequeueHooks(signal, queue);
+		const refused = owner?.refusal;
+		if (refused) throw refused.error;
 		if (signal.aborted) {
 			this.onEmptyQueuedMessageDequeue?.();
 			return [];
 		}
-		const messages = await this.#prepareQueuedMessageBatch(queue, signal, accept);
+		const messages = await this.#prepareQueuedMessageBatch(queue, signal, owner, accept);
 		if (messages.length === 0) this.onEmptyQueuedMessageDequeue?.();
 		return messages;
 	}
@@ -1590,9 +1594,12 @@ export class Agent {
 	async #prepareQueuedMessageBatch(
 		queue: QueuedMessageQueue,
 		signal: AbortSignal,
+		owner: AgentRunRefusal | undefined,
 		accept?: (batch: readonly AgentMessage[]) => boolean,
 	): Promise<AgentMessage[]> {
 		for (;;) {
+			const refused = owner?.refusal;
+			if (refused) throw refused.error;
 			if (this.#queuedMessageClaims[queue]) return [];
 			const messages =
 				queue === "steering" ? this.#dequeueSteeringMessages() : this.#dequeueFollowUpMessages(accept);
@@ -1612,6 +1619,8 @@ export class Agent {
 			let retry = false;
 			try {
 				const preparation = await prepare(messages, preparationSignal, queue);
+				const refused = owner?.refusal;
+				if (refused) throw refused.error;
 				signal.throwIfAborted();
 				if (!preparationSignal.aborted && this.#queuedMessageClaims[queue] === claim) {
 					const additional = preparation?.commit();
@@ -1646,6 +1655,8 @@ export class Agent {
 					}
 				}
 			} catch (error) {
+				const refused = owner?.refusal;
+				if (refused) throw refused.error;
 				if (signal.aborted || (!preparationSignal.aborted && this.#queuedMessageClaims[queue] === claim))
 					throw error;
 			} finally {
@@ -2829,6 +2840,8 @@ export class Agent {
 		this.#state.streamMessage = null;
 		this.#state.error = undefined;
 
+		// Opening queued preparation can precede a run; keep that absence rather than adopting a later owner.
+		const owner = this.runRefusal?.();
 		try {
 			const dequeueSignal = this.#continuationDequeueSignal(signal) ?? continuationAbortController.signal;
 			const firstTurnToolChoice = options?.toolChoice;
@@ -2838,7 +2851,12 @@ export class Agent {
 				// This wake is authorized only by its opening input, not by prior
 				// history or a different batch left behind after a withdrawal.
 				if (unpairedToolCallTail(messages)) return;
-				const batch = await this.#dequeueQueuedMessagesAfterHooks("followUp", dequeueSignal, followUpWake.accept);
+				const batch = await this.#dequeueQueuedMessagesAfterHooks(
+					"followUp",
+					dequeueSignal,
+					owner,
+					followUpWake.accept,
+				);
 				if (batch.length > 0 && this.#abortController === continuationAbortController) {
 					await this.#runLoop(
 						[],
@@ -2859,7 +2877,7 @@ export class Agent {
 				// callers (AgentSession#scheduleQueuedMessageDrain) re-arm continue() on every
 				// microtask because hasQueuedMessages() never clears, spinning an unbounded
 				// allocation loop until OOM (issue #6344).
-				const queuedSteering = await this.#dequeueQueuedMessagesAfterHooks("steering", dequeueSignal);
+				const queuedSteering = await this.#dequeueQueuedMessagesAfterHooks("steering", dequeueSignal, owner);
 				if (this.#abortController !== continuationAbortController) return;
 				if (queuedSteering.length > 0) {
 					await this.#runLoop(
@@ -2870,7 +2888,7 @@ export class Agent {
 					);
 					return;
 				}
-				const queuedFollowUp = await this.#dequeueQueuedMessagesAfterHooks("followUp", dequeueSignal);
+				const queuedFollowUp = await this.#dequeueQueuedMessagesAfterHooks("followUp", dequeueSignal, owner);
 				if (this.#abortController !== continuationAbortController) return;
 				if (queuedFollowUp.length > 0) {
 					await this.#runLoop(
@@ -2893,7 +2911,7 @@ export class Agent {
 					await this.#runLoop(undefined, { firstTurnToolChoice }, signal, true);
 					return;
 				}
-				const queuedSteering = await this.#dequeueQueuedMessagesAfterHooks("steering", dequeueSignal);
+				const queuedSteering = await this.#dequeueQueuedMessagesAfterHooks("steering", dequeueSignal, owner);
 				if (this.#abortController !== continuationAbortController) return;
 				if (queuedSteering.length > 0) {
 					await this.#runLoop(
@@ -2905,7 +2923,7 @@ export class Agent {
 					return;
 				}
 
-				const queuedFollowUp = await this.#dequeueQueuedMessagesAfterHooks("followUp", dequeueSignal);
+				const queuedFollowUp = await this.#dequeueQueuedMessagesAfterHooks("followUp", dequeueSignal, owner);
 				if (this.#abortController !== continuationAbortController) return;
 				if (queuedFollowUp.length > 0) {
 					await this.#runLoop(
@@ -2991,6 +3009,7 @@ export class Agent {
 
 		const reasoning = this.#state.thinkingLevel;
 		const routeHook = this.#routeHook;
+		let owner = routeHook ? undefined : this.runRefusal?.();
 		// The run's route: the model it starts on until its hook installs another; no other write reaches its requests.
 		const run: AgentRunState = { model, endsAfterTurn: false };
 		this.#run = run;
@@ -3157,12 +3176,14 @@ export class Agent {
 				: undefined,
 			syncContextBeforeModelCall: async (context, signal, dependsOnWithdrawableInput) => {
 				// A run whose request a recorded refusal ended prepares no further model call.
-				const refused = this.#runRefused();
+				const refused = owner?.refusal;
 				if (refused) throw refused.error;
-				await this.#runBeforeModelCallHooks(signal, context, dependsOnWithdrawableInput);
+				await this.#runBeforeModelCallHooks(signal, context, dependsOnWithdrawableInput, owner);
 				if (this.#listeners.size > 0) {
 					await Bun.sleep(0);
 				}
+				const refusedAfterHooks = owner?.refusal;
+				if (refusedAfterHooks) throw refusedAfterHooks.error;
 				context.systemPrompt = this.#state.systemPrompt;
 				context.tools = this.#toolsForModel(run.model);
 				// The intent field and description pruning follow the agent's switches at each call, as the prompt and
@@ -3196,7 +3217,13 @@ export class Agent {
 					: undefined,
 			chooseRoute: routeHook
 				? async signal => {
-						const route = await this.#chooseRunRoute(routeHook, run, signal ?? loopSignal);
+						let route: AgentRunRoute;
+						try {
+							route = await this.#chooseRunRoute(routeHook, run, signal ?? loopSignal);
+						} finally {
+							// The route opens its record, including when route preparation rejects.
+							if (this.#abortController === loopAbortController) owner = this.runRefusal?.();
+						}
 						if ("history" in route && route.history) {
 							// The run started with the old route's request options: every option that follows the
 							// model is read again, from the state the host's switch left ({@link #modelRunOptions}).
@@ -3263,8 +3290,8 @@ export class Agent {
 				// boundary's whole dequeue; a follow-up batch is joined by steering queued after it.
 				if (opening?.queue === "steering") return opening.messages;
 				// A run whose request a recorded refusal ended takes no more queued input: it waits for the next request.
-				if (this.#runRefused()) return opening ? [...opening.messages] : [];
-				const steering = await this.#dequeueQueuedMessagesAfterHooks("steering", signal ?? loopSignal);
+				if (owner?.refusal) return opening ? [...opening.messages] : [];
+				const steering = await this.#dequeueQueuedMessagesAfterHooks("steering", signal ?? loopSignal, owner);
 				return opening ? [...opening.messages, ...steering] : steering;
 			},
 			isUndeliveredQueuedMessage: message =>
@@ -3325,8 +3352,8 @@ export class Agent {
 			hasBackgroundCompletions: this.hasBackgroundCompletions,
 			hasQueuedAsides: this.hasQueuedAsides,
 			getFollowUpMessages: async signal =>
-				this.#runRefused() ? [] : this.#dequeueQueuedMessagesAfterHooks("followUp", signal ?? loopSignal),
-			runRefusal: () => this.runRefusal?.(),
+				owner?.refusal ? [] : this.#dequeueQueuedMessagesAfterHooks("followUp", signal ?? loopSignal, owner),
+			runRefusal: () => owner,
 			getAsideMessages: async boundary => (await this.#asideMessageProvider?.(boundary)) ?? [],
 			onBeforeYield: () => this.#onBeforeYield?.(),
 			onDetachedToolUpdate: event => this.emitExternalEvent(event),
@@ -3433,9 +3460,21 @@ export class Agent {
 			}
 		} catch (err) {
 			if (this.#abortController !== loopAbortController) return;
+			const assistantPartial = partial?.role === "assistant" ? partial : undefined;
+			const hadAssistantStart = assistantPartial !== undefined;
+			// Same contract as the normal drain in `#emitCursorSplitAssistantMessage`:
+			// a transformer still in flight must be awaited before the payload is
+			// snapshotted, or its rewrite patches an entry this catch path already
+			// detached and the original is persisted instead. A provider error is
+			// exactly when a transform is most likely to be mid-flight.
+			const pendingTransforms = this.#cursorToolResultBuffer
+				.filter(entry => entry.pending !== undefined)
+				.map(entry => entry.pending);
+			if (pendingTransforms.length > 0) await Promise.all(pendingTransforms);
+			if (this.#abortController !== loopAbortController) return;
 			// A refusal the host recorded for this run ended its request before any abort that came after it: the run ends
 			// on the refusal, shown as its error, not as a cancellation.
-			const refused = this.#runRefused();
+			const refused = owner?.refusal;
 			const stoppedForAbort = loopSignal.aborted && !refused;
 			const failure = refused ? refused.error : err;
 			const errorMessage = stoppedForAbort
@@ -3450,20 +3489,9 @@ export class Agent {
 			// `credentialUnavailable`, so the turn stays resumable if the retries run
 			// out. Other thrown errors stay classified by text and are not marked.
 			const credentialUnavailable =
-				!stoppedForAbort && failure instanceof AIError.CredentialUnavailableError ? true : undefined;
+				!refused && !stoppedForAbort && failure instanceof AIError.CredentialUnavailableError ? true : undefined;
 			const errorId = credentialUnavailable ? AIError.classify(failure) : undefined;
 			const shouldEmitVisibleError = !stoppedForAbort;
-			const assistantPartial = partial?.role === "assistant" ? partial : undefined;
-			const hadAssistantStart = assistantPartial !== undefined;
-			// Same contract as the normal drain in `#emitCursorSplitAssistantMessage`:
-			// a transformer still in flight must be awaited before the payload is
-			// snapshotted, or its rewrite patches an entry this catch path already
-			// detached and the original is persisted instead. A provider error is
-			// exactly when a transform is most likely to be mid-flight.
-			const pendingTransforms = this.#cursorToolResultBuffer
-				.filter(entry => entry.pending !== undefined)
-				.map(entry => entry.pending);
-			if (pendingTransforms.length > 0) await Promise.all(pendingTransforms);
 			const bufferedCursorResults = this.#cursorToolResultBuffer.map(({ toolResult }) => toolResult);
 			const bufferedCursorContext = joinAdditionalContext(
 				this.#cursorToolResultBuffer.map(({ additionalContext }) => additionalContext),

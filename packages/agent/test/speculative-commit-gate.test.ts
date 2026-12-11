@@ -427,3 +427,110 @@ describe("speculation uses the captured refusal authority", () => {
 		expect(result.find(message => message.role === "toolResult")).toMatchObject({ isError: false });
 	});
 });
+
+describe("speculative drain and cleanup retain stopped-owner semantics", () => {
+	it("does not start a second evidence capture when the first synchronously refuses the owner", async () => {
+		const { tool } = setup();
+		const { owner, refuse } = refusalOwner();
+		const evidence: string[] = [];
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
+		const loopConfig: AgentLoopConfig = {
+			model: createMockModel({ responses: [] }).model,
+			convertToLlm: messages => messages as Message[],
+			beforeToolCall: () => undefined,
+		};
+		const coordinator = new SpeculativeOperationCoordinator(
+			{
+				enabled: true,
+				maxInFlight: 2,
+				host: {
+					authorize: () => ({ allowed: true, deferBeforeToolCall: true }),
+					captureEvidence: ({ candidateId }) => {
+						evidence.push(candidateId);
+						refuse(new Error("first evidence refused"));
+						return true;
+					},
+				},
+			},
+			{ context, loopConfig, signal: owner.refusalSignal },
+		);
+		try {
+			for (const id of ["first", "second"]) {
+				coordinator.admitFinalized(
+					context,
+					{ type: "toolCall", id, name: tool.name, arguments: { path: `/tmp/${id}` } },
+					loopConfig,
+					owner.refusalSignal,
+				);
+			}
+			await coordinator.settleAdmissions();
+			expect(coordinator.size).toBe(2);
+			expect(evidence).toEqual([]);
+			await coordinator.finalizeAdmissions();
+			expect(evidence).toEqual(["first"]);
+		} finally {
+			await coordinator.close("test complete");
+		}
+	});
+
+	for (const stop of ["refusal", "none"] as const) {
+		it(`preserves the commit outcome when discard observes ${stop}`, async () => {
+			const { tool } = setup();
+			const { owner, refuse } = refusalOwner();
+			const discarding = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const conflict = new Error("genuine commit conflict");
+			const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
+			const coordinator = new SpeculativeOperationCoordinator(
+				{
+					enabled: true,
+					host: {
+						authorize: () => ({ allowed: true }),
+						commit: async () => {
+							throw conflict;
+						},
+						discard: async () => {
+							discarding.resolve();
+							await release.promise;
+						},
+					},
+				},
+				{
+					context,
+					loopConfig: {
+						model: createMockModel({ responses: [] }).model,
+						convertToLlm: messages => messages as Message[],
+					},
+					signal: owner.refusalSignal,
+				},
+			);
+			const handle = await coordinator.admit({
+				candidateId: "candidate",
+				parentToolCallId: "outer",
+				dependencies: [],
+				toolCall: { type: "toolCall", id: "candidate", name: tool.name, arguments: { path: "/tmp/read" } },
+				tool,
+				source: "eval_shadow",
+			});
+			if (!handle) throw new Error("Expected admitted candidate");
+			await handle.outcome;
+			const committing = handle.commit({ path: "/tmp/read" }).then(
+				result => ({ kind: "result" as const, result }),
+				error => ({ kind: "error" as const, error }),
+			);
+			try {
+				await discarding.promise;
+				if (stop === "refusal") refuse(new Error("discard refused"));
+				release.resolve();
+				expect(await committing).toEqual(
+					stop === "none" ? { kind: "error", error: conflict } : { kind: "result", result: undefined },
+				);
+				expect(coordinator.size).toBe(0);
+			} finally {
+				release.resolve();
+				await committing;
+				await coordinator.close("test complete");
+			}
+		});
+	}
+});

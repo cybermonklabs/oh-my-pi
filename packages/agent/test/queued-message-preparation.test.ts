@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, AgentBusyError, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import { createAssistantMessage, createUserMessage } from "./helpers";
+import { createAssistantMessage, createUserMessage, refusalOwner } from "./helpers";
 
 function userTexts(messages: readonly AgentMessage[]): string[] {
 	return messages.flatMap(message => {
@@ -1252,4 +1252,204 @@ describe("queued message gate", () => {
 		expect(released).toEqual([[first]]);
 		expect(mock.calls).toHaveLength(0);
 	});
+});
+
+describe("queued preparation keeps its captured refusal", () => {
+	const refusals = [
+		["Error", new Error("queued preparation refused")],
+		["string", "queued preparation refused"],
+		["undefined", undefined],
+	] as const;
+	for (const queue of ["steering", "followUp"] as const) {
+		for (const completion of ["fulfilled", "rejected"] as const) {
+			for (const stop of ["cancellation", "selective withdrawal"] as const) {
+				it.each(refusals)(
+					`returns the original %s from ${queue} after ${completion} preparation and ${stop}`,
+					async (_label, refusal) => {
+						const captured = refusalOwner();
+						const next = refusalOwner();
+						let current = captured;
+						const entered = Promise.withResolvers<void>();
+						const release = Promise.withResolvers<void>();
+						const mock = createMockModel({ handler: { content: ["later explicit request"] } });
+						const agent = new Agent({
+							streamFn: mock.stream,
+							initialState: { model: mock.model },
+							steeringMode: "all",
+							followUpMode: "all",
+						});
+						agent.runRefusal = () => current.owner;
+						const target = { ...createUserMessage("withdrawn"), tag: "target" };
+						const survivor = createUserMessage("survivor");
+						const late = createUserMessage("later cohort");
+						const batches: (readonly AgentMessage[])[] = [];
+						let commits = 0;
+						agent.prepareQueuedMessages = async messages => {
+							batches.push(messages);
+							entered.resolve();
+							await release.promise;
+							if (completion === "rejected") throw new Error("later preparation failure");
+							return {
+								commit: () => {
+									commits++;
+									return [];
+								},
+							};
+						};
+						const enqueue = (message: AgentMessage) =>
+							queue === "steering" ? agent.steer(message) : agent.followUp(message);
+						enqueue(target);
+						enqueue(survivor);
+						const running = agent.continue().then(
+							() => ({ kind: "result" as const }),
+							error => ({ kind: "error" as const, error }),
+						);
+						try {
+							await entered.promise;
+							captured.refuse(refusal);
+							if (stop === "cancellation") agent.abort("later cancellation");
+							else agent.removePendingQueuedMessages(new Set([target]));
+							enqueue(late);
+							current = next;
+							release.resolve();
+							const outcome = await running;
+							expect({ commits, preparations: batches.length, calls: mock.calls.length }).toEqual({
+								commits: 0,
+								preparations: 1,
+								calls: 0,
+							});
+							expect(outcome).toEqual({ kind: "error", error: refusal });
+							if (outcome.kind === "error") expect(outcome.error).toBe(refusal);
+							expect(next.owner.refusal).toBeUndefined();
+							expect(queue === "steering" ? agent.peekSteeringQueue() : agent.peekFollowUpQueue()).toEqual(
+								stop === "cancellation" ? [target, survivor, late] : [survivor, late],
+							);
+							agent.prepareQueuedMessages = undefined;
+							await agent.continue();
+							expect(mock.calls).toHaveLength(1);
+						} finally {
+							release.resolve();
+							await running;
+						}
+					},
+				);
+			}
+		}
+	}
+
+	for (const queue of ["steering", "followUp"] as const) {
+		it.each(refusals)(
+			`does not commit an opening ${queue} preparation after its captured request refuses with %s`,
+			async (_label, refusal) => {
+				const { owner, refuse } = refusalOwner();
+				const entered = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const mock = createMockModel({ handler: { content: ["must not send"] } });
+				const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });
+				agent.runRefusal = () => owner;
+				const message = createUserMessage("prepared input");
+				let commits = 0;
+				agent.prepareQueuedMessages = async () => {
+					entered.resolve();
+					await release.promise;
+					return {
+						commit: () => {
+							commits++;
+							return [];
+						},
+					};
+				};
+				if (queue === "steering") agent.steer(message);
+				else agent.followUp(message);
+				// Opening preparation precedes #runLoop: its commit must be stopped here, not by terminal projection.
+				const running = agent.continue().then(
+					() => ({ kind: "result" as const }),
+					error => ({ kind: "error" as const, error }),
+				);
+				try {
+					await entered.promise;
+					refuse(refusal);
+					release.resolve();
+					const outcome = await running;
+					expect(commits).toBe(0);
+					expect(mock.calls).toHaveLength(0);
+					expect(queue === "steering" ? agent.peekSteeringQueue() : agent.peekFollowUpQueue()).toEqual([message]);
+					expect(outcome).toEqual({ kind: "error", error: refusal });
+					if (outcome.kind === "error") expect(outcome.error).toBe(refusal);
+				} finally {
+					release.resolve();
+					await running;
+				}
+			},
+		);
+	}
+
+	it("does not attach a later run's refusal to initial ownerless preparation", async () => {
+		const next = refusalOwner();
+		let live = false;
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const mock = createMockModel({ handler: { content: ["prepared before run start"] } });
+		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });
+		agent.runRefusal = () => (live ? next.owner : undefined);
+		agent.prepareQueuedMessages = async () => {
+			entered.resolve();
+			await release.promise;
+			throw new Error("initial preparation failure");
+		};
+		agent.followUp(createUserMessage("initial input"));
+		const running = agent.continue().then(
+			() => ({ kind: "result" as const }),
+			error => ({ kind: "error" as const, error }),
+		);
+		try {
+			await entered.promise;
+			next.refuse("another run refused");
+			live = true;
+			release.resolve();
+			const outcome = await running;
+			expect(outcome.kind === "error" && outcome.error instanceof Error ? outcome.error.message : outcome).toBe(
+				"initial preparation failure",
+			);
+			expect(agent.peekFollowUpQueue().map(message => userTexts([message]))).toEqual([["initial input"]]);
+			expect(mock.calls).toHaveLength(0);
+		} finally {
+			release.resolve();
+			await running;
+		}
+	});
+});
+
+it("keeps cancellation when it precedes a queued preparation refusal", async () => {
+	const external = new AbortController();
+	const { owner, refuse } = refusalOwner(external.signal);
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const mock = createMockModel({ handler: { content: ["must not send"] } });
+	const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });
+	agent.runRefusal = () => owner;
+	agent.prepareQueuedMessages = async () => {
+		entered.resolve();
+		await release.promise;
+		return undefined;
+	};
+	const message = createUserMessage("cancelled before refusal");
+	agent.followUp(message);
+	const running = agent.continue(external.signal).then(
+		() => ({ kind: "result" as const }),
+		error => ({ kind: "error" as const, error }),
+	);
+	try {
+		await entered.promise;
+		external.abort("cancelled first");
+		refuse("late refusal");
+		release.resolve();
+		expect(await running).toEqual({ kind: "error", error: "cancelled first" });
+		expect(owner.refusal).toBeUndefined();
+		expect(agent.peekFollowUpQueue()).toEqual([message]);
+		expect(mock.calls).toHaveLength(0);
+	} finally {
+		release.resolve();
+		await running;
+	}
 });

@@ -1266,15 +1266,29 @@ function injectExecutionAdditionalContext(
  * up-to-the-injection state — e.g. dropping late diagnostics a newer edit
  * superseded. Kept sync so it can never stall the loop.
  */
-function resolveAsides(entries: AsideMessage[] | undefined): AgentMessage[] {
-	if (!entries || entries.length === 0) return [];
+function resolveAsides(entries: AsideMessage[] | undefined, owner: AgentRunRefusal | undefined): AgentMessage[] {
+	if (!entries || entries.length === 0) {
+		throwIfRunRefused(owner);
+		return [];
+	}
 	const out: AgentMessage[] = [];
+	let next = 0;
 	try {
-		for (const entry of entries) {
+		while (next < entries.length) {
+			throwIfRunRefused(owner);
+			const entry = entries[next++];
 			const message = typeof entry === "function" ? entry() : entry;
 			if (message) out.push(message);
 		}
+		throwIfRunRefused(owner);
 	} catch (error) {
+		// Ready entries already left their producer, even when refusal prevents evaluating the remaining thunks.
+		if (owner?.refusal) {
+			while (next < entries.length) {
+				const entry = entries[next++];
+				if (typeof entry !== "function") out.push(entry);
+			}
+		}
 		discardAsides(out, toError(error));
 		throw error;
 	}
@@ -1282,13 +1296,23 @@ function resolveAsides(entries: AsideMessage[] | undefined): AgentMessage[] {
 }
 
 function discardAsides(messages: readonly AgentMessage[], error: Error): void {
+	let observerFailed = false;
+	let observerError: unknown;
 	for (const message of messages) {
 		try {
 			(message as CommittableAsideMessage)[ASIDE_MESSAGE_DISCARD]?.(error);
 		} catch (discardError) {
-			logger.error("Aside discard hook threw", { error: discardError });
+			try {
+				logger.error("Aside discard hook threw", { error: discardError });
+			} catch (error) {
+				if (!observerFailed) {
+					observerFailed = true;
+					observerError = error;
+				}
+			}
 		}
 	}
+	if (observerFailed) throw observerError;
 }
 
 /** Removes `drop`'s members from `messages` in place, so every holder of the array sees it. */
@@ -1513,6 +1537,7 @@ async function runLoopBody(
 	const unrecordedQueueInput = new WeakSet<AgentMessage>();
 	const dequeued = (messages: AgentMessage[]): AgentMessage[] => {
 		for (const message of messages) unrecordedQueueInput.add(message);
+		throwIfRunRefused(owner);
 		return messages;
 	};
 	const isQueueOwnedInput = (message: AgentMessage): boolean =>
@@ -1872,6 +1897,7 @@ async function runLoopBody(
 				// engaged (host /pause). An external abort releases the park so a
 				// cancelled run still unwinds while everything else stays frozen.
 				if (agentPauseGate.paused) await waitForProcessPause(config, signal);
+				throwIfRunRefused(owner);
 				// An abort that ends the park, or lands while the boundary dequeued
 				// input, leaves the run as an abort before that dequeue would have:
 				// the input goes back to its host, and only owed work still gets the
@@ -1971,10 +1997,9 @@ async function runLoopBody(
 					);
 				};
 				const failBeforeModel = async (error: unknown): Promise<void> => {
-					// Read before any await: a later cancellation does not replace an already accepted refusal.
-					const refused = owner?.refusal;
+					// The boxed decision survives later cancellation; read it again after record-only cleanup.
 					if (
-						!refused &&
+						!owner?.refusal &&
 						signal?.aborted &&
 						(await endAbortedBeforeModel(
 							turnMessages,
@@ -1989,7 +2014,8 @@ async function runLoopBody(
 					}
 					openTurn();
 					await recordTurnInputs().catch(logRecordOnlyFailure);
-					throw refused ? refused.error : error;
+					throwIfRunRefused(owner);
+					throw error;
 				};
 				try {
 					if (config.syncContextBeforeModelCall) {
@@ -2363,7 +2389,7 @@ async function runLoopBody(
 					if (!(err instanceof HarmonyLeakInterruption)) throw err;
 					if (err.recovered) {
 						if (harmonyTruncateResumeCount >= 2) {
-							await emitHarmonyAudit(config, err, "escalated", harmonyRetryAttempt);
+							await emitHarmonyAudit(config, err, "escalated", harmonyRetryAttempt, owner);
 							throw new Error(
 								`GPT-5 Harmony leak recurred after truncate-and-resume recovery (${signalListLabel(err.detection.signals)}).`,
 							);
@@ -2371,19 +2397,19 @@ async function runLoopBody(
 						harmonyTruncateResumeCount++;
 						recovered = err.recovered;
 						message = recovered.message;
-						await emitHarmonyAudit(config, err, "truncate_resume", harmonyRetryAttempt);
+						await emitHarmonyAudit(config, err, "truncate_resume", harmonyRetryAttempt, owner);
 						// A recovered message completes the turn, so the abort-retry counter
 						// resets like the normal success path (the truncate-resume counter
 						// keeps accumulating for its cross-turn cap).
 						harmonyRetryAttempt = 0;
 					} else {
 						if (harmonyRetryAttempt >= 2) {
-							await emitHarmonyAudit(config, err, "escalated", harmonyRetryAttempt);
+							await emitHarmonyAudit(config, err, "escalated", harmonyRetryAttempt, owner);
 							throw new Error(
 								`GPT-5 Harmony leak persisted after ${harmonyRetryAttempt} retries (${signalListLabel(err.detection.signals)}).`,
 							);
 						}
-						await emitHarmonyAudit(config, err, "abort_retry", harmonyRetryAttempt);
+						await emitHarmonyAudit(config, err, "abort_retry", harmonyRetryAttempt, owner);
 						harmonyRetryAttempt++;
 						retryingResponse = true;
 						continue;
@@ -2710,7 +2736,8 @@ async function runLoopBody(
 						: [...live, ...dequeued((await config.getSteeringMessages?.(signal)) || [])];
 					if (hasMoreToolCalls) {
 						// Mid-work: fold any non-interrupting asides into the next turn alongside steering.
-						const asides = signal?.aborted ? [] : resolveAsides(await config.getAsideMessages?.("work"));
+						pendingMessages = steering;
+						const asides = signal?.aborted ? [] : resolveAsides(await config.getAsideMessages?.("work"), owner);
 						pendingMessages = asides.length > 0 ? [...steering, ...asides] : steering;
 					} else {
 						// Stop boundary: only steering (live user input) forces another turn here. Leave
@@ -2740,11 +2767,13 @@ async function runLoopBody(
 			// above and this yield point (e.g. queued while onBeforeYield ran). Without
 			// this poll it would strand in the queue until the next manual prompt.
 			const lateSteering = signal?.aborted ? [] : dequeued((await config.getSteeringMessages?.(signal)) || []);
-			const asideMessages = signal?.aborted ? [] : resolveAsides(await config.getAsideMessages?.("stop"));
+			pendingMessages = lateSteering;
+			const asideMessages = signal?.aborted ? [] : resolveAsides(await config.getAsideMessages?.("stop"), owner);
+			pendingMessages = [...lateSteering, ...asideMessages];
 			const followUpMessages = signal?.aborted ? [] : dequeued((await config.getFollowUpMessages?.(signal)) || []);
-			if (lateSteering.length > 0 || asideMessages.length > 0 || followUpMessages.length > 0) {
+			pendingMessages.push(...followUpMessages);
+			if (pendingMessages.length > 0) {
 				// Set as pending so the inner loop processes them before stopping.
-				pendingMessages = [...lateSteering, ...asideMessages, ...followUpMessages];
 				continue;
 			}
 
@@ -2754,14 +2783,20 @@ async function runLoopBody(
 
 		endAgentStream(stream, newMessages, telemetry, stepCounter.count, owner);
 	} finally {
-		discardAsides(pendingMessages, new Error("Aside message was not committed before the agent loop ended"));
-		if (!preserveSoftRequirementState) {
-			softRequirementState.id = undefined;
-			softRequirementState.forcedToolChoice = undefined;
-			softRequirementState.escalations = 0;
-		}
-		if (deadlineTimer) {
-			clearTimeout(deadlineTimer);
+		try {
+			discardAsides(pendingMessages, new Error("Aside message was not committed before the agent loop ended"));
+		} finally {
+			try {
+				if (!preserveSoftRequirementState) {
+					softRequirementState.id = undefined;
+					softRequirementState.forcedToolChoice = undefined;
+					softRequirementState.escalations = 0;
+				}
+			} finally {
+				clearTimeout(deadlineTimer);
+				// Exceptional exits and cleanup share the same completion authority as ordinary exits.
+				throwIfRunRefused(owner);
+			}
 		}
 	}
 }
@@ -2771,6 +2806,7 @@ async function emitHarmonyAudit(
 	interruption: HarmonyLeakInterruption,
 	action: "truncate_resume" | "abort_retry" | "escalated",
 	retryN: number,
+	owner: AgentRunRefusal | undefined,
 ): Promise<void> {
 	await config.onHarmonyLeak?.(
 		createHarmonyAuditEvent({
@@ -2781,6 +2817,7 @@ async function emitHarmonyAudit(
 			removed: interruption.removed,
 		}),
 	);
+	throwIfRunRefused(owner);
 }
 
 interface PreparedProviderCall {

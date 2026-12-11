@@ -653,6 +653,7 @@ export class SpeculativeOperationCoordinator {
 			candidate.claimed = false;
 			this.#report(candidate, "commit_conflict", reason);
 			await this.#discardCandidate(candidate, "discarded", "speculative commit failed");
+			if (this.#ownerStopped()) return this.#discardForStoppedOwner(candidate);
 			throw error;
 		}
 	}
@@ -919,6 +920,7 @@ export class SpeculativeOperationCoordinator {
 		// candidate all release through here.
 		if (this.#closed || this.#ownerStopped()) return;
 		for (const candidate of this.#candidates.values()) {
+			if (this.#closed || this.#ownerStopped()) return;
 			if (this.#running >= this.maxInFlight) return;
 			if (candidate.state !== "queued") continue;
 			// A host may defer a local read until the finalized call survives
@@ -954,6 +956,7 @@ export class SpeculativeOperationCoordinator {
 	}
 
 	#startCandidate(candidate: SpeculativeToolCandidate, dependencies: SpeculativeToolCandidate[]): void {
+		if (this.#closed || this.#ownerStopped()) return;
 		candidate.state = "running";
 		candidate.startedAt = Date.now();
 		candidate.virtualStartedAt = dependencies.reduce(
