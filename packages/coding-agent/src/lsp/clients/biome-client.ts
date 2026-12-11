@@ -11,7 +11,7 @@ async function snapshotState(target: string): Promise<string> {
 	return String(Bun.hash(await Bun.file(target).arrayBuffer()));
 }
 
-function parseSeverity(severity: string): DiagnosticSeverity {
+function parseSeverity(severity: string): DiagnosticSeverity | undefined {
 	switch (severity) {
 		case "fatal":
 		case "error":
@@ -24,7 +24,7 @@ function parseSeverity(severity: string): DiagnosticSeverity {
 		case "hint":
 			return 4;
 		default:
-			throw new Error(`Unrecognized Biome diagnostic severity: ${severity}`);
+			return undefined;
 	}
 }
 
@@ -120,7 +120,7 @@ export class BiomeClient implements LinterClient {
 				if (result.exitCode !== 0 && result.exitCode !== 1) {
 					throw reportError(`command exited with code ${result.exitCode}`, result.stderr);
 				}
-				const diagnostics = this.#parseJsonOutput(result.stdout, target, resolvedCwd);
+				const diagnostics = this.#parseJsonOutput(result.stdout, target, resolvedCwd, result.stderr);
 				if (result.exitCode === 1 && diagnostics.length === 0) {
 					throw reportError("command failed without target lint findings", result.stderr);
 				}
@@ -133,39 +133,44 @@ export class BiomeClient implements LinterClient {
 		);
 	}
 
-	#parseJsonOutput(output: string, target: string, resolvedCwd: string): Diagnostic[] {
+	#parseJsonOutput(output: string, target: string, resolvedCwd: string, stderr: string): Diagnostic[] {
 		let parsed: unknown;
 		try {
 			parsed = JSON.parse(output);
 		} catch {
-			throw reportError(output.trim() ? "malformed JSON report" : "no JSON report");
+			throw reportError(output.trim() ? "malformed JSON report" : "no JSON report", stderr);
 		}
-		if (!isRecord(parsed) || !Array.isArray(parsed.diagnostics)) throw reportError("missing diagnostics array");
+		if (!isRecord(parsed) || !Array.isArray(parsed.diagnostics))
+			throw reportError("missing diagnostics array", stderr);
 		const diagnostics: Diagnostic[] = [];
 		for (const entry of parsed.diagnostics) {
 			if (!isRecord(entry) || typeof entry.message !== "string" || typeof entry.severity !== "string") {
-				throw reportError("unusable diagnostic in JSON report");
+				throw reportError("unusable diagnostic in JSON report", stderr);
 			}
 			const location = entry.location;
 			if (!isRecord(location) || typeof location.path !== "string" || !location.path) {
-				throw reportError(`diagnostic without a target location: ${entry.message}`);
+				throw reportError(`diagnostic without a target location: ${entry.message}`, stderr);
 			}
 			if (path.resolve(resolvedCwd, location.path) !== target) continue;
 			const start = position(location.start);
 			const end = location.end === undefined ? start : position(location.end);
 			if (!start || !end || end.line < start.line || (end.line === start.line && end.character < start.character)) {
-				throw reportError("unusable diagnostic location in JSON report");
+				throw reportError("unusable diagnostic location in JSON report", stderr);
+			}
+			const severity = parseSeverity(entry.severity);
+			if (severity === undefined) {
+				throw reportError(`unrecognized diagnostic severity: ${entry.severity}`, stderr);
 			}
 			diagnostics.push({
 				range: { start, end },
-				severity: parseSeverity(entry.severity),
+				severity,
 				message: entry.message,
 				source: "biome",
 				code: typeof entry.category === "string" ? entry.category : undefined,
 			});
 		}
 		if (parsed.diagnostics.length > 0 && diagnostics.length === 0) {
-			throw reportError("report has no diagnostics attributable to the requested target");
+			throw reportError("report has no diagnostics attributable to the requested target", stderr);
 		}
 		return diagnostics;
 	}

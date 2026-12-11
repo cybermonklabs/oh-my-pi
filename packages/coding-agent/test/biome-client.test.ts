@@ -247,6 +247,29 @@ describe("Biome lifecycle", () => {
 		await expect(client.lint(target)).rejects.toThrow(reason);
 	});
 
+	test.each([
+		{ name: "missing", output: "" },
+		{ name: "malformed", output: "{broken" },
+	])("retains CLI stderr when an exit-1 $name report is unusable", async ({ output }) => {
+		const { client, target } = await lintFixture(`
+process.stdout.write(${JSON.stringify(output)});
+process.stderr.write("  Invalid configuration:\\n\\tunknown field badOption\\n");
+process.exit(1);
+`);
+		await expect(client.lint(target)).rejects.toThrow("badOption");
+	});
+
+	test("retains CLI stderr when a report uses an unrecognized severity", async () => {
+		const { client, target } = await lintFixture(`
+const target = process.argv.at(-1);
+process.stdout.write(JSON.stringify({ diagnostics: [{ message: "drift", severity: "bogus", location: { path: target, start: { line: 1, column: 1 } } }] }));
+process.stderr.write("schema version mismatch\\n");
+`);
+		await expect(client.lint(target)).rejects.toThrow(
+			/unrecognized diagnostic severity: bogus.*schema version mismatch/,
+		);
+	});
+
 	test("distinguishes valid empty success from findings at lint exit 1", async () => {
 		const { client, target } = await lintFixture(`
 const fs = require("node:fs");

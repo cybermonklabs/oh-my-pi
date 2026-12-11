@@ -10,6 +10,8 @@
 
 - Automatic and explicit Biome diagnostics now queue across projects, cancel owned native processes, select each target's configuration, and report incomplete scans instead of false clean results.
 - A failure, timeout, or cancellation from any selected diagnostic server now produces an incomplete outcome, including scans with no findings and partial results from other servers.
+- RPC stdin EOF cancels a session's Biome scans without discarding diagnostic outcomes that settle before the session is disposed.
+- Unusable Biome reports retain the CLI's stderr cause instead of reporting only a missing or malformed JSON report.
 
 ## [18.18.6] - 2026-11-09
 

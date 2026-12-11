@@ -34,6 +34,10 @@ For a bare command, OMP checks the target's project-local and ancestor installat
 Formatting uses the same target-specific project selection.
 A target without an applicable Biome root starts no Biome command and reports an incomplete diagnostic outcome when Biome was selected.
 
+On RPC stdin EOF, OMP cancels and joins the session's current native Biome requests without invalidating their diagnostic reports.
+A diagnostic outcome that settles before final session disposal keeps successful servers' findings and Biome's cancellation reason; requests started after that cancellation use a fresh request signal.
+The input drain covers command admission, not model turns: final session disposal aborts a running turn, drops undelivered late reports, and cancels and joins remaining native work.
+
 ## Config file locations
 
 OMP merges LSP config from multiple sources, lowest to highest precedence:

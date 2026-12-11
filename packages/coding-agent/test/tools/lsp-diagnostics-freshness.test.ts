@@ -16,6 +16,10 @@ import { DeferredDiagnostics } from "@oh-my-pi/pi-coding-agent/lsp/deferred-diag
 import { formatOutputNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
 import { LspTool } from "@oh-my-pi/pi-coding-agent/lsp/tool";
 import { scheduleBiomeScan } from "@oh-my-pi/pi-coding-agent/lsp/clients/biome-scheduler";
+import { clearLinterClientCache } from "@oh-my-pi/pi-coding-agent/lsp/clients";
+import { BiomeClient } from "@oh-my-pi/pi-coding-agent/lsp/clients/biome-client";
+import * as biomeProcess from "@oh-my-pi/pi-coding-agent/lsp/clients/biome-process";
+import { LspSession } from "@oh-my-pi/pi-coding-agent/lsp/session";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 
 const TEST_SERVER: ServerConfig = {
@@ -1062,6 +1066,191 @@ describe("LSP diagnostics freshness", () => {
 		expect(late.messages).toEqual([]);
 		expect(late.summary).toContain("biome");
 		expect(late.summary).toMatch(/abort|cancel/i);
+	});
+
+	it.each(["inline", "deferred"] as const)(
+		"retains healthy findings and cancelled Biome context in %s writes without a session change",
+		async delivery => {
+			if (delivery === "deferred") {
+				vi.spyOn(Bun, "sleep").mockImplementation((() => Promise.resolve()) as typeof Bun.sleep);
+			}
+			const cwd = tempDir.path();
+			await Bun.write(path.join(cwd, "biome.json"), "{}\n");
+			const biome: ServerConfig = {
+				command: process.execPath,
+				fileTypes: [".ts"],
+				rootMarkers: ["biome.json"],
+				createClient: BiomeClient.create,
+			};
+			const healthy: ServerConfig = {
+				command: "healthy-eof",
+				fileTypes: [".ts"],
+				rootMarkers: [],
+				createClient: () => ({
+					format: async (_target, content) => content,
+					lint: async () => [createDiagnostic("healthy server finding")],
+				}),
+			};
+			vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers: {} });
+			vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([
+				["healthy", healthy],
+				["biome", biome],
+			]);
+			vi.spyOn(lspClient, "notifyWorkspaceWatchedFiles").mockResolvedValue();
+			const started = Promise.withResolvers<void>();
+			const aborted = Promise.withResolvers<void>();
+			const cleanup = Promise.withResolvers<void>();
+			// Keep real project selection, owned dispatch, scheduling and aggregation.
+			// Only native execution is held at its method boundary.
+			const native = vi.spyOn(biomeProcess, "runBiome").mockImplementation(async (_args, _cwd, _command, signal) => {
+				if (!signal) throw new Error("Owned Biome scan requires a cancellation signal");
+				started.resolve();
+				signal.addEventListener("abort", () => aborted.resolve(), { once: true });
+				await cleanup.promise;
+				signal.throwIfAborted();
+				return { stdout: '{"diagnostics":[]}', stderr: "", exitCode: 0, ok: true };
+			});
+			const owner = new LspSession();
+			const lifetime = owner.signal;
+			const delivered = Promise.withResolvers<DeferredDiagnosticsEntry>();
+			const session: ToolSession = {
+				cwd,
+				hasUI: false,
+				getSessionFile: () => null,
+				getSessionSpawns: () => "*",
+				settings: Settings.isolated({
+					"lsp.formatOnWrite": false,
+					"lsp.diagnosticsOnWrite": true,
+					"lsp.diagnosticsDeduplicate": true,
+				}),
+				lspSession: owner,
+				queueDeferredDiagnostics: delivery === "deferred" ? entry => delivered.resolve(entry) : undefined,
+			};
+			const write = new WriteTool(session).execute("accepted-before-eof", {
+				path: path.join(cwd, "accepted.ts"),
+				content: "export const value = 1;\n",
+			});
+			let cancellation: Promise<void> | undefined;
+			try {
+				await started.promise;
+				if (delivery === "deferred") expect((await write).details?.diagnostics).toBeUndefined();
+				let joined = false;
+				cancellation = owner.cancelRequests().then(() => {
+					joined = true;
+				});
+				await aborted.promise;
+				expect(joined).toBe(false);
+				expect(lifetime.aborted).toBe(false);
+				cleanup.resolve();
+				await cancellation;
+				const result = await write;
+				const report = delivery === "deferred" ? await delivered.promise : result.details?.diagnostics;
+				expect(report?.messages.some(message => message.includes("healthy server finding"))).toBe(true);
+				expect(report?.incomplete).toEqual([{ server: "biome", reason: expect.stringMatching(/cancel/i) }]);
+				expect(report?.summary).toContain("biome");
+				expect(report?.summary).toMatch(/cancel/i);
+				if (delivery === "deferred") expect((await delivered.promise).isStale()).toBe(false);
+				else expect(formatOutputNotice(result.details?.meta)).toMatch(/biome.*cancel/i);
+
+				// Work accepted during the drain gets a fresh request cohort, not
+				// a permanently disposed session or an absent Biome configuration.
+				const later = await new WriteTool({ ...session, queueDeferredDiagnostics: undefined }).execute(
+					"accepted-during-drain",
+					{ path: path.join(cwd, "later.ts"), content: "export const later = 1;\n" },
+				);
+				expect(
+					later.details?.diagnostics?.messages.some(message => message.includes("healthy server finding")),
+				).toBe(true);
+				expect(later.details?.diagnostics?.incomplete).toBeUndefined();
+				expect(native).toHaveBeenCalledTimes(2);
+			} finally {
+				cleanup.resolve();
+				owner.abort();
+				await Promise.allSettled([write, cancellation]);
+				await owner.dispose();
+				await clearLinterClientCache(cwd);
+			}
+		},
+	);
+
+	it("keeps another session's shared Biome consumer alive when native requests are cancelled", async () => {
+		const cwd = tempDir.path();
+		await Bun.write(path.join(cwd, "biome.json"), "{}\n");
+		const target = path.join(cwd, "shared-native.ts");
+		const biome: ServerConfig = {
+			command: process.execPath,
+			fileTypes: [".ts"],
+			rootMarkers: ["biome.json"],
+			createClient: BiomeClient.create,
+		};
+		const healthy: ServerConfig = {
+			command: "healthy-shared",
+			fileTypes: [".ts"],
+			rootMarkers: [],
+			createClient: () => ({
+				format: async (_file, content) => content,
+				lint: async () => [createDiagnostic("healthy server finding")],
+			}),
+		};
+		vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers: {} });
+		vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([
+			["healthy", healthy],
+			["biome", biome],
+		]);
+		vi.spyOn(lspClient, "notifyWorkspaceWatchedFiles").mockResolvedValue();
+		const release = Promise.withResolvers<Diagnostic[]>();
+		const blocker = scheduleBiomeScan({}, `${target}.blocker`, "blocker", cwd, () => release.promise);
+		const joined = Promise.withResolvers<void>();
+		let requests = 0;
+		let attempts = 0;
+		// Hold both owned requests pending behind a separate scan so they share
+		// one attempt. Replace native execution, not runLinterRequest ownership.
+		vi.spyOn(BiomeClient.prototype, "lint").mockImplementation((file, signal) => {
+			const pending = scheduleBiomeScan(
+				{},
+				file,
+				"unchanged",
+				cwd,
+				async () => {
+					attempts++;
+					return [createDiagnostic("shared Biome finding")];
+				},
+				signal,
+			);
+			if (++requests === 2) joined.resolve();
+			return pending;
+		});
+		const cancelledOwner = new LspSession();
+		const liveOwner = new LspSession();
+		const session: ToolSession = {
+			cwd,
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			settings: Settings.isolated({ "lsp.formatOnWrite": false, "lsp.diagnosticsOnWrite": true }),
+		};
+		const args = { path: target, content: "export const value = 1;\n" };
+		const cancelled = new WriteTool({ ...session, lspSession: cancelledOwner }).execute("cancelled-session", args);
+		const live = new WriteTool({ ...session, lspSession: liveOwner }).execute("live-session", args);
+		try {
+			await joined.promise;
+			await cancelledOwner.cancelRequests();
+			const affected = (await cancelled).details?.diagnostics;
+			expect(affected?.messages.some(message => message.includes("healthy server finding"))).toBe(true);
+			expect(affected?.incomplete).toEqual([{ server: "biome", reason: expect.stringMatching(/cancel/i) }]);
+			release.resolve([]);
+			const surviving = (await live).details?.diagnostics;
+			expect(surviving?.messages.some(message => message.includes("shared Biome finding"))).toBe(true);
+			expect(surviving?.incomplete).toBeUndefined();
+			expect(attempts).toBe(1);
+		} finally {
+			release.resolve([]);
+			cancelledOwner.abort();
+			liveOwner.abort();
+			await Promise.allSettled([blocker, cancelled, live]);
+			await Promise.all([cancelledOwner.dispose(), liveOwner.dispose()]);
+			await clearLinterClientCache(cwd);
+		}
 	});
 
 	it("drops a stale cross-tool result before it can modify the diagnostics ledger", () => {
