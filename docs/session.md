@@ -460,6 +460,38 @@ Current core-owned values include:
 | `provider-fallbacks`     | `{ version: 1, fallbacks: Array<{ api: "anthropic-messages", baseUrl: string, modelId: string, off: "strict-tools" \| "unsigned-thinking-replay" \| "thinking-replay" \| "cache-control" \| "cache-control-options" } \| { api: "anthropic-messages", baseUrl: string, modelId: string, off: "thinking-blocks", blocks: string[] } \| { api: "openai-completions" \| "openai-responses", provider: string, baseUrl: string, modelId: string, off: "strict-tools" }> }`: the fallbacks the session's provider state keeps, each what the requests for an endpoint and model (on chat completions and Responses, of a provider too) leave out since the endpoint rejected it with a 400: strict tools (a grammar 400); on Anthropic, unsigned thinking replayed as thinking (it goes out as text), any replayed thinking, `cache_control` breakpoints, their `ttl` and `scope`, and the thinking blocks it strips after a prefix-binding or modified-thinking 400, by the replay keys the provider uses (`thinking:<signature>`, `redacted:<data>`); no credential | `AgentSession` writes one when the provider state's fallbacks differ from the session's newest record, which it checks when a provider turns one on (in the request it retries, or a side request; the `cache_control` ones once the request without them has carried the reply), after a model switch, `/fresh` or `/clear` (which close states that may keep one, as the provider's `close()` clears them), when the process goes on in a copy of the session (a branch into a new file, `/fork` from an earlier message, which may lack the record), and before each primary request. The newest record on any branch, whichever session wrote it, is the session's. A process that reads the session's entries in whole (a resume, a `/resume` switch or reload, `omp --fork`, a resume of a session that moved away, a rolled-back switch) puts that record's fallbacks in the provider state in place of what it kept, before its first request, so that request leaves out what the endpoint rejected, as the session's last request did, and the declared-tools digest counts the strict-tools one; a Responses fallback for a model the process does not know is left out. `/new` starts without any. Anthropic's fast-mode fallback (`speed` refused for the account) is not recorded: a refused request is not served and its retry sends what the last request sent, and it is the account's, which a later process may not use. |
 | `plan-reference-prompt`  | None                                                                                                                                                                                                                                                     | `AgentSession.markPlanReferenceSent()` writes one when the prompt sent next carries the approved plan in its own text (plan review's plan-approved prompt), so no approved-plan reference message goes out with it. A branch that holds it and grows past it, since its newest approval, compaction and `/clear`, carries the plan as one holding a `plan-mode-reference` message does: a process that resumes the session, a switch back to it and a `/tree` move read either one, and the first request sends no second copy of the plan. |
 
+While a prefix-bound session keeps a restored `system-prompt`, `eval` advertises the callable names from its stored
+`toolNames` and, when command transport is enabled, `toolCommandNames` (or legacy `xdevNames`). These names retain the
+eval bridge's exclusions and unambiguous wire aliases; tools presented through eval namespaces remain excluded from
+this inventory. A tool registered or enabled at `session_start` therefore need not change the declarations sent by
+the transcript's last request. Commits that keep the restored base keep its eval inventory too. A custom prompt, or
+one without a command catalog, can record fewer command names than eval previously advertised: a rebuild records
+only catalog and routed MCP command names. If restoring that incomplete inventory changes the declarations, the
+first request releases the stored prompt as before.
+
+A prompt refresh that no settings change or tool-set apply started also keeps a restored base when its change is
+told in full and the render changes only existing instruction sections' text. The render becomes the live build
+whose sections the notices tell. Adding or removing a section, or changing its surrounding frame, replaces the base.
+For example, adding a skill to an existing skills list can keep it; adding the first skill also adds the template's
+skills heading and surrounding guidance and changes bash's skill hint, so it does not qualify.
+
+When a release or lapse rebuild replaces a base after `before_agent_start` prepared a turn override, exactly one
+contiguous copy of the old base's blocks in that override is replaced with the new base's blocks. Prepended and
+appended blocks stay in place. An override that rewrites, drops or duplicates the old base is ambiguous and goes out
+unchanged for that request; the next run prepares a new override. The handlers are not run again at release. Roster
+notices account for a restored base the override retains; command notices account for the committed catalog and
+route blocks it retains, including a partial catalog.
+
+Command notices are previewed before pre-prompt maintenance so their documentation is included in its estimate.
+After maintenance, an identical notice, or a removal-only notice whose removals are a subset of those previewed,
+can still be sent. A lapse rebuild can absorb a stored catalog command's removal while a command announced only in
+history still needs its removal notice on that request. New mounts, new removals outside the preview, and changed
+documentation wait for the next prompt's estimate unless maintenance replaced the history.
+
+New `/tan` clones explicitly record the spawn policy they run with (`spawns: "*"`) in their `session_init`, so a
+cold revive retains that policy. Eval's spawn guidance is still gated by the recursion limit at the revived agent's
+depth; a wildcard does not override it. Older records without `spawns` still deny spawning even below that limit.
+
 An append-only model uses a different `system-prompt` record. It stores `{ modelKey, digest, blocks }` when the
 session first sends the leading developer items to that model. A restart or a switch back to that model uses those
 blocks even if the cache entry expired or the prompt settings changed. If the session store masked the blocks,

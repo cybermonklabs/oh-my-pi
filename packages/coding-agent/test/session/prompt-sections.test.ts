@@ -152,6 +152,27 @@ describe("promptSections", () => {
 			},
 		]);
 	});
+
+	it("locates sections in their original blocks, not at earlier copies of their text", () => {
+		const repeated = "A repeated sentence.";
+		const [template, project] = promptBlocks({
+			skills: ["review: Review it"],
+			files: [["/repo/AGENTS.md", "Run make."]],
+			appended: `\n \t\n${repeated} \t\n\n# Next\nDo this.`,
+		});
+		const blocks = [`${template}\n${repeated}`, "An intervening block.", project];
+		const sections = promptSections(blocks, { withSpans: true });
+		expect(sections.map(({ blockIndex, start, end }) => blocks[blockIndex].slice(start, end))).toEqual(
+			promptSections(blocks).map(section => section.text),
+		);
+		expect(sections.map(section => section.blockIndex)).toEqual([0, 2, 2, 2]);
+		expect(sections[2]).toMatchObject({
+			kind: "preamble",
+			text: repeated,
+			start: project.indexOf(repeated),
+			end: project.indexOf(repeated) + repeated.length,
+		});
+	});
 });
 
 describe("changedSections", () => {

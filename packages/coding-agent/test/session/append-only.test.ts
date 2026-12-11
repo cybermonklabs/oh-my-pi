@@ -1406,6 +1406,8 @@ for (const kind of noticeKinds) {
 		const staleListing = kind.type === "tool-roster-notice" || kind.type === "tool-command-mount-notice";
 		const extension: ExtensionFactory = pi => {
 			pi.on("before_agent_start", event => {
+				// A retained catalog already announces its commands. Omit it here so this row requires a mount notice.
+				if (kind.type === "tool-command-mount-notice") return { systemPrompt: [GUIDE] };
 				if (staleListing) return { systemPrompt: [...event.systemPrompt, GUIDE] };
 			});
 		};
@@ -1445,9 +1447,14 @@ for (const kind of noticeKinds) {
 				// The override compares its tool listing with the startup listing.
 				// Set the live roster before the first send so this row tests notices, not declaration changes.
 				if (staleListing) {
-					await session.refreshRpcHostTools([lookupTool()]);
+					const lookup = lookupTool();
+					// Raw RPC AgentTools do not pass through the custom-tool adapter's discoverable default.
+					if (kind.type === "tool-command-mount-notice") lookup.loadMode = "discoverable";
+					await session.refreshRpcHostTools([lookup]);
 					if (kind.type === "tool-command-mount-notice") {
 						await session.setActiveToolPresentation(session.getEnabledToolNames(), ["lookup_record"]);
+						expect(session.getMountedToolCommandNames()).toContain("lookup_record");
+						expect(session.getActiveToolNames()).not.toContain("lookup_record");
 					}
 				}
 				await session.prompt("First turn.");

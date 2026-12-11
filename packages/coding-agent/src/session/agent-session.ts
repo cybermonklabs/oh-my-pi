@@ -11967,7 +11967,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (eager >= 0) messages.splice(eager, 1);
 				}
 			}
-			// Maintenance can absorb a delta into the prompt. Derive notices only afterwards.
+			// Maintenance can absorb a delta into the prompt. Derive notices only afterwards: exact previews and
+			// removal-only subsets fit its estimate; other command changes wait for the next prompt's estimate.
 			const hiddenNotices = [
 				this.model && isAppendOnlyModel(this.model)
 					? this.#tools.appendOnlyPrompt.change(this.model, this.agent.state.systemPrompt, this.messages)

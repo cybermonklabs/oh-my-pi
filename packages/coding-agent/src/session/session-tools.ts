@@ -144,6 +144,7 @@ import {
 	type PromptSectionChange,
 	type PromptSectionRef,
 	promptSectionKey,
+	promptSections,
 	SKILLS_SECTION,
 } from "./prompt-sections";
 import { SESSION_AGENT_NOTICE_TYPE } from "./queued-messages";
@@ -375,6 +376,36 @@ interface ToolSetPlan {
 /** Equal elements by identity, in order; also used for prompt blocks and declaration strings. */
 function sameItems<T>(left: readonly T[], right: readonly T[]): boolean {
 	return left.length === right.length && left.every((item, index) => Object.is(item, right[index]));
+}
+
+/** Replaces instruction sections at their parsed spans, leaving their surrounding frame unchanged. */
+function sectionFrame(blocks: readonly string[]): string[] {
+	const frame = [...blocks];
+	const sections = promptSections(blocks, { withSpans: true });
+	for (let i = sections.length - 1; i >= 0; i--) {
+		const section = sections[i];
+		const { blockIndex, start, end } = section;
+		const block = frame[blockIndex];
+		const mark = `\u0000${promptSectionKey(section)}\u0000`;
+		frame[blockIndex] = block.slice(0, start) + mark + block.slice(end);
+	}
+	return frame;
+}
+
+/** Adding or removing a section changes its frame too, so only existing sections' text may differ. */
+function differsInSectionsAlone(base: readonly string[], built: readonly string[]): boolean {
+	return sameItems(sectionFrame(base), sectionFrame(built));
+}
+
+/** First contiguous occurrence of `run` in `blocks` at or after `from`; -1 when absent or `run` is empty. */
+function blockRunIndex(blocks: readonly string[], run: readonly string[], from = 0): number {
+	if (run.length === 0) return -1;
+	for (let start = from; start + run.length <= blocks.length; start++) {
+		let index = 0;
+		while (index < run.length && blocks[start + index] === run[index]) index++;
+		if (index === run.length) return start;
+	}
+	return -1;
 }
 
 interface SessionToolsOptions {
@@ -2076,9 +2107,6 @@ export class SessionTools {
 		};
 		this.#basePromptListing = this.#startupListing;
 		this.#recordPromptRoster(this.#startupListing.toolNames);
-		const restoredReply = this.#latestReply();
-		this.#restoredTranscript = restoredReply && { reply: restoredReply, promptDigest: this.recordedPromptDigest() };
-		this.#restoreTranscriptPrompt();
 		this.#skills = options.skills ?? [];
 		this.#promptSkills = this.#skills;
 		this.#skillWarnings = options.skillWarnings ?? [];
@@ -2101,6 +2129,9 @@ export class SessionTools {
 		if (options.inheritedHiddenSkillNames?.length)
 			this.#hiddenSkillNames = new Set(options.inheritedHiddenSkillNames);
 		this.#promptSurface = this.#derivePromptSurface();
+		const restoredReply = this.#latestReply();
+		this.#restoredTranscript = restoredReply && { reply: restoredReply, promptDigest: this.recordedPromptDigest() };
+		this.#restoreTranscriptPrompt();
 		this.#recordPromptModel(this.#host.model());
 		this.captureInitialToolSignature();
 	}
@@ -2273,7 +2304,7 @@ export class SessionTools {
 	 * Pushes `base` to the agent as the effective system prompt, unless an active
 	 * per-turn {@link #turnSystemPromptOverride} takes precedence. Every base
 	 * rebuild applies its result through here so a mid-turn rebuild preserves the
-	 * override.
+	 * override. Releases rebase append/prepend-only overrides onto the replacement base.
 	 */
 	#applyAgentSystemPrompt(base: string[]): void {
 		this.#host.agent.setSystemPrompt(this.#turnSystemPromptOverride ?? base);
@@ -2282,7 +2313,7 @@ export class SessionTools {
 	/**
 	 * Registers the per-turn `before_agent_start` system-prompt override and
 	 * applies it to the agent. Base rebuilds during the turn preserve it until
-	 * {@link clearTurnSystemPromptOverride}.
+	 * {@link clearTurnSystemPromptOverride}, except when a release rebases its unchanged base blocks.
 	 */
 	setTurnSystemPromptOverride(prompt: string[], base: string[]): void {
 		this.#turnSystemPromptOverride = prompt;
@@ -2298,9 +2329,35 @@ export class SessionTools {
 		this.#lastTurnSystemPromptOverride = {
 			prompt,
 			base,
-			listing: { ...this.#startupListing, toolCommandNames: known },
+			listing: {
+				...this.#startupListing,
+				toolNames:
+					(this.#keptRestoredPrompt() || this.#keepsReleasedBuild()) && blockRunIndex(prompt, base) >= 0
+						? listing.toolNames
+						: this.#startupListing.toolNames,
+				toolCommandNames: known,
+			},
 		};
 		this.#host.agent.setSystemPrompt(prompt);
+	}
+
+	/**
+	 * Replace exactly one contiguous copy of the hook's old base without running the hook again.
+	 * Rewritten, dropped or duplicated base blocks remain as the extension returned them until the next run.
+	 */
+	#rebaseTurnOverride(replaced: readonly string[]): void {
+		const override = this.#turnSystemPromptOverride;
+		const last = this.#lastTurnSystemPromptOverride;
+		const base = this.#baseSystemPrompt;
+		if (!override || last?.prompt !== override || sameItems(base, replaced) || !sameItems(last.base, replaced)) {
+			return;
+		}
+		const start = blockRunIndex(override, replaced);
+		if (start < 0 || blockRunIndex(override, replaced, start + 1) >= 0) return;
+		this.setTurnSystemPromptOverride(
+			[...override.slice(0, start), ...base, ...override.slice(start + replaced.length)],
+			base,
+		);
 	}
 
 	/**
@@ -2702,16 +2759,21 @@ export class SessionTools {
 
 	/** Canonical and unambiguous wire names accepted by the eval bridge. */
 	getEvalBridgeToolNames(): string[] {
-		const names = new Set<string>();
-		for (const name of this.getEnabledToolNames()) {
+		return this.#evalBridgeNames(this.getEnabledToolNames().filter(name => this.#toolRegistry.has(name)));
+	}
+
+	/** Includes recorded names absent from the live registry, retaining callable-name and wire-alias rules. */
+	#evalBridgeNames(names: Iterable<string>): string[] {
+		const bridged = new Set<string>();
+		for (const name of names) {
 			const tool = this.#toolRegistry.get(name);
-			if (!tool || !isEvalBridgeToolCallable(tool)) continue;
-			names.add(name);
-			if (tool.customWireName && resolveToolWireName(this.#toolRegistry, tool.customWireName) === tool) {
-				names.add(tool.customWireName);
+			if (!isEvalBridgeToolCallable(tool ?? { name })) continue;
+			bridged.add(name);
+			if (tool?.customWireName && resolveToolWireName(this.#toolRegistry, tool.customWireName) === tool) {
+				bridged.add(tool.customWireName);
 			}
 		}
-		return [...names];
+		return [...bridged];
 	}
 
 	/**
@@ -3876,7 +3938,7 @@ export class SessionTools {
 				this.#promptHiddenSkillNames = this.#hiddenSkillNames;
 				// Publish the exact surface the prompt rendered with — never
 				// re-derive from live settings, which could diverge mid-flight.
-				this.#promptSurface = candidateSurface ?? this.#promptSurface;
+				this.#promptSurface = this.#committedSurface(candidateSurface ?? this.#promptSurface);
 			} else if (frozenSignature) {
 				this.#lastAppliedToolSignature = frozenSignature;
 				this.#promptRosterHeld = true;
@@ -4460,7 +4522,8 @@ export class SessionTools {
 	 * told in full ({@link WithheldChange.toldInFull}), so no age releases it,
 	 * and the stored prompt is kept until a lapse, a compaction, a change of
 	 * the model or a move to another transcript, a later restart's included
-	 * (its hold record carries the mark). A setting held, or changed while no
+	 * (its hold record carries the mark). A refresh that changes instruction sections alone keeps it too,
+	 * recording its render as the live build whose sections the notices tell. A setting held, or changed while no
 	 * process ran, is told by nothing, so it keeps the five-minute bound.
 	 * The settings a held change the session records holds go into the
 	 * settings notice ({@link takeSettingsNotice}), each with the value the
@@ -4542,7 +4605,9 @@ export class SessionTools {
 	/**
 	 * Restores the prompt the branch stores for `promptDigest` as the base, in place of this process's own build, when
 	 * {@link #restoreTranscriptPrompt} keeps it, and returns whether it did. `recorded` is the session's record of the
-	 * change it withholds ({@link #recordedHold}), read here when not given.
+	 * change it withholds ({@link #recordedHold}), read here when not given. The stored roster and command catalog
+	 * also restore eval's advertised inventory; a custom prompt that omits a mounted command can still change its
+	 * declarations and release the stored prompt at the first request.
 	 */
 	#restoreStoredPrompt(promptDigest: string, operatorDigest: string, recorded?: RecordedHold): boolean {
 		const stored = this.#storedPrompt(promptDigest);
@@ -4623,6 +4688,13 @@ export class SessionTools {
 		// The transcript's requests carried the stored roster, devices and skills: a request's roster, mount and skill
 		// notices tell what differs now.
 		this.#basePromptListing = storedPromptListing(stored);
+		this.#promptSurface = {
+			...this.#promptSurface,
+			evalToolNames: this.#evalBridgeNames([
+				...stored.toolNames,
+				...(this.#toolCommands ? stored.toolCommandNames : []),
+			]).filter(name => !this.#evalBoundNames.has(name)),
+		};
 		return true;
 	}
 
@@ -4671,9 +4743,15 @@ export class SessionTools {
 		return this.#baseSystemPrompt;
 	}
 
+	/** Keep the restored eval inventory until a commit replaces the restored base, not just its surface. */
+	#committedSurface(candidate: PromptSurface): PromptSurface {
+		if (!this.#keptRestoredPrompt()) return candidate;
+		return { ...candidate, evalToolNames: this.#promptSurface.evalToolNames };
+	}
+
 	/**
-	 * Records `render`, a render of this process's own build that leaves the base its bytes (it has them, or a held
-	 * roster keeps them), as the live build the base keeps its bytes in place of ({@link #liveBuild}), so the
+	 * Records `render`, a render of this process's own build that leaves the base its bytes (it has them, a held
+	 * roster keeps them, or only told instruction sections differ), as the live build ({@link #liveBuild}), so the
 	 * instruction texts are told as the render gives them: the build the kept restored transcript prompt stands in for
 	 * ({@link #baseStandIn}), or, after a release that kept the stored bytes, the build that release saved
 	 * ({@link #releasedBuild}), which a render of the base's own bytes ends.
@@ -4802,35 +4880,38 @@ export class SessionTools {
 		if (!this.#restoredPromptDue(lapsed) && !(lapsed && this.#keepsReleasedBuild())) return Promise.resolve();
 		return this.runToolRegistryMutation(async () => {
 			if (this.#host.isDisposed()) return;
-			const restored = this.#restoredPrompt;
-			if (restored && this.#restoredPromptDue(lapsed)) {
-				const previousStandIn = this.#baseStandIn;
-				const standIn = previousStandIn?.base === restored.base ? previousStandIn : undefined;
-				const setBack = this.#restoredSettingsSetBack(restored);
-				this.#restoredPrompt = undefined;
-				if (standIn) this.#baseStandIn = undefined;
-				try {
-					if (this.#heldSettingsRebuild) {
-						await this.#absorbHeldSettingsRebuild();
-					} else if (!setBack) {
-						const prepared = await this.#prepareBaseSystemPrompt();
-						prepared?.commit?.();
-					} else if (standIn && !sameItems(standIn.build, restored.base)) {
-						// The stored bytes are this process's own build but for what that build changed since they were
-						// stored.
-						this.#releasedBuild = { base: restored.base, build: standIn.build };
+			const replaced = this.#baseSystemPrompt;
+			try {
+				const restored = this.#restoredPrompt;
+				if (restored && this.#restoredPromptDue(lapsed)) {
+					const previousStandIn = this.#baseStandIn;
+					const standIn = previousStandIn?.base === restored.base ? previousStandIn : undefined;
+					const setBack = this.#restoredSettingsSetBack(restored);
+					this.#restoredPrompt = undefined;
+					if (standIn) this.#baseStandIn = undefined;
+					try {
+						if (this.#heldSettingsRebuild) {
+							await this.#absorbHeldSettingsRebuild();
+						} else if (!setBack) {
+							const prepared = await this.#prepareBaseSystemPrompt();
+							prepared?.commit?.();
+						} else if (standIn && !sameItems(standIn.build, restored.base)) {
+							// A set-back release leaves the live build beside the stored bytes.
+							this.#releasedBuild = { base: restored.base, build: standIn.build };
+						}
+					} catch (error) {
+						// Still due: the next request tries again.
+						this.#restoredPrompt ??= { ...restored, due: true };
+						this.#baseStandIn ??= previousStandIn;
+						throw error;
 					}
-				} catch (error) {
-					// Still due: the next request tries again.
-					this.#restoredPrompt ??= { ...restored, due: true };
-					this.#baseStandIn ??= previousStandIn;
-					throw error;
+					this.#endWithheldChangeIfBaseKept(restored);
 				}
-				// This process's own build came out with the stored bytes: they withhold nothing any more.
-				this.#endWithheldChangeIfBaseKept(restored);
-			}
-			if (lapsed && this.#keepsReleasedBuild() && (await this.#prepareBaseSystemPrompt())?.commit?.()) {
-				this.#releasedBuild = undefined;
+				if (lapsed && this.#keepsReleasedBuild() && (await this.#prepareBaseSystemPrompt())?.commit?.()) {
+					this.#releasedBuild = undefined;
+				}
+			} finally {
+				this.#rebaseTurnOverride(replaced);
 			}
 		});
 	}
@@ -5647,9 +5728,9 @@ export class SessionTools {
 	 * The mount notice a prompt's request carries once its pre-prompt maintenance ran with `preview` in its estimate.
 	 * A hidden base rebuild can leave it byte-identical: the exact content was budgeted, so it goes out. Maintenance
 	 * that replaced the history (a compaction) made room for what the context it left lacks, so the notice is derived
-	 * from that context. Any other change to its rendered content was not estimated: a mount or unmount during the
-	 * await, a same-named MCP tool reconnecting with other docs (mount membership and the applied-tool signature stay
-	 * the same), or a rebuilt base catalog. Then no request carries a mount notice until the next prompt budgets it.
+	 * from that context. A removal-only subset of the preview still fits its estimate when a rebuilt catalog
+	 * absorbs other removals. Other content changes, including new mounts and changed command documentation,
+	 * wait until the next prompt budgets them.
 	 */
 	takeToolCommandMountNotice(
 		preview: ToolCommandMountNoticePreview,
@@ -5658,6 +5739,16 @@ export class SessionTools {
 		const notice = this.#toolCommandMountNotice(history, this.#host.agent.state.systemPrompt);
 		if (history !== preview.history || this.#toolCommandNoticeContentKey(notice) === preview.contentKey)
 			return notice;
+		const estimatedRemovals = preview.notice?.details?.removed;
+		const details = notice?.details;
+		if (
+			details &&
+			details.added.length === 0 &&
+			estimatedRemovals &&
+			details.removed.every(name => estimatedRemovals.includes(name))
+		) {
+			return notice;
+		}
 		this.#toolCommandMountNoticeDeferred = true;
 		return undefined;
 	}
@@ -6430,7 +6521,8 @@ export class SessionTools {
 	 * other rebuild renders the live settings anyway, so one that changes the
 	 * prompt runs a held one with it; one that changes nothing of its own (it
 	 * renders the build the base stands in for again, {@link #baseStandIn})
-	 * keeps the base and the hold.
+	 * keeps the base and the hold. A refresh differing only in told instruction sections keeps a restored base too,
+	 * and records its render as the live build whose sections the instruction notices tell.
 	 */
 	refreshBaseSystemPrompt(commitIf?: () => boolean, options?: BasePromptRebuildOptions): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
@@ -6449,7 +6541,7 @@ export class SessionTools {
 				return;
 			}
 			const base = this.#baseSystemPrompt;
-			let prepared = await this.#prepareBaseSystemPrompt();
+			let prepared = await this.#prepareBaseSystemPrompt(undefined, { keepsToldSections: true });
 			if (this.#heldSettingsRebuild && prepared && !sameItems(prepared.systemPrompt, base)) {
 				await this.#absorbHeldSettingsRebuild();
 				prepared = await this.#prepareBaseSystemPrompt();
@@ -6991,7 +7083,12 @@ export class SessionTools {
 		if (!this.#heldSettingsRebuildDue(lapsed)) return Promise.resolve();
 		return this.runToolRegistryMutation(async () => {
 			if (this.#host.isDisposed() || !this.#heldSettingsRebuildDue(lapsed)) return;
-			await this.#absorbHeldSettingsRebuild();
+			const replaced = this.#baseSystemPrompt;
+			try {
+				await this.#absorbHeldSettingsRebuild();
+			} finally {
+				this.#rebaseTurnOverride(replaced);
+			}
 		});
 	}
 
@@ -7369,7 +7466,14 @@ export class SessionTools {
 		);
 	}
 
-	async #prepareBaseSystemPrompt(isCurrent?: () => boolean): Promise<SystemPromptPreparation | undefined> {
+	/**
+	 * With `keepsToldSections`, a refresh that only changes instruction-section text keeps a restored prompt
+	 * whose change is told in full. Its render becomes the live build beside that base; other changes replace it.
+	 */
+	async #prepareBaseSystemPrompt(
+		isCurrent?: () => boolean,
+		{ keepsToldSections = false }: { keepsToldSections?: boolean } = {},
+	): Promise<SystemPromptPreparation | undefined> {
 		if (this.#host.isDisposed() || !this.#rebuildSystemPrompt || isCurrent?.() === false) return;
 		// Local alias: closures below cannot observe the field narrowing.
 		const rebuildSystemPrompt = this.#rebuildSystemPrompt;
@@ -7396,20 +7500,27 @@ export class SessionTools {
 		const built = await this.#renderBasePrompt(rebuildSystemPrompt, listed, candidate, renderedFor);
 		// A rebuild that renders the build the base stands in for again changes nothing of its own: the base keeps
 		// its bytes. Under a held settings rebuild the tool definitions keep theirs too; otherwise they follow this
-		// process's state, as its own build's would.
+		// process's state, except eval's restored inventory while the restored base is kept.
 		const standIn = this.#baseStandIn;
-		if (
-			standIn?.base === previousBaseSystemPrompt &&
-			this.#host.model()?.thinking?.prefixBinding === true &&
-			sameItems(built.systemPrompt, standIn.build)
-		) {
-			if (this.#heldSettingsRebuild) {
-				return {
-					systemPrompt: previousBaseSystemPrompt,
-					commit: () => !this.#host.isDisposed() && isCurrent?.() !== false,
-				};
+		if (standIn?.base === previousBaseSystemPrompt && this.#host.model()?.thinking?.prefixBinding === true) {
+			if (sameItems(built.systemPrompt, standIn.build)) {
+				if (this.#heldSettingsRebuild) {
+					return {
+						systemPrompt: previousBaseSystemPrompt,
+						commit: () => !this.#host.isDisposed() && isCurrent?.() !== false,
+					};
+				}
+				return this.#keptBasePreparation(previousBaseSystemPrompt, candidate, renderedFor, isCurrent);
 			}
-			return this.#keptBasePreparation(previousBaseSystemPrompt, candidate, renderedFor, isCurrent);
+			if (
+				keepsToldSections &&
+				!this.#heldSettingsRebuild &&
+				this.#keptRestoredPrompt()?.toldInFull === true &&
+				!sameItems(built.systemPrompt, previousBaseSystemPrompt) &&
+				differsInSectionsAlone(previousBaseSystemPrompt, built.systemPrompt)
+			) {
+				return this.#keptBasePreparation(previousBaseSystemPrompt, candidate, renderedFor, isCurrent, built);
+			}
 		}
 		const promptTools = activeToolNames
 			.map(name => this.#toolRegistry.get(name))
@@ -7443,7 +7554,7 @@ export class SessionTools {
 				this.#baseSystemPrompt = committedBase;
 				this.#promptSettingsRead = built.settingsRead ?? NO_SETTINGS;
 				this.#promptUnreadChanges = NO_SETTINGS;
-				this.#promptSurface = candidate;
+				this.#promptSurface = this.#committedSurface(candidate);
 				this.#host.clearMemoryPromotionSnapshot();
 				if (!sameItems(previousBaseSystemPrompt, this.#baseSystemPrompt)) {
 					this.#host.clearInheritedProviderPromptCacheKey();
@@ -7491,8 +7602,8 @@ export class SessionTools {
 	/**
 	 * A rebuild that keeps `base`, the base prompt it was prepared against: the commit publishes `candidate`, the
 	 * surface the tool definitions render from, and what a commit records beside it, the model the render that keeps
-	 * the base was rendered for (`renderedFor`) among it, and leaves the base's bytes. With `render`, the render of this
-	 * process's own build that has those bytes, the commit records it as that build ({@link #recordOwnBuild}).
+	 * the base was rendered for (`renderedFor`) among it, and leaves the base's bytes. With `render`, a render that has
+	 * those bytes or differs only in told instruction sections, the commit records it as the live build.
 	 */
 	#keptBasePreparation(
 		base: string[],
@@ -7507,7 +7618,7 @@ export class SessionTools {
 				if (this.#host.isDisposed() || isCurrent?.() === false) return false;
 				if (this.#baseSystemPrompt !== base) return true;
 				if (render) this.#recordOwnBuild(render);
-				this.#promptSurface = candidate;
+				this.#promptSurface = this.#committedSurface(candidate);
 				this.#host.clearMemoryPromotionSnapshot();
 				this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
 				invalidateToolSchemaMetadata(this.#host.agent.state.tools);
