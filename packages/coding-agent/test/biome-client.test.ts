@@ -749,67 +749,106 @@ console.log(JSON.stringify({diagnostics:[{message:process.cwd(), severity:"warni
 });
 
 describe("Biome executable routing", () => {
-	test("uses the outside project's executable and formatting unless an explicit command overrides it", async () => {
-		const sessionRoot = await makeTempDir();
-		const outsideRoot = await makeTempDir();
-		const commands: string[] = [];
-		for (const [root, label] of [
-			[sessionRoot, "session"],
-			[outsideRoot, "outside"],
-		] as const) {
-			await Bun.write(path.join(root, "biome.json"), "{}\n");
-			await Bun.write(path.join(root, "package.json"), "{}\n");
-			const bin = path.join(root, "node_modules", ".bin");
-			await fs.mkdir(bin, { recursive: true });
-			commands.push(
-				writeFakeExecutable(
-					bin,
-					"biome",
-					`
+	/** A stand-in Biome whose finding and formatted text name `label` and its cwd; each run creates any `marker`. */
+	function writeRoutingBiome(dir: string, label: string, marker?: string): string {
+		return writeFakeExecutable(
+			dir,
+			"biome",
+			`
 const fs = require("node:fs");
+${marker === undefined ? "" : `fs.writeFileSync(${JSON.stringify(marker)}, "");`}
 const target = process.argv.at(-1);
+const report = JSON.stringify({ label: ${JSON.stringify(label)}, cwd: process.cwd() });
 if (process.argv[2] === "format") {
-	fs.writeFileSync(target, ${JSON.stringify(`// formatted ${label}\n`)});
+	fs.writeFileSync(target, report);
 	process.exit(0);
 }
-console.log(JSON.stringify({diagnostics:[{
-	message:JSON.stringify({label:${JSON.stringify(label)},cwd:process.cwd()}),
-	severity:"warning", category:"lint/routing",
-	location:{path:target,start:{line:1,column:1},end:{line:1,column:2}}
-}]}));
+console.log(JSON.stringify({ diagnostics: [{
+	message: report, severity: "warning", category: "lint/routing",
+	location: { path: target, start: { line: 1, column: 1 }, end: { line: 1, column: 2 } },
+}] }));
 `,
-				),
-			);
-		}
-		const inside = path.join(sessionRoot, "target.ts");
-		const outside = path.join(outsideRoot, "target.ts");
-		await Promise.all([inside, outside].map(file => Bun.write(file, "export const value = 1;\n")));
-		const config: ServerConfig = {
-			...biomeConfig(commands[0]!),
-			args: ["lsp-proxy"],
-			createClient: BiomeClient.create,
-		};
-		const insideClient = await getLinterClient("biome", config, sessionRoot, inside);
-		await insideClient.lint(inside);
-		const outsideClient = await getLinterClient("biome", config, sessionRoot, outside);
-		expect(JSON.parse((await outsideClient.lint(outside))[0]!.message)).toEqual({
-			label: "outside",
-			cwd: await fs.realpath(outsideRoot),
-		});
-		expect(await outsideClient.format(outside, "export const value=2\n")).toBe("// formatted outside\n");
-		const overridden = await getLinterClient(
-			"biome",
-			{
-				...config,
-				command: commands[0]!,
-			},
-			sessionRoot,
-			outside,
 		);
-		expect(JSON.parse((await overridden.lint(outside))[0]!.message)).toEqual({
+	}
+
+	/** A Biome root project at `root` with its own executable in `node_modules/.bin`. */
+	async function writeBiomeProject(root: string, label: string, marker?: string): Promise<string> {
+		await Bun.write(path.join(root, "biome.json"), "{}\n");
+		await Bun.write(path.join(root, "package.json"), "{}\n");
+		const bin = path.join(root, "node_modules", ".bin");
+		await fs.mkdir(bin, { recursive: true });
+		return writeRoutingBiome(bin, label, marker);
+	}
+
+	/** Configuration loading resolved the bare command against the session; each target resolves it again. */
+	function routedBiomeConfig(sessionCommand: string): ServerConfig {
+		return { ...biomeConfig(sessionCommand), args: ["lsp-proxy"], createClient: BiomeClient.create };
+	}
+
+	/** A session with its own Biome install, and a target in an outside project whose install records any run. */
+	async function outsideTargetFixture() {
+		const sessionRoot = await makeTempDir();
+		const outsideRoot = await makeTempDir();
+		const marker = path.join(outsideRoot, "outside-biome-ran");
+		const sessionBiome = await writeBiomeProject(sessionRoot, "session");
+		await writeBiomeProject(outsideRoot, "outside", marker);
+		const target = path.join(outsideRoot, "target.ts");
+		await Bun.write(target, "export const value = 1;\n");
+		return { sessionRoot, sessionBiome, target, marker, outsideCwd: await fs.realpath(outsideRoot) };
+	}
+
+	test("runs an outside target's Biome from PATH in its project, never the project's own install", async () => {
+		const fixture = await outsideTargetFixture();
+		const pathDir = await makeTempDir();
+		writeRoutingBiome(pathDir, "path");
+		const originalPath = process.env.PATH;
+		process.env.PATH = originalPath ? `${pathDir}${path.delimiter}${originalPath}` : pathDir;
+		try {
+			const client = await getLinterClient(
+				"biome",
+				routedBiomeConfig(fixture.sessionBiome),
+				fixture.sessionRoot,
+				fixture.target,
+			);
+			const expected = { label: "path", cwd: fixture.outsideCwd };
+			expect(JSON.parse((await client.lint(fixture.target))[0]!.message)).toEqual(expected);
+			expect(JSON.parse(await client.format(fixture.target, "export const value=2\n"))).toEqual(expected);
+		} finally {
+			if (originalPath === undefined) delete process.env.PATH;
+			else process.env.PATH = originalPath;
+		}
+		expect(await Bun.file(fixture.marker).exists()).toBe(false);
+	}, 10_000);
+
+	test("runs a configured executable path for an outside target in the target's project", async () => {
+		const fixture = await outsideTargetFixture();
+		const client = await getLinterClient(
+			"biome",
+			{ ...routedBiomeConfig(fixture.sessionBiome), command: fixture.sessionBiome },
+			fixture.sessionRoot,
+			fixture.target,
+		);
+		expect(JSON.parse((await client.lint(fixture.target))[0]!.message)).toEqual({
 			label: "session",
-			cwd: await fs.realpath(outsideRoot),
+			cwd: fixture.outsideCwd,
 		});
+		expect(await Bun.file(fixture.marker).exists()).toBe(false);
+	}, 10_000);
+
+	test("uses the closest local Biome install between an in-session target and the session root", async () => {
+		const sessionRoot = await makeTempDir();
+		const nestedRoot = path.join(sessionRoot, "nested");
+		const config = routedBiomeConfig(await writeBiomeProject(sessionRoot, "session"));
+		await writeBiomeProject(nestedRoot, "nested");
+		for (const [root, label] of [
+			[sessionRoot, "session"],
+			[nestedRoot, "nested"],
+		] as const) {
+			const target = path.join(root, "target.ts");
+			await Bun.write(target, "export const value = 1;\n");
+			const client = await getLinterClient("biome", config, sessionRoot, target);
+			expect(JSON.parse((await client.lint(target))[0]!.message)).toEqual({ label, cwd: await fs.realpath(root) });
+		}
 	}, 10_000);
 
 	test("reports spawn failure instead of returning an empty diagnostic list", async () => {

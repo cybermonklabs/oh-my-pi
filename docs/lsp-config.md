@@ -30,7 +30,8 @@ The native CLI resolves `extends`, including `"//"`, nested settings, plugins, a
 OMP does not flatten configurations or disable project/type rules.
 
 An explicit executable path in `servers.biome.command` takes precedence.
-For a bare command, OMP checks the target's project-local and ancestor installations before `$PATH`.
+For a bare command, OMP checks project-local installations from the target's directory up to the session directory, never above it, then `$PATH`.
+For a target outside the session directory, OMP never runs that project's local installations and uses `$PATH` or the configured path; the target's own project still supplies the working directory and configuration.
 Formatting uses the same target-specific project selection.
 A target without an applicable Biome root starts no Biome command and reports an incomplete diagnostic outcome when Biome was selected.
 

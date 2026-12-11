@@ -12,6 +12,7 @@
 - A failure, timeout, or cancellation from any selected diagnostic server now produces an incomplete outcome, including scans with no findings and partial results from other servers.
 - RPC stdin EOF cancels a session's Biome scans without discarding diagnostic outcomes that settle before the session is disposed.
 - Unusable Biome reports retain the CLI's stderr cause instead of reporting only a missing or malformed JSON report.
+- Biome takes its executable from a configured path, a local install between the file and the session directory, or `$PATH`. A file outside the session directory never runs that project's own install; its project still supplies the working directory and configuration.
 
 ## [18.18.6] - 2026-11-09
 

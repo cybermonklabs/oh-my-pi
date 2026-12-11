@@ -1,6 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { isEnoent, isFsError, isRecord, WhichCachePolicy } from "@oh-my-pi/pi-utils";
+import { isEnoent, isFsError, isRecord, pathIsWithin, WhichCachePolicy } from "@oh-my-pi/pi-utils";
 import { resolveCommand } from "../config";
 import type { ServerConfig } from "../types";
 import { BIOME_ROOT_MARKERS } from "./biome-client";
@@ -10,7 +10,13 @@ export interface BiomeProject {
 	config: ServerConfig;
 }
 
-/** Resolve before client acquisition; never fall back to the session's project. */
+/**
+ * Resolve the target's project before client acquisition; never fall back to the
+ * session's project. That project supplies cwd and configuration. The executable
+ * comes from a configured path, an install inside the session root, or PATH, never
+ * from an outside project's installs: a write to another repository must not run
+ * code that repository ships with the session's credentials.
+ */
 export async function resolveBiomeProject(
 	config: ServerConfig,
 	filePath: string,
@@ -19,16 +25,20 @@ export async function resolveBiomeProject(
 	const target = await fs.realpath(filePath);
 	const stat = await fs.stat(target);
 	if (!stat.isFile()) throw new Error("Biome target is not a regular file");
-	// A configured executable path is authoritative. Bare commands also search
-	// ancestor installs above the target's project root before consulting PATH.
+	const sessionRoot = await fs.realpath(sessionCwd);
+	// A configured executable path is authoritative. A bare command checks the
+	// installs from the target's directory up to the session root, then PATH; a
+	// target outside the session root checks only PATH.
 	const command = config.command;
 	const explicitPath = path.isAbsolute(command) || command.includes("/") || command.includes("\\");
+	const localBinaries = !explicitPath && pathIsWithin(sessionRoot, target);
 	const roots: string[] = [];
 	let foundConfiguration = false;
 	let dir = path.dirname(target);
 	let projectRoot: string | undefined;
 	while (true) {
-		roots.push(dir);
+		const local = localBinaries && pathIsWithin(sessionRoot, dir);
+		if (local) roots.push(dir);
 		if (!projectRoot) {
 			for (const name of BIOME_ROOT_MARKERS) {
 				const candidate = path.join(dir, name);
@@ -53,7 +63,9 @@ export async function resolveBiomeProject(
 			}
 		}
 		const parent = path.dirname(dir);
-		if ((projectRoot && explicitPath) || parent === dir) break;
+		// Past the project root, the walk continues only to collect install roots
+		// inside the session root. The ancestors of a directory outside it are outside too.
+		if (parent === dir || (projectRoot && !local)) break;
 		dir = parent;
 	}
 	if (!projectRoot) {
