@@ -24,10 +24,12 @@
 #
 # Where the result is: the run's summary page names the exact commits built, each build's time
 # and cargo cache state, a verdict per platform, tree and user (PASS, FAIL, TIMEOUT, FLAKY or
-# UNKNOWN; UNKNOWN when the filter selected no test that runs there, or a result is missing),
-# each test that did not pass every repeat with its count n/N, head-only failures, and whether
-# the plant was caught. The run passes when head (and base) pass everywhere and, with a plant,
-# some test fails at the plant and passes at head on every platform. Artifacts: pc-report
+# UNKNOWN; UNKNOWN when the filter selected no test that runs there, or a result is missing and
+# no test that was read failed: a failure stands beside a missing partition or repeat, and the
+# verdict names what is missing, a leg whose job never got a runner too), each test that did
+# not pass every repeat with its count n/N, head-only failures, and whether the plant was
+# caught. The run passes when head (and base) pass everywhere and, with a plant, some test
+# fails at the plant and passes at head on every platform. Artifacts: pc-report
 # (summary.md, verdicts.tsv, tests.tsv), pc-results-<platform>-<tree>-<user>-<leg> (nextest's
 # list, JUnit report and log) and pc-build-<platform>-<tree> (build log and record). Each is
 # uploaded only after the scan step finds no private key, token shape or value of this run's
@@ -62,11 +64,13 @@
 # Security boundary. These jobs run member code: build scripts, proc macros and tests. They
 # run on disposable GitHub-hosted runners with no secrets, no environment and no broker; the
 # token can only read the repository (permissions: contents: read), and every checkout drops
-# it (persist-credentials: false) before member code runs. Publishing and anything privileged
-# stays outside this workflow. Member code can still reach the job's own runtime token (the
-# runner gives passwordless sudo), so a hostile member could write this ref's cargo cache from
-# a build job, which the release refs never read, or upload a forged results artifact under
-# another leg's name before that leg does. The log scan detects leaks; it does not contain them.
+# it (persist-credentials: false) before member code runs. The report job, which runs no member
+# code (it reads the legs' artifacts as data), also holds actions: read, to list the run's jobs.
+# Publishing and anything privileged stays outside this workflow. Member code can still reach
+# the job's own runtime token (the runner gives passwordless sudo), so a hostile member could
+# write this ref's cargo cache from a build job, which the release refs never read, or upload a
+# forged results artifact under another leg's name before that leg does. The log scan detects
+# leaks; it does not contain them.
 # A dispatch runs only from the ref platform-checks (the plan job refuses any other), so its
 # caches never share a scope with the release refs.
 #
@@ -77,7 +81,8 @@
 # more than its caller allows does not start). sami-checks.yml calls it with cache-mode none, so
 # its builds restore and save nothing. The cache-prune job runs only on a dispatch of this file,
 # never on a call. A caller must still grant it actions: write, because GitHub checks each job's
-# permissions against the caller's before the run starts, whether or not the job would run.
+# permissions against the caller's before the run starts, whether or not the job would run; that
+# grant covers the report job's actions: read too.
 name: platform checks
 
 run-name: >-
@@ -355,6 +360,11 @@ jobs:
     runs-on: ubuntu-24.04
     cache-mode: none
     timeout-minutes: 15
+    # actions: read lists the run's jobs (the step "The run's jobs"); this job runs no member
+    # code, and the repository is public, so it reads nothing private.
+    permissions:
+      actions: read
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -375,11 +385,23 @@ jobs:
           pattern: pc-build-*
           merge-multiple: true
           path: ${{ runner.temp }}/builds
+      # A leg whose job never got a runner uploads nothing; only the run's job list (runner_id 0)
+      # tells it from a leg that failed early. On a call, the run is the caller's, and the jobs'
+      # names start with the calling job's. Without the list, such a leg reads "no results".
+      - name: The run's jobs
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh api --paginate "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
+            --jq '.jobs[] | {name, runner_id}' > "$RUNNER_TEMP/jobs.jsonl"
       - name: Verdicts
         env:
           PC_LEGS_JSON: ${{ needs.plan.outputs.legs }}
           PC_BUILDS_JSON: ${{ needs.plan.outputs.builds }}
           PC_PLANT_TREE: ${{ needs.plan.outputs.plant_tree }}
+          PC_JOBS: ${{ runner.temp }}/jobs.jsonl
         run: |
           python3 .github/platform-checks/pc.py report "$RUNNER_TEMP/results" "$RUNNER_TEMP/builds" "$RUNNER_TEMP/report/pc-report" >> "$GITHUB_STEP_SUMMARY"
       - name: Scan the report
