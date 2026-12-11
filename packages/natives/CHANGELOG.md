@@ -16,6 +16,10 @@
 
 ### Fixed
 
+- The embedded shell now waits for pipe capacity without repeatedly waking under gVisor, keeps each write's result for its caller, and preserves byte order when the shell reads a pipe also fed to an external program
+- The zsh line editor now finishes terminal display writes before the next command or widget runs, and prints mail notices before the next prompt
+- Read-only FIFO opens recover bytes from a writer that gVisor failed to wake the reader for, using one watch thread; on Linux, temporary release peers use a private descriptor table where supported so concurrent forks cannot retain them
+- zftp now finishes Telnet option answers and the abort prefix before reading further or sending urgent data, including when the control connection's writer thread is still busy
 - The embedded bash shell now discards a declaration command when its quoted array value cannot be parsed, reports the `array assign` input and source line, and preserves bash's POSIX and `set -e` exit rules
 - `unset` in the embedded bash shell removes prefix-assignment temporaries, revealing the variable underneath, while preserving real locals and zsh's scoped-binding rules
 - Forked bash compound commands run their own EXIT traps only for the command kinds and pipeline/background combinations where bash runs them

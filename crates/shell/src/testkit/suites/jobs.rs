@@ -214,6 +214,22 @@ fn reported_and_waited_jobs_leave_the_table() {
 	);
 }
 
+/// `jobs -n` shows how a job ended, not its status: one that exited with
+/// 137 as `Exit 137`, one `KILL` ended as `Killed` (bash 5.3.20, `bash -c`;
+/// bash 5.2.21 prints the second as a notice on standard error).
+#[test]
+fn jobs_shows_an_exit_with_137_apart_from_a_kill() {
+	let (out, err, _) =
+		run("set -m; { exit 137; } & (:); jobs -n; { kill -9 $BASHPID; } & (:); jobs -n");
+	let exited = "Exit 137";
+	let killed = Signal::Kill.description(EngineConfig::default().platform);
+	assert_eq!(
+		out,
+		format!("[1]+  {exited:<27}{{ exit 137; }}\n[1]+  {killed:<27}{{ kill -9 $BASHPID; }}\n")
+	);
+	assert_eq!(err, "");
+}
+
 #[test]
 fn a_process_substitution_sets_the_last_background_pid() {
 	let (out, ..) = run("read x < <(exit 123); wait $!; echo $?");
@@ -277,4 +293,50 @@ fn wait_writes_a_killed_jobs_notice_before_it_waits_for_the_next() {
 			"storm {storm:?}: status {status}, {err:?}"
 		);
 	}
+}
+
+/// The notice `wait` prints for a background job a signal killed names its
+/// pid as bash's `%5ld`, right-aligned in five columns, checked with a
+/// program whose pid has two digits (an engine's own vpids have ten, where
+/// `%d` and `%5ld` agree, and a real program's pid has five or more on most
+/// hosts), and is printed once.
+#[test]
+fn a_killed_jobs_notice_pads_a_short_pid_to_five_columns() {
+	use std::task::{Context, Poll};
+
+	use crate::bash::{ExitStatus, ExtProc, SpawnSpec};
+
+	/// A program with pid 77 that a `KILL` has ended.
+	struct Killed;
+	impl ExtProc for Killed {
+		fn pid(&self) -> u32 {
+			77
+		}
+
+		fn poll_wait(&mut self, _: &mut Context<'_>) -> Poll<ExitStatus> {
+			Poll::Ready(ExitStatus::Signaled(Signal::Kill))
+		}
+
+		fn signal(&mut self, _: Signal) -> std::io::Result<()> {
+			Ok(())
+		}
+
+		fn stop(&mut self) -> std::io::Result<()> {
+			Ok(())
+		}
+
+		fn cont(&mut self) -> std::io::Result<()> {
+			Ok(())
+		}
+	}
+	let host = FakeHost::new()
+		.with_spawner(Box::new(|_: SpawnSpec<'_>| Ok(Box::new(Killed) as Box<dyn ExtProc>)));
+	let mut rig = Rig::new(host, skeleton_init(&[]));
+	rig.run(Script::command(&b"/x/k & wait $!; echo st=$?"[..]), Fault::None);
+	let desc = Signal::Kill.description(EngineConfig::default().platform);
+	assert_eq!(
+		String::from_utf8_lossy(&rig.host.stderr.bytes()),
+		format!("bash: line 1:    77 {desc:<27}/x/k\n")
+	);
+	assert_eq!(rig.host.stdout.bytes(), b"st=137\n");
 }

@@ -389,23 +389,18 @@ pub fn drive(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, base: usize) -> Dr
 			},
 			None => out,
 		};
-		// Display bytes go out before other code runs. A park is a key read
-		// that already flushed (`getbyte`): writing now would replace the
-		// terminal's read watch with a write watch (one per file).
-		let flushed = match &out {
-			Some(Drive::Frame | Drive::Done(_)) => zle.tty.as_mut().and_then(|t| t.flush(k)),
-			Some(Drive::Park(_)) | None => None,
-		};
+		// The accepted line, a widget function, and code after vared/zle
+		// run only after the display. Key reads flush and hold themselves;
+		// another flush there would replace the terminal's read watch.
+		if matches!(out, Some(Drive::Frame | Drive::Done(_)))
+			&& let Some(t) = zle.tty.as_mut()
+		{
+			t.flush_or_hold(k, &mut vp.out);
+		}
 		zle.ed = Some(ed);
 		vp.zle = Some(zle);
-		match (out, flushed) {
-			(Some(Drive::Park(_)), Some(key)) => return Drive::Park(key),
-			(Some(Drive::Done(got)), Some(_)) => {
-				// The bytes stay queued: the next display flushes them.
-				return Drive::Done(got);
-			},
-			(Some(o), _) => return o,
-			(None, _) => {},
+		if let Some(o) = out {
+			return o;
 		}
 	}
 }
@@ -1235,8 +1230,9 @@ fn getbyte(zw: &mut Zw<'_, '_>, keytimeout: bool) -> Byte {
 	if resize_caught(zw.cx, &zw.k.ctl) {
 		return Byte::Pending(WaitKey::Read { fd: 0 });
 	}
-	// The display is out before the key is waited for.
+	// The display precedes the key read and any trap unblocking the vproc.
 	if let Some(key) = tty.flush(zw.k) {
+		super::tty::hold(&mut zw.vp.out);
 		return Byte::Pending(key);
 	}
 	match tty.read_byte(zw.k) {

@@ -1495,4 +1495,78 @@ mod tests {
 		assert_eq!((c.wins[w].cury, c.wins[w].curx), (1, 2));
 		assert_eq!(c.cell(w, 0, 3).ch, u32::from(b' '));
 	}
+	/// `zcurses refresh` from a trap while `input` waits for the writer
+	/// thread to write the screen it took: the bytes the thread holds are not
+	/// queued again, so the terminal gets them once. The flush queued all of
+	/// curses' buffer, the held bytes too.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_refresh_while_input_waits_does_not_queue_the_held_bytes_again() {
+		crate::sys::in_blocking_writer_process(
+			concat!(
+				module_path!(),
+				"::a_refresh_while_input_waits_does_not_queue_the_held_bytes_again"
+			),
+			|| {
+				use std::io::Read as _;
+
+				use crate::bash::{
+					Engine, EngineConfig, MemStore,
+					fd::FdTable,
+					ids::Vpid,
+					signal::SigSet,
+					vm::{Kernel, proc::Vproc, state},
+				};
+
+				let mut store = MemStore::new();
+				let root = state::Root::load(&mut store).unwrap();
+				let engine = Engine::new(EngineConfig::default());
+				let mut k = Kernel::new(&engine, root, BString::from("zsh"), std::process::id());
+				let mut host = crate::process::NativeHost::new(
+					None,
+					false,
+					Vec::new(),
+					SigSet::default(),
+					0,
+					false,
+				);
+				let mut cx = crate::bash::vm::Cx { host: &mut host, store: &mut store };
+				let (ours, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+				let file =
+					crate::sys::StdFile::new(std::fs::File::from(std::os::fd::OwnedFd::from(ours)));
+				let mut vp =
+					Vproc::new(Vpid(1), None, FdTable::default(), BString::from("/"), None, false);
+				vp.fds
+					.set(1, Some(FdRef::open(Box::new(file), crate::bash::fd::FdOrigin::Host)));
+				let mut ctx = Ctx::new(&mut k, &mut cx, &mut vp, &[], 0, "zcurses");
+				let mut c = Curses::new(BString::from("xterm"), 24, 80);
+				c.pending = b"abc".to_vec();
+				let held = crate::sys::hold_writers();
+				assert!(matches!(flush_now(&ctx, &mut c), Err(Need::Park(_))));
+				flush(&mut ctx, &mut c);
+				let queued: Vec<u8> = ctx
+					.chunks
+					.iter()
+					.filter_map(|chunk| match chunk {
+						super::super::Chunk::Out(1, bytes) => Some(bytes.as_slice()),
+						_ => None,
+					})
+					.flatten()
+					.copied()
+					.collect();
+				assert!(
+					queued.is_empty(),
+					"the flush queued the held bytes again: {:?}",
+					queued.as_bstr()
+				);
+				drop(held);
+				peer
+					.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+					.unwrap();
+				let mut got = [0u8; 3];
+				peer.read_exact(&mut got).unwrap();
+				assert_eq!(&got, b"abc");
+			},
+		);
+	}
 }

@@ -252,8 +252,8 @@ const fn probe(fd: i32, part: u32) -> Probe {
 
 /// Take the answer of the read `cmd` parked on: the byte becomes
 /// `cmd.read`, end of input `cmd.eof`. `Err` while it is not answered;
-/// but when the command ended meanwhile (its end wakes this shell), what it
-/// wrote is all there is: a byte if one is left, else end of input.
+/// but when the command ended meanwhile (its end wakes this shell), take
+/// a remaining byte or release the slave hold for the caller's next read.
 fn settle(ctx: &mut Ctx<'_, '_>, cmd: &mut PtyCmd) -> Result<(), Need> {
 	let Some(w) = cmd.wait else {
 		return Ok(());
@@ -269,7 +269,7 @@ fn settle(ctx: &mut Ctx<'_, '_>, cmd: &mut PtyCmd) -> Result<(), Need> {
 				Rd::Byte(c) => cmd.read = Some(c),
 				Rd::Again | Rd::Eof | Rd::Err => {
 					cmd.hold = Ctty(None);
-					cmd.eof = true;
+					// Let the resumed read see the master's EIO/EOF.
 				},
 			}
 			return Ok(());
@@ -380,7 +380,10 @@ pub fn zpty(ctx: &mut Ctx<'_, '_>, ops: &Ops, args: &[BString]) -> R {
 			ctx.usage(format!("no such pty command: {name}"));
 			return done(1);
 		};
+		// The working copy must own the hold so dropping it closes the slave.
+		let hold = std::mem::take(&mut table_mut(ctx.vp).cmds[i].hold);
 		let mut cmd = table_mut(ctx.vp).cmds[i].clone();
+		cmd.hold = hold;
 		let r = if cmd.fin {
 			done(2)
 		} else if o(b'r') {
@@ -861,11 +864,32 @@ fn read_loop(
 					p.again = false;
 					None
 				},
-				// The command ended and its output is drained: end of input.
+				// Match the drained master's EIO on Linux even while a writer
+				// helper still holds the slave open. BSD/macOS instead use EOF.
 				Rd::Again if !alive(ctx, cmd.vpid) => {
-					cmd.hold = Ctty(None);
-					p.ret = 0;
-					None
+					if cmd.hold.0.is_some() {
+						cmd.hold = Ctty(None);
+					}
+					match read1(ctx, cmd.fd) {
+						Rd::Byte(c) => Some(c),
+						Rd::Err => {
+							p.ret = -1;
+							p.again = false;
+							None
+						},
+						Rd::Eof | Rd::Again => {
+							#[cfg(target_os = "linux")]
+							{
+								p.ret = -1;
+								p.again = false;
+							}
+							#[cfg(not(target_os = "linux"))]
+							{
+								p.ret = 0;
+							}
+							None
+						},
+					}
 				},
 				// A blocking pty waits; so does a non-blocking one read up to a
 				// pattern (zsh loops on `EAGAIN`) unless `-t` polls.

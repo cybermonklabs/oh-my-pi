@@ -6,6 +6,11 @@
 
 #![allow(dead_code, reason = "each test crate uses a subset")]
 
+/// The real bash's path, picked in the one place every test crate takes it
+/// from (`tests/real_bash`).
+#[path = "../real_bash/mod.rs"]
+mod real_bash_path;
+
 use std::{
 	ffi::{OsStr, OsString},
 	fmt,
@@ -425,6 +430,16 @@ pub fn bash_version(line: &str) -> Option<(u32, u32)> {
 ///
 /// The refusal: `path` is an older bash, or no bash.
 pub fn bash_at(path: PathBuf) -> Result<PathBuf, String> {
+	bash_at_least(path, BASH_OLDEST)
+}
+
+/// `path` if it is bash `oldest` or later; else why not, naming the version
+/// it found. For a case that needs only an older bash than [`BASH_OLDEST`].
+///
+/// # Errors
+///
+/// The refusal: `path` is an older bash, or no bash.
+pub fn bash_at_least(path: PathBuf, oldest: (u32, u32)) -> Result<PathBuf, String> {
 	let version = Command::new(&path).arg("--version").output();
 	let first = version.as_ref().ok().and_then(|out| {
 		String::from_utf8_lossy(&out.stdout)
@@ -435,15 +450,15 @@ pub fn bash_at(path: PathBuf) -> Result<PathBuf, String> {
 	if first
 		.as_deref()
 		.and_then(bash_version)
-		.is_some_and(|v| v >= BASH_OLDEST)
+		.is_some_and(|v| v >= oldest)
 	{
 		return Ok(path);
 	}
 	Err(format!(
 		"{} is not bash {}.{} or later ({}), so nothing is compared with bash",
 		path.display(),
-		BASH_OLDEST.0,
-		BASH_OLDEST.1,
+		oldest.0,
+		oldest.1,
 		first.unwrap_or_else(|| format!("{version:?}"))
 	))
 }
@@ -452,28 +467,28 @@ pub fn bash_at(path: PathBuf) -> Result<PathBuf, String> {
 /// or later ([`bash_at`]); else `None`, and the test reported
 /// [`zsh_oracle::uncompared`] with the refusal.
 pub fn real_bash() -> Option<PathBuf> {
-	bash_at(real_bash_path())
-		.map_err(|refusal| zsh_oracle::uncompared(&refusal))
-		.ok()
+	real_bash_at_least(BASH_OLDEST)
 }
 
-/// `$PI_TEST_REAL_BASH`, or `/bin/bash`.
-fn real_bash_path() -> PathBuf {
-	std::env::var_os("PI_TEST_REAL_BASH")
-		.filter(|p| !p.is_empty())
-		.map_or_else(|| PathBuf::from("/bin/bash"), PathBuf::from)
+/// The real bash ([`real_bash_path::path`]) if it is bash `oldest` or later
+/// ([`bash_at_least`]); else `None`, and the test reported
+/// [`zsh_oracle::uncompared`] with the refusal.
+pub fn real_bash_at_least(oldest: (u32, u32)) -> Option<PathBuf> {
+	bash_at_least(real_bash_path::path(), oldest)
+		.map_err(|refusal| zsh_oracle::uncompared(&refusal))
+		.ok()
 }
 
 /// The bash the checked-in goldens of bash's job notices were measured
 /// with: 5.3.20, the version obash declares (`BASH_VERSION`).
 pub const BASH_GOLDEN: (u32, u32) = (5, 3);
 
-/// The real bash ([`real_bash_path`]) when it is bash [`BASH_GOLDEN`] or
+/// The real bash ([`real_bash_path::path`]) when it is bash [`BASH_GOLDEN`] or
 /// later: an extra local check of a case whose expected output is a
 /// checked-in golden. `None` for any other bash, or none, and nothing is
 /// reported: the golden is the comparison, so nothing goes uncompared.
 pub fn real_bash_golden() -> Option<PathBuf> {
-	let path = real_bash_path();
+	let path = real_bash_path::path();
 	let out = Command::new(&path).arg("--version").output().ok()?;
 	let first = String::from_utf8_lossy(&out.stdout)
 		.lines()

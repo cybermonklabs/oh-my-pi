@@ -60,7 +60,7 @@ use crate::bash::{
 /// Raised with every change to it (a field of a serialized type, an enum
 /// variant), and when [`IntrinsicId`](crate::bash::ids::IntrinsicId) gains
 /// a variant: an exec target holds it by index.
-pub const FRAMES_VERSION: u32 = 42;
+pub const FRAMES_VERSION: u32 = 44;
 
 const MAGIC: [u8; 4] = *b"OBF1";
 
@@ -112,6 +112,9 @@ struct Image {
 	/// Subshell notices held for a redirection's end
 	/// ([`Kernel::held_notices`]).
 	held:        Vec<(Vpid, u32, BString)>,
+	/// The vpids reserved for the stages of background pipeline jobs
+	/// ([`Kernel::stage_vpids`]).
+	stages:      Vec<(Vpid, Vec<Vpid>)>,
 }
 
 /// The take-in's state, as the image keeps it ([`Image::take_in`]).
@@ -565,7 +568,7 @@ impl Shell {
 		// Subshells a host submitted since the last step become vprocs (and
 		// proc records) first.
 		self.adopt(cx);
-		self.k.sync_root(cx.store, &self.procs[0]);
+		self.k.sync_root(cx.store, &mut self.procs[0]);
 		// The root's frames pop every scope they pushed: a restored shell
 		// must count the empty ones too.
 		self.k.root.materialize(cx.store);
@@ -704,8 +707,8 @@ impl Shell {
 					.filter(|(_, facts)| !facts.is_empty())
 					.collect(),
 				last_bg: p.last_bg,
-				getopts: p.getopts.clone(),
-				rlimits: p.rlimits.clone(),
+				getopts: p.getopts().clone(),
+				rlimits: p.rlimits().to_vec(),
 			});
 			procs.push(ProcImage {
 				vpid: p.vpid,
@@ -719,9 +722,9 @@ impl Shell {
 				stopped: p.stopped,
 				transient: p.transient,
 				exit_trap_due: p.exit_trap_due,
-				procsubs: p.procsubs.clone(),
-				coprocs: p.coprocs.clone(),
-				restore_opts: p.restore_opts.clone(),
+				procsubs: p.procsubs().to_vec(),
+				coprocs: p.coprocs().to_vec(),
+				restore_opts: p.rare().restore_opts.clone(),
 				trace_base: p.trace_base,
 				subshell: p.subshell,
 				outer_loops: p.outer_loops,
@@ -735,7 +738,7 @@ impl Shell {
 				mode: p.mode,
 				zsh: p.zsh.clone(),
 				lineage: p.lineage,
-				clock: p.clock.as_deref().copied(),
+				clock: p.clock,
 				blocked: p.blocked.as_ref().map(|b| (b.key.clone(), b.at)),
 			});
 		}
@@ -775,6 +778,7 @@ impl Shell {
 			},
 			deaths: k.deaths.clone(),
 			held: k.held_notices.clone(),
+			stages: k.stage_vpids.clone(),
 		};
 		let mut bytes = postcard::to_stdvec(&header).map_err(ExtError::Encode)?;
 		bytes.extend_from_slice(&postcard::to_stdvec(&image).map_err(ExtError::Encode)?);
@@ -893,7 +897,7 @@ impl Shell {
 		if !restored {
 			shell.lose_running(cx, &mut report)?;
 		}
-		shell.k.sync_root(cx.store, &shell.procs[0]);
+		shell.k.sync_root(cx.store, &mut shell.procs[0]);
 		if let Some(err) = shell.k.root.take_fault() {
 			return Err(RestoreError::Store(err));
 		}
@@ -938,7 +942,7 @@ impl Shell {
 		k.results = img.results.into_iter().collect();
 		// No vpid twice: the counter starts above every vproc the image brings
 		// back (`restore` raised a stored counter below the base to base + 1;
-		// a live vproc can already hold that or a higher one).
+		// a live vproc or reserved stage can already hold that or a higher one).
 		if let Some(top) = img.procs.iter().map(|p| p.vpid.0).max() {
 			k.next_vpid = k.next_vpid.max(top.saturating_add(1));
 		}
@@ -977,6 +981,21 @@ impl Shell {
 			.into_iter()
 			.filter(|(v, _)| img.procs.iter().any(|p| p.vpid == *v))
 			.collect();
+		// A job's vproc that was not restored starts no stages.
+		k.stage_vpids = img
+			.stages
+			.into_iter()
+			.filter(|(job, _)| img.procs.iter().any(|p| p.vpid == *job))
+			.collect();
+		if let Some(top) = k
+			.stage_vpids
+			.iter()
+			.flat_map(|(_, stages)| stages)
+			.map(|v| v.0)
+			.max()
+		{
+			k.next_vpid = k.next_vpid.max(top.saturating_add(1));
+		}
 		k.held_notices = img
 			.held
 			.into_iter()
@@ -1015,14 +1034,23 @@ impl Shell {
 				vp.status = f.status;
 				vp.pipestatus = f.pipestatus;
 				vp.jobs = f.jobs;
+				// Each job found by an index, not a scan per facts record: a
+				// vproc can keep thousands of foreground jobs, each with facts.
+				let at: std::collections::HashMap<_, usize> = vp
+					.jobs
+					.list
+					.iter()
+					.enumerate()
+					.map(|(i, j)| (j.id, i))
+					.collect();
 				for (id, facts) in &f.job_facts {
-					if let Some(job) = vp.jobs.list.iter_mut().find(|j| j.id == *id) {
+					if let Some(job) = at.get(id).and_then(|&i| vp.jobs.list.at_mut(i)) {
 						job.set_facts(facts);
 					}
 				}
 				vp.last_bg = f.last_bg;
-				vp.getopts = f.getopts;
-				vp.rlimits = f.rlimits;
+				vp.set_getopts(f.getopts);
+				vp.set_rlimits(f.rlimits);
 				vp
 			} else {
 				let mut vp = Vproc::new(vpid, p.parent, fds, loaded.cwd.clone(), None, p.transient);
@@ -1030,17 +1058,20 @@ impl Shell {
 				vp.pipestatus.clone_from(&loaded.pipestatus);
 				vp.jobs.clone_from(&loaded.jobs);
 				vp.last_bg = loaded.last_bg;
-				vp.getopts.clone_from(&loaded.getopts);
-				vp.rlimits.clone_from(&loaded.rlimits);
+				vp.set_getopts(loaded.getopts().clone());
+				vp.set_rlimits(loaded.rlimits().to_vec());
 				vp
 			};
 			vp.out = p.out.into();
 			vp.pending_traps = p.pending_traps;
 			vp.stopped = p.stopped;
 			vp.exit_trap_due = p.exit_trap_due;
-			vp.procsubs = p.procsubs;
-			vp.coprocs = p.coprocs;
-			vp.restore_opts = p.restore_opts;
+			if !p.procsubs.is_empty() || !p.coprocs.is_empty() || !p.restore_opts.is_empty() {
+				let rare = vp.rare_mut();
+				rare.procsubs = p.procsubs;
+				rare.coprocs = p.coprocs;
+				rare.restore_opts = p.restore_opts;
+			}
 			vp.trace_base = p.trace_base;
 			vp.subshell = p.subshell;
 			vp.outer_loops = p.outer_loops;
@@ -1051,7 +1082,7 @@ impl Shell {
 			vp.mode = p.mode;
 			vp.zsh = p.zsh;
 			vp.lineage = p.lineage;
-			vp.clock = p.clock.map(Box::new);
+			vp.clock = p.clock;
 			vp.command_name = p.command_name;
 			vp.trap_saved = p.trap_saved;
 			if let Some((id, node)) = p.command {
@@ -1146,7 +1177,7 @@ impl Shell {
 									| Awaited::Call(_)
 									| Awaited::Frame
 									| Awaited::Jobs { .. }
-									| Awaited::AllJobs
+									| Awaited::AllJobs { .. }
 									| Awaited::AnyJob { .. },
 								)
 								| None => {},
@@ -1188,6 +1219,8 @@ impl Shell {
 									Box::new(ScratchZsh { more: img.redir_more, ..ScratchZsh::default() })
 								}),
 								var_fds: img.var_fds.map(Box::new),
+								// Not imaged ([`ScratchIo::child`]).
+								child: None,
 							}))
 						};
 						Some(Box::new(Scratch {
@@ -1290,10 +1323,12 @@ impl Shell {
 	}
 
 	/// Restored without frames: a child vproc the store lists as running has
-	/// no execution position; it is lost (status 137, its job done, a
-	/// [`Lost::Vproc`] entry). Records of children of vprocs that are gone
-	/// (subshells' children) are dropped, and so are the root's function
-	/// scopes (the calls they belonged to are gone).
+	/// no execution position; it is lost (status 137, its job done with no
+	/// signal recorded, [`super::proc::Job::ended`]: obash did not see how it
+	/// ended, so `jobs` shows `Exit 137`, never `Killed`; a [`Lost::Vproc`]
+	/// entry). Records of children of vprocs that are gone (subshells'
+	/// children) are dropped, and so are the root's function scopes (the
+	/// calls they belonged to are gone).
 	fn lose_running(
 		&mut self,
 		cx: &mut Cx<'_>,
@@ -1315,9 +1350,16 @@ impl Shell {
 				report.lost.push(Lost::Vproc { vpid });
 				self.k.proc_exited(cx.store, vpid, parent, 137);
 				if let Some(job) = self.procs[0].jobs.by_vpid_mut(vpid) {
-					job.state = JobState::Done(137);
-					job.notified = false;
+					job.ended(137, None);
 				}
+			}
+		}
+		// A foreground job's command went with the frames
+		// ([`super::proc::Job::foreground`]): it is done too.
+		for job in self.procs[0].jobs.list.iter_mut() {
+			if job.foreground && job.state == JobState::Running {
+				job.state = JobState::Done(137);
+				job.notified = false;
 			}
 		}
 		Ok(())

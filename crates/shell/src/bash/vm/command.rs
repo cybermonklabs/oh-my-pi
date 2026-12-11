@@ -231,12 +231,15 @@ pub fn exec(
 	// A resumed command (after a block or a called frame) leaves the clock
 	// alone: a block ended the slice (`run_slice` starts stale), and a called
 	// frame's ops kept it current, so a `FuncExit` shares the reading of the
-	// function's last `CmdEnd`.
+	// function's last `CmdEnd`. A vproc deciding a job's pid for which
+	// `kill` holds signals ([`Kernel::holds`]) takes the stages, where it
+	// decides: the fast paths would run its command first.
 	if vp
 		.frames
 		.last()
 		.and_then(|f| f.scratch.as_ref())
 		.is_none_or(|s| s.exec.is_none())
+		&& (k.bangs.is_empty() || !k.holds(vp.vpid))
 		&& let Some(flow) = assignment_statement(k, vp, cx, unit, op, line)
 			.or_else(|| plain_statement(k, vp, cx, unit, op, line))
 	{
@@ -278,7 +281,18 @@ pub fn exec(
 		let stage = st(vp).stage;
 		match stage {
 			Stage::Expand => {
+				let queued = vp.out.len();
 				if let Some(flow) = expand(k, vp, cx, unit, op, line) {
+					// An expansion error ends the command: a job still deciding its
+					// pid takes the signals `kill` held for it first, and its error
+					// waits for the expansion to run again if it lives on.
+					if matches!(flow, Flow::Discard(_) | Flow::Exit(..) | Flow::Abort(_))
+						&& !k.bangs.is_empty()
+						&& k.take_held(vp.vpid)
+					{
+						vp.out.truncate(queued);
+						return Flow::Block(WaitKey::Signal);
+					}
 					return flow;
 				}
 			},
@@ -295,7 +309,32 @@ pub fn exec(
 				s.stage = Stage::Finish;
 			},
 			Stage::Redirect => {
+				// A take-in builtin (`jobs`, `fg`, `bg`, `disown`) resolves its
+				// job states ([`take_in_before_redirect`]) before its
+				// redirections are applied: a snapshot while it waits for the
+				// answer then strands no redirect to a host file, which a
+				// restore would lose (the builtin writing to that fd on resume
+				// fails with EBADF). The builtin repeats the take-in, answered,
+				// after it dispatches.
+				if let Some(flow) = take_in_before_redirect(k, vp) {
+					return flow;
+				}
 				if let Some(list) = cmd.redirs {
+					// A job still deciding its pid takes the signals `kill` held
+					// for it before it opens anything, as bash's child has them
+					// before its redirections: it is known by its virtual pid
+					// then, and a `kill -KILL` leaves no file behind.
+					if !k.bangs.is_empty() && k.take_held(vp.vpid) {
+						return Flow::Block(WaitKey::Signal);
+					}
+					// bash looks a stage's command up before its redirections and
+					// drops the stage's job list there for a builtin other than
+					// `jobs`, or a function ([`stage_command_runs`]): a
+					// substitution in such a command's redirection sees no job,
+					// one in an external's does.
+					if vp.jobs.stage_words && stage_runs_in_shell(k, cx, vp) {
+						stage_command_runs(vp, false);
+					}
 					// Opens: `CmdExpanded` reads the clock after them.
 					k.clock_stale();
 					// Redirections do not see the command's temporary
@@ -314,7 +353,17 @@ pub fn exec(
 						&& op.flags & ir::Op::CAT == 0
 						&& super::redir::null_forks(&unit.redirs[list as usize]);
 					let owner = super::redir::Owner::Simple { null_forks };
-					let res = super::redir::apply(k, vp, cx, unit, list, line, owner);
+					// bash makes the redirections of a command it forks for
+					// first (an external, a name not found, `command X`, a null
+					// command that redirects fd 0 or a `{var}`) in the fork: what
+					// their words write and the `$RANDOM` they draw are the
+					// fork's, and the shell's state and sequence stay as they were
+					// ([`super::redir::apply_in_child`]).
+					let res = if null_forks || forks_for(k, cx, vp) {
+						super::redir::apply_in_child(k, vp, cx, unit, list, line, owner)
+					} else {
+						super::redir::apply(k, vp, cx, unit, list, line, owner)
+					};
 					// Where the hidden scope goes back, for `forget_var_fds`.
 					let scoped = hidden.is_some().then_some(at);
 					if let Some(scope) = hidden {
@@ -455,7 +504,12 @@ pub fn exec(
 								s.control = Some(Transfer::Exit(1, exec::Jump::Errexit));
 							}
 							// The message goes to stderr as the redirections so far
-							// left it (`2>&1 >&bad`), before they are undone.
+							// left it (`2>&1 >&bad`), before they are undone; after
+							// the signals `kill` held for a job still deciding its
+							// pid, which has no program now.
+							if !k.bangs.is_empty() && k.take_held(vp.vpid) {
+								return Flow::Block(WaitKey::Signal);
+							}
 							if let Some(fd) = exec::flush_out(k, vp) {
 								return Flow::Block(WaitKey::Write { fd });
 							}
@@ -507,7 +561,9 @@ pub fn exec(
 					.iter()
 					.any(|d| d.vproc == vp.vpid && d.phase == DeferPhase::Lookup) =>
 			{
-				deferred_resolved(k, vp);
+				if deferred_resolved(k, vp) {
+					return Flow::Block(WaitKey::Signal);
+				}
 			},
 			Stage::Dispatch => {
 				if matches!(st(vp).target, Some(Target::Intrinsic(_))) {
@@ -528,12 +584,23 @@ pub fn exec(
 				}
 			},
 			Stage::Output => {
+				// A job still deciding its pid takes the signals `kill` held for it
+				// before it writes what it queued: a signal that ends it takes that
+				// output with it, and another lets it write it and go on.
+				if !k.bangs.is_empty() && k.take_held(vp.vpid) {
+					return Flow::Block(WaitKey::Signal);
+				}
 				if let Some(flow) = write_out(k, vp, cx, line) {
 					return flow;
 				}
 				st(vp).stage = Stage::Finish;
 			},
 			Stage::Finish => {
+				// No program ran (no words, or a redirection failed): a job still
+				// deciding its pid takes the signals `kill` held for it first.
+				if !k.bangs.is_empty() && k.take_held(vp.vpid) {
+					return Flow::Block(WaitKey::Signal);
+				}
 				k.forget_deferral(vp.vpid);
 				// A command bash forks for made its `{var}`s in its fork: once
 				// it has run, the shell keeps none (its temporary scope hidden,
@@ -775,8 +842,12 @@ fn plain_statement(
 	exec::raise_element_level(vp);
 	catch_builtin(vp);
 	// The temporary scope the staged command gives a builtin.
-	let scope =
-		Scope { vars: VarMap::default(), positional: None, func: None, zsh: None };
+	let scope = Scope {
+		vars:       Default::default(),
+		positional: None,
+		func:       None,
+		zsh:        None,
+	};
 	state::push_scope(&mut k.root, cx.store, vp, scope);
 	let (res, chunks, log) = {
 		let mut ctx = Ctx::new(k, cx, vp, &[], line, id.into());
@@ -904,14 +975,13 @@ fn write_now(
 /// wait resolved ([`super::proc::Deferral`]): an external gets the rest of
 /// them to apply itself ([`DeferPhase::Collect`]); anything else keeps the
 /// job's virtual pid and opens them here ([`DeferPhase::Resume`]). The
-/// redirection stage resumes either way.
+/// redirection stage resumes either way, after the signals `kill` held for
+/// the job when it keeps its virtual pid (whether there are any).
 #[cold]
 #[inline(never)]
-fn deferred_resolved(k: &mut Kernel, vp: &mut Vproc) {
+fn deferred_resolved(k: &mut Kernel, vp: &mut Vproc) -> bool {
 	let external = matches!(st(vp).target, Some(Target::External(_)));
-	if !external {
-		k.settle_bang(vp.vpid, None);
-	}
+	let held = !external && k.settle_bang(vp.vpid, None);
 	if let Some(d) = k.deferral(vp.vpid) {
 		d.phase = if external {
 			DeferPhase::Collect
@@ -920,6 +990,7 @@ fn deferred_resolved(k: &mut Kernel, vp: &mut Vproc) {
 		};
 	}
 	st(vp).stage = Stage::Redirect;
+	held
 }
 
 /// bash expands the redirections of a program it runs (an external, or a
@@ -973,7 +1044,8 @@ fn expand(
 		pool_words(&mut pool, &mut argv);
 		// One slot per word (a recycled vector has them already): a first
 		// push would reserve four, 72 bytes of slack in every parked
-		// one-word command (idle vproc ≤ 2 KiB). Splitting grows it.
+		// one-word command (idle vproc ≤ 2,048 B back to back). Splitting grows
+		// it.
 		argv.reserve_exact(words.len());
 		compound.clear();
 		globs.clear();
@@ -1093,7 +1165,7 @@ fn expand(
 		// prefix steers the lookup).
 		st(vp).scoped = true;
 		let scope = Scope {
-			vars:       VarMap::default(),
+			vars:       Default::default(),
 			positional: None,
 			func:       None,
 			zsh:        None,
@@ -1409,8 +1481,12 @@ fn expand(
 		} else {
 			trace(k, vp, cx, unit, &cmd.assigns, line);
 		}
-		// Out before the command's redirections move stderr.
-		if let Some(fd) = exec::flush_out(k, vp) {
+		// Out before the command's redirections move stderr; a job holding
+		// signals `kill` sent it writes it only once it took them
+		// (`Kernel::take_held`, before its redirections), if it lives on.
+		if (k.bangs.is_empty() || !k.holds(vp.vpid))
+			&& let Some(fd) = exec::flush_out(k, vp)
+		{
 			return Some(Flow::Block(WaitKey::Write { fd }));
 		}
 	}
@@ -2234,16 +2310,17 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 					return Some(Flow::Discard(1));
 				},
 			};
+			// `builtin …` is a builtin other than `jobs` to bash, which drops a
+			// stage's job list before it runs it, and so the command it names
+			// ([`stage_command_runs`]). `command …` is not: `command jobs | cat`
+			// lists the jobs (measured), so the command it names decides.
+			if matches!(resolved, Resolved::Intrinsic(IntrinsicId::Builtin)) {
+				stage_command_runs(vp, false);
+			}
 			let detached = vp.lineage.detached;
 			let ExecState { argv, arrayref, exec_as, .. } = st(vp);
 			match resolved {
-				Resolved::Intrinsic(IntrinsicId::Command)
-					if argv.len() > 1
-						&& argv[1..]
-							.iter()
-							.find(|a| !matches!(a.as_slice(), b"-p" | b"--"))
-							.is_some_and(|a| !a.starts_with(b"-")) =>
-				{
+				Resolved::Intrinsic(IntrinsicId::Command) if command_names(argv).is_some() => {
 					argv.remove(0);
 					shift_arrayref(arrayref);
 					while argv.len() > 1 && matches!(argv[0].as_slice(), b"-p" | b"--") {
@@ -2574,15 +2651,92 @@ fn prefix_var(value: &AssignValue) -> Var {
 	}
 }
 
+/// A pipeline stage's simple command expanded its words with its shell's
+/// job list ([`super::proc::JobTable::stage_words`]) and now runs (`jobs`:
+/// it is the `jobs` builtin): bash's child drops the list there
+/// (`execute_subshell_builtin_or_function`'s `without_job_control`), but for
+/// the `jobs` builtin (`kill_current_pipeline` instead). An external
+/// command replaces bash's child, so dropping the list there too is the
+/// same.
+fn stage_command_runs(vp: &mut Vproc, jobs: bool) {
+	if std::mem::take(&mut vp.jobs.stage_words) && !jobs {
+		let table = &mut vp.jobs;
+		table.list.clear();
+		table.current = None;
+		table.previous = None;
+		table.chld = 0;
+		table.bgp = None;
+	}
+}
+
+/// Where `command [-p | --]… NAME …` names the command it runs: the index
+/// of `NAME` in `argv` (`argv[0]` is `command`) and whether a `-p` came
+/// before it. `None` when `command` runs as itself: no `NAME`, or an option
+/// such as `-v` before it.
+fn command_names(argv: &[BString]) -> Option<(usize, bool)> {
+	let rest = argv.get(1..)?;
+	let at = rest
+		.iter()
+		.position(|a| !matches!(a.as_slice(), b"-p" | b"--"))?;
+	(!rest[at].starts_with(b"-")).then(|| (at + 1, rest[..at].iter().any(|a| a.as_slice() == b"-p")))
+}
+
+/// Whether the expanded command of `vp` is a function or a builtin other
+/// than `jobs` (`builtin` is one), as the lookup will find it: what bash
+/// runs in the stage's child itself, after `without_job_control`. Like the
+/// lookup, it looks through `command` to the name it runs, never a
+/// function (measured: `command jobs 2>/dev/null | cat` lists the job). A
+/// name it cannot tell without a probe (a path, a host's answer that needs
+/// one) is not.
+fn stage_runs_in_shell(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) -> bool {
+	let mode = exec::mode_of(vp);
+	let (mut at, mut std_path, mut via) = (0, false, Via::Plain);
+	loop {
+		let Some(name) = st(vp).argv.get(at).cloned() else {
+			return false;
+		};
+		if name.contains(&b'/') {
+			return false;
+		}
+		if via == Via::Plain
+			&& matches!(state::record(cx.store, vp, Key::Func(BStr::new(&name))), Ok(Some(_)))
+		{
+			return true;
+		}
+		let rctx = ResolveCtx { has_slash: false, via };
+		match resolve(k, cx, vp, &name, mode, rctx) {
+			Ok(Resolved::Intrinsic(IntrinsicId::Command)) => {
+				let Some((skip, p)) = command_names(&st(vp).argv[at..]) else {
+					return true;
+				};
+				at += skip;
+				std_path |= p;
+				via = if std_path {
+					Via::CommandP
+				} else {
+					Via::Command
+				};
+			},
+			Ok(Resolved::Intrinsic(id)) => return id != IntrinsicId::Jobs,
+			_ => return false,
+		}
+	}
+}
+
 /// Start the resolved command.
 fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) -> Option<Flow> {
 	let target = st(vp).target.clone().unwrap_or(Target::NotFound);
 	// The command name, for diagnostics only.
 	let argv0 = |vp: &mut Vproc| st(vp).argv[0].clone();
 	let jobspec = st(vp).exec_as.is_none() && st(vp).argv[0].starts_with(b"%");
+	// A job that settles here with no program takes the signals `kill` held
+	// for it before its command runs; the op runs again then.
+	stage_command_runs(vp, matches!(target, Target::Intrinsic(IntrinsicId::Jobs)));
 	if !k.bangs.is_empty() {
 		let exec = st(vp).exec_as.is_some();
-		bang_dispatch(k, vp.vpid, &target, exec);
+		if bang_dispatch(k, vp.vpid, &target, exec) {
+			return Some(Flow::Block(WaitKey::Signal));
+		}
 	}
 	if vp.mode.dialect() == crate::bash::ids::Dialect::Zsh
 		&& !matches!(target, Target::Function(_) | Target::Intrinsic(_))
@@ -2884,10 +3038,16 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 			let subshell_exec = super::killed::subshell_exec(k, cx, vp, op);
 			st(vp).no_fork = super::proc::NoFork::new(in_place, subshell_exec);
 			// bash forks the program (`stop_pipeline` first deletes the
-			// finished jobs reported, `jobs.c:572`) unless it runs it with
-			// `exec` in its own process.
+			// finished jobs reported, `jobs.c:572`, and makes it a job) unless
+			// it runs it with `exec` in its own process. A spawn tried again
+			// (the redirections applied here after all) keeps the job it made.
 			if !in_place && !subshell_exec {
 				super::killed::cleanup_dead_jobs(vp);
+				if super::killed::keeps_foreground(vp) && vp.jobs.pending_external_mut().is_none() {
+					let text = super::killed::external_text(k, cx, vp, op);
+					let own = k.vpid(cx.store);
+					super::killed::foreground_job(vp, job, own, text, None);
+				}
 			}
 			// The root's process becomes the program's: each signal that would
 			// end it is caught, to be the program's
@@ -2924,7 +3084,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 				vpid: vp.vpid,
 				umask,
 				sigmask_ign,
-				rlimits: &vp.rlimits,
+				rlimits: vp.rlimits(),
 				lineage: vp.lineage,
 				redirs,
 				ctty: vp
@@ -3027,9 +3187,13 @@ fn spawned_external(
 		return busy_bang(k, vp, cx, line, path, interp, err);
 	}
 	// A refused spawn (retried as a script, or reported) never makes the
-	// job a program: its `$!` readers need not wait for the rest.
-	if spawned.is_err() && !k.bangs.is_empty() {
-		k.settle_bang(vp.vpid, None);
+	// job a program: its `$!` readers need not wait for the rest. The
+	// signals `kill` held for the job come first, as they reach bash's child
+	// before its `exec` fails: the job takes them and, if it lives on (a
+	// stop, then a `CONT`), runs the op again, whose spawn fails as this one
+	// did.
+	if spawned.is_err() && !k.bangs.is_empty() && k.settle_bang(vp.vpid, None) {
+		return Some(Flow::Block(WaitKey::Signal));
 	}
 	// No program to give them to: the signals sent while it was spawned go,
 	// and the process is the shell's again
@@ -3053,6 +3217,12 @@ fn spawned_external(
 			k.forget_deferral(vp.vpid);
 			super::jobctl::spawned(k, vp, child.as_ref());
 			let pid = child.pid();
+			// Its foreground job, if it has one, is known by the program's
+			// pid, by which its end finds it
+			// ([`super::proc::JobTable::external_ended`]).
+			if let Some(job) = vp.jobs.pending_external_mut() {
+				job.os_pid = Some(pid);
+			}
 			// The job this vproc may still settle is known by its program
 			// (`bang_dispatch` let only its lone or `exec`'d external
 			// through).
@@ -4100,8 +4270,8 @@ fn push_call(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, callee: Callee, ca
 				return Flow::Discard(1);
 			},
 		}
-	} else if vp.getopts != super::proc::GetoptsState::default() {
-		frame.getopts = Some(Box::new(vp.getopts.clone()));
+	} else if *vp.getopts() != super::proc::GetoptsState::NONE {
+		frame.getopts = Some(Box::new(vp.getopts().clone()));
 	}
 	// A function with the trace attribute (`declare -ft`) inherits the
 	// DEBUG and RETURN traps.
@@ -4161,7 +4331,8 @@ fn push_call(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, callee: Callee, ca
 	{
 		k.fail(err);
 	}
-	let scope = Scope { vars, positional: Some(args), func: Some(argzero.unwrap_or(name)), zsh };
+	let scope =
+		Scope { vars: vars.into(), positional: Some(args), func: Some(argzero.unwrap_or(name)), zsh };
 	state::push_scope(&mut k.root, cx.store, vp, scope);
 	// `$?` at the function's entry is the caller's (bash's
 	// `execute_function` leaves `last_command_exit_value` alone).
@@ -4526,7 +4697,7 @@ fn run_builtin(
 	if !st(vp).scoped {
 		st(vp).scoped = true;
 		let scope = Scope {
-			vars:       VarMap::default(),
+			vars:       Default::default(),
 			positional: None,
 			func:       None,
 			zsh:        None,
@@ -4709,18 +4880,15 @@ fn settle_builtin(
 		chunks.truncate(at + 1);
 	}
 	for c in chunks {
-		let (fd, bytes) = match c {
-			Chunk::Out(fd, b) => (fd, b),
+		let write = match c {
+			Chunk::Out(fd, b) => PendingWrite::new(fd, b.into()),
 			Chunk::Diag(d) => {
 				super::zle::display::trash_for_message(k, cx, vp);
-				(2, k.render_diag(cx, vp, line, &d))
+				PendingWrite::new(2, k.render_diag(cx, vp, line, &d).into())
 			},
+			Chunk::Cont(id) => PendingWrite::then_continue(id),
 		};
-		sc.exec
-			.as_mut()
-			.expect("exec")
-			.writes
-			.push_back(PendingWrite::new(fd, bytes.into()));
+		sc.exec.as_mut().expect("exec").writes.push_back(write);
 	}
 	let e = sc.exec.as_mut().expect("exec");
 	e.status = outcome.status;
@@ -4745,12 +4913,17 @@ fn settle_builtin(
 			Some(Flow::Call)
 		},
 		Control::Wait(w) => {
+			// `fg`'s job takes the terminal and runs on once the line is out.
+			if let Some((leader, cont)) = w.fg {
+				e.writes
+					.push_back(PendingWrite::then_foreground(leader, cont));
+			}
 			e.wait_for = w.children;
 			e.wait_into = w.into.map(Box::new);
 			e.waiting = Some(if w.any {
 				Awaited::AnyJob { waited: None }
 			} else if w.all {
-				Awaited::AllJobs
+				Awaited::AllJobs { first: true }
 			} else {
 				Awaited::Jobs { force: w.force }
 			});
@@ -4941,27 +5114,45 @@ fn exec_builtin(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line: u32) -> O
 /// spawn ([`spawned_external`]); `eval`, `.` and `source` run their text
 /// as the job's command would; and the job keeps its virtual pid when it
 /// ends, or once it would make a reader of the pid wait
-/// (`Shell::decide_waited_bangs`).
+/// (`Shell::decide_waited_bangs`). A job that holds signals `kill` sent it
+/// ([`Kernel::holds`]) keeps its virtual pid at a builtin too, as bash's
+/// child has them before it runs one. Whether that settle has signals
+/// `kill` held for the job to deliver first ([`Kernel::settle_bang`]).
 #[cold]
 #[inline(never)]
-fn bang_dispatch(k: &mut Kernel, vpid: crate::bash::ids::Vpid, target: &Target, exec: bool) {
+fn bang_dispatch(
+	k: &mut Kernel,
+	vpid: crate::bash::ids::Vpid,
+	target: &Target,
+	exec: bool,
+) -> bool {
 	let Some(bang) = k.bangs.iter_mut().find(|b| b.vproc == vpid) else {
 		if matches!(target, Target::External(_) | Target::Interp(_) | Target::Tool(_))
 			&& let Some(&(_, decider)) = k.bang_kin.iter().find(|&&(child, _)| child == vpid)
 		{
-			k.settle_bang(decider, None);
+			return k.settle_bang(decider, None);
 		}
-		return;
+		return false;
 	};
+	// With signals `kill` held for the job, a builtin decides too.
+	let held = bang.held != crate::bash::SigSet::EMPTY;
 	let stage = bang.stage;
 	match target {
-		Target::Function(_) if stage.is_lone() => bang.stage = BangStage::Exec,
-		Target::Tool(_) if !exec && stage.is_lone() => bang.stage = BangStage::Callout,
+		Target::Function(_) if stage.is_lone() => {
+			bang.stage = BangStage::Exec;
+			false
+		},
+		Target::Tool(_) if !exec && stage.is_lone() => {
+			bang.stage = BangStage::Callout;
+			false
+		},
 		// A refused spawn is retried (`Refused`, `Script`): that decides.
-		Target::Intrinsic(IntrinsicId::Exec) | Target::Refused { .. } => {},
-		Target::Intrinsic(_) | Target::Function(_) if stage == BangStage::Exec => {},
-		_ if stage.is_lone() => {},
-		Target::External(_) | Target::Interp(_) if exec => {},
+		Target::Intrinsic(IntrinsicId::Exec) | Target::Refused { .. } => false,
+		Target::Function(_) if stage == BangStage::Exec => false,
+		Target::External(_) | Target::Interp(_) if stage.is_lone() => false,
+		Target::Intrinsic(_) if stage == BangStage::Exec && !held => false,
+		_ if stage.is_lone() && !held => false,
+		Target::External(_) | Target::Interp(_) if exec => false,
 		_ => k.settle_bang(vpid, None),
 	}
 }
@@ -5112,6 +5303,58 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 			let mut waited = None;
 			let keep = keeps_statuses(k, cx, vp);
 			while let Some(&v) = st(vp).wait_for.first() {
+				// A job this shell copied from its parent (a command
+				// substitution's, [`super::proc::Job::inherited`]) is no child
+				// of it. bash's `wait_for_job` answers a finished foreground
+				// one with its status at once, and one still running, foreground
+				// or not, with the -1 of a process it cannot wait for (both
+				// measured in bash 5.3.20). Waiting for its vproc would wait for
+				// ever; a finished background copy goes on below, to the status
+				// kept for it.
+				if let Some(i) = vp.jobs.iter().rposition(|j| {
+					j.vpid == v && j.inherited && (j.foreground || j.state == JobState::Running)
+				}) {
+					last = match vp.jobs.list[i].state {
+						JobState::Done(s) => s,
+						_ => -1,
+					};
+					if let Some(job) = vp.jobs.list.at_mut(i) {
+						job.notified = true;
+					}
+					st(vp).wait_for.remove(0);
+					continue;
+				}
+				// A foreground job (`wait %N`, [`super::proc::Job::foreground`])
+				// ends as its processes, the shell's own children, end: bash's
+				// `wait_for_job` waits for them, returns the job's status and
+				// marks it reported.
+				if let Some(job) = vp.jobs.foreground(v) {
+					let pid = job.pid();
+					let JobState::Done(s) = job.state else {
+						let running = job
+							.procs
+							.as_deref()
+							.and_then(|p| {
+								p.list
+									.iter()
+									.find(|p| p.state == crate::bash::store::ProcState::Running)
+							})
+							.map_or(v, |p| p.vpid);
+						if let Some(flow) = write_out(k, vp, cx, line) {
+							return Some(flow);
+						}
+						return Some(Flow::Block(WaitKey::Proc(running)));
+					};
+					last = s;
+					waited_notice(k, vp, cx, v, line);
+					if let Some(job) = vp.jobs.foreground_mut(v) {
+						job.notified = true;
+					}
+					super::killed::cleanup_dead_jobs(vp);
+					waited = Some(pid);
+					st(vp).wait_for.remove(0);
+					continue;
+				}
 				// `wait -p` names the child by the pid the user knows (its
 				// program's OS pid), read before the job is forgotten.
 				let shown = vp.shown_pid(v);
@@ -5145,7 +5388,7 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 			}
 			last
 		},
-		Some(Awaited::AllJobs) => {
+		Some(Awaited::AllJobs { mut first }) => {
 			// bash waits for the first job still running, again and again
 			// (`wait_for_background_pids`): it reports that one, and drops a
 			// later one that ended meanwhile unreported, as it drops one that
@@ -5157,8 +5400,31 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 			let last = vp.last_bg;
 			let bash = vp.mode.dialect() == crate::bash::ids::Dialect::Bash;
 			let mut kept = None;
-			let mut first = st(vp).writes.is_empty();
-			while let Some(&v) = st(vp).wait_for.first() {
+			let mut at = 0;
+			while let Some(&v) = st(vp).wait_for.get(at) {
+				// A job this shell's `kill` sent `KILL` while a stage was still
+				// deciding its pid, possibly after another stage started running,
+				// and that bash reaped before this `wait`
+				// ([`super::proc::Job::held_kill`], no longer unreaped): bash's
+				// processes of it were dead, so bash's `wait` did not wait for
+				// it. Its stages here may still have to take the programs'
+				// actual ends in. Pass its pending propagation by while ordinary
+				// jobs remain: bash would already be waiting for the next running
+				// job, not for this one. Synchronize below before `wait` returns,
+				// without consuming or resetting first-job ownership.
+				let reaped = vp
+					.jobs
+					.by_vpid(v)
+					.filter(|j| bash && j.held_kill && !j.unreaped)
+					.map(|j| j.state);
+				if let Some(state) = reaped {
+					if state == JobState::Running {
+						at += 1;
+						continue;
+					}
+					st(vp).wait_for.remove(at);
+					continue;
+				}
 				let keep = !first
 					&& last.is(v)
 					&& (matches!(k.proc_state(cx.store, v), Some(super::ProcState::Exited(_)))
@@ -5176,10 +5442,21 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 					if let Some(flow) = write_out(k, vp, cx, line) {
 						return Some(flow);
 					}
+					st(vp).waiting = Some(Awaited::AllJobs { first: true });
 					return Some(Flow::Block(WaitKey::Proc(v)));
 				}
 				first = false;
-				st(vp).wait_for.remove(0);
+				st(vp).waiting = Some(Awaited::AllJobs { first });
+				st(vp).wait_for.remove(at);
+			}
+			// Only logically reaped held-KILL jobs with pending real exits
+			// remain. Their propagation must finish, but cannot delay the real
+			// waits above or turn a job that ended meanwhile into a first job.
+			if let Some(&v) = st(vp).wait_for.first() {
+				if let Some(flow) = write_out(k, vp, cx, line) {
+					return Some(flow);
+				}
+				return Some(Flow::Block(WaitKey::Proc(v)));
 			}
 			// bash: `wait` forgets every finished job but the one `$!` names
 			// (`mark_dead_jobs_as_notified`, `jobs.c:5196`; POSIX keeps the
@@ -5193,7 +5470,7 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 				.jobs
 				.iter()
 				.filter(|j| match j.state {
-					JobState::Done(status) => {
+					JobState::Done(status) if !j.foreground => {
 						!last.is(j.vpid)
 							|| (kept != Some(j.vpid)
 								&& ((if bash { j.notified } else { status > 128 })
@@ -5207,15 +5484,25 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 				.map(|j| j.vpid)
 				.collect();
 			// While no job may be deleted, `cleanup_dead_jobs` keeps them
-			// (`jobs.c:1470`).
-			if !vp.jobs_kept() {
-				for v in done {
+			// (`jobs.c:1470`), marked reported as bash marks them
+			// (`mark_dead_jobs_as_notified`, `wait_for_single_pid`): a later
+			// `jobs -n` lists none of them ([`forget_job`]).
+			let kept_list = vp.jobs_kept();
+			for v in done {
+				if !kept_list {
 					k.proc_collect(cx.store, v);
-					forget_job(vp, v);
 				}
+				forget_job(vp, v);
 			}
-			// And bash forgets every status kept (`wait_for_background_pids`'
-			// `bgp_clear`).
+			// `mark_dead_jobs_as_notified` marks the finished foreground jobs
+			// too ([`super::proc::Job::foreground`]), whose processes the
+			// shell took in already; the cleanup deletes them, but none while
+			// no job may be deleted.
+			if bash && vp.jobs.iter().any(|j| j.foreground) {
+				vp.jobs.foreground_done_reported();
+				super::killed::cleanup_dead_jobs(vp);
+			}
+			// And the statuses kept go (`bgp_clear`), frozen or not.
 			state::clear_statuses(&mut k.root, cx.store, vp);
 			st(vp).status
 		},
@@ -5380,24 +5667,33 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 				},
 				None => lost(k, vp, cx, op, line, Lost::Ext { vpid: vp.vpid, pid }),
 			};
+			// Its foreground job ([`super::proc::Job::foreground`]) is done,
+			// reported where the list only marks (`notify_and_cleanup` under -1).
+			if vp.jobs.iter().any(|j| j.foreground) {
+				let marks = vp.freeze() == super::proc::Freeze::Marks;
+				vp.jobs.external_ended(pid, status, killed, marks);
+			}
 			// The shell's process was the program it `exec`ed: bash and zsh
 			// run no EXIT trap after it.
 			if replacing && reaped {
 				super::exec::spend_exit_trap(vp);
 			}
 			if reaped && vp.parent.is_none() && k.jobctl.has_pgrp() {
-				let text = vp
-					.frames
-					.last()
-					.and_then(|f| f.unit.as_ref())
-					.and_then(|u| {
-						let n = u.nodes.get(op.node as usize)?;
-						u.source
-							.get(n.lo as usize..n.hi as usize)
-							.map(<[u8]>::to_vec)
-					})
-					.unwrap_or_default();
-				super::jobctl::fg_done(k, cx, vp, killed, &text);
+				// bash prints the command as it prints a job's (`p->command`,
+				// [`super::exec::job_text`]); zsh its source text.
+				let unit = vp.frames.last().and_then(|f| f.unit.clone());
+				let text = match unit {
+					Some(u) if vp.mode.dialect() == crate::bash::ids::Dialect::Bash => {
+						super::exec::job_text(k, cx, vp, &u, op.node)
+					},
+					Some(u) => u
+						.nodes
+						.get(op.node as usize)
+						.and_then(|n| u.source.get(n.lo as usize..n.hi as usize))
+						.map_or_else(BString::default, BString::from),
+					None => BString::default(),
+				};
+				super::jobctl::fg_done(k, cx, vp, killed, &text, None);
 			}
 			let in_place = st(vp).no_fork.in_place();
 			if let (Some(sig), false) = (killed, replacing) {
@@ -5602,7 +5898,11 @@ fn output(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line: u32) -> Option<
 			None => {},
 		}
 		if done {
-			st(vp).writes.pop_front();
+			// A job held back behind this output runs on now (bash `bg`;
+			// `fg` gives it the terminal first).
+			if let Some(w) = st(vp).writes.pop_front() {
+				resume(k, vp, cx, w.fg, w.cont);
+			}
 			continue;
 		}
 		match handle.poll_write_marked(&mut tcx, &pending.bytes[pending.off..]) {
@@ -5624,45 +5924,32 @@ fn output(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line: u32) -> Option<
 	}
 }
 
-/// A write to `fd` failed: drop what is queued for it, and report the error
-/// as the command's (bash's `write error`, zsh's [`zsh_write_error`]), or
-/// end the shell on `SIGPIPE`. A failed write to fd 2 is dropped without a
-/// report.
-fn write_failed(
+/// The job an entry of the command's output held back, now that what was
+/// queued before it is out ([`PendingWrite::then_continue`],
+/// [`PendingWrite::then_foreground`]): `fg`'s job takes the terminal, then
+/// a job that was stopped is continued. An `fg` job that stopped or ended
+/// while its line went out (a signal from elsewhere, a running job's end)
+/// is left alone: that ended its wait, and the terminal stays the shell's.
+fn resume(
 	k: &mut Kernel,
-	vp: &mut Vproc,
+	vp: &Vproc,
 	cx: &mut Cx<'_>,
-	line: u32,
-	fd: i32,
-	err: std::io::Error,
-) -> Option<Flow> {
-	st(vp).writes.retain(|queued| queued.fd != fd);
-	if fd == 2 {
-		return None;
+	fg: Option<crate::bash::ids::Vpid>,
+	cont: Option<crate::bash::ids::JobId>,
+) {
+	if let Some(leader) = fg {
+		if !vp
+			.jobs
+			.by_vpid(leader)
+			.is_some_and(|j| j.state == JobState::Running)
+		{
+			return;
+		}
+		super::jobctl::give_terminal(k, cx, leader);
 	}
-	if err.kind() == std::io::ErrorKind::BrokenPipe && !sigpipe_ignored(cx.store, vp) {
-		// The virtual SIGPIPE ends this shell silently, as it ends
-		// a bash pipeline child.
-		let platform = k.engine.config().platform;
-		let status = crate::bash::signal::Signal::Pipe.exit_status(platform);
-		return Some(Flow::Exit(status, exec::Jump::Direct));
+	if let Some(id) = cont {
+		super::jobctl::continue_job(k, id);
 	}
-	if vp.mode.dialect() == crate::bash::ids::Dialect::Zsh {
-		zsh_write_error(k, vp, cx, line, fd, &err);
-		return None;
-	}
-	let state = st(vp);
-	// bash's `help` does not check its writes.
-	if state.target == Some(Target::Intrinsic(IntrinsicId::Help)) {
-		return None;
-	}
-	let cmd = Cow::Owned(String::from_utf8_lossy(&state.argv[0]).into_owned());
-	state.status = 1;
-	// Through the command's own fd 2 (`2>&1 >&4`), while its
-	// redirections are in place.
-	let bytes = k.render_diag(cx, vp, line, &Diag::WriteError { cmd, err });
-	st(vp).writes.push_back(PendingWrite::new(2, bytes.into()));
-	None
 }
 
 /// A failed write of a zsh builtin's output to `fd`: `bin_print`'s
@@ -5708,6 +5995,79 @@ fn zsh_write_error(
 	}
 }
 
+/// A take-in builtin (`jobs`, `fg`, `bg`, `disown`) takes in the exits
+/// already available ([`super::builtins::jobs::take_in_exits`]) before the
+/// command's redirections are applied, so a snapshot while it waits for the
+/// answer strands no redirect to a host file: a restore loses such an fd, and
+/// the builtin writing to it on resume would fail with `EBADF`. It parks on the
+/// first job still to settle, as the builtin does, and leaves the answer for
+/// the builtin's own [`super::builtins::jobs::take_in_exits`] to consume at
+/// dispatch. `None`: nothing to wait for, so the redirections proceed.
+fn take_in_before_redirect(k: &mut Kernel, vp: &mut Vproc) -> Option<Flow> {
+	let takes_in = st(vp).argv.first().is_some_and(|a| {
+		matches!(
+			IntrinsicId::from_name(a),
+			Some(IntrinsicId::Jobs | IntrinsicId::Fg | IntrinsicId::Bg | IntrinsicId::Disown)
+		)
+	});
+	if !takes_in || k.took_exits(vp.vpid) {
+		return None;
+	}
+	let job = vp
+		.jobs
+		.iter()
+		.find(|j| !j.inherited && !matches!(j.state, JobState::Done(_)))
+		.map(|j| j.vpid)?;
+	if !k.exits_asked.contains(&vp.vpid) {
+		k.ask_exits(vp.vpid);
+	}
+	Some(Flow::Block(WaitKey::Proc(job)))
+}
+
+/// A write to `fd` failed: drop what is queued for it, and report the error
+/// as the command's (bash's `write error`, zsh's through
+/// [`zsh_write_error`]), or end the shell on `SIGPIPE`. A failed write to
+/// fd 2 is dropped without a report.
+fn write_failed(
+	k: &mut Kernel,
+	vp: &mut Vproc,
+	cx: &mut Cx<'_>,
+	line: u32,
+	fd: i32,
+	err: std::io::Error,
+) -> Option<Flow> {
+	// A job held back behind the output still runs on once the rest is out.
+	st(vp)
+		.writes
+		.retain(|queued| queued.fd != fd || queued.cont.is_some() || queued.fg.is_some());
+	if fd == 2 {
+		return None;
+	}
+	if err.kind() == std::io::ErrorKind::BrokenPipe && !sigpipe_ignored(cx.store, vp) {
+		// The virtual SIGPIPE ends this shell silently, as it ends
+		// a bash pipeline child.
+		let platform = k.engine.config().platform;
+		let status = crate::bash::signal::Signal::Pipe.exit_status(platform);
+		return Some(Flow::Exit(status, exec::Jump::Direct));
+	}
+	if vp.mode.dialect() == crate::bash::ids::Dialect::Zsh {
+		zsh_write_error(k, vp, cx, line, fd, &err);
+		return None;
+	}
+	let state = st(vp);
+	// bash's `help` does not check its writes.
+	if state.target == Some(Target::Intrinsic(IntrinsicId::Help)) {
+		return None;
+	}
+	let cmd = Cow::Owned(String::from_utf8_lossy(&state.argv[0]).into_owned());
+	state.status = 1;
+	// Through the command's own fd 2 (`2>&1 >&4`), while its
+	// redirections are in place.
+	let bytes = k.render_diag(cx, vp, line, &Diag::WriteError { cmd, err });
+	st(vp).writes.push_back(PendingWrite::new(2, bytes.into()));
+	None
+}
+
 /// Whether `SIGPIPE` is ignored (`trap '' PIPE`), so a write to a pipe
 /// without readers reports `Broken pipe` instead of ending the shell.
 fn sigpipe_ignored(store: &mut dyn StateStore, vp: &Vproc) -> bool {
@@ -5724,6 +6084,10 @@ fn finish(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op) -> Flow {
 	let (status, t0, control) = (e.status, e.t0, e.control);
 	let notice = e.notice.take();
 	let in_shell = matches!(e.target, Some(Target::Function(_) | Target::Intrinsic(_)));
+	let external = matches!(
+		e.target,
+		Some(Target::External(_) | Target::Interp(_) | Target::Script(_) | Target::Refused { .. })
+	);
 	// bash's `return` jumps out before its status reaches `$?` or
 	// `PIPESTATUS` (it sets only `return_catch_value`): the function's or
 	// `.` file's RETURN trap sees them as they were ([`Flow::Return`]).
@@ -5742,6 +6106,16 @@ fn finish(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op) -> Flow {
 	// A simple command ended: bash's `this_command_name` is empty
 	// (`execute_simple_command`, execute_cmd.c:4952).
 	vp.command_name = None;
+	// An external the host refused, or ran as a script, ended without a
+	// program's end: its foreground job ([`super::proc::Job::foreground`])
+	// ends with the command's status.
+	if external && vp.jobs.pending_external_mut().is_some() {
+		let marks = vp.freeze() == super::proc::Freeze::Marks;
+		if let Some(job) = vp.jobs.pending_external_mut() {
+			job.state = JobState::Done(status);
+			job.notified = marks;
+		}
+	}
 	if k.mask.contains(crate::bash::event::EventKind::CmdEnd) {
 		// One fresh reading for the duration and the event's stamp; the
 		// next command's `CmdStart` may share it.
@@ -6449,8 +6823,8 @@ fn extra_fds(vp: &Vproc) -> Vec<(i32, FdRef)> {
 /// `Dup` onto it, `Close`) before any of them reads the fd itself (as a
 /// `Dup` source, or as the `/dev/fd/N` path an `Open` of two fds names, as
 /// `&>/dev/fd/4` does): the process never uses what the shell has there. A
-/// step that fails ([`ChildRedir::Fail`]) ends the process: none after it
-/// reads or replaces anything.
+/// step that fails ([`ChildRedir::Fail`](crate::bash::ChildRedir::Fail)) ends
+/// the process: none after it reads or replaces anything.
 fn replaced_before_read(list: &[crate::bash::ChildRedir]) -> Vec<i32> {
 	use crate::bash::ChildRedir;
 	let mut read: Vec<i32> = Vec::new();

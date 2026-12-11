@@ -7,14 +7,19 @@
 //! interactive startup: ZLE borrows them. A `zpty` command edits on its
 //! pty's slave instead, with modes of its own.
 
-use std::task::{Context, Poll};
+use std::{
+	collections::VecDeque,
+	task::{Context, Poll},
+};
+
+use bstr::BString;
 
 use super::zle_mut;
 use crate::bash::{
 	event::WaitKey,
 	fd::FdRef,
 	term::{CtlChar, SetWhen, TermFlag, Termios},
-	vm::{Cx, Kernel, Vproc, jobctl},
+	vm::{Cx, Kernel, Vproc, jobctl, proc::PendingWrite},
 };
 
 /// The descriptor number that stands for the editing terminal: in a
@@ -265,6 +270,15 @@ impl Tty {
 		}
 	}
 
+	/// Flush where shell code runs next. Bytes still going out hold the
+	/// next op, as zsh's blocking `fflush(shout)` does; an external writes
+	/// to the terminal itself and must not overtake the display.
+	pub fn flush_or_hold(&mut self, k: &Kernel, out: &mut VecDeque<PendingWrite>) {
+		if self.flush(k).is_some() {
+			hold(out);
+		}
+	}
+
 	/// One byte typed, if one is there (`Ok(None)`: nothing yet, the
 	/// engine's waker is registered); `Err` at end of file
 	/// (`UnexpectedEof`) or on a read error.
@@ -287,4 +301,17 @@ impl Tty {
 		let mut tcx = Context::from_waker(waker);
 		usize::from(self.file.poll_read(&mut tcx, &mut []).is_ready())
 	}
+}
+
+/// Hold the next op until terminal output is out. Queued output runs
+/// before that op; an empty terminal entry makes an empty queue wait too.
+pub fn hold(out: &mut VecDeque<PendingWrite>) {
+	if out.is_empty() {
+		out.push_back(PendingWrite::new(FD, BString::default()));
+	}
+}
+
+/// Whether the queue has real output rather than only a terminal hold.
+pub fn has_output(out: &VecDeque<PendingWrite>) -> bool {
+	out.iter().any(|w| w.fd != FD || !w.bytes.is_empty())
 }

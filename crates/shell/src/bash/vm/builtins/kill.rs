@@ -9,7 +9,9 @@ use strum::IntoEnumIterator;
 
 use super::{Ctx, R, done};
 use crate::bash::{
-	ControlHandle, Platform, SigTarget, Signal, Vpid, diag::Diag, vm::proc::JobState,
+	ControlHandle, Platform, SigTarget, Signal, Vpid,
+	diag::Diag,
+	vm::proc::{JobLookup, JobState},
 };
 
 /// What `kill` sends.
@@ -122,7 +124,18 @@ pub fn kill(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	if args[i..].iter().any(|a| a.starts_with(b"%") || is_pid(a)) {
 		super::jobs::take_in_exits(ctx)?;
 	}
+	// A job is signalled as the process bash forked for it at `&`. One whose
+	// pid is still to be settled (obash spawns its program lazily,
+	// [`crate::bash::vm::proc::Bang`]) has no process yet: its signal waits
+	// for that decision ([`held`]), and `kill` goes on. It reaches the
+	// program the job spawns, whose pid the notice names, as bash's does; or,
+	// when the job spawns none (a builtin, a command not found, a program
+	// that cannot run), the job before it runs its command, as bash's child
+	// has it before it `exec`s or fails to.
 	for arg in &args[i..] {
+		if held(ctx, arg, send) {
+			continue;
+		}
 		match target(ctx, arg, send, None) {
 			Ok(Some(target)) => {
 				if let Some(sig) = send.signal() {
@@ -183,11 +196,14 @@ pub(super) fn target(
 		if zsh.is_none() {
 			job.notified = false;
 		}
+		// A foreground job's processes are the shell's children, and its
+		// vproc names only the first of them: its state alone says it ended.
 		if matches!(job.state, JobState::Done(_))
-			|| matches!(
-				ctx.k.proc_state(ctx.cx.store, job.vpid),
-				Some(crate::bash::vm::ProcState::Exited(_))
-			) {
+			|| (!job.foreground
+				&& matches!(
+					ctx.k.proc_state(ctx.cx.store, job.vpid),
+					Some(crate::bash::vm::ProcState::Exited(_))
+				)) {
 			// bash's `kill` finds the job gone once it reaped it.
 			job.unreaped = false;
 			if zsh.is_some() {
@@ -205,13 +221,18 @@ pub(super) fn target(
 		// bash `kill_pid`: continuing a stopped job by `kill` acts like `bg`
 		// (the job runs, the current job stays).
 		if send == Send::Signal(Signal::Cont) && matches!(job.state, JobState::Stopped(_)) {
-			job.state = JobState::Running;
+			job.set_running();
 			job.notified = true;
 		}
-		if ends(send) && !has_program(job) {
+		let unreaped = ends(send) && !has_program(job);
+		if unreaped {
 			job.unreaped = true;
 		}
-		return Ok(Some(SigTarget::Job(job.id)));
+		let id = job.id;
+		if unreaped {
+			ctx.vp.jobs.unreaped_marked();
+		}
+		return Ok(Some(SigTarget::Job(id)));
 	}
 	let pid = std::str::from_utf8(arg)
 		.ok()
@@ -241,7 +262,10 @@ pub(super) fn target(
 	// `kill` (that still finds a zombie) finds gone only once it reaped it.
 	if let Some(job) = named.and_then(|v| ctx.vp.jobs.by_vpid_mut(v)) {
 		match live {
-			Some(_) if ends(send) && !has_program(job) => job.unreaped = true,
+			Some(_) if ends(send) && !has_program(job) => {
+				job.unreaped = true;
+				ctx.vp.jobs.unreaped_marked();
+			},
 			Some(_) => {},
 			None => job.unreaped = false,
 		}
@@ -259,6 +283,44 @@ pub(super) fn target(
 			.map(|()| None)
 			.map_err(TargetError::Host),
 	}
+}
+
+/// Leave `send` for the decision of the job `arg` names, when it is a
+/// `%job` whose pid is still to be settled
+/// ([`crate::bash::vm::Kernel::hold_signal`]). Not for a job stopped or done
+/// undecided, which runs to no decision, nor for a pid operand, which names
+/// a job by a pid the shell showed: `$!` and `jobs -l` settle it first.
+/// Whether it did; `kill -0` leaves nothing (the job exists).
+fn held(ctx: &mut Ctx<'_, '_>, arg: &[u8], send: Send) -> bool {
+	let Some(rest) = arg.strip_prefix(b"%") else {
+		return false;
+	};
+	let JobLookup::Job(number) = ctx.vp.jobs.lookup(rest) else {
+		return false;
+	};
+	let Some(job) = ctx.vp.jobs.get_mut(number) else {
+		return false;
+	};
+	if job.os_pid.is_some()
+		|| !ctx.k.bang_pending(job.vpid)
+		|| matches!(job.state, JobState::Stopped(_) | JobState::Done(_))
+	{
+		return false;
+	}
+	if let Some(sig) = send.signal() {
+		ctx.k.hold_signal(job, sig);
+		// Ended in obash's kernel if it spawns no program
+		// ([`crate::bash::store::Job::unreaped`]); one it spawns ends as the
+		// host reaps it. A held `KILL` keeps the logical unreaped marker
+		// through program settlement, independently of when the host supplies
+		// the exit ([`crate::bash::store::Job::held_kill`]).
+		if ends(send) {
+			job.unreaped = true;
+			job.held_kill |= sig == Signal::Kill;
+			ctx.vp.jobs.unreaped_marked();
+		}
+	}
+	true
 }
 
 /// Whether `send` ends a process that neither traps nor ignores it
@@ -333,4 +395,64 @@ pub fn list(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		}
 	}
 	done(status)
+}
+
+#[cfg(test)]
+mod tests {
+	use bstr::BString;
+
+	use super::{Send, held};
+	use crate::{
+		bash::{
+			Engine, EngineConfig, MemStore, SigSet, Signal,
+			fd::FdTable,
+			ids::{JobId, Vpid},
+			vm::{
+				Cx, Kernel,
+				builtins::{Control, Ctx, Outcome, flow},
+				proc::{Bang, BangStage, Vproc},
+				state,
+			},
+		},
+		testkit::FakeHost,
+	};
+
+	/// After an earlier foreground reap, a held kill must make the next
+	/// foreground reap clear the job's unreaped state again. Plain `wait`
+	/// then leaves the killed job for `jobs`, rather than reporting it.
+	#[test]
+	fn a_held_kill_is_reaped_by_the_next_foreground_wait() {
+		let mut host = FakeHost::new();
+		let mut store = MemStore::new();
+		let root = state::Root::load(&mut store).unwrap();
+		let engine = Engine::new(EngineConfig::default());
+		let mut k = Kernel::new(&engine, root, BString::from("bash"), std::process::id());
+		let mut vp = Vproc::new(Vpid(1), None, FdTable::default(), BString::from("/"), None, false);
+		let child = Vpid(2);
+		let number = vp
+			.jobs
+			.add(JobId(7), child, BString::from("x=1"), false, BString::from("/"));
+		k.bangs.push(Bang {
+			vproc: child,
+			job:   child,
+			stage: BangStage::Lone,
+			held:  SigSet::EMPTY,
+		});
+		vp.jobs.all_reaped();
+		let mut cx = Cx { host: &mut host, store: &mut store };
+		let mut ctx = Ctx::new(&mut k, &mut cx, &mut vp, &[], 1, "kill");
+		assert!(held(&mut ctx, b"%1", Send::Signal(Signal::Kill)));
+		ctx.vp
+			.jobs
+			.get_mut(number)
+			.unwrap()
+			.ended(137, Some(Signal::Kill));
+		ctx.vp.jobs.all_reaped();
+		assert!(!ctx.vp.jobs.get(number).unwrap().unreaped);
+		let Ok(Outcome { control: Control::Wait(wait), .. }) = flow::wait(&mut ctx, &[]) else {
+			panic!("plain wait did not complete");
+		};
+		assert!(wait.children.is_empty(), "plain wait would report a job already reaped");
+		assert!(!ctx.vp.jobs.get(number).unwrap().notified, "jobs must still show the killed job");
+	}
 }

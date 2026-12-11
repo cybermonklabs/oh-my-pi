@@ -7,8 +7,8 @@
 //! once every step it needs has an answer. Each step is a
 //! [`Probe::Hist`] carrying its position in the sequence, so asking for the
 //! same operation twice (a lock retried after a sleep) is two probes.
-//! [`perform`] carries a step out through the pollable [`Fs`] and the host
-//! clock without blocking.
+//! [`perform`] carries a step out through the pollable [`Fs`](crate::bash::Fs)
+//! and the host clock without blocking.
 
 use std::{
 	io,
@@ -654,5 +654,186 @@ mod tests {
 		);
 		assert!(matches!(result, Poll::Ready(Ok(HistOut::Done))));
 		assert_eq!(std::fs::read(&path).unwrap(), b"echo one\n");
+	}
+}
+#[cfg(all(test, target_os = "linux"))]
+mod writer_tests {
+	use std::{
+		os::unix::fs::OpenOptionsExt as _,
+		time::{Duration, Instant},
+	};
+
+	use bstr::ByteSlice as _;
+
+	use super::*;
+	use crate::bash::{MemStore, signal::SigSet};
+
+	/// `history -w` to a FIFO whose chunk the writer thread took, and whose
+	/// reader is gone before the thread writes it: the write fails with that
+	/// error (`EPIPE`), as the release's `write(2)` did. A plain write handed
+	/// the chunk to the thread and counted it written, and the error was
+	/// lost: the history write reported success. The writer thread is forced
+	/// in this test's own process, as Darwin always uses it.
+	#[test]
+	fn history_write_reports_a_chunk_that_fails_after_its_hand_off() {
+		crate::sys::in_blocking_writer_process(
+			concat!(module_path!(), "::history_write_reports_a_chunk_that_fails_after_its_hand_off"),
+			|| {
+				let dir = tempfile::tempdir().unwrap();
+				let fifo = dir.path().join("hist");
+				let made = std::process::Command::new("mkfifo")
+					.arg(&fifo)
+					.status()
+					.unwrap();
+				assert!(made.success(), "mkfifo: {made}");
+				// The reader is open first, so the write's open does not wait.
+				let reader = std::fs::OpenOptions::new()
+					.read(true)
+					.custom_flags(libc::O_NONBLOCK)
+					.open(&fifo)
+					.unwrap();
+				let mut store = MemStore::new();
+				let mut host = crate::process::NativeHost::new(
+					None,
+					false,
+					Vec::new(),
+					SigSet::default(),
+					0,
+					false,
+				);
+				let mut cx = Cx { host: &mut host, store: &mut store };
+				let mut sc = Scratch::default();
+				let op = HistOp::Write {
+					path: BString::from(fifo.to_str().unwrap()),
+					data: BString::from("first\nsecond\n"),
+					how:  WriteHow::Trunc,
+					mode: 0o600,
+				};
+				let waker = std::task::Waker::noop();
+				let mut tcx = Context::from_waker(waker);
+				let held = crate::sys::hold_writers();
+				// Poll until the file is open and one write went to the thread,
+				// which holds it.
+				let deadline = Instant::now() + Duration::from_secs(10);
+				loop {
+					let polled = perform(&mut tcx, &mut cx, &mut sc, &op);
+					assert!(polled.is_pending(), "the write was done while the thread held its chunk");
+					if matches!(sc.live, Live::HistWrite(_)) {
+						let again = perform(&mut tcx, &mut cx, &mut sc, &op);
+						assert!(again.is_pending(), "the write was done while the thread held its chunk");
+						break;
+					}
+					assert!(Instant::now() < deadline, "DEADLINE: the file was not open within 10 s");
+					std::thread::sleep(Duration::from_millis(5));
+				}
+				drop(reader);
+				drop(held);
+				let deadline = Instant::now() + Duration::from_secs(10);
+				let answer = loop {
+					if let Poll::Ready(answer) = perform(&mut tcx, &mut cx, &mut sc, &op) {
+						break answer;
+					}
+					assert!(Instant::now() < deadline, "DEADLINE: no answer within 10 s");
+					std::thread::sleep(Duration::from_millis(5));
+				};
+				let err = answer.expect_err("the chunk's error was lost: the write reported success");
+				assert!(
+					err.msg
+						.to_str_lossy()
+						.to_lowercase()
+						.contains("broken pipe"),
+					"the error: {:?}",
+					err.msg
+				);
+			},
+		);
+	}
+
+	/// `history -w` to a FIFO through the writer thread, with a reader that
+	/// drains it as it goes: each chunk the thread takes settles OK, the
+	/// count of bytes written goes on past it, and `first\nsecond\n` arrives
+	/// once; the write succeeds. Counted by the file's position, the count
+	/// stays at nothing on a FIFO, which cannot seek, and the whole history
+	/// goes out again on every poll. The writer thread is forced in this
+	/// test's own process, as Darwin always uses it.
+	#[test]
+	fn history_write_through_the_writer_thread_sends_each_byte_once() {
+		crate::sys::in_blocking_writer_process(
+			concat!(module_path!(), "::history_write_through_the_writer_thread_sends_each_byte_once"),
+			|| {
+				use std::io::Read as _;
+
+				let dir = tempfile::tempdir().unwrap();
+				let fifo = dir.path().join("hist");
+				let made = std::process::Command::new("mkfifo")
+					.arg(&fifo)
+					.status()
+					.unwrap();
+				assert!(made.success(), "mkfifo: {made}");
+				// The reader is open first, so the write's open does not wait.
+				let mut reader = std::fs::OpenOptions::new()
+					.read(true)
+					.custom_flags(libc::O_NONBLOCK)
+					.open(&fifo)
+					.unwrap();
+				let mut store = MemStore::new();
+				let mut host = crate::process::NativeHost::new(
+					None,
+					false,
+					Vec::new(),
+					SigSet::default(),
+					0,
+					false,
+				);
+				let mut cx = Cx { host: &mut host, store: &mut store };
+				let mut sc = Scratch::default();
+				let op = HistOp::Write {
+					path: BString::from(fifo.to_str().unwrap()),
+					data: BString::from("first\nsecond\n"),
+					how:  WriteHow::Trunc,
+					mode: 0o600,
+				};
+				let waker = std::task::Waker::noop();
+				let mut tcx = Context::from_waker(waker);
+				let mut got = Vec::new();
+				let mut drain = |got: &mut Vec<u8>| {
+					let mut buf = [0u8; 4096];
+					loop {
+						match reader.read(&mut buf) {
+							Ok(0) => break,
+							Ok(n) => got.extend_from_slice(&buf[..n]),
+							Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+							Err(e) => panic!("reading the FIFO: {e}"),
+						}
+					}
+				};
+				let deadline = Instant::now() + Duration::from_secs(10);
+				let answer = loop {
+					let polled = perform(&mut tcx, &mut cx, &mut sc, &op);
+					drain(&mut got);
+					if let Poll::Ready(answer) = polled {
+						break answer;
+					}
+					assert!(
+						Instant::now() < deadline,
+						"DEADLINE: no answer within 10 s; the reader got {} bytes, starting {:?}",
+						got.len(),
+						got.get(..64.min(got.len())).unwrap_or_default().as_bstr()
+					);
+					std::thread::sleep(Duration::from_millis(5));
+				};
+				if let Err(err) = answer {
+					panic!("the write failed: {:?}", err.msg);
+				}
+				// The last chunk may still be in the writer thread's write.
+				let deadline = Instant::now() + Duration::from_secs(10);
+				while got.len() < b"first\nsecond\n".len() && Instant::now() < deadline {
+					drain(&mut got);
+					std::thread::sleep(Duration::from_millis(5));
+				}
+				drain(&mut got);
+				assert_eq!(got.as_bstr(), b"first\nsecond\n".as_bstr());
+			},
+		);
 	}
 }

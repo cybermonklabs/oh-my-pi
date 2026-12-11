@@ -143,11 +143,14 @@ impl<'a> Fsq<'a> {
 			},
 			Err(need) => {
 				for c in std::mem::take(&mut ctx.chunks) {
-					let (fd, bytes) = match c {
-						Chunk::Out(fd, b) => (fd, b),
-						Chunk::Diag(d) => (2, ctx.k.render_diag(ctx.cx, ctx.vp, ctx.line, &d)),
+					let write = match c {
+						Chunk::Out(fd, b) => PendingWrite::new(fd, b.into()),
+						Chunk::Diag(d) => {
+							PendingWrite::new(2, ctx.k.render_diag(ctx.cx, ctx.vp, ctx.line, &d).into())
+						},
+						Chunk::Cont(id) => PendingWrite::then_continue(id),
 					};
-					ctx.vp.out.push_back(PendingWrite::new(fd, bytes.into()));
+					ctx.vp.out.push_back(write);
 				}
 				ctx.vp.out.push_back(PendingWrite::new(2, prompt.into()));
 				Err(need)

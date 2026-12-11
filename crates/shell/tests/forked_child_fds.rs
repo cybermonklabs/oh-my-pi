@@ -7,10 +7,11 @@
 
 #[path = "obash_support/executable.rs"]
 mod executable;
+mod real_bash;
 
 use std::{
 	io::{BufRead, BufReader, Write},
-	path::Path,
+	path::{Path, PathBuf},
 	process::{Child, Command, Stdio},
 	sync::mpsc,
 	time::Duration,
@@ -22,17 +23,19 @@ use omp_shell::testkit::child::Gate;
 /// milliseconds when it comes at all.
 const HANG: Duration = Duration::from_secs(30);
 
-fn shells() -> Vec<(&'static str, String)> {
-	let mut shells = vec![("obash", executable::obash_path().to_owned())];
-	if Path::new("/bin/bash").exists() {
-		shells.push(("bash", "/bin/bash".to_owned()));
+/// obash, and the real bash ([`real_bash::real_bash`]: `PI_TEST_REAL_BASH`,
+/// else `/bin/bash`, which it reports, of any version), where there is one.
+fn shells() -> Vec<(&'static str, PathBuf)> {
+	let mut shells = vec![("obash", PathBuf::from(executable::obash_path()))];
+	if let Some(bash) = real_bash::real_bash() {
+		shells.push(("bash", bash));
 	}
 	shells
 }
 
 /// The shell leads a process group of its own, which the test owns
 /// ([`Owned`]).
-fn start(shell: &str, script: &str, dir: &Path) -> Owned {
+fn start(shell: &Path, script: &str, dir: &Path) -> Owned {
 	use std::os::unix::process::CommandExt;
 
 	let child = Command::new(shell)
@@ -257,7 +260,7 @@ const ROWS: &[(&str, &str, &str)] = &[
 /// `fifo` and a file `in`. A run that does not end within [`HANG`] is
 /// killed with its process group ([`Owned`]); its `Err` lists those
 /// processes and their fds first ([`processes`]), so the hang can be traced.
-fn run(shell: &str, script: &str) -> Result<std::process::Output, String> {
+fn run(shell: &Path, script: &str) -> Result<std::process::Output, String> {
 	let dir = tempfile::tempdir().unwrap();
 	mkfifo(&dir.path().join("fifo"));
 	std::fs::write(dir.path().join("in"), "in-text\n").unwrap();
@@ -267,7 +270,7 @@ fn run(shell: &str, script: &str) -> Result<std::process::Output, String> {
 	std::thread::spawn(move || tx.send(owned.end()));
 	let Ok(out) = done.recv_timeout(HANG) else {
 		let held = processes(group);
-		eprintln!("{shell}: no end within {HANG:?}; its processes:\n{held}");
+		eprintln!("{}: no end within {HANG:?}; its processes:\n{held}", shell.display());
 		// The shell is not reaped yet: `end` waits for it.
 		kill_group(group);
 		let _ = done.recv_timeout(HANG);
@@ -357,7 +360,7 @@ fn processes(group: libc::pid_t) -> String {
 
 /// One run of `script` under `shell` ([`run`]): `Err` names what differs
 /// from `want`, or the hang.
-fn run_row(shell: &str, script: &str, want: &str) -> Result<(), String> {
+fn run_row(shell: &Path, script: &str, want: &str) -> Result<(), String> {
 	let out = run(shell, script)?;
 	let got = String::from_utf8_lossy(&out.stdout);
 	if got != want || !out.status.success() {
@@ -518,7 +521,7 @@ sed -e "s#/dev/fd/900#/dev/fd/N#" -e "s/line [0-9]*:/line L:/" "$D/closed.err"
 
 #[test]
 fn a_dev_fd_redirection_naming_a_host_descriptor_fails_as_a_closed_fd() {
-	let out = run(executable::obash_path(), DEV_FD)
+	let out = run(Path::new(executable::obash_path()), DEV_FD)
 		.unwrap_or_else(|e| panic!("the redirection of a host descriptor: {e}"));
 	let got = String::from_utf8_lossy(&out.stdout);
 	let lines: Vec<&str> = got.lines().collect();

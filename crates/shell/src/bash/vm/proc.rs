@@ -69,19 +69,6 @@ pub struct Vproc {
 		reason = "the boxes move between frames (`Frame::scratch`) and this pool without copying"
 	)]
 	pub spare:           Vec<Box<Scratch>>,
-	/// `getopts` progress between calls.
-	pub getopts:         GetoptsState,
-	/// Open process-substitution fds: `(frame depth, fd)`, the depth being
-	/// the frame count when the op that opened it ran.
-	pub procsubs:        Vec<(u32, i32)>,
-	/// Coprocesses not reaped yet.
-	pub coprocs:         Vec<Coproc>,
-	/// `set -o` states saved by `local -` in functions that returned, to
-	/// restore before the next op.
-	pub restore_opts:    Vec<BString>,
-	/// Limits `ulimit` set in this vproc or inherited from its parent;
-	/// passed to externals, never applied to the host process.
-	pub rlimits:         Vec<(crate::bash::host::Rlimit, Option<u64>, Option<u64>)>,
 	/// Host lineage, inherited from the parent (set by
 	/// [`super::ShellApi::run_subshell_in`]) and passed to externals.
 	pub lineage:         crate::bash::host::Lineage,
@@ -174,10 +161,97 @@ pub struct Vproc {
 	pub zle:             Option<Box<super::zle::Zle>>,
 	/// A forked vproc's `$RANDOM` generator and `$SECONDS` origin
 	/// ([`Clock`]): its parent's at the fork. `None` for the root vproc,
-	/// whose are the kernel's. Boxed: inline it is 32 B, which the idle
-	/// vproc bound below has no room for beside this tree's `usage` and
-	/// `source_snapshot`; a fork pays one allocation, an idle root a pointer.
-	pub clock:           Option<Box<Clock>>,
+	/// whose are the kernel's.
+	pub clock:           Option<Clock>,
+	/// State most vprocs never use ([`VprocRare`]): `None` until one of it
+	/// is set. Read through [`Vproc::rare`], written through
+	/// [`Vproc::rare_mut`].
+	pub rare:            Option<Box<VprocRare>>,
+}
+
+/// What `ulimit` set ([`VprocRare::rlimits`]): a resource with its soft and
+/// hard limits (`None`: unlimited).
+pub type Rlimits = Vec<(crate::bash::host::Rlimit, Option<u64>, Option<u64>)>;
+
+/// A vproc's state that most vprocs never use: `getopts` progress, process
+/// substitutions, coprocesses, `local -` saves and `ulimit` values
+/// ([`Vproc::rare`]). Boxed, so an idle vproc pays one pointer for it in
+/// place of 144 B. New state that most vprocs leave empty goes here, not in
+/// `Vproc`: a held `local IFS` split value or a job list's kept record, for
+/// instance, each 8 B of every idle vproc as a field of its own.
+#[derive(Clone, Debug, Default)]
+pub struct VprocRare {
+	/// `getopts` progress between calls.
+	pub getopts:      GetoptsState,
+	/// Open process-substitution fds: `(frame depth, fd)`, the depth being
+	/// the frame count when the op that opened it ran.
+	pub procsubs:     Vec<(u32, i32)>,
+	/// Coprocesses not reaped yet.
+	pub coprocs:      Vec<Coproc>,
+	/// `set -o` states saved by `local -` in functions that returned, to
+	/// restore before the next op.
+	pub restore_opts: Vec<BString>,
+	/// Limits `ulimit` set in this vproc or inherited from its parent;
+	/// passed to externals, never applied to the host process.
+	pub rlimits:      Rlimits,
+}
+
+/// [`Vproc::rare`] of a vproc that has none.
+static NO_RARE: VprocRare = VprocRare {
+	getopts:      GetoptsState::NONE,
+	procsubs:     Vec::new(),
+	coprocs:      Vec::new(),
+	restore_opts: Vec::new(),
+	rlimits:      Vec::new(),
+};
+
+impl Vproc {
+	/// The state most vprocs never use ([`VprocRare`]); all empty when the
+	/// vproc has none.
+	pub fn rare(&self) -> &VprocRare {
+		self.rare.as_deref().unwrap_or(&NO_RARE)
+	}
+
+	/// The same, to write: made (empty) on first use.
+	pub fn rare_mut(&mut self) -> &mut VprocRare {
+		self.rare.get_or_insert_with(Box::default)
+	}
+
+	/// `getopts` progress between calls ([`VprocRare::getopts`]).
+	pub fn getopts(&self) -> &GetoptsState {
+		&self.rare().getopts
+	}
+
+	/// Open process-substitution fds ([`VprocRare::procsubs`]).
+	pub fn procsubs(&self) -> &[(u32, i32)] {
+		&self.rare().procsubs
+	}
+
+	/// Coprocesses not reaped yet ([`VprocRare::coprocs`]).
+	pub fn coprocs(&self) -> &[Coproc] {
+		&self.rare().coprocs
+	}
+
+	/// The `ulimit` values externals get ([`VprocRare::rlimits`]).
+	pub fn rlimits(&self) -> &[(crate::bash::host::Rlimit, Option<u64>, Option<u64>)] {
+		&self.rare().rlimits
+	}
+
+	/// Sets the `getopts` progress; a vproc without rare state keeps none
+	/// for the empty progress.
+	pub fn set_getopts(&mut self, getopts: GetoptsState) {
+		if self.rare.is_some() || getopts != GetoptsState::NONE {
+			self.rare_mut().getopts = getopts;
+		}
+	}
+
+	/// Sets the `ulimit` values; a vproc without rare state keeps none for
+	/// no values.
+	pub fn set_rlimits(&mut self, rlimits: Rlimits) {
+		if self.rare.is_some() || !rlimits.is_empty() {
+			self.rare_mut().rlimits = rlimits;
+		}
+	}
 }
 
 /// A forked vproc's `$RANDOM` generator and `$SECONDS` clock
@@ -674,6 +748,134 @@ pub struct GetoptsState {
 	pub at:     Option<u32>,
 }
 
+/// A job table's jobs in start order ([`JobTable::list`]), with the lowest
+/// index at which any of them changed since the root's table was last
+/// written to the store ([`Self::take_changed`]): the sync at the end of
+/// every step compares only the jobs from there with their records
+/// ([`super::state::sync_root`]), not each of the thousands a loop of
+/// externals in a `lastpipe` stage or a function substitution keeps.
+/// Reads go through the slice; a change goes through a method here, which
+/// notes the index it changes, or through the slice's `&mut`
+/// ([`DerefMut`](std::ops::DerefMut)), which notes every job.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct JobList {
+	jobs:    Vec<Job>,
+	/// The lowest index changed since [`Self::take_changed`], or
+	/// [`Self::NONE`]. 0 (every job) in a new or deserialized list; a clone
+	/// copies it.
+	#[serde(skip)]
+	changed: u32,
+	/// No job is [`Job::unreaped`]: [`JobTable::all_reaped`] has nothing to
+	/// do. False (look) in a new or deserialized list; a clone copies it.
+	#[serde(skip)]
+	reaped:  bool,
+}
+
+impl JobList {
+	/// [`Self::changed`] when no job changed.
+	const NONE: u32 = u32::MAX;
+
+	/// `jobs` as they are in the store: none changed since it was written.
+	pub const fn synced(jobs: Vec<Job>) -> Self {
+		Self { jobs, changed: Self::NONE, reaped: false }
+	}
+
+	/// Note that the job at `index` (or one at a higher index) changed.
+	fn note(&mut self, index: usize) {
+		self.changed = self.changed.min(u32::try_from(index).unwrap_or(0));
+	}
+
+	/// The lowest index changed since the last call, if any: the jobs before
+	/// it are as they were, at the same indices.
+	pub fn take_changed(&mut self) -> Option<usize> {
+		let at = std::mem::replace(&mut self.changed, Self::NONE);
+		(at != Self::NONE).then_some(at as usize)
+	}
+
+	/// The jobs from `index` on are not in the store as they are: the next
+	/// [`Self::take_changed`] returns `index` or lower.
+	pub fn unsynced(&mut self, index: usize) {
+		self.note(index);
+	}
+
+	/// The job at `index`, to change it.
+	pub fn at_mut(&mut self, index: usize) -> Option<&mut Job> {
+		self.note(index);
+		self.jobs.get_mut(index)
+	}
+
+	/// Add `job` after the others.
+	pub fn push(&mut self, job: Job) {
+		self.note(self.jobs.len());
+		self.jobs.push(job);
+	}
+
+	/// Remove the job at `index`.
+	pub fn remove(&mut self, index: usize) -> Job {
+		self.note(index);
+		self.jobs.remove(index)
+	}
+
+	/// Keep only the jobs `keep` selects.
+	pub fn retain(&mut self, mut keep: impl FnMut(&Job) -> bool) {
+		let Some(first) = self.jobs.iter().position(|j| !keep(j)) else {
+			return;
+		};
+		self.note(first);
+		let mut i = 0;
+		self.jobs.retain(|j| {
+			let kept = i < first || (i > first && keep(j));
+			i += 1;
+			kept
+		});
+	}
+
+	/// Remove every job (a pipeline stage dropping the list it expanded its
+	/// words with, [`JobTable::stage_words`]).
+	pub fn clear(&mut self) {
+		if !self.jobs.is_empty() {
+			self.note(0);
+			self.jobs.clear();
+		}
+	}
+}
+
+impl From<Vec<Job>> for JobList {
+	fn from(jobs: Vec<Job>) -> Self {
+		Self { jobs, changed: 0, reaped: false }
+	}
+}
+
+impl PartialEq for JobList {
+	fn eq(&self, other: &Self) -> bool {
+		self.jobs == other.jobs
+	}
+}
+
+impl Eq for JobList {}
+
+impl std::ops::Deref for JobList {
+	type Target = [Job];
+
+	fn deref(&self) -> &[Job] {
+		&self.jobs
+	}
+}
+
+impl std::ops::DerefMut for JobList {
+	fn deref_mut(&mut self) -> &mut [Job] {
+		self.note(0);
+		self.reaped = false;
+		&mut self.jobs
+	}
+}
+
+impl GetoptsState {
+	/// No progress: the next `getopts` starts at `OPTIND`.
+	pub const NONE: Self = Self { optind: None, next: None, at: None };
+}
+
 /// The job table of one shell: bash's `jobs` array with `js.j_current` and
 /// `js.j_previous`. Called by the job builtins, `wait`, `kill`, the
 /// scheduler (state changes) and `$!`/`\j`. The root vproc's table is
@@ -683,28 +885,43 @@ pub struct GetoptsState {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobTable {
 	/// Jobs in start order (ascending numbers).
-	pub list:     Vec<Job>,
+	pub list:        JobList,
 	/// The current job (`%+`, `%%`), by number.
-	pub current:  Option<u32>,
+	pub current:     Option<u32>,
 	/// The previous job (`%-`), by number.
-	pub previous: Option<u32>,
+	pub previous:    Option<u32>,
 	/// `SIGCHLD` trap runs owed: bash runs the trap once per child that
 	/// finished while it was set, however many finished at once.
-	pub chld:     u32,
+	pub chld:        u32,
 	/// A forked subshell (`( )`, `&`, a pipeline stage, `<( )`): bash runs
 	/// it without job control and with an empty job table. A command
 	/// substitution keeps both (it lists its parent's jobs).
-	pub subshell: bool,
+	pub subshell:    bool,
 	/// Where a command or process substitution leaves this shell: which
 	/// background jobs a signal killed it reports ([`super::killed`]).
-	pub comsub:   Comsub,
+	pub comsub:      Comsub,
+	/// The `jobs_list_frozen` this shell forked with ([`Freeze`]): bash's
+	/// fork (a subshell, a pipeline stage, a background job, a command or
+	/// process substitution) copies the value its shell had, and nothing in
+	/// the fork ends that freeze, so it holds for the fork's whole life
+	/// ([`Vproc::freeze`]). bash only.
+	pub freeze:      Freeze,
+	/// A pipeline stage that is a simple command, forked with its shell's
+	/// job list: bash forks the stage first and expands its words in the
+	/// child, which keeps the list until it runs its command; a builtin
+	/// other than `jobs`, or a function, drops it there
+	/// (`execute_subshell_builtin_or_function`'s `without_job_control`), so
+	/// `echo "$(jobs)" | cat` lists the jobs and `kill %1 | cat` finds none.
+	/// Set only by bash's stage spawn; cleared at the stage's command
+	/// ([`super::command`]'s `dispatch`).
+	pub stage_words: bool,
 	/// The statuses of background jobs that left the table (bash's bgp
 	/// list: `delete_job`'s `bgp_add`), oldest first, at most [`BGP_MAX`]:
 	/// `wait PID` finds one once its job left the table. The root's is in
 	/// the store too ([`crate::bash::store::Key::BgPid`]). Boxed and `None`
 	/// while empty: one pointer per idle vproc.
 	#[expect(clippy::box_collection, reason = "one pointer per idle vproc; a `VecDeque` is four")]
-	pub bgp:      Option<Box<VecDeque<SavedStatus>>>,
+	pub bgp:         Option<Box<VecDeque<SavedStatus>>>,
 }
 
 /// How many statuses [`JobTable::bgp`] keeps: bash's `MAX_CHILD_MAX`, the
@@ -717,7 +934,7 @@ pub const BGP_MAX: usize = 32_768;
 pub struct SavedStatus {
 	/// The child vproc.
 	pub vpid:   Vpid,
-	/// The pid `$!` and `jobs -p` showed for it ([`Job::pid`]).
+	/// The pid `$!` showed for it ([`Job::pid`]).
 	pub pid:    u32,
 	/// How it ended (128 plus the signal's number for one a signal killed).
 	pub status: i32,
@@ -758,6 +975,24 @@ impl Comsub {
 	}
 }
 
+/// bash's `jobs_list_frozen`: whether jobs may be reported and deleted
+/// now. Set by the shell while it runs the last stage of a `lastpipe`
+/// pipeline and a trap run with the list frozen (`freeze_jobs_list (1)`),
+/// and a function substitution (`freeze_jobs_list (-1)`), each restoring
+/// the value it found; a fork keeps the value its shell had
+/// ([`JobTable::freeze`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Freeze {
+	/// 0: jobs are reported and deleted.
+	#[default]
+	No,
+	/// -1: jobs are reported and marked reported, but none is deleted;
+	/// `wait -n` takes a finished job and marks it.
+	Marks,
+	/// 1: no job is reported or deleted, and `wait -n` returns at once.
+	Frozen,
+}
+
 /// What a job spec names (bash `get_job_spec`), without its `%`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobLookup {
@@ -769,14 +1004,26 @@ pub enum JobLookup {
 	Ambiguous,
 }
 
+/// The status of a job whose processes `procs` all ended (bash
+/// `raw_job_exit_status`): that of the process whose end is the job's
+/// ([`JobProcs::status_process`]), 0 when none failed under `pipefail`.
+fn procs_status(procs: &JobProcs, platform: crate::bash::Platform) -> i32 {
+	match procs.status_process().map(|p| p.state) {
+		Some(ProcState::Exited(n)) => n,
+		Some(ProcState::Killed(sig)) => sig.exit_status(platform),
+		// A stopped process has not ended: `JobProcs::job_state` uses its state.
+		Some(ProcState::Running | ProcState::Stopped(_)) | None => 0,
+	}
+}
+
 impl JobTable {
 	/// Number of jobs (prompt `\j`).
-	pub const fn len(&self) -> usize {
+	pub fn len(&self) -> usize {
 		self.list.len()
 	}
 
 	/// No jobs.
-	pub const fn is_empty(&self) -> bool {
+	pub fn is_empty(&self) -> bool {
 		self.list.is_empty()
 	}
 
@@ -785,38 +1032,80 @@ impl JobTable {
 		self.list.iter()
 	}
 
+	/// The index of the newest job `pick` selects. The lookups search from
+	/// the newest job: the one a step changes is nearly always among the
+	/// last, in a table that can keep thousands ([`JobList`]).
+	fn newest(&self, pick: impl FnMut(&Job) -> bool) -> Option<usize> {
+		self.list.iter().rposition(pick)
+	}
+
 	/// Job `%number`.
 	pub fn get(&self, number: u32) -> Option<&Job> {
-		self.list.iter().find(|j| j.number == number)
+		self.newest(|j| j.number == number).map(|i| &self.list[i])
 	}
 
 	/// Job `%number`, to update it.
 	pub fn get_mut(&mut self, number: u32) -> Option<&mut Job> {
-		self.list.iter_mut().find(|j| j.number == number)
+		let i = self.newest(|j| j.number == number)?;
+		self.list.at_mut(i)
 	}
 
-	/// The job whose root vproc is `vpid`.
+	/// The background job whose root vproc is `vpid`. A foreground job
+	/// ([`Job::foreground`]) is none: what follows a child's end, a stop or
+	/// a `wait PID` passes it by.
 	pub fn by_vpid(&self, vpid: Vpid) -> Option<&Job> {
-		self.list.iter().find(|j| j.vpid == vpid)
+		self
+			.newest(|j| j.vpid == vpid && !j.foreground)
+			.map(|i| &self.list[i])
 	}
 
-	/// The job whose root vproc is `vpid`, to update it.
+	/// The background job whose root vproc is `vpid`, to update it.
 	pub fn by_vpid_mut(&mut self, vpid: Vpid) -> Option<&mut Job> {
-		self.list.iter_mut().find(|j| j.vpid == vpid)
+		let i = self.newest(|j| j.vpid == vpid && !j.foreground)?;
+		self.list.at_mut(i)
 	}
 
-	/// The job `pid` names: its virtual pid or its program's OS pid
-	/// ([`Job::os_pid`]).
+	/// The background job `pid` names: its virtual pid or its program's OS
+	/// pid ([`Job::os_pid`]).
 	pub fn by_pid(&self, pid: u32) -> Option<&Job> {
-		self.list.iter().find(|j| j.named_by(pid))
+		self.list.iter().find(|j| j.named_by(pid) && !j.foreground)
+	}
+
+	/// The foreground job ([`Job::foreground`]) whose root vproc is `vpid`,
+	/// this shell's own: the key `wait %N` waits by.
+	pub fn foreground(&self, vpid: Vpid) -> Option<&Job> {
+		self
+			.newest(|j| j.vpid == vpid && j.foreground && !j.inherited)
+			.map(|i| &self.list[i])
+	}
+
+	/// The foreground job whose root vproc is `vpid`, to update it.
+	pub fn foreground_mut(&mut self, vpid: Vpid) -> Option<&mut Job> {
+		let i = self.newest(|j| j.vpid == vpid && j.foreground && !j.inherited)?;
+		self.list.at_mut(i)
+	}
+
+	/// The number the next job takes: the one after the highest in use
+	/// (bash does not reuse lower freed numbers until the table is empty).
+	fn next_number(&self) -> u32 {
+		self.list.last().map_or(1, |j| j.number.saturating_add(1))
+	}
+
+	/// The job one of whose processes ([`Job::procs`]) `pid` names: its
+	/// program's OS pid or its vproc's virtual pid ([`JobProc::pid`]).
+	pub fn by_process_pid(&self, pid: u32) -> Option<&Job> {
+		self.list.iter().find(|j| {
+			j.procs
+				.as_deref()
+				.is_some_and(|procs| procs.list.iter().any(|p| p.pid() == pid))
+		})
 	}
 
 	/// Add a background job (bash `stop_pipeline` for an async list): it
-	/// takes the number after the highest one in use (bash does not reuse
-	/// lower freed numbers until the table is empty) and becomes current
-	/// as `reset_current` decides. Returns its number.
+	/// takes the next number ([`Self::next_number`]) and becomes current as
+	/// `reset_current` decides. Returns its number.
 	pub fn add(&mut self, id: JobId, vpid: Vpid, text: BString, control: bool, wd: BString) -> u32 {
-		let number = self.list.last().map_or(1, |j| j.number.saturating_add(1));
+		let number = self.next_number();
 		self.list.push(Job {
 			id,
 			number,
@@ -831,20 +1120,184 @@ impl JobTable {
 			os_pid: None,
 			signal: None,
 			procs: None,
+			foreground: false,
 			unreaped: false,
+			held_kill: false,
 		});
 		self.reset_current();
 		number
 	}
 
+	/// Add the job of a command the shell forked and waits for (bash
+	/// `stop_pipeline` for a foreground command, [`Job::foreground`]), vproc
+	/// `vpid`, with `procs` for a pipeline: it takes the next number as
+	/// [`Self::add`] does, and the current and previous jobs stay (bash's
+	/// `reset_current` is for an asynchronous one). Returns its number.
+	pub fn add_foreground(
+		&mut self,
+		id: JobId,
+		vpid: Vpid,
+		text: BString,
+		wd: BString,
+		procs: Option<JobProcs>,
+	) -> u32 {
+		let number = self.next_number();
+		self.list.push(Job {
+			id,
+			number,
+			vpid,
+			text,
+			state: JobState::Running,
+			control: false,
+			notified: false,
+			nohup: false,
+			inherited: false,
+			wd,
+			os_pid: None,
+			signal: None,
+			procs: procs.map(Box::new),
+			foreground: true,
+			unreaped: false,
+			held_kill: false,
+		});
+		number
+	}
+
+	/// Child `vpid` of this shell ended as `end`, with `status`: the
+	/// foreground job it is, or the last of whose processes it is, is done
+	/// ([`Job::foreground`]), its status that of the process whose end is
+	/// the job's ([`JobProcs::status_process`]) and its signal the one that
+	/// ended that process (bash `waitchld` and `set_job_status_and_cleanup`;
+	/// for a `( … )`, none when `pipeline`: a signal ended its vproc as it
+	/// ran a pipeline); `notified` as bash's wait for it leaves it
+	/// (`notify_and_cleanup`).
+	pub fn foreground_reaped(
+		&mut self,
+		vpid: Vpid,
+		end: ProcState,
+		status: i32,
+		pipeline: bool,
+		notified: bool,
+		platform: crate::bash::Platform,
+	) {
+		let Some(i) = self.newest(|j| {
+			j.foreground
+				&& !j.inherited
+				&& j.state == JobState::Running
+				&& match j.procs.as_deref() {
+					Some(procs) => procs.list.iter().any(|p| p.vpid == vpid),
+					None => j.vpid == vpid,
+				}
+		}) else {
+			return;
+		};
+		let Some(job) = self.list.at_mut(i) else {
+			return;
+		};
+		let (status, signal) = match job.procs.as_deref_mut() {
+			None => (status, end.signal().filter(|_| !pipeline)),
+			Some(procs) => {
+				if let Some(p) = procs.get_mut(vpid) {
+					p.state = end;
+				}
+				if procs.list.iter().any(|p| p.state == ProcState::Running) {
+					return;
+				}
+				(procs_status(procs, platform), procs.signal())
+			},
+		};
+		job.state = JobState::Done(status);
+		job.signal = signal;
+		job.notified = notified;
+	}
+
+	/// The last stage of the `lastpipe` pipeline whose first forked stage is
+	/// vproc `first` ended with `status`: bash appends it to the pipeline's
+	/// job (`execute_pipeline`'s `append_process`) as a process of the shell
+	/// `shell` that exited so, its command the last one the stage ran (bash
+	/// `the_printed_command_except_trap`, `$BASH_COMMAND`): the job's text
+	/// ends with it, `jobs` shows how it ended, and once every stage ended
+	/// the job's status is the pipeline's ([`JobProcs::status_process`]).
+	pub fn lastpipe_stage_ended(
+		&mut self,
+		first: Vpid,
+		shell: Vpid,
+		text: BString,
+		status: i32,
+		platform: crate::bash::Platform,
+	) {
+		let Some(i) = self.newest(|j| j.vpid == first && j.foreground && !j.inherited) else {
+			return;
+		};
+		let Some(job) = self.list.at_mut(i) else {
+			return;
+		};
+		let Some(procs) = job.procs.as_deref_mut() else {
+			return;
+		};
+		job.text.extend_from_slice(b" | ");
+		job.text.extend_from_slice(&text);
+		procs.list.push(JobProc {
+			vpid: shell,
+			os_pid: None,
+			text,
+			state: ProcState::Exited(status & 0xff),
+		});
+		if matches!(job.state, JobState::Done(_)) {
+			job.state = JobState::Done(procs_status(procs, platform));
+			job.signal = procs.signal();
+		}
+	}
+
+	/// The job of the external this shell starts or waits for
+	/// ([`super::killed::foreground_job`]): the last job, a foreground one of
+	/// no processes still running that knows no program yet. The shell runs
+	/// nothing else meanwhile, so no job comes after it.
+	pub fn pending_external_mut(&mut self) -> Option<&mut Job> {
+		let last = self.list.last()?;
+		let pending = last.foreground
+			&& !last.inherited
+			&& last.state == JobState::Running
+			&& last.procs.is_none()
+			&& last.os_pid.is_none();
+		if !pending {
+			return None;
+		}
+		let i = self.list.len() - 1;
+		self.list.at_mut(i)
+	}
+
+	/// The foreground external of OS pid `pid` ended with `status`, killed
+	/// by `signal` (bash `wait_for`): its job, if it has one, is done;
+	/// `notified` as [`Self::foreground_reaped`].
+	pub fn external_ended(&mut self, pid: u32, status: i32, signal: Option<Signal>, notified: bool) {
+		let Some(i) = self.newest(|j| {
+			j.foreground && !j.inherited && j.state == JobState::Running && j.os_pid == Some(pid)
+		}) else {
+			return;
+		};
+		if let Some(job) = self.list.at_mut(i) {
+			job.state = JobState::Done(status);
+			job.signal = signal;
+			job.notified = notified;
+		}
+	}
+
 	/// The process of vproc `vpid` of one of the jobs ([`Job::procs`]) is
 	/// the program of OS pid `pid`.
 	pub fn proc_settled(&mut self, vpid: Vpid, pid: u32) {
+		let Some(i) = self.newest(|j| {
+			j.procs
+				.as_deref()
+				.is_some_and(|procs| procs.list.iter().any(|p| p.vpid == vpid))
+		}) else {
+			return;
+		};
 		if let Some(p) = self
 			.list
-			.iter_mut()
-			.filter_map(|j| j.procs.as_deref_mut())
-			.find_map(|procs| procs.get_mut(vpid))
+			.at_mut(i)
+			.and_then(|j| j.procs.as_deref_mut())
+			.and_then(|procs| procs.get_mut(vpid))
 		{
 			p.os_pid = Some(pid);
 		}
@@ -853,7 +1306,7 @@ impl JobTable {
 	/// Remove job `number` (bash `delete_job`); a removed current or
 	/// previous job makes `reset_current` pick new ones.
 	pub fn remove(&mut self, number: u32) -> Option<Job> {
-		let i = self.list.iter().position(|j| j.number == number)?;
+		let i = self.newest(|j| j.number == number)?;
 		let job = self.list.remove(i);
 		if self.current == Some(number) || self.previous == Some(number) {
 			self.reset_current();
@@ -863,11 +1316,27 @@ impl JobTable {
 
 	/// bash reaped every child that had ended ([`Job::unreaped`]): it does as
 	/// it waits for a foreground command (`wait_for`'s `waitchld` takes in
-	/// each child that ended, not only the one it waits for).
+	/// each child that ended, not only the one it waits for). Nothing to do
+	/// in the common case, where no job was marked since
+	/// ([`Self::unreaped_marked`]).
 	pub fn all_reaped(&mut self) {
-		for job in &mut self.list {
-			job.unreaped = false;
+		if self.list.reaped {
+			return;
 		}
+		for i in 0..self.list.len() {
+			if self.list[i].unreaped
+				&& let Some(job) = self.list.at_mut(i)
+			{
+				job.unreaped = false;
+			}
+		}
+		self.list.reaped = true;
+	}
+
+	/// A job was just marked [`Job::unreaped`] (`kill`'s, the one place that
+	/// marks one): [`Self::all_reaped`] has work again.
+	pub const fn unreaped_marked(&mut self) {
+		self.list.reaped = false;
 	}
 
 	/// Remove every job `pick` selects, as [`Self::remove`] does.
@@ -960,9 +1429,25 @@ impl JobTable {
 		self.state(number) == Some(JobState::Running)
 	}
 
+	/// Mark each finished foreground job reported ([`Job::foreground`],
+	/// bash's `mark_dead_jobs_as_notified` for them): only those not marked
+	/// yet change, so the next store sync compares no other.
+	pub fn foreground_done_reported(&mut self) {
+		for i in 0..self.list.len() {
+			let j = &self.list[i];
+			if j.foreground
+				&& !j.notified
+				&& matches!(j.state, JobState::Done(_))
+				&& let Some(job) = self.list.at_mut(i)
+			{
+				job.notified = true;
+			}
+		}
+	}
+
 	/// The newest job older than `before` (all jobs for `None`) that is
 	/// stopped (`stopped`) or running (bash `most_recent_job_in_state`).
-	fn newest(&self, before: Option<u32>, stopped: bool) -> Option<u32> {
+	fn most_recent(&self, before: Option<u32>, stopped: bool) -> Option<u32> {
 		self
 			.list
 			.iter()
@@ -989,15 +1474,15 @@ impl JobTable {
 			return;
 		}
 		if self.is_stopped(self.current)
-			&& let Some(candidate) = self.newest(self.current, true)
+			&& let Some(candidate) = self.most_recent(self.current, true)
 		{
 			self.previous = Some(candidate);
 			return;
 		}
 		let candidate = if self.is_running(self.current) {
-			self.newest(self.current, false)
+			self.most_recent(self.current, false)
 		} else {
-			self.newest(None, false)
+			self.most_recent(None, false)
 		};
 		self.previous = candidate.or(self.current);
 	}
@@ -1011,7 +1496,9 @@ impl JobTable {
 		} else if self.is_stopped(self.previous) {
 			self.previous
 		} else {
-			self.newest(None, true).or_else(|| self.newest(None, false))
+			self
+				.most_recent(None, true)
+				.or_else(|| self.most_recent(None, false))
 		};
 		if let Some(job) = candidate {
 			self.set_current(job);
@@ -1067,7 +1554,7 @@ impl JobTable {
 /// background job, a process substitution, a coprocess) and the
 /// OS pid of the program it runs, once known ([`Job::os_pid`]). Two words,
 /// zero meaning none (no vpid or OS pid is zero): an `Option` pair would
-/// grow every vproc (idle vproc ≤ 2 KiB).
+/// grow every vproc (idle vproc ≤ 2,048 B back to back).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LastBg {
 	vpid: u32,
@@ -1137,7 +1624,10 @@ impl LastBg {
 /// once it would make a reader of the pid (`$!`, `jobs -l`/`-p`/`-x`), who
 /// waits for the decision, wait: it is stopped or waits for something
 /// outside itself, or has run a scheduler slice since the reader parked
-/// (`Shell::decide_waited_bangs`).
+/// (`Shell::decide_waited_bangs`). `kill` does not wait: it leaves its
+/// signal for the decision ([`Self::held`]), and a job that holds one
+/// keeps its virtual pid at the first builtin, fork, redirection or error
+/// it reaches, as bash's child has the signal before it runs anything.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bang {
 	/// The vproc that decides: the job's own, or the subshell a callout of
@@ -1147,6 +1637,12 @@ pub struct Bang {
 	pub job:   Vpid,
 	/// What may still give the job its program.
 	pub stage: BangStage,
+	/// The signals `kill` sent the job before it decided
+	/// ([`super::Kernel::hold_signal`]). The decision delivers them: to the
+	/// program it spawned, or, when it spawns none, to the vproc before it
+	/// runs its command, as bash's child, forked at `&`, has them before it
+	/// `exec`s its program or fails to.
+	pub held:  SigSet,
 }
 
 /// The redirections of a background job's lone command whose open would
@@ -1359,38 +1855,52 @@ impl Vproc {
 					e.target == Some(Target::Intrinsic(crate::bash::ids::IntrinsicId::Wait))
 						&& matches!(
 							e.waiting,
-							Some(Awaited::Jobs { .. } | Awaited::AllJobs | Awaited::AnyJob { .. })
+							Some(Awaited::Jobs { .. } | Awaited::AllJobs { .. } | Awaited::AnyJob { .. })
 						)
 						&& !e.wait_for.is_empty()
 				})
 		})
 	}
 
-	/// Whether bash runs with its job list frozen (`jobs_list_frozen` > 0): in
-	/// a trap it runs so ([`FrameFlags::frozen`]), or in the last stage of a
-	/// pipeline it runs in the shell (`lastpipe`, `execute_pipeline`'s
-	/// `freeze_jobs_list (1)`). No job is reported or deleted meanwhile, and
-	/// `wait -n` returns at once.
-	pub fn jobs_frozen(&self) -> bool {
-		let trap = self.trap_frames != 0
-			&& self.frames.iter().any(|f| {
-				f.flags.frozen()
-					&& matches!(f.kind, FrameKind::Script { what: ScriptKind::Trap { .. }, .. })
-			});
-		trap
-			|| (self.mode.dialect() == crate::bash::ids::Dialect::Bash
-				&& self.frames.iter().any(|f| f.kind == FrameKind::Stage))
+	/// bash's `jobs_list_frozen` now ([`Freeze`]): the innermost freeze of
+	/// this vproc's frames, as each one sets it and puts back the value it
+	/// found: a trap run with the list frozen ([`FrameFlags::frozen`]) or
+	/// the last stage of a pipeline it runs in the shell (`lastpipe`,
+	/// `execute_pipeline`'s `freeze_jobs_list (1)`) freezes it; a function
+	/// substitution (`${ …; }`, `${| …; }`: `function_substitute`'s
+	/// `freeze_jobs_list (-1)`) only marks. Outside them, the value the
+	/// vproc forked with ([`JobTable::freeze`]) holds for its whole life.
+	pub fn freeze(&self) -> Freeze {
+		let bash = self.mode.dialect() == crate::bash::ids::Dialect::Bash;
+		let traps = self.trap_frames != 0;
+		for f in self.frames.iter().rev() {
+			match &f.kind {
+				FrameKind::Script { what: ScriptKind::Trap { .. }, .. }
+					if traps && f.flags.frozen() =>
+				{
+					return Freeze::Frozen;
+				},
+				FrameKind::Stage if bash => return Freeze::Frozen,
+				FrameKind::NoFork if bash => return Freeze::Marks,
+				_ => {},
+			}
+		}
+		if bash { self.jobs.freeze } else { Freeze::No }
 	}
 
-	/// Whether bash deletes no job now (`jobs_list_frozen` ≠ 0): its job list
-	/// is frozen ([`Self::jobs_frozen`]), or it runs a function substitution
-	/// (`${ …; }`, `${| …; }`: `function_substitute`'s `freeze_jobs_list
-	/// (-1)`), where jobs are still reported and marked reported. The next
-	/// cleanup outside deletes what was marked.
+	/// Whether bash runs with its job list frozen (`jobs_list_frozen` > 0,
+	/// [`Self::freeze`]): no job is reported or deleted meanwhile, and
+	/// `wait -n` returns at once.
+	pub fn jobs_frozen(&self) -> bool {
+		self.freeze() == Freeze::Frozen
+	}
+
+	/// Whether bash deletes no job now (`jobs_list_frozen` ≠ 0,
+	/// [`Self::freeze`]): frozen, or only marking, where jobs are still
+	/// reported and marked reported. The next cleanup outside deletes what
+	/// was marked.
 	pub fn jobs_kept(&self) -> bool {
-		self.jobs_frozen()
-			|| (self.mode.dialect() == crate::bash::ids::Dialect::Bash
-				&& self.frames.iter().any(|f| f.kind == FrameKind::NoFork))
+		self.freeze() != Freeze::No
 	}
 }
 
@@ -1968,12 +2478,35 @@ pub struct PendingWrite {
 	/// Where the bytes handed off so far went ([`HandedOff`]).
 	#[serde(skip)]
 	pub handed: HandedOff,
+	/// A job to continue (`SIGCONT`) once everything queued before this
+	/// entry is out (bash `bg` prints the job, then continues it): an entry
+	/// of no bytes ([`Self::then_continue`]), kept when a write to its fd
+	/// fails.
+	#[serde(default)]
+	pub cont:   Option<JobId>,
+	/// A job (its leader) to give the terminal before that continue: bash
+	/// `fg` prints the job, then gives it the terminal and continues it
+	/// ([`Self::then_foreground`]). Not in an image: a restored shell runs
+	/// without job control.
+	#[serde(skip)]
+	pub fg:     Option<Vpid>,
 }
 
 impl PendingWrite {
 	/// `bytes` for fd `fd`, nothing written yet.
 	pub fn new(fd: i32, bytes: BString) -> Self {
-		Self { fd, bytes, off: 0, handed: HandedOff::default() }
+		Self { fd, bytes, off: 0, handed: HandedOff::default(), cont: None, fg: None }
+	}
+
+	/// Continue job `id` once what is queued before this entry is out.
+	pub fn then_continue(id: JobId) -> Self {
+		Self { cont: Some(id), ..Self::new(1, BString::default()) }
+	}
+
+	/// Give job `leader` the terminal, then continue job `cont` (one that
+	/// was stopped), once what is queued before this entry is out.
+	pub fn then_foreground(leader: Vpid, cont: Option<JobId>) -> Self {
+		Self { fg: Some(leader), cont, ..Self::new(1, BString::default()) }
 	}
 }
 
@@ -2200,12 +2733,17 @@ pub struct ScratchIo {
 	/// ([`Saves::vars`]). No other op takes one. Boxed: few ops have one.
 	#[expect(clippy::box_collection, reason = "8 B where a Vec is 24: the size guard below")]
 	pub var_fds: Option<Box<Vec<VarFd>>>,
+	/// The child bash forks for the op's redirections, which all their
+	/// words and expansion passes share ([`super::redir::ChildState`]).
+	/// Not imaged, like [`Self::walk`]: a restored op starts the child over
+	/// from the shell's state. Boxed: few ops have one.
+	pub child:   Option<Box<super::redir::ChildState>>,
 }
 
 impl ScratchIo {
 	/// Clear for the next op, keeping the vectors' allocations.
 	fn clear(&mut self) {
-		let Self { redir, saved, probes, probing, search, input, walk, zsh, var_fds } = self;
+		let Self { redir, saved, probes, probing, search, input, walk, zsh, var_fds, child } = self;
 		*redir = RedirProgress::default();
 		saved.clear();
 		probes.clear();
@@ -2217,6 +2755,7 @@ impl ScratchIo {
 			z.clear();
 		}
 		*var_fds = None;
+		*child = None;
 	}
 
 	/// The op's zsh I/O progress, created on first use.
@@ -2778,7 +3317,12 @@ pub enum Awaited {
 		force: bool,
 	},
 	/// Every background child (`wait` without operands); the status is 0.
-	AllJobs,
+	AllJobs {
+		/// No job has been consumed in this pass. Internal synchronization
+		/// and output waits retain it; waiting for a running job starts a
+		/// new pass. Independent of whether queued notices have drained.
+		first: bool,
+	},
 	/// The first of the children to finish (`wait -n`); its status. Once it
 	/// waited, `waited` is how many of them had finished then: when one
 	/// more did, bash's second pass takes any finished job, a reported one
@@ -2885,10 +3429,18 @@ impl Live {
 // each background vproc's image: the bench, a debug build, measured 2,458
 // → 1,879 B per idle vproc for that move alone) fit the bounds below with
 // the rest; the idle bench gives the figure for the whole.
+// The memory bench now measures the back-to-back cost separately from the
+// state retained by a loop's children (`MAX_VPROC_NOWRITE_BYTES` and
+// `MAX_RETAINED_BYTES`). `JobList` adds eight bytes of change tracking;
+// `VprocRare` moves 144 bytes of rarely used state behind one pointer.
+// The published Cut16 measurements were 1,892 bytes back to back and 318
+// retained bytes. Those are historical measurements, not a measurement of
+// this composition. Keep its existing layout bounds unchanged below.
 const _: () = assert!(size_of::<Vproc>() <= 688, "Vproc grew (idle vproc ≤ 2 KiB)");
 const _: () = assert!(size_of::<Frame>() <= 256, "Frame grew (idle vproc ≤ 2 KiB)");
 const _: () = assert!(size_of::<Scratch>() <= 216, "Scratch grew (idle vproc ≤ 2 KiB)");
 const _: () = assert!(size_of::<ExecState>() <= 384, "ExecState grew (idle vproc ≤ 2 KiB)");
+const _: () = assert!(size_of::<Job>() <= 96, "Job grew (idle vproc ≤ 2 KiB)");
 // An op that redirects or probes keeps a `ScratchIo` (cleared per op): its
 // zsh-only progress lives in the boxed `ScratchZsh` (zsh support grew it by one
 // pointer only; `RedirProgress` not at all).
@@ -2899,13 +3451,14 @@ const _: () =
 /// `size_of` of the structures an idle vproc holds, by name: the testkit
 /// `memory` bench prints them as its `memory sizes:` line beside the bytes
 /// per idle vproc. Measurement only.
-pub const fn vproc_layout() -> [(&'static str, usize); 5] {
+pub const fn vproc_layout() -> [(&'static str, usize); 6] {
 	[
 		("Vproc", size_of::<Vproc>()),
 		("Frame", size_of::<Frame>()),
 		("Scratch", size_of::<Scratch>()),
 		("ScratchIo", size_of::<ScratchIo>()),
 		("ExecState", size_of::<ExecState>()),
+		("Job", size_of::<Job>()),
 	]
 }
 

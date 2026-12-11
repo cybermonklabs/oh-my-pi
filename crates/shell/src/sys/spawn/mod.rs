@@ -268,7 +268,13 @@ impl Shared {
 		let feed = if let Some(feed) = found {
 			feed
 		} else {
-			let feed = Arc::new(Feed::new(fd)?);
+			let feed = Arc::new(Feed::new(fd.clone())?);
+			// The shell's own reads come through a feed with a drain. A feed
+			// without one cannot be read through without waiting for EOF.
+			if feed.reads_through() {
+				let weak: Weak<dyn crate::bash::FeedRead> = Arc::downgrade(&feed) as _;
+				fd.attach_feed(weak);
+			}
 			feeds.push(Arc::downgrade(&feed));
 			feed
 		};
@@ -328,8 +334,8 @@ impl NativeSpawner {
 	/// whoever calls this (every external's `poll_wait` and a
 	/// [`Parker`](crate::sys::Parker) do) and wakes `cx`'s task when it can go
 	/// on.
-	pub fn poll_orphans(cx: &Context<'_>) {
-		crate::sys::pump::orphan::poll(cx);
+	pub fn poll_orphans(cx: &Context<'_>, key: &mut crate::sys::WaitKey) {
+		crate::sys::pump::orphan::poll(cx, key);
 	}
 
 	/// Spawn `spec`; see the module docs for the process lifecycle. A program

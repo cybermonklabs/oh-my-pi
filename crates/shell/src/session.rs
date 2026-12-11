@@ -1489,6 +1489,18 @@ mod tests {
 		);
 	}
 
+	/// Output written while no command tags the fds (an arithmetic
+	/// command's diagnostic, an xtrace line of one) is visible output too:
+	/// the trace holds every byte the capture got.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn trace_output_written_outside_a_simple_command_is_visible_output() {
+		let mut session = session();
+		let (captured, trace) =
+			trace_capture(&mut session, "(( 1/0 )); set -x; (( 2 )); set +x; echo after").await;
+		assert!(captured.stdout.contains("division by 0"), "{:?}", captured.stdout);
+		assert!(captured.stdout.contains("+ ((  2  ))"), "{:?}", captured.stdout);
+		assert_eq!(trace_output(&trace.snapshot()), captured.stdout);
+	}
 	#[tokio::test(flavor = "multi_thread")]
 	async fn trace_shared_capture_preserves_external_stdout_stderr_interleaving() {
 		let mut session = session();
