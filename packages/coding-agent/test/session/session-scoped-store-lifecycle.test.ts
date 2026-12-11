@@ -127,6 +127,9 @@ async function world(c: (typeof configs)[number]) {
 		db
 			? db.open({ claims, load: false, lease: STILL, ...(gated ? { wrap } : {}) })
 			: RedisSessionStorage.create({ client: gated ? redisWrapped! : redis!, prefix });
+	// Redis's path index is off by default (docs/session.md): enable this case's fresh prefix, as an operator does,
+	// before any store opens, so a lookup by id reads the id table, nested transcripts included.
+	if (redis) await RedisSessionStorage.enablePathIndex({ client: redis, prefix });
 	const a = await open();
 	if (c.kind === "postgres-no-c") await db!.sql(`DROP INDEX IF EXISTS ${db!.table}_cpath`);
 	const b = await open(true);
@@ -238,17 +241,34 @@ for (const c of configs)
 				const file = await w.put(path.join(w.other, name(X)), header(X, w.otherCwd) + msg("u1", "original"));
 				const first = await SessionManager.open(file, undefined, w.b, { suppressBreadcrumb: true });
 				w.managers.push(first);
-				const refresh = w.b.refresh!.bind(w.b);
 				let armed = true;
-				const spy = spyOn(w.b, "refresh").mockImplementation(async scope => {
-					await refresh(scope);
-					if (armed && scope?.paths?.includes(file)) {
-						armed = false;
-						entered.resolve();
-						await release.promise;
-					}
-				});
-				restore = () => spy.mockRestore();
+				const pause = async () => {
+					if (!armed) return;
+					armed = false;
+					entered.resolve();
+					await release.promise;
+				};
+				if (c.kind === "redis") {
+					// Redis opens with one refreshing read and no separate refresh (SessionManager.#setSessionFile).
+					// The first open sized this small transcript, so the second reads it with the capped read after
+					// taking its own hold of the path; pause once that read returns, its row already in the view.
+					const read = w.b.readTextRefreshingCapped!;
+					const spy = spyOn(w.b, "readTextRefreshingCapped").mockImplementation(
+						async (requested: string, ...rest: unknown[]) => {
+							const result = await Reflect.apply(read, w.b, [requested, ...rest]);
+							if (requested === file) await pause();
+							return result;
+						},
+					);
+					restore = () => spy.mockRestore();
+				} else {
+					const refresh = w.b.refresh!.bind(w.b);
+					const spy = spyOn(w.b, "refresh").mockImplementation(async scope => {
+						await refresh(scope);
+						if (scope?.paths?.includes(file)) await pause();
+					});
+					restore = () => spy.mockRestore();
+				}
 				const opening = SessionManager.open(file, undefined, w.b, { suppressBreadcrumb: true });
 				await entered.promise;
 				await first.close();
