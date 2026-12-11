@@ -1498,7 +1498,7 @@ impl Exec {
 
 /// The Linux path: a vfork child (`vfork`) that sets up and execs the
 /// program from what is prepared here, before the clone. A spawn that failed
-/// after the program's exec fails with an error [`vfork::program_ran`] tells
+/// after the program's exec fails with an error `vfork::program_ran` tells
 /// apart, and is not retried.
 #[cfg(target_os = "linux")]
 fn vfork_exec(prog: &Program<'_>, fds: &[(i32, Source)], place: Place) -> io::Result<(i32, Place)> {
