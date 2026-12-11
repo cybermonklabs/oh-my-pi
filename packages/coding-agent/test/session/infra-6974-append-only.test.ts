@@ -1133,15 +1133,22 @@ inventory("model-switch Opus and GPT-6.2", target => {
 		count: 4,
 		async drive(fixture) {
 			const { session, registry } = fixture;
+			// A model switch and the personality override each rebuild the prompt in the background; a no-op
+			// mutation queued behind that rebuild settles it before the next prompt, so no request races it.
+			const settle = () => session.runToolRegistryMutation(async () => undefined);
 			await session.setModel(findModel(registry, alternate));
+			await settle();
 			await session.prompt("First model stint.");
 			await session.setModel(findModel(registry, target.model));
+			await settle();
 			await session.prompt("Second model stint.");
 			await session.setModel(findModel(registry, alternate));
 			await changePersonality(fixture);
+			await settle();
 			fixture.setClock(7);
 			await session.prompt("Third model stint, with new instructions.");
 			await session.setModel(findModel(registry, target.model));
+			await settle();
 			await session.prompt("Return to the other model.");
 		},
 		assert(requests) {
