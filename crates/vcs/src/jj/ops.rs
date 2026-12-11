@@ -1110,18 +1110,22 @@ mod tests {
 			.build()
 			.unwrap();
 		runtime
-			.block_on(Workspace::init_internal_git(&settings, &root, gix::hash::Kind::Sha1))
+			.block_on(Workspace::init_internal_git(
+				&settings,
+				&root,
+				jj_lib::ref_name::WorkspaceName::DEFAULT,
+				gix::hash::Kind::Sha1,
+			))
 			.unwrap();
 		fs::write(root.join("alpha.txt"), "one\n").unwrap();
-		let mut workspace = Workspace::load(
-			&settings,
-			&root,
-			&default_backend_factories(),
-			&default_working_copy_factories(),
-		)
-		.unwrap();
+		let mut workspace = DefaultWorkspaceLoaderFactory
+			.create(&root)
+			.and_then(|loader| {
+				loader.load(&settings, &default_backend_factories(), &default_working_copy_factories())
+			})
+			.unwrap();
 		let snapshot = runtime.block_on(async {
-			let repo = workspace.repo_loader().load_at_head().await.unwrap();
+			let repo = workspace.repo_loader().load_at_head(None).await.unwrap();
 			snapshot_working_copy(&mut workspace, repo)
 				.await
 				.map(|_| ())

@@ -720,7 +720,7 @@ describe("era cache through the local HTTP host", () => {
 		const host = new LocalMcpHost({ store, upstreams: mcpUpstreams });
 		const link = hostLink(host, spec);
 		try {
-			const db = new Database(path.join(dir, "cache.db"));
+			const db = new Database(":memory:");
 			try {
 				db.exec(`
 					CREATE TABLE eras (key TEXT PRIMARY KEY, era TEXT NOT NULL, probed_at INTEGER NOT NULL);
@@ -739,6 +739,7 @@ describe("era cache through the local HTTP host", () => {
 					now,
 					now,
 				]);
+				await Bun.write(path.join(dir, "cache.db"), db.serialize());
 			} finally {
 				db.close();
 			}
