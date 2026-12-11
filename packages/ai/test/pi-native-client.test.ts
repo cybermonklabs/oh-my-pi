@@ -240,7 +240,7 @@ describe("streamPiNative request shape", () => {
 		expect(options.headers).toEqual(agent ? { "user-agent": agent } : { "User-Agent": "from-model" });
 	});
 
-	it("excludes secrets and runtime options from the body, and reports response metadata", async () => {
+	it("excludes secrets and server-only options from the body, and reports response metadata", async () => {
 		const headers = { "x-request-id": "gateway-request-id", "cf-aig-cache-status": "HIT" };
 		const { fetch, body } = capture(headers);
 		let metadata: ProviderResponseMetadata | undefined;
@@ -256,13 +256,23 @@ describe("streamPiNative request shape", () => {
 			},
 			onSseEvent: () => undefined,
 			providerSessionState: new Map(),
+			parentSessionId: "parent-session",
 			providerOptions: { region: "eu" },
 			cwd: "/repo",
 		};
-		await native(fetch, { ...excluded, maxTokens: 1024 }).result();
+		await native(fetch, {
+			...excluded,
+			maxTokens: 1024,
+			sessionId: "parent-session:side:1",
+			promptCacheKey: "explicit-cache-key",
+		}).result();
 		const options = body().options;
 		for (const field of Object.keys(excluded)) expect(options).not.toHaveProperty(field);
-		expect(options.maxTokens).toBe(1024);
+		expect(options).toMatchObject({
+			maxTokens: 1024,
+			sessionId: "parent-session:side:1",
+			promptCacheKey: "explicit-cache-key",
+		});
 		expect(metadata).toMatchObject({ status: 200, requestId: "gateway-request-id", headers });
 	});
 
