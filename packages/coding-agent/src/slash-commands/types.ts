@@ -69,11 +69,12 @@ export interface SlashCommandRuntime {
 	/** Show a titled read-only listing; absent where the host has no report surface (callers then use `output`). */
 	report?: (title: string, text: string) => void;
 	/**
-	 * `"outside"` when a client or a person typed the command over RPC, ACP or print: commands that send
-	 * the history to a model (`/compact`, `/handoff`) then end the session's cyber-policy hold as a
-	 * prompt from outside does. The TUI's `handle` adapter leaves it unset: the TUI's `/compact` and
-	 * `/handoff` run their `handleTui` handlers, which pass the origin themselves. Unset when an
-	 * extension or the session runs a command.
+	 * `"outside"` when a client or a person typed the command over RPC, ACP or print, or when an extension
+	 * relays a person's command through `sendUserInput` with that origin; commands that send the history to
+	 * a model (`/compact`, `/handoff`) pass it on. The TUI's `handle` adapter leaves it unset: the TUI's
+	 * `/compact` and `/handoff` run their `handleTui` handlers, which pass the origin themselves. Unset when
+	 * the session or an extension runs a command of its own. It changes no behaviour: no command ends the
+	 * session's cyber-policy hold, which ends only at its deadline (`retry.cyberPolicyCooldownMs`).
 	 */
 	origin?: InputOrigin;
 	/** Re-advertise the available command list (no-op outside ACP). */

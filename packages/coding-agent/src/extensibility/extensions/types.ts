@@ -2766,6 +2766,13 @@ export interface SendUserInputOptions {
 	deliverAs?: "steer" | "followUp" | "aside";
 	/** Caller correlation id recorded as `tag` on the message the input submits. */
 	tag?: string;
+	/**
+	 * `"outside"` when the text is a person's own input that the extension relays (a bridge's typed Send);
+	 * the extension's own input leaves it unset. The prompt, skill or command the text submits carries it.
+	 * It changes no behaviour: no input of either origin ends the session's cyber-policy hold, which ends
+	 * only at its deadline (`retry.cyberPolicyCooldownMs`).
+	 */
+	origin?: InputOrigin;
 }
 
 /**
