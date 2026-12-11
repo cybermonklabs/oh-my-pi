@@ -1154,6 +1154,10 @@ mod refusal_tests {
 		fn finish(&mut self) -> String {
 			String::new()
 		}
+
+		fn release(&mut self) -> String {
+			String::new()
+		}
 	}
 
 	/// Records a wake and unparks the test thread.

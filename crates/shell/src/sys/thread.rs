@@ -57,8 +57,9 @@ where
 			libc::pthread_sigmask(libc::SIG_SETMASK, &raw const blocked, &raw mut old);
 		}
 		let spawned = builder.spawn(f);
-		// SAFETY: restores the mask saved above.
-		unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &raw const old, std::ptr::null_mut()) };
+		// Through `restore_mask`: `pthread_sigmask` would drop a block of
+		// glibc's signals 32 and 33 the calling thread had.
+		crate::sys::restore_mask(&old);
 		spawned
 	}
 	#[cfg(not(unix))]

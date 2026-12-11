@@ -1694,7 +1694,7 @@ mod fifo {
 					wrong.push(format!("{label}, the plain open: {plain:?}, not EACCES"));
 				}
 				let by_helper =
-					outcome(result(&mut *pending(name, flags, 0o666, None).unwrap(), || {}));
+					outcome(result(&mut *pending(name, flags, 0o666, None).unwrap().unwrap(), || {}));
 				let by_shell = outcome(match super::super::StdFs::default().open(name, flags, 0o666) {
 					FsPoll::Ready(opened) => opened,
 					FsPoll::Pending(mut open) => result(&mut *open, || {}),
@@ -2034,7 +2034,7 @@ mod fifo {
 					return;
 				}
 				let by_helper =
-					outcome(result(&mut *pending(name, flags, 0o666, None).unwrap(), || {}));
+					outcome(result(&mut *pending(name, flags, 0o666, None).unwrap().unwrap(), || {}));
 				let by_shell = outcome(match super::super::StdFs::default().open(name, flags, 0o666) {
 					FsPoll::Ready(opened) => opened,
 					FsPoll::Pending(mut open) => result(&mut *open, || {}),
@@ -2788,7 +2788,7 @@ mod tests {
 			sync::Arc,
 			task::{Wake, Waker},
 			thread,
-			time::Duration,
+			time::{Duration, Instant},
 		};
 
 		use super::*;

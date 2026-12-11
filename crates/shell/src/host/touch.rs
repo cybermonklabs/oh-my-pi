@@ -333,6 +333,7 @@ mod tests {
 					lineage:     Lineage::default(),
 					redirs:      None,
 					ctty:        None,
+					on_busy:     crate::bash::OnBusy::Retry,
 				})
 				.expect("spawn /bin/sleep");
 			TouchLog::start(&command, fs.clone(), &active)

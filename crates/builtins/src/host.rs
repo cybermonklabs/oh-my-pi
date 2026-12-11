@@ -4741,6 +4741,7 @@ mod testing {
 			runtime: tokio::runtime::Handle::current(),
 			extras: None,
 			output_decoding: None,
+			term_grace: omp_shell::host::TERM_GRACE,
 		})
 		.expect("test shell");
 

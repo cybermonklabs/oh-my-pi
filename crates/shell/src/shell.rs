@@ -2323,19 +2323,20 @@ async fn run_shell_command_streams_in_filesystem(
 			}
 			incomplete
 		};
-		match drain_readers(readers, &activity_rx, &scope.deadline, &cancel_token).await {
-			Some(incomplete) => output_incomplete |= incomplete,
-			None => {
-				output_incomplete = true;
-				stdout_handle.abort();
-				stderr_handle.abort();
-				if !stdout_finished {
-					let _ = (&mut stdout_handle).await;
-				}
-				if !stderr_finished {
-					let _ = (&mut stderr_handle).await;
-				}
-			},
+		if let Some(incomplete) =
+			drain_readers(readers, &activity_rx, &scope.deadline, &cancel_token).await
+		{
+			output_incomplete |= incomplete;
+		} else {
+			output_incomplete = true;
+			stdout_handle.abort();
+			stderr_handle.abort();
+			if !stdout_finished {
+				let _ = (&mut stdout_handle).await;
+			}
+			if !stderr_finished {
+				let _ = (&mut stderr_handle).await;
+			}
 		}
 	}
 	cancel_bridge.abort();
