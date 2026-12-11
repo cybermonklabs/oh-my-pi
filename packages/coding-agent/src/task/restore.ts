@@ -207,6 +207,7 @@ async function startRevival(
 				eventBus: options.eventBus,
 				subagentEventBus: options.subagentEventBus,
 				artifactsDir: path.dirname(sessionFile),
+				storeMaskCwd: session.settings.getCwd(),
 				maxRuntimeMs: cfgTaskMaxRuntimeMs.get(session.settings),
 				...softRequestBudgetFor(agentName, session.settings),
 			});

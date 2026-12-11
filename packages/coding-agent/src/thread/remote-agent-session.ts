@@ -54,6 +54,7 @@ import type { GoalModeState } from "../goals/state";
 import { sessionTreeAiu, sumSubagentTreeCost } from "../modes/agent-hub-runtime";
 import type { AgentCostSnapshot } from "../modes/view-model/overlays/agent-hub-projection";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { settingsStoreMask } from "../secrets/session-store-mask";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionEvent, AgentSessionEventListener } from "../session/agent-session-events";
 import {
@@ -385,6 +386,8 @@ export class RemoteAgentSession implements AgentViewSession {
 			putBlob: (data: Buffer, options?: BlobPutOptions): Promise<BlobPutResult> => blobs().put(data, options),
 			putBlobSync: (data: Buffer, options?: BlobPutOptions): BlobPutResult => blobs().putSync(data, options),
 			getArtifactPath: id => this.#command("getArtifactPath", id),
+			// Built here from the main-side settings: a mask is compiled regexes and never crosses threads.
+			storeMask: () => settingsStoreMask(this.settings, this.#state.cwd),
 		};
 	}
 

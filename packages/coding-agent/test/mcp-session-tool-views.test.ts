@@ -635,7 +635,12 @@ describe("a parked subagent's MCP tool view", () => {
 			expect(serverToolNames(manager.getTools())).toContain(`beta:${LOADED_TOOL}`);
 
 			// Revived for a follow-up, it offers its model exactly the tools its view had at the park.
-			const followUp = await runSubagentFollowUpTurn({ id: AGENT_ID, agent: AGENT, message: "again" });
+			const followUp = await runSubagentFollowUpTurn({
+				id: AGENT_ID,
+				agent: AGENT,
+				message: "again",
+				storeMaskCwd: cwd,
+			});
 			expect(followUp.error).toBeUndefined();
 			expect(followUp.output).toBe("pong");
 			const revivedTools = server.runTurnTools.at(-1);

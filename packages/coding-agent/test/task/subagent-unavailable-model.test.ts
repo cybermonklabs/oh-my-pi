@@ -118,6 +118,7 @@ describe("subagent whose declared model cannot serve", () => {
 				index: 0,
 				id: "startup-follow-up",
 				message: "continue",
+				storeMaskCwd: "/tmp",
 			});
 
 			expect(followUp.exitCode).toBe(0);

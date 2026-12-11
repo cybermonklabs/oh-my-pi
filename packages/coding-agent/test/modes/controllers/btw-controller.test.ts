@@ -72,6 +72,7 @@ function focusedSession(turn: Turn, artifacts?: string): Session {
 			getSessionId: () => "worker-session",
 			getArtifactsDir: () => artifacts,
 			ensureOnDisk: async () => {},
+			storeMask: () => null,
 		},
 	});
 }
@@ -92,6 +93,7 @@ function makeCtx(session: Session, settings: Readonly<Record<string, unknown>> =
 			getSessionId: () => sessionId,
 			getArtifactsDir: () => undefined,
 			ensureOnDisk: async () => {},
+			storeMask: () => null,
 		},
 		showStatus: vi.fn(),
 		showError: vi.fn(),
@@ -482,7 +484,7 @@ describe("BtwController", () => {
 			await drain();
 			await controller.flush();
 			const questions = async (scope?: string) =>
-				(await BtwHistoryStore.open(artifacts, scope)).getRecords().map(record => record.question);
+				(await BtwHistoryStore.open(artifacts, { scope })).getRecords().map(record => record.question);
 			expect(await questions()).toEqual(["Main question?"]);
 			expect(await questions("worker-session")).toEqual(["Worker question?"]);
 		});

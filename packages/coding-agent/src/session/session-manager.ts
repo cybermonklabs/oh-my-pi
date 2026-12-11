@@ -1,4 +1,3 @@
-import type { Settings } from "../config/settings";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type {
@@ -37,6 +36,14 @@ import * as snapcompact from "@oh-my-pi/snapcompact";
 import { moveFileAcrossDevices } from "../utils/atomic-file";
 import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundled/annotate/draft-store";
 import { resolveLocalRoot } from "../internal-urls/local-root";
+import { isSettingsInitialized, Settings } from "../config/settings";
+import {
+	recordMaskedHistory,
+	type SessionStoreMask,
+	type StoreMaskingBinding,
+	sessionStoreMaskFor,
+	settingsStoreMask,
+} from "../secrets/session-store-mask";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
 import type { CompactionMethod } from "./compaction-methods";
@@ -144,6 +151,7 @@ import {
 	worktreeSessionDirs,
 	writeTerminalBreadcrumb,
 } from "./session-paths";
+import { maskSessionEntry, maskTitleUpdate } from "./session-entry-mask";
 import { forgetExternalizedBlobs, prepareEntryForPersistence } from "./session-persistence";
 import { loadPinnedSessionIds, sortPinnedFirst } from "./session-pins";
 import {
@@ -1357,6 +1365,8 @@ export class SessionManager {
 	#adoptedArtifactManager: ArtifactManagerApi | null = null;
 
 	#suppressBreadcrumb = false;
+	/** `secrets.maskSessionStore` and agent dir of the session this manager writes for ({@link setStoreMasking}). */
+	#storeMasking: StoreMaskingBinding | undefined;
 	/**
 	 * Client this process serves, from `PI_SESSION_ORIGIN` (the Chrome extension's native host sets `chrome`): stamped
 	 * on every session file the manager starts, and such a process writes no terminal breadcrumb, so `--continue`
@@ -1916,8 +1926,37 @@ export class SessionManager {
 		return this.#writer;
 	}
 
-	#lineFor(entry: FileEntry): string {
-		return `${stringifyJson(prepareEntryForPersistence(entry, this.#blobs)) ?? "null"}\n`;
+	/**
+	 * Bind this manager's writes to its session's `secrets.maskSessionStore` and agent dir: the
+	 * binding's `enabled` is read at each write, so a change reaches the next one, and the mask holds
+	 * the secrets.yml of its `agentDir`, the one the session's provider obfuscator reads
+	 * (`storeMaskingOf`). The code that gives the manager to a session binds it.
+	 */
+	setStoreMasking(binding: StoreMaskingBinding): void {
+		this.#storeMasking = binding;
+	}
+
+	/** This manager's store masking binding, or `undefined` while no session bound it ({@link setStoreMasking}). */
+	get storeMasking(): StoreMaskingBinding | undefined {
+		return this.#storeMasking;
+	}
+
+	/**
+	 * The mask this manager's writes apply now, or `null` while the setting is off. Off, no source
+	 * is read and no masker is built. A manager no session bound reads the setting and the agent dir
+	 * of this thread's global settings (the instance `Settings.init` made, or a worker's mirror) and
+	 * masks nothing without them. `null`, not `undefined`, so a writer that took one mask for a whole
+	 * body can pass "no mask" on without a default parameter asking again.
+	 */
+	storeMask(): SessionStoreMask | null {
+		const bound = this.#storeMasking;
+		if (bound) return sessionStoreMaskFor(bound.enabled(), { cwd: this.#cwd, agentDir: bound.agentDir });
+		if (!isSettingsInitialized()) return null;
+		return settingsStoreMask(Settings.instance, this.#cwd);
+	}
+
+	#lineFor(entry: FileEntry, mask = this.storeMask()): string {
+		return `${stringifyJson(prepareEntryForPersistence(maskSessionEntry(entry, mask), this.#blobs)) ?? "null"}\n`;
 	}
 	#recordDurableAppend(line: string): void {
 		this.#expectedDiskSize = (this.#expectedDiskSize ?? 0) + Buffer.byteLength(line, "utf8");
@@ -1970,12 +2009,17 @@ export class SessionManager {
 			});
 	}
 
-	#titleSlotLine(): string {
-		return serializeTitleSlot({
-			title: this.#sessionName,
-			source: this.#titleSource,
-			updatedAt: this.#titleUpdatedAt || this.#header.timestamp,
-		});
+	#titleSlotLine(mask = this.storeMask()): string {
+		return serializeTitleSlot(
+			maskTitleUpdate(
+				{
+					title: this.#sessionName,
+					source: this.#titleSource,
+					updatedAt: this.#titleUpdatedAt || this.#header.timestamp,
+				},
+				mask,
+			),
+		);
 	}
 
 	/**
@@ -1983,14 +2027,15 @@ export class SessionManager {
 	 * Runs as the `session.rewrite` loop phase: a long transcript takes hundreds of milliseconds to stringify.
 	 */
 	#serializeBody(): SessionFileBody {
-		const titleLine = this.#titleSlotLine();
-		const headerLine = this.#lineFor(this.#header);
+		const mask = this.storeMask();
+		const titleLine = this.#titleSlotLine(mask);
+		const headerLine = this.#lineFor(this.#header, mask);
 		const entries = this.#entries;
 		const lines = [titleLine, headerLine];
 		let bytes = Buffer.byteLength(titleLine, "utf8") + Buffer.byteLength(headerLine, "utf8");
 		withLoopPhase("session.rewrite", () => {
 			for (const entry of entries) {
-				const line = this.#lineFor(entry);
+				const line = this.#lineFor(entry, mask);
 				bytes += Buffer.byteLength(line, "utf8");
 				lines.push(line);
 			}
@@ -2490,7 +2535,7 @@ export class SessionManager {
 						await this.#appendWriter().append(line);
 						this.#recordDurableAppend(line);
 					}
-					await this.#storage.updateSessionTitle(sessionFile, update);
+					await this.#storage.updateSessionTitle(sessionFile, maskTitleUpdate(update, this.storeMask()));
 					if (this.#diskEpoch === epoch) this.#fileIsCurrent = true;
 				} catch {
 					if (!(await this.#runFencedAtomicRewrite(epoch))) return;
@@ -2790,6 +2835,7 @@ export class SessionManager {
 	cloneCurrentSession(options?: { persist?: boolean }): SessionManager {
 		const persist = options?.persist ?? this.#persist;
 		const clone = new SessionManager(this.#cwd, this.#sessionDir, persist, this.#storage, this.#sessionStorageDirs);
+		clone.#storeMasking = this.#storeMasking;
 		clone.#suppressBreadcrumb = true;
 		clone.restoreState(this.captureState());
 		if (!persist) {
@@ -3544,6 +3590,7 @@ export class SessionManager {
 		const sessionDir = options?.sessionDir ?? SessionManager.getDefaultSessionDir(this.#cwd, undefined, storage);
 		const manager = new SessionManager(this.#cwd, sessionDir, true, storage, this.#sessionStorageDirs);
 		manager.#rememberSessionStorageDir(manager.#sessionDir);
+		manager.#storeMasking = this.#storeMasking;
 		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
 		manager.#resetToNewSession({ taskPromptCacheKey: this.#header.taskPromptCacheKey });
 		manager.#sessionName = this.#sessionName;
@@ -4159,7 +4206,7 @@ export class SessionManager {
 			await this.#writeDraftOnlySessionMarker();
 			this.#draftOnlySessionCleanupArmed = true;
 		}
-		await this.#storage.writeText(draftPath, text);
+		await this.#storage.writeText(draftPath, this.storeMask()?.maskText(text) ?? text);
 	}
 
 	async consumeDraft(): Promise<string | null> {
@@ -4299,7 +4346,7 @@ export class SessionManager {
 		// never have to content-scan this session's file. Another client's session
 		// stays out: the picker lists indexed titles without reading the header.
 		if (this.#persist && this.#storage instanceof FileSessionStorage && !this.#header.origin) {
-			recordSessionTitle(this.#sessionId, title);
+			recordMaskedHistory(this, title, "title", stored => recordSessionTitle(this.#sessionId, stored));
 		}
 
 		this.#notifySessionNameListeners();
@@ -4361,7 +4408,9 @@ export class SessionManager {
 	 */
 	recordRecap(recap: string): void {
 		if (this.#persist && !(this.#storage instanceof MemorySessionStorage)) {
-			recordSessionRecap(this.#sessionId, this.#cwd, recap, this.#recapJournalPath);
+			recordMaskedHistory(this, recap, "recap", stored =>
+				recordSessionRecap(this.#sessionId, this.#cwd, stored, this.#recapJournalPath),
+			);
 		}
 	}
 
@@ -5206,6 +5255,10 @@ export class SessionManager {
 	 * auto-named `<timestamp>_<id>.jsonl` in `sessionDir`). Artifacts are copied
 	 * recursively by default; nested agents that deliberately share their parent's
 	 * artifact root may disable this with `copyArtifacts: false`.
+	 *
+	 * `storeMasking` is the binding of the session that owns the fork ({@link setStoreMasking}).
+	 * The fork is written here, before any session binds the new manager, so it masks by its
+	 * owner's `secrets.maskSessionStore` and agent dir; without it, as an unbound manager does.
 	 */
 	static async forkFrom(
 		sourcePath: string,
@@ -5222,11 +5275,13 @@ export class SessionManager {
 			repairInterruptedTail?: boolean;
 			/** Id of the fork in place of a minted one (see {@link NewSessionOptions.sessionId}). */
 			sessionId?: string;
+			storeMasking?: StoreMaskingBinding;
 		},
 	): Promise<SessionManager> {
 		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
 		const manager = new SessionManager(cwd, dir, true, storage);
 		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
+		if (options?.storeMasking) manager.setStoreMasking(options.storeMasking);
 
 		// A missing source must fail instead of forking an empty parentless session:
 		// the loader swallows ENOENT by default for fresh-session opens, so fork opts out.

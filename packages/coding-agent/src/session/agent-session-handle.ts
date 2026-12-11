@@ -22,6 +22,7 @@ import type { ExtensionRunner } from "../extensibility/extensions";
 import type { ContextUsage } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
 import type { GoalModeState } from "../goals/state";
+import type { SessionStoreMask } from "../secrets/session-store-mask";
 import type { TokenRateReading } from "../utils/token-rate";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
@@ -223,6 +224,8 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	putBlobSync(data: Buffer, options?: BlobPutOptions): BlobPutResult;
 	/** Path of a session artifact, or null when it is gone. */
 	getArtifactPath(id: string): Promise<string | null>;
+	/** The mask the session's stored writes apply now (the /btw history too), or `null` while its `secrets.maskSessionStore` is off. */
+	storeMask(): SessionStoreMask | null;
 }
 
 /** TTSR rule source the TUI's link resolver reads. */

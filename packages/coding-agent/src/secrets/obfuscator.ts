@@ -1,5 +1,6 @@
 import { SECRET_ID_RE } from "./id";
 import { isReservedWireReferenceBase } from "../atoms/wire-reference";
+import { isAscii, LiteralIndex } from "./literal-index";
 import {
 	buildHashBase,
 	buildKeyedReplacementRun,
@@ -71,7 +72,7 @@ interface CompiledRegexEntry {
 	replacement?: string;
 	friendlyName?: string;
 	/** Gate from `literalPrefixes`, checked before every scan of this entry; null = always scan. */
-	probe: RegExp | null;
+	probe: LiteralIndex | null;
 	/**
 	 * Literals one of which every match contains: `literalPrefixes`, else the
 	 * one {@link requiredLiteral} reads from the pattern; null = none known.
@@ -83,7 +84,7 @@ interface CompiledRegexEntry {
 	 * placeholder-expanded view, where an expanded secret can supply the
 	 * literal, so it is gated by `probe` alone.
 	 */
-	scanProbe: RegExp | null;
+	scanProbe: LiteralIndex | null;
 	ignoreCase: boolean;
 	/** A match, or what its lookahead reads, can include whitespace, so it can cross a token boundary. */
 	spansWhitespace: boolean;
@@ -195,7 +196,6 @@ function firstDifference(a: readonly RegexMatchSpan[], b: readonly RegexMatchSpa
 
 const EMPTY_SECRET_VALUES: ReadonlySet<string> = new Set();
 const NO_VALUES: readonly string[] = [];
-const NON_ASCII_RE = /[^\x00-\x7F]/;
 
 /** Distinct placeholder prefixes whose regex verdict is memoized; forged prefixes beyond this are just re-tested. */
 const MAX_PREFIX_REGEX_MEMO = 4096;
@@ -246,12 +246,14 @@ interface RegexScanMemo {
 	scan: ReplaceRegexScan;
 }
 
-/**
- * One non-global regex matching any of `literals` anywhere: `test()` is true
- * exactly when some literal occurs, in a single scan instead of one
- * `includes` per literal. Undefined when there is nothing to detect.
- */
-function buildLiteralDetector(literals: readonly string[], flags?: string): RegExp | undefined {
+/** Detect any literal without compiling a pattern proportional to the held values. */
+function buildLiteralDetector(literals: readonly string[]): LiteralIndex | undefined {
+	if (literals.length === 0) return undefined;
+	return new LiteralIndex(literals);
+}
+
+/** Regex probes retain the source regex's Unicode case folding and streaming match positions. */
+function buildProbeRegex(literals: readonly string[], flags?: string): RegExp | undefined {
 	if (literals.length === 0) return undefined;
 	return new RegExp(literalTrie(literals.map(literal => [...literal])), flags);
 }
@@ -289,12 +291,12 @@ function isUnicode(regex: RegExp): boolean {
  * can match. Null means the entry is always scanned.
  */
 function gateableProbes(regex: RegExp, probes: readonly string[]): readonly string[] | null {
-	return regex.ignoreCase && probes.some(probe => NON_ASCII_RE.test(probe)) ? null : probes;
+	return regex.ignoreCase && probes.some(probe => !isAscii(probe)) ? null : probes;
 }
 
 /** One search for any of `probes`, in `regex`'s case mode. */
-function probeDetector(regex: RegExp, probes: readonly string[]): RegExp {
-	return buildLiteralDetector(probes, regex.ignoreCase ? (isUnicode(regex) ? "iu" : "i") : undefined)!;
+function probeDetector(regex: RegExp, probes: readonly string[]): LiteralIndex {
+	return new LiteralIndex(probes, { ignoreCase: regex.ignoreCase, unicode: isUnicode(regex) });
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -360,19 +362,19 @@ export class SecretObfuscator {
 	/** Literal-derived data (sorted mappings and detectors), valid for the recorded mapping versions. */
 	#sortedReplaceEntries: [string, string][] | undefined;
 	#sortedPlainEntries: [string, string][] | undefined;
-	#literalDetector: RegExp | undefined;
-	/** Literals, `$$` and case-sensitive probes in one regex; see {@link #mayNeedRedaction}. */
-	#cleanDetector: RegExp | undefined;
+	#literalDetector: LiteralIndex | undefined;
+	/** Literals, `$$` and case-sensitive probes in one detector; see {@link #mayNeedRedaction}. */
+	#cleanDetector: LiteralIndex | undefined;
 	/** Configured literals only (no `$$`); `null` when there are none. See {@link #isRedactionIdentity}. */
-	#configuredLiteralDetector: RegExp | null | undefined;
+	#configuredLiteralDetector: LiteralIndex | null | undefined;
 	#literalCachePlainVersion = -1;
 	#literalCacheReplaceVersion = -1;
 
 	/** Probes of case-sensitive probed regex entries. */
 	readonly #rawProbes: readonly string[];
-	/** Matches any probe of a case-sensitive / case-insensitive probed regex entry; undefined when there are none. */
-	readonly #rawProbeDetector: RegExp | undefined;
-	readonly #caselessProbeDetector: RegExp | undefined;
+	/** Detects case-sensitive probes; case-insensitive probes retain Unicode regex folding. */
+	readonly #rawProbeDetector: LiteralIndex | undefined;
+	readonly #caselessProbeDetector: LiteralIndex | undefined;
 
 	/** Per-string results kept across batches; only read and written while a {@link batch} is open. */
 	readonly #scans = new Map<string, TextScan>();
@@ -468,7 +470,7 @@ export class SecretObfuscator {
 					spansWhitespace,
 					streamProbe:
 						spansWhitespace && scanProbes
-							? buildLiteralDetector(scanProbes, regex.ignoreCase ? (isUnicode(regex) ? "giu" : "gi") : "g")!
+							? buildProbeRegex(scanProbes, regex.ignoreCase ? (isUnicode(regex) ? "giu" : "gi") : "g")!
 							: null,
 				});
 			} catch {
@@ -480,10 +482,14 @@ export class SecretObfuscator {
 		this.#rawProbeDetector = buildLiteralDetector(this.#rawProbes);
 		const caseless = regexEntries.filter(entry => entry.ignoreCase && entry.scanProbes !== null);
 		// `iu` folding matches a superset of what `i` does on ASCII probes, so one detector covers both kinds.
-		this.#caselessProbeDetector = buildLiteralDetector(
-			caseless.flatMap(entry => entry.scanProbes!),
-			caseless.some(entry => isUnicode(entry.regex)) ? "iu" : "i",
-		);
+		const caselessProbes = caseless.flatMap(entry => entry.scanProbes!);
+		this.#caselessProbeDetector =
+			caselessProbes.length === 0
+				? undefined
+				: new LiteralIndex(caselessProbes, {
+						ignoreCase: true,
+						unicode: caseless.some(entry => isUnicode(entry.regex)),
+					});
 		let hasConfiguredSecrets = regexEntries.length > 0;
 		for (const entry of entries) {
 			if (entry.type !== "plain") continue;
