@@ -4300,7 +4300,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	async #applyPlanModeModel(): Promise<void> {
-		const currentModel = this.session.model;
+		// The pre-plan choice is the requested model, not a fallback serving it meanwhile.
+		const currentModel = this.#requestedModel;
 		const resolved = this.session.resolveRoleModelWithThinking("plan");
 		if (!resolved.model) return;
 		// Only an entry captures this; role changes while planning must not overwrite it.
@@ -4595,10 +4596,8 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	async #restorePlanPreviousModel(prev: PlanPreModelState): Promise<void> {
 		if (!prev.model) return;
-		if (
-			this.session.model &&
-			formatModelStringWithRouting(this.session.model) === formatModelStringWithRouting(prev.model)
-		) {
+		const requested = this.#requestedModel;
+		if (requested && formatModelStringWithRouting(requested) === formatModelStringWithRouting(prev.model)) {
 			// Same model: setModelTemporary() would reset provider-side sessions.
 			this.session.setThinkingLevel(prev.thinkingLevel);
 		} else if (this.session.isStreaming) {
@@ -4650,8 +4649,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		const planModeState = this.session.getPlanModeState();
 		const planModeTools = this.session.getEnabledToolNames();
 		const planModeMountedTools = this.session.getMountedToolCommandNames();
-		const planModeModelState = this.session.model
-			? { model: this.session.model, thinkingLevel: this.session.configuredThinkingLevel() }
+		const requestedModel = this.#requestedModel;
+		const planModeModelState = requestedModel
+			? { model: requestedModel, thinkingLevel: this.session.configuredThinkingLevel() }
 			: undefined;
 		this.session.setPlanModeState(undefined);
 		try {
@@ -4665,7 +4665,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.session.setPlanModeState(planModeState);
 			if (
 				planModeModelState &&
-				(!routedModelsAreEqual(this.session.model, planModeModelState.model) ||
+				(!routedModelsAreEqual(this.#requestedModel, planModeModelState.model) ||
 					this.session.configuredThinkingLevel() !== planModeModelState.thinkingLevel)
 			) {
 				try {
@@ -5955,9 +5955,9 @@ export class InteractiveMode implements InteractiveModeContext {
 						},
 					}
 				: undefined;
-		// Keep-context follows the executing model: the selected tier, else the pre-plan model. Reported options
-		// keep Refine (an extension brings its own feedback).
-		const restoredModel = this.#planModePreviousModelState?.model ?? this.session.model;
+		// Keep-context follows the executing model: the selected tier, else the pre-plan model, else the requested
+		// model (not a fallback serving it). Reported options keep Refine (an extension brings its own feedback).
+		const restoredModel = this.#planModePreviousModelState?.model ?? this.#requestedModel;
 		const choicesAt = (tierIndex: number): { options: PlanReviewOption[]; choices: PlanReviewOverlayChoice[] } => {
 			const keep = this.#planKeepContextChoice(slider ? cycle!.models[tierIndex]?.model : restoredModel);
 			return {

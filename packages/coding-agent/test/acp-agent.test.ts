@@ -174,6 +174,8 @@ class FakeAgentSession {
 	sessionId: string;
 	agent: { sessionId: string; waitForIdle: () => Promise<void> };
 	model: Model | undefined;
+	/** The model the session asked for (`AgentSession.requestedModel`); a fallback route may serve it as `model`. */
+	requestedModel: Model | undefined;
 	thinkingLevel: ConfiguredThinkingLevel | undefined;
 	customCommands: unknown[] = [];
 	extensionRunner: ExtensionRunner | undefined = undefined;
@@ -317,6 +319,8 @@ class FakeAgentSession {
 
 	async setModel(model: Model): Promise<void> {
 		const changing = this.model?.provider !== model.provider || this.model?.id !== model.id;
+		// A selection writes the requested model, which serves it while nothing cools.
+		this.requestedModel = model;
 		this.model = model;
 		if (changing) this.emit({ type: "model_changed" });
 	}
@@ -931,6 +935,23 @@ describe("ACP agent", () => {
 			configValue(restored, "model"),
 			configValue(restored, "thinking"),
 		]).toEqual(["default", MODEL_A, "auto"]);
+	});
+
+	it("saves and restores the requested model, not the fallback serving it, across ACP plan mode", async () => {
+		const { harness, sessionId, session } = await openSession({}, () => {
+			cfgPlanEnabled.set(Settings.instance, true);
+			Settings.instance.setModelRole("plan", `${MODEL_A}:high`);
+		});
+		// A is the requested model while its fallback B serves the session.
+		session.requestedModel = TEST_MODELS[0];
+		session.model = TEST_MODELS[1];
+
+		await harness.agent.setSessionMode({ sessionId, modeId: "plan" });
+		await harness.agent.setSessionMode({ sessionId, modeId: "default" });
+
+		expect(session.requestedModel?.id).toBe(TEST_MODELS[0]!.id);
+		const restored = updatesOf(harness, "config_option_update", sessionId).at(-1)!;
+		expect([configValue(restored, "mode"), configValue(restored, "model")]).toEqual(["default", MODEL_A]);
 	});
 
 	it("defers the plan model switch until the current ACP turn ends", async () => {

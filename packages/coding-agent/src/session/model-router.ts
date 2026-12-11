@@ -112,7 +112,8 @@ export type RouteAnswer<T extends RouteCandidate> =
 	| { kind: "model"; candidate: T; apiKey: string | undefined; passedOver?: string }
 	| { kind: "wait"; cooling: CoolingRoute }
 	| { kind: "blocked"; cooling: CoolingRoute }
-	| { kind: "none"; keyless?: readonly T[] }
+	/** `passedOver`, with `keyless` only: as a model answer's, for the keyless candidate a host serves. */
+	| { kind: "none"; keyless?: readonly T[]; passedOver?: string }
 	| { kind: "aborted" };
 
 /** What a run asks the router: see the module's doc comment. */
@@ -311,9 +312,17 @@ export class ModelRouter {
 	 * one whose lowest effort is above it is passed over like any other candidate.
 	 */
 	#eligible<T extends RouteCandidate>(request: RouteRequest<T>, candidate: T): boolean {
-		if (request.excludes?.(candidate)) return false;
+		return !request.excludes?.(candidate) && this.#overEffortCap(request, candidate) === undefined;
+	}
+
+	/**
+	 * Why the effort cap passes `candidate` over, naming the cap and the model; undefined when it has an effort at or
+	 * under the cap, or no cap holds. A route change past it records the reason as its cause (`effort-cap`).
+	 */
+	#overEffortCap<T extends RouteCandidate>(request: RouteRequest<T>, candidate: T): string | undefined {
 		const ceiling = effortCeilingFor(request.ceiling, candidate.model);
-		return ceiling === undefined || modelSupportsEffortCeiling(candidate.model, ceiling);
+		if (ceiling === undefined || modelSupportsEffortCeiling(candidate.model, ceiling)) return undefined;
+		return `effort cap ${ceiling}: ${formatModelStringWithRouting(candidate.model)} has no effort at or under it`;
 	}
 
 	/** The wait or block for `soonest`, by the wait bound; `none` without one, naming the `keyless` candidates. */
@@ -371,7 +380,12 @@ export class ModelRouter {
 		const reserved: T[] = [];
 		for (const candidate of request.candidates) {
 			if (signal?.aborted) return ABORTED;
-			if (!this.#eligible(request, candidate)) continue;
+			if (request.excludes?.(candidate)) continue;
+			const overCap = this.#overEffortCap(request, candidate);
+			if (overCap) {
+				passOver(overCap);
+				continue;
+			}
 			if (cooling(candidate)) continue;
 			const admitted = request.admits ? await request.admits(candidate, signal) : true;
 			if (signal?.aborted) return ABORTED;
@@ -391,7 +405,8 @@ export class ModelRouter {
 			const answer = await serve(candidate);
 			if (answer) return answer;
 		}
-		return this.#waitOrBlock(soonest, keyless);
+		const answer = this.#waitOrBlock(soonest, keyless);
+		return answer.kind === "none" && answer.keyless ? { ...answer, passedOver } : answer;
 	}
 
 	/**

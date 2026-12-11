@@ -1213,7 +1213,9 @@ export class SelectorController {
 							const resolved = resolveModelRoleValue(fallbackRoleValue, roleModelCandidates(session), {
 								settings: this.ctx.settings,
 							});
-							const liveDiffers = !routedModelsAreEqual(session.model, resolved.model);
+							// The session's choice is its requested model; a fallback serving it meanwhile is no choice.
+							const live = session.requestedModel ?? session.model;
+							const liveDiffers = !routedModelsAreEqual(live, resolved.model);
 							if (resolved.model && (fallbackRoleValue !== previousEffectiveRoleValue || liveDiffers)) {
 								const fallbackModel = resolved.model;
 								const isAuto = resolved.thinkingLevel === AUTO_THINKING;
@@ -1345,6 +1347,8 @@ export class SelectorController {
 			onCancel: () => done(),
 		};
 		const size = this.ctx.shell.size;
+		// The hub marks the session's requested model, not a fallback serving it meanwhile.
+		const requestedModel = this.ctx.session.requestedModel ?? this.ctx.session.model;
 		this.#showFullscreenMenu(
 			"model-hub",
 			menu,
@@ -1358,9 +1362,7 @@ export class SelectorController {
 					callbacks,
 					options: {
 						initialProviderId: hubOptions.initialProviderId,
-						currentSelector: this.ctx.session.model
-							? `${this.ctx.session.model.provider}/${this.ctx.session.model.id}`
-							: undefined,
+						currentSelector: requestedModel ? `${requestedModel.provider}/${requestedModel.id}` : undefined,
 					},
 					terminalRows: () => size().rows,
 					terminalColumns: () => size().columns,

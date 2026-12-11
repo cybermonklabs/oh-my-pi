@@ -318,10 +318,17 @@ export interface ModelFallbackCause {
 	 * - `agent-loop`: the agent loop stopped the turn itself (e.g. an unmet soft tool requirement); no request failed.
 	 * - `usage-preflight`: usage health moved the request before it was sent.
 	 * - `missing-credential`: `from`'s provider had no usable credential.
+	 * - `effort-cap`: `from` has no effort at or under the session's effort cap.
 	 * - `model-unavailable`: startup could not use the requested model.
 	 */
-	trigger: "request-error" | "agent-loop" | "usage-preflight" | "missing-credential" | "model-unavailable";
-	/** The failed turn's error, or the usage or credential condition. */
+	trigger:
+		| "request-error"
+		| "agent-loop"
+		| "usage-preflight"
+		| "missing-credential"
+		| "effort-cap"
+		| "model-unavailable";
+	/** The failed turn's error, or the usage, credential or effort-cap condition. */
 	reason?: string;
 }
 
@@ -331,10 +338,29 @@ export interface ModelChangeEntry extends SessionEntryBase {
 	model: string;
 	/** Role: "default", "smol", "slow", etc. Undefined treated as "default" */
 	role?: string;
-	/** True when this transition selected a model other than the requested one: a retry-fallback model, or a model that replaced the requested one when the session started. */
+	/**
+	 * True when this transition selected a model other than the requested one: a run's route moving onto a fallback
+	 * (an older build's transcript may also flag a model that replaced the requested one at startup). The return to
+	 * the requested model is recorded unflagged under the same fallback role, with {@link fallbackReturn}.
+	 */
 	resolvedModelIsFallback?: boolean;
 	/** Why the retry fallback that wrote this entry switched models. */
 	fallback?: ModelFallbackCause;
+	/**
+	 * Set on the entry a run's route writes when it goes back to the requested model after a recorded move to a
+	 * fallback: unflagged, under the fallback role, naming the requested model. A context promotion writes the same
+	 * role unflagged without it, so restores tell the two apart by this field alone ({@link isRouterModelChange}).
+	 */
+	fallbackReturn?: true;
+}
+
+/**
+ * Whether the router wrote `entry` for its route: a move to a fallback (flagged `resolvedModelIsFallback`) or the
+ * return to the requested model ({@link ModelChangeEntry.fallbackReturn}). Restores pass over these, so the requested
+ * model's own entry, under its own role, decides what a resumed or revived session uses.
+ */
+export function isRouterModelChange(entry: ModelChangeEntry): boolean {
+	return entry.resolvedModelIsFallback === true || entry.fallbackReturn === true;
 }
 
 /** Agent sampling knobs that users can override for one session. */
