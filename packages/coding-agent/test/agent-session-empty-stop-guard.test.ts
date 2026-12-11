@@ -30,6 +30,8 @@ afterAll(() => {
 afterEach(async () => {
 	for (const session of activeSessions.splice(0)) await session.dispose();
 	vi.restoreAllMocks();
+	// A saga that spent its retries cools its route in the shared registry; no later test inherits that cooldown.
+	sharedModelRegistry.clearSuppressedSelectors();
 });
 
 const recordTool: AgentTool = {

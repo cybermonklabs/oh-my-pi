@@ -108,7 +108,53 @@ export interface SlashCommandRuntime {
 	 * push once subscribed to them, hosts without such a subscription (RPC) always push.
 	 */
 	notifyConfigChanged?: (options?: { handledBySessionEvent?: boolean }) => Promise<void> | void;
+	/**
+	 * The host's live voice call, which `/live on|off|status` drives. RPC mode provides it (its
+	 * `RpcLiveBridge`); hosts without one (ACP, print mode, subagents) answer `/live` as not available.
+	 */
+	live?: SlashCommandLiveHost;
 }
+
+/** State of a host's live voice call, as `/live status` reports it. */
+export type LiveCallStatus =
+	| { state: "off" }
+	| {
+			state: "starting" | "open";
+			/** Where the call goes: `codex`, `openai` (GPT-Live), or the `live.endpoint` server's base URL. */
+			provider: string;
+			/** The voice in use; none on GPT-Live's API (`live.provider: openai`), which gets none from omp. */
+			voice?: string;
+			/** When the call was asked for. */
+			since: Date;
+			muted: boolean;
+	  };
+
+/** One live voice call at a time on the host's audio (microphone and speaker). */
+export interface SlashCommandLiveHost {
+	/** Starts a call; resolves once it records, rejects with the reason it cannot start. */
+	start(): Promise<{ voice?: string }>;
+	/** Ends the call, if one is open; resolves once it has ended. */
+	stop(): Promise<void>;
+	status(): LiveCallStatus;
+}
+
+/**
+ * Host hooks shared by typed built-ins and extension `sendUserInput`, including the host's live voice call.
+ * Request-scoped cancellation and turn ownership stay with the request.
+ */
+export type SlashCommandHost = Pick<
+	SlashCommandRuntime,
+	| "output"
+	| "report"
+	| "refreshCommands"
+	| "reloadPlugins"
+	| "notifyTitleChanged"
+	| "notifySessionPinChanged"
+	| "notifyConfigChanged"
+	| "mcpManager"
+	| "reconnectMcpServer"
+	| "live"
+>;
 
 /**
  * Runtime for TUI-only handlers (`handleTui`). The TUI dispatcher synthesizes a
@@ -136,6 +182,12 @@ export interface SlashCommandSpec extends BuiltinSlashCommand {
 	acpDescription?: string;
 	/** ACP-specific override for the advertised input hint. */
 	acpInputHint?: string;
+	/**
+	 * Not offered to ACP clients (`available_commands_update`), though ACP still runs `handle` when the
+	 * command is typed: the command needs what no ACP host has (`/live` drives the host's live call, which
+	 * only RPC mode and the terminal run), so ACP answers it as not available. RPC mode still lists it.
+	 */
+	acpHidden?: boolean;
 	/** Text/ACP-mode handler; the TUI adapts it when no `handleTui` is provided. */
 	handle?: SlashCommandHandler<SlashCommandRuntime>;
 	/** TUI-only handler that supersedes `handle` (selectors, wizards, dashboards). */

@@ -178,10 +178,10 @@ describe("subagent spawn spec", () => {
 
 		const parts = readSpawnSpec(await peekInit(file));
 		expect(parts.stored).toBe(true);
-		// Every part reads back; a spawn that armed no prewalk, or started on the model it requested, stores no
-		// prewalk or startup fallback, which reads as an absent part.
+		// Every part reads back; a spawn that armed no prewalk stores none, which reads as an absent part (the spec
+		// keeps no startup fallback: its `model` is the requested model).
 		const absent = Object.entries(parts).flatMap(([name, part]) => (part === undefined ? [name] : []));
-		expect(absent).toEqual(["prewalk", "startupFallback"]);
+		expect(absent).toEqual(["prewalk"]);
 		expect(parts.model?.model).toBe("mock/mock-model");
 		// The eval tool's descriptor is recovered from the tool object the spawn was handed.
 		expect(parts.tools?.customTools).toEqual([LOOKUP_TOOL]);

@@ -24,7 +24,7 @@ import type { ExtensionPathEntry, ExtensionScope } from "../extensibility/extens
 import { MCPManager, type MCPManagerApi } from "../mcp/manager";
 import unavailableCustomToolsPrompt from "../prompts/system/unavailable-custom-tools.md" with { type: "text" };
 import type { PersistedSubagentReviverFactory } from "../registry/agent-lifecycle";
-import { type AgentRef, AgentRegistry, bareAgentId, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { type AgentRef, AgentRegistry, agentAncestors, bareAgentId, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { discoverSessionExtensionPaths } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
 import { type AgentSessionHandle, isLocalAgentSession } from "../session/agent-session-handle";
@@ -372,26 +372,12 @@ export function createPersistedSubagentReviverFactory(
 		} catch {
 			return undefined;
 		}
-		// taskDepth drives spawn gating and startup policy. Main and the owning
-		// ACP session are roots, not subagent generations; count every other
-		// parent, including a missing intermediate ref, before the walk ends.
+		// Count the recorded ancestry, including unregistered intermediate parents, up to this session's root.
 		const rootAgentId = ctx.session.getAgentId?.() ?? MAIN_AGENT_ID;
 		let taskDepth = 1;
-		let parentId = ref.parentId;
-		const seen = new Set<string>();
-		while (parentId && parentId !== MAIN_AGENT_ID && parentId !== rootAgentId && !seen.has(parentId)) {
-			seen.add(parentId);
+		for (const ancestorId of agentAncestors(registry, ref)) {
+			if (ancestorId === MAIN_AGENT_ID || ancestorId === rootAgentId) break;
 			taskDepth++;
-			const parentRef = registry.get(parentId);
-			// An unresolved non-root parentId is a real ancestor generation the
-			// persisted scan chose not to register (an incomplete mid-spawn stub
-			// it recursed past without adding — see
-			// registerPersistedSubagentsFromDir's `metadata.incomplete` branch),
-			// not the family root: count it before giving up, or a descendant
-			// beneath that gap undercounts its true depth and can out-spawn
-			// `task.maxRecursionDepth`.
-			if (!parentRef) break;
-			parentId = parentRef.parentId;
 		}
 		return async expectedRef => {
 			// Live state is read per revive, so a later `/new`, cwd move or registry change is followed.
@@ -531,6 +517,7 @@ export async function prepareColdRevive(
 			ceiling: liveEffortCeiling(parts.thinking?.thinkingLevelCeiling, settingsParent),
 			// The model of the parent's live session; the root's where the parent ref holds no session.
 			fallback: parentSession?.model ?? root.model,
+			held: parts.model.exclusiveRetryFallbackRole !== undefined,
 		});
 	}
 	let prewalkTarget: Model | undefined;
@@ -970,6 +957,8 @@ async function chooseColdReviveModel(args: {
 	modelRegistry: ModelRegistry;
 	ceiling: ThinkingLevelCeiling | undefined;
 	fallback: Model | undefined;
+	/** The spawn held its named model to its own list (`task.namedModelFallback` off). */
+	held: boolean;
 }): Promise<ExplicitBuildModel> {
 	const { id, identity, level, modelRegistry, ceiling } = args;
 	// A spawn that started on no model left it to the session, as the warm revive does.
@@ -989,6 +978,11 @@ async function chooseColdReviveModel(args: {
 		moved(model);
 		const thinkingLevel = retryFallbackThinkingLevel(model, candidate.thinkingLevel ?? level, candidateCeiling);
 		return { kind: "model", model, thinkingLevel };
+	}
+	if (args.held) {
+		throw new Error(
+			`Cannot revive subagent "${id}": its named model ${identity} is no longer available, nor is any later model of its list, and its spawn held it to that list (task.namedModelFallback: false). The agent was not revived.`,
+		);
 	}
 	moved(args.fallback);
 	return { kind: "model", model: args.fallback, thinkingLevel: level };
@@ -1339,9 +1333,14 @@ function coldReviveSpawnSpec(
 				? cfgTaskMaxEffort.get(settingsParent)
 				: undefined,
 		perCallModel: perCall,
+		// A named model held to its own list at spawn stays held: the spec's role, else the `subagent:<id>` role
+		// where the record's `retryFallback` is marked `exclusive`.
+		exclusiveRetryFallbackRole: parts.model
+			? parts.model.exclusiveRetryFallbackRole
+			: init.retryFallback?.exclusive
+				? subagentRetryFallbackRole(id)
+				: undefined,
 		prewalk: parts.prewalk,
-		// The constructor records it for the revived session; a record with no spec holds none.
-		startupFallback: parts.startupFallback,
 		settings: parts.settings ?? legacySubagentSettings(id, init, settingsParent),
 		tools,
 		// A host that keeps MCP per top-level session gives the revived agent its own manager

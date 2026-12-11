@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, describe, expect, it } from "bun:test";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -14,6 +14,9 @@ describe("inline tool descriptors across model switches", () => {
 	const glm = getBundledModel("opencode-go", "glm-5.3-flash");
 	const kit = new LeanSessionKit("@pi-inline-descriptors-switch-", { keys: ["google", "opencode-go"] });
 	afterAll(() => kit[Symbol.asyncDispose]());
+	// Every row shares the kit's model registry, which holds the router's cooldowns: a model one row's failure
+	// cooled would hold the next row's requests to it.
+	afterEach(() => kit.modelRegistry.clearSuppressedSelectors());
 	const start = (settings: Settings, options: Partial<CreateAgentSessionOptions> = {}) =>
 		kit.start({ settings, model: gemini, toolNames: ["read"], ...options });
 
@@ -99,8 +102,9 @@ describe("inline tool descriptors across model switches", () => {
 		expect(sent.at(-1)?.[1]).not.toBe("");
 	});
 
-	// A prewalk handoff switches models between turns of one run, without a new prompt. The request after the
-	// switch must follow the new model's pruning, or Bedrock rejects the tools for empty descriptions.
+	// A prewalk handoff switches models between runs of one prompt: the handoff ends the run at its write and the task
+	// goes on in a new run. The request after the switch must follow the new model's pruning, or Bedrock rejects the
+	// tools for empty descriptions.
 	it("sends required tool descriptions to the model a prewalk handoff lands on mid-run", async () => {
 		const session = await start(Settings.isolated({ inlineToolDescriptors: "auto", "compaction.enabled": false }), {
 			toolNames: ["read", "write"],

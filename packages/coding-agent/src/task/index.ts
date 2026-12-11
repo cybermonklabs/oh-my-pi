@@ -335,7 +335,7 @@ function validateSpawnParams(
 			if (inputError) return inputError;
 			const effortError = validateEffort(item.effort, label);
 			if (effortError) return effortError;
-			const modelError = validateModel(item, label, settings);
+			const modelError = invalidModelSelectorReason(item.model, label, { settings, invocationKind: "task" });
 			if (modelError) return modelError;
 		}
 		const seen = new Map<string, string>();
@@ -360,12 +360,8 @@ function validateSpawnParams(
 	return (
 		validateTaskInput(params, "The call", stepsEnabled) ??
 		validateEffort(params.effort, "The call") ??
-		validateModel(params, "The call", settings)
+		invalidModelSelectorReason(params.model, "The call", { settings, invocationKind: "task" })
 	);
-}
-
-function validateModel(item: TaskItem | TaskParams, label: string, settings: Settings): string | undefined {
-	return invalidModelSelectorReason(item.model, label, { settings, invocationKind: "task" });
 }
 
 function spawnModelFields(params: TaskParams): Pick<StructuredSubagentRequest, "perCallModel"> {
@@ -1647,9 +1643,6 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						progress.resolvedModelIsFallback = nextProgress.resolvedModel
 							? nextProgress.resolvedModelIsFallback
 							: undefined;
-						progress.resolvedModelFallbackReason = nextProgress.resolvedModel
-							? nextProgress.resolvedModelFallbackReason
-							: undefined;
 						progress.advisor = nextProgress.advisor ?? progress.advisor;
 						progress.completionPercent = nextProgress.completionPercent ?? progress.completionPercent;
 						progress.stage = nextProgress.stage ?? progress.stage;
@@ -1752,13 +1745,11 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						progress.resolvedModelIdentity = singleResult.resolvedModelIdentity;
 						progress.resolvedThinkingLevel = singleResult.resolvedThinkingLevel;
 						progress.resolvedModelIsFallback = singleResult.resolvedModelIsFallback;
-						progress.resolvedModelFallbackReason = singleResult.resolvedModelFallbackReason;
 					} else {
 						delete progress.resolvedModel;
 						delete progress.resolvedModelIdentity;
 						delete progress.resolvedThinkingLevel;
 						delete progress.resolvedModelIsFallback;
-						delete progress.resolvedModelFallbackReason;
 					}
 					const statusText = resultFailed
 						? `Background task ${agentId} failed.`
@@ -1937,9 +1928,10 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			},
 			signal,
 		);
-		// A worker never invoked (call aborted first) never attached its adopted run.
+		// A worker never invoked (call aborted first) never attached its adopted run: it follows
+		// the call's abort, a stop or a cut-off (the parent's process exit), as an attached run does.
 		spawns.forEach((spawn, position) => {
-			if (!results[position]) spawn.run?.discard("task call aborted before the spawn started");
+			if (!results[position]) spawn.run?.discard("task call aborted before the spawn started", signal?.reason);
 		});
 		return results.map((settled, position) => {
 			if (!settled) return undefined;

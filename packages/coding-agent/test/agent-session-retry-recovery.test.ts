@@ -395,4 +395,45 @@ describe("AgentSession retry recovery", () => {
 		const abort = assistantMessage(sonnet(), [], { stopReason: "aborted", errorMessage: SILENT_ABORT_MARKER });
 		expect(resolveAssistantErrorPresentation(abort)).toEqual({ kind: "none" });
 	});
+
+	it("retries a refusal worded as a wire failure immediately before walking the chain", async () => {
+		const primary = sonnet();
+		const fallback = getBundledModel("openai", "gpt-4o-mini");
+		if (!fallback) throw new Error("Expected the bundled fallback model");
+		harness.auth.keys.setRuntime(fallback.provider, "test-key");
+		const selector = (model: { provider: string; id: string }) => `${model.provider}/${model.id}`;
+		const requested: string[] = [];
+		const delays: number[] = [];
+		const fallbacks: string[] = [];
+		const primaryMock = createMockModel({ provider: primary.provider, id: primary.id });
+		const fallbackMock = createMockModel({ provider: fallback.provider, id: fallback.id });
+		const refusal: MockResponse = {
+			content: [{ type: "thinking", thinking: "partial plan for the edit" }],
+			stopReason: "error",
+			stopDetails: { type: "refusal" },
+			errorMessage: "socket is closed",
+		};
+		vi.spyOn(Math, "random").mockReturnValue(0.5);
+		const { session, prompt } = start({
+			retry: {
+				"retry.modelFallback": true,
+				"retry.maxRetries": 3,
+				"retry.fallbackChains": { default: [selector(fallback)] },
+			},
+			streamFn: (model, context, options) => {
+				requested.push(selector(model));
+				const mock = selector(model) === selector(primary) ? primaryMock : fallbackMock;
+				mock.push(selector(model) === selector(primary) ? refusal : { content: ["recovered on fallback"] });
+				return mock.stream(model, context, options);
+			},
+		});
+		session.subscribe(event => {
+			if (event.type === "auto_retry_start") delays.push(event.delayMs);
+			if (event.type === "retry_fallback_applied") fallbacks.push(event.to);
+		});
+		await prompt("Recover from a refusal worded as a wire failure");
+		expect(requested).toEqual([selector(primary), selector(primary), selector(primary), selector(fallback)]);
+		expect(fallbacks).toEqual([selector(fallback)]);
+		expect(delays).toEqual([0, 0, 0]);
+	});
 });

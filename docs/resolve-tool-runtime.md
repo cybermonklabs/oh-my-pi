@@ -38,7 +38,7 @@ Plan mode installs a separate proposal handler through `setPlanProposalHandler(.
 
 - Interactive mode hands `PlanApprovalDetails` to the plan-review UI.
 - ACP mode runs elicitation/approval and emits mode updates.
-- PlanYolo auto-approves and switches to the execution target.
+- PlanYolo auto-approves and makes the execution target the session's requested model. The planner's run ends at the turn of the proposal call, and the implementation goes on in a new run, whose route hook serves the execution target.
 
 `propose` hands its title to the installed plan proposal handler and is valid only while plan mode is active; with no handler it fails with `No plan is awaiting approval — …`. The handler validates that a real plan artifact exists. Slug-based `local://<slug>-plan.md` lookup can fall back to the recorded plan path or discovered plan artifacts; proposal does not rename the file.
 

@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
+import { AuthStorage, DELETED_BY_USER, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import {
 	type AuthBrokerClient,
 	type DiscoverAuthStorageOptions,
@@ -41,6 +41,9 @@ const OBSERVED_ENTRY = {
 	cacheWriteTokens: 0,
 	costUsd: 0,
 };
+
+/** What a failed refresh records on the disabled login. */
+const FAILURE_CAUSE = "oauth refresh failed: invalid_grant";
 
 const providersOf = (snapshot: { credentials: Array<{ provider: string }> }) =>
 	snapshot.credentials.map(entry => entry.provider).sort();
@@ -467,6 +470,68 @@ describe("RemoteAuthCredentialStore SSE integration", () => {
 			poolPath = path.join(tempDir, "missing-account-pool.json");
 			await withDiscovered({ accountPool: new Map([["anthropic", new Set()]]) }, async discovered => {
 				expect(emails(discovered)).toEqual([]);
+			});
+		});
+
+		/**
+		 * Runs `run` over broker-backed discovery whose account pool file is `{ anthropic: { accounts: [a] } }`,
+		 * after a refresh failure disabled both of the broker's logins, "a" and "b".
+		 */
+		async function withPoolOfFailedLoginA(run: (pooled: AuthStorage) => Promise<void>): Promise<void> {
+			await fx.storage.credentials.upsert("anthropic", mintOAuthCredential("b", Date.now() + 120_000));
+			for (const row of fx.storage.credentials.list("anthropic")) {
+				await fx.storage.credentials.disable(row.id, FAILURE_CAUSE);
+			}
+			const loginA = (await fx.storage.credentials.listDisabled("anthropic")).find(
+				row => row.email === "a@example.com",
+			);
+			if (!loginA?.identityKey) throw new Error("expected login a's identity key");
+			await Bun.write(poolPath, JSON.stringify({ anthropic: { accounts: [loginA.identityKey] } }));
+			await withDiscovered({}, run);
+		}
+
+		/** The cause of each of the broker's disabled anthropic logins, by the login's email. */
+		async function disabledCausesByEmail(): Promise<Record<string, string>> {
+			return Object.fromEntries(
+				(await fx.storage.credentials.listDisabled("anthropic")).map(row => [row.email, row.cause]),
+			);
+		}
+
+		test("lists only the disabled logins of accounts in the pool", async () => {
+			// If this regresses, a pooled client reads another account's failure as its own: a turn waits for a key that
+			// login never gives this client, and `/logout` offers to remove that account on the shared broker.
+			await withPoolOfFailedLoginA(async pooled => {
+				expect((await pooled.credentials.listDisabled("anthropic")).map(row => row.email)).toEqual([
+					"a@example.com",
+				]);
+			});
+		});
+
+		test("records a provider removal only on the disabled logins of accounts in the pool", async () => {
+			// If this regresses, a pooled client's logout rewrites another account's failure as the user's removal on the
+			// shared broker: no client waits for that login any more, and `omp usage` stops reporting it as lost.
+			await withPoolOfFailedLoginA(pooled => pooled.credentials.remove("anthropic"));
+
+			expect(await disabledCausesByEmail()).toEqual({
+				"a@example.com": DELETED_BY_USER,
+				"b@example.com": FAILURE_CAUSE,
+			});
+		});
+
+		test("does not record a removal by id on the disabled login of an account outside the pool", async () => {
+			// If this regresses, a pooled client can rewrite another account's failure as the user's removal by its id on
+			// the shared broker: no client waits for that login any more, and `omp usage` stops reporting it as lost.
+			await withPoolOfFailedLoginA(async pooled => {
+				const loginB = (await fx.storage.credentials.listDisabled("anthropic")).find(
+					row => row.email === "b@example.com",
+				);
+				if (!loginB) throw new Error("expected login b's tombstone");
+				expect(await pooled.credentials.disable(loginB.id, DELETED_BY_USER)).toBe(false);
+			});
+
+			expect(await disabledCausesByEmail()).toEqual({
+				"a@example.com": FAILURE_CAUSE,
+				"b@example.com": FAILURE_CAUSE,
 			});
 		});
 	});

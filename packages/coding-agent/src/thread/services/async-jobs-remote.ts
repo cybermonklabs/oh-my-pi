@@ -27,6 +27,7 @@ import type {
 	AsyncJobFilter,
 	AsyncJobManagerApi,
 	AsyncJobProcess,
+	AsyncJobReapResult,
 	AsyncJobRegisterOptions,
 	AsyncJobRun,
 	AsyncJobType,
@@ -209,7 +210,6 @@ export class RemoteAsyncJobManager
 		atCapacity: "get",
 		publishCompleted: "callSync",
 		publishFailed: "callSync",
-		cancel: "callSync",
 		backgroundJob: "callSync",
 		/** A notification: nothing to wait for, and every later call reaches main after it. */
 		releaseForegroundJob: "notify",
@@ -226,7 +226,6 @@ export class RemoteAsyncJobManager
 		getEvictedJobs: "callSync",
 		waitForAll: "call",
 		waitForOwnerJobs: "call",
-		cancelAndReapOwnerJobs: "call",
 		drainDeliveries: "call",
 		isDeliverySuppressed: "callSync",
 		isDeliveryPending: "callSync",
@@ -298,6 +297,10 @@ export class RemoteAsyncJobManager
 		return id;
 	}
 
+	cancel(id: string, filter?: AsyncJobFilter, reason?: unknown): boolean {
+		return this.#remote.callSync("cancel", id, filter, toWireReason(reason));
+	}
+
 	getJob(id: string): AsyncJob | undefined {
 		const wire = this.#remote.callSync("getJob", id);
 		if (!wire) {
@@ -329,6 +332,10 @@ export class RemoteAsyncJobManager
 				sink(jobId, text, job ? this.#row(job) : undefined),
 			),
 		);
+	}
+
+	cancelAndReapOwnerJobs(ownerId: string, deadlineAt: number, reason: unknown): Promise<AsyncJobReapResult> {
+		return this.#remote.call("cancelAndReapOwnerJobs", ownerId, deadlineAt, toWireReason(reason));
 	}
 
 	/** One main `whenSettled` call per job id while it is pending; resolves (never rejects) on settle or link loss. */

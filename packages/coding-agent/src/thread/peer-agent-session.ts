@@ -139,6 +139,11 @@ export class PeerAgentSession implements AgentSessionHandle {
 		return this.#field("model");
 	}
 
+	/** The model the session asked for; {@link model} is the route serving its runs. */
+	get requestedModel(): Model | undefined {
+		return this.#field("requestedModel");
+	}
+
 	get thinkingLevel(): ThinkingLevel | undefined {
 		return this.#field("thinkingLevel");
 	}

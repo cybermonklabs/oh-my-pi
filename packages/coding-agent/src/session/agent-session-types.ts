@@ -63,9 +63,19 @@ import type { AdvisorToolFactory } from "./session-advisors";
 import type { CostGateApi } from "./cost-gate";
 import type { CyberPolicyClosureApi } from "./cyber-policy-closure";
 import type { SessionManager } from "./session-manager";
+import type { ModelCandidates } from "./retry-fallback-chains";
 
 /** Maximum time the interactive shutdown path waits for memory-backend writes (Mnemopi consolidation, Hindsight's last retain). */
 export const SHUTDOWN_CONSOLIDATE_BUDGET_MS = 1_500;
+
+/**
+ * How a dispose ends the jobs the session owns (its eval `agent()` handles, its workpool
+ * batches), whose subagents read the kind from the abort reason: `"stop"` stops them, so
+ * their subagents end with the session and `omp --restore` leaves them; `"shutdown"` cuts
+ * them off with the job manager's shutdown reason, so the task executor parks their
+ * subagents and `omp --restore` goes on with them.
+ */
+export type OwnedJobsEnd = "stop" | "shutdown";
 
 /** Options controlling session disposal. */
 export interface AgentSessionDisposeOptions {
@@ -81,13 +91,25 @@ export interface AgentSessionDisposeOptions {
 	 * Postmortem reason that triggered this dispose (signal/fatal teardown
 	 * paths). When set, the persisted `session_exit` diagnostic records it
 	 * instead of the generic `"dispose"` used for normal programmatic disposal
-	 * (`/quit`, test teardown, subagent completion). A reason that ends the process
-	 * under the turn (`EXIT`, also a subagent cut off by its owner's shutdown;
-	 * `SIGTERM`/`SIGHUP` from the host, such as a terminal restarting; a fatal
-	 * error) additionally records a turn still in flight as interrupted, so
-	 * `omp --restore` goes on with it. `SIGINT` and `MANUAL` stop it, as a quit does.
+	 * (`/quit`, test teardown, subagent completion). When the dispose cuts a turn off,
+	 * process-ending reasons (`EXIT`, `SIGTERM`, `SIGHUP`, fatal errors) also label
+	 * its in-flight turn as interrupted. `ownedJobsEnd`, independently of this
+	 * diagnostic reason, determines whether the turn and its jobs stop or are cut off.
 	 */
 	reason?: postmortem.Reason;
+	/**
+	 * How this dispose ends what the session still runs: its turn, also one waiting to retry,
+	 * and the jobs it owns ({@link OwnedJobsEnd}). Only the process exit cuts them off: every
+	 * dispose while the process goes on says `"stop"`, and a dispose that names none cuts them
+	 * off, as `"shutdown"` does. A top-level session's dispose passes its kind on to every job
+	 * left on the job manager it owns. At the process exit (a session that binds process state
+	 * and does not say `"stop"`) it passes it on to the agents the lifecycle teardown releases;
+	 * any other end releases the agents under the session once its turn and jobs have stopped,
+	 * and stops them unless it says `"shutdown"`.
+	 * Apart from {@link reason}, so the process teardown cuts off an idle subagent's jobs
+	 * while its `session_exit` record stays a plain dispose.
+	 */
+	ownedJobsEnd?: OwnedJobsEnd;
 }
 
 /** Listener notified when command metadata changes. */
@@ -270,8 +292,17 @@ export interface AgentSessionConfig {
 	 * startup fallback, are not affected.
 	 */
 	disableModelFallback?: boolean;
-	/** Retry chain ownership when startup selected one of its fallback entries. */
-	initialRetryFallback?: InitialRetryFallbackState;
+	/**
+	 * The one `retry.fallbackChains` key the session's own model walks; no other chain applies to it,
+	 * and context promotion is off. A hinted role (the advisor's) keeps its own chain.
+	 */
+	exclusiveRetryFallbackRole?: string;
+	/**
+	 * The candidates a list gave the requested model (its role, the list's later models and the tail after the
+	 * model's own chain: a spawn's default chain, then the parent's model a task spawn or cold revive names), as
+	 * `TurnRecovery.routeCandidates` reads them. They are this session's alone, never read from a shared `Settings`.
+	 */
+	modelCandidates?: ModelCandidates;
 	/** Skip retry.fallbackChains validation at construction; the host calls `validateRetryFallbackChains()` later. */
 	deferRetryFallbackValidation?: boolean;
 	/**
@@ -425,8 +456,11 @@ export interface AgentSessionConfig {
 	onSseEvent?: SimpleStreamOptions["onSseEvent"];
 	/** Per-session raw SSE diagnostic buffer. */
 	rawSseDebugBuffer?: RawSseDebugBuffer;
-	/** Current session message-to-LLM conversion pipeline, for the destination receiving the request. */
-	convertToLlm?: (messages: AgentMessage[], model: Model | undefined) => Message[] | Promise<Message[]>;
+	/**
+	 * Current session message-to-LLM conversion pipeline, for a request to `model` (a side request's route; by
+	 * default the agent's model): its images go out as that model reads them.
+	 */
+	convertToLlm?: (messages: AgentMessage[], model?: Model) => Message[] | Promise<Message[]>;
 	/** System prompt builder that can consider tool availability. */
 	rebuildSystemPrompt?: SystemPromptRebuilder;
 	/** Sources of the initial base prompt, as returned by `buildSystemPrompt`. */
@@ -545,8 +579,8 @@ export interface AgentSessionConfig {
  * `"outside"`: a person, or the harness or an RPC client on their behalf (typed input, an RPC
  * prompt, steer, follow-up or skill command, the CLI's initial message, the `.`/`c` continue, an
  * extension relaying a person's turn). Anything else, unset included, came from inside the session:
- * its extensions, loops, job results, queued drains, other agents. Only outside input ends the
- * session's cyber-policy closure.
+ * its extensions, loops, job results, queued drains, other agents. No input of either kind ends a
+ * route's cooldown or the cyber-policy hold: each ends at its deadline.
  */
 export type InputOrigin = "outside" | "inside";
 
@@ -585,6 +619,8 @@ export interface PromptOptions {
 	userInitiated?: boolean;
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
+	/** Caller correlation id recorded as `tag` on the user message this prompt submits (see `sendUserInput`). */
+	tag?: string;
 	/** Skip pre-send compaction checks for this prompt. */
 	skipCompactionCheck?: boolean;
 	/** Delegator's open-endedness description (task tool `solutionSpace`); replaces the prompt as `auto` thinking classification input. */
@@ -816,6 +852,12 @@ export interface EphemeralTurnOptions {
 	purpose?: string;
 	signal?: AbortSignal;
 	dedupeReply?: boolean;
+	/**
+	 * Send only on the route serving the session (`AgentSession.model`), whose prompt cache the caller judged
+	 * (`AgentSession.promptCacheExpiresAt`): when the router chooses another route for the turn, it rejects before
+	 * anything is built and sends nothing.
+	 */
+	servingRouteOnly?: boolean;
 	/** UTF-8 byte cap of the deduped reply (default 4 KiB); `Infinity` keeps a long answer whole. */
 	replyMaxBytes?: number;
 }

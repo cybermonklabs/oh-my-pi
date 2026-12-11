@@ -117,8 +117,14 @@ describe("queued user delivery policy", () => {
 		const events: BeforeAgentStartEvent[] = [];
 		const delivered: AgentMessage[] = [];
 		const manager = SessionManager.inMemory();
-		// Only credential lookup is needed; requests use the local scripted provider.
-		const registry = { getApiKey: async () => "test-key" } as unknown as ModelRegistry;
+		// Only credential lookup is needed, a model list for a manual compaction to read, and the lookup and
+		// cooldown reads of each run's route choice; requests use the local scripted provider.
+		const registry = {
+			getApiKey: async () => "test-key",
+			getAvailable: () => [],
+			find: () => undefined,
+			selectorSuppression: () => undefined,
+		} as unknown as ModelRegistry;
 		let beforePrepare: (() => Promise<void>) | undefined;
 		const extensions = [
 			extension("policy", async event => {

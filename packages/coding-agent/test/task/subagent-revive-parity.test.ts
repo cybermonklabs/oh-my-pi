@@ -127,6 +127,7 @@ const OPTION_COMPARES = {
 	skipPythonPreflight: "flag",
 	enableMCP: "data",
 	mountedToolNames: "data",
+	exclusiveRetryFallbackRole: "data",
 	// Replaced at a revive by the stored model.
 	modelPattern: "data",
 	modelPatternParentFallback: "data",

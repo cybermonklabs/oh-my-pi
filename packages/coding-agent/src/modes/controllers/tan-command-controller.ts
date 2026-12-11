@@ -4,6 +4,7 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import { sameItems } from "../view-model/overlays/model-browser";
 import { isEnoent, logger, prompt, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
+import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON } from "../../async/job-manager";
 import tanContextSwitchPrompt from "../../prompts/system/tan-context-switch.md" with { type: "text" };
 import tanNamePrompt from "../../prompts/system/tan-name.md" with { type: "text" };
 import { AgentRegistry, MAIN_AGENT_ID } from "../../registry/agent-registry";
@@ -177,7 +178,8 @@ export class TanCommandController {
 
 		const session = this.ctx.session;
 
-		const model = session.model;
+		// The clone asks for the model this session asked for; its own runs choose the route that serves them.
+		const model = session.requestedModel ?? session.model;
 		if (!model) {
 			this.ctx.showError("No active model available for /tan.");
 			return false;
@@ -526,15 +528,19 @@ export class TanCommandController {
 						// flip the ref to parked BEFORE dispose so the sdk dispose wrapper
 						// skips its unregister, then null the disposed session so the hub
 						// treats it as a transcript-only parked agent. An aborted tan is
-						// terminal — let dispose unregister it.
+						// terminal — let dispose unregister it. The clone's own jobs end as its
+						// tan job ended: a stop (its cancel) or the tan's finish stops them, and
+						// a shutdown (the parent's teardown) cuts them off.
 						if (clone) {
 							observed?.end(signal.aborted ? "aborted" : ended);
 							if (signal.aborted) {
 								agentRegistry.setStatus(cloneId, "aborted");
-								await clone.dispose();
+								await clone.dispose({
+									ownedJobsEnd: signal.reason === ASYNC_JOB_MANAGER_SHUTDOWN_REASON ? "shutdown" : "stop",
+								});
 							} else {
 								agentRegistry.setStatus(cloneId, "parked");
-								await clone.dispose();
+								await clone.dispose({ ownedJobsEnd: "stop" });
 								agentRegistry.detachSession(cloneId);
 							}
 						}

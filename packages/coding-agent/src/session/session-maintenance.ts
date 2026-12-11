@@ -71,7 +71,6 @@ import {
 	type ProviderSessionState,
 	resolveCacheRetention,
 } from "@oh-my-pi/pi-ai";
-import { completeSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
@@ -85,6 +84,7 @@ import * as fs from "node:fs/promises";
 import { writeArtifact } from "./artifacts";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
+import { formatModelStringWithRouting } from "../config/model-resolver";
 import { CHAT_MODEL_ROLE_IDS } from "../config/model-roles";
 import type { Settings } from "../config/settings";
 import type { ExtensionRunner, SessionBeforeCompactResult } from "../extensibility/extensions";
@@ -554,6 +554,30 @@ export interface SessionMaintenanceHost {
 	modelRegistry: ModelRegistry;
 	extensionRunner: ExtensionRunner | undefined;
 	sideStreamFn: StreamFn;
+	/**
+	 * The route the next summary request goes to, chosen before it is built: one choice of the router over every
+	 * model of `models` and its chain, in order, passing over the routes of `tried`. It waits for the soonest
+	 * cooldown only while every one of them cools, within `retry.maxDelayMs`; past it, a `ModelCooldownError` that
+	 * names the soonest. With none that can serve and none cooling, the first model the router passed over for its
+	 * key alone; undefined when there is none (a model the turn's own tests pass over is no permission to send).
+	 */
+	chooseSideRoute(
+		models: readonly Model[],
+		signal: AbortSignal,
+		tried: ReadonlySet<string>,
+	): Promise<Model | undefined>;
+	/**
+	 * Whether a route of `models` and their chains, passing over the routes of `tried`, can take a summary request
+	 * now (not cooling, admitted by the turn's own tests, with a key), the choice {@link chooseSideRoute} makes
+	 * without waiting for a cooldown.
+	 */
+	sideRouteServes(models: readonly Model[], signal: AbortSignal, tried: ReadonlySet<string>): Promise<boolean>;
+	/**
+	 * Every model a run of the session may be served by: the route candidates of its requested model
+	 * (`TurnRecovery.routeCandidates`). Compaction uses a method each of them reads and a window each of them
+	 * fits. Omitted: the active model alone.
+	 */
+	routeReaders?(): readonly Model[];
 	providerSessionState: Map<string, ProviderSessionState>;
 	/** Codex-only request preference from the live session setting. */
 	preferWebsockets(model: Model): boolean | undefined;
@@ -562,8 +586,6 @@ export interface SessionMaintenanceHost {
 	isDisposed(): boolean;
 	/** Model fallback is disabled (a per-call `model` subagent): no context promotion. */
 	modelFallbackDisabled?(): boolean;
-	/** The primary model an active retry fallback stands in for; compaction must stay readable by it. */
-	retryFallbackPrimary?(): Model | undefined;
 	isStreaming(): boolean;
 	isSessionTransitioning(): boolean;
 	waitForIdle(): Promise<void>;
@@ -670,6 +692,11 @@ export interface SessionMaintenanceHost {
 		thinkingLevel?: ConfiguredThinkingLevel,
 		options?: { ephemeral?: boolean },
 	): Promise<void>;
+	/**
+	 * Ends the run in flight at the boundary of its current turn and goes on in a new run, whose route hook serves
+	 * the requested model. `source` names the continuation.
+	 */
+	continueInNewRun(source: string): void;
 	abort(options?: {
 		goalReason?: "interrupted" | "internal";
 		reason?: string;
@@ -1018,21 +1045,42 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * Compaction policy in force for the active model (its `compaction.modelThresholds` entry applied).
-	 * While a retry fallback stands in for a primary that cannot replay the fallback's provider-native
-	 * compaction, the remote method is left out (soft summarization when it was the only one): the
-	 * session returns to that primary, which would otherwise stand on an older compaction and re-read
-	 * everything after it.
+	 * Compaction policy in force for the active model (its `compaction.modelThresholds` entry applied), with a
+	 * method order the whole chain reads: when a route of the session's runs cannot read the active model's
+	 * remote compaction (an OpenAI remote compaction is readable only by OpenAI routes), `remote` leaves the
+	 * order, so a chain that holds a model of another family compacts locally; an order of `remote` alone
+	 * becomes a local summary (`soft`).
 	 */
 	get #compactionSettings(): CompactionSettings {
-		const settings = resolveModelCompactionSettings(this.#host.settings, this.#model);
-		const order = resolveCompactionMethodOrder(settings.methodOrder);
 		const model = this.#model;
-		if (!model || !order.includes("remote")) return settings;
-		const primary = this.#host.retryFallbackPrimary?.();
-		if (!primary || canReplayRemoteCompactionFrom(model, primary)) return settings;
-		const methodOrder = order.filter(method => method !== "remote");
-		return { ...settings, methodOrder: methodOrder.length > 0 ? methodOrder : ["soft"] };
+		const settings = resolveModelCompactionSettings(this.#host.settings, model);
+		const methods = resolveCompactionMethodOrder(settings.methodOrder);
+		if (
+			!model ||
+			!methods.includes("remote") ||
+			(this.#host.routeReaders?.() ?? []).every(reader => canReplayRemoteCompactionFrom(model, reader))
+		) {
+			return settings;
+		}
+		const local = methods.filter(method => method !== "remote");
+		return { ...settings, methodOrder: local.length > 0 ? local : ["soft"] };
+	}
+
+	/**
+	 * The window compaction is sized for: the smallest known window among the active model and every route of
+	 * the session's runs ({@link SessionMaintenanceHost.routeReaders}), so the threshold, the recovery band and
+	 * the archive budgets leave a context each of them fits. Overflow detection keeps the active model's own
+	 * window: it judges the request that went out.
+	 */
+	get #compactionWindow(): number {
+		const window = this.#model?.contextWindow ?? 0;
+		if (window <= 0) return window;
+		let smallest = window;
+		for (const reader of this.#host.routeReaders?.() ?? []) {
+			const readerWindow = reader.contextWindow ?? 0;
+			if (readerWindow > 0 && readerWindow < smallest) smallest = readerWindow;
+		}
+		return smallest;
 	}
 
 	get #tokenizer() {
@@ -2458,7 +2506,6 @@ export class SessionMaintenance {
 					throw new CompactionCancelledError(undefined, { cause: compactionSignal.reason });
 				}
 				const document = await this.#host.generateHandoffDocument(options?.internalGuidance ?? customInstructions, {
-					model: activeModel,
 					messages: snapshot?.messages,
 					signal: compactionSignal,
 				});
@@ -3515,7 +3562,6 @@ export class SessionMaintenance {
 			const liveMessages = this.#host.agent.state.messages;
 			const pendingMessage = run.bridge ? findPendingToolCall(liveMessages, message => message) : -1;
 			const document = await this.#host.generateHandoffDocument(AUTO_HANDOFF_THRESHOLD_FOCUS, {
-				model,
 				autoTriggered: true,
 				signal,
 				...(pendingMessage < 0 ? {} : { messages: liveMessages.slice(0, pendingMessage) }),
@@ -3608,8 +3654,10 @@ export class SessionMaintenance {
 		if (!model) return false;
 		const settings = this.#compactionSettings;
 		if (
-			armed.result.preserveData &&
-			!remotePreserveReusable(armed.result.preserveData, model, resolveMethodSettings(settings, armed.method))
+			// A remote result armed before a route that cannot read it joined the chain: the order dropped `remote`.
+			(armed.method === "remote" && !resolveCompactionMethodOrder(settings.methodOrder).includes("remote")) ||
+			(armed.result.preserveData &&
+				!remotePreserveReusable(armed.result.preserveData, model, resolveMethodSettings(settings, armed.method)))
 		) {
 			return false;
 		}
@@ -3655,7 +3703,7 @@ export class SessionMaintenance {
 		if (leafIdx < branch.length - 1 && !nativeAnthropic) {
 			const pendingTokens = Math.max(0, pendingContextTokens ?? 0);
 			const projectedWithPending = projected + pendingTokens;
-			const contextWindow = model.contextWindow ?? 0;
+			const contextWindow = this.#compactionWindow;
 			if (contextWindow > 0) {
 				const thresholdTokens = resolveThresholdTokens(contextWindow, settings);
 				const recoveryBand = Math.floor(thresholdTokens * COMPACTION_RECOVERY_BAND);
@@ -3933,7 +3981,7 @@ export class SessionMaintenance {
 		if (!model) return;
 		// A prune the cut rule withheld while the cache entry was live runs before the first request after it lapsed.
 		await this.#pruneWithheldIfDue();
-		const contextWindow = model.contextWindow ?? 0;
+		const contextWindow = this.#compactionWindow;
 		if (contextWindow <= 0) return;
 		const compactionSettings = this.#compactionSettings;
 		const contextTokens = this.#estimatePrePromptContextTokens(messages, contextWindow);
@@ -4059,7 +4107,7 @@ export class SessionMaintenance {
 		if (pruned) this.#adoptAgentMessages(activeMessages);
 
 		const model = this.#model;
-		const contextWindow = model?.contextWindow ?? 0;
+		const contextWindow = this.#compactionWindow;
 		if (contextWindow <= 0) return;
 		const compactionSettings = this.#compactionSettings;
 		const experimentalNewContextRequest =
@@ -4176,8 +4224,11 @@ export class SessionMaintenance {
 		// (checkCompaction) paths. Without this, a long mid-turn tool loop that
 		// crosses the threshold compacts the history (and can hit the no-progress
 		// dead-end on a single oversized turn) on a model that should have just
-		// been promoted to a larger window instead.
+		// been promoted to a larger window instead. The promotion writes the
+		// requested model; the run keeps its route, so it ends at this boundary
+		// and goes on in a new run, whose route hook serves the larger window.
 		if (await this.#promoteContextModel()) {
+			this.#host.continueInNewRun("context-promotion");
 			logger.debug("Mid-run context promotion avoided compaction", {
 				contextTokens,
 				contextWindow,
@@ -4746,15 +4797,17 @@ export class SessionMaintenance {
 			Math.max(0, assistantUsageContextTokens - maintenanceTokensFreed),
 			storedContextTokens,
 		);
-		const thresholdTokens = resolveThresholdTokens(contextWindow, compactionSettings);
-		const shouldThresholdCompact = shouldCompact(contextTokens, contextWindow, compactionSettings);
+		// The threshold is the chain's (`#compactionWindow`); the overflow checks above judged the active model's.
+		const thresholdWindow = this.#compactionWindow;
+		const thresholdTokens = resolveThresholdTokens(thresholdWindow, compactionSettings);
+		const shouldThresholdCompact = shouldCompact(contextTokens, thresholdWindow, compactionSettings);
 		logger.debug("Auto-compaction threshold decision", {
 			phase: "post-agent-end",
 			goalModeEnabled: this.#goalModeState?.enabled === true,
 			goalStatus: this.#goalModeState?.goal.status,
 			stopReason: assistantMessage.stopReason,
 			sameModel: sameModel === true,
-			contextWindow,
+			contextWindow: thresholdWindow,
 			methods: resolveCompactionMethodOrder(compactionSettings.methodOrder),
 			thresholdTokens,
 			assistantUsageContextTokens,
@@ -4770,10 +4823,10 @@ export class SessionMaintenance {
 			// the blocking summarization; the session stays responsive and the
 			// armed result lands at the next boundary. Deferral delays promotion
 			// by at most the band — the eventual real pass still promotes first.
-			if (this.deferThresholdCompactionToSpeculation(postMaintenanceContextTokens, contextWindow)) {
+			if (this.deferThresholdCompactionToSpeculation(postMaintenanceContextTokens, thresholdWindow)) {
 				logger.debug("Post-turn threshold deferred to speculative compaction", {
 					postMaintenanceContextTokens,
-					contextWindow,
+					contextWindow: thresholdWindow,
 				});
 				return COMPACTION_CHECK_NONE;
 			}
@@ -4789,11 +4842,11 @@ export class SessionMaintenance {
 			}
 			logger.debug("Auto-compaction threshold satisfied but context promotion took over", {
 				contextTokens,
-				contextWindow,
+				contextWindow: thresholdWindow,
 				model: `${assistantMessage.provider}/${assistantMessage.model}`,
 			});
 		} else {
-			this.maybeStartSpeculativeCompaction(contextTokens, contextWindow);
+			this.maybeStartSpeculativeCompaction(contextTokens, thresholdWindow);
 		}
 		return COMPACTION_CHECK_NONE;
 	}
@@ -4999,7 +5052,21 @@ export class SessionMaintenance {
 						onAttempt(message);
 					};
 
-		for (const candidate of candidates) {
+		const triedRoutes = new Set<string>();
+		let cooling: unknown;
+		for (;;) {
+			// One choice over every candidate and its chain, before the request is built: a candidate that cools while
+			// another can serve is passed over at once, and a wait or a stop is for the soonest cooldown of them all.
+			let candidate: Model | undefined;
+			try {
+				candidate = await this.#host.chooseSideRoute(candidates, signal, triedRoutes);
+			} catch (error) {
+				if (signal.aborted) throw error;
+				cooling = error;
+				break;
+			}
+			if (!candidate) break;
+			triedRoutes.add(formatModelStringWithRouting(candidate));
 			const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
 			if (!apiKey) continue;
 			throwIfNativeCompactionFailureBlocks(nativeCompactionFailure, candidate, preparation.settings);
@@ -5050,6 +5117,8 @@ export class SessionMaintenance {
 		}
 
 		if (nativeCompactionFailure) throw nativeCompactionFailure.error;
+		// Every route not yet tried cools past the wait bound: the stop that names the soonest and its deadline.
+		if (cooling) throw cooling;
 		throw this.#buildCompactionAuthError();
 	}
 
@@ -5206,7 +5275,7 @@ export class SessionMaintenance {
 		settings: EngineCompactionSettings,
 		pendingTokens: number,
 	): number {
-		const ctxWindow = this.#model?.contextWindow ?? 0;
+		const ctxWindow = this.#compactionWindow;
 		const shape = snapcompact.resolveShape(this.#model, cfgSnapcompactShape.get(this.#host.settings));
 		if (ctxWindow <= 0) return this.#snapcompactFrameHardCap(shape);
 		const reserve = effectiveReserveTokens(ctxWindow, settings);
@@ -5312,7 +5381,7 @@ export class SessionMaintenance {
 
 	/** Tokens the live model's window leaves after the compaction reserve; unbounded when the window is unknown. */
 	#contextTokenBudget(settings: EngineCompactionSettings): number {
-		const ctxWindow = this.#model?.contextWindow ?? 0;
+		const ctxWindow = this.#compactionWindow;
 		return ctxWindow > 0 ? ctxWindow - effectiveReserveTokens(ctxWindow, settings) : Number.POSITIVE_INFINITY;
 	}
 
@@ -5343,7 +5412,7 @@ export class SessionMaintenance {
 	): Promise<snapcompact.CompactionResult | undefined> {
 		let result = await snapcompact.compact(preparation, options);
 		let framePayloadBytes = this.#snapcompactFramePayloadBytes(result);
-		const ctxWindow = this.#model?.contextWindow ?? 0;
+		const ctxWindow = this.#compactionWindow;
 		const frameByteBudget = snapcompact.frameDataBytesBudget(this.#model);
 		const targetTokens =
 			ctxWindow > 0
@@ -5445,7 +5514,7 @@ export class SessionMaintenance {
 	 * `/compact` keeps its window-fit check: the user asked for it.
 	 */
 	#snapcompactLeavesNoHeadroom(projectedTokens: number, settings: EngineCompactionSettings): boolean {
-		const ctxWindow = this.#model?.contextWindow ?? 0;
+		const ctxWindow = this.#compactionWindow;
 		if (ctxWindow <= 0) return false;
 		return projectedTokens > Math.floor(resolveThresholdTokens(ctxWindow, settings) * COMPACTION_RECOVERY_BAND);
 	}
@@ -5673,7 +5742,7 @@ export class SessionMaintenance {
 	}
 
 	#fixedContextExceedsRecoveryBand(): boolean {
-		const contextWindow = this.#model?.contextWindow ?? 0;
+		const contextWindow = this.#compactionWindow;
 		if (contextWindow <= 0) return false;
 		const recoveryBand = Math.floor(
 			resolveThresholdTokens(contextWindow, this.#compactionSettings) * COMPACTION_RECOVERY_BAND,
@@ -5730,7 +5799,7 @@ export class SessionMaintenance {
 	 * `pendingTokens` (see {@link #archiveTextPendingTokens}) shares the band.
 	 */
 	#compactionCreatedHeadroom(pendingTokens = 0): boolean {
-		const contextWindow = this.#model?.contextWindow ?? 0;
+		const contextWindow = this.#compactionWindow;
 		if (contextWindow <= 0) return true;
 		const compactionSettings = this.#compactionSettings;
 		const usedTokens = compactionContextTokens(
@@ -5897,6 +5966,43 @@ export class SessionMaintenance {
 			),
 		);
 		return residualTokens <= fitBudget;
+	}
+
+	/**
+	 * Makes the context fit `model`, the route a run is about to serve on, before the run's first
+	 * request. Compaction uses a method and a window the whole chain reads ({@link #compactionSettings},
+	 * {@link #compactionWindow}), so this is for a session compacted before that rule or before its chain
+	 * changed: for example a Claude route after OpenAI's remote compaction, which Claude cannot read, so
+	 * its context is the history behind that compaction. `model` is the active model already, so each
+	 * method and summary model is chosen for the model that reads the result, and the history behind
+	 * an unreadable compaction is what gets compacted; the cyber_policy hold holds every call the
+	 * compaction makes to an OpenAI route. The configured methods run in their order, with Auto-Compact
+	 * off too, each handing on to the next when its result still does not fit. True when the context
+	 * fits `model`.
+	 */
+	async fitContextToRoute(model: Model): Promise<boolean> {
+		if (this.contextFitsModel(model)) return true;
+		const methods = resolveCompactionMethodOrder(this.#compactionSettings.methodOrder);
+		let methodIndex = 0;
+		while (methodIndex < methods.length) {
+			const compactionBefore = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
+			// The run goes on by itself: no continuation of the compaction's own.
+			const result = await this.runAutoCompaction("overflow", false, {
+				suppressContinuation: true,
+				phase: "mid_turn",
+				detachPostCommit: true,
+				methodIndex,
+				routeFit: true,
+			});
+			if (this.contextFitsModel(model)) return true;
+			const compaction = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
+			const committed = compaction !== compactionBefore;
+			// Nothing from `methodIndex` on changed the history, so a later call finds the same.
+			if (!committed && result.historyRewritten !== true) return false;
+			const used = committed && compaction?.method ? methods.indexOf(compaction.method) : -1;
+			methodIndex = Math.max(methodIndex, used) + 1;
+		}
+		return false;
 	}
 
 	/**
@@ -6067,7 +6173,7 @@ export class SessionMaintenance {
 		keptTailTokens: number,
 		readsText: boolean,
 	): number {
-		const ctxWindow = this.#model?.contextWindow ?? 0;
+		const ctxWindow = this.#compactionWindow;
 		const shape = snapcompact.resolveShape(this.#model, cfgSnapcompactShape.get(this.#host.settings));
 		if (ctxWindow <= 0) return this.#snapcompactFrameHardCap(shape);
 		const thresholdTokens = resolveThresholdTokens(ctxWindow, settings);
@@ -7021,13 +7127,20 @@ export class SessionMaintenance {
 			 * configured order, with no fallback to another method if the commit fails.
 			 */
 			bridgeSpeculation?: ArmedSpeculation;
+			/**
+			 * This call makes the context fit the route a run is about to serve on
+			 * ({@link fitContextToRoute}). It bypasses the Auto-Compact toggle, as an explicit
+			 * `new_context` request does: with the toggle off the run would otherwise send a context
+			 * the route cannot hold.
+			 */
+			routeFit?: boolean;
 		} = {},
 	): Promise<CompactionCheckResult> {
 		const compactionSettings = this.#compactionSettings;
 		// An explicit model-requested rollover bypasses the Auto-Compact toggle;
 		// automatic threshold rollover stays gated exactly as before.
 		const explicitNewContextRequest = options.explicitNewContextRequest === true;
-		if (reason !== "idle" && !compactionSettings.enabled && !explicitNewContextRequest) {
+		if (reason !== "idle" && !compactionSettings.enabled && !explicitNewContextRequest && options.routeFit !== true) {
 			return COMPACTION_CHECK_NONE;
 		}
 		// Every threshold caller and strategy goes through here, so the fixed-context gate lives here once.
@@ -7467,10 +7580,8 @@ export class SessionMaintenance {
 			// configured preference.
 			let handoffDocument: string | undefined;
 			if (action === "handoff" && compactionPrep.kind !== "fromHook") {
-				const model = this.#model;
-				if (!model) throw new Error("No model selected for handoff");
+				if (!this.#model) throw new Error("No model selected for handoff");
 				handoffDocument = await this.#host.generateHandoffDocument(AUTO_HANDOFF_THRESHOLD_FOCUS, {
-					model,
 					autoTriggered: true,
 					signal: autoCompactionSignal,
 				});
@@ -7741,10 +7852,27 @@ export class SessionMaintenance {
 						(reason === "threshold" ? "pre_turn" : reason === "idle" ? "standalone_turn" : "mid_turn"),
 				});
 
-				for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex++) {
-					const candidate = candidates[candidateIndex];
-					const hasMoreCandidates = candidateIndex < candidates.length - 1;
+				const triedRoutes = new Set<string>();
+				for (;;) {
+					// One choice over every candidate and its chain, as on the manual path (#compactWithFallbackModel):
+					// a candidate that cools while another can serve is passed over at once, and a wait or a stop is for
+					// the soonest cooldown of them all.
+					let candidate: Model | undefined;
+					try {
+						candidate = await this.#host.chooseSideRoute(candidates, autoCompactionSignal, triedRoutes);
+					} catch (error) {
+						if (autoCompactionSignal.aborted) throw error;
+						lastError ??= error;
+						break;
+					}
+					if (!candidate) break;
+					triedRoutes.add(formatModelStringWithRouting(candidate));
 					const hasMoreMethods = methodIndex + 1 < methods.length;
+					const hasMoreCandidates = await this.#host.sideRouteServes(
+						candidates,
+						autoCompactionSignal,
+						triedRoutes,
+					);
 					const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
 					if (!apiKey) continue;
 					throwIfNativeCompactionFailureBlocks(nativeCompactionFailure, candidate, preparation.settings);
@@ -7790,7 +7918,12 @@ export class SessionMaintenance {
 									oneshotRetry: summaryRetry,
 									// The default transport, wrapped so every provider attempt is journaled.
 									completeImpl: async (requestModel, requestContext, requestOptions) => {
-										const message = await completeSimple(requestModel, requestContext, requestOptions);
+										const stream = await this.#host.sideStreamFn(
+											requestModel,
+											requestContext,
+											requestOptions,
+										);
+										const message = await stream.result();
 										journal?.(message);
 										return message;
 									},
@@ -7818,9 +7951,7 @@ export class SessionMaintenance {
 								logger.warn(
 									nativeFailure
 										? "Provider-native auto-compaction timed out, preserving native failure"
-										: hasMoreCandidates
-											? "Auto-compaction summarization timed out, trying next model"
-											: "Auto-compaction summarization timed out, not retrying same model",
+										: "Auto-compaction summarization timed out, not retrying the same model",
 									{
 										error: message,
 										model: `${candidate.provider}/${candidate.id}`,
@@ -7881,21 +8012,27 @@ export class SessionMaintenance {
 							const baseDelayMs = retrySettings.baseDelayMs * 2 ** attempt;
 							const delayMs = retryAfterMs !== undefined ? Math.max(baseDelayMs, retryAfterMs) : baseDelayMs;
 
-							// With another candidate available, a long wait is not worth it. The
-							// last candidate waits within the user's provider-wait cap
-							// (`retry.maxDelayMs`, 0 = uncapped); past it, the outer method
-							// cascade can still recover or report the failure (#15311).
+							// With another route that can take the request now (not cooling, admitted,
+							// keyed: a candidate that cools or has no key is no alternative), a long
+							// wait is not worth it. The last such route waits within the user's
+							// provider-wait cap (`retry.maxDelayMs`, 0 = uncapped); past it, the outer
+							// method cascade can still recover or report the failure (#15311).
 							// `retry.waitForUsageReset` opts into sleeping through a provider-
 							// stated usage-limit reset, as turn recovery does: only on the last
-							// candidate, only with the provider's own retry hint, and never
+							// route, only with the provider's own retry hint, and never
 							// longer than that hint.
+							const anotherRouteServes = await this.#host.sideRouteServes(
+								candidates,
+								autoCompactionSignal,
+								triedRoutes,
+							);
 							const waitForUsageReset =
-								!hasMoreCandidates &&
+								!anotherRouteServes &&
 								retrySettings.waitForUsageReset === true &&
 								AIError.is(id, AIError.Flag.UsageLimit) &&
 								retryAfterMs !== undefined &&
 								delayMs <= retryAfterMs;
-							const maxAcceptableDelayMs = hasMoreCandidates
+							const maxAcceptableDelayMs = anotherRouteServes
 								? 30_000
 								: retrySettings.maxDelayMs > 0 && !waitForUsageReset
 									? retrySettings.maxDelayMs
@@ -8430,7 +8567,7 @@ export class SessionMaintenance {
 			// any supersede/drop-useless pruning that already rewrote the next prompt;
 			// without that pre-shake savings, shake can advance to the next preference
 			// even though the post-prune history is already inside the recovery band.
-			const contextWindow = this.#model?.contextWindow ?? 0;
+			const contextWindow = this.#compactionWindow;
 			const compactionSettings = this.#compactionSettings;
 			let stillOverThreshold = false;
 			if (contextWindow > 0) {

@@ -2093,6 +2093,8 @@ describe("requestRemoteCompaction wire formats", () => {
 
 		const result = await requestRemoteCompaction("https://compaction.example.test/summarize", request, undefined, {
 			fetch,
+			// Every remote compaction is the session model's call (pi-ai's model-call checkpoint), whatever its wire format.
+			model: makeOpenAiModel(),
 			apiKey: "unused-for-generic",
 		});
 

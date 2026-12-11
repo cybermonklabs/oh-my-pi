@@ -18,7 +18,7 @@ import {
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { EvalToolDescriptor } from "../eval/types";
-import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "../sdk";
+import type { CreateAgentSessionOptions } from "../sdk";
 import type { PersistedSessionInit } from "../session/session-entries";
 import type {
 	IrcWakeTurnMonitorOptions,
@@ -51,9 +51,6 @@ export interface SpawnSpecPrewalk {
 	target: string;
 	thinkingLevel?: ConfiguredThinkingLevel;
 }
-
-/** The startup fallback of a session: the model session creation started it on in place of the one requested. */
-export type SpawnSpecStartupFallback = NonNullable<CreateAgentSessionResult["startupModelFallback"]>;
 
 /** The subagent settings overlay the spawn wrote. */
 export interface SpawnSpecSettings {
@@ -183,15 +180,13 @@ export interface SubagentSpawnSpec {
 	taskEffortCeiling?: true;
 	/** The model came from a per-call `model`. */
 	perCallModel: boolean;
+	/**
+	 * The `subagent:<id>` role a model a selector named is held to (`task.namedModelFallback` off): the session's
+	 * own model walks that chain and no other, with server-side fallback and context promotion off. Absent otherwise.
+	 */
+	exclusiveRetryFallbackRole?: string;
 	/** Absent when the spawn armed no prewalk. */
 	prewalk?: SpawnSpecPrewalk;
-	/**
-	 * The model session creation started the session on in place of the one the spawn requested (`model`, an
-	 * identity, the spec's `model` too), and the notice saying why; absent when the session started on the
-	 * model requested. Both revives record it for the revived session, so its runs report that model as a
-	 * fallback while it serves.
-	 */
-	startupFallback?: SpawnSpecStartupFallback;
 	settings: SpawnSpecSettings;
 	tools: SpawnSpecTools;
 	policy: SpawnSpecPolicy;
@@ -312,7 +307,9 @@ const createAgentSessionOptionClasses: InputClasses<CreateAgentSessionOptions> =
 	// The per-call approval closure: the spawn's at a warm revive, one over the live grants at a cold revive.
 	assertDispatchModel: "L",
 	disableModelFallback: "D",
+	// Derived from `perCallModel` and from `exclusiveRetryFallbackRole`.
 	disableServerSideFallback: "D",
+	exclusiveRetryFallbackRole: "S",
 	thinkingLevel: "S",
 	thinkingLevelCeiling: "S+P",
 	openAIServiceTier: "N",
@@ -469,12 +466,6 @@ const warmReviveCacheClasses: InputClasses<WarmReviveCache> = {
 	ircRenders: "P",
 };
 
-const startupModelFallbackClasses: InputClasses<SpawnSpecStartupFallback> = {
-	// Stored as the spec's `startupFallback`, which both revives record for the revived session.
-	model: "S",
-	reason: "S",
-};
-
 const ircWakeTurnMonitorOptionClasses: InputClasses<IrcWakeTurnMonitorOptions> = {
 	// Stored once, as `identity.agentId`.
 	id: "S",
@@ -508,7 +499,6 @@ export const SPAWN_INPUT_CLASSES = {
 	warmReviveCapture: warmReviveCaptureClasses,
 	warmReviveCache: warmReviveCacheClasses,
 	ircWakeTurnMonitorOptions: ircWakeTurnMonitorOptionClasses,
-	startupModelFallback: startupModelFallbackClasses,
 } as const;
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -538,6 +528,8 @@ export interface SpawnSpecInputs {
 	/** The prewalk hand-off the spawn armed, its target as an identity. */
 	prewalk: SpawnSpecPrewalk | undefined;
 	perCallModel: boolean;
+	/** The role the spawn held its named model to; undefined where it held none. */
+	exclusiveRetryFallbackRole: string | undefined;
 	/** Only the executor's taskEffortCeiling producer sets this marker. */
 	taskEffortCeiling?: true;
 	keepTodo: boolean;
@@ -600,6 +592,7 @@ export function spawnSpecFromSpawn(spawn: SpawnSpecInputs): RuntimeSubagentSpawn
 		thinkingLevelCeiling: options.thinkingLevelCeiling,
 		taskEffortCeiling: spawn.taskEffortCeiling,
 		perCallModel: spawn.perCallModel,
+		exclusiveRetryFallbackRole: spawn.exclusiveRetryFallbackRole,
 		prewalk: prewalk ? definedMembers({ ...prewalk }) : undefined,
 		settings: spawn.settings,
 		tools: definedMembers({
@@ -788,12 +781,10 @@ export interface SpawnSpecParts {
 	stored: boolean;
 	/** Present when cold revival cannot reconstruct the recipe's process-local values. */
 	processLocal?: true;
-	model?: { model: string | null; perCallModel: boolean };
+	model?: { model: string | null; perCallModel: boolean; exclusiveRetryFallbackRole?: string };
 	thinking?: { thinkingLevel: ConfiguredThinkingLevel | null; thinkingLevelCeiling?: Effort };
 	/** Absent where the spawn armed no prewalk, as where the part is malformed. */
 	prewalk?: SpawnSpecPrewalk;
-	/** Absent where the session started on the model requested, as where the part is malformed. */
-	startupFallback?: SpawnSpecStartupFallback;
 	settings?: SpawnSpecSettings;
 	tools?: SpawnSpecTools;
 	policy?: SpawnSpecPolicy;
@@ -1011,10 +1002,6 @@ function isPrewalk(value: unknown): value is SpawnSpecPrewalk {
 	return isRecord(value) && hasShape(value, { target: isString }, { thinkingLevel: isThinkingLevel });
 }
 
-function isStartupFallback(value: unknown): value is SpawnSpecStartupFallback {
-	return isRecord(value) && hasShape(value, { model: isString, reason: isString });
-}
-
 const liveInputNames: ReadonlySet<string> = new Set(SPAWN_LIVE_INPUT_NAMES);
 
 function isLiveInputName(name: string): name is SpawnLiveInputName {
@@ -1025,7 +1012,17 @@ function isLiveInputName(name: string): name is SpawnLiveInputName {
 export function readSpawnSpec(init: PersistedSessionInit): SpawnSpecParts {
 	const spec: unknown = init.spawnSpec;
 	if (!isRecord(spec) || spec.v !== SPAWN_SPEC_VERSION) return { stored: false };
-	const { model, perCallModel, thinkingLevel, thinkingLevelCeiling, prewalk, prompt, wake, liveInputs } = spec;
+	const {
+		model,
+		perCallModel,
+		exclusiveRetryFallbackRole,
+		thinkingLevel,
+		thinkingLevelCeiling,
+		prewalk,
+		prompt,
+		wake,
+		liveInputs,
+	} = spec;
 	const agentSystemPrompt = isRecord(prompt) ? prompt.agentSystemPrompt : undefined;
 	// A task-policy resolver is held for a warm revive, but its declared global cap and the live owner's
 	// per-model settings rebuild the cold limit. Arbitrary callbacks still require the original process.
@@ -1038,14 +1035,18 @@ export function readSpawnSpec(init: PersistedSessionInit): SpawnSpecParts {
 	return {
 		stored: true,
 		...(spec.processLocal === undefined || rebuildsTaskCeiling ? {} : { processLocal: true as const }),
-		model: (model === null || isString(model)) && isBoolean(perCallModel) ? { model, perCallModel } : undefined,
+		model:
+			(model === null || isString(model)) &&
+			isBoolean(perCallModel) &&
+			(exclusiveRetryFallbackRole === undefined || isString(exclusiveRetryFallbackRole))
+				? definedMembers({ model, perCallModel, exclusiveRetryFallbackRole })
+				: undefined,
 		thinking:
 			(thinkingLevel === null || isThinkingLevel(thinkingLevel)) &&
 			(thinkingLevelCeiling === undefined || isEffort(thinkingLevelCeiling))
 				? definedMembers({ thinkingLevel, thinkingLevelCeiling })
 				: undefined,
 		prewalk: isPrewalk(prewalk) ? prewalk : undefined,
-		startupFallback: isStartupFallback(spec.startupFallback) ? spec.startupFallback : undefined,
 		settings: isSettings(spec.settings) ? spec.settings : undefined,
 		tools: isTools(spec.tools) ? spec.tools : undefined,
 		policy: readPolicy(spec.policy),

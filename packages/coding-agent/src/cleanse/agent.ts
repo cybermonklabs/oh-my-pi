@@ -109,6 +109,7 @@ export async function createCleanseAgentRuntime(options: {
 		getSessionSpawns: () => "sonic,task",
 		getModelString: () => modelSelector,
 		getActiveModelString: () => modelSelector,
+		getRequestedModelPatterns: () => [modelSelector],
 		getActiveModel: () => resolved.model,
 		sessionManager,
 		settings,

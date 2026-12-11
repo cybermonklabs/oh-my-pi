@@ -38,6 +38,42 @@ export function isTaskToolDetails(value: unknown): value is TaskToolDetails {
 	);
 }
 
+/** Subagent ids in persisted task results and nested in-flight snapshots. */
+export function taskCardAgentIds(details: unknown): string[] {
+	if (typeof details !== "object" || details === null) return [];
+	const ids: string[] = [];
+	const seen = new Set<unknown>();
+	const pushId = (item: unknown): void => {
+		if (typeof item !== "object" || item === null || !("id" in item)) return;
+		const id = item.id;
+		if (typeof id === "string" && id.length > 0 && !ids.includes(id)) ids.push(id);
+	};
+	const collectDetails = (value: unknown, depth: number): void => {
+		if (typeof value !== "object" || value === null || depth > 8) return;
+		if (seen.has(value)) return;
+		seen.add(value);
+		collectList("results" in value ? value.results : undefined, depth);
+		collectList("progress" in value ? value.progress : undefined, depth);
+	};
+	const collectList = (value: unknown, depth: number): void => {
+		if (!Array.isArray(value)) return;
+		for (const item of value) {
+			pushId(item);
+			if (typeof item !== "object" || item === null || seen.has(item)) continue;
+			seen.add(item);
+			const nested: unknown = "extractedToolData" in item ? item.extractedToolData : undefined;
+			if (typeof nested === "object" && nested !== null && "task" in nested) {
+				const tasks = nested.task;
+				if (Array.isArray(tasks)) for (const task of tasks) collectDetails(task, depth + 1);
+			}
+			collectDetails("inflightTaskDetails" in item ? item.inflightTaskDetails : undefined, depth + 1);
+		}
+	};
+	collectList("progress" in details ? details.progress : undefined, 0);
+	collectList("results" in details ? details.results : undefined, 0);
+	return ids;
+}
+
 /** Source of an agent definition */
 export type AgentSource = "bundled" | "user" | "project";
 
@@ -225,10 +261,8 @@ export interface AgentProgress extends WireAgentProgress {
 	resolvedModelIdentity?: string;
 	/** Explicit thinking metadata; never inferred from the model identity. */
 	resolvedThinkingLevel?: ConfiguredThinkingLevel;
-	/** True when a retry or startup fallback is serving instead of the requested model. */
+	/** True when the session's router serves a route other than the requested model. */
 	resolvedModelIsFallback?: boolean;
-	/** Why startup replaced the requested model; present only while that replacement serves. */
-	resolvedModelFallbackReason?: string;
 	/** Extension routing note (e.g. model-pools) explaining why {@link resolvedModel} was chosen. */
 	resolvedModelRoute?: string;
 	/** True when a live advisor was attached to this run's session, not merely enabled in settings. */
@@ -333,10 +367,8 @@ export interface SingleResult {
 	resolvedModelIdentity?: string;
 	/** Retains {@link AgentProgress.resolvedThinkingLevel} after settlement. */
 	resolvedThinkingLevel?: ConfiguredThinkingLevel;
-	/** True when a retry or startup fallback is serving instead of the requested model. */
+	/** True when the session's router serves a route other than the requested model. */
 	resolvedModelIsFallback?: boolean;
-	/** Retains {@link AgentProgress.resolvedModelFallbackReason} after settlement. */
-	resolvedModelFallbackReason?: string;
 	/** Mirrors {@link AgentProgress.resolvedModelRoute} onto the settled result. */
 	resolvedModelRoute?: string;
 	/** Retains {@link AgentProgress.advisor} after the advised session is disposed. */
@@ -344,6 +376,11 @@ export interface SingleResult {
 	error?: string;
 	aborted?: boolean;
 	abortReason?: string;
+	/**
+	 * The worker thread died before settlement; `error` names the worker.
+	 * Its transcript retains the turn exactly as the worker left it.
+	 */
+	workerLost?: boolean;
 	/** Aggregated usage from the subprocess, accumulated incrementally from message_end events. */
 	usage?: Usage;
 	/** Output path for the task result */

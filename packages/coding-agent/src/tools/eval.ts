@@ -554,7 +554,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 				autoBgManager.releaseForegroundJob(jobId);
 				throw waitResult.error;
 			case "aborted":
-				autoBgManager.cancel(jobId);
+				autoBgManager.cancel(jobId, undefined, signal?.reason);
 				autoBgManager.releaseForegroundJob(jobId);
 				throw new ToolAbortError(latestText || "Eval cell aborted");
 		}

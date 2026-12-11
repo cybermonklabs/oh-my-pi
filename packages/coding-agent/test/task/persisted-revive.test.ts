@@ -655,6 +655,34 @@ describe("persisted subagent revival", () => {
 		expect(capturedOptions[1]?.mcpTools?.map(tool => tool.name)).toEqual(["mcp__client_read"]);
 	});
 
+	it("counts every ancestor toward a revived subagent's task depth, also a parent that ended", async () => {
+		// If this regresses, a subagent whose parent subagent has ended (unregistered) revives one level too shallow:
+		// the task depth limit lets it spawn subagents its real depth forbids.
+		AgentRegistry.resetGlobalForTests();
+		const registry = AgentRegistry.global();
+		try {
+			const cwd = makeTempDir();
+			const sessionFile = await createPersistedSession(cwd);
+			MCPManager.setInstance(fakeMcpManager(() => []));
+			let capturedOptions: CreateAgentSessionOptions | undefined;
+			vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+				capturedOptions = options;
+				return { session: createRevivedSession([]).session } as CreateAgentSessionResult;
+			});
+			registry.register({ id: "Lead", displayName: "task", kind: "sub", parentId: "Main", session: null });
+			registry.register({ id: "Lead.Helper", displayName: "task", kind: "sub", parentId: "Lead", session: null });
+			const ref = registry.register({ ...createRef(sessionFile), parentId: "Lead.Helper" });
+			registry.unregister("Lead.Helper");
+
+			const reviver = await reviverFor(cwd, ref);
+			await reviver(ref);
+
+			expect(capturedOptions?.taskDepth).toBe(3);
+		} finally {
+			AgentRegistry.resetGlobalForTests();
+		}
+	});
+
 	it("leaves isolated sessions transcript-only even when the workspace still exists", async () => {
 		// A retained isolation workspace still passes the cwd probe, so the stamped contract (not
 		// directory existence) must gate revival, or a Hub message revives it outside isolation.
@@ -1361,6 +1389,8 @@ describe("cold revival replays the system prompt the last request sent", () => {
 				getAvailable: () => [],
 				find: () => agent.state.model,
 				hasConfiguredAuth: () => true,
+				// No route cools: the session's router and model-call guard read cooldowns from the registry.
+				selectorSuppression: () => undefined,
 			} as never,
 			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
 			extensionRunner: {
@@ -1423,7 +1453,13 @@ describe("cold revival replays the system prompt the last request sent", () => {
 			index: 0,
 			id: "prompt-blocks",
 			settings: Settings.isolated(),
-			modelRegistry: { refresh: async () => {} } as unknown as ModelRegistry,
+			// Holds no catalog: a park asks it for the model its session ran on, which this registry never held.
+			// Nor any cooldown, which the model-call guard reads from it before each request.
+			modelRegistry: {
+				refresh: async () => {},
+				find: () => undefined,
+				selectorSuppression: () => undefined,
+			} as unknown as ModelRegistry,
 			enableLsp: false,
 			...extra,
 		});

@@ -10,6 +10,7 @@ import * as path from "node:path";
 import { toError } from "@oh-my-pi/pi-utils";
 import { runExtensionCompact, runExtensionSetModel } from "../extensibility/extensions/compact-handler";
 import { getSessionSlashCommands } from "../extensibility/extensions/get-commands-handler";
+import { sendSessionUserInput } from "../extensibility/extensions/send-user-input-handler";
 import type {
 	ExtensionActions,
 	ExtensionAgentInfo,
@@ -28,6 +29,8 @@ import {
 import { isSessionTreeRef, registerPersistedSubagents } from "../registry/persisted-agents";
 import type { AgentSession } from "../session/agent-session";
 import { computeSessionContextBreakdownWithSavings } from "../session/context-usage-runtime";
+import { ModelCooldownError } from "../session/model-router";
+import type { SlashCommandHost } from "../slash-commands/types";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
 import type { SessionStorage } from "../session/session-storage";
 
@@ -321,6 +324,13 @@ export interface InitializeExtensionsOptions {
 	 * Retained on the session for same-lineage re-initialization and descendant task spawns.
 	 */
 	agentActionsScope?: Pick<ExtensionAgentActionsScope, "reviverFactory" | "idleTtlMs">;
+	/**
+	 * How the built-ins an extension runs through `sendUserInput` reach the host's client: the
+	 * {@link SlashCommandHost} the host's own typed input passes them (RPC; print mode passes the
+	 * headless host with its MCP hooks). Omitted (subagents), a built-in's output only returns to the
+	 * extension.
+	 */
+	slashCommandHost?: SlashCommandHost;
 }
 
 /**
@@ -348,19 +358,20 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 		afterStartupDiscovery,
 		drainSends = true,
 		agentActionsScope = session.agentActionsScope,
+		slashCommandHost,
 	} = options;
 	const shutdown = onShutdown ?? (() => {});
 
 	// resources_discover and session_start handlers share this action context, so
-	// a handler calling sendMessage/sendUserMessage starts an async session send
-	// that the action itself does not expose a promise for (callers only see
-	// trackAgentInvokingMessage/markAgentInvokingMessage side effects). Every
-	// such send dispatches through the runner, which holds it until startup
-	// discovery below has rebuilt the prompt and tracks it for draining.
+	// a handler calling sendMessage/sendUserMessage starts an async session send.
+	// Every such send dispatches through the runner, which holds it until startup
+	// discovery below has rebuilt the prompt and tracks it for draining; a held
+	// sendMessage resolves for its handler once accepted (`ExtensionSendQueue.holding`).
 	runner.initialize(
 		// ExtensionActions
 		{
 			sendMessage: (message, sendOptions) => {
+				const held = runner.sends.holding;
 				const sendTask = runner.sends.dispatch(() => session.sendCustomMessage(message, sendOptions));
 				trackExtensionSend?.(sendTask);
 				if (sendOptions?.triggerTurn || sendOptions?.deliverAs === "aside") {
@@ -368,9 +379,16 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 					// (streaming queue, idle plan-mode fold, deferred ACP turn) — only a `true`
 					// result should mark this send as agent-invoking, so downstream trackers (RPC's
 					// hasAgentMessageTask) don't wait on agent events that will never arrive.
-					const invokingTask = sendTask.then(started => {
-						if (!started) throw new Error("send did not invoke the agent");
-					});
+					// A turn no route could serve did invoke the agent: its `agent_end` carries the stop (RPC's result
+					// reports it as retryable); the rejection itself reaches `reportSendError` below.
+					const invokingTask = sendTask.then(
+						started => {
+							if (!started) throw new Error("send did not invoke the agent");
+						},
+						error => {
+							if (!(error instanceof ModelCooldownError)) throw error;
+						},
+					);
 					// A send that starts no turn (idle steer superseded by a concurrent turn,
 					// plan-mode fold, deferred ACP turn) is a normal outcome, not a process error.
 					// `trackAgentInvokingMessage` only attaches a handler while a prompt scope is
@@ -390,6 +408,9 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 					reportSendError("extension_send", toError(e));
 				});
 				runner.sends.track(trackedSend);
+				// The extension's own result: the delivery, or the failure (a route stop's `ModelCooldownError`). A send
+				// held until the startup handlers return resolves once accepted (`ExtensionSendQueue.holding`).
+				return held ? Promise.resolve() : sendTask.then(() => {});
 			},
 			sendUserMessage: (content, sendOptions) => {
 				const sendTask = runner.sends.dispatch(() => session.sendUserMessage(content, sendOptions));
@@ -404,6 +425,27 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 				});
 				runner.sends.track(trackedSend);
 				return sendTask;
+			},
+			sendUserInput: (text, inputOptions) => {
+				const inputTask = sendSessionUserInput(session, text, inputOptions, slashCommandHost);
+				trackExtensionSend?.(inputTask);
+				// A submitted prompt or skill starts a turn, and so does a built-in that reports one (`/retry`);
+				// the rest handle the text locally.
+				const invokingTask = inputTask.then(result => {
+					if (result.handled !== "prompt" && result.handled !== "skill" && !result.agentInvoked) {
+						throw new Error("input did not invoke the agent");
+					}
+				});
+				invokingTask.catch(() => {});
+				if (trackAgentInvokingMessage) {
+					trackAgentInvokingMessage(invokingTask);
+				} else {
+					invokingTask.then(
+						() => markAgentInvokingMessage?.(),
+						() => {},
+					);
+				}
+				return inputTask;
 			},
 			appendEntry: (customType, data) => {
 				session.sessionManager.appendCustomEntry(customType, data);

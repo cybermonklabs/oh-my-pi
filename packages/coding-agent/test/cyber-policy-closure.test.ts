@@ -92,13 +92,15 @@ describe("which session trees a refusal holds", () => {
 			'const model = createMockModel({ provider: "openai", id: "gpt-5.5", handler: { content: [] } });',
 			// OpenAI's refusal, as a direct provider call (a web search, remote compaction) meets it.
 			'const refused = () => Promise.reject({ code: "cyber_policy" });',
-			"const mine = new CyberPolicyClosure();",
+			// A hold ends by its time only: `mine` reads a clock the script moves past its cooldown.
+			"let clock = 0;",
+			"const mine = new CyberPolicyClosure(() => 1000, () => clock);",
 			"const other = new CyberPolicyClosure();",
 			"installCyberPolicyGuard(mine);",
 			"installCyberPolicyGuard(other);",
 			"await runInModelCallScope(mine, () => guardModelRequest(model, refused)).catch(() => {});",
 			"const inside = { mine: mine.active, other: other.active };",
-			"mine.end();",
+			"clock = 2000;",
 			"await guardModelRequest(model, refused).catch(() => {});",
 			"const outside = { mine: mine.active, other: other.active };",
 			'const next = await guardModelRequest(model, async () => "sent").catch(error =>',

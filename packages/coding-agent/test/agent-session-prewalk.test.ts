@@ -25,7 +25,6 @@ import {
 	cfgPrewalkInto,
 	cfgRetryBaseDelayMs,
 	cfgRetryFallbackChains,
-	cfgRetryFallbackRevertPolicy,
 } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import type { TuiSlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
@@ -368,7 +367,8 @@ describe("AgentSession prewalk", () => {
 		await task;
 
 		const active = action === "select" ? manual : created.primary;
-		expect(created.session.model?.id).toBe(active.id);
+		if (action === "select") expect(created.session.requestedModel?.id).toBe(manual.id);
+		else expect(created.session.model?.id).toBe(active.id);
 		expect(created.session.configuredThinkingLevel()).toBe(Effort.High);
 		expect(created.session.getPrewalkState()).toBeUndefined();
 		expect(created.nudges.flat()).not.toContain("prewalk-checklist");
@@ -379,6 +379,7 @@ describe("AgentSession prewalk", () => {
 		const boundary = created.requested.length;
 		await created.session.prompt("later task");
 		expect(created.requested.slice(boundary)).toEqual([active.id, active.id]);
+		if (action === "select") expect(created.session.model?.id).toBe(manual.id);
 	});
 
 	it("/new keeps a selection made while the planning model loads instead of restoring over it", async () => {
@@ -445,7 +446,6 @@ describe("AgentSession prewalk", () => {
 		cfgRetryFallbackChains.override(created.settings, {
 			[`${created.target.provider}/${created.target.id}`]: [`${fallback.provider}/${fallback.id}:high`],
 		});
-		cfgRetryFallbackRevertPolicy.override(created.settings, "cooldown-expiry");
 		let now = Date.now();
 		vi.spyOn(Date, "now").mockImplementation(() => now);
 		mockSchedulerWaitWithClock();
@@ -458,7 +458,8 @@ describe("AgentSession prewalk", () => {
 		await created.session.waitForIdle();
 		expect(created.requested.slice(retryBoundary)).toEqual([created.target.id, fallback.id]);
 		expect(created.session.model?.id).toBe(fallback.id);
-		expect(created.session.configuredThinkingLevel()).toBe(Effort.High);
+		// The fallback's `:high` applies to its runs only; the session keeps the requested target's effort.
+		expect(created.session.configuredThinkingLevel()).toBe(Effort.Low);
 
 		now += 240;
 		await created.session.prompt("continue after the primary cooldown");

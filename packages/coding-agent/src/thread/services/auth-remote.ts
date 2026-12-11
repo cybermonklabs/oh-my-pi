@@ -341,7 +341,7 @@ interface RemoteLease {
 
 class RemoteSessions
 	extends remoteClass<AuthStorageProtocol>()(
-		{ pin: "callSync", permits: "callSync", release: "callSync" },
+		{ pin: "callSync", permits: "callSync", permitsIdentity: "callSync", release: "callSync" },
 		"sessions.",
 	)
 	implements SessionsApi

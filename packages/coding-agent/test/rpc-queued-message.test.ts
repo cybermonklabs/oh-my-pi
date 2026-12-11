@@ -158,8 +158,9 @@ describe("RPC queued-message editing", () => {
 			expect(updates.at(-1)?.followUp).toEqual(["second"]);
 			expect((await client.getState()).queuedMessages).toEqual(updates.at(-1)!);
 
-			// Snapshot-string-removal invariant: every chip string in a snapshot, passed back
-			// verbatim to remove_queued_message with its queue, removes that message.
+			// Snapshot-string-removal invariant: every untagged chip string in a snapshot,
+			// passed back verbatim to remove_queued_message with its queue, removes
+			// that message (tagged sendUserInput chips are listed but never removable).
 			const snapshot = (await client.getState()).queuedMessages;
 			for (const queue of ["steering", "followUp"] as const) {
 				for (const text of snapshot[queue]) {

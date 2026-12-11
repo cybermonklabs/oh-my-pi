@@ -35,6 +35,8 @@ import vibeTurnResultTemplate from "../prompts/tools/vibe-turn-result.md" with {
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
+import type { OwnedJobsEnd } from "../session/agent-session-types";
+import { ownedJobsAbortReason, plainTurnAbortReason } from "../session/exit-diagnostics";
 import { SessionManager, SessionPersistenceIndeterminateError } from "../session/session-manager";
 import { defaultSessionStorage, type SessionStorage, sessionTreeStorage } from "../session/session-storage";
 import { getBundledAgent } from "../task/agents";
@@ -106,7 +108,7 @@ export interface VibeParentSession {
 		>;
 	asyncJobManager?: AsyncJobManagerApi;
 	settings: ToolSession["settings"];
-	getActiveModelString?: () => string | undefined;
+	getRequestedModelPatterns?: () => string[] | undefined;
 	getModelString?: () => string | undefined;
 }
 
@@ -123,6 +125,8 @@ interface ResolvedVibeWorker {
 	modelOverride?: string | string[];
 	/** Pre-expansion role alias behind {@link modelOverride}, when the worker agent named one. */
 	modelRole?: string;
+	/** {@link modelOverride} is the parent session's model: no override or agent definition named one. */
+	modelInherited?: true;
 }
 
 interface VibeTurn {
@@ -150,6 +154,8 @@ interface VibeRecord {
 	modelOverride?: string | string[];
 	/** Pre-expansion role alias behind {@link modelOverride}, when the worker agent named one. */
 	modelRole?: string;
+	/** {@link modelOverride} is the parent session's model: no override or agent definition named one. */
+	modelInherited?: true;
 	state: VibeSessionState;
 	createdAt: number;
 	lastActivityAt: number;
@@ -368,14 +374,14 @@ export class VibeSessionRegistry {
 		// Same contract as the task spawn path: the expansion discards the role
 		// alias (`@task`, `@smol`), so patterns and role identity come from one
 		// call — the child's inherited retry-fallback chain is keyed off the role.
-		const { patterns, role } = resolveAgentModelSelection({
+		const { patterns, role, inherited } = resolveAgentModelSelection({
 			settingsOverride: agentModelOverrides[agentName],
 			agentModel: agent.model,
 			settings: session.settings,
-			activeModelPattern: session.getActiveModelString?.(),
+			activeModelPattern: session.getRequestedModelPatterns?.(),
 			fallbackModelPattern: session.getModelString?.(),
 		});
-		return { agent, modelOverride: patterns, modelRole: role };
+		return { agent, modelOverride: patterns, modelRole: role, modelInherited: inherited };
 	}
 
 	async #appendLifecycleEvent(
@@ -613,8 +619,10 @@ export class VibeSessionRegistry {
 		}
 	}
 
-	#trackAgentRelease(id: string, ref: AgentRef, action: "detach" | "release"): TrackedVibeTeardown {
-		return trackVibeTeardown(AgentLifecycleManager.global().release(id, ref), error => {
+	/** Release a worker's session; `end` says how its own jobs end ({@link OwnedJobsEnd}). */
+	#trackAgentRelease(id: string, ref: AgentRef, action: "detach" | "release", end: OwnedJobsEnd): TrackedVibeTeardown {
+		const release = AgentLifecycleManager.global().release(id, ref, { dispose: { ownedJobsEnd: end } });
+		return trackVibeTeardown(release, error => {
 			logger.warn(`vibe: failed to ${action} worker session`, {
 				id,
 				error: error instanceof Error ? error.message : String(error),
@@ -635,8 +643,9 @@ export class VibeSessionRegistry {
 		ref: AgentRef,
 		deadline: number,
 		action: "detach" | "release",
+		end: OwnedJobsEnd,
 	): Promise<void> {
-		const task = this.#trackAgentRelease(id, ref, action);
+		const task = this.#trackAgentRelease(id, ref, action, end);
 		await waitForVibeTeardown([task], deadline);
 		this.#finishAgentRelease(id, ref, task, action);
 	}
@@ -669,12 +678,13 @@ export class VibeSessionRegistry {
 		}
 		if (existing?.status === "aborted" && !existing.session) return;
 		if (existing && !registry.setStatus(id, "aborted", existing)) return;
+		// A terminal worker was killed: its own jobs stop with it.
 		if (existing && teardownDeadline !== undefined) {
-			await this.#releaseRefWithinDeadline(id, existing, teardownDeadline, "release");
+			await this.#releaseRefWithinDeadline(id, existing, teardownDeadline, "release", "stop");
 		} else if (existing && AgentLifecycleManager.global().has(id, existing)) {
-			await AgentLifecycleManager.global().release(id, existing);
+			await AgentLifecycleManager.global().release(id, existing, { dispose: { ownedJobsEnd: "stop" } });
 		} else if (existing?.session) {
-			await existing.session.dispose();
+			await existing.session.dispose({ ownedJobsEnd: "stop" });
 		}
 		const current = registry.get(id);
 		if (current && current !== existing) return;
@@ -767,7 +777,7 @@ export class VibeSessionRegistry {
 				existing.sessionFile === childSessionFile &&
 				(existing.status === "idle" || existing.status === "parked");
 			const blockedByCollision = Boolean(existing && !existingIsResumable);
-			const { agent, modelOverride, modelRole } = this.#resolveWorker(session, spawn.cli);
+			const { agent, modelOverride, modelRole, modelInherited } = this.#resolveWorker(session, spawn.cli);
 			if (!existing) {
 				AgentRegistry.global().register({
 					id: spawn.id,
@@ -790,6 +800,7 @@ export class VibeSessionRegistry {
 				agent,
 				modelOverride,
 				modelRole,
+				modelInherited,
 				state: "idle",
 				createdAt: spawn.createdAt,
 				lastActivityAt: candidate.lastActivityAt,
@@ -824,7 +835,7 @@ export class VibeSessionRegistry {
 			throw new ToolError("Vibe mode has exited; enter Vibe mode again before spawning a worker.");
 		}
 		const manager = this.#manager(session);
-		const { agent, modelOverride, modelRole } = this.#resolveWorker(session, args.cli);
+		const { agent, modelOverride, modelRole, modelInherited } = this.#resolveWorker(session, args.cli);
 		if (!session.agentOutputManager) {
 			session.agentOutputManager = new AgentOutputManager(session.getArtifactsDir ?? (() => null), {
 				settings: session.settings,
@@ -852,6 +863,7 @@ export class VibeSessionRegistry {
 			agent,
 			modelOverride,
 			modelRole,
+			modelInherited,
 			state: "starting",
 			createdAt,
 			lastActivityAt: createdAt,
@@ -1066,8 +1078,18 @@ export class VibeSessionRegistry {
 		return { settled, stillRunning, timedOut: waitEndedByTimeout && settled.length === 0 };
 	}
 
-	/** Detach one parent's process-local workers without tombstoning their persisted conversations. */
-	async suspendScope(scope: VibeOwnerScope, manager?: AsyncJobManagerApi): Promise<number> {
+	/**
+	 * Detach one parent's process-local workers without tombstoning their persisted conversations.
+	 * `end` says how the worker turns it cancels, and the jobs each worker owns, end ({@link OwnedJobsEnd}):
+	 * the parent's teardown and a switch of the parent session both stop them, so `omp --restore` does
+	 * not relaunch a worker turn they interrupt (a vibe turn interrupted by a restart is not resumed).
+	 */
+	async suspendScope(
+		scope: VibeOwnerScope,
+		manager: AsyncJobManagerApi | undefined,
+		end: OwnedJobsEnd,
+	): Promise<number> {
+		const turnAbortReason = ownedJobsAbortReason(end);
 		const records = [...this.#records.values()].filter(record => matchesScope(record, scope));
 		const teardown = records.map(record => ({
 			record,
@@ -1081,12 +1103,12 @@ export class VibeSessionRegistry {
 			record.lastActivityAt = Date.now();
 			record.lastActivity = "suspended for parent-session switch";
 			this.#records.delete(scopeKey(scope, record.id));
-			if (record.turn && manager) manager.cancel(record.turn.jobId, { ownerId: record.ownerId });
+			if (record.turn && manager) manager.cancel(record.turn.jobId, { ownerId: record.ownerId }, turnAbortReason);
 		}
 		const deadline = Date.now() + this.#teardownGraceMs;
 		const cleanup = teardown.map(entry => ({
 			...entry,
-			releaseTask: entry.ref ? this.#trackAgentRelease(entry.record.id, entry.ref, "detach") : undefined,
+			releaseTask: entry.ref ? this.#trackAgentRelease(entry.record.id, entry.ref, "detach", end) : undefined,
 			jobTask: entry.job ? this.#trackJobSettlement(entry.record, entry.job) : undefined,
 		}));
 		await waitForVibeTeardown(
@@ -1100,24 +1122,29 @@ export class VibeSessionRegistry {
 					id: record.id,
 					jobId: job.id,
 				});
-				this.#continueSuspendedCleanup(scope, record, jobTask);
+				this.#continueSuspendedCleanup(scope, record, jobTask, end);
 			}
 			if (this.#records.has(scopeKey(scope, record.id))) continue;
 			const lateRef = this.#registeredAgent(record);
 			if (lateRef && lateRef !== ref) {
-				await this.#releaseRefWithinDeadline(record.id, lateRef, deadline, "detach");
+				await this.#releaseRefWithinDeadline(record.id, lateRef, deadline, "detach", end);
 			}
 		}
 		return records.length;
 	}
 
-	#continueSuspendedCleanup(scope: VibeOwnerScope, record: VibeRecord, jobTask: TrackedVibeTeardown): void {
+	#continueSuspendedCleanup(
+		scope: VibeOwnerScope,
+		record: VibeRecord,
+		jobTask: TrackedVibeTeardown,
+		end: OwnedJobsEnd,
+	): void {
 		void jobTask.promise
 			.then(async () => {
 				if (this.#records.has(scopeKey(scope, record.id))) return;
 				const lateRef = this.#registeredAgent(record);
 				if (!lateRef) return;
-				await this.#releaseRefWithinDeadline(record.id, lateRef, Date.now() + this.#teardownGraceMs, "detach");
+				await this.#releaseRefWithinDeadline(record.id, lateRef, Date.now() + this.#teardownGraceMs, "detach", end);
 			})
 			.catch(error => {
 				logger.warn("vibe: failed to finish suspended worker cleanup", {
@@ -1226,13 +1253,13 @@ export class VibeSessionRegistry {
 		if (record.turn && manager) {
 			const job = manager.getJob(record.turn.jobId);
 			if (job) settlingJobs.add(job);
-			cancelledTurn = manager.cancel(record.turn.jobId, { ownerId: record.ownerId });
+			cancelledTurn = manager.cancel(record.turn.jobId, { ownerId: record.ownerId }, plainTurnAbortReason("stop"));
 		}
 		record.state = "dead";
 		record.lastActivityAt = Date.now();
 		record.lastActivity = "killed";
 		const deadline = teardownDeadline ?? Date.now() + this.#teardownGraceMs;
-		const releaseTask = registered ? this.#trackAgentRelease(record.id, registered, "release") : undefined;
+		const releaseTask = registered ? this.#trackAgentRelease(record.id, registered, "release", "stop") : undefined;
 		const jobCleanup = [...settlingJobs].map(job => ({ job, task: this.#trackJobSettlement(record, job) }));
 		await waitForVibeTeardown(
 			[releaseTask, ...jobCleanup.map(entry => entry.task)].filter(task => task !== undefined),
@@ -1348,7 +1375,8 @@ export class VibeSessionRegistry {
 			detached: true,
 			modelOverride: record.modelOverride,
 			modelRole: record.modelRole,
-			parentActiveModelPattern: session.getActiveModelString?.(),
+			modelInherited: record.modelInherited,
+			parentActiveModelPattern: session.getRequestedModelPatterns?.()?.[0],
 			thinkingLevel: record.agent.thinkingLevel,
 			sessionFile,
 			sessionStorage: record.childStorage,

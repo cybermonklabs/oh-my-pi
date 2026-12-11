@@ -82,7 +82,7 @@ function createRealSession(overrides: Record<string, unknown> = {}): {
 		}),
 		sessionManager,
 		settings: Settings.isolated({ "compaction.enabled": false, ...overrides }),
-		modelRegistry: {} as never,
+		modelRegistry: { find: () => undefined, selectorSuppression: () => undefined } as never,
 	});
 	return { session, sessionManager };
 }

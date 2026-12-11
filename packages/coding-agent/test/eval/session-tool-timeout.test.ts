@@ -1,18 +1,28 @@
 import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { AsyncJobManager } from "../../src/async";
+import { turnAbortKind } from "../../src/session/exit-diagnostics";
+import { USER_INTERRUPT_LABEL } from "../../src/session/messages";
 import { EvalTool } from "../../src/tools/eval";
 import { evalToolSandbox, PYTHON_INTEGRATION } from "../helpers/codingagen-11";
 
 const sandbox = evalToolSandbox("eval-session-tool-timeout");
 
-/** A tool whose work stays in flight until the call is aborted. */
-function pendingTool(name: string): { tool: AgentTool; started: Promise<void>; aborted: () => boolean } {
+/** A tool whose work stays in flight until its caller aborts. */
+function pendingTool(name: string): {
+	tool: AgentTool;
+	started: Promise<void>;
+	aborted: () => boolean;
+	abortReason: Promise<unknown>;
+} {
 	const started = Promise.withResolvers<void>();
+	const abortReason = Promise.withResolvers<unknown>();
 	let aborted = false;
 	return {
 		started: started.promise,
 		aborted: () => aborted,
+		abortReason: abortReason.promise,
 		tool: {
 			name,
 			label: name,
@@ -22,6 +32,7 @@ function pendingTool(name: string): { tool: AgentTool; started: Promise<void>; a
 				const result = Promise.withResolvers<AgentToolResult>();
 				const onAbort = () => {
 					aborted = true;
+					abortReason.resolve(signal?.reason);
 					result.reject(signal?.reason);
 				};
 				if (signal?.aborted) onAbort();
@@ -64,4 +75,34 @@ describe("eval delegated session tools", () => {
 			15_000,
 		);
 	}
+});
+
+describe("eval delegated session tools in an auto-backgrounded cell", () => {
+	it("js: a stop of the turn while the cell runs in the foreground stops its tool.task", async () => {
+		// If this regresses, the eval tool cancels the cell's foreground job with the platform's unmarked reason,
+		// which a sync subagent the cell started reads as a cut-off: `omp --restore` relaunches work the turn stopped.
+		const delegated = pendingTool("task");
+		const manager = new AsyncJobManager({});
+		try {
+			const session = sandbox.session(
+				{ "async.enabled": false, "eval.autoProvision": false, "eval.autoBackground.enabled": true },
+				{ getToolByName: name => (name === "task" ? delegated.tool : undefined), asyncJobManager: manager },
+			);
+			const evalTool = new EvalTool(session);
+			await evalTool.execute("warmup", { language: "js", code: "print('ready')", timeout: 0 });
+			const controller = new AbortController();
+			const pending = evalTool.execute(
+				"stop-delegated-work",
+				{ language: "js", code: "print(await tool.task({}))", timeout: 0 },
+				controller.signal,
+			);
+
+			await delegated.started;
+			controller.abort(USER_INTERRUPT_LABEL);
+			await expect(pending).rejects.toThrow();
+			expect(turnAbortKind(await delegated.abortReason)).toBe("stop");
+		} finally {
+			await manager.dispose();
+		}
+	}, 15_000);
 });

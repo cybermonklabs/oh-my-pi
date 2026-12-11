@@ -119,6 +119,7 @@ async function restoreInterruptedChild(
 							model: `mock/${SPAWN_MODEL}`,
 							prewalk: undefined,
 							perCallModel: false,
+							exclusiveRetryFallbackRole: undefined,
 							keepTodo: false,
 							settings: { layers: { global: {}, overrides: {}, derived: true }, rootThresholds: undefined },
 							mountedToolNames: [],

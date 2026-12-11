@@ -2,7 +2,7 @@ import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Effort, Model } from "@oh-my-pi/pi-ai";
 import type { ModelRegistry } from "../config/model-registry";
 import { cfgModelRoles } from "../config/model-settings";
-import { formatModelSelectorValue, parseModelString } from "../config/model-selector";
+import { formatModelSelectorValue, MAX_THINKING_SUFFIX_OPTIONS, parseModelString } from "../config/model-selector";
 import { formatModelString, formatModelStringWithRouting } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import {
@@ -19,14 +19,11 @@ import {
 	revisionSpellingKey,
 } from "../config/model-resolver";
 import { getRoleInfo, isKindRole } from "../config/model-roles";
-
-import { cfgRetryFallbackChains, cfgRetryFallbackRevertPolicy, type RetrySettings } from "./settings";
+import { MODEL_CANDIDATES_ENTRY_TYPE, type SessionEntry } from "./session-entries";
+import { cfgRetryFallbackChains, type RetrySettings } from "./settings";
 
 /** Configured fallback chains keyed by role or model selector. */
 export type RetryFallbackChains = Record<string, string[]>;
-
-/** Policy controlling restoration of a fallback chain's primary model. */
-export type RetryFallbackRevertPolicy = "never" | "cooldown-expiry";
 
 /**
  * Parsed model selector used by retry fallback resolution. `thinkingLevel`
@@ -217,6 +214,11 @@ export interface RetryFallbackRole {
 	primary: string;
 	/** Fallback selectors walked after the primary; empty explicitly disables fallbacks. */
 	chain: string[];
+	/**
+	 * The session's own model walks this chain and no other (`exclusiveRetryFallbackRole`). Settings
+	 * cannot hold it, so installing the role ignores it; `session_init` stores it for cold revival.
+	 */
+	exclusive?: true;
 }
 
 /** Reads the primary and chain installed for `role`, including an explicitly empty chain. */
@@ -230,7 +232,10 @@ export function getRetryFallbackRole(settings: Settings, role: string): RetryFal
 /**
  * Assigns `role` its primary and installs its chain ahead of every configured
  * chain, so another role assigned the same model cannot capture its routing.
- * Overrides are session-scoped: nothing is written to the user's config.
+ * Overrides are scoped to `settings`: nothing is written to the user's config.
+ * Only a spawn's own `subagent:<id>` role goes here, in the spawn's own overlay,
+ * whose revival contract records it; a `Settings` that sessions share takes no
+ * session's candidates ({@link ModelCandidates}).
  */
 export function installRetryFallbackRole(
 	settings: Settings,
@@ -251,6 +256,67 @@ export function installRetryFallbackRole(
 		if (key !== role) fallbackChains[key] = existingChains[key];
 	}
 	cfgRetryFallbackChains.override(settings, fallbackChains);
+}
+
+/**
+ * The candidates a list gave a session's requested model, which belong to that session alone: the role its model
+ * change records (`session:list`, a spawn's `subagent:<id>`), or the chain key a default role's model without a
+ * key was started under (`default`, the model's own key), whose configured chain they replace in the session; the
+ * requested model (`primary`); the list's later models (`chain`: the role's chain, or the entries of the default
+ * role's chain within the `enabledModels` scope); and the candidates after the requested model's own chain
+ * (`tail`: a spawn's default chain, the parent's model). The session keeps them (`TurnRecovery.modelCandidates`),
+ * never a `Settings` another session may share, and a {@link MODEL_CANDIDATES_ENTRY_TYPE} entry keeps them for a
+ * resume, a session switch and a revive.
+ */
+export interface ModelCandidates {
+	role: string;
+	primary: string;
+	chain: string[];
+	tail: string[];
+}
+
+/**
+ * The latest list candidates `branch` records, if any. Pass the branch the session restores (`getBranch`), never
+ * every entry of its file: a sibling branch's list belongs to another conversation.
+ */
+export function readModelCandidatesEntry(branch: readonly SessionEntry[]): ModelCandidates | undefined {
+	const selectors = (value: unknown): value is string[] =>
+		Array.isArray(value) && value.every(selector => typeof selector === "string");
+	for (let index = branch.length - 1; index >= 0; index--) {
+		const entry = branch[index];
+		if (entry.type !== "custom" || entry.customType !== MODEL_CANDIDATES_ENTRY_TYPE) continue;
+		const data = entry.data as Partial<ModelCandidates> | undefined;
+		if (typeof data?.role === "string" && typeof data.primary === "string" && selectors(data.chain)) {
+			return {
+				role: data.role,
+				primary: data.primary,
+				chain: data.chain,
+				tail: selectors(data.tail) ? data.tail : [],
+			};
+		}
+		return undefined;
+	}
+	return undefined;
+}
+
+/**
+ * Whether `candidates` are `model`'s: their requested model is `model`'s route, spelled as it is or with an effort
+ * suffix, `:max` and `:auto` included. A suffix-shaped tail of a model id the catalog holds is that model's id,
+ * not an effort. A caller that names the transcript's requested model (a revive, an explicit model equal to it)
+ * keeps its candidates.
+ */
+export function areCandidatesOf(
+	candidates: ModelCandidates,
+	model: Model,
+	modelLookup: Pick<ModelRegistry, "find">,
+): boolean {
+	const route = formatModelStringWithRouting(model);
+	if (candidates.primary === route) return true;
+	const parsed = parseModelString(candidates.primary, {
+		...MAX_THINKING_SUFFIX_OPTIONS,
+		isLiteralModelId: (provider, id) => modelLookup.find(provider, id) !== undefined,
+	});
+	return parsed !== undefined && `${parsed.provider}/${parsed.id}` === route;
 }
 
 /**
@@ -376,11 +442,6 @@ export function validateRetryFallbackChains(
 			}
 		}
 	}
-}
-
-/** Returns the configured fallback-primary restoration policy. */
-export function getRetryFallbackRevertPolicy(settings: Settings): RetryFallbackRevertPolicy {
-	return cfgRetryFallbackRevertPolicy.get(settings) === "never" ? "never" : "cooldown-expiry";
 }
 
 /** Whether `retry.fallbackOn` lets a failure walk the fallback chain. */

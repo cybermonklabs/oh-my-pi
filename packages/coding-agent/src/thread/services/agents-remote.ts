@@ -11,7 +11,11 @@
  */
 import { logger } from "@oh-my-pi/pi-utils";
 import type { AgentAwaitsApi } from "../../registry/agent-awaits";
-import type { AgentLifecycleApi, PersistedSubagentReviverFactory } from "../../registry/agent-lifecycle";
+import type {
+	AgentLifecycleApi,
+	AgentLifecycleDisposeOptions,
+	PersistedSubagentReviverFactory,
+} from "../../registry/agent-lifecycle";
 import type { AgentRegistryApi, RegistryEvent, RegistryListener } from "../../registry/agent-registry";
 import type { IrcBusApi } from "../../irc/bus";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
@@ -128,6 +132,8 @@ export class RemoteAgentLifecycle
 		has: "callSync",
 		reclaimDeadCorpse: "call",
 		isParking: "callSync",
+		isReleasing: "callSync",
+		whenReleased: "call",
 		park: "call",
 		ensureLive: "call",
 		release: "call",
@@ -150,8 +156,13 @@ export class RemoteAgentLifecycle
 		return registry instanceof RemoteAgentRegistry && this.#remote.callSync("manages", registry);
 	}
 
-	dispose(_deadlineAt?: number): Promise<void> {
+	dispose(_options?: AgentLifecycleDisposeOptions): Promise<void> {
 		return Promise.reject(new Error("The agent lifecycle is torn down by the main thread"));
+	}
+
+	/** Main's lifecycle releases the agents under `ancestorId` (a helper session hosted here that ends). */
+	releaseUnder(ancestorId: string, options?: AgentLifecycleDisposeOptions): Promise<void> {
+		return this.#remote.call("releaseUnder", ancestorId, options);
 	}
 }
 

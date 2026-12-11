@@ -9,6 +9,7 @@ import {
 import { buildAsyncResultBatchMessage } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
 import { YieldQueue, yieldQueueStaleMessage } from "@oh-my-pi/pi-coding-agent/session/yield-queue";
 import { logger } from "@oh-my-pi/pi-utils";
+import { plainTurnAbortReason } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 
 async function waitForCondition(predicate: () => boolean): Promise<void> {
 	const deadline = Date.now() + 2_000;
@@ -306,8 +307,10 @@ describe("AsyncJobManager", () => {
 			{ ownerId: "owner" },
 		);
 
-		const reap = await manager.cancelAndReapOwnerJobs("owner", Date.now());
-		expect(reap).toMatchObject({ settled: false, pendingJobIds: [jobId] });
+		const reap = await manager.cancelAndReapOwnerJobs("owner", Date.now(), plainTurnAbortReason("stop"));
+
+		expect(reap.settled).toBe(false);
+		expect(reap.pendingJobIds).toEqual([jobId]);
 		expect(manager.getJob(jobId)?.status).toBe("cancelled");
 
 		release.resolve();
@@ -332,8 +335,9 @@ describe("AsyncJobManager", () => {
 			if (kind === "single") manager.cancel(jobId);
 			else manager.cancelAll({ ownerId: "owner" });
 			vi.advanceTimersByTime(50);
-			const reap = await manager.cancelAndReapOwnerJobs("owner", Date.now());
-			expect(reap).toMatchObject({ settled: false, pendingJobIds: [jobId] });
+			const reap = await manager.cancelAndReapOwnerJobs("owner", Date.now(), plainTurnAbortReason("stop"));
+			expect(reap.settled).toBe(false);
+			expect(reap.pendingJobIds).toEqual([jobId]);
 			release.resolve();
 			await reap.completion;
 			expect(manager.getJob(jobId)?.resultText).toBe("cleanup finished");
@@ -770,7 +774,7 @@ describe("AsyncJobManager", () => {
 		await manager.getJob(done)?.promise;
 
 		expect(manager.transferJobs([build, done, "missing"], "Main")).toEqual([build]);
-		const reap = await manager.cancelAndReapOwnerJobs("Sub", Date.now() + 500);
+		const reap = await manager.cancelAndReapOwnerJobs("Sub", Date.now() + 500, plainTurnAbortReason("stop"));
 		expect(reap.settled).toBe(true);
 		expect(manager.getJob(build)?.status).toBe("running");
 		expect(manager.getRunningJobs({ ownerId: "Main" }).map(job => job.id)).toEqual([build]);

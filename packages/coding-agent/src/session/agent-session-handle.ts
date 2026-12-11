@@ -139,6 +139,8 @@ export interface AgentSessionHandle {
 	readonly sessionFile: string | undefined;
 	/** Current model, when selected. */
 	readonly model: Model | undefined;
+	/** The model the session asked for; `model` is the route serving its runs. */
+	readonly requestedModel: Model | undefined;
 	/** Effective thinking level applied to the agent. */
 	readonly thinkingLevel: ThinkingLevel | undefined;
 	/** Model actually serving requests when a fallback is active. */
@@ -175,6 +177,8 @@ export interface AgentSessionHandle {
 	abort(options?: {
 		goalReason?: "interrupted" | "internal";
 		reason?: string;
+		/** The session is going away: a turn waiting to retry is cut off for `omp --restore`, not stopped. */
+		cutOff?: boolean;
 		preserveCompaction?: boolean;
 		deliverQueuedMessages?: boolean;
 		detachTools?: boolean;
