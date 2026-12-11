@@ -4429,3 +4429,351 @@ describe("a host session whose prompt build stamps no memory read", () => {
 		},
 	);
 });
+
+describe("recursive compaction refusal-record retirement", () => {
+	let tempDir: TempDir;
+	let authStorage: AuthStorage;
+	let session: AgentSession | undefined;
+
+	beforeEach(() => {
+		tempDir = TempDir.createSync("@pi-recursive-compaction-refusal-");
+		authStorage = createInMemoryAuthStorage();
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		vi.spyOn(localBackend, "start").mockImplementation(() => {});
+	});
+
+	afterEach(async () => {
+		try {
+			await session?.dispose();
+		} finally {
+			session = undefined;
+			vi.restoreAllMocks();
+			authStorage.close();
+			await tempDir.remove();
+		}
+	});
+
+	type Path =
+		| "direct"
+		| "manual fallback"
+		| "shake fallback"
+		| "empty handoff"
+		| "snapcompact blocker"
+		| "no reduction"
+		| "failed handoff";
+	type Refusal = "optional summary" | "primary (control)";
+
+	async function createRecursiveSession(route: Path, kind: Refusal) {
+		const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!bundled) throw new Error("Expected the bundled Anthropic model");
+		const modelRegistry = new ModelRegistry(authStorage);
+		const methods =
+			route === "direct"
+				? ["soft"]
+				: route === "manual fallback" || route === "snapcompact blocker"
+					? ["snapcompact", "soft"]
+					: route === "shake fallback"
+						? ["snapcompact", "shake", "soft"]
+						: route === "failed handoff"
+							? ["snapcompact", "handoff", "soft"]
+							: ["handoff", "soft"];
+		const originals: unknown[] = [];
+		const refuse = publication.refuseMemoryRequest;
+		vi.spyOn(publication, "refuseMemoryRequest").mockImplementation(onRefusal => {
+			const error = refuse(onRefusal);
+			originals.push(error);
+			return error;
+		});
+		let compacting = false;
+		let currentAction = route === "direct" || route === "manual fallback" ? "context-full" : "";
+		let refused = false;
+		const requests: string[] = [];
+		let thresholdTurn = false;
+		const mock = createMockModel({
+			handler: () => {
+				if (compacting && currentAction === "handoff") {
+					if (route === "failed handoff") throw new Error("genuine first handoff failure");
+					return { content: [route === "empty handoff" ? " \n " : "oversized handoff ".repeat(20_000)] };
+				}
+				if (thresholdTurn) {
+					thresholdTurn = false;
+					return { content: ["## Goal\n\nKeep the current task."], usage: { input: 25_000 } };
+				}
+				return { content: ["## Goal\n\nKeep the current task."] };
+			},
+		});
+		const factory = settingsStream.createSettingsAwareStreamFn;
+		vi.spyOn(settingsStream, "createSettingsAwareStreamFn").mockImplementation((settings, _base, slow) =>
+			factory(
+				settings,
+				async (model, context, options) => {
+					if (
+						compacting &&
+						currentAction === "context-full" &&
+						!refused &&
+						(kind === "primary (control)" || options?.disableReasoning === true)
+					) {
+						refused = true;
+						if (!session) throw new Error("Expected the live compaction session");
+						await localBackend.clear(tempDir.path(), tempDir.path(), session);
+					}
+					await dispatchWhenOpen(
+						options?.beforeDispatch,
+						options?.signal,
+						() => {
+							reportDispatch(options?.beforeDispatch);
+							requests.push(JSON.stringify(context));
+						},
+						undefined,
+						options?.onDispatchRefusal,
+					);
+					return mock.stream(model, context, options);
+				},
+				slow,
+			),
+		);
+		const genuine = new Error("genuine post-primary commit failure");
+		const notificationFailure = new Error("genuine recursive notification failure");
+		let failNotification = false;
+		const extensions: ExtensionFactory[] = [
+			pi => {
+				pi.on("auto_compaction_end", event => {
+					if (
+						failNotification &&
+						(event.aborted ||
+							event.errorMessage?.includes(genuine.message) ||
+							event.errorMessage?.includes(MEMORY_REFUSAL))
+					) {
+						throw new Error("automatic end handler failed");
+					}
+				});
+			},
+		];
+		const settings = Settings.isolated({
+			"async.enabled": false,
+			"advisor.enabled": false,
+			"memory.backend": "local",
+			"compaction.enabled": true,
+			"compaction.asyncEnabled": false,
+			"compaction.methodOrder": methods,
+			"compaction.keepRecentTokens": 60,
+			"compaction.autoContinue": false,
+			"compaction.handoffSaveToDisk": false,
+			...(route === "shake fallback" ? { "compaction.thresholdTokens": 20_000 } : {}),
+			"contextPromotion.enabled": false,
+			"retry.enabled": false,
+		});
+		await settings.reloadForCwd(tempDir.path());
+		const result = await createAgentSession({
+			cwd: tempDir.path(),
+			agentDir: tempDir.path(),
+			sessionManager: SessionManager.inMemory(tempDir.path()),
+			agentRegistry: new AgentRegistry(),
+			authStorage,
+			modelRegistry,
+			settings,
+			model: bundled,
+			extensions,
+			disableExtensionDiscovery: true,
+			skills: [],
+			contextFiles: [],
+			workspaceTree: {
+				rootPath: tempDir.path(),
+				rendered: "",
+				truncated: false,
+				totalLines: 0,
+				agentsMdFiles: [],
+			},
+			promptTemplates: [],
+			slashCommands: [],
+			enableMCP: false,
+			enableLsp: false,
+		});
+		session = result.session;
+		const advised = result.session;
+		const source =
+			route === "manual fallback" ||
+			route === "snapcompact blocker" ||
+			route === "shake fallback" ||
+			route === "failed handoff"
+				? "\uE000\uE001\uE002\uE003\uE004\uE005\uE006\uE007\uE008\uE009 ".repeat(200)
+				: "A source conversation for recursive compaction. ".repeat(100);
+		await advised.prompt(source);
+		if (route !== "shake fallback") await advised.prompt("Keep the latest turn.");
+		const ends: Array<{ type: string; action?: string; aborted: boolean; errorMessage?: string }> = [];
+		const starts: string[] = [];
+		const notices: string[] = [];
+		advised.subscribe(event => {
+			if (event.type === "auto_compaction_start") {
+				currentAction = event.action;
+				starts.push(event.action);
+			} else if (event.type === "auto_compaction_end" || event.type === "manual_compaction_end") {
+				ends.push({
+					type: event.type,
+					action: event.type === "auto_compaction_end" ? event.action : undefined,
+					aborted: event.aborted,
+					errorMessage: event.errorMessage,
+				});
+			} else if (event.type === "notice") {
+				notices.push(event.message);
+			}
+		});
+		return {
+			advised,
+			originals,
+			requests,
+			ends,
+			starts,
+			notices,
+			genuine,
+			notificationFailure,
+			armThreshold: () => {
+				thresholdTurn = true;
+			},
+			start: () => {
+				compacting = true;
+			},
+			stop: () => {
+				compacting = false;
+				failNotification = false;
+			},
+			failNotifications: () => {
+				failNotification = true;
+			},
+		};
+	}
+
+	async function expectUsableAfter(advised: AgentSession, requests: string[]): Promise<void> {
+		const before = requests.length;
+		const later = "A usable turn after recursive compaction.";
+		await advised.prompt(later);
+		expect(
+			requests
+				.slice(before)
+				.flatMap(request => userTextsIn((JSON.parse(request) as Context).messages))
+				.filter(text => text === later),
+		).toEqual([later]);
+		expect(advised.messages.at(-1)).toMatchObject({
+			role: "assistant",
+			stopReason: "stop",
+			content: [{ type: "text", text: "## Goal\n\nKeep the current task." }],
+		});
+	}
+
+	describe.each(["direct", "manual fallback"] as const)("manual %s", route => {
+		it.each(["optional summary", "primary (control)"] as const)(
+			"reports the pre-commit cancellation rather than a retired %s refusal",
+			async kind => {
+				const fixture = await createRecursiveSession(route, kind);
+				const { advised, originals, requests, ends } = fixture;
+				const cancelled = new Error("cancelled after the primary resolved");
+				let cancelledAtBoundary = false;
+				const unregister = logger.registerLogSink(event => {
+					if (event.message !== "Compaction short summary skipped") return;
+					cancelledAtBoundary = true;
+					advised.abortCompaction(cancelled);
+				});
+				const errors: Error[] = [];
+				try {
+					fixture.start();
+					const outcome = await advised.compact(undefined, { onError: error => errors.push(error) }).then(
+						result => ({ result }),
+						error => ({ error }),
+					);
+					expect(originals).toHaveLength(1);
+					if (kind === "primary (control)") {
+						expect(outcome).toEqual({ error: originals[0] });
+						expect(errors).toEqual([originals[0]]);
+						expect(cancelledAtBoundary).toBe(false);
+						expect(ends.at(-1)).toMatchObject({
+							aborted: false,
+							errorMessage: expect.stringContaining(MEMORY_REFUSAL),
+						});
+					} else {
+						expect(cancelledAtBoundary).toBe(true);
+						expect(outcome).toMatchObject({ error: { name: "CompactionCancelledError", cause: cancelled } });
+						expect(ends.at(-1)).toMatchObject({ aborted: true });
+						expect(ends.at(-1)?.errorMessage).not.toContain(MEMORY_REFUSAL);
+						expect(errors).toHaveLength(1);
+						expect(errors[0]).toMatchObject({ name: "CompactionCancelledError", cause: cancelled });
+					}
+					expect(advised.isCompacting).toBe(false);
+					fixture.stop();
+					await expectUsableAfter(advised, requests);
+				} finally {
+					unregister();
+				}
+			},
+		);
+	});
+
+	describe.each(["shake fallback", "empty handoff", "snapcompact blocker", "no reduction", "failed handoff"] as const)(
+		"automatic %s",
+		route => {
+			it.each(["optional summary", "primary (control)"] as const)(
+				"keeps the notification outcome separate from a %s refusal",
+				async kind => {
+					const fixture = await createRecursiveSession(route, kind);
+					const { advised, originals, requests, ends, starts, notices, genuine, notificationFailure } = fixture;
+					const append = vi.spyOn(advised.sessionManager, "appendCompaction").mockImplementation(() => {
+						throw genuine;
+					});
+					const runner = advised.extensionRunner;
+					if (!runner) throw new Error("Expected the real extension runner");
+					const observed: string[] = [];
+					const unsubscribe = runner.onError(event => {
+						if (event.event !== "auto_compaction_end") return;
+						observed.push(event.error);
+						throw notificationFailure;
+					});
+					try {
+						fixture.start();
+						fixture.failNotifications();
+						if (route === "shake fallback") {
+							fixture.armThreshold();
+							await advised.prompt("Trigger threshold shake fallback.");
+							await advised.waitForIdle();
+							expect(starts).toEqual(["snapcompact", "shake", "context-full"]);
+							expect(originals.length).toBeGreaterThanOrEqual(1);
+							if (kind === "optional summary") expect(originals).toHaveLength(1);
+							expect(observed.length).toBeGreaterThan(0);
+							const expectedNotice = kind === "primary (control)" ? MEMORY_REFUSAL : notificationFailure.message;
+							expect(notices.some(message => message.includes(expectedNotice))).toBe(true);
+							if (kind === "optional summary") {
+								expect(notices.some(message => message.includes(MEMORY_REFUSAL))).toBe(false);
+								expect(ends.some(event => event.errorMessage?.includes(genuine.message))).toBe(true);
+								expect(ends.some(event => event.errorMessage?.includes(MEMORY_REFUSAL))).toBe(false);
+							} else {
+								expect(ends.some(event => event.errorMessage?.includes(MEMORY_REFUSAL))).toBe(true);
+								expect(append).not.toHaveBeenCalled();
+							}
+						} else {
+							const outcome = await advised.runIdleCompaction().then(
+								() => ({ rejected: false, error: undefined }),
+								error => ({ rejected: true, error }),
+							);
+							expect(starts.at(-1)).toBe("context-full");
+							expect(originals).toHaveLength(1);
+							expect(outcome.rejected).toBe(true);
+							expect(outcome.error).toBe(kind === "primary (control)" ? originals[0] : notificationFailure);
+							expect(observed.length).toBeGreaterThan(0);
+							if (kind === "optional summary") {
+								expect(ends.some(event => event.errorMessage?.includes(genuine.message))).toBe(true);
+								expect(ends.some(event => event.errorMessage?.includes(MEMORY_REFUSAL))).toBe(false);
+							} else {
+								expect(ends.some(event => event.errorMessage?.includes(MEMORY_REFUSAL))).toBe(true);
+								expect(append).not.toHaveBeenCalled();
+							}
+						}
+						expect(advised.isCompacting).toBe(false);
+						append.mockRestore();
+						fixture.stop();
+						await expectUsableAfter(advised, requests);
+					} finally {
+						unsubscribe();
+					}
+				},
+			);
+		},
+	);
+});

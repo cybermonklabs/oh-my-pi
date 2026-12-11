@@ -86,6 +86,8 @@ describe("async speculative compaction", () => {
 				focus: string,
 				options?: { autoTriggered?: boolean; signal?: AbortSignal },
 			) => Promise<{ document: string } | undefined>;
+			prepareMemoryRequest?: SessionMaintenanceHost["prepareMemoryRequest"];
+			onSessionEvent?: (event: { type: string; aborted?: boolean; errorMessage?: string }) => void;
 			settings?: Record<string, unknown>;
 		} = {},
 	): SessionMaintenance {
@@ -108,8 +110,9 @@ describe("async speculative compaction", () => {
 			sessionManager,
 			settings,
 			// No clear runs in these cases: the admission holds only the request's own cancellation.
-			prepareMemoryRequest: async (signal?: AbortSignal) =>
-				Object.assign(() => signal?.throwIfAborted(), { isClosed: () => false }),
+			prepareMemoryRequest:
+				options.prepareMemoryRequest ??
+				(async (signal?: AbortSignal) => Object.assign(() => signal?.throwIfAborted(), { isClosed: () => false })),
 			modelRegistry,
 			extensionRunner: undefined,
 			sideStreamFn: async () => {
@@ -132,8 +135,9 @@ describe("async speculative compaction", () => {
 			planReferencePath: () => "",
 			nonMessageTokenSource: () => ({}),
 			memoryBackendSession: () => undefined,
-			emitSessionEvent: async (event: { type: string }) => {
+			emitSessionEvent: async (event: { type: string; aborted?: boolean; errorMessage?: string }) => {
 				events.push(event.type);
+				options.onSessionEvent?.(event);
 			},
 			emitNotice: () => {},
 			scheduleAgentContinue: () => {},
@@ -1208,6 +1212,55 @@ describe("async speculative compaction", () => {
 		expect(entry?.type === "compaction" ? entry.summary : undefined).toContain("handoff plan 1");
 		expect(entry?.type === "compaction" ? entry.tokensAfter : undefined).toBe(
 			agent.tokenizer.countMessages(convertToLlm(agent.state.messages), { excludeEncryptedReasoning: true }),
+		);
+	});
+
+	describe("manual compaction recorded refusal display", () => {
+		const refusals: Array<[string, () => unknown, string, string]> = [
+			["an Error", () => new Error("manual memory refused"), "manual memory refused", "manual memory refused"],
+			["a string", () => "manual memory refused", "manual memory refused", "manual memory refused"],
+			["undefined", () => undefined, "undefined", "Compaction failed"],
+			["a null-prototype value", () => Object.create(null), "compaction failed", "compaction failed"],
+			[
+				"a value whose toString throws",
+				() => ({
+					toString() {
+						throw new Error("manual refusal conversion failed");
+					},
+				}),
+				"compaction failed",
+				"compaction failed",
+			],
+		];
+
+		it.each(refusals)(
+			"keeps %s without throwing during manual catch or end projection",
+			async (_name, makeRefusal, callbackMessage, endMessage) => {
+				const refusal = makeRefusal();
+				const lifecycle: Array<{ type: string; aborted?: boolean; errorMessage?: string }> = [];
+				maintenance = createMaintenance({
+					asyncEnabled: false,
+					methodOrder: ["soft"],
+					prepareMemoryRequest: async (_signal, onRefusal) => {
+						onRefusal?.(refusal);
+						throw new Error("transport cleanup failed after refusal");
+					},
+					onSessionEvent: event => {
+						if (event.type === "manual_compaction_end") lifecycle.push(event);
+					},
+				});
+				const callbackErrors: Error[] = [];
+				const outcome = await maintenance.compact(undefined, { onError: error => callbackErrors.push(error) }).then(
+					result => ({ rejected: false, result, error: undefined }),
+					error => ({ rejected: true, result: undefined, error }),
+				);
+				expect(outcome.rejected).toBe(true);
+				expect(outcome.error).toBe(refusal);
+				expect(callbackErrors).toHaveLength(1);
+				expect(callbackErrors[0]?.message).toBe(callbackMessage);
+				expect(lifecycle).toEqual([{ type: "manual_compaction_end", aborted: false, errorMessage: endMessage }]);
+				expect(maintenance.isCompacting).toBe(false);
+			},
 		);
 	});
 });

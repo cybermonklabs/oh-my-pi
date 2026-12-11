@@ -10,7 +10,13 @@
  */
 import { describe, expect, test } from "bun:test";
 import type { Api, DispatchHold, FetchImpl, Model, TransportWrapper } from "@oh-my-pi/pi-ai/types";
-import { dispatchWhenOpen, holdBeforeDispatch } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
+import {
+	dispatchWhenOpen,
+	holdBeforeDispatch,
+	recordDispatchRefusal,
+	reportDispatch,
+	tellRefusal,
+} from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { transportFetch, withoutDispatchHold } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 
 const ENDPOINT = "https://example.invalid/v1/messages";
@@ -451,4 +457,97 @@ describe("unheld transport", () => {
 		expect(builds).toBe(1);
 		expect(calls).toEqual(["request"]);
 	});
+});
+
+describe("dispatch observer failures", () => {
+	const failures: Array<[string, () => unknown]> = [
+		["an Error", () => new Error("observer failed")],
+		["a null-prototype value", () => Object.create(null)],
+		[
+			"a value whose toString throws",
+			() => ({
+				toString() {
+					throw new Error("observer conversion failed");
+				},
+			}),
+		],
+	];
+
+	test.each(failures)("keeps a recorded refusal when its listener throws %s", (_name, makeFailure) => {
+		const refusal = new Error("request refused");
+		const failure = makeFailure();
+		const record = recordDispatchRefusal(undefined, () => {
+			throw failure;
+		});
+		let escaped: unknown;
+		try {
+			record.refuse(refusal);
+		} catch (error) {
+			escaped = error;
+		}
+		expect({ escaped, refusal: record.refusal?.error }).toEqual({ escaped: undefined, refusal });
+		expect(record.outcome(new Error("later cleanup failure"))).toBe(refusal);
+	});
+
+	test.each(failures)(
+		"tells the later refusal owner when an earlier listener throws %s",
+		async (_name, makeFailure) => {
+			const refusal = new Error("request refused");
+			const failure = makeFailure();
+			const later = recordDispatchRefusal(undefined);
+			const earlier = recordDispatchRefusal(
+				undefined,
+				tellRefusal(() => {
+					throw failure;
+				}, later.refuse),
+			);
+			let sends = 0;
+			const outcome = await dispatchWhenOpen(
+				() => {
+					throw refusal;
+				},
+				undefined,
+				() => {
+					sends++;
+				},
+				undefined,
+				earlier.refuse,
+			).then(
+				() => ({ rejected: false, error: undefined }),
+				error => ({ rejected: true, error }),
+			);
+			expect(later.refusal?.error).toBe(refusal);
+			expect(earlier.refusal?.error).toBe(refusal);
+			expect(outcome).toEqual({ rejected: true, error: refusal });
+			expect(sends).toBe(0);
+		},
+	);
+
+	test.each(failures)(
+		"reports dispatch to the later hold when an earlier observer throws %s",
+		async (_name, makeFailure) => {
+			const failure = makeFailure();
+			const reported: number[] = [];
+			let sends = 0;
+			const holds: DispatchHold[] = [
+				Object.assign(() => {}, {
+					onDispatch: () => {
+						throw failure;
+					},
+				}),
+				Object.assign(() => {}, { onDispatch: (at?: number) => reported.push(at ?? -1) }),
+			];
+			const outcome = await dispatchWhenOpen(holds, undefined, () => {
+				sends++;
+				reportDispatch(holds, 123);
+				return "sent";
+			}).then(
+				result => ({ result }),
+				error => ({ error }),
+			);
+			expect(reported).toEqual([123]);
+			expect(outcome).toEqual({ result: "sent" });
+			expect(sends).toBe(1);
+		},
+	);
 });

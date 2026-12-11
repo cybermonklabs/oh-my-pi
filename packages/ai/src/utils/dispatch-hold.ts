@@ -133,7 +133,7 @@ export function reportDispatch(hold: DispatchHold | readonly DispatchHold[] | un
 			held.onDispatch?.(dispatchedAt);
 		} catch (error) {
 			logger.warn("Dispatch hold's onDispatch threw after its request went out", {
-				error: error instanceof Error ? error.message : String(error),
+				error,
 			});
 		}
 	}
@@ -208,7 +208,7 @@ export function tellListener(listener: ((error: unknown) => void) | undefined, e
 		listener(error);
 	} catch (listenerError) {
 		logger.warn("Dispatch refusal listener threw", {
-			error: listenerError instanceof Error ? listenerError.message : String(listenerError),
+			error: listenerError,
 		});
 	}
 }

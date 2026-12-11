@@ -1572,4 +1572,176 @@ describe("AgentSession handoff", () => {
 		const result = await session.handoff(undefined, { autoTriggered: true });
 		expect(result).toBeUndefined();
 	});
+
+	describe("recorded refusal display through the public side stream", () => {
+		async function configureSideStream(
+			sideStreamFn: StreamFn,
+			failNotification: () => boolean = () => false,
+			speculative = false,
+		) {
+			await session.dispose();
+			const file = sessionManager.getSessionFile();
+			if (!file) throw new Error("Expected a persisted session");
+			sessionManager = await SessionManager.open(file, tempDir.path());
+			const loaded = await loadExtensions([], tempDir.path());
+			const extension = await loadExtensionFromFactory(
+				pi => {
+					pi.on("auto_compaction_end", () => {
+						if (failNotification()) throw new Error("compaction end handler failed");
+					});
+				},
+				tempDir.path(),
+				new EventBus(),
+				loaded.runtime,
+				"refusal-display",
+			);
+			const runner = new ExtensionRunner([extension], loaded.runtime, tempDir.path(), sessionManager, modelRegistry);
+			const main = createMockModel({
+				handler: { content: ["Usable answer."], ...(speculative ? { usage: { input: 15_000 } } : {}) },
+			});
+			session = new AgentSession({
+				agent: new Agent({
+					getApiKey: () => "test-key",
+					initialState: { model, systemPrompt: ["Test"], tools: [] },
+					streamFn: main.stream,
+				}),
+				sessionManager,
+				modelRegistry,
+				sideStreamFn,
+				extensionRunner: runner,
+				settings: Settings.isolated({
+					"compaction.enabled": true,
+					"compaction.autoContinue": false,
+					"compaction.asyncEnabled": speculative,
+					"compaction.methodOrder": ["handoff"],
+					...(speculative ? { "compaction.thresholdTokens": 20_000 } : {}),
+					"compaction.keepRecentTokens": 1,
+					"compaction.handoffSaveToDisk": false,
+					"contextPromotion.enabled": false,
+					"retry.enabled": false,
+				}),
+			});
+			session.subscribe(event => events.push(event));
+			await session.prompt("First source turn.");
+			await session.prompt("Keep the latest turn.");
+			return { runner, main };
+		}
+
+		const refusals: Array<[string, () => unknown, string]> = [
+			["an Error", () => new Error("handoff refused"), "handoff refused"],
+			["a string", () => "handoff refused", "handoff refused"],
+			["undefined", () => undefined, "compaction failed"],
+			["a null-prototype value", () => Object.create(null), "compaction failed"],
+			[
+				"a value whose toString throws",
+				() => ({
+					toString() {
+						throw new Error("refusal conversion failed");
+					},
+				}),
+				"compaction failed",
+			],
+		];
+
+		it.each(refusals)(
+			"keeps %s when displaying its automatic end and notification fails",
+			async (_name, makeRefusal, text) => {
+				const refusal = makeRefusal();
+				const notificationFailure = new Error("compaction error listener failed");
+				let notify = true;
+				let sideCalls = 0;
+				const sideStreamFn: StreamFn = (_model, _context, options) => {
+					sideCalls++;
+					options?.onDispatchRefusal?.(refusal);
+					throw new Error("transport cleanup failed after reporting refusal");
+				};
+				const { runner, main } = await configureSideStream(sideStreamFn, () => notify);
+				const unsubscribe = runner.onError(event => {
+					if (event.event === "auto_compaction_end") throw notificationFailure;
+				});
+				try {
+					const outcome = await session.runIdleCompaction().then(
+						() => ({ rejected: false, error: undefined }),
+						error => ({ rejected: true, error }),
+					);
+					expect(outcome.rejected).toBe(true);
+					expect(outcome.error).toBe(refusal);
+					expect(events.filter(event => event.type === "auto_compaction_end")).toEqual([
+						expect.objectContaining({
+							action: "handoff",
+							aborted: false,
+							willRetry: false,
+							errorMessage: `Auto-compaction failed: ${text}`,
+						}),
+					]);
+					expect(sideCalls).toBe(1);
+					expect(session.isCompacting).toBe(false);
+					notify = false;
+					const before = main.calls.length;
+					await session.prompt("A usable turn after the unprintable refusal.");
+					expect(main.calls).toHaveLength(before + 1);
+					expect(session.messages.at(-1)).toMatchObject({
+						role: "assistant",
+						stopReason: "stop",
+						content: [{ type: "text", text: "Usable answer." }],
+					});
+				} finally {
+					unsubscribe();
+				}
+			},
+		);
+
+		it.each(refusals)("settles speculative handoff safely after reporting %s", async (_name, makeRefusal) => {
+			const refusal = makeRefusal();
+			let completion: Promise<{ rejected: boolean; error: unknown }> | undefined;
+			const begin = SessionMaintenance.prototype.maybeStartSpeculativeCompaction;
+			vi.spyOn(SessionMaintenance.prototype, "maybeStartSpeculativeCompaction").mockImplementation(function (
+				this: SessionMaintenance,
+				...args: Parameters<SessionMaintenance["maybeStartSpeculativeCompaction"]>
+			) {
+				begin.apply(this, args);
+				const pending = this.speculationCompletion;
+				if (pending) {
+					completion = pending.then(
+						() => ({ rejected: false, error: undefined }),
+						error => ({ rejected: true, error }),
+					);
+				}
+			});
+			const { main } = await configureSideStream(
+				(_model, _context, options) => {
+					options?.onDispatchRefusal?.(refusal);
+					throw new Error("speculative transport cleanup failed");
+				},
+				() => false,
+				true,
+			);
+			expect(completion, "Expected speculative handoff to start").toBeDefined();
+			if (!completion) throw new Error("Expected speculative handoff to start");
+			expect(await completion).toEqual({ rejected: false, error: undefined });
+			expect(session.compactionSpeculation).toBe("idle");
+			expect(session.isCompacting).toBe(false);
+			const before = main.calls.length;
+			await session.prompt("A usable turn after speculative refusal.");
+			expect(main.calls).toHaveLength(before + 1);
+			if (completion) await completion;
+		});
+
+		it("keeps the base automatic error text for a genuine non-Error throw", async () => {
+			const { main } = await configureSideStream(() => {
+				throw "genuine non-Error handoff failure";
+			});
+			await session.runIdleCompaction();
+			expect(events.filter(event => event.type === "auto_compaction_end")).toEqual([
+				expect.objectContaining({
+					aborted: false,
+					errorMessage: "Auto-compaction failed: compaction failed",
+				}),
+			]);
+			expect(session.isCompacting).toBe(false);
+			const before = main.calls.length;
+			await session.prompt("A usable turn after an ordinary failure.");
+			expect(main.calls).toHaveLength(before + 1);
+		});
+	});
 });

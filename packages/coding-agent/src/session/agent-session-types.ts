@@ -551,11 +551,12 @@ export interface AgentSessionConfig {
  * Where a piece of input came from, set only where it crosses the session's outer boundary.
  * `"outside"`: a person, or the harness or an RPC client on their behalf (typed input, an RPC
  * prompt, steer, follow-up or skill command, the CLI's initial message, the `.`/`c` continue, an
- * extension relaying a person's turn). Anything else, unset included, came from inside the session:
- * its extensions, loops, job results, queued drains, other agents. No input of either kind ends a
- * route's cooldown or the cyber-policy hold: each ends at its deadline. Input from outside releases a
- * steer or follow-up a refusal withheld; input from inside does not, and neither does synthetic,
- * custom or extension input with no origin. An ordinary unflagged prompt, steer, follow-up or continue still does,
+ * extension relaying a person's turn). `"inside"`: input made inside the session: its extensions,
+ * loops, job results, queued drains, other agents. Origin changes neither attribution nor turn
+ * accounting, and no input of either kind ends a route's cooldown or the cyber-policy hold: each ends
+ * at its deadline. Input marked `"outside"` releases a steer or follow-up a refusal withheld; input
+ * marked `"inside"` does not, and neither does synthetic, custom or extension input with no origin.
+ * An ordinary prompt, steer, follow-up or continue with no origin keeps its ordinary release,
  * whatever its delivery mode.
  */
 export type InputOrigin = "outside" | "inside";
