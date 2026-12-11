@@ -1139,11 +1139,20 @@ function isDirectEval(call: StructuralAstNode): boolean {
 	return isIdentifier(callee, "eval");
 }
 
-/** An import of another file: its specifier, and the export it takes (`*` for a namespace import). */
+/**
+ * The namespace object of another file, which a namespace import binds. No
+ * export name spells it: a module can export a binding as `"*"`.
+ */
+const NAMESPACE_OBJECT = Symbol("namespaceObject");
+
+/** An import of another file: its specifier, and the export it takes. */
 interface ImportedName {
 	readonly source: string;
 	readonly name: string;
 }
+
+/** What an import of another file binds: one of its exports, or its {@link NAMESPACE_OBJECT}. */
+type ImportBinding = ImportedName | { readonly source: string; readonly name: typeof NAMESPACE_OBJECT };
 
 /**
  * What the analysis knows a value of a source file to be, as it follows a
@@ -1175,7 +1184,7 @@ interface BindingSource {
 	/** What an import of a supported builtin binds; nothing writes an import. */
 	imported?: RequireSource;
 	/** The import of another file that binds it. */
-	importedFrom?: ImportedName;
+	importedFrom?: ImportBinding;
 	/** Declared by a variable declaration, so {@link writes} are all its values. */
 	declared: boolean;
 	readonly writes: BindingWrite[];
@@ -1183,8 +1192,8 @@ interface BindingSource {
 	opaque: boolean;
 	/** What every write agrees the binding is, once computed; null when they disagree or one is unknown. */
 	resolved?: RequireSource | null;
-	/** The imported name that every transparent alias write agrees on. */
-	aliasOf?: ImportedName | null;
+	/** The import that every transparent alias write agrees on. */
+	aliasOf?: ImportBinding | null;
 }
 
 /**
@@ -1223,7 +1232,7 @@ class RequireSources {
 					if (local?.type !== "Identifier" || typeof local.name !== "string") continue;
 					const name =
 						specifier?.type === "ImportNamespaceSpecifier"
-							? "*"
+							? NAMESPACE_OBJECT
 							: specifier?.type === "ImportDefaultSpecifier"
 								? "default"
 								: moduleExportName(asAstNode(specifier?.imported));
@@ -1232,7 +1241,7 @@ class RequireSources {
 						this.#binding(scope, local.name).imported = "process";
 					} else if (!fromNodeModule) {
 						this.#binding(scope, local.name).importedFrom = { source: source.value, name };
-					} else if (name === "*" || name === "default") {
+					} else if (name === NAMESPACE_OBJECT || name === "default") {
 						// A default import of `node:module` is the module object, as a namespace import is.
 						this.#binding(scope, local.name).imported = "module";
 					} else if (name === "createRequire") {
@@ -1409,24 +1418,20 @@ class RequireSources {
 
 	/**
 	 * The import of another file that a called function comes from: an imported
-	 * name (a default import takes `default`), or a member of a namespace import.
+	 * name (a default import takes `default`), or a member of a namespace import;
+	 * never a namespace object itself.
 	 */
 	importOf(node: StructuralAstNode | null, scope: BindingScope): ImportedName | null {
-		if (node && isMemberNode(node)) {
-			const name = staticMemberPropertyName(node);
-			const namespace = this.#importedFrom(asAstNode(node.object), scope);
-			return name !== null && namespace?.name === "*" ? { source: namespace.source, name } : null;
-		}
-		const importedFrom = this.#importedFrom(node, scope);
-		return importedFrom && importedFrom.name !== "*" ? importedFrom : null;
+		const imported = this.#importedFrom(node, scope);
+		return imported && imported.name !== NAMESPACE_OBJECT ? imported : null;
 	}
 
-	#importedFrom(node: StructuralAstNode | null, scope: BindingScope): ImportedName | undefined {
+	#importedFrom(node: StructuralAstNode | null, scope: BindingScope): ImportBinding | undefined {
 		if (node && isErasedValueWrapper(node.type)) return this.#importedFrom(asAstNode(node.expression), scope);
 		if (node && isMemberNode(node)) {
 			const name = staticMemberPropertyName(node);
 			const namespace = this.#importedFrom(asAstNode(node.object), scope);
-			return name !== null && namespace?.name === "*" ? { source: namespace.source, name } : undefined;
+			return name !== null && namespace?.name === NAMESPACE_OBJECT ? { source: namespace.source, name } : undefined;
 		}
 		if (node?.type !== "Identifier" || typeof node.name !== "string") return undefined;
 		const bindingScope = this.#scopeOf(scope, node.name);
@@ -1436,7 +1441,7 @@ class RequireSources {
 		if (!binding.declared || binding.opaque || binding.writes.length === 0) return undefined;
 		if (binding.aliasOf !== undefined) return binding.aliasOf ?? undefined;
 		binding.aliasOf = null;
-		let agreed: ImportedName | undefined;
+		let agreed: ImportBinding | undefined;
 		for (const write of binding.writes) {
 			const imported = write.member ? undefined : this.#importedFrom(write.value, write.scope);
 			if (!imported || (agreed && (agreed.source !== imported.source || agreed.name !== imported.name))) {
@@ -2698,7 +2703,7 @@ const EXTENSION_PARSE_CACHE_SCHEMA_VERSION = 3;
 // version, it keeps the table, its columns and the rows that other omp
 // versions sharing the cache still read under their own keys. The
 // `references` column stores every field of {@link ExtensionSourceReferences}.
-const EXTENSION_SOURCE_ANALYSIS_REVISION = 10;
+const EXTENSION_SOURCE_ANALYSIS_REVISION = 11;
 const CREATE_EXTENSION_PARSE_CACHE_TABLE =
 	"CREATE TABLE IF NOT EXISTS extension_parse_cache (cache_key TEXT PRIMARY KEY, source_type TEXT NOT NULL, [references] TEXT NOT NULL, commonjs_syntax INTEGER NOT NULL)";
 const EXTENSION_PARSE_CACHE_MAX_BYTES = 8 * 1024 * 1024;
