@@ -3300,7 +3300,12 @@ describe("AgentSession retry fallback", () => {
 		// claimed switch is trusted and the retry stays on the primary.
 		expect(requested).toEqual([SONNET, HAIKU, HAIKU, SONNET, SONNET]);
 		expect(sel(session.model!)).toBe(SONNET);
-		expect(events("auto_retry_end")).toMatchObject([{ success: true }]);
+		// The fallback's retry that settled aborted closed its saga (`resolveAbortedRetry`, 501eb636df) after
+		// Sonnet's walk and Haiku's credential switch; the restored primary's failure opens a saga of its own.
+		expect(events("auto_retry_end")).toMatchObject([
+			{ success: false, attempt: 2, finalError: "Retry cancelled" },
+			{ success: true, attempt: 1 },
+		]);
 	});
 
 	// The mock reduces a thrown error to its message text, so the 402 lives in the message.
@@ -3950,28 +3955,40 @@ describe("AgentSession retry fallback", () => {
 		const target = "anthropic/claude-opus-4-8";
 		const nonTarget = "anthropic/claude-opus-5-5";
 
-		function signedCreditFallback(setup: FallbackSetup = {}, refusalThinking = "Fable thinking before refusal.") {
+		/** A reply the fixture scripts: a mock response, or a stream built for the model the request reached. */
+		type CreditReply = MockResponse | ((model: Model<Api>) => AssistantMessageEventStream);
+
+		/**
+		 * Fable seeds signed thinking, then refuses the next request with signed thinking and a fallback credit. A
+		 * refused request goes to the same model again before the walk (501eb636df): under `retry.maxRetries: 1` its
+		 * one resend (`resends`) is refused too, and `walked` answers the request the walk then sends.
+		 */
+		function signedCreditFallback(
+			setup: FallbackSetup = {},
+			refusalThinking = "Fable thinking before refusal.",
+			{
+				resends = 1,
+				walked = { content: ["Recovered on the admitted fallback"] },
+			}: { resends?: number; walked?: CreditReply } = {},
+		) {
 			const primaryModel = bundled(primary);
 			const anthropicMock = createMockModel({ provider: primaryModel.provider, id: primaryModel.id });
-			const script: MockResponse[] = [
-				SIGNED_SEED,
-				cyberRefusal("Classifier declined this turn.", {
-					content: [{ type: "thinking", thinking: refusalThinking, thinkingSignature: "fable-signature" }],
-					fallbackCreditHandle: {
-						token: "fct_admission_test",
-						prefillClaim: true,
-						params: {
-							model: primaryModel.id,
-							messages: [{ role: "user", content: "Test prompt" }],
-							max_tokens: 1024,
-							stream: true,
-						},
-						betas: ["fallback-credit-2026-06-01"],
-						expiresAt: Date.now() + 60_000,
+			const refusal = cyberRefusal("Classifier declined this turn.", {
+				content: [{ type: "thinking", thinking: refusalThinking, thinkingSignature: "fable-signature" }],
+				fallbackCreditHandle: {
+					token: "fct_admission_test",
+					prefillClaim: true,
+					params: {
+						model: primaryModel.id,
+						messages: [{ role: "user", content: "Test prompt" }],
+						max_tokens: 1024,
+						stream: true,
 					},
-				}),
-				{ content: ["Recovered on the admitted fallback"] },
-			];
+					betas: ["fallback-credit-2026-06-01"],
+					expiresAt: Date.now() + 60_000,
+				},
+			});
+			const script: CreditReply[] = [SIGNED_SEED, refusal, ...Array<CreditReply>(resends).fill(refusal), walked];
 			const redemptions: (AnthropicFallbackCreditHandle | undefined)[] = [];
 			const run: FallbackRun = h.fallback({
 				model: primaryModel,
@@ -3982,7 +3999,9 @@ describe("AgentSession retry fallback", () => {
 					if (sel(model) !== primary) {
 						redemptions.push(run.session.consumeActiveFallbackCreditRedemption(model));
 					}
-					anthropicMock.push(script[run.requested.length - 1]);
+					const reply = script[run.requested.length - 1];
+					if (typeof reply === "function") return reply(model);
+					anthropicMock.push(reply);
 					return anthropicMock.stream(model, context);
 				},
 			});
@@ -4055,7 +4074,8 @@ describe("AgentSession retry fallback", () => {
 
 				await turn(run.session, rejection === "context" ? BIG_TEXT : "Recover from the signed refusal");
 
-				expect(run.requested).toEqual([primary, primary, nonTarget]);
+				// The refused request's one resend on Fable comes before the walk (501eb636df).
+				expect(run.requested).toEqual([primary, primary, primary, nonTarget]);
 				expect(run.events("retry_fallback_applied").map(event => event.to)).toEqual([nonTarget]);
 				expect(lastAssistant(run.session).content).toEqual([
 					{ type: "text", text: "Recovered on the admitted fallback" },
@@ -4077,7 +4097,7 @@ describe("AgentSession retry fallback", () => {
 
 			await turn(run.session, "Recover after the target probe outlives the credit");
 
-			expect(run.requested).toEqual([primary, primary, nonTarget]);
+			expect(run.requested).toEqual([primary, primary, primary, nonTarget]);
 			expect(run.events("retry_fallback_applied").map(event => event.to)).toEqual([nonTarget]);
 			expect(run.redemptions).toEqual([undefined]);
 			expect(run.session.consumeActiveFallbackCreditRedemption()).toBeUndefined();
@@ -4091,20 +4111,28 @@ describe("AgentSession retry fallback", () => {
 
 			await turn(run.session, "Remove the refused thinking before checking context fit");
 
-			expect(run.requested).toEqual([primary, primary, target]);
+			expect(run.requested).toEqual([primary, primary, primary, target]);
 			expect(run.redemptions).toEqual([expect.objectContaining({ token: "fct_admission_test" })]);
 			expect(run.session.consumeActiveFallbackCreditRedemption()).toBeUndefined();
 		});
 
 		it("records a context-fit rejection only in the real walk, not its credit probe", async () => {
 			const targetModel = { ...bundled(target), contextWindow: 4000 };
-			vi.spyOn(h.registry, "getAvailable").mockReturnValue([bundled(primary), targetModel]);
-			const run = signedCreditFallback({ chains: [target], settings: { "retry.maxRetries": 0 } });
+			vi.spyOn(h.registry, "getAvailable").mockReturnValue([bundled(primary), targetModel, bundled(nonTarget)]);
+			// The walk passes over a candidate the context does not fit only while another candidate fits: the
+			// non-target after the target does. With no retry budget there is no resend, and the non-target's thinking
+			// loop never walks, so the saga ends on it and names what the real walk skipped.
+			const run = signedCreditFallback(
+				{ chains: [target, nonTarget], settings: { "retry.maxRetries": 0 } },
+				undefined,
+				{ resends: 0, walked: thinkingLoopErrorStream },
+			);
 			await seedSignedCreditFallback(run);
 
 			await turn(run.session, BIG_TEXT);
 
-			expect(run.requested).toEqual([primary, primary]);
+			expect(run.requested).toEqual([primary, primary, nonTarget]);
+			expect(run.events("retry_fallback_applied").map(event => event.to)).toEqual([nonTarget]);
 			expect(run.events("auto_retry_end")).toMatchObject([
 				{
 					success: false,
@@ -4126,7 +4154,7 @@ describe("AgentSession retry fallback", () => {
 
 			await turn(run.session, "Surface a real selection credential failure");
 
-			expect(run.requested).toEqual([primary, primary]);
+			expect(run.requested).toEqual([primary, primary, primary]);
 			expect(run.events("retry_fallback_applied")).toEqual([]);
 			expect(run.events("notice")).toContainEqual(
 				expect.objectContaining({

@@ -3073,7 +3073,8 @@ export class TurnRecovery {
 	 * other route the effort cap passed over on the way (`capped`) gets its own record. A run back on the
 	 * requested model ends the fallback. A refusal credit the walk queued for `to` stays only while the run
 	 * sends the request surface (system prompt, tools) it was refused with (`surfaceKept`, read after the
-	 * event's listeners ran: one may rebuild the prompt).
+	 * event's listeners ran: one may rebuild the prompt). The credential rows that failed in this saga were
+	 * rows of `from`: a failure on `to` is that model's first, so its claimed credential switch is trusted.
 	 */
 	async onRouteInstalled(
 		from: Model,
@@ -3084,6 +3085,7 @@ export class TurnRecovery {
 		capped?: readonly CappedRoute[],
 	): Promise<void> {
 		this.#runFallback = undefined;
+		this.#usageLimitFailedCredentialIds.clear();
 		try {
 			await this.#announceRouteInstalled(from, to, requested, passedOver, capped);
 		} finally {

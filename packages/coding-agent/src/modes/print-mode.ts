@@ -696,7 +696,8 @@ async function runPrintModeCore(
 	// line, same ordering after dispose, without terminating the process here.
 	if (mode === "text" && terminalFailure) {
 		const errorLine =
-			routeStop?.reason ?? (assistantMsg && (errorDisplayText(assistantMsg) || `Request ${assistantMsg.stopReason}`));
+			routeStop?.reason ??
+			(assistantMsg && (errorDisplayText(assistantMsg) || `Request ${assistantMsg.stopReason}`));
 		if (errorLine && !process.stderr.write(`${sanitizeText(errorLine)}\n`)) {
 			const { promise, resolve } = Promise.withResolvers<void>();
 			process.stderr.once("drain", resolve);

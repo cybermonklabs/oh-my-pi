@@ -6709,12 +6709,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return processing;
 		}
 		// A newer loop can append to live history before this end finishes maintenance.
+		// The settled assistant turn is the message the session recorded at its `message_end`
+		// (`#lastAssistantMessage`, the copy live history and the transcript hold), not the loop's own
+		// object in `event.messages`: recovery edits that turn and finds it in live history by identity.
+		// Taken now, before a newer loop's `message_end` replaces it.
+		const lastAssistantMessage =
+			this.#lastAssistantMessage ??
+			event.messages.findLast((message): message is AssistantMessage => message.role === "assistant");
+		this.#lastAssistantMessage = undefined;
 		const endSnapshot: DeferredAgentEnd = {
 			event,
 			messages: [...this.agent.state.messages],
-			lastAssistantMessage: event.messages.findLast(
-				(message): message is AssistantMessage => message.role === "assistant",
-			),
+			lastAssistantMessage,
 			generation: this.#activeAgentPromptGeneration,
 			promptSequence: this.#promptSequence,
 			turnId: Math.max(0, this.#turnIndex - 1),
@@ -7636,7 +7642,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#goalRuntime.onAgentEnd({ currentUsage: () => this.#goalUsage() });
 			const end = endSnapshot;
 			const msg = end.lastAssistantMessage;
-			if (this.#lastAssistantMessage === msg) this.#lastAssistantMessage = undefined;
 			const stop = (route: StopRoute) => this.#settleStoppedAgentEnd(stopState, end, route);
 			const settleContinuing = () => this.#settleContinuingAgentEnd(stopState, end);
 			if (!msg) {
