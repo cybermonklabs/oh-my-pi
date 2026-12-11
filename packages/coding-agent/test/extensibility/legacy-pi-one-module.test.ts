@@ -7916,14 +7916,15 @@ describe("one legacy extension load evaluates each source file once", () => {
 			let byHeldDuring: string[];
 			let hostDuring: Record<string, unknown>;
 			let byHostDuring: string[];
+			let heldSettled: Record<string, unknown>;
 			try {
 				({ result: heldDuring, added: byHeldDuring } = await reachAgain(held.pending));
 				// Host code requires shared.js's plain path while held.ts's load waits.
 				({ result: hostDuring, added: byHostDuring } = await counting("I109", async () => hostRequire(shared)));
 			} finally {
 				held.release();
+				heldSettled = await held.settled;
 			}
-			const heldSettled = await held.settled;
 			const settledAt = evaluations("I109").length;
 			const { result: heldAfter, added: byHeldAfter } = await reachAgain(heldSettled);
 			// Host code requires the plain path once more after held.ts's load settled.
@@ -8069,6 +8070,7 @@ describe("one legacy extension load evaluates each source file once", () => {
 			let byHeldRequireDuring: string[];
 			let hostDuring: Record<string, unknown>;
 			let byHostDuring: string[];
+			let heldSettled: Record<string, unknown>;
 			try {
 				({ result: heldRequiredDuring, added: byHeldRequireDuring } = await counting("I110", async () =>
 					requireTargetAfterLoad(held.pending),
@@ -8077,8 +8079,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 				({ result: hostDuring, added: byHostDuring } = await counting("I110", async () => hostRequire(target)));
 			} finally {
 				held.release();
+				heldSettled = await held.settled;
 			}
-			const heldSettled = await held.settled;
 			const { result: heldRequiredAfter, added: byHeldRequireAfter } = await counting("I110", async () =>
 				requireTargetAfterLoad(heldSettled),
 			);
@@ -8199,8 +8201,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 				({ result: hostDuring, added: byHostDuring } = await counting("I111", async () => hostRequire(shared)));
 			} finally {
 				held.release();
+				await held.settled;
 			}
-			await held.settled;
 			// esm-user.ts's reload: false walk counts shared.js as a package dependency, and its load leaves the file untagged.
 			const { result: packageDependencyLoad, added: byPackageDependencyLoad } = await counting("I111", () =>
 				loadUntaggedRecord(path.join(dir, "esm-user.ts")),
@@ -8464,8 +8466,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 				({ result: hostDuring, added: byHostDuring } = await counting("I113", async () => hostRequire(shared)));
 			} finally {
 				held.release();
+				await held.settled;
 			}
-			await held.settled;
 			// esm-package-user.ts's reload: false walk classes shared.js as an ES module and counts it as a package dependency; as the plain path keeps host code's CommonJS record, its rewrite imports the file's marked key.
 			const { result: packageUser, added: byPackageUserLoad } = await counting("I113", () =>
 				loadUntaggedRecord(path.join(dir, "esm-package-user.ts")),
