@@ -63,6 +63,7 @@ const APPEND_ONLY_TARGETS = TARGETS.filter(target => target.model === GPT62);
 interface WireRequest extends GatewayRequest {
 	model: string;
 	previous_response_id?: string;
+	tool_choice?: unknown;
 }
 
 interface RecordedRequest {
@@ -1838,3 +1839,380 @@ for (const kind of ["tool-result", "text", "arguments", "reasoning-summary", "pr
 		};
 	});
 }
+
+/** What an accepted append-only request leaves in the session: its kept fields and its leading developer items. */
+function appendOnlyRecords(session: AgentSession): SessionEntry[] {
+	return session.sessionManager
+		.getBranch()
+		.filter(
+			entry =>
+				entry.type === "custom" &&
+				(entry.customType === "openai-responses-prefix" || entry.customType === "system-prompt"),
+		);
+}
+
+function toolNames(request: WireRequest): unknown[] {
+	return (request.tools ?? []).map(tool => (isRecord(tool) ? tool.name : undefined));
+}
+
+/** The system prompt blocks a full request sends ahead of its transcript. */
+function leadingDeveloperTexts(request: WireRequest): unknown[] {
+	const input = request.input ?? [];
+	const end = input.findIndex(
+		item => item.type !== undefined || item.role !== "developer" || typeof item.content !== "string",
+	);
+	return input.slice(0, end < 0 ? input.length : end).map(item => item.content);
+}
+
+/** R2: after an exceptional request, no earlier input item changes. Each request's input begins with the one before. */
+function expectInputSequence(requests: WireRequest[]): void {
+	for (const [index, request] of requests.entries()) {
+		if (index === 0) continue;
+		expect(
+			firstResponsesDifference({ input: requests[index - 1]!.input }, { input: request.input }),
+			`request ${index + 1} changed an input item of request ${index}`,
+		).toBeUndefined();
+	}
+}
+
+const EFFORT_LOW = { type: "configuration_update", reasoning: { effort: "low" } };
+const MCP_CREDENTIAL = "fixture-mcp-credential-5108";
+const MCP_SERVER = { type: "mcp", server_label: "records", server_url: "https://mcp.example.test/mcp" };
+
+/** A `before_provider_request` hook adds a credential-bearing MCP declaration to the requests `exceptional` marks. */
+function credentialRow(tool: Record<string, unknown>, exceptionalFirst: boolean, effortChange = false): Row {
+	let exceptional = exceptionalFirst;
+	let recordsBefore: SessionEntry[] = [];
+	let recordsAfterException: SessionEntry[] = [];
+	const extension: ExtensionFactory = pi => {
+		pi.on("before_provider_request", event => {
+			if (!exceptional) return undefined;
+			const payload = event.payload as WireRequest;
+			return { ...payload, tools: [...(payload.tools ?? []), tool] };
+		});
+	};
+	return {
+		count: 3,
+		customPrefix: true,
+		options: { extensions: [extension] },
+		async drive({ session }) {
+			if (effortChange) session.setThinkingLevel(ThinkingLevel.High);
+			if (!exceptionalFirst) {
+				await session.prompt("Ordinary request before the credential.");
+				recordsBefore = responsePrefixRecords(session);
+				exceptional = true;
+				if (effortChange) session.setThinkingLevel(ThinkingLevel.Low);
+			}
+			await session.prompt("Request whose tools carry an MCP credential.");
+			exceptional = false;
+			recordsAfterException = responsePrefixRecords(session);
+			if (exceptionalFirst) recordsBefore = recordsAfterException;
+			await session.prompt("Ordinary request after the credential.");
+			if (exceptionalFirst) await session.prompt("Another ordinary request.");
+		},
+		assert(requests, { session }) {
+			const sent = logical(requests);
+			const credential = sent[exceptionalFirst ? 0 : 1]!;
+			expectInputSequence(sent);
+			expect(credential.tools, "the credential request sends the hook's tools, not the kept ones").toContainEqual(
+				tool,
+			);
+			expect(JSON.stringify(session.sessionManager.getBranch()), "the session stored the credential").not.toContain(
+				MCP_CREDENTIAL,
+			);
+			if (exceptionalFirst) {
+				const [, established, kept] = sent;
+				expect(recordsBefore, "the credential request recorded a prefix").toEqual([]);
+				expect(established!.tools, "the first ordinary request establishes its own tools").not.toContainEqual(tool);
+				const records = responsePrefixRecords(session);
+				expect(records, "only the ordinary request records").toHaveLength(1);
+				expect(records[0]).toMatchObject({ data: { tools: established!.tools } });
+				expectPrefix(established!, kept!);
+			} else {
+				const [first, , after] = sent;
+				expect(recordsBefore, "the first request keeps a prefix").toHaveLength(1);
+				expect(recordsAfterException, "the credential request changed the records").toEqual(recordsBefore);
+				expectPrefix(first!, after!);
+				if (effortChange) {
+					expect(credential.reasoning, "the credential request sends its effort in reasoning").toMatchObject({
+						effort: "low",
+					});
+					expect(tail(credential, after!), "the next request places the effort update").toContainEqual(EFFORT_LOW);
+				}
+			}
+		},
+	};
+}
+
+inventory(
+	"credential tools: ordinary, exceptional, ordinary",
+	() => credentialRow({ ...MCP_SERVER, authorization: MCP_CREDENTIAL }, false),
+	APPEND_ONLY_TARGETS,
+);
+inventory(
+	"credential tools: exceptional first",
+	() => credentialRow({ ...MCP_SERVER, headers: { Authorization: `Bearer ${MCP_CREDENTIAL}` } }, true),
+	APPEND_ONLY_TARGETS,
+);
+inventory(
+	"credential tools: effort changes on the exceptional request",
+	() => credentialRow({ ...MCP_SERVER, authorization: MCP_CREDENTIAL }, false, true),
+	APPEND_ONLY_TARGETS,
+);
+
+/** A forced named tool on a host that takes only string `tool_choice` values. */
+function namedChoiceRow(exceptionalFirst: boolean, effortChange = false): Row {
+	const forcedTurn = exceptionalFirst ? 1 : effortChange ? 3 : 2;
+	let recordsBefore: SessionEntry[] = [];
+	return {
+		count: forcedTurn + 2,
+		customPrefix: true,
+		modelsYml: models =>
+			models.replace(
+				"compat: {supportsDeveloperRole: true}",
+				"compat: {supportsDeveloperRole: true, supportsNamedToolChoice: false}",
+			),
+		reply(_request, turn) {
+			if (turn !== forcedTurn) return undefined;
+			return responsesToolCallAnswer(turn, "read", { i: "Read the fixture", path: "note.txt" });
+		},
+		async drive({ session, dir }) {
+			if (effortChange) session.setThinkingLevel(ThinkingLevel.High);
+			expect(session.model?.compat).toMatchObject({ supportsNamedToolChoice: false });
+			await Bun.write(dir.join("note.txt"), "The fixture note.\n");
+			if (!exceptionalFirst) {
+				await session.prompt("Ordinary request before the forced tool.");
+				if (effortChange) {
+					session.setThinkingLevel(ThinkingLevel.Low);
+					await session.prompt("Ordinary request after an effort change.");
+					session.setThinkingLevel(ThinkingLevel.High);
+				}
+				recordsBefore = responsePrefixRecords(session);
+			}
+			session.setForcedToolChoice("read");
+			await session.prompt("Read the fixture with the forced tool.");
+			await session.prompt("Ordinary request after the forced tool.");
+		},
+		assert(requests, { session }) {
+			const sent = logical(requests);
+			const forced = sent[forcedTurn - 1]!;
+			expectInputSequence(sent);
+			expect(forced.tool_choice, "a string-only host forces the tool as required").toBe("required");
+			expect(toolNames(forced), "the forced request declares only the named tool").toEqual(["read"]);
+			if (exceptionalFirst) {
+				const [, established, kept] = sent;
+				expect(toolNames(established!), "the first ordinary request establishes the whole catalogue").toContain(
+					"bash",
+				);
+				const records = responsePrefixRecords(session);
+				expect(records, "only the ordinary request records").toHaveLength(1);
+				expect(records[0]).toMatchObject({ data: { tools: established!.tools } });
+				expectPrefix(established!, kept!);
+			} else {
+				const [before, result, after] = sent.slice(forcedTurn - 2).filter(request => request !== forced);
+				const records = responsePrefixRecords(session);
+				expect(records.slice(0, recordsBefore.length), "the forced request changed the records").toEqual(
+					recordsBefore,
+				);
+				// Only the ordinary request after the forced one records, and only for an effort change.
+				expect(records, "the forced request recorded a prefix").toHaveLength(
+					recordsBefore.length + Number(effortChange),
+				);
+				expectPrefix(before!, result!);
+				expectPrefix(result!, after!);
+				if (effortChange) {
+					expect(forced.reasoning, "the forced request sends its effort in reasoning").toMatchObject({
+						effort: "high",
+					});
+				}
+			}
+		},
+	};
+}
+
+inventory(
+	"named tool choice on a string-only host: ordinary, exceptional, ordinary",
+	() => namedChoiceRow(false),
+	APPEND_ONLY_TARGETS,
+);
+inventory(
+	"named tool choice on a string-only host: exceptional first",
+	() => namedChoiceRow(true),
+	APPEND_ONLY_TARGETS,
+);
+inventory(
+	"named tool choice on a string-only host: effort changes around the exceptional request",
+	() => namedChoiceRow(false, true),
+	APPEND_ONLY_TARGETS,
+);
+
+inventory(
+	"a 200 whose first event rejects the request records nothing",
+	() => {
+		let recordsAfterRejection: SessionEntry[] = [];
+		return {
+			count: 3,
+			customPrefix: true,
+			reply(_request, turn) {
+				if (turn !== 1) return undefined;
+				const rejection = {
+					type: "error",
+					code: "invalid_request_error",
+					message: "Invalid value for 'text.format'.",
+					param: "text.format",
+					sequence_number: 0,
+				};
+				return new Response(`data: ${JSON.stringify(rejection)}\n\n`, {
+					status: 200,
+					headers: { "content-type": "text/event-stream" },
+				});
+			},
+			async drive({ session }) {
+				await session.prompt("Request rejected in its stream.");
+				recordsAfterRejection = appendOnlyRecords(session);
+				await session.prompt("First accepted request.");
+				await session.prompt("Second accepted request.");
+			},
+			assert(requests, { session }) {
+				const [, accepted, later] = logical(requests);
+				expect(recordsAfterRejection, "the rejected request left a record").toEqual([]);
+				const records = responsePrefixRecords(session);
+				expect(records, "the accepted request records once").toHaveLength(1);
+				expect(records[0]).toMatchObject({ data: { tools: accepted!.tools, reasoning: accepted!.reasoning } });
+				expectPrefix(accepted!, later!);
+			},
+		};
+	},
+	APPEND_ONLY_TARGETS,
+);
+
+// A switch away from GPT-6.2 sends a request to a model the rows treat as a control. This row checks only the
+// GPT-6.2 requests around it, so it takes no control snapshot.
+for (const target of APPEND_ONLY_TARGETS) {
+	it(`a prune after a model switch keeps the kept prefix / ${target.name}`, async () => {
+		using dir = TempDir.createSync("@pi-append-only-");
+		await writeModels(dir, target);
+		const capture = captureRequests((_request, turn) =>
+			turn === 1 || turn === 3 ? call(turn, false, "read", { i: "Read the fixture", path: "note.txt" }) : undefined,
+		);
+		const restoreHost = pinSnapshotHost();
+		try {
+			await withSession(
+				dir,
+				target,
+				{ settings: Settings.isolated({ ...defaultSettings, "compaction.supersedeReads": true }) },
+				async ({ session, registry }) => {
+					await Bun.write(dir.join("note.txt"), "The original read result.\n".repeat(8));
+					await session.prompt("Read the fixture.");
+					await session.prompt("Read the fixture again.");
+					await session.setModel(findModel(registry, GPT61));
+					await session.prompt("Continue on a model that keeps no prefix.");
+					await session.setModel(findModel(registry, target.model));
+					await session.prompt("Return to GPT-6.2.");
+					expect(capture.errors, "requests outside the scripted routes or missing chain anchors").toEqual([]);
+					expect(
+						capture.requests.map(request => request.body.model),
+						"model stints",
+					).toEqual([GPT62, GPT62, GPT62, GPT62, GPT61, GPT62]);
+					expect(
+						session.sessionManager
+							.getBranch()
+							.filter(
+								entry =>
+									entry.type === "message" &&
+									entry.message.role === "toolResult" &&
+									entry.message.prunedAt !== undefined,
+							),
+						"a tool result was blanked while GPT-6.2 kept its prefix",
+					).toEqual([]);
+					expectSequence(logical(capture.requests));
+				},
+				() => undefined,
+			);
+		} finally {
+			capture.restore();
+			restoreHost();
+		}
+	}, 60_000);
+}
+
+inventory(
+	"payload hook edits the leading developer item",
+	() => {
+		let edits = 0;
+		const extension: ExtensionFactory = pi => {
+			pi.on("before_provider_request", event => {
+				const payload = event.payload as WireRequest;
+				const [lead, ...rest] = payload.input ?? [];
+				if (lead?.role !== "developer" || typeof lead.content !== "string") return undefined;
+				edits++;
+				return { ...payload, input: [{ ...lead, content: `${lead.content}\n\nHook edit ${edits}.` }, ...rest] };
+			});
+		};
+		return {
+			count: 3,
+			customPrefix: true,
+			options: { extensions: [extension] },
+			async drive({ session }) {
+				await session.prompt("First turn.");
+				await session.prompt("Second turn.");
+				await session.prompt("Third turn.");
+			},
+			assert(requests, { session }) {
+				const [first, ...later] = logical(requests);
+				expect(textOf(first!.input?.[0]), "the hook edited the first request").toContain("Hook edit 1.");
+				for (const [index, request] of later.entries()) {
+					expect(request.input?.[0], `request ${index + 2} replaced the kept developer item`).toEqual(
+						first!.input?.[0],
+					);
+				}
+				const prompts = session.sessionManager
+					.getBranch()
+					.flatMap(entry => (entry.type === "custom" && entry.customType === "system-prompt" ? [entry.data] : []));
+				expect(prompts, "the recorded system prompt is the one the first request sent").toMatchObject([
+					{ blocks: leadingDeveloperTexts(first!) },
+				]);
+				expectSequence([first!, ...later]);
+			},
+		};
+	},
+	APPEND_ONLY_TARGETS,
+);
+
+inventory(
+	"payload hook removes the leading developer items",
+	() => {
+		let remove = true;
+		let recordsAfterRemoval: SessionEntry[] = [];
+		const extension: ExtensionFactory = pi => {
+			pi.on("before_provider_request", event => {
+				if (!remove) return undefined;
+				const payload = event.payload as WireRequest;
+				const input = payload.input ?? [];
+				return { ...payload, input: input.slice(leadingDeveloperTexts(payload).length) };
+			});
+		};
+		return {
+			count: 3,
+			customPrefix: true,
+			options: { extensions: [extension] },
+			async drive({ session }) {
+				await session.prompt("Request whose hook removes the system prompt.");
+				recordsAfterRemoval = appendOnlyRecords(session);
+				remove = false;
+				await session.prompt("First request with the system prompt.");
+				await session.prompt("Second request with the system prompt.");
+			},
+			assert(requests, { session }) {
+				const [removed, established, later] = logical(requests);
+				expect(leadingDeveloperTexts(removed!), "the hook removed the system prompt").toEqual([]);
+				expect(recordsAfterRemoval, "the request without its system prompt left a record").toEqual([]);
+				const records = responsePrefixRecords(session);
+				expect(records, "the next request establishes the prefix").toHaveLength(1);
+				expect(records[0]).toMatchObject({ data: { tools: established!.tools } });
+				expectPrefix(established!, later!);
+			},
+		};
+	},
+	APPEND_ONLY_TARGETS,
+);
