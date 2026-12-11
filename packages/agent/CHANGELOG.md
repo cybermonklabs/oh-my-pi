@@ -11,8 +11,6 @@
 
 - `Agent.withdrawUndeliveredQueuedMessages` can remove matching messages before an abort while leaving other inputs with the run. A filtered withdrawal leaves live steering with the run once the socket sends it. Removing one message from the opening queue batch leaves the rest eligible for the same continuation.
 - `CustomMessage` has an optional `tag`, a caller correlation id that stays with the message ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar))
-- Added `decideContextCut()`, which decides whether an automatic context cut runs now or waits until the prompt-cache reads it saves pay for the cache write it causes, and `meanPromptGrowth()` for its prompt-growth input; an unbounded threshold (`Number.POSITIVE_INFINITY`, nothing compacts the context) counts the saved reads over every later request
-- Added an `admit` gate to `pruneToolOutputs()` and `pruneSupersededToolResults()` configs: it sees where a pass would first change the history and what it would save, and a refused pass blanks nothing
 - Added `RepeatedPerCallMessages` and `AgentLoopConfig.repeatedPerCallMessages`, which every `Agent` sets for its own loop; its `settle()` returns the request's messages and a `sent` callback the loop calls once the request goes out
 - Added `AgentLoopConfig.getMissingContextMessages` and `Agent.setMissingContextMessageProvider()`: asked before each model call with the call's context, the messages they return join that turn's input messages, emitted and recorded like the others
 - Added `Agent.normalizeNativeTools()` so session tool additions use the same schema, intent field and description as the main loop.

@@ -4858,16 +4858,16 @@ export class SessionTools {
 
 	/**
 	 * Replaces the kept restored transcript prompt with this process's own build once keeping it buys nothing or the
-	 * change it withholds has waited long enough: `lapsed` (the prompt cache entry the cut rule reads has lapsed or
-	 * cannot be read, another model's included, so no cached prefix is left to keep), a cut the cut rule admitted that
-	 * rewrites every message ({@link noteRewritingCutAdmitted}), a move to another transcript
-	 * ({@link leaveRestoredTranscript}), or {@link WITHHELD_CHANGE_MAX_AGE_MS} after the change. The rebuild renders the
-	 * live settings, so a held settings rebuild runs with it. A restored prompt whose held settings were all set back
-	 * ({@link #restoredSettingsSetBack}) withholds no setting any more, only what this process's own build changed since
-	 * it was stored (the instruction texts, whose notices tell them): the release keeps its bytes as the base and the
-	 * change it withheld ends, and this process's own build stays beside them ({@link #releasedBuild}), which the
-	 * instruction-section notices tell the live texts of. At a lapse, whether the release falls at it or came before it,
-	 * no cached prefix is left to keep, so such a base takes this process's own build in the same call.
+	 * change it withholds has waited long enough: `lapsed` (the prompt cache entry the next request reads has lapsed
+	 * or cannot be read, another model's included, so no cached prefix is left to keep), a compaction, which rewrites
+	 * every message ({@link notePromptRewritten}), a move to another transcript ({@link leaveRestoredTranscript}), or
+	 * {@link WITHHELD_CHANGE_MAX_AGE_MS} after the change. The rebuild renders the live settings, so a held settings
+	 * rebuild runs with it. A restored prompt whose held settings were all set back ({@link #restoredSettingsSetBack})
+	 * withholds no setting any more, only what this process's own build changed since it was stored (the instruction
+	 * texts, whose notices tell them): the release keeps its bytes as the base and the change it withheld ends, and
+	 * this process's own build stays beside them ({@link #releasedBuild}), which the instruction-section notices tell
+	 * the live texts of. At a lapse, whether the release falls at it or came before it, no cached prefix is left to
+	 * keep, so such a base takes this process's own build in the same call.
 	 */
 	replaceRestoredPromptIfDue(lapsed: boolean): Promise<void> {
 		// Nothing runs: no wait behind the registry mutations in flight.
@@ -6562,7 +6562,10 @@ export class SessionTools {
 			}
 			const base = this.#baseSystemPrompt;
 			const preserveHeldSettings = options?.preserveHeldSettings;
-			let prepared = await this.#prepareBaseSystemPrompt(commitIf, { keepsToldSections: true, preserveHeldSettings });
+			let prepared = await this.#prepareBaseSystemPrompt(commitIf, {
+				keepsToldSections: true,
+				preserveHeldSettings,
+			});
 			if (commitIf?.() === false) return;
 			if (
 				!preserveHeldSettings &&
@@ -6584,8 +6587,8 @@ export class SessionTools {
 	 * settings that started a tool-set or skill-list step that moves what a request carries. The system prompt keeps
 	 * its bytes and each tool keeps the declaration the last request before the change sent ({@link #declaredAs}),
 	 * {@link takeSettingsNotice} tells the model what changed and when it goes out, and
-	 * {@link absorbHeldSettingsRebuild} runs the rebuild once it is due: at a cut the cut rule admits, once the prompt
-	 * cache entry lapses, or five minutes after the change, whichever comes first. A new hold is recorded on the branch
+	 * {@link absorbHeldSettingsRebuild} runs the rebuild once it is due: at a compaction, once the prompt cache entry
+	 * lapses, or five minutes after the change, whichever comes first. A new hold is recorded on the branch
 	 * with its start, as on each branch a reply under it goes to ({@link recordReplyPrompt}), and so is each setting
 	 * it holds, so a resumed process that restores the bound prompt keeps the change waiting no longer and tells the
 	 * model of it ({@link #restoreTranscriptPrompt}). A hold on a restored transcript prompt holds the settings the
@@ -7083,11 +7086,11 @@ export class SessionTools {
 	}
 
 	/**
-	 * Records that the cut rule admitted a cut that rewrites every message after the system prompt and tools anyway:
-	 * the held settings rebuild and the kept restored transcript prompt, if any, are due, and stay due if a failed
-	 * rebuild restores them.
+	 * Records that a compaction rewrote every message after the system prompt and tools anyway: the held settings
+	 * rebuild and the kept restored transcript prompt, if any, are due, and stay due if a failed rebuild restores
+	 * them.
 	 */
-	noteRewritingCutAdmitted(): void {
+	notePromptRewritten(): void {
 		if (this.#heldSettingsRebuild) this.#heldSettingsRebuild.due = true;
 		const restored = this.#keptRestoredPrompt();
 		if (restored) restored.due = true;
@@ -7100,9 +7103,9 @@ export class SessionTools {
 	}
 
 	/**
-	 * Runs the held settings rebuild once it is due ({@link withheldChangeDue}): the prompt cache entry the cut rule
-	 * reads has `lapsed` or the next request cannot read it, the cut rule admitted a cut under the hold that rewrites
-	 * every message, or the change is five minutes old, however warm the entry stayed. Runs it too when the prompt
+	 * Runs the held settings rebuild once it is due ({@link withheldChangeDue}): the prompt cache entry the next
+	 * request reads has `lapsed` or cannot be read, a compaction under the hold rewrote every message, or the change
+	 * is five minutes old, however warm the entry stayed. Runs it too when the prompt
 	 * is no longer bound ({@link #holdSettingsRebuild}).
 	 */
 	absorbHeldSettingsRebuild(lapsed: boolean): Promise<void> {
