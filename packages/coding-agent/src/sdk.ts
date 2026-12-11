@@ -2522,7 +2522,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 	// Whether the session held any entry when this launch got it: read before this launch appends to it
 	// (the interrupted-turn records below, the startup `model_change` and settings entries).
-	const sessionHadEntries = sessionManager.getLeafEntry() !== undefined || !sessionManager.isHistoryLoaded();
+	const sessionHadEntries = sessionManager.hasEntries();
 
 	// An abnormal process exit after a non-terminal message tail is durable
 	// evidence that the old process can no longer finish that turn. Preserve the

@@ -2288,10 +2288,10 @@ export class SessionManager {
 	 */
 	#unconfirmedPublishPath: string | undefined;
 	/**
-	 * A deferred publish's confirmation arrived after {@link seal} and found
-	 * the transcript had outgrown the body it confirmed. The seal refuses the
-	 * re-issue that confirmation owes, so {@link close} publishes the
-	 * transcript once its drain settles.
+	 * A write owed after {@link seal}, which refuses it: a deferred publish's
+	 * confirmation found the transcript had outgrown the body it confirmed, or
+	 * the scope load that unsaved entries waited for ({@link #startScopeLoad})
+	 * landed. {@link close} publishes the transcript once its drain settles.
 	 */
 	#closeOwesPublish = false;
 	/** Lazy gate crossed (ensureOnDisk / loaded file): every entry must persist from now on. */
@@ -7876,8 +7876,8 @@ export class SessionManager {
 
 	/**
 	 * Start the load of `file` by its key as {@link #scopeLoad}. When it lands, the entries that waited are written
-	 * as an append would write them; a failed load is reported as a failed write is, and kept as
-	 * {@link #failedScopeLoad}.
+	 * as an append would write them, or, after a {@link seal}, left to {@link close} ({@link #closeOwesPublish}); a
+	 * failed load is reported as a failed write is, and kept as {@link #failedScopeLoad}.
 	 */
 	#startScopeLoad(file: string): void {
 		const load: Promise<void> = (async () => {
@@ -7886,7 +7886,10 @@ export class SessionManager {
 			() => {
 				if (this.#scopeLoad === load) this.#scopeLoad = undefined;
 				if (this.#failedScopeLoad?.file === file) this.#failedScopeLoad = undefined;
-				if (!this.#released && this.#hasUnsavedEntries()) this.#appendToCurrentSessionFile();
+				if (this.#hasUnsavedEntries()) {
+					if (this.#released) this.#closeOwesPublish = true;
+					else this.#appendToCurrentSessionFile();
+				}
 			},
 			(err: unknown) => {
 				if (this.#scopeLoad === load) this.#scopeLoad = undefined;
@@ -11198,6 +11201,11 @@ export class SessionManager {
 	/** Drop the stash: a committed switch to a different session adopts that session's identity. */
 	clearTaskSiblingCandidate(): void {
 		this.#taskSiblingCandidate = undefined;
+	}
+
+	/** Whether the session holds any entry, the ones a resume from its newest compaction on left unread included. */
+	hasEntries(): boolean {
+		return this.#entries.length > 0 || this.#history !== undefined;
 	}
 
 	/**

@@ -1828,10 +1828,11 @@ export interface ResumeTarget {
  * A key that matched only a file's name asks for the session that name
  * records, so a file that now holds another session is followed to the copies
  * that continue the named one. A file that no longer reads as a session is
- * not listed at all, and a whole id matches no file that holds another
- * session; such a file is found here by its generated name, in the same
- * scopes the lookup searched. That step reads the store's index as the
- * lookup left it: the lookup refreshed it, or `options.refresh` said not to.
+ * not listed at all, and a whole id or a prefix of a canonical id matches no
+ * file that holds another session; such a file is found here by its generated
+ * name, in the same scopes the lookup searched. That step reads the store's
+ * index as the lookup left it: the lookup refreshed it, or `options.refresh`
+ * said not to.
  */
 export async function resolveResumeTarget(
 	sessionArg: string,
@@ -2576,6 +2577,12 @@ function sessionMatchesResumeArg(session: SessionInfo, sessionArg: string): bool
 		return true;
 	}
 
+	// A prefix of a canonical id matches only the id a header names, never a file's name: the file may hold another
+	// session now. An id table's lookup of the prefix judges a file the same way.
+	if (isCanonicalSessionIdPrefix(normalizedArg)) {
+		return false;
+	}
+
 	const fileName = path.basename(session.path, ".jsonl").toLowerCase();
 	if (fileName.startsWith(normalizedArg)) {
 		return true;
@@ -2592,8 +2599,9 @@ function sessionMatchesResumeArg(session: SessionInfo, sessionArg: string): bool
 
 /**
  * The session a resume key selects in one scope's listing: the one whose id is the key,
- * else (unless `exactId`) the first whose id or file name starts with it. An exact id
- * wins over a prefix match that the listing puts first.
+ * else (unless `exactId`) the first whose id starts with it or, for a key that is no
+ * prefix of a canonical id, whose file name does. An exact id wins over a prefix match
+ * that the listing puts first.
  */
 function findResumeMatch(sessions: SessionInfo[], sessionArg: string, exactId: boolean): SessionInfo | undefined {
 	const normalizedArg = sessionArg.toLowerCase();
@@ -2815,9 +2823,11 @@ async function sessionWithIdPrefix(
  * refreshed first unless `options.refresh` is false (then loaded only when
  * the store has not loaded it), and its orphaned backups are recovered, as
  * {@link listSessions} does. The table's answer for the files directly in a
- * project directory goes to `prefixRead`. Any other key, and a
- * storage without an id table, is matched by id or file name against every
- * session the local scope lists, and then against every session.
+ * project directory goes to `prefixRead`. Any other key, and a storage
+ * without an id table, is matched against every session the local scope
+ * lists, and then against every session: by id or file name, but a prefix
+ * of a canonical id only by the id a header names, whether or not the store
+ * has an id table.
  */
 async function resolveKeyPrefix(
 	sessionArg: string,
@@ -2907,11 +2917,13 @@ async function resolveKeyPrefix(
  * session whose id is that id matches it, with or without `exactId`: the
  * newest archive named for the id whose header holds it. When none does, the
  * newest of them that does not read as a session is handed back by its name.
- * A prefix of a canonical id is looked up through the store's id table and
- * matched by the id a session header names, in the local scope and then in
- * the other project directories ({@link resolveKeyPrefix}, by a range of
- * its index, case aside); any other key is matched against every session
- * the local scope lists, and then against every session. It takes the
+ * A prefix of a canonical id is matched only by the id a session header
+ * names, whether or not the store has an id table: through that table, in
+ * the local scope and then in the other project directories
+ * ({@link resolveKeyPrefix}, by a range of its index, case aside), else
+ * against every session the local scope lists, and then against every
+ * session. Any other key is matched by id or file name against every
+ * session the local scope lists, and then against every session. It takes the
  * newest archive it names. Each file a scope or the archive search reads
  * is read again, never taken from the listing's scan cache, so a match is
  * judged by the header of the bytes stored now. `storageOrOptions` is the
