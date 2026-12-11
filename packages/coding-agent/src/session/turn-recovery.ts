@@ -4852,11 +4852,10 @@ export class TurnRecovery {
 			}
 		}
 		if (
-			((classifierRefusal && !sameModelRefusalRetry) || accountPolicyDenial) &&
+			(accountPolicyDenial ||
+				(classifierRefusal && !sameModelRefusalRetry && !stripDemotedReasoning && !resampleMidStreamRefusal)) &&
 			!switchedCredential &&
-			!switchedModel &&
-			!stripDemotedReasoning &&
-			!resampleMidStreamRefusal
+			!switchedModel
 		) {
 			if (poolUnavailableReason) AIError.editErrorText(message, text => `${text}\n\n${poolUnavailableReason}`);
 			// A prior attempt in this saga already announced `auto_retry_start`

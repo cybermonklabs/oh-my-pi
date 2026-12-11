@@ -3730,6 +3730,73 @@ describe("AgentSession retry fallback", () => {
 			expect(lastAssistant(run.session).content).toEqual([{ type: "text", text: answer }]);
 		});
 
+		it.each([
+			{
+				maxRetries: 1,
+				requests: [`${SONNET} omit=false`, `${SONNET} omit=true`, `${MINI} omit=false`],
+			},
+			{
+				maxRetries: 4,
+				requests: [
+					`${SONNET} omit=false`,
+					`${SONNET} omit=true`,
+					`${SONNET} omit=true`,
+					`${SONNET} omit=true`,
+					`${MINI} omit=false`,
+				],
+			},
+		])(
+			"repairs demoted reasoning before spending the shared unchanged-resend allowance (maxRetries=$maxRetries)",
+			async ({ maxRetries, requests }) => {
+				const omits: string[] = [];
+				const run: FallbackRun = h.fallback({
+					chains: [MINI],
+					settings: { "retry.maxRetries": maxRetries },
+					respond: (model, { attempt }) => {
+						omits.push(`${sel(model)} omit=${run.session.omitsDemotedReasoning(model)}`);
+						if (sel(model) === MINI) return { content: ["GPT answer"] };
+						return reasoningRefusal(attempt === 0 ? 2 : 0);
+					},
+				});
+
+				await turn(run.session, "Recover from repeated reasoning extraction refusals");
+
+				expect(omits).toEqual([...requests]);
+				expect(run.events("auto_retry_start").map(event => event.delayMs)).toEqual(
+					Array<number>(requests.length - 1).fill(0),
+				);
+				expect(run.events("retry_fallback_applied")).toEqual([
+					applied(SONNET, MINI, "default", "Refusal (reasoning_extraction)"),
+				]);
+				expect(lastAssistant(run.session).content).toEqual([{ type: "text", text: "GPT answer" }]);
+			},
+		);
+
+		it.each([
+			{ name: "demoted-reasoning repair", demotedReasoningBlocks: 2 },
+			{ name: "mid-stream resample", demotedReasoningBlocks: 0 },
+		])("does not let a $name bypass an account-policy denial", async ({ demotedReasoningBlocks }) => {
+			const denial = "OAuth authentication is currently not allowed for this organization.";
+			const rotate = vi.spyOn(h.authStorage.limits, "rotate").mockResolvedValue({ switched: false });
+			const refusal = { ...reasoningRefusal(demotedReasoningBlocks), errorMessage: denial };
+			const { session, requested, events } = h.fallback({
+				settings: { "retry.maxRetries": 4, "retry.modelFallback": false },
+				respond: { [SONNET]: refusal },
+			});
+
+			await turn(session, "Stop on a policy denial that also carries refusal metadata");
+
+			expect(rotate).toHaveBeenCalledTimes(1);
+			expect(requested).toEqual([SONNET]);
+			expect(events("auto_retry_start")).toEqual([]);
+			expect(events("retry_fallback_applied")).toEqual([]);
+			expect(session.getLastAssistantMessage()).toMatchObject({
+				stopReason: "error",
+				errorMessage: denial,
+				stopDetails: refusal.stopDetails,
+			});
+		});
+
 		it("recovers a gateway Claude id the catalog does not recognize, and only for that model (#21172)", async () => {
 			// A gateway alias for Claude the taxonomy cannot place: no catalog identity, same classifier.
 			const gatewayClaude = buildModel({

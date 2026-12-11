@@ -50,12 +50,13 @@ hold preserves the observer, but neither its hold function nor its `isClosed`
 probe calls it. Observer exceptions are logged without replacing the transport's
 result. Custom transports can provide the observer at their actual-send boundary too.
 
-The agent loop uses the first actual-send notification of a main request to record its per-call
-context messages. Legacy custom `streamFn` and `streamSimple` providers need no new mandatory observer:
-inference response headers (not a WebSocket handshake), nonempty response content, or successful
-completion also settle that request's record once. Response evidence never invokes the physical-send
-observer. A start marker, empty delta, local preparation failure, or a hold that answers before
-cancellation or re-pause must not make an unsent message count as previously sent history.
+The agent loop records a main request's per-call context messages from the provider's
+`onResponse`, not `onDispatch`. Legacy custom `streamFn` and `streamSimple` providers need
+no new mandatory observer: inference response headers (not a WebSocket handshake),
+nonempty response content, or successful completion also settle that request's record once.
+Response evidence never invokes the physical-send observer. A start marker, empty delta,
+local preparation failure, or a hold that answers before cancellation or re-pause must
+not make an unsent message count as previously sent history.
 
 ## Delta throttling behavior
 
