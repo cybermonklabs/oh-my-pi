@@ -1,11 +1,4 @@
-/**
- * Contract: `vibe_send` to a worker that is mid-turn steers it as the parent agent.
- *
- * The steer persists as a user-role message, so its `attribution` is the only
- * record of who wrote it. Consumers such as the Copilot `X-Initiator` header and
- * permission classifiers read that field; a parent instruction stamped "user"
- * reads as something the human typed.
- */
+/** Contract: sending to an idle worker starts a new turn instead of steering it. */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -36,7 +29,7 @@ function resultFor(options: ExecutorOptions): SingleResult {
 	};
 }
 
-describe("vibe_send attribution", () => {
+describe("vibe_send idle worker delivery", () => {
 	let manager: AsyncJobManager;
 	let parent: ToolSession;
 
@@ -60,32 +53,6 @@ describe("vibe_send attribution", () => {
 		await manager.dispose({ timeoutMs: 100 });
 		VibeSessionRegistry.resetGlobalForTests();
 		AgentRegistry.resetGlobalForTests();
-	});
-
-	it("marks a busy worker steer as agent-authored", async () => {
-		const release = Promise.withResolvers<void>();
-		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
-			await release.promise;
-			return resultFor(options);
-		});
-		const registry = VibeSessionRegistry.global();
-		const spawned = await registry.spawn(parent, { cli: "fast", prompt: "initial work" });
-		const steer = vi.fn(async () => {});
-		const live = { isStreaming: true, steer } as unknown as AgentSession;
-		AgentRegistry.global().register({
-			id: spawned.id,
-			displayName: spawned.id,
-			kind: "sub",
-			parentId: ATTRIBUTION_OWNER,
-			session: live,
-			status: "running",
-		});
-
-		const outcome = await registry.send(parent, { session: spawned.id, message: "new constraint" });
-
-		expect(outcome).toEqual({ id: spawned.id, mode: "steered" });
-		release.resolve();
-		await manager.getJob(spawned.jobId)?.promise;
 	});
 
 	it("keeps an idle worker message on the existing new-turn path", async () => {

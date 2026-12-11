@@ -43,6 +43,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionAdvisors } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
+import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionMemory } from "@oh-my-pi/pi-coding-agent/session/session-memory";
 import * as settingsStream from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
@@ -86,12 +87,20 @@ function compactionRefusalOf(failure: unknown): unknown {
 	return failure instanceof Error && failure.name === "NativeCompactionError" ? failure.cause : failure;
 }
 
-/** Polls a session state that settles in the background with no public completion signal; bounded below the test's limit. */
-async function until(settled: () => boolean, label: string): Promise<void> {
-	for (let attempt = 0; !settled(); attempt++) {
-		if (attempt >= 300) throw new Error(`Timed out waiting for ${label}`);
-		await Bun.sleep(10);
-	}
+/** Captures each run's completion before a refused run can clear the maintenance's current speculation. */
+function captureSpeculationCompletion(): () => Promise<void> | undefined {
+	const start = SessionMaintenance.prototype.maybeStartSpeculativeCompaction;
+	let completion: Promise<void> | undefined;
+	vi.spyOn(SessionMaintenance.prototype, "maybeStartSpeculativeCompaction").mockImplementation(function (
+		this: SessionMaintenance,
+		...args
+	) {
+		const result = start.apply(this, args);
+		const current = this.speculationCompletion;
+		if (current !== undefined && current !== completion) completion = current;
+		return result;
+	});
+	return () => completion;
 }
 
 /** One Anthropic Messages SSE answer that says "ok"; `cacheWrite` input tokens written to the prompt cache. */
@@ -3147,6 +3156,7 @@ describe("advisor memory context", () => {
 	// Failure mode: a background speculative compaction sends its summary request after a clear, past the barrier.
 	it("refuses a speculative compaction while repair fails, then speculates after publication", async () => {
 		tempDir = TempDir.createSync("@pi-memory-speculation-admission-");
+		const speculationCompletion = captureSpeculationCompletion();
 		const live: { session?: AgentSession } = {};
 		const repair = failingRepair();
 		let clearOnSend = false;
@@ -3187,11 +3197,12 @@ describe("advisor memory context", () => {
 		clearOnSend = true;
 		nearThreshold = true;
 		await advised.prompt("Second turn nears the threshold.");
+		const refusedSpeculation = speculationCompletion();
+		if (!refusedSpeculation) throw new Error("Expected the memory-refused speculation to start");
 		// Settled either way: refused and idle, or (the failure) its summary request sent.
-		await until(
-			() => (repair.refused > 0 && advised.compactionSpeculation === "idle") || requests.some(isSummary),
-			"the speculation to settle",
-		);
+		await Promise.race([refusedSpeculation, summarized.promise]);
+		expect(repair.refused).toBeGreaterThan(0);
+		expect(advised.compactionSpeculation).toBe("idle");
 		expect(requests.filter(isSummary)).toHaveLength(0);
 		repair.failing = false;
 		nearThreshold = true;
@@ -3845,6 +3856,8 @@ describe("advisor memory context", () => {
 	// the session, so the next speculation, once memory is republished, summarizes locally instead of natively.
 	it("keeps native speculation after memory refuses a speculative native compaction", async () => {
 		tempDir = TempDir.createSync("@pi-memory-speculation-demotion-");
+		const speculationCompletion = captureSpeculationCompletion();
+		const entered = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
 		let pause = false;
 		let waiting = false;
@@ -3855,6 +3868,7 @@ describe("advisor memory context", () => {
 				if (!pause) return;
 				pause = false;
 				waiting = true;
+				entered.resolve();
 				await release.promise;
 			},
 			respond: async () => {
@@ -3921,20 +3935,32 @@ describe("advisor memory context", () => {
 		pause = true;
 		nearThreshold = true;
 		await advised.prompt("Second turn nears the threshold.");
-		await until(() => waiting, "the speculative native compaction to reach its send");
-		// Memory clears while the speculation's native request waits at its send, and its repair fails.
-		await localBackend.clear(tempDir.path(), tempDir.path(), advised);
-		const repair = failingRepair();
-		repair.failing = true;
-		release.resolve();
-		await until(() => advised.compactionSpeculation === "idle", "the refused speculation to settle");
-		expect(wire).toHaveLength(0);
-		repair.failing = false;
-		nearThreshold = true;
-		await advised.prompt("Third turn nears the threshold again.");
-		await until(() => wire.length > 0 || requests.some(isSummary), "the next speculation to send");
-		expect({ native: wire.length, local: requests.filter(isSummary).length }).toEqual({ native: 1, local: 0 });
-		expect(wire[0]).not.toContain("CLEARED-SPECULATION-DEMOTION-MEMORY");
+		const refusedSpeculation = speculationCompletion();
+		try {
+			if (!refusedSpeculation) throw new Error("Expected the native speculation to start");
+			await entered.promise;
+			expect(waiting).toBe(true);
+			// Memory clears while the speculation's native request waits at its send, and its repair fails.
+			await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+			const repair = failingRepair();
+			repair.failing = true;
+			release.resolve();
+			await refusedSpeculation;
+			expect(advised.compactionSpeculation).toBe("idle");
+			expect(wire).toHaveLength(0);
+			repair.failing = false;
+			nearThreshold = true;
+			await advised.prompt("Third turn nears the threshold again.");
+			const nextSpeculation = speculationCompletion();
+			if (!nextSpeculation || nextSpeculation === refusedSpeculation)
+				throw new Error("Expected the next native speculation to start");
+			await nextSpeculation;
+			expect(wire.length > 0 || requests.some(isSummary)).toBe(true);
+			expect({ native: wire.length, local: requests.filter(isSummary).length }).toEqual({ native: 1, local: 0 });
+			expect(wire[0]).not.toContain("CLEARED-SPECULATION-DEMOTION-MEMORY");
+		} finally {
+			release.resolve();
+		}
 	}, 20_000);
 
 	// Failure mode: memory cleared while the provider prepares a request (`onPayload`, auth, request recording) still
