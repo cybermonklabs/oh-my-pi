@@ -1,12 +1,18 @@
-import { afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { agentPauseGate, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Context, FetchImpl, Message, Model, ProviderSessionState } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
+import { withTimeout } from "@oh-my-pi/pi-utils";
 import { nestedChain } from "../../ai/test/helpers/deep-nesting";
 import { assistantMessage, userMessage, useSessionHarness } from "./helpers/agent-session-8";
+import { captureFetchBodies, LeanSessionKit } from "./helpers/sdk-lean-session";
+import { ONE_PIXEL_PNG } from "./helpers/skill-image-vision";
+import { testModel } from "./helpers/t-model-3";
 
 /** A completed Responses stream that answers "Answer". */
 function response(id: string): Response {
@@ -286,6 +292,85 @@ describe("one-shot side request state", () => {
 		await waiting;
 		expect(released).toBe(true);
 	});
+
+	it.each(["unpaused", "resumed", "model changed"] as const)(
+		"holds request-time side image descriptions before spending, then rejects a stale model (%s)",
+		async scenario => {
+			await using kit = new LeanSessionKit("@pi-side-image-pause-", { keys: ["test"] });
+			const textOnly = testModel({ id: "side-text" });
+			const vision = testModel({ id: "side-vision", input: ["text", "image"] });
+			vi.spyOn(kit.modelRegistry, "getAvailable").mockReturnValue([textOnly, vision]);
+			const bodies = captureFetchBodies();
+			const session = await kit.start({
+				model: textOnly,
+				settings: Settings.isolated({
+					"compaction.enabled": false,
+					"images.describeForTextModels": true,
+					modelRoles: { vision: "test/side-vision" },
+				}),
+			});
+			const normalizing = Promise.withResolvers<void>();
+			const releaseNormalization = Promise.withResolvers<void>();
+			const normalize = imageLoading.normalizeModelContextImages;
+			vi.spyOn(imageLoading, "normalizeModelContextImages").mockImplementationOnce(async (images, options) => {
+				const normalized = await normalize(images, options);
+				normalizing.resolve();
+				await releaseNormalization.promise;
+				return normalized;
+			});
+			const held = Promise.withResolvers<void>();
+			const waitUntilResumed = agentPauseGate.waitUntilResumed.bind(agentPauseGate);
+			vi.spyOn(agentPauseGate, "waitUntilResumed").mockImplementation(signal => {
+				held.resolve();
+				return waitUntilResumed(signal);
+			});
+			const outcome = session
+				.runEphemeralTurn({
+					promptText: "Describe this side image",
+					promptImages: [{ type: "image", data: ONE_PIXEL_PNG, mimeType: "image/png" }],
+				})
+				.then(
+					result => result.replyText,
+					(error: unknown) => error,
+				);
+			try {
+				await withTimeout(normalizing.promise, 2_000, "Side image normalization did not start");
+				if (scenario !== "unpaused") agentPauseGate.pause();
+				releaseNormalization.resolve();
+				if (scenario !== "unpaused") {
+					await withTimeout(held.promise, 2_000, "Side image preparation did not wait for resume");
+					expect(bodies).toEqual([]);
+					if (scenario === "model changed") await session.setModel(vision);
+					agentPauseGate.resume();
+				}
+
+				const result = await outcome;
+				const visionCalls = bodies.filter(body => body.includes('"model":"side-vision"'));
+				const sideCalls = bodies.filter(body => body.includes('"model":"side-text"'));
+				if (scenario === "model changed") {
+					expect(result).toBeInstanceOf(Error);
+					expect(result).toMatchObject({
+						message: expect.stringMatching(/(?:Active|Requested) model changed during ephemeral turn/),
+					});
+					expect(visionCalls).toHaveLength(0);
+					expect(sideCalls).toHaveLength(0);
+					expect(bodies).toEqual([]);
+				} else {
+					// These controls traverse the SDK's real provider-context transform and pay for one description.
+					expect(result).toBe("ok");
+					expect(visionCalls).toHaveLength(1);
+					expect(sideCalls).toHaveLength(1);
+					expect(sideCalls[0]).toContain("<image path=");
+					expect(sideCalls[0]).not.toContain(ONE_PIXEL_PNG);
+				}
+			} finally {
+				releaseNormalization.resolve();
+				agentPauseGate.resume();
+				await outcome;
+			}
+		},
+		30_000,
+	);
 
 	// `/pause` is released by a human, not by a signal the turn carries, so a
 	// side turn held at entry outlived the session that asked for it: disposal

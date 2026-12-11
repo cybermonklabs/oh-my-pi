@@ -2096,7 +2096,10 @@ describe("AgentSession retry fallback", () => {
 						model: current.model?.id,
 						requested: current.requestedModel?.id,
 						events: fallbackEvents.length,
-						entries: fallbackEntries().length,
+						entries: current.sessionManager
+							.getEntries()
+							.filter(entry => entry.type === "model_change" && entry.role === EPHEMERAL_MODEL_CHANGE_ROLE)
+							.length,
 						calls: mock.calls.length,
 						cooling: modelRegistry.selectorSuppression(primarySelector) !== undefined,
 					}).toEqual({

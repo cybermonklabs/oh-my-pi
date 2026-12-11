@@ -113,6 +113,7 @@
 
 ### Fixed
 
+- Paused side requests wait before describing images, and selecting another model while paused cancels the stale request without a vision call.
 - Prompt and triggered-message admission now follows extension preparation and checks the prepared route; continued work prepares a fresh wake only after its governing turn ends.
 - Hidden next-turn context survives setup failure without duplication, and withdrawn preparation does not overwrite later model or thinking choices.
 - Restored sessions retain the failed-turn history needed by later requests, while Retry removes only its selected failure and paired tool results.
