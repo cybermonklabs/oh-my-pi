@@ -10,6 +10,7 @@ import {
 	coerceServiceTierByFamily,
 	type Model,
 	type OpenAIResponsesHistoryPayload,
+	type ProviderPayload,
 	type ServiceTierByFamily,
 } from "@oh-my-pi/pi-ai";
 import {
@@ -406,6 +407,30 @@ export function getReadableCompactionEntry(
 	return null;
 }
 
+/**
+ * First raw entry replayed before `compactionIndex` in model context. Native replacement history supplies its own
+ * kept turns; only entries after its snapshot replay from the branch. A partial open can begin immediately after
+ * that snapshot, whose id then survives only as the first loaded entry's parent. Callers must check the model-context
+ * reducer's bound before using a partial branch.
+ */
+export function compactionContextStart(
+	path: readonly SessionEntry[],
+	compaction: CompactionEntry,
+	compactionIndex: number,
+	providerPayload: ProviderPayload | undefined,
+): number {
+	const through = compaction.providerReplayThroughEntryId;
+	if (providerPayload?.type !== "openaiResponsesHistory") {
+		if (compaction.firstKeptEntryId !== "") return compactionKeptStart(path, compaction, compactionIndex);
+		if (providerPayload?.type !== "anthropicCompaction") return compactionIndex;
+	}
+	if (!through) return compactionIndex;
+	for (let index = compactionIndex - 1; index >= 0; index--) {
+		if (path[index].id === through) return index + 1;
+	}
+	return path[0]?.parentId === through ? 0 : compactionIndex;
+}
+
 export function buildSessionContext(
 	entries: SessionEntry[],
 	leafId?: string | null,
@@ -741,7 +766,6 @@ export function buildSessionContext(
 		}
 	} else if (compaction) {
 		const remotePayload = getOpenAiRemoteCompactionPayload(compaction);
-		const remoteReplacementHistory = remotePayload?.items;
 		// Anthropic server compaction persists a plain-text summary plus its
 		// native replay; the kept tail still comes from entries below.
 		const anthropicPayload = getAnthropicCompactionPayload(compaction.preserveData);
@@ -820,53 +844,40 @@ export function buildSessionContext(
 			}
 		}
 
-		// The remote replacement payload (OpenAI remote compaction) carries the
-		// kept turns for the LLM context only; it is not rendered as visible
-		// messages. The collapsed display transcript must still emit the kept
-		// SessionEntry rows so a remotely-compacted session keeps its recent
-		// turns visible instead of showing only the summary and post-compaction.
-		if (!remoteReplacementHistory || options?.transcript) {
-			// Emit kept messages (before compaction, starting from firstKeptEntryId).
-			// A replay-through boundary bounds the kept region only for a native Anthropic summary.
-			const retainedStart =
-				compaction.firstKeptEntryId === "" && !anthropicPayload
-					? compactionIdx
-					: compactionKeptStart(path, compaction, compactionIdx);
-			if (retainedStart < compactionIdx) {
-				let displayStartIdx = retainedStart;
-				if (options?.transcript) {
-					// `findCutPoint` may leave the collapsed display's kept region
-					// mid-turn. Trim only to a new turn initiated by the user:
-					// agent-authored custom messages (such as advisor notes) can
-					// follow the final answer of that same turn. Keep the original
-					// suffix when there is no later boundary, because the summary
-					// does not include that kept content.
-					for (let i = retainedStart; i < compactionIdx; i++) {
-						const entry = path[i];
-						if (isTurnStartEntry(entry) && (entry.type !== "custom_message" || isUserRequestEntry(entry))) {
-							displayStartIdx = i;
-							break;
-						}
-					}
-				}
+		// Native replacement history supplies the model's kept turns; the collapsed display still renders the
+		// stored kept region. Both replay entries appended after a native compaction's snapshot.
+		const retainedStart = options?.transcript
+			? compaction.firstKeptEntryId === "" && !anthropicPayload
+				? compactionIdx
+				: compactionKeptStart(path, compaction, compactionIdx)
+			: compactionContextStart(path, compaction, compactionIdx, providerPayload);
+		if (retainedStart < compactionIdx) {
+			let displayStartIdx = retainedStart;
+			if (options?.transcript) {
+				// `findCutPoint` may leave the collapsed display's kept region
+				// mid-turn. Trim only to a new turn initiated by the user:
+				// agent-authored custom messages (such as advisor notes) can
+				// follow the final answer of that same turn. Keep the original
+				// suffix when there is no later boundary, because the summary
+				// does not include that kept content.
 				for (let i = retainedStart; i < compactionIdx; i++) {
 					const entry = path[i];
-					if (i < displayStartIdx) {
-						// Hidden assistants still consume pending resets and update the
-						// previous-model state exactly as they do in the visible walk.
-						handleEntryResetTracking(entry);
-						if (entry.type === "message") trackMessageCacheState(entry.message);
-						continue;
+					if (isTurnStartEntry(entry) && (entry.type !== "custom_message" || isUserRequestEntry(entry))) {
+						displayStartIdx = i;
+						break;
 					}
-					appendMessage(entry);
 				}
 			}
-		} else if (compaction.providerReplayThroughEntryId) {
-			const replayThroughIdx = path.findIndex(entry => entry.id === compaction.providerReplayThroughEntryId);
-			if (replayThroughIdx >= 0 && replayThroughIdx < compactionIdx) {
-				for (let i = replayThroughIdx + 1; i < compactionIdx; i++) {
-					appendMessage(path[i]);
+			for (let i = retainedStart; i < compactionIdx; i++) {
+				const entry = path[i];
+				if (i < displayStartIdx) {
+					// Hidden assistants still consume pending resets and update the
+					// previous-model state exactly as they do in the visible walk.
+					handleEntryResetTracking(entry);
+					if (entry.type === "message") trackMessageCacheState(entry.message);
+					continue;
 				}
+				appendMessage(entry);
 			}
 		}
 

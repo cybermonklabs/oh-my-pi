@@ -698,6 +698,99 @@ describe("release readers after a partial resume", () => {
 		vi.restoreAllMocks();
 	});
 
+	for (const compactAt of ["before resume", "after resume"] as const) {
+		it(`prunes the native replay across /clear when compacted ${compactAt}, without loading older history`, async () => {
+			using dir = TempDir.createSync("@omp-resume-release-prune-");
+			const body = "export const value = 1;\n".repeat(200);
+			let targets: { snapshot: string; useless: string; read: string } | undefined;
+			const appendRead = (manager: SessionManager, callId: string): string => {
+				manager.appendMessage({
+					...assistant("", "anthropic"),
+					stopReason: "toolUse",
+					content: [{ type: "toolCall", id: callId, name: "read", arguments: { path: "src/replayed.ts" } }],
+				});
+				return manager.appendMessage({
+					...toolResult("read", {}),
+					toolCallId: callId,
+					content: [{ type: "text", text: body }],
+				});
+			};
+			const appendReplay = (manager: SessionManager): void => {
+				const snapshot = manager.appendMessage(user("the native compaction snapshot"));
+				manager.appendMessage({
+					...assistant("", "anthropic"),
+					stopReason: "toolUse",
+					content: [{ type: "toolCall", id: "replayed-grep", name: "grep", arguments: { pattern: "value" } }],
+				});
+				const useless = manager.appendMessage({
+					...toolResult("grep", {}),
+					toolCallId: "replayed-grep",
+					content: [{ type: "text", text: body }],
+					useless: true,
+				});
+				manager.appendResetBoundary();
+				const read = appendRead(manager, "replayed-read");
+				manager.appendCompaction("native summary", undefined, "", 1000, {
+					preserveData: ANTHROPIC_NATIVE_KEPT_NONE,
+					providerReplayThroughEntryId: snapshot,
+				});
+				targets = { snapshot, useless, read };
+			};
+			const f = await generateCompactedSession(dir.path(), {
+				afterCompaction: compactAt === "before resume" ? appendReplay : undefined,
+			});
+			const [partial, full] = await onBothPaths(
+				f,
+				async ({ session, manager, path }) => {
+					if (compactAt === "after resume") appendReplay(manager);
+					if (!targets) throw new Error("Expected the compaction's replayed results");
+					const { snapshot, useless, read } = targets;
+					if (path === "partial" && compactAt === "before resume") {
+						expect(manager.getLoadedBranch().some(entry => entry.id === snapshot)).toBe(false);
+					}
+					const context = session.buildDisplaySessionContext();
+					for (const toolCallId of ["replayed-grep", "replayed-read"]) {
+						expect(
+							context.messages.some(
+								message => message.role === "toolResult" && message.toolCallId === toolCallId,
+							),
+						).toBe(true);
+					}
+					session.agent.replaceMessages(context.messages);
+					appendRead(manager, "newer-read");
+					const final = assistant("Read the newer contents.", "anthropic");
+					// Prefix-bound thinking blocks warm-cache pruning with this assistant suffix. Age the final message
+					// past maintenance's 90-minute idle threshold on each path before the turn ends.
+					setSystemTime(new Date(final.timestamp + 91 * 60_000));
+					session.agent.emitExternalEvent({ type: "message_end", message: final });
+					session.agent.emitExternalEvent({ type: "agent_end", messages: [final] });
+					await session.waitForIdle();
+					return [useless, read].map(id => {
+						const entry = manager.getEntry(id);
+						if (entry?.type !== "message" || entry.message.role !== "toolResult") {
+							throw new Error(`Expected replayed tool result ${id}`);
+						}
+						expect(entry.message.prunedAt).toBeDefined();
+						return entry.message.content;
+					});
+				},
+				{
+					fullOpen: true,
+					options: {
+						settings: Settings.isolated({
+							"compaction.enabled": false,
+							"compaction.supersedeReads": true,
+							"compaction.dropUseless": true,
+							"retry.enabled": false,
+						}),
+					},
+				},
+			);
+			expect(partial).toMatchObject({ fences: 0, loaded: false });
+			expect(partial.result).toEqual(full.result);
+		}, 120_000);
+	}
+
 	// The definitions a session stored for the tools its requests sent are given to the agent as sent at open
 	// (`SessionTools.#restoreSentToolDefinitions`), so a tool withdrawn before a restart keeps its bytes. Read by a
 	// whole-branch walk, a partial resume failed to open at all.

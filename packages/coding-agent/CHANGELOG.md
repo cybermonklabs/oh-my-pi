@@ -121,6 +121,7 @@
 
 ### Fixed
 
+- Tool results still sent after a native compaction across `/clear` are pruned when superseded or useless, including after a partial resume, without loading older history each turn.
 - Importing memory-recall helpers no longer fails during session-module initialization.
 - Resuming sessions follows continuations whose headers exceed the 4 KiB listing prefix.
 - Sessions using `secrets.maskSessionStore` resume partially under a stable mask without copying newly masked values into new resume records.

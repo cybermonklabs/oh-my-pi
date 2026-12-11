@@ -34,6 +34,7 @@ import {
 	type CompactionSettings as EngineCompactionSettings,
 	effectiveReserveTokens,
 	findTranscriptUsageAnchor,
+	getAnthropicCompactionPayload,
 	invalidateMessageCache,
 	isTranscriptUsageAnchor,
 	NativeCompactionError,
@@ -132,6 +133,7 @@ import {
 import type { BuildSessionContextOptions, SessionContext } from "./session-context";
 import {
 	buildSessionContext,
+	compactionContextStart,
 	getLatestCompactionEntry,
 	getOpenAiRemoteCompactionPayload,
 	getReadableCompactionEntry,
@@ -1025,11 +1027,34 @@ export class SessionMaintenance {
 		return entry?.change === undefined ? entry : undefined;
 	}
 
+	/**
+	 * Raw entries the active model can replay, bounded by what this manager loaded. Do not pass an already-cut branch
+	 * through `historyAfterLatestReset`: its missing replay-through entry can make that helper skip a still-sent tail.
+	 */
+	#pruneHistory(model: Model | undefined): PassHistory<readonly SessionEntry[]> {
+		const manager = this.#host.sessionManager;
+		if (!manager.isHistoryLoaded()) manager.readReducer(modelContextReducer, { model });
+		const branch = manager.getLoadedBranch();
+		const compaction = getReadableCompactionEntry(branch, model);
+		const compactionIndex = compaction ? branch.indexOf(compaction) : -1;
+		const resetIndex = branch.findLastIndex(entry => entry.type === "reset_boundary");
+		let start = 0;
+		if (resetIndex > compactionIndex) {
+			start = resetIndex + 1;
+		} else if (compaction) {
+			const payload =
+				getOpenAiRemoteCompactionPayload(compaction) ?? getAnthropicCompactionPayload(compaction.preserveData);
+			start = compactionContextStart(branch, compaction, compactionIndex, payload);
+		}
+		const entries = start === 0 ? branch : branch.slice(start);
+		// The replay range is already sliced, so no additional boundary is needed. Resolving the compaction again
+		// could skip replayed entries when its snapshot lies outside this range.
+		return { entries, keepBoundaryId: undefined };
+	}
+
 	#pruneToolOutputs(): { prunedCount: number; tokensSaved: number } | undefined {
-		const { entries: branchEntries, keepBoundaryId } = historyAfterLatestReset(
-			this.#host.sessionManager.getBranchFromCut(),
-		);
 		const model = this.#host.model();
+		const { entries: branchEntries, keepBoundaryId } = this.#pruneHistory(model);
 		const result = pruneToolOutputs(
 			branchEntries,
 			this.#tokenizer,
@@ -1070,10 +1095,8 @@ export class SessionMaintenance {
 	#pruneStaleToolResults(): { prunedCount: number; tokensSaved: number } | undefined {
 		const { supersedeReads, dropUseless } = this.#compactionSettings;
 		if (!supersedeReads && !dropUseless) return undefined;
-		const { entries: branchEntries, keepBoundaryId } = historyAfterLatestReset(
-			this.#host.sessionManager.getBranchFromCut(),
-		);
 		const model = this.#host.model();
+		const { entries: branchEntries, keepBoundaryId } = this.#pruneHistory(model);
 		const result = pruneSupersededToolResults(
 			branchEntries,
 			this.#tokenizer,
