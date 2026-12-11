@@ -30,6 +30,10 @@
  *   to the home worker, whose next patch reconciles; asynchronous commands
  *   are RPC to the publisher.
  *
+ * Message and entry deltas share deeply equal messages one to one by persistence key. Each list indexes only
+ * unpaired messages, so an append never scans its earlier history. An entry whose content differs from the
+ * message under its key (a persisted display variant) keeps its own copy.
+ *
  * `subscribe` turns the worker's event stream (and view state) on while any
  * listener is attached; run-state listeners are fed by every transition the
  * publisher reports. A closed mirror keeps its last state, rejects commands
@@ -106,6 +110,7 @@ import {
 import type { CustomEntry, SessionEntry } from "../session/session-entries";
 import { recordPredictionAcceptance, recordPredictionOffers } from "../session/session-index";
 import { conversationTip, lastModelChangeRole, SessionEntryIndex } from "../session/session-manager";
+import { sessionMessagePersistenceKey } from "../session/turn-persistence";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "../tools/todo";
@@ -195,7 +200,7 @@ function emptyPublishedState(): PublishedSessionState {
 }
 
 /** View state of a mirror main has not watched yet. */
-function emptyViewState(): SessionViewState {
+export function emptyViewState(): SessionViewState {
 	return {
 		providerSessionId: "",
 		sessionName: undefined,
@@ -264,6 +269,98 @@ function withoutIndex<T>(list: readonly T[], index: number): T[] {
 	return index < 0 || index >= list.length ? [...list] : [...list.slice(0, index), ...list.slice(index + 1)];
 }
 
+/** Messages one mirrored list holds that the other list has no equal object for yet. */
+type UnpairedMessages = Map<string, AgentMessage[]>;
+
+function addUnpaired(
+	unpaired: UnpairedMessages,
+	message: AgentMessage,
+	key = sessionMessagePersistenceKey(message),
+): void {
+	if (key === undefined) return;
+	const list = unpaired.get(key);
+	if (list) list.push(message);
+	else unpaired.set(key, [message]);
+}
+
+function isWalkedContainer(value: object): boolean {
+	if (Array.isArray(value)) return Object.getPrototypeOf(value) === Array.prototype;
+	const proto = Object.getPrototypeOf(value);
+	return proto === Object.prototype || proto === null;
+}
+
+function ownEnumerableSymbols(value: object): symbol[] {
+	const symbols = Object.getOwnPropertySymbols(value);
+	if (symbols.length === 0) return symbols;
+	return symbols.filter(sym => Object.prototype.propertyIsEnumerable.call(value, sym));
+}
+
+/** Strict equality without recursive stack growth for deeply nested tool results; cycles may unfold to equal trees. */
+function strictDeepEquals(a: unknown, b: unknown): boolean {
+	if (Object.is(a, b)) return true;
+	if (typeof a !== "object" || a === null || typeof b !== "object" || b === null) return false;
+	const stack: Array<[unknown, unknown]> = [[a, b]];
+	let seen: WeakMap<object, WeakSet<object>> | undefined;
+	let steps = 0;
+	while (stack.length > 0) {
+		const [x, y] = stack.pop()!;
+		if (Object.is(x, y)) continue;
+		if (typeof x !== "object" || x === null || typeof y !== "object" || y === null) return false;
+		if (Object.getPrototypeOf(x) !== Object.getPrototypeOf(y)) return false;
+		const xArray = Array.isArray(x);
+		if (xArray !== Array.isArray(y)) return false;
+		if (!isWalkedContainer(x)) {
+			if (!Bun.deepEquals(x, y, true)) return false;
+			continue;
+		}
+		steps++;
+		if (steps > 16) {
+			if (!seen) seen = new WeakMap();
+			let mates = seen.get(x);
+			if (mates?.has(y)) continue;
+			if (!mates) {
+				mates = new WeakSet();
+				seen.set(x, mates);
+			}
+			mates.add(y);
+		}
+		if (xArray && (x as unknown[]).length !== (y as unknown[]).length) return false;
+		const xKeys = Object.keys(x);
+		const yKeys = Object.keys(y);
+		if (xKeys.length !== yKeys.length) return false;
+		const xSyms = ownEnumerableSymbols(x);
+		const ySyms = ownEnumerableSymbols(y);
+		if (xSyms.length !== ySyms.length) return false;
+		const xRec = x as Record<PropertyKey, unknown>;
+		const yRec = y as Record<PropertyKey, unknown>;
+		for (const key of xKeys) {
+			if (!Object.hasOwn(y, key) || !Object.prototype.propertyIsEnumerable.call(y, key)) return false;
+			stack.push([xRec[key], yRec[key]]);
+		}
+		for (const sym of xSyms) {
+			if (!Object.hasOwn(y, sym) || !Object.prototype.propertyIsEnumerable.call(y, sym)) return false;
+			stack.push([xRec[sym], yRec[sym]]);
+		}
+	}
+	return true;
+}
+
+/** Pair equal messages one to one by persistence key, never replacing a message with an entry's restored secrets. */
+function share(message: AgentMessage, others: UnpairedMessages, own: UnpairedMessages): AgentMessage {
+	const key = sessionMessagePersistenceKey(message);
+	if (key === undefined) return message;
+	const candidates = others.get(key);
+	const at = candidates ? candidates.findIndex(candidate => strictDeepEquals(candidate, message)) : -1;
+	const shared = at < 0 ? undefined : candidates?.[at];
+	if (shared && candidates) {
+		if (candidates.length === 1) others.delete(key);
+		else candidates.splice(at, 1);
+		return shared;
+	}
+	addUnpaired(own, message, key);
+	return message;
+}
+
 /** {@link AgentViewSession} for a session homed on a subagent worker; see the module doc. */
 export class RemoteAgentSession implements AgentViewSession {
 	readonly instanceKey: string;
@@ -301,6 +398,9 @@ export class RemoteAgentSession implements AgentViewSession {
 	#streamBase: AgentMessage | undefined;
 	#entries: SessionEntry[] = [];
 	readonly #entryIndex = new SessionEntryIndex();
+	/** Only unmatched messages are indexed; appends never scan the mirrored history. */
+	readonly #unpairedMessages: UnpairedMessages = new Map();
+	readonly #unpairedEntries: UnpairedMessages = new Map();
 	/** Custom entries appended here and not yet echoed back by the home worker. */
 	readonly #provisional = new Set<SessionEntry>();
 	#provisionalSeq = 0;
@@ -322,6 +422,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#pendingToolCalls = new Set(init.state.pendingToolCalls);
 		this.#messages = init.messages;
 		if (!init.host) this.#closed = "never opened on its worker";
+		else for (const message of init.messages) addUnpaired(this.#unpairedMessages, message);
 		this.tokenRate = new TokenRateMirror(text => this.#countTokens(text));
 		this.#reseedTokenRate();
 		const mirror = this;
@@ -916,8 +1017,17 @@ export class RemoteAgentSession implements AgentViewSession {
 	/** Bridge only: apply a message-list change in place (the array identity is stable). */
 	applyMessages(delta: SessionMessagesDelta): void {
 		if (this.#closed !== undefined) return;
-		if (delta.kind === "replace") this.#messages.length = 0;
-		for (const message of delta.messages) this.#messages.push(message);
+		if (delta.kind === "replace") {
+			this.#messages.length = 0;
+			this.#unpairedMessages.clear();
+			this.#unpairedEntries.clear();
+			for (const entry of this.#entries) {
+				if (entry.type === "message") addUnpaired(this.#unpairedEntries, entry.message);
+			}
+		}
+		for (const message of delta.messages) {
+			this.#messages.push(share(message, this.#unpairedEntries, this.#unpairedMessages));
+		}
 	}
 
 	/**
@@ -948,6 +1058,16 @@ export class RemoteAgentSession implements AgentViewSession {
 	/** Bridge only: apply an entry-list change; locally appended entries give way to the worker's. */
 	applyEntries(delta: SessionEntriesDelta): void {
 		if (this.#closed !== undefined) return;
+		if (delta.kind === "replace") {
+			this.#unpairedEntries.clear();
+			this.#unpairedMessages.clear();
+			for (const message of this.#messages) addUnpaired(this.#unpairedMessages, message);
+		}
+		for (const entry of delta.entries) {
+			if (entry.type === "message") {
+				entry.message = share(entry.message, this.#unpairedMessages, this.#unpairedEntries);
+			}
+		}
 		if (delta.kind === "append" && this.#provisional.size === 0) {
 			for (const entry of delta.entries) {
 				this.#entries.push(entry);
@@ -1015,6 +1135,8 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#closed = reason;
 		this.#settledQueued.clear();
 		this.#withdrawnQueued.clear();
+		this.#unpairedMessages.clear();
+		this.#unpairedEntries.clear();
 		this.#listeners.clear();
 		this.#runStateListeners.clear();
 	}

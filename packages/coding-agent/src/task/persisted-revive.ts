@@ -575,7 +575,27 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	// Clamp the active set to the persisted list: createAgentSession's
 	// `alwaysInclude` can re-add non-defaultInactive extension/custom tools
 	// the original run didn't carry. Unknown/missing names are ignored.
-	await session.setActiveToolsByName([...init.tools, ...session.getMountedToolCommandNames()]);
+	const mountedToolNames = session.getMountedToolCommandNames();
+	const persistedToolNames = [...init.tools, ...mountedToolNames];
+	// The view's grants give back MCP tools the run's own calls loaded after `session_init` recorded that list.
+	const grants = expectedRef.history?.mcpToolGrants ?? [];
+	const grantedToolNames = mcpProxyTools
+		.filter(
+			tool =>
+				!persistedToolNames.includes(tool.name) &&
+				grants.some(grant => grant.server === tool.mcpServerName && grant.tool === tool.mcpToolName),
+		)
+		.map(tool => tool.name);
+	if (grantedToolNames.length === 0) {
+		await session.setActiveToolsByName(persistedToolNames);
+	} else {
+		// They stay enabled, and are not pinned top-level: as when they arrived during the run, they mount as tool
+		// commands where the session mounts tools.
+		await session.setActiveToolPresentation(
+			[...persistedToolNames, ...grantedToolNames],
+			[...mountedToolNames, ...grantedToolNames],
+		);
+	}
 	// The yield tool's schema carries the last batch's items; the replayed prefix must match it.
 	if (init.workPoolYieldItems) await session.setWorkPoolYieldItems(init.workPoolYieldItems);
 	// Wire the extension runtime exactly as the live executor does. Without

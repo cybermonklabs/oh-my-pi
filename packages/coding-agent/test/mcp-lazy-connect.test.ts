@@ -87,6 +87,38 @@ describe("MCP lazy connect through the host store", () => {
 		},
 	);
 
+	it("attributes a tool loaded by the first cached call only to its calling session", async () => {
+		upstreams.tools = ["loader"];
+		seed();
+		await manager.connectServers({ lazyfixture: config }, {});
+		expect(upstreams.startAttempts).toBe(0);
+		const refreshed = Promise.withResolvers<void>();
+		const unsubscribe = manager.addNotificationListener((server, method) => {
+			if (server === "lazyfixture" && method === "notifications/tools/list_changed") refreshed.resolve();
+		});
+		upstreams.handler = async method => {
+			if (method !== "tools/call") return undefined;
+			upstreams.tools = ["loader", "loaded"];
+			upstreams.last.listens[0].sink("notifications/tools/list_changed", {});
+			// The server announces the tool before replying, without relying on a guessed delay.
+			await refreshed.promise;
+			return { resultType: "complete", content: [{ type: "text", text: "ok" }] };
+		};
+		manager.openToolScope("child");
+		const loader = manager.getTools("child").find(tool => tool.mcpToolName === "loader");
+		if (!loader) throw new Error("expected cached loader");
+		const release = manager.trackToolCall("child", "cached-load");
+		try {
+			await loader.execute("cached-load", {}, undefined, noCtx);
+			expect(manager.getTools("child").map(tool => tool.mcpToolName)).toContain("loaded");
+			expect(manager.getTools().map(tool => tool.mcpToolName)).not.toContain("loaded");
+			expect(upstreams.startAttempts).toBe(1);
+		} finally {
+			release();
+			unsubscribe();
+		}
+	});
+
 	it.each([false, true])(
 		"stays tool-less without a complete cache (era stored: %s), then manual reconnect seeds tools",
 		async eraStored => {

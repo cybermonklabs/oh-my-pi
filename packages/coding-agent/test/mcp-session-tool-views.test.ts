@@ -2,6 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Agent } from "@oh-my-pi/pi-agent-core";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { TanCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/tan-command-controller";
+import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -11,7 +19,7 @@ import { MCPManager, type MCPToolGrant, type MCPToolScope } from "@oh-my-pi/pi-c
 import { createMCPToolName } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import {
@@ -569,52 +577,122 @@ describe("a parked subagent's MCP tool view", () => {
 
 	afterEach(() => releaseAll(releases), 60_000);
 
+	/** Settings of the subagent's run, which a cold revive's factory also takes. */
+	function runSettings(): Settings {
+		return Settings.isolated({
+			"task.agentIdleTtlMs": 0,
+			"task.completionProbe": false,
+			"compaction.enabled": false,
+			"retry.enabled": false,
+			"todo.enabled": false,
+			"todo.reminders": false,
+			"advisor.enabled": false,
+			"async.enabled": false,
+			// Declare MCP tools directly rather than mounting them as shell commands.
+			"tools.commands": false,
+			modelRoles: { default: MODEL },
+		});
+	}
+
+	/** A pool that homes every subagent in a worker, removed after the test. */
+	function useWorkerPool(): SubagentWorkerPool {
+		const pool = new SubagentWorkerPool({
+			maxWorkers: () => 1,
+			idleMs: 600_000,
+			hostsOnMain: false,
+			worker: { initTimeoutMs: 60_000 },
+		});
+		setSubagentWorkerPoolForTests(pool);
+		releases.push(() => {
+			setSubagentWorkerPoolForTests(undefined);
+			pool.dispose();
+		});
+		return pool;
+	}
+
+	/** The subagent's run: its call loads alpha's extra tool into its own view. */
+	function spawnScopedLoad(settings: Settings) {
+		return runSubprocess({
+			cwd,
+			agent: AGENT,
+			task: LOAD_TASK,
+			index: 0,
+			id: AGENT_ID,
+			description: "scoped load",
+			modelOverride: MODEL,
+			// The run's result is its last reply: no `yield` tool to call.
+			settings,
+			authStorage,
+			modelRegistry,
+			artifactsDir: path.join(root, "artifacts"),
+			enableLsp: false,
+			enableMCP: true,
+			mcpManager: manager,
+			taskDepth: 0,
+		});
+	}
+
+	/** Parks the subagent and checks that its record holds the tools its view saw. */
+	async function parkWithGrants(): Promise<void> {
+		await AgentLifecycleManager.global().park(AGENT_ID);
+		const parked = AgentRegistry.global().get(AGENT_ID);
+		expect(parked?.status).toBe("parked");
+		expect(parked?.history?.mcpToolGrants).toEqual([expect.objectContaining({ server: "alpha", tool: LOADED_TOOL })]);
+	}
+
+	/** While the subagent is parked, the owner loads a tool only the owner sees. */
+	async function ownerLoadsBeta(): Promise<void> {
+		await findTool(manager.getTools(), LOADER_TOOL, "beta").execute!("owner-load", {}, undefined, ctx);
+		expect(serverToolNames(manager.getTools())).toContain(`beta:${LOADED_TOOL}`);
+	}
+
+	/** Revives agent `id` for a follow-up and checks it offers its model exactly the tools its view had at the park. */
+	async function followUpSeesItsOwnTools(id = AGENT_ID): Promise<void> {
+		const followUp = await runSubagentFollowUpTurn({
+			id,
+			agent: AGENT,
+			message: "again",
+		});
+		expect(followUp.error).toBeUndefined();
+		expect(followUp.output).toBe("pong");
+		const revivedTools = server.runTurnTools.at(-1);
+		expect(revivedTools).toContain(createMCPToolName("alpha", LOADED_TOOL));
+		expect(revivedTools).not.toContain(createMCPToolName("beta", LOADED_TOOL));
+	}
+
+	/** Installs the cold reviver main.ts installs: a revive whose parent is the root takes the process-global manager. */
+	function useColdReviver(settings: Settings): void {
+		MCPManager.setInstance(manager);
+		releases.push(() => MCPManager.setInstance(undefined));
+		const rootModel = modelRegistry.find("fake", "fake-model");
+		if (!rootModel) throw new Error("fake model missing from the registry");
+		const rootSession = new AgentSession({
+			agent: new Agent({ initialState: { model: rootModel, systemPrompt: ["root"], tools: [] }, convertToLlm }),
+			sessionManager: SessionManager.inMemory(cwd),
+			settings,
+			modelRegistry,
+			agentId: MAIN_AGENT_ID,
+		});
+		releases.push(() => rootSession.dispose());
+		AgentLifecycleManager.global().setPersistedSubagentReviverFactory(
+			createPersistedSubagentReviverFactory({
+				session: rootSession,
+				authStorage,
+				modelRegistry,
+				settings,
+				enableLsp: false,
+			}),
+			() => 0,
+		);
+	}
+
 	it.each(["the main thread", "a worker"] as const)(
 		"a spawn's record keeps its grants and a revive takes them, on %s",
 		async placement => {
-			if (placement === "a worker") {
-				const pool = new SubagentWorkerPool({
-					maxWorkers: () => 1,
-					idleMs: 600_000,
-					hostsOnMain: false,
-					worker: { initTimeoutMs: 60_000 },
-				});
-				setSubagentWorkerPoolForTests(pool);
-				releases.push(() => {
-					setSubagentWorkerPoolForTests(undefined);
-					pool.dispose();
-				});
-			}
+			if (placement === "a worker") useWorkerPool();
 			releases.push(() => AgentLifecycleManager.global().dispose());
 
-			// The subagent's call loads alpha's extra tool into its own view.
-			const result = await runSubprocess({
-				cwd,
-				agent: AGENT,
-				task: LOAD_TASK,
-				index: 0,
-				id: AGENT_ID,
-				description: "scoped load",
-				modelOverride: MODEL,
-				settings: Settings.isolated({
-					"task.agentIdleTtlMs": 0,
-					"task.completionProbe": false,
-					"compaction.enabled": false,
-					"retry.enabled": false,
-					"todo.enabled": false,
-					"todo.reminders": false,
-					"advisor.enabled": false,
-					"async.enabled": false,
-					modelRoles: { default: MODEL },
-				}),
-				authStorage,
-				modelRegistry,
-				artifactsDir: path.join(root, "artifacts"),
-				enableLsp: false,
-				enableMCP: true,
-				mcpManager: manager,
-				taskDepth: 0,
-			});
+			const result = await spawnScopedLoad(runSettings());
 			expect(result.error).toBeUndefined();
 			expect(result.output).toBe("done");
 			// A worker-homed session reaches main as its mirror: the worker's follower spoke through mcp-remote.
@@ -622,26 +700,116 @@ describe("a parked subagent's MCP tool view", () => {
 				placement === "a worker",
 			);
 
-			// Parked, the subagent's record holds the tools its view saw.
-			await AgentLifecycleManager.global().park(AGENT_ID);
-			const parked = AgentRegistry.global().get(AGENT_ID);
-			expect(parked?.status).toBe("parked");
-			expect(parked?.history?.mcpToolGrants).toEqual([
-				expect.objectContaining({ server: "alpha", tool: LOADED_TOOL }),
-			]);
-
-			// While it is parked, the owner loads a tool only the owner sees.
-			await callLoader(manager, undefined, "owner-load", "beta");
-			expect(serverToolNames(manager.getTools())).toContain(`beta:${LOADED_TOOL}`);
-
-			// Revived for a follow-up, it offers its model exactly the tools its view had at the park.
-			const followUp = await runSubagentFollowUpTurn({ id: AGENT_ID, agent: AGENT, message: "again" });
-			expect(followUp.error).toBeUndefined();
-			expect(followUp.output).toBe("pong");
-			const revivedTools = server.runTurnTools.at(-1);
-			expect(revivedTools).toContain(createMCPToolName("alpha", LOADED_TOOL));
-			expect(revivedTools).not.toContain(createMCPToolName("beta", LOADED_TOOL));
+			await parkWithGrants();
+			await ownerLoadsBeta();
+			await followUpSeesItsOwnTools();
 		},
 		120_000,
 	);
+
+	it.each(["a new worker", "the main thread"] as const)(
+		"a cold revive from the record, after the parked subagent's worker exited, takes its grants, in %s",
+		async placement => {
+			const pool = useWorkerPool();
+			releases.push(() => AgentLifecycleManager.global().dispose());
+			const settings = runSettings();
+
+			const result = await spawnScopedLoad(settings);
+			expect(result.error).toBeUndefined();
+			expect(result.output).toBe("done");
+			const home = AgentRegistry.global().get(AGENT_ID)?.session;
+			if (!(home instanceof RemoteAgentSession)) throw new Error("expected a worker-homed subagent");
+
+			await parkWithGrants();
+			// The subagent's worker exits after the park, and its warm reviver with it: the revive is cold.
+			const worker = pool.forThread(home.home);
+			if (!worker) throw new Error("expected the subagent's home worker");
+			worker.terminate("worker exited after the park");
+			expect(worker.alive).toBe(false);
+			if (placement === "the main thread") setSubagentWorkerPoolForTests(undefined);
+			await ownerLoadsBeta();
+
+			useColdReviver(settings);
+
+			await followUpSeesItsOwnTools();
+			const revived = AgentRegistry.global().get(AGENT_ID)?.session;
+			if (placement === "a new worker") {
+				expect(revived instanceof RemoteAgentSession && revived.home !== home.home).toBe(true);
+			} else {
+				expect(revived).toBeInstanceOf(AgentSession);
+			}
+		},
+		120_000,
+	);
+
+	it("a parked /tan clone keeps its grants and its revive takes them", async () => {
+		releases.push(() => AgentLifecycleManager.global().dispose());
+		const jobs = new AsyncJobManager({});
+		releases.push(() => jobs.dispose());
+		let runClone: ((ctx: { signal: AbortSignal }) => Promise<unknown>) | undefined;
+		let cloneId: string | undefined;
+		const register = vi.spyOn(jobs, "register").mockImplementation((_type, _label, run, options) => {
+			runClone = run as typeof runClone;
+			cloneId = options?.agentId;
+			return "tan-job";
+		});
+		releases.push(() => register.mockRestore());
+		const sessionManager = SessionManager.create(cwd, path.join(root, "tan-parent"));
+		releases.push(() => sessionManager.close());
+		const settings = runSettings().overlay({ "task.enableLsp": false });
+		const model = modelRegistry.find("fake", "fake-model");
+		if (!model) throw new Error("fake model missing from the registry");
+		// The owner's tools as the clone copies them: its prompt carries the marker, so its turns are scripted.
+		const tools = ["read", ...manager.getTools().map(tool => tool.name)];
+		const owner = {
+			model,
+			modelRegistry,
+			asyncJobManager: jobs,
+			agent: new Agent({ initialState: { model, systemPrompt: [AGENT.systemPrompt], tools: [] }, convertToLlm }),
+			messages: [],
+			generateTitle: async () => "McpClone",
+			sessionId: sessionManager.getSessionId(),
+			configuredThinkingLevel: () => undefined,
+			systemPrompt: [AGENT.systemPrompt],
+			getActiveToolNames: () => tools,
+			getEnabledToolNames: () => tools,
+			getMountedToolCommandNames: () => [],
+			effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
+			getAgentId: () => MAIN_AGENT_ID,
+			sendCustomMessage: async () => {},
+			isStreaming: false,
+		};
+		const controller = new TanCommandController({
+			session: owner,
+			sessionManager,
+			settings,
+			mcpManager: manager,
+			showStatus: () => {},
+			showError: (error: string) => {
+				throw new Error(error);
+			},
+			rebuildChatFromMessages: () => {},
+		} as unknown as InteractiveModeContext);
+
+		// The clone's call loads alpha's extra tool into its own view; its job's end parks it.
+		expect(await controller.start(LOAD_TASK)).toBe(true);
+		if (!runClone || !cloneId) throw new Error("/tan dispatched no clone");
+		// The job body's payload belongs to the job manager; this row checks the clone's view, park and revive.
+		await runClone({ signal: new AbortController().signal });
+		const parked = AgentRegistry.global().get(cloneId);
+		expect(parked?.status).toBe("parked");
+		expect(parked?.session).toBeNull();
+		await ownerLoadsBeta();
+
+		// A /tan clone offers its model the tools it started with until the manager's tools change; then its MCP
+		// tools become its view's. Revived, it follows the manager from the view its record kept: a re-list of
+		// alpha's tools must give it the tool its own call loaded, never the one the owner loaded while it was parked.
+		useColdReviver(settings);
+		const revived = await AgentLifecycleManager.global().ensureLive(cloneId);
+		if (!(revived instanceof AgentSession)) throw new Error("expected the clone revived on the main thread");
+		await manager.refreshServerTools("alpha");
+		// The clone applies the change in its tool-registry queue; its follow-up turn starts after it.
+		await revived.runToolRegistryMutation(async () => {});
+		await followUpSeesItsOwnTools(cloneId);
+	}, 120_000);
 });
