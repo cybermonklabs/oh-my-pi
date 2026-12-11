@@ -526,7 +526,8 @@ describe("resume records: expiry and fork isolation", () => {
 		const forkDir = path.join(dir.path(), "fork");
 		const fork = await SessionManager.forkFrom(file, dir.path(), forkDir, storage, { suppressBreadcrumb: true });
 		const copied = fork.getEntry(c1) as CompactionEntry;
-		expect(copied.resume?.sessionId).not.toBe(fork.getSessionId());
+		// The fork's own write stores no record of another session.
+		expect(copied.resume).toBeUndefined();
 		expect(readResumeRecord(copied, fork.getSessionId())).toBeUndefined();
 		fork.appendMessage(assistant("in the fork"));
 		const c2 = fork.getEntry(

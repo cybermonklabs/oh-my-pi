@@ -120,6 +120,8 @@
 
 ### Fixed
 
+- Sessions using `secrets.maskSessionStore` resume partially under a stable mask without copying newly masked values into new resume records.
+- Copied and forked sessions omit unusable resume records from the source session.
 - Fixed the browser extension opening multiple connections at startup and reconnecting after saving its browser id, which could make newly opened tabs disappear
 - Fixed tabs missing or remaining listed after an extension reconnect, stale hellos replacing newer tab lists, and interrupted attaches remaining hidden or unattached
 - Fixed older tab changes overwriting a reconnect snapshot, debugger events lost during reconnect, missing socket-loss causes, and interrupted attaches failing on an attachment the extension already holds

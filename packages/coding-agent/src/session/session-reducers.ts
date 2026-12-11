@@ -234,10 +234,15 @@ export function encodeReducerState(state: unknown): string {
 	).toString("base64");
 }
 
+/** Parse raw JSON stored as base64-encoded zstd UTF-8, without normalizing or discarding fields. */
+export function decodeEncodedJson(encoded: string): unknown {
+	const bytes = Buffer.from(encoded, "base64");
+	return JSON.parse(Buffer.from(Bun.zstdDecompressSync(bytes)).toString("utf8"));
+}
+
 /** The state of reducer `id` that `snapshot` stores. */
 export function decodeReducerState(snapshot: SessionReducerSnapshot, id: string): unknown {
-	const bytes = Buffer.from(snapshot.states[id]!, "base64");
-	return JSON.parse(Buffer.from(Bun.zstdDecompressSync(bytes)).toString("utf8"));
+	return decodeEncodedJson(snapshot.states[id]!);
 }
 
 /**
@@ -347,19 +352,22 @@ export interface ReducerResumeBase {
 /**
  * The newest record on `path` whose states a read at `now` can start from, with the index in `entries` of its cut
  * entry: one built under the current digest, no later than `now`, whose cut entry `entries` holds, and after whose cut
- * no patch or prune record changes an entry before the cut (its states were folded from that entry as it was).
+ * no patch or prune record changes an entry before the cut (its states were folded from that entry as it was). With
+ * `only`, the record of the compaction of that id alone.
  */
 export function reducerResumeBase(
 	entries: readonly SessionEntry[],
 	path: readonly SessionEntry[],
 	now: number,
 	sessionId: string,
+	only?: string,
 ): ReducerResumeBase | undefined {
 	for (let index = path.length - 1; index >= 0; index--) {
 		const entry = path[index]!;
 		// A cold compaction holds its fields behind accessors that read its record back from the store: one written
 		// without a resume record has no `resume` key, and is passed over without that read.
 		if (entry.type !== "compaction" || !Object.hasOwn(entry, "resume")) continue;
+		if (only !== undefined && entry.id !== only) continue;
 		const record = validatedResumeRecord(entry.resume, sessionId);
 		if (!record || !(now >= record.builtAt)) continue;
 		const start = entries.findIndex(candidate => candidate.id === record.cutEntryId);
@@ -411,15 +419,19 @@ export function readSessionReducer<State, Answer, Query>(
 	return reducer.read(captureSessionReducer(reducer, entries, path, now, sessionId), now, query, history);
 }
 
-/** An operation-local fold from a record and its captured tail, before any asynchronous body read starts. */
+/**
+ * An operation-local fold from a record and its captured tail, before any asynchronous body read starts; with `only`,
+ * from the record of the compaction of that id alone ({@link reducerResumeBase}).
+ */
 export function captureSessionReducer<State, Answer, Query>(
 	reducer: SessionReducer<State, Answer, Query>,
 	entries: readonly SessionEntry[],
 	path: readonly SessionEntry[],
 	now: number,
 	sessionId: string,
+	only?: string,
 ): State {
-	const base = reducerResumeBase(entries, path, now, sessionId);
+	const base = reducerResumeBase(entries, path, now, sessionId, only);
 	if (!base || !servesReducer(base, reducer)) throw pastReducerBound(reducer, "no usable resume record");
 	return foldSessionReducer(reducer, entries, path, base);
 }
@@ -478,9 +490,11 @@ interface CachedRead {
  * changes and reloads) and the current declaration/settings digest are the same. A read past a record's bound throws
  * {@link SessionHistoryNotLoadedError},
  * unless the caller holds every entry of the session (`holdsEveryEntry`): the read then folds every entry from
- * `init()` and keeps that state. `useRecords` says whether a record's states may start a fold: a record's states are
- * folded from the entries as their stored lines hold them, which equal the entries in memory only while the store
- * masks nothing. `history` reads the entries before a record's cut that its states name by id
+ * `init()` and keeps that state. `useRecords` says which record's states may start a fold: any (`true`), none
+ * (`false`), or only the record of the compaction whose id it gives. A record's states are folded from the entries as
+ * their stored lines hold them, which equal the entries in memory only for entries read from the store: under store
+ * masking, an entry appended in this process keeps its values in memory, so the session manager starts such a fold at
+ * no record this process wrote. `history` reads the entries before a record's cut that its states name by id
  * ({@link SessionReducer.read}). The states are kept by the entry list they were folded from, weakly: a state can hold
  * entries, and it goes with the list when the session manager replaces it (a new or branched session, a reload, the
  * release at dispose), not at the next read.
@@ -496,7 +510,7 @@ export class SessionReducerReads {
 		now: number,
 		query: Query,
 		holdsEveryEntry: boolean,
-		useRecords: () => boolean,
+		useRecords: () => boolean | string,
 		sessionId: string,
 		history?: SessionEntryReader,
 	): Answer {
@@ -511,7 +525,11 @@ export class SessionReducerReads {
 			path.length < cached.pathLength ||
 			(cached.builtAt !== undefined && now < cached.builtAt)
 		) {
-			const found = useRecords() ? reducerResumeBase(entries, path, now, sessionId) : undefined;
+			const records = useRecords();
+			const found =
+				records === false
+					? undefined
+					: reducerResumeBase(entries, path, now, sessionId, records === true ? undefined : records);
 			const base = found && servesReducer(found, reducer) ? found : undefined;
 			if (!base && !holdsEveryEntry) throw pastReducerBound(reducer, "no usable resume record");
 			try {

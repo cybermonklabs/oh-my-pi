@@ -142,7 +142,7 @@ import {
 } from "./prompt-sections";
 import { SESSION_AGENT_NOTICE_TYPE } from "./queued-messages";
 import type { HeldChangeBase, LivePromptBuild, SessionEntry } from "./session-entries";
-import { pastReducerBound, type SessionReducer } from "./session-reducers";
+import { decodeEncodedJson, pastReducerBound, type SessionReducer } from "./session-reducers";
 import type { SessionManager } from "./session-manager";
 import {
 	type HeldSettingRecord,
@@ -1057,8 +1057,7 @@ const storedPromptEntries = new WeakMap<StoredPromptRecord, SessionEntry>();
  */
 function decodedPrompt(encoded: string): StoredSystemPrompt | undefined {
 	try {
-		const text = Buffer.from(Bun.zstdDecompressSync(Buffer.from(encoded, "base64"))).toString("utf8");
-		return storedPromptOfData(JSON.parse(text));
+		return storedPromptOfData(decodeEncodedJson(encoded));
 	} catch {
 		return undefined;
 	}

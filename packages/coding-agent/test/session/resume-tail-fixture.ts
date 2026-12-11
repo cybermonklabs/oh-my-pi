@@ -124,7 +124,7 @@ const MiB = 1024 * KiB;
 const RESUME_EXTENSIONS = (process.env.OMP_TEST_RESUME_EXTENSIONS ?? "").split(path.delimiter).filter(Boolean);
 
 /** Bind the same actual module declarations before building records that the SDK will admit later. */
-async function declareResumeExtensions(dir: string): Promise<void> {
+export async function declareResumeExtensions(dir: string): Promise<void> {
 	if (RESUME_EXTENSIONS.length === 0) return;
 	const loaded = await loadExtensions(RESUME_EXTENSIONS, dir);
 	if (loaded.errors.length > 0)

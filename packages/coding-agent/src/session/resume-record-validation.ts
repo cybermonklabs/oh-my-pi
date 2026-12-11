@@ -20,6 +20,13 @@ export function validatedResumeRecord(
 		return undefined;
 	}
 	if (typeof record.rules !== "string" || !Number.isFinite(record.builtAt)) return undefined;
+	if (
+		record.storeMaskRules !== undefined &&
+		record.storeMaskRules !== "off" &&
+		(typeof record.storeMaskRules !== "string" || !/^on:[0-9a-f]{64}$/.test(record.storeMaskRules))
+	) {
+		return undefined;
+	}
 	if (expected?.deferDeclarations) {
 		if (
 			!isRecord(record.reducers) ||

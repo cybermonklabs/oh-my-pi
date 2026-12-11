@@ -25,7 +25,7 @@ import {
 	type SessionEntry,
 } from "./session-entries";
 import { SessionHistoryNotLoadedError } from "./session-history-error";
-import { changesBeforeCut, foldSessionReducers } from "./session-reducers";
+import { changesBeforeCut, decodeReducerState, foldSessionReducers } from "./session-reducers";
 import { type ResumeRecordValidation, validatedResumeRecord } from "./resume-record-validation";
 
 /** Bytes of JSON text past which a record is left out of its compaction entry: 256 KiB. */
@@ -60,6 +60,14 @@ export const RESUME_RECORD_PRE_CUT_ENTRY_BYTES = 6;
  */
 export const RESUME_RECORD_APPEND_CLAIM_BYTES = 96;
 
+/**
+ * What a record reads whose stored form a change of the store mask can set apart from what the build's mask writes:
+ * `entry`, an entry the record folds or a previous record's copy of an entry the session holds, read again from that
+ * entry; `copy`, a previous record's copy of an entry the session does not hold, in its stored form already, which
+ * `copy` never reads.
+ */
+export type MaskedRecordSource = "entry" | "copy";
+
 /** What {@link buildResumeRecord} reads. */
 export interface ResumeRecordSource {
 	/** The id of the session the record is for, as its header names it. */
@@ -83,6 +91,21 @@ export interface ResumeRecordSource {
 	readonly line?: (id: string) => StoredSessionLine | undefined;
 	/** The compaction's time (Unix ms): the record's build time; an entry is carried only while it is in force then. */
 	readonly now?: number;
+	/**
+	 * Whether the store mask changed since what the record reads of `entry` was stored, as `source` names it: a record
+	 * folded from the lines as the build's mask writes them would then differ from what a full open of the stored lines
+	 * reads, so the compaction is written without one. Asked before `copy` reads the entry; the caller logs and counts
+	 * the change it finds. Without it, the store masks nothing that changes.
+	 */
+	readonly maskChanged?: (entry: SessionEntry, source: MaskedRecordSource) => boolean;
+	/** Masking on/off and regex-rule identity of this build; never includes held literal values. */
+	readonly storeMaskRules?: string;
+	/** With masking on, report whether a base's stored rule identity differs; the caller logs omission or fallback. */
+	readonly maskRulesChanged?: (stored: string | undefined) => boolean;
+	/** Search a private decode of a base state for literals, including encoded copied text; never change the state. */
+	readonly stateMaskChanged?: (id: string, state: unknown) => boolean;
+	/** Whether the base compaction's journal provenance is unverified; runs with masking on or off. */
+	readonly baseProvenanceInvalid?: (base: CompactionEntry) => boolean;
 }
 
 /** Where a compaction's cut lies: the index on the path and in the file of the first entry its context keeps. */
@@ -111,6 +134,9 @@ interface Candidate {
  * on that one: its states fold the entries between the two cuts, and its copies and id set are carried on. A record
  * whose JSON text passes {@link RESUME_RECORD_MAX_BYTES} is written without its id set when that brings it within the
  * cap (and one built on such a record has none either), else not at all; either way a warning names what overflowed.
+ * Where `maskChanged` finds a changed entry or carried copy, the record is left out. With masking on, a base whose rule
+ * identity or decoded states fail the mask checks is refused: a partial caller omits the record, while a whole caller
+ * rebuilds from `init()` under the entry checks. A clean base and all mask-off builds keep the usual composition.
  * A partial-history caller without a usable base gets {@link SessionHistoryNotLoadedError} and must load complete
  * history before retrying. Other errors leave the record out, with a warning naming the entry and kind `copy` could
  * not copy, or the rule whose function threw ({@link CarryRuleError}).
@@ -156,9 +182,30 @@ export function buildResumeRecordCandidate(source: ResumeRecordSource): ResumeRe
 	const cut = cutOf(entries, path, source.compaction, path.length);
 	if (cut === undefined) return undefined;
 	const rules = carryRulesDigest();
-	const base = previousRecord(entries, path, cut.fileIndex, now, { sessionId, rules });
+	let base = previousRecord(entries, path, cut.fileIndex, now, { sessionId, rules });
 	if (!base && source.holdsEveryEntry === false) {
 		throw new SessionHistoryNotLoadedError("build a resume record without a usable previous record");
+	}
+	const { maskChanged } = source;
+	if (base && source.baseProvenanceInvalid?.(base.compaction)) {
+		if (source.holdsEveryEntry === false) return undefined;
+		base = undefined;
+	}
+	if (base) {
+		let changed = source.maskRulesChanged?.(base.record.storeMaskRules) ?? false;
+		if (!changed && source.stateMaskChanged) {
+			for (const id of Object.keys(base.record.reducers.states)) {
+				if (source.stateMaskChanged(id, decodeReducerState(base.record.reducers, id))) {
+					changed = true;
+					break;
+				}
+			}
+		}
+		if (changed) {
+			if (source.holdsEveryEntry === false) return undefined;
+			// A whole manager can rebuild under the entry-identity and write-epoch checks. Never reuse or mask a rejected base.
+			base = undefined;
+		}
 	}
 	// A previous record without an id set leaves the ids before its cut unknown: this one holds none either.
 	const ids = base === undefined || base.record.ids !== undefined ? new IdSetWriter(base?.record.ids) : undefined;
@@ -197,6 +244,7 @@ export function buildResumeRecordCandidate(source: ResumeRecordSource): ResumeRe
 	const folded: SessionEntry[] = [];
 	for (let index = from; index < cut.fileIndex; index++) {
 		const entry = entries[index]!;
+		if (maskChanged?.(entry, "entry")) return undefined;
 		ids?.add(entry.id);
 		const copied = copy(withoutRecord(entry));
 		const line = source.line ? source.line(entry.id) : storedSessionLine(entry);
@@ -204,7 +252,15 @@ export function buildResumeRecordCandidate(source: ResumeRecordSource): ResumeRe
 		candidates.push({ entry, onPath: onPath.has(entry.id), stored: false, copied });
 		folded.push(copied);
 	}
-	const carried = selectCarried(candidates, { sessionId, now }).map(candidate => {
+	const selected = selectCarried(candidates, { sessionId, now });
+	// A previous record's copy the record carries on is read as its source is: again from the entry the session holds,
+	// else in its stored form. The entries of this build's span were asked above.
+	for (const candidate of selected) {
+		if (candidate.copied === undefined && maskChanged?.(candidate.entry, candidate.stored ? "copy" : "entry")) {
+			return undefined;
+		}
+	}
+	const carried = selected.map(candidate => {
 		const kept: ResumeCarriedEntry = {
 			entry: withoutRecord(candidate.stored ? candidate.entry : (candidate.copied ?? copy(candidate.entry))),
 			onPath: candidate.onPath,
@@ -216,6 +272,7 @@ export function buildResumeRecordCandidate(source: ResumeRecordSource): ResumeRe
 		version: RESUME_RECORD_VERSION,
 		sessionId,
 		rules,
+		storeMaskRules: source.storeMaskRules ?? "off",
 		builtAt: now,
 		reducers: foldSessionReducers(folded, onPath, now, base?.record.reducers),
 		entryCount: (base?.record.entryCount ?? 0) + (cut.fileIndex - from),
@@ -440,7 +497,7 @@ function previousRecord(
 	fileCut: number,
 	now: number,
 	expected: { readonly sessionId: string; readonly rules: string },
-): { record: ResumeRecord; cut: Cut } | undefined {
+): { compaction: CompactionEntry; record: ResumeRecord; cut: Cut } | undefined {
 	for (let index = path.length - 1; index >= 0; index--) {
 		const entry = path[index]!;
 		if (entry.type !== "compaction") continue;
@@ -449,7 +506,7 @@ function previousRecord(
 		const cut = cutOf(entries, path, entry, index);
 		if (cut === undefined || cut.fileIndex > fileCut) continue;
 		if (entries[cut.fileIndex]?.id !== record.cutEntryId) continue;
-		if (!changesBeforeCut(entries, cut.fileIndex)) return { record, cut };
+		if (!changesBeforeCut(entries, cut.fileIndex)) return { compaction: entry, record, cut };
 	}
 	return undefined;
 }

@@ -201,9 +201,11 @@ import {
 	recordWithinCap,
 	refreshedResumeRecord,
 } from "./resume-record";
+import { type ResumeStateMaskChange, resumeStateMaskChange } from "./resume-state-mask";
 import {
 	captureSessionReducer,
 	changesBeforeCut,
+	decodeReducerState,
 	fullReadSessionReducer,
 	type SessionEntryReader,
 	type SessionReducer,
@@ -1107,6 +1109,97 @@ export type ReadonlySessionManager = Pick<
 	| "putBlobSync"
 >;
 
+/**
+ * A store-mask epoch: one number per `SessionStoreMask` snapshot object, from one monotonic process-wide sequence that
+ * never reuses a number, and {@link STORE_MASK_OFF_EPOCH} while masking is off. Line, patch-record and record build
+ * epochs therefore compare across every manager of a process, and `restoreState` carries them into another manager
+ * soundly. They are never serialized, so a loaded line or record has none.
+ */
+type StoreMaskEpoch = number;
+
+/** Masking off: a fixed epoch outside the snapshot sequence. */
+const STORE_MASK_OFF_EPOCH: StoreMaskEpoch = 0;
+const storeMaskEpochs = new WeakMap<SessionStoreMask, StoreMaskEpoch>();
+let lastStoreMaskEpoch: StoreMaskEpoch = STORE_MASK_OFF_EPOCH;
+
+/** The epoch of `mask`, numbered the first time a write or a build uses it; a collected snapshot frees no number. */
+function storeMaskEpoch(mask: SessionStoreMask | null): StoreMaskEpoch {
+	if (mask === null) return STORE_MASK_OFF_EPOCH;
+	let epoch = storeMaskEpochs.get(mask);
+	if (epoch === undefined) {
+		epoch = ++lastStoreMaskEpoch;
+		storeMaskEpochs.set(mask, epoch);
+	}
+	return epoch;
+}
+
+/**
+ * Mutable provenance cell shared by a manager, its snapshots, and its handover clones for one journal.
+ * Whole-journal writes/relocations and in-place patches advance its revisions and active counters before
+ * storage or shared entry objects can change.
+ */
+interface JournalProvenance {
+	nextRevision: number;
+	wholeRevision: number;
+	patchRevision: number;
+	activeWholeWrites: number;
+	activePatches: number;
+	readonly entryPatches: WeakMap<object, { revision: number; active: number }>;
+}
+
+function createJournalProvenance(): JournalProvenance {
+	return {
+		nextRevision: 0,
+		wholeRevision: 0,
+		patchRevision: 0,
+		activeWholeWrites: 0,
+		activePatches: 0,
+		entryPatches: new WeakMap(),
+	};
+}
+
+/** Per-entry write/classification epoch and the journal provenance revision at which it was established. */
+interface EntryMaskProvenance {
+	readonly epoch: StoreMaskEpoch;
+	readonly wholeRevision: number;
+	/**
+	 * This manager's own whole-journal write that was still unsettled when a compaction's record was built. Its
+	 * refreshing publish moves the record to the refreshed revision (keeping `epoch`); any other outcome leaves it stale.
+	 */
+	readonly pendingWholeToken?: WholeWriteToken;
+}
+
+/** Active whole-journal write or relocation token on a shared {@link JournalProvenance} cell. */
+interface WholeWriteToken {
+	readonly cell: JournalProvenance;
+	readonly wholeRevisionAtStart: number;
+	publishedRevision: number | undefined;
+	readonly preWriteValid: boolean;
+	readonly patchRevisionAtStart: number;
+	/** The mask epoch of the body this token writes, once serialized; a relocation writes no body. */
+	bodyEpoch: StoreMaskEpoch | undefined;
+	settled: boolean;
+}
+
+/** Active in-place patch token on a shared {@link JournalProvenance} cell. */
+interface PatchWriteToken {
+	readonly cell: JournalProvenance;
+	readonly revision: number;
+	readonly prePatchJournalValid: boolean;
+	readonly wholeRevisionAtStart: number;
+	readonly validTargets: ReadonlySet<object>;
+	readonly targets: readonly object[];
+	/** An own complete publish that began after this patch refreshed provenance while it was active. */
+	refreshed: boolean;
+	settled: boolean;
+}
+
+interface PatchedEntryMask {
+	readonly changed: boolean;
+	readonly restoredProvenance?: boolean;
+	readonly records: SessionEntry[];
+}
+
 interface SessionManagerStateSnapshot {
 	cwd: string;
 	sessionDir: string;
@@ -1128,6 +1221,15 @@ interface SessionManagerStateSnapshot {
 	header: SessionHeader;
 	entries: SessionEntry[];
 	storedLines: ReadonlyMap<string, StoredSessionLine>;
+	provenance: JournalProvenance;
+	provenanceWholeRevision: number;
+	provenancePatchRevision: number;
+	provenanceInvalid: boolean;
+	lineMaskEpochs: ReadonlyMap<SessionEntry, EntryMaskProvenance | undefined>;
+	recordMaskEpochs: ReadonlyMap<SessionEntry, EntryMaskProvenance | undefined>;
+	patchMasks: ReadonlyMap<SessionEntry, PatchedEntryMask | undefined>;
+	untrustedEntries: ReadonlySet<SessionEntry>;
+	acceptedEntryPatchRevisions: ReadonlyMap<SessionEntry, number>;
 	oversizedLines: ReadonlySet<string>;
 	/** The store the cold ones among `entries` were written to; shared with the manager that captured them. */
 	coldStore: ColdEntryStore | undefined;
@@ -1326,8 +1428,15 @@ interface SessionBodyStamp {
 
 interface SessionLineLayout {
 	readonly lines: Map<string, StoredSessionLine>;
+	readonly maskEpochs: Map<string, StoreMaskEpoch>;
 	readonly resumes: Map<string, ResumeRecord | undefined>;
 	readonly complete: boolean;
+	/**
+	 * A whole-body walk only, reset at the start of each walk: how many entries its masking pass has masked, and how
+	 * many leading ones of them came back as the same object (the entry-identity check). A loaded record's line comes after
+	 * every entry before its cut, so a full rewrite reads this for them without masking any entry again.
+	 */
+	readonly maskPass?: { walked: number; same: number };
 }
 
 /**
@@ -1972,6 +2081,37 @@ export class SessionManager {
 	static readonly historyFallbacks: Record<string, number> = {};
 
 	/**
+	 * Resume records a write omitted, by fixed reason: a mask change, or a record of another session
+	 * (`foreign-session`). No content or mask values are retained.
+	 */
+	static readonly storeMaskRecordOmissions = {
+		"stored-entry-changed": 0,
+		"written-entry-epoch": 0,
+		"write-epoch": 0,
+		"rewrite-epoch": 0,
+		"base-state-literal": 0,
+		"base-rule-changed": 0,
+		"encoded-state-literal": 0,
+		"state-decode-failed": 0,
+		"patch-source-changed": 0,
+		"restored-provenance": 0,
+		"foreign-session": 0,
+	};
+	/** Complete-history rebuilds after the base-state literal or rule-identity check rejects a base; not record omissions. */
+	static readonly storeMaskRecordFallbacks = {
+		"base-state-literal": 0,
+		"base-rule-changed": 0,
+		"encoded-state-literal": 0,
+		"state-decode-failed": 0,
+	};
+	/** Lines conservatively left at an older epoch when a publish no longer describes the live entry generation. */
+	static storeMaskEpochRetainedLines = 0;
+	/** Loaded records a full rewrite kept because its own masking pass proved them unchanged, counted per walk. */
+	static storeMaskRewriteKeptRecords = 0;
+	/** First loaded-target identity checks before appended patches, including their synchronous masking cost. */
+	static readonly storeMaskPatchChecks = { tests: 0, milliseconds: 0 };
+
+	/**
 	 * Each time a session read from its newest compaction on met its fence in this process
 	 * ({@link SessionHistoryNotLoadedError}): in all, and by what was asked. For tests and measurements: a reader that
 	 * meets it needs the entries before the cut.
@@ -2232,6 +2372,42 @@ export class SessionManager {
 	#suppressBreadcrumb = false;
 	/** `secrets.maskSessionStore` and agent dir of the session this manager writes for ({@link setStoreMasking}). */
 	#storeMasking: StoreMaskingBinding | undefined;
+	/**
+	 * Shared provenance cell for the current journal; shared with snapshots and handover clones, preserved
+	 * across moves, rollbacks, same-journal reloads, and reclaims, and replaced for a new or unrelated journal.
+	 */
+	#journalProvenance: JournalProvenance = createJournalProvenance();
+	/** The shared cell's `wholeRevision` at which this manager's journal view was established or refreshed. */
+	#provenanceWholeRevision = 0;
+	/** The shared cell's `patchRevision` at which this manager's journal view was established or refreshed. */
+	#provenancePatchRevision = 0;
+	/** True when this manager's view was captured/restored while already invalid or during an active write. */
+	#provenanceInvalid = false;
+	/**
+	 * The epoch and provenance revision each line was written or classified under, by this manager or by the
+	 * one a restored snapshot came from (epochs are process-wide); parsing, patching and cold conversion
+	 * preserve entry identity.
+	 */
+	#lineMaskEpochs = new WeakMap<object, EntryMaskProvenance>();
+	/** Recorded here but not necessarily handed to storage yet: checked at their eventual write. */
+	#recordedHere = new WeakSet<object>();
+	/** Entries whose stored provenance is untrusted on this manager (e.g. pending at capture or already stale). */
+	#untrustedEntries = new WeakSet<object>();
+	/** Per-target patch revisions accepted by this manager for patches it issued itself. */
+	#acceptedEntryPatchRevisions = new WeakMap<object, number>();
+	#patchMasks = new WeakMap<object, PatchedEntryMask>();
+	/**
+	 * A record's build epoch and provenance revision belong to its compaction, not its transient record object.
+	 * Sealing ranges, dropping the id set for the cap and refreshing carried entries therefore preserve it;
+	 * a loaded or copied compaction has none.
+	 */
+	#recordMaskEpochs = new WeakMap<object, EntryMaskProvenance>();
+	/** Outer whole-write token held by `#moveTo` across relocation and its trailing atomic rewrite. */
+	#relocationWriteToken: WholeWriteToken | undefined;
+	/** Active whole-journal write tokens opened by this manager (settled tokens are removed). */
+	#ownActiveWholeTokens = new Set<WholeWriteToken>();
+	/** Active in-place patch tokens opened by this manager (settled tokens are removed). */
+	#ownActivePatchTokens = new Set<PatchWriteToken>();
 	/**
 	 * The last breadcrumb this manager wrote marked a lazy fresh session whose
 	 * JSONL is not yet on disk. Cleared (and the crumb re-stamped non-fresh) once
@@ -2560,9 +2736,9 @@ export class SessionManager {
 	 * - a second omp process is untouched: `handover` only waives this
 	 *   process's own one-writer refusal, never the cross-process lease.
 	 */
-	#reclaimsJournalHandedToClone(sessionId: string, sessionFile: string): boolean {
+	#liveHandedClone(sessionId: string, sessionFile: string): SessionManager | undefined {
 		const handed = this.#journalsHandedToClones.get(sessionId);
-		if (!handed) return false;
+		if (!handed) return undefined;
 		const clone = handed.clone.deref();
 		const stillWriting =
 			clone !== undefined &&
@@ -2572,9 +2748,13 @@ export class SessionManager {
 			sameJournal(this.#storage, clone.#sessionFile, sessionFile);
 		if (!stillWriting) {
 			this.#journalsHandedToClones.delete(sessionId);
-			return false;
+			return undefined;
 		}
-		return sameJournal(this.#storage, handed.sessionFile, sessionFile);
+		return sameJournal(this.#storage, handed.sessionFile, sessionFile) ? clone : undefined;
+	}
+
+	#reclaimsJournalHandedToClone(sessionId: string, sessionFile: string): boolean {
+		return this.#liveHandedClone(sessionId, sessionFile) !== undefined;
 	}
 
 	/**
@@ -3957,58 +4137,69 @@ export class SessionManager {
 			if (!sibling) throw new SessionLeaseLostError(sessionFile, this.#leaseId());
 			target = sibling;
 		}
-		const body = this.#serializeBody();
-		// Storage asks the guard last right before it publishes, so its last answer says whether the body landed.
-		let refused = false;
-		const guard =
-			commitGuard &&
-			(() => {
-				refused = !commitGuard();
-				return !refused;
-			});
-		const options = { expectedSize: this.#expectedDiskSize, commitGuard: guard };
+		const writeToken = this.#beginWholeWrite();
+		let published = false;
 		try {
-			await (this.#storage.writeLinesAtomic
-				? this.#storage.writeLinesAtomic(target, body.lines, options)
-				: this.#storage.writeTextAtomic(target, Array.from(body.lines).join(""), options));
-		} catch (error) {
-			// Another holder took the session over: publish in the sibling the loss
-			// moved this session to, or move it there now (see #onSessionClaimLost).
-			// A session that stops instead publishes nothing more.
-			if (error instanceof SessionLeaseLostError && this.#followParentMove()) throw error;
-			if (error instanceof SessionLeaseLostError && isSessionExclusive()) {
-				this.#moveOffSessionFile("open-elsewhere", { why: "another omp process took its lease over" });
-				throw error;
-			}
-			if (error instanceof SessionLeaseLostError && recoveries < MAX_WRITE_CONFLICT_RECOVERIES) {
-				const sibling =
-					this.#sessionFile && this.#sessionFile !== target
-						? this.#sessionFile
-						: this.#moveOffSessionFile("open-elsewhere");
-				if (!sibling) throw error;
-				return this.#publishAuthoritativeBody(sibling, operationError, commitGuard, recoveries + 1);
-			}
-			const retryPath = await this.#recoverFromWriteConflict(error, recoveries);
-			if (retryPath) return this.#publishAuthoritativeBody(retryPath, operationError, commitGuard, recoveries + 1);
-			const recoveryErrors = [toError(error)];
+			const body = this.#serializeBody(writeToken);
+			// Storage asks the guard last right before it publishes, so its last answer says whether the body landed.
+			let refused = false;
+			const guard =
+				commitGuard &&
+				(() => {
+					refused = !commitGuard();
+					return !refused;
+				});
+			const options = { expectedSize: this.#expectedDiskSize, commitGuard: guard };
 			try {
-				await this.#storage.drain(target);
-			} catch (drainFailure) {
-				recoveryErrors.push(toError(drainFailure));
-			}
-			try {
-				if (!(await this.#bodyMatchesStorage(target, body))) {
-					recoveryErrors.push(new Error("Authoritative session repair did not match durable storage."));
+				await (this.#storage.writeLinesAtomic
+					? this.#storage.writeLinesAtomic(target, body.lines, options)
+					: this.#storage.writeTextAtomic(target, Array.from(body.lines).join(""), options));
+			} catch (error) {
+				// Another holder took the session over: publish in the sibling the loss
+				// moved this session to, or move it there now (see #onSessionClaimLost).
+				// A session that stops instead publishes nothing more.
+				if (error instanceof SessionLeaseLostError && this.#followParentMove()) throw error;
+				if (error instanceof SessionLeaseLostError && isSessionExclusive()) {
+					this.#moveOffSessionFile("open-elsewhere", { why: "another omp process took its lease over" });
+					throw error;
+				}
+				if (error instanceof SessionLeaseLostError && recoveries < MAX_WRITE_CONFLICT_RECOVERIES) {
+					const sibling =
+						this.#sessionFile && this.#sessionFile !== target
+							? this.#sessionFile
+							: this.#moveOffSessionFile("open-elsewhere");
+					if (!sibling) throw error;
+					this.#settleWholeWrite(writeToken, false);
+					return this.#publishAuthoritativeBody(sibling, operationError, commitGuard, recoveries + 1);
+				}
+				const retryPath = await this.#recoverFromWriteConflict(error, recoveries);
+				if (retryPath) {
+					this.#settleWholeWrite(writeToken, false);
+					return this.#publishAuthoritativeBody(retryPath, operationError, commitGuard, recoveries + 1);
+				}
+				const recoveryErrors = [toError(error)];
+				try {
+					await this.#storage.drain(target);
+				} catch (drainFailure) {
+					recoveryErrors.push(toError(drainFailure));
+				}
+				try {
+					if (!(await this.#bodyMatchesStorage(target, body))) {
+						recoveryErrors.push(new Error("Authoritative session repair did not match durable storage."));
+						throw this.#latchIndeterminate(operationError, recoveryErrors);
+					}
+				} catch (readFailure) {
+					if (readFailure instanceof SessionPersistenceIndeterminateError) throw readFailure;
+					recoveryErrors.push(toError(readFailure));
 					throw this.#latchIndeterminate(operationError, recoveryErrors);
 				}
-			} catch (readFailure) {
-				if (readFailure instanceof SessionPersistenceIndeterminateError) throw readFailure;
-				recoveryErrors.push(toError(readFailure));
-				throw this.#latchIndeterminate(operationError, recoveryErrors);
 			}
+			if (refused) return;
+			this.#recordPublish(body.stamp, body.bytes, body.oversizedLines, target === this.#sessionFile, writeToken);
+			published = true;
+		} finally {
+			this.#settleWholeWrite(writeToken, published);
 		}
-		if (refused) return;
-		this.#recordPublish(body.stamp, body.bytes, body.oversizedLines, target === this.#sessionFile);
 	}
 
 	#appendWriter(): SessionStorageWriter {
@@ -4060,6 +4251,379 @@ export class SessionManager {
 		return settingsStoreMask(Settings.instance, this.#cwd);
 	}
 
+	#resetJournalProvenance(cell: JournalProvenance = createJournalProvenance(), invalid = false): void {
+		this.#journalProvenance = cell;
+		this.#provenanceWholeRevision = cell.wholeRevision;
+		this.#provenancePatchRevision = cell.patchRevision;
+		this.#provenanceInvalid = invalid;
+		this.#ownActiveWholeTokens.clear();
+		this.#ownActivePatchTokens.clear();
+		this.#lineMaskEpochs = new WeakMap();
+		this.#recordMaskEpochs = new WeakMap();
+		this.#patchMasks = new WeakMap();
+		this.#recordedHere = new WeakSet();
+		this.#untrustedEntries = new WeakSet();
+		this.#acceptedEntryPatchRevisions = new WeakMap();
+	}
+
+	#ownActiveWholeWritesOn(cell: JournalProvenance): number {
+		let count = 0;
+		for (const token of this.#ownActiveWholeTokens) {
+			if (!token.settled && token.cell === cell) count++;
+		}
+		return count;
+	}
+
+	#allOwnWholeWritesValid(cell: JournalProvenance): boolean {
+		for (const token of this.#ownActiveWholeTokens) {
+			if (!token.settled && token.cell === cell && !token.preWriteValid) return false;
+		}
+		return true;
+	}
+
+	#latestPendingWholeWriteOn(cell: JournalProvenance): WholeWriteToken | undefined {
+		let latest: WholeWriteToken | undefined;
+		for (const token of this.#ownActiveWholeTokens) {
+			if (!token.settled && token.cell === cell && token.wholeRevisionAtStart === cell.wholeRevision) {
+				latest = token;
+			}
+		}
+		return latest;
+	}
+
+	#ownActivePatchTokensOn(cell: JournalProvenance): number {
+		let count = 0;
+		for (const token of this.#ownActivePatchTokens) {
+			if (!token.settled && token.cell === cell) count++;
+		}
+		return count;
+	}
+
+	#allOwnPatchesValid(cell: JournalProvenance): boolean {
+		for (const token of this.#ownActivePatchTokens) {
+			if (!token.settled && token.cell === cell && !token.prePatchJournalValid) return false;
+		}
+		return true;
+	}
+
+	#ownPatchTokensCover(cell: JournalProvenance): boolean {
+		let newestRev: number | undefined;
+		for (const token of this.#ownActivePatchTokens) {
+			if (!token.settled && token.cell === cell) newestRev = token.revision;
+		}
+		return (
+			newestRev !== undefined &&
+			(cell.patchRevision === newestRev || cell.patchRevision === this.#provenancePatchRevision)
+		);
+	}
+
+	#journalProvenanceInvalid(): boolean {
+		if (this.#provenanceInvalid) return true;
+		const cell = this.#journalProvenance;
+		if (this.#ownActiveWholeTokens.size === 0 && this.#ownActivePatchTokens.size === 0) {
+			return (
+				cell.activeWholeWrites > 0 ||
+				cell.activePatches > 0 ||
+				cell.wholeRevision !== this.#provenanceWholeRevision ||
+				cell.patchRevision !== this.#provenancePatchRevision
+			);
+		}
+		const ownWhole = this.#ownActiveWholeWritesOn(cell);
+		const ownPatches = this.#ownActivePatchTokensOn(cell);
+		const externalWholeWrites = cell.activeWholeWrites - ownWhole;
+		const externalPatches = cell.activePatches - ownPatches;
+		const patchRevMismatch =
+			ownPatches === 0 ? cell.patchRevision !== this.#provenancePatchRevision : !this.#ownPatchTokensCover(cell);
+		return (
+			externalWholeWrites > 0 ||
+			externalPatches > 0 ||
+			!this.#allOwnWholeWritesValid(cell) ||
+			!this.#allOwnPatchesValid(cell) ||
+			cell.wholeRevision !== this.#provenanceWholeRevision ||
+			patchRevMismatch
+		);
+	}
+
+	#entryPatchStale(entry: object, writeToken?: WholeWriteToken): boolean {
+		const cell = this.#journalProvenance;
+		const patchState = cell.entryPatches.get(entry);
+		if (!patchState) return false;
+		const accepted = this.#acceptedEntryPatchRevisions.get(entry) ?? 0;
+		if (writeToken) {
+			for (const ownPatch of this.#ownActivePatchTokens) {
+				if (
+					!ownPatch.settled &&
+					ownPatch.cell === cell &&
+					patchState.revision === ownPatch.revision &&
+					patchState.active === 1 &&
+					ownPatch.validTargets.has(entry)
+				) {
+					return false;
+				}
+			}
+		}
+		return patchState.active > 0 || patchState.revision > accepted;
+	}
+
+	#entryProvenanceInvalid(entry: object): boolean {
+		if (this.#untrustedEntries.has(entry)) return true;
+		const cell = this.#journalProvenance;
+		const written = this.#lineMaskEpochs.get(entry);
+		if (written !== undefined && written.wholeRevision !== cell.wholeRevision) return true;
+		return this.#entryPatchStale(entry);
+	}
+
+	#beginWholeWrite(): WholeWriteToken {
+		const cell = this.#journalProvenance;
+		const preWriteValid = !this.#journalProvenanceInvalid();
+		const wholeRevisionAtStart = cell.wholeRevision;
+		const patchRevisionAtStart = cell.patchRevision;
+		cell.activeWholeWrites++;
+		const token: WholeWriteToken = {
+			cell,
+			wholeRevisionAtStart,
+			publishedRevision: undefined,
+			preWriteValid,
+			patchRevisionAtStart,
+			bodyEpoch: undefined,
+			settled: false,
+		};
+		this.#ownActiveWholeTokens.add(token);
+		return token;
+	}
+
+	#settleWholeWrite(token: WholeWriteToken, succeeded: boolean): void {
+		if (token.settled) return;
+		token.settled = true;
+		this.#ownActiveWholeTokens.delete(token);
+		const { cell } = token;
+		// Bump wholeRevision BEFORE releasing activeWholeWrites so peers observe no gap between active and stale.
+		// An unpublished unsuccessful write leaves an already advanced wholeRevision untouched.
+		if (token.publishedRevision === undefined && (succeeded || cell.wholeRevision === token.wholeRevisionAtStart)) {
+			cell.wholeRevision = ++cell.nextRevision;
+		}
+		cell.activeWholeWrites = Math.max(0, cell.activeWholeWrites - 1);
+	}
+
+	#writeTokenValidForBody(token: WholeWriteToken): boolean {
+		return token.preWriteValid && !this.#provenanceInvalid && this.#canRefreshFromWriteToken(token);
+	}
+
+	#canRefreshFromWriteToken(token: WholeWriteToken | undefined): boolean {
+		if (!token || token.settled || !this.#ownActiveWholeTokens.has(token)) return false;
+		const cell = this.#journalProvenance;
+		return (
+			token.cell === cell &&
+			cell.wholeRevision === token.wholeRevisionAtStart &&
+			cell.activeWholeWrites === this.#ownActiveWholeWritesOn(cell) &&
+			cell.activePatches === this.#ownActivePatchTokensOn(cell) &&
+			cell.patchRevision === token.patchRevisionAtStart
+		);
+	}
+
+	#beginPatchWrite(targets: readonly object[]): PatchWriteToken {
+		const cell = this.#journalProvenance;
+		const prePatchJournalValid = !this.#journalProvenanceInvalid();
+		const wholeRevisionAtStart = cell.wholeRevision;
+		const uniqueTargets = [...new Set(targets)];
+		const validTargets = new Set<object>();
+		for (const target of uniqueTargets) {
+			if (!this.#entryProvenanceInvalid(target)) validTargets.add(target);
+		}
+		cell.activePatches++;
+		const revision = ++cell.nextRevision;
+		cell.patchRevision = revision;
+		for (const target of uniqueTargets) {
+			const existing = cell.entryPatches.get(target);
+			if (existing) {
+				existing.revision = revision;
+				existing.active++;
+			} else {
+				cell.entryPatches.set(target, { revision, active: 1 });
+			}
+		}
+		const token: PatchWriteToken = {
+			cell,
+			revision,
+			prePatchJournalValid,
+			wholeRevisionAtStart,
+			validTargets,
+			targets: uniqueTargets,
+			refreshed: false,
+			settled: false,
+		};
+		this.#ownActivePatchTokens.add(token);
+		return token;
+	}
+
+	#settlePatchWrite(token: PatchWriteToken, succeeded: boolean): void {
+		if (token.settled) return;
+		token.settled = true;
+		const wasOwn = this.#ownActivePatchTokens.delete(token);
+		const { cell } = token;
+		cell.activePatches = Math.max(0, cell.activePatches - 1);
+		for (const target of token.targets) {
+			const state = cell.entryPatches.get(target);
+			if (state) state.active = Math.max(0, state.active - 1);
+		}
+		const remainingOwnPatches = this.#ownActivePatchTokensOn(cell);
+		const externalWholeWrites = cell.activeWholeWrites - this.#ownActiveWholeWritesOn(cell);
+		const externalPatches = cell.activePatches - remainingOwnPatches;
+		const ownRewriteRefreshed =
+			token.refreshed && !this.#provenanceInvalid && this.#provenanceWholeRevision === cell.wholeRevision;
+		const patchRevOwned =
+			cell.patchRevision === token.revision ||
+			(remainingOwnPatches > 0
+				? this.#ownPatchTokensCover(cell)
+				: cell.patchRevision === this.#provenancePatchRevision);
+		const uncontested =
+			succeeded &&
+			wasOwn &&
+			cell === this.#journalProvenance &&
+			externalPatches === 0 &&
+			externalWholeWrites === 0 &&
+			patchRevOwned &&
+			(cell.wholeRevision === token.wholeRevisionAtStart || ownRewriteRefreshed);
+		if (uncontested) {
+			const acceptedTargets = ownRewriteRefreshed ? token.targets : token.validTargets;
+			for (const target of acceptedTargets) {
+				const state = cell.entryPatches.get(target);
+				if (state && state.revision === token.revision && state.active === 0) {
+					this.#acceptedEntryPatchRevisions.set(target, token.revision);
+				}
+			}
+			if (token.prePatchJournalValid || ownRewriteRefreshed) {
+				this.#provenancePatchRevision = Math.max(this.#provenancePatchRevision, token.revision);
+			}
+			return;
+		}
+		if (!succeeded) {
+			const failedRev = ++cell.nextRevision;
+			cell.patchRevision = failedRev;
+			for (const target of token.targets) {
+				const state = cell.entryPatches.get(target);
+				if (state) state.revision = failedRev;
+			}
+		}
+	}
+
+	#omitMaskedRecord(reason: keyof typeof SessionManager.storeMaskRecordOmissions, compactionId: string): true {
+		SessionManager.storeMaskRecordOmissions[reason]++;
+		logger.warn("Compaction written without its resume record: store mask changed", { reason, compactionId });
+		return true;
+	}
+
+	#omitRestoredProvenance(compactionId: string): true {
+		SessionManager.storeMaskRecordOmissions["restored-provenance"]++;
+		logger.warn("Compaction written without its resume record: restored journal provenance is unverified", {
+			reason: "restored-provenance",
+			compactionId,
+		});
+		return true;
+	}
+
+	#omitPatchedRestoredProvenance(compactionId: string): true {
+		SessionManager.storeMaskRecordOmissions["patch-source-changed"]++;
+		logger.warn("Compaction written without its resume record: patched entry has unverified restored provenance", {
+			reason: "patch-source-changed",
+			provenance: "restored",
+			compactionId,
+		});
+		return true;
+	}
+
+	#rejectMaskedBase(reason: ResumeStateMaskChange | "base-rule-changed", compactionId: string): true {
+		if (this.#history) return this.#omitMaskedRecord(reason, compactionId);
+		SessionManager.storeMaskRecordFallbacks[reason]++;
+		logger.info("Compaction resume record rebuilt from complete history: store mask changed", {
+			reason,
+			compactionId,
+		});
+		return true;
+	}
+
+	/** Check the source, before stripping a compaction record or making the build's stored-line copy. */
+	#recordSourceMaskChanged(
+		entry: SessionEntry,
+		storedCopy: boolean,
+		mask: SessionStoreMask | null,
+		epoch: StoreMaskEpoch,
+		compactionId: string,
+	): boolean {
+		if (!storedCopy) {
+			const patched = this.#patchMasks.get(entry);
+			if (patched?.changed) {
+				return patched.restoredProvenance
+					? this.#omitPatchedRestoredProvenance(compactionId)
+					: this.#omitMaskedRecord("patch-source-changed", compactionId);
+			}
+			if (this.#journalProvenanceInvalid() || this.#entryProvenanceInvalid(entry)) {
+				return this.#omitRestoredProvenance(compactionId);
+			}
+			if (patched) {
+				for (const patch of patched.records) {
+					if (this.#entryProvenanceInvalid(patch)) return this.#omitRestoredProvenance(compactionId);
+					const written = this.#lineMaskEpochs.get(patch);
+					if (
+						written !== undefined
+							? written.epoch !== epoch
+							: !this.#recordedHere.has(patch) || this.#index.get(patch.id) !== patch
+					) {
+						return this.#omitMaskedRecord("written-entry-epoch", compactionId);
+					}
+				}
+			}
+			const written = this.#lineMaskEpochs.get(entry);
+			if (written !== undefined) {
+				return written.epoch !== epoch && this.#omitMaskedRecord("written-entry-epoch", compactionId);
+			}
+			// The write checks this entry and the compaction at the same monotonically increasing epoch.
+			if (this.#recordedHere.has(entry)) return false;
+		} else if (this.#journalProvenanceInvalid()) {
+			return this.#omitRestoredProvenance(compactionId);
+		}
+		return this.#maskChangesEntry(entry, mask) && this.#omitMaskedRecord("stored-entry-changed", compactionId);
+	}
+
+	/**
+	 * Whether a full rewrite proves a loaded record unchanged under `mask`: its
+	 * rule identity is the snapshot's; the base-state check finds no held literal in its decoded states; and this walk's own masking
+	 * pass gave back every entry before its cut (at `cut` in the file) as the same object. That covers every carried
+	 * copy whose entry the session holds, since a record copies only entries before its cut and the rewrite copies each
+	 * such copy again from its entry ({@link refreshedResumeRecord}); a copy of an entry the session does not hold is
+	 * written as stored, so it gets the entry-identity check's persistence projection of its own.
+	 */
+	#rewriteProvesRecord(record: ResumeRecord, cut: number, mask: SessionStoreMask, layout: SessionLineLayout): boolean {
+		const pass = layout.maskPass;
+		if (!pass || cut === -1 || pass.same < cut || record.storeMaskRules !== mask.ruleIdentity) return false;
+		try {
+			for (const id of Object.keys(record.reducers.states)) {
+				if (resumeStateMaskChange(id, decodeReducerState(record.reducers, id), mask) !== undefined) return false;
+			}
+			return record.carried.every(
+				item => this.#index.get(item.entry.id) !== undefined || !this.#maskChangesEntry(item.entry, mask),
+			);
+		} catch {
+			return false;
+		}
+	}
+
+	/** The entry-identity persistence projection, shared with the first check of a loaded patch target. */
+	#maskChangesEntry(entry: SessionEntry, mask: SessionStoreMask | null): boolean {
+		if (mask === null || mask.empty) return false;
+		const cold = coldEntryForPersistence(entry);
+		let source = cold ?? entry;
+		if (source.type === "compaction" && Object.hasOwn(source, "resume")) {
+			const { resume: _resume, ...withoutRecord } = source;
+			source = withoutRecord;
+		}
+		const form = cold === undefined ? "live" : "record";
+		const masked = isEntryPatchRecord(source)
+			? maskEntryPatchRecord(source, this.#index, mask, form)
+			: maskSessionEntry(source, mask, form);
+		return masked !== source;
+	}
+
 	/**
 	 * The stored line of `entry`, without its patches when `withoutPatches`: a
 	 * cold entry's whole form read back from its record, masked with `mask` in
@@ -4069,7 +4633,9 @@ export class SessionManager {
 	 * under its id ({@link maskEntryPatchRecord}). Without its patches (a full
 	 * rewrite, which writes each patch into its target's line), a compaction's
 	 * resume record copies again each entry this manager holds, as that entry's
-	 * line now holds it ({@link refreshedResumeRecord}), unless a later patch or prune changed its pre-cut state.
+	 * line now holds it ({@link refreshedResumeRecord}), unless a later patch or prune changed its pre-cut state. A
+	 * masking rewrite keeps a loaded record only where its own masking pass proves it unchanged
+	 * ({@link #rewriteProvesRecord}); the record is then written at the rewrite's epoch, like every line of it.
 	 */
 	#lineFor(
 		entry: FileEntry,
@@ -4077,15 +4643,63 @@ export class SessionManager {
 		withoutPatches = false,
 		layout?: SessionLineLayout,
 		lineStart?: number,
+		writeToken?: WholeWriteToken,
 	): string {
 		const record = coldEntryForPersistence(entry);
 		const read = record ?? entry;
 		let source = withoutPatches ? withoutEntryPatches(read) : read;
+		const stored = withoutPatches && source.type === "compaction" ? source.resume : undefined;
+		const cut = stored ? this.#entries.findIndex(candidate => candidate.id === stored.cutEntryId) : -1;
+		// A loaded record kept on proof, counted once its line still holds it.
+		let proven = false;
+		if (layout) {
+			const epoch = storeMaskEpoch(mask);
+			layout.maskEpochs.set(entry.id, epoch);
+			if (source.type === "compaction" && source.resume && source.resume.sessionId !== this.#header.id) {
+				// No reader takes a record that names no session or another one (`validatedResumeRecord`), so a copy or a
+				// fork stores none, with masking on or off.
+				SessionManager.storeMaskRecordOmissions["foreign-session"]++;
+				logger.warn("Compaction written without its resume record: the record names another session", {
+					reason: "foreign-session",
+					compactionId: source.id,
+				});
+				const { resume: _foreign, ...withoutRecord } = source;
+				source = withoutRecord;
+			}
+			if (source.type === "compaction" && source.resume) {
+				const built = this.#recordMaskEpochs.get(entry);
+				const journalValid = writeToken
+					? this.#writeTokenValidForBody(writeToken)
+					: !this.#journalProvenanceInvalid();
+				const expectedBuiltRev = writeToken ? this.#provenanceWholeRevision : this.#journalProvenance.wholeRevision;
+				const recordProvenanceInvalid =
+					!journalValid ||
+					this.#untrustedEntries.has(entry) ||
+					this.#entryPatchStale(entry, writeToken) ||
+					(built !== undefined && built.wholeRevision !== expectedBuiltRev);
+				if (recordProvenanceInvalid) {
+					this.#omitRestoredProvenance(source.id);
+					const { resume: _resume, ...withoutRecord } = source;
+					source = withoutRecord;
+				} else if ((built !== undefined && built.epoch !== epoch) || (built === undefined && mask !== null)) {
+					// Mask-off rewrites of loaded records remain unchanged while provenance holds; a record built here must match even while off.
+					const rewriting = withoutPatches && (built === undefined || this.#lineMaskEpochs.has(entry));
+					proven =
+						rewriting &&
+						built === undefined &&
+						mask !== null &&
+						this.#rewriteProvesRecord(source.resume, cut, mask, layout);
+					if (!proven) {
+						this.#omitMaskedRecord(rewriting ? "rewrite-epoch" : "write-epoch", source.id);
+						const { resume: _resume, ...withoutRecord } = source;
+						source = withoutRecord;
+					}
+				}
+			}
+		}
 		if (withoutPatches && source.type === "compaction" && source.resume) {
-			const stored = source.resume;
-			const cut = this.#entries.findIndex(candidate => candidate.id === stored.cutEntryId);
 			const resume = refreshedResumeRecord(
-				stored,
+				source.resume,
 				id => this.#index.get(id),
 				target => JSON.parse(this.#lineFor(target, mask)) as SessionEntry,
 				cut === -1 || changesBeforeCut(this.#entries, cut),
@@ -4106,6 +4720,7 @@ export class SessionManager {
 				);
 				if (resume) resume = recordWithinCap(resume);
 			}
+			if (proven && resume) SessionManager.storeMaskRewriteKeptRecords++;
 			layout.resumes.set(source.id, resume);
 			const { resume: _previous, ...compaction } = source;
 			source = resume ? { ...compaction, resume } : compaction;
@@ -4114,6 +4729,11 @@ export class SessionManager {
 		const masked = isEntryPatchRecord(source)
 			? maskEntryPatchRecord(source, this.#index, mask, form)
 			: maskSessionEntry(source, mask, form);
+		const pass = layout?.maskPass;
+		if (pass) {
+			if (masked === source && pass.same === pass.walked) pass.same++;
+			pass.walked++;
+		}
 		return `${persistedEntryText(masked, this.#blobs)}\n`;
 	}
 
@@ -4127,28 +4747,94 @@ export class SessionManager {
 		stamp: SessionBodyStamp,
 		bytes: number,
 		oversizedLines: ReadonlySet<string>,
-		atSessionFile = true,
+		atSessionFile: boolean,
+		writeToken: WholeWriteToken,
 	): void {
 		this.#expectedDiskSize = bytes;
 		SessionManager.#storeAccepted(this.#storage, this);
 		this.#oversizedLines = new Set(oversizedLines);
 		if (!atSessionFile || stamp.generation !== this.#entriesGeneration) {
+			if (atSessionFile) {
+				for (const entry of this.#entries) {
+					const previous = this.#lineMaskEpochs.get(entry);
+					const published = stamp.layout.maskEpochs.get(entry.id);
+					if (previous !== undefined && published !== undefined && previous.epoch !== published) {
+						SessionManager.storeMaskEpochRetainedLines++;
+					}
+				}
+			}
 			this.#durable = undefined;
 			return;
+		}
+		const refreshProvenance = stamp.layout.complete && this.#canRefreshFromWriteToken(writeToken);
+		let refreshedRev = this.#provenanceWholeRevision;
+		if (refreshProvenance) {
+			refreshedRev = ++writeToken.cell.nextRevision;
+			writeToken.cell.wholeRevision = refreshedRev;
+			writeToken.publishedRevision = refreshedRev;
+			this.#provenanceWholeRevision = refreshedRev;
+			this.#provenancePatchRevision = writeToken.patchRevisionAtStart;
+			this.#provenanceInvalid = false;
+			for (const patchToken of this.#ownActivePatchTokens) {
+				if (
+					!patchToken.settled &&
+					patchToken.cell === writeToken.cell &&
+					patchToken.revision <= writeToken.patchRevisionAtStart
+				) {
+					patchToken.refreshed = true;
+				}
+			}
+			if (
+				this.#relocationWriteToken &&
+				!this.#relocationWriteToken.settled &&
+				this.#relocationWriteToken.cell === writeToken.cell
+			) {
+				this.#relocationWriteToken.publishedRevision = refreshedRev;
+			}
 		}
 		this.#storedLines = new Map(stamp.layout.lines);
 		for (let index = 0; index < stamp.entryCount; index++) {
 			const entry = this.#entries[index]!;
 			const line = this.#storedLines.get(entry.id);
 			if (line) rememberStoredSessionLine(entry, line);
+			const maskEpoch = stamp.layout.maskEpochs.get(entry.id);
+			if (maskEpoch !== undefined && refreshProvenance) {
+				this.#lineMaskEpochs.set(entry, { epoch: maskEpoch, wholeRevision: refreshedRev });
+				this.#untrustedEntries.delete(entry);
+				const patchState = this.#journalProvenance.entryPatches.get(entry);
+				if (patchState && patchState.revision <= writeToken.patchRevisionAtStart) {
+					this.#acceptedEntryPatchRevisions.set(entry, patchState.revision);
+				}
+			}
+			if (refreshProvenance && stamp.revision === this.#bodyRevision) this.#patchMasks.delete(entry);
 			if (
 				stamp.revision === this.#bodyRevision &&
 				entry.type === "compaction" &&
 				stamp.layout.resumes.has(entry.id)
 			) {
 				const resume = stamp.layout.resumes.get(entry.id);
-				if (resume) entry.resume = resume;
-				else delete entry.resume;
+				if (resume) {
+					entry.resume = resume;
+					if (refreshProvenance) {
+						const built = this.#recordMaskEpochs.get(entry);
+						if (built !== undefined) {
+							this.#recordMaskEpochs.set(entry, { epoch: built.epoch, wholeRevision: refreshedRev });
+						}
+					}
+				} else {
+					delete entry.resume;
+					this.#recordMaskEpochs.delete(entry);
+				}
+			}
+		}
+		if (refreshProvenance && stamp.revision === this.#bodyRevision) {
+			for (let index = stamp.entryCount; index < this.#entries.length; index++) {
+				const entry = this.#entries[index]!;
+				if (!this.#recordedHere.has(entry)) continue;
+				const built = this.#recordMaskEpochs.get(entry);
+				if (built !== undefined && built.pendingWholeToken === writeToken) {
+					this.#recordMaskEpochs.set(entry, { epoch: built.epoch, wholeRevision: refreshedRev });
+				}
 			}
 		}
 		if (stamp.layout.resumes.size > 0) this.#loadRevision++;
@@ -4206,18 +4892,35 @@ export class SessionManager {
 	 * past anything durable. A rewrite racing it queues nothing (see
 	 * {@link #unconfirmedPublishPath}); `onConfirm` re-issues the transcript.
 	 */
-	#confirmDeferredPublish(sessionFile: string, generation: number, onConfirm: () => void): void {
+	#confirmDeferredPublish(
+		sessionFile: string,
+		generation: number,
+		onConfirm: () => boolean | undefined,
+		onSettle?: (succeeded: boolean) => void,
+	): void {
 		const confirmed = this.#storage.confirmWrites?.(sessionFile);
 		this.#unconfirmedPublishPath = confirmed ? sessionFile : undefined;
-		if (!confirmed) return;
+		if (!confirmed) {
+			onSettle?.(false);
+			return;
+		}
 		void confirmed
 			.then(() => {
-				if (generation !== this.#deferredPublishGen) return;
+				if (generation !== this.#deferredPublishGen) {
+					onSettle?.(false);
+					return;
+				}
 				this.#unconfirmedPublishPath = undefined;
 				this.#queuedConflictRecoveries = 0;
-				onConfirm();
+				let refreshed = false;
+				try {
+					refreshed = onConfirm() === true;
+				} finally {
+					onSettle?.(refreshed);
+				}
 			})
 			.catch(err => {
+				onSettle?.(false);
 				// The loss already moved this session and republished it, or stopped it (see #onSessionClaimLost),
 				// unless the session was sealed (see #noteDiskFailure).
 				if (err instanceof SessionLeaseLostError) {
@@ -4262,15 +4965,23 @@ export class SessionManager {
 	 * {@link SessionHistoryNotLoadedError} while the entries before the newest compaction's cut of a
 	 * session read from it on are not loaded: the body would leave them out.
 	 */
-	#serializeBody(): SessionFileBody {
+	#serializeBody(writeToken?: WholeWriteToken): SessionFileBody {
 		this.#assertHistoryLoaded("write the session file whole");
 		const mask = this.storeMask();
+		if (writeToken) writeToken.bodyEpoch = storeMaskEpoch(mask);
 		const titleLine = this.#titleSlotLine(mask);
 		const headerLine = this.#lineFor(this.#header, mask);
 		const entries = this.#entries;
 		const entryCount = entries.length;
 		const manager = this;
-		const layout: SessionLineLayout = { lines: new Map(), resumes: new Map(), complete: true };
+		const maskPass = { walked: 0, same: 0 };
+		const layout: SessionLineLayout = {
+			lines: new Map(),
+			maskEpochs: new Map(),
+			resumes: new Map(),
+			complete: true,
+			maskPass,
+		};
 		let bytes = 0;
 		let oversizedLines = new Set<string>();
 		const lines: Iterable<string> = {
@@ -4278,7 +4989,10 @@ export class SessionManager {
 				bytes = 0;
 				oversizedLines = new Set();
 				layout.lines.clear();
+				layout.maskEpochs.clear();
 				layout.resumes.clear();
+				maskPass.walked = 0;
+				maskPass.same = 0;
 				let bytesSinceGc = 0;
 				for (const line of [titleLine, headerLine]) {
 					const lineBytes = Buffer.byteLength(line, "utf8");
@@ -4288,7 +5002,7 @@ export class SessionManager {
 				}
 				for (let index = 0; index < entryCount; index++) {
 					const entry = entries[index]!;
-					const line = manager.#lineFor(entry, mask, true, layout, bytes);
+					const line = manager.#lineFor(entry, mask, true, layout, bytes, writeToken);
 					const lineBytes = Buffer.byteLength(line, "utf8");
 					layout.lines.set(entry.id, { start: bytes, bytes: lineBytes });
 					bytes += lineBytes;
@@ -4408,79 +5122,105 @@ export class SessionManager {
 				this.#rewriteRequired = true;
 				return;
 			}
-			let body = this.#serializeBody();
-			// This manager's own atomic publish in flight: the store's index already holds its body.
-			const atomicInFlight = this.#atomicRewriteFenceEpoch !== null;
-			this.#diskEpoch++;
-			this.#diskTail = Promise.resolve();
-			this.#closeWriterEventually();
-			for (let recoveries = 0; ; recoveries++) {
-				try {
-					const options = { expectedSize: this.#expectedDiskSize };
-					if (this.#storage.writeLinesSync) this.#storage.writeLinesSync(targetPath, body.lines, options);
-					else this.#storage.writeTextSync(targetPath, Array.from(body.lines).join(""), options);
-					break;
-				} catch (err) {
-					const retryPath = this.#recoverFromWriteConflictSync(err, recoveries);
-					if (retryPath) {
-						targetPath = retryPath;
-						body = this.#serializeBody();
-						continue;
+			let writeToken = this.#beginWholeWrite();
+			let published = false;
+			let deferred = false;
+			try {
+				let body = this.#serializeBody(writeToken);
+				// This manager's own atomic publish in flight: the store's index already holds its body.
+				const atomicInFlight = this.#atomicRewriteFenceEpoch !== null;
+				this.#diskEpoch++;
+				this.#diskTail = Promise.resolve();
+				this.#closeWriterEventually();
+				for (let recoveries = 0; ; recoveries++) {
+					try {
+						const options = { expectedSize: this.#expectedDiskSize };
+						if (this.#storage.writeLinesSync) this.#storage.writeLinesSync(targetPath, body.lines, options);
+						else this.#storage.writeTextSync(targetPath, Array.from(body.lines).join(""), options);
+						break;
+					} catch (err) {
+						const retryPath = this.#recoverFromWriteConflictSync(err, recoveries);
+						if (retryPath) {
+							targetPath = retryPath;
+							this.#settleWholeWrite(writeToken, false);
+							writeToken = this.#beginWholeWrite();
+							body = this.#serializeBody(writeToken);
+							continue;
+						}
+						// A store that publishes later reads nothing synchronously: its recovery reads the
+						// stored size again before any write states one, so the refused size is never stated again.
+						if (!atomicInFlight && this.#recoverQueuedConflict(err, targetPath)) return;
+						throw err;
 					}
-					// A store that publishes later reads nothing synchronously: its recovery reads the
-					// stored size again before any write states one, so the refused size is never stated again.
-					if (!atomicInFlight && this.#recoverQueuedConflict(err, targetPath)) return;
-					throw err;
 				}
-			}
-			if (this.#storage.defersSyncPublish) {
-				this.#fileIsCurrent = false;
-				this.#rewriteRequired = true;
-				// The publish is only queued: record nothing until the backend
-				// confirms (hV-oB). A racing rewrite still carries the last
-				// confirmed token, so the store's queue-time size check fail-fasts
-				// it instead of queueing a second provisional publish behind the
-				// unconfirmed one; a racing append finds the store's size past the
-				// durable frontier and takes the same path. The success handler
-				// below is the single place the replacement becomes durable state.
-				// A manager current on the previous body (a branch from a flushed
-				// session) must stop being current too, or racing appends take
-				// the hot path onto the queued body.
-				this.#fileIsCurrent = false;
-				const generation = ++this.#deferredPublishGen;
-				const { bytes, oversizedLines, stamp } = body;
-				this.#confirmDeferredPublish(targetPath, generation, () => {
-					// The manager switched to another session since: this body
-					// says nothing about the current session's file.
-					if (targetPath !== this.#sessionFile && !this.#sessionFileRelocating) return;
-					this.#recordPublish(stamp, bytes, oversizedLines, targetPath === this.#sessionFile);
-					if (targetPath !== this.#sessionFile) return;
+				if (this.#storage.defersSyncPublish) {
+					this.#fileIsCurrent = false;
+					this.#rewriteRequired = true;
+					// The publish is only queued: record nothing until the backend
+					// confirms (hV-oB). A racing rewrite still carries the last
+					// confirmed token, so the store's queue-time size check fail-fasts
+					// it instead of queueing a second provisional publish behind the
+					// unconfirmed one; a racing append finds the store's size past the
+					// durable frontier and takes the same path. The success handler
+					// below is the single place the replacement becomes durable state.
+					// A manager current on the previous body (a branch from a flushed
+					// session) must stop being current too, or racing appends take
+					// the hot path onto the queued body.
+					this.#fileIsCurrent = false;
+					const generation = ++this.#deferredPublishGen;
+					const { bytes, oversizedLines, stamp } = body;
+					const deferredToken = writeToken;
+					this.#confirmDeferredPublish(
+						targetPath,
+						generation,
+						() => {
+							// The manager switched to another session since: this body
+							// says nothing about the current session's file.
+							if (targetPath !== this.#sessionFile && !this.#sessionFileRelocating) return false;
+							this.#recordPublish(stamp, bytes, oversizedLines, targetPath === this.#sessionFile, deferredToken);
+							if (targetPath !== this.#sessionFile) return false;
+							this.#fileIsCurrent = true;
+							this.#materializeBreadcrumb();
+							this.#hasTitleSlot = true;
+							// Settle the active write BEFORE any trailing append runs so the trailing append sees activeWholeWrites === 0.
+							this.#settleWholeWrite(deferredToken, true);
+							// Entries that raced the unconfirmed publish follow it as one append (rvEW).
+							// A sealed manager leaves that write to close().
+							if (this.#hasUnsavedEntries()) {
+								if (this.#released) this.#closeOwesPublish = true;
+								else this.#appendToCurrentSessionFile();
+							}
+							return true;
+						},
+						succeeded => this.#settleWholeWrite(deferredToken, succeeded),
+					);
+					deferred = true;
+					return;
+				}
+				this.#recordPublish(
+					body.stamp,
+					body.bytes,
+					body.oversizedLines,
+					targetPath === this.#sessionFile,
+					writeToken,
+				);
+				published = true;
+				// Only mark the manager current when writing the active session path.
+				// Mid-move writes update the live relocation path; `#sessionFile` is
+				// still the pre-repoint source until moveTo repoints it.
+				if (!this.#sessionFileRelocating || targetPath === this.#sessionFile) {
 					this.#fileIsCurrent = true;
 					this.#materializeBreadcrumb();
 					this.#hasTitleSlot = true;
-					// Entries that raced the unconfirmed publish follow it as one append (rvEW).
-					// A sealed manager leaves that write to close().
-					if (this.#hasUnsavedEntries()) {
-						if (this.#released) this.#closeOwesPublish = true;
-						else this.#appendToCurrentSessionFile();
-					}
-				});
-				return;
-			}
-			this.#recordPublish(body.stamp, body.bytes, body.oversizedLines, targetPath === this.#sessionFile);
-			// Only mark the manager current when writing the active session path.
-			// Mid-move writes update the live relocation path; `#sessionFile` is
-			// still the pre-repoint source until moveTo repoints it.
-			if (!this.#sessionFileRelocating || targetPath === this.#sessionFile) {
-				this.#fileIsCurrent = true;
-				this.#materializeBreadcrumb();
-				this.#hasTitleSlot = true;
-			} else {
-				// Destination body is current on disk; in-memory still needs a
-				// header-cwd rewrite after repoint, but entries are durable.
-				this.#fileIsCurrent = false;
-				this.#rewriteRequired = true;
-				this.#hasTitleSlot = true;
+				} else {
+					// Destination body is current on disk; in-memory still needs a
+					// header-cwd rewrite after repoint, but entries are durable.
+					this.#fileIsCurrent = false;
+					this.#rewriteRequired = true;
+					this.#hasTitleSlot = true;
+				}
+			} finally {
+				if (!deferred) this.#settleWholeWrite(writeToken, published);
 			}
 		} catch (err) {
 			// The durable frontier still describes the file, so a later append
@@ -4626,67 +5366,75 @@ export class SessionManager {
 				const sessionFile = this.#sessionFile;
 				if (!sessionFile) return "skipped";
 				if (this.#diskEpoch !== epoch) return "skipped";
-				const body = this.#serializeBody();
-				const options = {
-					expectedSize: this.#expectedDiskSize,
-					commitGuard: () => !this.#released && this.#diskEpoch === epoch,
-				};
+				const writeToken = this.#beginWholeWrite();
+				let published = false;
 				try {
-					await (this.#storage.writeLinesAtomic
-						? this.#storage.writeLinesAtomic(sessionFile, body.lines, options)
-						: this.#storage.writeTextAtomic(sessionFile, Array.from(body.lines).join(""), options));
-				} catch (error) {
-					// Another holder took the session over: the next pass publishes
-					// the whole transcript in the sibling it moves to; a session
-					// that stops instead publishes nothing more.
-					if (error instanceof SessionLeaseLostError && this.#followParentMove()) throw error;
-					if (error instanceof SessionLeaseLostError && isSessionExclusive()) {
-						this.#moveOffSessionFile("open-elsewhere", { why: "another omp process took its lease over" });
-						throw error;
-					}
-					const claimLost = error instanceof SessionLeaseLostError;
-					if (
-						(claimLost && recoveries < MAX_WRITE_CONFLICT_RECOVERIES) ||
-						(await this.#recoverFromWriteConflict(error, recoveries, queuedRecovery))
-					) {
-						recoveries++;
-						// Publish the whole transcript against what the recovery found on the next pass.
-						this.#atomicRewriteDirty = true;
-						continue;
-					}
-					// A store that recovers queued conflicts reads the stored size again in its recovery,
-					// which publishes this transcript: a size the store refused published nothing to read back.
-					if (!queuedRecovery && this.#recoverQueuedConflict(error, sessionFile)) return "handedOver";
-					let landed = false;
+					const body = this.#serializeBody(writeToken);
+					const options = {
+						expectedSize: this.#expectedDiskSize,
+						commitGuard: () => !this.#released && this.#diskEpoch === epoch,
+					};
 					try {
-						landed = await this.#bodyMatchesStorage(sessionFile, body);
-					} catch {
-						// Preserve the publish error when durable state cannot be read back.
-					}
-					if (!landed) throw error;
-					// A body proven durable despite its failed acknowledgement has published, except while an
-					// atomic entry batch is open: the body carries the batch's uncommitted entries, so the
-					// batch must still see the failure and roll them back. Recording the landed size lets the
-					// rollback's repair replace that body instead of adopting the staged entries back as
-					// another writer's.
-					if (this.#atomicEntryBatch) {
-						this.#expectedDiskSize = body.bytes;
-						this.#oversizedLines = new Set(body.oversizedLines);
-						this.#durable = undefined;
-						throw error;
-					}
-				}
-				if (this.#diskEpoch !== epoch) {
-					try {
-						if (await this.#bodyMatchesStorage(sessionFile, body)) {
-							this.#recordPublish(body.stamp, body.bytes, body.oversizedLines);
+						await (this.#storage.writeLinesAtomic
+							? this.#storage.writeLinesAtomic(sessionFile, body.lines, options)
+							: this.#storage.writeTextAtomic(sessionFile, Array.from(body.lines).join(""), options));
+					} catch (error) {
+						// Another holder took the session over: the next pass publishes
+						// the whole transcript in the sibling it moves to; a session
+						// that stops instead publishes nothing more.
+						if (error instanceof SessionLeaseLostError && this.#followParentMove()) throw error;
+						if (error instanceof SessionLeaseLostError && isSessionExclusive()) {
+							this.#moveOffSessionFile("open-elsewhere", { why: "another omp process took its lease over" });
+							throw error;
 						}
-					} catch {
-						// A superseding rewrite owns the durability record when its body cannot be read back.
+						const claimLost = error instanceof SessionLeaseLostError;
+						if (
+							(claimLost && recoveries < MAX_WRITE_CONFLICT_RECOVERIES) ||
+							(await this.#recoverFromWriteConflict(error, recoveries, queuedRecovery))
+						) {
+							recoveries++;
+							// Publish the whole transcript against what the recovery found on the next pass.
+							this.#atomicRewriteDirty = true;
+							continue;
+						}
+						// A store that recovers queued conflicts reads the stored size again in its recovery,
+						// which publishes this transcript: a size the store refused published nothing to read back.
+						if (!queuedRecovery && this.#recoverQueuedConflict(error, sessionFile)) return "handedOver";
+						let landed = false;
+						try {
+							landed = await this.#bodyMatchesStorage(sessionFile, body);
+						} catch {
+							// Preserve the publish error when durable state cannot be read back.
+						}
+						if (!landed) throw error;
+						// A body proven durable despite its failed acknowledgement has published, except while an
+						// atomic entry batch is open: the body carries the batch's uncommitted entries, so the
+						// batch must still see the failure and roll them back. Recording the landed size lets the
+						// rollback's repair replace that body instead of adopting the staged entries back as
+						// another writer's.
+						if (this.#atomicEntryBatch) {
+							this.#expectedDiskSize = body.bytes;
+							this.#oversizedLines = new Set(body.oversizedLines);
+							this.#durable = undefined;
+							throw error;
+						}
 					}
-					return "skipped";
+					if (this.#diskEpoch !== epoch) {
+						try {
+							if (await this.#bodyMatchesStorage(sessionFile, body)) {
+								this.#recordPublish(body.stamp, body.bytes, body.oversizedLines, true, writeToken);
+								published = true;
+							}
+						} catch {
+							// A superseding rewrite owns the durability record when its body cannot be read back.
+						}
+						return "skipped";
+					}
+					this.#recordPublish(body.stamp, body.bytes, body.oversizedLines, true, writeToken);
+					published = true;
+				} finally {
+					this.#settleWholeWrite(writeToken, published);
 				}
-				this.#recordPublish(body.stamp, body.bytes, body.oversizedLines);
 			} while (this.#atomicRewriteDirty);
 			return "published";
 		} finally {
@@ -4832,7 +5580,12 @@ export class SessionManager {
 		if (start === end) return;
 		try {
 			const writer = this.#appendWriter();
-			const layout: SessionLineLayout = { lines: new Map(), resumes: new Map(), complete: false };
+			const layout: SessionLineLayout = {
+				lines: new Map(),
+				maskEpochs: new Map(),
+				resumes: new Map(),
+				complete: false,
+			};
 			// Whole entries, at most SESSION_TAIL_APPEND_CHUNK_BYTES per append (an
 			// entry larger than that goes alone), so a long backlog never becomes
 			// one transcript-sized string; every chunk that lands moves the frontier.
@@ -4861,6 +5614,10 @@ export class SessionManager {
 					const observed = layout.lines.get(entry.id)!;
 					this.#storedLines.set(entry.id, observed);
 					rememberStoredSessionLine(entry, observed);
+					this.#lineMaskEpochs.set(entry, {
+						epoch: layout.maskEpochs.get(entry.id)!,
+						wholeRevision: this.#provenanceWholeRevision,
+					});
 					if (entry.type === "compaction" && layout.resumes.has(entry.id)) {
 						const resume = layout.resumes.get(entry.id);
 						if (resume) entry.resume = resume;
@@ -5067,6 +5824,7 @@ export class SessionManager {
 		this.#entries = [];
 		this.#history = undefined;
 		this.#historyLoad = undefined;
+		this.#resetJournalProvenance();
 		this.#index.clear();
 		this.#resetColdCut(undefined, false);
 		this.#fileIsCurrent = false;
@@ -5262,6 +6020,7 @@ export class SessionManager {
 		if (entry.type === "message" && entry.message.role === "assistant" && normalizeAssistantUsage(entry.message)) {
 			logger.warn("Assistant message recorded with incomplete usage", { id: entry.id });
 		}
+		this.#recordedHere.add(entry);
 		this.#entries.push(entry);
 		const leafBefore = this.#index.leafId();
 		this.#index.insert(entry);
@@ -5416,6 +6175,52 @@ export class SessionManager {
 	}
 
 	#captureState(): SessionManagerStateSnapshot {
+		const cell = this.#journalProvenance;
+		const provenanceWholeRevision = this.#provenanceWholeRevision;
+		const provenancePatchRevision = this.#provenancePatchRevision;
+		const provenanceInvalid =
+			this.#provenanceInvalid ||
+			cell.activeWholeWrites > 0 ||
+			cell.activePatches > 0 ||
+			cell.wholeRevision !== provenanceWholeRevision ||
+			cell.patchRevision !== provenancePatchRevision;
+		const lineMaskEpochs = new Map<SessionEntry, EntryMaskProvenance>();
+		const recordMaskEpochs = new Map<SessionEntry, EntryMaskProvenance>();
+		const patchMasks = new Map<SessionEntry, PatchedEntryMask>();
+		const untrustedEntries = new Set<SessionEntry>();
+		const acceptedEntryPatchRevisions = new Map<SessionEntry, number>();
+		for (const entry of this.#entries) {
+			const line = this.#lineMaskEpochs.get(entry);
+			const patchState = cell.entryPatches.get(entry);
+			const acceptedPatchRev = this.#acceptedEntryPatchRevisions.get(entry);
+			const entryPatchStale =
+				patchState !== undefined && (patchState.active > 0 || patchState.revision > (acceptedPatchRev ?? 0));
+			const lineWholeStale = line !== undefined && line.wholeRevision !== cell.wholeRevision;
+			const pendingAtCapture = line === undefined && this.#recordedHere.has(entry);
+			if (this.#untrustedEntries.has(entry) || pendingAtCapture || entryPatchStale || lineWholeStale) {
+				untrustedEntries.add(entry);
+			} else if (line !== undefined) {
+				lineMaskEpochs.set(entry, line);
+			}
+			const record = this.#recordMaskEpochs.get(entry);
+			if (
+				record !== undefined &&
+				record.pendingWholeToken === undefined &&
+				!untrustedEntries.has(entry) &&
+				record.wholeRevision === cell.wholeRevision
+			) {
+				recordMaskEpochs.set(entry, record);
+			}
+			const patched = this.#patchMasks.get(entry);
+			if (patched) {
+				patchMasks.set(entry, {
+					changed: patched.changed,
+					...(patched.restoredProvenance ? { restoredProvenance: true } : {}),
+					records: patched.records.slice(),
+				});
+			}
+			if (acceptedPatchRev !== undefined) acceptedEntryPatchRevisions.set(entry, acceptedPatchRev);
+		}
 		return {
 			cwd: this.#cwd,
 			sessionDir: this.#sessionDir,
@@ -5442,6 +6247,15 @@ export class SessionManager {
 			header: structuredClone(this.#header),
 			entries: [...this.#entries],
 			storedLines: new Map(this.#storedLines),
+			provenance: cell,
+			provenanceWholeRevision,
+			provenancePatchRevision,
+			provenanceInvalid,
+			lineMaskEpochs,
+			recordMaskEpochs,
+			patchMasks,
+			untrustedEntries,
+			acceptedEntryPatchRevisions,
 			oversizedLines: new Set(this.#oversizedLines),
 			coldStore: this.#coldStore,
 			coldCutModel: this.#coldCutModel,
@@ -5528,6 +6342,36 @@ export class SessionManager {
 		this.#historyLoad = undefined;
 		this.#applyEntries(snapshot.header, [...snapshot.entries]);
 		this.#storedLines = new Map(snapshot.storedLines);
+		// Replace (never merge) provenance cell and per-entry provenance classes from the snapshot.
+		this.#journalProvenance = snapshot.provenance;
+		this.#provenanceWholeRevision = snapshot.provenanceWholeRevision;
+		this.#provenancePatchRevision = snapshot.provenancePatchRevision;
+		this.#provenanceInvalid = snapshot.provenanceInvalid;
+		this.#ownActiveWholeTokens.clear();
+		this.#ownActivePatchTokens.clear();
+		this.#lineMaskEpochs = new WeakMap();
+		this.#recordMaskEpochs = new WeakMap();
+		this.#patchMasks = new WeakMap();
+		this.#recordedHere = new WeakSet();
+		this.#untrustedEntries = new WeakSet();
+		this.#acceptedEntryPatchRevisions = new WeakMap();
+		for (const entry of snapshot.entries) {
+			const lineEpoch = snapshot.lineMaskEpochs.get(entry);
+			if (lineEpoch !== undefined) this.#lineMaskEpochs.set(entry, lineEpoch);
+			const recordEpoch = snapshot.recordMaskEpochs.get(entry);
+			if (recordEpoch !== undefined) this.#recordMaskEpochs.set(entry, recordEpoch);
+			const patched = snapshot.patchMasks.get(entry);
+			if (patched !== undefined) {
+				this.#patchMasks.set(entry, {
+					changed: patched.changed,
+					...(patched.restoredProvenance ? { restoredProvenance: true } : {}),
+					records: patched.records.slice(),
+				});
+			}
+			if (snapshot.untrustedEntries.has(entry)) this.#untrustedEntries.add(entry);
+			const acceptedPatchRev = snapshot.acceptedEntryPatchRevisions.get(entry);
+			if (acceptedPatchRev !== undefined) this.#acceptedEntryPatchRevisions.set(entry, acceptedPatchRev);
+		}
 		// The copy holds the same entries in the same order, so the file still
 		// holds the snapshot's durable prefix of it.
 		this.#durable = snapshot.durable
@@ -5800,12 +6644,23 @@ export class SessionManager {
 			}
 		}
 
+		const priorSessionId = this.#sessionId;
+		const priorSessionFile = this.#sessionFile;
+		const priorCellBeforeRead = {
+			cell: this.#journalProvenance,
+			wholeRevision: this.#journalProvenance.wholeRevision,
+			patchRevision: this.#journalProvenance.patchRevision,
+			quiescent: this.#journalProvenance.activeWholeWrites === 0 && this.#journalProvenance.activePatches === 0,
+		};
+		const peerCellsBeforeRead = new Map<
+			string,
+			{ cell: JournalProvenance; wholeRevision: number; patchRevision: number; quiescent: boolean }
+		>();
 		let resolvedSessionFile: string;
 		let loaded: LoadedTranscript | undefined;
 		let headerCwd: string | undefined;
 		let headerCwdEnterable = false;
 		try {
-			// On Redis the load below reads the transcript and its stored row in one read (see the refresh below).
 			const refreshWithRead = readsRefreshing(this.#storage);
 			// An earlier probe is only a strategy hint; the refreshing visit below must read the current bytes.
 			const preloaded = refreshWithRead ? undefined : options?.preloaded;
@@ -5841,6 +6696,18 @@ export class SessionManager {
 				await this.#storage.refresh?.({ paths: [resolvedSessionFile] });
 			}
 			this.#holdPath(resolvedSessionFile);
+			for (const handedId of this.#journalsHandedToClones.keys()) {
+				const liveClone = this.#liveHandedClone(handedId, resolvedSessionFile);
+				if (liveClone) {
+					const peerCell = liveClone.#journalProvenance;
+					peerCellsBeforeRead.set(handedId, {
+						cell: peerCell,
+						wholeRevision: peerCell.wholeRevision,
+						patchRevision: peerCell.patchRevision,
+						quiescent: peerCell.activeWholeWrites === 0 && peerCell.activePatches === 0,
+					});
+				}
+			}
 			// A session that holds a compaction is read from its newest compaction's cut on, its older entries left
 			// for loadHistory(); an archived copy, and a transcript the caller already read whole, are read whole. So
 			// is one whose claim another process refused: the adoption below moves it to a sibling (or its parent
@@ -5976,6 +6843,30 @@ export class SessionManager {
 			this.#fallbackRuntimeOnly = false;
 		}
 
+		const sameAsPriorJournal =
+			header.id === priorSessionId &&
+			priorSessionFile !== undefined &&
+			sameJournal(this.#storage, priorSessionFile, resolvedSessionFile);
+		const reclaimedBeforeRead = peerCellsBeforeRead.get(header.id);
+		const lateReclaimedClone =
+			!sameAsPriorJournal && !reclaimedBeforeRead
+				? this.#liveHandedClone(header.id, resolvedSessionFile)
+				: undefined;
+		const retainedRead = sameAsPriorJournal ? priorCellBeforeRead : reclaimedBeforeRead;
+		if (retainedRead) {
+			const cell = retainedRead.cell;
+			const quiescentAcrossRead =
+				retainedRead.quiescent &&
+				cell.activeWholeWrites === 0 &&
+				cell.activePatches === 0 &&
+				cell.wholeRevision === retainedRead.wholeRevision &&
+				cell.patchRevision === retainedRead.patchRevision;
+			this.#resetJournalProvenance(cell, !quiescentAcrossRead);
+		} else if (lateReclaimedClone) {
+			this.#resetJournalProvenance(lateReclaimedClone.#journalProvenance, true);
+		} else {
+			this.#resetJournalProvenance();
+		}
 		this.#adoptLoadedTranscript(header, loaded);
 		SessionManager.transcriptLoads[loaded.history ? "partial" : "full"]++;
 		this.#expectedDiskSize = sourceSize;
@@ -6173,13 +7064,11 @@ export class SessionManager {
 		if (!history) return;
 		const compaction = this.#index.get(history.compactionId);
 		const reason =
-			this.storeMask() !== null
-				? "store masking"
-				: Date.now() < history.record.builtAt
-					? "clock before record"
-					: compaction?.type !== "compaction" || !readResumeRecord(compaction, history.sessionId)
-						? "resume declarations or states changed"
-						: undefined;
+			Date.now() < history.record.builtAt
+				? "clock before record"
+				: compaction?.type !== "compaction" || !readResumeRecord(compaction, history.sessionId)
+					? "resume declarations or states changed"
+					: undefined;
 		if (reason) {
 			await this.loadHistory(reason);
 		}
@@ -7096,6 +7985,7 @@ export class SessionManager {
 		this.#artifactManager = null;
 		this.#artifactManagerSessionFile = null;
 		this.#rememberBreadcrumb(this.#cwd, this.#sessionFile);
+		this.#resetJournalProvenance();
 
 		await this.#rewriteAtomically();
 		this.#notifySessionFileChanged(oldSessionFile);
@@ -7267,11 +8157,15 @@ export class SessionManager {
 			this.#sessionFileRelocating = relocating;
 		}
 
+		let relocationToken: WholeWriteToken | undefined;
+		let moveSucceeded = false;
 		try {
 			if (this.#persist && this.#sessionFile) {
 				this.#storage.ensureDirSync(nextSessionDir);
 				await this.#drainAndCloseWriter();
 				this.#clearDiskError();
+				relocationToken = this.#beginWholeWrite();
+				this.#relocationWriteToken = relocationToken;
 
 				const oldSessionFile = this.#sessionFile;
 				const newSessionFile = destinationOf(oldSessionFile);
@@ -7444,16 +8338,34 @@ export class SessionManager {
 			// Rewrite at the new location when the file already existed (update cwd) or
 			// there is in-memory output worth materializing; otherwise stay lazy.
 			const hasAssistant = this.#historyContainsAssistantMessage();
-			if (this.#persist && this.#sessionFile && (sessionFileExisted || hasAssistant)) {
+			const rewroteAtDestination = Boolean(
+				this.#persist && this.#sessionFile && (sessionFileExisted || hasAssistant),
+			);
+			if (rewroteAtDestination) {
 				this.#forceFileCreation = true;
 				await this.#rewriteAtomically();
 				// The rewrite can queue appends for entries recorded while it
 				// published. Confirm those too before reporting the move complete.
 				await this.flush();
+			} else if (
+				relocationToken &&
+				relocationToken.preWriteValid &&
+				this.#canRefreshFromWriteToken(relocationToken) &&
+				relocationToken.cell.activePatches === 0
+			) {
+				const rev = ++relocationToken.cell.nextRevision;
+				relocationToken.cell.wholeRevision = rev;
+				relocationToken.publishedRevision = rev;
+				this.#provenanceWholeRevision = rev;
 			}
+			moveSucceeded = true;
 
 			if (this.#sessionFile) this.#rememberBreadcrumb(resolvedCwd, this.#sessionFile);
 		} catch (error) {
+			if (relocationToken) {
+				if (this.#relocationWriteToken === relocationToken) this.#relocationWriteToken = undefined;
+				this.#settleWholeWrite(relocationToken, false);
+			}
 			const relocating = this.#sessionFileRelocating;
 			if (relocating?.phase === "source" && this.#sessionFile === relocating.source && this.#hasUnsavedEntries()) {
 				// A refused rename or a completed rollback left our journal at
@@ -7467,6 +8379,10 @@ export class SessionManager {
 			}
 			throw error;
 		} finally {
+			if (relocationToken) {
+				if (this.#relocationWriteToken === relocationToken) this.#relocationWriteToken = undefined;
+				this.#settleWholeWrite(relocationToken, moveSucceeded);
+			}
 			this.#sessionFileRelocating = null;
 			// The destination is ours or untouched now.
 			destination?.release();
@@ -8129,37 +9045,53 @@ export class SessionManager {
 			if (now.state.kind === "unread") return;
 			// One body throughout: its byte count is known once a pass has read
 			// every line (its digest, or the write).
-			const body = this.#serializeBody();
-			let digest: SessionBodyDigest | undefined;
-			const storedIsBody = (stored: StoredTranscriptState): boolean => {
-				if (stored.kind !== "present") return false;
-				digest ??= sessionBodyDigest(body);
-				return stored.size === digest.bytes && stored.fingerprint === digest.fingerprint;
-			};
-			if (storedIsBody(now.state)) return this.#heldSent(body);
-			if (!this.#storedAsLeft(left, now.state, now.first))
-				return this.#dropHeld(sessionFile, "another writer changed the file");
-			const options = { expectedSize: now.state.kind === "present" ? now.state.size : null };
+			const writeToken = this.#beginWholeWrite();
+			let published = false;
 			try {
-				await (this.#storage.writeLinesAtomic
-					? this.#storage.writeLinesAtomic(sessionFile, body.lines, options)
-					: this.#storage.writeTextAtomic(sessionFile, Array.from(body.lines).join(""), options));
-				await this.#storage.drain(sessionFile);
-			} catch (error) {
-				if (!(error instanceof SessionWriteConflictError)) throw error;
-				if (storedIsBody((await this.#readStoredTranscript()).state)) return this.#heldSent(body);
-				return this.#dropHeld(sessionFile, "another writer changed the file");
+				const body = this.#serializeBody(writeToken);
+				let digest: SessionBodyDigest | undefined;
+				const storedIsBody = (stored: StoredTranscriptState): boolean => {
+					if (stored.kind !== "present") return false;
+					digest ??= sessionBodyDigest(body);
+					return stored.size === digest.bytes && stored.fingerprint === digest.fingerprint;
+				};
+				if (storedIsBody(now.state)) {
+					this.#heldSent(body, writeToken);
+					published = true;
+					return;
+				}
+				if (!this.#storedAsLeft(left, now.state, now.first))
+					return this.#dropHeld(sessionFile, "another writer changed the file");
+				const options = { expectedSize: now.state.kind === "present" ? now.state.size : null };
+				try {
+					await (this.#storage.writeLinesAtomic
+						? this.#storage.writeLinesAtomic(sessionFile, body.lines, options)
+						: this.#storage.writeTextAtomic(sessionFile, Array.from(body.lines).join(""), options));
+					await this.#storage.drain(sessionFile);
+				} catch (error) {
+					if (!(error instanceof SessionWriteConflictError)) throw error;
+					if (storedIsBody((await this.#readStoredTranscript()).state)) {
+						this.#heldSent(body, writeToken);
+						published = true;
+						return;
+					}
+					return this.#dropHeld(sessionFile, "another writer changed the file");
+				}
+				this.#heldSent(body, writeToken);
+				published = true;
+				return;
+			} finally {
+				this.#settleWholeWrite(writeToken, published);
 			}
-			return this.#heldSent(body);
 		} catch (error) {
 			this.#noteDiskFailure(error);
 			if (!isSessionStoreOutage(error)) this.#dropHeld(sessionFile, toError(error).message);
 		}
 	}
 
-	#heldSent(body: SessionFileBody): void {
+	#heldSent(body: SessionFileBody, writeToken: WholeWriteToken): void {
 		this.#clearDiskError();
-		this.#recordPublish(body.stamp, body.bytes, body.oversizedLines);
+		this.#recordPublish(body.stamp, body.bytes, body.oversizedLines, true, writeToken);
 		this.#unhold();
 	}
 
@@ -8497,10 +9429,11 @@ export class SessionManager {
 			const leaf = leafId === null ? undefined : byId.get(leafId);
 			return fullReadSessionReducer(reducer, entries, leaf ? branchPath(leaf, byId) : [], now, query);
 		}
-		const useRecords = this.storeMask() === null;
-		const revision = `${this.#bodyRevision}:${this.#loadRevision}:${sessionReducersDigest()}:${useRecords}`;
+		// Stored states match the stored prefix, not the live values a masked write leaves in memory. Never jump to a
+		// compaction appended here: a partial manager keeps its loaded cut, and a whole manager folds from init().
+		const records = this.storeMask() === null ? true : (this.#history?.compactionId ?? false);
+		const revision = `${this.#bodyRevision}:${this.#loadRevision}:${sessionReducersDigest()}:${records}`;
 		const branch = this.#index.branchView(false);
-		const unmasked = () => useRecords;
 		try {
 			const record = this.#history?.record;
 			if (record && (record.rules !== carryRulesDigest() || now < record.builtAt)) {
@@ -8514,7 +9447,7 @@ export class SessionManager {
 				now,
 				query,
 				this.#history === undefined,
-				unmasked,
+				() => records,
 				this.#header.id,
 				this.#readEntries,
 			);
@@ -8546,7 +9479,7 @@ export class SessionManager {
 		cache ??= new SessionReducerWindowCache();
 		cache.prepare(history, this.#bodyRevision, sessionReducersDigest());
 		if (cache.fullPrefix) return this.readReducer(reducer, query, now, cache);
-		if (this.storeMask() !== null || history.record.rules !== carryRulesDigest() || now < history.record.builtAt) {
+		if (history.record.rules !== carryRulesDigest() || now < history.record.builtAt) {
 			return this.#memoryReducerFallback(
 				reducer,
 				query,
@@ -8562,7 +9495,14 @@ export class SessionManager {
 		let state: State;
 		let plan: SessionReducerWindowPlan;
 		try {
-			state = captureSessionReducer(reducer, this.#entries, branch, now, history.sessionId);
+			state = captureSessionReducer(
+				reducer,
+				this.#entries,
+				branch,
+				now,
+				history.sessionId,
+				this.storeMask() === null ? undefined : history.compactionId,
+			);
 			plan = planOf(state, query);
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
@@ -9666,7 +10606,6 @@ export class SessionManager {
 			if (kept && !this.#index.has(kept)) this.#fence("compact from an entry before the loaded cut");
 			const previous = this.#index.get(this.#history.compactionId);
 			if (
-				this.storeMask() !== null ||
 				Date.now() < this.#history.record.builtAt ||
 				previous?.type !== "compaction" ||
 				!readResumeRecord(previous, this.#header.id)
@@ -9704,7 +10643,9 @@ export class SessionManager {
 	#resumeRecordFor(compaction: CompactionEntry): ResumeRecord | undefined {
 		if (this.#released || this.#entriesReleased) return undefined;
 		const mask = this.storeMask();
-		return buildResumeRecord({
+		const epoch = storeMaskEpoch(mask);
+		const ruleIdentity = mask?.ruleIdentity ?? "off";
+		const record = buildResumeRecord({
 			sessionId: this.#header.id,
 			entries: this.#entries,
 			path: this.#index.branchView(false),
@@ -9713,7 +10654,44 @@ export class SessionManager {
 			held: id => this.#index.get(id),
 			line: id => this.#storedLines.get(id),
 			holdsEveryEntry: this.#history === undefined,
+			maskChanged: (entry, source) =>
+				this.#recordSourceMaskChanged(entry, source === "copy", mask, epoch, compaction.id),
+			baseProvenanceInvalid: base => {
+				if (!this.#journalProvenanceInvalid() && !this.#entryProvenanceInvalid(base)) return false;
+				if (this.#history) return this.#omitRestoredProvenance(compaction.id);
+				return true;
+			},
+			storeMaskRules: ruleIdentity,
+			maskRulesChanged:
+				mask === null
+					? undefined
+					: stored =>
+							(stored ?? "off") !== ruleIdentity && this.#rejectMaskedBase("base-rule-changed", compaction.id),
+			stateMaskChanged:
+				mask === null
+					? undefined
+					: (id, state) => {
+							const reason = resumeStateMaskChange(id, state, mask);
+							return reason !== undefined && this.#rejectMaskedBase(reason, compaction.id);
+						},
 		});
+		if (record) {
+			if (this.#journalProvenanceInvalid()) {
+				this.#omitRestoredProvenance(compaction.id);
+				return undefined;
+			}
+			const pendingWholeToken = this.#latestPendingWholeWriteOn(this.#journalProvenance);
+			if (pendingWholeToken?.bodyEpoch !== undefined && pendingWholeToken.bodyEpoch !== epoch) {
+				this.#omitMaskedRecord("written-entry-epoch", compaction.id);
+				return undefined;
+			}
+			this.#recordMaskEpochs.set(compaction, {
+				epoch,
+				wholeRevision: this.#provenanceWholeRevision,
+				...(pendingWholeToken ? { pendingWholeToken } : {}),
+			});
+		}
+		return record;
 	}
 
 	/**
@@ -9789,16 +10767,68 @@ export class SessionManager {
 		if (!isEntryPatchData(JSON.parse(written ?? "null"))) {
 			throw new Error("Entry patch holds a value its session line cannot hold");
 		}
-		for (const { target, patch } of changes) setPatchedFields(target, patch);
 		const rewrite = patches.some(patch => this.#oversizedLines.has(patch.entryId));
 		if (!rewrite) {
-			this.#bodyRevision++;
-			this.appendCustomEntry(ENTRY_PATCH_CUSTOM_TYPE, data);
+			const mask = this.storeMask();
+			const epoch = storeMaskEpoch(mask);
+			const journalInvalid = this.#journalProvenanceInvalid();
+			for (const { target } of changes) {
+				const entryInvalid = journalInvalid || this.#entryProvenanceInvalid(target);
+				if (this.#patchMasks.has(target)) {
+					if (entryInvalid) this.#untrustedEntries.add(target);
+					continue;
+				}
+				let changed = false;
+				let restoredProvenance = false;
+				if (entryInvalid) {
+					// A restored or stale target counts as changed before mutating fields, with masking on or off.
+					changed = true;
+					restoredProvenance = true;
+				} else if (!this.#lineMaskEpochs.has(target) && !this.#recordedHere.has(target)) {
+					const start = performance.now();
+					try {
+						changed = this.#maskChangesEntry(target, mask);
+					} finally {
+						SessionManager.storeMaskPatchChecks.tests++;
+						SessionManager.storeMaskPatchChecks.milliseconds += performance.now() - start;
+					}
+					if (!changed) {
+						this.#lineMaskEpochs.set(target, { epoch, wholeRevision: this.#provenanceWholeRevision });
+					}
+				}
+				this.#patchMasks.set(target, {
+					changed,
+					...(restoredProvenance ? { restoredProvenance: true } : {}),
+					records: [],
+				});
+			}
 		}
+		const patchToken = this.#beginPatchWrite(changes.map(change => change.target));
+		let writeSucceeded = false;
 		try {
-			await (rewrite ? this.rewriteEntries() : this.flush());
-		} catch (error) {
-			this.#noteDiskFailure(error);
+			for (const { target, patch } of changes) setPatchedFields(target, patch);
+			if (!rewrite) {
+				this.#bodyRevision++;
+				const record: CustomEntry = {
+					type: "custom",
+					customType: ENTRY_PATCH_CUSTOM_TYPE,
+					data,
+					...this.#freshEntryFields(),
+				};
+				for (const { target } of changes) {
+					const provenance = this.#patchMasks.get(target)!;
+					if (provenance.records.at(-1) !== record) provenance.records.push(record);
+				}
+				this.#recordEntry(record);
+			}
+			try {
+				await (rewrite ? this.rewriteEntries() : this.flush());
+				writeSucceeded = this.#diskFailure === undefined;
+			} catch (error) {
+				this.#noteDiskFailure(error);
+			}
+		} finally {
+			if (patchToken) this.#settlePatchWrite(patchToken, writeSucceeded);
 		}
 	}
 
@@ -10425,6 +11455,7 @@ export class SessionManager {
 		this.#titleUpdatedAt = timestamp;
 		this.#hasTitleSlot = true;
 		this.#reindexEntries();
+		this.#resetJournalProvenance();
 		this.#artifactManager = null;
 		this.#artifactManagerSessionFile = null;
 		this.#forceFileCreation = this.#persist;

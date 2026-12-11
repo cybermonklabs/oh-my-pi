@@ -231,6 +231,8 @@ export interface ResumeRecord {
 	sessionId: string;
 	/** Digest of the carry rules extensions declared when it was built; a reader takes a record built under its own. */
 	rules: string;
+	/** Masking on/off and a SHA-256 of sorted regex keys at build time. Absent in older records; no held values. */
+	storeMaskRules?: string;
 	/**
 	 * Each registered session reducer's state after the entries in the scope, bounded as the reducer declares, with the
 	 * digest of the reducers it was built under (`session-reducers.ts`): a reader under another digest takes none.

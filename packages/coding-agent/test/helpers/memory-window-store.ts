@@ -170,7 +170,11 @@ export interface MemoryWindowStore {
 }
 
 /** A real disposable store; PostgreSQL, MySQL and Redis are supplied by the test job, never started by a test. */
-export async function memoryWindowStore(kind: MemoryStoreKind, url?: string): Promise<MemoryWindowStore> {
+export async function memoryWindowStore(
+	kind: MemoryStoreKind,
+	url?: string,
+	options?: { claims?: boolean },
+): Promise<MemoryWindowStore> {
 	const counter = new MemoryReadCounter();
 	const name = `omp_mw_${process.pid}_${crypto.randomUUID().replaceAll("-", "")}`;
 	if (kind === "file") {
@@ -222,6 +226,7 @@ export async function memoryWindowStore(kind: MemoryStoreKind, url?: string): Pr
 		adapter: kind as SqlSessionStorageAdapter,
 		table: name,
 		leaseTable,
+		...(options?.claims ? { claims: true } : {}),
 	});
 	return {
 		storage,

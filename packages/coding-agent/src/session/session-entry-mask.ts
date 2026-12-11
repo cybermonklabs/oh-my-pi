@@ -45,7 +45,7 @@
  *   reference there where the live entry holds the data a load resolved, so the store gets the
  *   same bytes cold or whole. A snapcompact frame's `data`, which a load leaves as a reference, any
  *   other blob reference in free content, and image data that is no blob reference, are masked.
- * - KR15: a compaction's resume record: its session id, its rules digest, its cut entry's id, its id set's bits and its
+ * - KR15: a compaction's resume record: its session id, carry-rules digest, store-mask rule identity, cut entry's id, id set's bits and
  *   reducer states whole (each state is folded from the entries as their stored lines hold them, so already masked,
  *   and compressed), and each copy it holds by the rules of the entry it copies, so a copy and its entry are stored alike.
  */
@@ -254,7 +254,7 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 	retryFallback: { strings: ["primary"], stringArrays: ["chain"] },
 	/** KR15: `compaction.resume`. Its copies are masked as the entries they copy are; its reducer states are kept whole. */
 	resumeRecord: {
-		strings: ["sessionId", "rules", "cutEntryId"],
+		strings: ["sessionId", "rules", "cutEntryId", "storeMaskRules"],
 		wholeObjects: ["reducers"],
 		objects: { ids: "resumeIds" },
 		elements: { carried: "resumeCarried" },
