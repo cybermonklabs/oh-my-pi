@@ -4068,7 +4068,7 @@ export class SessionManager {
 	}
 
 	/**
-	 * The first write of a new session file (a subagent's transcript, a seance
+	 * The first write of a new session file (a subagent's transcript, a
 	 * fork). A store that refuses it leaves the session as a refused append
 	 * does: the refusal is latched and reported, the entries stay in memory,
 	 * and a later write sends them (this session's next append, or a write

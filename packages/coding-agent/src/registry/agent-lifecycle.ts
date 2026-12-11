@@ -961,7 +961,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			}
 			// A warm reviver revives nothing when its transcript's newest revive inputs are not its last park's: there
 			// are none (written before they were recorded), or they are an earlier park's (a write that failed) or
-			// another subagent's (a seance fork's copy of its source's). Drop it as a dead worker's is dropped
+			// another subagent's (a fork's copy of its source's). Drop it as a dead worker's is dropped
 			// ({@link forgetReviver}), and revive cold from the transcript, through the caller's cold reviver when it
 			// passed one (ACP installs no global factory).
 			if (
