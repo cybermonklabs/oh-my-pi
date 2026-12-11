@@ -123,6 +123,62 @@ describe("MCPManager on a scripted host", () => {
 			refused.has(tunnel) ? { error: encodeHostError(unauthorized()) } : normally?.(message, tunnel);
 	}
 
+	it.each(["host replacement", "automatic reconnect"])(
+		"keeps a dormant catalog disconnected after %s without a connected event",
+		async recovery => {
+			await manager.connectServers({ [SERVER]: { type: "http", url: URL, lazy: true } }, {}, undefined, 0);
+			expect(manager.getConnectionStatus(SERVER)).toBe("disconnected");
+			events.length = 0;
+			if (recovery === "host replacement") {
+				host.replace();
+				await host.attached(2);
+				await settled();
+				await manager.waitForStartup(0);
+			} else {
+				expect(await manager.reconnectServer(SERVER)).not.toBeNull();
+			}
+			expect(manager.getTools().map(tool => tool.mcpToolName)).toEqual(["ping"]);
+			expect(manager.getConnectionStatus(SERVER)).toBe("disconnected");
+			expect(link().cacheOnly).toBe(true);
+			expect(events.filter(event => event.type === "connected")).toEqual([]);
+			expect(host.tunnels.flatMap(tunnel => tunnel.sent).filter(message => message.method === "tools/call")).toEqual(
+				[],
+			);
+		},
+	);
+
+	it.each(["mount", "reconnect", "reload"])(
+		"waits for a mounted server's %s even outside configured startup names",
+		async work => {
+			const config: MCPHttpServerConfig = { type: "http", url: URL };
+			if (work !== "mount") await manager.mountServer(SERVER, config);
+			const entered = Promise.withResolvers<void>();
+			const held: { message: Message; tunnel: FakeTunnel }[] = [];
+			answers["tools/list"] = (message, tunnel) => {
+				held.push({ message, tunnel });
+				entered.resolve();
+				return undefined;
+			};
+			let attempt: Promise<unknown> | undefined;
+			if (work === "mount") attempt = manager.mountServer(SERVER, config);
+			else if (work === "reconnect") attempt = manager.reconnectServer(SERVER);
+			else host.replace();
+			await entered.promise;
+			let complete = false;
+			const readiness = manager.waitForStartup(0).then(status => {
+				complete = true;
+				return status;
+			});
+			await settled();
+			expect(complete).toBe(false);
+			for (const { message, tunnel } of held) tunnel.push({ id: message.id, result: TOOLS });
+			await attempt;
+			expect(await readiness).toEqual({ connected: [], pending: [], failed: [] });
+			expect(manager.getConnectionStatus(SERVER)).toBe("connected");
+			expect(manager.getTools().map(tool => tool.mcpToolName)).toEqual(["ping"]);
+		},
+	);
+
 	it("does not call a server connected when the reload after a re-attach failed", async () => {
 		const first = await connect();
 		answers["tools/list"] = () => ({ error: { code: -32603, message: "catalog unavailable" } });

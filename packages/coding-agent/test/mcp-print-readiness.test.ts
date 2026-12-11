@@ -1,14 +1,17 @@
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { callTool } from "@oh-my-pi/pi-coding-agent/mcp/client";
-import { disposeLocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
+import { disposeLocalMcpHost, LocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
+import { McpStore } from "@oh-my-pi/pi-coding-agent/mcp/host/store";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { resolveMCPStartupTimeoutMs } from "@oh-my-pi/pi-coding-agent/mcp/timeout";
 import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { type AgentSession, MCP_DISCOVERY_TURN_WAIT_MS } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { ScriptedUpstreams, settle } from "./mcp-host/scripted";
 
 const FIXTURE = path.join(import.meta.dir, "fixtures", "readiness-mcp.ts");
 // Every launch of slowstart lags this long, and an unknown server is launched
@@ -22,6 +25,9 @@ const originalEnv = envKeys.map(key => Bun.env[key]);
 beforeEach(disposeLocalMcpHost);
 
 afterEach(async () => {
+	// A timed-out test keeps running and restores its stderr spy late; restore
+	// every spy here so none leaks into the next test.
+	mock.restore();
 	await Promise.all(managers.splice(0).map(manager => manager.disconnectAll()));
 	await disposeLocalMcpHost();
 	for (const [index, key] of envKeys.entries()) {
@@ -178,6 +184,37 @@ describe("headless MCP readiness", () => {
 		4_000,
 	);
 
+	it("neither waits for nor reports a dormant lazy server, and offers its cached tools", async () => {
+		using tempDir = TempDir.createSync("@omp-mcp-lazy-readiness-");
+		const marker = tempDir.join("dormant-spawned");
+		const dormant: MCPStdioServerConfig = {
+			type: "stdio",
+			command: process.execPath,
+			args: [path.join(import.meta.dir, "fixtures", "lazy-mcp.ts")],
+			env: { LAZY_MCP_SPAWN_MARKER: marker },
+			lazy: true,
+		};
+		const eager = makeManager(tempDir.path());
+		await eager.connectServers({ dormant: { ...dormant, lazy: false } }, {}, undefined, 0);
+		await eager.disconnectAll();
+		await fs.rm(marker, { force: true });
+		const manager = makeManager(tempDir.path());
+		await manager.connectServers({ instant: server("instant"), dormant }, {});
+		await waitForTools(manager, ["mcp__dormant_lazy_ping", "mcp__instant_marker"]);
+		// The interactive first turn waits on this barrier with this budget; counting the dormant server would use it all.
+		const started = performance.now();
+		const status = await manager.waitForStartup(MCP_DISCOVERY_TURN_WAIT_MS);
+		expect(performance.now() - started).toBeLessThan(MCP_DISCOVERY_TURN_WAIT_MS);
+		expect(status).toEqual({ connected: ["instant"], pending: [], failed: [] });
+		Bun.env.OMP_MCP_TIMEOUT_MS = "2500";
+		Bun.env.OMP_MCP_REQUIRE_READY = "1";
+		const run = await capturePrint(manager);
+		expect(run.code).toBe(0);
+		expect(run.prompted?.toSorted()).toEqual(["mcp__dormant_lazy_ping", "mcp__instant_marker"]);
+		expect(run.stderr).not.toContain('"dormant"');
+		expect(await Bun.file(marker).exists()).toBe(false);
+	}, 6_000);
+
 	it("reports a failed configured server under strict print startup", async () => {
 		const manager = makeManager();
 		await manager.connectServers({ broken: { type: "stdio", command: "" } }, {});
@@ -196,6 +233,53 @@ describe("headless MCP readiness", () => {
 		expect(status.pending).toContain("slowstart");
 		expect(manager.getTools().map(tool => tool.name)).not.toContain("mcp__slowstart_marker");
 	}, 3_000);
+
+	it("offers a gated dormant catalog to the first strict print prompt instead of racing past its lookup", async () => {
+		using dir = TempDir.createSync("@omp-mcp-gated-readiness-");
+		const upstreams = new ScriptedUpstreams();
+		upstreams.capabilities = { tools: {} };
+		const host = new LocalMcpHost({ store: McpStore.memory(), upstreams });
+		const manager = new MCPManager(dir.path(), undefined, undefined, host);
+		managers.push(manager);
+		const config: MCPStdioServerConfig = { command: "scripted" };
+		await manager.connectServers({ dormant: config }, {}, undefined, 0);
+		await manager.disconnectAll();
+		const starts = upstreams.startAttempts;
+		const entered = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const resolve = host.resolve.bind(host);
+		spyOn(host, "resolve").mockImplementation(async (spec, signal) => {
+			if (spec.cacheOnly) {
+				entered.resolve();
+				await gate.promise;
+			}
+			return resolve(spec, signal);
+		});
+		let returned = false;
+		const startup = manager.connectServers({ dormant: { ...config, lazy: true } }, {}, undefined, 1).then(() => {
+			returned = true;
+		});
+		await entered.promise;
+		const capture = printSession(manager);
+		Bun.env.OMP_MCP_TIMEOUT_MS = "0";
+		Bun.env.OMP_MCP_REQUIRE_READY = "1";
+		const run = runPrintMode(capture.session, { mode: "text", initialMessage: "use tools", mcpManager: manager });
+		try {
+			await settle();
+			expect(returned).toBe(false);
+			expect(capture.prompted()).toBeUndefined();
+		} finally {
+			gate.resolve();
+		}
+		try {
+			expect(await run).toBe(0);
+			await startup;
+			expect(capture.prompted()).toEqual(["mcp__dormant_alpha"]);
+			expect(upstreams.startAttempts).toBe(starts);
+		} finally {
+			await host.dispose();
+		}
+	});
 
 	it("waits through a timed-out handshake's reconnect before reporting readiness", async () => {
 		using tempDir = TempDir.createSync("@omp-mcp-reconnect-readiness-");

@@ -14,6 +14,8 @@ import { getProjectDir, isRecord, logger, untilAborted, withTimeout } from "@oh-
 import { workerEnvFromParent } from "../subprocess/worker-client";
 import { MCPTransportError } from "./errors";
 import {
+	MCP_CACHE_ONLY,
+	MCP_CACHE_MISS,
 	MCP_NO_STORE,
 	MCP_STALE_OK,
 	type McpHostAccess,
@@ -133,6 +135,14 @@ export interface MCPConnectOptions {
 	 * probes, whose point is the live answer.
 	 */
 	live?: boolean;
+	/** Read stored discovery/catalogs without probing, starting or revalidating the server. */
+	cacheOnly?: boolean;
+	/** Configuration-scoped reference to an observed host catalog; contains no resolved credentials. */
+	catalogKey?: string;
+	/** Do not interpret unresolved command references as native credential values. */
+	unresolvedCredentials?: boolean;
+	/** Import an old tool-only catalog only on a host-cache miss. */
+	onCatalogMiss?: () => MCPToolDefinition[] | undefined;
 	/** List-change and resource-update notifications of this connection's subscriptions. */
 	onNotification?: (method: string, params: unknown) => void;
 	/** The upstream's state as the host reports it, from the first attach on. */
@@ -374,7 +384,13 @@ export class MCPConnectionTimeoutError extends Error {
  */
 function catalogParams(connection: MCPServerConnection, cursor?: string): Record<string, unknown> {
 	const params: Record<string, unknown> = {
-		_meta: { [OmpMeta.cache]: connection.live ? MCP_NO_STORE : MCP_STALE_OK },
+		_meta: {
+			[OmpMeta.cache]: connection.live
+				? MCP_NO_STORE
+				: connection.transport.cacheOnly
+					? MCP_CACHE_ONLY
+					: MCP_STALE_OK,
+		},
 	};
 	if (cursor !== undefined) params.cursor = cursor;
 	return params;
@@ -434,12 +450,32 @@ export async function discoverServer(
 			? { name: info.name, version: info.version, title: typeof info.title === "string" ? info.title : undefined }
 			: { name: connection.name, version: "unknown" };
 	connection.serverInfo = serverInfo;
+	connection.catalogState = "discovered";
 	connection.capabilities = result.capabilities;
 	connection.instructions = typeof result.instructions === "string" ? result.instructions : undefined;
 	connection.tools = undefined;
 	connection.resources = undefined;
 	connection.resourceTemplates = undefined;
 	connection.prompts = undefined;
+}
+
+/** A seed replaces availability only; no cached tool definition can establish server capabilities. */
+async function restoreCatalogSeed(
+	connection: MCPServerConnection,
+	error: unknown,
+	signal?: AbortSignal,
+): Promise<boolean> {
+	const link = connection.transport;
+	if (!(link instanceof HostLink) || !link.cacheOnly) return false;
+	if (!(error instanceof MCPTransportError) || error.code !== MCP_CACHE_MISS) return false;
+	const seed = link.catalogSeed ?? (await link.importCatalog(signal));
+	if (seed === undefined) return false;
+	(connection as ListeningConnection)[kListens]?.close();
+	connection.catalogState = "seed";
+	connection.tools = seed;
+	connection.capabilities = {};
+	connection.instructions = undefined;
+	return true;
 }
 
 /**
@@ -461,14 +497,18 @@ export async function connectToServer(
 	const signal = options?.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
 	const cwd = options?.cwd;
 	const roots = options?.roots ?? (() => projectRoots(cwd ?? getProjectDir()));
+	const spec = buildServerSpec(config, cwd);
+	if (options?.catalogKey) spec.catalogKey = options.catalogKey;
+	if (options?.unresolvedCredentials) spec.unresolvedCredentials = true;
 	const link = new HostLink({
 		name,
-		spec: buildServerSpec(config, cwd),
+		spec,
 		instance: options?.instance ?? Bun.randomUUIDv7(),
 		roots,
 		idleMs: options?.idleMs ?? MCP_DEFAULT_IDLE_MS,
 		timeout: config.timeout,
 		access: options?.access,
+		cacheOnly: options?.cacheOnly,
 	});
 	const listens = new ConnectionListens(name, link);
 	const connection: HostedMCPConnection & ListeningConnection = {
@@ -482,11 +522,28 @@ export async function connectToServer(
 		[kListens]: listens,
 	};
 	link.onAuthError = options?.onAuthError;
+	link.onCatalogMiss = options?.onCatalogMiss;
 	link.onStatus = options?.onStatus;
+	if (options?.cacheOnly) {
+		link.onActivate = async () => {
+			if (link.catalogSeed !== undefined) await link.retarget(link.spec);
+		};
+	}
 	link.onNotification = (method, params) => {
 		if (!listens.acknowledge(method, params)) options?.onNotification?.(method, withoutSubscriptionTag(params));
 	};
-	link.onReattach = change => {
+	link.onReattach = async change => {
+		if (change.seeded) {
+			if (options?.onReattach) await options.onReattach(change);
+			else {
+				await discoverServer(connection);
+				await listTools(connection);
+			}
+			void listens.openLists().catch(error => {
+				logger.warn("Failed to open MCP list-change subscription", { path: `mcp:${name}`, error });
+			});
+			return;
+		}
 		listens.reopen(change.identityChanged).catch(error => {
 			logger.warn("Failed to re-open MCP subscriptions", { path: `mcp:${name}`, error });
 		});
@@ -494,8 +551,18 @@ export async function connectToServer(
 	};
 
 	const connect = async (): Promise<HostedMCPConnection> => {
-		await link.connect(signal);
-		await discoverServer(connection, { signal });
+		try {
+			await link.connect(signal);
+			if (link.catalogSeed !== undefined) {
+				connection.catalogState = "seed";
+				connection.tools = link.catalogSeed;
+				return connection;
+			}
+			await discoverServer(connection, { signal });
+		} catch (error) {
+			if (await restoreCatalogSeed(connection, error, signal)) return connection;
+			throw error;
+		}
 		try {
 			await listens.openLists();
 		} catch (error) {
@@ -645,14 +712,20 @@ export async function listTools(
 	connection: MCPServerConnection,
 	options?: { signal?: AbortSignal },
 ): Promise<MCPToolDefinition[]> {
+	if (connection.catalogState === "seed") return connection.tools ?? [];
 	if (!connection.capabilities.tools) return [];
-	connection.tools ??= await listAll<MCPToolsListResult, MCPToolDefinition>(
-		connection,
-		"tools/list",
-		page => page.tools,
-		options,
-	);
-	return connection.tools;
+	try {
+		connection.tools ??= await listAll<MCPToolsListResult, MCPToolDefinition>(
+			connection,
+			"tools/list",
+			page => page.tools,
+			options,
+		);
+		return connection.tools;
+	} catch (error) {
+		if (await restoreCatalogSeed(connection, error, options?.signal)) return connection.tools ?? [];
+		throw error;
+	}
 }
 
 /**

@@ -22,6 +22,8 @@
 
 ### Fixed
 
+- Added `lazy: true` for MCP servers in `mcp.json`: the server is not started at session startup; its tools come from the MCP host's cache, and the first tool call, `/mcp reconnect`, or a successful `/mcp test` connects it. Useful for servers whose launch has side effects, such as credential prompts or approval flows. ([#9793](https://github.com/can1357/oh-my-pi/pull/9793) by [@sjawhar](https://github.com/sjawhar))
+- Lazy MCP servers retain cached tools across upgrades from `agent.db` and cold starts with `!command` credentials, without running helpers or starting servers at boot. Cached tools reach the first prompt; first use verifies live discovery before invoking a tool-only snapshot.
 - Switching the viewed agent in Tern (the MAIN bar, a tray card, the viewing header) now always opens that chat at its end, instead of at whatever scroll position the previous chat was left at.
 - Ranged reads without line numbers (such as `replace` mode) no longer show the out-of-range opening and closing lines of a block, which looked like part of the selection and broke copied `old_string` text ([#21987](https://github.com/can1357/oh-my-pi/pull/21987) by [@abilliontokens](https://github.com/abilliontokens))
 - Codex and OpenAI remote compaction now reuse the prompt cache from the preceding turn instead of re-reading the whole conversation uncached: compaction sends the same Text Verbosity setting and the same Responses Lite or full request format as normal turns.

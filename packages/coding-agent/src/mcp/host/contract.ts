@@ -24,12 +24,12 @@ import { type } from "@oh-my-pi/omptype";
 import type { UnitPolicy } from "../../daemon/daemon-types";
 import { stableStringifyJson } from "@oh-my-pi/pi-utils";
 import { MCPTransportError } from "../errors";
-import type { JsonRpcError, MCPRequestIdFormat } from "../types";
+import type { JsonRpcError, MCPRequestIdFormat, MCPServerConfig, MCPToolDefinition } from "../types";
 
 /** Daemon unit kind and `call` module name. */
 export const MCP_MODULE_KIND = "mcp";
 /** `mcp` module protocol version advertised in the daemon's caps. */
-export const MCP_MODULE_VERSION = 1;
+export const MCP_MODULE_VERSION = 3;
 
 /**
  * `call("mcp", MCP_RESOLVE_METHOD, McpServerSpec)`: the server's era, probing
@@ -45,9 +45,17 @@ interface McpSpecBase {
 	requestIdFormat?: MCPRequestIdFormat;
 	/** Bound in milliseconds on host-side start, probe and handshake steps; 0 disables it. */
 	timeoutMs: number;
+	/** Resolve stored era metadata or tool-only availability, never probing an unknown or aging server. */
+	cacheOnly?: boolean;
+	/** Hash of the unresolved command configuration; selects its last observed catalog only while dormant. */
+	catalogKey?: string;
+	/** Credential command references are not actual credential values and cannot select a native identity. */
+	unresolvedCredentials?: boolean;
+	/** A verified old tool-only catalog to import on a cache-only resolve; never protocol discovery. */
+	catalogSeed?: unknown;
 }
 
-/** A subprocess server, fully resolved: nothing is looked up in the host's own environment. */
+/** A subprocess spec: credentials are resolved before attaching, but may remain references during cache-only lookup. */
 export interface McpStdioSpec extends McpSpecBase {
 	transport: "stdio";
 	command: string;
@@ -60,7 +68,7 @@ export interface McpStdioSpec extends McpSpecBase {
 	spawnEnv: Record<string, string>;
 }
 
-/** A remote server with its request headers resolved, credentials included. */
+/** A remote spec: headers are resolved before attaching, but may remain references during cache-only lookup. */
 export interface McpRemoteSpec extends McpSpecBase {
 	transport: "http" | "sse";
 	url: string;
@@ -85,10 +93,8 @@ export interface McpUnitParams {
 	idleMs: number;
 }
 
-/** A resolved server. */
-export interface McpResolveResult {
-	era: McpEra;
-}
+/** A discovered era, or tool availability with no known era or capabilities yet. */
+export type McpResolveResult = { era: McpEra; seed?: never } | { seed: MCPToolDefinition[]; era?: never };
 
 /**
  * What {@link MCP_RESOLVE_METHOD} returns over the daemon. A failed probe is
@@ -159,6 +165,36 @@ export function mcpPublicIdentity(spec: McpServerSpec): string {
 }
 
 /**
+ * Catalog reference for unresolved command credentials. It is scoped to the
+ * helper's working directory and inherited account selectors, never used to
+ * share or start an upstream. Only hashes, not command output, are persisted.
+ */
+export function mcpCatalogKey(
+	spec: McpServerSpec,
+	cwd: string,
+	env: NodeJS.ProcessEnv,
+	agentDb: string,
+	config: MCPServerConfig,
+): string {
+	const account: Record<string, string> = {};
+	for (const name in env) {
+		const value = env[name];
+		if (value !== undefined && CREDENTIAL_ENV.test(name)) account[name] = value;
+	}
+	const valuePolicy =
+		config.type === "http" || config.type === "sse" ? config.headerPolicy : [config.envPolicy, config.envLiteralKeys];
+	return sha256([
+		"catalog",
+		mcpIdentity({ ...spec, requestIdFormat: undefined }),
+		cwd,
+		account,
+		agentDb,
+		config.auth,
+		valuePolicy,
+	]);
+}
+
+/**
  * Unit key of the upstream `instance` reaches. Every session shares the one
  * modern unit; a handshake-era unit belongs to a single MCP manager.
  */
@@ -188,8 +224,8 @@ export function mcpUnitPolicy(spec: McpServerSpec, era: McpEra, idleMs: number):
 /** Private `_meta` keys on the tunnel; the host strips them before anything reaches an upstream. */
 export const OmpMeta = {
 	/**
-	 * Request hint on cacheable methods: {@link MCP_STALE_OK} or
-	 * {@link MCP_NO_STORE}. Without it a fresh entry is served from the store
+	 * Request hint on cacheable methods: {@link MCP_STALE_OK},
+	 * {@link MCP_CACHE_ONLY}, or {@link MCP_NO_STORE}. Otherwise a fresh entry is served from the store
 	 * and a stale one is refetched before the host answers.
 	 */
 	cache: "omp/cache",
@@ -203,6 +239,11 @@ export const OmpMeta = {
  * notify list-change subscribers if the content differs.
  */
 export const MCP_STALE_OK = "stale-ok";
+
+/** Answer only from the store, even past TTL, without starting or revalidating the upstream. */
+export const MCP_CACHE_ONLY = "cache-only";
+/** Host error detail code for an intentionally dormant server with no stored answer. */
+export const MCP_CACHE_MISS = "cache_miss";
 
 /**
  * {@link OmpMeta.cache} value: ask the server itself, whatever the store

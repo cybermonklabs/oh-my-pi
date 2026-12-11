@@ -34,7 +34,7 @@ describe("HostLink request deadlines and cancellation", () => {
 	});
 
 	/** A connected link; `timeout` is the server's configured request timeout, absent for the defaults. */
-	async function connected(timeout?: number): Promise<HostLink> {
+	async function connected(timeout?: number, cacheOnly = false): Promise<HostLink> {
 		const link = new HostLink({
 			name: "fixture",
 			spec: REMOTE_SPEC,
@@ -43,6 +43,7 @@ describe("HostLink request deadlines and cancellation", () => {
 			idleMs: 1_000,
 			timeout,
 			access: host,
+			cacheOnly,
 		});
 		links.push(link);
 		await link.connect();
@@ -66,6 +67,149 @@ describe("HostLink request deadlines and cancellation", () => {
 			params: { progressToken: metaOf(request).progressToken, progress: amount, ...rest },
 		});
 	}
+
+	it("does not activate a dormant link for an already cancelled first request", async () => {
+		const link = await connected(150, true);
+		link.onActivate = vi.fn();
+		const reason = new Error("cancelled before first use");
+		expect(
+			await rejectionOf(link.request("tools/call", { name: "alpha" }, { signal: AbortSignal.abort(reason) })),
+		).toBe(reason);
+		expect(link.onActivate).not.toHaveBeenCalled();
+		expect(link.cacheOnly).toBe(true);
+		expect(host.tunnel.sent.filter(message => message.method === "tools/call")).toEqual([]);
+		expect(cancellations()).toEqual([]);
+	});
+
+	it("ends individual activation waits on abort and deadline without cancelling the shared activation", async () => {
+		vi.useFakeTimers();
+		const link = await connected(150, true);
+		const gate = Promise.withResolvers<void>();
+		link.onActivate = vi.fn(() => gate.promise);
+		const caller = new AbortController();
+		const cancelled = rejectionOf(link.request("tools/call", { name: "cancelled" }, { signal: caller.signal }));
+		const late = rejectionOf(link.request("tools/call", { name: "late" }));
+		await settled();
+		caller.abort(new Error("stop activating"));
+		expect(await cancelled).toEqual(new Error("stop activating"));
+		vi.advanceTimersByTime(150);
+		expect(await late).toMatchObject({
+			failure: "timeout",
+			retryable: false,
+			message: "Request timeout after 150ms",
+		});
+		expect(host.tunnel.sent.filter(message => message.method === "tools/call")).toEqual([]);
+		expect(cancellations()).toEqual([]);
+		vi.useRealTimers();
+		const after = link.request("tools/call", { name: "after" });
+		gate.resolve();
+		const request = await host.tunnel.next("tools/call");
+		host.tunnel.push({ id: request.id, result: { content: [{ type: "text", text: "after activation" }] } });
+		expect(await after).toEqual({ content: [{ type: "text", text: "after activation" }] });
+		expect(link.onActivate).toHaveBeenCalledTimes(1);
+		expect(host.tunnel.sent.filter(message => message.method === "tools/call")).toHaveLength(1);
+	});
+
+	it("shares activation between concurrent first calls and sends each exactly once", async () => {
+		const link = await connected(0, true);
+		const gate = Promise.withResolvers<void>();
+		link.onActivate = vi.fn(() => gate.promise);
+		const first = link.request("tools/call", { name: "first" });
+		const second = link.request("tools/call", { name: "second" });
+		await settled();
+		expect(host.tunnel.sent.filter(message => message.method === "tools/call")).toEqual([]);
+		gate.resolve();
+		for (const text of ["first", "second"]) {
+			const request = await host.tunnel.next("tools/call");
+			expect(paramsOf(request).name).toBe(text);
+			host.tunnel.push({ id: request.id, result: { content: [{ type: "text", text }] } });
+		}
+		expect(await first).toEqual({ content: [{ type: "text", text: "first" }] });
+		expect(await second).toEqual({ content: [{ type: "text", text: "second" }] });
+		expect(link.onActivate).toHaveBeenCalledTimes(1);
+		expect(host.tunnel.sent.filter(message => message.method === "tools/call")).toHaveLength(2);
+	});
+
+	it("can retry a failed activation without sending the abandoned first invocation", async () => {
+		const link = await connected(0, true);
+		const failure = new MCPTransportError({
+			transport: "http",
+			stage: "connect",
+			failure: "connect",
+			message: "temporary start failure",
+			retryable: true,
+		});
+		host.resolveFailures.push(failure);
+		link.onActivate = vi.fn(() => link.retarget({ ...REMOTE_SPEC, headers: { Authorization: "Bearer live" } }));
+		expect(await rejectionOf(link.request("tools/call", { name: "abandoned" }))).toBe(failure);
+		expect(link.cacheOnly).toBe(true);
+		expect(host.tunnels.flatMap(tunnel => tunnel.sent).filter(message => message.method === "tools/call")).toEqual(
+			[],
+		);
+		const retried = link.request("tools/call", { name: "retry" });
+		const tunnel = await host.attached(2);
+		const request = await tunnel.next("tools/call");
+		tunnel.push({ id: request.id, result: { content: [{ type: "text", text: "retried" }] } });
+		expect(await retried).toEqual({ content: [{ type: "text", text: "retried" }] });
+		expect(link.onActivate).toHaveBeenCalledTimes(2);
+		expect(tunnel.sent.filter(message => message.method === "tools/call")).toHaveLength(1);
+	});
+
+	it.each([true, false])(
+		"retries a 401 after activation only once (fresh credentials accepted: %s)",
+		async accepted => {
+			const link = await connected(0, true);
+			link.onActivate = vi.fn(() => link.retarget({ ...REMOTE_SPEC, headers: { Authorization: "Bearer live" } }));
+			link.onAuthError = vi.fn(async () => ({ Authorization: "Bearer refreshed" }));
+			const pending = link.request("tools/call", { name: "alpha" });
+			const outcome = accepted ? pending : rejectionOf(pending);
+			const activated = await host.attached(2);
+			const original = await activated.next("tools/call");
+			activated.push({ id: original.id, error: encodeHostError(unauthorized()) });
+			const refreshed = await host.attached(3);
+			const retry = await refreshed.next("tools/call");
+			refreshed.push({
+				id: retry.id,
+				...(accepted ? { result: { content: [] } } : { error: encodeHostError(unauthorized()) }),
+			});
+			if (accepted) expect(await outcome).toEqual({ content: [] });
+			else expect(await outcome).toMatchObject({ failure: "http_status", code: 401 });
+			expect(link.onActivate).toHaveBeenCalledTimes(1);
+			expect(link.onAuthError).toHaveBeenCalledTimes(1);
+			expect(
+				host.tunnels.flatMap(tunnel => tunnel.sent).filter(message => message.method === "tools/call"),
+			).toHaveLength(2);
+		},
+	);
+
+	it("cancels a seeded first call while real discovery is pending, without invoking its cached tool", async () => {
+		const resolve = host.resolve.bind(host);
+		vi.spyOn(host, "resolve")
+			.mockResolvedValueOnce({ seed: [{ name: "alpha", inputSchema: { type: "object" } }] })
+			.mockImplementation(resolve);
+		const link = await connected(0, true);
+		link.onActivate = () => link.retarget(REMOTE_SPEC);
+		link.onReattach = async () => {
+			await link.request("server/discover");
+			await link.request("tools/list");
+		};
+		const caller = new AbortController();
+		const pending = rejectionOf(link.request("tools/call", { name: "alpha" }, { signal: caller.signal }));
+		const tunnel = await host.attached(1);
+		const discover = await tunnel.next("server/discover");
+		caller.abort(new Error("cancel seed activation"));
+		expect(await pending).toEqual(new Error("cancel seed activation"));
+		expect(tunnel.sent.filter(message => message.method === "tools/call")).toEqual([]);
+		expect(tunnel.sent.filter(message => message.method === CANCELLED)).toEqual([]);
+		tunnel.push({ id: discover.id, result: { capabilities: { tools: {} } } });
+		const list = await tunnel.next("tools/list");
+		tunnel.push({ id: list.id, result: { tools: [{ name: "alpha", inputSchema: { type: "object" } }] } });
+		const after = link.request("tools/call", { name: "alpha" });
+		const request = await tunnel.next("tools/call");
+		tunnel.push({ id: request.id, result: { content: [{ type: "text", text: "after discovery" }] } });
+		expect(await after).toEqual({ content: [{ type: "text", text: "after discovery" }] });
+		expect(tunnel.sent.filter(message => message.method === "tools/call")).toHaveLength(1);
+	});
 
 	it("keeps the deadline's error and its one cancellation when the caller aborts afterwards", async () => {
 		vi.useFakeTimers();

@@ -18,7 +18,14 @@ import { type SlashCommand, slashCommandCapability } from "../capability/slash-c
 import type { LoadContext, LoadResult } from "../capability/types";
 import { settings } from "../config/settings";
 import { cfgCommandsEnableClaudeProject } from "../extensibility/settings";
-import { calculateDepth, createSourceMeta, expandEnvVarsDeep, loadFilesFromDir, scanSkillsFromDir } from "./helpers";
+import {
+	calculateDepth,
+	createSourceMeta,
+	expandEnvVarsDeep,
+	loadFilesFromDir,
+	parseMcpBooleanField,
+	scanSkillsFromDir,
+} from "./helpers";
 
 const PROVIDER_ID = "claude";
 const DISPLAY_NAME = "Claude Code";
@@ -51,6 +58,9 @@ async function loadMCPServers(ctx: LoadContext): Promise<LoadResult<MCPServer>> 
 			return {
 				name,
 				enabled: typeof serverConfig.enabled === "boolean" ? serverConfig.enabled : undefined,
+				// Same coercion as the omp mcp.json provider (mcp-json.ts): string
+				// forms arrive both verbatim and via ${ENV_VAR} expansion above.
+				lazy: parseMcpBooleanField(serverConfig.lazy),
 				timeout: typeof serverConfig.timeout === "number" ? serverConfig.timeout : undefined,
 				command: serverConfig.command as string | undefined,
 				args: serverConfig.args as string[] | undefined,
