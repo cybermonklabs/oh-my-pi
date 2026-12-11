@@ -42,6 +42,24 @@ mod stdio;
 	feature = "util.uniq"
 ))]
 mod locale;
+/// Writes locale test programs from a child, so no fork holds them busy.
+#[cfg(all(
+	test,
+	target_os = "linux",
+	any(
+		feature = "util.column",
+		feature = "util.date",
+		feature = "util.df",
+		feature = "util.du",
+		feature = "util.env",
+		feature = "util.fold",
+		feature = "util.grep",
+		feature = "util.sed",
+		feature = "util.sort",
+		feature = "util.uniq"
+	)
+))]
+mod testprog;
 /// GNU `QUOTING_STYLE` names, shared by the utilities that honor them.
 #[cfg(any(feature = "util.du", feature = "util.env"))]
 mod quoting_style;
@@ -294,6 +312,9 @@ mod whoami;
 mod xargs;
 #[cfg(feature = "util.yes")]
 mod yes;
+/// Runs a test that changes or reads process-wide state in its own process.
+#[cfg(test)]
+mod own_process;
 
 pub use duration::parse_duration;
 pub use host::{panic_scope_active, rayon_global_pool_available, set_rayon_global_pool_available};
