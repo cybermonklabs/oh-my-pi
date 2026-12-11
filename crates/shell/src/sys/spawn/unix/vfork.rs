@@ -219,7 +219,7 @@ impl Failure {
 impl From<Failure> for io::Error {
 	/// The OS error, or for [`Stage::Ran`] an error of that kind whose
 	/// source is [`Ran`]: no caller takes it for a program that did not
-	/// start ([`program_ran`]).
+	/// start (`program_ran` in tests).
 	fn from(failure: Failure) -> Self {
 		match failure.stage {
 			Stage::Ran { unended } => {
