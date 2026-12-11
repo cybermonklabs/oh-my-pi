@@ -95,7 +95,7 @@ describe("ACP task descendants' extension agents API", () => {
 				return api;
 			};
 			const persistChild = async (parent: AgentSession) => {
-				const manager = SessionManager.create(parent.cwd, fileOf(parent).slice(0, -6));
+				const manager = SessionManager.create(parent.sessionManager.getCwd(), fileOf(parent).slice(0, -6));
 				const file = manager.getSessionFile();
 				if (!file) throw new Error("Expected a persisted descendant transcript");
 				try {
