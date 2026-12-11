@@ -2481,6 +2481,22 @@ test("stale-only GC keeps moved recovery sources and removes an unrelated expire
 	expect((await fs.stat(path.join(moved.slice(0, -".jsonl".length), "blocked.txt"))).isDirectory()).toBe(true);
 });
 
+test("a genuinely missing live session keeps ENOENT without acquiring the GC lock", async () => {
+	await fs.unlink(sessionFile);
+	const lock = spyOn(gcLock, "withGcLock").mockImplementation(async () => {
+		throw new Error("A missing session must not acquire the GC lock");
+	});
+	try {
+		await expect(openSession(sessionFile)).rejects.toMatchObject({ code: "ENOENT", path: sessionFile });
+		expect(lock).not.toHaveBeenCalled();
+		expect(await Bun.file(sessionFile).exists()).toBe(false);
+		expect(await Bun.file(archiveFile).exists()).toBe(false);
+		expect(await Bun.file(pendingPath()).exists()).toBe(false);
+	} finally {
+		lock.mockRestore();
+	}
+});
+
 test.each(["open", "switch"] as const)("a missing live path restores its paired archive through %s", async route => {
 	const artifacts = sessionFile.slice(0, -".jsonl".length);
 	await Bun.write(path.join(artifacts, "restored.txt"), "MISSING-LIVE-ARTIFACT\n");
@@ -2506,6 +2522,35 @@ test.each(["open", "switch"] as const)("a missing live path restores its paired 
 	} finally {
 		await manager.close();
 	}
+});
+
+test("a missing original still finds moved recovery metadata while its archive is offline", async () => {
+	const { manager, source, archived } = await openIncompleteArchive();
+	const original = sessionFile;
+	try {
+		await manager.moveTo(root, path.join(getSessionsDir(root), "--missing-original--"));
+		sessionFile = manager.getSessionFile()!;
+	} finally {
+		await manager.close();
+	}
+	const live = await fs.readFile(sessionFile);
+	const pending = await fs.readFile(pendingPath());
+	const offline = `${archiveFile}.offline`;
+	await fs.rename(archiveFile, offline);
+	const reopened = await openSession(original);
+	try {
+		expect(reopened.getSessionFile()).toBe(sessionFile);
+		expect(reopened.getSessionId()).toBe(SESSION_ID);
+		expect(archiveNotices(reopened)).toMatchObject([{ reason: "archive-recovery", sessionFile, archiveFile }]);
+	} finally {
+		await reopened.close();
+	}
+	expect(await Bun.file(original).exists()).toBe(false);
+	expect(await fs.readFile(sessionFile)).toEqual(live);
+	expect(await fs.readFile(offline)).toEqual(archived);
+	expect(await fs.readFile(pendingPath())).toEqual(pending);
+	expect(await Bun.file(source).text()).toBe("EXACT-ARCHIVED-ARTIFACT\n");
+	expect((await fs.stat(path.join(sessionFile.slice(0, -".jsonl".length), "blocked.txt"))).isDirectory()).toBe(true);
 });
 
 test.each(["different-id", "invalid-header"] as const)(
@@ -2715,24 +2760,80 @@ test.each(["explicit directory", "managed default"] as const)(
 	},
 );
 
-test("a completion marker naming another restore generation is rejected and keeps every source", async () => {
-	const partial = await openIncompleteArchive();
-	await partial.manager.close();
-	const pending: { restoreId: string; archiveDigest: string } = await Bun.file(pendingPath()).json();
-	const marker = `${generationKey()}.restore-complete.json`;
-	await Bun.write(
-		marker,
-		JSON.stringify({
+test.each(["restoreId", "sessionId", "archiveDigest"] as const)(
+	"a completion marker with the wrong %s is rejected and keeps every source",
+	async field => {
+		const partial = await openIncompleteArchive();
+		await partial.manager.close();
+		const pending: {
+			sessionId: string;
+			restoreId: string;
+			archiveDigest: string;
+		} = await Bun.file(pendingPath()).json();
+		const marker = `${generationKey()}.restore-complete.json`;
+		const record = {
 			version: 1,
-			sessionId: SESSION_ID,
-			restoreId: `${pending.restoreId.slice(0, -1)}${pending.restoreId.endsWith("0") ? "1" : "0"}`,
+			sessionId: pending.sessionId,
+			restoreId: pending.restoreId,
 			sessionPath: sessionFile,
 			archiveDigest: pending.archiveDigest,
-		}),
+		};
+		const valid = record[field];
+		record[field] = `${valid.slice(0, -1)}${valid.endsWith("0") ? "1" : "0"}`;
+		await Bun.write(marker, JSON.stringify(record));
+		await expect(restoreArchivedSession(archiveFile, root)).rejects.toThrow(
+			"Invalid completed archive restore record",
+		);
+		expect(await fs.readFile(archiveFile)).toEqual(partial.archived);
+		expect(await Bun.file(partial.source).text()).toBe("EXACT-ARCHIVED-ARTIFACT\n");
+		expect(await Bun.file(pendingPath()).exists()).toBe(true);
+		expect(await Bun.file(marker).exists()).toBe(true);
+	},
+);
+
+test.each([
+	["location", "restoreId"],
+	["location", "sessionId"],
+	["snapshot", "restoreId"],
+	["snapshot", "sessionId"],
+] as const)("a %s record with the wrong %s keeps every source and grants no completion", async (kind, field) => {
+	const partial = await openIncompleteArchive();
+	try {
+		await partial.manager.setSessionName("record boundary", "user");
+		await partial.manager.moveTo(root, path.join(getSessionsDir(root), "--record-boundary--"));
+		sessionFile = partial.manager.getSessionFile()!;
+	} finally {
+		await partial.manager.close();
+	}
+	const live = await fs.readFile(sessionFile);
+	const pending = await fs.readFile(pendingPath());
+	const key = generationKey();
+	const prefix = `${path.basename(key)}.restore-${kind}-`;
+	const names = (await fs.readdir(path.dirname(key))).filter(
+		name => name.startsWith(prefix) && name.endsWith(".json"),
 	);
-	await expect(restoreArchivedSession(archiveFile, root)).rejects.toThrow("Invalid completed archive restore record");
+	expect(names.length).toBeGreaterThan(0);
+	const file = path.join(path.dirname(key), names[0]);
+	const record: { sessionId: string; restoreId: string } = await Bun.file(file).json();
+	const valid = record[field];
+	record[field] = `${valid.slice(0, -1)}${valid.endsWith("0") ? "1" : "0"}`;
+	const invalid = JSON.stringify(record);
+	await Bun.write(file, invalid);
+	if (kind === "location") {
+		await expect(restoreArchivedSession(archiveFile, root)).rejects.toThrow("Invalid restore location record");
+	} else {
+		const restored = await restoreArchivedSession(archiveFile, root);
+		expect(restored).toMatchObject({ sessionPath: sessionFile, artifactsRestored: false });
+		expect(restored.notRestored.join("\n")).toContain("Invalid restore snapshot record");
+		expect(restored.lineage).toBeUndefined();
+	}
 	expect(await fs.readFile(archiveFile)).toEqual(partial.archived);
 	expect(await Bun.file(partial.source).text()).toBe("EXACT-ARCHIVED-ARTIFACT\n");
 	expect(await Bun.file(pendingPath()).exists()).toBe(true);
-	expect(await Bun.file(marker).exists()).toBe(true);
+	expect(await fs.readFile(pendingPath())).toEqual(pending);
+	expect(await Bun.file(file).exists()).toBe(true);
+	expect(await Bun.file(file).text()).toBe(invalid);
+	expect(await fs.readFile(sessionFile)).toEqual(live);
+	const conflict = path.join(sessionFile.slice(0, -".jsonl".length), "blocked.txt");
+	expect((await fs.stat(conflict)).isDirectory()).toBe(true);
 });

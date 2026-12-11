@@ -41,10 +41,12 @@
 - `omp gc --archive` finishes a move a killed run left half-done instead of failing with `archive destination exists` on every later run
 - `omp gc --restore` refuses an id prefix that matches two archived sessions, says in dry run what `--apply` would refuse, and exits non-zero when a session's artifacts did not come back
 - Resuming an archived session waits for a running `omp gc` instead of failing, and a damaged archive is reported as unreadable instead of as a session that does not exist
+- Session opens that require an existing file preserve `ENOENT` without waiting for unrelated `omp gc` when both the file and its recovery sources are absent; real archives and unfinished recovery records still trigger recovery
 - `omp gc --restore` rejects blank targets and incompatible phase flags, including `--strip`, before running maintenance
 - Resuming an archived session loads turns added while it waited for storage maintenance
 - Restoring archived artifacts preserves read-only directory permissions and newer live files, including after a killed restore is retried
 - Restoring archived artifacts no longer replaces directories created concurrently by another opener or their newer files
+- An archive restore never replaces a transcript that appears during restore: a different session is refused, while a same-id session stays readable with a recovery notice. Publication uses native no-replace rename or an exclusive hard link when unsupported; filesystems supporting neither fail without deleting archive sources, even for transcript-only restores
 - Archived artifact directories restore on filesystems without exclusive rename using non-replacing mkdir and file links, with recorded modes recovered after a killed restore
 - Restoring deeply nested archived artifacts no longer repeats full subtree copies on filesystems without exclusive rename
 - Partially restored sessions open with a visible artifact-recovery notice and retry command while retaining their archive sources

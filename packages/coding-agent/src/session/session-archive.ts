@@ -192,9 +192,9 @@ export async function inflateArchivedBytes(file: string): Promise<Uint8Array> {
  * own directory, and return the bytes written. A truncated archive or a full
  * disk then leaves the destination untouched instead of a zero-length
  * transcript — which is exactly what a hand-written `gunzip -c … > …`
- * produces. The temp file shares the destination's directory so the publish
- * is a rename, which the archive and the sessions tree being on different
- * filesystems would otherwise rule out.
+ * produces. The temp file shares the destination's directory so exclusive
+ * rename, or an exclusive hard link when rename is unsupported, can publish
+ * complete bytes without replacing an arriving entry.
  */
 export async function inflateArchivedTranscript(
 	source: string,
@@ -772,10 +772,18 @@ async function saveRestoreLocation(lineage: ArchiveRestoreLineage, destination: 
 	}
 }
 
-/** Stable-id lookup, independent of the session's current bucket or transcript header path. */
+/**
+ * Stable-id lookup, independent of the session's current bucket or transcript header path.
+ * A missing original can still have archive-bound pending metadata after a move.
+ */
 export async function archiveForSessionRestore(sessionFile: string): Promise<string | undefined> {
 	const id = await readRestoreSessionId(sessionFile);
-	if (id === undefined) return undefined;
+	if (id === undefined) {
+		const paired = archivedSessionPathForLive(sessionFile);
+		if (!paired) return undefined;
+		const saved = await restoreRecordForArchive(paired, undefined, sessionFile);
+		return saved ? paired : undefined;
+	}
 	const saved = await readPendingRestore(id);
 	if (saved) return path.join(getArchivedSessionsDir(), saved.record.archive);
 	const file = `${sessionFile}.restore-pending.json`;

@@ -5349,10 +5349,20 @@ export class SessionManager {
 		const probed = await loadSessionFile(loadPath, storage, { throwIfMissing: options?.throwIfMissing }).catch(
 			async error => {
 				if (restoredSession || !(storage instanceof FileSessionStorage) || !isEnoent(error)) throw error;
-				const paired = archivedSessionPathForLive(path.resolve(filePath));
+				const live = path.resolve(filePath);
+				const paired = archivedSessionPathForLive(live);
 				if (!paired) throw error;
+				// Ordinary missing files have nothing to recover and must keep their
+				// original ENOENT, even while unrelated GC holds the maintenance lock.
+				if (
+					(await inspectSessionRestoreState(live)).state === "absent" &&
+					!(await storage.exists(paired)) &&
+					!(await archiveForSessionRestore(live))
+				) {
+					throw error;
+				}
 				try {
-					restoredSession = await restoreArchivedSession(paired, undefined, path.resolve(filePath));
+					restoredSession = await restoreArchivedSession(paired, undefined, live);
 					loadPath = restoredSession.sessionPath;
 				} catch (restoreError) {
 					if (!(restoreError instanceof ArchiveRestoreIdentityError)) throw restoreError;
