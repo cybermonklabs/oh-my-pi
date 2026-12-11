@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- Fixed missing shell diagnostics when file descriptors run out before the first write, including on macOS
 - The embedded shell now waits for pipe capacity without repeatedly waking under gVisor, keeps each write's result for its caller, and preserves byte order when the shell reads a pipe also fed to an external program
 - The zsh line editor now finishes terminal display writes before the next command or widget runs, and prints mail notices before the next prompt
 - Read-only FIFO opens recover bytes from a writer that gVisor failed to wake the reader for, using one watch thread; on Linux, temporary release peers use a private descriptor table where supported so concurrent forks cannot retain them
