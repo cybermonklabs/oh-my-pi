@@ -279,6 +279,7 @@ export class ChromeModel {
 			onRemoved: this.#event("tabs.onRemoved"),
 		},
 		tabGroups: {
+			TAB_GROUP_ID_NONE: -1,
 			get: this.#api("tabGroups.get", (groupId: number) => copyGroup(this.#groupById(groupId))),
 			query: this.#api("tabGroups.query", (filter: Record<string, unknown> = {}) =>
 				[...this.groups.values()]

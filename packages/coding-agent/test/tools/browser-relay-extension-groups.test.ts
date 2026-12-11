@@ -394,41 +394,48 @@ function hello(groupId: number): ExtToRelayMessage {
 /**
  * Run the public schedule of RC-R2-replay-group or RC-R2-replay-detach (Table 4B; the bridge rows of the same ids in
  * browser-relay-bridge.test.ts) on an actual RelayBridge, and return the group and ungroup RPC frames it sent on the
- * new socket, unchanged. User groups 77 and 88 stand for A and B.
+ * new socket, unchanged and captured before socket cleanup. User groups 77 and 88 stand for A and B.
  */
 async function replayRequests(schedule: "replay-group" | "replay-detach"): Promise<RelayToExtMessage[]> {
 	const bridge = new RelayBridge({ group: { title: "omp", color: "cyan" } });
 	const ext = new CapturingSocket();
-	bridge.extConnected(ext);
-	await drain();
-	await deliver(bridge, ext, hello(schedule === "replay-group" ? 77 : -1));
-	const target = bridge.listTargets().find(listed => listed.url === claimed(-1).url)?.id;
-	if (!target) throw new Error("the relay lists no tab 1");
-	// A worker claims tab 1 as the tab worker does (`/cdp?claim=`).
-	bridge.cdpConnected({ send() {}, close() {} }, target);
-	await drain();
 	const back = new CapturingSocket();
-	if (schedule === "replay-group") {
+	try {
+		bridge.extConnected(ext);
+		await drain();
+		await deliver(bridge, ext, hello(schedule === "replay-group" ? 77 : -1));
+		const target = bridge.listTargets().find(listed => listed.url === claimed(-1).url)?.id;
+		if (!target) throw new Error("the relay lists no tab 1");
+		// A worker claims tab 1 as the tab worker does (`/cdp?claim=`).
+		bridge.cdpConnected({ send() {}, close() {} }, target);
+		await drain();
+		if (schedule === "replay-group") {
+			bridge.extClosed(ext);
+			await drain();
+			bridge.extConnected(back);
+			await drain();
+			await deliver(bridge, back, { t: "tabUpdated", tab: claimed(-1) });
+			await deliver(bridge, back, { t: "tabUpdated", tab: claimed(88) });
+			await deliver(bridge, back, hello(77));
+		} else {
+			const group = ext.sent.find(frame => frame.t === "rpc" && frame.op === "group");
+			if (group?.t !== "rpc") throw new Error("the claim sent no group request");
+			await deliver(bridge, ext, { t: "rpcResult", id: group.id, ok: true, result: { grouped: { "1": 501 } } });
+			await deliver(bridge, ext, { t: "tabUpdated", tab: claimed(501) });
+			// The replacement socket's hello comes before the relay hears the first socket close.
+			bridge.extConnected(back);
+			await drain();
+			await deliver(bridge, back, { t: "detached", tabId: 1, reason: "target_closed" });
+			await deliver(bridge, back, { t: "tabUpdated", tab: claimed(88) });
+			await deliver(bridge, back, hello(-1));
+		}
+		const requests = back.sent.filter(frame => frame.t === "rpc" && (frame.op === "group" || frame.op === "ungroup"));
+		return requests;
+	} finally {
+		bridge.extClosed(back);
 		bridge.extClosed(ext);
 		await drain();
-		bridge.extConnected(back);
-		await drain();
-		await deliver(bridge, back, { t: "tabUpdated", tab: claimed(-1) });
-		await deliver(bridge, back, { t: "tabUpdated", tab: claimed(88) });
-		await deliver(bridge, back, hello(77));
-	} else {
-		const group = ext.sent.find(frame => frame.t === "rpc" && frame.op === "group");
-		if (group?.t !== "rpc") throw new Error("the claim sent no group request");
-		await deliver(bridge, ext, { t: "rpcResult", id: group.id, ok: true, result: { grouped: { "1": 501 } } });
-		await deliver(bridge, ext, { t: "tabUpdated", tab: claimed(501) });
-		// The replacement socket's hello comes before the relay hears the first socket close.
-		bridge.extConnected(back);
-		await drain();
-		await deliver(bridge, back, { t: "detached", tabId: 1, reason: "target_closed" });
-		await deliver(bridge, back, { t: "tabUpdated", tab: claimed(88) });
-		await deliver(bridge, back, hello(-1));
 	}
-	return back.sent.filter(frame => frame.t === "rpc" && (frame.op === "group" || frame.op === "ungroup"));
 }
 
 const REPLAY_CASES: Array<{ schedule: "replay-group" | "replay-detach"; variant: Variant }> = [
