@@ -148,8 +148,14 @@ describe("describeAttachedImagesForTextModel", () => {
 		const retained = await describeAttachedImagesForTextModel([retainedImage], deps);
 		expect(retained[0]?.text).toContain("A retained image.");
 		const localDir = artifacts.join("local");
-		const retainedFiles = await fs.readdir(localDir);
-		expect(retainedFiles).toHaveLength(1);
+		// The accepted image is the file its block names; its saved description sits beside it.
+		const retainedName = retained[0]!.text.match(/path="local:\/\/([^"]+)"/)![1]!;
+		const retainedDescription = `${retainedName}.description.md`;
+		const retainedFiles = (await fs.readdir(localDir)).sort();
+		expect(retainedFiles).toEqual([retainedName, retainedDescription].sort());
+		expect((await fs.readFile(path.join(localDir, retainedName))).toString("base64")).toBe(TINY_PNG_BASE64);
+		expect(await fs.readFile(path.join(localDir, retainedDescription), "utf8")).toBe("A retained image.");
+		expect(stub.calls).toHaveLength(1);
 
 		const checkingCredentials = Promise.withResolvers<void>();
 		const credentials = Promise.withResolvers<string>();
@@ -173,8 +179,9 @@ describe("describeAttachedImagesForTextModel", () => {
 		credentials.resolve("test-key");
 		const blocks = await pending;
 
-		expect(await fs.readdir(localDir)).toEqual(retainedFiles);
-		expect((await fs.readFile(path.join(localDir, retainedFiles[0]!))).toString("base64")).toBe(TINY_PNG_BASE64);
+		expect((await fs.readdir(localDir)).sort()).toEqual(retainedFiles);
+		expect((await fs.readFile(path.join(localDir, retainedName))).toString("base64")).toBe(TINY_PNG_BASE64);
+		expect(await fs.readFile(path.join(localDir, retainedDescription), "utf8")).toBe("A retained image.");
 		expect(stub.calls).toHaveLength(1);
 		expect(blocks).toEqual([]);
 	});
