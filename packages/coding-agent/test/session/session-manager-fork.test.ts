@@ -453,12 +453,16 @@ describe("SessionManager.forkFrom", () => {
 		const backend: SessionStorageBackend = {
 			init: () => Promise.resolve(),
 			loadIndex: () => Promise.resolve([]),
-			readFull: file => Promise.resolve(files.get(file) ?? null),
+			readFull: file => {
+				const text = files.get(file);
+				return Promise.resolve(text === undefined ? null : { text, title: undefined });
+			},
 			readSlices: (file, prefixBytes, suffixBytes) => {
 				const bytes = Buffer.from(files.get(file) ?? "");
 				return Promise.resolve([
 					bytes.subarray(0, prefixBytes).toString(),
 					suffixBytes > 0 ? bytes.subarray(-suffixBytes).toString() : "",
+					undefined,
 				]);
 			},
 			writeFull: (file, content) => Promise.resolve(void files.set(file, content)),

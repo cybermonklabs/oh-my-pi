@@ -2233,10 +2233,15 @@ export class SelectorController {
 						// claim it; the live rename would then fork onto
 						// a sibling and still report success, leaving the
 						// row here pointing at the old path. Claim the
-						// lease up front and refuse while it is held by
-						// someone else.
+						// lease up front, waiting for SQL storage's answer,
+						// and refuse while someone else holds it. A storage
+						// that claims nothing has no other owner to refuse for.
 						const storage = this.ctx.sessionManager.getStorage();
-						const claim = storage.claimSession ? storage.claimSession(session.id, session.path) : () => {};
+						const claim = storage.acquireSessionClaim
+							? await storage.acquireSessionClaim(session.id, session.path)
+							: storage.claimSession
+								? storage.claimSession(session.id, session.path)
+								: () => {};
 						if (!claim) {
 							throw new Error("Failed to rename session: it is currently in use by another omp process");
 						}
@@ -2334,7 +2339,7 @@ export class SelectorController {
 	 * recaps, so their rows are purged there too.
 	 */
 	async #deleteSessionWithArtifacts(sessionPath: string): Promise<void> {
-		await this.ctx.sessionManager.getStorage().deleteSessionWithArtifacts(sessionPath, {
+		await SessionManager.deleteSessionFile(sessionPath, this.ctx.sessionManager.getStorage(), {
 			recapJournalPath: this.ctx.sessionManager.getRecapJournalPath(),
 		});
 	}
@@ -2505,7 +2510,7 @@ export class SelectorController {
 			return;
 		}
 
-		// Delete the session file and artifacts directory
+		// Delete the session file and artifacts directory, refusing while another process holds it.
 		await this.#deleteSessionWithArtifacts(sessionFile);
 
 		// Show session selector

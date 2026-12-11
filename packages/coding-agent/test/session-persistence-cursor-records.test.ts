@@ -2,20 +2,22 @@ import { afterAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AssistantMessage, CursorHistoryPayload } from "@oh-my-pi/pi-ai";
-import { BlobStore, isBlobRef, parseBlobRef } from "@oh-my-pi/pi-coding-agent/session/blob-store";
+import { BlobStore, isBlobRef, parseBlobRef, type SessionBlobTier } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import type { FileEntry, SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import {
 	resolveBlobRefsInEntries,
 	resolveBlobRefsInEntriesSync,
 } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { prepareEntryForPersistence } from "@oh-my-pi/pi-coding-agent/session/session-persistence";
+import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { SQL } from "bun";
 import { assistantMsg } from "./utilities";
 
 const root = TempDir.createSync("@session-cursor-records-");
 afterAll(() => root.removeSync());
 let storeCount = 0;
-const newStore = () => new BlobStore(path.join(root.path(), String(storeCount++)));
+const newStore = (tier?: SessionBlobTier) => new BlobStore(path.join(root.path(), String(storeCount++)), tier);
 
 const record = (role: string, fill: string, length: number) =>
 	JSON.stringify({ role, content: fill.repeat(length), providerOptions: { cursor: { requestId: "r1" } } });
@@ -59,6 +61,32 @@ describe("Cursor server record persistence", () => {
 		await resolveBlobRefsInEntries(persisted, store);
 		expect(recordsOf(persisted[0])).toEqual([user, tool]);
 		expect(recordsOf(persisted[1])).toEqual([user, tool, reply]);
+	});
+
+	it("keeps Cursor records local-only on persist and repeated SQL resume", async () => {
+		const client = new SQL("sqlite::memory:");
+		try {
+			const storage = await SqlSessionStorage.create({ client });
+			const store = newStore(storage.blobTier);
+			const tool = record("tool", "t", 4_000);
+			const line = JSON.stringify(prepareEntryForPersistence(cursorEntry("a1", [tool]), store));
+			const sessionPath = "/sessions/cursor.jsonl";
+			expect(isBlobRef(recordsOf(JSON.parse(line) as FileEntry)?.[0] ?? "")).toBe(true);
+			await storage.writeText(sessionPath, `${line}\n`);
+			await storage.drain();
+			expect(await client.unsafe("SELECT sha256 FROM omp_session_files_blobs")).toEqual([]);
+
+			for (let resume = 0; resume < 2; resume++) {
+				const entries = [JSON.parse(line) as FileEntry];
+				await resolveBlobRefsInEntries(entries, store, sessionPath);
+				expect(recordsOf(entries[0])).toEqual([tool]);
+			}
+			await storage.drain();
+			expect(await client.unsafe("SELECT sha256 FROM omp_session_files_blobs")).toEqual([]);
+			expect(await client.unsafe("SELECT path, sha256 FROM omp_session_files_refs")).toEqual([]);
+		} finally {
+			await client.end();
+		}
 	});
 
 	it("drops the payload of a turn whose record blob is gone instead of replaying the ref", () => {

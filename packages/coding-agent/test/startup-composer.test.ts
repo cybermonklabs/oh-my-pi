@@ -72,14 +72,21 @@ describe("guarded prepaint shutdown", () => {
 				import { beginStartupComposer } from "@oh-my-pi/pi-coding-agent/modes/startup-composer";
 				import { takeStartupComposerLease } from "@oh-my-pi/pi-coding-agent/modes/startup-frame";
 				import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
+				import { register } from "@oh-my-pi/pi-utils/postmortem";
 				const term = memoryTerminal({ columns: 80, rows: 24 });
 				beginStartupComposer({ driver: term.options, cache: false });
 				await takeStartupComposerLease().ready;
 				if (!term.options.stdin.isRaw) throw new Error("prepaint did not claim the terminal");
-				process.on("exit", () => fs.writeSync(1, JSON.stringify({ raw: term.options.stdin.isRaw })));
+				let cleaned = false;
+				register("startup-exit-probe", async () => {
+					await Promise.resolve();
+					cleaned = true;
+				});
+				process.on("exit", () => fs.writeSync(1, JSON.stringify({ raw: term.options.stdin.isRaw, cleaned })));
 				await withHostGuard(async () => {
 					try { process.exit(99); } catch (error) { if (!(error instanceof ExtensionExitError)) throw error; }
 					term.feed(${JSON.stringify(input)});
+					await Promise.withResolvers<never>().promise;
 				});
 				throw new Error("startup interrupt did not exit");`,
 			],
@@ -91,7 +98,7 @@ describe("guarded prepaint shutdown", () => {
 			new Response(child.stderr).text(),
 		]);
 		expect(status, stderr).toBe(code);
-		expect(JSON.parse(stdout)).toEqual({ raw: false });
+		expect(JSON.parse(stdout)).toEqual({ raw: false, cleaned: true });
 	});
 });
 

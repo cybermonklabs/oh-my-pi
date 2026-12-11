@@ -18,7 +18,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { isEnoent } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
-import { createFakeRedis } from "../helpers/session-dirs-2";
+import { createFakeRedis } from "../helpers/fake-redis";
 
 const sessionId = "purge-order-session";
 const marker = "delete-me-marker";
@@ -76,8 +76,9 @@ function failOnceRemoveBackend(sessionPath: string, initial: string): SessionSto
 	return {
 		init: () => Promise.resolve(),
 		loadIndex: () => Promise.resolve([{ path: sessionPath, size: Buffer.byteLength(content), mtimeMs: 1 }]),
-		readFull: target => Promise.resolve(target === sessionPath && content !== "" ? content : null),
-		readSlices: () => Promise.resolve(["", ""]),
+		readFull: target =>
+			Promise.resolve(target === sessionPath && content !== "" ? { text: content, title: undefined } : null),
+		readSlices: () => Promise.resolve(["", "", undefined]),
 		writeFull: unexpected,
 		append: unexpected,
 		updateSessionTitle: unexpected,

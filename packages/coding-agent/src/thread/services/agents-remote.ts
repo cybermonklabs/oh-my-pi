@@ -12,11 +12,28 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import type { AgentAwaitsApi } from "../../registry/agent-awaits";
 import type { AgentLifecycleApi, PersistedSubagentReviverFactory } from "../../registry/agent-lifecycle";
-import type { AgentRegistryApi, RegistryEvent, RegistryListener } from "../../registry/agent-registry";
+import type {
+	AgentRef,
+	AgentRegistryApi,
+	RegisterInput,
+	RegistryEvent,
+	RegistryListener,
+} from "../../registry/agent-registry";
 import type { IrcBusApi } from "../../irc/bus";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import { type RemoteObject, remoteClass } from "../rpc";
 import type { AgentLifecycleProtocol, AgentRegistryProtocol, IrcBusProtocol } from "./agents-protocol";
+
+/**
+ * No storage instance crosses the RPC: none encodes (RpcEncodeError, file
+ * storage included). Main's side records file storage for every ref a worker
+ * registers, since a worker run is always file-backed (see serveRegistry).
+ */
+function withoutStorage(input: RegisterInput): RegisterInput {
+	if (input.storage === undefined) return input;
+	const { storage: _storage, ...wire } = input;
+	return wire;
+}
 
 /** Local listeners fed by one lazily opened remote subscription. */
 class ForwardedListeners<A extends unknown[]> {
@@ -78,8 +95,6 @@ export class RemoteAgentAwaits
 /** Worker proxy of main's {@link AgentRegistryApi}. */
 export class RemoteAgentRegistry
 	extends remoteClass<AgentRegistryProtocol>()({
-		register: "callSync",
-		registerIfAvailable: "callSync",
 		reopen: "callSync",
 		reserveLaunch: "callSync",
 		releaseLaunch: "callSync",
@@ -107,6 +122,13 @@ export class RemoteAgentRegistry
 		this.#remote = remote;
 		this.awaits = new RemoteAgentAwaits(remote);
 		this.#listeners = new ForwardedListeners("agent-registry", forward => remote.callSync("subscribe", forward));
+	}
+	register(input: RegisterInput): AgentRef {
+		return this.#remote.callSync("register", withoutStorage(input));
+	}
+
+	registerIfAvailable(input: RegisterInput, expected: AgentRef | null): AgentRef | undefined {
+		return this.#remote.callSync("registerIfAvailable", withoutStorage(input), expected);
 	}
 
 	/** Subscribes on the session's own thread view and reports each transition to main in order. */

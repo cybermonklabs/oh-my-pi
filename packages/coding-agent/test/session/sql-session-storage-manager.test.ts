@@ -12,6 +12,7 @@ import {
 	type SqlSessionStorageAdapter,
 	SqlSessionStorage,
 	type SqlSessionStorageClient,
+	type SqlSessionStorageReservedConnection,
 	type SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { SQL } from "bun";
@@ -45,6 +46,15 @@ class HeldSqlClient implements SqlSessionStorageClient {
 		return this.#client.transaction(transaction =>
 			callback({ unsafe: (query, values) => this.#run(transaction, query, values) }),
 		);
+	}
+
+	async reserve(): Promise<SqlSessionStorageReservedConnection> {
+		const reserved = await this.#client.reserve();
+		return {
+			unsafe: (query, values) => this.#run(reserved, query, values),
+			release: () => reserved.release(),
+			close: () => reserved.close(),
+		};
 	}
 
 	#run(executor: SqlSessionStorageTransaction, query: string, values?: unknown[]) {
@@ -213,7 +223,8 @@ async function openHeldSession(adapter: SqlSessionStorageAdapter, url: string) {
 	const raw = new SQL(url);
 	const table = `omp_rewrite_${Bun.randomUUIDv7().replaceAll("-", "").slice(-12)}`;
 	const client = new HeldSqlClient(raw);
-	client.holdQueryPrefix = `INSERT INTO ${table} (path, content, mtime_ms, title,`;
+	const tableSql = adapter === "postgres" ? `"public".${table}` : table;
+	client.holdQueryPrefix = `INSERT INTO ${tableSql} (path, content, mtime_ms, title,`;
 	const close = async (): Promise<void> => {
 		client.allowReplace.resolve();
 		if (adapter !== "sqlite") {
@@ -240,8 +251,10 @@ async function openHeldSession(adapter: SqlSessionStorageAdapter, url: string) {
 			sessionFile,
 			failures,
 			/** A full write of the table's rows, stated against a size or not; an append never runs it. */
-			fullWrite: new RegExp(`^INSERT INTO ${table} \\(path, content, mtime_ms, title,`),
-			append: new RegExp(`^(?:WITH s AS \\()?INSERT INTO ${table} \\(path, content, mtime_ms, byte_len\\) VALUES`),
+			fullWrite: new RegExp(`^INSERT INTO ${tableSql} \\(path, content, mtime_ms, title,`),
+			append: new RegExp(
+				`^(?:WITH s AS \\()?INSERT INTO ${tableSql} \\(path, content, mtime_ms, byte_len\\) VALUES`,
+			),
 			/**
 			 * Edit an entry in place and start `rewriteEntries()` (as `#markPendingRetryErrors` does); once its full write
 			 * is held at the store, record {@link WAITING_ENTRY}. Returns the rewrite, its rejection swallowed.

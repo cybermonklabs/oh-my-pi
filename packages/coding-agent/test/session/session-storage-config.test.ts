@@ -6,7 +6,10 @@
  * without a storage argument read and write the same table.
  */
 
+import { SQL } from "bun";
+import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Usage } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -19,6 +22,18 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-storage-config";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
+
+/** The tables of the SQLite file at `databasePath`: none until a store's open has run its DDL. */
+function sqliteTables(databasePath: string): string[] {
+	if (!fs.existsSync(databasePath)) return [];
+	const db = new Database(databasePath, { readonly: true });
+	try {
+		const rows = db.query("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all();
+		return (rows as Array<{ name: string }>).map(row => row.name);
+	} finally {
+		db.close();
+	}
+}
 
 const tempDirs: TempDir[] = [];
 
@@ -55,8 +70,105 @@ async function rejection(promise: Promise<unknown>): Promise<SessionStorageConfi
 	throw new Error("expected resolveSessionStorage to reject");
 }
 
+const servers: Array<{ stop(closeActiveConnections?: boolean): void }> = [];
+
+/** A connection URL for a fake server, with a password that no refusal may echo. */
+function fakeServerUrl(scheme: string, port: number, query = ""): string {
+	const url = new URL(`${scheme}://127.0.0.1:${port}/sessions${query}`);
+	url.username = "app";
+	url.password = "hunter2";
+	return url.href;
+}
+
+/**
+ * A PostgreSQL server that answers each connection's startup message with one
+ * FATAL `ErrorResponse` carrying `sqlState`, as a server that is starting up,
+ * has no connection slot left, or refuses a password answers, and closes it.
+ * Returns a connection URL for it.
+ */
+function refusingPostgres(sqlState: string, message: string): string {
+	const fields = new TextEncoder().encode(`SFATAL\0VFATAL\0C${sqlState}\0M${message}\0\0`);
+	const response = new Uint8Array(5 + fields.length);
+	response[0] = 0x45; // 'E': ErrorResponse, then a length that counts itself
+	new DataView(response.buffer).setInt32(1, 4 + fields.length);
+	response.set(fields, 5);
+	const server = Bun.listen({
+		hostname: "127.0.0.1",
+		port: 0,
+		socket: {
+			data(socket) {
+				socket.write(response);
+				socket.end();
+			},
+		},
+	});
+	servers.push(server);
+	return fakeServerUrl("postgres", server.port, "?sslmode=disable");
+}
+
+/** One MySQL protocol packet: a three-byte little-endian payload length, the sequence id, the payload. */
+function mysqlPacket(sequence: number, payload: Uint8Array): Uint8Array {
+	const packet = new Uint8Array(4 + payload.length);
+	packet.set([payload.length & 0xff, (payload.length >>> 8) & 0xff, (payload.length >>> 16) & 0xff, sequence]);
+	packet.set(payload, 4);
+	return packet;
+}
+
+/**
+ * A MySQL server that sends its handshake and answers the client's reply with
+ * one `ERR` packet carrying `errno` and `sqlState`, as a server that refuses a
+ * login or has no connection left answers, and closes the connection. Returns
+ * a connection URL for it.
+ */
+function refusingMysql(errno: number, sqlState: string, message: string): string {
+	const text = new TextEncoder();
+	// CLIENT_PROTOCOL_41 (which puts the SQLSTATE in an ERR packet), SECURE_CONNECTION and PLUGIN_AUTH among them.
+	const capabilities = 0x81bff7ff;
+	const handshake = Uint8Array.from([
+		10, // protocol version
+		...text.encode("8.0.36\0"),
+		// connection id
+		1,
+		0,
+		0,
+		0,
+		...text.encode("abcdefgh\0"), // auth data, first 8 bytes, and a filler
+		// capabilities, low half
+		capabilities & 0xff,
+		(capabilities >>> 8) & 0xff,
+		0x21, // character set
+		// status
+		2,
+		0,
+		// capabilities, high half
+		(capabilities >>> 16) & 0xff,
+		capabilities >>> 24,
+		21, // auth data length
+		...new Uint8Array(10),
+		...text.encode("ijklmnopqrst\0"), // auth data, the rest
+		...text.encode("mysql_native_password\0"),
+	]);
+	const refusal = Uint8Array.from([0xff, errno & 0xff, errno >>> 8, ...text.encode(`#${sqlState}${message}`)]);
+	const server = Bun.listen({
+		hostname: "127.0.0.1",
+		port: 0,
+		socket: {
+			open(socket) {
+				socket.write(mysqlPacket(0, handshake));
+			},
+			data(socket) {
+				socket.write(mysqlPacket(2, refusal));
+				socket.end();
+			},
+		},
+	});
+	servers.push(server);
+	return fakeServerUrl("mysql", server.port);
+}
+
 afterEach(async () => {
 	setDefaultSessionStorage(new FileSessionStorage());
+	for (const server of servers.splice(0)) server.stop(true);
 	await Promise.all(tempDirs.splice(0).map(dir => dir.remove()));
 });
 
@@ -215,8 +327,157 @@ describe("resolveSessionStorage", () => {
 		);
 		// The driver names the failure (`ERR_POSTGRES_CONNECTION_REFUSED` on Bun 1.4,
 		// `…_CLOSED` on 1.3); the contract is that its error reaches the user, not
-		// which code the connect attempt happened to fail with.
-		expect(error.message).toMatch(/ERR_POSTGRES_CONNECTION_\w+/);
+		// which code the connect attempt happened to fail with. No server answered,
+		// so the code stands alone in the parenthesis, with no SQLSTATE beside it.
+		expect(error.message).toMatch(/ \(ERR_POSTGRES_CONNECTION_[A-Z_]+\)$/);
 		expect(error.message).not.toContain("hunter2");
+	});
+
+	it.each([
+		["57P03", "the database system is starting up"],
+		["53300", "sorry, too many clients already"],
+		["28P01", 'password authentication failed for user "app"'],
+	])("names the SQLSTATE %s a PostgreSQL server refused with, beside the driver's code", async (sqlState, message) => {
+		const dsnFile = await writeDsnFile(refusingPostgres(sqlState, message));
+		const error = await rejection(
+			resolveSessionStorage({
+				settings: Settings.isolated(),
+				env: { OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: dsnFile },
+			}),
+		);
+		// A connection error has no SQLSTATE (the test above); a server's refusal does, and every one
+		// has the same code, so the SQLSTATE is what tells "starting up" from "wrong password".
+		expect(error.message).toBe(
+			`OMP_SESSION_SQL_DSN_FILE names ${dsnFile}, but the session database could not be opened: ${message} (ERR_POSTGRES_SERVER_ERROR ${sqlState})`,
+		);
+		expect(error.message).not.toContain("hunter2");
+	});
+
+	it.each([
+		[1045, "28000", "Access denied for user 'app'@'localhost' (using password: YES)"],
+		[1040, "08004", "Too many connections"],
+	])(
+		"names the SQLSTATE of a MySQL server's refusal (error %d) beside the driver's code",
+		async (errno, sqlState, message) => {
+			const dsnFile = await writeDsnFile(refusingMysql(errno, sqlState, message));
+			const error = await rejection(
+				resolveSessionStorage({
+					settings: Settings.isolated(),
+					env: { OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: dsnFile },
+				}),
+			);
+			expect(error.message).toBe(
+				`OMP_SESSION_SQL_DSN_FILE names ${dsnFile}, but the session database could not be opened: ${message} (ERR_MYSQL_SERVER_ERROR ${sqlState})`,
+			);
+			expect(error.message).not.toContain("hunter2");
+		},
+	);
+});
+
+// `openOnFirstUse` (a `--no-session` run): the configuration is checked at once,
+// the database is not touched until something first uses the store.
+describe("resolveSessionStorage with openOnFirstUse", () => {
+	it("resolves an unreachable database without touching it, and the first use refuses as a start-up would", async () => {
+		const dsnFile = await writeDsnFile("postgres://user:hunter2@127.0.0.1:1/sessions");
+		const storage = await resolveSessionStorage({
+			settings: Settings.isolated(),
+			env: { OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: dsnFile },
+			openOnFirstUse: true,
+		});
+		expect(storage).toBeInstanceOf(SqlSessionStorage);
+
+		const error = await rejection(storage.refresh?.() ?? Promise.resolve());
+		expect(error.message).toStartWith(
+			`OMP_SESSION_SQL_DSN_FILE names ${dsnFile}, but the session database could not be opened: `,
+		);
+		expect(error.message).toMatch(/ \(ERR_POSTGRES_CONNECTION_[A-Z_]+\)$/);
+		expect(error.message).not.toContain("hunter2");
+	});
+
+	it("tries the database again at the next use after a failed open: the first use fails behind another connection's write lock, the next opens it", async () => {
+		const dir = makeTempDir("@pi-session-storage-first-use-retry-");
+		const databasePath = path.join(dir, "sessions.db");
+		const dsnFile = await writeDsnFile(`sqlite://${databasePath}\n`);
+		const storage = await resolveSessionStorage({
+			settings: Settings.isolated(),
+			env: { OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: dsnFile },
+			openOnFirstUse: true,
+		});
+		// An exclusive transaction keeps the open from taking the write lock that making the tables needs.
+		const holder = new Database(databasePath, { create: true });
+		holder.run("BEGIN EXCLUSIVE");
+		let released = false;
+		try {
+			const first = await rejection(storage.writeText("/sessions/p/a.jsonl", "first\n"));
+			expect(first.message).toStartWith(
+				`OMP_SESSION_SQL_DSN_FILE names ${dsnFile}, but the session database could not be opened: `,
+			);
+			holder.run("ROLLBACK");
+			released = true;
+			// The failed open made no table (read once the lock is gone: a reader waits behind an exclusive one).
+			expect(sqliteTables(databasePath)).toEqual([]);
+
+			// The failed open is not kept: this use opens the database, and its write lands.
+			await storage.writeText("/sessions/p/a.jsonl", "second\n");
+			await storage.drain();
+			expect(sqliteTables(databasePath)).toContain("omp_session_files");
+			expect(await storage.readText("/sessions/p/a.jsonl")).toBe("second\n");
+		} finally {
+			if (!released) holder.run("ROLLBACK");
+			holder.close();
+		}
+	}, 30_000);
+
+	it("still refuses every configuration fault at once", async () => {
+		const missing = path.join(makeTempDir("@pi-session-storage-missing-"), "does-not-exist");
+		const blank = await writeDsnFile("  \n");
+		const unparsable = await writeDsnFile("host=127.0.0.1 password=hunter2");
+		const cases: Array<[NodeJS.ProcessEnv, string]> = [
+			[{ OMP_SESSION_STORAGE: "launch-probe" }, 'OMP_SESSION_STORAGE is "launch-probe"; expected "file" or "sql"'],
+			[{ OMP_SESSION_STORAGE: "sql" }, "session storage is sql but no connection-string file is named"],
+			[
+				{ OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: missing },
+				`names ${missing}, which could not be read`,
+			],
+			[{ OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: blank }, `names ${blank}, which is empty`],
+			[
+				{ OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: unparsable },
+				"but its contents are not a connection URL the database driver accepts",
+			],
+		];
+		for (const [env, expected] of cases) {
+			const error = await rejection(
+				resolveSessionStorage({ settings: Settings.isolated(), env, openOnFirstUse: true }),
+			);
+			expect(error.message).toContain(expected);
+		}
+	});
+
+	it("opens the database at its first use and keeps what was written before it", async () => {
+		const dir = makeTempDir("@pi-session-storage-first-use-");
+		const databasePath = path.join(dir, "sessions.db");
+		const dsnFile = await writeDsnFile(`sqlite://${databasePath}\n`);
+		const storage = await resolveSessionStorage({
+			settings: Settings.isolated(),
+			env: { OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: dsnFile },
+			openOnFirstUse: true,
+		});
+		// Nothing ran on the database yet: no table is made. (Bun's SQLite client
+		// may create the empty file when the client is made; that runs no statement.)
+		expect(sqliteTables(databasePath)).toEqual([]);
+
+		// A synchronous write is the first use; it lands once the deferred open has made the tables.
+		storage.writeTextSync("/sessions/p/a.jsonl", '{"type":"session","id":"a"}\n');
+		await storage.drain();
+		expect(await storage.readText("/sessions/p/a.jsonl")).toBe('{"type":"session","id":"a"}\n');
+
+		// Another client sees the row, so it is in the database and not only in this process's view.
+		const otherClient = new SQL(`sqlite://${databasePath}`);
+		try {
+			const other = await SqlSessionStorage.create({ client: otherClient });
+			expect(other.existsSync("/sessions/p/a.jsonl")).toBe(true);
+		} finally {
+			await otherClient.end();
+		}
 	});
 });
