@@ -2223,9 +2223,7 @@ export class Agent {
 			try {
 				listener();
 			} catch (err) {
-				logger.warn("Agent queue listener threw", {
-					error: err instanceof Error ? err.message : String(err),
-				});
+				logger.warn("Agent queue listener threw", { error: err });
 			}
 		}
 	}
@@ -2236,9 +2234,7 @@ export class Agent {
 			try {
 				listener(paused);
 			} catch (err) {
-				logger.warn("Agent pause listener threw", {
-					error: err instanceof Error ? err.message : String(err),
-				});
+				logger.warn("Agent pause listener threw", { error: err });
 			}
 		}
 	}
@@ -3628,15 +3624,11 @@ export class Agent {
 				const result = listener(e) as unknown;
 				if (isPromise(result)) {
 					result.catch(err => {
-						logger.warn("Agent listener rejected", {
-							error: err instanceof Error ? err.message : String(err),
-						});
+						logger.warn("Agent listener rejected", { error: err });
 					});
 				}
 			} catch (err) {
-				logger.warn("Agent listener threw", {
-					error: err instanceof Error ? err.message : String(err),
-				});
+				logger.warn("Agent listener threw", { error: err });
 			}
 		}
 	}
