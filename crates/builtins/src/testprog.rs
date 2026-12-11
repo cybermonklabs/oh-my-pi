@@ -54,6 +54,21 @@ fn linger() {
 }
 
 /// Kills and reaps the child [`LINGER`] made.
+#[cfg(all(
+	target_os = "linux",
+	any(
+		feature = "util.column",
+		feature = "util.date",
+		feature = "util.df",
+		feature = "util.du",
+		feature = "util.env",
+		feature = "util.fold",
+		feature = "util.grep",
+		feature = "util.sed",
+		feature = "util.sort",
+		feature = "util.uniq"
+	)
+))]
 pub(crate) fn end_lingering() {
 	if let Some(pid) = LINGERING.take() {
 		// SAFETY: `pid` is this thread's own child, not yet reaped.

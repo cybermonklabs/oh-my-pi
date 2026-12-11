@@ -526,9 +526,10 @@ fn a_locale_missing_a_category_leaves_the_utilities_in_c() {
 			if left.file_name() == keep {
 				continue;
 			}
-			match left.file_type().unwrap().is_dir() {
-				true => fs::remove_dir_all(left.path()).unwrap(),
-				false => fs::remove_file(left.path()).unwrap(),
+			if left.file_type().unwrap().is_dir() {
+				fs::remove_dir_all(left.path()).unwrap();
+			} else {
+				fs::remove_file(left.path()).unwrap();
 			}
 		}
 		true
@@ -642,10 +643,14 @@ fn assert_no_task_has_children(mut read: impl FnMut(&Path) -> std::io::Result<St
 		for name in &before {
 			match read(&Path::new("/proc/self/task").join(name)) {
 				Ok(children) => {
-					assert!(children.trim().is_empty(), "children left behind by {name:?}: {children}");
+					assert!(
+						children.trim().is_empty(),
+						"children left behind by {}: {children}",
+						Path::new(name).display()
+					);
 				},
-				Err(error) if error.kind() == std::io::ErrorKind::NotFound => every_task_read = false,
-				Err(error) => panic!("the children of task {name:?}: {error:?}"),
+				Err(error) if task_has_gone(&error) => every_task_read = false,
+				Err(error) => panic!("the children of task {}: {error:?}", Path::new(name).display()),
 			}
 		}
 		let after = list();
@@ -657,6 +662,110 @@ fn assert_no_task_has_children(mut read: impl FnMut(&Path) -> std::io::Result<St
 		std::thread::yield_now();
 	}
 	panic!("this process's task list did not hold still for two passes in {MAX_PASSES} passes");
+}
+
+/// Whether reading a task's `children` failed because the task has gone:
+/// `ENOENT` on Linux, which no longer finds its directory, or `ESRCH` on
+/// gVisor, which answers so for a task it has destroyed (`taskInode.Lookup`
+/// and `newTaskInode` in `pkg/sentry/fsimpl/proc/task.go`).
+#[cfg(target_os = "linux")]
+fn task_has_gone(error: &std::io::Error) -> bool {
+	error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
+}
+
+/// [`assert_no_task_has_children`] reads a task that has gone as gone, as
+/// Linux reports it (`ENOENT`) and as gVisor does (`ESRCH`), without losing
+/// the check: a pass in which a task has gone is void, so a child listed in
+/// that same pass is still reported. Any other error reading a task's
+/// children is a failure that names the error.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_task_that_has_gone_is_read_as_gone_on_either_kernel() {
+	if !crate::own_process::own_process() {
+		return;
+	}
+	let why_of = |caught: Box<dyn std::any::Any + Send>| {
+		caught
+			.downcast_ref::<String>()
+			.cloned()
+			.or_else(|| caught.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+			.unwrap_or_default()
+	};
+	for gone in [libc::ENOENT, libc::ESRCH] {
+		// With nothing left behind, the walk ends: the task that has gone
+		// voids its pass, and the passes after it read every task.
+		let mut first = true;
+		assert_no_task_has_children(|task| {
+			if std::mem::take(&mut first) {
+				return Err(std::io::Error::from_raw_os_error(gone));
+			}
+			fs::read_to_string(task.join("children"))
+		});
+		// And a child listed in the same pass is still reported, so reading a
+		// task as gone cannot be a way of passing the check.
+		let left = std::panic::catch_unwind(|| {
+			let mut first = true;
+			assert_no_task_has_children(|_| {
+				if std::mem::take(&mut first) {
+					return Err(std::io::Error::from_raw_os_error(gone));
+				}
+				Ok("4242 ".to_owned())
+			});
+		});
+		let why = left.err().map_or_default(why_of);
+		assert!(
+			why.contains("children left behind"),
+			"a child listed in the pass of a task that has gone ({gone}) was not reported: {why:?}"
+		);
+	}
+	// A pass in which a task has gone proves nothing, because a child can be
+	// invisible to it: it moves from a task the pass has not read to one it
+	// has. Such a pass must not count towards the two the walk ends on. Here
+	// the first task of each of the first two passes has gone and nothing is
+	// listed anywhere; from the third pass on a child is listed. A walk that
+	// counted those two passes would have returned before the child showed.
+	for gone in [libc::ENOENT, libc::ESRCH] {
+		let first_task = {
+			let mut names: Vec<std::ffi::OsString> = fs::read_dir("/proc/self/task")
+				.unwrap()
+				.map(|task| task.unwrap().file_name())
+				.collect();
+			names.sort();
+			names.remove(0)
+		};
+		let left = std::panic::catch_unwind(|| {
+			let mut pass = 0_usize;
+			assert_no_task_has_children(|task| {
+				let starts_a_pass = task.file_name() == Some(first_task.as_os_str());
+				if starts_a_pass {
+					pass += 1;
+				}
+				if pass <= 2 {
+					// The pass a task has gone from, with no child anywhere.
+					return if starts_a_pass {
+						Err(std::io::Error::from_raw_os_error(gone))
+					} else {
+						Ok(String::new())
+					};
+				}
+				Ok("4242 ".to_owned())
+			});
+		});
+		let why = left.err().map_or_default(why_of);
+		assert!(
+			why.contains("children left behind"),
+			"the walk ended on two passes a task had gone from ({gone}), before a child showed: \
+			 {why:?}"
+		);
+	}
+	let refused = std::panic::catch_unwind(|| {
+		assert_no_task_has_children(|_| Err(std::io::Error::from_raw_os_error(libc::EACCES)));
+	});
+	let why = refused.err().map_or_default(why_of);
+	assert!(
+		why.contains("the children of task") && why.contains("PermissionDenied"),
+		"a list refused with EACCES was not reported as a failed read naming the error: {why:?}"
+	);
 }
 
 /// [`assert_no_task_has_children`] catches the holder's child before transfer
@@ -842,8 +951,10 @@ fn a_locale_lock_another_thread_holds_does_not_reach_the_lookup() {
 		assert!(!holder.is_finished(), "{ended}");
 		let state = match fs::read_to_string(&stat) {
 			Ok(state) => state,
-			// The thread's directory goes only once the thread has ended.
-			Err(_) if holder.is_finished() => panic!("{ended}"),
+			// The thread's directory goes only once the thread has ended: Linux
+			// then answers ENOENT and gVisor ESRCH (`task_has_gone`). Any other
+			// error is named below.
+			Err(error) if task_has_gone(&error) && holder.is_finished() => panic!("{ended}"),
 			Err(error) => panic!("{stat}: {error}"),
 		};
 		if state.rsplit_once(") ").is_some_and(|(_, rest)| rest.starts_with('S')) {
@@ -1082,15 +1193,48 @@ fn a_group_whose_utility_was_reaped_elsewhere_is_left_alone_before_linux_6_9() {
 	use std::os::fd::FromRawFd as _;
 	use std::os::unix::process::CommandExt as _;
 
+	/// The utility, ended with its group however the test ends: a step that
+	/// failed before the cleanup below left the utility and its member
+	/// running, a `sleep 30` each. The group is signalled only while the
+	/// utility is unreaped, so its number is still the utility's own.
+	struct Utility(std::process::Child);
+	impl std::ops::Deref for Utility {
+		type Target = std::process::Child;
+
+		fn deref(&self) -> &std::process::Child {
+			&self.0
+		}
+	}
+	impl std::ops::DerefMut for Utility {
+		fn deref_mut(&mut self) -> &mut std::process::Child {
+			&mut self.0
+		}
+	}
+	impl Drop for Utility {
+		fn drop(&mut self) {
+			if let (Ok(None), Ok(group @ 1..)) =
+				(self.0.try_wait(), libc::pid_t::try_from(self.0.id()))
+			{
+				// SAFETY: the group this test's own unreaped child leads; a
+				// signal is all it does.
+				unsafe { libc::killpg(group, libc::SIGKILL) };
+			}
+			let _ = self.0.kill();
+			let _ = self.0.wait();
+		}
+	}
+
 	as_linux_6_8();
 	for reaped_elsewhere in [true, false] {
 		// The utility leads its own group and leaves a member in it.
-		let mut utility = Command::new("/bin/sh")
-			.args(["-c", "sleep 30 & echo $!; exec sleep 30"])
-			.process_group(0)
-			.stdout(std::process::Stdio::piped())
-			.spawn()
-			.unwrap();
+		let mut utility = Utility(
+			Command::new("/bin/sh")
+				.args(["-c", "sleep 30 & echo $!; exec sleep 30"])
+				.process_group(0)
+				.stdout(std::process::Stdio::piped())
+				.spawn()
+				.unwrap(),
+		);
 		let number = libc::pid_t::try_from(utility.id()).unwrap();
 		let mut line = String::new();
 		std::io::BufReader::new(utility.stdout.take().unwrap()).read_line(&mut line).unwrap();
@@ -1126,11 +1270,13 @@ fn a_group_whose_utility_was_reaped_elsewhere_is_left_alone_before_linux_6_9() {
 			panic!("the member {member} {why}");
 		}
 		// SAFETY: a handle on this test's own unreaped child, owned from here.
-		let handle = unsafe { libc::syscall(libc::SYS_pidfd_open, number, 0) };
-		let handle = super::ChildHandle(
-			unsafe { std::os::fd::OwnedFd::from_raw_fd(libc::c_int::try_from(handle).unwrap()) },
-			number,
-		);
+		let opened = unsafe { libc::syscall(libc::SYS_pidfd_open, number, 0) };
+		let fd = libc::c_int::try_from(opened).unwrap();
+		assert!(fd >= 0, "pidfd_open of {number}: {}", std::io::Error::last_os_error());
+		// SAFETY: `fd` is the descriptor `pidfd_open` just opened for this test
+		// (not -1, checked above). Nothing else in this process has its number,
+		// so the `OwnedFd` is its one owner and closes it once.
+		let handle = super::ChildHandle(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }, number);
 		if reaped_elsewhere {
 			utility.kill().unwrap();
 			utility.wait().unwrap();
@@ -1216,8 +1362,8 @@ fn a_member_whose_main_thread_exited_is_ended_before_linux_6_9() {
 	let utility = Command::new("/bin/sh").args(["-c", "exec sleep 30"]).process_group(0).spawn().unwrap();
 	let group = libc::pid_t::try_from(utility.id()).unwrap();
 	let mut children = Children { utility, forked: Vec::new() };
-	let member = children.fork_into(group, true);
-	let zombie = children.fork_into(group, false);
+	let member = children.fork_into(group, true, None);
+	let zombie = children.fork_into(group, false, None);
 	// The premise, as `/proc` shows it: both read `Z`, and only the member
 	// has a thread left.
 	let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -1232,9 +1378,13 @@ fn a_member_whose_main_thread_exited_is_ended_before_linux_6_9() {
 	}
 	assert!(!super::live_member(zombie, group), "a true zombie counts as a live member");
 	// SAFETY: a handle on this test's own unreaped child, owned from here.
-	let handle = unsafe { libc::syscall(libc::SYS_pidfd_open, group, 0) };
-	let handle =
-		super::ChildHandle(unsafe { std::os::fd::OwnedFd::from_raw_fd(libc::c_int::try_from(handle).unwrap()) }, group);
+	let opened = unsafe { libc::syscall(libc::SYS_pidfd_open, group, 0) };
+	let fd = libc::c_int::try_from(opened).unwrap();
+	assert!(fd >= 0, "pidfd_open of {group}: {}", std::io::Error::last_os_error());
+	// SAFETY: `fd` is the descriptor `pidfd_open` just opened for this test (not
+	// -1, checked above). Nothing else in this process has its number, so the
+	// `OwnedFd` is its one owner and closes it once.
+	let handle = super::ChildHandle(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }, group);
 	handle.end_group();
 	let ended = children.reap_within(member, std::time::Duration::from_secs(2));
 	assert_eq!(children.reap_within(zombie, std::time::Duration::from_secs(2)), Some(0), "the zombie's exit status");
@@ -1242,9 +1392,52 @@ fn a_member_whose_main_thread_exited_is_ended_before_linux_6_9() {
 	assert_eq!(ended, Some(libc::SIGKILL), "the member whose main thread exited outlived end_group");
 }
 
-/// What [`a_member_whose_main_thread_exited_is_ended_before_linux_6_9`]
-/// started: on drop, whatever is not reaped yet is killed and reaped, so a
-/// failure leaves nothing holding the output its own process is read by.
+/// A member whose main thread exited while another of its threads runs
+/// reads as live, and a true zombie as gone, whatever their names: `status`,
+/// where the thread count is read, carries the name on its first line, and a
+/// name that is no UTF-8 (the kernel cuts it at 15 bytes, inside a character
+/// too) must not hide the count. Both are this test's children, named
+/// `\xe8x`, in the group of a stand-in utility.
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[test]
+fn a_member_whose_name_is_no_utf8_is_read() {
+	use std::os::unix::process::CommandExt as _;
+
+	if !crate::own_process::own_process() {
+		return;
+	}
+	let name = c"\xe8x";
+	let utility = Command::new("/bin/sh").args(["-c", "exec sleep 30"]).process_group(0).spawn().unwrap();
+	let group = libc::pid_t::try_from(utility.id()).unwrap();
+	let mut children = Children { utility, forked: Vec::new() };
+	let member = children.fork_into(group, true, Some(name));
+	let zombie = children.fork_into(group, false, Some(name));
+	let named = |number: libc::pid_t| fs::read(format!("/proc/{number}/comm")).ok().as_deref() == Some(&b"\xe8x\n"[..]);
+	// The premise, as `/proc` shows it: both are named so and read `Z`, and
+	// only the member has a thread left.
+	let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+	while !named(member)
+		|| !named(zombie)
+		|| (state_and_threads(member), state_and_threads(zombie)) != ((b'Z', 2), (b'Z', 1))
+	{
+		assert!(
+			std::time::Instant::now() < deadline,
+			"premise: member {:?} named {}, zombie {:?} named {}",
+			state_and_threads(member),
+			named(member),
+			state_and_threads(zombie),
+			named(zombie)
+		);
+		std::thread::sleep(std::time::Duration::from_millis(10));
+	}
+	assert!(super::live_member(member, group), "the member named \\xe8x whose main thread exited reads as gone");
+	assert!(!super::live_member(zombie, group), "the true zombie named \\xe8x reads as live");
+}
+
+/// What [`a_member_whose_main_thread_exited_is_ended_before_linux_6_9`] and
+/// [`a_member_whose_name_is_no_utf8_is_read`] started: on drop, whatever is
+/// not reaped yet is killed and reaped, so a failure leaves nothing holding
+/// the output its own process is read by.
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 struct Children {
 	utility: std::process::Child,
@@ -1255,6 +1448,7 @@ struct Children {
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 impl Children {
 	/// Forks a child of this test into the process group `group`. With
+	/// `name`, the child first names itself so (`PR_SET_NAME`). With
 	/// `main_thread_exits`, the child starts a thread that sleeps and then
 	/// ends its main thread alone with the raw `exit` system call (not
 	/// `exit_group`), which leaves the process as `pthread_exit` would;
@@ -1263,7 +1457,12 @@ impl Children {
 	/// a zombie until this test reaps it. The child makes only
 	/// async-signal-safe calls and `pthread_create`, which glibc's `fork`
 	/// leaves usable, and never returns into this test.
-	fn fork_into(&mut self, group: libc::pid_t, main_thread_exits: bool) -> libc::pid_t {
+	fn fork_into(
+		&mut self,
+		group: libc::pid_t,
+		main_thread_exits: bool,
+		name: Option<&std::ffi::CStr>,
+	) -> libc::pid_t {
 		extern "C" fn sleeper(_: *mut libc::c_void) -> *mut libc::c_void {
 			loop {
 				// SAFETY: `pause` only waits for a signal.
@@ -1278,6 +1477,11 @@ impl Children {
 			unsafe {
 				if libc::setpgid(0, group) != 0 {
 					libc::_exit(3);
+				}
+				if let Some(name) = name
+					&& libc::prctl(libc::PR_SET_NAME, name.as_ptr()) != 0
+				{
+					libc::_exit(6);
 				}
 				if !main_thread_exits {
 					libc::_exit(0);
@@ -1346,10 +1550,13 @@ fn state_and_threads(number: libc::pid_t) -> (u8, u32) {
 		.ok()
 		.and_then(|stat| stat.iter().rposition(|byte| *byte == b')').and_then(|end| stat.get(end + 2).copied()))
 		.unwrap_or(b'?');
-	let threads = fs::read_to_string(format!("/proc/{number}/status"))
+	let threads = fs::read(format!("/proc/{number}/status"))
 		.ok()
 		.and_then(|status| {
-			status.lines().find_map(|line| line.strip_prefix("Threads:")).and_then(|count| count.trim().parse().ok())
+			String::from_utf8_lossy(&status)
+				.lines()
+				.find_map(|line| line.strip_prefix("Threads:"))
+				.and_then(|count| count.trim().parse().ok())
 		})
 		.unwrap_or(0);
 	(state, threads)
@@ -1485,14 +1692,31 @@ fn a_closed_standard_descriptor_never_becomes_the_answer() {
 		// in this process writes to one.
 		let kept: Vec<(i32, i32)> =
 			wanted.iter().map(|standard| (*standard, unsafe { libc::dup(*standard) })).collect();
-		// SAFETY: as above.
+		assert!(
+			kept.iter().all(|&(_, saved)| saved >= 0),
+			"dup of {wanted:?}: {}",
+			std::io::Error::last_os_error()
+		);
 		for (standard, _) in &kept {
+			// SAFETY: no owner in this process holds a standard descriptor. std
+			// opens 0, 1 and 2 before `main` when they are closed, so no file
+			// opened later has one of those numbers, and std's stdin, stdout and
+			// stderr use them without owning them; this process runs only this
+			// test (`own_process`). So closing one breaks no owner's I/O safety,
+			// and `kept` holds an open duplicate of it (checked above), which the
+			// loop below puts back.
 			unsafe { libc::close(*standard) };
 		}
 		let codeset = crate::locale::loaded_codeset(SHELL_ONLY_LOCALE, &env, None);
 		let loadable = crate::locale::locale_loadable(literal, libc::LC_CTYPE_MASK);
-		// SAFETY: as above; every saved descriptor is this test's own.
 		for (standard, saved) in &kept {
+			// SAFETY: `saved` is the open duplicate `dup` made above, and only
+			// `kept` has its number. The query has returned and keeps no
+			// descriptor past its return (`locale.rs` starts no thread and holds
+			// no descriptor in a static), so no owner holds the standard number:
+			// `dup2` puts the duplicate back there and breaks no owner's I/O
+			// safety, and `close` then releases the duplicate, which nothing else
+			// uses.
 			unsafe {
 				libc::dup2(*saved, *standard);
 				libc::close(*saved);
@@ -1529,7 +1753,7 @@ fn a_query_leaves_the_callers_signal_settings_alone() {
 	let env = move |key: &str| (key == "LOCPATH").then(|| shell_path.clone());
 	let blocked = |signal| {
 		let mask = nix::sys::signal::SigSet::thread_get_mask();
-		mask.map(|held| held.contains(signal)).unwrap_or_default()
+		mask.is_ok_and(|held| held.contains(signal))
 	};
 	let mut usr1 = nix::sys::signal::SigSet::empty();
 	usr1.add(nix::sys::signal::SIGUSR1);
@@ -1625,26 +1849,25 @@ fn an_inherited_handler_does_not_run_in_the_child_before_exec() {
 	// SAFETY: reading this process's own number.
 	OWNER.store(unsafe { libc::getpid() }, Ordering::Relaxed);
 	RECORD.store(file.as_raw_fd(), Ordering::Relaxed);
-	// SAFETY: this test has a process of its own (`own_process`); the disposition and
-	// the process group are both put back below. `SA_RESTART` keeps the
-	// storm from turning this process's own calls into `EINTR`.
-	let (kept, ignored, grouped) = unsafe {
+	// SAFETY: this test has a process of its own (`own_process`); the process
+	// group is put back below, and both dispositions are left ignored there.
+	// `SA_RESTART` keeps the storm from turning this process's own calls into
+	// `EINTR`.
+	let grouped = unsafe {
 		let mut catching: libc::sigaction = std::mem::zeroed();
 		catching.sa_sigaction = note_whoever_runs_this as extern "C" fn(libc::c_int) as libc::sighandler_t;
 		catching.sa_flags = libc::SA_RESTART;
 		libc::sigemptyset(&raw mut catching.sa_mask);
-		let mut kept: libc::sigaction = std::mem::zeroed();
-		assert_eq!(libc::sigaction(libc::SIGUSR1, &raw const catching, &raw mut kept), 0);
+		assert_eq!(libc::sigaction(libc::SIGUSR1, &raw const catching, std::ptr::null_mut()), 0);
 		// And one the caller *ignores*, which is its own instruction and
 		// has to reach the utility: a child that put it back to default
 		// would die on the storm's own delivery of it.
-		let ignored = libc::signal(libc::SIGUSR2, libc::SIG_IGN);
-		assert_ne!(ignored, libc::SIG_ERR);
+		assert_ne!(libc::signal(libc::SIGUSR2, libc::SIG_IGN), libc::SIG_ERR);
 		let was = libc::getpgrp();
 		// Its own group, so the storm reaches this test and its children
 		// and nothing else the runner has going.
 		assert_eq!(libc::setpgid(0, 0), 0, "a group of this test's own: {}", std::io::Error::last_os_error());
-		(kept, ignored, was)
+		was
 	};
 	let storming = std::sync::Arc::new(AtomicBool::new(true));
 	let until = std::sync::Arc::clone(&storming);
@@ -1711,18 +1934,28 @@ fn an_inherited_handler_does_not_run_in_the_child_before_exec() {
 	);
 	crate::testprog::write(&raises, &script);
 	let ignoring = crate::locale::codeset_from_utility_for_test(&raises, "C.UTF-8", &|_| None);
-	// SAFETY: putting back what this test changed, before it can fail.
+	// Both numbers stay ignored from here, rather than going back to what
+	// they were: a signal of the storm above can still be queued for the
+	// process, waiting for a thread that can take it to run, and where what
+	// they were is the default action — which is what this process inherits
+	// unless its caller ignored the number — that signal would end this
+	// process in the middle of the assertions below. Setting SIG_IGN discards
+	// a pending one as well, and nothing later sees the disposition: this
+	// process runs only this test.
+	// SAFETY: the dispositions and the group are this process's own.
 	unsafe {
-		libc::sigaction(libc::SIGUSR1, &raw const kept, std::ptr::null_mut());
-		libc::signal(libc::SIGUSR2, ignored);
+		libc::signal(libc::SIGUSR1, libc::SIG_IGN);
+		libc::signal(libc::SIGUSR2, libc::SIG_IGN);
 		libc::setpgid(0, grouped);
 	}
-	let ran: Vec<i32> = fs::read(&record)
-		.unwrap()
-		.chunks_exact(4)
-		.map(|number| i32::from_ne_bytes(number.try_into().unwrap()))
-		.collect();
-	assert!(ran.is_empty(), "the handler ran in the child before its `execve`: {ran:?}");
+	let written = fs::read(&record).unwrap();
+	let (numbers, partial) = written.as_chunks::<4>();
+	let ran: Vec<i32> = numbers.iter().map(|number| i32::from_ne_bytes(*number)).collect();
+	// Only the handler writes the record, so a part of a number is a run too.
+	assert!(
+		ran.is_empty() && partial.is_empty(),
+		"the handler ran in the child before its `execve`: {ran:?}, and part of one: {partial:?}"
+	);
 	assert!(taken.is_some(), "no query took the signal before its `execve`, so nothing was proved: {last}");
 	assert!(
 		died_ignoring.is_none(),

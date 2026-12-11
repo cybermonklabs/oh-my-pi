@@ -42,21 +42,26 @@ mod stdio;
 	feature = "util.uniq"
 ))]
 mod locale;
-/// Writes locale test programs from a child, so no fork holds them busy.
+/// Writes test programs from a child, so no fork holds them busy.
 #[cfg(all(
 	test,
-	target_os = "linux",
 	any(
-		feature = "util.column",
-		feature = "util.date",
-		feature = "util.df",
-		feature = "util.du",
-		feature = "util.env",
-		feature = "util.fold",
-		feature = "util.grep",
-		feature = "util.sed",
-		feature = "util.sort",
-		feature = "util.uniq"
+		all(unix, feature = "util.rsync"),
+		all(
+			target_os = "linux",
+			any(
+				feature = "util.column",
+				feature = "util.date",
+				feature = "util.df",
+				feature = "util.du",
+				feature = "util.env",
+				feature = "util.fold",
+				feature = "util.grep",
+				feature = "util.sed",
+				feature = "util.sort",
+				feature = "util.uniq"
+			)
+		)
 	)
 ))]
 mod testprog;
