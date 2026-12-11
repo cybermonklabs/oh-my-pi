@@ -24,6 +24,40 @@ export const DAEMON_RUNTIME_DIR_ENV = "OMP_DAEMON_RUNTIME_DIR";
 /** Optional environment key overriding last-client shutdown grace. */
 export const DAEMON_IDLE_GRACE_ENV = "OMP_DAEMON_IDLE_GRACE_MS";
 
+/** Time for a disconnected browser consumer to reconnect and retake its leases. */
+export const DAEMON_RESUME_LEASE_GRACE_MS = 15_000;
+
+/** Creation-only idle policy for connection-leased daemons. Other daemons keep their existing lifetime. */
+export interface DaemonLeasePolicy {
+	hold: "leases";
+	idleMs: number;
+	onIdle: "stop";
+}
+
+/** Find or start a daemon and take one connection-owned lease. */
+export interface DaemonOpenRequest {
+	spec: DaemonSpec;
+	owner?: string;
+	replace?: boolean;
+	awaitReady?: boolean;
+	lease?: boolean;
+	policy?: DaemonLeasePolicy;
+	/** Retake/adopt only this launch; never create or lease its replacement. */
+	id?: string;
+	startedAt?: number;
+	generation?: number;
+}
+
+export interface DaemonOpenResult {
+	op: "open";
+	daemon: DaemonSnapshot;
+	/** Broker-local launch counter, paired with daemon.id to fence retakes across explicit restart. */
+	generation: number;
+	lease?: string;
+	created: boolean;
+	readyTimedOut: boolean;
+}
+
 /** Signals accepted by daemon input operations. */
 export type DaemonSignal = "SIGINT" | "SIGTERM" | "SIGHUP" | "SIGQUIT" | "SIGKILL";
 
@@ -38,6 +72,8 @@ export type DaemonOperation =
 			/** `false` answers once the process launches; follow with a `wait` for readiness. Legacy brokers ignore it and wait. */
 			awaitReady?: boolean;
 	  }
+	| ({ op: "open" } & DaemonOpenRequest)
+	| { op: "release"; lease: string }
 	| { op: "list" }
 	| {
 			op: "logs";
@@ -59,6 +95,8 @@ export type DaemonOperation =
 			timeoutMs: number;
 			/** Stop only this generation (`DaemonSnapshot.id`); another one is left running. Legacy brokers ignore it. */
 			id?: string;
+			startedAt?: number;
+			generation?: number;
 	  }
 	| { op: "restart"; name: string }
 	| { op: "mode"; name: string; mode: "persist" | "session" | "detached" }
@@ -81,6 +119,8 @@ export type DaemonRpcResult =
 			 */
 			launchedMsAgo?: number;
 	  }
+	| DaemonOpenResult
+	| { op: "release" }
 	| { op: "list"; daemons: DaemonSnapshot[] }
 	| {
 			op: "logs";
@@ -99,7 +139,7 @@ export type DaemonRpcResult =
 	| { op: "stop"; daemon: DaemonSnapshot }
 	| { op: "restart"; daemon: DaemonSnapshot }
 	| { op: "mode"; daemon: DaemonSnapshot }
-	| { op: "describe"; daemon: DaemonSnapshot; spec: DaemonSpec }
+	| { op: "describe"; daemon: DaemonSnapshot; spec: DaemonSpec; generation?: number }
 	| { op: "cancel"; cancelled: boolean }
 	| { op: "shutdown" };
 
@@ -107,6 +147,8 @@ export type DaemonRpcResult =
 export interface DaemonWireRequest {
 	id: string;
 	token: string;
+	/** This client takes explicit unit leases; absent on pre-lease clients. */
+	unitLeases?: boolean;
 	owners?: string[];
 	detachedOwners?: string[];
 	completionEvents?: boolean;
@@ -272,6 +314,7 @@ export function parseDaemonWireRequest(value: unknown): DaemonWireRequest {
 	return {
 		id: stringValue(source.id, "request.id"),
 		token: stringValue(source.token, "request.token"),
+		unitLeases: source.unitLeases === undefined ? undefined : booleanValue(source.unitLeases, "request.unitLeases"),
 		owners: source.owners === undefined ? undefined : stringArray(source.owners, "request.owners"),
 		detachedOwners:
 			source.detachedOwners === undefined ? undefined : stringArray(source.detachedOwners, "request.detachedOwners"),
@@ -337,6 +380,32 @@ function parseDaemonOperation(value: unknown): DaemonOperation {
 				awaitReady:
 					source.awaitReady === undefined ? undefined : booleanValue(source.awaitReady, "operation.awaitReady"),
 			};
+		case "open": {
+			let policy: DaemonLeasePolicy | undefined;
+			if (source.policy !== undefined) {
+				const value = record(source.policy, "operation.policy");
+				const idleMs = numberValue(value.idleMs, "policy.idleMs");
+				if (value.hold !== "leases" || value.onIdle !== "stop" || idleMs < 0) {
+					throw new Error("lease policy requires hold:leases, onIdle:stop and a non-negative idleMs");
+				}
+				policy = { hold: "leases", idleMs, onIdle: "stop" };
+			}
+			return {
+				op,
+				spec: parseDaemonSpec(source.spec),
+				owner: optionalString(source.owner, "operation.owner"),
+				replace: source.replace === undefined ? undefined : booleanValue(source.replace, "operation.replace"),
+				awaitReady:
+					source.awaitReady === undefined ? undefined : booleanValue(source.awaitReady, "operation.awaitReady"),
+				lease: source.lease === undefined ? undefined : booleanValue(source.lease, "operation.lease"),
+				policy,
+				id: optionalString(source.id, "operation.id"),
+				startedAt: optionalNumber(source.startedAt, "operation.startedAt"),
+				generation: optionalNumber(source.generation, "operation.generation"),
+			};
+		}
+		case "release":
+			return { op, lease: stringValue(source.lease, "operation.lease") };
 		case "logs":
 			return {
 				op,
@@ -376,6 +445,8 @@ function parseDaemonOperation(value: unknown): DaemonOperation {
 				name: stringValue(source.name, "operation.name"),
 				timeoutMs: numberValue(source.timeoutMs, "operation.timeoutMs"),
 				id: optionalString(source.id, "operation.id"),
+				startedAt: optionalNumber(source.startedAt, "operation.startedAt"),
+				generation: optionalNumber(source.generation, "operation.generation"),
 			};
 		case "restart":
 		case "describe":
@@ -406,6 +477,17 @@ export function parseDaemonRpcResult(operation: DaemonOperation, value: unknown)
 				readyTimedOut: booleanValue(source.readyTimedOut, "result.readyTimedOut"),
 				launchedMsAgo: optionalNumber(source.launchedMsAgo, "result.launchedMsAgo"),
 			};
+		case "open":
+			return {
+				op: "open",
+				daemon: parseDaemonSnapshot(source.daemon),
+				generation: numberValue(source.generation, "result.generation"),
+				lease: optionalString(source.lease, "result.lease"),
+				created: booleanValue(source.created, "result.created"),
+				readyTimedOut: booleanValue(source.readyTimedOut, "result.readyTimedOut"),
+			};
+		case "release":
+			return { op: "release" };
 		case "list": {
 			if (!Array.isArray(source.daemons)) throw new Error("result.daemons must be an array");
 			return { op: "list", daemons: source.daemons.map(parseDaemonSnapshot) };
@@ -442,6 +524,9 @@ export function parseDaemonRpcResult(operation: DaemonOperation, value: unknown)
 			return {
 				op: "describe",
 				daemon: parseDaemonSnapshot(source.daemon),
+				...(source.generation === undefined
+					? {}
+					: { generation: numberValue(source.generation, "result.generation") }),
 				spec: parseDaemonSpec(source.spec),
 			};
 		case "cancel":

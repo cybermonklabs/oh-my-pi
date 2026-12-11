@@ -33,7 +33,9 @@
  * data=… temp=… app=… pid=… pid_before=… pid_after=… left_value=… admin=…
  * app_value=…`,
  * then asserts each condition; each leg prints a line for each entry the
- * server lacks, and its case count last.
+ * server lacks, and its case count last. The held-rollback case prints
+ * `left-setting held-rollback leg=… pid_before=… pid_after=… held=…
+ * closed=… error=…` before its assertions.
  */
 import { afterAll, beforeAll, describe, expect, test, vi } from "bun:test";
 import * as os from "node:os";
@@ -53,6 +55,7 @@ import {
 	checkServerLog,
 	LEFT_MARKER,
 	type LeftClient,
+	type LeftError,
 	type LeftRecord,
 	type LeftReservation,
 	type LeftSetting,
@@ -91,6 +94,12 @@ const SETTLE_BOUND_MS = 10_000;
 const HELD_WAIT_MS = 10_000;
 /** How long the row stays held once the append waits: past the left 50 ms statement and 1 ms lock timeouts. */
 const HELD_HOLD_MS = 1000;
+/**
+ * How long the held-rollback case holds the store's ROLLBACK after its work error, from the moment the store sends
+ * it: 500 times the 1 ms `idle_in_transaction_session_timeout` the case leaves, which the server would apply to the
+ * aborted transaction if the error undid the opening's reset of it.
+ */
+const ROLLBACK_HOLD_MS = 500;
 /** A lease heartbeat runs every 500 ms; its row must advance within this. */
 const HEARTBEAT_WAIT_MS = 5000;
 /** How often a wait polls the live server: a database condition gives no event to wait on. */
@@ -130,6 +139,7 @@ const ONLY_REPAIRLESS_CASE = "only repairless connections";
 const NO_RESERVE_CASE = "a PostgreSQL client without reserve()";
 const POOL_OF_ONE_CASE = "a pool of one server connection left without rights";
 const POOL_OF_FOUR_CASE = "a pool of four with three left without rights";
+const HELD_ROLLBACK_CASE = "a work error whose ROLLBACK waits past the left idle_in_transaction_session_timeout";
 
 type Leg = "direct" | "pooled";
 type Rows = Array<Record<string, unknown>>;
@@ -1248,6 +1258,80 @@ describe("SQL session store under a session setting another client left on Postg
 
 		for (const spec of CASES) test(`case ${spec.label}`, () => runCase(spec), CASE_TIMEOUT_MS);
 
+		test(
+			`${HELD_ROLLBACK_CASE}: the move's own EEXIST, on the backend it began on`,
+			async () => {
+				needAdmin();
+				const entry = PG_SESSION_SETTINGS.find(setting => setting.name === "idle_in_transaction_session_timeout");
+				if (!entry) throw new Error("left-setting: PG_SESSION_SETTINGS lacks idle_in_transaction_session_timeout");
+				const tables = caseTables();
+				const setting = leftSetting({ label: entry.name, setting: entry }, tables);
+				// Each ROLLBACK the store sends right after a failed statement, held past the left timeout before it goes.
+				const held: Array<{ failed: LeftError; reservation: LeftReservation }> = [];
+				const harness = leftClient({
+					url: STORE,
+					max: LEG === "direct" ? 1 : 2,
+					entry: HELD_ROLLBACK_CASE,
+					left: () => setting,
+					beforeRollback: async (failed, reservation) => {
+						held.push({ failed, reservation });
+						// A real wait: the timeout it outlasts runs on the server's clock, which no fake timer moves.
+						await Bun.sleep(ROLLBACK_HOLD_MS);
+					},
+				});
+				records.push(harness.record);
+				const seen: number[] = [];
+				try {
+					const primed = await within(harness.prime(), READ_BOUND_MS, "the left statement");
+					const before = LEG === "direct" ? primed : await secondClientRead(setting.value, seen);
+					const dir = path.join(root?.path() ?? os.tmpdir(), tables.table);
+					const src = sessionFile(dir, 1, crypto.randomUUID());
+					const dst = sessionFile(dir, 2, crypto.randomUUID());
+					const other = await SqlSessionStorage.create(storeOptions(harness.client, tables));
+					const mover = await SqlSessionStorage.create(storeOptions(harness.client, tables));
+					// The mover's view holds the directory before the other store writes `dst`, so only the database refuses
+					// the move: its UPDATE meets `dst`'s key (23505) inside the move's transaction.
+					await mover.load({ dirs: [dir] });
+					await mover.writeText(src, transcript(crypto.randomUUID(), "moved onto a taken path"));
+					await other.writeText(dst, transcript(crypto.randomUUID(), "the taken path"));
+					const refused = await within(
+						rejection(mover.renameNoReplace(src, dst)),
+						STEP_BOUND_MS,
+						"move_no_replace",
+					);
+					await settle([other, mover]);
+					const after =
+						LEG === "direct"
+							? await within(harness.readAfter(setting), READ_BOUND_MS, "the after-case read")
+							: await secondClientRead(setting.value, seen);
+					const closed = closedReservations(harness.record);
+					const rollbacks = held.map(({ failed, reservation }) => ({
+						pid: reservation.pid,
+						errno: failed.errno,
+					}));
+					console.log(
+						`left-setting held-rollback leg=${LEG} pid_before=${before.pid} pid_after=${after.pid} ` +
+							`held=${JSON.stringify(rollbacks)} closed=${closed.length} ` +
+							`error=${JSON.stringify(errorText(refused))}`,
+					);
+					// The left timeout is on the backend, the move fails with its own error, and the store's ROLLBACK after
+					// that work error on the backend was held: none of these depends on the savepoint.
+					expect(before.value).toBe("1ms");
+					expect(leftError(refused).code).toBe("EEXIST");
+					expect(rollbacks).toEqual([{ pid: before.pid, errno: "23505" }]);
+					// The backend outlived the held ROLLBACK: the savepoint kept the opening's reset of the timeout.
+					expect({ backend: after.pid }).toEqual({ backend: before.pid });
+					expect(held[0]?.reservation).toMatchObject({ releases: 1, closes: 0 });
+					expect(closed).toEqual([]);
+				} finally {
+					await harness.end().catch(() => undefined);
+					if (LEG === "pooled") await terminate([...harness.record.pids, ...seen]);
+					await dropTables(tables);
+				}
+			},
+			CASE_TIMEOUT_MS,
+		);
+
 		if (LEG === "direct") {
 			const readOnlyDefault = async (
 				label: string,
@@ -1568,6 +1652,7 @@ describe("SQL session store under a session setting another client left on Postg
 	describe("the server-log rule", () => {
 		const fixture = path.join(import.meta.dir, "fixtures", "postgres-settings", "pg16-statement-log.txt");
 		const FIXTURE_MARKER = "/* left-setting-test */";
+		const generatedOpening = pgOpening("write", new Set());
 
 		const load = async () => {
 			const log = await Bun.file(fixture).text();
@@ -1614,6 +1699,50 @@ describe("SQL session store under a session setting another client left on Postg
 				[64, "42704", PG_APPLICATION_NAME],
 			]);
 		});
+
+		test("accepts a combined first message with the previous client's app and records its full generated opening", async () => {
+			const { log, openings } = await load();
+			const combined = log.replace(openings[0] ?? "", `${generatedOpening}; SELECT 1`);
+			const verdict = checkServerLog(combined, new Map([[46, { messages: 3 }]]), [generatedOpening], FIXTURE_MARKER);
+			expect(verdict.flagged).toEqual([]);
+			expect(verdict.counts).toEqual([]);
+			expect(verdict.openings).toEqual([generatedOpening]);
+			expect(verdict.debugPrint).toEqual([]);
+		});
+
+		for (const [name, statement] of [
+			["flags work before an otherwise exact generated opening", `SELECT 1; ${generatedOpening}; SELECT 2`],
+			[
+				"flags a partial generated opening",
+				`${generatedOpening.slice(0, generatedOpening.lastIndexOf("; "))}; SELECT 1`,
+			],
+			["flags an exact generated opening after leading whitespace", ` ${generatedOpening}; SELECT 1`],
+			[
+				"flags an exact generated opening without a space after the delimiter's semicolon",
+				`${generatedOpening};SELECT 1`,
+			],
+			[
+				"flags an exact generated opening with a tab instead of the delimiter's space",
+				`${generatedOpening};\tSELECT 1`,
+			],
+			["flags an exact generated opening without the delimiter's semicolon", `${generatedOpening} SELECT 1`],
+		] as const) {
+			test(name, async () => {
+				const { log, openings, lineOf } = await load();
+				const first = lineOf(/pid=46 .*statement: BEGIN/);
+				const malformed = first.replace(openings[0] ?? "", statement);
+				const verdict = checkServerLog(
+					log.replace(first, malformed),
+					new Map([[46, { messages: 3 }]]),
+					[generatedOpening],
+					FIXTURE_MARKER,
+				);
+				expect(verdict.flagged.map(line => line.line)).toEqual([malformed]);
+				expect(verdict.counts).toEqual([]);
+				expect(verdict.openings).toEqual([]);
+				expect(verdict.debugPrint).toEqual([]);
+			});
+		}
 
 		test("flags another client's statement and a FATAL on store backends, and a count short of the lines", async () => {
 			const { log, openings, lineOf } = await load();
