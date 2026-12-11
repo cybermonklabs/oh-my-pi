@@ -1622,6 +1622,9 @@ const MAX_MCP_INSTRUCTIONS_LENGTH = 4000;
  * `/tan` clone's parent's, a revived task's stored one) carries the commands' catalog when it carries this.
  */
 const TOOL_COMMANDS_PROMPT_HEADING = "# Tool Commands";
+const TOOL_COMMANDS_PROMPT_SECTION = new RegExp(
+	`(?:^|\\n)${TOOL_COMMANDS_PROMPT_HEADING}\\n([\\s\\S]*?)(?=\\n(?:# |⁂ )|$)`,
+);
 /** Built-ins `createTools` force-includes into explicit tool lists; the active set mirrors them. */
 const SESSION_MANAGED_BUILTIN_TOOL_NAMES = ["manage_skill", "learn", "context_notes", "new_context"];
 
@@ -5426,10 +5429,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						: customPrompt.systemPrompt;
 			const inventory = defaultPrompt.inlinedToolInventory;
 			const carriesInventory = inventory !== undefined && blocks.some(block => block.includes(inventory));
-			// Compare the catalog itself: a revived prompt may keep it while an unrelated skill changed block 0.
+			// Compare the whole section: unrelated skills may change block 0, but extra commands must break the match.
+			const catalogSection =
+				defaultPrompt.toolCommandCatalogNames === undefined
+					? undefined
+					: TOOL_COMMANDS_PROMPT_SECTION.exec(defaultPrompt.systemPrompt[0] ?? "")?.[1];
 			const keepsCatalog =
-				defaultPrompt.toolCommandCatalogNames !== undefined &&
-				blocks.some(block => block.includes(toolCommandDocs));
+				catalogSection !== undefined &&
+				blocks.some(block => TOOL_COMMANDS_PROMPT_SECTION.exec(block)?.[1] === catalogSection);
 			return {
 				systemPrompt: withRecallBlock(blocks),
 				// The viewer attributes only default blocks the callback left unchanged.
