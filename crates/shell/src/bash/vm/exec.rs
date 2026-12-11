@@ -3117,7 +3117,10 @@ enum OwnLoop {
 /// waiting break reaches no op of it but through that `Redir`. A `for`'s
 /// `ForNext` just after its `ForIn` runs too: a break in its words waits
 /// for the first word as bash's does, as bash counts the loop before it
-/// expands them.
+/// expands them. The bodies of the substitutions in a `for`'s or
+/// `select`'s words lie in its header too ([`before_blocks`]); the jump
+/// over one is the header's, and the break never runs one: [`start_sub`]
+/// expands each to nothing, as bash runs no command while `breaking`.
 fn own_loop(f: &Frame) -> OwnLoop {
 	let Some(unit) = f.unit.as_deref() else {
 		return OwnLoop::None;
@@ -3137,14 +3140,15 @@ fn own_loop(f: &Frame) -> OwnLoop {
 			_ => OwnLoop::None,
 		};
 	}
-	let Some(&prev) = pc.checked_sub(1).and_then(|at| unit.ops.get(at as usize)) else {
+	let Some(prev_at) = before_blocks(unit, pc) else {
 		return OwnLoop::None;
 	};
+	let prev = unit.ops[prev_at as usize];
 	if op.code == Opcode::ForNext && prev.code == Opcode::ForIn && prev.node == op.node {
 		return OwnLoop::Header;
 	}
 	let node = prev.node;
-	let mut at = pc - 1;
+	let mut at = prev_at;
 	loop {
 		let o = unit.ops[at as usize];
 		if o.node != node {
@@ -3156,7 +3160,7 @@ fn own_loop(f: &Frame) -> OwnLoop {
 			},
 			_ => return OwnLoop::None,
 		}
-		let Some(before) = at.checked_sub(1) else {
+		let Some(before) = before_blocks(unit, at) else {
 			return OwnLoop::None;
 		};
 		at = before;
@@ -3172,7 +3176,7 @@ fn own_loop(f: &Frame) -> OwnLoop {
 			OwnLoop::Test { until: kind == NodeKind::Until }
 		},
 		Some(NodeKind::For | NodeKind::Select)
-			if ours && matches!(op.code, Opcode::Enter | Opcode::ForIn) =>
+			if (ours && matches!(op.code, Opcode::Enter | Opcode::ForIn)) || block_at(unit, pc) =>
 		{
 			OwnLoop::Header
 		},
@@ -3187,6 +3191,39 @@ fn own_loop(f: &Frame) -> OwnLoop {
 		},
 		Some(NodeKind::ArithFor) if ours && op.code == Opcode::BrFail => OwnLoop::ArithTest,
 		_ => OwnLoop::None,
+	}
+}
+
+/// Whether the op at `pc` is the jump over a substitution's body, as
+/// [`ir`] lowers a `$( )`, `${ }`, `${| }` or `<( )` in a word (`block`):
+/// a `Jmp` of node 0 to the op after the body's `SubExit`.
+fn block_at(unit: &Unit, pc: u32) -> bool {
+	unit.ops.get(pc as usize).is_some_and(|op| {
+		op.code == Opcode::Jmp
+			&& op.node == 0
+			&& op.a > pc + 1
+			&& unit
+				.ops
+				.get(op.a as usize - 1)
+				.is_some_and(|end| end.code == Opcode::SubExit && end.node == 0)
+	})
+}
+
+/// The pc of the op before `pc`, past the substitution bodies
+/// ([`block_at`]) that end just before it, an outer body with the bodies
+/// it holds; `None` at the unit's start.
+fn before_blocks(unit: &Unit, pc: u32) -> Option<u32> {
+	let mut at = pc.checked_sub(1)?;
+	loop {
+		let end = unit.ops[at as usize];
+		if end.code != Opcode::SubExit || end.node != 0 {
+			return Some(at);
+		}
+		let after = at + 1;
+		let jump = (0..at)
+			.rev()
+			.find(|&j| block_at(unit, j) && unit.ops[j as usize].a == after)?;
+		at = jump.checked_sub(1)?;
 	}
 }
 
