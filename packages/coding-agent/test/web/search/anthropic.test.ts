@@ -8,9 +8,6 @@ import { searchAnthropic } from "@oh-my-pi/pi-coding-agent/web/search/providers/
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
 import { withOfficialVendorEndpoints } from "../../helpers/anthropic-endpoint";
 import { rejectionOf } from "../../helpers/rejection";
-import { withOfficialVendorEndpoints } from "../../helpers/anthropic-endpoint";
-
-withOfficialVendorEndpoints();
 
 withOfficialVendorEndpoints();
 

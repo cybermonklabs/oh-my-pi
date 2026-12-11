@@ -41,6 +41,8 @@ import { previewLine, shortenToolArgumentPaths, TRUNCATE_LENGTHS } from "../util
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { diffStats, type EditMode, getEditInputPaths } from "../tools/details/edit";
 import {
+	disabledProviderIds,
+	enabledProviderModels,
 	formatModelStringWithRouting,
 	formatUnauthenticatedNamedModelsError,
 	resolveAgentAdvisorRolePattern,

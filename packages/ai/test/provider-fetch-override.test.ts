@@ -6,9 +6,6 @@ import { ResponsesWebSocketConnection } from "../src/providers/responses-websock
 import { withOfficialVendorEndpoints } from "./helpers";
 import { chatSse, recordingFetch, responsesSse } from "./helpers/tai12";
 import { userMessage } from "./helpers/uai7";
-import { withOfficialVendorEndpoints } from "./helpers";
-
-withOfficialVendorEndpoints();
 
 withOfficialVendorEndpoints();
 

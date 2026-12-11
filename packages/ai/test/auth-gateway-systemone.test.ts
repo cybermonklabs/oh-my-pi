@@ -7,9 +7,6 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { withOfficialVendorEndpoints } from "./helpers";
 import { type Gateway, GW_TOKEN, startGateway, type UpstreamCall } from "./helpers/tai7";
-import { withOfficialVendorEndpoints } from "./helpers";
-
-withOfficialVendorEndpoints();
 
 withOfficialVendorEndpoints();
 

@@ -6,9 +6,6 @@ import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { withOfficialVendorEndpoints } from "./helpers";
 import { assistantMessage, deltaStream, recordingFetch, toolResult, userContext } from "./helpers/tai8";
-import { withOfficialVendorEndpoints } from "./helpers";
-
-withOfficialVendorEndpoints();
 
 withOfficialVendorEndpoints();
 

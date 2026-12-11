@@ -11588,11 +11588,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * tagged and rides ahead of that message ({@link #takeQueuedSessionAgentNotice}), so a model call that goes out
 	 * before the message must not announce them too. A message counts while it is prepared for a queue
 	 * ({@link #holdPreparingNotices}), waits in a queue, is held out of one, is on its way into a request, or waits as
-	 * an aside; one withdrawn or dropped takes its notice along.
+	 * an aside; one withdrawn or dropped takes its notice along. A tagged input's preview
+	 * ({@link #queuedPromptNotices}) does not count: it is provisional, its delivery builds the notice again for the
+	 * aliases the input still owns ({@link #prepareInputMessages}), and its aliases are not live before then, so
+	 * counting it would read as their removal.
 	 */
 	#queuedSessionAgentNotices(): CustomMessage[] {
-		const notices = [...this.#preparingSessionAgentNotices];
+		const notices: CustomMessage[] = [];
 		const queues: Iterable<AgentMessage>[] = [
+			this.#preparingSessionAgentNotices,
 			this.agent.peekUndeliveredQueuedMessages(),
 			this.agent.peekSteeringQueue(),
 			this.agent.peekFollowUpQueue(),
@@ -11601,7 +11605,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		];
 		for (const queue of queues) {
 			for (const message of queue) {
-				if (isSessionAgentNotice(message)) notices.push(message);
+				if (isSessionAgentNotice(message) && !this.#previewModelNotices.has(message)) notices.push(message);
 			}
 		}
 		return notices;
