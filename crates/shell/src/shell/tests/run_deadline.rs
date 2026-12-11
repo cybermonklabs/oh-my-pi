@@ -59,6 +59,14 @@ fn ten_chunks() -> Vec<String> {
 /// The reviewer's case: a command that ends at once, a 1.5 s deadline, and a
 /// consumer that takes its ten chunks a second apart. The drain outlasts the
 /// deadline; the run reports the command's status and every chunk.
+///
+/// Linux only: on macOS and Windows each write to the run's output pipe goes
+/// to the descriptor's writer thread (`sys::fs::BlockingWriter`), a thread
+/// the paused clock does not wait for. While the shell waits for it to write
+/// a line, every task may be waiting, and the runtime then moves its clock
+/// on to the next timer: the deadline comes before the command has ended,
+/// and the run reads as timed out.
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn a_slow_consumer_past_the_deadline_keeps_the_status_and_every_chunk() {
 	let _lines = OneReadPerLine::new();
@@ -83,10 +91,10 @@ async fn a_slow_consumer_past_the_deadline_keeps_the_status_and_every_chunk() {
 	assert!(ran >= Duration::from_secs(9), "the run ended after {ran:?}");
 }
 
-/// The same through `execute_shell_streams`' byte readers. Unix only: on
-/// Windows the stderr reader's blocking read of its empty pipe stays in
-/// flight, and the paused clock does not move while it does.
-#[cfg(unix)]
+/// The same through `execute_shell_streams`' byte readers. Linux only, as
+/// above; on Windows, too, the stderr reader's blocking read of its empty
+/// pipe stays in flight, and the paused clock does not move while it does.
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn streams_with_a_slow_consumer_past_the_deadline_keep_the_status_and_every_chunk() {
 	let _lines = OneReadPerLine::new();

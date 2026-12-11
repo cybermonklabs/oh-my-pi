@@ -488,6 +488,36 @@ fn a_redirection_the_child_fails_after_its_fifo_open_lets_the_reader_end() {
 	assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// obash's own message for a redirection its deferred child fails is bash
+/// 5's, `$0: line N: ` and the reason, checked whole and for obash alone:
+/// [`FAILS`] drops a leading `$0: ` for bash 3.2 (macOS's `/bin/bash` names
+/// no line), so there a message without its line passes, and its `sed` takes
+/// away whatever comes before `line N: `, a wrong line number too.
+#[test]
+fn obash_names_the_shell_and_the_line_of_a_failed_deferred_redirection() {
+	let obash = executable::obash_path();
+	let tail = r#" & cat "$D/fifo"; wait $!; sed -e "s#$D/##" "$D/err""#;
+	let mut wrong = Vec::new();
+	for (row, redirection, message) in [
+		("3<&900", "3<&900", "900: Bad file descriptor"),
+		("3<&- 4<&3", "3<&- 4<&3", "3: Bad file descriptor"),
+		("a target of two words", "3> $two", "$two: ambiguous redirect"),
+		("a missing file", r#"3< "$D/missing""#, "missing: No such file or directory"),
+	] {
+		let script =
+			format!(r#"two='a b'; /bin/sh -c 'echo ran' > "$D/fifo" 2> "$D/err" {redirection}{tail}"#);
+		let want = format!("{obash}: line 1: {message}\n");
+		match run(Path::new(obash), &script) {
+			Ok(out) if String::from_utf8_lossy(&out.stdout) == want => {},
+			Ok(out) => {
+				wrong.push(format!("{row}: {:?}, want {want:?}", String::from_utf8_lossy(&out.stdout)));
+			},
+			Err(e) => wrong.push(format!("{row}: {e}")),
+		}
+	}
+	assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// `/dev/fd/N` names the shell's fd N, which the engine reads as a dup of
 /// N. When N is one of the host's own descriptors and no fd of the shell,
 /// a deferred spawn's redirection fails with `EBADF`, as for a closed fd:
