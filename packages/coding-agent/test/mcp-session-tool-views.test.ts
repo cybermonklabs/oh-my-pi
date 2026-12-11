@@ -282,6 +282,53 @@ describe("per-session MCP tool views", () => {
 		}
 	}, 30_000);
 
+	it("a call aborted after its view closed grants the owner nothing and leaves no call entry", async () => {
+		// If this regresses, a disposed session's late call grants its tools to the owner or leaves its
+		// attribution behind.
+		await connect();
+		const loadedTool = `alpha:${LOADED_TOOL}`;
+		const trackToolCall = vi.spyOn(manager, "trackToolCall");
+		releases.push(() => trackToolCall.mockRestore());
+		// A sibling's call loads a tool only the sibling sees: a later call to the server grants it to its view.
+		manager.openToolScope("sibling");
+		await callLoader(manager, "sibling", "sibling-load");
+		expect(viewOf("sibling")).toContain(loadedTool);
+
+		// L's session is disposed while its calls are in flight: one ends after the close, one is aborted after it.
+		const disposers: Array<() => void> = [];
+		const follower = followMCPTools(manager, { scope: "L" });
+		releases.push(() => follower.dispose());
+		follower.bind({ refreshMCPTools: async () => {}, addDisposer: dispose => void disposers.push(dispose) });
+		const load = findTool(createMCPProxyTools(manager, "L"), LOADER_TOOL);
+		const endsAfterClose = load.execute!("ends-after-close", {}, undefined, ctx);
+		const abort = new AbortController();
+		const abortedAfterClose = load.execute!("aborted-after-close", {}, undefined, ctx, abort.signal).then(
+			() => "settled",
+			() => "aborted",
+		);
+		for (const dispose of disposers.splice(0)) dispose();
+		abort.abort();
+		expect(await abortedAfterClose).toBe("aborted");
+		await endsAfterClose;
+
+		// L's calls leave L no known view and grant the owner nothing.
+		expect(viewOf()).not.toContain(loadedTool);
+		manager.openToolScope("L", null);
+		expect(viewOf("L")).not.toContain(loadedTool);
+		expect(manager.closeToolScope("L")).toEqual([]);
+
+		// Once they settled, no call of L's keeps an entry: an untracked call with its id is the owner's.
+		const lCallIds = trackToolCall.mock.calls.filter(([scope]) => scope === "L").map(([, toolCallId]) => toolCallId);
+		expect(lCallIds).toHaveLength(2);
+		for (const toolCallId of lCallIds) {
+			manager.openToolScope("L", null);
+			await callLoader(manager, undefined, toolCallId);
+			expect(viewOf("L")).not.toContain(loadedTool);
+			expect(manager.closeToolScope("L")).toEqual([]);
+		}
+		expect(viewOf()).toContain(loadedTool);
+	}, 30_000);
+
 	it("a call of a view that closes and reopens while it runs grants the reopened view nothing", async () => {
 		await connect();
 		// The view opens with no seed, so it holds no grant before its call.
@@ -772,6 +819,12 @@ describe("a parked subagent's MCP tool view", () => {
 			sessionId: sessionManager.getSessionId(),
 			configuredThinkingLevel: () => undefined,
 			systemPrompt: [AGENT.systemPrompt],
+			baseSystemPromptState: {
+				systemPrompt: [AGENT.systemPrompt],
+				sources: undefined,
+				pruneToolDescriptions: false,
+				intentTracing: false,
+			},
 			getActiveToolNames: () => tools,
 			getEnabledToolNames: () => tools,
 			getMountedToolCommandNames: () => [],

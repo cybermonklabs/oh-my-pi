@@ -2904,7 +2904,8 @@ export class TurnRecovery {
 	 * Excluded on purpose:
 	 * - capacity (429, 529, overloaded, a usage limit) — the replay re-hits the
 	 *   same cap while a chain entry may sit under a different one;
-	 * - a classifier refusal and an account-policy denial, which reproduce;
+	 * - a classifier refusal, which has its own same-model retries
+	 *   (`CLASSIFIER_REFUSAL_SAME_MODEL_RETRIES`), and an account-policy denial, which reproduces;
 	 * - a timeout ({@link AIError.Flag.Timeout}) — each held replay costs a
 	 *   whole first-event window, minutes against a wedged route, for evidence
 	 *   that already points at the route rather than at the wire.

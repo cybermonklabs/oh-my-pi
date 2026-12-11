@@ -14,6 +14,8 @@ it("frees an evicted raw SSE record at once", async () => {
 		buffer.recordEvent({ event: null, data: "{}", raw });
 		tracked.push(new WeakRef(raw));
 	}
+	// Control: the WeakRefs follow the buffer's hold. A live record's `raw` is not collected.
+	expect(await liveAfterGc(tracked)).toBe(TRACKED);
 	// Five evictions are far fewer than the 1,000 that compact the arrays: only a slot cleared at eviction frees them.
 	for (let i = TRACKED + 1; i <= APPENDS; i++) buffer.recordEvent({ event: null, data: "{}", raw: [`data: ${i}`] });
 

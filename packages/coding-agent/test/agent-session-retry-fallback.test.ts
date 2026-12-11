@@ -3274,10 +3274,10 @@ describe("AgentSession retry fallback", () => {
 	});
 
 	// An automatic retry never restores the primary; the cooldown-expiry revert
-	// runs on the next turn. After a retry turn that settles aborted the saga's
-	// attempt counter is still running, and a queued follow-up drains without
-	// a prompt reset, so only the restore's own clear keeps the fallback's
-	// record off the restored primary.
+	// runs on the next turn. A retry turn that settles aborted ends its saga
+	// (`Retry cancelled`), and a queued follow-up drains without a prompt reset
+	// into a new saga; the restore's own clear also keeps the fallback's record
+	// off the restored primary.
 	it("trusts a credential switch on the primary a queued follow-up restores after its cooldown", async () => {
 		// The primary's first failure finds no free sibling and falls back; every
 		// later failure claims a switch to a free sibling.
