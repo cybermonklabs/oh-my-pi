@@ -51,23 +51,23 @@ describe("Python gateway environment filtering", () => {
 
 	it("allows configured names and prefixes without re-exposing provider keys", () => {
 		const env: Record<string, string | undefined> = {
-			DISPATCH_HOST: "omp",
-			DISPATCH_SESSION_ID: "ses_test",
-			DISPATCH_URL: "https://dispatch.internal.example",
-			ENVOY_CONFIG_FILE: "/run/envoy.json",
+			ALPHA_HOST: "omp",
+			ALPHA_SESSION_ID: "ses_test",
+			ALPHA_URL: "https://example.test",
+			BETA_CONFIG_FILE: "/run/beta.json",
 			OPENAI_API_KEY: "secret",
 			UNRELATED_VALUE: "blocked",
 		};
 
 		const filtered = filterEnv(env, {
-			names: ["DISPATCH_URL", "OPENAI_API_KEY"],
-			prefixes: ["DISPATCH_", " ENVOY_ ", "   "],
+			names: ["ALPHA_URL", "OPENAI_API_KEY"],
+			prefixes: ["ALPHA_", " BETA_ ", "   "],
 		});
 
-		expect(filtered.DISPATCH_HOST).toBe("omp");
-		expect(filtered.DISPATCH_SESSION_ID).toBe("ses_test");
-		expect(filtered.DISPATCH_URL).toBe("https://dispatch.internal.example");
-		expect(filtered.ENVOY_CONFIG_FILE).toBe("/run/envoy.json");
+		expect(filtered.ALPHA_HOST).toBe("omp");
+		expect(filtered.ALPHA_SESSION_ID).toBe("ses_test");
+		expect(filtered.ALPHA_URL).toBe("https://example.test");
+		expect(filtered.BETA_CONFIG_FILE).toBe("/run/beta.json");
 		expect(filtered.OPENAI_API_KEY).toBeUndefined();
 		expect(filtered.UNRELATED_VALUE).toBeUndefined();
 	});
