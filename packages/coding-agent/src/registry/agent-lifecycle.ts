@@ -47,6 +47,7 @@ import {
 	suppressedTranscriptNote,
 } from "./persisted-agents";
 
+/** Recreates a parked agent's live session from its sessionFile. */
 export type AgentReviver = (expected: AgentRef) => Promise<AgentSessionHandle>;
 
 /** Where a request to reach an agent by name landed. */
@@ -61,6 +62,33 @@ export interface LiveAgentTarget {
 	agentId: string;
 	/** Whether getting there rebuilt a parked transcript into a new session. */
 	revived: boolean;
+}
+
+/**
+ * A reviver kept as plain data: `reviver` called with the agent's own `state`. An adoption holds the
+ * two as fields of its own while its agent stays parked. `reviver` must be a shared module-level function,
+ * never a run's closure. The state keeps live process objects and values the transcript cannot preserve;
+ * the revive reads the other inputs back from the transcript.
+ */
+export interface AgentReviveState<S = unknown> {
+	// Method syntax allows an AgentReviveState<Inputs> where AgentReviveState<unknown> is expected.
+	reviver(expected: AgentRef, state: S): Promise<AgentSessionHandle>;
+	readonly state: S;
+}
+
+export type AdoptedReviver = AgentReviver | AgentReviveState;
+
+/** Runs `revive` for the parked ref `expected`. */
+export function runReviver(revive: AdoptedReviver, expected: AgentRef): Promise<AgentSessionHandle> {
+	return typeof revive === "function" ? revive(expected) : revive.reviver(expected, revive.state);
+}
+
+/** The transcript no longer holds this warm reviver's spawn inputs; retry through the cold factory. */
+export class WarmReviveInputsMissingError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "WarmReviveInputsMissingError";
+	}
 }
 
 const AGENT_RELEASE_GRACE_MS = 5000;
@@ -131,8 +159,11 @@ export interface ColdReviveOptions {
 export interface AdoptOptions {
 	/** TTL before an idle agent is parked. <= 0 disables parking. */
 	idleTtlMs: number;
-	/** Recreates a live AgentSession from the ref's sessionFile after parking. */
-	revive?: AgentReviver;
+	/**
+	 * Recreates a live AgentSession from the ref's sessionFile after parking. Kept for as long as the
+	 * agent stays adopted: an adopter of many agents passes the plain-data form.
+	 */
+	revive?: AdoptedReviver;
 	/** Releases resources that must survive parking but end with the agent lifecycle. */
 	onRelease?: () => Promise<void>;
 	/**
@@ -146,10 +177,39 @@ export interface AdoptOptions {
 interface AdoptedAgent {
 	ref: AgentRef;
 	idleTtlMs: number;
-	revive?: AgentReviver;
+	/**
+	 * The adopted reviver, called with {@link reviveState}: a plain-data reviver's `reviver` and `state` held as two
+	 * fields of the adoption, not in an object that pairs them, and a closure as the state of
+	 * {@link reviveWithClosure}. Both `undefined` once the adoption holds no reviver.
+	 */
+	reviver?: HeldReviver;
+	reviveState?: unknown;
 	onRelease?: () => Promise<void>;
 	onReviverDropped?: () => void;
 	timer?: NodeJS.Timeout;
+}
+
+/** How an adoption holds every reviver: a function called with the parked ref and the adoption's revive state. */
+type HeldReviver = (expected: AgentRef, state: unknown) => Promise<AgentSessionHandle>;
+
+/** The {@link HeldReviver} of a closure reviver, which an adoption keeps as its revive state. */
+function reviveWithClosure(expected: AgentRef, revive: unknown): Promise<AgentSessionHandle> {
+	return (revive as AgentReviver)(expected);
+}
+
+/** The {@link HeldReviver} an adoption holds for `revive`: {@link reviveWithClosure} for a closure, else its `reviver`. */
+function heldReviver(revive: AdoptedReviver): HeldReviver {
+	return typeof revive === "function" ? reviveWithClosure : revive.reviver;
+}
+
+/** The revive state an adoption holds for `revive`: the closure itself, else its `state`. */
+function heldReviveState(revive: AdoptedReviver): unknown {
+	return typeof revive === "function" ? revive : revive.state;
+}
+
+/** Whether `adopted` holds `reviver` with the revive state `state`. */
+function holdsReviver(adopted: AdoptedAgent, reviver: HeldReviver, state: unknown): boolean {
+	return adopted.reviver === reviver && adopted.reviveState === state;
 }
 
 /** Fire (at most once) the adoption's reviver-dropped hook. */
@@ -162,6 +222,15 @@ function dropReviver(adopted: AdoptedAgent | undefined): void {
 	} catch (error) {
 		logger.warn("AgentLifecycleManager: onReviverDropped hook failed", { error: String(error) });
 	}
+}
+
+/** Make `adopted` let go of its reviver, keeping the adoption: its next revive is cold. */
+function forgetAdoptedReviver(adopted: AdoptedAgent): void {
+	clearTimeout(adopted.timer);
+	adopted.timer = undefined;
+	adopted.reviver = undefined;
+	adopted.reviveState = undefined;
+	dropReviver(adopted);
 }
 
 interface ParkInFlight {
@@ -287,7 +356,8 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	/**
 	 * In-flight park attempts, each bound to the ref it started from. A park is
 	 * cancelable until the live session is detached; after detach, ensureLive
-	 * waits for the park and revives.
+	 * waits for the park and revives. A worker's death holds each agent it ran
+	 * here, detached, until its thread has stopped ({@link parkUntil}).
 	 */
 	readonly #parks = new Map<string, ParkInFlight>();
 	/** In-flight revives, bound to the parked ref that initiated them, so concurrent {@link ensureLive} calls coalesce. */
@@ -341,10 +411,12 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		}
 		const existing = this.#adopted.get(id);
 		clearTimeout(existing?.timer);
+		const revive = opts.revive;
 		const adopted: AdoptedAgent = {
 			ref,
 			idleTtlMs: opts.idleTtlMs,
-			revive: opts.revive,
+			reviver: revive === undefined ? undefined : heldReviver(revive),
+			reviveState: revive === undefined ? undefined : heldReviveState(revive),
 			onRelease: opts.onRelease,
 			onReviverDropped: opts.onReviverDropped,
 		};
@@ -360,13 +432,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * release, and the next {@link ensureLive} cold-revives through the persisted
 	 * reviver factory. Main-thread bridging only. Returns true when dropped.
 	 */
-	forgetReviver(id: string, revive: AgentReviver): boolean {
+	forgetReviver(id: string, revive: AdoptedReviver): boolean {
 		const adopted = this.#adopted.get(id);
-		if (adopted?.revive !== revive) return false;
-		clearTimeout(adopted.timer);
-		adopted.timer = undefined;
-		adopted.revive = undefined;
-		dropReviver(adopted);
+		if (!adopted || !holdsReviver(adopted, heldReviver(revive), heldReviveState(revive))) return false;
+		forgetAdoptedReviver(adopted);
 		return true;
 	}
 
@@ -514,14 +583,44 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 					logger.warn("AgentLifecycleManager.park: session dispose failed", { id, error: String(error) });
 				}
 			} finally {
-				// Only clear if we are still the in-flight entry (a later park would
-				// have replaced us only after we resolved).
+				// Only clear if we are still the in-flight entry: a later park replaces
+				// us only after we resolved, a parkUntil also while we run.
 				if (this.#parks.get(id) === park) this.#parks.delete(id);
 			}
 		})();
 
 		this.#parks.set(id, park);
 		return park.promise;
+	}
+
+	/**
+	 * Hold `ref`, whose session ran on a thread that is ending (a subagent
+	 * worker that died), as a park in flight until `ended` settles. The caller
+	 * detaches the session and marks the ref `parked` (or `aborted`) at once,
+	 * but the thread holds the agent's journal, its ownership lease, until it
+	 * has stopped. Meanwhile {@link ensureLive} and {@link release} wait for
+	 * this as for a park still disposing a detached session, so no revive
+	 * probes the journal, or claims it, while the dead thread holds it: the
+	 * probe would refuse the transcript as another process's live session, and
+	 * the claim would move the revived session to a new file. A park already in
+	 * flight for `id` ends first. Main thread only.
+	 */
+	parkUntil(id: string, ref: AgentRef, ended: Promise<void>): void {
+		const prior = this.#parks.get(id);
+		const park: ParkInFlight = {
+			ref,
+			promise: Promise.all([prior?.promise, ended]).then(
+				() => {},
+				() => {},
+			),
+			cancel: () => false,
+			cancelled: false,
+			detached: true,
+		};
+		this.#parks.set(id, park);
+		void park.promise.then(() => {
+			if (this.#parks.get(id) === park) this.#parks.delete(id);
+		});
 	}
 
 	/**
@@ -714,20 +813,21 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * when the agent is not revivable or no reviver can be produced.
 	 */
 	async #resolveAndRevive(id: string, ref: AgentRef, coldRevive?: ColdReviveOptions): Promise<AgentSessionHandle> {
-		let adoption = this.#adopted.get(id);
+		const current = this.#adopted.get(id);
 		// A reviver-less adoption of this ref (its warm reviver's thread died) keeps
 		// its release hook through cold revival and restores it if that fails.
-		const prior = adoption?.ref === ref ? adoption : undefined;
-		let revive = prior?.revive;
+		const prior = current?.ref === ref ? current : undefined;
+		let adoption = prior?.reviver ? prior : undefined;
 		let coldAdopted = false;
 		const refused = this.#refusedRevivals.get(ref);
-		if (refused !== undefined && !revive && ref.status === "parked") {
+		if (refused !== undefined && !adoption && ref.status === "parked") {
 			throw new Error(
 				`Agent "${id}" is parked and cannot be resumed: ${refused}. Its transcript remains readable at history://${id}.`,
 			);
 		}
 		const persistedFactory = coldRevive?.reviverFactory ?? this.#persistedReviverFactory;
-		if (!revive && ref.status === "parked" && ref.sessionFile && persistedFactory) {
+		let coldReviver: AgentReviver | undefined;
+		if (!adoption && ref.status === "parked" && ref.sessionFile && persistedFactory) {
 			const built = await persistedFactory(ref);
 			// Teardown can complete during the factory await. A late cold revive must
 			// not cold-adopt (and later attach a live session + TTL) into a disposed
@@ -748,28 +848,36 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 					`Agent "${id}" is parked and cannot be resumed: ${built.refused}. Its transcript remains readable at history://${id}.`,
 				);
 			}
-			revive = built;
-			if (revive) {
-				adoption = {
-					ref,
-					idleTtlMs: coldRevive?.idleTtlMs ?? prior?.idleTtlMs ?? this.#persistedReviveTtlMs(),
-					revive,
-					onRelease: prior?.onRelease,
-				};
-				this.#adopted.set(id, adoption);
-				coldAdopted = true;
-			}
+			coldReviver = built;
 		}
 		if (this.#registry.get(id) !== ref) {
 			throw new Error(`Agent "${id}" changed while its persisted session was being prepared.`);
 		}
-		if (ref.status !== "parked" || !revive || !adoption) {
+		if (this.#releasing.has(ref)) {
+			throw new Error(`Agent "${id}" was released while its persisted session was being prepared.`);
+		}
+		if (coldReviver) {
+			adoption = {
+				ref,
+				idleTtlMs: coldRevive?.idleTtlMs ?? prior?.idleTtlMs ?? this.#persistedReviveTtlMs(),
+				reviver: reviveWithClosure,
+				reviveState: coldReviver,
+				onRelease: prior?.onRelease,
+			};
+		}
+		const reviver = adoption?.reviver;
+		if (ref.status !== "parked" || !adoption || !reviver) {
 			throw new Error(
-				`Agent "${id}" is ${ref.status} and cannot be revived${revive ? "" : " (no reviver registered)"}. Its transcript remains readable at history://${id}.`,
+				`Agent "${id}" is ${ref.status} and cannot be revived${reviver ? "" : " (no reviver registered)"}. Its transcript remains readable at history://${id}.`,
 			);
 		}
+		if (coldReviver) {
+			this.#adopted.set(id, adoption);
+			coldAdopted = true;
+		}
+		const reviveState = adoption.reviveState;
 		try {
-			return await this.#revive(id, revive, ref, adoption);
+			return await this.#revive(id, ref, adoption, reviver, reviveState);
 		} catch (error) {
 			// A failed cold revive (stale ctx, missing cwd, bad MCP) must not leave a
 			// poisoned reviver stuck in #adopted — drop it so a later ensureLive
@@ -777,6 +885,20 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			if (coldAdopted && this.#adopted.get(id) === adoption) {
 				if (prior) this.#adopted.set(id, prior);
 				else this.#adopted.delete(id);
+			}
+			// A warm reviver revives nothing when its transcript's newest revive inputs are not its last park's: there
+			// are none (written before they were recorded), or they are an earlier park's (a write that failed) or
+			// another subagent's (a seance fork's copy of its source's). Drop it as a dead worker's is dropped
+			// ({@link forgetReviver}), and revive cold from the transcript, through the caller's cold reviver when it
+			// passed one (ACP installs no global factory).
+			if (
+				error instanceof WarmReviveInputsMissingError &&
+				adoption === prior &&
+				this.#adopted.get(id) === prior &&
+				holdsReviver(prior, reviver, reviveState)
+			) {
+				forgetAdoptedReviver(prior);
+				return this.#resolveAndRevive(id, ref, coldRevive);
 			}
 			throw error;
 		}
@@ -925,11 +1047,17 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		if (AgentLifecycleManager.#global === this) AgentLifecycleManager.#global = undefined;
 	}
 
-	async #revive(id: string, revive: AgentReviver, ref: AgentRef, adopted: AdoptedAgent): Promise<AgentSessionHandle> {
-		const session = await revive(ref);
-		if (this.#disposed) {
-			// The owning lifecycle tore down while the reviver was in flight; dispose
-			// the freshly built session instead of attaching it, and fail the waiter.
+	async #revive(
+		id: string,
+		ref: AgentRef,
+		adopted: AdoptedAgent,
+		reviver: HeldReviver,
+		reviveState: unknown,
+	): Promise<AgentSessionHandle> {
+		const session = await reviver(ref, reviveState);
+		if (this.#disposed || this.#releasing.has(ref)) {
+			// The owning lifecycle tore down, or a release of this agent began, while the reviver was
+			// in flight; dispose the freshly built session instead of attaching it, and fail the waiter.
 			await session.dispose();
 			throw new Error(
 				`Agent "${id}" revival aborted: its lifecycle was disposed while its persisted session was reviving.`,

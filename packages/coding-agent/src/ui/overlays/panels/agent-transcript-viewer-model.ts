@@ -379,7 +379,12 @@ export class AgentTranscriptViewerModel {
 			]);
 			if (this.#disposed || this.ref()?.sessionFile !== file) return;
 			if (head === state.head.text && tail.startsWith(state.tail.text)) {
-				this.#appendLocal(stat, state, tail.slice(state.tail.text.length));
+				// A window answers only for the bytes it read; the next poll must read on.
+				const answered = {
+					...stat,
+					size: Math.min(stat.size, state.tail.offset + Buffer.byteLength(tail, "utf8")),
+				};
+				this.#appendLocal(answered, state, tail.slice(state.tail.text.length));
 				return;
 			}
 		}
@@ -388,7 +393,8 @@ export class AgentTranscriptViewerModel {
 		const { complete } = splitComplete(text);
 		const offset = Buffer.byteLength(complete, "utf8");
 		this.#localUnavailable = "";
-		this.#local = { path: file, seen: stat, offset, ...sentinelsOf(complete, offset) };
+		const answered = { ...stat, size: Math.min(stat.size, Buffer.byteLength(text, "utf8")) };
+		this.#local = { path: file, seen: answered, offset, ...sentinelsOf(complete, offset) };
 		this.model = undefined;
 		this.#rebuild(this.#messages(source.parseEntries(complete)));
 	}

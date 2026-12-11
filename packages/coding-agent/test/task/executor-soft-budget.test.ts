@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON, AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
+import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
@@ -155,6 +156,8 @@ describe("runSubprocess soft request budget", () => {
 			id,
 			settings: Settings.isolated({ "task.softRequestBudget": 2 }),
 			artifactsDir: tempDir.path(),
+			// Holds no catalog: a park asks it for the model its session ran on, which no test here registers.
+			modelRegistry: { refresh: async () => {}, find: () => undefined } as unknown as ModelRegistry,
 			...overrides,
 		});
 	}
@@ -173,13 +176,18 @@ describe("runSubprocess soft request budget", () => {
 	) {
 		mockCreateAgentSession(options => {
 			spawned = options;
+			// As createAgentSession does: the session works on the session manager and settings it was given (its
+			// disposal writes the agent's revive inputs through them), and the registry record names the file that
+			// manager opened (the file a warm revive of the parked agent reopens).
+			if (options.sessionManager) Object.assign(fake.session, { sessionManager: options.sessionManager });
+			if (options.settings) Object.assign(fake.session, { settings: options.settings });
 			if (options.expectedAgentRef === null) {
 				AgentRegistry.global().register({
 					id,
 					displayName: id,
 					kind: "sub",
 					session: fake.session,
-					sessionFile,
+					sessionFile: sessionFile ?? options.sessionManager?.getSessionFile() ?? null,
 					status: "running",
 				});
 			}
@@ -331,7 +339,12 @@ describe("runSubprocess soft request budget", () => {
 			if (fake.aborts >= 2 && !controller.signal.aborted) controller.abort(ASYNC_JOB_MANAGER_SHUTDOWN_REASON);
 		});
 
-		const result = await runScout(id, fake, { signal: controller.signal }, workerSessionFile);
+		const result = await runScout(
+			id,
+			fake,
+			{ artifactsDir: path.join(tempDir.path(), "main"), signal: controller.signal },
+			workerSessionFile,
+		);
 
 		expect(result.aborted).toBe(true);
 		expect(AgentRegistry.global().get(id)).toBeUndefined();
@@ -358,7 +371,9 @@ describe("runSubprocess soft request budget", () => {
 		manager.register(
 			"task",
 			"shutdown regression",
-			async ({ signal }) => (await runScout(id, fake, { signal }, workerSessionFile)).output,
+			async ({ signal }) =>
+				(await runScout(id, fake, { artifactsDir: path.join(tempDir.path(), "main"), signal }, workerSessionFile))
+					.output,
 			{ ownerId: "Main", agentId: id },
 		);
 
@@ -386,7 +401,12 @@ describe("runSubprocess soft request budget", () => {
 		);
 		// The owner's process-exit dispose aborts its turn, and so the task call's signal, with this reason.
 		const controller = new AbortController();
-		const run = runScout(id, fake, { signal: controller.signal }, workerSessionFile);
+		const run = runScout(
+			id,
+			fake,
+			{ artifactsDir: path.join(tempDir.path(), "main"), signal: controller.signal },
+			workerSessionFile,
+		);
 		await promptStarted.promise;
 		controller.abort(INTERRUPTED_TURN_ERROR);
 

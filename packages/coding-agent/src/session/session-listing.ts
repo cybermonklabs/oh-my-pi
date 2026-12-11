@@ -34,6 +34,7 @@ import {
 	defaultSessionStorage,
 	FileSessionStorage,
 	isSessionLeaseHeld,
+	retryRacedRead,
 	type SessionStorage,
 	type SessionStorageStat,
 } from "./session-storage";
@@ -722,37 +723,39 @@ async function scanSessionFile(
 		// large leading entry (memory recall, attachment) or a reply (after a
 		// `/skill:` invocation), and an assistant record that fits in neither
 		// window. Recover both in one line-boundary pass rather than trusting the gap.
-		let needPrompt = !firstMessage;
-		let needTurn = assistantTurns === 0;
+		const needPrompt = !firstMessage;
+		const needTurn = assistantTurns === 0;
 		if ((needPrompt || needTurn) && size > SESSION_LIST_PREFIX_BYTES) {
+			/** What one pass over the transcript's lines found: its first prompt and whether it holds a reply. */
+			const found = { prompt: "", turn: false };
 			const recover = (line: string): boolean => {
+				const wantPrompt = needPrompt && !found.prompt;
 				// A skill-started session's first record holds the whole SKILL.md, past the prefix window.
-				const invocation = needPrompt ? skillInvocationLine(line) : undefined;
+				const invocation = wantPrompt ? skillInvocationLine(line) : undefined;
 				if (invocation) {
-					firstMessage = invocation;
-					allMessages.unshift(invocation);
-					needPrompt = false;
-					return !needTurn;
-				}
-				const message = parseTurnLine(line);
-				if (message?.role === "assistant" && needTurn) {
-					assistantTurns = 1;
-					needTurn = false;
-				} else if (message?.role === "user" && needPrompt) {
-					// Cap at what a prompt read from the prefix could hold.
-					const prompt = recordText(message.content);
-					// A substring can retain the whole backing string in the scan cache.
-					const text =
-						prompt.length <= SESSION_LIST_PREFIX_BYTES
-							? prompt
-							: Buffer.from(prompt.slice(0, SESSION_LIST_PREFIX_BYTES), "utf16le").toString("utf16le");
-					if (text) {
-						firstMessage = text;
-						allMessages.unshift(text);
-						needPrompt = false;
+					found.prompt = invocation;
+				} else {
+					const message = parseTurnLine(line);
+					if (message?.role === "assistant" && needTurn) {
+						found.turn = true;
+					} else if (message?.role === "user" && wantPrompt) {
+						// Cap at what a prompt read from the prefix could hold.
+						const prompt = recordText(message.content);
+						// A substring can retain the whole backing string in the scan cache.
+						found.prompt =
+							prompt.length <= SESSION_LIST_PREFIX_BYTES
+								? prompt
+								: Buffer.from(prompt.slice(0, SESSION_LIST_PREFIX_BYTES), "utf16le").toString("utf16le");
 					}
 				}
-				return !needPrompt && !needTurn;
+				return (!needPrompt || found.prompt !== "") && (!needTurn || found.turn);
+			};
+			const apply = (): void => {
+				if (found.turn) assistantTurns = 1;
+				if (found.prompt) {
+					firstMessage = found.prompt;
+					allMessages.unshift(found.prompt);
+				}
 			};
 			if (withStatus && size <= SESSION_LIST_SUFFIX_BYTES) {
 				// The tail already holds the entire transcript, including the first
@@ -764,11 +767,20 @@ async function scanSessionFile(
 						start = newline + 1;
 					}
 				}
+				apply();
 			} else if (storage.scanLines) {
+				const scanLines = storage.scanLines.bind(storage);
 				try {
-					await storage.scanLines(file, recover);
+					// A full rewrite between two chunks fails the scan: scan again from the
+					// start, so the prompt and the reply it finds come from one body.
+					await retryRacedRead(async () => {
+						found.prompt = "";
+						found.turn = false;
+						await scanLines(file, recover);
+					});
+					apply();
 				} catch {
-					// Backend unreadable: keep the bounded-window evidence.
+					// Backend unreadable, or raced past the retries: keep the bounded-window evidence.
 				}
 			}
 		}
@@ -1322,16 +1334,20 @@ async function lastActivity(session: SessionInfo, storage: SessionStorage): Prom
 async function holdsEntry(file: string, id: string, storage: SessionStorage): Promise<boolean> {
 	let found = false;
 	try {
-		await visitEntriesFromFile(
-			file,
-			entry => {
-				// The header's id is the session's, never an entry's.
-				if (entry.type === "session" || entry.id !== id) return;
-				found = true;
-				return false;
-			},
-			storage,
-		);
+		// A full rewrite between two chunks of a long transcript fails the read: look again from its start.
+		await retryRacedRead(() => {
+			found = false;
+			return visitEntriesFromFile(
+				file,
+				entry => {
+					// The header's id is the session's, never an entry's.
+					if (entry.type === "session" || entry.id !== id) return;
+					found = true;
+					return false;
+				},
+				storage,
+			);
+		});
 	} catch {
 		return false;
 	}

@@ -14,19 +14,14 @@ import { BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE, buildTitleDriftTurns } from "../.
 import { isHiddenUserCompanion } from "../../session/queued-messages";
 import { TAN_FORK_BOUNDARY_CUSTOM_TYPE } from "../../session/session-entries";
 import { SessionManager } from "../../session/session-manager";
-import {
-	createSubagentSettings,
-	followMCPTools,
-	type ObservedSubagentRun,
-	observeSubagentRun,
-	recordMCPToolGrants,
-} from "../../task/executor";
+import { followMCPTools, type ObservedSubagentRun, observeSubagentRun, recordMCPToolGrants } from "../../task/executor";
+import { createSubagentSettings } from "../../task/subagent-settings";
 import { generateTaskName } from "../../task/name-generator";
 import { AgentOutputManager } from "../../task/output-manager";
 import type { AgentDefinition, SubagentRunEnd } from "../../task/types";
 import { cleanTinyMessage, formatTitleConversationContext, MAX_TINY_MESSAGE_CHARS } from "../../tiny/message-preproc";
 import type { SessionStorage } from "../../session/session-storage";
-import { USER_TODO_EDIT_CUSTOM_TYPE } from "../../tools/todo";
+import { USER_TODO_EDIT_CUSTOM_TYPE } from "../../session/session-entries";
 import type { TodoPhase } from "../../tools/details/todo";
 import { VIBE_TOOL_NAMES } from "../../tools/vibe";
 import type { InteractiveModeContext } from "../types";

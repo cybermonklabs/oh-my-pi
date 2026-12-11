@@ -269,20 +269,25 @@ describe("SessionManager JSONL software-crash durability", () => {
 			return { reloaded, branch, priorId, discarded, discardedId, childId, usageBefore, marker };
 		}
 
-		it("reparents metadata children and keeps billed usage", async () => {
+		it("carries metadata children onto the new branch and keeps billed usage", async () => {
 			const r = await discardAfter(manager => manager.appendServiceTierChange(null));
-			expect(r.branch.some(entry => entry.id === r.discardedId || entry.type === "model_usage")).toBe(false);
-			expect(r.branch).toContainEqual(expect.objectContaining({ id: r.childId, parentId: r.priorId }));
+			expect(r.branch.some(entry => entry.id === r.discardedId || entry.id === r.childId)).toBe(false);
+			expect(r.branch.some(entry => entry.type === "model_usage")).toBe(false);
+			// The discarded turn stays in the journal off the branch and still carries its billed usage.
 			expect(r.reloaded.getEntries()).toContainEqual(
 				expect.objectContaining({
-					type: "model_usage",
-					parentId: r.childId,
-					provider: r.discarded.provider,
-					model: r.discarded.model,
-					usage: r.discarded.usage,
+					id: r.discardedId,
+					message: expect.objectContaining({
+						provider: r.discarded.provider,
+						model: r.discarded.model,
+						usage: r.discarded.usage,
+					}),
 				}),
 			);
-			expect(r.branch.at(-1)).toMatchObject({ ...r.marker, parentId: r.childId });
+			expect(r.branch.slice(-2)).toMatchObject([
+				{ ...r.marker, parentId: r.priorId },
+				{ type: "service_tier_change", serviceTier: null },
+			]);
 			expect(r.reloaded.getUsageStatistics()).toEqual(r.usageBefore);
 			await r.reloaded.close();
 		});

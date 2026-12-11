@@ -12,7 +12,7 @@
 import { type IrcDeliveryReceipt, type IrcMessage } from "./irc-types";
 import { logger, Snowflake } from "@oh-my-pi/pi-utils";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "../registry/agent-lifecycle";
-import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { AgentRegistry, type AgentRegistryApi, isLive, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { suppressedTranscriptNote } from "../registry/persisted-agents";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import type { CustomMessage } from "../session/messages";
@@ -22,6 +22,7 @@ import { parsePeerAddress } from "./mesh-protocol";
 interface IrcWaiter {
 	filter: IrcWaitFilter;
 	resolve: (msg: IrcMessage) => void;
+	/** End the wait with `null`, as a timeout does. */
 	cancel: () => void;
 }
 
@@ -69,6 +70,14 @@ interface SendMark {
 	seq: number;
 	/** The message's opening text (see {@link excerptOf}), for notices that quote an ask or a promise. */
 	excerpt: string;
+}
+
+/** A send awaiting its delivery, and whether the bus forgot either end meanwhile (see {@link IrcBus.forgetAgent}). */
+interface InFlightSend {
+	from: string;
+	to: string;
+	fromForgotten: boolean;
+	toForgotten: boolean;
 }
 
 /** Mailbox cap per agent; oldest messages are dropped beyond it. */
@@ -125,6 +134,19 @@ export interface IrcBusApi {
 	unreadCount(agentId: string): number;
 	/** Count a settled job of agent `from` owned by `to` as `from`'s reply to `to`. */
 	recordReply(from: string, to: string): void;
+	/**
+	 * Drop the marks of what `agentId` sent, the direct marks of what was sent
+	 * to it, the other marks of what agents no longer live sent it, its
+	 * buffered messages and its pending waits, which end with `null`, unless it
+	 * is live; see {@link IrcBus.forgetAgent}.
+	 */
+	forgetAgent(agentId: string): void;
+	/**
+	 * Keep `agentId`'s sent and progress marks, which its wake turn's relay
+	 * asks once the turn ends, through a park, kill or removal until the
+	 * returned release runs; see {@link IrcBus.holdSentMarks}.
+	 */
+	holdSentMarks(agentId: string): () => void;
 }
 
 export class IrcBus implements IrcBusApi {
@@ -145,12 +167,22 @@ export class IrcBus implements IrcBusApi {
 
 	/** Install the process-global bus. Worker bootstrap only. */
 	static installGlobal(api: IrcBusApi): void {
-		IrcBus.#global = api;
+		IrcBus.#replaceGlobal(api);
 	}
 
 	/** Reset the global bus. Test-only. */
 	static resetGlobalForTests(): void {
-		IrcBus.#global = undefined;
+		IrcBus.#replaceGlobal(undefined);
+	}
+
+	/**
+	 * Make `next` the global bus. The bus it replaces stops following its
+	 * registry; a worker's proxy follows none.
+	 */
+	static #replaceGlobal(next: IrcBusApi | undefined): void {
+		const previous = IrcBus.#global;
+		if (previous instanceof IrcBus && previous !== next) previous.#unsubscribe();
+		IrcBus.#global = next;
 	}
 
 	/**
@@ -161,6 +193,18 @@ export class IrcBus implements IrcBusApi {
 	 */
 	static recordReply(from: string, to: string): void {
 		IrcBus.#global?.recordReply(from, to);
+	}
+
+	/**
+	 * Forget agent `agentId` once a job manager evicted the last job that ran
+	 * it: the marks of what it sent, and of what was sent to it, answer nothing
+	 * any more, and a later message to it (a revived agent) records fresh ones.
+	 * A live sender keeps its mark of what it sent the agent, which its wake
+	 * turn's relay still asks. An agent still live keeps everything until it is
+	 * parked, killed or unregistered. With no bus yet nothing was recorded.
+	 */
+	static forgetAgent(agentId: string): void {
+		IrcBus.#global?.forgetAgent(agentId);
 	}
 
 	readonly #registry: AgentRegistryApi;
@@ -179,12 +223,23 @@ export class IrcBus implements IrcBusApi {
 	readonly #lastJobReply = new Map<string, Map<string, SendMark>>();
 	/** Last {@link SendMark.seq} handed out, taken when a send starts. */
 	#sendSeq = 0;
+	/** Sends awaiting their delivery; {@link forgetAgent} flags those from or to the agent it forgets. */
+	readonly #inFlight = new Set<InFlightSend>();
+	/** Open {@link holdSentMarks} holds, by agent. */
+	readonly #sentMarkHolds = new Map<string, number>();
+	readonly #unsubscribe: () => void;
 
 	constructor(registry: AgentRegistryApi = AgentRegistry.global(), lifecycle?: AgentLifecycleApi) {
 		this.#registry = registry;
 		// Lazy: the lifecycle global self-constructs against the global registry,
 		// so only touch it when a parked recipient actually needs reviving.
 		this.#lifecycle = () => lifecycle ?? AgentLifecycleManager.global();
+		// An agent that stops being live (parked, killed, unregistered) keeps no
+		// marks, so a parked agent keeps only its registry record. Every status
+		// change asks; forgetAgent skips an agent that is still live.
+		this.#unsubscribe = registry.onChange(event => {
+			if (event.type !== "metadata_changed") this.forgetAgent(event.ref.id);
+		});
 	}
 
 	/**
@@ -211,18 +266,29 @@ export class IrcBus implements IrcBusApi {
 		// Taken before delivery: a reply sent while this message is still being
 		// delivered must still order after it.
 		const mark: SendMark = { ts: message.ts, seq: ++this.#sendSeq, excerpt: excerptOf(message.body) };
-		const receipt = await this.#deliver(message, { localOnly });
-		if (receipt.outcome !== "failed") {
-			// The receipt names who received it: the lifecycle can readdress the
-			// message after this call resolved the name.
-			if (message.progress) {
-				this.#record(this.#lastProgress, message.from, receipt.to, mark);
-			} else {
-				this.#record(this.#lastSent, message.from, receipt.to, mark);
-				if (!message.broadcast) {
-					this.#record(this.#lastReply, message.from, receipt.to, mark);
-					if (!message.wakeRelay) this.#record(this.#lastDirect, message.from, receipt.to, mark);
-				}
+		const flight: InFlightSend = { from: message.from, to: message.to, fromForgotten: false, toForgotten: false };
+		this.#inFlight.add(flight);
+		let receipt: IrcDeliveryReceipt;
+		try {
+			receipt = await this.#deliver(message, { localOnly }, flight);
+		} finally {
+			this.#inFlight.delete(flight);
+		}
+		// An agent forgotten during delivery records nothing after it parks, unless its sent marks are held.
+		if (receipt.outcome === "failed" || (flight.fromForgotten && !this.#keepsSentMarks(message.from))) {
+			return receipt;
+		}
+		const recipientForgotten = flight.toForgotten && !isLive(this.#registry.get(flight.to));
+		if (recipientForgotten && !this.#keepsSentMarks(message.from)) return receipt;
+		// The receipt names who received it: the lifecycle can readdress the
+		// message after this call resolved the name.
+		if (message.progress) {
+			this.#record(this.#lastProgress, message.from, receipt.to, mark);
+		} else {
+			this.#record(this.#lastSent, message.from, receipt.to, mark);
+			if (!recipientForgotten && !message.broadcast) {
+				this.#record(this.#lastReply, message.from, receipt.to, mark);
+				if (!message.wakeRelay) this.#record(this.#lastDirect, message.from, receipt.to, mark);
 			}
 		}
 		return receipt;
@@ -256,6 +322,81 @@ export class IrcBus implements IrcBusApi {
 	/** Instance half of {@link IrcBus.recordReply}: records the job-carried reply on this bus. */
 	recordReply(from: string, to: string): void {
 		this.#record(this.#lastJobReply, from, to, { ts: Date.now(), seq: ++this.#sendSeq, excerpt: "" });
+	}
+
+	/**
+	 * Instance half of {@link IrcBus.forgetAgent}: drops the agent's row from
+	 * each mark table; its entry in every other agent's direct and job-reply
+	 * rows, and in the sent and progress rows of every agent not live; each row
+	 * left empty; its mailbox; and its pending waits, which end with `null` as a
+	 * timeout does. A live agent (`running` or `idle`: it has a session) keeps
+	 * its marks, mail and waits, as a turn of it may still read them: the
+	 * wake-turn relay asks {@link sentSince} after the turn has gone idle. For
+	 * the same reason a live sender keeps its sent and progress marks for the
+	 * forgotten agent, so a waker that parked during the turn that answered it
+	 * is not sent that answer again, which would revive it; those go once the
+	 * sender itself is forgotten. An agent whose sent marks are held
+	 * ({@link holdSentMarks}: its wake turn's relay has yet to ask them) keeps
+	 * its sent and progress rows, and is a sender that keeps them for a
+	 * forgotten agent too, until the hold is released. The direct marks go on
+	 * both sides at once, so {@link unansweredSends} never meets a question
+	 * whose answer was dropped, and a question the agent asks once revived
+	 * orders after every mark kept for it ({@link SendMark.seq}). Nothing goes
+	 * until this bus's registry reports the agent parked, aborted or gone. A
+	 * send still delivering from it then records no mark unless its sent marks
+	 * are held; one still delivering to it records only a live or held sender's
+	 * sent or progress mark, no direct mark, and buffers nothing for it.
+	 */
+	forgetAgent(agentId: string): void {
+		if (isLive(this.#registry.get(agentId))) return;
+		const held = this.#sentMarkHolds.has(agentId);
+		for (const table of [this.#lastSent, this.#lastReply, this.#lastDirect, this.#lastProgress, this.#lastJobReply]) {
+			const sendersKeep = table === this.#lastSent || table === this.#lastProgress;
+			if (!(held && sendersKeep)) table.delete(agentId);
+			for (const [from, marks] of table) {
+				if (sendersKeep && this.#keepsSentMarks(from)) continue;
+				if (marks.delete(agentId) && marks.size === 0) table.delete(from);
+			}
+		}
+		this.#mailboxes.delete(agentId);
+		const waiters = this.#waiters.get(agentId);
+		this.#waiters.delete(agentId);
+		for (const waiter of waiters ?? []) waiter.cancel();
+		for (const flight of this.#inFlight) {
+			if (flight.from === agentId) flight.fromForgotten = true;
+			if (flight.to === agentId) flight.toForgotten = true;
+		}
+	}
+
+	/**
+	 * Keep `agentId`'s sent and progress marks until the returned release
+	 * runs, whether the agent stays live or not: the task executor holds them
+	 * through a wake turn, whose relay asks {@link sentSince} once the turn's
+	 * owned work has settled, and the idle TTL can park the agent before then.
+	 * Without the hold, forgetting the parked agent drops its mark of the
+	 * answer it sent its waker, and the relay sends that answer again, reviving
+	 * a parked waker. The last release forgets what a forgotten agent kept;
+	 * releasing twice does nothing.
+	 */
+	holdSentMarks(agentId: string): () => void {
+		this.#sentMarkHolds.set(agentId, (this.#sentMarkHolds.get(agentId) ?? 0) + 1);
+		let released = false;
+		return () => {
+			if (released) return;
+			released = true;
+			const left = (this.#sentMarkHolds.get(agentId) ?? 1) - 1;
+			if (left > 0) {
+				this.#sentMarkHolds.set(agentId, left);
+				return;
+			}
+			this.#sentMarkHolds.delete(agentId);
+			this.forgetAgent(agentId);
+		};
+	}
+
+	/** Whether `agentId` keeps its sent and progress marks: it is live, or they are held ({@link holdSentMarks}). */
+	#keepsSentMarks(agentId: string): boolean {
+		return this.#sentMarkHolds.has(agentId) || isLive(this.#registry.get(agentId));
 	}
 
 	/**
@@ -296,16 +437,16 @@ export class IrcBus implements IrcBusApi {
 		return unanswered;
 	}
 
-	/**
-	 * When `from` last sent `to` a message that ends a wait of `to`'s: a
-	 * non-broadcast message that is not progress (wake relays included). A
-	 * block `to` took before then is ending, however long its release takes.
-	 */
+	/** Last non-broadcast, non-progress message, including a wake relay, that ends the recipient's wait. */
 	lastMessageAt(from: string, to: string): number | undefined {
 		return this.#lastReply.get(from)?.get(to)?.ts;
 	}
 
-	async #deliver(incoming: IrcMessage, options: { localOnly?: boolean }): Promise<IrcDeliveryReceipt> {
+	async #deliver(
+		incoming: IrcMessage,
+		options: { localOnly?: boolean },
+		flight: InFlightSend,
+	): Promise<IrcDeliveryReceipt> {
 		let message = incoming;
 		const ref = this.#registry.get(message.to);
 		const mesh = ref || options.localOnly ? undefined : agentMesh();
@@ -360,6 +501,8 @@ export class IrcBus implements IrcBusApi {
 				if (target.agentId !== message.to) {
 					if (target.agentId === message.from) return ownTranscriptRefusal(message.to, target.agentId);
 					message = { ...message, to: target.agentId };
+					// forgetAgent matches the agent the message now goes to.
+					flight.to = target.agentId;
 				}
 			} catch (error) {
 				// Not revivable / released / revive failed. Do not buffer: a permanent
@@ -395,8 +538,9 @@ export class IrcBus implements IrcBusApi {
 			// Live hand-off failed (e.g. recipient disposed mid-shutdown): buffer
 			// the message so a later `wait`/`inbox` from the recipient can still
 			// pick it up. The receipt stays "failed" — the recipient has not
-			// seen it.
-			this.#enqueue(message);
+			// seen it. A recipient forgotten during this delivery and not live
+			// again keeps no mailbox (see forgetAgent), so nothing is buffered.
+			if (!flight.toForgotten || isLive(this.#registry.get(message.to))) this.#enqueue(message);
 			return {
 				to: message.to,
 				outcome: "failed",
@@ -455,7 +599,7 @@ export class IrcBus implements IrcBusApi {
 		const waiter: IrcWaiter = {
 			filter,
 			resolve: msg => settle({ kind: "message", msg }),
-			cancel: () => cleanup(),
+			cancel: () => settle({ kind: "timeout" }),
 		};
 
 		if (signal) {

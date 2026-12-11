@@ -92,6 +92,8 @@ Flow (`#handleRetryableError`):
 10. Record the recoverable error, emit `auto_retry_start`, and remove the failed assistant from active context unless preserving a resolved interrupted tool turn or proven-unexecuted tool-call/result pairs.
 11. Sleep with abort support, then schedule `agent.continue()` through the post-prompt task scheduler for the same prompt generation.
 
+A rate limit (HTTP 429 other than a usage limit) waits on the same model while another attempt is available and the stated wait fits `retry.maxDelayMs`. Only spent attempts or a longer stated wait consult the fallback chain, unless `retry.rateLimitWalksChain` opts out of that wait. A rate limit never walks the chain when the context the next turn sends exceeds `retry.rateLimitFallbackMaxContextTokens`. That count includes a prompt no request has answered yet and reflects the latest compaction; it excludes failed output the retry removes.
+
 ### What resets retry counters
 
 `#retryAttempt` resets to `0` in these cases:
@@ -132,6 +134,10 @@ Backoff sequence with default settings, before jitter:
 The actual local sleep is 75–100% of the nominal value, matching Anthropic-style retry jitter so concurrent sessions do not retry in lockstep.
 
 Delay override inputs can come from parsed retry headers (`retry-after-ms`, `retry-after`, `x-ratelimit-reset-ms`, `x-ratelimit-reset`) or usage-limit backoff. Without provider timing, recognized concurrency/rate-limit reasons can impose their own wait windows. Credential/model fallback switches set delay to `0`; otherwise parsed hints can extend the capped local delay.
+
+A wait inferred from an error category, with no provider timing, is a heuristic. It is capped at `retry.maxDelayMs` rather than reported as a provider-requested wait that ends the turn.
+
+A rate limit after visible text waits and continues the answer on the same model instead of sending that text again. Text-only answers receive `prompts/system/rate-limit-continue.md`; completed tool calls continue from their results, with unexecuted calls reissued rather than run twice. Each attempt counts against `retry.maxRetries`; a stated wait past `retry.maxDelayMs` or spent attempts ends the turn with the provider's error. These continuations never walk `retry.fallbackChains`, even with `retry.rateLimitWalksChain` enabled. A later rate limit before any continuation text stays on that model too; an overload, server error or usage limit may walk the chain as after a stream stall.
 
 If the delay exceeds `retry.maxDelayMs` and no switch succeeds, retry normally fails immediately. `retry.waitForUsageReset: true` permits a longer usage-limit wait only when timing is authoritative (parsed provider reset timing or a complete usage-report future reset), not a guessed exhaustion backoff. Long waits remain abortable and are chunked to avoid timer overflow; they also hold unattended/subagent runs.
 
@@ -198,7 +204,8 @@ Defined in `packages/coding-agent/src/session/settings.ts`:
 - `retry.waitForUsageReset` (default `false`)
 - `retry.modelFallback` (default `true`; gates configured retry model-fallback switching)
 - `retry.fallbackOn` (default `"any"`; `"usage-limit"` or `"except-usage-limit"` restrict which errors walk the chains)
-- `retry.rateLimitWalksChain` (default `false`; `true` walks the chain as soon as a rate limit fails the turn, including after signed thinking, instead of keeping the failing model for its whole retry budget)
+- `retry.rateLimitWalksChain` (default `false`; `true` walks the chain as soon as a rate limit fails the turn instead of keeping the failing model for its whole retry budget, except for a rate limit after visible text, which still waits and continues on the same model)
+- `retry.rateLimitFallbackMaxContextTokens` (default `100000`; a rate limit never walks the chain for a larger context, and the turn ends with the provider's error once the same-model attempts are spent)
 - `retry.fallbackChains`
 - `retry.fallbackRevertPolicy` (`"cooldown-expiry"` by default; `"never"` disables automatic restoration)
 - `retry.usageAwareFallback` (default `false`; runs a preflight for supported coding-plan usage reports)
@@ -281,6 +288,8 @@ A new retry chain can still start later on a future retryable error after counte
 
 - Classification uses normalized `AIError` flags/status plus provider-aware text fallback; it is not limited to structured errors or to regex matching alone.
 - Retry strips the failing assistant error from **runtime context** before re-continue, but session history still keeps that error entry. When the retry chain eventually succeeds, each persisted error entry from the chain is marked with a `retryRecovery` marker (`status: "recovered"`, plus kind/attempt/note and the superseding message; entries whose error was rendered moot carry `status: "superseded"` instead). The terminal transcript and session tree show a dim note with a preview of the error. For model fallback, it names the successful request's provider/model route, not the upstream model chosen by that provider. This display works both live (via the success event's `retryErrors`) and after reopening the session. The error entries remain excluded from rebuilt LLM context.
+- A failed turn kept in runtime context and continued from is an exception to that exclusion. The next successful turn of the same prompt marks it `continued: true` if context still holds it, including after a manual `/retry`. Its tool results then remain in rebuilt context too; the marker changes no display. Kept turns dropped before success, and sessions written before this marker existed, retain the earlier exclusion rule. Recovery and continuation marks of the same successful turn are written together.
+- Continuation reminders (`rate-limit-continue.md`, `stream-stall-continue.md`, `malformed-function-call-retry.md`) are persisted as hidden `continue-reminder` custom messages immediately after the turn they follow. The model reads the same developer reminder after resume, reload or compaction, and rebuilt context keeps a reminder only while it keeps that turn.
 - `RpcSessionState` currently exposes `autoCompactionEnabled` but not an `autoRetryEnabled` field; RPC callers must track their own toggle state or query settings through other APIs.
 - Model fallback changes append temporary `model_change` entries and may later restore the primary model when its cooldown expires, depending on `retry.fallbackRevertPolicy`.
 - A same-provider Anthropic fallback candidate is skipped while the latest assistant turn carries signed or redacted thinking from a different model and another attempt on the signing model follows; a classifier refusal, account-policy denial, non-retryable error, wait past `retry.maxDelayMs`, spent retry budget, or (only when `retry.rateLimitWalksChain` is `true`) a rate limit on the signing model moves to that candidate, and Anthropic drops the earlier thinking blocks the new model cannot read. The exception is a usage-limit wait past `retry.maxDelayMs` that the authoritative usage-reset opt-in (`retry.waitForUsageReset`) waits out: the signing model is retried after the reset, so the candidate stays skipped. While a classifier refusal's fallback credit can still be redeemed, only the credit's target models pass.

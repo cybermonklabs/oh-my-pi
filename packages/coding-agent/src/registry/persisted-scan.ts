@@ -11,6 +11,8 @@ import {
 	defaultSessionStorage,
 	FileSessionStorage,
 	isSameJournalFile,
+	retryRacedRead,
+	SessionReadConflictError,
 	sessionJournalLiveness,
 	type SessionStorage,
 	type SessionStorageStat,
@@ -187,6 +189,15 @@ function isFilesystemError(error: unknown): boolean {
 	return typeof code === "string" && code !== "ENOENT";
 }
 
+/** Storage faults and exhausted rewrite races invalidate a roster latch rather than inventing empty metadata. */
+function isReadFailure(error: unknown): boolean {
+	return (
+		isFilesystemError(error) ||
+		error instanceof SessionReadConflictError ||
+		error instanceof MetadataWindowConflictError
+	);
+}
+
 async function readPersistedAgentHistory(
 	transcript: PersistedTranscript,
 	shouldContinue: () => boolean,
@@ -203,71 +214,82 @@ async function readPersistedAgentHistory(
 	const directAiu: AiuTotals = { nano: 0, unknownCalls: 0 };
 	// Direct cost and credits mirror lifetime SessionManager usage; legacy metrics below stay leaf-scoped.
 	try {
-		await visitEntriesFromFileStream(
-			transcript.sessionFile,
-			entry => {
-				const record = recordOf(entry);
-				if (!record) return;
-				const id = typeof record.id === "string" ? record.id : undefined;
-				if (!id) return;
-				const parentId = typeof record.parentId === "string" ? record.parentId : undefined;
-				parents.set(id, parentId);
-				// Same replay rule as `sessionEntryLeafId`: an entry written off the active
-				// branch (late usage, a routed bash result) restores the leaf it captured
-				// instead of becoming the leaf itself.
-				if (typeof record.activeLeafId === "string") {
-					leafId = record.activeLeafId;
-				} else if (record.activeLeafId === null) {
-					leafId = undefined;
-				} else {
-					leafId = id;
-					selfSelectedLeafId = id;
-				}
-				const parsedTimestamp = timestampOf(record.timestamp);
-				if (parsedTimestamp !== undefined) leafTimestamp = parsedTimestamp;
-				if (record.type === "model_usage") {
-					const usage = recordOf(record.usage);
-					const cost = recordOf(usage?.cost);
-					directCost += finiteNumber(cost?.total);
-					addCallAiu(directAiu, callAiu(record));
-					return;
-				}
-				if (record.type === "model_change" && typeof record.model === "string") {
-					modelChangeById.set(id, {
-						model: record.model,
-						role: typeof record.role === "string" ? record.role : undefined,
-						resolvedModelIsFallback: record.resolvedModelIsFallback === true,
-					});
-					return;
-				}
-				if (record.type !== "message") return;
-				const message = recordOf(record.message);
-				if (message?.role === "assistant") {
-					const assistant = assistantMetrics(message);
-					assistantById.set(id, assistant);
-					directCost += assistant.cost;
-					addCallAiu(directAiu, callAiu(message));
-				}
-			},
-			// Advisor transcripts are the one file that can grow pathologically large
-			// (issue #9553); cap their scan so one bad transcript can't stall the Hub
-			// on the render thread. Healthy advisor files sit far below this bound,
-			// so their metrics stay exact; a capped legacy file reports approximate
-			// (lower-bound) cost/tokens rather than freezing `hub list`.
-			{
-				shouldContinue,
-				storage,
-				maxRecords: isAdvisorTranscriptName(path.basename(transcript.sessionFile))
-					? MAX_ADVISOR_HISTORY_LINES
-					: undefined,
-			},
-		);
+		await retryRacedRead(() => {
+			parents.clear();
+			assistantById.clear();
+			modelChangeById.clear();
+			leafId = undefined;
+			selfSelectedLeafId = undefined;
+			leafTimestamp = undefined;
+			directCost = 0;
+			directAiu.nano = 0;
+			directAiu.unknownCalls = 0;
+			return visitEntriesFromFileStream(
+				transcript.sessionFile,
+				entry => {
+					const record = recordOf(entry);
+					if (!record) return;
+					const id = typeof record.id === "string" ? record.id : undefined;
+					if (!id) return;
+					const parentId = typeof record.parentId === "string" ? record.parentId : undefined;
+					parents.set(id, parentId);
+					// Same replay rule as `sessionEntryLeafId`: an entry written off the active
+					// branch (late usage, a routed bash result) restores the leaf it captured
+					// instead of becoming the leaf itself.
+					if (typeof record.activeLeafId === "string") {
+						leafId = record.activeLeafId;
+					} else if (record.activeLeafId === null) {
+						leafId = undefined;
+					} else {
+						leafId = id;
+						selfSelectedLeafId = id;
+					}
+					const parsedTimestamp = timestampOf(record.timestamp);
+					if (parsedTimestamp !== undefined) leafTimestamp = parsedTimestamp;
+					if (record.type === "model_usage") {
+						const usage = recordOf(record.usage);
+						const cost = recordOf(usage?.cost);
+						directCost += finiteNumber(cost?.total);
+						addCallAiu(directAiu, callAiu(record));
+						return;
+					}
+					if (record.type === "model_change" && typeof record.model === "string") {
+						modelChangeById.set(id, {
+							model: record.model,
+							role: typeof record.role === "string" ? record.role : undefined,
+							resolvedModelIsFallback: record.resolvedModelIsFallback === true,
+						});
+						return;
+					}
+					if (record.type !== "message") return;
+					const message = recordOf(record.message);
+					if (message?.role === "assistant") {
+						const assistant = assistantMetrics(message);
+						assistantById.set(id, assistant);
+						directCost += assistant.cost;
+						addCallAiu(directAiu, callAiu(message));
+					}
+				},
+				// Advisor transcripts are the one file that can grow pathologically large
+				// (issue #9553); cap their scan so one bad transcript can't stall the Hub
+				// on the render thread. Healthy advisor files sit far below this bound,
+				// so their metrics stay exact; a capped legacy file reports approximate
+				// (lower-bound) cost/tokens rather than freezing `hub list`.
+				{
+					shouldContinue,
+					storage,
+					maxRecords: isAdvisorTranscriptName(path.basename(transcript.sessionFile))
+						? MAX_ADVISOR_HISTORY_LINES
+						: undefined,
+				},
+			);
+		});
 	} catch (error) {
 		// Malformed and truncated records are skipped in-band; a vanished file
 		// (ENOENT) degrades to empty history. Any other filesystem fault is
 		// transient and surfaces to the caller instead of masquerading as a
 		// transcript with no history.
-		if (isFilesystemError(error)) throw error;
+		if (isReadFailure(error)) throw error;
 		return {};
 	}
 
@@ -445,11 +467,13 @@ async function readPersistedAgentMetadata(
 	};
 	try {
 		if (storage instanceof FileSessionStorage) {
-			await scan();
+			await retryRacedRead(() => scan());
 		} else {
-			await scan(() => metadataPrefixChunks(storage, sessionFile, METADATA_FIRST_READ_BYTES));
+			await retryRacedRead(() => scan(() => metadataPrefixChunks(storage, sessionFile, METADATA_FIRST_READ_BYTES)));
 			if (!advisor && !hasSessionInit && (stat?.size ?? 0) > METADATA_FIRST_READ_BYTES) {
-				await scan(() => metadataPrefixChunks(storage, sessionFile, MAX_METADATA_PREFIX_BYTES));
+				await retryRacedRead(() =>
+					scan(() => metadataPrefixChunks(storage, sessionFile, MAX_METADATA_PREFIX_BYTES)),
+				);
 			}
 			// A record longer than a MiB can precede the init, such as a large tool output.
 			// With ranged reads, fetch one window at a time until the init or record bound is reached.
@@ -462,7 +486,10 @@ async function readPersistedAgentMetadata(
 						await scan(windows);
 						break;
 					} catch (error) {
-						if (!(error instanceof MetadataWindowConflictError) || retries >= METADATA_WINDOW_RETRIES)
+						if (
+							!(error instanceof MetadataWindowConflictError || error instanceof SessionReadConflictError) ||
+							retries >= METADATA_WINDOW_RETRIES
+						)
 							throw error;
 					}
 				}
@@ -471,7 +498,7 @@ async function readPersistedAgentMetadata(
 	} catch (error) {
 		// Malformed records are skipped in-band. Storage faults and rewrites through every retry
 		// surface so the roster latch drops and the next call retries.
-		if (error instanceof MetadataWindowConflictError || isFilesystemError(error)) throw error;
+		if (isReadFailure(error)) throw error;
 	}
 	const [hasOutput, hasPatch] = await artifactFiles;
 	return {
@@ -495,16 +522,19 @@ async function readPersistedVibeChildIds(
 ): Promise<Set<string>> {
 	const ids = new Set<string>();
 	try {
-		await visitEntriesFromFileStream(
-			sessionFile,
-			entry => {
-				for (const id of persistedVibeChildIds([entry])) ids.add(id);
-			},
-			{ shouldContinue, storage },
-		);
+		await retryRacedRead(() => {
+			ids.clear();
+			return visitEntriesFromFileStream(
+				sessionFile,
+				entry => {
+					for (const id of persistedVibeChildIds([entry])) ids.add(id);
+				},
+				{ shouldContinue, storage },
+			);
+		});
 		return ids;
 	} catch (error) {
-		if (isFilesystemError(error)) throw error;
+		if (isReadFailure(error)) throw error;
 		return new Set();
 	}
 }
@@ -554,7 +584,18 @@ export async function scanPersistedSubagents(
 			if (!ref || ref.sessionFile !== transcript.sessionFile) continue;
 			const stamp = transcriptStamp(transcript.sessionFile, storage);
 			if (stamp !== undefined && historyStamps.get(ref) === stamp) continue;
-			const history = await readPersistedAgentHistory(transcript, shouldContinue, storage);
+			let history: AgentHistorySummary;
+			try {
+				history = await readPersistedAgentHistory(transcript, shouldContinue, storage);
+			} catch (error) {
+				if (!(error instanceof SessionReadConflictError)) throw error;
+				// Do not stamp a raced history. Other subagents still hydrate; the next scan reads this one again.
+				logger.warn("Persisted subagent history read raced by rewrites", {
+					sessionFile: transcript.sessionFile,
+					error: error.message,
+				});
+				continue;
+			}
 			if (!shouldContinue()) return;
 			if (registry.setHistory(transcript.id, history, transcript.sessionFile) && stamp !== undefined) {
 				historyStamps.set(ref, stamp);

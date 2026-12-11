@@ -31,6 +31,7 @@ import {
 	type ExtensionFactory,
 	loadSessionExtensions,
 } from "@oh-my-pi/pi-coding-agent/sdk";
+import { compactionThresholdSettings, createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/subagent-settings";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -2190,9 +2191,9 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			"compaction.modelThresholds": { "openai/gpt-5.6-terra": 400_000 },
 		});
 		const env = authed(["openai"], { settings: root });
-		const child = executorModule.createSubagentSettings(
+		const child = createSubagentSettings(
 			root,
-			executorModule.compactionThresholdSettings({ thresholdPercent: 80, thresholdTokens: -1 }),
+			compactionThresholdSettings({ thresholdPercent: 80, thresholdTokens: -1 }),
 		);
 		const open = async (settings: Settings) =>
 			(await start({ ...env, settings, modelPattern: "openai/gpt-5.6-terra" })).session;

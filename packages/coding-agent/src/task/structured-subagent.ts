@@ -27,6 +27,7 @@ import type { Settings } from "../config/settings";
 import { isProviderEnabled } from "../capability";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { CustomTool } from "../extensibility/custom-tools/types";
+import { spawnedSubagentSkills } from "../extensibility/skills";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import { registerArtifactsDir } from "../internal-urls/registry-helpers";
 import { MCPManager } from "../mcp/manager";
@@ -49,13 +50,12 @@ import { type DiscoveryResult, discoverAgents, getAgent } from "./discovery";
 import { renderStepPrompts } from "./steps";
 import {
 	type ExecutorOptions,
-	liveAgentAccountPools,
-	type SubagentSpawnerLiveInputs,
 	runSubprocess,
 	type SubagentToolResult,
 	usesYield,
 	type WakeJobUpdate,
 } from "./executor";
+import { liveAgentAccountPools, type SubagentSpawnerLiveInputs } from "./subagent-session-options";
 import {
 	applyEligibleNestedPatches,
 	type IsolationContext,
@@ -782,9 +782,13 @@ export function subagentLiveInputs(session: ToolSession): SubagentSpawnerLiveInp
 		mcpManager: session.mcpManager,
 		contextFiles: session.contextFiles,
 		noContextFiles: session.noContextFiles,
-		skills: (session.skills ?? []).map(skill =>
-			hidden?.has(skill.name) && skill.hide !== true ? { ...skill, hide: true } : skill,
-		),
+		// A kept-alive subagent shares the empty list, while preserving inherited hidden-skill grants.
+		skills:
+			session.skills?.length && hidden?.size
+				? session.skills.map(skill =>
+						hidden.has(skill.name) && skill.hide !== true ? { ...skill, hide: true } : skill,
+					)
+				: spawnedSubagentSkills(session.skills),
 		workspaceTree: session.workspaceTree,
 		promptTemplates: session.promptTemplates,
 		rules: session.rules,

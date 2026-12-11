@@ -8,6 +8,7 @@ import type { Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { CONTINUE_REMINDER_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import {
 	type RecoveryCompactionResult,
 	kUsageLimitRequestProvider,
@@ -108,7 +109,9 @@ function codexQuota(content: Block[] = []): AssistantMessage {
 }
 
 function reminderText(message: AgentMessage | undefined): string {
-	if (message?.role !== "developer") throw new Error("expected developer reminder");
+	if (message?.role !== "custom" || message.customType !== CONTINUE_REMINDER_MESSAGE_TYPE) {
+		throw new Error("expected the continue reminder");
+	}
 	return typeof message.content === "string"
 		? message.content
 		: message.content.map(part => (part.type === "text" ? part.text : "")).join("");
@@ -154,6 +157,7 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 		configWarnings: [],
 		model: () => current,
 		contextFitsModel: () => options.contextFits !== false,
+		getContextUsage: () => undefined,
 		textOutputCommitted: () => options.textOutputCommitted !== false,
 		thinkingLevel: () => undefined,
 		configuredThinkingLevel: () => undefined,

@@ -37,6 +37,7 @@ import {
 	StructuredSubagentError,
 	type StructuredSubagentRequest,
 } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
+import { createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/subagent-settings";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -892,11 +893,10 @@ describe("per-call model preflight", () => {
 	it.each(["SDK overlay", "nested subagent"])("reloads removed on-disk role grants through an %s", async kind => {
 		const taskConfig = 'task:\n  perCallModel: "on"\n  isolation:\n    enabled: false\n';
 		await using live = await liveSettings(`${taskConfig}modelRoles:\n  review: mock/target\n`);
-		const child = executorModule.createSubagentSettings(live.settings, {
+		const child = createSubagentSettings(live.settings, {
 			modelRoles: { ...live.settings.getModelRoles(), advisor: "mock/other" },
 		});
-		const settings =
-			kind === "SDK overlay" ? live.settings.overlay({}) : executorModule.createSubagentSettings(child);
+		const settings = kind === "SDK overlay" ? live.settings.overlay({}) : createSubagentSettings(child);
 		const liveSession = Object.assign(perCallSession({}), { cwd: live.projectDir, settings });
 		const call = request({ session: liveSession, perCallModel: "mock/target:high" });
 		mockDiscovery();

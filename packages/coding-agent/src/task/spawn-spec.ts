@@ -20,15 +20,10 @@ import { isRecord } from "@oh-my-pi/pi-utils";
 import type { EvalToolDescriptor } from "../eval/types";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "../sdk";
 import type { PersistedSessionInit } from "../session/session-entries";
-import type {
-	IrcWakeTurnMonitorOptions,
-	RootCompactionThresholds,
-	SubagentLiveInputs,
-	SubagentPromptInputs,
-	SubagentSettingsSnapshot,
-	WarmReviveCache,
-	WarmReviveCapture,
-} from "./executor";
+import type { IrcWakeTurnMonitorOptions } from "./executor";
+import type { WarmReviveCache, WarmReviveState } from "./subagent-revive";
+import type { SubagentLiveInputs, SubagentPromptInputs } from "./subagent-session-options";
+import type { RootCompactionThresholds, SubagentSettingsSnapshot } from "./subagent-settings";
 import type { AgentDefinition } from "./types";
 
 /** Version of the stored spec; a record whose `v` differs reads as having none. */
@@ -107,7 +102,7 @@ export type SpawnSpecIdentity = Pick<
 >;
 
 /** Prompt inputs that only the live process holds; the spec does not store them. */
-type ProcessLocalPromptKeys = "ircRoot" | "ircRenders";
+type ProcessLocalPromptKeys = "ircRoot" | "ircRenders" | "ircRecorded";
 
 /** The inputs of the subagent's own prompt block. */
 export interface SpawnSpecPrompt extends Omit<SubagentPromptInputs, ProcessLocalPromptKeys | "outputSchema"> {
@@ -223,7 +218,7 @@ export interface RuntimeSubagentSpawnSpec extends Omit<
 }
 
 /** Exceptional values used only to mark and safely project the transcript's process-local fields. */
-interface SpawnSpecRuntimeValues {
+export interface SpawnSpecRuntimeValues {
 	thinkingLevelCeiling?: ThinkingLevelCeiling;
 	toolsOutputSchema?: unknown;
 	promptOutputSchema?: unknown;
@@ -447,26 +442,34 @@ const subagentPromptInputClasses: InputClasses<SubagentPromptInputs> = {
 	ircEnabled: "S",
 	// Resolved again at each build (`refreshSubagentIrcRoot`).
 	ircRoot: "D",
-	ircRenders: "P",
+	// Made by each build; a warm revive's read again from the roster records its transcript holds
+	// (`IRC_ROSTER_ENTRY`, subagent-session-options.ts), so a parked subagent keeps none.
+	ircRenders: "D",
+	ircRecorded: "D",
 };
 
-const warmReviveCaptureClasses: InputClasses<WarmReviveCapture> = {
-	sessionFile: "L",
+const warmReviveStateClasses: InputClasses<WarmReviveState> = {
 	// The session store the transcript lives in: never stored in the spec, never sent to a worker.
 	storage: "L",
-	// The spawn spec itself, the same object the spawn wrote to session_init.
-	spec: "S",
 	live: "L",
+	// A per-call worker's approval and the offline provider gate are built again at each revive over these.
+	perCallGrants: "L",
+	allowedProvider: "L",
 	cache: "nested",
+	// Of the spec the transcript stores, which a warm revive reads back: a spec it does not match revives cold.
+	specDigest: "P",
+	// The spec's own values JSON cannot store (its `processLocal` fields), put back over the spec read back.
+	runtime: "P",
 };
 
 const warmReviveCacheClasses: InputClasses<WarmReviveCache> = {
-	// The models the spec's identities name, which a warm revive holds rather than resolves.
+	// The models the spec's identities name, which a warm revive holds rather than resolves while the model
+	// registry holds no equal one.
 	model: "S",
 	prewalkTarget: "S",
-	settings: "S+P",
+	// The runs' writes beyond the layers the spec stores.
+	settingsWrites: "S+P",
 	pendingCacheCandidate: "P",
-	ircRenders: "P",
 };
 
 const startupModelFallbackClasses: InputClasses<SpawnSpecStartupFallback> = {
@@ -505,7 +508,7 @@ const ircWakeTurnMonitorOptionClasses: InputClasses<IrcWakeTurnMonitorOptions> =
 export const SPAWN_INPUT_CLASSES = {
 	createAgentSessionOptions: createAgentSessionOptionClasses,
 	subagentPromptInputs: subagentPromptInputClasses,
-	warmReviveCapture: warmReviveCaptureClasses,
+	warmReviveState: warmReviveStateClasses,
 	warmReviveCache: warmReviveCacheClasses,
 	ircWakeTurnMonitorOptions: ircWakeTurnMonitorOptionClasses,
 	startupModelFallback: startupModelFallbackClasses,
@@ -583,6 +586,10 @@ function jsonRecord(value: Readonly<Record<string, unknown>>): JsonRecord {
 /** A subagent overlay's own writes (`Settings.overlayLayers()`) and the root thresholds its chain pins, as the spec stores them. */
 export function spawnSpecSettings(snapshot: SubagentSettingsSnapshot): SpawnSpecSettings {
 	const { layers, rootThresholds } = snapshot;
+	// Match persistedSpawnSpec's safe projection: the warm state, not JSON, keeps exceptional settings.
+	if (!isPlainJson(definedMembers(snapshot))) {
+		return { layers: { global: {}, overrides: {}, derived: layers.derived } };
+	}
 	return definedMembers({
 		layers: { global: jsonRecord(layers.global), overrides: jsonRecord(layers.overrides), derived: layers.derived },
 		rootThresholds: rootThresholds ? definedMembers({ ...rootThresholds }) : undefined,
@@ -676,8 +683,46 @@ export function spawnSpecFromSpawn(spawn: SpawnSpecInputs): RuntimeSubagentSpawn
 	return definedMembers(spec);
 }
 
-/** Capture the fields JSON cannot preserve without invoking their accessors during projection. */
-function captureSpawnSpecRuntimeValues(spec: RuntimeSubagentSpawnSpec): SpawnSpecRuntimeValues | undefined {
+/**
+ * `stored`, the spawn spec a transcript holds, as the runtime recipe a warm revive builds: each field its
+ * `processLocal` names is taken back from `runtime`, what {@link captureSpawnSpecRuntimeValues} kept of the spec the
+ * spawn built. Undefined where the spec names a process-local field `runtime` does not hold: only a cold revive can
+ * rebuild such a spec.
+ */
+export function restoreSpawnSpecRuntimeValues(
+	stored: SubagentSpawnSpec,
+	runtime: SpawnSpecRuntimeValues | undefined,
+): RuntimeSubagentSpawnSpec | undefined {
+	const fields = stored.processLocal ?? [];
+	if (fields.length === 0) return stored;
+	if (!runtime || fields.some(field => !(field in runtime))) return undefined;
+	return {
+		...stored,
+		thinkingLevelCeiling:
+			"thinkingLevelCeiling" in runtime ? runtime.thinkingLevelCeiling : stored.thinkingLevelCeiling,
+		settings: runtime.settings ?? stored.settings,
+		tools: {
+			...stored.tools,
+			outputSchema: "toolsOutputSchema" in runtime ? runtime.toolsOutputSchema : stored.tools.outputSchema,
+			customTools: runtime.customTools ?? stored.tools.customTools,
+		},
+		prompt: {
+			...stored.prompt,
+			outputSchema: "promptOutputSchema" in runtime ? runtime.promptOutputSchema : stored.prompt.outputSchema,
+		},
+		wake: {
+			...stored.wake,
+			agent: runtime.wakeAgent ?? stored.wake.agent,
+			outputSchema: "wakeOutputSchema" in runtime ? runtime.wakeOutputSchema : stored.wake.outputSchema,
+		},
+	};
+}
+
+/**
+ * Capture the fields JSON cannot preserve without invoking their accessors during projection. A warm revive state
+ * keeps the result (`WarmReviveState.runtime`), undefined for a spec whose every field is plain JSON.
+ */
+export function captureSpawnSpecRuntimeValues(spec: RuntimeSubagentSpawnSpec): SpawnSpecRuntimeValues | undefined {
 	const runtime: SpawnSpecRuntimeValues = {};
 	if (typeof spec.thinkingLevelCeiling === "function") runtime.thinkingLevelCeiling = spec.thinkingLevelCeiling;
 	if (spec.tools.outputSchema !== undefined && !isPlainJson(spec.tools.outputSchema)) {

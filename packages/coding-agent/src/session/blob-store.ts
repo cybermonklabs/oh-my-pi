@@ -11,7 +11,7 @@ import {
 import { isEexist, isEnoent, logger, Snowflake } from "@oh-my-pi/pi-utils";
 import type { LazyFrameData } from "@oh-my-pi/snapcompact";
 
-export { BLOB_HASH_RE, isBlobRef };
+export { BLOB_HASH_RE, BLOB_PREFIX, isBlobRef };
 
 /**
  * A reused blob older than this gets its mtime refreshed (metadata only, never
@@ -336,6 +336,11 @@ export class BlobStore {
 			if (isEnoent(err)) return null;
 			throw err;
 		}
+	}
+
+	/** Where the blob `hash` is stored, whether or not it exists. */
+	blobPath(hash: string): string {
+		return path.join(this.dir, hash);
 	}
 
 	/** Check if a blob exists. */

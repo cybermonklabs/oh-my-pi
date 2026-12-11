@@ -4,12 +4,14 @@ import type {
 	ImageContent,
 	Message,
 	MessageAttribution,
+	Model,
 	ServiceTierByFamily,
 	TextContent,
 	Usage,
 } from "@oh-my-pi/pi-ai";
 import {
 	$env,
+	cloneJsonTree,
 	directoryIsEnterable,
 	directoryIsMissing,
 	getBlobsDir,
@@ -29,7 +31,6 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { isTaskToolDetails } from "../task/task-details";
 import { isUserRequestEntry } from "./transcript/transcript-entry";
-import { sessionHeaderFromPrefix } from "./session-header-id";
 import { type AiuCall, callAiu, sessionAiu } from "./aiu-billing";
 import type { SessionTreePosition } from "../modes/view-model/status-line/host";
 import * as snapcompact from "@oh-my-pi/snapcompact";
@@ -46,6 +47,26 @@ import {
 } from "../secrets/session-store-mask";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
+import {
+	coldEntryForPersistence,
+	convertColdEntries,
+	convertToColdEntry,
+	copyColdEntry,
+	hydrateColdEntry,
+	hydrateKeptEntries,
+	isColdEntry,
+	jsonTextMayFit,
+	wholeTargetsOf,
+} from "./cold-entries";
+import {
+	type ColdBoundary,
+	coldBoundary,
+	coldCutPathIndex,
+	coldKindOf,
+	readCompactions,
+	streamedKeptStart,
+} from "./cold-entry-policy";
+import { ColdEntryStore } from "./cold-entry-store";
 import type { CompactionMethod } from "./compaction-methods";
 import {
 	type BashExecutionMessage,
@@ -111,7 +132,7 @@ import {
 	type TtsrInjectionEntry,
 	type UsageStatistics,
 } from "./session-entries";
-import { readSessionHeaderIdSync } from "./session-header-id";
+import { readSessionHeaderIdSync, sessionHeaderFromPrefix } from "./session-header-id";
 import { type SubagentTreeSpend, sessionSpend } from "./session-spend";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
 import {
@@ -131,18 +152,26 @@ import {
 	type SessionInfo,
 } from "./session-listing";
 import {
-	loadEntriesFromFile,
-	loadSessionFile,
+	collectBlobRefNames,
+	isValidSessionHeader,
 	normalizeAssistantUsage,
 	parseSessionContent,
+	probeSessionFile,
 	readSessionHeaderId,
 	resolveBlobRefsInEntries,
 	resolveBlobRefsInEntriesSync,
+	type SessionFileVisit,
 	type SessionLoadResult,
 	sessionContentDigest,
+	transcriptByteChunks,
+	visitEntriesFromChunksSync,
 	visitEntriesFromFile,
+	type VisitEntriesFromFileStreamOptions,
+	visitEntriesFromFileStream,
+	visitLoadedSession,
+	visitSessionFile,
 } from "./session-loader";
-import { generateId, migrateToCurrentVersion } from "./session-migrations";
+import { generateId, lacksEntryId, SessionEntryMigration } from "./session-migrations";
 import {
 	computeDefaultSessionDir,
 	computeDefaultSessionDirAsync,
@@ -153,7 +182,7 @@ import {
 	writeTerminalBreadcrumb,
 } from "./session-paths";
 import { maskSessionEntry, maskTitleUpdate } from "./session-entry-mask";
-import { forgetExternalizedBlobs, prepareEntryForPersistence } from "./session-persistence";
+import { forgetExternalizedBlobs, persistedEntryText } from "./session-persistence";
 import { loadPinnedSessionIds, sortPinnedFirst } from "./session-pins";
 import {
 	defaultSessionStorage,
@@ -162,9 +191,13 @@ import {
 	isSessionStoreOutage,
 	isSessionStoreWriteRefusal,
 	MemorySessionStorage,
+	retryRacedRead,
+	SESSION_HEADER_PREFIX_BYTES,
+	sessionHeaderIdInPrefix,
 	type SessionClaimHolder,
 	sessionJournalLiveness,
 	SessionLeaseLostError,
+	SessionReadConflictError,
 	type SessionStorage,
 	type SessionStorageWriter,
 	SessionWriteConflictError,
@@ -189,6 +222,18 @@ import {
 	recordSessionRecap,
 	recordSessionTitle,
 } from "./session-index";
+import {
+	applyEntryPatches,
+	ENTRY_PATCH_CUSTOM_TYPE,
+	type EntryPatch,
+	entryAcceptsPatch,
+	isEntryPatchRecord,
+	maskEntryPatchRecord,
+	setPatchedFields,
+	toEntryPatchData,
+	withoutEntryPatches,
+} from "./entry-patches";
+import { applyToolResultPrunes } from "./tool-result-prunes";
 
 const JSONL_SUFFIX_LENGTH = ".jsonl".length;
 const DRAFT_ONLY_SESSION_MARKER = ".draft-only-session";
@@ -201,9 +246,8 @@ const ACK_COMPARE_WINDOW_BYTES = 1 << 16;
  * alone. Bounds what a heal holds in memory however long the backlog grew.
  */
 export const SESSION_TAIL_APPEND_CHUNK_BYTES = 4 * 1024 * 1024;
-const DISCARDED_ENTRY_BRANCH_MARKER = "discarded-entry-branch";
-/** `model_usage` purpose carrying the billed usage of an assistant turn removed by `discardEntryDurably`. */
-const DISCARDED_TURN_USAGE_PURPOSE = "discarded-turn";
+/** `details.kind` of the empty `branch_summary` {@link SessionManager.discardEntryDurably} writes. */
+export const DISCARDED_ENTRY_BRANCH_MARKER = "discarded-entry-branch";
 /**
  * Read-back-and-retry passes one full rewrite makes after meeting another
  * writer's entries. Each pass re-reads the file, so only a writer that appends
@@ -219,11 +263,11 @@ export interface SessionBranchOrigin {
 /** Bytes read from a session file to identify its header or walk a rewind's `branchOf` chain. */
 const SESSION_HEADER_PEEK_BYTES = 64 * 1024;
 
-/** What a store holds at a session's path: nothing, a body (by length and hash), or unknown. */
+/** What a store holds at a session's path: nothing, a body (by byte length and SHA-256), or unknown. */
 type StoredTranscriptState =
 	| { kind: "absent" }
 	| { kind: "unread" }
-	| { kind: "present"; size: number; hash: number | bigint };
+	| { kind: "present"; size: number; sha256: string };
 
 /** A fresh session id. */
 export function mintSessionId(): string {
@@ -597,6 +641,11 @@ function normalizeLoadedUsage(entries: SessionEntry[]): number {
 	return repaired;
 }
 
+/** Report the assistant messages a load completed the usage of. */
+function warnRepairedUsage(count: number): void {
+	if (count > 0) logger.warn("Loaded assistant messages with incomplete usage", { count });
+}
+
 function addUsage(target: UsageStatistics, usage: Usage | undefined): void {
 	if (!usage) return;
 	target.input += usage.input;
@@ -698,7 +747,7 @@ function isAssistantEntry(entry: SessionEntry): boolean {
 	return entry.type === "message" && entry.message.role === "assistant";
 }
 
-/** Whether a record read back from a session file is shaped like a session entry (not a header). */
+/** Whether a stored non-header record has the identity fields of a session entry. */
 function isAppendedEntry(record: unknown): record is SessionEntry {
 	return (
 		typeof record === "object" &&
@@ -798,7 +847,8 @@ export function newestCopiedEntryId(path: readonly SessionEntry[]): string | und
  */
 export class SessionEntryIndex {
 	#entriesById = new Map<string, SessionEntry>();
-	#children = new Map<string | null, SessionEntry[]>();
+	/** Children by parent: a lone child (most entries have one) is stored without an array. */
+	#children = new Map<string | null, SessionEntry | SessionEntry[]>();
 	#labels = new Map<string, string>();
 	#leaf: string | null = null;
 	#usage = emptyUsageStatistics();
@@ -836,7 +886,14 @@ export class SessionEntryIndex {
 	rebuild(entries: readonly SessionEntry[]): void {
 		this.clear();
 		for (const entry of entries) this.insert(entry);
-		// A captured late-usage leaf can dangle after its target was rolled back or rewritten away.
+		this.settleLeaf(entries);
+	}
+
+	/**
+	 * Finish inserting `entries`, all of them, one by one: a captured late-usage
+	 * leaf can dangle after its target was rolled back or rewritten away.
+	 */
+	settleLeaf(entries: readonly SessionEntry[]): void {
 		if (this.#leaf !== null && !this.#entriesById.has(this.#leaf)) this.setLeaf(lastSelfSelectedLeafId(entries));
 	}
 
@@ -866,12 +923,15 @@ export class SessionEntryIndex {
 		}
 
 		const bucket = this.#children.get(entry.parentId);
-		if (bucket) bucket.push(entry);
-		else this.#children.set(entry.parentId, [entry]);
+		if (bucket === undefined) this.#children.set(entry.parentId, entry);
+		else if (Array.isArray(bucket)) bucket.push(entry);
+		else this.#children.set(entry.parentId, [bucket, entry]);
 		// A child indexed before its parent (an out-of-order journal) already holds a user turn.
-		if (isUserRequestEntry(entry) || this.#children.get(entry.id)?.some(child => this.#withUserTurn.has(child.id))) {
-			this.#markUserTurn(entry);
-		}
+		const children = this.#children.get(entry.id);
+		const childHasUserTurn = Array.isArray(children)
+			? children.some(child => this.#withUserTurn.has(child.id))
+			: children !== undefined && this.#withUserTurn.has(children.id);
+		if (isUserRequestEntry(entry) || childHasUserTurn) this.#markUserTurn(entry);
 
 		if (entry.type === "label") {
 			if (entry.label) this.#labels.set(entry.targetId, entry.label);
@@ -978,7 +1038,7 @@ export class SessionEntryIndex {
 		for (let index = path.length - 1; index >= 0 && branch === undefined; index--) {
 			const entry = path[index]!;
 			const siblings = this.#children.get(entry.parentId);
-			if (!siblings || siblings.length < 2) continue;
+			if (!Array.isArray(siblings) || siblings.length < 2) continue;
 			const branches = siblings.filter(sibling => sibling === entry || this.#withUserTurn.has(sibling.id));
 			if (branches.length < 2) continue;
 			branches.sort(entriesByTimestamp);
@@ -989,11 +1049,15 @@ export class SessionEntryIndex {
 		const seen = new Set<string>();
 		let cursor = this.#leaf;
 		while (true) {
-			const next = this.#children
-				.get(cursor)
-				?.filter(child => this.#withUserTurn.has(child.id))
-				.sort(entriesByTimestamp)
-				.at(-1);
+			const children = this.#children.get(cursor);
+			const next: SessionEntry | undefined = Array.isArray(children)
+				? children
+						.filter(child => this.#withUserTurn.has(child.id))
+						.sort(entriesByTimestamp)
+						.at(-1)
+				: children !== undefined && this.#withUserTurn.has(children.id)
+					? children
+					: undefined;
 			if (!next || seen.has(next.id)) break;
 			seen.add(next.id);
 			if (isUserRequestEntry(next)) ahead++;
@@ -1005,7 +1069,9 @@ export class SessionEntryIndex {
 	}
 
 	childrenOf(parentId: string): SessionEntry[] {
-		return [...(this.#children.get(parentId) ?? [])];
+		const bucket = this.#children.get(parentId);
+		if (bucket === undefined) return [];
+		return Array.isArray(bucket) ? [...bucket] : [bucket];
 	}
 
 	labelFor(id: string): string | undefined {
@@ -1164,6 +1230,136 @@ interface SessionManagerStateSnapshot {
 	taskSiblingCandidate: string | undefined;
 	header: SessionHeader;
 	entries: SessionEntry[];
+	/** The store the cold ones among `entries` were written to; shared with the manager that captured them. */
+	coldStore: ColdEntryStore | undefined;
+	/** The model the cut was last computed for, which the agent's context was built for. */
+	coldCutModel: Model | undefined;
+}
+
+/** {@link SessionManager.coldStoreStats}: how much of the session lives in its cold entry store. */
+export interface ColdStoreStats {
+	/** Entries whose large values are read from the store on access. */
+	coldEntries: number;
+	/** Bytes of records in the store. */
+	storeBytes: number;
+	/** Records read back to serve a field read. */
+	materializations: number;
+	/** Cold entries made whole again. */
+	hydrations: number;
+	/**
+	 * Whether the store keeps new records compressed in memory: no store file
+	 * could be made under `os.tmpdir()`, or a write to it failed.
+	 */
+	storeInMemory: boolean;
+	/** Bytes of the compressed blocks of records the store keeps in memory. */
+	compressedBytes: number;
+}
+
+/** Options of {@link SessionManager.buildSessionContext}. */
+export interface SessionContextBuildOptions extends BuildSessionContextOptions {
+	/**
+	 * The build only measures the context (`model`'s, for a fit check) and does
+	 * not become the agent's context: it adopts no model and moves no cut, so
+	 * every entry stays cold or whole as it is, and a cold one is read through
+	 * its accessors.
+	 */
+	measureOnly?: boolean;
+}
+
+/** Short strings shared across a load's entries; longer ones are mostly unique. */
+const INTERNED_STRING_MAX_UNITS = 64;
+/** Runtimes are shared up to this JSON length: a source checkout's, with commit and branch, runs past 64. */
+const INTERNED_RUNTIME_MAX_UNITS = 256;
+/** Distinct values one load shares at most, so unique values cannot grow the tables without bound. */
+const INTERNED_VALUES_MAX = 16_384;
+
+/**
+ * Shares equal values among the entries one load parses, which the parser
+ * gives each its own copy of: short strings of the entry and of its message
+ * (a string's identity is not observable), each `parentId` with its parent's
+ * `id`, and the `runtime` identity, the same for every entry one build wrote,
+ * which is frozen once shared. Memory per entry is what a long session's
+ * older entries keep in memory, so the copies add up.
+ */
+class LoadedValueInterner {
+	readonly #strings = new Map<string, string>();
+	readonly #runtimes = new Map<string, object>();
+
+	/** Share `entry`'s values with the entries already interned; `parent` is its parent entry, if loaded. */
+	intern(entry: SessionEntry, parent: SessionEntry | undefined): void {
+		const holder = entry as unknown as Record<string, unknown>;
+		this.#internStrings(holder);
+		if (parent && entry.parentId === parent.id) holder.parentId = parent.id;
+		const runtime = holder.runtime;
+		if (typeof runtime === "object" && runtime !== null) holder.runtime = this.#internRuntime(runtime);
+		const message = entry.type === "message" ? holder.message : undefined;
+		if (typeof message === "object" && message !== null && !Array.isArray(message)) {
+			this.#internStrings(message as Record<string, unknown>);
+		}
+	}
+
+	#internStrings(holder: Record<string, unknown>): void {
+		for (const key of Object.keys(holder)) {
+			if (key === "id" || key === "parentId" || key === "timestamp") continue;
+			const value = holder[key];
+			if (typeof value !== "string" || value.length > INTERNED_STRING_MAX_UNITS) continue;
+			const shared = this.#strings.get(value);
+			if (shared !== undefined) holder[key] = shared;
+			else if (this.#strings.size < INTERNED_VALUES_MAX) this.#strings.set(value, value);
+		}
+	}
+
+	#internRuntime(runtime: object): object {
+		const key = internedRuntimeKey(runtime);
+		if (key === undefined) return runtime;
+		const shared = this.#runtimes.get(key);
+		if (shared) return shared;
+		if (this.#runtimes.size >= INTERNED_VALUES_MAX) return runtime;
+		this.#runtimes.set(key, Object.freeze(runtime));
+		return runtime;
+	}
+}
+
+/**
+ * The JSON text of `runtime` as the key the loaded entries share it under, or
+ * `undefined` when it is longer than {@link INTERNED_RUNTIME_MAX_UNITS} and so
+ * shared with nothing. {@link jsonTextMayFit} rejects a large runtime without
+ * serializing it, so an entry carrying one nested deeper than `JSON.stringify`
+ * recurses (a transcript line can nest 400,000 levels) is read without the
+ * `RangeError` serializing it raises, and one it accepts serializes.
+ */
+function internedRuntimeKey(runtime: object): string | undefined {
+	if (!jsonTextMayFit(runtime, INTERNED_RUNTIME_MAX_UNITS)) return undefined;
+	const key = stringifyJson(runtime);
+	return key !== undefined && key.length <= INTERNED_RUNTIME_MAX_UNITS ? key : undefined;
+}
+
+/** A session file streamed into memory, its older entries cold; see `SessionManager.#loadTranscript`. */
+interface LoadedTranscript extends SessionFileVisit {
+	/** `undefined` when the file holds no entries (or is missing). */
+	header: SessionHeader | undefined;
+	entries: SessionEntry[];
+	index: SessionEntryIndex;
+	coldStore: ColdEntryStore | undefined;
+	/** Whether a migration changed the entries, so the file needs a rewrite. */
+	migrated: boolean;
+	/** Whether stale replay metadata was stripped from an assistant entry. */
+	sanitized: boolean;
+	/** Assistant messages whose incomplete usage was completed. */
+	repairedUsage: number;
+}
+
+/** How {@link SessionManager.forkFrom} turns each source entry into one of the fork's. */
+interface ForkEntryOptions {
+	resetInheritedCost?: boolean;
+}
+
+/** Where `SessionManager.#loadTranscript` reads a transcript from and what it does to each entry. */
+interface TranscriptLoadOptions {
+	throwIfMissing?: boolean;
+	fork?: ForkEntryOptions;
+	/** The transcript already read whole (a small file `probeSessionFile` loaded): visited instead of reading it again. */
+	preloaded?: SessionLoadResult;
 }
 
 interface DiskQueueOptions {
@@ -1181,6 +1377,9 @@ interface PendingDrop {
 	settled: PromiseWithResolvers<void>;
 }
 
+/** A fenced rewrite published, was superseded, or handed its write conflict to queued recovery. */
+type FencedRewriteOutcome = "published" | "skipped" | "handedOver";
+
 interface AtomicEntryBatch {
 	collecting: boolean;
 	entryIds: Set<string>;
@@ -1194,8 +1393,8 @@ interface AtomicEntryBatch {
  * The state a full-file body was serialized from, cheap to compare against
  * the live state. Entries change only by append, array replacement (which
  * bumps the entries generation), or an in-place update announced through
- * `rewriteEntries()` (which bumps the revision); the title slot and header
- * are small and compared by value.
+ * `rewriteEntries()` or `patchEntries()` (which bump the revision); the title
+ * slot and header are small and compared by value.
  */
 interface SessionBodyStamp {
 	generation: number;
@@ -1237,7 +1436,7 @@ function durableFrontier(generation: number, count: number, size: number): Durab
 	};
 }
 
-/** Entries another writer added to the session file, and where they sit in it (see `#foreignEntriesIn`). */
+/** Entries another writer added to the session file, and where they sit in it (see `#foreignEntryScan`). */
 interface ForeignEntries {
 	foreign: SessionEntry[];
 	at: number;
@@ -1257,14 +1456,149 @@ interface SessionFileBody {
 	stamp: SessionBodyStamp;
 }
 
-/** Whether `text` is exactly the concatenation of `lines`, compared without building it. */
-function textMatchesLines(text: string, lines: Iterable<string>): boolean {
-	let offset = 0;
-	for (const line of lines) {
-		if (!text.startsWith(line, offset)) return false;
-		offset += line.length;
+/** A body's UTF-8 byte length and SHA-256, which {@link chunksMatchBody} compares stored chunks with. */
+interface SessionBodyDigest {
+	readonly bytes: number;
+	readonly sha256: string;
+}
+
+/** {@link SessionBodyDigest} of `body`, hashed while holding one line of it at a time. */
+function sessionBodyDigest(body: SessionFileBody): SessionBodyDigest {
+	const hasher = new Bun.CryptoHasher("sha256");
+	for (const line of body.lines) hasher.update(line);
+	// Iterating `lines` counted the body's bytes again.
+	return { bytes: body.bytes, sha256: hasher.digest("hex") };
+}
+
+/**
+ * Whether stored chunks are exactly the bytes `expected` describes, compared
+ * by byte length and SHA-256 while holding one stored chunk at a time.
+ */
+async function chunksMatchBody(chunks: AsyncIterable<Uint8Array>, expected: SessionBodyDigest): Promise<boolean> {
+	const stored = new Bun.CryptoHasher("sha256");
+	let storedBytes = 0;
+	for await (const chunk of chunks) {
+		storedBytes += chunk.byteLength;
+		if (storedBytes > expected.bytes) return false;
+		stored.update(chunk);
 	}
-	return offset === text.length;
+	return storedBytes === expected.bytes && stored.digest("hex") === expected.sha256;
+}
+
+/**
+ * One read of the transcript stored at `filePath`, in the parts {@link transcriptByteChunks} yields, holding
+ * one part at a time: its byte length and SHA-256, as {@link sessionBodyDigest} describes a body, and, with
+ * `parseHeader`, the first entry the streamed parse finds in it, the header {@link parseSessionContent}
+ * would find. A missing transcript throws ENOENT.
+ */
+async function readStoredTranscriptPass(
+	filePath: string,
+	storage: SessionStorage,
+	parseHeader: boolean,
+): Promise<{ size: number; sha256: string; first: FileEntry | undefined }> {
+	const hasher = new Bun.CryptoHasher("sha256");
+	let size = 0;
+	const add = (chunk: Uint8Array): void => {
+		size += chunk.byteLength;
+		hasher.update(chunk);
+	};
+	const chunks = transcriptByteChunks(filePath, storage);
+	let first: FileEntry | undefined;
+	if (parseHeader) {
+		// The parse goes on to the end, so every part is hashed; it keeps no entry but the first.
+		await visitEntriesFromFileStream(
+			filePath,
+			entry => {
+				first ??= entry;
+			},
+			{ chunks, onChunk: add, throwIfMissing: true },
+		);
+	} else {
+		for await (const chunk of chunks) add(chunk);
+	}
+	return { size, sha256: hasher.digest("hex"), first };
+}
+
+/** Bytes of one synchronous read of a stored transcript; see {@link transcriptByteChunksSync}. */
+const SYNC_READ_WINDOW_BYTES = 1024 * 1024;
+
+/**
+ * The stored transcript at `filePath` as synchronous chunks of at most
+ * {@link SYNC_READ_WINDOW_BYTES}: windows of the file itself for file storage,
+ * whatever its other range readers do; windows through `readTextRangeSync` for
+ * another storage that has it, read twice (see {@link checkedTextRangeWindows});
+ * otherwise its whole `readTextSync` text as one chunk; `undefined` when the
+ * storage reads nothing synchronously. A missing transcript throws ENOENT once
+ * iterated.
+ */
+function transcriptByteChunksSync(filePath: string, storage: SessionStorage): Iterable<Uint8Array> | undefined {
+	if (storage instanceof FileSessionStorage) return fileWindows(filePath);
+	const readRange = storage.readTextRangeSync;
+	if (readRange)
+		return checkedTextRangeWindows(filePath, (start, end) => readRange.call(storage, filePath, start, end));
+	const readText = storage.readTextSync;
+	if (readText) return wholeText(() => readText.call(storage, filePath));
+	return undefined;
+}
+
+/**
+ * {@link textRangeWindows}, then the same windows read again and compared by
+ * SHA-256 with what was yielded: a storage that reads by range holds nothing
+ * open across windows, so another writer's full write between two of them
+ * would hand back a mix of two bodies. A second read that differs throws
+ * {@link SessionReadConflictError} for `filePath` once the windows ran out.
+ */
+function* checkedTextRangeWindows(
+	filePath: string,
+	readRange: (start: number, end: number) => string,
+): Generator<Uint8Array> {
+	const yielded = new Bun.CryptoHasher("sha256");
+	for (const window of textRangeWindows(readRange)) {
+		yielded.update(window);
+		yield window;
+	}
+	const again = new Bun.CryptoHasher("sha256");
+	for (const window of textRangeWindows(readRange)) again.update(window);
+	if (again.digest("hex") !== yielded.digest("hex")) throw new SessionReadConflictError(filePath);
+}
+
+/**
+ * Successive windows of a transcript `readRange` decodes. A window that ends
+ * inside a multibyte character decodes its first bytes as U+FFFD, so trailing
+ * U+FFFD characters are read again at the head of the next window.
+ */
+function* textRangeWindows(readRange: (start: number, end: number) => string): Generator<Uint8Array> {
+	let position = 0;
+	for (;;) {
+		const text = readRange(position, position + SYNC_READ_WINDOW_BYTES);
+		if (text.length === 0) return;
+		let end = text.length;
+		while (end > 0 && text.charCodeAt(end - 1) === 0xfffd) end--;
+		const window = Buffer.from(end > 0 ? text.slice(0, end) : text, "utf8");
+		position += window.byteLength;
+		yield window;
+	}
+}
+
+/** Successive windows of the file at `filePath`, each valid until the next is read. */
+function* fileWindows(filePath: string): Generator<Uint8Array> {
+	const fd = fs.openSync(filePath, "r");
+	try {
+		const window = Buffer.allocUnsafe(SYNC_READ_WINDOW_BYTES);
+		let position = 0;
+		for (;;) {
+			const read = fs.readSync(fd, window, 0, window.length, position);
+			if (read === 0) return;
+			position += read;
+			yield window.subarray(0, read);
+		}
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
+function* wholeText(readText: () => string): Generator<Uint8Array> {
+	yield Buffer.from(readText(), "utf8");
 }
 
 /**
@@ -1409,6 +1743,30 @@ export class ForkSourceNotFoundError extends Error {
 }
 
 /**
+ * A count of a transcript's entries toward its "unindexed" verdict: it has
+ * non-header entries and none of them has an id, so it may predate ids
+ * altogether (see migrateToCurrentVersion).
+ */
+class UnindexedCount {
+	#sawEntry = false;
+	#sawId = false;
+
+	/** Counts `entry`; true when it is a non-header entry with an id, which settles the verdict as false. */
+	add(entry: FileEntry): boolean {
+		if (entry.type === "session") return false;
+		this.#sawEntry = true;
+		if (lacksEntryId(entry)) return false;
+		this.#sawId = true;
+		return true;
+	}
+
+	/** The verdict on the entries counted so far. */
+	get unindexed(): boolean {
+		return this.#sawEntry && !this.#sawId;
+	}
+}
+
+/**
  * Stores and navigates an append-only conversation journal.
  *
  * A session is a JSONL file: one header line followed by entries. Entries form a
@@ -1485,6 +1843,25 @@ export class SessionManager {
 		this.#entriesGeneration++;
 	}
 	#index = new SessionEntryIndex();
+	/**
+	 * Whether entries before the context cut move to a {@link ColdEntryStore}.
+	 * Every persisted manager does; an in-memory one, or one opened with
+	 * `coldStore: false`, holds every entry.
+	 */
+	readonly #coldStoreEnabled: boolean;
+	/** The store new cold entries go to; created when the first entry turns cold. */
+	#coldStore: ColdEntryStore | undefined;
+	/** The model the cut was last computed for (see `coldCutPathIndex`); unset until a context build names one. */
+	#coldCutModel: Model | undefined;
+	/**
+	 * The leaf, the entries, the newest compaction or the model changed since
+	 * the cut was last applied: set by {@link #setLeaf} when the leaf moves,
+	 * {@link #reindexEntries}, {@link #recordEntry} for a compaction,
+	 * {@link #staleColdBoundary} when it adopts a model, and
+	 * {@link #resetColdCut} when asked; cleared by {@link buildSessionContext}
+	 * once the build that applies the cut made its entries whole and returned.
+	 */
+	#coldCutStale = false;
 
 	/** A full body reached the session file and nothing has replaced it since; crosses the lazy file-creation gate. */
 	#fileIsCurrent = false;
@@ -1585,8 +1962,13 @@ export class SessionManager {
 	#released = false;
 	/** Set by {@link releaseRetainedEntries}: `#entries` was cleared, so `#serializeBody()` is no longer authoritative. */
 	#entriesReleased = false;
-	/** Set by {@link seal} with `keepEntries`: the end of a hold does not release the entries. */
+	/**
+	 * Set by {@link seal} with `keepEntries`: the end of a hold does not release the entries, and close
+	 * retains the cold store for its owner.
+	 */
 	#keepsEntries = false;
+	/** A failed close kept its cold store open until `releaseRetainedEntries`. */
+	#closeLeftColdStore = false;
 	/** Serializes async disk work (flush/close/atomic rewrite). Appends are synchronous and bypass it. */
 	#diskTail: Promise<void> = Promise.resolve();
 	#diskFailure: Error | undefined;
@@ -1709,6 +2091,7 @@ export class SessionManager {
 		persist: boolean,
 		storage: SessionStorage,
 		sessionStorageDirs?: readonly string[],
+		coldStore: boolean = persist,
 	) {
 		this.#cwd = cwd;
 		// Absolute, so session files (and `PI_SESSION_FILE` in bash and eval) stay
@@ -1721,6 +2104,7 @@ export class SessionManager {
 		// persists and cannot draw again, landed before the transcript write that names it.
 		this.#blobs = new BlobStore(getBlobsDir(), storage.blobTier);
 		this.#origin = parseSessionOrigin($env.PI_SESSION_ORIGIN);
+		this.#coldStoreEnabled = coldStore;
 
 		if (persist && sessionDir) {
 			try {
@@ -2145,7 +2529,7 @@ export class SessionManager {
 			stored = null;
 		}
 		if (stored === this.#expectedDiskSize || this.#sessionFile !== sessionFile) return;
-		await this.#setSessionFile(sessionFile, undefined, { keepClaim: true });
+		await this.#setSessionFile(sessionFile, { keepClaim: true });
 	}
 
 	/**
@@ -2404,10 +2788,12 @@ export class SessionManager {
 	 * conflict as before. A fresh file that already exists is never recovered,
 	 * so a colliding sibling cannot move again. Backends that defer sync
 	 * publishes also report as before: there a conflict can be this manager
-	 * racing its own unconfirmed publish, not another writer, and a rewrite
-	 * computed from a stale view rejects so its caller retries from a fresh
-	 * load. The one exception is a write this manager queued (`queued`) on a
-	 * store that recovers queued conflicts (see {@link #recoversQueuedConflicts}).
+	 * racing its own unconfirmed publish, not another writer. The one
+	 * exception is a write this manager queued (`queued`) on a store that
+	 * recovers queued conflicts (see {@link #recoversQueuedConflicts}), which
+	 * lets this manager's own writes settle before it reads the file again; a
+	 * refused full rewrite on such a store goes to that recovery too (see
+	 * {@link #recoverQueuedConflict}).
 	 */
 	#conflictedSessionFile(error: unknown, queued = false): string | undefined {
 		const sessionFile = this.#sessionFile;
@@ -2438,46 +2824,77 @@ export class SessionManager {
 	}
 
 	/**
-	 * The entries `content` holds that this manager does not, or `undefined`
-	 * when it is not this session's journal. `at` is where they go in
+	 * A visitor of the stored transcript, entry by entry, that finds the entries
+	 * it holds that this manager does not, with the visit's `options`, which
+	 * count its malformed records and the bytes it read (`bytes()`: the stored
+	 * size once it read the whole transcript). `found()` is `undefined` when the
+	 * transcript is not this session's journal (its first entry is not this
+	 * session's header), and the visit stops there. `at` is where they go in
 	 * `#entries` to keep the file's order: after the last entry both hold, so
 	 * this manager's entries the file lacks still follow them.
 	 * `extendsFrontier` reports that the file is this manager's first
 	 * `shared` entries, at least the durable frontier's, followed only by
 	 * them: another writer (a clone's original healing a missed entry) may
-	 * have appended this manager's own next entries before them.
+	 * have appended this manager's own next entries before them. One scan
+	 * serves one read: a read again starts a new scan.
 	 */
-	#foreignEntriesIn(content: string): ForeignEntries | undefined {
-		const { entries, invalidHeader, malformedRecords } = parseSessionContent(content);
-		const header = entries[0];
-		if (invalidHeader || header?.type !== "session" || header.id !== this.#sessionId) return undefined;
-		const durable = this.#durable;
-		let extendsFrontier =
-			malformedRecords === 0 &&
-			durable?.generation === this.#entriesGeneration &&
-			durable.issued === durable.confirmed;
+	#foreignEntryScan(): {
+		visit: (entry: FileEntry) => boolean;
+		options: Pick<VisitEntriesFromFileStreamOptions, "onMalformedRecord" | "onChunk">;
+		bytes: () => number;
+		found: () => ForeignEntries | undefined;
+	} {
+		let ownJournal: boolean | undefined;
+		let malformedRecords = 0;
+		let bytes = 0;
+		let sharedInOrder = true;
 		const foreign: SessionEntry[] = [];
 		const shared = new Set<string>();
-		for (let i = 1; i < entries.length; i++) {
-			const entry = entries[i] as SessionEntry;
-			if (!this.#index.has(entry.id)) {
-				foreign.push(entry);
-				continue;
-			}
-			shared.add(entry.id);
-			const sharedEntry = this.#index.get(entry.id);
-			if (
-				foreign.length > 0 ||
-				this.#entries[shared.size - 1]?.id !== entry.id ||
-				sharedEntry?.parentId !== entry.parentId
-			) {
-				extendsFrontier = false;
-			}
-		}
-		if (durable === undefined || shared.size < durable.confirmed) extendsFrontier = false;
-		let at = this.#entries.length;
-		while (at > 0 && !shared.has(this.#entries[at - 1]!.id)) at--;
-		return { foreign, at, shared: shared.size, extendsFrontier };
+		return {
+			visit: raw => {
+				if (ownJournal === undefined) {
+					ownJournal = raw.type === "session" && raw.id === this.#sessionId;
+					return ownJournal;
+				}
+				const entry = raw as SessionEntry;
+				if (!this.#index.has(entry.id)) {
+					foreign.push(entry);
+					return true;
+				}
+				shared.add(entry.id);
+				const sharedEntry = this.#index.get(entry.id);
+				if (
+					foreign.length > 0 ||
+					this.#entries[shared.size - 1]?.id !== entry.id ||
+					sharedEntry?.parentId !== entry.parentId
+				) {
+					sharedInOrder = false;
+				}
+				return true;
+			},
+			options: {
+				onMalformedRecord: () => {
+					malformedRecords++;
+				},
+				onChunk: chunk => {
+					bytes += chunk.byteLength;
+				},
+			},
+			bytes: () => bytes,
+			found: () => {
+				if (!ownJournal) return undefined;
+				const durable = this.#durable;
+				const extendsFrontier =
+					sharedInOrder &&
+					malformedRecords === 0 &&
+					durable?.generation === this.#entriesGeneration &&
+					durable.issued === durable.confirmed &&
+					shared.size >= durable.confirmed;
+				let at = this.#entries.length;
+				while (at > 0 && !shared.has(this.#entries[at - 1]!.id)) at--;
+				return { foreign, at, shared: shared.size, extendsFrontier };
+			},
+		};
 	}
 
 	/**
@@ -2488,7 +2905,10 @@ export class SessionManager {
 	 * manager's first entries, at least the durable frontier's, followed by
 	 * them, the frontier extends over all of them, so this manager's next
 	 * entries follow as an append; otherwise the retried rewrite republishes
-	 * them with the rest.
+	 * them with the rest. A `tool_result_prune` record among them blanks the
+	 * tool results it names, and an `entry_patch` record sets its fields on
+	 * the entries it names, as a load does: the rewrite writes those effects
+	 * inline and the patch record empty.
 	 */
 	#adoptForeignEntries(found: ForeignEntries, diskSize: number): void {
 		const leaf = this.#index.leafId();
@@ -2503,6 +2923,17 @@ export class SessionManager {
 		this.#index.setLeaf(leaf);
 		this.#entries = [...this.#entries.slice(0, found.at), ...kept, ...this.#entries.slice(found.at)];
 		this.#expectedDiskSize = diskSize;
+		// A cold target is made whole without reading its images, and goes back to the store with the values
+		// the records set, as `updateEntryBody` does; one that stays whole gets its images, as whole entries hold them.
+		const hydrated: SessionEntry[] = [];
+		const targets = wholeTargetsOf(this.#index, hydrated);
+		const pruned = applyToolResultPrunes(kept, targets);
+		const patched = applyEntryPatches(kept, targets);
+		for (const target of hydrated) {
+			if (!convertToColdEntry(target, () => this.#openColdStore()))
+				resolveBlobRefsInEntriesSync([target], this.#blobs);
+		}
+		if (pruned || patched) this.#bodyRevision++;
 		this.#durable =
 			found.extendsFrontier && durable && kept.length === found.foreign.length
 				? durableFrontier(this.#entriesGeneration, found.shared + kept.length, diskSize)
@@ -2532,12 +2963,9 @@ export class SessionManager {
 			return false;
 		let headerId: string | undefined;
 		try {
-			const prefix = this.#storage.readTextRangeSync(
-				sessionFile,
-				0,
-				Math.min(SESSION_HEADER_PEEK_BYTES, durable.issuedSize),
+			headerId = sessionHeaderIdInPrefix(
+				this.#storage.readTextRangeSync(sessionFile, 0, Math.min(SESSION_HEADER_PREFIX_BYTES, durable.issuedSize)),
 			);
-			headerId = sessionHeaderFromPrefix(Buffer.from(prefix, "utf8"))?.header.id;
 		} catch {
 			return false;
 		}
@@ -2607,8 +3035,18 @@ export class SessionManager {
 	 * an external tool) appending to the file this process owns. Overwriting
 	 * would erase those entries and retrying blindly can never succeed, so read
 	 * the file back, keep its new entries, and retry against the size just read.
-	 * A deleted file is recreated; a file that no longer reads as this session
-	 * is left untouched and the session moves to a sibling.
+	 * File storage, and a storage with `readTextRangeSync`, read the file in
+	 * bounded windows parsed as they arrive, so the transcript is not held
+	 * whole; a storage with only `readTextSync` gives its whole text at once
+	 * (see `transcriptByteChunksSync`). A deleted file is recreated; a file that
+	 * no longer reads as this session is left untouched and the session moves
+	 * to a sibling. A read that another writer's full write changed between
+	 * two windows (`SessionReadConflictError`, see {@link checkedTextRangeWindows})
+	 * is read again from the start, at most {@link MAX_WRITE_CONFLICT_RECOVERIES}
+	 * reads in all as {@link #recoverFromWriteConflict} does, then the session
+	 * moves to a sibling as `contested`: the rewrite is never retried without a
+	 * whole read of one body, since its size check could pass against the other
+	 * writer's body and overwrite it.
 	 *
 	 * After {@link MAX_WRITE_CONFLICT_RECOVERIES} passes (`recoveries`) the
 	 * other writer is still racing every read-to-publish window: leave the file
@@ -2620,31 +3058,38 @@ export class SessionManager {
 		const contested = this.#conflictedSessionFile(error);
 		if (!contested) return undefined;
 		if (recoveries >= MAX_WRITE_CONFLICT_RECOVERIES) return this.#moveOffSessionFile("contested");
-		if (!this.#storage.readTextSync) return undefined;
-		let content: string;
-		try {
-			content = this.#storage.readTextSync(contested);
-		} catch (readError) {
-			if (!isEnoent(readError)) return this.#moveOffSessionFile("replaced");
-			this.#expectedDiskSize = null;
-			this.#durable = undefined;
+		for (let reads = 1; ; reads++) {
+			const chunks = transcriptByteChunksSync(contested, this.#storage);
+			if (!chunks) return undefined;
+			const scan = this.#foreignEntryScan();
+			try {
+				visitEntriesFromChunksSync(chunks, scan.visit, scan.options);
+			} catch (readError) {
+				if (readError instanceof SessionReadConflictError) {
+					if (reads >= MAX_WRITE_CONFLICT_RECOVERIES) return this.#moveOffSessionFile("contested");
+					continue;
+				}
+				if (!isEnoent(readError)) return this.#moveOffSessionFile("replaced");
+				this.#expectedDiskSize = null;
+				this.#durable = undefined;
+				return contested;
+			}
+			const found = scan.found();
+			if (!found) return this.#moveOffSessionFile("replaced");
+			resolveBlobRefsInEntriesSync(found.foreign, this.#blobs);
+			this.#adoptForeignEntries(found, scan.bytes());
 			return contested;
 		}
-		const found = this.#foreignEntriesIn(content);
-		if (!found) return this.#moveOffSessionFile("replaced");
-		resolveBlobRefsInEntriesSync(found.foreign, this.#blobs);
-		this.#adoptForeignEntries(found, Buffer.byteLength(content, "utf8"));
-		return contested;
 	}
 
 	/**
-	 * Asynchronous {@link #recoverFromWriteConflictSync}. For a write this
-	 * manager queued (`queued`, see {@link #recoverQueuedConflict}) on a
-	 * backend that defers publishes it first lets this manager's own queued
-	 * writes to the file settle and reloads the store's index, so the content
-	 * it reads back, and the size the retry is checked against, are the
-	 * store's, never a write of this manager still in flight; a conflict on a
-	 * file this manager already moved off retries at the sibling it went on in.
+	 * Asynchronous `#recoverFromWriteConflictSync`, reading the storage's chunk stream.
+	 * Queued SQL writes first settle and refresh the index, so read-back and the
+	 * retry's size describe storage, not this manager's optimistic writes.
+	 * A conflict on a file already left retries at its sibling. A read another
+	 * writer's full write or delete interrupts retries from the start, at most
+	 * MAX_WRITE_CONFLICT_RECOVERIES reads. Past that bound the session moves
+	 * off as contested; a partial read never authorizes a rewrite.
 	 */
 	async #recoverFromWriteConflict(error: unknown, recoveries: number, queued = false): Promise<string | undefined> {
 		if (
@@ -2666,40 +3111,59 @@ export class SessionManager {
 			if (this.#sessionFile !== contested) return this.#sessionFile;
 		}
 		const epoch = this.#diskEpoch;
-		let content: string;
-		try {
-			content = await this.#storage.readText(contested);
-		} catch (readError) {
-			// A synchronous rewrite during the read already recovered; retry against its result.
-			if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
-			if (!isEnoent(readError)) return this.#moveOffSessionFile("replaced");
-			this.#expectedDiskSize = null;
-			this.#durable = undefined;
-			return contested;
+		let scan = this.#foreignEntryScan();
+		for (let reads = 1; ; reads++) {
+			try {
+				await visitEntriesFromFileStream(contested, scan.visit, {
+					...scan.options,
+					storage: this.#storage,
+					throwIfMissing: true,
+				});
+				break;
+			} catch (readError) {
+				// A synchronous rewrite during the read already recovered; retry against its result.
+				if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
+				if (readError instanceof SessionReadConflictError) {
+					if (reads >= MAX_WRITE_CONFLICT_RECOVERIES) return this.#moveOffSessionFile("contested");
+					// One scan serves one read: what the cut-off read found says nothing about the next.
+					scan = this.#foreignEntryScan();
+					continue;
+				}
+				if (!isEnoent(readError)) return this.#moveOffSessionFile("replaced");
+				this.#expectedDiskSize = null;
+				this.#durable = undefined;
+				return contested;
+			}
 		}
 		if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
-		const found = this.#foreignEntriesIn(content);
+		const found = scan.found();
 		if (!found) return this.#moveOffSessionFile("replaced");
 		await resolveBlobRefsInEntries(found.foreign, this.#blobs);
 		if (this.#diskEpoch !== epoch || this.#sessionFile !== contested) return this.#sessionFile;
 		// An append during the await may have moved the frontier past what was read; the retry republishes.
-		this.#adoptForeignEntries({ ...found, extendsFrontier: false }, Buffer.byteLength(content, "utf8"));
+		this.#adoptForeignEntries({ ...found, extendsFrontier: false }, scan.bytes());
 		return contested;
 	}
 
 	/**
 	 * A write a deferred-publish store (SQL storage) queued for `sessionFile`
-	 * was refused at confirmation with a write conflict: another writer that
-	 * claims nothing (an older omp) changed the file, or it now holds another
-	 * session. Take the error over (`true`) and recover as a write-time
-	 * conflict does, once this manager's own queued writes have settled:
-	 * keep the other writer's new entries and publish the whole transcript
-	 * again, or move to a sibling (`replaced`; `contested` once
-	 * {@link MAX_WRITE_CONFLICT_RECOVERIES} recoveries in a row did not hold),
-	 * which under `OMP_SESSION_EXCLUSIVE=1` ends the process instead. Without
-	 * this the store's journal and this session diverge: the next publish,
-	 * checked against a realigned size, would erase the other writer's
-	 * entries or write this session over another one.
+	 * was refused with a write conflict: at confirmation, or at once by the
+	 * size this store's index holds (a full rewrite, synchronous or atomic,
+	 * that stated a size the store no longer has). Another writer that claims
+	 * nothing (an older omp) changed the file, it now holds another session,
+	 * or the size this manager expects lags what the store took. Take the
+	 * error over (`true`) and recover as a write-time conflict does, once this
+	 * manager's own queued writes have settled: read the file again, keep the
+	 * other writer's new entries, and publish the whole transcript checked
+	 * against the size just read, or move to a sibling (`replaced`;
+	 * `contested` once {@link MAX_WRITE_CONFLICT_RECOVERIES} recoveries in a
+	 * row did not hold), which under `OMP_SESSION_EXCLUSIVE=1` ends the
+	 * process instead. Without this the store's journal and this session
+	 * diverge: the next publish, checked against a realigned size, would erase
+	 * the other writer's entries or write this session over another one, and
+	 * a publish checked against the refused size is refused again, every time.
+	 * While the recovery runs no other write states a size (see
+	 * {@link #rewriteAtomically} and {@link #appendToCurrentSessionFile}).
 	 */
 	#recoverQueuedConflict(error: unknown, sessionFile: string): boolean {
 		if (!this.#recoversQueuedConflicts() || !(error instanceof SessionWriteConflictError)) return false;
@@ -2795,6 +3259,7 @@ export class SessionManager {
 		};
 		this.#closeWriterEventually();
 		this.#sessionFile = to;
+		this.#durable = undefined;
 		this.#expectedDiskSize = null;
 		this.#durable = undefined;
 		this.#parentLeaseRefusedFile = undefined;
@@ -2814,13 +3279,19 @@ export class SessionManager {
 		return to;
 	}
 
-	#scheduleDiskWork(work: () => Promise<void>, options: DiskQueueOptions = {}): Promise<void> {
+	/**
+	 * Run `work` on the disk queue once the work queued before it settled.
+	 * Resolves with what `work` returned, or with `undefined` where it did not
+	 * run (the disk epoch moved since it was queued, unless `ignoreEpoch`) or
+	 * ended with an error the queue swallows; rejects with any other error.
+	 */
+	#scheduleDiskWork<T>(work: () => Promise<T>, options: DiskQueueOptions = {}): Promise<T | undefined> {
 		const epoch = options.epoch ?? this.#diskEpoch;
 		const scheduled = this.#diskTail
 			.catch(() => undefined)
 			.then(async () => {
-				if (!options.ignoreEpoch && epoch !== this.#diskEpoch) return;
-				await work();
+				if (!options.ignoreEpoch && epoch !== this.#diskEpoch) return undefined;
+				return await work();
 			});
 
 		const reported = scheduled.catch(err => {
@@ -2830,13 +3301,17 @@ export class SessionManager {
 			// (see #noteDiskFailure).
 			if (err instanceof SessionLeaseLostError) {
 				this.#noteDiskFailure(err);
-				return;
+				return undefined;
 			}
 			// The same error the store's drain reports again, for a conflict a recovery took over.
-			if (err instanceof Error && this.#takenOverConflicts.has(err)) return;
+			if (err instanceof Error && this.#takenOverConflicts.has(err)) return undefined;
 			throw this.#noteDiskFailure(err);
 		});
-		this.#diskTail = reported.catch(() => undefined);
+		// The tail only orders the queue: it neither fails nor holds the work's result.
+		this.#diskTail = reported.then(
+			() => undefined,
+			() => undefined,
+		);
 		return reported;
 	}
 
@@ -3063,14 +3538,16 @@ export class SessionManager {
 			} catch (drainFailure) {
 				recoveryErrors.push(toError(drainFailure));
 			}
+			let matches: boolean;
 			try {
-				if (!(await this.#bodyMatchesStorage(target, body))) {
-					recoveryErrors.push(new Error("Authoritative session repair did not match durable storage."));
-					throw this.#latchIndeterminate(operationError, recoveryErrors);
-				}
+				matches = await this.#bodyMatchesStorage(target, body);
 			} catch (readFailure) {
 				if (readFailure instanceof SessionPersistenceIndeterminateError) throw readFailure;
 				recoveryErrors.push(toError(readFailure));
+				throw this.#latchIndeterminate(operationError, recoveryErrors);
+			}
+			if (!matches) {
+				recoveryErrors.push(new Error("Authoritative session repair did not match durable storage."));
 				throw this.#latchIndeterminate(operationError, recoveryErrors);
 			}
 		}
@@ -3127,8 +3604,23 @@ export class SessionManager {
 		return settingsStoreMask(Settings.instance, this.#cwd);
 	}
 
-	#lineFor(entry: FileEntry, mask = this.storeMask()): string {
-		return `${stringifyJson(prepareEntryForPersistence(maskSessionEntry(entry, mask), this.#blobs)) ?? "null"}\n`;
+	/**
+	 * The stored line of `entry`, without its patches when `withoutPatches`: a
+	 * cold entry's whole form read back from its record, masked with `mask` in
+	 * that form, so the store gets the same bytes whether the entry is cold or
+	 * whole ({@link maskSessionEntry}). An `entry_patch` record stays one line,
+	 * each of its patches masked by the rules of the entry this manager holds
+	 * under its id ({@link maskEntryPatchRecord}).
+	 */
+	#lineFor(entry: FileEntry, mask = this.storeMask(), withoutPatches = false): string {
+		const record = coldEntryForPersistence(entry);
+		const read = record ?? entry;
+		const source = withoutPatches ? withoutEntryPatches(read) : read;
+		const form = record === undefined ? "live" : "record";
+		const masked = isEntryPatchRecord(source)
+			? maskEntryPatchRecord(source, this.#index, mask, form)
+			: maskSessionEntry(source, mask, form);
+		return `${persistedEntryText(masked, this.#blobs)}\n`;
 	}
 
 	/**
@@ -3168,10 +3660,11 @@ export class SessionManager {
 		return !this.#allEntriesHandedToStorage() && this.#shouldHaveSessionFile();
 	}
 
-	/** Verify a failed acknowledgement without materializing a file-backed transcript. */
+	/** Verify failed acknowledgements in bounded chunks, retrying a raced read from its start. */
 	async #bodyMatchesStorage(sessionFile: string, body: SessionFileBody): Promise<boolean> {
 		if (this.#storage instanceof FileSessionStorage) return fileMatchesLines(sessionFile, body.lines);
-		return textMatchesLines(await this.#storage.readText(sessionFile), body.lines);
+		const expected = sessionBodyDigest(body);
+		return retryRacedRead(() => chunksMatchBody(transcriptByteChunks(sessionFile, this.#storage), expected));
 	}
 
 	/**
@@ -3261,7 +3754,7 @@ export class SessionManager {
 					yield line;
 				}
 				for (let index = 0; index < entryCount; index++) {
-					const line = withLoopPhase("session.rewrite", () => manager.#lineFor(entries[index]!, mask));
+					const line = withLoopPhase("session.rewrite", () => manager.#lineFor(entries[index]!, mask, true));
 					const lineBytes = Buffer.byteLength(line, "utf8");
 					bytes += lineBytes;
 					bytesSinceGc += lineBytes;
@@ -3341,6 +3834,8 @@ export class SessionManager {
 				targetPath = sibling;
 			}
 			let body = this.#serializeBody();
+			// This manager's own atomic publish in flight: the store's index already holds its body.
+			const atomicInFlight = this.#atomicRewriteFenceEpoch !== null;
 			this.#diskEpoch++;
 			this.#diskTail = Promise.resolve();
 			this.#closeWriterEventually();
@@ -3352,9 +3847,15 @@ export class SessionManager {
 					break;
 				} catch (err) {
 					const retryPath = this.#recoverFromWriteConflictSync(err, recoveries);
-					if (!retryPath) throw err;
-					targetPath = retryPath;
-					body = this.#serializeBody();
+					if (retryPath) {
+						targetPath = retryPath;
+						body = this.#serializeBody();
+						continue;
+					}
+					// A store that publishes later reads nothing synchronously: its recovery reads the
+					// stored size again before any write states one, so the refused size is never stated again.
+					if (!atomicInFlight && this.#recoverQueuedConflict(err, targetPath)) return;
+					throw err;
 				}
 			}
 			if (this.#storage.defersSyncPublish) {
@@ -3373,8 +3874,7 @@ export class SessionManager {
 				this.#fileIsCurrent = false;
 				const generation = ++this.#deferredPublishGen;
 				const { bytes, stamp } = body;
-				const confirmedPath = targetPath;
-				this.#confirmDeferredPublish(confirmedPath, generation, () => {
+				this.#confirmDeferredPublish(targetPath, generation, () => {
 					// The manager switched to another session since: this body
 					// says nothing about the current session's file.
 					if (targetPath !== this.#sessionFile && !this.#sessionFileRelocating) return;
@@ -3424,24 +3924,44 @@ export class SessionManager {
 	 * synchronous rewrite from being overwritten by the stale body serialized
 	 * before it ran. `queuedRecovery` marks the publish of a queued write's
 	 * conflict recovery (see {@link #recoverQueuedConflict}), whose own
-	 * conflicts recover the same way; any other rewrite that meets a file
-	 * changed on a deferring store rejects.
+	 * conflicts recover the same way. Any other rewrite starts only once a
+	 * recovery in flight has read the stored size again, and on a store that
+	 * recovers queued conflicts hands its own refusal to that recovery and
+	 * settles with it, rejecting when it did not publish; elsewhere a rewrite
+	 * that meets a file changed on a deferring store rejects.
 	 */
 	async #rewriteAtomically(queuedRecovery = false): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
 		if (this.#released) return;
+		// A publish now would state the size the recovery is reading again.
+		if (!queuedRecovery && this.#queuedConflictRecovery) await this.#queuedConflictRecovery;
 
 		const startEpoch = this.#diskEpoch;
-		await this.#scheduleDiskWork(
-			async () => {
-				if (await this.#runFencedAtomicRewrite(startEpoch, queuedRecovery)) {
-					this.#fileIsCurrent = true;
-					this.#materializeBreadcrumb();
-					this.#hasTitleSlot = true;
-				}
-			},
-			{ epoch: startEpoch },
-		);
+		const outcome: FencedRewriteOutcome =
+			(await this.#scheduleDiskWork(
+				async () => {
+					const rewrite = await this.#runFencedAtomicRewrite(startEpoch, queuedRecovery);
+					if (rewrite === "published") {
+						this.#fileIsCurrent = true;
+						this.#materializeBreadcrumb();
+						this.#hasTitleSlot = true;
+					}
+					return rewrite;
+				},
+				{ epoch: startEpoch },
+			)) ?? "skipped";
+		switch (outcome) {
+			case "published":
+				// Entries recorded while it published follow it as one append (see #appendToCurrentSessionFile).
+				if (!this.#released && this.#hasUnsavedEntries()) this.#appendToCurrentSessionFile();
+				return;
+			case "handedOver":
+				await this.#queuedConflictRecovery;
+				if (this.#rewriteRequired && this.#diskFailure) throw this.#diskFailure;
+				return;
+			case "skipped":
+				return;
+		}
 	}
 
 	/**
@@ -3472,13 +3992,15 @@ export class SessionManager {
 	 * is captured before the task resolves. On a store that defers its
 	 * publishes, entries recorded while the body published follow it as one
 	 * append when they are all the body lacks, instead of another full
-	 * rewrite. Returns `false` when the disk epoch moved so callers skip
+	 * rewrite. Returns `skipped` when the disk epoch moved so callers skip
 	 * current-marking updates; a body that landed before that change still
-	 * advances the durable byte record after readback.
+	 * advances the durable byte record after readback. A refusal it hands to
+	 * the queued-conflict recovery is `handedOver`, not thrown: the caller
+	 * settles with that recovery.
 	 */
-	async #runFencedAtomicRewrite(epoch: number, queuedRecovery = false): Promise<boolean> {
-		if (this.#released) return false;
-		if (this.#deferRewriteForPendingDrop()) return false;
+	async #runFencedAtomicRewrite(epoch: number, queuedRecovery = false): Promise<FencedRewriteOutcome> {
+		if (this.#released) return "skipped";
+		if (this.#deferRewriteForPendingDrop()) return "skipped";
 		this.#atomicRewriteFenceEpoch = epoch;
 		let recoveries = 0;
 		try {
@@ -3492,11 +4014,11 @@ export class SessionManager {
 				if (unconfirmed !== undefined && unconfirmed === this.#sessionFile) {
 					await this.#storage.confirmWrites?.(unconfirmed).catch(() => undefined);
 				}
-				if (this.#holdForParentMove()) return false;
-				if (this.#sessionOwnedElsewhere() && !this.#moveOffSessionFile("open-elsewhere")) return false;
+				if (this.#holdForParentMove()) return "skipped";
+				if (this.#sessionOwnedElsewhere() && !this.#moveOffSessionFile("open-elsewhere")) return "skipped";
 				const sessionFile = this.#sessionFile;
-				if (!sessionFile) return false;
-				if (this.#diskEpoch !== epoch) return false;
+				if (!sessionFile) return "skipped";
+				if (this.#diskEpoch !== epoch) return "skipped";
 				const body = this.#serializeBody();
 				const options = {
 					expectedSize: this.#expectedDiskSize,
@@ -3525,6 +4047,9 @@ export class SessionManager {
 						this.#atomicRewriteDirty = true;
 						continue;
 					}
+					// A store that recovers queued conflicts reads the stored size again in its recovery,
+					// which publishes this transcript: a size the store refused published nothing to read back.
+					if (!queuedRecovery && this.#recoverQueuedConflict(error, sessionFile)) return "handedOver";
 					let landed = false;
 					try {
 						landed = await this.#bodyMatchesStorage(sessionFile, body);
@@ -3551,14 +4076,14 @@ export class SessionManager {
 					} catch {
 						// A superseding rewrite owns the durability record when its body cannot be read back.
 					}
-					return false;
+					return "skipped";
 				}
 				this.#recordPublish(body.stamp, body.bytes);
 				if (this.#atomicRewriteDirty && this.#appendEntriesRecordedSince(sessionFile, body.stamp)) {
 					this.#atomicRewriteDirty = false;
 				}
 			} while (this.#atomicRewriteDirty);
-			return true;
+			return "published";
 		} finally {
 			// Only relinquish the fence if we still own it. A superseding
 			// synchronous rewrite (`flushSync` → `#rewriteSynchronously`) may
@@ -3680,9 +4205,12 @@ export class SessionManager {
 		}
 		// Not written yet, a structural change, another live owner, or bytes
 		// this manager cannot account for (a publish not yet confirmed, another
-		// writer) → rewrite the whole file synchronously.
+		// writer) → rewrite the whole file synchronously, unless a recovery of a
+		// refused write is reading the stored size again: a rewrite now would
+		// state the refused size, and the recovery's publish carries this entry.
 		const durable = this.#frontierMatchingSessionFile();
 		if (!durable) {
+			if (this.#queuedConflictRecovery) return;
 			this.#rewriteSynchronously();
 			return;
 		}
@@ -3864,26 +4392,26 @@ export class SessionManager {
 	/** Write `update` into the title slot in place on the disk queue; when that fails, rewrite the whole file. */
 	async #writeTitleSlot(update: SessionTitleUpdate): Promise<void> {
 		const epoch = this.#diskEpoch;
-		await this.#scheduleDiskWork(
+		const slotFailed = await this.#scheduleDiskWork(
 			async () => {
 				const sessionFile = this.#sessionFile;
-				if (this.#released || !sessionFile) return;
+				if (this.#released || !sessionFile) return false;
 				const drop = this.#pendingDropOfSessionFile();
 				if (drop) {
 					drop.titleHeld = true;
-					return;
+					return false;
 				}
 				try {
 					await this.#storage.updateSessionTitle(sessionFile, maskTitleUpdate(update, this.storeMask()));
+					return false;
 				} catch {
 					this.#rewriteRequired = true;
-					if (!(await this.#runFencedAtomicRewrite(epoch))) return;
-					this.#fileIsCurrent = true;
-					this.#hasTitleSlot = true;
+					return true;
 				}
 			},
 			{ epoch },
 		);
+		if (slotFailed && this.#diskEpoch === epoch) await this.#rewriteAtomically();
 	}
 
 	#notifyEntryAppended(entry: SessionEntry): void {
@@ -3949,6 +4477,7 @@ export class SessionManager {
 		this.#entries = [];
 		this.#storedEntries = undefined;
 		this.#index.clear();
+		this.#resetColdCut(undefined, false);
 		this.#fileIsCurrent = false;
 		this.#rewriteRequired = false;
 		this.#loadedMalformedRecords = 0;
@@ -3977,16 +4506,101 @@ export class SessionManager {
 	}
 
 	#applyEntries(header: SessionHeader, entries: SessionEntry[]): void {
-		this.#header = header;
+		this.#adoptHeader(header);
 		this.#entries = entries;
 		this.#loadRevision++;
+		warnRepairedUsage(normalizeLoadedUsage(entries));
+		this.#reindexEntries();
+	}
+
+	/** Index `#entries` again after they changed as a whole; the cut is computed again at the next context build. */
+	#reindexEntries(): void {
+		this.#index.rebuild(this.#entries);
+		this.#coldCutStale = true;
+	}
+
+	/** Take the session's identity and title from a loaded `header`. */
+	#adoptHeader(header: SessionHeader): void {
+		this.#header = header;
 		this.#sessionId = header.id;
 		this.#sessionName = header.title;
 		this.#titleSource = header.titleSource;
 		this.#titleUpdatedAt = header.timestamp;
-		const repairedUsage = normalizeLoadedUsage(entries);
-		if (repairedUsage > 0) logger.warn("Loaded assistant messages with incomplete usage", { count: repairedUsage });
-		this.#index.rebuild(entries);
+	}
+
+	/**
+	 * Start over with `store` as the cold store: the cut is computed again, for
+	 * no model yet, at the next context build when `stale`, else once a trigger
+	 * marks it stale.
+	 */
+	#resetColdCut(store: ColdEntryStore | undefined, stale: boolean): void {
+		this.#adoptColdStore(store);
+		this.#coldCutModel = undefined;
+		this.#coldCutStale = stale;
+	}
+
+	/** Make `store` the one new cold entries go to, holding it in place of the previous one. */
+	#adoptColdStore(store: ColdEntryStore | undefined): void {
+		if (store === this.#coldStore) return;
+		this.#coldStore?.release(false);
+		this.#closeLeftColdStore = false;
+		store?.retain();
+		this.#coldStore = store;
+	}
+
+	/**
+	 * The store new cold entries go to, created on first use: over a file, or
+	 * kept compressed in memory where none can be made.
+	 */
+	#openColdStore(): ColdEntryStore {
+		if (this.#coldStore) return this.#coldStore;
+		const store = ColdEntryStore.open(this.#blobs);
+		this.#adoptColdStore(store);
+		return store;
+	}
+
+	/**
+	 * Whether a convert pass can make an entry cold: false once the store
+	 * closed, when {@link convertToColdEntry} keeps every entry whole.
+	 */
+	#coldStoreTakesRecords(): boolean {
+		return this.#coldStore?.writable ?? true;
+	}
+
+	/**
+	 * Bring every entry in line with `boundary`: in the `hydrate` phase the
+	 * entries it keeps whole become whole again, in the `convert` phase the
+	 * others become cold.
+	 */
+	#applyColdBoundary(boundary: ColdBoundary, phase: "hydrate" | "convert"): void {
+		const entries = this.#entries;
+		if (phase === "convert") {
+			convertColdEntries(entries, boundary, () => this.#openColdStore());
+			return;
+		}
+		hydrateKeptEntries(entries, boundary);
+	}
+
+	/**
+	 * The boundary to apply before the next context build, or undefined when
+	 * the last one still holds. A trigger (load, compaction, branch move) marks
+	 * it stale. A build that names a model whose provider or API differs from
+	 * the model the cut was computed for adopts that model, whose readable
+	 * compaction can start the context earlier, and computes the cut again: the
+	 * first build for a model switched to reads no cold entry. A build that only
+	 * measures (`measureOnly`) changes neither. The cut stays stale until the
+	 * build applies it ({@link buildSessionContext}).
+	 */
+	#staleColdBoundary(options: SessionContextBuildOptions | undefined): ColdBoundary | undefined {
+		if (!this.#coldStoreEnabled || options?.measureOnly) return undefined;
+		const model = options?.transcript ? undefined : options?.model;
+		const current = this.#coldCutModel;
+		if (model && (current === undefined || model.provider !== current.provider || model.api !== current.api)) {
+			this.#coldCutModel = model;
+			this.#coldCutStale = true;
+		}
+		if (!this.#coldCutStale) return undefined;
+		return coldBoundary(this.#entries, this.#index.branchView(), this.#coldCutModel);
 	}
 
 	#freshEntryFields(): { id: string; parentId: string | null; timestamp: string; runtime: RuntimeIdentity } {
@@ -3998,7 +4612,9 @@ export class SessionManager {
 		};
 	}
 
+	/** Move the leaf; when it moves, the cut is computed again at the next context build. */
 	#setLeaf(id: string | null): void {
+		if (this.#index.leafId() !== id) this.#coldCutStale = true;
 		this.#index.setLeaf(id);
 		const batch = this.#atomicEntryBatch;
 		if (batch && !batch.collecting) {
@@ -4019,6 +4635,10 @@ export class SessionManager {
 		}
 		this.#entries.push(entry);
 		this.#index.insert(entry);
+		// A compaction moves the cut once the agent's context is rebuilt from it
+		// (the next context build). A model change moves it at the first build
+		// for the new model, which adopts that model.
+		if (entry.type === "compaction") this.#coldCutStale = true;
 		const batch = this.#atomicEntryBatch;
 		if (batch?.collecting) batch.entryIds.add(entry.id);
 		if (batch && !batch.collecting) {
@@ -4058,7 +4678,7 @@ export class SessionManager {
 			this.#entries.slice(0, durable.issued).every(entry => !batch.entryIds.has(entry.id));
 		this.#entries = retained;
 		if (durable && keepsFrontier) durable.generation = this.#entriesGeneration;
-		this.#index.rebuild(retained);
+		this.#reindexEntries();
 		this.#index.setLeaf(restoredLeaf && this.#index.has(restoredLeaf) ? restoredLeaf : null);
 	}
 
@@ -4180,6 +4800,8 @@ export class SessionManager {
 			// a rollback observe the move it is undoing.
 			header: structuredClone(this.#header),
 			entries: [...this.#entries],
+			coldStore: this.#coldStore,
+			coldCutModel: this.#coldCutModel,
 		};
 	}
 
@@ -4191,12 +4813,20 @@ export class SessionManager {
 	 */
 	cloneCurrentSession(options?: { persist?: boolean }): SessionManager {
 		const persist = options?.persist ?? this.#persist;
-		const clone = new SessionManager(this.#cwd, this.#sessionDir, persist, this.#storage, this.#sessionStorageDirs);
+		const clone = new SessionManager(
+			this.#cwd,
+			this.#sessionDir,
+			persist,
+			this.#storage,
+			this.#sessionStorageDirs,
+			this.#coldStoreEnabled,
+		);
 		clone.#storeMasking = this.#storeMasking;
 		clone.#suppressBreadcrumb = true;
 		clone.restoreState(this.captureState());
 		if (!persist) {
 			clone.#sessionFile = undefined;
+			clone.#durable = undefined;
 			clone.#expectedDiskSize = null;
 			clone.#fileIsCurrent = false;
 			clone.#rewriteRequired = false;
@@ -4264,6 +4894,12 @@ export class SessionManager {
 		this.#durable = snapshot.durable
 			? durableFrontier(this.#entriesGeneration, snapshot.durable.count, snapshot.durable.size)
 			: undefined;
+		this.#adoptColdStore(snapshot.coldStore);
+		// A rollback leaves the agent's context the one built for this model (a
+		// switch restores it, a move keeps it), so the cut `#applyEntries` marked
+		// stale, recomputed at the next build or recool, keeps whole what that
+		// context holds.
+		this.#coldCutModel = snapshot.coldCutModel;
 		this.#additionalDirectories = snapshot.header.additionalDirectories ?? [];
 		this.#sessionName = snapshot.sessionName;
 		// A rolled-back switch gives up the claim it took on the session it opened.
@@ -4502,7 +5138,7 @@ export class SessionManager {
 		// there, under an id of its own).
 		const claimed = { sessionId, release, holder, adopted: false };
 		try {
-			await this.#setSessionFile(resolved, undefined, { claimed });
+			await this.#setSessionFile(resolved, { claimed });
 		} finally {
 			if (!claimed.adopted) release?.();
 		}
@@ -4511,11 +5147,14 @@ export class SessionManager {
 
 	async #setSessionFile(
 		sessionFile: string,
-		loadedSession?: SessionLoadResult,
-		options?: {
-			throwIfMissing?: boolean;
+		options?: Pick<TranscriptLoadOptions, "throwIfMissing" | "preloaded"> & {
 			newSession?: NewSessionOptions;
 			keepClaim?: boolean;
+			/**
+			 * Set by `#open`, which waited for the file's pending {@link appendCustomEntriesToFile} writes before its
+			 * load, or, for that writer's own load, must not: the load then does not wait for them.
+			 */
+			appendsAwaited?: boolean;
 			/**
 			 * The lease {@link setSessionFile} took before it loaded the file: adopted with the id, in one step, and
 			 * marked `adopted`; {@link setSessionFile} releases it otherwise.
@@ -4528,34 +5167,34 @@ export class SessionManager {
 			};
 		},
 	): Promise<void> {
-		if (!loadedSession) await SessionManager.#pendingAppends.get(path.resolve(sessionFile));
+		if (!options?.appendsAwaited) await SessionManager.#pendingAppends.get(path.resolve(sessionFile));
 		await this.#drainBeforeSwitch();
 		this.#clearDiskError();
 		this.#draftOnlySessionCleanupArmed = false;
 		const resolvedSessionFile = path.resolve(sessionFile);
-		const loaded = loadedSession ?? (await loadSessionFile(resolvedSessionFile, this.#storage));
-		const sourceSize =
-			loaded.sourceSize !== undefined
-				? loaded.sourceSize
-				: this.#storage.existsSync(resolvedSessionFile)
-					? this.#storage.statSync(resolvedSessionFile).size
-					: null;
-		if (loaded.invalidHeader) {
-			throw new Error(
-				`Cannot resume session "${resolvedSessionFile}": the session header is missing or malformed. The file was not modified.`,
-			);
+		const loaded = await this.#loadTranscript(resolvedSessionFile, {
+			throwIfMissing: options?.throwIfMissing,
+			preloaded: options?.preloaded,
+		});
+		const sourceSize = loaded.sourceSize;
+		const { header, titleSlot } = loaded;
+		let headerCwd: string | undefined;
+		let headerCwdEnterable = false;
+		try {
+			if (loaded.invalidHeader) {
+				throw new Error(
+					`Cannot resume session "${resolvedSessionFile}": the session header is missing or malformed. The file was not modified.`,
+				);
+			}
+			headerCwd = header?.cwd ? path.resolve(header.cwd) : undefined;
+			headerCwdEnterable =
+				headerCwd !== undefined && headerCwd !== path.resolve(this.#cwd) && (await directoryIsEnterable(headerCwd));
+			// Outgoing writes and claim-loss recovery settle before any target state is adopted.
+			await this.#drainBeforeSwitch();
+		} catch (error) {
+			loaded.coldStore?.close();
+			throw error;
 		}
-
-		const { entries: fileEntries, titleSlot } = loaded;
-		const migrated = fileEntries.length > 0 && migrateToCurrentVersion(fileEntries);
-		if (fileEntries.length > 0) await resolveBlobRefsInEntries(fileEntries, this.#blobs, resolvedSessionFile);
-		const header = fileEntries[0] as SessionHeader | undefined;
-		const headerCwd = header?.cwd ? path.resolve(header.cwd) : undefined;
-		const headerCwdEnterable =
-			headerCwd !== undefined && headerCwd !== path.resolve(this.#cwd) && (await directoryIsEnterable(headerCwd));
-		// A load can yield while the outgoing session appends. Settle it, including conflict recovery,
-		// before releasing its claim or adopting any target state.
-		await this.#drainBeforeSwitch();
 		if (!options?.keepClaim) {
 			SessionManager.#releaseClaimRef(this.#sessionClaim);
 			this.#sessionClaim = undefined;
@@ -4564,6 +5203,7 @@ export class SessionManager {
 		const previousFile = this.#sessionFile;
 		const previousId = this.#sessionId;
 		this.#sessionFile = resolvedSessionFile;
+		this.#durable = undefined;
 		// An adopted file starts with no refusal, its old path included: the load replaces what a refused write
 		// carried, and a refusal of a later write sets it again.
 		this.#parentLeaseRefusedFile = undefined;
@@ -4571,7 +5211,7 @@ export class SessionManager {
 		if (previousFile && previousFile !== resolvedSessionFile && previousId !== header?.id) {
 			this.#recordLeftSession(previousId, previousFile);
 		}
-		if (fileEntries.length === 0) {
+		if (!header) {
 			if (options?.throwIfMissing) {
 				throw new Error(
 					`Cannot resume session "${resolvedSessionFile}": the session file holds no entries. The file was not modified.`,
@@ -4585,9 +5225,6 @@ export class SessionManager {
 			if (await this.#writeNewSessionFile()) this.#fileIsCurrent = true;
 			return;
 		}
-
-		// The target's asynchronous preparation finished before its file and entries are adopted.
-		if (!header) throw new Error("Expected a loaded session header.");
 
 		// Adopt the loaded session's working directory only when it is verifiably
 		// accessible. Sessions live in a dir keyed by their cwd, so resuming a
@@ -4611,7 +5248,7 @@ export class SessionManager {
 			this.#fallbackRuntimeOnly = false;
 		}
 
-		this.#applyEntries(header, fileEntries.slice(1) as SessionEntry[]);
+		this.#adoptLoadedTranscript(header, loaded);
 		this.#storedEntries = {
 			file: resolvedSessionFile,
 			generation: this.#entriesGeneration,
@@ -4622,19 +5259,18 @@ export class SessionManager {
 		this.#titleUpdatedAt = titleSlot?.updatedAt ?? header.timestamp;
 		this.#hasTitleSlot = titleSlot !== undefined;
 		this.#fileIsCurrent = true;
-		this.#rewriteRequired = migrated || loaded.malformedRecords > 0;
+		this.#rewriteRequired = loaded.migrated || loaded.malformedRecords > 0 || loaded.sanitized;
 		// Migration assigns ids and parents the file lacks, and a torn record
 		// would swallow the next append, so either republishes first.
 		this.#durable =
-			migrated || loaded.malformedRecords > 0 || sourceSize === null
+			loaded.migrated || loaded.malformedRecords > 0 || sourceSize === null
 				? undefined
 				: durableFrontier(this.#entriesGeneration, this.#entries.length, sourceSize);
 		this.#loadedMalformedRecords = loaded.malformedRecords;
 		this.#forceFileCreation = true;
 		this.#artifactManager = null;
 		this.#artifactManagerLocalRoot = null;
-
-		if (this.sanitizeLoadedOpenAIResponsesReplayMetadata()) this.#rewriteRequired = true;
+		if (loaded.sanitized) this.#bodyRevision++;
 		// Adopt a lease taken before the load with the id, before any await:
 		// nothing observes the id without its claim, or a held id at all.
 		const claimed = options?.claimed;
@@ -4669,6 +5305,252 @@ export class SessionManager {
 			await this.#queuedConflictRecovery;
 			if (this.#exclusiveStop) await this.#refuseSwitchAfterStop(this.#exclusiveStop);
 			if (!this.#queuedConflictRecovery) return;
+		}
+	}
+
+	/** Make a {@link LoadedTranscript} this manager's entries, under `header`. */
+	#adoptLoadedTranscript(header: SessionHeader, loaded: LoadedTranscript): void {
+		this.#adoptHeader(header);
+		this.#entries = loaded.entries;
+		this.#loadRevision++;
+		this.#index = loaded.index;
+		this.#resetColdCut(loaded.coldStore, false);
+		warnRepairedUsage(loaded.repairedUsage);
+		SessionManager.#releaseLoadedTranscript(loaded);
+	}
+
+	/**
+	 * Empty a {@link LoadedTranscript} its manager took over. The promise that
+	 * delivered it can stay referenced by an engine cache after the load, and
+	 * would keep every entry alive after the manager released them.
+	 */
+	static #releaseLoadedTranscript(loaded: LoadedTranscript): void {
+		loaded.entries = [];
+		loaded.index = new SessionEntryIndex();
+		loaded.coldStore = undefined;
+	}
+
+	/**
+	 * Stream the session at `filePath` into memory one entry at a time, so the
+	 * transcript is never held whole: each entry is migrated, its usage
+	 * completed, adapted for a fork and indexed. When the stream reaches a
+	 * compaction, the entries before its kept start that are not kept whole by
+	 * kind are written to a new cold store; the entries since stay whole until
+	 * a later compaction or the end of the stream decides, so a session with no
+	 * compaction and no other branch writes nothing. After the stream the cut
+	 * is computed for the leaf, the entries it keeps whole are made whole
+	 * again, stale replay metadata is stripped (after any load-time pass, so
+	 * from what the passes left), every other entry still whole goes to the
+	 * store (an entry off the leaf's path, or one a pass or the stripping made
+	 * whole), and the whole entries' blob references are resolved.
+	 *
+	 * A full rewrite or delete that replaced the transcript mid-read
+	 * (`SessionReadConflictError`) makes the whole load run again from its
+	 * start, as often as {@link retryRacedRead} allows before the error
+	 * surfaces: each pass builds its entries and its cold store afresh, and a
+	 * pass that throws closes the store it opened, so nothing of it reaches
+	 * the next one.
+	 */
+	#loadTranscript(filePath: string, options: TranscriptLoadOptions): Promise<LoadedTranscript> {
+		return retryRacedRead(async () => {
+			// A current-version file whose first entry has no id may predate ids
+			// altogether; only a pass over every entry tells (see migrateToCurrentVersion).
+			// Each pass learns it afresh: what a raced read found of the transcript
+			// says nothing about the one read next.
+			let unindexed: boolean | undefined;
+			for (;;) {
+				const loaded = await this.#streamTranscript(filePath, options, unindexed);
+				if (loaded) return loaded;
+				unindexed = await this.#transcriptIsUnindexed(filePath, options);
+			}
+		});
+	}
+
+	/** Visit the transcript at `filePath`, or the copy of it `options.preloaded` already holds. */
+	async #visitTranscript(
+		filePath: string,
+		options: TranscriptLoadOptions,
+		visit: (entry: FileEntry) => void | boolean,
+	): Promise<SessionFileVisit> {
+		if (options.preloaded) return visitLoadedSession(options.preloaded, visit);
+		return visitSessionFile(filePath, this.#storage, visit, { throwIfMissing: options.throwIfMissing });
+	}
+
+	/** Whether `filePath` has non-header entries and none of them has an id. */
+	async #transcriptIsUnindexed(filePath: string, options: TranscriptLoadOptions): Promise<boolean> {
+		const count = new UnindexedCount();
+		await this.#visitTranscript(filePath, options, entry => !count.add(entry));
+		return count.unindexed;
+	}
+
+	/**
+	 * One streamed pass of {@link #loadTranscript}. Returns undefined, having
+	 * kept nothing, when `unindexed` is still unknown and the file needs it.
+	 * A known `unindexed` that this pass's own body contradicts came from a
+	 * body another writer replaced between the passes: the pass then fails as
+	 * a raced read (`SessionReadConflictError`), so the load runs again. Against
+	 * `unindexed: true` it fails at the first entry with an id.
+	 */
+	async #streamTranscript(
+		filePath: string,
+		options: TranscriptLoadOptions,
+		unindexed: boolean | undefined,
+	): Promise<LoadedTranscript | undefined> {
+		const fork = options.fork;
+		let header: SessionHeader | undefined;
+		let migration: SessionEntryMigration | undefined;
+		let needsIndexCheck = false;
+		// What this pass's body says of a known `unindexed`; an unknown one is not counted.
+		const count = unindexed === undefined ? undefined : new UnindexedCount();
+		let sanitized = false;
+		let repairedUsage = 0;
+		// The entries live only in `intake`, emptied before this returns: an
+		// async function keeps its locals in a scope that its closures (and an
+		// engine call-site cache holding the last visitor) can keep alive, and
+		// that scope must not keep the transcript alive once the manager lets go.
+		const interner = new LoadedValueInterner();
+		// The blobs every entry names, cold ones too, by hash with their MIME types (see the end of the pass); only
+		// the blob tier's pass reads them, so without a tier none are collected.
+		const named = this.#blobs.tier ? new Map<string, string | undefined>() : undefined;
+		const intake: {
+			entries: SessionEntry[];
+			index: SessionEntryIndex;
+			store: ColdEntryStore | undefined;
+			/** Entries before this index were offered to the store by a compaction's kept start. */
+			cooled: number;
+			/** Entries carrying replay metadata a resume strips, sanitized once the load-time passes ran. */
+			unsanitized: SessionEntry[];
+		} = {
+			entries: [],
+			index: new SessionEntryIndex(),
+			store: undefined,
+			cooled: 0,
+			unsanitized: [],
+		};
+		const openStore = () => {
+			intake.store ??= ColdEntryStore.open(this.#blobs);
+			return intake.store;
+		};
+		const startMigration = (current: SessionHeader): SessionEntryMigration => {
+			const started = new SessionEntryMigration(current, unindexed ?? false);
+			started.migrate(current);
+			return started;
+		};
+		try {
+			const visited = await this.#visitTranscript(filePath, options, raw => {
+				if (!header) {
+					header = raw as SessionHeader;
+					return;
+				}
+				if (!migration) {
+					if (
+						unindexed === undefined &&
+						(header.version ?? 1) >= 2 &&
+						(raw.type === "session" || lacksEntryId(raw))
+					) {
+						needsIndexCheck = true;
+						return false;
+					}
+					migration = startMigration(header);
+				}
+				// An entry with an id already contradicts a body without ids.
+				if (count?.add(raw) && unindexed) throw new SessionReadConflictError(filePath);
+				migration.migrate(raw);
+				if (raw.type === "session" && fork) return;
+				const entry = raw as SessionEntry;
+				if (
+					entry.type === "message" &&
+					entry.message.role === "assistant" &&
+					normalizeAssistantUsage(entry.message)
+				) {
+					repairedUsage++;
+				}
+				if (fork?.resetInheritedCost) SessionManager.#resetInheritedUsageCost(entry);
+				if (
+					entry.type === "message" &&
+					entry.message.role === "assistant" &&
+					sanitizeRehydratedOpenAIResponsesAssistantMessage(entry.message) !== entry.message
+				) {
+					intake.unsanitized.push(entry);
+				}
+				interner.intern(entry, entry.parentId === null ? undefined : intake.index.get(entry.parentId));
+				intake.entries.push(entry);
+				intake.index.insert(entry);
+				// Before the entry can go cold: the blobs it names, which the open writes back and references.
+				if (named) collectBlobRefNames(entry, named);
+				if (this.#coldStoreEnabled && entry.type === "compaction") {
+					const keptStart = streamedKeptStart(intake.entries, entry, intake.cooled, id => intake.index.has(id));
+					for (; intake.cooled < keptStart; intake.cooled++) {
+						const older = intake.entries[intake.cooled]!;
+						if (coldKindOf(older).wholeByKind) continue;
+						convertToColdEntry(older, openStore, { imagesExternalized: true, paced: true });
+					}
+				}
+			});
+			if (needsIndexCheck) {
+				intake.store?.close();
+				return undefined;
+			}
+			if (count && count.unindexed !== unindexed) {
+				throw new SessionReadConflictError(filePath);
+			}
+			if (header && !migration) migration = startMigration(header);
+			intake.index.settleLeaf(intake.entries);
+			const boundary = this.#coldStoreEnabled
+				? coldBoundary(intake.entries, intake.index.branchView(), undefined)
+				: undefined;
+			if (boundary) hydrateKeptEntries(intake.entries, boundary, { resolveBlobs: false });
+			// Prune records, then patch records, apply after migration, to targets
+			// made whole without their images (wholeTargetsOf); convertColdEntries
+			// below returns those to the store.
+			const targets = wholeTargetsOf(intake.index);
+			applyToolResultPrunes(intake.entries, targets);
+			applyEntryPatches(intake.entries, targets);
+			// Sanitize after the load-time passes, as a load of the whole transcript
+			// does, since a pass can change what an entry replays: every whole entry,
+			// and each entry the stream found replay metadata on, made whole for it.
+			for (const entry of intake.unsanitized) hydrateColdEntry(entry, { resolveBlobs: false });
+			intake.unsanitized = [];
+			for (const entry of intake.entries) {
+				if (!isColdEntry(entry) && SessionManager.#sanitizeLoadedEntry(entry)) sanitized = true;
+			}
+			// Put in the store every entry the boundary leaves cold that the load
+			// holds whole: one the stream kept whole after the newest compaction's
+			// kept start that the leaf's path leaves, and one a load-time pass
+			// (writing through an accessor) or the replay-metadata stripping made
+			// whole, which goes back with the values it now holds.
+			if (boundary) convertColdEntries(intake.entries, boundary, openStore, { paced: true });
+			// The blobs this session names get its reference rows, so another session's delete keeps them: those
+			// of every entry the stream read (`named`), the ones now cold included. A fork's come with its own write.
+			// The active snapcompact compaction is looked up among every entry, since a cold entry (a patch record)
+			// can lie on its branch, by tree fields a cold entry keeps; only the whole entries are walked for blobs.
+			await resolveBlobRefsInEntries(
+				intake.entries.filter(entry => !isColdEntry(entry)),
+				this.#blobs,
+				fork ? undefined : filePath,
+				{ collected: named, transcript: intake.entries },
+			);
+			if (intake.store && !intake.entries.some(isColdEntry)) {
+				intake.store.close();
+				intake.store = undefined;
+			}
+			const loaded: LoadedTranscript = {
+				...visited,
+				header: visited.invalidHeader ? undefined : header,
+				entries: intake.entries,
+				index: intake.index,
+				coldStore: intake.store,
+				migrated: migration?.needed ?? false,
+				sanitized,
+				repairedUsage,
+			};
+			intake.entries = [];
+			intake.index = new SessionEntryIndex();
+			intake.store = undefined;
+			return loaded;
+		} catch (error) {
+			intake.store?.close();
+			throw error;
 		}
 	}
 
@@ -5017,6 +5899,7 @@ export class SessionManager {
 		this.#sessionId = mintSessionId();
 		this.#taskSiblingCandidate = undefined;
 		this.#sessionFile = path.join(this.#sessionDir, `${fileSafeTimestamp(timestamp)}_${this.#sessionId}.jsonl`);
+		this.#durable = undefined;
 		this.#expectedDiskSize = null;
 		this.#durable = undefined;
 		this.#parentLeaseRefusedFile = undefined;
@@ -5286,6 +6169,7 @@ export class SessionManager {
 				}
 
 				this.#sessionFile = newSessionFile;
+				this.#durable = undefined;
 				// The freshness expectation must describe the NEW path. A successful
 				// rename carried this manager's tracked bytes to `newSessionFile`, so
 				// #expectedDiskSize still applies; without a rename the destination
@@ -5378,7 +6262,8 @@ export class SessionManager {
 		storage: SessionStorage = defaultSessionStorage(),
 	): Promise<SessionManager> {
 		const sessionDir = options?.sessionDir ?? SessionManager.getDefaultSessionDir(this.#cwd, undefined, storage);
-		const manager = new SessionManager(this.#cwd, sessionDir, true, storage, this.#sessionStorageDirs);
+		const coldStore = this.#persist ? this.#coldStoreEnabled : true;
+		const manager = new SessionManager(this.#cwd, sessionDir, true, storage, this.#sessionStorageDirs, coldStore);
 		manager.#rememberSessionStorageDir(manager.#sessionDir);
 		manager.#storeMasking = this.#storeMasking;
 		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
@@ -5392,11 +6277,18 @@ export class SessionManager {
 		manager.#header.additionalDirectories =
 			manager.#additionalDirectories.length > 0 ? [...manager.#additionalDirectories] : undefined;
 		manager.#header.inheritedThroughEntryId = inheritedPrefixEnd(this.#header.inheritedThroughEntryId, this.#entries);
-		manager.#entries = structuredClone(this.#entries);
+		manager.#entries = this.#entries.map(entry => (isColdEntry(entry) ? copyColdEntry(entry) : cloneJsonTree(entry)));
 		manager.#loadRevision++;
-		manager.#index.rebuild(manager.#entries);
+		manager.#adoptColdStore(this.#coldStore);
+		manager.#reindexEntries();
 		manager.#forceFileCreation = true;
-		await manager.#rewriteAtomically();
+		try {
+			await manager.#rewriteAtomically();
+		} catch (error) {
+			// No caller gets the copy to close, so its hold on the store goes now, not at a collection.
+			manager.#releaseColdStore();
+			throw error;
+		}
 		return manager;
 	}
 
@@ -5598,6 +6490,67 @@ export class SessionManager {
 	}
 
 	/**
+	 * {@link flushSync}, then, on a storage that only queues the publish
+	 * (indexed backends such as SQL), the wait for that publish: the promise
+	 * settles once {@link flush} has seen the store take every queued write, and
+	 * rejects when one failed. `undefined` when the synchronous flush alone made
+	 * the session durable (file and memory storage).
+	 *
+	 * On such a storage a rewrite queued while this manager's own earlier
+	 * publish is unconfirmed fails the store's size check. That publish's
+	 * confirmation rewrites the transcript, the refused entries included, so
+	 * the wait covers it before {@link flush} reports what is left. When the
+	 * drain of this session's file fails and the flush still fails after it,
+	 * the wait rejects with the drain's error (a failed write to this file, or
+	 * to another while the store has landed none since; see
+	 * {@link SessionStorage.drain}) instead of the size-check conflict the
+	 * flush still holds.
+	 *
+	 * A write the lease fence refused latches no failure: the loss moves the
+	 * session to a sibling, whose publish carries the refused entries. Under
+	 * `OMP_SESSION_EXCLUSIVE=1` the loss stops the session instead, and writes
+	 * them nowhere. So the promise also rejects when the session stopped, or
+	 * when storage still lacks an entry once the flush has settled.
+	 */
+	flushSyncThenConfirm(): Promise<void> | undefined {
+		if (!this.#storage.defersSyncPublish) {
+			this.flushSync();
+			return undefined;
+		}
+		let flushed: Promise<void>;
+		try {
+			this.flushSync();
+			flushed = this.flush();
+		} catch (error) {
+			if (!(error instanceof SessionWriteConflictError)) throw error;
+			// The global drain reports and clears the first queued failure. Prefer
+			// that cause to a self-conflict when the following flush also fails.
+			flushed = this.#storage.drain().then(
+				() => this.flush(),
+				drainError =>
+					this.flush().catch(() => {
+						throw drainError;
+					}),
+			);
+		}
+		return flushed.then(() => {
+			if (this.#exclusiveStop) {
+				throw new Error("The session stopped under OMP_SESSION_EXCLUSIVE=1 before storage held its last entries.");
+			}
+			if (this.#hasUnsavedEntries()) throw new Error("Storage does not hold every entry of the session.");
+		});
+	}
+
+	/**
+	 * The storage's {@link SessionStorage.waitForAppendAdmission}: settles once this process may queue more
+	 * transcript appends, or at once when `signal` fires. `undefined` when the storage never makes turns wait on
+	 * queued appends, so a caller has nothing to wait for.
+	 */
+	waitForAppendAdmission(signal?: AbortSignal): Promise<void> | undefined {
+		return this.#storage.waitForAppendAdmission?.(signal);
+	}
+
+	/**
 	 * Drop only session files that this manager saw materialized for a draft and
 	 * that still contain no durable conversation or extension state, or that
 	 * dropOnCloseIfEmpty() marked (ACP session/close). Other explicit
@@ -5665,10 +6618,16 @@ export class SessionManager {
 	async close(): Promise<void> {
 		this.#closes++;
 		await this.#pendingDrop?.settled.promise;
-		if (!this.#persist) return;
+		if (!this.#persist) {
+			// A clone made without persistence shares its source's store.
+			this.#releaseColdStore();
+			return;
+		}
+		let failed = false;
 		try {
 			await this.#closeLocked();
 		} catch (error) {
+			failed = true;
 			// The rejection can be a repair failure that wraps the refusal
 			// (SessionPersistenceIndeterminateError); the queue is where the
 			// refusal itself was admitted (see #noteDiskFailure). A session that
@@ -5683,6 +6642,12 @@ export class SessionManager {
 				await this.#hold();
 			throw error;
 		} finally {
+			// The close's writes read older entries from the store; nothing reads them after close, also when the
+			// close fails early. A failed close whose transcript stays (held for a later send, see #hold, or kept
+			// for an owner that stays open, see seal's `keepEntries`) still reads them: the store then goes when
+			// the hold ends (see #unhold), or when the entries are released (see releaseRetainedEntries).
+			if (!failed || (!this.#heldBasis && !this.#keepsEntries)) this.#releaseColdStore();
+			else this.#closeLeftColdStore = true;
 			// Release every claim, including switches in flight, only after the
 			// final publish so no closing write can land after another holder acquires.
 			// A later write reclaims the session.
@@ -5849,18 +6814,27 @@ export class SessionManager {
 	 * transcript too, unless its owner sealed it with `keepEntries`.
 	 */
 	#unhold(): void {
+		const held = this.#heldBasis !== undefined;
 		this.#heldBasis = undefined;
 		this.#leaveStoreQueue();
+		// The held transcript was the store's last reader on this closed manager, unless its owner keeps the entries.
+		if (held && !this.#keepsEntries) this.#releaseColdStore();
 		if (this.#released && !this.#keepsEntries && !this.#entriesReleased) this.releaseRetainedEntries();
 	}
 
-	/** What the store holds at this session's path now; never rejects. */
-	async #readStoredTranscript(): Promise<{ state: StoredTranscriptState; text?: string }> {
+	/**
+	 * What the store holds at this session's path now, read in parts (see
+	 * {@link readStoredTranscriptPass}); with `parseHeader`, also the first
+	 * entry the read parsed. Never rejects.
+	 */
+	async #readStoredTranscript(parseHeader = false): Promise<{ state: StoredTranscriptState; first?: FileEntry }> {
 		const sessionFile = this.#sessionFile;
 		if (!sessionFile) return { state: { kind: "absent" } };
 		try {
-			const text = await this.#storage.readText(sessionFile);
-			return { state: { kind: "present", size: Buffer.byteLength(text, "utf8"), hash: Bun.hash(text) }, text };
+			const { size, sha256, first } = await retryRacedRead(() =>
+				readStoredTranscriptPass(sessionFile, this.#storage, parseHeader),
+			);
+			return { state: { kind: "present", size, sha256 }, first };
 		} catch (error) {
 			return { state: { kind: isEnoent(error) ? "absent" : "unread" } };
 		}
@@ -5869,15 +6843,16 @@ export class SessionManager {
 	/**
 	 * Whether the store still holds the transcript this session's close left:
 	 * absent then and now, or the same content as then. When the close could
-	 * not read it, the byte length this session last stored and its header.
+	 * not read it, the byte length this session last stored and its header,
+	 * the stored transcript's `first` entry.
 	 */
-	#storedAsLeft(left: StoredTranscriptState, now: StoredTranscriptState, text: string | undefined): boolean {
+	#storedAsLeft(left: StoredTranscriptState, now: StoredTranscriptState, first: FileEntry | undefined): boolean {
 		if (left.kind === "absent") return now.kind === "absent";
-		if (left.kind === "present") return now.kind === "present" && now.size === left.size && now.hash === left.hash;
+		if (left.kind === "present")
+			return now.kind === "present" && now.size === left.size && now.sha256 === left.sha256;
 		if (now.kind === "absent") return this.#expectedDiskSize === null;
-		if (now.kind !== "present" || now.size !== this.#expectedDiskSize || text === undefined) return false;
-		const parsed = parseSessionContent(text);
-		return !parsed.invalidHeader && (parsed.entries[0] as SessionHeader | undefined)?.id === this.#sessionId;
+		if (now.kind !== "present" || now.size !== this.#expectedDiskSize) return false;
+		return isValidSessionHeader(first) && first.id === this.#sessionId;
 	}
 
 	/**
@@ -5901,11 +6876,20 @@ export class SessionManager {
 			// leave the transcript to a session that holds it now.
 			release = this.#storage.claimSession?.(this.#sessionId, sessionFile);
 			if (release === null) return this.#dropHeld(sessionFile, "another session owns the file");
-			const now = await this.#readStoredTranscript();
+			// When the close could not read the store, the stored header says whose transcript it holds now.
+			const now = await this.#readStoredTranscript(left.kind === "unread");
 			if (now.state.kind === "unread") return;
+			// One body throughout: its byte count is known once a pass has read
+			// every line (its digest, or the write).
 			const body = this.#serializeBody();
-			if (now.text !== undefined && textMatchesLines(now.text, body.lines)) return this.#heldSent(body);
-			if (!this.#storedAsLeft(left, now.state, now.text))
+			let digest: SessionBodyDigest | undefined;
+			const storedIsBody = (stored: StoredTranscriptState): boolean => {
+				if (stored.kind !== "present") return false;
+				digest ??= sessionBodyDigest(body);
+				return stored.size === digest.bytes && stored.sha256 === digest.sha256;
+			};
+			if (storedIsBody(now.state)) return this.#heldSent(body);
+			if (!this.#storedAsLeft(left, now.state, now.first))
 				return this.#dropHeld(sessionFile, "another writer changed the file");
 			const options = { expectedSize: now.state.kind === "present" ? now.state.size : null };
 			try {
@@ -5914,8 +6898,7 @@ export class SessionManager {
 					: this.#storage.writeTextAtomic(sessionFile, Array.from(body.lines).join(""), options));
 			} catch (error) {
 				if (!(error instanceof SessionWriteConflictError)) throw error;
-				const after = await this.#readStoredTranscript();
-				if (after.text !== undefined && textMatchesLines(after.text, body.lines)) return this.#heldSent(body);
+				if (storedIsBody((await this.#readStoredTranscript()).state)) return this.#heldSent(body);
 				return this.#dropHeld(sessionFile, "another writer changed the file");
 			}
 			return this.#heldSent(body);
@@ -6030,6 +7013,13 @@ export class SessionManager {
 		}
 	}
 
+	/** Drop this manager's hold, closing the cold store once its last manager releases it. */
+	#releaseColdStore(): void {
+		this.#coldStore?.release(true);
+		this.#coldStore = undefined;
+		this.#closeLeftColdStore = false;
+	}
+
 	/**
 	 * Raise the terminal write barrier ahead of the final {@link close}. Once
 	 * sealed:
@@ -6084,6 +7074,8 @@ export class SessionManager {
 		this.#durable = undefined;
 		this.#refusedSessionSwitch = undefined;
 		this.#index.clear();
+		if (this.#closeLeftColdStore) this.#releaseColdStore();
+		this.#resetColdCut(undefined, false);
 		this.#closeWriterEventually();
 		this.#entriesReleased = true;
 		// With its entries gone there is nothing left to send.
@@ -6449,7 +7441,7 @@ export class SessionManager {
 		return this.#titleSource;
 	}
 
-	/** Bumped when entries are rewritten in place (`rewriteEntries`, replay sanitizing); appends do not bump it. */
+	/** Bumped when entries change in place (`rewriteEntries`, `patchEntries`, replay sanitizing); appends do not bump it. */
 	get bodyRevision(): number {
 		return this.#bodyRevision;
 	}
@@ -6977,6 +7969,7 @@ export class SessionManager {
 	 * outputs). Use sparingly. It persists content changes only; re-parenting
 	 * entries in place is not supported. A failed rewrite leaves later appends
 	 * incremental, and its edits reach the file with the next full rewrite.
+	 * Field updates that {@link patchEntries} can describe go through it instead.
 	 */
 	async rewriteEntries(): Promise<void> {
 		this.#bodyRevision++;
@@ -6986,7 +7979,43 @@ export class SessionManager {
 	}
 
 	/**
-	 * Append a custom message entry (for extensions) that participates in LLM context unless `excludeFromContext`.
+	 * Set fields on entries this session holds and persist them as one appended
+	 * `entry_patch` record, whose size follows the patched fields rather than
+	 * the transcript; whole-file readers replay it on load (`entry-patches.ts`).
+	 * Bumps the body revision, as {@link rewriteEntries} does, so observers of
+	 * in-place updates (the thread publisher) republish the entries. The record
+	 * holds its own copy of each value, and an entry keeps a value it already
+	 * holds (an elide pass passes a message's own `content`), so no entry
+	 * shares an object with the record.
+	 *
+	 * Rejects before changing anything when a patch names an entry this
+	 * session lacks or a field that entry's kind does not have. A failed write
+	 * does not reject: like every append, it reaches the persistence-error
+	 * observers, the fields stay set, and the next successful write lands them.
+	 * Resolves once pending writes, the record's included, have settled.
+	 */
+	async patchEntries(patches: readonly EntryPatch[]): Promise<void> {
+		if (patches.length === 0) return;
+		const data = toEntryPatchData(patches);
+		const changes = patches.map(patch => {
+			const target = this.#index.get(patch.entryId);
+			if (!target || !entryAcceptsPatch(target, patch)) {
+				throw new Error(`Entry patch does not fit session entry ${patch.entryId}`);
+			}
+			return { target, patch };
+		});
+		for (const { target, patch } of changes) setPatchedFields(target, patch);
+		this.#bodyRevision++;
+		this.appendCustomEntry(ENTRY_PATCH_CUSTOM_TYPE, data);
+		try {
+			await this.flush();
+		} catch (error) {
+			this.#noteDiskFailure(error);
+		}
+	}
+
+	/**
+	 * Append a custom message entry (for extensions) that participates in LLM context.
 	 * @param customType Hook identifier for filtering on reload
 	 * @param content Message content (string or TextContent/ImageContent array)
 	 * @param display Whether to show in TUI (true = styled display, false = hidden)
@@ -7207,14 +8236,58 @@ export class SessionManager {
 	}
 
 	/**
+	 * The active-leaf branch from the cut on: the first entry the model context
+	 * keeps of the latest compaction (see `coldCutPathIndex`) to the leaf. Their
+	 * bodies stay in memory, except the records no turn reads there (patch
+	 * records, `session_exit` records, a user's to-do edit, a to-do HUD choice
+	 * or a mode change older than the newest of its kind, a compaction older
+	 * than the one the context starts from), so a reader of the recent turns
+	 * reads no older body.
+	 * The whole branch when the context uses no compaction.
+	 */
+	getBranchFromCut(): SessionEntry[] {
+		const branch = this.#index.branchView();
+		return branch.slice(coldCutPathIndex(branch, readCompactions(branch, this.#coldCutModel)));
+	}
+
+	/**
 	 * Build the session context (LLM messages), or — with `{ transcript: true }` —
 	 * the full-history display transcript, from the current leaf path.
 	 */
-	buildSessionContext(options?: BuildSessionContextOptions): SessionContext {
-		return buildSessionContext(this.#entries, this.#index.leafId(), this.#index.entriesById(), {
+	buildSessionContext(options?: SessionContextBuildOptions): SessionContext {
+		// Entries the new cut keeps become whole before the build reads them;
+		// the ones it leaves behind go cold once the context no longer holds them.
+		const boundary = this.#staleColdBoundary(options);
+		if (boundary) this.#applyColdBoundary(boundary, "hydrate");
+		const context = buildSessionContext(this.#entries, this.#index.leafId(), this.#index.entriesById(), {
 			resolveFrameData: data => this.resolveFrameData(data),
 			...options,
 		});
+		if (boundary) {
+			// Applied: a hydration or a build that throws leaves the cut stale, so
+			// the next build applies it again instead of reading the entries it
+			// keeps through their accessors.
+			this.#coldCutStale = false;
+			if (this.#coldStoreTakesRecords()) this.#applyColdBoundary(boundary, "convert");
+		}
+		return context;
+	}
+
+	/**
+	 * The display transcript (`buildSessionContext({ transcript: true })`) of
+	 * the active branch from its newest compaction on. The full transcript ends
+	 * with these same messages, since that compaction renders as its summary
+	 * there too, so a reader of the last turns (the retry check of an idle
+	 * session) gets them without reading an entry before the compaction.
+	 */
+	buildTranscriptSinceCompaction(): SessionContext["messages"] {
+		const branch = this.#index.branchView();
+		const start = branch.findLastIndex(entry => entry.type === "compaction");
+		if (start < 0) return this.buildSessionContext({ transcript: true }).messages;
+		return buildSessionContext(branch.slice(start), this.#index.leafId(), undefined, {
+			transcript: true,
+			resolveFrameData: data => this.resolveFrameData(data),
+		}).messages;
 	}
 
 	/** Prompt blocks for a snapcompact archive, budgeted and resolved as {@link buildSessionContext} attaches them. */
@@ -7231,16 +8304,21 @@ export class SessionManager {
 	/** Strip stale OpenAI Responses replay metadata from loaded assistant entries. */
 	sanitizeLoadedOpenAIResponsesReplayMetadata(): boolean {
 		let changed = false;
+		// A cold entry was sanitized when it was loaded, before it went cold.
 		for (const entry of this.#entries) {
-			if (entry.type !== "message" || entry.message.role !== "assistant") continue;
-			const sanitized = sanitizeRehydratedOpenAIResponsesAssistantMessage(entry.message);
-			if (sanitized === entry.message) continue;
-
-			entry.message = sanitized;
-			changed = true;
+			if (!isColdEntry(entry) && SessionManager.#sanitizeLoadedEntry(entry)) changed = true;
 		}
 		if (changed) this.#bodyRevision++;
 		return changed;
+	}
+
+	/** {@link sanitizeLoadedOpenAIResponsesReplayMetadata} for one entry; whether it changed. */
+	static #sanitizeLoadedEntry(entry: SessionEntry): boolean {
+		if (entry.type !== "message" || entry.message.role !== "assistant") return false;
+		const sanitized = sanitizeRehydratedOpenAIResponsesAssistantMessage(entry.message);
+		if (sanitized === entry.message) return false;
+		entry.message = sanitized;
+		return true;
 	}
 
 	getHeader(): SessionHeader | null {
@@ -7287,6 +8365,49 @@ export class SessionManager {
 		return [...this.#entries];
 	}
 
+	/** How much of the session lives in its cold entry store; for diagnostics and tests. */
+	coldStoreStats(): ColdStoreStats {
+		let coldEntries = 0;
+		for (const entry of this.#entries) if (isColdEntry(entry)) coldEntries++;
+		const store = this.#coldStore;
+		return {
+			coldEntries,
+			storeBytes: store?.bytes ?? 0,
+			materializations: store?.materializations ?? 0,
+			hydrations: store?.hydrations ?? 0,
+			storeInMemory: store?.inMemory ?? false,
+			compressedBytes: store?.compressedBytes ?? 0,
+		};
+	}
+
+	/**
+	 * Change nested values of the entry `id` in place: a cold entry's values
+	 * read back frozen, so it is made whole first, `update` runs on it, and it
+	 * goes back to the store with its new body. Persist with
+	 * {@link rewriteEntries} afterwards, as for any in-place update.
+	 */
+	updateEntryBody<T>(id: string, update: (entry: SessionEntry) => T): T {
+		const entry = this.#index.get(id);
+		if (!entry) throw new Error(`Entry ${id} not found`);
+		const wasCold = hydrateColdEntry(entry);
+		const result = update(entry);
+		if (wasCold) convertToColdEntry(entry, () => this.#openColdStore());
+		return result;
+	}
+
+	/**
+	 * Put back in the store, with the values they hold now, the entries before
+	 * the cut (or off the current path) that a write made whole. A write to a
+	 * field of a cold entry makes it whole: a prune pass blanking a result
+	 * before the cut, or a failed persist restoring the previous values; this
+	 * returns the entry to the store, to its former record when the values are
+	 * unchanged.
+	 */
+	recoolEntries(): void {
+		if (!this.#coldStoreEnabled || !this.#coldStoreTakesRecords()) return;
+		this.#applyColdBoundary(coldBoundary(this.#entries, this.#index.branchView(), this.#coldCutModel), "convert");
+	}
+
 	/** {@link conversationTip} of the session at its active leaf. */
 	getConversationTip(): SessionEntry | undefined {
 		return conversationTip(this.#entries, this.#index.branchView());
@@ -7320,108 +8441,25 @@ export class SessionManager {
 	 * Durably move the active branch past a discarded entry.
 	 *
 	 * The loader reconstructs the active branch from the last physical journal
-	 * entry, so changing the in-memory leaf alone is lost on reload. Known
-	 * metadata children are chained onto the discarded entry's parent before the
-	 * entry is removed. If any child may carry content, the subtree is preserved
-	 * off-branch instead. Both paths append a metadata-only branch marker, and
-	 * a removal republishes the journal without the entry.
+	 * entry, so changing the in-memory leaf alone is lost on reload. A
+	 * metadata-only branch marker under the discarded entry's parent moves the
+	 * leaf, followed by fresh copies of its children when they are all service
+	 * tier or sampling changes. A subtree that may carry content stays off-branch.
+	 * The discard only appends, so it survives while full rewrites fail.
 	 *
-	 * A removed assistant turn was still billed, so its usage is re-journaled as
-	 * an off-branch `model_usage` entry; session totals and `omp stats` keep
-	 * counting it. A subtree preserved off-branch keeps its own usage.
-	 *
-	 * When that republish fails, the removal is undone: the entry and its
-	 * children return to the journal as storage holds them, and the marker is
-	 * appended under the entry's parent instead, followed by fresh copies of the
-	 * metadata children, so the discard survives a restart while
-	 * full rewrites keep failing and later turns keep appending.
+	 * The discarded entry stays off-branch, preserving its billed usage.
 	 */
 	async discardEntryDurably(entryId: string): Promise<void> {
 		const entry = this.#index.get(entryId);
 		if (!entry) return;
 		const children = this.#index.childrenOf(entryId);
-		const markerDetails = { kind: DISCARDED_ENTRY_BRANCH_MARKER, discardedEntryId: entryId };
-		if (!children.every(child => child.type === "service_tier_change" || child.type === "sampling_change")) {
-			this.branchWithSummary(entry.parentId, "", markerDetails);
-			await this.flush();
-			return;
+		this.branchWithSummary(entry.parentId, "", { kind: DISCARDED_ENTRY_BRANCH_MARKER, discardedEntryId: entryId });
+		if (children.every(child => child.type === "service_tier_change" || child.type === "sampling_change")) {
+			for (const child of children) {
+				if (child.type === "service_tier_change") this.appendServiceTierChange(child.serviceTier);
+				else if (child.type === "sampling_change") this.appendSamplingChange(child.sampling);
+			}
 		}
-		const original = this.#entries;
-		let leafId = entry.parentId;
-		for (const child of children) {
-			child.parentId = leafId;
-			if (child.type === "sampling_change") child.activeLeafId = leafId;
-			else leafId = child.id;
-		}
-		const originalGeneration = this.#entriesGeneration;
-		const removed = original.filter(candidate => candidate !== entry);
-		this.#entries = removed;
-		const removedGeneration = this.#entriesGeneration;
-		this.#index.rebuild(removed);
-		// The durable frontier described the previous array, so recording the
-		// usage or marker republishes the journal without the entry.
-		if (entry.type === "message" && entry.message.role === "assistant") {
-			const { api, provider, model, usage, stopReason, errorMessage } = entry.message;
-			// Off-branch like late usage: totals count every entry, and the kept
-			// chain stays made of entries collab guests replicate.
-			this.#recordEntry({
-				type: "model_usage",
-				id: generateId(this.#index),
-				parentId: leafId,
-				timestamp: entry.timestamp,
-				runtime: currentRuntimeIdentity(),
-				activeLeafId: leafId,
-				purpose: DISCARDED_TURN_USAGE_PURPOSE,
-				api,
-				provider,
-				model,
-				usage,
-				stopReason,
-				...(errorMessage === undefined ? {} : { errorMessage }),
-			});
-		}
-		const markerId = this.branchWithSummary(leafId, "", markerDetails);
-		// A deferring backend confirms the republish only once it drains.
-		await this.flush().catch(() => undefined);
-		const published =
-			!this.#persist ||
-			!this.#sessionFile ||
-			!this.#shouldHaveSessionFile() ||
-			this.#durable?.generation === removedGeneration;
-		const marker = this.#index.get(markerId);
-		if (published || this.#entries !== removed || marker?.type !== "branch_summary") {
-			await this.flush();
-			return;
-		}
-		const appendedSince = removed.slice(removed.indexOf(marker) + 1);
-		const leafAfter = this.#index.leafId();
-		for (const child of children) {
-			child.parentId = entryId;
-			if (child.type === "sampling_change") child.activeLeafId = entryId;
-		}
-		this.#entries = original;
-		// Storage still holds the original entries, so the frontier over them holds again.
-		const durable = this.#durable;
-		if (durable?.generation === originalGeneration) durable.generation = this.#entriesGeneration;
-		this.#index.rebuild(original);
-		// Neither the marker nor anything recorded after it reached storage, so
-		// their parents can still change before they are appended.
-		marker.parentId = entry.parentId;
-		marker.fromId = entry.parentId ?? "root";
-		original.push(marker);
-		this.#index.insert(marker);
-		for (const child of children) {
-			if (child.type === "service_tier_change") this.appendServiceTierChange(child.serviceTier);
-			else if (child.type === "sampling_change") this.appendSamplingChange(child.sampling);
-		}
-		const tip = this.#index.leafId();
-		for (const later of appendedSince) {
-			if (later.parentId === markerId) later.parentId = tip;
-			original.push(later);
-			this.#index.insert(later);
-		}
-		this.#index.setLeaf(leafAfter === markerId ? tip : leafAfter);
-		this.#appendToSessionFile(marker);
 		await this.flush();
 	}
 
@@ -7491,8 +8529,16 @@ export class SessionManager {
 				droppedLabelParents.set(entry.id, parentId);
 				continue;
 			}
-			const kept = parentId === entry.parentId ? entry : { ...entry, parentId };
-			entriesToKeep.push(kept.activeLeafId === undefined ? kept : { ...kept, activeLeafId: undefined });
+			const reparented = parentId !== entry.parentId;
+			if (!reparented && entry.activeLeafId === undefined) {
+				entriesToKeep.push(entry);
+				continue;
+			}
+			const overrides: { parentId?: string | null; activeLeafId?: undefined } = {};
+			if (reparented) overrides.parentId = parentId;
+			if (entry.activeLeafId !== undefined) overrides.activeLeafId = undefined;
+			// A cold entry is copied as a new cold entry over the same record; a whole one as a shallow copy.
+			entriesToKeep.push(isColdEntry(entry) ? copyColdEntry(entry, overrides) : { ...entry, ...overrides });
 		}
 		const keptIds = new Set(entriesToKeep.map(entry => entry.id));
 		const labelsToCarry: Array<{ targetId: string; label: string }> = [];
@@ -7561,7 +8607,7 @@ export class SessionManager {
 		this.#titleSource = header.titleSource;
 		this.#titleUpdatedAt = timestamp;
 		this.#hasTitleSlot = true;
-		this.#index.rebuild(this.#entries);
+		this.#reindexEntries();
 		if (options?.subagentTree) header.forkBaseline = this.#forkBaseline(options.subagentTree);
 		this.#artifactManager = null;
 		this.#artifactManagerLocalRoot = null;
@@ -7577,6 +8623,7 @@ export class SessionManager {
 		}
 
 		this.#sessionFile = newSessionFile;
+		this.#durable = undefined;
 		if (options?.copyArtifacts && sourceSessionFile) {
 			this.#pendingArtifactCopy = {
 				sessionFile: newSessionFile,
@@ -7613,15 +8660,17 @@ export class SessionManager {
 	 * @param cwd Working directory (stored in the session header)
 	 * @param sessionDir Optional session directory; defaults to the cwd-derived dir.
 	 * @param options.sessionId Id in place of a minted one (see {@link NewSessionOptions.sessionId}).
+	 * @param options.suppressBreadcrumb Record no terminal breadcrumb for the new session.
 	 */
 	static create(
 		cwd: string,
 		sessionDir?: string,
 		storage: SessionStorage = defaultSessionStorage(),
-		options?: Pick<NewSessionOptions, "sessionId">,
+		options?: Pick<NewSessionOptions, "sessionId"> & { suppressBreadcrumb?: boolean },
 	): SessionManager {
 		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
 		const manager = new SessionManager(cwd, dir, true, storage);
+		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
 		manager.#resetToNewSession(options);
 		return manager;
 	}
@@ -7674,32 +8723,33 @@ export class SessionManager {
 			sessionFile?: string;
 			resetInheritedCost?: boolean;
 			repairInterruptedTail?: boolean;
-			/** Id of the fork in place of a minted one (see {@link NewSessionOptions.sessionId}). */
+			/** Id of the fork in place of a minted one (see `NewSessionOptions.sessionId`). */
 			sessionId?: string;
+			/** @internal `false` keeps every entry whole in memory. */
+			coldStore?: boolean;
 			storeMasking?: StoreMaskingBinding;
 		},
 	): Promise<SessionManager> {
 		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
-		const manager = new SessionManager(cwd, dir, true, storage);
+		const manager = new SessionManager(cwd, dir, true, storage, undefined, options?.coldStore);
 		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
 		if (options?.storeMasking) manager.setStoreMasking(options.storeMasking);
 
 		// A missing source must fail instead of forking an empty parentless session:
 		// the loader swallows ENOENT by default for fresh-session opens, so fork opts out.
-		let sourceEntries: FileEntry[];
+		let loaded: LoadedTranscript;
 		try {
-			sourceEntries = await loadEntriesFromFile(sourcePath, storage, { throwIfMissing: true });
+			loaded = await manager.#loadTranscript(sourcePath, {
+				throwIfMissing: true,
+				fork: { resetInheritedCost: options?.resetInheritedCost },
+			});
 		} catch (err) {
 			if (isEnoent(err) || isEnotdir(err)) throw new ForkSourceNotFoundError(sourcePath);
 			throw err;
 		}
-		migrateToCurrentVersion(sourceEntries);
-		await resolveBlobRefsInEntries(sourceEntries, manager.#blobs);
 
-		const sourceHeader = sourceEntries.find(entry => entry.type === "session") as SessionHeader | undefined;
-		const history = sourceEntries.filter(entry => entry.type !== "session") as SessionEntry[];
-		normalizeLoadedUsage(history);
-		if (options?.resetInheritedCost) SessionManager.#resetInheritedUsageCost(history);
+		const sourceHeader = loaded.header;
+		const history = loaded.entries;
 		manager.#resetToNewSession(
 			{
 				parentSession: sourceHeader?.id,
@@ -7725,22 +8775,30 @@ export class SessionManager {
 		manager.#hasTitleSlot = true;
 		manager.#entries = history;
 		manager.#loadRevision++;
-		manager.#index.rebuild(history);
-		manager.sanitizeLoadedOpenAIResponsesReplayMetadata();
+		manager.#index = loaded.index;
+		manager.#resetColdCut(loaded.coldStore, false);
+		SessionManager.#releaseLoadedTranscript(loaded);
 		if (options?.repairInterruptedTail) {
+			const repairedFrom = history.length;
 			SessionManager.#repairForkedInterruptedTail(history, manager.#index.pathTo());
-			manager.#index.rebuild(history);
+			for (const entry of history.slice(repairedFrom)) manager.#index.insert(entry);
 		}
-		await manager.#writeNewSessionFile();
-		if (options?.copyArtifacts !== false) {
-			await copySessionArtifacts(sourcePath, manager.#sessionFile!, storage);
+		try {
+			await manager.#writeNewSessionFile();
+			if (options?.copyArtifacts !== false) {
+				await copySessionArtifacts(sourcePath, manager.#sessionFile!, storage);
+			}
+		} catch (error) {
+			// No caller gets the fork to close, so the store its load opened closes now, not at a collection.
+			manager.#releaseColdStore();
+			throw error;
 		}
 		return manager;
 	}
 
 	/**
-	 * Zero the monetary attribution (cost, credits, premium requests) on the
-	 * forked history's assistant turns and completed `task` results, in place.
+	 * Zero the monetary attribution (cost, credits, premium requests) of one
+	 * forked entry: an assistant turn or a completed `task` result, in place.
 	 *
 	 * A tan fork is a fresh agent that inherits the parent's transcript purely
 	 * for context; its spend must reflect only its own work. Session cost is
@@ -7749,12 +8807,10 @@ export class SessionManager {
 	 * Token counts are left intact — compaction anchors and context math depend
 	 * on them — since only billing attribution is inherited, not context size.
 	 */
-	static #resetInheritedUsageCost(history: SessionEntry[]): void {
-		for (const entry of history) {
-			resetUsageCost(entryUsage(entry));
-			if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === "task") {
-				resetTaskResultBilling(entry.message.details);
-			}
+	static #resetInheritedUsageCost(entry: SessionEntry): void {
+		resetUsageCost(entryUsage(entry));
+		if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === "task") {
+			resetTaskResultBilling(entry.message.details);
 		}
 	}
 
@@ -7801,6 +8857,7 @@ export class SessionManager {
 	 * @param options.initialCwd Cwd to use when the file is empty or missing.
 	 * @param options.throwIfMissing Propagate ENOENT instead of creating a new session at a missing path.
 	 * @param options.parentSession Parent session file recorded when the file is empty or missing.
+	 * @param options.coldStore `@internal` `false` holds every entry in memory instead of moving older ones to a cold store.
 	 */
 	static async open(
 		filePath: string,
@@ -7813,6 +8870,7 @@ export class SessionManager {
 			forkTrigger?: SessionForkTrigger;
 			suppressBreadcrumb?: boolean;
 			throwIfMissing?: boolean;
+			coldStore?: boolean;
 		},
 	): Promise<SessionManager> {
 		return SessionManager.#open(filePath, sessionDir, storage, options, true);
@@ -7829,16 +8887,18 @@ export class SessionManager {
 					forkTrigger?: SessionForkTrigger;
 					suppressBreadcrumb?: boolean;
 					throwIfMissing?: boolean;
+					coldStore?: boolean;
 			  }
 			| undefined,
 		awaitPendingAppends: boolean,
 	): Promise<SessionManager> {
 		if (awaitPendingAppends) await SessionManager.#pendingAppends.get(path.resolve(filePath));
-		const probed = await loadSessionFile(filePath, storage, {
+		// A streamed transcript yields only its header here; its entries stream in below.
+		const probed = await probeSessionFile(filePath, storage, {
 			throwIfMissing: options?.throwIfMissing,
 			digest: options?.throwIfMissing,
 		});
-		const header = probed.entries.find(entry => entry.type === "session") as SessionHeader | undefined;
+		const header = probed.header;
 		// Resume into the session's recorded cwd only when it is verifiably
 		// accessible. A deleted or permission-blocked (macOS TCC denial) project
 		// dir would make the constructor's #cwd — and the `setProjectDir` chdir
@@ -7853,21 +8913,34 @@ export class SessionManager {
 			(recordedCwd && !recordedCwdUsable
 				? await SessionManager.getDefaultSessionDirAsync(cwd, undefined, storage)
 				: path.dirname(path.resolve(filePath)));
-		const manager = new SessionManager(cwd, dir, true, storage, sessionDir === undefined ? [] : undefined);
+		const manager = new SessionManager(
+			cwd,
+			dir,
+			true,
+			storage,
+			sessionDir === undefined ? [] : undefined,
+			options?.coldStore,
+		);
 		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
 		// Fail-closed callers yield while probing the recorded cwd. Before
 		// adoption, digest the current content and parse again only if it
 		// differs from the snapshot parsed above. A deleted, truncated, or
 		// replaced transcript then still fails closed, and a stable
-		// multi-gigabyte session is read once more but parsed only once.
-		const loaded =
-			options?.throwIfMissing && !(await sessionSnapshotIsCurrent(storage, filePath, probed))
-				? await loadSessionFile(filePath, storage, { throwIfMissing: true })
-				: probed;
-		await manager.#setSessionFile(filePath, loaded, {
+		// multi-gigabyte session is read once more but parsed only once. A
+		// streamed transcript was not parsed above: it streams in after the probe.
+		const preloaded =
+			probed.loaded && options?.throwIfMissing && !(await sessionSnapshotIsCurrent(storage, filePath, probed.loaded))
+				? undefined
+				: probed.loaded;
+		await manager.#setSessionFile(filePath, {
 			throwIfMissing: options?.throwIfMissing,
 			newSession: { parentSession: options?.parentSession, forkTrigger: options?.forkTrigger },
+			preloaded,
+			appendsAwaited: true,
 		});
+		// A finished async call can stay referenced by an engine cache; drop the
+		// probe's copy of the entries so it cannot outlive the manager's.
+		if (probed.loaded) probed.loaded.entries = [];
 		return manager;
 	}
 
@@ -7949,7 +9022,12 @@ export class SessionManager {
 		};
 
 		try {
-			await visitEntriesFromFile(filePath, visit, storage);
+			// A full rewrite between two chunks of a long transcript fails the read: read it again from its start.
+			await retryRacedRead(() => {
+				header = undefined;
+				initEntries.length = 0;
+				return visitEntriesFromFile(filePath, visit, storage);
+			});
 		} catch {
 			return null;
 		}
@@ -7982,7 +9060,9 @@ export class SessionManager {
 		cwd: string,
 		sessionDir?: string,
 		storage: SessionStorage = defaultSessionStorage(),
-		options: { onSessionContinuation?: (continuation: SessionContinuation) => void } = {},
+		options: {
+			onSessionContinuation?: (continuation: SessionContinuation) => void;
+		} = {},
 	): Promise<SessionManager> {
 		const dir = sessionDir ?? (await SessionManager.getDefaultSessionDirAsync(cwd, undefined, storage));
 		const resolvedCwd = path.resolve(cwd);

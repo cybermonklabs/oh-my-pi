@@ -4,12 +4,17 @@
  * (`<lock>.os`, the sidecar `#withPublishLock` derives) from before create until after release,
  * which the kernel reclaims even on SIGKILL; while another holder owns it they fail closed.
  */
-import { expect, it } from "bun:test";
+import { afterEach, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { FileSessionStorage, SessionLockError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { FileLock as NativeFileLock } from "@oh-my-pi/pi-natives";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { startNativeLockHolder } from "../helpers/native-lock-holder";
+
+afterEach(() => {
+	vi.restoreAllMocks();
+});
 
 function setup(dir: TempDir) {
 	const storage = new FileSessionStorage();
@@ -54,3 +59,25 @@ it("fails an append closed while another writer owns the gate, poisoning the wri
 	await expect(writer.close()).rejects.toBeInstanceOf(SessionLockError);
 	expect(read()).toBe("original\n");
 });
+
+// If this regresses, a session write that waits on the gate another omp process holds claims the
+// gate on every poll instead of probing it first.
+it.skipIf(process.platform !== "linux")(
+	"waits on a gate another process holds by probing it, with one claim at the end of the wait",
+	async () => {
+		using dir = TempDir.createSync("omp-publish-gate-");
+		const { storage, sessionPath, lockPath, read } = setup(dir);
+		const gatePath = `${lockPath}.os`;
+		const holder = await startNativeLockHolder(gatePath, path.join(dir.path(), "holder-ready"));
+		try {
+			const claim = vi.spyOn(NativeFileLock, "tryAcquire");
+			expect(() => storage.writeTextSync(sessionPath, "B-content\n")).toThrow(SessionLockError);
+			expect(claim.mock.calls.filter(([claimed]) => claimed === gatePath)).toHaveLength(1);
+		} finally {
+			holder.kill();
+			await holder.exited;
+		}
+		expect(read()).toBe("original\n");
+	},
+	10_000,
+);

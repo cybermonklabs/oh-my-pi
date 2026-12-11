@@ -21,7 +21,7 @@ import { parseReasoningDetailsSignature, replaysSignedReasoningText } from "@oh-
 import { resolveThinkingReplayTokens, type ThinkingReplayTokens } from "@oh-my-pi/pi-catalog/compat/thinking-replay";
 import type { ModelTokenizer } from "@oh-my-pi/pi-catalog/types";
 import * as natives from "@oh-my-pi/pi-natives";
-import { isRecord, materializeString, stringifyJson } from "@oh-my-pi/pi-utils";
+import { isRecord, materializeString, stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { isEstimateCacheable, messageEstimateVersion } from "./compaction/message-cache";
@@ -282,7 +282,8 @@ function messageCounterOptions(
 		// The visible text a demoted thinking block is sent as; empty thinking is dropped.
 		demote: thinking => (model && thinking.trim() ? renderDemotedThinking(model.id, thinking) : undefined),
 		keepsThinking: signature => isLiteLLMThinkingSignature(signature) || replaysSignedReasoningText(signature),
-		json: value => stringifyJson(value) ?? "null",
+		// Arguments are any JSON, as deep as a transcript line holds; a bigint as its decimal string.
+		json: value => stringifyDeepJson(value, { bigintAsString: true }) ?? "null",
 	};
 }
 
@@ -483,6 +484,16 @@ export class Tokenizer {
 		if (floored) entry.floored = result;
 		else entry.default = result;
 		return result;
+	}
+
+	/**
+	 * Drop the memoized estimates of `message`. A message a history drops can
+	 * outlive it: a session keeps the message of each entry before a compaction's
+	 * cut as its transcript, with the body moved to a store, and a memo keyed by
+	 * its identity would keep its counts for the session's life.
+	 */
+	forget(message: AgentMessage): void {
+		this.#estimates.delete(message);
 	}
 
 	/**

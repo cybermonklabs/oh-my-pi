@@ -12,12 +12,19 @@ import {
 	type SessionStorageFullRead,
 	type SessionStorageIndexEntry,
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
-import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import type { SessionEntry, UsageStatistics } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SESSION_TAIL_APPEND_CHUNK_BYTES, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { createAssistantMessage as assistantMessage } from "../helpers/agent-session-setup";
 import * as piUtils from "@oh-my-pi/pi-utils";
+
+/** Ids of records in `content` whose parent the content does not hold: a reload cannot attach them. */
+function orphanedRecords(content: string): string[] {
+	const records = parseSessionContent(content).entries.slice(1) as SessionEntry[];
+	const ids = new Set(records.map(record => record.id));
+	return records.filter(record => record.parentId !== null && !ids.has(record.parentId)).map(record => record.id);
+}
 
 /** In-memory backend driving the REAL `IndexedSessionStorage` path, with injectable transient failures. */
 class FakeBackend implements SessionStorageBackend {
@@ -160,13 +167,6 @@ async function setup(materialize: boolean) {
 		await manager.close();
 	};
 	return { backend, storage, manager, sessionFile, user, assistant, settle, durableSize, expectDurable };
-}
-
-/** Ids of records in `content` whose `parentId` names a record the journal does not hold. */
-function orphanedRecords(content: string): string[] {
-	const records = parseSessionContent(content).entries.slice(1) as SessionEntry[];
-	const ids = new Set(records.map(record => record.id));
-	return records.filter(record => record.parentId !== null && !ids.has(record.parentId)).map(record => record.id);
 }
 
 describe("SessionManager + indexed backend durability", () => {
@@ -329,28 +329,64 @@ describe("SessionManager + indexed backend durability", () => {
 		expect(body).toContain("second turn");
 	});
 
-	// Entries recorded during a held rewrite follow it as one append (real SQL backends:
-	// sql-session-storage-manager.test.ts). Here the store rejects that append.
-	it("recovers after the store rejects the append of entries recorded during a rewrite", async () => {
-		const { backend, manager, user, assistant, settle, expectDurable } = await setup(true);
-		assistant("seed reply");
-		user("before rewrite");
-		await settle();
-		const hold = Promise.withResolvers<void>();
-		backend.holdNextWrite = hold;
-		const rewritePublished = manager.rewriteEntries();
-		await backend.writeHeld.promise;
-		backend.failAppends = 1;
-		user("fenced append", "after fenced append");
-		hold.resolve();
-		await rewritePublished.catch(() => {});
-		await settle();
-		user("later turn 1", "later turn 2");
-		await settle();
-		// The rejected append this test is named for ran.
-		expect(backend.failAppends).toBeLessThanOrEqual(0);
-		await expectDurable("fenced append", "after fenced append", "later turn 1", "later turn 2");
-	});
+	// A maintenance rewrite holds the fence while its publish is on the wire.
+	// On a store that publishes later its body is already in the store's index,
+	// so an entry recorded then waits and follows the rewrite as one append once
+	// it lands (real SQL backends: sql-session-storage-manager.test.ts). When that
+	// append fails, the entry's successor (parented to it) must not reach the
+	// backend as a bare append: a reload would find a record whose parent is
+	// gone. When nothing fails, nothing is reported: the store held the
+	// rewrite's own body, not another writer's.
+	it.each([
+		{ when: "the append that follows the rewrite is refused", rewritesContent: false, failAppends: 1, reports: true },
+		{
+			// Tool-output pruning changes a durable turn's length in place, so the held
+			// publish moves the optimistic index past the last confirmed size.
+			when: "the held rewrite moved the store's index past the last confirmed size",
+			rewritesContent: true,
+			failAppends: 0,
+			reports: false,
+		},
+	])(
+		"never lands a successor of an entry recorded during a held rewrite without that entry when $when",
+		async ({ rewritesContent, failAppends, reports }) => {
+			const { backend, manager, sessionFile, user, assistant, settle, expectDurable } = await setup(true);
+			const errors: Error[] = [];
+			manager.onPersistenceError(error => errors.push(error));
+			assistant("seed reply");
+			user("before rewrite");
+			await settle();
+			if (rewritesContent) {
+				const durable = manager
+					.getEntries()
+					.find(entry => entry.type === "message" && entry.message.role === "user");
+				if (durable?.type !== "message" || durable.message.role !== "user") {
+					throw new Error("expected durable user entry");
+				}
+				durable.message.content = "pruned before rewrite";
+			}
+			const hold = Promise.withResolvers<void>();
+			backend.holdNextWrite = hold;
+			const rewritePublished = manager.rewriteEntries();
+			await backend.writeHeld.promise;
+			backend.failAppends = failAppends;
+			user("fenced append", "after fenced append");
+			hold.resolve();
+			await rewritePublished.catch(() => {});
+			await settle();
+			user("later turn 1", "later turn 2");
+			await settle();
+			// The rejected append the first row is named for ran.
+			expect(backend.failAppends).toBeLessThanOrEqual(0);
+			const body = backend.files.get(sessionFile) ?? "";
+			expect({
+				orphaned: orphanedRecords(body),
+				stored: ["fenced append", "after fenced append", "later turn 1"].map(text => body.includes(text)),
+				reported: errors.length > 0,
+			}).toEqual({ orphaned: [], stored: [true, true, true], reported: reports });
+			await expectDurable("fenced append", "after fenced append", "later turn 1", "later turn 2");
+		},
+	);
 
 	// Indexed appends wait for a fenced publish on U instead of racing its
 	// optimistic index with a synchronous rewrite. Both rejection and a
@@ -791,8 +827,20 @@ describe("an indexed durably discarded entry", () => {
 		return { ...session, discardedId };
 	}
 
-	async function expectDiscardSurvivesRestart(backend: FakeBackend, sessionFile: string, discardedId: string) {
-		const branch = (await reopenIndexed(backend, sessionFile)).getBranch();
+	/**
+	 * What a restart reads after the discard: a branch without the discarded
+	 * turn that keeps its service tier and every later turn, and totals that
+	 * still count the discarded turn's billed usage, because the turn stays in
+	 * the journal off the branch.
+	 */
+	async function expectDiscardSurvivesRestart(
+		backend: FakeBackend,
+		sessionFile: string,
+		discardedId: string,
+		usageBeforeDiscard: UsageStatistics,
+	) {
+		const reopened = await reopenIndexed(backend, sessionFile);
+		const branch = reopened.getBranch();
 		expect(branch.some(entry => entry.id === discardedId)).toBe(false);
 		expect(branch.flatMap(entry => (entry.type === "service_tier_change" ? [entry.serviceTier] : []))).toContainEqual(
 			{
@@ -800,10 +848,28 @@ describe("an indexed durably discarded entry", () => {
 			},
 		);
 		expect(userTurnsOf(branch)).toEqual(["before", "after", "after2"]);
+		expect(reopened.getEntries().some(entry => entry.id === discardedId)).toBe(true);
+		expect(reopened.getUsageStatistics()).toEqual(usageBeforeDiscard);
 	}
+
+	it("is appended alone, so it survives a restart while every whole-journal publish fails", async () => {
+		const { backend, storage, manager, sessionFile, discardedId } = await sessionWithDiscardableTurn();
+		const usageBeforeDiscard = manager.getUsageStatistics();
+		backend.failWrites = Number.POSITIVE_INFINITY;
+		const fullWritesBefore = backend.fullWriteCalls;
+		await expect(manager.discardEntryDurably(discardedId)).resolves.toBeUndefined();
+		await settle(manager, storage);
+		expect(backend.fullWriteCalls).toBe(fullWritesBefore);
+		manager.appendMessage({ role: "user", content: "after", timestamp: Date.now() });
+		manager.appendMessage({ role: "user", content: "after2", timestamp: Date.now() });
+		await settle(manager, storage);
+
+		await expectDiscardSurvivesRestart(backend, sessionFile, discardedId, usageBeforeDiscard);
+	});
 
 	it("stays discarded after its publish failed once and the backend healed", async () => {
 		const { backend, storage, manager, sessionFile, discardedId } = await sessionWithDiscardableTurn();
+		const usageBeforeDiscard = manager.getUsageStatistics();
 		backend.failWrites = 1;
 		await manager.discardEntryDurably(discardedId).catch(() => {});
 		await settle(manager, storage);
@@ -811,11 +877,12 @@ describe("an indexed durably discarded entry", () => {
 		manager.appendMessage({ role: "user", content: "after2", timestamp: Date.now() });
 		await settle(manager, storage);
 
-		await expectDiscardSurvivesRestart(backend, sessionFile, discardedId);
+		await expectDiscardSurvivesRestart(backend, sessionFile, discardedId, usageBeforeDiscard);
 	});
 
 	it("stays discarded when queued behind a held publish and its own publish failed", async () => {
 		const { backend, storage, manager, sessionFile, discardedId } = await sessionWithDiscardableTurn();
+		const usageBeforeDiscard = manager.getUsageStatistics();
 		const hold = Promise.withResolvers<void>();
 		backend.holdNextWrite = hold;
 		const unrelated = manager.rewriteEntries();
@@ -830,7 +897,7 @@ describe("an indexed durably discarded entry", () => {
 		manager.appendMessage({ role: "user", content: "after2", timestamp: Date.now() });
 		await settle(manager, storage);
 
-		await expectDiscardSurvivesRestart(backend, sessionFile, discardedId);
+		await expectDiscardSurvivesRestart(backend, sessionFile, discardedId, usageBeforeDiscard);
 	});
 });
 

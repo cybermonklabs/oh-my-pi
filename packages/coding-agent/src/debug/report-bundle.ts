@@ -21,9 +21,14 @@ import {
 import { writeArchive } from "@oh-my-pi/pi-utils/ar";
 import { JSONL_SUFFIX } from "../advisor/transcript-names";
 import { LOCAL_ROOT_DIR } from "../session/artifacts-dir-entries";
-import { readSessionHeaderId } from "../session/session-loader";
+import { readSessionHeaderId, transcriptByteChunks } from "../session/session-loader";
 import { collectSubSessions, isSubSessionTranscriptName } from "../session/sub-sessions";
-import { defaultSessionStorage, FileSessionStorage, type SessionStorage } from "../session/session-storage";
+import {
+	defaultSessionStorage,
+	FileSessionStorage,
+	retryRacedRead,
+	type SessionStorage,
+} from "../session/session-storage";
 import { listTranscriptTree } from "../session/session-transcript-tree";
 import type { CpuProfile, MemoryStats } from "./profiler";
 import { collectSystemInfo, sanitizeEnv } from "./system-info";
@@ -214,10 +219,19 @@ export async function createReportBundle(options: ReportBundleOptions): Promise<
 	return { path: outputPath, files };
 }
 
-/** A transcript's text, or `undefined` when it does not exist (yet) or cannot be read. */
-async function readTranscript(storage: SessionStorage, transcript: string): Promise<string | undefined> {
+/**
+ * A transcript's bytes, or `undefined` when it does not exist (yet) or cannot
+ * be read. They are read as the storage's chunks, so no storage read hands
+ * back the whole transcript as one string. A full rewrite between two chunks
+ * reads it again from its start, as often as {@link retryRacedRead} allows.
+ */
+async function readTranscript(storage: SessionStorage, transcript: string): Promise<Uint8Array | undefined> {
 	try {
-		return await storage.readText(transcript);
+		return await retryRacedRead(async () => {
+			const chunks: Uint8Array[] = [];
+			for await (const chunk of transcriptByteChunks(transcript, storage)) chunks.push(chunk);
+			return Buffer.concat(chunks);
+		});
 	} catch {
 		return undefined;
 	}

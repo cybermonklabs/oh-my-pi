@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
@@ -9,6 +9,7 @@ import { loadEntriesFromFile, resolveBlobRefsInEntries } from "@oh-my-pi/pi-codi
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { lastSessionTransfer, packSession, unpackSession } from "@oh-my-pi/pi-coding-agent/session/session-transfer";
 import { getBlobsDir, setAgentDir } from "@oh-my-pi/pi-utils";
+import * as ar from "@oh-my-pi/pi-utils/ar";
 import { readArchiveEntries, writeArchive } from "@oh-my-pi/pi-utils/ar";
 import { useTempAgentDir } from "./helpers/session-dirs-3";
 import { makeAssistantMessage } from "./session-manager/helpers";
@@ -29,6 +30,9 @@ function userImage(entries: FileEntry[]): ImageContent | undefined {
 describe("omp session pack/unpack archive", () => {
 	const dirs = useTempAgentDir("omp-session-transfer-");
 	const cloudCwd = () => path.join(dirs.dir, "cloud", "project");
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
 
 	/** Packs a laptop session (image turn, subagent transcript, tool artifact) and switches to the cloud agent dir. */
 	async function packLaptopSession(): Promise<{ source: string; archive: string; id: string }> {
@@ -105,6 +109,30 @@ describe("omp session pack/unpack archive", () => {
 		await expect(unpackSession(tampered, { cwd: cloudCwd() })).rejects.toThrow(/sha256/);
 		expect(await findSessionFiles(id)).toEqual([]);
 		expect(await new BlobStore(getBlobsDir()).has(blobName.slice("blobs/".length))).toBe(false);
+	});
+
+	// Regression: an archive writer that reads its members whole (`writeArchive`, whose encoder takes
+	// a `Blob` member through `arrayBuffer()`) packs the transcript as 0 bytes, with none of its blobs,
+	// and reports success; the archive unpacks to an empty session.
+	it("refuses to pack a transcript through an archive writer that does not stream it", async () => {
+		const session = SessionManager.create(dirs.cwd);
+		session.appendMessage({
+			role: "user",
+			content: [
+				{ type: "text", text: "what is in this screenshot?" },
+				{ type: "image", data: IMAGE_DATA, mimeType: "image/png" },
+			],
+			timestamp: 1,
+		});
+		session.appendMessage(makeAssistantMessage());
+		await session.flush();
+		const source = session.getSessionFile()!;
+		await session.close();
+		const archive = path.join(dirs.dir, "session.tar");
+		vi.spyOn(ar, "writeTarArchive").mockImplementation((destPath, entries) => writeArchive(destPath, "tar", entries));
+
+		await expect(packSession(source, archive)).rejects.toThrow(/only streamed/);
+		expect(fs.existsSync(archive)).toBe(false);
 	});
 
 	it("rejects an archive from a newer format version", async () => {
