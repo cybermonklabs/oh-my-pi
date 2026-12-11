@@ -15,7 +15,6 @@
  */
 import { subprocessToolRegistry } from "./subprocess-tool-registry";
 import { isTaskToolDetails } from "./task-details";
-import * as path from "node:path";
 import type {
 	AgentTool,
 	AgentToolResult,
@@ -40,7 +39,7 @@ import { IrcBus } from "../irc/bus";
 import { isSessionIrcEnabled } from "../irc/messaging";
 import { isReadOnlyAgent } from "./read-only-policy";
 import { formatTaskResultSummary } from "./result-summary";
-import { isScoutSpawnable, resolveSpawnPolicy } from "./spawn-policy";
+import { isAgentSpawnable, isScoutSpawnable, resolveSpawnPolicy, spawnableAgents } from "./spawn-policy";
 import { type AgentDefinition, canSpawnAtDepth, getTaskSchema, type TaskToolSchemaInstance } from "./types";
 import type { AgentProgress, SingleResult, TaskItem, TaskParams, TaskToolDetails } from "./task-details";
 import { AsyncJobError, type AsyncJobManagerApi } from "../async";
@@ -50,15 +49,21 @@ import { hasResolvableTranscript } from "../internal-urls/registry-helpers";
 import { type DiscoveryResult, discoverAgents, getAgentDiscoverySources } from "./discovery";
 import { sessionTreeStorage } from "../session/session-storage";
 import { createEvalCustomTools, describeEvalTools, evalToolsEnabled } from "./eval-tools";
+import {
+	clearPublishedAgentDiscovery,
+	discoveryCacheKey,
+	publishAgentDiscovery,
+	publishedAgentDiscovery,
+} from "./discovery-snapshots";
 import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "./model-approval";
 import { generateTaskName } from "./name-generator";
 import { AgentOutputManager } from "./output-manager";
 import { mapWithConcurrencyLimitAllSettled, Semaphore } from "./parallel";
 import { renderStepsBrief } from "./steps";
-import { repairTaskParams } from "./repair-args";
+import { copyTaskFields, repairTaskParams } from "./repair-args";
 import {
 	invalidModelSelectorReason,
-	normalizeModelSelector,
+	isBlankModelPlaceholder,
 	renderSubagentUserPrompt,
 	resolveEffectiveSubagentPolicy,
 	runStructuredSubagent,
@@ -70,6 +75,7 @@ import { type TaskLauncher, TaskLaunchSession } from "./speculative-launch";
 import type { TextTap } from "../job-widgets/text-tap";
 import type { SubagentToolResult, WakeJobUpdate } from "./executor";
 import { appendToolResult, createTaskWidgetInputs } from "./widget-inputs";
+import { renderInputsSnapshot, sameRenderInputs } from "../tools/render-inputs";
 import { cfgAsyncEnabled } from "../tools/settings";
 import {
 	cfgTaskBatch,
@@ -144,7 +150,7 @@ export {
 } from "./types";
 
 interface TaskDescriptionOptions {
-	agents: AgentDefinition[];
+	agents: readonly AgentDefinition[];
 	sessionAgents: readonly AgentDefinition[];
 	isolationEnabled: boolean;
 	applyIsolatedChanges: boolean;
@@ -166,15 +172,11 @@ interface TaskDescriptionOptions {
 function renderDescription(options: TaskDescriptionOptions): string {
 	const spawnPolicy = resolveSpawnPolicy(options.parentSpawns);
 	const spawningDisabled = !spawnPolicy.enabled;
-	const agents = [...options.agents, ...options.sessionAgents];
-	let filteredAgents =
-		options.disabledAgents.length > 0 ? agents.filter(agent => !options.disabledAgents.includes(agent.name)) : agents;
-	if (spawningDisabled) {
-		filteredAgents = [];
-	} else if (spawnPolicy.allowedAgents !== null) {
-		const allowed = new Set(spawnPolicy.allowedAgents);
-		filteredAgents = filteredAgents.filter(agent => allowed.has(agent.name));
-	}
+	const filteredAgents = spawnableAgents(
+		[...options.agents, ...options.sessionAgents],
+		options.disabledAgents,
+		spawnPolicy,
+	);
 	const renderedAgents = filteredAgents.map(agent => ({
 		name: agent.name,
 		description: agent.description,
@@ -186,7 +188,7 @@ function renderDescription(options: TaskDescriptionOptions): string {
 		// Marked only while `task.structured` is off; with it on, every agent's result is structured.
 		structured: !options.structured && agent.structured === true,
 	}));
-	const scoutAvailable = isScoutSpawnable(options.disabledAgents, options.parentSpawns);
+	const scoutAvailable = isAgentSpawnable("scout", options.disabledAgents, spawnPolicy);
 	return prompt.render(taskDescriptionTemplate, {
 		agents: renderedAgents,
 		scoutAvailable,
@@ -367,8 +369,7 @@ function validateModel(item: TaskItem | TaskParams, label: string, settings: Set
 }
 
 function spawnModelFields(params: TaskParams): Pick<StructuredSubagentRequest, "perCallModel"> {
-	// `validateModel` rejected anything but one string before dispatch.
-	return typeof params.model === "string" ? { perCallModel: params.model } : {};
+	return params.model === undefined ? {} : { perCallModel: params.model };
 }
 
 /**
@@ -429,11 +430,6 @@ interface SpawnPlan {
 	spawns: TaskParams[];
 }
 
-/** A present but blank `model` (see {@link normalizeModelSelector}): "use the agent's routing", not a selector. */
-function isEmptyModelPlaceholder(model: unknown): boolean {
-	return model !== undefined && normalizeModelSelector(model) === undefined;
-}
-
 /**
  * Drop empty `model` placeholders from the call and its batch items so they
  * route like an omitted model. Copy-on-write: the submitted arguments are
@@ -445,16 +441,19 @@ function normalizeTaskModelPlaceholders(params: TaskParams): TaskParams {
 	if (Array.isArray(originalTasks)) {
 		for (let i = 0; i < originalTasks.length; i++) {
 			const item = originalTasks[i];
-			if (!isRecord(item) || !isEmptyModelPlaceholder(item.model)) continue;
+			if (!isRecord(item)) continue;
+			const model = item.model;
+			if (model === undefined || !isBlankModelPlaceholder(model)) continue;
 			normalizedTasks ??= originalTasks.slice();
-			const copy = { ...item };
+			const copy = copyTaskFields(item, {});
 			delete copy.model;
 			normalizedTasks[i] = copy;
 		}
 	}
-	const emptyRootModel = isEmptyModelPlaceholder(params.model);
+	const model = params.model;
+	const emptyRootModel = model !== undefined && isBlankModelPlaceholder(model);
 	if (!emptyRootModel && !normalizedTasks) return params;
-	const copy = { ...params };
+	const copy = copyTaskFields(params, {});
 	if (emptyRootModel) delete copy.model;
 	if (normalizedTasks) copy.tasks = normalizedTasks;
 	return copy;
@@ -623,8 +622,8 @@ export function composeSpawnAdvisory(args: {
 class TaskJobError extends AsyncJobError {}
 
 /**
- * Process-level create-time discovery memo and published reload snapshots,
- * keyed by resolved cwd, effective extension roots and discovery providers.
+ * Process-level creation memo keyed by cwd, effective extension roots and provider switches.
+ * Every settled creation scan or explicit rescan is published through ./discovery-snapshots.
  *
  * Startup can begin the scan before a ToolSession exists. `TaskTool.create`
  * looks up the session's current identity so it shares that work only if the
@@ -634,16 +633,7 @@ class TaskJobError extends AsyncJobError {}
  * both caches automatically.
  */
 const discoveryMemo = new Map<string, Promise<DiscoveryResult>>();
-const discoverySnapshots = new Map<string, AgentDefinition[]>();
 let discoveryMemoFn: typeof discoverAgents | undefined;
-
-function discoveryCacheKey(
-	cwd: string,
-	extensionRoots?: EffectiveExtensionRoots,
-	sources = getAgentDiscoverySources(),
-): string {
-	return `${path.resolve(cwd)}\0${sources}\0${JSON.stringify(extensionRoots ?? null)}`;
-}
 
 function discoverAgentsForCreate(
 	cwd: string,
@@ -654,23 +644,24 @@ function discoverAgentsForCreate(
 	if (discoveryMemoFn !== fn) {
 		discoveryMemoFn = fn;
 		discoveryMemo.clear();
-		discoverySnapshots.clear();
+		clearPublishedAgentDiscovery();
 	}
 	const sources = getAgentDiscoverySources();
 	const key = discoveryCacheKey(cwd, extensionRoots, sources);
-	let pending = refresh ? undefined : discoveryMemo.get(key);
-	if (!pending) {
-		pending = fn(cwd, undefined, extensionRoots, sources);
-		discoveryMemo.set(key, pending);
-		pending.catch(() => {
+	const memoized = refresh ? undefined : discoveryMemo.get(key);
+	if (memoized) return memoized;
+	const pending = fn(cwd, undefined, extensionRoots, sources);
+	discoveryMemo.set(key, pending);
+	// Publish before callers resume; an older scan must not replace a newer rescan.
+	pending.then(
+		({ agents }) => {
+			if (discoveryMemo.get(key) === pending) publishAgentDiscovery(key, agents);
+		},
+		() => {
 			if (discoveryMemo.get(key) === pending) discoveryMemo.delete(key);
-		});
-	}
-	if (!refresh) return pending;
-	return pending.then(result => {
-		if (discoveryMemo.get(key) === pending) discoverySnapshots.set(key, result.agents);
-		return result;
-	});
+		},
+	);
+	return pending;
 }
 
 /** Rescan one cwd and publish its definitions to existing and future task tools. */
@@ -878,17 +869,18 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	/** Background-job lifecycle contract; inherited by extension replacements that delegate to Task. */
 	get delegationGuidance(): string {
 		if (!cfgAsyncEnabled.get(this.session.settings)) return "";
-		return prompt.render(taskAsyncContractTemplate, {
-			waitTool: hasWaitTool(this.session),
-		});
+		const waitTool = hasWaitTool(this.session);
+		if (this.#delegationWaitTool !== waitTool) {
+			this.#delegationWaitTool = waitTool;
+			this.#delegationGuidance = prompt.render(taskAsyncContractTemplate, { waitTool });
+		}
+		return this.#delegationGuidance;
 	}
 
 	/** Dynamic description that reflects current task settings. */
 	get description(): string {
 		const disabledAgents = cfgTaskDisabledAgents.get(this.session.settings);
-		const agents =
-			discoverySnapshots.get(discoveryCacheKey(this.session.cwd, this.session.effectiveExtensionRoots?.())) ??
-			this.#discoveredAgents;
+		const agents = this.#advertisedAgents();
 		const sessionAgents = this.session.advertisedSessionAgents?.() ?? this.session.getSessionAgents?.() ?? [];
 		const planMode = this.session.getPlanModeState?.()?.enabled === true;
 		const isolationEnabled = cfgTaskIsolationEnabled.get(this.session.settings);
@@ -902,7 +894,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						this.session.modelRegistry,
 					)
 				: undefined);
-		return renderDescription({
+		const options: TaskDescriptionOptions = {
 			agents,
 			sessionAgents,
 			isolationEnabled: !planMode && isolationEnabled,
@@ -919,8 +911,19 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			ircEnabled: isSessionIrcEnabled(this.session),
 			asyncGuidance: this.delegationGuidance,
 			parentSpawns: this.session.getSessionSpawns() ?? "*",
-		});
+		};
+		// Compared with a copy of the options the description was rendered from, so an agent list the embedder changes
+		// in place (a live session agent set) still renders it again.
+		if (!sameRenderInputs(this.#descriptionInputs, options)) {
+			this.#description = renderDescription(options);
+			this.#descriptionInputs = renderInputsSnapshot(options);
+		}
+		return this.#description;
 	}
+	#delegationWaitTool: boolean | undefined;
+	#delegationGuidance = "";
+	#descriptionInputs?: TaskDescriptionOptions;
+	#description = "";
 	private constructor(
 		private readonly session: ToolSession,
 		discoveredAgents: AgentDefinition[],
@@ -973,6 +976,19 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	#effortParams(params: TaskParams): Pick<StructuredSubagentRequest, "effort"> {
 		if (params.effort === undefined || !cfgTaskEnableEffort.get(this.session.settings)) return {};
 		return { effort: params.effort };
+	}
+
+	/**
+	 * Discovered agents the description and schema list: the prompt surface's snapshot, so a rescan
+	 * leaves the tool's bytes alone and reaches the model by a hidden notice. Embedders without a
+	 * prompt surface list the latest scan.
+	 */
+	#advertisedAgents(): readonly AgentDefinition[] {
+		return (
+			this.session.advertisedDiscoveredAgents?.() ??
+			publishedAgentDiscovery(this.session.cwd, this.session.effectiveExtensionRoots?.()) ??
+			this.#discoveredAgents
+		);
 	}
 
 	#defaultAgent(): string {

@@ -7,7 +7,7 @@ import { expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import type { ExtensionFactory, PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -108,14 +108,17 @@ async function spawnAndPark() {
 		},
 	});
 	const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
+	const catalogAll = modelRegistry.getAll.bind(modelRegistry);
 	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [mock, ...catalogAvailable(kind)]);
+	vi.spyOn(modelRegistry, "getAll").mockImplementation(() => [mock, ...catalogAll()]);
 	const settings = quietWorkerSettings({
+		"task.agentIdleTtlMs": 0,
 		"async.enabled": false,
 		"todo.enabled": false,
 		modelRoles: { default: "mock/mock-model" },
 	});
-	const preparedExtensions = [
-		{ path: "<inline-0>", resolvedPath: "<inline-0>", factory: registersAtFirstTurn, error: null },
+	const preparedExtensions: PreparedExtension[] = [
+		{ path: "<inline-0>", scope: "inline", resolvedPath: "<inline-0>", factory: registersAtFirstTurn, error: null },
 	];
 	try {
 		const result = await runSubprocess({

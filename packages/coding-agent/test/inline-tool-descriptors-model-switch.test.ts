@@ -4,6 +4,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { BaseSystemPromptState } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
 // `inlineToolDescriptors: auto` inlines descriptors (and strips them from the provider schemas) only for
@@ -44,15 +45,24 @@ describe("inline tool descriptors across model switches", () => {
 	);
 
 	it.each<string | string[]>(["Fixed agent instructions.", ["Fixed agent instructions."]])(
-		"restores required descriptions after switching with a fixed prompt %j",
+		"keeps wire descriptions without a catalog across switches with a fixed prompt %j",
 		async systemPrompt => {
 			const session = await start(Settings.isolated({ inlineToolDescriptors: "auto" }), { systemPrompt });
-			const descriptions = [(await providerView(session)).readDescription];
+			const views = [await providerView(session)];
 			await session.setModel(glm);
-			descriptions.push((await providerView(session)).readDescription);
+			views.push(await providerView(session));
 			await session.setModel(gemini);
-			descriptions.push((await providerView(session)).readDescription);
-			expect(descriptions.map(description => description === "")).toEqual([true, false, true]);
+			views.push(await providerView(session));
+			expect(
+				views.map(view => [
+					typeof view.readDescription === "string" && view.readDescription.trim() !== "",
+					view.catalog,
+				]),
+			).toEqual([
+				[true, false],
+				[true, false],
+				[true, false],
+			]);
 		},
 	);
 
@@ -141,5 +151,33 @@ describe("inline tool descriptors across model switches", () => {
 		expect(view.catalog).toBe(expectedPruned);
 		expect(view.readDescription === "").toBe(expectedPruned);
 		expect(session.agent.pruneToolDescriptions).toBe(expectedPruned);
+	});
+	it("releases a revived callback's exact pair instead of applying it to later generated inventory", async () => {
+		let held: BaseSystemPromptState | undefined = {
+			systemPrompt: ["Held instructions without a generated inventory."],
+			sources: undefined,
+			pruneToolDescriptions: false,
+			intentTracing: true,
+		};
+		const session = await start(
+			Settings.isolated({
+				inlineToolDescriptors: "auto",
+				"tools.intentTracing": false,
+			}),
+			{
+				systemPrompt: generated => held ?? generated,
+				// Fixed-copy metadata must never leak into a callback's later generated render.
+				systemPromptRequestSwitches: { pruneToolDescriptions: false, intentTracing: true },
+			},
+		);
+		const before = await providerView(session);
+		expect(before.catalog).toBe(false);
+		expect(before.readDescription?.trim()).not.toBe("");
+		expect(session.agent.intentTracing).toBe(true);
+		held = undefined;
+		await session.refreshBaseSystemPrompt();
+		const after = await providerView(session);
+		expect([after.catalog, after.readDescription]).toEqual([true, ""]);
+		expect(session.agent.intentTracing).toBe(false);
 	});
 });

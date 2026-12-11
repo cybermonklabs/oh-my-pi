@@ -38,7 +38,7 @@ import { validateImageInput } from "../images/shared";
 import { withInferenceUserAgent } from "../providers/inference-headers";
 import { redactSensitiveInObject } from "../providers/transform-messages";
 import type { ImageContent, Model, Usage } from "../types";
-import { dispatchWhenOpen } from "../utils/dispatch-hold";
+import { dispatchWhenOpen, notifyRequestDispatched } from "../utils/dispatch-hold";
 import { getRetryAfterMsFromHeaders } from "../utils/retry-after";
 import { googleDecisionsWire } from "./google-decisions";
 import { openaiDecisionsWire } from "./openai-decisions";
@@ -638,7 +638,7 @@ export class NativeJudge implements Judge {
 					if (catalogModel) assertModelCallAllowed(catalogModel);
 					sent = true;
 					const timeout = AbortSignal.timeout(this.#timeoutMs);
-					return this.#fetch(
+					const pending = this.#fetch(
 						target.url,
 						withInferenceUserAgent(target.url, {
 							method: "POST",
@@ -647,6 +647,8 @@ export class NativeJudge implements Judge {
 							signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
 						}),
 					);
+					notifyRequestDispatched(hold);
+					return pending;
 				});
 			} catch (error) {
 				// A hold that failed or was cancelled fails the judgment as itself:

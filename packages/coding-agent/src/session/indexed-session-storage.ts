@@ -218,7 +218,7 @@ export class IndexedSessionStorage implements SessionStorage {
 				});
 			}
 			const settled = (path: string): boolean => !window.has(path) && !this.#pendingFrames.has(path);
-			for (const path of [...this.#index.keys()]) {
+			for (const path of this.#index.keys()) {
 				if (!fresh.has(path) && settled(path)) this.#index.delete(path);
 			}
 			for (const [path, entry] of fresh) {

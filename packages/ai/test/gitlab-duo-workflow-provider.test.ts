@@ -1068,24 +1068,29 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 			const { socket, sent } = socketDouble(() => sentOnce.resolve());
 			const gate = Promise.withResolvers<void>();
 			let holds = 0;
+			let observed = 0;
+			const hold: DispatchHold = () => {
+				holds++;
+				return gate.promise;
+			};
+			hold.onDispatch = () => observed++;
 			const run = runGitLabDuoWorkflowSocket(
 				socket,
 				startRequest(),
 				socketState(),
 				{
 					apiKey: "redacted",
-					beforeDispatch: () => {
-						holds++;
-						return gate.promise;
-					},
+					beforeDispatch: hold,
 				},
 				actionResponse,
 			);
 			expect({ holds, sent: sent.length }).toEqual({ holds: 1, sent: 0 });
+			expect(observed).toBe(0);
 
 			gate.resolve();
 			await sentOnce.promise;
 			expect(sent.map(data => JSON.parse(data))).toEqual([actionResponse]);
+			expect(observed).toBe(1);
 			socket.frame(INPUT_REQUIRED);
 			expect(await run).toBe("terminal");
 		});
@@ -1096,6 +1101,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 		// ungated sends threw out of `onopen` or out of the call itself instead.
 		it("settles the request when a socket send throws, held or not", async () => {
 			const outcomes: Record<string, unknown> = {};
+			let observed = 0;
 			for (const resume of [false, true]) {
 				for (const held of [false, true]) {
 					const name = `${resume ? "actionResponse" : "startRequest"} ${held ? "held" : "ungated"}`;
@@ -1109,7 +1115,13 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 							socket,
 							startRequest(),
 							socketState(),
-							{ apiKey: "redacted", idleTimeoutMs: 1_000, beforeDispatch: held ? () => undefined : undefined },
+							{
+								apiKey: "redacted",
+								idleTimeoutMs: 1_000,
+								beforeDispatch: held
+									? Object.assign(() => undefined, { onDispatch: () => observed++ })
+									: undefined,
+							},
 							resume ? actionResponse : undefined,
 						);
 						if (!resume) socket.open();
@@ -1149,6 +1161,7 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 					closes: 1,
 				},
 			});
+			expect(observed).toBe(0);
 		});
 
 		// A run owns its socket only until it settles: an `action` settle hands

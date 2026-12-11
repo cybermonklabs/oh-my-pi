@@ -388,17 +388,35 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 	readonly summary = "Query LSP (language server) for diagnostics, hover info, and references";
 	readonly parameters = lspSchema;
 	readonly strict = true;
+	#description:
+		| {
+				defaultTimeoutSec: number;
+				defaultWaitSec: number;
+				maxTimeoutSec: number;
+				value: string;
+		  }
+		| undefined;
 
 	constructor(private readonly session: ToolSession) {}
 
 	get description(): string {
 		const maxTimeout = cfgToolsMaxTimeout.get(this.session.settings);
 		const defaults = resolveLspTimeouts(undefined, cfgLspRequestTimeout.get(this.session.settings), maxTimeout);
-		return prompt.render(lspDescription, {
-			defaultTimeoutSec: defaults.call,
-			defaultWaitSec: defaults.wait,
-			maxTimeoutSec: clampTimeout("lsp", TOOL_TIMEOUTS.lsp.max, maxTimeout),
-		});
+		const defaultTimeoutSec = defaults.call;
+		const defaultWaitSec = defaults.wait;
+		const maxTimeoutSec = clampTimeout("lsp", TOOL_TIMEOUTS.lsp.max, maxTimeout);
+		const cached = this.#description;
+		if (
+			cached &&
+			Object.is(cached.defaultTimeoutSec, defaultTimeoutSec) &&
+			Object.is(cached.defaultWaitSec, defaultWaitSec) &&
+			Object.is(cached.maxTimeoutSec, maxTimeoutSec)
+		) {
+			return cached.value;
+		}
+		const value = prompt.render(lspDescription, { defaultTimeoutSec, defaultWaitSec, maxTimeoutSec });
+		this.#description = { defaultTimeoutSec, defaultWaitSec, maxTimeoutSec, value };
+		return value;
 	}
 
 	static createIf(session: ToolSession): LspTool | null {

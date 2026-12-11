@@ -1,4 +1,25 @@
-import type { Context, Message, Tool } from "@oh-my-pi/pi-ai";
+import type { Context, Tool } from "@oh-my-pi/pi-ai";
+import type { AnthropicToolControls } from "@oh-my-pi/pi-ai/providers/anthropic-tool-declaration";
+import { isProviderRefusalMessage } from "./replay-policy";
+import type { AgentMessage } from "./types";
+
+/** A tool declaration a response recorded: the names its request declared, in wire order. */
+export type RecordedToolDeclaration = AnthropicToolControls;
+
+/**
+ * The tool declaration the newest response in `messages` that recorded one holds (`requestControls.tools`);
+ * undefined when none did. A provider refusal is skipped: the replay drops it ({@link isProviderRefusalMessage}), so
+ * the next request keeps the declaration of the response before it.
+ */
+export function latestToolDeclaration(messages: readonly AgentMessage[]): RecordedToolDeclaration | undefined {
+	for (let index = messages.length - 1; index >= 0; index--) {
+		const message = messages[index];
+		if (message?.role === "assistant" && message.requestControls?.tools && !isProviderRefusalMessage(message)) {
+			return message.requestControls.tools;
+		}
+	}
+	return undefined;
+}
 
 /**
  * Last wire definition this Agent sent for each tool name, so a provider that keeps
@@ -7,10 +28,17 @@ import type { Context, Message, Tool } from "@oh-my-pi/pi-ai";
  */
 export class SentToolDefinitions {
 	#byName = new Map<string, Tool>();
+	#revision = 0;
+
+	/** Changes each time {@link record} runs: the definitions {@link inactiveFor} gives may have changed. */
+	get revision(): number {
+		return this.#revision;
+	}
 
 	/** Remember the definitions a request is about to send. */
 	record(tools: readonly Tool[]): void {
 		for (const tool of tools) this.#byName.set(tool.name, tool);
+		this.#revision++;
 	}
 
 	/**
@@ -34,25 +62,26 @@ export class SentToolDefinitions {
 	 */
 	withInactiveTools(context: Context, standby?: readonly Tool[]): Context {
 		const inactiveTools = context.tools?.length
-			? this.#inactiveFor(context.messages, context.tools, standby)
+			? this.inactiveFor(latestToolDeclaration(context.messages), context.tools, standby)
 			: undefined;
 		if (!inactiveTools && !context.inactiveTools) return context;
 		return { ...context, inactiveTools };
 	}
 
-	#inactiveFor(messages: readonly Message[], active: readonly Tool[], standby?: readonly Tool[]): Tool[] | undefined {
-		let declared: readonly string[] | undefined;
-		for (let index = messages.length - 1; index >= 0; index--) {
-			const message = messages[index];
-			if (message?.role === "assistant" && message.requestControls?.tools) {
-				declared = message.requestControls.tools.declared;
-				break;
-			}
-		}
+	/**
+	 * Definitions withdrawn from `active` but retained by the last non-refused request. A standby definition
+	 * supplies a declaration this process has not sent, including the first request's initial standby roster.
+	 */
+	inactiveFor(
+		declaration: RecordedToolDeclaration | undefined,
+		active: readonly Tool[],
+		standby?: readonly Tool[],
+	): Tool[] | undefined {
+		if (active.length === 0) return undefined;
 		const activeNames = new Set(active.map(tool => tool.name));
 		const inactive: Tool[] = [];
-		if (declared) {
-			for (const name of declared) {
+		if (declaration) {
+			for (const name of declaration.declared) {
 				if (activeNames.has(name)) continue;
 				const tool = this.#byName.get(name) ?? standby?.find(candidate => candidate.name === name);
 				if (tool) inactive.push(tool);

@@ -3,7 +3,7 @@
  * failed"), the StreamingEditGuard aborts the run, and the whole prompt used to die. The guard now appends
  * the preview diagnostic and re-drives the turn so the model can read the file again and correct the patch.
  */
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
@@ -34,7 +34,8 @@ function openFailingEditStream(): AssistantMessageEventStream {
 describe("AgentSession streaming edit preview recovery", () => {
 	const harness = useSessionHarness();
 
-	it("aborts the failed preview, then re-drives the model with the diagnostic", async () => {
+	/** Run the actual failing native preview and the model turn re-driven with its diagnostic. */
+	async function promptPreviewFailure() {
 		await Bun.write(path.join(harness.cwd, "sample.txt"), "alpha\n");
 		const settings = Settings.isolated({
 			"edit.mode": "patch",
@@ -70,11 +71,13 @@ describe("AgentSession streaming edit preview recovery", () => {
 		session.subscribe(event => {
 			if (event.type === "notice" && event.source === "streaming-edit") notices.push(event.message);
 		});
-
 		await session.prompt("Fix sample.txt");
 		await session.waitForIdle();
+		return { session, mock, calls, notices };
+	}
 
-		// The guard re-drove the turn with a hidden developer prompt naming the diagnostic and the way out.
+	it("aborts the failed preview, then re-drives the model with the diagnostic", async () => {
+		const { session, mock, calls, notices } = await promptPreviewFailure();
 		expect(calls).toBe(2);
 		const recoveryPrompt = mock.calls[0]?.context.messages
 			.filter(m => m.role === "developer")
@@ -97,5 +100,23 @@ describe("AgentSession streaming edit preview recovery", () => {
 			stopReason: "stop",
 			content: [{ text: "Recovered." }],
 		});
+	}, 20_000);
+
+	it("stores the recovery prompt under the timestamp it was sent with", async () => {
+		const wallNow = Date.now.bind(Date);
+		const clock = vi.spyOn(Date, "now").mockImplementation(() => wallNow() + 1_000);
+		try {
+			const { session } = await promptPreviewFailure();
+			const sent = session.agent.state.messages.find(
+				message => message.role === "custom" && message.customType === "streaming-edit-recovery",
+			);
+			if (!sent) throw new Error("Expected the recovery prompt in agent state");
+			const reread = session.sessionManager
+				.buildSessionContext()
+				.messages.find(message => message.role === "custom" && message.customType === "streaming-edit-recovery");
+			expect(reread?.timestamp).toBe(sent.timestamp);
+		} finally {
+			clock.mockRestore();
+		}
 	}, 20_000);
 });

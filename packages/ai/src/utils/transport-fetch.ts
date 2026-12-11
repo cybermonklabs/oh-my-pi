@@ -3,7 +3,7 @@ import { assertModelCallAllowed } from "../model-call-guard";
 import type * as CoworkFetchModule from "../providers/cowork-fetch";
 import { withInferenceUserAgent } from "../providers/inference-headers";
 import type { Api, DispatchHold, FetchImpl, Model, TransportWrapper } from "../types";
-import { dispatchWhenOpen } from "./dispatch-hold";
+import { dispatchWhenOpen, notifyRequestDispatched } from "./dispatch-hold";
 import { preResponseGuard } from "./idle-iterator";
 
 // Lazy loader: keeps cowork-fetch (node:https, internal:http, node:tls, node:zlib)
@@ -46,6 +46,8 @@ interface TransportFetchStamp {
 }
 
 const TRANSPORT_FETCH = Symbol("omp.transportFetch");
+const SKIP_DISPATCH_OBSERVATION = Symbol("omp.skipDispatchObservation");
+type AuxiliaryRequestInit = RequestInit & { [SKIP_DISPATCH_OBSERVATION]?: true };
 
 type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: TransportFetchStamp };
 
@@ -154,6 +156,17 @@ export function withoutDispatchHold(fetchImpl: FetchImpl): FetchImpl {
 	return stamp.unheld;
 }
 
+/** Keep holds and caller wrappers for setup traffic, but do not report it as an inference send. */
+export function withoutDispatchObservation(fetchImpl: FetchImpl): FetchImpl {
+	const stamp = (fetchImpl as TransportFetch)[TRANSPORT_FETCH];
+	if (!stamp) return fetchImpl;
+	const auxiliary: TransportFetch = (input, init) =>
+		fetchImpl(input, { ...init, [SKIP_DISPATCH_OBSERVATION]: true } as AuxiliaryRequestInit);
+	if (fetchImpl.preconnect) auxiliary.preconnect = fetchImpl.preconnect;
+	auxiliary[TRANSPORT_FETCH] = stamp;
+	return auxiliary;
+}
+
 /**
  * Adds what authorizes a request and expires — a SigV4 signature, a
  * short-lived token — to the request as the transport will send it.
@@ -210,6 +223,7 @@ function buildTransportFetch(
 		const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
 		signal?.throwIfAborted();
 		const authorize = (init as AuthorizedRequestInit | undefined)?.[WIRE_AUTHORIZATION];
+		const observeDispatch = (init as AuxiliaryRequestInit | undefined)?.[SKIP_DISPATCH_OBSERVATION] !== true;
 		// A pre-response budget bounds the provider's latency, so its clock must
 		// not run while we prepare the request or hold it: a hold a human
 		// releases would otherwise fail the resumed request with `TimeoutError`
@@ -249,7 +263,12 @@ function buildTransportFetch(
 				// hold still gates or an abort cancelled.
 				if (method === "POST") recordDispatchOrigin(model, input);
 				deadline?.resume();
-				return wireFetch(input, wireInit);
+				const holdCount = holds.length;
+				const pending = wireFetch(input, wireInit);
+				if (method === "POST" && observeDispatch) {
+					notifyRequestDispatched(holds.length === holdCount ? holds : holds.slice(0, holdCount));
+				}
+				return pending;
 			},
 			// Authorized after the last wait, so what goes out was authorized
 			// for the moment it goes out (see `fetchAuthorizedAtWire`).

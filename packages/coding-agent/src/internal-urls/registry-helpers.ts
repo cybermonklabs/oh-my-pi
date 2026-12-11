@@ -75,22 +75,23 @@ export function artifactsDirsFromRegistry(options?: { preferredDir?: string }): 
  * the first hit wins (registry dirs are scanned first; a `preferredDir` from
  * the caller root is scanned before them), and within one directory a
  * transcript beats a nested same-id copy. `preserveDuplicates` retains every
- * candidate path per id for ambiguity checks.
+ * candidate path per id for ambiguity checks. `onlyPreferred` limits discovery
+ * to the supplied directory and its descendants, excluding registered roots.
  */
 export function sessionFilesFromDisk(
 	preferredDir: string | undefined,
-	options: { preserveDuplicates: true; storage?: SessionStorage },
+	options: { preserveDuplicates: true; onlyPreferred?: boolean; storage?: SessionStorage },
 ): Promise<Map<string, string[]>>;
 export function sessionFilesFromDisk(
 	preferredDir?: string,
-	options?: { preserveDuplicates?: false; storage?: SessionStorage },
+	options?: { preserveDuplicates?: false; onlyPreferred?: boolean; storage?: SessionStorage },
 ): Promise<Map<string, string>>;
 export async function sessionFilesFromDisk(
 	preferredDir?: string,
-	options?: { preserveDuplicates?: boolean; storage?: SessionStorage },
+	options?: { preserveDuplicates?: boolean; onlyPreferred?: boolean; storage?: SessionStorage },
 ): Promise<Map<string, string> | Map<string, string[]>> {
 	const storage = options?.storage ?? defaultSessionStorage();
-	const dirs = artifactsDirsFromRegistry();
+	const dirs = options?.onlyPreferred ? [] : artifactsDirsFromRegistry();
 	await storage.refresh?.();
 	if (preferredDir) dirs.unshift(preferredDir);
 

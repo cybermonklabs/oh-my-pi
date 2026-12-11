@@ -7,7 +7,7 @@ import type { EventBus } from "../../utils/event-bus";
 import { cfgDisabledExtensions, cfgExtensions } from "../settings";
 import { discoverExtensionPaths, loadExtensions } from "./loader";
 import { partitionStartupExtensions, recordStartupVerdicts } from "./startup-deferral";
-import type { LoadExtensionsResult } from "./types";
+import { type ExtensionPathEntry, type LoadExtensionsResult, toExtensionPathEntry } from "./types";
 
 /** Session extension sources, independent of the session runtime. */
 export interface ExtensionDiscoveryOptions {
@@ -29,7 +29,7 @@ export async function discoverSessionExtensionPaths(
 	options: ExtensionDiscoveryOptions,
 	cwd: string,
 	settings: Settings,
-): Promise<string[]> {
+): Promise<ExtensionPathEntry[]> {
 	const roots = options.extensionRoots?.();
 	const explicit = roots?.explicit ?? options.additionalExtensionPaths ?? [];
 	const explicitOnly = roots ? roots.mode === "explicit-only" : options.disableExtensionDiscovery;
@@ -57,7 +57,7 @@ export async function loadSessionExtensions(
 	settings: Settings,
 	eventBus: EventBus,
 	loadOptions: { deferStartupSafe?: boolean } = {},
-): Promise<LoadExtensionsResult & { deferredPaths: string[] }> {
+): Promise<LoadExtensionsResult & { deferredPaths: ExtensionPathEntry[] }> {
 	const paths = await discoverSessionExtensionPaths(options, cwd, settings);
 	const storage = settings.getStorage();
 	const { eager, deferred } =
@@ -100,5 +100,9 @@ export async function loadTrustedSessionExtensions(
 	// Recheck at use: a canonical file path becoming a directory must not
 	// cause Bun to import that directory's index implicitly.
 	for (const filePath of paths) requireTrustedModulePath(filePath, false);
-	return loadExtensions(paths, cwd, eventBus);
+	return loadExtensions(
+		paths.map(filePath => toExtensionPathEntry(filePath)),
+		cwd,
+		eventBus,
+	);
 }

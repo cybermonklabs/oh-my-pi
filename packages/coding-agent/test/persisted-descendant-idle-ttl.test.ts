@@ -54,6 +54,7 @@ describe("non-ACP persisted descendants' live idle TTL", () => {
 			const extensionPath = workspace.join("agents-extension.ts");
 			const extension: PreparedExtension = {
 				path: extensionPath,
+				scope: "inline",
 				resolvedPath: extensionPath,
 				error: null,
 				factory: api => {

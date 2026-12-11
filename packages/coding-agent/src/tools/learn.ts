@@ -69,8 +69,15 @@ export class LearnTool implements AgentTool<LearnSchema> {
 	};
 	readonly label = "Learn";
 	get description(): string {
-		return prompt.render(learnDescription, { globalScope: isGlobalMemoryScopeAvailable(this.session) });
+		const globalScope = isGlobalMemoryScopeAvailable(this.session);
+		if (globalScope !== this.#descriptionFor) {
+			this.#description = prompt.render(learnDescription, { globalScope });
+			this.#descriptionFor = globalScope;
+		}
+		return this.#description;
 	}
+	#descriptionFor: boolean | undefined;
+	#description = "";
 	get parameters(): LearnSchema {
 		return isGlobalMemoryScopeAvailable(this.session) ? learnSchemaWithScope : learnSchemaBase;
 	}

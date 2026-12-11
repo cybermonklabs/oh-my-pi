@@ -10,6 +10,7 @@ import type {
 	AssistantMessage,
 	AssistantMessageEventStream,
 	Context,
+	DispatchHold,
 	Model,
 	ProviderResponseMetadata,
 	ProviderSessionState,
@@ -927,36 +928,43 @@ describe("standard OpenAI Responses WebSocket dispatch hold", () => {
 		try {
 			let asked = Promise.withResolvers<void>();
 			let gate = Promise.withResolvers<void>();
+			let observed = 0;
+			const hold: DispatchHold = () => {
+				asked.resolve();
+				return gate.promise;
+			};
+			hold.onDispatch = () => observed++;
 			const options: OpenAIResponsesOptions = {
 				...fixture.options,
 				preferWebsockets: true,
 				streamFirstEventTimeoutMs: 200,
-				beforeDispatch: () => {
-					asked.resolve();
-					return gate.promise;
-				},
+				beforeDispatch: hold,
 			};
 			// A fresh socket: the handshake itself waits for the hold.
 			const first = streamOpenAIResponses(fixture.model, fixture.context, options).result();
 			await asked.promise;
 			expect(fixture.upgrades).toHaveLength(0);
 			expect(fixture.requests).toHaveLength(0);
+			expect(observed).toBe(0);
 			now += 10_000;
 			gate.resolve();
 			expect((await first).stopReason).toBe("stop");
 			expect(fixture.upgrades).toHaveLength(1);
 			expect(fixture.requests).toHaveLength(1);
+			expect(observed).toBe(1);
 			// The reused socket opens nothing; its frame waits for the hold instead.
 			asked = Promise.withResolvers<void>();
 			gate = Promise.withResolvers<void>();
 			const second = streamOpenAIResponses(fixture.model, fixture.context, options).result();
 			await asked.promise;
 			expect(fixture.requests).toHaveLength(1);
+			expect(observed).toBe(1);
 			now += 10_000;
 			gate.resolve();
 			expect((await second).stopReason).toBe("stop");
 			expect(fixture.upgrades).toHaveLength(1);
 			expect(fixture.requests).toHaveLength(2);
+			expect(observed).toBe(2);
 		} finally {
 			clock.mockRestore();
 		}

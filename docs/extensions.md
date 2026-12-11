@@ -622,7 +622,7 @@ Cancelable pre-events:
 
 Pre-events are gates: handlers may ask the operator before deciding, so time spent awaiting a host dialog (`ctx.ui.select`, `confirm`, `input`, `askDialog`, `formDialog`, `declinableFormDialog`, `approve`, `editor`, a presented `custom` component) does not count against the 30-second handler budget. The `signal` on `session_before_compact` and `session_before_tree` is cooperative: pass it to your own work, but the operation still waits for your handler. The `signal` on `session_before_shutdown` releases the close: on abort the host stops waiting, closes your pending dialogs, and ignores a late result.
 
-`session_before_branch` and `session_branch` carry `reason`, which decides what `session_before_branch.entryId` means. For `"branch"` (`branch(entryId)`, `/branch`) it is the user message being rewound: it and everything after it are dropped. For `"fork"` (`AgentSession.fork(entryId)`, RPC `fork` with an `entryId`) and `"btw"` (`/btw` promotion) it is the last entry kept in the new session.
+`session_before_branch` and `session_branch` carry `reason`, which decides what `session_before_branch.entryId` means. For `"branch"` (`branch(entryId)`, `/branch`) it is the user message being rewound: it and everything after it are dropped. For `"fork"` (`AgentSession.fork(entryId)`, RPC `fork` with an `entryId`) and `"btw"` (`/btw` promotion) it is the last entry kept in the new session under its own id: never a label, which the new session re-creates under a new id, but the newest entry before it.
 
 #### Closing the session
 
@@ -650,7 +650,7 @@ Cancellation stops the host from waiting but cannot stop extension code or undo 
 - `before_agent_start`
 - `before_provider_request` — receives `{ payload }`; return the replacement payload itself (not `{ payload }`). Handlers chain. Provider transports must invoke `onPayload`; `devin-agent` does not.
 - `after_provider_response` — notification before response-body consumption: `{ status, headers, requestId?, metadata? }`. Provider request/response handlers receive the model used for that request in `ctx.model`.
-- `context` — receives conversation messages and may return `{ messages }`; replacements chain without rewriting persisted history
+- `context` — receives conversation messages and may return `{ messages }`; replacements chain without rewriting persisted history. For prompt caching, a message a handler inserts or changes is per-call (no cache breakpoint goes on it; Anthropic anchors one on the message before it), while messages the handlers leave untouched, a tool-call reply included, stay history. A main request that sends an inserted or changed message with the bytes the session's previous main request had at the same position (a fixed note after the compaction summary) sends it as history. Side requests (compaction, `runEphemeralTurn`, handoff) keep every inserted or changed message per-call.
 - `agent_start` / `agent_end` — agent loop lifecycle notification; `agent_end` remains notification-only.
   For extensions, `agent_end.messages` contains the active session context at the loop's end, not just
   the messages produced by that loop. Earlier messages can appear again in later notifications;

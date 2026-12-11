@@ -351,7 +351,7 @@ async function handleMemory(command: ParsedSlashCommand, runtime: SlashCommandRu
 		case "clear":
 		case "reset":
 			await backend.clear(agentDir, cwd, session);
-			await session.refreshBaseSystemPrompt();
+			await session.withdrawMemoryRecall();
 			await runtime.output("Memory cleared.");
 			return;
 		case "enqueue":

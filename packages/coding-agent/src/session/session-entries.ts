@@ -16,8 +16,11 @@ import type { StructuredSubagentSchemaMode } from "../task/task-details";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { CompactionMethod } from "./compaction-methods";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
+import type { SubagentSpawnSpec } from "../task/spawn-spec";
 import type { RetryFallbackRole } from "./retry-fallback-chains";
 import type { RuntimeIdentity } from "./runtime-identity";
+import type { SystemPromptSource } from "./context-usage";
+import type { CommittedPromptRequestSwitches } from "./session-tools";
 
 export const CURRENT_SESSION_VERSION = 3;
 
@@ -113,6 +116,8 @@ export interface SessionHeader {
 	providerPromptCacheKey?: string;
 	/** Local-only Task candidate, gated by the actual request model's cache policy; omitted from shares and HTML. */
 	taskPromptCacheKey?: string;
+	/** Read-only legacy marker, retained only to refuse revival of the retired historical-session consult. */
+	readonly seanceSource?: string;
 	/**
 	 * Last entry a fork copied from its parent with the inherited spend reset (`forkFrom` with
 	 * `resetInheritedCost`). Model calls at or before it, in file order, are the parent's: billing
@@ -444,6 +449,9 @@ export interface CredentialPinEntry extends SessionEntryBase {
 export interface PersistedSessionInit {
 	/** System prompt blocks exactly as sent to the model. */
 	systemPrompt: string[];
+	/** Exact request decisions and source locations for these blocks, absent on older records. */
+	systemPromptRequestSwitches?: CommittedPromptRequestSwitches;
+	systemPromptSources?: readonly SystemPromptSource[];
 	/** Initial task/user message */
 	task: string;
 	/** Tools available to the agent */
@@ -498,6 +506,8 @@ export interface PersistedSessionInit {
 	isolated?: boolean;
 	/** Work-pool yield items of the last model call; revival restores them so the yield tool matches. Absent when none. */
 	workPoolYieldItems?: WorkPoolYieldItem[];
+	/** Plain-data inputs the subagent was spawned with; a revive builds the session from them. Absent on older files and `/tan` clones. */
+	spawnSpec?: SubagentSpawnSpec;
 	/**
 	 * Id of the parent's `task` call that spawned this subagent. `omp --restore` reads it to tell
 	 * which of the parent's cut-off calls continue as restored background jobs. Absent on older files.

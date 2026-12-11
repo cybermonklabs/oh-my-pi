@@ -6,7 +6,6 @@ import {
 	type AssistantMessage,
 	type AssistantMessageEvent,
 	type Context,
-	EventStream,
 	type FetchImpl,
 	type ImageContent,
 	type Model,
@@ -20,20 +19,15 @@ import {
 	type StreamingPartialJsonCarrier,
 	setStreamingPartialJson,
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { parseToolCallArguments } from "@oh-my-pi/pi-ai/utils/tool-call-arguments";
+import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { parseStreamingJsonThrottled, readSseJson } from "@oh-my-pi/pi-utils";
 
-// Event stream adapter for proxy SSE events
-export class ProxyMessageEventStream extends EventStream<AssistantMessageEvent, AssistantMessage> {
+// Proxy SSE uses the standard assistant stream, with thinking metadata owned by the server.
+export class ProxyMessageEventStream extends AssistantMessageEventStream {
 	constructor() {
-		super(
-			event => event.type === "done" || event.type === "error",
-			event => {
-				if (event.type === "done") return event.message;
-				if (event.type === "error") return event.error;
-				throw new Error("Unexpected event type");
-			},
-		);
+		super(false);
 	}
 }
 
@@ -133,7 +127,8 @@ export function streamProxy(model: Model, context: Context, options: ProxyStream
 		}
 
 		try {
-			response = await (options.fetch ?? fetch)(`${options.proxyUrl}/api/stream`, {
+			const send = transportFetch(model, options.fetch, options.beforeDispatch, options.wrapTransport);
+			response = await send(`${options.proxyUrl}/api/stream`, {
 				method: "POST",
 				headers: {
 					Authorization: `Bearer ${options.authToken}`,

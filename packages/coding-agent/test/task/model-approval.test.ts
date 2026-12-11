@@ -9,7 +9,7 @@ import { buildFactoryDroidModel } from "@oh-my-pi/pi-catalog/discovery";
 import { getModelMatchPreferences, parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
-import type { Agent } from "@oh-my-pi/pi-agent-core";
+import { Agent } from "@oh-my-pi/pi-agent-core";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionTools, type SessionToolsHost } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
@@ -284,12 +284,7 @@ describe("per-call model advertisement", () => {
 			modelRoles: { default: "mock/target", slow: "mock/other" },
 		});
 		const host: SessionToolsHost = {
-			agent: {
-				state: { tools: [], messages: [], systemPrompt: [] },
-				setSystemPrompt: () => {},
-				setTools: () => {},
-				setStandbyTools: () => {},
-			} as unknown as Agent,
+			agent: new Agent({ initialState: { tools: [], messages: [], systemPrompt: [] } }),
 			sessionManager: SessionManager.inMemory(),
 			settings,
 			effectiveExtensionRoots: () => ({}) as never,
@@ -305,11 +300,17 @@ describe("per-call model advertisement", () => {
 			steeringArrivalRelease: () => {},
 			queuedMessageCount: () => 0,
 			planModeEnabled: () => false,
+			sessionSpawns: () => "*",
 			model: () => undefined,
 			memoryBackendSession: () => ({}) as never,
 			clearInheritedProviderPromptCacheKey: () => {},
+			transcriptPromptCacheLive: () => false,
+			toolDefinitionsDigest: tools => host.agent.declaredToolsFingerprint(host.model(), tools),
 			clearMemoryPromotionSnapshot: () => {},
 			captureMemoryPromotionSnapshot: () => {},
+			adoptMemoryRecall: () => {},
+			memoryRecall: () => undefined,
+			memoryRecallScope: () => undefined,
 			emitNotice: () => {},
 			mcpStartupMount: () => false,
 			notifyCommandMetadataChanged: () => {},

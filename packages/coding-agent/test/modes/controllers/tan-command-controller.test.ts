@@ -5,12 +5,12 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { AsyncJobRegisterOptions, AsyncJobRunResult } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import type { EffectiveExtensionRoots } from "@oh-my-pi/pi-coding-agent/capability/types";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import type { ExtensionPathEntry, PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { resolveLocalRoot } from "@oh-my-pi/pi-coding-agent/internal-urls/local-protocol";
 import { TanCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/tan-command-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import type { CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import * as artifacts from "@oh-my-pi/pi-coding-agent/session/artifacts";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -70,7 +70,13 @@ function createCloneStub(overrides: CloneOptions = {}) {
 	const listeners = new Set<(event: TanSessionEvent) => void>();
 	const activeToolNames = overrides.activeToolNames ?? ["read", "bash"];
 	const clone = {
-		agent: { appendMessage, state: { messages }, inheritToolDescriptions: vi.fn() },
+		agent: {
+			appendMessage,
+			state: { messages },
+			inheritToolDescriptions: vi.fn(),
+			pruneToolDescriptions: false,
+			intentTracing: false,
+		},
 		sessionManager: overrides.sessionManager,
 		setTodoPhases: vi.fn(),
 		getActiveToolNames: vi.fn(() => activeToolNames),
@@ -158,6 +164,12 @@ function createContext(overrides: ContextOptions = {}) {
 		sessionId: "parent-session",
 		configuredThinkingLevel: vi.fn(() => undefined),
 		systemPrompt: ["system prompt"],
+		baseSystemPromptState: {
+			systemPrompt: ["system prompt"],
+			sources: undefined,
+			pruneToolDescriptions: false,
+			intentTracing: false,
+		},
 		getActiveToolNames: vi.fn(() => activeToolNames),
 		getEnabledToolNames: vi.fn(() => overrides.enabledToolNames ?? activeToolNames),
 		getMountedToolCommandNames: vi.fn(() => []),
@@ -431,7 +443,15 @@ describe("TanCommandController", () => {
 	it.each([
 		[
 			"prepared extensions",
-			[{ path: "/ext/provider.ts", resolvedPath: "/ext/provider.ts", factory: null, error: null }],
+			[
+				{
+					path: "/ext/provider.ts",
+					scope: "explicit",
+					resolvedPath: "/ext/provider.ts",
+					factory: null,
+					error: null,
+				},
+			],
 		],
 		["an empty prepared list", []],
 	] as [string, PreparedExtension[]][])(
@@ -443,7 +463,7 @@ describe("TanCommandController", () => {
 				configured: [],
 				configuredLevel: "user",
 			};
-			const extensionPaths = ["/ext/provider.ts"];
+			const extensionPaths: ExtensionPathEntry[] = [{ path: "/ext/provider.ts", scope: "explicit" }];
 			const tan = await dispatch("chase the tangent", {
 				context: { preparedExtensions: prepared, effectiveExtensionRoots, extensionPaths },
 			});
@@ -455,6 +475,36 @@ describe("TanCommandController", () => {
 			expect(opts?.disableExtensionDiscovery).toBe(true);
 		},
 	);
+
+	it("collapses an empty prepared-extensions list to undefined so the child selects the path fallback", async () => {
+		// `[]` is truthy: if forwarded verbatim the child would bind an empty
+		// factory list and skip the populated path fallback, then prune the shared
+		// registry from an empty source set — the exact failure the fix prevents.
+		const effectiveExtensionRoots: EffectiveExtensionRoots = {
+			explicit: ["/ext/provider.ts"],
+			mode: "explicit-only",
+			configured: [],
+			configuredLevel: "user",
+		};
+		const extensionPaths: ExtensionPathEntry[] = [{ path: "/ext/provider.ts", scope: "explicit" }];
+		const harness = createContext({ preparedExtensions: [], effectiveExtensionRoots, extensionPaths });
+		vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(harness.cloneManager);
+		const { clone } = createCloneStub({ lastAssistantText: "done" });
+		let capturedOptions: CreateAgentSessionOptions | undefined;
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+			capturedOptions = options;
+			return { session: clone } as unknown as CreateAgentSessionResult;
+		});
+		const controller = new TanCommandController(harness.ctx);
+
+		await controller.start("chase the tangent");
+		const capturedRun = harness.capturedRun;
+		if (!capturedRun) throw new Error("run function was not captured");
+		await capturedRun({ jobId: "job-123", signal: new AbortController().signal, reportProgress: async () => {} });
+
+		expect(capturedOptions?.preloadedPreparedExtensions).toBeUndefined();
+		expect(capturedOptions?.preloadedExtensionPaths).toEqual(extensionPaths);
+	});
 
 	it("aborts the cloned agent when the background job signal aborts", async () => {
 		const promptStarted = Promise.withResolvers<void>();

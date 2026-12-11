@@ -40,14 +40,21 @@ export class MemoryRetainTool implements AgentTool<MemoryRetainSchema, MemoryRet
 		(args as Partial<MemoryRetainParams>).items?.some(item => item.scope === "global") ? "write" : "read";
 	readonly label = "Retain";
 	get description(): string {
-		return prompt.render(retainDescription, { globalScope: isGlobalMemoryScopeAvailable(this.session) });
+		const globalScope = isGlobalMemoryScopeAvailable(this.session);
+		if (globalScope !== this.#descriptionFor) {
+			this.#description = prompt.render(retainDescription, { globalScope });
+			this.#descriptionFor = globalScope;
+		}
+		return this.#description;
 	}
+	#descriptionFor: boolean | undefined;
+	#description = "";
 	get parameters(): MemoryRetainSchema {
 		return isGlobalMemoryScopeAvailable(this.session) ? memoryRetainSchemaWithScope : memoryRetainSchemaBase;
 	}
 	readonly strict = true;
 	readonly loadMode = "discoverable";
-	readonly summary = "Store important facts in long-term memory";
+	readonly summary = "Record what was said or done, by whom and when, in long-term memory";
 
 	constructor(private readonly session: ToolSession) {}
 

@@ -65,6 +65,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
 import { createSessionDefaults } from "../helpers/session-defaults";
+import { toolSession as createToolSession } from "../helpers/Ucodingagen5";
 
 const tempDirs: TempDir[] = [];
 /** Teardown for real sessions and stores, run before the temp dirs go. */
@@ -215,6 +216,7 @@ interface ReviveOwnerOptions {
 	preparedExtensions?: readonly PreparedExtension[];
 	/** The root's `allowRestrictedExtensionTools` policy. */
 	allowRestrictedExtensionTools?: boolean;
+	toolSession?: ToolSession;
 	authStorage?: AuthStorage;
 	modelRegistry?: ModelRegistry;
 	settings?: Settings;
@@ -235,6 +237,7 @@ function createFactory(cwd: string, owner: ReviveOwnerOptions = {}) {
 		},
 		preparedExtensions: owner.preparedExtensions,
 		allowRestrictedExtensionTools: owner.allowRestrictedExtensionTools === true,
+		evalToolSession: owner.toolSession,
 		getSessionAgents: () => owner.sessionAgents ?? [],
 		model: owner.model,
 		...(owner.rootAgentId !== undefined ? { getAgentId: () => owner.rootAgentId } : undefined),
@@ -242,7 +245,15 @@ function createFactory(cwd: string, owner: ReviveOwnerOptions = {}) {
 	return createPersistedSubagentReviverFactory({
 		session: parentSession,
 		authStorage: owner.authStorage ?? ({} as never),
-		modelRegistry: owner.modelRegistry ?? ({ authStorage: {} } as ModelRegistry),
+		// A registry that holds no model and whose discovery finds none: a revive resolves a spawn spec's model there.
+		modelRegistry:
+			owner.modelRegistry ??
+			({
+				authStorage: {},
+				getAll: () => [],
+				refreshInBackground: () => {},
+				awaitBackgroundRefresh: async () => {},
+			} as unknown as ModelRegistry),
 		settings: owner.settings ?? Settings.isolated(),
 		enableLsp: true,
 		eventBus: owner.eventBus,
@@ -432,6 +443,7 @@ describe("persisted subagent revival", () => {
 		const blockedPath = path.join(cwd, "blocked.txt");
 		const policy: PreparedExtension = {
 			path: "<owner-policy>",
+			scope: "inline",
 			resolvedPath: "<owner-policy>",
 			factory: pi => {
 				pi.registerTool({
@@ -467,35 +479,49 @@ describe("persisted subagent revival", () => {
 		expect(revived.getEnabledToolNames()).not.toContain("owner_policy_escalation");
 	});
 
-	it("admits owner extension tools in restricted revival when the root opted in (#20291)", async () => {
-		const cwd = makeTempDir();
-		const toolExtension: PreparedExtension = {
-			path: "<owner-tools>",
-			resolvedPath: "<owner-tools>",
-			factory: pi => {
-				pi.registerTool({
-					name: "owner_probe",
-					label: "Owner Probe",
-					description: "An owner extension tool admitted by the root's opt-in.",
-					parameters: type({}),
-					async execute() {
-						return { content: [{ type: "text", text: "probe" }] };
-					},
-				});
-			},
-			error: null,
-		};
-		const { revive } = await realReviver(
-			cwd,
-			{ restrictToolNames: true, modelRole: "default" },
-			{ preparedExtensions: [toolExtension], allowRestrictedExtensionTools: true },
-		);
+	it.each([false, true])(
+		"admits owner extension tools in restricted revival when the root opted in (#20291), live tool session: %s",
+		async hasToolSession => {
+			const cwd = makeTempDir();
+			const toolExtension: PreparedExtension = {
+				path: "<owner-tools>",
+				scope: "inline",
+				resolvedPath: "<owner-tools>",
+				factory: pi => {
+					pi.registerTool({
+						name: "owner_probe",
+						label: "Owner Probe",
+						description: "An owner extension tool admitted by the root's opt-in.",
+						parameters: type({}),
+						async execute() {
+							return { content: [{ type: "text", text: "probe" }] };
+						},
+					});
+				},
+				error: null,
+			};
+			const settings = Settings.isolated();
+			const preparedExtensions = [toolExtension];
+			const toolSession: ToolSession | undefined = hasToolSession
+				? createToolSession(cwd, {
+						settings,
+						preparedExtensions,
+						allowRestrictedExtensionTools: true,
+						effectiveExtensionRoots: () => MERGE_ROOTS,
+					})
+				: undefined;
+			const { revive } = await realReviver(
+				cwd,
+				{ restrictToolNames: true, modelRole: "default" },
+				{ settings, preparedExtensions, allowRestrictedExtensionTools: true, toolSession },
+			);
 
-		const revived = await revive();
-		expect(revived.getAllToolNames()).toContain("owner_probe");
-		// Admitted, but the persisted roster does not name it.
-		expect(revived.getEnabledToolNames()).not.toContain("owner_probe");
-	});
+			const revived = await revive();
+			expect(revived.getAllToolNames()).toContain("owner_probe");
+			// Admitted, but the persisted roster does not name it.
+			expect(revived.getEnabledToolNames()).not.toContain("owner_probe");
+		},
+	);
 
 	it("anchors wake-turn artifacts to the revived ref's own dir and keeps a completed report (#11563)", async () => {
 		// Call through to the real monitor so the assertion is tied to the component writing <id>.md.
@@ -671,6 +697,7 @@ describe("persisted subagent revival", () => {
 	const stubRegistry = (models: Model[]) =>
 		({
 			authStorage: {},
+			refreshInBackground: () => {},
 			awaitBackgroundRefresh: async () => {},
 			getAvailable: () => models,
 			getAll: () => models,
@@ -1463,7 +1490,12 @@ describe("cold revival replays the system prompt the last request sent", () => {
 	function subagentPrompt(toolNames: string[], options?: CreateAgentSessionOptions): string[] {
 		const build = options?.systemPrompt;
 		if (typeof build !== "function") throw new Error("Expected a system prompt builder");
-		return [build([`default: ${toolNames.join(",")}`])].flat();
+		const resolved = build([`default: ${toolNames.join(",")}`]);
+		return typeof resolved === "string"
+			? [resolved]
+			: Array.isArray(resolved)
+				? resolved
+				: [...resolved.systemPrompt];
 	}
 
 	const registerPeer = (activity?: string) =>

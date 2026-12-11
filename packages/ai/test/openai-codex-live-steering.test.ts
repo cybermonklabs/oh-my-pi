@@ -7,6 +7,7 @@ import {
 	streamOpenAICodexResponses,
 } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import type {
+	DispatchHold,
 	FetchImpl,
 	LiveSteerClaim,
 	LiveSteering,
@@ -205,11 +206,11 @@ function installScript(
 }
 
 /** Runs a first turn on a fresh session with `steerText` pending. */
-async function steeredTurn(prompt: string, steerText: string) {
+async function steeredTurn(prompt: string, steerText: string, extra?: OpenAICodexResponsesOptions) {
 	const state: State = new Map();
 	const steering = oneShotSteering(steerText);
 	const hello = user(prompt);
-	const first = await turn(state, [hello], { liveSteering: steering.source });
+	const first = await turn(state, [hello], { ...extra, liveSteering: steering.source });
 	return { state, hello, first, settled: steering.settled() };
 }
 
@@ -233,18 +234,23 @@ describe("codex live steering", () => {
 				...answer("resp_2", "Tabs it is"),
 			),
 		);
-		const { state, hello, first, settled } = await steeredTurn("Draft a plan", "use tabs");
+		let observed = 0;
+		const hold: DispatchHold = () => undefined;
+		hold.onDispatch = () => observed++;
+		const { state, hello, first, settled } = await steeredTurn("Draft a plan", "use tabs", { beforeDispatch: hold });
 		expect(settled).toBe("accepted");
 		expect(first.stopReason).toBe("stop");
 		expect(steers()).toEqual([
 			{ type: "response.steer", previous_response_id: "resp_1", input: [steerInput("use tabs")] },
 		]);
+		expect(observed).toBe(2);
 
-		const second = await turn(state, [hello, first, user("use tabs")]);
+		const second = await turn(state, [hello, first, user("use tabs")], { beforeDispatch: hold });
 		expect(second.responseId).toBe("resp_2");
 		expect(second.content).toEqual([expect.objectContaining({ type: "text", text: "Tabs it is" })]);
 		expect(creates()).toHaveLength(1);
 		expect(sockets).toHaveLength(1);
+		expect(observed).toBe(2);
 	});
 
 	// A steer is a send into the response in flight, so it reads the model-call guards first. A hold that begins
@@ -290,12 +296,16 @@ describe("codex live steering", () => {
 		const removeGuard = addModelCallGuard({
 			refuse: candidate => (held && candidate.id === MODEL.id ? "held: cyber_policy" : undefined),
 		});
+		let observed = 0;
+		const hold: DispatchHold = () => undefined;
+		hold.onDispatch = () => observed++;
 		try {
-			const result = await turn(new Map(), [user("Draft a plan")], { liveSteering: source });
+			const result = await turn(new Map(), [user("Draft a plan")], { liveSteering: source, beforeDispatch: hold });
 
 			expect(outcome).toBe("rejected");
 			expect(steers()).toEqual([]);
 			expect(result.stopReason).toBe("stop");
+			expect(observed).toBe(1);
 		} finally {
 			removeGuard();
 		}

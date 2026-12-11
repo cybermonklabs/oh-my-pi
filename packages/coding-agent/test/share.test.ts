@@ -11,9 +11,10 @@ import {
 	shareSession,
 } from "../src/export/share";
 import { SecretObfuscator } from "../src/secrets/obfuscator";
-import type { SessionEntry, SessionHeader } from "../src/session/session-entries";
+import type { SessionEntry, SessionHeader, SessionInitEntry } from "../src/session/session-entries";
 import { SessionManager } from "../src/session/session-manager";
 import { SqlSessionStorage } from "../src/session/sql-session-storage";
+import type { SubagentSpawnSpec } from "../src/task/spawn-spec";
 
 const IV_LENGTH = 12;
 const TEST_MAX_SEALED_BYTES = 4_000;
@@ -188,6 +189,75 @@ describe("buildShareSnapshot", () => {
 		});
 		expect(snapshot([init], redactor("unrelated-secret"))).not.toContain("workPoolYieldItems");
 		expect(init).toHaveProperty("workPoolYieldItems");
+	});
+
+	test("drops private revival recipes and source paths from a shared session_init", () => {
+		const contextMarker = "spawncontext-QWERTY";
+		const planMarker = "spawnplan-ASDFG";
+		const sourcePathMarker = "private-source-path-ZXCV";
+		const spawnSpec: SubagentSpawnSpec = {
+			v: 1,
+			model: "anthropic/claude-sonnet-4-5",
+			thinkingLevel: null,
+			perCallModel: false,
+			settings: { layers: { global: {}, overrides: {}, derived: false } },
+			tools: { mountedToolNames: [], keepTodo: false, customTools: [] },
+			policy: { cwd: "/work" },
+			identity: { agentId: "Child" },
+			prompt: {
+				id: "Child",
+				agentSystemPrompt: "agent prompt",
+				context: `shared background ${contextMarker}`,
+				planReference: `the plan ${planMarker}`,
+				planReferencePath: "local://PLAN.md",
+				worktree: "",
+				cwd: "/work",
+				structured: true,
+				outputSchemaOverridesAgent: false,
+				ircEnabled: false,
+			},
+			wake: { agent: { name: "task", description: "", source: "bundled" } },
+		};
+		const init: SessionInitEntry = {
+			type: "session_init",
+			id: "si",
+			parentId: null,
+			timestamp: "2026-10-04T00:00:00.000Z",
+			systemPrompt: ["base"],
+			systemPromptSources: [
+				{
+					id: "rules",
+					kind: "instruction-files",
+					label: "rules",
+					path: `/${sourcePathMarker}/rules.md`,
+					block: 0,
+					start: 0,
+					end: 4,
+				},
+			],
+			task: "work",
+			tools: ["read"],
+			agent: "task",
+		};
+		const shared = (entry: SessionInitEntry) => {
+			const sm = {
+				getHeader: () => sessionData([], "x").header,
+				getEntries: () => [entry],
+				getLeafId: () => "si",
+			} as unknown as SessionManager;
+			// Redaction runs only when the obfuscator holds a secret.
+			const obfuscator = new SecretObfuscator([{ type: "plain", content: "unrelated-secret-ZXCV" }]);
+			return JSON.parse(JSON.stringify(buildShareSnapshot(sm, { obfuscator }))) as SessionData;
+		};
+
+		const snapshot = shared({ ...init, spawnSpec });
+		const flat = JSON.stringify(snapshot);
+
+		expect(flat).not.toContain(contextMarker);
+		expect(flat).not.toContain(planMarker);
+		expect(snapshot.entries[0]).not.toHaveProperty("spawnSpec");
+		expect(flat).not.toContain(sourcePathMarker);
+		expect(snapshot).toEqual(shared(init));
 	});
 
 	test("redacts tool calls, errors, and bash metadata and drops opaque provider replay", () => {

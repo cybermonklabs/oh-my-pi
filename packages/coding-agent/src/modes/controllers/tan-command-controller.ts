@@ -2,6 +2,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import { sameItems } from "../view-model/overlays/model-browser";
 import { isEnoent, logger, prompt, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
 import tanContextSwitchPrompt from "../../prompts/system/tan-context-switch.md" with { type: "text" };
 import tanNamePrompt from "../../prompts/system/tan-name.md" with { type: "text" };
@@ -201,15 +202,23 @@ export class TanCommandController {
 		const parentPromptCacheKey =
 			session.agent.promptCacheKey ?? (taskPromptCacheKey === undefined ? parentSessionId : undefined);
 		const thinkingLevel = session.configuredThinkingLevel();
-		const systemPrompt = [...session.systemPrompt];
+		// While the parent withholds a change, the clone sends the parent's build, the prompt that goes out with that
+		// change, as its fixed prompt. Otherwise the clone sends the parent's prompt as it stands.
+		const withheldPromptBuild = session.withheldPromptBuildState;
+		const promptState = withheldPromptBuild ?? session.baseSystemPromptState;
+		const systemPrompt = promptState.systemPrompt;
 		// The copied prompt carries the parent's memory recall; the clone inherits it as delivered.
 		const parentMnemopiSessionState = session.getMnemopiSessionState?.();
-		const toolNames = session.getEnabledToolNames();
-		const activeToolNames = session.getActiveToolNames();
-		const mountedToolNames = session.getMountedToolCommandNames();
+		// A held change's build lists the tools available once that change goes out.
+		const afterHold = withheldPromptBuild ? session.toolSetAfterHold() : undefined;
+		const toolNames = afterHold?.enabled ?? session.getEnabledToolNames();
+		const parentActiveToolNames = session.getActiveToolNames();
+		const activeToolNames = afterHold?.active ?? parentActiveToolNames;
+		const mountedToolNames = afterHold?.mounted ?? session.getMountedToolCommandNames();
 		const hasEditTool = session.hasEditTool;
-		// The clone renders its tools headless; it sends the owner's wording to keep the owner's cached prefix.
+		// Headless tools keep the owner's wording when they declare the same cached prefix.
 		const ownerTools = session.agent.normalizedTools();
+		const restoresParentPrompt = afterHold !== undefined && sameItems(afterHold.active, parentActiveToolNames);
 		const modelRegistry = session.modelRegistry;
 		// Snapshot the parent's rebindable extensions and root policy at dispatch.
 		// The child rebinds these (skipping discovery) so it re-registers the
@@ -323,6 +332,9 @@ export class TanCommandController {
 								model,
 								thinkingLevel,
 								systemPrompt,
+								systemPromptRequestSwitches: promptState,
+								systemPromptSources: promptState.sources,
+								tanParent: restoresParentPrompt ? session : undefined,
 								toolNames,
 								mountedToolNames,
 								advertiseHeadlessAsk: activeToolNames.includes("ask"),
@@ -370,6 +382,11 @@ export class TanCommandController {
 						clone.agent.inheritToolDescriptions(ownerTools);
 						clone.sessionManager?.appendSessionInit?.({
 							systemPrompt: clone.systemPrompt ?? systemPrompt,
+							systemPromptRequestSwitches: {
+								pruneToolDescriptions: clone.agent.pruneToolDescriptions,
+								intentTracing: clone.agent.intentTracing,
+							},
+							systemPromptSources: clone.systemPromptSources?.sources,
 							task: trimmedWork,
 							tools: clone.getEnabledToolNames(),
 							mountedTools: clone.getMountedToolCommandNames(),

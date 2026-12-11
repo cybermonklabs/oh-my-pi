@@ -1,8 +1,9 @@
-import { afterEach, expect, it } from "bun:test";
+import { afterEach, expect, it, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { loadMnemopiConfig } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
 import { loadMnemopi, loadMnemopiCore } from "@oh-my-pi/pi-coding-agent/mnemopi/module";
 import { MnemopiSessionState, setMnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { MemoryRecallTool } from "@oh-my-pi/pi-coding-agent/tools/memory-recall";
 import { MemoryRetainTool } from "@oh-my-pi/pi-coding-agent/tools/memory-retain";
@@ -68,6 +69,7 @@ async function recallText(tools: ToolSession, query: string): Promise<string> {
 }
 
 afterEach(async () => {
+	vi.restoreAllMocks();
 	for (const state of states.splice(0)) await state.dispose();
 	for (const dir of dirs.splice(0)) await dir.remove();
 });
@@ -95,4 +97,37 @@ it.each([false, true])("only enhanced recall uses the per-instance query cache (
 		counts.push(Number(hit?.recall_count));
 	}
 	expect(counts).toEqual(enhancedRecall ? [0, 0] : [0, 1]);
+});
+
+it("reloads the retained-turn cursor after restoring a conversation instead of duplicating retained turns", async () => {
+	const { state } = startSession({ "mnemopi.autoRetain": true, "mnemopi.retainEveryNTurns": 1 });
+	const manager = SessionManager.inMemory();
+	manager.appendMessage({ role: "user", content: "first", timestamp: 1 });
+	manager.appendMessage({ role: "user", content: "second", timestamp: 2 });
+	vi.spyOn(state.session.sessionManager, "getEntries").mockImplementation(() => manager.getEntries());
+	vi.spyOn(state.memory, "retentionCursorRows")
+		.mockResolvedValue([{ content: "", sourceId: SESSION_ID, retainedThroughUserTurn: 3 }])
+		.mockResolvedValueOnce([{ content: "", sourceId: SESSION_ID, retainedThroughUserTurn: 1 }])
+		.mockResolvedValueOnce([{ content: "", sourceId: SESSION_ID, retainedThroughUserTurn: 10 }]);
+	const writes = vi.spyOn(state, "retainMessages").mockResolvedValue(undefined);
+
+	await state.maybeRetainOnAgentEnd([]);
+	const tracking = state.conversationTracking();
+	state.resetConversationTracking();
+	// The failed switch's target has its own cursor, which must not survive rollback.
+	await state.maybeRetainOnAgentEnd([]);
+	state.restoreConversationTracking(tracking);
+
+	// Another process retained this turn while the switch was in progress.
+	manager.appendMessage({ role: "user", content: "third", timestamp: 3 });
+	await state.maybeRetainOnAgentEnd([]);
+	manager.appendMessage({ role: "user", content: "fourth", timestamp: 4 });
+	await state.maybeRetainOnAgentEnd([]);
+
+	expect(
+		writes.mock.calls.map(([messages]) =>
+			messages.filter(message => message.role === "user").map(message => message.content),
+		),
+	).toEqual([["second"], ["fourth"]]);
+	expect(state.lastRetainedTurn).toBe(4);
 });

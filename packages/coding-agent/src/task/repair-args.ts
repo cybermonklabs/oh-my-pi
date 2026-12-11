@@ -67,7 +67,7 @@ function repairTaskItem(item: TaskItem): TaskItem {
 	const task = typeof item.task === "string" ? repairDoubleEncodedJsonString(item.task) : item.task;
 	const steps = repairSteps(item.steps);
 	if (task === item.task && steps === item.steps) return item;
-	return { ...item, task, steps };
+	return copyTaskFields(item, { task, steps });
 }
 
 /** Promote a JSON-string `tasks` payload to an array when it is unambiguously one. */
@@ -81,6 +81,41 @@ function parseStringTasks(tasks: string): TaskItem[] | undefined {
 		return undefined;
 	}
 	return Array.isArray(parsed) ? (parsed as TaskItem[]) : undefined;
+}
+
+type TaskFieldKey = keyof TaskParams | keyof TaskItem | "schema";
+
+/** Fields whose presence or value the dispatch and approval paths consume. */
+export const TASK_FIELD_KEYS = [
+	"name",
+	"agent",
+	"task",
+	"steps",
+	"solutionSpace",
+	"effort",
+	"outputSchema",
+	"schemaMode",
+	"tools",
+	"model",
+	"isolated",
+	"context",
+	"tasks",
+	"schema",
+] as const satisfies readonly TaskFieldKey[];
+
+type AssertNoMissingTaskFieldKey<T extends never> = T;
+export type TASK_FIELD_KEYS_ARE_COMPLETE = AssertNoMissingTaskFieldKey<
+	Exclude<TaskFieldKey, (typeof TASK_FIELD_KEYS)[number]>
+>;
+
+/** Preserve contract fields held on a prototype or as hidden own properties when prose repair needs a copy. */
+export function copyTaskFields<T extends object>(source: T, changes: Record<string, unknown>): T {
+	const reachable = source as unknown as Record<string, unknown>;
+	const copy: Record<string, unknown> = { ...reachable };
+	for (const key of TASK_FIELD_KEYS) {
+		if (!Object.hasOwn(copy, key) && key in reachable) copy[key] = reachable[key];
+	}
+	return Object.assign(copy, changes) as T;
 }
 
 /**
@@ -114,5 +149,5 @@ export function repairTaskParams(params: TaskParams): TaskParams {
 	if (task === params.task && steps === params.steps && context === params.context && finalTasks === params.tasks) {
 		return params;
 	}
-	return { ...params, task, steps, context, tasks: finalTasks };
+	return copyTaskFields(params, { task, steps, context, tasks: finalTasks });
 }

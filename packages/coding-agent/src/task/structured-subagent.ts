@@ -17,7 +17,7 @@ import {
 	getModelMatchPreferences,
 	resolveModelOverride,
 } from "../config/model-resolver";
-import { type OAuthAccountPools, validateAgentAccountPools } from "../config/account-pools";
+import type { OAuthAccountPools } from "../config/account-pools";
 import {
 	type CompactionThresholdPair,
 	validateAgentCompactionThresholdOverrides,
@@ -49,6 +49,8 @@ import { type DiscoveryResult, discoverAgents, getAgent } from "./discovery";
 import { renderStepPrompts } from "./steps";
 import {
 	type ExecutorOptions,
+	liveAgentAccountPools,
+	type SubagentSpawnerLiveInputs,
 	runSubprocess,
 	type SubagentToolResult,
 	usesYield,
@@ -82,7 +84,6 @@ import { parseIsolationBackend } from "./worktree";
 
 import {
 	cfgIsolationBackend,
-	cfgTaskAgentAccountPools,
 	cfgTaskAgentCompactionThresholdOverrides,
 	cfgTaskAgentModelOverrides,
 	cfgTaskAgentServiceTierOverrides,
@@ -368,6 +369,13 @@ export function normalizeModelSelector<T>(model: T): T | undefined {
 	return Array.isArray(model) && model.length === 0 ? undefined : model;
 }
 
+export function isBlankModelPlaceholder(model: unknown): boolean {
+	return (
+		normalizeModelSelector(model) === undefined ||
+		(Array.isArray(model) && model.every(value => typeof value === "string" && value.trim().length === 0))
+	);
+}
+
 /**
  * Why a per-call `model` cannot be used before dispatch: the `task.perCallModel` gate first, so a
  * caller is never told to fix a selector it may not send, then anything but one exact
@@ -555,9 +563,8 @@ export async function resolveEffectiveSubagentPolicy(
 	const compactionThresholdOverride = Object.hasOwn(compactionThresholdOverrides, agentName)
 		? compactionThresholdOverrides[agentName]
 		: undefined;
-	const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(request.session.settings));
-	const oauthAccountPools = Object.hasOwn(agentAccountPools, agentName) ? agentAccountPools[agentName] : undefined;
-	const perCallSelector: unknown = request.perCallModel;
+	const oauthAccountPools = liveAgentAccountPools(request.session.settings, agentName);
+	const perCallSelector = request.perCallModel;
 	const parentActiveModel = request.session.getActiveModel?.();
 	const userTaggedEffort =
 		sessionAgents.includes(agent) &&
@@ -747,17 +754,62 @@ async function refreshSkillsForAutoload(session: ToolSession, agent: AgentDefini
 	await session.refreshSkills();
 }
 
-function resolveAutoloadSkills(session: ToolSession, agent: AgentDefinition) {
-	// Skills an extension hid from this session's listing stay hidden (still loadable) in the child's.
+/**
+ * The live inputs of a subagent build, as `session` holds them: what a spawn of `session` passes, and
+ * what a cold revive of such a subagent takes while `session` is its live parent. The spawner applies its
+ * own policy over them (a restricted contract, MCP off).
+ */
+export function subagentLiveInputs(session: ToolSession): SubagentSpawnerLiveInputs {
 	const hidden = session.hiddenSkillNames;
-	const skills = (session.skills ?? []).map(skill =>
-		hidden?.has(skill.name) && skill.hide !== true ? { ...skill, hide: true } : skill,
-	);
-	// Names only: the executor resolves them against the child session's
-	// merged skill set after startup `resources_discover`, so child-discovered
-	// or child-replaced skills autoload correctly (executor.ts).
-	const autoloadSkillNames = agent.autoloadSkills ?? [];
-	return { skills, autoloadSkillNames };
+	return {
+		costGate: session.costGate,
+		cyberPolicyClosure: session.cyberPolicyClosure,
+		getApiKey: session.getApiKey,
+		authStorage: session.authStorage,
+		modelRegistry: session.modelRegistry,
+		settings: session.settings,
+		asyncJobManager: session.asyncJobManager,
+		inheritedSessionAgents: session.getSessionAgents?.(),
+		inheritedNamedSecrets: session.getNamedSecrets?.(),
+		inheritedSecretKeyDir: session.secretKeyDir,
+		inheritedHiddenSkillNames: session.hiddenSkillNames ? [...session.hiddenSkillNames] : undefined,
+		// Only a parent's explicit opt-in admits extension tools; plan mode alone grants none.
+		allowRestrictedExtensionTools: session.allowRestrictedExtensionTools,
+		mcpManager: session.mcpManager,
+		contextFiles: session.contextFiles,
+		noContextFiles: session.noContextFiles,
+		skills: (session.skills ?? []).map(skill =>
+			hidden?.has(skill.name) && skill.hide !== true ? { ...skill, hide: true } : skill,
+		),
+		workspaceTree: session.workspaceTree,
+		promptTemplates: session.promptTemplates,
+		rules: session.rules,
+		// The provider itself, never bound to `session`: the child's revive capture outlives its
+		// parking, so a bound copy would keep this parent's whole session graph alive for as long as
+		// the child can be revived.
+		extensionRoots: session.effectiveExtensionRoots,
+		preloadedExtensionPaths: session.extensionPaths,
+		preloadedPreparedExtensions: session.preparedExtensions,
+		preloadedCustomToolPaths: session.customToolPaths,
+		localProtocolOptions: sessionLocalProtocolOptions(session),
+		parentArtifactManager: session.getArtifactManager?.() ?? undefined,
+		parentHindsightSessionState: session.getHindsightSessionState?.(),
+		parentMnemopiSessionState: session.getMnemopiSessionState?.(),
+		parentTelemetry: session.getTelemetry?.(),
+	};
+}
+
+/**
+ * The policy fields a subagent build takes from `session`, its spawner: its credential source and workspace roots.
+ * A cold revive takes them from the live parent the same way.
+ */
+export function subagentSpawnerPolicy(
+	session: ToolSession,
+): Pick<ExecutorOptions, "additionalDirectories" | "credentialSourceSessionId"> {
+	return {
+		additionalDirectories: session.additionalDirectories,
+		credentialSourceSessionId: session.getCredentialSourceSessionId?.(),
+	};
 }
 
 function buildExecutorOptions(
@@ -767,18 +819,14 @@ function buildExecutorOptions(
 	id: string,
 ): ExecutorOptions {
 	const { session } = request;
-	const { skills, autoloadSkillNames } = resolveAutoloadSkills(session, policy.agent);
-	const localProtocolOptions = sessionLocalProtocolOptions(session);
+	const live = subagentLiveInputs(session);
 	const restrictToolNames = policy.planMode || session.restrictToolNames === true;
 	const enableMCP = !restrictToolNames && (session.enableMCP ?? true);
 	return {
+		...live,
 		cwd: session.cwd,
-		costGate: session.costGate,
-		cyberPolicyClosure: session.cyberPolicyClosure,
+		...subagentSpawnerPolicy(session),
 		agentActionsScope: session.agentActionsScope,
-		additionalDirectories: session.additionalDirectories,
-		getApiKey: session.getApiKey,
-		credentialSourceSessionId: session.getCredentialSourceSessionId?.(),
 		agent: policy.effectiveAgent,
 		...spawnPrompts(request, policy.structured),
 		assignment: request.assignment.trim(),
@@ -827,9 +875,6 @@ function buildExecutorOptions(
 		enableIrc: policy.enableIrc,
 		maxRuntimeMs: request.maxRuntimeMs,
 		restrictToolNames,
-		// The opt-in belongs to a restricted parent; plan mode restricting an
-		// unrestricted parent's child does not admit extension tools.
-		allowRestrictedExtensionTools: session.allowRestrictedExtensionTools,
 		keepAlive: request.keepAlive,
 		signal: request.signal,
 		eventBus: session.eventBus,
@@ -837,43 +882,24 @@ function buildExecutorOptions(
 		onProgress: request.onProgress,
 		onToolResult: request.onToolResult,
 		onWakeJob: request.onWakeJob,
-		authStorage: session.authStorage,
-		modelRegistry: session.modelRegistry,
-		settings: session.settings,
-		asyncJobManager: session.asyncJobManager,
-		inheritedSessionAgents: session.getSessionAgents?.(),
-		inheritedNamedSecrets: session.getNamedSecrets?.(),
-		inheritedSecretKeyDir: session.secretKeyDir,
-		mcpManager: enableMCP ? (session.mcpManager ?? MCPManager.instance()) : undefined,
+		mcpManager: enableMCP ? (live.mcpManager ?? MCPManager.instance()) : undefined,
 		mcpToolScope: session.mcpToolScope,
 		enableMCP,
 		customTools: request.customTools,
 		workPoolYieldItems: request.workPoolYieldItems,
-		contextFiles: session.contextFiles,
-		noContextFiles: session.noContextFiles,
-		skills,
-		// Parent snapshot forwarded for perf; unrestricted children merge their own discovery.
+		// Parent snapshot forwarded for perf; the child still merges its own
+		// resources_discover contributions (executor.ts, session-tools.ts).
 		mergeDiscoveredSkillPaths: true,
-		inheritedHiddenSkillNames: session.hiddenSkillNames ? [...session.hiddenSkillNames] : undefined,
-		autoloadSkillNames,
-		workspaceTree: session.workspaceTree,
-		promptTemplates: session.promptTemplates,
-		rules: session.rules,
+		// Names only: the executor resolves them against the child session's
+		// merged skill set after startup `resources_discover`, so child-discovered
+		// or child-replaced skills autoload correctly (executor.ts).
+		autoloadSkillNames: policy.agent.autoloadSkills ?? [],
 		// Root policy and module paths have separate jobs: the live policy drives
 		// recursive sub-discovery; preloaded paths only avoid re-scanning/reusing
 		// parent-bound extension instances while constructing the child.
-		// Forward the provider itself, never bound to `session`: the child's revive
-		// capture outlives its parking, so a bound copy would keep this parent's
-		// whole session graph alive for as long as the child can be revived.
-		extensionRoots: session.effectiveExtensionRoots,
-		preloadedExtensionPaths: restrictToolNames ? [] : session.extensionPaths,
-		preloadedPreparedExtensions: session.preparedExtensions,
-		preloadedCustomToolPaths: restrictToolNames ? [] : session.customToolPaths,
-		localProtocolOptions,
-		parentArtifactManager: session.getArtifactManager?.() ?? undefined,
-		parentHindsightSessionState: session.getHindsightSessionState?.(),
-		parentMnemopiSessionState: session.getMnemopiSessionState?.(),
-		parentTelemetry: session.getTelemetry?.(),
+		preloadedExtensionPaths: restrictToolNames ? [] : live.preloadedExtensionPaths,
+		preloadedCustomToolPaths: restrictToolNames ? [] : live.preloadedCustomToolPaths,
+		parentArtifactManager: live.parentArtifactManager,
 		parentAgentId: session.getAgentId?.() ?? MAIN_AGENT_ID,
 		rootSessionId: spawnRootSessionId(session),
 		parentSessionKey: session.getAgentSession?.()?.instanceKey,

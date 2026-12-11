@@ -14,14 +14,7 @@ import { calculateCost, getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { isAnthropicOAuthToken } from "@oh-my-pi/pi-catalog/utils";
 import { parseGitHubCopilotApiKey, resolveCopilotTokenBilling } from "@oh-my-pi/pi-catalog/wire/github-copilot";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
-import {
-	$env,
-	$flag,
-	logger,
-	parseJsonWithRepair,
-	parseStreamingJsonThrottled,
-	readSseEvents,
-} from "@oh-my-pi/pi-utils";
+import { $env, logger, parseJsonWithRepair, parseStreamingJsonThrottled, readSseEvents } from "@oh-my-pi/pi-utils";
 import { NO_AUTH_SENTINEL } from "../auth-retry";
 import { renderDemotedThinking } from "../dialect/demotion";
 import * as AIError from "../error";
@@ -107,8 +100,6 @@ import {
 } from "./anthropic-slow-mode";
 import { notifyProviderResponse } from "../utils/provider-response";
 import { getHeadersFromError, getRetryAfterMsFromHeaders } from "../utils/retry-after";
-import { COMBINATOR_KEYS, NO_STRICT, toolWireSchema } from "../utils/schema";
-import { spillToDescription } from "../utils/schema/spill";
 import { createSdkStreamRequestOptions } from "../utils/sdk-stream-timeout";
 import { notifyRawSseEvent } from "../utils/sse-debug";
 import { isForcedToolChoice } from "../utils/tool-choice";
@@ -120,7 +111,6 @@ import {
 	calculateAnthropicRetryDelayMs,
 } from "./anthropic-client";
 import {
-	type ToolInputSchema as AnthropicToolInputSchema,
 	type Tool as AnthropicWireTool,
 	type Usage as AnthropicWireUsage,
 	COMPACTION_BETA,
@@ -246,6 +236,19 @@ import {
 	isAnthropicFastModeFallbackDisabled,
 	normalizeAnthropicBaseUrl,
 } from "./anthropic-state";
+import { experimentalBetasDisabled, withoutDisabledExperimentalBetas } from "./anthropic-beta-kill-switch";
+import {
+	type AnthropicToolControls,
+	anthropicKeepsToolDeclaration,
+	declareAnthropicTools,
+} from "./anthropic-tool-declaration";
+import {
+	ANTHROPIC_BUFFERED_INPUT_TOOLS,
+	anthropicEagerInputStreaming,
+	anthropicToolsRequest,
+	anthropicWireToolFields,
+} from "./anthropic-tool-schema";
+import { ANTHROPIC_FALLBACK_FLAGS, type AnthropicFallback, reportProviderFallback } from "./provider-fallbacks";
 
 export {
 	applyClaudeToolPrefix,
@@ -430,13 +433,26 @@ function getAnthropicProviderSessionState(
 	} else {
 		store.set(key, state);
 	}
-	// An opaque client's state is resolved only here, so a fast-mode re-arm the
-	// sweep cannot reach lands here: lower the sticky fallback and take the stamp.
+	// Opaque clients cannot be swept: apply the rearm generation when their state is next resolved.
 	if (anchor !== undefined && state.fastModeRearmGeneration !== anchor.fastModeRearmGeneration) {
 		state.fastModeRearmGeneration = anchor.fastModeRearmGeneration;
 		state.fastModeDisabled = false;
 	}
 	return state;
+}
+
+/** Restore the endpoint/model fallback recorded by an earlier process of this session. */
+export function restoreAnthropicFallback(
+	providerSessionState: Map<string, ProviderSessionState>,
+	fallback: AnthropicFallback,
+): void {
+	const state = getAnthropicProviderSessionState(providerSessionState, undefined, fallback.baseUrl, fallback.modelId);
+	if (!state) return;
+	if (fallback.off === "thinking-blocks") {
+		for (const key of fallback.blocks) state.prefixDroppedThinkingBlocks.add(key);
+	} else {
+		state[ANTHROPIC_FALLBACK_FLAGS[fallback.off]] = true;
+	}
 }
 
 function getCacheControl(
@@ -694,16 +710,6 @@ export type AnthropicClientOptionsResult = {
 	fetch?: FetchImpl;
 	fetchOptions?: AnthropicFetchOptions;
 };
-
-function resolveEagerToolInputStreamingSupport(
-	model: Model<"anthropic-messages">,
-	effectiveBaseUrl: string | undefined,
-): boolean {
-	if (!model.compat.supportsEagerToolInputStreaming) return false;
-	if (isOfficialAnthropicApiUrl(effectiveBaseUrl)) return true;
-	// Compat is never rebuilt for a baseUrl-only reroute, so it may be stale-true here.
-	return !model.compat.officialEndpoint;
-}
 
 const ANTHROPIC_MESSAGE_EVENTS: ReadonlySet<string> = new Set([
 	"message_start",
@@ -1510,8 +1516,7 @@ const streamAnthropicOnce = (
 				output.usage.premiumRequests = copilotDynamicHeaders.premiumRequests;
 			}
 			const vertexRawPredict = isVertexRawPredictUrl(baseUrl);
-			const supportsEagerToolInputStreaming = resolveEagerToolInputStreamingSupport(model, baseUrl);
-			// A caller-owned client decides its endpoint itself; a transport exists only to compact.
+			// A caller-owned client decides its endpoint; a transport exists only to compact.
 			const compactionSupported =
 				transport !== undefined ||
 				(options?.client
@@ -1523,8 +1528,9 @@ const streamAnthropicOnce = (
 				baseUrl,
 				model.id,
 			);
-			let disableStrictTools =
-				(providerSessionState?.strictToolsDisabled ?? false) || (model.compat?.disableStrictTools ?? false);
+			const toolsRequest = anthropicToolsRequest(model, baseUrl, providerSessionState?.strictToolsDisabled ?? false);
+			const supportsEagerToolInputStreaming = toolsRequest.eagerInputStreaming === true;
+			let disableStrictTools = toolsRequest.disableStrictTools === true;
 			let dropFastMode = providerSessionState?.fastModeDisabled ?? false;
 			let forceDemoteUnsignedThinking = providerSessionState?.replayUnsignedThinkingDisabled ?? false;
 			let droppedAllThinkingForSignature = providerSessionState?.thinkingReplayDisabled ?? false;
@@ -2708,7 +2714,10 @@ const streamAnthropicOnce = (
 							model: model.id,
 							error: await finalizeErrorMessage(streamFailure, rawRequestDump),
 						});
-						if (providerSessionState) providerSessionState.strictToolsDisabled = true;
+						if (providerSessionState) {
+							providerSessionState.strictToolsDisabled = true;
+							reportProviderFallback(options?.providerSessionState);
+						}
 						disableStrictTools = true;
 						await replay("forfeit");
 						continue;
@@ -2774,7 +2783,9 @@ const streamAnthropicOnce = (
 						logger.warn("anthropic: thinking prefix changed, stripping bound thinking and retrying", routeLog);
 						prefixBindingRetryAttempted = true;
 						prefixMismatchBehavior = undefined;
-						dropAllThinking = !rememberPrefixBindingFailure(params, streamFailureMessage, providerSessionState);
+						const droppedBound = rememberPrefixBindingFailure(params, streamFailureMessage, providerSessionState);
+						if (droppedBound) reportProviderFallback(options?.providerSessionState);
+						dropAllThinking = !droppedBound;
 						await replay("forfeit");
 						continue;
 					}
@@ -2793,6 +2804,7 @@ const streamAnthropicOnce = (
 						latestTurnThinkingRetryAttempted = true;
 						if (providerSessionState) {
 							for (const key of latestTurnKeys) providerSessionState.prefixDroppedThinkingBlocks.add(key);
+							reportProviderFallback(options?.providerSessionState);
 						} else {
 							dropAllThinking = true;
 						}
@@ -2810,13 +2822,16 @@ const streamAnthropicOnce = (
 							"anthropic: signing proxy detected (thinking signature rejected), demoting unsigned thinking and retrying",
 							{ ...routeLog, error: streamFailureMessage },
 						);
+						if (providerSessionState) reportProviderFallback(options?.providerSessionState);
 						await replay("forfeit", "keepTransformations");
 						continue;
 					}
-					// Demotion only rewrites unsigned blocks: when every replayed signature is
-					// foreign (a failover proxy swapped upstreams), drop all replayed thinking.
+					// Demotion leaves foreign signed blocks untouched; refuse that replay once too.
 					if (signatureRejected && !dropAllThinking) {
-						if (providerSessionState) providerSessionState.thinkingReplayDisabled = true;
+						if (providerSessionState) {
+							providerSessionState.thinkingReplayDisabled = true;
+							reportProviderFallback(options?.providerSessionState);
+						}
 						droppedAllThinkingForSignature = true;
 						dropAllThinking = true;
 						logger.warn(
@@ -2978,8 +2993,17 @@ const streamAnthropicOnce = (
 			// Latch a `cache_control` refusal only now that its replay carried a turn.
 			// When both rungs ran, the field refusal is what the next turn starts from.
 			if (providerSessionState) {
-				if (cacheControlRejectionReplayed) providerSessionState.cacheControlUnsupported = true;
-				else if (cacheControlOptionRejectionReplayed) providerSessionState.cacheControlOptionsUnsupported = true;
+				if (cacheControlRejectionReplayed) {
+					providerSessionState.cacheControlUnsupported = true;
+					reportProviderFallback(options?.providerSessionState);
+				} else if (cacheControlOptionRejectionReplayed) {
+					// The narrow latch, so the rest of the session keeps sending
+					// breakpoints. Exclusive with the one above: when both rungs ran,
+					// the field refusal is what carried the turn and what the next turn
+					// must start from.
+					providerSessionState.cacheControlOptionsUnsupported = true;
+					reportProviderFallback(options?.providerSessionState);
+				}
 			}
 			markMissingCopilotUsageFrame(model, output);
 			stream.push({ type: "done", reason: output.stopReason, message: withRetained(retained) });
@@ -3014,12 +3038,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (model, con
 		retryEmptyCompletion: true,
 	});
 
-/** Whether Claude Code's `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` applies to this model's provider. */
-function experimentalBetasDisabled(model: Model<"anthropic-messages">): boolean {
-	return model.compat.honorsClaudeCodeBetaKillSwitch === true && $flag("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS");
-}
-
-/** Whether a body carries a field the kill switch withholds (defined via the sanitizer, so they cannot drift). */
+/** Whether the kill-switch sanitizer changes this body, including frozen credit-redemption bodies. */
 function carriesKillSwitchField(params: MessageCreateParamsStreaming): boolean {
 	const sanitized = structuredClone(params);
 	withholdKillSwitchFields(sanitized);
@@ -3057,24 +3076,6 @@ function withholdKillSwitchControls(holder: { thinking?: ThinkingConfigParam; ou
 	delete holder.output_config.task_budget;
 	delete holder.output_config.format;
 	if (Object.keys(holder.output_config).length === 0) delete holder.output_config;
-}
-
-/** Honor `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` through compat, so every builder and rung agrees. */
-function withoutDisabledExperimentalBetas(model: Model<"anthropic-messages">): Model<"anthropic-messages"> {
-	if (!experimentalBetasDisabled(model)) return model;
-	return {
-		...model,
-		compat: {
-			...model.compat,
-			supportsContextManagement: false,
-			supportsThinkingBindingControls: false,
-			supportsServerCompaction: false,
-			supportsMessageThreads: false,
-			disableStrictTools: true,
-			supportsEagerToolInputStreaming: false,
-			supportsMidConversationToolChanges: false,
-		},
-	};
 }
 
 export type AnthropicSystemBlock = {
@@ -3202,8 +3203,7 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 	const compat = model.compat;
 	const disableStrictTools = args.disableStrictTools ?? compat.disableStrictTools;
 	const baseUrl = resolveAnthropicBaseUrl(model, apiKey);
-	// Only non-official signing routes of adaptive models need the interleaved beta (#6717);
-	// Vertex rawPredict (#5614) and Copilot cannot take it as a header.
+	// Only non-official signing routes need the interleaved beta; Vertex and Copilot reject the header.
 	const needsInterleavedBeta =
 		interleavedThinking &&
 		(!model.thinking?.supportsDisplay ||
@@ -3212,12 +3212,10 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 				!isVertexRawPredictUrl(baseUrl ?? "") &&
 				!hostMatchesUrl(baseUrl, "githubCopilot")));
 	const oauthToken = isOAuth ?? isAnthropicOAuthToken(apiKey);
+	const supportsEagerToolInputStreaming = anthropicEagerInputStreaming(model, baseUrl);
 	// The beta streams every tool eagerly, so it is skipped when a tool needs buffered input.
 	const needsFineGrainedToolStreamingBeta =
-		hasTools &&
-		!hasBufferedInputTools &&
-		isOfficialAnthropicApiUrl(baseUrl) &&
-		!resolveEagerToolInputStreamingSupport(model, baseUrl);
+		hasTools && !hasBufferedInputTools && isOfficialAnthropicApiUrl(baseUrl) && !supportsEagerToolInputStreaming;
 	// Disable Bun's native ~300s pre-response fetch timeout (#2422): the client arms its own.
 	const fetchOptions: AnthropicFetchOptions = { ...buildClaudeCodeTlsFetchOptions(model, baseUrl), timeout: false };
 	// Compression sits beneath the cch rewriter, which must hash the uncompressed body.
@@ -3619,7 +3617,6 @@ type AnthropicControlRecord = { index: number; live: boolean; controls: Anthropi
 /** A control to splice in before `context.messages[index]`. */
 type AnthropicControlInsert = { index: number; spec: AnthropicControlSpec };
 
-type AnthropicToolControls = NonNullable<AnthropicRequestControls["tools"]>;
 type AnthropicEffortControls = NonNullable<AnthropicRequestControls["effort"]>;
 
 function anthropicControlOf(message: Message): AnthropicControlSpec | undefined {
@@ -3696,8 +3693,17 @@ function controlRecordsOf<K extends "tools" | "effort">(
 }
 
 /**
- * Keep top-level `tools` byte-stable: the latest declaration plus newly active
- * tools deferred; live records' active-set changes replay as controls.
+ * Keep top-level `tools` byte-stable across a conversation. The declared list
+ * is the latest record's ({@link declareAnthropicTools}).
+ * Every recorded active-set change is replayed as a control before the
+ * response of the request that made it; the change this request makes goes
+ * at the tail. Records at a different index than they were written at are
+ * rewritten history: they keep the declaration but emit no controls, so the
+ * net change from the declared baseline lands at the first live position.
+ * Without `ownChange` (an on-demand compaction request, which ends inside the
+ * conversation) the tail control is left out: there it would sit between the
+ * summarized prefix and the retained turns, where live requests never sent
+ * it, and invalidate their signed thinking. The next live turn sends it.
  */
 function planAnthropicToolControls(
 	context: Context,
@@ -3706,34 +3712,17 @@ function planAnthropicToolControls(
 	ownChange: boolean,
 ): { tools: Tool[] | undefined; inserts: AnthropicControlInsert[]; record: AnthropicToolControls | undefined } {
 	if (!enabled || !context.tools) return { tools: context.tools, inserts: [], record: undefined };
-	const definitions = new Map<string, Tool>();
-	for (const tool of context.tools) definitions.set(tool.name, tool);
-	for (const tool of context.inactiveTools ?? []) {
-		if (!definitions.has(tool.name)) definitions.set(tool.name, tool);
-	}
 	const activeNames = context.tools.map(tool => tool.name);
 	const toolRecords = controlRecordsOf(records, "tools");
 	const inserts: AnthropicControlInsert[] = [];
-	let declared = activeNames;
-	const deferred = new Set<string>();
 	const latest = toolRecords.at(-1);
+	const { declared, declaredSet, deferred, tools } = declareAnthropicTools(
+		context.tools,
+		context.inactiveTools,
+		latest?.value,
+	);
 	if (latest) {
-		// A declared name without a definition cannot be re-sent: accepted cache miss (e.g. after a resume).
-		declared = latest.value.declared.filter(name => definitions.has(name));
-		const declaredSet = new Set(declared);
-		for (const name of latest.value.deferred) {
-			if (declaredSet.has(name)) deferred.add(name);
-		}
-		for (const name of activeNames) {
-			if (declaredSet.has(name)) continue;
-			declared.push(name);
-			declaredSet.add(name);
-			deferred.add(name);
-		}
-		// The API rejects a declaration whose tools are all deferred.
-		if (declared.every(name => deferred.has(name))) deferred.clear();
-		// The chain starts from what the declaration makes active, so rewritten
-		// history converges on the current roster.
+		// Rewritten history converges on the declaration's baseline, not summarized-away controls.
 		let previous = declared.filter(name => !deferred.has(name));
 		for (const record of toolRecords) {
 			if (!record.live) continue;
@@ -3743,26 +3732,13 @@ function planAnthropicToolControls(
 		}
 		const toolChanges = ownChange ? diffAnthropicActiveTools(previous, activeNames, declaredSet) : [];
 		if (toolChanges.length > 0) inserts.push({ index: context.messages.length, spec: { toolChanges } });
-	} else if (activeNames.length > 0) {
-		declared = [...activeNames];
-		for (const tool of context.inactiveTools ?? []) {
-			// Skips active names (their definition wins in `definitions`) and repeats.
-			if (deferred.has(tool.name) || definitions.get(tool.name) !== tool) continue;
-			declared.push(tool.name);
-			deferred.add(tool.name);
-		}
 	}
 
-	const tools: Tool[] = [];
-	for (const name of declared) {
-		const tool = definitions.get(name);
-		if (tool) tools.push(deferred.has(name) ? { ...tool, deferLoading: true } : tool);
-	}
 	return {
 		tools,
 		inserts,
 		record: {
-			declared: tools.map(tool => tool.name),
+			declared,
 			deferred: tools.filter(tool => tool.deferLoading === true).map(tool => tool.name),
 			active: activeNames,
 		},
@@ -4074,17 +4050,11 @@ function buildParams(
 	// An on-demand compaction request ends inside the conversation: it makes no tool or effort change.
 	const compactionRequest = compactionSupported ? options?.anthropicCompaction : undefined;
 	const records = controlRecords ?? collectAnthropicControlRecords(context.messages);
-	// Auto-only Anthropic endpoints (e.g. MiniMax) ignore `tool_choice: { type: "none" }`
-	// and still invoke attached tools; opt out by omitting both `tools` and `tool_choice`.
+	// Auto-only endpoints ignore tool_choice:none; omit both fields rather than expose callable tools.
 	const suppressToolsForNone = options?.toolChoice === "none" && model.compat.supportsNoneToolChoice === false;
 	const toolPlan = suppressToolsForNone
 		? { tools: undefined, inserts: [], record: undefined }
-		: planAnthropicToolControls(
-				context,
-				records,
-				model.compat.supportsMidConversationToolChanges === true,
-				!compactionRequest,
-			);
+		: planAnthropicToolControls(context, records, anthropicKeepsToolDeclaration(model), !compactionRequest);
 	const tools = suppressToolsForNone
 		? undefined
 		: toolPlan.tools
@@ -4878,379 +4848,6 @@ function encodeAnthropicMessages(
 	return { messages: params, demotedReasoningBlocks };
 }
 
-/** Keyword whitelist for tool `input_schema` nodes (the SDK's `transform_schema`); `Set` for arbitrary keys. */
-const ANTHROPIC_TOOL_SCHEMA_UNIVERSAL_KEEP = new Set([
-	"$ref",
-	"$defs",
-	"$schema",
-	"definitions",
-	"type",
-	"anyOf",
-	"allOf",
-	"enum",
-	"const",
-	"description",
-	"title",
-	"default",
-	"nullable",
-]);
-/** Extra keys kept per scalar type; `minItems` only when 0 or 1, `format` only when supported. */
-const ANTHROPIC_TOOL_SCHEMA_TYPE_KEEP: Record<string, Set<string>> = {
-	object: new Set(["properties", "required", "additionalProperties"]),
-	array: new Set(["items", "prefixItems", "minItems"]),
-	string: new Set(["format"]),
-};
-/** String `format` values Anthropic accepts (`SupportedStringFormats` in the SDK). */
-const ANTHROPIC_TOOL_SCHEMA_STRING_FORMATS = new Set([
-	"date-time",
-	"time",
-	"date",
-	"duration",
-	"email",
-	"hostname",
-	"uri",
-	"ipv4",
-	"ipv6",
-	"uuid",
-]);
-// Not `bash`: strict decoding fixes property order, dropping optional keys declared earlier.
-const ANTHROPIC_STRICT_TOOL_ALLOWLIST = new Set(["python", "edit", "find", "yield"]);
-const MAX_ANTHROPIC_STRICT_TOOLS = 20;
-const MAX_ANTHROPIC_STRICT_OPTIONAL_PARAMETERS = 24;
-const MAX_ANTHROPIC_STRICT_UNION_PARAMETERS = 16;
-// Buffered input (`eager_input_streaming: false`): eager `yield` input arrived as invalid JSON.
-const ANTHROPIC_BUFFERED_INPUT_TOOLS = new Set(["yield"]);
-const SCHEMA_DEFS_KEYS = ["$defs", "definitions"] as const;
-
-/** Whether a schema node is an object node (not an array; arrays reject object-only keys and vice versa). */
-function isJsonSchemaObjectNode(schema: Record<string, unknown>): boolean {
-	const t = schema.type;
-	const isArray =
-		t === "array" ||
-		(Array.isArray(t) && t.includes("array") && !t.includes("object")) ||
-		schema.items !== undefined ||
-		Array.isArray(schema.prefixItems);
-	if (isArray) return false;
-	return t === "object" || (Array.isArray(t) && t.includes("object")) || isRecord(schema.properties);
-}
-
-/** The principal scalar type of a node: its `type` (first non-null), else inferred. */
-function pickAnthropicEffectiveScalarType(schema: Record<string, unknown>): string | undefined {
-	const type = schema.type;
-	const explicit = typeof type === "string" ? type : stringEntries(type).find(entry => entry !== "null");
-	if (explicit) return explicit;
-	if (isRecord(schema.properties)) return "object";
-	if (schema.items !== undefined || Array.isArray(schema.prefixItems)) return "array";
-	return undefined;
-}
-
-/** A copy of `record` with `fn` applied to every own value. */
-function mapSchemaRecord(record: Record<string, unknown>, fn: (value: unknown) => unknown): Record<string, unknown> {
-	const result: Record<string, unknown> = {};
-	for (const key in record) {
-		if (Object.hasOwn(record, key)) result[key] = fn(record[key]);
-	}
-	return result;
-}
-
-/** Normalize a schema node with the whitelist; explicit open maps are kept (strict demotes them). */
-function normalizeAnthropicToolSchemaNode(
-	schema: unknown,
-	cache: WeakMap<Record<string, unknown>, Record<string, unknown>>,
-	isRoot = false,
-): unknown {
-	if (Array.isArray(schema)) return schema.map(entry => normalizeAnthropicToolSchemaNode(entry, cache));
-	if (!isRecord(schema)) return schema;
-	const existing = cache.get(schema);
-	if (existing !== undefined) return existing;
-	const result: Record<string, unknown> = {};
-	cache.set(schema, result);
-
-	const scalarType = pickAnthropicEffectiveScalarType(schema);
-	const perTypeKeep =
-		scalarType !== undefined && Object.hasOwn(ANTHROPIC_TOOL_SCHEMA_TYPE_KEEP, scalarType)
-			? ANTHROPIC_TOOL_SCHEMA_TYPE_KEEP[scalarType]
-			: undefined;
-	const spill: Array<[string, unknown]> = [];
-	for (const key in schema) {
-		if (!Object.hasOwn(schema, key)) continue;
-		const value = schema[key];
-		const isRootCombinator = isRoot && COMBINATOR_KEYS.includes(key as (typeof COMBINATOR_KEYS)[number]);
-		if (!isRootCombinator && (ANTHROPIC_TOOL_SCHEMA_UNIVERSAL_KEEP.has(key) || perTypeKeep?.has(key))) {
-			result[key] = value;
-		} else {
-			spill.push([key, value]);
-		}
-	}
-	if (scalarType === "string" && typeof result.format === "string") {
-		if (!ANTHROPIC_TOOL_SCHEMA_STRING_FORMATS.has(result.format)) {
-			spill.push(["format", result.format]);
-			delete result.format;
-		}
-	}
-	if (scalarType === "array" && result.minItems !== undefined && result.minItems !== 0 && result.minItems !== 1) {
-		spill.push(["minItems", result.minItems]);
-		delete result.minItems;
-	}
-	if (scalarType === "object" && result.additionalProperties === undefined) result.additionalProperties = false;
-
-	const normalize = (value: unknown) => normalizeAnthropicToolSchemaNode(value, cache);
-	if (isRecord(result.properties)) result.properties = mapSchemaRecord(result.properties, normalize);
-	if (isRecord(result.additionalProperties)) {
-		const normalized = normalize(result.additionalProperties);
-		result.additionalProperties = isRecord(normalized) && Object.keys(normalized).length === 0 ? true : normalized;
-	}
-	if (Array.isArray(result.items) || isRecord(result.items)) result.items = normalize(result.items);
-	if (Array.isArray(result.prefixItems)) result.prefixItems = normalize(result.prefixItems);
-	for (const key of COMBINATOR_KEYS) {
-		if (Array.isArray(result[key])) result[key] = normalize(result[key]);
-	}
-	for (const defsKey of SCHEMA_DEFS_KEYS) {
-		const definitions = result[defsKey];
-		if (isRecord(definitions)) result[defsKey] = mapSchemaRecord(definitions, normalize);
-	}
-	spillToDescription(result, spill);
-	return result;
-}
-
-function stringEntries(value: unknown): string[] {
-	return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
-}
-
-/** Whether a root combinator variant can merge into the root object (`allOf` branches may be open). */
-function isFoldableAnthropicRootVariant(variant: unknown, conjunctive: boolean): variant is Record<string, unknown> {
-	if (!isRecord(variant)) return false;
-	const type = pickAnthropicEffectiveScalarType(variant);
-	if (type !== undefined && type !== "object") return false;
-	if (variant.$ref !== undefined || variant.not !== undefined || variant.if !== undefined) return false;
-	if (COMBINATOR_KEYS.some(key => variant[key] !== undefined)) return false;
-	return conjunctive || variant.additionalProperties === undefined || variant.additionalProperties === false;
-}
-
-/** Fold root combinator object variants into the root, so a root union does not become a closed `{}`. */
-function foldAnthropicRootCombinators(schema: Record<string, unknown>): Record<string, unknown> {
-	const rootType = pickAnthropicEffectiveScalarType(schema);
-	if (rootType !== undefined && rootType !== "object") return schema;
-	if (!COMBINATOR_KEYS.some(key => Array.isArray(schema[key]) && schema[key].length > 0)) return schema;
-
-	const properties: Record<string, unknown> = isRecord(schema.properties) ? { ...schema.properties } : {};
-	const required = new Set(stringEntries(schema.required));
-	let open = false;
-	for (const key of COMBINATOR_KEYS) {
-		const variants = schema[key];
-		if (!Array.isArray(variants) || variants.length === 0) continue;
-		const conjunctive = key === "allOf";
-		if (!variants.every(variant => isFoldableAnthropicRootVariant(variant, conjunctive))) {
-			open = true;
-			continue;
-		}
-		const declared = new Map<string, unknown[]>();
-		let shared: Set<string> | undefined;
-		for (const variant of variants) {
-			if (isRecord(variant.properties)) {
-				for (const name in variant.properties) {
-					if (!Object.hasOwn(variant.properties, name)) continue;
-					const propertySchema = variant.properties[name];
-					const declarations = declared.get(name) ?? [];
-					if (!declarations.some(entry => Bun.deepEquals(entry, propertySchema)))
-						declarations.push(propertySchema);
-					declared.set(name, declarations);
-				}
-			}
-			const variantRequired = stringEntries(variant.required);
-			if (conjunctive) {
-				for (const name of variantRequired) required.add(name);
-			} else {
-				shared = new Set(shared ? variantRequired.filter(name => shared?.has(name)) : variantRequired);
-			}
-			if (variant.additionalProperties !== undefined && variant.additionalProperties !== false) open = true;
-		}
-		for (const name of shared ?? []) required.add(name);
-		// A key the root (or an earlier combinator) already declares keeps that declaration.
-		for (const [name, declarations] of declared) {
-			if (Object.hasOwn(properties, name)) continue;
-			properties[name] =
-				declarations.length === 1 ? declarations[0] : { [conjunctive ? "allOf" : "anyOf"]: declarations };
-		}
-	}
-
-	const folded: Record<string, unknown> = { ...schema };
-	if (Object.keys(properties).length > 0 || isRecord(schema.properties)) folded.properties = properties;
-	if (required.size > 0) folded.required = [...required];
-	if (open && folded.additionalProperties === undefined && isRecord(folded.properties)) {
-		folded.additionalProperties = true;
-	}
-	return folded;
-}
-
-/** Normalize a tool parameter schema into an Anthropic `input_schema`. */
-export function normalizeAnthropicToolSchema(schema: unknown): unknown {
-	const root = isRecord(schema) ? foldAnthropicRootCombinators(schema) : schema;
-	return normalizeAnthropicToolSchemaNode(root, new WeakMap(), true);
-}
-
-type AnthropicStrictBudget = {
-	optionalRemaining: number;
-	unionRemaining: number;
-	optionalCount: number;
-	unionCount: number;
-};
-
-type AnthropicStrictSchemaResult = {
-	schema: Record<string, unknown>;
-	optionalCount: number;
-	unionCount: number;
-};
-
-const ANTHROPIC_SCHEMA_DEFINING_KEYWORDS = [
-	"type",
-	"properties",
-	"additionalProperties",
-	"items",
-	"prefixItems",
-	"enum",
-	"const",
-	"$ref",
-	...COMBINATOR_KEYS,
-	...SCHEMA_DEFS_KEYS,
-];
-
-/** Spend one strict union slot; false when the budget is exhausted. */
-function takeAnthropicStrictUnion(budget: AnthropicStrictBudget): boolean {
-	if (budget.unionRemaining <= 0) return false;
-	budget.unionRemaining--;
-	budget.unionCount++;
-	return true;
-}
-
-function makeAnthropicNullableSchema(schema: unknown, budget: AnthropicStrictBudget): unknown | undefined {
-	if (isRecord(schema)) {
-		const hasNull =
-			(Array.isArray(schema.type) && schema.type.includes("null")) ||
-			(Array.isArray(schema.anyOf) && schema.anyOf.some(variant => isRecord(variant) && variant.type === "null"));
-		if (hasNull) return schema;
-		if (Array.isArray(schema.anyOf)) return { ...schema, anyOf: [...schema.anyOf, { type: "null" }] };
-		if (Array.isArray(schema.type)) return { ...schema, type: [...schema.type, "null"] };
-	}
-	return takeAnthropicStrictUnion(budget) ? { anyOf: [schema, { type: "null" }] } : undefined;
-}
-
-/** Normalize a node for strict tool use within budget; undefined when strict cannot express it. */
-function normalizeAnthropicStrictSchemaNode(
-	schema: unknown,
-	budget: AnthropicStrictBudget,
-	cache: WeakMap<Record<string, unknown>, AnthropicStrictSchemaResult | null>,
-): unknown | undefined {
-	if (Array.isArray(schema)) {
-		const result: unknown[] = [];
-		for (const entry of schema) {
-			const normalized = normalizeAnthropicStrictSchemaNode(entry, budget, cache);
-			if (normalized === undefined) return undefined;
-			result.push(normalized);
-		}
-		return result;
-	}
-	if (!isRecord(schema)) return schema;
-
-	const cached = cache.get(schema);
-	if (cached === null) return undefined;
-	if (
-		cached !== undefined &&
-		cached.optionalCount <= budget.optionalRemaining &&
-		cached.unionCount <= budget.unionRemaining
-	) {
-		// JSON repeats shared nodes; Anthropic charges every serialized occurrence.
-		budget.optionalRemaining -= cached.optionalCount;
-		budget.optionalCount += cached.optionalCount;
-		budget.unionRemaining -= cached.unionCount;
-		budget.unionCount += cached.unionCount;
-		return cached.schema;
-	}
-	// Re-normalize an overflowing occurrence so optionals can become nullable-required.
-	if (!ANTHROPIC_SCHEMA_DEFINING_KEYWORDS.some(key => schema[key] !== undefined)) return undefined;
-	// Strict tool use only supports closed objects; open maps stay on the non-strict plan.
-	if (isJsonSchemaObjectNode(schema) && schema.additionalProperties !== false) return undefined;
-
-	const result: Record<string, unknown> = { ...schema };
-	const optionalCountBefore = budget.optionalCount;
-	const unionCountBefore = budget.unionCount;
-	// An unfinished entry denotes a cycle, not a reusable serialized subtree.
-	cache.set(schema, null);
-	if ((Array.isArray(result.type) || Array.isArray(result.anyOf)) && !takeAnthropicStrictUnion(budget)) {
-		return undefined;
-	}
-	const normalize = (value: unknown) => normalizeAnthropicStrictSchemaNode(value, budget, cache);
-
-	if (isRecord(result.properties)) {
-		const originalRequired = new Set(stringEntries(result.required));
-		const properties: Record<string, unknown> = {};
-		const required: string[] = [];
-		for (const propertyName in result.properties) {
-			if (!Object.hasOwn(result.properties, propertyName)) continue;
-			const normalizedProperty = normalize(result.properties[propertyName]);
-			if (normalizedProperty === undefined) return undefined;
-			if (originalRequired.has(propertyName)) {
-				properties[propertyName] = normalizedProperty;
-				required.push(propertyName);
-				continue;
-			}
-			if (budget.optionalRemaining > 0) {
-				budget.optionalRemaining--;
-				budget.optionalCount++;
-				properties[propertyName] = normalizedProperty;
-				continue;
-			}
-			const nullableProperty = makeAnthropicNullableSchema(normalizedProperty, budget);
-			if (nullableProperty === undefined) return undefined;
-			properties[propertyName] = nullableProperty;
-			required.push(propertyName);
-		}
-		result.properties = properties;
-		result.required = required;
-	}
-	const nestedKeys = [
-		...(Array.isArray(result.items) || isRecord(result.items) ? ["items"] : []),
-		...(Array.isArray(result.prefixItems) ? ["prefixItems"] : []),
-		...COMBINATOR_KEYS.filter(key => Array.isArray(result[key])),
-	];
-	for (const key of nestedKeys) {
-		const normalized = normalize(result[key]);
-		if (normalized === undefined) return undefined;
-		result[key] = normalized;
-	}
-	for (const defsKey of SCHEMA_DEFS_KEYS) {
-		const definitions = result[defsKey];
-		if (!isRecord(definitions)) continue;
-		const normalizedDefinitions: Record<string, unknown> = {};
-		for (const name in definitions) {
-			if (!Object.hasOwn(definitions, name)) continue;
-			const normalized = normalize(definitions[name]);
-			if (normalized === undefined) return undefined;
-			normalizedDefinitions[name] = normalized;
-		}
-		result[defsKey] = normalizedDefinitions;
-	}
-
-	cache.set(schema, {
-		schema: result,
-		optionalCount: budget.optionalCount - optionalCountBefore,
-		unionCount: budget.unionCount - unionCountBefore,
-	});
-	return result;
-}
-
-/** Keywords outside the strict grammar subset (checked on the raw schema: the normalizer spills them). */
-const ANTHROPIC_STRICT_INCOMPATIBLE_KEYWORDS = ["oneOf", "allOf", "$ref", "patternProperties", "propertyNames"];
-
-function hasAnthropicStrictIncompatibleKeyword(schema: unknown, seen = new Set<object>()): boolean {
-	if (!Array.isArray(schema) && !isRecord(schema)) return false;
-	if (seen.has(schema)) return false;
-	seen.add(schema);
-	if (Array.isArray(schema)) return schema.some(entry => hasAnthropicStrictIncompatibleKeyword(entry, seen));
-	if (ANTHROPIC_STRICT_INCOMPATIBLE_KEYWORDS.some(keyword => schema[keyword] !== undefined)) return true;
-	return Object.values(schema).some(entry => hasAnthropicStrictIncompatibleKeyword(entry, seen));
-}
-
 function convertTools(
 	tools: Tool[],
 	isOAuthToken: boolean,
@@ -5259,53 +4856,21 @@ function convertTools(
 	escapeBuiltinToolNames: boolean,
 	useUmansGatewayWebSearch: boolean,
 ): AnthropicWireTool[] {
-	const plans = tools.map(tool => {
-		const jsonSchema = toolWireSchema(tool);
-		const inputSchema = normalizeAnthropicToolSchema({
-			...jsonSchema,
-			type: "object",
-			properties: isRecord(jsonSchema.properties) ? jsonSchema.properties : {},
-			required: stringEntries(jsonSchema.required),
-		}) as Record<string, unknown>;
-		return { inputSchema, strict: false };
+	const fields = anthropicWireToolFields(
+		{ disableStrictTools, eagerInputStreaming: supportsEagerToolInputStreaming },
+		tools,
+	);
+	return tools.map((tool, index) => {
+		const { inputSchema, strict, eagerInputStreaming } = fields[index];
+		return {
+			name: encodeAnthropicToolName(tool.name, isOAuthToken, escapeBuiltinToolNames, useUmansGatewayWebSearch),
+			description: tool.description || "",
+			input_schema: inputSchema,
+			...(eagerInputStreaming !== undefined ? { eager_input_streaming: eagerInputStreaming } : {}),
+			...(strict ? { strict: true } : {}),
+			...(tool.deferLoading ? { defer_loading: true } : {}),
+		};
 	});
-	// Strict mode for allowlisted tools, within Anthropic's per-request strict budgets.
-	if (!NO_STRICT && !disableStrictTools) {
-		let strictToolCount = 0;
-		const budget = { optionalCount: 0, unionCount: 0 };
-		for (let index = 0; index < tools.length && strictToolCount < MAX_ANTHROPIC_STRICT_TOOLS; index++) {
-			const tool = tools[index];
-			if (
-				!ANTHROPIC_STRICT_TOOL_ALLOWLIST.has(tool.name) ||
-				tool.strict === false ||
-				hasAnthropicStrictIncompatibleKeyword(toolWireSchema(tool))
-			) {
-				continue;
-			}
-			const toolBudget: AnthropicStrictBudget = {
-				optionalRemaining: MAX_ANTHROPIC_STRICT_OPTIONAL_PARAMETERS - budget.optionalCount,
-				unionRemaining: MAX_ANTHROPIC_STRICT_UNION_PARAMETERS - budget.unionCount,
-				optionalCount: 0,
-				unionCount: 0,
-			};
-			const strictSchema = normalizeAnthropicStrictSchemaNode(plans[index].inputSchema, toolBudget, new WeakMap());
-			if (!isRecord(strictSchema)) continue;
-			plans[index] = { inputSchema: strictSchema, strict: true };
-			strictToolCount++;
-			budget.optionalCount += toolBudget.optionalCount;
-			budget.unionCount += toolBudget.unionCount;
-		}
-	}
-	return tools.map((tool, index) => ({
-		name: encodeAnthropicToolName(tool.name, isOAuthToken, escapeBuiltinToolNames, useUmansGatewayWebSearch),
-		description: tool.description || "",
-		input_schema: plans[index].inputSchema as AnthropicToolInputSchema,
-		...(supportsEagerToolInputStreaming
-			? { eager_input_streaming: !ANTHROPIC_BUFFERED_INPUT_TOOLS.has(tool.name) }
-			: {}),
-		...(plans[index].strict ? { strict: true } : {}),
-		...(tool.deferLoading ? { defer_loading: true } : {}),
-	}));
 }
 
 const ANTHROPIC_STOP_REASONS: Record<string, StopReason> = {

@@ -129,6 +129,30 @@ describe("streamProxy — server disconnect without terminal event", () => {
 		expect(result.content).toEqual(finalizedContent);
 	});
 
+	it.each(["done", "error"] as const)(
+		"preserves server thinking durations on %s without adding client timings",
+		async kind => {
+			for (const duration of [undefined, 0, 2_500]) {
+				const content: AssistantMessage["content"] = [
+					{ type: "thinking", thinking: "plan", ...(duration === undefined ? {} : { duration }) },
+				];
+				const terminal: ProxyAssistantMessageEvent =
+					kind === "done"
+						? { type: "done", reason: "stop", usage: ZERO_USAGE, content }
+						: { type: "error", reason: "error", errorMessage: "proxy failure", usage: ZERO_USAGE, content };
+				const { result } = await runProxy([
+					{ type: "start" },
+					{ type: "thinking_start", contentIndex: 0 },
+					{ type: "thinking_delta", contentIndex: 0, delta: "plan" },
+					{ type: "thinking_end", contentIndex: 0 },
+					terminal,
+				]);
+				expect(result.content).toEqual(content);
+				expect(result.stopReason).toBe(kind === "done" ? "stop" : "error");
+			}
+		},
+	);
+
 	it("does not leak partialJson when server disconnects mid-tool-call", async () => {
 		// The catch-block error path must scrub partialJson before pushing the error event.
 		const { events, result } = await runProxy([

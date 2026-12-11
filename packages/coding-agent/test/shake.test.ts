@@ -903,7 +903,8 @@ describe("AgentSession shake", () => {
 			syncAgent();
 			const shakeSpy = shakeResult(100);
 
-			endTurn({ input: 5000, output: 1000, cacheRead: 85000, totalTokens: 91000 }, { timestamp: now });
+			// No live cache entry: this case exercises savings and fallback, not the cut rule's wait.
+			endTurn({ input: 90000, output: 1000, cacheRead: 0, cacheWrite: 0, totalTokens: 91000 }, { timestamp: now });
 			await session.waitForIdle();
 
 			expect(shakeSpy).toHaveBeenCalledTimes(1);

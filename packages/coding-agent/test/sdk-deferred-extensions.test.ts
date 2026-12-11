@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { type ExtensionPathEntry, loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import {
 	partitionStartupExtensions,
 	recordStartupVerdicts,
@@ -62,27 +62,43 @@ describe("startup-deferred extensions", () => {
 		const todoBackend = extension("todo-backend.ts", `pi.registerTodoBackend({ id: "demo", replace() {} });`);
 		const neverLoaded = extension("never-loaded.ts", "");
 
-		const loaded = await loadExtensions([toolOnly, withShortcut, ...drawing, todoBackend], kit.dir.path());
+		const entry = (file: string): ExtensionPathEntry => ({ path: file, scope: "explicit" });
+		const loaded = await loadExtensions([toolOnly, withShortcut, ...drawing, todoBackend].map(entry), kit.dir.path());
 		expect(loaded.errors).toEqual([]);
 		await recordStartupVerdicts(storage, loaded.extensions);
-
-		const paths = [toolOnly, withShortcut, ...drawing, todoBackend, neverLoaded];
+		const paths = [toolOnly, withShortcut, ...drawing, todoBackend, neverLoaded].map(entry);
 		const partition = (todoBackendId: string) =>
 			partitionStartupExtensions(storage, paths, kit.dir.path(), todoBackendId);
 		expect(await partition("native")).toEqual({
-			eager: [withShortcut, ...drawing, neverLoaded],
-			deferred: [toolOnly, todoBackend],
+			eager: [withShortcut, ...drawing, neverLoaded].map(entry),
+			deferred: [toolOnly, todoBackend].map(entry),
 		});
 		expect(await partition("demo")).toEqual({
-			eager: [withShortcut, ...drawing, todoBackend, neverLoaded],
-			deferred: [toolOnly],
+			eager: [withShortcut, ...drawing, todoBackend, neverLoaded].map(entry),
+			deferred: [toolOnly].map(entry),
 		});
 
 		// An edited source may now register something startup needs: load it eagerly again.
 		fs.appendFileSync(toolOnly, "\n// edited\n");
 		expect(await partition("native")).toEqual({
-			eager: [toolOnly, withShortcut, ...drawing, neverLoaded],
-			deferred: [todoBackend],
+			eager: [toolOnly, withShortcut, ...drawing, neverLoaded].map(entry),
+			deferred: [todoBackend].map(entry),
+		});
+	});
+
+	it("keeps a resources_discover contributor eager after recording its verdict", async () => {
+		const storage = await AgentStorage.open(kit.dir.join("agent.db"));
+		const skillsDir = kit.dir.join("skills");
+		const contributor = extension(
+			"skill-contributor.ts",
+			`pi.on("resources_discover", () => ({ skillPaths: [${JSON.stringify(skillsDir)}] }));`,
+		);
+		const entry: ExtensionPathEntry = { path: contributor, scope: "explicit" };
+		const loaded = await loadExtensions([entry], kit.dir.path());
+		await recordStartupVerdicts(storage, loaded.extensions);
+		expect(await partitionStartupExtensions(storage, [entry], kit.dir.path(), "native")).toEqual({
+			eager: [entry],
+			deferred: [],
 		});
 	});
 
@@ -96,8 +112,8 @@ describe("startup-deferred extensions", () => {
 			settings: Settings.isolated(),
 			eventBus,
 			disableExtensionDiscovery: undefined,
-			preloadedExtensions: await loadExtensions([eagerPath], kit.dir.path(), eventBus),
-			deferredExtensionPaths: [deferredPath],
+			preloadedExtensions: await loadExtensions([{ path: eagerPath, scope: "explicit" }], kit.dir.path(), eventBus),
+			deferredExtensionPaths: [{ path: deferredPath, scope: "explicit" }],
 			rules: [],
 			preloadedCustomToolPaths: [],
 			toolNames: ["read"],
@@ -110,8 +126,7 @@ describe("startup-deferred extensions", () => {
 		expect(session.getAllToolNames()).toContain("deferred_probe");
 		expect(session.getEnabledToolNames()).toContain("deferred_probe");
 		expect(fs.readFileSync(logPath, "utf8")).toBe("eager\ndeferred\n");
-		// Subagents and forks inherit the deferred source like an eager one.
-		expect(session.extensionPaths).toContain(deferredPath);
+		expect(session.extensionPaths?.map(entry => entry.path)).toContain(deferredPath);
 	});
 
 	it("discovers deferred skill paths before dispatching startup sends, without replaying eager handlers", async () => {
@@ -147,7 +162,7 @@ describe("startup-deferred extensions", () => {
 		const session = await kit.start({
 			disableExtensionDiscovery: undefined,
 			preloadedExtensions: await loadExtensions([eager], kit.dir.path(), eventBus),
-			deferredExtensionPaths: [deferred],
+			deferredExtensionPaths: [{ path: deferred, scope: "explicit" }],
 			mergeDiscoveredSkillPaths: true,
 			inheritedHiddenSkillNames: ["deferred-skill"],
 			eventBus,

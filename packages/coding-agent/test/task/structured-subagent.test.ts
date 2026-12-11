@@ -496,10 +496,12 @@ describe("structured subagent dispatch", () => {
 
 	it("suppresses plan capability sources while preserving non-plan propagation", async () => {
 		mockDiscovery();
-		const mcpManager = {};
-		const extensionPaths = ["/plugins/example.ts"];
+		const mcpManager = {} as NonNullable<ToolSession["mcpManager"]>;
+		const extensionPaths: NonNullable<ToolSession["extensionPaths"]> = [
+			{ path: "/plugins/example.ts", scope: "user" },
+		];
 		const preparedExtensions = [
-			{ path: extensionPaths[0], resolvedPath: extensionPaths[0], factory: () => {}, error: null },
+			{ ...extensionPaths[0]!, resolvedPath: extensionPaths[0]!.path, factory: () => {}, error: null },
 		];
 		const customToolPaths = [{ path: "/tools/example.ts", source: "project" }];
 		const sources = { mcpManager, extensionPaths, customToolPaths };

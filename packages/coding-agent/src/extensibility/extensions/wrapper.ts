@@ -75,11 +75,23 @@ export class RegisteredToolAdapter implements AgentTool<any, any, any> {
 	declare name: string;
 	get description(): string {
 		const description = this.registeredTool.definition.description;
-		const guidance = this.runner.getNativeDelegationGuidance(this.name);
-		return guidance
-			? prompt.render(nativeDelegationTemplate, { description, name: this.name, guidance })
-			: description;
+		const name = this.name;
+		const guidance = this.runner.getNativeDelegationGuidance(name);
+		if (!guidance) return description;
+		const cached = this.#description;
+		if (
+			cached &&
+			Object.is(cached.description, description) &&
+			Object.is(cached.name, name) &&
+			Object.is(cached.guidance, guidance)
+		) {
+			return cached.value;
+		}
+		const value = prompt.render(nativeDelegationTemplate, { description, name, guidance });
+		this.#description = { description, name, guidance, value };
+		return value;
 	}
+	#description: { description: string; name: string; guidance: string; value: string } | undefined;
 	declare parameters: any;
 	declare label: string;
 	declare strict: boolean;
