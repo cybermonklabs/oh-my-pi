@@ -4055,7 +4055,12 @@ class CodexWebSocketConnection {
 	 * calls this in the same synchronous step as the hold's last check, and the
 	 * raw-stream observer hears of the frame only after the send.
 	 */
-	steer(previousResponseId: string, input: InputItem[], dispatch?: DispatchHold): Promise<CodexSteerAck> {
+	steer(
+		previousResponseId: string,
+		input: InputItem[],
+		dispatch?: DispatchHold,
+		onSent?: () => void,
+	): Promise<CodexSteerAck> {
 		if (!this.#channel.isOpen()) {
 			return Promise.reject(new CodexWebSocketTransportError("websocket connection is unavailable"));
 		}
@@ -4066,6 +4071,7 @@ class CodexWebSocketConnection {
 			this.#channel.sendControl(
 				{ type: "response.steer", previous_response_id: previousResponseId, input },
 				dispatch,
+				onSent,
 			);
 		} catch (error) {
 			const index = this.#steerWaiters.indexOf(waiter);

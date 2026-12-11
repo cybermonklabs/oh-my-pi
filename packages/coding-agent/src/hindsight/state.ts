@@ -690,6 +690,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	async beforeAgentStartPrompt(
 		promptText: string,
 		signal?: AbortSignal,
+		staged = false,
 	): Promise<MemoryPromptPreparation | undefined> {
 		if (this.config.mentalModelsEnabled && this.mentalModelsLoadPromise && this.mentalModelsLoadedAt === undefined) {
 			await Promise.race([this.mentalModelsLoadPromise, Bun.sleep(MENTAL_MODEL_FIRST_TURN_DEADLINE_MS)]);
@@ -699,7 +700,8 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 
 		const latestPrompt = promptText.trim();
 		if (!latestPrompt) return undefined;
-		const generation = ++this.#recallGeneration;
+		const generation = staged ? this.#recallGeneration : ++this.#recallGeneration;
+		const canCommit = () => this.#recallGeneration === generation && !this.hasRecalledForFirstTurn;
 		// Reuse this transcript's recall so a resumed session sends the same prompt. Hindsight
 		// memories cannot be looked up by id, so changes since are not reported.
 		const persisted = findPersistedRecall(this.session.sessionManager, hindsightRecallScope(this.config, this));
@@ -707,23 +709,25 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			return {
 				context: persisted.text || undefined,
 				reused: true,
-				commit: () => this.#commitRecall(generation, persisted.text, false),
+				canCommit,
+				commit: () => this.#commitRecall(canCommit, persisted.text, false),
 			};
 		}
 		if (this.#skipRecallAfterFailure()) {
 			// A paused first turn consumes injection, but unlike an actual failure does not arm a late retry.
-			return { context: undefined, commit: () => this.#commitRecall(generation, "", false) };
+			return { context: undefined, canCommit, commit: () => this.#commitRecall(canCommit, "", false) };
 		}
 
 		const outcome = await this.#recallForPrompt(latestPrompt, generation, signal);
 		if (!outcome) return undefined;
 		const { context, ok } = outcome;
 		// Consume first-turn injection on delivery. Recovery uses the separate late-recall path.
-		if (!ok) return { context: undefined, commit: () => this.#commitRecall(generation, "", false, true) };
+		if (!ok) return { context: undefined, canCommit, commit: () => this.#commitRecall(canCommit, "", false, true) };
 
 		return {
 			context: context ?? undefined,
-			commit: () => this.#commitRecall(generation, context ?? "", true),
+			canCommit,
+			commit: () => this.#commitRecall(canCommit, context ?? "", true),
 		};
 	}
 
@@ -738,10 +742,12 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		const generation = ++this.#recallGeneration;
 		const outcome = await this.#recallForPrompt(latestPrompt, generation, signal);
 		if (!outcome?.ok) return undefined;
+		const canCommit = () => this.#recallGeneration === generation;
 		return {
 			context: outcome.context ?? undefined,
 			hidden: true,
-			commit: () => this.#commitRecall(generation, outcome.context ?? "", true),
+			canCommit,
+			commit: () => this.#commitRecall(canCommit, outcome.context ?? "", true),
 		};
 	}
 
@@ -768,8 +774,8 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	}
 
 	/** Adopts a first-turn recall unless a newer turn or reset superseded it; `""` means it found nothing. */
-	#commitRecall(generation: number, context: string, persist: boolean, retry = false): boolean {
-		if (this.#recallGeneration !== generation) return false;
+	#commitRecall(canCommit: () => boolean, context: string, persist: boolean, retry = false): boolean {
+		if (!canCommit()) return false;
 		this.hasRecalledForFirstTurn = true;
 		if (context) this.lastRecallSnippet = context;
 		this.#retryRecallAfterFailure = retry;

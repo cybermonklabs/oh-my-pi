@@ -908,6 +908,22 @@ export interface ExtensionLiveSession {
 	stop(): Promise<void>;
 }
 
+export interface WithdrawnQueuedInput {
+	readonly tag: string;
+	readonly queue: "steering" | "followUp" | "aside";
+	readonly state: "admitting" | "queued" | "held" | "dequeued" | "drained";
+	/** Absent when the input was still being admitted. */
+	readonly message?: AgentMessage;
+	readonly companions: readonly AgentMessage[];
+}
+
+export interface WithdrawQueuedResult {
+	/** Removed inputs in queue order. */
+	readonly withdrawn: readonly WithdrawnQueuedInput[];
+	/** Matching tags held by a run. Opening inputs and live steering already sent are taken with either option. */
+	readonly taken: readonly string[];
+}
+
 export interface ExtensionContext {
 	/** UI methods for user interaction */
 	ui: ExtensionUIContext;
@@ -946,6 +962,8 @@ export interface ExtensionContext {
 	abort(): void;
 	/** Whether there are queued messages waiting */
 	hasPendingMessages(): boolean;
+	/** Remove tagged inputs still waiting. With `forInterrupt`, call `abort()` in the same synchronous turn. */
+	withdrawQueued?: (tags: readonly string[], options?: { readonly forInterrupt?: boolean }) => WithdrawQueuedResult;
 	/** Gracefully shutdown and exit. */
 	shutdown(): void;
 	/**
@@ -1365,12 +1383,15 @@ export interface AfterProviderResponseEvent extends ProviderResponseMetadata {
 
 /**
  * Fired before an ordinary prompt or an actually dequeued user-containing batch reaches the provider
- * (`reason: "prompt"`), and once with an empty `prompt` when a parked subagent is revived
- * (`reason: "revive"`, result discarded).
+ * (`reason: "prompt"`); once with an empty `prompt` when a parked subagent is revived
+ * (`reason: "revive"`, result discarded); and with an empty `prompt` before a run that a message starts
+ * rather than a prompt: an agent-attributed custom message that triggers a turn, an IRC wake, a background
+ * result, or agent messages alone that start a run (`reason: "wake"`: `systemPrompt` governs that run,
+ * `message` is ignored).
  */
 export interface BeforeAgentStartEvent {
 	type: "before_agent_start";
-	reason: "prompt" | "revive";
+	reason: "prompt" | "revive" | "wake";
 	/** Already-transformed text; queued batches join user messages with two newlines, excluding agent companions. */
 	prompt: string;
 	/** Already-normalized user images in delivery order. */
@@ -2484,7 +2505,6 @@ export interface ExtensionAPI {
 	 * else is sent as a user prompt. Resolves once the input is handled or submitted, with how it was handled.
 	 * `tag` is recorded on the message the input submits, so a bridge can match it on
 	 * `message_start`/`message_end`. See {@link SendUserInputResult}.
-	 * Rejects with `PromptDroppedError` when the prompt was not admitted.
 	 */
 	sendUserInput(text: string, options?: SendUserInputOptions): Promise<SendUserInputResult>;
 
@@ -2786,12 +2806,13 @@ export interface SendUserInputOptions {
  * - `command`: handled locally and submitted nothing itself: a command ran (`output` is what a built-in
  *   printed), an extension `input` handler consumed the text, or no text was left to send.
  * - `skill`: `/skill:<name>` was submitted as the user's skill prompt message, carrying the caller's `tag`.
+ * - `withdrawn`: the host withdrew the tagged input while it was being prepared for a queue.
  * - `terminal-only`: a built-in only the interactive terminal runs (e.g. `/new`, `/resume`); nothing was sent.
  * - `unavailable`: the host mode does not wire `sendUserInput`, or the interactive session is joined to a collab
  *   session as a guest, where extension-initiated turns are host-only; nothing was sent or run.
  */
 export interface SendUserInputResult {
-	handled: "prompt" | "command" | "skill" | "terminal-only" | "unavailable";
+	handled: "prompt" | "command" | "skill" | "terminal-only" | "unavailable" | "withdrawn";
 	/** Text a built-in command printed, when it printed any. */
 	output?: string;
 	/** True when a `command` started an agent turn without submitting a message, as `/retry` does. */
@@ -2879,6 +2900,7 @@ export interface ExtensionContextActions {
 	isIdle: () => boolean;
 	abort: () => void;
 	hasPendingMessages: () => boolean;
+	withdrawQueued?: ExtensionContext["withdrawQueued"];
 	shutdown: () => void;
 	resolvePlanReview?: (
 		reviewId: string,

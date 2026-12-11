@@ -391,9 +391,17 @@ function createHandlerContext(
  * after any subscribed `tool_call`/`tool_result` handler runs (issue #3948
  * review, `chatgpt-codex-connector[bot]`). `setTimeout` returns a handle we
  * can `clearTimeout` on the winning branch.
+ *
+ * `work` also gets `deadlineSignal`, which aborts only when the budget runs out. An abort of `signal`
+ * releases the caller but not the handler, so the budget keeps running until the work it left behind
+ * settles.
  */
 async function raceHandlerWithTimeout<T>(
-	work: (handlerSignal: AbortSignal, timeoutBudget: HandlerTimeoutBudget) => Promise<T> | T,
+	work: (
+		handlerSignal: AbortSignal,
+		timeoutBudget: HandlerTimeoutBudget,
+		deadlineSignal: AbortSignal,
+	) => Promise<T> | T,
 	timeoutMs: number,
 	signal?: AbortSignal,
 ): Promise<T | typeof EXTENSION_HANDLER_TIMEOUT | typeof EXTENSION_HANDLER_ABORTED> {
@@ -449,9 +457,10 @@ async function raceHandlerWithTimeout<T>(
 		},
 	};
 	armTimer();
+	let release = settle;
 	try {
 		if (signal?.aborted) return EXTENSION_HANDLER_ABORTED;
-		const workPromise = Promise.resolve(work(handlerSignal, timeoutBudget));
+		const workPromise = Promise.resolve(work(handlerSignal, timeoutBudget, timeoutController.signal));
 		const result = await Promise.race([workPromise, interruptPromise]);
 		if (result === EXTENSION_HANDLER_TIMEOUT) {
 			await Promise.race([
@@ -461,10 +470,12 @@ async function raceHandlerWithTimeout<T>(
 				),
 				Bun.sleep(0),
 			]);
+		} else if (result === EXTENSION_HANDLER_ABORTED) {
+			release = () => void workPromise.then(settle, settle);
 		}
 		return result;
 	} finally {
-		settle();
+		release();
 		signal?.removeEventListener("abort", onAbort);
 	}
 }
@@ -609,7 +620,14 @@ const noOpUIContext = createNoOpUIContext(extensionLinkClicksAvailable);
 
 interface ToolRegistrationScope {
 	pending: Set<Promise<void>>;
+	/** Cancels the work the handler does for this event (its side turns): its deadline, and the event's own abort. */
 	signal?: AbortSignal;
+	/**
+	 * Bounds the activation of a tool the handler registers. The tool belongs to the session, not to the event, so only
+	 * the handler's deadline cancels it: an abort of the turn or call the event belongs to must not cost the session the
+	 * tool.
+	 */
+	registrationSignal?: AbortSignal;
 	closed: boolean;
 }
 
@@ -688,6 +706,7 @@ export class ExtensionRunner {
 	#waitForIdleFn: () => Promise<void> = async () => {};
 	#abortFn: () => void = () => {};
 	#hasPendingMessagesFn: () => boolean = () => false;
+	#withdrawQueuedFn?: ExtensionContextActions["withdrawQueued"];
 	#getContextUsageFn: () => ContextUsage | undefined = () => undefined;
 	#compactFn: (instructionsOrOptions?: string | CompactOptions) => Promise<void> = async () => {};
 	#getSystemPromptFn: () => string[] = () => [];
@@ -1130,6 +1149,7 @@ export class ExtensionRunner {
 		this.#isIdleFn = contextActions.isIdle;
 		this.#abortFn = contextActions.abort;
 		this.#hasPendingMessagesFn = contextActions.hasPendingMessages;
+		this.#withdrawQueuedFn = contextActions.withdrawQueued;
 		this.#shutdownHandler = contextActions.shutdown;
 		if (contextActions.resolvePlanReview) this.#resolvePlanReviewFn = contextActions.resolvePlanReview;
 		if (contextActions.getPendingPlanReview) this.#getPendingPlanReviewFn = contextActions.getPendingPlanReview;
@@ -1581,7 +1601,9 @@ export class ExtensionRunner {
 				try {
 					const scope = this.#toolRegistrationScope.getStore();
 					const registrationSignal =
-						scope && !scope.closed ? scope.signal : AbortSignal.timeout(extensionHandlerTimeoutMs);
+						scope && !scope.closed
+							? (scope.registrationSignal ?? scope.signal)
+							: AbortSignal.timeout(extensionHandlerTimeoutMs);
 					const pending = listener(tool, registrationSignal);
 					if (pending) trackRegistration(pending);
 				} catch (error) {
@@ -2233,6 +2255,7 @@ export class ExtensionRunner {
 		};
 		const getSessionModes = () => this.#sessionModes;
 		const getSkills = () => this.#skillsView();
+		const runner = this;
 		return {
 			ui: delegation?.extensionPath ? this.#uiForPath(delegation.extensionPath) : this.#uiContext,
 			mode: this.#mode,
@@ -2257,6 +2280,9 @@ export class ExtensionRunner {
 			isIdle: () => this.#isIdleFn(),
 			abort: () => this.#abortFn(),
 			hasPendingMessages: () => this.#hasPendingMessagesFn(),
+			get withdrawQueued() {
+				return runner.#withdrawQueuedFn;
+			},
 			shutdown: () => this.#shutdownHandler(),
 			resolvePlanReview: (reviewId, choice, input) => this.#resolvePlanReviewFn(reviewId, choice, input),
 			getPendingPlanReview: () => this.#getPendingPlanReviewFn(),
@@ -2365,11 +2391,15 @@ export class ExtensionRunner {
 	/** Build the context for a command or shortcut, attributing widgets when it has an extension owner. */
 	createCommandContext(extensionPath?: string): ExtensionCommandContext {
 		const getSkills = () => this.#skillsView();
+		const runner = this;
 		return {
 			...this.createContext(),
-			// The spread copied a snapshot; keep the list live across `reload()`.
+			// Both capabilities follow the current host binding after a reload.
 			get skills() {
 				return getSkills();
+			},
+			get withdrawQueued() {
+				return runner.#withdrawQueuedFn;
 			},
 			ui: extensionPath ? this.#uiForPath(extensionPath) : this.#uiContext,
 			getContextUsage: () => this.#getContextUsageFn(),
@@ -2416,8 +2446,9 @@ export class ExtensionRunner {
 		try {
 			handlerResult = await withActiveSettings(this.settings, () =>
 				raceHandlerWithTimeout(
-					async (handlerSignal, budget) => {
+					async (handlerSignal, budget, deadlineSignal) => {
 						registrationScope.signal = handlerSignal;
+						registrationScope.registrationSignal = deadlineSignal;
 						let result: R | undefined;
 						try {
 							const handlerContext = createHandlerContext(
@@ -2986,6 +3017,7 @@ export class ExtensionRunner {
 		text: string,
 		images: ImageContent[] | undefined,
 		source: "interactive" | "rpc" | "extension",
+		isWithdrawn?: () => boolean,
 	): Promise<InputEventResult> {
 		if (!this.hasHandlers("input")) return {};
 		const ctx = this.createContext();
@@ -2994,6 +3026,7 @@ export class ExtensionRunner {
 
 		for (const ext of this.extensions) {
 			for (const handler of ext.handlers.get("input") ?? []) {
+				if (isWithdrawn?.()) return {};
 				const event: InputEvent = { type: "input", text: currentText, images: currentImages, source };
 				const result = (await this.#runHandlerWithTimeout(handler, event, ctx, ext, extensionHandlerTimeoutMs)) as
 					| InputEventResult
@@ -3179,11 +3212,13 @@ export class ExtensionRunner {
 		}
 	}
 
+	/** `signal` (the turn's setup's) cancels an awaiting handler instead of parking until the timeout. */
 	async emitBeforeAgentStart(
 		prompt: string,
 		images: ImageContent[] | undefined,
 		systemPrompt: string[],
 		reason: BeforeAgentStartEvent["reason"] = "prompt",
+		signal?: AbortSignal,
 	): Promise<BeforeAgentStartCombinedResult | undefined> {
 		if (!this.hasHandlers("before_agent_start")) return undefined;
 		const ctx = this.createContext();
@@ -3209,6 +3244,8 @@ export class ExtensionRunner {
 					ctx,
 					ext,
 					extensionHandlerTimeoutMs,
+					undefined,
+					signal,
 				);
 
 				if (handlerResult) {

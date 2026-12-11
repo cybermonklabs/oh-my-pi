@@ -40,7 +40,7 @@ import { journalCompletion } from "../session/model-usage-journal";
 import { AUTO_THINKING, type TaskEffort } from "../thinking/levels";
 import { type SessionStorage, sessionTreeStorage } from "../session/session-storage";
 import { listTranscriptTree } from "../session/session-transcript-tree";
-import type { ToolSession } from "../tools";
+import type { AcceptedModelAlias, ToolSession } from "../tools/registry";
 import { owningSessionId } from "../tools/session-id";
 import { isSessionIrcEnabled } from "../irc/messaging";
 import { buildOutputValidator } from "../tools/output-schema-validator";
@@ -137,6 +137,8 @@ export interface StructuredSubagentRequest {
 	 */
 	steps?: string[];
 	agent?: string;
+	/** Preflight's exact alias; a delayed spawn must not look it up by name again. */
+	acceptedModelAlias?: AcceptedModelAlias;
 	/**
 	 * Model chosen by host code (SDK callers, `omp cleanse --model`).
 	 * Not gated by `task.perCallModel`.
@@ -209,6 +211,7 @@ export interface EffectiveSubagentPolicy {
 	discovery: DiscoveryResult;
 	agentName: string;
 	agent: AgentDefinition;
+	acceptedModelAlias?: AcceptedModelAlias;
 	effectiveAgent: AgentDefinition;
 	modelOverride?: string[];
 	/** Explicit pre-expansion model role alias selected for this run. */
@@ -497,6 +500,15 @@ function discoverAgentsShared(cwd: string, extensionRoots?: EffectiveExtensionRo
 	return promise;
 }
 
+function assertAcceptedModelAlias(authorization: AcceptedModelAlias | undefined, name: string): void {
+	if (authorization && (authorization.agent.name !== name || !authorization.isValid())) {
+		throw new StructuredSubagentError(
+			"preflight",
+			`Live model alias "${name}" is no longer authorized by its input.`,
+		);
+	}
+}
+
 /**
  * Resolve every policy shared by task and eval before allocating artifacts or
  * dispatching work. Callers translate {@link StructuredSubagentError} into
@@ -519,7 +531,12 @@ export async function resolveEffectiveSubagentPolicy(
 	const discovery = await discoverAgentsShared(request.session.cwd, request.session.effectiveExtensionRoots?.());
 	const sessionAgents = request.session.getSessionAgents?.() ?? [];
 	const agents = [...discovery.agents, ...sessionAgents];
-	const agent = getAgent(agents, agentName);
+	const currentAgent = request.acceptedModelAlias ? undefined : getAgent(agents, agentName);
+	const acceptedModelAlias =
+		request.acceptedModelAlias ??
+		(currentAgent ? undefined : request.session.authorizeModelAliasForToolCall?.(agentName));
+	assertAcceptedModelAlias(acceptedModelAlias, agentName);
+	const agent = acceptedModelAlias?.agent ?? currentAgent;
 	if (!agent) {
 		const available = agents.map(candidate => candidate.name).join(", ") || "none";
 		const searched = discovery.searchedDirs?.map(dir => shortenPath(dir)).join(", ") || "none";
@@ -571,7 +588,7 @@ export async function resolveEffectiveSubagentPolicy(
 	const perCallSelector = request.perCallModel;
 	const parentActiveModel = request.session.getActiveModel?.();
 	const userTaggedEffort =
-		sessionAgents.includes(agent) &&
+		(acceptedModelAlias !== undefined || sessionAgents.includes(agent)) &&
 		agent.thinkingLevel !== undefined &&
 		agent.thinkingLevel !== AUTO_THINKING &&
 		agent.model?.[0]?.endsWith(`:${agent.thinkingLevel}`) === true;
@@ -622,6 +639,7 @@ export async function resolveEffectiveSubagentPolicy(
 		discovery,
 		agentName,
 		agent,
+		acceptedModelAlias,
 		effectiveAgent,
 		modelOverride,
 		modelRole,
@@ -1126,6 +1144,7 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 				: undefined;
 		let result: SingleResult;
 		try {
+			assertAcceptedModelAlias(policy.acceptedModelAlias, policy.agentName);
 			if (!isolationContext) {
 				result = await runSubprocess(baseOptions);
 				onSubprocessResult?.(result);

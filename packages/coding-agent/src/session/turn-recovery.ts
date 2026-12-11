@@ -3373,11 +3373,10 @@ export class TurnRecovery {
 
 	/**
 	 * Gives the session's context one notice for a change of serving model, once a turn has been served on
-	 * the new one. The notice is queued for the next prompt and rides the next request the session makes
-	 * anyway: the aside provider moves it into the run still going at its next step boundary, and a queued
-	 * steer or follow-up takes it on delivery. It never lands between a tool call and its result and never
-	 * starts a turn by itself. A move that ended on the model the context already names and a switch no
-	 * fallback caused (`/model`) add nothing.
+	 * the new one. The notice waits for a request the session already owes and leaves the queue when
+	 * the session records it. It never lands between a tool call and its result or starts a turn by
+	 * itself. A move that ended on the model the context already names, a switch no fallback caused
+	 * (`/model`), and a move made in another transcript add nothing.
 	 */
 	async #announceServingChange(served: ServingModel): Promise<void> {
 		if (!cfgRetryFallbackNotice.get(this.#host.settings)) return;

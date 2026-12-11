@@ -43,7 +43,7 @@ const PIXEL: ImageContent = {
 
 /** `model` restricted to the upstreams `only`, as an SDK caller sets an OpenRouter model's `openRouterRouting`. */
 function restrictedTo(model: Model, only: string[]): Model {
-	return { ...model, compat: { ...(model.compat ?? {}), openRouterRouting: { only } } } as Model;
+	return { ...model, compat: { ...model.compat, openRouterRouting: { only } } } as Model;
 }
 
 /** The upstream allowlist an OpenRouter request of `model` carries (`openRouterRouting.only`), if any. */

@@ -6,11 +6,12 @@
 import { describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Context } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
+import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { assistantMessage, useSessionHarness } from "./helpers/agent-session-8";
@@ -28,6 +29,22 @@ function openFailingEditStream(): AssistantMessageEventStream {
 	stream.push({ type: "toolcall_start", contentIndex: 0, partial });
 	stream.push({ type: "toolcall_delta", contentIndex: 0, delta: JSON.stringify(args), partial });
 	stream.push({ type: "toolcall_end", contentIndex: 0, toolCall, partial });
+	return stream;
+}
+
+/** Finish a plain-text reply after the optional queued-input gate settles. */
+function textStream(text: string, after?: Promise<unknown>): AssistantMessageEventStream {
+	const stream = new AssistantMessageEventStream();
+	const answer = (): void => {
+		const message = assistantMessage(text);
+		stream.push({ type: "start", partial: message });
+		stream.push({ type: "text_start", contentIndex: 0, partial: message });
+		stream.push({ type: "text_delta", contentIndex: 0, delta: text, partial: message });
+		stream.push({ type: "text_end", contentIndex: 0, content: text, partial: message });
+		stream.push({ type: "done", reason: "stop", message });
+	};
+	if (after === undefined) queueMicrotask(answer);
+	else void after.finally(answer);
 	return stream;
 }
 
@@ -118,5 +135,78 @@ describe("AgentSession streaming edit preview recovery", () => {
 		} finally {
 			clock.mockRestore();
 		}
+	}, 20_000);
+
+	it("ends the hook prompt of a batch prepared in the recovery run with that run", async () => {
+		await Bun.write(path.join(harness.cwd, "sample.txt"), "alpha\n");
+		const settings = Settings.isolated({
+			"edit.mode": "patch",
+			"edit.streamingAbort": true,
+			"compaction.enabled": false,
+			"retry.enabled": false,
+			"todo.enabled": false,
+			"advisor.enabled": false,
+		});
+		const editTool = new EditTool(
+			{
+				cwd: harness.cwd,
+				enableLsp: false,
+				settings,
+				getSessionFile: () => null,
+				getArtifactsDir: () => null,
+				getSessionId: () => null,
+				getPlanModeState: () => undefined,
+			} as unknown as ToolSession,
+			"patch",
+		) as AgentTool;
+		const model = createMockModel({ provider: "anthropic", id: "claude-streaming-edit-recovery" });
+		settings.setModelRole("default", `${model.provider}/${model.id}`);
+		const hookPrompt = "Hook prompt for the queued follow-up.";
+		let base = "First base.";
+		const contexts: Context[] = [];
+		const { session: active } = harness.create({
+			model,
+			tools: [editTool],
+			agent: {
+				initialState: { model, systemPrompt: [base], tools: [editTool], messages: [] },
+				convertToLlm,
+				streamFn: (_model, context) => {
+					contexts.push(context);
+					if (contexts.length === 1) return openFailingEditStream();
+					if (contexts.length === 2) {
+						const queued = active.prompt("Follow up.", { streamingBehavior: "followUp" });
+						return textStream("Recovered.", queued);
+					}
+					return textStream("Followed up.");
+				},
+			},
+			config: {
+				settings,
+				extensionRunner: {
+					emitBeforeAgentStart: async () => ({ systemPrompt: [hookPrompt] }),
+					emit: async () => undefined,
+					hasHandlers: () => false,
+				} as unknown as ExtensionRunner,
+				rebuildSystemPrompt: async () => ({ systemPrompt: [base] }),
+			},
+		});
+		active.yieldQueue.register<string>("delivery", {
+			build: ([text]) => ({
+				role: "custom",
+				customType: "delivery",
+				content: text ?? "",
+				display: false,
+				attribution: "agent",
+				timestamp: Date.now(),
+			}),
+		});
+		active.yieldQueue.enqueue("delivery", "Fix sample.txt");
+		await active.waitForIdle();
+
+		expect(contexts).toHaveLength(3);
+		expect(contexts[2]?.systemPrompt).toEqual([hookPrompt]);
+		base = "Second base.";
+		await active.refreshBaseSystemPrompt();
+		expect(active.systemPrompt).toEqual(["Second base."]);
 	}, 20_000);
 });
