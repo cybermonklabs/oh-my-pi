@@ -344,3 +344,230 @@ fn eof_on_an_empty_line_exits() {
 fn ignoreeof_warns() {
 	same("setopt ignoreeof\n", |pty| keys(pty, "\x04"));
 }
+
+/// Keys typed ahead of a line the shell still runs. The keys after the
+/// accepting key go in the same write, so they wait unread while the
+/// accepted line runs (a typist faster than the shell); zsh keeps them for
+/// the next line, and the terminal, which took them in the editor's modes,
+/// does not echo them.
+fn type_ahead(pty: &mut Pty, text: &str) -> io::Result<()> {
+	pty.write(text)?;
+	pty.zle_sync(TIMEOUT)
+}
+
+#[test]
+fn keys_typed_ahead_of_a_running_line() {
+	same("", |pty| type_ahead(pty, "echo a long line of text\rprint $COLUMNS\r"));
+	same("PS2='%_> '", |pty| type_ahead(pty, "if true\rthen echo \"a\rb\"\rfi\r"));
+	same("", |pty| type_ahead(pty, "print -z echo stacked\r\r"));
+	same("bindkey '^X' accept-line\n", |pty| type_ahead(pty, "echo one\x18echo two\r"));
+}
+
+/// The same keys a key at a time, 60 ms apart ([`Pty::type_keys`]): the
+/// keys after the accepting key reach the terminal while the accepted line
+/// may still run, in the shell's modes or in the next editor's.
+fn type_as_a_typist(pty: &mut Pty, text: &str) -> io::Result<()> {
+	pty.type_keys(text, std::time::Duration::from_millis(60))?;
+	pty.zle_sync(TIMEOUT)
+}
+
+#[test]
+fn keys_typed_one_at_a_time_across_a_running_line() {
+	same("", |pty| type_as_a_typist(pty, "echo a long line of text\rprint $COLUMNS\r"));
+	same("PS2='%_> '", |pty| type_as_a_typist(pty, "if true\rthen echo \"a\rb\"\rfi\r"));
+	same("", |pty| type_as_a_typist(pty, "print -z echo stacked\r\r"));
+	same("bindkey '^X' accept-line\n", |pty| type_as_a_typist(pty, "echo one\x18echo two\r"));
+}
+
+/// What reaches the shell between `^C` at the prompt and the next line
+/// editor: how long the terminal keeps the modes that echo, and the keys
+/// that come in the same write as the `^C`. Linux only: the terminal side's
+/// modes are read through `/proc/PID/fd/0`.
+#[cfg(target_os = "linux")]
+mod ctrl_c_and_the_next_editor {
+	use std::{
+		fs, io,
+		os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+		time::{Duration, Instant},
+	};
+
+	use omp_shell::{bash::TermFlag, sys::tty};
+
+	use crate::pty_support::{Pty, Spawn, TIMEOUT, differential, have_real_zsh, wait_blocked};
+
+	/// The pause between `^C` and the next key a typist leaves, 60 ms.
+	const KEY: Duration = Duration::from_millis(60);
+
+	/// `zsh -f -i` as the other cases of this file run it, with no rc of its
+	/// own.
+	fn spawn(real: bool) -> Spawn {
+		super::spawn(real, "")
+	}
+
+	/// Source the rc file, clear the screen, and type `echo abc` (not
+	/// accepted); return once the shell blocks waiting for the next key.
+	fn start(pty: &mut Pty) -> io::Result<()> {
+		pty.wait_raw(TIMEOUT)?;
+		pty.write(". ~/.zshrc\r")?;
+		pty.read_until("RCDONE", TIMEOUT)?;
+		pty.zle_sync(TIMEOUT)?;
+		pty.write("\x0c")?;
+		pty.zle_sync(TIMEOUT)?;
+		pty.write("echo abc")?;
+		pty.zle_sync(TIMEOUT)?;
+		wait_blocked(pty.pid());
+		Ok(())
+	}
+
+	/// The terminal of shell `pid` (the pty's terminal side, whose modes are its
+	/// own on Linux, not the other side's), opened anew to read its modes.
+	fn terminal_of(pid: i32) -> io::Result<fs::File> {
+		let path = fs::read_link(format!("/proc/{pid}/fd/0"))?;
+		fs::OpenOptions::new()
+			.read(true)
+			.custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
+			.open(path)
+	}
+
+	/// After `^C` at the prompt each shell gives the terminal its own modes,
+	/// which echo, until its next line editor takes it back. That window may be
+	/// at most a typist's pause ([`KEY`]) longer in obash than in zsh: a key
+	/// typed in the window is echoed by the kernel, so a typist who types on
+	/// [`KEY`] after `^C` sees it echoed by obash and not by zsh. Measured from
+	/// the `^C` until the terminal has echo off again after it was seen on, or
+	/// until the next prompt is drawn with echo off (a window shorter than one
+	/// look). Each shell runs [`TRIALS`] sessions and its shortest window
+	/// counts: a loaded machine lengthens some windows by chance, a shell that
+	/// holds the terminal lengthens every one.
+	#[test]
+	fn ctrl_c_gives_the_terminal_back_to_the_editor_within_zshs_time() {
+		/// Sessions per shell.
+		const TRIALS: usize = 3;
+		assert!(have_real_zsh(), "no real zsh to compare with");
+		let mut windows: Vec<Duration> = Vec::new();
+		let mut run = |pty: &mut Pty| -> io::Result<()> {
+			start(pty)?;
+			let term = terminal_of(pty.pid())?;
+			let t0 = Instant::now();
+			pty.write("\x03")?;
+			let mut seen_echo = false;
+			loop {
+				let echo = tty::attrs(term.as_raw_fd())?.get(TermFlag::Echo);
+				seen_echo |= echo;
+				if !echo && (seen_echo || pty.screen().contents().matches("~ %").count() >= 2) {
+					break;
+				}
+				if t0.elapsed() > TIMEOUT {
+					return Err(io::Error::new(
+						io::ErrorKind::TimedOut,
+						"the editor did not take the terminal back",
+					));
+				}
+				std::thread::sleep(Duration::from_micros(200));
+			}
+			windows.push(t0.elapsed());
+			pty.read_some(TIMEOUT)?;
+			pty.zle_sync(TIMEOUT)?;
+			pty.write("echo $?\r")?;
+			pty.zle_sync(TIMEOUT)
+		};
+		for _ in 0..TRIALS {
+			let (ours, real) = match differential(spawn(false), spawn(true), &mut run) {
+				Ok(s) => s,
+				Err(e) => panic!("pty session failed: {e}"),
+			};
+			assert_eq!(ours, real, "obash screen:\n{ours}\n--- zsh screen:\n{real}");
+		}
+		assert_eq!(windows.len(), 2 * TRIALS, "one window per session: {windows:?}");
+		// `differential` runs obash first, then zsh.
+		let shortest = |shell: usize| windows.iter().skip(shell).step_by(2).min().copied();
+		let (ours_w, zsh_w) = (shortest(0).unwrap(), shortest(1).unwrap());
+		eprintln!("windows after ^C (obash, zsh alternating): {windows:?}");
+		assert!(
+			ours_w <= zsh_w + KEY,
+			"obash gave the terminal back to its editor {ours_w:?} after ^C at the soonest, zsh \
+			 {zsh_w:?}; every window: {windows:?}"
+		);
+	}
+
+	/// Keys that come in the same write as `^C`, after it, are kept for the
+	/// next line editor: the terminal drops only the input before the `^C`
+	/// (`ISIG` without `NOFLSH`), and they arrive while the editor's modes (no
+	/// echo) are in effect. The first key is `^@` (set-mark-command), which
+	/// changes no text: zsh 5.9 reads one key after an INT into the line it
+	/// abandons, obash none, and either way `echo $?` starts the next line.
+	#[test]
+	fn keys_after_ctrl_c_in_its_write_start_the_next_line() {
+		assert!(have_real_zsh(), "no real zsh to compare with");
+		let run = |pty: &mut Pty| -> io::Result<()> {
+			start(pty)?;
+			pty.write("\x03\x00echo $?\r")?;
+			pty.read_some(TIMEOUT)?;
+			pty.zle_sync(TIMEOUT)
+		};
+		let (ours, real) = match differential(spawn(false), spawn(true), run) {
+			Ok(s) => s,
+			Err(e) => panic!("pty session failed: {e}"),
+		};
+		assert!(ours.contains("\n130\n"), "obash did not run the keys typed with ^C:\n{ours}");
+		assert_eq!(ours, real, "obash screen:\n{ours}\n--- zsh screen:\n{real}");
+	}
+}
+
+/// The mark `PROMPT_SP` writes after output left without its newline, with
+/// `PROMPT_EOL_MARK` unset (its default, `%B%S%#%s%b`): the text and the SGR
+/// sequences from the command's output to the end of the mark, compared with
+/// the real zsh.
+#[test]
+fn prompt_sp_default_mark_and_attributes() {
+	fn mark(out: &str) -> String {
+		let from = out.find("\nx").map_or(out.len(), |i| i + 1);
+		let rest = &out[from..];
+		let rest = &rest[..rest.find('\r').unwrap_or(rest.len())];
+		let mut s = String::new();
+		let mut it = rest.chars().peekable();
+		while let Some(c) = it.next() {
+			if c == '\x1b' {
+				if it.peek() == Some(&'[') {
+					it.next();
+					let mut p = String::new();
+					for d in it.by_ref() {
+						if ('\x40'..='\x7e').contains(&d) {
+							if d == 'm' {
+								s.push('{');
+								s.push_str(&p);
+								s.push('}');
+							}
+							break;
+						}
+						p.push(d);
+					}
+				} else {
+					it.next();
+				}
+			} else if !c.is_control() && c != ' ' {
+				s.push(c);
+			}
+		}
+		s
+	}
+	if !have_real_zsh() {
+		return;
+	}
+	let run = |real: bool| -> io::Result<String> {
+		let mut pty = spawn(real, "unset PROMPT_EOL_MARK").spawn()?;
+		pty.wait_raw(TIMEOUT)?;
+		pty.write(". ~/.zshrc\r")?;
+		pty.read_until("RCDONE", TIMEOUT)?;
+		pty.zle_sync(TIMEOUT)?;
+		keys(&mut pty, "\x0c")?;
+		let start = pty.output().len();
+		keys(&mut pty, "print -n x\r")?;
+		let out = pty.output();
+		Ok(mark(out.get(start..).unwrap_or(&out)))
+	};
+	let ours = run(false).expect("obash session");
+	let real = run(true).expect("zsh session");
+	assert!(real.starts_with('x') && real.len() > 2, "zsh drew no mark after x: {real:?}");
+	assert_eq!(ours, real, "the PROMPT_SP mark differs from zsh's");
+}

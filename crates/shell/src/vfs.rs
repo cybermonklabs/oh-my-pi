@@ -691,7 +691,7 @@ struct DescriptorLimit {
 }
 
 /// Engine path → host path: a URL path as spelled (providers route it), any
-/// other path as the native filesystem names it ([`crate::sys::fs::host_path`],
+/// other path as the native filesystem names it ([`crate::sys::host_path`],
 /// where an empty path names no file and answers `NotFound`).
 fn host_path(path: &BStr) -> io::Result<Cow<'_, Path>> {
 	if crate::bash::fs::url_root_len(path).is_some() {

@@ -668,6 +668,30 @@ impl Pty {
 		}
 	}
 
+	/// Wait until the program has read every key typed so far and blocks
+	/// again ([`wait_blocked`]): the next key then reaches a reader that
+	/// waits for it, as a typist's does.
+	///
+	/// # Errors
+	///
+	/// `TimedOut` when the keys stay unread.
+	pub fn wait_keys_taken(&mut self, timeout: Duration) -> io::Result<()> {
+		let term = self.open_tty()?;
+		let deadline = Instant::now() + timeout;
+		loop {
+			self.pump()?;
+			if unread(&term)? == 0 {
+				break;
+			}
+			if Instant::now() >= deadline {
+				return Err(self.timeout("the program to read the keys"));
+			}
+			thread::sleep(Duration::from_millis(5));
+		}
+		wait_blocked(self.pid());
+		Ok(())
+	}
+
 	/// Wait until the shell has handled every key typed so far and its line
 	/// editor waits for the next one, the display up to date (needs
 	/// [`Spawn::zle_sync`] and the shell to have sourced
@@ -814,6 +838,48 @@ impl Pty {
 	/// When the group cannot be read or signalled.
 	pub fn signal_foreground(&self, signal: i32) -> io::Result<()> {
 		let pgid = tty::foreground(self.master.as_raw_fd())?;
+		// SAFETY: kill takes integer ids.
+		if unsafe { libc::kill(-pgid, signal) } == -1 {
+			return Err(io::Error::last_os_error());
+		}
+		Ok(())
+	}
+
+	/// Wait until `programs` all run, not stopped, in one process group that
+	/// is not the shell's (a job's), then send `signal` to that group: what
+	/// the line discipline does for `^Z` or `^C` once the job has the
+	/// terminal, without reading the terminal's foreground group, which
+	/// gVisor does not answer ([`foreground_group`]), and without waiting
+	/// for the shell to hand the job the terminal after `fg`.
+	///
+	/// # Errors
+	///
+	/// When the group cannot be signalled, or `TimedOut` (with the output so
+	/// far).
+	pub fn signal_job(
+		&mut self,
+		programs: &[&str],
+		signal: i32,
+		timeout: Duration,
+	) -> io::Result<()> {
+		let what = format!("{programs:?} running in a job's process group");
+		let shell = self.pid();
+		let mut group = None;
+		self.wait_processes(timeout, &what, |_, procs| {
+			let runs_all = |g: i32| {
+				programs.iter().all(|p| {
+					procs
+						.iter()
+						.any(|q| q.pgid == g && !q.stopped && q.comm == *p)
+				})
+			};
+			group = procs
+				.iter()
+				.map(|q| q.pgid)
+				.find(|&g| g != shell && runs_all(g));
+			group.is_some()
+		})?;
+		let pgid = group.ok_or_else(|| self.timeout(&what))?;
 		// SAFETY: kill takes integer ids.
 		if unsafe { libc::kill(-pgid, signal) } == -1 {
 			return Err(io::Error::last_os_error());
