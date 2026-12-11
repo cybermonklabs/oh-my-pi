@@ -1,6 +1,6 @@
 import * as fs from "node:fs/promises";
 import { type } from "@oh-my-pi/omptype";
-import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { type AgentToolResult, agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import {
 	type GeneratedImage,
 	generateImage,
@@ -25,6 +25,7 @@ import { journalCompletion } from "../session/model-usage-journal";
 import { resolveConfiguredModelTarget } from "../session/role-models";
 import { saveImagesToTemp } from "../utils/image-temp";
 import { resolveReadPath, specialFileKind } from "./path-utils";
+import { pauseHeldFetch } from "./pause-held-fetch";
 
 const IMAGE_TIMEOUT = 3 * 60 * 1000;
 const MAX_IMAGE_SIZE = 35 * 1024 * 1024;
@@ -237,6 +238,11 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 	async execute(_toolCallId, params, _onUpdate, ctx, signal) {
 		return untilAborted(signal, async () => {
 			const sessionId = ctx.sessionManager.getSessionId();
+			// The generation budget bounds the provider, not a human's `/pause`:
+			// wait a pause out before arming it. One engaged once it runs is held at
+			// the fetch below and can still expire it, failing the tool call with a
+			// timeout, as a slow provider does.
+			await agentPauseGate.dispatchHold(signal)();
 			const requestSignal = ptree.combineSignals(signal, IMAGE_TIMEOUT);
 			const effectiveSettings = ctx.settings ?? settings;
 			const registry = ctx.modelRegistry;
@@ -320,7 +326,8 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 					const started = performance.now();
 					const result = await generateImage(withRegistryHeaders(model, registry), request, {
 						apiKey: registry.resolver(carrier ?? model, sessionId),
-						fetch: ctx.fetch ?? fetch,
+						// A refusal recorded while `/pause` holds must still stop the model POST.
+						fetch: pauseHeldFetch(ctx.fetch ?? fetch, model),
 						signal: requestSignal,
 						carrier: carrier && withRegistryHeaders(carrier, registry),
 						sessionId,

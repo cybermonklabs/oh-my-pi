@@ -1325,6 +1325,8 @@ export class VibeSessionRegistry {
 		return {
 			cwd: session.cwd,
 			costGate: session.costGate,
+			cyberPolicyClosure: session.cyberPolicyClosure,
+			agentActionsScope: session.agentActionsScope,
 			agent: record.agent,
 			task: message,
 			assignment: message,
@@ -1355,6 +1357,9 @@ export class VibeSessionRegistry {
 			contextFiles: session.contextFiles,
 			noContextFiles: session.noContextFiles,
 			skills: [...(session.skills ?? [])],
+			// Parent snapshot forwarded for perf; keep the child's own
+			// resources_discover contributions mergeable (executor.ts).
+			mergeDiscoveredSkillPaths: true,
 			workspaceTree: session.workspaceTree,
 			promptTemplates: session.promptTemplates,
 			rules: session.rules,

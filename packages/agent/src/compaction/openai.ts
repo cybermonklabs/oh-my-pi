@@ -16,6 +16,7 @@
  */
 
 import { attach, create, Flag, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
+import { assertModelCallAllowed, guardModelRequest } from "@oh-my-pi/pi-ai/model-call-guard";
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "@oh-my-pi/pi-ai/utils/blob-ref";
 import { getCodexAttestationHeader } from "@oh-my-pi/pi-ai/providers/openai-codex-attestation";
 import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/providers/openai-codex-compaction";
@@ -40,6 +41,7 @@ import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages"
 import type {
 	AssistantMessage,
 	CodexCompactionContext,
+	DispatchHold,
 	FetchImpl,
 	Message,
 	Model,
@@ -55,8 +57,11 @@ import {
 	stripOpenAIResponsesOutputOnlyStatusesForReplay,
 	truncateResponseItemId,
 } from "@oh-my-pi/pi-ai/utils";
+import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
+import { armPreResponseTimeout } from "@oh-my-pi/pi-ai/utils/idle-iterator";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { withResolvedHeaders } from "@oh-my-pi/pi-ai/utils/model-headers";
+import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { isBedrockOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
 import {
 	applyCodexResidencyHeader,
@@ -66,7 +71,7 @@ import {
 	OPENAI_HEADER_VALUES,
 	OPENAI_HEADERS,
 } from "@oh-my-pi/pi-catalog/wire/codex";
-import { $env, isRecord, logger, prompt, ptree, stringifyJson, structuredCloneJSON } from "@oh-my-pi/pi-utils";
+import { $env, isRecord, logger, prompt, stringifyJson, structuredCloneJSON } from "@oh-my-pi/pi-utils";
 import { dataUrlImageSize } from "../image-tokens";
 import { Tokenizer } from "../tokenizer";
 import { appendAzureApiVersion, resolveAzureOpenAiBaseUrl } from "./azure-openai-endpoint";
@@ -923,33 +928,64 @@ export function buildOpenAiNativeHistory(
 // ============================================================================
 // Endpoint requests
 // ============================================================================
-export async function requestOpenAiRemoteCompaction(
+/**
+ * POSTs the history to OpenAI's `/responses/compact` (V1 remote compaction). It passes pi-ai's model-call
+ * checkpoint: a model a guard holds sends nothing (the call rejects with `ModelCallRefusedError`), and an
+ * error the request meets (a `cyber_policy` refusal included) reaches the guards before the caller sees it.
+ * The guards are read again right before the POST, after its waits: `prepareBedrockCompactionRequest`'s
+ * header wait and a Codex model's attestation. A Bedrock Mantle route resolves its credentials and signs
+ * inside the prepared fetch, after that read.
+ */
+export function requestOpenAiRemoteCompaction(
 	model: Model,
 	apiKey: string,
 	compactInput: Array<Record<string, unknown>>,
 	instructions: string,
 	signal?: AbortSignal,
-	opts?: {
-		fetch?: FetchImpl;
-		timeoutMs?: number;
-		sessionId?: string;
-		/**
-		 * Explicit prompt-cache identity. Feeds the Go family affinity header
-		 * (`x-opencode-session`) and the Responses body `prompt_cache_key`
-		 * under the same KDL gate as the V2 request; an absent/empty key keeps
-		 * the child conversation id.
-		 */
-		promptCacheKey?: string;
-		providerSessionState?: Map<string, ProviderSessionState>;
-		codexCompaction?: CodexCompactionContext;
-		/** Forwarded to {@link trimRemoteCompactionInputToContextWindow}. */
-		rewriteOutputs?: boolean;
-	},
+	opts?: OpenAiRemoteCompactionOptions,
 ): Promise<OpenAiRemoteCompactionResponse> {
+	return guardModelRequest(model, () =>
+		sendOpenAiRemoteCompaction(model, apiKey, compactInput, instructions, signal, opts),
+	);
+}
+
+export interface OpenAiRemoteCompactionOptions {
+	fetch?: FetchImpl;
+	timeoutMs?: number;
+	sessionId?: string;
+	/**
+	 * Explicit prompt-cache identity. Feeds the Go family affinity header
+	 * (`x-opencode-session`) and the Responses body `prompt_cache_key`
+	 * under the same KDL gate as the V2 request; an absent/empty key keeps
+	 * the child conversation id.
+	 */
+	promptCacheKey?: string;
+	providerSessionState?: Map<string, ProviderSessionState>;
+	codexCompaction?: CodexCompactionContext;
+	/** Forwarded to {@link trimRemoteCompactionInputToContextWindow}. */
+	rewriteOutputs?: boolean;
+	/** Awaited immediately before the request goes out; see `SummaryOptions.beforeDispatch`. */
+	beforeDispatch?: DispatchHold;
+}
+
+async function sendOpenAiRemoteCompaction(
+	model: Model,
+	apiKey: string,
+	compactInput: Array<Record<string, unknown>>,
+	instructions: string,
+	signal?: AbortSignal,
+	opts?: OpenAiRemoteCompactionOptions,
+): Promise<OpenAiRemoteCompactionResponse> {
+	// The model the guards judge: the caller's, before a Bedrock route swaps in its own.
+	const guardedModel = model;
 	model = await withResolvedHeaders(model, signal);
 	let fetchImpl: FetchImpl = opts?.fetch ?? fetch;
 	if (isBedrockOpenAIUrl(model.baseUrl)) {
-		({ model, apiKey, fetch: fetchImpl } = await prepareBedrockCompactionRequest(model, apiKey, opts?.fetch, signal));
+		// Bedrock's fetch signs the request on its way to the wire, so the send
+		// below is not one synchronous call: the hold rides into the transport
+		// too, which reads it again where the signed request leaves.
+		const heldFetch = transportFetch(model, opts?.fetch, opts?.beforeDispatch);
+		({ model, apiKey, fetch: fetchImpl } = await prepareBedrockCompactionRequest(model, apiKey, heldFetch, signal));
 	}
 	const endpoint = resolveOpenAiCompactEndpoint(model);
 	const requestModel = resolveOpenAiCompactModel(model);
@@ -1021,19 +1057,16 @@ export async function requestOpenAiRemoteCompaction(
 	applySessionHeader(headers, model.compat, opts?.sessionId);
 
 	// Codex endpoints require additional auth headers
+	let codexAccountId: string | undefined;
 	if (isCodexResponses) {
 		// Keep transport loading on the actual Codex request path, not compaction policy inspection.
 		const { createOpenAICodexCompatibilityMetadata } =
 			await import("@oh-my-pi/pi-ai/providers/openai-codex-responses");
-		const accountId = getCodexAccountId(apiKey);
-		if (accountId) {
-			headers[OPENAI_HEADERS.ACCOUNT_ID] = accountId;
+		codexAccountId = getCodexAccountId(apiKey);
+		if (codexAccountId) {
+			headers[OPENAI_HEADERS.ACCOUNT_ID] = codexAccountId;
 		}
 		applyCodexResidencyHeader(headers, apiKey);
-		const attestation = await getCodexAttestationHeader(accountId);
-		if (attestation) {
-			headers[OPENAI_HEADERS.ATTESTATION] = attestation;
-		}
 		headers[OPENAI_HEADERS.ORIGINATOR] = OPENAI_HEADER_VALUES.ORIGINATOR_CODEX;
 		// This compaction request sends no `service_tier`, so the hint is model-only.
 		headers[OPENAI_HEADERS.ROUTING_HINT] = codexRoutingHint(request.model, undefined);
@@ -1065,12 +1098,43 @@ export async function requestOpenAiRemoteCompaction(
 		}
 	}
 
-	const response = await fetchImpl(endpoint, {
-		method: "POST",
-		headers,
-		body: stringifyJson(isCodexResponses ? withCodexRoutingFieldsFirst(request) : request),
-		signal: ptree.combineSignals(signal, opts?.timeoutMs ?? REMOTE_COMPACTION_TIMEOUT_MS),
-	});
+	// The hold is the last step before the wire — the metadata and Bedrock
+	// signing above both await — and it ends on the caller's signal. The fetch
+	// starts in the same synchronous step as the last read of the hold's probe,
+	// so a gate that closed after the hold answered still holds it. The
+	// model-call guards are read in that step too, so a refusal recorded while
+	// the request waited (a `/pause`, the attestation) holds it.
+	//
+	// The timeout bounds the provider, not a `/pause`: armed before the hold, a
+	// pause would fail a held compaction instead of sending it on resume. It is
+	// armed at the send, and as a pre-response guard, because a transport that
+	// holds the request again — Bedrock's, which signs it on the way out —
+	// stops that clock while it holds and starts it again when the request
+	// leaves.
+	//
+	// Codex's DeviceCheck attestation is ephemeral, so it is minted after the
+	// hold answers, and again on every round a closed gate sends the request
+	// back to wait.
+	let wireHeaders = headers;
+	const response = await dispatchWhenOpen(
+		opts?.beforeDispatch,
+		signal,
+		() => {
+			assertModelCallAllowed(guardedModel);
+			return fetchImpl(endpoint, {
+				method: "POST",
+				headers: wireHeaders,
+				body: stringifyJson(isCodexResponses ? withCodexRoutingFieldsFirst(request) : request),
+				signal: armPreResponseTimeout(signal, opts?.timeoutMs ?? REMOTE_COMPACTION_TIMEOUT_MS).signal,
+			});
+		},
+		isCodexResponses
+			? async () => {
+					const attestation = await getCodexAttestationHeader(codexAccountId);
+					wireHeaders = attestation ? { ...headers, [OPENAI_HEADERS.ATTESTATION]: attestation } : headers;
+				}
+			: undefined,
+	);
 
 	if (!response.ok) {
 		const cause = await captureOpenAIHttpError(response);
@@ -1145,8 +1209,24 @@ export async function requestRemoteCompaction(
 		timeoutMs?: number;
 		model?: Model;
 		apiKey?: string;
+		beforeDispatch?: DispatchHold;
 		onPayload?: SimpleStreamOptions["onPayload"];
 	},
+): Promise<RemoteCompactionResponse> {
+	// The endpoint summarizes the session's history: with the session's model given, the request passes
+	// pi-ai's model-call checkpoint as that model's call.
+	const model = opts?.model;
+	return model
+		? guardModelRequest(model, () => postRemoteCompaction(endpoint, request, signal, opts, model))
+		: postRemoteCompaction(endpoint, request, signal, opts, undefined);
+}
+
+async function postRemoteCompaction(
+	endpoint: string,
+	request: RemoteCompactionRequest,
+	signal: AbortSignal | undefined,
+	opts: Parameters<typeof requestRemoteCompaction>[3],
+	guardedModel: Model | undefined,
 ): Promise<RemoteCompactionResponse> {
 	let endpointPath = endpoint;
 	try {
@@ -1180,26 +1260,36 @@ export async function requestRemoteCompaction(
 	const replacement = await opts?.onPayload?.(body, opts.model, signal);
 	if (replacement !== undefined) body = replacement;
 
-	const response = await (opts?.fetch ?? fetch)(endpoint, {
-		method: "POST",
-		headers,
-		body: stringifyJson(body),
-		signal: ptree.combineSignals(signal, opts?.timeoutMs ?? REMOTE_COMPACTION_TIMEOUT_MS),
+	// Held before the timeout is armed, sent in the same synchronous step as the
+	// last read of the hold's probe, and timed by a pre-response guard a
+	// holding transport stops, like the Responses request above. The model-call
+	// guards are read in that step too.
+	const response = await dispatchWhenOpen(opts?.beforeDispatch, signal, () => {
+		if (guardedModel) assertModelCallAllowed(guardedModel);
+		return (opts?.fetch ?? fetch)(endpoint, {
+			method: "POST",
+			headers,
+			body: stringifyJson(body),
+			signal: armPreResponseTimeout(signal, opts?.timeoutMs ?? REMOTE_COMPACTION_TIMEOUT_MS).signal,
+		});
 	});
 
 	if (!response.ok) {
-		const errorText = await response.text().catch(() => "");
+		// The decoded body is the cause, so a `cyber_policy` refusal the endpoint relays reaches the guards
+		// with its code.
+		const cause = await captureOpenAIHttpError(response);
 		logger.warn("Remote compaction failed", {
 			endpoint,
 			status: response.status,
 			statusText: response.statusText,
-			errorText,
+			errorText: cause.captured.bodyText ?? "",
 		});
 		throw new ProviderHttpError(
 			`Remote compaction failed (${response.status} ${response.statusText})`,
 			response.status,
 			{
 				headers: response.headers,
+				cause,
 			},
 		);
 	}

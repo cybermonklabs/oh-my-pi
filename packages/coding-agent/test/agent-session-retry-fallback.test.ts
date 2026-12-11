@@ -3128,6 +3128,28 @@ describe("AgentSession retry fallback", () => {
 		expect(requested).toEqual([MINI]);
 	});
 
+	it("keeps a startup fallback instead of restoring a primary that cannot honor the session effort ceiling", async () => {
+		const primary = "openrouter/deepseek/deepseek-v4-pro";
+		const { session, requested } = h.fallback({
+			model: MINI,
+			chains: { [primary]: [MINI] },
+			session: {
+				thinkingLevel: Effort.Low,
+				thinkingLevelCeiling: Effort.Low,
+				initialRetryFallback: {
+					role: primary,
+					originalSelector: primary,
+					originalThinkingLevel: undefined,
+				},
+			},
+		});
+
+		await turn(session, "Follow-up after the primary's credentials return");
+
+		expect(requested).toEqual([MINI]);
+		expect(sel(session.model!)).toBe(MINI);
+	});
+
 	it("accepts cached Ollama Cloud fallback selectors during startup validation", () => {
 		const models = [catalogModel({ ...OLLAMA_CLOUD, id: "deepseek-v4-pro", contextWindow: 1_000_000 })];
 		writeModelCache("ollama-cloud", Date.now(), models, true, "", path.join(h.tempDir.path(), "models.db"));

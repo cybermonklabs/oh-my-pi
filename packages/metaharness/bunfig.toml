@@ -1,3 +1,5 @@
 [test]
 # Scope-benchmark fixtures carry their own (deliberately slow or failing) suites.
 pathIgnorePatterns = ["adapters/scope/tasks/**"]
+# Marks every child a test spawns as a test child; see scripts/test-preload.ts.
+preload = ["../../scripts/test-preload.ts"]

@@ -184,6 +184,8 @@ export interface Host {
 	 * listeners hear one (a no-op natively).
 	 */
 	requestFrame(): void;
+	/** Paint now and wait until the terminal accepts that frame, bounded to 5 s. */
+	renderAccepted(): Promise<void>;
 	/**
 	 * Set the terminal's mouse reporting (the driver's `setMouse`). Turning it off also forgets
 	 * the hovered hit, whose band no report would clear anymore.
@@ -292,6 +294,7 @@ type Renderer = Pick<
 	| "extendSelection"
 	| "suspend"
 	| "requestFrame"
+	| "renderAccepted"
 > & {
 	/** Stop rendering and release the renderer (not the driver). */
 	stop(): void;
@@ -431,6 +434,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			copySelection: () => false,
 			extendSelection: () => false,
 			requestFrame: () => {},
+			renderAccepted: () => backend.accepted(),
 			async suspend(run) {
 				backend.stop(false);
 				await driver.stop();
@@ -501,6 +505,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			feature: () => false,
 			checkoutShown: () => false,
 			requestFrame: () => backend.requestRender(),
+			renderAccepted: () => driver.renderAccepted(() => backend.renderNow()),
 			setMouse(tracking) {
 				mouse = tracking;
 				driver.setMouse(tracking, options.screen?.() === "fullscreen");
@@ -558,6 +563,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 		checkoutShown: () => renderer.checkoutShown(),
 		suspend: run => renderer.suspend(run),
 		requestFrame: () => renderer.requestFrame(),
+		renderAccepted: () => renderer.renderAccepted(),
 		onFrame(listener) {
 			frameListeners.add(listener);
 			return () => frameListeners.delete(listener);

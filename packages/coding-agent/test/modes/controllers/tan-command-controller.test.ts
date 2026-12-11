@@ -161,6 +161,8 @@ function createContext(overrides: ContextOptions = {}) {
 		getEnabledToolNames: vi.fn(() => overrides.enabledToolNames ?? activeToolNames),
 		getMountedToolCommandNames: vi.fn(() => []),
 		modelRegistry: { authStorage: { marker: "auth" } },
+		// The clone must share the root's cyber-policy closure.
+		cyberPolicyClosure: { marker: "root-closure" },
 		preparedExtensions: overrides.preparedExtensions,
 		effectiveExtensionRoots: overrides.effectiveExtensionRoots,
 		extensionPaths: overrides.extensionPaths,
@@ -478,6 +480,8 @@ describe("TanCommandController", () => {
 				providerPromptCacheKey: "parent-session",
 				parentTaskPrefix: tan.harness.agentId,
 				agentDisplayName: "tan",
+				// The clone forks the transcript: the root's hold holds it, and its refusal holds the root.
+				cyberPolicyClosure: { marker: "root-closure" },
 			}),
 		);
 	});

@@ -6,6 +6,7 @@ import {
 	type AgentMessage,
 	type AgentTurnEndContext,
 	lastContextIndex,
+	agentPauseGate,
 	type MessageCountOptions,
 	resolveTelemetry,
 	type StreamFn,
@@ -4332,6 +4333,7 @@ export class SessionMaintenance {
 							? (payload, model, signal) =>
 									this.#host.extensionRunner?.emitBeforeProviderRequest(payload, model, signal)
 							: undefined,
+						beforeDispatch: agentPauseGate.dispatchHold(signal),
 						// Route every summarization HTTP request through the
 						// session's side-stream transport so the provider
 						// concurrency cap (e.g. providers.ollama-cloud.maxConcurrency)
@@ -6895,6 +6897,7 @@ export class SessionMaintenance {
 										return message;
 									},
 									onRemoteUsage: journal,
+									beforeDispatch: agentPauseGate.dispatchHold(autoCompactionSignal),
 								},
 							);
 							break;

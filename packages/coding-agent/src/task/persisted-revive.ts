@@ -15,19 +15,20 @@ import {
 } from "../config/model-resolver";
 import { formatModelRoleAlias } from "../config/model-roles";
 import type { Settings } from "../config/settings";
-import { MCPManager } from "../mcp/manager";
+import { MCPManager, type MCPManagerApi } from "../mcp/manager";
 import { initializeExtensions } from "../modes/runtime-init";
 import type { AsyncJobManagerApi } from "../async";
 import type { PreparedExtension } from "../extensibility/extensions/types";
 import { cfgDisabledExtensions, cfgSkills } from "../extensibility/settings";
 import { loadSkills, type Skill } from "../extensibility/skills";
 import type { PersistedSubagentReviverFactory } from "../registry/agent-lifecycle";
-import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { type AgentRef, AgentRegistry, bareAgentId, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { createAgentSession } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import type { ArtifactManagerApi } from "../session/artifacts";
 import type { CostGateApi } from "../session/cost-gate";
+import type { CyberPolicyClosureApi } from "../session/cyber-policy-closure";
 import { installRetryFallbackRole } from "../session/retry-fallback-chains";
 import type { AuthStorage } from "../session/auth-storage";
 import { revivePersistedPlaced } from "../thread/executor-routing";
@@ -58,7 +59,7 @@ import {
 	PerCallModelUnavailableError,
 	type PerCallModelGrants,
 } from "./model-approval";
-import { cfgTaskAgentAccountPools, taskEffortCeiling } from "./settings";
+import { cfgTaskAgentAccountPools, cfgTaskAgentIdleTtlMs, taskEffortCeiling } from "./settings";
 import type { AgentDefinition } from "./types";
 
 /**
@@ -82,6 +83,15 @@ export interface PersistedSubagentReviveContext {
 	eventBus?: EventBus;
 	/** Root-scoped observability bus the revived run's frames also publish to. */
 	subagentEventBus?: EventBus;
+	/**
+	 * MCP manager owned by the top-level session, for a host that keeps MCP per
+	 * session instead of in the process-global {@link MCPManager.instance}.
+	 * Read on every revive because the host may connect its servers after this
+	 * factory is built. Revived agents use exactly this manager, including
+	 * the host's explicit ACP server opt-ins, and never discover additional
+	 * MCP config themselves, even when it returns `undefined`.
+	 */
+	mcpManager?: () => MCPManager | undefined;
 }
 
 /**
@@ -111,6 +121,7 @@ export interface PersistedReviveSpec {
 	 */
 	readonly rootSessionId: string;
 	readonly costGate: CostGateApi;
+	readonly cyberPolicyClosure: CyberPolicyClosureApi;
 	readonly asyncJobManager: AsyncJobManagerApi | undefined;
 	/** The root's artifact manager at revive time; a revived agent adopts it. */
 	readonly artifactManager: ArtifactManagerApi | undefined;
@@ -123,6 +134,21 @@ export interface PersistedReviveSpec {
 	readonly enableLsp: boolean;
 	readonly eventBus: EventBus | undefined;
 	readonly subagentEventBus: EventBus | undefined;
+	/**
+	 * Set when the host keeps MCP per top-level session
+	 * ({@link PersistedSubagentReviveContext.mcpManager}): the revived agent uses exactly
+	 * `manager`, read on main at revive time, and never discovers MCP config itself, even
+	 * when `manager` is `undefined`.
+	 */
+	readonly hostMcp: { readonly manager: MCPManagerApi | undefined } | undefined;
+	/**
+	 * The factory that built this revive, handed to the revived agent's own extension
+	 * `agents` actions so its persisted children stay cold-revivable without a
+	 * process-global factory (ACP). Crosses to a worker as a callback into main.
+	 */
+	readonly reviverFactory: PersistedSubagentReviverFactory;
+	/** Idle TTL for agents {@link reviverFactory} cold-revives through those actions. */
+	readonly agentIdleTtlMs: number;
 }
 
 /**
@@ -177,7 +203,15 @@ export function createPersistedSubagentReviverFactory(
 	ctx: PersistedSubagentReviveContext,
 ): PersistedSubagentReviverFactory {
 	const registry = AgentRegistry.global();
-	return async ref => {
+	// ACP hosts several concurrent top-level sessions in one process, so it
+	// never installs one process-global `PersistedSubagentReviverFactory`
+	// (see main.ts's non-ACP bootstrap comment) — a cold-revived subagent's
+	// own `api.agents` actions would otherwise have no reviver for ITS OWN
+	// persisted children. Reuse this exact factory (anchored to the same
+	// ambient top-level `ctx` for every generation) so the whole persisted
+	// subtree stays cold-revivable, however deep.
+	const idleTtlMs = Math.trunc(Number(cfgTaskAgentIdleTtlMs.get(ctx.settings)) || 0);
+	const factory: PersistedSubagentReviverFactory = async ref => {
 		const sessionFile = ref.sessionFile;
 		if (!sessionFile) return undefined;
 		const peek = await SessionManager.peekSessionInit(sessionFile);
@@ -197,16 +231,26 @@ export function createPersistedSubagentReviverFactory(
 		} catch {
 			return undefined;
 		}
-		// taskDepth drives real capability gating (task-spawn allowance, memory
-		// startup, …); derive it from the persisted parent chain rather than
-		// assuming a fixed level.
+		// taskDepth drives spawn gating and startup policy. Main and the owning
+		// ACP session are roots, not subagent generations; count every other
+		// parent, including a missing intermediate ref, before the walk ends.
+		const rootAgentId = ctx.session.getAgentId?.() ?? MAIN_AGENT_ID;
 		let taskDepth = 1;
 		let parentId = ref.parentId;
 		const seen = new Set<string>();
-		while (parentId && parentId !== MAIN_AGENT_ID && !seen.has(parentId)) {
+		while (parentId && parentId !== MAIN_AGENT_ID && parentId !== rootAgentId && !seen.has(parentId)) {
 			seen.add(parentId);
 			taskDepth++;
-			parentId = registry.get(parentId)?.parentId;
+			const parentRef = registry.get(parentId);
+			// An unresolved non-root parentId is a real ancestor generation the
+			// persisted scan chose not to register (an incomplete mid-spawn stub
+			// it recursed past without adding — see
+			// registerPersistedSubagentsFromDir's `metadata.incomplete` branch),
+			// not the family root: count it before giving up, or a descendant
+			// beneath that gap undercounts its true depth and can out-spawn
+			// `task.maxRecursionDepth`.
+			if (!parentRef) break;
+			parentId = parentRef.parentId;
 		}
 		return async expectedRef => {
 			// Live root state is read per revive, so a later `/new` or cwd move is followed.
@@ -222,6 +266,7 @@ export function createPersistedSubagentReviverFactory(
 				extensionRoots: rpcSync(() => root.effectiveExtensionRoots),
 				rootSessionId: expectedRef.history?.rootSessionId ?? ctx.session.sessionManager.getSessionId(),
 				costGate: ctx.session.costGate,
+				cyberPolicyClosure: ctx.session.cyberPolicyClosure,
 				asyncJobManager: ctx.session.asyncJobManager,
 				artifactManager: ctx.session.sessionManager.getArtifactManager() ?? undefined,
 				preparedExtensions: ctx.session.preparedExtensions,
@@ -232,6 +277,9 @@ export function createPersistedSubagentReviverFactory(
 				enableLsp: ctx.enableLsp,
 				eventBus: ctx.eventBus,
 				subagentEventBus: ctx.subagentEventBus,
+				hostMcp: ctx.mcpManager ? { manager: ctx.mcpManager() } : undefined,
+				reviverFactory: factory,
+				agentIdleTtlMs: idleTtlMs,
 			};
 			// Worker mode: a revival is placed like a fresh spawn (main thread or a worker).
 			const pool = subagentWorkerPool(ctx.settings);
@@ -240,6 +288,7 @@ export function createPersistedSubagentReviverFactory(
 				: revivePersistedSubagent(spec, expectedRef);
 		};
 	};
+	return factory;
 }
 
 /**
@@ -438,7 +487,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	// A restricted persisted contract must not consult process-global MCP
 	// state: same-name MCP tools are untrusted capability sources.
 	const restrictToolNames = init.restrictToolNames === true;
-	const mcpManager = restrictToolNames ? undefined : MCPManager.instance();
+	const mcpManager = restrictToolNames ? undefined : spec.hostMcp ? spec.hostMcp.manager : MCPManager.instance();
 	// Subscribe before minting proxies so a manager change during startup is replayed on bind.
 	// The revived session reopens its own view from the grants its record kept. A record restored from
 	// its transcript has none, so that view opens from the owner's, as in a new process.
@@ -465,6 +514,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		({ session } = await createAgentSession({
 			cwd,
 			costGate: spec.costGate,
+			cyberPolicyClosure: spec.cyberPolicyClosure,
 			authStorage: spec.authStorage,
 			// Revived agents join the root session tree, so their observability
 			// frames ride the same bus the RPC/collab surfaces subscribed to.
@@ -479,7 +529,16 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			agentDisplayName: ref.displayName,
 			// `agents` rule scoping keys on the durable definition name (see `persistedAgentName`).
 			agentName: persistedAgentName(ref.displayName, init),
-			parentTaskPrefix: ref.id,
+			// `ref.id` is the AgentRegistry key, which may be a
+			// `qualifyPersistedAgentId`-disambiguated `owner/bareId` string when
+			// this id collided with an unrelated session's identically-named
+			// agent — never propagate that qualifier into descendant naming:
+			// `AgentOutputManager` nests child ids under this prefix and
+			// `runSubprocess` writes them to `path.join(artifactsDir,
+			// \`${id}.jsonl\`)`, so a slash here would write descendants below an
+			// unexpected intermediate directory that the persisted-agent scan
+			// never looks inside.
+			parentTaskPrefix: bareAgentId(ref.id, ref.parentId),
 			asyncJobManager: spec.asyncJobManager,
 			parentAgentId: ref.parentId,
 			rootSessionId: spec.rootSessionId,
@@ -513,6 +572,13 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			restrictToolNames: restrictToolNames || undefined,
 			allowRestrictedExtensionTools: spec.allowRestrictedExtensionTools,
 			requireYieldTool: usesYield(init.outputSchema),
+			// Mirrors the task executor's own internal-spawner opt-in
+			// (executor.ts, `buildSubagentSessionOptions`): `initializeExtensions`
+			// below re-runs `discoverStartupSkillPaths()` once session_start
+			// fires, and without this the merge is a no-op, silently dropping
+			// any resources_discover contribution the revived subagent's own
+			// extensions make (PR #9379 review).
+			mergeDiscoveredSkillPaths: init.skills === undefined,
 			systemPrompt: () => [...init.systemPrompt],
 			skills,
 			// Inherit current owner policy, never extension authority from a transcript.
@@ -531,7 +597,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 						preloadedCustomToolPaths: [],
 					}
 				: {
-						enableMCP: !mcpManager,
+						enableMCP: !mcpManager && !spec.hostMcp,
 						mcpManager,
 						mcpTools: mcpProxyTools.length > 0 ? mcpProxyTools : undefined,
 						mcpToolScope: mcpFollower?.scope,
@@ -584,10 +650,13 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	// touches a runtime action trips the fail-closed gate in `emitToolCall`,
 	// blocking every tool — including the hidden `yield` — in the revived
 	// agent. `session_start` also re-runs so extensions restore per-session
-	// state (issue #8824).
+	// state (issue #8824), and its `discoverStartupSkillPaths()` call now
+	// actually merges into this revive's snapshot (see
+	// `mergeDiscoveredSkillPaths` above).
 	await initializeExtensions(session, {
 		reportSendError: (action, err) => logger.error("Extension send failed", { action, error: err.message }),
 		reportRuntimeError: err => logger.error("Extension error", { path: err.extensionPath, error: err.error }),
+		agentActionsScope: { reviverFactory: spec.reviverFactory, idleTtlMs: spec.agentIdleTtlMs },
 	});
 	await replayRevivedAgentStart(session);
 	// Cold revives must drive registry status themselves — createAgentSession

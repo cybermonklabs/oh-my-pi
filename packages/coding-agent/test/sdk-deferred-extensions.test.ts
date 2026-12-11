@@ -3,7 +3,7 @@
  * gates the first request on them. Pins which sources may defer, and that a deferred source ends up as live as an
  * eagerly loaded one.
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
@@ -12,6 +12,7 @@ import {
 	recordStartupVerdicts,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/startup-deferral";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
@@ -40,6 +41,7 @@ describe("startup-deferred extensions", () => {
 		kit = new LeanSessionKit("@omp-deferred-ext-");
 	});
 	afterEach(async () => {
+		vi.restoreAllMocks();
 		AgentStorage.close();
 		await kit[Symbol.asyncDispose]();
 	});
@@ -110,5 +112,65 @@ describe("startup-deferred extensions", () => {
 		expect(fs.readFileSync(logPath, "utf8")).toBe("eager\ndeferred\n");
 		// Subagents and forks inherit the deferred source like an eager one.
 		expect(session.extensionPaths).toContain(deferredPath);
+	});
+
+	it("discovers deferred skill paths before dispatching startup sends, without replaying eager handlers", async () => {
+		const log = kit.dir.join("resources.log");
+		const skills = kit.dir.join("contributed");
+		await Bun.write(
+			kit.dir.join("contributed", "deferred-skill", "SKILL.md"),
+			"---\nname: deferred-skill\ndescription: Discovered after the composer starts.\n---\nBody\n",
+		);
+		await Bun.write(
+			kit.dir.join("contributed", "visible-skill", "SKILL.md"),
+			"---\nname: visible-skill\ndescription: A visible discovered skill.\n---\nBody\n",
+		);
+		const eager = extension(
+			"eager-resources.ts",
+			`
+			pi.on("resources_discover", event => {
+				require("node:fs").appendFileSync(${JSON.stringify(log)}, "eager:" + event.reason + "\\n");
+			});`,
+		);
+		const deferred = extension(
+			"deferred-resources.ts",
+			`
+			pi.on("session_start", () => {
+				pi.sendMessage({ customType: "deferred-ready", content: "ready", display: true }, { triggerTurn: false });
+			});
+			pi.on("resources_discover", event => {
+				require("node:fs").appendFileSync(${JSON.stringify(log)}, "deferred:" + event.reason + "\\n");
+				return { skillPaths: [${JSON.stringify(skills)}] };
+			});`,
+		);
+		const eventBus = new EventBus();
+		const session = await kit.start({
+			disableExtensionDiscovery: undefined,
+			preloadedExtensions: await loadExtensions([eager], kit.dir.path(), eventBus),
+			deferredExtensionPaths: [deferred],
+			mergeDiscoveredSkillPaths: true,
+			inheritedHiddenSkillNames: ["deferred-skill"],
+			eventBus,
+			rules: [],
+			preloadedCustomToolPaths: [],
+			toolNames: ["read"],
+		});
+		await initializeExtensions(session, { reportSendError: () => {}, reportRuntimeError: () => {} });
+		const send = session.sendCustomMessage.bind(session);
+		const visibleAtSend: boolean[] = [];
+		const sent = Promise.withResolvers<void>();
+		vi.spyOn(session, "sendCustomMessage").mockImplementation(async (...args) => {
+			visibleAtSend.push(session.skills.some(skill => skill.name === "deferred-skill"));
+			const result = await send(...args);
+			sent.resolve();
+			return result;
+		});
+		await session.loadDeferredExtensions();
+		await sent.promise;
+		expect(visibleAtSend).toEqual([true]);
+		expect(await Bun.file(log).text()).toBe("eager:startup\ndeferred:startup\n");
+		const systemPrompt = session.systemPrompt.join("\n");
+		expect(systemPrompt).toContain("visible-skill");
+		expect(systemPrompt).not.toContain("deferred-skill");
 	});
 });

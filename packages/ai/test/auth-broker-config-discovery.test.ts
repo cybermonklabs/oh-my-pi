@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import * as path from "node:path";
-import { discoverAuthStorage, loadAuthAccountPolicyConfig, resolveAuthBrokerConfig } from "@oh-my-pi/pi-ai/auth-broker";
+import {
+	allowAuthBrokerForTests,
+	discoverAuthStorage,
+	loadAuthAccountPolicyConfig,
+	resolveAuthBrokerConfig,
+} from "@oh-my-pi/pi-ai/auth-broker";
 import { writeAuthBrokerSnapshotCache } from "@oh-my-pi/pi-ai/auth-broker/snapshot-cache";
 import { type AuthAccountPolicies, DEFAULT_USAGE_RESERVE_PCT } from "@oh-my-pi/pi-ai/auth-storage";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
@@ -46,6 +51,8 @@ describe("resolveAuthBrokerConfig config discovery", () => {
 	});
 
 	test("reads config.yaml when config.yml is absent and prefers config.yml when both exist", async () => {
+		using _yamlBroker = allowAuthBrokerForTests("https://a.example");
+		using _ymlBroker = allowAuthBrokerForTests("https://b.example");
 		await Bun.write(path.join(agentDir, "config.yaml"), "auth.broker.url: https://a.example\nauth.broker.token: a\n");
 		expect(await resolveAuthBrokerConfig({ agentDir })).toEqual({ url: "https://a.example", token: "a" });
 		await writeConfig("auth.broker.url: https://b.example\nauth.broker.token: b\n");
@@ -53,6 +60,7 @@ describe("resolveAuthBrokerConfig config discovery", () => {
 	});
 
 	test("shares one main config read across broker resolution, policies and encryption", async () => {
+		using _declared = allowAuthBrokerForTests("https://unused.example");
 		await writeConfig(
 			JSON.stringify({
 				auth: {
@@ -77,6 +85,7 @@ describe("resolveAuthBrokerConfig config discovery", () => {
 	});
 
 	test("never evaluates configured values masked by env", async () => {
+		using _declared = allowAuthBrokerForTests("https://resolved.example");
 		await withEnv({ OMP_AUTH_BROKER_TOKEN: "env-token" }, async () => {
 			const resolver = vi.fn(async (_config: string) => "https://resolved.example");
 			const persistedSettings = { url: "!url", token: "!must-not-run" };
@@ -100,9 +109,23 @@ describe("resolveAuthBrokerConfig config discovery", () => {
 	});
 
 	test.each(["", "# nothing configured yet\n"])("treats config.yml %j as no configuration", async content => {
+		using _declared = allowAuthBrokerForTests("https://unused.example");
 		await writeConfig(content);
 		expect(await resolveAuthBrokerConfig({ agentDir })).toBeNull();
 		expect(await loadAuthAccountPolicyConfig({ agentDir })).toEqual(EMPTY_POLICY_CONFIG);
+	});
+
+	test("keeps a broker declared while another declaration of it is withdrawn", async () => {
+		const url = "https://nested-broker.example";
+		using _outer = allowAuthBrokerForTests(url);
+		const inner = allowAuthBrokerForTests(url);
+		inner[Symbol.dispose]();
+		// Withdrawing the same declaration twice withdraws it once.
+		inner[Symbol.dispose]();
+		const env = { OMP_AUTH_BROKER_URL: url, OMP_AUTH_BROKER_TOKEN: "nested-token" };
+		await withEnv(env, async () => {
+			await expect(resolveAuthBrokerConfig({ agentDir })).resolves.toEqual({ url, token: "nested-token" });
+		});
 	});
 
 	test("strictly validates effective policy overrides without parsing superseded main-config values", async () => {
@@ -190,6 +213,7 @@ describe("resolveAuthBrokerConfig config discovery", () => {
 				],
 			},
 		});
+		using _declared = allowAuthBrokerForTests(url);
 		await withEnv({ OMP_AUTH_BROKER_URL: url, OMP_AUTH_BROKER_TOKEN: token }, async () => {
 			const storage = await discoverAuthStorage({ agentDir, cachePath });
 			try {
@@ -207,6 +231,8 @@ describe("resolveAuthBrokerConfig config discovery", () => {
 			OMP_AUTH_BROKER_TOKEN: "test-token",
 			OMP_AUTH_BROKER_ACCOUNT_POOL_FILE: poolPath,
 		};
+
+		using _broker = allowAuthBrokerForTests(brokerEnv.OMP_AUTH_BROKER_URL);
 		await withEnv(brokerEnv, async () => {
 			await expect(discoverAuthStorage({ agentDir })).rejects.toThrow(
 				"Unable to read OMP_AUTH_BROKER_ACCOUNT_POOL_FILE",

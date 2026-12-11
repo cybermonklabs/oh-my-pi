@@ -70,18 +70,24 @@ async function runPauseScreen(ctx: InteractiveModeContext): Promise<void> {
 		});
 		const timer = setInterval(() => work.set(pauseWorkStatus(ctx.session)), PAUSE_WORK_POLL_MS);
 		const resumed = Promise.withResolvers<void>();
-		await presentFullscreen(ctx.shell, () => ({
-			view: () =>
-				PauseScreen({
-					sessionName: ctx.sessionName,
-					since: () => startedAt,
-					work,
-					onResume: () => resumed.resolve(),
-				}),
-			sheet: PAUSE_SHEET,
-			done: resumed.promise,
-			dispose: () => clearInterval(timer),
-		}));
+		try {
+			await presentFullscreen(ctx.shell, () => ({
+				view: () =>
+					PauseScreen({
+						sessionName: ctx.sessionName,
+						since: () => startedAt,
+						work,
+						onResume: () => resumed.resolve(),
+					}),
+				sheet: PAUSE_SHEET,
+				done: resumed.promise,
+				dispose: () => clearInterval(timer),
+			}));
+		} finally {
+			// Closing the sheet schedules a frame. Keep agents held until the
+			// terminal has taken that dismissal, including when teardown threw.
+			await ctx.shell.host?.renderAccepted();
+		}
 	} finally {
 		const heldMs = agentPauseGate.resume();
 		if (heldMs !== undefined) {

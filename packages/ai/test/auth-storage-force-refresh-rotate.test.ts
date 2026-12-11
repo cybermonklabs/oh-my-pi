@@ -382,7 +382,6 @@ describe("AuthStorage forceRefresh + rotateSessionCredential", () => {
 	// to the provider's own retry layer and must not burn a sibling via the usage-limit block window.
 	test.each<[string, "block" | "usage" | "ignore", Error]>([
 		["401", "block", authError()],
-		["cyber policy", "block", new Error(CYBER_POLICY_MESSAGE)],
 		["usage limit", "usage", usageLimitError()],
 		["structured quota code", "usage", new ProviderHttpError("Generic failure", 401, { code: "insufficient_quota" })],
 		["xAI credits 403", "usage", statusError(XAI_CREDITS_MESSAGE, 403)],
@@ -410,6 +409,29 @@ describe("AuthStorage forceRefresh + rotateSessionCredential", () => {
 		}
 	});
 
+	test("rotateSessionCredential(cyber policy) neither blocks the account nor rotates", async () => {
+		registerProvider();
+		await seed(["acc-A", "acc-B"]);
+		const first = await auth.keys.get(PROVIDER, "cyber-policy");
+		const markReached = vi.spyOn(auth.limits, "markReached");
+		const rows = auth.credentials.list(PROVIDER);
+		// The refusal judges the request's content: another account would get the same content, and
+		// a sent copy is one more refusal on the organization's record.
+		for (const error of [
+			new Error(CYBER_POLICY_MESSAGE),
+			new ProviderHttpError("This content was flagged for possible cybersecurity risk.", 403, {
+				code: "cyber_policy",
+			}),
+		]) {
+			const rotated = await auth.limits.rotate(PROVIDER, "cyber-policy", { error });
+			expect(rotated).toEqual({ switched: false });
+		}
+
+		expect(markReached).not.toHaveBeenCalled();
+		expect(auth.blocks.list(rows.map(row => row.id))).toEqual([]);
+		expect(await auth.keys.get(PROVIDER, "cyber-policy")).toBe(first);
+	});
+
 	test.each(
 		[false, true].flatMap(usageLimit => [undefined, false].map(waitForSibling => ({ usageLimit, waitForSibling }))),
 	)(
@@ -431,7 +453,12 @@ describe("AuthStorage forceRefresh + rotateSessionCredential", () => {
 			expect(await auth.keys.get(PROVIDER, sessionId)).toBe("denied-B");
 
 			const rotation = await auth.limits.rotate(PROVIDER, sessionId, {
-				error: usageLimit ? usageLimitError() : "flagged for possible cybersecurity risk. (code=cyber_policy)",
+				// An account-scoped denial a sibling account may not share (a cyber-policy refusal no longer is one).
+				error: usageLimit
+					? usageLimitError()
+					: new ProviderHttpError("OAuth authentication is currently not allowed for this organization.", 403, {
+							code: "oauth_not_allowed_for_organization",
+						}),
 				waitForSibling,
 			});
 

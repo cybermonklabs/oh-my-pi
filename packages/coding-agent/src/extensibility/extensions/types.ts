@@ -107,7 +107,7 @@ import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
 import type { LoopLimitConfig } from "../../modes/loop-limit";
 import type { MemoryRuntimeContext } from "../../memory-backend";
 import type { AsyncJobSnapshot, SendUserMessageOptions } from "../../session/agent-session";
-import type { EphemeralTurnOptions, EphemeralTurnResult } from "../../session/agent-session-types";
+import type { EphemeralTurnOptions, EphemeralTurnResult, InputOrigin } from "../../session/agent-session-types";
 import type { CompactMode } from "../../session/compact-modes";
 import type { CustomMessagePayload } from "../../session/messages";
 import type { ReadonlySessionManager, SessionManager } from "../../session/session-manager";
@@ -626,6 +626,11 @@ export interface CompactOptions {
 	 * skipped, so the switch does not land on a placeholder summary.
 	 */
 	readerModel?: Model;
+	/**
+	 * `"outside"` when a person (`/compact` typed) or an RPC client asked for this compaction: it ends the
+	 * session's cyber-policy hold like a prompt from outside does. Unset for compactions the session starts.
+	 */
+	origin?: InputOrigin;
 }
 
 /**
@@ -922,11 +927,18 @@ export interface ExtensionContext {
 	 * `input.role` selects an approval's execution tier, matched against `plan_review_requested`'s
 	 * `tiers` by role name; without it the approval runs on the tier selected in the
 	 * overlay's model slider. `role` applies only to approvals (`execute`, `compact`, `keep`).
+	 * Pass `input.origin: "outside"` only when the answer relays a person's pick: then the approval or
+	 * refinement it starts ends the session's `cyber_policy` hold, as a pick in the review does. An
+	 * extension's own answer leaves it unset and keeps the hold.
 	 * False when that review is not open, the choice is disabled (with `input.role`, on that tier) or
 	 * missing its feedback, `input.role` names no selectable tier or accompanies a non-approval choice,
 	 * or the mode has no plan review.
 	 */
-	resolvePlanReview(reviewId: string, choice: PlanReviewChoice, input?: { feedback?: string; role?: string }): boolean;
+	resolvePlanReview(
+		reviewId: string,
+		choice: PlanReviewChoice,
+		input?: { feedback?: string; role?: string; origin?: InputOrigin },
+	): boolean;
 	/**
 	 * The open interactive plan review still awaiting an answer, as `plan_review_requested` reported it
 	 * with `options` re-measured for the currently selected tier, or `undefined`. Lets an extension that
@@ -2019,6 +2031,57 @@ export type ExtensionServiceTier<Family extends ServiceTierFamily> = Family exte
 		? "flex" | "priority"
 		: ServiceTier;
 
+/** An agent registry entry visible to an extension. */
+export interface ExtensionAgentInfo {
+	/**
+	 * Registry id. Usually the agent's name; when that name is already
+	 * registered to another agent (another session's in this process, or this
+	 * session's own from an earlier transcript), the agent is registered under
+	 * a qualified id (`<parent id>/<name>`) instead. Further collisions use
+	 * `<parent id>/<ordinal>/<name>` without changing existing ids or filenames.
+	 */
+	id: string;
+	status: "running" | "idle" | "parked" | "aborted";
+	kind: "main" | "sub" | "advisor";
+	sessionFile?: string;
+}
+
+/**
+ * Named registry agents available to an extension, scoped to the calling
+ * session: its own agent and that agent's registry descendants, including
+ * persisted children of the session's earlier transcripts (after `/new` or
+ * `ctx.switchSession()`). Agents of other sessions in the same process (ACP
+ * hosts several) are never visible, whatever id is passed.
+ */
+export interface ExtensionAgentsApi {
+	/** Snapshot of the agents visible to this session. */
+	list(): ExtensionAgentInfo[];
+	/**
+	 * Look up a visible agent by registry id or by name. A name resolves to
+	 * this session's own agent even when it is registered under a qualified
+	 * id, preferring the one backed by the session's current transcript over a
+	 * same-named agent from an earlier transcript. Returns `undefined` when no
+	 * visible agent matches.
+	 */
+	get(id: string): ExtensionAgentInfo | undefined;
+	/**
+	 * Revive a parked, idle or killed (`aborted`) agent to a live session, resolving `id` as {@link get}
+	 * does (preferring agents under `parentSessionFile` when that is this
+	 * session's own transcript). When `parentSessionFile` is this session's own
+	 * current transcript and `id` resolves to no visible agent, or only to one
+	 * from an earlier transcript, first rescan the persisted subagent
+	 * transcripts under it. Another session's transcript is never scanned.
+	 * Resolves when the agent is live; rejects when the agent is not visible to
+	 * this session, or with the underlying error if no ref or reviver exists.
+	 */
+	ensureLive(id: string, options?: { parentSessionFile?: string }): Promise<ExtensionAgentInfo>;
+	/**
+	 * Deliver a follow-up turn to a visible live/revivable agent, resolved as
+	 * {@link get} does, without going through the hub UI.
+	 */
+	prompt(id: string, text: string, options?: { deliverAs?: "steer" | "followUp" }): Promise<void>;
+}
+
 /**
  * What holds a keyboard chord, as reported by {@link ExtensionAPI.getShortcutConflict}.
  *
@@ -2057,6 +2120,9 @@ export interface ExtensionAPI {
 
 	/** Injected pi-coding-agent exports for accessing SDK utilities */
 	pi: typeof PiCodingAgent;
+
+	/** Named registry agents visible to this session. */
+	agents: ExtensionAgentsApi;
 
 	// =========================================================================
 	// Event Subscription
@@ -2344,15 +2410,24 @@ export interface ExtensionAPI {
 	 * `deliverAs: "aside"` injects the message at the next agent step boundary without interrupting
 	 * the in-flight tool batch; when the session is idle it starts a turn regardless of `triggerTurn`
 	 * (plan mode folds it into context instead).
+	 *
+	 * `origin: "outside"` marks a message that relays input from outside the session (a person, or a
+	 * harness on their behalf); only such a message ends the session's cyber-policy closure. Unset, the
+	 * message counts as made inside the session. An omp without the option ignores it.
 	 */
 	sendMessage<T = unknown>(
 		message: CustomMessagePayload<T>,
-		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" },
+		options?: {
+			triggerTurn?: boolean;
+			deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
+			origin?: InputOrigin;
+		},
 	): void;
 
 	/** Send a user prompt: idle starts a turn; streaming queues as steer unless deliverAs is set.
 	 *  `deliverAs: "aside"` injects at the next step boundary without interrupting the in-flight tool
 	 *  batch while streaming, except that it ends a running interruptible `wait`; idle still starts a turn.
+	 *  `origin: "outside"` marks input relayed from outside the session (see {@link sendMessage}).
 	 *  Rejects with `PromptDroppedError` if the message was not admitted (e.g. abort or cost cap). */
 	sendUserMessage(content: string | (TextContent | ImageContent)[], options?: SendUserMessageOptions): Promise<void>;
 
@@ -2617,7 +2692,7 @@ export type SendMessageHandler = <T = unknown>(
 	 * `deliverAs: "aside"` injects at the next step boundary without interrupting the in-flight
 	 * tool batch, except that it ends a running interruptible `wait`; idle starts a turn regardless of `triggerTurn` (plan mode folds into context).
 	 */
-	options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" },
+	options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside"; origin?: InputOrigin },
 ) => void;
 
 /** `deliverAs: "aside"` injects at the next step boundary without interrupting the in-flight tool
@@ -2628,6 +2703,21 @@ export type SendUserMessageHandler = (
 ) => Promise<void>;
 
 export type AppendEntryHandler = <T = unknown>(customType: string, data?: T) => void;
+
+export type AgentsListHandler = () => ExtensionAgentInfo[];
+
+export type AgentsGetHandler = (id: string) => ExtensionAgentInfo | undefined;
+
+export type AgentsEnsureLiveHandler = (
+	id: string,
+	options?: { parentSessionFile?: string },
+) => Promise<ExtensionAgentInfo>;
+
+export type AgentsPromptHandler = (
+	id: string,
+	text: string,
+	options?: { deliverAs?: "steer" | "followUp" },
+) => Promise<void>;
 
 export type GetActiveToolsHandler = () => string[];
 
@@ -2665,6 +2755,10 @@ export interface ExtensionActions {
 	sendMessage: SendMessageHandler;
 	sendUserMessage: SendUserMessageHandler;
 	appendEntry: AppendEntryHandler;
+	agentsList?: AgentsListHandler;
+	agentsGet?: AgentsGetHandler;
+	agentsEnsureLive?: AgentsEnsureLiveHandler;
+	agentsPrompt?: AgentsPromptHandler;
 	setLabel: (targetId: string, label: string | undefined) => void;
 	getActiveTools: GetActiveToolsHandler;
 	getAllTools: GetAllToolsHandler;
@@ -2689,7 +2783,7 @@ export interface ExtensionContextActions {
 	resolvePlanReview?: (
 		reviewId: string,
 		choice: PlanReviewChoice,
-		input?: { feedback?: string; role?: string },
+		input?: { feedback?: string; role?: string; origin?: InputOrigin },
 	) => boolean;
 	getPendingPlanReview?: () => PlanReviewRequestedEvent | undefined;
 	openPlanReview?: () => Promise<boolean>;
@@ -2724,6 +2818,10 @@ export interface ExtensionCommandContextActions {
 /** Full runtime = state + actions, including host-compatible service-tier fallbacks. */
 export interface ExtensionRuntime extends ExtensionRuntimeState, ExtensionActions {
 	getServiceTiers: GetServiceTiersHandler;
+	agentsList: AgentsListHandler;
+	agentsGet: AgentsGetHandler;
+	agentsEnsureLive: AgentsEnsureLiveHandler;
+	agentsPrompt: AgentsPromptHandler;
 	setServiceTier: SetServiceTierHandler;
 }
 

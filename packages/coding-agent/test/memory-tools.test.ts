@@ -208,6 +208,9 @@ function hostSession(options: HostSessionOptions = {}): never {
 			options.listeners?.add(listener);
 			return () => options.listeners?.delete(listener);
 		},
+		// A state the backend installs binds its `/pause` holds to the session's disposal.
+		isDisposed: false,
+		addDisposer: () => {},
 	};
 	return session as never;
 }

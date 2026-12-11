@@ -30,6 +30,8 @@ import * as piNatives from "@oh-my-pi/pi-natives";
 import { $which, removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 import { isShellTrace } from "@oh-my-pi/pi-wire";
 
+import { withoutAmbientShellPrefix } from "./helpers/ambient-shell-prefix";
+
 // Schema default for `tools.artifactHeadBytes` (20 KB) used by the output sink.
 const ARTIFACT_HEAD_BYTES_DEFAULT = 20 * 1024;
 const PNG = (data: string): ImageContent => ({ type: "image", mimeType: "image/png", data });
@@ -149,6 +151,8 @@ function savedImagePaths(output: string): string[] {
 		.filter(line => line.startsWith("Image saved: "))
 		.map(line => line.slice("Image saved: ".length));
 }
+// Several cases route the native `Shell.run` by the exact command it receives, which a prefix rewrites.
+withoutAmbientShellPrefix();
 
 describe("executeBash", () => {
 	let tempDir: string;

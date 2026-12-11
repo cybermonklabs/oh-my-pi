@@ -62,7 +62,7 @@ export type MnemopiStoreApi = {
 	/** Liveness probe for `omp --smoke-test`. */
 	ping: RpcMethod<[], "pong">;
 	/** Opens a bank; the result arrives on main as a {@link MnemopiBankProtocol} proxy. */
-	open: RpcMethod<[options: MnemopiOptions], object>;
+	open: RpcMethod<[options: MnemopiOptions, isDispatchClosed?: () => boolean], object>;
 };
 
 /** Main serves nothing by name; the worker reaches main only through callbacks passed in bank options. */
@@ -76,7 +76,7 @@ export type MnemopiBankProtocol = {
 	forget: RpcMethod<[id: string], boolean>;
 	invalidate: RpcMethod<[id: string, replacementId: string | null], boolean>;
 	recallEnhanced: RpcMethod<[query: string, limit: number, options: MnemopiRecallOptions], RecallResult[]>;
-	embedQuery: RpcMethod<[query: string], number[] | null>;
+	embedQuery: RpcMethod<[query: string, signal?: AbortSignal], number[] | null>;
 	formatContext: RpcMethod<[results: readonly RecallResult[], format: "bullet" | "json"], string>;
 	getStats: RpcMethod<[], MemoryFacadeStats>;
 	retentionCursorRows: RpcMethod<[sessionId: string], MnemopiRetentionCursorRow[]>;

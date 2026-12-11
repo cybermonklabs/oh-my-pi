@@ -2154,7 +2154,7 @@ export class CommandController {
 		customInstructions?: string,
 		mode?: CompactMode,
 		beforeFlush?: (outcome: CompactionOutcome) => void | Promise<void>,
-		options?: Pick<CompactOptions, "internalGuidance" | "readerModel">,
+		options?: Pick<CompactOptions, "internalGuidance" | "readerModel" | "origin">,
 	): Promise<CompactionOutcome> {
 		const entries = this.ctx.sessionManager.getEntries();
 		const messageCount = entries.filter(e => e.type === "message").length;
@@ -2179,9 +2179,17 @@ export class CommandController {
 				beforeFlush,
 				mode,
 				options.readerModel,
+				options.origin,
 			);
 		}
-		return this.executeCompaction(customInstructions, false, beforeFlush, mode, options?.readerModel);
+		return this.executeCompaction(
+			customInstructions,
+			false,
+			beforeFlush,
+			mode,
+			options?.readerModel,
+			options?.origin,
+		);
 	}
 
 	/**
@@ -2253,9 +2261,15 @@ export class CommandController {
 		// `executeCompaction` calls the hook right before it flushes the queue; "Nothing to compact"
 		// returns before both, so the held follow-ups are released here instead.
 		let compactionFlushes = false;
-		await this.handleCompactCommand(request.instructions, request.mode, () => {
-			compactionFlushes = true;
-		});
+		// A person's `/compact`, queued for the next yield: input from outside the session.
+		await this.handleCompactCommand(
+			request.instructions,
+			request.mode,
+			() => {
+				compactionFlushes = true;
+			},
+			{ origin: "outside" },
+		);
 		if (!compactionFlushes) await this.ctx.flushCompactionQueue({ willRetry: false });
 	}
 
@@ -2297,14 +2311,22 @@ export class CommandController {
 		beforeFlush?: (outcome: CompactionOutcome) => void | Promise<void>,
 		mode?: CompactMode,
 		readerModel?: Model,
+		/**
+		 * `"outside"` only from a person's action (`/compact`, a queued `/compact`, a model switch, plan
+		 * approve-and-compact): it ends the session's cyber-policy hold. A `/loop` compaction passes none,
+		 * and an extension's `ctx.compact()` keeps its own `CompactOptions.origin`.
+		 */
+		origin?: CompactOptions["origin"],
 	): Promise<CompactionOutcome> {
 		const instructions = typeof customInstructionsOrOptions === "string" ? customInstructionsOrOptions : undefined;
 		const baseOptions = typeof customInstructionsOrOptions === "object" ? customInstructionsOrOptions : undefined;
 		const effectiveMode = mode ?? baseOptions?.mode;
-		const options =
-			baseOptions || effectiveMode || readerModel
-				? { ...baseOptions, mode: effectiveMode, readerModel: readerModel ?? baseOptions?.readerModel }
-				: undefined;
+		const options = {
+			...baseOptions,
+			...(effectiveMode ? { mode: effectiveMode } : {}),
+			...(readerModel ? { readerModel } : {}),
+			...(origin ? { origin } : {}),
+		};
 		const session = this.ctx.session;
 		const background = effectiveMode !== undefined && findCompactMode(effectiveMode)?.background === true;
 		if (session.isBackgroundCompacting || (background && session.isCompacting)) {

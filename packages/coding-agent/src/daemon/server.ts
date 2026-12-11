@@ -4,6 +4,7 @@
  * raw tunnels after `attach`, board/completion fan-out, a local touch broker,
  * idle exit, and in-place re-exec into a newer client's build on `upgrade`.
  */
+import type { Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import { execReplace, FileLock, type IpcConnection, IpcServer, TouchBroker } from "@oh-my-pi/pi-natives";
 import { errorMessage, isEnoent, isRecord, logger, postmortem, setProcessName } from "@oh-my-pi/pi-utils";
@@ -173,6 +174,13 @@ class Daemon {
 	readonly #store: DaemonStore;
 	readonly #units: UnitTable;
 	readonly #idleExitGraceMs: number;
+	readonly #runtimeDir: string;
+	readonly #runtimeIdentity: Stats;
+	readonly #scopeEndpoint: string | undefined;
+	readonly #startupAbort = new AbortController();
+	#startingUnits: Promise<void> | undefined;
+	#listening: Promise<void> | undefined;
+	#scopeTimer: NodeJS.Timeout | undefined;
 	readonly #startedAt = Date.now();
 	readonly #connections = new Set<DaemonConnection>();
 	readonly #finished = Promise.withResolvers<void>();
@@ -190,11 +198,17 @@ class Daemon {
 		resumed: boolean,
 		leaseGraceMs: number,
 		idleExitGraceMs: number,
+		runtimeIdentity: Stats,
 	) {
 		this.#token = token;
 		this.#lock = lock;
 		this.#store = store;
 		this.#idleExitGraceMs = idleExitGraceMs;
+		this.#runtimeDir = daemonDir();
+		this.#runtimeIdentity = runtimeIdentity;
+		this.#scopeEndpoint = daemonTcpAddress() ? undefined : daemonEndpoint();
+		// Startup can fail before its caller reaches `finished`.
+		this.#finished.promise.catch(() => {});
 		this.#units = new UnitTable({
 			store,
 			modules: DAEMON_MODULES,
@@ -206,9 +220,15 @@ class Daemon {
 
 	/** Start the units and listen; rejects when the daemon cannot serve. */
 	async start(): Promise<void> {
-		await this.#units.start();
-		await this.#listen();
-		this.#scheduleIdleExit();
+		this.#startingUnits = this.#units.start(this.#startupAbort.signal);
+		await this.#startingUnits;
+		if (this.#closing) return;
+		this.#listening = this.#listen();
+		await this.#listening;
+		if (!this.#closing) {
+			this.#watchScope();
+			this.#scheduleIdleExit();
+		}
 	}
 
 	/** Settles once the daemon has shut down or replaced itself. */
@@ -219,11 +239,22 @@ class Daemon {
 	async #listen(): Promise<void> {
 		const tcp = daemonTcpAddress();
 		// A successful control handshake also signals that the local touch endpoint is ready.
-		this.#touch = await TouchBroker.listen(daemonTouchEndpoint(), this.#token, () => this.#scheduleIdleExit());
+		if (this.#closing) return;
+		const touch = await TouchBroker.listen(daemonTouchEndpoint(), this.#token, () => this.#scheduleIdleExit());
+		if (this.#closing) {
+			await touch.close();
+			return;
+		}
+		this.#touch = touch;
 		const accept = (connection: IpcConnection): void => this.#accept(connection);
-		this.#server = tcp
+		const server = tcp
 			? await IpcServer.listenTcp(tcp.host, tcp.port, LISTEN_OPTIONS, accept)
 			: await IpcServer.listen(daemonEndpoint(), LISTEN_OPTIONS, accept);
+		if (this.#closing) {
+			await server.close();
+			return;
+		}
+		this.#server = server;
 		logger.debug("omp daemon listening", { pid: process.pid, build: daemonBuildId(), tcp });
 	}
 
@@ -231,32 +262,62 @@ class Daemon {
 	shutdown(): Promise<void> {
 		this.#shutdown ??= (async () => {
 			this.#closing = true;
-			this.#touch?.stopAccepting();
+			this.#startupAbort.abort();
+			clearInterval(this.#scopeTimer);
+			this.#scopeTimer = undefined;
 			clearTimeout(this.#idleTimer);
 			this.#idleTimer = undefined;
+			await this.#startingUnits?.catch(() => {});
+			await this.#listening?.catch(() => {});
+			this.#touch?.stopAccepting();
+			const errors: unknown[] = [];
 			try {
 				await this.#units.shutdown();
 			} catch (error) {
-				logger.error("Daemon unit shutdown failed", { error: errorMessage(error) });
+				errors.push(error);
 			}
-			await this.#closeTransport();
-			this.#store.close();
-			this.#lock.release();
+			try {
+				await this.#closeTransport();
+			} catch (error) {
+				errors.push(error);
+			}
+			try {
+				this.#store.close();
+			} catch (error) {
+				errors.push(error);
+			}
+			try {
+				this.#lock.release();
+			} catch (error) {
+				errors.push(error);
+			}
+			if (errors.length > 0) {
+				const error = errors.length === 1 ? errors[0] : new AggregateError(errors, "Daemon shutdown failed");
+				this.#finished.reject(error);
+				throw error;
+			}
 			this.#finished.resolve();
 		})();
 		return this.#shutdown;
 	}
 
 	async #closeTransport(): Promise<void> {
-		await this.#server?.close();
+		const server = this.#server;
+		const touch = this.#touch;
 		this.#server = undefined;
-		await this.#touch?.close();
 		this.#touch = undefined;
 		for (const connection of this.#connections) connection.connection.destroy();
 		this.#connections.clear();
+		const results = await Promise.allSettled([server?.close(), touch?.close()]);
+		const errors = results.flatMap(result => (result.status === "rejected" ? [result.reason] : []));
+		if (errors.length > 0) throw new AggregateError(errors, "Daemon transport shutdown failed");
 	}
 
 	#accept(connection: IpcConnection): void {
+		if (this.#closing) {
+			connection.destroy();
+			return;
+		}
 		const state = new DaemonConnection(connection);
 		this.#connections.add(state);
 		clearTimeout(this.#idleTimer);
@@ -327,7 +388,12 @@ class Daemon {
 				if (controller && state.inFlight.get(id) === controller) state.inFlight.delete(id);
 			}
 			state.connection.send(JSON.stringify({ id, ok: true, result }));
-			if (request.op === "shutdown") setTimeout(() => void this.shutdown(), 10);
+			if (request.op === "shutdown")
+				setTimeout(() => {
+					this.shutdown().catch(error =>
+						logger.warn("Daemon requested shutdown failed", { error: errorMessage(error) }),
+					);
+				}, 10);
 			if (request.op === "upgrade" && (result as DaemonResults["upgrade"]).reexec) {
 				void this.#replace(state.hello).catch(error => {
 					logger.error("Daemon replacement failed", { error: errorMessage(error) });
@@ -508,8 +574,48 @@ class Daemon {
 		this.#idleTimer = setTimeout(() => {
 			this.#idleTimer = undefined;
 			if (this.#closing || this.#keepsDaemonAlive() || (this.#touch && !this.#touch.stopIfIdle())) return;
-			void this.shutdown();
+			this.shutdown().catch(error => logger.warn("Daemon idle shutdown failed", { error: errorMessage(error) }));
 		}, this.#idleExitGraceMs);
+	}
+
+	/** Release ownership when the runtime directory or its socket was removed or replaced. */
+	#watchScope(): void {
+		if (process.platform === "win32") return;
+		this.#scopeTimer = setInterval(() => {
+			void (async () => {
+				if (this.#closing) return;
+				const loss = await this.#scopeLoss();
+				if (!loss || this.#closing) return;
+				logger.warn(`Daemon ${loss}; releasing the scope`, {
+					reason: loss,
+					endpoint: this.#scopeEndpoint ?? this.#server?.endpoint,
+					runtimeDir: this.#runtimeDir,
+				});
+				await this.shutdown();
+			})().catch(error => logger.warn("Daemon scope-loss shutdown failed", { error: errorMessage(error) }));
+		}, 1_000);
+		this.#scopeTimer.unref();
+	}
+
+	/** Why this daemon no longer owns a reachable scope, or `undefined` while it does. */
+	async #scopeLoss(): Promise<string | undefined> {
+		if (this.#scopeEndpoint) {
+			try {
+				await fs.stat(this.#scopeEndpoint);
+			} catch (error) {
+				if (isEnoent(error)) return "socket was deleted";
+				throw error;
+			}
+		}
+		try {
+			const current = await fs.stat(this.#runtimeDir);
+			return current.dev === this.#runtimeIdentity.dev && current.ino === this.#runtimeIdentity.ino
+				? undefined
+				: "runtime dir was replaced";
+		} catch (error) {
+			if (isEnoent(error)) return "runtime dir was deleted";
+			throw error;
+		}
 	}
 }
 
@@ -548,6 +654,7 @@ export async function startDaemonFromEnvironment(): Promise<void> {
 	const resumed = process.env[DAEMON_RESUME_ENV] !== undefined;
 	delete process.env[DAEMON_RESUME_ENV];
 	await fs.mkdir(daemonDir(), { recursive: true, mode: 0o700 });
+	const runtimeIdentity = await fs.stat(daemonDir());
 	// Native lock: the OS releases it however this process ends. A re-exec'd image waits out a daemon stepping aside.
 	const lock = await acquireDaemonLock(resumed ? LOCK_HANDOVER_TIMEOUT_MS : 0);
 	if (!lock) {
@@ -568,6 +675,7 @@ export async function startDaemonFromEnvironment(): Promise<void> {
 			resumed,
 			graceMsFromEnv(DAEMON_RESUME_LEASE_GRACE_ENV, DAEMON_RESUME_LEASE_GRACE_MS),
 			graceMsFromEnv(DAEMON_IDLE_EXIT_GRACE_ENV, DAEMON_IDLE_EXIT_GRACE_MS),
+			runtimeIdentity,
 		);
 		const cancelCleanup = postmortem.register("omp-daemon", () => daemon?.shutdown());
 		try {
@@ -584,8 +692,14 @@ export async function startDaemonFromEnvironment(): Promise<void> {
 	} catch (error) {
 		// Record a failed start (still under the lock) so clients back off instead of respawning per dial.
 		const failure = started ? undefined : await recordStartFailure(error).catch(() => undefined);
-		if (daemon) await daemon.shutdown();
-		else {
+		if (daemon) {
+			try {
+				await daemon.shutdown();
+			} catch (cleanupError) {
+				if (cleanupError !== error)
+					throw new AggregateError([error, cleanupError], "Daemon failed and cleanup failed");
+			}
+		} else {
 			store?.close();
 			lock.release();
 		}

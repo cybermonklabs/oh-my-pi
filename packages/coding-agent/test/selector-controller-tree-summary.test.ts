@@ -138,6 +138,7 @@ describe("SelectorController tree branch summaries", () => {
 			summarize,
 			customInstructions: undefined,
 			allowAskReopen: true,
+			origin: "outside",
 		});
 	});
 });

@@ -150,6 +150,7 @@ export function createSessionStub(
 		skills: [],
 		ttsrManager: undefined,
 		extensionRunner: undefined,
+		discoverStartupSkillPaths: async () => {},
 		effectiveExtensionRoots: {
 			explicit: [],
 			mode: "merge",

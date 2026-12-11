@@ -827,6 +827,23 @@ describe("/move", () => {
 		}
 	});
 
+	it("refreshes discovery once through the shared cwd rescope instead of reloading plugins again", async () => {
+		using target = TempDir.createSync("@omp-move-discover-once-");
+		const { runtime, session } = createRuntime();
+		const originalProjectDir = getProjectDir();
+		const discover = spyOn(session, "refreshSkillsAndCommands");
+		const reload = spyOn(runtime, "reloadPlugins");
+		try {
+			expect(await run(`/move ${target.path()}`, runtime)).toEqual(CONSUMED);
+			expect(discover).toHaveBeenCalledTimes(1);
+			expect(reload).not.toHaveBeenCalled();
+		} finally {
+			discover.mockRestore();
+			reload.mockRestore();
+			setProjectDir(originalProjectDir);
+		}
+	});
+
 	it("interrupts a running turn instead of refusing, and records the move for the model", async () => {
 		using target = TempDir.createSync("@omp-acp-move-streaming-");
 		const targetDir = target.path();

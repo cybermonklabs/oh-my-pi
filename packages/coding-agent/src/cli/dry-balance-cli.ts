@@ -9,7 +9,7 @@ import type {
 	OAuthAccessResolution,
 	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
-import { streamSimple } from "@oh-my-pi/pi-ai";
+import { seedApiKeyResolver, streamSimple } from "@oh-my-pi/pi-ai";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { SPINNER_FRAMES } from "../modes/view-model/theme/symbols";
 import { formatDuration } from "@oh-my-pi/pi-utils";
@@ -57,14 +57,13 @@ export interface DryBalanceAuthStorage {
 		access(provider: string, sessionId?: string, options?: DryBalanceAuthOptions): Promise<OAuthAccess | undefined>;
 		accessAll(provider: string, options?: DryBalanceAuthOptions): Promise<OAuthAccessResolution[]>;
 		/**
-		 * Force-refresh one credential by id (step (b) of the auth-retry policy).
-		 * The bench re-mints the failing account's token in place on a 401 rather
-		 * than rotating accounts — it is measuring each account.
+		 * Resolve one stored account again by row id, refreshing only when
+		 * requested or its token expired. Never rotates to another account.
 		 */
 		accessById(
 			provider: string,
 			credentialId: number,
-			options?: { forceRefresh?: boolean },
+			options?: DryBalanceAuthOptions & { forceRefresh?: boolean },
 		): Promise<OAuthAccessResolution | undefined>;
 	};
 }
@@ -402,15 +401,18 @@ async function runBenchRequest(
 ): Promise<DryBalanceBenchResult> {
 	const { account, apiKey: initialKey, credentialId } = target;
 	const startedAt = now();
-	// Re-mint the cached token on a 401: a peer/broker may have rotated it out
-	// from under our snapshot (Anthropic rotates refresh tokens on every use).
-	// The bench measures one account, so the switch step intentionally declines.
-	const apiKey: ApiKeyResolver = async ({ lastChance, error }) => {
-		if (error === undefined) return initialKey;
+	// The seed avoids a second lookup on the first resolve. A dispatch delayed
+	// behind the provider cap re-reads this same account before using its token.
+	const apiKey: ApiKeyResolver = seedApiKeyResolver(initialKey, async ({ lastChance, error, signal }) => {
 		if (lastChance || credentialId === undefined) return undefined;
-		const refreshed = await authStorage.oauth.accessById(model.provider, credentialId, { forceRefresh: true });
-		return refreshed?.ok ? refreshed.apiKey : undefined;
-	};
+		const current = await authStorage.oauth.accessById(model.provider, credentialId, {
+			baseUrl: model.baseUrl,
+			modelId: model.id,
+			signal,
+			forceRefresh: error === undefined ? undefined : true,
+		});
+		return current?.ok ? current.apiKey : undefined;
+	});
 	try {
 		const context: Context = {
 			messages: [

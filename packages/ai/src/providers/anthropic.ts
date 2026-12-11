@@ -25,6 +25,7 @@ import {
 import { NO_AUTH_SENTINEL } from "../auth-retry";
 import { renderDemotedThinking } from "../dialect/demotion";
 import * as AIError from "../error";
+import { assertModelCallAllowed } from "../model-call-guard";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
 import { waitForRetry } from "../utils/retry-wait";
 import { getEnvApiKey } from "../env-api-key";
@@ -93,6 +94,7 @@ import { withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { finalizeErrorMessage, type RawHttpRequestDump } from "../utils/http-inspector";
 import {
+	armPreResponseTimeout,
 	getStreamFirstEventTimeoutMs,
 	getStreamIdleTimeoutMs,
 	iterateWithIdleTimeout,
@@ -2136,28 +2138,50 @@ const streamAnthropicOnce = (
 				const wireParams = threadRequest?.body ?? params;
 				if (threadTurn && rawRequestDump) rawRequestDump.body = wireParams;
 				const requestHeaders = threadRequest ? withBeta(messageThreadsBeta) : perRequestHeaders;
+				const requestGuard = armPreResponseTimeout(requestSignal, requestTimeoutMs, stream);
+				const guardedRequestSignal = requestGuard.signal ?? requestSignal;
+				const requestTracker = activeAbortTracker;
+				requestGuard.onAbort(() => {
+					if (!requestSignal.aborted) requestTracker.abortLocally(firstEventTimeoutAbortError);
+				});
 				const requestOptions = {
-					...createSdkStreamRequestOptions(requestSignal, requestTimeoutMs),
+					...createSdkStreamRequestOptions(guardedRequestSignal, requestTimeoutMs),
 					// The provider loop owns retries.
 					maxRetries: 0,
 					...(requestHeaders ? { headers: requestHeaders } : {}),
 				};
-				const createMessage = (body: MessageCreateParams): unknown =>
-					isOAuthToken && client.beta
-						? client.beta.messages.create(body, requestOptions)
-						: client.messages.create(body, requestOptions);
+				const createMessage = (body: MessageCreateParams): unknown => {
+					try {
+						// Each pass of this loop sends again (after a provider retry's backoff, a slow-mode or
+						// fallback-credit wait, a cache-control or thread recovery): each send, a prompt-cache
+						// pre-warm included, reads the model-call guards before it goes out. A held send throws
+						// out of the loop and ends the call with the hold's `cyber_policy` error. The client's
+						// fetch holds the request again (the dispatch hold) and reads the guards once more in the
+						// same step as its send.
+						assertModelCallAllowed(model);
+						return isOAuthToken && client.beta
+							? client.beta.messages.create(body, requestOptions)
+							: client.messages.create(body, requestOptions);
+					} catch (error) {
+						requestGuard.clear();
+						throw error;
+					}
+				};
 				if (options?.prewarm) {
 					// The real request's body under the same client and headers, so it lands
 					// on the same cache key; only the output cap and streaming flag differ.
 					const refusal = anthropicPrewarmRejection(wireParams, transport !== undefined);
 					if (refusal) {
+						requestGuard.clear();
 						throw new AIError.ConfigurationError(
 							`Anthropic prompt-cache pre-warm (max_tokens: 0) cannot be sent with ${refusal}`,
 						);
 					}
 					const prewarmBody = { ...wireParams, max_tokens: 0, stream: false };
 					if (rawRequestDump) rawRequestDump.body = prewarmBody;
-					const prewarmed = await getAnthropicMessageResponse(createMessage(prewarmBody));
+					const prewarmed = await getAnthropicMessageResponse(createMessage(prewarmBody)).finally(
+						requestGuard.clear,
+					);
 					await notifyProviderResponse(options, prewarmed.response, sourceModel, prewarmed.requestId);
 					applyAnthropicPrewarmResponse(output, prewarmed.message, sourceModel);
 					// Zero output tokens always stop at the cap.
@@ -2168,13 +2192,6 @@ const streamAnthropicOnce = (
 				let streamedReplayUnsafeContent = false;
 
 				try {
-					let requestTimeout: NodeJS.Timeout | undefined;
-					if (requestTimeoutMs !== undefined) {
-						requestTimeout = setTimeout(
-							() => activeAbortTracker.abortLocally(firstEventTimeoutAbortError),
-							requestTimeoutMs,
-						);
-					}
 					let streamResponse: AnthropicStreamResponse;
 					// Cleared per attempt: one that throws before its response must not keep the last id.
 					output.requestId = undefined;
@@ -2186,7 +2203,7 @@ const streamAnthropicOnce = (
 						}
 						throw error;
 					} finally {
-						clearTimeout(requestTimeout);
+						requestGuard.clear();
 					}
 					const { response, requestId } = streamResponse;
 					// A live keepalive record replaces the session's last; any other answer ends it.
@@ -2210,6 +2227,8 @@ const streamAnthropicOnce = (
 						}
 					}
 					output.requestId = requestId ?? undefined;
+					// Headers do not renew the budget spent before the first event.
+					const firstEventBudgetLeftMs = requestGuard.remaining() ?? firstEventTimeoutMs;
 					await notifyProviderResponse(options, response, sourceModel, requestId);
 					if (slowMode) {
 						const slowSignal = parseAnthropicSlowModeHeaders(response.headers);
@@ -2296,7 +2315,7 @@ const streamAnthropicOnce = (
 						: streamResponse.events;
 					const timedAnthropicStream = iterateWithIdleTimeout(replyEvents, {
 						idleTimeoutMs,
-						firstItemTimeoutMs: firstEventTimeoutMs,
+						firstItemTimeoutMs: firstEventBudgetLeftMs,
 						errorMessage: idleTimeoutAbortError.message,
 						firstItemErrorMessage: firstEventTimeoutAbortError.message,
 						onIdle: () => activeAbortTracker.abortLocally(idleTimeoutAbortError),

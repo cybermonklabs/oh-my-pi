@@ -5,7 +5,7 @@
 import type { IrcDeliveryReceipt, IrcMessage } from "../../irc/irc-types";
 import type { IrcWaitFilter, UnansweredSend } from "../../irc/bus";
 import type { AwaitHoldOptions, AwaitWaiter } from "../../registry/agent-awaits";
-import type { AdoptOptions, AgentReleaseOptions } from "../../registry/agent-lifecycle";
+import type { AdoptOptions, AgentReleaseOptions, ColdReviveOptions } from "../../registry/agent-lifecycle";
 import type {
 	AgentHistorySummary,
 	AgentRef,
@@ -69,7 +69,8 @@ export type AgentLifecycleProtocol = {
 	manages: RpcMethod<[registry: AgentRegistryApi], boolean>;
 	isParking: RpcMethod<[id: string, expected?: AgentRefExpectation], boolean>;
 	park: RpcMethod<[id: string], void>;
-	ensureLive: RpcMethod<[id: string], AgentSessionHandle>;
+	/** A `coldRevive` factory crosses as a callback into the thread that supplied it. */
+	ensureLive: RpcMethod<[id: string, coldRevive?: ColdReviveOptions], AgentSessionHandle>;
 	release: RpcMethod<[id: string, expected?: AgentRefExpectation, options?: AgentReleaseOptions], boolean>;
 };
 

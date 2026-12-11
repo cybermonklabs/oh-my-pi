@@ -15,7 +15,7 @@
 import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import { instrumentedCompleteSimple, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
+import { agentPauseGate, instrumentedCompleteSimple, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
 import { type Api, type AssistantMessage, Effort, type Model, type Tool } from "@oh-my-pi/pi-ai";
 import { clampThinkingLevelForModel, getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
@@ -23,7 +23,7 @@ import { logger, Snowflake } from "@oh-my-pi/pi-utils";
 import { extractTextContent, extractToolCall, parseJsonPayload } from "../commit/utils";
 
 import { cfgOffline } from "../config/auxiliary-model-policy";
-import type { ModelRegistry } from "../config/model-registry";
+import { type ModelRegistry, probeModelApiKey } from "../config/model-registry";
 import { formatModelSelectorValue, MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../config/model-selector";
 import {
 	expandRoleAlias,
@@ -494,7 +494,7 @@ async function executeCompletion(
 		try {
 			// Forward the session id so session-sticky OAuth credentials
 			// resolve (see #5325); without it a usable fallback looks keyless.
-			const apiKey = await registry.getApiKey(model, session.getSessionId?.() ?? undefined, { signal });
+			const apiKey = await probeModelApiKey(registry, model, session.getSessionId?.() ?? undefined, { signal });
 			if (!apiKey) {
 				attempt.outcome = "no-credentials";
 				lastError = new ToolError(
@@ -523,6 +523,9 @@ async function executeCompletion(
 						rawBuffer.recordEvent(event, model);
 						session.rawSseDebugBuffer?.recordEvent(event, model);
 					},
+					// An eval cell already running when `/pause` lands still runs,
+					// but its `completion()` call is a new request: hold it here.
+					beforeDispatch: agentPauseGate.dispatchHold(signal),
 				},
 				{ telemetry, oneshotKind: "eval_completion" },
 			);

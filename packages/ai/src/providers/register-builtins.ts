@@ -61,8 +61,17 @@ interface StreamLimits {
 	/**
 	 * The provider implementation already wraps its upstream transport with
 	 * stream timeouts. Keep the shared watchdog from racing it with generic errors.
+	 * Such a provider must keep the one first-event budget itself: its body
+	 * iterator waits for the first event on what its pre-response guard left at
+	 * headers.
 	 */
 	providerHandlesStreamTimeouts?: boolean;
+	/**
+	 * The provider retries or fails over when no first event arrives, while the
+	 * shared wrapper continues to own steady-state idle detection. The same
+	 * one-budget rule applies to the provider's first-event watchdog.
+	 */
+	providerHandlesFirstEventTimeouts?: boolean;
 	/**
 	 * Apply OpenAI-family idle timeout precedence in the shared wrapper. Used by
 	 * local backends whose users historically tune slow prompt-processing gaps
@@ -101,6 +110,7 @@ function forwardStream<TApi extends Api>(
 	(async () => {
 		try {
 			const providerHandlesStreamTimeouts = limits?.providerHandlesStreamTimeouts === true;
+			const providerHandlesFirstEventTimeouts = limits?.providerHandlesFirstEventTimeouts === true;
 			// Per-model catalog compat can widen the fallback watchdog for hosts
 			// with no keepalive events (e.g. Bedrock reasoning models that go
 			// quiet for minutes mid-thinking, issue #4758). Caller options and
@@ -118,12 +128,21 @@ function forwardStream<TApi extends Api>(
 					(limits?.openAIIdleEnvFloorsFirstEvent
 						? getOpenAIStreamIdleTimeoutMs(idleTimeoutFallbackMs)
 						: getStreamIdleTimeoutMs(idleTimeoutFallbackMs)));
-			const firstItemTimeoutMs = providerHandlesStreamTimeouts
-				? 0
-				: (options.streamFirstEventTimeoutMs ??
-					(limits?.openAIIdleEnvFloorsFirstEvent
-						? getOpenAIStreamFirstEventTimeoutMs(idleTimeoutMs, limits.defaultFirstEventTimeoutMs)
-						: getStreamFirstEventTimeoutMs(idleTimeoutMs, limits?.defaultFirstEventTimeoutMs)));
+			// One budget from the wire to the first event (see
+			// `armPreResponseTimeout`). The clock starts here, but the provider's
+			// pre-response guard reports its preparation and any dispatch hold on
+			// `source` as local work, so this deadline lands a full budget after the
+			// request reaches the wire. The provider clears that guard at headers
+			// and this deadline keeps running, so headers do not buy a second
+			// budget. A provider that handles its own timeouts gets 0 here and owns
+			// the rule itself.
+			const firstItemTimeoutMs =
+				providerHandlesStreamTimeouts || providerHandlesFirstEventTimeouts
+					? 0
+					: (options.streamFirstEventTimeoutMs ??
+						(limits?.openAIIdleEnvFloorsFirstEvent
+							? getOpenAIStreamFirstEventTimeoutMs(idleTimeoutMs, limits.defaultFirstEventTimeoutMs)
+							: getStreamFirstEventTimeoutMs(idleTimeoutMs, limits?.defaultFirstEventTimeoutMs)));
 			// Providers with a server-driven local tool bridge (e.g. the Cursor
 			// exec channel) mark their stream busy while a local tool runs; the
 			// watchdog must not read that silence as a provider stall (#4593).

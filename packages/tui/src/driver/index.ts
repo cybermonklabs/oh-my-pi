@@ -86,6 +86,8 @@ export interface ProcessTerminalDriver extends TerminalDriver, Pick<TerminalInpu
 	 * restore input modes and raw mode. The sink is not flushed.
 	 */
 	restoreNow(): void;
+	/** Paint now, then wait for that paint's bytes to drain, bounded to 5 s. Later writes do not delay it. */
+	renderAccepted(paint: () => void): Promise<void>;
 }
 
 const SCROLLBACK_MODES: Readonly<Record<string, ResizeScrollback>> = {
@@ -149,9 +151,15 @@ export function createTerminalDriver(
 				},
 			});
 	const base: OutputSink = options.sink ?? stream!;
+	let acceptedBytes = 0;
+	let forcePresent = false;
 	// Hosts reset bracketed paste (iTerm2's state toggle, tmux panes): re-assert it with output.
 	const sink: OutputSink = {
-		write: data => base.write(half.input?.rearmsPaste ? `\x1b[?2004h${data}` : data),
+		write: data => {
+			const output = half.input?.rearmsPaste ? `\x1b[?2004h${data}` : data;
+			base.write(output);
+			acceptedBytes += Buffer.byteLength(output);
+		},
 		flush: () => base.flush(),
 	};
 	const port: TerminalPort = { write: data => sink.write(data) };
@@ -536,10 +544,31 @@ export function createTerminalDriver(
 			}
 		},
 		present: (frame: FramePlan) => {
-			if (!backlogged()) return writer.present(frame);
+			if (forcePresent || !backlogged()) return writer.present(frame);
 			// Skipped for the backlog; the last one is still written when the driver stops (a shutdown flush).
 			writer.hold(frame);
 			return undefined;
+		},
+		async renderAccepted(paint) {
+			const wasForced = forcePresent;
+			forcePresent = true;
+			try {
+				paint();
+			} finally {
+				forcePresent = wasForced;
+			}
+			if (!stream) return;
+			const mark = acceptedBytes;
+			const deadline = performance.now() + 5_000;
+			while (running && !dead && acceptedBytes - stream.pending() < mark) {
+				if (performance.now() >= deadline) {
+					logger.warn("Terminal did not take a frame within the accept span; continuing", {
+						undelivered: mark - (acceptedBytes - stream.pending()),
+					});
+					return;
+				}
+				await Bun.sleep(10);
+			}
 		},
 		viewportRow: row => writer.viewportRow(row),
 		replaysOnResize: () => writer.replaysOnWidthChange(),

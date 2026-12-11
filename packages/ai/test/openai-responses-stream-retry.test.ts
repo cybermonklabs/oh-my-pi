@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { addModelCallGuard } from "@oh-my-pi/pi-ai/model-call-guard";
 import { type OpenAIResponsesOptions, streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import type { AssistantMessageEvent, Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { postOpenAIStream } from "@oh-my-pi/pi-ai/utils/openai-http";
@@ -125,6 +126,41 @@ describe("OpenAI Responses transient stream retry", () => {
 			}
 		});
 	}
+
+	// The transient stream retry waits, then opens a new request. A hold that begins during that wait (another
+	// call of the tree meets a refusal) holds the new request: nothing is sent again, and the call ends on the
+	// held error. The gateway-error case above is the control: with no hold, the retry is sent and recovers.
+	it("holds the transient stream retry when a hold begins during its wait", async () => {
+		let held = false;
+		const removeGuard = addModelCallGuard({ refuse: () => (held ? "held: cyber_policy" : undefined) });
+		const { fetch, bodies } = scriptedFetch(
+			() =>
+				sse([
+					created("resp_gateway"),
+					{
+						type: "error",
+						error: {
+							code: "stream_incomplete",
+							message: "Upstream websocket closed before response.completed: Upstream websocket receive failed",
+						},
+					},
+				]),
+			() => text("recovered", "resp_recovered"),
+		);
+		try {
+			const { result } = await run(fetch, {
+				providerRetryWait: async () => {
+					held = true;
+				},
+			});
+
+			expect(bodies).toHaveLength(1);
+			expect(result.stopReason).toBe("error");
+			expect(result.errorMessage).toContain("held: cyber_policy");
+		} finally {
+			removeGuard();
+		}
+	});
 
 	it("retries a truncated pending tool call with a fresh request and clean state", async () => {
 		let payloadCalls = 0;
@@ -299,6 +335,7 @@ describe("OpenAI Responses transient stream retry", () => {
 		);
 		const { response } = await postOpenAIStream({
 			url: "https://example.openai.azure.com/openai/v1/responses",
+			model,
 			headers: {},
 			body: {},
 			signal: new AbortController().signal,

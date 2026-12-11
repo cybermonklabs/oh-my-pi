@@ -27,6 +27,7 @@
  * override) declares a lifetime for the retention tier the request used, so
  * providers whose replay behavior is unvalidated are never touched.
  */
+import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import {
 	type Api,
 	type AssistantMessage,
@@ -37,12 +38,16 @@ import {
 	type SimpleStreamOptions,
 	type Usage,
 } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { isPromptCachePrewarmSupported } from "@oh-my-pi/pi-catalog/compat/prompt-cache-prewarm";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { isAnthropicOAuthToken } from "@oh-my-pi/pi-catalog/utils";
 import type { CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult } from "../extensibility/shared-events";
 
 export type { CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult };
+
+/** Why the warmer stopped: a replay would send content OpenAI refused for cyber policy again. */
+const CYBER_POLICY_STOP_REASON = "OpenAI refused the cached request's content (cyber_policy)";
 
 /** Warming mode: "off" disables it, "streaming" protects active runs, "idle" also covers gaps between runs. */
 export type CacheWarmingMode = "off" | "streaming" | "idle";
@@ -495,6 +500,11 @@ export interface CacheWarmerDeps {
 	decide?: (event: CacheWarmingDecisionEvent) => Promise<CacheWarmingAction>;
 	/** Bridge compaction; without it a streaming wait is only rented or left to expire. */
 	bridge?: CacheBridgeCompactor;
+	/**
+	 * Whether a request to `model` must not be sent now: a cyber-policy refusal holds its route closed.
+	 * A replay sends the refused request's content again, so the warmer stops instead.
+	 */
+	isRouteClosed?: (model: Model<Api>) => boolean;
 }
 
 /** A decision and, when it stops warming, why. */
@@ -712,6 +722,16 @@ export class CacheWarmer {
 			}
 		}
 		const run = this.#run;
+		// A replay of a request OpenAI refused for cyber policy is the refused content sent again.
+		if (
+			run &&
+			message.stopReason === "error" &&
+			AIError.isCyberPolicyRefusal(message) &&
+			answers(message, run.model)
+		) {
+			this.#stop(CYBER_POLICY_STOP_REASON);
+			return;
+		}
 		if (!run || run.timer === undefined) return;
 		if (!answers(message, run.model)) return;
 		if (observed === undefined || observed === run.tier) return;
@@ -875,6 +895,10 @@ export class CacheWarmer {
 		run.decisions++;
 		const action = await this.#decide(evaluation);
 		if (!this.#validateRun(run)) return;
+		if (this.#deps.isRouteClosed?.(run.model)) {
+			this.#stop(CYBER_POLICY_STOP_REASON);
+			return;
+		}
 		const extensionOverride = action !== decision.action;
 		if (action === "stop") {
 			this.#stop(extensionOverride ? "stopped by extension" : stopReason, { decision, extensionOverride });
@@ -1011,6 +1035,8 @@ export class CacheWarmer {
 				...run.options,
 				prewarm: true,
 				signal: run.controller.signal,
+				// A refresh owns its lifetime; it must not reuse the ended turn's hold.
+				beforeDispatch: agentPauseGate.dispatchHold(run.controller.signal),
 				onPayload: (payload, model, signal) => {
 					run.refreshSentAt = Date.now();
 					return onPayload?.(payload, model, signal);
@@ -1043,11 +1069,16 @@ export class CacheWarmer {
 	async #replay(run: ActiveRun): Promise<AssistantMessage | undefined> {
 		const cutoff = new AbortController();
 		let stream: CacheWarmStream;
+		const replaySignal = AbortSignal.any([run.controller.signal, cutoff.signal]);
 		const onPayload = run.options.onPayload;
 		const replayOptions: SimpleStreamOptions = {
 			...run.options,
 			maxTokens: 1,
-			signal: AbortSignal.any([run.controller.signal, cutoff.signal]),
+			signal: replaySignal,
+			// The armed options carry the agent loop's own hold, bound to a turn
+			// that has ended and to its pause reporting. A refresh is a request of
+			// the warmer's, so `/pause` holds it on the warmer's own lifetime.
+			beforeDispatch: agentPauseGate.dispatchHold(replaySignal),
 			onPayload: (payload, model, signal) => {
 				run.refreshSentAt = Date.now();
 				return onPayload?.(payload, model, signal);

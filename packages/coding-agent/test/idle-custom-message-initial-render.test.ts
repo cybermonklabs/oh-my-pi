@@ -154,6 +154,7 @@ it.each([true, false])("keeps existing transcript blocks when an extension sends
 		},
 		onError: () => {},
 		emit: async () => undefined,
+		emitResourcesDiscover: async () => ({ skillPaths: [], promptPaths: [], themePaths: [] }),
 		hasHandlers: () => false,
 		setToolApprovalPreviewWaiter: () => () => {},
 		getMessageRenderer: () => undefined,

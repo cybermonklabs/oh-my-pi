@@ -3,11 +3,13 @@ import { resolveResponsesWebSocketPreference } from "@oh-my-pi/pi-catalog/compat
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { $flag, cloneJsonTree, isUnexpectedSocketCloseMessage, logger, structuredCloneJSON } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
+import { assertModelCallAllowed } from "../model-call-guard";
 import { getEnvApiKey } from "../env-api-key";
 import type {
 	AssistantMessage,
 	CacheRetention,
 	Context,
+	DispatchHold,
 	Model,
 	OpenAICompat,
 	ProviderSessionState,
@@ -24,10 +26,12 @@ import {
 	sanitizeOpenAIResponsesAssistantHistoryItemsForReplay,
 } from "../utils";
 import { createAbortSourceTracker } from "../utils/abort";
+import { dispatchWhenOpen } from "../utils/dispatch-hold";
 import { withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
 import {
+	armPreResponseTimeout,
 	getOpenAIStreamFirstEventTimeoutMs,
 	getOpenAIStreamIdleTimeoutMs,
 	iterateWithIdleTimeout,
@@ -279,8 +283,11 @@ interface OpenAIResponsesPolledResult {
  * mismatched id, or a failed/cancelled run ends the poll immediately. The
  * whole recovery is bounded by one wall-clock deadline: each request's timeout
  * is clamped to the time left, and no sleep may cross the deadline, so a
- * stalled host cannot hold an already-failed turn past it. Returns the
- * terminal object, or undefined on give-up/abort.
+ * stalled host cannot hold an already-failed turn past it. Time a poll spends
+ * parked on the caller's dispatch hold is charged to neither: each request's
+ * timeout is a stop-the-clock guard, and the held time it reports pushes the
+ * deadline back by as much. Returns the terminal object, or undefined on
+ * give-up/abort.
  *
  * @internal Exported for tests.
  */
@@ -293,11 +300,22 @@ export async function pollOpenAIResponsesResultForCompletion(args: {
 	/** Sleep between polls; defaults to a real wait honoring `signal`. */
 	wait?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }): Promise<Record<string, unknown> | undefined> {
+	let heldMs = 0;
+	const heldTime = {
+		async trackLocalWork<T>(work: Promise<T>): Promise<T> {
+			const heldAt = Date.now();
+			try {
+				return await work;
+			} finally {
+				heldMs += Date.now() - heldAt;
+			}
+		},
+	};
 	const deadline = Date.now() + OPENAI_RESPONSES_RESUME_DEADLINE_MS;
 	for (let attempt = 0; attempt < OPENAI_RESPONSES_RESUME_MAX_POLLS; attempt++) {
 		if (args.signal?.aborted) return undefined;
 		if (attempt > 0) {
-			if (Date.now() + OPENAI_RESPONSES_RESUME_POLL_INTERVAL_MS >= deadline) return undefined;
+			if (Date.now() + OPENAI_RESPONSES_RESUME_POLL_INTERVAL_MS >= deadline + heldMs) return undefined;
 			try {
 				await waitForRetry(args.wait, OPENAI_RESPONSES_RESUME_POLL_INTERVAL_MS, args.signal);
 			} catch {
@@ -305,17 +323,19 @@ export async function pollOpenAIResponsesResultForCompletion(args: {
 			}
 			if (args.signal?.aborted) return undefined;
 		}
-		const remainingMs = deadline - Date.now();
+		const remainingMs = deadline + heldMs - Date.now();
 		if (remainingMs <= 0) return undefined;
-		const attemptTimeout = AbortSignal.timeout(
+		const attemptGuard = armPreResponseTimeout(
+			args.signal,
 			Math.min(OPENAI_RESPONSES_RESUME_POLL_ATTEMPT_TIMEOUT_MS, remainingMs),
+			heldTime,
 		);
 		let status: number | undefined;
 		let body: OpenAIResponsesPolledResult | undefined;
 		try {
 			const response = await args.fetchImpl(args.url, {
 				headers: args.headers,
-				signal: args.signal ? AbortSignal.any([args.signal, attemptTimeout]) : attemptTimeout,
+				signal: attemptGuard.signal,
 			});
 			status = response.status;
 			if (status === 200) {
@@ -326,6 +346,8 @@ export async function pollOpenAIResponsesResultForCompletion(args: {
 			}
 		} catch {
 			body = undefined;
+		} finally {
+			attemptGuard.clear();
 		}
 		if (status === 200) {
 			if (body?.id !== args.responseId) return undefined;
@@ -836,6 +858,26 @@ const streamOpenAIResponsesOnce = (
 				}
 			}
 			let useWebSocket = attemptContext.mode === "websocket";
+			// The WebSocket transport bypasses `options.fetch`, so it passes the
+			// caller's hold itself: before a fresh handshake and before every
+			// `response.create` frame. The wait is ours, not the provider's: `stream`
+			// reports it as local work so no stream watchdog runs through it, and
+			// the first-event deadline below moves back by as much.
+			const dispatchHold = options?.beforeDispatch;
+			let webSocketHeldMs = 0;
+			const webSocketHold: DispatchHold | undefined = dispatchHold
+				? Object.assign(
+						async () => {
+							const heldAt = Date.now();
+							try {
+								await stream.trackLocalWork(Promise.resolve(dispatchHold()));
+							} finally {
+								webSocketHeldMs += Date.now() - heldAt;
+							}
+						},
+						dispatchHold.isClosed ? { isClosed: () => dispatchHold.isClosed!() } : {},
+					)
+				: undefined;
 			const closeCountAtStart = providerSessionState?.closeCount;
 			const strictToolsScope = getOpenAIStrictToolsScope(model, baseUrl);
 			const promptCacheBreakpointPolicy =
@@ -910,7 +952,11 @@ const streamOpenAIResponsesOnce = (
 				const connection = webSocketLease.session.connection;
 				const freshHandshake = !connection.isOpen();
 				try {
-					await connection.connect(requestSignal);
+					// A fresh handshake is traffic of its own: the socket is constructed
+					// in the same synchronous step as the hold's last check.
+					await dispatchWhenOpen(freshHandshake ? webSocketHold : undefined, requestSignal, () =>
+						connection.connect(requestSignal),
+					);
 					if (freshHandshake && connection.handshakeHeaders) {
 						await options?.onResponse?.(
 							{
@@ -964,6 +1010,10 @@ const streamOpenAIResponsesOnce = (
 				body: chained.params,
 			};
 			rawRequestDump = activeRawRequestDump;
+			// One first-event budget runs from the wire to the first event: each
+			// request's guard spends the part before headers, and the event
+			// iterator below waits on what that guard left, not on a fresh budget.
+			let firstEventBudgetLeftMs = firstEventTimeoutMs;
 			const openResponsesStream = async (
 				requestParams: OpenAIResponsesSamplingParams,
 			): Promise<AsyncIterable<ResponseStreamEvent>> => {
@@ -974,13 +1024,21 @@ const streamOpenAIResponsesOnce = (
 				);
 				activeRequestParams = requestParams;
 				lastSubmittedRequestWasFullReplay = requestParams.previous_response_id === undefined;
-				let requestTimeout: NodeJS.Timeout | undefined;
-				if (!useWebSocket && requestTimeoutMs !== undefined) {
-					requestTimeout = setTimeout(
-						() => abortTracker.abortLocally(firstEventTimeoutAbortError),
-						requestTimeoutMs,
-					);
-				}
+				// A guard rather than a plain timer: it rides on the request signal,
+				// so the transport stops its clock while the request is prepared and
+				// parked on a dispatch hold, and `stream` (which a stream watchdog
+				// may observe) reports that time as ours rather than the provider's.
+				// A WebSocket request has no HTTP attempt to guard: its whole budget
+				// runs from the frame's send to the first event (`timeResponsesStream`).
+				const requestGuard = armPreResponseTimeout(
+					requestSignal,
+					useWebSocket ? undefined : requestTimeoutMs,
+					stream,
+				);
+				const guardedRequestSignal = requestGuard.signal ?? requestSignal;
+				requestGuard.onAbort(() => {
+					if (!requestSignal.aborted) abortTracker.abortLocally(firstEventTimeoutAbortError);
+				});
 				try {
 					if (useWebSocket) {
 						if (requestParams.previous_response_id != null) {
@@ -991,9 +1049,16 @@ const streamOpenAIResponsesOnce = (
 						if ("background" in requestParams && requestParams.background === true) {
 							throw new Error("OpenAI responses WebSocket requests do not support background: true");
 						}
+						// Each WebSocket send (the first, a transient-stream retry, a fallback) reads the model-call
+						// guards here, before the session is touched, and the connection reads them again in the same
+						// step as each frame, the session's stale-anchor resend included. The HTTP path reads them in
+						// `postOpenAIStream`.
+						assertModelCallAllowed(model);
 						const lease = webSocketLease!;
 						return lease.session.events(requestParams, {
 							signal: requestSignal,
+							hold: webSocketHold,
+							model,
 							chain: isOpenAIResponsesWebSocketChainEnabled(options, model) && !lease.chainDisabled,
 							supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
 							onSseEvent: rawSseObserver,
@@ -1006,9 +1071,10 @@ const streamOpenAIResponsesOnce = (
 					);
 					const { events, response, requestId } = await postOpenAIStream<ResponseStreamEvent>({
 						url: requestUrl,
+						model,
 						headers: headersWithTimeout,
 						body: requestParams,
-						signal: requestSignal,
+						signal: guardedRequestSignal,
 						fetch: wrapFetchForCopilotFallback(
 							wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
 							model.provider === "github-copilot",
@@ -1020,27 +1086,31 @@ const streamOpenAIResponsesOnce = (
 							!AIError.isRequestBodyReadTimeout(response.status, bodyText) ||
 							lastSubmittedRequestWasFullReplay !== true,
 						// Transient 408/429/5xx get Retry-After-aware transport
-						// retries; the first-event watchdog aborts `requestSignal`,
-						// so retries cannot extend the caller's deadline.
+						// retries; the guard above covers every attempt and backoff
+						// sleep with one budget, so retries cannot extend the deadline.
 						onSseEvent: rawSseObserver,
 					});
-					// Disarm the first-event watchdog as soon as headers arrive — a slow
-					// onResponse callback must not abort an already-connected stream.
-					clearTimeout(requestTimeout);
+					// Disarm the guard as soon as headers arrive, so it can never
+					// abort the connected body, and a slow onResponse callback is not
+					// charged to the provider.
+					requestGuard.clear();
+					firstEventBudgetLeftMs = requestGuard.remaining() ?? firstEventTimeoutMs;
 					await notifyProviderResponse(options, response, model, requestId);
 					return events;
 				} finally {
-					clearTimeout(requestTimeout);
+					requestGuard.clear();
 				}
 			};
 			let webSocketFirstEventDeadline: number | undefined;
 			const timeResponsesStream = (
 				events: AsyncIterable<ResponseStreamEvent>,
 			): AsyncGenerator<ResponseStreamEvent> => {
-				let firstItemTimeoutMs = firstEventTimeoutMs;
+				// Over SSE the guard spent the part before headers: the first event
+				// gets only what it left (see `armPreResponseTimeout`).
+				let firstItemTimeoutMs = useWebSocket ? firstEventTimeoutMs : firstEventBudgetLeftMs;
 				if (useWebSocket && requestTimeoutMs !== undefined) {
 					webSocketFirstEventDeadline ??= Date.now() + requestTimeoutMs;
-					firstItemTimeoutMs = webSocketFirstEventDeadline - Date.now();
+					firstItemTimeoutMs = webSocketFirstEventDeadline + webSocketHeldMs - Date.now();
 					if (firstItemTimeoutMs <= 0) throw abortTracker.abortLocally(firstEventTimeoutAbortError);
 				}
 				return iterateWithIdleTimeout(events, {
@@ -1059,6 +1129,8 @@ const streamOpenAIResponsesOnce = (
 							: requestAbortController.abort(),
 					abortSignal: options?.signal,
 					isProgressItem: useWebSocket ? isResponsesWebSocketProgressEvent : isOpenAIResponsesProgressEvent,
+					// A frame parked on the dispatch hold is our wait, not a provider stall.
+					localWork: useWebSocket ? stream : undefined,
 				});
 			};
 			let strictRetryAvailable = true;

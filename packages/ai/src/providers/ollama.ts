@@ -3,6 +3,7 @@ import { fetchWithRetry, parseStreamingJson, readJsonl } from "@oh-my-pi/pi-util
 import * as AIError from "../error";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
 import { getEnvApiKey } from "../env-api-key";
+import { guardedRequestUrl } from "../model-call-guard";
 import type {
 	Api,
 	AssistantMessage,
@@ -602,11 +603,17 @@ const streamOllamaOnce = (
 				options.streamFirstEventTimeoutMs ?? getOpenAIStreamFirstEventTimeoutMs(idleTimeoutMs);
 			// Cleared the instant headers arrive (below) so the pre-response timer
 			// never aborts the actively streaming body — an absolute
-			// `AbortSignal.timeout` would (issue #2422).
-			const watchdog = armPreResponseTimeout(options.signal, firstEventTimeoutMs);
+			// `AbortSignal.timeout` would (issue #2422). Headers do not renew the
+			// first-event budget: the wait for the first chunk stays on the stream
+			// watchdog `register-builtins` installs, whose first-item deadline runs
+			// from the wire on the same budget. `stream` rides along so that
+			// watchdog skips the same held time the guard does instead of failing
+			// a parked request.
+			const watchdog = armPreResponseTimeout(options.signal, firstEventTimeoutMs, stream);
 			let response: Response;
 			try {
-				response = await fetchWithRetry(`${baseUrl}/api/chat`, {
+				// Each attempt (the first and every retry after its backoff) reads the model-call guards first.
+				response = await fetchWithRetry(guardedRequestUrl(model, `${baseUrl}/api/chat`), {
 					method: "POST",
 					headers: {
 						...model.headers,
