@@ -10,6 +10,7 @@ import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import { createMockModel, type MockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -432,6 +433,162 @@ describe("the route that serves a run, chosen at the run boundary", () => {
 			expect(live.model?.id).toBe(claude.id);
 		},
 	);
+
+	it.each([
+		{ label: "without fallback, compaction on", fallback: false, autoCompaction: true },
+		{ label: "without fallback, compaction off", fallback: false, autoCompaction: false },
+		{ label: "after fallback, compaction on", fallback: true, autoCompaction: true },
+		{ label: "after fallback, compaction off", fallback: true, autoCompaction: false },
+	])("a typed model switch fits the selected route's history: $label", async ({ fallback, autoCompaction }) => {
+		const { gpt, claude } = models();
+		const summarizers = stubSummaries();
+		const start = Date.now();
+		const until = start + 10 * 60_000;
+		if (fallback) modelRegistry.suppressSelector(`${claude.provider}/${claude.id}`, until);
+		const executed: string[] = [];
+		const note: AgentTool = {
+			name: "note",
+			label: "Note",
+			description: "Records a note",
+			parameters: type({}),
+			execute: async id => {
+				executed.push(id);
+				setSystemTime(new Date(until + 60_000));
+				const result = await sendSessionUserInput(live, `/model ${claude.provider}/${claude.id}`, {
+					origin: "outside",
+					tag: "switch-model",
+					deliverAs: "steer",
+				});
+				expect(result.handled).toBe("command");
+				return { content: [{ type: "text", text: "noted" }] };
+			},
+		};
+		const { live, requests } = startSession({
+			autoCompaction,
+			requestClaude: fallback,
+			tools: [note],
+			answer: (model, attempt) =>
+				model.identity.class === "openai" && attempt === 1
+					? { content: [{ type: "toolCall", name: "note", arguments: {} }] }
+					: { content: ["done"] },
+		});
+		expectHistoryTooLargeForClaude(live, claude);
+		await live.prompt(PROMPT);
+		await live.waitForIdle();
+
+		expect(requests.map(request => request.route)).toEqual([
+			`${gpt.provider}/${gpt.id}`,
+			`${claude.provider}/${claude.id}`,
+		]);
+		expect(requests.map(request => request.run)).toEqual([1, 2]);
+		expect(executed).toHaveLength(1);
+		expectReadableFittingClaudeRequest(requests[1]);
+		expect(summarizers.length).toBeGreaterThan(0);
+		expect(summarizers.every(model => model.identity.class === "anthropic")).toBe(true);
+	});
+
+	it("fits a second selection made at the old run's end before the continuation chooses", async () => {
+		const { claude } = models();
+		stubSummaries();
+		const note: AgentTool = {
+			name: "note",
+			label: "Note",
+			description: "Records a note",
+			parameters: type({}),
+			execute: async () => {
+				await live.setModel(claude);
+				return { content: [{ type: "text", text: "noted" }] };
+			},
+		};
+		const { live, requests } = startSession({
+			autoCompaction: false,
+			tools: [note],
+			answer: (model, attempt) =>
+				model.identity.class === "openai" && attempt === 1
+					? { content: [{ type: "toolCall", name: "note", arguments: {} }] }
+					: { content: ["done"] },
+		});
+		let selection: Promise<unknown> | undefined;
+		live.agent.subscribe(event => {
+			if (event.type === "agent_end" && !selection) selection = live.setModel(claude);
+		});
+		await live.prompt(PROMPT);
+		await live.waitForIdle();
+		await selection;
+		expect(requests).toHaveLength(2);
+		expectReadableFittingClaudeRequest(requests[1]);
+	});
+
+	it("does not strand a selection when its handoff is interrupted before the next run", async () => {
+		const { gpt, claude } = models();
+		const note: AgentTool = {
+			name: "note",
+			label: "Note",
+			description: "Records a note",
+			parameters: type({}),
+			execute: async () => {
+				await live.setModel(claude);
+				return { content: [{ type: "text", text: "noted" }] };
+			},
+		};
+		const { live, requests } = startSession({
+			autoCompaction: false,
+			tools: [note],
+			answer: (model, attempt) =>
+				model.identity.class === "openai" && attempt === 1
+					? { content: [{ type: "toolCall", name: "note", arguments: {} }] }
+					: { content: ["done"] },
+		});
+		let interrupted: Promise<void> | undefined;
+		live.agent.subscribe(event => {
+			if (event.type === "agent_end" && !interrupted) interrupted = live.abort();
+		});
+		await live.prompt(PROMPT);
+		await interrupted;
+		await live.waitForIdle();
+		expect(requests.map(request => request.route)).toEqual([`${gpt.provider}/${gpt.id}`]);
+		expect(live.requestedModel?.id).toBe(claude.id);
+		await live.setModel(claude);
+		expect(live.model?.id).toBe(claude.id);
+	});
+
+	it("a typed switch whose history cannot be fitted stops with context_overflow before sending to the selected model", async () => {
+		const { gpt, claude } = models();
+		vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+			summary: "too large ".repeat(CLAUDE_WINDOW * 2),
+			firstKeptEntryId: preparation.firstKeptEntryId,
+			tokensBefore: preparation.tokensBefore,
+		}));
+		const note: AgentTool = {
+			name: "note",
+			label: "Note",
+			description: "Records a note",
+			parameters: type({}),
+			execute: async () => {
+				await sendSessionUserInput(live, `/model ${claude.provider}/${claude.id}`, {
+					origin: "outside",
+					tag: "switch-model",
+					deliverAs: "steer",
+				});
+				return { content: [{ type: "text", text: "noted" }] };
+			},
+		};
+		const { live, requests } = startSession({
+			autoCompaction: false,
+			tools: [note],
+			answer: (_model, attempt) =>
+				attempt === 1 ? { content: [{ type: "toolCall", name: "note", arguments: {} }] } : { content: ["done"] },
+		});
+		const stops: Array<string | undefined> = [];
+		live.subscribe(event => {
+			if (event.type === "agent_end") stops.push(event.stop?.code);
+		});
+		await live.prompt(PROMPT);
+		await live.waitForIdle();
+		expect(requests.map(request => request.route)).toEqual([`${gpt.provider}/${gpt.id}`]);
+		expect(stops).toContain("context_overflow");
+		expect(live.requestedModel?.id).toBe(claude.id);
+	});
 
 	it("c-boundary (4): a fallback history that no compaction fits to Claude ends the returned run with context_overflow, and Claude is sent nothing", async () => {
 		const { gpt, claude } = models();
