@@ -38,6 +38,8 @@
 
 ### Changed
 
+- `before_agent_start` also fires, with `reason: "wake"` and an empty `prompt`, before a run that a message starts rather than a prompt: an agent-attributed custom message sent with `triggerTurn`, an IRC wake, a background result such as an async job's, or a batch of agent messages that starts a run. Its `systemPrompt` applies to that run and its `message` is ignored, so an extension's system prompt is in every request from the first, in a resumed process too, and a run started by a message no longer makes the provider write the whole prompt to its cache again
+- An abort no longer waits for a `before_agent_start` handler that is still running, for a prompt or for a run a message starts: the turn's preparation ends at once, and the handler's dialogs and side turns are cancelled, while a tool it registered is kept
 - Subagents that finish while a background bash job they started is still running no longer wait for it before returning their result; the job continues under the parent (see `task.pendingJobs`).
 - `read` now refuses `offset`, `limit`, `start_line`, `end_line`, `view_range` and `range` arguments with an error naming the `path:A-B` selector to use, instead of ignoring them and returning the whole file
 - Refined the `pragmatic` personality preset to lead with verdicts and recommendations, keep post-action reports compact, treat questions as requests for answers, and discourage emotional statements ([#21780](https://github.com/can1357/oh-my-pi/pull/21780) by [@asuffield](https://github.com/asuffield))
@@ -193,6 +195,8 @@
 - Cold-revived subagents restore their recorded skill allowlist, including hidden autoloaded skills and skills from the live owner's extension roots, instead of rediscovering an unrestricted list.
 - Cold-revived restricted subagents retain the live owner's extension-tool opt-in without enabling tools absent from their recorded roster.
 - A failed session switch restores Mnemopi's conversation tracking and reloads its retained-turn cursor from the bank instead of reusing the failed target's cursor.
+- Fixed a user-attributed aside sent with `triggerTurn` being written to the transcript twice when an abort cancelled its turn's preparation. A turn-triggering custom message that arrives while another run starts is no longer lost with a busy error (a user-attributed one also left its turn's system prompt on that run): it goes to that run as an aside, and gets a turn of its own if that run ends first
+- Fixed a tool an extension registers from an event handler (such as `tool_call` or `context`) being lost for the rest of the session when the turn or call was aborted while the tool was still being activated: only the handler's own deadline now bounds the activation
 - Switching the viewed agent in Tern (the MAIN bar, a tray card, the viewing header) now always opens that chat at its end, instead of at whatever scroll position the previous chat was left at.
 - Ranged reads without line numbers (such as `replace` mode) no longer show the out-of-range opening and closing lines of a block, which looked like part of the selection and broke copied `old_string` text ([#21987](https://github.com/can1357/oh-my-pi/pull/21987) by [@abilliontokens](https://github.com/abilliontokens))
 - Codex and OpenAI remote compaction now reuse the prompt cache from the preceding turn instead of re-reading the whole conversation uncached: compaction sends the same Text Verbosity setting and the same Responses Lite or full request format as normal turns.
