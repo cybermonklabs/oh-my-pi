@@ -273,7 +273,11 @@ describe("a copy of a session that holds a change disabling a tool", () => {
 		// A restarted process revives it after the deadline the change's notice gave.
 		setClock(7 * MINUTE_MS);
 		const owner = {
-			sessionManager: { getCwd: () => cwd, getArtifactManager: () => undefined },
+			sessionManager: {
+				getCwd: () => cwd,
+				getArtifactManager: () => undefined,
+				getSessionId: () => "live-session",
+			},
 			effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
 		} as unknown as AgentSession;
 		const ref = AgentRegistry.global().get(AGENT_ID);

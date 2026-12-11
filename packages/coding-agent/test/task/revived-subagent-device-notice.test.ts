@@ -173,7 +173,11 @@ it("sends no command inventory notice from a cold-revived subagent whose stored 
 			"---\nname: release-checklist\ndescription: Walks a release through its checklist.\n---\n\nCheck every box.\n",
 		);
 		const owner = {
-			sessionManager: { getCwd: () => cwd, getArtifactManager: () => undefined },
+			sessionManager: {
+				getCwd: () => cwd,
+				getArtifactManager: () => undefined,
+				getSessionId: () => "live-session",
+			},
 			effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
 			preparedExtensions,
 		} as unknown as AgentSession;
