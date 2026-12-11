@@ -9,26 +9,21 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { $which, TempDir } from "@oh-my-pi/pi-utils";
-import { restoreEnvValue } from "../helpers/settings-test-state";
 
-// An activated venv or conda env outranks PATH (docs/environment-variables.md), so it would
-// hide the PATH order these tests build.
-const ACTIVE_PYTHON_ENV_VARS = ["VIRTUAL_ENV", "CONDA_PREFIX", "CONDA_DEFAULT_ENV"] as const;
-
-// A start probes only when it must choose among several interpreters, so every case puts its
-// `python` ahead of a working `python3` on PATH. A host without one has nothing to choose
-// between, as the gated real-kernel suites skip. `Bun.spawnSync` throws for a name PATH lacks,
-// so the name is looked up first.
+// A start probes only when it must choose among several interpreters. Discovery tries every
+// `python3` before `python`, so each fixture puts its `python3` ahead of a working one on PATH.
+// A host without one has nothing to choose between, as the gated real-kernel suites skip.
+// `Bun.spawnSync` throws for a name PATH lacks, so the name is looked up first.
 const PYTHON3 = $which("python3");
 const HAS_PYTHON3 =
 	PYTHON3 !== null &&
 	Bun.spawnSync([PYTHON3, "-c", "import sys"], { stdout: "ignore", stderr: "ignore" }).exitCode === 0;
 
-function makeSession(cwd: string): ToolSession {
+function makeSession(cwd: string, settings: Settings): ToolSession {
 	return {
 		cwd,
 		hasUI: false,
-		settings: Settings.isolated({ "async.enabled": false }),
+		settings,
 		getSessionFile: () => null,
 		getSessionSpawns: () => null,
 		getEvalSessionId: () => `python-start-candidate-${crypto.randomUUID()}`,
@@ -40,20 +35,24 @@ describe.skipIf(process.platform === "win32" || !HAS_PYTHON3)(
 		? "Python kernel start without the availability check"
 		: "Python kernel start without the availability check (skipped: no working python3 on PATH)",
 	() => {
-		const originalPath = process.env.PATH;
 		let dir: TempDir;
 		let bin: string;
-		let restoreActiveEnv: () => void;
+		let settings: Settings;
 
-		/** Puts an executable `python` first on PATH, in the shell env the kernel reads too. */
+		/** Uses real PATH lookup with a fixture `python3`, without changing the process environment. */
 		function firstPython(script: string): string {
-			const python = path.join(bin, "python");
+			const python = path.join(bin, "python3");
 			fs.writeFileSync(python, `#!/bin/sh\n${script}\n`, { mode: 0o755 });
-			process.env.PATH = `${bin}${path.delimiter}${originalPath}`;
-			vi.spyOn(Settings.prototype, "getShellConfig").mockReturnValue({
+			const searchPath = `${bin}${path.delimiter}${process.env.PATH ?? ""}`;
+			const whichAll = piUtils.$whichAll;
+			vi.spyOn(piUtils, "$whichAll").mockImplementation((command, options) =>
+				whichAll(command, { ...options, PATH: searchPath }),
+			);
+			vi.spyOn(settings, "getShellConfig").mockReturnValue({
 				shell: "/bin/sh",
 				args: ["-c"],
-				env: { PATH: process.env.PATH, HOME: process.env.HOME ?? "" },
+				// An explicit empty VIRTUAL_ENV also prevents discovery from consulting an ambient conda env.
+				env: { PATH: searchPath, HOME: process.env.HOME ?? "", VIRTUAL_ENV: "" },
 				prefix: undefined,
 			});
 			return python;
@@ -63,31 +62,26 @@ describe.skipIf(process.platform === "win32" || !HAS_PYTHON3)(
 			dir = TempDir.createSync("@omp-python-start-candidate-");
 			bin = dir.join("bin");
 			fs.mkdirSync(bin);
-			const previous = new Map(ACTIVE_PYTHON_ENV_VARS.map(name => [name, process.env[name]]));
-			for (const name of ACTIVE_PYTHON_ENV_VARS) restoreEnvValue(name, undefined);
-			restoreActiveEnv = () => {
-				for (const [name, value] of previous) restoreEnvValue(name, value);
-			};
-			// No managed environment: the candidates are PATH's python, then PATH's python3.
+			settings = Settings.isolated({ "async.enabled": false });
+			// No managed environment: the candidates come from the fixture's PATH.
 			vi.spyOn(piUtils, "getPythonEnvDir").mockReturnValue(dir.join("no-managed-env"));
 		});
 
 		afterEach(async () => {
-			process.env.PATH = originalPath;
-			restoreActiveEnv();
 			vi.restoreAllMocks();
 			await disposeAllKernelSessions();
 			dir.removeSync();
 		});
 
 		// bun test skips the availability check, as PI_PYTHON_SKIP_CHECK does in production. The start
-		// must still take the first interpreter that runs, not the first one found: a `python` that
+		// must still take the first interpreter that runs, not the first one found: a `python3` that
 		// cannot start (a version-manager shim with no version selected) ahead of a working `python3`.
-		it("starts the first Python candidate that runs, past a broken python first on PATH", async () => {
-			const broken = firstPython("echo 'no version is set for this python' >&2\nexit 1");
-			expect(enumeratePythonRuntimes(dir.path(), { PATH: process.env.PATH })[0]?.pythonPath).toBe(broken);
+		it("starts the first Python candidate that runs, past a broken python3 first on PATH", async () => {
+			const probed = dir.join("broken-probed");
+			const broken = firstPython(`: > '${probed}'\necho 'no version is set for this python' >&2\nexit 1`);
+			expect(enumeratePythonRuntimes(dir.path(), settings.getShellConfig().env)[0]?.pythonPath).toBe(broken);
 
-			const tool = new EvalTool(makeSession(dir.path()));
+			const tool = new EvalTool(makeSession(dir.path(), settings));
 			const result = await tool.execute("call-python-start-candidate", {
 				language: "py",
 				code: "print(6 * 7)",
@@ -97,6 +91,7 @@ describe.skipIf(process.platform === "win32" || !HAS_PYTHON3)(
 
 			expect(result.details?.isError).not.toBe(true);
 			expect(text).toContain("42");
+			expect(fs.existsSync(probed)).toBe(true);
 			// A real kernel starts here: the ceiling the test runner gives every test, for a bare run too.
 		}, 30_000);
 
@@ -110,7 +105,7 @@ describe.skipIf(process.platform === "win32" || !HAS_PYTHON3)(
 			try {
 				const controller = new AbortController();
 				const cancelled = new Error("cancelled by the test");
-				const start = PythonKernel.start({ cwd: dir.path(), signal: controller.signal });
+				const start = PythonKernel.start({ cwd: dir.path(), settings, signal: controller.signal });
 
 				// Abort once the candidate that never answers has started. A probe that ignored the
 				// signal would wait out its own ten-second bound and report no working interpreter.
@@ -124,14 +119,18 @@ describe.skipIf(process.platform === "win32" || !HAS_PYTHON3)(
 		});
 
 		it("stops probing for a candidate at the caller's deadline", async () => {
-			firstPython("exec sleep 600");
+			const started = dir.join("probe-started");
+			firstPython(`: > '${started}'\nexec sleep 600`);
 
-			const error = await PythonKernel.start({ cwd: dir.path(), deadlineMs: Date.now() + 200 }).catch(e => e);
+			const error = await PythonKernel.start({ cwd: dir.path(), settings, deadlineMs: Date.now() + 200 }).catch(
+				e => e,
+			);
 
 			// The deadline's own TimeoutError: a probe that ignored it would end at its ten-second
 			// bound with "No working Python interpreter found" instead.
 			expect(error).toBeInstanceOf(DOMException);
 			expect((error as DOMException).name).toBe("TimeoutError");
+			expect(fs.existsSync(started)).toBe(true);
 		});
 	},
 );
