@@ -1,0 +1,780 @@
+/**
+ * Every run applies the extensions' `before_agent_start` system prompt from its first request, whatever starts it: a
+ * prompt, a message that triggers a turn (a card's aside), an IRC wake, a background job's result or a batch of agent
+ * messages, in a restarted process too. A run that sent the base prompt without an extension's block would make the
+ * provider write the whole prompt to its cache again, and so would the next run that sends the block.
+ */
+import { afterEach, describe, expect, it } from "bun:test";
+import { type } from "@oh-my-pi/omptype";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { USELESS_NOTICE } from "@oh-my-pi/pi-agent-core/compaction/pruning";
+import type { Message } from "@oh-my-pi/pi-ai";
+import { isAnthropicMessagesModel } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { createAgentSession, type CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { runBtwTurn } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
+import { isEmptyErrorTurn } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import {
+	answer,
+	continuesCachedPrompt,
+	copiesIn,
+	firstPromptDifference,
+	gatewayModelsYml,
+	gatewaySessionOptions,
+	type MessagesRequest,
+	mockGatewayFetch,
+	streamedAnswer,
+	textOf,
+	toolCallAnswer,
+	toolResultOf,
+	withoutCacheControl,
+	wireToolTokens,
+} from "../helpers/anthropic-gateway";
+
+/** The guidelines block the extension below appends. */
+const GUIDE = "Look a symbol up in the code graph before you read the files that may define it.";
+
+/** Appends {@link GUIDE} to the system prompt it is given, as a code-graph extension adds its guidelines. */
+const appendsGuide: ExtensionFactory = pi => {
+	pi.on("before_agent_start", event => ({ systemPrompt: [...event.systemPrompt, GUIDE] }));
+};
+
+/** `later` reads all of `earlier`'s prompt from the cache; a failure names the first byte at which it stops. */
+function expectContinues(earlier: MessagesRequest | undefined, later: MessagesRequest | undefined): void {
+	if (!earlier || !later) throw new Error("Expected both requests");
+	expect({
+		continues: continuesCachedPrompt(earlier, later),
+		difference: firstPromptDifference(earlier, later),
+	}).toEqual({ continues: true, difference: undefined });
+}
+
+/** Sends an Envoy card as an aside that asks for a turn, and waits for that turn. */
+async function sendCard(session: AgentSession, text: string): Promise<void> {
+	await session.sendCustomMessage(
+		{ customType: "envoy-message", content: text, display: true },
+		{ deliverAs: "aside", triggerTurn: true },
+	);
+	await session.waitForIdle();
+}
+
+describe("an extension's before_agent_start system prompt at every kind of run start", () => {
+	const cleanups: (() => void)[] = [];
+	afterEach(() => {
+		for (const cleanup of cleanups.splice(0)) cleanup();
+	});
+
+	/**
+	 * One process on the session file (a new session without one), with {@link appendsGuide} loaded. `nextRequest` resolves
+	 * once the gateway answered one more request than it had when it was called.
+	 */
+	async function runProcess(
+		dir: TempDir,
+		sessionFile: string | undefined,
+		steps: (session: AgentSession, nextRequest: () => Promise<void>) => Promise<void>,
+	): Promise<{ requests: MessagesRequest[]; sessionFile: string }> {
+		const waiting: (() => void)[] = [];
+		const { requests, restore } = mockGatewayFetch(turn => {
+			for (const resolve of waiting.splice(0)) resolve();
+			return answer(turn, { cacheWriteTokens: 100 });
+		});
+		cleanups.push(restore);
+		const nextRequest = () => {
+			const arrived = Promise.withResolvers<void>();
+			waiting.push(arrived.resolve);
+			return arrived.promise;
+		};
+		const authStorage = createInMemoryAuthStorage();
+		const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
+		const model = modelRegistry.find("anthropic", "claude-opus-5-5");
+		if (!model) throw new Error("Expected the gateway's claude-opus-5-5");
+		const sessionManager = sessionFile
+			? await SessionManager.open(sessionFile)
+			: SessionManager.create(dir.path(), dir.join("sessions"));
+		const { session } = await createAgentSession({
+			...gatewaySessionOptions(dir),
+			sessionManager,
+			authStorage,
+			modelRegistry,
+			settings: Settings.isolated({ "providers.cacheRetention": "long" }),
+			model,
+			toolNames: ["read", "bash"],
+			contextFiles: [{ path: dir.join("AGENTS.md"), content: "Build with make." }],
+			skills: [],
+			extensions: [appendsGuide],
+		});
+		try {
+			await steps(session, nextRequest);
+			const file = sessionManager.getSessionFile();
+			if (!file) throw new Error("Expected a persisted session");
+			return { requests, sessionFile: file };
+		} finally {
+			await session.dispose();
+			authStorage.close();
+		}
+	}
+
+	it("C1: a card-started run and the prompt-started run after it keep the request prefix", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-card-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const { requests } = await runProcess(dir, undefined, async session => {
+			await sendCard(session, "A card from a peer.");
+			await session.prompt("task");
+		});
+
+		const [card, prompted] = requests;
+		expectContinues(card, prompted);
+		expect(copiesIn(card?.system, GUIDE)).toBe(1);
+	}, 60_000);
+
+	it("C1: a base rebuild after a prompt run does not drop the hook's block from the next card run", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-rebuild-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const { requests } = await runProcess(dir, undefined, async session => {
+			await session.prompt("task");
+			await session.refreshBaseSystemPrompt();
+			await sendCard(session, "A card from a peer.");
+		});
+
+		const [prompted, card] = requests;
+		expectContinues(prompted, card);
+	}, 60_000);
+
+	it("C1: a batch of agent messages that starts a run after a base rebuild carries the hook's block", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-batch-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const { requests } = await runProcess(dir, undefined, async (session, nextRequest) => {
+			await session.prompt("task");
+			await session.refreshBaseSystemPrompt();
+			const continued = nextRequest();
+			await session.followUp("Carry on with the task.", undefined, { synthetic: true });
+			await continued;
+			await session.waitForIdle();
+		});
+
+		const [prompted, continuation] = requests;
+		expectContinues(prompted, continuation);
+	}, 60_000);
+
+	it("C1: a job result's run, the first of its process, and an IRC wake after a base rebuild carry the hook's block", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-wake-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const { requests } = await runProcess(dir, undefined, async (session, nextRequest) => {
+			const manager = session.asyncJobManager;
+			if (!manager) throw new Error("Expected the session's job manager");
+			manager.register("bash", "build", async () => "build passed", { id: "job-1", ownerId: MAIN_AGENT_ID });
+			await manager.waitForOwnerJobs(MAIN_AGENT_ID, { excludeSuppressed: true });
+			await manager.drainDeliveries({ filter: { ownerId: MAIN_AGENT_ID } });
+			await session.waitForRunEnd();
+			// The rebuilt base leaves the job run's override behind, so only the wake's own preparation adds the block.
+			await session.refreshBaseSystemPrompt();
+			const woken = nextRequest();
+			await session.deliverIrcMessage({
+				id: "irc-1",
+				from: "Peer",
+				to: MAIN_AGENT_ID,
+				body: "ping",
+				ts: Date.now(),
+			});
+			await woken;
+			await session.waitForIdle();
+			await session.prompt("task");
+		});
+
+		const [jobResult, wake, prompted] = requests;
+		expectContinues(jobResult, wake);
+		expectContinues(wake, prompted);
+		expect(copiesIn(jobResult?.system, GUIDE)).toBe(1);
+	}, 60_000);
+
+	it("C2: a restarted process's first card-started request continues the last request before the restart", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-restart-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const live = await runProcess(dir, undefined, async session => {
+			await session.prompt("task");
+		});
+		// Nothing the prompt is built from changed while no process ran, so the restarted process restores it.
+		const resumed = await runProcess(dir, live.sessionFile, async session => {
+			await sendCard(session, "A card from a peer.");
+		});
+
+		expectContinues(live.requests.at(-1), resumed.requests[0]);
+	}, 60_000);
+});
+
+const PROBE = "probe_result";
+
+async function withMaintenanceSession(
+	settings: Record<string, unknown>,
+	toolText: string,
+	reply: (turn: number) => Response,
+	run: (session: AgentSession, requests: MessagesRequest[]) => Promise<void>,
+	options?: {
+		seedPrompt?: string;
+		nativeCompaction?: boolean;
+		toolNames?: string[];
+		resume?: (session: AgentSession, requests: MessagesRequest[]) => Promise<void>;
+	},
+): Promise<void> {
+	using dir = TempDir.createSync("@pi-prefix-maintenance-");
+	await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+	const authStorage = createInMemoryAuthStorage();
+	const { requests, restore } = mockGatewayFetch(reply);
+	try {
+		const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
+		const model = modelRegistry.find("anthropic", "claude-opus-5-5");
+		if (!model || !isAnthropicMessagesModel(model))
+			throw new Error("Expected the gateway's Anthropic claude-opus-5-5");
+		if (options?.nativeCompaction) {
+			model.compat = { ...model.compat, bedrockMessagesApi: true };
+		}
+		const tool: NonNullable<CreateAgentSessionOptions["customTools"]>[number] = {
+			name: PROBE,
+			label: PROBE,
+			description: "Return the fixture's tool result",
+			parameters: type({}),
+			execute: async () => ({
+				content: [{ type: "text" as const, text: toolText }],
+				details: undefined,
+				useless: true,
+			}),
+		};
+		const openSession = (sessionManager: SessionManager) =>
+			createAgentSession({
+				...gatewaySessionOptions(dir),
+				sessionManager,
+				authStorage,
+				modelRegistry,
+				// A successful tail reply can prune only when thinking is not prefix-bound.
+				model:
+					settings["compaction.dropUseless"] && model.thinking
+						? { ...model, thinking: { ...model.thinking, prefixBinding: false } }
+						: model,
+				settings: Settings.isolated({
+					"providers.cacheRetention": "long",
+					"retry.enabled": false,
+					"retry.usageAwareFallback": false,
+					"todo.enabled": false,
+					"compaction.dropUseless": false,
+					"compaction.supersedeReads": false,
+					...settings,
+				}),
+				toolNames: options?.toolNames ?? [PROBE],
+				customTools: [tool],
+				contextFiles: [],
+				skills: [],
+			});
+		let manager = SessionManager.create(dir.path(), dir.join("sessions"));
+		if (options?.seedPrompt !== undefined) {
+			const { session } = await openSession(manager);
+			try {
+				await session.prompt(options.seedPrompt);
+				await session.waitForIdle();
+			} finally {
+				await session.dispose();
+			}
+			const sessionFile = manager.getSessionFile();
+			if (!sessionFile) throw new Error("Expected a persisted session to reopen");
+			manager = await SessionManager.open(sessionFile);
+		}
+		const { session } = await openSession(manager);
+		try {
+			await run(session, requests);
+		} finally {
+			await session.dispose();
+		}
+		if (options?.resume) {
+			const sessionFile = manager.getSessionFile();
+			if (!sessionFile) throw new Error("Expected a persisted session to resume");
+			const { session: resumed } = await openSession(await SessionManager.open(sessionFile));
+			try {
+				await options.resume(resumed, requests);
+			} finally {
+				await resumed.dispose();
+			}
+		}
+	} finally {
+		restore();
+		authStorage.close();
+	}
+}
+
+it("X10: after a mid-run handoff compaction, the run's next request carries the compacted context", async () => {
+	const old = "ARCHIVED HISTORY";
+	const kept = "CURRENT TASK";
+	const handoff = "## Goal\nFinish the current task from the probe result.";
+	await withMaintenanceSession(
+		{
+			"compaction.enabled": true,
+			"compaction.methodOrder": ["handoff"],
+			"compaction.asyncEnabled": false,
+			"compaction.midTurnEnabled": true,
+			"compaction.keepRecentTokens": 256,
+			"compaction.thresholdTokens": 20_000,
+			"contextPromotion.enabled": false,
+		},
+		"Probe result.",
+		turn => {
+			if (turn === 2) return toolCallAnswer(turn, PROBE, {}, { inputTokens: 24_000 });
+			if (turn === 3) {
+				return streamedAnswer(
+					turn,
+					{ type: "text", text: "" },
+					[{ type: "text_delta", text: handoff }],
+					"end_turn",
+				);
+			}
+			return answer(turn);
+		},
+		async (session, requests) => {
+			await sendCard(session, kept);
+
+			const branch = session.sessionManager.getBranch();
+			const cuts = branch.filter(entry => entry.type === "compaction");
+			expect(cuts).toHaveLength(1);
+			const cut = cuts[0]!;
+			expect(cut.tokensBefore).toBeGreaterThan(20_000);
+			expect(cut.method).toBe("handoff");
+			expect(cut.summary).toContain(handoff);
+			const firstKept = session.sessionManager.getEntry(cut.firstKeptEntryId);
+			if (firstKept?.type !== "message" || firstKept.message.role !== "assistant") {
+				throw new Error("Expected the kept region to start at the earlier answer");
+			}
+			const keptStartText = textOf(firstKept.message.content).trim();
+			expect(keptStartText).toBe("seen 1");
+
+			expect(requests).toHaveLength(4);
+			const [, before, side, next] = requests;
+			expect(textOf(before.messages.map(message => message.content))).toContain(old);
+			expect(toolResultOf(side, "toolu_2")).toBeDefined();
+			const nextText = textOf(next.messages.map(message => message.content));
+			expect(nextText).toContain(handoff);
+			expect(nextText).toContain(kept);
+			expect(nextText).toContain(keptStartText);
+			expect(nextText).not.toContain(old);
+			expect(textOf(toolResultOf(next, "toolu_2"))).toContain("Probe result.");
+
+			const tokenizer = session.agent.tokenizer;
+			const wireTokens = (request: MessagesRequest) =>
+				tokenizer.countTokens(textOf(request.system)) +
+				(request.tools ?? []).reduce((sum, tool) => sum + wireToolTokens(tokenizer, tool), 0) +
+				tokenizer.countTokens(textOf(request.messages.map(message => message.content)));
+			expect(Math.abs(wireTokens(next) - cut.tokensAfter!)).toBeLessThan(512);
+			expect(wireTokens(before) - wireTokens(next)).toBeGreaterThan(8000);
+		},
+		{ seedPrompt: `${old}\n${"Earlier work and results.\n".repeat(2400)}` },
+	);
+}, 60_000);
+
+async function runPruneCase(
+	refusals: number,
+	toolText: string,
+	check: (before: Message[], after: Message[], requests: MessagesRequest[], session: AgentSession) => void,
+): Promise<void> {
+	await withMaintenanceSession(
+		{
+			"compaction.enabled": false,
+			"compaction.dropUseless": true,
+		},
+		toolText,
+		turn => (turn === 1 ? toolCallAnswer(turn, PROBE, {}) : answer(turn, { cacheWriteTokens: 100 })),
+		async (session, requests) => {
+			const streamFn = session.agent.streamFn;
+			let refused = 0;
+			const providerContexts: Message[][] = [];
+			session.agent.streamFn = (model, context, options) => {
+				if (refused < refusals) {
+					refused++;
+					const stream = new AssistantMessageEventStream();
+					stream.push({
+						type: "error",
+						reason: "error",
+						error: {
+							role: "assistant",
+							content: [],
+							api: model.api,
+							provider: model.provider,
+							model: model.id,
+							stopReason: "error",
+							errorStatus: 429,
+							errorMessage: "Rate limited",
+							usage: {
+								input: 0,
+								output: 0,
+								cacheRead: 0,
+								cacheWrite: 0,
+								totalTokens: 0,
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+							},
+							timestamp: Date.now(),
+						},
+					});
+					stream.end();
+					return stream;
+				}
+				providerContexts.push(structuredClone(context.messages));
+				return streamFn(model, context, options);
+			};
+			for (let i = 0; i < refusals; i++) {
+				await session.prompt(`Refused prompt ${i + 1}`);
+				await session.waitForIdle();
+			}
+			await session.prompt("Run the probe");
+			await session.waitForIdle();
+			expect(
+				session.sessionManager
+					.getBranch()
+					.filter(
+						entry =>
+							entry.type === "message" &&
+							entry.message.role === "toolResult" &&
+							entry.message.prunedAt !== undefined,
+					),
+			).toHaveLength(1);
+			await session.prompt("Continue after the prune");
+			await session.waitForIdle();
+			expect(requests).toHaveLength(3);
+			check(providerContexts[1]!, providerContexts[2]!, requests, session);
+		},
+	);
+}
+
+it("X10: a prune rebuild keeps the empty error turns the live context carried", async () => {
+	await runPruneCase(2, "A consumed result.\n".repeat(50), (before, after, requests) => {
+		const beforeResult = before.findIndex(message => message.role === "toolResult");
+		const afterResult = after.findIndex(message => message.role === "toolResult");
+		expect(beforeResult).toBeGreaterThan(0);
+		expect(afterResult).toBeGreaterThan(0);
+		const prefix = before.slice(0, beforeResult);
+		expect(
+			prefix.filter(
+				message => message.role === "assistant" && message.errorStatus === 429 && isEmptyErrorTurn(message),
+			),
+		).toHaveLength(2);
+		const requestContent = (messages: Message[]) => messages.map(({ role, content }) => ({ role, content }));
+		expect(requestContent(after.slice(0, afterResult))).toEqual(requestContent(prefix));
+		const prefixRequest = (request: MessagesRequest): MessagesRequest => {
+			const target = toolResultOf(request, "toolu_1");
+			const end = request.messages.findIndex(
+				message => Array.isArray(message.content) && message.content.includes(target),
+			);
+			expect(end).toBeGreaterThan(0);
+			return { ...request, messages: request.messages.slice(0, end) };
+		};
+		expectContinues(prefixRequest(requests[1]!), prefixRequest(requests[2]!));
+	});
+}, 60_000);
+
+it("X10: a prune that saves more than its write still replaces its results", async () => {
+	const large = "Large consumed probe result.\n".repeat(1000);
+	await runPruneCase(0, large, (_before, _after, requests, session) => {
+		const before = textOf(toolResultOf(requests[1], "toolu_1"));
+		const after = textOf(toolResultOf(requests[2], "toolu_1"));
+		const tokenizer = session.agent.tokenizer;
+		expect(tokenizer.countTokens(before) - tokenizer.countTokens(after)).toBeGreaterThan(2000);
+		expect(before.trimStart().startsWith("Large consumed probe result.")).toBe(true);
+		expect(after.trim()).toBe(USELESS_NOTICE);
+	});
+}, 60_000);
+
+function emptyRateLimit(): Response {
+	return Response.json(
+		{ type: "error", error: { type: "rate_limit_error", message: "Rate limited before sending output" } },
+		{ status: 429, headers: { "x-should-retry": "false" } },
+	);
+}
+
+async function runWarmResumeCase(prune: boolean): Promise<void> {
+	await withMaintenanceSession(
+		{ "compaction.enabled": false, "compaction.dropUseless": prune },
+		"Large consumed probe result.\n".repeat(1000),
+		turn => {
+			if (turn <= 2) return emptyRateLimit();
+			if (turn === 4) return toolCallAnswer(turn, PROBE, {});
+			return answer(turn, { cacheWriteTokens: 100 });
+		},
+		async (session, requests) => {
+			let empty429s = 0;
+			const unsubscribe = session.subscribe(event => {
+				if (
+					event.type === "message_end" &&
+					event.message.role === "assistant" &&
+					event.message.errorStatus === 429 &&
+					event.message.content.length === 0 &&
+					isEmptyErrorTurn(event.message)
+				) {
+					empty429s++;
+				}
+			});
+			session.setThinkingLevel(ThinkingLevel.High);
+			await session.prompt("Refused prompt one");
+			await session.prompt("Refused prompt two");
+			unsubscribe();
+			expect(empty429s).toBe(2);
+			await session.prompt("Answer at high effort");
+			session.setThinkingLevel(ThinkingLevel.Low);
+			await session.prompt("Run the probe at low effort");
+			await session.waitForIdle();
+			const branch = session.sessionManager.getBranch();
+			expect(
+				branch.filter(
+					entry =>
+						entry.type === "message" &&
+						entry.message.role === "toolResult" &&
+						entry.message.prunedAt !== undefined,
+				),
+			).toHaveLength(prune ? 1 : 0);
+			expect(branch.some(entry => entry.type === "compaction")).toBe(false);
+			await session.prompt("Continue in the same process");
+			expect(requests).toHaveLength(6);
+			const latest = requests[5]!;
+			expect(textOf(toolResultOf(latest, "toolu_4")).trim()).toBe(
+				prune ? USELESS_NOTICE : textOf(toolResultOf(requests[4], "toolu_4")).trim(),
+			);
+			expect(latest.messages).toContainEqual(
+				expect.objectContaining({ role: "system", output_config: { effort: "low" } }),
+			);
+			expect(latest.messages.filter(message => message.role === "assistant")).toHaveLength(3);
+		},
+		{
+			resume: async (session, requests) => {
+				expect(session.getPromptCacheStatus()).toMatchObject({ state: "warm", inferred: true });
+				const before = requests.at(-1)!;
+				await session.prompt("Continue in the resumed process");
+				expect(requests).toHaveLength(7);
+				const after = requests[6]!;
+				expectContinues(before, after);
+				expect({ ...after, messages: [] }).toEqual({ ...before, messages: [] });
+			},
+		},
+	);
+}
+
+it("Row A: a warm resume after empty 429s and a prune continues the provider prefix", async () => {
+	await runWarmResumeCase(true);
+}, 60_000);
+
+it("Row B: a warm resume after empty 429s without a prune continues the provider prefix", async () => {
+	await runWarmResumeCase(false);
+}, 60_000);
+
+it("Row older record: a warm resume moves the legacy effort control once and then keeps it", async () => {
+	const lowControl = { role: "system", output_config: { effort: "low" } };
+	const expectLowBefore = (request: MessagesRequest, prompt: string) => {
+		expect(request.messages.filter(message => message.role === "system")).toEqual([
+			expect.objectContaining(lowControl),
+		]);
+		expect(request.messages.at(-2)).toMatchObject(lowControl);
+		expect(textOf(request.messages.at(-1)?.content)).toContain(prompt);
+	};
+	await withMaintenanceSession(
+		{ "compaction.enabled": false },
+		"Unused tool result",
+		turn => (turn === 1 ? emptyRateLimit() : answer(turn, { cacheWriteTokens: 100 })),
+		async (session, requests) => {
+			session.setThinkingLevel(ThinkingLevel.High);
+			await session.prompt("Refused prompt");
+			await session.prompt("Answer at high effort");
+			session.setThinkingLevel(ThinkingLevel.Low);
+			await session.prompt("Answer at low effort");
+			expect(requests).toHaveLength(3);
+			expectLowBefore(requests[2]!, "Answer at low effort");
+
+			const stored = session.sessionManager.getBranch().findLast(entry => entry.type === "message");
+			if (stored?.message.role !== "assistant" || !stored.message.requestControls) {
+				throw new Error("Expected a stored assistant control record");
+			}
+			const messageIndex = session.agent.state.messages.length - 1;
+			expect(messageIndex).toBe(5);
+			stored.message.requestControls = { ...stored.message.requestControls, messageIndex };
+			await session.sessionManager.rewriteEntries();
+		},
+		{
+			resume: async (session, requests) => {
+				expect(session.getPromptCacheStatus()).toMatchObject({ state: "warm", inferred: true });
+				expect(session.agent.state.messages).toHaveLength(5);
+				expect(session.agent.state.messages.at(-1)).toMatchObject({
+					requestControls: { messageIndex: 5, effort: { topLevel: "high", tail: "low" } },
+				});
+				await session.prompt("Continue after the warm resume");
+				expect(requests).toHaveLength(4);
+				const resumed = requests[3]!;
+				expectLowBefore(resumed, "Continue after the warm resume");
+				expect(continuesCachedPrompt(requests[2]!, resumed)).toBe(false);
+
+				await session.prompt("Continue again");
+				expect(requests).toHaveLength(5);
+				expectContinues(resumed, requests[4]);
+				expect(requests[4]!.messages.filter(message => message.role === "system")).toEqual([
+					expect.objectContaining(lowControl),
+				]);
+			},
+		},
+	);
+}, 60_000);
+
+async function promptWithEmptyRateLimit(session: AgentSession): Promise<void> {
+	await session.prompt("Refused prompt");
+	expect(session.agent.state.messages.at(-1)).toMatchObject({
+		role: "assistant",
+		content: [],
+		errorStatus: 429,
+		stopReason: "error",
+	});
+}
+
+async function runSideEffortCase(side: "native compaction" | "handoff" | "/btw"): Promise<void> {
+	const nativeCompaction = side === "native compaction";
+	await withMaintenanceSession(
+		{
+			"compaction.enabled": false,
+			"compaction.methodOrder": ["remote"],
+			"compaction.keepRecentTokens": 1,
+		},
+		"Probe result.",
+		turn => {
+			if (turn === 1) return emptyRateLimit();
+			if (nativeCompaction && turn === 5) {
+				return streamedAnswer(turn, { type: "compaction", content: "Summary", signature: "sig" }, [], "compaction");
+			}
+			if (side === "handoff" && turn === 5) {
+				return streamedAnswer(
+					turn,
+					{ type: "text", text: "" },
+					[{ type: "text_delta", text: "## Goal\nContinue from the last answer at low effort." }],
+					"end_turn",
+					{ cacheWriteTokens: 100 },
+				);
+			}
+			return answer(turn, { cacheWriteTokens: 100 });
+		},
+		async (session, requests) => {
+			session.setThinkingLevel(ThinkingLevel.High);
+			await promptWithEmptyRateLimit(session);
+			await session.prompt("Answer at high effort");
+			session.setThinkingLevel(ThinkingLevel.Low);
+			await session.prompt("Answer at low effort");
+			expect(session.agent.state.messages.at(-1)).toMatchObject({
+				role: "assistant",
+				requestControls: { effort: { topLevel: "high", tail: "low" } },
+			});
+			await session.prompt("Continue in the same process");
+			expect(requests).toHaveLength(4);
+			const live = requests[3]!;
+			const lowControl = { role: "system", output_config: { effort: "low" } };
+			expect(live.messages[3]).toMatchObject(lowControl);
+
+			switch (side) {
+				case "native compaction":
+					await session.compact(undefined, { suppressContinuation: true });
+					break;
+				case "handoff":
+					await session.compact(undefined, { mode: "handoff", suppressContinuation: true });
+					break;
+				case "/btw":
+					await runBtwTurn(session, {
+						question: "What was the last answer?",
+						conversationKey: "btw:effort",
+						onTextDelta: () => {},
+						signal: new AbortController().signal,
+					});
+					break;
+			}
+			expect(requests).toHaveLength(5);
+			const request = requests[4]!;
+			if (nativeCompaction) {
+				expect(request).toMatchObject({ compaction: { type: "summarize" } });
+				expect(textOf(request.messages.map(message => message.content))).toContain("seen 3");
+			}
+
+			expect(request.messages.filter(message => message.role === "system")).toEqual([live.messages[3]]);
+			const common = nativeCompaction ? live.messages.slice(0, -1) : live.messages;
+			expect(withoutCacheControl(request.messages.slice(0, common.length))).toBe(withoutCacheControl(common));
+		},
+		{ nativeCompaction },
+	);
+}
+
+it("Row C: native compaction replays the effort change after an empty 429", async () => {
+	await runSideEffortCase("native compaction");
+}, 60_000);
+
+it("Row D: handoff replays the effort change after an empty 429", async () => {
+	await runSideEffortCase("handoff");
+}, 60_000);
+
+it("Row E: /btw replays the effort change after an empty 429", async () => {
+	await runSideEffortCase("/btw");
+}, 60_000);
+
+it("Row F: an effort change after an empty 429 keeps the failed request's top-level effort", async () => {
+	await withMaintenanceSession(
+		{ "compaction.enabled": false },
+		"Probe result.",
+		turn => (turn === 1 ? emptyRateLimit() : answer(turn)),
+		async (session, requests) => {
+			session.setThinkingLevel(ThinkingLevel.High);
+			await promptWithEmptyRateLimit(session);
+			session.setThinkingLevel(ThinkingLevel.Low);
+			await session.prompt("Answer at low effort");
+
+			expect(requests).toHaveLength(2);
+			const [failed, next] = requests;
+			expect(failed).toHaveProperty("output_config.effort", "high");
+			expect(next).toHaveProperty("output_config.effort", "high");
+			expect(next.messages.map(message => message.role)).toEqual(["user", "system", "user"]);
+			const lowControl = { role: "system", content: [], output_config: { effort: "low" } };
+			expect(next.messages[1]).toEqual(lowControl);
+			expect(textOf(next.messages[0].content)).toContain("Refused prompt");
+			expect(textOf(next.messages[2].content)).toContain("Answer at low effort");
+		},
+	);
+}, 60_000);
+
+it("Row G: a tool change after an empty 429 keeps the failed request's tool declaration", async () => {
+	await withMaintenanceSession(
+		{ "compaction.enabled": false, "goal.enabled": true, "dev.autoqa": true },
+		"Probe result.",
+		turn => (turn === 1 ? emptyRateLimit() : answer(turn)),
+		async (session, requests) => {
+			await promptWithEmptyRateLimit(session);
+			expect(session.getActiveToolNames().sort()).toEqual([PROBE, "read", "report_issue"]);
+			await session.setActiveToolsByName([PROBE]);
+			expect(session.getActiveToolNames().sort()).toEqual([PROBE, "report_issue"]);
+			await session.prompt("Answer without read");
+
+			expect(requests).toHaveLength(2);
+			const [failed, next] = requests;
+			// Goal is declared on standby; Auto-QA keeps report_issue top-level while bash is unavailable.
+			expect(failed.tools?.map(tool => tool.name).sort()).toEqual(["goal", PROBE, "read", "report_issue"]);
+			expect(failed.tools?.find(tool => tool.name === "goal")).toMatchObject({ defer_loading: true });
+			expect(next.tools).toEqual(failed.tools);
+			expect(failed.messages.map(message => message.role)).toEqual(["user"]);
+			expect(next.messages.map(message => message.role)).toEqual(["user", "user", "user", "system"]);
+			expect(
+				next.messages.filter(message => message.role === "user").map(message => textOf(message.content).trim()),
+			).toEqual([
+				expect.stringContaining("Refused prompt"),
+				expect.stringContaining("No longer available: read"),
+				"Answer without read",
+			]);
+			expect(withoutCacheControl(next.messages.slice(0, failed.messages.length))).toBe(
+				withoutCacheControl(failed.messages),
+			);
+			const readRemoval = {
+				role: "system",
+				content: [{ type: "tool_removal", tool: { type: "tool_reference", name: "read" } }],
+			};
+			expect(next.messages.filter(message => message.role !== "user")).toEqual([readRemoval]);
+			expect(next.messages.at(-1)).toEqual(readRemoval);
+		},
+		{ toolNames: [PROBE, "read"] },
+	);
+}, 60_000);
