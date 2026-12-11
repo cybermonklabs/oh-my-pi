@@ -357,6 +357,33 @@ describe("stringifyJsonIteratively", () => {
 // RPC `get_tree` of a session longer than about 10,000 entries nests each one under its parent,
 // past where `JSON.stringify` runs out of stack; without the fallback the command fails.
 describe("stringifyDeepJson", () => {
+	it("preserves a user RangeError without calling toJSON or getters again", () => {
+		const failure = new RangeError("application range");
+		let jsonCalls = 0;
+		let getterCalls = 0;
+		const value = {
+			get first() {
+				getterCalls++;
+				return "read once";
+			},
+			last: {
+				toJSON() {
+					jsonCalls++;
+					throw failure;
+				},
+			},
+		};
+		let caught: unknown;
+		try {
+			stringifyDeepJson(value);
+		} catch (error) {
+			caught = error;
+		}
+		expect(caught).toBe(failure);
+		expect(jsonCalls).toBe(1);
+		expect(getterCalls).toBe(1);
+	});
+
 	it("writes a 100,000-deep chain that JSON.stringify cannot", () => {
 		let chain: unknown = { id: "leaf", children: [] };
 		let expected = '{"id":"leaf","children":[]}';

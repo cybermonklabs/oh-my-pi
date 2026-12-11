@@ -132,6 +132,34 @@ function retryTaskSnapshot(details: TaskToolDetails, expanded = false, isPartial
 	});
 }
 
+test("shortens current and recent path arguments without rewriting search patterns", () => {
+	const home = os.homedir();
+	const file = `${home}/private/file`;
+	// The preview is bounded to 40 cells, so a long home leaves only the pattern's prefix visible.
+	for (const [key, recent, args, expected] of [
+		["file_path", false, file, "~/private/file"],
+		["path", true, file, "~/private/file"],
+		["command", false, `cat <${file}`, "cat <~/private/file"],
+		["task", false, `Inspect ${file}`, "Inspect ~/private/file"],
+		["prompt", false, `Explain ${file}`, "Explain ~/private/file"],
+		["pattern", false, file, file.slice(0, 30)],
+	] as const) {
+		const progress = retryProgress(
+			recent
+				? { recentTools: [{ tool: "read", args, argsKey: key, endMs: 1 }] }
+				: { currentTool: "read", currentToolArgs: args, currentToolArgsKey: key },
+		);
+		const { rows } = retryTaskSnapshot({
+			projectAgentsDir: null,
+			results: [],
+			totalDurationMs: 0,
+			progress: [progress],
+		});
+		expect(rows).toContain(expected);
+		if (key !== "pattern") expect(rows).not.toContain(home);
+	}
+});
+
 test("waiting task rows and native retry props name the provider reason, not its envelope", () => {
 	const { rows, native } = retryTaskSnapshot({
 		projectAgentsDir: null,

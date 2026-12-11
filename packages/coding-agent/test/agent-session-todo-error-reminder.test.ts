@@ -8,6 +8,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { isSessionSettled } from "@oh-my-pi/pi-coding-agent/session/session-settle";
 import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools";
+import { nestedChain } from "../../ai/test/helpers/deep-nesting";
 import { messageTexts, toolCallResponse, useSessionHarness } from "./helpers/agent-session-8";
 
 const REMINDER_MARKER = "todo failed, so todo progress is not visible to the user.";
@@ -37,6 +38,14 @@ const cases: Case[] = [
 	{
 		name: "drops the reminder only after its append retry succeeds",
 		calls: [missingItems, retry],
+		phases: [["Write code", "Add tests"], ["Release"]],
+	},
+	{
+		name: "drops the reminder after a retry whose arguments nest past JSON.stringify's reach",
+		calls: [
+			["todo-fail", { note: nestedChain(), op: "append", phase: "Build", items: [] }],
+			["todo-retry", { note: nestedChain(), op: "append", phase: "Build", items: ["Add tests"] }],
+		],
 		phases: [["Write code", "Add tests"], ["Release"]],
 	},
 	{

@@ -75,7 +75,15 @@ import {
 	OPENAI_HEADER_VALUES,
 	OPENAI_HEADERS,
 } from "@oh-my-pi/pi-catalog/wire/codex";
-import { $env, isRecord, logger, prompt, stringifyJson, structuredCloneJSON } from "@oh-my-pi/pi-utils";
+import {
+	$env,
+	isRecord,
+	logger,
+	prompt,
+	stringifyDeepJson,
+	stringifyJson,
+	structuredCloneJSON,
+} from "@oh-my-pi/pi-utils";
 import { dataUrlImageSize } from "../image-tokens";
 import { Tokenizer } from "../tokenizer";
 import { appendAzureApiVersion, resolveAzureOpenAiBaseUrl } from "./azure-openai-endpoint";
@@ -647,6 +655,9 @@ function computerFailureNote(call: Record<string, unknown>, output: string): Rec
 // Native history construction (responses-API shape)
 // ============================================================================
 
+/** Probe deep tool arguments before writing; preserve bigints as decimal strings. */
+const CALL_ARGUMENTS_JSON = { bigintAsString: true, probeDepth: true } as const;
+
 /**
  * Build the OpenAI Responses-API native history array from LLM messages.
  *
@@ -862,7 +873,7 @@ export function buildOpenAiNativeHistory(
 						id: itemId,
 						call_id: normalized.callId,
 						name: block.name,
-						arguments: stringifyJson(block.arguments) ?? "null",
+						arguments: stringifyDeepJson(block.arguments, CALL_ARGUMENTS_JSON) ?? "null",
 					});
 				}
 			}

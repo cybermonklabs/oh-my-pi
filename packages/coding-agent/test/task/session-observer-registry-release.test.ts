@@ -195,4 +195,26 @@ describe("SessionObserverRegistry rows of ended runs", () => {
 			observers.dispose();
 		}
 	}, 5_000);
+
+	it("drops nested task details on abort and on a late final progress frame", () => {
+		const { observers, emit } = observe();
+		const nested: TaskToolDetails = { projectAgentsDir: null, results: [], totalDurationMs: 0 };
+		const insideTask = (status: AgentProgress["status"], toolCount: number) => {
+			const frame = progress(status, toolCount);
+			return { ...frame, progress: { ...frame.progress, currentTool: "task", inflightTaskDetails: nested } };
+		};
+		try {
+			emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
+			emit(TASK_SUBAGENT_PROGRESS_CHANNEL, insideTask("running", 1));
+			expect(observers.getSession(ID)?.progress?.inflightTaskDetails).toBe(nested);
+			emit(TASK_SUBAGENT_PROGRESS_CHANNEL, insideTask("aborted", 1));
+			emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("aborted"));
+			expect(observers.getSession(ID)?.progress).not.toHaveProperty("inflightTaskDetails");
+			emit(TASK_SUBAGENT_PROGRESS_CHANNEL, insideTask("aborted", 2));
+			expect(observers.getSession(ID)?.progress?.toolCount).toBe(2);
+			expect(observers.getSession(ID)?.progress).not.toHaveProperty("inflightTaskDetails");
+		} finally {
+			observers.dispose();
+		}
+	});
 });

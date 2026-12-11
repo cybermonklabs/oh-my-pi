@@ -1,6 +1,6 @@
 import * as path from "node:path";
 import * as vm from "node:vm";
-import { $which } from "@oh-my-pi/pi-utils";
+import { $which, stringifyDeepJson, stringifyJsonIteratively } from "@oh-my-pi/pi-utils";
 import { type Document, parseHTML } from "@oh-my-pi/pi-utils/dom";
 import { Marked } from "@oh-my-pi/pi-utils/marked";
 import { PYTHON_INTERRUPT_EVENT_ENV, WindowsInterruptEvent } from "../../src/eval/py/windows-interrupt";
@@ -159,7 +159,7 @@ export function renderExportViewer(
 		cwd: "/tmp",
 	};
 	document.getElementById("session-data")!.textContent = Buffer.from(
-		JSON.stringify({ header, entries, leafId, subSessions }),
+		stringifyDeepJson({ header, entries, leafId, subSessions }, { probeDepth: true })!,
 	).toBase64();
 	Object.defineProperty(window, "location", {
 		value: new URL("https://example.test/export.html"),
@@ -182,6 +182,7 @@ export function renderExportViewer(
 		window,
 		document,
 		ompMarkdown: { Marked },
+		ompJson: { stringifyJsonIteratively },
 		hljs: { getLanguage: () => false, highlight: () => ({ value: "" }), highlightAuto: () => ({ value: "" }) },
 		URL,
 		URLSearchParams,

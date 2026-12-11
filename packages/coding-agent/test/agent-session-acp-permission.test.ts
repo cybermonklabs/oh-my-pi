@@ -35,6 +35,7 @@ import {
 	type ToolCommandState,
 } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { nestedChain } from "../../ai/test/helpers/deep-nesting";
 
 let tempDir: TempDir;
 let session: AgentSession | undefined;
@@ -380,6 +381,21 @@ it.each<[string, Record<string, unknown>, number, Record<string, unknown>]>([
 
 	expect(bridge.requests).toHaveLength(expectedRequests);
 	expect(tool.executeCalls).toBe(1);
+});
+
+it.each([
+	["arguments nested past JSON.stringify's reach", () => ({ note: nestedChain() })],
+	["arguments holding a Date", () => ({ since: new Date(0) })],
+] as const)("an ACP grant covers %s", async (_case, extra) => {
+	const bashTool = makeFakeTool("bash");
+	const bridge = makeBridge(selected("allow_once"));
+	const settings = { "tools.approvalMode": "always-ask", "tools.approval": { bash: "prompt" } };
+	await gate([wrapWithoutUi(bashTool)], bridge, settings);
+
+	await run("bash", { command: "echo hi", ...extra() }, { ctx: { settings: Settings.isolated(settings) } as never });
+
+	expect(bridge.requests).toHaveLength(1);
+	expect(bashTool.executeCalls).toBe(1);
 });
 
 it("emits approval events to extensions while an ACP permission request waits, without holding the dialog", async () => {

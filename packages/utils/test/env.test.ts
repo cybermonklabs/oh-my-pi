@@ -14,6 +14,7 @@ import {
 	stripGitRepoLocationEnv,
 	withOmpOtelEnv,
 } from "@oh-my-pi/pi-utils/env";
+import { createProductionChildEnv } from "../../../scripts/test-env";
 
 const tempDirs: string[] = [];
 const envModulePath = path.join(import.meta.dir, "..", "src", "env.ts");
@@ -32,14 +33,21 @@ function tempProject(dotenv: string, extra: Record<string, string> = {}): string
 	return dir;
 }
 
-/** Runs a script in a fresh Bun (module-load dotenv state included) and parses the JSON it writes. */
+/**
+ * Runs a script in a fresh Bun (module-load dotenv state included) and parses the JSON it writes. The child's
+ * environment is `base` (this process's by default) with `env` on top.
+ */
 async function runFresh(
 	argv: string[],
-	options: { cwd?: string; env?: Record<string, string | undefined> } = {},
+	options: {
+		cwd?: string;
+		base?: Record<string, string | undefined>;
+		env?: Record<string, string | undefined>;
+	} = {},
 ): Promise<unknown> {
 	const proc = Bun.spawn([process.execPath, ...argv], {
 		cwd: options.cwd,
-		env: { ...process.env, ...options.env },
+		env: { ...(options.base ?? process.env), ...options.env },
 		stdout: "pipe",
 		stderr: "pipe",
 	});
@@ -210,9 +218,14 @@ it("stripGitRepoLocationEnv matches case-insensitively on win32 and exactly on P
 });
 
 describe("isBunTestRuntime", () => {
+	/**
+	 * What `isBunTestRuntime()` answers in a child started as production, in a home of its own, with
+	 * `env` (the runner signals each case sets or removes) on top.
+	 */
 	const probe = (env: Record<string, string | undefined>, probePath: string) =>
 		runFresh([probePath], {
 			cwd: tempProject(""),
+			base: createProductionChildEnv(),
 			env: { NODE_ENV: undefined, BUN_ENV: undefined, PI_TEST_RUNTIME: undefined, ...env },
 		});
 	const defaultProbe = path.join(import.meta.dir, "fixtures", "test-runtime-probe.ts");

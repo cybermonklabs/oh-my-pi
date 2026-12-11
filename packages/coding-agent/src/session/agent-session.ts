@@ -124,7 +124,6 @@ import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { EditStore, type PowerAssertionOptions } from "@oh-my-pi/pi-natives";
 import {
 	$env,
-	cloneJsonTree,
 	escapeXmlText,
 	formatDuration,
 	getAgentDbPath,
@@ -138,6 +137,7 @@ import {
 	Serial,
 	Snowflake,
 	stringifyDeepJson,
+	structuredCloneDeep,
 	stringProperty,
 	toError,
 	untilAborted,
@@ -20368,9 +20368,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		markPerCallContextMessage(reminder);
 		messages.push(reminder);
 		if (history?.length) {
-			// Detach before the conversion pipeline can await or mutate caller-owned messages; the copy
-			// keeps its own stack, as deep as a transcript line holds.
-			const detachedHistory = cloneJsonTree(history);
+			// Detach before conversion can await or mutate caller-owned messages. Keep Dates and Maps
+			// as structuredClone does, including beside JSON nested past its native stack.
+			const detachedHistory = structuredCloneDeep(history);
 			if (!conversationKey) for (const message of detachedHistory) markPerCallContextMessage(message);
 			messages.push(...detachedHistory);
 		}

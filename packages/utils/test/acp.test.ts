@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { nestedChain, nestedChainJson } from "../../ai/test/helpers/deep-nesting";
 import {
 	type Agent,
 	AgentSideConnection,
@@ -110,6 +111,20 @@ describe("ACP JSON-RPC transport", () => {
 		expect(await reader.read()).toMatchObject({ value: { method: "b" } });
 		writer.releaseLock();
 		reader.releaseLock();
+	});
+
+	it("writes a message nested past JSON.stringify's reach", async () => {
+		const output = new TransformStream<Uint8Array, Uint8Array>();
+		const stream = ndJsonStream(output.writable, new TransformStream<Uint8Array, Uint8Array>().readable);
+		const writer = stream.writable.getWriter();
+		const written = new Response(output.readable).text();
+
+		await writer.write({ jsonrpc: "2.0", method: "session/update", params: { rawInput: nestedChain() } });
+		await writer.close();
+
+		expect(await written).toBe(
+			`{"jsonrpc":"2.0","method":"session/update","params":{"rawInput":${nestedChainJson()}}}\n`,
+		);
 	});
 
 	it("writes a notification with U+0085/U+2028/U+2029 as one splitlines-safe record", async () => {

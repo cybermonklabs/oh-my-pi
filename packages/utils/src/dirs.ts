@@ -802,13 +802,18 @@ export function getUpdateStateDir(): string {
 	return dirs.rootSubdir("update", "state");
 }
 
+/** Account-owned `<tmpdir>/<prefix>-<uid>` directory, for hosts that know the target account. */
+export function getPrivateTempDir(prefix: string, uid: number | string): string {
+	return path.join(os.tmpdir(), `${prefix}-${uid}`);
+}
+
 /**
  * Return a per-user directory (`<tmpdir>/<prefix>-<uid>`) under the OS temp dir
  * so `bun test` state never collides across accounts sharing `/tmp`.
  */
 export function getTestTempDir(prefix: string): string {
 	const uid = typeof process.getuid === "function" ? process.getuid() : os.userInfo().username;
-	return path.join(os.tmpdir(), `${prefix}-${uid}`);
+	return getPrivateTempDir(prefix, uid);
 }
 
 /**

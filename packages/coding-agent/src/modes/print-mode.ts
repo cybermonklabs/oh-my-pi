@@ -10,7 +10,15 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { errorDisplayText } from "@oh-my-pi/pi-ai/error/error-text";
 import { httpErrorReason } from "@oh-my-pi/pi-ai/error/http-body";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
-import { $flag, formatDuration, logger, postmortem, sanitizeText, stringifyJsonLine } from "@oh-my-pi/pi-utils";
+import {
+	$flag,
+	escapeJsonLineBreakers,
+	formatDuration,
+	logger,
+	postmortem,
+	sanitizeText,
+	stringifyDeepJson,
+} from "@oh-my-pi/pi-utils";
 import { headlessSlashCommandHost } from "../extensibility/extensions/send-user-input-handler";
 import { getSkillSlashCommandName } from "../extensibility/skills";
 import { HINDSIGHT_NOTICE_SOURCE } from "../hindsight/state";
@@ -131,6 +139,9 @@ export function printableEvent(sessionEvent: AgentSessionEvent): unknown {
 	}
 }
 
+/** JSON events can carry tool arguments nested past `JSON.stringify`'s stack. */
+const EVENT_JSON = { probeDepth: true } as const;
+
 /**
  * Serialized print-mode stdout.
  *
@@ -215,7 +226,7 @@ async function runPrintModeCore(
 	if (mode === "json") {
 		const header = session.sessionManager.getHeader();
 		if (header) {
-			stdout.writeLine(`${stringifyJsonLine(header)}\n`);
+			stdout.writeLine(`${escapeJsonLineBreakers(stringifyDeepJson(header, EVENT_JSON)!)}\n`);
 		}
 	}
 	// Typed built-ins and extension input share the live MCP manager.
@@ -370,7 +381,7 @@ async function runPrintModeCore(
 		else if (event.type === "agent_end") lastRunRouteStop = event.stop;
 		// In JSON mode, output all events
 		if (mode === "json") {
-			stdout.writeLine(`${stringifyJsonLine(printableEvent(event))}\n`);
+			stdout.writeLine(`${escapeJsonLineBreakers(stringifyDeepJson(printableEvent(event), EVENT_JSON)!)}\n`);
 		} else if (
 			event.type === "notice" &&
 			(event.source === CREDENTIAL_DISABLED_NOTICE_SOURCE ||
