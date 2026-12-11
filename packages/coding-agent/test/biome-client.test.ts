@@ -177,6 +177,31 @@ describe("BiomeClient lint", () => {
 		});
 	});
 
+	test.skipIf(repoBiome === null)(
+		"ignores excluded files but reports included findings with a real Biome",
+		async () => {
+			const root = await fs.realpath(await makeTempDir());
+			await Bun.write(
+				path.join(root, "biome.json"),
+				JSON.stringify({
+					linter: { enabled: true, rules: { recommended: true } },
+					files: { includes: ["**", "!excluded/**"] },
+				}),
+			);
+			const excludedTarget = path.join(root, "excluded", "lint-me.ts");
+			const includedTarget = path.join(root, "included", "lint-me.ts");
+			const content = "const x: number = 1;\nif (x == 2) {\n}\n";
+			await Bun.write(excludedTarget, content);
+			await Bun.write(includedTarget, content);
+			const biome = new BiomeClient(biomeConfig(repoBiome as string), root);
+			ownedClients.push(biome);
+
+			await expect(biome.lint(excludedTarget)).resolves.toEqual([]);
+			const diagnostics = await biome.lint(includedTarget);
+			expect(diagnostics.find(d => d.code === "lint/suspicious/noDoubleEquals")).toBeDefined();
+		},
+	);
+
 	test.skipIf(repoBiome === null)("returns no diagnostics for a clean file", async () => {
 		const tempDir = await makeTempDir();
 		await Bun.write(
