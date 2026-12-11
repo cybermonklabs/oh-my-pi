@@ -1,4 +1,5 @@
 import { toClinePassWireModelId } from "@oh-my-pi/pi-catalog/cline-pass-model-id";
+import { openAIBaseUrlFromEnv } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { toFirepassWireModelId, toFireworksWireModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
@@ -31,6 +32,7 @@ import {
 	logger,
 	parseImageMetadata,
 	parseStreamingJsonThrottled,
+	stringifyDeepJson,
 	stringifyJson,
 	USER_AGENT,
 } from "@oh-my-pi/pi-utils";
@@ -131,6 +133,7 @@ import type {
 import {
 	applyInferenceHeaders,
 	applySessionHeader,
+	conversationSessionId,
 	resolveOpenCodeGoCacheAffinity,
 	setHeaderIfAbsent,
 } from "./inference-headers";
@@ -152,7 +155,8 @@ export interface OpenAIStrictToolsScope {
 
 export interface OpenAIStrictToolsState {
 	strictTools: {
-		disabledModelScopes: Set<string>;
+		/** Each scope whose endpoint rejected strict tools, by `${provider}:${baseUrl}:${modelId}`. */
+		disabledModelScopes: Map<string, OpenAIStrictToolsScope>;
 	};
 }
 
@@ -174,6 +178,8 @@ export interface OpenAIRequestSetupModel extends OpenAIModelIdentity, CatalogPol
 export interface OpenAICacheOptions {
 	cacheRetention?: CacheRetention;
 	sessionId?: string;
+	/** Conversation a side request branches from; its cache identities fall back to this before `sessionId`. */
+	parentSessionId?: string;
 	promptCacheKey?: string;
 }
 
@@ -190,6 +196,8 @@ export interface OpenAIRequestSetupOptions {
 		deploymentName: string;
 	};
 	sessionId?: string;
+	/** Conversation a side request branches from: its session headers carry this (see `applyInferenceHeaders`). */
+	parentSessionId?: string;
 	promptCacheSessionId?: string;
 	/**
 	 * Explicit prompt-cache identity only, never the sessionId fallback:
@@ -357,15 +365,16 @@ export function resolveOpenAIRequestSetup(
 		providerType: model.providerType,
 		protocol: "openai",
 		sessionId,
+		parentSessionId: options.parentSessionId,
 		cacheAffinity: resolveOpenCodeGoCacheAffinity(model, options.promptCacheAffinityKey),
 	});
 	if (options.promptCacheSessionId && model.compat?.promptCacheSessionHeader) {
 		setHeaderIfAbsent(headers, model.compat.promptCacheSessionHeader, options.promptCacheSessionId);
 	}
-	applySessionHeader(headers, model.compat, options.sessionId);
+	applySessionHeader(headers, model.compat, conversationSessionId(options));
 
 	if (options.defaultBaseUrl !== undefined) {
-		baseUrl = baseUrl ?? ($env.OPENAI_BASE_URL?.trim() || options.defaultBaseUrl);
+		baseUrl = baseUrl ?? (openAIBaseUrlFromEnv() || options.defaultBaseUrl);
 	}
 	// Attribute xAI traffic as omp unless a User-Agent is already set.
 	if (model.provider === "xai" || model.provider === "xai-oauth") {
@@ -555,7 +564,7 @@ export function normalizeOpenRouterResponsesSessionId(sessionId: string | undefi
 /** Resolve a prompt-cache identity, falling back to the provider session unless caching is disabled. */
 export function getOpenAIPromptCacheKey(options: OpenAICacheOptions | undefined): string | undefined {
 	if (resolveCacheRetention(options?.cacheRetention) === "none") return undefined;
-	return normalizeOpenAIPromptCacheKey(options?.promptCacheKey ?? options?.sessionId);
+	return normalizeOpenAIPromptCacheKey(options?.promptCacheKey ?? conversationSessionId(options));
 }
 
 export function getOpenAIResponsesRoutingSessionId(
@@ -566,10 +575,10 @@ export function getOpenAIResponsesRoutingSessionId(
 }
 
 export function getOpenRouterResponsesSessionId(
-	options: Pick<OpenAICacheOptions, "cacheRetention" | "sessionId"> | undefined,
+	options: Pick<OpenAICacheOptions, "cacheRetention" | "sessionId" | "parentSessionId"> | undefined,
 ): string | undefined {
 	if (resolveCacheRetention(options?.cacheRetention) === "none") return undefined;
-	return normalizeOpenRouterResponsesSessionId(options?.sessionId);
+	return normalizeOpenRouterResponsesSessionId(conversationSessionId(options));
 }
 
 export function parseAzureDeploymentNameMap(value: string | undefined): Map<string, string> {
@@ -588,7 +597,7 @@ export function parseAzureDeploymentNameMap(value: string | undefined): Map<stri
 export function createOpenAIStrictToolsState(): OpenAIStrictToolsState {
 	return {
 		strictTools: {
-			disabledModelScopes: new Set<string>(),
+			disabledModelScopes: new Map<string, OpenAIStrictToolsScope>(),
 		},
 	};
 }
@@ -623,7 +632,11 @@ export function disableStrictToolsForScope(
 	scope: OpenAIStrictToolsScope | undefined,
 ): void {
 	if (!scope) return;
-	state?.strictTools.disabledModelScopes.add(`${scope.provider}:${scope.baseUrl ?? ""}:${scope.modelId}`);
+	state?.strictTools.disabledModelScopes.set(`${scope.provider}:${scope.baseUrl ?? ""}:${scope.modelId}`, {
+		provider: scope.provider,
+		baseUrl: scope.baseUrl,
+		modelId: scope.modelId,
+	});
 }
 
 /**
@@ -1001,6 +1014,21 @@ export function shouldDropAutoToolChoiceForReasoning(
 		options?.reasoning !== undefined &&
 		!options.disableReasoning
 	);
+}
+
+/** Whether this model binds reasoning to an append-only Responses input with a developer system role. */
+export function isAppendOnlyModel(model: Model | undefined): boolean {
+	if (model?.api !== "openai-responses" || model.thinking?.prefixBinding !== true || !model.reasoning) return false;
+	const compat = model.compat;
+	return !!compat && "supportsDeveloperRole" in compat && compat.supportsDeveloperRole === true;
+}
+
+/** Keep prompt and tool appends in history, but send them only to a model that consumes them. */
+export function filterAppendOnlyMessages(messages: Message[], model: Model | undefined): Message[] {
+	if (isAppendOnlyModel(model)) return messages;
+	const isAppend = (message: Message) =>
+		message.role === "developer" && (message.promptChange === true || message.additionalTools !== undefined);
+	return messages.some(isAppend) ? messages.filter(message => !isAppend(message)) : messages;
 }
 
 export function resolveOpenAICompatPolicy<TApi extends Api>(
@@ -1414,7 +1442,7 @@ export function isCompiledGrammarTooLargeStrictError(
 interface StrictToolsRetryContext {
 	model: OpenAIModelIdentity;
 	strictToolsApplied: boolean;
-	tools: Tool[] | undefined;
+	tools: { readonly length: number } | undefined;
 }
 
 /**
@@ -2038,6 +2066,10 @@ export interface BuildResponsesInputOptions<TApi extends Api> {
 	strictResponsesPairing: boolean;
 	supportsImageDetailOriginal: boolean;
 	systemRole?: "system" | "developer";
+	/** Send marked prompt changes as developer input, independent of where the caller inserts its system prompt. */
+	developerPromptChanges?: boolean;
+	/** Convert a transcript tool update using the provider's request tool converter. */
+	convertAdditionalTools?: (tools: Tool[]) => ResponseInputItem.AdditionalTools["tools"];
 	nativeHistory?: {
 		/**
 		 * Replay same-provider native history. `false` marks a cold provider
@@ -2318,6 +2350,12 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 	let msgIndex = 0;
 	for (const msg of transformedMessages) {
 		if (msg.role === "user" || msg.role === "developer") {
+			if (msg.role === "developer" && msg.additionalTools && options.convertAdditionalTools) {
+				const tools = options.convertAdditionalTools(msg.additionalTools);
+				if (tools.length > 0) messages.push({ type: "additional_tools", role: "developer", tools });
+				msgIndex++;
+				continue;
+			}
 			const providerPayload = (msg as { providerPayload?: AssistantMessage["providerPayload"] }).providerPayload;
 			const historyItems = options.nativeHistory
 				? getOpenAIResponsesHistoryItems(providerPayload, options.model.provider)
@@ -2357,7 +2395,7 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 					? msg.content.toWellFormed()
 					: undefined;
 			messages.push({
-				role: "user",
+				role: options.developerPromptChanges && msg.role === "developer" && msg.promptChange ? "developer" : "user",
 				content:
 					developerText !== undefined
 						? escapeControlTokens
@@ -2630,6 +2668,14 @@ function ensureRequiredResponsesReasoningReplay(
 	return changed ? repaired : items;
 }
 
+/**
+ * A rebuilt turn writes its tool calls' arguments, which are any JSON, on every request that replays it
+ * (another model's turn, a resumed connection-bound session): arguments nested past `JSON.stringify`'s
+ * recursion skip the attempt that would run out of stack (1.5 s or more each time) and go to the deep
+ * writer. A bigint is written as its decimal string, as `stringifyJson` writes it.
+ */
+const REBUILT_ARGUMENTS_JSON = { bigintAsString: true, probeDepth: true } as const;
+
 export function convertResponsesAssistantMessage<TApi extends Api>(
 	assistantMsg: AssistantMessage,
 	model: Model<TApi>,
@@ -2791,7 +2837,7 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
 			call_id: normalized.callId,
 			name: encodeResponsesToolName(functionName, toolNaming),
 			...(block.namespace ? { namespace: block.namespace } : {}),
-			arguments: stringifyJson(block.arguments) ?? "null",
+			arguments: stringifyDeepJson(block.arguments, REBUILT_ARGUMENTS_JSON) ?? "null",
 		});
 	}
 

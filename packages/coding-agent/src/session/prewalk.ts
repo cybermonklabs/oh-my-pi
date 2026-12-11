@@ -76,12 +76,13 @@ export interface PrewalkCoordinatorHost {
 	agent: Agent;
 	sessionManager: SessionManager;
 	settings: Settings;
+	/** The session's requested model (not the temporary serving route), saved and restored across a hand-off. */
 	model(): Model | undefined;
 	configuredThinkingLevel(): ConfiguredThinkingLevel | undefined;
 	restoreThinkingLevel(level: ConfiguredThinkingLevel | undefined): void;
 	resolveDefaultPrewalk(): Prewalk | undefined;
 	/** Resolves `prewalk.autoTarget`; warns and returns undefined when it cannot be used. */
-	resolveAutoPrewalkTarget(): Prewalk | undefined;
+	resolveAutoPrewalkTarget(warn?: (message: string) => void): Prewalk | undefined;
 	/** Judges a new task for `prewalk.auto`; undefined when there is nothing to judge. */
 	classifyAutoPrewalk(request: string, signal: AbortSignal): Promise<AutoPrewalkDecision | undefined>;
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
@@ -103,7 +104,15 @@ export interface PrewalkCoordinatorHost {
 	setPlanProposalHandler(handler: PlanProposalHandler | null): void;
 	waitForSessionMessagePersistence(message: AgentMessage): Promise<void>;
 	localProtocolOptions(): LocalProtocolOptions;
+	/**
+	 * Ends the run in flight at the boundary of its current turn and continues in a new run, whose route hook installs
+	 * the hand-off target as its serving route without mutating the run that made the hand-off. `source` names the
+	 * continuation.
+	 */
+	continueInNewRun(source: string): void;
 }
+
+type AutoPrewalkMode = "off" | "suggest" | "on";
 
 /** Initial state for prewalk and plan-yolo startup flows. */
 export interface PrewalkCoordinatorOptions {
@@ -123,6 +132,22 @@ interface PrewalkHandoff {
 	auto: boolean;
 }
 
+/** The previous task's state; reading it does not retire any of it. */
+export interface AutoPrewalkStart {
+	restore?: { model: Model; thinkingLevel: ConfiguredThinkingLevel | undefined };
+	retiresArm: boolean;
+	retiresPrevious: boolean;
+	selectionIsCurrent(): boolean;
+	ownsPrewalk(): boolean;
+	isCurrent(): boolean;
+	retire(): void;
+}
+
+interface AutoPrewalkDecisionPreparation {
+	nudge?: AgentMessage;
+	commit(): void;
+}
+
 /** Coordinates one-way model prewalks and automatic plan-yolo handoffs. */
 
 export type PrewalkRestartResult = "armed" | "reset" | "rejected";
@@ -138,6 +163,7 @@ export class PrewalkCoordinator {
 	#handoff: PrewalkHandoff | undefined;
 	/** The pending arm `prewalk.auto` made, as opposed to a manual or configured one. */
 	#autoArm: Prewalk | undefined;
+	#selection = 0;
 	/** Session-local opt-out from auto-prewalk: `/prewalk off`, or `--no-prewalk` at startup. `/new` clears it. */
 	#autoSuppressed: boolean;
 
@@ -188,6 +214,7 @@ export class PrewalkCoordinator {
 
 	/** A later model/effort selection owns the active model, even if its identity is unchanged. */
 	releaseHandoff(): void {
+		this.#selection++;
 		this.#handoff = undefined;
 	}
 
@@ -247,7 +274,7 @@ export class PrewalkCoordinator {
 	}
 
 	/** Effective `prewalk.auto` mode: session opt-outs and plan mode (whose plan-file write would trip a handoff) turn it off. */
-	#autoMode(): "off" | "suggest" | "on" {
+	#autoMode(): AutoPrewalkMode {
 		if (this.#autoSuppressed || this.#host.getPlanModeState()?.enabled === true) return "off";
 		return cfgPrewalkAuto.get(this.#host.settings);
 	}
@@ -269,12 +296,72 @@ export class PrewalkCoordinator {
 		if (this.#onHandoffTarget(handoff)) await this.#restoreSource(handoff);
 	}
 
+	/** Capture the state a tagged task may retire at delivery, including same-value explicit selections. */
+	captureAutoTask(): AutoPrewalkStart {
+		const mode = this.#autoMode();
+		const arm = this.#prewalk;
+		const autoArm = this.#autoArm;
+		const handoff = this.#handoff;
+		const selection = this.#selection;
+		const model = this.#host.model();
+		const effort = this.#host.configuredThinkingLevel();
+		const retiresArm = mode === "on" && autoArm !== undefined && autoArm === arm;
+		const retireHandoff = mode === "on" && handoff?.auto === true;
+		const selectionIsCurrent = () => this.#selection === selection;
+		const ownsPrewalk = () =>
+			this.#autoMode() === mode &&
+			this.#prewalk === arm &&
+			this.#autoArm === autoArm &&
+			this.#handoff === handoff &&
+			selectionIsCurrent();
+		const isCurrent = () =>
+			ownsPrewalk() && this.#host.model() === model && this.#host.configuredThinkingLevel() === effort;
+		return {
+			restore:
+				retireHandoff && this.#onHandoffTarget(handoff)
+					? { model: handoff.source, thinkingLevel: handoff.sourceThinkingLevel }
+					: undefined,
+			retiresArm,
+			retiresPrevious: retiresArm || retireHandoff,
+			selectionIsCurrent,
+			ownsPrewalk,
+			isCurrent,
+			retire: () => {
+				if (!ownsPrewalk()) return;
+				if (retiresArm) {
+					this.#clearPrewalkState();
+					this.#scrubPlanNudge(undefined, true);
+				}
+				if (retireHandoff && this.#handoff === handoff) this.#handoff = undefined;
+			},
+		};
+	}
+
+	/** An existing arm blocks a new task unless that task will retire it. */
+	#canPrepareAuto(mode: AutoPrewalkMode, start?: AutoPrewalkStart): boolean {
+		return mode !== "off" && (this.#prewalk === undefined || !!start?.retiresArm);
+	}
+
+	/**
+	 * Whether starting a new user task ({@link beginAutoTask}) may move the model: back from an auto handoff the session
+	 * still sits on.
+	 */
+	mayMoveModelForTask(): boolean {
+		if (this.#autoMode() !== "on") return false;
+		const handoff = this.#handoff;
+		return handoff?.auto === true && this.#onHandoffTarget(handoff);
+	}
+
 	/**
 	 * Starts judging a new user task. Undefined when auto-prewalk is off for this turn or an arm already owns it.
 	 * Never rejects: a failed judgment resolves undefined, so the turn proceeds as if auto-prewalk were off.
 	 */
-	classifyAuto(request: string, signal: AbortSignal): Promise<AutoPrewalkDecision | undefined> | undefined {
-		if (this.#autoMode() === "off" || this.#prewalk !== undefined) return undefined;
+	classifyAuto(
+		request: string,
+		signal: AbortSignal,
+		start?: AutoPrewalkStart,
+	): Promise<AutoPrewalkDecision | undefined> | undefined {
+		if (!this.#canPrepareAuto(this.#autoMode(), start)) return undefined;
 		return this.#host.classifyAutoPrewalk(request, signal).catch(error => {
 			logger.debug("auto-prewalk: skipped after a failure", {
 				error: error instanceof Error ? error.message : String(error),
@@ -289,8 +376,18 @@ export class PrewalkCoordinator {
 	 * active model to the auto target and returns the plan nudge for the caller to deliver with the task.
 	 */
 	applyAuto(decision: AutoPrewalkDecision | undefined): AgentMessage | undefined {
+		const prepared = this.prepareAuto(decision);
+		prepared?.commit();
+		return prepared?.nudge;
+	}
+
+	/** Render the nudge without applying the arm or sending a notice. */
+	prepareAuto(
+		decision: AutoPrewalkDecision | undefined,
+		start?: AutoPrewalkStart,
+	): AutoPrewalkDecisionPreparation | undefined {
 		const mode = this.#autoMode();
-		if (!decision || mode === "off" || this.#prewalk !== undefined) return undefined;
+		if (!decision || !this.#canPrepareAuto(mode, start)) return undefined;
 		if (mode === "suggest" || !decision.arm) {
 			const chance = decision.probabilities.prewalk.toFixed(2);
 			const summary =
@@ -299,16 +396,31 @@ export class PrewalkCoordinator {
 					: decision.arm
 						? `prewalk ${chance}`
 						: `prewalk ${chance} (below threshold)`;
-			if (mode === "suggest") this.#host.emitNotice("info", `Auto-prewalk: ${summary}`, "prewalk");
-			else logger.debug("auto-prewalk: not armed", { decision: summary });
-			return undefined;
+			return {
+				commit: () => {
+					if (mode === "suggest") this.#host.emitNotice("info", `Auto-prewalk: ${summary}`, "prewalk");
+					else logger.debug("auto-prewalk: not armed", { decision: summary });
+				},
+			};
 		}
-		const target = this.#host.resolveAutoPrewalkTarget();
+		let warning: string | undefined;
+		const target = this.#host.resolveAutoPrewalkTarget(message => {
+			warning = message;
+		});
+		if (warning) {
+			const message = warning;
+			return { commit: () => this.#host.emitNotice("warning", message, "prewalk") };
+		}
 		// Already on the target: nothing to hand off, and nothing worth reporting on every task.
 		if (!target || this.#isNoop(target)) return undefined;
-		const planMessage = this.#armPending(target.target, target.thinkingLevel);
-		if (planMessage) this.#autoArm = this.#prewalk;
-		return planMessage;
+		return {
+			nudge: this.#planNudge(),
+			commit: () => {
+				if (this.#autoMode() !== "on" || this.#prewalk !== undefined || this.#isNoop(target)) return;
+				this.#autoArm = target;
+				this.#armPrewalk(target);
+			},
+		};
 	}
 
 	#disarmNoop(prewalk: Prewalk): void {
@@ -354,14 +466,7 @@ export class PrewalkCoordinator {
 			if (!this.#planInjected) {
 				this.#planInjected = true;
 				this.#continuePending = true;
-				this.#host.agent.steer({
-					role: "custom",
-					customType: PREWALK_PLAN_MESSAGE_TYPE,
-					content: prewalkPlanPrompt,
-					display: false,
-					attribution: "agent",
-					timestamp: Date.now(),
-				});
+				this.#host.agent.steer(this.#planNudge());
 				this.#host.emitNotice("info", "Prewalk: injected deep-plan nudge.", "prewalk");
 			}
 			return;
@@ -404,6 +509,7 @@ export class PrewalkCoordinator {
 			display: false,
 			timestamp: Date.now(),
 		});
+		if (context.willContinue) this.#host.continueInNewRun("prewalk-handoff");
 	}
 
 	/** Drops a pending prewalk hand-off (e.g. `prewalk.enabled` turned off); no-op when none is armed. */
@@ -448,6 +554,12 @@ export class PrewalkCoordinator {
 			this.#disarmNoop(candidate);
 			return undefined;
 		}
+		this.#armPrewalk(candidate);
+		return this.#planNudge();
+	}
+
+	#armPrewalk(candidate: Prewalk): void {
+		const { target } = candidate;
 		this.#prewalk = candidate;
 		this.#planInjected = true;
 		this.#continuePending = true;
@@ -457,6 +569,9 @@ export class PrewalkCoordinator {
 			`Prewalk: armed for ${target.provider}/${target.id} — will switch at the first edit/write once the todo list exists.`,
 			"prewalk",
 		);
+	}
+
+	#planNudge(): AgentMessage {
 		return {
 			role: "custom",
 			customType: PREWALK_PLAN_MESSAGE_TYPE,
@@ -637,6 +752,9 @@ export class PrewalkCoordinator {
 			display: false,
 			timestamp: Date.now(),
 		});
+		// The approval runs inside the proposal tool's call: the planner's run ends at this turn, and the executor
+		// takes the implementation in a new run (as prewalk's first-write hand-off does).
+		this.#host.continueInNewRun("plan-yolo-handoff");
 		return {
 			content: [{ type: "text", text: `Plan approved. Implementing now with ${planYolo.target.id}.` }],
 			details: { planFilePath, title: resolvedTitle, planExists: true },

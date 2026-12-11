@@ -210,6 +210,11 @@ export interface AnthropicNativeCompactionRequest {
 	filesDueBefore?: number;
 	maxTokens: number;
 	reasoning?: Effort;
+	/**
+	 * Thinking is off, as the live turn sends it: no `reasoning` is resolved from the effort earlier controls left in
+	 * force, which an absent `reasoning` alone would take.
+	 */
+	disableReasoning?: boolean;
 }
 
 export interface AnthropicNativeCompactionResponse {
@@ -231,6 +236,7 @@ export interface AnthropicNativeCompactionOptions
 			| "promptCacheKey"
 			| "providerSessionState"
 			| "maxInFlightRequests"
+			| "beforeDispatch"
 		>,
 		Pick<InstrumentedChatSpanOptions, "completeImpl" | "telemetry" | "retry"> {}
 
@@ -251,13 +257,15 @@ export async function requestAnthropicNativeCompaction(
 	options: AnthropicNativeCompactionOptions,
 ): Promise<AnthropicNativeCompactionResponse> {
 	// Pure compaction policy checks must not load the provider; only an actual request needs it.
-	const reasoning = isAnthropicMessagesModel(model)
-		? (await import("@oh-my-pi/pi-ai/providers/anthropic")).resolveAnthropicCompactionEffort(
-				model,
-				request.context.messages,
-				request.reasoning,
-			)
-		: request.reasoning;
+	const reasoning = request.disableReasoning
+		? undefined
+		: isAnthropicMessagesModel(model)
+			? (await import("@oh-my-pi/pi-ai/providers/anthropic")).resolveAnthropicCompactionEffort(
+					model,
+					request.context.messages,
+					request.reasoning,
+				)
+			: request.reasoning;
 	const response = await instrumentedCompleteSimple(
 		model,
 		request.context,
@@ -266,6 +274,7 @@ export async function requestAnthropicNativeCompaction(
 			signal,
 			maxTokens: request.maxTokens,
 			reasoning,
+			disableReasoning: request.disableReasoning,
 			initiatorOverride: options.initiatorOverride,
 			metadata: options.metadata,
 			fetch: options.fetch,
@@ -273,6 +282,7 @@ export async function requestAnthropicNativeCompaction(
 			promptCacheKey: options.promptCacheKey,
 			providerSessionState: options.providerSessionState,
 			maxInFlightRequests: options.maxInFlightRequests,
+			beforeDispatch: options.beforeDispatch,
 			anthropicCompaction: { instructions: request.instructions, filesDueBefore: request.filesDueBefore },
 		},
 		{
@@ -289,7 +299,9 @@ export async function requestAnthropicNativeCompaction(
 		const message = `Anthropic compaction failed: ${response.errorMessage ?? "unknown error"}`;
 		throw response.errorStatus === undefined
 			? new Error(message)
-			: new AIError.ProviderHttpError(message, response.errorStatus);
+			: new AIError.ProviderHttpError(message, response.errorStatus, {
+					headers: AIError.errorRetryHeaders(response),
+				});
 	}
 	const payload = response.providerPayload;
 	if (

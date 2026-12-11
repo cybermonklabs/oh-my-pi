@@ -170,6 +170,9 @@ struct StoreState {
 	max_versions:    usize,
 	max_total_bytes: usize,
 	retained_bytes:  usize,
+	/// Set by [`EditStore::close`]: the owner released the store, so every
+	/// later write is dropped.
+	closed:          bool,
 }
 
 impl Default for StoreState {
@@ -183,6 +186,7 @@ impl Default for StoreState {
 			max_versions:    DEFAULT_MAX_VERSIONS_PER_PATH,
 			max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
 			retained_bytes:  0,
+			closed:          false,
 		}
 	}
 }
@@ -214,10 +218,14 @@ impl EditStore {
 		Self { inner: Arc::new(Mutex::new(self.inner.lock().clone())) }
 	}
 
-	/// Record normalized text under a canonical path and return its tag.
+	/// Record normalized text under a canonical path and return its tag. A
+	/// closed store records nothing but still returns the tag.
 	pub fn record(&self, path: &Path, text: &str, seen_lines: Option<&[u32]>) -> String {
 		let hash = file_hash(text);
 		let mut state = self.inner.lock();
+		if state.closed {
+			return hash;
+		}
 		state.clock = state.clock.wrapping_add(1);
 		let touched = state.clock;
 		let max_versions = state.max_versions;
@@ -254,7 +262,11 @@ impl EditStore {
 	}
 
 	/// Read, normalize, and record a file if it is readable and at most 4 MiB.
+	/// A closed store returns `None` without reading the file.
 	pub fn record_file(&self, absolute: &Path, seen_lines: Option<&[u32]>) -> Option<String> {
+		if self.inner.lock().closed {
+			return None;
+		}
 		if std::fs::metadata(absolute).ok()?.len() > MAX_SNAPSHOT_FILE_BYTES {
 			return None;
 		}
@@ -271,6 +283,9 @@ impl EditStore {
 	/// Union displayed lines into the most recent version matching a tag.
 	pub fn record_seen_lines(&self, path: &Path, hash: &str, lines: &[u32]) {
 		let mut state = self.inner.lock();
+		if state.closed {
+			return;
+		}
 		touch(&mut state, path);
 		if let Some(version) = state
 			.histories
@@ -410,9 +425,18 @@ impl EditStore {
 		evict(&mut state);
 	}
 
-	/// Remove all snapshots, clipboard state, and no-op counters.
+	/// Remove all snapshots, clipboard state, and no-op counters. A closed
+	/// store stays closed.
 	pub fn clear(&self) {
-		*self.inner.lock() = StoreState::default();
+		let mut state = self.inner.lock();
+		*state = StoreState { closed: state.closed, ..StoreState::default() };
+	}
+
+	/// Remove everything, as [`Self::clear`] does, and drop every later write:
+	/// the owner released the store, and a call still in flight that records
+	/// afterwards would otherwise keep its snapshot until the store is dropped.
+	pub fn close(&self) {
+		*self.inner.lock() = StoreState { closed: true, ..StoreState::default() };
 	}
 
 	/// Start a clipboard batch with persisted named registers.
@@ -422,7 +446,10 @@ impl EditStore {
 
 	/// Publish named registers from a batch fork.
 	pub fn commit_clipboard(&self, fork: &Clipboard) {
-		self.inner.lock().clipboard.commit_from(fork);
+		let mut state = self.inner.lock();
+		if !state.closed {
+			state.clipboard.commit_from(fork);
+		}
 	}
 
 	/// Record an identical no-op and return its consecutive count and escalation
@@ -434,7 +461,9 @@ impl EditStore {
 			.get(path)
 			.filter(|(hash, _)| *hash == payload)
 			.map_or(1, |(_, count)| count + 1);
-		state.noop.insert(path.to_owned(), (payload, count));
+		if !state.closed {
+			state.noop.insert(path.to_owned(), (payload, count));
+		}
 		(count, count >= NOOP_HARD_LIMIT)
 	}
 
@@ -762,6 +791,40 @@ mod tests {
 		assert_eq!(store.record_noop(path, payload_hash("different")), (1, false));
 		store.reset_noop(path);
 		assert_eq!(store.record_noop(path, hash), (1, false));
+	}
+
+	#[test]
+	fn closed_store_drops_later_writes_and_still_returns_tags() {
+		let store = EditStore::new();
+		let path = Path::new("a.ts");
+		store.record(path, "before close", Some(&[1]));
+		store.close();
+		assert!(store.head(path).is_none());
+
+		assert_eq!(store.record(path, "after close", Some(&[1])), file_hash("after close"));
+		store.record_seen_lines(path, &file_hash("after close"), &[2]);
+		assert!(store.versions(path).is_empty());
+
+		let dir = tempfile::tempdir().unwrap();
+		let file = dir.path().join("a.txt");
+		std::fs::write(&file, "on disk\n").unwrap();
+		assert_eq!(EditStore::new().record_file(&file, None), Some(file_hash("on disk\n")));
+		assert_eq!(store.record_file(&file, None), None);
+
+		store.commit_clipboard(&Clipboard {
+			named: Some(HashMap::from([("a".into(), vec!["one".into()])])),
+			..Default::default()
+		});
+		assert!(store.start_clipboard_batch().named.is_none());
+
+		let payload = payload_hash("edit");
+		assert_eq!(store.record_noop(path, payload), (1, false));
+		assert_eq!(store.record_noop(path, payload), (1, false));
+
+		// Clearing does not reopen a closed store.
+		store.clear();
+		store.record(path, "after clear", None);
+		assert!(store.head(path).is_none());
 	}
 
 	#[test]

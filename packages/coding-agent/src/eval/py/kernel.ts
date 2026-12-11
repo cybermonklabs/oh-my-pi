@@ -9,14 +9,18 @@
  * timeout.
  */
 import * as path from "node:path";
-import { $env, $flag, isBunTestRuntime, logger, Snowflake } from "@oh-my-pi/pi-utils";
+import { $env, $flag, isBunTestRuntime, logger, ptree, Snowflake } from "@oh-my-pi/pi-utils";
+import type { Subprocess } from "bun";
 import { Settings } from "../../config/settings";
+import { withTimeoutSignal } from "../../utils/fetch-timeout";
 import {
 	BaseKernel,
+	createAbortError,
 	getRemainingTimeMs,
 	type KernelExecuteOptions,
 	type KernelExecuteResult,
 	type KernelStartOptions,
+	throwIfAborted,
 } from "../kernel-base";
 import { type BackendProbeOptions, probeCandidates } from "../probe";
 import { stageRunnerScript } from "../runner-cache";
@@ -25,10 +29,10 @@ import { PYTHON_PRELUDE } from "./prelude";
 import RUNNER_SCRIPT from "./runner.py" with { type: "text" };
 import {
 	enumeratePythonRuntimes,
-	filterEnv,
 	type PythonRuntime,
+	rebasePythonRuntime,
 	resolveExplicitPythonRuntime,
-	resolvePythonRuntime,
+	resolvePythonBaseEnv,
 } from "./runtime";
 import { hostHasInheritableConsole, shouldDetachKernel, shouldHideKernelWindow } from "./spawn-options";
 import type { PythonToolRequest } from "./executor";
@@ -83,7 +87,10 @@ export interface PythonKernelAvailability {
 	ok: boolean;
 	pythonPath?: string;
 	reason?: string;
-	/** The probed-working runtime, when one was found. */
+	/**
+	 * The probed-working runtime, when one was found. Its `env` is the one in force at probe time;
+	 * a kernel start rebuilds it from the current shell config.
+	 */
 	runtime?: PythonRuntime;
 	/** Cancellation or an exhausted probe budget does not establish runtime unavailability. */
 	transient?: boolean;
@@ -113,6 +120,8 @@ interface PythonKernelExecuteOptions extends KernelExecuteOptions {
 // Retain definitive results for synchronous capability advertisement. Execution
 // reuses only successes: failed probes are retried on an explicit invocation, so
 // installing Python mid-session remains discoverable without restarting.
+// Only the interpreter choice is reused: PythonKernel.start rebuilds the
+// environment, so a shell-config refresh (a session switch) reaches new kernels.
 const availabilityCache = new Map<string, PythonKernelAvailability>();
 
 function availabilityKey(cwd: string, interpreter?: string): string {
@@ -144,6 +153,15 @@ export async function checkPythonKernelAvailability(
 	if (!options?.forceProbe && (isBunTestRuntime() || $flag("PI_PYTHON_SKIP_CHECK"))) {
 		return { ok: true };
 	}
+	return probePythonKernelAvailabilityCached(cwd, interpreter, options);
+}
+
+/** {@link probePythonKernelAvailability} through the availability cache; `forceProbe` bypasses the cache read. */
+async function probePythonKernelAvailabilityCached(
+	cwd: string,
+	interpreter?: string,
+	options?: { forceProbe?: boolean } & BackendProbeOptions,
+): Promise<PythonKernelAvailability> {
 	const resolvedCwd = path.resolve(cwd);
 	const key = availabilityKey(resolvedCwd, interpreter);
 	const cached = availabilityCache.get(key);
@@ -155,6 +173,12 @@ export async function checkPythonKernelAvailability(
 	return result;
 }
 
+/** Aborts on the caller's signal or at its deadline, whichever comes first; undefined when it gives neither. */
+function startAbortSignal(options: KernelStartOptions): AbortSignal | undefined {
+	const remainingMs = getRemainingTimeMs(options.deadlineMs);
+	return remainingMs === undefined ? options.signal : withTimeoutSignal(Math.max(1, remainingMs), options.signal);
+}
+
 async function probePythonKernelAvailability(
 	cwd: string,
 	interpreter?: string,
@@ -162,8 +186,7 @@ async function probePythonKernelAvailability(
 ): Promise<PythonKernelAvailability> {
 	try {
 		const settings = await Settings.init();
-		const { env } = settings.getShellConfig();
-		const baseEnv = filterEnv(env);
+		const baseEnv = resolvePythonBaseEnv(settings);
 		const runtimes = interpreter
 			? [resolveExplicitPythonRuntime(interpreter, cwd, baseEnv)]
 			: enumeratePythonRuntimes(cwd, baseEnv);
@@ -322,12 +345,31 @@ export class PythonKernel extends BaseKernel<PythonKernelExecuteOptions> {
 			throw new Error(availability.reason ?? "Python kernel unavailable");
 		}
 
-		let runtime = availability.runtime;
-		if (!runtime) {
-			const { env: shellEnv } = (await Settings.init()).getShellConfig();
-			runtime = options.interpreter
-				? resolveExplicitPythonRuntime(options.interpreter, options.cwd, filterEnv(shellEnv))
-				: resolvePythonRuntime(options.cwd, filterEnv(shellEnv));
+		// The probe may be cached from before a shell-config refresh (a session switch, an
+		// extension exporting session-scoped variables): start from the current environment.
+		const baseEnv = resolvePythonBaseEnv(await Settings.init());
+		let runtime: PythonRuntime;
+		if (availability.runtime) {
+			runtime = rebasePythonRuntime(availability.runtime, baseEnv);
+		} else if (options.interpreter) {
+			runtime = resolveExplicitPythonRuntime(options.interpreter, options.cwd, baseEnv);
+		} else {
+			const found = enumeratePythonRuntimes(options.cwd, baseEnv);
+			if (found.length === 0) throw new Error("Python executable not found on PATH");
+			if (found.length === 1) {
+				// Nothing to choose between: the kernel's own exit reports a broken interpreter.
+				runtime = found[0];
+			} else {
+				// The availability check was skipped (test runtime, PI_PYTHON_SKIP_CHECK). Start the first
+				// candidate that runs, as a checked start does, not merely the first one found: a
+				// version-manager shim with no version selected must not shadow a working interpreter.
+				// The probe stops at the caller's signal or deadline, as the rest of the start does.
+				const signal = startAbortSignal(options);
+				const probed = await probePythonKernelAvailabilityCached(options.cwd, undefined, { signal });
+				throwIfAborted(signal, "Python kernel start");
+				if (!probed.ok || !probed.runtime) throw new Error(probed.reason ?? "Python kernel unavailable");
+				runtime = rebasePythonRuntime(probed.runtime, baseEnv);
+			}
 		}
 		const spawnEnv: Record<string, string> = {};
 		for (const [key, value] of Object.entries(runtime.env)) {
@@ -342,23 +384,43 @@ export class PythonKernel extends BaseKernel<PythonKernelExecuteOptions> {
 		const scriptPath = await stageRunnerScript("omp-python-runner", "py", RUNNER_SCRIPT);
 		const kernel = new PythonKernel(Snowflake.next(), runtime.pythonPath);
 
-		const proc = Bun.spawn([runtime.pythonPath, "-u", scriptPath], {
-			cwd: options.cwd,
-			detached: shouldDetachKernel(process.platform),
-			env: spawnEnv,
-			stdin: "pipe",
-			stdout: "pipe",
-			stderr: "pipe",
-			windowsHide: shouldHideKernelWindow({
-				platform: process.platform,
-				hostHasInheritableConsole: hostHasInheritableConsole(),
-			}),
-		});
-
-		kernel.setProcess(proc);
-
 		const startup = { signal: options.signal, deadlineMs: options.deadlineMs };
 		const startupBudget = Math.min(getRemainingTimeMs(startup.deadlineMs) ?? STARTUP_TIMEOUT_MS, STARTUP_TIMEOUT_MS);
+		// The launch is bounded as each startup step is, by the caller's signal and the startup budget, armed before
+		// the spawn: a launcher that stalls before the interpreter runs is ended, and nothing is started in its place.
+		const launch = new AbortController();
+		const onAbort = () => launch.abort(startup.signal?.reason);
+		if (startup.signal?.aborted) onAbort();
+		else startup.signal?.addEventListener("abort", onAbort, { once: true });
+		const launchTimer = setTimeout(
+			() => launch.abort(createAbortError("TimeoutError", "Python kernel launch timed out")),
+			startupBudget,
+		);
+		let proc: Subprocess<"pipe", "pipe", "pipe">;
+		try {
+			// A tool process, from Python's startup on: its `sitecustomize` and what it starts run with the adjustment.
+			proc = await ptree.spawnToolProcess(
+				[runtime.pythonPath, "-u", scriptPath],
+				{
+					cwd: options.cwd,
+					detached: shouldDetachKernel(process.platform),
+					env: spawnEnv,
+					stdin: "pipe",
+					stdout: "pipe",
+					stderr: "pipe",
+					windowsHide: shouldHideKernelWindow({
+						platform: process.platform,
+						hostHasInheritableConsole: hostHasInheritableConsole(),
+					}),
+				},
+				{ signal: launch.signal },
+			);
+		} finally {
+			clearTimeout(launchTimer);
+			startup.signal?.removeEventListener("abort", onAbort);
+		}
+
+		kernel.setProcess(proc);
 
 		try {
 			const initScript = buildInitScript(options.cwd, options.env);

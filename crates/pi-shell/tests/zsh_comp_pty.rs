@@ -5,11 +5,20 @@
 //! Each case sources an rc file (fixture directory `~/fx`, fixture commands
 //! in `~/bin`, and for compsys cases `compinit -u -D` from zsh 5.9's
 //! installed completion functions), clears the screen, then types its
-//! steps; after each step it waits for the output to settle and records the
-//! screen (rows without trailing blanks) and the cursor, and for colour
+//! steps; after each step it waits until the line editor has handled the
+//! keys and waits for the next one ([`Pty::zle_sync`]) and for the step's
+//! own screen ([`wait_drawn`]), and records the screen (rows without
+//! trailing blanks) and the cursor, and for colour
 //! cases the text and SGR sequences the step wrote
 //! (`comp_support::sgr_transcript`). The record must equal the snapshot in
 //! `tests/fixtures/zsh_comp_pty/<case>.txt`.
+//!
+//! The characters are UTF-8 (`LANG` from [`pty_support::utf8_locale`]) and the
+//! collation is the `C` locale's (`LC_COLLATE=C`): byte order, the same in
+//! every C library. A named locale's collation is the machine's locale data
+//! (glibc's `en_US.UTF-8` ignores punctuation, so `-a` sorts before `--color`;
+//! macOS's ignores case), so a snapshot recorded under one did not hold on
+//! the other.
 //!
 //! `PI_COMP_ORACLE=1` runs `/bin/zsh` against the snapshots;
 //! `PI_COMP_ORACLE=1 PI_COMP_BLESS=1` rewrites them from `/bin/zsh`.
@@ -18,21 +27,30 @@
 
 mod comp_support;
 mod pty_support;
+mod zsh_oracle;
 
-use std::{fmt::Write as _, fs, io, path::PathBuf, time::Duration};
+use std::{
+	fmt::Write as _,
+	fs, io,
+	path::PathBuf,
+	thread,
+	time::{Duration, Instant},
+};
 
-use comp_support::{bless, compsys_fpath, fpath_words, oracle, quiet, sgr_transcript, shell};
-use pty_support::Pty;
+use comp_support::{bless, compsys_fpath, fpath_words, oracle, sgr_transcript, shell};
+use pty_support::{Pty, Screen, Spawn, TIMEOUT, ZLE_SYNC_SCRIPT};
 
-/// The pause between keys.
-const KEY: Duration = Duration::from_millis(60);
 /// Bound of the startup and the rc file (obash's `compinit`).
 const STARTUP: Duration = Duration::from_secs(60);
-/// Bound of one step's output settling.
+/// Bound of one step (completion functions print nothing while they work).
 const STEP: Duration = Duration::from_secs(30);
 
-/// The fixture every case starts from (after `fpath`).
-const FIXTURE: &str = "PS1='%# '
+/// The fixture every case starts from (after `fpath`). The prompt and the
+/// mark of a line left without its newline are a literal `%`, not `%#`,
+/// which is `#` for root (`PROMPT_EOL_MARK`'s default is `%B%S%#%s%b`): the
+/// snapshots hold for the user the tests run as.
+const FIXTURE: &str = "PS1='%% '
+PROMPT_EOL_MARK='%B%S%%%s%b'
 mkdir -p ~/fx/dir1 ~/fx/dir2 ~/bin
 : >~/fx/file1 >~/fx/file2 >~/fx/foo.c >~/fx/foo.h
 for c in fxcmd-one fxcmd-two fxtool; do print '#!/bin/sh' >~/bin/$c; chmod +x ~/bin/$c; done
@@ -58,77 +76,269 @@ enum Record {
 	Colours,
 }
 
+/// A snapshot file. Under cargo the compile-time manifest dir exists at
+/// runtime; under Bazel the compile-time sandbox path is gone, so fall back to
+/// the runfiles-relative layout (test cwd is the workspace runfiles root and
+/// the fixtures ride along as `data`).
 fn snapshot_path(name: &str) -> PathBuf {
-	PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/zsh_comp_pty/{name}.txt"))
+	let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/zsh_comp_pty");
+	let root = if manifest.is_dir() {
+		manifest
+	} else {
+		PathBuf::from("crates/pi-shell/tests/fixtures/zsh_comp_pty")
+	};
+	root.join(format!("{name}.txt"))
 }
 
-/// Type `keys` and wait for the output to settle.
+/// Type `keys`, a line at a time ([`Pty::type_lines`]), and wait until the
+/// line editor has handled them and drawn everything it draws before it
+/// waits for the next key. One answer of the [`Pty::zle_sync`] handler
+/// comes after the work the keys started; the second comes after what the
+/// editor drew once that handler returned, which in zsh is nothing unless
+/// the handler invalidated the display. A redraw there (obash once redrew
+/// after every handler) is then on every screen read, not only on the ones
+/// it reached first.
 fn step(pty: &mut Pty, keys: &str) -> io::Result<()> {
-	pty.type_keys(keys, KEY)?;
-	pty.settle(quiet(), STEP)
+	pty.type_lines(keys, STEP)?;
+	pty.zle_sync(STEP)
 }
 
-/// Run the case on the shell under test; the record of its steps.
-fn record(fpath: &str, setup: Setup, rc: &str, steps: &[&str], what: Record) -> io::Result<String> {
+/// Run the case on the shell under test; the record of its steps, and the
+/// first step that missed its screen. With `drawn` (the snapshot's screens,
+/// [`drawn`]), each step also waits for its own screen before it is recorded
+/// ([`wait_drawn`]).
+fn record(
+	fpath: &str,
+	setup: Setup,
+	rc: &str,
+	steps: &[&str],
+	what: Record,
+	drawn: Option<&[Drawn]>,
+) -> io::Result<(String, Option<(usize, Miss)>)> {
 	let mut rcfile = format!("fpath=( {fpath} )\n{FIXTURE}");
 	if setup == Setup::Compsys {
 		rcfile.push_str("autoload -U compinit; compinit -u -D\n");
 	}
 	rcfile.push_str(rc);
-	rcfile.push_str("\nprint -r -- RE''ADY\n");
+	let _ = write!(rcfile, "\n. ~/{ZLE_SYNC_SCRIPT}\nprint -r -- RE''ADY\n");
 	let mut pty = shell()
 		.args(["-f", "-i"])
-		.env("PS1", "%# ")
-		.env("LC_ALL", "en_US.UTF-8")
+		.env("PS1", "%% ")
+		.env("LC_COLLATE", "C")
 		.rc_file(".zshrc", rcfile)
+		.zle_sync()
 		.size(24, 80)
 		.spawn()?;
-	pty.read_until("%", STARTUP)?;
-	pty.settle(quiet(), STARTUP)?;
-	pty.type_keys(". ~/.zshrc\r", Duration::from_millis(20))?;
+	pty.wait_raw(STARTUP)?;
+	pty.write(". ~/.zshrc\r")?;
 	pty.read_until("READY", STARTUP)?;
-	pty.settle(quiet(), STARTUP)?;
+	pty.zle_sync(STARTUP)?;
 	// A clean screen for the case itself.
 	step(&mut pty, "\x0c")?;
 	let mut text = String::new();
-	for keys in steps {
+	let mut missed = None;
+	for (i, keys) in steps.iter().enumerate() {
 		let start = pty.output().len();
 		step(&mut pty, keys)?;
-		let screen = pty.screen();
+		// Once one step misses, the later ones do not wait: the case fails.
+		let miss = match drawn.and_then(|d| d.get(i)) {
+			Some(want) if missed.is_none() => wait_drawn(&mut pty, want, DRAWN)?,
+			_ => None,
+		};
+		let screen = recorded(&mut pty, miss);
 		let (row, col) = screen.cursor();
 		let _ = write!(text, "### {keys:?}\n{}\n@ {row},{col}\n", screen.contents());
 		if what == Record::Colours {
 			let out = pty.output();
 			let _ = write!(text, "--- sgr\n{}\n", sgr_transcript(out.get(start..).unwrap_or(&out)));
 		}
+		if let Some(miss) = miss {
+			missed = Some((i, miss));
+		}
 	}
-	Ok(text)
+	// A screen that changes after the last step was recorded, with no key
+	// typed, is the case's too: wait 2 s and compare. A step's own wait ends
+	// as soon as its screen holds, so it cannot see a change that comes
+	// later.
+	if missed.is_none() && !steps.is_empty() {
+		let last = pty.screen().contents();
+		thread::sleep(Duration::from_secs(2));
+		if pty.screen().contents() != last {
+			missed = Some((steps.len() - 1, Miss::Changed));
+		}
+	}
+	Ok((text, missed))
 }
 
 /// Record the case and compare it with (or, blessing, write) its snapshot.
 fn check(name: &str, setup: Setup, rc: &str, steps: &[&str], what: Record) {
 	let Some(fpath) = compsys_fpath() else {
-		eprintln!("skipped: zsh 5.9 completion functions are not installed");
 		return;
 	};
-	let got = match record(&fpath_words(&fpath), setup, rc, steps, what) {
-		Ok(text) => text,
-		Err(e) => panic!("pty session failed: {e}"),
-	};
 	let path = snapshot_path(name);
-	if bless() {
+	// Blessing writes the snapshot, so it has none to wait for.
+	let want = (!bless()).then(|| {
+		fs::read_to_string(&path).unwrap_or_else(|e| {
+			panic!("{}: {e} (write it with PI_COMP_ORACLE=1 PI_COMP_BLESS=1)", path.display())
+		})
+	});
+	let screens = want
+		.as_deref()
+		.and_then(drawn)
+		.filter(|d| d.len() == steps.len());
+	let (got, missed) =
+		match record(&fpath_words(&fpath), setup, rc, steps, what, screens.as_deref()) {
+			Ok(record) => record,
+			Err(e) => panic!("pty session failed: {e}"),
+		};
+	let Some(want) = want else {
 		assert!(oracle(), "PI_COMP_BLESS needs PI_COMP_ORACLE (snapshots come from /bin/zsh)");
 		fs::create_dir_all(path.parent().unwrap()).unwrap();
 		fs::write(&path, &got).unwrap();
 		return;
-	}
-	let want = fs::read_to_string(&path).unwrap_or_else(|e| {
-		panic!("{}: {e} (write it with PI_COMP_ORACLE=1 PI_COMP_BLESS=1)", path.display())
+	};
+	let why = missed.map_or_else(String::new, |(i, miss)| {
+		let how = match miss {
+			Miss::Late => format!("did not draw the snapshot's screen within {DRAWN:?}"),
+			Miss::Changed => {
+				format!(
+					"drew the snapshot's screen after its output settled, and it changed within \
+					 {HOLD:?}"
+				)
+			},
+		};
+		format!("step {} ({:?}) {how}; the later steps did not wait\n", i + 1, steps[i])
 	});
 	assert!(
-		got == want,
-		"{name}: the screens differ from zsh 5.9's\n--- zsh 5.9:\n{want}\n--- got:\n{got}"
+		missed.is_none() && got == want,
+		"{name}: the screens differ from zsh 5.9's\n{why}--- zsh 5.9:\n{want}\n--- got:\n{got}"
 	);
+}
+
+/// Bound of a step's wait for its screen ([`wait_drawn`]). The latest drawing
+/// measured under a loaded test run came at least 0.97 s after the step's
+/// quiet window; a screen that never comes costs each failing case this once.
+const DRAWN: Duration = Duration::from_secs(10);
+
+/// How long a step's screen first seen after the step's output settled must
+/// then stay as the snapshot has it ([`wait_drawn`]). A change in that time
+/// fails the case; this can fail a case, never pass one.
+const HOLD: Duration = Duration::from_millis(400);
+
+/// How a step missed its screen ([`wait_drawn`]); a miss fails the case.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Miss {
+	/// The screen did not come within the bound.
+	Late,
+	/// The screen came after the step's output settled, and changed within
+	/// [`HOLD`].
+	Changed,
+}
+
+/// Wait for a step's own screen, `want` (the screen and cursor the snapshot
+/// holds for the step), once [`step`] has returned: `None` when the step
+/// shows it, else how the step missed it, [`Pty::last_screen`] being the
+/// screen that missed.
+///
+/// `step` returns when its own wait ends, and that wait does not look at the
+/// screen: under a loaded test run obash drew a command-name completion after
+/// `step` had returned, in one measured attempt at least 0.97 s after the
+/// step's output had been quiet for 400 ms. This is not a wait for the shell
+/// to be ready for the next key; it waits for what this step draws, for at
+/// most `bound`. Only the screen `step` saw counts as drawn at once: a screen
+/// first seen after it must stay for [`HOLD`]. An error of a wait other than
+/// its timeout (a terminal reply that could not be sent) is the session's.
+fn wait_drawn(pty: &mut Pty, want: &Drawn, bound: Duration) -> io::Result<Option<Miss>> {
+	wait_drawn_holding(pty, want, bound, HOLD)
+}
+
+/// [`wait_drawn`] with the hold as an argument. The tests of what the hold
+/// sees hold for [`TIMEOUT`]: their script's change comes only after the
+/// terminal answers the screen before it, which a loaded machine can delay
+/// past [`HOLD`]. [`wait_drawn_holds_a_late_screen_for_200_ms`] tests the
+/// length of the hold a case has.
+fn wait_drawn_holding(
+	pty: &mut Pty,
+	want: &Drawn,
+	bound: Duration,
+	hold: Duration,
+) -> io::Result<Option<Miss>> {
+	let shows = |s: &Screen| s.contents() == want.contents && s.cursor() == want.cursor;
+	if shows(pty.last_screen()) {
+		return Ok(None);
+	}
+	if timed_out(pty.wait_screen(bound, shows))? {
+		return Ok(Some(Miss::Late));
+	}
+	if timed_out(pty.wait_screen(hold, |s| !shows(s)))? {
+		Ok(None)
+	} else {
+		Ok(Some(Miss::Changed))
+	}
+}
+
+/// Whether a wait ([`Pty::wait_screen`]) timed out; its other errors.
+fn timed_out(wait: io::Result<()>) -> io::Result<bool> {
+	match wait {
+		Ok(()) => Ok(false),
+		Err(e) if e.kind() == io::ErrorKind::TimedOut => Ok(true),
+		Err(e) => Err(e),
+	}
+}
+
+/// The screen a step records: after a miss the screen that missed
+/// ([`wait_drawn`]), not output that came later; else the screen with all
+/// output so far.
+fn recorded(pty: &mut Pty, miss: Option<Miss>) -> &Screen {
+	if miss.is_some() {
+		pty.last_screen()
+	} else {
+		pty.screen()
+	}
+}
+
+/// What a snapshot says one step leaves on the screen.
+struct Drawn {
+	/// The rows, as [`record`] writes them.
+	contents: String,
+	/// The cursor's row and column.
+	cursor:   (usize, usize),
+}
+
+/// The screen of each step of a snapshot ([`record`]'s format: `### <keys>`,
+/// the rows, `@ <row>,<col>`, and for colour cases `--- sgr` and its
+/// transcript), in order; `None` when the text does not read as one.
+fn drawn(snapshot: &str) -> Option<Vec<Drawn>> {
+	let mut starts = Vec::new();
+	let mut off = 0;
+	for line in snapshot.split_inclusive('\n') {
+		if line.starts_with("### \"") {
+			starts.push(off);
+		}
+		off += line.len();
+	}
+	if starts.first() != Some(&0) {
+		return None;
+	}
+	starts.push(snapshot.len());
+	starts
+		.array_windows()
+		.map(|&[start, end]| {
+			let (_, body) = snapshot[start..end].split_once('\n')?;
+			let body = body
+				.split_once("\n--- sgr\n")
+				.map_or(body, |(screen, _)| screen);
+			let (contents, at) = body
+				.strip_suffix('\n')
+				.unwrap_or(body)
+				.rsplit_once("\n@ ")?;
+			let (row, col) = at.split_once(',')?;
+			Some(Drawn {
+				contents: contents.to_owned(),
+				cursor:   (row.parse().ok()?, col.parse().ok()?),
+			})
+		})
+		.collect()
 }
 
 #[test]
@@ -587,4 +797,154 @@ fn listmax_asks_before_listing() {
 		&[": word\x14", "n", "\x18d", "y"],
 		Record::Screen,
 	);
+}
+
+/// `/bin/sh` on a pty for the tests of [`wait_drawn`]: it shows `one`, and a
+/// key typed once it does runs `script` (no echo, no line editing, so `dd`
+/// reads a terminal answer). `one` is the last output before `dd` waits.
+fn scripted(script: &str) -> io::Result<Pty> {
+	let script = format!(
+		"stty -echo -icanon min 1 time 0; printf one; dd bs=1 count=1 of=/dev/null 2>/dev/null; \
+		 {script}; sleep 30"
+	);
+	let mut pty = Spawn::new("/bin/sh").args(["-c", &script]).spawn()?;
+	pty.wait_screen_contains("one", TIMEOUT)?;
+	pty.write("k")?;
+	Ok(pty)
+}
+
+/// In a [`scripted`] script after `ESC [ 6 n`: read the terminal's answer
+/// (`ESC [ 1 ; 4 R` with the cursor after three letters of the first row), so
+/// that what follows comes after the screen had what came before.
+const READ_ANSWER: &str = "dd bs=1 count=6 of=/dev/null 2>/dev/null";
+
+/// The screen the [`scripted`] tests wait for.
+fn two() -> Drawn {
+	Drawn { contents: "two".to_owned(), cursor: (0, 3) }
+}
+
+/// Wait until the output holds `text`, without feeding it to the screen.
+fn until_output(pty: &Pty, text: &str) {
+	let deadline = Instant::now() + TIMEOUT;
+	while !pty.output().contains(text) {
+		assert!(Instant::now() < deadline, "{text:?} is not in the output {:?}", pty.output());
+		thread::sleep(Duration::from_millis(5));
+	}
+}
+
+/// A screen that comes after the step's output settled, and stays, is the
+/// step's.
+#[test]
+fn wait_drawn_takes_a_late_screen_that_stays() -> io::Result<()> {
+	let mut pty = scripted("sleep 0.2; printf '\\rtwo'")?;
+	let miss = wait_drawn(&mut pty, &two(), DRAWN)?;
+	assert_eq!((miss, recorded(&mut pty, miss).contents()), (None, "two".to_owned()));
+	Ok(())
+}
+
+/// A screen that comes after the step's output settled is held before it
+/// counts, for at least 200 ms. On a loaded machine a program's next drawing
+/// came up to 199.5 ms after the screen before it (beside 64 busy loops on 8
+/// CPUs), so a shorter hold would take a screen that is about to change.
+/// Only a lower bound is timed here, and a slow machine only lengthens it.
+#[test]
+fn wait_drawn_holds_a_late_screen_for_200_ms() -> io::Result<()> {
+	let mut pty = scripted("printf '\\rtwo'")?;
+	until_output(&pty, "two");
+	let start = Instant::now();
+	let miss = wait_drawn(&mut pty, &two(), DRAWN)?;
+	let held = start.elapsed();
+	assert_eq!(miss, None);
+	assert!(held >= Duration::from_millis(200), "the step took its screen after {held:?}");
+	Ok(())
+}
+
+/// A screen first seen after `step` returned must stay for the hold, also when
+/// it came before the step's first look at the screen: here a change follows.
+#[test]
+fn wait_drawn_holds_a_screen_that_came_after_the_settle() -> io::Result<()> {
+	let mut pty =
+		scripted(&format!("printf '\\rtwo\\033[6n'; {READ_ANSWER}; sleep 0.02; printf '\\rbad'"))?;
+	until_output(&pty, "two");
+	let miss = wait_drawn_holding(&mut pty, &two(), DRAWN, TIMEOUT)?;
+	assert_eq!(recorded(&mut pty, miss).contents(), "bad");
+	Ok(())
+}
+
+/// A change within the hold fails the step, also when the screen comes back
+/// before the step is recorded.
+#[test]
+fn wait_drawn_fails_a_screen_that_changes_during_the_hold() -> io::Result<()> {
+	let mut pty = scripted(&format!(
+		"sleep 0.2; printf '\\rtwo\\033[6n'; {READ_ANSWER}; sleep 0.02; printf '\\rbad\\033[6n'; \
+		 {READ_ANSWER}; sleep 0.02; printf '\\r\\033[Ktwo'"
+	))?;
+	let miss = wait_drawn_holding(&mut pty, &two(), DRAWN, TIMEOUT)?;
+	until_output(&pty, "\x1b[Ktwo");
+	let screen = recorded(&mut pty, miss).contents();
+	assert_eq!(miss, Some(Miss::Changed), "the step records {screen:?}");
+	Ok(())
+}
+
+/// A step that misses the bound records the screen it had then, also when its
+/// screen comes before the step is recorded. The script draws its screen only
+/// after a second key, typed once the step has missed, so the screen comes
+/// after the miss however loaded the machine is. The miss must come at the
+/// bound: a wait of [`DRAWN`] for a 200 ms bound is the bound ignored.
+#[test]
+fn wait_drawn_records_the_screen_at_the_bound() -> io::Result<()> {
+	let mut pty = scripted("dd bs=1 count=1 of=/dev/null 2>/dev/null; printf '\\rtwo'")?;
+	let start = Instant::now();
+	let miss = wait_drawn(&mut pty, &two(), Duration::from_millis(200))?;
+	let waited = start.elapsed();
+	pty.write("k")?;
+	until_output(&pty, "two");
+	assert_eq!((miss, recorded(&mut pty, miss).contents()), (Some(Miss::Late), "one".to_owned()));
+	assert!(waited < DRAWN, "a step with a 200 ms bound missed after {waited:?}");
+	Ok(())
+}
+
+/// A listing step draws without a stall: the line editor answers
+/// [`Pty::zle_sync`] (once it has drawn the list and the line again and waits
+/// for a key) within `LIST_BOUND` of the key, for a list of three words that
+/// costs a shell no measurable work, with the plain listing and with
+/// zsh/complist's. A snapshot case cannot tell: its step waits up to
+/// [`STEP`] for the output to settle and up to [`DRAWN`] for the snapshot's
+/// screen.
+#[test]
+fn a_listing_step_draws_without_a_stall() {
+	const LIST_BOUND: Duration = Duration::from_millis(750);
+	for complist in [false, true] {
+		let rc = format!(
+			"{}_l() {{ compadd alpha alpine altitude }}\nzle -C l complete-word _l\nbindkey '^T' \
+			 l\n. ~/{}\nprint -r -- RE''ADY\n",
+			if complist {
+				"zmodload zsh/complist\n"
+			} else {
+				""
+			},
+			pty_support::ZLE_SYNC_SCRIPT,
+		);
+		let mut pty = shell()
+			.args(["-f", "-i"])
+			.env("PS1", "%% ")
+			.rc_file(".zshrc", rc)
+			.zle_sync()
+			.size(24, 80)
+			.spawn()
+			.expect("spawn");
+		pty.wait_raw(STARTUP).expect("the first prompt");
+		pty.write(". ~/.zshrc\r").expect("write");
+		pty.read_until("READY", STARTUP).expect("the rc file");
+		pty.zle_sync(STARTUP).expect("sync");
+		pty.write(": al").expect("write");
+		pty.zle_sync(STEP).expect("sync");
+		let start = Instant::now();
+		pty.write("\x14").expect("write");
+		pty.zle_sync(STEP).expect("sync");
+		let took = start.elapsed();
+		let screen = pty.screen().contents();
+		assert!(screen.contains("alpine"), "complist={complist}: no list:\n{screen}");
+		assert!(took < LIST_BOUND, "complist={complist}: the listing step took {took:?}");
+	}
 }

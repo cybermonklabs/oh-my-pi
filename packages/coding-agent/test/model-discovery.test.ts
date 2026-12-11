@@ -24,6 +24,7 @@ import type { ModelKind, ModelSpec, OpenAICompat } from "@oh-my-pi/pi-catalog/ty
 import { CODEX_CLIENT_VERSION } from "@oh-my-pi/pi-catalog/wire/codex";
 import {
 	discoverLiteLLMModels,
+	discoverOllamaModels,
 	discoverOpenAIModelsList,
 	discoveryProbeTimeoutMs,
 } from "@oh-my-pi/pi-coding-agent/config/model-discovery";
@@ -33,6 +34,17 @@ import { ProviderDiscoverySchema } from "@oh-my-pi/pi-coding-agent/config/models
 import { resetSettingsForTest } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { EVENT_LOOP_SLICE_MS } from "@oh-my-pi/pi-utils/event-loop-slice";
+import { withOfficialVendorEndpoints } from "./helpers/anthropic-endpoint";
+
+withOfficialVendorEndpoints();
+
+/**
+ * Clock reads per row of one sliced step, under a mock clock that moves 1 ms per read: the step
+ * checks the slice once per row, and each slice of EVENT_LOOP_SLICE_MS reads costs one more read
+ * when it opens. The slicing tests count reads per extra row as a multiple of this.
+ */
+const READS_PER_SLICED_STEP = 1 + 1 / EVENT_LOOP_SLICE_MS;
 
 describe("ModelRegistry runtime discovery", () => {
 	let tempDir: string;
@@ -237,6 +249,238 @@ describe("ModelRegistry runtime discovery", () => {
 		};
 	}
 
+	test("keeps redirected built-in discovery at its endpoint and filters an aggregate roster by vendor", async () => {
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({
+			anthropic: { baseUrl: "https://gateway.example/v1", ...credentials },
+			google: { baseUrl: "https://gateway.example/v1beta", ...credentials },
+			moonshot: { baseUrl: "https://gateway.example/v1", ...credentials },
+		});
+		const requests: Array<{ host: string; pathname: string }> = [];
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async (input, init) => {
+				const url = new URL(String(input));
+				requests.push({ host: url.host, pathname: url.pathname });
+				if (url.host === "catalog.stencil.so") return Response.json({});
+				if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+				const headers = new Headers(init?.headers);
+				if (headers.get("x-goog-api-key") === "gateway-key") {
+					return Response.json({
+						models: [
+							{ name: "models/gemini-proxy-model", supportedGenerationMethods: ["generateContent"] },
+							{ name: "models/claude-proxy-model", supportedGenerationMethods: ["generateContent"] },
+						],
+					});
+				}
+				if (headers.get("x-api-key") === "gateway-key") {
+					return Response.json({
+						data: [{ id: "claude-proxy-model" }, { id: "gpt-proxy-model" }],
+					});
+				}
+				if (headers.get("authorization") === "Bearer gateway-key") {
+					return Response.json({
+						data: [{ id: "kimi-proxy-model" }, { id: "gemini-proxy-model" }],
+					});
+				}
+				throw new Error(`Unexpected discovery headers for ${url}`);
+			},
+		});
+
+		await Promise.all([
+			registry.refreshProvider("anthropic", "online"),
+			registry.refreshProvider("google", "online"),
+			registry.refreshProvider("moonshot", "online"),
+		]);
+
+		expect(
+			requests.every(request => request.host === "catalog.stencil.so" || request.host === "gateway.example"),
+		).toBe(true);
+		expect(
+			requests
+				.filter(request => request.host === "gateway.example")
+				.map(request => request.pathname)
+				.sort(),
+		).toEqual(["/v1/models", "/v1/models", "/v1beta/models"]);
+		expect(registry.find("anthropic", "claude-proxy-model")).toBeDefined();
+		expect(registry.find("anthropic", "gpt-proxy-model")).toBeUndefined();
+		expect(registry.find("google", "gemini-proxy-model")).toBeDefined();
+		expect(registry.find("google", "claude-proxy-model")).toBeUndefined();
+		expect(registry.find("moonshot", "kimi-proxy-model")).toBeDefined();
+		expect(registry.find("moonshot", "gemini-proxy-model")).toBeUndefined();
+	});
+
+	test("drops a built-in provider's own prefix from a redirected discovery id", async () => {
+		// A gateway lists a Claude model both bare and under the `anthropic/`
+		// prefix. The redirected entry must keep only the bare id, so it never
+		// offers a doubled `anthropic/anthropic/...` selector.
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({
+			anthropic: { baseUrl: "https://gateway.example/v1", ...credentials },
+		});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async (input, init) => {
+				const url = new URL(String(input));
+				if (url.host === "catalog.stencil.so") return Response.json({});
+				if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+				if (new Headers(init?.headers).get("x-api-key") === "gateway-key") {
+					return Response.json({
+						data: [{ id: "claude-proxy-model" }, { id: "anthropic/claude-proxy-model" }],
+					});
+				}
+				throw new Error(`Unexpected discovery headers for ${url}`);
+			},
+		});
+
+		await registry.refreshProvider("anthropic", "online");
+		expect(registry.find("anthropic", "claude-proxy-model")).toBeDefined();
+		expect(registry.find("anthropic", "anthropic/claude-proxy-model")).toBeUndefined();
+		expect(getModelsForProvider(registry, "anthropic").every(model => !model.id.startsWith("anthropic/"))).toBe(true);
+	});
+
+	test("keeps the bundled catalog row when a gateway lists only the prefixed id", async () => {
+		// The gateway serves a Claude model only under the `anthropic/` prefix.
+		// The manager maps that prefixed id with its id for a name and text-only
+		// input, so a stripped row would override the bundled catalog row and
+		// take image input away. The bundled row's name and input must survive.
+		const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
+		expect(bundled).toBeDefined();
+		expect(bundled?.input).toContain("image");
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({
+			anthropic: { baseUrl: "https://gateway.example/v1", ...credentials },
+		});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async (input, init) => {
+				const url = new URL(String(input));
+				if (url.host === "catalog.stencil.so") return Response.json({});
+				if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+				if (new Headers(init?.headers).get("x-api-key") === "gateway-key") {
+					return Response.json({ data: [{ id: "anthropic/claude-sonnet-4-5" }] });
+				}
+				throw new Error(`Unexpected discovery headers for ${url}`);
+			},
+		});
+
+		await registry.refreshProvider("anthropic", "online");
+		const model = registry.find("anthropic", "claude-sonnet-4-5");
+		expect(model?.name).toBe(bundled?.name);
+		expect(model?.input).toEqual(bundled?.input);
+		expect(registry.find("anthropic", "anthropic/claude-sonnet-4-5")).toBeUndefined();
+	});
+
+	test("drops the prefixed duplicate so the bundled row's image input wins", async () => {
+		// The gateway lists a catalog model both bare and under the `anthropic/`
+		// prefix. Dropping the prefixed duplicate (not the bare row) keeps the
+		// bundled row's image input; keeping the stripped prefixed row would make
+		// the model text-only.
+		const bundled = getBundledModel("anthropic", "claude-opus-5-5");
+		expect(bundled).toBeDefined();
+		expect(bundled?.input).toContain("image");
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({
+			anthropic: { baseUrl: "https://gateway.example/v1", ...credentials },
+		});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async (input, init) => {
+				const url = new URL(String(input));
+				if (url.host === "catalog.stencil.so") return Response.json({});
+				if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+				if (new Headers(init?.headers).get("x-api-key") === "gateway-key") {
+					// The prefixed id is listed before the bare one, as the gateway sorts them.
+					return Response.json({ data: [{ id: "anthropic/claude-opus-5-5" }, { id: "claude-opus-5-5" }] });
+				}
+				throw new Error(`Unexpected discovery headers for ${url}`);
+			},
+		});
+
+		await registry.refreshProvider("anthropic", "online");
+		const model = registry.find("anthropic", "claude-opus-5-5");
+		expect(model?.input).toContain("image");
+		expect(registry.find("anthropic", "anthropic/claude-opus-5-5")).toBeUndefined();
+	});
+
+	test("a polluted bare-id cache does not load when the built-in provider is redirected", async () => {
+		// Seed the bare 'anthropic' cache with a foreign model that a gateway
+		// roster would have added before the endpoint-scoped fix.
+		const foreignModel = {
+			...getBundledModel("anthropic", "claude-sonnet-4-5")!,
+			id: "openai/gpt-6-astra",
+			name: "openai/gpt-6-astra",
+		};
+		writeModelCache("anthropic", Date.now(), [foreignModel], true, "", cacheDbPath);
+
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({
+			anthropic: { baseUrl: "https://gateway.example/v1", ...credentials },
+		});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async () => Response.json({}),
+		});
+
+		// The bare-id cache holds the foreign row, but startup must not read it
+		// because the entry's cache namespace is endpoint-scoped.
+		expect(registry.find("anthropic", "openai/gpt-6-astra")).toBeUndefined();
+	});
+
+	test("a redirected provider that pins its own cache id keeps its full roster", async () => {
+		// commandcode is a generated provider whose manager sets its own
+		// cacheProviderId. A redirected vendor is filtered to its families, but a
+		// provider that pins its own namespace keeps every discovered model, live
+		// and after a restart.
+		const credentials = { ["api" + "Key"]: "cc-key" };
+		writeRawModelsJson({
+			commandcode: { baseUrl: "https://cc.example/v1", ...credentials },
+		});
+		let modelsCalls = 0;
+		const makeRegistry = () =>
+			new ModelRegistry(authStorage, modelsJsonPath, {
+				fetch: async input => {
+					const url = new URL(String(input));
+					if (url.host === "catalog.stencil.so") return Response.json({});
+					if (url.host !== "cc.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+					modelsCalls += 1;
+					return Response.json({ data: [{ id: "my-finetune" }, { id: "deepseek-ai/deepseek-r1" }] });
+				},
+			});
+
+		const registry = makeRegistry();
+		await registry.refreshProvider("commandcode", "online");
+		expect(registry.find("commandcode", "my-finetune")).toBeDefined();
+		expect(registry.find("commandcode", "deepseek-ai/deepseek-r1")).toBeDefined();
+
+		// Restart: a fresh registry with no network reads the cache the first
+		// registry wrote. The models survive only if the write and the startup
+		// read agree on the cache namespace.
+		modelsCalls = 0;
+		const restarted = makeRegistry();
+		expect(restarted.find("commandcode", "my-finetune")).toBeDefined();
+		expect(modelsCalls).toBe(0);
+	});
+
+	test("a non-generated provider at a custom endpoint keeps its discovered model", async () => {
+		// lm-studio is not a generated provider, so the redirect filter must skip
+		// it (the isGeneratedProvider gate). Removing the gate filters its roster
+		// to the vendor families it does not have and loses the model.
+		writeRawModelsJson({
+			"lm-studio": { baseUrl: "https://gpu.example/v1" },
+		});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async input => {
+				const url = new URL(String(input));
+				if (url.host === "catalog.stencil.so") return Response.json({});
+				if (url.host !== "gpu.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+				if (url.pathname === "/v1/models") {
+					return Response.json({ data: [{ id: "my-finetune" }] });
+				}
+				// Native metadata endpoints: answer 404 so models pass through.
+				return new Response("not found", { status: 404 });
+			},
+		});
+
+		await registry.refreshProvider("lm-studio", "online");
+		expect(registry.find("lm-studio", "my-finetune")).toBeDefined();
+	});
+
 	test("scoped discovery coalesces with an in-flight background refresh", async () => {
 		writeRawModelsJson({
 			gateway: {
@@ -346,6 +590,93 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(await registry.refreshIfStale()).toBe(true);
 		expect(registry.find("gateway", "added-model")).toBeDefined();
 		expect(await registry.refreshIfStale()).toBe(false);
+	});
+
+	test("refreshIfStale keeps the last models config that parsed while the file is broken", async () => {
+		const gateway = (modelId: string, apiKey: string) => ({
+			gateway: {
+				baseUrl: "http://127.0.0.1:9991",
+				api: "openai-completions",
+				apiKey,
+				models: [{ id: modelId, reasoning: false, input: ["text"] }],
+			},
+		});
+		const bumpMtime = () => {
+			const next = new Date(fs.statSync(modelsJsonPath).mtimeMs + 1_000);
+			fs.utimesSync(modelsJsonPath, next, next);
+		};
+		writeRawModelsJson(gateway("first-model", "first-key"));
+		const registry = new ModelRegistry(authStorage, modelsJsonPath);
+		expect(registry.find("gateway", "first-model")).toBeDefined();
+
+		// A half-saved edit: the file no longer parses.
+		fs.writeFileSync(modelsJsonPath, '{"providers": {"gateway": {"baseUrl": ');
+		bumpMtime();
+		expect(await registry.refreshIfStale()).toBe(true);
+
+		expect(registry.getError()?.message).toContain("Failed to load config file models");
+		expect(registry.find("gateway", "first-model")).toBeDefined();
+		expect(await registry.getApiKeyForProvider("gateway")).toBe("first-key");
+
+		// Fixing the file applies the new config in full, including removals.
+		writeRawModelsJson(gateway("second-model", "second-key"));
+		bumpMtime();
+		expect(await registry.refreshIfStale()).toBe(true);
+
+		expect(registry.getError()).toBeUndefined();
+		expect(registry.find("gateway", "second-model")).toBeDefined();
+		expect(registry.find("gateway", "first-model")).toBeUndefined();
+		expect(await registry.getApiKeyForProvider("gateway")).toBe("second-key");
+	});
+
+	test("refreshIfStale drops a provider that a valid models config edit removes", async () => {
+		const provider = (baseUrl: string, apiKey: string, modelId: string) => ({
+			baseUrl,
+			api: "openai-completions",
+			apiKey,
+			models: [{ id: modelId, reasoning: false, input: ["text"] }],
+		});
+		writeRawModelsJson({
+			gateway: provider("http://127.0.0.1:9991", "gateway-key", "gateway-model"),
+			other: provider("http://127.0.0.1:9992", "other-key", "other-model"),
+		});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath);
+		expect(registry.find("other", "other-model")).toBeDefined();
+
+		writeRawModelsJson({ gateway: provider("http://127.0.0.1:9991", "gateway-key", "gateway-model") });
+		const next = new Date(fs.statSync(modelsJsonPath).mtimeMs + 1_000);
+		fs.utimesSync(modelsJsonPath, next, next);
+		expect(await registry.refreshIfStale()).toBe(true);
+
+		expect(registry.find("other", "other-model")).toBeUndefined();
+		expect(await registry.getApiKeyForProvider("other")).toBeUndefined();
+		expect(registry.find("gateway", "gateway-model")).toBeDefined();
+	});
+
+	test("refreshIfStale does not bring back a deleted models config when a broken one replaces it", async () => {
+		writeRawModelsJson({
+			gateway: {
+				baseUrl: "http://127.0.0.1:9991",
+				api: "openai-completions",
+				apiKey: "first-key",
+				models: [{ id: "first-model", reasoning: false, input: ["text"] }],
+			},
+		});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath);
+		expect(registry.find("gateway", "first-model")).toBeDefined();
+
+		fs.rmSync(modelsJsonPath);
+		expect(await registry.refreshIfStale()).toBe(true);
+		expect(registry.find("gateway", "first-model")).toBeUndefined();
+
+		fs.writeFileSync(modelsJsonPath, '{"providers": {"gateway": {"baseUrl": ');
+		const next = new Date(fs.statSync(modelsJsonPath).mtimeMs + 1_000);
+		fs.utimesSync(modelsJsonPath, next, next);
+		expect(await registry.refreshIfStale()).toBe(true);
+
+		expect(registry.getError()?.message).toContain("Failed to load config file models");
+		expect(registry.find("gateway", "first-model")).toBeUndefined();
+		expect(await registry.getApiKeyForProvider("gateway")).toBeUndefined();
 	});
 
 	test("refreshProvider online refreshes expired anthropic OAuth before model discovery", async () => {
@@ -2922,6 +3253,27 @@ describe("ModelRegistry runtime discovery", () => {
 		return maxTokensById;
 	}
 
+	test("openai-models-list maps and builds a long model list in slices", async () => {
+		const clockReads = async (count: number): Promise<number> => {
+			const data = Array.from({ length: count }, (_, index) => ({ id: `openai-test/model-${index}` }));
+			let now = 1_000;
+			let reads = 0;
+			vi.spyOn(performance, "now").mockImplementation(() => {
+				reads++;
+				return now++;
+			});
+			try {
+				expect(Object.keys(await discoverOutputLimits(data)).length).toBe(count);
+			} finally {
+				vi.restoreAllMocks();
+			}
+			return reads;
+		};
+		const readsPerRow = ((await clockReads(2_000)) - (await clockReads(1_000))) / 1_000;
+		// Measured: 2 sliced steps per row; 1 with either the row loop's check or the sliced build removed.
+		expect(readsPerRow).toBeCloseTo(2 * READS_PER_SLICED_STEP, 1);
+	});
+
 	test("openai-models-list falls back to a usable flat max_tokens when the nested output limit is unusable", async () => {
 		// An invalid nested output limit must not suppress a valid flat
 		// `max_tokens`. `1.5` and `1e30` pass the positive-number check and then
@@ -3504,6 +3856,98 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(registry.find("lm-studio-test", "local-vlm")?.input).toEqual(["text", "image"]);
 	});
 
+	test("lm-studio discovery rebuilds a long model list in slices after its refresh", async () => {
+		writeRawModelsJson({
+			"lm-studio-test": {
+				baseUrl: "http://127.0.0.1:9995",
+				api: "openai-completions",
+				auth: "none",
+				discovery: { type: "lm-studio" },
+				compat: { thinkingFormat: "qwen" },
+				remoteCompaction: { enabled: true, api: "openai-responses", endpoint: "http://127.0.0.1:9995/v1/compact" },
+			},
+		});
+		const clockReads = async (count: number): Promise<number> => {
+			const data = Array.from({ length: count }, (_, index) => ({ id: `local-${index}`, object: "model" }));
+			const fetchMock: FetchImpl = async input => {
+				const url = String(input);
+				if (url === "http://127.0.0.1:9995/v1/models") return Response.json({ data });
+				if (url === "http://127.0.0.1:9995/api/v0/models") return Response.json({ data: [] });
+				throw new Error(`Unexpected URL: ${url}`);
+			};
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+				fetch: fetchMock,
+				cacheDbPath: path.join(tempDir, `lm-studio-${count}.db`),
+			});
+			let now = 1_000;
+			let reads = 0;
+			vi.spyOn(performance, "now").mockImplementation(() => {
+				reads++;
+				return now++;
+			});
+			await registry.refreshDiscoverableProviders(["lm-studio-test"], "online");
+			vi.restoreAllMocks();
+			const last = registry.find("lm-studio-test", `local-${count - 1}`);
+			expect(last?.imageInputDecoder).toBe("stb");
+			expect((last?.compatConfig as OpenAICompat | undefined)?.thinkingFormat).toBe("qwen");
+			expect(last?.remoteCompaction?.endpoint).toBe("http://127.0.0.1:9995/v1/compact");
+			return reads;
+		};
+		const readsPerRow = ((await clockReads(2_000)) - (await clockReads(1_000))) / 1_000;
+		// Measured: 9 sliced steps per row; 8 with the compat rebuild, the decoder rebuild or the
+		// remoteCompaction rebuild in one step.
+		expect(readsPerRow).toBeCloseTo(9 * READS_PER_SLICED_STEP, 1);
+	});
+
+	test("an unauthenticated provider rebuilds its cached model list in slices", async () => {
+		writeRawModelsJson({
+			"custom-local": {
+				baseUrl: "http://127.0.0.1:11434/v1",
+				api: "openai-completions",
+				discovery: { type: "ollama" },
+				remoteCompaction: { enabled: true, api: "openai-responses", endpoint: "http://127.0.0.1:11434/v1/compact" },
+			},
+		});
+		const clockReads = async (count: number): Promise<number> => {
+			const names = Array.from({ length: count }, (_, index) => `local-${index}`);
+			const cacheDbPath = path.join(tempDir, `unauthenticated-${count}.db`);
+			authStorage.keys.setRuntime("custom-local", "test-key");
+			const fetchMock: FetchImpl = async input => {
+				const url = String(input);
+				if (url === "http://127.0.0.1:11434/api/tags")
+					return Response.json({ models: names.map(name => ({ name })) });
+				if (url === "http://127.0.0.1:11434/api/show") return new Response("not found", { status: 404 });
+				throw new Error(`Unexpected URL: ${url}`);
+			};
+			await new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock, cacheDbPath }).refreshProvider(
+				"custom-local",
+			);
+			authStorage.keys.setRuntime("custom-local", "");
+			const noNetwork: FetchImpl = input => {
+				throw new Error(`Unexpected network call during unauthenticated discovery: ${String(input)}`);
+			};
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: noNetwork, cacheDbPath });
+			let now = 1_000;
+			let reads = 0;
+			vi.spyOn(performance, "now").mockImplementation(() => {
+				reads++;
+				return now++;
+			});
+			await registry.refreshProvider("custom-local");
+			vi.restoreAllMocks();
+			expect(registry.getProviderDiscoveryState("custom-local")?.status).toBe("unauthenticated");
+			expect(registry.find("custom-local", `local-${count - 1}`)?.remoteCompaction?.endpoint).toBe(
+				"http://127.0.0.1:11434/v1/compact",
+			);
+			return reads;
+		};
+		const readsPerRow = ((await clockReads(2_000)) - (await clockReads(1_000))) / 1_000;
+		// Measured: 7 sliced steps per row (the cached rebuild's 2, and the reference composition's
+		// merges of the cached rows); 5 with the cached rebuild in one step, 6 with only its
+		// remoteCompaction rebuild in one step.
+		expect(readsPerRow).toBeCloseTo(7 * READS_PER_SLICED_STEP, 1);
+	});
+
 	test("lm-studio discovery serves decision models as judges over /v1/decisions", async () => {
 		writeRawModelsJson({
 			"lm-studio-test": {
@@ -4035,6 +4479,78 @@ describe("ModelRegistry runtime discovery", () => {
 				sessionId: "rich-alias-session",
 			}).requestHeaders["x-litellm-session-id"],
 		).toBe("rich-alias-session");
+	});
+
+	test("litellm discovery maps and builds a long model list in slices", async () => {
+		const clockReads = async (count: number): Promise<number> => {
+			const data = Array.from({ length: count }, (_, index) => ({
+				model_group: `group-${index}`,
+				providers: ["openai"],
+			}));
+			const fetchMock: FetchImpl = async input => {
+				const url = String(input);
+				if (url === "http://127.0.0.1:4000/model_group/info") return Response.json({ data });
+				throw new Error(`Unexpected URL: ${url}`);
+			};
+			let now = 1_000;
+			let reads = 0;
+			vi.spyOn(performance, "now").mockImplementation(() => {
+				reads++;
+				return now++;
+			});
+			const models = await discoverLiteLLMModels(
+				{
+					provider: "litellm-test",
+					baseUrl: "http://127.0.0.1:4000",
+					api: "openai-completions",
+					discovery: { type: "litellm" },
+				},
+				{ fetch: fetchMock, getBearerApiKeyResolver: async () => undefined },
+			);
+			vi.restoreAllMocks();
+			expect(models.length).toBe(count);
+			return reads;
+		};
+		const readsPerRow = ((await clockReads(2_000)) - (await clockReads(1_000))) / 1_000;
+		// Measured: 2 sliced steps per row; 1 with either the rich-entry loop's check or the sliced build removed.
+		expect(readsPerRow).toBeCloseTo(2 * READS_PER_SLICED_STEP, 1);
+	});
+
+	test("ollama discovery builds a long model list in slices", async () => {
+		// Each slice check reads the clock once and the build checks once per row. The per-model
+		// metadata calls fail, so their parses (whose waiters re-check a mocked clock many times)
+		// add no reads, and the reads per extra row count the build's checks.
+		const clockReads = async (count: number): Promise<number> => {
+			const names = Array.from({ length: count }, (_, index) => `local-${index}`);
+			const fetchMock: FetchImpl = async input => {
+				const url = String(input);
+				if (url === "http://127.0.0.1:11434/api/tags")
+					return Response.json({ models: names.map(name => ({ name })) });
+				if (url === "http://127.0.0.1:11434/api/show") return new Response("not found", { status: 404 });
+				throw new Error(`Unexpected URL: ${url}`);
+			};
+			let now = 1_000;
+			let reads = 0;
+			vi.spyOn(performance, "now").mockImplementation(() => {
+				reads++;
+				return now++;
+			});
+			const models = await discoverOllamaModels(
+				{
+					provider: "ollama-test",
+					baseUrl: "http://127.0.0.1:11434",
+					api: "openai-completions",
+					discovery: { type: "ollama" },
+				},
+				{ fetch: fetchMock, getBearerApiKeyResolver: async () => undefined },
+			);
+			vi.restoreAllMocks();
+			expect(models.length).toBe(count);
+			return reads;
+		};
+		const readsPerRow = ((await clockReads(2_000)) - (await clockReads(1_000))) / 1_000;
+		// Measured: 1 sliced step per row; 0 with the build unsliced.
+		expect(readsPerRow).toBeCloseTo(READS_PER_SLICED_STEP, 1);
 	});
 
 	test("configured litellm discovery omits non-conversational rich modes", async () => {

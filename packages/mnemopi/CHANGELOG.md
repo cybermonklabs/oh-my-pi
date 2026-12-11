@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+### Added
+
+- `MnemopiOptions.beforeDispatch`, awaited before every remote completion and embedding attempt and handed to a custom completion function, and `RecallOptions.signal`, which cancels a recall's query embedding ([#17399](https://github.com/can1357/oh-my-pi/pull/17399) by [@sjawhar](https://github.com/sjawhar))
+- Added `bankDbPathIn()` to `@oh-my-pi/pi-mnemopi/core/banks`: the database file a bank lives in under a data directory, as `BankManager` lays banks out, without creating the `banks` directory a `BankManager` creates
+
+### Changed
+
+- When `OMP_CONFIG_ROOT` is set, mnemopi keeps its data, blobs, plugins and cost log under `<OMP_CONFIG_ROOT>/mnemopi` and never copies in the legacy `~/.hermes` triples database; downloaded models stay in the home directory
+- The default extraction prompt records an `instructions` item as who asked for what, when and why, not as a bare command
+
+### Fixed
+
+- A remote completion (`llm.mode` remote) and an API embedding request (an API embedding model such as `openai/text-embedding-3-small`) read pi-ai's model-call guards before each attempt, so a hold such as coding-agent's `cyber_policy` hold sends neither. Each also reports an error it meets to the guards, so a `cyber_policy` refusal the endpoint relays starts coding-agent's hold, and never retries a `cyber_policy` refusal, even one relayed as a 5xx. The guards see a model built from the configured name: its family comes from the id (`openai/text-embedding-3-small` is OpenAI's, and an id the catalog cannot place is of an unknown family), and the `<provider>/` part names the route. A held or refused request returns no summary or vector, as a failed one does
+- Fixed a memory store failing to open, or a model-change embedding rebuild aborting, when one memory row holds a non-text id or content (such as a row SQLite's `.recover` restored from a damaged database): the rebuild now skips that row and logs a warning naming its table and rowid, at most 10 such warnings per open and then one line with the total
+- Fixed an interrupted embedding rebuild resuming no memories when a stored embedding has no memory id, and dropping a memory row with no id without its warning once any memory had a vector
+- Fixed transient working memory growing past its limit, and a memory row with no text id never ageing out, when a database holds such a row (as SQLite's `.recover` can write): the trim now removes rows by rowid
+
 ## [18.18.4] - 2026-11-09
 
 ### Fixed

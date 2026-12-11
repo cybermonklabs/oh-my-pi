@@ -245,10 +245,31 @@ export interface RpcPromptError {
 	model?: string;
 	/** HTTP status reported by the provider, when the failure came from a request. */
 	httpStatus?: number;
-	/** The failure is classified transient: resubmitting later may succeed. OMP's own retries are already exhausted. */
+	/**
+	 * The failure is classified transient: resubmitting later may succeed. OMP's own retries are already
+	 * exhausted. Never set for a `cyber_policy` refusal.
+	 */
 	retryable: boolean;
-	/** `cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request. */
-	code?: "cost_cap";
+	/**
+	 * `cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request.
+	 * `session_busy`: the agent was busy: the prompt was refused, or it waited at least 30 s and another run still held the agent.
+	 * `cyber_policy`: OpenAI refused the content for cybersecurity risk, or omp held the request after such a
+	 * refusal; resubmitting the same content is refused again.
+	 * `model_cooldown` (retryable): every model the turn can use is cooling past `retry.maxDelayMs`, so omp sent
+	 * nothing; resubmit after `retryAtMs` (`route` names the cooldown that ends soonest).
+	 * `context_overflow`: the model the turn chose (`route`) cannot hold its context, compacted or not, so omp sent
+	 * nothing.
+	 * `no_route`: no model the turn can use may serve it (each is above the effort cap or held back by the turn) and
+	 * none is cooling, so omp sent nothing (`route` names the model the turn asked for).
+	 */
+	code?: "cost_cap" | "session_busy" | "cyber_policy" | "model_cooldown" | "context_overflow" | "no_route";
+	/**
+	 * For `model_cooldown`: the route whose cooldown ends soonest; for `context_overflow`: the route chosen; for
+	 * `no_route`: the model the turn asked for.
+	 */
+	route?: string;
+	/** For `model_cooldown`: when that cooldown ends (epoch ms). */
+	retryAtMs?: number;
 }
 
 /**
@@ -620,13 +641,13 @@ export type RpcResponse =
 	  }
 	| { id?: string; type: "response"; command: "set_session_name"; success: true }
 	// Live voice
-	| { id?: string; type: "response"; command: "live_start"; success: true; data: { voice: string } }
+	| { id?: string; type: "response"; command: "live_start"; success: true; data: { voice?: string } }
 	| {
 			id?: string;
 			type: "response";
 			command: "live_connect";
 			success: true;
-			data: { voice: string; sdpAnswer: string };
+			data: { voice?: string; sdpAnswer: string };
 	  }
 	| { id?: string; type: "response"; command: "live_stop"; success: true }
 	| { id?: string; type: "response"; command: "live_mute"; success: true; data: { muted: boolean } }

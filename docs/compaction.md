@@ -65,6 +65,13 @@ Disabling future native compaction does not disable normal replay of an existing
 
 The LLM context is built for the model that reads it. When the active model cannot replay the latest OpenAI payload (another provider, including `openai` ↔ `openai-codex`), the context stands on the newest compaction it can read and carries the raw history behind the unreadable one; a model switch rebuilds the agent's messages when the two models stand on different boundaries. The pre-prompt threshold then measures that history, so a target whose window cannot hold it compacts before its first request. Retry fallback and context promotion judge a candidate's window against the context that candidate would read, and a compact-first switch (`/switch`, Alt+P, plan approval) skips a native method whose payload the target cannot replay.
 
+Compaction reads the whole chain. Every model a run of the session may be served by (the route candidates of its requested model: the model, its Fireworks Standard pair, and the models of its fallback chains that have configured auth) must read the compaction and fit what it leaves:
+
+- Method: when one of those models cannot replay a remote compaction the active model makes (`canReplayRemoteCompactionFrom`; an OpenAI remote compaction is readable only by OpenAI routes of the same provider), `remote` leaves `compaction.methodOrder` for the session, so a chain that holds a model of another family compacts with the next configured method, which every model reads. An order of `remote` alone becomes a local summary (`soft`). An armed remote speculation is then refused. A chain of OpenAI models only keeps `remote`.
+- Threshold: the threshold, the recovery band, the speculation band and the snapcompact budgets are computed on the smallest context window among the active model and those models, with the active model's compaction settings. Overflow detection keeps the active model's own window, since it judges the request that went out.
+
+A session compacted before this rule, or before its chain changed, can still stand on a compaction the route a run chooses cannot read. Before that run's first request the session rebuilds the context for the route and, when it does not fit, runs the configured methods for it with Auto-Compact off too (`fitContextToRoute`); when nothing makes it fit, the run ends with the `context_overflow` stop and sends nothing.
+
 ## Compaction pipeline
 
 ### Triggers
@@ -147,7 +154,8 @@ The automatic paths are intentionally different:
    - Trigger: successful, non-error assistant message whose adjusted context tokens exceed `resolveThresholdTokens(...)`. The measured count comes from `calculateContextTokens(...)`, which subtracts provider-side orchestration tokens (billable, but never replayed into the conversation prefix) so auto-compaction and context-promotion thresholds are not inflated by them.
    - Mid-turn maintenance also checks safe tool-loop boundaries before the next provider request when `compaction.midTurnEnabled !== false`.
    - The initial trigger uses adjusted provider usage floored by the stored-conversation estimate; pruning does not retroactively reduce the just-billed prompt. Reclaimed tokens affect the subsequent maintenance target. Usage predating the latest compaction is ignored in favor of the live stored estimate.
-   - Context promotion is tried before post-turn compaction.
+   - The stored-conversation estimate counts the system prompt, the tool definitions the next request declares and the stored messages. On a model that keeps its tool declaration across a conversation (none does while Claude Code's `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` applies to its provider), a tool taken off the roster is still declared by every later request that declares a tool on the roster, so it counts too, from the definition last sent (whose description already carries its rendered examples); a request with no tool on the roster declares none, and none counts. Counted from the roster alone, the estimate would be too low and compaction could start late; it would not make the prompt cache be written more often.
+   - Context promotion is tried before post-turn and mid-turn compaction. A promotion at a mid-turn boundary changes the session's requested model, not the run's route: the run ends at that boundary and goes on in a new run whose route hook serves the promoted model, so no later request of the run goes to the smaller window.
    - If promotion is unavailable, auto maintenance walks `compaction.methodOrder` with `reason: "threshold"` and `willRetry: false`.
    - Every method, `handoff` included, runs inline: post-turn maintenance generates the handoff document and commits it as a compaction entry before the run's `agent_end` settles, so the settle's `willContinue`/`yielded` reflects whether a continuation was actually scheduled.
    - On success, if `compaction.autoContinue !== false`, post-turn maintenance schedules an agent-authored developer auto-continue prompt from `prompts/system/auto-continue.md`; mid-turn maintenance never schedules a separate continuation because the core loop already owns the next provider request.
@@ -163,6 +171,14 @@ The automatic paths are intentionally different:
 HTTP 413 / payload rejections are not automatically treated as token overflow. A known window with at least 10% locally estimated headroom and provider input usage within that window, or explicit image-limit evidence without usage-backed overflow, blocks automatic continuation and emits a payload-budget warning rather than promoting or compacting.
 
 When provider usage proves token overflow, maintenance can still shrink context. Snapcompact is excluded for byte/media-shaped rejections unless usage proves a token overflow without explicit media-limit evidence. With an unknown window, maintenance may attempt a runnable overflow method; an unavailable or no-progress recovery blocks automatic continuation rather than resubmitting unchanged history.
+
+### Image clamps
+
+A conversation's provider-context transform holds one `ProviderImageClamp`, so its count clamp drops the same images from one request to the next: it remembers which images it dropped, each by the turn that carries it (its role and timestamp, and a tool result's call id, as the results of one parallel batch can finish in the same millisecond) and its bytes. While the other images a request sends fit the image budget, it drops exactly those again, and the prompt prefix keeps its bytes. When a new image would exceed the budget the request cannot be sent without a drop: the clamp drops the oldest images down to half the budget, rounded up, in one step, so the next forced drop is at least half the budget of new images away. Where the newest message that sends images sends more than half the budget, it keeps as many of them as the budget carries instead. The images dropped beyond the one the budget needed come after it in the prompt, so they add nothing to the write the forced drop already causes. A dropped image keeps its placement: an image-only message still carries the omission text.
+
+A request that sends part of what the conversation already sent (a side request's prefix, a prune, a branch switch) drops the dropped images it still sends and keeps every other image, so its shared prefix keeps its bytes and no image the budget carries is dropped in place of one the request no longer sends. The clamp finds a conversation's drops by the turn that carried its oldest image when it first had to drop, which such a request still carries even where a prune blanked that turn's images. A compaction replaces that turn, so the history it leaves starts again from its own images. A model with another image budget drops for its own budget and keeps those drops beside the first model's, so a request back on the first model drops what that model's requests dropped and reads its cached prompt. Without this, past the budget each new image dropped one more old image, and every request rewrote the prompt from the oldest image it still sent. Each forced drop is also written to the session (a `provider-image-drop` entry on the branch current then, see [session](./session.md)), and so are remembered drops the session file lacks (a branch copied into another file), at the next request that uses them. A process that resumes the session, or switches to it, and remembers no drops for the conversation a request continues reads them there, from every branch, before it counts the request's images, and drops the same images again: its first request keeps the prompt the previous process sent, on a branch that went on from before the drop and after a prune that brought the images under the budget too, instead of sending them again or making a new forced drop of another set. Each time the session file is read again (a `/resume` back to a session another process continued meanwhile), the clamp forgets the drops it remembers and reads the entries again, so its first request drops what the other process's last request dropped. A session that holds no such entry was written by a release that recorded none; that release dropped the oldest images past the budget in each request, so the clamp takes the drops its last request made (in the history before the newest reply, when the same model gave it), and keeps and records them: the first request after the resume reads the cache entry the transcript left instead of writing the conversation again.
+
+The byte clamp keeps the newest user message and the newest image tool result past the byte budget while they fit the request-body limit, and which messages those are moves with every turn, so a remembered drop would evict a different set of images. It keeps its per-request behaviour. A side request is no part of the conversation's history: a `/btw` or other ephemeral turn (the title, recap, prediction and subagent completion requests among them), a compaction summary request and a handoff, all built by `Agent.buildSideRequestContext`, which tells the transform so, and the auto-learn capture. It drops the images the conversation drops, so it reads the session's cached prompt, but its own drops stay its own: a forced count drop it makes is neither remembered nor recorded, and it keeps its own byte count, so only the main loop's requests change the conversation's drops.
 
 ### Experimental notes-backed context windows
 
@@ -218,6 +234,8 @@ Including `shake` in `compaction.methodOrder` performs an inline, local reductio
 
 Threshold, incomplete-output, and overflow recovery advance to the next configured method when shake cannot reclaim enough context to get below the recovery band; this prevents repeated no-op shake loops. Idle shake does not use that fallback because the idle timer rechecks usage before running again. Manual `/shake` is a separate, more aggressive command that can target all eligible history.
 
+A shake elide pass persists the entries it shortened, and the usage anchor's `contextSnapshot`, as one appended `entry_patch` record (see [session format](./session.md)) instead of rewriting the session file. Every reader of the file that shows a shortened entry replays it: whole-file loads, memory extraction, the session picker's preview, search and status, the agent activity rows (a turn's response and tool rows follow its patched content), the Agent Hub's tool count and model of a parked agent, the RPC subagent transcript and the Agent Hub transcript viewer, which applies a record in a later read window to an entry it rendered from an earlier one. Older binaries do not replay it.
+
 ### Snapcompact method
 
 Including `snapcompact` in `compaction.methodOrder` replaces the LLM summarization call with a local, deterministic archival pass (`compact` from `@oh-my-pi/snapcompact`):
@@ -234,6 +252,8 @@ The archive is sized from the room under the compaction trigger, not from the wi
 ### Maintenance progress guard
 
 Automatic maintenance checks that the rewritten context creates real headroom (normally at or below 80% of the resolved threshold) before scheduling continuation. No-progress passes can try local rescue: re-render an existing snapcompact archive with a smaller frame budget, elide heavy blocks to recoverable artifacts, or drop attached images. Archive rescue can truncate the oldest carried source text; image dropping is destructive. If maintenance still cannot create headroom, it emits a warning and blocks automatic continuation instead of looping on the same oversized context.
+
+The dead-end `warning` stamped on the compaction entry, the `tokensAfter` projected again after the rescue tiers ran, and the snapcompact archive view without reasoning stored in `preserveData` are appended as `entry_patch` records (see [session format](./session.md)) instead of rewriting the session file; the image-drop tier still rewrites it.
 
 ### Display transcript
 
@@ -254,7 +274,7 @@ Pruned tool results are replaced with:
 
 - `[Output truncated - N tokens]`
 
-If pruning changes entries, session storage is rewritten and agent message state is refreshed before compaction decisions.
+If pruning changes entries, the session appends a `tool_result_prune` record naming the blanked results (see [session format](./session.md)) instead of rewriting the session file, and agent message state is refreshed before compaction decisions.
 
 ### Useless-result elision
 
@@ -271,9 +291,9 @@ The flag never reaches provider wire formats, and flagged pairs are never remove
 `prepareCompaction()` builds one effective message sequence for estimation, cut-point selection, and the history-summary, turn-prefix, and retained-message regions.
 
 1. Find the latest compaction whose summary or provider-native history is reusable by the active model.
-2. Honor the latest `/clear` `reset_boundary`: a newer reset discards the previous summary, and an older reset remains the lower bound for recovering retained messages.
-3. For a local summary, recover the original entries from `firstKeptEntryId` up to the previous compaction record, then append entries after that record.
-4. For reusable provider-native history, start after `providerReplayThroughEntryId` when it identifies an older snapshot, without crossing the latest reset boundary. This recovers the uncovered snapshot-to-commit interval, not the original messages already covered by native replay. A trailing native compaction record does not make that interval already compacted.
+2. Honor the latest `/clear` `reset_boundary`: a newer reset discards the previous summary, and an older reset bounds only an OpenAI remote snapshot-to-commit interval (step 4).
+3. For a local summary, recover the original entries from `firstKeptEntryId` up to the previous compaction record, then append entries after that record. An older reset does not bound these entries: the context sends them from `firstKeptEntryId`, also when that entry precedes the reset.
+4. For reusable provider-native history, start after `providerReplayThroughEntryId` when it identifies an older snapshot, for an OpenAI remote payload, without crossing the latest reset boundary; an Anthropic summary that kept nothing starts after its snapshot, also before the reset, as the context does. This recovers the uncovered snapshot-to-commit interval, not the original messages already covered by native replay. A trailing native compaction record does not make that interval already compacted.
 5. Exclude compaction records and other non-message metadata. Pass the previous summary separately through `previousSummary`; retain message-bearing `custom_message` and `branch_summary` entries.
 6. Adapt `keepRecentTokens` using the measured usage ratio, then run `findCutPoint()` and partition that same sequence into `messagesToSummarize`, `turnPrefixMessages`, and `recentMessages`.
 
@@ -357,7 +377,7 @@ When native compaction starts from an ordinary local summary, that summary is in
 
 For speculative native compaction, `providerReplayThroughEntryId` records the snapshot's last entry, not the later commit position. Context rebuilding and the next compaction preparation both include messages appended between those positions, followed by post-commit messages. The native payload and uncovered interval are replayed once each; `/clear` discards both when it supersedes that compaction.
 
-Advisor runtimes retain native `preserveData` for subsequent maintenance and attach its provider payload to the in-memory compaction summary for the next model request. Native replay already contains the retained tail, so advisors do not also append that tail as raw messages. Local summaries still keep recent messages separately. Advisor requests use the shared message converter so both textual compaction summaries and native payloads reach the provider.
+Advisor runtimes retain native `preserveData` for subsequent maintenance and attach its provider payload to the in-memory compaction summary for the next model request. Native replay already contains the retained tail, so advisors do not also append that tail as raw messages. Local summaries still keep recent messages separately. Advisor requests use the shared message converter so both textual compaction summaries and native payloads reach the provider. An advisor's maintenance check floors its provider usage by a local estimate: its system prompt, the tool definitions its next request declares (a tool taken off its roster that a kept declaration still sends included, counted from its sent definition again only when that definition changes, not at every check), its stored messages and the incoming update.
 
 ### Handoff generation
 
@@ -447,9 +467,10 @@ After navigation with summary:
 `prepareBranchEntries(...)` then:
 
 1. First pass: collect cumulative file ops from all summarized entries, including prior pi-generated `branch_summary` details.
-2. Second pass: walk newest → oldest, adding messages until token budget is reached.
-3. Prefer preserving recent context.
-4. May still include large summary entries near budget edge for continuity.
+2. Second pass: walk newest → oldest, adding messages until token budget is reached. Each message costs the tokens of its own summarizer transcript; one over the remaining budget is measured again beside the newer messages already kept, because a converter can send it shorter there.
+3. Then drop the oldest messages until the selection, converted and serialized together as the request sends it, fits the budget (turn labels, separators, and text a converter adds only for messages converted together count).
+4. Prefer preserving recent context.
+5. May still include large summary entries near budget edge for continuity.
 
 Compaction entries are included as messages (`compactionSummary`) during branch summarization input.
 
@@ -512,7 +533,8 @@ Post-navigation event exposing new/old leaf and optional summary entry.
 - In the TUI, `/compact` sent with the follow-up key (`app.message.followUp`, Ctrl+Q / Ctrl+Enter) during a run does not abort it: the request waits in the "After yield" queue and runs when the run settles. Follow-ups sent after it wait for that compaction; follow-ups sent before it run first. Alt+Up dequeues it back into the editor; stopping the run (Esc), switching sessions, or moving to another branch of the tree hands it back with the follow-ups held behind it. Enter keeps the immediate abort-and-compact behavior, and while idle both keys compact at once.
 - `abortCompaction()` cancels manual compaction, auto-compaction, and handoff generation controllers.
 - Auto compaction emits start/end session events for UI/state updates.
-- Auto compaction can try multiple model candidates and retry transient failures; long retry delays prefer the next candidate when one is available.
+- Auto compaction can try multiple model candidates and retry transient failures; a retry delay over 30 s prefers the next route only while one can take the request now (not cooling, admitted, with a key); otherwise the route waits within `retry.maxDelayMs`.
+- Manual and automatic compaction choose each summary request's route with one question to the model router over every summary candidate (the model's `compactionModel`, the active model, the role models, the largest window) and each one's fallback chain, in that order, passing over the routes already tried. A candidate that cools while another can serve is passed over at once; the summary waits for the soonest cooldown only while every candidate cools, within `retry.maxDelayMs`, and past that bound the compaction fails with the `model_cooldown` stop of the soonest deadline.
 - Overflow errors are excluded from generic retry path because they are handled by context promotion/compaction.
 - If auto-compaction fails:
    - overflow path emits `Context overflow recovery failed: ...`

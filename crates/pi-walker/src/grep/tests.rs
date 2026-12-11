@@ -4,7 +4,7 @@ use std::{
 	path::{Path, PathBuf},
 	sync::{
 		Arc,
-		atomic::{AtomicU64, Ordering},
+		atomic::{AtomicU64, AtomicUsize, Ordering},
 	},
 	time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -16,6 +16,11 @@ use super::{
 	SearchOptions, grep, scan, search,
 };
 use crate::{fs::Fs, walk};
+#[cfg(unix)]
+use crate::{
+	fs::seam::Open,
+	testing::{Outside, SwapTree, escaped, settle},
+};
 
 struct TempDir(PathBuf);
 
@@ -26,8 +31,8 @@ impl TempDir {
 			.duration_since(UNIX_EPOCH)
 			.map_or(0, |d| d.as_nanos());
 		let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-		let path =
-			std::env::temp_dir().join(format!("pi-walker-grep-{}-{nanos}-{seq}", std::process::id()));
+		let path = crate::testing::temp_root()
+			.join(format!("pi-walker-grep-{}-{nanos}-{seq}", std::process::id()));
 		fs::create_dir_all(&path).expect("create temp dir");
 		Self(path.canonicalize().expect("canonical temp dir"))
 	}
@@ -1130,4 +1135,255 @@ async fn unlistable_root_fails_the_search() {
 			result.map(|r| r.files_searched)
 		);
 	}
+}
+
+/// The texts of every match `result` reports.
+#[cfg(unix)]
+fn texts(result: &GrepResult) -> Vec<&str> {
+	result.matches.iter().map(|m| m.text.as_str()).collect()
+}
+
+/// Case B in the budgeted pass: `sub` is swapped for a symlink to a
+/// directory outside the root, holding a file of the listed name, between
+/// the listing and the file's open. The file is not read through the link.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn budgeted_search_refuses_a_file_below_a_directory_swapped_for_a_symlink() {
+	let tree = SwapTree::new("grep-budgeted-b", 0, Outside::SameName);
+	tree.swap_dir_before_open(&tree.decoy_name);
+	let result = run(&tree.root, &GrepOptions { max_count: Some(100), ..options(&needle()) }).await;
+	assert!(tree.swapped().is_some(), "the swap ran");
+	assert!(!escaped(texts(&result)), "read through the swapped link: {:?}", texts(&result));
+}
+
+/// Case A in the budgeted pass, deeper than the window of directory handles
+/// the ordered traversal keeps: `sub` is swapped for a symlink to a directory
+/// outside the root between its parent's listing and its own open. Nothing
+/// beneath `sub` is read, or even opened: the candidate opens below the root,
+/// which refuses the link on its own, so only the attempt to open the
+/// outside file can show a traversal that descended into the link. The
+/// control: the swap ran, before `sub`'s open.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn budgeted_search_past_the_open_directory_limit_refuses_a_swapped_directory() {
+	let tree = SwapTree::new("grep-budgeted-a-deep", walk::tree::MAX_OPEN_DIRS, Outside::OtherName);
+	tree.swap_dir_before_open(&tree.sub_name);
+	let reached = Arc::new(parking_lot::Mutex::new(None));
+	let seen = Arc::clone(&reached);
+	crate::fs::seam::before_open(&tree.outside_name, move |open| *seen.lock() = Some(open));
+	let result = run(&tree.root, &GrepOptions { max_count: Some(100), ..options(&needle()) }).await;
+	assert!(tree.swapped().is_some(), "the swap did not run");
+	assert_eq!(*reached.lock(), None, "opened a file the swapped link holds");
+	assert!(!escaped(texts(&result)), "read through the swapped link: {:?}", texts(&result));
+}
+
+/// The unbounded pass opens a listed file relative to its directory without
+/// following a symlink that replaced the file after the listing.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn unbounded_search_refuses_a_file_swapped_for_a_symlink() {
+	let tree = SwapTree::new("grep-unbounded-file", 0, Outside::SameName);
+	tree.swap_file_before_open();
+	let result = run(&tree.root, &options(&needle())).await;
+	assert_eq!(tree.swapped(), Some(Open::At), "the file opened relative to its directory");
+	assert!(!escaped(texts(&result)), "read through the swapped link: {:?}", texts(&result));
+}
+
+/// Case B in the unbounded pass over a listing served from the cache, which
+/// carries no directory handle: the file is not read through the link.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn unbounded_search_of_a_cached_listing_refuses_a_file_below_a_swapped_directory() {
+	let tree = SwapTree::new("grep-cached-b", 0, Outside::SameName);
+	let mut opts = options(&needle());
+	opts.walk.cache = true;
+	settle();
+	let filled = run(&tree.root, &opts).await;
+	assert_eq!(texts(&filled), ["needle inside"]);
+	tree.swap_dir_before_open(&tree.decoy_name);
+	let result = run(&tree.root, &opts).await;
+	let swapped = tree.swapped();
+	assert!(swapped.is_some_and(|open| open != Open::At), "the listing was not cached: {swapped:?}");
+	assert!(!escaped(texts(&result)), "read through the swapped link: {:?}", texts(&result));
+}
+
+/// Case A in the unbounded pass: the root's listing comes from the cache, so
+/// `sub` (changed since, so listed afresh) opens without its parent's handle
+/// after it is swapped for a symlink. The walk does not descend into the link.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn unbounded_search_below_a_cached_listing_refuses_a_swapped_directory() {
+	let tree = SwapTree::new("grep-cached-a", 0, Outside::OtherName);
+	let mut opts = options(&needle());
+	opts.walk.cache = true;
+	settle();
+	let filled = run(&tree.root, &opts).await;
+	assert_eq!(texts(&filled), ["needle inside"]);
+	fs::write(tree.sub.join("changed.txt"), "").expect("sub changes");
+	tree.swap_dir_before_open(&tree.sub_name);
+	let result = run(&tree.root, &opts).await;
+	let swapped = tree.swapped();
+	assert!(swapped.is_some_and(|open| open != Open::At), "the root was not cached: {swapped:?}");
+	assert!(!escaped(texts(&result)), "descended into the swapped link: {:?}", texts(&result));
+}
+
+/// The most a streamed file root asks a provider for in one read (`run.rs`'s
+/// `STREAM_READ_BYTES`).
+const STREAM_READ: usize = 64 * 1024;
+
+/// The provider file the streaming tests search.
+const BIG_URL: &str = "mem://h/big.txt";
+
+/// More than [`MAX_FILE_BYTES`] of `line {n} haystack` lines, with `needle`
+/// on three: near the start, across a [`STREAM_READ`] boundary (`needle`
+/// itself split by it), and past [`MAX_FILE_BYTES`]. Returns the content and
+/// the needles' line numbers.
+fn oversized_with_needles() -> (String, Vec<u64>) {
+	let boundary = 3 * STREAM_READ;
+	let mut content = String::with_capacity(5 << 20);
+	let mut needles = Vec::new();
+	let mut line = 0;
+	while content.len() as u64 <= MAX_FILE_BYTES + MAX_FILE_BYTES / 8 {
+		line += 1;
+		let start = content.len();
+		if line == 3 || (needles.len() == 2 && start as u64 > MAX_FILE_BYTES) {
+			needles.push(line);
+			let _ = writeln!(content, "line {line} needle");
+		} else if needles.len() == 1 && start + 64 >= boundary {
+			needles.push(line);
+			let _ = write!(content, "line {line} ");
+			let pad = boundary - 3 - content.len();
+			let _ = writeln!(content, "{}needle across a read", "-".repeat(pad));
+		} else {
+			let _ = writeln!(content, "line {line} haystack");
+		}
+	}
+	assert_eq!(&content[boundary - 3..boundary + 3], "needle");
+	(content, needles)
+}
+
+/// The line numbers of `res`'s matches.
+fn match_lines(res: &GrepResult) -> Vec<u64> {
+	res.matches.iter().map(|m| m.line).collect()
+}
+
+/// A match without its path: line number, text, and context before and after.
+fn unplaced(m: &Match) -> (u64, &str, &[ContextLine], &[ContextLine]) {
+	(m.line, m.text.as_str(), m.before.as_slice(), m.after.as_slice())
+}
+
+/// A streamed provider file root reports what the same bytes in a host file
+/// do: each match's line number, text and context, the match across a read
+/// boundary included.
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_file_root_gives_the_matches_of_a_host_file() {
+	let (content, needles) = oversized_with_needles();
+	let dir = TempDir::new();
+	let host = dir.write("big.txt", &content);
+	let (_mem, vfs) = crate::testing::MemFs::with_files(&[(BIG_URL, content.as_str())]);
+	let engine = needle();
+	let opts = GrepOptions { before: 1, after: 1, ..options(&engine) };
+	let native = grep(&Fs::native(), &host, opts.clone())
+		.await
+		.expect("grep a host file");
+	let provided = grep(&Fs::Provider(vfs), Path::new(BIG_URL), opts)
+		.await
+		.expect("grep a provider file");
+	let theirs: Vec<_> = native.matches.iter().map(unplaced).collect();
+	let ours: Vec<_> = provided.matches.iter().map(unplaced).collect();
+	assert_eq!(ours, theirs);
+	assert_eq!(provided.total_matches, needles.len() as u64);
+	assert_eq!(match_lines(&provided), needles);
+	for m in &provided.matches {
+		assert_eq!((m.before.len(), m.after.len()), (1, 1), "context of line {}", m.line);
+	}
+	let across = &provided.matches[1].text;
+	assert!(across.starts_with(&format!("line {} -", needles[1])), "{across}");
+	assert!(across.ends_with("-needle across a read"), "{across}");
+}
+
+/// A provider over a [`crate::testing::MemFs`] whose files record the
+/// largest read they are asked for.
+#[derive(Debug)]
+struct LargestRead {
+	mem:     Arc<crate::testing::MemFs>,
+	largest: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl pi_vfs::FileSystem for LargestRead {
+	async fn open(
+		&self,
+		path: &Path,
+		options: &pi_vfs::OpenOptions,
+	) -> std::io::Result<pi_vfs::File> {
+		let inner = self.mem.open(path, options).await?;
+		let largest = Arc::clone(&self.largest);
+		Ok(pi_vfs::File::from_handle(LargestReadFile { inner, largest }))
+	}
+
+	async fn metadata(&self, path: &Path) -> std::io::Result<pi_vfs::Metadata> {
+		self.mem.metadata(path).await
+	}
+
+	async fn read_dir(&self, path: &Path) -> std::io::Result<pi_vfs::ReadDir> {
+		self.mem.read_dir(path).await
+	}
+}
+
+/// A [`LargestRead`] file: each read raises the largest read size seen.
+#[derive(Debug)]
+struct LargestReadFile {
+	inner:   pi_vfs::File,
+	largest: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl pi_vfs::FileHandle for LargestReadFile {
+	async fn read(&self, buf: &mut [u8]) -> std::io::Result<usize> {
+		self.largest.fetch_max(buf.len(), Ordering::Relaxed);
+		self.inner.read_async(buf).await
+	}
+
+	async fn write(&self, buf: &[u8]) -> std::io::Result<usize> {
+		self.inner.write_async(buf).await
+	}
+
+	async fn seek(&self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+		self.inner.seek_async(pos).await
+	}
+
+	async fn metadata(&self) -> std::io::Result<pi_vfs::Metadata> {
+		self.inner.metadata_async().await
+	}
+}
+
+/// A streamed provider file root is read at most [`STREAM_READ`] bytes at a
+/// time, never whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_file_root_reads_at_most_the_stream_buffer() {
+	let (content, needles) = oversized_with_needles();
+	let (mem, _) = crate::testing::MemFs::with_files(&[(BIG_URL, content.as_str())]);
+	let largest = Arc::new(AtomicUsize::new(0));
+	let vfs = pi_vfs::Fs::new(Arc::new(LargestRead { mem, largest: Arc::clone(&largest) }));
+	let engine = needle();
+	let res = grep(&Fs::Provider(vfs), Path::new(BIG_URL), options(&engine))
+		.await
+		.expect("grep a provider file");
+	assert_eq!(match_lines(&res), needles);
+	let largest = largest.load(Ordering::Relaxed);
+	assert!((1..=STREAM_READ).contains(&largest), "the largest read asked for {largest} bytes");
+}
+
+/// A streamed provider file root needs no thread of its own: it is searched
+/// on a current-thread runtime.
+#[tokio::test]
+async fn provider_file_root_streams_on_a_current_thread_runtime() {
+	let (content, needles) = oversized_with_needles();
+	let (_mem, vfs) = crate::testing::MemFs::with_files(&[(BIG_URL, content.as_str())]);
+	let engine = needle();
+	let res = grep(&Fs::Provider(vfs), Path::new(BIG_URL), options(&engine))
+		.await
+		.expect("grep a provider file");
+	assert_eq!(match_lines(&res), needles);
 }

@@ -1,5 +1,7 @@
 import { rm } from "node:fs/promises";
+import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
 import * as path from "node:path";
+import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import { type ApiKeyResolver, completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
 import { hostMatchesUrl } from "@oh-my-pi/pi-catalog/hosts";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
@@ -7,10 +9,11 @@ import type { Mnemopi } from "@oh-my-pi/pi-mnemopi";
 import type { MnemopiLlmCompleteOptions } from "@oh-my-pi/pi-mnemopi/core/runtime-options";
 import type * as MnemopiDiagnoseNs from "@oh-my-pi/pi-mnemopi/diagnose";
 import type { DiagnosticSummary } from "@oh-my-pi/pi-mnemopi/diagnose";
-import { logger, prompt, withLoopPhase } from "@oh-my-pi/pi-utils";
-import type { ModelRegistry } from "../config/model-registry";
+import { logger, withLoopPhase } from "@oh-my-pi/pi-utils";
+import { type ModelRegistry, probeModelApiKey } from "../config/model-registry";
 import { roleCandidatePool } from "../config/model-roles";
 import { resolveRoleChain } from "../config/model-resolver";
+import { sessionDisposalSignal } from "../hindsight/session-lifetime";
 import { type JudgmentUsageLedger, journalJudgmentUsage } from "../judgment";
 import type {
 	MemoryBackend,
@@ -20,10 +23,8 @@ import type {
 	MemoryBackendStatus,
 	MemoryPromptPreparation,
 } from "../memory-backend/types";
-import { memoryToolRefs } from "../memory-backend/tool-names";
 import memoryConsolidationPrompt from "../prompts/system/memory-consolidation-system.md" with { type: "text" };
 import memoryExtractionPrompt from "../prompts/system/memory-extraction-system.md" with { type: "text" };
-import mnemopiInstructions from "../prompts/system/mnemopi-instructions.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
 import { tinyModelClient } from "../tiny/title-client";
 import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
@@ -43,8 +44,10 @@ import {
 	type MnemopiBankStats,
 	MnemopiSessionState,
 	type MnemopiSessionStateApi,
+	renderMnemopiInstructions,
 	requireMnemopi,
 	requireMnemopiCore,
+	resolveBankDbPath,
 	setMnemopiSessionState,
 } from "./state";
 
@@ -99,6 +102,7 @@ async function installMnemopiState(
 		config,
 		session,
 		hasRecalledForFirstTurn: inherited?.hasRecalledForFirstTurn,
+		lifetime: sessionDisposalSignal(session),
 	});
 	state.lastRecallSnippet = inherited?.lastRecallSnippet;
 	const previous = setMnemopiSessionState(session, state);
@@ -156,27 +160,28 @@ export const mnemopiBackend: MemoryBackend = {
 		}
 	},
 
-	async buildDeveloperInstructions(_agentDir, _cwd, settings, session): Promise<string | undefined> {
+	async buildDeveloperInstructions(_agentDir, _cwd, settings, session, options): Promise<string | undefined> {
 		return withLoopPhase("mnemopi.recall", () => {
 			const state = getMnemopiSessionState(session);
 			const primary = state?.aliasOf ?? state;
-			const parts = [
-				prompt.render(mnemopiInstructions, { toolRefs: memoryToolRefs(session?.getXdevToolEntries()) }),
-			];
-			if (primary?.lastRecallSnippet) parts.push(primary.lastRecallSnippet);
+			const subagent = (options?.taskDepth ?? 0) > 0 || state?.aliasOf !== undefined;
+			const parts = [renderMnemopiInstructions(settings, subagent, session?.getXdevToolEntries())];
+			if (primary?.lastRecallSnippet && !options?.recallDelivered) parts.push(primary.lastRecallSnippet);
 			const rendered = parts.join("\n\n").trim();
 			if (!rendered) return undefined;
 			return truncateApproxTokens(rendered, cfgMnemopiInjectionTokenLimit.get(settings));
 		});
 	},
 
-	async beforeAgentStartPrompt(session, promptText, signal): Promise<MemoryPromptPreparation | undefined> {
+	async beforeAgentStartPrompt(session, promptText, signal, staged): Promise<MemoryPromptPreparation | undefined> {
 		const state = getMnemopiSessionState(session);
-		const preparation = await state?.beforeAgentStartPrompt(promptText, signal);
+		const preparation = await state?.beforeAgentStartPrompt(promptText, signal, undefined, staged);
 		if (!state || !preparation) return undefined;
 		return {
 			context: preparation.context,
+			reused: preparation.reused,
 			notice: preparation.notice,
+			canCommit: () => getMnemopiSessionState(session) === state && preparation.canCommit?.() !== false,
 			commit: () => getMnemopiSessionState(session) === state && preparation.commit(),
 		};
 	},
@@ -380,13 +385,6 @@ function createStatsMemory(config: MnemopiBackendConfig, bank: string): Mnemopi 
 	} as ConstructorParameters<typeof Mnemopi>[0]);
 }
 
-function resolveBankDbPath(config: MnemopiBackendConfig, bank: string): string {
-	const sharedBank = config.globalBank ?? config.baseBank ?? "default";
-	if (bank === sharedBank) return config.dbPath;
-	const { BankManager } = requireMnemopiCore();
-	return new BankManager(path.dirname(config.dbPath)).getBankDbPath(bank);
-}
-
 function renderMnemopiStats(banks: readonly MnemopiBankStats[]): string {
 	const lines = [
 		"# Mnemopi Memory Stats",
@@ -567,14 +565,25 @@ async function resolveMnemopiProviderOptions(
 			// journalJudgmentUsage snapshots the session id. /new, fork, and session
 			// switch keep this function, so bind inside each call. An in-flight call
 			// keeps the callback it already created and still journals to its start.
-			const { onUsage, request, signal } = {
-				onUsage: journalJudgmentUsage(usageLedger),
-				request: resolveMemoryCompletionInput(prompt, opts),
-				signal:
-					typeof opts?.timeout === "number" && Number.isFinite(opts.timeout) && opts.timeout > 0
-						? AbortSignal.timeout(opts.timeout)
-						: undefined,
-			};
+			const onUsage = journalJudgmentUsage(usageLedger);
+			const request = resolveMemoryCompletionInput(prompt, opts);
+			// `opts.beforeDispatch` is the hold of the memory that asked, which
+			// ends with that memory or its session; a caller with no memory
+			// behind it still waits a pause out. The caller's timeout bounds the
+			// model, not a human's `/pause`: wait a pause out before arming it.
+			// A pause engaged once it runs can still expire it, and the call
+			// then returns no completion, as a slow one does.
+			const hold = opts?.beforeDispatch ?? agentPauseGate.dispatchHold();
+			try {
+				await hold();
+			} catch {
+				// The memory or its session went away while the call was held.
+				return null;
+			}
+			const signal =
+				typeof opts?.timeout === "number" && Number.isFinite(opts.timeout) && opts.timeout > 0
+					? AbortSignal.timeout(opts.timeout)
+					: undefined;
 
 			for (const { model, thinkingLevel } of candidates) {
 				if (signal?.aborted) return null;
@@ -594,7 +603,7 @@ async function resolveMnemopiProviderOptions(
 						continue;
 					}
 
-					const hasApiKey = await modelRegistry.getApiKey(model, sessionId);
+					const hasApiKey = await probeModelApiKey(modelRegistry, model, sessionId);
 					if (!hasApiKey) {
 						logger.warn("Mnemopi: memory completion model has no current API key; trying the next fallback.", {
 							provider: model.provider,
@@ -621,6 +630,8 @@ async function resolveMnemopiProviderOptions(
 										reasoning: clampThinkingLevelForModel(model, toReasoningEffort(level)),
 										disableReasoning: shouldDisableReasoning(level) ? true : undefined,
 										signal,
+										// Each attempt holds at the provider boundary too.
+										beforeDispatch: hold,
 										onAttempt: message =>
 											onUsage?.({
 												purpose: "memory",
@@ -630,7 +641,7 @@ async function resolveMnemopiProviderOptions(
 												model: model.id,
 												usage: message.usage,
 												stopReason: message.stopReason,
-												errorMessage: message.errorMessage,
+												errorMessage: errorDisplayText(message),
 											}),
 									},
 								),
@@ -642,7 +653,7 @@ async function resolveMnemopiProviderOptions(
 						logger.warn("Mnemopi: memory completion model failed; trying the next configured fallback.", {
 							provider: model.provider,
 							model: model.id,
-							error: message.errorMessage,
+							error: errorDisplayText(message),
 						});
 						continue;
 					}

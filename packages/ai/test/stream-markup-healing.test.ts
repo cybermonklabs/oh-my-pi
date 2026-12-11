@@ -15,6 +15,9 @@ import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
+import { withOfficialVendorEndpoints } from "./helpers";
+
+withOfficialVendorEndpoints();
 
 interface SseToolCallDelta {
 	index: number;

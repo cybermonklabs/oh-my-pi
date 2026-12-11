@@ -1,10 +1,11 @@
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { Message, UserMessage } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
+import type { StoreMaskingBinding } from "../secrets/session-store-mask";
 import { visitEntriesFromFileStream } from "../session/session-loader";
 import { SessionManager } from "../session/session-manager";
+import { defaultSessionStorage, retryRacedRead, type SessionStorage } from "../session/session-storage";
 import { fingerprintMessage } from "./message-fingerprint";
 
 /**
@@ -53,6 +54,21 @@ export interface LoadAdvisorTranscriptCostsOptions {
 	 * scan (#10129).
 	 */
 	providersBySlug?: Map<string, Set<string>>;
+	/**
+	 * Storage the transcripts are read from: the owning session's, where its
+	 * {@link AdvisorTranscriptRecorder}s write them. Omitted: the default
+	 * session storage.
+	 */
+	storage?: SessionStorage;
+	/**
+	 * `false`: list the transcripts from the storage's index as it stands. Default `true`:
+	 * refresh it first, so a shared store (`session.storage: sql`) shows the transcripts
+	 * another process wrote since this one loaded it, at the cost of loading the store's
+	 * whole index again. A caller passes `false` when no other process can have written a
+	 * transcript this process has not loaded: a launch whose session held no entry when it
+	 * got it (a session that ran no turn has no advisor transcript).
+	 */
+	refresh?: boolean;
 }
 
 interface AdvisorTranscriptCostFileSnapshot {
@@ -73,28 +89,39 @@ interface AdvisorTranscriptCostFileSnapshot {
  * Only the session's own advisors count: subagent advisors write to
  * `<session>/<SubId>/__advisor.jsonl`, and their spend belongs to the subagent,
  * not to this roster. Hence the scan stays at the top level of the directory.
+ *
+ * The transcripts are read where {@link AdvisorTranscriptRecorder} writes them:
+ * the session's storage (`options.storage`), which keeps them as rows rather
+ * than files under `session.storage: sql`.
  */
 export async function loadAdvisorTranscriptCosts(
 	sessionFile: string | undefined,
 	options: LoadAdvisorTranscriptCostsOptions = {},
 ): Promise<Map<string, number>> {
 	await options.beforeSnapshot;
+	const storage = options.storage ?? defaultSessionStorage();
 	const snapshots: AdvisorTranscriptCostFileSnapshot[] = [];
 	if (sessionFile?.endsWith(JSONL_SUFFIX)) {
 		const directory = sessionFile.slice(0, -JSONL_SUFFIX.length);
-		const dirents = await fs.readdir(directory, { withFileTypes: true }).catch(() => []);
-		for (const dirent of dirents) {
+		if (options.refresh !== false) await storage.refresh?.();
+		let files: string[] = [];
+		try {
+			files = storage.listFilesSync(directory, "*.jsonl");
+		} catch (err) {
+			logger.debug("advisor transcript listing failed", { err: String(err) });
+		}
+		for (const file of files) {
 			if (options.shouldContinue?.() === false) break;
-			if (!dirent.isFile() || !isAdvisorTranscriptName(dirent.name)) continue;
-			const file = path.join(directory, dirent.name);
+			const name = path.basename(file);
+			if (!isAdvisorTranscriptName(name)) continue;
 			try {
 				snapshots.push({
 					file,
 					slug:
-						dirent.name === ADVISOR_TRANSCRIPT_FILENAME
+						name === ADVISOR_TRANSCRIPT_FILENAME
 							? ""
-							: dirent.name.slice(`${ADVISOR_TRANSCRIPT_STEM}.`.length, -JSONL_SUFFIX.length),
-					maxBytes: (await fs.stat(file)).size,
+							: name.slice(`${ADVISOR_TRANSCRIPT_STEM}.`.length, -JSONL_SUFFIX.length),
+					maxBytes: storage.statSync(file).size,
 				});
 			} catch {}
 		}
@@ -105,34 +132,45 @@ export async function loadAdvisorTranscriptCosts(
 	for (const snapshot of snapshots) {
 		let total = 0;
 		const providers = new Set<string>();
+		const usageOrigins = new Set<string>();
 		let validHeader: boolean | undefined;
 		try {
-			await visitEntriesFromFileStream(
-				snapshot.file,
-				entry => {
-					const isObject = typeof entry === "object" && entry !== null;
-					if (validHeader === undefined) {
-						validHeader = isObject && entry.type === "session" && typeof entry.id === "string";
-						return;
-					}
-					// A syntactically valid but non-object entry (e.g. a bare
-					// `null` line) must cost only itself, not crash entry.type
-					// access and discard everything accumulated for this transcript.
-					if (!validHeader || !isObject || entry.type !== "message") return;
-					const message = entry.message;
-					if (!message || typeof message !== "object" || message.role !== "assistant") return;
-					// One malformed usage block must cost that entry only, not the
-					// whole transcript's total.
-					const total_ = message.usage?.cost?.total;
-					if (typeof total_ === "number" && Number.isFinite(total_)) {
-						total += total_;
-						if (total_ > 0 && typeof message.provider === "string" && message.provider) {
-							providers.add(message.provider);
+			// A full rewrite between two chunks fails the read: read it again from its start.
+			await retryRacedRead(() => {
+				total = 0;
+				providers.clear();
+				usageOrigins.clear();
+				validHeader = undefined;
+				return visitEntriesFromFileStream(
+					snapshot.file,
+					entry => {
+						const isObject = typeof entry === "object" && entry !== null;
+						if (validHeader === undefined) {
+							validHeader = isObject && entry.type === "session" && typeof entry.id === "string";
+							return;
 						}
-					}
-				},
-				{ maxBytes: snapshot.maxBytes, shouldContinue: options.shouldContinue },
-			);
+						// A syntactically valid but non-object entry (e.g. a bare
+						// `null` line) must cost only itself, not crash entry.type
+						// access and discard everything accumulated for this transcript.
+						if (!validHeader || !isObject || entry.type !== "message") return;
+						const message = entry.message;
+						if (!message || typeof message !== "object" || message.role !== "assistant") return;
+						// One malformed usage block must cost that entry only, not the
+						// whole transcript's total.
+						const total_ = message.usage?.cost?.total;
+						if (typeof total_ === "number" && Number.isFinite(total_)) {
+							const origin = entry.copyOf ?? entry.id;
+							if (origin !== undefined && usageOrigins.has(origin)) return;
+							if (origin !== undefined) usageOrigins.add(origin);
+							total += total_;
+							if (total_ > 0 && typeof message.provider === "string" && message.provider) {
+								providers.add(message.provider);
+							}
+						}
+					},
+					{ maxBytes: snapshot.maxBytes, shouldContinue: options.shouldContinue, storage },
+				);
+			});
 		} catch (err) {
 			logger.debug("advisor transcript cost read failed", { file: path.basename(snapshot.file), err: String(err) });
 			continue;
@@ -187,6 +225,10 @@ export class AdvisorTranscriptRecorder {
 	#replayCursor = 0;
 	/** Target file {@link #replayWindow} belongs to; a switch starts a fresh window. */
 	#windowFile: string | undefined;
+	/** Storage the transcript is written to; `undefined` opens it in the default session storage. */
+	readonly #storage: SessionStorage | undefined;
+	/** Store masking binding every transcript manager the recorder opens is bound with ({@link setStoreMasking}). */
+	#storeMasking: StoreMaskingBinding | undefined;
 
 	/**
 	 * @param filename Transcript filename within the session dir. Defaults to
@@ -195,20 +237,32 @@ export class AdvisorTranscriptRecorder {
 	 * @param after Optional barrier the queue starts behind — used on the advisor
 	 *   on→off→on toggle so a fresh recorder's first `open` waits for the prior
 	 *   recorder's `close` and the two never hold the same file at once.
+	 * @param storage Storage of the owning session, which holds its transcript
+	 *   tree; {@link loadAdvisorTranscriptCosts} reads the spend back from it.
 	 */
 	constructor(
 		private readonly resolveSessionFile: () => string | undefined,
 		private readonly resolveCwd: () => string,
 		filename: string = ADVISOR_TRANSCRIPT_FILENAME,
 		after?: Promise<unknown>,
+		storage?: SessionStorage,
 	) {
 		this.#filename = filename;
+		this.#storage = storage;
 		this.#queue = after
 			? after.then(
 					() => {},
 					() => {},
 				)
 			: Promise.resolve();
+	}
+
+	/**
+	 * Bind the owning session manager's store masking binding (see `SessionManager.setStoreMasking`)
+	 * to every transcript manager the recorder opens; call it before the first record.
+	 */
+	setStoreMasking(binding: StoreMaskingBinding | undefined): void {
+		this.#storeMasking = binding;
 	}
 
 	/**
@@ -269,10 +323,11 @@ export class AdvisorTranscriptRecorder {
 		this.#enqueue(async () => {
 			if (file !== this.#file) {
 				await this.#closeManager();
-				this.#manager = await SessionManager.open(file, undefined, undefined, {
+				this.#manager = await SessionManager.open(file, undefined, this.#storage, {
 					initialCwd: cwd,
 					suppressBreadcrumb: true,
 				});
+				if (this.#storeMasking) this.#manager.setStoreMasking(this.#storeMasking);
 				this.#file = file;
 			}
 			this.#manager?.appendMessage(persisted);

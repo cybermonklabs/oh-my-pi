@@ -105,7 +105,7 @@ it.each([
 		try {
 			await session.prompt("Review the cache-key change.");
 			expect(requests[0]?.key).toBe(explicit ? "configured-cache" : "parent:task");
-			if (switchToLuna) session.agent.setModel(getBundledModel("openai-codex", "gpt-6-luna"));
+			if (switchToLuna) await session.setModelTemporary(getBundledModel("openai-codex", "gpt-6-luna"));
 			if (explicit) session.agent.promptCacheKey = "live-explicit-cache";
 			stage = "primary";
 			await session.prompt("Check the next part.");

@@ -64,6 +64,23 @@ function errorResponse(status: number, type: string, headers: Record<string, str
 	});
 }
 
+/**
+ * A 200 stream that sends the `preamble` events, then an in-band `error`
+ * refusal of `type`.
+ */
+function streamedErrorResponse(
+	type: string,
+	headers: Record<string, string>,
+	preamble: ReadonlyArray<{ type: string }> = [],
+): Response {
+	const frame = { type: "error", error: { type, message: `${type} test` } };
+	const events = [...preamble, frame].map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+	return new Response(events.join(""), {
+		status: 200,
+		headers: { "content-type": "text/event-stream", ...headers },
+	});
+}
+
 type RecordingHooks = AnthropicSlowModeHooks & {
 	observed: AnthropicSlowModeSignal[];
 	failures: AnthropicSlowModeFailure[];
@@ -236,6 +253,126 @@ describe("Anthropic provider slow mode", () => {
 			waitedMs: 0,
 		});
 		expect(hooks.observed.map(signal => signal.status)).toEqual(["active"]);
+	});
+
+	it("waits the hook-chosen delay on a slot_busy rate limit streamed inside a 200 response", async () => {
+		// The slow-lane headers ride on the 200 response, and only the failure hook
+		// acts on `slot_busy`: without them on the streamed 429 the request falls
+		// back to generic backoff instead of the server-paced capacity wait.
+		const waits: number[] = [];
+		const scripted = scriptedFetch([
+			() =>
+				streamedErrorResponse("rate_limit_error", {
+					"anthropic-ratelimit-unified-slow-status": "slot_busy",
+					"anthropic-ratelimit-unified-slow-retry-after": "20",
+				}),
+			() => successResponse({ "anthropic-ratelimit-unified-slow-status": "active" }),
+		]);
+		const hooks = recordingHooks(
+			() => true,
+			failure => (failure.signal?.status === "slot_busy" ? { delayMs: 12_345, capacityWait: true } : undefined),
+		);
+		const result = await streamAnthropic(MODEL, CONTEXT, {
+			apiKey: "sk-ant-oat-test",
+			fetch: scripted.fetch,
+			anthropicSlowMode: hooks,
+			providerRetryWait: async delayMs => {
+				waits.push(delayMs);
+			},
+		}).result();
+
+		expect(result.stopReason).toBe("stop");
+		expect(waits).toEqual([12_345]);
+		expect(hooks.failures).toHaveLength(1);
+		expect(hooks.failures[0]).toMatchObject({
+			httpStatus: 429,
+			signal: { status: "slot_busy", retryAfterMs: 20_000 },
+		});
+	});
+
+	it("hands the hook the 529 and slow-lane headers of an overload streamed inside the opened message", async () => {
+		// An overload frame after `message_start` but before any content block ends
+		// nothing the caller saw, so it is the same refusal as an HTTP 529. Without
+		// its status and the 200 response's slow-lane headers, the hook cannot see a
+		// capacity overload and the request falls back to generic backoff.
+		const waits: number[] = [];
+		const scripted = scriptedFetch([
+			() =>
+				streamedErrorResponse(
+					"overloaded_error",
+					{
+						"anthropic-ratelimit-unified-slow-status": "active",
+						"anthropic-ratelimit-unified-slow-retry-after": "20",
+					},
+					[SUCCESS_EVENTS[0]],
+				),
+			() => successResponse({ "anthropic-ratelimit-unified-slow-status": "active" }),
+		]);
+		const hooks = recordingHooks(
+			() => true,
+			failure =>
+				failure.httpStatus === 529 && failure.signal?.status === "active"
+					? { delayMs: 12_345, capacityWait: true }
+					: undefined,
+		);
+		const result = await streamAnthropic(MODEL, CONTEXT, {
+			apiKey: "sk-ant-oat-test",
+			fetch: scripted.fetch,
+			anthropicSlowMode: hooks,
+			providerRetryWait: async delayMs => {
+				waits.push(delayMs);
+			},
+		}).result();
+
+		expect(result.stopReason).toBe("stop");
+		expect(waits).toEqual([12_345]);
+		expect(hooks.failures).toHaveLength(1);
+		expect(hooks.failures[0]).toMatchObject({
+			httpStatus: 529,
+			overloaded: true,
+			signal: { status: "active", retryAfterMs: 20_000 },
+		});
+	});
+
+	it("hands the hook a slot_busy rate limit streamed after a block that showed nothing", async () => {
+		// A block the turn leaves out marks the first token but shows the caller
+		// nothing, so the request may be resent after it. The resend must still wait
+		// the server-paced slow-lane interval: generic backoff resends while the lane
+		// is busy and spends the provider retry budget.
+		const ignoredBlock = { type: "content_block_start", index: 0, content_block: { type: "future_block" } };
+		const waits: number[] = [];
+		const scripted = scriptedFetch([
+			() =>
+				streamedErrorResponse(
+					"rate_limit_error",
+					{
+						"anthropic-ratelimit-unified-slow-status": "slot_busy",
+						"anthropic-ratelimit-unified-slow-retry-after": "20",
+					},
+					[SUCCESS_EVENTS[0], ignoredBlock],
+				),
+			() => successResponse({ "anthropic-ratelimit-unified-slow-status": "active" }),
+		]);
+		const hooks = recordingHooks(
+			() => true,
+			failure => (failure.signal?.status === "slot_busy" ? { delayMs: 12_345, capacityWait: true } : undefined),
+		);
+		const result = await streamAnthropic(MODEL, CONTEXT, {
+			apiKey: "sk-ant-oat-test",
+			fetch: scripted.fetch,
+			anthropicSlowMode: hooks,
+			providerRetryWait: async delayMs => {
+				waits.push(delayMs);
+			},
+		}).result();
+
+		expect(result.stopReason).toBe("stop");
+		expect(waits).toEqual([12_345]);
+		expect(hooks.failures).toHaveLength(1);
+		expect(hooks.failures[0]).toMatchObject({
+			httpStatus: 429,
+			signal: { status: "slot_busy", retryAfterMs: 20_000 },
+		});
 	});
 
 	it("resends immediately with the slow header when the hook accepts a session-limit offer", async () => {

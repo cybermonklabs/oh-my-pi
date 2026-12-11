@@ -21,7 +21,7 @@ use hashbrown::HashMap;
 
 use super::{
 	Cx,
-	exec::Flow,
+	exec::{self, Flow},
 	probe::absolute,
 	proc::{Live, Probe, ProbeResult, Scratch, Vproc},
 	state,
@@ -261,7 +261,14 @@ pub(super) fn answer(
 			Ok(Fact::Stat(r.ok()))
 		},
 		Ask::List(dir) => {
-			let abs = absolute(cwd, dir);
+			// An empty directory part is the working directory (bash's
+			// `GX_NULLDIR` `.`, zsh's `opendir(".")`); `absolute` keeps an
+			// empty name empty, naming no file.
+			let abs = if dir.is_empty() {
+				BString::from(cwd)
+			} else {
+				absolute(cwd, dir)
+			};
 			let pending = || WaitKey::Fs { op: FsOp::ReadDir, path: abs.clone() };
 			loop {
 				match &mut sc.live {
@@ -394,7 +401,7 @@ impl<'a> Run<'a> {
 	}
 
 	fn stat(&mut self, path: &[u8], follow: bool) -> Option<Stat> {
-		// `stat("")` fails (ENOENT); the cwd-relative path would not.
+		// `stat("")` fails (ENOENT): no need to ask.
 		if path.is_empty() {
 			return None;
 		}
@@ -864,8 +871,17 @@ fn expand_globs_with<T>(
 			&& failglob
 			&& let Some(item) = items.get(i)
 		{
-			k.diag(cx, vp, line, Diag::NoMatch { pattern: BString::from(word(item)) });
-			return Err(Flow::Discard(1));
+			let d = Diag::NoMatch { pattern: BString::from(word(item)) };
+			// Under `set -e` bash's `report_error` exits the shell itself.
+			if exec::report_error_exits(k, cx, vp, &d) {
+				let status = exec::report_error_status(vp, &d);
+				k.diag(cx, vp, line, d);
+				return Err(Flow::Exit(status, exec::Jump::Direct));
+			}
+			k.diag(cx, vp, line, d);
+			let flow = Flow::Discard(1);
+			exec::jump_out(k, cx, vp, false, &flow);
+			return Err(flow);
 		}
 		found.push((i, paths));
 	}

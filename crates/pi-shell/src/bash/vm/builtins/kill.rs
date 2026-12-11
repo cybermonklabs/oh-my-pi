@@ -9,7 +9,9 @@ use strum::IntoEnumIterator;
 
 use super::{Ctx, R, done};
 use crate::bash::{
-	ControlHandle, Platform, SigTarget, Signal, Vpid, diag::Diag, vm::proc::JobState,
+	ControlHandle, Platform, SigTarget, Signal, Vpid,
+	diag::Diag,
+	vm::proc::{JobLookup, JobState},
 };
 
 /// What `kill` sends.
@@ -40,8 +42,12 @@ fn parse_signal(spec: &[u8], platform: Platform) -> Option<Send> {
 
 /// Why a target could not be signalled.
 pub(super) enum TargetError {
-	/// `%n` names no live job.
+	/// `%n` names no live job (zsh), or no job (bash).
 	NoSuchJob,
+	/// bash: `%n` names a finished job started under job control, whose
+	/// process group (this pid) is gone (bash's `killpg` fails with
+	/// `ESRCH`).
+	GroupGone(u32),
 	/// zsh `getjob` already reported the bad spec.
 	Reported,
 	/// Neither a number nor a job spec.
@@ -108,7 +114,28 @@ pub fn kill(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		return done(2);
 	}
 	let mut status = 0;
+	// The job a `%n` names is judged by its state, and a pid by whether that
+	// process ended: the exits already available count first, as in bash,
+	// whose job states follow its children's exits at once. A program's
+	// process is gone only once its vproc took its exit in (the waiter does
+	// not reap it), so a pid `kill` finds gone is one whose end the job's
+	// vprocs take in now: also a pipeline's first program, whose stage
+	// vproc has ended and no longer names it.
+	if args[i..].iter().any(|a| a.starts_with(b"%") || is_pid(a)) {
+		super::jobs::take_in_exits(ctx)?;
+	}
+	// A job is signalled as the process bash forked for it at `&`. One whose
+	// pid is still to be settled (obash spawns its program lazily,
+	// [`crate::bash::vm::proc::Bang`]) has no process yet: its signal waits
+	// for that decision ([`held`]), and `kill` goes on. It reaches the
+	// program the job spawns, whose pid the notice names, as bash's does; or,
+	// when the job spawns none (a builtin, a command not found, a program
+	// that cannot run), the job before it runs its command, as bash's child
+	// has it before it `exec`s or fails to.
 	for arg in &args[i..] {
+		if held(ctx, arg, send) {
+			continue;
+		}
 		match target(ctx, arg, send, None) {
 			Ok(Some(target)) => {
 				if let Some(sig) = send.signal() {
@@ -128,6 +155,7 @@ pub fn kill(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 						format!("`{}': not a pid or valid job spec", arg.as_bstr())
 					},
 					TargetError::NoSuchProcess => format!("({}) - No such process", arg.as_bstr()),
+					TargetError::GroupGone(pid) => format!("({pid}) - No such process"),
 					TargetError::Host(e) => {
 						format!("({}) - {}", arg.as_bstr(), crate::bash::diag::strerror(&e))
 					},
@@ -138,6 +166,14 @@ pub fn kill(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		}
 	}
 	done(status)
+}
+
+/// Whether `arg` is a pid operand (digits, with a leading `-` for a process
+/// group): `kill` takes in the exits already available before it signals
+/// one.
+fn is_pid(arg: &[u8]) -> bool {
+	let digits = arg.strip_prefix(b"-").unwrap_or(arg);
+	!digits.is_empty() && digits.iter().all(u8::is_ascii_digit)
 }
 
 /// Resolve one operand: a virtual process to signal on the bus
@@ -155,20 +191,48 @@ pub(super) fn target(
 			None => super::jobs::spec(ctx, arg).map_err(|_| TargetError::NoSuchJob)?,
 		};
 		let job = ctx.vp.jobs.get_mut(number).ok_or(TargetError::NoSuchJob)?;
+		// bash `kill_pid`: the job's state is news again (`jobs -n` lists
+		// it).
+		if zsh.is_none() {
+			job.notified = false;
+		}
+		// A foreground job's processes are the shell's children, and its
+		// vproc names only the first of them: its state alone says it ended.
 		if matches!(job.state, JobState::Done(_))
-			|| matches!(
-				ctx.k.proc_state(ctx.cx.store, job.vpid),
-				Some(crate::bash::vm::ProcState::Exited(_))
-			) {
-			return Err(TargetError::NoSuchJob);
+			|| (!job.foreground
+				&& matches!(
+					ctx.k.proc_state(ctx.cx.store, job.vpid),
+					Some(crate::bash::vm::ProcState::Exited(_))
+				)) {
+			// bash's `kill` finds the job gone once it reaped it.
+			job.unreaped = false;
+			if zsh.is_some() {
+				return Err(TargetError::NoSuchJob);
+			}
+			// bash 5.3 `kill_pid` of a finished job still listed: without job
+			// control it signals none of its processes (all gone) and
+			// succeeds; with it `killpg` finds no process group.
+			return if job.control {
+				Err(TargetError::GroupGone(job.pid()))
+			} else {
+				Ok(None)
+			};
 		}
 		// bash `kill_pid`: continuing a stopped job by `kill` acts like `bg`
 		// (the job runs, the current job stays).
 		if send == Send::Signal(Signal::Cont) && matches!(job.state, JobState::Stopped(_)) {
-			job.state = JobState::Running;
+			job.set_running();
 			job.notified = true;
 		}
-		return Ok(Some(SigTarget::Job(job.id)));
+		let unreaped = ends(send) && !has_program(job);
+		if unreaped {
+			job.unreaped = true;
+		}
+		let id = job.id;
+		if unreaped {
+			ctx.vp.jobs.unreaped_marked();
+		}
+		return Ok(Some(SigTarget::Job(id)));
 	}
 	let pid = std::str::from_utf8(arg)
 		.ok()
@@ -184,13 +248,28 @@ pub(super) fn target(
 		.map(|p| ctx.k.pid_owner(p).unwrap_or_else(|| ctx.vp.vpid_of(p)));
 	let live = named.filter(|&v| {
 		let st = ctx.k.proc_state(ctx.cx.store, v);
-		// `$!` of a job disowned before the scheduler adopted it is known
-		// only by `$!` (as `wait`'s `is_child`).
+		// `$!` of a job the scheduler has not adopted yet (one `disown`
+		// dropped in the same turn) has no record yet. Once adopted, a
+		// child with no record is gone: its status was collected (`wait`)
+		// or kept for `wait PID` when its job left the table.
 		(ctx.vp.jobs.by_vpid(v).is_some()
 			|| st == Some(crate::bash::vm::ProcState::Running)
-			|| (st.is_none() && ctx.vp.last_bg.is(v)))
+			|| (st.is_none() && ctx.vp.last_bg.is(v) && ctx.k.spawned.iter().any(|p| p.vpid == v)))
 			&& !matches!(st, Some(crate::bash::vm::ProcState::Exited(_)))
 	});
+	// The job `kill` names ([`crate::bash::store::Job::unreaped`]): one
+	// it ends that has no program yet, or one it finds gone, which bash's
+	// `kill` (that still finds a zombie) finds gone only once it reaped it.
+	if let Some(job) = named.and_then(|v| ctx.vp.jobs.by_vpid_mut(v)) {
+		match live {
+			Some(_) if ends(send) && !has_program(job) => {
+				job.unreaped = true;
+				ctx.vp.jobs.unreaped_marked();
+			},
+			Some(_) => {},
+			None => job.unreaped = false,
+		}
+	}
 	match u32::try_from(pid) {
 		Ok(p) if p > 0 && p == ctx.k.shell_pid => Ok(Some(SigTarget::Vpid(Vpid(base)))),
 		Ok(p) if p > 0 && p == ctx.vp.vpid.0 => Ok(Some(SigTarget::Vpid(ctx.vp.vpid))),
@@ -203,6 +282,57 @@ pub(super) fn target(
 			.signal_process(pid, send.signal())
 			.map(|()| None)
 			.map_err(TargetError::Host),
+	}
+}
+
+/// Leave `send` for the decision of the job `arg` names, when it is a
+/// `%job` whose pid is still to be settled
+/// ([`crate::bash::vm::Kernel::hold_signal`]). Not for a job stopped or done
+/// undecided, which runs to no decision, nor for a pid operand, which names
+/// a job by a pid the shell showed: `$!` and `jobs -l` settle it first.
+/// Whether it did; `kill -0` leaves nothing (the job exists).
+fn held(ctx: &mut Ctx<'_, '_>, arg: &[u8], send: Send) -> bool {
+	let Some(rest) = arg.strip_prefix(b"%") else {
+		return false;
+	};
+	let JobLookup::Job(number) = ctx.vp.jobs.lookup(rest) else {
+		return false;
+	};
+	let Some(job) = ctx.vp.jobs.get_mut(number) else {
+		return false;
+	};
+	if job.os_pid.is_some()
+		|| !ctx.k.bang_pending(job.vpid)
+		|| matches!(job.state, JobState::Stopped(_) | JobState::Done(_))
+	{
+		return false;
+	}
+	if let Some(sig) = send.signal() {
+		ctx.k.hold_signal(job.vpid, sig);
+		// Ended in obash's kernel if it spawns no program
+		// ([`crate::bash::store::Job::unreaped`]); one it spawns ends as the
+		// host reaps it (cleared as the job settles on it).
+		if ends(send) {
+			job.unreaped = true;
+		}
+	}
+	true
+}
+
+/// Whether `send` ends a process that neither traps nor ignores it
+/// ([`crate::bash::store::Job::unreaped`]).
+fn ends(send: Send) -> bool {
+	matches!(send, Send::Signal(sig) if sig.default_action() == crate::bash::signal::DefaultAction::Terminate)
+}
+
+/// Whether each process of `job` is a program obash spawned (its OS pid
+/// known): a signal reaches it there and the job ends as the host reaps
+/// it. Else `kill` ends the job's vproc, or a stage's, at once, with no OS
+/// status to reap ([`crate::bash::store::Job::unreaped`]).
+fn has_program(job: &crate::bash::store::Job) -> bool {
+	match job.procs.as_deref() {
+		Some(procs) => procs.list.iter().all(|p| p.os_pid.is_some()),
+		None => job.os_pid.is_some(),
 	}
 }
 

@@ -203,10 +203,38 @@ pub fn in_function(vp: &Vproc) -> bool {
 		.any(|c| matches!(c.kind, CallKind::Function { .. }))
 }
 
+/// The number of elements bash's `FUNCNAME` holds where it is invisible
+/// (outside any function), when `name` is `FUNCNAME` there: a `source`
+/// for each `.` file being read (`_evalfile`) and `main` for a script file
+/// (`open_shell_script`). A negative subscript counts back from them, so
+/// `${FUNCNAME[-1]}` at a script file's top level, or in a `.` file, names
+/// an unset element silently, where a `-c` string has none to count back
+/// to and warns. `None` for any other name, and inside a function, where
+/// [`array()`] lists the elements.
+///
+/// # Errors
+///
+/// A store failure reading the run origin.
+pub(crate) fn hidden_funcname_len(
+	store: &mut dyn StateStore,
+	vp: &Vproc,
+	name: &[u8],
+) -> Result<Option<i64>, StoreError> {
+	if name != b"FUNCNAME" || in_function(vp) {
+		return Ok(None);
+	}
+	let sources = vp
+		.calls
+		.iter()
+		.filter(|c| matches!(c.kind, CallKind::Source { .. }))
+		.count();
+	Ok(Some(sources as i64 + i64::from(has_main(store, vp)?)))
+}
+
 /// The call-stack arrays as `declare`/`set` list them (bash's real arrays):
 /// `(name, variable)` pairs, `FUNCNAME` invisible (`declare -a FUNCNAME`)
-/// outside functions. bash's `DIRSTACK` shows the value its last read left,
-/// which is empty until a script reads it: listed empty.
+/// outside functions. `DIRSTACK` is a value cell
+/// ([`super::dynvars::with_cells`]).
 ///
 /// # Errors
 ///
@@ -220,7 +248,7 @@ pub fn listed(
 		attrs: Attrs::NONE,
 		value: VarValue::Indexed(items.into_iter().zip(0i64..).map(|(v, i)| (i, v)).collect()),
 	};
-	let mut vars = Vec::with_capacity(6);
+	let mut vars = Vec::with_capacity(5);
 	// bash lists `BASH_ARGC`/`BASH_ARGV` as stored: the top-level base
 	// `get_bashargcv` adds only on a read (`declare -a BASH_ARGC=()`).
 	for name in [&b"BASH_ARGC"[..], b"BASH_ARGV"] {
@@ -230,7 +258,6 @@ pub fn listed(
 		let items = array(k, store, vp, name)?.unwrap_or_default();
 		vars.push((BString::from(name), indexed(items)));
 	}
-	vars.push((BString::from("DIRSTACK"), indexed(Vec::new())));
 	let funcname = array(k, store, vp, b"FUNCNAME")?.map_or_else(
 		|| Var { attrs: Attrs::INDEXED.with(Attrs::INVISIBLE), value: VarValue::Indexed(Vec::new()) },
 		indexed,

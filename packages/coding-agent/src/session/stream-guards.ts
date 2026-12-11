@@ -61,6 +61,8 @@ export interface StreamGuardsHost {
 	promptSequence(): number;
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
 	schedulePostPromptTask(task: (signal: AbortSignal) => Promise<void>): void;
+	/** Continues the agent loop as a run of the session's own, which ends what that run prepared with it. */
+	continueAgent(): Promise<void>;
 	discardAssistantTurn(message: AssistantMessage): void;
 }
 
@@ -173,22 +175,23 @@ export class StreamingEditGuard {
 			if (signal.aborted || this.#host.isDisposed()) return;
 			if (this.#host.promptGeneration() !== generation || this.#host.promptSequence() !== sequence) return;
 			const content = prompt.render(streamingEditRecoveryTemplate, { diagnostic });
-			this.#host.agent.appendMessage({
+			const recovery: CustomMessage = {
 				role: "custom",
 				customType: STREAMING_EDIT_RECOVERY_TYPE,
 				content,
 				display: false,
 				attribution: "agent",
 				timestamp: Date.now(),
-			});
-			this.#host.sessionManager.appendCustomMessageEntry(STREAMING_EDIT_RECOVERY_TYPE, content, false);
+			};
+			this.#host.agent.appendMessage(recovery);
+			this.#host.sessionManager.appendCustomMessage(recovery);
 			this.#host.emitNotice(
 				"info",
 				`Streaming edit preview failed; retrying with the error context (attempt ${attempt}/${STREAMING_EDIT_RECOVERY_LIMIT}).`,
 				STREAMING_EDIT_NOTICE_SOURCE,
 			);
 			try {
-				await this.#host.agent.continue();
+				await this.#host.continueAgent();
 			} catch (error) {
 				logger.warn("streaming edit recovery continue failed", { error: String(error) });
 			}
@@ -266,13 +269,7 @@ export class LoopGuards {
 		};
 		messages.push(redirectMessage);
 		if (this.#host.agent.state.messages !== messages) this.#host.agent.appendMessage(redirectMessage);
-		this.#host.sessionManager.appendCustomMessageEntry(
-			TOOL_CALL_LOOP_REDIRECT_TYPE,
-			content,
-			false,
-			details,
-			"agent",
-		);
+		this.#host.sessionManager.appendCustomMessage(redirectMessage);
 	}
 
 	#geminiHeaderGuardActive(): boolean {
@@ -310,7 +307,7 @@ export class LoopGuards {
 			if (aborted) this.#host.discardAssistantTurn(aborted);
 			const content = prompt.render(geminiToolReminderTemplate, { count: headerCount });
 			const details = { headers: headerCount };
-			this.#host.agent.appendMessage({
+			const reminder: CustomMessage = {
 				role: "custom",
 				customType: GEMINI_TOOL_REMINDER_TYPE,
 				content,
@@ -318,16 +315,11 @@ export class LoopGuards {
 				details,
 				attribution: "agent",
 				timestamp: Date.now(),
-			});
-			this.#host.sessionManager.appendCustomMessageEntry(
-				GEMINI_TOOL_REMINDER_TYPE,
-				content,
-				false,
-				details,
-				"agent",
-			);
+			};
+			this.#host.agent.appendMessage(reminder);
+			this.#host.sessionManager.appendCustomMessage(reminder);
 			try {
-				await this.#host.agent.continue();
+				await this.#host.continueAgent();
 			} catch (error) {
 				logger.warn("gemini tool-call reminder continue failed", { error: String(error) });
 			}

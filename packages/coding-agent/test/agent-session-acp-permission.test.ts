@@ -31,6 +31,7 @@ import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import { computerTurnInFlight, registerComputerController } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
 import { dispatchXdevTool, resolveMountedXdevExecutable, type XdevState } from "@oh-my-pi/pi-coding-agent/tools/xdev";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { nestedChain } from "../../ai/test/helpers/deep-nesting";
 
 // ---------------------------------------------------------------------------
 // Shared setup
@@ -122,7 +123,7 @@ async function createSession(
 		agent,
 		sessionManager,
 		settings,
-		modelRegistry: {} as never,
+		modelRegistry: { selectorSuppression: () => undefined } as never,
 		toolRegistry,
 		xdev: options?.xdev,
 		builtInToolNames: options?.builtInToolNames,
@@ -396,6 +397,51 @@ it("always-ask: an ACP grant satisfies the inner wrapper's explicit prompt polic
 	const ctx = { settings: Settings.isolated(approvalSettings) } as never;
 
 	await gatedBash!.execute("call-1", { command: "echo hi" }, undefined, undefined as never, ctx);
+
+	expect(permissionSpy).toHaveBeenCalledTimes(1);
+	expect(bashTool.executeCalls).toBe(1);
+});
+
+// A tool call's arguments are any JSON, as deep as JSON.parse reads: the gate snapshots them and the inner wrapper compares.
+it("an ACP grant covers a call whose arguments nest past JSON.stringify's reach", async () => {
+	const bashTool = makeFakeTool("bash");
+	const wrapped = new ExtensionToolWrapper(bashTool, noUiRunner()) as unknown as AgentTool;
+	const bridge = makeBridge({ outcome: "selected", optionId: "allow_once", kind: "allow_once" });
+	const permissionSpy = spyOn(bridge, "requestPermission");
+	const approvalSettings: Record<string, unknown> = {
+		"tools.approvalMode": "always-ask",
+		"tools.approval": { bash: "prompt" },
+	};
+	session = await createSession([wrapped], bridge, approvalSettings);
+
+	await session.setActiveToolsByName(["bash"]);
+	const gatedBash = session.agent.state.tools.find(t => t.name === "bash");
+	const ctx = { settings: Settings.isolated(approvalSettings) } as never;
+
+	await gatedBash!.execute("call-1", { command: "echo hi", note: nestedChain() }, undefined, undefined as never, ctx);
+
+	expect(permissionSpy).toHaveBeenCalledTimes(1);
+	expect(bashTool.executeCalls).toBe(1);
+});
+
+// The gate snapshots the approved arguments and the inner wrapper compares the call with them: a snapshot that turns
+// an in-process caller's `Date` into a string no longer equals the call, so the grant stops covering it.
+it("an ACP grant covers a call whose arguments hold a Date", async () => {
+	const bashTool = makeFakeTool("bash");
+	const wrapped = new ExtensionToolWrapper(bashTool, noUiRunner()) as unknown as AgentTool;
+	const bridge = makeBridge({ outcome: "selected", optionId: "allow_once", kind: "allow_once" });
+	const permissionSpy = spyOn(bridge, "requestPermission");
+	const approvalSettings: Record<string, unknown> = {
+		"tools.approvalMode": "always-ask",
+		"tools.approval": { bash: "prompt" },
+	};
+	session = await createSession([wrapped], bridge, approvalSettings);
+
+	await session.setActiveToolsByName(["bash"]);
+	const gatedBash = session.agent.state.tools.find(t => t.name === "bash");
+	const ctx = { settings: Settings.isolated(approvalSettings) } as never;
+
+	await gatedBash!.execute("call-1", { command: "echo hi", since: new Date(0) }, undefined, undefined as never, ctx);
 
 	expect(permissionSpy).toHaveBeenCalledTimes(1);
 	expect(bashTool.executeCalls).toBe(1);
@@ -1431,17 +1477,16 @@ it("parks a steer that lands mid-dispatch until the owning prompt goes live, the
 	await promptDone;
 	await session.waitForIdle();
 
-	// The run went live; the loop's boundary poll injected the parked steer
-	// after the first response, and the continuation answered it in turn.
+	// The run went live and the parked steer was answered. The run's route choice reads the key before the run's
+	// first steering poll (the route is chosen before the run dequeues anything), so that poll takes the parked steer
+	// into the run's first request, or a later boundary poll takes it: either way a reply follows it.
 	const messages = session.agent.state.messages;
 	const steerIndex = messages.findIndex(
 		message => message.role === "user" && JSON.stringify(message.content).includes("steer the dispatching turn"),
 	);
-	const answerIndex = messages.findIndex(
-		message => message.role === "assistant" && JSON.stringify(message.content).includes("steer answer"),
-	);
+	const lastAnswerIndex = messages.findLastIndex(message => message.role === "assistant");
 	expect(steerIndex).toBeGreaterThanOrEqual(0);
-	expect(answerIndex).toBeGreaterThan(steerIndex);
+	expect(lastAnswerIndex).toBeGreaterThan(steerIndex);
 });
 
 it("refuses a steer into an agent-initiated turn whose output has no client forwarder", async () => {
@@ -1519,7 +1564,7 @@ async function createSessionWithMockModel(
 		agent,
 		sessionManager,
 		settings,
-		modelRegistry: { getApiKey } as never,
+		modelRegistry: { getApiKey, selectorSuppression: () => undefined } as never,
 		toolRegistry: new Map(tools.map(t => [t.name, t])),
 	});
 	sess.setClientBridge(bridge);

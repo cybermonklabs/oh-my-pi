@@ -309,7 +309,7 @@ TUI and ACP/RPC dispatch the shared built-in registry before `session.prompt(...
 
 ## 10) Built-in command note: `/pause`
 
-`/pause` (host interactive sessions only) holds agents at safe boundaries; in-flight calls finish. The screen counts draining turns and running jobs; parked or finished turns stop counting. When both counts reach zero, it hides the rows and signals readiness.
+`/pause` (host interactive sessions only) holds agents at safe boundaries. The response already on the wire finishes, but every further request waits for the resume: the next model call, the attempts a provider retries itself, each attempt with a rotated credential, and every request the session makes for itself — session titles, vision descriptions, `/btw`, compaction and handoff summaries, memory extraction, remote memory completions and embeddings, Hindsight retain, recall and reflect, judge calls, edit auto-repair, and the model requests a running tool makes. The gate is read once more in the same synchronous step as the send, so a pause engaged while a request was being prepared stops it as surely as one engaged before it started. A connection prewarm is dropped rather than held, at that same step, because a held prewarm would only race the turn it was meant to speed up. Credential and token minting is not held — it bills nothing, and the request it prepares still waits at the wire — but anything with a lifetime is minted after the hold opens rather than before it, so a long pause cannot put an expired signature, access token or attestation on the wire. Steering typed during a pause stays queued, and an abort that releases a paused boundary hands it back to its queue instead of recording it unanswered. A request's own deadline starts after the hold, so pausing before a side request begins cannot fail it; a pause that lands mid-request can still expire that request's deadline. The screen counts draining turns and running jobs; parked or finished turns stop counting. When both counts reach zero, it hides the rows and signals readiness.
 
 The interrupt key (Esc by default), Enter, Space, or Ctrl+C resumes; Ctrl+C does not abort agents.
 
@@ -406,6 +406,28 @@ are isolated from the main session and siblings. This is local retention
 alongside the session. Even a session containing only
 side questions is made resumable. `--no-session` keeps history in memory only.
 Ordinary transcript export/share does not include these sidecar records.
+
+A topic's turns can send instruction-section notices: hidden notes that tell the
+model of a context or rule file, or the skill list, changed after the session's
+system prompt was built. Each follow-up replays the earlier turns with their
+notices where they were sent, so its request starts with the bytes of the
+earlier requests and reads their cached prefix. The topic keeps these notices in
+an `entry-<id>.notices` file beside its `entry-<id>.json` record. The file is
+JSON: each notice as it was sent (its full text and the section it tells), the
+turn it came before, and what it was computed against (the system prompt's
+digest, the number of main-conversation messages, and the id of the newest
+main-conversation entry). The TUI and RPC hosts write it, atomically and before
+the record, with the terminal checkpoint of a turn that answered; a turn that
+kept no notices removes it, and a failed or cancelled turn leaves it as it is. A
+follow-up, also after a restart, reads it and replays each notice before its
+turn while the system prompt and the main conversation are still the ones the
+notices were computed against; a new notice goes after the replayed history.
+Deleting the session removes the file with the topic, and a vanished record's
+leftover file is removed when a topic with that id is first written. The file
+has no `.json` suffix because older builds read every `.json` name in the
+directory as a record and would then fail to open the history; they ignore this
+file and read every topic. A topic saved without the file tells an earlier edit
+again after its replayed history, as before.
 
 Each topic uses an OS-backed cross-process lease and a revision check before an
 atomic replacement. Running turns keep their lease until a terminal checkpoint;
@@ -506,7 +528,7 @@ Without an interactive UI, `code-review` delegates to `/review` instead of openi
 
 ## 14) Built-in command note: `/context`
 
-`/context` opens a read-only Context Viewer over a snapshot of the active system prompt, tool definitions, and messages, with estimated tokens per entry and per category. The snapshot is taken on open and does not refresh; close and reopen to update. It does not run extension hooks (`context`, `before_provider_request`), so inspecting context cannot trigger their side effects. Messages go through the same per-message conversion as `convertToLlm`, with steering wrapped by `wrapSteeringForModel` and provider refusals dropped as live replay drops them, but not image blocking, obfuscation, request normalization, provider encoding, or provider transforms, so content and token counts can differ from the provider request.
+`/context` opens a read-only Context Viewer over a snapshot of the active system prompt, tool definitions, and messages, with estimated tokens per entry and per category. The tool definitions are those the next request declares: on a model that keeps its tool declaration across a conversation, a tool taken off the roster is listed with its estimate too while a tool stays on the roster, since every later request that declares one declares it again, and the Overview's System tools row counts it from the definition last sent, as the status line and the compaction figures do. The snapshot is taken on open and does not refresh; close and reopen to update. It does not run extension hooks (`context`, `before_provider_request`), so inspecting context cannot trigger their side effects. Messages go through the same per-message conversion as `convertToLlm`, with steering wrapped by `wrapSteeringForModel` and provider refusals dropped as live replay drops them, but not image blocking, obfuscation, request normalization, provider encoding, or provider transforms, so content and token counts can differ from the provider request.
 
 Estimate rules: Overview category and per-tool rows split the reported Used total by each row's estimated share, while entry headers show their own unscaled estimates, so the entries in a category need not add up to its Overview row; the Overview notes this under its legend. Skills is its own estimate-only row (the skill listing in the system prompt) and is subtracted from the System Prompt weight to avoid double counting. Multiple thinking blocks in one message share a total shown on a group heading, and grouped entries show `—`; empty interrupted thinking without usage shows `N/A · Interrupted`, not zero. Retained Anthropic web-search and tool-search calls and results appear in Tool Calls and Tool Output as JSON; opaque provider data (thinking signatures, `encrypted_content`, `encrypted_index`) is shown only as its size, such as `signature · 1,024 chars`, while still counted.
 

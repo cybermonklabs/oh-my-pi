@@ -1,4 +1,4 @@
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { AgentMessage, AgentRouteStop } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { raceWithSignal } from "@oh-my-pi/pi-ai/utils/abort";
@@ -11,6 +11,8 @@ import {
 } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { SecretValueSet } from "../secrets/placeholder";
+import { ModelCooldownError } from "../session/model-router";
+import { CLASSIFIER_REFUSAL_SAME_MODEL_RETRIES } from "../session/refusal-retries";
 import {
 	formatExecutionSourcePreview,
 	formatSessionHistoryMarkdown,
@@ -36,6 +38,8 @@ export interface AdvisorAgent {
 	 */
 	rollbackTo?(count: number): void;
 	readonly state: { messages: AgentMessage[]; error?: string };
+	/** The stop the last run ended with when its route hook let no request go out (`Agent.lastRunStop`). */
+	readonly lastRunStop?: AgentRouteStop;
 }
 
 export interface AdvisorRuntimeHost {
@@ -45,8 +49,9 @@ export interface AdvisorRuntimeHost {
 	obfuscator?: SecretObfuscator;
 	/**
 	 * Pre-prompt context maintenance for the advisor's own append-only context.
-	 * Promotes the advisor model to a larger sibling when its context nears the
-	 * window (mirroring the primary's promote-first policy) and resolves `true`
+	 * Promotes the advisor's requested model to a larger sibling when its context nears the
+	 * window (mirroring the primary's promote-first policy; the batch's route hook then
+	 * chooses the route that serves it) and resolves `true`
 	 * when the advisor must clear its own context before sending the current
 	 * incremental update. The cursor stays at the current primary position: this
 	 * recovery path must never replay the full primary transcript.
@@ -64,19 +69,23 @@ export interface AdvisorRuntimeHost {
 	 */
 	beginAdvisorUpdate?(inProgress: boolean): void;
 	/**
-	 * Called with the error of every failed advisor turn, before the retry sleep
-	 * or the dropped-after-3 path. Lets the host apply credential-level remedies
+	 * Called with the error of every advisor turn a provider failed, before the retry sleep
+	 * or the dropped-after-3 path; never for a batch the route hook stopped before any request
+	 * (that batch ends with its stop: no provider answered, so nothing is retried or recorded).
+	 * Lets the host apply credential-level remedies
 	 * and configured model fallback that the advisor loop cannot perform itself.
-	 * Return `true` after switching models so the same clean batch is retried
-	 * immediately with a fresh failure budget. `failedMessages` contains the
-	 * failed prompt's appended turns before rollback. Errors thrown here are
-	 * logged and swallowed.
+	 * Return `true` after a wait the provider timed (the same clean batch is retried
+	 * with a fresh failure budget), or `"switched"` after the record site routed
+	 * the batch around the failed route: that still counts as one of the batch's
+	 * three failed requests, so a batch whose routes keep failing ends.
+	 * `failedMessages` contains the failed prompt's appended turns before
+	 * rollback. Errors thrown here are logged and swallowed.
 	 */
 	onTurnError?(
 		error: unknown,
 		failedMessages: readonly AgentMessage[],
 		signal: AbortSignal,
-	): Promise<boolean | undefined> | boolean | undefined;
+	): Promise<boolean | "switched" | undefined> | boolean | "switched" | undefined;
 	/** Called after a successful advisor turn so the host can finish fallback lifecycle reporting. */
 	onTurnSuccess?(): Promise<void> | void;
 	/** Called when a failed batch is permanently dropped so replay-only state can be discarded. */
@@ -203,6 +212,7 @@ export function quarantineAdvisorUnsafeOutput(
 	message.stopDetails = undefined;
 	message.toolCallAbortMessages = undefined;
 	message.providerPayload = undefined;
+	AIError.clearErrorText(message);
 	message.errorMessage = messageText;
 	return messageText;
 }
@@ -295,7 +305,8 @@ export class AdvisorRuntime {
 	#advisorRegexSecretValues = new SecretValueSet();
 	#pending: PendingDelta[] = [];
 	/**
-	 * Deltas captured at boundaries the review cadence skipped. Their cursor
+	 * Deltas captured at boundaries the review cadence skipped, and batches a
+	 * route stop kept (with the updates queued behind them). Their cursor
 	 * span already counts as delivered (so in-place prunes realign instead of
 	 * resetting); the next dispatch sends them ahead of its own delta.
 	 */
@@ -317,6 +328,11 @@ export class AdvisorRuntime {
 	 * terminal turn ends the cascade, or on reset, so a later refusal starts fresh.
 	 */
 	readonly #refusalModelsTried = new Set<string>();
+	/**
+	 * Unchanged resends each advisor model has had in this refusal cascade, by model identity.
+	 * Cleared with {@link #refusalModelsTried}.
+	 */
+	readonly #refusalRetries = new Map<string, number>();
 	readonly #configuredIncludeThinking: boolean;
 	/** Whether primary reasoning is included in advisor deltas for the current model. */
 	#includeThinking: boolean;
@@ -533,7 +549,7 @@ export class AdvisorRuntime {
 			this.#backlog < threshold ||
 			this.#quotaExhausted ||
 			this.#halted ||
-			// A paused runtime cannot drain until the transition resumes; release
+			// A paused or held runtime cannot drain until it resumes; release
 			// every waiter, as `pauseForSessionTransition` does for existing ones.
 			this.#sessionTransitionPaused ||
 			// An advisor mid-failure/retry must NEVER gate the primary agent:
@@ -692,6 +708,7 @@ export class AdvisorRuntime {
 		this.#droppedBacklogs = 0;
 		this.#consecutiveQuarantines = 0;
 		this.#refusalModelsTried.clear();
+		this.#refusalRetries.clear();
 		this.#failureNotified = false;
 		this.#resetAdvisorContext(true, true, reason);
 	}
@@ -1328,6 +1345,7 @@ export class AdvisorRuntime {
 					this.#pending.unshift(...popped);
 					continue;
 				}
+				this.#syncModelIdentity();
 
 				const { batchText, rawMessages, preparedMessages, finalTurns, wip, resetContext } = result;
 				// The single-block text is only needed when the multi-message split
@@ -1384,6 +1402,11 @@ export class AdvisorRuntime {
 					// as a failed turn so endpoint rejections trip the retry path.
 					const promptError = this.agent.state.error;
 					if (promptError) throw new Error(promptError);
+					// The advisor's route hook let no request go out: every route of its chain is cooling past
+					// `retry.maxDelayMs` (or none can hold the history). That is no provider's answer: the batch ends
+					// with the router's stop below, sends nothing to a cooling route and records nothing.
+					const routeStop = this.agent.lastRunStop;
+					if (routeStop) throw new ModelCooldownError(routeStop);
 					// A content-less stop is a deliberate silent review — the documented
 					// verifier behavior ("prefer silence when the agent is on track") — and
 					// completes the turn. Sessions can legitimately have nothing to advise
@@ -1400,6 +1423,7 @@ export class AdvisorRuntime {
 					this.#droppedBacklogs = 0;
 					this.#consecutiveQuarantines = 0;
 					this.#refusalModelsTried.clear();
+					this.#refusalRetries.clear();
 					if (this.host.onTurnSuccess) {
 						try {
 							await raceWithSignal(Promise.resolve(this.host.onTurnSuccess()), iterationAbort.signal);
@@ -1424,6 +1448,31 @@ export class AdvisorRuntime {
 					// the fallback switch below.
 					this.#failing = true;
 					this.#releaseFailureWaiters();
+					if (err instanceof ModelCooldownError) {
+						// A batch its route hook stopped: nothing went out, so no retry resends it once a cooldown ends,
+						// and the host's recovery, which reads a provider's failure, is not asked. The batch is kept, as a
+						// blocked choice keeps the turn's prompt and messages: it and every update queued behind it wait,
+						// in order, ahead of the next dispatched update, whose run chooses its route again. The stop shows
+						// in the advisor's status and notice.
+						// Rendered first, against the value set the batch was prepared under, and detached like a
+						// cadence-held update: the primary's per-turn prune may elide these messages in place.
+						const kept: PendingDelta = {
+							text: batch(),
+							rawMessages: rawMessages.map(message => ({ ...message })),
+							renderRevision: this.#renderRevision,
+							turns: finalTurns,
+							wip,
+						};
+						this.#rollbackFailedTurn(messageSnapshot);
+						this.#consecutiveFailures = 0;
+						this.#notifyFailureOnce(err);
+						const queued = this.#pending.splice(0);
+						const queuedTurns = queued.reduce((sum, delta) => sum + delta.turns, 0);
+						this.#held = [kept, ...queued, ...this.#held];
+						this.#backlog = Math.max(0, this.#backlog - finalTurns - queuedTurns);
+						this.#notifyWaiters();
+						continue;
+					}
 					const failedMessages = this.agent.state.messages.slice(messageSnapshot);
 					const terminalFailure = this.#terminalAssistantFailure(messageSnapshot);
 					const rawErrorId = AIError.classify(err);
@@ -1447,11 +1496,49 @@ export class AdvisorRuntime {
 					this.#rollbackFailedTurn(messageSnapshot);
 					logger.debug("advisor turn failed", { err: String(err) });
 					if (classifierRefusal) {
+						const refusalModel = this.host.getModelIdentity?.() ?? this.#modelIdentity ?? "";
+						// A classifier refusal is resent, unchanged, to the same model by rule:
+						// up to CLASSIFIER_REFUSAL_SAME_MODEL_RETRIES times for each model, before the
+						// cascade below changes what is sent or which model gets it, as the
+						// primary's turn recovery asks a refused model again before its walk.
+						// Whether the same batch is then answered varies (see refusal-retries.ts for
+						// the measurements and the provider's contrary guidance).
+						// The unchanged resends come first because the strip below lasts: the
+						// advisor reviews without the primary's reasoning from then on. A model
+						// the cascade has already left is not asked again. An OpenAI
+						// `cyber_policy` refusal counts as a refusal here (it is blocked
+						// content), but it is never sent again to the model that refused it:
+						// each copy adds a refusal to the organization's record.
+						const refusalRetries = this.#refusalRetries.get(refusalModel) ?? 0;
+						if (
+							!AIError.isCyberPolicyRefusal(terminalFailure ?? err) &&
+							!this.#refusalModelsTried.has(refusalModel) &&
+							refusalRetries < CLASSIFIER_REFUSAL_SAME_MODEL_RETRIES
+						) {
+							this.#refusalRetries.set(refusalModel, refusalRetries + 1);
+							this.#pending.unshift({
+								text: batch(),
+								rawMessages,
+								renderRevision: this.#renderRevision,
+								turns: finalTurns,
+								wip,
+								overflowRecovery: recoveringOverflow || undefined,
+							});
+							logger.debug("advisor refusal resent to the same model", {
+								model: refusalModel,
+								retry: refusalRetries + 1,
+							});
+							continue;
+						}
 						// Stripping only recovers when it changes what was sent: a batch
 						// without primary reasoning would be resent byte-for-byte and
-						// refused again, so it goes straight to the model fallback.
+						// refused again, so it goes straight to the model fallback. A
+						// cyber-policy refusal is never resent to the model that refused it,
+						// stripped or not: each copy adds a refusal to the organization's record.
 						const strippingChangesBatch =
-							this.#includeThinking && this.#renderPreparedDelta(preparedMessages, wip, false) !== renderBatch();
+							!AIError.isCyberPolicyRefusal(terminalFailure ?? err) &&
+							this.#includeThinking &&
+							this.#renderPreparedDelta(preparedMessages, wip, false) !== renderBatch();
 						this.#includeThinking = false;
 						if (strippingChangesBatch) {
 							// Do NOT advance #seenContext here: the requeued batch is
@@ -1478,16 +1565,15 @@ export class AdvisorRuntime {
 						// exhaustion (the host returns false once candidates run out); the
 						// tried-set only stops a cyclic chain from revisiting a model. The
 						// primary turn-recovery path already allows fallback on refusals.
-						const refusalModel = this.host.getModelIdentity?.() ?? this.#modelIdentity ?? "";
 						let refusalRecovered = false;
 						try {
 							if (!this.#refusalModelsTried.has(refusalModel)) {
 								this.#refusalModelsTried.add(refusalModel);
-								refusalRecovered =
-									(await raceWithSignal(
-										Promise.resolve(this.host.onTurnError?.(err, failedMessages, iterationAbort.signal)),
-										iterationAbort.signal,
-									)) === true;
+								const answer = await raceWithSignal(
+									Promise.resolve(this.host.onTurnError?.(err, failedMessages, iterationAbort.signal)),
+									iterationAbort.signal,
+								);
+								refusalRecovered = answer === true || answer === "switched";
 							} else {
 								logger.debug("advisor refusal chain exhausted", { model: refusalModel });
 							}
@@ -1516,6 +1602,7 @@ export class AdvisorRuntime {
 						// The batch is terminal, so the next primary update is a new
 						// refusal cascade and must be allowed to try the chain again.
 						this.#refusalModelsTried.clear();
+						this.#refusalRetries.clear();
 						this.#notifyFailureOnce(err);
 						this.#notifyTurnAbandoned();
 						this.#clearSeenContext();
@@ -1524,12 +1611,14 @@ export class AdvisorRuntime {
 						continue;
 					}
 					let recovered = false;
+					let switched = false;
 					try {
-						recovered =
-							(await raceWithSignal(
-								Promise.resolve(this.host.onTurnError?.(err, failedMessages, iterationAbort.signal)),
-								iterationAbort.signal,
-							)) === true;
+						const answer = await raceWithSignal(
+							Promise.resolve(this.host.onTurnError?.(err, failedMessages, iterationAbort.signal)),
+							iterationAbort.signal,
+						);
+						switched = answer === "switched";
+						recovered = answer === true || switched;
 					} catch (hookErr) {
 						logger.debug("advisor onTurnError hook failed", { err: String(hookErr) });
 					}
@@ -1562,7 +1651,18 @@ export class AdvisorRuntime {
 					// Epoch guard after the async error hook.
 					if (this.#epoch !== epoch) continue;
 					if (recovered) {
-						this.#consecutiveFailures = 0;
+						// A request the record site routed around still failed: it counts toward the batch's three
+						// failed requests, so a batch whose routes keep failing ends. A wait the provider timed does not.
+						this.#consecutiveFailures = switched ? this.#consecutiveFailures + 1 : 0;
+						if (this.#consecutiveFailures >= 3) {
+							logger.warn("advisor failed consecutively 3 times; dropping backlog to prevent stall");
+							this.#notifyFailureOnce(err);
+							this.#notifyTurnAbandoned();
+							this.#consecutiveFailures = 0;
+							this.#clearSeenContext();
+							this.#noteDroppedBacklog(err);
+							continue;
+						}
 						this.#failureNotified = false;
 						this.#pending.unshift({
 							text: batch(),

@@ -107,6 +107,7 @@ function makeSession(options: SessionOptions = {}): ToolSession {
 		getSessionFile: () => options.sessionFile ?? null,
 		getSessionSpawns: () => options.spawns ?? "*",
 		getActiveModelString: () => options.activeModel ?? "p/active",
+		getRequestedModelPatterns: () => [options.activeModel ?? "p/active"],
 		getModelString: () => options.modelString ?? "p/fallback",
 		getArtifactsDir: () => artifactsDir,
 		getSessionId: () => "test-session",

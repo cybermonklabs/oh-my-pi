@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { kNoAuth } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -6,7 +6,7 @@ import {
 	type ModelLookupRegistry,
 	resolveModelOverrideWithAuthFallback,
 } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 
 /**
  * Regression test for #985.
@@ -90,6 +90,24 @@ describe("issue #985: subagent dispatch auth fallback", () => {
 		expect(selected.model?.id).toBe("shared-id");
 		expect(selected.thinkingLevel?.toString()).toBe("high");
 		expect(selected.authFallbackUsed).toBe(false);
+		// Dispatch keeps the list's own pick instead of deferring to session creation.
+		expect(selected.primaryAuthFailed).toBe(false);
+	});
+
+	test("tries configured authenticated fallbacks without a parent model, as for a seance", async () => {
+		const registry = createMockRegistry({
+			models: [unauthedTaskModel, sharedModel, parentModel],
+			authedProviders: new Set(["deepseek"]),
+		});
+		const selected = await resolveModelOverrideWithAuthFallback(
+			["opencode-zen/qwen3.6-plus-free", "deepseek/shared-id:high"],
+			undefined,
+			registry,
+		);
+		expect(selected.model?.id).toBe("shared-id");
+		expect(selected.thinkingLevel?.toString()).toBe("high");
+		expect(selected.authFallbackUsed).toBe(false);
+		expect(selected.primaryAuthFailed).toBe(false);
 	});
 
 	test("falls back to parent active model when resolved subagent model has no auth", async () => {
@@ -192,6 +210,53 @@ describe("issue #985: subagent dispatch auth fallback", () => {
 		expect(result.model?.provider).toBe("opencode-zen");
 		expect(result.model?.id).toBe("qwen3.6-plus-free");
 	});
+
+	test("tries later named entries and reports unauthenticated models when parent fallback is disabled", async () => {
+		const registryWithSecond = createMockRegistry({
+			models: [unauthedTaskModel, sharedModel, parentModel],
+			authedProviders: new Set(["deepseek"]),
+		});
+		const selected = await resolveModelOverrideWithAuthFallback(
+			["opencode-zen/qwen3.6-plus-free", "deepseek/shared-id:high"],
+			"deepseek/deepseek-v4-pro",
+			registryWithSecond,
+			undefined,
+			undefined,
+			{ allowParentFallback: false },
+		);
+		expect(selected.model?.id).toBe("shared-id");
+		expect(selected.thinkingLevel?.toString()).toBe("high");
+		expect(selected.authFallbackUsed).toBe(false);
+		expect(selected.unauthenticatedModels).toBeUndefined();
+
+		const unauthedSecond: Model<Api> = buildModel({
+			id: "claude-opus-4",
+			name: "Claude Opus 4",
+			api: "anthropic-messages",
+			provider: "anthropic",
+			baseUrl: "https://api.anthropic.com",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128000,
+			maxTokens: 8192,
+		});
+		const registryBothUnauthed = createMockRegistry({
+			models: [unauthedTaskModel, unauthedSecond, parentModel],
+			authedProviders: new Set(["deepseek"]),
+		});
+		const failed = await resolveModelOverrideWithAuthFallback(
+			["opencode-zen/qwen3.6-plus-free", "anthropic/claude-opus-4"],
+			"deepseek/deepseek-v4-pro",
+			registryBothUnauthed,
+			undefined,
+			undefined,
+			{ allowParentFallback: false },
+		);
+		expect(failed.model).toBeUndefined();
+		expect(failed.authFallbackUsed).toBe(false);
+		expect(failed.unauthenticatedModels).toEqual(["opencode-zen/qwen3.6-plus-free", "anthropic/claude-opus-4"]);
+	});
 });
 
 describe("issue #5325: sessionId forwarded to getApiKey for session-sticky OAuth", () => {
@@ -271,15 +336,8 @@ describe("issue #5325: sessionId forwarded to getApiKey for session-sticky OAuth
 });
 
 describe("issue #11709: disabled provider subagent model resolution", () => {
-	afterEach(() => {
-		resetSettingsForTest();
-	});
-
 	test("skips an authenticated model from a disabled provider", async () => {
-		const settings = await Settings.init({
-			inMemory: true,
-			overrides: { disabledProviders: ["opencode-zen"] },
-		});
+		const settings = Settings.isolated({ disabledProviders: ["opencode-zen"] });
 		const registry = createMockRegistry({
 			models: [unauthedTaskModel, parentModel],
 			authedProviders: new Set(["opencode-zen", "deepseek"]),

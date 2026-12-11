@@ -2,7 +2,9 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, TextContent } from "@oh-my-pi/pi-ai";
-import { prompt, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
+import { sameItems } from "@oh-my-pi/pi-tui/native/memo";
+import { isEnoent, logger, prompt, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
+import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON } from "../../async/job-manager";
 import backgroundTanDispatchPrompt from "../../prompts/system/background-tan-dispatch.md" with { type: "text" };
 import tanContextSwitchPrompt from "../../prompts/system/tan-context-switch.md" with { type: "text" };
 import { AgentRegistry, MAIN_AGENT_ID } from "../../registry/agent-registry";
@@ -11,8 +13,10 @@ import type { AgentSession } from "../../session/agent-session";
 import { BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE } from "../../session/messages";
 import { isHiddenUserCompanion } from "../../session/queued-messages";
 import { SessionManager } from "../../session/session-manager";
-import { createSubagentSettings, followMCPTools } from "../../task/executor";
-import { USER_TODO_EDIT_CUSTOM_TYPE } from "../../tools/todo";
+import type { SessionStorage } from "../../session/session-storage";
+import { followMCPTools, recordMCPToolGrants } from "../../task/executor";
+import { createSubagentSettings } from "../../task/subagent-settings";
+import { USER_TODO_EDIT_CUSTOM_TYPE } from "../../session/session-entries";
 import type { InteractiveModeContext } from "../types";
 
 import { cfgTaskEnableLsp } from "../../task/settings";
@@ -34,11 +38,37 @@ function extractAssistantText(message: AssistantMessage | undefined): string {
 		.trim();
 }
 
-async function removeCloneSession(cloneFile: string): Promise<void> {
-	await Promise.allSettled([
-		fs.rm(cloneFile, { force: true }),
-		fs.rm(cloneFile.slice(0, -6), { recursive: true, force: true }),
-	]);
+/**
+ * Remove a clone whose dispatch failed. Its manager is sealed first, so
+ * closing it writes nothing more and only gives up the clone's ownership lease
+ * and writer. Then its transcript goes from the storage the fork wrote it to
+ * (the parent session's; a row under `session.storage: sql`), with its local
+ * artifacts directory. A fork that failed before writing leaves only the
+ * directory, if anything.
+ */
+async function removeCloneSession(
+	cloneFile: string,
+	clone: SessionManager | undefined,
+	storage: SessionStorage,
+): Promise<void> {
+	if (clone) {
+		clone.seal();
+		await clone.close().catch((error: unknown) => {
+			logger.warn("/tan: failed to close the clone of a failed dispatch", { cloneFile, error: String(error) });
+		});
+	}
+	try {
+		await SessionManager.deleteSessionFile(cloneFile, storage);
+		return;
+	} catch (error) {
+		if (!isEnoent(error)) {
+			logger.warn("/tan: failed to remove the clone of a failed dispatch", { cloneFile, error: String(error) });
+			return;
+		}
+	}
+	await fs.rm(cloneFile.slice(0, -".jsonl".length), { recursive: true, force: true }).catch(error => {
+		logger.warn("/tan: failed to remove the clone's artifacts", { cloneFile, error: String(error) });
+	});
 }
 
 export class TanCommandController {
@@ -54,7 +84,8 @@ export class TanCommandController {
 
 		const session = this.ctx.session;
 
-		const model = session.model;
+		// The clone asks for the model this session asked for; its own runs choose the route that serves them.
+		const model = session.requestedModel ?? session.model;
 		if (!model) {
 			this.ctx.showError("No active model available for /tan.");
 			return false;
@@ -79,12 +110,29 @@ export class TanCommandController {
 		const parentPromptCacheKey =
 			session.agent.promptCacheKey ?? (taskPromptCacheKey === undefined ? parentSessionId : undefined);
 		const thinkingLevel = session.configuredThinkingLevel();
-		const systemPrompt = [...session.systemPrompt];
+		// While the parent withholds a change, the clone sends the parent's build, the prompt that goes out with that
+		// change, as its fixed prompt. Otherwise the clone sends the parent's prompt as it stands.
+		const withheldPromptBuild = session.withheldPromptBuild;
+		const systemPrompt = withheldPromptBuild ?? [...session.systemPrompt];
+		// That prompt is a copy of what the parent sends. Where the parent's base keeps other bytes in place of its live
+		// build (a kept restored transcript prompt, or one a release kept), the clone reads its instruction sections'
+		// live texts from that build, given beside it.
+		const livePromptBuild = session.livePromptBuild;
 		// The copied prompt carries the parent's memory recall; the clone inherits it as delivered.
 		const parentMnemopiSessionState = session.getMnemopiSessionState?.();
-		const toolNames = session.getEnabledToolNames();
-		const activeToolNames = session.getActiveToolNames();
-		const mountedToolNames = session.getMountedXdevToolNames();
+		// The clone's tools: the parent's, or while the parent withholds a change the ones it has once that change goes
+		// out, which the build lists and the change's copied notices give as available after the rebuild.
+		const afterHold = withheldPromptBuild ? session.toolSetAfterHold() : undefined;
+		const toolNames = afterHold?.enabled ?? session.getEnabledToolNames();
+		const parentActiveToolNames = session.getActiveToolNames();
+		const activeToolNames = afterHold?.active ?? parentActiveToolNames;
+		const mountedToolNames = afterHold?.mounted ?? session.getMountedXdevToolNames();
+		// A clone that declares the tools the parent's requests declare starts on the parent's prompt as sent, which
+		// its copied transcript stores, and sends the build once the change goes out: the parent's operator inputs
+		// decide the restore (`tanParent`). One that declares other tools cannot read the parent's cached prompt (the
+		// tools come first in the cache order), so it holds nothing: it sends the build from its first request, and its
+		// first settings notice tells its model the change is no longer held.
+		const restoresParentPrompt = sameItems(afterHold?.active, parentActiveToolNames);
 		const modelRegistry = session.modelRegistry;
 		// Snapshot the parent's rebindable extensions and root policy at dispatch.
 		// The child rebinds these (skipping discovery) so it re-registers the
@@ -119,6 +167,8 @@ export class TanCommandController {
 		const sessionDir = parentFile.slice(0, -6);
 		const settings = createSubagentSettings(this.ctx.settings);
 		const enableLsp = cfgTaskEnableLsp.get(this.ctx.settings) !== false;
+		// Keep the clone's existing spawn policy explicit so a cold revive doesn't take the old-record fallback.
+		const spawns = "*";
 		const agentRegistry = AgentRegistry.global();
 		const cloneId = `Tan-${Snowflake.next()}`;
 		const cloneFile = path.join(sessionDir, `${cloneId}.jsonl`);
@@ -127,9 +177,12 @@ export class TanCommandController {
 		await this.ctx.sessionManager.ensureOnDisk();
 		await this.ctx.sessionManager.flush();
 
+		// The clone lives where this session lives, so a failed dispatch removes it from there.
+		const parentStorage = this.ctx.sessionManager.getStorage();
 		let jobId = "";
+		let forkedClone: SessionManager | undefined;
 		try {
-			const cloneManager = await SessionManager.forkFrom(parentFile, cwd, sessionDir, undefined, {
+			const cloneManager = await SessionManager.forkFrom(parentFile, cwd, sessionDir, parentStorage, {
 				copyArtifacts: false,
 				suppressBreadcrumb: true,
 				sessionFile: cloneFile,
@@ -143,6 +196,7 @@ export class TanCommandController {
 				// parent's in-flight call as its own pending work (issue #11118).
 				repairInterruptedTail: true,
 			});
+			forkedClone = cloneManager;
 
 			jobId = manager.register(
 				"task",
@@ -154,18 +208,28 @@ export class TanCommandController {
 					// Mint proxies at clone time (not dispatch time) and subscribe first,
 					// so the clone follows MCP reloads for its whole run. A fork of the owner
 					// starts from the owner's view, so it renders the owner's exact tools.
+					// The clone's dispose closes its view and keeps the view's grants on the
+					// clone's record, where a revive of the parked clone reads them back.
 					const mcpFollower = mcpManager
-						? followMCPTools(mcpManager, { scope: cloneManager.getSessionId() })
+						? followMCPTools(mcpManager, {
+								scope: cloneManager.getSessionId(),
+								onClose: recordMCPToolGrants(cloneId),
+							})
 						: undefined;
 					try {
 						try {
 							const created = await sdk.createAgentSession({
 								cwd,
 								costGate: session.costGate,
+								// The clone forks this transcript, refused content included: the root's hold holds it too,
+								// and a refusal it meets holds the root.
+								cyberPolicyClosure: session.cyberPolicyClosure,
 								sessionManager: cloneManager,
 								model,
 								thinkingLevel,
 								systemPrompt,
+								tanParent: restoresParentPrompt ? session : undefined,
+								livePromptBuild,
 								toolNames,
 								mountedToolNames,
 								advertiseHeadlessAsk: activeToolNames.includes("ask"),
@@ -174,6 +238,7 @@ export class TanCommandController {
 								taskPromptCacheKey,
 								modelRegistry,
 								authStorage: modelRegistry.authStorage,
+								spawns,
 								settings,
 								hasUI: false,
 								enableMCP: false,
@@ -185,6 +250,8 @@ export class TanCommandController {
 								parentTaskPrefix: cloneId,
 								asyncJobManager: manager,
 								parentAgentId: ownerId,
+								// The clone's own spawns join the owner's subagent tree, as their transcripts nest in it.
+								rootSessionId: parentLocalSessionId,
 								agentRegistry,
 								disableExtensionDiscovery: true,
 								// `[]` is truthy and would make the child pick bindPreparedExtensions([])
@@ -209,6 +276,7 @@ export class TanCommandController {
 							task: trimmedWork,
 							tools: clone.getEnabledToolNames(),
 							mountedTools: clone.getMountedXdevToolNames(),
+							spawns,
 						});
 						const abortClone = () => {
 							void clone?.abort();
@@ -320,14 +388,18 @@ export class TanCommandController {
 						// flip the ref to parked BEFORE dispose so the sdk dispose wrapper
 						// skips its unregister, then null the disposed session so the hub
 						// treats it as a transcript-only parked agent. An aborted tan is
-						// terminal — let dispose unregister it.
+						// terminal — let dispose unregister it. The clone's own jobs end as its
+						// tan job ended: a stop (its cancel) or the tan's finish stops them, and
+						// a shutdown (the parent's teardown) cuts them off.
 						if (clone) {
 							if (signal.aborted) {
 								agentRegistry.setStatus(cloneId, "aborted");
-								await clone.dispose();
+								await clone.dispose({
+									ownedJobsEnd: signal.reason === ASYNC_JOB_MANAGER_SHUTDOWN_REASON ? "shutdown" : "stop",
+								});
 							} else {
 								agentRegistry.setStatus(cloneId, "parked");
-								await clone.dispose();
+								await clone.dispose({ ownedJobsEnd: "stop" });
 								agentRegistry.detachSession(cloneId);
 							}
 						}
@@ -336,7 +408,7 @@ export class TanCommandController {
 				{ ownerId, agentId: cloneId },
 			);
 		} catch (error) {
-			if (cloneFile) await removeCloneSession(cloneFile);
+			await removeCloneSession(cloneFile, forkedClone, parentStorage);
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 			return false;
 		}

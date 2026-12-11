@@ -317,6 +317,11 @@ class AssistantMessage(TypedDict):
     upstreamProvider: NotRequired[str]
     upstreamModel: NotRequired[str]
     errorMessage: NotRequired[str]
+    """The failure's own text: what the provider sent, or omp's text for a failure it detected itself. Retry and classification decisions read this."""
+    errorDisplayMessage: NotRequired[str]
+    """`errorMessage` as omp shows it, when that differs: with the rejected request's dump path, a provider-specific explanation or the response's retry hint added. Display only; it can name local paths."""
+    errorRetryAfterMs: NotRequired[float]
+    """The delay, in milliseconds, the failed response's headers asked for before a retry. Retry decisions read this with `errorMessage`."""
     errorStatus: NotRequired[int]
     errorId: NotRequired[float]
     providerPayload: NotRequired[JsonObject]
@@ -1008,6 +1013,7 @@ class AgentEndEvent:
     """Non-terminal end whose only possible resume is a background-job result."""
     telemetry: JsonObject | None = None
     coverage: JsonObject | None = None
+    stop: JsonObject | None = None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1138,6 +1144,10 @@ class AutoRetryEndEvent:
     success: bool
     attempt: int
     final_error: str | None = None
+    kind: str | None = None
+    """Error kind of the failure that ended the retry: kind labels joined by `|` (e.g. `usage-limit`, `transient|usage-limit`), or `status:<code>` for an error known only by its HTTP status; test membership, not equality."""
+    reset_at_ms: int | None = None
+    """Epoch ms when the failing credential's limit resets, as the provider stated it; absent when the provider stated no time. Covers only the account this run used; another stored account may become usable sooner."""
     retry_errors: tuple[JsonObject, ...] = ()
     """Persisted retry errors whose presentation changed when the retry settled."""
 
@@ -1265,6 +1275,24 @@ class QueueUpdateEvent:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class UserWaitStartEvent:
+    """The session opened a dialog only a person can answer and the turn is held until it settles."""
+    type: Literal["user_wait_start"] = "user_wait_start"
+    prompt: str
+    """What the session is asking a person to decide."""
+    kind: Literal["permission", "question"] | None = None
+    """Whether the dialog approves an operation or asks a question; absent when its opener named no classification."""
+    tool_calls: tuple[str, ...] | None = None
+    """Every tool call whose dialog is open, oldest first; absent when no open dialog belongs to one. A call that leaves this list between frames has had its own dialog answered, which is not the same moment as the last dialog settling."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class UserWaitEndEvent:
+    """The last dialog waiting on a person settled; the turn goes on."""
+    type: Literal["user_wait_end"] = "user_wait_end"
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class ReadyEvent:
     """First frame after startup; transport fields are absent on servers without protocol v2."""
     type: Literal["ready"] = "ready"
@@ -1285,8 +1313,10 @@ class PromptError:
     provider: str | None = None
     model: str | None = None
     http_status: int | None = None
-    code: Literal["cost_cap"] | None = None
-    """`cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request."""
+    code: Literal["cost_cap", "session_busy", "cyber_policy", "model_cooldown", "context_overflow", "no_route"] | None = None
+    """`cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request. `session_busy`: the agent was busy: the prompt was refused, or it waited at least 30 s and another run still held the agent. `cyber_policy`: OpenAI refused the content for cybersecurity risk, or omp held the request after such a refusal; resubmitting the same content is refused again. `model_cooldown`: every model the turn can use is cooling past `retry.maxDelayMs`, so omp sent nothing; retryable after `retryAtMs` (`route` names the cooldown that ends soonest). `context_overflow`: the model the turn chose (`route`) cannot hold its context, compacted or not, so omp sent nothing. `no_route`: no model the turn can use may serve it (each is above the effort cap or held back by the turn) and none is cooling, so omp sent nothing (`route` names the model the turn asked for)."""
+    route: str | None = None
+    retry_at_ms: int | None = None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1678,8 +1708,8 @@ class NegotiateProtocolResult:
 
 @dataclass(slots=True, frozen=True, kw_only=True)
 class LiveConnectResult:
-    voice: str
     sdp_answer: str
+    voice: str | None = None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1711,7 +1741,7 @@ UsageLimitState: TypeAlias = UsageLimitLowPriority | UsageLimitWrapUp
 """Provider-neutral state of an account past its usage limit, discriminated by `stage`."""
 
 
-RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent
+RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent | UserWaitStartEvent | UserWaitEndEvent
 """A session event, discriminated by `type`; `set_event_filter` selects which are sent."""
 
 
@@ -2420,6 +2450,7 @@ def parse_agent_end_event(value: object, path: str = "AgentEndEvent") -> AgentEn
         awaiting_async_work=optional(payload, "awaitingAsyncWork", decode_bool, path),
         telemetry=optional(payload, "telemetry", decode_json_object, path),
         coverage=optional(payload, "coverage", decode_json_object, path),
+        stop=optional(payload, "stop", decode_json_object, path),
     )
 
 
@@ -2570,6 +2601,8 @@ def parse_auto_retry_end_event(value: object, path: str = "AutoRetryEndEvent") -
         success=required(payload, "success", decode_bool, path),
         attempt=required(payload, "attempt", decode_int, path),
         final_error=optional(payload, "finalError", decode_str, path),
+        kind=optional(payload, "kind", decode_str, path),
+        reset_at_ms=optional(payload, "resetAtMs", decode_int, path),
         retry_errors=defaulted(payload, "retryErrors", array(decode_json_object), path, ()),
     )
 
@@ -2717,6 +2750,23 @@ def parse_queue_update_event(value: object, path: str = "QueueUpdateEvent") -> Q
     )
 
 
+def parse_user_wait_start_event(value: object, path: str = "UserWaitStartEvent") -> UserWaitStartEvent:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["user_wait_start"]]', literal(frozenset({"user_wait_start"}))), path)
+    return UserWaitStartEvent(
+        prompt=required(payload, "prompt", decode_str, path),
+        kind=optional(payload, "kind", cast('Decoder[Literal["permission", "question"]]', literal(frozenset({"permission", "question"}))), path),
+        tool_calls=optional(payload, "toolCalls", array(decode_str), path),
+    )
+
+
+def parse_user_wait_end_event(value: object, path: str = "UserWaitEndEvent") -> UserWaitEndEvent:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["user_wait_end"]]', literal(frozenset({"user_wait_end"}))), path)
+    return UserWaitEndEvent(
+    )
+
+
 def parse_ready_event(value: object, path: str = "ReadyEvent") -> ReadyEvent:
     payload = expect_object(value, path)
     required(payload, "type", cast('Decoder[Literal["ready"]]', literal(frozenset({"ready"}))), path)
@@ -2737,7 +2787,9 @@ def parse_prompt_error(value: object, path: str = "PromptError") -> PromptError:
         provider=optional(payload, "provider", decode_str, path),
         model=optional(payload, "model", decode_str, path),
         http_status=optional(payload, "httpStatus", decode_int, path),
-        code=optional(payload, "code", cast('Decoder[Literal["cost_cap"]]', literal(frozenset({"cost_cap"}))), path),
+        code=optional(payload, "code", cast('Decoder[Literal["cost_cap", "session_busy", "cyber_policy", "model_cooldown", "context_overflow", "no_route"]]', literal(frozenset({"cost_cap", "session_busy", "cyber_policy", "model_cooldown", "context_overflow", "no_route"}))), path),
+        route=optional(payload, "route", decode_str, path),
+        retry_at_ms=optional(payload, "retryAtMs", decode_int, path),
     )
 
 
@@ -3186,8 +3238,8 @@ def parse_negotiate_protocol_result(value: object, path: str = "NegotiateProtoco
 def parse_live_connect_result(value: object, path: str = "LiveConnectResult") -> LiveConnectResult:
     payload = expect_object(value, path)
     return LiveConnectResult(
-        voice=required(payload, "voice", decode_str, path),
         sdp_answer=required(payload, "sdpAnswer", decode_str, path),
+        voice=optional(payload, "voice", decode_str, path),
     )
 
 
@@ -3263,6 +3315,8 @@ _RPC_AGENT_EVENT_CASES: Final[dict[str, Decoder[RpcAgentEvent]]] = {
         "thinking_level_changed": parse_thinking_level_changed_event,
         "goal_updated": parse_goal_updated_event,
         "queue_update": parse_queue_update_event,
+        "user_wait_start": parse_user_wait_start_event,
+        "user_wait_end": parse_user_wait_end_event,
 }
 
 
@@ -3322,6 +3376,8 @@ _RPC_NOTIFICATION_CASES: Final[dict[str, Decoder[RpcNotification]]] = {
         "thinking_level_changed": parse_rpc_agent_event,
         "goal_updated": parse_rpc_agent_event,
         "queue_update": parse_rpc_agent_event,
+        "user_wait_start": parse_rpc_agent_event,
+        "user_wait_end": parse_rpc_agent_event,
 }
 
 
@@ -3483,14 +3539,14 @@ class WireClient:
         params["message"] = message
         self._command("steer_subagent", params)
 
-    def live_start(self, *, voice: str | None = None, instructions: str | None = None) -> str:
-        """Start a live voice session bound to this session; returns the voice in use."""
+    def live_start(self, *, voice: str | None = None, instructions: str | None = None) -> str | None:
+        """Start a live voice session bound to this session; returns the voice in use, none with `live.provider: openai`."""
         params: dict[str, object] = {}
         if voice is not None:
             params["voice"] = voice
         if instructions is not None:
             params["instructions"] = instructions
-        return required(expect_object(self._command("live_start", params), "live_start"), "voice", decode_str, "live_start")
+        return optional(expect_object(self._command("live_start", params), "live_start"), "voice", decode_str, "live_start")
 
     def live_connect(self, sdp_offer: str, *, voice: str | None = None, instructions: str | None = None) -> LiveConnectResult:
         """Start a live voice session whose audio runs on a caller-owned WebRTC peer: send its SDP offer, apply the returned answer."""
@@ -3998,6 +4054,14 @@ class WireClient:
         """Subscribe to `queue_update`: Coalesced snapshot of the displayable steering/follow-up queue, sent whenever it changes."""
         return self._listen("queue_update", listener)
 
+    def on_user_wait_start(self, listener: Callable[[UserWaitStartEvent], None]) -> Callable[[], None]:
+        """Subscribe to `user_wait_start`: The session opened a dialog only a person can answer and the turn is held until it settles."""
+        return self._listen("user_wait_start", listener)
+
+    def on_user_wait_end(self, listener: Callable[[UserWaitEndEvent], None]) -> Callable[[], None]:
+        """Subscribe to `user_wait_end`: The last dialog waiting on a person settled; the turn goes on."""
+        return self._listen("user_wait_end", listener)
+
 
 __all__ = [
     "AbortAndRestoreQueueResult",
@@ -4201,6 +4265,8 @@ __all__ = [
     "UsageLimitWrapUp",
     "UserContent",
     "UserMessage",
+    "UserWaitEndEvent",
+    "UserWaitStartEvent",
     "WidgetPlacement",
     "parse_abort_and_restore_queue_result",
     "parse_advisor_cost_changed_event",
@@ -4371,4 +4437,6 @@ __all__ = [
     "parse_usage_limit_wrap_up",
     "parse_user_content",
     "parse_user_message",
+    "parse_user_wait_end_event",
+    "parse_user_wait_start_event",
 ]

@@ -41,7 +41,7 @@ describe("AgentSession prompt admission racing abort", () => {
 		responses: Array<() => MockResponse | Promise<MockResponse>>,
 		textOnly = false,
 		options: {
-			modelRegistry?: Pick<ModelRegistry, "getApiKey">;
+			modelRegistry?: Pick<ModelRegistry, "getApiKey" | "missingKeyMayRecover">;
 			clientBridge?: unknown;
 			extensionRunner?: unknown;
 		} = {},
@@ -388,19 +388,13 @@ describe("AgentSession prompt admission racing abort", () => {
 		await dispatching;
 		await session.waitForIdle();
 		expect(calls).toBe(1);
-		// The admission really enqueued onto the live run: the steer text
-		// sits on the steering queue (the turn's single response ended it
-		// before the next boundary could deliver).
-		// The admission really injected into the owning run: the steer text
-		// lands in the run's message history after its first response.
+		// The admission really injected into the owning run. The run chooses its route (reading the key) before its
+		// first steering poll, so the steer the run went live with is taken by that poll, into the run's one request.
 		const messages = session.agent.state.messages;
-		const firstResponseIndex = messages.findIndex(
-			message => message.role === "assistant" && JSON.stringify(message.content).includes("first turn"),
-		);
 		const steerIndex = messages.findIndex(
 			message => message.role === "user" && JSON.stringify(message.content).includes("steer during dispatch"),
 		);
-		expect(steerIndex).toBeGreaterThan(firstResponseIndex);
+		expect(steerIndex).toBeGreaterThanOrEqual(0);
 	});
 
 	it("refuses a steer whose owning turn settled while the steer's preprocessing ran", async () => {
@@ -459,20 +453,24 @@ describe("AgentSession prompt admission racing abort", () => {
 
 	it("refuses a steer whose owning prompt fails in setup, under an ACP client", async () => {
 		let calls = 0;
-		let apiKeyCalls = 0;
+		let turnOneDone = false;
 		const apiKeyGate = Promise.withResolvers<void>();
 		const secondKeyRequested = Promise.withResolvers<void>();
-		// First call validates turn one; the second gates turn two's fallible
-		// setup and then fails it — the exact window a steer can arrive in
+		// Turn one's key reads (its setup's and its route choice's) validate; turn two's first read gates its
+		// fallible setup and then fails it — the exact window a steer can arrive in
 		// (#promptInFlightCount > 0 with no agent loop owning it yet).
 		const modelRegistry = {
 			getApiKey: async () => {
-				apiKeyCalls++;
-				if (apiKeyCalls === 1) return "test-key";
+				if (!turnOneDone) return "test-key";
 				secondKeyRequested.resolve();
 				await apiKeyGate.promise;
 				return undefined;
 			},
+			// The key is a plain runtime key, not a `!command` or a stored credential, so a
+			// missing one fails setup at once.
+			missingKeyMayRecover: async () => false,
+			// The router reads each candidate's cooldown: none cools here.
+			selectorSuppression: () => undefined,
 		};
 		const { session } = await createSession(
 			[
@@ -493,6 +491,7 @@ describe("AgentSession prompt admission racing abort", () => {
 
 		await session.prompt("turn one");
 		expect(calls).toBe(1);
+		turnOneDone = true;
 
 		const failing = session.prompt("turn two");
 		void failing.catch(() => undefined);
@@ -516,17 +515,18 @@ describe("AgentSession prompt admission racing abort", () => {
 
 	it("refuses the same setup-window steer without an ACP client too", async () => {
 		let calls = 0;
-		let apiKeyCalls = 0;
+		let turnOneDone = false;
 		const apiKeyGate = Promise.withResolvers<void>();
 		const secondKeyRequested = Promise.withResolvers<void>();
 		const modelRegistry = {
 			getApiKey: async () => {
-				apiKeyCalls++;
-				if (apiKeyCalls === 1) return "test-key";
+				if (!turnOneDone) return "test-key";
 				secondKeyRequested.resolve();
 				await apiKeyGate.promise;
 				return undefined;
 			},
+			missingKeyMayRecover: async () => false,
+			selectorSuppression: () => undefined,
 		};
 		const { session } = await createSession(
 			[
@@ -544,6 +544,7 @@ describe("AgentSession prompt admission racing abort", () => {
 		);
 
 		await session.prompt("turn one");
+		turnOneDone = true;
 		const failing = session.prompt("turn two");
 		void failing.catch(() => undefined);
 		await withTimeout(secondKeyRequested.promise, 2_000, "Second prompt never reached key validation");

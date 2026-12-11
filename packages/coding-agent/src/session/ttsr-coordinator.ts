@@ -29,8 +29,9 @@ import ttsrToolReminderTemplate from "../prompts/system/ttsr-tool-reminder.md" w
 import ttsrWarningTemplate from "../prompts/system/ttsr-warning.md" with { type: "text" };
 import type { AgentSessionEvent } from "./agent-session-events";
 import { escapeHarnessTags } from "./harness-tags";
+import type { CustomMessage } from "./messages";
 import type { SessionManager } from "./session-manager";
-import { TtsrToolInspector } from "./ttsr-outputs";
+import { TtsrToolInspector, toolArgumentsText } from "./ttsr-outputs";
 
 type TtsrContinueSkipReason =
 	| "aborted"
@@ -69,6 +70,10 @@ export interface TtsrCoordinatorHost {
 	deliverRuleWarning(content: string, ruleNames: string[]): Promise<void>;
 	/** Changes when the session is replaced; verdicts from an older generation are dropped. */
 	sessionGeneration(): number;
+	/** Stores a message appended to the agent's context without a `message_end`, in emission order. */
+	persistAppendedMessage(message: AgentMessage): void;
+	/** Records that the live context dropped a stored failed turn, so a rebuild drops it too. */
+	recordDroppedTurn(message: AssistantMessage): void;
 }
 
 /** Coordinates TTSR stream matching, interruption, injection, and resume gates. */
@@ -648,10 +653,12 @@ export class TtsrCoordinator {
 		// that emit toolcall_start -> toolcall_end with no intermediate deltas
 		// (Cursor exec synthesis, OpenAI lossy-proxy fallback) leave that buffer
 		// empty, so the finalized arguments must seed the snapshot themselves.
+		// Arguments with no JSON text (a `toJSON` that returns undefined) seed
+		// nothing, as absent ones do.
 		const finalArgs = isFinal ? toolCall?.arguments : undefined;
 		if (finalArgs !== undefined && finalArgs !== null) {
-			const snapshot = typeof finalArgs === "string" ? finalArgs : JSON.stringify(finalArgs);
-			return this.#manager.checkSnapshot(snapshot, matchContext);
+			const snapshot = toolArgumentsText(finalArgs);
+			if (snapshot !== undefined) return this.#manager.checkSnapshot(snapshot, matchContext);
 		}
 		return this.#manager.checkDelta(delta, matchContext, options);
 	}
@@ -720,12 +727,52 @@ export class TtsrCoordinator {
 				this.#abortPending = false;
 				this.#perToolInjections.clear();
 				if (this.#manager?.getSettings().contextMode === "discard") {
-					this.#host.agent.replaceMessages(this.#host.agent.state.messages.slice(0, targetAssistantIndex));
+					// Drop only the interrupted turn: the assistant, its tool results (an orphaned result is a
+					// provider 400), the hook context the loop appends right after them, and the empty aborted
+					// assistant the unwinding run may append. Messages admitted meanwhile (queued follow-ups,
+					// notices) belong to no discarded turn. Any empty aborted assistant qualifies: it carries
+					// nothing to lose.
+					const messages = this.#host.agent.state.messages;
+					const target = messages[targetAssistantIndex];
+					const toolCallIds = new Set<string>();
+					if (target.role === "assistant") {
+						for (const block of target.content) if (block.type === "toolCall") toolCallIds.add(block.id);
+					}
+					let followsDroppedResult = false;
+					const droppedTurns: AgentMessage[] = [];
+					this.#host.agent.replaceMessages(
+						messages.filter((message, index) => {
+							if (index === targetAssistantIndex) {
+								droppedTurns.push(message);
+								return false;
+							}
+							if (message.role === "toolResult") {
+								followsDroppedResult = toolCallIds.has(message.toolCallId);
+								return !followsDroppedResult;
+							}
+							const hookContext =
+								followsDroppedResult && message.role === "developer" && message.attribution === "agent";
+							followsDroppedResult = false;
+							if (hookContext) return false;
+							const emptyAborted =
+								index > targetAssistantIndex &&
+								message.role === "assistant" &&
+								message.stopReason === "aborted" &&
+								message.content.length === 0;
+							if (emptyAborted) droppedTurns.push(message);
+							return !emptyAborted;
+						}),
+					);
+					// No later live request holds a dropped turn and no retry answers it, whatever row the session
+					// stores after it: record the drop, so a rebuild drops the turn too.
+					for (const turn of droppedTurns) {
+						if (turn.role === "assistant") this.#host.recordDroppedTurn(turn);
+					}
 				}
 				const injection = this.#getInjectionContent();
 				if (injection) {
 					const details = { rules: injection.rules.map(rule => rule.name), matched: injection.matched };
-					this.#host.agent.appendMessage({
+					const injected: CustomMessage = {
 						role: "custom",
 						customType: "ttsr-injection",
 						content: injection.content,
@@ -733,15 +780,12 @@ export class TtsrCoordinator {
 						details,
 						attribution: "agent",
 						timestamp: Date.now(),
-					});
-					this.#host.sessionManager.appendCustomMessageEntry(
-						"ttsr-injection",
-						injection.content,
-						false,
-						details,
-						"agent",
-					);
-					this.#markInjected(details.rules);
+					};
+					this.#host.agent.appendMessage(injected);
+					// The session stores it as it stores every input a run takes, with `startedTurn`, and records the
+					// injected rules then.
+					this.#host.persistAppendedMessage(injected);
+					this.#manager?.markInjectedByNames(details.rules);
 				}
 				this.#host.scheduleAgentContinue({
 					source: "ttsr-interrupt",

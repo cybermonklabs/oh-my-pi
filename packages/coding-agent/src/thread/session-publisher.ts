@@ -50,7 +50,6 @@ import type { AgentMessage, AgentTool, QueuedMessageGate } from "@oh-my-pi/pi-ag
 import type { Model } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { Rule } from "../capability/rule";
-import type { OverlayLayers, Settings } from "../config/settings";
 import type { Skill } from "../extensibility/skills";
 import { deobfuscateAssistantContent } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
@@ -63,6 +62,7 @@ import {
 	toRestoredQueuedMessage,
 } from "../session/queued-messages";
 import type { SessionEntry } from "../session/session-entries";
+import { serveSubagentParentInputs } from "../task/persisted-revive";
 import { sessionApprovalGrantKeys } from "../tools/approval-cache";
 import { isRpcProxy, type RpcServe } from "./rpc";
 import {
@@ -73,8 +73,8 @@ import {
 	type SessionMirrorState,
 	type SessionQueuedEntry,
 	type SessionRunState,
-	type SessionSettingsSource,
 	type SessionViewState,
+	sessionSettingsSource,
 	toWireData,
 } from "./session-mirror";
 
@@ -89,6 +89,7 @@ export function captureSessionState(session: AgentSession): SessionMirrorState {
 		streamMessage: read.streamMessage(session),
 		pendingToolCalls: read.pendingToolCalls(session),
 		model: read.model(session),
+		requestedModel: read.requestedModel(session),
 		servingModel: read.servingModel(session),
 		thinkingLevel: read.thinkingLevel(session),
 		sessionFile: read.sessionFile(session),
@@ -155,18 +156,6 @@ function sameItems(a: readonly unknown[] | null, b: readonly unknown[] | null): 
 	if (!a || !b || a.length !== b.length) return false;
 	for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
 	return true;
-}
-
-/** Main-side rebuild recipe of `settings` (see {@link SessionSettingsSource}). */
-function settingsSource(settings: Settings): SessionSettingsSource {
-	const layers: OverlayLayers[] = [];
-	let current: Settings | undefined = settings;
-	while (current && !isRpcProxy(current)) {
-		layers.push(current.overlayLayers());
-		current = current.overlayParent();
-	}
-	layers.reverse();
-	return { base: current ?? null, layers };
 }
 
 /** `entry` as the transcript shows it: model-authored text with secret placeholders restored. */
@@ -517,7 +506,7 @@ export class SessionPublisher {
 				grants: sessionApprovalGrantKeys(session.settings.getAgentDir(), session.sessionManager.getSessionId()),
 			},
 			ephemeralMaxTokensPreservesRequest: session.ephemeralMaxTokensPreservesRequest(),
-			settings: settingsSource(session.settings),
+			settings: sessionSettingsSource(session.settings),
 		};
 	}
 }
@@ -555,6 +544,11 @@ function localModel(session: AgentSession, model: Model): Model {
 export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol> = {
 	prompt: async (publisher, text, options) => settle(publisher, publisher.session.prompt(text, options)),
 	steer: async (publisher, text, images, options) => settle(publisher, publisher.session.steer(text, images, options)),
+	removeQueuedMessage: (publisher, target, queue) => {
+		const removed = publisher.session.removeQueuedMessage(target, queue);
+		publisher.schedule();
+		return removed;
+	},
 	abort: async (publisher, options) => settle(publisher, publisher.session.abort(options)),
 	dispose: async (publisher, options) => settle(publisher, publisher.session.dispose(options)),
 	deliverIrcMessage: async (publisher, msg) => settle(publisher, publisher.session.deliverIrcMessage(msg)),
@@ -626,6 +620,7 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 		publisher.session.exportToHtml(outputPath, useUserThemes),
 	enableIdleMaintenance: (publisher, options) => publisher.session.enableIdleMaintenance(options),
 	refreshIdleMaintenance: publisher => publisher.session.refreshIdleMaintenance(),
+	subagentParentInputs: (publisher, id, descriptors) => serveSubagentParentInputs(publisher.session, id, descriptors),
 };
 
 async function settle<T>(publisher: SessionPublisher, pending: Promise<T>): Promise<T> {

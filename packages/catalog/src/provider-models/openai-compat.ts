@@ -1,4 +1,5 @@
 import { USER_AGENT, getInstallId } from "@oh-my-pi/pi-utils";
+import { nextSlice, parseJsonBytesInSlices, readJsonInSlices, sliceExpired } from "@oh-my-pi/pi-utils/event-loop-slice";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { toClinePassPublicModelId } from "../cline-pass-model-id";
 import {
@@ -16,6 +17,11 @@ import { hasModelScopedEffortLadder, resolveModelPolicy } from "../compat/resolv
 import { compareRevision, parseRevision, revisionAtLeast } from "../compat/revision";
 import { providerEntries, seedModels } from "../compat/providers";
 import { billingVariantPlain, classifyModel, discoveryVocabulary } from "../compat/taxonomy";
+import {
+	resolveAnthropicVendorBaseUrl,
+	resolveOpenAIVendorBaseUrl,
+	withAnthropicVendorTls,
+} from "../compat/vendor-base-url";
 import {
 	DEFAULT_OPENAI_COMPATIBLE_DISCOVERY_TIMEOUT_MS,
 	fetchOpenAICompatibleModels,
@@ -230,8 +236,7 @@ async function fetchCatalogPayload(
 	}
 	const bytes = new Uint8Array(await response.arrayBuffer());
 	const isZstd = bytes.length >= 4 && new DataView(bytes.buffer, bytes.byteOffset).getUint32(0, true) === ZSTD_MAGIC;
-	const text = new TextDecoder().decode(isZstd ? await Bun.zstdDecompress(bytes) : bytes);
-	const payload: unknown = JSON.parse(text);
+	const payload = await parseJsonBytesInSlices(isZstd ? await Bun.zstdDecompress(bytes) : bytes);
 	session.payload = payload;
 	session.etag = response.headers.get("etag");
 	session.hasPayload = true;
@@ -608,7 +613,7 @@ async function fetchOllamaNativeModels(
 	if (!response.ok) {
 		return null;
 	}
-	const payload = (await response.json()) as { models?: Array<{ name?: string; model?: string }> };
+	const payload = (await readJsonInSlices(response)) as { models?: Array<{ name?: string; model?: string }> };
 	const entries = payload.models ?? [];
 	const resolved = await Promise.all(
 		entries.map(async (entry): Promise<ModelSpec<"openai-responses"> | null> => {
@@ -700,7 +705,10 @@ async function fetchOllamaShowMetadata(
 		if (!response.ok) {
 			return undefined;
 		}
-		const payload = (await response.json()) as { capabilities?: unknown; model_info?: Record<string, unknown> };
+		const payload = (await readJsonInSlices(response)) as {
+			capabilities?: unknown;
+			model_info?: Record<string, unknown>;
+		};
 		const capabilities = getOllamaCapabilities(payload.capabilities);
 		const contextWindow = getOllamaContextWindow(payload.model_info);
 		return {
@@ -1047,7 +1055,7 @@ async function fetchUmansModelsInfo(options: {
 		if (!response.ok) {
 			return null;
 		}
-		payload = await response.json();
+		payload = await readJsonInSlices(response);
 	} catch (error) {
 		throw new Error("Failed to fetch Umans models info", { cause: error });
 	}
@@ -1089,14 +1097,20 @@ export interface OpenAIModelManagerConfig {
 }
 
 export function openaiModelManagerOptions(config?: OpenAIModelManagerConfig): ModelManagerOptions<Api> {
+	// `OPENAI_BASE_URL` moves the request; the rows keep the provider's address.
+	const baseUrl = config?.baseUrl ?? OPENAI_API_BASE_URL;
+	const discoveryBaseUrl = resolveOpenAIVendorBaseUrl("openai", baseUrl);
 	const options = createOpenAICompatibleModelManagerOptions({
 		api: "openai-responses",
 		providerId: "openai",
 		defaultBaseUrl: OPENAI_API_BASE_URL,
-		config,
+		config: { ...config, baseUrl: discoveryBaseUrl },
 		requireApiKey: true,
 		filterModel: (_entry, model, references) => isLikelyOpenAIResponsesModelId(model.id, references),
-		mapModel: mapWithBundledReference,
+		mapModel:
+			discoveryBaseUrl === baseUrl
+				? mapWithBundledReference
+				: (entry, defaults, reference) => ({ ...mapWithBundledReference(entry, defaults, reference), baseUrl }),
 	});
 	const fetchDiscovered = options.fetchDynamicModels;
 	if (!fetchDiscovered) return options;
@@ -1703,7 +1717,7 @@ async function fetchDeepinfraModels(options: {
 		if (!response.ok) {
 			return null;
 		}
-		payload = await response.json();
+		payload = await readJsonInSlices(response);
 	} catch {
 		return null;
 	}
@@ -2594,7 +2608,7 @@ async function fetchFireworksServerlessModels(options: {
 		if (!response.ok) return null;
 		let payload: unknown;
 		try {
-			payload = await response.json();
+			payload = await readJsonInSlices(response);
 		} catch {
 			return null;
 		}
@@ -2804,7 +2818,7 @@ async function fetchClinePassLiveCatalog(fetchImpl: FetchImpl): Promise<ClinePas
 			fetchImpl(CLINE_PASS_LIVE_CATALOG_URL, { signal }),
 		);
 		if (!response.ok) return undefined;
-		const payload: unknown = await response.json();
+		const payload: unknown = await readJsonInSlices(response);
 		if (!isRecord(payload) || !Array.isArray(payload.data)) return undefined;
 		const byId = new Map<string, ClinePassLiveCatalogEntry>();
 		const bySlug = new Map<string, ClinePassLiveCatalogEntry>();
@@ -2987,7 +3001,7 @@ async function fetchClinePassModels(
 	if (!response.ok) {
 		throw new Error(`Failed to fetch ClinePass models: HTTP ${response.status}`);
 	}
-	const payload: unknown = await response.json();
+	const payload: unknown = await readJsonInSlices(response);
 	if (!isRecord(payload) || !Array.isArray(payload.clinePass)) {
 		throw new Error("ClinePass model catalog response is missing clinePass");
 	}
@@ -4421,7 +4435,7 @@ export async function fetchLmStudioNativeModelMetadata(
 				headers: { Accept: "application/json", ...options?.headers },
 				signal,
 			});
-			return response.ok ? await response.json() : null;
+			return response.ok ? await readJsonInSlices(response) : null;
 		} catch {
 			return null;
 		}
@@ -6220,7 +6234,7 @@ async function fetchLiteLLMRichEndpoint<TApi extends Api>(
 				: { failure: { endpoint, reason: "http-status", status: response.status } };
 		}
 		try {
-			return { payload: await response.json(), status: response.status };
+			return { payload: await readJsonInSlices(response), status: response.status };
 		} catch (error) {
 			return { failure: { endpoint, reason: "invalid-json", status: response.status, error } };
 		}
@@ -6281,6 +6295,7 @@ async function fetchLiteLLMRichEndpoint<TApi extends Api>(
 	const deduped = new Map<string, LiteLLMRichEndpointModel<TApi>>();
 	const excludedModelIds = new Set<string>();
 	for (const entry of entries) {
+		while (sliceExpired()) await nextSlice();
 		if (isLiteLLMUnusableSentinelPlaceholder(entry)) {
 			continue;
 		}
@@ -7019,8 +7034,10 @@ export function anthropicModelManagerOptions(
 	// bundled Anthropic rows use both `https://api.anthropic.com` and `.../v1`.
 	// Discovery must always hit `/v1/models`, so the `/v1` suffix is enforced on
 	// the discovery URL while model rows keep the provider base (#6563).
+	// `ANTHROPIC_BASE_URL`, or Foundry's address, moves the request as it moves chat's.
 	const baseUrl = normalizeAnthropicBaseUrl(config?.baseUrl, ANTHROPIC_BASE_URL);
-	const discoveryBaseUrl = toAnthropicDiscoveryBaseUrl(baseUrl);
+	const requestBaseUrl = resolveAnthropicVendorBaseUrl("anthropic", baseUrl);
+	const discoveryBaseUrl = toAnthropicDiscoveryBaseUrl(requestBaseUrl);
 	return {
 		providerId: "anthropic",
 		modelsDev: {
@@ -7062,7 +7079,7 @@ export function anthropicModelManagerOptions(
 								baseUrl,
 							};
 						},
-						fetch: config?.fetch,
+						fetch: withAnthropicVendorTls(discoveryFetch(config?.fetch), "anthropic", requestBaseUrl),
 					}) ?? null
 				);
 			},

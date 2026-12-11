@@ -1,8 +1,10 @@
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { Api, FetchImpl, Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { type } from "@oh-my-pi/omptype";
+import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "../providers/openai-vendor-model";
 import type { TranscriptionRequest, TranscriptionResult, TranscriptionSegment, TranscriptionWord } from "./types";
 
 export interface TranscriptionOptions {
@@ -84,6 +86,7 @@ export async function transcribeOpenAI(
 	request: TranscriptionRequest,
 	options: TranscriptionOptions,
 ): Promise<TranscriptionResult> {
+	model = withOpenAIVendorBaseUrl(model);
 	const form = new FormData();
 	const fileName = request.fileName?.trim() || "audio";
 	form.append("file", new File([request.audio], fileName, { type: request.mimeType }));
@@ -96,7 +99,7 @@ export async function transcribeOpenAI(
 		form.append("timestamp_granularities[]", granularity);
 	}
 
-	const fetchImpl = options.fetch ?? fetch;
+	const fetchImpl = vendorRequestFetch(options.fetch, isRedirectedOpenAIModel(model));
 	const response = await withAuth(
 		options.apiKey,
 		async key => {

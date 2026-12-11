@@ -46,11 +46,14 @@ pub type RewriteFn = Box<dyn Fn(&WriteRequest) -> String + Send + Sync>;
 /// post-state) and records every request.
 #[derive(Default)]
 pub struct DiskWriter {
-	pub requests: Mutex<Vec<WriteRequest>>,
+	pub requests:  Mutex<Vec<WriteRequest>>,
 	/// Optional override of the text the writer reports as persisted.
-	pub rewrite:  Option<RewriteFn>,
+	pub rewrite:   Option<RewriteFn>,
 	/// When set, the Nth (0-based) write fails with this message.
-	pub fail_at:  Option<(usize, String)>,
+	pub fail_at:   Option<(usize, String)>,
+	/// When set, the Nth (0-based) write is refused as cancelled, touching
+	/// nothing, as a host writer does once the call's abort signal fired.
+	pub cancel_at: Option<usize>,
 }
 
 #[async_trait]
@@ -61,6 +64,9 @@ impl EditWriter for DiskWriter {
 			requests.push(request.clone());
 			requests.len() - 1
 		};
+		if self.cancel_at == Some(index) {
+			return Err(EditError::Cancelled { written: Vec::new() });
+		}
 		if let Some((at, message)) = &self.fail_at
 			&& *at == index
 		{
@@ -198,11 +204,21 @@ fn substitute_tags(value: &mut Value, tags: &[(String, String)]) {
 	}
 }
 
+/// The fixtures tree. Under cargo the compile-time manifest dir exists at
+/// runtime; under Bazel the compile-time sandbox path is gone, so fall back to
+/// the runfiles-relative layout (test cwd is the workspace runfiles root and
+/// the fixtures ride along as `data`).
+pub fn fixtures_root() -> PathBuf {
+	let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+	if manifest.is_dir() {
+		return manifest;
+	}
+	PathBuf::from("crates/pi-edit/tests/fixtures")
+}
+
 /// Run every case in a fixture file for `default_mode`.
 pub async fn run_fixture(path: impl AsRef<Path>, default_mode: EditMode) {
-	let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-		.join("tests/fixtures")
-		.join(path);
+	let path = fixtures_root().join(path);
 	let text = std::fs::read_to_string(&path)
 		.unwrap_or_else(|e| panic!("read fixture {}: {e}", path.display()));
 	let root: Value = serde_json::from_str(&text)

@@ -112,4 +112,55 @@ describe("streamed tool arguments", () => {
 		expect(callbacks.ends).toEqual([]);
 		expect(callbacks.cancelled.count).toBe(1);
 	});
+	it("opens no argument stream on a turn with toolChoice none", async () => {
+		let opens = 0;
+		const callbacks = { pushes: [] as string[], ends: [] as unknown[], cancelled: { count: 0 } };
+		const baseTool = createStreamingTool(callbacks);
+		const tool: AgentTool = {
+			...baseTool,
+			openArgStream(init) {
+				opens++;
+				return baseTool.openArgStream?.(init);
+			},
+		};
+		const mock = createMockModel({ responses: [{ content: ["finished"] }] });
+		const context: AgentContext = {
+			systemPrompt: [""],
+			messages: [createUserMessage("earlier"), createAssistantMessage([{ type: "text", text: "ok" }], "stop")],
+			tools: [tool],
+		};
+		let calls = 0;
+		const streamFn: typeof mock.stream = (model, callContext, options) => {
+			if (calls++ > 0) return mock.stream(model, callContext, options);
+			const response = new AssistantMessageEventStream();
+			const toolCall = {
+				type: "toolCall" as const,
+				id: "call-none",
+				name: tool.name,
+				arguments: { value: "should-not-stream" },
+			};
+			const partial = createAssistantMessage([toolCall], "toolUse");
+			response.push({ type: "start", partial });
+			response.push({ type: "toolcall_start", contentIndex: 0, partial });
+			response.push({ type: "toolcall_delta", contentIndex: 0, delta: '{"value":"should-not-stream"}', partial });
+			response.push({ type: "toolcall_end", contentIndex: 0, toolCall, partial });
+			response.push({ type: "done", reason: "toolUse", message: partial });
+			return response;
+		};
+		const config: AgentLoopConfig = {
+			model: mock.model,
+			convertToLlm: identityConverter,
+			toolChoice: "none",
+		};
+		const events: AgentEvent[] = [];
+		const run = agentLoop([createUserMessage("wrap up")], context, config, undefined, streamFn);
+		for await (const event of run) events.push(event);
+		await run.result();
+
+		expect(opens).toBe(0);
+		expect(callbacks.pushes).toEqual([]);
+		expect(callbacks.ends).toEqual([]);
+		expect(callbacks.cancelled.count).toBe(0);
+		expect(events.filter(event => event.type === "tool_stream_update")).toEqual([]);
+	});
 });

@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { carriesReasoning } from "@oh-my-pi/pi-catalog/compat/reasoning-carry";
-import type { ResolvedOpenAICompat } from "@oh-my-pi/pi-catalog/types";
+import type { CatalogPolicyInputs, ResolvedOpenAICompat } from "@oh-my-pi/pi-catalog/types";
 import { renderDemotedThinking } from "../dialect/demotion";
 import type {
 	Api,
@@ -14,13 +14,7 @@ import type {
 	ToolResultMessage,
 	UserMessage,
 } from "../types";
-import {
-	isDemotedThinking,
-	kCarriedReasoning,
-	kDemotedThinking,
-	kSyntheticUser,
-	type SyntheticUserCarrier,
-} from "../utils/block-symbols";
+import { kCarriedReasoning, kDemotedThinking, kSyntheticUser, type SyntheticUserCarrier } from "../utils/block-symbols";
 
 const enum ToolCallStatus {
 	/** A tool result has already been emitted for this tool call; later duplicates must be skipped. */
@@ -394,6 +388,26 @@ function isMalformedToolCall(block: { id: string; name: string }, allowedName: R
 }
 
 /**
+ * A tool result the agent loop synthesized for a call that was never invoked
+ * locally — the placeholder that keeps the `tool_use`/`tool_result` pairing
+ * valid when a turn ends before its tools run.
+ *
+ * The shape is produced by `createSyntheticToolResultMessage` in
+ * `@oh-my-pi/pi-agent-core` (`SyntheticToolResultDetails`), which sits above
+ * this package and so cannot be imported here; the agent package carries a
+ * contract test asserting its output satisfies this predicate, so the two
+ * cannot drift apart silently.
+ *
+ * It matters at the wire boundary because such a result carries no tool output
+ * at all: dropping it loses nothing, while replaying it costs a message.
+ */
+export function isSyntheticNotExecutedToolResult(message: ToolResultMessage): boolean {
+	const details: unknown = message.details;
+	if (typeof details !== "object" || details === null) return false;
+	return Reflect.get(details, "__synthetic") === true && Reflect.get(details, "executed") === false;
+}
+
+/**
  * Drop assistant `toolCall` blocks with an empty / whitespace-only `id` or a `name`
  * the target provider cannot declare (see {@link isMalformedToolCallName}),
  * the `toolResult` messages they point at, and any assistant turn that has no
@@ -487,6 +501,33 @@ export function shouldDropTruncatedThinkingOnlyAssistant(msg: AssistantMessage):
 	return isTruncatedStop && !msg.content.some(block => block.type === "toolCall" || block.type === "text");
 }
 
+/** A provider-rejection turn carrying nothing but the error flag: stopReason
+ *  "error" with no text, thinking, or tool calls — e.g. a request the provider
+ *  rejected before any output (an oversized 413 payload). Persisting it writes an
+ *  empty assistant turn that replays on reload and re-sends the rejected context;
+ *  the error is surfaced live (pinned) instead. A turn that streamed partial text,
+ *  reasoning, or tool calls is NOT empty and stays in history. */
+export function isEmptyErrorTurn(message: Pick<AssistantMessage, "stopReason" | "content">): boolean {
+	if (message.stopReason !== "error") return false;
+	return !message.content.some(block => {
+		switch (block.type) {
+			case "text":
+				return block.text.trim().length > 0;
+			case "thinking":
+				return block.thinking.trim().length > 0 || (block.thinkingSignature?.trim().length ?? 0) > 0;
+			case "redactedThinking":
+				return block.data.trim().length > 0;
+			case "toolCall":
+				return true;
+			case "fallback":
+				return false;
+			// Unknown/new block kinds count as content: never silently discard a turn.
+			default:
+				return true;
+		}
+	});
+}
+
 /**
  * Whether `msg` reaches a replay as an assistant turn, so it can be the latest
  * surviving one: {@link sanitizeMalformedToolCalls} drops its malformed tool
@@ -504,6 +545,128 @@ export function isSurvivingAssistant(msg: AssistantMessage, model?: Model): bool
 			? !isMalformedToolCall(block, allowedName, maxLength)
 			: !isTruncatedStop || block.type === "text",
 	);
+}
+
+/**
+ * Whether `model`'s replay keeps `source`'s native Anthropic server-tool
+ * blocks (`anthropicServerTool`): Anthropic requires server-tool calls and
+ * results to be replayed unchanged, and they are meaningful only to the
+ * provider that produced them, so only an Anthropic Messages turn replayed to
+ * the same provider's Anthropic Messages model keeps them; every other target
+ * drops them. Without a target, they are kept.
+ */
+function replaysAnthropicServerTools(source: AssistantMessage, model?: Model): boolean {
+	return (
+		model === undefined ||
+		(isAnthropicMessagesModel(model) && source.api === "anthropic-messages" && source.provider === model.provider)
+	);
+}
+
+/** Request state, beyond its target model, that decides which blocks of a turn the request replays. */
+export interface ReplayRequestState {
+	/** The credential the request authenticates with (`transformMessages`' `targetCredentialId`). */
+	credentialId?: number;
+	/** The newest history rewrite before the turn ({@link latestHistoryRewriteAt}). */
+	historyRewrittenAt?: number;
+}
+
+/** A transcript message as {@link historyRewriteAt} reads it. */
+export interface HistoryRewriteMarker {
+	role: string;
+	historyRewriteAt?: number;
+	prunedAt?: number;
+}
+
+/**
+ * When `message` rewrote the history before it: a rewritten user turn's
+ * `historyRewriteAt`, a pruned tool result's `prunedAt`; `undefined` for every
+ * other message.
+ */
+function historyRewriteAt(message: HistoryRewriteMarker): number | undefined {
+	if (message.role === "user") return message.historyRewriteAt;
+	if (message.role === "toolResult") return message.prunedAt;
+	return undefined;
+}
+
+/** The newest {@link historyRewriteAt} of `messages[0..end)`; `undefined` when none of them rewrote history. */
+export function latestHistoryRewriteAt(messages: readonly HistoryRewriteMarker[], end: number): number | undefined {
+	let latest: number | undefined;
+	for (let index = 0; index < end; index++) {
+		const rewriteAt = historyRewriteAt(messages[index]);
+		if (rewriteAt !== undefined && (latest === undefined || rewriteAt > latest)) latest = rewriteAt;
+	}
+	return latest;
+}
+
+/**
+ * Whether `model`'s request unbinds `turn`'s reasoning (thinking and redacted
+ * thinking). It is bound to the credential that minted it, so a signing
+ * Anthropic target reached with another `credentialId` drops it; unknown
+ * provenance on either side keeps legacy replay for imported and older
+ * sessions. On a prefix-bound target (`thinking.prefixBinding`) it is also
+ * bound to the history before it, so a rewrite of that history at or after
+ * the turn (`historyRewrittenAt`) invalidates it.
+ */
+function unbindsThinking(
+	turn: AssistantMessage,
+	model: Model,
+	credentialId: number | undefined,
+	historyRewrittenAt: number | undefined,
+): boolean {
+	const foreignCredential =
+		isAnthropicMessagesModel(model) &&
+		model.compat.signingEndpoint === true &&
+		turn.credentialId !== undefined &&
+		credentialId !== undefined &&
+		turn.credentialId !== credentialId;
+	return (
+		foreignCredential ||
+		(model.thinking?.prefixBinding === true &&
+			historyRewrittenAt !== undefined &&
+			turn.timestamp <= historyRewrittenAt)
+	);
+}
+
+/**
+ * `msg` without the blocks {@link transformMessages} drops from it for
+ * `model` whatever its position: the tool calls whose id or name
+ * {@link sanitizeMalformedToolCalls} cannot replay, the native server-tool
+ * blocks the target does not read ({@link replaysAnthropicServerTools}), and
+ * the reasoning `request` unbinds ({@link unbindsThinking}); with
+ * credential-shaped tokens redacted when the active policy redacts them
+ * ({@link withCredentialRedaction}). `msg` itself when none of these applies.
+ * The reasoning `dropsForeignThinking` drops for a classifier target is not
+ * removed here; the tokenizer applies that rule when counting.
+ * Pass the target `model` to apply its limits; without one, any
+ * provider-declarable tool name, every server-tool block and all reasoning
+ * survive.
+ */
+export function withoutUnreplayedBlocks(
+	msg: AssistantMessage,
+	model?: Model,
+	request?: ReplayRequestState,
+): AssistantMessage {
+	const turn = isCredentialRedactionActive() ? redactSensitiveCredentialsInAssistant(msg) : msg;
+	const { allowedName, maxLength } = toolCallNameLimits(model);
+	const keepsServerTools = replaysAnthropicServerTools(turn, model);
+	const thinkingBound =
+		model !== undefined && unbindsThinking(turn, model, request?.credentialId, request?.historyRewrittenAt);
+	let content: AssistantMessage["content"] | undefined;
+	for (let index = 0; index < turn.content.length; index++) {
+		const block = turn.content[index];
+		const dropped =
+			block.type === "toolCall"
+				? isMalformedToolCall(block, allowedName, maxLength)
+				: block.type === "anthropicServerTool"
+					? !keepsServerTools
+					: thinkingBound && (block.type === "thinking" || block.type === "redactedThinking");
+		if (dropped) {
+			content ??= turn.content.slice(0, index);
+		} else {
+			content?.push(block);
+		}
+	}
+	return content ? { ...turn, content } : turn;
 }
 
 /** Whether `msg` carries mid-conversation Anthropic request controls (`clearAt`, `effort`, `toolChanges`). */
@@ -585,6 +748,32 @@ export function dropsForeignReasoningPayload(
 	if ((DIRECT_REPLAY_APIS as Partial<Record<Api, boolean>>)[model.api] !== true) return false;
 	if (model.api === "anthropic-messages" && turn.api === "anthropic-messages") return false;
 	return !isSameModelTurn(turn, model);
+}
+
+/**
+ * Whether {@link transformMessages} drops a thinking block of `turn` on its
+ * way to `model` because `model`'s input classifier refuses reasoning quoted
+ * back to it as text (the `classifier-cot-extraction` catalog axis, set for
+ * Claude): Claude refuses a request whose earlier turns carry another model's
+ * reasoning as plain assistant prose (`reasoning_extraction`). Such a target
+ * keeps only its own thinking: every other model's thinking drops, signed or
+ * not, redacted or not, other Claude models included. That model's answers and
+ * tool calls stay. Devin writes this transform's demoted text into the turn's
+ * prompt, so its wire counts here too. A model router (`compat.modelRouter`:
+ * Devin's `adaptive`) names no model, and the model it picks may be Claude, so
+ * it counts as one. Context estimates count a turn's thinking by this same
+ * answer.
+ */
+export function dropsForeignThinking(
+	turn: Pick<AssistantMessage, "provider" | "api" | "model">,
+	model: CatalogPolicyInputs & { compat?: Model["compat"] },
+): boolean {
+	if (model.api !== "devin-agent" && (DIRECT_REPLAY_APIS as Partial<Record<Api, boolean>>)[model.api] !== true) {
+		return false;
+	}
+	if (isSameModelTurn(turn, model)) return false;
+	const routes = model.compat !== undefined && "modelRouter" in model.compat && model.compat.modelRouter === true;
+	return routes || resolveCatalogPolicy(model).classifierCotExtraction === true;
 }
 
 /**
@@ -848,46 +1037,48 @@ function redactSensitiveCredentialsInMessages(messages: Message[]): Message[] {
 			return (changed ? { ...toolResultMsg, content } : toolResultMsg) as Message;
 		}
 
-		if (msg.role === "assistant") {
-			const assistantMsg = msg as AssistantMessage;
-			let changed = false;
-			const content = assistantMsg.content.map((block): AssistantMessage["content"][number] => {
-				if (block.type === "text") {
-					const redacted = redactSensitiveCredentials(block.text);
-					if (redacted !== block.text) {
-						changed = true;
-						return { ...block, text: redacted };
-					}
-				} else if (block.type === "thinking") {
-					const redacted = redactSensitiveCredentials(block.thinking);
-					if (redacted !== block.thinking) {
-						changed = true;
-						return { ...block, thinking: redacted, thinkingSignature: undefined };
-					}
-				} else if (block.type === "toolCall") {
-					if (block.arguments) {
-						const { result: redactedArgs, changed: argsChanged } = redactSensitiveInObject(block.arguments);
-						if (argsChanged) {
-							changed = true;
-							const castArgs =
-								redactedArgs && typeof redactedArgs === "object" && !Array.isArray(redactedArgs)
-									? (redactedArgs as Record<string, unknown>)
-									: undefined;
-							return {
-								...block,
-								arguments: castArgs,
-								thoughtSignature: undefined,
-							} as AssistantMessage["content"][number];
-						}
-					}
-				}
-				return block;
-			});
-			return (changed ? { ...assistantMsg, content } : assistantMsg) as Message;
-		}
+		if (msg.role === "assistant") return redactSensitiveCredentialsInAssistant(msg);
 
 		return msg;
 	});
+}
+
+/** `msg` with its credential-shaped tokens redacted; the caller checks that redaction is active. */
+function redactSensitiveCredentialsInAssistant(msg: AssistantMessage): AssistantMessage {
+	let changed = false;
+	const content = msg.content.map((block): AssistantMessage["content"][number] => {
+		if (block.type === "text") {
+			const redacted = redactSensitiveCredentials(block.text);
+			if (redacted !== block.text) {
+				changed = true;
+				return { ...block, text: redacted };
+			}
+		} else if (block.type === "thinking") {
+			const redacted = redactSensitiveCredentials(block.thinking);
+			if (redacted !== block.thinking) {
+				changed = true;
+				return { ...block, thinking: redacted, thinkingSignature: undefined };
+			}
+		} else if (block.type === "toolCall") {
+			if (block.arguments) {
+				const { result: redactedArgs, changed: argsChanged } = redactSensitiveInObject(block.arguments);
+				if (argsChanged) {
+					changed = true;
+					const castArgs =
+						redactedArgs && typeof redactedArgs === "object" && !Array.isArray(redactedArgs)
+							? (redactedArgs as Record<string, unknown>)
+							: undefined;
+					return {
+						...block,
+						arguments: castArgs,
+						thoughtSignature: undefined,
+					} as AssistantMessage["content"][number];
+				}
+			}
+		}
+		return block;
+	});
+	return changed ? { ...msg, content } : msg;
 }
 
 export function transformMessages<TApi extends Api>(
@@ -919,25 +1110,17 @@ export function transformMessages<TApi extends Api>(
 	const responsesCompositeIdMap = new Map<string, string>();
 
 	const latestSurvivingAssistantIndex = getLatestSurvivingAssistantIndex(messages, model);
-	const invalidBoundThinkingAssistantIndexes = new Set<number>();
+	// The newest history rewrite before each assistant turn, for prefix-bound thinking (`unbindsThinking`).
+	const historyRewrittenAt = new Map<number, number>();
 	if (model.thinking?.prefixBinding) {
 		let latestRewriteAt: number | undefined;
 		for (let index = 0; index < messages.length; index++) {
 			const message = messages[index]!;
-			if (message.role === "user" && message.historyRewriteAt !== undefined) {
-				latestRewriteAt =
-					latestRewriteAt === undefined
-						? message.historyRewriteAt
-						: Math.max(latestRewriteAt, message.historyRewriteAt);
-			} else if (message.role === "toolResult" && message.prunedAt !== undefined) {
-				latestRewriteAt =
-					latestRewriteAt === undefined ? message.prunedAt : Math.max(latestRewriteAt, message.prunedAt);
-			} else if (
-				message.role === "assistant" &&
-				latestRewriteAt !== undefined &&
-				message.timestamp <= latestRewriteAt
-			) {
-				invalidBoundThinkingAssistantIndexes.add(index);
+			const rewriteAt = historyRewriteAt(message);
+			if (rewriteAt !== undefined) {
+				latestRewriteAt = latestRewriteAt === undefined ? rewriteAt : Math.max(latestRewriteAt, rewriteAt);
+			} else if (message.role === "assistant" && latestRewriteAt !== undefined) {
+				historyRewrittenAt.set(index, latestRewriteAt);
 			}
 		}
 	}
@@ -1029,13 +1212,9 @@ export function transformMessages<TApi extends Api>(
 			// conservative direction (degraded reasoning, not broken requests).
 			const isOfficialAnthropicSource = isAnthropicReplay && assistantMsg.provider === "anthropic";
 			const isSigningAnthropicTarget = isAnthropicTarget && model.compat.signingEndpoint;
-			// Signatures and redacted thinking are bound to the credential that minted them.
-			// Unknown provenance preserves legacy replay for imported and older sessions.
-			const foreignCredential =
-				isSigningAnthropicTarget &&
-				assistantMsg.credentialId !== undefined &&
-				targetCredentialId !== undefined &&
-				assistantMsg.credentialId !== targetCredentialId;
+			// Thinking bound to another credential, or to a prefix a history rewrite
+			// invalidated, is dropped.
+			const thinkingBound = unbindsThinking(assistantMsg, model, targetCredentialId, historyRewrittenAt.get(index));
 			const signingAnthropicInvolved = isOfficialAnthropicSource || isSigningAnthropicTarget;
 			// Compatible Anthropic-messages reasoning targets that accept
 			// unsigned thinking natively (Z.AI, DeepSeek, the generic
@@ -1100,10 +1279,11 @@ export function transformMessages<TApi extends Api>(
 				!assistantMsg.content.some(anthropicVisibleThinkingSurvivesReplay);
 
 			const transformedContent = assistantMsg.content.flatMap((block, blockIndex) => {
-				if (foreignCredential && (block.type === "thinking" || block.type === "redactedThinking")) return [];
+				if (thinkingBound && (block.type === "thinking" || block.type === "redactedThinking")) return [];
+				// Another model's thinking, which a classifier target must not get.
 				if (
-					invalidBoundThinkingAssistantIndexes.has(index) &&
-					(block.type === "thinking" || block.type === "redactedThinking")
+					(block.type === "thinking" || block.type === "redactedThinking") &&
+					dropsForeignThinking(assistantMsg, model)
 				) {
 					return [];
 				}
@@ -1200,14 +1380,13 @@ export function transformMessages<TApi extends Api>(
 					// Mark the demoted block (symbol-keyed, never serialized) instead of
 					// baking a separator into its text: the openai-completions flatten —
 					// the one consumer that joins adjacent text blocks into a single
-					// string — inserts a paragraph break after marked blocks, so the
-					// bare Anthropic-dialect output (or any dialect's wrapped output
-					// whose closing tag isn't a natural word boundary) can't glue onto
-					// the following visible-text block, while ordinary adjacent text
-					// blocks stitched from streaming / bridges / imported transcripts
-					// stay byte-identical. A separator baked into the block text would
-					// leak to non-flattening targets: Anthropic/Bedrock reject a
-					// terminal assistant message whose text ends with whitespace.
+					// string — inserts a paragraph break after marked blocks, so a
+					// dialect's wrapped output whose closing tag isn't a natural word
+					// boundary can't glue onto the following visible-text block, while
+					// ordinary adjacent text blocks stitched from streaming / bridges /
+					// imported transcripts stay byte-identical. A separator baked into
+					// the block text would leak to non-flattening targets: Anthropic/Bedrock
+					// reject a terminal assistant message whose text ends with whitespace.
 					return {
 						type: "text" as const,
 						text: renderDemotedThinking(model.id, sanitized.thinking),
@@ -1241,11 +1420,7 @@ export function transformMessages<TApi extends Api>(
 				}
 
 				if (block.type === "anthropicServerTool") {
-					// Anthropic requires native server-tool calls and results to be
-					// replayed unchanged. They are meaningful only to the provider
-					// that produced them; every cross-provider target drops them.
-					if (isAnthropicReplay && assistantMsg.provider === model.provider) return block;
-					return [];
+					return replaysAnthropicServerTools(assistantMsg, model) ? block : [];
 				}
 
 				if (block.type === "fallback") {
@@ -1322,18 +1497,6 @@ export function transformMessages<TApi extends Api>(
 
 				return block;
 			});
-
-			// A demoted-thinking block that survived as the message's final block can
-			// still end with the thinking text's own trailing whitespace (bare
-			// Anthropic-dialect demotion copies it verbatim), and Anthropic rejects a
-			// terminal assistant message whose text ends with trailing whitespace
-			// ("final assistant content cannot end with trailing whitespace").
-			// trimEnd() is safe: demoted text is synthesized context, never
-			// byte-exact replay material.
-			const finalBlock = transformedContent[transformedContent.length - 1];
-			if (finalBlock?.type === "text" && isDemotedThinking(finalBlock)) {
-				transformedContent[transformedContent.length - 1] = { ...finalBlock, text: finalBlock.text.trimEnd() };
-			}
 
 			// Record this turn's tool-call ids into the origin scope. Origin scope
 			// must be complete before dedup reads it: filled here off the SAME
@@ -1557,6 +1720,16 @@ export function transformMessages<TApi extends Api>(
 				// `user` role is mapped to plain user content by every provider, so the
 				// content survives without ever being treated as an instruction the
 				// model should obey.
+				// ...unless there is nothing to preserve. A synthetic not-executed
+				// placeholder carries no tool output: no `tool.execute()` ran, and its
+				// text is a fixed sentence (historically the provider's own error text,
+				// which is how a refused turn got every later turn of the session
+				// refused). Replaying it as a `<stale-tool-result>` user
+				// note re-sends that text on every request and tells the model nothing.
+				// Drop it. This is the one place that catches a live in-memory orphan
+				// too: a long-lived process that never reloads never rebuilds its
+				// context, so a load-time repair alone would not reach it.
+				if (isSyntheticNotExecutedToolResult(msg)) continue;
 				const textParts: string[] = [];
 				for (const part of msg.content) {
 					if (part.type === "text" && part.text.trim() !== "") textParts.push(part.text);

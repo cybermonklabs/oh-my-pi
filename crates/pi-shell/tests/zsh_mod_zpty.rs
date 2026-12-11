@@ -41,13 +41,15 @@ zpty -d x",
 	);
 }
 
-/// `-b`: the read takes what is there (cat has not answered yet).
+/// `-b`: a line read takes what is there and does not wait for more. Here
+/// nothing is there: the test writes nothing, and the command prints only
+/// after 5 s. A read that waited would get `hi` after 5 s; so would a shell
+/// that took 5 s from starting the command to its read.
 #[test]
 fn zsh_mod_zpty_non_blocking_read_takes_what_is_there() {
 	check(
 		"zmodload zsh/zpty
-zpty -b x cat
-zpty -w x hello
+zpty -b x 'sleep 5; print hi'
 zpty -r x line
 print -r -- st=$? ${(q+)line}
 zpty -d x",
@@ -195,6 +197,25 @@ zpty -r t a; zpty -r t b; zpty -r t c; zpty -r t d
 [[ $a == /dev/* && $c == $a ]] && print -r ok ${(q+)b} ${(q+)d}
 zpty -d t",
 		"ok $'stdin-tty\\C-M\\n' $'end\\C-M\\n'\n",
+		"",
+	);
+}
+
+/// A write to a `-b` pty reaches the command; the line it echoes is read
+/// once it is there (`-t`), with a pattern read that waits for the newline.
+/// [`zsh_mod_zpty_non_blocking_read_takes_what_is_there`] writes nothing, and
+/// the other cases write only to a pty made without `-b`.
+#[test]
+fn zsh_mod_zpty_non_blocking_write_reaches_the_command() {
+	check(
+		"zmodload zsh/zpty
+zpty -b x cat
+zpty -w x hello; print w=$?
+for i in {1..100}; do zpty -t x && break; sleep 0.05; done
+zpty -t x && zpty -r x line $'*\\n'
+print -r -- st=$? ${(q+)line}
+zpty -d x",
+		"w=0\nst=0 $'hello\\C-M\\n'\n",
 		"",
 	);
 }

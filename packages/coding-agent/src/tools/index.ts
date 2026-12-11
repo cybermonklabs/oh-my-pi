@@ -14,6 +14,7 @@ import type { ToolPathWithSource } from "../extensibility/custom-tools";
 import type {
 	BeforeSubagentSpawnEvent,
 	BeforeSubagentSpawnEventResult,
+	ExtensionPathEntry,
 	PreparedExtension,
 } from "../extensibility/extensions/types";
 import type { Skill, SkillRediscoveryHost } from "../extensibility/skills";
@@ -33,6 +34,7 @@ import type { AgentRegistryApi } from "../registry/agent-registry";
 import type { ArtifactManagerApi } from "../session/artifacts";
 import type { ClientBridge } from "../session/client-bridge";
 import type { CostGateApi } from "../session/cost-gate";
+import type { CyberPolicyClosureApi } from "../session/cyber-policy-closure";
 import type { CustomMessage } from "../session/messages";
 import type { UsageStatistics } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
@@ -40,6 +42,7 @@ import type { ToolChoiceQueue } from "../session/tool-choice-queue";
 import { TaskTool } from "../task";
 import type { AgentOutputManager } from "../task/output-manager";
 import { type AgentDefinition, canSpawnAtDepth } from "../task/types";
+import type { PerCallModelAdvertisement } from "../task/model-approval";
 import { type StructuredSubagentSchemaMode } from "@oh-my-pi/pi-tui/tools/task";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import type { EventBus } from "../utils/event-bus";
@@ -208,12 +211,20 @@ export interface DeferredDiagnosticsEntry {
 	isStale(): boolean;
 }
 
+/** The exact session alias a provider response was allowed to use before recording its input. */
+export interface AcceptedModelAlias {
+	readonly agent: AgentDefinition;
+	isValid(): boolean;
+}
+
 /** Session context for tool factories */
 export interface ToolSession {
 	/** Current working directory */
 	cwd: string;
 	/** Cost gate of the session tree, forwarded to subagents. */
 	costGate?: CostGateApi;
+	/** Cyber-policy closure of the session tree, forwarded to subagents. */
+	cyberPolicyClosure?: CyberPolicyClosureApi;
 	/** Additional workspace directories beyond cwd (multi-root), forwarded to subagents. */
 	additionalDirectories?: string[];
 	/** Whether UI is available */
@@ -279,12 +290,12 @@ export interface ToolSession {
 	 */
 	activeRules?: readonly Rule[];
 	/**
-	 * Pre-discovered extension source paths. Forwarded to subagents so they
-	 * skip the FS scan but still re-bind extensions to their own session-scoped
-	 * `ExtensionAPI` (cwd, eventBus, runtime). Inline extension factories
-	 * (`<inline-N>`) are NOT included — those are session-local.
+	 * Pre-discovered extension source paths, each with its scope. Forwarded to
+	 * subagents so they skip the FS scan but still re-bind extensions to their own
+	 * session-scoped `ExtensionAPI` (cwd, eventBus, runtime). Inline extension
+	 * factories (`<inline-N>`) are NOT included — those are session-local.
 	 */
-	extensionPaths?: string[];
+	extensionPaths?: ExtensionPathEntry[];
 	/** Imported extension factories safe to rebind in child sessions. */
 	preparedExtensions?: PreparedExtension[];
 	/**
@@ -348,11 +359,24 @@ export interface ToolSession {
 	/** Get session file */
 	getSessionFile: () => string | null;
 	/**
-	 * Owning journal; full SDK managers also supply registered identity and the
-	 * cost ledger (`appendModelUsage`) without changing advisor-local IDs.
+	 * Owning journal; full SDK managers also supply registered identity, the
+	 * cost ledger (`appendModelUsage`) without changing advisor-local IDs, and
+	 * the storage its subagents' transcripts are written to (`getStorage`).
 	 */
 	sessionManager?: Pick<SessionManager, "appendCustomEntry" | "ensureOnDisk" | "flush" | "getBranch" | "getEntries"> &
-		Partial<Pick<SessionManager, "getSessionId" | "getLeafId" | "appendModelUsage" | "getArtifactContent">>;
+		Partial<
+			Pick<
+				SessionManager,
+				| "getSessionId"
+				| "getLeafId"
+				| "appendModelUsage"
+				| "getArtifactContent"
+				| "getStorage"
+				| "getLeftSessionsMark"
+				| "getLeftSessions"
+				| "appendCustomEntriesToSession"
+			>
+		>;
 	/** Get eval kernel owner ID for session-scoped retained-kernel cleanup. */
 	getEvalKernelOwnerId?: () => string | null;
 	/** Current enabled eval prelude definitions. */
@@ -369,6 +393,8 @@ export interface ToolSession {
 	trackEvalExecution?<T>(execution: Promise<T>, abortController: AbortController): Promise<T>;
 	/** Get tool-state session ID (distinct from the owning session for advisors). */
 	getSessionId?: () => string | null;
+	/** Id of the main session a session's spawns join when it holds one other than its own (see `spawnRootSessionId`). */
+	getRootSessionId?: () => string | undefined;
 	/** Get Hindsight runtime state for this agent session. */
 	getHindsightSessionState?: () => HindsightSessionState | undefined;
 	/** Get Mnemopi runtime state for this agent session. */
@@ -381,6 +407,11 @@ export interface ToolSession {
 	getToolByName?: (name: string) => AgentTool | undefined;
 	/** Look up an enabled tool through the eval bridge's normal permission pipeline. */
 	getToolForEvalBridge?: (name: string) => AgentTool | undefined;
+	/**
+	 * Why a call to the tool or `xd://` device `name`, bare or `xd://`-prefixed, is refused: a held settings change
+	 * disabled it while the bound prompt still lists it, until the rebuild. Undefined when calls to it run.
+	 */
+	heldToolRefusal?: (name: string) => string | undefined;
 	/** Current session context for eval-bridged tool execution. */
 	getToolContext?: () => AgentToolContext | undefined;
 	/** Tool names the eval description advertises as callable from cells; frozen with the cached prompt prefix. */
@@ -422,6 +453,8 @@ export interface ToolSession {
 	getSessionSpawns: () => string | null;
 	/** Session-scoped agent definitions (user-tagged model pseudonyms) merged after discovered agents. */
 	getSessionAgents?: () => readonly AgentDefinition[];
+	/** Only the named alias, and only for the originating tool execution's accepted live input. */
+	authorizeModelAliasForToolCall?: (name: string) => AcceptedModelAlias | undefined;
 	/**
 	 * Session agents baked into the current base prompt surface. The task
 	 * description lists these instead of the live set so tagging a model
@@ -429,10 +462,30 @@ export interface ToolSession {
 	 * hidden notice. Absent when the embedder has no base-prompt surface.
 	 */
 	advertisedSessionAgents?: () => readonly AgentDefinition[];
+	/**
+	 * Discovered agents baked into the current base prompt surface, listed by
+	 * the task description instead of the latest scan so a rescan mid-session
+	 * does not mutate the provider tool prefix; the delta rides a hidden notice.
+	 * Undefined when the embedder has no base-prompt surface or the surface
+	 * holds no scan; the description then lists the latest scan.
+	 */
+	advertisedDiscoveredAgents?: () => readonly AgentDefinition[] | undefined;
+	/**
+	 * Per-call model approvals baked into the current base prompt surface,
+	 * listed by the task and eval descriptions instead of the live settings;
+	 * a change rides a hidden notice. Undefined when the embedder has no
+	 * base-prompt surface or per-call models were off at its last rebuild.
+	 */
+	advertisedPerCallModels?: () => PerCallModelAdvertisement | undefined;
 	/** Get resolved model string if explicitly set for this session */
 	getModelString?: () => string | undefined;
-	/** Get the current session model string, regardless of how it was chosen */
+	/** The route serving this session's run: the tools' formats (edit variant, file display) follow it. */
 	getActiveModelString?: () => string | undefined;
+	/**
+	 * What a child that inherits this session's model asks for: the requested model with its `@upstream` pin, then
+	 * the candidates its list gave it. The child's own first run chooses its route among them.
+	 */
+	getRequestedModelPatterns?: () => string[] | undefined;
 	/** Get the current session model object (provider/api capabilities), regardless of how it was chosen. */
 	getActiveModel?: () => Model | undefined;
 	/** Get the session's live per-family service tiers (undefined = none). Source of truth for subagent `tier.subagent: inherit`. */
@@ -673,8 +726,8 @@ export async function resolveBuiltinToolPlan(session: ToolSession, toolNames?: s
 	const allowJs = backends.js;
 	const skipEvalPreflight = session.skipPythonPreflight === true;
 	// Eval tool is enabled if ANY backend is reachable. JS needs no preflight, so
-	// we only probe Python when JS is disabled — otherwise allowEval is
-	// already true and per-backend availability is checked at first invocation.
+	// we only probe Python when JS is disabled — otherwise the eval gate is
+	// already open and per-backend availability is checked at first invocation.
 	let pythonAvailable = true;
 	const evalRequested = requestedTools === undefined || requestedTools.includes("eval");
 	if (!skipEvalPreflight && !allowJs && evalRequested) {
@@ -691,11 +744,6 @@ export async function resolveBuiltinToolPlan(session: ToolSession, toolNames?: s
 			}
 		}
 	}
-
-	const effectivePythonAllowed = allowPython && pythonAvailable;
-	// Eval is exposed whenever any backend is reachable. A backend may be
-	// unreachable, in which case eval dispatches exclusively to the others.
-	const allowEval = effectivePythonAllowed || allowJs;
 
 	// Checkpoint and rewind are a pair: listing one without the other strands
 	// the agent (it can checkpoint but not rewind, or vice versa). Auto-include
@@ -764,7 +812,8 @@ export async function resolveBuiltinToolPlan(session: ToolSession, toolNames?: s
 			}
 		}
 	}
-	const editDisabled = cfgEditMode.get(session.settings) === "none";
+	// Each gate reads its settings when it is asked, so a caller that tracks the reads (`trackSettingsReads`: the
+	// live reconcile) learns which settings gate a tool.
 	const isToolAllowed = (name: string) => {
 		// Never in the default set. Explicitly activatable while goal.enabled and
 		// no goal record exists yet — /guided-goal enables it so the agent can
@@ -778,9 +827,14 @@ export async function resolveBuiltinToolPlan(session: ToolSession, toolNames?: s
 		}
 		if (name === "lsp") return enableLsp && cfgLspEnabled.get(session.settings);
 		// Without an edit tool, bash is the remaining way to modify existing files.
-		if (name === "edit") return !editDisabled;
-		if (name === "bash") return editDisabled || cfgBashEnabled.get(session.settings);
-		if (name === "eval") return allowEval;
+		if (name === "edit") return cfgEditMode.get(session.settings) !== "none";
+		if (name === "bash") return cfgEditMode.get(session.settings) === "none" || cfgBashEnabled.get(session.settings);
+		// Eval is exposed whenever any backend is reachable. A backend may be
+		// unreachable, in which case eval dispatches exclusively to the others.
+		if (name === "eval") {
+			const { python, js } = resolveEvalBackends(session);
+			return (python && pythonAvailable) || js;
+		}
 		if (name === "debug") return cfgDebugEnabled.get(session.settings);
 		if (name === "ida") return cfgIdaAvailable.get(session.settings);
 		if (name === "todo")

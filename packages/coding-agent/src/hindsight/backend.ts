@@ -8,16 +8,18 @@
  */
 
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { logger, prompt } from "@oh-my-pi/pi-utils";
+import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
+import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import { memoryToolRefs } from "../memory-backend/tool-names";
 import type { MemoryBackend, MemoryBackendStartOptions, MemoryPromptPreparation } from "../memory-backend/types";
 import hindsightInstructions from "../prompts/system/hindsight-instructions.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
 import { type BankScope, computeBankScope, type HindsightBankSet } from "./bank";
-import { createHindsightClient } from "./client";
+import { createHindsightClient, hindsightAccountToken, hindsightServer } from "./client";
 import { type HindsightConfig, isHindsightConfigured, loadHindsightConfig } from "./config";
 import { type HindsightMessage, hasSubstantiveContent } from "./content";
+import { sessionDisposalSignal } from "./session-lifetime";
 import { HindsightSessionState } from "./state";
 
 import { cfgMemoryBackend } from "../memory-backend/settings";
@@ -37,9 +39,10 @@ export const hindsightBackend: MemoryBackend = {
 		if (!sessionId) return;
 
 		// Subagents alias the parent's state so recall/retain/reflect tool calls
-		// persist to the same Hindsight bank. Auto-recall and auto-retain stay
-		// with the parent — running them per subagent would double-recall and
-		// pollute the bank with internal exploration transcripts.
+		// persist to the same Hindsight bank. First-turn recall and auto-retain
+		// stay with the parent — running them per subagent would double-recall and
+		// pollute the bank with internal exploration transcripts. A subagent's
+		// compaction recall shares the parent's pause after a failed recall.
 		if (options.taskDepth > 0) {
 			const parent = options.parentHindsightSessionState;
 			if (!parent) return;
@@ -60,7 +63,7 @@ export const hindsightBackend: MemoryBackend = {
 					aliasOf: parent,
 				}),
 			);
-			// Aliases don't run auto-recall/auto-retain, so any pending retain
+			// Aliases run no first-turn recall and no auto-retain, so any pending retain
 			// queue belongs to the previous alias and is safe to drop after a
 			// best-effort flush (`flushRetainQueue` is no-op when empty).
 			await previous?.flushRetainQueue();
@@ -77,7 +80,7 @@ export const hindsightBackend: MemoryBackend = {
 		await installPrimaryState(session, settings, new Set());
 	},
 
-	async buildDeveloperInstructions(_agentDir, _cwd, settings, session): Promise<string | undefined> {
+	async buildDeveloperInstructions(_agentDir, _cwd, settings, session, options): Promise<string | undefined> {
 		const config = loadHindsightConfig(settings);
 		if (!isHindsightConfigured(config)) return undefined;
 
@@ -91,7 +94,7 @@ export const hindsightBackend: MemoryBackend = {
 		// anchored on curated knowledge.
 		const parts = [prompt.render(hindsightInstructions, { toolRefs: memoryToolRefs(session?.getXdevToolEntries()) })];
 		if (mentalModelsSnippet) parts.push(mentalModelsSnippet);
-		if (recallSnippet) parts.push(recallSnippet);
+		if (recallSnippet && !options?.recallDelivered) parts.push(recallSnippet);
 		return parts.join("\n\n");
 	},
 
@@ -99,14 +102,17 @@ export const hindsightBackend: MemoryBackend = {
 		session: AgentSession,
 		promptText: string,
 		signal?: AbortSignal,
+		staged?: boolean,
 	): Promise<MemoryPromptPreparation | undefined> {
 		const state = session.getHindsightSessionState();
 		if (!state) return undefined;
 
-		const preparation = await state.beforeAgentStartPrompt(promptText, signal);
+		const preparation = await state.beforeAgentStartPrompt(promptText, signal, staged);
 		if (!preparation) return undefined;
 		return {
 			context: preparation.context,
+			reused: preparation.reused,
+			canCommit: () => session.getHindsightSessionState() === state && preparation.canCommit?.() !== false,
 			commit: () => session.getHindsightSessionState() === state && preparation.commit(),
 		};
 	},
@@ -218,6 +224,33 @@ async function awaitPrimaryStateRebuild(session: AgentSession): Promise<void> {
 	}
 }
 
+/** Memory state a cwd move starts from; see {@link memoryBeforeCwdMove}. */
+export interface MemoryBeforeCwdMove {
+	/** A memory backend was running, so the move must not take it away. */
+	readonly memoryRan: boolean;
+}
+
+/**
+ * Read whether memory runs before a cwd move reloads settings for its
+ * destination: that reload can already tear the running backend down.
+ * Hindsight and Mnemopi start best-effort and stay off after a failed start;
+ * `local` and `sharpshooter` keep no state to check and count as running.
+ */
+export async function memoryBeforeCwdMove(session: AgentSession): Promise<MemoryBeforeCwdMove> {
+	if (!session.memoryEnabled) return { memoryRan: false };
+	await session.settleMemoryBackend();
+	switch (cfgMemoryBackend.get(session.settings)) {
+		case "off":
+			return { memoryRan: false };
+		case "hindsight":
+			return { memoryRan: session.getHindsightSessionState() !== undefined };
+		case "mnemopi":
+			return { memoryRan: session.getMnemopiSessionState() !== undefined };
+		default:
+			return { memoryRan: true };
+	}
+}
+
 /**
  * Finish the memory rebind that a cwd move started, before the move reports
  * success. The settings reload may already have started a backend switch or a
@@ -229,9 +262,17 @@ async function awaitPrimaryStateRebuild(session: AgentSession): Promise<void> {
  * The rebuild is also requested here rather than only awaited, because the
  * bank scope derives from the cwd itself: a move between projects with
  * identical settings changes no setting, yet must still re-route the bank.
+ *
+ * When Mnemopi does not start in the destination, the move fails only if
+ * memory ran before it (`before`, read by {@link memoryBeforeCwdMove}).
+ * Otherwise the move commits without memory, as startup does, and the
+ * returned warning tells the user memory is off.
  */
-export async function rebindMemoryBackendForCwd(session: AgentSession): Promise<void> {
-	if (!session.memoryEnabled) return;
+export async function rebindMemoryBackendForCwd(
+	session: AgentSession,
+	before: MemoryBeforeCwdMove,
+): Promise<string | undefined> {
+	if (!session.memoryEnabled) return undefined;
 	await session.settleMemoryBackend();
 	// Other backends have no Hindsight rebuild path. Reapply them on an
 	// explicit cwd move, but let an in-flight Hindsight transition finish (or
@@ -245,10 +286,11 @@ export async function rebindMemoryBackendForCwd(session: AgentSession): Promise<
 
 	await awaitPrimaryStateRebuild(session);
 
-	// Startup is best-effort, but a move must not commit an unusable memory backend.
-	if (cfgMemoryBackend.get(session.settings) === "mnemopi" && !session.getMnemopiSessionState()) {
-		throw new Error("Mnemopi backend failed to initialise for the destination cwd.");
-	}
+	if (cfgMemoryBackend.get(session.settings) !== "mnemopi" || session.getMnemopiSessionState()) return undefined;
+	// Startup is best-effort, but a move must not take away memory that ran.
+	if (before.memoryRan) throw new Error("Mnemopi backend failed to initialise for the destination cwd.");
+	// Memory was already off, so the move makes nothing worse.
+	return `Memory is off: Mnemopi did not start in ${shortenPath(session.sessionManager.getCwd())}. The omp log has the cause.`;
 }
 
 /**
@@ -270,7 +312,10 @@ async function installPrimaryState(
 	const config = loadHindsightConfig(settings);
 	if (!isHindsightConfigured(config)) return undefined;
 
-	const client = createHindsightClient(config);
+	// A request this client holds for `/pause` belongs to the session, not to
+	// this state: the bank outlives a rebuild, and a rebuild drains the retain
+	// queue first. Only the session going away ends the wait.
+	const client = createHindsightClient(config, sessionDisposalSignal(session));
 	const scope = computeBankScope(config, session.sessionManager.getCwd());
 
 	// Cleanup any stale state for this session (defensive — prevents leaks
@@ -318,7 +363,10 @@ async function installPrimaryState(
 	// Kick off mental-model bootstrap. Resolves asynchronously; the first
 	// turn races and is covered in `beforeAgentStartPrompt` via
 	// `mentalModelsLoadPromise`. Subsequent turns see the populated cache
-	// because `runMentalModelLoad` calls `refreshBaseSystemPrompt`.
+	// because `runMentalModelLoad` calls `refreshBaseSystemPrompt`; while the
+	// switch or edit that installed this state is held on a bound prompt, or a
+	// resumed process still sends the transcript's stored prompt, that rebuild
+	// joins the withheld change and goes out with it.
 	if (config.mentalModelsEnabled) {
 		state.mentalModelsLoadPromise = state.runMentalModelLoad(scope).catch(err => {
 			logger.debug("Hindsight: mental-model bootstrap failed", { bankId: state.bankId, error: String(err) });
@@ -364,13 +412,14 @@ async function reconcilePrimaryState(session: AgentSession): Promise<boolean> {
 	// A confirmed bank includes its mission metadata, not just its server/id.
 	// Reuse confirmations only while the effective PUT payload is unchanged.
 	const sameBankConfig =
-		current.config.hindsightApiUrl === config.hindsightApiUrl &&
+		hindsightServer(current.config) === hindsightServer(config) &&
 		current.config.bankMission.trim() === config.bankMission.trim() &&
 		(current.config.retainMission?.trim() || "") === (config.retainMission?.trim() || "");
 	const state = await installPrimaryState(session, settings, sameBankConfig ? current.banksSet : new Set());
 	if (!state) return false;
-	// A destination with no recall injection must not reuse the source bank's prompt.
-	await session.refreshBaseSystemPrompt();
+	// The fresh state recalls afresh at the next turn: the old state's recall goes out in no later request, and a
+	// destination with no recall injection must not reuse the source bank's prompt.
+	await session.withdrawMemoryRecall();
 	return true;
 }
 
@@ -378,18 +427,34 @@ async function reconcilePrimaryState(session: AgentSession): Promise<boolean> {
  * Structural compare of two resolved Hindsight configs. Both sides come from
  * `loadHindsightConfig`, so iterating one side's keys covers the whole shape
  * and a newly added config field is picked up without touching this compare.
+ * The server and token compare as a request reaches the server and
+ * authenticates with the token ({@link hindsightServer},
+ * {@link hindsightAccountToken}).
  */
 function hindsightConfigsEqual(a: HindsightConfig, b: HindsightConfig): boolean {
+	if (hindsightServer(a) !== hindsightServer(b) || hindsightAccountToken(a) !== hindsightAccountToken(b)) return false;
 	for (const key of Object.keys(a) as (keyof HindsightConfig)[]) {
+		if (key === "hindsightApiUrl" || key === "hindsightApiToken") continue;
 		const left = a[key];
 		const right = b[key];
 		if (Array.isArray(left) || Array.isArray(right)) {
 			if (!Array.isArray(left) || !Array.isArray(right) || !stringArraysEqual(left, right)) return false;
 			continue;
 		}
+		if (isRecord(left) || isRecord(right)) {
+			if (!isRecord(left) || !isRecord(right) || !recordsEqual(left, right)) return false;
+			continue;
+		}
 		if (left !== right) return false;
 	}
 	return true;
+}
+
+/** Record equality by entries: `loadHindsightConfig` builds a new record on every read. */
+function recordsEqual(a: Readonly<Record<string, unknown>>, b: Readonly<Record<string, unknown>>): boolean {
+	const keys = Object.keys(a);
+	if (keys.length !== Object.keys(b).length) return false;
+	return keys.every(key => Object.hasOwn(b, key) && a[key] === b[key]);
 }
 
 /** Tag-array equality: order matters because we never reorder on the way in. */

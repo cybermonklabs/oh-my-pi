@@ -405,7 +405,7 @@ providers:
          X-Team-Key: "!bw get password omp-team-key"
 ```
 
-Successful command outputs are cached for the process lifetime, and concurrent requests share an in-flight execution. Failures back off for 30 seconds. Refresh callers that request `refreshCommandCredentials` (including the model hub's explicit refresh) and 401 credential recovery invalidate the relevant cached API keys and headers; an ordinary catalog refresh does not. Runtime API-key overrides, including `--api-key`, take precedence over configured credentials.
+Successful command outputs are cached for the process lifetime, and concurrent requests share an in-flight execution. Failures back off for 30 seconds. When a turn's `apiKey` command produces nothing for a provider that requires a key, the turn fails retryably and auto-retry runs the command again once that backoff has passed, up to 3 times per turn (fewer if `retry.maxRetries` is lower); with `retry.maxDelayMs` below 30 seconds the turn ends without retrying. Other requests, such as title or commit-message generation, still fail at once with a missing key. Refresh callers that request `refreshCommandCredentials` (including the model hub's explicit refresh) and 401 credential recovery invalidate the relevant cached API keys and headers; an ordinary catalog refresh does not. Runtime API-key overrides, including `--api-key`, take precedence over configured credentials.
 
 ## Merge and override order
 
@@ -444,6 +444,12 @@ The bundled catalog remains the startup and offline baseline. Startup loads conf
 Remote rows can supply current limits, pricing, modalities, and capability flags for newly added IDs, but they cannot introduce code, arbitrary headers, or an unregistered provider. Providers whose descriptors declare endpoint discovery authoritative use that result for their available chat roster. The shared catalog is not authoritative: it does not remove bundled models when a remote row disappears.
 
 Fresh cached snapshots avoid a network request. If refresh fails, OMP keeps the last usable cached snapshot and marks it stale; without a cache, it falls back to the bundled catalog. Provider discovery state records `source` (`bundled`, `models.dev`, `provider`, or `cache`) and `fetchedAt` so callers can distinguish current remote data from an offline fallback.
+
+When a built-in provider uses a `baseUrl` outside its own catalog endpoints, discovery calls that
+configured endpoint and stores the result under an endpoint-scoped cache key. Its dynamic rows are
+limited to model families the built-in provider owns: an Anthropic entry cannot add a Gemini or GPT
+row, for example. Configure a custom provider with `discovery.type: proxy` or
+`openai-models-list` when an aggregate proxy roster is intentional.
 
 ## Provider and model identity
 
@@ -911,7 +917,8 @@ even when its spec declares `input: [text, image]`; `--json` keeps the declared 
 ## Context promotion
 
 Context promotion switches to an explicitly configured larger-context model before compaction.
-It is attempted on context overflow errors and at pre-prompt or post-turn compaction thresholds.
+It is attempted on context overflow errors and at pre-prompt, mid-turn or post-turn compaction thresholds.
+A promotion at a mid-turn tool-loop boundary ends the run there and goes on in a new run, whose route hook serves the promoted model: a run keeps the route it started with.
 
 Context promotion and [retry model fallback](./non-compaction-retry-policy.md) are independent.
 Turning off **Auto-Promote Context** (`contextPromotion.enabled`) does not disable
@@ -1007,7 +1014,7 @@ Request shaping:
   `false` for other hosts, including custom/local endpoints, xAI, and Copilot. Custom hosts receive
   `auto` for snapcompact frames and computer screenshots unless they opt in with
   `compat.supportsImageDetailOriginal: true`. An explicit `false` also overrides the known-host default.
-- `supportsConfigurationUpdate` — let the Responses API change `reasoning.effort` mid-session through a `configuration_update` input item while the request-level effort stays pinned for prompt caching (GPT-6 Astra). Default: auto (`true` for `gpt-6-astra` on every host, `false` otherwise). Set `false` for custom `openai-responses` / `openai-codex-responses` endpoints that reject the item type with HTTP 400; effort changes are then sent as the top-level `reasoning.effort` and no update items are emitted.
+- `supportsConfigurationUpdate` — let the Responses API change `reasoning.effort` mid-session through a `configuration_update` input item while the request-level effort stays pinned for prompt caching (GPT-6 Astra). Default: auto (`true` for `gpt-6-astra` on every host, `false` otherwise). Only `openai-responses` (outside `pro` reasoning mode) and `openai-codex-responses` act on it (`sendsConfigurationUpdates()`); `azure-openai-responses` always sends each request's own effort, so a thinking level change there changes the cached prompt. Set `false` for custom `openai-responses` / `openai-codex-responses` endpoints that reject the item type with HTTP 400; effort changes are then sent as the top-level `reasoning.effort` and no update items are emitted.
 - `supportsSteering` — let the Codex WebSocket transport send `response.steer`, so a message typed while the model responds joins that response instead of waiting for the next request. Default: auto (`true` for the GPT-6 family). Set `false` for proxies that reject the event.
 - `extraBody` — extra top-level fields merged into every request body (gateway hints, controller selectors, etc.).
 
@@ -1333,7 +1340,8 @@ directory's `models.yml` takes precedence over `models.yaml`.
 
 ## Failure mode
 
-If `models.yml` / `models.yaml` fails schema or validation checks:
+If `models.yml` / `models.yaml` fails to parse or fails schema or validation checks:
 
-- registry keeps operating with built-in models
+- at startup, the registry keeps operating with built-in models
+- on a reload in a running session (for example after a half-saved edit), the registry keeps the last config that loaded, including its providers, overrides and API keys, until the file loads again; deleting the file still drops it
 - error is exposed via `ModelRegistry.getError()` and surfaced in UI/notifications

@@ -1,7 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import * as piUtils from "@oh-my-pi/pi-utils";
 import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 
 const tempDirs: TempDir[] = [];
@@ -46,7 +48,50 @@ async function writeSession(cwd: string, sessionDir: string): Promise<string> {
 	await manager.rewriteEntries();
 	const file = manager.getSessionFile();
 	if (!file) throw new Error("expected a persisted session file");
+	// The writing process is finished: resume opens the file from scratch.
+	await manager.close();
 	return file;
+}
+
+/** Counts whole-text reads, the read a resume parses a session below the streaming threshold from. */
+class CountingFileSessionStorage extends FileSessionStorage {
+	fullReads = 0;
+
+	override readText(filePath: string): Promise<string> {
+		this.fullReads++;
+		return super.readText(filePath);
+	}
+}
+
+/** A session `id` recorded in `cwd`, past the 8 MiB from which a resume streams it. */
+function longTranscript(id: string, cwd: string): string {
+	const timestamp = "2026-11-18T00:00:00.000Z";
+	return [
+		{ type: "session", version: 3, id, timestamp, cwd },
+		{ type: "custom", id: "pad", parentId: null, timestamp, customType: "pad", data: "x".repeat(9 * 1024 * 1024) },
+	]
+		.map(entry => `${JSON.stringify(entry)}\n`)
+		.join("");
+}
+
+/**
+ * File storage on which another writer replaces `file` with `replacement` right before the
+ * second chunked read of it: the read a resume loads from, after the one its header probe made.
+ */
+class ReplacedAfterProbeStorage extends FileSessionStorage {
+	reads = 0;
+
+	constructor(
+		readonly file: string,
+		readonly replacement: string,
+	) {
+		super();
+	}
+
+	override async *readChunks(filePath: string, fromByte?: number): AsyncGenerator<Uint8Array> {
+		if (filePath === this.file && ++this.reads === 2) await Bun.write(filePath, this.replacement);
+		yield* super.readChunks(filePath, fromByte);
+	}
 }
 
 describe("SessionManager cwd adoption on resume", () => {
@@ -164,14 +209,6 @@ describe("SessionManager cwd adoption on resume", () => {
 		const goneProject = makeTempDir("@pi-cwd-gone-");
 		const file = await writeSession(goneProject, store);
 		await removeWithRetries(goneProject);
-		class CountingFileSessionStorage extends FileSessionStorage {
-			fullReads = 0;
-
-			override readText(filePath: string): Promise<string> {
-				this.fullReads++;
-				return super.readText(filePath);
-			}
-		}
 		const storage = new CountingFileSessionStorage();
 
 		const manager = await SessionManager.open(file, undefined, storage, { initialCwd: launch });
@@ -181,5 +218,78 @@ describe("SessionManager cwd adoption on resume", () => {
 		expect(manager.getSessionDir()).toBe(SessionManager.getDefaultSessionDir(launch));
 		expect(manager.getSessionDir()).not.toBe(path.resolve(store));
 		expect(storage.fullReads).toBe(1);
+	});
+	it("resumes a long transcript replaced after its header was probed in the workspace the replacement records", async () => {
+		// If this regresses, a long session another process replaced between the header probe and the
+		// load resumes as the replacement but in the replaced session's project, though the replacement's
+		// own project is gone, so the resume falls back to the launch directory as it does for that file alone.
+		const launch = makeTempDir("@pi-cwd-launch-");
+		const probedProject = makeTempDir("@pi-cwd-probed-");
+		const store = makeTempDir("@pi-cwd-store-");
+		const file = path.join(store, "long.jsonl");
+		await Bun.write(file, longTranscript("probed", probedProject));
+		const storage = new ReplacedAfterProbeStorage(file, longTranscript("replacement", path.join(store, "gone")));
+
+		const manager = await SessionManager.open(file, undefined, storage, {
+			initialCwd: launch,
+			suppressBreadcrumb: true,
+		});
+
+		expect({
+			sessionId: manager.getSessionId(),
+			cwd: manager.getCwd(),
+			sessionDir: manager.getSessionDir(),
+			chunkedReads: storage.reads,
+		}).toEqual({
+			sessionId: "replacement",
+			cwd: path.resolve(launch),
+			sessionDir: SessionManager.getDefaultSessionDir(launch),
+			chunkedReads: 2,
+		});
+		await manager.close();
+	});
+	it("reads an unchanged fail-closed session once to parse and once to confirm it is unchanged", async () => {
+		const project = makeTempDir("@pi-cwd-fail-closed-");
+		const sessionDir = path.join(project, "sessions");
+		const file = await writeSession(project, sessionDir);
+		const storage = new CountingFileSessionStorage();
+
+		const manager = await SessionManager.open(file, undefined, storage, { throwIfMissing: true });
+
+		expect(manager.getSessionFile()).toBe(path.resolve(file));
+		// The confirmation hashes the file's byte stream instead of reading its
+		// text, so only the parse reads the text; a second parse would read it again.
+		expect(storage.fullReads).toBe(1);
+		await manager.close();
+	});
+
+	it("adopts a same-length in-place rewrite made during the cwd probe that kept size, mtime, and inode", async () => {
+		const project = makeTempDir("@pi-cwd-in-place-");
+		const file = await writeSession(project, path.join(project, "sessions"));
+		// Whole-millisecond timestamps survive utimes exactly, so the rewrite below
+		// leaves size, mtime, and inode all equal to what open() first parsed.
+		const stamp = new Date(Math.floor(Date.now() / 1000) * 1000);
+		fs.utimesSync(file, stamp, stamp);
+		const inode = fs.statSync(file).ino;
+		const probe = spyOn(piUtils, "directoryIsEnterable").mockImplementationOnce(async () => {
+			const original = fs.readFileSync(file, "utf8");
+			fs.writeFileSync(file, original.replace('"content":"hello"', '"content":"HELLO"'));
+			fs.utimesSync(file, stamp, stamp);
+			return true;
+		});
+		try {
+			const manager = await SessionManager.open(file, undefined, new FileSessionStorage(), { throwIfMissing: true });
+			expect(probe).toHaveBeenCalledTimes(1);
+			expect(fs.statSync(file).ino).toBe(inode);
+			const turns = manager
+				.getEntries()
+				.flatMap(entry =>
+					entry.type === "message" && entry.message.role === "user" ? [entry.message.content] : [],
+				);
+			expect(turns).toEqual(["HELLO"]);
+			await manager.close();
+		} finally {
+			probe.mockRestore();
+		}
 	});
 });

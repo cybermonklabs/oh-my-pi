@@ -4,8 +4,10 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core/compaction";
 import { logger, setProjectDir } from "@oh-my-pi/pi-utils";
+import { reset as resetCapabilities } from "../capability";
 import { clearClaudePluginRootsCache } from "../discovery/helpers";
-import { rebindMemoryBackendForCwd } from "../hindsight/backend";
+import { loadSlashCommands } from "../extensibility/slash-commands";
+import { memoryBeforeCwdMove, rebindMemoryBackendForCwd } from "../hindsight/backend";
 import { memoryStatsUnavailableMessage, resolveMemoryBackend } from "../memory-backend";
 import { continuesConversation } from "../modes/utils/conversation-position";
 import type { FreshSessionResult, HandoffResult } from "../session/agent-session";
@@ -65,7 +67,8 @@ function formatWorkspaceDirectories(runtime: SlashCommandRuntime, note?: string)
 }
 async function fatalMoveFailure(text: string, runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
 	await runtime.output(text);
-	await runtime.session.dispose();
+	// A failed move ends the session, not the process ({@link AgentSessionDisposeOptions.ownedJobsEnd}).
+	await runtime.session.dispose({ ownedJobsEnd: "stop" });
 	return commandConsumed();
 }
 
@@ -251,7 +254,13 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 				const before = runtime.session.getContextUsage?.();
 				const beforeTokens = before?.tokens;
 				try {
-					await runtime.session.compact(parsed.instructions, parsed.mode ? { mode: parsed.mode } : undefined);
+					// The runtime's origin: `"outside"` when a client or a person typed it over RPC, ACP or print, or
+					// an extension relays a person's command; unset for the session's or an extension's own command.
+					// The TUI's `/compact` runs `handleTui` below, which passes the origin itself.
+					await runtime.session.compact(parsed.instructions, {
+						...(parsed.mode ? { mode: parsed.mode } : {}),
+						origin: runtime.origin,
+					});
 				} catch (err) {
 					// RPC `abort` and ACP `session/cancel` propagate their explicit
 					// USER_INTERRUPT_LABEL through the compaction abort signal. The client
@@ -315,7 +324,8 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 				ctx.runYieldCompaction();
 				return;
 			}
-			await ctx.handleCompactCommand(parsed.instructions, parsed.mode);
+			// A person's `/compact`: input from outside the session.
+			await ctx.handleCompactCommand(parsed.instructions, parsed.mode, undefined, { origin: "outside" });
 		},
 	},
 	{
@@ -368,7 +378,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			const runHandoff = async (): Promise<void> => {
 				let result: HandoffResult | undefined;
 				try {
-					result = await runtime.session.handoff(command.args || undefined);
+					result = await runtime.session.handoff(command.args || undefined, { origin: runtime.origin });
 				} catch (err) {
 					const message = errorMessage(err);
 					// A user interrupt (ACP `session/cancel`, TUI Esc) already settled the
@@ -631,7 +641,8 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 				case "clear":
 				case "reset": {
 					await backend.clear(runtime.settings.getAgentDir(), runtime.cwd, runtime.session);
-					await runtime.session.refreshBaseSystemPrompt();
+					// The cleared recall must not go out again in a request whose context lost it.
+					await runtime.session.withdrawMemoryRecall();
 					await runtime.output("Memory cleared.");
 					return commandConsumed();
 				}
@@ -802,6 +813,9 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			} catch (err) {
 				return usage(`Worktree creation failed: ${errorMessage(err)}`, runtime);
 			}
+			for (const note of worktree.notes ?? []) {
+				await runtime.output(`Note: ${note}`);
+			}
 			const failure = await relocateHeadlessSession(runtime, worktree.path);
 			if (failure) return failure;
 			const cleanup = await cleanSourceCheckoutIfConfigured(sourceCwd, runtime.settings);
@@ -906,13 +920,27 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 ];
 async function rescopeHeadlessToCwd(runtime: SlashCommandRuntime, cwd: string): Promise<void> {
 	setProjectDir(cwd);
+	// Read before the reload, whose memory scope hooks can already tear the running backend down.
+	const memoryBefore = await memoryBeforeCwdMove(runtime.session);
 	await runtime.settings.reloadForCwd(cwd);
-	await rebindMemoryBackendForCwd(runtime.session);
+	const memoryWarning = await rebindMemoryBackendForCwd(runtime.session, memoryBefore);
+	if (memoryWarning) await runtime.output(memoryWarning);
 	clearClaudePluginRootsCache();
 	const src = discoverTitleSystemPromptFile(cwd);
 	const p = await resolvePromptInput(src, "title system prompt");
 	runtime.session.setTitleSystemPrompt(p);
-	await runtime.session.refreshSkillsAndCommands();
+	resetCapabilities();
+	// Slash commands only — no `refreshSkillsAndCommands()` here:
+	// `runtime.reloadPlugins()` below refreshes skills in every implementation
+	// (RPC `reloadPluginState`, ACP `#reloadPluginState`, TUI
+	// `reloadTuiPluginState`), and `refreshSkills` emits `resources_discover`
+	// (reason "reload") — refreshing skills here too ran every reload handler
+	// twice per `/move`.
+	const cmds = await loadSlashCommands({
+		cwd,
+		extensionRoots: runtime.session.effectiveExtensionRoots,
+	});
+	runtime.session.setSlashCommands(cmds);
 	await runtime.refreshCommands?.();
 	await runtime.reloadPlugins();
 }

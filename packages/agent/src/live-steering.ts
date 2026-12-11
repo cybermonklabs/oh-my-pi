@@ -9,7 +9,12 @@
  */
 import type { LiveSteerClaim, LiveSteering, UserMessage } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
-import type { AgentMessage } from "./types";
+import type { AgentMessage, InputMessageReplacements } from "./types";
+
+interface PreparedLiveSteering {
+	messages: UserMessage[];
+	replacements?: InputMessageReplacements;
+}
 
 /** Steering-queue access for one provider call, supplied by the agent loop. */
 export interface LiveSteeringQueue {
@@ -17,17 +22,21 @@ export interface LiveSteeringQueue {
 	wait(signal: AbortSignal): Promise<void>;
 	/** Dequeues the next steering batch. */
 	take(signal: AbortSignal): Promise<AgentMessage[]>;
+	/** Marks the original messages sent, independently of acknowledgment. */
+	onSent?(messages: readonly AgentMessage[]): void;
 	/**
 	 * Provider view of `messages` appended to the in-flight call's context, or
 	 * `undefined` when that view is not purely user messages.
 	 */
-	toProvider(messages: AgentMessage[], signal: AbortSignal): Promise<UserMessage[] | undefined>;
+	toProvider(messages: AgentMessage[], signal: AbortSignal): Promise<PreparedLiveSteering | undefined>;
 }
 
 /** One provider call's {@link LiveSteering} source. */
 export class LiveSteeringChannel implements LiveSteering {
 	/** Steering the provider delivered into the in-flight response, in queue order. */
 	readonly accepted: AgentMessage[] = [];
+	/** Exact companion edits included in accepted claims; rejected claims leave these untouched. */
+	acceptedReplacements?: Map<AgentMessage, readonly AgentMessage[]>;
 	/** Steering taken from the queue but not delivered; always queued after {@link accepted}. */
 	readonly deferred: AgentMessage[] = [];
 	readonly #queue: LiveSteeringQueue;
@@ -59,25 +68,30 @@ export class LiveSteeringChannel implements LiveSteering {
 			return undefined;
 		}
 		if (messages.length === 0) return undefined;
-		let providerMessages: UserMessage[] | undefined;
+		let provider: PreparedLiveSteering | undefined;
 		try {
-			providerMessages = await this.#queue.toProvider(messages, signal);
+			provider = await this.#queue.toProvider(messages, signal);
 		} catch (error) {
 			logger.debug("Live steering conversion failed", {
 				error: error instanceof Error ? error.message : String(error),
 			});
 		}
-		if (!providerMessages) {
+		if (!provider) {
 			this.deferred.push(...messages);
 			return undefined;
 		}
 		let settled = false;
 		return {
-			messages: providerMessages,
+			messages: provider.messages,
+			markSent: () => this.#queue.onSent?.(messages),
 			accept: () => {
 				if (settled) return;
 				settled = true;
 				this.accepted.push(...messages);
+				if (provider.replacements) {
+					const accepted = (this.acceptedReplacements ??= new Map());
+					for (const [original, replacement] of provider.replacements) accepted.set(original, replacement);
+				}
 			},
 			reject: () => {
 				if (settled) return;

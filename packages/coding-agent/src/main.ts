@@ -34,6 +34,7 @@ import {
 	validateGoalStartup,
 	validateRestoreLaunch,
 	validateRestorePrompt,
+	validateSessionIdLaunch,
 	validateToolNames,
 } from "./cli/args";
 import { applyExtensionFlags, type ExtensionFlagSink } from "./cli/extension-flags";
@@ -119,17 +120,28 @@ import {
 	persistForeignSession,
 } from "./session/foreign-session-import";
 import type { ForeignSessionInfo, ForeignSessionSource, ForeignSessionStore } from "./session/foreign-session-store";
+import { WHOLE_SESSION_ID_RE } from "./session/session-id-format";
 import {
 	findSessionContinuation,
+	findUnlistedSessionContinuation,
 	type PickerListing,
 	readSessionInfo,
+	type ResumeTarget,
 	resolveResumeTarget,
 	resolveResumableSession,
 	type SessionContinuation,
 	type SessionInfo,
 } from "./session/session-listing";
-import { ForkSourceNotFoundError, SessionManager, SessionMoveRefusedError } from "./session/session-manager";
-import { forkIfMovedAway } from "./session/session-transfer";
+import {
+	ForkSourceNotFoundError,
+	isSessionExclusive,
+	SessionManager,
+	SessionMoveRefusedError,
+} from "./session/session-manager";
+import { defaultSessionStorage, type SessionClaimHolder, setDefaultSessionStorage } from "./session/session-storage";
+import { resolveSessionStorage, SessionStorageConfigError } from "./session/session-storage-config";
+import { forkIfMovedAway, lastSessionTransfer } from "./session/session-transfer";
+import { SESSION_OPEN_CLAIM_WAIT_MS } from "./session/sql-session-storage";
 import { shouldShowStartupSplash } from "./startup-splash";
 import {
 	discoverSystemPromptOverride,
@@ -161,6 +173,7 @@ import {
 	cfgAutoResume,
 	cfgColorBlindMode,
 	cfgComposerShape,
+	cfgDisplayReduceMotion,
 	cfgImagesAutoResize,
 	cfgMarketplaceAutoUpdate,
 	cfgSetupVersion,
@@ -202,7 +215,12 @@ import { cfgTaskAgentIdleTtlMs } from "./task/settings";
 import { cfgSkillsIncludeSkills } from "./extensibility/settings";
 import { cfgWorkspaceAdditionalDirectories } from "./session/context-settings";
 
-type RunAcpMode = (createSession: AcpSessionFactory) => Promise<never>;
+type RunAcpMode = (
+	createSession: AcpSessionFactory,
+	initialSession?: AgentSession,
+	/** `persistSessions: false` under --no-session (AcpAgentOptions in modes/acp/acp-agent.ts). */
+	options?: { persistSessions?: boolean },
+) => Promise<never>;
 type RunPrintMode = (session: AgentSession, options: PrintModeOptions) => Promise<number>;
 type RunRpcMode = (session: AgentSession, options?: RpcModeOptions) => Promise<never>;
 
@@ -218,15 +236,19 @@ type SessionPicker = (
 
 /** Resume/import-only graph boundary; ordinary launches never construct a picker. */
 async function loadSessionPicker(init?: { foreign?: boolean }): Promise<SessionPicker> {
-	const [{ selectSession }, { HistoryStorage }, { loadPinnedSessionIds, setSessionPinned }, { FileSessionStorage }] =
-		await Promise.all([
-			import("@oh-my-pi/pi-tui/apps/session-picker"),
-			import("./session/history-storage"),
-			import("./session/session-pins"),
-			import("./session/session-storage"),
-		]);
+	const [
+		{ selectSession },
+		{ HistoryStorage },
+		{ loadPinnedSessionIds, setSessionPinned },
+		{ defaultSessionStorage },
+	] = await Promise.all([
+		import("@oh-my-pi/pi-tui/apps/session-picker"),
+		import("./session/history-storage"),
+		import("./session/session-pins"),
+		import("./session/session-storage"),
+	]);
 	return (sessions, options) => {
-		const storage = new FileSessionStorage();
+		const storage = defaultSessionStorage();
 		// The picker runs before interactive mode loads the user's keymap, and its pin keys are remappable.
 		KeybindingsManager.create();
 		return selectSession(sessions, options, {
@@ -303,20 +325,24 @@ function applyProtocolDefaults(host: ProtocolHost, targetSettings: Settings = se
 	}
 }
 
+// From `createSessionManager` on, a launch may hold its session's lease (SQL storage). Its exits go through
+// `postmortem.exitAfterCleanup`, whose cleanup gives the lease back before the process ends, and never through a
+// bare `process.exit`, which starts that cleanup without waiting for it and leaves the row until it expires.
+
 /** `--no-ui` only applies to RPC modes; reject it elsewhere (exit 1). */
-function rejectNoUiWithoutRpc(args: Pick<Args, "noUi" | "mode">): void {
+async function rejectNoUiWithoutRpc(args: Pick<Args, "noUi" | "mode">): Promise<void> {
 	if (!args.noUi || args.mode === "rpc" || args.mode === "rpc-ui") return;
 	process.stderr.write(`${chalk.red("Error: --no-ui requires --mode rpc or --mode rpc-ui")}\n`);
-	process.exit(1);
+	await postmortem.exitAfterCleanup(1);
 }
 
 /** Fail an interactive launch whose stdin is not a terminal: the TUI cannot run there. */
-function exitWithoutTerminal(): never {
+function exitWithoutTerminal(): Promise<never> {
 	process.stderr.write(
 		`${chalk.red("Error: interactive mode requires a terminal, but stdin is not a TTY.")}\n` +
 			`Pass a prompt (\`${APP_NAME} -p "…"\`), pipe one on stdin, or use \`--mode rpc\`.\n`,
 	);
-	process.exit(2);
+	return postmortem.exitAfterCleanup(2);
 }
 
 /** Reads a non-TTY stdin stream as prompt text. */
@@ -480,10 +506,10 @@ export async function submitInteractiveInput(
 				display: input.display ?? false,
 				attribution: "agent" as const,
 			};
-			input.dispatched = await session.promptCustomMessage(message, { streamingBehavior });
+			input.dispatched = await session.promptCustomMessage(message, { streamingBehavior, origin: input.origin });
 		} else if (input.resume) {
 			// No queue intent: a continue shortcut interrupts a running turn instead.
-			await session.resume();
+			await session.resume({ origin: input.origin });
 		} else if (isKnownSkillCommand(skillHost, input.text)) {
 			// Resubmitted skill text must dispatch through the skill path, or the
 			// model receives a literal `/skill:` token.
@@ -493,6 +519,7 @@ export async function submitInteractiveInput(
 				optimistic: true,
 				propagateErrors: true,
 				followUps: input.followUps,
+				origin: input.origin,
 			});
 		} else {
 			let forwarded = false;
@@ -501,6 +528,7 @@ export async function submitInteractiveInput(
 					images: input.images,
 					streamingBehavior,
 					followUps: input.followUps,
+					origin: input.origin,
 				});
 			} catch (error: unknown) {
 				mode.showError(error instanceof Error ? error.message : "Unknown error occurred");
@@ -534,7 +562,7 @@ export interface AcpSessionFactoryOptions {
 	sessionDir?: string;
 	authStorage: AuthStorage;
 	modelRegistry: ModelRegistry;
-	parsedArgs: Pick<Args, "apiKey" | "trustedExtensions" | "tools" | "invalidFlagValues">;
+	parsedArgs: Pick<Args, "apiKey" | "trustedExtensions" | "tools" | "invalidFlagValues" | "noSession">;
 	rawArgs: string[];
 	createSession: (options: CreateAgentSessionOptions) => Promise<CreateAgentSessionResult>;
 }
@@ -572,7 +600,14 @@ async function loadTrustedSessionExtensions(
 export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSessionFactory {
 	return async (cwd, factoryOptions) => {
 		const nextSettings = await args.settings.cloneForCwd(cwd);
-		const nextSessionManager = SessionManager.create(cwd, args.sessionDir);
+		// --no-session keeps every session in memory, as the launch's own session does
+		// (createSessionManager): a session/new writes nothing to the store. session/list,
+		// session/load, session/resume, session/fork and omp's _omp/ listing methods read the
+		// store, so the agent neither advertises nor serves them then (runAcpMode's
+		// persistSessions: false, below).
+		const nextSessionManager = args.parsedArgs.noSession
+			? SessionManager.inMemory(cwd)
+			: SessionManager.create(cwd, args.sessionDir);
 		const agentId = `acp:${nextSessionManager.getSessionId()}`;
 		// `baseOptions.titleSystemPrompt` is resolved from the launch cwd; an ACP
 		// host can open `session/new` for any client-supplied workspace, so
@@ -627,8 +662,9 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 			args.rawArgs,
 		);
 		const effectiveArgs = reparsedArgs ?? args.parsedArgs;
+		// The ACP server goes on serving its other sessions ({@link AgentSessionDisposeOptions.ownedJobsEnd}).
 		if (effectiveArgs.invalidFlagValues.length > 0) {
-			await nextSession.dispose();
+			await nextSession.dispose({ ownedJobsEnd: "stop" });
 			throw new CliUsageError(effectiveArgs.invalidFlagValues.join("\n"));
 		}
 		const requestedTools = reparsedArgs?.tools ?? args.parsedArgs.tools;
@@ -636,7 +672,7 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 			try {
 				validateToolNames(requestedTools, nextSession.getAllToolNames());
 			} catch (error) {
-				await nextSession.dispose();
+				await nextSession.dispose({ ownedJobsEnd: "stop" });
 				throw error;
 			}
 		}
@@ -852,7 +888,7 @@ async function runInteractiveMode(
 			// before this dispatch runs (the composer accepts input as soon as the
 			// first turn starts): the CLI message queues into that turn instead of
 			// dying with AgentBusyError.
-			await session.prompt(initialMessage, { images: initialImages, streamingBehavior: "steer" });
+			await session.prompt(initialMessage, { images: initialImages, streamingBehavior: "steer", origin: "outside" });
 		} catch (error: unknown) {
 			const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
 			mode.showError(errorMessage);
@@ -861,7 +897,7 @@ async function runInteractiveMode(
 
 	for (const message of initialMessages) {
 		try {
-			await session.prompt(message, { streamingBehavior: "steer" });
+			await session.prompt(message, { streamingBehavior: "steer", origin: "outside" });
 		} catch (error: unknown) {
 			const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
 			mode.showError(errorMessage);
@@ -875,7 +911,11 @@ async function runInteractiveMode(
 	}
 }
 
-type SessionPromptResult = "accepted" | "declined" | "unavailable";
+/**
+ * `"keep"`: open the session where it is stored, with the launch directory as
+ * its working directory, as `--resume <path>` does.
+ */
+type SessionPromptResult = "accepted" | "declined" | "unavailable" | "keep";
 
 type SessionPrompt = (session: SessionInfo) => Promise<SessionPromptResult>;
 
@@ -896,6 +936,11 @@ async function promptMoveSession(session: SessionInfo): Promise<SessionPromptRes
 	}
 }
 
+/** Protocol modes (`rpc`, `rpc-ui`, `acp`) own stdin and stdout, so they never ask. */
+async function keepSessionInPlace(): Promise<SessionPromptResult> {
+	return "keep";
+}
+
 /**
  * Friendly CLI failure raised by {@link createSessionManager} when the user's
  * session-resolution flags (`--resume`/`--fork`/missing-directory move prompts)
@@ -912,12 +957,12 @@ export class SessionResolutionError extends Error {
 	}
 }
 
-function exitForSessionResolutionError(error: SessionResolutionError): never {
+function exitForSessionResolutionError(error: SessionResolutionError): Promise<never> {
 	process.stderr.write(`${chalk.red(`Error: ${error.message}`)}\n`);
 	if (error.hint) {
 		process.stderr.write(`${chalk.dim(error.hint)}\n`);
 	}
-	process.exit(1);
+	return postmortem.exitAfterCleanup(1);
 }
 
 function resolveForeignSessionSource(
@@ -944,6 +989,7 @@ function isForeignSessionImport(parsed: Pick<Args, "fromClaude" | "fromCodex">):
 type MissingCwdMoveResult =
 	| { status: "not-needed" }
 	| { status: "declined" }
+	| { status: "kept" }
 	| { status: "moved"; manager: SessionManager };
 
 async function moveMissingCwdSessionIfNeeded(
@@ -961,6 +1007,9 @@ async function moveMissingCwdSessionIfNeeded(
 	// A removed worktree of this checkout's repository: its session belongs here, no question to ask.
 	if (!(await SessionManager.isFromRemovedWorktree(session, cwd, sessionDir))) {
 		const movePromptResult = await askToMoveSession(session);
+		if (movePromptResult === "keep") {
+			return { status: "kept" };
+		}
 		if (movePromptResult === "unavailable") {
 			throw new SessionResolutionError(
 				`Session "${sessionArg}" belongs to a directory that no longer exists (${sourceCwd}); run interactively to move it into the current project.`,
@@ -1249,6 +1298,122 @@ export function normalizeContinueSessionArgs(parsed: Args, rawArgs?: readonly st
 const SESSION_NOT_FOUND_HINT =
 	"Run `omp --resume` without an argument to pick from recent sessions, or `omp` to start a new one.";
 
+/**
+ * Open the session a resume key resolved to, as `--resume <key>` does: report a newer copy of its
+ * conversation, offer to move a session whose recorded directory is gone, fork a copy whose
+ * conversation moved to another machine (except under `OMP_SESSION_EXCLUSIVE=1`), and claim the
+ * opened session ({@link claimOpenedSession}). A launch-directory resume skips the directory move,
+ * not the ownership check. Returns `undefined` when the user declines the move.
+ */
+async function openResumeTarget(
+	sessionArg: string,
+	target: ResumeTarget,
+	cwd: string,
+	sessionDir: string | undefined,
+	askToMoveSession: SessionPrompt,
+	onSessionContinuation: ((continuation: SessionContinuation) => void) | undefined,
+	resumeInCwd = false,
+): Promise<SessionManager | undefined> {
+	const { session, continuation } = target;
+	if (continuation) onSessionContinuation?.(continuation);
+	if (!resumeInCwd) {
+		const moveResult = await moveMissingCwdSessionIfNeeded(sessionArg, session, cwd, sessionDir, askToMoveSession);
+		if (moveResult.status === "moved") {
+			return await claimOpenedSession(await forkIfMovedAwayUnlessExclusive(moveResult.manager, sessionDir));
+		}
+		if (moveResult.status === "declined") {
+			return undefined;
+		}
+	}
+	return await claimOpenedSession(
+		await forkIfMovedAwayUnlessExclusive(await SessionManager.open(session.path, sessionDir), sessionDir),
+	);
+}
+
+function sessionOpenElsewhereError(sessionId: string): SessionResolutionError {
+	return new SessionResolutionError(
+		`Session "${sessionId}" is open in another running omp process. Stop that process, then run this command again to resume it.`,
+	);
+}
+
+/**
+ * `--session-id <id>`: resume the stored session that holds exactly this id, as `--resume <id>`
+ * opens it, else start a new session under the id. Refused while another live omp process owns
+ * the session: this process would then write its turns to a new sibling session under another
+ * id (or, under `OMP_SESSION_EXCLUSIVE=1`, stop at its first write), and the id the launcher
+ * recorded would no longer name the conversation.
+ *
+ * The id is found by the file name that records it, so no other session is read. The first lookup
+ * reads the store's index as the store loaded it when it opened. The check made once the id is
+ * claimed refreshes the index once, so it finds a session another launch stored in between, and
+ * the session it finds is the one resumed.
+ */
+async function openOrCreateSessionById(
+	sessionId: string,
+	cwd: string,
+	sessionDir: string | undefined,
+	askToMoveSession: SessionPrompt,
+	onSessionContinuation: ((continuation: SessionContinuation) => void) | undefined,
+): Promise<SessionManager | undefined> {
+	// The session `--resume <id>` opens for a whole id: exactly that session, in the same scopes and
+	// storage, with no continuation followed; else a file named for the id that no longer holds it,
+	// through the copy that continues it. `refresh` refreshes the store's index first; the
+	// continuation step reads the index as the lookup left it.
+	const findHolder = async (refresh: boolean): Promise<ResumeTarget | undefined> => {
+		const match = await resolveResumableSession(sessionId, cwd, sessionDir, defaultSessionStorage(), {
+			exactId: true,
+			refresh,
+		});
+		if (match) return match;
+		const continuation = await findUnlistedSessionContinuation(sessionId, cwd, sessionDir, {
+			exactId: true,
+			refresh: false,
+		});
+		return continuation ? { session: continuation.session, continuation } : undefined;
+	};
+	let target = await findHolder(false);
+	if (!target) {
+		let held: ResumeTarget | undefined;
+		const creation = await SessionManager.createWithSessionId(cwd, sessionDir, sessionId, async () => {
+			held = await findHolder(true);
+			return held !== undefined;
+		});
+		if (creation.status === "created") return creation.manager;
+		if (creation.status === "owned-elsewhere") throw sessionOpenElsewhereError(sessionId);
+		// Another launch stored the session between the lookup and the claim: resume what the check found.
+		target = held;
+		if (!target) {
+			throw new SessionResolutionError(`Session "${sessionId}" not found.`, SESSION_NOT_FOUND_HINT);
+		}
+	}
+	// Claimed before it is opened: opening records it as the terminal's last session, and a session
+	// another live omp process still owns is refused with nothing written. It first waits for a holder
+	// that is ending, as an explicit `--resume` does ({@link claimOpenedSession}).
+	const claim = await SessionManager.claimStoredSession(target.session.path, target.session.id, {
+		waitMs: SESSION_OPEN_CLAIM_WAIT_MS,
+		onWait: sessionHeldWaitNotice(sessionId),
+	});
+	if (!claim) throw sessionOpenElsewhereError(sessionId);
+	try {
+		const manager = await openResumeTarget(
+			sessionId,
+			target,
+			cwd,
+			sessionDir,
+			askToMoveSession,
+			onSessionContinuation,
+		);
+		// The manager takes its own claim before this one is released, so the session stays this process's.
+		if (manager?.isOwnedElsewhere()) {
+			await manager.close();
+			throw sessionOpenElsewhereError(sessionId);
+		}
+		return manager;
+	} finally {
+		claim();
+	}
+}
+
 function validateSessionPersistenceArgs(parsed: Pick<Args, "continue" | "noSession" | "resume">): void {
 	if (!parsed.noSession) return;
 	if (parsed.resume !== undefined) {
@@ -1259,7 +1424,7 @@ function validateSessionPersistenceArgs(parsed: Pick<Args, "continue" | "noSessi
 	}
 }
 /**
- * Resolves CLI session flags into an existing, forked, in-memory, or cancelled session manager.
+ * Resolves CLI session flags into an existing, forked, in-memory, new, or cancelled session manager.
  *
  * `nativeFlagOwnership: "preliminary"` is reserved for the startup parse,
  * before extensions establish whether a built-in-named flag belongs to them.
@@ -1276,6 +1441,15 @@ export async function createSessionManager(
 		onSessionContinuation?: (continuation: SessionContinuation) => void;
 	} = {},
 ): Promise<SessionManager | undefined> {
+	if (parsed.sessionId !== undefined) {
+		return await openOrCreateSessionById(
+			parsed.sessionId,
+			cwd,
+			parsed.sessionDir,
+			askToMoveSession,
+			options.onSessionContinuation,
+		);
+	}
 	if (parsed.fork) {
 		if (parsed.noSession) {
 			throw new SessionResolutionError("--fork requires session persistence");
@@ -1293,7 +1467,9 @@ export async function createSessionManager(
 				throw err;
 			}
 		}
-		const match = await resolveResumableSession(forkSource, cwd, parsed.sessionDir);
+		// A whole id is looked up in the index the store loaded when it opened; any other key lists the
+		// sessions, which refreshes it.
+		const match = await resolveResumableSession(forkSource, cwd, parsed.sessionDir, { refresh: false });
 		if (!match) {
 			throw new SessionResolutionError(`Session "${forkSource}" not found.`, SESSION_NOT_FOUND_HINT);
 		}
@@ -1320,9 +1496,12 @@ export async function createSessionManager(
 
 	if (typeof parsed.resume === "string") {
 		const sessionArg = parsed.resume;
+		// A launcher's recorded id (OMP_SESSION_EXCLUSIVE=1), and an exact id, open
+		// exactly that session: no continuation an older build recorded is followed.
+		const followContinuation = !isSessionExclusive();
 		if (sessionArg.includes("/") || sessionArg.includes("\\") || sessionArg.endsWith(".jsonl")) {
 			// The conversation may have gone on in a sibling file while another process held this one.
-			const continuation = await findSessionContinuation(sessionArg);
+			const continuation = followContinuation ? await findSessionContinuation(sessionArg) : undefined;
 			if (continuation) options.onSessionContinuation?.(continuation);
 			let manager: SessionManager;
 			try {
@@ -1340,36 +1519,36 @@ export async function createSessionManager(
 				}
 				throw err;
 			}
-			// A copy whose conversation moved to another machine continues as a fork.
-			return await forkIfMovedAway(manager, parsed.sessionDir);
+			return await claimOpenedSession(await forkIfMovedAwayUnlessExclusive(manager, parsed.sessionDir));
 		}
-		const target = await resolveResumeTarget(sessionArg, cwd, parsed.sessionDir);
+		// As for `--fork`, a whole id is looked up in the index the store loaded when it opened.
+		const target =
+			followContinuation && !WHOLE_SESSION_ID_RE.test(sessionArg)
+				? await resolveResumeTarget(sessionArg, cwd, parsed.sessionDir)
+				: await resolveResumableSession(sessionArg, cwd, parsed.sessionDir, defaultSessionStorage(), {
+						refresh: false,
+					});
 		if (!target) {
 			throw new SessionResolutionError(`Session "${sessionArg}" not found.`, SESSION_NOT_FOUND_HINT);
 		}
-		const { session, continuation } = target;
-		if (continuation) options.onSessionContinuation?.(continuation);
-		const moveResult = await moveMissingCwdSessionIfNeeded(
+		return await openResumeTarget(
 			sessionArg,
-			session,
+			target,
 			cwd,
 			parsed.sessionDir,
 			askToMoveSession,
+			options.onSessionContinuation,
+			parsed.resumeInCwd,
 		);
-		if (moveResult.status === "moved") {
-			return await forkIfMovedAway(moveResult.manager, parsed.sessionDir);
-		}
-		if (moveResult.status === "declined") {
-			return undefined;
-		}
-		return await forkIfMovedAway(await SessionManager.open(session.path, parsed.sessionDir), parsed.sessionDir);
 	}
 	if (parsed.continue) {
-		return await forkIfMovedAway(
-			await SessionManager.continueRecent(cwd, parsed.sessionDir, undefined, {
-				onSessionContinuation: options.onSessionContinuation,
-			}),
-			parsed.sessionDir,
+		return await claimOpenedSession(
+			await forkIfMovedAwayUnlessExclusive(
+				await SessionManager.continueRecent(cwd, parsed.sessionDir, undefined, {
+					onSessionContinuation: options.onSessionContinuation,
+				}),
+				parsed.sessionDir,
+			),
 		);
 	}
 	// --resume without value is handled separately (needs picker UI)
@@ -1382,12 +1561,17 @@ export async function createSessionManager(
 	// buildSessionOptions restores the session's model/thinking instead of
 	// overriding them with CLI defaults.
 	// An explicit startup goal starts fresh even when implicit auto-resume is configured.
+	// It claims the session at open but waits for no other holder: a start that
+	// names no session and picks none never waits.
 	if (parsed.goal === undefined && cfgAutoResume.get(activeSettings)) {
-		const manager = await forkIfMovedAway(
-			await SessionManager.continueRecent(cwd, parsed.sessionDir, undefined, {
-				onSessionContinuation: options.onSessionContinuation,
-			}),
-			parsed.sessionDir,
+		const manager = await claimOpenedSession(
+			await forkIfMovedAwayUnlessExclusive(
+				await SessionManager.continueRecent(cwd, parsed.sessionDir, undefined, {
+					onSessionContinuation: options.onSessionContinuation,
+				}),
+				parsed.sessionDir,
+			),
+			{ wait: false },
 		);
 		if (manager.getEntries().length > 0) {
 			parsed.continue = true;
@@ -1396,6 +1580,63 @@ export async function createSessionManager(
 	}
 	// Default case (new session) returns undefined, SDK will create one
 	return undefined;
+}
+
+/**
+ * {@link forkIfMovedAway}, except under `OMP_SESSION_EXCLUSIVE=1`: a
+ * `departed` entry (`omp session moved`, or one another process appended)
+ * never moves the launcher's recorded id. The start logs the entry, naming
+ * it, and opens the session itself, which it writes its next turn to.
+ */
+async function forkIfMovedAwayUnlessExclusive(manager: SessionManager, sessionDir?: string): Promise<SessionManager> {
+	if (!isSessionExclusive()) return forkIfMovedAway(manager, sessionDir);
+	const marker = lastSessionTransfer(manager.getEntries());
+	if (marker?.kind !== "departed") return manager;
+	logger.warn("Session holds a departed entry; OMP_SESSION_EXCLUSIVE=1 opens it anyway", {
+		sessionId: manager.getSessionId(),
+		sessionFile: manager.getSessionFile(),
+		departedTo: marker.to,
+	});
+	process.stderr.write(
+		`Session ${manager.getSessionId()} holds a departed entry (moved to ${marker.to}); OMP_SESSION_EXCLUSIVE=1 opens it here anyway.\n`,
+	);
+	return manager;
+}
+
+/**
+ * Claim the session `manager` opened before anything else sees it, on a
+ * storage that can tell at once (SQL storage; see
+ * `SessionManager.claimOpenedSession`). An explicit resume (`--resume`, the
+ * session `--continue` picks, the picker's pick) first waits up to
+ * {@link SESSION_OPEN_CLAIM_WAIT_MS} for another holder's lease to go or
+ * expire, telling the person on stderr, so a resume after its holder was
+ * killed keeps the id; the automatic resume (`wait: false`) does not. One
+ * still held then moves to a minted id, or, under `OMP_SESSION_EXCLUSIVE=1`,
+ * ends the process non-zero naming the holder. On file storage only a
+ * launcher-named session (`OMP_SESSION_EXCLUSIVE=1`) waits, for a holder that
+ * is still ending; a file lease does not name its holder.
+ */
+async function claimOpenedSession(manager: SessionManager, options: { wait?: boolean } = {}): Promise<SessionManager> {
+	if (options.wait === false) {
+		await manager.claimOpenedSession();
+		return manager;
+	}
+	await manager.claimOpenedSession({
+		waitMs: SESSION_OPEN_CLAIM_WAIT_MS,
+		onWait: sessionHeldWaitNotice(manager.getSessionId()),
+	});
+	return manager;
+}
+
+/** Tell the person on stderr that opening session `sessionId` waits for another holder's lease to go or expire. */
+function sessionHeldWaitNotice(sessionId: string): (holder: SessionClaimHolder | undefined) => void {
+	return holder => {
+		const by = holder ? ` (host ${holder.host}, pid ${holder.pid})` : "";
+		process.stderr.write(
+			`Session ${sessionId} is held by another omp process${by}; ` +
+				`waiting up to ${SESSION_OPEN_CLAIM_WAIT_MS / 1000} s for its lease to ${holder ? "expire" : "go"}…\n`,
+		);
+	};
 }
 
 /** Discover APPEND_SYSTEM.md file if no CLI append system prompt was provided */
@@ -1541,7 +1782,7 @@ export async function buildSessionOptions(
 			process.stderr.write(
 				`${chalk.red(resolved.error ?? `Provider "${resolved.disabledProvider}" is disabled.`)}\n`,
 			);
-			process.exit(1);
+			await postmortem.exitAfterCleanup(1);
 		}
 		const matchedAfterMissingRolePattern = (resolved.configuredPatternIndex ?? 0) > 0;
 		if (matchedAfterMissingRolePattern) {
@@ -1568,7 +1809,7 @@ export async function buildSessionOptions(
 				options.modelPattern = parsed.model;
 			} else {
 				process.stderr.write(`${chalk.red(resolved.error)}\n`);
-				process.exit(1);
+				await postmortem.exitAfterCleanup(1);
 			}
 		} else if (resolved.model) {
 			options.model = resolved.model;
@@ -1606,7 +1847,8 @@ export async function buildSessionOptions(
 					)
 				: scopedModels.find(scopedModel => scopedModel.model.id.toLowerCase() === remembered.toLowerCase());
 			if (rememberedModel) {
-				options.model = rememberedModel.model;
+				// The role's own model: a role naming an `@upstream` pin of a scoped model starts on that route.
+				options.model = rememberedResolvedModel ?? rememberedModel.model;
 				options.rebindModelAfterDiscovery = true;
 				// Apply explicit thinking level from remembered role value
 				if (!parsed.thinking && rememberedSpec.explicitThinkingLevel && rememberedSpec.thinkingLevel) {
@@ -1869,6 +2111,17 @@ export async function runRootCommand(
 			}
 			let result: string;
 			try {
+				// The session to export is read through the configured storage (a table row
+				// under `session.storage: sql`); the install below runs only after this branch.
+				// A refusal exits through the catch with the same message that install prints.
+				setDefaultSessionStorage(
+					await resolveSessionStorage({
+						settings:
+							deps.settings ??
+							(await Settings.loadReadOnly({ cwd: getProjectDir(), configFiles: parsedArgs.config })),
+						env: process.env,
+					}),
+				);
 				const outputPath = parsedArgs.messages.length > 0 ? parsedArgs.messages[0] : undefined;
 				const { exportFromFile } = await import("./export/html");
 				result = await exportFromFile(parsedArgs.export, outputPath);
@@ -1888,7 +2141,7 @@ export async function runRootCommand(
 		// A pending invalid `--mode` leaves `mode` unset; report it (exit 2) at the
 		// post-extension recheck before judging `--no-ui` against the mode.
 		if (parsedArgs.invalidFlagValues.length === 0) {
-			rejectNoUiWithoutRpc(parsedArgs);
+			await rejectNoUiWithoutRpc(parsedArgs);
 		}
 		const mode = parsedArgs.mode || "text";
 		// RPC owns stdin. Claim its singleton stream before plugin/extension discovery can load an in-process consumer.
@@ -1938,6 +2191,7 @@ export async function runRootCommand(
 		// Before session resolution: resume, fork, and import act on these same
 		// startup-parse flags, so rejecting later would leave forked or imported
 		// transcripts (or an opened picker) behind a usage error.
+		validateSessionIdLaunch(parsedArgs);
 		validateGoalLaunch(parsedArgs, isInteractive);
 		validateRestoreLaunch(parsedArgs, isInteractive);
 		// Without piped text the prompt must come from argv, which only the
@@ -1953,7 +2207,7 @@ export async function runRootCommand(
 			parsedArgs.unrecognizedFlags.length === 0 &&
 			parsedArgs.invalidFlagValues.length === 0
 		) {
-			exitWithoutTerminal();
+			return exitWithoutTerminal();
 		}
 		// Only the interactive host renders a focusable Agent Hub / subagent session
 		// tree; declare it so headless subagent optimizations (e.g. skipping replan
@@ -1986,6 +2240,26 @@ export async function runRootCommand(
 		const settingsInstance = await settingsPromise;
 		// Process-lifetime: broker/account-policy edits reconfigure the shared credential store.
 		createAuthStorageSettingsSync(settingsInstance, authStorage);
+		// Install the configured session storage before anything lists or opens a
+		// session — every session listing and SessionManager below reads through
+		// this default. A refusal names only the variable or setting and the path;
+		// it never echoes the connection string. Under --no-session the run keeps
+		// no session of its own, so the database opens only when something uses
+		// it (a subagent's transcript): one that is down or locked must neither
+		// end nor stall a run that never touches it.
+		try {
+			setDefaultSessionStorage(
+				await logger.time("resolveSessionStorage", resolveSessionStorage, {
+					settings: settingsInstance,
+					env: process.env,
+					openOnFirstUse: parsedArgs.noSession === true,
+				}),
+			);
+		} catch (error) {
+			if (!(error instanceof SessionStorageConfigError)) throw error;
+			process.stderr.write(`${chalk.red(`Error: ${error.message}`)}\n`);
+			process.exit(1);
+		}
 		if (parsedArgs.approvalMode) {
 			// Runtime override (not persisted): every `tools.approvalMode` read downstream
 			// sees this value. The wrapper still honours --auto-approve / --yolo on top of it.
@@ -1998,6 +2272,9 @@ export async function runRootCommand(
 		// Runtime overrides (not persisted): the session's cost gate reads its thresholds from settings.
 		if (parsedArgs.warnCost !== undefined) cfgSessionWarnCost.override(settingsInstance, parsedArgs.warnCost);
 		if (parsedArgs.maxCost !== undefined) cfgSessionMaxCost.override(settingsInstance, parsedArgs.maxCost);
+		if (parsedArgs.reduceMotion) {
+			cfgDisplayReduceMotion.override(settingsInstance, parsedArgs.reduceMotion);
+		}
 		if (parsedArgs.mode === "rpc" || parsedArgs.mode === "rpc-ui") {
 			applyProtocolDefaults("rpc", settingsInstance);
 		} else if (parsedArgs.mode === "acp") {
@@ -2203,7 +2480,7 @@ export async function runRootCommand(
 					parsedArgs,
 					cwd,
 					settingsInstance,
-					promptMoveSession,
+					isProtocolMode ? keepSessionInPlace : promptMoveSession,
 					{
 						nativeFlagOwnership: "preliminary",
 						onSessionContinuation: continuation => resumedContinuations.push(continuation),
@@ -2212,14 +2489,27 @@ export async function runRootCommand(
 			}
 		} catch (error: unknown) {
 			if (error instanceof SessionResolutionError) {
-				exitForSessionResolutionError(error);
+				await exitForSessionResolutionError(error);
 			}
 			throw error;
 		}
 		// Only createSessionManager's implicit auto-resume promotes continue here.
 		const autoResumed = !explicitSessionSelection && parsedArgs.continue === true;
 
-		if ((typeof parsedArgs.resume === "string" || foreignSource) && sessionManager && !parsedArgs.noSession) {
+		let resumedInLaunchCwd = false;
+		if (
+			parsedArgs.resumeInCwd &&
+			typeof parsedArgs.resume === "string" &&
+			!foreignSource &&
+			!parsedArgs.fork &&
+			sessionManager &&
+			!parsedArgs.noSession
+		) {
+			if (normalizePathForComparison(sessionManager.getCwd()) !== normalizePathForComparison(cwd)) {
+				sessionManager.setCwdWithoutRelocation(cwd);
+				resumedInLaunchCwd = true;
+			}
+		} else if ((typeof parsedArgs.resume === "string" || foreignSource) && sessionManager && !parsedArgs.noSession) {
 			const previousCwd = cwd;
 			const recordedCwd = sessionManager.getRecordedCwd() ?? sessionManager.getCwd();
 			const resumedProject = await switchToResumedProject(
@@ -2246,7 +2536,7 @@ export async function runRootCommand(
 		if (typeof parsedArgs.resume === "string" && !sessionManager) {
 			writeStartupNotice(parsedArgs, `${chalk.dim("Resume cancelled: session was not moved.")}\n`);
 			stopStartupWatchdog();
-			process.exit(0);
+			return postmortem.exitAfterCleanup(0);
 		}
 
 		// Handle --resume (no value): show session picker. Skipped under
@@ -2278,7 +2568,7 @@ export async function runRootCommand(
 				if (preloadedAllSessions.sessions.length === 0) {
 					writeStartupNotice(parsedArgs, `${chalk.dim("No sessions found")}\n`);
 					stopStartupWatchdog();
-					process.exit(0);
+					return postmortem.exitAfterCleanup(0);
 				}
 			}
 			pauseStartupWatchdog();
@@ -2298,7 +2588,7 @@ export async function runRootCommand(
 				// in-session `/resume` picker (selector-controller.ts) takes a different
 				// onCancel that just closes the overlay — only this startup path exits.
 				stopStartupWatchdog();
-				process.exit(0);
+				return postmortem.exitAfterCleanup(0);
 			}
 			// A preliminary row (indexed title, no content read) lacks the recorded
 			// cwd the removed-worktree check below needs.
@@ -2306,17 +2596,32 @@ export async function runRootCommand(
 			const continuation = await findSessionContinuation(selected.path);
 			if (continuation) resumedContinuations.push(continuation);
 			const chosen = continuation?.session ?? selected;
-			try {
-				sessionManager = await forkIfMovedAway(
-					(await SessionManager.isFromRemovedWorktree(chosen, cwd, parsedArgs.sessionDir))
-						? await openRelocatedSession(chosen, cwd, parsedArgs.sessionDir)
-						: await SessionManager.open(chosen.path),
-					parsedArgs.sessionDir,
-				);
-			} catch (error: unknown) {
-				if (error instanceof SessionResolutionError) exitForSessionResolutionError(error);
-				throw error;
+			// The pick replaces the session `createSessionManager` resumed on its own (`autoResume`): that one is closed
+			// once the pick holds its claim, so its lease goes back and another process can open it. A pick of that
+			// same session keeps its manager and opens no second one: a second manager of one session would be refused
+			// wherever a session has one writer, and move the pick to a new id. It is an explicit resume all the same,
+			// so it claims as one, with the wait the automatic resume skipped (a no-op where that one already holds it).
+			const replaced = sessionManager;
+			let pickedManager: SessionManager;
+			if (replaced !== undefined && replaced.getSessionFile() === chosen.path) {
+				pickedManager = await claimOpenedSession(replaced);
+			} else {
+				try {
+					pickedManager = await claimOpenedSession(
+						await forkIfMovedAwayUnlessExclusive(
+							(await SessionManager.isFromRemovedWorktree(chosen, cwd, parsedArgs.sessionDir))
+								? await openRelocatedSession(chosen, cwd, parsedArgs.sessionDir)
+								: await SessionManager.open(chosen.path),
+							parsedArgs.sessionDir,
+						),
+					);
+				} catch (error: unknown) {
+					if (error instanceof SessionResolutionError) await exitForSessionResolutionError(error);
+					throw error;
+				}
+				if (replaced && replaced !== pickedManager) await replaced.close();
 			}
+			sessionManager = pickedManager;
 			const previousCwd = cwd;
 			// A relocated session's `chosen.cwd` is the removed worktree: missing, so the launch cwd stays.
 			const recordedCwd = chosen.cwd || sessionManager.getRecordedCwd() || sessionManager.getCwd();
@@ -2340,7 +2645,8 @@ export async function runRootCommand(
 			else process.stderr.write(`${chalk.yellow(notice)}\n`);
 		}
 		if (sessionManager && (parsedArgs.continue || parsedArgs.resume || parsedArgs.fork || foreignSource)) {
-			const pendingToolWarning = describePendingToolCalls(sessionManager.getBranch());
+			// A pending call is always in the interrupted tail, after the cut: older bodies stay unread.
+			const pendingToolWarning = describePendingToolCalls(sessionManager.getBranchFromCut());
 			if (pendingToolWarning) {
 				logger.warn("Resumed session has pending tool calls", {
 					sessionId: sessionManager.getSessionId(),
@@ -2437,7 +2743,7 @@ export async function runRootCommand(
 				process.stderr.write(
 					`${chalk.red("--api-key requires a model to be specified via --model, --provider/--model, or --models")}\n`,
 				);
-				process.exit(1);
+				return postmortem.exitAfterCleanup(1);
 			}
 			if (sessionOptions.model) {
 				authStorage.keys.setRuntime(sessionOptions.model.provider, parsedArgs.apiKey);
@@ -2467,7 +2773,7 @@ export async function runRootCommand(
 				(sessionOptions.additionalExtensionPaths?.length ?? 0) === 0 &&
 				reportInvalidFlagValues(parsedArgs)
 			) {
-				process.exit(2);
+				return postmortem.exitAfterCleanup(2);
 			}
 			const createAcpSession = createAcpSessionFactory({
 				baseOptions: sessionOptions,
@@ -2486,7 +2792,7 @@ export async function runRootCommand(
 			// Startup is over: stop recording spans, or every later session and subagent
 			// appends to the timing tree for the life of the server.
 			logger.endTiming();
-			await runAcpMode(createAcpSession);
+			await runAcpMode(createAcpSession, undefined, { persistSessions: !parsedArgs.noSession });
 		} else {
 			// Resolve extension-registered CLI flags before creating the session so a
 			// bad `@file` fails fast WITHOUT leaving a junk session/breadcrumb
@@ -2530,7 +2836,7 @@ export async function runRootCommand(
 				validateSessionPersistenceArgs(initialArgs);
 			} catch (error: unknown) {
 				if (error instanceof SessionResolutionError) {
-					exitForSessionResolutionError(error);
+					await exitForSessionResolutionError(error);
 				}
 				throw error;
 			}
@@ -2557,9 +2863,9 @@ export async function runRootCommand(
 			const invalidValues = reportInvalidFlagValues(initialArgs);
 			const unknownFlags = reportUnrecognizedFlags(initialArgs);
 			if (invalidValues || unknownFlags) {
-				process.exit(2);
+				return postmortem.exitAfterCleanup(2);
 			}
-			rejectNoUiWithoutRpc(parsedArgs);
+			await rejectNoUiWithoutRpc(parsedArgs);
 			validateRestorePrompt(initialArgs);
 			if (initialArgs.goal !== undefined) {
 				validateGoalStartup(
@@ -2570,7 +2876,7 @@ export async function runRootCommand(
 				);
 			}
 			if (autoPrintNeedsArgPrompt && initialArgs.messages.length === 0 && initialArgs.fileArgs.length === 0) {
-				exitWithoutTerminal();
+				return exitWithoutTerminal();
 			}
 			const processedFiles =
 				initialArgs.fileArgs.length > 0
@@ -2695,8 +3001,10 @@ export async function runRootCommand(
 					modelRegistry,
 					settings: settingsInstance,
 					enableLsp: sessionOptions.enableLsp ?? true,
+					resumeInCwd: resumedInLaunchCwd,
 					eventBus,
 					subagentEventBus,
+					storage: session.sessionManager.getStorage(),
 				}),
 				() => Math.trunc(Number(cfgTaskAgentIdleTtlMs.get(settingsInstance)) || 0),
 			);
@@ -2818,12 +3126,12 @@ export async function runRootCommand(
 					process.stderr.write(
 						`\nRun \`${APP_NAME} models find <pattern>\` to search, or \`${APP_NAME} models\` to list all.\n`,
 					);
-					process.exit(1);
+					return postmortem.exitAfterCleanup(1);
 				}
 				process.stderr.write(`${chalk.yellow("\nSet an API key environment variable:")}\n`);
 				process.stderr.write("  ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, etc.\n");
 				process.stderr.write(`${chalk.yellow(`\nOr create ${ModelsConfigFile.path()}`)}\n`);
-				process.exit(1);
+				return postmortem.exitAfterCleanup(1);
 			}
 
 			if (mode === "rpc" || mode === "rpc-ui" || isInteractive) {
@@ -2868,7 +3176,7 @@ export async function runRootCommand(
 				if ($env.PI_TIMING) {
 					logger.printTimings();
 					if (logger.shouldExitAfterTimings()) {
-						process.exit(0);
+						return postmortem.exitAfterCleanup(0);
 					}
 				}
 				const startupLease = takeStartupComposerLease();
@@ -2895,7 +3203,14 @@ export async function runRootCommand(
 						startDeferredStartupWork,
 						startupLease,
 						initialArgs.goal,
-						parsedArgs.restore ? () => restoreSession(session, { eventBus, subagentEventBus }) : undefined,
+						parsedArgs.restore
+							? () =>
+									restoreSession(session, {
+										eventBus,
+										subagentEventBus,
+										storage: session.sessionManager.getStorage(),
+									})
+							: undefined,
 					);
 				} finally {
 					startupLease?.dispose();

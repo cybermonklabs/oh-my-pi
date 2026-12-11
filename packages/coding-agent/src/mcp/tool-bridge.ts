@@ -45,10 +45,12 @@ export type MCPReconnect = (options?: { authChallenge?: MCPAuthChallenge }) => P
 
 /**
  * Told about every MCP tool call when it starts, by tool-call id; returns the
- * callback the call awaits before it returns its result. Lets the owning
- * manager settle the tool-list changes the call provoked into the caller's view.
+ * callback the call awaits, with its abort signal, before it returns its result.
+ * Lets the owning manager settle the tool-list changes the call provoked into
+ * the caller's view. The callback never rejects, and it settles once the signal
+ * aborts.
  */
-export type MCPToolCallObserver = (toolCallId: string) => () => Promise<void>;
+export type MCPToolCallObserver = (toolCallId: string) => (signal?: AbortSignal) => Promise<void>;
 
 /**
  * Network-level and stale-session errors that warrant a reconnect + single retry.
@@ -797,7 +799,7 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 		try {
 			return await this.#call(params, onUpdate, ctx, signal);
 		} finally {
-			await settle?.();
+			await settle?.(signal);
 		}
 	}
 
@@ -959,7 +961,7 @@ export class DeferredMCPTool implements CustomTool<TSchema, MCPToolDetails> {
 		try {
 			return await this.#call(params, onUpdate, ctx, signal);
 		} finally {
-			await settle?.();
+			await settle?.(signal);
 		}
 	}
 

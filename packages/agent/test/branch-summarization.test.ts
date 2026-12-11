@@ -1,12 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { Tokenizer } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import {
+	type ConvertToLlm,
+	defaultConvertToLlm,
 	type GenerateBranchSummaryOptions,
 	generateBranchSummary,
 	prepareBranchEntries,
 	type SessionEntry,
 } from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantMessage, Model, Usage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, Model, Usage } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 
@@ -31,6 +33,41 @@ const ZERO_USAGE: Usage = {
 	totalTokens: 0,
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 };
+
+/**
+ * The `<conversation>` the summarizer is sent for `entries`, with `budget`
+ * tokens for the branch; empty when no request is made.
+ */
+async function sentConversation(entries: SessionEntry[], budget: number, convertToLlm?: ConvertToLlm): Promise<string> {
+	let conversation = "";
+	await generateBranchSummary(entries, {
+		model: { ...MODEL, contextWindow: budget + 1_000 },
+		reserveTokens: 1_000,
+		apiKey: "test-api-key",
+		signal: new AbortController().signal,
+		convertToLlm,
+		completeImpl: async (_model, ctx) => {
+			const [request] = ctx.messages;
+			const prompt =
+				request?.role === "user" && typeof request.content !== "string"
+					? request.content.map(block => (block.type === "text" ? block.text : "")).join("")
+					: "";
+			const open = "<conversation>\n";
+			conversation = prompt.slice(open.length, prompt.indexOf("\n</conversation>\n\n"));
+			return {
+				role: "assistant",
+				content: [{ type: "text", text: "branch summary text" }],
+				api: "mock",
+				provider: "mock",
+				model: "mock-model",
+				usage: ZERO_USAGE,
+				stopReason: "stop",
+				timestamp: 2,
+			};
+		},
+	});
+	return conversation;
+}
 
 describe("branch summarization", () => {
 	test("includes informative tool results and drops useless ones", async () => {
@@ -292,6 +329,207 @@ describe("branch summarization", () => {
 		expect(messages.some(m => m.role === "toolResult")).toBe(true);
 	});
 
+	// Contract: when the summary request replaces an image with its description
+	// (a host whose summarizer cannot see images), the budget counts the
+	// description. Charged as a short `[Image: …]` marker, it left room for
+	// older entries the description had filled, and the summarizer's input
+	// overran the budget.
+	test("budgets an image as the description the summary request carries in its place", async () => {
+		const description = `<image path="screenshot.png">${"Each line reports a passing test. ".repeat(100)}</image>`;
+		const screenshot: ImageContent = { type: "image", data: "A".repeat(40_000), mimeType: "image/png" };
+		const entries: SessionEntry[] = [
+			{
+				type: "message",
+				id: "user-1",
+				parentId: null,
+				timestamp: new Date(0).toISOString(),
+				message: { role: "user", content: `OLDER_BRANCH_FACT_20834 ${"context ".repeat(200)}`, timestamp: 0 },
+			},
+			{
+				type: "message",
+				id: "user-2",
+				parentId: "user-1",
+				timestamp: new Date(1).toISOString(),
+				message: {
+					role: "user",
+					content: [{ type: "text", text: "What does this show?" }, screenshot],
+					timestamp: 1,
+				},
+			},
+		];
+		// What a host that describes images sends: each image block replaced by its description.
+		const describeImages: ConvertToLlm = messages =>
+			defaultConvertToLlm(messages).map(message => {
+				if (message.role !== "user" || typeof message.content === "string") return message;
+				const content = message.content.map(block =>
+					block.type === "image" ? { type: "text" as const, text: description } : block,
+				);
+				return { ...message, content };
+			});
+		/** The summarizer's prompt for `entries` under `convertToLlm`, with 1,000 tokens for the branch. */
+		async function summarizedPrompt(convertToLlm: ConvertToLlm): Promise<string> {
+			let prompt = "";
+			await generateBranchSummary(entries, {
+				model: { ...MODEL, contextWindow: 2_000 },
+				reserveTokens: 1_000,
+				apiKey: "test-api-key",
+				signal: new AbortController().signal,
+				convertToLlm,
+				completeImpl: async (_model, ctx) => {
+					prompt = JSON.stringify(ctx.messages);
+					return {
+						role: "assistant",
+						content: [{ type: "text", text: "branch summary text" }],
+						api: "mock",
+						provider: "mock",
+						model: "mock-model",
+						usage: ZERO_USAGE,
+						stopReason: "stop",
+						timestamp: 2,
+					};
+				},
+			});
+			return prompt;
+		}
+
+		// The description takes most of the budget: the older entry no longer fits beside it.
+		const described = await summarizedPrompt(describeImages);
+		expect(described).toContain("Each line reports a passing test.");
+		expect(described).not.toContain("OLDER_BRANCH_FACT_20834");
+		// Control: the same image sent as a marker leaves room for the older entry.
+		const marked = await summarizedPrompt(defaultConvertToLlm);
+		expect(marked).toContain("OLDER_BRANCH_FACT_20834");
+	}, 15_000);
+
+	// Contract: the request converts the selected rows together, and a
+	// converter can send text there that no row converts to alone (a notice
+	// that closes what an earlier row opened, sent only once both are
+	// selected). Counted row by row, that text was free and the summarizer's
+	// input overran the budget.
+	test("drops the oldest rows until the branch fits as its conversion sends it", async () => {
+		const notice = `CALL_ENDED_NOTICE ${"The voice call has ended. ".repeat(120)}`;
+		// The closing row goes out only to close a call the same conversion opened.
+		const convertWithNotice: ConvertToLlm = messages => {
+			let open = false;
+			return defaultConvertToLlm(messages).flatMap(message => {
+				if (message.role !== "user" || typeof message.content !== "string") return [message];
+				if (message.content === "CALL_OPENED") open = true;
+				if (message.content !== "CALL_CLOSED") return [message];
+				const closes = open;
+				open = false;
+				return closes ? [{ ...message, content: notice }] : [];
+			});
+		};
+		const rows: AgentMessage[] = [
+			{ role: "user", content: `OLDER_BRANCH_FACT_20834 ${"context ".repeat(200)}`, timestamp: 0 },
+			{ role: "user", content: "CALL_OPENED", timestamp: 1 },
+			{ role: "user", content: "CALL_CLOSED", timestamp: 2 },
+		];
+		const entries = rows.map((message, index): SessionEntry => ({
+			type: "message",
+			id: `row-${index}`,
+			parentId: index === 0 ? null : `row-${index - 1}`,
+			timestamp: new Date(index).toISOString(),
+			message,
+		}));
+
+		const sent = await sentConversation(entries, 1_000, convertWithNotice);
+
+		expect(sent).toContain("CALL_ENDED_NOTICE");
+		expect(sent).not.toContain("OLDER_BRANCH_FACT_20834");
+		expect(new Tokenizer(MODEL).countTokens(sent)).toBeLessThanOrEqual(1_000);
+		// Control: without the notice, the older row fits beside the call rows.
+		const withoutNotice: ConvertToLlm = messages =>
+			defaultConvertToLlm(messages).filter(message => message.role !== "user" || message.content !== "CALL_CLOSED");
+		expect(await sentConversation(entries, 1_000, withoutNotice)).toContain("OLDER_BRANCH_FACT_20834");
+	}, 15_000);
+
+	// Contract: the budget holds the transcript the summarizer is sent. Its
+	// turn labels and the separators between turns belong to no row's fields,
+	// so a branch of short turns, counted by those fields, sent a transcript
+	// several times the budget.
+	test("budgets the transcript the summarizer reads, turn labels and separators included", async () => {
+		const entries = Array.from({ length: 300 }, (_, index): SessionEntry => ({
+			type: "message",
+			id: `row-${index}`,
+			parentId: index === 0 ? null : `row-${index - 1}`,
+			timestamp: new Date(index).toISOString(),
+			message: { role: "user", content: `R${index}`, timestamp: index },
+		}));
+
+		const sent = await sentConversation(entries, 400);
+
+		expect(new Tokenizer(MODEL).countTokens(sent)).toBeLessThanOrEqual(400);
+		// The newest turns are the ones kept.
+		expect(sent).toContain("R299");
+	}, 15_000);
+
+	// Contract: a converter may send a row shorter beside the newer row that
+	// follows it. This one drops an assistant's unfinished reasoning only when an
+	// `interrupted-thinking` row follows (the coding-agent already strips a
+	// user-interrupted turn's unfinished reasoning on its own). Measured alone, the
+	// reasoning filled the budget, so the walk stopped and the answer and the
+	// history before it never reached the summarizer, though they fit as sent.
+	test("keeps a row its converter shortens for the newer row that follows it", async () => {
+		const marker = "interrupted-thinking";
+		const stripBeforeMarker: ConvertToLlm = rows =>
+			defaultConvertToLlm(
+				rows.flatMap((row, index): AgentMessage[] => {
+					if (row.role === "custom" && row.customType === marker) return [];
+					const next = rows[index + 1];
+					if (row.role !== "assistant" || next?.role !== "custom" || next.customType !== marker) return [row];
+					return [{ ...row, content: row.content.filter(block => block.type !== "thinking") }];
+				}),
+			);
+		const entries: SessionEntry[] = [
+			{
+				type: "message",
+				id: "user-1",
+				parentId: null,
+				timestamp: new Date(0).toISOString(),
+				message: { role: "user", content: "OLDER_BRANCH_FACT_20892", timestamp: 0 },
+			},
+			{
+				type: "message",
+				id: "assistant-1",
+				parentId: "user-1",
+				timestamp: new Date(1).toISOString(),
+				message: {
+					role: "assistant",
+					content: [
+						{ type: "text", text: "VISIBLE_ANSWER_20892" },
+						// About 1,650 tokens: more than the 1,000-token budget.
+						{ type: "thinking", thinking: "Unfinished reasoning. ".repeat(300) },
+					],
+					api: "mock",
+					provider: "mock",
+					model: "mock-model",
+					usage: ZERO_USAGE,
+					stopReason: "aborted",
+					timestamp: 1,
+				},
+			},
+			{
+				type: "custom_message",
+				id: "marker-1",
+				parentId: "assistant-1",
+				timestamp: new Date(2).toISOString(),
+				customType: marker,
+				content: "The reasoning above was interrupted.",
+				display: false,
+			},
+		];
+
+		const sent = await sentConversation(entries, 1_000, stripBeforeMarker);
+
+		expect(sent).toContain("VISIBLE_ANSWER_20892");
+		expect(sent).toContain("OLDER_BRANCH_FACT_20892");
+		// Control: with no marker after it, the converter sends the reasoning, which does not fit.
+		expect(await sentConversation(entries.slice(0, 2), 1_000, stripBeforeMarker)).not.toContain(
+			"VISIBLE_ANSWER_20892",
+		);
+	}, 15_000);
+
 	// Contract: the summarizer receives the branch as plain text, so a Codex
 	// turn's native reasoning, charged at its reported tokens when the same model
 	// replays it, never takes up the selection budget.
@@ -423,6 +661,39 @@ describe("branch summarization", () => {
 
 		expect(calls).toBe(1);
 		expect(result).toEqual({ aborted: true });
+	});
+
+	test("reports a failed summary's shown text, with its request-dump path", async () => {
+		const entries: SessionEntry[] = [
+			{
+				type: "message",
+				id: "user-1",
+				parentId: null,
+				timestamp: new Date(0).toISOString(),
+				message: { role: "user", content: "Summarize this branch.", timestamp: 0 },
+			},
+		];
+		const result = await generateBranchSummary(entries, {
+			model: MODEL,
+			apiKey: "test-api-key",
+			signal: new AbortController().signal,
+			completeImpl: async () => ({
+				role: "assistant",
+				content: [],
+				api: "mock",
+				provider: "mock",
+				model: "mock-model",
+				usage: ZERO_USAGE,
+				stopReason: "error",
+				errorStatus: 400,
+				errorMessage: "HTTP 400\nunknown model",
+				errorDisplayMessage:
+					"HTTP 400 from http://localhost:11434/api/chat\nunknown model\nraw-http-request=/tmp/1.json",
+				timestamp: 1,
+			}),
+		});
+
+		expect(result.error).toContain("raw-http-request=/tmp/1.json");
 	});
 
 	test("returns an error for a summary that hit the output limit, without another call", async () => {

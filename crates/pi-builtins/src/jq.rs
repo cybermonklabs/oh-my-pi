@@ -827,6 +827,38 @@ def tonumber: tonumber_;
 		Report { message, labels }
 	}
 
+	#[cfg(test)]
+	mod tests {
+		use std::{iter, path::PathBuf};
+
+		use super::{Ctx, Data, Kind, RcIter, Session, Val, Vars, parse_compile};
+		use crate::host::Host;
+
+		/// Without the upper bound, jaq clones values it could move, multiplying
+		/// memory use for `jq -s` on large inputs.
+		#[test]
+		fn a_filter_with_one_output_keeps_its_upper_size_bound_under_cancellation_checks() {
+			let (host, _) = Host::for_test("jq", "", ".");
+			let session = Session::new(&host);
+			let inputs = RcIter::new(iter::empty());
+			let path = PathBuf::from("<inline>");
+
+			for (code, expected) in [(".", Val::Null), ("1", Val::from(1_isize))] {
+				let filter = parse_compile(host.fs(), &path, code, &[], &[])
+					.expect("filter compiles")
+					.filter;
+				let data = Data { lut: &filter.lut, inputs: &inputs, session: &session };
+				let ctx = Ctx::<Kind>::new(&data, Vars::new([]));
+				let mut outputs = filter.id.run((ctx, Val::Null));
+
+				assert_eq!(outputs.size_hint().1, Some(1), "filter {code:?}");
+				let value = outputs.next().expect("one output").expect("successful filter output");
+				assert_eq!(value, expected, "filter {code:?}");
+				assert!(outputs.next().is_none(), "filter {code:?} yielded another output");
+			}
+		}
+	}
+
 }
 
 mod read {

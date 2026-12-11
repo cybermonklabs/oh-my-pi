@@ -24,6 +24,7 @@ import type { AgentSessionEvent, AgentSessionEventListener } from "../session/ag
 import type {
 	AgentSessionDisposeOptions,
 	PromptOptions,
+	QueuedMessageTarget,
 	SessionStats,
 	SteerOptions,
 } from "../session/agent-session-types";
@@ -132,6 +133,11 @@ export class PeerAgentSession implements AgentSessionHandle {
 		return this.#field("model");
 	}
 
+	/** The model the session asked for; {@link model} is the route serving its runs. */
+	get requestedModel(): Model | undefined {
+		return this.#field("requestedModel");
+	}
+
 	get thinkingLevel(): ThinkingLevel | undefined {
 		return this.#field("thinkingLevel");
 	}
@@ -217,6 +223,10 @@ export class PeerAgentSession implements AgentSessionHandle {
 
 	steer(text: string, images?: ImageContent[], options?: SteerOptions): Promise<void> {
 		return mainBridge().remote.call("steer", this, text, images, options);
+	}
+
+	removeQueuedMessage(target: QueuedMessageTarget, queue: "steering" | "followUp"): Promise<boolean> {
+		return mainBridge().remote.call("removeQueuedMessage", this, target, queue);
 	}
 
 	abort(options?: SessionAbortOptions): Promise<void> {

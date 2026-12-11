@@ -23,6 +23,7 @@ The package root, `@oh-my-pi/pi-coding-agent`, is the complete embedding surface
 Import these core embedding APIs from the package root:
 
 - `createAgentSession`
+- `initializeExtensions` (required for direct-SDK `session_start`/`resources_discover` — see [Extension lifecycle events](#extension-lifecycle-events-session_start--resources_discover))
 - `SessionManager`
 - `Settings`
 - `AuthStorage`
@@ -237,7 +238,9 @@ const unsubscribe = session.subscribe(event => {
 
 `agent_end` includes `messages`, optional telemetry fields, and
 `isTerminal?: boolean`. When `isTerminal` is `false`, maintenance or async
-delivery will resume the session before its true final settle. Subscribers that
+delivery may resume the session. If a scheduled continuation is dropped or an
+async wait ends without a wake, the session can publish a second, terminal
+`agent_end` for the same loop. Subscribers that
 use `agent_end` as a completion signal MUST wait for `isTerminal !== false`.
 Treat an absent field as terminal for compatibility with older runtimes.
 
@@ -265,13 +268,18 @@ Behavior:
 
 Related APIs:
 
-- `sendUserMessage(content, { deliverAs?, attribution? })`
-- `steer(text, images?, { attribution? })`
-- `followUp(text, images?, { synthetic?, attribution? })`
-- `sendCustomMessage({ customType, content, ... }, { deliverAs?, triggerTurn? })`
+- `sendUserMessage(content, { deliverAs?, attribution?, origin? })`
+- `steer(text, images?, { attribution?, origin? })`
+- `followUp(text, images?, { synthetic?, attribution?, origin? })`
+- `sendCustomMessage({ customType, content, ... }, { deliverAs?, triggerTurn?, origin? })`
+- `prompt(text, { ..., origin? })`, `resume({ origin? })`
 - `abort()`
 
-`deliverAs: "aside"` (both APIs) delivers at the next agent step boundary without interrupting the current tool batch, instead of steering (which skips remaining tools) or waiting for the run to finish. The one exception is a running interruptible `wait` or `vibe_wait`, which an aside ends so the message is not delayed behind it. When the session is idle both start a turn instead (in plan mode the custom message is folded into context without a turn).
+`origin: "outside"` marks input that crossed the session's outer boundary: a person, or a harness or RPC client on their behalf. Unset, input counts as made inside the session (loops, job results, extensions, other agents). The TUI, print mode, RPC and ACP set it on what a person or client sends. No input, outside or not, ends a model's cooldown: after an OpenAI `cyber_policy` refusal, every route to an OpenAI model (and to models the catalog cannot classify) cools for the whole session tree for `retry.cyberPolicyCooldownMs`, every model call included, and the turn goes on on the next model of the chain meanwhile. Another session tree in the same process is not held; a call the host makes outside every session is held while any tree's cooldown runs.
+
+`deliverAs: "aside"` (both APIs) delivers at the next agent step boundary without interrupting the current tool batch, instead of steering (which skips remaining tools) or waiting for the run to finish. The one exception is a running interruptible `wait` or `vibe_wait`, which an aside ends so the message is not delayed behind it. When the session is idle both start a turn instead. In plan mode, or while a user interrupt keeps auto-resume suppressed, the custom message is folded into context without a turn, unless it was sent with `triggerTurn` and no user interrupt came after the send.
+
+A turn whose every model is cooling past `retry.maxDelayMs` sends nothing: its run ends before any request, the input stays in the session for the next turn, and `agent_end` carries `stop`. `resume()` and `sendCustomMessage(..., { triggerTurn: true })` then reject with `ModelCooldownError` (exported from the package root), whose `stop` has `code: "model_cooldown"`, `retryable: true`, `route` (the model whose cooldown ends soonest, `provider/id` with its `@upstream`), `retryAtMs` (when that cooldown ends, epoch ms) and `reason`; call again after `retryAtMs`. `sendCustomMessage` rejects only with the stop of the turn it started: a stop that ended another run while it prepared the message (its images normalizing, for example) is not its result. A run whose chosen model cannot hold the context, compacted or not, ends the same way with `code: "context_overflow"`, `retryable: false` and `route` the model chosen. A run no model may serve, each being above the session's effort cap or held back by the turn and none cooling, ends the same way with `code: "no_route"`, `retryable: false` and `route` the model the turn asked for. A turn the `fail-closed` usage reserve policy refuses before it starts (`retry.usageAwareFallback`, the serving model's usage depleted or at its reserve) gets that same `no_route` stop without a run: `prompt()` and `sendCustomMessage(..., { triggerTurn: true })` reject with `ModelCooldownError` carrying it, whose `reason` names the refusal, and the custom message stays in the session. `session.lastRouteStop` is the stop the session's last blocked run ended with.
 
 ## Idle maintenance
 
@@ -338,6 +346,29 @@ const { session } = await createAgentSession({
 - `extensionRoots`: a live owner-root provider for child discovery and revival.
   Its explicit roots, discovery mode, and configured roots take precedence over
   the child's local extension-loading inputs.
+
+### Extension lifecycle events (`session_start` / `resources_discover`)
+
+`createAgentSession()` loads extensions and wires the per-tool approval gate, but it does **not** emit `session_start` or `resources_discover` — every built-in mode (print, RPC, ACP, interactive, task) emits those itself right after construction, at a point specific to that mode's own initialization order.
+
+A direct SDK embedder that skips every built-in mode (calling `session.prompt()` right after `createAgentSession()`) never triggers those events: extension handlers registered for `session_start`/`resources_discover` simply never run, and extension-contributed skill directories (`skillPaths` returned from `resources_discover`) never reach the session.
+
+Call `initializeExtensions(session, options)` once, after `createAgentSession()` and before the first `session.prompt()`, to opt in:
+
+```ts
+import { createAgentSession, initializeExtensions } from "@oh-my-pi/pi-coding-agent";
+
+const { session } = await createAgentSession();
+
+await initializeExtensions(session, {
+  reportSendError: (action, error) => console.error(action, error),
+  reportRuntimeError: (error) => console.error(error),
+});
+
+await session.prompt("Summarize this repository in 3 bullets.");
+```
+
+This wires the runner's action handlers, emits `session_start`, then emits `resources_discover` (reason `"startup"`) and folds any returned `skillPaths` into the session's skill snapshot. It is a no-op when the session was constructed without an extension runner (for example a `restrictToolNames` session). Calling it more than once per session re-runs `session_start`, which violates the once-per-session contract — call it exactly once.
 
 ### Runtime tool set changes
 

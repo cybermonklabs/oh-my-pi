@@ -1,10 +1,11 @@
 import { describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { Agent } from "@oh-my-pi/pi-agent-core";
+import { Agent, agentPauseGate, AppendOnlyContextManager } from "@oh-my-pi/pi-agent-core";
 import {
 	agentLoop,
 	agentLoopContinue,
 	agentLoopDetailed,
+	type SyntheticToolResultDetails,
 	TERMINAL_TOOL_RESULT_ABORT_REASON,
 	TOOL_INTERRUPT_ABORT_REASON,
 } from "@oh-my-pi/pi-agent-core/agent-loop";
@@ -23,12 +24,19 @@ import { ASIDE_MESSAGE_COMMIT, ASIDE_MESSAGE_DISCARD, SPECULATIVE_STREAM_SESSION
 import type { AssistantMessage, AssistantMessageEvent, Context, Message, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
-import { kCursorExecResolved, setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import {
+	isPerCallContextMessage,
+	kCursorExecResolved,
+	markPerCallContextMessage,
+	setStreamingPartialJson,
+} from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { HarmonyDetection } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import * as harmonyLeak from "@oh-my-pi/pi-ai/utils/harmony-leak";
+import { withTimeout } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { createAssistantMessage, createHarmonyMitigationModel, createUserMessage } from "./helpers";
+import { DEEP_LEVELS, nestedChain, nestedChainJson, nestingOf } from "../../ai/test/helpers/deep-nesting";
 
 declare module "@oh-my-pi/pi-agent-core/types" {
 	interface CustomAgentMessages {
@@ -111,6 +119,53 @@ describe("agentLoop with AgentMessage", () => {
 		expect(eventTypes).toContain("agent_end");
 	});
 
+	it.each([
+		{ name: "a native prompt", opener: true, queued: false },
+		{ name: "a native prompt with untagged steering", opener: true, queued: true },
+		{ name: "a native prompt with tagged steering", opener: true, queued: true, tag: "queued-input" },
+		{ name: "an untagged queue continuation", opener: false, queued: true },
+	])("opens a turn for a credential resolver waiting on its event: $name", async ({ opener, queued, tag }) => {
+		const mock = createMockModel({ responses: [{ content: ["done"] }] });
+		const opened = Promise.withResolvers<void>();
+		const agent = new Agent({
+			initialState: { model: mock.model },
+			streamFn: mock.stream,
+			getApiKey: async () => {
+				await withTimeout(opened.promise, 2_000, "turn_start did not release the credential wait");
+				return "test-key";
+			},
+		});
+		agent.subscribe(event => {
+			if (event.type === "turn_start") opened.resolve();
+		});
+		if (queued) agent.steer({ ...createUserMessage("queued steer"), tag });
+		if (opener) await agent.prompt("native prompt");
+		else await agent.continue();
+		expect(agent.state.error).toBeUndefined();
+		expect(mock.calls).toHaveLength(1);
+		expect(mock.calls[0]?.context.messages).toHaveLength(Number(opener) + Number(queued));
+	});
+
+	it("delivers a prompt when the input preparation list is empty", async () => {
+		const context: AgentContext = { systemPrompt: ["Test"], messages: [], tools: [] };
+		const mock = createMockModel({ responses: [{ content: ["done"] }] });
+		const prompt = createUserMessage("unprepared prompt");
+		const stream = agentLoop(
+			[prompt],
+			context,
+			{
+				model: mock.model,
+				convertToLlm: identityConverter,
+				getInputPreparations: () => [],
+			},
+			undefined,
+			mock.stream,
+		);
+		await stream.result();
+		expect(mock.calls).toHaveLength(1);
+		expect(mock.calls[0]?.context.messages).toEqual([prompt]);
+	});
+
 	it("ends gracefully without a provider call after the deadline", async () => {
 		const context: AgentContext = {
 			systemPrompt: ["You are helpful."],
@@ -153,6 +208,114 @@ describe("agentLoop with AgentMessage", () => {
 		expect(result.telemetry?.chats.total).toBe(1);
 		expect(result.coverage?.modelsUsed).toEqual([mock.model.id]);
 	});
+
+	it.each(["once", "each request", "record only", "credential pause"] as const)(
+		"handles stale input preparation without phantom model calls (%s)",
+		async mode => {
+			const mock = createMockModel({ handler: { content: ["done"] } });
+			const context: AgentContext = { systemPrompt: ["Test"], messages: [], tools: [] };
+			const input = createUserMessage("staged input");
+			const companion = createUserMessage("draft companion");
+			const commit = vi.fn(() => true);
+			let revision = 0;
+			let prepared = 0;
+			let providerGates = 0;
+			let credentialLookups = 0;
+			const preview = (invalidate: boolean) => {
+				const current = revision;
+				return {
+					systemPrompt: context.systemPrompt,
+					baseSystemPrompt: context.systemPrompt,
+					claimsRecall: false,
+					messages: [companion],
+					isCurrent: () => !invalidate && revision === current,
+					commit,
+				};
+			};
+			const { stream, detailed } = agentLoopDetailed(
+				[input],
+				context,
+				{
+					model: mock.model,
+					convertToLlm: identityConverter,
+					getInputPreparations: () => [
+						{
+							owners: [input],
+							initial: preview(false),
+							isOwned: () => true,
+							prepare: (_base, _signal, forProvider) =>
+								preview(++prepared < 64 && mode === "record only" && !forProvider),
+						},
+					],
+					beforeModelCall: () => {
+						providerGates++;
+						if (mode === "record only") {
+							revision++;
+							return { stop: true };
+						}
+						if (mode === "once" || mode === "each request") {
+							if (providerGates === 1 || (mode === "each request" && providerGates < 64)) revision++;
+						}
+					},
+					getApiKey:
+						mode === "credential pause"
+							? () => {
+									if (++credentialLookups === 1) agentPauseGate.pause();
+									return "test-key";
+								}
+							: undefined,
+					onPauseChange: paused => {
+						if (mode === "credential pause" && paused) {
+							revision++;
+							agentPauseGate.resume();
+						}
+					},
+				},
+				undefined,
+				mock.stream,
+			);
+			try {
+				if (mode === "each request") {
+					const error = "Input context changed again before the model request could start";
+					await expect(detailed()).rejects.toThrow(error);
+					const recorded: AgentMessage[] = [];
+					await expect(
+						(async () => {
+							for await (const event of stream) {
+								if (event.type === "message_end") recorded.push(event.message);
+							}
+						})(),
+					).rejects.toThrow(error);
+					expect(recorded).toEqual([input]);
+					expect(mock.calls).toHaveLength(0);
+					expect(providerGates).toBe(2);
+					expect(prepared).toBe(2);
+					expect(commit).not.toHaveBeenCalled();
+					return;
+				}
+				const result = await detailed();
+				if (mode === "record only") {
+					expect(mock.calls).toHaveLength(0);
+					expect(providerGates).toBe(1);
+					expect(prepared).toBe(2);
+					expect(result.messages).toEqual([input]);
+					expect(result.telemetry?.stepCount).toBe(0);
+					expect(commit).not.toHaveBeenCalled();
+					return;
+				}
+				expect(mock.calls).toHaveLength(1);
+				expect(providerGates).toBe(2);
+				expect(prepared).toBe(2);
+				expect(commit).toHaveBeenCalledTimes(1);
+				expect(result.telemetry?.stepCount).toBe(1);
+				expect(result.telemetry?.chats.total).toBe(1);
+				expect(result.telemetry?.errors.total).toBe(0);
+				if (mode === "credential pause") expect(credentialLookups).toBe(2);
+			} finally {
+				if (mode === "credential pause") agentPauseGate.resume();
+			}
+		},
+	);
 
 	it("re-samples when an assistant turn ends with a pause_turn stop", async () => {
 		const context: AgentContext = { systemPrompt: ["You are helpful."], messages: [], tools: [] };
@@ -813,6 +976,80 @@ describe("agentLoop with AgentMessage", () => {
 		expect(toolStart.args.__parseError).toBeDefined(); // keeps __parseError for visibility of parse failure
 	});
 
+	// A tool call's arguments are any JSON, as deep as JSON.parse reads; validation walks them before the tool runs.
+	it("runs a strict tool whose valid arguments nest past JSON.stringify's reach", async () => {
+		const received: unknown[] = [];
+		const toolSchema = type({ data: "object" });
+		const tool: AgentTool<typeof toolSchema, { data: object }> = {
+			name: "store",
+			label: "Store",
+			description: "Store tool",
+			parameters: toolSchema,
+			async execute(_toolCallId, params) {
+				received.push(params.data);
+				return { content: [{ type: "text", text: "stored" }] };
+			},
+		};
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
+		const mock = createMockModel({
+			responses: [
+				{ content: [{ type: "toolCall", id: "tool-1", name: "store", arguments: { data: nestedChain() } }] },
+				{ content: ["done"] },
+			],
+		});
+		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
+
+		const messages = await agentLoop(
+			[createUserMessage("store it")],
+			context,
+			config,
+			undefined,
+			mock.stream,
+		).result();
+
+		const result = messages.find((message): message is ToolResultMessage => message.role === "toolResult");
+		expect(result?.isError).toBe(false);
+		expect(received.map(nestingOf)).toEqual([{ levels: DEEP_LEVELS, bottom: { leaf: "bottom" } }]);
+	});
+
+	it("reports a schema failure of arguments nested past JSON.stringify's reach as the validation error", async () => {
+		const toolSchema = type({ count: "number" });
+		const tool: AgentTool<typeof toolSchema, { count: number }> = {
+			name: "count",
+			label: "Count",
+			description: "Count tool",
+			parameters: toolSchema,
+			async execute() {
+				return { content: [] };
+			},
+		};
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
+		const mock = createMockModel({
+			responses: [
+				{ content: [{ type: "toolCall", id: "tool-1", name: "count", arguments: { count: nestedChain() } }] },
+				{ content: ["done"] },
+			],
+		});
+		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
+
+		const messages = await agentLoop(
+			[createUserMessage("count it")],
+			context,
+			config,
+			undefined,
+			mock.stream,
+		).result();
+
+		const result = messages.find((message): message is ToolResultMessage => message.role === "toolResult");
+		expect(result?.isError).toBe(true);
+		const text = toolResultText(result!);
+		expect(text).toStartWith(
+			'Validation failed for tool "count":\n  - count: count must be a number (was an object)',
+		);
+		// The received arguments are written whole, on one line past the depth indentation would square.
+		expect(text).toEndWith(`Received arguments:\n{"count":${nestedChainJson()}}`);
+	});
+
 	it("reports malformed JSON to the model instead of running a lenient tool with empty args", async () => {
 		const toolSchema = type({ value: "string" });
 		const executed: unknown[] = [];
@@ -1312,7 +1549,11 @@ describe("agentLoop with AgentMessage", () => {
 		expect(text).not.toContain("Tool execution failed due to an error");
 		expect(text.toLowerCase()).toContain("not executed");
 		expect(text.toLowerCase()).toContain("provider");
-		expect(text).toContain("Codex websocket transport error: websocket closed (1000)");
+		// The provider's own words must NOT be here: `content` is replayed to the
+		// model on every later request, and a refusal quoted there gets the next
+		// turn refused too, permanently. `details.upstreamError`
+		// below keeps them for the UI, telemetry and ACP.
+		expect(text).not.toContain("Codex websocket transport error: websocket closed (1000)");
 
 		// Structured details on the synthetic result let downstream consumers
 		// (UI, telemetry, ACP) distinguish it from a real tool failure without
@@ -5573,6 +5814,74 @@ describe("agentLoop pre-model-call gate", () => {
 		expect(agent.state.messages.filter(message => message === reminder)).toHaveLength(2);
 	});
 
+	it("compares a per-call message with the last request sent, not with one the gate stopped", async () => {
+		const contexts: Context[] = [];
+		// As a provider does, each reply reports its response (`onResponse`), which takes the per-call record.
+		const mock = createMockModel({
+			responses: [
+				context => {
+					contexts.push(context);
+					return { content: ["first"], responseHeaders: {} };
+				},
+				context => {
+					contexts.push(context);
+					return { content: ["third"], responseHeaders: {} };
+				},
+			],
+		});
+		// A context hook's note ahead of the history, rebuilt for every request.
+		let note = "status: idle";
+		const agent = new Agent({
+			initialState: { model: mock.model },
+			streamFn: (model, context, options) => mock.stream(model, context, options),
+			transformContext: async messages => {
+				const status: AgentMessage = { role: "user", content: note, timestamp: 0 };
+				markPerCallContextMessage(status);
+				return [status, ...messages];
+			},
+		});
+		let gateCalls = 0;
+		agent.setBeforeModelCall(() => (++gateCalls === 2 ? { stop: true, reason: "over budget" } : undefined));
+
+		await agent.prompt("first");
+		note = "status: busy";
+		// The gate stops this request: the provider never sees the new note.
+		await agent.prompt("second");
+		await agent.prompt("third");
+
+		expect(contexts).toHaveLength(2);
+		const [, third] = contexts;
+		// The note changed since the last request sent, so it is no history the cache holds: it stays per-call.
+		expect(third?.messages[0]?.content).toBe("status: busy");
+		expect(isPerCallContextMessage(third?.messages[0])).toBe(true);
+	});
+
+	it("keeps settled per-call message identity in append-only requests", async () => {
+		const mock = createMockModel({ handler: { content: ["done"], responseHeaders: {} } });
+		let timestamp = 0;
+		const agent = new Agent({
+			initialState: { model: mock.model },
+			streamFn: mock.stream,
+			appendOnlyContext: new AppendOnlyContextManager(),
+			transformContext: async messages => {
+				const note: Message = { role: "user", content: "unchanged status", timestamp: ++timestamp };
+				markPerCallContextMessage(note);
+				return [note, ...messages];
+			},
+		});
+		await agent.prompt("first");
+		await agent.prompt("second");
+		await agent.prompt("third");
+
+		expect(mock.calls).toHaveLength(3);
+		const [first, second, third] = mock.calls.map(({ context }) => context.messages[0]);
+		expect(isPerCallContextMessage(first)).toBe(true);
+		expect(isPerCallContextMessage(second)).toBe(false);
+		expect(second?.content).toBe("unchanged status");
+		expect(isPerCallContextMessage(third)).toBe(false);
+		expect(third?.content).toBe("unchanged status");
+	});
+
 	it("closes an open Harmony retry turn when the gate stops the retry", async () => {
 		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [] };
 		const mock = createMockModel({
@@ -7007,11 +7316,15 @@ describe("agentLoop passive additionalContext", () => {
 		const toolResult = messages[2] as ToolResultMessage;
 		expect(toolResult.toolCallId).toBe("tc-late-1");
 		expect(toolResult.isError).toBe(true);
+		// The deadline is omp's own reason, not the provider's, so the model is
+		// still told it. Only provider text is withheld from `content`.
 		const text = toolResult.content
 			.filter((c): c is { type: "text"; text: string } => c.type === "text")
 			.map(c => c.text)
 			.join("\n");
 		expect(text).toContain("Deadline exceeded");
+		const details = toolResult.details as SyntheticToolResultDetails;
+		expect(details.upstreamError).toBeUndefined();
 		expect(events.map(event => event.type)).toContain("agent_end");
 	});
 

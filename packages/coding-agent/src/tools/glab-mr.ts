@@ -5,7 +5,13 @@ import { CwdLookupMemo } from "../utils/forge-cli";
 import { gitlab } from "../utils/gitlab";
 import { type PrDiffPayload, parsePrUnifiedDiff } from "./gh-pr-diff";
 import type { ViewLookupResult } from "./gh-view";
-import { GITLAB_TOKEN_ENV_VARS, getGlabConfigPath, getOrFetchView, resolveGitlabCacheAuthKey } from "./github-cache";
+import {
+	GITLAB_TOKEN_ENV_VARS,
+	getGlabConfigPath,
+	getOrFetchView,
+	keepSharedCopy,
+	resolveGitlabCacheAuthKey,
+} from "./github-cache";
 import { ToolAbortError } from "./tool-errors";
 
 /**
@@ -158,12 +164,13 @@ export async function getOrFetchMrDiff(options: MrDiffLookupOptions): Promise<Vi
 		includeComments: false,
 		settings: options.settings,
 		authKey,
-		fetchFresh: () => fetchMrDiffFresh(options.cwd, options.project, options.iid, options.signal),
+		signal: options.signal,
+		fetchFresh: signal => fetchMrDiffFresh(options.cwd, options.project, options.iid, signal),
 	});
 	return {
 		rendered: lookup.rendered,
 		sourceUrl: lookup.sourceUrl,
-		payload: { unified: lookup.rendered, files: lookup.payload.files },
+		payload: keepSharedCopy({ unified: lookup.rendered, files: lookup.payload.files }, lookup.payload),
 		status: lookup.status,
 		fetchedAt: lookup.fetchedAt,
 	};
