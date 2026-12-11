@@ -2216,3 +2216,250 @@ inventory(
 	},
 	APPEND_ONLY_TARGETS,
 );
+
+// Delta requests carry no leading items, so the rows on how a full request's leading items go out run on the gateway.
+const FULL_REQUEST_TARGETS = APPEND_ONLY_TARGETS.filter(target => !target.direct);
+
+/** A `before_provider_request` hook that adds a credential-bearing MCP declaration while `exceptional()` holds. */
+function credentialHook(exceptional: () => boolean): ExtensionFactory {
+	return pi => {
+		pi.on("before_provider_request", event => {
+			if (!exceptional()) return undefined;
+			const payload = event.payload as WireRequest;
+			return { ...payload, tools: [...(payload.tools ?? []), { ...MCP_SERVER, authorization: MCP_CREDENTIAL }] };
+		});
+	};
+}
+
+inventory(
+	"credential tools: a prompt change after an exceptional first request",
+	() => {
+		let exceptional = true;
+		return {
+			count: 2,
+			customPrefix: true,
+			options: { extensions: [credentialHook(() => exceptional)] },
+			async drive(fixture) {
+				await fixture.session.prompt("Request whose tools carry an MCP credential.");
+				exceptional = false;
+				await changePersonality(fixture);
+				await fixture.session.prompt("After the prompt change.");
+			},
+			assert(requests, { session }) {
+				const [credential, changed] = logical(requests);
+				expectInputSequence([credential!, changed!]);
+				expectPromptChange(credential!, changed!, session, PRAGMATIC);
+			},
+		};
+	},
+	APPEND_ONLY_TARGETS,
+);
+
+inventory(
+	"named tool choice on a string-only host: a prompt change after an exceptional first request",
+	() => ({
+		count: 3,
+		customPrefix: true,
+		modelsYml: models =>
+			models.replace(
+				"compat: {supportsDeveloperRole: true}",
+				"compat: {supportsDeveloperRole: true, supportsNamedToolChoice: false}",
+			),
+		reply(_request, turn) {
+			if (turn === 1) return responsesToolCallAnswer(turn, "read", { i: "Read the fixture", path: "note.txt" });
+			// The request after the tool result is rejected, so no ordinary request is accepted before the change.
+			if (turn === 2) {
+				return Response.json(
+					{ error: { type: "invalid_request_error", message: "Invalid value." } },
+					{ status: 400 },
+				);
+			}
+		},
+		async drive(fixture) {
+			const { session, dir } = fixture;
+			await Bun.write(dir.join("note.txt"), "The fixture note.\n");
+			session.setForcedToolChoice("read");
+			await session.prompt("Read the fixture with the forced tool.");
+			await changePersonality(fixture);
+			await session.prompt("After the prompt change.");
+		},
+		assert(requests, { session }) {
+			const sent = logical(requests);
+			expect(sent[0]!.tool_choice, "the first request is the exceptional one").toBe("required");
+			expectInputSequence(sent);
+			expectPromptChange(sent[1]!, sent[2]!, session, PRAGMATIC);
+		},
+	}),
+	APPEND_ONLY_TARGETS,
+);
+
+inventory(
+	"every request exceptional: the idle flush blanks no tool result",
+	() => {
+		let advanceDuringReply: (() => void) | undefined;
+		return {
+			count: 6,
+			customPrefix: true,
+			options: {
+				extensions: [credentialHook(() => true)],
+				settings: Settings.isolated({ ...defaultSettings, "compaction.supersedeReads": true }),
+			},
+			reply(_request, turn, messages) {
+				if (turn === 1 || turn === 3)
+					return call(turn, messages, "read", { i: "Read the fixture", path: "note.txt" });
+				if (turn === 5) advanceDuringReply?.();
+				return undefined;
+			},
+			async drive({ session, dir, setClock }) {
+				await Bun.write(dir.join("note.txt"), "The original read result.\n".repeat(8));
+				await session.prompt("Read the fixture.");
+				// Keep the stale result outside the 8,000-token warm prune window.
+				await session.prompt(
+					`Read the fixture again.\n${"Retain this separation from the first tool result. ".repeat(1100)}`,
+				);
+				// Maintenance measures from the newest message, so move time after turn five starts streaming.
+				advanceDuringReply = () => setClock(91);
+				await session.prompt("Check the retained results before maintenance.");
+				await session.prompt("Resume after the idle flush interval.");
+			},
+			assert(requests, { session }) {
+				expect(responsePrefixRecords(session), "a credential request kept a prefix").toEqual([]);
+				expect(
+					session.sessionManager
+						.getBranch()
+						.filter(
+							entry =>
+								entry.type === "message" &&
+								entry.message.role === "toolResult" &&
+								entry.message.prunedAt !== undefined,
+						),
+					"a tool result was blanked while the session kept its leading items",
+				).toEqual([]);
+				expectInputSequence(logical(requests));
+			},
+		};
+	},
+	APPEND_ONLY_TARGETS,
+);
+
+/** A hook that leaves the first request alone and rewrites every later one with `rewrite`. */
+function laterRequestsHook(rewrite: (input: ResponsesInputItem[]) => ResponsesInputItem[]): ExtensionFactory {
+	let requests = 0;
+	return pi => {
+		pi.on("before_provider_request", event => {
+			if (++requests === 1) return undefined;
+			const payload = event.payload as WireRequest;
+			return { ...payload, input: rewrite(payload.input ?? []) };
+		});
+	};
+}
+
+inventory(
+	"payload hook sends the kept developer items in the explicit message form",
+	() => ({
+		count: 3,
+		customPrefix: true,
+		options: {
+			extensions: [
+				laterRequestsHook(input =>
+					input.map(item =>
+						item.type === undefined && item.role === "developer" && typeof item.content === "string"
+							? { type: "message", role: "developer", content: [{ type: "input_text", text: item.content }] }
+							: item,
+					),
+				),
+			],
+		},
+		async drive({ session }) {
+			await session.prompt("First request.");
+			await session.prompt("Request whose hook rewrites the form of the system prompt.");
+			await session.prompt("Another such request.");
+		},
+		assert(requests) {
+			const sent = logical(requests);
+			for (const [index, request] of sent.entries()) {
+				expect(
+					leadingDeveloperTexts(request),
+					`request ${index + 1} does not send the kept items once, in their own form`,
+				).toEqual(leadingDeveloperTexts(sent[0]!));
+			}
+			expectInputSequence(sent);
+		},
+	}),
+	FULL_REQUEST_TARGETS,
+);
+
+const HOOK_CONTEXT = { role: "user", content: [{ type: "input_text", text: "Context the hook puts first." }] };
+
+inventory(
+	"payload hook puts an item in front of the kept developer items",
+	() => ({
+		count: 3,
+		customPrefix: true,
+		options: { extensions: [laterRequestsHook(input => [HOOK_CONTEXT, ...input])] },
+		async drive({ session }) {
+			await session.prompt("First request.");
+			await session.prompt("Request whose hook puts an item first.");
+			await session.prompt("Another such request.");
+		},
+		assert(requests) {
+			const [first, ...later] = logical(requests);
+			const kept = leadingDeveloperTexts(first!);
+			for (const [index, request] of later.entries()) {
+				expect(request.input?.[0], `request ${index + 2} lost the hook's item`).toEqual(HOOK_CONTEXT);
+				expect(
+					request.input?.slice(1, 1 + kept.length).map(item => item.content),
+					`request ${index + 2} does not send the kept items once, after the hook's item`,
+				).toEqual(kept);
+				expect(
+					request.input?.filter(item => kept.includes(item.content)),
+					`request ${index + 2} sent the kept items twice`,
+				).toHaveLength(kept.length);
+			}
+			expectInputSequence(later);
+		},
+	}),
+	FULL_REQUEST_TARGETS,
+);
+
+const HOOK_RULE = "\n\nFollow the rule the hook adds.";
+
+inventory(
+	"payload hook makes the same edit on every request",
+	() => {
+		const extension: ExtensionFactory = pi => {
+			pi.on("before_provider_request", event => {
+				const payload = event.payload as WireRequest;
+				const [lead, ...rest] = payload.input ?? [];
+				if (lead?.role !== "developer" || typeof lead.content !== "string" || lead.content.endsWith(HOOK_RULE)) {
+					return undefined;
+				}
+				return { ...payload, input: [{ ...lead, content: `${lead.content}${HOOK_RULE}` }, ...rest] };
+			});
+		};
+		return {
+			count: 3,
+			customPrefix: true,
+			options: { extensions: [extension] },
+			async drive({ session }) {
+				await session.prompt("First turn.");
+				await session.prompt("Second turn.");
+				await session.prompt("Third turn.");
+			},
+			assert(requests, { session }) {
+				const [first, ...later] = logical(requests);
+				expect(textOf(first!.input?.[0]), "the hook edited the first request").toContain(HOOK_RULE.trim());
+				for (const [index, request] of later.entries()) {
+					expect(request.input?.[0], `request ${index + 2} did not resend the edited item`).toEqual(
+						first!.input?.[0],
+					);
+				}
+				expect(customTypes(session), "a request contradicted the hook's edit").not.toContain(
+					"system-prompt-change",
+				);
+				expectInputSequence([first!, ...later]);
+			},
+		};
+	},
+	APPEND_ONLY_TARGETS,
+);
