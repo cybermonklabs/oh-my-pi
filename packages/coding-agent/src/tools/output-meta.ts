@@ -443,9 +443,9 @@ export class OutputMetaBuilder {
 		return this;
 	}
 
-	/** Add LSP diagnostics. No-op if no messages. */
-	diagnostics(summary: string, messages: string[]): this {
-		if (messages.length === 0) return this;
+	/** Add findings or an incomplete diagnostic outcome, including status-only results. */
+	diagnostics(summary: string, messages: string[], incomplete = false): this {
+		if (messages.length === 0 && !incomplete) return this;
 		this.#meta.diagnostics = { summary, messages };
 		return this;
 	}

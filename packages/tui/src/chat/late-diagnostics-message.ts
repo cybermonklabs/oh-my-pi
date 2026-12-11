@@ -8,6 +8,8 @@ import { card, span, text, withHidden } from "../native/describe";
 import { type NativeNode, type NativeUiEvent, rootToggleExpanded } from "../native/node";
 import { plainText } from "../native/spans";
 import { Memo } from "../native/memo";
+import type { FileDiagnosticsResult } from "../tools/lsp";
+import { hasUnverifiedDiagnostics } from "../tools/diagnostics";
 
 /** Diagnostics shown by the collapsed native card, matching the ANSI tree's collapsed count. */
 const COLLAPSED_DIAGNOSTICS = 5;
@@ -15,18 +17,13 @@ const COLLAPSED_DIAGNOSTICS = 5;
 const EMPTY_ROWS: readonly string[] = [];
 
 /** One file's worth of late LSP diagnostics, as carried on the transcript message. */
-export interface LateDiagnosticsFile {
+export interface LateDiagnosticsFile extends Partial<FileDiagnosticsResult> {
 	path?: string;
-	summary?: string;
-	errored?: boolean;
-	messages?: string[];
 }
 
 /** A tool frame (edit/write) that takes late diagnostics for its own paths. */
 interface LateDiagnosticsTarget {
-	attachLateDiagnostics(
-		files: readonly { path: string; summary: string; errored: boolean; messages: string[] }[],
-	): boolean;
+	attachLateDiagnostics(files: readonly (FileDiagnosticsResult & { path: string })[]): boolean;
 }
 
 /**
@@ -52,6 +49,8 @@ export function routeLateDiagnostics(
 					summary: file.summary ?? "",
 					errored: file.errored === true,
 					messages: file.messages ?? [],
+					unreported: file.unreported,
+					incomplete: file.incomplete,
 				}
 			: undefined;
 		const routed =
@@ -153,21 +152,25 @@ export class LateDiagnosticsMessageComponent extends Container {
 	}
 
 	/** Aggregate file payloads; undefined when there is nothing to render. */
-	#diagnosticInput(): { errored: boolean; summary: string; messages: string[] } | undefined {
+	#diagnosticInput(): FileDiagnosticsResult | undefined {
 		const messages: string[] = [];
 		const summaries: string[] = [];
+		const unreported: string[] = [];
+		const incomplete: NonNullable<FileDiagnosticsResult["incomplete"]> = [];
 		let errored = false;
 		for (const file of this.#files) {
-			if (file.messages?.length) messages.push(...file.messages);
+			messages.push(...(file.messages ?? []));
 			if (file.summary) summaries.push(file.summary);
-			if (file.errored) errored = true;
+			errored ||= file.errored === true;
+			unreported.push(...(file.unreported ?? []));
+			incomplete.push(...(file.incomplete ?? []));
 		}
-		if (messages.length === 0) return undefined;
-		return { errored, summary: summaries.join(", "), messages };
+		const diagnostics = { errored, summary: summaries.join(", "), messages, unreported, incomplete };
+		return messages.length === 0 && !hasUnverifiedDiagnostics(diagnostics) ? undefined : diagnostics;
 	}
 
 	/** Render one branch of the diagnostic tree, reusing the tool renderer. */
-	#format(input: { errored: boolean; summary: string; messages: string[] }, expanded: boolean): string {
+	#format(input: FileDiagnosticsResult, expanded: boolean): string {
 		return formatDiagnostics(input, expanded, theme, fp => theme.getLangIcon(getLanguageFromPath(fp)), {
 			title: "Late diagnostics",
 		}).replace(/^\n+/, "");

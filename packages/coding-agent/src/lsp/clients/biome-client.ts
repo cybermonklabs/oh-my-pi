@@ -1,226 +1,178 @@
-/**
- * Biome CLI-based linter client.
- * Uses Biome's CLI with JSON output instead of LSP (which has stale diagnostics issues).
- */
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { logger } from "@oh-my-pi/pi-utils";
-import type { Diagnostic, DiagnosticSeverity, LinterClient, ServerConfig } from "../../lsp/types";
+import { isRecord } from "@oh-my-pi/pi-utils";
+import type { Diagnostic, DiagnosticSeverity, LinterClient, ServerConfig } from "../types";
+import { BiomeCleanupError, runBiome } from "./biome-process";
+import { disposeBiomeScans, scheduleBiomeScan } from "./biome-scheduler";
 
-// =============================================================================
-// Biome JSON Output Types
-// =============================================================================
+export const BIOME_ROOT_MARKERS = ["biome.json", "biome.jsonc"] as const;
 
-interface BiomeJsonOutput {
-	diagnostics: BiomeDiagnostic[];
+async function snapshotState(target: string): Promise<string> {
+	return String(Bun.hash(await Bun.file(target).arrayBuffer()));
 }
 
-/**
- * A single diagnostic from Biome's `--reporter=json` output (Biome 2.x).
- *
- * Positions are 1-indexed `{ line, column }` pairs; the path is a plain string
- * relative to the CLI's cwd. Older releases used byte-offset `span`s, which
- * this client no longer parses.
- */
-interface BiomeDiagnostic {
-	category: string; // e.g., "lint/correctness/noUnusedVariables"
-	severity: string; // "error" | "warning" | "info" | "hint"
-	message: string;
-	location?: {
-		path?: string;
-		start?: { line: number; column: number };
-		end?: { line: number; column: number };
-	};
-}
-
-// =============================================================================
-// Helpers
-// =============================================================================
-
-/**
- * Parse Biome severity to LSP DiagnosticSeverity.
- */
 function parseSeverity(severity: string): DiagnosticSeverity {
 	switch (severity) {
+		case "fatal":
 		case "error":
 			return 1;
 		case "warning":
 			return 2;
+		case "information":
 		case "info":
 			return 3;
 		case "hint":
 			return 4;
 		default:
-			return 2;
+			throw new Error(`Unrecognized Biome diagnostic severity: ${severity}`);
 	}
 }
 
-/**
- * Run a Biome CLI command.
- */
-async function runBiome(
-	args: string[],
-	cwd: string,
-	resolvedCommand?: string,
-	signal?: AbortSignal,
-): Promise<{ stdout: string; stderr: string; success: boolean }> {
-	const command = resolvedCommand ?? "biome";
-
-	try {
-		const proc = Bun.spawn([command, ...args], {
-			cwd,
-			stdout: "pipe",
-			stderr: "pipe",
-			windowsHide: true,
-			signal,
-		});
-
-		const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
-		const exitCode = await proc.exited;
-		signal?.throwIfAborted();
-
-		return { stdout, stderr, success: exitCode === 0 };
-	} catch (err) {
-		if (signal?.aborted) throw err;
-		return { stdout: "", stderr: String(err), success: false };
-	}
+function reportError(message: string, stderr = ""): Error {
+	const detail = stderr.trim().replace(/\s+/g, " ").slice(0, 1_000);
+	return new Error(`Biome diagnostics incomplete: ${message}${detail ? ` (${detail})` : ""}`);
 }
 
-// Surface broken-binary / CLI failures once instead of silently reporting
-// "no diagnostics" forever (and instead of spamming every writethrough).
-const reportedBiomeFailures = new Set<string>();
-
-function warnBiomeOnce(key: string, message: string, meta: Record<string, unknown>): void {
-	if (reportedBiomeFailures.has(key)) return;
-	reportedBiomeFailures.add(key);
-	logger.warn(message, meta);
+function position(value: unknown): { line: number; character: number } | undefined {
+	if (
+		!isRecord(value) ||
+		typeof value.line !== "number" ||
+		typeof value.column !== "number" ||
+		!Number.isInteger(value.line) ||
+		!Number.isInteger(value.column) ||
+		value.line < 1 ||
+		value.column < 1
+	)
+		return undefined;
+	return { line: value.line - 1, character: value.column - 1 };
 }
 
-// =============================================================================
-// Biome Client
-// =============================================================================
-
-/**
- * Biome CLI-based linter client.
- * Parses Biome's --reporter=json output into LSP Diagnostic format.
- */
+/** Biome's native CLI preserves project/type rules and plugins. */
 export class BiomeClient implements LinterClient {
-	/** Factory method for creating BiomeClient instances */
 	static create(config: ServerConfig, cwd: string): LinterClient {
 		return new BiomeClient(config, cwd);
 	}
 
+	readonly #lifetime = new AbortController();
+	readonly #formatting = new Set<Promise<string>>();
+	readonly #command: string;
+	readonly #args: string[];
+	readonly #identity: string;
+
 	constructor(
-		private readonly config: ServerConfig,
+		config: ServerConfig,
 		private readonly cwd: string,
-	) {}
+	) {
+		this.#command = config.resolvedCommand ?? config.command;
+		this.#args = (config.args ?? []).filter(arg => arg !== "lsp-proxy");
+		this.#identity = JSON.stringify([cwd, this.#command, this.#args]);
+	}
 
-	async format(filePath: string, content: string): Promise<string> {
-		// Keep the standalone LinterClient contract: callers supply the content to
-		// format, regardless of what is currently on disk.
+	format(filePath: string, content: string, signal?: AbortSignal): Promise<string> {
+		const combined = signal ? AbortSignal.any([signal, this.#lifetime.signal]) : this.#lifetime.signal;
+		const pending = this.#format(filePath, content, combined);
+		this.#formatting.add(pending);
+		void pending.then(
+			() => this.#formatting.delete(pending),
+			() => this.#formatting.delete(pending),
+		);
+		return pending;
+	}
+
+	async #format(filePath: string, content: string, signal: AbortSignal): Promise<string> {
+		signal.throwIfAborted();
+		// The standalone formatter contract supplies bytes, not an on-disk snapshot.
 		await Bun.write(filePath, content);
-
-		const result = await runBiome(["format", "--write", filePath], this.cwd, this.config.resolvedCommand);
-
-		if (result.success) {
-			return await Bun.file(filePath).text();
+		try {
+			const result = await runBiome(["format", "--write", ...this.#args, filePath], this.cwd, this.#command, signal);
+			return result.ok ? await Bun.file(filePath).text() : content;
+		} catch (error) {
+			if (signal.aborted || error instanceof BiomeCleanupError) throw error;
+			return content;
 		}
-
-		// Format failed, return original
-		return content;
 	}
 
 	async lint(filePath: string, signal?: AbortSignal): Promise<Diagnostic[]> {
-		// Run biome lint with JSON reporter
-		const result = await runBiome(
-			["lint", "--reporter=json", filePath],
-			this.cwd,
-			this.config.resolvedCommand,
-			signal,
+		const combined = signal ? AbortSignal.any([signal, this.#lifetime.signal]) : this.#lifetime.signal;
+		combined.throwIfAborted();
+		const resolvedCwd = await fs.realpath(this.cwd).catch(() => path.resolve(this.cwd));
+		const target = await fs.realpath(path.resolve(resolvedCwd, filePath));
+		if (!(await fs.stat(target)).isFile()) throw reportError("target is not a regular file");
+		const state = await snapshotState(target);
+		combined.throwIfAborted();
+		return scheduleBiomeScan(
+			this,
+			target,
+			state,
+			this.#identity,
+			async scanSignal => {
+				if ((await snapshotState(target)) !== state) {
+					throw reportError("cancelled: target was superseded before analysis");
+				}
+				const result = await runBiome(
+					["lint", "--reporter=json", ...this.#args, target],
+					this.cwd,
+					this.#command,
+					scanSignal,
+				);
+				// Exit 1 is Biome's lint-findings status. Other command failures and
+				// signals remain failures even if they happened to print JSON first.
+				if (result.exitCode !== 0 && result.exitCode !== 1) {
+					throw reportError(`command exited with code ${result.exitCode}`, result.stderr);
+				}
+				const diagnostics = this.#parseJsonOutput(result.stdout, target, resolvedCwd);
+				if (result.exitCode === 1 && diagnostics.length === 0) {
+					throw reportError("command failed without target lint findings", result.stderr);
+				}
+				if ((await snapshotState(target)) !== state) {
+					throw reportError("cancelled: target changed during analysis");
+				}
+				return diagnostics;
+			},
+			combined,
 		);
-
-		// Biome exits non-zero when diagnostics are found, so only an empty
-		// stdout signals an actual run failure (missing binary, CLI error).
-		if (!result.success && result.stdout.trim().length === 0) {
-			warnBiomeOnce(`run:${this.cwd}`, "Biome lint failed; reporting no diagnostics", {
-				cwd: this.cwd,
-				stderr: result.stderr.slice(0, 500),
-			});
-			return [];
-		}
-
-		return this.#parseJsonOutput(result.stdout, filePath);
 	}
 
-	/**
-	 * Parse Biome's JSON output into LSP Diagnostics.
-	 */
-	#parseJsonOutput(jsonOutput: string, targetFile: string): Diagnostic[] {
-		let parsed: BiomeJsonOutput;
+	#parseJsonOutput(output: string, target: string, resolvedCwd: string): Diagnostic[] {
+		let parsed: unknown;
 		try {
-			parsed = JSON.parse(jsonOutput);
+			parsed = JSON.parse(output);
 		} catch {
-			warnBiomeOnce(`parse:${this.cwd}`, "Failed to parse Biome JSON output; reporting no diagnostics", {
-				cwd: this.cwd,
-				file: targetFile,
-			});
-			return [];
+			throw reportError(output.trim() ? "malformed JSON report" : "no JSON report");
 		}
-
-		const emitted = parsed.diagnostics ?? [];
-		const target = path.resolve(targetFile);
+		if (!isRecord(parsed) || !Array.isArray(parsed.diagnostics)) throw reportError("missing diagnostics array");
 		const diagnostics: Diagnostic[] = [];
-		// Biome's JSON reporter is experimental and may reshape its output in
-		// patch releases. Track whether any diagnostic carried a usable location
-		// so a schema drift surfaces as a warning instead of a silent empty list.
-		let sawUsableLocation = false;
-
-		for (const diag of emitted) {
-			const location = diag.location;
-			const filePath = location?.path;
-			if (!filePath) continue;
-			sawUsableLocation = true;
-
-			// Biome reports paths relative to its cwd.
-			const diagFile = path.isAbsolute(filePath) ? filePath : path.join(this.cwd, filePath);
-
-			// Only include diagnostics for the target file.
-			if (path.resolve(diagFile) !== target) continue;
-
-			// Biome positions are 1-indexed; LSP ranges are 0-indexed.
-			const start = location.start;
-			const end = location.end ?? start;
-			const startLine = start?.line ?? 1;
-			const startColumn = start?.column ?? 1;
-			const endLine = end?.line ?? startLine;
-			const endColumn = end?.column ?? startColumn;
-
+		for (const entry of parsed.diagnostics) {
+			if (!isRecord(entry) || typeof entry.message !== "string" || typeof entry.severity !== "string") {
+				throw reportError("unusable diagnostic in JSON report");
+			}
+			const location = entry.location;
+			if (!isRecord(location) || typeof location.path !== "string" || !location.path) {
+				throw reportError(`diagnostic without a target location: ${entry.message}`);
+			}
+			if (path.resolve(resolvedCwd, location.path) !== target) continue;
+			const start = position(location.start);
+			const end = location.end === undefined ? start : position(location.end);
+			if (!start || !end || end.line < start.line || (end.line === start.line && end.character < start.character)) {
+				throw reportError("unusable diagnostic location in JSON report");
+			}
 			diagnostics.push({
-				range: {
-					start: { line: startLine - 1, character: startColumn - 1 },
-					end: { line: endLine - 1, character: endColumn - 1 },
-				},
-				severity: parseSeverity(diag.severity),
-				message: diag.message,
+				range: { start, end },
+				severity: parseSeverity(entry.severity),
+				message: entry.message,
 				source: "biome",
-				code: diag.category,
+				code: typeof entry.category === "string" ? entry.category : undefined,
 			});
 		}
-
-		// Non-empty output whose diagnostics all lacked a recognizable location
-		// means the reporter schema changed out from under us — warn loudly
-		// instead of masking the regression as "no lint issues".
-		if (emitted.length > 0 && !sawUsableLocation) {
-			warnBiomeOnce(
-				`schema:${this.cwd}`,
-				"Biome diagnostics had no recognizable location; reporter schema may have changed",
-				{ cwd: this.cwd, file: targetFile, count: emitted.length },
-			);
+		if (parsed.diagnostics.length > 0 && diagnostics.length === 0) {
+			throw reportError("report has no diagnostics attributable to the requested target");
 		}
-
 		return diagnostics;
 	}
 
-	dispose(): void {
-		// Nothing to dispose for CLI client
+	async dispose(): Promise<void> {
+		const scans = disposeBiomeScans(this);
+		this.#lifetime.abort(new Error("Biome client disposed"));
+		await Promise.all([scans, Promise.allSettled(this.#formatting)]);
 	}
 }

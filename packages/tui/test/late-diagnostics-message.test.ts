@@ -1,5 +1,8 @@
 import { beforeEach, describe, expect, it } from "bun:test";
 import { stripVTControlCharacters } from "node:util";
+import { createCustomMessage } from "@oh-my-pi/pi-agent-core/compaction/messages";
+import { LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE } from "@oh-my-pi/pi-tui/chat/messages";
+import { messageBlock, PresentedBlock, setTranscriptPresenters } from "@oh-my-pi/pi-tui/chat/transcript-presentation";
 import { LateDiagnosticsMessageComponent } from "@oh-my-pi/pi-tui/chat/late-diagnostics-message";
 import { getThemeByName, setThemeInstance } from "@oh-my-pi/pi-tui/theme";
 
@@ -108,4 +111,52 @@ describe("LateDiagnosticsMessageComponent", () => {
 		component.setToolActivityVisible(true);
 		expect(plain(component)).toContain("Late diagnostics");
 	});
+
+	it("shows a failed server's reason even when late diagnostics contain no findings", () => {
+		const component = new LateDiagnosticsMessageComponent([
+			{
+				path: "/project/target.ts",
+				summary: "diagnostics incomplete: biome: native was killed",
+				messages: [],
+				errored: false,
+				incomplete: [{ server: "biome", reason: "native was killed" }],
+			},
+		]);
+		expect(plain(component)).toContain("biome");
+		expect(plain(component)).toContain("native was killed");
+	});
+
+	it.each(["unreported", "incomplete"] as const)(
+		"labels compact late diagnostics as incomplete for %s servers without findings",
+		status => {
+			setTranscriptPresenters([() => "compact"]);
+			try {
+				for (const summary of ["", "test-lsp did not finish"]) {
+					const files = [
+						{
+							path: "/project/target.ts",
+							summary,
+							messages: [],
+							errored: false,
+							...(status === "unreported"
+								? { unreported: ["test-lsp"] }
+								: { incomplete: [{ server: "test-lsp", reason: "cancelled" }] }),
+						},
+					];
+					const message = createCustomMessage(LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE, "", true, { files }, "2026-01-01");
+					const component = new PresentedBlock(new LateDiagnosticsMessageComponent(files), messageBlock(message));
+					try {
+						const text = stripVTControlCharacters(component.render(160).join("\n"));
+						expect(text).toContain("diagnostics incomplete");
+						expect(text).not.toContain("0 diagnostics");
+						if (summary) expect(text).toContain(`diagnostics incomplete · ${summary}`);
+					} finally {
+						component.dispose();
+					}
+				}
+			} finally {
+				setTranscriptPresenters([]);
+			}
+		},
+	);
 });

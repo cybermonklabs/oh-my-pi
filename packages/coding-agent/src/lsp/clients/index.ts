@@ -1,50 +1,89 @@
-import type { LinterClient, ServerConfig } from "../../lsp/types";
+import type { LspSession } from "../session";
+import type { LinterClient, ServerConfig } from "../types";
+import { BiomeClient } from "./biome-client";
+import { resolveBiomeProject } from "./biome-project";
 import { LspLinterClient } from "./lsp-linter-client";
 
-/**
- * Linter client implementations.
- *
- * The LinterClient interface provides a common API for formatters and linters.
- * Different implementations can use LSP protocol, CLI tools, or other mechanisms.
- */
+export * from "./biome-client";
+export * from "./lsp-linter-client";
+export * from "./swiftlint-client";
 
-export { BiomeClient } from "./biome-client";
-export { LspLinterClient } from "./lsp-linter-client";
-export { SwiftLintClient } from "./swiftlint-client";
+interface CachedClient {
+	client: LinterClient;
+	config: ServerConfig;
+	sessionCwd: string;
+}
 
-// Cache of linter clients by server name + cwd
-const clientCache = new Map<string, LinterClient>();
+const clientCache = new Map<string, CachedClient>();
+const MAX_CACHED_CLIENTS = 128;
 
-/**
- * Get or create a linter client for a server configuration.
- * Uses the server's custom factory if provided, otherwise falls back to LSP.
- */
-export function getLinterClient(serverName: string, config: ServerConfig, cwd: string): LinterClient {
-	const key = `${serverName}:${cwd}`;
+export function isBiomeServer(config: ServerConfig): boolean {
+	return config.createClient === BiomeClient.create;
+}
 
-	let client = clientCache.get(key);
-	if (client) {
-		return client;
+/** Acquire the target's adapter and keep Biome requests owned by their session. */
+export function runLinterRequest<T>(
+	serverName: string,
+	config: ServerConfig,
+	cwd: string,
+	target: string,
+	request: (client: LinterClient, signal?: AbortSignal) => Promise<T>,
+	signal?: AbortSignal,
+	lspSession?: LspSession,
+): Promise<T> {
+	const run = async (requestSignal?: AbortSignal): Promise<T> => {
+		const client = await getLinterClient(serverName, config, cwd, target);
+		requestSignal?.throwIfAborted();
+		return request(client, requestSignal);
+	};
+	return lspSession && isBiomeServer(config) ? lspSession.run(signal, run) : run(signal);
+}
+
+/** Resolve a target's project and executable before selecting its cached adapter. */
+export async function getLinterClient(
+	serverName: string,
+	config: ServerConfig,
+	cwd: string,
+	target: string,
+): Promise<LinterClient> {
+	const sessionCwd = cwd;
+	if (isBiomeServer(config)) {
+		const project = await resolveBiomeProject(config, target, cwd);
+		config = project.config;
+		cwd = project.cwd;
 	}
-
-	// Use custom factory if provided
-	if (config.createClient) {
-		client = config.createClient(config, cwd);
-	} else {
-		// Default to LSP
-		client = LspLinterClient.create(config, cwd);
+	const key = JSON.stringify([serverName, sessionCwd, cwd, config]);
+	const existing = clientCache.get(key);
+	if (existing && existing.config.createClient === config.createClient) {
+		clientCache.delete(key);
+		clientCache.set(key, existing);
+		return existing.client;
 	}
-
-	clientCache.set(key, client);
+	if (existing) {
+		clientCache.delete(key);
+		await existing.client.dispose?.();
+	}
+	const client = config.createClient ? config.createClient(config, cwd) : LspLinterClient.create(config, cwd);
+	clientCache.set(key, { client, config, sessionCwd });
+	// Reserve the new entry and evict synchronously before awaiting cleanup.
+	// Concurrent project lookups must not exceed the cache's retention bound.
+	if (clientCache.size > MAX_CACHED_CLIENTS) {
+		const oldest = clientCache.entries().next().value;
+		if (oldest) {
+			clientCache.delete(oldest[0]);
+			await oldest[1].client.dispose?.();
+		}
+	}
 	return client;
 }
 
-/**
- * Clear all cached linter clients.
- */
-export function clearLinterClientCache(): void {
-	for (const client of clientCache.values()) {
-		client.dispose?.();
+/** Reload/disposal joins owned native cleanup before the old clients disappear. */
+export async function clearLinterClientCache(cwd?: string): Promise<void> {
+	const pending: Array<void | Promise<void>> = [];
+	for (const [key, entry] of clientCache) {
+		if (cwd !== undefined && entry.sessionCwd !== cwd) continue;
+		clientCache.delete(key);
+		pending.push(entry.client.dispose?.());
 	}
-	clientCache.clear();
+	await Promise.all(pending);
 }

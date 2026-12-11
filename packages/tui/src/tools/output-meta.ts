@@ -421,9 +421,9 @@ export function formatOutputNotice(meta: OutputMeta | undefined): string {
 
 	// Diagnostics
 	let diagnosticsNotice = "";
-	if (meta.diagnostics && meta.diagnostics.messages.length > 0) {
+	if (meta.diagnostics) {
 		const d = meta.diagnostics;
-		diagnosticsNotice = `\n\nLSP Diagnostics (${d.summary}):\n${formatGroupedDiagnosticMessages(d.messages)}`;
+		diagnosticsNotice = `\n\nLSP Diagnostics (${d.summary})${d.messages.length ? `:\n${formatGroupedDiagnosticMessages(d.messages)}` : ""}`;
 	}
 
 	const notice = parts.length ? `\n\n[${parts.join(". ")}]` : "";

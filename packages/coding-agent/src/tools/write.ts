@@ -1,4 +1,5 @@
 import type { WriteToolDetails } from "@oh-my-pi/pi-tui/tools/write";
+import { hasUnverifiedDiagnostics } from "@oh-my-pi/pi-tui/tools/lsp";
 import { Database } from "bun:sqlite";
 import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import * as fs from "node:fs/promises";
@@ -659,6 +660,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				? (path, result) => getDiagnosticsLedger(this.session).reduce(path, result)
 				: undefined,
 			requestTimeoutSec: cfgLspRequestTimeout.get(settings),
+			lspSession: this.session.lspSession,
 		});
 		return { writethrough, deferred: enableDiagnostics ? this.#deferredDiagnostics : undefined };
 	}
@@ -1227,7 +1229,11 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 					diagnostics: diagnostics.diagnostics,
 					madeExecutable: madeExecutable || undefined,
 					meta: outputMeta()
-						.diagnostics(diagnostics.diagnostics.summary, diagnostics.diagnostics.messages ?? [])
+						.diagnostics(
+							diagnostics.diagnostics.summary,
+							diagnostics.diagnostics.messages,
+							hasUnverifiedDiagnostics(diagnostics.diagnostics),
+						)
 						.get(),
 				},
 			};

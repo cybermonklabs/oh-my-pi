@@ -11,6 +11,7 @@ import { tryFileUri } from "../render/hyperlink";
 import { type ParsedDiagnostic, parseDiagnosticMessage, pathNameStart, shortenPath } from "../render/render-utils";
 import { plainText } from "../native/spans";
 import type { FileDiagnosticsResult } from "./lsp";
+import { hasUnverifiedDiagnostics } from "./diagnostics";
 import { formatArtifactErrorNotice, formatTruncationMetaNotice, type OutputMeta } from "./output-meta";
 import type { NativeToolHead, NativeToolView, ToolRenderResult } from "./renderer";
 
@@ -354,7 +355,9 @@ export function diagnosticsSection(
 	diagnostics: FileDiagnosticsResult | undefined,
 	opts?: { withPath?: boolean },
 ): NativeNode | undefined {
-	if (!diagnostics || diagnostics.messages.length === 0) return undefined;
+	if (!diagnostics) return undefined;
+	const incomplete = hasUnverifiedDiagnostics(diagnostics);
+	if (diagnostics.messages.length === 0 && !incomplete) return undefined;
 	const parsed: ParsedDiagnostic[] = [];
 	const unparsed: string[] = [];
 	for (const message of diagnostics.messages) {
@@ -367,6 +370,9 @@ export function diagnosticsSection(
 	);
 	const withPath = opts?.withPath === true || new Set(parsed.map(d => d.filePath)).size > 1;
 	const rows: NativeNode[] = [
+		...(incomplete
+			? [text([span(plainText(diagnostics.summary), "warning")], { wrap: "word", key: "incomplete" })]
+			: []),
 		...parsed.map((d, i) => diagnosticRow(d, withPath, `d${i}`)),
 		...unparsed.map((message, i) =>
 			text([span(message)], { wrap: "word", role: "omp.tool.diagnostic", key: `u${i}` }),
@@ -395,11 +401,15 @@ export function diagnosticsBadge(
 ): { text: string; tone: TspTone } | undefined {
 	let count = 0;
 	let errored = false;
+	let incomplete = false;
 	for (const file of files) {
 		if (!file) continue;
 		count += file.messages.length;
 		errored ||= file.errored;
+		incomplete ||= hasUnverifiedDiagnostics(file);
 	}
-	if (count === 0) return undefined;
-	return { text: count === 1 ? "1 diagnostic" : `${count} diagnostics`, tone: errored ? "error" : "warning" };
+	if (count === 0 && !incomplete) return undefined;
+	let label = count === 1 ? "1 diagnostic" : `${count} diagnostics`;
+	if (incomplete) label = count === 0 ? "diagnostics incomplete" : `${label} · incomplete`;
+	return { text: label, tone: errored ? "error" : "warning" };
 }

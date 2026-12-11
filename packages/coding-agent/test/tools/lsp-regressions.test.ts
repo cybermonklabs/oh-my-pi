@@ -2920,11 +2920,69 @@ describe("lsp regressions", () => {
 			expect(output).not.toBe("OK");
 			expect(output).toContain("all language servers failed");
 			expect(output).toContain("broken");
+			expect(output).toContain("server exited with code 7");
 		} finally {
 			vi.restoreAllMocks();
 			tempDir.removeSync();
 		}
 	});
+
+	for (const finding of [false, true]) {
+		it(`keeps Biome's incomplete reason beside another server's ${finding ? "finding" : "empty report"}`, async () => {
+			using tempDir = TempDir.createSync("@omp-lsp-partial-biome-");
+			const target = tempDir.join("target.ts");
+			await Bun.write(target, "export const value = 1;\n");
+			await initTheme();
+			const broken: ServerConfig = {
+				command: "biome-partial",
+				fileTypes: [".ts"],
+				rootMarkers: [],
+				createClient: () => ({
+					format: async (_file, content) => content,
+					lint: async () => {
+						throw new Error("native was killed");
+					},
+				}),
+			};
+			const healthy: ServerConfig = {
+				command: "healthy-partial",
+				fileTypes: [".ts"],
+				rootMarkers: [],
+				createClient: () => ({
+					format: async (_file, content) => content,
+					lint: async () =>
+						finding
+							? [
+									{
+										message: "healthy server finding",
+										severity: 1 as const,
+										range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+									},
+								]
+							: [],
+				}),
+			};
+			vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers: {} });
+			vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([
+				["healthy", healthy],
+				["biome", broken],
+			]);
+			try {
+				const result = await new LspTool(makeLspSession(tempDir.path())).execute("partial-biome", {
+					action: "diagnostics",
+					file: target,
+					timeout: 5,
+				});
+				const output = textResult(result);
+				expect(output).toContain("biome");
+				expect(output).toContain("native was killed");
+				expect(output).not.toMatch(/^OK$/m);
+				if (finding) expect(output).toContain("healthy server finding");
+			} finally {
+				vi.restoreAllMocks();
+			}
+		});
+	}
 
 	it("reports failure when every workspace-symbol server fails (#8387)", async () => {
 		const tempDir = TempDir.createSync("@omp-lsp-workspace-symbol-all-fail-");

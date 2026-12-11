@@ -40,6 +40,8 @@ import { type NumberedLine, numberedCode, renderCodeFrameRun, walkGroupedOutput 
 import { diagnosticGlyph, displayPath, fileHref, fileRow, inlineErrorView } from "./native-view";
 import { activeThemeSymbol } from "../theme/active-symbols";
 
+export { hasUnverifiedDiagnostics } from "./diagnostics";
+
 /** Display arguments for an LSP tool request. */
 export interface LspParams {
 	action:
@@ -75,6 +77,12 @@ export interface LspToolDetails {
 	request?: LspParams;
 }
 
+/** One selected diagnostic server that did not complete its analysis. */
+export interface IncompleteDiagnostics {
+	server: string;
+	reason: string;
+}
+
 /** Diagnostics and formatting status for one file. */
 export interface FileDiagnosticsResult {
 	/** Name of the LSP server used (if available) */
@@ -87,6 +95,8 @@ export interface FileDiagnosticsResult {
 	errored: boolean;
 	/** Servers that sent no fresh report in time: the file is unverified for them, not clean. */
 	unreported?: string[];
+	/** Failed, cancelled, unsupported or unusable reports, with their server identity. */
+	incomplete?: IncompleteDiagnostics[];
 	/** Whether the file was formatted */
 	formatter?: FileFormatResult;
 }
@@ -153,8 +163,8 @@ export function renderCall(args: LspParams, _options: RenderResultOptions, theme
 // Result Rendering
 // =============================================================================
 
-/** A diagnostics status line for a file no server reported on in time: unverified, never "No issues". */
-const UNREPORTED_LINE_RE = /\bno diagnostics report yet\b/;
+/** A per-file status line for missing or incomplete diagnostics, never a clean report. */
+const UNREPORTED_LINE_RE = /\b(?:no diagnostics report yet|diagnostics incomplete)\b/;
 /** Files shown while a references result is collapsed. */
 const COLLAPSED_REFERENCE_FILES = 3;
 /** Locations shown per file while a references result is collapsed. */

@@ -60,7 +60,7 @@ function healthyLinterConfig(): ServerConfig {
 describe("issue #4910: diagnostics pipeline is wall-clock bounded", () => {
 	test("a linter that never settles cannot hang getDiagnosticsForFile", async () => {
 		const started = Date.now();
-		// Unique server name: getLinterClient caches by `serverName:cwd`.
+		// No native report is not a clean report, even when its deadline is bounded.
 		const result = await getDiagnosticsForFile(
 			"/tmp/issue-4910/falcon_emu.py",
 			"/tmp/issue-4910",
@@ -69,8 +69,10 @@ describe("issue #4910: diagnostics pipeline is wall-clock bounded", () => {
 		);
 		const elapsed = Date.now() - started;
 
-		// The hung server is skipped, so no server produced results.
-		expect(result).toBeUndefined();
+		expect(result?.messages).toEqual([]);
+		expect(result?.incomplete?.[0]?.server).toBe("hung-linter-4910");
+		expect(result?.summary).toContain("hung-linter-4910");
+		expect(result?.summary).not.toBe("OK");
 		// Bounded promptly by the budget, not by any multi-second default.
 		// Generous ceiling to stay robust on slow CI machines.
 		expect(elapsed).toBeLessThan(5_000);
@@ -107,7 +109,8 @@ describe("issue #4910: diagnostics pipeline is wall-clock bounded", () => {
 			{ pipelineBudgetMs: 50 },
 		);
 
-		expect(result).toBeUndefined();
+		expect(result?.incomplete?.[0]?.server).toBe("cancellable-linter-4910");
+		expect(result?.summary).not.toBe("OK");
 		expect(aborted).toBe(true);
 	});
 

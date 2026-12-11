@@ -13,6 +13,7 @@ import { Memo } from "../native/memo";
 import { plainLine, plainText, spansLine } from "../native/spans";
 import type { AnimationFrame, CompactTranscriptBlock } from "../chrome/transcript-container";
 import type { DaemonSnapshot } from "../tools/daemon";
+import { hasUnverifiedDiagnostics } from "../tools/diagnostics";
 import type { TranscriptBlock, TranscriptPresentation, TranscriptPresenter } from "./extension-types";
 import type { LateDiagnosticsFile } from "./late-diagnostics-message";
 import {
@@ -453,12 +454,16 @@ function blockHead(block: WrappedTranscriptBlock): BlockHead {
 			const count = files.reduce((sum, file) => sum + (file.messages?.length ?? 0), 0);
 			const summary = files.flatMap(file => (file.summary ? [file.summary] : [])).join(", ");
 			const errored = files.some(file => file.errored);
+			const status =
+				count === 0 && files.some(hasUnverifiedDiagnostics)
+					? "diagnostics incomplete"
+					: countOf(count, "diagnostic");
 			return {
 				...plainHead(
 					"diagnostics",
 					"omp.diagnostics.late",
 					"Late diagnostics",
-					`${countOf(count, "diagnostic")}${summary ? ` · ${summary}` : ""}`,
+					`${status}${summary ? ` · ${summary}` : ""}`,
 				),
 				glyph: theme.fg(errored ? "error" : "warning", errored ? theme.status.error : theme.status.warning),
 			};

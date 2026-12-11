@@ -23,6 +23,8 @@ import type { HindsightSessionState } from "../hindsight/state";
 import type { LocalProtocolOptions } from "../internal-urls";
 import type { DaemonCompletionNotification } from "../launch/protocol";
 import { LspTool } from "../lsp";
+import type { LspSession } from "../lsp/session";
+import type { IncompleteDiagnostics } from "@oh-my-pi/pi-tui/tools/lsp";
 import type { MCPManagerApi, MCPToolScope } from "../mcp";
 import { MEMORY_BACKEND_TOOL_NAMES } from "../memory-backend/tool-names";
 import type { MnemopiSessionState } from "../mnemopi/state";
@@ -200,6 +202,9 @@ export interface DeferredDiagnosticsEntry {
 	messages: string[];
 	/** True when any message is error severity. */
 	errored: boolean;
+	/** Servers whose analysis is incomplete; preserved even without findings. */
+	incomplete?: IncompleteDiagnostics[];
+	unreported?: string[];
 	/**
 	 * Evaluated at injection time (in the dispatcher's stale check): drop the entry
 	 * when a newer mutation to the same file has superseded it, so the model never
@@ -305,6 +310,8 @@ export interface ToolSession {
 	customToolPaths?: ToolPathWithSource[];
 	/** Whether LSP integrations are enabled */
 	enableLsp?: boolean;
+	/** Lifetime shared by inline, explicit and deferred native linter requests. */
+	lspSession?: LspSession;
 	/** Whether LSP is limited to navigation and diagnostics. */
 	lspReadOnly?: boolean;
 	/** Whether this invocation may expose IRC. `false` removes it even for subagents. */

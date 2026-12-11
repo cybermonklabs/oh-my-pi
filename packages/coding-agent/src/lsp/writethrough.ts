@@ -28,6 +28,7 @@ import {
 import { type FileDiagnosticsResult, FileFormatResult } from "@oh-my-pi/pi-tui/tools/lsp";
 import { notifyFileSaved, splitServers, syncFileContent } from "./servers";
 import type { LspClient, ServerConfig } from "./types";
+import type { LspSession } from "./session";
 import { summarizeDiagnosticMessages } from "./utils";
 
 const TSSERVER_REQUEST_COMMAND = "typescript.tsserverRequest";
@@ -98,6 +99,7 @@ export interface WritethroughOptions {
 	transformDiagnostics?: (absPath: string, result: FileDiagnosticsResult) => FileDiagnosticsResult;
 	/** `lsp.requestTimeout` in seconds; raises the late-diagnostics wait for slow (cold-starting) servers. */
 	requestTimeoutSec?: number;
+	lspSession?: LspSession;
 }
 
 /** Internal resolved form of {@link WritethroughOptions} that the writethrough machinery operates on. */
@@ -107,18 +109,21 @@ type ResolvedWritethroughOptions = {
 	transformDiagnostics?: (absPath: string, result: FileDiagnosticsResult) => FileDiagnosticsResult;
 	/** Per-server wait budget (ms) for diagnostics delivered late through the deferred channel. */
 	deferredWaitMs: number;
+	lspSession?: LspSession;
 };
 
 /** Per-file deferred LSP diagnostics wiring for {@link WritethroughCallback}. */
 export type WritethroughDeferredHandle = {
 	onDeferredDiagnostics: (diagnostics: FileDiagnosticsResult) => void;
 	signal: AbortSignal;
-	finalize: (diagnostics: FileDiagnosticsResult | undefined) => void;
+	finalize: (pending: boolean) => void;
 };
 
 export interface WritethroughResult {
 	diagnostics?: FileDiagnosticsResult;
 	finalContent: string;
+	/** A formatter-only placeholder must not cancel a handed-off fetch. */
+	diagnosticsDeferred?: boolean;
 }
 
 /** Callback type for the LSP writethrough */
@@ -215,6 +220,7 @@ function mergeDiagnostics(
 	let hasFailed = false;
 	let hasUnsupported = false;
 	const unreported = new Set<string>();
+	const incomplete: NonNullable<FileDiagnosticsResult["incomplete"]> = [];
 
 	for (const result of results) {
 		if (!result) continue;
@@ -231,6 +237,7 @@ function mergeDiagnostics(
 			messages.push(...result.messages);
 		}
 		for (const server of result.unreported ?? []) unreported.add(server);
+		incomplete.push(...(result.incomplete ?? []));
 		if (result.formatter !== undefined) {
 			hasFormatter = true;
 			if (result.formatter === FileFormatResult.FORMATTED) {
@@ -256,8 +263,8 @@ function mergeDiagnostics(
 		errored = summaryInfo.errored;
 		limitedMessages = limitDiagnosticMessages(messages);
 	}
-	if (unreported.size > 0) {
-		summary = unreportedSummary(Array.from(unreported), messages.length > 0 ? summary : undefined);
+	if (unreported.size > 0 || incomplete.length > 0) {
+		summary = unreportedSummary(Array.from(unreported), messages.length > 0 ? summary : undefined, incomplete);
 	}
 	// Priority: FAILED > FORMATTED > UNCHANGED > UNSUPPORTED
 	const formatter = hasFormatter
@@ -276,13 +283,9 @@ function mergeDiagnostics(
 		summary,
 		errored,
 		unreported: unreported.size > 0 ? Array.from(unreported) : undefined,
+		incomplete: incomplete.length > 0 ? incomplete : undefined,
 		formatter,
 	};
-}
-
-/** A late result that adds nothing: no diagnostics, and some server still unanswered. */
-function isUnverifiedOnly(diagnostics: FileDiagnosticsResult): boolean {
-	return diagnostics.messages.length === 0 && diagnostics.unreported !== undefined;
 }
 
 async function scheduleDeferredDiagnosticsFetch(args: {
@@ -294,20 +297,22 @@ async function scheduleDeferredDiagnosticsFetch(args: {
 	waitMs: number;
 	signal: AbortSignal;
 	callback: (diagnostics: FileDiagnosticsResult) => void;
+	lspSession?: LspSession;
 }): Promise<void> {
 	try {
 		const deferredTimeout = AbortSignal.timeout(Math.max(25_000, args.waitMs + DIAGNOSTICS_PIPELINE_GRACE_MS));
 		const combined = AbortSignal.any([args.signal, deferredTimeout]);
 		const diagnostics = await getDiagnosticsForFile(args.dst, args.cwd, args.servers, {
+			lspSession: args.lspSession,
 			signal: combined,
 			minVersions: args.minVersions,
 			expectedDocumentVersions: args.expectedDocumentVersions,
 			timeoutMs: args.waitMs,
 		});
-		if (args.signal.aborted || diagnostics === undefined || isUnverifiedOnly(diagnostics)) return;
+		if (diagnostics === undefined) return;
 		args.callback(diagnostics);
 	} catch {
-		// Cancelled or LSP gave up; silently discard.
+		// getDiagnosticsForFile retains each selected server's failure outcome.
 	}
 }
 
@@ -321,9 +326,9 @@ async function scheduleDeferredDiagnosticsFetch(args: {
  * publishes must settle with no newer publish before inline acceptance. If
  * nothing fresh arrives in the inline window and a deferred
  * channel is available, the in-flight fetch is handed off to deliver late via
- * `onDeferredDiagnostics`, and this returns `undefined` so the tool result
- * lands immediately. Without a deferred channel (direct/CI callers) it blocks
- * for the standard budget so the result is still returned inline.
+ * `onDeferredDiagnostics`, and the fetch result records that handoff so the
+ * tool result can return promptly. Without a deferred channel, it blocks for
+ * the standard budget and returns diagnostics inline.
  */
 async function fetchDiagnosticsWithDeferral(args: {
 	dst: string;
@@ -335,7 +340,8 @@ async function fetchDiagnosticsWithDeferral(args: {
 	deferredWaitMs: number;
 	deferred?: { onDeferredDiagnostics: (diagnostics: FileDiagnosticsResult) => void; signal: AbortSignal };
 	signal?: AbortSignal;
-}): Promise<FileDiagnosticsResult | undefined> {
+	lspSession?: LspSession;
+}): Promise<{ diagnostics?: FileDiagnosticsResult; deferred: boolean }> {
 	const {
 		dst,
 		cwd,
@@ -347,26 +353,26 @@ async function fetchDiagnosticsWithDeferral(args: {
 		deferred,
 		signal,
 	} = args;
-	const apply = (d: FileDiagnosticsResult | undefined) =>
-		d && transformDiagnostics ? transformDiagnostics(dst, d) : d;
-
+	const apply = (diagnostics: FileDiagnosticsResult | undefined) =>
+		diagnostics && transformDiagnostics ? transformDiagnostics(dst, diagnostics) : diagnostics;
 	if (!deferred) {
-		// No late-injection channel: block for the standard budget and return inline.
-		return apply(
-			await getDiagnosticsForFile(dst, cwd, servers, {
-				signal,
-				minVersions,
-				expectedDocumentVersions,
-			}),
-		);
+		const diagnostics = await getDiagnosticsForFile(dst, cwd, servers, {
+			signal,
+			minVersions,
+			expectedDocumentVersions,
+			lspSession: args.lspSession,
+		});
+		return { diagnostics: apply(diagnostics), deferred: false };
 	}
 
-	// One background fetch with a generous inner budget; await it only briefly inline.
+	// The tool signal continues to own its deferred native work. Each server's
+	// pipeline supplies the deadline, and the session owns orderly teardown.
 	const fetchPromise = getDiagnosticsForFile(dst, cwd, servers, {
-		signal: deferred.signal,
+		signal: signal ? AbortSignal.any([signal, deferred.signal]) : deferred.signal,
 		minVersions,
 		expectedDocumentVersions,
 		timeoutMs: deferredWaitMs,
+		lspSession: args.lspSession,
 	});
 	const INLINE_TIMEOUT = Symbol("inline-diagnostics-timeout");
 	const raced = await Promise.race([
@@ -374,18 +380,16 @@ async function fetchDiagnosticsWithDeferral(args: {
 		Bun.sleep(INLINE_DIAGNOSTICS_WAIT_TIMEOUT_MS).then(() => INLINE_TIMEOUT),
 	]);
 	if (raced !== INLINE_TIMEOUT) {
-		return apply(raced as FileDiagnosticsResult | undefined);
+		return { diagnostics: apply(raced as FileDiagnosticsResult | undefined), deferred: false };
 	}
-	// Slow server: deliver late via the deferred channel; nothing inline. The
-	// deferred sink (edit tool) applies its own dedup, so pass the raw result.
+	// Incomplete-only and cancelled results belong to the affected deferred
+	// channel too. The coordinator checks freshness before touching the ledger.
 	void fetchPromise
 		.then(diagnostics => {
-			if (diagnostics && !isUnverifiedOnly(diagnostics) && !deferred.signal.aborted) {
-				deferred.onDeferredDiagnostics(diagnostics);
-			}
+			if (diagnostics) deferred.onDeferredDiagnostics(diagnostics);
 		})
 		.catch(() => {});
-	return undefined;
+	return { deferred: true };
 }
 
 async function runLspWritethrough(
@@ -459,6 +463,7 @@ async function runLspWritethrough(
 	let expectedDocumentVersions: ServerVersionMap | undefined;
 
 	let formatter: FileFormatResult | undefined;
+	let diagnosticsDeferred = false;
 	let diagnostics: FileDiagnosticsResult | undefined;
 	let timedOut = false;
 	let synced = false;
@@ -493,7 +498,7 @@ async function runLspWritethrough(
 				// supports implementations that inspect the file before formatting.
 				if (diskContent !== content) await writeContent(content);
 				const [formattedContent, capturedVersions] = await Promise.all([
-					formatContent(dst, content, cwd, customLinterServers, operationSignal),
+					formatContent(dst, content, cwd, customLinterServers, operationSignal, options.lspSession),
 					minVersionsPromise,
 				]);
 				finalContent = formattedContent.content;
@@ -529,7 +534,14 @@ async function runLspWritethrough(
 
 				// 2. Format in-memory via LSP
 				if (enableFormat) {
-					const formatted = await formatContent(dst, content, cwd, lspServers, operationSignal);
+					const formatted = await formatContent(
+						dst,
+						content,
+						cwd,
+						lspServers,
+						operationSignal,
+						options.lspSession,
+					);
 					finalContent = formatted.content;
 					if (formatted.failed) {
 						formatter = FileFormatResult.FAILED;
@@ -560,11 +572,14 @@ async function runLspWritethrough(
 		});
 		synced = true;
 	} catch {
+		// A fallback scan must not race the bytes that this operation commits.
+		await commitWrite();
+		await notifyWriteCommitted();
 		if (timedOut) {
 			formatter = undefined;
 			diagnostics = undefined;
-			// Schedule background diagnostic fetch if caller wants deferred results
 			if (deferred && !deferred.signal.aborted && enableDiagnostics) {
+				diagnosticsDeferred = true;
 				void scheduleDeferredDiagnosticsFetch({
 					dst,
 					cwd,
@@ -572,22 +587,18 @@ async function runLspWritethrough(
 					minVersions,
 					expectedDocumentVersions,
 					waitMs: options.deferredWaitMs,
-					signal: deferred.signal,
+					signal: signal ? AbortSignal.any([signal, deferred.signal]) : deferred.signal,
 					callback: deferred.onDeferredDiagnostics,
+					lspSession: options.lspSession,
 				});
 			}
 		}
-		await commitWrite();
-		// The write above committed even though the operation budget elapsed:
-		// announce it on the caller's signal — the dead `operationSignal` would
-		// abort the notify before it ever reaches the server.
-		await notifyWriteCommitted();
 	} finally {
 		endPendingDiskWrite(dst);
 	}
 
 	if (synced && enableDiagnostics) {
-		diagnostics = await fetchDiagnosticsWithDeferral({
+		const fetched = await fetchDiagnosticsWithDeferral({
 			dst,
 			cwd,
 			servers,
@@ -597,7 +608,10 @@ async function runLspWritethrough(
 			deferredWaitMs: options.deferredWaitMs,
 			deferred,
 			signal,
+			lspSession: options.lspSession,
 		});
+		diagnostics = fetched.diagnostics;
+		diagnosticsDeferred = fetched.deferred;
 	}
 
 	if (formatter !== undefined) {
@@ -614,7 +628,9 @@ async function runLspWritethrough(
 		diagnostics.formatter = formatter;
 	}
 
-	return { finalContent, diagnostics };
+	const result: WritethroughResult = { finalContent, diagnostics };
+	if (diagnosticsDeferred) result.diagnosticsDeferred = true;
+	return result;
 }
 
 async function flushWritethroughBatch(
@@ -632,39 +648,40 @@ async function flushWritethroughBatch(
 	const finalContents = new Map<string, string>();
 	for (const entry of batch) {
 		const bundle = getDeferred?.(entry.dst);
-		let content: string;
+		let diag: WritethroughResult | undefined;
 		try {
-			content = await fs.promises.readFile(entry.dst, "utf8");
-		} catch (error) {
-			if (isEnoent(error)) {
-				bundle?.finalize(undefined);
-				continue;
+			let content: string;
+			try {
+				content = await fs.promises.readFile(entry.dst, "utf8");
+			} catch (error) {
+				if (isEnoent(error)) continue;
+				// A brokered write may deny read-back even after the write succeeds.
+				// Keep the committed request content as the source for diagnostics.
+				if (!isPermissionDeniedError(error)) throw error;
+				content = entry.content;
 			}
-			// A brokered write may deny read-back even after the write succeeds.
-			// Keep the committed request content as the source for diagnostics.
-			if (!isPermissionDeniedError(error)) throw error;
-			content = entry.content;
+			const deferredInner =
+				bundle &&
+				({
+					onDeferredDiagnostics: bundle.onDeferredDiagnostics,
+					signal: bundle.signal,
+				} as const);
+			diag = await runLspWritethrough(
+				entry.dst,
+				content,
+				cwd,
+				options,
+				entry.changeType,
+				signal,
+				entry.file,
+				deferredInner,
+				{ contentAlreadyWritten: true },
+			);
+			finalContents.set(entry.dst, diag.finalContent);
+			results.push(diag.diagnostics);
+		} finally {
+			bundle?.finalize(diag?.diagnosticsDeferred === true);
 		}
-		const deferredInner =
-			bundle &&
-			({
-				onDeferredDiagnostics: bundle.onDeferredDiagnostics,
-				signal: bundle.signal,
-			} as const);
-		const diag = await runLspWritethrough(
-			entry.dst,
-			content,
-			cwd,
-			options,
-			entry.changeType,
-			signal,
-			entry.file,
-			deferredInner,
-			{ contentAlreadyWritten: true },
-		);
-		finalContents.set(entry.dst, diag.finalContent);
-		bundle?.finalize(diag.diagnostics);
-		results.push(diag.diagnostics);
 	}
 	const finalContent = requestedDst
 		? (finalContents.get(requestedDst) ?? batch.find(entry => entry.dst === requestedDst)?.content ?? "")
@@ -682,6 +699,7 @@ export function createLspWritethrough(cwd: string, options?: WritethroughOptions
 		enableDiagnostics: options?.enableDiagnostics ?? false,
 		transformDiagnostics: options?.transformDiagnostics,
 		deferredWaitMs: deferredDiagnosticsWaitMs(options?.requestTimeoutSec),
+		lspSession: options?.lspSession,
 	};
 	return async (
 		dst: string,
@@ -700,18 +718,22 @@ export function createLspWritethrough(cwd: string, options?: WritethroughOptions
 					onDeferredDiagnostics: bundle.onDeferredDiagnostics,
 					signal: bundle.signal,
 				} as const);
-			const diagnostics = await runLspWritethrough(
-				dst,
-				content,
-				cwd,
-				resolvedOptions,
-				changeType,
-				signal,
-				file,
-				deferredInner,
-			);
-			bundle?.finalize(diagnostics.diagnostics);
-			return diagnostics;
+			let diagnostics: WritethroughResult | undefined;
+			try {
+				diagnostics = await runLspWritethrough(
+					dst,
+					content,
+					cwd,
+					resolvedOptions,
+					changeType,
+					signal,
+					file,
+					deferredInner,
+				);
+				return diagnostics;
+			} finally {
+				bundle?.finalize(diagnostics?.diagnosticsDeferred === true);
+			}
 		}
 
 		// File commits are never deferred: the batch owns only LSP post-processing,

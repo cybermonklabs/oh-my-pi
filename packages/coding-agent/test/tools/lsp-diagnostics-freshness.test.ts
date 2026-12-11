@@ -12,6 +12,11 @@ import type { DeferredDiagnosticsEntry, ToolSession } from "@oh-my-pi/pi-coding-
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { type ptree, TempDir } from "@oh-my-pi/pi-utils";
+import { DeferredDiagnostics } from "@oh-my-pi/pi-coding-agent/lsp/deferred-diagnostics";
+import { formatOutputNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
+import { LspTool } from "@oh-my-pi/pi-coding-agent/lsp/tool";
+import { scheduleBiomeScan } from "@oh-my-pi/pi-coding-agent/lsp/clients/biome-scheduler";
+import { initTheme } from "@oh-my-pi/pi-tui/theme";
 
 const TEST_SERVER: ServerConfig = {
 	command: "test-lsp",
@@ -933,6 +938,321 @@ describe("LSP diagnostics freshness", () => {
 			expect(await Bun.file(filePath).text()).toBe('import { Database } from "bun:sqlite";\nawait Bun.sleep(1)\n');
 		} finally {
 			orphanDir.removeSync();
+		}
+	});
+
+	it("keeps a sole failed Biome scan visible in the write result and model notice", async () => {
+		const server: ServerConfig = {
+			command: "biome-failure",
+			fileTypes: [".ts"],
+			rootMarkers: [],
+			createClient: () => ({
+				format: async (_path, content) => content,
+				lint: async () => {
+					throw new Error("native scan was killed");
+				},
+			}),
+		};
+		vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([["biome", server]]);
+		vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers: {} });
+		vi.spyOn(lspClient, "notifyWorkspaceWatchedFiles").mockResolvedValue();
+		const session: ToolSession = {
+			cwd: tempDir.path(),
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			settings: Settings.isolated({ "lsp.formatOnWrite": false, "lsp.diagnosticsOnWrite": true }),
+		};
+		const result = await new WriteTool(session).execute("failed-biome", {
+			path: path.join(tempDir.path(), "failed.ts"),
+			content: "export const value = 1;\n",
+		});
+		expect(result.details?.diagnostics?.messages).toEqual([]);
+		expect(result.details?.diagnostics?.summary).toContain("biome");
+		const notice = formatOutputNotice(result.details?.meta);
+		expect(notice).toContain("native scan was killed");
+		expect(notice).not.toContain("(OK)");
+	});
+
+	it("delivers incomplete-only late diagnostics even when a formatter supplied an inline placeholder", async () => {
+		installVirtualTime(new VirtualClock(Date.now()));
+		const pending = Promise.withResolvers<Diagnostic[]>();
+		const server: ServerConfig = {
+			command: "biome-late-failure",
+			fileTypes: [".ts"],
+			rootMarkers: [],
+			createClient: () => ({ format: async (_path, content) => content, lint: () => pending.promise }),
+		};
+		vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([["biome", server]]);
+		vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers: {} });
+		vi.spyOn(lspClient, "notifyWorkspaceWatchedFiles").mockResolvedValue();
+		const queued = Promise.withResolvers<DeferredDiagnosticsEntry>();
+		const session: ToolSession = {
+			cwd: tempDir.path(),
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			settings: Settings.isolated({
+				"lsp.formatOnWrite": true,
+				"lsp.diagnosticsOnWrite": true,
+				"lsp.diagnosticsDeduplicate": true,
+			}),
+			queueDeferredDiagnostics: entry => queued.resolve(entry),
+		};
+		const result = await new WriteTool(session).execute("late-biome", {
+			path: path.join(tempDir.path(), "late.ts"),
+			content: "export const value = 1;\n",
+		});
+		expect(result.details?.diagnostics?.formatter).toBe(FileFormatResult.UNCHANGED);
+		pending.reject(new Error("native returned an unusable report"));
+		const late = await queued.promise;
+		expect(late.messages).toEqual([]);
+		expect(late.summary).toContain("biome");
+		expect(late.summary).toContain("unusable report");
+		expect(late.isStale()).toBe(false);
+	});
+
+	it("carries tool abort into already-deferred work and reports its cancellation", async () => {
+		installVirtualTime(new VirtualClock(Date.now()));
+		let aborted = false;
+		const pending = Promise.withResolvers<Diagnostic[]>();
+		const server: ServerConfig = {
+			command: "biome-deferred-abort",
+			fileTypes: [".ts"],
+			rootMarkers: [],
+			createClient: () => ({
+				format: async (_path, content) => content,
+				lint: (_path, signal) => {
+					signal?.addEventListener(
+						"abort",
+						() => {
+							aborted = true;
+							pending.reject(signal.reason);
+						},
+						{ once: true },
+					);
+					return pending.promise;
+				},
+			}),
+		};
+		vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([["biome", server]]);
+		vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers: {} });
+		vi.spyOn(lspClient, "notifyWorkspaceWatchedFiles").mockResolvedValue();
+		const queued = Promise.withResolvers<DeferredDiagnosticsEntry>();
+		const session: ToolSession = {
+			cwd: tempDir.path(),
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			settings: Settings.isolated({ "lsp.formatOnWrite": false, "lsp.diagnosticsOnWrite": true }),
+			queueDeferredDiagnostics: entry => queued.resolve(entry),
+		};
+		const controller = new AbortController();
+		await new WriteTool(session).execute(
+			"abort-biome",
+			{
+				path: path.join(tempDir.path(), "abort.ts"),
+				content: "export const value = 1;\n",
+			},
+			controller.signal,
+		);
+		controller.abort(new Error("tool aborted"));
+		const late = await queued.promise;
+		expect(aborted).toBe(true);
+		expect(late.messages).toEqual([]);
+		expect(late.summary).toContain("biome");
+		expect(late.summary).toMatch(/abort|cancel/i);
+	});
+
+	it("drops a stale cross-tool result before it can modify the diagnostics ledger", () => {
+		const queued: DeferredDiagnosticsEntry[] = [];
+		const session: ToolSession = {
+			cwd: tempDir.path(),
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			settings: Settings.isolated({ "lsp.diagnosticsDeduplicate": true }),
+			queueDeferredDiagnostics: entry => queued.push(entry),
+		};
+		const target = path.join(tempDir.path(), "shared.ts");
+		const older = new DeferredDiagnostics(session).begin(target);
+		const newer = new DeferredDiagnostics(session).begin(target);
+		const messages = ["shared.ts:1:1 [error] same finding"];
+		older.onDeferredDiagnostics({ messages, summary: "old state", errored: true });
+		newer.onDeferredDiagnostics({ messages, summary: "latest state", errored: true });
+		expect(older.signal.aborted).toBe(true);
+		expect(queued).toHaveLength(1);
+		expect(queued[0]?.summary).toBe("latest state");
+		expect(queued[0]?.messages).toEqual(messages);
+	});
+
+	it.each(["pending", "queued"] as const)(
+		"invalidates %s automatic diagnostics after an explicit dependency refresh succeeds",
+		async delivery => {
+			const target = path.join(tempDir.path(), "target.ts");
+			const dependency = path.join(tempDir.path(), "dependency.ts");
+			const content = 'import { value } from "./dependency";\n';
+			await Bun.write(target, content);
+			await Bun.write(dependency, "export const value = 'old';\n");
+			const server: ServerConfig = {
+				command: "dependency-refresh",
+				fileTypes: [".ts"],
+				rootMarkers: [],
+				createClient: () => ({
+					format: async (_path, source) => source,
+					lint: async () => {
+						expect(await Bun.file(dependency).text()).toBe("export const value = 1;\n");
+						return [];
+					},
+				}),
+			};
+			vi.spyOn(lspConfig, "getConfig").mockReturnValue({ servers: { test: server } });
+			vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([["test", server]]);
+			const versions = new Map<string, number>();
+			const queued: DeferredDiagnosticsEntry[] = [];
+			const session: ToolSession = {
+				cwd: tempDir.path(),
+				hasUI: false,
+				getSessionFile: () => null,
+				getSessionSpawns: () => "*",
+				settings: Settings.isolated(),
+				queueDeferredDiagnostics: entry => queued.push(entry),
+				bumpFileMutationVersion: file => {
+					const version = (versions.get(file) ?? 0) + 1;
+					versions.set(file, version);
+					return version;
+				},
+				getFileMutationVersion: file => versions.get(file) ?? 0,
+			};
+			const automatic = new DeferredDiagnostics(session).begin(target);
+			const olderReport = {
+				messages: ["target.ts:1:1 [error] dependency still exports a string"],
+				summary: "1 error(s)",
+				errored: true,
+			};
+			if (delivery === "queued") automatic.onDeferredDiagnostics(olderReport);
+			await Bun.write(dependency, "export const value = 1;\n");
+			const result = await new LspTool(session).execute("explicit-refresh", { action: "diagnostics", file: target });
+			expect(result.details?.success).toBe(true);
+			expect(versions.get(target)).toBe(2);
+			expect(await Bun.file(target).text()).toBe(content);
+			if (delivery === "pending") {
+				automatic.onDeferredDiagnostics(olderReport);
+				expect(queued).toHaveLength(0);
+			} else {
+				expect(queued).toHaveLength(1);
+				expect(queued[0]?.isStale()).toBe(true);
+			}
+		},
+	);
+
+	it("keeps an older automatic report valid when explicit diagnostics fail", async () => {
+		await initTheme();
+		const target = path.join(tempDir.path(), "failed-refresh.ts");
+		await Bun.write(target, "export const value = 1;\n");
+		const server: ServerConfig = {
+			command: "failed-refresh",
+			fileTypes: [".ts"],
+			rootMarkers: [],
+			createClient: () => ({
+				format: async (_path, content) => content,
+				lint: async () => {
+					throw new Error("explicit request failed");
+				},
+			}),
+		};
+		vi.spyOn(lspConfig, "getConfig").mockReturnValue({ servers: { test: server } });
+		vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([["test", server]]);
+		let version = 0;
+		const queued: DeferredDiagnosticsEntry[] = [];
+		const session: ToolSession = {
+			cwd: tempDir.path(),
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			settings: Settings.isolated(),
+			queueDeferredDiagnostics: entry => queued.push(entry),
+			bumpFileMutationVersion: () => ++version,
+			getFileMutationVersion: () => version,
+		};
+		const automatic = new DeferredDiagnostics(session).begin(target);
+		const result = await new LspTool(session).execute("failed-refresh", { action: "diagnostics", file: target });
+		expect(result.details?.success).toBe(false);
+		expect(version).toBe(1);
+		automatic.onDeferredDiagnostics({ messages: ["older finding"], summary: "1 error(s)", errored: true });
+		expect(queued).toHaveLength(1);
+		expect(queued[0]?.isStale()).toBe(false);
+	});
+
+	it("keeps a pending automatic consumer when a coalesced explicit request times out", async () => {
+		await initTheme();
+		const target = path.join(tempDir.path(), "coalesced.ts");
+		await Bun.write(target, "export const value = 1;\n");
+		const release = Promise.withResolvers<Diagnostic[]>();
+		const blocker = scheduleBiomeScan({}, `${target}.blocker`, "blocker", "coalesced-test", () => release.promise);
+		const explicitJoined = Promise.withResolvers<void>();
+		const deadline = new AbortController();
+		let scans = 0;
+		const run = async () => {
+			scans++;
+			return [createDiagnostic("surviving automatic finding")];
+		};
+		const server: ServerConfig = {
+			command: "coalesced-timeout",
+			fileTypes: [".ts"],
+			rootMarkers: [],
+			createClient: () => ({
+				format: async (_path, content) => content,
+				lint: (_path, signal) => {
+					const pending = scheduleBiomeScan({}, target, "unchanged", "coalesced-test", run, signal);
+					explicitJoined.resolve();
+					return pending;
+				},
+			}),
+		};
+		vi.spyOn(lspConfig, "getConfig").mockReturnValue({ servers: { test: server } });
+		vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([["test", server]]);
+		vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal);
+		let version = 0;
+		const queued: DeferredDiagnosticsEntry[] = [];
+		const session: ToolSession = {
+			cwd: tempDir.path(),
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			settings: Settings.isolated(),
+			queueDeferredDiagnostics: entry => queued.push(entry),
+			bumpFileMutationVersion: () => ++version,
+			getFileMutationVersion: () => version,
+		};
+		const automatic = new DeferredDiagnostics(session).begin(target);
+		const pendingAutomatic = scheduleBiomeScan({}, target, "unchanged", "coalesced-test", run, automatic.signal).then(
+			diagnostics => {
+				automatic.onDeferredDiagnostics({
+					messages: diagnostics.map(diagnostic => diagnostic.message),
+					summary: "1 error(s)",
+					errored: true,
+				});
+			},
+		);
+		const explicit = new LspTool(session).execute("coalesced-timeout", { action: "diagnostics", file: target });
+		try {
+			await explicitJoined.promise;
+			expect(scans).toBe(0);
+			deadline.abort(new DOMException("explicit deadline", "TimeoutError"));
+			expect((await explicit).details?.success).toBe(false);
+			expect(version).toBe(1);
+			expect(automatic.signal.aborted).toBe(false);
+			release.resolve([]);
+			await pendingAutomatic;
+			expect(scans).toBe(1);
+			expect(queued).toHaveLength(1);
+			expect(queued[0]?.messages).toEqual(["surviving automatic finding"]);
+			expect(queued[0]?.isStale()).toBe(false);
+		} finally {
+			release.resolve([]);
+			deadline.abort(new Error("test cleanup"));
+			await Promise.allSettled([blocker, pendingAutomatic, explicit]);
 		}
 	});
 });

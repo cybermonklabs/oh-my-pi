@@ -17,6 +17,8 @@ import type { Theme, ThemeColor } from "../theme/theme";
 import type { Component } from "../tui";
 import { replaceTabs, sliceByColumn, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "../utils";
 import { Hasher } from "./utils";
+import type { FileDiagnosticsResult } from "../tools/lsp";
+import { hasUnverifiedDiagnostics } from "../tools/diagnostics";
 
 export { Ellipsis } from "@oh-my-pi/pi-natives";
 export { replaceTabs, truncateToWidth, wrapTextWithAnsi } from "../utils";
@@ -550,13 +552,13 @@ export function parseDiagnosticMessage(msg: string): ParsedDiagnostic | null {
 
 /** Render diagnostic summaries and optionally expanded messages. */
 export function formatDiagnostics(
-	diag: { errored: boolean; summary: string; messages: string[] },
+	diag: Pick<FileDiagnosticsResult, "errored" | "summary" | "messages" | "unreported" | "incomplete">,
 	expanded: boolean,
 	theme: Theme,
 	getLangIcon: (filePath: string) => string,
 	options?: { title?: string },
 ): string {
-	if (diag.messages.length === 0) return "";
+	if (diag.messages.length === 0 && !hasUnverifiedDiagnostics(diag)) return "";
 
 	const byFile = new Map<string, ParsedDiagnostic[]>();
 	const unparsed: string[] = [];

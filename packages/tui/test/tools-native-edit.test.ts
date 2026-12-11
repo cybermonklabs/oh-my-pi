@@ -5,7 +5,7 @@ import { editToolRenderer } from "../src/tools/edit";
 import { applyHyperlinkSetting } from "../src/render/hyperlink";
 import { getThemeByName, initTheme, type Theme } from "../src/theme";
 import type { FileDiagnosticsResult } from "../src/tools/lsp";
-import { diagnosticsSection } from "../src/tools/native-view";
+import { diagnosticsBadge, diagnosticsSection } from "../src/tools/native-view";
 import type { RenderResultOptions } from "../src/tools/renderer";
 
 const done: RenderResultOptions = { expanded: false, isPartial: false };
@@ -231,5 +231,21 @@ describe("edit native views", () => {
 		expect(collect(rows[0]!.c, "icon")[0]!.p).toMatchObject({ name: "x-circle", tone: "error" });
 		expect(collect(rows[0]!.c, "text").map(t => spanText(t, "spans"))).toEqual(["40:3", "Type mismatch ts 2322"]);
 		expect(spanText(children.at(-1)!, "spans")).toBe("+2 more");
+	});
+
+	it("keeps incomplete-only status visible in a native mutation card and its badge", () => {
+		const diagnostics: FileDiagnosticsResult = {
+			messages: [],
+			summary: "diagnostics incomplete: biome: native was killed",
+			errored: false,
+			incomplete: [{ server: "biome", reason: "native was killed" }],
+		};
+		const section = diagnosticsSection(diagnostics);
+		const text = collect(section?.c, "text")
+			.map(row => spanText(row, "spans"))
+			.join("\n");
+		expect(text).toContain("biome");
+		expect(text).toContain("native was killed");
+		expect(diagnosticsBadge([diagnostics])?.text).toContain("incomplete");
 	});
 });

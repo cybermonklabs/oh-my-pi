@@ -238,6 +238,8 @@ import {
 } from "./session/retry-fallback-chains";
 import { describeUsageFallback } from "./session/retry-fallback-reason";
 import { kUsageLimitRequestProvider } from "./session/turn-recovery";
+import { LspSession, lspSessionOwners } from "./lsp/session";
+import { cancelDeferredDiagnostics } from "./lsp/deferred-diagnostics";
 import { getReadableCompactionEntry, getRestorableSessionModels } from "./session/session-context";
 import { SessionManager } from "./session/session-manager";
 import { SHAPE_RULE } from "./spotlight/shape";
@@ -466,7 +468,7 @@ type McpNotificationEntry = {
 };
 
 type LateDiagnosticsDetails = {
-	files: Array<{ path: string; summary: string; errored: boolean; messages: string[] }>;
+	files: Omit<DeferredDiagnosticsEntry, "isStale">[];
 };
 
 function buildLateDiagnosticsBatchMessage(
@@ -478,15 +480,10 @@ function buildLateDiagnosticsBatchMessage(
 		summary: entry.summary,
 		messages: entry.messages,
 		errored: entry.errored,
+		incomplete: entry.incomplete,
+		unreported: entry.unreported,
 	}));
-	const details: LateDiagnosticsDetails = {
-		files: files.map(file => ({
-			path: file.path,
-			summary: file.summary,
-			errored: file.errored,
-			messages: file.messages,
-		})),
-	};
+	const details: LateDiagnosticsDetails = { files };
 	return {
 		role: "custom",
 		customType: LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE,
@@ -2551,6 +2548,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	};
 	const evalKernelOwnerId = `agent-session:${Snowflake.next()}`;
 
+	const lspSession = new LspSession();
 	try {
 		const getActiveModelString = (): string | undefined => {
 			const activeModel = agent?.state.model;
@@ -2686,6 +2684,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			emitBeforeSubagentSpawn: (event, signal) =>
 				session?.extensionRunner?.emitBeforeSubagentSpawn(event, signal) ?? Promise.resolve(undefined),
 			queueDeferredDiagnostics: entry => session?.yieldQueue.enqueue(LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE, entry),
+			lspSession,
 			queueLaunchCompletion: notification =>
 				session?.queueLaunchCompletion(notification) ??
 				Promise.reject(new Error("Session unavailable for launch completion delivery")),
@@ -5246,6 +5245,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			autoTitle: options.autoTitle === true && !isSubagentSession,
 		});
 		hasSession = true;
+		session.addDisposer(() => lspSession.abort());
+		lspSessionOwners.set(session, lspSession);
+		session.registerSessionChangeCallback(() => {
+			cancelDeferredDiagnostics(toolSession);
+			lspSession.cancel();
+		});
 		// The session now owns its cost gate; the interactive TUI starts compression after its first frame.
 		if (options.deferSkillDescriptionCompression !== true) skillDescriptions.startCompression();
 		credentialNoticeSession = session;
@@ -5557,6 +5562,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					// begins — the lifecycle await below opens an async gap before
 					// AgentSession.dispose() would otherwise set its guards.
 					session.beginDispose();
+					await lspSession.dispose();
 					if (agentKind === "main") {
 						// Top-level teardown owns the global agent lifecycle: park timers,
 						// adopted subagent sessions, revivers. Tear it down while shared
@@ -5960,6 +5966,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		};
 	} catch (error) {
 		try {
+			await lspSession.dispose();
 			if (hasSession) {
 				await session.dispose();
 				if (hasRegistered) unregisterUnlessParked();

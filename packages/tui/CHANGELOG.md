@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Write, edit, and late diagnostic cards now show incomplete analysis and its reason even when no findings are available.
+
 ## [18.18.6] - 2026-11-09
 
 ### Added

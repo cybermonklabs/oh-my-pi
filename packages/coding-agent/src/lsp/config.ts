@@ -9,7 +9,7 @@ import {
 	configFileSources,
 	readConfigFile,
 } from "../utils/config-file-sources";
-import { BiomeClient } from "./clients/biome-client";
+import { BIOME_ROOT_MARKERS, BiomeClient } from "./clients/biome-client";
 import { SwiftLintClient } from "./clients/swiftlint-client";
 import DEFAULTS from "./defaults.json" with { type: "json" };
 import type { ServerConfig } from "./types";
@@ -19,6 +19,10 @@ export interface LspConfig {
 	/** Idle timeout in milliseconds. If set, LSP clients will be shutdown after this period of inactivity. Disabled by default. */
 	idleTimeoutMs?: number;
 }
+
+// Retain the enabled definition for target discovery without exposing inactive
+// servers as configured or retaining completed project resolutions.
+const biomeDefinitions = new WeakMap<LspConfig, ServerConfig>();
 
 // =============================================================================
 // Default Server Configuration Loading
@@ -171,7 +175,7 @@ function applyRuntimeDefaults(servers: Record<string, ServerConfig>): Record<str
 /**
  * Check if any root marker file exists in the directory
  */
-export function hasRootMarkers(cwd: string, markers: string[]): boolean {
+export function hasRootMarkers(cwd: string, markers: readonly string[]): boolean {
 	let entries: string[] | null = null;
 	for (const marker of markers) {
 		// Handle glob-like patterns (e.g., "*.cabal"). Root markers live at the
@@ -205,7 +209,7 @@ export function hasRootMarkers(cwd: string, markers: string[]): boolean {
 /**
  * Check whether any ancestor directory of a file is an LSP project root.
  */
-export function hasRootMarkerAncestor(filePath: string, markers: string[]): boolean {
+export function hasRootMarkerAncestor(filePath: string, markers: readonly string[]): boolean {
 	if (markers.length === 0) return false;
 
 	let dir = path.dirname(path.resolve(filePath));
@@ -468,7 +472,9 @@ export function loadConfig(cwd: string): LspConfig {
 	}
 	selectTypescriptServer(servers, cwd);
 
-	return { servers, idleTimeoutMs };
+	const config: LspConfig = { servers, idleTimeoutMs };
+	if (candidates.biome && !candidates.biome.disabled) biomeDefinitions.set(config, candidates.biome);
+	return config;
 }
 
 // Cache config per cwd to avoid repeated file I/O
@@ -496,9 +502,8 @@ export function getServersForFile(config: LspConfig, filePath: string): Array<[s
 	const extNoDot = ext.startsWith(".") ? ext.slice(1) : ext;
 	const fileName = path.basename(filePath).toLowerCase();
 	const matches: Array<[string, ServerConfig]> = [];
-
-	for (const [name, serverConfig] of Object.entries(config.servers)) {
-		const supportsFile = serverConfig.fileTypes.some(fileType => {
+	const supportsFile = (serverConfig: ServerConfig): boolean =>
+		serverConfig.fileTypes.some(fileType => {
 			// Accept both `.ts` and `ts` forms in user config / fixtures so a
 			// missing dot in `fileTypes` doesn't silently exclude the server
 			// from extension-based routing (e.g. rename_file's relevance filter).
@@ -511,10 +516,14 @@ export function getServersForFile(config: LspConfig, filePath: string): Array<[s
 				normalizedNoDot === fileName
 			);
 		});
-
-		if (supportsFile) {
+	for (const [name, serverConfig] of Object.entries(config.servers)) {
+		if (supportsFile(serverConfig)) {
 			matches.push([name, serverConfig]);
 		}
+	}
+	const biome = config.servers.biome ? undefined : biomeDefinitions.get(config);
+	if (biome && supportsFile(biome) && hasRootMarkerAncestor(filePath, BIOME_ROOT_MARKERS)) {
+		matches.push(["biome", biome]);
 	}
 
 	// Sort: primary servers (non-linters) first, then linters

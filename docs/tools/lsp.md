@@ -21,6 +21,10 @@
    - `packages/coding-agent/src/lsp/clients/index.ts` — custom linter client cache/factory
    - `packages/coding-agent/src/lsp/clients/lsp-linter-client.ts` — LSP-backed linter adapter
    - `packages/coding-agent/src/lsp/clients/biome-client.ts` — Biome CLI diagnostics/formatting adapter
+   - `packages/coding-agent/src/lsp/clients/biome-scheduler.ts` — process-wide diagnostic scheduling and consumer ownership
+   - `packages/coding-agent/src/lsp/clients/biome-process.ts` — native-tree cancellation and observed cleanup
+   - `packages/coding-agent/src/lsp/clients/biome-project.ts` — target-specific project and executable selection
+   - `packages/coding-agent/src/lsp/session.ts` — session ownership of deferred native work
    - `packages/coding-agent/src/lsp/clients/swiftlint-client.ts` — SwiftLint CLI diagnostics adapter
    - `packages/coding-agent/src/tools/index.ts` — tool registration and `lsp.enabled` gating
    - `packages/coding-agent/src/tools/tool-timeouts.ts` — timeout defaults and clamping
@@ -89,10 +93,15 @@
 - Concrete file or glob: `resolveDiagnosticTargets()` treats non-globs as one target, otherwise expands a `Bun.Glob` up to `MAX_GLOB_DIAGNOSTIC_TARGETS`.
 - Per file, every matching server runs: custom clients call `lint(file)`; real LSP servers optionally wait for project load, capture `diagnosticsVersion`, `refreshFile()`, then `waitForDiagnostics()`. It accepts fresh push diagnostics (exact document versions immediately, otherwise a settled publish) and issues `textDocument/diagnostic` when the server supports pull diagnostics. A failed pull with no usable fresh publish is a server failure, not a clean result.
 - Results are deduplicated by range+message and severity-sorted.
+- Biome diagnostics use the native CLI with all configured rules. A valid empty report is clean. Missing, malformed, or unusable reports are incomplete. Biome's lint-findings exit status is accepted when the report contains target findings.
+- One process-wide queue serves automatic and explicit Biome diagnostics across projects. Pending requests for the same target state share an attempt. Active scans are not reused: a later request may need changed dependencies or configuration.
+- Cancelling one shared consumer leaves the other consumers' attempt intact. Cancelling the last consumer stops its native tree before another scan starts. Queued cancellation starts no native command.
+- Tool aborts, deadlines, client disposal, session disposal, RPC EOF, and handled process shutdown reach owned native work. OMP observes descendant exit rather than treating an npm wrapper's exit as cleanup.
+- Any selected diagnostic server's failure, timeout, or cancellation produces an incomplete outcome, alongside findings from successful servers. Mutation tools report incomplete-only outcomes through their inline or deferred diagnostic channel. Stale deferred findings do not modify the diagnostic ledger.
 
 **Output text**
 
-- Single target with no issues from at least one successful server: `OK`, with a warning if other servers failed. Total server failure returns `details.success: false` and an explicit failure message.
+- Single target: `OK` only when all selected servers supplied clean reports. Missing reports and failures identify the server and reason instead. Total server failure returns `details.success: false`.
 - Single target with issues: `<summary>:\n<grouped diagnostics>`.
 - Batch/glob target: one section per file, plus an initial truncation warning when the glob exceeds the file cap.
 - Workspace mode: `Workspace diagnostics (<detected descriptions>):\n<command output>`. An empty successful checker reports `No issues found`; a non-zero empty result reports that the workspace was not verified.
@@ -324,13 +333,16 @@ Uses the same location normalization and output shape as `definition`, but sends
 - Session state (transcript, memory, jobs, checkpoints, registries)
    - Caches config per cwd in `configCache`; workspace `reload` invalidates the entry.
    - Caches LSP clients by spawn/initialization identity and cwd, with `pendingRequests`, `diagnostics`, `openFiles`, `serverCapabilities`, and project-load state. The transport may represent a shared mux link rather than an owned process.
-   - Caches custom linter clients by `serverName:cwd`.
+   - Caches custom linter adapters by server configuration, session directory, applicable project, and executable. Workspace reload disposes matching cached adapters. Completed Biome diagnostic reports are never cached.
    - Updates client `lastActivity`; optional idle-timeout cleanup is driven by workspace `idleTimeoutMs` or `setIdleTimeout()`.
    - Stamps each open document's `lastUsedAt` when an operation opens, syncs, saves, reconciles, or explicitly refreshes it. Before sending a `didOpen`, the client sends `didClose` for documents unused for 5 minutes, so the server can drop their projects; a queued close is written even if the opener is cancelled first, so a later use always reopens with a `didOpen` of the current text, and a close whose write is in flight when the opener is cancelled tears down a server that stopped reading stdin. A reopen resumes past the old version, and within the deferred-diagnostics window diagnostics waits treat an empty publish, or one versioned before the reopen, as provisional, since it may predate the close. Overlays ahead of disk and documents mid-operation stay open, and refreshing every open document after a watched-file change or `reload`, or syncing every open document before a query or diagnostics, does not count as a use.
 - Background work / cancellation
    - Every request has an abortable timeout signal.
    - Aborting an in-flight LSP request sends `$/cancelRequest`.
    - Background message readers persist for each live client until process exit/shutdown.
+   - Biome's queue retains at most 256 pending scans. A full queue returns an incomplete outcome rather than silently dropping a target. The adapter cache retains at most 128 entries.
+   - If native-tree cleanup cannot be confirmed within its observation budget, the affected caller receives an incomplete outcome. OMP does not start an overlapping diagnostic tree.
+   - Serialization limits diagnostic concurrency, not one scan's memory. Other OMP processes can scan concurrently. Resource-killed scans remain unverified.
 
 ## Limits & Caps
 

@@ -105,4 +105,14 @@ describe("LSP diagnostics", () => {
 		const infoOnly = render(["1 info(s):", "# src/", "## a.ts", "  3:5 [info] Prefer const"].join("\n"));
 		expect(infoOnly[0]).toEndWith("src/a.ts 1 info");
 	});
+
+	it("counts an incomplete-only Biome outcome as unverified rather than clean", () => {
+		const rows = render(
+			`${theme.status.warning} src/a.ts: diagnostics incomplete: biome: command exited with code 7`,
+		);
+		expect(rows[0]).toContain("unverified file");
+		expect(rows[0]).not.toContain("No issues");
+		expect(rows.join("\n")).toContain("biome");
+		expect(rows.join("\n")).toContain("code 7");
+	});
 });

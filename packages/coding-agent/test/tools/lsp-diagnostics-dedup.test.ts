@@ -109,3 +109,30 @@ describe("diagnosticIdentity", () => {
 		expect(diagnosticIdentity(message)).toBe(message);
 	});
 });
+
+describe("DiagnosticsLedger incomplete reports", () => {
+	it("retains a failed server's identity and reason when all findings were already shown", () => {
+		const ledger = new DiagnosticsLedger();
+		ledger.reduce(FILE_A, makeDiagnostics([TYPE_ERROR]));
+		const reduced = ledger.reduce(FILE_A, {
+			...makeDiagnostics([TYPE_ERROR]),
+			incomplete: [{ server: "biome", reason: "native exited after SIGKILL" }],
+		});
+		expect(reduced.messages).toEqual([]);
+		expect(reduced.summary).toContain("biome");
+		expect(reduced.summary).toContain("SIGKILL");
+		expect(reduced.summary).not.toContain("no issues");
+	});
+
+	it("does not clear prior diagnostic identities on a missing report", () => {
+		const ledger = new DiagnosticsLedger();
+		ledger.reduce(FILE_A, makeDiagnostics([TYPE_ERROR]));
+		ledger.reduce(FILE_A, {
+			...makeDiagnostics([]),
+			incomplete: [{ server: "biome", reason: "request cancelled" }],
+		});
+		expect(ledger.reduce(FILE_A, makeDiagnostics([TYPE_ERROR])).messages).toEqual([]);
+		ledger.reduce(FILE_A, makeDiagnostics([]));
+		expect(ledger.reduce(FILE_A, makeDiagnostics([TYPE_ERROR])).messages).toEqual([TYPE_ERROR]);
+	});
+});

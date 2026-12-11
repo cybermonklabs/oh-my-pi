@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `getLinterClient(serverName, config, cwd, target)` now resolves the target's project asynchronously and returns `Promise<LinterClient>`. `clearLinterClientCache(cwd?)` returns `Promise<void>` and must be awaited for cleanup. `LinterClient.lint(filePath, signal?)` and `format(filePath, content, signal?)` accept an optional `AbortSignal`; optional `dispose()` may return `void | Promise<void>`.
+
+### Fixed
+
+- Automatic and explicit Biome diagnostics now queue across projects, cancel owned native processes, select each target's configuration, and report incomplete scans instead of false clean results.
+- A failure, timeout, or cancellation from any selected diagnostic server now produces an incomplete outcome, including scans with no findings and partial results from other servers.
+
 ## [18.18.6] - 2026-11-09
 
 ### Added

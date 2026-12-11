@@ -17,6 +17,23 @@ OMP starts from the built-in server definitions, applies config overrides, then 
 
 Root-marker detection at startup is cwd-only; it does not search parent directories. Wildcard markers such as `*.cabal` match entries directly inside the cwd and do not recurse. No configuration is required for common setups; see [`defaults.json`](../packages/coding-agent/src/lsp/defaults.json) for the full built-in set.
 
+Biome also resolves projects per target. This includes nested configurations and projects outside the session directory.
+An enabled Biome definition remains available for this discovery even when the session directory has no Biome root marker.
+OMP selects the target's project and executable before it selects a cached client.
+
+### Biome project selection
+
+OMP searches the target's ancestors for `biome.json` or `biome.jsonc`.
+Biome's default `root: true` starts an independent project.
+A configuration with `root: false` belongs to an enclosing root configuration.
+The native CLI resolves `extends`, including `"//"`, nested settings, plugins, and the full configured rule set.
+OMP does not flatten configurations or disable project/type rules.
+
+An explicit executable path in `servers.biome.command` takes precedence.
+For a bare command, OMP checks the target's project-local and ancestor installations before `$PATH`.
+Formatting uses the same target-specific project selection.
+A target without an applicable Biome root starts no Biome command and reports an incomplete diagnostic outcome when Biome was selected.
+
 ## Config file locations
 
 OMP merges LSP config from multiple sources, lowest to highest precedence:
@@ -40,7 +57,7 @@ The native user config directory follows `PI_CONFIG_DIR` and active profiles; `~
 - User-wide preferences → active native agent directory's `lsp.json`
 - Project-specific overrides → `<cwd>/.omp/lsp.json`
 
-> **Note:** There is no separate configured-server mode: built-in defaults, partial overrides, and new custom servers all pass through the same root-marker/binary/`disabled` filter. A config that only sets `idleTimeoutMs` leaves server selection unchanged.
+> **Note:** Built-in defaults, partial overrides, and custom servers share the root-marker, binary, and `disabled` filters. Biome additionally performs target-local discovery as described above. A config that only sets `idleTimeoutMs` leaves server selection unchanged.
 
 Config is cached per cwd. After changing LSP files, root markers, or installed binaries, call the `lsp` tool with `action: "reload", file: "*"` (or omit `file`) to reread config and shut down clients whose configuration is no longer current.
 

@@ -2,11 +2,14 @@ import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
+import { clearLinterClientCache, getLinterClient } from "../src/lsp/clients";
 import { BiomeClient } from "../src/lsp/clients/biome-client";
-import type { ServerConfig } from "../src/lsp/types";
+import type { Diagnostic, ServerConfig } from "../src/lsp/types";
 import { writeFakeExecutable } from "./helpers/fake-executable";
 
 const tempDirs: string[] = [];
+const ownedClients: BiomeClient[] = [];
 const repoRoot = path.resolve(import.meta.dir, "../../..");
 
 function resolveRepoBiome(): string | null {
@@ -30,6 +33,8 @@ function resolveRepoBiome(): string | null {
 const repoBiome = resolveRepoBiome();
 
 afterEach(async () => {
+	await Promise.all(ownedClients.splice(0).map(client => client.dispose()));
+	await clearLinterClientCache();
 	await Promise.all(tempDirs.splice(0).map(dir => fs.rm(dir, { force: true, recursive: true })));
 });
 
@@ -133,6 +138,7 @@ describe("BiomeClient lint", () => {
 		// Never exits on its own: the timer keeps the hung stub alive until the abort kills it.
 		const command = writeFakeExecutable(tempDir, "biome-hang", "setInterval(() => {}, 60_000);\n");
 		const targetFile = path.join(tempDir, "example.ts");
+		await Bun.write(targetFile, "export const value = 1;\n");
 		const started = Date.now();
 
 		let rejected = false;
@@ -183,5 +189,410 @@ describe("BiomeClient lint", () => {
 		const diagnostics = await new BiomeClient(biomeConfig(repoBiome as string), tempDir).lint(targetFile);
 
 		expect(diagnostics).toEqual([]);
+	});
+});
+
+async function lintFixture(
+	source: string,
+): Promise<{ root: string; target: string; command: string; client: BiomeClient }> {
+	const root = await makeTempDir();
+	const target = path.join(root, "target.ts");
+	await Bun.write(target, "export const value = 1;\n");
+	const command = writeFakeExecutable(root, "biome-lifecycle", source);
+	const client = new BiomeClient({ ...biomeConfig(command), command }, root);
+	ownedClients.push(client);
+	return { root, target, command, client };
+}
+
+async function waitForFile(file: string): Promise<void> {
+	// Real child processes publish readiness through the filesystem. A mocked
+	// clock cannot drive their startup or process-tree termination.
+	const deadline = Date.now() + 3_000;
+	while (Date.now() < deadline) {
+		if (
+			await fs.stat(file).then(
+				() => true,
+				() => false,
+			)
+		)
+			return;
+		await Bun.sleep(10);
+	}
+	throw new Error(`Fixture did not create ${file}`);
+}
+
+describe("Biome lifecycle", () => {
+	test.each([
+		{ name: "missing report", output: "", code: 1, reason: /no JSON report/ },
+		{ name: "malformed JSON", output: "{broken", code: 0, reason: /malformed JSON/ },
+		{ name: "missing diagnostics array", output: "{}", code: 0, reason: /diagnostics array/ },
+		{
+			name: "report for another target",
+			output:
+				'{"diagnostics":[{"message":"wrong target","severity":"error","location":{"path":"other.ts","start":{"line":1,"column":1}}}]}',
+			code: 0,
+			reason: /target/,
+		},
+		{
+			name: "unusable diagnostic",
+			output: '{"diagnostics":[{"message":"schema drift","severity":"error"}]}',
+			code: 0,
+			reason: /location/,
+		},
+		{ name: "failed command despite empty JSON", output: '{"diagnostics":[]}', code: 7, reason: /code 7/ },
+	])("does not report $name as a clean file", async ({ output, code, reason }) => {
+		const { client, target } = await lintFixture(
+			`process.stdout.write(${JSON.stringify(output)}); process.exit(${code});`,
+		);
+		await expect(client.lint(target)).rejects.toThrow(reason);
+	});
+
+	test("distinguishes valid empty success from findings at lint exit 1", async () => {
+		const { client, target } = await lintFixture(`
+const fs = require("node:fs");
+const target = process.argv.at(-1);
+const dirty = fs.readFileSync(target, "utf8").includes("dirty");
+console.log(JSON.stringify({diagnostics: dirty ? [{
+	category: "lint/suspicious/noDoubleEquals", severity: "error", message: "Use strict equality",
+	location: {path: target, start: {line: 1, column: 2}, end: {line: 1, column: 4}}
+}] : []}));
+process.exit(dirty ? 1 : 0);
+`);
+		expect(await client.lint(target)).toEqual([]);
+		await Bun.write(target, "dirty\n");
+		expect(await client.lint(target)).toEqual([
+			{
+				range: { start: { line: 0, character: 1 }, end: { line: 0, character: 3 } },
+				severity: 1,
+				source: "biome",
+				code: "lint/suspicious/noDoubleEquals",
+				message: "Use strict equality",
+			},
+		]);
+	});
+
+	test("serializes projects, coalesces queued consumers and cancels only their own work", async () => {
+		const root = await makeTempDir();
+		const gate = path.join(root, "release");
+		const log = path.join(root, "attempts");
+		const lock = path.join(root, "lock");
+		const overlap = path.join(root, "overlap");
+		const command = writeFakeExecutable(
+			root,
+			"biome-queue",
+			`
+const fs = require("node:fs");
+const path = require("node:path");
+const target = path.basename(process.argv.at(-1));
+let ownsLock = false;
+try { fs.closeSync(fs.openSync(${JSON.stringify(lock)}, "wx")); ownsLock = true; }
+catch { fs.writeFileSync(${JSON.stringify(overlap)}, "overlap"); }
+fs.appendFileSync(${JSON.stringify(log)}, target + "\\n");
+fs.writeFileSync(${JSON.stringify(root)} + "/" + target + ".started", "started");
+if (target === "first.ts") while (!fs.existsSync(${JSON.stringify(gate)})) await Bun.sleep(10);
+if (ownsLock) fs.unlinkSync(${JSON.stringify(lock)});
+console.log('{"diagnostics":[]}');
+`,
+		);
+		const other = path.join(root, "other");
+		await fs.mkdir(other);
+		const first = path.join(root, "first.ts");
+		const second = path.join(other, "second.ts");
+		const queued = path.join(other, "queued.ts");
+		await Promise.all([first, second, queued].map(file => Bun.write(file, "export const value = 1;\n")));
+		const a = new BiomeClient(biomeConfig(command), root);
+		const b = new BiomeClient(biomeConfig(command), other);
+		ownedClients.push(a, b);
+		const active = a.lint(first);
+		await waitForFile(path.join(root, "first.ts.started"));
+		const one = new AbortController();
+		const cancelled = new AbortController();
+		const abandoned = b.lint(second, one.signal).then(
+			() => "completed",
+			error => String(error),
+		);
+		const retained = b.lint(second);
+		const neverStarted = b.lint(queued, cancelled.signal).then(
+			() => "completed",
+			error => String(error),
+		);
+		try {
+			// Allow independently launched OS processes to contend for the lock.
+			// Coalescing is also checked by the final attempt count, not timing.
+			await Bun.sleep(100);
+			one.abort(new Error("one consumer cancelled"));
+			cancelled.abort(new Error("queued request cancelled"));
+		} finally {
+			await Bun.write(gate, "release");
+		}
+		await Promise.all([active, retained]);
+		expect(await abandoned).toMatch(/cancel/i);
+		expect(await neverStarted).toMatch(/cancel/i);
+		const attempts = (await Bun.file(log).text()).trim().split("\n");
+		expect(attempts.filter(file => file === "second.ts")).toHaveLength(1);
+		expect(attempts).not.toContain("queued.ts");
+		expect(await Bun.file(overlap).exists()).toBe(false);
+		// A completed result must not be reused after dependency/config changes.
+		await Bun.write(path.join(other, "dependency.ts"), "export const changed = true;\n");
+		await Bun.write(path.join(other, "biome.json"), '{"linter":{"enabled":true}}\n');
+		await b.lint(second);
+		expect((await Bun.file(log).text()).split("\n").filter(file => file === "second.ts")).toHaveLength(2);
+	}, 10_000);
+
+	test("does not reuse an active snapshot after dependency and configuration changes", async () => {
+		const root = await makeTempDir();
+		const dependency = path.join(root, "dependency.ts");
+		const config = path.join(root, "biome.json");
+		const started = path.join(root, "started");
+		const release = path.join(root, "release");
+		const target = path.join(root, "target.ts");
+		await Bun.write(target, "export const unchanged = 1;\n");
+		await Bun.write(dependency, "old dependency");
+		await Bun.write(config, '{"formatter":{"indentWidth":2}}\n');
+		const command = writeFakeExecutable(
+			root,
+			"biome-active-snapshot",
+			`
+const fs = require("node:fs");
+const target = process.argv.at(-1);
+const snapshot = fs.readFileSync(${JSON.stringify(dependency)}, "utf8") + ":" +
+	JSON.parse(fs.readFileSync(${JSON.stringify(config)}, "utf8")).formatter.indentWidth;
+if (!fs.existsSync(${JSON.stringify(started)})) {
+	fs.writeFileSync(${JSON.stringify(started)}, "started");
+	while (!fs.existsSync(${JSON.stringify(release)})) await Bun.sleep(10);
+}
+console.log(JSON.stringify({diagnostics:[{message:snapshot, severity:"warning", category:"lint/snapshot",
+	location:{path:target,start:{line:1,column:1},end:{line:1,column:2}}}]}));
+`,
+		);
+		const client = new BiomeClient(biomeConfig(command), root);
+		ownedClients.push(client);
+		const active = client.lint(target);
+		await waitForFile(started);
+		let latest: Promise<Diagnostic[]> | undefined;
+		try {
+			await Bun.write(dependency, "new dependency");
+			await Bun.write(config, '{"formatter":{"indentWidth":4}}\n');
+			latest = client.lint(target);
+		} finally {
+			await Bun.write(release, "release");
+		}
+		await active;
+		expect((await latest)?.map(diagnostic => diagnostic.message)).toEqual(["new dependency:4"]);
+	}, 10_000);
+
+	test("a superseded active target cannot clear the latest state's finding", async () => {
+		const root = await makeTempDir();
+		const started = path.join(root, "started");
+		const command = writeFakeExecutable(
+			root,
+			"biome-superseded",
+			`
+const fs = require("node:fs");
+const target = process.argv.at(-1);
+const content = fs.readFileSync(target, "utf8").trim();
+if (content === "old") {
+	fs.writeFileSync(${JSON.stringify(started)}, "started");
+	await Bun.sleep(30000);
+}
+console.log(JSON.stringify({diagnostics:[{message:content, severity:"error", category:"lint/test",
+	location:{path:target,start:{line:1,column:1},end:{line:1,column:2}}}]}));
+process.exit(1);
+`,
+		);
+		const target = path.join(root, "target.ts");
+		await Bun.write(target, "old\n");
+		const client = new BiomeClient(biomeConfig(command), root);
+		ownedClients.push(client);
+		const controller = new AbortController();
+		let settled = false;
+		const old = client.lint(target, controller.signal).then(
+			() => {
+				settled = true;
+				return "completed";
+			},
+			error => {
+				settled = true;
+				return String(error);
+			},
+		);
+		try {
+			await waitForFile(started);
+			await Bun.write(target, "latest\n");
+			const latest = await client.lint(target);
+			expect(settled).toBe(true);
+			expect(await old).toMatch(/supersed|cancel/i);
+			expect(latest.map(diagnostic => diagnostic.message)).toEqual(["latest"]);
+		} finally {
+			controller.abort(new Error("test cleanup"));
+			await old;
+		}
+	}, 10_000);
+
+	test.each(["abort", "dispose"] as const)(
+		"joins native descendant exit on %s and lets the next scan progress",
+		async cancellation => {
+			const root = await makeTempDir();
+			const pidFile = path.join(root, "native.pid");
+			const command = writeFakeExecutable(
+				root,
+				"biome-descendant",
+				`
+const fs = require("node:fs");
+if (process.argv.at(-1).endsWith("next.ts")) { console.log('{"diagnostics":[]}'); process.exit(0); }
+const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 60000)"],
+	{stdin:"ignore",stdout:"ignore",stderr:"ignore"});
+fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
+await child.exited;
+`,
+			);
+			const target = path.join(root, "active.ts");
+			const nextTarget = path.join(root, "next.ts");
+			await Promise.all([Bun.write(target, "active\n"), Bun.write(nextTarget, "next\n")]);
+			const client = new BiomeClient(biomeConfig(command), root);
+			ownedClients.push(client);
+			const controller = new AbortController();
+			const pending = client.lint(target, controller.signal).then(
+				() => "completed",
+				error => String(error),
+			);
+			await waitForFile(pidFile);
+			const native = Process.fromPid(Number(await Bun.file(pidFile).text()));
+			if (!native) throw new Error("Fixture native child exited before cancellation");
+			try {
+				const started = performance.now();
+				if (cancellation === "dispose") {
+					await client.dispose();
+					expect(native.status()).not.toBe(ProcessStatus.Running);
+				} else controller.abort(new Error("tool aborted"));
+				expect(await pending).toMatch(/abort|cancel/i);
+				expect(native.status()).not.toBe(ProcessStatus.Running);
+				expect(performance.now() - started).toBeLessThan(5_000);
+				const next = new BiomeClient(biomeConfig(command), root);
+				ownedClients.push(next);
+				expect(await next.lint(nextTarget)).toEqual([]);
+			} finally {
+				controller.abort(new Error("test cleanup"));
+				native.killTree(9);
+				await native.waitForExit({ timeoutMs: 1_000 });
+				await pending;
+			}
+		},
+		10_000,
+	);
+
+	test("routes nested and outside-session projects before selecting a client and rejects unsupported targets", async () => {
+		const root = await makeTempDir();
+		const outside = await makeTempDir();
+		const unsupportedRoot = await makeTempDir();
+		const command = writeFakeExecutable(
+			root,
+			"biome-project",
+			`
+const target = process.argv.at(-1);
+console.log(JSON.stringify({diagnostics:[{message:process.cwd(), severity:"warning", category:"lint/project",
+	location:{path:target,start:{line:1,column:1},end:{line:1,column:2}}}]}));
+`,
+		);
+		await Bun.write(path.join(root, "biome.json"), "{}\n");
+		const nested = path.join(root, "nested");
+		await Bun.write(path.join(nested, "biome.json"), '{"root":false,"extends":"//"}\n');
+		await Bun.write(path.join(outside, "biome.json"), "{}\n");
+		const nestedTarget = path.join(nested, "target.ts");
+		const outsideTarget = path.join(outside, "target.ts");
+		const unsupported = path.join(unsupportedRoot, "target.ts");
+		await Promise.all(
+			[nestedTarget, outsideTarget, unsupported].map(file => Bun.write(file, "export const value = 1;\n")),
+		);
+		const config: ServerConfig = { ...biomeConfig(command), command, createClient: BiomeClient.create };
+		const nestedClient = await getLinterClient("biome", config, root, nestedTarget);
+		expect((await nestedClient.lint(nestedTarget))[0]?.message).toBe(await fs.realpath(root));
+		await Bun.write(path.join(nested, "biome.json"), '{"root":true}\n');
+		const independent = await getLinterClient("biome", config, root, nestedTarget);
+		expect((await independent.lint(nestedTarget))[0]?.message).toBe(await fs.realpath(nested));
+		const outsideClient = await getLinterClient("biome", config, root, outsideTarget);
+		expect((await outsideClient.lint(outsideTarget))[0]?.message).toBe(await fs.realpath(outside));
+		await expect(
+			getLinterClient("biome", config, root, unsupported).then(client => client.lint(unsupported)),
+		).rejects.toThrow(/applicable Biome project/);
+	}, 10_000);
+});
+
+describe("Biome executable routing", () => {
+	test("uses the outside project's executable and formatting unless an explicit command overrides it", async () => {
+		const sessionRoot = await makeTempDir();
+		const outsideRoot = await makeTempDir();
+		const commands: string[] = [];
+		for (const [root, label] of [
+			[sessionRoot, "session"],
+			[outsideRoot, "outside"],
+		] as const) {
+			await Bun.write(path.join(root, "biome.json"), "{}\n");
+			await Bun.write(path.join(root, "package.json"), "{}\n");
+			const bin = path.join(root, "node_modules", ".bin");
+			await fs.mkdir(bin, { recursive: true });
+			commands.push(
+				writeFakeExecutable(
+					bin,
+					"biome",
+					`
+const fs = require("node:fs");
+const target = process.argv.at(-1);
+if (process.argv[2] === "format") {
+	fs.writeFileSync(target, ${JSON.stringify(`// formatted ${label}\n`)});
+	process.exit(0);
+}
+console.log(JSON.stringify({diagnostics:[{
+	message:JSON.stringify({label:${JSON.stringify(label)},cwd:process.cwd()}),
+	severity:"warning", category:"lint/routing",
+	location:{path:target,start:{line:1,column:1},end:{line:1,column:2}}
+}]}));
+`,
+				),
+			);
+		}
+		const inside = path.join(sessionRoot, "target.ts");
+		const outside = path.join(outsideRoot, "target.ts");
+		await Promise.all([inside, outside].map(file => Bun.write(file, "export const value = 1;\n")));
+		const config: ServerConfig = {
+			...biomeConfig(commands[0]!),
+			args: ["lsp-proxy"],
+			createClient: BiomeClient.create,
+		};
+		const insideClient = await getLinterClient("biome", config, sessionRoot, inside);
+		await insideClient.lint(inside);
+		const outsideClient = await getLinterClient("biome", config, sessionRoot, outside);
+		expect(JSON.parse((await outsideClient.lint(outside))[0]!.message)).toEqual({
+			label: "outside",
+			cwd: await fs.realpath(outsideRoot),
+		});
+		expect(await outsideClient.format(outside, "export const value=2\n")).toBe("// formatted outside\n");
+		const overridden = await getLinterClient(
+			"biome",
+			{
+				...config,
+				command: commands[0]!,
+			},
+			sessionRoot,
+			outside,
+		);
+		expect(JSON.parse((await overridden.lint(outside))[0]!.message)).toEqual({
+			label: "session",
+			cwd: await fs.realpath(outsideRoot),
+		});
+	}, 10_000);
+
+	test("reports spawn failure instead of returning an empty diagnostic list", async () => {
+		const fixture = await lintFixture("console.log('{\"diagnostics\":[]}');");
+		const missing = path.join(fixture.root, "missing-biome-executable");
+		const client = new BiomeClient(
+			{
+				...biomeConfig(missing),
+				command: missing,
+			},
+			fixture.root,
+		);
+		ownedClients.push(client);
+		await expect(client.lint(fixture.target)).rejects.toThrow();
 	});
 });
