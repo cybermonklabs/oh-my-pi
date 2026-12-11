@@ -524,3 +524,13 @@ export const recallReducer: SessionReducer<
 		isRecord(state.texts) &&
 		typeof state.textsTrimmed === "boolean",
 };
+
+/**
+ * {@link recallReducer}'s whole state, copied: what a deferred prompt restore checks the stored prompt's recall
+ * against. It lives beside the reducer so a module that imports this one never spreads the reducer before this module
+ * has defined it.
+ */
+export const recallStateReader: SessionReducer<RecallState, RecallState, { readonly scope: string | undefined }> = {
+	...recallReducer,
+	read: state => structuredClone(state),
+};

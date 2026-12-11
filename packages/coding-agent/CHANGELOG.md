@@ -121,6 +121,7 @@
 
 ### Fixed
 
+- Importing memory-recall helpers no longer fails during session-module initialization.
 - Resuming sessions follows continuations whose headers exceed the 4 KiB listing prefix.
 - Sessions using `secrets.maskSessionStore` resume partially under a stable mask without copying newly masked values into new resume records.
 - Resume records without a store-mask rule identity are refused with masking on or off; the session reads its full transcript until a new compaction writes a checked record.

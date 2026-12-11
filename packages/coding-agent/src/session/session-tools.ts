@@ -63,6 +63,7 @@ import {
 	appendRecallBlock,
 	type ConversationRecall,
 	recallReducer,
+	recallStateReader,
 	type RecallState,
 	type RecallChangesReport,
 } from "../memory-backend/recall-entry";
@@ -1051,12 +1052,6 @@ const storedPromptEntries = new WeakMap<StoredPromptRecord, SessionEntry>();
 
 /** The fields a bounded {@link StoredPromptRecord} may hold: a copied prompt body is none of them. */
 const STORED_PROMPT_RECORD_FIELDS: Record<string, true> = { digest: true, storedDigest: true, id: true, line: true };
-
-/** The recall reducer's whole state, copied: what a deferred prompt restore checks the stored prompt's recall against. */
-const RECALL_STATE_READER: SessionReducer<RecallState, RecallState, { readonly scope: string | undefined }> = {
-	...recallReducer,
-	read: state => structuredClone(state),
-};
 
 function promptOfRecord(record: StoredPromptRecord, history?: SessionEntryReader): StoredSystemPrompt | undefined {
 	const resident = storedPromptEntries.get(record);
@@ -4507,7 +4502,7 @@ export class SessionTools {
 			model,
 			cacheLive,
 			recall: this.#host.memoryRecall(),
-			recallState: manager.readReducer(RECALL_STATE_READER, { scope: undefined }, now),
+			recallState: manager.readReducer(recallStateReader, { scope: undefined }, now),
 			hold,
 			settings: new Map(allSettings().map(setting => [setting, setting.get(this.#host.settings)])),
 		};
