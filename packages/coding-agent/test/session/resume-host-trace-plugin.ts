@@ -22,6 +22,7 @@ const PRE_HOOK_ADMISSION = [
 	'\t\t\tawait this.sessionManager.loadHistory("extension hook without a reducer");',
 	"\t\t}",
 ].join("\n");
+const STARTUP_READY = "\t\tif (this.#startupReady) return this.#beforeEventDelivery?.(type);";
 const BROADCAST_HANDLER =
 	"\t\t\t\t\tconst handlerResult = await this.#runHandlerWithTimeout(handler, event, ctx, ext, timeoutMs);";
 const BROADCAST_END = "\t\t\tif (turns) for (const turn of turns.values()) turn.release();\n\t\t}";
@@ -33,8 +34,8 @@ const HISTORY_READ_END = [
 export interface ResumeHostTracePluginOptions {
 	/**
 	 * Build the late-admission negative control instead: one deliberate ordering mutation on the same integrated
-	 * source. The main runner's first `session_start` broadcast does not await its actual pre-hook admission and
-	 * history load; that load completes only after the broadcast's first real handler has settled.
+	 * source. The main runner's first `session_start` broadcast delays both admission guards until after its first
+	 * real handler settles. The pending prompt apply still runs; the actual history load is held before its splice.
 	 */
 	readonly lateAdmission?: boolean;
 }
@@ -130,11 +131,17 @@ export function createResumeHostTracePlugin(options: ResumeHostTracePluginOption
 			);
 			const imports = ["resumeHostHandler"];
 			if (lateAdmission) {
-				// Start the actual admission/load; complete it after the first real handler, or at the broadcast's end.
+				// Delay the real pre-hook load, and bypass the shared gate's admission while that load is held.
 				code = replaceOne(
 					code,
 					PRE_HOOK_ADMISSION,
 					`\t\tlet resumeHostLate = await resumeHostLateAdmission(this.sessionManager, event.type, this.agent.kind, async () => {\n${PRE_HOOK_ADMISSION}\n\t\t});`,
+					file,
+				);
+				code = replaceOne(
+					code,
+					STARTUP_READY,
+					"\t\tif (resumeHostAdmissionIsLate(this.sessionManager) || this.#startupReady) return this.#beforeEventDelivery?.(type);",
 					file,
 				);
 				code = replaceOne(
@@ -149,7 +156,7 @@ export function createResumeHostTracePlugin(options: ResumeHostTracePluginOption
 					"\t\t\tif (turns) for (const turn of turns.values()) turn.release();\n\t\t\tresumeHostLate?.release();\n\t\t}\n\t\tif (resumeHostLate) await resumeHostLate.complete();",
 					file,
 				);
-				imports.push("resumeHostLateAdmission");
+				imports.push("resumeHostLateAdmission", "resumeHostAdmissionIsLate");
 			}
 			return `import { ${imports.join(", ")} } from ${helper};\n${code}`;
 		},

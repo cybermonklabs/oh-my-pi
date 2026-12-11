@@ -4195,9 +4195,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			cancel: toolCallId => this.#ttsr.cancelBridgedToolCall(toolCallId),
 		});
 		this.agent.setOnBeforeYield(() => this.#ttsr.settleJudgments());
-		// A stored prompt settles before `session_start` hooks, so they read the prompt a full open gives them.
-		// A failed apply prevents hook delivery and leaves the plan pending for a later retry.
-		this.#extensionRunner?.setBeforeSessionStart?.(() => this.applyPendingPrompt("stored prompt session_start"));
+		// Admission and a stored prompt settle before any startup event reaches an extension handler.
+		// A failed apply prevents delivery and leaves the plan pending for a later retry.
+		this.#extensionRunner?.setBeforeEventDelivery?.(type =>
+			this.#tools.hasPendingPromptApply ? this.applyPendingPrompt(`stored prompt ${type}`) : undefined,
+		);
 		this.agent.setOnModelCallSystemPrompt(prompt => {
 			if (!this.#unsubscribeAgent) return;
 			this.#tools.recordPrimaryModelCall(prompt);
@@ -18046,6 +18048,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 
+		if (this.#tools.hasPendingPromptApply) await this.applyPendingPrompt("stored prompt fork");
 		await this.flushToDisk();
 		// Work admitted during the hook or flush awaits would be copied mid-flight.
 		if (requireIdleFor) this.#assertIdleForSnapshot(requireIdleFor);
@@ -20627,6 +20630,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (requireIdleFor) this.#assertIdleForSnapshot(requireIdleFor);
 		}
 
+		if (this.#tools.hasPendingPromptApply) await this.applyPendingPrompt(`stored prompt ${reason}`);
 		await this.#bash.flushPending();
 		// Flush pending writes before branching
 		await this.sessionManager.flush();
@@ -20792,6 +20796,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.replaceQueues([], []);
 		this.#queuedMessageDrainBlocked = false;
 		this.#usagePreflightReadyForNextModelCall = false;
+		if (this.#tools.hasPendingPromptApply) await this.applyPendingPrompt("stored prompt btw branch");
 		await this.#bash.flushPending();
 		await this.sessionManager.flush();
 		const bashTransition = this.#bash.beginSessionTransition();

@@ -86,6 +86,7 @@ export interface ResumeHostLateAdmission {
 }
 
 const lateAdmissions = new AsyncLocalStorage<LateAdmissionGate>();
+const pendingLateAdmissions = new WeakSet<SessionManager>();
 let lateAdmissionStarted = false;
 
 function enabled(): boolean {
@@ -540,11 +541,17 @@ async function observeHandlerCompletion<T>(
 	}
 }
 
+/** The control bypasses only admission at the shared startup gate; the pending prompt still applies. */
+export function resumeHostAdmissionIsLate(manager: SessionManager): boolean {
+	return pendingLateAdmissions.has(manager);
+}
+
 /**
  * Late-admission control build only (`build-resume-host.ts --late-admission`), one deliberate ordering mutation.
  * The main runner's first `session_start` broadcast starts its actual pre-hook admission and history load without
  * awaiting them. That load reads and builds its real prefix, then waits at the splice until the broadcast's first
- * real handler has settled. Every other broadcast awaits `admit` exactly as the source does.
+ * real handler has settled. The shared startup gate also skips admission during that interval, but still applies
+ * any pending prompt. Every other broadcast awaits `admit` exactly as the source does.
  */
 export async function resumeHostLateAdmission(
 	manager: SessionManager,
@@ -557,12 +564,14 @@ export async function resumeHostLateAdmission(
 		return undefined;
 	}
 	lateAdmissionStarted = true;
+	pendingLateAdmissions.add(manager);
 	const { promise, resolve } = Promise.withResolvers<void>();
 	const gate: LateAdmissionGate = {
 		manager,
 		released: false,
 		promise,
 		release: () => {
+			pendingLateAdmissions.delete(manager);
 			gate.released = true;
 			resolve();
 		},

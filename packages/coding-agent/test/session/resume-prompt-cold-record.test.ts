@@ -2,9 +2,11 @@ import { afterEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type {
+	CredentialDisabledEvent,
 	ExtensionAPI,
 	ExtensionContext,
 	ExtensionFactory,
+	McpNotificationEvent,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { readRpcPromptState } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
@@ -1602,6 +1604,7 @@ interface StartupPromptObservation {
 interface StartupPromptHooks {
 	resources?: boolean;
 	observe?: (ctx: ExtensionContext) => void | Promise<void>;
+	buffered?: { observe(event: BufferedStartupEvent, ctx: ExtensionContext): void; started(): void };
 }
 
 /** createContext preserves the runner's manager facade, which every hook context also receives. */
@@ -1629,10 +1632,18 @@ function declareStartupPromptReader(pi: ExtensionAPI): void {
 			ctx.getContextUsage();
 		}
 		await startup?.observe?.(ctx);
+		startup?.buffered?.started();
 	});
 	pi.on("resources_discover", (_event, ctx) =>
 		startupPromptHooks.get(ctx.sessionManager)?.resources ? { skillPaths: [] } : undefined,
 	);
+	pi.on("credential_disabled", async (event, ctx) => {
+		// The observer calls both getters synchronously, before this handler's first await.
+		await startupPromptHooks.get(ctx.sessionManager)?.buffered?.observe(event, ctx);
+	});
+	pi.on("mcp_notification", async (event, ctx) => {
+		await startupPromptHooks.get(ctx.sessionManager)?.buffered?.observe(event, ctx);
+	});
 }
 
 it("file: a stored-prompt I/O failure prevents startup hooks, then retry delivers the restored prompt once", async () => {
@@ -1706,6 +1717,213 @@ it("file: a stored-prompt I/O failure prevents startup hooks, then retry deliver
 		}
 	}
 }, 120_000);
+
+type BufferedStartupEvent = CredentialDisabledEvent | McpNotificationEvent;
+
+/** Public pre-initialize ingress, real buffered delivery, then the same first request on each reopen. */
+async function bufferedStartupPromptAnswers(
+	dir: TempDir,
+	file: string,
+	bytes: Uint8Array,
+	digest: string,
+	events: readonly BufferedStartupEvent[],
+	full: boolean,
+) {
+	const storage = new FileSessionStorage();
+	const ranges = vi.spyOn(storage, "readBytesRange");
+	const reset = deterministic(REOPEN_IDS);
+	let opened: OpenedSession | undefined;
+	let hookManager: ExtensionContext["sessionManager"] | undefined;
+	try {
+		if (!full) await Bun.write(file, bytes);
+		const manager = full
+			? await openFullReference(file, dir.path(), bytes)
+			: await SessionManager.open(file, dir.path(), storage, { suppressBreadcrumb: true });
+		const chunks = vi.spyOn(storage, "readChunks");
+		const whole = vi.spyOn(storage, "readText");
+		const loads = vi.spyOn(manager, "loadHistory");
+		const fallbacks = { ...SessionManager.historyFallbacks };
+		const observations: StartupPromptObservation[] = [];
+		const deliveries: Array<BufferedStartupEvent | { type: "session_start" }> = [];
+		try {
+			opened = await openAgentSession(
+				file,
+				dir.path(),
+				full ? manager.getStorage() : storage,
+				{
+					...options(dir, "Build with ninja and check each changed parser branch.\n".repeat(2048)),
+					extensions: [declareStartupPromptReader],
+					sessionManager: manager,
+				},
+				answerFrom(18000),
+			);
+			const { session } = opened;
+			const runner = session.extensionRunner;
+			if (!runner) throw new Error("Expected the buffered startup reader");
+			hookManager = runner.createContext().sessionManager;
+			startupPromptHooks.set(hookManager, {
+				buffered: {
+					observe: (event, ctx) => {
+						observations.push({ prompt: [...ctx.getSystemPrompt()], usage: ctx.getContextUsage() });
+						deliveries.push(event);
+					},
+					started: () => {
+						deliveries.push({ type: "session_start" });
+					},
+				},
+			});
+			// Populate the partial open's usage cache before the stored prompt can replace its much larger build.
+			const initial = { prompt: [...session.systemPrompt], usage: session.getContextUsage() };
+			const line = full
+				? undefined
+				: manager.readReducer(promptRecordsReducer, { record: digest }).storedPromptRecord?.line;
+			if (!full && !line) throw new Error("Expected the stored prompt's physical range");
+			for (const event of events) {
+				if (event.type === "credential_disabled") {
+					const { type: _type, ...payload } = event;
+					await runner.emitCredentialDisabled(payload);
+				} else {
+					const { type: _type, ...payload } = event;
+					await runner.emitMcpNotification(payload);
+				}
+			}
+			const beforeInitialize = { deliveries: [...deliveries], ranges: ranges.mock.calls.length };
+			const errors: unknown[] = [];
+			await initializeExtensions(session, {
+				reportSendError: (_action, error) => errors.push(error),
+				reportRuntimeError: error => errors.push(error),
+			});
+			const startupRanges = ranges.mock.calls.map(([, start, bytes]) => ({ start, bytes }));
+			await session.prompt("send the buffered startup reader's prompt");
+			await session.applyPendingPrompt("stored prompt later boundary");
+			return {
+				observations,
+				deliveries,
+				initial,
+				line,
+				beforeInitialize,
+				startupRanges,
+				rangeCalls: ranges.mock.calls.map(([, start, bytes]) => ({ start, bytes })),
+				chunkCalls: chunks.mock.calls.length,
+				wholeCalls: whole.mock.calls.length,
+				loadCalls: loads.mock.calls.length,
+				fallbacks,
+				finalFallbacks: { ...SessionManager.historyFallbacks },
+				loaded: manager.isHistoryLoaded(),
+				errors,
+				requests: opened.requests.map(request => ({
+					system: withoutCacheControl(request.system),
+					tools: withoutCacheControl(request.tools),
+					messages: withoutCacheControl(request.messages),
+				})),
+			};
+		} finally {
+			if (hookManager) startupPromptHooks.delete(hookManager);
+			try {
+				if (opened) await opened.close();
+				else await manager.close();
+			} finally {
+				chunks.mockRestore();
+				whole.mockRestore();
+				loads.mockRestore();
+			}
+		}
+	} finally {
+		ranges.mockRestore();
+		reset();
+	}
+}
+
+for (const eventType of ["credential_disabled", "mcp_notification"] as const) {
+	it(`file: buffered ${eventType} sees a full open's restored prompt and populated usage before its first await, in order with one exact range`, async () => {
+		using dir = TempDir.createSync("@omp-buffered-startup-prompt-");
+		const reset = deterministic();
+		let fixture: { file: string; digest: string };
+		try {
+			fixture = await seedPrompt(dir, false, { extensions: [declareStartupPromptReader] });
+		} finally {
+			reset();
+		}
+		const bytes = await Bun.file(fixture.file).bytes();
+		const events: BufferedStartupEvent[] =
+			eventType === "credential_disabled"
+				? [
+						{
+							type: eventType,
+							provider: "anthropic",
+							disabledCause: "first invalid_grant",
+							credentialId: 41,
+							email: "first@example.test",
+							accountId: "first-account",
+							orgId: "parser-team",
+							orgName: "Parser team",
+						},
+						{ type: eventType, provider: "anthropic", disabledCause: "second invalid_grant", credentialId: 42 },
+					]
+				: [
+						{
+							type: eventType,
+							server: "Parser server",
+							method: "notifications/tools/list_changed",
+							params: { sequence: 1, tools: ["parse"] },
+						},
+						{
+							type: eventType,
+							server: "Parser server",
+							method: "parser/progress",
+							params: { sequence: 2, progress: { completed: true } },
+						},
+					];
+		const reference = await bufferedStartupPromptAnswers(dir, fixture.file, bytes, fixture.digest, events, true);
+		const actual = await bufferedStartupPromptAnswers(dir, fixture.file, bytes, fixture.digest, events, false);
+		// Compare prompt and usage independently before asserting, so one failure reports both; prompts print as digests.
+		const mismatches: Array<{ reader: string; actual: unknown; expected: unknown }> = [];
+		const actualPrompts = actual.observations.map(observation => observation.prompt);
+		const referencePrompts = reference.observations.map(observation => observation.prompt);
+		if (!Bun.deepEquals(actualPrompts, referencePrompts)) {
+			mismatches.push({
+				reader: "prompt",
+				actual: actualPrompts.map(systemPromptDigest),
+				expected: referencePrompts.map(systemPromptDigest),
+			});
+		}
+		const actualUsage = actual.observations.map(observation => observation.usage);
+		const referenceUsage = reference.observations.map(observation => observation.usage);
+		if (!Bun.deepEquals(actualUsage, referenceUsage)) {
+			mismatches.push({ reader: "usage", actual: actualUsage, expected: referenceUsage });
+		}
+		expect(mismatches).toEqual([]);
+		expect(actual.observations).toHaveLength(2);
+		expect(reference.observations).toHaveLength(2);
+		for (const observation of [...actual.observations, ...reference.observations]) {
+			expect(observation.usage).toBeDefined();
+			expect(observation.usage!.tokens).toBeGreaterThan(0);
+			expect(observation.usage!.contextWindow).toBeGreaterThan(0);
+			expect(systemPromptDigest(observation.prompt)).toBe(fixture.digest);
+		}
+		expect(actual.initial.usage).toBeDefined();
+		expect(actual.initial.usage!.tokens).not.toBe(reference.observations[0]!.usage!.tokens);
+		expect(systemPromptDigest(actual.initial.prompt)).not.toBe(fixture.digest);
+		expect(actual.beforeInitialize).toEqual({ deliveries: [], ranges: 0 });
+		expect(reference.beforeInitialize.deliveries).toEqual([]);
+		expect(actual.deliveries).toEqual([...events, { type: "session_start" }]);
+		expect(reference.deliveries).toEqual(actual.deliveries);
+		if (!actual.line) throw new Error("Expected the stored prompt's physical range");
+		expect(actual.startupRanges).toEqual([actual.line]);
+		expect(actual.rangeCalls).toEqual([actual.line]);
+		expect(actual.chunkCalls).toBe(0);
+		expect(actual.wholeCalls).toBe(0);
+		expect(actual.loaded).toBe(false);
+		expect(reference.loaded).toBe(true);
+		for (const result of [actual, reference]) {
+			expect(result.errors).toEqual([]);
+			expect(result.loadCalls).toBe(0);
+			expect(result.finalFallbacks).toEqual(result.fallbacks);
+			expect(result.requests).toHaveLength(1);
+		}
+		expect(actual.requests[0]).toEqual(reference.requests[0]);
+	}, 120_000);
+}
 
 /** Run identical startup hooks and a first request against a real full open or a range-capable partial open. */
 async function startupPromptAnswers(

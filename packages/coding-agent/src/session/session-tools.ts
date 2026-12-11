@@ -2031,7 +2031,8 @@ type StoredPromptDeclineReason =
 type PendingPromptCommit = (disposing?: () => boolean) => void | Promise<void>;
 
 interface PromptApplyPlan {
-	readonly sessionId: string;
+	/** Rekeying in place keeps the in-flight apply and its callers attached to the same plan. */
+	sessionId: string;
 	readonly restore: PromptRestoreInputs | undefined;
 	readonly commits: PendingPromptCommit[];
 	restored: boolean;
@@ -4533,9 +4534,19 @@ export class SessionTools {
 	}
 
 	/**
-	 * Applies the restore captured at open and the rebuild commits rendered since, once, before session_start hooks
-	 * or an operation that sends or writes the prompt. `label` names that operation in a range read's logs. Disposal
-	 * passes `disposing`: it marks the session disposed before it awaits this, and its parked prompt needs the applied state.
+	 * Whether the current session still needs prompt application. Synchronous, so a caller that finds none adds
+	 * no await; a departing transcript's plan stays untouched until its switch commits. Event delivery and the fork,
+	 * branch and `/btw` copy paths check it.
+	 */
+	get hasPendingPromptApply(): boolean {
+		const plan = this.#promptApplyPlan;
+		return plan ? plan.sessionId === this.#host.sessionManager.getSessionId() : !this.#promptApplied;
+	}
+
+	/**
+	 * Applies the restore captured at open and the rebuild commits rendered since, once, before any startup event
+	 * handler or an operation that sends or writes the prompt. `label` names that operation in a range read's logs.
+	 * Disposal passes `disposing`: it marks the session disposed before it awaits this, and its parked prompt needs the applied state.
 	 */
 	applyPendingPrompt(label: string, disposing = false): Promise<void> {
 		const plan = this.#promptApplyPlan;
@@ -5224,7 +5235,7 @@ export class SessionTools {
 		const sessionId = this.#host.sessionManager.getSessionId();
 		if (sessionId === fromSessionId) return;
 		const pending = this.#promptApplyPlan;
-		if (pending?.sessionId === fromSessionId) this.#promptApplyPlan = { ...pending, sessionId };
+		if (pending?.sessionId === fromSessionId) pending.sessionId = sessionId;
 		for (const [key, listing] of this.#resolvedPromptListings) {
 			if (key.startsWith(`${fromSessionId}:`)) {
 				this.#resolvedPromptListings.delete(key);
