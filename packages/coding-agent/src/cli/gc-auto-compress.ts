@@ -20,7 +20,7 @@ import * as path from "node:path";
 import type { Subprocess } from "bun";
 import { getSessionsDir, isEnoent, tryAcquireFileLock } from "@oh-my-pi/pi-utils";
 import { spawnDetached } from "../subprocess/detached";
-import { resolveCliEntryCmd, workerEnvFromParent } from "../subprocess/worker-client";
+import { resolveWorkerSpawnCmd, workerEnvFromParent } from "../subprocess/worker-client";
 import type * as GcCompress from "./gc-compress";
 
 /** Minimum time between background runs. Sessions qualify only after days idle, so daily is enough. */
@@ -51,10 +51,11 @@ export async function scheduleGcAutoCompress(agentDir: string): Promise<Subproce
 			return undefined;
 		}
 
-		const cmd = [...resolveCliEntryCmd(), "gc", "--compress", "--apply", "--agent-dir", agentDir];
+		const spawn = resolveWorkerSpawnCmd("gc");
+		const cmd = [...spawn.cmd, "--compress", "--apply", "--agent-dir", agentDir];
 		let proc: Subprocess;
 		try {
-			({ proc } = spawnDetached(cmd, undefined, workerEnvFromParent(), logPath));
+			({ proc } = spawnDetached(cmd, spawn.cwd, workerEnvFromParent(), logPath));
 		} catch (error) {
 			// The log is truncated before the spawn; left behind, it would stamp a run that never started.
 			await fs.rm(logPath, { force: true });

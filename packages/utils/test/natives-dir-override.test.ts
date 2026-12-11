@@ -4,6 +4,16 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { __resetDirsFromEnvForTests, __saveDirsForTests, getAgentDir, getNativesDir } from "@oh-my-pi/pi-utils/dirs";
 
+/**
+ * The natives directory under the rule, from the environment as it is now. A process keeps
+ * its first answer (a `.env` file applied later moves nothing), so each read of the rule
+ * resolves afresh.
+ */
+function nativesDirNow(): string {
+	__resetDirsFromEnvForTests();
+	return getNativesDir();
+}
+
 const ENV_KEYS = [
 	"HOME",
 	"USERPROFILE",
@@ -62,20 +72,23 @@ describe("native directory override", () => {
 		});
 		__resetDirsFromEnvForTests();
 		const xdgPlatform = process.platform === "linux" || process.platform === "darwin";
-		const root = xdgPlatform ? path.join(cache, "omp") : path.join(home, ".alternate");
-		const defaultNatives = path.join(root, "profiles", "isolated", "natives");
+		// Profiles share the initialized base XDG root, as the loader does.
+		const defaultNatives = path.join(
+			xdgPlatform ? path.join(cache, "omp") : path.join(home, ".alternate"),
+			"natives",
+		);
 		const agent = getAgentDir();
-		expect(getNativesDir()).toBe(defaultNatives);
+		expect(nativesDirNow()).toBe(defaultNatives);
 
 		process.env.PI_NATIVES_DIR = ` ${shared} `;
-		expect(getNativesDir()).toBe(shared);
+		expect(nativesDirNow()).toBe(shared);
 		expect(getAgentDir()).toBe(agent);
 
 		delete process.env.PI_NATIVES_DIR;
-		expect(getNativesDir()).toBe(defaultNatives);
+		expect(nativesDirNow()).toBe(defaultNatives);
 	});
 
-	// Tilde expands against home instead of reading as a cwd-relative path; unusable overrides keep the default root.
+	// Tilde expands against home; unusable overrides retain the default root.
 	it.each([
 		["~", () => home],
 		[" ~/unused/../shared ", () => path.join(home, "shared")],
@@ -84,15 +97,15 @@ describe("native directory override", () => {
 		["relative/natives", () => path.join(home, ".omp", "natives")],
 	])("resolves the override %j", (override, expected) => {
 		process.env.PI_NATIVES_DIR = override;
-		expect(getNativesDir()).toBe(expected());
+		expect(nativesDirNow()).toBe(expected());
 	});
 
 	it("takes the download root's natives below PI_NATIVES_DIR", () => {
 		const downloads = path.join(tempRoot, "downloads");
 		process.env.OMP_DOWNLOAD_ROOT = downloads;
 		process.env.OMP_CONFIG_ROOT = path.join(tempRoot, "config");
-		expect(getNativesDir()).toBe(path.join(downloads, "natives"));
+		expect(nativesDirNow()).toBe(path.join(downloads, "natives"));
 		process.env.PI_NATIVES_DIR = path.join(tempRoot, "shared");
-		expect(getNativesDir()).toBe(path.join(tempRoot, "shared"));
+		expect(nativesDirNow()).toBe(path.join(tempRoot, "shared"));
 	});
 });

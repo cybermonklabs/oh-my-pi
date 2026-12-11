@@ -21,7 +21,7 @@ import { applyWorkspaceEdit, type ExecutedWorkspaceChange } from "./edits";
 import { getLspmuxCommand, isLspmuxSupported } from "./lspmux";
 import { daemonClient } from "../daemon/client";
 import type { DaemonTunnel } from "../daemon/protocol";
-import { workerEnvFromParent } from "../subprocess/worker-client";
+import { commandEnvFromParent } from "../subprocess/worker-client";
 import { isTimeoutError } from "../utils/fetch-timeout";
 import {
 	LSP_ACQUIRE_METHOD,
@@ -287,7 +287,7 @@ async function connectSharedLspTransport(opts: {
 			cwd: opts.cwd,
 			env: opts.env,
 			initializationOptions: opts.initializationOptions,
-			spawnEnv: workerEnvFromParent(opts.env),
+			spawnEnv: commandEnvFromParent(opts.env),
 		};
 		// `acquire` and `open` are quick and not abortable: an abandoned answer would leave a
 		// reservation or lease this process can never drop. Abort is checked between steps.

@@ -86,6 +86,9 @@ beforeAll(async () => {
 		"native/loader-state.js",
 		"native/embedded-addon.js",
 		"native/version-sentinel.js",
+		"native/natives-dir.js",
+		"native/regular-file.js",
+		"native/workspace-sources.js",
 		"package.json",
 	]) {
 		await fs.copyFile(path.join(packageDir, file), path.join(loaderDir, file));
@@ -105,7 +108,7 @@ afterAll(async () => {
 
 async function probe(env: Record<string, string>): Promise<ProbeResult> {
 	const childEnv: Record<string, string | undefined> = { ...process.env, PI_COMPILED: "1", ...env };
-	for (const key of ["PI_NATIVES_DIR", "XDG_DATA_HOME"]) {
+	for (const key of ["PI_NATIVES_DIR", "OMP_CONFIG_ROOT", "OMP_DOWNLOAD_ROOT", "XDG_CACHE_HOME", "XDG_DATA_HOME"]) {
 		if (!(key in env)) delete childEnv[key];
 	}
 	const { stdout, stderr, exitCode } = await spawnText([process.execPath, path.join(loaderDir, "probe.ts")], {
@@ -143,8 +146,8 @@ describe.skipIf(!hasHostAddon)("the addon loads from a directory whose path hold
 			const versionedDir = path.join(home, ".omp", "natives", packageJson.version);
 			await fs.mkdir(versionedDir, { recursive: true });
 			const bytes = await Bun.file(addon).bytes();
-			const hash = Bun.hash.xxHash64(bytes).toString(16);
-			const file = { filename: hostAddonFilename, size: bytes.length, hash, zstdPath: frame };
+			const sha256 = new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
+			const file = { filename: hostAddonFilename, size: bytes.length, sha256, zstdPath: frame };
 			try {
 				const result = await probe({
 					HOME: home,
@@ -152,7 +155,7 @@ describe.skipIf(!hasHostAddon)("the addon loads from a directory whose path hold
 				});
 				expect(result).toMatchObject({
 					ok: true,
-					path: path.join(versionedDir, `embedded-${hash}`, hostAddonFilename),
+					path: path.join(versionedDir, `embedded-${sha256}`, hostAddonFilename),
 				});
 			} finally {
 				await fs.rm(home, { recursive: true, force: true });

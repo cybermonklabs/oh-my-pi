@@ -11,7 +11,7 @@ import * as path from "node:path";
 import * as url from "node:url";
 import { type } from "@oh-my-pi/omptype";
 import { getProjectDir, isRecord, logger, untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
-import { workerEnvFromParent } from "../subprocess/worker-client";
+import { commandEnvFromParent } from "../subprocess/worker-client";
 import { MCPTransportError } from "./errors";
 import {
 	MCP_NO_STORE,
@@ -89,7 +89,7 @@ export function buildServerSpec(config: MCPServerConfig, cwd?: string): McpServe
 				args: config.args ?? [],
 				cwd: path.resolve(cwd ?? getProjectDir(), config.cwd ?? ""),
 				env,
-				spawnEnv: workerEnvFromParent(env),
+				spawnEnv: commandEnvFromParent(env),
 				requestIdFormat,
 				timeoutMs,
 			};

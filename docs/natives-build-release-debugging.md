@@ -268,8 +268,9 @@ Every target: `pi_natives.<platform>-<arch>.node`. musl addons reuse the gnu fil
 
 ## Runtime flags
 
-- `PI_NATIVES_DIR`: overrides the native addon extraction/staging root before XDG/default paths; the loader appends the package version. Values are trimmed, `~`-expanded, and normalized; empty or relative values are ignored. Downloaded tree-sitter grammars live in its `grammars/` subdirectory, which the loader passes to the addon and version cleanup leaves alone; other application data stays at its usual location. The directory must be writable only by the user(s) running `omp`: reuse checks only the file size, and the version sentinel is read after the addon is loaded, so a same-sized file planted by another user would be loaded.
-  A directory shared by several `omp` versions is subject to the normal stale-version cleanup: a newer version's successful load removes older version directories idle for ten minutes that no running process of the same user still uses. Processes of other users cannot be inspected, so in a directory shared between users an older-version run of another user can lose its directory and re-extract on its next fresh process start.
+- `PI_NATIVES_DIR`: shared native-addon and grammar root. Compiled addons extract into `<version>/embedded-<sha256>/`; Windows packages stage into `<version>-<leaf digest prefix>/`. Values are trimmed, `~`-expanded and normalized; empty or relative values are ignored. Other state stays at its usual location. Keep the directory writable only by trusted users: reuse checks size within a private build path rather than hashing cached bytes before dlopen.
+  It is one answer per process and its worker threads, fixed before omp applies dotenv. Set directory variables in the launch environment, not omp's dotenv files. Commands retain launch `PI_NATIVES_DIR`; omp children inherit the resolved directory privately. [The natives directory](natives-addon-loader-runtime.md#the-natives-directory) describes precedence and child environments.
+  Cleanup keeps caches used within a day and any older cache it can establish is in use. It claims stale directories by rename, rechecks activity and holders, and recovers a concurrent start's own cached addon when needed. Complete copies remain usable in a read-only cache.
 - `PI_DEBUG_STARTUP`: writes synchronous `[startup] native:…` markers to stderr around loader entry, embedded extraction, candidate loads, and native Tokio runtime installation; use it to localize startup hangs.
 - `PI_COMPILED`: compiled-mode signal. Release compilation constant-folds `process.env.PI_COMPILED` to `"true"`; a populated embedded-addon manifest and Bun embedded URL markers also signal compiled mode.
 
@@ -281,7 +282,7 @@ Every target: `pi_natives.<platform>-<arch>.node`. musl addons reuse the gnu fil
 2. **Candidate set**:
    - every platform looks for one `pi_natives.<tag>.node` file.
 3. **Validate availability**: that file must exist in `packages/natives/native`.
-4. **Validate release and generate frames + manifest**: the addon must contain the current version stamp or legacy version sentinel. Compress it into an in-memory `native/<addon>.node.zst` zstd frame (level 19) and build an in-memory `native/embedded-addon.js` replacement with platform tag, package version, and one `file` entry (filename, decompressed size, content hash, frame path).
+4. **Validate release and generate frame + manifest**: require the current stamp or legacy sentinel, compress one deterministic zstd frame (level 19), and emit an in-memory manifest with platform, version and one `file` (filename, decompressed size, SHA-256 and frame path). The loader verifies newly decompressed bytes and extracts into `<getNativesDir()>/<version>/embedded-<sha256>/`, never another build's cached path.
 5. **Runtime extraction ready** for compiled mode.
 
 The frames are a pure function of the addon bytes: no container, file names, or timestamps. A release whose addon only changes its version stamp therefore embeds nearly identical bytes, so consecutive binaries differ only where the addon did. Do not reintroduce tar/gzip or per-build metadata into the embedded data.
@@ -295,17 +296,17 @@ The overrides stay in memory on purpose: `Bun.build` shares the runtime's direct
 Typical local loop:
 
 1. Build addon: `bun --cwd=packages/natives run build`.
-2. In a workspace checkout, loader skips npm leaf packages and resolves package-local `native/` then executable-dir candidates per filename. Installed packages probe the platform leaf first.
+2. In a workspace checkout, loader skips npm leaf packages and resolves package-local `native/` then executable-dir candidates per filename. Installed packages probe the platform leaf first. The build writes `<addon>.sources.json`, its record of the Rust sources it compiled; a workspace load whose checkout's sources differ prints the stale-addon notice (`… was built from Rust sources other than this checkout's …`) until the next build.
 3. Generated declarations in `native/index.d.ts` describe the public TS API. The default Cargo-backed host build regenerates them; after a Rust API change, `build:bindings` explicitly performs the same generation.
-4. On Windows package installs, the loader first copies a `node_modules` addon into the versioned cache so a running process does not lock the file Bun must replace during a later global update.
-5. After a successful load, older `major.minor.patch` cache directories with mtime at least ten minutes old and not in use by the same user's running processes are removed best-effort; cleanup failures never abort startup.
+4. On Windows package installs, the loader stages the leaf addon into its digest-named cache so a running process does not lock the package-manager copy.
+5. After a successful load, idle cache directories unused for a day and not held by an inspectable process are reclaimed best-effort; cleanup never aborts startup.
 
 ## Shipped/compiled binary workflow
 
 In compiled mode (`PI_COMPILED`, Bun embedded URL markers, or populated embedded manifest):
 
-1. Loader computes versioned cache dir: `<getNativesDir()>/<packageVersion>`. The root is `PI_NATIVES_DIR` first (trimmed, `~`-expanded, and normalized; empty or relative values are ignored), then `$XDG_DATA_HOME/omp/natives` when `$XDG_DATA_HOME/omp` already exists, otherwise `~/.omp/natives`.
-2. If the embedded manifest matches platform+version and has a selectable file, loader decompresses all missing or wrong-sized manifest files from their embedded `<addon>.node.zst` frames into that versioned directory.
+1. Loader computes versioned cache dir: `<getNativesDir()>/<packageVersion>-<digest prefix>`, the first 12 hex digits of the digest the embedded manifest carries from the binary's build, so two builds of one version use two directories; only a compiled binary with no embedded addon probes `<getNativesDir()>/<packageVersion>`. The root comes from `@oh-my-pi/pi-natives/natives-dir`, shared with pi-utils ([The natives directory](natives-addon-loader-runtime.md#the-natives-directory)).
+2. If the embedded manifest matches platform+version and has a selectable file, loader decompresses all missing or wrong-sized manifest files from their embedded `<addon>.node.zst` frames into that digest-named directory, checking each one's SHA-256 before it renames it into place.
 3. Runtime candidate order includes:
    - extracted versioned cache path, if available,
    - versioned cache dir,
@@ -342,7 +343,7 @@ Generated declarations currently include exports from these Rust modules:
 - Unsupported platform tag: throws with supported platform list after probing fails.
 - No candidate could load: throws with full candidate error list and mode-specific remediation hints.
 - Embedded extraction and Windows staging problems: decompress/mkdir/write/copy errors are recorded and included in final diagnostics if load fails.
-- Version mismatch: install/compiled loads normally require the package version through a stamp or legacy sentinel. Pre-sentinel addons with no release identity can pass the loader's narrow compatibility check. Driver installs, local binding builds, and Nix builds stamp artifacts; a raw `bazel-bin` output copied elsewhere is unstamped and reports no version. Workspace loads skip release validation.
+- Version mismatch: install/compiled loads normally require the package version through a stamp or legacy sentinel. Pre-sentinel addons with no release identity can pass the loader's narrow compatibility check. Driver installs, local binding builds, and Nix builds stamp artifacts; a raw `bazel-bin` output copied elsewhere is unstamped and reports no version. Workspace loads skip release validation, and compare the build's `<addon>.sources.json` with the checkout's Rust sources instead.
 
 ## Troubleshooting matrix
 
@@ -351,8 +352,8 @@ Generated declarations currently include exports from these Rust modules:
 | `Cannot find module` or dynamic library load error for every candidate | Missing release artifact, wrong platform tag, or stale compiled cache                       | Inspect loader error list and `packages/natives/native` filenames | Build correct target (`bun scripts/bazel-natives.ts <t> --dest packages/natives/native`); delete stale cache for the package version |
 | Export is missing at runtime but present in TypeScript                 | Stale `.node` loaded, generated declarations newer than binary, or Rust export not compiled | Require the actual candidate and inspect `Object.keys(mod)`       | Rebuild native package and remove stale candidate/cache paths                                                                        |
 | gnu addon overwritten by musl (or vice versa)                          | Both built into one dest — they share canonical basenames by design                         | Compare `bazel-bin/natives-<t>/` sources vs installed file        | Separate invocations with separate `--dest` dirs (release matrix already does this)                                                  |
-| Compiled binary fails after upgrade                                    | Stale extracted cache, embedded frame/size mismatch, or embedded manifest version mismatch  | Inspect `<getNativesDir()>/<version>` and loader error list       | Delete versioned cache for the package version; regenerate embedded frames/manifest during packaging                                 |
-| Binary build fails with `No native addon found for <tag>: expected <path>` | Required platform artifact was not built before embedding | Check the expected path in the error text | Build the target's addon, then rerun the binary build |
+| Compiled binary fails after upgrade | Corrupt extracted bytes, frame size/SHA-256 mismatch, or manifest version mismatch | Inspect `<getNativesDir()>/<version>/embedded-<sha256>` and loader errors | Remove that build's cache and regenerate its frame/manifest |
+| Binary build fails with `No native addon found for <tag>: expected <path>` | Required platform artifact was not built before embedding | Check the expected path in the error | Build that artifact and rerun the binary build |
 
 ## Operational commands
 
@@ -386,8 +387,9 @@ The cache captures the following files from `packages/natives/native/` under the
 - `index.js`
 - `embedded-addon.js`
 - `manifest.json` (cache metadata: key, target triple, capture timestamp, source workspace, commit)
+- `<addon>.sources.json`, optional: the native build's record of the Rust sources it compiled. It is captured with its addon when the build wrote one and restored on a hit; an entry without one is still served, and populate removes any record an earlier build left in the workspace, so the workspace loader judges the restored addon by its own record or not at all. Because copies keep the addon's modification time, by which the record names it, a restored record still describes its addon. The image seed (`Dockerfile`, `cp -p`) carries it too: a Docker layer `COPY` keeps only whole seconds of a modification time, so the build sets the addon's time to a whole second before it writes the record. The two Docker build contexts that hold the natives package (`.dockerignore`, `Dockerfile.dockerignore`) leave out `**/*.node.sources.json`, as they leave out `**/*.node`: a host build's record in the context would change the seed key the image computes. `Dockerfile.robomp.dockerignore` already leaves out `packages/natives/native/` and `crates/`.
 
-An entry is only considered a hit when the `.node` glob matches AND every companion plus the manifest is present. GC removes manifest-less and dot-prefixed staging directories; an entry with a manifest but missing a companion is a miss, not automatically purged for that reason.
+An entry is only considered a hit when the `.node` glob matches AND every companion plus the manifest is present; the sources record is not required. GC removes manifest-less and dot-prefixed staging directories; an entry with a manifest but missing a companion is a miss, not automatically purged for that reason.
 
 ### Cache key
 
@@ -397,11 +399,14 @@ The key is `sha256` over `(path \t git-tree-hash \n)` pairs for the following in
 2. `Cargo.lock`
 3. `Cargo.toml`
 4. `rust-toolchain.toml`
-5. `packages/natives` (whole subtree — build script, `scripts/*`, package.json)
+5. `.cargo` (cargo's configuration: `rustflags`, linker settings)
+6. `packages/natives` (whole subtree — build script, `scripts/*`, package.json)
+
+The Dockerfile's image-seed key (`trees.txt`) lists the same paths in the same order, so a seed captured from the image has the key a robomp workspace computes.
 
 Tree hashes come from one `git cat-file --batch-check` invocation against `HEAD`; paths missing from `HEAD` fold in as a fixed null hash so the key stays deterministic across repos that don't ship every input. The target suffix is `<platform>-<arch>`, matching the addon basename.
 
-Anything outside this input set (Bazel definition files such as `MODULE.bazel`/`BUILD.bazel`, host glibc, env vars other than the target suffix) is **not** in the key. The content hashes also describe committed `HEAD`, not uncommitted worktree changes. Delete the relevant cache entry after an out-of-key or uncommitted build-input change; committing a change under one of the five keyed paths produces a new key automatically.
+Anything outside this input set (Bazel definition files such as `MODULE.bazel`/`BUILD.bazel`, host glibc, env vars other than the target suffix) is **not** in the key. The content hashes also describe committed `HEAD`, not uncommitted worktree changes. Delete the relevant cache entry after an out-of-key or uncommitted build-input change; committing a change under one of the six keyed paths produces a new key automatically.
 
 ### Layout and ownership
 
@@ -442,4 +447,4 @@ Workspaces that hardlinked a `.node` before GC retain access via the kernel inod
 - Everything: `rm -rf /data/cache/pi-natives/*` (preserve the root so its setgid mode survives).
 - Stuck lock: `rm /data/cache/pi-natives/<repo-slug>/.lock` (only when no orchestrator process is touching the repo).
 
-For a fixed target suffix, a committed `HEAD` change under `crates/`, `Cargo.lock`, `Cargo.toml`, `rust-toolchain.toml`, or `packages/natives/` produces an automatic miss. Changing platform/architecture also selects a different key. Merely editing an uncommitted worktree changes neither the `HEAD` hashes nor the key.
+For a fixed target suffix, a committed `HEAD` change under `crates/`, `Cargo.lock`, `Cargo.toml`, `rust-toolchain.toml`, `.cargo/`, or `packages/natives/` produces an automatic miss. Changing platform/architecture also selects a different key. Uncommitted worktree edits change neither the `HEAD` hashes nor that key.

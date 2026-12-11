@@ -30,12 +30,35 @@ export interface EmbedOptions extends NativeEmbedTarget {
 	readonly version?: string;
 }
 
+/** One addon of a set {@link addonSetDigest} names. */
+export interface AddonDigestEntry {
+	readonly filename: string;
+	/** SHA-256 of the addon's bytes, hex. */
+	readonly sha256: string;
+}
+
+/**
+ * The identity of a set of addons, computed when a binary or a native npm package
+ * is built: SHA-256 over each `<filename>\0<sha256>\n`, in the order given, hex.
+ * The loader names the directory it extracts or stages that set into
+ * `<natives dir>/<version>-<first 12 hex digits>` and never computes it itself.
+ */
+export function addonSetDigest(files: readonly AddonDigestEntry[]): string {
+	return new Bun.CryptoHasher("sha256")
+		.update(files.map(({ filename, sha256 }) => `${filename}\0${sha256}\n`).join(""))
+		.digest("hex");
+}
+
 /**
  * Build the in-memory `Bun.build({ files })` overrides that embed one target's
  * addon into a standalone binary: its `<addon>.node.zst` zstd frame and a
  * replacement for the checked-in null `native/embedded-addon.js` manifest that
  * points at it. Output is a pure function of the addon bytes (no timestamps, no
  * container), which keeps release-to-release binary patches small.
+ *
+ * The manifest carries the addon's SHA-256, computed here so a start never
+ * hashes a cached addon. Each build extracts below its version into its own
+ * `embedded-<sha256>` directory.
  *
  * Nothing is written to disk. Bun.build shares the runtime's directory cache
  * and never re-reads it on a miss, so a process that imported omp-natives before
@@ -74,13 +97,13 @@ export async function embeddedAddonFiles({
 	}
 
 	const frame = await Bun.zstdCompress(bytes, { level: EMBEDDED_ADDON_ZSTD_LEVEL });
-	const hash = Bun.hash.xxHash64(bytes).toString(16).padStart(16, "0");
+	const sha256 = new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
 	const manifest = `import zstdPath from ${JSON.stringify(`./${filename}.zst`)} with { type: "file" };
 
 export const embeddedAddon = {
 	platformTag: ${JSON.stringify(platformTag)},
 	version: ${JSON.stringify(version)},
-	file: { filename: ${JSON.stringify(filename)}, size: ${bytes.length}, hash: ${JSON.stringify(hash)}, zstdPath },
+	file: { filename: ${JSON.stringify(filename)}, size: ${bytes.length}, sha256: ${JSON.stringify(sha256)}, zstdPath },
 };
 `;
 
