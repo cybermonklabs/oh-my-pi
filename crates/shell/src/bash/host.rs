@@ -872,6 +872,25 @@ pub trait PipeMirror: Send + Sync {
 	fn close(&self);
 }
 
+/// A host feed of an engine pipe into an OS pipe that externals read.
+/// The shell reads through it first, in the order its pump took the bytes.
+pub(crate) trait FeedRead: Send + Sync {
+	/// Read the feed's pipe, or wait while its pump holds bytes not yet
+	/// written. When the feed is empty, call `next` under its lock so no
+	/// other holder can move the engine pipe's bytes before that read.
+	/// An empty `buf` asks readiness: ready while the feed holds bytes,
+	/// otherwise `next`'s answer.
+	fn poll_read_through(
+		&self,
+		cx: &mut Context<'_>,
+		buf: &mut [u8],
+		next: &mut ReadOn<'_>,
+	) -> Poll<io::Result<usize>>;
+}
+
+/// The rest of a read through a feed, ending at the engine object.
+pub(crate) type ReadOn<'a> = dyn FnMut(&mut Context<'_>, &mut [u8]) -> Poll<io::Result<usize>> + 'a;
+
 /// How an external process ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ExitStatus {

@@ -15,7 +15,7 @@
 mod pty_support;
 mod zsh_oracle;
 
-use std::io;
+use std::{io, time::Duration};
 
 use pty_support::{Pty, Spawn, TIMEOUT, ZLE_SYNC_SCRIPT, differential, have_real_zsh};
 
@@ -453,5 +453,89 @@ fn a_slow_rc_file_still_gets_the_keys_to_the_line_editor() {
 	assert!(ours.contains("bck-i-search: ech"), "obash screen:\n{ours}");
 	if let Some(real) = real {
 		assert!(real.contains("bck-i-search: ech"), "zsh screen:\n{real}");
+	}
+}
+/// The mail notice comes before the prompt (zsh `preprompt` writes
+/// `PROMPT_SP`, then the notice; `zleread` draws the prompt after them):
+/// a mailbox that grows while the shell waits, `MAILCHECK=1`, one empty
+/// line. With `PROMPT_SP` still going out, the notice waited behind it and
+/// went out after the prompt (`% You have new mail.`). Without the real zsh
+/// obash's screen is checked alone, as [`screens`] does.
+#[test]
+fn the_mail_notice_comes_before_the_prompt() {
+	let dir = tempfile::tempdir().unwrap();
+	let mbox = dir.path().join("mbox");
+	std::fs::write(&mbox, "From someone\nhello\n").unwrap();
+	let mk = |real: bool| {
+		let s = if real {
+			Spawn::real_zsh()
+		} else {
+			Spawn::zsh()
+		};
+		s.args(["-f", "-i"])
+			.env("PS1", "%# ")
+			.env("MAIL", &mbox)
+			.env("MAILCHECK", "1")
+			.cwd("/tmp")
+			.size(24, 80)
+	};
+	// `MAILCHECK` counts whole seconds: the mailbox grows more than a second
+	// after the first prompt's check, and the line comes more than a second
+	// after that.
+	let run = |pty: &mut Pty| -> io::Result<()> {
+		// The line editor, not the kernel's line discipline, owns the
+		// terminal: the first prompt (and its mail check) is out.
+		pty.wait_raw(TIMEOUT)?;
+		std::thread::sleep(Duration::from_millis(1200));
+		let mut f = std::fs::OpenOptions::new().append(true).open(&mbox)?;
+		io::Write::write_all(&mut f, b"From someone else\nmore\n")?;
+		drop(f);
+		std::thread::sleep(Duration::from_millis(1200));
+		pty.write("\r")?;
+		pty.read_until("You have new mail.", TIMEOUT).map(drop)
+	};
+	let (ours, real) = if have_real_zsh() {
+		let (ours, real) = differential(mk(false), mk(true), run).unwrap();
+		(ours, Some(real))
+	} else {
+		let mut pty = mk(false).spawn().unwrap();
+		run(&mut pty).unwrap();
+		(pty.screen().contents(), None)
+	};
+	let after_a_prompt = |s: &str| {
+		s.lines().any(|l| {
+			let t = l.trim_start();
+			(t.starts_with('%') || t.starts_with('#')) && t.contains("You have new mail.")
+		})
+	};
+	if let Some(real) = &real {
+		assert!(real.contains("You have new mail.") && !after_a_prompt(real), "zsh:\n{real}");
+	}
+	assert!(
+		ours.contains("You have new mail.") && !after_a_prompt(&ours),
+		"obash:\n{ours}\n--- zsh:\n{}",
+		real.as_deref().unwrap_or("(not run: no real zsh)")
+	);
+}
+/// The keys after ESC-a (accept-and-hold) go in the same write as it, so
+/// they wait unread while the match runs, and reach the line held for the
+/// next edit.
+#[test]
+fn keys_typed_ahead_of_an_accept_and_hold_line() {
+	let _ = same_log(SHOW, "\x12thr\x1ba\x18p");
+}
+
+/// The keys of [`incremental_search_accept_and_hold`] a key at a time,
+/// 60 ms apart ([`Pty::type_keys`]): `^Xp^Xq` reach the terminal while the
+/// match may still run.
+#[test]
+fn keys_typed_one_at_a_time_after_accept_and_hold() {
+	let (ours, real) = screens(SHOW, |pty| {
+		pty.type_keys("\x12thr\x1ba\x18p\x18q", std::time::Duration::from_millis(60))?;
+		pty.zle_sync(TIMEOUT)
+	})
+	.expect("pty session");
+	if let Some(real) = real {
+		assert_eq!(ours, real, "obash screen:\n{ours}\n--- zsh screen:\n{real}");
 	}
 }

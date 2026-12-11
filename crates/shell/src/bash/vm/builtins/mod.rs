@@ -19,7 +19,7 @@ mod getopts;
 mod help;
 pub mod history;
 mod io;
-mod jobs;
+pub mod jobs;
 mod kill;
 mod mapfile;
 pub mod misc;
@@ -103,6 +103,10 @@ pub enum Chunk {
 	Out(i32, Vec<u8>),
 	/// A diagnostic for stderr (rendered when the builtin completes).
 	Diag(Diag),
+	/// Continue this job (`SIGCONT`) once the output before it is out
+	/// ([`PendingWrite::then_continue`](super::proc::PendingWrite::then_continue)):
+	/// bash `bg` prints the job first.
+	Cont(crate::bash::ids::JobId),
 }
 
 /// Why a builtin could not complete yet (or at all).
@@ -175,6 +179,12 @@ pub struct Wait {
 	pub into:     Option<BString>,
 	/// `wait -f`: a stopped job does not end the wait.
 	pub force:    bool,
+	/// `fg`: the job (its leader) takes the terminal, and is continued when
+	/// it was stopped (the job named), once the builtin's output is out:
+	/// bash `start_job` and zsh `bin_fg` print the job before they give it
+	/// the terminal and continue it
+	/// ([`PendingWrite::then_foreground`](super::proc::PendingWrite::then_foreground)).
+	pub fg:       Option<(Vpid, Option<crate::bash::ids::JobId>)>,
 }
 
 /// `name` and the subscript of a `name[subscript]` variable reference.

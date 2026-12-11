@@ -15,9 +15,31 @@ use serde::{Deserialize, Serialize};
 
 use crate::bash::{
 	fs::{File, FileKind, Mark},
-	host::{OsHandle, StdFd},
-	mem::MemFile,
+	host::{FeedRead, OsHandle, ReadOn, StdFd},
+	mem::{Feeds, MemFile},
 };
+
+#[cfg(test)]
+thread_local! {
+	/// Tests: run at the start of a direct read, with every feed's lock held.
+	pub(crate) static BEFORE_DIRECT_READ: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+		const { std::cell::RefCell::new(None) };
+}
+
+/// Read through `feeds` in turn, holding each lock through the next read.
+fn read_through(
+	feeds: &[Arc<dyn FeedRead>],
+	cx: &mut Context<'_>,
+	buf: &mut [u8],
+	direct: &mut ReadOn<'_>,
+) -> Poll<io::Result<usize>> {
+	match feeds.split_first() {
+		None => direct(cx, buf),
+		Some((feed, rest)) => {
+			feed.poll_read_through(cx, buf, &mut |cx, buf| read_through(rest, cx, buf, direct))
+		},
+	}
+}
 
 /// Shared handle to one engine fd object.
 ///
@@ -143,6 +165,13 @@ impl FdRef {
 		}))
 	}
 
+	/// Tests: the read and write fds of a new engine pipe.
+	#[cfg(test)]
+	pub(crate) fn engine_pipe() -> (Self, Self) {
+		let (r, w) = crate::bash::mem::pipe();
+		(Self::mem(r), Self::mem(w))
+	}
+
 	/// Identity of the fd object (shared by every slot holding this handle).
 	pub(crate) fn key(&self) -> usize {
 		if self.is_tagged() {
@@ -264,11 +293,51 @@ impl FdRef {
 	}
 
 	/// Read into `buf`; `Ok(0)` at end of file (also for closed or lost fds).
+	///
+	/// Reads of a pipe fed to externals come through each live feed first:
+	/// the pipe's bytes, then its pump's held bytes, then the object's bytes.
+	/// Each feed's lock stays held through the read, so another holder
+	/// cannot move the object's bytes past it. Where multiple feeds hold
+	/// bytes, the first feed is read first even if another holds older bytes.
 	pub fn poll_read(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+		let feeds = self
+			.with_mem(|m| match m {
+				MemFile::PipeRead(r) => r.feeds(),
+				_ => Feeds::new(),
+			})
+			.unwrap_or_default();
+		read_through(&feeds, cx, buf, &mut |cx, buf| {
+			#[cfg(test)]
+			BEFORE_DIRECT_READ.with_borrow_mut(|hook| {
+				if let Some(hook) = hook.as_mut() {
+					hook();
+				}
+			});
+			self.poll_read_direct(cx, buf)
+		})
+	}
+
+	/// Read from the object itself, past its feeds: the feed's pump reads
+	/// this way.
+	pub(crate) fn poll_read_direct(
+		&self,
+		cx: &mut Context<'_>,
+		buf: &mut [u8],
+	) -> Poll<io::Result<usize>> {
 		match self.0.state.lock().file() {
 			Some(f) => f.poll_read(cx, buf),
 			None => Poll::Ready(Ok(0)),
 		}
+	}
+
+	/// Attach a host's feed of this pipe into an OS pipe while it lives.
+	/// Other kinds of object are left alone.
+	pub(crate) fn attach_feed(&self, feed: std::sync::Weak<dyn FeedRead>) {
+		let _ = self.with_mem(|m| {
+			if let MemFile::PipeRead(r) = m {
+				r.attach_feed(feed);
+			}
+		});
 	}
 
 	/// Write a prefix of `buf`; closed and lost fds fail with "Bad file

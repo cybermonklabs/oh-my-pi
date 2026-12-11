@@ -608,58 +608,76 @@ pub struct Var {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Job {
 	/// Identity in the scheduler and the store key.
-	pub id:        JobId,
+	pub id:         JobId,
 	/// `%n`.
-	pub number:    u32,
-	/// The job's root vproc (its process group leader for `jobs -p`, `$!`).
-	pub vpid:      Vpid,
+	pub number:     u32,
+	/// The job's root vproc (`$!`; for a job of one process, its process
+	/// group leader for `jobs -p` too).
+	pub vpid:       Vpid,
 	/// The command as bash prints it (`jobs`, `fg`, `bg`).
-	pub text:      BString,
+	pub text:       BString,
 	/// State.
-	pub state:     JobState,
+	pub state:      JobState,
 	/// Started while `set -m` was on (bash `J_JOBCONTROL`): only these can
 	/// be moved by `fg`/`bg`.
-	pub control:   bool,
+	pub control:    bool,
 	/// The current state was reported (bash `J_NOTIFIED`): `jobs -n` skips
 	/// the job until its state changes.
-	pub notified:  bool,
+	pub notified:   bool,
 	/// `disown -h`: kept, but marked not to get a `SIGHUP` (bash
 	/// `J_NOHUP`).
-	pub nohup:     bool,
+	pub nohup:      bool,
 	/// Copied from the parent shell into a command substitution (or a
 	/// `jobs` pipeline stage): listed, but not a child of this vproc. Never
 	/// set in the root shell's table.
-	pub inherited: bool,
+	pub inherited:  bool,
 	/// Working directory it started in (`(wd: …)` when it differs).
-	pub wd:        BString,
+	pub wd:         BString,
 	/// The OS pid of the program the job runs, once it spawned it: bash's
 	/// subshell for an asynchronous simple command `exec`s the program, so
 	/// a job whose lone command is an external (or whose body `exec`s one)
 	/// is known by that program's pid (`$!`, `jobs -l`/`-p`; `kill`, `wait`
 	/// and `disown` accept it). `None` for a compound job, a builtin, a
 	/// function, a failed spawn, and while the job has not decided yet.
-	pub os_pid:    Option<u32>,
+	pub os_pid:     Option<u32>,
 	/// The signal that ended the job (bash `WIFSIGNALED` of its status,
 	/// `raw_job_exit_status`), set with [`JobState::Done`]: `None` for one
-	/// that exited, with 137 too. A job of one process takes that process's;
-	/// one of [`Self::procs`] that of the process whose end is its status
-	/// ([`JobProcs::status_process`]). Not part of this record's layout,
-	/// which a store written before it was kept must still decode: the store
-	/// keeps it in the job's [`Record::JobFacts`] ([`Job::facts`]), the frames
-	/// image next to a subshell's job table.
+	/// that exited, with 137 too. A job of one process takes that process's
+	/// (its vproc's, whatever it ran); one of [`Self::procs`] that of the
+	/// process whose end is its status ([`JobProcs::status_process`]). With
+	/// the status it is how the job ended, which `jobs`, the notices and
+	/// `wait` read: a status alone does not tell an exit with 137 from a
+	/// death by `KILL`, so a finished job with no signal recorded exited
+	/// (`Exit 137`), never `Killed`, which would claim a signal nobody saw.
+	/// Not part of this record's layout, which a store written before it was
+	/// kept must still decode: the store keeps it in the job's
+	/// [`Record::JobFacts`] ([`Job::facts`]), the frames image next to a
+	/// subshell's job table.
 	#[serde(skip)]
-	pub signal:    Option<Signal>,
+	pub signal:     Option<Signal>,
 	/// The job's processes (bash's job's `PROCESS` list), when it has
 	/// several: the stages of the pipeline that is the job's whole command
 	/// (`a | b &`), which bash forks as it starts the job. Recorded as the
-	/// job starts, each naming the job's vproc until that vproc starts the
-	/// stages; a process it never started ends with it. `None` for a job of
-	/// one process, which is the job's own vproc ([`Self::pid`],
-	/// [`Self::state`], [`Self::signal`]), and for a pipeline whose last
-	/// stage the job's vproc runs itself (`lastpipe`). Boxed: most jobs have
-	/// none. A fact ([`Job::facts`]), as [`Self::signal`] is.
+	/// job starts, each with the vpid its stage's vproc gets when the job's
+	/// vproc starts the stages (reserved then, `Kernel::stage_vpids`); a
+	/// process it never started ends with it. `None` for a job of one
+	/// process, which is the job's own vproc ([`Self::pid`], [`Self::state`],
+	/// [`Self::signal`]), and for a pipeline whose last stage the job's vproc
+	/// runs itself (`lastpipe`). Boxed: most jobs have none. A fact
+	/// ([`Job::facts`]), as [`Self::signal`] is.
 	#[serde(skip)]
-	pub procs:     Option<Box<JobProcs>>,
+	pub procs:      Option<Box<JobProcs>>,
+	/// A command the shell forked and waits for (bash `J_FOREGROUND`): bash
+	/// makes each fork a job (`stop_pipeline`) and deletes a foreground one
+	/// as soon as it ended, but none while no job may be deleted
+	/// (`jobs_list_frozen`, `cleanup_dead_jobs`). Made only then
+	/// (`crate::bash::vm::killed::foreground_job`): `%N` names it (`jobs`,
+	/// `wait`, `kill`, `disown`), while `jobs` lists it only as bash's
+	/// `should_notify` says ([`Self::listed_while_frozen`]); `wait`, `wait -n`
+	/// and the notices of background jobs pass it by. A fact
+	/// ([`Job::facts`]), as [`Self::signal`] is.
+	#[serde(skip)]
+	pub foreground: bool,
 	/// This shell's `kill` ended the job with no OS status for obash to reap,
 	/// and nothing showed its end since: bash's process of it is still
 	/// unreaped, so bash's next plain `wait` waits for it, reaps it and
@@ -667,23 +685,44 @@ pub struct Job {
 	/// takes a job's end in when the host reaps its program's OS status: the
 	/// job runs until then, as bash's does until `waitchld` reaps it. But
 	/// `kill` ends a job, or a process of it, that is no program obash
-	/// spawned ([`Self::os_pid`], [`JobProc::os_pid`] unset: `kill %1` right
-	/// after `&`, or a subshell or group, which is no OS process here) at
-	/// once, in obash's kernel. Set by that `kill`; cleared where bash would
-	/// have reaped it: as the shell waits for a foreground program or child
-	/// (bash's `waitchld` takes in every child that ended), once a `kill`
-	/// finds the job gone (bash's `kill -0` answers for a zombie until bash
-	/// reaps it) or `jobs` finds it done (bash shows a job done only once it
-	/// reaped it). Read by `wait` (`builtins::flow`'s `wait_all`).
-	/// Kept in memory only: a job restored from the store or the frames image
-	/// counts as reaped.
+	/// spawned ([`Self::os_pid`], [`JobProc::os_pid`] unset: a subshell or
+	/// group, which is no OS process here, a lone command zsh's `kill %1`
+	/// names right after `&`, or one that takes the signal bash's `kill`
+	/// left for its pid's decision and spawns no program,
+	/// `crate::bash::vm::proc::Bang::held`) in obash's kernel. Set by that
+	/// `kill`, and cleared if the lone command spawns its program after all,
+	/// unless the signal was `KILL` ([`Self::held_kill`]); cleared where bash
+	/// would have reaped it: as the shell waits for a foreground program or
+	/// child (bash's `waitchld` takes in every child that ended), once a
+	/// `kill` finds the job gone (bash's `kill -0` answers for a zombie until
+	/// bash reaps it) or `jobs` finds it done (bash shows a job done only
+	/// once it reaped it). Read by `wait` (`builtins::flow`'s `wait_all`,
+	/// and `Awaited::AllJobs` with [`Self::held_kill`]).
+	/// Kept in [`JobFact::HeldKill`] for a held `KILL`; other jobs restored
+	/// from the store or frames image count as reaped.
 	#[serde(skip)]
-	pub unreaped:  bool,
+	pub unreaped:   bool,
+	/// The signal this shell's `kill` left for the job's pid decision
+	/// (`crate::bash::vm::proc::Bang::held`) was `KILL`. A process receiving
+	/// it cannot trap or ignore it. The job retains [`Self::unreaped`]
+	/// through pid settlement until a point where bash would have reaped
+	/// it, even while the engine still awaits the real program exits and
+	/// child-to-job propagation. Plain `wait` synchronizes with those ends
+	/// without reporting the job and leaves it for `jobs`
+	/// (`Awaited::AllJobs`). This records signal intent and logical reaping,
+	/// not a process exit or a guarantee that a pending host launch will
+	/// complete.
+	/// Kept with [`Self::unreaped`] in [`JobFact::HeldKill`], through the
+	/// root's job facts and each forked vproc's frame image.
+	#[serde(skip)]
+	pub held_kill:  bool,
 }
 
 impl Job {
-	/// The pid `jobs -l`/`-p` and the diagnostics show for the job: its
-	/// program's OS pid ([`Job::os_pid`]), else its vproc's virtual pid.
+	/// The pid `$!` and the diagnostics show for the job, and `jobs -l`/`-p`
+	/// for a job of one process (one of [`Self::procs`] shows those of its
+	/// processes): its program's OS pid ([`Job::os_pid`]), else its vproc's
+	/// virtual pid.
 	pub const fn pid(&self) -> u32 {
 		match self.os_pid {
 			Some(pid) => pid,
@@ -696,6 +735,70 @@ impl Job {
 		self.vpid.0 == pid || matches!(self.os_pid, Some(os) if os == pid)
 	}
 
+	/// The job ended with `status`, `died_of` that signal (bash's `waitchld`
+	/// for its last process): done and not reported yet, its
+	/// [`Self::signal`] that of its own process, or of the process of its
+	/// [`Self::procs`] whose end is its status. Each of those processes not
+	/// reaped as its own (its vproc ended before it started them, or without
+	/// them) ended with it; returns how many did.
+	pub fn ended(&mut self, status: i32, died_of: Option<Signal>) -> u32 {
+		self.state = JobState::Done(status);
+		self.notified = false;
+		let mut with_it = 0;
+		self.signal = match self.procs.as_deref_mut() {
+			None => died_of,
+			Some(procs) => {
+				for p in &mut procs.list {
+					if matches!(p.state, ProcState::Running | ProcState::Stopped(_)) {
+						p.state = ProcState::ended(status, died_of);
+						with_it += 1;
+					}
+				}
+				procs.signal()
+			},
+		};
+		with_it
+	}
+
+	/// Process `vpid` of the job's [`Self::procs`] stopped (`Some` of the
+	/// signal) or continued (`None`), and the job's state follows from its
+	/// processes as bash's `waitchld` sets it ([`JobProcs::job_state`]): the
+	/// job stops once none of its processes runs, and runs again once one
+	/// does. Nothing changes for a job that ended or has no such process.
+	pub fn process_changed(&mut self, vpid: Vpid, stop: Option<Signal>) {
+		let Some(procs) = self.procs.as_deref_mut() else {
+			return;
+		};
+		if matches!(self.state, JobState::Done(_)) {
+			return;
+		}
+		let Some(p) = procs.get_mut(vpid) else {
+			return;
+		};
+		p.state = match (p.state, stop) {
+			(ProcState::Running | ProcState::Stopped(_), Some(sig)) => ProcState::Stopped(sig),
+			(ProcState::Stopped(_), None) => ProcState::Running,
+			(state, _) => state,
+		};
+		if let Some(state) = procs.job_state() {
+			self.state = state;
+		}
+	}
+
+	/// The job runs again (bash `set_job_running`, which `bg`, `fg` and a
+	/// `kill -CONT` of a stopped job do): it and each of its processes
+	/// ([`Self::procs`]) that has not ended.
+	pub fn set_running(&mut self) {
+		self.state = JobState::Running;
+		if let Some(procs) = self.procs.as_deref_mut() {
+			for p in &mut procs.list {
+				if matches!(p.state, ProcState::Stopped(_)) {
+					p.state = ProcState::Running;
+				}
+			}
+		}
+	}
+
 	/// What the job holds outside its record's layout ([`JobFact`]), in
 	/// order; empty for most jobs.
 	pub fn facts(&self) -> Vec<JobFact> {
@@ -706,13 +809,19 @@ impl Job {
 		if let Some(procs) = &self.procs {
 			facts.push(JobFact::Procs((**procs).clone()));
 		}
+		if self.foreground {
+			facts.push(JobFact::Foreground);
+		}
+		if self.held_kill {
+			facts.push(JobFact::HeldKill { unreaped: self.unreaped });
+		}
 		facts
 	}
 
 	/// Whether the job has any facts ([`Job::facts`]). A job's facts never
-	/// go: a job that had some has some.
+	/// go while its record stays the same: a job that had some has some.
 	pub const fn has_facts(&self) -> bool {
-		self.signal.is_some() || self.procs.is_some()
+		self.signal.is_some() || self.procs.is_some() || self.foreground || self.held_kill
 	}
 
 	/// Whether `have` are this job's facts ([`Job::facts`]), compared in
@@ -726,17 +835,30 @@ impl Job {
 				.procs
 				.as_deref()
 				.is_none_or(|procs| matches!(have.next(), Some(JobFact::Procs(p)) if p == procs))
+			&& (!self.foreground || have.next() == Some(&JobFact::Foreground))
+			&& (!self.held_kill || have.next() == Some(&JobFact::HeldKill { unreaped: self.unreaped }))
 			&& have.next().is_none()
 	}
 
-	/// Take `facts` ([`Job::facts`]) back; what they do not name is unset.
+	/// Take `facts` ([`Job::facts`]) back; what they do not name is unset. A
+	/// finished job whose facts name no signal exited, also one from a store
+	/// written before the job's signal was kept (a status of 137 lists as
+	/// `Exit 137`): no signal was seen to end it.
 	pub fn set_facts(&mut self, facts: &[JobFact]) {
 		self.signal = None;
 		self.procs = None;
+		self.foreground = false;
+		self.held_kill = false;
+		self.unreaped = false;
 		for fact in facts {
 			match fact {
 				JobFact::Signal(sig) => self.signal = Some(*sig),
 				JobFact::Procs(procs) => self.procs = Some(Box::new(procs.clone())),
+				JobFact::Foreground => self.foreground = true,
+				JobFact::HeldKill { unreaped } => {
+					self.held_kill = true;
+					self.unreaped = *unreaped;
+				},
 			}
 		}
 	}
@@ -744,20 +866,22 @@ impl Job {
 	/// The job as its [`Record::Job`] holds it: without its facts.
 	pub fn record(&self) -> Self {
 		Self {
-			id:        self.id,
-			number:    self.number,
-			vpid:      self.vpid,
-			text:      self.text.clone(),
-			state:     self.state,
-			control:   self.control,
-			notified:  self.notified,
-			nohup:     self.nohup,
-			inherited: self.inherited,
-			wd:        self.wd.clone(),
-			os_pid:    self.os_pid,
-			signal:    None,
-			procs:     None,
-			unreaped:  false,
+			id:         self.id,
+			number:     self.number,
+			vpid:       self.vpid,
+			text:       self.text.clone(),
+			state:      self.state,
+			control:    self.control,
+			notified:   self.notified,
+			nohup:      self.nohup,
+			inherited:  self.inherited,
+			wd:         self.wd.clone(),
+			os_pid:     self.os_pid,
+			signal:     None,
+			procs:      None,
+			foreground: false,
+			unreaped:   false,
+			held_kill:  false,
 		}
 	}
 
@@ -778,10 +902,13 @@ impl Job {
 			os_pid,
 			signal: _,
 			procs: _,
+			foreground: _,
 			unreaped: _,
+			held_kill: _,
 		} = self;
 		have.signal.is_none()
 			&& have.procs.is_none()
+			&& !have.foreground
 			&& *id == have.id
 			&& *number == have.number
 			&& *vpid == have.vpid
@@ -793,6 +920,22 @@ impl Job {
 			&& *inherited == have.inherited
 			&& *wd == have.wd
 			&& *os_pid == have.os_pid
+	}
+
+	/// A signal bash reports ended the finished job (bash
+	/// `job_killed_by_signal`): any but `INT`, and but `PIPE` as bash 5.3
+	/// is built (`DONT_REPORT_SIGPIPE`).
+	pub const fn killed_reported(&self) -> bool {
+		matches!(self.state, JobState::Done(_))
+			&& matches!(self.signal, Some(sig) if !matches!(sig, Signal::Int | Signal::Pipe))
+	}
+
+	/// Whether `jobs` lists the job while the job list is frozen (bash
+	/// `pretty_print_job`'s `should_notify`): one in the background, a
+	/// stopped one, or a foreground one a signal bash reports killed
+	/// ([`Self::killed_reported`]).
+	pub const fn listed_while_frozen(&self) -> bool {
+		!self.foreground || matches!(self.state, JobState::Stopped(_)) || self.killed_reported()
 	}
 }
 
@@ -808,6 +951,11 @@ pub enum JobFact {
 	Signal(Signal),
 	/// [`Job::procs`].
 	Procs(JobProcs),
+	/// [`Job::foreground`].
+	Foreground,
+	/// [`Job::held_kill`] and its reaping state. Appended so existing job
+	/// records and earlier facts retain their postcard representation.
+	HeldKill { unreaped: bool },
 }
 
 /// The processes of a job that has several (bash's job's `PROCESS` list).
@@ -842,6 +990,21 @@ impl JobProcs {
 		self.status_process().and_then(|p| p.state.signal())
 	}
 
+	/// The state of a job of these processes that has not ended (bash
+	/// `set_job_status_and_cleanup`, from its processes): running while one
+	/// of them runs, else stopped by the signal that stopped the last of them
+	/// that is stopped. `None` once all ended (the job's own end sets its
+	/// state).
+	pub fn job_state(&self) -> Option<JobState> {
+		if self.list.iter().any(|p| p.state == ProcState::Running) {
+			return Some(JobState::Running);
+		}
+		self.list.iter().rev().find_map(|p| match p.state {
+			ProcState::Stopped(sig) => Some(JobState::Stopped(sig)),
+			_ => None,
+		})
+	}
+
 	/// The process of vproc `vpid`.
 	pub fn get_mut(&mut self, vpid: Vpid) -> Option<&mut JobProc> {
 		self.list.iter_mut().find(|p| p.vpid == vpid)
@@ -860,7 +1023,7 @@ pub struct JobProc {
 	/// Its command as bash prints it (bash's `p->command`); a pipeline the
 	/// shell waits for fills it only for a notice.
 	pub text:   BString,
-	/// Running, or how it ended.
+	/// Running, stopped, or how it ended.
 	pub state:  ProcState,
 }
 
@@ -884,12 +1047,16 @@ impl JobProc {
 /// and `status`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProcState {
-	/// Not reaped yet.
+	/// Not reaped yet, and not stopped.
 	Running,
 	/// It exited with this status (bash `WIFEXITED`), 137 too.
 	Exited(i32),
 	/// A signal ended it (bash `WIFSIGNALED`).
 	Killed(Signal),
+	/// This signal stopped it (bash `WIFSTOPPED`, `PS_STOPPED`), with job
+	/// control: without it bash never learns of a stop. A new variant at the
+	/// end: an older [`JobFact::Procs`] has none.
+	Stopped(Signal),
 }
 
 impl ProcState {
@@ -903,7 +1070,7 @@ impl ProcState {
 	pub const fn signal(self) -> Option<Signal> {
 		match self {
 			Self::Killed(sig) => Some(sig),
-			Self::Running | Self::Exited(_) => None,
+			Self::Running | Self::Exited(_) | Self::Stopped(_) => None,
 		}
 	}
 
@@ -911,7 +1078,7 @@ impl ProcState {
 	/// `EXECUTION_SUCCESS`).
 	pub const fn failed(self) -> bool {
 		match self {
-			Self::Running | Self::Exited(0) => false,
+			Self::Running | Self::Stopped(_) | Self::Exited(0) => false,
 			Self::Exited(_) | Self::Killed(_) => true,
 		}
 	}
@@ -1539,7 +1706,7 @@ pub enum MiscKey {
 	/// count (decimal), then one name and one value per entry in zsh's
 	/// iteration order, the value being a flags byte (`ND_USERNAME`,
 	/// `ND_NOABBREV`) followed by the directory
-	/// ([`crate::bash::vm::zsh::nameddir`]).
+	/// (`crate::bash::vm::zsh::nameddir`).
 	ZshNamedDirs,
 	/// bash's `current_command_number` (decimal; absent: 1), the prompt's
 	/// `\#`: an interactive reader adds one per top-level command it runs.
@@ -1550,7 +1717,7 @@ pub enum MiscKey {
 	/// zsh's module tables (`modulestab`, autoloadable builtins,
 	/// conditions, math functions and parameters) when they differ from
 	/// the ones zsh boots with (`Record::Misc`, postcard;
-	/// [`crate::bash::vm::builtins::zsh_module`]).
+	/// `crate::bash::vm::builtins::zsh_module`).
 	ZshModules,
 	/// zsh/mathfunc's `signgam`: the sign of Γ the last `lgamma()` left
 	/// (`Record::Misc`, decimal; absent: 0).
@@ -1558,7 +1725,7 @@ pub enum MiscKey {
 	/// zsh/net/tcp's session table (`ztcp_sessions`, `Record::Words`):
 	/// one entry per session in creation order, `FD TYPE LOCALIP LOCALPORT
 	/// PEERIP PEERPORT` with `TYPE` one of `L` (listener), `I` (inbound),
-	/// `O` (outbound), `Z` (zftp) ([`crate::bash::vm::builtins`]'s
+	/// `O` (outbound), `Z` (zftp) (`crate::bash::vm::builtins`'s
 	/// `zsh_mod_tcp`).
 	ZshTcpSessions,
 	/// zsh's `procsubstpid`: the vproc id of the last process
@@ -1596,11 +1763,11 @@ pub enum MiscKey {
 	/// zsh/pcre's compiled pattern (`pcre_compile`): `Record::Words` of
 	/// the PCRE option bits (decimal) and the pattern; absent when none
 	/// was compiled or the last compile failed
-	/// ([`crate::bash::vm::builtins::zsh_mod_pcre`]).
+	/// (`crate::bash::vm::builtins::zsh_mod_pcre`).
 	ZshPcre,
 	/// zsh/zftp's sessions and connection state between commands
 	/// (`Record::Misc`, postcard;
-	/// [`crate::bash::vm::builtins::zsh_mod_zftp`]).
+	/// `crate::bash::vm::builtins::zsh_mod_zftp`).
 	Zftp,
 	/// zsh/zftp's status files shared with subshells (zsh's `zfstatfd`;
 	/// `Record::Misc`, postcard), kept in the root store.
@@ -1611,11 +1778,11 @@ pub enum MiscKey {
 	/// and `${(k)termcap}` list (`Record::Misc`: a byte telling how ncurses
 	/// set it up, `S` `setupterm` only, `T` `tgetent`, `F` `tgetent` then a
 	/// failed one, then the terminal name;
-	/// [`crate::bash::vm::builtins::zsh_mod_terminfo`]).
+	/// `crate::bash::vm::builtins::zsh_mod_terminfo`).
 	ZshCurTerm,
 	/// `unset mapfile` left zsh/mapfile's special unset (zsh's `PM_UNSET`)
 	/// until the next assignment to it or a module unload (`Record::Misc`,
-	/// `1`; [`crate::bash::vm::builtins::zsh_mod_mapfile`]).
+	/// `1`; `crate::bash::vm::builtins::zsh_mod_mapfile`).
 	ZshMapfileUnset,
 	/// zsh/computil's `compdescribe` state between `-i`/`-I` and the `-g`
 	/// calls (`cd_state`; `Record::Misc`, postcard;
@@ -1646,7 +1813,7 @@ pub enum MiscKey {
 	/// per function, newest first as zsh lists them: the name, `s` for a
 	/// string function (`-Ms`) or empty, the fewest and most arguments
 	/// (decimal, -1 for no limit), and the shell function it calls (empty:
-	/// the same name) ([`crate::bash::vm::zsh::arith`]).
+	/// the same name) (`crate::bash::vm::zsh::arith`).
 	ZshMathFuncs,
 	/// The `PATH` whose directories zsh's command table holds every
 	/// command of (zsh `pathchecked` at the end of `path`, after
@@ -1810,6 +1977,22 @@ pub enum Change<'a> {
 	/// Remove one element of an existing array variable (absent: no
 	/// effect); the others keep their order.
 	DelElem(Key<'a>, Elem<'a>),
+}
+
+impl<'a> Change<'a> {
+	/// The key of the record the change writes.
+	pub const fn key(&self) -> Key<'a> {
+		match *self {
+			Self::Put(key, _)
+			| Self::Del(key)
+			| Self::SetScalar(key, _)
+			| Self::AppendScalar(key, _)
+			| Self::SetElem(key, ..)
+			| Self::AppendElem(key, ..)
+			| Self::InsertElem(key, ..)
+			| Self::DelElem(key, _) => key,
+		}
+	}
 }
 
 /// An element of an array variable ([`Change::SetElem`],
@@ -2034,11 +2217,54 @@ mod tests {
 
 	use bstr::{BStr, BString};
 
-	use super::{AssocArray, Attrs, Key, KeyBuf, MiscKey, OptId, TrapKey};
+	use super::{AssocArray, Attrs, Job, JobFact, JobState, Key, KeyBuf, MiscKey, OptId, TrapKey};
 	use crate::bash::{
 		ids::{JobId, Vpid},
 		zshopt::ZshOpt,
 	};
+
+	#[test]
+	fn held_kill_facts_preserve_reaping_state_and_older_fact_indices() {
+		assert_eq!(postcard::from_bytes::<JobFact>(&[2]).unwrap(), JobFact::Foreground);
+		assert_eq!(postcard::to_allocvec(&JobFact::Foreground).unwrap(), [2]);
+		let mut job = Job {
+			id:         JobId(1),
+			number:     1,
+			vpid:       Vpid(2),
+			text:       "held".into(),
+			state:      JobState::Running,
+			control:    false,
+			notified:   false,
+			nohup:      false,
+			inherited:  false,
+			wd:         "/".into(),
+			os_pid:     None,
+			signal:     None,
+			procs:      None,
+			foreground: false,
+			unreaped:   false,
+			held_kill:  true,
+		};
+		for unreaped in [false, true] {
+			job.unreaped = unreaped;
+			let fact = JobFact::HeldKill { unreaped };
+			assert_eq!(postcard::to_allocvec(&fact).unwrap(), [3, u8::from(unreaped)]);
+			let facts = postcard::to_allocvec(&job.facts()).unwrap();
+			let facts: Vec<JobFact> = postcard::from_bytes(&facts).unwrap();
+			let mut restored = job.record();
+			assert!(!restored.held_kill && !restored.unreaped);
+			restored.set_facts(&facts);
+			assert!(restored.held_kill);
+			assert_eq!(restored.unreaped, unreaped);
+			assert!(restored.has_facts());
+			assert!(restored.same_facts(&facts));
+			assert!(restored.same_record(&job.record()));
+			restored.unreaped = !unreaped;
+			assert!(!restored.same_facts(&facts), "a foreground reap must reach the store");
+			restored.set_facts(&[JobFact::Foreground]);
+			assert!(!restored.held_kill && !restored.unreaped, "older facts default to reaped");
+		}
+	}
 
 	#[test]
 	fn assoc_index_preserves_order_clone_and_snapshot_representation() {

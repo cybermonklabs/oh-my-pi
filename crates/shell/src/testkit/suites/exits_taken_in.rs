@@ -12,6 +12,7 @@
 //! held one).
 
 use std::{
+	future::poll_fn,
 	io,
 	sync::{
 		Arc,
@@ -23,7 +24,11 @@ use std::{
 use parking_lot::Mutex;
 
 use crate::{
-	bash::{Budget, ExitStatus, ExtProc, ModeId, Script, ShellInit, Signal, SpawnSpec},
+	bash::{
+		Budget, Cx, Engine, EngineConfig, EventData, ExitStatus, ExtProc, MemStore, ModeId,
+		RestoreOpts, Script, Shell, ShellInit, Signal, SpawnSpec, Step, Verdict,
+		store::{JobFact, Record, StateStore, Table},
+	},
 	testkit::{
 		FakeHost, Fault, Rig,
 		fault::skeleton_init,
@@ -34,13 +39,23 @@ use crate::{
 /// First OS pid the fake spawner hands out.
 const FIRST: u32 = 7001;
 
-/// The held program's end, shared by `/x/held` and `/x/release`.
+/// One held program's end, also available to its release command or driver.
 #[derive(Default)]
 struct Held {
 	/// Its exit status once `/x/release` ran.
 	status: Option<ExitStatus>,
 	/// The waker of the held program's last poll.
 	waker:  Option<Waker>,
+}
+
+impl Held {
+	fn finish(end: &Mutex<Self>, status: ExitStatus) {
+		let mut end = end.lock();
+		assert!(end.status.replace(status).is_none(), "exit reported twice");
+		if let Some(waker) = end.waker.take() {
+			waker.wake();
+		}
+	}
 }
 
 /// The fake externals: `/x/held` runs until `/x/release` or `/x/quiet` runs
@@ -52,7 +67,7 @@ struct Held {
 #[derive(Clone, Default)]
 struct World {
 	next:    Arc<AtomicU32>,
-	held:    Arc<Mutex<Held>>,
+	held:    Arc<Mutex<Vec<Arc<Mutex<Held>>>>>,
 	signals: Arc<Mutex<Vec<(u32, Signal)>>>,
 }
 
@@ -68,24 +83,28 @@ impl World {
 		FakeHost::new().with_spawner(Box::new(move |spec: SpawnSpec<'_>| {
 			let pid = world.next.fetch_add(1, Ordering::SeqCst);
 			let held = match spec.argv[0].as_slice() {
-				b"/x/held" => true,
-				name @ (b"/x/release" | b"/x/quiet") => {
-					let mut h = world.held.lock();
-					h.status = Some(ExitStatus::Exited(7));
-					if name == b"/x/release"
-						&& let Some(waker) = h.waker.take()
-					{
-						waker.wake();
-					}
-					false
+				b"/x/held" => {
+					let held = Arc::new(Mutex::new(Held::default()));
+					world.held.lock().push(Arc::clone(&held));
+					Some(held)
 				},
-				_ => false,
+				name @ (b"/x/release" | b"/x/quiet") => {
+					for held in world.held.lock().iter() {
+						let mut h = held.lock();
+						if h.status.is_none() {
+							h.status = Some(ExitStatus::Exited(7));
+						}
+						if name == b"/x/release"
+							&& let Some(waker) = h.waker.take()
+						{
+							waker.wake();
+						}
+					}
+					None
+				},
+				_ => None,
 			};
-			let fake = Fake {
-				pid,
-				held: held.then(|| Arc::clone(&world.held)),
-				signals: Arc::clone(&world.signals),
-			};
+			let fake = Fake { pid, held, signals: Arc::clone(&world.signals) };
 			Ok(Box::new(fake) as Box<dyn ExtProc>)
 		}))
 	}
@@ -99,6 +118,13 @@ impl World {
 			.filter(|(p, _)| *p == pid)
 			.map(|(_, sig)| *sig)
 			.collect()
+	}
+
+	fn assert_two_killed_programs(&self) {
+		let signals = self.signals.lock();
+		assert_eq!(signals.len(), 2, "each stage must receive its own KILL");
+		assert_ne!(signals[0].0, signals[1].0, "the two signals must name distinct programs");
+		assert!(signals.iter().all(|(_, sig)| *sig == Signal::Kill));
 	}
 }
 
@@ -169,6 +195,12 @@ fn run(world: &World, src: &str, zsh: bool) -> (String, String, i32) {
 fn run_with(world: &World, src: &str, zsh: bool, fault: Fault) -> (String, String, i32) {
 	let mut rig = Rig::new(world.host(), init(zsh));
 	let status = rig.run(Script::command(src.as_bytes().to_vec()), fault);
+	outputs(&mut rig, status)
+}
+
+/// The stdout, stderr and `status` of `rig`'s run, once its host's leak
+/// check passes.
+fn outputs(rig: &mut Rig, status: i32) -> (String, String, i32) {
 	let (shell, host, store) = rig.parts();
 	let out = (
 		String::from_utf8_lossy(&host.stdout.bytes()).into_owned(),
@@ -321,6 +353,405 @@ fn a_command_substitution_copies_a_pipeline_job_done_once_its_stages_ended() {
 	);
 	assert_eq!(out, "[[1]+  Done                       /x/true | /x/true]\n");
 	assert_eq!(err, "");
+}
+
+// Failure mode: a pipeline job that `kill -KILL %1` ended before obash
+// started its stages, and that bash reaped as it waited for the foreground
+// `/x/true`, was still running for the plain `wait`: its stages had not yet
+// taken their killed programs' ends in. `wait` waited for the job and
+// reported it killed, and `jobs` then listed nothing. bash 5.3.20 with
+// `sleep 30 | cat` in its place (`frozen_job_list_forks`): `w=0`, `jobs`
+// lists the job killed, and nothing goes to stderr. The first `/x/true` is
+// reaped before the `kill`, so the second reap depends on the flag the
+// `kill` sets again (`JobTable::unreaped_marked`).
+#[test]
+fn wait_passes_by_a_killed_job_a_foreground_program_reaped() {
+	let world = World::new();
+	let (out, err, _) = run(
+		&world,
+		"/x/true; /x/held | /x/held & kill -KILL %1; /x/true; wait; echo \"w=$?\"; jobs; echo end",
+		false,
+	);
+	let killed = Signal::Kill.description(EngineConfig::default().platform);
+	assert_eq!(out, format!("w=0\n[1]+  {killed:<27}/x/held | /x/held\nend\n"));
+	assert_eq!(err, "");
+	world.assert_two_killed_programs();
+}
+
+/// An external whose signal has arrived but whose exit (including its output
+/// pumps) is reported only when the test releases its `Held` state.
+struct DeferredExit(Fake);
+
+impl ExtProc for DeferredExit {
+	fn pid(&self) -> u32 {
+		self.0.pid()
+	}
+
+	fn poll_wait(&mut self, cx: &mut Context<'_>) -> Poll<ExitStatus> {
+		self.0.poll_wait(cx)
+	}
+
+	fn signal(&mut self, sig: Signal) -> io::Result<()> {
+		self.0.signals.lock().push((self.pid(), sig));
+		Ok(())
+	}
+
+	fn stop(&mut self) -> io::Result<()> {
+		self.0.stop()
+	}
+
+	fn cont(&mut self) -> io::Result<()> {
+		self.0.cont()
+	}
+}
+
+// A is the first real wait, H is a reaped held-KILL job with an exit still
+// pending, and C is `$!`. C ends while `wait` waits for A. Draining A's
+// notice before the internal wait for H must not make C the next first job:
+// C stays unreported, listed by `jobs`, with its real status still available.
+#[test]
+fn an_internal_kill_wait_keeps_the_later_finished_last_job() {
+	internal_kill_wait(true);
+}
+
+// R is still running when A's notice drains. H's delayed exit propagation
+// must not keep wait from starting its real wait for R and reporting R's end.
+#[test]
+fn an_internal_kill_wait_reports_a_later_job_that_ends_after_the_first() {
+	internal_kill_wait(false);
+}
+
+fn internal_kill_wait(last_during_first: bool) {
+	let first = Arc::new(Mutex::new(Held::default()));
+	let pending = Arc::new(Mutex::new(Held::default()));
+	let last = Arc::new(Mutex::new(Held::default()));
+	let signals = Arc::new(Mutex::new(Vec::new()));
+	let (a, h, c, sent) =
+		(Arc::clone(&first), Arc::clone(&pending), Arc::clone(&last), Arc::clone(&signals));
+	let host = FakeHost::new().with_spawner(Box::new(move |spec: SpawnSpec<'_>| {
+		let (pid, held) = match spec.argv[0].as_slice() {
+			b"/x/first" => (FIRST, Some(Arc::clone(&a))),
+			b"/x/pending" => (FIRST + 1, Some(Arc::clone(&h))),
+			b"/x/last" => (FIRST + 2, Some(Arc::clone(&c))),
+			b"/x/true" => (FIRST + 3, None),
+			name => panic!("unexpected program {name:?}"),
+		};
+		Ok(Box::new(DeferredExit(Fake { pid, held, signals: Arc::clone(&sent) })) as Box<dyn ExtProc>)
+	}));
+	let mut rig = Rig::new(host, init(false));
+	let tail = if last_during_first {
+		"wait \"$c\"; echo \"c=$?\"; echo end"
+	} else {
+		"echo end"
+	};
+	let script = format!(
+		"/x/first & /x/pending & kill -KILL %2; /x/last & c=$!; /x/true; wait; echo \"w=$?\"; jobs; \
+		 {tail}"
+	);
+	let id = rig.shell().submit(Script::command(script.as_bytes()));
+	let blocked = |rig: &mut Rig| {
+		let (shell, host, store) = rig.parts();
+		assert_eq!(advance_or_blocked(shell, host, store, id, Budget::default()), Stop::Blocked);
+	};
+	blocked(&mut rig);
+	assert_eq!(rig.host.stdout.bytes(), b"");
+	assert_eq!(rig.host.stderr.bytes(), b"");
+	assert_eq!(*signals.lock(), [(FIRST + 1, Signal::Kill)]);
+	let mut reaped_held_kill = false;
+	rig.store
+		.scan(Table::JobFacts, &mut |_, record| {
+			if let Record::JobFacts(facts) = record {
+				reaped_held_kill |= facts.contains(&JobFact::HeldKill { unreaped: false });
+			}
+		})
+		.unwrap();
+	assert!(reaped_held_kill, "H must take the held-KILL synchronization path");
+	if last_during_first {
+		Held::finish(&last, ExitStatus::Signaled(Signal::Kill));
+		blocked(&mut rig);
+		assert_eq!(rig.host.stderr.bytes(), b"", "C must finish while A is still awaited");
+	}
+	Held::finish(&first, ExitStatus::Signaled(Signal::Hup));
+	blocked(&mut rig);
+	let hangup = Signal::Hup.description(EngineConfig::default().platform);
+	let notice = format!("bash: line 1: {FIRST:>5} {hangup:<27}/x/first\n");
+	assert_eq!(rig.host.stderr.bytes(), notice.as_bytes(), "A's notice must drain before H ends");
+	assert_eq!(rig.host.stdout.bytes(), b"", "`wait` must still synchronize with H");
+	let notice = if last_during_first {
+		notice
+	} else {
+		Held::finish(&last, ExitStatus::Signaled(Signal::Kill));
+		blocked(&mut rig);
+		let killed = Signal::Kill.description(EngineConfig::default().platform);
+		let last_pid = FIRST + 2;
+		let notices = format!("{notice}bash: line 1: {last_pid:>5} {killed:<27}/x/last\n");
+		assert_eq!(rig.host.stderr.bytes(), notices.as_bytes(), "R must be reported before H ends");
+		assert_eq!(rig.host.stdout.bytes(), b"", "H's real exit is still required");
+		notices
+	};
+	Held::finish(&pending, ExitStatus::Signaled(Signal::Kill));
+	let (shell, host, store) = rig.parts();
+	assert_eq!(advance_or_blocked(shell, host, store, id, Budget::default()), Stop::Done(0));
+	let killed = Signal::Kill.description(EngineConfig::default().platform);
+	if last_during_first {
+		// Keeping `$!`'s dead job does not keep it current: deleting A/H
+		// resets the markers, and no stopped or running job remains.
+		assert_eq!(
+			host.stdout.bytes(),
+			format!("w=0\n[3]   {killed:<27}/x/last\nc=137\nend\n").as_bytes()
+		);
+		assert_eq!(host.stderr.bytes(), notice.as_bytes(), "neither H nor C gets a wait notice");
+	} else {
+		assert_eq!(host.stdout.bytes(), b"w=0\nend\n", "R was reported, not retained for jobs");
+		assert_eq!(host.stderr.bytes(), notice.as_bytes(), "H must remain unreported");
+	}
+	host.assert_no_leaks(shell, store);
+}
+
+/// A host launch that resolves only when the test opens it.
+#[derive(Default)]
+struct SpawnGate {
+	open:  bool,
+	waker: Option<Waker>,
+}
+
+// The first stage already runs, but the last stage's Host::spawn is pending
+// when kill runs. Previously only the last decision held the signal, so the
+// first program never received it. Stops and CONT must also cancel one another
+// in the unresolved stage, without withholding delivery to the live one.
+#[test]
+fn a_held_signal_after_pipeline_retarget_reaches_each_stage() {
+	for (sent, pending) in [
+		(&[Signal::Kill][..], &[Signal::Kill][..]),
+		(&[Signal::Stop, Signal::Cont][..], &[Signal::Cont][..]),
+		(&[Signal::Cont, Signal::Stop][..], &[Signal::Stop][..]),
+	] {
+		let first = Arc::new(Mutex::new(Held::default()));
+		let last = Arc::new(Mutex::new(Held::default()));
+		let before = Arc::new(Mutex::new(Held::default()));
+		let after = Arc::new(Mutex::new(Held::default()));
+		let gate = Arc::new(Mutex::new(SpawnGate::default()));
+		let signals = Arc::new(Mutex::new(Vec::new()));
+		let (a, z, b, c, launch, log) = (
+			Arc::clone(&first),
+			Arc::clone(&last),
+			Arc::clone(&before),
+			Arc::clone(&after),
+			Arc::clone(&gate),
+			Arc::clone(&signals),
+		);
+		let host = FakeHost::new().with_spawn_future(Box::new(move |spec: SpawnSpec<'_>| {
+			let (pid, held, gated) = match spec.argv[0].as_slice() {
+				b"/x/first" => (FIRST, Arc::clone(&a), false),
+				b"/x/last" => (FIRST + 1, Arc::clone(&z), true),
+				b"/x/before" => (FIRST + 2, Arc::clone(&b), false),
+				b"/x/after" => (FIRST + 3, Arc::clone(&c), false),
+				name => panic!("unexpected program {name:?}"),
+			};
+			let mut child =
+				Some(DeferredExit(Fake { pid, held: Some(held), signals: Arc::clone(&log) }));
+			let launch = Arc::clone(&launch);
+			Box::pin(poll_fn(move |cx| {
+				if gated {
+					let mut gate = launch.lock();
+					if !gate.open {
+						gate.waker = Some(cx.waker().clone());
+						return Poll::Pending;
+					}
+				}
+				Poll::Ready(Ok(
+					Box::new(child.take().expect("spawn polled after readiness")) as Box<dyn ExtProc>
+				))
+			}))
+		}));
+		let kills: String = sent.iter().map(|sig| format!("kill -{sig} %1; ")).collect();
+		let killed = sent == [Signal::Kill];
+		let resume = if killed { "" } else { "kill -CONT %1; " };
+		let script = format!(
+			"/x/first | /x/last & /x/before; {kills}/x/after; {resume}wait %1; echo \"w=$?\"; jobs; \
+			 echo end"
+		);
+		let mut rig = Rig::new(host, init(false));
+		let id = rig.shell().submit(Script::command(script.as_bytes()));
+		let blocked = |rig: &mut Rig| {
+			let (shell, host, store) = rig.parts();
+			assert_eq!(advance_or_blocked(shell, host, store, id, Budget::default()), Stop::Blocked);
+		};
+		blocked(&mut rig);
+		assert!(first.lock().waker.is_some(), "the first stage must already be running");
+		assert!(gate.lock().waker.is_some(), "the last launch must already be pending");
+		assert!(last.lock().waker.is_none(), "the last program must not exist yet");
+		assert_eq!(rig.host.live_externals(), 2, "only the first stage and foreground barrier exist");
+		assert!(signals.lock().is_empty(), "kill must follow the retarget and first spawn");
+
+		Held::finish(&before, ExitStatus::Exited(0));
+		blocked(&mut rig);
+		let mut expected: Vec<_> = sent.iter().map(|&sig| (FIRST, sig)).collect();
+		assert_eq!(*signals.lock(), expected, "every signal must reach the already-running stage");
+		assert_eq!(rig.host.stdout.bytes(), b"");
+		assert_eq!(rig.host.stderr.bytes(), b"");
+		let waker = {
+			let mut gate = gate.lock();
+			gate.open = true;
+			gate
+				.waker
+				.take()
+				.expect("the pending launch must have registered a wake")
+		};
+		waker.wake();
+		blocked(&mut rig);
+		expected.extend(pending.iter().map(|&sig| (FIRST + 1, sig)));
+		assert_eq!(
+			*signals.lock(),
+			expected,
+			"the last stage must take only the uncancelled signals"
+		);
+
+		Held::finish(&after, ExitStatus::Exited(0));
+		blocked(&mut rig);
+		if !killed {
+			expected.extend([(FIRST, Signal::Cont), (FIRST + 1, Signal::Cont)]);
+		}
+		// Cross-stage delivery order is not part of the contract. Preserve
+		// each program's signal order and the exact total instead.
+		let observed = || {
+			let mut log = signals.lock().clone();
+			log.sort_by_key(|&(pid, _)| pid);
+			log
+		};
+		expected.sort_by_key(|&(pid, _)| pid);
+		assert_eq!(observed(), expected);
+		assert_eq!(rig.host.stdout.bytes(), b"", "wait needs both real program exits");
+		Held::finish(
+			&first,
+			if killed {
+				ExitStatus::Signaled(Signal::Kill)
+			} else {
+				ExitStatus::Exited(7)
+			},
+		);
+		blocked(&mut rig);
+		assert_eq!(rig.host.stdout.bytes(), b"", "the first exit cannot stand for the last");
+		Held::finish(
+			&last,
+			if killed {
+				ExitStatus::Signaled(Signal::Kill)
+			} else {
+				ExitStatus::Exited(9)
+			},
+		);
+		let (shell, host, store) = rig.parts();
+		assert_eq!(advance_or_blocked(shell, host, store, id, Budget::default()), Stop::Done(0));
+		let status = if killed { 137 } else { 9 };
+		assert_eq!(host.stdout.bytes(), format!("w={status}\nend\n").as_bytes());
+		let err = String::from_utf8(host.stderr.bytes()).unwrap();
+		if killed {
+			let desc = Signal::Kill.description(EngineConfig::default().platform);
+			assert!(
+				err.contains(desc.as_str()) && err.contains("/x/first") && err.contains("| /x/last"),
+				"{err:?}"
+			);
+		} else {
+			assert_eq!(err, "");
+		}
+		assert_eq!(observed(), expected, "no stage may receive a duplicate signal");
+		host.assert_no_leaks(shell, store);
+	}
+}
+
+// Save exactly after `kill`, while KILL is still in the pending pid decision
+// and no stage program exists. Both root jobs (store facts) and fork-owned
+// jobs (frame facts) must keep the classification and the unreaped bit.
+// Without a foreground reap, the restored plain wait must still report it.
+#[test]
+fn a_pending_held_kill_survives_a_complete_snapshot() {
+	for fork in [false, true] {
+		for foreground in [false, true] {
+			let script = format!(
+				"/x/true; /x/held | /x/held & kill -KILL %1; {}wait; echo \"w=$?\"; jobs; echo end",
+				if foreground { "/x/true; " } else { "" }
+			);
+			let script = if fork {
+				format!("( {script} )")
+			} else {
+				script
+			};
+			let mut expected = None;
+			for snapshot in [false, true] {
+				let world = World::new();
+				let mut host = world.host();
+				let mut killing = None;
+				host.on_event(Box::new(move |event| {
+					match event.data {
+						EventData::CmdExpanded { argv, .. }
+							if argv.first().is_some_and(|name| name == "kill") =>
+						{
+							killing = Some(event.vpid);
+						},
+						EventData::CmdEnd { .. } if killing == Some(event.vpid) => {
+							killing = None;
+							return Verdict::Pause;
+						},
+						_ => {},
+					}
+					Verdict::Continue
+				}));
+				let mut rig = Rig::new(host, init(false));
+				let id = rig.shell().submit(Script::command(script.as_bytes()));
+				let (shell, host, store) = rig.parts();
+				assert_eq!(advance_or_blocked(shell, host, store, id, Budget::default()), Stop::Paused);
+				assert_eq!(host.live_externals(), 0, "the cut must precede every stage spawn");
+				assert_eq!(world.next.load(Ordering::SeqCst), FIRST + 1);
+				shell.control().resume();
+				if snapshot {
+					shell.control().request_suspend();
+					{
+						let mut cx = Cx { host: &mut *host, store: &mut *store };
+						assert!(matches!(shell.step(&mut cx, Budget::default()), Step::SuspendReady));
+						let saved = shell.externalize(&mut cx).unwrap();
+						assert!(saved.lost.is_empty(), "snapshot must be complete: {saved:?}");
+					}
+					*store = MemStore::from_bytes(&store.to_bytes()).unwrap();
+					let engine = Engine::new(EngineConfig::default());
+					let (restored, report) = Shell::restore(
+						&engine,
+						&mut Cx { host: &mut *host, store: &mut *store },
+						RestoreOpts::default(),
+					)
+					.unwrap();
+					assert!(report.lost.is_empty(), "restore must be complete: {report:?}");
+					assert!(report.abandoned.is_empty());
+					*shell = restored;
+				}
+				let (shell, host, store) = rig.parts();
+				assert_eq!(
+					advance_or_blocked(shell, host, store, id, Budget::default()),
+					Stop::Done(0)
+				);
+				let output = (host.stdout.bytes(), host.stderr.bytes());
+				if let Some(expected) = &expected {
+					assert_eq!(&output, expected, "fork={fork}, foreground={foreground}");
+				} else {
+					let killed = Signal::Kill.description(EngineConfig::default().platform);
+					if foreground {
+						assert_eq!(
+							output,
+							(
+								format!("w=0\n[1]+  {killed:<27}/x/held | /x/held\nend\n").into_bytes(),
+								Vec::new()
+							)
+						);
+					} else {
+						assert_eq!(output.0, b"w=0\nend\n");
+						assert!(!output.1.is_empty(), "without a foreground reap `wait` reports it");
+					}
+					expected = Some(output);
+				}
+				world.assert_two_killed_programs();
+				host.assert_no_leaks(shell, store);
+			}
+		}
+	}
 }
 
 // Failure mode: the take-in answered at the asker's next turn, and a reap
@@ -628,28 +1059,27 @@ fn a_builtin_that_goes_on_unanswered_withdraws_its_ask() {
 	assert_eq!(err, "");
 }
 
-/// How long [`run_bounded`] waits: at least twice the longest correct run
-/// it bounds, read where these tests run. Its runs are those of
+/// How many turns [`run_bounded`] gives a run ([`Rig::run_turns`]): at least
+/// twice the longest correct run it bounds. Its runs are those of
 /// `an_ask_outlives_a_snapshot` (14 scripts, each with a pause and with a
 /// snapshot every 1, 2, 3, 5 and 8 ops), whose failure was a run that never
-/// ends. On gVisor beside 192 busy loops, with this file's other tests in
-/// parallel, that whole test took 15.1-34.8 s in 20 runs (on runc beside
-/// 64 busy loops, 5.2-7.8 s), so no one of its runs took longer than
-/// 34.8 s; 120 s is more than three times that.
-const RUN_BOUND: std::time::Duration = std::time::Duration::from_secs(120);
+/// ends. A turn is one return of the trampoline (at most `every` ops), and
+/// the count reads no clock: its 140 runs took the same turns, run by run,
+/// in 12 runs of the test on runc and on gVisor, with and without 64 busy
+/// loops beside it. The longest takes 1,032 turns (the busy-loop job that
+/// `jobs; kill %1` stops, with a pause or a snapshot every op); 4,096 is
+/// about four times that.
+const RUN_TURNS: u64 = 4096;
 
-/// [`run_with`] on a world of its own, in a thread of its own: a run that
-/// has not finished after [`RUN_BOUND`] fails the test (`what` names the
-/// fault). The thread of a run that never ends spins on until the test
-/// process exits.
-fn run_bounded(src: &'static str, zsh: bool, fault: Fault, what: &str) -> (String, String, i32) {
-	let (tx, rx) = std::sync::mpsc::channel();
-	std::thread::spawn(move || {
-		let _ = tx.send(run_with(&World::new(), src, zsh, fault));
-	});
-	rx.recv_timeout(RUN_BOUND).unwrap_or_else(|_| {
-		panic!("`{src}` (zsh={zsh}) did not finish within {RUN_BOUND:?} with {what}")
-	})
+/// [`run_with`] on a world of its own, counted: a run not done after
+/// [`RUN_TURNS`] turns, or one whose every vproc waits with nothing left to
+/// wake it, fails the test (`what` names the fault).
+fn run_bounded(src: &str, zsh: bool, fault: Fault, what: &str) -> (String, String, i32) {
+	let mut rig = Rig::new(World::new().host(), init(zsh));
+	match rig.run_turns(Script::command(src.as_bytes().to_vec()), fault, RUN_TURNS) {
+		Ok(status) => outputs(&mut rig, status),
+		Err(why) => panic!("`{src}` (zsh={zsh}) did not finish with {what}: {why:?}"),
+	}
 }
 
 // Failure mode: a snapshot taken while a builtin waited for the answer to

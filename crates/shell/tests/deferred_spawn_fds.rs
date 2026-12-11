@@ -7,9 +7,10 @@
 
 #[path = "obash_support/executable.rs"]
 mod executable;
+mod real_bash;
 
 use std::{
-	path::Path,
+	path::{Path, PathBuf},
 	process::{Command, Stdio},
 	sync::mpsc,
 	time::Duration,
@@ -18,10 +19,10 @@ use std::{
 /// A wait that only names a hang.
 const HANG: Duration = Duration::from_secs(30);
 
-fn shells() -> Vec<(&'static str, String)> {
-	let mut shells = vec![("obash", executable::obash_path().to_owned())];
-	if Path::new("/bin/bash").exists() {
-		shells.push(("bash", "/bin/bash".to_owned()));
+fn shells() -> Vec<(&'static str, PathBuf)> {
+	let mut shells = vec![("obash", PathBuf::from(executable::obash_path()))];
+	if let Some(bash) = real_bash::real_bash() {
+		shells.push(("bash", bash));
 	}
 	shells
 }
@@ -75,7 +76,7 @@ const ROWS: &[(&str, &str, bool)] = &[
 	("closed, its open still waiting", "4<&-", false),
 ];
 
-fn run(shell: &str, script: &str) -> Result<String, String> {
+fn run(shell: &Path, script: &str) -> Result<String, String> {
 	let dir = tempfile::tempdir().unwrap();
 	mkfifo(&dir.path().join("fifo"));
 	mkfifo(&dir.path().join("gate"));

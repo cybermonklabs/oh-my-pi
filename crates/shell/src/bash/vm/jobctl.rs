@@ -36,11 +36,12 @@ use super::{
 	state, untrapped as rule,
 };
 use crate::bash::{
-	fd::{FdOrigin, FdRef},
+	ControlHandle,
+	fd::{FdOrigin, FdRef, WriteCall},
 	host::{ExtProc, OsHandle, PgroupSpec, ProcEvent},
 	ids::{Dialect, JobId, Platform, Vpid},
 	ir::{Opcode, Unit},
-	signal::Signal,
+	signal::{SigTarget, Signal},
 	store::{KeyBuf, MiscKey, OptId, TrapKey},
 	term::{SetWhen, TermFlag, Termios},
 	zshopt::ZshOpt,
@@ -66,9 +67,9 @@ pub struct JobCtl {
 	root:        Option<Vpid>,
 	/// zsh `SHTTY`: the shell's terminal, where job notices go.
 	shtty:       Option<FdRef>,
-	/// The last job-notice chunk accepted by the terminal. `notice` also
-	/// runs through callers that only borrow the kernel immutably.
-	shout:       parking_lot::Mutex<super::proc::HandedOff>,
+	/// Job notices and the continues ordered after them. The mutex permits
+	/// notice writers that borrow the kernel immutably.
+	shout:       parking_lot::Mutex<Shout>,
 	/// Its handle for the [`crate::bash::Terminal`] seam.
 	handle:      Option<OsHandle>,
 	/// `MONITOR` acquired the terminal (zsh `jobbing` with a terminal).
@@ -80,8 +81,8 @@ pub struct JobCtl {
 	/// `(vproc, job key)` for vprocs outside the shell's foreground job
 	/// ([`leader_of`]): a background job and what it runs, a command
 	/// substitution (`None`: no job, the shell's own group). Kept here
-	/// rather than in the vproc (idle vproc ≤ 2 KiB); only while the
-	/// shell does job control.
+	/// rather than in the vproc (idle vproc ≤ 2,048 B back to back); only while
+	/// the shell does job control.
 	leaders:     Vec<(Vpid, Option<Vpid>)>,
 	/// Terminal modes of stopped jobs, put back by `fg` (zsh `jn->ty`).
 	job_modes:   Vec<(Vpid, Termios)>,
@@ -108,6 +109,21 @@ pub struct JobCtl {
 	/// The terminal `read -k`/`-q` put in cbreak mode, with the modes it
 	/// had ([`set_cbreak`]).
 	cbreak:      Option<(FdRef, Termios)>,
+}
+
+/// Notices reach the terminal in order, each written and settled before
+/// the next one or its deferred `SIGCONT`. The writer wakes the scheduler
+/// rather than blocking it.
+#[derive(Default)]
+struct Shout {
+	items: std::collections::VecDeque<ShoutItem>,
+	off:   usize,
+	write: WriteCall,
+}
+
+enum ShoutItem {
+	Text(Vec<u8>),
+	Cont(JobId),
 }
 
 impl JobCtl {
@@ -230,65 +246,111 @@ pub fn format_job(vp: &Vproc, number: u32, how: JobLine, platform: Platform) -> 
 	Some(line)
 }
 
-/// Write `bytes` where zsh writes job notices (`shout`): the shell's
-/// terminal, else its standard output. Keep the terminal's last accepted
-/// chunk so the shell's next output waits for it ([`shout_waits`]).
+/// Queue a job notice on the shell's terminal (zsh `shout`), else its
+/// standard output. Later output and commands wait until it is out.
 pub fn notice(k: &Kernel, vp: &mut Vproc, bytes: &[u8]) {
-	match &k.jobctl.shtty {
-		Some(tty) => {
-			let handed = write_all(tty, bytes);
-			if handed.file.is_some() {
-				*k.jobctl.shout.lock() = handed;
-			}
-		},
-		None => vp.out.push_back(PendingWrite::new(1, BString::from(bytes))),
+	if k.jobctl.shtty.is_none() {
+		vp.out.push_back(PendingWrite::new(1, BString::from(bytes)));
+		return;
+	}
+	k.jobctl
+		.shout
+		.lock()
+		.items
+		.push_back(ShoutItem::Text(bytes.to_vec()));
+	if drain_shout(k) {
+		super::zle::tty::hold(&mut vp.out);
 	}
 }
 
-/// Whether the shell's next output must wait for a job notice to settle.
-/// Notice errors are ignored, as with the best-effort write in [`notice`].
+/// Continue a job only after the terminal has written the notices queued
+/// before it, as zsh's `bg` and `fg` do.
+pub fn continue_job(k: &Kernel, id: JobId) {
+	let mut shout = k.jobctl.shout.lock();
+	if shout.items.is_empty() {
+		ControlHandle(k.ctl.clone()).signal(SigTarget::Job(id), Signal::Cont);
+		return;
+	}
+	shout.items.push_back(ShoutItem::Cont(id));
+	drain(&mut shout, k.jobctl.shtty.as_ref(), &k.ctl, &k.waker);
+}
+
+/// Drain queued notices and continues as the terminal takes them. Returns
+/// whether anything remains; the writer thread registers this kernel's waker.
+pub fn drain_shout(k: &Kernel) -> bool {
+	drain(&mut k.jobctl.shout.lock(), k.jobctl.shtty.as_ref(), &k.ctl, &k.waker)
+}
+
+/// The shell's next output waits until all its terminal notices are out.
 pub fn shout_waits(k: &Kernel, vp: &Vproc) -> bool {
-	if k.jobctl.root != Some(vp.vpid) {
-		return false;
+	k.jobctl.root == Some(vp.vpid) && drain_shout(k)
+}
+
+/// Read-only counterpart of [`shout_waits`], for the builtin fast path.
+pub fn shout_pending(k: &Kernel, vp: &Vproc) -> bool {
+	k.jobctl.root == Some(vp.vpid) && !k.jobctl.shout.lock().items.is_empty()
+}
+
+/// Drain with the scheduler's waker or the leaving shell's thread waker.
+/// As in zsh, a failed notice write is discarded.
+fn drain(
+	shout: &mut Shout,
+	tty: Option<&FdRef>,
+	ctl: &std::sync::Arc<super::control::Ctl>,
+	waker: &Waker,
+) -> bool {
+	let mut cx = Context::from_waker(waker);
+	while let Some(item) = shout.items.front() {
+		match item {
+			ShoutItem::Text(bytes) => {
+				if let Some(tty) = tty
+					&& shout.off < bytes.len()
+				{
+					match shout.write.poll(&mut cx, tty, &bytes[shout.off..]) {
+						Poll::Ready(Ok(n)) if n > 0 => {
+							shout.off += n;
+							continue;
+						},
+						Poll::Pending => return true,
+						Poll::Ready(_) => {},
+					}
+				}
+				shout.items.pop_front();
+				shout.off = 0;
+				shout.write = WriteCall::default();
+			},
+			&ShoutItem::Cont(id) => {
+				shout.items.pop_front();
+				ControlHandle(ctl.clone()).signal(SigTarget::Job(id), Signal::Cont);
+			},
+		}
 	}
-	let mut handed = k.jobctl.shout.lock();
-	let Some(file) = &handed.file else {
-		return false;
-	};
-	let mut cx = Context::from_waker(&k.waker);
-	if file
-		.poll_settle_marked(&mut cx, handed.mark.as_slice())
-		.is_pending()
-	{
-		return true;
-	}
-	*handed = super::proc::HandedOff::default();
 	false
 }
 
-/// Whether vproc `vp` is the shell itself and a job notice still needs
-/// settling ([`shout_waits`], without polling or writing to the terminal).
-pub fn shout_pending(k: &Kernel, vp: &Vproc) -> bool {
-	k.jobctl.root == Some(vp.vpid) && k.jobctl.shout.lock().file.is_some()
+/// Wake the leaving shell's thread once its final write has settled.
+struct Unpark(std::thread::Thread);
+
+impl std::task::Wake for Unpark {
+	fn wake(self: std::sync::Arc<Self>) {
+		self.0.unpark();
+	}
 }
 
-/// Write to the terminal while it takes the bytes (a terminal does not
-/// refuse a notice's few dozen), retaining the last accepted chunk. Writes
-/// on that object are ordered, so settling it also waits for earlier ones.
-fn write_all(fd: &FdRef, mut bytes: &[u8]) -> super::proc::HandedOff {
-	let mut cx = Context::from_waker(Waker::noop());
-	let mut handed = super::proc::HandedOff::default();
-	while !bytes.is_empty() {
-		match fd.poll_write_marked(&mut cx, bytes) {
-			Poll::Ready(Ok((n, mark))) if n > 0 => {
-				bytes = &bytes[n..];
-				handed.mark = mark;
-				handed.file.get_or_insert_with(|| fd.clone());
-			},
-			_ => break,
+/// Wait on this thread for the shell's final warning to be written and
+/// settled. No scheduler runs once the shell is leaving.
+fn write_waiting(fd: &FdRef, bytes: &[u8]) {
+	let waker = Waker::from(std::sync::Arc::new(Unpark(std::thread::current())));
+	let mut cx = Context::from_waker(&waker);
+	let mut write = WriteCall::default();
+	let mut off = 0;
+	while off < bytes.len() {
+		match write.poll(&mut cx, fd, &bytes[off..]) {
+			Poll::Ready(Ok(n)) if n > 0 => off += n,
+			Poll::Ready(_) => return,
+			Poll::Pending => std::thread::park(),
 		}
 	}
-	handed
 }
 
 /// zsh `init_io` for an interactive shell, called once by
@@ -928,13 +990,14 @@ pub fn suspend(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, sig: Signal) -> 
 	k.spawned.push(Box::new(job));
 	reclaim(k, cx, Some(jvpid), false);
 	// zsh `printjob`: a newline first after a `^Z` of the job itself
-	// (`doputnl`), not after a construct's.
+	// (`doputnl`), not after a construct's; bash's line has its own
+	// ([`notice_line`]).
 	let mut line = Vec::new();
-	if sig == Signal::Tstp && !construct {
+	if sig == Signal::Tstp && !construct && vp.mode.dialect() == Dialect::Zsh {
 		line.push(b'\n');
 	}
 	let how = JobLine { thisfmt: true, pid: long_list(k, cx, vp), ..JobLine::default() };
-	if let Some(text) = format_job(vp, number, how, platform) {
+	if let Some(text) = notice_line(k, cx, vp, number, how, platform) {
 		line.extend_from_slice(&text);
 	}
 	notice(k, vp, &line);
@@ -1024,15 +1087,22 @@ pub fn give_terminal(k: &mut Kernel, cx: &mut Cx<'_>, leader: Vpid) {
 
 /// The root's foreground command (a lone external or a pipeline) is over:
 /// its group is done with, the terminal comes back. One killed by a signal
-/// other than `INT` or `PIPE` is reported (`zsh: terminated  cmd`); `INT`
-/// moves to a new line (zsh `printjob`'s `doputnl`). A pipeline's last
-/// stage running here ends only with the pipeline.
+/// other than `INT` or `PIPE` is reported: bash prints `shown` (how its
+/// last process ended; `None` for the signal's description) padded and its
+/// command `text` (`notify_of_job_status` for a foreground job:
+/// `print_pipeline` with `JLIST_STANDARD`, [`super::killed::short_notice`]),
+/// zsh `zsh: terminated  cmd`; `INT` moves to a new line (bash `wait_for`,
+/// zsh `printjob`'s `doputnl`). bash writes `(core dumped) ` before the
+/// command when the process dumped a core, which obash does not learn: a
+/// program's end reaches it as the signal alone (`ExitStatus::Signaled`).
+/// A pipeline's last stage running here ends only with the pipeline.
 pub fn fg_done(
 	k: &mut Kernel,
 	cx: &mut Cx<'_>,
 	vp: &mut Vproc,
 	killed: Option<Signal>,
 	text: &[u8],
+	shown: Option<&str>,
 ) {
 	if vp.parent.is_some() || k.jobctl.pgrp.is_none() {
 		return;
@@ -1045,6 +1115,13 @@ pub fn fg_done(
 	match killed {
 		Some(Signal::Int) => notice(k, vp, b"\n"),
 		Some(Signal::Pipe) | None => {},
+		Some(sig) if vp.mode.dialect() == Dialect::Bash => {
+			let platform = k.engine.config().platform;
+			let status: std::borrow::Cow<'_, str> =
+				shown.map_or_else(|| sig.description(platform).into(), Into::into);
+			let line = super::killed::short_notice(&status, text);
+			notice(k, vp, &line);
+		},
 		Some(sig) => {
 			let msg = sigmsg(sig, k.engine.config().platform);
 			let line = format!("zsh: {msg:<w$}", w = msg.len().max(9) + 2);
@@ -1079,16 +1156,28 @@ pub fn job_done(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, vpid: Vpid) {
 	};
 	if k.jobctl.fg == Some(vpid) {
 		reclaim(k, cx, None, super::zle::active(vp));
-		let killed = match vp.jobs.get(number).map(|j| j.state) {
-			Some(JobState::Done(status)) => death_signal(status, platform),
-			_ => None,
-		};
+		// bash: a job a signal killed (`Job::signal`, set as it ends), not one
+		// that exited with 128 + a signal's number (an exit with 130 prints
+		// no newline). zsh mode still reads the status.
+		let killed = vp
+			.jobs
+			.get(number)
+			.and_then(|j| match (vp.mode.dialect(), j.state) {
+				(Dialect::Zsh, JobState::Done(status)) => death_signal(status, platform),
+				(Dialect::Zsh, _) => None,
+				_ => j.signal,
+			});
 		if let Some(job) = vp.jobs.get_mut(number) {
 			job.notified = true;
 		}
 		match killed {
 			Some(Signal::Int) => notice(k, vp, b"\n"),
 			Some(Signal::Pipe) | None => {},
+			Some(_) if vp.mode.dialect() == Dialect::Bash => {
+				if let Some(line) = super::killed::fg_job_line(k, cx, vp, number) {
+					notice(k, vp, &line);
+				}
+			},
 			Some(_) => {
 				let how = JobLine { thisfmt: true, pid: long_list(k, cx, vp), ..JobLine::default() };
 				if let Some(line) = format_job(vp, number, how, platform) {
@@ -1104,17 +1193,17 @@ pub fn job_done(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, vpid: Vpid) {
 }
 
 /// [`report`] at any time under `notify` (zsh `update_job` from the
-/// `SIGCHLD` handler): while the line editor waits for a key the notice
-/// goes above the line it redraws.
+/// `SIGCHLD` handler; bash `set -b`): while the line editor waits for a key
+/// the notice goes above the line it redraws.
 fn report_async(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, number: u32, platform: Platform) {
 	let how = JobLine { pid: long_list(k, cx, vp), ..JobLine::default() };
-	if let Some(line) = format_job(vp, number, how, platform)
+	if let Some(line) = notice_line(k, cx, vp, number, how, platform)
 		&& super::zle::display::print_above(k, cx, vp, &line)
 	{
 		settle_report(vp, number);
 		return;
 	}
-	report(k, vp, number, platform, how);
+	report(k, cx, vp, number, platform, how);
 }
 
 /// zsh `LONG_LIST_JOBS`: job notices show the pid (`printjob`'s `lng`).
@@ -1123,10 +1212,59 @@ fn long_list(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> bool {
 		&& state::zsh_option(&mut k.root, cx.store, vp, ZshOpt::Longlistjobs).unwrap_or(false)
 }
 
+/// Job `number`'s notice in `vp`'s dialect, for a job that stopped, or
+/// ended while not in the foreground. zsh: `printjob` ([`format_job`] with
+/// `how`). bash: `notify_of_job_status` with job control, the line `jobs`
+/// prints for the job (bash `pretty_print_job` with `JLIST_STANDARD`,
+/// [`super::builtins::jobs::job_line`]: how the job ended, from its signal
+/// and its processes, never from its status alone, so an exit with 137 is
+/// `Exit 137` and only a signal seen to end it is named), after a newline
+/// for a stop, then `(wd now: DIR)` when the shell's directory is not the
+/// one the job started in. `None` when there is no such job.
+pub fn notice_line(
+	k: &mut Kernel,
+	cx: &mut Cx<'_>,
+	vp: &Vproc,
+	number: u32,
+	how: JobLine,
+	platform: Platform,
+) -> Option<Vec<u8>> {
+	if vp.mode.dialect() == Dialect::Zsh {
+		return format_job(vp, number, how, platform);
+	}
+	let posix = state::option(&mut k.root, cx.store, vp, OptId::Posix).unwrap_or(false);
+	let home = state::lookup(&k.root, cx.store, vp, b"HOME")
+		.ok()
+		.flatten()
+		.and_then(|v| v.as_scalar().map(BString::from));
+	let home = home.as_ref().map(|h| h.as_slice());
+	let show = super::builtins::jobs::Show { posix, home, platform };
+	let job = vp.jobs.get(number)?;
+	let mut line = Vec::new();
+	if matches!(job.state, JobState::Stopped(_)) {
+		line.push(b'\n');
+	}
+	line.extend_from_slice(&super::builtins::jobs::job_line(vp, number, false, &show)?);
+	if job.wd != vp.cwd {
+		line.extend_from_slice(b"(wd now: ");
+		line.extend_from_slice(&super::builtins::dirstack::polite(home, &vp.cwd, false));
+		line.extend_from_slice(b")\n");
+	}
+	Some(line)
+}
+
 /// Print job `number`'s changed state (zsh `printjob` from `scanjobs` or
-/// `update_job`) and forget it when it is done (`deletejob`).
-fn report(k: &Kernel, vp: &mut Vproc, number: u32, platform: Platform, how: JobLine) {
-	if let Some(line) = format_job(vp, number, how, platform) {
+/// `update_job`; bash `notify_of_job_status`: [`notice_line`]) and forget
+/// it when it is done (`deletejob`).
+fn report(
+	k: &mut Kernel,
+	cx: &mut Cx<'_>,
+	vp: &mut Vproc,
+	number: u32,
+	platform: Platform,
+	how: JobLine,
+) {
+	if let Some(line) = notice_line(k, cx, vp, number, how, platform) {
 		notice(k, vp, &line);
 	}
 	settle_report(vp, number);
@@ -1207,8 +1345,22 @@ pub fn notices_before_prompt(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) {
 		.map(|j| j.number)
 		.collect();
 	let how = JobLine { pid: long_list(k, cx, vp), ..JobLine::default() };
+	if vp.mode.dialect() == Dialect::Zsh {
+		for number in changed {
+			report(k, cx, vp, number, platform, how);
+		}
+		return;
+	}
+	// bash reports every changed job (`notify_of_job_status`), then deletes
+	// the finished ones (`cleanup_dead_jobs`): each notice carries the marks
+	// the jobs had before any of them went.
+	for &number in &changed {
+		if let Some(line) = notice_line(k, cx, vp, number, how, platform) {
+			notice(k, vp, &line);
+		}
+	}
 	for number in changed {
-		report(k, vp, number, platform, how);
+		settle_report(vp, number);
 	}
 }
 
@@ -1252,13 +1404,18 @@ fn print_settled(k: &mut Kernel, i: usize) {
 		return;
 	};
 	let number = k.jobctl.announce.swap_remove(i).number;
-	if let Some(tty) = &k.jobctl.shtty {
+	if k.jobctl.shtty.is_some() {
 		let mut line = format!("[{number}]");
 		for pid in pids {
 			let _ = write!(line, " {pid}");
 		}
 		line.push('\n');
-		write_all(tty, line.as_bytes());
+		k.jobctl
+			.shout
+			.lock()
+			.items
+			.push_back(ShoutItem::Text(line.into_bytes()));
+		drain_shout(k);
 	}
 }
 
@@ -1481,20 +1638,36 @@ impl Shell {
 					self.k.ctl.notify();
 				},
 				ProcEvent::Stopped(sig) => {
-					// Every process of a stopped job reports; the job stops once.
-					let already = self.procs.iter().any(|p| {
-						p.jobs
-							.by_vpid(leader)
-							.is_some_and(|j| !j.inherited && matches!(j.state, JobState::Stopped(_)))
-					});
-					if already {
-						continue;
+					// A process of a pipeline job (bash's `waitchld` records it):
+					// the job stops once none of its processes runs
+					// ([`super::proc::Job::process_changed`]). A stop the terminal
+					// sends (`TSTP`, `TTIN`, `TTOU`) reaches the job's process
+					// group: each of its processes, those obash runs itself too.
+					if let Some(process) = self.job_process_of(leader, vpid) {
+						let was = self.job_stopped(leader);
+						let terminal = matches!(sig, Signal::Tstp | Signal::Ttin | Signal::Ttou);
+						let reached = if terminal {
+							self.job_vpids(leader)
+						} else {
+							vec![process]
+						};
+						for p in reached {
+							self.job_changed(cx, p, Some(sig));
+						}
+						if was || !self.job_stopped(leader) {
+							continue;
+						}
+					} else {
+						// Every process of a stopped job reports; the job stops once.
+						if self.job_stopped(leader) {
+							continue;
+						}
+						self.job_changed(cx, leader, Some(sig));
 					}
 					let fg = self.k.jobctl.fg == Some(leader);
 					if let Some(p) = self.procs.iter_mut().find(|p| p.vpid == leader) {
 						p.stopped = true;
 					}
-					self.job_changed(cx, leader, Some(sig));
 					let Some(owner) = self
 						.procs
 						.iter()
@@ -1509,12 +1682,14 @@ impl Shell {
 					if fg {
 						reclaim(&mut self.k, cx, Some(leader), false);
 						let mut line = Vec::new();
-						if sig == Signal::Tstp {
+						let zsh = self.procs[owner].mode.dialect() == Dialect::Zsh;
+						if sig == Signal::Tstp && zsh {
 							line.push(b'\n');
 						}
 						let pid = long_list(&mut self.k, cx, &self.procs[owner]);
 						let how = JobLine { thisfmt: true, pid, ..JobLine::default() };
-						if let Some(text) = format_job(&self.procs[owner], number, how, platform) {
+						let ovp = &self.procs[owner];
+						if let Some(text) = notice_line(&mut self.k, cx, ovp, number, how, platform) {
 							line.extend_from_slice(&text);
 						}
 						notice(&self.k, &mut self.procs[owner], &line);
@@ -1536,10 +1711,59 @@ impl Shell {
 					self.procs[owner].blocked = None;
 					self.k.ctl.notify();
 				},
-				ProcEvent::Continued => self.job_changed(cx, leader, None),
+				ProcEvent::Continued => {
+					let process = self.job_process_of(leader, vpid).unwrap_or(leader);
+					self.job_changed(cx, process, None);
+				},
 				ProcEvent::Exited(_) => {},
 			}
 		}
+	}
+
+	/// Whether the owner of job `leader` lists it stopped.
+	fn job_stopped(&self, leader: Vpid) -> bool {
+		self.procs.iter().any(|p| {
+			p.jobs
+				.by_vpid(leader)
+				.is_some_and(|j| !j.inherited && matches!(j.state, JobState::Stopped(_)))
+		})
+	}
+
+	/// The processes of pipeline job `leader` ([`super::proc::Job::procs`]):
+	/// `None` for a job of one process, which stops as a whole.
+	fn job_procs(&self, leader: Vpid) -> Option<&super::proc::JobProcs> {
+		self
+			.procs
+			.iter()
+			.find_map(|p| p.jobs.by_vpid(leader).filter(|j| !j.inherited))
+			.and_then(|j| j.procs.as_deref())
+	}
+
+	/// The vpids of the processes of pipeline job `leader`
+	/// ([`Self::job_procs`]).
+	fn job_vpids(&self, leader: Vpid) -> Vec<Vpid> {
+		self
+			.job_procs(leader)
+			.map_or_else(Vec::new, |procs| procs.list.iter().map(|q| q.vpid).collect())
+	}
+
+	/// The process of pipeline job `leader` ([`Self::job_procs`]) that the
+	/// program vproc `vpid` waits for is part of: the stage `vpid` is, or the
+	/// one it runs below.
+	fn job_process_of(&self, leader: Vpid, vpid: Vpid) -> Option<Vpid> {
+		let procs = self.job_procs(leader)?;
+		let mut at = Some(vpid);
+		while let Some(v) = at {
+			if procs.list.iter().any(|q| q.vpid == v) {
+				return Some(v);
+			}
+			at = self
+				.procs
+				.iter()
+				.find(|p| p.vpid == v)
+				.and_then(|p| p.parent);
+		}
+		None
 	}
 
 	/// Whether the program vproc `vpid` waits for is stopped now (`true`
@@ -1589,12 +1813,29 @@ impl Shell {
 		}
 	}
 
-	/// The interactive shell is leaving (zsh `zexit`): under `hup`, running
-	/// jobs get `SIGHUP` (`warning: N jobs SIGHUPed`; stopped ones are
-	/// hung up by the system when the shell's session goes), and the
-	/// terminal goes back to the process group the shell came from
-	/// (`release_pgrp`). The process host calls it once before it exits.
+	/// The interactive shell is leaving (zsh `zexit`): its terminal notices
+	/// go out first, then their deferred continues reach their jobs.
+	/// Under `hup`, running jobs get `SIGHUP`, and the terminal goes back
+	/// to the process group the shell came from. These final writes wait
+	/// on the caller's thread: no scheduler runs after this call.
 	pub fn leave_job_control(&mut self, cx: &mut Cx<'_>) {
+		let waker = Waker::from(std::sync::Arc::new(Unpark(std::thread::current())));
+		loop {
+			let pending = drain(
+				&mut self.k.jobctl.shout.lock(),
+				self.k.jobctl.shtty.as_ref(),
+				&self.k.ctl,
+				&waker,
+			);
+			if !pending {
+				break;
+			}
+			std::thread::park();
+		}
+		let (signals, first) = self.k.ctl.take_signals();
+		for (n, (target, sig)) in (first..).zip(signals) {
+			self.deliver(cx, target, sig, n);
+		}
 		let Some(pgrp) = self.k.jobctl.pgrp else {
 			return;
 		};
@@ -1623,9 +1864,9 @@ impl Shell {
 				}
 			}
 			if killed > 0 {
-				// The shell is leaving: written now, not queued.
+				// The shell is leaving: written and settled on this thread.
 				let line = format!("zsh: warning: {killed} jobs SIGHUPed\n");
-				write_all(&self.procs[i].fds.handle(2), line.as_bytes());
+				write_waiting(&self.procs[i].fds.handle(2), line.as_bytes());
 			}
 		}
 		if pgrp.orig != pgrp.mine
@@ -1648,10 +1889,32 @@ mod tests {
 		time::{Duration, Instant},
 	};
 
-	use super::*;
-	use crate::bash::{Engine, EngineConfig, FileKind, MemStore};
+	use bstr::BString;
 
-	/// Read the terminal until `want` bytes arrive or 10 s pass.
+	use super::{super::zle::exec as zexec, *};
+	use crate::bash::{Engine, EngineConfig, File as _, FileKind, MemStore, fd::FdTable};
+
+	/// A kernel whose shell terminal (zsh `SHTTY`) is the terminal side of a
+	/// new pty, the shell's root vproc, and the pty's other side, to read
+	/// what the shell wrote. A terminal's writes go to its writer thread.
+	fn shell_on_a_pty() -> (Kernel, Vproc, std::fs::File) {
+		let mut store = MemStore::new();
+		let root = state::Root::load(&mut store).unwrap();
+		let engine = Engine::new(EngineConfig::default());
+		let mut k = Kernel::new(&engine, root, BString::from("zsh"), std::process::id());
+		let (master, slave, _) = crate::sys::tty::open_pty(None).unwrap();
+		let tty = crate::sys::StdFile::new(std::fs::File::from(slave));
+		assert_eq!(tty.kind(), FileKind::Tty);
+		k.jobctl.shtty = Some(FdRef::open(Box::new(tty), FdOrigin::Host));
+		let vp = Vproc::new(Vpid(1), None, FdTable::default(), BString::from("/"), None, false);
+		k.jobctl.root = Some(vp.vpid);
+		let master = std::fs::File::from(master);
+		crate::sys::set_nonblocking(master.as_fd()).expect("making the pty master nonblocking");
+		(k, vp, master)
+	}
+
+	/// What the terminal shows: the pty's other side, read until `want`
+	/// bytes are there or 10 s pass.
 	fn read_terminal(master: &mut std::fs::File, want: usize) -> String {
 		let deadline = Instant::now() + Duration::from_secs(10);
 		let mut got = Vec::new();
@@ -1669,7 +1932,117 @@ mod tests {
 		String::from_utf8_lossy(&got).into_owned()
 	}
 
-	/// Step until a run ends, for at most 10 s.
+	/// The shell's next output waits for its notices: polled until it does
+	/// not, for at most 10 s.
+	fn flush(k: &Kernel, vp: &mut Vproc) {
+		let deadline = Instant::now() + Duration::from_secs(10);
+		while exec::flush_out(k, vp).is_some() {
+			assert!(Instant::now() < deadline, "DEADLINE: the notices were not out within 10 s");
+			std::thread::sleep(Duration::from_millis(5));
+		}
+	}
+
+	/// Two job notices in a row (`bg %1 %2`, two jobs reported before one
+	/// prompt), the second while the terminal's writer thread still holds
+	/// the first, so the thread is busy: both reach the terminal, in order.
+	/// A plain write of the second was refused by the busy thread, and the
+	/// notice was lost.
+	#[test]
+	fn a_notice_while_the_writer_thread_holds_the_one_before_is_not_lost() {
+		crate::sys::in_blocking_writer_process(
+			concat!(
+				module_path!(),
+				"::a_notice_while_the_writer_thread_holds_the_one_before_is_not_lost"
+			),
+			|| {
+				let (k, mut vp, mut master) = shell_on_a_pty();
+				let held = crate::sys::hold_writers();
+				notice(&k, &mut vp, b"[1]  - continued  sleep 1\n");
+				notice(&k, &mut vp, b"[2]  + continued  sleep 2\n");
+				drop(held);
+				flush(&k, &mut vp);
+				let want = "[1]  - continued  sleep 1\r\n[2]  + continued  sleep 2\r\n";
+				assert_eq!(read_terminal(&mut master, want.len()), want);
+			},
+		);
+	}
+
+	/// zsh's `bg` and `fg` print the job, then continue it: while the
+	/// terminal's writer thread still holds the job line, the continue is
+	/// not sent; it is once the line is out.
+	#[test]
+	fn a_job_is_continued_only_once_its_notice_is_out() {
+		crate::sys::in_blocking_writer_process(
+			concat!(module_path!(), "::a_job_is_continued_only_once_its_notice_is_out"),
+			|| {
+				let (k, mut vp, mut master) = shell_on_a_pty();
+				let held = crate::sys::hold_writers();
+				notice(&k, &mut vp, b"[1]  + continued  sleep 1\n");
+				continue_job(&k, JobId(1));
+				assert_eq!(k.ctl.word(), 0, "the job was continued while its line was not out");
+				drop(held);
+				flush(&k, &mut vp);
+				assert_ne!(k.ctl.word(), 0, "the job was not continued once its line was out");
+				let want = "[1]  + continued  sleep 1\r\n";
+				assert_eq!(read_terminal(&mut master, want.len()), want);
+			},
+		);
+	}
+
+	/// A bash shell on a [`FakeHost`](crate::testkit::FakeHost) that records
+	/// every event, with a stopped job `%1` (`sleep 100`, [`JOB`]) in its
+	/// root's table.
+	fn bash_shell() -> (crate::bash::Shell, crate::testkit::FakeHost, MemStore) {
+		let mut host = crate::testkit::FakeHost::new();
+		let mut store = MemStore::new();
+		let engine = Engine::new(EngineConfig::default());
+		let init = crate::testkit::fault::skeleton_init(&[]);
+		let mut shell =
+			crate::bash::Shell::create(&engine, &mut Cx { host: &mut host, store: &mut store }, init)
+				.unwrap();
+		shell.set_event_mask(crate::bash::EventMask::ALL);
+		let vp = &mut shell.procs[0];
+		let cwd = vp.cwd.clone();
+		let number = vp
+			.jobs
+			.add(JOB, Vpid(99), BString::from("sleep 100"), true, cwd);
+		vp.jobs.get_mut(number).unwrap().state = JobState::Stopped(Signal::Tstp);
+		vp.jobs.set_current(number);
+		(shell, host, store)
+	}
+
+	/// The stopped job of [`bash_shell`].
+	const JOB: JobId = JobId(7);
+
+	/// [`bash_shell`] whose terminal (zsh `SHTTY`) is the terminal side of a
+	/// new pty, with the root vproc as job control's root; and the pty's
+	/// other side.
+	fn shell_with_a_terminal()
+	-> (crate::bash::Shell, crate::testkit::FakeHost, MemStore, std::fs::File) {
+		let (mut shell, host, store) = bash_shell();
+		let (master, slave, _) = crate::sys::tty::open_pty(None).unwrap();
+		let tty = crate::sys::StdFile::new(std::fs::File::from(slave));
+		shell.k.jobctl.shtty = Some(FdRef::open(Box::new(tty), FdOrigin::Host));
+		shell.k.jobctl.root = Some(shell.procs[0].vpid);
+		let master = std::fs::File::from(master);
+		crate::sys::set_nonblocking(master.as_fd()).expect("making the pty master nonblocking");
+		(shell, host, store, master)
+	}
+
+	/// Whether the shell continued job `id`: the `Signal` event its
+	/// delivery writes (`deliver`) before it looks the job up. The fixture's
+	/// job has no vproc (`Vpid(99)`), so this shows that the shell sent the
+	/// job its `SIGCONT`, not that the job ran again.
+	fn continued(host: &crate::testkit::FakeHost, id: JobId) -> bool {
+		let want = serde_json::to_value(crate::bash::EventData::Signal {
+			sig:    Signal::Cont,
+			target: SigTarget::Job(id),
+		})
+		.unwrap();
+		host.events.iter().any(|ev| ev["data"] == want)
+	}
+
+	/// Step `shell` until a run ends, for at most 10 s: its status.
 	fn step_until_done(
 		shell: &mut crate::bash::Shell,
 		host: &mut crate::testkit::FakeHost,
@@ -1677,9 +2050,8 @@ mod tests {
 	) -> i32 {
 		let deadline = Instant::now() + Duration::from_secs(10);
 		loop {
-			if let crate::bash::Step::Done { status, .. } =
-				shell.step(&mut Cx { host, store }, crate::bash::Budget::default())
-			{
+			let step = shell.step(&mut Cx { host, store }, crate::bash::Budget::default());
+			if let crate::bash::Step::Done { status, .. } = step {
 				return status;
 			}
 			assert!(Instant::now() < deadline, "DEADLINE: the run did not end within 10 s");
@@ -1687,9 +2059,11 @@ mod tests {
 		}
 	}
 
-	/// Step until the shell blocks or a run ends, for at most 1,000 steps.
-	/// A held writer stays held until the shell cannot proceed without it,
-	/// rather than for a scheduling-dependent time window.
+	/// Step `shell` until it blocks (nothing can run until what it waits
+	/// for wakes it) or a run ends: whether a run ended. At most 1,000
+	/// steps. The window ends on the shell's own state, not on time: a test
+	/// that holds the writer threads holds them for as long as the shell can
+	/// go on without them, however its process is scheduled.
 	fn step_until_blocked_or_done(
 		shell: &mut crate::bash::Shell,
 		host: &mut crate::testkit::FakeHost,
@@ -1705,9 +2079,248 @@ mod tests {
 		panic!("the shell neither blocked nor ended its run within 1,000 steps");
 	}
 
-	/// A terminal output that writes on the caller's thread. A fast-path
-	/// write made before a held editor write or notice therefore reaches the
-	/// terminal first, without a race between two released writer threads.
+	/// Two notices, the second queued while the terminal's writer thread
+	/// holds the first; then the shell only steps, idle (no output, no
+	/// flush): its scheduler writes the second as the terminal takes it, as
+	/// zsh's notices go out while it waits.
+	#[test]
+	fn the_scheduler_writes_a_notice_left_queued_while_the_shell_idles() {
+		crate::sys::in_blocking_writer_process(
+			concat!(
+				module_path!(),
+				"::the_scheduler_writes_a_notice_left_queued_while_the_shell_idles"
+			),
+			|| {
+				let (mut shell, mut host, mut store, mut master) = shell_with_a_terminal();
+				let held = crate::sys::hold_writers();
+				notice(&shell.k, &mut shell.procs[0], b"[1]  - continued  sleep 1\n");
+				notice(&shell.k, &mut shell.procs[0], b"[2]  + continued  sleep 2\n");
+				drop(held);
+				let want = "[1]  - continued  sleep 1\r\n[2]  + continued  sleep 2\r\n";
+				let deadline = Instant::now() + Duration::from_secs(10);
+				let mut got = Vec::new();
+				let mut buf = [0u8; 512];
+				while got.len() < want.len() && Instant::now() < deadline {
+					let cx = &mut Cx { host: &mut host, store: &mut store };
+					let _ = shell.step(cx, crate::bash::Budget::default());
+					match master.read(&mut buf) {
+						Ok(n) => got.extend_from_slice(&buf[..n]),
+						Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {},
+						Err(e) => panic!("reading the pty: {e}"),
+					}
+					std::thread::sleep(Duration::from_millis(5));
+				}
+				assert_eq!(String::from_utf8_lossy(&got), want);
+			},
+		);
+	}
+
+	/// The leaving shell writes the notices still queued for its terminal
+	/// before it goes, as zsh's last blocking writes do.
+	#[test]
+	fn the_leaving_shell_writes_its_last_notices() {
+		crate::sys::in_blocking_writer_process(
+			concat!(module_path!(), "::the_leaving_shell_writes_its_last_notices"),
+			|| {
+				let (mut shell, mut host, mut store, mut master) = shell_with_a_terminal();
+				let held = crate::sys::hold_writers();
+				notice(&shell.k, &mut shell.procs[0], b"[1]  - continued  sleep 1\n");
+				notice(&shell.k, &mut shell.procs[0], b"[2]  + continued  sleep 2\n");
+				drop(held);
+				shell.leave_job_control(&mut Cx { host: &mut host, store: &mut store });
+				let want = "[1]  - continued  sleep 1\r\n[2]  + continued  sleep 2\r\n";
+				assert_eq!(read_terminal(&mut master, want.len()), want);
+			},
+		);
+	}
+
+	/// A continue queued behind a notice the terminal's writer thread holds
+	/// (zsh `bg` as the shell's last command) reaches its job when the shell
+	/// leaves: the leaving shell's drain requests it after the scheduler's
+	/// last step, so it is delivered there.
+	#[test]
+	fn the_leaving_shell_continues_a_job_queued_behind_its_last_notice() {
+		crate::sys::in_blocking_writer_process(
+			concat!(
+				module_path!(),
+				"::the_leaving_shell_continues_a_job_queued_behind_its_last_notice"
+			),
+			|| {
+				let (mut shell, mut host, mut store, mut master) = shell_with_a_terminal();
+				let held = crate::sys::hold_writers();
+				notice(&shell.k, &mut shell.procs[0], b"[1]  + continued  sleep 100\n");
+				continue_job(&shell.k, JOB);
+				drop(held);
+				shell.leave_job_control(&mut Cx { host: &mut host, store: &mut store });
+				let want = "[1]  + continued  sleep 100\r\n";
+				assert_eq!(read_terminal(&mut master, want.len()), want);
+				assert!(continued(&host, JOB), "the job was not continued when the shell left");
+			},
+		);
+	}
+
+	/// bash `bg` through the staged output (its continue entry makes the
+	/// builtin fast path refuse): while fd 1's writer thread holds the job
+	/// line, the job is not continued; once the line is out it is, by the
+	/// time the run's end is reported.
+	#[test]
+	fn bash_bg_continues_its_job_once_its_line_is_out() {
+		crate::sys::in_blocking_writer_process(
+			concat!(module_path!(), "::bash_bg_continues_its_job_once_its_line_is_out"),
+			|| {
+				let (mut shell, mut host, mut store) = bash_shell();
+				let (ours, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+				peer
+					.set_read_timeout(Some(Duration::from_secs(10)))
+					.unwrap();
+				let file =
+					crate::sys::StdFile::new(std::fs::File::from(std::os::fd::OwnedFd::from(ours)));
+				shell.procs[0]
+					.fds
+					.set(1, Some(FdRef::open(Box::new(file), FdOrigin::Host)));
+				let held = crate::sys::hold_writers();
+				shell.submit(crate::bash::Script::command(b"set -m; bg %1".to_vec()));
+				assert!(
+					!step_until_blocked_or_done(&mut shell, &mut host, &mut store),
+					"the run ended while its line was held"
+				);
+				assert!(!continued(&host, JOB), "the job was continued while its line was held");
+				drop(held);
+				let status = step_until_done(&mut shell, &mut host, &mut store);
+				let stderr = String::from_utf8_lossy(&host.stderr.bytes()).into_owned();
+				assert_eq!(status, 0, "stderr {stderr:?}");
+				assert!(
+					continued(&host, JOB),
+					"the job was not continued when the run ended; stderr {stderr:?}"
+				);
+				let mut got = [0u8; 17];
+				peer.read_exact(&mut got).unwrap();
+				assert_eq!(&got, b"[1]+ sleep 100 &\n");
+			},
+		);
+	}
+
+	/// bash `bg` whose job line cannot be written (fd 1's reader is gone,
+	/// `SIGPIPE` ignored, so the write fails with `EPIPE` and the shell goes
+	/// on): the job is still continued, as bash continues it whatever the
+	/// write of its line did.
+	#[test]
+	fn bash_bg_continues_its_job_when_its_line_cannot_be_written() {
+		let (mut shell, mut host, mut store) = bash_shell();
+		let (ours, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+		drop(peer);
+		let file = crate::sys::StdFile::new(std::fs::File::from(std::os::fd::OwnedFd::from(ours)));
+		shell.procs[0]
+			.fds
+			.set(1, Some(FdRef::open(Box::new(file), FdOrigin::Host)));
+		shell.submit(crate::bash::Script::command(b"set -m; trap '' PIPE; bg %1".to_vec()));
+		let _ = step_until_done(&mut shell, &mut host, &mut store);
+		let stderr = String::from_utf8_lossy(&host.stderr.bytes()).into_owned();
+		assert!(continued(&host, JOB), "the job was not continued; stderr {stderr:?}");
+	}
+
+	/// A compound command whose redirection fails (`{ :; } 2>err >/no/f`)
+	/// while a job notice is still going out to the terminal: its message
+	/// goes to the fd 2 its redirections left (the file), not to the fd 2
+	/// they restore. The op waits for the notice before it applies its list,
+	/// so no notice is pending at the failure here: this test fails only
+	/// when both that wait and the failure's write without the notice gate
+	/// (`flush_queued`) are taken out, as round 2 of the landing merge had
+	/// it. The editor, order and mid-way tests below pin the wait itself.
+	#[test]
+	fn a_failed_redirections_message_goes_to_its_redirected_stderr_while_a_notice_waits() {
+		crate::sys::in_blocking_writer_process(
+			concat!(
+				module_path!(),
+				"::a_failed_redirections_message_goes_to_its_redirected_stderr_while_a_notice_waits"
+			),
+			|| {
+				let (mut shell, mut host, mut store, _master) = shell_with_a_terminal();
+				let held = crate::sys::hold_writers();
+				notice(&shell.k, &mut shell.procs[0], b"[1]  + continued  sleep 100\n");
+				shell.submit(crate::bash::Script::command(
+					b"{ :; } 2>/tmp/err.log >/no/such/dir/f".to_vec(),
+				));
+				let done = step_until_blocked_or_done(&mut shell, &mut host, &mut store);
+				drop(held);
+				if !done {
+					let _ = step_until_done(&mut shell, &mut host, &mut store);
+				}
+				let file = String::from_utf8_lossy(&host.fs.read("/tmp/err.log").unwrap_or_default())
+					.into_owned();
+				let stderr = String::from_utf8_lossy(&host.stderr.bytes()).into_owned();
+				assert!(
+					file.contains("No such file or directory"),
+					"the message is not in the redirected stderr: file {file:?}, restored stderr \
+					 {stderr:?}"
+				);
+				assert!(
+					!stderr.contains("No such file or directory"),
+					"the message went to the restored stderr"
+				);
+			},
+		);
+	}
+
+	/// A compound command whose redirection fails (`{ :; } 2>err >/no/f`)
+	/// while the line editor's display bytes are still in the terminal's
+	/// writer thread: the command waits for them before it applies its
+	/// redirections, so its message goes to the fd 2 they left (the file). The
+	/// message waited behind the bytes past the restore, and went to the
+	/// restored fd 2.
+	#[test]
+	fn a_failed_redirections_message_goes_to_its_redirected_stderr_while_the_editors_bytes_wait() {
+		crate::sys::in_blocking_writer_process(
+			concat!(
+				module_path!(),
+				"::a_failed_redirections_message_goes_to_its_redirected_stderr_while_the_editors_bytes_wait"
+			),
+			|| {
+				let (mut shell, mut host, mut store, mut master) = shell_with_a_terminal();
+				let held = crate::sys::hold_writers();
+				super::super::zle::tty::Tty::attach(
+					&mut shell.k,
+					&mut Cx { host: &mut host, store: &mut store },
+					&mut shell.procs[0],
+				);
+				let tty = shell.procs[0]
+					.zle
+					.as_deref_mut()
+					.and_then(|z| z.tty.as_mut())
+					.unwrap();
+				tty.put(b"% prompt");
+				assert!(tty.flush(&shell.k).is_some(), "the editor's bytes were out while held");
+				shell.submit(crate::bash::Script::command(
+					b"{ :; } 2>/tmp/err.log >/no/such/dir/f".to_vec(),
+				));
+				let done = step_until_blocked_or_done(&mut shell, &mut host, &mut store);
+				drop(held);
+				if !done {
+					let _ = step_until_done(&mut shell, &mut host, &mut store);
+				}
+				let file = String::from_utf8_lossy(&host.fs.read("/tmp/err.log").unwrap_or_default())
+					.into_owned();
+				let stderr = String::from_utf8_lossy(&host.stderr.bytes()).into_owned();
+				assert!(
+					file.contains("No such file or directory"),
+					"the message is not in the redirected stderr: file {file:?}, restored stderr \
+					 {stderr:?}"
+				);
+				assert!(
+					!stderr.contains("No such file or directory"),
+					"the message went to the restored stderr"
+				);
+				assert_eq!(read_terminal(&mut master, 8), "% prompt");
+			},
+		);
+	}
+
+	/// The terminal written as zsh writes its standard error: each write is
+	/// made at once, on the caller's thread. Were fd 2 on a writer thread of
+	/// its own as well, which of two held writes reached the terminal first
+	/// once they were let go would be a race between the two threads; written
+	/// at once, a message that does not wait for a held notice is on the
+	/// terminal before it.
 	struct WrittenAtOnce(std::fs::File);
 
 	impl crate::bash::File for WrittenAtOnce {
@@ -1744,18 +2357,13 @@ mod tests {
 		}
 	}
 
-	/// A bash shell whose job-control terminal is a pty and whose fd `fd`
-	/// writes to the same pty at once; also return the pty's reading side.
+	/// [`bash_shell`] whose terminal (zsh `SHTTY`) is the terminal side of a
+	/// new pty, with the root vproc as job control's root and fd `fd` that
+	/// terminal [`WrittenAtOnce`]; and the pty's other side.
 	fn shell_with_fd_on_its_terminal_written_at_once(
 		fd: i32,
 	) -> (crate::bash::Shell, crate::testkit::FakeHost, MemStore, std::fs::File) {
-		let mut host = crate::testkit::FakeHost::new();
-		let mut store = MemStore::new();
-		let engine = Engine::new(EngineConfig::default());
-		let init = crate::testkit::fault::skeleton_init(&[]);
-		let mut shell =
-			crate::bash::Shell::create(&engine, &mut Cx { host: &mut host, store: &mut store }, init)
-				.unwrap();
+		let (mut shell, host, store) = bash_shell();
 		let (master, slave, _) = crate::sys::tty::open_pty(None).unwrap();
 		let slave = std::fs::File::from(slave);
 		let at_once = WrittenAtOnce(slave.try_clone().unwrap());
@@ -1770,6 +2378,199 @@ mod tests {
 		(shell, host, store, master)
 	}
 
+	/// A compound command whose redirection fails (`{ :; } >/no/f`) with
+	/// fd 2 on the terminal, while a job notice is still going out there:
+	/// the message comes after the notice, as zsh writes the notice with
+	/// blocking writes first. Written without waiting for the notice, the
+	/// message came first.
+	#[test]
+	fn a_failed_redirections_message_reaches_the_terminal_after_a_job_notice() {
+		crate::sys::in_blocking_writer_process(
+			concat!(
+				module_path!(),
+				"::a_failed_redirections_message_reaches_the_terminal_after_a_job_notice"
+			),
+			|| {
+				let (mut shell, mut host, mut store, mut master) =
+					shell_with_fd_on_its_terminal_written_at_once(2);
+				let held = crate::sys::hold_writers();
+				notice(&shell.k, &mut shell.procs[0], b"[1]  + continued  sleep 100\n");
+				shell.submit(crate::bash::Script::command(b"{ :; } >/no/such/dir/f".to_vec()));
+				let done = step_until_blocked_or_done(&mut shell, &mut host, &mut store);
+				drop(held);
+				if !done {
+					let _ = step_until_done(&mut shell, &mut host, &mut store);
+				}
+				let want = "[1]  + continued  sleep 100\r\nbash: line 1: /no/such/dir/f: No such file \
+				            or directory\r\n";
+				assert_eq!(read_terminal(&mut master, want.len()), want);
+			},
+		);
+	}
+
+	/// Run `script` in `shell` one op per step. Once fd 2 is not the fd 2 the
+	/// shell started with (the `Redir` op applied a redirection of fd 2 and
+	/// parked mid-way, on a substitution in a later target), hold the writer
+	/// threads and queue a job notice, as the scheduler reports a job between
+	/// steps. The first time the shell blocks after that, it must be waiting
+	/// for the terminal with the notice still going out and fd 2 still
+	/// redirected: the op waits for the notice mid-way. The hold is dropped
+	/// there. Whether the shell so waited before its run ended.
+	fn run_with_a_notice_queued_mid_way(
+		shell: &mut crate::bash::Shell,
+		host: &mut crate::testkit::FakeHost,
+		store: &mut MemStore,
+		script: &[u8],
+	) -> bool {
+		let stderr = shell.procs[0].fds.handle(2);
+		shell.submit(crate::bash::Script::command(script.to_vec()));
+		let one_op = crate::bash::Budget { max_ops: 1, max_ns: u64::MAX };
+		let mut held = None;
+		let mut queued = false;
+		let mut waited = false;
+		for _ in 0..100_000 {
+			match shell.step(&mut Cx { host, store }, one_op) {
+				crate::bash::Step::Done { .. } => {
+					assert!(
+						queued,
+						"the op applied its redirections in one step: no notice came mid-way"
+					);
+					return waited;
+				},
+				crate::bash::Step::Blocked if held.is_some() => {
+					let key = shell.procs[0].blocked.as_ref().map(|b| &b.key);
+					assert!(
+						matches!(key, Some(crate::bash::event::WaitKey::Write { fd })
+							if *fd == super::super::zle::tty::FD),
+						"the shell blocked on {key:?}, not on the terminal"
+					);
+					assert!(
+						!shell.k.jobctl.shout.lock().items.is_empty(),
+						"the shell waited on the terminal with the notice already out"
+					);
+					assert!(
+						!shell.procs[0].fds.handle(2).same(&stderr),
+						"the shell waited for the notice with its redirections undone"
+					);
+					waited = true;
+					held = None;
+				},
+				crate::bash::Step::Blocked => std::thread::sleep(Duration::from_millis(1)),
+				_ => {},
+			}
+			if !queued && !shell.procs[0].fds.handle(2).same(&stderr) {
+				held = Some(crate::sys::hold_writers());
+				notice(&shell.k, &mut shell.procs[0], b"[1]  + continued  sleep 100\n");
+				queued = true;
+			}
+		}
+		panic!("the run did not end within 100,000 steps");
+	}
+
+	/// A compound command whose redirection fails after the op applied an
+	/// earlier one and parked (`{ :; } 2>err >/no/$(echo f)`, on the
+	/// substitution), with a job notice queued while it was parked, as the
+	/// scheduler reports a job between steps: the op waits for the notice
+	/// when it goes on with its list, and the message goes to the fd 2 the
+	/// redirections left (the file).
+	#[test]
+	fn a_failed_redirections_message_goes_to_its_redirected_stderr_past_a_notice_queued_mid_way() {
+		crate::sys::in_blocking_writer_process(
+			concat!(
+				module_path!(),
+				"::a_failed_redirections_message_goes_to_its_redirected_stderr_past_a_notice_queued_mid_way"
+			),
+			|| {
+				let (mut shell, mut host, mut store, _master) = shell_with_a_terminal();
+				let waited = run_with_a_notice_queued_mid_way(
+					&mut shell,
+					&mut host,
+					&mut store,
+					b"{ :; } 2>/tmp/err.log >/no/such/dir/$(echo f)",
+				);
+				assert!(waited, "the op did not wait for the notice queued while it was parked");
+				let file = String::from_utf8_lossy(&host.fs.read("/tmp/err.log").unwrap_or_default())
+					.into_owned();
+				let stderr = String::from_utf8_lossy(&host.stderr.bytes()).into_owned();
+				assert!(
+					file.contains("No such file or directory"),
+					"the message is not in the redirected stderr: file {file:?}, restored stderr \
+					 {stderr:?}"
+				);
+				assert!(
+					!stderr.contains("No such file or directory"),
+					"the message went to the restored stderr"
+				);
+			},
+		);
+	}
+
+	/// A compound command whose redirection fails after the op applied an
+	/// earlier one and parked on a substitution, with fd 2 made the terminal
+	/// by then (`{ :; } 2>&4 >/no/$(echo f)`), and a job notice queued while
+	/// it was parked: the message comes after the notice on the terminal, as
+	/// zsh prints the notice first. When the op waited only on its first
+	/// entry, the notice went to the terminal's writer thread as it was
+	/// queued ([`notice`]), and the message, written at once at the failure,
+	/// reached the terminal before the notice the thread still held.
+	#[test]
+	fn a_failed_redirections_message_reaches_the_terminal_after_a_notice_queued_mid_way() {
+		crate::sys::in_blocking_writer_process(
+			concat!(
+				module_path!(),
+				"::a_failed_redirections_message_reaches_the_terminal_after_a_notice_queued_mid_way"
+			),
+			|| {
+				let (mut shell, mut host, mut store, mut master) =
+					shell_with_fd_on_its_terminal_written_at_once(4);
+				let waited = run_with_a_notice_queued_mid_way(
+					&mut shell,
+					&mut host,
+					&mut store,
+					b"{ :; } 2>&4 >/no/such/dir/$(echo f)",
+				);
+				let want = "[1]  + continued  sleep 100\r\nbash: line 1: /no/such/dir/f: No such file \
+				            or directory\r\n";
+				assert_eq!(read_terminal(&mut master, want.len()), want, "the op waited: {waited}");
+				assert!(waited, "the op did not wait for the notice queued while it was parked");
+			},
+		);
+	}
+
+	/// Whether `name` is set in `shell`'s root vproc.
+	fn is_set(shell: &crate::bash::Shell, store: &mut MemStore, name: &[u8]) -> bool {
+		state::lookup(&shell.k.root, store, &shell.procs[0], name)
+			.unwrap()
+			.is_some()
+	}
+	/// A job notice still in the terminal's writer thread (`zsh: killed  cmd`
+	/// after a foreground command, the list's next command next): the next
+	/// op waits for it, as zsh's blocking write of the notice orders it
+	/// before what runs next. It ran at once, so an external there printed
+	/// before the notice.
+	#[test]
+	fn the_command_after_a_job_notice_waits_for_it() {
+		crate::sys::in_blocking_writer_process(
+			concat!(module_path!(), "::the_command_after_a_job_notice_waits_for_it"),
+			|| {
+				let (mut shell, mut host, mut store, mut master) = shell_with_a_terminal();
+				let held = crate::sys::hold_writers();
+				notice(&shell.k, &mut shell.procs[0], b"zsh: killed     sleep 100\n");
+				shell.submit(crate::bash::Script::command(b"x=1".to_vec()));
+				let done = step_until_blocked_or_done(&mut shell, &mut host, &mut store);
+				let ran = is_set(&shell, &mut store, b"x");
+				assert!(
+					!done && !ran,
+					"the next op ran while a job notice was not out (done={done}, ran={ran})"
+				);
+				drop(held);
+				assert_eq!(step_until_done(&mut shell, &mut host, &mut store), 0);
+				assert!(is_set(&shell, &mut store, b"x"), "the command did not run");
+				let want = "zsh: killed     sleep 100\r\n";
+				assert_eq!(read_terminal(&mut master, want.len()), want);
+			},
+		);
+	}
 	/// A builtin on the fast path (`echo 42`) with fd 1 on the terminal,
 	/// while the line editor's end of line is still in the terminal's writer
 	/// thread (the editor flushes once at the end of a line and goes on):
@@ -1839,6 +2640,294 @@ mod tests {
 					let _ = step_until_done(&mut shell, &mut host, &mut store);
 				}
 				let want = "[1]  + continued  sleep 100\r\n42\r\n";
+				assert_eq!(read_terminal(&mut master, want.len()), want);
+			},
+		);
+	}
+	/// The editor parks on its own display's write (`getbyte` flushes before
+	/// it reads a key, and the terminal's writer thread still holds the
+	/// bytes): the vproc's next op waits for the display. A trap's command
+	/// runs there once a signal (or `TMOUT` with `TRAPALRM`) unparks the
+	/// vproc; it ran at once, so an external there printed before the
+	/// display, where zsh's blocking `fflush(shout)` before its read orders
+	/// the display first.
+	#[test]
+	fn the_next_op_waits_while_the_editor_parks_on_its_display() {
+		crate::sys::in_blocking_writer_process(
+			concat!(module_path!(), "::the_next_op_waits_while_the_editor_parks_on_its_display"),
+			|| {
+				let (mut shell, mut host, mut store, mut master) = shell_with_a_terminal();
+				let base = editing_with_display(
+					&mut shell,
+					&mut Cx { host: &mut host, store: &mut store },
+					b"% ",
+					|_| zexec::then(zexec::Await::Char, |_, _| zexec::WResult::Done(0)),
+				);
+				let held = crate::sys::hold_writers();
+				let got = zexec::drive(
+					&mut shell.k,
+					&mut Cx { host: &mut host, store: &mut store },
+					&mut shell.procs[0],
+					base,
+				);
+				assert!(
+					matches!(
+						got,
+						zexec::Drive::Park(crate::bash::event::WaitKey::Write {
+							fd: super::super::zle::tty::FD,
+						})
+					),
+					"the editor did not park on its display's write"
+				);
+				shell.submit(crate::bash::Script::command(b"x=1".to_vec()));
+				let done = step_until_blocked_or_done(&mut shell, &mut host, &mut store);
+				let ran = is_set(&shell, &mut store, b"x");
+				assert!(
+					!done && !ran,
+					"the next op ran while the editor parked on its display (done={done}, ran={ran})"
+				);
+				drop(held);
+				assert_eq!(step_until_done(&mut shell, &mut host, &mut store), 0);
+				assert!(is_set(&shell, &mut store, b"x"), "the command did not run");
+				assert_eq!(read_terminal(&mut master, 2), "% ");
+			},
+		);
+	}
+	/// `shell`'s root vproc (with a terminal, as [`shell_with_a_terminal`]
+	/// gives) editing a line (`% echo hi`), whose driver
+	/// ([`zexec::push_root`]) runs a task that queues `display` and then does
+	/// `then`; the driver's base.
+	fn editing_with_display(
+		shell: &mut crate::bash::Shell,
+		cx: &mut Cx<'_>,
+		display: &'static [u8],
+		then: impl FnOnce(&mut zexec::Zw<'_, '_>) -> zexec::WResult + Send + 'static,
+	) -> usize {
+		use super::super::zle::{Context, Editor, Zle, tty::Tty};
+		let mut ed = Editor::new(Context::LineStart, 0);
+		ed.line = "echo hi".chars().collect();
+		ed.lprompt = b"% ".to_vec();
+		let task = zexec::native_task(move |zw, _| {
+			if let Some(t) = zw.zle.tty.as_mut() {
+				t.put(display);
+			}
+			then(zw)
+		});
+		let base = zexec::push_root(&mut ed, task, shell.procs[0].frames.len());
+		let mut zle = Zle::new(false);
+		zle.ed = Some(Box::new(ed));
+		shell.procs[0].zle = Some(Box::new(zle));
+		Tty::attach(&mut shell.k, cx, &mut shell.procs[0]);
+		base
+	}
+	/// A line editor's driver done while the line's last display is still in
+	/// the terminal's writer thread (zsh's `zleread` ends with `trashzle`):
+	/// the next command waits for the bytes before its first op, as after
+	/// zsh's blocking `fflush(shout)`. It ran at once, so an external there
+	/// wrote to the terminal before the line: in the interactive history
+	/// test, `cat ~/log` printed its lines, then the line `cat ~/log`
+	/// (`set_local_history_toggles`).
+	#[test]
+	fn the_command_after_an_editors_driver_waits_for_its_display() {
+		crate::sys::in_blocking_writer_process(
+			concat!(module_path!(), "::the_command_after_an_editors_driver_waits_for_its_display"),
+			|| {
+				let (mut shell, mut host, mut store, mut master) = shell_with_a_terminal();
+				let base = editing_with_display(
+					&mut shell,
+					&mut Cx { host: &mut host, store: &mut store },
+					b"% x=1\n",
+					|_| zexec::WResult::Done(0),
+				);
+				let held = crate::sys::hold_writers();
+				let got = zexec::drive(
+					&mut shell.k,
+					&mut Cx { host: &mut host, store: &mut store },
+					&mut shell.procs[0],
+					base,
+				);
+				assert!(matches!(got, zexec::Drive::Done(zexec::Got::Status(0))));
+				// The reader takes the editor and the line runs.
+				if let Some(z) = shell.procs[0].zle.as_deref_mut() {
+					z.ed = None;
+				}
+				shell.submit(crate::bash::Script::command(b"x=1".to_vec()));
+				let done = step_until_blocked_or_done(&mut shell, &mut host, &mut store);
+				assert!(!done, "the command ended while the line's display was not out");
+				assert!(!is_set(&shell, &mut store, b"x"), "the command ran before the line's display");
+				drop(held);
+				assert_eq!(step_until_done(&mut shell, &mut host, &mut store), 0);
+				assert!(is_set(&shell, &mut store, b"x"), "the command did not run");
+				let want = "% x=1\r\n";
+				assert_eq!(read_terminal(&mut master, want.len()), want);
+			},
+		);
+	}
+
+	/// A widget's shell function the editor calls while its display is still
+	/// in the terminal's writer thread (`zle-line-init` after the first
+	/// refresh, `zle-line-finish` after the last): the function's first op
+	/// waits for the bytes, as the command after a line does.
+	#[test]
+	fn a_widget_function_waits_for_the_editors_display() {
+		crate::sys::in_blocking_writer_process(
+			concat!(module_path!(), "::a_widget_function_waits_for_the_editors_display"),
+			|| {
+				let (mut shell, mut host, mut store, _master) = shell_with_a_terminal();
+				shell.submit(crate::bash::Script::command(b"f() { :; }".to_vec()));
+				assert_eq!(step_until_done(&mut shell, &mut host, &mut store), 0);
+				let base = editing_with_display(
+					&mut shell,
+					&mut Cx { host: &mut host, store: &mut store },
+					b"% ",
+					|_| {
+						zexec::then(
+							zexec::Await::Function { name: BString::from("f"), args: Vec::new() },
+							|_, _| zexec::WResult::Done(0),
+						)
+					},
+				);
+				let _held = crate::sys::hold_writers();
+				let got = zexec::drive(
+					&mut shell.k,
+					&mut Cx { host: &mut host, store: &mut store },
+					&mut shell.procs[0],
+					base,
+				);
+				assert!(matches!(got, zexec::Drive::Frame), "the function's frame was not pushed");
+				// The vproc writes its queued output, the display first, before
+				// its next op ([`exec::run_slice`]).
+				assert!(
+					!shell.procs[0].out.is_empty(),
+					"the function's first op does not wait for the display"
+				);
+			},
+		);
+	}
+
+	/// The other places the editor writes its display where shell code can
+	/// run next (`zle -R`, and the redraw after a `SIGWINCH`; `zle -I`; a job
+	/// notice drawn above the line, a trap may run before the next key; a
+	/// message's trash; `PROMPT_SP` and the mail notice before the hooks):
+	/// display bytes still in the terminal's writer thread hold the vproc's
+	/// next op, as zsh's blocking `fflush(shout)` does.
+	#[test]
+	fn each_display_write_holds_the_next_op_while_its_bytes_go_out() {
+		crate::sys::in_blocking_writer_process(
+			concat!(module_path!(), "::each_display_write_holds_the_next_op_while_its_bytes_go_out"),
+			|| {
+				use super::super::zle::{display, reader};
+				type Site = fn(&mut Kernel, &mut Cx<'_>, &mut Vproc);
+				let sites: [(&str, Site); 5] = [
+					("zle_refresh", |k, cx, vp| display::zle_refresh(k, cx, vp, None, false)),
+					("invalidate", display::invalidate),
+					("print_above", |k, cx, vp| {
+						assert!(display::print_above(k, cx, vp, b"[1]  + done  sleep 1\n"));
+					}),
+					("trash_for_message", display::trash_for_message),
+					("put_tty", |k, _, vp| reader::put_tty(k, vp, b"% ")),
+				];
+				let mut unheld = Vec::new();
+				for (name, site) in sites {
+					// fd 2 on the terminal: a message's trash is for a message
+					// that goes there.
+					let (mut shell, mut host, mut store, _master) =
+						shell_with_fd_on_its_terminal_written_at_once(2);
+					let _ = editing_with_display(
+						&mut shell,
+						&mut Cx { host: &mut host, store: &mut store },
+						b"",
+						|_| zexec::WResult::Done(0),
+					);
+					let held = crate::sys::hold_writers();
+					let tty = shell.procs[0]
+						.zle
+						.as_deref_mut()
+						.and_then(|z| z.tty.as_mut());
+					tty.expect("the editor's terminal").put(b"% x=1");
+					site(
+						&mut shell.k,
+						&mut Cx { host: &mut host, store: &mut store },
+						&mut shell.procs[0],
+					);
+					if shell.procs[0].out.is_empty() {
+						unheld.push(name);
+					}
+					drop(held);
+				}
+				assert!(
+					unheld.is_empty(),
+					"the next op does not wait for the display after {unheld:?}"
+				);
+			},
+		);
+	}
+
+	/// `PROMPT_SP` still in the terminal's writer thread (its hold queued),
+	/// then the mail notice, then the prompt the editor draws (zsh
+	/// `preprompt`, then `zleread`): the terminal gets them in that order, as
+	/// zsh's blocking writes give them. Queued behind the hold, the notice
+	/// went out after the prompt (`% You have new mail.`).
+	#[test]
+	fn the_mail_notice_reaches_the_terminal_before_the_prompt() {
+		crate::sys::in_blocking_writer_process(
+			concat!(module_path!(), "::the_mail_notice_reaches_the_terminal_before_the_prompt"),
+			|| {
+				use super::super::zle::reader;
+				let (mut shell, mut host, mut store, mut master) = shell_with_a_terminal();
+				let _ = editing_with_display(
+					&mut shell,
+					&mut Cx { host: &mut host, store: &mut store },
+					b"",
+					|_| zexec::WResult::Done(0),
+				);
+				let held = crate::sys::hold_writers();
+				reader::put_tty(&shell.k, &mut shell.procs[0], b"%  \r");
+				assert!(!shell.procs[0].out.is_empty(), "PROMPT_SP queued no hold");
+				reader::put_tty(&shell.k, &mut shell.procs[0], b"You have new mail.\n");
+				shell.procs[0]
+					.zle
+					.as_deref_mut()
+					.and_then(|z| z.tty.as_mut())
+					.expect("the editor's terminal")
+					.put(b"% ");
+				drop(held);
+				flush(&shell.k, &mut shell.procs[0]);
+				let want = "%  \rYou have new mail.\r\n% ";
+				assert_eq!(read_terminal(&mut master, want.len()), want);
+			},
+		);
+	}
+
+	/// An error message queued between `PROMPT_SP` (still in the terminal's
+	/// writer thread, its hold queued) and the mail notice (zsh's `empty
+	/// MAILPATH component` on standard error): the notice waits behind the
+	/// message, as zsh's blocking writes order them. Only the hold lets
+	/// display bytes join the display at once.
+	#[test]
+	fn display_bytes_wait_behind_a_message_queued_before_them() {
+		crate::sys::in_blocking_writer_process(
+			concat!(module_path!(), "::display_bytes_wait_behind_a_message_queued_before_them"),
+			|| {
+				use super::super::zle::reader;
+				let (mut shell, mut host, mut store, mut master) =
+					shell_with_fd_on_its_terminal_written_at_once(2);
+				let _ = editing_with_display(
+					&mut shell,
+					&mut Cx { host: &mut host, store: &mut store },
+					b"",
+					|_| zexec::WResult::Done(0),
+				);
+				let held = crate::sys::hold_writers();
+				reader::put_tty(&shell.k, &mut shell.procs[0], b"%  \r");
+				shell.procs[0].out.push_back(PendingWrite::new(
+					2,
+					BString::from("zsh: empty MAILPATH component: ?x\n"),
+				));
+				reader::put_tty(&shell.k, &mut shell.procs[0], b"You have new mail.\n");
+				drop(held);
+				flush(&shell.k, &mut shell.procs[0]);
+				let want = "%  \rzsh: empty MAILPATH component: ?x\r\nYou have new mail.\r\n";
 				assert_eq!(read_terminal(&mut master, want.len()), want);
 			},
 		);
