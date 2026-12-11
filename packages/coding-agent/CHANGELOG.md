@@ -121,6 +121,7 @@
 
 ### Fixed
 
+- `SqlSessionStorage` on PostgreSQL keeps its connection when a statement of an operation fails (a rename onto a taken path, say) on a connection where another client left a short `idle_in_transaction_session_timeout`: each transaction's settings now hold until the store's `ROLLBACK`, so the operation fails with its own error and the connection goes back to the pool instead of being ended by the server. A transaction that writes takes two PostgreSQL transaction IDs where it took one.
 - Importing memory-recall helpers no longer fails during session-module initialization.
 - Resuming sessions follows continuations whose headers exceed the 4 KiB listing prefix.
 - Sessions using `secrets.maskSessionStore` resume partially under a stable mask without copying newly masked values into new resume records.

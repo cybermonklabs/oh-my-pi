@@ -79,8 +79,9 @@ export interface SqlSessionStorageTransaction {
  * transaction that it opens and ends itself, and sends, in order:
  * - the opening: one `unsafe()` call with no values (one simple query), which
  *   begins the transaction (`BEGIN ISOLATION LEVEL READ COMMITTED`, then
- *   `READ WRITE`, or `READ ONLY` for a read) and sets with `SET LOCAL` every
- *   session setting the store's statements depend on (see
+ *   `READ WRITE`, or `READ ONLY` for a read), sets with `SET LOCAL` every
+ *   session setting the store's statements depend on, and ends with
+ *   `SAVEPOINT omp_session_work`, in which everything after it runs (see
  *   `sql-session-postgres-settings.ts`);
  * - for a write, the read of `default_transaction_read_only`, and at start-up
  *   the start-up lock;
@@ -339,7 +340,9 @@ interface DialectQueries {
 	 *   are read from the snapshot, which the statement takes before it waits
 	 *   for the session row's lock, so they count only when the snapshot holds
 	 *   the version of the row `grown` updated (`fresh`: that version's `xmax`
-	 *   is this transaction's). Otherwise another writer changed the file
+	 *   is the `xmin` of the version `grown` wrote, the transaction ID of the
+	 *   opening's savepoint; `pg_current_xact_id()` names the top transaction,
+	 *   never the savepoint). Otherwise another writer changed the file
 	 *   meanwhile, and the statement answers `stale`; where a line the rule
 	 *   reads is one the statement cannot read as `JSON.parse` does (nested
 	 *   more than {@link PG_HEADER_PARSE_NESTING} levels, or JSON `jsonb`
@@ -2408,22 +2411,23 @@ function buildQueries(
 		// The id row rule, for bytes that land inside the header window, read after `grown` locked and updated the
 		// session row: the bytes before them as the statement's snapshot holds them (the row's own content, then its
 		// parts), and their newlines, which count only when that snapshot holds the version of the row `grown`
-		// updated (`fresh`: that version's `xmax` is this transaction's). The snapshot is taken before the upsert
-		// waits for the row's lock, so a write another store commits meanwhile changes bytes it still shows; then
-		// the statement answers `stale` and the store reads them in statements of their own, after the lock. With
-		// fewer than two newlines, the header they and the start of the new bytes (the parts that start within the
-		// window) make, read on a UTF8 database only (see pgSessionHeader), unless a line the rule reads is one the
-		// statement cannot read as `JSON.parse` does: then, as on any other database, it answers `undecided`, and
-		// the store applies the rule after it, as for `stale`. `named` is the id the bytes give the file: the
-		// store's `@sid` for bytes that land at offset 0 where it read one (`@sid_read`: it expected them there),
-		// else the header's when they complete the header line the bytes before them left incomplete (no newline
-		// in them, or one that ends a title slot). Bytes that land at offset 0 where the store read no `@sid`
-		// answer `undecided` too.
+		// updated (`fresh`: that version's `xmax` is the `xmin` of the version `grown` wrote, the transaction ID of
+		// the opening's savepoint; `pg_current_xact_id()` names the top transaction, never the savepoint). The
+		// snapshot is taken before the upsert waits for the row's lock, so a write another store commits meanwhile
+		// changes bytes it still shows; then the statement answers `stale` and the store reads them in statements of
+		// their own, after the lock. With fewer than two newlines, the header they and the start of the new bytes
+		// (the parts that start within the window) make, read on a UTF8 database only (see pgSessionHeader), unless
+		// a line the rule reads is one the statement cannot read as `JSON.parse` does: then, as on any other
+		// database, it answers `undecided`, and the store applies the rule after it, as for `stale`. `named` is the
+		// id the bytes give the file: the store's `@sid` for bytes that land at offset 0 where it read one
+		// (`@sid_read`: it expected them there), else the header's when they complete the header line the bytes
+		// before them left incomplete (no newline in them, or one that ends a title slot). Bytes that land at
+		// offset 0 where the store read no `@sid` answer `undecided` too.
 		const sidRead = "CAST(@sid_read AS boolean)";
 		const idRule =
 			`earlier AS (SELECT b.fresh, b.bytes, ${newlineCount("b.bytes")} AS newlines FROM (SELECT ` +
 			`EXISTS (SELECT 1 FROM ${table} AS r WHERE r.path = @path ` +
-			"AND r.xmax = pg_catalog.pg_current_xact_id()::pg_catalog.xid) AS fresh, " +
+			"AND r.xmax = grown.row_xid) AS fresh, " +
 			`coalesce((SELECT r.content FROM ${table} AS r WHERE r.path = @path), '') || ` +
 			`coalesce((SELECT string_agg(p.content, '' ORDER BY p.start_offset) FROM ${parts} AS p ` +
 			`WHERE p.path = @path AND p.start_offset < ${start}), '') AS bytes FROM grown WHERE ${len} > 0 ` +
@@ -2448,7 +2452,7 @@ function buildQueries(
 				`grown AS (INSERT INTO ${table} (path, content, mtime_ms, byte_len) ` +
 				`SELECT CAST(@path AS text), '', ${bigint("@mtime")}, ${len} ` +
 				`WHERE ${expected} IS NULL OR coalesce((SELECT byte_len FROM size), 0) = ${expected} ` +
-				`${growOnConflict} RETURNING byte_len), ` +
+				`${growOnConflict} RETURNING byte_len${idRows ? ", xmin AS row_xid" : ""}), ` +
 				// A slot past the parts holds NULL.
 				`v (o, c) AS (VALUES ${slots.join(", ")}), ` +
 				`appended AS (INSERT INTO ${parts} (path, start_offset, content) ` +
@@ -5352,9 +5356,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * 2. The opening of `mode` ({@link #openings}) as one simple query: `BEGIN
 	 *    ISOLATION LEVEL READ COMMITTED`, `READ ONLY` for a read and `READ
 	 *    WRITE` otherwise, then `SET LOCAL` of every session setting the
-	 *    store's statements depend on (see `sql-session-postgres-settings.ts`).
-	 *    `SET LOCAL` ends with the transaction, so the store leaves nothing on
-	 *    the connection either.
+	 *    store's statements depend on (see `sql-session-postgres-settings.ts`),
+	 *    then `SAVEPOINT omp_session_work`. `SET LOCAL` ends with the
+	 *    transaction, so the store leaves nothing on the connection either.
+	 *    Every later step runs in the savepoint: an error there aborts only
+	 *    it, so the opening's settings hold until the `ROLLBACK` below.
 	 * 3. For a write, the read of `setting` and `reset_val` of
 	 *    `default_transaction_read_only` ({@link READ_ONLY_SETTINGS}). A pooled
 	 *    connection can carry another client's session-level
