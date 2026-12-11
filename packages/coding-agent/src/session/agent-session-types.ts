@@ -267,7 +267,8 @@ export interface AgentSessionConfig {
 	costGate?: CostGateApi;
 	/**
 	 * The session tree's cyber-policy closure; a subagent receives its root's. Without one the session
-	 * owns a closure of its own, which only its own prompts from a person end.
+	 * owns a closure of its own. No input ends its hold, which ends only at its deadline
+	 * (`retry.cyberPolicyCooldownMs`).
 	 */
 	cyberPolicyClosure?: CyberPolicyClosureApi;
 	/** The session's spawn policy (an agent's `spawns` frontmatter): which agents it may spawn. Defaults to `*`, any. */
