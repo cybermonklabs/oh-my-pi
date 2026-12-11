@@ -2090,7 +2090,7 @@ async function findSessionInDirectory(
  * created (`since`, epoch milliseconds), so only files named after that time
  * are looked at: their heads, as stored now, are read together
  * ({@link readSessionHeads}), never taken from the listing's scan cache, and
- * only the files whose head continues a session are read again as sessions.
+ * only files whose head continues a session or is incomplete are read again as sessions.
  */
 async function continuationsAfter(
 	sessionFile: string,
@@ -2109,8 +2109,10 @@ async function continuationsAfter(
 	const heads = await readSessionHeads(unread, storage);
 	const continuing = unread.filter(file => {
 		const head = heads.get(file);
-		// A prefilter by the stored-header rule the fresh scan below judges each file by.
-		return head !== undefined && storedSessionHeaderRecord(head)?.header?.continuationOf !== undefined;
+		if (head === undefined) return false;
+		const stored = storedSessionHeaderRecord(head);
+		// The fresh scan resolves incomplete heads with its bounded header window.
+		return stored === undefined || stored.header?.continuationOf !== undefined;
 	});
 	const sessions = await collectSessionsFromFiles(continuing, storage, { withStatus: false, fresh: true });
 	for (const file of later) {
