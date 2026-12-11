@@ -34,8 +34,8 @@ describe("omp session pack/unpack archive", () => {
 		vi.restoreAllMocks();
 	});
 
-	/** Packs a laptop session (image turn, subagent transcript, tool artifact) and switches to the cloud agent dir. */
-	async function packLaptopSession(): Promise<{ source: string; archive: string; id: string }> {
+	/** A laptop session with an image turn, a subagent transcript, and a tool artifact; returns its file and id. */
+	async function createLaptopSession(): Promise<{ source: string; id: string }> {
 		const session = SessionManager.create(dirs.cwd);
 		session.appendMessage({
 			role: "user",
@@ -52,11 +52,17 @@ describe("omp session pack/unpack archive", () => {
 		const artifacts = source.slice(0, -".jsonl".length);
 		await Bun.write(path.join(artifacts, "0-Explore.jsonl"), '{"type":"session","id":"sub","cwd":"/x"}\n');
 		await Bun.write(path.join(artifacts, "1.bash.log"), "build output");
+		return { source, id: session.getSessionId() };
+	}
+
+	/** Packs a laptop session ({@link createLaptopSession}) and switches to the cloud agent dir. */
+	async function packLaptopSession(): Promise<{ source: string; archive: string; id: string }> {
+		const { source, id } = await createLaptopSession();
 		const archive = path.join(dirs.dir, "out", "session.tar");
 		expect((await packSession(source, archive)).missingBlobs).toEqual([]);
 		fs.mkdirSync(cloudCwd(), { recursive: true });
 		setAgentDir(path.join(dirs.dir, "cloud-agent"));
-		return { source, archive, id: session.getSessionId() };
+		return { source, archive, id };
 	}
 
 	/** Rewrites one archive member and returns the edited archive's path. */
@@ -111,6 +117,26 @@ describe("omp session pack/unpack archive", () => {
 		expect(await new BlobStore(getBlobsDir()).has(blobName.slice("blobs/".length))).toBe(false);
 	});
 
+	// A blob the store holds but the process cannot read is not a missing blob: packing without it would lose
+	// the image on the other machine. Windows permissions and root ignore the mode bits the case relies on.
+	it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"fails the pack with the read error when a blob the transcript names cannot be read",
+		async () => {
+			const { source } = await createLaptopSession();
+			const archive = path.join(dirs.dir, "out", "session.tar");
+			const blobsDir = getBlobsDir();
+			// Without search permission on the store, every stat of a blob in it fails with EACCES.
+			fs.chmodSync(blobsDir, 0o000);
+			try {
+				await expect(packSession(source, archive)).rejects.toMatchObject({ code: "EACCES" });
+			} finally {
+				fs.chmodSync(blobsDir, 0o755);
+			}
+			// Neither the archive nor its staging file is left behind.
+			expect(fs.readdirSync(path.dirname(archive))).toEqual([]);
+		},
+	);
+
 	// Regression: an archive writer that reads its members whole (`writeArchive`, whose encoder takes
 	// a `Blob` member through `arrayBuffer()`) packs the transcript as 0 bytes, with none of its blobs,
 	// and reports success; the archive unpacks to an empty session.
@@ -129,7 +155,9 @@ describe("omp session pack/unpack archive", () => {
 		const source = session.getSessionFile()!;
 		await session.close();
 		const archive = path.join(dirs.dir, "session.tar");
-		vi.spyOn(ar, "writeTarArchive").mockImplementation((destPath, entries) => writeArchive(destPath, "tar", entries));
+		vi.spyOn(ar, "writeTarArchive").mockImplementation(async (destPath, entries) =>
+			writeArchive(destPath, "tar", await Array.fromAsync(entries)),
+		);
 
 		await expect(packSession(source, archive)).rejects.toThrow(/only streamed/);
 		expect(fs.existsSync(archive)).toBe(false);

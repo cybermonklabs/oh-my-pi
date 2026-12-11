@@ -22,6 +22,7 @@ import {
 	isEnoent,
 	isEnotdir,
 	isFsError,
+	isRecord,
 	logger,
 	pathIsWithin,
 	stringifyJson,
@@ -30,6 +31,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { isTaskToolDetails } from "../task/task-details";
 import { isUserRequestEntry } from "./transcript/transcript-entry";
+import { TRANSCRIPT_READ_CAP } from "../collab/protocol";
 import { type AiuCall, callAiu, sessionAiu } from "./aiu-billing";
 import type { SessionTreePosition } from "../modes/view-model/status-line/host";
 import * as snapcompact from "@oh-my-pi/snapcompact";
@@ -1118,6 +1120,8 @@ interface SessionManagerStateSnapshot {
 	taskSiblingCandidate: string | undefined;
 	header: SessionHeader;
 	entries: SessionEntry[];
+	/** Ids of the entries whose line on disk holds {@link TRANSCRIPT_READ_CAP} bytes or more. */
+	oversizedLines: ReadonlySet<string>;
 	/** The store the cold ones among `entries` were written to; shared with the manager that captured them. */
 	coldStore: ColdEntryStore | undefined;
 	/** The model the cut was last computed for, which the agent's context was built for. */
@@ -1235,6 +1239,8 @@ interface LoadedTranscript extends SessionFileVisit {
 	sanitized: boolean;
 	/** Assistant messages whose incomplete usage was completed. */
 	repairedUsage: number;
+	/** Ids of the entries whose line, as read, holds {@link TRANSCRIPT_READ_CAP} bytes or more. */
+	oversizedLines: Set<string>;
 }
 
 /** How {@link SessionManager.forkFrom} turns each source entry into one of the fork's. */
@@ -1337,11 +1343,15 @@ interface ForeignEntries {
 /**
  * One full-file serialization: title slot, header, and entry lines in file
  * order. `lines` regenerates on every iteration so file storage can write
- * bodies without allocating a transcript-sized array.
+ * bodies without allocating a transcript-sized array; `bytes` and
+ * `oversizedLines` (the ids of the entries whose line holds
+ * {@link TRANSCRIPT_READ_CAP} bytes or more, newline aside) describe the
+ * last iteration.
  */
 interface SessionFileBody {
 	lines: Iterable<string>;
 	readonly bytes: number;
+	readonly oversizedLines: ReadonlySet<string>;
 	stamp: SessionBodyStamp;
 }
 
@@ -1490,6 +1500,46 @@ function* wholeText(readText: () => string): Generator<Uint8Array> {
 	yield Buffer.from(readText(), "utf8");
 }
 
+/**
+ * Whether the JSON of `value` may hold `bytes` bytes or more. Over-estimates:
+ * a string's UTF-16 unit counts 6 bytes (`\uXXXX`), any other scalar 24; stops
+ * once the estimate reaches `bytes`.
+ */
+function jsonMayReach(value: unknown, bytes: number): boolean {
+	let estimate = 0;
+	const pending: unknown[] = [value];
+	while (pending.length > 0) {
+		const next = pending.pop();
+		if (typeof next === "string") {
+			estimate += 2 + 6 * next.length;
+		} else if (Array.isArray(next)) {
+			estimate += 2 + next.length;
+			for (const item of next) pending.push(item);
+		} else if (isRecord(next)) {
+			estimate += 2;
+			for (const key in next) {
+				estimate += 4 + 6 * key.length;
+				pending.push(next[key]);
+			}
+		} else {
+			estimate += 24;
+		}
+		if (estimate >= bytes) return true;
+	}
+	return false;
+}
+
+/**
+ * Whether `entry`, as read from its file before a migration, record or blob
+ * changes it (so its JSON is its line), holds {@link TRANSCRIPT_READ_CAP}
+ * bytes or more; only an entry whose JSON may reach that size is serialized
+ * to measure it.
+ */
+function isOversizedEntry(entry: FileEntry): boolean {
+	if (!jsonMayReach(entry, TRANSCRIPT_READ_CAP)) return false;
+	const json = stringifyJson(entry);
+	return json !== undefined && Buffer.byteLength(json, "utf8") >= TRANSCRIPT_READ_CAP;
+}
 /**
  * Compare the UTF-8 encoding of a generated JSONL body to the durable file's raw
  * bytes without materializing either transcript. Nothing is decoded, so no decoder
@@ -1823,6 +1873,13 @@ export class SessionManager {
 	#loadedMalformedRecords = 0;
 	/** Byte length this manager last loaded or durably wrote; `null` means the path was absent. */
 	#expectedDiskSize: number | null = null;
+	/**
+	 * Ids of the entries whose line, as this manager last loaded or wrote it,
+	 * holds {@link TRANSCRIPT_READ_CAP} bytes or more, newline aside: a collab
+	 * guest cannot fetch such a line, so {@link patchEntries} rewrites the file
+	 * rather than leave it whole under a record.
+	 */
+	#oversizedLines = new Set<string>();
 	/**
 	 * Generation of the latest deferred publish queued on a `defersSyncPublish`
 	 * backend. A deferred-rewrite confirmation older than the latest queued
@@ -2968,6 +3025,8 @@ export class SessionManager {
 		for (const entry of found.foreign) {
 			// A recovery that raced this one may already have kept it.
 			if (this.#index.has(entry.id)) continue;
+			// Measure the stored line before replaying foreign patch records changes its content.
+			if (diskSize >= TRANSCRIPT_READ_CAP && isOversizedEntry(entry)) this.#oversizedLines.add(entry.id);
 			this.#index.insert(entry);
 			kept.push(entry);
 		}
@@ -3122,6 +3181,7 @@ export class SessionManager {
 				}
 				if (!isEnoent(readError)) return this.#moveOffSessionFile("replaced");
 				this.#expectedDiskSize = null;
+				this.#oversizedLines = new Set();
 				this.#durable = undefined;
 				return contested;
 			}
@@ -3185,6 +3245,7 @@ export class SessionManager {
 				}
 				if (!isEnoent(readError)) return this.#moveOffSessionFile("replaced");
 				this.#expectedDiskSize = null;
+				this.#oversizedLines = new Set();
 				this.#durable = undefined;
 				return contested;
 			}
@@ -3332,6 +3393,7 @@ export class SessionManager {
 		// A switch loading its new file leaves this sibling, not the session moved off (see #activeSwitch).
 		if (this.#activeSwitch) this.#activeSwitch.left = { id: this.#sessionId, file: to };
 		this.#expectedDiskSize = null;
+		this.#oversizedLines = new Set();
 		this.#durable = undefined;
 		this.#parentLeaseRefusedFile = undefined;
 		this.#fileIsCurrent = false;
@@ -3624,7 +3686,7 @@ export class SessionManager {
 			}
 		}
 		if (refused) return;
-		this.#recordPublish(body.stamp, body.bytes, target === this.#sessionFile);
+		this.#recordPublish(body.stamp, body.bytes, body.oversizedLines, target === this.#sessionFile);
 	}
 
 	#appendWriter(): SessionStorageWriter {
@@ -3701,8 +3763,14 @@ export class SessionManager {
 	 * entry array moves the durable frontier; one that also carries every later
 	 * change settles pending content and a latched failure.
 	 */
-	#recordPublish(stamp: SessionBodyStamp, bytes: number, atSessionFile = true): void {
+	#recordPublish(
+		stamp: SessionBodyStamp,
+		bytes: number,
+		oversizedLines: ReadonlySet<string>,
+		atSessionFile = true,
+	): void {
 		this.#expectedDiskSize = bytes;
+		this.#oversizedLines = new Set(oversizedLines);
 		SessionManager.#storeAccepted(this.#storage, this);
 		this.#parentLeaseRefusedFile = undefined;
 		if (!atSessionFile || stamp.generation !== this.#entriesGeneration) {
@@ -3815,9 +3883,11 @@ export class SessionManager {
 		const entryCount = entries.length;
 		const manager = this;
 		let bytes = 0;
+		let oversizedLines = new Set<string>();
 		const lines: Iterable<string> = {
 			*[Symbol.iterator]() {
 				bytes = 0;
+				oversizedLines = new Set();
 				let bytesSinceGc = 0;
 				for (const line of [titleLine, headerLine]) {
 					const lineBytes = Buffer.byteLength(line, "utf8");
@@ -3830,8 +3900,10 @@ export class SessionManager {
 				const fingerprint = manager.#archiveLineage ? new Bun.CryptoHasher("sha256") : undefined;
 				let contentBytes = 0;
 				for (let index = 0; index < entryCount; index++) {
-					const line = withLoopPhase("session.rewrite", () => manager.#lineFor(entries[index]!, mask, true));
+					const entry = entries[index]!;
+					const line = withLoopPhase("session.rewrite", () => manager.#lineFor(entry, mask, true));
 					const lineBytes = Buffer.byteLength(line, "utf8");
+					if (lineBytes > TRANSCRIPT_READ_CAP) oversizedLines.add(entry.id);
 					bytes += lineBytes;
 					bytesSinceGc += lineBytes;
 					if (fingerprint) {
@@ -3857,6 +3929,9 @@ export class SessionManager {
 			lines,
 			get bytes() {
 				return bytes;
+			},
+			get oversizedLines() {
+				return oversizedLines;
 			},
 			stamp,
 		};
@@ -3976,12 +4051,12 @@ export class SessionManager {
 				// the hot path onto the queued body.
 				this.#fileIsCurrent = false;
 				const generation = ++this.#deferredPublishGen;
-				const { bytes, stamp } = body;
+				const { bytes, oversizedLines, stamp } = body;
 				this.#confirmDeferredPublish(targetPath, generation, () => {
 					// The manager switched to another session since: this body
 					// says nothing about the current session's file.
 					if (targetPath !== this.#sessionFile && !this.#sessionFileRelocating) return;
-					this.#recordPublish(stamp, bytes, targetPath === this.#sessionFile);
+					this.#recordPublish(stamp, bytes, oversizedLines, targetPath === this.#sessionFile);
 					if (targetPath !== this.#sessionFile) return;
 					this.#fileIsCurrent = true;
 					this.#materializeBreadcrumb();
@@ -3995,7 +4070,7 @@ export class SessionManager {
 				});
 				return;
 			}
-			this.#recordPublish(body.stamp, body.bytes, targetPath === this.#sessionFile);
+			this.#recordPublish(body.stamp, body.bytes, body.oversizedLines, targetPath === this.#sessionFile);
 			// Only mark the manager current when writing the active session path.
 			// Mid-move writes update the live relocation path; `#sessionFile` is
 			// still the pre-repoint source until moveTo repoints it.
@@ -4167,6 +4242,7 @@ export class SessionManager {
 					// another writer's.
 					if (this.#atomicEntryBatch) {
 						this.#expectedDiskSize = body.bytes;
+						this.#oversizedLines = new Set(body.oversizedLines);
 						this.#durable = undefined;
 						throw error;
 					}
@@ -4174,14 +4250,14 @@ export class SessionManager {
 				if (this.#diskEpoch !== epoch) {
 					try {
 						if (await this.#bodyMatchesStorage(sessionFile, body)) {
-							this.#recordPublish(body.stamp, body.bytes);
+							this.#recordPublish(body.stamp, body.bytes, body.oversizedLines);
 						}
 					} catch {
 						// A superseding rewrite owns the durability record when its body cannot be read back.
 					}
 					return "skipped";
 				}
-				this.#recordPublish(body.stamp, body.bytes);
+				this.#recordPublish(body.stamp, body.bytes, body.oversizedLines);
 				if (this.#atomicRewriteDirty && this.#appendEntriesRecordedSince(sessionFile, body.stamp)) {
 					this.#atomicRewriteDirty = false;
 				}
@@ -4369,8 +4445,10 @@ export class SessionManager {
 				let to = from;
 				for (; to < end; to++) {
 					if (line === undefined) {
-						line = this.#lineFor(this.#entries[to]!);
+						const entry = this.#entries[to]!;
+						line = this.#lineFor(entry);
 						lineBytes = Buffer.byteLength(line, "utf8");
+						if (lineBytes > TRANSCRIPT_READ_CAP) this.#oversizedLines.add(entry.id);
 					}
 					if (bytes > 0 && bytes + lineBytes > SESSION_TAIL_APPEND_CHUNK_BYTES) break;
 					chunk += line;
@@ -4545,6 +4623,7 @@ export class SessionManager {
 		this.#clearDiskError();
 		this.#parentLeaseRefusedFile = undefined;
 		this.#expectedDiskSize = null;
+		this.#oversizedLines = new Set();
 		this.#archiveLineage = undefined;
 		this.#reconcileSessionDirForFallback();
 		if (options?.sessionDir && this.#persist) {
@@ -4907,6 +4986,7 @@ export class SessionManager {
 			archiveRestoreNotice: this.#archiveRestoreNotice(),
 			archiveLineage: this.#archiveLineage ? { ...this.#archiveLineage } : undefined,
 			expectedDiskSize: this.#expectedDiskSize,
+			oversizedLines: new Set(this.#oversizedLines),
 			onDisk: this.#fileIsCurrent,
 			needsRewrite: this.#rewriteRequired,
 			durable:
@@ -4951,6 +5031,7 @@ export class SessionManager {
 			clone.#setArchiveRestoreNotice(undefined);
 			clone.#archiveLineage = undefined;
 			clone.#expectedDiskSize = null;
+			clone.#oversizedLines = new Set();
 			clone.#fileIsCurrent = false;
 			clone.#rewriteRequired = false;
 			clone.#durable = undefined;
@@ -5006,6 +5087,7 @@ export class SessionManager {
 		this.#latchArchiveRestoreNotice(snapshot.archiveRestoreNotice);
 		this.#archiveLineage = snapshot.archiveLineage ? { ...snapshot.archiveLineage } : undefined;
 		this.#expectedDiskSize = snapshot.expectedDiskSize;
+		this.#oversizedLines = new Set(snapshot.oversizedLines);
 		this.#fileIsCurrent = snapshot.onDisk;
 		this.#rewriteRequired = snapshot.needsRewrite;
 		this.#forceFileCreation = snapshot.onDisk;
@@ -5206,10 +5288,12 @@ export class SessionManager {
 		// reapply it — otherwise the final rewrite would compare a stale size and
 		// reject an otherwise successful rollback.
 		const relocatedDiskSize = this.#expectedDiskSize;
+		const relocatedOversizedLines = this.#oversizedLines;
 		this.restoreState(snapshot);
 		// Persist the captured header so disk and memory agree after a fresh open.
 		if (this.#persist && this.#sessionFile) {
 			this.#expectedDiskSize = relocatedDiskSize;
+			this.#oversizedLines = relocatedOversizedLines;
 			this.#durable = undefined;
 			this.#forceFileCreation = true;
 			this.#rewriteRequired = true;
@@ -5497,6 +5581,11 @@ export class SessionManager {
 			 * session to a sibling, and that sibling is the session left.
 			 */
 			switched?: { left?: { id: string; file: string } };
+			/**
+			 * {@link open}'s choice of workspace: the cwd of the header it probed, and the session dir and launch
+			 * cwd it chose from. A transcript replaced since records its own, which then chooses.
+			 */
+			opened?: { probedCwd: string | undefined; sessionDir: string | undefined; initialCwd: string | undefined };
 		},
 	): Promise<void> {
 		if (!options?.appendsAwaited) await SessionManager.#pendingAppends.get(path.resolve(sessionFile));
@@ -5515,6 +5604,7 @@ export class SessionManager {
 		let loaded: LoadedTranscript;
 		let headerCwd: string | undefined;
 		let headerCwdEnterable = false;
+		let reprobedWorkspace: { cwd: string; sessionDir: string } | undefined;
 		try {
 			const recovery =
 				options?.recovery ?? (await SessionManager.#resolveSessionRecovery(requestedFile, this.#storage));
@@ -5547,11 +5637,26 @@ export class SessionManager {
 						`Cannot resume session "${resolvedSessionFile}": the session header is missing or malformed. The file was not modified.`,
 					);
 				}
+				// Another writer can replace the transcript between `open`'s header probe and this load, which reads
+				// it again: the workspace then comes from the header loaded here, by `open`'s own rule
+				// (#openWorkspace), so whether its cwd can be entered is read even when that cwd is this manager's.
+				const opened = options?.opened;
+				const reprobed = opened && loaded.header?.cwd !== opened.probedCwd ? opened : undefined;
 				headerCwd = loaded.header?.cwd ? path.resolve(loaded.header.cwd) : undefined;
 				headerCwdEnterable =
 					headerCwd !== undefined &&
-					headerCwd !== path.resolve(this.#cwd) &&
+					(reprobed !== undefined || headerCwd !== path.resolve(this.#cwd)) &&
 					(await directoryIsEnterable(headerCwd));
+				if (reprobed) {
+					reprobedWorkspace = await SessionManager.#openWorkspace(
+						loaded.header?.cwd,
+						headerCwdEnterable,
+						resolvedSessionFile,
+						reprobed.sessionDir,
+						reprobed.initialCwd,
+						this.#storage,
+					);
+				}
 				// Writes and recoveries during the load still belong to the outgoing transcript: settle them,
 				// including conflict recovery and claim-loss recovery, before any target state is adopted.
 				await this.#drainBeforeSwitch();
@@ -5576,6 +5681,10 @@ export class SessionManager {
 						restoreCommand: archiveRestoreCommand(restored.archivePath),
 					}
 				: undefined;
+		if (reprobedWorkspace) {
+			this.#cwd = reprobedWorkspace.cwd;
+			this.#sessionDir = path.resolve(reprobedWorkspace.sessionDir);
+		}
 		// `SessionManager.open` derived the session dir from the archive path.
 		// Follow the transcript home, or /new and /branch would write there.
 		if (restored && this.#sessionDir === path.dirname(requestedFile)) {
@@ -5626,7 +5735,7 @@ export class SessionManager {
 		// (extension UI, RPC) would otherwise track a directory the process
 		// cannot enter. Keep the current cwd so the session stays where the
 		// user already is.
-		if (headerCwdEnterable && headerCwd) {
+		if (headerCwdEnterable && headerCwd && headerCwd !== path.resolve(this.#cwd)) {
 			this.#cwd = headerCwd;
 			this.#sessionDir = path.dirname(resolvedSessionFile);
 			this.#fallbackRuntimeOnly = false;
@@ -5647,6 +5756,7 @@ export class SessionManager {
 			count: this.#entries.length,
 		};
 		this.#expectedDiskSize = sourceSize;
+		this.#oversizedLines = loaded.oversizedLines;
 		this.#additionalDirectories = header.additionalDirectories ?? [];
 		this.#titleUpdatedAt = titleSlot?.updatedAt ?? header.timestamp;
 		this.#hasTitleSlot = titleSlot !== undefined;
@@ -5815,6 +5925,18 @@ export class SessionManager {
 		const count = unindexed === undefined ? undefined : new UnindexedCount();
 		let sanitized = false;
 		let repairedUsage = 0;
+		// Ids of the entries whose line holds TRANSCRIPT_READ_CAP bytes or more, measured on each entry as read,
+		// before a migration changes it: no line of a file under the cap reaches it, so a smaller one is not measured.
+		const oversizedLines = new Set<string>();
+		let transcriptBytes = options.preloaded?.sourceSize ?? 0;
+		if (!options.preloaded) {
+			try {
+				transcriptBytes = this.#storage.statSync(filePath).size;
+			} catch {
+				// A missing path: the visit below applies the missing-file rules.
+			}
+		}
+		const measureLines = transcriptBytes >= TRANSCRIPT_READ_CAP;
 		// The entries live only in `intake`, emptied before this returns: an
 		// async function keeps its locals in a scope that its closures (and an
 		// engine call-site cache holding the last visitor) can keep alive, and
@@ -5866,6 +5988,9 @@ export class SessionManager {
 				}
 				// An entry with an id already contradicts a body without ids.
 				if (count?.add(raw) && unindexed) throw new SessionReadConflictError(filePath);
+				if (measureLines && raw.type !== "session" && typeof raw.id === "string" && isOversizedEntry(raw)) {
+					oversizedLines.add(raw.id);
+				}
 				migration.migrate(raw);
 				if (raw.type === "session" && fork) return;
 				const entry = raw as SessionEntry;
@@ -5954,6 +6079,7 @@ export class SessionManager {
 				migrated: migration?.needed ?? false,
 				sanitized,
 				repairedUsage,
+				oversizedLines,
 			};
 			intake.entries = [];
 			intake.index = new SessionEntryIndex();
@@ -6212,6 +6338,7 @@ export class SessionManager {
 		this.#refusedSessionSwitch = undefined;
 		this.#clearDiskError();
 		this.#expectedDiskSize = null;
+		this.#oversizedLines = new Set();
 		this.#fileIsCurrent = false;
 		this.#rewriteRequired = false;
 		this.#draftOnlySessionCleanupArmed = false;
@@ -6361,6 +6488,7 @@ export class SessionManager {
 		this.#sessionFile = path.join(this.#sessionDir, `${fileSafeTimestamp(timestamp)}_${this.#sessionId}.jsonl`);
 		this.#durable = undefined;
 		this.#expectedDiskSize = null;
+		this.#oversizedLines = new Set();
 		this.#durable = undefined;
 		this.#parentLeaseRefusedFile = undefined;
 		this.#header = {
@@ -6668,6 +6796,7 @@ export class SessionManager {
 				// publish against an absent file rather than a stale size.
 				if (sessionPathChanged && !sessionMoved) {
 					this.#expectedDiskSize = null;
+					this.#oversizedLines = new Set();
 					this.#durable = undefined;
 				}
 				if (sessionPathChanged) this.#parentLeaseRefusedFile = undefined;
@@ -7040,9 +7169,9 @@ export class SessionManager {
 	}
 
 	/**
-	 * The storage's {@link SessionStorage.waitForAppendAdmission}: settles once this process may queue more
-	 * transcript appends, or at once when `signal` fires. `undefined` when the storage never makes turns wait on
-	 * queued appends, so a caller has nothing to wait for.
+	 * The storage's {@link SessionStorage.waitForAppendAdmission}: settles once the storage may queue more
+	 * transcript appends, or at once when `signal` fires. `undefined` when there is nothing to await:
+	 * the storage admits more now, or never makes turns wait on queued appends.
 	 */
 	waitForAppendAdmission(signal?: AbortSignal): Promise<void> | undefined {
 		return this.#storage.waitForAppendAdmission?.(signal);
@@ -7447,7 +7576,7 @@ export class SessionManager {
 		this.#clearDiskError();
 		this.#fileIsCurrent = true;
 		this.#rewriteRequired = false;
-		this.#recordPublish(body.stamp, body.bytes);
+		this.#recordPublish(body.stamp, body.bytes, body.oversizedLines);
 		this.#unhold();
 	}
 
@@ -8642,11 +8771,16 @@ export class SessionManager {
 	 * holds (an elide pass passes a message's own `content`), so no entry
 	 * shares an object with the record.
 	 *
+	 * When a target's line, as this manager last loaded or wrote it, holds
+	 * {@link TRANSCRIPT_READ_CAP} bytes or more (a collab guest cannot fetch
+	 * it), the fields are set and the file is rewritten, as
+	 * {@link rewriteEntries} does, instead: a record would leave that line whole.
+	 *
 	 * Rejects before changing anything when a patch names an entry this
 	 * session lacks or a field that entry's kind does not have. A failed write
 	 * does not reject: like every append, it reaches the persistence-error
 	 * observers, the fields stay set, and the next successful write lands them.
-	 * Resolves once pending writes, the record's included, have settled.
+	 * Resolves once pending writes, the record's or the rewrite's included, have settled.
 	 */
 	async patchEntries(patches: readonly EntryPatch[]): Promise<void> {
 		if (patches.length === 0) return;
@@ -8659,10 +8793,13 @@ export class SessionManager {
 			return { target, patch };
 		});
 		for (const { target, patch } of changes) setPatchedFields(target, patch);
-		this.#bodyRevision++;
-		this.appendCustomEntry(ENTRY_PATCH_CUSTOM_TYPE, data);
+		const rewrite = patches.some(patch => this.#oversizedLines.has(patch.entryId));
+		if (!rewrite) {
+			this.#bodyRevision++;
+			this.appendCustomEntry(ENTRY_PATCH_CUSTOM_TYPE, data);
+		}
 		try {
-			await this.flush();
+			await (rewrite ? this.rewriteEntries() : this.flush());
 		} catch (error) {
 			this.#noteDiskFailure(error);
 		}
@@ -9107,13 +9244,23 @@ export class SessionManager {
 	 * tier or sampling changes. A subtree that may carry content stays off-branch.
 	 * The discard only appends, so it survives while full rewrites fail.
 	 *
-	 * The discarded entry stays off-branch, preserving its billed usage.
+	 * The discarded entry stays in the journal off-branch, so a discarded
+	 * assistant turn keeps its billed usage: session totals and `omp stats`
+	 * count every entry. Its line on disk is the one written when it was
+	 * appended, so the marker also records the turn's `errorMessage`: a retry
+	 * cap sets it on the in-memory message after that append.
 	 */
 	async discardEntryDurably(entryId: string): Promise<void> {
 		const entry = this.#index.get(entryId);
 		if (!entry) return;
 		const children = this.#index.childrenOf(entryId);
-		this.branchWithSummary(entry.parentId, "", { kind: DISCARDED_ENTRY_BRANCH_MARKER, discardedEntryId: entryId });
+		const errorMessage =
+			entry.type === "message" && entry.message.role === "assistant" ? entry.message.errorMessage : undefined;
+		this.branchWithSummary(entry.parentId, "", {
+			kind: DISCARDED_ENTRY_BRANCH_MARKER,
+			discardedEntryId: entryId,
+			...(errorMessage === undefined ? {} : { errorMessage }),
+		});
 		if (children.every(child => child.type === "service_tier_change" || child.type === "sampling_change")) {
 			for (const child of children) {
 				if (child.type === "service_tier_change") this.appendServiceTierChange(child.serviceTier);
@@ -9308,6 +9455,7 @@ export class SessionManager {
 			};
 		}
 		this.#expectedDiskSize = null;
+		this.#oversizedLines = new Set();
 		this.#rewriteSynchronously();
 		carryRetainPosition(this, sourceEntries);
 		this.#rememberBreadcrumb(this.#cwd, newSessionFile);
@@ -9392,7 +9540,7 @@ export class SessionManager {
 					await manager.close();
 					return { status: "owned-elsewhere" };
 				}
-				manager.#recordPublish(body.stamp, body.bytes);
+				manager.#recordPublish(body.stamp, body.bytes, body.oversizedLines);
 				manager.#fileIsCurrent = true;
 				manager.#forceFileCreation = true;
 				if (!storage.claimSession && (await manager.#anotherSessionNamesThisId())) {
@@ -9685,24 +9833,18 @@ export class SessionManager {
 			);
 			probed = { header: loaded.entries[0] as SessionHeader | undefined, loaded };
 		}
-		const header = probed.header;
-		// Resume into the session's recorded cwd only when it is verifiably
-		// accessible. A deleted or permission-blocked (macOS TCC denial) project
-		// dir would make the constructor's #cwd — and the `setProjectDir` chdir
-		// interactive mode runs next — fail, so fall back to the launch cwd and
-		// anchor /new and /branch there too, keeping the resumed session where
-		// the user already is.
-		const recordedCwd = header?.cwd;
-		const recordedCwdUsable = !!recordedCwd && (await directoryIsEnterable(recordedCwd));
-		const cwd = recordedCwdUsable ? recordedCwd : (options?.initialCwd ?? getProjectDir());
-		const dir =
-			sessionDir ??
-			(recordedCwd && !recordedCwdUsable
-				? await SessionManager.getDefaultSessionDirAsync(cwd, undefined, storage)
-				: path.dirname(path.resolve(loadPath)));
+		const probedCwd = probed.header?.cwd;
+		const workspace = await SessionManager.#openWorkspace(
+			probedCwd,
+			!!probedCwd && (await directoryIsEnterable(probedCwd)),
+			loadPath,
+			sessionDir,
+			options?.initialCwd,
+			storage,
+		);
 		const manager = new SessionManager(
-			cwd,
-			dir,
+			workspace.cwd,
+			workspace.sessionDir,
 			true,
 			storage,
 			sessionDir === undefined ? [] : undefined,
@@ -9727,11 +9869,39 @@ export class SessionManager {
 			newSession: { parentSession: options?.parentSession, forkTrigger: options?.forkTrigger },
 			preloaded,
 			appendsAwaited: true,
+			opened: { probedCwd, sessionDir, initialCwd: options?.initialCwd },
 		});
 		// A finished async call can stay referenced by an engine cache; drop the
 		// probe's copy of the entries so it cannot outlive the manager's.
 		if (probed.loaded) probed.loaded.entries = [];
 		return manager;
+	}
+
+	/**
+	 * The cwd and session dir {@link open} resumes a session in whose header records `recordedCwd`: that
+	 * cwd only when `recordedCwdUsable`, the caller's check that it is verifiably accessible. A deleted
+	 * or permission-blocked (macOS TCC denial) project dir would make the constructor's #cwd — and the
+	 * `setProjectDir` chdir interactive mode runs next — fail, so fall back to `initialCwd` (the launch
+	 * cwd by default) and anchor /new and /branch there too, keeping the resumed session where the user
+	 * already is. `sessionDir` when given, else the parent of `loadPath`, the file the session loads from.
+	 */
+	static async #openWorkspace(
+		recordedCwd: string | undefined,
+		recordedCwdUsable: boolean,
+		loadPath: string,
+		sessionDir: string | undefined,
+		initialCwd: string | undefined,
+		storage: SessionStorage,
+	): Promise<{ cwd: string; sessionDir: string }> {
+		const cwd = recordedCwd && recordedCwdUsable ? recordedCwd : (initialCwd ?? getProjectDir());
+		return {
+			cwd,
+			sessionDir:
+				sessionDir ??
+				(recordedCwd && !recordedCwdUsable
+					? await SessionManager.getDefaultSessionDirAsync(cwd, undefined, storage)
+					: path.dirname(path.resolve(loadPath))),
+		};
 	}
 
 	/**

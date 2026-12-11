@@ -39,7 +39,13 @@ import {
 } from "./session-entries";
 import { migrateToCurrentVersion } from "./session-migrations";
 import { imageAt, isPersistenceTruncatedString, resolvedImageSiteOf } from "./session-persistence";
-import { defaultSessionStorage, FileSessionStorage, retryRacedRead, type SessionStorage } from "./session-storage";
+import {
+	defaultSessionStorage,
+	FileSessionStorage,
+	retryRacedRead,
+	SessionReadConflictError,
+	type SessionStorage,
+} from "./session-storage";
 import { enotdir } from "./session-storage-errors";
 import {
 	readSessionHeaderPrefix,
@@ -588,7 +594,12 @@ export function visitEntriesFromChunksSync(
 	return parser.titleSlot;
 }
 
-/** The ≥8MiB streaming load (works on any size), of `filePath` or of `options.chunks`. */
+/**
+ * The ≥8MiB streaming load (works on any size), of `filePath` or of `options.chunks`.
+ * ENOENT after bytes were read means a delete or replacement cut the read
+ * short: it raises `SessionReadConflictError`, which {@link loadSessionFile}
+ * answers by reading again from the start, never returning the prefix read.
+ */
 export async function loadEntriesFromFileStream(
 	filePath: string,
 	options?: Pick<LoadSessionOptions, "throwIfMissing" | "digest" | "contentSnapshotBytes"> &
@@ -600,26 +611,32 @@ export async function loadEntriesFromFileStream(
 	const hasher = options?.digest ? new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM) : undefined;
 	const fingerprint =
 		options?.contentSnapshotBytes === undefined ? undefined : new SessionContentHasher(options.contentSnapshotBytes);
-	const titleSlot = await visitEntriesFromFileStream(
-		filePath,
-		entry => {
-			entries.push(entry);
-		},
-		{
-			onMalformedRecord: () => {
-				malformedRecords++;
+	let titleSlot: SessionTitleUpdate | undefined;
+	try {
+		titleSlot = await visitEntriesFromFileStream(
+			filePath,
+			entry => {
+				entries.push(entry);
 			},
-			throwIfMissing: options?.throwIfMissing,
-			chunks: options?.chunks,
-			// Exactly the bytes parsed, before title folding, migrations or blob resolution.
-			onChunk: chunk => {
-				bytesConsumed += chunk.byteLength;
-				hasher?.update(chunk);
-				fingerprint?.update(chunk);
+			{
+				onMalformedRecord: () => {
+					malformedRecords++;
+				},
+				throwIfMissing: true,
+				chunks: options?.chunks,
+				// Exactly the bytes parsed, before title folding, migrations or blob resolution.
+				onChunk: chunk => {
+					bytesConsumed += chunk.byteLength;
+					hasher?.update(chunk);
+					fingerprint?.update(chunk);
+				},
+				storage: options?.storage,
 			},
-			storage: options?.storage,
-		},
-	);
+		);
+	} catch (err) {
+		if (bytesConsumed > 0 && isEnoent(err)) throw new SessionReadConflictError(filePath);
+		if (options?.throwIfMissing || !isEnoent(err)) throw err;
+	}
 	return {
 		entries,
 		titleSlot,
@@ -684,8 +701,11 @@ async function loadWithKnownSize(
 		(options?.contentSnapshotBytes !== undefined && storage instanceof FileSessionStorage)
 	) {
 		// A full rewrite or delete raced the stream (another process, or this one's queued writes, which
-		// reads do not wait for): stream it again from its start, never as one whole-text read.
-		const loaded = await retryRacedRead(() => loadEntriesFromFileStream(filePath, { ...options, storage }));
+		// reads do not wait for): stream it again from its start, never as one whole-text read. A path an
+		// attempt finds missing throws ENOENT, so loadSessionFile applies the caller's missing-file policy.
+		const loaded = await retryRacedRead(() =>
+			loadEntriesFromFileStream(filePath, { ...options, throwIfMissing: true, storage }),
+		);
 		const sourceSize = loaded.sourceSize ?? 0;
 		return { loaded: loaded.invalidHeader ? { ...loaded, entries: [] } : loaded, sourceSize };
 	}

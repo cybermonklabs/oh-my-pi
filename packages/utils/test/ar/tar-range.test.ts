@@ -3,7 +3,7 @@ import { ArchiveError } from "../../src/ar/error";
 import { DEFAULT_ARCHIVE_LIMITS } from "../../src/ar/limits";
 import { openArchive } from "../../src/ar/open";
 import { ArchiveReader } from "../../src/ar/reader";
-import type { ByteSource } from "../../src/ar/source";
+import { type ByteSource, STREAM_CHUNK_SIZE } from "../../src/ar/source";
 import { encodeTar, readTar } from "../../src/ar/tar";
 import { countingSource, expectLimitFailures, indexWith } from "../helpers/uutils1-archive";
 import { arFixture as fixture } from "./fixtures";
@@ -42,6 +42,24 @@ describe("plain tar range reads", () => {
 		const beforeOversizedRead = source.reads.length;
 		await expect(archive.readFile("large.bin")).rejects.toThrow("too large to extract");
 		expect(source.reads.length).toBe(beforeOversizedRead);
+	});
+
+	test("refuses an oversized member through readFileChunks as over maxMemberSize, before reading it", async () => {
+		const bytes = await encodeTar([["large.bin", new Uint8Array(8192)]]);
+		const source = countingSource(bytes);
+		// Indexing checks only the size field; the reader's lowered member limit refuses the member when it is read.
+		const entries = await readTar(source, { limits: { ...DEFAULT_ARCHIVE_LIMITS, maxInMemorySize: 1024 } });
+		const archive = new ArchiveReader("tar", entries, { ...DEFAULT_ARCHIVE_LIMITS, maxMemberSize: 4096 });
+		source.reads.length = 0;
+		// Plain tar reads the member 1 MiB at a time, so memory is not what refuses it.
+		await expect(archive.readFileChunks("large.bin").next()).rejects.toThrow(
+			/^Archive member 'large\.bin' exceeds the member size limit \(8\.0KB > 4\.0KB\)$/,
+		);
+		// `readFile` holds the member whole, so its refusal still says so.
+		await expect(archive.readFile("large.bin")).rejects.toThrow(
+			/^Archive member 'large\.bin' is too large to extract in memory \(8\.0KB > 4\.0KB limit\)$/,
+		);
+		expect(source.reads).toEqual([]);
 	});
 
 	test("opens a plain tar above a lowered in-memory limit through the public API", async () => {
@@ -92,6 +110,29 @@ describe("plain tar range reads", () => {
 		);
 		shortReads = true;
 		await expect(new ArchiveReader("tar", entries).readFile("hello.txt")).rejects.toThrow("truncated");
+	});
+
+	// If this regresses, a ByteSource that returns one range a byte short and the next a byte long
+	// passes a chunked member read because the lengths still add up: the member's bytes come out
+	// shifted, and a chunk can pass its 1 MiB bound.
+	test("rejects a chunked member read whose ranges are each the wrong length, though their total is right", async () => {
+		const payload = new Uint8Array(STREAM_CHUNK_SIZE + 10).map((_, index) => index % 251);
+		const bytes = await encodeTar([["data.bin", payload]]);
+		let misread = false;
+		const source: ByteSource = {
+			size: bytes.byteLength,
+			async read(start, end) {
+				if (!misread) return bytes.subarray(start, end);
+				// The first range a byte short; the next a byte long, from a byte before it starts.
+				return end - start === STREAM_CHUNK_SIZE ? bytes.subarray(start, end - 1) : bytes.subarray(start - 1, end);
+			},
+		};
+		const entries = await readTar(source, { limits: DEFAULT_ARCHIVE_LIMITS });
+		misread = true;
+
+		await expect(Array.fromAsync(new ArchiveReader("tar", entries).readFileChunks("data.bin"))).rejects.toThrow(
+			"Archive member 'data.bin' is truncated",
+		);
 	});
 
 	test("keeps corrupt-header, entry, path, and metadata limits on the ranged path", async () => {

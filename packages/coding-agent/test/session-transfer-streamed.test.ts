@@ -17,7 +17,7 @@ import {
 	unpackSession,
 } from "@oh-my-pi/pi-coding-agent/session/session-transfer";
 import { formatBytes, getBlobsDir, getConfigRootDir, setAgentDir, VERSION } from "@oh-my-pi/pi-utils";
-import { ArchiveReader, encodeArchive, readArchiveEntries, writeArchive } from "@oh-my-pi/pi-utils/ar";
+import { ArchiveReader, encodeArchive, openArchive, readArchiveEntries, writeArchive } from "@oh-my-pi/pi-utils/ar";
 import type { BunFile } from "bun";
 import { makeAssistantMessage } from "./session-manager/helpers";
 
@@ -123,11 +123,21 @@ function header(cwd: string): SessionHeader {
 	return { type: "session", version: CURRENT_SESSION_VERSION, id: SESSION_ID, timestamp: TIMESTAMP, cwd };
 }
 
-/** A ustar header for the file member `name` declaring `size` bytes: the writer's header of an empty member, its size and checksum rewritten. */
-async function tarHeaderDeclaring(name: string, size: number): Promise<Uint8Array> {
+/**
+ * A ustar header for the member `name` declaring `size` bytes: the writer's header of an empty member, its name,
+ * size and checksum rewritten; with `linkTarget`, a symlink to it.
+ */
+async function tarHeaderDeclaring(name: string, size: number, linkTarget?: string): Promise<Uint8Array> {
 	const encoder = new TextEncoder();
-	const header = (await encodeArchive("tar", [[name, ""]])).slice(0, 512);
+	// A name of one segment: a nested name would put its parent directories' headers first.
+	const header = (await encodeArchive("tar", [["placeholder", ""]])).slice(0, 512);
+	header.fill(0, 0, 100);
+	header.set(encoder.encode(name), 0);
 	header.set(encoder.encode(`${size.toString(8).padStart(11, "0")}\0`), 124);
+	if (linkTarget !== undefined) {
+		header.set(encoder.encode("2"), 156);
+		header.set(encoder.encode(linkTarget), 157);
+	}
 	header.fill(0x20, 148, 156);
 	const checksum = header.reduce((sum, byte) => sum + byte, 0);
 	header.set(encoder.encode(`${checksum.toString(8).padStart(6, "0")}\0 `), 148);
@@ -394,6 +404,45 @@ describe("omp session pack/unpack of a long session", () => {
 		expect(await findSessionFiles(SESSION_ID)).toEqual([]);
 	});
 
+	it("refuses an archive whose members total more than 2 GiB once a directory symlink is followed, before staging any member", async () => {
+		// `artifacts/alias` links to `artifacts/real`, so the 1-byte record `artifacts/alias/big.bin` is read
+		// as `artifacts/real/big.bin`: the headers declare 1.2 GiB and 1 byte, staging would write 2.4 GiB.
+		const memberSize = Math.round(1.2 * 1024 ** 3);
+		const archive = path.join(root, "aliased.tar");
+		const file = await fsp.open(archive, "w");
+		try {
+			let offset = 0;
+			for (const [block, paddedSize] of [
+				[await tarHeaderDeclaring("artifacts/real/big.bin", memberSize), Math.ceil(memberSize / 512) * 512],
+				[await tarHeaderDeclaring("artifacts/alias", 0, "real"), 0],
+				[await tarHeaderDeclaring("artifacts/alias/big.bin", 1), 512],
+			] as const) {
+				await file.write(block, 0, 512, offset);
+				offset += 512 + paddedSize;
+			}
+			// Sparse: only the headers hold bytes; the end-of-archive blocks are zeros.
+			await file.truncate(offset + 1024);
+		} finally {
+			await file.close();
+		}
+		// The case holds only when the raw sizes stay under the limit and the alias resolves to the large member.
+		const index = await openArchive({ path: archive, format: "tar" }, { limits: { maxMemberSize: 2 * 1024 ** 3 } });
+		const files = [...index.indexEntries()].filter(entry => !entry.isDirectory);
+		expect(files.reduce((sum, entry) => sum + entry.size, 0)).toBe(memberSize + 1);
+		expect(index.getNode("artifacts/alias/big.bin")?.size).toBe(memberSize);
+
+		setAgentDir(agentB);
+		// Staging a member is the failure this case guards against: refuse it at once instead of writing 2.4 GiB.
+		const memberReads = vi.spyOn(ArchiveReader.prototype, "readFileChunks").mockImplementation(() => {
+			throw new Error("A member was staged before the archive's size was checked");
+		});
+		await expect(unpackSession(archive, { cwd: cwdB })).rejects.toThrow(
+			`Bad session archive ${archive}: Archive is too large to read in memory (${formatBytes(2 * memberSize)} > ${formatBytes(2 * 1024 ** 3)} limit)`,
+		);
+		expect(memberReads).not.toHaveBeenCalled();
+		expect(await findSessionFiles(SESSION_ID)).toEqual([]);
+	}, 30_000);
+
 	it("refuses a blob member whose bytes do not match its name, before anything reaches the blob store or a session directory", async () => {
 		const named = Buffer.from("the image the member's name promises");
 		const carried = Buffer.from("other bytes in its place");
@@ -442,15 +491,16 @@ describe("omp session pack/unpack of a long session", () => {
 				artifact,
 				`${JSON.stringify({ type: "session", id: "sub", cwd: "/x" })}\n${JSON.stringify({ image: `${REF_PREFIX}${scanned}` })}\n`,
 			);
-			// The other writer acts once the scan has named every blob: the pack then asks the store for each.
-			const sizeSync = BlobStore.prototype.sizeSync;
+			// The other writer acts once the scan has named every blob: the pack then asks the store for each
+			// one's size (`BlobStore.size`), after the transcripts are written and before the blobs are.
+			const size = BlobStore.prototype.size;
 			let raced = false;
-			vi.spyOn(BlobStore.prototype, "sizeSync").mockImplementation(function (this: BlobStore, hash: string) {
+			vi.spyOn(BlobStore.prototype, "size").mockImplementation(function (this: BlobStore, hash: string) {
 				if (!raced) {
 					raced = true;
 					write(artifact, scanned, added);
 				}
-				return sizeSync.call(this, hash);
+				return size.call(this, hash);
 			});
 
 			const archive = path.join(root, "out", "session.tar");

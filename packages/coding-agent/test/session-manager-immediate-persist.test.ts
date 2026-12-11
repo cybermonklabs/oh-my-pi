@@ -78,6 +78,51 @@ function createFileSession(storage?: FileSessionStorage) {
 	return { cwd, sessionDir, manager, sessionFile };
 }
 
+/**
+ * Count synchronous node:fs writes into the file with `ino`. Staging writes
+ * into a replacement inode do not count; the caller checks the inode too.
+ */
+async function bytesWrittenInto(ino: number, action: () => Promise<void>): Promise<number> {
+	let bytes = 0;
+	const targetsFile = (target: fs.PathOrFileDescriptor): boolean => {
+		try {
+			return (typeof target === "number" ? fs.fstatSync(target) : fs.statSync(target)).ino === ino;
+		} catch {
+			return false;
+		}
+	};
+	const writeSync = fs.writeSync as (fd: number, ...rest: unknown[]) => number;
+	const { writevSync, writeFileSync, appendFileSync } = fs;
+	const spies = [
+		spyOn(fs, "writeSync").mockImplementation((fd: number, ...rest: unknown[]) => {
+			const counted = targetsFile(fd);
+			const written = writeSync(fd, ...rest);
+			if (counted) bytes += written;
+			return written;
+		}),
+		spyOn(fs, "writevSync").mockImplementation((fd, buffers, position) => {
+			const counted = targetsFile(fd);
+			const written = writevSync(fd, buffers, position);
+			if (counted) bytes += written;
+			return written;
+		}),
+		spyOn(fs, "writeFileSync").mockImplementation((file, data, options) => {
+			if (targetsFile(file)) bytes += typeof data === "string" ? Buffer.byteLength(data) : data.byteLength;
+			writeFileSync(file, data, options);
+		}),
+		spyOn(fs, "appendFileSync").mockImplementation((file, data, options) => {
+			if (targetsFile(file)) bytes += typeof data === "string" ? Buffer.byteLength(data) : data.byteLength;
+			appendFileSync(file, data, options);
+		}),
+	];
+	try {
+		await action();
+	} finally {
+		for (const spy of spies) spy.mockRestore();
+	}
+	return bytes;
+}
+
 describe("SessionManager JSONL software-crash durability", () => {
 	it("puts completed entries on disk before append returns, so a crash snapshot reopens them", async () => {
 		const { cwd, manager, sessionFile } = createFileSession();
@@ -257,8 +302,15 @@ describe("SessionManager JSONL software-crash durability", () => {
 			const discardedId = manager.appendMessage(discarded);
 			const childId = appendChildren(manager);
 			const usageBefore = manager.getUsageStatistics();
-			await manager.discardEntryDurably(discardedId);
+			await manager.flush();
+			const bytesBefore = fs.readFileSync(sessionFile, "utf8");
+			const { ino: inodeBefore, size: sizeBefore } = fs.statSync(sessionFile);
+			const bytesWritten = await bytesWrittenInto(inodeBefore, () => manager.discardEntryDurably(discardedId));
+			// A staged replacement changes the inode; an in-place rewrite writes more bytes than the file gains.
+			expect(fs.statSync(sessionFile).ino).toBe(inodeBefore);
+			expect(bytesWritten).toBe(fs.statSync(sessionFile).size - sizeBefore);
 			await manager.close();
+			expect(fs.readFileSync(sessionFile, "utf8").slice(0, bytesBefore.length)).toBe(bytesBefore);
 			const reloaded = await SessionManager.open(sessionFile, sessionDir);
 			const branch = reloaded.getBranch();
 			const marker = {
@@ -269,7 +321,7 @@ describe("SessionManager JSONL software-crash durability", () => {
 			return { reloaded, branch, priorId, discarded, discardedId, childId, usageBefore, marker };
 		}
 
-		it("carries metadata children onto the new branch and keeps billed usage", async () => {
+		it("appends instead of rewriting, carrying metadata children onto the new branch and keeping billed usage", async () => {
 			const r = await discardAfter(manager => manager.appendServiceTierChange(null));
 			expect(r.branch.some(entry => entry.id === r.discardedId || entry.id === r.childId)).toBe(false);
 			expect(r.branch.some(entry => entry.type === "model_usage")).toBe(false);

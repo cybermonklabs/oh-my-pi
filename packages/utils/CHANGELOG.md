@@ -14,7 +14,7 @@
 - Added `ArchiveReader.readFileChunks` to read an archive member in bounded chunks; plain tar files on disk yield reads of at most 1 MiB
 - Added `readByteSourceChunks` to read a byte range of a `ByteSource` as reads of at most 1 MiB
 - Added the optional `MemberSource.chunks` so a format can serve a member in bounded chunks, and `chunksOrWhole` to read a source through it or, without it, as one chunk
-- Added `writeChunksToFile` to write an async iterable of byte chunks to a file one awaited write at a time
+- Added `writeChunksToFile` to write an async iterable of byte chunks to a file one awaited write at a time; it creates missing parent directories and empties an existing file first
 - Added `tryAcquireFileLockUnlessHeld`, which on Linux answers `null` at once from a probe while another holder owns the lease, for a caller that tries again later
 - Added `stringifyDeepJson`, `JSON.stringify` that also serializes a value nested deeper than the engine's recursion allows, and `stringifyJsonIteratively`, the explicit-stack writer it falls back to on that `RangeError`, which gives `JSON.stringify`'s bytes
 - Added `isStringList()`, a type guard for an array whose every item is a string
@@ -33,6 +33,7 @@
 - Added `headerRetryAfterMs` to `RetryHintOptions`: `extractRetryHint` merges an already parsed response-header delay with the body's signals, longest first ([#17656](https://github.com/can1357/oh-my-pi/pull/17656) by [@sjawhar](https://github.com/sjawhar))
 - Added `@oh-my-pi/pi-utils/event-loop-slice` (`sliceExpired`, `nextSlice`, `mapInSlices`, `runInSlices`, `runToCompletion`, `parseJsonBytesInSlices`, `readJsonInSlices`) for CPU-bound background work that must give the event loop a turn after each 10 ms slice; concurrent passes share the budget and take it in turn, one pass through the event loop holds at most one slice, and a fetched JSON payload is decoded and parsed in slices of its own
 - Added `WeakValueMap`, a map that holds its values weakly, so holders of one large derived value share one copy and the map keeps none alive ([#21576](https://github.com/can1357/oh-my-pi/pull/21576) by [@sjawhar](https://github.com/sjawhar))
+- Added `readFileRange(handle, start, end)`, which reads a byte range of an open file by position, so every read sees the file the handle opened
 
 ### Changed
 
@@ -40,6 +41,10 @@
 
 ### Fixed
 
+- `readByteSourceChunks` rejects a reversed, negative or non-integer range with an `ArchiveError` before any read, instead of yielding nothing, and a chunked read of a plain tar member holds each range to its own length, so a source that returns one range short and the next one long fails the read instead of yielding shifted bytes
+- `writeTarArchive` holds a `Blob` member's stream and padding to the size its header records, so a file that grows or shrinks while it is packed fails the write instead of being written under a header with its old size; it also takes an async iterable of members, each taken once the one before it is written
+- `ArchiveReader.readFileChunks` refuses a member over `maxMemberSize` naming the member size limit, not memory, since a chunked read never holds the member whole
+- Fixed `writeChunksToFile` leaving the tail of a longer existing file after the chunks it wrote
 - Process-group cancellation escalates to SIGKILL even if the group leader exits before its descendants.
 - Process waits report an unusable retained Windows handle when descendant cleanup fails after the root exits.
 - Process-tree cancellation escalates owned Unix groups after their leader exits and reports unusable Windows handles when descendants still hold output pipes.

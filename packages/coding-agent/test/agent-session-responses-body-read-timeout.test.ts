@@ -15,6 +15,7 @@ import {
 	type SessionStorage,
 	type SessionStorageWriter,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { withTimeout } from "@oh-my-pi/pi-utils";
 import { assistantMessage, stubTool, useSessionHarness } from "./helpers/agent-session-9";
 
 const NATIVE_REPLAY_BULK = "NATIVE_REPLAY_BULK_SENTINEL ".repeat(1000);
@@ -411,32 +412,40 @@ describe("AgentSession Responses request-body timeout recovery", () => {
 		const recordStarted = Promise.withResolvers<void>();
 		const releaseRecord = Promise.withResolvers<void>();
 		const originalPatch = harness.sessionManager.patchEntries.bind(harness.sessionManager);
-		vi.spyOn(harness.sessionManager, "patchEntries")
+		const patchEntries = vi
+			.spyOn(harness.sessionManager, "patchEntries")
 			.mockImplementationOnce(async patches => {
 				recordStarted.resolve();
 				await releaseRecord.promise;
 				await originalPatch(patches);
 			})
 			.mockImplementation(originalPatch);
-		const firstPrompt = harness.prompt();
-		await recordStarted.promise;
-		const abort = harness.session.abort({ reason: "negative-test-abort-during-rewrite" });
-		releaseRecord.resolve();
-		await abort;
-		await firstPrompt;
+		try {
+			const firstPrompt = harness.prompt();
+			// Below the test's timeout: a write that never starts fails here and names itself.
+			await withTimeout(recordStarted.promise, 10_000, "the elision's record write never started");
+			const abort = harness.session.abort({ reason: "negative-test-abort-during-rewrite" });
+			releaseRecord.resolve();
+			await abort;
+			await firstPrompt;
 
-		const active = JSON.stringify(harness.session.agent.state.messages);
-		expect(active).toMatch(ARTIFACT_REF);
-		expect(active).not.toContain("historical tool result");
-		expect(active).toContain("historical fenced context");
-		const reloaded = await SessionManager.open(harness.sessionManager.getSessionFile()!, base.dir.path());
-		base.defer(() => reloaded.close());
-		expect(JSON.stringify(reloaded.getBranch())).toMatch(ARTIFACT_REF);
+			const active = JSON.stringify(harness.session.agent.state.messages);
+			expect(active).toMatch(ARTIFACT_REF);
+			expect(active).not.toContain("historical tool result");
+			expect(active).toContain("historical fenced context");
+			const reloaded = await SessionManager.open(harness.sessionManager.getSessionFile()!, base.dir.path());
+			base.defer(() => reloaded.close());
+			expect(JSON.stringify(reloaded.getBranch())).toMatch(ARTIFACT_REF);
 
-		await harness.prompt("next");
-		expect(shaken(harness)).toEqual([false, true]);
-		expect(harness.requests[1]).toContain("historical fenced context");
-		expect(harness.requests[1]).not.toContain("historical tool result");
-		expectRecovered(harness);
-	});
+			await harness.prompt("next");
+			expect(shaken(harness)).toEqual([false, true]);
+			expect(harness.requests[1]).toContain("historical fenced context");
+			expect(harness.requests[1]).not.toContain("historical tool result");
+			expectRecovered(harness);
+		} finally {
+			// An assertion or a timeout before the release must not leave the write blocked through teardown.
+			releaseRecord.resolve();
+			patchEntries.mockRestore();
+		}
+	}, 30_000);
 });

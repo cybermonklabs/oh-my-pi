@@ -184,10 +184,16 @@ describe("YieldQueue", () => {
 		staleCommit();
 		await first;
 
-		const later = queue.enqueueWithReceipt("items", { id: "later" });
+		let laterDelivered = false;
+		const later = queue.enqueueWithReceipt("items", { id: "later" }).then(() => {
+			laterDelivered = true;
+		});
 		expect(queue.drainLazy()[0]!()).toBe(shared);
 		staleCommit();
 		shared[ASIDE_MESSAGE_COMMIT]?.();
+		// The later delivery's own commit settles its receipt at once, not after a timeout.
+		await Promise.resolve();
+		expect(laterDelivered).toBe(true);
 		await later;
 	});
 });
