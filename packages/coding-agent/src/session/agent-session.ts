@@ -10949,6 +10949,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#queuedMessageCohorts = new WeakMap();
 	}
 
+	#releaseWithheldFor(origin: InputOrigin | undefined, automaticWithoutOrigin: boolean): void {
+		if (releasesWithheldInput(origin, automaticWithoutOrigin)) this.#releaseWithheldQueuedMessages();
+	}
+
 	/**
 	 * Withdraws the automatic-delivery eligibility of the captured batch as the refusal
 	 * is accepted, before the batch goes back to its queue and before any queue or settle notification: no run, drain or
@@ -13016,7 +13020,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		try {
 			const queued = this.hasInterruptibleInput;
-			if (queued && releasesWithheldInput(options?.origin, false)) this.#releaseWithheldQueuedMessages();
+			if (queued) this.#releaseWithheldFor(options?.origin, false);
 			await this.abort({ reason: USER_INTERRUPT_LABEL, deliverQueuedMessages: queued });
 			// Interrupt-and-send: the abort's own drain resumes the run with the queued input.
 			if (queued) return;
@@ -13064,7 +13068,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#resetPromptMaintenanceState();
 			// A person's continue releases withheld input; an inside continuation only retries its own work.
 			this.#allowQueuedMessageDrainRetry();
-			if (releasesWithheldInput(origin, false)) this.#releaseWithheldQueuedMessages();
+			this.#releaseWithheldFor(origin, false);
 			this.#scheduleAgentContinue({ source: "manual-continue", turnRecords: [prompt], refusalEndsRun: true });
 			onScheduled?.();
 			await this.#waitForPostPromptRecovery();
@@ -13723,7 +13727,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A custom prompt from outside the session (a person's skill command) is an explicit request: the input a
 		// refusal withheld goes with its run. One with no origin is the session's or an extension's own, whatever its
 		// attribution, and leaves that input withheld.
-		if (releasesWithheldInput(options?.origin, true)) this.#releaseWithheldQueuedMessages();
+		this.#releaseWithheldFor(options?.origin, true);
 		const dispatchResult = await this.#promptWithMessage(preparedMessage, textContent, {
 			...options,
 			followUpBatch: followUps,
@@ -15152,7 +15156,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#allowQueuedMessageDrainRetry();
 		// Synthetic input releases what a refusal withheld only when it comes from outside the session (a person's
 		// plan approval or kickoff); a reminder or notice with no origin is automatic.
-		if (releasesWithheldInput(options.origin, true)) this.#releaseWithheldQueuedMessages();
+		this.#releaseWithheldFor(options.origin, true);
 		if (imageDescriptionNotice) this.agent.followUp(imageDescriptionNotice);
 		const directive: AgentMessage = {
 			role: "developer",
@@ -16123,7 +16127,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// its own if that run ends before taking it.
 			if (this.#sessionGeneration === sessionGeneration && this.agent.state.isStreaming) {
 				runStartedMeanwhile = true;
-				if (releasesWithheldInput(options?.origin, true)) this.#releaseWithheldQueuedMessages();
+				this.#releaseWithheldFor(options?.origin, true);
 				if (!options?.callerKeepsMessage) {
 					this.#turnRequestingAsides.set(message, this.#userInterruptCount);
 					this.#irc.queueAside([message]);
@@ -16145,7 +16149,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#recovery.setAcceptTerminalEmptyStop(acceptTerminalEmptyStop);
 			// `agent.prompt` claims the agent with no await before it, so the next run to start is this turn's.
 			const firstRun = this.#runCount + 1;
-			if (releasesWithheldInput(options?.origin, true)) this.#releaseWithheldQueuedMessages();
+			this.#releaseWithheldFor(options?.origin, true);
 			const run = this.agent.prompt(preparedMessages.length > 0 ? [message, ...preparedMessages] : message);
 			dispatched();
 			// No dispatch-live wake here: an agent-initiated turn has no
@@ -16274,7 +16278,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#providerBoundary.discardImageDescriptionFiles(descriptionNotice);
 				return false;
 			}
-			if (releasesWithheldInput(options?.origin, true)) this.#releaseWithheldQueuedMessages();
+			this.#releaseWithheldFor(options?.origin, true);
 			options?.inputAdmission?.finish(true);
 			// Non-interrupting: rides the same step-boundary aside poll as
 			// sendCustomMessage's streaming aside branch — not an agent-core queue
@@ -16295,7 +16299,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#allowQueuedMessageDrainRetry();
 		// A custom request queued from outside the session is explicit input; one with no origin, whatever its
 		// attribution, is an automatic custom delivery and releases nothing.
-		if (releasesWithheldInput(options?.origin, true)) this.#releaseWithheldQueuedMessages();
+		this.#releaseWithheldFor(options?.origin, true);
 		const group = [...prependMessages, ...(descriptionNotice ? [descriptionNotice] : []), normalizedAppMessage];
 		if (!this.#publishQueuedInputGroup(deliverAs, group, options?.inputAdmission)) return false;
 		onPromptQueued?.(group);
@@ -16491,7 +16495,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// registration in the constructor) picks this up without interrupting the current tool
 				// batch. Not an agent-core queue entry, so no drain-retry latch and no idle-queue drain
 				// scheduling here.
-				if (releasesWithheldInput(options.origin, true)) this.#releaseWithheldQueuedMessages();
+				this.#releaseWithheldFor(options.origin, true);
 				if (options.triggerTurn) this.#turnRequestingAsides.set(normalizedAppMessage, userInterruptCount);
 				this.#irc.queueAside([normalizedAppMessage]);
 				// The generation await above can span the run's settle, leaving no loop to drain the
@@ -16502,7 +16506,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#allowQueuedMessageDrainRetry();
 			// A custom message queued from outside the session is explicit input; one with no origin, whatever its
 			// attribution, is an automatic custom delivery and releases nothing.
-			if (releasesWithheldInput(options?.origin, true)) this.#releaseWithheldQueuedMessages();
+			this.#releaseWithheldFor(options?.origin, true);
 
 			if (options?.deliverAs === "followUp") {
 				this.agent.followUp(normalizedAppMessage);
@@ -16598,7 +16602,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// AgentBusyError; no await sits between this check and #beginInFlight below.
 			if (this.isStreaming) {
 				outcome.sessionClaimed = this.agent.state.isStreaming;
-				if (releasesWithheldInput(options.origin, true)) this.#releaseWithheldQueuedMessages();
+				this.#releaseWithheldFor(options.origin, true);
 				// Keep the turn request, as the streaming branch does, in case that turn ends
 				// before its aside poll and the settle drain has to decide.
 				if (options.triggerTurn) this.#turnRequestingAsides.set(normalizedAppMessage, userInterruptCount);

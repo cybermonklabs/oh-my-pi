@@ -1779,8 +1779,8 @@ async function runLoopBody(
 				if (signal?.aborted && (await endAbortedBeforeModel(messagesToEmit, false))) return;
 				stream.push({ type: "turn_start" });
 				await emitRecordOnly(messagesToEmit).catch(logRecordOnlyFailure);
-				const refused = owner?.refusal;
-				throw refused ? refused.error : error;
+				throwIfRunRefused(owner);
+				throw error;
 			}
 		}
 		let harmonyRetryAttempt = 0;
@@ -1877,8 +1877,8 @@ async function runLoopBody(
 			} catch (error) {
 				if (!signal?.aborted || owner?.refusal) {
 					await emitRecordOnly(messagesToEmit).catch(logRecordOnlyFailure);
-					const refused = owner?.refusal;
-					throw refused ? refused.error : error;
+					throwIfRunRefused(owner);
+					throw error;
 				}
 			}
 			newMessages.push(...queued);

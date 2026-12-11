@@ -20,7 +20,7 @@ import { embed } from "@oh-my-pi/pi-mnemopi/core/embeddings";
 import { complete, summarizeMemories } from "@oh-my-pi/pi-mnemopi/core/local-llm";
 import { withMnemopiRuntimeOptions } from "@oh-my-pi/pi-mnemopi/core/runtime-options";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { CHUNKED_MEMORIES } from "../../mnemopi/test/chunked-memories";
+import { CHUNKED_MEMORIES, summaryPart, summaryReply } from "../../mnemopi/test/chunked-memories";
 
 registerMockApi();
 
@@ -393,13 +393,10 @@ describe("Mnemopi managed completion under a hold that refuses", () => {
 // and the reduction, which the hold then admitted.
 describe("Mnemopi summary through the managed completion under a hold that refuses", () => {
 	const realCompleteSimple = ai.completeSimple;
-	/** The part of the summary a model call asks for: a memory's tag, or "reduction". */
-	function partOf(context: Context): string {
-		const prompt = context.messages
+	function summaryPrompt(context: Context): string {
+		return context.messages
 			.map(message => (message.role === "user" && typeof message.content === "string" ? message.content : ""))
 			.join("\n");
-		if (prompt.includes("[chunked")) return "reduction";
-		return /\b(alpha|beta|gamma):/.exec(prompt)?.[1] ?? "unknown";
 	}
 
 	// The completion asks the hold twice per chunk: its wait before the deadline, then the send. Asks 3 and 4 are the
@@ -414,10 +411,7 @@ describe("Mnemopi summary through the managed completion under a hold that refus
 			if (!primary) throw new Error("Expected bundled anthropic/claude-sonnet-4-6");
 			const wire = createMockModel({
 				id: primary.id,
-				handler: context => {
-					const part = partOf(context);
-					return { content: [part === "reduction" ? "final summary" : `summary of ${part}`] };
-				},
+				handler: context => ({ content: [summaryReply(summaryPrompt(context))] }),
 			});
 			vi.spyOn(ai, "completeSimple").mockImplementation((_candidate, context, options) =>
 				realCompleteSimple(wire, context, options),
@@ -431,7 +425,7 @@ describe("Mnemopi summary through the managed completion under a hold that refus
 				withMnemopiRuntimeOptions({ ...state.memory.runtimeOptions, beforeDispatch: hold }, () =>
 					summarizeMemories(CHUNKED_MEMORIES),
 				);
-			const sent = () => wire.calls.map(call => partOf(call.context));
+			const sent = () => wire.calls.map(call => summaryPart(summaryPrompt(call.context)));
 
 			expect({ summary: await run(), sent: sent() }).toEqual({ summary: null, sent: ["alpha"] });
 

@@ -192,6 +192,10 @@ function compactionFailureText(failure: unknown): string {
 	}
 }
 
+function throwIfRefused(record: DispatchRefusalRecord): void {
+	if (record.refusal) throw record.refusal.error;
+}
+
 const FIXED_CONTEXT_DEAD_END_WARNING =
 	"Compaction cannot create headroom — pausing automatic maintenance. " +
 	"The system prompt and always-sent tool schemas alone exceed the recovery band; " +
@@ -1535,7 +1539,7 @@ export class SessionMaintenance {
 		onCommitted?: () => void,
 		memoryRefusals: CompactionRefusalSlot = { current: recordDispatchRefusal(undefined) },
 	): Promise<CompactionResult> {
-		if (memoryRefusals.current.refusal) throw memoryRefusals.current.refusal.error;
+		throwIfRefused(memoryRefusals.current);
 		const ownsCompactionController = retryController === undefined;
 		if (
 			this.#handoffCleanup ||
@@ -2593,7 +2597,7 @@ export class SessionMaintenance {
 		const refusals = recordDispatchRefusal(options?.signal);
 		try {
 			const result = await this.#host.generateHandoffDocument(customInstructions, options, refusals.refuse);
-			if (refusals.refusal) throw refusals.refusal.error;
+			throwIfRefused(refusals);
 			if (!result) return undefined;
 			const { summary, details } = handoffSummaryFromDocument(result.document, preparation);
 			await this.#commitCompactionEntry({
@@ -2796,7 +2800,7 @@ export class SessionMaintenance {
 				{ autoTriggered: true, signal },
 				run.memoryRefusals.refuse,
 			);
-			if (run.memoryRefusals.refusal) throw run.memoryRefusals.refusal.error;
+			throwIfRefused(run.memoryRefusals);
 			if (!generated) return clear();
 			const { summary, details } = handoffSummaryFromDocument(generated.document, preparation);
 			armed = {
@@ -4142,9 +4146,9 @@ export class SessionMaintenance {
 		precomputedCandidates: Model[] | undefined,
 		memoryRefusals: DispatchRefusalRecord,
 	): Promise<CompactionResult> {
-		if (memoryRefusals.refusal) throw memoryRefusals.refusal.error;
+		throwIfRefused(memoryRefusals);
 		const memoryReady = await this.#host.prepareMemoryRequest(signal, memoryRefusals.refuse);
-		if (memoryRefusals.refusal) throw memoryRefusals.refusal.error;
+		throwIfRefused(memoryRefusals);
 		const candidates =
 			precomputedCandidates ?? this.#getCompactionModelCandidates(this.#host.modelRegistry.getAvailable());
 		const telemetry = resolveTelemetry(this.#host.agent.telemetry, this.#host.sessionId());
@@ -4158,9 +4162,9 @@ export class SessionMaintenance {
 			let candidate: Model | undefined;
 			try {
 				candidate = await this.#host.chooseSideRoute(candidates, signal, triedRoutes);
-				if (memoryRefusals.refusal) throw memoryRefusals.refusal.error;
+				throwIfRefused(memoryRefusals);
 			} catch (error) {
-				if (memoryRefusals.refusal) throw memoryRefusals.refusal.error;
+				throwIfRefused(memoryRefusals);
 				if (signal.aborted) throw error;
 				cooling = error;
 				break;
@@ -4168,7 +4172,7 @@ export class SessionMaintenance {
 			if (!candidate) break;
 			triedRoutes.add(formatModelStringWithRouting(candidate));
 			const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
-			if (memoryRefusals.refusal) throw memoryRefusals.refusal.error;
+			throwIfRefused(memoryRefusals);
 			if (!apiKey) continue;
 			if (
 				nativeCompactionFailure &&
@@ -5733,7 +5737,7 @@ export class SessionMaintenance {
 		const startIndex = options.methodIndex ?? 0;
 		// The pass's record, made by its first frame, above its memory admissions, candidates and methods.
 		const memoryRefusals = options.memoryRefusals ?? { current: recordDispatchRefusal(undefined) };
-		if (memoryRefusals.current.refusal) throw memoryRefusals.current.refusal.error;
+		throwIfRefused(memoryRefusals.current);
 		let methodIndex = -1;
 		let method: CompactionMethod | undefined;
 		for (let index = startIndex; index < methods.length; index++) {
@@ -6114,7 +6118,7 @@ export class SessionMaintenance {
 					{ autoTriggered: true, signal: autoCompactionSignal },
 					memoryRefusals.current.refuse,
 				);
-				if (memoryRefusals.current.refusal) throw memoryRefusals.current.refusal.error;
+				throwIfRefused(memoryRefusals.current);
 				if (autoCompactionSignal.aborted) {
 					await this.#emitLifecycleEvent(
 						{
@@ -6410,9 +6414,9 @@ export class SessionMaintenance {
 					let candidate: Model | undefined;
 					try {
 						candidate = await this.#host.chooseSideRoute(candidates, autoCompactionSignal, triedRoutes);
-						if (memoryRefusals.current.refusal) throw memoryRefusals.current.refusal.error;
+						throwIfRefused(memoryRefusals.current);
 					} catch (error) {
-						if (memoryRefusals.current.refusal) throw memoryRefusals.current.refusal.error;
+						throwIfRefused(memoryRefusals.current);
 						if (autoCompactionSignal.aborted) throw error;
 						lastError ??= error;
 						break;
@@ -6420,7 +6424,7 @@ export class SessionMaintenance {
 					if (!candidate) break;
 					triedRoutes.add(formatModelStringWithRouting(candidate));
 					const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
-					if (memoryRefusals.current.refusal) throw memoryRefusals.current.refusal.error;
+					throwIfRefused(memoryRefusals.current);
 					if (!apiKey) continue;
 					if (
 						nativeCompactionFailure &&
@@ -6433,12 +6437,12 @@ export class SessionMaintenance {
 					let attempt = 0;
 					while (true) {
 						try {
-							if (memoryRefusals.current.refusal) throw memoryRefusals.current.refusal.error;
+							throwIfRefused(memoryRefusals.current);
 							const memoryReady = await this.#host.prepareMemoryRequest(
 								autoCompactionSignal,
 								memoryRefusals.current.refuse,
 							);
-							if (memoryRefusals.current.refusal) throw memoryRefusals.current.refusal.error;
+							throwIfRefused(memoryRefusals.current);
 							compactResult = await compact(
 								this.#host.obfuscatePreparationForProvider(preparation),
 								candidate,

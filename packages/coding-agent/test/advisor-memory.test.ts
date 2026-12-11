@@ -87,6 +87,36 @@ function compactionRefusalOf(failure: unknown): unknown {
 	return failure instanceof Error && failure.name === "NativeCompactionError" ? failure.cause : failure;
 }
 
+function recordMemoryRefusals(): unknown[] {
+	const originals: unknown[] = [];
+	const refuse = publication.refuseMemoryRequest;
+	vi.spyOn(publication, "refuseMemoryRequest").mockImplementation(onRefusal => {
+		const error = refuse(onRefusal);
+		originals.push(error);
+		return error;
+	});
+	return originals;
+}
+
+async function expectUsableAfter(advised: AgentSession, requests: string[], laterPrompt: string): Promise<void> {
+	const before = requests.length;
+	const messagesBefore = advised.messages.length;
+	await advised.prompt(laterPrompt);
+	expect(
+		requests
+			.slice(before)
+			.flatMap(request => userTextsIn((JSON.parse(request) as Context).messages))
+			.filter(text => text === laterPrompt),
+	).toEqual([laterPrompt]);
+	expect(
+		advised.messages
+			.slice(messagesBefore)
+			.flatMap(message =>
+				message.role === "assistant" ? [{ stopReason: message.stopReason, content: message.content }] : [],
+			),
+	).toEqual([{ stopReason: "stop", content: [{ type: "text", text: "## Goal\n\nKeep the current task." }] }]);
+}
+
 /** Captures each run's completion before a refused run can clear the maintenance's current speculation. */
 function captureSpeculationCompletion(): () => Promise<void> | undefined {
 	const start = SessionMaintenance.prototype.maybeStartSpeculativeCompaction;
@@ -123,6 +153,39 @@ function anthropicAnswer(cacheWrite = 0): Response {
 		{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } },
 		{ type: "content_block_stop", index: 0 },
 		{ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 1 } },
+		{ type: "message_stop" },
+	];
+	return new Response(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), {
+		headers: { "content-type": "text/event-stream" },
+	});
+}
+
+function anthropicCompactionAnswer(id: string, content: string, signature: string): Response {
+	const events = [
+		{
+			type: "message_start",
+			message: {
+				id,
+				type: "message",
+				role: "assistant",
+				content: [],
+				model: "claude-opus-5-5",
+				usage: { input_tokens: 10, output_tokens: 0 },
+				stop_reason: null,
+				stop_sequence: null,
+			},
+		},
+		{
+			type: "content_block_start",
+			index: 0,
+			content_block: { type: "compaction", content, signature },
+		},
+		{ type: "content_block_stop", index: 0 },
+		{
+			type: "message_delta",
+			delta: { stop_reason: "compaction", stop_sequence: null },
+			usage: { output_tokens: 5 },
+		},
 		{ type: "message_stop" },
 	];
 	return new Response(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), {
@@ -3348,13 +3411,7 @@ describe("advisor memory context", () => {
 				observed.push(event.error);
 				throw notificationFailure;
 			});
-			const originals: unknown[] = [];
-			const refuse = publication.refuseMemoryRequest;
-			vi.spyOn(publication, "refuseMemoryRequest").mockImplementation(onRefusal => {
-				const error = refuse(onRefusal);
-				originals.push(error);
-				return error;
-			});
+			const originals = recordMemoryRefusals();
 			const repair = failingRepair();
 			const warn = vi.spyOn(logger, "warn");
 			try {
@@ -3383,23 +3440,7 @@ describe("advisor memory context", () => {
 				expect(advised.isCompacting).toBe(false);
 				notify = false;
 				repair.failing = failing = false;
-				const before = requests.length;
-				const messagesBefore = advised.messages.length;
-				const laterPrompt = "A usable answer after the automatic notification failure.";
-				await advised.prompt(laterPrompt);
-				expect(
-					requests
-						.slice(before)
-						.flatMap(request => userTextsIn((JSON.parse(request) as Context).messages))
-						.filter(text => text === laterPrompt),
-				).toEqual([laterPrompt]);
-				expect(
-					advised.messages
-						.slice(messagesBefore)
-						.flatMap(message =>
-							message.role === "assistant" ? [{ stopReason: message.stopReason, content: message.content }] : [],
-						),
-				).toEqual([{ stopReason: "stop", content: [{ type: "text", text: "## Goal\n\nKeep the current task." }] }]);
+				await expectUsableAfter(advised, requests, "A usable answer after the automatic notification failure.");
 				await advised.compact();
 				expect(advised.sessionManager.getBranch().at(-1)?.type).toBe("compaction");
 			} finally {
@@ -3414,13 +3455,7 @@ describe("advisor memory context", () => {
 			tempDir = TempDir.createSync("@pi-memory-optional-manual-summary-");
 			const live: { session?: AgentSession } = {};
 			let refuseDisplay = false;
-			const originals: unknown[] = [];
-			const refuse = publication.refuseMemoryRequest;
-			vi.spyOn(publication, "refuseMemoryRequest").mockImplementation(onRefusal => {
-				const error = refuse(onRefusal);
-				originals.push(error);
-				return error;
-			});
+			const originals = recordMemoryRefusals();
 			const requests = captureMemoryRequests({
 				beforeDispatch: async (_context, options) => {
 					if (!refuseDisplay || options?.disableReasoning !== true || !live.session) return;
@@ -3485,23 +3520,7 @@ describe("advisor memory context", () => {
 				expect(ends).toEqual([{ result: undefined, aborted: false, errorMessage: genuine.message }]);
 			}
 			committing.mockRestore();
-			const before = requests.length;
-			const messagesBefore = advised.messages.length;
-			const laterPrompt = "A usable session after optional display refusal.";
-			await advised.prompt(laterPrompt);
-			expect(
-				requests
-					.slice(before)
-					.flatMap(request => userTextsIn((JSON.parse(request) as Context).messages))
-					.filter(text => text === laterPrompt),
-			).toEqual([laterPrompt]);
-			expect(
-				advised.messages
-					.slice(messagesBefore)
-					.flatMap(message =>
-						message.role === "assistant" ? [{ stopReason: message.stopReason, content: message.content }] : [],
-					),
-			).toEqual([{ stopReason: "stop", content: [{ type: "text", text: "## Goal\n\nKeep the current task." }] }]);
+			await expectUsableAfter(advised, requests, "A usable session after optional display refusal.");
 		},
 	);
 
@@ -3527,13 +3546,7 @@ describe("advisor memory context", () => {
 			advised.setAdvisorEnabled(false);
 			await advised.prompt("Establish the error-observer source branch.");
 			await advised.prompt("Leave another turn for the observer compaction.");
-			const originals: unknown[] = [];
-			const refuse = publication.refuseMemoryRequest;
-			vi.spyOn(publication, "refuseMemoryRequest").mockImplementation(onRefusal => {
-				const error = refuse(onRefusal);
-				originals.push(error);
-				return error;
-			});
+			const originals = recordMemoryRefusals();
 			const repair = failingRepair();
 			if (kind === "accepted primary refusal") {
 				await localBackend.clear(tempDir.path(), tempDir.path(), advised);
@@ -3565,23 +3578,7 @@ describe("advisor memory context", () => {
 			}
 			expect(advised.isCompacting).toBe(false);
 			repair.failing = failing = false;
-			const before = requests.length;
-			const messagesBefore = advised.messages.length;
-			const laterPrompt = "Later usable session after the real manual callback.";
-			await advised.prompt(laterPrompt);
-			expect(
-				requests
-					.slice(before)
-					.flatMap(request => userTextsIn((JSON.parse(request) as Context).messages))
-					.filter(text => text === laterPrompt),
-			).toEqual([laterPrompt]);
-			expect(
-				advised.messages
-					.slice(messagesBefore)
-					.flatMap(message =>
-						message.role === "assistant" ? [{ stopReason: message.stopReason, content: message.content }] : [],
-					),
-			).toEqual([{ stopReason: "stop", content: [{ type: "text", text: "## Goal\n\nKeep the current task." }] }]);
+			await expectUsableAfter(advised, requests, "Later usable session after the real manual callback.");
 			await advised.compact();
 			expect(advised.sessionManager.getBranch().at(-1)?.type).toBe("compaction");
 		},
@@ -3593,13 +3590,7 @@ describe("advisor memory context", () => {
 		let compacting = false;
 		let refuseDisplay = true;
 		let handoffStarted = false;
-		const originals: unknown[] = [];
-		const refuse = publication.refuseMemoryRequest;
-		vi.spyOn(publication, "refuseMemoryRequest").mockImplementation(onRefusal => {
-			const error = refuse(onRefusal);
-			originals.push(error);
-			return error;
-		});
+		const originals = recordMemoryRefusals();
 		const requests = captureMemoryRequests({
 			beforeDispatch: async (_context, options) => {
 				if (!compacting || !refuseDisplay || options?.disableReasoning !== true || !live.session) return;
@@ -3654,23 +3645,7 @@ describe("advisor memory context", () => {
 		expect(advised.sessionManager.getBranch().some(entry => entry.type === "compaction")).toBe(false);
 		expect(advised.isCompacting).toBe(false);
 		compacting = false;
-		const before = requests.length;
-		const messagesBefore = advised.messages.length;
-		const laterPrompt = "A valid later turn after no-reduction fallback.";
-		await advised.prompt(laterPrompt);
-		expect(
-			requests
-				.slice(before)
-				.flatMap(request => userTextsIn((JSON.parse(request) as Context).messages))
-				.filter(text => text === laterPrompt),
-		).toEqual([laterPrompt]);
-		expect(
-			advised.messages
-				.slice(messagesBefore)
-				.flatMap(message =>
-					message.role === "assistant" ? [{ stopReason: message.stopReason, content: message.content }] : [],
-				),
-		).toEqual([{ stopReason: "stop", content: [{ type: "text", text: "## Goal\n\nKeep the current task." }] }]);
+		await expectUsableAfter(advised, requests, "A valid later turn after no-reduction fallback.");
 	});
 
 	it.each(["late primary refusal", "ordinary sibling failure (control)", "outer cancellation (control)"] as const)(
@@ -3686,15 +3661,9 @@ describe("advisor memory context", () => {
 			const siblingHeld = Promise.withResolvers<void>();
 			const firstFailed = Promise.withResolvers<void>();
 			const releaseEnd = Promise.withResolvers<void>();
-			const originals: unknown[] = [];
 			const methods: string[] = [];
 			const ends: Array<{ action: string; errorMessage?: string }> = [];
-			const refuse = publication.refuseMemoryRequest;
-			vi.spyOn(publication, "refuseMemoryRequest").mockImplementation(onRefusal => {
-				const error = refuse(onRefusal);
-				originals.push(error);
-				return error;
-			});
+			const originals = recordMemoryRefusals();
 			const requests = captureMemoryRequests({
 				beforeDispatch: async (_context, options) => {
 					if (!compacting || options?.disableReasoning === true || ++summaryEntries !== 2) return;
@@ -3827,23 +3796,7 @@ describe("advisor memory context", () => {
 				expect(advised.isCompacting).toBe(false);
 				agentPauseGate.resume();
 				compacting = false;
-				const before = requests.length;
-				const messagesBefore = advised.messages.length;
-				const laterPrompt = "Valid later use after the split-summary join.";
-				await advised.prompt(laterPrompt);
-				expect(
-					requests
-						.slice(before)
-						.flatMap(request => userTextsIn((JSON.parse(request) as Context).messages))
-						.filter(text => text === laterPrompt),
-				).toEqual([laterPrompt]);
-				expect(
-					advised.messages
-						.slice(messagesBefore)
-						.flatMap(message =>
-							message.role === "assistant" ? [{ stopReason: message.stopReason, content: message.content }] : [],
-						),
-				).toEqual([{ stopReason: "stop", content: [{ type: "text", text: "## Goal\n\nKeep the current task." }] }]);
+				await expectUsableAfter(advised, requests, "Valid later use after the split-summary join.");
 			} finally {
 				agentPauseGate.resume();
 				releaseEnd.resolve();
@@ -3881,37 +3834,7 @@ describe("advisor memory context", () => {
 		vi.spyOn(globalThis, "fetch").mockImplementation(
 			asGlobalFetch(async (_input, init) => {
 				wire.push(requestBodyText(init) ?? "");
-				const events = [
-					{
-						type: "message_start",
-						message: {
-							id: "speculative_compaction",
-							type: "message",
-							role: "assistant",
-							content: [],
-							model: "claude-opus-5-5",
-							usage: { input_tokens: 10, output_tokens: 0 },
-							stop_reason: null,
-							stop_sequence: null,
-						},
-					},
-					{
-						type: "content_block_start",
-						index: 0,
-						content_block: { type: "compaction", content: "Native summary.", signature: "native-signature" },
-					},
-					{ type: "content_block_stop", index: 0 },
-					{
-						type: "message_delta",
-						delta: { stop_reason: "compaction", stop_sequence: null },
-						usage: { output_tokens: 5 },
-					},
-					{ type: "message_stop" },
-				];
-				return new Response(
-					events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
-					{ headers: { "content-type": "text/event-stream" } },
-				);
+				return anthropicCompactionAnswer("speculative_compaction", "Native summary.", "native-signature");
 			}),
 		);
 		vi.spyOn(localBackend, "start").mockImplementation(() => {});
@@ -4195,40 +4118,10 @@ describe("advisor memory context", () => {
 				asGlobalFetch(async (_input, init) => {
 					wire.push(requestBodyText(init) ?? "");
 					if (lane === "remote") return Response.json({ summary: "Safe remote summary." });
-					const events = [
-						{
-							type: "message_start",
-							message: {
-								id: "memory_compaction",
-								type: "message",
-								role: "assistant",
-								content: [],
-								model: "claude-opus-5-5",
-								usage: { input_tokens: 10, output_tokens: 0 },
-								stop_reason: null,
-								stop_sequence: null,
-							},
-						},
-						{
-							type: "content_block_start",
-							index: 0,
-							content_block: {
-								type: "compaction",
-								content: "Safe native summary.",
-								signature: "safe-compaction-signature",
-							},
-						},
-						{ type: "content_block_stop", index: 0 },
-						{
-							type: "message_delta",
-							delta: { stop_reason: "compaction", stop_sequence: null },
-							usage: { output_tokens: 5 },
-						},
-						{ type: "message_stop" },
-					];
-					return new Response(
-						events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
-						{ headers: { "content-type": "text/event-stream" } },
+					return anthropicCompactionAnswer(
+						"memory_compaction",
+						"Safe native summary.",
+						"safe-compaction-signature",
 					);
 				}),
 			);
@@ -4399,7 +4292,7 @@ describe("advisor memory context", () => {
 
 describe("a host session whose prompt build stamps no memory read", () => {
 	let tempDir: TempDir;
-	let authStorage: AuthStorage;
+	let authStorage: AuthStorage | undefined;
 	let session: AgentSession | undefined;
 
 	afterEach(async () => {
@@ -4407,7 +4300,7 @@ describe("a host session whose prompt build stamps no memory read", () => {
 			await session?.dispose();
 		} finally {
 			session = undefined;
-			authStorage.close();
+			authStorage?.close();
 			await tempDir.remove().catch(() => {});
 		}
 	});

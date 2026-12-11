@@ -87,6 +87,31 @@ const codexToken = `header.${Buffer.from(
 	JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acct-test" } }),
 ).toString("base64url")}.signature`;
 
+function remoteEndpointCompaction(messagesToSummarize: CompactionPreparation["messagesToSummarize"]): {
+	preparation: CompactionPreparation;
+	model: Model;
+} {
+	const preparation: CompactionPreparation = {
+		firstKeptEntryId: "kept",
+		messagesToSummarize,
+		turnPrefixMessages: [],
+		recentMessages: [{ role: "user", content: "recent turn", timestamp: 2 }],
+		isSplitTurn: false,
+		tokensBefore: 20_000,
+		previousSummary: "earlier summary",
+		fileOps: createFileOps(),
+		settings: {
+			...DEFAULT_COMPACTION_SETTINGS,
+			reserveTokens: 10_000,
+			remoteEnabled: true,
+			remoteEndpoint: "https://compaction.example.test/summarize",
+		},
+	};
+	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+	if (!model) throw new Error("Expected bundled anthropic/claude-sonnet-4-5");
+	return { preparation, model };
+}
+
 // The remote-compaction requests fetch on their own and never reach a
 // completion wrapper, so a host that gates its requests (`/pause`) could not
 // hold them: each one went out while the caller's `beforeDispatch` was still
@@ -421,24 +446,9 @@ describe("remote compaction holds every request at the caller's beforeDispatch",
 	] as const)(
 		"compact() asks for no other key when its stamped transport's retained hold refuses the remote-endpoint summary with %s",
 		async (_kind, refusal) => {
-			const preparation: CompactionPreparation = {
-				firstKeptEntryId: "kept",
-				messagesToSummarize: [{ role: "user", content: "long history", timestamp: 1 }],
-				turnPrefixMessages: [],
-				recentMessages: [{ role: "user", content: "recent turn", timestamp: 2 }],
-				isSplitTurn: false,
-				tokensBefore: 20_000,
-				previousSummary: "earlier summary",
-				fileOps: createFileOps(),
-				settings: {
-					...DEFAULT_COMPACTION_SETTINGS,
-					reserveTokens: 10_000,
-					remoteEnabled: true,
-					remoteEndpoint: "https://compaction.example.test/summarize",
-				},
-			};
-			const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-			if (!model) throw new Error("Expected bundled anthropic/claude-sonnet-4-5");
+			const { preparation, model } = remoteEndpointCompaction([
+				{ role: "user", content: "long history", timestamp: 1 },
+			]);
 			const resolved: unknown[] = [];
 			const retained = retainedHold(refusal);
 			const base = vi.fn<FetchImpl>(async () => Response.json({ summary: "summary" }));
@@ -547,25 +557,10 @@ describe("remote compaction holds every request at the caller's beforeDispatch",
 	] as const)(
 		"compact() asks for no other key when its hold refuses the %s remote-endpoint summary with %s reading like a 401",
 		async (summary, _kind, refusal) => {
-			const preparation: CompactionPreparation = {
-				firstKeptEntryId: "kept",
-				// With no history to summarize, the previous summary stands and only the short summary is sent.
-				messagesToSummarize: summary === "history" ? [{ role: "user", content: "long history", timestamp: 1 }] : [],
-				turnPrefixMessages: [],
-				recentMessages: [{ role: "user", content: "recent turn", timestamp: 2 }],
-				isSplitTurn: false,
-				tokensBefore: 20_000,
-				previousSummary: "earlier summary",
-				fileOps: createFileOps(),
-				settings: {
-					...DEFAULT_COMPACTION_SETTINGS,
-					reserveTokens: 10_000,
-					remoteEnabled: true,
-					remoteEndpoint: "https://compaction.example.test/summarize",
-				},
-			};
-			const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-			if (!model) throw new Error("Expected bundled anthropic/claude-sonnet-4-5");
+			// With no history to summarize, the previous summary stands and only the short summary is sent.
+			const { preparation, model } = remoteEndpointCompaction(
+				summary === "history" ? [{ role: "user", content: "long history", timestamp: 1 }] : [],
+			);
 			const resolved: unknown[] = [];
 			const hold = vi.fn(() => {
 				throw refusal;

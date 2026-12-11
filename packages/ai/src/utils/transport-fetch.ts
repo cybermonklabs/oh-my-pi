@@ -207,11 +207,7 @@ export function heldFetch(
 			(init as TransportRequestInit | undefined)?.[WIRE_AUTHORIZATION],
 			onRefusal,
 			wireInit => {
-				const post = requestMethod(input, init) === "POST";
-				const dispatchedAt = post ? Date.now() : undefined;
-				const sent = base(input, wireInit);
-				if (post) reportDispatch(hold, dispatchedAt);
-				return sent;
+				return handoffAndReport(base, input, wireInit, hold, requestMethod(input, init) === "POST");
 			},
 		);
 	};
@@ -361,6 +357,19 @@ function dispatchAuthorizedWhenOpen<T>(
 	);
 }
 
+function handoffAndReport(
+	base: FetchImpl,
+	input: string | URL | Request,
+	init: RequestInit | undefined,
+	hold: DispatchHold | readonly DispatchHold[],
+	report: boolean,
+): Promise<Response> {
+	const dispatchedAt = report ? Date.now() : undefined;
+	const sent = base(input, init);
+	if (report) reportDispatch(hold, dispatchedAt);
+	return sent;
+}
+
 function buildTransportFetch(
 	model: Model<Api>,
 	base: FetchImpl,
@@ -409,11 +418,7 @@ function buildTransportFetch(
 			// Capture the handoff time before synchronous fetch work can move the clock. Notify only after
 			// `base` takes the request, before awaiting its answer: no caller callback can run between the
 			// final admission and handoff, and a synchronous fetch throw reports nothing.
-			const report = method === "POST" && !skipDispatchReport;
-			const dispatchedAt = report ? Date.now() : undefined;
-			const sent = base(input, wireInit);
-			if (report) reportDispatch(holds, dispatchedAt);
-			return sent;
+			return handoffAndReport(base, input, wireInit, holds, method === "POST" && !skipDispatchReport);
 		});
 		return debug ? debug.wrapResponse(response) : response;
 	};

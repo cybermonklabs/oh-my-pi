@@ -12,7 +12,7 @@ import type {
 	AgentToolContext,
 	StreamFn,
 } from "@oh-my-pi/pi-agent-core/types";
-import type { AssistantMessage, LiveSteering, Message } from "@oh-my-pi/pi-ai";
+import type { LiveSteering, Message } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { CodexSteerPump } from "@oh-my-pi/pi-ai/providers/openai-codex/live-steering";
@@ -667,7 +667,7 @@ function observeRefusalRun(run: EventStream<AgentEvent, AgentMessage[]>, onEvent
 	})();
 	const outcome = run.result().then(
 		messages => ({ kind: "result" as const, messages }),
-		error => ({ kind: "refusal" as const, error }),
+		error => ({ kind: "rejected" as const, error }),
 	);
 	return { events, settled: outcome.then(async result => (await drained, result)) };
 }
@@ -811,7 +811,7 @@ describe("opening failures after an accepted run refusal", () => {
 				const outcome = await observed.settled;
 
 				if (order === "refusal first") {
-					expect(outcome).toEqual({ kind: "refusal", error: refusal });
+					expect(outcome).toEqual({ kind: "rejected", error: refusal });
 				} else {
 					expect(outcome.kind).toBe("result");
 					expect(owner.refusal).toBeUndefined();
@@ -974,8 +974,8 @@ describe("refusal accepted during call finalization", () => {
 											),
 										).toBe(true);
 									}
-									expect(outcome).toEqual({ kind: "refusal", error: refusal });
-									if (outcome.kind === "refusal") expect(outcome.error).toBe(refusal);
+									expect(outcome).toEqual({ kind: "rejected", error: refusal });
+									if (outcome.kind === "rejected") expect(outcome.error).toBe(refusal);
 									expect({ turnsAfterRefusal, yieldsAfterRefusal, toolStarts }).toEqual({
 										turnsAfterRefusal: 0,
 										yieldsAfterRefusal: 0,
@@ -1102,7 +1102,7 @@ describe("refusal accepted during call finalization", () => {
 				await entered.promise;
 				refuse(refusal);
 				release.resolve();
-				expect(await observed.settled).toEqual({ kind: "refusal", error: refusal });
+				expect(await observed.settled).toEqual({ kind: "rejected", error: refusal });
 				expect(observed.events.some(event => event.type === "agent_end")).toBe(false);
 			} finally {
 				release.resolve();
@@ -1247,8 +1247,8 @@ describe("refusal at the ordinary tool start boundary", () => {
 						}
 						const outcome = await observed.settled;
 						expect(starts).toEqual([]);
-						expect(outcome).toEqual({ kind: "refusal", error: refusal });
-						if (outcome.kind === "refusal") expect(outcome.error).toBe(refusal);
+						expect(outcome).toEqual({ kind: "rejected", error: refusal });
+						if (outcome.kind === "rejected") expect(outcome.error).toBe(refusal);
 						const results = observed.events.flatMap(event =>
 							event.type === "message_end" && event.message.role === "toolResult" ? [event.message] : [],
 						);
@@ -1314,8 +1314,8 @@ describe("refusal at the ordinary tool start boundary", () => {
 				complete.resolve();
 				const outcome = await observed.settled;
 				expect(starts).toEqual(["first"]);
-				expect(outcome).toEqual({ kind: "refusal", error: refusal });
-				if (outcome.kind === "refusal") expect(outcome.error).toBe(refusal);
+				expect(outcome).toEqual({ kind: "rejected", error: refusal });
+				if (outcome.kind === "rejected") expect(outcome.error).toBe(refusal);
 				const results = observed.events.flatMap(event =>
 					event.type === "message_end" && event.message.role === "toolResult" ? [event.message] : [],
 				);
@@ -1423,8 +1423,8 @@ describe("captured refusal on exceptional loop completion", () => {
 					release.resolve();
 				}
 				const outcome = await observed.settled;
-				expect(outcome).toEqual({ kind: "refusal", error: refusal });
-				if (outcome.kind === "refusal") expect(outcome.error).toBe(refusal);
+				expect(outcome).toEqual({ kind: "rejected", error: refusal });
+				if (outcome.kind === "rejected") expect(outcome.error).toBe(refusal);
 				expect(successor.owner.refusal).toBeUndefined();
 				expect(observed.events.some(event => event.type === "agent_end")).toBe(false);
 				if (boundary === "cleanup") expect(discarded).toBe(true);
@@ -1539,7 +1539,7 @@ describe("captured refusal on exceptional loop completion", () => {
 						calls: 1,
 					});
 					expect(projectedAfterRefusal).toBe(0);
-					expect(outcome).toEqual({ kind: "refusal", error: refusal });
+					expect(outcome).toEqual({ kind: "rejected", error: refusal });
 				} finally {
 					release.resolve();
 					await observed.settled;
@@ -1581,7 +1581,7 @@ describe("captured refusal on exceptional loop completion", () => {
 			const outcome = await observed.settled;
 			expect(preparations).toBe(0);
 			expect(mock.calls).toHaveLength(0);
-			expect(outcome).toEqual({ kind: "refusal", error: refusal });
+			expect(outcome).toEqual({ kind: "rejected", error: refusal });
 		} finally {
 			agentPauseGate.resume();
 			await observed.settled;
@@ -1876,8 +1876,8 @@ describe("fulfilled queue resumptions keep captured ownership and aside custody"
 							content: [{ type: "text", text: "completed before refusal" }],
 						},
 					});
-				expect(outcome).toEqual({ kind: "refusal", error: refusal });
-				if (outcome.kind === "refusal") expect(outcome.error).toBe(refusal);
+				expect(outcome).toEqual({ kind: "rejected", error: refusal });
+				if (outcome.kind === "rejected") expect(outcome.error).toBe(refusal);
 			} finally {
 				release.resolve();
 				await observed.settled;
@@ -1939,8 +1939,8 @@ describe("fulfilled queue resumptions keep captured ownership and aside custody"
 			expect(started).toEqual(["first"]);
 			expect(discarded).toEqual(["produced", "ready"]);
 			expect(followUps).toBe(0);
-			expect(outcome).toEqual({ kind: "refusal", error: refusal });
-			if (outcome.kind === "refusal") expect(outcome.error).toBe(refusal);
+			expect(outcome).toEqual({ kind: "rejected", error: refusal });
+			if (outcome.kind === "rejected") expect(outcome.error).toBe(refusal);
 		},
 	);
 });
@@ -2024,8 +2024,8 @@ describe("aside discard failure still completes mandatory loop cleanup", () => {
 					cleared: true,
 				});
 				expect({ discarded, idAtDiscard }).toEqual({ discarded: ["first", "sibling"], idAtDiscard: "aside-owner" });
-				expect(outcome).toEqual({ kind: "refusal", error: kind === "ordinary error" ? cleanupError : refusal });
-				if (outcome.kind === "refusal")
+				expect(outcome).toEqual({ kind: "rejected", error: kind === "ordinary error" ? cleanupError : refusal });
+				if (outcome.kind === "rejected")
 					expect(outcome.error).toBe(kind === "ordinary error" ? cleanupError : refusal);
 			} finally {
 				for (const timer of timers.mock.results) if (timer.type === "return") clearTimeout(timer.value);
@@ -2061,8 +2061,8 @@ describe("original refusal values that cannot be converted to text", () => {
 		);
 		const outcome = await observed.settled;
 		expect(calls).toBe(1);
-		expect(outcome).toEqual({ kind: "refusal", error: refusal });
-		if (outcome.kind === "refusal") expect(outcome.error).toBe(refusal);
+		expect(outcome).toEqual({ kind: "rejected", error: refusal });
+		if (outcome.kind === "rejected") expect(outcome.error).toBe(refusal);
 		expect(observed.events.some(event => event.type === "agent_end")).toBe(false);
 	});
 
@@ -2174,8 +2174,8 @@ describe("original refusal values that cannot be converted to text", () => {
 			});
 			expect(discardErrors.every(error => error instanceof Error)).toBe(true);
 			if (refusal instanceof Error) expect(discardErrors).toEqual([refusal, refusal]);
-			expect(outcome).toEqual({ kind: "refusal", error: refusal });
-			if (outcome.kind === "refusal") expect(outcome.error).toBe(refusal);
+			expect(outcome).toEqual({ kind: "rejected", error: refusal });
+			if (outcome.kind === "rejected") expect(outcome.error).toBe(refusal);
 			expect(mock.calls).toHaveLength(1);
 		},
 	);
@@ -2236,8 +2236,8 @@ describe("original refusal values that cannot be converted to text", () => {
 				),
 			);
 			const outcome = await observed.settled;
-			expect(outcome.kind).toBe("refusal");
-			if (outcome.kind === "refusal") {
+			expect(outcome.kind).toBe("rejected");
+			if (outcome.kind === "rejected") {
 				if (kind === "null-prototype") expect(outcome.error).toBeInstanceOf(TypeError);
 				else expect(outcome.error).toBe(refusalConversionError);
 				expect(outcome.error).not.toBe(failure);

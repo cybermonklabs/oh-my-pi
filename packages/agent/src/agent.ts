@@ -102,6 +102,11 @@ import { isSoftToolRequirement } from "./types";
 /** The request {@link Agent.buildSideRequestContext} passes its provider-context transform. */
 const SIDE_REQUEST: ProviderContextRequest = { sideRequest: true };
 
+function throwIfRefused(owner: AgentRunRefusal | undefined): void {
+	const refused = owner?.refusal;
+	if (refused) throw refused.error;
+}
+
 type BeforeQueuedMessageDequeueHook = (
 	signal: AbortSignal | undefined,
 	queue: QueuedMessageQueue,
@@ -1561,8 +1566,7 @@ export class Agent {
 		owner: AgentRunRefusal | undefined,
 	): Promise<void> {
 		for (const hook of this.#beforeModelCallHooks) {
-			const refused = owner?.refusal;
-			if (refused) throw refused.error;
+			throwIfRefused(owner);
 			await hook(signal, context, dependsOnWithdrawableInput);
 		}
 	}
@@ -1580,8 +1584,7 @@ export class Agent {
 		const empty = queue === "steering" ? !this.#hasDeliverableSteering() : !this.#hasDeliverableFollowUp();
 		if (signal.aborted || empty) return [];
 		await this.#runBeforeQueuedMessageDequeueHooks(signal, queue);
-		const refused = owner?.refusal;
-		if (refused) throw refused.error;
+		throwIfRefused(owner);
 		if (signal.aborted) {
 			this.onEmptyQueuedMessageDequeue?.();
 			return [];
@@ -1598,8 +1601,7 @@ export class Agent {
 		accept?: (batch: readonly AgentMessage[]) => boolean,
 	): Promise<AgentMessage[]> {
 		for (;;) {
-			const refused = owner?.refusal;
-			if (refused) throw refused.error;
+			throwIfRefused(owner);
 			if (this.#queuedMessageClaims[queue]) return [];
 			const messages =
 				queue === "steering" ? this.#dequeueSteeringMessages() : this.#dequeueFollowUpMessages(accept);
@@ -1619,8 +1621,7 @@ export class Agent {
 			let retry = false;
 			try {
 				const preparation = await prepare(messages, preparationSignal, queue);
-				const refused = owner?.refusal;
-				if (refused) throw refused.error;
+				throwIfRefused(owner);
 				signal.throwIfAborted();
 				if (!preparationSignal.aborted && this.#queuedMessageClaims[queue] === claim) {
 					const additional = preparation?.commit();
@@ -1655,8 +1656,7 @@ export class Agent {
 					}
 				}
 			} catch (error) {
-				const refused = owner?.refusal;
-				if (refused) throw refused.error;
+				throwIfRefused(owner);
 				if (signal.aborted || (!preparationSignal.aborted && this.#queuedMessageClaims[queue] === claim))
 					throw error;
 			} finally {
@@ -3176,14 +3176,12 @@ export class Agent {
 				: undefined,
 			syncContextBeforeModelCall: async (context, signal, dependsOnWithdrawableInput) => {
 				// A run whose request a recorded refusal ended prepares no further model call.
-				const refused = owner?.refusal;
-				if (refused) throw refused.error;
+				throwIfRefused(owner);
 				await this.#runBeforeModelCallHooks(signal, context, dependsOnWithdrawableInput, owner);
 				if (this.#listeners.size > 0) {
 					await Bun.sleep(0);
 				}
-				const refusedAfterHooks = owner?.refusal;
-				if (refusedAfterHooks) throw refusedAfterHooks.error;
+				throwIfRefused(owner);
 				context.systemPrompt = this.#state.systemPrompt;
 				context.tools = this.#toolsForModel(run.model);
 				// The intent field and description pruning follow the agent's switches at each call, as the prompt and
