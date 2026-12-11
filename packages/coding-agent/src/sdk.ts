@@ -5027,12 +5027,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			});
 		};
 
-		// Resolve the inline-descriptors setting of `source` against the active model.
+		// Resolve the inline-descriptors setting of `source` against `forModel`, the model a build renders for.
 		// `auto` enforces the per-model policy (inline for Gemini, off otherwise), so
 		// a mid-session model switch re-decides it. Prompt and agent (description
 		// pruning) must agree: every prompt rebuild re-syncs the agent's pruning.
-		const resolveInlineToolDescriptors = (source: Settings): boolean =>
-			shouldInlineToolDescriptors(cfgInlineToolDescriptors.get(source), (agent?.state.model ?? model)?.id);
+		const resolveInlineToolDescriptors = (source: Settings, forModel: Model | undefined): boolean =>
+			shouldInlineToolDescriptors(cfgInlineToolDescriptors.get(source), forModel?.id);
 		// The settings the requests read: the live ones, or while a held settings change keeps the bound prompt, the
 		// ones it was sent with.
 		const requestSettings = (): Settings => (hasSession ? session.requestSettings : settings);
@@ -5095,7 +5095,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			tools,
 			toolCommands,
 			listedSkills,
+			promptModel,
 		): Promise<BuildSystemPromptResult & { pruneToolDescriptions: boolean; intentTracing: boolean }> => {
+			// The model this build renders for, read before the first await (`SessionTools` passes the one it records
+			// the prompt as rendered for): the Model line, the template, the delegation wording, the tool dialect and the
+			// inline-descriptor decision are all that model's, whichever model serves once the awaits below end.
+			const renderModel = promptModel ?? agent?.state.model ?? model;
 			const promptCwd = sessionManager.getCwd();
 			// The settings this build renders from: the session's, or inside a settings frame (`ToolSession.settings`:
 			// a build `SessionTools` makes with a change's settings set back) the frame's. A setting whose change
@@ -5176,7 +5181,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// tool-availability caveat lives in the wrapper template.
 			advisorMemoryPrompt = formatAdvisorMemoryPrompt(backendInstructions);
 			if (hasSession) session.setAdvisorMemoryPrompt(advisorMemoryPrompt);
-			const inlineToolDescriptors = resolveInlineToolDescriptors(renderSettings);
+			const inlineToolDescriptors = resolveInlineToolDescriptors(renderSettings, renderModel);
 			// Report the request switches with the build, rather than mutating the agent while rendering a candidate.
 			// SessionTools applies them only when that prompt commits; a held rebuild keeps the bound prompt's switches.
 			const intentTracing = intentTracingActive(renderSettings);
@@ -5303,8 +5308,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const appendPrompt = composeAppendPrompt(appendParts, options.appendSystemPrompt);
 			// Owned/in-band tool dialects (non-native) require the full functions-
 			// namespace catalog; native tool calling lets the compact name list suffice.
-			const nativeTools =
-				resolveDialect(cfgToolsFormat.get(renderSettings), agent?.state.model ?? model) === undefined;
+			const nativeTools = resolveDialect(cfgToolsFormat.get(renderSettings), renderModel) === undefined;
 			const includeWorkspaceTree = cfgIncludeWorkspaceTree.get(renderSettings);
 			if (includeWorkspaceTree && !options.workspaceTree) {
 				const treeRoot = path.resolve(promptCwd);
@@ -5384,7 +5388,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				eagerTasksAlways: agentKind === "main" && cfgTaskEager.get(renderSettings) === "always",
 				taskBatch: cfgTaskBatch.get(renderSettings),
 				scoutAvailable: isScoutSpawnable(cfgTaskDisabledAgents.get(renderSettings), options.spawns ?? "*"),
-				delegationBias: sessionDelegationBias(toolSession),
+				delegationBias: sessionDelegationBias(toolSession, renderModel),
 				taskIrcEnabled:
 					!restrictToolNames && isIrcEnabled(renderSettings, options.taskDepth ?? 0, isSubagentSession),
 				autoQaEnabled: !restrictToolNames && isAutoQaEnabled(settings),
@@ -5402,7 +5406,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				outReplies: outRepliesActive(settings, tuiTranscript),
 				crossInstanceAgents: cfgTaskCrossInstance.get(settings),
 				evalPreludes: toolSession.getAdvertisedEvalPreludes?.(),
-				model: getActiveModelString(),
+				model: renderModel && formatModelStringWithRouting(renderModel),
 				includeModelInPrompt: cfgIncludeModelInPrompt.get(renderSettings),
 				personality:
 					agentKind === "sub" || options.printMode === true ? "none" : cfgPersonality.get(renderSettings),
@@ -5461,9 +5465,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		};
 		// Each build reports every setting it read, with the value it read: a bound prompt holds a change of any of
 		// them, whether or not a listener rebuilds the prompt for it (`SessionTools.holdToolDeclarationChange`).
-		const rebuildSystemPrompt: SystemPromptRebuilder = async (toolNames, tools, toolCommands, listedSkills) => {
+		const rebuildSystemPrompt: SystemPromptRebuilder = async (
+			toolNames,
+			tools,
+			toolCommands,
+			listedSkills,
+			promptModel,
+		) => {
 			const { value, read } = await trackSettingsReads(settings, () =>
-				renderSystemPrompt(toolNames, tools, toolCommands, listedSkills),
+				renderSystemPrompt(toolNames, tools, toolCommands, listedSkills, promptModel),
 			);
 			return { ...value, settingsRead: read };
 		};

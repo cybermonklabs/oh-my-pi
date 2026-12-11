@@ -319,7 +319,11 @@ export interface RefreshSkillsOptions extends SettingsChangeOptions {
  * rebuild re-renders it. `skills` are the skills the prompt lists, the
  * session's prompt skills (`SessionTools.promptSkills`) unless given: a build
  * under a held settings rebuild lists the skills that rebuild brings. Supplied
- * by `sdk.ts`; called on every prompt rebuild.
+ * by `sdk.ts`; called on every prompt rebuild. `model` is the model the
+ * prompt is rendered for, the one serving when the render starts unless given:
+ * every part of the prompt that depends on the model (the Model line, the
+ * template, the delegation wording, the inline-descriptor decision) is read
+ * from it, so a switch while the render awaits changes none of them.
  * `settingsRead` holds each setting the render read from the session's own
  * settings, with the value it read (`trackSettingsReads`): a bound prompt holds
  * a change of one of them that moves the prompt. A setting the prompt renders
@@ -333,6 +337,7 @@ export type SystemPromptRebuilder = (
 	tools: Map<string, AgentTool>,
 	toolCommands: ToolCommandState | undefined,
 	skills?: readonly Skill[],
+	model?: Model,
 ) => Promise<
 	BuildSystemPromptResult & {
 		settingsRead?: ReadonlyMap<AnySetting, unknown>;
@@ -1709,6 +1714,7 @@ export interface SessionToolsSnapshot extends BaseSystemPromptState {
 	readonly appliedToolSignature: string | undefined;
 	readonly modelKey: string | undefined;
 	readonly inlineDescriptors: boolean | undefined;
+	readonly promptAppendOnly: boolean;
 	readonly promptTemplate: string | undefined;
 	readonly promptHiddenSkillNames: ReadonlySet<string>;
 	readonly hiddenSkillNames: ReadonlySet<string>;
@@ -1943,11 +1949,19 @@ export class SessionTools {
 	 */
 	#promptSurfaceScope = new AsyncLocalStorage<PromptSurface>();
 	#toolRegistryMutationTail: Promise<void> = Promise.resolve();
+	/**
+	 * What the base prompt selects by model ({@link #promptModelKeyFor}), for the model it was rendered for: the model a
+	 * render was given ({@link #renderBasePrompt}), never the one serving when the render commits. A render that read
+	 * one model and commits after a switch to another stays recorded for the one it read, so the switch's
+	 * {@link syncAfterModelChange} rebuilds the prompt for the model it lands on.
+	 */
 	#promptModelKey: string | undefined;
 	/** The model switch in progress, settled; see {@link settleModelSwitch}. */
 	#modelSwitch: Promise<void> | undefined;
 	/** Inline-descriptor decision of the model the base prompt was rendered for. */
 	#promptInlineDescriptors: boolean | undefined;
+	/** Whether the model the base prompt was rendered for uses the append-only Responses layout. */
+	#promptAppendOnly = false;
 	/** `systemPromptTemplates` path selected for the model the base prompt was rendered for. */
 	#promptTemplate: string | undefined;
 	#rebuildSystemPrompt: SessionToolsOptions["rebuildSystemPrompt"];
@@ -2087,9 +2101,7 @@ export class SessionTools {
 		if (options.inheritedHiddenSkillNames?.length)
 			this.#hiddenSkillNames = new Set(options.inheritedHiddenSkillNames);
 		this.#promptSurface = this.#derivePromptSurface();
-		this.#promptModelKey = this.#currentPromptModelKey();
-		this.#promptInlineDescriptors = this.#currentInlineDescriptors();
-		this.#promptTemplate = this.#currentPromptTemplate();
+		this.#recordPromptModel(this.#host.model());
 		this.captureInitialToolSignature();
 	}
 
@@ -2176,6 +2188,7 @@ export class SessionTools {
 			appliedToolSignature: this.#lastAppliedToolSignature,
 			modelKey: this.#promptModelKey,
 			inlineDescriptors: this.#promptInlineDescriptors,
+			promptAppendOnly: this.#promptAppendOnly,
 			promptTemplate: this.#promptTemplate,
 			promptHiddenSkillNames: this.#promptHiddenSkillNames,
 			hiddenSkillNames: this.#hiddenSkillNames,
@@ -2224,6 +2237,7 @@ export class SessionTools {
 		this.#lastAppliedToolSignature = state.appliedToolSignature;
 		this.#promptModelKey = state.modelKey;
 		this.#promptInlineDescriptors = state.inlineDescriptors;
+		this.#promptAppendOnly = state.promptAppendOnly;
 		this.#promptTemplate = state.promptTemplate;
 		this.#promptHiddenSkillNames = state.promptHiddenSkillNames;
 		this.#hiddenSkillNames = state.hiddenSkillNames;
@@ -2911,27 +2925,33 @@ export class SessionTools {
 		return resolveEditMode(this.#getEditModeSession());
 	}
 
-	/** Whether the active model inlines tool descriptors into the prompt and prunes them from the provider schemas. */
-	#currentInlineDescriptors(): boolean | undefined {
-		const activeModel = this.#host.model();
-		if (!activeModel) return undefined;
-		return shouldInlineToolDescriptors(cfgInlineToolDescriptors.get(this.#host.settings), activeModel.id);
+	/** Whether `model` inlines tool descriptors into the prompt and prunes them from the provider schemas. */
+	#inlineDescriptorsFor(model: Model | undefined): boolean | undefined {
+		if (!model) return undefined;
+		return shouldInlineToolDescriptors(cfgInlineToolDescriptors.get(this.#host.settings), model.id);
 	}
 
-	/** `systemPromptTemplates` path the active model selects; a change replaces the whole instruction block. */
-	#currentPromptTemplate(): string | undefined {
-		const activeModel = this.#host.model();
-		if (!activeModel) return undefined;
-		return matchModelPattern(systemPromptTemplatePatterns.get(this.#host.settings), formatModelString(activeModel));
+	/** `systemPromptTemplates` path `model` selects; a change replaces the whole instruction block. */
+	#promptTemplateFor(model: Model | undefined): string | undefined {
+		if (!model) return undefined;
+		return matchModelPattern(systemPromptTemplatePatterns.get(this.#host.settings), formatModelString(model));
 	}
 
-	#currentPromptModelKey(): string | undefined {
-		const activeModel = this.#host.model();
-		if (!activeModel) return undefined;
-		if (cfgIncludeModelInPrompt.get(this.#host.settings)) return formatModelString(activeModel);
+	/** What a render for `model` selects by model: its Model line, or its delegation and inline-descriptor policy. */
+	#promptModelKeyFor(model: Model | undefined): string | undefined {
+		if (!model) return undefined;
+		if (cfgIncludeModelInPrompt.get(this.#host.settings)) return formatModelString(model);
 		// The inline-descriptor decision is per model and selects both the prompt's
 		// tool catalog and provider-side description pruning (see `sdk.ts`).
-		return `delegation-bias:${resolveDelegationBias(activeModel)}|inline-descriptors:${this.#currentInlineDescriptors()}`;
+		return `delegation-bias:${resolveDelegationBias(model)}|inline-descriptors:${this.#inlineDescriptorsFor(model)}`;
+	}
+
+	/** Records the model used by a committed render, not the model serving after its awaits. */
+	#recordPromptModel(model: Model | undefined): void {
+		this.#promptModelKey = this.#promptModelKeyFor(model);
+		this.#promptInlineDescriptors = this.#inlineDescriptorsFor(model);
+		this.#promptTemplate = this.#promptTemplateFor(model);
+		this.#promptAppendOnly = isAppendOnlyModel(model);
 	}
 
 	/**
@@ -2942,23 +2962,25 @@ export class SessionTools {
 	 * and the provider then wrote the whole cached conversation again on every hop. It still rebuilds
 	 * when the hop changes what the request must carry for the new model: the edit-mode policy
 	 * (#11983), the inline-descriptor decision, which also turns provider-side description pruning
-	 * on or off (#14200), or the `systemPromptTemplates` entry the model selects. The kept key makes a
-	 * later switch back to the rendered model a no-op, and a deliberate switch (`/model`, `setModel`)
-	 * compares against the model the prompt describes.
+	 * on or off (#14200), the `systemPromptTemplates` entry the model selects, or the append-only
+	 * Responses layout. A hop across that layout shares no cached prefix and names the serving model.
+	 * A deliberate switch (`/model`, `setModel`) compares against the model the prompt describes.
 	 */
 	async syncAfterModelChange(previousEditMode: EditModeSetting, options?: { retryFallback?: boolean }): Promise<void> {
+		const currentModel = this.#host.model();
 		const currentEditMode = this.resolveActiveEditMode();
-		const templateChanged = this.#currentPromptTemplate() !== this.#promptTemplate;
+		const templateChanged = this.#promptTemplateFor(currentModel) !== this.#promptTemplate;
 		if (options?.retryFallback) {
-			const inlineDescriptorsChanged = this.#currentInlineDescriptors() !== this.#promptInlineDescriptors;
-			if (previousEditMode !== currentEditMode || inlineDescriptorsChanged || templateChanged) {
+			const inlineDescriptorsChanged = this.#inlineDescriptorsFor(currentModel) !== this.#promptInlineDescriptors;
+			const appendOnlyChanged = isAppendOnlyModel(currentModel) !== this.#promptAppendOnly;
+			if (previousEditMode !== currentEditMode || inlineDescriptorsChanged || templateChanged || appendOnlyChanged) {
 				await this.refreshBaseSystemPrompt();
 			}
 			return;
 		}
 		const editModeChanged = previousEditMode !== currentEditMode && this.getActiveToolNames().includes("edit");
 		// The system prompt selects model-specific policy even when it does not display the model id.
-		const modelChanged = this.#currentPromptModelKey() !== this.#promptModelKey;
+		const modelChanged = this.#promptModelKeyFor(currentModel) !== this.#promptModelKey;
 		if (editModeChanged || modelChanged || templateChanged) {
 			await this.refreshBaseSystemPrompt();
 		}
@@ -3673,6 +3695,7 @@ export class SessionTools {
 			unreadChanges: this.#promptUnreadChanges,
 			modelKey: this.#promptModelKey,
 			inlineDescriptors: this.#promptInlineDescriptors,
+			promptAppendOnly: this.#promptAppendOnly,
 			hiddenSkillNames: this.#promptHiddenSkillNames,
 			template: this.#promptTemplate,
 			standIn: this.#baseStandIn,
@@ -3693,6 +3716,8 @@ export class SessionTools {
 		let rebuiltToolCommandCatalogNames: readonly string[] | undefined;
 		let rebuiltSettingsRead: ReadonlyMap<AnySetting, unknown> | undefined;
 		let rebuiltSwitches: PromptRequestSwitches | undefined;
+		// The model the rebuilt prompt was rendered for, which the commit records it as rendered for.
+		let rebuiltFor: Model | undefined;
 		let candidateSurface: PromptSurface | undefined;
 		/** Live MCP instructions or routes differ from the committed prompt's and ride notices instead. */
 		let mcpHeld = false;
@@ -3752,12 +3777,14 @@ export class SessionTools {
 					frozenSignature = triggerSignature;
 				} else if (refreshMode === "force" || signatureChanged) {
 					const signature = computeSignature(candidate);
+					rebuiltFor = this.#host.model();
 					const built = await untilAborted(
 						signal,
 						this.#renderBasePrompt(
 							rebuildSystemPrompt,
 							{ toolNames: validToolNames, tools: this.#toolRegistry, toolCommands: this.#toolCommands },
 							candidate,
+							rebuiltFor,
 						),
 					);
 					rebuiltSystemPrompt = built.systemPrompt;
@@ -3845,10 +3872,8 @@ export class SessionTools {
 				invalidateToolSchemaMetadata(this.#host.agent.state.tools);
 				this.#lastAppliedToolSignature = rebuiltSignature;
 				this.#recordBasePromptListing(validToolNames, rebuiltToolCommandCatalogNames);
-				this.#promptModelKey = this.#currentPromptModelKey();
-				this.#promptInlineDescriptors = this.#currentInlineDescriptors();
+				this.#recordPromptModel(rebuiltFor);
 				this.#promptHiddenSkillNames = this.#hiddenSkillNames;
-				this.#promptTemplate = this.#currentPromptTemplate();
 				// Publish the exact surface the prompt rendered with — never
 				// re-derive from live settings, which could diverge mid-flight.
 				this.#promptSurface = candidateSurface ?? this.#promptSurface;
@@ -3884,6 +3909,7 @@ export class SessionTools {
 			this.#promptUnreadChanges = previousCommitState.unreadChanges;
 			this.#promptModelKey = previousCommitState.modelKey;
 			this.#promptInlineDescriptors = previousCommitState.inlineDescriptors;
+			this.#promptAppendOnly = previousCommitState.promptAppendOnly;
 			this.#promptHiddenSkillNames = previousCommitState.hiddenSkillNames;
 			this.#promptTemplate = previousCommitState.template;
 			this.#baseStandIn = previousCommitState.standIn;
@@ -7288,16 +7314,20 @@ export class SessionTools {
 	 * frame (a setting the prompt renders from its value alone, a tool description's among them): a build with a
 	 * change's settings set back, which shows what the prompt moves with ({@link #buildMovers}). Such a build still
 	 * reads from the session's own settings each setting that reaches the prompt through state the session keeps in
-	 * step with it, and its `settingsRead` holds those reads alone.
+	 * step with it, and its `settingsRead` holds those reads alone. `renderedFor` also supplies the render's model
+	 * inputs. The caller captures it before rendering and records the same model at commit.
 	 */
 	#renderBasePrompt(
 		rebuildSystemPrompt: SystemPromptRebuilder,
 		{ toolNames, tools, toolCommands, skills }: ListedPromptRoster,
 		candidate: PromptSurface,
+		renderedFor: Model | undefined,
 		setBack?: ReadonlyMap<AnySetting, unknown>,
 	) {
 		const render = () =>
-			this.#promptSurfaceScope.run(candidate, () => rebuildSystemPrompt(toolNames, tools, toolCommands, skills));
+			this.#promptSurfaceScope.run(candidate, () =>
+				rebuildSystemPrompt(toolNames, tools, toolCommands, skills, renderedFor),
+			);
 		return setBack
 			? this.#toolCallSettingsScope.run(
 					this.#settingsWith(setBack, () => true),
@@ -7330,7 +7360,13 @@ export class SessionTools {
 		const rebuildSystemPrompt = this.#rebuildSystemPrompt;
 		if (this.#host.isDisposed() || !rebuildSystemPrompt) return undefined;
 		const listed = this.#basePromptListed();
-		return this.#renderBasePrompt(rebuildSystemPrompt, listed, this.#derivePromptSurface(listed.skills), setBack);
+		return this.#renderBasePrompt(
+			rebuildSystemPrompt,
+			listed,
+			this.#derivePromptSurface(listed.skills),
+			this.#host.model(),
+			setBack,
+		);
 	}
 
 	async #prepareBaseSystemPrompt(isCurrent?: () => boolean): Promise<SystemPromptPreparation | undefined> {
@@ -7356,7 +7392,8 @@ export class SessionTools {
 		// lists, so it is the build that rebuild commits ({@link #basePromptListed}).
 		const listed = this.#basePromptListed();
 		const candidate = this.#derivePromptSurface(listed.skills);
-		const built = await this.#renderBasePrompt(rebuildSystemPrompt, listed, candidate);
+		const renderedFor = this.#host.model();
+		const built = await this.#renderBasePrompt(rebuildSystemPrompt, listed, candidate, renderedFor);
 		// A rebuild that renders the build the base stands in for again changes nothing of its own: the base keeps
 		// its bytes. Under a held settings rebuild the tool definitions keep theirs too; otherwise they follow this
 		// process's state, as its own build's would.
@@ -7372,7 +7409,7 @@ export class SessionTools {
 					commit: () => !this.#host.isDisposed() && isCurrent?.() !== false,
 				};
 			}
-			return this.#keptBasePreparation(previousBaseSystemPrompt, candidate, isCurrent);
+			return this.#keptBasePreparation(previousBaseSystemPrompt, candidate, renderedFor, isCurrent);
 		}
 		const promptTools = activeToolNames
 			.map(name => this.#toolRegistry.get(name))
@@ -7413,10 +7450,8 @@ export class SessionTools {
 				}
 				this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
 				invalidateToolSchemaMetadata(this.#host.agent.state.tools);
-				this.#promptModelKey = this.#currentPromptModelKey();
+				this.#recordPromptModel(renderedFor);
 				this.#promptHiddenSkillNames = this.#hiddenSkillNames;
-				this.#promptInlineDescriptors = this.#currentInlineDescriptors();
-				this.#promptTemplate = this.#currentPromptTemplate();
 				this.#lastAppliedToolSignature = signature;
 				this.#recordBasePromptListing(activeToolNames, built.toolCommandCatalogNames);
 				return true;
@@ -7447,20 +7482,22 @@ export class SessionTools {
 			// The roster's tool commands render the committed routes, not the live ones.
 			mcpRoutes: this.#promptSurface.mcpRoutes,
 		};
-		const built = await this.#renderBasePrompt(rebuildSystemPrompt, roster, candidate);
+		const renderedFor = this.#host.model();
+		const built = await this.#renderBasePrompt(rebuildSystemPrompt, roster, candidate, renderedFor);
 		if (!sameItems(built.systemPrompt, previousBaseSystemPrompt)) return undefined;
-		return this.#keptBasePreparation(previousBaseSystemPrompt, candidate, isCurrent, built);
+		return this.#keptBasePreparation(previousBaseSystemPrompt, candidate, renderedFor, isCurrent, built);
 	}
 
 	/**
 	 * A rebuild that keeps `base`, the base prompt it was prepared against: the commit publishes `candidate`, the
-	 * surface the tool definitions render from, and what a commit records beside it, and leaves the base's bytes. With
-	 * `render`, the render of this process's own build that has those bytes, the commit records it as that build
-	 * ({@link #recordOwnBuild}).
+	 * surface the tool definitions render from, and what a commit records beside it, the model the render that keeps
+	 * the base was rendered for (`renderedFor`) among it, and leaves the base's bytes. With `render`, the render of this
+	 * process's own build that has those bytes, the commit records it as that build ({@link #recordOwnBuild}).
 	 */
 	#keptBasePreparation(
 		base: string[],
 		candidate: PromptSurface,
+		renderedFor: Model | undefined,
 		isCurrent: (() => boolean) | undefined,
 		render?: OwnBuildRender,
 	): SystemPromptPreparation {
@@ -7474,9 +7511,8 @@ export class SessionTools {
 				this.#host.clearMemoryPromotionSnapshot();
 				this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
 				invalidateToolSchemaMetadata(this.#host.agent.state.tools);
-				this.#promptModelKey = this.#currentPromptModelKey();
+				this.#recordPromptModel(renderedFor);
 				this.#promptHiddenSkillNames = this.#hiddenSkillNames;
-				this.#promptInlineDescriptors = this.#currentInlineDescriptors();
 				return true;
 			},
 		};
