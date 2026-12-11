@@ -3782,7 +3782,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		this.#appendOnlyResponses = new AppendOnlyResponses(
 			this.sessionManager,
-			() => this.#tools.appendOnlyPrompt.epoch,
+			this.#tools.appendOnlyPrompt,
 			(model, tools) => this.agent.normalizeNativeTools(model, tools),
 		);
 		this.#ttsr = new TtsrCoordinator(ttsrHost, config.ttsrManager);
@@ -4144,6 +4144,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			getContextBreakdown: options => this.getContextBreakdown(options),
 			getContextUsage: options => this.getContextUsage(options),
 			observedPromptCacheEntry: () => this.observedPromptCacheEntry(),
+			retainsAppendOnlyPrefix: () => this.#appendOnlyResponses.retainsPrefix(),
 			getContextAnswer: reader => this.#stats.getContextAnswer(reader),
 			shake: (mode, options) => this.shake(mode, options),
 			dropImages: () => this.dropImages(),
@@ -7803,11 +7804,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	markPromptCacheDispatched(context: Context): void {
 		this.#promptCacheDispatch.get(context)?.();
-	}
-
-	/** Keeps the first system prompt dispatched on each append-only model. */
-	recordDispatchedSystemPrompt(model: Model, context: Context): void {
-		if (isAppendOnlyModel(model)) this.#tools.appendOnlyPrompt.record(model, context.systemPrompt ?? []);
 	}
 
 	openAIResponsesPrefix(model: Model, context: Context): OpenAIResponsesPrefixStore | undefined {

@@ -121,7 +121,7 @@ export class AppendOnlySystemPrompt {
 		return this.#readBranch().leading.get(promptCacheModelKey(model, undefined));
 	}
 
-	/** Record the prompt when the main request dispatches, not when a build or hook merely prepares it. */
+	/** Record the leading developer items a main request sent, once the provider accepted it. */
 	record(model: Model, blocks: string[]): void {
 		const modelKey = promptCacheModelKey(model, undefined);
 		if (this.#readBranch().leading.has(modelKey)) return;

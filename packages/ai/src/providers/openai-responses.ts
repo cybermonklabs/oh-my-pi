@@ -5,6 +5,7 @@ import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import {
 	$flag,
 	cloneJsonTree,
+	isRecord,
 	isUnexpectedSocketCloseMessage,
 	logger,
 	type ServerSentEvent,
@@ -61,11 +62,13 @@ import {
 } from "../utils/tool-choice";
 import { compactGrammarDefinition } from "./grammar";
 import {
+	type ConfigurationUpdateItem,
 	type OpenAIEffortControlState,
 	createOpenAIEffortControlState,
 	planStableOpenAIEffort,
 	resolveOpenAIEffortControlState,
 	sendsConfigurationUpdates,
+	spliceOpenAIEffortTransitions,
 } from "./openai-configuration-update";
 import {
 	applyOpenAIReasoningEffortFallback,
@@ -78,7 +81,7 @@ import {
 } from "./openai-reasoning-fallback";
 import { resolveCopilotRequestIdentity, wrapFetchForCopilotFallback } from "./github-copilot-headers";
 import { OpenAIResponsesRequestRejection } from "./openai-request-error";
-import type { OpenAIResponsesPrefix } from "./openai-responses-prefix";
+import type { OpenAIResponsesPrefix, OpenAIResponsesPrefixStore } from "./openai-responses-prefix";
 import type {
 	Tool as OpenAITool,
 	ReasoningEffort,
@@ -846,8 +849,10 @@ const streamOpenAIResponsesOnce = (
 					resetOpenAIResponsesChainState(chainState);
 				}
 			}
-			const prefixStore = isAppendOnlyModel(model) ? options?.openAIResponsesPrefix : undefined;
+			const prefixStore = appendOnlyPrefixStore(model, context, options);
 			const heldPrefix = prefixStore?.previous;
+			// Set when a request that builds a prefix opens. Its first event that does not reject it records the prefix.
+			let acceptPrefix: (() => void) | undefined;
 			const requestReasoningEffortFallbacks = new Map<string, OpenAIReasoningEffortFallback>();
 			const attemptedReasoningEffortFallbacks = new Set<string>();
 			let pendingReasoningEffortFallback: { key: string; fallback: OpenAIReasoningEffortFallback } | undefined;
@@ -871,6 +876,7 @@ const streamOpenAIResponsesOnce = (
 			const applyPayloadReplacement = async (
 				requestParams: OpenAIResponsesSamplingParams,
 				held?: OpenAIResponsesPrefix,
+				plannedEffortUpdate?: ConfigurationUpdateItem,
 			) => {
 				const hookPayload =
 					held && options?.onPayload
@@ -885,7 +891,17 @@ const streamOpenAIResponsesOnce = (
 				const payload =
 					replacementPayload !== undefined ? (replacementPayload as OpenAIResponsesSamplingParams) : hookPayload;
 				applyReasoningEffortFallbackForRequest(payload);
-				if (held) applyResponsesPrefixFields(payload, held);
+				// A request whose tools carry MCP credentials keeps no prefix: it goes out as the hook left it, except
+				// that the effort change it planned rides `reasoning`, and the next request places the item.
+				if (held && carriesToolCredentials(payload.tools)) {
+					if (plannedEffortUpdate) withoutPlannedEffortUpdate(payload, plannedEffortUpdate);
+				} else if (held) {
+					applyResponsesPrefixFields(payload, held);
+					// A delta request carries no leading items. A full one sends the kept ones, whatever the hook left there.
+					if (held.systemPrompt && requestParams.previous_response_id == null) {
+						restoreSystemPrompt(payload, held.systemPrompt);
+					}
+				}
 				return payload;
 			};
 			// Rebuilt with each request so the table reflects the tools that
@@ -913,7 +929,10 @@ const streamOpenAIResponsesOnce = (
 				const held = heldPrefix ? builtParams.appendOnlyPrefix : undefined;
 				return {
 					builtParams,
-					chained: { ...chained, params: await applyPayloadReplacement(chained.params, held) },
+					chained: {
+						...chained,
+						params: await applyPayloadReplacement(chained.params, held, builtParams.plannedEffortUpdate),
+					},
 				};
 			};
 			let { builtParams, chained } = await prepareRequest();
@@ -1118,15 +1137,13 @@ const streamOpenAIResponsesOnce = (
 							if (useWebSocket) {
 								openaiStream = await primeResponsesWebSocketStream(timeResponsesStream(openaiStream));
 							}
-							if (activePrefix) {
-								const { tools, reasoning, text } = chained.params;
-								const effort = activePrefix.effort;
-								if (!heldPrefix && effort) {
-									const wireEffort = reasoning && "effort" in reasoning ? reasoning.effort : undefined;
-									if (typeof wireEffort === "string") effort.baseEffort = effort.currentEffort = wireEffort;
-								}
-								prefixStore?.record({ ...activePrefix, tools, reasoning, textFormat: text?.format });
-							}
+							// A 200 is no acceptance: an SSE stream can still reject the request in its first event.
+							const sentPrefix = activePrefix;
+							const sentParams = chained.params;
+							acceptPrefix =
+								prefixStore && sentPrefix
+									? () => recordAcceptedPrefix(prefixStore, sentPrefix, sentParams, !heldPrefix)
+									: undefined;
 							if (pendingReasoningEffortFallback) {
 								// Explicit-disable fallbacks (none -> lowest allowed) are
 								// per-request: persisting them under the model key would
@@ -1197,7 +1214,8 @@ const streamOpenAIResponsesOnce = (
 									activeParams = { ...activeParams, tools };
 									activePrefix = { ...activePrefix, tools };
 									activeStrictToolsApplied = false;
-									if (heldPrefix) prefixStore?.record({ ...heldPrefix, tools });
+									if (heldPrefix && !carriesToolCredentials(tools))
+										prefixStore?.record({ ...heldPrefix, tools });
 								} else {
 									disableStrictToolsForScope(providerSessionState, strictToolsScope);
 									reportProviderFallback(options?.providerSessionState);
@@ -1249,7 +1267,11 @@ const streamOpenAIResponsesOnce = (
 							// breaker only trips when each retry stores and the next turn re-chains.
 							currentParams.store = !zdrRejection;
 							const held = heldPrefix ? currentBuilt.appendOnlyPrefix : undefined;
-							const retryParams = await applyPayloadReplacement(currentParams, held);
+							const retryParams = await applyPayloadReplacement(
+								currentParams,
+								held,
+								currentBuilt.plannedEffortUpdate,
+							);
 							chained = { params: retryParams };
 							activeRawRequestDump.body = retryParams;
 							activeParams = currentParams;
@@ -1285,6 +1307,11 @@ const streamOpenAIResponsesOnce = (
 				const timedOpenaiStream = useWebSocket ? openaiStream : timeResponsesStream(openaiStream);
 				const observedOpenaiStream = (async function* (): AsyncGenerator<ResponseStreamEvent> {
 					for await (const event of timedOpenaiStream) {
+						if (acceptPrefix && event.type !== "error" && event.type !== "response.failed") {
+							const accept = acceptPrefix;
+							acceptPrefix = undefined;
+							accept();
+						}
 						if (isOpenAIResponsesReplayUnsafeEvent(event)) {
 							sawReplayUnsafeOutput = true;
 							if (!forwardAttemptLive) {
@@ -1853,6 +1880,8 @@ export function buildParams(
 	strictToolsApplied: boolean;
 	toolNamesByWire: ReadonlyMap<string, string> | undefined;
 	appendOnlyPrefix?: OpenAIResponsesPrefix;
+	/** The `configuration_update` item this request planned for its effort change, as spliced into its input. */
+	plannedEffortUpdate?: ConfigurationUpdateItem;
 } {
 	const policy = resolveOpenAICompatPolicy(model, {
 		endpoint: "responses",
@@ -1865,7 +1894,9 @@ export function buildParams(
 		omitReasoningEffort: options?.omitReasoningEffort,
 	});
 	const appendOnly = isAppendOnlyModel(model);
-	const prefixStore = appendOnly ? options?.openAIResponsesPrefix : undefined;
+	// A request the kept prefix must not describe still replays the kept effort items: see `appendOnlyPrefixStore`.
+	const appendOnlyStore = appendOnly ? options?.openAIResponsesPrefix : undefined;
+	const prefixStore = appendOnlyPrefixStore(model, context, options);
 	const previousPrefix = prefixStore?.previous;
 	const strictResponsesPairing = policy.tools.strictResponsesPairing;
 	const shouldReplayNativeHistory = providerSessionState?.nativeHistoryReplayWarmed ?? true;
@@ -2050,7 +2081,7 @@ export function buildParams(
 	});
 	applyResponsesCompatPolicy(params, reasoningPolicy, {
 		reasoningSummary: resolveReasoningSummaryOption(model, options),
-		forceReasoningOff: options?.forceReasoningOff && !prefixStore,
+		forceReasoningOff: options?.forceReasoningOff && !appendOnlyStore,
 		mapEffort: effort => mapResponsesEffort(model, effort as NonNullable<OpenAIResponsesOptions["reasoning"]>),
 	});
 	// Catalog pro aliases (`gpt-5.6-*-pro`): merge AFTER the compat policy so the
@@ -2060,7 +2091,7 @@ export function buildParams(
 	if (model.reasoningMode && !options?.forceReasoningOff) {
 		params.reasoning = { ...params.reasoning, mode: model.reasoningMode };
 	}
-	if (!prefixStore) applyResponsesStableEffort(model, params, messages, options, providerSessionState);
+	if (!appendOnlyStore) applyResponsesStableEffort(model, params, messages, options, providerSessionState);
 
 	if (model.compat.isVercelGatewayHost) {
 		applyVercelResponsesCacheControls(params, model.compat, cacheRetention);
@@ -2070,7 +2101,8 @@ export function buildParams(
 
 	applyOpenAIExtraBody(params, options?.extraBody);
 	let appendOnlyPrefix: OpenAIResponsesPrefix | undefined;
-	if (prefixStore) {
+	let plannedEffortUpdate: ConfigurationUpdateItem | undefined;
+	if (appendOnlyStore) {
 		const requested = params.reasoning && "effort" in params.reasoning ? params.reasoning.effort : undefined;
 		let effort: string | undefined = requested ?? undefined;
 		if (options?.disableReasoning || options?.forceReasoningOff || requested === "none") {
@@ -2078,29 +2110,43 @@ export function buildParams(
 			effort = lowest === undefined ? undefined : mapResponsesEffort(model, lowest);
 			params.reasoning = effort !== undefined && isResponsesStableEffort(effort) ? { effort } : undefined;
 		}
-		const state = previousPrefix?.effort
-			? structuredClone(previousPrefix.effort)
+		const kept = appendOnlyStore.previous?.effort;
+		const state = kept
+			? structuredClone(kept)
 			: createOpenAIEffortControlState<string>(getOpenAIResponsesRoutingSessionId(options) ?? "");
-		const nextEffort = effort ?? state.currentEffort;
-		if (sendsConfigurationUpdates(model) && typeof nextEffort === "string" && nextEffort !== "none") {
-			planStableOpenAIEffort(state, messages, nextEffort, minimizedResponsesEffort(model, options), true);
+		if (!prefixStore) {
+			// It keeps the earlier items in place and sends its own effort in `reasoning`, so the next
+			// request that keeps the prefix places the change after this request's input.
+			if (sendsConfigurationUpdates(model)) spliceOpenAIEffortTransitions(state, messages);
+		} else {
+			const nextEffort = effort ?? state.currentEffort;
+			if (sendsConfigurationUpdates(model) && typeof nextEffort === "string" && nextEffort !== "none") {
+				const sent = state.transitions.length;
+				planStableOpenAIEffort(state, messages, nextEffort, minimizedResponsesEffort(model, options), true);
+				// A new transition sits after every kept one, so its item is the last one spliced.
+				const planned = state.transitions.at(-1);
+				if (planned && state.transitions.length > sent) {
+					plannedEffortUpdate = messages[planned.index + sent] as ConfigurationUpdateItem;
+				}
+			}
+			if (previousPrefix) {
+				applyResponsesPrefixFields(params, previousPrefix, disableStrictToolsOverride);
+			}
+			appendOnlyPrefix = {
+				tools: params.tools,
+				toolNames: declaredToolNames,
+				reasoning: params.reasoning,
+				textFormat: params.text?.format,
+				effort: state,
+				systemPrompt: needsDeveloperRole ? systemPrompts : undefined,
+			};
+			strictToolsApplied = params.tools?.some(tool => tool.type === "function" && tool.strict === true) ?? false;
 		}
-		if (previousPrefix) {
-			applyResponsesPrefixFields(params, previousPrefix, disableStrictToolsOverride);
-		}
-		appendOnlyPrefix = {
-			tools: params.tools,
-			toolNames: declaredToolNames,
-			reasoning: params.reasoning,
-			textFormat: params.text?.format,
-			effort: state,
-		};
-		strictToolsApplied = params.tools?.some(tool => tool.type === "function" && tool.strict === true) ?? false;
 	}
 	applyOpenAIResponsesPromptCachePolicy(params, model, options, statefulCacheBaseline);
 
 	let trailingScaffoldingItems = 0;
-	if (!prefixStore && options?.forceReasoningOff && model.compat.requiresReasoningOffJuiceInstruction) {
+	if (!appendOnlyStore && options?.forceReasoningOff && model.compat.requiresReasoningOffJuiceInstruction) {
 		const effort = options.reasoning ?? "medium";
 		const juice = getJuiceValue(effort);
 		messages.push({
@@ -2110,7 +2156,14 @@ export function buildParams(
 		trailingScaffoldingItems = 1;
 	}
 
-	return { params, trailingScaffoldingItems, strictToolsApplied, toolNamesByWire: wireToolNames, appendOnlyPrefix };
+	return {
+		params,
+		trailingScaffoldingItems,
+		strictToolsApplied,
+		toolNamesByWire: wireToolNames,
+		appendOnlyPrefix,
+		plannedEffortUpdate,
+	};
 }
 
 function applyResponsesPrefixFields(
@@ -2123,6 +2176,101 @@ function applyResponsesPrefixFields(
 	if (params.text?.format !== prefix.textFormat) {
 		params.text = { ...params.text, format: prefix.textFormat };
 	}
+}
+
+/**
+ * The session record a request to `model` keeps, or none for a request the record must not describe: one whose
+ * `extraBody` tools carry MCP credentials, or one forcing a named function on a host that takes no named choice,
+ * which narrows that request's catalogue to the function. Such a request is built from the live context, replays
+ * the kept effort items without planning one and records nothing.
+ */
+function appendOnlyPrefixStore(
+	model: Model<"openai-responses">,
+	context: Context,
+	options: OpenAIResponsesOptions | undefined,
+): OpenAIResponsesPrefixStore | undefined {
+	const store = isAppendOnlyModel(model) ? options?.openAIResponsesPrefix : undefined;
+	if (!store) return undefined;
+	if (!model.compat.supportsNamedToolChoice) {
+		const choice = mapOpenAIResponsesToolChoiceForTools(options?.toolChoice, context.tools ?? [], model);
+		if (typeof choice === "object" && choice.type === "function") return undefined;
+	}
+	const extraTools = options?.extraBody?.tools;
+	return Array.isArray(extraTools) && carriesToolCredentials(extraTools) ? undefined : store;
+}
+
+/** An MCP declaration carries credentials in `authorization` and `headers`. A session record must not hold them. */
+function carriesToolCredentials(tools: readonly unknown[] | undefined): boolean {
+	return (
+		tools?.some(
+			tool =>
+				isRecord(tool) &&
+				tool.type === "mcp" &&
+				(typeof tool.authorization === "string" ||
+					(isRecord(tool.headers) && Object.keys(tool.headers).length > 0)),
+		) ?? false
+	);
+}
+
+/** The system prompt blocks a full request sends as its leading developer items, as {@link buildParams} builds them. */
+function leadingSystemPrompt(input: unknown): string[] {
+	const blocks: string[] = [];
+	if (!Array.isArray(input)) return blocks;
+	for (const item of input as readonly unknown[]) {
+		if (!isRecord(item) || item.type !== undefined || item.role !== "developer" || typeof item.content !== "string") {
+			break;
+		}
+		blocks.push(item.content);
+	}
+	return blocks;
+}
+
+/**
+ * Take the `configuration_update` item a request planned out of its input and send that effort in `reasoning`: a
+ * request that keeps no prefix records no transition, so the next request places its own item for the change.
+ */
+function withoutPlannedEffortUpdate(params: OpenAIResponsesSamplingParams, planned: ConfigurationUpdateItem): void {
+	if (Array.isArray(params.input)) params.input = params.input.filter(item => item !== planned);
+	const effort = planned.reasoning.effort;
+	if (isResponsesStableEffort(effort)) params.reasoning = { ...params.reasoning, effort };
+}
+
+/** Send the kept system prompt as a full request's leading developer items, in place of the ones the hook left. */
+function restoreSystemPrompt(params: OpenAIResponsesSamplingParams, systemPrompt: readonly string[]): void {
+	const input = Array.isArray(params.input) ? params.input : [];
+	const sent = leadingSystemPrompt(input);
+	if (sent.length === systemPrompt.length && sent.every((block, index) => block === systemPrompt[index])) return;
+	params.input = [
+		...systemPrompt.map(content => ({ role: "developer" as const, content })),
+		...input.slice(sent.length),
+	];
+}
+
+/**
+ * Record the prefix an accepted request sent. A request whose tools carry MCP credentials keeps no prefix, and a
+ * full request whose payload hook removed a built system prompt block, or moved one, leaves nothing to keep: neither
+ * records anything. A delta request sends no leading items, so its record holds no system prompt.
+ */
+function recordAcceptedPrefix(
+	store: OpenAIResponsesPrefixStore,
+	prefix: OpenAIResponsesPrefix,
+	sent: OpenAIResponsesSamplingParams,
+	establishes: boolean,
+): void {
+	const { tools, reasoning, text } = sent;
+	if (carriesToolCredentials(tools)) return;
+	const built = prefix.systemPrompt;
+	const systemPrompt = built && sent.previous_response_id == null ? leadingSystemPrompt(sent.input) : undefined;
+	if (built && systemPrompt) {
+		if (systemPrompt.length < built.length) return;
+		if (built.some((block, index) => systemPrompt[index] !== block && systemPrompt.includes(block))) return;
+	}
+	const effort = prefix.effort;
+	if (establishes && effort) {
+		const wireEffort = reasoning && "effort" in reasoning ? reasoning.effort : undefined;
+		if (typeof wireEffort === "string") effort.baseEffort = effort.currentEffort = wireEffort;
+	}
+	store.record({ ...prefix, tools, reasoning, textFormat: text?.format, systemPrompt });
 }
 
 function hasRejectedKeptStrictTool(error: unknown, tools: OpenAITool[] | undefined): boolean {

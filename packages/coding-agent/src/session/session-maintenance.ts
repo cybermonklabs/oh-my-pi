@@ -593,6 +593,8 @@ export interface SessionMaintenanceHost {
 	getContextUsage(options?: { contextWindow?: number }): ContextUsage | undefined;
 	/** The prompt cache entry the next request would read (`AgentSession.getPromptCacheStatus`'s entry). */
 	observedPromptCacheEntry(): ObservedPromptCacheEntry | undefined;
+	/** Whether any model keeps an append-only prefix in the branch's current compaction epoch. */
+	retainsAppendOnlyPrefix(): boolean;
 	/** The anchor turn's answer in {@link getContextUsage}, also counted as `reader`'s request replays it. */
 	getContextAnswer(reader: ContextAnswerReader): ContextAnswer | undefined;
 	shake(mode: ShakeMode, options?: { config?: ShakeConfig; signal?: AbortSignal }): Promise<ShakeResult>;
@@ -926,7 +928,7 @@ export class SessionMaintenance {
 			this.#tokenizer,
 			this.#withPlanProtection({
 				...DEFAULT_PRUNE_CONFIG,
-				model,
+				retainsPrefix: this.#host.retainsAppendOnlyPrefix(),
 				pruneUseless: this.#compactionSettings.dropUseless,
 				// Cache-stable boundary: never re-write the warm, already-sent prefix
 				// (deep stale/age victims) or summarized-away entries every turn.
@@ -969,7 +971,7 @@ export class SessionMaintenance {
 			branchEntries,
 			this.#tokenizer,
 			this.#withPlanProtection({
-				model,
+				retainsPrefix: this.#host.retainsAppendOnlyPrefix(),
 				supersedeKey: supersedeReads ? readToolSupersedeKey : undefined,
 				supersedeComplete: isCompleteReadResult,
 				pruneUseless: dropUseless,
