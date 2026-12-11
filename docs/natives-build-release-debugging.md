@@ -268,9 +268,9 @@ Every target: `pi_natives.<platform>-<arch>.node`. musl addons reuse the gnu fil
 
 ## Runtime flags
 
-- `PI_NATIVES_DIR`: shared native-addon and grammar root. Compiled addons extract into `<version>/embedded-<sha256>/`; Windows packages stage into `<version>-<leaf digest prefix>/`. Values are trimmed, `~`-expanded and normalized; empty or relative values are ignored. Other state stays at its usual location. Keep the directory writable only by trusted users: reuse checks size within a private build path rather than hashing cached bytes before dlopen.
+- `PI_NATIVES_DIR`: shared native-addon and grammar root. Compiled addons extract into `<version>/embedded-<sha256>/`; Windows packages stage into `<version>-<leaf digest prefix>/`. Values are trimmed, `~`-expanded and normalized; empty or relative values are ignored. Other state stays at its usual location. Keep the directory writable only by trusted users. Reuse checks size within a private build path rather than hashing cached bytes before dlopen. The loader checks the addon's version only after loading it, so a same-sized file planted by another user would be loaded.
   It is one answer per process and its worker threads, fixed before omp applies dotenv. Set directory variables in the launch environment, not omp's dotenv files. Commands retain launch `PI_NATIVES_DIR`; omp children inherit the resolved directory privately. [The natives directory](natives-addon-loader-runtime.md#the-natives-directory) describes precedence and child environments.
-  Cleanup keeps caches used within a day and any older cache it can establish is in use. It claims stale directories by rename, rechecks activity and holders, and recovers a concurrent start's own cached addon when needed. Complete copies remain usable in a read-only cache.
+  Cleanup keeps caches used within a day and any older cache it can establish is in use. It claims stale directories by rename, rechecks activity and holders, and recovers a concurrent start's own cached addon when needed. Complete copies remain usable in a read-only cache. If a running process's cache directory is removed, its next fresh process start extracts the addon again.
 - `PI_DEBUG_STARTUP`: writes synchronous `[startup] native:…` markers to stderr around loader entry, embedded extraction, candidate loads, and native Tokio runtime installation; use it to localize startup hangs.
 - `PI_COMPILED`: compiled-mode signal. Release compilation constant-folds `process.env.PI_COMPILED` to `"true"`; a populated embedded-addon manifest and Bun embedded URL markers also signal compiled mode.
 
@@ -305,8 +305,8 @@ Typical local loop:
 
 In compiled mode (`PI_COMPILED`, Bun embedded URL markers, or populated embedded manifest):
 
-1. Loader computes versioned cache dir: `<getNativesDir()>/<packageVersion>-<digest prefix>`, the first 12 hex digits of the digest the embedded manifest carries from the binary's build, so two builds of one version use two directories; only a compiled binary with no embedded addon probes `<getNativesDir()>/<packageVersion>`. The root comes from `@oh-my-pi/pi-natives/natives-dir`, shared with pi-utils ([The natives directory](natives-addon-loader-runtime.md#the-natives-directory)).
-2. If the embedded manifest matches platform+version and has a selectable file, loader decompresses all missing or wrong-sized manifest files from their embedded `<addon>.node.zst` frames into that digest-named directory, checking each one's SHA-256 before it renames it into place.
+1. Loader uses `<getNativesDir()>/<packageVersion>` as the version root. The embedded addon's full SHA-256 names its subdirectory, `<version>/embedded-<sha256>/`. Builds with different addon bytes therefore use different paths. The root comes from `@oh-my-pi/pi-natives/natives-dir`, shared with pi-utils ([The natives directory](natives-addon-loader-runtime.md#the-natives-directory)).
+2. If the embedded manifest matches platform and version, the loader selects its one `file`. It decompresses a missing or wrong-sized addon from its embedded `<addon>.node.zst` frame into the hash-named directory. It checks the decompressed bytes against that file's SHA-256 before publication.
 3. Runtime candidate order includes:
    - extracted versioned cache path, if available,
    - versioned cache dir,
