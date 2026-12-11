@@ -32,6 +32,10 @@ import {
 	DAEMON_PTY_COLUMNS,
 	DAEMON_PTY_ROWS,
 	DAEMON_RUNTIME_DIR_ENV,
+	DAEMON_RESUME_LEASE_GRACE_MS,
+	type DaemonLeasePolicy,
+	type DaemonOpenRequest,
+	type DaemonOpenResult,
 	type DaemonCompletionNotification,
 	type DaemonOperation,
 	type DaemonRpcResult,
@@ -145,6 +149,12 @@ interface ManagedDaemon {
 	 * cannot be pinned ({@link pinDaemon}): retried at each refresh.
 	 */
 	pendingKills: PendingKill[];
+	/** Absent for legacy start-created records; adoption never adds an idle policy. */
+	leasePolicy?: DaemonLeasePolicy;
+	leases: Set<string>;
+	leaseIdleTimer?: NodeJS.Timeout;
+	/** Monotonic disconnect-grace deadline, retained across intervening consumer leases. */
+	leaseIdleNotBefore?: number;
 }
 
 /**
@@ -612,8 +622,12 @@ class DaemonBroker {
 	 * duplicate processes — one exits on a held resource (e.g. a Chromium
 	 * profile lock) or keeps running untracked.
 	 */
-	readonly #startingNames = new Set<string>();
+	readonly #startingNames = new Map<string, Promise<void>>();
 	readonly #clients = new Set<IpcConnection>();
+	readonly #leases = new Map<string, { record: ManagedDaemon; socket: IpcConnection }>();
+	readonly #socketLeases = new Map<IpcConnection, Set<string>>();
+	/** Pre-lease clients have no release operation: one implicit keeper per adopted record and live socket. */
+	readonly #legacyLeases = new Map<IpcConnection, Set<ManagedDaemon>>();
 	readonly #ownerSockets = new Map<string, { socket: IpcConnection; subscriptionId: string | undefined }>();
 	readonly #completionSubscriptions = new Map<string, string | undefined>();
 	readonly #pendingCompletions = new Map<string, Map<string, DaemonCompletionNotification>>();
@@ -723,6 +737,7 @@ class DaemonBroker {
 			// callback cannot settle the stale record over the new owner's metadata.
 			if (detached) record.generation++;
 			clearTimeout(record.restartTimer);
+			clearTimeout(record.leaseIdleTimer);
 			try {
 				await record.log?.close();
 			} catch (error) {
@@ -731,6 +746,9 @@ class DaemonBroker {
 			await record.persistQueue;
 		}
 		this.#ownerSockets.clear();
+		this.#leases.clear();
+		this.#socketLeases.clear();
+		this.#legacyLeases.clear();
 		for (const socket of this.#sockets) socket.destroy();
 		this.#sockets.clear();
 		this.#clients.clear();
@@ -771,6 +789,7 @@ class DaemonBroker {
 				this.#sockets.delete(socket);
 				if (!authenticated) return;
 				this.#clients.delete(socket);
+				this.#dropSocketLeases(socket);
 				this.#scheduleIdleShutdown();
 				for (const [owner, registration] of this.#ownerSockets) {
 					if (registration.socket === socket) this.#ownerSockets.delete(owner);
@@ -873,7 +892,7 @@ class DaemonBroker {
 			if (controller) this.#inFlight.set(id, { socket, controller });
 			let result: DaemonRpcResult;
 			try {
-				result = await this.#dispatch(request.operation, socket, controller?.signal);
+				result = await this.#dispatch(request.operation, socket, request.unitLeases === true, controller?.signal);
 			} finally {
 				if (controller && this.#inFlight.get(id)?.controller === controller) this.#inFlight.delete(id);
 			}
@@ -895,14 +914,30 @@ class DaemonBroker {
 		}
 	}
 
-	async #dispatch(operation: DaemonOperation, socket: IpcConnection, signal?: AbortSignal): Promise<DaemonRpcResult> {
+	async #dispatch(
+		operation: DaemonOperation,
+		socket: IpcConnection,
+		unitLeases: boolean,
+		signal?: AbortSignal,
+	): Promise<DaemonRpcResult> {
 		switch (operation.op) {
 			case "ping":
 				return { op: "ping", projectDir: this.#projectDir };
 			case "start":
 				return this.#start(operation.spec, operation.owner, operation.replace, operation.awaitReady);
+			case "open":
+				return this.#open(operation, socket);
+			case "release": {
+				const lease = this.#leases.get(operation.lease);
+				if (lease?.socket === socket) this.#dropLease(operation.lease);
+				return { op: "release" };
+			}
 			case "list": {
 				await Promise.all([...this.#records.values()].map(record => this.#refreshDetached(record, "request")));
+				if (!unitLeases) {
+					// A rejected describe may race a creation: old clients can adopt from its list fallback.
+					for (const record of this.#records.values()) this.#keepLegacyBrowser(record, socket);
+				}
 				return {
 					op: "list",
 					daemons: orderDaemonsForListing([...this.#records.values()].map(record => record.snapshot)),
@@ -911,6 +946,7 @@ class DaemonBroker {
 			case "logs":
 				return this.#logs(operation, signal);
 			case "wait":
+				if (!unitLeases) this.#keepLegacyBrowser(this.#record(operation.name), socket);
 				return this.#wait(operation, signal);
 			case "cancel": {
 				const inFlight = this.#inFlight.get(operation.requestId);
@@ -923,8 +959,12 @@ class DaemonBroker {
 				return this.#send(operation);
 			case "stop": {
 				const record = this.#record(operation.name);
-				if (operation.id === undefined || operation.id === record.snapshot.id) {
-					await this.#stopRecord(record, operation.timeoutMs);
+				if (
+					(operation.id === undefined || operation.id === record.snapshot.id) &&
+					(operation.startedAt === undefined || operation.startedAt === record.snapshot.startedAt) &&
+					(operation.generation === undefined || operation.generation === record.generation)
+				) {
+					await this.#stopRecord(record, operation.timeoutMs, record.generation);
 				}
 				return { op: "stop", daemon: record.snapshot };
 			}
@@ -934,15 +974,186 @@ class DaemonBroker {
 				return this.#mode(operation);
 			case "describe": {
 				const record = this.#record(operation.name);
+				if (!unitLeases) this.#keepLegacyBrowser(record, socket);
 				await this.#refreshDetached(record, "request");
-				return { op: "describe", daemon: record.snapshot, spec: record.spec };
+				return { op: "describe", daemon: record.snapshot, spec: record.spec, generation: record.generation };
 			}
 			case "shutdown":
 				return { op: "shutdown" };
 		}
 	}
 
-	async #start(spec: DaemonSpec, owner?: string, replace = false, awaitReady = true): Promise<DaemonRpcResult> {
+	async #open(request: DaemonOpenRequest, socket: IpcConnection): Promise<DaemonOpenResult> {
+		const name = request.spec.name;
+		let record: ManagedDaemon;
+		let created = false;
+		for (;;) {
+			const starting = this.#startingNames.get(name);
+			if (starting) {
+				await starting;
+				continue;
+			}
+			const existing = this.#records.get(name);
+			if (existing) await this.#refreshDetached(existing, "request");
+			// A start may have reserved or replaced the name while refresh yielded.
+			if (this.#startingNames.has(name) || this.#records.get(name) !== existing) continue;
+			if (request.id !== undefined || request.startedAt !== undefined || request.generation !== undefined) {
+				if (
+					!existing ||
+					terminalState(existing.snapshot.state) ||
+					existing.snapshot.state === "stopping" ||
+					(request.id !== undefined && existing.snapshot.id !== request.id) ||
+					(request.startedAt !== undefined && existing.snapshot.startedAt !== request.startedAt) ||
+					(request.generation !== undefined && existing.generation !== request.generation)
+				) {
+					throw new Error(`Daemon ${name} no longer has the requested browser generation`);
+				}
+			}
+			if (
+				existing &&
+				!terminalState(existing.snapshot.state) &&
+				existing.snapshot.state !== "stopping" &&
+				!request.replace
+			) {
+				record = existing;
+			} else {
+				const started = await this.#start(
+					request.spec,
+					request.owner,
+					request.replace || existing?.snapshot.state === "stopping",
+					false,
+					request.policy,
+				);
+				if (started.op !== "start") throw new Error(`Unexpected broker response ${started.op}`);
+				const current = this.#records.get(name);
+				if (!current || current.snapshot.id !== started.daemon.id) {
+					throw new Error(`Daemon ${name} was replaced while opening`);
+				}
+				record = current;
+				created = true;
+			}
+			break;
+		}
+		if (socket.closed) {
+			this.#evaluateLeaseIdle(record);
+			throw new Error("Browser lease connection closed while opening");
+		}
+		const lease = request.lease === false ? undefined : this.#addLease(record, socket);
+		const generation = record.generation;
+		let readyTimedOut = false;
+		try {
+			if (request.awaitReady !== false && record.spec.ready && !terminalState(record.snapshot.state)) {
+				readyTimedOut = !(await this.#waitUntil(
+					record,
+					() =>
+						record.generation !== generation ||
+						record.snapshot.readyAt !== undefined ||
+						terminalState(record.snapshot.state),
+					record.spec.ready.timeoutMs,
+				));
+			}
+			await record.persistQueue;
+			if (record.generation !== generation) throw new Error(`Daemon ${name} was restarted while opening`);
+			return { op: "open", daemon: { ...record.snapshot }, generation, lease, created, readyTimedOut };
+		} catch (error) {
+			if (lease !== undefined) this.#dropLease(lease);
+			throw error;
+		} finally {
+			this.#evaluateLeaseIdle(record);
+		}
+	}
+
+	/** Old clients cannot release an adoption; it lasts only while their socket does, plus reconnect grace. */
+	#keepLegacyBrowser(record: ManagedDaemon, socket: IpcConnection): void {
+		if (!record.leasePolicy || terminalState(record.snapshot.state) || socket.closed) return;
+		let keepers = this.#legacyLeases.get(socket);
+		if (keepers?.has(record)) return;
+		if (!keepers) {
+			keepers = new Set();
+			this.#legacyLeases.set(socket, keepers);
+		}
+		keepers.add(record);
+		this.#addLease(record, socket);
+	}
+
+	#addLease(record: ManagedDaemon, socket: IpcConnection): string {
+		const id = crypto.randomUUID();
+		this.#leases.set(id, { record, socket });
+		record.leases.add(id);
+		let leases = this.#socketLeases.get(socket);
+		if (!leases) {
+			leases = new Set();
+			this.#socketLeases.set(socket, leases);
+		}
+		leases.add(id);
+		this.#evaluateLeaseIdle(record);
+		return id;
+	}
+
+	#dropLease(id: string): void {
+		const lease = this.#leases.get(id);
+		if (!lease) return;
+		this.#leases.delete(id);
+		const leases = this.#socketLeases.get(lease.socket);
+		leases?.delete(id);
+		if (leases?.size === 0) this.#socketLeases.delete(lease.socket);
+		lease.record.leases.delete(id);
+		this.#evaluateLeaseIdle(lease.record);
+	}
+
+	#dropSocketLeases(socket: IpcConnection): void {
+		const graceUntil = performance.now() + DAEMON_RESUME_LEASE_GRACE_MS;
+		for (const id of this.#socketLeases.get(socket) ?? []) {
+			const record = this.#leases.get(id)?.record;
+			if (record) record.leaseIdleNotBefore = Math.max(record.leaseIdleNotBefore ?? 0, graceUntil);
+			this.#dropLease(id);
+		}
+		this.#socketLeases.delete(socket);
+		this.#legacyLeases.delete(socket);
+	}
+
+	#leaseIdleEligible(record: ManagedDaemon): boolean {
+		return (
+			!this.#shuttingDown &&
+			this.#records.get(record.spec.name) === record &&
+			record.leasePolicy !== undefined &&
+			!record.spec.persist &&
+			!record.spec.detached &&
+			record.leases.size === 0 &&
+			!settledState(record.snapshot.state) &&
+			record.snapshot.state !== "stopping"
+		);
+	}
+
+	#evaluateLeaseIdle(record: ManagedDaemon): void {
+		if (!this.#leaseIdleEligible(record)) {
+			clearTimeout(record.leaseIdleTimer);
+			record.leaseIdleTimer = undefined;
+			return;
+		}
+		if (record.leaseIdleTimer !== undefined) return;
+		const generation = record.generation;
+		const delay = Math.max(record.leasePolicy!.idleMs, (record.leaseIdleNotBefore ?? 0) - performance.now());
+		record.leaseIdleTimer = setTimeout(() => {
+			record.leaseIdleTimer = undefined;
+			if (!this.#leaseIdleEligible(record) || record.generation !== generation) return;
+			record.leaseIdleNotBefore = undefined;
+			void this.#stopRecord(record, 2_000, generation, true).catch(error =>
+				logger.warn("Browser lease idle stop failed", {
+					name: record.spec.name,
+					error: error instanceof Error ? error.message : String(error),
+				}),
+			);
+		}, delay);
+	}
+
+	async #start(
+		spec: DaemonSpec,
+		owner?: string,
+		replace = false,
+		awaitReady = true,
+		leasePolicy?: DaemonLeasePolicy,
+	): Promise<DaemonRpcResult> {
 		if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$/.test(spec.name)) {
 			throw new Error("Daemon name must be 1-48 letters, numbers, dots, underscores, or hyphens");
 		}
@@ -959,7 +1170,8 @@ class DaemonBroker {
 		if (this.#startingNames.has(spec.name)) {
 			throw new Error(`Daemon ${spec.name} is already starting`);
 		}
-		this.#startingNames.add(spec.name);
+		const reservation = Promise.withResolvers<void>();
+		this.#startingNames.set(spec.name, reservation.promise);
 		let record: ManagedDaemon;
 		try {
 			const existing = this.#records.get(spec.name);
@@ -1014,11 +1226,14 @@ class DaemonBroker {
 				completionSubscriptionId: owner === undefined ? undefined : this.#completionSubscriptions.get(owner),
 				pendingCompletions: replace ? (existing?.pendingCompletions ?? []) : [],
 				pendingKills: [],
+				leasePolicy,
+				leases: new Set(),
 			};
 			syncReadyPending(record);
 			this.#records.set(spec.name, record);
 		} finally {
 			this.#startingNames.delete(spec.name);
+			reservation.resolve();
 		}
 		await this.#launch(record);
 		let readyTimedOut = false;
@@ -1446,6 +1661,8 @@ class DaemonBroker {
 		await this.#readDetachedOutput(record, generation);
 		// The output read yields, so a concurrent refresh may settle this generation first.
 		if (generation !== record.generation || settledState(record.snapshot.state)) return;
+		clearTimeout(record.leaseIdleTimer);
+		record.leaseIdleTimer = undefined;
 		record.process = undefined;
 		record.input = undefined;
 		record.pty = undefined;
@@ -1665,9 +1882,14 @@ class DaemonBroker {
 		return { op: "send", daemon: record.snapshot };
 	}
 
-	async #stopRecord(record: ManagedDaemon, timeoutMs: number): Promise<void> {
+	async #stopRecord(record: ManagedDaemon, timeoutMs: number, generation?: number, idle = false): Promise<void> {
 		await this.#refreshDetached(record, "request");
+		if (generation !== undefined && record.generation !== generation) return;
+		// Refresh yields: a new owner may have acquired a lease while this idle stop was waiting.
+		if (idle && !this.#leaseIdleEligible(record)) return;
 		if (terminalState(record.snapshot.state)) return;
+		clearTimeout(record.leaseIdleTimer);
+		record.leaseIdleTimer = undefined;
 		record.stopRequested = true;
 		if (record.restartTimer) {
 			clearTimeout(record.restartTimer);
@@ -1716,6 +1938,7 @@ class DaemonBroker {
 		record.completionSubscriptionId = owner === undefined ? undefined : this.#completionSubscriptions.get(owner);
 		await this.#launch(record);
 		await record.persistQueue;
+		this.#evaluateLeaseIdle(record);
 		return { op: "restart", daemon: record.snapshot };
 	}
 
@@ -1738,6 +1961,7 @@ class DaemonBroker {
 			record.snapshot.persist = record.spec.persist;
 			this.#persist(record);
 		}
+		this.#evaluateLeaseIdle(record);
 		await record.persistQueue;
 		return { op: "mode", daemon: record.snapshot };
 	}
@@ -1903,6 +2127,7 @@ class DaemonBroker {
 					readyPattern: spec.ready?.log ? new RegExp(spec.ready.log, "u") : undefined,
 					consecutiveFailures: 0,
 					persistQueue: Promise.resolve(),
+					leases: new Set(),
 					// Legacy files are rewritten once into the split layout.
 					persistedSpec: legacyLayout ? undefined : JSON.stringify(storedSpec),
 					persistedMeta: legacyLayout ? undefined : JSON.stringify(decoded),
@@ -2001,7 +2226,8 @@ class DaemonBroker {
 			this.#idleTimer = undefined;
 			void (async () => {
 				const livePersistent = [...this.#records.values()].some(
-					record => record.spec.persist && !terminalState(record.snapshot.state),
+					record =>
+						(record.spec.persist || record.leasePolicy !== undefined) && !terminalState(record.snapshot.state),
 				);
 				if (this.#clients.size > 0 || livePersistent) return;
 				if (await hasLiveDaemonProjectPresence(this.#runtimeDir)) {

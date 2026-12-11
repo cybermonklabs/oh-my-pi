@@ -212,6 +212,7 @@ describe("proc:// background jobs", () => {
 			const client: DaemonBrokerClient = {
 				projectDir: process.cwd(),
 				onCompletion: () => () => {},
+				onReconnect: () => () => {},
 				close() {},
 				async request(operation: DaemonOperation): Promise<DaemonRpcResult> {
 					if (operation.op === "list") return { op: "list", daemons: [] };
