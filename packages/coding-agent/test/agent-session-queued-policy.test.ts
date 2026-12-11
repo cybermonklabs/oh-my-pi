@@ -292,7 +292,10 @@ describe("queued user delivery policy", () => {
 				systemPrompt: [
 					...BASE,
 					`tools:${toolNames.join(",")}`,
-					(await backend.buildDeveloperInstructions(dir.path(), dir.path(), settings, session)) ?? "",
+					// Production omits a recall the conversation carries hidden (`recallDelivered`, sdk.ts).
+					(await backend.buildDeveloperInstructions(dir.path(), dir.path(), settings, session, {
+						recallDelivered: session.memoryRecall?.hidden === true,
+					})) ?? "",
 				],
 			}),
 			{ settings, tools: makeTools(), policy },

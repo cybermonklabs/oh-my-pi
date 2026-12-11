@@ -1727,12 +1727,11 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		return outcome;
 	}
 
-	/** Adopts a recall unless a newer turn or reset superseded it; `""` means it found nothing. */
+	/** Adopts a first-turn recall unless a newer turn or reset superseded it; `""` means it found nothing. */
 	#commitRecall(canCommit: () => boolean, context: string, persist: boolean, retry = false): boolean {
 		if (!canCommit()) return false;
-		// Late recovery stays hidden instead of changing the cached system prompt.
-		if (context && !this.hasRecalledForFirstTurn) this.lastRecallSnippet = context;
 		this.hasRecalledForFirstTurn = true;
+		if (context) this.lastRecallSnippet = context;
 		this.#retryRecallAfterFailure = retry;
 		if (persist) {
 			persistRecall(this.session.sessionManager, hindsightRecallScope(this.config, this), {
