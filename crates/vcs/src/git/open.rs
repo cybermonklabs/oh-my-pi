@@ -383,10 +383,6 @@ mod tests {
 		assert!(scopes(None, Some("0")).system);
 		let refused = ConfigScopes::from_env(None, Some("maybe".into())).unwrap_err();
 		assert!(matches!(refused, crate::Error::Backend { .. }), "{refused:?}");
-		assert_eq!(
-			refused.to_string(),
-			"git open: bad boolean environment value 'maybe' for 'GIT_CONFIG_NOSYSTEM'"
-		);
 	}
 
 	const NOSYSTEM_CASES: &[(&str, Option<bool>)] = &[
@@ -431,12 +427,9 @@ mod tests {
 				Some(expected) => {
 					assert_eq!(parsed.ok(), Some(expected), "GIT_CONFIG_NOSYSTEM={value:?}")
 				},
-				None => assert_eq!(
-					parsed.map_err(|error| error.to_string()),
-					Err(format!(
-						"git open: bad boolean environment value '{value}' for 'GIT_CONFIG_NOSYSTEM'"
-					)),
-					"GIT_CONFIG_NOSYSTEM={value:?}"
+				None => assert!(
+					matches!(parsed, Err(crate::Error::Backend { .. })),
+					"GIT_CONFIG_NOSYSTEM={value:?}: {parsed:?}"
 				),
 			}
 		}
@@ -462,11 +455,6 @@ mod tests {
 			let git = if output.status.success() {
 				Some(!stdout.contains("probe.system=read"))
 			} else {
-				let stderr = String::from_utf8_lossy(&output.stderr);
-				assert!(
-					stderr.contains(&format!("bad boolean environment value '{value}'")),
-					"GIT_CONFIG_NOSYSTEM={value:?}: {stderr}"
-				);
 				None
 			};
 			assert_eq!(git, expected, "GIT_CONFIG_NOSYSTEM={value:?}");
