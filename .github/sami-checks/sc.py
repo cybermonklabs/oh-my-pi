@@ -3268,9 +3268,9 @@ def selftest():
            {k: v for k, v in read_clippy_baseline(bl_t).items() if k[0] == "omp-vfs"}))
     # Every lint is a warning (clippy.sh: --cap-lints warn), so clippy's exit no longer says that it
     # found something. Under -D warnings any lint of the crate made it exit 101, and exit 101 with no
-    # finding of its own read UNKNOWN; clippy_dropped checks each message. A real log gives each
-    # message its unit's manifest_path; a message with none (the forms above) is the crate's by
-    # its span, and another crate's manifest is not.
+    # finding of its own read UNKNOWN; clippy_dropped is that cross-check, message by message. A real
+    # log gives each message its unit's manifest_path; a message with none (the forms above) is the
+    # crate's by its span, and another crate's manifest is not.
     def wmsg(spans, code="clippy::needless_raw_string_hashes", text=hashes, manifest=vfs_manifest):
         return json.dumps({"reason": "compiler-message", "manifest_path": manifest, "target": {"kind": ["lib"], "name": "omp_vfs"},
                            "message": {"message": text, "level": "warning", "code": {"code": code} if code else None,
