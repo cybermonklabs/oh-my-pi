@@ -56,10 +56,12 @@ one() { # <row> <unit> <dir> <bound seconds> <bun test args...>
 	done
 }
 
+# HOME-backed tracked fixtures must stay outside temp roots, which product privacy excludes.
+# Keep each invocation's disposable HOME in job-owned $SC, outside uploaded $SC/res.
 bunrun() { # <dir> <bound seconds> <JUnit report> <log> <bun test args...>: one `bun test`; returns its exit
 	local dir=$1 bound=$2 junit=$3 log=$4 home rc
 	shift 4
-	home=$(mktemp -d)
+	home=$(mktemp -d "$SC/home.XXXXXXXXXX")
 	(cd "$SC_TREE/$dir" && timeout -k 10 "$bound" env -i PATH="$(dirname "$bun"):/usr/bin:/bin" HOME="$home" \
 		OMP_TEST_TIMEOUT="$omp_timeout" ${chrome_env[@]+"${chrome_env[@]}"} \
 		"$bun" test --timeout="$((omp_timeout * 1000))" --reporter=junit --reporter-outfile="$junit" "$@" < /dev/null) > "$log" 2>&1
@@ -74,7 +76,7 @@ webmcp-probe)
 	# google-chrome and against the pinned Chrome for Testing, each in a fresh HOME.
 	for exe in "$(command -v google-chrome || true)" "${PUPPETEER_EXECUTABLE_PATH:-}"; do
 		[ -n "$exe" ] || continue
-		home=$(mktemp -d)
+		home=$(mktemp -d "$SC/home.XXXXXXXXXX")
 		out=$( (cd "$SC_TREE/packages/coding-agent" && timeout -k 10 600 env -i PATH="$(dirname "$bun"):/usr/bin:/bin" HOME="$home" \
 			OMP_TEST_TIMEOUT="$omp_timeout" PUPPETEER_EXECUTABLE_PATH="$exe" \
 			"$bun" test --timeout="$((omp_timeout * 1000))" ./test/tools/browser-webmcp.test.ts < /dev/null) 2>&1)
