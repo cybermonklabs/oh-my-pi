@@ -49,6 +49,7 @@
 - Restoring deeply nested archived artifacts no longer repeats full subtree copies on filesystems without exclusive rename
 - Partially restored sessions open with a visible artifact-recovery notice and retry command while retaining their archive sources
 - Partially restored sessions remain recoverable after title changes, rewrites and moves; retries use verified content lineage and the moved destination while all GC phases retain unfinished sources
+- A killed archive-restore cleanup no longer leaves recovery records that block `omp gc` or that a later restore of the re-archived session would trust; each restore attempt's proof records are bound to that attempt
 - Explicit archive requests refuse conflicting live sessions without preventing those live sessions from opening normally or clearing the archive's recovery state
 - Readable live sessions remain usable when an unrelated archive directory is inaccessible, with one logged warning naming the original archive error
 - Readable live sessions in execute-only parent directories open with an inspection warning when no recovery record is found; directory-listing errors alone no longer count as unfinished recovery

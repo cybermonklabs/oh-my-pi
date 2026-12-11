@@ -40,10 +40,20 @@ if (
 	boundary === "complete-linked"
 ) {
 	const link = fs.link.bind(fs);
+	const matches = (destination: string): boolean =>
+		boundary.startsWith("complete-")
+			? path.dirname(destination) === trigger && destination.endsWith(".restore-complete.json")
+			: destination.startsWith(trigger);
 	spyOn(fs, "link").mockImplementation(async (source, destination) => {
-		if (String(destination).startsWith(trigger) && boundary.endsWith("-link")) await holdAt(String(destination));
+		if (matches(String(destination)) && boundary.endsWith("-link")) await holdAt(String(destination));
 		await link(source, destination);
-		if (String(destination).startsWith(trigger) && boundary.endsWith("-linked")) await holdAt(String(destination));
+		if (matches(String(destination)) && boundary.endsWith("-linked")) await holdAt(String(destination));
+	});
+} else if (boundary === "pending-unlinked") {
+	const unlink = fs.unlink.bind(fs);
+	spyOn(fs, "unlink").mockImplementation(async file => {
+		await unlink(file);
+		if (String(file) === trigger) await holdAt(String(file));
 	});
 } else if (boundary === "rewrite-link" || boundary === "rewrite-linked") {
 	const link = fsSync.linkSync.bind(fsSync);
@@ -61,8 +71,10 @@ if (
 		if (String(destination) === trigger) holdSynchronously(String(destination));
 	});
 } else if (boundary === "move-transcript" || boundary === "move-artifacts") {
-	const rename = fs.rename.bind(fs);
-	spyOn(fs, "rename").mockImplementation(async (source, destination) => {
+	// SessionManager.moveTo and artifact relocation publish through node:fs's promises object,
+	// not through the node:fs/promises module namespace.
+	const rename = fsSync.promises.rename.bind(fsSync.promises);
+	spyOn(fsSync.promises, "rename").mockImplementation(async (source, destination) => {
 		await rename(source, destination);
 		if (String(destination) === trigger) await holdAt(String(destination));
 	});
@@ -76,12 +88,10 @@ if (
 		return handle;
 	});
 } else if (boundary === "transcript-publish") {
-	const rename = fs.rename.bind(fs);
-	spyOn(fs, "rename").mockImplementation(async (source, destination) => {
-		if (String(destination) === trigger) {
-			await holdAt(String(destination));
-		}
-		return rename(source, destination);
+	const publish = fsPublication.renameNoReplace;
+	spyOn(fsPublication, "renameNoReplace").mockImplementation(async (source, destination) => {
+		if (String(destination) === trigger) await holdAt(String(destination));
+		return publish(source, destination);
 	});
 } else if (boundary === "archive-cleanup") {
 	const rm = fs.rm.bind(fs);
