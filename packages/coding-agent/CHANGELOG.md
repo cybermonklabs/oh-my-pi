@@ -70,6 +70,8 @@
 
 ### Changed
 
+- A subagent parked while its worker still runs another no longer keeps a reviver closure on the main thread and on the worker: main keeps its adoption as plain data, and the worker keeps its revive state in one table, so it still revives warm on a follow-up.
+- A skill rediscovery that finds the same skills keeps the list subagents share, rather than leaving each later spawn and parked child with another copy.
 - Resuming or switching to a session whose provider was removed now walks that model's exact `retry.fallbackChains` key to the same model under its new provider, or refuses with `--model` and migration-key remedies instead of silently using the default model
 - `before_agent_start` also fires, with `reason: "wake"` and an empty `prompt`, before a run that a message starts rather than a prompt: an agent-attributed custom message sent with `triggerTurn`, an IRC wake, a background result such as an async job's, or a batch of agent messages that starts a run. Its `systemPrompt` applies to that run and its `message` is ignored, so an extension's system prompt is in every request from the first, in a resumed process too, and a run started by a message no longer makes the provider write the whole prompt to its cache again
 - An abort no longer waits for a `before_agent_start` handler that is still running, for a prompt or for a run a message starts: the turn's preparation ends at once, and the handler's dialogs and side turns are cancelled, while a tool it registered is kept

@@ -74,6 +74,8 @@ export interface LiveAgentTarget {
 export interface AgentReviveState<S = unknown> {
 	// Method syntax allows an AgentReviveState<Inputs> where AgentReviveState<unknown> is expected.
 	reviver(expected: AgentRef, state: S): Promise<AgentSessionHandle>;
+	/** Called once when the adoption releases or refuses this state; shared and module-level, like `reviver`. */
+	dropped?(state: S): void;
 	readonly state: S;
 }
 
@@ -167,12 +169,6 @@ export interface AdoptOptions {
 	revive?: AdoptedReviver;
 	/** Releases resources that must survive parking but end with the agent lifecycle. */
 	onRelease?: () => Promise<void>;
-	/**
-	 * Called once when this adoption stops holding `revive` — released, replaced by
-	 * a re-adopt, removed from the registry, or its reviver forgotten — so whoever
-	 * tracks the reviver can let go of it.
-	 */
-	onReviverDropped?: () => void;
 }
 
 interface AdoptedAgent {
@@ -185,8 +181,9 @@ interface AdoptedAgent {
 	 */
 	reviver?: HeldReviver;
 	reviveState?: unknown;
+	/** Plain-data reviver's dropped hook, until called with `reviveState`. */
+	reviveDropped?: (state: unknown) => void;
 	onRelease?: () => Promise<void>;
-	onReviverDropped?: () => void;
 	timer?: NodeJS.Timeout;
 }
 
@@ -213,25 +210,35 @@ function holdsReviver(adopted: AdoptedAgent, reviver: HeldReviver, state: unknow
 	return adopted.reviver === reviver && adopted.reviveState === state;
 }
 
-/** Fire (at most once) the adoption's reviver-dropped hook. */
-function dropReviver(adopted: AdoptedAgent | undefined): void {
-	const hook = adopted?.onReviverDropped;
-	if (!adopted || !hook) return;
-	adopted.onReviverDropped = undefined;
+/** Call a plain-data reviver's dropped hook without preventing lifecycle cleanup if it fails. */
+function runReviveDropped(dropped: ((state: unknown) => void) | undefined, state: unknown): void {
+	if (!dropped) return;
 	try {
-		hook();
+		dropped(state);
 	} catch (error) {
-		logger.warn("AgentLifecycleManager: onReviverDropped hook failed", { error: String(error) });
+		logger.warn("AgentLifecycleManager: a reviver's dropped hook failed", { error: String(error) });
 	}
+}
+
+function dropRefusedReviver(revive: AdoptedReviver | undefined): void {
+	if (revive !== undefined && typeof revive !== "function") runReviveDropped(revive.dropped, revive.state);
+}
+
+/** Fire the adoption's dropped hook at most once, before releasing its state. */
+function dropReviver(adopted: AdoptedAgent | undefined): void {
+	if (!adopted) return;
+	const dropped = adopted.reviveDropped;
+	adopted.reviveDropped = undefined;
+	runReviveDropped(dropped, adopted.reviveState);
 }
 
 /** Make `adopted` let go of its reviver, keeping the adoption: its next revive is cold. */
 function forgetAdoptedReviver(adopted: AdoptedAgent): void {
 	clearTimeout(adopted.timer);
 	adopted.timer = undefined;
+	dropReviver(adopted);
 	adopted.reviver = undefined;
 	adopted.reviveState = undefined;
-	dropReviver(adopted);
 }
 
 interface ParkInFlight {
@@ -436,17 +443,17 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 */
 	adopt(id: string, opts: AdoptOptions, expected?: AgentRefExpectation): void {
 		if (id === MAIN_AGENT_ID) {
-			opts.onReviverDropped?.();
+			dropRefusedReviver(opts.revive);
 			return;
 		}
 		const ref = this.#registry.get(id);
 		if (!ref || (expected !== undefined && ref !== expected && ref.session !== expected)) {
 			logger.warn("AgentLifecycleManager.adopt: unknown or replaced agent id", { id });
-			opts.onReviverDropped?.();
+			dropRefusedReviver(opts.revive);
 			return;
 		}
 		if (this.#releasing.has(ref)) {
-			opts.onReviverDropped?.();
+			dropRefusedReviver(opts.revive);
 			if (opts.onRelease) trackLateCleanup(opts.onRelease(), { id, resource: "adopted-agent" });
 			return;
 		}
@@ -459,7 +466,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			reviver: revive === undefined ? undefined : heldReviver(revive),
 			reviveState: revive === undefined ? undefined : heldReviveState(revive),
 			onRelease: opts.onRelease,
-			onReviverDropped: opts.onReviverDropped,
+			reviveDropped: revive === undefined || typeof revive === "function" ? undefined : revive.dropped,
 		};
 		dropReviver(existing);
 		this.#adopted.set(id, adopted);
@@ -478,6 +485,13 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		if (!adopted || !holdsReviver(adopted, heldReviver(revive), heldReviveState(revive))) return false;
 		forgetAdoptedReviver(adopted);
 		return true;
+	}
+
+	/** Forget every warm revive held by a shared reviver whose state matches a dead host thread. */
+	forgetRevivers<S>(reviver: AgentReviveState<S>["reviver"], matches: (state: S) => boolean): void {
+		for (const adopted of this.#adopted.values()) {
+			if (adopted.reviver === reviver && matches(adopted.reviveState as S)) forgetAdoptedReviver(adopted);
+		}
 	}
 
 	/** True if the id is adopted (parked or live) — and, when `expected` is given, still bound to that ref. */
