@@ -17,6 +17,7 @@ import {
 	shouldUseProviderNativeCompaction,
 	withAnthropicCompactionPreserveData,
 } from "@oh-my-pi/pi-agent-core/compaction";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import * as ai from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import type {
@@ -700,6 +701,40 @@ describe("compact() Anthropic native lane", () => {
 			expect(wire).not.toContain("assistant reasoning");
 		},
 	);
+
+	test("forwards thinking off through compact and never resolves it from earlier effort controls", async () => {
+		const model = makeModel();
+		const { calls, completeImpl, run } = signedLane(model);
+		await requestAnthropicNativeCompaction(
+			model,
+			"test",
+			{
+				context: {
+					messages: [
+						user("earlier"),
+						assistantMessage(model, {
+							requestControls: {
+								messageIndex: 1,
+								effort: { topLevel: "high", tail: "high" },
+							},
+						}),
+					],
+				},
+				instructions: "Summarize.",
+				maxTokens: 4096,
+				reasoning: Effort.Low,
+				disableReasoning: true,
+			},
+			undefined,
+			{ completeImpl, telemetry: undefined },
+		);
+		expect(calls[0]?.options.disableReasoning).toBe(true);
+		expect(calls[0]?.options.reasoning).toBeUndefined();
+
+		await run(makePreparation(), { thinkingLevel: ThinkingLevel.Off });
+		expect(calls[1]?.options.disableReasoning).toBe(true);
+		expect(calls[1]?.options.reasoning).toBeUndefined();
+	});
 
 	describe("budgets thinking for the effort in force, not one selected since the last turn", () => {
 		const model = getBundledModel("anthropic", "claude-opus-5-5") as Model<"anthropic-messages">;

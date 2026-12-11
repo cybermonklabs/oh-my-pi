@@ -9,6 +9,7 @@ import { createOpenAIResponsesHistoryPayload } from "@oh-my-pi/pi-ai/utils";
 import type { Context, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	FileSessionStorage,
@@ -277,6 +278,32 @@ describe("AgentSession Responses request-body timeout recovery", () => {
 		await harness.prompt();
 		expect(shaken(harness)).toEqual(expectedShaken);
 		expectTerminalError(harness);
+	});
+
+	it("records a terminal timeout the live context dropped, once, so a rebuild leaves it out", async () => {
+		const harness = await createHarness({ settings: { "compaction.enabled": false } });
+		await harness.prompt();
+		expect(harness.requests).toHaveLength(1);
+		expectTerminalError(harness);
+		await harness.prompt("next prompt after the timeout");
+		expect(harness.requests).toHaveLength(2);
+		expect(harness.session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+		const reloaded = await SessionManager.open(harness.sessionManager.getSessionFile()!);
+		try {
+			const history = convertToLlm(reloaded.buildSessionContext().messages);
+			expect(history.some(message => message.role === "assistant" && message.stopReason === "error")).toBe(false);
+		} finally {
+			await reloaded.close();
+		}
+		const branch = harness.sessionManager.getBranch();
+		const failed = branch.find(
+			entry =>
+				entry.type === "message" && entry.message.role === "assistant" && entry.message.stopReason === "error",
+		);
+		const marks = branch.flatMap(entry =>
+			entry.type === "custom" && entry.customType === "retry-replaced-turn" ? [entry.data] : [],
+		);
+		expect(marks).toEqual([{ entryId: failed?.id, dropped: true }]);
 	});
 
 	it("does not retry when the actual artifact placeholder misses minimum savings", async () => {

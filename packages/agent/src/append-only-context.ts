@@ -18,6 +18,7 @@ import type { AgentTool } from "./types";
 import type { Context, Message, Tool } from "@oh-my-pi/pi-ai";
 import { toolWireSchema } from "@oh-my-pi/pi-ai";
 import type { AnthropicHashedTool } from "@oh-my-pi/pi-ai/providers/anthropic-tool-schema";
+import { isReplyLeftOut } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import { normalizeTools } from "./agent-loop";
 import type { InheritedToolDescriptions } from "./inherited-tool-descriptions";
@@ -487,10 +488,12 @@ export class AppendOnlyContextManager {
 	/** Deterministic digest over every field the provider may serialize — role,
 	 * content, provider-native replay payloads, tool calls (both `toolCalls` and
 	 * OpenAI-wire `tool_calls`), tool-result ids/names/error flags (both internal
-	 * camelCase and wire snake_case), and assistant `id` — so an in-place rewrite
-	 * of *any* of these fields is visible to {@link #longestStablePrefix}. Their
-	 * JSON is written by `stringifyDeepJson`: a tool call's arguments are any
-	 * JSON, as deep as a transcript line holds. */
+	 * camelCase and wire snake_case), and assistant `id` — and over the mark of a
+	 * reply left out after the message ({@link isReplyLeftOut}), which changes the
+	 * role a provider sends it with, so an in-place rewrite of *any* of these is
+	 * visible to {@link #longestStablePrefix}. Their JSON is written by
+	 * `stringifyDeepJson`: a tool call's arguments are any JSON, as deep as a
+	 * transcript line holds. */
 	#messageDigest(msg: unknown): number {
 		if (!msg || typeof msg !== "object") return 0;
 		const m = msg as Record<string, unknown>;
@@ -507,6 +510,7 @@ export class AppendOnlyContextManager {
 				tn: m.toolName ?? m.name ?? null,
 				err: m.isError ?? null,
 				id: m.id ?? null,
+				rlo: isReplyLeftOut(m),
 			}) ?? "";
 		let hash = 0;
 		for (let j = 0; j < payload.length; j++) {

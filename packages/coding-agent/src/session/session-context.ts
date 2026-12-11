@@ -15,6 +15,18 @@ import {
 	type OpenAIResponsesHistoryPayload,
 	type ServiceTierByFamily,
 } from "@oh-my-pi/pi-ai";
+import {
+	isEmptyErrorTurn,
+	shouldDropTruncatedThinkingOnlyAssistant,
+} from "@oh-my-pi/pi-ai/providers/transform-messages";
+import {
+	getLeftOutTurns,
+	type LeftOutTurn,
+	type LeftOutTurnsCarrier,
+	markReplyLeftOut,
+	type ReplyLeftOutCarrier,
+	setLeftOutTurns,
+} from "@oh-my-pi/pi-ai/utils/block-symbols";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { isRecord, stringProperty } from "@oh-my-pi/pi-utils";
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
@@ -23,13 +35,17 @@ import {
 	createCompactionSummaryMessage,
 	createCustomMessage,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
-	isEmptyErrorTurn,
 	isUserWrittenPrompt,
 	liveVoiceScopeChange,
 	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
+	kPersistedSessionEntryId,
+	messageAfterLeftOutTurns,
+	type PersistedAssistantMessage,
 	PREWALK_PLAN_MESSAGE_TYPE,
+	RETRY_REPLACED_TURN_ENTRY_TYPE,
 	REWIND_REPORT_MESSAGE_TYPE,
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
+	withoutLeftOutTurns,
 } from "./messages";
 import { type ColdLiveVoiceScope, coldLiveVoiceScopeMark, coldRolloverRequestMark } from "./cold-message";
 import { CONTEXT_NOTES_ENTRY_TYPE, getContextNotes, renderContextNotes } from "./context-notes";
@@ -72,6 +88,58 @@ function sitsBetweenTurnAndReminder(message: AgentMessage | undefined): boolean 
 	return (
 		message?.role === "toolResult" || (message?.role === "custom" && message.customType === CONTEXT_NOTES_ENTRY_TYPE)
 	);
+}
+
+/**
+ * A stored reply as a model-context rebuild hands it out. One that failed, was stopped or was cut off (a turn a Retry,
+ * a bare Resume or a drop may replace) goes out as a copy that knows the entry storing it
+ * ({@link kPersistedSessionEntryId}), so those paths find that entry by id even where the text they hold differs from
+ * the stored text (unmasked secrets). A reply that finished goes out as stored, and the stored message itself is never
+ * written to. A display transcript hands out every reply as stored: the screen finds a reply's block by that object.
+ */
+function rebuiltReply(message: PersistedAssistantMessage, entryId: string): PersistedAssistantMessage {
+	if (message.stopReason !== "error" && message.stopReason !== "aborted" && message.stopReason !== "length") {
+		return message;
+	}
+	return { ...message, [kPersistedSessionEntryId]: entryId };
+}
+
+/** `turn`, without the turns a rebuild left out after it, followed by those turns: all of them in path order. */
+function withTurnsLeftOutAfter(turn: LeftOutTurn): LeftOutTurn[] {
+	const after = getLeftOutTurns(turn);
+	if (after === undefined) return [turn];
+	return [withoutLeftOutTurns(turn), ...after];
+}
+
+/**
+ * `turns`, left out of a rebuilt context after one message in this order with `next` the message after them, without
+ * each failed turn a retry replaced: one that an assistant turn follows (the retry's answer), past the tool results
+ * paired with its calls. The live context dropped such a turn and its results before the retry asked again, so no
+ * later request carried them.
+ */
+function turnsHeldBefore(turns: readonly LeftOutTurn[], next: AgentMessage | undefined): LeftOutTurn[] {
+	const held: LeftOutTurn[] = [];
+	for (let index = 0; index < turns.length;) {
+		const turn = turns[index];
+		let end = index + 1;
+		if (turn.role === "assistant") {
+			const callIds = new Set<string>();
+			for (const block of turn.content) {
+				if (block.type === "toolCall") callIds.add(block.id);
+			}
+			while (end < turns.length) {
+				const result = turns[end];
+				if (result.role !== "toolResult" || !callIds.has(result.toolCallId)) break;
+				end++;
+			}
+			if ((end < turns.length ? turns[end] : next)?.role === "assistant") {
+				index = end;
+				continue;
+			}
+		}
+		for (; index < end; index++) held.push(turns[index]);
+	}
+	return held;
 }
 
 /**
@@ -667,21 +735,87 @@ export function buildSessionContext(
 	// Whether the latest assistant entry was left out of model context: the
 	// continue reminder recorded right after a turn goes with it.
 	let turnLeftOut = false;
+	// Assistant entries durably marked on this branch as replaced by Retry or
+	// resume, or as dropped from the live context.
+	const retryReplacedEntryIds = new Set<string>();
+	if (!options?.transcript) {
+		for (const entry of path) {
+			if (
+				entry.type === "custom" &&
+				entry.customType === RETRY_REPLACED_TURN_ENTRY_TYPE &&
+				isRecord(entry.data) &&
+				typeof entry.data.entryId === "string"
+			) {
+				retryReplacedEntryIds.add(entry.data.entryId);
+			}
+		}
+	}
+	const retriedToolCallIds = new Set<string>();
+
+	// Empty error turns left out since the last message kept. The live context
+	// keeps such a turn until a retry drops it, and the requests it sends
+	// meanwhile carry it (its request controls, for one), so the turns ride on
+	// the message before them (`getLeftOutTurns`) for the conversion to put
+	// back. An assistant turn right after them answered a retry sent without them.
+	// The message before them is marked as followed by a reply left out
+	// (`isReplyLeftOut`): the request that got the reply ended with it.
+	let leftOutTurns: LeftOutTurn[] = [];
+	let replyLeftOut = false;
+	const keepLeftOutTurns = () => {
+		const previous = messages.at(-1);
+		if (previous && (leftOutTurns.length > 0 || replyLeftOut)) {
+			const carrier: AgentMessage & LeftOutTurnsCarrier & ReplyLeftOutCarrier = { ...previous };
+			if (leftOutTurns.length > 0) {
+				setLeftOutTurns(carrier, [...(getLeftOutTurns(previous) ?? []), ...leftOutTurns]);
+			}
+			if (replyLeftOut) markReplyLeftOut(carrier);
+			messages[messages.length - 1] = carrier;
+		}
+		leftOutTurns = [];
+		replyLeftOut = false;
+	};
 	const appendMessage = (entry: SessionEntry) => {
 		if (notes && entry.id === notes.entryId) notesAt = messages.length;
 		handleEntryResetTracking(entry);
 		if (entry.type === "message") {
+			const message =
+				!options?.transcript && entry.message.role === "assistant"
+					? rebuiltReply(entry.message, entry.id)
+					: entry.message;
 			// A failed turn automatic retry replaced carries `retryRecovery` and
-			// leaves model context; one a later turn continued from (`continued`:
-			// a retry, a stream-stall or a malformed-call continuation kept it, and
-			// the continuation succeeded) stays, as it does in the live context.
+			// leaves model context (and manual Retry / resume durably records
+			// `RETRY_REPLACED_TURN_ENTRY_TYPE`, as a live drop does with `dropped`);
+			// one a later turn continued from (`continued`: a retry, a stream-stall or
+			// a malformed-call continuation kept it, and the continuation succeeded)
+			// stays, as it does in live context.
 			if (!options?.transcript && entry.message.role === "assistant") {
 				const { retryRecovery, continued } = entry.message;
-				turnLeftOut = (Boolean(retryRecovery) && continued !== true) || isEmptyErrorTurn(entry.message);
-				if (turnLeftOut) return;
+				const retried = (Boolean(retryRecovery) && continued !== true) || retryReplacedEntryIds.has(entry.id);
+				leftOutTurns = [];
+				turnLeftOut = retried || isEmptyErrorTurn(entry.message);
+				replyLeftOut = turnLeftOut && !retried;
+				if (retried) {
+					for (const block of entry.message.content) {
+						if (block.type === "toolCall") retriedToolCallIds.add(block.id);
+					}
+					return;
+				}
+				if (message.role === "assistant" && turnLeftOut) {
+					leftOutTurns.push(message);
+					return;
+				}
+			} else if (
+				!options?.transcript &&
+				entry.message.role === "toolResult" &&
+				retriedToolCallIds.has(entry.message.toolCallId)
+			) {
+				return;
+			} else {
+				keepLeftOutTurns();
 			}
-			pushMessage(entry.message);
+			pushMessage(message);
 		} else if (entry.type === "custom_message") {
+			keepLeftOutTurns();
 			if (
 				!options?.transcript &&
 				(entry.customType === PREWALK_PLAN_MESSAGE_TYPE ||
@@ -694,6 +828,7 @@ export function buildSessionContext(
 			const message = customMessageEntryMessage(entry);
 			if (message) pushMessage(message);
 		} else if (entry.type === "branch_summary" && entry.summary && !rewindSummaryIds.has(entry.id)) {
+			keepLeftOutTurns();
 			pushMessage(createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp));
 		}
 	};
@@ -947,6 +1082,8 @@ export function buildSessionContext(
 		}
 	}
 
+	keepLeftOutTurns();
+
 	if (notes) {
 		const renderedNotes = renderContextNotes(path);
 		if (renderedNotes.length > 0) {
@@ -1042,6 +1179,12 @@ export function buildSessionContext(
 	// later user message follows through non-context entries (`session_exit`,
 	// labels, etc.); otherwise a resumed session replays a dead partial turn
 	// and can spend minutes reprocessing old context before the new prompt.
+	// The live context held such a turn until a retry dropped it, though, and
+	// each request it sent after the turn carried it (its text and tool calls,
+	// its request controls at an index that counted it): the turn and its
+	// paired results ride on the message before them (`getLeftOutTurns`), and
+	// the conversion puts them back only where a later turn follows them, so
+	// the context never ends with or continues from the dead turn.
 	// Keep the interrupted-thinking continuity pair: convertToLlm strips the
 	// unsafe trailing thinking from that assistant and sends the hidden
 	// continuity note instead. Keep a failed turn a later turn continued from
@@ -1074,13 +1217,27 @@ export function buildSessionContext(
 				if (block.type === "toolCall") droppedToolCallIds.add(block.id);
 			}
 			messages.splice(i, 1);
+			const removed: LeftOutTurn[] = [message];
 			if (droppedToolCallIds.size > 0) {
 				for (let j = messages.length - 1; j >= i; j--) {
 					const candidate = messages[j];
 					if (candidate?.role === "toolResult" && droppedToolCallIds.has(candidate.toolCallId)) {
 						messages.splice(j, 1);
+						removed.splice(1, 0, candidate);
 					}
 				}
+			}
+			// The request that got this turn ended with the message before it,
+			// which carries the turn on, after the turns it carries already.
+			const previous = messages[i - 1];
+			if (previous) {
+				const carrier: AgentMessage & LeftOutTurnsCarrier & ReplyLeftOutCarrier = { ...previous };
+				// Only a reply that wrote no text and no tool call, as the provider drops it from a live request: a
+				// stand-in in a written reply's place would tell the model that the turn wrote nothing.
+				if (shouldDropTruncatedThinkingOnlyAssistant(message)) markReplyLeftOut(carrier);
+				const turns = [...(getLeftOutTurns(previous) ?? []), ...removed.flatMap(withTurnsLeftOutAfter)];
+				setLeftOutTurns(carrier, turnsHeldBefore(turns, messageAfterLeftOutTurns(messages, i - 1)));
+				messages[i - 1] = carrier;
 			}
 		}
 	}

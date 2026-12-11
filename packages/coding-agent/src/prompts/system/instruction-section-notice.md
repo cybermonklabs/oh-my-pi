@@ -1,5 +1,5 @@
 <system-notice id="instruction-section">
-Section: {% if heading %}`{{ heading }}`{% if ordinal %} (occurrence {{ ordinal }} of that heading){% endif %}{% elif file %}context file `<file path="{{ file }}">`{% elif skills %}`<skills>`{% else %}the appended instructions' text before their first heading{% endif %}
+Section: {% if heading %}`{{ heading }}`{% if ordinal %} (occurrence {{ ordinal }} of that heading){% endif %}{% elif file %}context file `<file path="{{ file }}">`{% elif skills %}`<skills>`{% elif tag %}`{{ tag }}`{% else %}the appended instructions' text before their first heading{% endif %}
 {% if removed %}
 This section of your system prompt no longer applies; disregard it.
 {% elif reverted %}

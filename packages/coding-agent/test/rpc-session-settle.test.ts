@@ -657,6 +657,92 @@ describe("RPC session settlement over RpcClient", () => {
 		}
 	}, 30_000);
 
+	// The fixture's before_agent_start handler could switch the model, so a drain's first usage check only holds: its
+	// answer neither refuses the run nor marks the route checked. Step 4 of the admission point checks the route afresh
+	// after the batch's preparation, and refuses.
+	test("waitForSettled resolves after step 4 refuses a dequeued drain", async () => {
+		await client.start();
+		const followUp = "refuse-step4: refuse me at the model call";
+		let followUpSent = false;
+		const agentStarted = Promise.withResolvers<void>();
+		let agentEndedAfterFollowUp = false;
+		const firstRunSettled = Promise.withResolvers<void>();
+		const unsubEvent = client.onEvent(event => {
+			if (!followUpSent) return;
+			if (event.type === "agent_start") agentStarted.resolve();
+			if (event.type === "agent_end") agentEndedAfterFollowUp = true;
+		});
+		const unsubSettled = client.onSessionSettled(() => {
+			if (!followUpSent) firstRunSettled.resolve();
+		});
+		try {
+			await client.prompt("say hello");
+			await withTimeout(firstRunSettled.promise, 10_000, "the first run never settled");
+
+			followUpSent = true;
+			await client.followUp(followUp);
+			// The drain's run starts: its batch was dequeued and prepared before step 4 refused it.
+			await withTimeout(agentStarted.promise, 10_000, "the drain's run never started");
+			await client.waitForSettled(10_000);
+			expect(agentEndedAfterFollowUp).toBe(true);
+			const state = await client.getState();
+			expect(state).toMatchObject({ isSettled: true, isStreaming: false, queuedMessageCount: 0 });
+			const messages = await client.getMessages();
+			expect(messages.at(-1)).toMatchObject({
+				role: "assistant",
+				stopReason: "error",
+				errorMessage: expect.stringContaining("Usage preflight blocked: reserve reached for"),
+			});
+		} finally {
+			unsubEvent();
+			unsubSettled();
+		}
+	}, 30_000);
+
+	test("a removal during step 4's hold, once the drain's batch is dequeued, changes nothing and leaves no queued message counted", async () => {
+		await client.start();
+		const followUp = "hold-step4: keep me at the model call";
+		let followUpSent = false;
+		let agentStartedAfterFollowUp = false;
+		const firstRunSettled = Promise.withResolvers<void>();
+		const step4Held = Promise.withResolvers<void>();
+		const unsubEvent = client.onEvent(event => {
+			if (event.type === "agent_start" && followUpSent) agentStartedAfterFollowUp = true;
+		});
+		const unsubSession = client.onSessionEvent(event => {
+			if (event.type === "notice" && event.message === "step4 held") step4Held.resolve();
+		});
+		const unsubSettled = client.onSessionSettled(() => {
+			if (!followUpSent) firstRunSettled.resolve();
+		});
+		try {
+			await client.prompt("say hello");
+			await withTimeout(firstRunSettled.promise, 10_000, "the first run never settled");
+
+			followUpSent = true;
+			await client.followUp(followUp);
+			await withTimeout(step4Held.promise, 10_000, "the drain never reached step 4");
+			// The batch is the run's input now: the run started and nothing is queued.
+			expect(agentStartedAfterFollowUp).toBe(true);
+			const held = { isSettled: false, isStreaming: true, queuedMessageCount: 0 };
+			expect(await client.getState()).toMatchObject(held);
+
+			expect(await client.removeQueuedMessage(followUp, "followUp")).toEqual({ removed: false });
+			expect(await client.getState()).toMatchObject(held);
+
+			// The abort ends the hold and the run, and hands the undelivered batch back to the queue, as every abort
+			// does; the session settles once that follow-up is removed.
+			await client.abort();
+			const settled = client.waitForSettled(10_000);
+			expect(await client.removeQueuedMessage(followUp, "followUp")).toEqual({ removed: true });
+			await settled;
+			expect(await client.getState()).toMatchObject({ isSettled: true, isStreaming: false, queuedMessageCount: 0 });
+		} finally {
+			unsubEvent();
+			unsubSession();
+			unsubSettled();
+		}
+	}, 30_000);
 	// `resume` on an idle session schedules a continuation that streams before agent_start while
 	// its usage preflight runs; an RPC abort there skips the continuation and no agent_end follows.
 	test("waitForSettled resolves after abort skips a resume held in the usage preflight", async () => {

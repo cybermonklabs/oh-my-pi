@@ -24,6 +24,7 @@ import {
 	cfgCompactionHandoffSaveToDisk,
 	cfgCompactionMethodOrder,
 } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -255,6 +256,53 @@ describe("AgentSession handoff", () => {
 		expect(await Bun.file(sessionFile!).text()).toContain(JSON.stringify(handoffText));
 		expect(countEvents("auto_compaction_start")).toBe(0);
 		expect(countEvents("auto_compaction_end")).toBe(0);
+	});
+
+	it("dispatches a prompt only after background handoff commits its compaction", async () => {
+		const { started, document } = pendingHandoff();
+		const mock = useMock([{ content: ["post-handoff answer"] }]);
+		const enteredAdmission = Promise.withResolvers<void>();
+		let admissionSettled = false;
+		const waitForCleanup = SessionMaintenance.prototype.waitForMaintenanceCleanup;
+		vi.spyOn(SessionMaintenance.prototype, "waitForMaintenanceCleanup").mockImplementation(function (
+			this: SessionMaintenance,
+		) {
+			const waiting = waitForCleanup.call(this);
+			enteredAdmission.resolve();
+			void waiting.then(() => {
+				admissionSettled = true;
+			});
+			return waiting;
+		});
+		const handoff = session.compact(undefined, { mode: "handoff" });
+		expect(session.isBackgroundCompacting).toBe(true);
+		await started;
+		const prompt = session.prompt("next task");
+		await enteredAdmission.promise;
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(admissionSettled).toBe(false);
+		expect(session.isStreaming).toBe(false);
+		expect(mock.calls).toHaveLength(0);
+		document.resolve("## Goal\nContinue from handoff");
+		await handoff;
+		await prompt;
+		expect(mock.calls).toHaveLength(1);
+		expect(JSON.stringify(mock.calls[0]?.context)).toContain("Continue from handoff");
+	});
+
+	it("releases a waiting prompt when background handoff fails", async () => {
+		const { started, document } = pendingHandoff();
+		const mock = useMock([{ content: ["resumed answer"] }]);
+		const handoff = session.compact(undefined, { mode: "handoff" });
+		await started;
+		const prompt = session.prompt("continue after failure");
+		document.reject(new Error("summary request failed"));
+		await expect(handoff).rejects.toThrow("summary request failed");
+		await prompt;
+		expect(session.isBackgroundCompacting).toBe(false);
+		expect(hasCompaction()).toBe(false);
+		expect(mock.calls).toHaveLength(1);
 	});
 
 	it("applies the handoff before the next tool-loop request without losing its result or queued input", async () => {
@@ -662,7 +710,7 @@ describe("AgentSession handoff", () => {
 		},
 	);
 
-	it("generates the handoff from the base system prompt with the agent's prompt-cache key", async () => {
+	it("generates the handoff from the live system prompt with the agent's prompt-cache key", async () => {
 		// The live loop routes on the agent's promptCacheKey, so handoff must reuse it rather
 		// than this.sessionId — otherwise sessions built with a distinct key cold-miss the cache.
 		await rebuild({
@@ -684,7 +732,7 @@ describe("AgentSession handoff", () => {
 		expect(emitBeforeAgentStart).toHaveBeenCalledTimes(1);
 		expect(mock.calls.map(c => c.context.systemPrompt?.join("\n\n") ?? "")).toEqual(["Hook override"]);
 		const [context, , { streamOptions }] = spy.mock.calls[0]!;
-		expect(context.systemPrompt).toEqual(["Test"]);
+		expect(context.systemPrompt).toEqual(["Hook override"]);
 		expect(streamOptions.promptCacheKey).toBe("shared-cache-key");
 		// Side-request lineage stays unique so append-only provider state never mixes.
 		expect(streamOptions.sessionId).toContain(":side:");

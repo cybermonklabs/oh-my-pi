@@ -8,14 +8,15 @@ import {
 	generateHandoffFromContext,
 	MAX_SUMMARY_TOKENS,
 } from "@oh-my-pi/pi-agent-core/compaction";
-import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ToolCall } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
 import { Effort } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { createAssistantMessage } from "./helpers";
 
 const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+const openai = getBundledModel("openai", "gpt-5.4");
 const reply = (text: string, stopReason: AssistantMessage["stopReason"] = "stop") =>
 	createAssistantMessage([{ type: "text", text }], stopReason);
 const errorReply = (errorMessage: string): AssistantMessage => ({
@@ -40,6 +41,97 @@ const handoffContext = () => ({
 	messages: [{ role: "user" as const, content: "prepare handoff", timestamp: 1 }],
 });
 const routing = { apiKey: "test-key", sessionId: "sess-1:side:42", promptCacheKey: "sess-1" };
+
+interface WireRequest {
+	system?: unknown;
+	tools?: { name: string }[];
+	tool_choice?: unknown;
+}
+
+function sseBlocksReply(
+	blocks: { block: Record<string, unknown>; deltas: unknown[] }[],
+	stopReason = "end_turn",
+): Response {
+	const events = [
+		{
+			type: "message_start",
+			message: {
+				id: "msg_1",
+				type: "message",
+				role: "assistant",
+				content: [],
+				model: "claude",
+				stop_reason: null,
+				stop_sequence: null,
+				usage: { input_tokens: 10, output_tokens: 0 },
+			},
+		},
+		...blocks.flatMap(({ block, deltas }, index) => [
+			{ type: "content_block_start", index, content_block: block },
+			...deltas.map(delta => ({ type: "content_block_delta", index, delta })),
+			{ type: "content_block_stop", index },
+		]),
+		{ type: "message_delta", delta: { stop_reason: stopReason, stop_sequence: null }, usage: { output_tokens: 3 } },
+		{ type: "message_stop" },
+	];
+	return new Response(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), {
+		status: 200,
+		headers: { "content-type": "text/event-stream" },
+	});
+}
+
+function recordingFetch(answer: (turn: number, body: WireRequest) => Response) {
+	const requests: Request[] = [];
+	const fetch = async (input: string | URL | Request, init?: RequestInit) => {
+		const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+		requests.push(request);
+		return answer(requests.length, (await request.clone().json()) as WireRequest);
+	};
+	return { requests, fetch };
+}
+
+const textBlock = { block: { type: "text", text: "" }, deltas: [{ type: "text_delta", text: "## Goal\nGo on" }] };
+const toolBlock = {
+	block: { type: "tool_use", id: "toolu_1", name: "handoff_probe", input: {} },
+	deltas: [{ type: "input_json_delta", partial_json: "{}" }],
+};
+const autoOnlyError = () =>
+	Response.json(
+		{
+			type: "error",
+			error: { type: "invalid_request_error", message: "Only a tool_choice of 'auto' is supported for this model" },
+		},
+		{ status: 400 },
+	);
+
+async function umansHandoffWire(
+	tools: AgentTool<typeof probeSchema>[],
+	rewrite: (tools: { name: string }[]) => unknown[] = tools => tools,
+) {
+	const { requests, fetch } = recordingFetch(() => sseBlocksReply([textBlock]));
+	await generateHandoffFromContext(
+		{ ...handoffContext(), tools },
+		{
+			...model,
+			provider: "umans",
+			baseUrl: "https://api.code.umans.ai",
+		},
+		{
+			streamOptions: {
+				apiKey: "test",
+				fetch,
+				headers: { "X-Umans-Websearch-Provider": "native" },
+				onPayload: payload => {
+					const body = payload as WireRequest;
+					return { ...body, tools: rewrite(body.tools ?? []) };
+				},
+			},
+		},
+	);
+	expect(requests).toHaveLength(1);
+	const body = (await requests[0]!.json()) as WireRequest;
+	return { tools: body.tools?.map(tool => tool.name), toolChoice: body.tool_choice };
+}
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -77,7 +169,7 @@ describe("handoff summary injection", () => {
 });
 
 describe("handoff helpers", () => {
-	test("generates handoff with the live cache prefix and tool use disabled", async () => {
+	test("generates handoff with the live cache prefix and drops the reply's tool calls", async () => {
 		const spy = vi.spyOn(ai, "completeSimple").mockResolvedValue(
 			createAssistantMessage([
 				{ type: "text", text: "## Goal\nContinue" },
@@ -108,6 +200,7 @@ describe("handoff helpers", () => {
 			apiKey: "test-key",
 			reasoning: Effort.High,
 			toolChoice: "none",
+			toolFreeTurn: true,
 			initiatorOverride: "agent",
 			metadata: { session: "handoff-test" },
 		});
@@ -116,21 +209,32 @@ describe("handoff helpers", () => {
 		expect((prompt.content as { text: string }[])[0]!.text).toContain("preserve failing test name");
 	});
 
-	test("generateHandoffFromContext forwards the context and cache routing, overriding reasoning and toolChoice", async () => {
+	test("generateHandoffFromContext forwards cache routing and live thinking, overriding toolChoice", async () => {
 		const spy = vi.spyOn(ai, "completeSimple").mockResolvedValue(reply("## Goal\nGo"));
 		const context = handoffContext();
 
-		const document = await generateHandoffFromContext(context, model, {
-			// Caller-provided reasoning/toolChoice must be overridden by the handoff contract.
-			streamOptions: { ...routing, reasoning: Effort.Low, toolChoice: "auto" },
-			thinkingLevel: ThinkingLevel.Medium,
+		const document = await generateHandoffFromContext(context, openai, {
+			streamOptions: {
+				...routing,
+				reasoning: Effort.Low,
+				thinkingBudgets: { low: 2048 },
+				disableReasoning: false,
+				toolChoice: "auto",
+			},
 		});
 
 		expect(document).toBe("## Goal\nGo");
 		const [calledModel, calledContext, options] = spy.mock.calls[0]!;
-		expect(calledModel).toBe(model);
+		expect(calledModel).toBe(openai);
 		expect(calledContext).toBe(context);
-		expect(options).toMatchObject({ ...routing, toolChoice: "none", reasoning: Effort.Medium });
+		expect(options).toMatchObject({
+			...routing,
+			toolChoice: "none",
+			toolFreeTurn: false,
+			reasoning: Effort.Low,
+			thinkingBudgets: { low: 2048 },
+			disableReasoning: false,
+		});
 	});
 
 	test("generateHandoffFromContext retries auto-only tool_choice rejection with live tools", async () => {
@@ -142,9 +246,8 @@ describe("handoff helpers", () => {
 			.mockResolvedValueOnce(reply("## Goal\nRecovered on retry"));
 		const context = handoffContext();
 
-		const document = await generateHandoffFromContext(context, model, {
-			streamOptions: routing,
-			thinkingLevel: ThinkingLevel.Medium,
+		const document = await generateHandoffFromContext(context, openai, {
+			streamOptions: { ...routing, reasoning: Effort.Medium },
 		});
 
 		expect(document).toBe("## Goal\nRecovered on retry");
@@ -160,9 +263,8 @@ describe("handoff helpers", () => {
 			.spyOn(ai, "completeSimple")
 			.mockResolvedValueOnce(errorReply("400 Bad Request: unsupported max_tokens; param=max_tokens"));
 
-		const promise = generateHandoffFromContext(handoffContext(), model, {
-			streamOptions: routing,
-			thinkingLevel: ThinkingLevel.Medium,
+		const promise = generateHandoffFromContext(handoffContext(), openai, {
+			streamOptions: { ...routing, reasoning: Effort.Medium },
 		});
 
 		await expect(promise).rejects.toThrow("unsupported max_tokens");
@@ -190,5 +292,182 @@ describe("handoff helpers", () => {
 			"Handoff generation failed: model output ended incomplete (stopReason: length)",
 		);
 		expect(completeImpl).toHaveBeenCalledTimes(1);
+	});
+});
+
+describe("tool-free handoff requests", () => {
+	test.each(["toolUse", "stop"] as const)(
+		"asks once more after a %s reply ending on a tool call",
+		async stopReason => {
+			const toolCall: ToolCall = { type: "toolCall", id: "call_1", name: probeTool.name, arguments: {} };
+			const spy = vi
+				.spyOn(ai, "completeSimple")
+				.mockResolvedValueOnce({ ...reply("Let me check first."), content: [toolCall], stopReason })
+				.mockResolvedValueOnce(reply("## Goal\nFinish the probe"));
+			const context = handoffContext();
+			expect(
+				await generateHandoffFromContext(context, model, {
+					streamOptions: { ...routing, reasoning: Effort.Medium },
+				}),
+			).toBe("## Goal\nFinish the probe");
+			expect(spy.mock.calls.map(([, ctx, options]) => [ctx, options?.toolChoice, options?.toolFreeTurn])).toEqual([
+				[context, "none", true],
+				[context, "none", false],
+			]);
+		},
+	);
+
+	test("keeps hard none while the provider runs an attached search tool", async () => {
+		expect(await umansHandoffWire([{ ...probeTool, name: "web_search" }])).toEqual({
+			tools: ["web_search"],
+			toolChoice: { type: "none" },
+		});
+	});
+
+	test("omits tool_choice when only client tools are attached", async () => {
+		expect(await umansHandoffWire([probeTool])).toEqual({ tools: ["handoff_probe"], toolChoice: undefined });
+	});
+
+	test("keeps none when the payload hook adds a provider-run tool", async () => {
+		expect(
+			await umansHandoffWire([probeTool], tools => [
+				...tools,
+				{
+					name: "web_search",
+					description: "Search",
+					input_schema: { type: "object" },
+				},
+			]),
+		).toEqual({ tools: ["handoff_probe", "web_search"], toolChoice: { type: "none" } });
+	});
+
+	test("omits tool_choice when the payload hook removes the provider-run tool", async () => {
+		expect(
+			await umansHandoffWire([probeTool, { ...probeTool, name: "web_search" }], tools =>
+				tools.filter(tool => tool.name !== "web_search"),
+			),
+		).toEqual({ tools: ["handoff_probe"], toolChoice: undefined });
+	});
+
+	test("sends headers, tools and choice from one header resolution", async () => {
+		let resolutions = 0;
+		const umans = {
+			...buildModel({
+				id: "umans-kimi-k2.7",
+				name: "Umans Kimi K2.7",
+				api: "anthropic-messages",
+				provider: "umans",
+				baseUrl: "https://api.code.umans.ai",
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 200_000,
+				maxTokens: 8192,
+			}),
+			resolveHeaders: async () => ({ "X-Umans-Websearch-Provider": resolutions++ === 0 ? "off" : "native" }),
+		};
+		const { requests, fetch } = recordingFetch(() => sseBlocksReply([textBlock]));
+		await generateHandoffFromContext({ ...handoffContext(), tools: [{ ...probeTool, name: "web_search" }] }, umans, {
+			streamOptions: { apiKey: "test", fetch },
+		});
+		expect(requests).toHaveLength(1);
+		const sent = requests[0]!;
+		const body = (await sent.json()) as WireRequest;
+		const gatewaySearch = sent.headers.get("x-umans-websearch-provider") === "native";
+		expect({ tools: body.tools?.map(tool => tool.name), toolChoice: body.tool_choice }).toEqual(
+			gatewaySearch
+				? { tools: ["web_search"], toolChoice: { type: "none" } }
+				: { tools: ["_web_search"], toolChoice: undefined },
+		);
+	});
+
+	test.each(["tool_use", "end_turn"])(
+		"retains the complete wire prefix for a %s tool-call continuation",
+		async stopReason => {
+			const executed = vi.spyOn(probeTool, "execute");
+			const { requests, fetch } = recordingFetch(turn =>
+				turn === 1 ? sseBlocksReply([toolBlock], stopReason) : sseBlocksReply([textBlock]),
+			);
+			const document = await generateHandoffFromContext(handoffContext(), model, {
+				streamOptions: { apiKey: "test", fetch },
+			});
+			const bodies = (await Promise.all(requests.map(request => request.json()))) as WireRequest[];
+			expect(bodies.map(body => body.tool_choice)).toEqual([undefined, { type: "none" }]);
+			expect(bodies[1]?.tools).toEqual(bodies[0]?.tools);
+			expect(bodies[1]?.system).toEqual(bodies[0]?.system);
+			expect(executed).not.toHaveBeenCalled();
+			expect(document).toBe("## Goal\nGo on");
+		},
+	);
+
+	test("keeps the auto retry's text without another none retry", async () => {
+		const { requests, fetch } = recordingFetch(turn =>
+			turn === 2 ? sseBlocksReply([textBlock, toolBlock], "tool_use") : autoOnlyError(),
+		);
+		const context = { ...handoffContext(), tools: [probeTool, { ...probeTool, name: "web_search" }] };
+		const document = await generateHandoffFromContext(
+			context,
+			{
+				...model,
+				provider: "umans",
+				baseUrl: "https://api.code.umans.ai",
+			},
+			{ streamOptions: { apiKey: "test", fetch, headers: { "X-Umans-Websearch-Provider": "native" } } },
+		);
+		const bodies = (await Promise.all(requests.map(request => request.json()))) as WireRequest[];
+		expect(bodies.map(body => body.tool_choice)).toEqual([{ type: "none" }, { type: "auto" }]);
+		expect(document).toBe("## Goal\nGo on");
+	});
+
+	test("keeps the first reply's text when hard none is refused as auto-only", async () => {
+		const { requests, fetch } = recordingFetch((_turn, body) =>
+			(body.tool_choice as { type?: string } | undefined)?.type === "none"
+				? autoOnlyError()
+				: sseBlocksReply([textBlock, toolBlock], "tool_use"),
+		);
+		const document = await generateHandoffFromContext(handoffContext(), model, {
+			streamOptions: { apiKey: "test", fetch },
+		});
+		const bodies = (await Promise.all(requests.map(request => request.json()))) as WireRequest[];
+		expect(bodies.map(body => body.tool_choice)).toEqual([undefined, { type: "none" }]);
+		expect(document).toBe("## Goal\nGo on");
+	});
+
+	test("does not continue a non-Messages tool call", async () => {
+		const completeImpl = vi.fn(async () =>
+			createAssistantMessage(
+				[
+					{ type: "text", text: "## Goal\nGo on" },
+					{ type: "toolCall", id: "call_1", name: probeTool.name, arguments: {} },
+				],
+				"toolUse",
+			),
+		);
+		expect(
+			await generateHandoffFromContext(handoffContext(), openai, {
+				streamOptions: routing,
+				completeImpl,
+			}),
+		).toBe("## Goal\nGo on");
+		expect(completeImpl).toHaveBeenCalledTimes(1);
+	});
+
+	test("continues at most once even when the hard-none reply still ends on a tool call", async () => {
+		const completeImpl = vi.fn(async () =>
+			createAssistantMessage(
+				[
+					{ type: "text", text: "## Goal\nGo on" },
+					{ type: "toolCall", id: "call_1", name: probeTool.name, arguments: {} },
+				],
+				"toolUse",
+			),
+		);
+		expect(
+			await generateHandoffFromContext(handoffContext(), model, {
+				streamOptions: routing,
+				completeImpl,
+			}),
+		).toBe("## Goal\nGo on");
+		expect(completeImpl).toHaveBeenCalledTimes(2);
 	});
 });

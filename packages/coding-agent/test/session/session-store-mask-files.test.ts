@@ -24,6 +24,7 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import * as storeMask from "@oh-my-pi/pi-coding-agent/secrets/session-store-mask";
 import * as storeMatcher from "@oh-my-pi/pi-coding-agent/secrets/session-store-matcher";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import type { SideConversationNotices } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { type BtwHistoryRecord, BtwHistoryStore } from "@oh-my-pi/pi-coding-agent/session/btw-history";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { runSubagentFollowUpTurn, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -165,18 +166,40 @@ async function writeBtwTopic(maskOn: boolean): Promise<{ store: BtwHistoryStore;
 	// Each later write checks the bytes on disk against the revision the store hashed.
 	const complete: BtwHistoryRecord = { ...running, answer: `The key is ${HELD_VALUE}`, status: "complete" };
 	await store.upsert(complete);
-	await store.upsert({
-		...complete,
-		followUps: [
+	// The follow-up's turn told an edited instruction file that holds the value.
+	const notices: SideConversationNotices = {
+		promptDigest: "prompt-digest",
+		baseLength: 1,
+		baseEntryId: manager.getLeafId(),
+		notices: [
 			{
-				question: `And for staging? ${HELD_VALUE}`,
-				answer: `Staging uses ${HELD_VALUE} too`,
-				status: "complete",
-				createdAt: NOW + 1,
-				updatedAt: NOW + 1,
+				turn: 1,
+				message: {
+					role: "custom",
+					customType: "instruction-section-notice",
+					content: `<system-notice>Deploy with ${HELD_VALUE}</system-notice>`,
+					details: { text: `Deploy with ${HELD_VALUE}` },
+					display: false,
+					timestamp: NOW + 1,
+				},
 			},
 		],
-	});
+	};
+	await store.upsert(
+		{
+			...complete,
+			followUps: [
+				{
+					question: `And for staging? ${HELD_VALUE}`,
+					answer: `Staging uses ${HELD_VALUE} too`,
+					status: "complete",
+					createdAt: NOW + 1,
+					updatedAt: NOW + 1,
+				},
+			],
+		},
+		notices,
+	);
 	await store.flush();
 	await manager.close();
 	return { store, historyDir: path.join(artifactsDir, "btw-history") };
@@ -312,6 +335,16 @@ describe("secrets.maskSessionStore on the files outside the session store", () =
 				stored("live follow-up", false),
 				stored("live title", false),
 			]);
+		});
+
+		it(`stores the /btw topic's notices file with ${outcome}, the live notices keeping the value`, async () => {
+			const { store, historyDir } = await writeBtwTopic(maskOn);
+
+			const noticesText = await Bun.file(path.join(historyDir, "entry-topic.notices")).text();
+			expect([
+				holds("notices", noticesText),
+				holds("live notices", JSON.stringify(store.getNotices("topic"))),
+			]).toEqual([stored("notices", maskOn), stored("live notices", false)]);
 		});
 
 		it(

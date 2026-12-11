@@ -180,6 +180,7 @@ describe("AgentSession unexpected stop guard", () => {
 			{ type: "tool", name: "record" },
 			"none",
 		]);
+		expect(harness.mock.calls[1]?.options?.toolFreeTurn).toBe(true);
 		expect(spy).not.toHaveBeenCalled();
 		expect(reminderCount(harness.session)).toBe(0);
 	});

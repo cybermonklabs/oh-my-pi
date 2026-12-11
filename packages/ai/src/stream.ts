@@ -1663,6 +1663,7 @@ function mapOptionsForApi<TApi extends Api>(
 		anthropicCacheKeepalive: options?.anthropicCacheKeepalive,
 		userProfileId: options?.userProfileId,
 		prewarm: options?.prewarm,
+		toolFreeTurn: options?.toolFreeTurn,
 		...simpleProviderOptions,
 	};
 

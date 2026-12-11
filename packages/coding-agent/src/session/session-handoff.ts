@@ -1,13 +1,7 @@
 /** Handoff document generation. Committing the document as a compaction entry is owned by SessionMaintenance. */
 
 import * as path from "node:path";
-import {
-	type Agent,
-	type AgentMessage,
-	resolveTelemetry,
-	type StreamFn,
-	type ThinkingLevel,
-} from "@oh-my-pi/pi-agent-core";
+import { type Agent, type AgentMessage, resolveTelemetry, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import {
 	CompactionCancelledError,
 	generateHandoffFromContext,
@@ -67,14 +61,14 @@ export interface SessionHandoffHost {
 	 */
 	chooseSideRoute(signal?: AbortSignal): Promise<Model>;
 	obfuscator(): SecretObfuscator | undefined;
-	thinkingLevel(): ThinkingLevel | undefined;
 	sessionId(): string;
 	getPromptCacheKeyForModel(model: Model): string | undefined;
-	baseSystemPrompt(): string[];
+
 	obfuscateTextForProvider(text: string | undefined): string | undefined;
 	convertMessagesToLlm(messages: AgentMessage[], signal: AbortSignal | undefined, model: Model): Promise<Message[]>;
 	prepareSimpleStreamOptions(options: SimpleStreamOptions, provider?: string): SimpleStreamOptions;
 	effectiveServiceTier(model: Model | undefined): ServiceTier | undefined;
+	missingInstructionSectionNotices(messages: readonly AgentMessage[]): AgentMessage[];
 }
 
 /** Generates handoff documents with a cache-friendly oneshot LLM call. */
@@ -124,8 +118,10 @@ export class SessionHandoff {
 			// mirror exactly what the live turn populated the cache under.
 			const handoffPromptCacheKey = this.#host.getPromptCacheKeyForModel(model) ?? this.#host.agent.sessionId;
 			const handoffPromptText = renderHandoffPrompt(this.#host.obfuscateTextForProvider(customInstructions));
+			const history = messages ?? this.#host.agent.state.messages;
 			const handoffSnapshot: AgentMessage[] = [
-				...(messages ?? this.#host.agent.state.messages),
+				...history,
+				...this.#host.missingInstructionSectionNotices(history),
 				{
 					role: "user",
 					content: [{ type: "text", text: handoffPromptText }],
@@ -141,14 +137,7 @@ export class SessionHandoff {
 			const apiKey = await this.#host.modelRegistry.getApiKey(model, cacheSessionId);
 			if (!apiKey) throw new Error(`No API key for ${model.provider}`);
 			const handoffLlmMessages = await this.#host.convertMessagesToLlm(handoffSnapshot, signal, model);
-			// Base system prompt, not a per-turn `before_agent_start` hook override —
-			// the document seeds the post-compaction context and must not carry
-			// prompt-specific hook state.
-			const handoffContext = await this.#host.agent.buildSideRequestContext(
-				handoffLlmMessages,
-				{ model, systemPrompt: this.#host.baseSystemPrompt() },
-				signal,
-			);
+			const handoffContext = await this.#host.agent.buildSideRequestContext(handoffLlmMessages, { model }, signal);
 			const handoffStreamOptions = this.#host.prepareSimpleStreamOptions(
 				{
 					apiKey: this.#host.modelRegistry.resolver(model, cacheSessionId),
@@ -157,6 +146,10 @@ export class SessionHandoff {
 					preferWebsockets: false,
 					serviceTier: this.#host.effectiveServiceTier(model),
 					hideThinkingSummary: this.#host.agent.hideThinkingSummary,
+					// The live turn's thinking settings: providers key the cached conversation on them (Anthropic's
+					// thinking parameters, OpenAI's `reasoning.effort`). The side stream adds the main loop's budgets.
+					reasoning: this.#host.agent.state.thinkingLevel,
+					disableReasoning: this.#host.agent.state.disableReasoning,
 					initiatorOverride: "agent",
 					signal,
 				},
@@ -177,11 +170,6 @@ export class SessionHandoff {
 						return message;
 					},
 					telemetry: resolveTelemetry(this.#host.agent.telemetry, cacheSessionId),
-					// Honor the user's /model thinking selection on the handoff path.
-					// Clamped per-model inside generateHandoffFromContext via
-					// resolveCompactionEffort so unsupported-effort models don't trip
-					// requireSupportedEffort.
-					thinkingLevel: this.#host.thinkingLevel(),
 				},
 			);
 

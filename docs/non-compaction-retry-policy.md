@@ -65,6 +65,12 @@ A subagent in a worker thread reads the registry's mirror there. The mirror send
 
 An extension records a failure it classified itself with `ctx.models.recordFailure(model, { reason, untilMs? })` and reads a cooldown with `ctx.models.cooldownUntil(model)`; it makes no switch ([extensions](./extensions.md#model-selection-ctxmodels)).
 
+## Failed turns across rebuilds
+
+A rebuilt active context does not end on a failed or aborted turn. It carries omitted failures and their paired tool results on the preceding message, and restores them before extension context hooks when a later conversation turn needs them. Context-only notes, excluded rows and eval snapshots do not themselves continue a failed turn.
+
+Retry removes only the selected failure and its paired results, preserving intervening notes and other failures. Durable `retry-replaced-turn` entries prevent a later rebuild from resurrecting a replaced reply. Custom messages store `startedTurn: true` only when a run actually takes them as input. Recovery identifies restored replies by their persisted entry IDs even when masking changes their text.
+
 ## Retry classification
 
 A classifier refusal gets at most two unchanged resends on each model, within `retry.maxRetries`, before the fallback walk. The unchanged mid-stream `reasoning_extraction` resample uses that same per-model allowance, not an additional retry. The repair that removes demoted reasoning changes the request and consumes no unchanged resend; it keeps its existing trigger, session lifetime and retry-budget checks. An advisor sends its two unchanged resends before stripping the primary's reasoning. OpenAI's `cyber_policy` denial is never resent to the model that refused it.

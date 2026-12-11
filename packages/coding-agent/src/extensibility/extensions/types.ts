@@ -1403,7 +1403,8 @@ export interface AfterProviderResponseEvent extends ProviderResponseMetadata {
  * (`reason: "prompt"`); once with an empty `prompt` when a parked subagent is revived
  * (`reason: "revive"`, result discarded); and with an empty `prompt` before a run that a message starts
  * rather than a prompt: an agent-attributed custom message that triggers a turn, an IRC wake, a background
- * result, or agent messages alone that start a run (`reason: "wake"`: `systemPrompt` governs that run,
+ * result, agent messages alone that start a run, or a continuation after its governing turn ended, such as a
+ * manual retry (`reason: "wake"`: `systemPrompt` governs that run,
  * `message` is ignored).
  */
 export interface BeforeAgentStartEvent {

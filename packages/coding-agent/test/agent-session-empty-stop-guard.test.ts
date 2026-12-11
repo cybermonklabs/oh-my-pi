@@ -267,6 +267,7 @@ describe("AgentSession empty stop guard", () => {
 		let assistantMessageEnds = 0;
 		const extensionRunner = {
 			hasHandlers: vi.fn((eventType: string) => eventType === "message_end"),
+			hasHandlersThatMaySwitchModel: () => false,
 			emitBeforeAgentStart: vi.fn(async () => undefined),
 			emit: vi.fn(async (event: { type: string; message?: AgentMessage }) => {
 				if (event.type === "message_end" && event.message?.role === "assistant" && ++assistantMessageEnds === 4) {

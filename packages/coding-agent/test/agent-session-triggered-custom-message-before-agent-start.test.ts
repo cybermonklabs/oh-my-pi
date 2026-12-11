@@ -77,6 +77,7 @@ describe("AgentSession turn started by a triggered custom message or a backgroun
 					return beforeAgentStart(reason);
 				},
 				emit: async () => undefined,
+				hasHandlersThatMaySwitchModel: () => true,
 			} as unknown as ExtensionRunner,
 			rebuildSystemPrompt: async () => ({ systemPrompt: ["base"] }),
 		});

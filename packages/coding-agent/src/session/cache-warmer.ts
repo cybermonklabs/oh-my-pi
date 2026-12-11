@@ -329,7 +329,9 @@ export function sendsNonDefaultToolChoice(request: Pick<CacheWarmRequest, "model
 		);
 		return sent !== undefined && sent !== "auto";
 	}
-	if (!isForcedToolChoice(toolChoice)) return true;
+	if (!isForcedToolChoice(toolChoice)) {
+		return !(toolChoice === "none" && options.toolFreeTurn && isApiModel(model, "anthropic-messages"));
+	}
 	if (isApiModel(model, "bedrock-converse-stream")) {
 		// The reasoning the stream hands the provider: none once the request turns it off.
 		const reasoning = options.disableReasoning || options.forceReasoningOff ? undefined : options.reasoning;

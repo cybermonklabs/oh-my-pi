@@ -24,6 +24,7 @@ it("delivers message_start before message_end when extension handlers are asymme
 		}),
 		emitBeforeAgentStart: vi.fn().mockResolvedValue(undefined),
 		hasHandlers: vi.fn((eventType: string) => eventType === "message_start"),
+		hasHandlersThatMaySwitchModel: () => false,
 		emitSessionStop: vi.fn().mockResolvedValue(undefined),
 	} as unknown as ExtensionRunner;
 	const { session } = h.create({

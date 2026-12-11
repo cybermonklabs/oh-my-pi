@@ -33,6 +33,7 @@ type Severity = "nit" | "concern" | "blocker";
 
 interface AdvisorTestExtensionRunner {
 	hasHandlers(eventType: string): boolean;
+	hasHandlersThatMaySwitchModel(eventType: string): boolean;
 	emitBeforeAgentStart(): Promise<undefined>;
 	emit(event: { type: string; message?: AgentMessage }): Promise<void>;
 	emitSessionStop?(): Promise<undefined>;
@@ -322,6 +323,7 @@ describe("AgentSession advisor auto-resume suppression", () => {
 				{},
 				{
 					hasHandlers: eventType => eventType === hookEvent,
+					hasHandlersThatMaySwitchModel: (eventType: string) => eventType === hookEvent,
 					emitBeforeAgentStart: async () => undefined,
 					emit: async event => {
 						if (event.type !== hookEvent || !event.message || !isAdvisorCard(event.message)) return;
@@ -700,6 +702,7 @@ describe("AgentSession advisor auto-resume suppression", () => {
 			mock: { responses: [{ content: ["done"] }, { content: ["reading the background result"] }] },
 			extensionRunner: {
 				hasHandlers: () => true,
+				hasHandlersThatMaySwitchModel: () => true,
 				emitBeforeAgentStart: async () => undefined,
 				emit: async () => {},
 				emitSessionStop: async () => {

@@ -69,13 +69,18 @@ import type {
 	Model,
 	ProviderSessionState,
 	ToolResultMessage,
+	ToolChoice,
 } from "@oh-my-pi/pi-ai";
 import { resolveCacheRetention } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
-import { isSameModelTurn } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import {
+	isSameModelTurn,
+	shouldDropTruncatedThinkingOnlyAssistant,
+} from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { isReplyLeftOut, markReplyLeftOut, type ReplyLeftOutCarrier } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { getHeadersFromError, getRetryAfterMsFromHeaders } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { resolvePromptCacheLookback } from "@oh-my-pi/pi-catalog/compat/prompt-cache-lookback";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
@@ -118,6 +123,7 @@ import {
 	hasStrippableImages,
 	invalidateConvertToLlmArrayCache,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
+	isExcludedFromContext,
 	isUserAuthoredMessage,
 	replaceLiveMessages,
 	stripImagesFromMessage,
@@ -628,6 +634,7 @@ export interface SessionMaintenanceHost {
 	/** Codex-only request preference from the live session setting. */
 	preferWebsockets(model: Model): boolean | undefined;
 	model(): Model | undefined;
+	/** The thinking level the main loop's requests send, which a compaction request sends too. */
 	thinkingLevel(): ThinkingLevel | undefined;
 	isDisposed(): boolean;
 	/** Model fallback is disabled (a per-call `model` subagent): no context promotion. */
@@ -653,6 +660,8 @@ export interface SessionMaintenanceHost {
 		delayMs?: number;
 		generation?: number;
 		shouldContinue?: () => boolean;
+		/** The tool choice the continued run's first turn goes out with; see `Agent.continue`. */
+		toolChoice?: ToolChoice;
 		hasQueuedInput?: () => boolean;
 		onSkip?: (
 			reason:
@@ -694,6 +703,7 @@ export interface SessionMaintenanceHost {
 	imageDescriptionModel(reader: Model): Model | undefined;
 	/** Describe the images of `messages` for `model`, a model that cannot see them. */
 	prepareImageDescriptions(messages: AgentMessage[], model: Model, signal?: AbortSignal): Promise<void>;
+	missingInstructionSectionNoticeTexts?(messages: readonly AgentMessage[]): string[];
 	/** The provider context a live turn sends for `summarized` + `retained`, cut to the `summarized` range, as `model` reads it. */
 	buildLiveProviderContext(
 		summarized: AgentMessage[],
@@ -719,7 +729,7 @@ export interface SessionMaintenanceHost {
 	 * messages before the cut. What mirrors the last request sent, the append-only log and the prompt-cache
 	 * warmer's armed request, holds them until the next request, which syncs the log from the compacted history
 	 * before it builds and arms the warmer again. The persisted-message key index and the date/cwd reminder's
-	 * turn state keep only the turns from the cut on.
+	 * turn state keep only the turns from the cut on, and the next user turn on `auto` classifies its level again.
 	 */
 	releaseBeforeCut(): void;
 	recordAnchoredHistoryRewrite(tokensRemoved: number): void;
@@ -857,6 +867,8 @@ export class SessionMaintenance {
 	#manualCompactionCleanup: Promise<void> | undefined;
 	#readyCompaction: ReadyCompaction | undefined;
 	#watchingForIdleCompaction = false;
+	/** Idle starters wait until a background replacement commits or fails; active runs may still queue follow-ups. */
+	#backgroundCompactionCleanup: Promise<void> | undefined;
 	/** Resolves after an idle pass finishes rewriting history; holds new prompt setup outside that pass. */
 	#idleCompactionCleanup: Promise<void> | undefined;
 	/** Dispatches holding an unreleased claim from {@link waitForMaintenanceCleanup}/{@link claimPendingResume}; any one may supersede the interrupted-turn resume. */
@@ -937,7 +949,6 @@ export class SessionMaintenance {
 		{ key: string; length: number; first: AgentMessage | undefined }
 	>();
 	readonly #host: SessionMaintenanceHost;
-
 	get #model(): Model | undefined {
 		return this.#host.model();
 	}
@@ -1719,6 +1730,9 @@ export class SessionMaintenance {
 		if (compactionSignal.aborted) throw new CompactionCancelledError(undefined, { cause: compactionSignal.reason });
 		const manualCompactionCleanup =
 			ownsCompactionController && !background ? Promise.withResolvers<void>() : undefined;
+		const backgroundCompactionCleanup =
+			ownsCompactionController && background ? Promise.withResolvers<void>() : undefined;
+		if (backgroundCompactionCleanup) this.#backgroundCompactionCleanup = backgroundCompactionCleanup.promise;
 		if (ownsCompactionController) {
 			this.#compactionAbortController = compactionAbortController;
 		}
@@ -2057,7 +2071,7 @@ export class SessionMaintenance {
 						compactionSignal,
 						{
 							promptOverride: this.#host.obfuscateTextForProvider(compactionPrep.hookPrompt),
-							extraContext: compactionPrep.hookContext,
+							extraContext: this.#compactionExtraContext(compactionPrep.hookContext, preparation),
 							loadExtraContext: compactionPrep.loadMemoryContext,
 							// The prompt the live turn actually sent — a per-turn
 							// `before_agent_start` override included — so a provider-native
@@ -2183,6 +2197,11 @@ export class SessionMaintenance {
 				}
 				if (this.#compactionAbortController === compactionAbortController) {
 					this.#compactionAbortController = undefined;
+				}
+				if (backgroundCompactionCleanup) {
+					this.#backgroundCompactionCleanup = undefined;
+					backgroundCompactionCleanup.resolve();
+					this.#host.drainStrandedQueuedMessages();
 				}
 			}
 			if (manualCompactionCleanup) {
@@ -2630,7 +2649,7 @@ export class SessionMaintenance {
 		this.#compactionAbortController?.abort(reason);
 		this.#autoCompactionAbortController?.abort(reason);
 		this.cancelSpeculation();
-		return this.#manualCompactionCleanup;
+		return this.#manualCompactionCleanup ?? this.#backgroundCompactionCleanup;
 	}
 
 	/**
@@ -2658,7 +2677,12 @@ export class SessionMaintenance {
 	 * open. Otherwise the caller MUST invoke the returned `release` after dispatch.
 	 */
 	async waitForMaintenanceCleanup(): Promise<((startedTurn: boolean) => void) | undefined> {
-		while (this.#idleCompactionCleanup) await this.#idleCompactionCleanup;
+		while (
+			this.#idleCompactionCleanup ||
+			(!this.#host.agent.state.isStreaming && this.#backgroundCompactionCleanup)
+		) {
+			await (this.#idleCompactionCleanup ?? this.#backgroundCompactionCleanup);
+		}
 		const cleanup = this.#manualCompactionCleanup;
 		// No compaction to wait for, but an earlier parked prompt is still settling:
 		// this prompt competes for the same session, so it takes part in the
@@ -2670,13 +2694,15 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * The active idle or manual compaction's history-replacement barrier, if any.
-	 * Idle turn starters wait for it before reading the agent's messages; the
-	 * common path adds no await. Manual compaction resolves it after reconnecting
-	 * the persistence subscription.
+	 * The active idle compaction's, manual compaction's or manual handoff's
+	 * history-replacement barrier, if any. Idle turn starters wait for it before
+	 * reading the agent's messages; the common path adds no await. Manual
+	 * compaction resolves it after reconnecting the persistence subscription, a
+	 * manual handoff once its compaction commits or fails: a run started while the
+	 * handoff generates would keep sending the replaced history until it ends.
 	 */
 	waitForContextReplacement(): Promise<void> | undefined {
-		return this.#manualCompactionCleanup ?? this.#idleCompactionCleanup;
+		return this.#manualCompactionCleanup ?? this.#backgroundCompactionCleanup ?? this.#idleCompactionCleanup;
 	}
 
 	/**
@@ -3085,7 +3111,7 @@ export class SessionMaintenance {
 				signal,
 				{
 					promptOverride: this.#host.obfuscateTextForProvider(compactionPrep.hookPrompt),
-					extraContext: compactionPrep.hookContext,
+					extraContext: this.#compactionExtraContext(compactionPrep.hookContext, preparation),
 					loadExtraContext: compactionPrep.loadMemoryContext,
 					remoteSystemPrompt: this.#host.agent.state.systemPrompt,
 					codexCompaction,
@@ -4152,7 +4178,7 @@ export class SessionMaintenance {
 					// same context re-runs the same plan into the same cap, so tell the
 					// model what happened and to act in smaller steps.
 					if (assistantMessage.usage.output > 0) {
-						this.#host.agent.appendMessage({
+						const reminder: Message = {
 							role: "developer",
 							content: [
 								{
@@ -4166,14 +4192,23 @@ export class SessionMaintenance {
 							],
 							attribution: "agent",
 							timestamp: Date.now(),
-						});
+						};
+						this.#host.agent.appendMessage(reminder);
+						this.#host.sessionManager.appendMessage(reminder);
 					}
 					logger.debug("Retrying response.incomplete without compaction (below threshold)", {
 						model: `${assistantMessage.provider}/${assistantMessage.model}`,
 						promptTokens: incompletePromptTokens,
 						attempt: this.#incompleteRecoveryAttempts,
 					});
-					this.#host.scheduleAgentContinue({ source: "incomplete-retry", delayMs: 100, generation });
+					// The retry is the dropped turn sent again: a turn that took no tool call stays one, and a forced
+					// one stays forced, where the queue that served that choice already moved past it.
+					this.#host.scheduleAgentContinue({
+						source: "incomplete-retry",
+						delayMs: 100,
+						generation,
+						toolChoice: this.#host.agent.lastTurnToolChoice,
+					});
 					return COMPACTION_CHECK_CONTINUATION;
 				}
 				logger.debug("Compaction triggered by response.incomplete (length stop, no promotion target)", {
@@ -4191,6 +4226,21 @@ export class SessionMaintenance {
 			logger.warn("response.incomplete with no recovery path (promotion + compaction both unavailable)", {
 				model: `${assistantMessage.provider}/${assistantMessage.model}`,
 			});
+			// The branch keeps the cut-off turn, so a resumed session's request leaves a reply that wrote no text and no
+			// tool call out and keeps the message before it in the role the cut-off request sent it with. The live
+			// context dropped the turn above: mark that message as a rebuild marks the message before a reply it leaves
+			// out, so the next request sends it as the resumed one does.
+			if (shouldDropTruncatedThinkingOnlyAssistant(assistantMessage)) {
+				const messages = this.#host.agent.state.messages;
+				let index = messages.length - 1;
+				while (index >= 0 && isExcludedFromContext(messages[index]!)) index--;
+				const message = messages[index];
+				if (message && message.role !== "assistant" && !isReplyLeftOut(message)) {
+					const marked: AgentMessage & ReplyLeftOutCarrier = { ...message };
+					markReplyLeftOut(marked);
+					this.#host.agent.replaceMessages(messages.with(index, marked));
+				}
+			}
 			return COMPACTION_CHECK_NONE;
 		}
 
@@ -4678,6 +4728,24 @@ export class SessionMaintenance {
 			snapcompact.maxFramesForDataBudget(shape, snapcompact.frameDataBytesBudget(model)),
 			snapcompact.providerFrameBudget(model),
 		);
+	}
+
+	/**
+	 * Compaction `extraContext`, with any untold instruction-section notices the summarized history lacks: a remote
+	 * compaction request keeps the live turn's system prompt and summarized prefix byte-identical so it reads the
+	 * cached prefix, so changed instruction sections reach it through its instructions instead.
+	 */
+	#compactionExtraContext(
+		hookContext: string[] | undefined,
+		preparation: CompactionPreparation,
+	): string[] | undefined {
+		const notices =
+			this.#host.missingInstructionSectionNoticeTexts?.([
+				...preparation.messagesToSummarize,
+				...preparation.turnPrefixMessages,
+			]) ?? [];
+		if (notices.length === 0) return hookContext;
+		return hookContext ? [...hookContext, ...notices] : notices;
 	}
 
 	/**
@@ -7148,7 +7216,7 @@ export class SessionMaintenance {
 								autoCompactionSignal,
 								{
 									promptOverride: this.#host.obfuscateTextForProvider(compactionPrep.hookPrompt),
-									extraContext: compactionPrep.hookContext,
+									extraContext: this.#compactionExtraContext(compactionPrep.hookContext, preparation),
 									loadExtraContext: compactionPrep.loadMemoryContext,
 									remoteSystemPrompt: this.#host.agent.state.systemPrompt,
 									...this.#sessionSummaryOptions(candidate, convertToLlm, telemetry),

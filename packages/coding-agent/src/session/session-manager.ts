@@ -8837,6 +8837,7 @@ export class SessionManager {
 		timestamp?: number,
 		excludeFromContext?: boolean,
 		tag?: string,
+		startedTurn?: boolean,
 	): string {
 		const normalized = normalizeCustomMessagePayload<T>({
 			customType,
@@ -8857,6 +8858,7 @@ export class SessionManager {
 			attribution: normalized.attribution,
 			excludeFromContext: normalized.excludeFromContext,
 			...(tag !== undefined && { tag }),
+			...(startedTurn ? { startedTurn: true } : {}),
 			...fresh,
 			// Prefer the initiating message's own timestamp: without it the entry
 			// records the emission time, which on rebuild excludes provider
@@ -8881,6 +8883,8 @@ export class SessionManager {
 			message.attribution,
 			message.timestamp,
 			message.excludeFromContext,
+			message.tag,
+			message.startedTurn,
 		);
 	}
 

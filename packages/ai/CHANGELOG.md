@@ -39,6 +39,8 @@
 - `AIError.Flag.Connection` marks a failure that died on the wire with no HTTP status and no capacity signal — a cut stream, a closed socket, a truncated chunked transfer — so callers can tell it apart from a 429, a 529 or an overload
 - Added `ContextSnapshot.imagePlaceholder` and replay-projection helpers for context counts that follow the request's image, credential and history policies.
 - Added `isImageBlock` for unchecked persisted image blocks and `defaultImageFetch` for callers that wrap an image client's default transport.
+- Added `StreamOptions.toolFreeTurn`: on Anthropic Messages with `toolChoice: "none"`, the adapter drops `tool_choice` unless the request body as finally shaped (after `onPayload`) declares a tool the provider runs itself (a gateway's own `web_search` while its header is on, a typed server tool, or `mcp_servers`)
+- Added `isEmptyErrorTurn()` to `@oh-my-pi/pi-ai/providers/transform-messages`: the rule the Anthropic provider counts request controls by, for hosts that leave such turns out of a rebuilt context
 
 ### Changed
 
@@ -49,6 +51,9 @@
 
 ### Fixed
 
+- An Anthropic request over a session's rebuilt conversation sends the effort and tool controls of an earlier request that failed where the live conversation sent them: a message can carry the failed turns, with their paired tool results, a rebuild left out right after it (`getLeftOutTurns`, `setLeftOutTurns` and `copyLeftOutTurns` in `utils/block-symbols`), which a conversion puts back where a later turn follows them (`messageAfterLeftOutTurns`), so the provider counts and places their controls as the live requests did
+- An Anthropic request that forces a tool on a model that takes no forced tool use, and a compaction request, send no `tool_choice` where they sent `auto`, so they read the cached conversation instead of writing it again; a model that takes a forced choice still gets it, with thinking off for that request
+- An Anthropic request keeps a mid-conversation `system` message as `system` when the request that ended with it got a reply with no text and no tool call (stopped or failed before it wrote any) that the conversation leaves out: it sends a short assistant turn in that reply's place, also when another hidden message starts the next turn, where it sent the message as `user` and wrote the cached conversation again from there. A message whose reply a conversion or a session rebuild left out carries a mark (`markReplyLeftOut`, `isReplyLeftOut` and `copyReplyLeftOut` in `utils/block-symbols`)
 - Transcript rendering handles deeply nested tool arguments in JSON, Python-literal and Gemma formats without a call-stack overflow.
 - A request to Anthropic whose conversation holds a tool call with arguments nested between about 22,500 and 40,000 levels deep is sent instead of failing with `Maximum call stack size exceeded` (past 40,000 the request body's own JSON writer still stops), and a frozen fallback-credit request holding one past about 16,000 levels is redeemed under `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS`
 - Requests and fallback-credit redemptions retain deeply nested tool arguments, including whole-block inputs and echoed server-tool calls, without a call-stack overflow.

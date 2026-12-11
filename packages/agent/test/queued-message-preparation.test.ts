@@ -1069,3 +1069,82 @@ describe("queued message gate", () => {
 		expect(mock.calls).toHaveLength(0);
 	});
 });
+
+describe("queued continuation contracts", () => {
+	it.each(["clear", "veto", "abort"] as const)("releases dequeue preparation after %s leaves no batch", async mode => {
+		const { agent, mock } = readySetup();
+		let cleaned = 0;
+		let hooks = 0;
+		const released: AgentMessage[][] = [];
+		agent.onEmptyQueuedMessageDequeue = () => {
+			cleaned++;
+		};
+		agent.addBeforeQueuedMessageDequeueHook(() => {
+			hooks++;
+			if (mode === "clear") agent.clearFollowUpQueue();
+			if (mode === "abort") agent.abort();
+		});
+		if (mode === "veto")
+			agent.queuedMessageGate = {
+				claim: (_queue, batch) => [...batch],
+				release: messages => {
+					released.push([...messages]);
+				},
+			};
+		agent.followUp(user("queued"));
+		await agent.continue(undefined, { queuedOnly: true });
+		expect(hooks).toBe(1);
+		expect(cleaned).toBe(1);
+		expect(mock.calls).toHaveLength(0);
+		expect(released).toEqual([]);
+	});
+
+	it("the nested followUpWake accepts the opening batch and reports its actual claim", async () => {
+		const { agent, mock } = readySetup();
+		const opening = user("opening");
+		let claimed = 0;
+		const offered: AgentMessage[][] = [];
+		agent.followUp(opening);
+		await agent.continue(undefined, {
+			followUpWake: {
+				accept: batch => {
+					offered.push([...batch]);
+					return batch.includes(opening);
+				},
+				onClaimed: () => {
+					claimed++;
+				},
+			},
+		});
+		expect(offered).toEqual([[opening]]);
+		expect(claimed).toBe(1);
+		expect(sent(mock)).toEqual([["opening"]]);
+	});
+
+	it("previews grouped steering and follow-up units without taking them or consulting the gate", () => {
+		const { agent } = readySetup();
+		const [first, companion, later] = [user("first"), user("companion"), user("later")];
+		agent.setSteeringMode("one-at-a-time");
+		agent.setFollowUpMode("one-at-a-time");
+		agent.setQueuedMessageGrouping((previous, next) => previous === first && next === companion);
+		agent.steer([first, companion, later]);
+		agent.followUp([first, companion, later]);
+		let gateCalls = 0;
+		const released: AgentMessage[][] = [];
+		agent.queuedMessageGate = {
+			claim: () => {
+				gateCalls++;
+				return [];
+			},
+			release: messages => {
+				released.push([...messages]);
+			},
+		};
+		expect(agent.peekNextQueuedBatch("steering")).toEqual([first, companion]);
+		expect(agent.peekNextQueuedBatch("followUp")).toEqual([first, companion]);
+		expect(agent.peekSteeringQueue()).toEqual([first, companion, later]);
+		expect(agent.peekFollowUpQueue()).toEqual([first, companion, later]);
+		expect(gateCalls).toBe(0);
+		expect(released).toEqual([]);
+	});
+});

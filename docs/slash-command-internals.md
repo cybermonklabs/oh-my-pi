@@ -399,6 +399,22 @@ alongside the session. Even a session containing only
 side questions is made resumable. `--no-session` keeps history in memory only.
 Ordinary transcript export/share does not include these sidecar records.
 
+A topic saves hidden instruction-section notices in `entry-<id>.notices` beside
+its `entry-<id>.json` record. A notice contains the text and section sent, the
+question it preceded, and the system-prompt digest and main-history base it
+was computed against. Follow-ups replay it before its original question while
+that base still matches, including after a restart; new changes go after the
+replayed history. A topic without saved notices tells the change at its next
+question instead.
+
+The TUI and RPC write notices atomically before the answered turn's terminal
+record. An answered turn that keeps no notices removes the sidecar; a failed
+or cancelled turn leaves it alone. Failed terminal checkpoints retain their
+notices for retry. Deleting the session removes the sidecar with the topic,
+and the first write of a reused topic id removes any orphaned sidecar. The
+file has no `.json` suffix so older readers skip it rather than treating it as
+a topic. Session-store masking applies to its contents.
+
 Each topic uses an OS-backed cross-process lease and a revision check before an
 atomic replacement. Running turns keep their lease until a terminal checkpoint;
 another process cannot overwrite a live owner or a stale topic snapshot. A

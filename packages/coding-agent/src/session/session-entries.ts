@@ -638,6 +638,8 @@ export interface CustomMessageEntry<T = unknown> extends SessionEntryBase {
 	excludeFromContext?: boolean;
 	/** Caller correlation id of the input this message came from (an extension's `sendUserInput` `tag`). */
 	tag?: string;
+	/** True only when this custom message was an actual input to a model turn, not a stored note. */
+	startedTurn?: boolean;
 }
 
 /** Session entry - has id/parentId for tree structure (returned by "read" methods in SessionManager) */

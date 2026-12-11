@@ -38,6 +38,7 @@ const shell = isWindows ? (Bun.env.ComSpec ?? "cmd.exe") : "/bin/sh";
 function fakeRunner(overrides: Record<string, unknown> = {}): ExtensionRunner {
 	return {
 		hasHandlers: vi.fn((eventType: string) => eventType === "user_bash" && "emitUserBash" in overrides),
+		hasHandlersThatMaySwitchModel: () => false,
 		emit: vi.fn().mockResolvedValue(undefined),
 		emitBeforeAgentStart: vi.fn().mockResolvedValue(undefined),
 		...overrides,

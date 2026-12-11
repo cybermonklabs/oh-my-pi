@@ -246,6 +246,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 						},
 						emit: async () => undefined,
 						hasHandlers: () => false,
+						hasHandlersThatMaySwitchModel: () => false,
 					} as unknown as ExtensionRunner)
 				: undefined,
 			rebuildSystemPrompt: async (toolNames, tools, commands) => {

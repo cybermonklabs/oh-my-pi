@@ -56,10 +56,10 @@ function expectContinues(earlier: MessagesRequest | undefined, later: MessagesRe
 	}).toEqual({ continues: true, difference: undefined });
 }
 
-/** Sends an Envoy card as an aside that asks for a turn, and waits for that turn. */
+/** Sends a peer card as an aside that asks for a turn, and waits for that turn. */
 async function sendCard(session: AgentSession, text: string): Promise<void> {
 	await session.sendCustomMessage(
-		{ customType: "envoy-message", content: text, display: true },
+		{ customType: "peer-card", content: text, display: true },
 		{ deliverAs: "aside", triggerTurn: true },
 	);
 	await session.waitForIdle();

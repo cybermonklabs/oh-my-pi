@@ -281,6 +281,7 @@ import {
 	convertToLlm,
 	LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE,
 	replaceLlmImagesWithText,
+	restoreLeftOutTurns,
 	USER_INTERRUPT_LABEL,
 	wrapSteeringForModel,
 } from "./session/messages";
@@ -1812,6 +1813,39 @@ function createCustomToolsExtension(tools: CustomTool[], sourcePaths?: ReadonlyM
 			),
 		);
 	};
+}
+
+type ExtensionRunnerRestParams =
+	ConstructorParameters<typeof ExtensionRunner> extends [unknown, ...infer Rest] ? Rest : never;
+
+/**
+ * Internal runner built by {@link createAgentSession} that keeps built-in model-preserving extensions in a
+ * closure-private `WeakSet`: no public type carries the mark, and no user extension (whether passed in
+ * `options.extensions`, loaded from a path, or added later via deferred loading) can read or set it.
+ */
+class SessionExtensionRunner extends ExtensionRunner {
+	readonly #activeExtensions: readonly Extension[];
+	readonly #modelKeepingExtensions: WeakSet<Extension>;
+
+	constructor(
+		extensions: Extension[],
+		modelKeepingExtensions: WeakSet<Extension>,
+		...rest: ExtensionRunnerRestParams
+	) {
+		super(extensions, ...rest);
+		// The base class adds and suspends extensions in this same array, so the test below reads what it emits to.
+		this.#activeExtensions = extensions;
+		this.#modelKeepingExtensions = modelKeepingExtensions;
+	}
+
+	override hasHandlersThatMaySwitchModel(eventType: string): boolean {
+		for (const ext of this.#activeExtensions) {
+			if (this.#modelKeepingExtensions.has(ext)) continue;
+			const handlers = ext.handlers.get(eventType);
+			if (handlers && handlers.length > 0) return true;
+		}
+		return false;
+	}
 }
 
 // Factory
@@ -3588,6 +3622,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const inlineExtensions: ExtensionFactory[] = [];
 		/** The startup cwd's file custom tools; loaded below as that cwd's custom-tool generation. */
 		let customToolsFactory: ExtensionFactory | undefined;
+		let autoresearchInlineIndex = -1;
 		if (!restrictToolNames) {
 			// Discover custom tools from `.omp/tools/`, `.claude/tools/`, plugins, etc.
 			// Subagents reuse the parent's scan via `preloadedCustomToolPaths` to skip
@@ -3608,6 +3643,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 			inlineExtensions.push(...(options.extensions ?? []));
 			inlineExtensions.push(...(options.topLevelExtensions ?? []));
+			autoresearchInlineIndex = inlineExtensions.length;
 			inlineExtensions.push(createAutoresearchExtension);
 			// Discovered MCP tools register through their own extension; the file custom
 			// tools stay a separate per-cwd extension so a cwd change can swap them alone.
@@ -3700,12 +3736,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// factory itself, while worker threads, which cannot import an `<inline-N>` source
 		// id, report it instead (see `thread/services/integrations`). `topLevelExtensions`
 		// and this session's own autoresearch/custom-tool factories stay with this session.
+		// Load inline extensions from factories. Caller-provided factories are safe
+		// to rebind, so preserve them with file-backed prepared extensions for
+		// `/tan` and other child sessions.
+		const modelKeepingExtensions = new WeakSet<Extension>();
 		const rebindableInlineExtensionCount = options.extensions?.length ?? 0;
 		if (inlineExtensions.length > 0) {
 			for (let i = 0; i < inlineExtensions.length; i++) {
 				const factory = inlineExtensions[i];
 				const sourceId = `<inline-${nextInlineExtensionIndex++}>`;
 				const loaded = await loadExtensionFromFactory(factory, cwd, eventBus, extensionsResult.runtime, sourceId);
+				if (i === autoresearchInlineIndex) modelKeepingExtensions.add(loaded);
 				extensionsResult.extensions.push(loaded);
 				if (i < rebindableInlineExtensionCount) {
 					extensionsResult.preparedExtensions ??= [];
@@ -4443,8 +4484,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// (The builtin autoresearch extension is unconditionally loaded above, so this scenario
 		// is unreachable; unconditional runner construction keeps that invariant explicit and
 		// prevents future optional extensions from silently re-opening the hole.)
-		const extensionRunner: ExtensionRunner = new ExtensionRunner(
+		const extensionRunner: ExtensionRunner = new SessionExtensionRunner(
 			extensionsResult.extensions,
+			modelKeepingExtensions,
 			extensionsResult.runtime,
 			cwd,
 			sessionManager,
@@ -5312,7 +5354,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				evalPreludes: toolSession.getAdvertisedEvalPreludes?.(),
 				// The prompt names the model serving its requests (the route), not the requested model a child inherits:
 				// the model this build renders for.
-				model: renderModel && formatModelStringWithRouting(renderModel),
+				model:
+					session?.promptModelStringFor(renderModel) ?? (renderModel && formatModelStringWithRouting(renderModel)),
 				includeModelInPrompt: cfgIncludeModelInPrompt.get(renderSettings),
 				personality:
 					agentKind === "sub" || options.printMode === true ? "none" : cfgPersonality.get(renderSettings),
@@ -5621,9 +5664,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				? messages.filter(message => !isLegacyImageDescription(message))
 				: messages;
 			// Instruction-section notices of a restored prompt the session released go no further: the system prompt
-			// carries the current texts. Nor do prompt changes and tool additions recorded for another model or epoch.
+			// Released notices and carried failures are reconciled before hooks can clone away their symbols.
 			const sent = session?.withoutReleasedSectionNotices(current) ?? current;
-			const withContext = await extensionRunner.emitContext(sent, signal);
+			const withContext = await extensionRunner.emitContext(restoreLeftOutTurns(sent), signal);
 			return wrapSteeringForModel(withContext);
 		};
 		// Per-request provider-context transforms. Obfuscate FIRST so secrets are
@@ -5989,20 +6032,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					// The warmer's tool-choice rule reads the model the request goes out as in this format.
 					kimiApiFormat: resolveKimiApiFormat(settings, streamOptions?.kimiApiFormat),
 				};
-				// The provider calls `onPayload` as it sends, past any wait for an in-flight
-				// slot: the prompt cache entry's lifetime starts there, not here.
-				const onPayload = merged.onPayload;
-				mainRequest = {
+				const request = {
 					provider: streamModel.provider,
 					cacheModelKey: promptCacheModelKey(streamModel, merged.kimiApiFormat),
 					dispatched: false,
 				};
+				mainRequest = request;
 				mainRequestImagePlaceholder = convertedImagePlaceholder;
-				const request = mainRequest;
 				const loopHold = merged.beforeDispatch;
 				const markDispatched = () => {
 					loopHold?.onDispatch?.();
 					request.dispatched = true;
+					session.markPromptCacheDispatched(context);
+					session.markPrimaryCallDispatched();
+					session.recordDispatchedSystemPrompt(streamModel, context);
 				};
 				const beforeDispatch = loopHold
 					? Object.assign(() => loopHold(), { isClosed: loopHold.isClosed, onDispatch: markDispatched })
@@ -6013,11 +6056,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					beforeDispatch,
 					openAIResponsesPrefix,
 					...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
-					onPayload: (payload, payloadModel, signal) => {
-						session.markPromptCacheDispatched(context);
-						session.recordDispatchedSystemPrompt(streamModel, context);
-						return onPayload?.(payload, payloadModel, signal);
-					},
 				});
 				// A request that waited for a provider slot is checked again when it goes out.
 				if (stream instanceof Promise) {
@@ -7408,8 +7446,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					cwd: sessionManager.getCwd(),
 					cwdResolver: () => sessionManager.getCwd(),
 					convertToLlm: convertToLlmFinal,
-					transformContext: async messages => wrapSteeringForModel(messages),
-					// The primary's chain, reminder placements and count-clamp image drops, so the capture matches its
+					transformContext: async messages => wrapSteeringForModel(restoreLeftOutTurns(messages)),
 					// cached prompt; a drop of its own (a forced count drop, its byte-clamp drops) stays its own, out of
 					// the session's record.
 					transformProviderContext: createTransformProviderContext(

@@ -65,6 +65,7 @@ function stubRunner(
 ): ExtensionRunner {
 	return {
 		hasHandlers: (eventType: string) => handled.includes(eventType),
+		hasHandlersThatMaySwitchModel: (eventType: string) => handled.includes(eventType),
 		emitBeforeAgentStart: async () => undefined,
 		emit,
 		...extra,

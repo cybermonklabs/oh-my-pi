@@ -2,32 +2,35 @@ import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
 import type { AgentEvent, AgentTool } from "@oh-my-pi/pi-agent-core/types";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ToolChoice } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { createAssistantMessage, createUserMessage } from "./helpers";
 import { toLlm } from "./helpers/uagent2";
 
 /** Streams one tool call's argument `deltas`, then completes it (or fails the stream); records the receiver's calls. */
-async function streamToolArgs(deltas: string[], fail: boolean) {
-	const seen = { pushes: [] as string[], ends: [] as unknown[], cancels: 0 };
+async function streamToolArgs(deltas: string[], fail: boolean, toolChoice?: ToolChoice) {
+	const seen = { opens: 0, pushes: [] as string[], ends: [] as unknown[], cancels: 0 };
 	const tool: AgentTool = {
 		name: "streaming-tool",
 		label: "Streaming tool",
 		description: "Streams its arguments",
 		parameters: type({ value: "string" }),
-		openArgStream: init => ({
-			push(delta) {
-				seen.pushes.push(delta);
-				init.emit({ delta });
-			},
-			end(args) {
-				seen.ends.push(args);
-			},
-			cancel() {
-				seen.cancels++;
-			},
-		}),
+		openArgStream: init => {
+			seen.opens++;
+			return {
+				push(delta) {
+					seen.pushes.push(delta);
+					init.emit({ delta });
+				},
+				end(args) {
+					seen.ends.push(args);
+				},
+				cancel() {
+					seen.cancels++;
+				},
+			};
+		},
 		execute: async () => ({ content: [{ type: "text", text: "ok" }], details: {} }),
 	};
 	const mock = createMockModel({ responses: [{ content: ["finished"] }] });
@@ -55,7 +58,7 @@ async function streamToolArgs(deltas: string[], fail: boolean) {
 	const run = agentLoop(
 		[createUserMessage("run")],
 		context,
-		{ model: mock.model, convertToLlm: toLlm },
+		{ model: mock.model, convertToLlm: toLlm, toolChoice },
 		undefined,
 		streamFn,
 	);
@@ -86,5 +89,10 @@ describe("streamed tool arguments", () => {
 		expect(seen.pushes).toEqual(['{"value":"half']);
 		expect(seen.ends).toEqual([]);
 		expect(seen.cancels).toBe(1);
+	});
+
+	it("opens no argument stream or preview when the turn chooses no tools", async () => {
+		const seen = await streamToolArgs(['{"value":"should-not-stream"}'], false, "none");
+		expect(seen).toEqual({ opens: 0, pushes: [], ends: [], cancels: 0, updates: [] });
 	});
 });

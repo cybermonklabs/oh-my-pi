@@ -1,4 +1,5 @@
 import { parseStreamingJsonThrottled } from "@oh-my-pi/pi-utils/json-parse";
+import type { AssistantMessage, ToolResultMessage } from "../types";
 
 /** Stores streamed tool-call argument JSON for live renderers and parser recovery. */
 export const kStreamingPartialJson = Symbol("provider.block.partialJson");
@@ -255,4 +256,88 @@ export function setContextHistoryIndex(message: ContextHistoryIndexCarrier, inde
 /** Removes context-history tracking before provider conversion. */
 export function clearContextHistoryIndex(message: ContextHistoryIndexCarrier): void {
 	delete message[kContextHistoryIndex];
+}
+
+/** A turn a session rebuild left out of model context: a failed assistant turn, or a tool result paired with its call. */
+export type LeftOutTurn = AssistantMessage | ToolResultMessage;
+
+/**
+ * The turns a session rebuild left out of model context right after a message, oldest first: error and aborted
+ * assistant turns no later turn continued from, each with the tool results paired with its calls.
+ *
+ * The live context keeps such a turn until a retry drops it, so each request it sends meanwhile holds the turn: its
+ * text and tool calls, where it has any, and its request controls (`AssistantMessage.requestControls`), which the
+ * provider places with the turn counted. A conversion puts the turns back where a later turn follows them
+ * ({@link messageAfterLeftOutTurns}), so a rebuilt context sends what the live one sent. Symbol-keyed so the turns
+ * never persist or reach the provider wire with the message.
+ */
+export const kLeftOutTurns = Symbol("agent.message.leftOutTurns");
+
+/** Carries the turns left out after a message without exposing a string-keyed property. */
+export type LeftOutTurnsCarrier = object & { [kLeftOutTurns]?: readonly LeftOutTurn[] };
+
+/** The turns a session rebuild left out right after `message`, oldest first. */
+export function getLeftOutTurns(message: LeftOutTurnsCarrier | null | undefined): readonly LeftOutTurn[] | undefined {
+	return message?.[kLeftOutTurns];
+}
+
+/** Records the turns a session rebuild left out right after `message`. */
+export function setLeftOutTurns(message: LeftOutTurnsCarrier, turns: readonly LeftOutTurn[]): void {
+	message[kLeftOutTurns] = turns;
+}
+
+/** Copies the turns left out after `source` to its projected message. */
+export function copyLeftOutTurns(target: LeftOutTurnsCarrier, source: LeftOutTurnsCarrier): void {
+	const turns = source[kLeftOutTurns];
+	if (turns !== undefined) target[kLeftOutTurns] = turns;
+}
+
+/**
+ * The first message after `messages[index]` that is not per-call context ({@link isPerCallContextMessage}); undefined
+ * when none follows. The live context still held the turns left out after `messages[index]` ({@link getLeftOutTurns})
+ * when it sent that message, unless it is an assistant turn: a retry drops a failed turn before it asks again, and the
+ * retry's answer comes next.
+ */
+export function messageAfterLeftOutTurns<T extends PerCallContextMessageCarrier>(
+	messages: readonly T[],
+	index: number,
+): T | undefined {
+	for (let next = index + 1; next < messages.length; next++) {
+		const message = messages[next];
+		if (
+			isPerCallContextMessage(message) ||
+			("excludeFromContext" in message && message.excludeFromContext === true)
+		) {
+			continue;
+		}
+		return message;
+	}
+	return undefined;
+}
+
+/**
+ * Marks a message whose request got a reply that the context leaves out: an interrupted or failed turn right after it,
+ * which a conversion drops (an empty one) or a session rebuild leaves out of model context.
+ *
+ * The request that got that reply ended with the message, so a provider that chooses a message's wire role by what
+ * follows it can keep the role that request sent. Symbol-keyed so the mark never persists or reaches the provider wire.
+ */
+export const kReplyLeftOut = Symbol("agent.message.replyLeftOut");
+
+/** Carries the left-out reply mark without exposing a string-keyed property. */
+export type ReplyLeftOutCarrier = object & { [kReplyLeftOut]?: true };
+
+/** Marks `message` as followed by a reply the context leaves out. */
+export function markReplyLeftOut(message: ReplyLeftOutCarrier): void {
+	message[kReplyLeftOut] = true;
+}
+
+/** Copies the left-out reply mark of `source` to its converted or projected message. */
+export function copyReplyLeftOut(target: ReplyLeftOutCarrier, source: ReplyLeftOutCarrier): void {
+	if (source[kReplyLeftOut] === true) target[kReplyLeftOut] = true;
+}
+
+/** True when a reply the context leaves out followed `message`. */
+export function isReplyLeftOut(message: ReplyLeftOutCarrier | null | undefined): boolean {
+	return message?.[kReplyLeftOut] === true;
 }

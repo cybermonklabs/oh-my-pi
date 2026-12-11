@@ -90,11 +90,14 @@ import {
 	isConversationalUser,
 	isDemotedThinking,
 	isPerCallContextMessage,
+	isReplyLeftOut,
 	isSyntheticUser,
 	kConversationalUser,
 	kStreamingBlockIndex,
 	kStreamingLastParseLen,
 	kStreamingPartialJson,
+	markReplyLeftOut,
+	type ReplyLeftOutCarrier,
 } from "../utils/block-symbols";
 import { withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
@@ -170,9 +173,12 @@ import { applyInferenceHeaders, conversationSessionId } from "./inference-header
 import {
 	type DemotedReasoningOptions,
 	hasAnthropicMessageControls,
+	isEmptyErrorTurn,
 	redactSensitiveCredentials,
+	shouldDropTruncatedThinkingOnlyAssistant,
 	transformMessages,
 } from "./transform-messages";
+import unsentReplyText from "./anthropic-unsent-reply.md" with { type: "text" };
 import { NON_VISION_IMAGE_PLACEHOLDER } from "./vision-guard";
 import { applyFinalizeResult } from "./assistant-stream";
 import {
@@ -561,6 +567,25 @@ export function anthropicHostRunsTool(
 ): boolean {
 	const gatewayWebSearch = getUmansWebSearchHeader(model, mergeHeaders(model.headers, headers)) !== undefined;
 	return shouldUseUmansGatewayWebSearch(name, gatewayWebSearch);
+}
+
+/**
+ * Whether a request's final body (after `onPayload`) declares a tool the provider runs itself, which no client that
+ * declines its call can stop: the gateway's own web search (`useUmansGatewayWebSearch`), a typed tool such as
+ * Anthropic's server `web_search_*` (a typed tool the client runs counts too, which only keeps `none`), or an MCP
+ * server the API connects to.
+ */
+function declaresHostRunTool(params: MessageCreateParamsStreaming, useUmansGatewayWebSearch: boolean): boolean {
+	const body = params as MessageCreateParamsStreaming & { mcp_servers?: unknown };
+	if (Array.isArray(body.mcp_servers) && body.mcp_servers.length > 0) return true;
+	const tools: unknown = params.tools;
+	if (!Array.isArray(tools)) return false;
+	return tools.some(
+		tool =>
+			isRecord(tool) &&
+			((typeof tool.type === "string" && tool.type !== "custom") ||
+				(typeof tool.name === "string" && shouldUseUmansGatewayWebSearch(tool.name, useUmansGatewayWebSearch))),
+	);
 }
 
 function shouldUseUmansGatewayWebSearch(name: string, enabled: boolean): boolean {
@@ -1873,7 +1898,7 @@ const streamAnthropicOnce = (
 					dropCacheControl,
 					dropCacheControlOptions,
 					droppedThinkingBlocks: providerSessionState?.prefixDroppedThinkingBlocks,
-					controlHistory: (controlHistory ??= collectAnthropicControlRecords(context.messages)),
+					controlHistory: (controlHistory ??= collectAnthropicControlRecords(preparedContext.messages)),
 					fallbacks,
 					effectiveBaseUrl: baseUrl,
 					claudeCodeTurn: isOAuthToken ? claudeCodeTurn : undefined,
@@ -1924,6 +1949,16 @@ const streamAnthropicOnce = (
 				if (killSwitchActive) withholdKillSwitchFields(nextParams);
 				if (nextParams.compaction) stripCompactionIncompatibleParams(nextParams);
 				if (!transport && model.compat.bedrockMessagesApi) fitBedrockAnthropicPayload(nextParams);
+				// A tool-free turn whose caller declines any tool call (`toolFreeTurn`) keeps `tool_choice: none` only
+				// while the request as sent, the hook's tools included, declares a tool the provider runs itself: else
+				// it sends none, the `tool_choice` the cached messages are keyed on.
+				if (
+					options?.toolFreeTurn &&
+					nextParams.tool_choice?.type === "none" &&
+					!declaresHostRunTool(nextParams, umansGatewayWebSearchHeader !== undefined)
+				) {
+					delete nextParams.tool_choice;
+				}
 				// Vertex rawPredict carries betas in the body: the binding token follows the
 				// final params; a token the hook itself put there is left as it is.
 				const bodyBetas = nextParams.anthropic_beta ?? [];
@@ -3463,12 +3498,12 @@ function createClient(
 	return { client, isOAuthToken: oauthToken, defaultHeaders: clientOptions.defaultHeaders };
 }
 
-/** The compaction request is a standalone summary call, not a generation turn. */
+/** The compaction request is a standalone summary call, not a generation turn, and forces no tool. */
 function stripCompactionIncompatibleParams(params: MessageCreateParamsStreaming): void {
 	delete params.context_management;
 	delete params.stop_sequences;
 	if (params.tool_choice?.type === "any" || params.tool_choice?.type === "tool") {
-		params.tool_choice = { type: "auto" };
+		delete params.tool_choice;
 	}
 	if (params.output_config) {
 		delete params.output_config.format;
@@ -3743,29 +3778,11 @@ function anthropicControlOf(message: Message): AnthropicControlSpec | undefined 
 	return message.role === "developer" ? carrier[ANTHROPIC_CONTROL] : undefined;
 }
 
-// Keep this rule identical to coding-agent's session/messages.ts isEmptyErrorTurn.
-function isEmptyAnthropicErrorTurn(message: Pick<AssistantMessage, "stopReason" | "content">): boolean {
-	if (message.stopReason !== "error") return false;
-	return !message.content.some(block => {
-		switch (block.type) {
-			case "text":
-				return block.text.trim().length > 0;
-			case "thinking":
-				return block.thinking.trim().length > 0 || (block.thinkingSignature?.trim().length ?? 0) > 0;
-			case "redactedThinking":
-				return block.data.trim().length > 0;
-			case "toolCall":
-				return true;
-			case "fallback":
-				return false;
-			// Unknown/new block kinds count as content: never silently discard a turn.
-			default:
-				return true;
-		}
-	});
-}
-
-/** Read every assistant's controls, but do not count empty errors that session rebuild omits. */
+/**
+ * Read controls from every assistant message, empty error turns included.
+ * Those turns do not advance the count, so a stored index holds whether a
+ * request carries such a turn or not (a session rebuild once left them out).
+ */
 function collectAnthropicControlRecords(messages: readonly Message[]): AnthropicControlHistory {
 	const records: AnthropicControlRecord[] = [];
 	let nextIndex = 0;
@@ -3779,7 +3796,7 @@ function collectAnthropicControlRecords(messages: readonly Message[]): Anthropic
 					controls: message.requestControls,
 				});
 			}
-			if (isEmptyAnthropicErrorTurn(message)) continue;
+			if (isEmptyErrorTurn(message)) continue;
 		}
 		nextIndex++;
 	}
@@ -4196,8 +4213,10 @@ function buildParams(
 
 	// An on-demand compaction request ends inside the conversation: it makes no tool or effort change.
 	const compactionRequest = compactionSupported ? options?.anthropicCompaction : undefined;
-	// Auto-only endpoints ignore tool_choice:none; omit both fields rather than expose callable tools.
-	const suppressToolsForNone = options?.toolChoice === "none" && model.compat.supportsNoneToolChoice === false;
+	// Auto-only endpoints ignore tool_choice:none. Without the caller's execution guard, omit both fields rather
+	// than expose callable tools; a logical tool-free turn declines those calls itself and keeps the cached inventory.
+	const suppressToolsForNone =
+		options?.toolChoice === "none" && !options.toolFreeTurn && model.compat.supportsNoneToolChoice === false;
 	const toolPlan = suppressToolsForNone
 		? { tools: undefined, inserts: [], record: undefined }
 		: planAnthropicToolControls(context, records, anthropicKeepsToolDeclaration(model), !compactionRequest);
@@ -4418,14 +4437,17 @@ function buildParams(
 				),
 			};
 		}
-		// Models that reject forced tool use (Fable/Mythos 5), and compaction
-		// requests, downgrade to auto; the tool stays available.
+		// Models that reject forced tool use outright ("tool_choice forces tool use is not compatible with this
+		// model"), and a compaction request, which forces no tool: such a request sends no `tool_choice`
+		// (Anthropic's default, `auto`), as every request that forces nothing does, so its cached messages stay
+		// those of the requests around it. The tool stays available and the caller's prompt steers the model
+		// toward it. Any other forced choice goes out as given, and turns thinking off for its request.
 		const choiceType = params.tool_choice?.type;
 		if (
 			(choiceType === "any" || choiceType === "tool") &&
 			(compactionRequest || !model.compat.supportsForcedToolChoice)
 		) {
-			params.tool_choice = { type: "auto" };
+			delete params.tool_choice;
 		}
 	}
 
@@ -4624,6 +4646,31 @@ export type AnthropicConversionOptions = DemotedReasoningOptions & {
 	compactionRequest?: AnthropicCompactionRequest;
 };
 
+/** The assistant turn sent in place of a reply the request leaves out ({@link isReplyLeftOut}). */
+const UNSENT_REPLY_TEXT = unsentReplyText.trim();
+
+/**
+ * `messages` with each developer message whose reply `transformMessages` drops (an empty interrupted or failed turn
+ * right after it, past any request controls) marked {@link isReplyLeftOut} on a copy, as a conversion or a session
+ * rebuild that left such a reply out marks the message before it.
+ */
+function markDroppedReplies(messages: Message[]): Message[] {
+	let marked: Message[] | undefined;
+	for (let index = 0; index < messages.length; index++) {
+		const message = messages[index];
+		if (message.role !== "developer" || anthropicControlOf(message) || isReplyLeftOut(message)) continue;
+		let next = index + 1;
+		while (next < messages.length && anthropicControlOf(messages[next])) next++;
+		const reply = messages[next];
+		if (reply?.role !== "assistant" || !shouldDropTruncatedThinkingOnlyAssistant(reply)) continue;
+		const copy: DeveloperMessage & ReplyLeftOutCarrier = { ...message };
+		markReplyLeftOut(copy);
+		marked ??= messages.slice();
+		marked[index] = copy;
+	}
+	return marked ?? messages;
+}
+
 /** Serialize omp {@link Message}s to Anthropic wire messages. */
 export function convertAnthropicMessages(
 	messages: Message[],
@@ -4644,7 +4691,7 @@ function encodeAnthropicMessages(
 	let demotedReasoningBlocks = 0;
 	// Params emitted from agent-owned `developer` messages; those whose placement
 	// satisfies Anthropic's rules are upgraded to `system` after the main pass.
-	const developerParams: Array<{ index: number; payload?: AnthropicMessagePayload }> = [];
+	const developerParams: Array<{ index: number; payload?: AnthropicMessagePayload; replyLeftOut: boolean }> = [];
 	const params: AnthropicMessageParam[] = [];
 	// Controls rendered from request-control markers: the repairs below look through them.
 	const controlParams = new Set<AnthropicMessageParam>();
@@ -4682,11 +4729,16 @@ function encodeAnthropicMessages(
 					: msg,
 			)
 		: messages;
-	const transformedMessages = transformMessages(inputMessages, model, id => normalizeToolCallId(id), {
-		targetCredentialId: opts?.credentialId,
-		omitDemotedReasoning: opts?.omitDemotedReasoning,
-		relocateDemotedReasoning: opts?.relocateDemotedReasoning,
-	});
+	const transformedMessages = transformMessages(
+		markDroppedReplies(inputMessages),
+		model,
+		id => normalizeToolCallId(id),
+		{
+			targetCredentialId: opts?.credentialId,
+			omitDemotedReasoning: opts?.omitDemotedReasoning,
+			relocateDemotedReasoning: opts?.relocateDemotedReasoning,
+		},
+	);
 	// Strict validators (DeepSeek) need thinking on every assistant turn after the last user text.
 	const padsThinkingWindow =
 		opts?.thinkingEnabled === true && !opts.dropAllThinking && model.compat.requiresThinkingPresence === true;
@@ -4784,7 +4836,7 @@ function encodeAnthropicMessages(
 			// User-attributed developer turns only borrow the slot: their content is the
 			// user's, so it stays `user`. Provider controls only exist on `system`.
 			if (msg.role === "developer" && (msg.attribution !== "user" || hasProviderControls)) {
-				developerParams.push({ index: params.length, payload });
+				developerParams.push({ index: params.length, payload, replyLeftOut: isReplyLeftOut(msg) });
 			}
 			const param: AnthropicMessageParam & ConversationalUserCarrier = { role: "user", content };
 			// Mark wire `user`s from real conversational turns for prompt-cache
@@ -4921,24 +4973,51 @@ function encodeAnthropicMessages(
 	}
 
 	// Upgrade developer params to `system` where placement allows: after `user`, last or before `assistant`.
+	// Anything that does not qualify stays a `user` message, except a message that ended a request whose reply
+	// this one leaves out (an interrupted or failed turn, `isReplyLeftOut`): that request sent it as `system`, so it
+	// keeps the role, and an assistant turn takes the reply's place before the next `user` turn.
 	const skipControls = (index: number, step: 1 | -1): number => {
 		let next = index + step;
 		while (next >= 0 && next < params.length && controlParams.has(params[next])) next += step;
 		return next;
 	};
 	if (developerParams.length > 0 && model.compat.supportsMidConversationSystem) {
+		const isSystemCompatible = (content: AnthropicMessageParam["content"]): boolean =>
+			typeof content === "string" ||
+			content.every(
+				block => block.type === "text" || block.type === "tool_addition" || block.type === "tool_removal",
+			);
+		const isEffortOnly = (developer: (typeof developerParams)[number], content: AnthropicMessageParam["content"]) =>
+			developer.payload?.effort !== undefined && Array.isArray(content) && content.length === 0;
+		// The assistant turns in left-out replies' places go in first, while every developer param still has its
+		// provisional `user` role: a hidden message that follows a left-out reply then follows that turn, and the
+		// upgrade below cannot make it the `system` message after the one whose reply was left out.
+		let standIns = 0;
+		for (const developer of developerParams) {
+			developer.index += standIns;
+			if (!developer.replyLeftOut) continue;
+			const idx = developer.index;
+			const nextIndex = skipControls(idx, 1);
+			const content = params[idx].content;
+			if (
+				params[skipControls(idx, -1)]?.role !== "user" ||
+				params[nextIndex]?.role !== "user" ||
+				!isSystemCompatible(content) ||
+				isEffortOnly(developer, content)
+			) {
+				continue;
+			}
+			params.splice(nextIndex, 0, { role: "assistant", content: [{ type: "text", text: UNSENT_REPLY_TEXT }] });
+			standIns++;
+		}
 		for (const developer of developerParams.toReversed()) {
 			const idx = developer.index;
 			const followsUser = params[skipControls(idx, -1)]?.role === "user";
 			const nextIndex = skipControls(idx, 1);
 			const lastOrBeforeAssistant = nextIndex >= params.length || params[nextIndex]?.role === "assistant";
 			const content = params[idx].content;
-			const systemCompatible =
-				typeof content === "string" ||
-				content.every(
-					block => block.type === "text" || block.type === "tool_addition" || block.type === "tool_removal",
-				);
-			const effortOnly = developer.payload?.effort !== undefined && Array.isArray(content) && content.length === 0;
+			const systemCompatible = isSystemCompatible(content);
+			const effortOnly = isEffortOnly(developer, content);
 			if (!((followsUser && lastOrBeforeAssistant && systemCompatible) || effortOnly)) continue;
 
 			const turnScoped = developer.payload?.clearAt === "next_user_message" && model.compat.supportsTurnScopedSystem;

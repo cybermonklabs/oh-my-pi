@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, type Mock, spyOn, test, vi } from "bun:test";
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -44,6 +45,16 @@ function messages(directory: string): string[] {
 		});
 }
 
+/**
+ * Logs a debug record with a new value in `storage`'s async context, and observes that value weakly; kept out of the
+ * test body so no local holds it.
+ */
+function logInContext(storage: AsyncLocalStorage<object>, message: string): WeakRef<object> {
+	const value = { message };
+	storage.run(value, () => logger.debug(message));
+	return new WeakRef(value);
+}
+
 describe("logger file batching", () => {
 	test("buffers debug records and writes them in one call, creating the file only then", () => {
 		logger.setTransports({ console: false, file: dir });
@@ -66,6 +77,27 @@ describe("logger file batching", () => {
 		expect(messages(dir)).toHaveLength(50);
 		vi.advanceTimersByTime(5_000);
 		expect(writeSpy).toHaveBeenCalledTimes(1);
+	});
+
+	test("a buffered record keeps nothing of the async context it was logged in until its flush", async () => {
+		logger.setTransports({ console: false, file: dir });
+		// The first record of a batch sets the flush timer.
+		const value = logInContext(new AsyncLocalStorage<object>(), "in-context-debug");
+		// A WeakRef target lives until the task that made or read it ends: collect from fresh event-loop turns (the
+		// flush timer must stay real, so no fake timers).
+		let collected = false;
+		for (let pass = 0; pass < 3 && !collected; pass++) {
+			const turn = Promise.withResolvers<void>();
+			setImmediate(turn.resolve);
+			await turn.promise;
+			Bun.gc(true);
+			collected = value.deref() === undefined;
+		}
+		// Still buffered: the flush timer had not run.
+		expect(writeSpy).not.toHaveBeenCalled();
+		expect(collected).toBe(true);
+		logger.flush();
+		expect(messages(dir)).toEqual(["in-context-debug"]);
 	});
 
 	test("a burst above the size threshold writes once per 64 KiB, not once per record", () => {

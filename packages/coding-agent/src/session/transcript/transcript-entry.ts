@@ -32,6 +32,7 @@ export interface CustomMessageEntryLike {
 	attribution?: MessageAttribution;
 	excludeFromContext?: boolean;
 	tag?: string;
+	startedTurn?: boolean;
 }
 
 /** Entries that replay as visible or hidden transcript messages. */
@@ -51,7 +52,9 @@ export function customMessageEntryMessage(entry: CustomMessageEntryLike): Custom
 		attribution,
 		normalized.excludeFromContext,
 	);
-	return entry.tag === undefined ? message : { ...message, tag: entry.tag };
+	if (entry.tag !== undefined) message.tag = entry.tag;
+	if (entry.startedTurn === true) message.startedTurn = true;
+	return message;
 }
 
 /** Restore the message represented by a transcript entry. */

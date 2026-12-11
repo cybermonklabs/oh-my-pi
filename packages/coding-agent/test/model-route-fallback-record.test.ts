@@ -21,7 +21,8 @@ import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage
 import { ModelRouter, type RouteCandidate } from "@oh-my-pi/pi-coding-agent/session/model-router";
 import { formatRetryFallbackSelector } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
 import { EPHEMERAL_MODEL_CHANGE_ROLE, type ModelChangeEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { sessionHeaderFromPrefix } from "@oh-my-pi/pi-coding-agent/session/session-header-id";
+import { mintSessionId, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { modelSupportsEffortCeiling } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -125,10 +126,19 @@ async function scanned(sessionManager: SessionManager, id: string) {
 	await sessionManager.flush();
 	const file = sessionManager.getSessionFile();
 	if (!file) throw new Error("Expected a session file");
+	const bytes = await Bun.file(file).bytes();
+	const prefix = sessionHeaderFromPrefix(bytes);
+	if (!prefix) throw new Error("Expected a session header");
+	// A parked snapshot needs its own identity, not another path to the live writer.
+	const snapshot = new Blob([
+		bytes.subarray(0, prefix.start),
+		JSON.stringify({ ...prefix.header, id: mintSessionId() }),
+		bytes.subarray(prefix.end),
+	]);
 	const dir = TempDir.createSync("@pi-model-route-fallback-scan-");
 	rows.onCleanup(() => dir.removeSync());
 	await Bun.write(path.join(dir.path(), "main.jsonl"), "");
-	await Bun.write(path.join(dir.path(), "main", `${id}.jsonl`), await Bun.file(file).text());
+	await Bun.write(path.join(dir.path(), "main", `${id}.jsonl`), snapshot);
 	const registry = new AgentRegistry();
 	await registerPersistedSubagents(registry, path.join(dir.path(), "main.jsonl"));
 	return registry.get(id)?.history;

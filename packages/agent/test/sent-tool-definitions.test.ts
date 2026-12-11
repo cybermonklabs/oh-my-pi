@@ -1,10 +1,12 @@
 import { describe, expect, it } from "bun:test";
-import type { AssistantMessage, Context } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Context, Message, UserMessage } from "@oh-my-pi/pi-ai";
+import { markPerCallContextMessage, setLeftOutTurns } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Agent } from "../src/agent";
 import { normalizeTools } from "../src/agent-loop";
 import { toolSpecsFingerprint } from "../src/append-only-context";
+import { latestToolDeclaration } from "../src/sent-tool-definitions";
 import { withNativeDialectEnv } from "./helpers";
 import { clearDialectPerTest, okReply, okTool, recordingAgent, toLlm } from "./helpers/uagent2";
 
@@ -129,6 +131,23 @@ describe("Agent — inactive tool definitions", () => {
 		expect(contexts[2]?.tools?.find(tool => tool.name === "goal")).toEqual(standby);
 		expect(contexts[2]?.inactiveTools).toBeUndefined();
 	});
+
+	it("restores the exact sent definition for a withdrawn tool without a live standby definition", async () => {
+		const original = recordingAgent(
+			[okTool("read"), okTool("goal", "original wire definition")],
+			[okReply({ messageIndex: 1, tools: declared(["read", "goal"], ["read", "goal"]) })],
+		);
+		await original.agent.prompt("first");
+		const sent = original.agent.sentToolDefinition("goal");
+		if (!sent) throw new Error("Expected the goal definition sent by the first request");
+		const restored = recordingAgent([okTool("read")], [], {
+			initialState: { messages: original.agent.state.messages.slice() },
+		});
+		restored.agent.restoreSentToolDefinitions([sent]);
+		await restored.agent.prompt("resumed");
+		expect(restored.contexts[0]?.inactiveTools).toEqual([sent]);
+		expect(restored.contexts[0]?.inactiveTools?.[0]?.description).toBe("original wire definition");
+	});
 });
 
 describe("Agent — a refused request's tool declaration", () => {
@@ -181,5 +200,32 @@ describe("Agent — a refused request's tool declaration", () => {
 				toolSpecsFingerprint(normalizeTools([read], { injectIntent: false }) ?? []),
 			);
 		});
+	});
+});
+
+describe("latestToolDeclaration — the failed turns a session rebuild left out", () => {
+	const declaring = (names: string[], messageIndex: number) => ({
+		messageIndex,
+		tools: { declared: names, deferred: [], active: names },
+	});
+	const user = (text: string): UserMessage => ({ role: "user", content: text, timestamp: 0 });
+
+	it("reads the declaration only a left-out failed turn holds, unless a retry's answer follows it", () => {
+		const failed: AssistantMessage = {
+			...okReply(declaring(["probe", "read"], 2)),
+			content: [],
+			stopReason: "error",
+		};
+		const prompt = user("prompt whose request failed");
+		setLeftOutTurns(prompt, [failed]);
+		const history: Message[] = [user("first prompt"), okReply(declaring(["probe"], 1)), prompt];
+
+		expect(latestToolDeclaration(history)?.declared).toEqual(["probe", "read"]);
+		expect(latestToolDeclaration([...history, user("next prompt")])?.declared).toEqual(["probe", "read"]);
+		expect(latestToolDeclaration([...history, okReply()])?.declared).toEqual(["probe"]);
+
+		const perCall = user("transient context");
+		markPerCallContextMessage(perCall);
+		expect(latestToolDeclaration([...history, perCall, okReply()])?.declared).toEqual(["probe"]);
 	});
 });

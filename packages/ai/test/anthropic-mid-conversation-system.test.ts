@@ -1,6 +1,7 @@
 import { expect, it } from "bun:test";
 import { convertAnthropicMessages } from "@oh-my-pi/pi-ai/providers/anthropic";
-import type { DeveloperMessage, Message, ModelSpec } from "@oh-my-pi/pi-ai/types";
+import type { AssistantMessage, DeveloperMessage, Message, ModelSpec } from "@oh-my-pi/pi-ai/types";
+import { markReplyLeftOut } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { assistantMessage, toolResult } from "./helpers/tai8";
 import { testModel, userMessage } from "./helpers/uai7";
 
@@ -111,4 +112,53 @@ it("serializes turn scope separately from output effort and tool removals on Fab
 			content: [{ type: "tool_removal", tool: { type: "tool_reference", name: "write" } }],
 		},
 	]);
+});
+
+// A reply cut off after a web search the provider ran itself, with no text: the request leaves it out and sends a
+// stand-in turn in its place, after the hidden notice it followed. The search did run, so the stand-in must not tell
+// the next request that the turn made no tool call.
+it("the stand-in for a cut-off reply that only ran a provider-side search makes no claim about tool calls", () => {
+	const searched: AssistantMessage = assistantMessage(
+		[
+			{ type: "thinking", thinking: "Search first.", thinkingSignature: "sig" },
+			{
+				type: "anthropicServerTool",
+				block: { type: "server_tool_use", id: "srvtoolu_1", name: "web_search", input: { query: "weather" } },
+			},
+			{
+				type: "anthropicServerTool",
+				block: {
+					type: "web_search_tool_result",
+					tool_use_id: "srvtoolu_1",
+					content: [
+						{ type: "web_search_result", url: "https://example.com", title: "Weather", encrypted_content: "x" },
+					],
+				},
+			},
+		],
+		{ api, provider: "anthropic", model: opusId, stopReason: "aborted" },
+	);
+
+	const params = convert([userMessage("task"), developer("Workspace notice."), searched, userMessage("next task")]);
+
+	// Preconditions: the reply is left out, and a stand-in turn follows the notice, which keeps its role.
+	expect(params.map(p => p.role)).toEqual(["user", "system", "assistant", "user"]);
+	expect(JSON.stringify(params)).not.toContain("server_tool_use");
+	expect(JSON.stringify(params[2]?.content)).not.toContain("tool call");
+});
+
+// A session rebuild that left a failed reply out marks the hidden message before it (`markReplyLeftOut`): the request
+// that got that reply ended with the message as `system`, so it keeps that role even when another hidden message,
+// which would otherwise demote it to `user`, starts the next turn.
+it("keeps the system role of a hidden message whose reply a rebuild left out, before another hidden message", () => {
+	const notice = developer("Workspace notice.");
+	const next = developer("Next notice.");
+	const unmarked = convert([user, notice, next, userMessage("next task")]);
+	expect(unmarked.map(p => p.role)).toEqual(["user", "user", "user", "user"]);
+
+	const marked = { ...notice };
+	markReplyLeftOut(marked);
+	const params = convert([user, marked, next, userMessage("next task")]);
+	expect(params.map(p => p.role)).toEqual(["user", "system", "assistant", "user", "user"]);
+	expect(params[1]?.content).toBe("Workspace notice.");
 });

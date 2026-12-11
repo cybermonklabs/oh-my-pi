@@ -6,6 +6,7 @@ import type {
 	TextContent,
 	ToolResultMessage,
 } from "@oh-my-pi/pi-ai";
+import { copyLeftOutTurns, copyReplyLeftOut } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { prompt } from "@oh-my-pi/pi-utils";
 import type { AgentMessage } from "../types";
 import type { SessionEntry } from "./entries";
@@ -25,6 +26,8 @@ export interface CustomMessage<T = unknown> {
 	excludeFromContext?: boolean;
 	/** Caller correlation id for the input this message came from (an extension's `sendUserInput` `tag`). */
 	tag?: string;
+	/** True when this custom message actually initiated a model turn (a durable mark, persisted with its entry). */
+	startedTurn?: boolean;
 	timestamp: number;
 }
 
@@ -225,6 +228,13 @@ function isCoreCompactionMessage(message: AgentMessage): message is AgentMessage
 	);
 }
 
+/** Keep the source's omitted-turn provenance when projecting a core app message to a provider role. */
+function withMessageProvenance(converted: Message, source: AgentMessage): Message {
+	copyLeftOutTurns(converted, source);
+	copyReplyLeftOut(converted, source);
+	return converted;
+}
+
 /**
  * Transform a single core-domain agent message to its LLM form; `undefined`
  * drops it from the provider request.
@@ -245,51 +255,60 @@ export function convertMessageToLlm(message: AgentMessage): Message | undefined 
 					typeof message.content === "string"
 						? [{ type: "text" as const, text: message.content }]
 						: message.content;
-				return {
-					role: "developer",
-					content,
-					attribution: message.attribution,
-					timestamp: message.timestamp,
-				};
+				return withMessageProvenance(
+					{
+						role: "developer",
+						content,
+						attribution: message.attribution,
+						timestamp: message.timestamp,
+					},
+					message,
+				);
 			}
 			case "branchSummary":
-				return {
-					role: "user",
-					content: [
-						{
-							type: "text" as const,
-							text: renderBranchSummaryContext(message.summary),
-						},
-					],
-					attribution: "agent",
-					historyRewriteAt: message.timestamp,
-					timestamp: message.timestamp,
-				};
+				return withMessageProvenance(
+					{
+						role: "user",
+						content: [
+							{
+								type: "text" as const,
+								text: renderBranchSummaryContext(message.summary),
+							},
+						],
+						attribution: "agent",
+						historyRewriteAt: message.timestamp,
+						timestamp: message.timestamp,
+					},
+					message,
+				);
 			case "compactionSummary":
-				return {
-					role: "user",
-					content:
-						message.blocks !== undefined || message.retainedPrompts !== undefined
-							? [
-									{ type: "text" as const, text: message.summary },
-									...(message.retainedPrompts ?? []),
-									...(message.blocks ?? []),
-								]
-							: [
-									{
-										type: "text" as const,
-										text:
-											message.method === "handoff"
-												? renderHandoffSummaryContext(message.summary)
-												: renderCompactionSummaryContext(message.summary),
-									},
-									...(message.images ?? []),
-								],
-					attribution: "agent",
-					historyRewriteAt: message.historyRewriteAt ?? message.timestamp,
-					providerPayload: message.providerPayload,
-					timestamp: message.timestamp,
-				};
+				return withMessageProvenance(
+					{
+						role: "user",
+						content:
+							message.blocks !== undefined || message.retainedPrompts !== undefined
+								? [
+										{ type: "text" as const, text: message.summary },
+										...(message.retainedPrompts ?? []),
+										...(message.blocks ?? []),
+									]
+								: [
+										{
+											type: "text" as const,
+											text:
+												message.method === "handoff"
+													? renderHandoffSummaryContext(message.summary)
+													: renderCompactionSummaryContext(message.summary),
+										},
+										...(message.images ?? []),
+									],
+						attribution: "agent",
+						historyRewriteAt: message.historyRewriteAt ?? message.timestamp,
+						providerPayload: message.providerPayload,
+						timestamp: message.timestamp,
+					},
+					message,
+				);
 		}
 	}
 
@@ -334,7 +353,7 @@ export function getMessageFromEntry(entry: SessionEntry): AgentMessage | undefin
 		return entry.message;
 	}
 	if (entry.type === "custom_message" && !entry.excludeFromContext) {
-		return createCustomMessage(
+		const message = createCustomMessage(
 			entry.customType,
 			entry.content,
 			entry.display,
@@ -342,6 +361,8 @@ export function getMessageFromEntry(entry: SessionEntry): AgentMessage | undefin
 			entry.timestamp,
 			entry.attribution,
 		);
+		if (entry.startedTurn !== undefined) message.startedTurn = entry.startedTurn;
+		return message;
 	}
 	if (entry.type === "branch_summary") {
 		return createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp);

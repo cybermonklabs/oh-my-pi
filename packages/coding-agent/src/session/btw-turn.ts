@@ -6,7 +6,7 @@ import type { ImageContent, Message } from "@oh-my-pi/pi-ai";
 import { prompt, Snowflake } from "@oh-my-pi/pi-utils";
 import btwUserPrompt from "../prompts/system/btw-user.md" with { type: "text" };
 import type { AgentSession } from "./agent-session";
-import type { EphemeralTurnResult } from "./agent-session-types";
+import type { EphemeralTurnResult, SideConversationNotices } from "./agent-session-types";
 import { type BtwHistoryRecord, type BtwHistoryTurn, getBtwTurns } from "./btw-history";
 
 export interface BtwTurnStart {
@@ -69,6 +69,8 @@ export function runBtwTurn(
 		/** Ask for steering prompts in an `<inject>` block (the `btw.inject` setting). */
 		inject?: boolean;
 		conversationKey: string;
+		topicId?: string;
+		notices?: SideConversationNotices;
 		onTextDelta: (delta: string) => void;
 		signal: AbortSignal;
 	},
@@ -112,6 +114,8 @@ export function runBtwTurn(
 		promptImages: args.images,
 		history,
 		conversationKey: args.conversationKey,
+		topicId: args.topicId,
+		notices: args.notices,
 		// /btw answers are read in full and saved to history: keep the
 		// repeated-line collapse, but not the 4 KiB cap meant for one-liners.
 		replyMaxBytes: Number.POSITIVE_INFINITY,

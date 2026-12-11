@@ -186,6 +186,7 @@ describe("AgentSession streaming edit preview recovery", () => {
 					emitBeforeAgentStart: async () => ({ systemPrompt: [hookPrompt] }),
 					emit: async () => undefined,
 					hasHandlers: () => false,
+					hasHandlersThatMaySwitchModel: () => false,
 				} as unknown as ExtensionRunner,
 				rebuildSystemPrompt: async () => ({ systemPrompt: [base] }),
 			},

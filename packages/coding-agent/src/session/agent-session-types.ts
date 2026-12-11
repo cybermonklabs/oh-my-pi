@@ -65,6 +65,7 @@ import type { AdvisorToolFactory } from "./session-advisors";
 import type { CostGateApi } from "./cost-gate";
 import type { CyberPolicyClosureApi } from "./cyber-policy-closure";
 import type { SessionManager } from "./session-manager";
+import type { CustomMessage } from "./messages";
 import type { ModelCandidates } from "./retry-fallback-chains";
 
 /** Maximum time the interactive shutdown path waits for memory-backend writes (Mnemopi consolidation, Hindsight's last retain). */
@@ -916,6 +917,21 @@ export interface QueueSnapshot {
 export type DequeuedMessage = RestoredQueuedMessage & { queue: "steering" | "followUp" };
 
 /** Options for the same ephemeral side turn used by /btw. */
+export interface SideConversationNotice {
+	/** The side turn this notice preceded: zero for the first question. */
+	turn: number;
+	/** The exact notice text and section metadata sent with that turn. */
+	message: CustomMessage;
+}
+
+/** Instruction-section notices replayed by a keyed side topic on the same main-history base. */
+export interface SideConversationNotices {
+	promptDigest: string;
+	baseLength: number;
+	baseEntryId?: string | null;
+	notices: SideConversationNotice[];
+}
+
 export interface EphemeralTurnOptions {
 	promptText: string;
 	/** Images sent with `promptText`, normalized for the model like a prompt's attachments. */
@@ -924,6 +940,10 @@ export interface EphemeralTurnOptions {
 	history?: readonly Message[];
 	/** Opaque provider-lineage key for a series of related side turns. Rotate it after cancellation or failure before retrying. */
 	conversationKey?: string;
+	/** Stable topic identity, independent of transport lineage rotations. Defaults to `conversationKey`. */
+	topicId?: string;
+	/** Notices saved with the topic, replayed only on their original prompt and history base. */
+	notices?: SideConversationNotices;
 	/** Omit tool definitions and request no tool calls. Rejects before inference on transports with mandatory native tools (Cursor). Tool calls are never executed, even when this option is omitted. */
 	tools?: false;
 	/** Optional positive safe-integer output-token cap. Transports that omit or overwrite caller output limits reject this option before inference. On budget-thinking models a cap disables optional thinking (models that require it reject the cap). */
@@ -982,4 +1002,6 @@ export type BtwAssistantMessage = AssistantMessage & { btwUsageOrigin?: BtwUsage
 export interface EphemeralTurnResult {
 	replyText: string;
 	assistantMessage: BtwAssistantMessage;
+	/** Save with the topic and pass to its next request, including after reopening the session. */
+	notices?: SideConversationNotices;
 }
