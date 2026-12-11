@@ -2232,16 +2232,22 @@ function developerItemText(item: unknown): string | undefined {
 		: undefined;
 }
 
-/** The texts of a full request's leading developer items, in either form. */
-function leadingSystemPrompt(input: unknown): string[] {
-	const blocks: string[] = [];
-	if (!Array.isArray(input)) return blocks;
-	for (const item of input as readonly unknown[]) {
-		const text = developerItemText(item);
-		if (text === undefined) break;
-		blocks.push(text);
-	}
-	return blocks;
+/**
+ * Where a full request's kept system prompt is, given the developer text of each input item: the run of developer
+ * items that holds a kept block (found by its text in either form), with any edited blocks before it; with no kept
+ * block left, the developer items at the front; with none there either, nowhere.
+ */
+function keptSystemPromptRun(
+	texts: readonly (string | undefined)[],
+	systemPrompt: readonly string[],
+): { start: number; end: number } | undefined {
+	const found = texts.findIndex(text => text !== undefined && systemPrompt.includes(text));
+	let start = found >= 0 ? found : texts[0] !== undefined ? 0 : -1;
+	if (start < 0) return undefined;
+	while (start > 0 && texts[start - 1] !== undefined) start--;
+	let end = start;
+	while (end < texts.length && texts[end] !== undefined) end++;
+	return { start, end };
 }
 
 /**
@@ -2255,24 +2261,18 @@ function withoutPlannedEffortUpdate(params: OpenAIResponsesSamplingParams, plann
 }
 
 /**
- * Send the kept system prompt as a full request's leading developer items, whatever the hook left. The run of
- * developer items that holds a kept item, found by its text in either form, is replaced in place; with no kept item
- * left, the developer items the hook left first are replaced; the kept items go first only when there are none.
+ * Send the kept system prompt as a full request's leading developer items, whatever the hook left: its run
+ * ({@link keptSystemPromptRun}) is replaced in place, and the kept items go first only when there is none.
  */
 function restoreSystemPrompt(params: OpenAIResponsesSamplingParams, systemPrompt: readonly string[]): void {
 	const input = Array.isArray(params.input) ? params.input : [];
-	const texts = input.map(developerItemText);
-	const found = texts.findIndex(text => text !== undefined && systemPrompt.includes(text));
-	let start = found >= 0 ? found : texts[0] !== undefined ? 0 : -1;
-	// The run holding a kept item also holds the kept items the hook edited, before it.
-	while (start > 0 && texts[start - 1] !== undefined) start--;
+	const run = keptSystemPromptRun(input.map(developerItemText), systemPrompt);
 	const kept = systemPrompt.map(content => ({ role: "developer" as const, content }));
-	if (start < 0) {
+	if (!run) {
 		params.input = [...kept, ...input];
 		return;
 	}
-	let end = start;
-	while (end < input.length && texts[end] !== undefined) end++;
+	const { start, end } = run;
 	const unchanged =
 		end - start === systemPrompt.length &&
 		systemPrompt.every((block, index) => {
@@ -2283,10 +2283,10 @@ function restoreSystemPrompt(params: OpenAIResponsesSamplingParams, systemPrompt
 }
 
 /**
- * Record what an accepted main request sent. A full request records its leading developer items, with the build
- * before any payload hook, unless the hook removed or moved a built block: then it records nothing. Only a request
- * that keeps a prefix and whose tools carry no MCP credentials records the prefix fields. A delta request sends no
- * leading items.
+ * Record what an accepted main request sent. A full request records the developer items of its kept run
+ * ({@link keptSystemPromptRun}), with the build before any payload hook, unless the hook removed a built block or
+ * put the built blocks out of their order: then it records nothing. Only a request that keeps a prefix and whose
+ * tools carry no MCP credentials records the prefix fields. A delta request sends no leading items.
  */
 function recordAcceptedPrefix(
 	store: OpenAIResponsesPrefixStore,
@@ -2296,9 +2296,17 @@ function recordAcceptedPrefix(
 	establishes: boolean,
 ): void {
 	if (built && sent.previous_response_id == null) {
-		const leading = leadingSystemPrompt(sent.input);
+		const texts = Array.isArray(sent.input) ? sent.input.map(developerItemText) : [];
+		const run = keptSystemPromptRun(texts, built);
+		const leading = run ? texts.slice(run.start, run.end).filter(text => text !== undefined) : [];
 		if (leading.length < built.length) return;
-		if (built.some((block, index) => leading[index] !== block && leading.includes(block))) return;
+		// An item the hook put before or between the blocks shifts them; only blocks out of their order count as moved.
+		let last = -1;
+		for (const block of built) {
+			const at = leading.indexOf(block, last + 1);
+			if (at >= 0) last = at;
+			else if (leading.includes(block)) return;
+		}
 		store.recordSystemPrompt(leading, built);
 	}
 	const { tools, reasoning, text } = sent;
