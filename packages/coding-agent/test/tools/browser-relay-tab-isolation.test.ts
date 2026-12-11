@@ -14,7 +14,11 @@ import { acquireBrowser, type BrowserHandle, releaseBrowser } from "@oh-my-pi/pi
 import { unpackedExtensionId } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/extension-files";
 import { waitForRelayExtension } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/probe";
 import { FOREIGN_FRAME_REFUSAL, type TabSnapshot } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/protocol";
-import { type RelayServer, startRelayServer } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/server";
+import {
+	type RelayServer,
+	type RelayServerOptions,
+	startRelayServer,
+} from "@oh-my-pi/pi-coding-agent/tools/browser/relay/server";
 import type {
 	WorkerInbound,
 	WorkerInitPayload,
@@ -108,14 +112,20 @@ interface RelayFixture extends RelayBrowser {
  * With `holdStartupSettings`, the fixture returns before its handshake; `settings` holds all startup settings reads,
  * and `snapshot`/`hello` start armed. Startup ops invoke another connect caller, await connect calls and the actual
  * instance-id storage event, and report socket/hello counts without waiting on a clock.
+ * `group` is the relay's tab grouping: off unless a row asks for it, so a claimed tab sends no group RPC. A gate named
+ * `rpc:<op>` holds the relay's next RPC of that op once it reached the worker's socket, before the worker's handler
+ * reads anything; `heldRpc` answers the held frame, and `release` hands that frame unchanged to the actual handler, on
+ * the socket it came in on. `rpcResult` waits for the worker's answer to RPC `id`, `groupCalls` lists the group and
+ * ungroup calls the worker made to Chrome, and `releaseGates` lets every gate go.
  */
 async function launchRelayFixture(
 	log?: (message: string, data?: Record<string, unknown>) => void,
 	extensions: string[] = [],
 	holdStartupSettings = false,
+	group: RelayServerOptions["group"] = false,
 ): Promise<RelayFixture> {
 	const port = await findFreeCdpPort();
-	const server = startRelayServer({ port, group: false, log });
+	const server = startRelayServer({ port, group, log });
 	const extensionDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-isolation-"));
 	// Every fixture browser saves downloads here, as the user's Chrome would its own folder (real names, " (1)" on a clash).
 	const downloads = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-downloads-")));
@@ -340,6 +350,33 @@ chrome.tabs.create = async options => {
 	const answer = await testTabsCreate(options);
 	return await testGate("tabsCreate", async () => answer);
 };
+// The group and ungroup calls the worker makes to Chrome, in order, for the groupCalls op.
+const testGroupCalls = [];
+const testTabsGroup = chrome.tabs.group.bind(chrome.tabs);
+chrome.tabs.group = options => {
+	testGroupCalls.push({ op: "group", tabIds: [].concat(options.tabIds) });
+	return testTabsGroup(options);
+};
+const testTabsUngroup = chrome.tabs.ungroup.bind(chrome.tabs);
+chrome.tabs.ungroup = tabIds => {
+	testGroupCalls.push({ op: "ungroup", tabIds: [].concat(tabIds) });
+	return testTabsUngroup(tabIds);
+};
+// A relay RPC whose op has an armed gate named rpc:<op> waits here, after it reached the worker's socket and before the
+// handler reads anything; once released, the handler gets the frame unchanged, on the socket it came in on.
+const testHeldRpcs = new Map();
+const testHandleRelayMessage = handleRelayMessage;
+handleRelayMessage = (socket, raw) => {
+	let rpc = null;
+	try {
+		rpc = JSON.parse(raw);
+	} catch {}
+	const name = rpc && rpc.t === "rpc" ? "rpc:" + rpc.op : "";
+	const gate = testGates.get(name);
+	if (!gate || gate.passed) return testHandleRelayMessage(socket, raw);
+	testHeldRpcs.set(name, rpc);
+	void testGate(name, async () => testHandleRelayMessage(socket, raw));
+};
 // The socket the worker opened last, and what its sockets sent once a gate was armed.
 let testSocket = null;
 let testSocketCount = 0;
@@ -424,6 +461,19 @@ chrome.runtime.onMessage.addListener((message, _sender, respond) => {
 			testSynced(respond);
 		}, error => respond({ error: String(error) }));
 		return true;
+	} else if (message.op === "heldRpc") {
+		respond(testHeldRpcs.get(message.gate) ?? null);
+	} else if (message.op === "rpcResult") {
+		const find = () =>
+			testSent.map(data => JSON.parse(data)).find(frame => frame.t === "rpcResult" && frame.id === message.id);
+		if (find()) respond(find());
+		else testSentWaiters.push({ text: '"t":"rpcResult","id":' + message.id + ",", resolve: () => respond(find()) });
+		return true;
+	} else if (message.op === "groupCalls") {
+		respond(testGroupCalls.slice());
+	} else if (message.op === "releaseGates") {
+		for (const gate of testGates.values()) gate.release.resolve();
+		respond({});
 	}
 });
 ${background.replace(defaultPort, `var DEFAULT_PORT = ${port};`)}`,
@@ -1129,6 +1179,66 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("owned tab recovery", () => {
 	}, 30_000);
 });
 
+/** A message the relay sends a CDP client, with the fields the rows read. */
+interface CdpMessage {
+	id?: number;
+	sessionId?: string;
+	method?: string;
+	params?: {
+		sessionId?: string;
+		targetId?: string;
+		targetInfo?: { targetId: string; type?: string };
+		args?: Array<{ value?: unknown }>;
+	};
+	result?: { sessionId?: string; targetId?: string };
+	error?: { message: string };
+}
+interface RelayClient {
+	/** Everything the relay sent this client, in order. */
+	messages: CdpMessage[];
+	/** Sends a command; resolves with the relay's reply. */
+	call(method: string, params?: Record<string, unknown>, sessionId?: string): Promise<CdpMessage>;
+	close(): void;
+}
+/** A CDP client of the fixture's relay, in this process; with `claim`, it claims that target as the tab worker does. */
+function relayClient(fixture: RelayFixture, claim?: string): RelayClient {
+	const bridge = fixture.server.bridge;
+	const messages: CdpMessage[] = [];
+	const replies = new Map<number, (reply: CdpMessage) => void>();
+	const connId = bridge.cdpConnected(
+		{
+			send(text) {
+				const message = JSON.parse(text) as CdpMessage;
+				messages.push(message);
+				if (message.id !== undefined) replies.get(message.id)?.(message);
+			},
+			close() {},
+		},
+		claim,
+	);
+	let lastId = 0;
+	return {
+		messages,
+		call(method, params = {}, sessionId) {
+			const id = ++lastId;
+			const reply = Promise.withResolvers<CdpMessage>();
+			replies.set(id, reply.resolve);
+			bridge.cdpMessage(connId, JSON.stringify({ id, method, params, sessionId }));
+			return reply.promise;
+		},
+		close: () => bridge.cdpClosed(connId),
+	};
+}
+/** Attaches `client` to the page of Chrome's tab `tabId`; resolves with the page session. */
+async function attachPage(fixture: RelayFixture, client: RelayClient, tabId: number): Promise<string> {
+	const target = fixture.server.bridge.listTargets().find(target => chromeTabId(target.id) === tabId);
+	if (!target) throw new Error(`The relay lists no tab ${tabId}`);
+	const reply = await client.call("Target.attachToTarget", { targetId: target.id, flatten: true });
+	const sessionId = reply.result?.sessionId;
+	if (sessionId === undefined) throw new Error(`Attach to tab ${tabId} failed: ${reply.error?.message}`);
+	return sessionId;
+}
+
 describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 	/** Changes a relay setting, which makes the extension drop its socket and dial again. */
 	const redial = (fixture: RelayFixture, token: string) =>
@@ -1148,62 +1258,6 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 				return hello.promise;
 			},
 		};
-	}
-	/** A message the relay sends a CDP client, with the fields the rows read. */
-	interface CdpMessage {
-		id?: number;
-		sessionId?: string;
-		method?: string;
-		params?: {
-			sessionId?: string;
-			targetId?: string;
-			targetInfo?: { targetId: string; type?: string };
-			args?: Array<{ value?: unknown }>;
-		};
-		result?: { sessionId?: string; targetId?: string };
-		error?: { message: string };
-	}
-	interface RelayClient {
-		/** Everything the relay sent this client, in order. */
-		messages: CdpMessage[];
-		/** Sends a command; resolves with the relay's reply. */
-		call(method: string, params?: Record<string, unknown>, sessionId?: string): Promise<CdpMessage>;
-		close(): void;
-	}
-	/** A CDP client of the fixture's relay, in this process. */
-	function relayClient(fixture: RelayFixture): RelayClient {
-		const bridge = fixture.server.bridge;
-		const messages: CdpMessage[] = [];
-		const replies = new Map<number, (reply: CdpMessage) => void>();
-		const connId = bridge.cdpConnected({
-			send(text) {
-				const message = JSON.parse(text) as CdpMessage;
-				messages.push(message);
-				if (message.id !== undefined) replies.get(message.id)?.(message);
-			},
-			close() {},
-		});
-		let lastId = 0;
-		return {
-			messages,
-			call(method, params = {}, sessionId) {
-				const id = ++lastId;
-				const reply = Promise.withResolvers<CdpMessage>();
-				replies.set(id, reply.resolve);
-				bridge.cdpMessage(connId, JSON.stringify({ id, method, params, sessionId }));
-				return reply.promise;
-			},
-			close: () => bridge.cdpClosed(connId),
-		};
-	}
-	/** Attaches `client` to the page of Chrome's tab `tabId`; resolves with the page session. */
-	async function attachPage(fixture: RelayFixture, client: RelayClient, tabId: number): Promise<string> {
-		const target = fixture.server.bridge.listTargets().find(target => chromeTabId(target.id) === tabId);
-		if (!target) throw new Error(`The relay lists no tab ${tabId}`);
-		const reply = await client.call("Target.attachToTarget", { targetId: target.id, flatten: true });
-		const sessionId = reply.result?.sessionId;
-		if (sessionId === undefined) throw new Error(`Attach to tab ${tabId} failed: ${reply.error?.message}`);
-		return sessionId;
 	}
 
 	// Predicted: fails at 9058ab9d and at 072a8e88; passes at the fix head. The extension sends the tab's close on its
@@ -1958,3 +2012,155 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 		}
 	}, 60_000);
 });
+
+// ---- RC-G1 and RC-G2 in real Chrome (table v19, Table 4D; fork section 5, item 3) ----
+//
+// The installed extension in headless Chromium, with grouping on. A gate holds the relay's group or ungroup RPC once it
+// reached the worker's socket and before the worker's handler reads anything; the row moves the real tab into a user
+// group titled "research", releases the unchanged frame to the actual handler, and waits for the handler's answer
+// before it reads Chrome's membership. Predictions are source-derived at H8 (d2196fcd), not run results.
+
+const RELAY_GROUP = { title: "omp", color: "cyan" };
+
+/** A relay RPC a fixture gate holds (`heldRpc`). */
+interface HeldRpc {
+	id: number;
+	op: string;
+	tabIds?: number[];
+}
+
+/** A group or ungroup call the fixture's worker made to Chrome (`groupCalls`). */
+interface GroupCall {
+	op: "group" | "ungroup";
+	tabIds: number[];
+}
+
+/** Opens the fixture site's `path` in a new tab; resolves with its Chrome tab id and target once the relay lists it. */
+async function openListedTab(fixture: RelayFixture, path: string): Promise<{ tabId: number; targetId: string }> {
+	const page = await fixture.browser.newPage();
+	await page.goto(`${fixture.origin}${path}`);
+	const find = `tabs => tabs.find(tab => tab.url.endsWith(${JSON.stringify(path)})).id`;
+	const tabId = (await fixture.inExtension(`chrome.tabs.query({}).then(${find})`)) as number;
+	await workerOp(fixture, { op: "synced" });
+	const target = fixture.server.bridge.listTargets().find(listed => chromeTabId(listed.id) === tabId);
+	if (!target) throw new Error(`The relay lists no tab at ${path}`);
+	return { tabId, targetId: target.id };
+}
+
+/** Chrome's group of tab `tabId` and that group's title; the title is null when the tab is in no group. */
+async function chromeGroupOf(fixture: RelayFixture, tabId: number): Promise<unknown> {
+	const title = "tab.groupId === -1 ? null : (await chrome.tabGroups.get(tab.groupId)).title";
+	return await fixture.inExtension(
+		`chrome.tabs.get(${tabId}).then(async tab => ({ groupId: tab.groupId, title: ${title} }))`,
+	);
+}
+
+/** The user puts Chrome's tab `tabId` into a new group titled "research"; resolves with that group's id. */
+async function moveToResearch(fixture: RelayFixture, tabId: number): Promise<unknown> {
+	const update = `groupId => chrome.tabGroups.update(groupId, { title: "research" }).then(() => groupId)`;
+	return await fixture.inExtension(`chrome.tabs.group({ tabIds: [${tabId}] }).then(${update})`);
+}
+
+/**
+ * Lets every gate go, even if setup failed before the row recorded its held RPC id, then waits for a known id's answer.
+ * The wait is bounded at 5s because a worker whose socket is gone never answers, and the fixture must still close.
+ */
+async function settleHeldRpc(fixture: RelayFixture, id: number | undefined): Promise<void> {
+	await workerOp(fixture, { op: "releaseGates" });
+	if (id === undefined) return;
+	await Promise.race([workerOp(fixture, { op: "rpcResult", id }), Bun.sleep(5_000)]);
+}
+
+// Causal for Fix-RC-G1. Predicted at H8: fails at the first assertion. The installed groupTabs (Asset:207-242) groups
+// the held request's tab, though it now sits in "research".
+it.skipIf(!CHROMIUM_AVAILABLE)(
+	"RC-G1-real-chrome / held group: a tab the user moved into a group before the handler read it stays there",
+	async () => {
+		const fixture = await launchRelayFixture(undefined, [], false, RELAY_GROUP);
+		let client: RelayClient | undefined;
+		let unanswered: number | undefined;
+		try {
+			const { tabId, targetId } = await openListedTab(fixture, "/first");
+			await workerOp(fixture, { op: "arm", gate: "rpc:group" });
+			// The tab worker's claim (`/cdp?claim=`) makes the relay send its group RPC.
+			client = relayClient(fixture, targetId);
+			await workerOp(fixture, { op: "held", gate: "rpc:group" });
+			const held = (await workerOp(fixture, { op: "heldRpc", gate: "rpc:group" })) as HeldRpc;
+			unanswered = held.id;
+			expect(held.tabIds).toEqual([tabId]);
+			const research = await moveToResearch(fixture, tabId);
+			await workerOp(fixture, { op: "release", gate: "rpc:group" });
+			const answer = await workerOp(fixture, { op: "rpcResult", id: held.id });
+			unanswered = undefined;
+			const calls = (await workerOp(fixture, { op: "groupCalls" })) as GroupCall[];
+			expect(calls.filter(call => call.op === "group" && call.tabIds.includes(tabId))).toEqual([]);
+			expect(await chromeGroupOf(fixture, tabId)).toEqual({ groupId: research, title: "research" });
+			expect(answer).toEqual({ t: "rpcResult", id: held.id, ok: true, result: { grouped: {} } });
+		} finally {
+			try {
+				await settleHeldRpc(fixture, unanswered);
+			} finally {
+				try {
+					client?.close();
+				} finally {
+					await fixture.close();
+				}
+			}
+		}
+	},
+	60_000,
+);
+
+// Causal for Fix-RC-G2. Predicted at H8: fails at the first assertion. The installed ungroup handler (Asset:376-378)
+// ungroups the held request's tab, though it now sits in "research". The user's cancel is a forced schedule: the
+// fixture really detaches the debugger, then calls the worker's own onDetach listener with canceled_by_user. This row
+// claims no Chrome-originated cancellation.
+it.skipIf(!CHROMIUM_AVAILABLE)(
+	"RC-G2-real-chrome / held ungroup: a tab the user moved from the relay group into a user group stays there",
+	async () => {
+		const grouped = Promise.withResolvers<void>();
+		let tabId = 0;
+		const log = (message: string, data?: Record<string, unknown>) => {
+			const answered = message === "grouped tabs" ? data?.grouped : undefined;
+			if (typeof answered === "object" && answered !== null && String(tabId) in answered) grouped.resolve();
+		};
+		const fixture = await launchRelayFixture(log, [], false, RELAY_GROUP);
+		let client: RelayClient | undefined;
+		let unanswered: number | undefined;
+		try {
+			const listed = await openListedTab(fixture, "/second");
+			tabId = listed.tabId;
+			// The claim groups the tab, and the relay accepts Chrome's answer; the attach gives the tab the debugger the
+			// user then cancels.
+			client = relayClient(fixture, listed.targetId);
+			await grouped.promise;
+			expect(await chromeGroupOf(fixture, tabId)).toEqual({ groupId: expect.any(Number), title: "omp" });
+			await attachPage(fixture, client, tabId);
+			await workerOp(fixture, { op: "arm", gate: "rpc:ungroup" });
+			expect(await workerOp(fixture, { op: "dismissDebugger", tabId })).toEqual({});
+			await workerOp(fixture, { op: "held", gate: "rpc:ungroup" });
+			const held = (await workerOp(fixture, { op: "heldRpc", gate: "rpc:ungroup" })) as HeldRpc;
+			unanswered = held.id;
+			expect(held.tabIds).toEqual([tabId]);
+			const research = await moveToResearch(fixture, tabId);
+			await workerOp(fixture, { op: "release", gate: "rpc:ungroup" });
+			const answer = await workerOp(fixture, { op: "rpcResult", id: held.id });
+			unanswered = undefined;
+			const calls = (await workerOp(fixture, { op: "groupCalls" })) as GroupCall[];
+			expect(calls.filter(call => call.op === "ungroup" && call.tabIds.includes(tabId))).toEqual([]);
+			expect(await chromeGroupOf(fixture, tabId)).toEqual({ groupId: research, title: "research" });
+			expect(answer).toEqual({ t: "rpcResult", id: held.id, ok: true, result: {} });
+		} finally {
+			try {
+				await settleHeldRpc(fixture, unanswered);
+			} finally {
+				try {
+					client?.close();
+				} finally {
+					await fixture.close();
+				}
+			}
+		}
+	},
+	60_000,
+);

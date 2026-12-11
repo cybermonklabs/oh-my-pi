@@ -11943,3 +11943,288 @@ describe("RelayBridge complete-round continuations", () => {
 		});
 	});
 });
+
+// ---- RC-R1 and RC-R2: counted early replay (table v19, Tables 4A and 4B) ----
+//
+// Each row drives the public frames of a new extension socket, the only kind of socket whose frames the relay keeps
+// until its hello, and drains after every frame. Predictions are source-derived at H8 (d2196fcd), not run results:
+// `#applyEarlyEvents` skips counted upserts (bridge.ts:1024-1034), and replayed upserts and detaches reconcile grouping
+// at once (bridge.ts:2499, :2426). Rows marked guard earn no fix credit.
+
+/** An extension frame, or a `tabUpdated` with the URL-change marker a newer extension sends (`urlChanged: true`). */
+type ReplayFrame = ExtToRelayMessage | (Extract<ExtToRelayMessage, { t: "tabUpdated" }> & { urlChanged?: true });
+
+const RC_A = "https://example.com/a";
+const RC_B = "https://example.com/b";
+const RC_GROUP = { title: "omp", color: "cyan" };
+
+async function deliverWire(bridge: RelayBridge, socket: FakeExtSocket, frame: ReplayFrame): Promise<void> {
+	bridge.extMessage(socket, JSON.stringify(frame));
+	await flush();
+}
+
+/** Deliver instance "chrome" (run-1)'s hello listing `tabs`, `count` tab events of its socket before that list. */
+async function deliverHello(
+	bridge: RelayBridge,
+	socket: FakeExtSocket,
+	tabs: TabSnapshot[],
+	count: number,
+): Promise<void> {
+	bridge.extMessage(socket, helloFrame(tabs, [], "run-1", { tabEventsBeforeSnapshot: count }));
+	await flush();
+}
+
+/** The extension's socket closes; returns its next socket, connected and without a hello yet. */
+async function reconnectSocket(bridge: RelayBridge, ext: FakeExtSocket): Promise<FakeExtSocket> {
+	bridge.extClosed(ext);
+	await flush();
+	const back = new FakeExtSocket();
+	bridge.extConnected(back);
+	await flush();
+	return back;
+}
+
+/**
+ * Table 4A's prefix: instance "chrome" (run-1) lists `known`, client `c` connects and stays connected, and the
+ * extension's socket closes after the `live` frames. Returns the next socket, which keeps frames until its hello.
+ */
+async function rcR1Reconnect(known: TabSnapshot[], live: ReplayFrame[] = []) {
+	const bridge = new RelayBridge({});
+	const ext = new FakeExtSocket();
+	await connectInstanceEach(bridge, ext, "chrome", known, [], "run-1");
+	await flush();
+	const c = new FakeCdpSocket();
+	const cc = bridge.cdpConnected(c);
+	await flush();
+	for (const frame of live) await deliverWire(bridge, ext, frame);
+	const back = await reconnectSocket(bridge, ext);
+	return { bridge, c, cc, back };
+}
+
+/** Client `cc` attaches to tab 1: one fresh attach RPC goes out, and Chrome's success gives the client a session. */
+async function expectFreshAttach(
+	bridge: RelayBridge,
+	back: FakeExtSocket,
+	c: FakeCdpSocket,
+	cc: number,
+): Promise<void> {
+	expect(back.pending("attach")).toEqual([]);
+	const id = request(bridge, cc, "Target.attachToTarget", { targetId: targetId(1), flatten: true });
+	await flush();
+	const attaches = back.pending("attach");
+	expect(attaches.map(rpc => rpc.tabId)).toEqual([1]);
+	await answerCapturedRpc(bridge, back, attaches[0]!, { ok: true, result: {} });
+	const replies = c.messages.filter(message => message.id === id);
+	expect(replies).toEqual([{ id, result: { sessionId: expect.any(String) } }]);
+}
+
+/** Client `cc`'s attach to tab 1, at `url`, fails with the user's cancel and asks Chrome nothing. */
+async function expectUserCancelRefusal(
+	bridge: RelayBridge,
+	back: FakeExtSocket,
+	c: FakeCdpSocket,
+	cc: number,
+	url: string,
+): Promise<void> {
+	const id = request(bridge, cc, "Target.attachToTarget", { targetId: targetId(1), flatten: true });
+	await flush();
+	expect(back.pending("attach")).toEqual([]);
+	const key = `${instanceCode("chrome/run-1")}:1`;
+	expectCommandError(c, id, `Cannot attach to tab ${key} (${url}): the user cancelled Chrome's debugging bar`);
+}
+
+// Causal for Fix-RC-R1. Predicted at H8: fails at the listing assertion. The hello's tab list already shows B, the
+// replayed cancel then refuses the tab (bridge.ts:2424), and the counted update that lifts it is skipped.
+it("RC-R1-known / marked navigation: a known tab is listed and attachable after a replayed cancel then a marked update to B", async () => {
+	const { bridge, c, cc, back } = await rcR1Reconnect([tab({ tabId: 1, url: RC_A })]);
+	await deliverWire(bridge, back, { t: "detached", tabId: 1, reason: "canceled_by_user" });
+	await deliverWire(bridge, back, { t: "tabUpdated", tab: tab({ tabId: 1, url: RC_B }), urlChanged: true });
+	await deliverHello(bridge, back, [tab({ tabId: 1, url: RC_B })], 1);
+	expect(bridge.listTargets().map(target => [target.id, target.url])).toEqual([[targetId(1), RC_B]]);
+	await expectFreshAttach(bridge, back, c, cc);
+});
+
+// Causal for Fix-RC-R1, from an older extension that sends no marker: the URL the relay knew before the hello is the
+// evidence. Predicted at H8: fails at the listing assertion, as RC-R1-known does.
+it("RC-R1-known-legacy / unmarked navigation: a known tab is listed and attachable after a replayed cancel then an older extension's update to B", async () => {
+	const { bridge, c, cc, back } = await rcR1Reconnect([tab({ tabId: 1, url: RC_A })]);
+	await deliverWire(bridge, back, { t: "detached", tabId: 1, reason: "canceled_by_user" });
+	await deliverWire(bridge, back, { t: "tabUpdated", tab: tab({ tabId: 1, url: RC_B }) });
+	await deliverHello(bridge, back, [tab({ tabId: 1, url: RC_B })], 1);
+	expect(bridge.listTargets().map(target => [target.id, target.url])).toEqual([[targetId(1), RC_B]]);
+	await expectFreshAttach(bridge, back, c, cc);
+});
+
+// Causal for Fix-RC-R1. Predicted at H8: fails at the listing assertion. A live cancel refused the tab at A; the hello
+// lists A again, so its tab list lifts nothing, and both counted updates are skipped. The updates carry no marker: the
+// URL history alone shows the navigation away and back.
+it("RC-R1-aba / A to B to A: a tab refused at A is listed and attachable after counted updates to B and back to A", async () => {
+	const cancel: ReplayFrame = { t: "detached", tabId: 1, reason: "canceled_by_user" };
+	const { bridge, c, cc, back } = await rcR1Reconnect([tab({ tabId: 1, url: RC_A })], [cancel]);
+	await deliverWire(bridge, back, { t: "tabUpdated", tab: tab({ tabId: 1, url: RC_B }) });
+	await deliverWire(bridge, back, { t: "tabUpdated", tab: tab({ tabId: 1, url: RC_A }) });
+	await deliverHello(bridge, back, [tab({ tabId: 1, url: RC_A })], 2);
+	expect(bridge.listTargets().map(target => [target.id, target.url])).toEqual([[targetId(1), RC_A]]);
+	await expectFreshAttach(bridge, back, c, cc);
+});
+
+// Causal for Fix-RC-R1: with no URL from before the hello, only the marker shows the navigation. Predicted at H8: fails
+// at the listing assertion. The hello creates tab 1, the replayed cancel refuses it, and the counted update is skipped.
+it("RC-R1-new-marked / no-history marked navigation: a tab the hello creates is listed and attachable after a replayed cancel then a marked update", async () => {
+	const { bridge, c, cc, back } = await rcR1Reconnect([tab({ tabId: 2 })]);
+	await deliverWire(bridge, back, { t: "detached", tabId: 1, reason: "canceled_by_user" });
+	await deliverWire(bridge, back, { t: "tabUpdated", tab: tab({ tabId: 1, url: RC_B }), urlChanged: true });
+	await deliverHello(bridge, back, [tab({ tabId: 2 }), tab({ tabId: 1, url: RC_B })], 1);
+	expect(bridge.listTargets().map(target => [target.id, target.url])).toEqual([
+		[targetId(2), "https://example.com/"],
+		[targetId(1), RC_B],
+	]);
+	await expectFreshAttach(bridge, back, c, cc);
+});
+
+// Guard (decision b8b279b1 corrects Choice B's condition 6): a title-only report is no navigation. Predicted to pass at
+// H8 and after.
+it("RC-R1-new-title / no-history title-only update: a tab the hello creates stays refused after a replayed cancel", async () => {
+	const { bridge, c, cc, back } = await rcR1Reconnect([tab({ tabId: 2 })]);
+	await deliverWire(bridge, back, { t: "detached", tabId: 1, reason: "canceled_by_user" });
+	await deliverWire(bridge, back, { t: "tabUpdated", tab: tab({ tabId: 1, url: RC_B, title: "Loading" }) });
+	await deliverHello(bridge, back, [tab({ tabId: 2 }), tab({ tabId: 1, url: RC_B, title: "Loaded" })], 1);
+	expect(bridge.listTargets().map(target => target.id)).toEqual([targetId(2)]);
+	await expectUserCancelRefusal(bridge, back, c, cc, RC_B);
+});
+
+// Peer-compatibility guard: an older extension's navigation of a tab the relay never knew stays refused, since neither a
+// URL from before the hello nor a marker shows it. Predicted to pass at H8 and after. The relay cannot tell this report
+// from RC-R1-new-title's; the table keeps it as its own row for the older sender.
+it("RC-R1-new-unmarked / no-history unmarked navigation: an older extension's update keeps a tab the hello creates refused", async () => {
+	const { bridge, c, cc, back } = await rcR1Reconnect([tab({ tabId: 2 })]);
+	await deliverWire(bridge, back, { t: "detached", tabId: 1, reason: "canceled_by_user" });
+	await deliverWire(bridge, back, { t: "tabUpdated", tab: tab({ tabId: 1, url: RC_B }) });
+	await deliverHello(bridge, back, [tab({ tabId: 2 }), tab({ tabId: 1, url: RC_B })], 1);
+	expect(bridge.listTargets().map(target => target.id)).toEqual([targetId(2)]);
+	await expectUserCancelRefusal(bridge, back, c, cc, RC_B);
+});
+
+// Guard: a title-only update of a known tab is no navigation. Predicted to pass at H8 and after.
+it("RC-R1-known-title / title-only update: a known tab stays refused after a replayed cancel", async () => {
+	const { bridge, c, cc, back } = await rcR1Reconnect([tab({ tabId: 1, url: RC_A })]);
+	await deliverWire(bridge, back, { t: "detached", tabId: 1, reason: "canceled_by_user" });
+	await deliverWire(bridge, back, { t: "tabUpdated", tab: tab({ tabId: 1, url: RC_A, title: "Retitled" }) });
+	await deliverHello(bridge, back, [tab({ tabId: 1, url: RC_A, title: "Retitled" })], 1);
+	expect(bridge.listTargets()).toEqual([]);
+	await expectUserCancelRefusal(bridge, back, c, cc, RC_A);
+});
+
+// Guard: a cancel that comes after the navigation stands. Predicted to pass at H8 and after.
+it("RC-R1-nav-before-cancel / navigation then cancel: the tab stays refused at B", async () => {
+	const { bridge, c, cc, back } = await rcR1Reconnect([tab({ tabId: 1, url: RC_A })]);
+	await deliverWire(bridge, back, { t: "tabUpdated", tab: tab({ tabId: 1, url: RC_B }), urlChanged: true });
+	await deliverWire(bridge, back, { t: "detached", tabId: 1, reason: "canceled_by_user" });
+	await deliverHello(bridge, back, [tab({ tabId: 1, url: RC_B })], 1);
+	expect(bridge.listTargets()).toEqual([]);
+	await expectUserCancelRefusal(bridge, back, c, cc, RC_B);
+});
+
+// Guard: a counted removal fences every later report of the id in this browser run. Predicted to pass at H8 and after.
+it("RC-R1-removed-fence / removal then marked update: the removed tab is never listed again", async () => {
+	const { bridge, c, cc, back } = await rcR1Reconnect([tab({ tabId: 1, url: RC_A })]);
+	await deliverWire(bridge, back, { t: "tabRemoved", tabId: 1 });
+	await deliverWire(bridge, back, { t: "tabUpdated", tab: tab({ tabId: 1, url: RC_B }), urlChanged: true });
+	await deliverHello(bridge, back, [tab({ tabId: 1, url: RC_B })], 2);
+	expect(bridge.listTargets()).toEqual([]);
+	const id = request(bridge, cc, "Target.attachToTarget", { targetId: targetId(1), flatten: true });
+	await flush();
+	expect(back.pending("attach")).toEqual([]);
+	expectCommandError(c, id, `No target with id ${targetId(1)}`);
+	// A later live report of the id does not bring the tab back either.
+	await deliverWire(bridge, back, { t: "tabUpdated", tab: tab({ tabId: 1, url: RC_B }), urlChanged: true });
+	expect(bridge.listTargets()).toEqual([]);
+});
+
+/** Table 4B's prefix: grouping on; instance "chrome" (run-1) lists tab 1 in group `groupId`, and a worker claims it. */
+async function rcR2Claimed(groupId: number): Promise<{ bridge: RelayBridge; ext: FakeExtSocket }> {
+	const bridge = new RelayBridge({ group: RC_GROUP });
+	const ext = new FakeExtSocket();
+	await connectInstanceEach(bridge, ext, "chrome", [tab({ tabId: 1, groupId })], [], "run-1");
+	await flush();
+	// The tab worker's claim (`/cdp?claim=`).
+	bridge.cdpConnected(new FakeCdpSocket(), targetId(1));
+	await flush();
+	return { bridge, ext };
+}
+
+/** Chrome answers the claim's group request with relay group 501, and the extension reports the tab in it. */
+async function rcR2Grouped(bridge: RelayBridge, ext: FakeExtSocket): Promise<void> {
+	const groups = ext.pending("group");
+	expect(groups.map(rpc => rpc.tabIds)).toEqual([[1]]);
+	await answerCapturedRpc(bridge, ext, groups[0]!, { ok: true, result: { grouped: { "1": 501 } } });
+	await deliverWire(bridge, ext, { t: "tabUpdated", tab: tab({ tabId: 1, groupId: 501 }) });
+}
+
+// Causal for Fix-RC-R2. Predicted at H8: fails at the first assertion. Replaying the ungrouped update reconciles
+// grouping at once (bridge.ts:2499) and sends group([1]), though the final report puts the tab in user group B (88).
+// browser-relay-extension-groups.test.ts runs the same schedule's requests through the actual extension handler.
+it("RC-R2-replay-group / intermediate ungrouped update: replay sends no group or ungroup before the final user group", async () => {
+	const { bridge, ext } = await rcR2Claimed(77);
+	const back = await reconnectSocket(bridge, ext);
+	await deliverWire(bridge, back, { t: "tabUpdated", tab: tab({ tabId: 1, groupId: -1 }) });
+	await deliverWire(bridge, back, { t: "tabUpdated", tab: tab({ tabId: 1, groupId: 88 }) });
+	await deliverHello(bridge, back, [tab({ tabId: 1, groupId: 77 })], 0);
+	expect(back.rpcs("group").filter(rpc => rpc.tabIds.includes(1))).toEqual([]);
+	expect(back.rpcs("ungroup").filter(rpc => rpc.tabIds.includes(1))).toEqual([]);
+});
+
+// Causal for Fix-RC-R2. Predicted at H8: fails at the first assertion. The replayed detach reconciles grouping at once
+// (bridge.ts:2426) and sends group([1]); the replay starts with that detach, so no upsert can send it first.
+// browser-relay-extension-groups.test.ts runs the same schedule's requests through the actual extension handler.
+it("RC-R2-replay-detach / detach first: a replayed detach sends no group before the final user group", async () => {
+	const { bridge, ext } = await rcR2Claimed(-1);
+	await rcR2Grouped(bridge, ext);
+	// The replacement socket's hello comes before the relay hears the first socket close.
+	const back = new FakeExtSocket();
+	bridge.extConnected(back);
+	await flush();
+	await deliverWire(bridge, back, { t: "detached", tabId: 1, reason: "target_closed" });
+	await deliverWire(bridge, back, { t: "tabUpdated", tab: tab({ tabId: 1, groupId: 88 }) });
+	await deliverHello(bridge, back, [tab({ tabId: 1, groupId: -1 })], 0);
+	expect(back.rpcs("group").filter(rpc => rpc.tabIds.includes(1))).toEqual([]);
+	expect(back.rpcs("ungroup").filter(rpc => rpc.tabIds.includes(1))).toEqual([]);
+});
+
+// Causal for Fix-RC-R2, a forced schedule: a second hello on the same socket. Predicted at H8: fails at the first
+// assertion. The hello retires the restricted target, but its final pass only groups (bridge.ts:2630-2634).
+it("RC-R2-snapshot-ungroup / restricted snapshot: a same-socket hello ungroups the relay-grouped tab once, and its repeat sends no second ungroup", async () => {
+	const { bridge, ext } = await rcR2Claimed(-1);
+	await rcR2Grouped(bridge, ext);
+	const restricted = [tab({ tabId: 1, url: "chrome://settings/", groupId: 501 })];
+	await deliverHello(bridge, ext, restricted, 0);
+	expect(ext.rpcs("ungroup").map(rpc => rpc.tabIds)).toEqual([[1]]);
+	expect(bridge.listTargets()).toEqual([]);
+	await ackEach(bridge, ext, "ungroup");
+	await deliverHello(bridge, ext, restricted, 0);
+	expect(ext.rpcs("ungroup").map(rpc => rpc.tabIds)).toEqual([[1]]);
+	expect(ext.rpcs("group").map(rpc => rpc.tabIds)).toEqual([[1]]);
+});
+
+// Guard: an opt-out the user made through live reports survives replay. Predicted to pass at H8 and after.
+it("RC-R2-optout-retained / prior opt-out: replaying a final ungrouped report sends no regroup", async () => {
+	const { bridge, ext } = await rcR2Claimed(-1);
+	await rcR2Grouped(bridge, ext);
+	// The user drags the tab from the relay group into their own group B.
+	await deliverWire(bridge, ext, { t: "tabUpdated", tab: tab({ tabId: 1, groupId: 88 }) });
+	const back = await reconnectSocket(bridge, ext);
+	await deliverWire(bridge, back, { t: "tabUpdated", tab: tab({ tabId: 1, groupId: -1 }) });
+	await deliverHello(bridge, back, [tab({ tabId: 1, groupId: 88 })], 0);
+	expect(back.rpcs("group").filter(rpc => rpc.tabIds.includes(1))).toEqual([]);
+});
+
+// Positive guard: with no opt-out, a final ungrouped report regroups the claimed tab once. Predicted to pass at H8 and
+// after: at H8 the request goes out during replay, after Fix-RC-R2 from the hello's final pass.
+it("RC-R2-final-ungrouped-positive / final ungrouped report: one group request goes out for the claimed tab", async () => {
+	const { bridge, ext } = await rcR2Claimed(77);
+	const back = await reconnectSocket(bridge, ext);
+	await deliverWire(bridge, back, { t: "tabUpdated", tab: tab({ tabId: 1, groupId: -1 }) });
+	await deliverHello(bridge, back, [tab({ tabId: 1, groupId: 77 })], 0);
+	expect(back.rpcs("group").map(rpc => rpc.tabIds)).toEqual([[1]]);
+	await ackEach(bridge, back, "group", { grouped: { "1": 601 } });
+});
