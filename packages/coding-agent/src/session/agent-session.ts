@@ -1061,10 +1061,15 @@ interface QueuedMessageCohort {
 	withheld?: true;
 }
 
-/** A refresh keeps queue custody, but records a refusal into the run that requested that refresh. */
+/**
+ * A refresh keeps queue custody, but records a refusal into the run that requested that refresh. The preparation puts
+ * its own record of memory's refusal on its owner (`memoryRefusals`), so a caller that rolls the preparation back
+ * reads that same record.
+ */
 interface AgentStartPreparationOwner {
 	readonly cohort?: QueuedMessageCohort;
 	readonly onMemoryRefusal?: (error: unknown) => void;
+	memoryRefusals?: Pick<DispatchRefusalRecord, "refusal">;
 }
 
 type AgentRunStopState = {
@@ -1104,6 +1109,11 @@ type AgentRunStopState = {
 
 function firstRunRefusal(stopState: AgentRunStopState): AgentRunRefusal["refusal"] {
 	return stopState.dispatchRefusals?.refusal ?? stopState.usagePreflightDenial?.refusal;
+}
+
+/** A failed rollback step of a preparation whose refusal was accepted: logged as its raw value, never thrown. */
+function logRefusedRollbackFailure(error: unknown): void {
+	logger.warn("Refused preparation's rollback step failed", { error });
 }
 
 /** How a settle describes what happens next; see {@link AgentSession} `#settleAgentEnd`. */
@@ -8340,7 +8350,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async #admitModelCall(signal: AbortSignal | undefined, context: AgentContext): Promise<void> {
 		// The run's records, taken before anything awaits: the wake preparation's memory refusal and the usage check's
-		// denial below end this run's request.
+		// denial below end this run's request. A wake rollback reads that run's refusal from its state.
+		const runStopState = this.#liveRunStopState();
 		const onMemoryRefusal = this.#runRecorder("dispatchRefusals");
 		const onUsageDenial = this.#runRecorder("usagePreflightDenial");
 		if (this.#pendingWithdrawnBatchRestore) {
@@ -8413,8 +8424,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						}
 					} catch (error) {
 						// A wake that throws or aborts leaves nothing it set itself behind: a handler's model switch,
-						// thinking level and retry-fallback change are rolled back, as for a queued batch.
-						if (!this.#isDisposed) await this.#rollBackPreparation(rollback);
+						// thinking level and retry-fallback change are rolled back, as for a queued batch. A run that
+						// accepted a refusal ends on it, so a failed rollback step is logged and the later steps still run.
+						if (!this.#isDisposed) {
+							const refused = runStopState !== undefined && firstRunRefusal(runStopState) !== undefined;
+							await this.#rollBackPreparation(rollback, refused ? logRefusedRollbackFailure : undefined);
+						}
 						throw error;
 					}
 				}
@@ -13811,6 +13826,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				"",
 				signal,
 				true,
+				owner,
 			);
 		}
 		const staging = userMessages.some(message => queuedInputTag(message) !== undefined)
@@ -13861,6 +13877,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			taggedText ? nativeText.join("\n\n") : promptText,
 			signal,
 			false,
+			owner,
 			taggedText,
 		);
 	};
@@ -13869,13 +13886,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Drain any withdrawn batch's deferred model undo before starting the next batch's preparation, then run
 	 * preparation and finish it on delivery: apply `chillax` (untagged chillax applies on dequeue; for tagged input,
 	 * only its own provider request can apply it), and roll back what the preparation changed itself (model,
-	 * retry-fallback state, thinking level) if the batch is withdrawn or throws.
+	 * retry-fallback state, thinking level) if the batch is withdrawn or throws. `owner` is the preparation's owner:
+	 * a preparation that throws after memory's refusal of it fails with that refusal, whatever its rollback meets.
 	 */
 	async #prepareAndCommitQueuedBatch(
 		startPreparation: () => Promise<QueuedMessagePreparation>,
 		promptText: string,
 		signal: AbortSignal,
 		agentOnly: boolean,
+		owner: AgentStartPreparationOwner,
 		taggedText?: ReadonlyMap<AgentMessage, string>,
 	): Promise<QueuedMessagePreparation> {
 		if (this.#pendingWithdrawnBatchRestore) {
@@ -13905,6 +13924,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} catch (error) {
 			this.#usagePreflightReadyForNextModelCall = false;
 			this.#usagePreflightReadyModel = undefined;
+			// The preparation's own record of memory's refusal, which its owner carries. A refused batch's rollback logs
+			// each failed step and runs the steps after it, and the batch fails with the refusal itself.
+			const refused = owner.memoryRefusals?.refusal;
+			if (refused !== undefined) {
+				await this.#rollBackPreparation(rollback, logRefusedRollbackFailure);
+				throw refused.error;
+			}
 			await this.#rollBackPreparation(rollback);
 			throw error;
 		}
@@ -13979,9 +14005,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Undoes what a withdrawn or failed preparation changed itself. It writes a value back only if every write to that
 	 * value since the preparation began was the preparation's own (its handlers, its commit and its undo), checked with
-	 * no await between the check and the write.
+	 * no await between the check and the write. A step that fails rejects the rollback, unless `onFailure` is given:
+	 * then the failure goes to it, and the steps after that one still run.
 	 */
-	async #rollBackPreparation(rollback: PreparationRollback): Promise<void> {
+	async #rollBackPreparation(rollback: PreparationRollback, onFailure?: (error: unknown) => void): Promise<void> {
 		const model = rollback.model;
 		if (
 			model &&
@@ -13991,18 +14018,33 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		) {
 			// The undo's writes are the preparation's own. Its model write follows an await of the model's metadata:
 			// `isCurrent` checks the model again after that await, with no await before the write.
-			await preparationWriteScope.run(rollback.writes, () =>
-				this.#models.setModel(model, "default", {
-					persist: false,
-					isCurrent: () => !this.#isDisposed && this.#preparationOwns(rollback, "model"),
-				}),
-			);
+			try {
+				await preparationWriteScope.run(rollback.writes, () =>
+					this.#models.setModel(model, "default", {
+						persist: false,
+						isCurrent: () => !this.#isDisposed && this.#preparationOwns(rollback, "model"),
+					}),
+				);
+			} catch (error) {
+				if (!onFailure) throw error;
+				onFailure(error);
+			}
 		}
 		// Checked after the undo, with no await before the write.
-		if (this.#preparationOwns(rollback, "retryFallback")) {
-			this.#recovery.restoreRetryFallbackState(rollback.retryFallback);
+		try {
+			if (this.#preparationOwns(rollback, "retryFallback")) {
+				this.#recovery.restoreRetryFallbackState(rollback.retryFallback);
+			}
+		} catch (error) {
+			if (!onFailure) throw error;
+			onFailure(error);
 		}
-		if (this.#preparationOwns(rollback, "thinking")) this.#models.restoreThinkingState(rollback.thinking);
+		try {
+			if (this.#preparationOwns(rollback, "thinking")) this.#models.restoreThinkingState(rollback.thinking);
+		} catch (error) {
+			if (!onFailure) throw error;
+			onFailure(error);
+		}
 	}
 
 	/**
@@ -14325,11 +14367,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// no cancellation came first (a cancelled or superseded one refuses nothing). The refusal is propagated as it is
 		// accepted, never later in a catch: the caller hears of it (a live run's record, and the batch's withholding) and
 		// a refused queued delivery blocks the settle drain, before anything awaits, so an explicit request after the
-		// refusal is not undone by this preparation's unwinding.
+		// refusal is not undone by this preparation's unwinding. The owner keeps this record, for its caller's rollback.
 		const memoryRefusals = recordDispatchRefusal(signal, error => {
 			if (owner?.cohort) this.#withholdRefusedBatch(owner.cohort);
 			owner?.onMemoryRefusal?.(error);
 		});
+		if (owner) owner.memoryRefusals = memoryRefusals;
 		const acceptMemoryRefusal = (error: unknown): void => {
 			if (isCurrent()) memoryRefusals.refuse(error);
 		};

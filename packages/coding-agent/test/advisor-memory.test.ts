@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { Agent, type AgentMessage, type StreamFn } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage, type StreamFn, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { type CompactionResult, shouldUseAnthropicNativeCompaction } from "@oh-my-pi/pi-agent-core/compaction";
 import { agentPauseGate } from "@oh-my-pi/pi-agent-core/pause";
 import {
@@ -10,6 +10,7 @@ import {
 	type DispatchHold,
 	type LiveSteerClaim,
 	type Model,
+	type ModelUsageHealth,
 	type SimpleStreamOptions,
 	streamSimple,
 } from "@oh-my-pi/pi-ai";
@@ -2251,6 +2252,228 @@ describe("advisor memory context", () => {
 			}
 		},
 	);
+
+	/** Sonnet is in reserve, so the usage check serves its turns on Haiku, its fallback. */
+	const RESERVE_MODEL = "claude-sonnet-4-5";
+	/** The model a preparation below switches to. */
+	const SWITCH_TARGET = "claude-opus-4-5";
+
+	/**
+	 * A session whose first turn the usage check sent to Haiku, Sonnet's fallback, where its one request failed: the
+	 * retry-fallback state stays armed with no turn served, so `servingModel` reads it. The thinking level is high. Then
+	 * the first `before_agent_start` handler of a `reason` preparation switches the requested model to Opus, the thinking
+	 * level to low and the active tools, which makes the base its attempt prepared from stale. With `refuse`, it then
+	 * clears memory with the repair failing, so the next attempt's memory check refuses the preparation. From then on
+	 * Sonnet's metadata fails to load, so the rollback's model undo throws `undoFailure`.
+	 */
+	async function createSwitchingPreparationSession(reason: "prompt" | "wake", refuse: boolean) {
+		useOwnCredentials();
+		vi.spyOn(authStorage.health, "model").mockImplementation(async (_provider, opts) => {
+			const state = opts?.modelId === RESERVE_MODEL ? "reserve" : "healthy";
+			const report: ModelUsageHealth = {
+				state,
+				accounts: [
+					{
+						credentialId: 1,
+						credentialType: "api_key",
+						selected: true,
+						state,
+						remainingFraction: state === "reserve" ? 0.05 : 0.8,
+					},
+				],
+			};
+			return report;
+		});
+		const refusals = recordMemoryRefusals();
+		const repair = failingRepair("socket hang up");
+		let firstTurn = true;
+		const requests = captureMemoryRequests({
+			respond: async () => {
+				if (!firstTurn) return undefined;
+				firstTurn = false;
+				return { stopReason: "error", errorMessage: "The fallback's first request failed." };
+			},
+		});
+		vi.spyOn(localBackend, "start").mockImplementation(() => {});
+		const live: { session?: AgentSession } = {};
+		const handler = { armed: false, ran: false };
+		const switching: ExtensionFactory = pi => {
+			pi.on("before_agent_start", async event => {
+				const advised = live.session;
+				if (handler.armed && !handler.ran && advised && event.reason === reason) {
+					handler.ran = true;
+					const target = advised.modelRegistry.find("anthropic", SWITCH_TARGET);
+					if (!target) throw new Error(`Expected anthropic/${SWITCH_TARGET}`);
+					await advised.setModel(target);
+					advised.setThinkingLevel(ThinkingLevel.Low);
+					await advised.setActiveToolsByName(["read"]);
+					if (refuse) {
+						await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+						repair.failing = true;
+					}
+				}
+				return { systemPrompt: [...event.systemPrompt, "Guidance of the switching preparation."] };
+			});
+		};
+		const advised = await createAdvisedSession(
+			"local",
+			SessionManager.inMemory(tempDir.path()),
+			undefined,
+			{
+				"retry.enabled": false,
+				"retry.modelFallback": true,
+				"retry.usageAwareFallback": true,
+				"retry.usageReservePolicy": "auto",
+				"retry.fallbackChains": { [`anthropic/${RESERVE_MODEL}`]: ["anthropic/claude-haiku-4-5"] },
+			},
+			[switching],
+		);
+		session = advised;
+		live.session = advised;
+		advised.setAdvisorEnabled(false);
+		advised.setThinkingLevel(ThinkingLevel.High);
+		await outcomeOf(advised.prompt("First turn."));
+		await advised.waitForIdle();
+		// Precondition: the first turn went out on the fallback and failed, so the session reads as fallback-routed.
+		expect({ requests: requests.length, fallback: advised.servingModel?.isFallback }).toEqual({
+			requests: 1,
+			fallback: true,
+		});
+		const undoFailure = new Error("Sonnet's metadata is unavailable");
+		const registry = advised.modelRegistry;
+		const refresh = registry.refreshSelectedModelMetadata.bind(registry);
+		vi.spyOn(registry, "refreshSelectedModelMetadata").mockImplementation(async model => {
+			if (handler.ran && model.id === RESERVE_MODEL) throw undoFailure;
+			return refresh(model);
+		});
+		const warn = vi.spyOn(logger, "warn");
+		handler.armed = true;
+		return { advised, requests, refusals, repair, handler, undoFailure, warn };
+	}
+
+	/**
+	 * Queues a steer with the session's idle drain held, and prepares it as a run's dequeue does, before any run starts.
+	 * Returns what the preparation threw, and the release of the held drain.
+	 */
+	async function prepareSteerBeforeAnyRun(advised: AgentSession): Promise<{ thrown: unknown; release: () => void }> {
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const continueAgent = advised.agent.continue.bind(advised.agent);
+		vi.spyOn(advised.agent, "continue").mockImplementation(async (...args) => {
+			started.resolve();
+			await release.promise;
+			return continueAgent(...args);
+		});
+		try {
+			await advised.steer("Steer whose preparation switches the model.");
+			await started.promise;
+			const prepare = advised.agent.prepareQueuedMessages;
+			if (!prepare) throw new Error("Expected queued preparation");
+			const batch = [...advised.agent.peekSteeringQueue()];
+			const thrown = await outcomeOf(Promise.resolve(prepare(batch, new AbortController().signal, "steering")));
+			return { thrown, release: release.resolve };
+		} catch (error) {
+			release.resolve();
+			throw error;
+		}
+	}
+
+	// A queued steer whose preparation switched the model, the thinking level and the retry-fallback state, and which
+	// memory then refused before any run started, fails with that refusal even when the model undo of its rollback
+	// fails: the undo's failure is logged as it is, and the thinking level and retry-fallback state still come back.
+	// The model stays where the failed undo left it, and the next request works. Failure mode: the undo's failure
+	// replaces the refusal, which no run records, and the restorations after the undo are skipped.
+	it("fails a queued batch memory refused after its model switch with the refusal when its model undo fails", async () => {
+		tempDir = TempDir.createSync("@pi-memory-refused-batch-rollback-");
+		const { advised, requests, refusals, repair, handler, undoFailure, warn } =
+			await createSwitchingPreparationSession("prompt", true);
+		const { thrown, release } = await prepareSteerBeforeAnyRun(advised);
+		try {
+			expect({ switched: handler.ran, refusals: refusals.length, requests: requests.length }).toEqual({
+				switched: true,
+				refusals: 1,
+				requests: 1,
+			});
+			expect(thrown).toBe(refusals[0]);
+			expect({
+				undoLogged: warn.mock.calls.some(([, context]) => context?.error === undoFailure),
+				thinking: advised.thinkingLevel,
+				fallback: advised.servingModel?.isFallback,
+				model: advised.model?.id,
+				requestedModel: advised.requestedModel?.id,
+			}).toEqual({
+				undoLogged: true,
+				thinking: ThinkingLevel.High,
+				fallback: true,
+				model: SWITCH_TARGET,
+				requestedModel: SWITCH_TARGET,
+			});
+		} finally {
+			repair.failing = false;
+			release();
+		}
+		await advised.waitForIdle();
+		await expectUsableAfter(advised, requests, "Later prompt after the refused batch.");
+	});
+
+	// Control: a queued preparation that fails for another reason, after the same switch, still fails with what its
+	// failed rollback throws, as before.
+	it("keeps an ordinary queued preparation failure's failed model undo as the batch's failure (control)", async () => {
+		tempDir = TempDir.createSync("@pi-memory-failed-batch-rollback-");
+		const { advised, handler, undoFailure } = await createSwitchingPreparationSession("prompt", false);
+		const runner = advised.extensionRunner;
+		if (!runner) throw new Error("Expected the session's extension runner");
+		const emit = runner.emitBeforeAgentStart.bind(runner);
+		const failing = vi.spyOn(runner, "emitBeforeAgentStart").mockImplementation(async (...args) => {
+			const result = await emit(...args);
+			if (handler.ran) throw new Error("Queued preparation failed after its handler");
+			return result;
+		});
+		const { thrown, release } = await prepareSteerBeforeAnyRun(advised);
+		try {
+			expect(handler.ran).toBe(true);
+			expect(thrown).toBe(undoFailure);
+		} finally {
+			failing.mockRestore();
+			release();
+		}
+		await advised.waitForIdle();
+	});
+
+	// A retry's wake whose preparation switched the model, the thinking level and the retry-fallback state, and which
+	// memory then refused for the run, ends that run on the refusal even when the model undo of its rollback fails: the
+	// undo's failure is logged as it is, and the thinking level and retry-fallback state still come back. The model
+	// stays where the failed undo left it, and the next request works. Failure mode: the undo's failure goes unlogged,
+	// and the restorations after the undo are skipped.
+	it("logs a refused wake's failed model undo and still restores its thinking level and retry-fallback state", async () => {
+		tempDir = TempDir.createSync("@pi-memory-refused-wake-rollback-");
+		const { advised, requests, refusals, repair, handler, undoFailure, warn } =
+			await createSwitchingPreparationSession("wake", true);
+		await outcomeOf(advised.retry());
+		await advised.waitForIdle();
+		expect({ switched: handler.ran, refusals: refusals.length, requests: requests.length }).toEqual({
+			switched: true,
+			refusals: 1,
+			requests: 1,
+		});
+		expect({
+			refusedTurn: isMemoryRefusal(advised.messages.at(-1)),
+			undoLogged: warn.mock.calls.some(([, context]) => context?.error === undoFailure),
+			thinking: advised.thinkingLevel,
+			fallback: advised.servingModel?.isFallback,
+			model: advised.model?.id,
+			requestedModel: advised.requestedModel?.id,
+		}).toEqual({
+			refusedTurn: true,
+			undoLogged: true,
+			thinking: ThinkingLevel.High,
+			fallback: true,
+			model: "claude-haiku-4-5",
+			requestedModel: SWITCH_TARGET,
+		});
+		repair.failing = false;
+		await expectUsableAfter(advised, requests, "Later prompt after the refused wake.");
+	});
 
 	// Usage denial before dequeue retains custody, but an unrelated wake may not deliver the denied batch.
 	it.each(["steer", "followUp"] as const)(
