@@ -294,7 +294,7 @@ describe("switchSession failure keeps the current session's lease", () => {
 
 		// The target's saved model cannot be restored and the session allows the fallback, so the switch goes on and
 		// reports the warning through `onModelFallback` just before it returns. A throw there rolls the switch back.
-		const target = await storeTargetSession(cwd, sessionDir, "missing-provider/missing-model");
+		const target = await storeTargetSession(cwd, sessionDir, "anthropic/missing-model");
 		const fallbackError = new Error("fallback report failed");
 		let warned = false;
 		let caught: unknown;

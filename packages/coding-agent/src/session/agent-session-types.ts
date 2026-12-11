@@ -916,7 +916,6 @@ export interface QueueSnapshot {
 /** A queued message the dequeue key took back, tagged with the queue it left so the editor can restore its delivery. */
 export type DequeuedMessage = RestoredQueuedMessage & { queue: "steering" | "followUp" };
 
-/** Options for the same ephemeral side turn used by /btw. */
 export interface SideConversationNotice {
 	/** The side turn this notice preceded: zero for the first question. */
 	turn: number;
@@ -932,6 +931,7 @@ export interface SideConversationNotices {
 	notices: SideConversationNotice[];
 }
 
+/** Options for the same ephemeral side turn used by /btw. */
 export interface EphemeralTurnOptions {
 	promptText: string;
 	/** Images sent with `promptText`, normalized for the model like a prompt's attachments. */

@@ -450,6 +450,14 @@ describe("SessionMaintenance.contextFitsModel", () => {
 			provider: sonnet.provider,
 			model: sonnet.id,
 			providerPayload: undefined,
+			usage: {
+				input: 1_000,
+				output: 10,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 1_010,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
 		};
 		const screenshots: AgentMessage = {
 			role: "user",

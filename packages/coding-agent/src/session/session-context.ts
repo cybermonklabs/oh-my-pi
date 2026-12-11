@@ -1023,8 +1023,9 @@ export function buildSessionContext(
 		// turns visible instead of showing only the summary and post-compaction.
 		if (!remoteReplacementHistory || options?.transcript) {
 			// Emit kept messages (before compaction, starting from firstKeptEntryId).
+			// A replay-through boundary bounds the kept region only for a native Anthropic summary.
 			const retainedStart =
-				options?.transcript && firstKeptIdx === -1
+				compaction.firstKeptEntryId === "" && !anthropicPayload
 					? compactionIdx
 					: compactionKeptStart(path, compaction, compactionIdx);
 			if (retainedStart < compactionIdx) {
