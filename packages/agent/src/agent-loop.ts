@@ -2140,7 +2140,23 @@ async function runLoopBody(
 							throw error;
 						}
 					}
-					await recordTurnInputs();
+					if (gateResult.requeueUndelivered && config.handoffUndeliveredQueuedMessages) {
+						// Nothing in the queue-owned part of this draft was sent. Keep its
+						// preparations with the delivery rather than publishing them here.
+						// Live steering at the front already reached the previous provider.
+						const queued = config.handoffUndeliveredQueuedMessages(turnMessages.slice(replay?.count ?? 0));
+						if (queued.length === 0) {
+							await recordTurnInputs();
+						} else {
+							const removed = new WeakSet(queued);
+							dropMessages(currentContext.messages, removed);
+							dropMessages(newMessages, removed);
+							const retained = turnMessages.filter(message => !removed.has(message));
+							await emitRecordOnly(retained, replacements ?? undefined);
+						}
+					} else {
+						await recordTurnInputs();
+					}
 					if (turnOpen) {
 						const stopMessage = createGateStopMessage(preparedProviderCall.model, gateResult.reason);
 						currentContext.messages.push(stopMessage);
@@ -2218,7 +2234,7 @@ async function runLoopBody(
 						() => {
 							if (staged || config.isUndeliveredQueuedMessage || settled) signal?.throwIfAborted();
 							if (
-								(settled && turnMessages.some(message => config.isInputSuppressed?.(message))) ||
+								turnMessages.some(message => config.isInputSuppressed?.(message)) ||
 								staged?.preparations.some(
 									preparation => !ownsInputPreparation(config, preparation, turnMessages, replacements),
 								)
@@ -2671,7 +2687,7 @@ async function runLoopBody(
 						if (message.role === "user") message.liveSteered = true;
 					}
 				}
-				if (liveReachedModel && config.prepareInputMessages) {
+				if (liveReachedModel) {
 					liveReplay = { count: liveAccepted.length, replacements: liveAcceptedReplacements };
 				}
 				liveAcceptedReplacements = undefined;

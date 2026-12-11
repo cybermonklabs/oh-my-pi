@@ -10692,10 +10692,8 @@ function gatewayModelsWithOpus48Yml(): string {
 	return `${gatewayModelsYml()}      - {id: ${MODEL_WITHOUT_PER_MESSAGE_EFFORT}, name: Claude Opus 4.8, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 128000, cost: {input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25}}\n`;
 }
 
-// A context handler's requested-model write cannot move sami's serving route within a run (7aa98165/ff99dfd9).
-// The call already being built keeps its model and settings together; a later call of the run keeps its route,
-// and the next run adopts the requested model and effort together.
-it("N3: a model and thinking change made in a context handler keeps the run's route and applies to the next run", async () => {
+// The call already being built keeps its model and settings together; the next turn runs on the selected model.
+it("N3: a context handler's model and thinking change applies at the next turn without changing the current request", async () => {
 	using dir = TempDir.createSync("@pi-prefix-causes-context-switch-");
 	await Bun.write(dir.join("models.yml"), gatewayModelsWithOpus48Yml());
 	const { requests, restore } = mockGatewayFetch(turn =>
@@ -10764,9 +10762,9 @@ it("N3: a model and thinking change made in a context handler keeps the run's ro
 	// The request the handler ran for stays on the initial model with the initial thinking settings.
 	expect(second?.model).toBe(MODEL_WITHOUT_PER_MESSAGE_EFFORT);
 	expectEachContinuesWithSettings([first!, second!]);
-	// The continuation stays on the run's route; only the following run installs the new model.
-	expect(third?.model).toBe(MODEL_WITHOUT_PER_MESSAGE_EFFORT);
-	expect(third).toHaveProperty("output_config.effort", "high");
+	// The next turn starts a new run on the requested model.
+	expect(third?.model).toBe("claude-opus-5-5");
+	expect(third).toHaveProperty("output_config.effort", "low");
 	expect(fourth?.model).toBe("claude-opus-5-5");
 	expect(fourth).toHaveProperty("output_config.effort", "low");
 }, 60_000);
