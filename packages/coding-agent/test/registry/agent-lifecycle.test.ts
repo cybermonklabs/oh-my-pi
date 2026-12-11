@@ -411,6 +411,42 @@ describe("AgentLifecycleManager", () => {
 		expect(onRelease).toHaveBeenCalledTimes(1);
 	});
 
+	it("uses prior then live-global TTL for an omitted scoped TTL, but keeps numeric scoped-host overrides", async () => {
+		vi.useFakeTimers();
+		const reviverFactory: PersistedSubagentReviverFactory = async () => async () => makeSessionStub().session;
+		coldFactory(reviverFactory, TTL * 5);
+		const cases = [
+			{ id: "Prior-Untimed", prior: 0, scoped: undefined },
+			{ id: "Prior-Timed", prior: TTL, scoped: undefined },
+			{ id: "Global-Timed", prior: undefined, scoped: undefined },
+			{ id: "Scoped-Untimed", prior: TTL, scoped: 0 },
+			{ id: "Scoped-Timed", prior: 0, scoped: TTL },
+		];
+		for (const { id, prior, scoped } of cases) {
+			const ref = prior === undefined ? sub(id) : registerIdleSub(id, makeSessionStub().session);
+			if (prior !== undefined) {
+				lifecycle.adopt(id, { idleTtlMs: prior }, ref);
+				await lifecycle.park(id);
+			}
+			await lifecycle.ensureLive(id, { reviverFactory, idleTtlMs: scoped });
+		}
+
+		vi.advanceTimersByTime(TTL);
+		await flushAsync();
+		for (const id of ["Prior-Timed", "Scoped-Timed"]) {
+			expect(registry.get(id)).toMatchObject({ status: "parked", session: null });
+		}
+		for (const id of ["Prior-Untimed", "Scoped-Untimed", "Global-Timed"]) {
+			expect(registry.get(id)?.status).toBe("idle");
+		}
+		vi.advanceTimersByTime(TTL * 4);
+		await flushAsync();
+		expect(registry.get("Global-Timed")).toMatchObject({ status: "parked", session: null });
+		for (const id of ["Prior-Untimed", "Scoped-Untimed"]) {
+			expect(registry.get(id)?.status).toBe("idle");
+		}
+	});
+
 	it("does not let one stuck adopted agent block sibling disposal", async () => {
 		const stuck = gatedSessionStub();
 		const sibling = makeSessionStub();

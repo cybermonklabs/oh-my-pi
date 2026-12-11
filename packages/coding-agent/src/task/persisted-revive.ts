@@ -59,7 +59,7 @@ import {
 	PerCallModelUnavailableError,
 	type PerCallModelGrants,
 } from "./model-approval";
-import { cfgTaskAgentAccountPools, cfgTaskAgentIdleTtlMs, taskEffortCeiling } from "./settings";
+import { cfgTaskAgentAccountPools, taskEffortCeiling } from "./settings";
 import type { AgentDefinition } from "./types";
 
 /**
@@ -147,8 +147,12 @@ export interface PersistedReviveSpec {
 	 * process-global factory (ACP). Crosses to a worker as a callback into main.
 	 */
 	readonly reviverFactory: PersistedSubagentReviverFactory;
-	/** Idle TTL for agents {@link reviverFactory} cold-revives through those actions. */
-	readonly agentIdleTtlMs: number;
+	/**
+	 * Idle TTL for agents {@link reviverFactory} cold-revives through those actions: the
+	 * session-scoped TTL {@link root} hands its descendants (ACP), read on main per revive.
+	 * `undefined` where a global factory is installed, so those revivals keep its live TTL.
+	 */
+	readonly agentIdleTtlMs: number | undefined;
 }
 
 /**
@@ -210,7 +214,6 @@ export function createPersistedSubagentReviverFactory(
 	// persisted children. Reuse this exact factory (anchored to the same
 	// ambient top-level `ctx` for every generation) so the whole persisted
 	// subtree stays cold-revivable, however deep.
-	const idleTtlMs = Math.trunc(Number(cfgTaskAgentIdleTtlMs.get(ctx.settings)) || 0);
 	const factory: PersistedSubagentReviverFactory = async ref => {
 		const sessionFile = ref.sessionFile;
 		if (!sessionFile) return undefined;
@@ -279,7 +282,7 @@ export function createPersistedSubagentReviverFactory(
 				subagentEventBus: ctx.subagentEventBus,
 				hostMcp: ctx.mcpManager ? { manager: ctx.mcpManager() } : undefined,
 				reviverFactory: factory,
-				agentIdleTtlMs: idleTtlMs,
+				agentIdleTtlMs: root.agentActionsScope?.idleTtlMs,
 			};
 			// Worker mode: a revival is placed like a fresh spawn (main thread or a worker).
 			const pool = subagentWorkerPool(ctx.settings);
