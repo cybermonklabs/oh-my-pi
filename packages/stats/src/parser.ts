@@ -14,9 +14,20 @@ import {
 	type Usage,
 } from "@oh-my-pi/pi-ai";
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
-import { getSessionsDir, isEnoent, readLines, stringifyDeepJson } from "@oh-my-pi/pi-utils";
+import { getSessionsDir, isEnoent, isRecord, readFileRange, readLines, stringifyDeepJson } from "@oh-my-pi/pi-utils";
+import {
+	applyEntryPatches,
+	type EntryPatch,
+	entryAcceptsPatch,
+	entryPatchesOf,
+	entryPatchMarkerAt,
+	entryPatchTargetId,
+	isEntryPatchRecord,
+	setPatchedFields,
+} from "@oh-my-pi/pi-utils/entry-patches";
 import type {
 	AgentType,
+	MessageErrorUpdate,
 	MessageStatsInput,
 	SessionEntry,
 	SessionMessageEntry,
@@ -575,7 +586,11 @@ function parseJsonLine(bytes: Uint8Array, start: number, end: number): SessionEn
 	}
 }
 
-function visitSessionEntriesLenient(bytes: Uint8Array, visit: (entry: SessionEntry) => void): number {
+/**
+ * Visit each well-formed entry of `bytes` with the offset of its line. Returns the bytes read: a last line
+ * without a newline counts only when it parses.
+ */
+function visitSessionEntriesLenient(bytes: Uint8Array, visit: (entry: SessionEntry, at: number) => void): number {
 	let cursor = 0;
 	let read = 0;
 
@@ -585,7 +600,7 @@ function visitSessionEntriesLenient(bytes: Uint8Array, visit: (entry: SessionEnt
 		const lineEnd = hasNewline ? newline : bytes.length;
 		const entry = parseJsonLine(bytes, cursor, lineEnd);
 		if (entry) {
-			visit(entry);
+			visit(entry, cursor);
 			read = hasNewline ? newline + 1 : lineEnd;
 		} else if (hasNewline) {
 			read = newline + 1;
@@ -598,11 +613,132 @@ function visitSessionEntriesLenient(bytes: Uint8Array, visit: (entry: SessionEnt
 	return read;
 }
 
-/** Parse every well-formed entry in a transcript buffer (malformed lines skipped). */
+/** Patches of a transcript's `entry_patch` records, by the id of the entry each names, in file order. */
+type EntryPatchesById = Map<string, EntryPatch[]>;
+
+/** The patches of `entry` when it is a well-formed `entry_patch` record. */
+function recordPatches(entry: SessionEntry): readonly EntryPatch[] {
+	if (!isEntryPatchRecord(entry)) return [];
+	return entryPatchesOf(entry) ?? [];
+}
+
+/** Parse only lines that hold a record's marker when collecting their patches. */
+function collectEntryPatches(bytes: Uint8Array): EntryPatchesById {
+	const byId: EntryPatchesById = new Map();
+	let at = entryPatchMarkerAt(bytes);
+	while (at !== -1) {
+		const newline = bytes.indexOf(LF, at);
+		const entry = parseJsonLine(bytes, bytes.lastIndexOf(LF, at) + 1, newline === -1 ? bytes.length : newline);
+		for (const patch of entry ? recordPatches(entry) : []) {
+			const held = byId.get(patch.entryId);
+			if (held) held.push(patch);
+			else byId.set(patch.entryId, [patch]);
+		}
+		at = newline === -1 ? -1 : entryPatchMarkerAt(bytes, newline + 1);
+	}
+	return byId;
+}
+
+/** Records target only the last entry with an id, as the shared replay helper does. */
+interface EntryPatches {
+	byId: EntryPatchesById;
+	targetAt: Map<string, number>;
+}
+
+const ID_KEY = Buffer.from('"id":');
+const QUOTE = 0x22;
+const BACKSLASH = 0x5c;
+const OPEN_BRACE = 0x7b;
+const OPEN_BRACKET = 0x5b;
+
+/** Skip a line only when its first id key is top-level and its plain string value is not a target. */
+function mayNameTarget(text: Buffer, start: number, key: number, end: number, byId: EntryPatchesById): boolean {
+	if (text[start] !== OPEN_BRACE) return true;
+	for (let at = start + 1; at < key; at++) if (text[at] === OPEN_BRACE || text[at] === OPEN_BRACKET) return true;
+	let value = key + ID_KEY.length;
+	while (value < end && (text[value] === 0x20 || text[value] === 0x09)) value++;
+	if (text[value] !== QUOTE) return true;
+	const close = text.indexOf(QUOTE, value + 1);
+	if (close === -1 || close >= end || text.subarray(value + 1, close).indexOf(BACKSLASH) !== -1) return true;
+	return byId.has(text.toString("utf8", value + 1, close));
+}
+
+/** Locate targets without parsing ordinary message bodies a second time. */
+function entryPatches(bytes: Uint8Array, byId: EntryPatchesById): EntryPatches {
+	const targetAt = new Map<string, number>();
+	if (byId.size === 0) return { byId, targetAt };
+	const text = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	let key = text.indexOf(ID_KEY);
+	while (key !== -1) {
+		const start = text.lastIndexOf(LF, key) + 1;
+		const newline = text.indexOf(LF, key);
+		const end = newline === -1 ? text.length : newline;
+		if (mayNameTarget(text, start, key, end, byId)) {
+			const entry = parseJsonLine(text, start, end);
+			const id = entry ? entryPatchTargetId(entry) : undefined;
+			if (id !== undefined && byId.has(id)) targetAt.set(id, start);
+		}
+		key = newline === -1 ? -1 : text.indexOf(ID_KEY, newline + 1);
+	}
+	return { byId, targetAt };
+}
+
+/** Apply accepted patches in file order, so the newest value of a field wins. */
+function setFieldsOf(entry: SessionEntry, patches: readonly EntryPatch[]): void {
+	for (const patch of patches) if (entryAcceptsPatch(entry, patch)) setPatchedFields(entry, patch);
+}
+
+/** Patch only the last entry with its id; `at` is relative to the bytes the patches were collected from. */
+function patchEntry(entry: SessionEntry, patches: EntryPatches, at: number): string | undefined {
+	if (patches.byId.size === 0) return undefined;
+	const id = entryPatchTargetId(entry);
+	const held = id === undefined ? undefined : patches.byId.get(id);
+	if (!held) return undefined;
+	const target = patches.targetAt.get(id!);
+	if (target !== undefined && target !== at) return undefined;
+	setFieldsOf(entry, held);
+	return id;
+}
+
+/** Message content and snapcompact token counts contribute patched fields to stored rows. */
+function setsStoredField(patch: EntryPatch): boolean {
+	return patch.message?.content !== undefined || patch.entry?.tokensAfter !== undefined;
+}
+
+function storedFieldTargets(byId: EntryPatchesById): string[] {
+	const ids: string[] = [];
+	for (const [id, held] of byId) if (held.some(setsStoredField)) ids.push(id);
+	return ids;
+}
+
+/** Remove records and reconnect their children as if the patched fields had been written inline. */
+function withoutEntryPatchRecords(entries: readonly SessionEntry[]): SessionEntry[] {
+	const recordParents = new Map<string, string | null>();
+	const kept: SessionEntry[] = [];
+	for (const entry of entries) {
+		if (!isEntryPatchRecord(entry)) kept.push(entry);
+		else if (typeof entry.id === "string")
+			recordParents.set(entry.id, "parentId" in entry && typeof entry.parentId === "string" ? entry.parentId : null);
+	}
+	if (recordParents.size === 0) return kept;
+	for (const entry of kept) {
+		if (!("parentId" in entry) || typeof entry.parentId !== "string") continue;
+		let parentId: string | null = entry.parentId;
+		// Back-to-back passes chain their records; the hop bound stops a cycle.
+		for (let hops = 0; parentId !== null && recordParents.has(parentId) && hops < recordParents.size; hops++) {
+			parentId = recordParents.get(parentId) ?? null;
+		}
+		entry.parentId = parentId;
+	}
+	return kept;
+}
+
+/** Parse entries with their records' fields applied, omitting the records themselves. */
 export function parseAllSessionEntries(bytes: Uint8Array): SessionEntry[] {
 	const entries: SessionEntry[] = [];
 	visitSessionEntriesLenient(bytes, entry => entries.push(entry));
-	return entries;
+	applyEntryPatches(entries);
+	return withoutEntryPatchRecords(entries);
 }
 
 /**
@@ -616,29 +752,76 @@ function startsNewRequest(entry: SessionEntry): boolean {
 	return entry.attribution === "user" && (entry.customType === "skill-prompt" || entry.customType === "collab-prompt");
 }
 
+/** The details kind written by the session manager's durable discard operation. */
+const DISCARDED_ENTRY_BRANCH = "discarded-entry-branch";
+
+interface DiscardMarker {
+	discardedEntryId: string;
+	/** A retry cap can set the error after the assistant message was written. */
+	errorMessage?: string;
+}
+
+function discardMarker(entry: SessionEntry): DiscardMarker | undefined {
+	if (entry.type !== "branch_summary" || !("details" in entry)) return undefined;
+	const { details } = entry;
+	if (!isRecord(details) || details.kind !== DISCARDED_ENTRY_BRANCH) return undefined;
+	if (typeof details.discardedEntryId !== "string") return undefined;
+	return {
+		discardedEntryId: details.discardedEntryId,
+		errorMessage: typeof details.errorMessage === "string" ? details.errorMessage : undefined,
+	};
+}
+
+/** The final error a discard marker records for its assistant message's request row. */
+function messageErrorUpdate(sessionFile: string, entry: SessionEntry): MessageErrorUpdate | undefined {
+	const marker = discardMarker(entry);
+	if (marker?.errorMessage === undefined) return undefined;
+	return { sessionFile, entryId: marker.discardedEntryId, errorMessage: marker.errorMessage };
+}
+
+/** The latest reply link, which a later discard marker can retract. */
+export interface ReplyLink {
+	reply: string;
+	user: string;
+}
+
+interface ReplyChange {
+	user: string;
+	linked: boolean;
+}
+
 /**
- * Links each user message to its reply across tail reads. The agent writes non-message entries (the system-prompt
- * digest, extension notices, side-model usage, title changes) between a user message and its reply, so the reply is
- * the first assistant message descending from the user message through such entries. Another message or a new
- * request on the way ends that branch only; a sibling branch can still carry the reply.
+ * Track replies through non-message entries across tail reads. A discard marker retracts the latest
+ * reply's link so its retry can answer the prompt. Sibling branches can still carry a waiting reply.
  */
 class ReplyTracker {
-	/** User messages still awaiting a reply and the non-message entries beneath them, each to its user message. */
 	readonly #waiting: Map<string, string>;
+	#latest: ReplyLink | undefined;
 
-	constructor(waiting?: Record<string, string>) {
-		this.#waiting = new Map(waiting ? Object.entries(waiting) : undefined);
+	constructor(state?: Pick<SessionParserState, "pendingReplies" | "replyLink">) {
+		this.#waiting = new Map(state?.pendingReplies ? Object.entries(state.pendingReplies) : undefined);
+		this.#latest = state?.replyLink;
 	}
 
-	get state(): Record<string, string> {
+	get pendingReplies(): Record<string, string> {
 		return Object.fromEntries(this.#waiting);
 	}
 
-	/** The user message `entry` answers, if `entry` is an assistant message descending from it through non-message entries. */
-	visit(entry: SessionEntry): string | undefined {
+	get replyLink(): ReplyLink | undefined {
+		return this.#latest;
+	}
+
+	visit(entry: SessionEntry): ReplyChange | undefined {
 		if (isUserMessage(entry)) {
 			this.#waiting.set(entry.id, entry.id);
 			return undefined;
+		}
+		const latest = this.#latest;
+		if (latest && discardMarker(entry)?.discardedEntryId === latest.reply) {
+			this.#latest = undefined;
+			this.#waiting.set(latest.user, latest.user);
+			if ("id" in entry && typeof entry.id === "string") this.#waiting.set(entry.id, latest.user);
+			return { user: latest.user, linked: false };
 		}
 		const parentId = "parentId" in entry ? entry.parentId : undefined;
 		const user = typeof parentId === "string" ? this.#waiting.get(parentId) : undefined;
@@ -647,7 +830,8 @@ class ReplyTracker {
 			for (const [waitingId, waitingUser] of this.#waiting) {
 				if (waitingUser === user) this.#waiting.delete(waitingId);
 			}
-			return user;
+			this.#latest = { reply: entry.id, user };
+			return { user, linked: true };
 		}
 		if (entry.type !== "message" && !startsNewRequest(entry) && "id" in entry && typeof entry.id === "string") {
 			this.#waiting.set(entry.id, user);
@@ -656,19 +840,33 @@ class ReplyTracker {
 	}
 }
 
-/** Rebuild the cursor state of `bytes` (a transcript prefix): the last service tier, the awaited replies and the Spotlight state. */
+/** A link or a null model/provider pair retracting one. */
+function userLinkUpdate(sessionFile: string, entry: SessionEntry, change: ReplyChange): UserMessageLink | undefined {
+	if (!change.linked) return { sessionFile, entryId: change.user, model: null, provider: null };
+	if (!isAssistantMessage(entry)) return undefined;
+	const message = entry.message;
+	if (message.role !== "assistant" || !message.model || !message.provider) return undefined;
+	return { sessionFile, entryId: change.user, model: message.model, provider: message.provider };
+}
+
+/** Rebuild prefix state with patched fields, reporting reply changes and discarded-message errors. */
 function scanPrefixState(
 	bytes: Uint8Array,
 	spotlight: SpotlightCollector,
+	patches: EntryPatches,
 	replies: ReplyTracker,
 	inherited: InheritedPrefix,
+	onEntry: (entry: SessionEntry, change: ReplyChange | undefined) => void,
 ): ServiceTierByFamily | undefined {
 	let currentServiceTier: ServiceTierByFamily | undefined;
-	visitSessionEntriesLenient(bytes, entry => {
-		replies.visit(entry);
+	visitSessionEntriesLenient(bytes, (entry, at) => {
+		onEntry(entry, replies.visit(entry));
 		const inheritedEntry = inherited.visit(entry);
 		if (isServiceTierChange(entry)) currentServiceTier = coerceServiceTierByFamily(entry.serviceTier);
-		else spotlight.visit(entry, inheritedEntry);
+		else if (!isEntryPatchRecord(entry)) {
+			patchEntry(entry, patches, at);
+			spotlight.visit(entry, inheritedEntry);
+		}
 	});
 	return currentServiceTier;
 }
@@ -774,6 +972,12 @@ class InheritedPrefix {
 		return true;
 	}
 }
+/**
+ * Version 2 retracts discarded replies and replays legacy cursors' prefix links once, even for unchanged
+ * files. Keep cursor `version` at 1 so an older running stats process does not reject it and reimport.
+ */
+export const REPLY_VERSION = 2;
+
 export interface SessionParserState {
 	version: 1;
 	offset: number;
@@ -789,12 +993,20 @@ export interface SessionParserState {
 	spotlight?: SpotlightParserState;
 	/** Absent in cursors persisted before replies were tracked; such a cursor is rebuilt from the transcript prefix. */
 	pendingReplies?: Record<string, string>;
+	/** Latest link, which a discard marker can retract. */
+	replyLink?: ReplyLink;
+	/** Reply-link rules of the parser that wrote this cursor. */
+	replyVersion?: number;
+	/** Stored-field targets of earlier records; a later entry sharing an id requires a full derive. */
+	patchTargets?: string[];
 }
 
 export interface ParseSessionResult {
 	stats: MessageStatsInput[];
 	userStats: UserMessageStats[];
 	userLinks: UserMessageLink[];
+	/** Final errors of discarded messages, applied after the message rows. */
+	messageErrors: MessageErrorUpdate[];
 	toolCalls: ToolCallStats[];
 	toolResults: ToolResultLink[];
 	toolApprovals: ToolApprovalStats[];
@@ -807,19 +1019,6 @@ export interface ParseSessionResult {
 
 const CHECKPOINT_BYTES = 256;
 
-async function readCheckpoint(handle: fs.FileHandle, end: number): Promise<Uint8Array> {
-	// Positional reads keep the descriptor at zero for Bun.file(fd)'s subsequent tail read.
-	const start = Math.max(0, end - CHECKPOINT_BYTES);
-	const bytes = new Uint8Array(end - start);
-	let read = 0;
-	while (read < bytes.length) {
-		const result = await handle.read(bytes, read, bytes.length - read, start + read);
-		if (result.bytesRead === 0) break;
-		read += result.bytesRead;
-	}
-	return bytes.subarray(0, read);
-}
-
 /**
  * Whether `info` is still the file a cursor was taken from. The device number is deliberately not part of
  * this: ZFS and others renumber it across mounts and reboots while the transcript stays intact; `ino` +
@@ -829,53 +1028,86 @@ export function matchesSessionFile(state: SessionParserState, info: nodeFs.Stats
 	return state.ino === info.ino && state.birthtimeMs === info.birthtimeMs;
 }
 
-/** Offset-only callers reconstruct service-tier state once; persisted cursors read only the appended tail. */
-export async function parseSessionFile(
+/** Rows and cursor state derived without retaining transcript message bodies. */
+interface DerivedRows {
+	stats: MessageStatsInput[];
+	userStats: UserMessageStats[];
+	userLinks: UserMessageLink[];
+	messageErrors: MessageErrorUpdate[];
+	toolCalls: ToolCallStats[];
+	toolResults: ToolResultLink[];
+	toolApprovals: ToolApprovalStats[];
+	snapcompactCompactions: SnapcompactCompactionStats[];
+	serviceTier: ServiceTierByFamily | undefined;
+	read: number;
+	patched: Set<string>;
+	targetArrived: boolean;
+}
+
+const NO_TARGETS: ReadonlySet<string> = new Set();
+
+/** Derive rows with patches applied, preserving the state left by the preceding entries. */
+function deriveRows(
+	bytes: Uint8Array,
+	offset: number,
 	sessionPath: string,
-	fromOffset = 0,
-	state?: SessionParserState,
-	replay = false,
-): Promise<ParseSessionResult> {
-	let bytes: Uint8Array;
-	let start = fromOffset;
-	let reset = false;
-	let currentServiceTier: ServiceTierByFamily | undefined;
-	let info: nodeFs.Stats;
-	let checkpoint: string;
-	let read: number;
+	serviceTier: ServiceTierByFamily | undefined,
+	spotlight: SpotlightCollector,
+	patches: EntryPatches,
+	replies: ReplyTracker,
+	inherited: InheritedPrefix,
+	targets: ReadonlySet<string>,
+): DerivedRows {
 	const folder = extractFolderFromPath(sessionPath);
 	const agentType = classifyAgentType(sessionPath);
-	const stats: MessageStatsInput[] = [];
-	const userStats: UserMessageStats[] = [];
-	const userLinks: UserMessageLink[] = [];
-	const toolCalls: ToolCallStats[] = [];
-	const toolResults: ToolResultLink[] = [];
+	const rows: DerivedRows = {
+		stats: [],
+		userStats: [],
+		userLinks: [],
+		messageErrors: [],
+		toolCalls: [],
+		toolResults: [],
+		toolApprovals: [],
+		snapcompactCompactions: [],
+		serviceTier,
+		read: 0,
+		patched: new Set(),
+		targetArrived: false,
+	};
 	const approvalsById = new Map<string, ToolApprovalStats>();
-	const snapcompactCompactions: SnapcompactCompactionStats[] = [];
-	// First call per id: the row `INSERT OR IGNORE` keeps, so it can be written with its result.
+	// First call per id: the row INSERT OR IGNORE keeps, so it can be written with its result.
 	const callsById = new Map<string, ToolCallStats>();
-	let spotlight = new SpotlightCollector(sessionPath, folder, emptySpotlightState());
-	let replies = new ReplyTracker();
-	let inherited = new InheritedPrefix();
-
-	// Reduce each entry immediately so full replays do not retain tool-output/message bodies.
-	const visit = (entry: SessionEntry): void => {
-		const answered = replies.visit(entry);
-		// The parent's copied calls bill to the parent, whichever transcript syncs first.
+	rows.read = visitSessionEntriesLenient(bytes, (entry, at) => {
+		if (targets.size > 0 && !rows.targetArrived) {
+			const id = entryPatchTargetId(entry);
+			rows.targetArrived = id !== undefined && targets.has(id);
+		}
+		const reply = replies.visit(entry);
 		const inheritedCall = inherited.visit(entry);
+		// Copied prompts and requests belong to the parent, regardless of sync order.
+		if (!inheritedCall) {
+			if (reply) {
+				const link = userLinkUpdate(sessionPath, entry, reply);
+				if (link) rows.userLinks.push(link);
+			}
+			const error = messageErrorUpdate(sessionPath, entry);
+			if (error) rows.messageErrors.push(error);
+		}
+		if (isEntryPatchRecord(entry)) return;
+		const patched = patchEntry(entry, patches, offset + at);
+		if (patched !== undefined) rows.patched.add(patched);
 		spotlight.visit(entry, inheritedCall);
 		if (isServiceTierChange(entry)) {
-			currentServiceTier = coerceServiceTierByFamily(entry.serviceTier);
+			rows.serviceTier = coerceServiceTierByFamily(entry.serviceTier);
 			return;
 		}
 		const compaction = extractSnapcompactCompaction(sessionPath, folder, entry);
 		if (compaction) {
-			snapcompactCompactions.push(compaction);
+			rows.snapcompactCompactions.push(compaction);
 			return;
 		}
 		const approval = extractToolApproval(sessionPath, folder, entry);
 		if (approval) {
-			// Approvals of copied calls are the parent's, like the calls they gate.
 			if (inheritedCall) return;
 			const existing = approvalsById.get(approval.toolCallId);
 			if (existing) {
@@ -892,16 +1124,15 @@ export async function parseSessionFile(
 			return;
 		}
 		if (isUserMessage(entry)) {
-			// A copied prompt is the parent's: owning its row would leave the parent's reply link nothing to fill.
 			if (inheritedCall) return;
 			const userMsg = extractUserStats(sessionPath, folder, entry);
-			if (userMsg) userStats.push(userMsg);
+			if (userMsg) rows.userStats.push(userMsg);
 			return;
 		}
 		if (isToolResultMessage(entry)) {
 			const link = extractToolResultLink(sessionPath, entry);
 			if (!link) return;
-			toolResults.push(link);
+			rows.toolResults.push(link);
 			const call = callsById.get(link.toolCallId);
 			if (call && call.resultChars === undefined) {
 				call.resultChars = link.resultChars;
@@ -911,38 +1142,47 @@ export async function parseSessionFile(
 		}
 		if (isModelUsage(entry)) {
 			const modelUsageStats = inheritedCall ? null : extractModelUsageStats(sessionPath, folder, entry, agentType);
-			if (modelUsageStats) stats.push(modelUsageStats);
+			if (modelUsageStats) rows.stats.push(modelUsageStats);
 			return;
 		}
 		if (isAssistantMessage(entry)) {
-			const msgStats = inheritedCall
-				? null
-				: extractStats(sessionPath, folder, entry, currentServiceTier, agentType);
-			if (msgStats) stats.push(msgStats);
-			// The copied calls are the parent's too, joined to its request rows by entry id.
+			const msgStats = inheritedCall ? null : extractStats(sessionPath, folder, entry, rows.serviceTier, agentType);
+			if (msgStats) rows.stats.push(msgStats);
 			if (inheritedCall) return;
 			for (const call of extractToolCalls(sessionPath, folder, entry, agentType)) {
-				toolCalls.push(call);
+				rows.toolCalls.push(call);
 				if (!callsById.has(call.toolCallId)) callsById.set(call.toolCallId, call);
 			}
-			// Persist links even when the user entry was ingested in an earlier tail read.
-			const msg = entry.message;
-			if (answered && msg.role === "assistant" && msg.model && msg.provider) {
-				userLinks.push({
-					sessionFile: sessionPath,
-					entryId: answered,
-					model: msg.model,
-					provider: msg.provider,
-				});
-			}
 		}
-	};
+	});
+	rows.toolApprovals = [...approvalsById.values()];
+	return rows;
+}
 
+/**
+ * Persisted cursors read only the appended tail. A record targeting stored rows, or a later entry with an
+ * earlier record's target id, derives the whole transcript again and replaces those rows. Offset-only and
+ * older-cursor reads rebuild prefix state, replaying discarded replies' retractions and final errors.
+ */
+export async function parseSessionFile(
+	sessionPath: string,
+	fromOffset = 0,
+	state?: SessionParserState,
+	replay = false,
+): Promise<ParseSessionResult> {
+	let start = fromOffset;
+	let reset = false;
+	let info: nodeFs.Stats;
+	let checkpoint: string;
+	let rows: DerivedRows;
+	let patchTargets: string[];
+	let spotlight: SpotlightCollector;
+	let replies: ReplyTracker;
+	const folder = extractFolderFromPath(sessionPath);
 	try {
 		const handle = await fs.open(sessionPath, "r");
 		try {
 			info = await handle.stat();
-			const file = Bun.file(handle.fd);
 			let resume = state?.version === 1 && state.offset === fromOffset;
 			if (resume && state) {
 				reset =
@@ -950,34 +1190,82 @@ export async function parseSessionFile(
 					info.size < state.size ||
 					(info.size === state.size && info.mtimeMs !== state.mtimeMs);
 				if (!reset) {
-					const previous = await readCheckpoint(handle, fromOffset);
+					const previous = await readFileRange(handle, Math.max(0, fromOffset - CHECKPOINT_BYTES), fromOffset);
 					reset = Bun.hash(previous).toString(16) !== state.checkpoint;
 				}
-				// A cursor written before replies were tracked rebuilds its state from the prefix instead.
-				resume = !reset && state.pendingReplies !== undefined;
+				resume = !reset && state.replyVersion === REPLY_VERSION && state.pendingReplies !== undefined;
 			}
 			if (fromOffset > info.size) reset = true;
 			if (replay) resume = false;
 			start = reset || replay ? 0 : Math.max(0, fromOffset);
-			const readStart = resume ? start : 0;
-			bytes = await file.slice(readStart, info.size).bytes();
+			let readStart = resume ? start : 0;
+			let bytes = await readFileRange(handle, readStart, info.size);
+			const tail = bytes.subarray(start - readStart);
+			const tailPatches = collectEntryPatches(tail);
+			const patches = entryPatches(bytes, readStart === start ? tailPatches : collectEntryPatches(bytes));
+			const targets: ReadonlySet<string> = resume ? new Set(state?.patchTargets) : NO_TARGETS;
+			let serviceTier: ServiceTierByFamily | undefined;
+			let inherited = new InheritedPrefix();
+			const prefixLinks: UserMessageLink[] = [];
+			const prefixErrors: MessageErrorUpdate[] = [];
 			if (resume) {
-				currentServiceTier = state?.serviceTier ?? undefined;
+				serviceTier = state?.serviceTier ?? undefined;
 				spotlight = new SpotlightCollector(sessionPath, folder, state?.spotlight ?? emptySpotlightState());
-				replies = new ReplyTracker(state?.pendingReplies);
+				replies = new ReplyTracker(state);
 			} else {
 				const prefix = new SpotlightCollector(sessionPath, folder, emptySpotlightState(), false);
 				inherited = new InheritedPrefix(inheritedPrefixEnd(bytes));
-				currentServiceTier = scanPrefixState(bytes.subarray(0, start), prefix, replies, inherited);
+				replies = new ReplyTracker();
+				let retracted = false;
+				const replayPrefix = (entry: SessionEntry, change: ReplyChange | undefined): void => {
+					const error = messageErrorUpdate(sessionPath, entry);
+					if (error) prefixErrors.push(error);
+					if (!change) return;
+					retracted ||= !change.linked;
+					const link = retracted ? userLinkUpdate(sessionPath, entry, change) : undefined;
+					if (link) prefixLinks.push(link);
+				};
+				serviceTier = scanPrefixState(bytes.subarray(0, start), prefix, patches, replies, inherited, replayPrefix);
 				spotlight = new SpotlightCollector(sessionPath, folder, prefix.state);
 			}
-			read = visitSessionEntriesLenient(bytes.subarray(start - readStart), visit);
-			const newOffset = start + read;
+			const tailRows = deriveRows(
+				tail,
+				start - readStart,
+				sessionPath,
+				serviceTier,
+				spotlight,
+				patches,
+				replies,
+				inherited,
+				targets,
+			);
+			rows = tailRows;
+			rows.userLinks.unshift(...prefixLinks);
+			rows.messageErrors.unshift(...prefixErrors);
+			patchTargets = resume
+				? [...new Set([...targets, ...storedFieldTargets(tailPatches)])]
+				: storedFieldTargets(patches.byId);
+			if (start > 0 && (tailRows.targetArrived || [...tailPatches.keys()].some(id => !tailRows.patched.has(id)))) {
+				reset = true;
+				start = 0;
+				let allPatches = patches;
+				if (readStart > 0) {
+					readStart = 0;
+					bytes = await readFileRange(handle, 0, info.size);
+					allPatches = entryPatches(bytes, collectEntryPatches(bytes));
+				}
+				spotlight = new SpotlightCollector(sessionPath, folder, emptySpotlightState());
+				replies = new ReplyTracker();
+				inherited = new InheritedPrefix(inheritedPrefixEnd(bytes));
+				rows = deriveRows(bytes, 0, sessionPath, undefined, spotlight, allPatches, replies, inherited, NO_TARGETS);
+				patchTargets = storedFieldTargets(allPatches.byId);
+			}
+			const newOffset = start + rows.read;
 			const checkpointStart = Math.max(0, newOffset - CHECKPOINT_BYTES);
 			const previous =
 				checkpointStart >= readStart
 					? bytes.subarray(checkpointStart - readStart, newOffset - readStart)
-					: await readCheckpoint(handle, newOffset);
+					: await readFileRange(handle, checkpointStart, newOffset);
 			checkpoint = Bun.hash(previous).toString(16);
 		} finally {
 			await handle.close();
@@ -988,6 +1276,7 @@ export async function parseSessionFile(
 				stats: [],
 				userStats: [],
 				userLinks: [],
+				messageErrors: [],
 				toolCalls: [],
 				toolResults: [],
 				toolApprovals: [],
@@ -997,17 +1286,17 @@ export async function parseSessionFile(
 			};
 		throw err;
 	}
-
 	await spotlight.finish();
-	const newOffset = start + read;
+	const newOffset = start + rows.read;
 	return {
-		stats,
-		userStats,
-		userLinks,
-		toolCalls,
-		toolResults,
-		toolApprovals: [...approvalsById.values()],
-		snapcompactCompactions,
+		stats: rows.stats,
+		userStats: rows.userStats,
+		userLinks: rows.userLinks,
+		messageErrors: rows.messageErrors,
+		toolCalls: rows.toolCalls,
+		toolResults: rows.toolResults,
+		toolApprovals: rows.toolApprovals,
+		snapcompactCompactions: rows.snapcompactCompactions,
 		spotlight: spotlight.rows,
 		newOffset,
 		reset,
@@ -1019,9 +1308,12 @@ export async function parseSessionFile(
 			size: info.size,
 			mtimeMs: info.mtimeMs,
 			checkpoint,
-			serviceTier: currentServiceTier ?? null,
+			serviceTier: rows.serviceTier ?? null,
 			spotlight: spotlight.state,
-			pendingReplies: replies.state,
+			pendingReplies: replies.pendingReplies,
+			replyLink: replies.replyLink,
+			replyVersion: REPLY_VERSION,
+			patchTargets: patchTargets.length > 0 ? patchTargets : undefined,
 		},
 	};
 }
@@ -1081,19 +1373,33 @@ export async function listAllSessionFiles(): Promise<string[]> {
 }
 
 /**
- * Find a specific entry in a session file.
+ * Find the first entry with an id, carrying its records' fields. Records target only the last entry
+ * sharing an id, so a superseded first entry stays as written. A record itself is not an entry.
  */
 export async function getSessionEntry(sessionPath: string, entryId: string): Promise<SessionEntry | null> {
+	let found: SessionEntry | null = null;
+	let superseded = false;
+	const held: EntryPatch[] = [];
+	const idBytes = Buffer.from(JSON.stringify(entryId));
 	try {
 		for await (const line of readLines(Bun.file(sessionPath).stream())) {
+			if (found && entryPatchMarkerAt(line) === -1) {
+				if (Buffer.from(line.buffer, line.byteOffset, line.byteLength).indexOf(idBytes) === -1) continue;
+			}
 			const entry = parseJsonLine(line, 0, line.length);
-			if (entry && "id" in entry && entry.id === entryId) {
-				return entry;
+			if (!entry) continue;
+			if (isEntryPatchRecord(entry)) {
+				for (const patch of recordPatches(entry)) if (patch.entryId === entryId) held.push(patch);
+			} else if (!found && "id" in entry && entry.id === entryId) {
+				found = entry;
+			} else if (found && entryPatchTargetId(entry) === entryId) {
+				superseded = true;
 			}
 		}
 	} catch (err) {
 		if (isEnoent(err)) return null;
 		throw err;
 	}
-	return null;
+	if (found && !superseded && entryPatchTargetId(found) !== undefined) setFieldsOf(found, held);
+	return found;
 }

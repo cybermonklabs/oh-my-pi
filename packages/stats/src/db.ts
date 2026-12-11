@@ -27,6 +27,7 @@ import type {
 	AgentType,
 	DailyActivityPoint,
 	FrustrationCounts,
+	MessageErrorUpdate,
 	MessageStats,
 	MessageStatsInput,
 	SnapcompactCompactionStats,
@@ -154,6 +155,10 @@ const SPOTLIGHT_ARG_TOKENS_BACKFILL_KEY = "spotlight_v5_arg_tokens";
 // count only with the arm that shipped. Every transcript that can hold
 // Spotlight entries is re-parsed once by the new rules.
 const SPOTLIGHT_TOGGLE_BACKFILL_KEY = "spotlight_v6_toggle";
+// Rows stored before entry_patch records were applied are derived again once, for transcripts
+// modified since the first writer of those records. Older cursors remain untouched.
+const ENTRY_PATCH_BACKFILL_KEY = "entry_patch_v1";
+const ENTRY_PATCH_SINCE_MS = Date.parse("2026-11-15T13:34:58Z");
 // Snapcompact compactions are filled by the parser; transcripts ingested before
 // the table existed are re-parsed once. Compaction entries carry `method` and
 // `tokensAfter` only since this date, so older cursors stay put.
@@ -644,6 +649,7 @@ function initializeStatsDatabase(database: Database): void {
 	reparseSpotlightSessions(database, SPOTLIGHT_NEEDS_BACKFILL_KEY);
 	reparseSpotlightSessions(database, SPOTLIGHT_ARG_TOKENS_BACKFILL_KEY);
 	reparseModifiedSince(database, SPOTLIGHT_TOGGLE_BACKFILL_KEY, SPOTLIGHT_SINCE_MS);
+	reparseModifiedSince(database, ENTRY_PATCH_BACKFILL_KEY, ENTRY_PATCH_SINCE_MS);
 	reparseModifiedSince(database, SNAPCOMPACT_COMPACTIONS_BACKFILL_KEY, SNAPCOMPACT_COMPACTIONS_SINCE_MS);
 	reparseModifiedSince(database, MODEL_USAGE_PURPOSE_BACKFILL_KEY, MODEL_USAGE_SINCE_MS);
 	reparseModifiedSince(database, TOOL_APPROVALS_BACKFILL_KEY, TOOL_APPROVALS_SINCE_MS);
@@ -890,7 +896,8 @@ function backfillNoCacheInputCosts(database: Database): void {
  * parser-filled rows. Keys: {@link SPOTLIGHT_BACKFILL_KEY} (the Spotlight
  * tables are new), {@link SPOTLIGHT_TOGGLE_BACKFILL_KEY} (the experiment became
  * a toggle), {@link SNAPCOMPACT_COMPACTIONS_BACKFILL_KEY} (the table is new),
- * {@link MODEL_USAGE_PURPOSE_BACKFILL_KEY} (`messages.purpose` is new).
+ * {@link MODEL_USAGE_PURPOSE_BACKFILL_KEY} (`messages.purpose` is new), and
+ * {@link ENTRY_PATCH_BACKFILL_KEY} (stored rows use their entries' patched fields).
  */
 function reparseModifiedSince(database: Database, key: string, sinceMs: number): void {
 	const row = database.query<{ value: string }, [string]>("SELECT value FROM meta WHERE key = ?").get(key);
@@ -1157,6 +1164,8 @@ export function applySessionParseResults(sessions: ParsedSession[]): {
 					const toolById = new Map(tools.map(row => [row.tool_call_id, row]));
 					const absentMessages = new Set(messageById.keys());
 					const absentUsers = new Set(userById.keys());
+					// Apply each retraction and every later link of the same prompt in order.
+					const retracted = new Set<string>();
 					const absentTools = new Set(toolById.keys());
 					const stats = result.stats.filter(row => {
 						if (messageById.get(row.entryId) !== row.timestamp) return true;
@@ -1180,9 +1189,14 @@ export function applySessionParseResults(sessions: ParsedSession[]): {
 						userStats,
 						toolCalls,
 						// A reused ID needs fresh linkage after its old identity is removed.
-						userLinks: result.userLinks.filter(
-							row => absentUsers.has(row.entryId) || userById.get(row.entryId)?.model == null,
-						),
+						userLinks: result.userLinks.filter(row => {
+							if (row.model === null) retracted.add(row.entryId);
+							return (
+								retracted.has(row.entryId) ||
+								absentUsers.has(row.entryId) ||
+								userById.get(row.entryId)?.model == null
+							);
+						}),
 						toolResults: result.toolResults.filter(
 							row => absentTools.has(row.toolCallId) || toolById.get(row.toolCallId)?.result_chars == null,
 						),
@@ -1267,6 +1281,7 @@ export function applySessionParseResults(sessions: ParsedSession[]): {
 		// Remove replaced rows before choosing new fork owners, then write each table once per batch.
 		changes +=
 			insertMessageStats(parsedRows(writes, result => result.stats)) +
+			updateMessageErrors(parsedRows(writes, result => result.messageErrors)) +
 			insertUserMessageStats(parsedRows(writes, result => result.userStats)) +
 			updateUserMessageLinks(parsedRows(writes, result => result.userLinks)) +
 			insertToolCalls(parsedRows(writes, result => result.toolCalls)) +
@@ -1423,6 +1438,24 @@ export function insertMessageStats(stats: Iterable<MessageStatsInput>): number {
 		}
 		return writer.finish();
 	});
+}
+
+/** Write a discarded assistant message's final error, which its marker records after the message was stored. */
+export function updateMessageErrors(updates: Iterable<MessageErrorUpdate>): number {
+	if (!db) return 0;
+	const stmt = db.query(`
+		UPDATE messages
+		   SET error_message = ?
+		 WHERE session_file = ? AND entry_id = ? AND error_message IS NOT ?
+	`);
+	let updated = 0;
+	atomically(db, () => {
+		for (const row of updates) {
+			const result = stmt.run(row.errorMessage, row.sessionFile, row.entryId, row.errorMessage);
+			if (result.changes > 0) updated++;
+		}
+	});
+	return updated;
 }
 
 /**
@@ -1894,26 +1927,33 @@ export function insertUserMessageStats(stats: Iterable<UserMessageStats>): numbe
 }
 
 /**
- * Backfill the responding `model`/`provider` on user-message rows that were
- * persisted before their assistant reply was parsed by an incremental tail
- * read. Each row is updated at most once because the `model IS NULL` guard
- * short-circuits subsequent passes.
+ * Link a prompt to its reply or retract the link when a discard marker names that reply.
+ * Apply updates in transcript order so a later retry can fill the cleared row. A link only fills
+ * an uncredited row; a retraction only clears a credited one.
  *
  * Returns the number of rows actually updated.
  */
 export function updateUserMessageLinks(links: Iterable<UserMessageLink>): number {
 	if (!db) return 0;
 
-	const stmt = db.query(`
+	const link = db.query(`
 		UPDATE user_messages
 		   SET model = ?, provider = ?
 		 WHERE session_file = ? AND entry_id = ? AND model IS NULL
 	`);
+	const retract = db.query(`
+		UPDATE user_messages
+		   SET model = NULL, provider = NULL
+		 WHERE session_file = ? AND entry_id = ? AND model IS NOT NULL
+	`);
 
 	let updated = 0;
 	atomically(db, () => {
-		for (const link of links) {
-			const result = stmt.run(link.model, link.provider, link.sessionFile, link.entryId);
+		for (const row of links) {
+			const result =
+				row.model === null
+					? retract.run(row.sessionFile, row.entryId)
+					: link.run(row.model, row.provider, row.sessionFile, row.entryId);
 			if (result.changes > 0) updated++;
 		}
 	});

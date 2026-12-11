@@ -4,6 +4,10 @@
 
 ### Fixed
 
+- Usage stats, tool sizes, Spotlight rows, and snapcompact token counts apply later `entry_patch` records; the next sync repairs rows stored before this fix once.
+- The trace timeline and request details show patched entry fields, omit patch records, and link replies through those records, including across syncs.
+- Prompts credit the retry that answered them when a failed reply was discarded; the next sync repairs links from older readers without re-importing unchanged requests.
+- Discarded requests show the final error recorded by their discard marker, including errors set after the request was first stored.
 - A session holding an entry nested more than about 40,000 levels deep (a tool's `details` or arguments, say) no longer makes the trace's span drawer and the request detail answer HTTP 500 with `Maximum call stack size exceeded`; the trace shows the head of such a tool call's arguments and the tools dashboard counts their characters, where both were left out. A Spotlight experiment session's tool call whose arguments nest more than about 25,000 levels deep no longer fails its ingest
 - The dashboard's JSON views (the span drawer's raw entry and copy button, the request drawer's payloads) show an entry nested more than 1,000 levels deep on one line instead of indented; an entry nested past the browser's `JSON.stringify` stack limit is shown instead of failing to render; a shallower entry is indented as before
 
