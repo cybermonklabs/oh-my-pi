@@ -2,7 +2,7 @@ import * as fs from "node:fs/promises";
 import { clearSubmittedText } from "./helpers/draft";
 import { APP_NAME, errorMessage, formatAge } from "@oh-my-pi/pi-utils";
 import { formatKeyHint } from "../ui/keys/hints";
-import { CollabGuestLink } from "../collab/guest";
+import { assertCollabReplicaStorage, CollabGuestLink } from "../collab/guest";
 import type { CollabHost } from "../collab/host";
 import { type CollabHostSnapshot, listCollabHosts } from "../collab/registry";
 import { settings } from "../config/settings";
@@ -21,6 +21,11 @@ import { CollabQrCode } from "../ui/transcript/figures/collab";
 import { parseSubcommand, usage } from "./helpers/parse";
 import { clearThen, subcommands, thenClear } from "./helpers/spec-handlers";
 import { formatDumpArchiveReport } from "../session/session-dump-format";
+import {
+	assertSessionsOnDisk,
+	SessionStorageUnsupportedError,
+	STATS_DISK_ONLY_REASON,
+} from "../session/session-storage-config";
 import type { SlashCommandSpec } from "./types";
 
 import { cfgBrowserEnabled, cfgBrowserHeadless } from "../tools/browser/settings";
@@ -231,6 +236,12 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 				return;
 			}
 			try {
+				assertSessionsOnDisk(runtime.session.sessionManager.getStorage(), "/trace", STATS_DISK_ONLY_REASON);
+			} catch (err) {
+				if (!(err instanceof SessionStorageUnsupportedError)) throw err;
+				return usage(err.message, runtime);
+			}
+			try {
 				// Lazy: the stats dashboard (server + sqlite) loads on demand only,
 				// matching src/cli/stats-cli.ts, to keep CLI startup fast.
 				const { formatStatsDashboardUrl, startServer } = await import("@oh-my-pi/omp-stats");
@@ -416,6 +427,8 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 				return;
 			}
 			try {
+				// Refuse before any teardown, so a refused join leaves hosting and pending starts alone.
+				assertCollabReplicaStorage();
 				// Stop stale/ending ownership and cancel pending starts, not a live room.
 				if (!ctx.collabController.host) await ctx.collabController.stop("joining another session");
 				// Recheck after teardown: a concurrent manual start may have won.

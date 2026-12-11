@@ -79,8 +79,76 @@ export function sessionIdFromContent(content: string): string | undefined {
  */
 export function readSessionHeaderIdSync(filePath: string): string | undefined {
 	try {
-		return peekFileSync(filePath, SESSION_HEADER_READ_LIMIT, sessionHeaderIdFromPrefix);
+		const header = peekFileSync(
+			filePath,
+			SESSION_HEADER_FIRST_READ,
+			prefix =>
+				sessionHeaderIdFromPrefix(prefix) ??
+				(prefix.length === SESSION_HEADER_FIRST_READ ? HEADER_INCOMPLETE : undefined),
+		);
+		return header === HEADER_INCOMPLETE
+			? peekFileSync(filePath, SESSION_HEADER_READ_LIMIT, sessionHeaderIdFromPrefix)
+			: header;
 	} catch {
 		return undefined;
+	}
+}
+
+/** Exact header representation plus a raw entry-byte prefix, excluding only the mutable title slot. */
+export interface SessionContentSnapshot {
+	bytes: number;
+	digest: string;
+	headerDigest: string;
+}
+
+/** Bounded raw-byte fingerprinting, deliberately without parsing or normalizing entry contents. */
+export class SessionContentHasher {
+	#prefix = Buffer.alloc(0);
+	#header: SessionHeader | undefined;
+	#body = new Bun.CryptoHasher("sha256");
+	#raw = new Bun.CryptoHasher("sha256");
+	#bytes = 0;
+	#headerDigest = "";
+
+	constructor(readonly limit = Number.POSITIVE_INFINITY) {}
+
+	get complete(): boolean {
+		return this.#header !== undefined && this.#bytes >= this.limit;
+	}
+
+	update(chunk: Uint8Array): void {
+		this.#raw.update(chunk);
+		if (!this.#header) {
+			this.#prefix = Buffer.concat([this.#prefix, chunk]);
+			const parsed = sessionHeaderFromPrefix(this.#prefix);
+			const newline = parsed ? this.#prefix.indexOf(0x0a, parsed.end) : -1;
+			if (!parsed || newline === -1) {
+				if (this.#prefix.length > SESSION_HEADER_READ_LIMIT) throw new Error("Missing complete session header");
+				return;
+			}
+			this.#header = parsed.header;
+			const firstNewline = this.#prefix.indexOf(0x0a);
+			const firstLine = new TextDecoder().decode(this.#prefix.subarray(0, firstNewline)).trim();
+			const start = parseTitleSlotLine(firstLine) ? firstNewline + 1 : 0;
+			this.#headerDigest = new Bun.CryptoHasher("sha256")
+				.update(this.#prefix.subarray(start, newline + 1))
+				.digest("hex");
+			chunk = this.#prefix.subarray(newline + 1);
+			this.#prefix = Buffer.alloc(0);
+		}
+		const take = Math.min(chunk.byteLength, this.limit - this.#bytes);
+		if (take > 0) {
+			this.#body.update(chunk.subarray(0, take));
+			this.#bytes += take;
+		}
+	}
+
+	finish(): { sessionId: string; snapshot: SessionContentSnapshot; digest: string } {
+		if (!this.#header) throw new Error("Missing complete session header");
+		return {
+			sessionId: this.#header.id,
+			snapshot: { bytes: this.#bytes, digest: this.#body.digest("hex"), headerDigest: this.#headerDigest },
+			digest: this.#raw.digest("hex"),
+		};
 	}
 }

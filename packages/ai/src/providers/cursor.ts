@@ -36,6 +36,7 @@ import {
 import { classifyJsonPrefix } from "@oh-my-pi/pi-utils/json-parse";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import * as AIError from "../error";
+import { assertModelCallAllowed } from "../model-call-guard";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
 import type {
@@ -53,6 +54,7 @@ import type {
 	CursorTodoSnapshotItem,
 	CursorTodoSyncHandler,
 	CursorToolResultHandler,
+	FetchImpl,
 	ImageContent,
 	Message,
 	Model,
@@ -79,12 +81,15 @@ import {
 	kStreamingPartialJson,
 } from "../utils/block-symbols";
 import { deterministicUuid } from "../utils/deterministic-id";
+import { dispatchWhenOpen, notifyRequestDispatched } from "../utils/dispatch-hold";
 import { AssistantMessageEventStream } from "../utils/event-stream";
-import { connectProxiedSocket, getProxyForUrl, wrapFetchForProxy } from "../utils/proxy";
+import { armPreResponseTimeout } from "../utils/idle-iterator";
+import { connectProxiedSocket, getProxyForUrl } from "../utils/proxy";
 import { createRequestDebugSession, isRequestDebugEnabled, type RequestDebugResponseLog } from "../utils/request-debug";
 import { waitForRetry } from "../utils/retry-wait";
 import { sanitizeSchemaForCursor, toolWireSchema } from "../utils/schema";
 import { applyFinalizeResult } from "./assistant-stream";
+import { transportFetch } from "../utils/transport-fetch";
 import { formatConnectEndStreamError, hasRetryableCursorErrorDetail } from "./connect-error-detail";
 import { CONNECT_END_STREAM_FLAG, ConnectFrameDecoder, frameConnectMessage } from "./connect-frame";
 import mcpExternalHandoffMessage from "./cursor-external-tool-handoff.md" with { type: "text" };
@@ -476,6 +481,15 @@ interface CursorRunEvents {
 
 interface CursorRunTransport extends CursorMessageWriter {
 	readonly closed: boolean;
+	/**
+	 * Send a frame whose only job is to keep the stream open. Everything `write`
+	 * sends is something the server waits for before it can go on — the run
+	 * request, a tool's output and result, a blob — so the HTTP/1 transport
+	 * keeps the time one of those spends held off the stream watchdog. A
+	 * keepalive gets no such allowance: one goes out every 5 s, and if each
+	 * restarted the watchdog a stalled stream would never time out.
+	 */
+	writeKeepalive(frame: Uint8Array): void;
 	close(): void;
 	/** Stop sending after the server's end frame; later writes are dropped. */
 	end(): void;
@@ -488,6 +502,11 @@ function wrapHttp2RunTransport(request: http2.ClientHttp2Stream): CursorRunTrans
 			return request.closed;
 		},
 		write(frame) {
+			if (!request.writableEnded) request.write(frame);
+		},
+		// Every frame shares the one request stream, which was held once before
+		// it opened, so a keepalive needs nothing a reply does not.
+		writeKeepalive(frame) {
 			if (!request.writableEnded) request.write(frame);
 		},
 		close() {
@@ -511,11 +530,26 @@ interface CursorHttp1RunTransportOptions {
 	headers: Record<string, string>;
 	requestId: string;
 	signal?: AbortSignal;
+	/**
+	 * The caller's transport fetch. Every RunSSE and BidiAppend request goes
+	 * through it, so each waits on the caller's dispatch hold — the proxy, the
+	 * CA bundle and `PI_REQ_DEBUG` ride along with it.
+	 */
+	fetch: FetchImpl;
+	/**
+	 * The stream this transport feeds. The time a frame the server waits for
+	 * spends parked on the dispatch hold is reported to it as local work, so its
+	 * watchdog does not read a request we are holding as a provider that
+	 * stopped answering.
+	 */
+	heldWork?: AssistantMessageEventStream;
 }
 
 interface CursorPendingAppend {
 	seqno: bigint;
 	data: Uint8Array;
+	/** Sent by {@link CursorRunTransport.writeKeepalive}: nothing waits for it. */
+	keepalive: boolean;
 }
 
 const CURSOR_HTTP1_APPEND_CONCURRENCY = 16;
@@ -536,11 +570,14 @@ function readConnectFrameMessage(frame: Uint8Array): Uint8Array {
 function createHttp1RunTransport(options: CursorHttp1RunTransportOptions): CursorRunTransport {
 	const abortController = new AbortController();
 	const signal = options.signal ? AbortSignal.any([options.signal, abortController.signal]) : abortController.signal;
-	const fetchImpl = wrapFetchForProxy(globalThis.fetch, "cursor");
+	const fetchImpl = options.fetch;
 	const requestId = create(proto.BidiRequestIdSchema, { requestId: options.requestId });
 	const pendingAppends: CursorPendingAppend[] = [];
 	let appendSeqno = 0n;
 	let activeAppends = 0;
+	// Whether a keepalive is queued, held or waiting for its answer. One such
+	// keepalive keeps the stream as open as several would.
+	let keepaliveOutstanding = false;
 	let closed = false;
 	let ended = false;
 	let events: CursorRunEvents | undefined;
@@ -564,12 +601,27 @@ function createHttp1RunTransport(options: CursorHttp1RunTransportOptions): Curso
 		const timeoutMs =
 			CURSOR_HTTP1_APPEND_BASE_TIMEOUT_MS +
 			Math.ceil(append.data.byteLength / CURSOR_HTTP1_APPEND_BYTES_PER_SECOND) * 1_000;
-		const response = await fetchImpl(new URL(CURSOR_BIDI_APPEND_PATH, options.baseUrl), {
-			method: "POST",
-			headers: { ...options.headers, "content-type": "application/proto" },
-			body: toBinary(proto.BidiAppendRequestSchema, body),
-			signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
-		});
+		// The guard restarts when the request leaves the transport, so a caller's
+		// dispatch hold is not charged to Cursor's latency, and it is cleared as
+		// soon as the response arrives so a slow body is the idle watchdog's
+		// business (issue #2422). A frame the server waits for — the run request,
+		// a tool's output and result, a blob — also keeps its held time off the
+		// stream watchdog: the server cannot answer what has not reached it, so
+		// the silence while we hold it is ours. A keepalive does not, because every
+		// settled window restarts that watchdog's clock and a heartbeat every 5 s
+		// would keep a stalled stream alive forever.
+		const watchdog = armPreResponseTimeout(signal, timeoutMs, append.keepalive ? undefined : options.heldWork);
+		let response: Response;
+		try {
+			response = await fetchImpl(new URL(CURSOR_BIDI_APPEND_PATH, options.baseUrl), {
+				method: "POST",
+				headers: { ...options.headers, "content-type": "application/proto" },
+				body: toBinary(proto.BidiAppendRequestSchema, body),
+				signal: watchdog.signal,
+			});
+		} finally {
+			watchdog.clear();
+		}
 		if (response.ok) {
 			await response.body?.cancel();
 			return;
@@ -589,6 +641,7 @@ function createHttp1RunTransport(options: CursorHttp1RunTransportOptions): Curso
 				.catch(fail)
 				.finally(() => {
 					activeAppends--;
+					if (append.keepalive) keepaliveOutstanding = false;
 					pumpAppends();
 				});
 		}
@@ -633,7 +686,17 @@ function createHttp1RunTransport(options: CursorHttp1RunTransportOptions): Curso
 		},
 		write(frame) {
 			if (closed || ended) return;
-			pendingAppends.push({ seqno: appendSeqno++, data: readConnectFrameMessage(frame) });
+			pendingAppends.push({ seqno: appendSeqno++, data: readConnectFrameMessage(frame), keepalive: false });
+			pumpAppends();
+		},
+		writeKeepalive(frame) {
+			// A pause holds every append. Were keepalives queued regardless, one
+			// every 5 s would fill the 16 append slots in 80 s and a result
+			// written after them would wait in the queue, outside the hold whose
+			// time the watchdog skips, and on resume they would all go out at once.
+			if (closed || ended || keepaliveOutstanding) return;
+			keepaliveOutstanding = true;
+			pendingAppends.push({ seqno: appendSeqno++, data: readConnectFrameMessage(frame), keepalive: true });
 			pumpAppends();
 		},
 		close() {
@@ -1059,13 +1122,40 @@ function streamCursorWithWireMode(
 				}
 				h2Client = client;
 				client.on("error", error => settleH2(mapH2TransportError(error, baseUrl)));
-				runTransport = wrapHttp2RunTransport(client.request(requestHeaders));
+				// `client.request` puts this turn's HEADERS on the wire, so the hold
+				// runs here — after the payload build, the request-debug dump and the
+				// proxy tunnel, all of which can span a `/pause` — and the request
+				// opens in the same synchronous step as the last read of the hold's
+				// probe and of the turn's signal, so a gate that closed after the
+				// hold answered still holds it and a cancelled turn never opens it.
+				// The HTTP/1 transport holds in the transport fetch it was given
+				// instead, once per request. The parked time is ours, not Cursor's:
+				// the stream watchdog skips it.
+				//
+				// Each request (the first, the stream retry after its backoff, the HTTP/1 and wire-model
+				// fallbacks) reads the model-call guards in that same step, after the `onPayload` hooks, the
+				// proxy tunnel and the hold. A held request fails like any other send error and ends with the
+				// output streamed so far.
+				runTransport = await stream.trackLocalWork(
+					dispatchWhenOpen(options?.beforeDispatch, options?.signal, () => {
+						assertModelCallAllowed(model);
+						const request = client.request(requestHeaders);
+						notifyRequestDispatched(options?.beforeDispatch);
+						return wrapHttp2RunTransport(request);
+					}),
+				);
 			} else {
+				// The model-call guards' read before the request is built (see the HTTP/2 branch above). The
+				// transport fetch holds the request (the dispatch hold) and reads them again in the same step as
+				// its send.
+				assertModelCallAllowed(model);
 				runTransport = createHttp1RunTransport({
 					baseUrl,
 					headers: requestHeaders,
 					requestId,
 					signal: options?.signal,
+					fetch: transportFetch(model, options?.fetch, options?.beforeDispatch),
+					heldWork: stream,
 				});
 			}
 
@@ -1273,10 +1363,10 @@ function streamCursorWithWireMode(
 
 			const sendHeartbeat = () => {
 				if (runTransport && !runTransport.closed) {
-					writeClientMessage(runTransport, {
-						case: "clientHeartbeat",
-						value: create(proto.ClientHeartbeatSchema, {}),
+					const heartbeat = create(proto.AgentClientMessageSchema, {
+						message: { case: "clientHeartbeat", value: create(proto.ClientHeartbeatSchema, {}) },
 					});
+					runTransport.writeKeepalive(frameConnectMessage(toBinary(proto.AgentClientMessageSchema, heartbeat)));
 				}
 			};
 
@@ -1287,8 +1377,17 @@ function streamCursorWithWireMode(
 			onTransportAbort = abortTransport;
 			options?.signal?.addEventListener("abort", abortTransport, { once: true });
 
-			runTransport.write(frameConnectMessage(requestBytes));
-			heartbeatTimer = setInterval(sendHeartbeat, 5000);
+			// A signal fires its listeners once, when it aborts. The stream opened
+			// a few microtasks before the listener above was added (this turn
+			// awaited its dispatch), and a cancellation in between never reaches
+			// that listener: close the stream now rather than write the run
+			// request into a cancelled turn.
+			if (options?.signal?.aborted) {
+				onTransportAbort?.();
+			} else {
+				runTransport.write(frameConnectMessage(requestBytes));
+				heartbeatTimer = setInterval(sendHeartbeat, 5000);
+			}
 			if (relay) {
 				const transportSettled = h2Completion.promise.then(
 					() => "settled" as const,
@@ -1624,9 +1723,13 @@ function streamCursorWithWireMode(
 			}
 			// A stream that dies mid-turn leaves blocks open, and this is the path it takes: `settleH2` rejects when the
 			// transport closes without `turnEnded`, so the success-path flush above never runs.
-			if (openBlockState) {
-				endTextBlocks(output, stream, openBlockState);
-				flushOpenToolCalls(output, stream, openBlockState);
+			// A resend that fails before its state is built (a model-call hold right before it opens) still owns
+			// the blocks the earlier request left open: they arrive in `retryContext.blockState`. Undefined only on
+			// a first request that failed before its state was built, when no block was ever opened.
+			const blocksToClose = openBlockState ?? retryContext?.blockState;
+			if (blocksToClose) {
+				endTextBlocks(output, stream, blocksToClose);
+				flushOpenToolCalls(output, stream, blocksToClose);
 			}
 			const result = await AIError.finalize(error, { api: model.api, signal: options?.signal });
 			// #8345/#15830: a server-side per-conversation rejection (a bare resource_exhausted, or PROVIDER_ERROR after a
@@ -1657,13 +1760,13 @@ function streamCursorWithWireMode(
 				// Only a conversation an earlier request opened can be poisoned.
 				rotatedRejection = knownConversation;
 			}
-			applyFinalizeResult(output, result);
+			applyFinalizeResult(
+				output,
+				result,
+				error instanceof ConnectEndStreamError ? error.diagnosticMessage : undefined,
+			);
 			// The rejection is non-retriable on the poisoned id, but the fresh id is a different request.
 			if (rotatedRejection) output.errorId = AIError.create(AIError.Flag.Transient);
-			if (error instanceof ConnectEndStreamError) {
-				output.errorClassificationMessage = result.message;
-				output.errorMessage = error.diagnosticMessage;
-			}
 			stampTiming();
 			stream.push({ type: "error", reason: result.stopReason, error: output });
 			stream.end();

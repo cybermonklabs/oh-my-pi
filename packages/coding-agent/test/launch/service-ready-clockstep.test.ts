@@ -1,0 +1,248 @@
+// Integration tests of a service's ready wait when the client waits for readiness itself (`startService` with a
+// ready interrupt): it asks the daemon to launch the service without waiting, then waits for what is left of the
+// spec's timeout. Current replies provide a monotonic launch age. Legacy replies estimate it from wall time,
+// clamped to the monotonic request duration: backward steps grant the full budget; forward steps can count
+// pre-launch delay against it. Neither case may extend the ready wait past its configured budget. Real daemon IPC
+// and real waits are required here: fake timers would not exercise a wall-clock step.
+import { expect, it, spyOn, vi } from "bun:test";
+import * as os from "node:os";
+import { Process } from "@oh-my-pi/pi-natives";
+import { Settings } from "../../src/config/settings";
+import * as daemonClients from "../../src/daemon/client";
+import type { DaemonClient, DaemonOp, DaemonResult, OpenResult } from "../../src/daemon/protocol";
+import { startDaemonFromEnvironment } from "../../src/daemon/server";
+import { startService } from "../../src/launch/services";
+import type { ToolSession } from "../../src/tools";
+import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
+
+const NAME = "never-ready";
+
+/** The session and its IPC client both reach the real in-process unified daemon. */
+async function withDaemon(body: (session: ToolSession, client: DaemonClient) => Promise<void>): Promise<void> {
+	const isolated = await IsolatedDaemon.create();
+	const previousTitle = process.title;
+	const finished = startDaemonFromEnvironment();
+	let client: DaemonClient | undefined;
+	let daemonFinished = false;
+	void finished.then(() => {
+		daemonFinished = true;
+	});
+	const session: ToolSession = {
+		cwd: isolated.dir,
+		hasUI: false,
+		settings: Settings.isolated(),
+		getSessionFile: () => null,
+		getSessionSpawns: () => "*",
+		getAgentId: () => "Main",
+		getSessionId: () => "clock-session",
+		queueLaunchCompletion: () => Promise.resolve(),
+	};
+	try {
+		client = await waitFor(daemonClients.probeDaemon, "in-process daemon to listen");
+		vi.spyOn(daemonClients, "daemonClient").mockResolvedValue(client);
+		await Promise.resolve();
+		expect(daemonFinished).toBe(false);
+		await body(session, client);
+	} finally {
+		vi.restoreAllMocks();
+		await client?.request({ op: "stop", unit: NAME, timeoutMs: 2_000 }).catch(() => undefined);
+		await client?.request({ op: "shutdown" }).catch(() => undefined);
+		client?.close();
+		await finished;
+		process.title = previousTitle;
+		await isolated.dispose();
+	}
+}
+
+/**
+ * Starts a service that never becomes ready, with a 1 s ready wait, and steps the wall clock by `stepMs` once the
+ * broker has launched it. With `released`, the start answer loses `launchedMsAgo`, as a released broker's does.
+ * Returns how long the start took from its request, or fails if the wait is still open after 15 s.
+ */
+async function waitAcrossAStep(
+	session: ToolSession,
+	client: DaemonClient,
+	stepMs: number,
+	released: boolean,
+): Promise<number> {
+	const realNow = Date.now.bind(Date);
+	const realRequest = client.request.bind(client);
+	vi.spyOn(client, "request").mockImplementation(
+		async <O extends DaemonOp>(operation: O, signal?: AbortSignal): Promise<DaemonResult<O["op"]>> => {
+			const result = await realRequest(operation, signal);
+			if (operation.op === "open") {
+				if (released) delete (result as OpenResult).launchedMsAgo;
+				spyOn(Date, "now").mockImplementation(() => realNow() + stepMs);
+			}
+			return result;
+		},
+	);
+	const neverInterrupted = new AbortController();
+	const requested = performance.now();
+	const started = startService(
+		session,
+		{ name: NAME, command: "sleep 600", ready: { log: "never printed", timeout: 1 } },
+		undefined,
+		neverInterrupted.signal,
+	);
+	// The bound is timed on the monotonic clock, which the step does not move.
+	const held = Bun.sleep(15_000).then(() => "held" as const);
+	const outcome = await Promise.race([started, held]);
+	const took = performance.now() - requested;
+	if (outcome === "held") throw new Error("the ready wait did not end");
+	expect({ readyTimedOut: outcome.readyTimedOut, interrupted: outcome.readyInterrupted }).toEqual({
+		readyTimedOut: true,
+		interrupted: false,
+	});
+	return took;
+}
+
+// The whole 1 s wait, less the timers' own slack.
+const WHOLE_WAIT_MS = 1_000 - 50;
+
+it("times a service's ready wait on the monotonic clock: a backward step of the wall clock does not hold it", async () => {
+	await withDaemon(async (session, client) => {
+		// A wait measured from the broker's wall-clock start would last 60 s more.
+		expect(await waitAcrossAStep(session, client, -60_000, false)).toBeGreaterThanOrEqual(WHOLE_WAIT_MS);
+	});
+}, 30_000);
+
+it("does not hold a service's ready wait across a backward step with a broker that does not say when it launched", async () => {
+	await withDaemon(async (session, client) => {
+		// The time since `startedAt` reads -60 s: without its floor of 0 the wait would last 61 s.
+		expect(await waitAcrossAStep(session, client, -60_000, true)).toBeGreaterThanOrEqual(WHOLE_WAIT_MS);
+	});
+}, 30_000);
+
+it("does not cut a service's ready wait across a forward step with a broker that does not say when it launched", async () => {
+	await withDaemon(async (session, client) => {
+		// The time since `startedAt` reads 60 s: without its bound by the time since the request, nothing would be
+		// left of the 1 s wait.
+		expect(await waitAcrossAStep(session, client, 60_000, true)).toBeGreaterThanOrEqual(WHOLE_WAIT_MS);
+	});
+}, 30_000);
+
+/**
+ * Replaces a running service with one that never becomes ready: the replace takes the daemon's 2 s stop grace before
+ * the KILL, all before the new service's launch. Once ready, the replaced service is stopped (`SIGSTOP`): its process
+ * shell cannot run the `SIGTERM` handler that cancels its command, so the daemon's TERM stays pending through the grace.
+ * Returns how long the second start took from its request. With `released`, the start answers lose `launchedMsAgo`, as
+ * a released broker's do.
+ * With `delayBeforeLaunchMs`, hold the replacement's real open request instead
+ * of suspending a Unix process, so every platform can test the same deadline.
+ */
+async function replaceTakes(
+	session: ToolSession,
+	client: DaemonClient,
+	released: boolean,
+	delayBeforeLaunchMs = 0,
+): Promise<number> {
+	if (released || delayBeforeLaunchMs > 0) {
+		const realRequest = client.request.bind(client);
+		let opens = 0;
+		vi.spyOn(client, "request").mockImplementation(
+			async <O extends DaemonOp>(operation: O, signal?: AbortSignal): Promise<DaemonResult<O["op"]>> => {
+				if (operation.op === "open" && ++opens > 1 && delayBeforeLaunchMs > 0) await Bun.sleep(delayBeforeLaunchMs);
+				const result = await realRequest(operation, signal);
+				if (released && operation.op === "open") delete (result as OpenResult).launchedMsAgo;
+				return result;
+			},
+		);
+	}
+	const neverInterrupted = new AbortController();
+	const replaced = await startService(
+		session,
+		{ name: NAME, command: "echo armed; sleep 600", pty: false, ready: { log: "armed", timeout: 60 } },
+		undefined,
+		neverInterrupted.signal,
+	);
+	expect(replaced.readyTimedOut).toBe(false);
+	if (delayBeforeLaunchMs === 0) {
+		const replacedPid = replaced.daemon.pids[0];
+		if (replacedPid === undefined) throw new Error("the replaced service has no pid");
+		expect(Process.fromPid(replacedPid)?.signal(os.constants.signals.SIGSTOP)).toBe(true);
+	}
+	const requested = performance.now();
+	const outcome = await startService(
+		session,
+		{ name: NAME, command: "sleep 600", pty: false, ready: { log: "never printed", timeout: 3 } },
+		undefined,
+		neverInterrupted.signal,
+	);
+	const took = performance.now() - requested;
+	expect({ readyTimedOut: outcome.readyTimedOut, interrupted: outcome.readyInterrupted }).toEqual({
+		readyTimedOut: true,
+		interrupted: false,
+	});
+	return took;
+}
+
+// At least the 2 s stop and then the whole 3 s wait; a wait counted from the request ends about 1 s after the launch,
+// 3 s after the request. 50 ms is the timers' own slack.
+// Not on Windows: it has no stopped state, and its native kill terminates whatever the signal (the Windows
+// `Process::kill` in `crates/shell/src/proctree.rs`), so no real service makes the replace stop take the grace there.
+const STOP_THEN_WAIT_MS = 2_000 + 3_000 - 50;
+
+it.skipIf(process.platform === "win32")(
+	"counts a service's ready wait from its launch: the stop of the service it replaces does not use it up",
+	async () => {
+		await withDaemon(async (session, client) => {
+			expect(await replaceTakes(session, client, false)).toBeGreaterThanOrEqual(STOP_THEN_WAIT_MS);
+		});
+	},
+	30_000,
+);
+
+it.skipIf(process.platform === "win32")(
+	"counts a service's ready wait from its launch with a broker that does not say when it launched",
+	async () => {
+		await withDaemon(async (session, client) => {
+			expect(await replaceTakes(session, client, true)).toBeGreaterThanOrEqual(STOP_THEN_WAIT_MS);
+		});
+	},
+	30_000,
+);
+
+for (const released of [false, true]) {
+	it(`counts readiness from launch after a delayed replacement request (${released ? "legacy" : "current"} reply)`, async () => {
+		await withDaemon(async (session, client) => {
+			expect(await replaceTakes(session, client, released, 2_000)).toBeGreaterThanOrEqual(STOP_THEN_WAIT_MS);
+		});
+	}, 30_000);
+}
+
+it("bounds a legacy ready wait after both a delayed open and a forward clock step", async () => {
+	await withDaemon(async (session, client) => {
+		const realRequest = client.request.bind(client);
+		const realNow = Date.now.bind(Date);
+		let launchedAt: number | undefined;
+		let readyWaitMs: number | undefined;
+		vi.spyOn(client, "request").mockImplementation((async (operation: DaemonOp, signal?: AbortSignal) => {
+			// The daemon answers over real IPC; fake timers cannot delay its open request.
+			if (operation.op === "open") await Bun.sleep(2_000);
+			if (operation.op === "wait" && operation.for === "ready") readyWaitMs = operation.timeoutMs;
+			const result = await realRequest(operation, signal);
+			if (operation.op === "open") {
+				launchedAt = performance.now();
+				delete (result as OpenResult).launchedMsAgo;
+				spyOn(Date, "now").mockImplementation(() => realNow() + 60_000);
+			}
+			return result;
+		}) as typeof client.request);
+		const requestedAt = performance.now();
+		const outcome = await startService(
+			session,
+			{ name: NAME, command: "sleep 600", pty: false, ready: { log: "never printed", timeout: 3 } },
+			undefined,
+			new AbortController().signal,
+		);
+		expect(outcome.readyTimedOut).toBe(true);
+		expect(outcome.readyInterrupted).toBe(false);
+		if (launchedAt === undefined) throw new Error("service was not launched");
+		expect(launchedAt - requestedAt).toBeGreaterThanOrEqual(2_000 - 50);
+		expect(performance.now() - requestedAt).toBeGreaterThanOrEqual(3_000 - 50);
+		if (readyWaitMs === undefined) throw new Error("the client never requested readiness");
+		expect(readyWaitMs).toBeGreaterThanOrEqual(0);
+		expect(readyWaitMs).toBeLessThanOrEqual(1_000 + 50);
+	});
+}, 30_000);

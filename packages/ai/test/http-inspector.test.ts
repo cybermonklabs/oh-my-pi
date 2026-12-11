@@ -4,7 +4,7 @@ import * as path from "node:path";
 import {
 	buildHttp400DumpPayload,
 	type CapturedHttpErrorResponse,
-	finalizeErrorMessage,
+	finalizeErrorDisplayMessage,
 	pruneHttpRequestDumps,
 	type RawHttpRequestDump,
 	rewriteClinePassError,
@@ -133,13 +133,13 @@ describe("rewriteClinePassError", () => {
 	});
 });
 
-describe("finalizeErrorMessage", () => {
+describe("finalizeErrorDisplayMessage", () => {
 	it.each([
 		["without error metadata", MUSE_DENIAL_BODY],
 		["with metadata already present", `${MUSE_DENIAL_BODY}${MUSE_DENIAL_SUFFIX}`],
 		["with the provider text truncated", MUSE_DENIAL_BODY.slice(0, 60)],
 	])("prints the complete body and suffix once when thrown %s", async (_name, body) => {
-		const message = await finalizeErrorMessage(new Error(`403 ${body}`), undefined, MUSE_DENIAL_RESPONSE);
+		const message = await finalizeErrorDisplayMessage(new Error(`403 ${body}`), undefined, MUSE_DENIAL_RESPONSE);
 		expect(message).toBe(`403 ${MUSE_DENIAL_BODY}${MUSE_DENIAL_SUFFIX}`);
 	});
 
@@ -152,7 +152,7 @@ describe("finalizeErrorMessage", () => {
 			bodyJson: payload,
 			headers: new Headers({ "retry-after-ms": "1000" }),
 		};
-		const message = await finalizeErrorMessage(new Error(`429 ${core.slice(0, 4096)}`), undefined, captured);
+		const message = await finalizeErrorDisplayMessage(new Error(`429 ${core.slice(0, 4096)}`), undefined, captured);
 
 		expect(message).toBe(`429 ${core} (type=rate_limit) retry-after-ms=1000`);
 	});
@@ -160,7 +160,7 @@ describe("finalizeErrorMessage", () => {
 	it("keeps the retry hint when a bodyless status line is replaced by the captured payload", async () => {
 		const headers = new Headers({ "retry-after-ms": "250" });
 		const captured: CapturedHttpErrorResponse = { ...MUSE_DENIAL_RESPONSE, headers };
-		const message = await finalizeErrorMessage(new Error("403 status code (no body)"), undefined, captured);
+		const message = await finalizeErrorDisplayMessage(new Error("403 status code (no body)"), undefined, captured);
 
 		expect(message).toBe(`403 status code: ${MUSE_DENIAL_BODY}${MUSE_DENIAL_SUFFIX} retry-after-ms=250`);
 	});
@@ -169,7 +169,7 @@ describe("finalizeErrorMessage", () => {
 		const core = "403 forbidden by upstream policy";
 		const payload = { error: { message: core, type: "permission_error" } };
 		const captured: CapturedHttpErrorResponse = { status: 403, bodyText: JSON.stringify(payload), bodyJson: payload };
-		const message = await finalizeErrorMessage(new Error("403 403"), undefined, captured);
+		const message = await finalizeErrorDisplayMessage(new Error("403 403"), undefined, captured);
 
 		expect(message).toBe(`403 ${core} (type=permission_error)`);
 	});
@@ -177,7 +177,7 @@ describe("finalizeErrorMessage", () => {
 	it("joins a provider body the thrown message does not carry", async () => {
 		const payload = { message: "upstream exploded" };
 		const captured: CapturedHttpErrorResponse = { status: 500, bodyText: JSON.stringify(payload), bodyJson: payload };
-		const message = await finalizeErrorMessage(new Error("500 boom"), undefined, captured);
+		const message = await finalizeErrorDisplayMessage(new Error("500 boom"), undefined, captured);
 
 		expect(message).toBe("500 boom\nupstream exploded");
 	});

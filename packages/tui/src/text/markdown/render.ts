@@ -10,6 +10,7 @@
  */
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { listMayContinueAt } from "@oh-my-pi/pi-utils/marked-list";
+import { MathBlockScan } from "@oh-my-pi/pi-utils/math-delimiters";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { type Theme, themeCacheId } from "../../theme/contract";
 import { highlightCode, supportsLanguage } from "../highlight";
@@ -21,6 +22,7 @@ import { tokens as ansiTokens } from "../ansi";
 import { pieces, spaces, truncate, visibleWidth, widthEpoch, wrap } from "../width";
 import { FORMATTING_TAGS, type InlineContext, type InlineEnvironment, PLAIN_CONTEXT, renderInline } from "./inline";
 import {
+	lexBlocks,
 	lexInline,
 	lexMarkdown,
 	lexWithPriorDefinitions,
@@ -1016,4 +1018,117 @@ function padVertically(rows: readonly string[], width: number, count: number, ou
 	for (const row of rows) out.push(row);
 	for (let i = 0; i < count; i++) out.push(spaces(width));
 	return out;
+}
+
+/** @internal The size of the first preview probe window. */
+export const PROBE_WINDOW_BYTES = 2 * 1024;
+
+/** Leading rows of a finished Markdown document. */
+export interface MarkdownHead {
+	/** Each row equals the same row of a whole-document render. */
+	readonly rows: readonly string[];
+	/** Source after the cut was not rendered, so the number of hidden rows is only a minimum. */
+	readonly truncated: boolean;
+}
+
+function firstProbeSize(text: string): number {
+	const blank = text.indexOf("\n\n");
+	return blank === -1 ? text.length : Math.max(PROBE_WINDOW_BYTES, blank + 3);
+}
+
+function nextProbeSize(text: string, size: number, blockEnd: number): number {
+	const blank = text.indexOf("\n\n", Math.max(size, blockEnd) - 2);
+	return blank === -1 ? text.length : Math.max(2 * size, blank + 3);
+}
+
+const WHITESPACE_LINE = /[^\S\n]*(\n|$)/y;
+
+/**
+ * The last complete block boundary before the window's final token. Stop before a token that
+ * doesn't tile the source (a bare math environment may consume more than its raw), or a display
+ * block whose closer lies beyond the window. A list that can continue across a blank line stays
+ * whole. The source after a cut must begin with real content, not part of the blank separator.
+ */
+function probeBoundary(text: string, size: number, mathBlocks: MathBlockScan): { end: number; blockEnd: number } {
+	const tokens = lexBlocks(text.slice(0, size));
+	const base = tokens.length > 0 && !text.startsWith(tokens[0]!.raw) ? 1 : 0;
+	let endIndex = tokens.length - 1;
+	let blockEnd = 0;
+	for (let i = 0, pos = base; i < tokens.length; pos += tokens[i]!.raw.length, i++) {
+		if (!text.startsWith(tokens[i]!.raw, pos)) {
+			endIndex = Math.min(endIndex, i);
+			break;
+		}
+		if (tokens[i]!.type === "math") continue;
+		const block = mathBlocks.at(pos);
+		if (block !== undefined) {
+			blockEnd = pos + block.raw.length;
+			endIndex = Math.min(endIndex, i);
+			break;
+		}
+	}
+	let end = 0;
+	for (let i = 0, pos = base; i < endIndex; i++) {
+		const raw = tokens[i]!.raw;
+		pos += raw.length;
+		if (!raw.endsWith("\n\n")) continue;
+		const previous = i > 0 ? tokens[i - 1] : undefined;
+		if (previous?.type !== "list" || !listMayContinueAt(text, pos, previous.raw)) end = pos;
+	}
+	if (end === 0 || end >= text.length || text[end] === " " || text[end] === "\n") return { end: 0, blockEnd };
+	WHITESPACE_LINE.lastIndex = end;
+	return { end: WHITESPACE_LINE.test(text) ? 0 : end, blockEnd };
+}
+
+/**
+ * A definition can resolve references anywhere in the document, including above a cut. Match
+ * conservatively at any nesting depth; a false positive only makes a preview render whole.
+ * Scan once rather than restarting a search at every `[` in bracket-heavy text.
+ */
+function hasRefDefAnywhere(text: string): boolean {
+	if (!text.includes("]:")) return false;
+	let open = false;
+	for (let i = 0; i < text.length; i++) {
+		const c = text.charCodeAt(i);
+		if (c === 0x0a) open = false;
+		else if (c === 0x5b) open = true;
+		else if (c === 0x5d && open && text.charCodeAt(i + 1) === 0x3a) return true;
+	}
+	return false;
+}
+
+/**
+ * Render more than `minRows` leading rows, or the whole finished document if it is shorter or
+ * cannot be cut safely. Probe growing block-only windows, then render only a stable prefix.
+ * References, CRs, vertical padding and streaming options retain whole-document rendering.
+ */
+export function renderMarkdownHead(
+	source: string,
+	width: number,
+	options: MarkdownOptions,
+	minRows: number,
+): MarkdownHead {
+	const normalized = repairOrphanClosingFence(normalizeSource(source, false));
+	if (
+		!options.stream &&
+		!options.paddingY &&
+		normalized.length >= 2 * PROBE_WINDOW_BYTES &&
+		!normalized.includes("\r") &&
+		!hasRefDefAnywhere(normalized)
+	) {
+		const mathBlocks = new MathBlockScan(normalized);
+		for (let size = firstProbeSize(normalized); size < normalized.length;) {
+			const boundary = probeBoundary(normalized, size, mathBlocks);
+			if (boundary.end > 0) {
+				const head = normalized.slice(0, boundary.end);
+				// A fence the lexer sees inside HTML can pair with one after the cut. Rendering the
+				// prefix must not repair it differently from the whole document.
+				if (repairOrphanClosingFence(head) !== head) break;
+				const rows = renderMarkdown(head, width, options);
+				if (rows.length > minRows) return { rows, truncated: true };
+			}
+			size = nextProbeSize(normalized, size, boundary.blockEnd);
+		}
+	}
+	return { rows: renderMarkdown(source, width, options), truncated: false };
 }

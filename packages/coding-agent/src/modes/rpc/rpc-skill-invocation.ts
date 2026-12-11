@@ -1,0 +1,85 @@
+/**
+ * The `/skill:<name>` invocation RPC prompts use, shared with extension
+ * `sendUserInput`. A leaf module: the extension action builders import it, and
+ * importing `rpc-mode` from there would load the slash-command registry
+ * while it is still initializing.
+ */
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { ImageContent } from "@oh-my-pi/pi-ai";
+import {
+	type BuiltSkillPromptMessage,
+	parseSkillInvocation,
+	type Skill,
+	type SkillPromptInput,
+	type SkillRediscoverySource,
+} from "../../extensibility/skills";
+import type { AgentSession } from "../../session/agent-session";
+import type { InputOrigin } from "../../session/agent-session-types";
+import { createSkillPromptMessage } from "../skill-command";
+
+export type RpcSkillCommandSession = Pick<
+	AgentSession,
+	"buildUserSkillPrompt" | "renderUserSkillPrompt" | "promptCustomMessage" | "skills" | "skillsSettings"
+> &
+	SkillRediscoverySource;
+
+export interface RpcSkillInvocation extends SkillPromptInput {
+	skill: Skill;
+}
+
+/**
+ * Fast in-memory pre-check for a skill invocation: settings gate, text shape,
+ * and skill lookup. Returns null when the message is not a runnable skill
+ * command. Performs no I/O — safe to run on the RPC serial queue.
+ */
+export function resolveRpcSkillInvocation(session: RpcSkillCommandSession, text: string): RpcSkillInvocation | null {
+	if (!session.skillsSettings?.enableSkillCommands) return null;
+	const parsed = parseSkillInvocation(text, [text]);
+	if (!parsed) return null;
+	const { name, ...input } = parsed;
+	const skill = session.skills.find(candidate => candidate.name === name);
+	return skill ? { skill, ...input } : null;
+}
+
+/** Options for {@link runRpcSkillCommand}. */
+export interface RpcSkillCommandOptions {
+	/** How the skill prompt queues while the agent is streaming (default: steer). */
+	streamingBehavior?: "steer" | "followUp" | "aside";
+	/** The skill prompt message, when the caller has already built it. */
+	prebuilt?: BuiltSkillPromptMessage;
+	/** Called once the session admits the prompt. */
+	onPromptAdmitted?: () => void;
+	/** Called with the messages admitted to a pending queue. */
+	onPromptQueued?: (queued: readonly AgentMessage[]) => void;
+	/** Images sent after the skill prompt text. */
+	images?: ImageContent[];
+	/** Caller correlation id recorded as `tag` on the skill prompt message. */
+	tag?: string;
+	/** Marks a client's skill prompt as input from outside the session. */
+	origin?: InputOrigin;
+}
+
+/**
+ * Slow half of a skill invocation: builds the skill prompt message (file I/O)
+ * and dispatches it through the full prompt pipeline (usage preflight,
+ * compaction checks, provider calls). Resolves once the turn is scheduled.
+ * Must not run on the RPC serial queue's response path — register it with
+ * watchAndReportPromptResult and answer the command once it is admitted.
+ */
+export async function runRpcSkillCommand(
+	session: RpcSkillCommandSession,
+	invocation: RpcSkillInvocation,
+	options: RpcSkillCommandOptions = {},
+): Promise<boolean> {
+	const { streamingBehavior = "steer", prebuilt, onPromptAdmitted, onPromptQueued, images, tag, origin } = options;
+	const built = prebuilt ?? (await session.buildUserSkillPrompt(invocation.skill, invocation));
+	const message = createSkillPromptMessage(built, images);
+	return session.promptCustomMessage(tag === undefined ? message : { ...message, tag }, {
+		streamingBehavior,
+		queueChipText: built.details.prompt,
+		onPromptAdmitted,
+		onPromptQueued,
+		throwOnDrop: true,
+		origin,
+	});
+}

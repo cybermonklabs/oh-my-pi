@@ -23,7 +23,7 @@ describe("native loader candidate resolution", () => {
 					file: {
 						filename: "pi_natives.linux-x64.node",
 						size: 1,
-						hash: "0000000000000001",
+						sha256: "1".padStart(64, "0"),
 						zstdPath: "/$bunfs/root/pi_natives.linux-x64-a1b2c3d4.node.zst",
 					},
 				},
@@ -118,7 +118,14 @@ describe("platform leaf beside a bun-cache copy of the core package", () => {
 		const manifest = { name: "@oh-my-pi/pi-natives", version: VERSION };
 		const optional = declaresLeaf ? { optionalDependencies: { [LEAF_PACKAGE]: VERSION } } : {};
 		fs.writeFileSync(path.join(coreDir, "package.json"), JSON.stringify({ ...manifest, ...optional }));
-		for (const file of ["loader-state.js", "embedded-addon.js", "version-sentinel.js"]) {
+		for (const file of [
+			"loader-state.js",
+			"embedded-addon.js",
+			"version-sentinel.js",
+			"natives-dir.js",
+			"regular-file.js",
+			"workspace-sources.js",
+		]) {
 			fs.copyFileSync(path.join(import.meta.dir, "..", "native", file), path.join(native, file));
 		}
 		fs.mkdirSync(leafDir, { recursive: true });

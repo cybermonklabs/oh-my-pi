@@ -19,6 +19,7 @@ import type {
 	Model,
 	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
+import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
 import { buildModelProviderPriorityRank } from "@oh-my-pi/pi-catalog/identity";
 import { getProjectDir, logger } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
@@ -146,7 +147,7 @@ export async function drainBenchStream(
 			firstTokenAt = now();
 		}
 		if (event.type === "error") {
-			return { ok: false, error: event.error.errorMessage ?? "request failed" };
+			return { ok: false, error: errorDisplayText(event.error) ?? "request failed" };
 		}
 		if (event.type === "done") {
 			message = event.message;
@@ -154,7 +155,7 @@ export async function drainBenchStream(
 	}
 	message ??= await stream.result();
 	if (message.stopReason === "error" || message.errorMessage) {
-		return { ok: false, error: message.errorMessage ?? "request failed" };
+		return { ok: false, error: errorDisplayText(message) ?? "request failed" };
 	}
 	return { ok: true, message, firstTokenAt };
 }

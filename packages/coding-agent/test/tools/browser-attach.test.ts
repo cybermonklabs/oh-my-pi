@@ -1321,3 +1321,78 @@ describe("probeCdpStatus", () => {
 		expect(await probe(new URL(`http://127.0.0.1:${await findFreeCdpPort()}`), { timeoutMs: 500 })).toBeNull();
 	});
 });
+
+// A connected tab must take the viewport regardless of its committed start page.
+// All three starts work offline: blank, Chromium's own page, and a loopback page.
+describe.skipIf(!CHROMIUM_AVAILABLE)("a connected browser's tab takes the viewport an open asks for", () => {
+	let server: Bun.Server<undefined> | undefined;
+	beforeAll(() => {
+		server = serve(
+			() =>
+				new Response("<!doctype html><title>start</title><p>start page</p>", {
+					headers: { "content-type": "text/html" },
+				}),
+		);
+	});
+	afterAll(() => {
+		server?.stop(true);
+	});
+
+	const startPages: Array<[string, () => string]> = [
+		["a blank page", () => "about:blank"],
+		["a page of Chromium's own", () => "chrome://version/"],
+		["a web page", () => `http://127.0.0.1:${server!.port}/`],
+	];
+	for (const [label, startUrl] of startPages) {
+		test(`on ${label}`, async () => {
+			// Start blank, then navigate using the test's client: headless Chromium
+			// started on chrome://version/ can show chrome://new-tab-page/ instead.
+			await using chromium = await spawnChromium("omp-connected-start-", [
+				"--window-size=900,700",
+				"--force-device-scale-factor=2",
+				"about:blank",
+			]);
+			await using prelude = makePrelude("connected-start");
+			const { invoke } = prelude;
+			const name = uniqueName("connected-start");
+			const start = startUrl();
+			const puppeteer = await loadPuppeteer();
+			const driver = await puppeteer.connect({ browserURL: chromium.cdpUrl, defaultViewport: null });
+			try {
+				const [startTab] = await driver.pages();
+				if (!startTab) throw new Error("Chromium has no tab");
+				await startTab.goto(start);
+			} finally {
+				await driver.disconnect();
+			}
+
+			// Size the adopted tab only after its first navigation commits. While
+			// that navigation is pending, Chromium applies no size at all.
+			const app = { cdp_url: chromium.cdpUrl, target: start };
+			const href = { action: "run", name, code: "return await tab.evaluate(() => location.href);" };
+			let committed = false;
+			while (!committed) {
+				let details: unknown;
+				try {
+					await invoke({ action: "open", name, app });
+					details = (await invoke(href)).details;
+				} catch {
+					// The target cannot match until the page has committed.
+				}
+				committed = !!details && typeof details === "object" && "value" in details && details.value === start;
+				await invoke({ action: "close", name }).catch(() => {});
+				// Chromium runs in another process; fake timers cannot advance its navigation.
+				if (!committed) await Bun.sleep(100);
+			}
+			const asked = { width: 390, height: 844, deviceScaleFactor: 2 };
+			const sized = await invoke({ action: "open", name, app, viewport: { width: 390, height: 844 } });
+			expect(sized.details).toMatchObject({ viewport: asked });
+			const page = await invoke({
+				action: "run",
+				name,
+				code: "return await tab.evaluate(() => ({ width: innerWidth, height: innerHeight, deviceScaleFactor: devicePixelRatio }));",
+			});
+			expect(page.details).toMatchObject({ value: asked });
+		}, 30_000);
+	}
+});

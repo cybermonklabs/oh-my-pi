@@ -161,6 +161,92 @@ describe("EventController error banner", () => {
 		expect(showPinnedError).toHaveBeenCalledWith("Retry failed after 3 attempts: Service unavailable");
 	});
 
+	it("pins and re-pins omp's display text while matching the retry end on the provider's text", async () => {
+		const errorMessage = "400 invalid_request_error: bad block";
+		const errorDisplayMessage = `${errorMessage}\nraw-http-request=/home/u/.omp/logs/http-400-requests/1.json`;
+		const message = errorReply(errorMessage, {
+			errorId: AIError.create(AIError.Flag.Transient),
+			errorDisplayMessage,
+		});
+		const { controller, showPinnedError, showError } = await endedOn(message);
+		expect(showPinnedError).toHaveBeenCalledWith(errorDisplayMessage);
+		showPinnedError.mockClear();
+
+		await emit(controller, "auto_retry_end", {
+			success: false,
+			attempt: 3,
+			finalError: errorMessage,
+		});
+
+		expect(showError).not.toHaveBeenCalled();
+		expect(showPinnedError).toHaveBeenCalledWith(`Retry failed after 3 attempts: ${errorDisplayMessage}`);
+	});
+
+	const poolUnavailableReason =
+		"All accounts allowed by the session OAuth account pool for anthropic are unusable: account rejected by org policy";
+	const fitSkipped = "Fallback skipped for context fit: anthropic/claude-haiku-4-5.";
+
+	it.each([
+		["pool exhaustion", poolUnavailableReason, "", "after-pin"],
+		["context-fit rejection", "", fitSkipped, "none"],
+		["combined diagnostics", poolUnavailableReason, fitSkipped, "after-pin"],
+		["combined diagnostics on a pre-rewritten turn", poolUnavailableReason, fitSkipped, "before-pin"],
+	] as const)(
+		"keeps the provider failure pinned with %s",
+		async (_name, poolReason, fitDiagnostic, recoveryTiming) => {
+			const errorMessage = "529 overloaded_error: Overloaded";
+			const errorDisplayMessage = `${errorMessage}\nraw-http-request=/home/u/.omp/logs/http-529-requests/1.json`;
+			const message = errorReply(errorMessage, {
+				errorId: AIError.create(AIError.Flag.Transient),
+				errorDisplayMessage,
+			});
+			const budgetPrefix = "Retry budget exhausted after 3 retries: ";
+			const poolAnnotation = poolReason ? `\n\n${poolReason}` : "";
+			const recoveredText = {
+				errorMessage: `${budgetPrefix}${errorMessage}${poolAnnotation}`,
+				errorDisplayMessage: `${budgetPrefix}${errorDisplayMessage}${poolAnnotation}`,
+			};
+			if (recoveryTiming === "before-pin") Object.assign(message, recoveredText);
+			const { controller, showPinnedError, clearPinnedError, showError, setErrorPinned } = await endedOn(message);
+			if (recoveryTiming === "after-pin") Object.assign(message, recoveredText);
+			showPinnedError.mockClear();
+			clearPinnedError.mockClear();
+			setErrorPinned.mockClear();
+			const annotations = [poolReason, fitDiagnostic].filter(Boolean).join("\n\n");
+
+			await emit(controller, "auto_retry_end", {
+				success: false,
+				attempt: 3,
+				finalError: `${errorMessage}\n\n${annotations}`,
+			});
+
+			expect(clearPinnedError).not.toHaveBeenCalled();
+			expect(setErrorPinned).not.toHaveBeenCalledWith(false);
+			expect(showError).not.toHaveBeenCalled();
+			expect(showPinnedError).toHaveBeenCalledWith(
+				`Retry failed after 3 attempts: ${errorDisplayMessage}\n\n${annotations}`,
+			);
+		},
+	);
+
+	it("does not pin a different failure that only starts with the same provider wording", async () => {
+		const errorMessage = "Service unavailable";
+		const { controller, showPinnedError, clearPinnedError, showError, setErrorPinned } = await endedOn(
+			transientError(errorMessage),
+		);
+		showPinnedError.mockClear();
+		clearPinnedError.mockClear();
+		setErrorPinned.mockClear();
+		const finalError = `${errorMessage} for a different request\n\n${fitSkipped}`;
+
+		await emit(controller, "auto_retry_end", { success: false, attempt: 3, finalError });
+
+		expect(clearPinnedError).toHaveBeenCalledTimes(1);
+		expect(setErrorPinned).toHaveBeenCalledWith(false);
+		expect(showPinnedError).not.toHaveBeenCalled();
+		expect(showError).toHaveBeenCalledWith(`Retry failed after 3 attempts: ${finalError}`);
+	});
+
 	it("surfaces a local continuation failure instead of the stale pinned provider error", async () => {
 		const providerError = "Service unavailable";
 		const message = transientError(providerError);

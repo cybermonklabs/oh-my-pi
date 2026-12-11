@@ -4,19 +4,45 @@
  *
  * The APIs are synchronous wherever the main classes are, so those calls are
  * `callSync` round trips; async APIs use `call`, and results nobody reads
- * (`setActivity`, `recordReply`, `adopt`) are ordered notifications. Change
- * listeners share one main-side forwarding subscription per proxy, which is
- * dropped once the last local listener unsubscribes; events arrive
- * asynchronously after the main-side change.
+ * (`setActivity`, `recordReply`, `forgetAgent`, `adopt`) are ordered
+ * notifications. Change listeners share one main-side forwarding
+ * subscription per proxy, which is dropped once the last local listener
+ * unsubscribes; events arrive asynchronously after the main-side change.
  */
 import { logger } from "@oh-my-pi/pi-utils";
 import type { AgentAwaitsApi } from "../../registry/agent-awaits";
-import type { AgentLifecycleApi, PersistedSubagentReviverFactory } from "../../registry/agent-lifecycle";
-import type { AgentRegistryApi, RegistryEvent, RegistryListener } from "../../registry/agent-registry";
+import {
+	type AdoptedReviver,
+	type AdoptOptions,
+	type AgentLifecycleApi,
+	type AgentLifecycleDisposeOptions,
+	type AgentReviver,
+	type PersistedSubagentReviverFactory,
+	runReviver,
+} from "../../registry/agent-lifecycle";
+import type {
+	AgentRefExpectation,
+	AgentRef,
+	AgentRegistryApi,
+	RegisterInput,
+	RegistryEvent,
+	RegistryListener,
+} from "../../registry/agent-registry";
 import type { IrcBusApi } from "../../irc/bus";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import { type RemoteObject, remoteClass } from "../rpc";
 import type { AgentLifecycleProtocol, AgentRegistryProtocol, IrcBusProtocol } from "./agents-protocol";
+
+/**
+ * No storage instance crosses the RPC: none encodes (RpcEncodeError, file
+ * storage included). Main's side records file storage for every ref a worker
+ * registers, since a worker run is always file-backed (see serveRegistry).
+ */
+function withoutStorage(input: RegisterInput): RegisterInput {
+	if (input.storage === undefined) return input;
+	const { storage: _storage, ...wire } = input;
+	return wire;
+}
 
 /** Local listeners fed by one lazily opened remote subscription. */
 class ForwardedListeners<A extends unknown[]> {
@@ -78,19 +104,20 @@ export class RemoteAgentAwaits
 /** Worker proxy of main's {@link AgentRegistryApi}. */
 export class RemoteAgentRegistry
 	extends remoteClass<AgentRegistryProtocol>()({
-		register: "callSync",
-		registerIfAvailable: "callSync",
 		reopen: "callSync",
 		reserveLaunch: "callSync",
 		releaseLaunch: "callSync",
 		setHistory: "callSync",
 		setStatus: "callSync",
 		markResultAccepted: "callSync",
+		markRunEnded: "callSync",
+		startRun: "callSync",
 		staleAcceptedRuns: "callSync",
 		setActivity: "notify",
 		attachSession: "callSync",
 		detachSession: "callSync",
 		unregister: "callSync",
+		bindLiveName: "callSync",
 		get: "callSync",
 		list: "callSync",
 		listVisibleTo: "callSync",
@@ -108,6 +135,13 @@ export class RemoteAgentRegistry
 		this.awaits = new RemoteAgentAwaits(remote);
 		this.#listeners = new ForwardedListeners("agent-registry", forward => remote.callSync("subscribe", forward));
 	}
+	register(input: RegisterInput): AgentRef {
+		return this.#remote.callSync("register", withoutStorage(input));
+	}
+
+	registerIfAvailable(input: RegisterInput, expected: AgentRef | null): AgentRef | undefined {
+		return this.#remote.callSync("registerIfAvailable", withoutStorage(input), expected);
+	}
 
 	/** Subscribes on the session's own thread view and reports each transition to main in order. */
 	syncSessionStatus(id: string, session: AgentSessionHandle): () => void {
@@ -121,15 +155,22 @@ export class RemoteAgentRegistry
 	}
 }
 
-/** Worker proxy of main's {@link AgentLifecycleApi}; the reviver factory and teardown are main-only. */
+/** Wrap only the reviver: an arrow made in adopt would also keep that call's other arguments alive. */
+function crossThreadReviver(revive: AdoptedReviver): AgentReviver {
+	return typeof revive === "function" ? revive : expected => runReviver(revive, expected);
+}
+
+/** Worker proxy of main's agent lifecycle; the reviver factory and teardown are main-only. */
 export class RemoteAgentLifecycle
 	extends remoteClass<AgentLifecycleProtocol>()({
-		adopt: "notify",
 		has: "callSync",
 		reclaimDeadCorpse: "call",
 		isParking: "callSync",
+		isReleasing: "callSync",
+		whenReleased: "call",
 		park: "call",
 		ensureLive: "call",
+		ensureLiveTarget: "call",
 		release: "call",
 	})
 	implements AgentLifecycleApi
@@ -145,13 +186,23 @@ export class RemoteAgentLifecycle
 		throw new Error("The persisted subagent reviver factory is owned by the main thread");
 	}
 
+	/** The worker keeps the reviver's live objects; main holds a callable proxy. */
+	adopt(id: string, opts: AdoptOptions, expected?: AgentRefExpectation): void {
+		const revive = opts.revive && crossThreadReviver(opts.revive);
+		this.#remote.notify("adopt", id, revive === opts.revive ? opts : { ...opts, revive }, expected);
+	}
 	/** Identity across the link: only main's registry (this worker's proxy of it) is managed. */
 	manages(registry: AgentRegistryApi): boolean {
 		return registry instanceof RemoteAgentRegistry && this.#remote.callSync("manages", registry);
 	}
 
-	dispose(_deadlineAt?: number): Promise<void> {
+	dispose(_options?: AgentLifecycleDisposeOptions): Promise<void> {
 		return Promise.reject(new Error("The agent lifecycle is torn down by the main thread"));
+	}
+
+	/** Main's lifecycle releases the agents under `ancestorId` (a helper session hosted here that ends). */
+	releaseUnder(ancestorId: string, options?: AgentLifecycleDisposeOptions): Promise<void> {
+		return this.#remote.call("releaseUnder", ancestorId, options);
 	}
 }
 
@@ -167,5 +218,7 @@ export class RemoteIrcBus
 		park: "callSync",
 		unreadCount: "callSync",
 		recordReply: "notify",
+		forgetAgent: "notify",
+		holdSentMarks: "callSync",
 	})
 	implements IrcBusApi {}

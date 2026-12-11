@@ -188,7 +188,14 @@ async function startRun(options: {
 		/** Whether any request showed the model the peer's message. */
 		sawPeer: () => mock.calls.some(call => latestInput(call.context).includes(PEER_BODY)),
 		followUp: (outputSchema?: object) =>
-			runSubagentFollowUpTurn({ id: AGENT_ID, agent: AGENT, message: "report again", artifactsDir, outputSchema }),
+			runSubagentFollowUpTurn({
+				id: AGENT_ID,
+				agent: AGENT,
+				message: "report again",
+				artifactsDir,
+				outputSchema,
+				storeMaskCwd: cwd,
+			}),
 	};
 }
 

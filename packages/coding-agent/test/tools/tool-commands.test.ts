@@ -271,6 +271,16 @@ describe("dispatchToolCommand", () => {
 		expect(dispatch).toMatchObject({ tool: "no_such_tool", exitCode: 1 });
 	});
 
+	it("leaves a mounted name with no tool, a command a held settings change disabled, out of the commands it lists", async () => {
+		const state = stateOf([queryTool("kept")], { mounted: ["kept", "held"] });
+
+		const { result } = await dispatchToolCommand(state, "no_such_tool", {}, "call-held-listing");
+
+		const text = result.content.map(part => (part.type === "text" ? part.text : "")).join("");
+		expect(text).toContain("Mounted commands: kept.");
+		expect(text).not.toContain("held");
+	});
+
 	// #12871: a lenient tool owns its refusal, so it receives the raw arguments.
 	it("hands raw arguments to a lenient tool on a schema mismatch, minus forged sentinels", async () => {
 		const execute = vi.fn<AgentTool<typeof querySchema>["execute"]>(async () => ({
@@ -281,6 +291,28 @@ describe("dispatchToolCommand", () => {
 		expect<unknown>(execute.mock.calls[0]?.[1]).toEqual({ wrong: 1 });
 		expect(result.content).toEqual([{ type: "text", text: "tool-owned refusal" }]);
 		expect(dispatch).toMatchObject({ tool: "lenient", exitCode: 0 });
+	});
+
+	// #12871: an unknown key beside a valid required field. The schema is closed (`"+": "reject"`), so validation
+	// deletes `extra` to succeed; a lenient tool gets it back, since the raw shape is the tool's to judge.
+	it("keeps an unknown key beside a valid field for a lenient tool with a closed schema", async () => {
+		const closedSchema = type({ q: "string", "+": "reject" });
+		const seen: unknown[] = [];
+		const lenient: AgentTool<typeof closedSchema> = {
+			name: "lenient_closed",
+			label: "lenient_closed",
+			description: "lenient_closed fixture",
+			parameters: closedSchema,
+			lenientArgValidation: true,
+			async execute(_id, args) {
+				seen.push(args);
+				return { content: [{ type: "text", text: "tool-owned refusal" }] };
+			},
+		};
+		const { result, dispatch } = await fixture(lenient).run({ q: "done", extra: "typo" });
+		expect(seen).toEqual([{ q: "done", extra: "typo" }]);
+		expect(result.content).toEqual([{ type: "text", text: "tool-owned refusal" }]);
+		expect(dispatch).toMatchObject({ tool: "lenient_closed", exitCode: 0 });
 	});
 
 	it("records validated args and the effective tier when a decorator changes execution", async () => {

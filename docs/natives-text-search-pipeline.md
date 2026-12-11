@@ -72,7 +72,7 @@ Terminology follows `docs/natives-architecture.md`:
    - `hasMatch` compiles/checks pattern against provided content and returns a boolean.
    - No filesystem scan or listing cache.
 - **Single-file branch**
-   - `grep` resolves the path through the selected filesystem, checks metadata, and searches an explicit file root as text (`ScanParams.text = true`; streamed scans, used only for file roots, never apply binary detection). In line mode, native oversized file roots (`> 4 MiB`) stream in full through `grep-searcher`'s reader inline and provider files are read in full async; in multiline mode, oversized file roots read only their leading 4 MiB.
+   - `grep` resolves the path through the selected filesystem, checks metadata, and searches an explicit file root as text (`ScanParams.text = true`; streamed scans, used only for file roots, never apply binary detection). In line mode, native oversized file roots (`> 4 MiB`) stream in full through `grep-searcher`'s reader inline and provider files stream asynchronously in 64 KiB reads through the same search; in multiline mode, oversized file roots read only their leading 4 MiB.
 - **Directory branch**
    - `omp_xfs::grep::grep` walks with `walk::Options::cache` left `false`: directory searches never read or populate the shared listing cache.
    - The glob compiles to a `omp_xfs::glob::Selector::scope` (files it matches plus every file under a directory it matches) that also prunes the walk; `exclude` patterns compile to `Selector::exclude`.

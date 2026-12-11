@@ -3,11 +3,8 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { buildSkillPromptMessage, renderSkillPromptMessage } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
-import {
-	dispatchRpcSkillPrompt,
-	type RpcSkillCommandSession,
-	tryRunRpcSkillCommand,
-} from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
+import { dispatchRpcSkillPrompt, tryRunRpcSkillCommand } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
+import type { RpcSkillCommandSession } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-skill-invocation";
 import {
 	RpcExtensionUserMessageTracker,
 	RpcPromptResults,
@@ -75,7 +72,11 @@ describe("tryRunRpcSkillCommand", () => {
 		const [[message, options]] = calls;
 		expect(message).toMatchObject({ customType: SKILL_PROMPT_MESSAGE_TYPE, display: true, attribution: "user" });
 		for (const part of [BODY, `[Skill directory: ${dir}]`, "focus on risks"]) expect(message.content).toContain(part);
-		expect(options).toMatchObject({ streamingBehavior: expected, queueChipText: "/skill:reviewer focus on risks" });
+		expect(options).toMatchObject({
+			streamingBehavior: expected,
+			queueChipText: "/skill:reviewer focus on risks",
+			origin: "outside",
+		});
 	});
 
 	test("preserves attached images in skill prompt messages", async () => {
@@ -123,6 +124,7 @@ describe("dispatchRpcSkillPrompt", () => {
 				isStreaming: false,
 				hasAdmittedSubmission: false,
 				queuedMessageCount: 0,
+				wakeSources: undefined,
 			},
 			frame => options.onResult?.(frame),
 		);
@@ -161,9 +163,11 @@ describe("dispatchRpcSkillPrompt", () => {
 		// provider calls) would hang; the answer only waits for admission.
 		const dispatchGate = Promise.withResolvers<void>();
 		let calls = 0;
+		let origin: string | undefined;
 		const result = await dispatch(
 			skillSession(async (_message, options) => {
 				calls += 1;
+				origin = options?.origin;
 				options?.onPromptAdmitted?.();
 				await dispatchGate.promise;
 				return true;
@@ -172,6 +176,8 @@ describe("dispatchRpcSkillPrompt", () => {
 		expect(result).toEqual({ agentInvoked: true });
 		dispatchGate.resolve();
 		await settleUntil(() => calls === 1);
+		// An RPC client's `/skill:` command is input from outside the session.
+		expect(origin).toBe("outside");
 	});
 
 	test("does not answer before admission, unlike the pre-fix immediate ack", async () => {

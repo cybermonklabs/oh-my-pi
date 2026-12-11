@@ -411,6 +411,42 @@ describe("AgentLifecycleManager", () => {
 		expect(onRelease).toHaveBeenCalledTimes(1);
 	});
 
+	it("uses prior then live-global TTL for an omitted scoped TTL, but keeps numeric scoped-host overrides", async () => {
+		vi.useFakeTimers();
+		const reviverFactory: PersistedSubagentReviverFactory = async () => async () => makeSessionStub().session;
+		coldFactory(reviverFactory, TTL * 5);
+		const cases = [
+			{ id: "Prior-Untimed", prior: 0, scoped: undefined },
+			{ id: "Prior-Timed", prior: TTL, scoped: undefined },
+			{ id: "Global-Timed", prior: undefined, scoped: undefined },
+			{ id: "Scoped-Untimed", prior: TTL, scoped: 0 },
+			{ id: "Scoped-Timed", prior: 0, scoped: TTL },
+		];
+		for (const { id, prior, scoped } of cases) {
+			const ref = prior === undefined ? sub(id) : registerIdleSub(id, makeSessionStub().session);
+			if (prior !== undefined) {
+				lifecycle.adopt(id, { idleTtlMs: prior }, ref);
+				await lifecycle.park(id);
+			}
+			await lifecycle.ensureLive(id, { reviverFactory, idleTtlMs: scoped });
+		}
+
+		vi.advanceTimersByTime(TTL);
+		await flushAsync();
+		for (const id of ["Prior-Timed", "Scoped-Timed"]) {
+			expect(registry.get(id)).toMatchObject({ status: "parked", session: null });
+		}
+		for (const id of ["Prior-Untimed", "Scoped-Untimed", "Global-Timed"]) {
+			expect(registry.get(id)?.status).toBe("idle");
+		}
+		vi.advanceTimersByTime(TTL * 4);
+		await flushAsync();
+		expect(registry.get("Global-Timed")).toMatchObject({ status: "parked", session: null });
+		for (const id of ["Prior-Untimed", "Scoped-Untimed"]) {
+			expect(registry.get(id)?.status).toBe("idle");
+		}
+	});
+
 	it("does not let one stuck adopted agent block sibling disposal", async () => {
 		const stuck = gatedSessionStub();
 		const sibling = makeSessionStub();
@@ -419,12 +455,120 @@ describe("AgentLifecycleManager", () => {
 		lifecycle.adopt("stuck-Sub", { idleTtlMs: TTL });
 		lifecycle.adopt("sibling-Sub", { idleTtlMs: TTL });
 
-		await lifecycle.dispose(Date.now());
+		await lifecycle.dispose({ deadlineAt: Date.now() });
 
 		expect(stuck.disposeCalls()).toBe(1);
 		expect(sibling.disposeCalls()).toBe(1);
 		stuck.finish.resolve();
 		await flushAsync();
+	});
+
+	it("releases only the agents under an ancestor and goes on managing the rest", async () => {
+		// If this regresses, a helper session's end (a `/security` scan) releases agents it did not spawn, keeps its own
+		// subagents' subagents alive, or tears down the lifecycle the host session owns.
+		const child = makeSessionStub();
+		const grandchild = makeSessionStub();
+		const hostSub = makeSessionStub();
+		registry.register({ id: "Helper", displayName: "helper", kind: "main", session: null, status: "running" });
+		for (const [id, parentId, stub] of [
+			["Helper-Child", "Helper", child],
+			["Helper-Grandchild", "Helper-Child", grandchild],
+			["Host-Sub", MAIN_AGENT_ID, hostSub],
+		] as const) {
+			registry.register({ id, displayName: "task", kind: "sub", parentId, session: stub.session, status: "idle" });
+			lifecycle.adopt(id, { idleTtlMs: 0 });
+		}
+
+		await lifecycle.releaseUnder("Helper", { ownedJobsEnd: "stop" });
+
+		expect([child.disposeCalls(), grandchild.disposeCalls(), hostSub.disposeCalls()]).toEqual([1, 1, 0]);
+		expect(registry.get("Helper-Child")).toBeUndefined();
+		expect(registry.get("Helper-Grandchild")).toBeUndefined();
+		expect(lifecycle.has("Host-Sub")).toBe(true);
+		expect(AgentLifecycleManager.global()).toBe(lifecycle);
+	});
+
+	for (const { start, name } of [
+		{ start: "during", name: "a revive that starts while the agent's release waits in its release hook" },
+		{ start: "before", name: "a revive whose factory returns while the agent's release waits in its release hook" },
+	] as const) {
+		it(`${name} does not bring the agent back live`, async () => {
+			// If this regresses, an agent revived (a message, an Agent Hub focus) while its release still waits on its
+			// release hook (a workspace cleanup) is adopted and gets a live session that the release never disposes:
+			// a live agent nothing owns any more.
+			const releaseGate = Promise.withResolvers<void>();
+			const factoryGate = Promise.withResolvers<void>();
+			const revived = makeSessionStub();
+			let built = 0;
+			const ref = registerIdleSub("Releasing-Sub", null);
+			registry.setStatus("Releasing-Sub", "parked", ref);
+			lifecycle.adopt("Releasing-Sub", { idleTtlMs: 0, onRelease: () => releaseGate.promise }, ref);
+			lifecycle.setPersistedSubagentReviverFactory(
+				async () => {
+					await factoryGate.promise;
+					return async () => {
+						built++;
+						return revived.session;
+					};
+				},
+				() => 0,
+			);
+			const revive = () =>
+				lifecycle.ensureLive("Releasing-Sub").then(
+					() => "revived",
+					() => "refused",
+				);
+
+			const early = start === "before" ? revive() : undefined;
+			await flushAsync(); // an early revive waits in the factory
+			const releasing = lifecycle.release("Releasing-Sub");
+			await flushAsync(); // the release waits in its hook
+			const revival = early ?? revive();
+			factoryGate.resolve();
+			// The revive settles while the release still waits.
+			const outcome = await revival;
+			releaseGate.resolve();
+			await releasing;
+
+			expect(outcome).toBe("refused");
+			// Every session the revive built is disposed: none is left live.
+			expect(revived.disposeCalls()).toBe(built);
+			expect(lifecycle.has("Releasing-Sub")).toBe(false);
+			expect(registry.get("Releasing-Sub")).toBeUndefined();
+		});
+	}
+
+	it("a kill that completes while a cold revive is prepared leaves the agent unadopted and its release hook run once", async () => {
+		// If this regresses, an agent killed while a message revives it stays adopted after the revive fails: a later
+		// release (the session's end, a helper's end) runs its release hook (a workspace cleanup) a second time.
+		using tempDir = TempDir.createSync("@omp-lifecycle-kill-prepare-");
+		const sessionFile = path.join(tempDir.path(), "Killed-Preparing.jsonl");
+		await Bun.write(sessionFile, "");
+		const factoryGate = Promise.withResolvers<void>();
+		const releaseWorkspace = vi.fn(async () => {});
+		const ref = registerIdleSub("Killed-Preparing", null, sessionFile);
+		registry.setStatus("Killed-Preparing", "parked", ref);
+		lifecycle.adopt("Killed-Preparing", { idleTtlMs: 0, onRelease: releaseWorkspace }, ref);
+		lifecycle.setPersistedSubagentReviverFactory(
+			async () => {
+				await factoryGate.promise;
+				return async () => makeSessionStub().session;
+			},
+			() => 0,
+		);
+
+		const revival = lifecycle.ensureLive("Killed-Preparing").then(
+			() => "revived",
+			() => "refused",
+		);
+		await flushAsync(); // the revive waits in the persisted factory
+		expect(await lifecycle.release("Killed-Preparing", ref, { tombstone: true })).toBe(true);
+		factoryGate.resolve();
+
+		expect(await revival).toBe("refused");
+		expect(lifecycle.has("Killed-Preparing")).toBe(false);
+		await lifecycle.dispose();
+		expect(releaseWorkspace).toHaveBeenCalledTimes(1);
 	});
 
 	it("a delayed release cannot remove or mutate a replacement ref with the same id", async () => {
@@ -448,6 +592,96 @@ describe("AgentLifecycleManager", () => {
 		expect(replacement).toMatchObject({ status: "idle", session: replacementSession.session });
 		expect(replacementSession.disposeCalls()).toBe(0);
 		expect(lifecycle.has("cas-Sub", replacement)).toBe(true);
+	});
+
+	it("settles a wait for an agent's release only once the last of two overlapping releases of it is over", async () => {
+		// If this regresses, of two overlapping releases of an agent, a kill's, which took no adoption and ends first,
+		// settles the wait for the agent's release while the other (an ACP close's, which took the adoption) still waits
+		// in the release hook: an isolated run's end that waits for the release then finds no hook called, takes the
+		// cleanup over and removes the worktree whose changes that hook was to capture.
+		const hookGate = Promise.withResolvers<void>();
+		let hookCalls = 0;
+		const stub = makeSessionStub();
+		const ref = registerIdleSub("Overlap-Sub", stub.session, null);
+		lifecycle.adopt(
+			"Overlap-Sub",
+			{
+				idleTtlMs: 0,
+				onRelease: () => {
+					hookCalls++;
+					return hookGate.promise;
+				},
+			},
+			ref,
+		);
+
+		// The close's release takes the adoption and, once it has disposed the session, waits in the hook.
+		const closing = lifecycle.release("Overlap-Sub");
+		// The kill's release finds no adoption left and calls no hook.
+		const killing = lifecycle.release("Overlap-Sub", ref, { tombstone: true });
+		let waited = false;
+		const waiting = lifecycle.whenReleased("Overlap-Sub").then(() => {
+			waited = true;
+		});
+		expect(await killing).toBe(true);
+		await flushAsync();
+
+		expect(hookCalls).toBe(1);
+		expect(lifecycle.isReleasing("Overlap-Sub")).toBe(true);
+		expect(waited).toBe(false);
+		hookGate.resolve();
+		expect(await closing).toBe(true);
+		await waiting;
+		expect(lifecycle.isReleasing("Overlap-Sub")).toBe(false);
+	});
+
+	it("reads an agent's release as in flight after the released session's dispose unregistered the agent", async () => {
+		// If this regresses, a release whose session's dispose unregisters the agent (a subagent session's own dispose
+		// does, through unregisterUnlessParked) reads as over while it still waits in the release hook: an isolated run's
+		// end in that window finds no release in flight, takes the cleanup over and removes the worktree whose changes
+		// the hook was to capture.
+		const hookGate = Promise.withResolvers<void>();
+		const stub = makeSessionStub(async () => {
+			registry.unregister("Unregistered-Sub");
+		});
+		const ref = registerIdleSub("Unregistered-Sub", stub.session, null);
+		lifecycle.adopt("Unregistered-Sub", { idleTtlMs: 0, onRelease: () => hookGate.promise }, ref);
+
+		const releasing = lifecycle.release("Unregistered-Sub");
+		let waited = false;
+		const waiting = lifecycle.whenReleased("Unregistered-Sub").then(() => {
+			waited = true;
+		});
+		await flushAsync();
+
+		expect(stub.disposeCalls()).toBe(1);
+		expect(registry.get("Unregistered-Sub")).toBeUndefined();
+		expect(lifecycle.isReleasing("Unregistered-Sub")).toBe(true);
+		expect(waited).toBe(false);
+		hookGate.resolve();
+		expect(await releasing).toBe(true);
+		await waiting;
+		expect(lifecycle.isReleasing("Unregistered-Sub")).toBe(false);
+	});
+
+	it("adopt(Main) is a no-op: Main is never adopted or parked", async () => {
+		vi.useFakeTimers();
+		const stub = makeSessionStub();
+		registry.register({
+			id: MAIN_AGENT_ID,
+			displayName: "main",
+			kind: "main",
+			session: stub.session,
+			status: "idle",
+		});
+		lifecycle.adopt(MAIN_AGENT_ID, { idleTtlMs: TTL });
+
+		expect(lifecycle.has(MAIN_AGENT_ID)).toBe(false);
+		vi.advanceTimersByTime(TTL * 10);
+		await flushAsync();
+		expect(registry.get(MAIN_AGENT_ID)?.status).toBe("idle");
+		expect(registry.get(MAIN_AGENT_ID)?.session).toBe(stub.session);
+		expect(stub.disposeCalls()).toBe(0);
 	});
 
 	it("isParking is true while park is in flight; session is detached before dispose", async () => {
@@ -600,6 +834,26 @@ describe("AgentLifecycleManager", () => {
 		expect(await fresh).toBe(replacementSession);
 		expect(registry.get(id)).toBe(replacement);
 		expect(replacement.status).toBe("idle");
+	});
+
+	it("ensureLive while a release disposes the session of the park it cancelled does not get that session", async () => {
+		// If this regresses, a message to an agent whose release (a helper's end, the session's teardown) cancelled its
+		// idle park is delivered into the session that release is disposing, and is lost with it.
+		const disposeGate = Promise.withResolvers<void>();
+		const stub = makeSessionStub(() => disposeGate.promise);
+		registerIdleSub("Released-Parking", stub.session);
+		lifecycle.adopt("Released-Parking", { idleTtlMs: 0 });
+
+		// Same tick: the release cancels the park before it detaches, then disposes the session slowly.
+		const parking = lifecycle.park("Released-Parking");
+		const releasing = lifecycle.release("Released-Parking");
+		const handedOut = await lifecycle.ensureLive("Released-Parking").catch(() => undefined);
+		disposeGate.resolve();
+		await Promise.all([parking, releasing]);
+
+		expect(handedOut).toBeUndefined();
+		expect(stub.disposeCalls()).toBe(1);
+		expect(registry.get("Released-Parking")).toBeUndefined();
 	});
 
 	it("ensureLive after park detaches waits for dispose then revives once", async () => {
@@ -788,6 +1042,44 @@ describe("AgentLifecycleManager", () => {
 		expect(restoredRegistry.get(workerId)?.status).toBe("parked");
 	});
 
+	it("a killed agent reopened as its helper ends does not come back live", async () => {
+		// If this regresses, a message that reopens a killed subagent of a helper session (a `/security` scan) brings
+		// it back live after the helper's end: the end came between the reopen and its revive and found neither.
+		using tempDir = TempDir.createSync("@omp-lifecycle-reopen-release-");
+		const sessionFile = path.join(tempDir.path(), "Helper-Killed.jsonl");
+		await Bun.write(sessionFile, "");
+		registry.register({ id: "Helper", displayName: "helper", kind: "main", session: null, status: "running" });
+		const killed = registry.register({
+			id: "Helper-Killed",
+			displayName: "task",
+			kind: "sub",
+			parentId: "Helper",
+			session: makeSessionStub().session,
+			sessionFile,
+			status: "running",
+		});
+		expect(await lifecycle.release("Helper-Killed", killed, { tombstone: true })).toBe(true);
+		const revived = makeSessionStub();
+		const helperEnds: Promise<void>[] = [];
+		lifecycle.setPersistedSubagentReviverFactory(
+			async ref => {
+				// The reopened generation's revive starts, before ensureLive tracks it: the helper ends now.
+				if (ref !== killed) helperEnds.push(lifecycle.releaseUnder("Helper", { ownedJobsEnd: "stop" }));
+				return async () => revived.session;
+			},
+			() => 0,
+		);
+
+		const outcome = await lifecycle.ensureLive("Helper-Killed").then(
+			() => "revived",
+			() => "refused",
+		);
+		await Promise.all(helperEnds);
+
+		expect(outcome).toBe("refused");
+		expect(registry.get("Helper-Killed")).toBeUndefined();
+		expect(lifecycle.has("Helper-Killed")).toBe(false);
+	});
 	it.each([undefined, { refused: "it ran isolated" }])(
 		"a killed transcript no reviver can rebuild stays killed (%j)",
 		async refusal => {
@@ -804,6 +1096,73 @@ describe("AgentLifecycleManager", () => {
 			expect(await tombstoneExists(sessionFile)).toBe(true);
 		},
 	);
+
+	it("ensureLive reopens a killed or aborted agent through a call-scoped reviver when no global factory is set", async () => {
+		using tempDir = TempDir.createSync("@omp-lifecycle-reopen-scoped-");
+		// ACP installs no global factory; its sessions pass their own reviver per call.
+		const killedFile = path.join(tempDir.path(), "Scoped-Killed.jsonl");
+		const abortedFile = path.join(tempDir.path(), "Scoped-Aborted.jsonl");
+		await Bun.write(killedFile, "");
+		await Bun.write(abortedFile, "");
+		const killed = registry.register({
+			id: "Scoped-Killed",
+			displayName: "task",
+			kind: "sub",
+			parentId: MAIN_AGENT_ID,
+			session: makeSessionStub().session,
+			sessionFile: killedFile,
+			status: "running",
+		});
+		expect(await lifecycle.release("Scoped-Killed", killed, { tombstone: true })).toBe(true);
+		// An aborted row with no kill marker, as a persisted scan or a hard-aborted run leaves it.
+		const aborted = registry.register({
+			id: "Scoped-Aborted",
+			displayName: "task",
+			kind: "sub",
+			parentId: MAIN_AGENT_ID,
+			session: null,
+			sessionFile: abortedFile,
+			status: "aborted",
+		});
+
+		const factoryCalls: string[] = [];
+		const revived = new Map<string, AgentSession>();
+		const reviverFactory: PersistedSubagentReviverFactory = async ref => {
+			factoryCalls.push(ref.id);
+			return async () => {
+				const session = makeSessionStub().session;
+				revived.set(ref.id, session);
+				return session;
+			};
+		};
+
+		for (const [id, terminal] of [
+			["Scoped-Killed", killed],
+			["Scoped-Aborted", aborted],
+		] as const) {
+			const session = await lifecycle.ensureLive(id, { reviverFactory, idleTtlMs: 0 });
+			expect(session).toBe(revived.get(id)!);
+			const live = registry.get(id);
+			expect(live).not.toBe(terminal);
+			expect(live).toMatchObject({ status: "idle", session });
+		}
+		// The reopen probe and the cold revive both used the call-scoped reviver.
+		expect(factoryCalls).toEqual(["Scoped-Killed", "Scoped-Killed", "Scoped-Aborted", "Scoped-Aborted"]);
+		expect(await Bun.file(`${killedFile}.tombstone`).exists()).toBe(false);
+
+		// The call-scoped reviver is never kept on the manager.
+		const otherFile = path.join(tempDir.path(), "Scoped-Other.jsonl");
+		await Bun.write(otherFile, "");
+		registry.register({
+			id: "Scoped-Other",
+			displayName: "task",
+			kind: "sub",
+			session: null,
+			sessionFile: otherFile,
+			status: "aborted",
+		});
+		await expect(lifecycle.ensureLive("Scoped-Other")).rejects.toThrow(/cannot be revived.*no reviver registered/);
+	});
 
 	it("tombstone release survives the dispose-path unregister racing the sidecar write (#10531)", async () => {
 		using tempDir = TempDir.createSync("@omp-lifecycle-tombstone-race-");
@@ -864,7 +1223,7 @@ describe("AgentLifecycleManager", () => {
 
 			const revival = lifecycle.ensureLive(id);
 			await flushAsync();
-			await lifecycle.dispose(Date.now());
+			await lifecycle.dispose({ deadlineAt: Date.now() });
 			gate.resolve();
 
 			await expect(revival).rejects.toThrow(/disposed/);
@@ -881,7 +1240,7 @@ describe("AgentLifecycleManager", () => {
 	);
 
 	it("a new top-level owner can cold-revive after the previous global lifecycle was disposed", async () => {
-		await lifecycle.dispose(Date.now());
+		await lifecycle.dispose({ deadlineAt: Date.now() });
 		const revived = makeSessionStub();
 		sub("Next-Owner");
 		lifecycle = AgentLifecycleManager.global();

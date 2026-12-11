@@ -39,13 +39,25 @@ For each server, `connectServers()`:
 
 Discovery and list requests carry the `stale-ok` hint, so a server the host already knows answers within the startup window without a process. A stale entry is served at once and revalidated by the host; a difference arrives as a list-change notification. A server the host has never seen is probed first, which takes as long as the server takes to start.
 
-There are no deferred or cached tool handles in the session: a server that has not answered by the end of the startup window contributes nothing until it does, and then registers through the manager's tools-changed callback.
+The session uses ordinary `MCPTool` handles. Eager servers that miss the startup window contribute tools later through the manager's tools-changed callback. Lazy catalog reads finish before `connectServers` returns, so their tools are in the initial snapshot.
+
+A server with `lazy: true` stays dormant. When its resolved identity has stored discovery and an era, its link uses `cache-only` reads: no probe, upstream start or revalidation. A valid lazy server is not reported as unavailable by print mode; an invalid config still reports its validation error. Catalog reads update last-use time, so catalogs read by dormant sessions survive a quiet month.
+
+Dormant startup executes no credential commands and performs no OAuth refresh. A hashed reference connects an unresolved command configuration to the host catalog that configuration last reached. The reference includes the helper's project directory, profile database, declared credentials and inherited account selectors; it stores no command stdout. First use resolves live credentials and retargets to the real credential identity before sending upstream. A newer config replaces a pending lookup as well as an installed dormant link, so stale lookups cannot restore old tools.
+
+Old `agent.db` `mcp_tools:<name>` rows are read only after a host-cache miss. The importer verifies their version, expiry and unresolved config hash, including the historical policy-exclusion hashes. It imports tools into the existing host result store, but writes no era, capabilities, instructions or `server/discover` result. The old database is not rewritten. Both imported tools and catalogs selected through an unresolved-command reference can supply a tool-only seed: `catalogState: "seed"` is availability, not discovery, and takes no host lease.
+
+The first use of a tool-only seed resolves the real era and reloads discovery and tools before the invocation can be sent. It uses the existing shared activation, cancellation, deadline and retry paths; concurrent first calls do not duplicate an invocation. `connected` is emitted only after the real catalog is ready. For an already-discovered dormant link whose credentials change, catalog reload and the initiating call can still finish independently, so consumers needing the updated catalog wait for the lifecycle event.
+
+`waitForStartup` waits for pending catalog publication, reconnects and reloads, including mounted servers outside the configured startup names. Print mode refreshes the session from that final snapshot before its first prompt. Dormant servers are still absent from the unavailable-server report: waiting for a local catalog does not ask them to start.
 
 ### Manager state
 
 `MCPManager` keeps connections, pending connects, tools in stable name order, source metadata, unresolved configs (so reconnect can re-resolve credentials), listeners, per-session tool scopes, tracked resource subscriptions, and the latest upstream status per server. Each manager owns one instance id, sent with every attach; it identifies the manager's private unit for handshake-era servers.
 
 `getConnectionStatus(name)` reports `connected` once discovery and `tools/list` succeeded on the link's current attachment, `connecting` during a connect, reconnect or re-attach, and `disconnected` otherwise; `waitForStartup` and print-mode readiness use the same test, so a server whose reload failed is not counted as ready even though its previous tools stay registered. `getServerRuntime(name)` returns the host's view (`McpUpstreamStatus`): era, `idle`/`starting`/`running`/`failed`, pid, how many sessions are attached, and the last exit. `/mcp list` shows it.
+
+A dormant lazy link reports `disconnected` even though its stored tools are available. `/mcp list` and `/extensions` distinguish it with “connects on first use”. `/mcp test` releases its temporary probe before seeding the session through a manual reconnect; the release wait is bounded to two seconds. If seeding joins a failed automatic reconnect it makes its own attempt, and if that fails it reports the separate session failure.
 
 ### Tool calls
 
@@ -58,6 +70,7 @@ There is no reconnect ladder, crash breaker or background retry schedule in the 
 - `reconnectServer(name, { manual })` re-resolves credentials. If they changed, the link retargets to the new identity. A manual reconnect (`/mcp reconnect`) additionally sends `omp/restart`, which stops the upstream and clears the host's crash guard; automatic recovery never restarts an upstream, because a modern one is shared with other sessions. Then discovery and catalogs are reloaded.
 - If the tunnel is lost (daemon restart), the link fails its in-flight requests as non-retryable, re-attaches, re-sends its roots, and the manager re-opens subscriptions and reloads catalogs.
 - A 401/403 from a remote server, including one from the first era probe, calls the manager's refresh hook once; fresh headers retarget the link and the request is retried once. Resource subscriptions of the old identity are not replayed; the manager re-derives them from the reloaded catalog.
+- A handshake-era HTTP server that accepted a request and then refuses to resume its stream with `401`/`403` makes the host ask the session (`omp/credentials`). The same hook refreshes once; the host sends only the resume GET again with the fresh headers, never the request, and the link moves later requests to the refreshed identity while requests already sent finish on the old unit. The request's own deadline and abort bound the whole wait.
 - A handshake-era HTTP server that expired its session answers 404: the host retires that session and the retried call opens a new one.
 - `/mcp test`, the OAuth discovery probe and other one-off connections pass `live: true`, which sends the `no-store` hint so every answer comes from the server, not the store.
 

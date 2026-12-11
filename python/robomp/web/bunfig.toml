@@ -1,0 +1,5 @@
+# Bun reads only the bunfig.toml of the directory `bun test` starts in.
+[test]
+# Scrubs ambient configuration and marks every child a test spawns as a test child; see
+# scripts/test-preload.ts.
+preload = ["../../../scripts/test-preload.ts"]

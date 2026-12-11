@@ -35,7 +35,7 @@ export async function reloadTuiPluginState(ctx: InteractiveModeContext): Promise
 	clearPluginRootsAndCaches(projectPath ? [projectPath] : undefined);
 	const { refreshAgentDiscovery } = await import("../task");
 	await refreshAgentDiscovery(ctx.sessionManager.getCwd(), ctx.session.effectiveExtensionRoots);
-	await ctx.refreshSkillState();
+	await ctx.refreshSkillState({ rediscover: true });
 	await ctx.refreshSlashCommandState();
 	resetCapabilities();
 	if (ctx.mcpManager) {

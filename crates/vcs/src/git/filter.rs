@@ -89,6 +89,8 @@ impl<'repo> WorktreeFilter<'repo> {
 			.pipeline
 			.convert_to_worktree(&bytes, path.as_bytes().as_bstr(), to_worktree::Options {
 				can_delay:        Delay::Forbid,
+				// gix otherwise writes the bytes unconverted with only a trace
+				// warning; surface the failure instead.
 				unknown_encoding: to_worktree::UnknownEncoding::Fail,
 			})
 			.map_err(|err| Error::backend(self.op, err))?

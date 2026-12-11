@@ -176,6 +176,15 @@ export interface BashPtyOptions {
 	onStdin?: (write: (data: string) => void) => void;
 }
 
+/**
+ * Heads the output when the embedded shell dropped part of it: the command
+ * finished before its timeout, but past the timeout nothing took its output
+ * for 2 s (5 s on Windows), so the shell stopped delivering it
+ * (`ShellRunResult.outputDropped`). The exit code is still the command's.
+ */
+export const OUTPUT_DROPPED_NOTICE =
+	"Output incomplete: the command finished before its timeout, but delivery of its output stalled after the timeout and the rest was dropped";
+
 /** A command's captured output (the sink's summary, column-cap and middle-elision fields included) and how it ended. */
 export interface BashResult extends OutputSummary {
 	exitCode: number | undefined;
@@ -194,8 +203,9 @@ export interface BashResult extends OutputSummary {
 	/** The command ended with `set -e` on; the next command starts with it off. */
 	errexit?: boolean;
 	/**
-	 * The shell stopped delivering output before the command's output ended (the output
-	 * consumer stalled or failed), so `output` lacks its tail; `exitCode` is still the command's own.
+	 * The shell stopped delivering output before the command's output ended: finite
+	 * reader shutdown discarded a tail, or the output consumer stalled or failed.
+	 * `exitCode` is still the command's own.
 	 */
 	outputIncomplete?: boolean;
 	/** Terminal graphics extracted from raw stdout before sanitization or truncation. */
@@ -353,8 +363,8 @@ const shellSessionsInUse = new Set<string>();
  */
 const retainedShells = new Map<Shell, string>();
 const RETAIN_REAP_INTERVAL_MS = 5_000;
-// Native cancellation may spend two seconds unwinding the shell before its
-// N-API chunk bridge drains. The JS watchdog must not race that teardown.
+// Native owns explicit deadlines and may keep draining at the consumer's pace
+// afterwards. Only lack of delivered chunks may trip the JS hang backstop.
 const NATIVE_TIMEOUT_FALLBACK_GRACE_MS = 5_000;
 // Upper bound on how long a cancelled run that returned before its native run
 // settled keeps the persistent session busy. Native cancellation normally
@@ -1000,6 +1010,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	}
 
 	let timeoutTimer: NodeJS.Timeout | undefined;
+	let lastNativeChunkAt: number | undefined;
 	const timeoutDeferred = Promise.withResolvers<"timeout">();
 	const requestedTimeoutMs = options?.timeout;
 	const deadlineTimeoutMs = requestedTimeoutMs === 0 ? undefined : Math.max(1_000, requestedTimeoutMs ?? 300_000);
@@ -1011,6 +1022,9 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			: deadlineTimeoutMs;
 		let fallbackAt = performance.now() + fallbackTimeoutMs;
 		const onDeadline = (): void => {
+			if (nativeOwnsTimeout && lastNativeChunkAt !== undefined) {
+				fallbackAt = Math.max(fallbackAt, lastNativeChunkAt + NATIVE_TIMEOUT_FALLBACK_GRACE_MS);
+			}
 			// A timer can fire early by the clock the deadline and wall time use: after the
 			// host slept, timers count the sleep while the native deadline does not. Wait out
 			// the rest, or a running command is reported timed out (and the backend hung)
@@ -1030,8 +1044,8 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				return;
 			}
 			// Explicit timeouts are enforced inside omp-natives via `timeoutMs`.
-			// Give native cancellation time to flush pipeline output and drain the
-			// N-API bridge before this result-only watchdog gives up on the run.
+			// Keep accepting a progressing drain, even past deadline + grace;
+			// only a native run that stopped delivering output hits this backstop.
 			if (!nativeOwnsTimeout) {
 				abortCurrentExecution();
 			}
@@ -1096,6 +1110,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			(err, chunk) => {
 				if (!err) {
 					enqueueChunk(chunk);
+					if (nativeOwnsTimeout) lastNativeChunkAt = performance.now();
 				}
 			},
 		);
@@ -1122,10 +1137,9 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			}
 			let notice = "cancelled";
 			if (winner.kind === "timeout" && deadlineTimeoutMs !== undefined) {
-				// With an explicit timeout the native shell owns enforcement and
-				// this JS timer is only a backstop. If it still wins, the native
-				// run never returned — any output is stuck in the undrained pipe,
-				// so this is not a confirmed empty run (#10308).
+				// With an explicit timeout native owns enforcement. This backstop
+				// wins only after delivery stopped, not merely because the drain
+				// outlasted the deadline. Native never confirmed an empty run (#10308).
 				notice = formatTimeoutNotice(deadlineTimeoutMs);
 				if (nativeOwnsTimeout) notice += "; shell unresponsive, output may be incomplete";
 			}
@@ -1200,9 +1214,14 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			}
 		}
 
-		// Normal completion. A tail the native bridge discarded is surfaced, never passed off as the whole output.
-		// The minimizer's rewrite comes from the native capture, so it is whole even when the stream was not.
-		const outputIncomplete = winner.result.outputIncomplete && !minimizedMeta;
+		// A complete native capture can repair bridge loss. A past-deadline
+		// drop uses its own notice, not the generic incomplete-output flag.
+		const outputIncomplete = !winner.result.outputDropped && winner.result.outputIncomplete && !minimizedMeta;
+		const outputNotice = winner.result.outputDropped
+			? OUTPUT_DROPPED_NOTICE
+			: outputIncomplete
+				? formatOutputIncompleteNotice(winner.result.exitCode)
+				: undefined;
 		return {
 			exitCode: winner.result.exitCode,
 			cancelled: false,
@@ -1214,7 +1233,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			...(outputIncomplete ? { outputIncomplete: true } : {}),
 			...settleTrace(),
 			...(await settleFork()),
-			...(await dump(outputIncomplete ? formatOutputIncompleteNotice(winner.result.exitCode) : undefined)),
+			...(await dump(outputNotice)),
 		};
 	} catch (err) {
 		resetSession = true;

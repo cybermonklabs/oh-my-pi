@@ -200,6 +200,11 @@ export class NativeSurfaces {
 		return this.#screen?.backend.idOf(node) ?? this.#inline.idOf(node);
 	}
 
+	/** Wait for the active surface's current description, bounded by its ack-stall span. */
+	accepted(): Promise<void> {
+		return (this.#screen?.backend ?? this.#inline).accepted();
+	}
+
 	/** The undescribed node `top` stands under: its page, or the wrapper of the bare sheet it is. */
 	#parentOf(top: UiNode | undefined, page: Page | undefined): UiNode | undefined {
 		if (!top) return page?.node;

@@ -3,7 +3,7 @@ import { type } from "@oh-my-pi/omptype";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/sdk";
-import type { AsyncJobSnapshot } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSession, AsyncJobSnapshot } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
 describe("AsyncJobManager ownership across concurrent top-level sessions", () => {
@@ -17,6 +17,93 @@ describe("AsyncJobManager ownership across concurrent top-level sessions", () =>
 		AsyncJobManager.resetForTests();
 	});
 	afterAll(() => kit[Symbol.asyncDispose]());
+
+	/** Starts a subagent with the root's job manager, as the task executor does. */
+	function spawnSubagent(root: AgentSession) {
+		return kit.start({
+			parentTaskPrefix: "0-Sub",
+			taskDepth: 1,
+			agentId: "0-Sub",
+			asyncJobManager: root.asyncJobManager,
+		});
+	}
+
+	/** Registers jobs owned by this agent that run until `release` settles. */
+	function registerHeldJobs(session: AgentSession, ownerId: string, count: number, release: Promise<void>): string[] {
+		const manager = session.asyncJobManager!;
+		const ids: string[] = [];
+		for (let i = 0; i < count; i++) {
+			ids.push(
+				manager.register(
+					"bash",
+					`sleep 300 (${ownerId} ${i})`,
+					async () => {
+						await release;
+						return "done";
+					},
+					{ ownerId },
+				),
+			);
+		}
+		return ids;
+	}
+
+	it("runs 101 background jobs between a root session with async.maxJobs 0 and a subagent under it", async () => {
+		const root = await kit.start({ settings: Settings.isolated({ "async.maxJobs": 0 }) });
+		const subagent = await spawnSubagent(root);
+		const release = Promise.withResolvers<void>();
+		try {
+			expect(subagent.asyncJobManager).toBe(root.asyncJobManager!);
+			const ids = [
+				...registerHeldJobs(root, "Main", 50, release.promise),
+				...registerHeldJobs(subagent, "0-Sub", 51, release.promise),
+			];
+			expect(root.asyncJobManager!.getRunningJobs().map(job => job.id)).toEqual(ids);
+		} finally {
+			release.resolve();
+			await root.asyncJobManager!.waitForAll();
+			await subagent.dispose();
+			await root.dispose();
+		}
+	}, 60000);
+
+	it("lets a root session's async.maxJobs above 100 cap it and its subagent", async () => {
+		const root = await kit.start({ settings: Settings.isolated({ "async.maxJobs": 101 }) });
+		const subagent = await spawnSubagent(root);
+		const release = Promise.withResolvers<void>();
+		try {
+			registerHeldJobs(root, "Main", 50, release.promise);
+			registerHeldJobs(subagent, "0-Sub", 51, release.promise);
+			expect(root.asyncJobManager!.getRunningJobs()).toHaveLength(101);
+			expect(() => registerHeldJobs(subagent, "0-Sub", 1, release.promise)).toThrow(
+				"Background job limit reached (101)",
+			);
+		} finally {
+			release.resolve();
+			await root.asyncJobManager!.waitForAll();
+			await subagent.dispose();
+			await root.dispose();
+		}
+	}, 60000);
+
+	it("still refuses the 101st background job of a root session and its subagent at the async.maxJobs default", async () => {
+		const root = await spawn();
+		const subagent = await spawnSubagent(root);
+		const release = Promise.withResolvers<void>();
+		try {
+			registerHeldJobs(root, "Main", 50, release.promise);
+			registerHeldJobs(subagent, "0-Sub", 50, release.promise);
+			expect(() => registerHeldJobs(subagent, "0-Sub", 1, release.promise)).toThrow(
+				"Background job limit reached (100)",
+			);
+			expect(root.asyncJobManager!.getRunningJobs()).toHaveLength(100);
+		} finally {
+			release.resolve();
+			await root.asyncJobManager!.waitForAll();
+			await subagent.dispose();
+			await root.dispose();
+		}
+	}, 60000);
 
 	it("does not cancel the primary session's running jobs when a secondary session disposes (#1923)", async () => {
 		const primary = await spawn();

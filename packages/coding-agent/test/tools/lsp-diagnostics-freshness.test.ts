@@ -195,8 +195,9 @@ describe("LSP diagnostics freshness", () => {
 			const result = await writethroughOf(false, false)(filePath, FORMATTED);
 			expect(result.finalContent).toBe(FORMATTED);
 			expect(await Bun.file(filePath).text()).toBe(FORMATTED);
-			expect(notify).toHaveBeenCalledWith(cwd, [{ filePath, type: FileChangeType.Created }], undefined);
+			expect(notify).toHaveBeenCalledWith(cwd, [{ filePath, type: FileChangeType.Created }]);
 			expect(lspConfig.loadConfig).not.toHaveBeenCalled();
+			expect(lspConfig.getServersForFile).not.toHaveBeenCalled();
 			expect(getOrCreate).not.toHaveBeenCalled();
 			vi.restoreAllMocks();
 		}
@@ -379,15 +380,13 @@ describe("LSP diagnostics freshness", () => {
 	it("announces batched sibling writes before syncing the diagnostic target", async () => {
 		const tsPath = file("probe.tsx");
 		const events: string[] = [];
-		const notifySignals: Array<AbortSignal | undefined> = [];
 		mockLspServer(cwd, (client, uri) =>
 			publishDiagnostics(client, uri, [], client.openFiles.get(uri)?.version ?? null),
 		);
 		vi.spyOn(lspConfig, "getServersForFile").mockImplementation((_config, filePath) =>
 			filePath.endsWith(".module.scss") ? [] : [["test-lsp", TEST_SERVER]],
 		);
-		vi.spyOn(lspClient, "notifyWorkspaceWatchedFiles").mockImplementation(async (_cwd, changes, notifySignal) => {
-			notifySignals.push(notifySignal);
+		vi.spyOn(lspClient, "notifyWorkspaceWatchedFiles").mockImplementation(async (_cwd, changes) => {
 			for (const change of changes) events.push(`watched:${path.basename(change.filePath)}:${change.type}`);
 		});
 		vi.spyOn(lspClient, "syncContent").mockImplementation(async (client, filePath) => {
@@ -406,7 +405,6 @@ describe("LSP diagnostics freshness", () => {
 		});
 		expect(result.diagnostics?.summary).toBe("no issues");
 		expect(events[0]).toBe(`watched:probe.module.scss:${FileChangeType.Created}`);
-		expect(notifySignals.some(signal => signal instanceof AbortSignal)).toBe(true);
 		expect(events).toContain("sync:probe.tsx");
 	});
 

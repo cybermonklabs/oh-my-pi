@@ -2,12 +2,14 @@ import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { scheduler } from "node:timers/promises";
 import type { InputEvent, TerminalCapabilities, TerminalDriver } from "@oh-my-pi/pi-tui/driver/contract";
 import { createTerminalDriver } from "@oh-my-pi/pi-tui/driver/index";
 import type { ScreenSwitch, TerminalIdentity, TerminalInput, TerminalPort } from "@oh-my-pi/pi-tui/driver/io";
 import { ALT_LEAVE, AUTOWRAP_ON, CURSOR_SHOW, STREAM_RESET } from "@oh-my-pi/pi-tui/driver/output/ansi";
 import { streamSink, type StreamSink } from "@oh-my-pi/pi-tui/driver/output/sink";
 import { jamoWidth, setJamoWidth } from "@oh-my-pi/pi-tui/text/width";
+import { logger } from "@oh-my-pi/pi-utils";
 
 import { terminalCapabilities } from "../helpers/Utui1";
 
@@ -297,8 +299,9 @@ describe("createTerminalDriver terminal quirks", () => {
 		});
 	});
 
-	it("hands the terminal back once when it goes away, and reports why", async () => {
+	it("releases input once when the terminal goes away, without writing a restore", async () => {
 		const { driver, input, output } = await setup();
+		const before = output();
 
 		const reasons: string[] = [];
 		driver.onDisconnect(reason => reasons.push(reason));
@@ -306,7 +309,7 @@ describe("createTerminalDriver terminal quirks", () => {
 		input.disconnect("stdin closed");
 		expect(reasons).toEqual(["stdin ended"]);
 		expect(input.log).toEqual(["start", "stop"]);
-		expect(output()).toContain("<restore>");
+		expect(output()).toBe(before);
 	});
 
 	const stallingWrites: [string, (driver: TerminalDriver) => void][] = [
@@ -450,7 +453,7 @@ describe("createTerminalDriver terminal quirks", () => {
 	});
 
 	it.skipIf(process.platform === "win32")(
-		"emits STREAM_RESET, CURSOR_SHOW, and <restore> when restoreNow interrupts stop() over a real streamSink with an in-flight >64 KiB frame",
+		"emits STREAM_RESET, CURSOR_SHOW, and <restore> when restoreNow interrupts stop() over a real streamSink with a queued >64 KiB frame",
 		async () => {
 			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tui-driver-restore-"));
 			const outPath = path.join(dir, "restore.bin");
@@ -506,5 +509,78 @@ describe("createTerminalDriver terminal quirks", () => {
 		expect(input.log).toContain("stop");
 		expect(delivered.split("<restore>").length - 1).toBe(1);
 		expect(delivered).not.toContain("<input-restore>");
+	});
+});
+
+describe("accepting a row dismissal", () => {
+	it("paints through backlog and waits for the dismissal's bytes, not later writes", async () => {
+		vi.useFakeTimers();
+		let pending = 0;
+		const writes: string[] = [];
+		const { driver } = await setup(
+			{},
+			{
+				pending: () => pending,
+				write: data => {
+					writes.push(data);
+					pending += Buffer.byteLength(data);
+				},
+				onDrain: () => {},
+			},
+		);
+		try {
+			pending = 100_000;
+			let accepted = false;
+			const wait = driver
+				.renderAccepted(() => {
+					driver.present({ viewport: [], cursor: null, fullscreen: ["dismissed"] });
+				})
+				.then(() => {
+					accepted = true;
+				});
+			const mark = pending;
+			driver.writeRaw("later");
+			vi.advanceTimersByTime(10);
+			await scheduler.yield();
+			expect(accepted).toBe(false);
+			pending -= mark;
+			vi.advanceTimersByTime(10);
+			await scheduler.yield();
+			await wait;
+			expect(pending).toBe(Buffer.byteLength("later"));
+			expect(writes.join("")).toContain("dismissed");
+		} finally {
+			pending = 0;
+			await driver.stop();
+			vi.useRealTimers();
+		}
+	});
+
+	it("bounds the acceptance wait when the writer never delivers", async () => {
+		vi.useFakeTimers();
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const { driver } = await setup({}, { pending: () => 1, onDrain: () => {} });
+		try {
+			let accepted = false;
+			const wait = driver
+				.renderAccepted(() => driver.writeRaw("dismissed"))
+				.then(() => {
+					accepted = true;
+				});
+			vi.advanceTimersByTime(4_990);
+			await scheduler.yield();
+			expect(accepted).toBe(false);
+			vi.advanceTimersByTime(10);
+			await scheduler.yield();
+			await wait;
+			expect(accepted).toBe(true);
+			expect(warn).toHaveBeenCalledWith("Terminal did not take a frame within the accept span; continuing", {
+				undelivered: 1,
+			});
+		} finally {
+			await driver.stop();
+			vi.useRealTimers();
+			warn.mockRestore();
+		}
 	});
 });

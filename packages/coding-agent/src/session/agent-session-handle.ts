@@ -8,6 +8,7 @@
  * represented by a proxy with the same surface. The TUI's focused-subagent
  * view additionally reads {@link AgentViewSession}.
  */
+import type { SessionStorage } from "./session-storage";
 import type { AgentMessage, AgentTool, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Effort, ImageContent, Model, ServiceTier, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
@@ -22,6 +23,7 @@ import type { ExtensionRunner } from "../extensibility/extensions";
 import type { ContextUsage } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
 import type { GoalModeState } from "../goals/state";
+import type { SessionStoreMask } from "../secrets/session-store-mask";
 import type { TokenRateReading } from "../utils/token-rate";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
@@ -38,6 +40,7 @@ import type {
 	EphemeralTurnResult,
 	Prewalk,
 	PromptOptions,
+	QueuedMessageTarget,
 	QueueSnapshot,
 	ResolvedRoleModel,
 	RoleModelCycle,
@@ -63,6 +66,8 @@ export interface AgentSessionManagerHandle {
 	getSessionFile(): string | undefined;
 	/** Artifacts directory, or null when the session is not persisted. */
 	getArtifactsDir(): string | null;
+	/** Storage holding the session's transcript tree. */
+	getStorage?(): SessionStorage;
 	/** Cumulative usage, including off-transcript model calls and nested task results. */
 	getUsageStatistics(): UsageStatistics;
 	/** Spend the session held when it was forked; its counters start from zero above it. */
@@ -138,6 +143,8 @@ export interface AgentSessionHandle {
 	readonly sessionFile: string | undefined;
 	/** Current model, when selected. */
 	readonly model: Model | undefined;
+	/** The model the session asked for; `model` is the route serving its runs. */
+	readonly requestedModel: Model | undefined;
 	/** Effective thinking level applied to the agent. */
 	readonly thinkingLevel: ThinkingLevel | undefined;
 	/** Model actually serving requests when a fallback is active. */
@@ -170,10 +177,20 @@ export interface AgentSessionHandle {
 	prompt(text: string, options?: PromptOptions): Promise<boolean>;
 	/** Queue a steering message for the next step boundary. */
 	steer(text: string, images?: ImageContent[], options?: SteerOptions): Promise<void>;
+	/**
+	 * Take back the queued steer or follow-up the caller submitted as `target` (its
+	 * text, or the {@link SteerOptions.queueId} it named a steer with), with its
+	 * hidden companions; false when it is no longer queued (delivered or removed).
+	 * A named steer a run took off the queue but has not put into its context yet
+	 * answers once that run takes it (false) or puts it back (taken back then).
+	 */
+	removeQueuedMessage(target: QueuedMessageTarget, queue: "steering" | "followUp"): boolean | Promise<boolean>;
 	/** Abort the current operation and wait for the agent to become idle. */
 	abort(options?: {
 		goalReason?: "interrupted" | "internal";
 		reason?: string;
+		/** The session is going away: a turn waiting to retry is cut off for `omp --restore`, not stopped. */
+		cutOff?: boolean;
 		preserveCompaction?: boolean;
 		deliverQueuedMessages?: boolean;
 		detachTools?: boolean;
@@ -223,6 +240,8 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	putBlobSync(data: Buffer, options?: BlobPutOptions): BlobPutResult;
 	/** Path of a session artifact, or null when it is gone. */
 	getArtifactPath(id: string): Promise<string | null>;
+	/** The mask the session's stored writes apply now (the /btw history too), or `null` while its `secrets.maskSessionStore` is off. */
+	storeMask(): SessionStoreMask | null;
 }
 
 /** TTSR rule source the TUI's link resolver reads. */

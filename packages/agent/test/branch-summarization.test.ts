@@ -236,6 +236,21 @@ describe("branch summarization", () => {
 		expect(outcome).toEqual({ aborted: true });
 	});
 
+	test("reports a failed summary's shown text, with its request-dump path", async () => {
+		const entries = chain(user("Summarize this branch."));
+		const result = await summarize(entries, {
+			completeImpl: async () => ({
+				...createAssistantMessage([], "error"),
+				errorStatus: 400,
+				errorMessage: "HTTP 400\nunknown model",
+				errorDisplayMessage:
+					"HTTP 400 from http://localhost:11434/api/chat\nunknown model\nraw-http-request=/tmp/1.json",
+			}),
+		});
+
+		expect(result.error).toContain("raw-http-request=/tmp/1.json");
+	});
+
 	test("returns an error for a summary that hit the output limit, without another call", async () => {
 		const summarizer = recordingSummarizer(() =>
 			createAssistantMessage([{ type: "text", text: "The branch still needs" }], "length"),

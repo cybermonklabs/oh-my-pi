@@ -8,7 +8,12 @@ import { isOfficialAnthropicApiUrl } from "@oh-my-pi/pi-catalog/compat/anthropic
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { defaultSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
-import { readModelCache, writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import {
+	getModelCacheWriteStats,
+	readModelCache,
+	takeModelCacheRowTurn,
+	writeModelCache,
+} from "@oh-my-pi/pi-catalog/model-cache";
 import { fingerprintStaticModels, resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import * as bundled from "@oh-my-pi/pi-catalog/models";
 import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
@@ -1004,12 +1009,16 @@ describe("model cache materialized round trip", () => {
 		// Live headers with no static source: the cache omits them and the row cannot be restored offline.
 		const model = chatSpec({ id: "tenant-model", provider: PROVIDER, headers: { "X-Tenant": "tenant-a" } });
 		const source = discovery<ModelSpec[] | null>([model]);
-		const options = authoritative(dbPath, source);
+		let now = 1_000_000;
+		const options = authoritative(dbPath, source, () => now);
 		expect(ids((await resolveProviderModels(options, "online")).models)).toEqual([model.id]);
+		const writes = getModelCacheWriteStats();
+		now = 2_000_000;
 		source.result = null;
 		await resolveProviderModels(options, "online");
+		expect(getModelCacheWriteStats()).toEqual(writes);
 
-		// The clock does not advance: a rewritten empty snapshot would read back fresh and skip this fetch.
+		// An attempted rewrite would change freshness even though omitted headers remain unresolved.
 		source.result = [model];
 		expect(ids((await resolveProviderModels(options, "online-if-uncached")).models)).toEqual([model.id]);
 		expect(source.fetches).toBe(3);
@@ -1089,5 +1098,262 @@ describe("model cache materialized round trip", () => {
 		expect(source.fetches).toBe(1);
 		expect(byId(refreshed.models, aliasSpec.id)?.headers).toEqual(headers);
 		expect(byId((await resolveProviderModels(options, "offline")).models, aliasSpec.id)).toBeUndefined();
+	});
+});
+
+describe("sliced refresh cache ordering", () => {
+	type Spec = ModelSpec<"openai-completions">;
+	interface Sources {
+		endpoint?: () => Promise<readonly Spec[] | null>;
+		modelsDev?: () => Promise<readonly Spec[] | null>;
+		authoritative?: boolean;
+		strategy?: "online" | "online-if-uncached";
+		restoreCachedHeaders?: () => { headers: Record<string, string> };
+	}
+	const rows = (prefix: string, count: number, provider: string) =>
+		Array.from({ length: count }, (_, index) => chatSpec({ id: `${prefix}-${index}`, provider }));
+	const refresh = (dbPath: string, providerId: string, now: number, sources: Sources) =>
+		resolveProviderModels(
+			{
+				providerId,
+				staticModels: [],
+				cacheDbPath: dbPath,
+				now: () => now,
+				dynamicModelsAuthoritative: sources.authoritative ?? true,
+				fetchDynamicModels: sources.endpoint,
+				restoreCachedHeaders: sources.restoreCachedHeaders,
+				...(sources.modelsDev
+					? {
+							modelsDev: {
+								fetch: sources.modelsDev,
+								map: (payload: readonly Spec[] | null) => {
+									if (payload === null) throw new Error("shared catalog unavailable");
+									return payload;
+								},
+							},
+						}
+					: {}),
+			},
+			sources.strategy ?? "online",
+		);
+
+	// These timers order actual event-loop turns. Fake timers would prevent the
+	// slicer from demonstrating that a later fetch can finish during an earlier build.
+	const later =
+		<T>(after: Promise<void>, value: T) =>
+		async () => {
+			await after;
+			const turn = Promise.withResolvers<void>();
+			setTimeout(turn.resolve, 0);
+			await turn.promise;
+			return value;
+		};
+
+	async function race(
+		name: string,
+		passes: (dbPath: string, provider: string) => Promise<unknown>[],
+		priorCount = 1,
+	): Promise<{ ids: string[]; authoritative: boolean | undefined }> {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), `pi-catalog-${name}-`));
+		const dbPath = path.join(dir, "models.db");
+		const provider = `${name}-test`;
+		writeModelCache(provider, 500_000, rows("prior", priorCount, provider).map(buildModel), false, "", dbPath);
+		let now = 0;
+		const clock = spyOn(performance, "now").mockImplementation(() => now++);
+		try {
+			await Promise.all(passes(dbPath, provider));
+			const stored = readModelCache(provider, Infinity, () => 0, dbPath);
+			return { ids: stored?.models.map(model => model.id).sort() ?? [], authoritative: stored?.authoritative };
+		} finally {
+			clock.mockRestore();
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	}
+
+	it("writes in fetch-completion order even when the first result takes longer to build", async () => {
+		const first = Promise.withResolvers<void>();
+		const stored = await race("fetch-order", (db, provider) => [
+			refresh(db, provider, 1_000_000, {
+				endpoint: async () => {
+					first.resolve();
+					return rows("old", 300, provider);
+				},
+			}),
+			refresh(db, provider, 1_100_000, { endpoint: later(first.promise, rows("new", 1, provider)) }),
+		]);
+		expect(stored).toEqual({ ids: ["new-0"], authoritative: true });
+	});
+
+	it("lets a refresh that starts first but fetches last write last", async () => {
+		const fetched = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		await race("start-order", (db, provider) => {
+			const first = refresh(db, provider, 1_000_000, {
+				endpoint: async () => {
+					fetched.resolve();
+					await release.promise;
+					return rows("late", 1, provider);
+				},
+			});
+			const second = (async () => {
+				await fetched.promise;
+				await refresh(db, provider, 1_100_000, { endpoint: async () => rows("early", 1, provider) });
+				expect(readModelCache(provider, Infinity, () => 0, db)?.models.map(model => model.id)).toEqual(["early-0"]);
+				release.resolve();
+				await first;
+				expect(readModelCache(provider, Infinity, () => 0, db)?.models.map(model => model.id)).toEqual(["late-0"]);
+			})();
+			return [first, second];
+		});
+	});
+
+	it("copies a preceding successful catalog on a later failed refresh without treating that failure as fresh authority", async () => {
+		const first = Promise.withResolvers<void>();
+		let failedStale: boolean | undefined;
+		const stored = await race("failure-after-success", (db, provider) => [
+			refresh(db, provider, 1_000_000, {
+				strategy: "online-if-uncached",
+				endpoint: async () => {
+					first.resolve();
+					return rows("fetched", 300, provider);
+				},
+			}),
+			refresh(db, provider, 1_100_000, {
+				strategy: "online-if-uncached",
+				endpoint: later(first.promise, null),
+			}).then(result => {
+				failedStale = result.stale;
+			}),
+		]);
+		expect(stored.ids).toHaveLength(300);
+		expect(stored.authoritative).toBe(false);
+		expect(failedStale).toBe(true);
+	});
+
+	it("lets a later success replace a failed refresh's sliced copy of a large prior catalog", async () => {
+		const first = Promise.withResolvers<void>();
+		const stored = await race(
+			"success-after-failure",
+			(db, provider) => [
+				refresh(db, provider, 1_000_000, {
+					endpoint: async () => {
+						first.resolve();
+						return null;
+					},
+				}),
+				refresh(db, provider, 1_100_000, { endpoint: later(first.promise, rows("new", 1, provider)) }),
+			],
+			300,
+		);
+		expect(stored).toEqual({ ids: ["new-0"], authoritative: true });
+	});
+
+	it("merges a later partial refresh with the complete catalog its predecessor wrote", async () => {
+		const first = Promise.withResolvers<void>();
+		const stored = await race("partial-after-complete", (db, provider) => [
+			refresh(db, provider, 1_000_000, {
+				endpoint: async () => {
+					first.resolve();
+					return rows("fetched", 300, provider);
+				},
+			}),
+			refresh(db, provider, 1_100_000, {
+				authoritative: false,
+				endpoint: later(first.promise, null),
+				modelsDev: later(first.promise, rows("dev", 1, provider)),
+			}),
+		]);
+		expect(stored.ids).toHaveLength(301);
+		expect(stored.ids).toContain("dev-0");
+		expect(stored.authoritative).toBe(false);
+	});
+
+	it("keeps both sources when concurrent partial refreshes fail different sources", async () => {
+		const first = Promise.withResolvers<void>();
+		const stored = await race("partial-sources", (db, provider) => [
+			refresh(db, provider, 1_000_000, {
+				authoritative: false,
+				endpoint: async () => null,
+				modelsDev: async () => {
+					first.resolve();
+					return rows("dev", 300, provider);
+				},
+			}),
+			refresh(db, provider, 1_100_000, {
+				authoritative: false,
+				endpoint: later(first.promise, rows("endpoint", 1, provider)),
+				modelsDev: later(first.promise, null),
+			}),
+		]);
+		expect(stored.ids).toHaveLength(302);
+		expect(stored.ids).toContain("prior-0");
+		expect(stored.ids).toContain("dev-0");
+		expect(stored.ids).toContain("endpoint-0");
+		expect(stored.authoritative).toBe(false);
+	});
+
+	it("does not resurrect prior rows after an empty authoritative endpoint answer", async () => {
+		const first = Promise.withResolvers<void>();
+		const stored = await race("empty-then-partial", (db, provider) => [
+			refresh(db, provider, 1_000_000, {
+				endpoint: async () => {
+					first.resolve();
+					return [];
+				},
+				modelsDev: async () => rows("dev", 300, provider),
+			}),
+			refresh(db, provider, 1_100_000, {
+				endpoint: later(first.promise, null),
+				modelsDev: later(first.promise, rows("partial", 1, provider)),
+			}),
+		]);
+		expect(stored.ids).toEqual(["partial-0"]);
+	});
+
+	it("releases a turn when header restoration throws after the fetch", async () => {
+		const first = Promise.withResolvers<void>();
+		await race("throwing-turn", (db, provider) => [
+			(async () => {
+				await refresh(db, provider, 900_000, {
+					endpoint: async () => [chatSpec({ id: "keyed", provider, headers: { "X-Key": "key" } })],
+				});
+				let reads = 0;
+				const failing = refresh(db, provider, 1_000_000, {
+					endpoint: async () => {
+						first.resolve();
+						return null;
+					},
+					restoreCachedHeaders: () => {
+						if (++reads === 2) throw new Error("restore failed");
+						return { headers: { "X-Key": "key" } };
+					},
+				});
+				const next = refresh(db, provider, 1_100_000, {
+					endpoint: later(first.promise, rows("next", 1, provider)),
+					restoreCachedHeaders: () => ({ headers: { "X-Key": "key" } }),
+				});
+				await expect(failing).rejects.toThrow("restore failed");
+				await next;
+				expect(readModelCache(provider, Infinity, () => 0, db)?.models.map(model => model.id)).toEqual(["next-0"]);
+			})(),
+		]);
+	});
+
+	it("keeps early-disposed turns chained and treats dotted paths as the same row", async () => {
+		const db = path.join(os.tmpdir(), "pi-catalog-turn-order-unopened.db");
+		using first = takeModelCacheRowTurn("turn-order", db);
+		const second = takeModelCacheRowTurn("turn-order", db);
+		second[Symbol.dispose]();
+		using third = takeModelCacheRowTurn("turn-order", `${os.tmpdir()}/./pi-catalog-turn-order-unopened.db`);
+		let ready = false;
+		void third.ready.then(() => {
+			ready = true;
+		});
+		await first.ready;
+		await Promise.resolve();
+		expect(ready).toBe(false);
+		first[Symbol.dispose]();
+		await third.ready;
+		expect(ready).toBe(true);
 	});
 });

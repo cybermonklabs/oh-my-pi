@@ -124,9 +124,9 @@ Confirm the export is present and `__piNativesBuildVersion()` reports the packag
 
 ### Stale variant or cache wins
 
-Compiled and staged Windows loads can also win from `<getNativesDir()>/<version>` before package paths. The root honors `PI_NATIVES_DIR` first (trimmed, `~`-expanded, and normalized; empty or relative values are ignored), then `$XDG_DATA_HOME/omp/natives` when `$XDG_DATA_HOME/omp` exists, otherwise `~/.omp/natives`.
+Compiled loads probe their build's `<getNativesDir()>/<version>/embedded-<sha256>/<addon>` before ordinary paths; Windows installs stage in `<getNativesDir()>/<version>-<leaf digest prefix>`. Both verify new bytes before durable publication. The loader and pi-utils share one frozen, profile-independent resolver; [The natives directory](natives-addon-loader-runtime.md#the-natives-directory) gives its precedence and launch-environment rule.
 
-Remove only the stale local artifacts/cache identified by loader diagnostics, then rebuild. The loader best-effort deletes older `major.minor.patch` cache directories after a successful load only when their mtime is at least ten minutes old; it preserves the current-version directory.
+Remove only artifacts identified by diagnostics, then rebuild. Main-thread cleanup reclaims addon cache directories idle for a day and not in use, preserving this build's directory and grammars. It rechecks a claimed directory before deletion and restores a concurrent start's own candidate if necessary.
 
 ### Declarations changed but shipping addon did not
 

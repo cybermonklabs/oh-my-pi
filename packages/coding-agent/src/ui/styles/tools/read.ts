@@ -10,6 +10,8 @@
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { routedLinkSchemes } from "@oh-my-pi/pi-tui/term/painters/md";
+import { renderMarkdownHead, takeExtensionLinks } from "@oh-my-pi/pi-tui/text/markdown/index";
 import { displayLines } from "@oh-my-pi/pi-tui/text/sanitize";
 import { replaceTabs, wrap } from "@oh-my-pi/pi-tui/text/width";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
@@ -84,11 +86,33 @@ function paintRead(node: UiNode, cx: PaintContext): Block {
 	const output = warnings.length > 0 ? warnings.join("\n") : undefined;
 	if (phase === "markdown") {
 		const md = node.children().find(child => child.kind === "md");
-		const rendered = md && (term?.content ?? "").trim() ? cx.paint(md, Math.max(20, frameInner(width))).rows : [];
+		const content = term?.content ?? "";
+		let rendered: readonly string[] = [];
+		let truncated = false;
+		if (md && content.trim()) {
+			const innerWidth = Math.max(20, frameInner(width));
+			if (expanded) rendered = cx.paint(md, innerWidth).rows;
+			else {
+				const schemes = routedLinkSchemes();
+				const head = renderMarkdownHead(
+					content,
+					innerWidth,
+					{
+						theme,
+						hyperlinks: cx.hyperlinks,
+						textSizing: cx.textSizing,
+						linkSchemes: schemes.length > 0 ? schemes : undefined,
+					},
+					12,
+				);
+				rendered = schemes.length > 0 ? head.rows.map(row => takeExtensionLinks(row).row) : head.rows;
+				truncated = head.truncated;
+			}
+		}
 		return {
 			rows: markdownCellRows(
 				cx,
-				{ title, status: "complete", expanded, rendered, ...(output ? { output } : {}) },
+				{ title, status: "complete", expanded, rendered, truncated, ...(output ? { output } : {}) },
 				width,
 			),
 		};

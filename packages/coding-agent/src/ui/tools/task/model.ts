@@ -24,7 +24,10 @@ export const COLLAPSED_AGENT_LIMIT = 4;
 export const MAX_NESTED_DEPTH = 8;
 
 const ASSIGNMENT_PREFIX = /^\s*Complete assignment thoroughly:\s*/i;
-const MISSING_YIELD_PREFIX = "SYSTEM WARNING: Subagent exited without calling yield tool";
+const MISSING_YIELD_WARNINGS = {
+	initial: "SYSTEM WARNING: Subagent exited without calling yield tool after 3 reminders.",
+	wake: "SYSTEM WARNING: Structured subagent replied without calling yield.",
+} as const;
 
 /** Untrusted text made safe for a row: escapes and controls dropped, tabs expanded. */
 export function displayText(text: string): string {
@@ -172,15 +175,14 @@ export interface ResultOutcome {
 /** The outcome of a settled agent. */
 export function resultOutcome(result: SingleResult): ResultOutcome {
 	const aborted = result.aborted ?? false;
-	const lines = result.output.split("\n");
-	const first = lines[0]?.trim() ?? "";
-	const missingYield = first.startsWith(MISSING_YIELD_PREFIX) ? first : undefined;
-	const output = missingYield
-		? lines
-				.slice(1)
-				.join("\n")
-				.replace(/^\s*\n+/, "")
-		: result.output;
+	const missingYield = result.missingYield ? MISSING_YIELD_WARNINGS[result.missingYield] : undefined;
+	const prefix = missingYield ? `${missingYield}\n\n` : undefined;
+	const output =
+		result.output === missingYield
+			? ""
+			: prefix && result.output.startsWith(prefix)
+				? result.output.slice(prefix.length)
+				: result.output;
 	return {
 		aborted,
 		mergeFailed: !aborted && result.exitCode === 0 && !!result.error,

@@ -429,7 +429,8 @@ async function openSpawnedHandle(
 		try {
 			await waitForCdp(cdpUrl, 30_000, opts.signal);
 		} catch (err) {
-			await gracefulKillTreeOnce(child.pid).catch(() => undefined);
+			// An exited app's pid may already belong to another process.
+			if (!hasExited(child)) await gracefulKillTreeOnce(child.pid).catch(() => undefined);
 			if (err instanceof ToolAbortError || (err instanceof Error && err.name === "AbortError")) throw err;
 			throw new ToolError(`Failed to attach to ${path.basename(exe)} on ${cdpUrl}: ${(err as Error).message}`);
 		}
@@ -438,7 +439,7 @@ async function openSpawnedHandle(
 	try {
 		browser = await connectCdp({ browserURL: cdpUrl });
 	} catch (err) {
-		if (subprocess) await gracefulKillTreeOnce(subprocess.pid);
+		if (subprocess && !hasExited(subprocess)) await gracefulKillTreeOnce(subprocess.pid);
 		throw new ToolError(`Connected to ${cdpUrl} but puppeteer.connect failed: ${(err as Error).message}`);
 	}
 	return puppeteerHandle(kind, browser, { cdpUrl, pid, subprocess });

@@ -6,9 +6,11 @@ import {
 	agentLoopContinue,
 	agentLoopDetailed,
 	resolveToolEffect,
+	type SyntheticToolResultDetails,
 	TERMINAL_TOOL_RESULT_ABORT_REASON,
 	TOOL_INTERRUPT_ABORT_REASON,
 } from "@oh-my-pi/pi-agent-core/agent-loop";
+import { toProviderReplayMessage } from "@oh-my-pi/pi-agent-core/replay-policy";
 import { SpeculativeOperationCoordinator } from "@oh-my-pi/pi-agent-core/speculative-execution";
 import type {
 	AgentContext,
@@ -41,7 +43,12 @@ import {
 	type MockResponseSource,
 } from "@oh-my-pi/pi-ai/providers/mock";
 import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
-import { kCursorExecResolved, setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import {
+	isPerCallContextMessage,
+	kCursorExecResolved,
+	markPerCallContextMessage,
+	setStreamingPartialJson,
+} from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { HarmonyDetection } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import * as harmonyLeak from "@oh-my-pi/pi-ai/utils/harmony-leak";
@@ -884,13 +891,61 @@ describe("agentLoop with AgentMessage", () => {
 			expect(text).not.toContain("Tool execution failed due to an error");
 			expect(text.toLowerCase()).toContain("not executed");
 			expect(text.toLowerCase()).toContain("provider");
-			expect(text).toContain(upstream);
+			expect(text).not.toContain(upstream);
+			const replay = toProviderReplayMessage(result);
+			expect(replay).toBeDefined();
+			expect(textOf(replay!)).not.toContain(upstream);
 			const marker = { __synthetic: true, source: "assistant_stop_error", executed: false };
 			expect(result.details).toEqual({ ...marker, upstreamError: upstream });
 			const [end] = eventsOf(events, "tool_execution_end");
 			expect(end.isError).toBe(true);
 			expect(end.result.details).toMatchObject(marker);
 		});
+
+		it.each(["error", "aborted"] as const)(
+			"keeps per-tool local instructions separate from the provider report on an %s stop",
+			async stopReason => {
+				const upstream = "provider stopped the request";
+				const localReason = "TTSR matched rule: no-unwrap";
+				const matched = call("echo", { value: "matched" }, "matched");
+				const sibling = call("echo", { value: "sibling" }, "sibling");
+				const partial: AssistantMessage = {
+					...createAssistantMessage([matched, sibling], stopReason),
+					errorMessage: upstream,
+					toolCallAbortMessages: { matched: localReason },
+				};
+				const executed: string[] = [];
+				const { messages, events } = await runLoop({
+					tools: [echoTool(executed)],
+					streamFn: scriptedStream([
+						{ type: "start", partial },
+						{ type: "toolcall_end", contentIndex: 0, toolCall: matched, partial },
+						{ type: "toolcall_end", contentIndex: 1, toolCall: sibling, partial },
+						{ type: "error", reason: stopReason, error: partial },
+					]),
+				});
+
+				expect(executed).toEqual([]);
+				const results = toolResults(messages);
+				expect(results.map(result => result.toolCallId)).toEqual(["matched", "sibling"]);
+				expect(textOf(results[0])).toContain(localReason);
+				expect(textOf(results[1])).not.toContain(localReason);
+				for (const result of results) {
+					expect(textOf(result)).not.toContain(upstream);
+					expect(result.details).toMatchObject({
+						__synthetic: true,
+						source: `assistant_stop_${stopReason}`,
+						executed: false,
+						upstreamError: upstream,
+					});
+				}
+				expect(textOf(toProviderReplayMessage(results[0]))).toContain(localReason);
+				for (const event of eventsOf(events, "tool_execution_end")) {
+					expect(JSON.stringify(event.result.content)).not.toContain(upstream);
+					expect(event.result.details).toMatchObject({ upstreamError: upstream });
+				}
+			},
+		);
 	});
 
 	describe("fallback tool resolution", () => {
@@ -2381,6 +2436,41 @@ describe("agentLoop pre-model-call gate", () => {
 		return () => (++calls === n ? overBudget : undefined);
 	};
 
+	it("compares a per-call message with the last request sent, not with one the gate stopped", async () => {
+		const contexts: Context[] = [];
+		const mock = createMockModel({
+			responses: [
+				context => {
+					contexts.push(context);
+					return { content: ["first"] };
+				},
+				context => {
+					contexts.push(context);
+					return { content: ["third"] };
+				},
+			],
+		});
+		let note = "status: idle";
+		const agent = new Agent({
+			initialState: { model: mock.model },
+			// The mock consumes and reports the real dispatch at its request boundary.
+			streamFn: mock.stream,
+			transformContext: async messages => {
+				const status: AgentMessage = { role: "user", content: note, timestamp: 0 };
+				markPerCallContextMessage(status);
+				return [status, ...messages];
+			},
+		});
+		agent.setBeforeModelCall(stopOnCall(2));
+		await agent.prompt("first");
+		note = "status: busy";
+		await agent.prompt("second");
+		await agent.prompt("third");
+		expect(contexts).toHaveLength(2);
+		expect(contexts[1]?.messages[0]?.content).toBe("status: busy");
+		expect(isPerCallContextMessage(contexts[1]?.messages[0])).toBe(true);
+	});
+
 	it("gates the provider-bound context before opening the initial turn", async () => {
 		const providerMessage = createUserMessage("provider") as Message;
 		let pending = true;
@@ -2690,6 +2780,369 @@ describe("agentLoop pre-model-call gate", () => {
 			model: retryModel.id,
 		});
 	});
+
+	// A gate that ends a run to hand the task to another model (a return to the requested
+	// model) stops only where a request opens a new turn. The loop says so with each call (`turnBoundary`).
+	it("tells the gate a Harmony re-sample inside the open turn is no turn boundary, so a gate that stops only at one lets it through", async () => {
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [] };
+		const mock = createMockModel({
+			provider: "openai-codex",
+			responses: [{ content: ["Some prose. analysis to=functions.edit code"] }, { content: ["recovered"] }],
+		});
+		const boundaries: Array<boolean | undefined> = [];
+		const config: AgentLoopConfig = {
+			model: harmonyMitigationModel,
+			convertToLlm: identityConverter,
+			beforeModelCall: (_context, _signal, call) => {
+				boundaries.push(call?.turnBoundary);
+				return call?.turnBoundary ? { stop: true, reason: "hand the task to another model" } : undefined;
+			},
+		};
+
+		const events: AgentEvent[] = [];
+		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
+		for await (const event of stream) events.push(event);
+		const messages = await stream.result();
+
+		// The first request of the run and the re-sample of the open turn are no turn boundary: both went out.
+		expect(boundaries).toEqual([false, false]);
+		expect(mock.calls).toHaveLength(2);
+		expect(events.filter(event => event.type === "turn_start")).toHaveLength(1);
+		expect(events.filter(event => event.type === "turn_end")).toHaveLength(1);
+		const final = messages.at(-1);
+		if (final?.role !== "assistant") throw new Error("expected the re-sampled reply");
+		expect(final.stopReason).toBe("stop");
+		expect(messages.some(message => message.role === "assistant" && message.stopReason === "aborted")).toBe(false);
+	});
+
+	it("tells the gate a Harmony re-sample after a completed tool turn is no turn boundary: the request after the tool turn is one, its re-sample in the open turn is not", async () => {
+		const executed: string[] = [];
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [echoTool(executed)] };
+		const mock = createMockModel({
+			provider: "openai-codex",
+			responses: [
+				{ content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "first" } }] },
+				{ content: ["Some prose. analysis to=functions.edit code"] },
+				{ content: ["recovered"] },
+			],
+		});
+		const boundaries: Array<boolean | undefined> = [];
+		const config: AgentLoopConfig = {
+			model: harmonyMitigationModel,
+			convertToLlm: identityConverter,
+			beforeModelCall: (_context, _signal, call) => {
+				boundaries.push(call?.turnBoundary);
+			},
+		};
+
+		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
+		for await (const _event of stream) {
+			// drain
+		}
+		const messages = await stream.result();
+
+		expect(executed).toEqual(["first"]);
+		expect(boundaries).toEqual([false, true, false]);
+		expect(mock.calls).toHaveLength(3);
+		const final = messages.at(-1);
+		if (final?.role !== "assistant") throw new Error("expected the re-sampled reply");
+		expect(final.stopReason).toBe("stop");
+	});
+
+	it("tells the gate the request after a completed tool turn opens a new turn; a stop there records its input, leaves no turn open and adds no stop reply", async () => {
+		const executed: string[] = [];
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [echoTool(executed)] };
+		const mock = createMockModel({
+			responses: [
+				{ content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "first" } }] },
+				{ content: ["should not be reached"] },
+			],
+		});
+		const calls: Array<{ turnBoundary: boolean | undefined; model: string | undefined }> = [];
+		const config: AgentLoopConfig = {
+			model: mock.model,
+			convertToLlm: identityConverter,
+			beforeModelCall: (_context, _signal, call) => {
+				calls.push({ turnBoundary: call?.turnBoundary, model: call?.model.id });
+				return call?.turnBoundary ? { stop: true, reason: "hand the task to another model" } : undefined;
+			},
+		};
+
+		const events: AgentEvent[] = [];
+		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
+		for await (const event of stream) events.push(event);
+		const messages = await stream.result();
+
+		expect(calls).toEqual([
+			{ turnBoundary: false, model: mock.model.id },
+			{ turnBoundary: true, model: mock.model.id },
+		]);
+		expect(mock.calls).toHaveLength(1);
+		expect(executed).toEqual(["first"]);
+		expect(events.filter(event => event.type === "turn_end")).toHaveLength(
+			events.filter(event => event.type === "turn_start").length,
+		);
+		// The run ends on the tool's result, which the next run answers: no aborted reply stands in for the stop.
+		expect(messages.at(-1)?.role).toBe("toolResult");
+		expect(messages.some(message => message.role === "assistant" && message.stopReason === "aborted")).toBe(false);
+	});
+
+	it("tells the gate a re-sample of a paused reply (pause_turn) is no turn boundary", async () => {
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [] };
+		const mock = createMockModel({
+			responses: [
+				{ content: ["progress so far"], stopReason: "stop", stopDetails: { type: "pause_turn" } },
+				{ content: ["done"] },
+			],
+		});
+		const boundaries: Array<boolean | undefined> = [];
+		const config: AgentLoopConfig = {
+			model: mock.model,
+			convertToLlm: identityConverter,
+			beforeModelCall: (_context, _signal, call) => {
+				boundaries.push(call?.turnBoundary);
+				return call?.turnBoundary ? { stop: true, reason: "hand the task to another model" } : undefined;
+			},
+		};
+
+		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
+		for await (const _event of stream) {
+			// drain
+		}
+		const messages = await stream.result();
+
+		// The re-sample continues the paused reply, which a new run could not answer: it is no turn boundary.
+		expect(boundaries).toEqual([false, false]);
+		expect(mock.calls).toHaveLength(2);
+		expect(messages.at(-1)?.role).toBe("assistant");
+	});
+
+	// A continuation the loop makes as the rest of the same turn is no turn boundary, whatever
+	// input the boundary folded in after the reply it continues.
+	it("tells the gate a pause_turn re-sample is no turn boundary when a steer queued during the paused reply joins it", async () => {
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [] };
+		const mock = createMockModel({
+			responses: [
+				{ content: ["progress so far"], stopReason: "stop", stopDetails: { type: "pause_turn" } },
+				{ content: ["done"] },
+			],
+		});
+		let steered = false;
+		const boundaries: Array<boolean | undefined> = [];
+		const config: AgentLoopConfig = {
+			model: mock.model,
+			convertToLlm: identityConverter,
+			getSteeringMessages: async () => {
+				if (steered || mock.calls.length === 0) return [];
+				steered = true;
+				return [createUserMessage("steer during the paused reply")];
+			},
+			beforeModelCall: (_context, _signal, call) => {
+				boundaries.push(call?.turnBoundary);
+				return call?.turnBoundary ? { stop: true, reason: "hand the task to another model" } : undefined;
+			},
+		};
+
+		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
+		for await (const _event of stream) {
+			// drain
+		}
+		const messages = await stream.result();
+
+		expect(steered).toBe(true);
+		expect(boundaries).toEqual([false, false]);
+		expect(mock.calls).toHaveLength(2);
+		expect(messages.at(-1)?.role).toBe("assistant");
+	});
+
+	it("tells the gate the re-sample after a paused reply's (pause_turn) tool calls ran is no turn boundary: the paused turn is still open", async () => {
+		const executed: string[] = [];
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [echoTool(executed)] };
+		const mock = createMockModel({
+			responses: [
+				{
+					content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "paused" } }],
+					stopReason: "stop",
+					stopDetails: { type: "pause_turn" },
+				},
+				{ content: ["done"] },
+			],
+		});
+		const boundaries: Array<boolean | undefined> = [];
+		const config: AgentLoopConfig = {
+			model: mock.model,
+			convertToLlm: identityConverter,
+			beforeModelCall: (_context, _signal, call) => {
+				boundaries.push(call?.turnBoundary);
+				return call?.turnBoundary ? { stop: true, reason: "hand the task to another model" } : undefined;
+			},
+		};
+
+		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
+		for await (const _event of stream) {
+			// drain
+		}
+
+		expect(executed).toEqual(["paused"]);
+		expect(boundaries).toEqual([false, false]);
+		expect(mock.calls).toHaveLength(2);
+	});
+
+	it("tells the gate the continuation after a reply cut at its output limit (length) is no turn boundary", async () => {
+		const executed: string[] = [];
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [echoTool(executed)] };
+		const mock = createMockModel({
+			responses: [
+				{
+					content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "cut" } }],
+					stopReason: "length",
+				},
+				{ content: ["done"] },
+			],
+		});
+		const boundaries: Array<boolean | undefined> = [];
+		const config: AgentLoopConfig = {
+			model: mock.model,
+			convertToLlm: identityConverter,
+			beforeModelCall: (_context, _signal, call) => {
+				boundaries.push(call?.turnBoundary);
+				return call?.turnBoundary ? { stop: true, reason: "hand the task to another model" } : undefined;
+			},
+		};
+
+		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
+		for await (const _event of stream) {
+			// drain
+		}
+
+		// The cut call is paired with a skipped result and the turn goes on: the continuation is the rest of this turn.
+		expect(executed).toEqual([]);
+		expect(boundaries).toEqual([false, false]);
+		expect(mock.calls).toHaveLength(2);
+	});
+
+	it("tells the gate a soft tool requirement's forced turn is no turn boundary, and the turn after the required call is", async () => {
+		const executed: string[] = [];
+		const required: ValueTool = { ...echoTool(executed), name: "required" };
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [echoTool(executed), required] };
+		const mock = createMockModel({
+			responses: [
+				{ content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "detour" } }] },
+				{ content: [{ type: "toolCall", id: "tool-2", name: "required", arguments: { value: "required" } }] },
+				{ content: ["should not be reached"] },
+			],
+		});
+		const boundaries: Array<boolean | undefined> = [];
+		const config: AgentLoopConfig = {
+			model: mock.model,
+			convertToLlm: identityConverter,
+			getToolChoice: () => ({ soft: true, id: "pending-action", toolName: "required", reminder: [] }),
+			beforeModelCall: (_context, _signal, call) => {
+				boundaries.push(call?.turnBoundary);
+				return call?.turnBoundary ? { stop: true, reason: "hand the task to another model" } : undefined;
+			},
+		};
+
+		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
+		for await (const _event of stream) {
+			// drain
+		}
+
+		// The detour is skipped and the next request forces the required tool (the same turn); once it ran, the next
+		// request opens a new turn, where a gate may stop.
+		expect(executed).toEqual(["required"]);
+		expect(boundaries).toEqual([false, false, true]);
+		expect(mock.calls).toHaveLength(2);
+	});
+
+	// The agent passes the call's turn-boundary information to its host gate
+	// and to every added gate.
+	it("passes the turn-boundary information and the request's model to the host gate and to every added gate", async () => {
+		const executed: string[] = [];
+		const mock = createMockModel({
+			responses: [
+				{ content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "first" } }] },
+				{ content: ["done"] },
+			],
+		});
+		const agent = new Agent({
+			initialState: { model: mock.model, tools: [echoTool(executed)] },
+			streamFn: mock.stream,
+		});
+		const seen: Record<"host" | "first" | "second", Array<[boolean | undefined, string | undefined]>> = {
+			host: [],
+			first: [],
+			second: [],
+		};
+		agent.setBeforeModelCall((_context, _signal, call) => {
+			seen.host.push([call?.turnBoundary, call?.model.id]);
+		});
+		agent.addBeforeModelCall((_context, _signal, call) => {
+			seen.first.push([call?.turnBoundary, call?.model.id]);
+		});
+		agent.addBeforeModelCall((_context, _signal, call) => {
+			seen.second.push([call?.turnBoundary, call?.model.id]);
+		});
+
+		await agent.prompt("start");
+
+		const expected: Array<[boolean, string]> = [
+			[false, mock.model.id],
+			[true, mock.model.id],
+		];
+		expect(seen).toEqual({ host: expected, first: expected, second: expected });
+		expect(executed).toEqual(["first"]);
+	});
+
+	// A host whose gate is always registered (a return to the requested model) must not change what a user
+	// abort before the next request leaves: the interrupted turn a retry resumes, never a clean stop.
+	it.each([
+		["no gate", "none"],
+		["a gate that lets the request through", "pass"],
+		["a gate the abort lands in while it awaits", "await"],
+	] as const)(
+		"an abort before the request after a tool turn ends that turn aborted, whatever the gates: %s",
+		async (_label, gate) => {
+			const executed: string[] = [];
+			const mock = createMockModel({
+				responses: [
+					{ content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "first" } }] },
+					{ content: ["should not be reached"] },
+				],
+			});
+			const agent = new Agent({
+				initialState: { model: mock.model, tools: [echoTool(executed)] },
+				streamFn: mock.stream,
+			});
+			if (gate === "pass") agent.addBeforeModelCall(() => undefined);
+			if (gate === "await") {
+				agent.addBeforeModelCall(async () => {
+					if (executed.length === 0) return undefined;
+					agent.abort();
+					// The gate goes on after the abort, as a gate reading a key does, then lets the request through.
+					await Promise.resolve();
+					return undefined;
+				});
+			} else {
+				agent.addBeforeModelCallHook(() => {
+					if (executed.length === 1) agent.abort();
+				});
+			}
+			const events: AgentEvent[] = [];
+			agent.subscribe(event => events.push(event));
+
+			await agent.prompt("start");
+
+			expect(mock.calls).toHaveLength(1);
+			expect(executed).toEqual(["first"]);
+			const last = agent.state.messages.at(-1);
+			if (last?.role !== "assistant") throw new Error("expected the aborted reply that ends the interrupted turn");
+			expect(last.stopReason).toBe("aborted");
+			expect(events.filter(event => event.type === "turn_end")).toHaveLength(
+				events.filter(event => event.type === "turn_start").length,
+			);
+		},
+	);
 
 	it("closes an open Harmony retry turn when abort lands inside the retry gate", async () => {
 		const controller = new AbortController();
@@ -3357,6 +3810,7 @@ describe("agentLoop passive additionalContext", () => {
 			const [result] = toolResults(messages);
 			expect(result).toMatchObject({ toolCallId: "tc-late-1", isError: true });
 			expect(textOf(result)).toContain("Deadline exceeded");
+			expect((result.details as SyntheticToolResultDetails | undefined)?.upstreamError).toBeUndefined();
 		});
 
 		it("does not dequeue follow-up messages when the deadline is crossed during onBeforeYield", async () => {

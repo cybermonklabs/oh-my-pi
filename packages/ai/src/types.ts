@@ -4,6 +4,7 @@ export * from "@oh-my-pi/pi-catalog/types";
 import type { Type } from "@oh-my-pi/omptype";
 import type { ToolEffect } from "./tool-effects";
 import type { AnthropicSlowModeHooks } from "./providers/anthropic-slow-mode";
+import type { OpenAIResponsesPrefixStore } from "./providers/openai-responses-prefix";
 import type {
 	DeleteArgs,
 	DeleteResult,
@@ -540,6 +541,78 @@ export type OpenAIResponseInclude =
 /** Why a replay-safe retry discarded an attempt; see {@link StreamOptions.onDiscardedAttempt}. */
 export type DiscardedAttemptReason = "empty-completion" | "provider-error";
 
+/**
+ * A caller's hold on one request, awaited at each site that puts that request
+ * on the wire. See {@link StreamOptions.beforeDispatch}.
+ *
+ * Awaiting a hold proves only that it was open when it answered. In
+ * single-threaded JavaScript a gate can still close in any microtask between
+ * that answer and the send, and a plain function cannot be asked again
+ * without being awaited again. A hold that can tell synchronously whether it
+ * is closed therefore carries {@link isClosed}: the transport reads it in the
+ * same synchronous step that sends, so such a hold is enforced exactly at
+ * dispatch, and a request never reaches the wire while it reads closed. For a
+ * hold without one the transport promises the wait and nothing more: it may
+ * close again after it answered and the request still goes out.
+ *
+ * Several holds on one transport (a `beforeDispatch` given with a `fetch`
+ * that already carries another) are awaited in order and then probed
+ * together, and a hold may be asked more than once per attempt: every hold is
+ * asked again whenever a probe reads closed at the send, and a hold without a
+ * probe that answered before a later hold waited is asked again too, on a
+ * best-effort basis that fails the attempt if a later hold parks every time it
+ * is asked behind it (a pacing delay).
+ *
+ * What the transport enforces and what it trusts. It enforces the order at
+ * every site that puts a request on the wire: every probe is read after
+ * every hold has answered and after any work that must not be older than the
+ * wait (a signature, a short-lived token), and the wire operation runs in
+ * that same synchronous step. Nothing of this layer's runs between that read
+ * and the wire: no `await`, no caller callback (`onPayload`, `onResponse`),
+ * no raw-stream observer (`onSseEvent` hears of a frame only once it is on
+ * the wire), no logger or request-debug hook. It trusts the rest, because no
+ * transport can check it: that each hold and probe tell the truth and the
+ * probe has no effects ({@link isClosed}), and that the wire operation a
+ * caller supplies (`StreamOptions.fetch`, a replacement `WebSocket`, a socket
+ * factory) puts the request out before it awaits anything or calls back into
+ * caller code.
+ */
+export interface DispatchHold {
+	(): Promise<void> | void;
+	/**
+	 * Whether the hold is closed right now. Read after the hold has been
+	 * awaited, in the same synchronous step as the send; while it reads
+	 * closed the request does not go out, and the hold is awaited again.
+	 * Asked while this reads closed, the hold must wait until it opens, or
+	 * reject: one that answered at once would be asked again without end.
+	 *
+	 * The probe must be honest and pure: it reports its gate as it is, and
+	 * changes nothing, neither its own gate nor any other hold's. The
+	 * transport relies on both and can check neither. A probe that reads open
+	 * while its gate is closed lets the request out, and one that closes a
+	 * gate as it is read can close one already read, which the same check
+	 * does not see again: a hold or a probe that lies gets what it asked for.
+	 * A probe that throws fails the attempt with nothing sent.
+	 */
+	isClosed?: () => boolean;
+	/**
+	 * The transport calls this after its synchronous inference-send operation returns, without waiting for a response.
+	 * A synchronous send error triggers no notification. The transport logs observer errors and preserves the send result.
+	 * Wait-only checks, socket handshakes, credential requests and cleanup requests do not notify it.
+	 */
+	onDispatch?: () => void;
+}
+
+/**
+ * A caller's wrapper around the transport this layer builds, for a caller that
+ * must see each HTTP attempt and its response. The transport calls it once
+ * per build, and the build is live for its request, so the fetch it returns
+ * keeps its state for that request. The unheld transport that carries the
+ * request's cleanup and credential traffic does not carry it. See
+ * {@link StreamOptions.wrapTransport}.
+ */
+export type TransportWrapper = (fetch: FetchImpl) => FetchImpl;
+
 export interface StreamOptions {
 	temperature?: number;
 	topP?: number;
@@ -561,6 +634,62 @@ export interface StreamOptions {
 	frequencyPenalty?: number;
 	maxTokens?: number;
 	signal?: AbortSignal;
+	/**
+	 * Awaited immediately before every request this layer puts on the wire —
+	 * the caller's own, a thinking-loop re-sample, and each attempt with a
+	 * rotated credential alike. It runs at the provider-dispatch chokepoint,
+	 * after the credential, any command-backed headers and the in-flight slot
+	 * are settled, and again at each transport's own last step before bytes go
+	 * out: the one transport fetch; each Codex websocket connect, and each
+	 * `response.create` and `response.steer` frame on it; the Cursor HTTP/2
+	 * request; each GitLab Duo workflow socket it opens, and each
+	 * `startRequest` and `actionResponse` frame it sends. A caller whose
+	 * requests are gated (omp's `/pause`) holds them there, where no await of
+	 * this layer's own can still follow. It cannot change the request, and a
+	 * throw from it fails that attempt like any other dispatch error.
+	 *
+	 * A hold that carries a probe ({@link DispatchHold.isClosed}) is also read
+	 * at each of those sites in the same synchronous step as its wire
+	 * operation, so no request goes out while the probe reads closed, as long
+	 * as the probe keeps the rules given there. A plain function is only
+	 * awaited. {@link DispatchHold} says which guarantees the transport
+	 * enforces and which it trusts the caller for.
+	 *
+	 * The wait ends when {@link signal} aborts, with that signal's reason, so a
+	 * cancelled request never stays parked on a hold nobody will release.
+	 *
+	 * Ordering is not preserved: the hold gates each request independently, so
+	 * a request whose hold resolves first reaches the wire first even when an
+	 * earlier request is still held. A caller that needs its requests to reach
+	 * the provider in order must serialize them itself.
+	 */
+	beforeDispatch?: DispatchHold;
+	/**
+	 * Wraps the transport this layer builds for the request, outside everything
+	 * it does: the User-Agent default, the CA bundle, the proxy, the
+	 * `PI_REQ_DEBUG` dump and {@link beforeDispatch}, which stays the last step
+	 * before the wire. A caller that must *see* each HTTP attempt and its
+	 * response uses it — answering a provider SDK's own retry loop, whose
+	 * budget is a constructor literal, is not expressible as a hold. An
+	 * attempt the wrapper declines costs no hold, no debug dump and no traffic.
+	 *
+	 * It is per-request state (an attempt count, the caller's report-back):
+	 * build one per request and never share it between requests. Rejecting
+	 * from it fails that attempt as a transport error, which the provider's
+	 * own retry loop may still retry; only an abort on {@link signal} ends
+	 * those retries at once.
+	 *
+	 * The transport built around it is live for that request. A hold given
+	 * later, with a `fetch` that already carries this wrapper, gates that
+	 * same build — every reference to the fetch waits on it from then on —
+	 * and a further wrapper goes outside it. Neither rebuilds the transport,
+	 * so this wrapper is constructed once and keeps every attempt it counted.
+	 * The request's cleanup and credential traffic (a workflow stop, a token
+	 * refresh) goes through a separate build that skips the hold and does not
+	 * carry this wrapper either: the wrapper's state is the inference
+	 * request's, and that traffic is not one of its attempts.
+	 */
+	wrapTransport?: TransportWrapper;
 	/**
 	 * OpenAI chat-completions HTTP attempt budget. When set, transient provider
 	 * errors are not replayed above the transport, so retries share this limit.
@@ -705,11 +834,13 @@ export interface StreamOptions {
 	thinkingCapabilityDbPath?: string;
 	/**
 	 * Session a side request branches from, so it can read the parent's cached
-	 * prefix. Providers that keep per-conversation request controls (OpenAI
+	 * prefix. The request presents this id wherever a conversation id routes it
+	 * to a prompt cache: session headers, Claude `metadata.user_id`, OpenRouter
+	 * `session_id`, and the default prompt-cache key (an explicit `promptCacheKey` wins).
+	 * Its own `sessionId` keeps only its provider state and per-request ids.
+	 * Providers that keep per-conversation request controls (OpenAI
 	 * `configuration_update` effort baselines) plan the request against a copy
-	 * of that session's controls, never changing the parent's state; the Codex
-	 * backend and OpenCode (`x-opencode-session`) also route it with the
-	 * parent's cache affinity (session headers).
+	 * of that session's controls, never changing the parent's state.
 	 */
 	parentSessionId?: string;
 	/**
@@ -743,8 +874,6 @@ export interface StreamOptions {
 	 * are not covered.
 	 */
 	maxInFlightRequests?: Record<string, number>;
-	/** Called after the provider slot is acquired, before each model dispatch; throwing refuses that attempt. */
-	beforeDispatch?: () => void;
 	/** @internal Keep the in-flight permit until a provider's bounded terminal drain finishes. */
 	waitForTerminalDrain?: boolean;
 	/**
@@ -770,29 +899,34 @@ export interface StreamOptions {
 	 * plus synthesized SSE-shaped frames for the Codex WebSocket transport (one synthetic frame
 	 * per JSON request/response message). WebSocket frames are tagged with a leading
 	 * `: ws → <type>` (outbound) or `: ws ← <type>` (inbound) comment line in `RawSseEvent.raw`.
+	 * An outbound frame is reported once the socket has taken it: never before, so an
+	 * observer that pauses on it cannot stop it, and never for a frame the socket refused
+	 * or a closed hold withheld. A reply is reported after the frame it answers.
 	 *
 	 * Diagnostic only: provider implementations must ignore callback failures and must not
 	 * let observers alter stream contents.
 	 */
 	onSseEvent?: (event: RawSseEvent, model?: Model<Api>) => void;
 	/**
-	 * Optional override for the first-event watchdog in milliseconds. Built-in
-	 * providers apply this budget twice when they can: once to the underlying
-	 * SDK/request while waiting for the HTTP stream object to exist, then again
-	 * in the iterator while waiting for the first semantic stream event. Set to
-	 * `0` to disable both layers for this request. After the first semantic
-	 * event arrives, `streamIdleTimeoutMs` governs inter-event stalls. Falls
-	 * back to `PI_STREAM_FIRST_EVENT_TIMEOUT_MS` and then to a 900s default.
+	 * Optional override for the first-event watchdog in milliseconds: one budget
+	 * for the wait from the moment the request reaches the wire to the first
+	 * semantic stream event. Response headers do not renew it: the pre-response
+	 * guard bounds the wait for headers, and the wait for the first event after
+	 * them gets only what is left. Time spent preparing the request or parked on
+	 * `beforeDispatch` is not counted (see `armPreResponseTimeout`). Set to `0`
+	 * to disable the watchdog for this request. After the first semantic event
+	 * arrives, `streamIdleTimeoutMs` governs inter-event stalls. Falls back to
+	 * `PI_STREAM_FIRST_EVENT_TIMEOUT_MS` and then to a 900 s default, which a
+	 * model's catalog compat can replace.
 	 * OpenAI-family transports additionally honor
 	 * `PI_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS` as the most-specific override and
 	 * floor the first-event budget at the resolved idle (per-call
 	 * `streamIdleTimeoutMs` or `PI_OPENAI_STREAM_IDLE_TIMEOUT_MS`) so slow local
 	 * OpenAI-compatible servers are not undercut during prompt processing.
 	 *
-	 * Iterator-level honored by: every built-in provider (via the lazy-stream
-	 * forwarder in `register-builtins`). SDK-request honored by:
-	 * `openai-completions`, `openai-responses`, `azure-openai-responses`,
-	 * `anthropic-messages`.
+	 * `openai-completions`, `openai-responses` and `azure-openai-responses` also
+	 * send the budget as the `X-Stainless-Timeout` header hint, and
+	 * `anthropic-messages` passes it to the SDK client as its request timeout.
 	 */
 	streamFirstEventTimeoutMs?: number;
 	/**
@@ -914,6 +1048,8 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	 */
 	apiKey?: ApiKey;
 	reasoning?: Effort;
+	/** Session record for the main request on an append-only Responses model. */
+	openAIResponsesPrefix?: OpenAIResponsesPrefixStore;
 	/**
 	 * Force-disable reasoning for the request even when the model supports it.
 	 * Takes precedence over `reasoning`. Useful for fast utility calls
@@ -1250,9 +1386,9 @@ export interface AnthropicMessagePayload {
  */
 export interface AnthropicRequestControls {
 	/**
-	 * `context.messages.length` of the request that produced this response, i.e. the
-	 * response's own index. A record found at another index belongs to a history that was
-	 * rewritten before it (compaction, dropped messages) and is not replayed as controls.
+	 * The response's index, counted over the request's messages other than empty
+	 * error turns. Replay treats a record at a different counted index as rewritten
+	 * history and does not replay its control changes.
 	 */
 	messageIndex: number;
 	/** Present when the request kept a stable tool declaration (`supportsMidConversationToolChanges`). Source tool names, not wire names. */
@@ -1406,6 +1542,8 @@ export interface UserMessage {
 	historyRewriteAt?: number;
 	/** Who initiated this message for billing/attribution semantics. */
 	attribution?: MessageAttribution;
+	/** Caller correlation id for the input this message came from (an extension's `sendUserInput` `tag`). Never sent to providers. */
+	tag?: string;
 	/** Provider-specific opaque payload used to reconstruct transport-native history. */
 	providerPayload?: ProviderPayload;
 	timestamp: number; // Unix timestamp in milliseconds
@@ -1414,6 +1552,10 @@ export interface UserMessage {
 export interface DeveloperMessage {
 	role: "developer";
 	content: string | (TextContent | ImageContent)[];
+	/** Send this prompt update as developer input on prefix-bound OpenAI Responses models that use the developer system role. */
+	promptChange?: true;
+	/** Declare these tools at this message's position in OpenAI Responses input, not in the request's top-level tools. */
+	additionalTools?: Tool[];
 	/** Who initiated this message for billing/attribution semantics. */
 	attribution?: MessageAttribution;
 	/** True if the message was injected by the system (e.g., auto-continue) and initiates a fresh run rather than continuing the current one. */
@@ -1491,6 +1633,13 @@ export interface AssistantMessage {
 	credentialId?: number;
 	contextSnapshot?: ContextSnapshot;
 	retryRecovery?: AssistantRetryRecovery;
+	/**
+	 * A later turn continued from this failed turn instead of sending it again
+	 * (a rate limit or a cut stream after visible text or after complete tool
+	 * calls, a malformed call), so a model context rebuilt from the session
+	 * keeps it, as the live context does. Set once the continuation succeeded.
+	 */
+	continued?: true;
 	responseId?: string; // Provider-specific response/message identifier when the upstream API exposes one
 	/** Provider request id (Anthropic's `request-id` response header); provider support asks for it when a request is refused or fails. */
 	requestId?: string;
@@ -1528,9 +1677,25 @@ export interface AssistantMessage {
 	elidedOutputTokens?: number;
 	stopReason: StopReason;
 	stopDetails?: StopDetails | null;
+	/**
+	 * The failure's own text: what the provider sent, or omp's text for a
+	 * failure it detected itself. Every decision about the error reads this
+	 * (classification, retry, retry timing, credential handling). It never
+	 * carries what omp adds for display; see {@link errorDisplayMessage}.
+	 */
 	errorMessage?: string;
-	/** Stable recovery-classification text when errorMessage includes display-only diagnostics. */
-	errorClassificationMessage?: string;
+	/**
+	 * `errorMessage` as omp shows it, when that differs: the rejected request's
+	 * dump path, a provider-specific explanation, the response's retry hint or
+	 * a local diagnostic added. Display only: the dump path is local text (it
+	 * names HOME), so no decision may read it. Read through `errorDisplayText`.
+	 */
+	errorDisplayMessage?: string;
+	/**
+	 * Delay the failed response's headers asked for (`retry-after-ms`,
+	 * `Retry-After`, `x-ratelimit-reset*`), in milliseconds.
+	 */
+	errorRetryAfterMs?: number;
 	/** True only when an exact request-body-read timeout failed on a full Responses replay, not a previous-response delta. */
 	requestBodyReadTimeoutFullReplay?: boolean;
 	/** Per-tool abort messages used when an aborted assistant turn needs different placeholder results per tool call. */
@@ -1550,6 +1715,12 @@ export interface AssistantMessage {
 	 * kept missing a soft tool requirement), so no provider request failed.
 	 */
 	errorFromAgentLoop?: boolean;
+	/**
+	 * The turn failed because no credential could give a key when the request was
+	 * made (a thrown `CredentialUnavailableError`): nothing was sent to the
+	 * provider, so a resume can go on with the turn.
+	 */
+	credentialUnavailable?: true;
 	/**
 	 * Stable identifiers for request features the provider silently dropped
 	 * during this turn (e.g. `"priority"`). Set when a server-side rejection
@@ -1576,6 +1747,14 @@ export interface AssistantMessage {
 	ttft?: number; // Time to first token in milliseconds
 	/** Local wall-clock time the response finished streaming (ms since epoch); stamped by the session at message_end so prompt→yield timing never depends on provider-reported duration. */
 	completedAt?: number;
+	/**
+	 * The model the request went out as, as the host's prompt cache keys it (provider, id, wire API and endpoint);
+	 * stamped by the session at message_end and persisted with the message, so a resumed process tells a cache entry
+	 * another endpoint holds from its own. Providers build their wire messages from named fields and never send it
+	 * (the pi-native transport hands its gateway whole messages, `completedAt` among them, and the gateway's provider
+	 * builds the upstream request the same way).
+	 */
+	promptCacheModelKey?: string;
 }
 
 export interface ToolResultMessage<TDetails = unknown> {
@@ -1893,6 +2072,18 @@ export interface Tool<TParameters extends TSchema = TSchema> {
 	parameters: TParameters;
 	/** If true, tool is strictly typed and validated against the parameters schema before execution */
 	strict?: boolean;
+	/**
+	 * If true, schema validation errors are non-fatal: callers pass the raw
+	 * args to execute() instead of returning an error to the LLM. Malformed
+	 * argument JSON still returns the parse error. Validation
+	 * still applies every repair, but an unrecognized key it deletes to reach
+	 * success is put back on the validated value, so a tool that owns its
+	 * refusal sees the keys the model wrote rather than a silently narrowed
+	 * subset. A key the null-is-absent repair drops — a null optional field,
+	 * or an unknown null-valued key inside a closed nested object — stays
+	 * dropped.
+	 */
+	lenientArgValidation?: boolean;
 	/** Withhold this Anthropic tool until a `tool_addition` message references it. */
 	deferLoading?: boolean;
 	/**

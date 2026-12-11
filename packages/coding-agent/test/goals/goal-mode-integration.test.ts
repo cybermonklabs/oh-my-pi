@@ -172,7 +172,7 @@ describe("InteractiveMode goal mode integration", () => {
 
 		await mode.startGoalAtStartup(objective);
 
-		expect(prompt).toHaveBeenCalledWith(objective, { streamingBehavior: "steer" });
+		expect(prompt).toHaveBeenCalledWith(objective, { streamingBehavior: "steer", origin: "outside" });
 		expect(session.getGoalModeState()?.goal.status).toBe("active");
 	});
 
@@ -211,7 +211,7 @@ describe("InteractiveMode goal mode integration", () => {
 				expect(session.getGoalModeState()?.goal.objective).toBe(attachedText);
 			}
 			expect(sendContext).toHaveBeenCalledWith({ deliverAs: "steer" });
-			expect(prompt).toHaveBeenCalledWith(attachedText, { streamingBehavior: "steer", images });
+			expect(prompt).toHaveBeenCalledWith(attachedText, { streamingBehavior: "steer", images, origin: "outside" });
 		});
 
 		it(`carries the submitted attachment snapshot through ${name}`, async () => {
@@ -725,7 +725,7 @@ describe("InteractiveMode goal mode integration", () => {
 
 			expect(prompt).toHaveBeenCalledTimes(1);
 			const [text, promptOptions] = prompt.mock.calls[0]!;
-			expect(promptOptions).toEqual({ synthetic: true, images });
+			expect(promptOptions).toEqual({ synthetic: true, images, origin: "outside" });
 			// The rough objective rides inside the kickoff, which tells the agent to finish via `goal` op create.
 			expect(text).toContain("automate flaky test triage");
 			expect(text).toContain('op: "create"');
@@ -753,7 +753,8 @@ describe("InteractiveMode goal mode integration", () => {
 
 			expect(prompt).toHaveBeenCalledTimes(streaming ? 0 : 1);
 			expect(followUp).toHaveBeenCalledTimes(1);
-			expect(followUp.mock.calls[0]?.[2]).toEqual({ synthetic: true });
+			// A person's `/guided-goal` is outside input, even when it queues behind a running turn.
+			expect(followUp.mock.calls[0]?.[2]).toEqual({ synthetic: true, origin: "outside" });
 		});
 
 		it("refuses to start while goal mode is active, paused, or disabled", async () => {

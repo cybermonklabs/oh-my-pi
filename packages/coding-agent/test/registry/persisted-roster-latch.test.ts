@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { ensurePersistedRoster } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import type { BunFile } from "bun";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { cleanupTempDirs, tempDir } from "../helpers/tcodingagen38";
 
 /** Latch-cache bound enforced by `ensurePersistedRoster` (see MAX_PERSISTED_ROSTER_LATCHES). */
@@ -36,16 +36,36 @@ const SLOW = `${header("slow", { pad: "x".repeat(8 * 1024 * 1024) })}\n`;
 /** A slow transcript that still registers: the oversized record is followed by a `session_init`. */
 const SLOW_WITH_INIT = `${header("slow")}\n${header("pad", { pad: "x".repeat(8 * 1024 * 1024) })}\n${INIT}\n`;
 
-/** Fails (`code`) or holds (`gate`) `fs.promises.stat` on `file` while `active()` holds. */
-function spyOnStat(file: string, fault: { code?: string; gate?: Promise<void>; active?: () => boolean }): void {
-	const realStat = fsp.stat;
-	vi.spyOn(fs.promises, "stat").mockImplementation((async (target: fs.PathLike) => {
-		if (target === file && (fault.active?.() ?? true)) {
-			if (fault.code) throw Object.assign(new Error(`${fault.code}: ${file}`), { code: fault.code });
-			await fault.gate;
-		}
-		return realStat(target);
-	}) as typeof fs.promises.stat);
+/** Count injected storage faults and gated descriptor reads while `active()` holds. */
+function spyOnStat(
+	file: string,
+	fault: { code?: string; gate?: Promise<void>; active?: () => boolean },
+): { fired: number; reads: number } {
+	const reached = { fired: 0, reads: 0 };
+	if (fault.code) {
+		const stat = FileSessionStorage.prototype.statSync;
+		vi.spyOn(FileSessionStorage.prototype, "statSync").mockImplementation(function (
+			this: FileSessionStorage,
+			target,
+		) {
+			if (target === file && (fault.active?.() ?? true)) {
+				reached.fired++;
+				throw Object.assign(new Error(`${fault.code}: ${file}`), { code: fault.code });
+			}
+			return stat.call(this, target);
+		});
+	}
+	if (fault.gate) {
+		const open = fsp.open;
+		vi.spyOn(fsp, "open").mockImplementation(async (target, flags, mode) => {
+			if (String(target) === file && (fault.active?.() ?? true)) {
+				reached.reads++;
+				await fault.gate;
+			}
+			return open(target, flags, mode);
+		});
+	}
+	return reached;
 }
 
 /** Collects unhandled rejections raised until the returned stop function runs. */
@@ -65,11 +85,15 @@ async function roster(files: Record<string, string>) {
 	const at = (file: string) => path.join(dir, file);
 	for (const file in files) await Bun.write(at(file), files[file]);
 	const readdirs: string[] = [];
-	const realReaddir = fsp.readdir;
-	vi.spyOn(fs.promises, "readdir").mockImplementation((async (target: fs.PathLike) => {
-		readdirs.push(String(target));
-		return realReaddir(target, { withFileTypes: true });
-	}) as unknown as typeof fsp.readdir);
+	const list = FileSessionStorage.prototype.listFilesSync;
+	vi.spyOn(FileSessionStorage.prototype, "listFilesSync").mockImplementation(function (
+		this: FileSessionStorage,
+		dir,
+		pattern,
+	) {
+		if (pattern === "*.jsonl") readdirs.push(dir);
+		return list.call(this, dir, pattern);
+	});
 	const registry = new AgentRegistry();
 	return {
 		at,
@@ -95,32 +119,30 @@ afterEach(async () => {
 });
 
 describe("persisted roster metadata fault settling", () => {
-	it("settles an eager stat fault instead of leaving a rejecting promise pending", async () => {
-		// The metadata read streams many chunks while the stat fault is immediate.
+	it("settles a stat fault instead of leaving a rejecting promise pending", async () => {
+		// A synchronous storage stat fault must settle without starting the metadata stream.
 		const r = await roster({ "main.jsonl": `${header("main")}\n`, "main/Worker.jsonl": SLOW });
-		spyOnStat(r.at("main/Worker.jsonl"), { code: "EMFILE" });
+		const statFault = spyOnStat(r.at("main/Worker.jsonl"), { code: "EMFILE" });
 		const unhandled = captureUnhandledRejections();
 		try {
 			expect(await r.ensure("main.jsonl")).toBe(r.at("main.jsonl"));
+			expect(statFault.fired).toBe(1);
 		} finally {
 			expect(unhandled()).toEqual([]);
 		}
 	}, 10_000);
 
-	it("degrades gracefully and stays retryable when the stream and the stat fail together", async () => {
+	it("degrades gracefully and stays retryable when opening a transcript fails", async () => {
 		const r = await roster({ "main.jsonl": `${header("main")}\n`, "main/Worker.jsonl": transcript() });
 		const childFile = r.at("main/Worker.jsonl");
-		spyOnStat(childFile, { code: "EMFILE" });
-		// The stream-open error fires before the stat result is consumed.
-		const realBunFile = Bun.file;
-		vi.spyOn(Bun, "file").mockImplementation((target: string | URL | Uint8Array | ArrayBufferLike | number) => {
-			if (target !== childFile) return realBunFile(target as string | URL);
-			return {
-				exists: async () => false,
-				stream: () => {
-					throw Object.assign(new Error("too many open files"), { code: "EMFILE" });
-				},
-			} as unknown as BunFile;
+		const open = fsp.open;
+		let faults = 0;
+		vi.spyOn(fsp, "open").mockImplementation(async (target, flags, mode) => {
+			if (String(target) === childFile) {
+				faults++;
+				throw Object.assign(new Error("too many open files"), { code: "EMFILE" });
+			}
+			return open(target, flags, mode);
 		});
 		const unhandled = captureUnhandledRejections();
 		try {
@@ -128,10 +150,54 @@ describe("persisted roster metadata fault settling", () => {
 			// The failed scan dropped its latch, so a retry re-scans.
 			expect(await r.ensure("main.jsonl")).toBe(r.at("main.jsonl"));
 			expect(r.scans("main.jsonl")).toBe(2);
+			expect(faults).toBe(2);
 		} finally {
 			expect(unhandled()).toEqual([]);
 		}
 	}, 10_000);
+
+	// A transient fault listing the transcripts (the glob over `<root>/*.jsonl`)
+	// or the child directories (the readdir that finds `<root>/Worker/`) must
+	// fail the scan, never read as "nothing there" and settle a roster that is
+	// missing transcripts for the rest of the process.
+	for (const listing of ["transcripts", "child directories"] as const) {
+		it(`retries after one transient fault listing ${listing}`, async () => {
+			const r = await roster({
+				"main.jsonl": `${header("main")}\n`,
+				"main/Worker.jsonl": transcript(),
+				"main/Worker/Worker.Helper.jsonl": transcript("helper"),
+			});
+			const rootFile = r.at("main.jsonl");
+			const childFile = r.at("main/Worker.jsonl");
+			const grandchildFile = r.at("main/Worker/Worker.Helper.jsonl");
+			const faultDir = rootFile.slice(0, -".jsonl".length);
+			let faults = 0;
+			const eio = () => Object.assign(new Error("transient scan I/O"), { code: "EIO" });
+			if (listing === "transcripts") {
+				const realScanSync = Bun.Glob.prototype.scanSync;
+				vi.spyOn(Bun.Glob.prototype, "scanSync").mockImplementation(function (
+					this: Bun.Glob,
+					options?: Parameters<Bun.Glob["scanSync"]>[0],
+				) {
+					if (typeof options === "object" && options?.cwd === faultDir && faults++ === 0) throw eio();
+					return realScanSync.call(this, options);
+				});
+			} else {
+				const realReaddirSync = fs.readdirSync;
+				vi.spyOn(fs, "readdirSync").mockImplementation(((...args: Parameters<typeof fs.readdirSync>) => {
+					if (String(args[0]) === faultDir && faults++ === 0) throw eio();
+					return realReaddirSync(...args);
+				}) as typeof fs.readdirSync);
+			}
+			const registry = new AgentRegistry();
+			await ensurePersistedRoster(registry, rootFile);
+			await ensurePersistedRoster(registry, rootFile);
+
+			expect(faults).toBeGreaterThan(0);
+			expect(registry.get("Worker")?.sessionFile).toBe(childFile);
+			expect(registry.get("Worker.Helper")?.sessionFile).toBe(grandchildFile);
+		}, 10_000);
+	}
 });
 
 describe("persisted roster latch semantics", () => {
@@ -156,12 +222,14 @@ describe("persisted roster latch semantics", () => {
 		// registers, then CAS-skip: a settled latch that never saw its own transcript.
 		const r = await roster({ ...TWO_ROOTS, "a/main/Worker.jsonl": SLOW_WITH_INIT });
 		const childBGate = Promise.withResolvers<void>();
-		spyOnStat(r.at("b/main/Worker.jsonl"), { gate: childBGate.promise });
+		const childB = spyOnStat(r.at("b/main/Worker.jsonl"), { gate: childBGate.promise });
 		const pA = r.ensure("a/main.jsonl");
 		const pB = r.ensure("b/main.jsonl");
 		await pA;
 		childBGate.resolve();
 		await pB;
+		// B's metadata read reached the descriptor gate exactly once.
+		expect(childB.reads).toBe(1);
 
 		// The later scan's registration is the current one, and B's latch settled with it.
 		expect(r.registry.get("Worker")).toMatchObject({ sessionFile: r.at("b/main/Worker.jsonl"), status: "parked" });
@@ -171,16 +239,18 @@ describe("persisted roster latch semantics", () => {
 
 	it("keeps the scan queue moving after a failed root scan", async () => {
 		const r = await roster(TWO_ROOTS);
-		spyOnStat(r.at("a/main/Worker.jsonl"), { code: "EACCES" });
+		const statFault = spyOnStat(r.at("a/main/Worker.jsonl"), { code: "EACCES" });
 
 		expect(await Promise.all([r.ensure("a/main.jsonl"), r.ensure("b/main.jsonl")])).toEqual([
 			r.at("a/main.jsonl"),
 			r.at("b/main.jsonl"),
 		]);
 		expect(r.fileOf("Worker")).toBe(r.at("b/main/Worker.jsonl"));
-		// A's failed scan dropped its latch: a retry re-scans A.
+		// A's retry faults again, so B's ownership must survive the re-scan.
 		await r.ensure("a/main.jsonl");
 		expect(r.scans("a/main.jsonl")).toBe(2);
+		expect(statFault.fired).toBe(2);
+		expect(r.fileOf("Worker")).toBe(r.at("b/main/Worker.jsonl"));
 	});
 
 	it("bounds remembered latches by evicting only settled ones", async () => {
@@ -248,6 +318,28 @@ describe("persisted roster latch semantics", () => {
 		expect(r.scans("main.jsonl")).toBe(2);
 	}, 10_000);
 
+	// chmod does not restrict root, and Windows has no POSIX mode bits.
+	it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"re-scans a root whose transcript directory could not be read",
+		async () => {
+			const r = await roster({ "main.jsonl": `${header("main")}\n`, "main/Worker.jsonl": transcript() });
+			const rootFile = r.at("main.jsonl");
+			const childFile = r.at("main/Worker.jsonl");
+			const dir = rootFile.slice(0, -".jsonl".length);
+			await fs.promises.chmod(dir, 0o000);
+			try {
+				expect(await r.ensure("main.jsonl")).toBe(rootFile);
+				expect(r.registry.get("Worker")).toBeUndefined();
+			} finally {
+				await fs.promises.chmod(dir, 0o755);
+			}
+			await r.ensure("main.jsonl");
+			expect(r.registry.get("Worker")?.sessionFile).toBe(childFile);
+			expect(r.scans("main.jsonl")).toBe(2);
+		},
+		10_000,
+	);
+
 	it("keeps a settled latch valid for a tombstoned transcript", async () => {
 		const r = await roster({
 			"main.jsonl": `${header("main")}\n`,
@@ -263,7 +355,7 @@ describe("persisted roster latch semantics", () => {
 	it("retries a supersession refresh whose scan failed", async () => {
 		const r = await roster(TWO_ROOTS);
 		let failChildA = false;
-		spyOnStat(r.at("a/main/Worker.jsonl"), { code: "EACCES", active: () => failChildA });
+		const statFault = spyOnStat(r.at("a/main/Worker.jsonl"), { code: "EACCES", active: () => failChildA });
 		await r.ensure("a/main.jsonl");
 		await r.ensure("b/main.jsonl");
 		expect(r.fileOf("Worker")).toBe(r.at("b/main/Worker.jsonl"));
@@ -273,6 +365,7 @@ describe("persisted roster latch semantics", () => {
 		await r.ensure("a/main.jsonl");
 		expect(r.fileOf("Worker")).toBe(r.at("b/main/Worker.jsonl"));
 		expect(r.scans("a/main.jsonl")).toBe(2);
+		expect(statFault.fired).toBe(1);
 		failChildA = false;
 		await r.ensure("a/main.jsonl");
 		expect(r.fileOf("Worker")).toBe(r.at("a/main/Worker.jsonl"));

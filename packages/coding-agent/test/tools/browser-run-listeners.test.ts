@@ -13,7 +13,8 @@ const server = Bun.serve({
 			await slowRelease.promise;
 			return new Response("slow", { headers: { "content-type": "text/plain" } });
 		}
-		return new Response("<!doctype html><title>listeners fixture</title>", {
+		// An inline icon keeps Chrome from fetching /favicon.ico after a load: the tests below count requests in flight.
+		return new Response('<!doctype html><link rel="icon" href="data:,"><title>listeners fixture</title>', {
 			headers: { "content-type": "text/html" },
 		});
 	},
@@ -152,12 +153,21 @@ return { order, onceCalls, reads, requestPatched };`);
 	}, 30_000);
 
 	test("puppeteer's own request subscriptions unsubscribe during a run", async () => {
+		const probeUrl = `${baseUrl}/unsubscribe-probe`;
 		const run = await openTab("unsubscribe");
 		const [before, after] = await run<number[][]>(
 			`const count = () => ["requestfinished", "requestfailed", "response"].map(type => page.listenerCount(type));
+await page.waitForNetworkIdle({ idleTime: 0, timeout: 0 });
 const before = count();
-await tab.evaluate(url => fetch(url).then(response => response.text()), ${JSON.stringify(`${baseUrl}/`)});
-await page.waitForNetworkIdle({ idleTime: 200, timeout: 3000 });
+const finished = Promise.withResolvers();
+const onFinished = request => {
+	if (request.url() === ${JSON.stringify(probeUrl)}) finished.resolve();
+};
+page.on("requestfinished", onFinished);
+await tab.evaluate(url => fetch(url).then(response => response.text()), ${JSON.stringify(probeUrl)});
+// The request's last event: puppeteer's subscriptions for it have ended by the time it is delivered.
+await finished.promise;
+page.off("requestfinished", onFinished);
 return [before, count()];`,
 		);
 		expect(after).toEqual(before);
@@ -170,9 +180,7 @@ await tab.evaluate(url => { void fetch(url); }, ${JSON.stringify(`${baseUrl}/slo
 await seen;
 return null;`);
 		slowRelease.resolve();
-		expect(await run(`await page.waitForNetworkIdle({ idleTime: 200, timeout: 3000 });\nreturn "idle";`)).toBe(
-			"idle",
-		);
+		expect(await run(`await page.waitForNetworkIdle({ idleTime: 0, timeout: 0 });\nreturn "idle";`)).toBe("idle");
 	}, 30_000);
 
 	test("a run's async request handler resolves cooperative interception after it awaits", async () => {

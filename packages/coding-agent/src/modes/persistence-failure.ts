@@ -2,7 +2,7 @@ import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { shortenPath, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import type { SessionContinuation } from "../session/session-listing";
-import type { SessionPersistenceNotice } from "../session/session-manager";
+import type { SessionStorageNotice } from "../session/session-manager";
 
 /**
  * First-failure notice. The store keeps the unlanded entries in memory and
@@ -48,24 +48,28 @@ export async function writeStderrLineFlushed(line: string): Promise<void> {
 }
 
 /**
- * A {@link SessionPersistenceNotice}: saving continues, so this claims no
- * failure. Not truncated, because the notice names the session files the user
- * may need to find.
+ * A {@link SessionStorageNotice} describes a usable transcript, not a failed
+ * transcript write. Not truncated, because it names files and recovery commands
+ * the user may need.
  */
-export function formatPersistenceNotice(notice: SessionPersistenceNotice): string {
-	const from = shortenPath(notice.from);
-	const to = shortenPath(notice.to);
+export function formatPersistenceNotice(notice: SessionStorageNotice): string {
 	let message: string;
-	switch (notice.reason) {
-		case "open-elsewhere":
-			message = `Session ${from} is open for writing in another omp process, so this session now saves to ${to} instead of mixing its entries into that file.`;
-			break;
-		case "replaced":
-			message = `Session ${from} changed on disk and no longer reads as this session; it is left untouched and this session now saves to ${to}.`;
-			break;
-		case "contested":
-			message = `Another program kept writing to session ${from}; it is left to that writer and this session now saves to ${to}.`;
-			break;
+	if (notice.reason === "archive-recovery") {
+		message = `Session ${shortenPath(notice.sessionFile)} is open, but these archived artifacts are not restored: ${notice.unrestoredArtifacts.map(file => shortenPath(file)).join(", ")}. Could not restore ${notice.notRestored.join("; ")}. The archive sources are kept. Retry with \`${notice.restoreCommand}\`.`;
+	} else {
+		const from = shortenPath(notice.from);
+		const to = shortenPath(notice.to);
+		switch (notice.reason) {
+			case "open-elsewhere":
+				message = `Session ${from} is open for writing in another omp process, so this session now saves to ${to} instead of mixing its entries into that file.`;
+				break;
+			case "replaced":
+				message = `Session ${from} changed on disk and no longer reads as this session; it is left untouched and this session now saves to ${to}.`;
+				break;
+			case "contested":
+				message = `Another program kept writing to session ${from}; it is left to that writer and this session now saves to ${to}.`;
+				break;
+		}
 	}
 	return replaceTabs(sanitizeText(message)).replace(/[\r\n]+/g, " ");
 }

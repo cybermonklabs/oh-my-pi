@@ -449,6 +449,40 @@ pub enum Diag {
 		/// The element as bash shows it (`a[-9]`, `[-9]=x`).
 		shown: BString,
 	},
+	/// `a[0]=(1)`: bash's `report_error` prints it without the command's
+	/// name, so [`Diag::by`] leaves it as it is.
+	#[error("{shown}: cannot assign list to array member")]
+	ListToMember {
+		/// The element as bash shows it (`a[0]`).
+		shown: BString,
+	},
+	/// `A=([k]=v x)`: an associative array's compound element without a
+	/// key. bash's `report_error` prints it without the command's name, so
+	/// [`Diag::by`] leaves it as it is.
+	#[error("{name}: {word}: must use subscript when assigning associative array")]
+	AssocSubscript {
+		/// The array.
+		name: BString,
+		/// The element (single-quoted when `declare` got it).
+		word: BString,
+	},
+	/// `a=([@]=x)`: an indexed array's compound element with the key `@` or
+	/// `*`. bash's `report_error` prints it without the command's name, so
+	/// [`Diag::by`] leaves it as it is.
+	#[error("{shown}: cannot assign to non-numeric index")]
+	NonNumericIndex {
+		/// The element as written (`[@]=x`).
+		shown: BString,
+	},
+	/// `.` or `source` could not read its file: bash's `file_error`, a
+	/// `report_error`.
+	#[error("{path}: {msg}")]
+	FileError {
+		/// The file as given.
+		path: BString,
+		/// The system's reason.
+		msg:  BString,
+	},
 	/// The OS refused to run a file (bash's `file_error` in
 	/// `shell_execve`): `name: strerror` (126, 127 for `ENOENT`).
 	#[error("{name}: {}", strerror(.err))]
@@ -476,12 +510,39 @@ pub enum Diag {
 		/// Command.
 		name: BString,
 	},
+	/// No vpid is left for a command that needs one ([`Vpid::CEILING`]):
+	/// bash's `fork: Resource temporarily unavailable` (`sys_error`, no
+	/// line), after which the shell leaves as `exit 254` does. bash first
+	/// retries its fork four times (`fork: retry: …`, about 15 s); no vpid
+	/// frees itself while a command waits, so this engine does not retry.
+	///
+	/// [`Vpid::CEILING`]: crate::bash::ids::Vpid::CEILING
+	#[error("fork: Resource temporarily unavailable")]
+	ForkFailed,
+	/// zsh's form of [`Diag::ForkFailed`] (`zerr("fork failed: %e")`):
+	/// printed with its line, after which the shell leaves with 1.
+	#[error("fork failed: resource temporarily unavailable")]
+	ZshForkFailed,
+	/// A move (`<&N-`) the shell will undo, or a `{var}` duplication, whose
+	/// source is not open: saving the source (bash's `add_undo_redirect`,
+	/// the `{var}` `F_DUPFD`) fails before the redirection does. bash
+	/// prints it with `sys_error`, without a line number, before the
+	/// redirection's own message.
+	#[error("redirection error: cannot duplicate fd: Bad file descriptor")]
+	CannotDuplicateFd,
 }
 
 impl Diag {
 	/// `self` reported by builtin `cmd`.
 	pub fn by(self, cmd: impl Into<Cow<'static, str>>) -> Self {
-		if matches!(self, Self::ArithSubscript { .. } | Self::BadSubscript { .. }) {
+		if matches!(
+			self,
+			Self::ArithSubscript { .. }
+				| Self::BadSubscript { .. }
+				| Self::ListToMember { .. }
+				| Self::AssocSubscript { .. }
+				| Self::NonNumericIndex { .. }
+		) {
 			return self;
 		}
 		Self::Prefixed { cmd: cmd.into(), diag: Box::new(self) }
@@ -591,7 +652,7 @@ pub fn render(diag: &Diag, site: DiagSite<'_>) -> Vec<u8> {
 		out.push(b'\n');
 		return out;
 	}
-	if let Diag::BadInterpreter { .. } = diag {
+	if let Diag::BadInterpreter { .. } | Diag::ForkFailed | Diag::CannotDuplicateFd = diag {
 		// bash's `sys_error`: no line number.
 		out.extend_from_slice(b": ");
 		write!(out, "{diag}").expect("writing to a Vec cannot fail");

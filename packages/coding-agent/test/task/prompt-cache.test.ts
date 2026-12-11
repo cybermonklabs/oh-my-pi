@@ -390,7 +390,7 @@ describe("task sibling prompt-cache routing", () => {
 		expectIsolatedChildren(requests, "parent-lineage");
 
 		for (const child of [childA, childB]) {
-			child.agent.setModel(optedModel);
+			await child.setModelTemporary(optedModel);
 			await child.agent.prompt("Continue on the fallback lane.");
 		}
 		const switched = requests.slice(2);
@@ -410,7 +410,7 @@ describe("task sibling prompt-cache routing", () => {
 		await h.runTask(taskTool(emptyParent), "SiblingC");
 		const childC = h.childFor(requests[5]?.sessionId);
 		expect(requests[5]?.sessionId).not.toBe("parent-lineage-empty");
-		childC.agent.setModel(optedModel);
+		await childC.setModelTemporary(optedModel);
 		await childC.agent.prompt("Continue on the fallback lane.");
 		for (const request of requests.slice(5)) {
 			expect(request.cacheKey).toBeUndefined();
@@ -457,15 +457,15 @@ describe("task sibling prompt-cache routing", () => {
 			});
 			const { agent } = session;
 			await agent.prompt("Review first.");
-			agent.setModel(luna);
+			await session.setModelTemporary(luna);
 			await agent.prompt("Review second.");
 			agent.promptCacheKey = undefined;
 			await agent.prompt("Review third.");
-			agent.setModel(muse);
+			await session.setModelTemporary(muse);
 			await agent.prompt("Review fourth.");
 			await (await agent.streamFn(luna, { messages: [] }, { sessionId: "fallback-conversation" })).result();
 			agent.promptCacheKey = "explicit-child";
-			agent.setModel(luna);
+			await session.setModelTemporary(luna);
 			await agent.prompt("Review fifth.");
 			const explicit = await agent.streamFn(
 				luna,
@@ -494,7 +494,7 @@ describe("task sibling prompt-cache routing", () => {
 	it("keeps the family key across fork and reopen after an unopted child switches to the opted lane", async () => {
 		const h = await createUnoptedHarness();
 		const child = await h.spawnChild("SiblingA");
-		child.agent.setModel(h.optedModel);
+		await child.setModelTemporary(h.optedModel);
 		await child.prompt("Continue on the fallback lane.");
 		expect(h.requests[1]).toMatchObject({ cacheKey: FAMILY, wireKey: FAMILY });
 
@@ -535,13 +535,13 @@ describe("task sibling prompt-cache routing", () => {
 		expect(await child.switchSession(altFile, { onCwdChange: async () => false })).toBe(false);
 		expect(child.sessionManager.getSessionFile()).toBe(childFile);
 		expect(await child.switchSession(childFile)).toBe(true);
-		child.agent.setModel(optedModel);
+		await child.setModelTemporary(optedModel);
 		await child.prompt("Continue after the reload.");
 		expect(requests.at(-1)).toMatchObject({ cacheKey: FAMILY, wireKey: FAMILY });
 
 		expect(await child.switchSession(altFile, { onCwdChange: async () => true })).toBe(true);
 		expect(child.sessionManager.getSessionFile()).toBe(altFile);
-		child.agent.setModel(optedModel);
+		await child.setModelTemporary(optedModel);
 		await child.prompt("Review the alternate session.");
 		expect(requests.at(-1)?.cacheKey).toBeUndefined();
 		expect(requests.at(-1)?.wireKey).toBe(requests.at(-1)?.sessionId);
@@ -563,7 +563,7 @@ describe("task sibling prompt-cache routing", () => {
 		fs.mkdirSync(movedCwd, { recursive: true });
 		await movedChild.sessionManager.moveTo(movedCwd, directory.join("moved-sessions"));
 		expect(fs.existsSync(movedFile)).toBe(false);
-		movedChild.agent.setModel(optedModel);
+		await movedChild.setModelTemporary(optedModel);
 		await movedChild.prompt("Continue after the move.");
 		expect(requests.at(-1)?.cacheKey).toBeUndefined();
 		expect(requests.at(-1)?.wireKey).toBe(requests.at(-1)?.sessionId);
@@ -590,7 +590,7 @@ describe("task sibling prompt-cache routing", () => {
 		renameSpy.mockRestore();
 		expect(rolledChild.sessionManager.getSessionFile()).toBe(rolledFile);
 		expect(rolledChild.sessionManager.getTaskSiblingCandidate()).toBe(FAMILY);
-		rolledChild.agent.setModel(optedModel);
+		await rolledChild.setModelTemporary(optedModel);
 		await rolledChild.prompt("Continue after the rolled-back move.");
 		expect(requests.at(-1)).toMatchObject({ cacheKey: FAMILY, wireKey: FAMILY });
 	});
@@ -611,7 +611,7 @@ describe("task sibling prompt-cache routing", () => {
 		await child.sessionManager.rollbackMove(previousState);
 		expect(child.sessionManager.getSessionFile()).toBe(childFile);
 		expect(child.sessionManager.getTaskSiblingCandidate()).toBe(FAMILY);
-		child.agent.setModel(h.optedModel);
+		await child.setModelTemporary(h.optedModel);
 		await child.prompt("Continue after the rolled-back move.");
 		expect(h.requests.at(-1)).toMatchObject({ cacheKey: FAMILY, wireKey: FAMILY });
 	});
@@ -629,7 +629,7 @@ describe("task sibling prompt-cache routing", () => {
 
 		const revived = await revive(registryRef(child).id);
 		expect(revived.sessionManager.getHeader()?.taskPromptCacheKey).toBeUndefined();
-		revived.agent.setModel(h.optedModel);
+		await revived.setModelTemporary(h.optedModel);
 		await revived.prompt("Continue on the fallback lane after revival.");
 		expect(h.requests[1]).toMatchObject({ cacheKey: FAMILY, wireKey: FAMILY });
 		expect(revived.sessionManager.getHeader()?.taskPromptCacheKey).toBe(FAMILY);

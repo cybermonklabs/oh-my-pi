@@ -13,6 +13,7 @@
  */
 import { type IpcConnection, IpcServer } from "@oh-my-pi/pi-natives";
 import type { TspFrame } from "@oh-my-pi/pi-wire";
+import { exitAfterCleanup } from "@oh-my-pi/pi-utils/postmortem";
 import { keypathOf, pathTo } from "../dispatch";
 import type { FramePlan, TerminalDriver } from "../driver/contract";
 import type { ProcessTerminalDriver } from "../driver/index";
@@ -352,7 +353,8 @@ export class DebugServer {
 		if (request.op === "quit" && response.ok) {
 			await connection.drained();
 			await this.#target?.stop().catch(() => {});
-			process.exit(0);
+			// A quit during extension loading must release SQL leases and bypass the temporary exit guard.
+			await exitAfterCleanup(0, { exit: "native", emitExitEvent: true });
 		}
 	}
 

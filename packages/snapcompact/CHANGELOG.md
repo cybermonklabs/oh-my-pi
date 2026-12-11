@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `redrawFrames()` draws an archive's frames again from its kept source text (`Archive.text`) with each frame's recorded ink, line repeat, layout, columns and rows, using one installed font for the archive, and returns only the frames the caller's byte check accepts.
+
 ## [19.4.5] - 2026-12-05
 
 ### Added

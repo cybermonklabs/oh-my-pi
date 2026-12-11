@@ -712,7 +712,7 @@ fn mode_changed(
 
 #[cfg(test)]
 mod tests {
-	use std::{ffi::OsString, fs, os::unix::fs::PermissionsExt, path::Path};
+	use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
 	use uucore::display::Quotable;
 
@@ -747,6 +747,8 @@ mod tests {
 	#[cfg(target_os = "macos")]
 	#[test]
 	fn defers_macos_acl_operations_but_not_unix_modes_or_filenames() {
+		use std::ffi::OsString;
+
 		use crate::extras::lacks_option;
 
 		for args in [

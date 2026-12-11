@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use super::super::zsh_mod_util::zsh_errmsg;
 use crate::bash::{
 	event::WaitKey,
-	fd::{FdFlags, FdOrigin, FdRef},
+	fd::{FdFlags, FdOrigin, FdRef, WriteCall},
 	fs::{File, FileKind, FsOp, FsPending, FsPoll, Stat},
 	host::{Deadline, Timer},
 	socket::{Accepted, IpFamily, ListenStage, SockAddr},
@@ -229,6 +229,7 @@ pub struct ZftpLive {
 	timer: Option<Box<dyn Timer>>,
 	/// The step under way.
 	step:  Step,
+	write: WriteCall,
 }
 
 /// What a [`ZftpLive`] waits for.
@@ -477,7 +478,7 @@ pub fn perform(
 			if l.timer.as_mut().is_some_and(|t| t.poll(tcx).is_ready()) {
 				return Ok(ZftpAns::Wrote(Err(Fail::timeout())));
 			}
-			match vp.fds.handle(*fd).poll_write(tcx, data) {
+			match l.write.poll(tcx, &vp.fds.handle(*fd), data) {
 				Poll::Ready(Ok(n)) => ZftpAns::Wrote(Ok(n)),
 				Poll::Ready(Err(e)) => ZftpAns::Wrote(Err(Fail::of(&e))),
 				Poll::Pending => return Err(WaitKey::Write { fd: *fd }),
@@ -491,7 +492,7 @@ pub fn perform(
 			};
 			let h = vp.fds.handle(*fd);
 			while off < data.len() {
-				match h.poll_write(tcx, &data[off..]) {
+				match l.write.poll(tcx, &h, &data[off..]) {
 					Poll::Ready(Ok(n)) if n > 0 => off += n,
 					Poll::Ready(_) => break,
 					Poll::Pending => {
@@ -499,6 +500,10 @@ pub fn perform(
 						return Err(WaitKey::Write { fd: *fd });
 					},
 				}
+			}
+			if h.poll_settle(tcx).is_pending() {
+				l.step = Step::Out(off);
+				return Err(WaitKey::Write { fd: *fd });
 			}
 			ZftpAns::Done
 		},
@@ -511,7 +516,7 @@ pub fn perform(
 					l.timer = Some(cx.host.timer(Deadline(at)));
 				}
 			}
-			let ZftpLive { timer, step } = l;
+			let ZftpLive { timer, step, .. } = l;
 			let Step::Line(st) = step else {
 				unreachable!("set above");
 			};
@@ -709,6 +714,7 @@ struct Xfer {
 	/// The timer of the read or write in flight.
 	timer: XferTimer,
 	out:   XferOut,
+	write: WriteCall,
 }
 
 /// The timeout of the call in flight.
@@ -740,6 +746,7 @@ impl Xfer {
 			at:    XferAt::Read,
 			timer: XferTimer::Unarmed,
 			out:   XferOut { eof: spec.eof, ..XferOut::default() },
+			write: WriteCall::default(),
 		}
 	}
 
@@ -918,7 +925,7 @@ impl Xfer {
 						// zsh `zfwrite_block`: the header in one write.
 						let len = end - off;
 						let h = [0, (len >> 8) as u8, (len & 0xff) as u8];
-						let polled = hout.poll_write(tcx, &h);
+						let polled = self.write.poll(tcx, &hout, &h);
 						let r = match self.call(tcx, cx, wtmout, polled) {
 							Poll::Ready(r) => r,
 							Poll::Pending => return Err(WaitKey::Write { fd: fdout }),
@@ -948,7 +955,7 @@ impl Xfer {
 						}
 						continue;
 					}
-					let polled = hout.poll_write(tcx, &self.buf[off..end]);
+					let polled = self.write.poll(tcx, &hout, &self.buf[off..end]);
 					let r = match self.call(tcx, cx, wtmout, polled) {
 						Poll::Ready(r) => r,
 						Poll::Pending => return Err(WaitKey::Write { fd: fdout }),

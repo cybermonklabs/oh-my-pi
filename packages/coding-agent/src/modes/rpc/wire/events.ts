@@ -38,6 +38,7 @@ export const eventDefs = {
 		"awaitingAsyncWork?": doc("boolean", "Non-terminal end whose only possible resume is a background-job result."),
 		"telemetry?": JSON_OBJECT,
 		"coverage?": JSON_OBJECT,
+		"stop?": JSON_OBJECT,
 	},
 	TurnStartEvent: { type: "'turn_start'" },
 	TurnEndEvent: { type: "'turn_end'", message: "AgentMessage", toolResults: "ToolResultMessage[]" },
@@ -120,6 +121,14 @@ export const eventDefs = {
 		success: "boolean",
 		attempt: "number.integer",
 		"finalError?": "string",
+		"kind?": doc(
+			"string",
+			"Error kind of the failure that ended the retry: kind labels joined by `|` (e.g. `usage-limit`, `transient|usage-limit`), or `status:<code>` for an error known only by its HTTP status; test membership, not equality.",
+		),
+		"resetAtMs?": doc(
+			"number.integer",
+			"Epoch ms when the failing credential's limit resets, as the provider stated it; absent when the provider stated no time. Covers only the account this run used; another stored account may become usable sooner.",
+		),
 		retryErrors: absentAs(
 			doc(`${JSON_OBJECT}[]`, "Persisted retry errors whose presentation changed when the retry settled."),
 			[],

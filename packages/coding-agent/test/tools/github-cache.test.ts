@@ -7,10 +7,11 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { getOrFetchIssue, getOrFetchPr } from "@oh-my-pi/pi-coding-agent/tools/gh";
+import { getOrFetchIssue, getOrFetchPr, getOrFetchPrDiff } from "@oh-my-pi/pi-coding-agent/tools/gh";
 import { Database } from "bun:sqlite";
 import {
 	type CacheLookupOptions,
+	type FreshResult,
 	type PutCachedInput,
 	getCached,
 	getCachedGeneration,
@@ -25,7 +26,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/github-cache";
 import { ToolAbortError, throwIfAborted } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { removeWithRetries, untilAborted } from "@oh-my-pi/pi-utils";
 
 const TEST_REPO = "owner/example";
 const TEST_AUTH_KEY = "test-auth";
@@ -448,6 +449,451 @@ describe("getOrFetchView (TTL semantics)", () => {
 			rendered: "head B",
 			revision: "base-b/head-b",
 		});
+	});
+});
+
+/**
+ * A `fetchFresh` for concurrent lookups: it counts its calls and answers only
+ * once the test opens its gate. Like the real fetchers, it rejects with
+ * `ToolAbortError` when a signal it was given aborts first.
+ *
+ * Tests open the gate after `Bun.sleep(5)`. Each call joins the shared lookup
+ * before its first `await` (its cache read is synchronous), so every call has
+ * joined before that timer fires.
+ */
+function gatedFetch<T>(answer: (call: number) => FreshResult<T>) {
+	const gate = Promise.withResolvers<void>();
+	let calls = 0;
+	const fetchFresh = vi.fn(async (signal?: AbortSignal): Promise<FreshResult<T>> => {
+		const call = ++calls;
+		try {
+			await untilAborted(signal, gate.promise);
+		} catch (err) {
+			throwIfAborted(signal);
+			throw err;
+		}
+		return answer(call);
+	});
+	return { fetchFresh, open: () => gate.resolve() };
+}
+
+function diffResult(rendered: string) {
+	return { rendered, sourceUrl: undefined, payload: { unified: "", files: [] } };
+}
+
+describe("getOrFetchView (concurrent lookups)", () => {
+	it("runs one fetch for 50 concurrent misses of one row", async () => {
+		const { fetchFresh, open } = gatedFetch(() => diffResult("shared diff"));
+		const calls = Array.from({ length: 50 }, () =>
+			getOrFetchView({
+				authKey: TEST_AUTH_KEY,
+				repo: TEST_REPO,
+				kind: "pr-diff",
+				number: 61,
+				includeComments: false,
+				fetchFresh,
+			}),
+		);
+		await Bun.sleep(5);
+		open();
+		const results = await Promise.all(calls);
+
+		expect(fetchFresh).toHaveBeenCalledTimes(1);
+		expect(results.map(result => result.rendered)).toEqual(Array.from({ length: 50 }, () => "shared diff"));
+	});
+
+	it("an aborted call ends alone while the shared fetch goes on", async () => {
+		const { fetchFresh, open } = gatedFetch(() => diffResult("shared diff"));
+		const controllers = Array.from({ length: 50 }, () => new AbortController());
+		const calls = Array.from({ length: 50 }, (_, i) =>
+			getOrFetchView({
+				authKey: TEST_AUTH_KEY,
+				repo: TEST_REPO,
+				kind: "pr-diff",
+				number: 62,
+				includeComments: false,
+				signal: controllers[i]!.signal,
+				fetchFresh,
+			}),
+		);
+		await Bun.sleep(5);
+		// Call 0 started the fetch; its abort must not reach the fetch the others wait for.
+		controllers[0]!.abort();
+		open();
+		const [aborted, ...rest] = await Promise.allSettled(calls);
+
+		expect(fetchFresh).toHaveBeenCalledTimes(1);
+		expect(fetchFresh.mock.calls[0]?.[0]?.aborted).toBe(false);
+		expect(aborted?.status).toBe("rejected");
+		expect((aborted as PromiseRejectedResult).reason).toBeInstanceOf(ToolAbortError);
+		expect(rest).toHaveLength(49);
+		for (const outcome of rest) {
+			expect(outcome.status === "fulfilled" && outcome.value.rendered).toBe("shared diff");
+		}
+	});
+
+	it("an already aborted call starts no fetch", async () => {
+		const fetchFresh = vi.fn(async () => diffResult("live-diff"));
+		const options = {
+			authKey: TEST_AUTH_KEY,
+			repo: TEST_REPO,
+			kind: "pr-diff" as const,
+			number: 112,
+			includeComments: false,
+			fetchFresh,
+		};
+
+		await expect(getOrFetchView({ ...options, signal: AbortSignal.abort() })).rejects.toThrow(ToolAbortError);
+		expect(fetchFresh).not.toHaveBeenCalled();
+
+		expect(await getOrFetchView(options)).toMatchObject({ status: "miss", rendered: "live-diff" });
+		expect(fetchFresh).toHaveBeenCalledTimes(1);
+	});
+
+	it("two aborted waiters abort the shared fetch, store nothing, and the next call fetches again", async () => {
+		const gate = Promise.withResolvers<FreshResult<unknown>>();
+		// This fetcher ignores its signal and answers when the gate opens.
+		const fetchFresh = vi.fn((_signal?: AbortSignal) => gate.promise);
+		const options = {
+			authKey: TEST_AUTH_KEY,
+			repo: TEST_REPO,
+			kind: "pr-diff" as const,
+			number: 111,
+			includeComments: false,
+			fetchFresh,
+		};
+		const controllers = [new AbortController(), new AbortController()];
+		const calls = controllers.map(controller => getOrFetchView({ ...options, signal: controller.signal }));
+		for (const controller of controllers) controller.abort();
+		for (const result of await Promise.allSettled(calls)) {
+			expect(result.status).toBe("rejected");
+			expect((result as PromiseRejectedResult).reason).toBeInstanceOf(ToolAbortError);
+		}
+		expect(fetchFresh).toHaveBeenCalledTimes(1);
+		expect(fetchFresh.mock.calls[0]?.[0]?.aborted).toBe(true);
+
+		// The cache is already awaiting this promise, so its continuation runs before this test resumes.
+		gate.resolve(diffResult("live-diff"));
+		await gate.promise;
+		expect(getCached(TEST_REPO, "pr-diff", 111, false, TEST_AUTH_KEY)).toBeNull();
+
+		expect(await getOrFetchView(options)).toMatchObject({ status: "miss", rendered: "live-diff" });
+		expect(fetchFresh).toHaveBeenCalledTimes(2);
+	});
+
+	it("an abandoned fetch cannot evict a replacement lookup when it settles", async () => {
+		const abandoned = Promise.withResolvers<FreshResult<unknown>>();
+		const replacement = Promise.withResolvers<FreshResult<unknown>>();
+		const fetchFresh = vi
+			.fn<(_signal?: AbortSignal) => Promise<FreshResult<unknown>>>()
+			.mockImplementationOnce(() => abandoned.promise)
+			.mockImplementation(() => replacement.promise);
+		const options = {
+			authKey: TEST_AUTH_KEY,
+			repo: TEST_REPO,
+			kind: "pr-diff" as const,
+			number: 113,
+			includeComments: false,
+			fetchFresh,
+		};
+		const controller = new AbortController();
+		const first = getOrFetchView({ ...options, signal: controller.signal });
+		controller.abort();
+		await expect(first).rejects.toThrow(ToolAbortError);
+
+		const next = getOrFetchView(options);
+		expect(fetchFresh).toHaveBeenCalledTimes(2);
+		abandoned.resolve(diffResult("abandoned diff"));
+		await abandoned.promise;
+		// Let the fetch's settlement handler run before another caller joins the replacement.
+		await Promise.resolve();
+		expect(getCached(TEST_REPO, "pr-diff", 113, false, TEST_AUTH_KEY)).toBeNull();
+		const joined = getOrFetchView(options);
+		expect(fetchFresh).toHaveBeenCalledTimes(2);
+
+		replacement.resolve(diffResult("replacement diff"));
+		for (const result of await Promise.all([next, joined])) {
+			expect(result).toMatchObject({ status: "miss", rendered: "replacement diff" });
+		}
+		expect(getCached(TEST_REPO, "pr-diff", 113, false, TEST_AUTH_KEY)?.rendered).toBe("replacement diff");
+	});
+
+	it("aborting the last waiter during the closing revision probe aborts it and stores nothing", async () => {
+		const closingProbe = Promise.withResolvers<string | undefined>();
+		const probing = Promise.withResolvers<void>();
+		const fetchRevision = vi
+			.fn<(_signal?: AbortSignal) => Promise<string | undefined>>()
+			.mockResolvedValueOnce("base-a/head-a")
+			.mockImplementation(() => {
+				probing.resolve();
+				return closingProbe.promise;
+			});
+		const fetchFresh = vi.fn(async (_signal?: AbortSignal) => diffResult("abandoned diff"));
+		const controller = new AbortController();
+		const lookup = getOrFetchView({
+			authKey: TEST_AUTH_KEY,
+			repo: TEST_REPO,
+			kind: "pr-diff",
+			number: 114,
+			includeComments: false,
+			fetchRevision,
+			fetchFresh,
+			signal: controller.signal,
+		});
+		await probing.promise;
+		const sharedSignal = fetchFresh.mock.calls[0]?.[0];
+		expect(sharedSignal).toBeDefined();
+		expect(sharedSignal).not.toBe(controller.signal);
+		expect(fetchRevision.mock.calls[1]?.[0]).toBe(sharedSignal);
+
+		controller.abort();
+		await expect(lookup).rejects.toThrow(ToolAbortError);
+		expect(sharedSignal?.aborted).toBe(true);
+		closingProbe.resolve("base-a/head-a");
+		await closingProbe.promise;
+		// The probe resumes first; let fetchAndStore consume its result before inspecting the cache.
+		await Promise.resolve();
+		expect(getCached(TEST_REPO, "pr-diff", 114, false, TEST_AUTH_KEY)).toBeNull();
+	});
+
+	it("a failed shared fetch fails every waiter, and the next call fetches again", async () => {
+		const offline = new Error("gh offline");
+		const { fetchFresh, open } = gatedFetch(call => {
+			if (call === 1) throw offline;
+			return diffResult("diff after retry");
+		});
+		const options = {
+			authKey: TEST_AUTH_KEY,
+			repo: TEST_REPO,
+			kind: "pr-diff" as const,
+			number: 63,
+			includeComments: false,
+			fetchFresh,
+		};
+		const calls = Array.from({ length: 50 }, () => getOrFetchView(options));
+		await Bun.sleep(5);
+		open();
+		const outcomes = await Promise.allSettled(calls);
+
+		expect(fetchFresh).toHaveBeenCalledTimes(1);
+		for (const outcome of outcomes) {
+			expect(outcome).toEqual({ status: "rejected", reason: offline });
+		}
+
+		const next = await getOrFetchView(options);
+		expect(fetchFresh).toHaveBeenCalledTimes(2);
+		expect(next.status).toBe("miss");
+		expect(next.rendered).toBe("diff after retry");
+	});
+
+	it("concurrent misses of two rows run one fetch per row", async () => {
+		const keyed = [
+			{ authKey: TEST_AUTH_KEY, source: gatedFetch(() => diffResult("diff for key a")) },
+			{ authKey: "test-auth-b", source: gatedFetch(() => diffResult("diff for key b")) },
+		];
+		const calls = Array.from({ length: 50 }, (_, i) => {
+			const { authKey, source } = keyed[i % 2]!;
+			return getOrFetchView({
+				authKey,
+				repo: TEST_REPO,
+				kind: "pr-diff",
+				number: 64,
+				includeComments: false,
+				fetchFresh: source.fetchFresh,
+			});
+		});
+		await Bun.sleep(5);
+		for (const { source } of keyed) source.open();
+		const results = await Promise.all(calls);
+
+		for (const { source } of keyed) expect(source.fetchFresh).toHaveBeenCalledTimes(1);
+		expect(results.map(result => result.rendered)).toEqual(
+			Array.from({ length: 50 }, (_, i) => (i % 2 === 0 ? "diff for key a" : "diff for key b")),
+		);
+	});
+
+	it("concurrent refreshes of one stored row run one fetch", async () => {
+		const settings = Settings.isolated({
+			"github.cache.softTtlSec": 60,
+			"github.cache.hardTtlSec": 86400,
+		});
+		putCached({
+			authKey: TEST_AUTH_KEY,
+			repo: TEST_REPO,
+			kind: "pr",
+			number: 65,
+			includeComments: true,
+			payload: issuePayload(65, "before"),
+			rendered: "open pr before",
+			fetchedAt: Date.now() - 5 * 60_000, // past soft, before hard
+		});
+		const { fetchFresh, open } = gatedFetch(() => ({
+			rendered: "open pr after",
+			sourceUrl: undefined,
+			payload: issuePayload(65, "after"),
+		}));
+		const calls = Array.from({ length: 50 }, () =>
+			getOrFetchView({
+				authKey: TEST_AUTH_KEY,
+				repo: TEST_REPO,
+				kind: "pr",
+				number: 65,
+				includeComments: true,
+				fetchFresh,
+				settings,
+			}),
+		);
+		await Bun.sleep(5);
+		open();
+		const results = await Promise.all(calls);
+
+		expect(fetchFresh).toHaveBeenCalledTimes(1);
+		for (const result of results) {
+			expect(result.status).toBe("refreshed");
+			expect(result.rendered).toBe("open pr after");
+		}
+	});
+
+	it("concurrent warm reads of one row share one decoded copy", async () => {
+		putCached({
+			authKey: TEST_AUTH_KEY,
+			repo: TEST_REPO,
+			kind: "pr-diff",
+			number: 66,
+			includeComments: false,
+			payload: { unified: "", files: [] },
+			rendered: "stored diff",
+			fetchedAt: Date.now() - 60_000, // within the default soft TTL
+		});
+		const { fetchFresh, open } = gatedFetch(() => diffResult("should not run"));
+		const calls = Array.from({ length: 50 }, () =>
+			getOrFetchView({
+				authKey: TEST_AUTH_KEY,
+				repo: TEST_REPO,
+				kind: "pr-diff",
+				number: 66,
+				includeComments: false,
+				fetchFresh,
+			}),
+		);
+		await Bun.sleep(5);
+		open();
+		const results = await Promise.all(calls);
+
+		expect(fetchFresh).not.toHaveBeenCalled();
+		for (const result of results) {
+			expect(result.status).toBe("fresh");
+			expect(result.payload).toBe(results[0]!.payload);
+		}
+	});
+
+	it("a warm read sees a row another connection rewrote while a copy is held", async () => {
+		const fetchedAt = Date.now() - 60_000;
+		putCached({
+			authKey: TEST_AUTH_KEY,
+			repo: TEST_REPO,
+			kind: "pr-diff",
+			number: 67,
+			includeComments: false,
+			payload: { unified: "", files: [] },
+			rendered: "diff before",
+			fetchedAt,
+		});
+		const held = getCached(TEST_REPO, "pr-diff", 67, false, TEST_AUTH_KEY);
+		expect(held?.rendered).toBe("diff before");
+
+		const other = new Database(process.env.OMP_GITHUB_CACHE_DB!);
+		try {
+			other
+				.query(
+					"INSERT OR REPLACE INTO github_view_cache (auth_key, repo, kind, number, include_comments, fetched_at, payload, rendered, source_url) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+				)
+				.run(
+					TEST_AUTH_KEY,
+					TEST_REPO,
+					"pr-diff",
+					67,
+					0,
+					fetchedAt + 1_000,
+					JSON.stringify({ unified: "", files: [] }),
+					"diff after",
+					null,
+				);
+		} finally {
+			other.close();
+		}
+
+		const { fetchFresh } = gatedFetch(() => diffResult("should not run"));
+		const after = await getOrFetchView({
+			authKey: TEST_AUTH_KEY,
+			repo: TEST_REPO,
+			kind: "pr-diff",
+			number: 67,
+			includeComments: false,
+			fetchFresh,
+		});
+
+		expect(fetchFresh).not.toHaveBeenCalled();
+		expect(after.status).toBe("fresh");
+		expect(after.rendered).toBe("diff after");
+		// The first read's copy stayed held through the rewrite.
+		expect(held?.rendered).toBe("diff before");
+	});
+
+	it("a held warm result keeps its decoded copy across a collection", async () => {
+		putCached({
+			authKey: TEST_AUTH_KEY,
+			repo: TEST_REPO,
+			kind: "pr-diff",
+			number: 68,
+			includeComments: false,
+			payload: { unified: "", files: [] },
+			rendered: "stored diff",
+			fetchedAt: Date.now() - 60_000, // within the default soft TTL
+		});
+		const options = {
+			authKey: TEST_AUTH_KEY,
+			repo: TEST_REPO,
+			kind: "pr-diff" as const,
+			number: 68,
+			includeComments: false,
+			fetchFresh: () => Promise.reject<FreshResult<unknown>>(new Error("a warm read must not fetch")),
+		};
+		const first = await getOrFetchView(options);
+		// A `WeakRef` keeps its target alive until the current task ends; yield one so the collection can free it.
+		await Bun.sleep(0);
+		Bun.gc(true);
+		const second = await getOrFetchView(options);
+
+		expect(second.status).toBe("fresh");
+		expect(second.payload).toBe(first.payload);
+		expect(first.rendered).toBe("stored diff");
+	});
+
+	it("a held warm diff result keeps its decoded copy across a collection", async () => {
+		putCached({
+			authKey: TEST_AUTH_KEY,
+			repo: TEST_REPO,
+			kind: "pr-diff",
+			number: 69,
+			includeComments: false,
+			payload: { unified: "", files: [] },
+			rendered: "stored diff",
+			fetchedAt: Date.now() - 60_000, // within the default soft TTL
+			revision: "base-a:head-a",
+		});
+		vi.spyOn(github, "json").mockResolvedValue({ baseRefOid: "base-a", headRefOid: "head-a" } as never);
+		vi.spyOn(github, "text").mockRejectedValue(new Error("a warm read must not run gh"));
+		const options = { cwd: "/tmp/test", repo: TEST_REPO, number: 69, cacheAuthKey: TEST_AUTH_KEY };
+		const first = await getOrFetchPrDiff(options);
+		// As above: yield a task so the `WeakRef` no longer pins its target.
+		await Bun.sleep(0);
+		Bun.gc(true);
+		const second = await getOrFetchPrDiff(options);
+
+		expect(second.status).toBe("fresh");
+		expect(second.payload.files).toBe(first.payload.files);
+		expect(first.rendered).toBe("stored diff");
 	});
 });
 

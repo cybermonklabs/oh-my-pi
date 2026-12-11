@@ -14,6 +14,8 @@ export * from "./output-budget";
 export * from "./pause";
 // Proxy utilities
 export * from "./proxy";
+// Per-call messages a main request repeats from the previous one, sent as history
+export * from "./repeated-per-call-messages";
 // Replay policy
 export * from "./replay-policy";
 // Run-level telemetry collector + aggregators
@@ -28,6 +30,8 @@ export * from "./telemetry";
 export * from "./thinking";
 // Tool-context augmentation
 export * from "./tool-context";
+// Per-call tool execution deadline
+export * from "./tool-deadline";
 // Tokenizer choice
 export * from "./tokenizer";
 // Lenient-aware tool argument validation

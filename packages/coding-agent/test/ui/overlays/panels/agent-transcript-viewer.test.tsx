@@ -48,7 +48,11 @@ const assistant = (id: string, text: string) =>
 	});
 
 const transcript = {
-	fs,
+	stat: (file: string) => fs.statSync(file),
+	readFrom: (file: string, offset: number, maxBytes?: number) =>
+		Bun.file(file)
+			.slice(offset, maxBytes === undefined ? undefined : offset + maxBytes)
+			.text(),
 	parseEntries: (text: string) =>
 		text
 			.split("\n")
@@ -84,9 +88,18 @@ const FIXTURES: Record<string, () => Fixture> = {
 
 function mount(fixture: Fixture): Mounted {
 	let reads = 0;
+	const pendingReads: Promise<string>[] = [];
+	const trackedTranscript = {
+		...transcript,
+		readFrom(file: string, offset: number, maxBytes?: number) {
+			const pending = transcript.readFrom(file, offset, maxBytes);
+			pendingReads.push(pending);
+			return pending;
+		},
+	};
 	const model = new AgentTranscriptViewerModel({
 		agentId: "Main/worker",
-		transcript,
+		transcript: trackedTranscript,
 		registry: { get: () => fixture.ref },
 		observers: { getSession: () => (fixture.progress ? { progress: fixture.progress } : undefined) },
 		lifecycle: fixture.lifecycle
@@ -125,7 +138,7 @@ function mount(fixture: Fixture): Mounted {
 	};
 	return {
 		view: () => <AgentTranscriptViewer model={model} />,
-		ready: Bun.sleep(1),
+		ready: Promise.all([Promise.allSettled(pendingReads), Bun.sleep(1)]).then(() => {}),
 		focus: driver => driver.find("editor") ?? driver.root,
 		steps: {
 			"status idle": poll(() => (fixture.ref!.status = "idle")),

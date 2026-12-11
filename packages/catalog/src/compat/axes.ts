@@ -421,8 +421,10 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	 * The model's input classifier refuses requests that reproduce assistant
 	 * reasoning as quoted text (`reasoning_extraction`), so reasoning must not
 	 * be replayed as text into its input: compaction archives, summarizer
-	 * transcripts and demoted interrupted turns leave it out. Declared per class
-	 * in `classes/*.kdl`.
+	 * transcripts and demoted interrupted turns leave it out. Replayed turns
+	 * of another model lose all thinking blocks (`dropsForeignThinking` in
+	 * pi-ai), signed or redacted blocks included. Declared per class in
+	 * `classes/*.kdl`.
 	 */
 	"classifier-cot-extraction": {
 		key: "classifierCotExtraction",

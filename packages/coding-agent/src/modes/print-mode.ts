@@ -5,10 +5,13 @@
  * - `omp -p "prompt"` - text output
  * - `omp --mode json "prompt"` - JSON event stream
  */
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { AgentMessage, AgentRouteStop } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
+import { errorDisplayText } from "@oh-my-pi/pi-ai/error/error-text";
+import { httpErrorReason } from "@oh-my-pi/pi-ai/error/http-body";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
-import { $flag, logger, postmortem, sanitizeText, stringifyJsonLine } from "@oh-my-pi/pi-utils";
+import { $flag, formatDuration, logger, postmortem, sanitizeText, stringifyJsonLine } from "@oh-my-pi/pi-utils";
+import { headlessSlashCommandHost } from "../extensibility/extensions/send-user-input-handler";
 import { getSkillSlashCommandName } from "../extensibility/skills";
 import { HINDSIGHT_NOTICE_SOURCE } from "../hindsight/state";
 import type { MCPManager } from "../mcp/manager";
@@ -19,6 +22,7 @@ import { toWireEvent } from "../session/loop-end-wire";
 import { COST_GATE_NOTICE_SOURCE } from "../session/cost-gate";
 import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "../session/credential-disabled-notice";
 import { isSilentAbort } from "../session/messages";
+import { SessionExclusiveStopError } from "../session/session-manager";
 import { flushTelemetryExport } from "../telemetry-export";
 import { parseSlashCommand, parseSubcommand } from "../slash-commands/helpers/parse";
 import type { SlashCommandRuntime } from "../slash-commands/types";
@@ -214,38 +218,18 @@ async function runPrintModeCore(
 			stdout.writeLine(`${stringifyJsonLine(header)}\n`);
 		}
 	}
-	// Set up extensions for print mode (no UI, no command context)
-	await initializeExtensions(session, {
-		mode: mode === "json" ? "json" : "print",
-		reportSendError: (action, err) => {
-			process.stderr.write(
-				`Extension ${action === "extension_send" ? "sendMessage" : "sendUserMessage"} failed: ${err.message}\n`,
-			);
-		},
-		reportRuntimeError: err => {
-			process.stderr.write(`Extension error (${err.extensionPath}): ${err.error}\n`);
-		},
-	});
-
-	// `plan.defaultOnStartup` opens fresh *interactive* sessions in plan mode so a
-	// human can review the plan before it executes. Headless print mode has no
-	// surface to review, approve, or exit a plan from, and the turn carries no
-	// deterministic way out of plan mode — the model must voluntarily submit a
-	// valid plan with `propose`, and when it does not the run strands until
-	// the deadline (issue #8272). So do not honor the startup default here; the
-	// supported headless plan flow is `--plan-yolo` (auto-approve → implement),
-	// which is wired independently through the prewalk coordinator.
-	const planStartupIgnored =
-		cfgPlanDefaultOnStartup.get(session.settings) &&
-		cfgPlanEnabled.get(session.settings) &&
-		session.sessionManager.buildSessionContext().messages.length === 0 &&
-		!session.sessionManager.getEntries().some(entry => entry.type === "mode_change") &&
-		!planYolo;
-	if (planStartupIgnored) {
-		process.stderr.write(
-			"Note: plan.defaultOnStartup is ignored in print mode (no interactive surface to review the plan). Use --plan-yolo for a headless plan flow.\n",
-		);
-	}
+	// Typed built-ins and extension input share the live MCP manager.
+	const mcpManager = options.mcpManager;
+	const reconnectMcpServer: SlashCommandRuntime["reconnectMcpServer"] = mcpManager
+		? async (name, selected) => {
+				const state = await reconnectMcpManagerServer(mcpManager, name, selected);
+				if (state) {
+					// Print mode has no tools-changed callback to refresh the session binding.
+					await session.refreshMCPTools(mcpManager.getTools());
+				}
+				return state;
+			}
+		: undefined;
 
 	// process.stderr.write is fire-and-forget as well: a diagnostic buffered
 	// behind a backpressured pipe would still be undelivered when runPrintMode
@@ -267,27 +251,18 @@ async function runPrintModeCore(
 	// The runtime is rebuilt per dispatch: an earlier positional message (e.g.
 	// `/move`, `/wt`) may have changed the session cwd, and manager state may
 	// have moved since the last one.
-	const mcpManager = options.mcpManager;
 	const builtinRuntimeFor = (): SlashCommandRuntime => ({
 		session,
 		sessionManager: session.sessionManager,
 		settings: session.settings,
 		cwd: session.sessionManager.getCwd(),
 		output: writeStderrLine,
+		// The CLI's command: input from outside the session.
+		origin: "outside",
 		refreshCommands: () => {},
 		reloadPlugins: () => Promise.resolve(),
 		mcpManager,
-		reconnectMcpServer: mcpManager
-			? async (name, selected) => {
-					const state = await reconnectMcpManagerServer(mcpManager, name, selected);
-					if (state) {
-						// Print mode wires no tools-changed callback; refresh the
-						// session binding so later prompts see the recovered tools.
-						await session.refreshMCPTools(mcpManager.getTools());
-					}
-					return state;
-				}
-			: undefined,
+		reconnectMcpServer,
 		// `/retry` only schedules its continuation (`session.retry()` posts a
 		// post-prompt task) and returns before the retried turn streams: hold
 		// the dispatch open until the session is idle — same pairing as the
@@ -309,6 +284,9 @@ async function runPrintModeCore(
 	let admittedAgentTurn = false;
 	// The session's cost-cap refusal when the last admitted turn started; a newer one stopped that turn.
 	let costCapRefusalBeforeTurn = session.costCapRefusal;
+	// The route stop the last run ended with, when the router let no request go out. Only a run that starts clears
+	// it: an input that starts none (a local extension command) leaves the last run's outcome as the result.
+	let lastRunRouteStop: AgentRouteStop | undefined;
 	// The print-mode-dispatched commands. Only commands whose runtime hooks
 	// are real in the headless runtime belong here: each runs a session API
 	// (`/mcp reauth` engine, `session.compact`,
@@ -379,12 +357,17 @@ async function runPrintModeCore(
 		persistenceFailure = error;
 		writeStderrLine(formatPersistenceFailure(error.message));
 	});
-	session.sessionManager.onPersistenceNotice(notice => {
-		writeStderrLine(`Warning: ${formatPersistenceNotice(notice)}`);
-	});
+	session.sessionManager.onPersistenceNotice(
+		notice => writeStderrLine(`Warning: ${formatPersistenceNotice(notice)}`),
+		{ includeArchive: true },
+	);
 
-	// Always subscribe to enable session persistence via _handleAgentEvent
+	// Always subscribe to enable session persistence via _handleAgentEvent.
+	// Subscribed before initializeExtensions so events from a turn a
+	// session_start/resources_discover handler triggers are not lost.
 	session.subscribe(event => {
+		if (event.type === "agent_start") lastRunRouteStop = undefined;
+		else if (event.type === "agent_end") lastRunRouteStop = event.stop;
 		// In JSON mode, output all events
 		if (mode === "json") {
 			stdout.writeLine(`${stringifyJsonLine(printableEvent(event))}\n`);
@@ -404,10 +387,46 @@ async function runPrintModeCore(
 			writeStderrLine(event.source === COST_GATE_NOTICE_SOURCE ? event.message : `Warning: ${event.message}`);
 		} else if (event.type === "auto_retry_start") {
 			// Text mode shows only `Working...` while a turn runs; a turn stuck retrying
-			// (offline, an outage) must say why instead of looking like a slow answer.
-			writeStderrLine(`Retrying (${event.attempt}/${event.maxAttempts}): ${singleLine(event.errorMessage)}`);
+			// (offline, an outage) must say why instead of looking like a slow answer,
+			// and how long it waits, as the terminal's retry line does.
+			writeStderrLine(
+				`Retrying (${event.attempt}/${event.maxAttempts}) in ${formatDuration(event.delayMs)}: ${singleLine(httpErrorReason(event.errorMessage))}`,
+			);
 		}
 	});
+	// Set up extensions for print mode (no UI, no command context)
+	await initializeExtensions(session, {
+		mode: mode === "json" ? "json" : "print",
+		reportSendError: (action, err) => {
+			process.stderr.write(
+				`Extension ${action === "extension_send" ? "sendMessage" : "sendUserMessage"} failed: ${err.message}\n`,
+			);
+		},
+		reportRuntimeError: err => {
+			process.stderr.write(`Extension error (${err.extensionPath}): ${err.error}\n`);
+		},
+		slashCommandHost: headlessSlashCommandHost(session, { mcpManager, reconnectMcpServer }),
+	});
+
+	// `plan.defaultOnStartup` opens fresh *interactive* sessions in plan mode so a
+	// human can review the plan before it executes. Headless print mode has no
+	// surface to review, approve, or exit a plan from, and the turn carries no
+	// deterministic way out of plan mode — the model must voluntarily submit a
+	// valid plan with `propose`, and when it does not the run strands until
+	// the deadline (issue #8272). So do not honor the startup default here; the
+	// supported headless plan flow is `--plan-yolo` (auto-approve → implement),
+	// which is wired independently through the prewalk coordinator.
+	const planStartupIgnored =
+		cfgPlanDefaultOnStartup.get(session.settings) &&
+		cfgPlanEnabled.get(session.settings) &&
+		session.sessionManager.buildSessionContext().messages.length === 0 &&
+		!session.sessionManager.getEntries().some(entry => entry.type === "mode_change") &&
+		!planYolo;
+	if (planStartupIgnored) {
+		process.stderr.write(
+			"Note: plan.defaultOnStartup is ignored in print mode (no interactive surface to review the plan). Use --plan-yolo for a headless plan flow.\n",
+		);
+	}
 
 	const timeoutMs = resolveMCPTimeoutMs();
 	const strict = $flag("OMP_MCP_REQUIRE_READY");
@@ -581,15 +600,18 @@ async function runPrintModeCore(
 	// includes and only dispose cancels: skip it so teardown can run.
 	if (!asyncWaitExpired) await session.waitForIdle();
 
-	// Read via the session accessor, not the raw state tail: a classifier
-	// refusal is pruned from active context at settle, and an aborted turn
-	// can trail synthetic tool results — both would hide the terminal
-	// assistant message (and its error) from a last-element read.
-	const assistantMsg = admittedAgentTurn ? session.getLastAssistantMessage() : undefined;
 	// A request refused during the last admitted turn ends the run short of an
 	// answer; the refusal (already on stderr, or a `cost-gate` notice in the JSON
 	// stream) is the outcome, with its own exit code.
 	const costCapped = admittedAgentTurn && !strictMCPFailure && session.costCapRefusal !== costCapRefusalBeforeTurn;
+	// A run the route hook stopped before any request ends with no assistant message: reading the session's
+	// last assistant message would print an earlier turn's answer (or nothing on a fresh session) and exit 0.
+	const routeStop = admittedAgentTurn && !strictMCPFailure && !costCapped ? lastRunRouteStop : undefined;
+	// Read via the session accessor, not the raw state tail: a classifier
+	// refusal is pruned from active context at settle, and an aborted turn
+	// can trail synthetic tool results — both would hide the terminal
+	// assistant message (and its error) from a last-element read.
+	const assistantMsg = admittedAgentTurn && !routeStop ? session.getLastAssistantMessage() : undefined;
 	// The terminal stop reason decides the process exit code in every output
 	// mode: `--mode json` used to report success for the same turn-fatal error
 	// text mode exits 1 on (issue #11498). Silent aborts (plan-mode compaction
@@ -598,11 +620,11 @@ async function runPrintModeCore(
 	const terminalFailure =
 		!strictMCPFailure &&
 		!costCapped &&
-		assistantMsg !== undefined &&
-		(assistantMsg.stopReason === "error" || assistantMsg.stopReason === "aborted") &&
-		!isSilentAbort(assistantMsg) &&
-		!signalTeardownActive();
-
+		!signalTeardownActive() &&
+		(routeStop !== undefined ||
+			(assistantMsg !== undefined &&
+				(assistantMsg.stopReason === "error" || assistantMsg.stopReason === "aborted") &&
+				!isSilentAbort(assistantMsg)));
 	// In text mode, output the final response. A terminal failure prints only
 	// the error line below; JSON mode already emitted the assistant message and
 	// stop reason through the event subscription.
@@ -613,7 +635,7 @@ async function runPrintModeCore(
 				assistantMsg.stopReason !== "error" &&
 				assistantMsg.stopReason !== "aborted"
 			) {
-				process.stderr.write(`${sanitizeText(assistantMsg.errorMessage)}\n`);
+				process.stderr.write(`${sanitizeText(assistantMsg.errorDisplayMessage ?? assistantMsg.errorMessage)}\n`);
 			}
 
 			// Output text content; narration the provider returned as thinking is part of the reply.
@@ -653,24 +675,29 @@ async function runPrintModeCore(
 	// an OMP-owned Chromium cannot survive the exit (issue #5643).
 	//
 	// A latched store failure rethrows from `dispose()`; report it as lost
-	// durability rather than letting it escape as a raw fatal dump.
+	// durability rather than letting it escape as a raw fatal dump. The latch
+	// holds the latest failure, which may not be the one the observer first heard.
+	// An exclusive stop already wrote its reason to stderr.
 	let durabilityFailure = false;
 	try {
 		await session.dispose({ mnemopiConsolidateTimeoutMs: SHUTDOWN_CONSOLIDATE_BUDGET_MS });
 	} catch (error) {
-		if (!persistenceFailure || error !== persistenceFailure) throw error;
-		durabilityFailure = true;
-		// The store is still failing at teardown, so this is the moment the
-		// transcript stops being retryable and becomes lost.
-		writeStderrLine(formatPersistenceDurabilityFailure(persistenceFailure.message));
-		await stderrTail;
+		if (error instanceof SessionExclusiveStopError) durabilityFailure = true;
+		else {
+			const latched = persistenceFailure && session.sessionManager.getPersistenceFailure();
+			if (!latched || error !== latched) throw error;
+			durabilityFailure = true;
+			writeStderrLine(formatPersistenceDurabilityFailure(latched.message));
+			await stderrTail;
+		}
 	}
 
 	// Text mode reports the terminal failure on stderr exactly as before: same
 	// line, same ordering after dispose, without terminating the process here.
-	if (mode === "text" && terminalFailure && assistantMsg) {
-		const errorLine = sanitizeText(assistantMsg.errorMessage || `Request ${assistantMsg.stopReason}`);
-		if (!process.stderr.write(`${errorLine}\n`)) {
+	if (mode === "text" && terminalFailure) {
+		const errorLine =
+			routeStop?.reason ?? (assistantMsg && (errorDisplayText(assistantMsg) || `Request ${assistantMsg.stopReason}`));
+		if (errorLine && !process.stderr.write(`${sanitizeText(errorLine)}\n`)) {
 			const { promise, resolve } = Promise.withResolvers<void>();
 			process.stderr.once("drain", resolve);
 			await promise;

@@ -39,11 +39,11 @@ Run one agent synchronously.
   - First step carries `# Target` files/non-goals{% if batchEnabled %} beyond `context`{% endif %}.
   - Each step: one `# Change` stage.
   - Last step adds `# Acceptance` observable result.
-  - Children start blank;{% if ircEnabled %} parent IRC steers immediately;{% endif %} large payloads via local://<path>, NEVER inline.
+  - Ordinary children start blank;{% if ircEnabled %} parent IRC steers immediately;{% endif %} large payloads via local://<path>, NEVER inline.
   - Independent work → separate tasks.
 {% else %}
 - `task`: self-contained (`# Target` files/non-goals, `# Change` steps/APIs, `# Acceptance` observable result).
-  - Children start blank;{% if ircEnabled %} parent IRC steers immediately;{% endif %} large payloads via local://<path>, NEVER inline.
+  - Ordinary children start blank;{% if ircEnabled %} parent IRC steers immediately;{% endif %} large payloads via local://<path>, NEVER inline.
 {% endif %}
 - `name`: CamelCase ≤32, auto-generated if omitted; address agent by name.{% if structured %} `outputSchema` overrides agent/session schemas.{% endif %}
 - `solutionSpace`: how open-ended the child's problem is: fix or design given, or which causes or designs remain open.

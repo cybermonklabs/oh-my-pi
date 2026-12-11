@@ -54,6 +54,8 @@ export default {
 			onReply: opts.onReply,
 			onFileChange: opts.onFileChange,
 			parentToolCallId: opts.parentToolCallId,
+			onAgentResults: opts.onAgentResults,
+			spawnCallId: opts.spawnCallId,
 			session: opts.session,
 			localRoots: resolveEvalUrlRoots(opts.session),
 		});

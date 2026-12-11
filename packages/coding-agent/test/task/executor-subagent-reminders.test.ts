@@ -4,6 +4,7 @@ import { type AssistantMessage, Effort } from "@oh-my-pi/pi-ai";
 import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { ExtensionSendQueue } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-queue";
 import type { ExtensionActions, LoadExtensionsResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -18,6 +19,7 @@ import {
 	SUBAGENT_WARNING_EMPTY_MESSAGE,
 	SUBAGENT_WARNING_MISSING_YIELD,
 } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { formatTaskResultSummary } from "@oh-my-pi/pi-coding-agent/task/result-summary";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { YieldTool } from "@oh-my-pi/pi-coding-agent/tools/yield";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -82,9 +84,11 @@ function createMockSession(onPrompt: (ctx: PromptCtx) => void | Promise<void>, e
 	const session = {
 		...createSessionDefaults(),
 		state,
+		getAgentId: () => undefined,
 		agent: { state: { systemPrompt: ["test"] } },
 		model: undefined,
 		extensionRunner: undefined,
+		discoverStartupSkillPaths: async () => {},
 		sessionManager: { appendSessionInit: () => {} },
 		getActiveToolNames: () => ["read", "yield"],
 		getEnabledToolNames: () => ["read", "yield"],
@@ -135,7 +139,13 @@ async function run(session: AgentSession | undefined, overrides: Partial<Executo
 async function followUp(id: string, session?: AgentSession, extra: object = {}) {
 	if (session) AgentRegistry.global().register({ id, displayName: id, kind: "sub", status: "idle", session });
 	try {
-		return await runSubagentFollowUpTurn({ ...baseOptions, id, message: "batch work", ...extra });
+		return await runSubagentFollowUpTurn({
+			...baseOptions,
+			id,
+			message: "batch work",
+			storeMaskCwd: "/tmp",
+			...extra,
+		});
 	} finally {
 		AgentRegistry.global().unregister(id);
 	}
@@ -193,6 +203,7 @@ describe("runSubprocess", () => {
 					emit: async (event: { type: string }) => {
 						if (event.type === "session_start") sendUserMessage?.("hello", { deliverAs: "followUp" });
 					},
+					sends: new ExtensionSendQueue(),
 				},
 			},
 		);
@@ -200,6 +211,51 @@ describe("runSubprocess", () => {
 		const { result } = await run(session);
 
 		expect(sendStarted).toBe(true);
+		expect(result.exitCode).toBe(0);
+		expect(result.error).toBeUndefined();
+	});
+
+	it("waits for session_start extension sendUserInput before prompting the subagent", async () => {
+		let extensionSendUserInput: ExtensionActions["sendUserInput"] | undefined;
+		let inputInFlight = false;
+		let inputStarted = false;
+
+		const session = createMockSession(async ({ text, emit }) => {
+			if (text === "hello from session_start") {
+				inputStarted = true;
+				inputInFlight = true;
+				// Like the sendUserMessage case above: the input must still be in flight when the
+				// executor would prompt its task, a moment the test cannot observe.
+				await Bun.sleep(20);
+				inputInFlight = false;
+				return;
+			}
+			if (inputInFlight) {
+				throw new AgentBusyError();
+			}
+			emit(yieldOk());
+		});
+		const mutableSession = session as unknown as {
+			extensionRunner: NonNullable<AgentSession["extensionRunner"]>;
+		};
+		mutableSession.extensionRunner = {
+			initialize: (actions: ExtensionActions) => {
+				extensionSendUserInput = actions.sendUserInput;
+			},
+			onError: () => {},
+			// sendUserInput asks the runner for `input` handlers before it dispatches the text.
+			hasHandlers: () => false,
+			emit: async (event: { type: string }) => {
+				if (event.type === "session_start") {
+					void extensionSendUserInput?.("hello from session_start", { deliverAs: "followUp" });
+				}
+				return undefined;
+			},
+		} as unknown as NonNullable<AgentSession["extensionRunner"]>;
+
+		const { result } = await run(session, { id: "subagent-session-start-extension-input" });
+
+		expect(inputStarted).toBe(true);
 		expect(result.exitCode).toBe(0);
 		expect(result.error).toBeUndefined();
 	});
@@ -319,6 +375,78 @@ describe("runSubprocess", () => {
 		await expect(followUp("subagent-churn", undefined)).rejects.toThrow("was replaced during every install attempt");
 		expect(ensureLive).toHaveBeenCalledTimes(4);
 	});
+
+	it.each([
+		["report", "## Review\n\nThe attestation gate has no blocking findings."],
+		["status only", "Everything verified; writing the report now."],
+	])("preserves a schema-bound %s when reminder replies only refer to it", async (_kind, report) => {
+		const reminderReply = "See the summary above.";
+		let prompts = 0;
+		const session = createMockSession(ctx => {
+			prompts++;
+			stop(ctx, ctx.promptIndex === 1 ? report : reminderReply);
+		});
+
+		const { result } = await run(session, { outputSchema: { type: "object" } });
+		const expected = `${SUBAGENT_WARNING_MISSING_YIELD}\n\n${report}${reminderReply.repeat(3)}`;
+		const summary = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
+
+		expect(prompts).toBe(4);
+		expect(result.exitCode).toBe(1);
+		expect(result.output).toBe(expected);
+		expect(result.stderr).toBe(SUBAGENT_WARNING_MISSING_YIELD);
+		expect(result.missingYield).toBe("initial");
+		expect(summary).toContain('status="failed (exit 1)"');
+		expect(summary).toContain('missing-yield="initial"');
+		expect(summary).toContain(`<output>\n${expected}\n</output>`);
+	});
+
+	it.each([
+		["line cap", "finding\n".repeat(5001)],
+		["byte cap", "x".repeat(500_001)],
+	])("keeps the missing-yield warning in a %s result", async (_kind, report) => {
+		const session = createMockSession(ctx => {
+			stop(ctx, ctx.promptIndex === 1 ? report : "See the summary above.");
+		});
+		const { result } = await run(session, { outputSchema: { type: "object" } });
+		const summary = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
+
+		expect(result.exitCode).toBe(1);
+		expect(result.truncated).toBe(true);
+		expect(result.missingYield).toBe("initial");
+		expect(result.output.startsWith(SUBAGENT_WARNING_MISSING_YIELD)).toBe(true);
+		expect(summary).toContain(SUBAGENT_WARNING_MISSING_YIELD);
+	});
+
+	it("returns only the warning line for an empty schema-bound report", async () => {
+		const session = createMockSession(ctx => stop(ctx, ""));
+		const { result } = await run(session, { outputSchema: { type: "object" } });
+		expect(result).toMatchObject({
+			exitCode: 1,
+			output: SUBAGENT_WARNING_MISSING_YIELD,
+			stderr: SUBAGENT_WARNING_MISSING_YIELD,
+			missingYield: "initial",
+			truncated: false,
+		});
+	});
+
+	it.each(["yielded", "message"] as const)(
+		"does not infer missing-yield provenance from a warning-looking %s report",
+		async kind => {
+			const report = `${SUBAGENT_WARNING_MISSING_YIELD}\n\n${"x".repeat(500_001)}`;
+			const session = createMockSession(ctx => {
+				stop(ctx, report);
+				if (kind === "yielded") ctx.emit(yieldOk(report));
+			});
+			const { result } = await run(session, kind === "yielded" ? { outputSchema: { type: "string" } } : {});
+
+			expect(result.exitCode).toBe(0);
+			expect(result.stderr).toBe("");
+			expect(result.truncated).toBe(true);
+			expect(result.missingYield).toBeUndefined();
+			expect(result.output.startsWith(SUBAGENT_WARNING_MISSING_YIELD)).toBe(false);
+		},
+	);
 
 	it("returns the final message verbatim, with no yield tool or reminders, when unstructured", async () => {
 		const report = "## Summary\nAuth lives in `src/auth.ts:10-40`.";
@@ -538,7 +666,10 @@ describe("runSubprocess", () => {
 		const { opts } = await run(yieldingSession(), {
 			modelOverride: "openai/gpt-4o",
 			thinkingLevel: Effort.High,
-			modelRegistry: modelRegistry({ getAvailable: () => [{ provider: "openai", id: "gpt-4o", name: "GPT-4o" }] }),
+			modelRegistry: modelRegistry({
+				getAvailable: () => [{ provider: "openai", id: "gpt-4o", name: "GPT-4o" }],
+				getApiKey: async () => "test-key",
+			}),
 		});
 		expect(opts?.thinkingLevel).toBe(Effort.High);
 	});
@@ -588,6 +719,24 @@ describe("runSubprocess", () => {
 		expect(result).toMatchObject({ exitCode: 1, ...expected });
 		expect(result.stderr).toBe("error" in expected ? expected.error : "");
 		if (expected.aborted) expect(result.error).toBeUndefined();
+	});
+
+	it("reports a failed turn's shown text, with its endpoint and request-dump path", async () => {
+		const session = createMockSession(ctx =>
+			stop(
+				ctx,
+				assistant("", {
+					stopReason: "error",
+					errorMessage: "HTTP 400\nbad parameter",
+					errorDisplayMessage:
+						"HTTP 400 from http://localhost:11434/api/chat\nbad parameter\nraw-http-request=/tmp/omp/1.json",
+				}),
+			),
+		);
+		const { result } = await run(session);
+		expect(result.exitCode).toBe(1);
+		expect(result.error).toContain("http://localhost:11434/api/chat");
+		expect(result.error).toContain("raw-http-request=/tmp/omp/1.json");
 	});
 
 	it("reuses the parent registry and its authStorage without refreshing; forwards no absent telemetry", async () => {

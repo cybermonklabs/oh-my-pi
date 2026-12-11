@@ -84,10 +84,11 @@ Argument handling:
 | Flag                                    | Description                                                                                                                                                                                                                                                                                                   |
 | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `--continue`, `-c`                      | Continue the previous session.                                                                                                                                                                                                                                                                                |
-| `--resume [id]`, `-r`, `--session [id]` | Resume a session by ID prefix or path, or open the picker when no value is given.                                                                                                                                                                                                                             |
+| `--resume [id]`, `-r`, `--session [id]` | Resume a session by ID prefix or path, or open the picker when no value is given. A whole session ID opens only a matching header, without following continuations (see below); shorter prefixes prefer an exact ID before a prefix match. |
 | `--restore [id]`                        | Resume a session as `--resume` does, then go on with what its last process left unfinished when it crashed or was killed: the interrupted turn and the subagents it was running. Interactive only; takes no prompt. See [session operations](./session-operations-export-share-fork-resume.md#cli---restore). |
+| `--resume-in-cwd` | With a named `--resume` or `--restore`, use the launch directory for project settings, context, and tools. Keep the selected session at its existing storage path. Restored subagents that used the same project follow the launch directory. Subagents with a different working directory keep it. |
 | `--fork <session>`                      | Fork a saved session (by ID prefix or path) into a new session. See [session operations](./session-operations-export-share-fork-resume.md).                                                                                                                                                                   |
-| `--session-id <uuid>`                   | Open the saved session with this ID (a lowercase UUID) as `--resume <uuid>` does, or start a new session under it when none exists, so a launcher can pass the same ID every time. With `--session-dir`, it looks only there. `--fork` and `--no-session` always start a session under the ID, which must then be unused. Fails beside `--continue`, `--resume` or `--restore`, or when the ID is unused where it looked but taken elsewhere. The provider session ID follows it unless `--provider-session-id` is set. |
+| `--session-id <uuid>`                   | Resume the session with this lowercase UUID, or start a new session under it. A stored session held by another running omp process is refused before any model call, after the explicit-resume lease wait. With `--session-dir`, lookup stays there. `--fork` and `--no-session` instead name a new session, whose ID must be unused. Fails beside `--continue`, `--resume` or `--restore`, or when the ID is taken outside the selected scope. The provider session ID follows it unless `--provider-session-id` is set. |
 | `--from-claude`                         | Import a Claude Code session into OMP.                                                                                                                                                                                                                                                                        |
 | `--from-codex`                          | Import a Codex session into OMP.                                                                                                                                                                                                                                                                              |
 | `--export <session>`                    | Export a session file to HTML and exit.                                                                                                                                                                                                                                                                       |
@@ -96,7 +97,20 @@ Argument handling:
 `--continue`, `--resume`, `--restore`, `--fork`, and foreign-session imports require
 persistence and cannot use `--no-session`. `--from-claude` and `--from-codex`
 are mutually exclusive and cannot be combined with `--continue`, `--resume`,
-or `--fork`.
+or `--fork`. `--session-id` cannot be combined with `--continue`, `--resume`,
+`--restore`, foreign-session imports, or `--mode acp`; it can name a new `--fork`
+or `--no-session` session.
+
+A whole session ID (`8-4-4-4-12` hex digits, either case) given to `--resume`
+or `--fork` opens only a session whose header holds that ID. The lookup checks
+the launch directory's session directory first, then, without `--session-dir`,
+each project directory under the sessions root. In each scope it reads files
+named `<time>_<id>.jsonl` for that ID before files whose names hold no ID
+(`current.jsonl`); it never reads a file named for another ID.
+`--session-id` uses the same lookup. If no file holds the ID and a file named
+for it holds another session or no longer parses, `--resume <id>` fails with
+`Session "<id>" not found.`; `--session-id <id>` opens the copy that continues
+the named session, when one exists. See [session operations](./session-operations-export-share-fork-resume.md#--resume-value).
 
 #### Model selection
 
@@ -253,8 +267,14 @@ omp -p --max-time 2h "Run the integration suite in the background and fix what f
 Incremental `message_update` events omit full partial-message snapshots; completed
 messages arrive in `message_end`, and opaque provider replay payloads are omitted.
 Terminal turn failures produce a nonzero exit status in both text and JSON modes.
-A run stopped by `--max-cost` exits with status `3`: the cap message goes to
-stderr (a `cost-gate` notice in JSON mode) and no answer is printed.
+When the model router blocks a prompt before any request (every candidate cooling
+past `retry.maxDelayMs`, or the chosen model cannot hold the context), text mode
+prints no answer, writes the stop reason to stderr, and both text and JSON modes
+exit with status `1` (JSON mode emits the `stop` on `agent_end`). With several
+inputs the last run decides: an input after the blocked prompt that starts no
+run (a local extension command) leaves the stop as the outcome. A run stopped
+by `--max-cost` exits with status `3`: the cap message goes to stderr (a
+`cost-gate` notice in JSON mode) and no answer is printed.
 
 `plan.defaultOnStartup` is ignored in print mode because there is no plan-review
 UI. Use `--plan-yolo` for unattended planning and implementation.
@@ -401,16 +421,78 @@ CMake build trees in the new worktree so their absolute paths name the new
 checkout. Tracked files inside excluded directories are restored from Git;
 when keeping changes, their live source contents and staged state are preserved.
 
+A clone carries only what the source tracks or ignores. A path the source
+neither tracks nor ignores is uncommitted work, carried only when keeping the
+source's changes. A directory below the root that holds a `.git` entry is
+another checkout (a submodule, a linked worktree, a cloned dependency) and is
+never carried, even inside an ignored directory: a submodule's directory is
+left empty, as `git worktree add` leaves it. A destination inside the source is
+not copied into itself. When keeping changes, the untracked files git reports
+below a directory holding a `.git` it treats as ordinary content (a tracked
+directory someone ran `git init` in, or a `.git` naming nothing) are carried;
+the `.git` itself is not.
+
 Clean clones also discard carried files that are untracked under the target
-commit's own ignore rules, after its tree and index have been written. Caches
-ignored by the target remain, even if the source did not ignore them. Nested
-repositories are preserved and symlinks are not followed. This target-ignore
+commit's own ignore rules, after its tree and index have been written; caches
+the target ignores remain. Symlinks are not followed. This target-ignore
 cleanup is skipped when keeping the source's uncommitted changes.
 
-Apart from those, every ignored file is carried, not only build caches: `.env` files,
-local credentials, signing configs such as `key.properties`, and editor or tool
-state arrive in the new worktree as independent copies. Those copies do not
-follow later changes in the source checkout, and a `post-checkout` hook that
-links a shared file will find a regular file already in place. There is no
-per-path exclude list; set `worktree.clone: false` to create worktrees with a
-plain checkout instead.
+Apart from those exclusions and untracked `.env`/`.env.*` files, ignored files
+are carried, not only build caches: local credentials, signing configs such as
+`key.properties`, and editor or tool state arrive as independent copies. Those
+copies do not follow later changes in the source checkout, and a `post-checkout`
+hook that links a shared file will find a regular file already in place. There
+is no user-configurable per-path exclude list; set `worktree.clone: false` to
+create worktrees with a plain checkout instead.
+
+`omp worktree add --lock [--reason <reason>]` locks the new worktree as
+`git worktree add --lock` does, so `git worktree prune` keeps its registration
+while the tree is out of reach. `worktree.lockReason` locks every worktree a
+`git worktree add` in bash creates through the clone rewrite with that reason,
+for setups whose `git` wrapper locks every add, since the rewrite runs omp in
+place of `git`; a command's own `--lock` keeps its own reason.
+
+A worktree add that fails removes its tree and its registration, as
+`git worktree add` does. While an add runs, its registration is locked
+(`locked initializing`, the lock git's own add holds), so `git worktree prune`
+and `omp worktree clear` leave it alone. An add killed or terminated midway
+leaves that locked registration and its partial tree. On Linux, where the
+filesystem keeps user extended attributes, another add of the same path then
+empties that tree (the directory stays) and removes the registration first, and
+says so, when it can tell both are still the stopped add's: nobody changed or
+removed its lock; its `HEAD` is still what the add wrote (or the add died before
+writing it) and has no reflog; the registration holds no refs of the worktree's
+own (`refs/worktree/*`, `refs/bisect/*`); the directory is the one the add made
+(same device and inode, and the random token the add set on it as an extended
+attribute); the tree holds no repository (no `.git` but the add's own gitfile at
+its root, and no bare repository, a directory holding `HEAD`, `objects` and
+`refs`, the root included, unless the commit the add checked out tracks that
+`HEAD`, as with a test fixture); and nothing is mounted in it (no entry in it is
+the root of a mount or on another mount than the tree's root, and no directory
+in it is on another device; a filesystem that gives its subvolumes devices of
+their own, such as btrfs, counts a subvolume as mounted). The mount ids come
+from `statx` (Linux 5.8 and later) or `/proc/self/fdinfo`; on a system that
+gives neither, or where reading them fails, that add refuses and names the
+cause. Before Linux 5.8, where `statx` gives no mount id, each entry's is read
+from `/proc/self/fdinfo`, a file's through an `O_PATH` descriptor, so a mounted
+file is refused too. A mount made while the tree is being emptied, or an entry
+the system will not remove (an NFS client's `.nfs…` name for a deleted file
+still open, an `EBUSY` from a FUSE daemon or an SMB server), stops the emptying
+there: the message names the entry and the error and says what the emptying did
+there (nothing, or a directory emptied and not removed, or one still holding
+entries it did not remove, or one a filesystem was mounted on after it was
+opened), what the emptying reached before it is gone, and the registration
+stays. Symlinks in the tree are removed, never followed. A tree more than 256
+directories deep is refused. Everything else the registration and the tree hold
+goes with them: any file written into the tree after the add stopped, anything
+staged there, and a merge or cherry-pick begun there. With
+`core.logAllRefUpdates=false`, a commit made there and left by a checkout back
+to the add's commit leaves no trace in `HEAD` and goes too. The token stays on
+the emptied directory. A directory made again in its place with `mkdir` never
+carries the token, even with the same inode; a copy that keeps extended
+attributes (`cp -a`, `tar --xattrs`) does. Otherwise that add refuses and names
+the registration, as git refuses a registered path; adds of other paths never
+touch it. Without user extended attributes (off Linux, or on a filesystem
+without them) the stopped add's tree is never emptied by a later add. On a
+filesystem that cannot lock files, an add goes on without its add-in-progress
+marker, and a killed one is never emptied by a later add.

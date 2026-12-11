@@ -30,6 +30,7 @@ import ttsrToolReminderTemplate from "../prompts/system/ttsr-tool-reminder.md" w
 import ttsrWarningTemplate from "../prompts/system/ttsr-warning.md" with { type: "text" };
 import type { AgentSessionEvent } from "./agent-session-events";
 import { escapeHarnessTags } from "./harness-tags";
+import type { CustomMessage } from "./messages";
 import type { SessionManager } from "./session-manager";
 import { TtsrToolInspector } from "./ttsr-outputs";
 
@@ -83,6 +84,8 @@ export interface TtsrCoordinatorHost {
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
 	schedulePostPromptTask(task: (signal: AbortSignal) => Promise<void>, options?: { delayMs?: number }): void;
 	scheduleAgentContinue(options: TtsrContinueOptions): void;
+	/** Queued input that may start a turn, excluding steers held for the next run. */
+	hasDrainableQueuedMessages(): boolean;
 	promptGeneration(): number;
 	/** Judge for `question` rules, or `undefined` while judged rules are off (`ttsr.judge`). */
 	ruleJudge(): Judge | undefined;
@@ -618,7 +621,7 @@ export class TtsrCoordinator {
 					this.resolveResume();
 					return false;
 				}
-				if (!this.#host.agent.hasQueuedMessages()) {
+				if (!this.#host.hasDrainableQueuedMessages()) {
 					releaseReservation();
 					return false;
 				}
@@ -858,7 +861,7 @@ export class TtsrCoordinator {
 				const injection = this.#getInjectionContent(ttsrInterruptTemplate);
 				if (injection) {
 					const details = { rules: injection.rules.map(rule => rule.name), matched: injection.matched };
-					this.#host.agent.appendMessage({
+					const injected: CustomMessage = {
 						role: "custom",
 						customType: "ttsr-injection",
 						content: injection.content,
@@ -866,14 +869,9 @@ export class TtsrCoordinator {
 						details,
 						attribution: "agent",
 						timestamp: Date.now(),
-					});
-					this.#host.sessionManager.appendCustomMessageEntry(
-						"ttsr-injection",
-						injection.content,
-						false,
-						details,
-						"agent",
-					);
+					};
+					this.#host.agent.appendMessage(injected);
+					this.#host.sessionManager.appendCustomMessage(injected);
 					this.#markInjected(details.rules, retryTurn);
 				}
 				this.#host.scheduleAgentContinue({

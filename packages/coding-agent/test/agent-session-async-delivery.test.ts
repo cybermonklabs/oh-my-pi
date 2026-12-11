@@ -31,6 +31,7 @@ import {
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { type CustomMessage, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { isSessionSettled } from "@oh-my-pi/pi-coding-agent/session/session-settle";
 import { formatTaskResultSummary, INLINE_OUTPUT_CHARS } from "@oh-my-pi/pi-coding-agent/task/result-summary";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
@@ -212,6 +213,26 @@ function gatedJob<T>(result: T, onAbort = false) {
 }
 
 describe("AgentSession owner-routed async delivery", () => {
+	it("ends an ownerless run while another owner's background job is still running", async () => {
+		const { manager } = await startSession();
+		const gate = Promise.withResolvers<string>();
+		manager.register("bash", "another owner's job", () => gate.promise, {
+			id: "owned-elsewhere",
+			ownerId: "Main",
+		});
+		try {
+			// No delivery sink belongs to this session, so the foreign job cannot keep its run open.
+			expect(session.wakeSources).toBeUndefined();
+			await session.prompt("Finish without waiting for a foreign job");
+			await session.waitForRunEnd();
+			expect(isSessionSettled(session)).toBe(true);
+			expect(manager.getJob("owned-elsewhere")?.status).toBe("running");
+		} finally {
+			gate.resolve("done");
+			await manager.waitForOwnerJobs("Main");
+		}
+	});
+
 	it("delivers background text and images to the owning model and reaches quiescence", async () => {
 		const { mock, manager } = await startSession({ agentId: "SubAgent" });
 		const image: ImageContent = {

@@ -1,8 +1,10 @@
 import { afterAll, beforeAll, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { createContext, runInContext, runInNewContext } from "node:vm";
-import { HTMLElement, parseHTML } from "@oh-my-pi/pi-utils/dom";
+import { type Context, createContext, runInContext, runInNewContext } from "node:vm";
+import type { SessionTrace } from "@oh-my-pi/omp-stats/client/traces";
+import { type Document, HTMLElement, parseHTML } from "@oh-my-pi/pi-utils/dom";
+import { stringifyJsonIteratively } from "@oh-my-pi/pi-utils/json";
 import { Marked } from "@oh-my-pi/pi-utils/marked";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { buildExportViewer, type ExportViewerMetadata } from "../scripts/build-export-viewer";
@@ -158,3 +160,203 @@ it("shares Markdown and highlighting with real tool cards without leaking math i
 		flush();
 	}
 });
+
+interface ViewerPage {
+	context: Context;
+	document: Document;
+	flushWork(): void;
+	settle(): Promise<void>;
+}
+
+/** Run the built viewer with explicit React work and inert layout-only browser APIs. */
+function runViewer(session: unknown, globals: Record<string, unknown>): ViewerPage {
+	const { document, window } = parseHTML(
+		'<html><head><style id="custom-theme">:root { --accent: red; }</style></head><body><p id="viewer-status">Loading viewer…</p><script id="session-data"></script></body></html>',
+	);
+	const sessionData = document.getElementById("session-data");
+	if (!sessionData) throw new Error("Missing test session data");
+	sessionData.textContent = Buffer.from(JSON.stringify(session)).toBase64();
+	Object.defineProperty(window, "location", { value: new URL("https://example.test/export.html") });
+	const matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+	Object.defineProperty(window, "matchMedia", { value: matchMedia });
+	const timers = { setTimeout: () => 0, clearTimeout() {} };
+	Object.assign(window, timers);
+	const createElement = document.createElement.bind(document);
+	Object.assign(document, {
+		createElement(tagName: string) {
+			const element = createElement(tagName);
+			if (tagName.toLowerCase() === "canvas") Object.assign(element, { getContext: () => null });
+			return element;
+		},
+	});
+	const elements = new Map<string, typeof HTMLElement>();
+	const tags = new Map<unknown, string>();
+	const scheduled: Array<() => void> = [];
+	const flushWork = () => {
+		while (scheduled.length > 0) scheduled.shift()?.();
+	};
+	class Unobserved {
+		observe() {}
+		unobserve() {}
+		disconnect() {}
+	}
+	const context = createContext({
+		window,
+		document,
+		HTMLElement: class extends HTMLElement {
+			constructor() {
+				super(tags.get(new.target) ?? "div", document);
+			}
+			attachShadow() {
+				const root = createElement("div");
+				this.append(root);
+				return root;
+			}
+		},
+		customElements: {
+			get: (name: string) => elements.get(name),
+			define: (name: string, element: typeof HTMLElement) => {
+				elements.set(name, element);
+				tags.set(element, name);
+			},
+		},
+		URL,
+		URLSearchParams,
+		TextDecoder,
+		Uint8Array,
+		AbortController,
+		DOMException,
+		atob,
+		navigator: window.navigator,
+		localStorage: { getItem: () => null, setItem() {} },
+		matchMedia,
+		getComputedStyle: (element: HTMLElement) => element.style,
+		ResizeObserver: Unobserved,
+		MutationObserver: Unobserved,
+		devicePixelRatio: 1,
+		setImmediate: (callback: () => void) => scheduled.push(callback),
+		...timers,
+		requestAnimationFrame: () => 0,
+		cancelAnimationFrame() {},
+		queueMicrotask: (callback: () => void) => scheduled.push(callback),
+		performance,
+		console,
+		...globals,
+	});
+	runInContext(source, context);
+	return {
+		context,
+		document,
+		flushWork,
+		async settle() {
+			do {
+				flushWork();
+				const turn = Promise.withResolvers<void>();
+				setImmediate(turn.resolve);
+				await turn.promise;
+			} while (scheduled.length > 0);
+		},
+	};
+}
+
+it("shows and copies a span's raw entry nested past 1,000 levels, on one line", async () => {
+	let nested: unknown = { leaf: "bottom" };
+	for (let level = 0; level < 2_000; level++) nested = { next: nested };
+	const timestamp = "2026-01-01T00:00:01Z";
+	const entry = { type: "custom", customType: "deep", id: "deep-1", parentId: null, timestamp, data: nested };
+	const start = Date.parse(timestamp);
+	const trace = {
+		file: "main",
+		title: null,
+		cwd: null,
+		startedAt: start,
+		endedAt: start + 1_000,
+		mtimeMs: start + 1_000,
+		etag: "snapshot",
+		tracks: [
+			{
+				id: "main",
+				parentId: null,
+				label: "main",
+				agent: null,
+				model: null,
+				file: "main",
+				spans: [
+					{ id: "main:deep-1", kind: "tool", start, end: start + 500, label: "deep_tool", entryId: entry.id },
+				],
+				markers: [],
+			},
+		],
+		summary: {
+			wallMs: 1_000,
+			modelMs: 0,
+			toolMs: 500,
+			idleMs: 500,
+			turns: 0,
+			requests: 0,
+			toolCalls: 1,
+			subagents: 0,
+			totalTokens: 0,
+			costTotal: 0,
+			unpricedRequests: 0,
+			toolStats: [],
+		},
+	} satisfies SessionTrace;
+	const copied: string[] = [];
+	const errors: unknown[] = [];
+	const page = runViewer(
+		{
+			header: { type: "session", version: 3, id: "shared-runtime", timestamp: TIMESTAMP, cwd: "/tmp" },
+			leafId: entry.id,
+			entries: [entry],
+			trace,
+		},
+		{
+			ompMarkdown: { Marked },
+			hljs: { getLanguage() {}, highlight() {}, highlightAuto() {} },
+			navigator: { clipboard: { writeText: async (text: string) => void copied.push(text) } },
+			reportError: (error: unknown) => void errors.push(error),
+		},
+	);
+	const { document } = page;
+	const status = document.getElementById("viewer-status");
+	expect(status, status?.textContent ?? "").toBeNull();
+	runInContext(
+		`
+		const placeholder = document.querySelector("omp-session-trace");
+		const trace = new (customElements.get("omp-session-trace"))();
+		trace.setAttribute("view", "full");
+		trace.sessionData = placeholder.sessionData;
+		placeholder.replaceWith(trace);
+		trace.connectedCallback();
+	`,
+		page.context,
+	);
+	const click = (selector: string, text?: string) => {
+		const found = [...document.querySelectorAll(`omp-session-trace ${selector}`)].find(
+			element => text === undefined || element.textContent === text,
+		);
+		if (!found) throw new Error(`Nothing matches ${selector}; reported: ${errors.join("; ")}`);
+		(found as HTMLElement).click();
+	};
+	try {
+		await page.settle();
+		click("button.traces-row");
+		await page.settle();
+		click(".traces-inline-detail button", "Raw entry");
+		await page.settle();
+		click('.traces-inline-detail button[aria-label="Copy raw JSON"]');
+		click(".traces-inline-detail button", "Copy");
+		await page.settle();
+
+		const expected = stringifyJsonIteratively(entry);
+		expect(errors).toEqual([]);
+		const shown = document.querySelector("omp-session-trace .traces-inline-detail code")?.textContent;
+		expect(shown === expected).toBe(true);
+		expect(copied.length).toBe(2);
+		expect(copied.every(text => text === expected)).toBe(true);
+	} finally {
+		runInContext("trace.remove(); trace.disconnectedCallback();", page.context);
+		page.flushWork();
+	}
+}, 30_000);

@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+### Added
+
+- `MnemopiOptions.beforeDispatch`, awaited before every remote completion and embedding attempt and handed to a custom completion function, and `RecallOptions.signal`, which cancels a recall's query embedding ([#17399](https://github.com/can1357/oh-my-pi/pull/17399) by [@sjawhar](https://github.com/sjawhar))
+- Added `bankDbPathIn()` to `@oh-my-pi/pi-mnemopi/core/banks`: the database file a bank lives in under a data directory, as `BankManager` lays banks out, without creating the `banks` directory a `BankManager` creates
+
+### Changed
+
+- The default extraction prompt records an `instructions` item as who asked for what, when and why, not as a bare command
+
+### Fixed
+
+- Remote memory completions and embeddings do not send, and end without retrying, if provider access is revoked while dispatch is paused.
+- A remote completion (`llm.mode` remote) and an API embedding request (an API embedding model such as `openai/text-embedding-3-small`) read pi-ai's model-call guards before each attempt, so a hold such as coding-agent's `cyber_policy` hold sends neither. Each also reports an error it meets to the guards, so a `cyber_policy` refusal the endpoint relays starts coding-agent's hold, and never retries a `cyber_policy` refusal, even one relayed as a 5xx. The guards see a model built from the configured name: its family comes from the id (`openai/text-embedding-3-small` is OpenAI's, and an id the catalog cannot place is of an unknown family), and the `<provider>/` part names the route. A held or refused request returns no summary or vector, as a failed one does
+
 ## [19.4.8] - 2026-12-07
 
 ### Fixed

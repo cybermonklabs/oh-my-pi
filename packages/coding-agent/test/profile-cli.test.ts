@@ -1,15 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as url from "node:url";
 import { removeWithRetries, TempDir } from "@oh-my-pi/pi-utils";
 import {
-	__resetProfileSnapshotForTests,
+	__saveDirsForTests,
 	APP_NAME,
 	getActiveProfile,
 	getAgentDbPath,
 	getAgentDir,
-	setAgentDir,
 	setProfile,
 	VERSION,
 } from "@oh-my-pi/pi-utils/dirs";
@@ -41,6 +41,8 @@ async function runProbe(args: string[], marker: string, env: Record<string, stri
 			USERPROFILE: home,
 			PI_CONFIG_DIR: ".test-config",
 			PI_NO_TITLE: "1",
+			OMP_CONFIG_ROOT: undefined,
+			OMP_DOWNLOAD_ROOT: undefined,
 			NO_COLOR: "1",
 			OMP_PROFILE: undefined,
 			PI_PROFILE: undefined,
@@ -52,18 +54,28 @@ async function runProbe(args: string[], marker: string, env: Record<string, stri
 	return Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
 }
 
-const ENV_KEYS = ["PI_CONFIG_DIR", "OMP_PROFILE", "PI_PROFILE", "PI_CODING_AGENT_DIR"] as const;
+const ENV_KEYS = [
+	"PI_CONFIG_DIR",
+	"OMP_PROFILE",
+	"PI_PROFILE",
+	"PI_CODING_AGENT_DIR",
+	"OMP_CONFIG_ROOT",
+	"OMP_DOWNLOAD_ROOT",
+] as const;
 
 describe("global --profile flag", () => {
 	let configDir = "";
-	let originalProfile: string | undefined;
-	let originalAgentDir = "";
+	let restoreDirs: () => void;
 	let originalEnv: Array<string | undefined>;
+	let tempHome = "";
 
-	beforeEach(() => {
-		originalProfile = getActiveProfile();
-		originalAgentDir = getAgentDir();
+	beforeEach(async () => {
+		restoreDirs = __saveDirsForTests();
 		originalEnv = ENV_KEYS.map(key => process.env[key]);
+		tempHome = await fs.mkdtemp(path.join(os.tmpdir(), "omp-profile-cli-home-"));
+		vi.spyOn(os, "homedir").mockReturnValue(tempHome);
+		delete process.env.OMP_CONFIG_ROOT;
+		delete process.env.OMP_DOWNLOAD_ROOT;
 		configDir = `.omp-profile-cli-test-${Snowflake.next()}`;
 		process.env.PI_CONFIG_DIR = configDir;
 		process.exitCode = 0;
@@ -71,20 +83,14 @@ describe("global --profile flag", () => {
 
 	afterEach(async () => {
 		vi.restoreAllMocks();
-		setProfile(undefined);
-		const oldConfig = originalEnv[0];
-		if (oldConfig === undefined) delete process.env.PI_CONFIG_DIR;
-		else process.env.PI_CONFIG_DIR = oldConfig;
-		if (originalProfile) setProfile(originalProfile);
-		else if (originalEnv[3] !== undefined) setAgentDir(originalAgentDir);
 		for (const [index, key] of ENV_KEYS.entries()) {
 			const value = originalEnv[index];
 			if (value === undefined) delete process.env[key];
 			else process.env[key] = value;
 		}
-		__resetProfileSnapshotForTests();
+		restoreDirs();
 		process.exitCode = 0;
-		await removeWithRetries(path.join(os.homedir(), configDir));
+		await removeWithRetries(tempHome);
 	});
 
 	it.each(["flag", "environment"])("activates a profile from the %s before dispatch", async source => {

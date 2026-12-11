@@ -82,7 +82,9 @@ describe.skipIf(process.platform === "win32")("a module under a path that contai
 		{
 			loader: "an extension",
 			rel: "ext/index.ts",
-			run: async (file: string) => [(await importExtensionModule(file, path.dirname(file))).error],
+			run: async (file: string) => [
+				(await importExtensionModule({ path: file, scope: "explicit" }, path.dirname(file))).error,
+			],
 			prefix: "Failed to load extension",
 		},
 		{

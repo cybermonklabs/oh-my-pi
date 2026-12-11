@@ -165,9 +165,16 @@ export async function refreshOAuthToken(
 	}
 	// A paused provider never starts a token exchange, even for an SDK caller holding an old credential.
 	assertProviderEnabled(provider);
-	const def = getProviderDefinition(provider);
+	// A refreshing alias owns the grant's client id and token endpoint.
+	// Non-refreshing aliases still use the storing provider's validation.
+	let refreshProvider = credentials.loginProvider ?? provider;
+	let def = getProviderDefinition(refreshProvider);
+	if (def?.login && !def.refreshToken && refreshProvider !== provider) {
+		refreshProvider = provider;
+		def = getProviderDefinition(provider);
+	}
 	if (!def?.login) {
-		throw new AIError.OAuthError(`Unknown OAuth provider: ${provider}`, {
+		throw new AIError.OAuthError(`Unknown OAuth provider: ${refreshProvider}`, {
 			kind: "validation",
 			provider,
 		});

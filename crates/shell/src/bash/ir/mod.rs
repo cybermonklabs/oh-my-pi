@@ -47,7 +47,7 @@
 //! | `LoopExit` | – | – | pop the loop record, `$?` = its status, emit `LoopEnd` |
 //! | `Redir` | `redirs` index | pc after the matching `PopRedir` | apply a compound command's redirections (staged), saving the previous fds; on failure `$?` = 1 and jump to `b` |
 //! | `PopRedir` | – | – | restore the fds saved by the matching `Redir` |
-//! | `Spawn` | `spawns` index | – | subshell, pipeline or background job (flag [`Op::DISOWN`]: zsh `&!`/`&|`, not in the job table): start child vprocs at the stage entries; `Subshell`/`Pipeline` wait and set `$?`/`PIPESTATUS`; then jump to the entry's `end` |
+//! | `Spawn` | `spawns` index | – | subshell, pipeline or background job (flag [`Op::DISOWN`]: zsh `&!`/`&|`, not in the job table; flag [`Op::NEGATED`]: a `!` job): start child vprocs at the stage entries; `Subshell`/`Pipeline` wait and set `$?`/`PIPESTATUS`; then jump to the entry's `end` |
 //! | `SubExit` | – | – | end of a child's code: the vproc exits with `$?` |
 //! | `CaseWord` | `words` index | – | expand the `case` subject (no splitting) and push it |
 //! | `CaseArm` | `pats` index | next-arm pc | match the subject against the patterns; no match: jump to `b` |
@@ -55,7 +55,7 @@
 //! | `Arith` | `ariths` index | [`Op::LITERAL`] or 0 | expand and evaluate arithmetic text; `$?` = 0 when non-zero (an empty text is true) |
 //! | `CondTest` | `conds` index | – | one `[[ ]]` primary (staged: file probes are pollable) |
 //! | `FuncDef` | `funcs` index | – | define a function |
-//! | `TimeStart` | – | – | push the `time` start |
+//! | `TimeStart` | – | – | push the `time` start (bash mode: a `time ( … )`'s pair sits inside the subshell's spawn, around its body, or the body's own lone `( … )`'s) |
 //! | `TimeEnd` | – | `1` for `time -p` | pop the start, print the timing to stderr |
 //! | `Warn` | `strs` index | line | print a parser warning (flag [`Op::SYNTAX`]: a syntax-error detail line; with [`Op::CONTEXT`] then `strs[a+1]`, the offending line: a syntax error bash recovers from) |
 //! | `Abort` | `strs` index | status | print the diagnostic(s) and abandon the script; `node` holds the line; flag [`Op::SYNTAX`]: a syntax error (else `strs[a]` names an unsupported construct), [`Op::CONTEXT`]: `strs[a+1]` is the offending source line |
@@ -66,8 +66,8 @@
 //! | `AlwaysEnd` | – | – | pop the try record, `$?` = the try-list's status, resume what ended the try-list early |
 //! | `CallAnon` | `funcs` index | `lists` index | zsh anonymous function: expand the arguments and call the body as function `(anon)` |
 //!
-//! [`IR_VERSION`] changes with every addition, and restore rejects frames of
-//! another version.
+//! [`IR_VERSION`] changes with every addition, and with every change to the
+//! code a source lowers to; restore rejects frames of another version.
 //!
 //! The text form ([`asm`]) is what `obash --ir` prints and what back-end tests
 //! are written in.
@@ -96,7 +96,7 @@ use crate::bash::{
 };
 
 /// IR version; part of the frames header.
-pub const IR_VERSION: u32 = 17;
+pub const IR_VERSION: u32 = 19;
 
 /// Opcodes.
 #[derive(
@@ -203,8 +203,9 @@ pub struct Op {
 const _: () = assert!(size_of::<Op>() == 16);
 
 impl Op {
-	/// Flag on `Exec`: the whole body of a `$( )` is `< file`, which
-	/// outputs the file (bash's `$(< file)`).
+	/// Flag on `Exec`: the whole body of a `$( )` is `< file` (or
+	/// `0< file`), which outputs the file (bash's `$(< file)`); the shell
+	/// reads it itself ([`Unit::cat_exec`]).
 	pub const CAT: u8 = 1 << 4;
 	/// Flag: inside a condition (`if`/`while` test, left of `&&`/`||`, `!`).
 	pub const COND: u8 = 1;
@@ -227,6 +228,9 @@ impl Op {
 	pub const MULTI: u8 = 1 << 6;
 	/// Flag on `CondTest`: an odd run of `!` applies to the primary
 	/// itself, which `set -x` shows (`[[ ! -n x ]]`; not `! ( … )`).
+	/// Flag on a background `Spawn`: the job is a `!` pipeline whose `!`
+	/// its code leaves out (a background job's status is not inverted);
+	/// a job `extdebug` skips before it forks takes it (status 1).
 	pub const NEGATED: u8 = 1 << 5;
 	/// `ForIn` operand `a`: iterate over `"$@"`.
 	pub const POSITIONAL: u32 = u32::MAX;
@@ -296,6 +300,41 @@ pub struct Unit {
 }
 
 impl Unit {
+	/// The `Exec` of the `$(< file)` body at `entry`: the body's lone simple
+	/// command, past the blocks of substitutions in its redirection's word
+	/// (`$(< "$(cmd)")`, lowered before the command), when it has no words,
+	/// no assignments and one `<` on fd 0 (`< f` or `0< f`), as bash's
+	/// `can_optimize_cat_file`. The lowering flags it [`Op::CAT`].
+	pub(crate) fn cat_exec(&self, entry: u32) -> Option<u32> {
+		let mut pc = entry;
+		// A substitution's block: a `Jmp` past it to the op after its
+		// `SubExit`.
+		while let Some(op) = self.ops.get(pc as usize)
+			&& op.code == Opcode::Jmp
+			&& op.a > pc
+			&& self
+				.ops
+				.get(op.a as usize - 1)
+				.is_some_and(|end| end.code == Opcode::SubExit)
+		{
+			pc = op.a;
+		}
+		let (op, next) = (self.ops.get(pc as usize)?, self.ops.get(pc as usize + 1)?);
+		if op.code != Opcode::Exec || next.code != Opcode::SubExit {
+			return None;
+		}
+		let cmd = self.cmds.get(op.a as usize)?;
+		let lone_input = cmd
+			.redirs
+			.and_then(|l| self.redirs.get(l as usize))
+			.is_some_and(|rs| {
+				matches!(rs.as_slice(), [r] if r.op == RedirKind::In
+					&& matches!(r.fd, RedirFdIr::Default | RedirFdIr::Num(0)))
+			});
+		let no_words = self.lists.get(cmd.words as usize).is_none_or(Vec::is_empty);
+		(lone_input && no_words && cmd.assigns.is_empty()).then_some(pc)
+	}
+
 	/// The message of a syntax-error `Abort` in the code (a brace
 	/// expansion over the limit), for units whose code does not run as a
 	/// whole: a compound value's words are expanded, not executed.

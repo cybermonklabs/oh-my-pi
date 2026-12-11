@@ -86,6 +86,24 @@ describe("IrcBridge with a streaming recipient", () => {
 		expect(rest).toMatchObject([{ id: "b1", broadcast: true }, { id: "p1" }, { id: "b2", broadcast: true }]);
 	});
 
+	it("drains a message from a descendant whose parent between them ended, since the recipient's run may wait on it", async () => {
+		// If this regresses, a keep-alive subagent under a subagent that has ended (unregistered) reaches its
+		// ancestor as a peer: its question waits for a turn of its own while the ancestor's run waits on it.
+		const { bridge } = makeBridge(true);
+		const registry = AgentRegistry.global();
+		registry.register({ id: "Child.Kid", displayName: "kid", kind: "sub", parentId: "Child", session: null });
+		registry.register({
+			id: "Child.Kid.Grand",
+			displayName: "grand",
+			kind: "sub",
+			parentId: "Child.Kid",
+			session: null,
+		});
+		registry.unregister("Child.Kid");
+		await bridge.deliver({ id: "g2", from: "Child.Kid.Grand", to: "Child", body: "question?", ts: 8 });
+
+		expect(bridge.drainPending({ keepPeerMessages: true }).map(record => record.timestamp)).toEqual([8]);
+	});
 	it("shows a parent steer as one IRC card, live and on replay, without exposing its model envelope", async () => {
 		const { bridge, steered, observed } = makeBridge(true);
 		const body = 'Check the build <irc from="peer">';

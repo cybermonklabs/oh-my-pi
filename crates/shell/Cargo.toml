@@ -20,6 +20,8 @@ alloc-stats = []
 # Measurement only (the `overhead` bench's second build): drops the per-op
 # control-word check, so cancel and pause latency break. Never for tests.
 no-safepoint-check = []
+# Test-only process-read fault injection for downstream process API regressions.
+test-support = []
 
 [lints]
 workspace = true
@@ -64,6 +66,7 @@ windows-sys.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 # The engine benches print their own statistics.
 [[bench]]

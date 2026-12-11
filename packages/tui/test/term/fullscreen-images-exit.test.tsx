@@ -1,11 +1,15 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { describe, expect, it } from "bun:test";
 import { decodeSixelToPng } from "@oh-my-pi/pi-natives";
-import { signal } from "@oh-my-pi/pi-tui";
+import { EXIT_FLUSH_MAX_ROWS, settle, signal } from "@oh-my-pi/pi-tui";
 import { emergencyTerminalRestore } from "@oh-my-pi/pi-tui/driver/session";
+import { KITTY_PLACEHOLDER } from "@oh-my-pi/pi-tui/driver/images/kitty";
+import { DEFAULT_IMAGE_BUDGET } from "@oh-my-pi/pi-tui/driver/images/store";
+import { defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
 import { registerBlob, releaseBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { KittyTerminal } from "kitty-vt-wasm";
 import { memoryHost } from "../helpers/ttui1";
+import { PNG_1PX } from "../helpers/Utui1";
 
 const palette = "#1;2;100;0;0#2;2;0;0;100";
 /** One fully opaque red/blue stripe per six-pixel band. */
@@ -70,6 +74,7 @@ async function session(protocol: "kitty" | "sixel" | "iterm", exitTranscript = t
 	/** The bytes `host.stop()` writes. */
 	const stop = async () => {
 		const before = terminal.output.length;
+		for (const node of hosted.surface.main()) settle(node);
 		await host.stop();
 		return terminal.output.slice(before).join("");
 	};
@@ -78,6 +83,7 @@ async function session(protocol: "kitty" | "sixel" | "iterm", exitTranscript = t
 		terminal,
 		vt,
 		next,
+		hostedSurface: hosted.surface,
 		stop,
 		tail,
 		sheet,
@@ -228,15 +234,202 @@ describe("fullscreen handoff on a real terminal grid", () => {
 		expect(s.vt.dump({ history: true })).not.toContain("draft");
 	});
 
-	it("restores the shell, autowrap, cursor, mouse and paste synchronously on a crash without dumping transcript rows", async () => {
-		await using s = await session("kitty");
-		s.host.setMouse("drag");
-		expect([s.vt.isMainScreen, s.vt.mode(1002)]).toEqual([false, 1]);
-		emergencyTerminalRestore();
-		expect(s.vt.isMainScreen).toBe(true);
-		expect(s.vt.cursor).toMatchObject({ x: 9, y: 1, visible: true });
-		expect([s.vt.mode(7), s.vt.mode(1002), s.vt.mode(2004)]).toEqual([1, 0, 0]);
-		expect(s.vt.dump({ history: true })).not.toContain("draft");
-		expect(s.vt.line(0).trimEnd()).toBe("old shell output");
+	it.each(["stop", "crash"] as const)(
+		"leaves the normal screen untouched when no transcript is eligible at %s",
+		async exit => {
+			await using s = await session("kitty");
+			s.host.setMouse("drag");
+			const mark = s.terminal.output.length;
+			if (exit === "stop") await s.host.stop();
+			else emergencyTerminalRestore();
+			expect(s.vt.isMainScreen).toBe(true);
+			expect(s.vt.cursor).toMatchObject({ x: 9, y: 1, visible: true });
+			expect([s.vt.mode(7), s.vt.mode(1002), s.vt.mode(2004)]).toEqual([1, 0, 0]);
+			expect(s.terminal.output.slice(mark).join("")).not.toContain("draft");
+			expect(s.vt.dump({ history: true })).not.toContain("draft");
+			expect(s.vt.line(0).trimEnd()).toBe("old shell output");
+			s.vt.write("continued");
+			expect(s.vt.line(1).trimEnd()).toBe("partial> continu");
+		},
+	);
+
+	it.each([false, true])(
+		"restores terminal modes synchronously on a crash (exit transcript=%s)",
+		async exitTranscript => {
+			await using s = await session("kitty", exitTranscript);
+			s.host.setMouse("drag");
+			expect([s.vt.isMainScreen, s.vt.mode(1002)]).toEqual([false, 1]);
+			for (const node of s.hostedSurface.main()) settle(node);
+			emergencyTerminalRestore();
+			expect(s.vt.isMainScreen).toBe(true);
+			if (!exitTranscript) expect(s.vt.cursor).toMatchObject({ x: 9, y: 1, visible: true });
+			else expect(s.vt.cursor.visible).toBe(true);
+			expect([s.vt.mode(7), s.vt.mode(1002), s.vt.mode(2004)]).toEqual([1, 0, 0]);
+			if (exitTranscript) expect(s.vt.dump({ history: true })).toContain("draft");
+			else expect(s.vt.dump({ history: true })).not.toContain("draft");
+			expect(s.vt.dump({ history: true })).toContain("old shell output");
+			if (!exitTranscript) expect(s.vt.line(0).trimEnd()).toBe("old shell output");
+		},
+	);
+});
+
+/** A real host/writer with one-cell images, optionally pressure-retired before exit. */
+async function imageExit(blocks: readonly { key: string; height?: number }[], maxRows?: number, live = false) {
+	const vt = KittyTerminal.createSync({ columns: 40, rows: live ? 40 : 10, scrollback: 10_000 });
+	const paints = new Map<string, number>();
+	defineRolePainter("rows", "test.exit-image", (node, cx) => {
+		const key = node.key()!;
+		paints.set(key, (paints.get(key) ?? 0) + 1);
+		const cell = cx.images!.cell();
+		const props = node.props() as { lines: readonly string[] }; // This role is used only by the rows fixture below.
+		const height = Number(props.lines[0]);
+		return {
+			rows: cx.images!.rows(
+				{ key, data: PNG_1PX, mime: "image/png", widthPx: cell.w, heightPx: height * cell.h },
+				{ fallback: `[${key}]` },
+			).rows,
+		};
 	});
+	try {
+		await using s = await memoryHost(
+			() => ({
+				main: blocks.map(block => (
+					<rows
+						key={block.key}
+						role={block.height === undefined ? undefined : "test.exit-image"}
+						lines={[block.height === undefined ? block.key : String(block.height)]}
+					/>
+				)),
+				dock: <rows lines={["editor"]} />,
+				layer: live ? undefined : (
+					<overlay size="full">
+						<rows lines={["overlay"]} />
+					</overlay>
+				),
+			}),
+			{
+				terminal: {
+					columns: vt.columns,
+					rows: vt.rows,
+					env: { PI_FORCE_IMAGE_PROTOCOL: "kitty", PI_KITTY_PLACEHOLDERS: "1" },
+					onWrite: data => vt.write(data),
+					cursor: () => vt.cursor,
+				},
+				host: { exitFlush: () => ({ maxRows }) },
+			},
+		);
+		expect(s.host.driver.images.budget).toBe(DEFAULT_IMAGE_BUDGET);
+		const written: string[] = [];
+		s.host.onFrame(frame => written.push(...frame.history));
+		for (const node of s.surface.main()) settle(node);
+		if (live) {
+			const retired = Promise.withResolvers<void>();
+			const off = s.host.onFrame(frame => {
+				if (frame.history.length > 0) retired.resolve();
+			});
+			s.host.requestFrame();
+			await retired.promise;
+			off();
+		}
+		const exitAt = s.term.output.length;
+		if (live) s.host.replayHistory();
+		await s.host.stop();
+		expect(s.surface.main().every(node => s.host.retired(node))).toBe(true);
+		return {
+			rows: written.map(row => Bun.stripANSI(row).trimEnd()),
+			dump: vt.dump({ history: true }),
+			bytes: s.term.output.join(""),
+			exitBytes: s.term.output.slice(exitAt).join(""),
+			paints,
+		};
+	} finally {
+		vt.dispose();
+	}
+}
+
+describe("capped image exits through the real writer", () => {
+	it("writes the newest Unicode-placeholder suffix through the default image-budget retry", async () => {
+		const isImage = (i: number) => i === 0 || (i >= EXIT_FLUSH_MAX_ROWS - 50 && i % 5 === 0);
+		const blocks = Array.from({ length: EXIT_FLUSH_MAX_ROWS }, (_, i) => ({
+			key: isImage(i) ? `image-${i}` : `row-${i}`,
+			...(isImage(i) ? { height: 1 } : {}),
+		}));
+		const capped = await imageExit(blocks, EXIT_FLUSH_MAX_ROWS);
+		const full = await imageExit(blocks);
+		const semantic = (rows: readonly string[]) =>
+			rows.map(row => (row.includes(KITTY_PLACEHOLDER) || row.startsWith("[image-") ? "image" : row));
+		expect(capped.rows).toHaveLength(EXIT_FLUSH_MAX_ROWS - 1);
+		expect(semantic(capped.rows)).toEqual(semantic(full.rows.slice(-capped.rows.length)));
+		expect(semantic(capped.rows.filter((_, i) => i % 2 === 0))).toEqual(
+			blocks.slice(EXIT_FLUSH_MAX_ROWS / 2).map(block => (block.height === undefined ? block.key : "image")),
+		);
+		expect(capped.rows.filter((_, i) => i % 2 === 1).every(row => row === "")).toBe(true);
+		expect(capped.bytes).toContain(KITTY_PLACEHOLDER);
+		const text = blocks
+			.slice(EXIT_FLUSH_MAX_ROWS / 2)
+			.filter(block => block.height === undefined)
+			.map(block => block.key);
+		expect(
+			capped.dump
+				.split("\n")
+				.map(row => row.trimEnd())
+				.filter(row => row.startsWith("row-")),
+		).toEqual(text);
+		expect(capped.paints.get(blocks.findLast(block => block.height !== undefined)!.key)).toBeGreaterThan(1);
+	});
+
+	it("keeps eight retained images graphical when the first rejected older block contains an image", async () => {
+		const result = await imageExit(
+			[{ key: "head" }, ...Array.from({ length: 9 }, (_, i) => ({ key: `image-${i}`, height: i === 0 ? 2 : 1 }))],
+			16,
+		);
+		expect(result.rows).toHaveLength(15);
+		expect(result.rows.filter((_, i) => i % 2 === 0).every(row => row.includes(KITTY_PLACEHOLDER))).toBe(true);
+		expect(result.rows.some(row => row.includes("[image-"))).toBe(false);
+		expect(result.paints.has("image-0")).toBe(true);
+		expect(result.paints.get("image-1")).toBeGreaterThan(1);
+	});
+
+	it("does not delete a committed placeholder image when an exit cancels a queued clear", async () => {
+		const result = await imageExit(
+			[{ key: "image-0", height: 1 }, ...Array.from({ length: 45 }, (_, i) => ({ key: `row-${i}` }))],
+			3,
+			true,
+		);
+		expect(result.rows.filter(row => row.includes(KITTY_PLACEHOLDER))).toHaveLength(1);
+		expect(result.dump).toContain("row-0");
+		expect(result.exitBytes).not.toContain("\x1b[3J");
+		expect(result.exitBytes).not.toContain("\x1b_Ga=d,");
+	});
+
+	it.each([undefined, 16])(
+		"keeps pressure-retired older images as text and newest stop-time images graphical (cap=%s)",
+		async maxRows => {
+			const result = await imageExit(
+				[
+					{ key: "head" },
+					...Array.from({ length: 12 }, (_, i) => [
+						{ key: `label-${i}` },
+						{ key: `image-${i}`, height: 1 },
+					]).flat(),
+				],
+				maxRows,
+				true,
+			);
+			const written = result.rows.flatMap((row, i) => {
+				const label = /^label-(\d+)$/.exec(row);
+				if (!label) return [];
+				const image = result.rows[i + 2] ?? "";
+				const state = image.includes(KITTY_PLACEHOLDER) ? "live" : image.includes("[image-") ? "text" : "missing";
+				return [`${label[1]}:${state}`];
+			});
+			const images = (from: number, to: number, state: string) =>
+				Array.from({ length: to - from }, (_, i) => `${from + i}:${state}`);
+			expect(written).toEqual(
+				maxRows === undefined
+					? [...images(0, 4, "text"), ...images(4, 12, "live")]
+					: [...images(0, 2, "text"), ...images(8, 12, "live")],
+			);
+		},
+	);
 });

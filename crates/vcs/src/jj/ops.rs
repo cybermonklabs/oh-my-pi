@@ -3,6 +3,7 @@
 
 use std::{
 	collections::{BTreeMap, BTreeSet, BinaryHeap},
+	ffi::OsString,
 	future::Future,
 	path::PathBuf,
 	pin::Pin,
@@ -13,7 +14,7 @@ use futures::{StreamExt as _, TryStreamExt as _};
 use jj_lib::{
 	backend::{CommitId, MergedTreeValue},
 	commit::Commit,
-	config::{ConfigSource, StackedConfig},
+	config::{ConfigLayer, ConfigSource, StackedConfig},
 	conflicts::{ConflictMarkerStyle, ConflictMaterializeOptions, materialize_tree_value},
 	copies::CopyRecords,
 	default_backend_factories::{default_backend_factories, default_working_copy_factories},
@@ -460,30 +461,53 @@ async fn resolve_commit_id(
 }
 
 fn user_settings() -> std::result::Result<UserSettings, jj_lib::config::ConfigGetError> {
-	let mut config = StackedConfig::with_defaults();
-	for path in user_config_paths() {
-		if path.is_dir() {
-			let _ = config.load_dir(ConfigSource::User, &path);
-		} else if path.is_file() {
-			let _ = config.load_file(ConfigSource::User, &path);
-		}
-	}
-	UserSettings::from_config_and_home_dir(config, std::env::home_dir())
+	let paths = user_config_paths(
+		std::env::var_os("JJ_CONFIG"),
+		std::env::var_os("XDG_CONFIG_HOME"),
+		std::env::var_os("HOME"),
+	);
+	UserSettings::from_config_and_home_dir(user_config(&paths), std::env::home_dir())
 }
 
-fn user_config_paths() -> Vec<PathBuf> {
-	if let Some(path) = std::env::var_os("JJ_CONFIG") {
-		return vec![PathBuf::from(path)];
+/// Load user files in order, disabling the monitor this build does not support.
+fn user_config(paths: &[PathBuf]) -> StackedConfig {
+	let mut config = StackedConfig::with_defaults();
+	for path in paths {
+		if path.is_dir() {
+			let _ = config.load_dir(ConfigSource::User, path);
+		} else if path.is_file() {
+			let _ = config.load_file(ConfigSource::User, path);
+		}
+	}
+	config.add_layer(
+		ConfigLayer::parse(ConfigSource::CommandArg, "fsmonitor.backend = \"none\"\n")
+			.expect("a static TOML document parses"),
+	);
+	config
+}
+
+/// `JJ_CONFIG` replaces home configuration even when empty; multiple paths use
+/// the OS separator.
+fn user_config_paths(
+	jj_config: Option<OsString>,
+	config_home: Option<OsString>,
+	home: Option<OsString>,
+) -> Vec<PathBuf> {
+	if let Some(paths) = jj_config {
+		return std::env::split_paths(&paths)
+			.filter(|path| !path.as_os_str().is_empty())
+			.collect();
 	}
 	let mut paths = Vec::new();
-	if let Some(config_home) = std::env::var_os("XDG_CONFIG_HOME")
-		.map(PathBuf::from)
-		.or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-	{
+	if let Some(config_home) = config_home.map(PathBuf::from).or_else(|| {
+		home
+			.as_ref()
+			.map(|home| PathBuf::from(home).join(".config"))
+	}) {
 		paths.push(config_home.join("jj").join("config.toml"));
 		paths.push(config_home.join("jj").join("conf.d"));
 	}
-	if let Some(home) = std::env::var_os("HOME") {
+	if let Some(home) = home {
 		paths.push(PathBuf::from(home).join(".jjconfig.toml"));
 	}
 	paths
@@ -1010,6 +1034,105 @@ mod tests {
 
 	use super::*;
 
+	fn configured_user(
+		jj_config: Option<OsString>,
+		config_home: &Path,
+		home: &Path,
+	) -> (String, String) {
+		let paths = user_config_paths(jj_config, Some(config_home.into()), Some(home.into()));
+		let settings = UserSettings::from_config_and_home_dir(user_config(&paths), None).unwrap();
+		(settings.user_name().to_owned(), settings.user_email().to_owned())
+	}
+
+	fn jj_config_fixture() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf, PathBuf) {
+		let temp = tempfile::tempdir().unwrap();
+		let home = temp.path().join("home");
+		let config_home = home.join(".config");
+		fs::create_dir_all(config_home.join("jj")).unwrap();
+		fs::write(config_home.join("jj/config.toml"), "user.name = \"Default Home\"\n").unwrap();
+		fs::write(home.join(".jjconfig.toml"), "user.email = \"default@example.com\"\n").unwrap();
+		let file = temp.path().join("file.toml");
+		fs::write(&file, "user.name = \"From File\"\n").unwrap();
+		let dir = temp.path().join("conf.d");
+		fs::create_dir(&dir).unwrap();
+		fs::write(dir.join("10-email.toml"), "user.email = \"dir@example.com\"\n").unwrap();
+		(temp, home, config_home, file, dir)
+	}
+
+	#[test]
+	fn jj_config_names_one_file() {
+		let (_temp, home, config_home, file, _dir) = jj_config_fixture();
+		assert_eq!(
+			configured_user(Some(file.into()), &config_home, &home),
+			("From File".into(), String::new())
+		);
+	}
+
+	#[test]
+	fn jj_config_lists_files_and_directories() {
+		let (_temp, home, config_home, file, dir) = jj_config_fixture();
+		let list = std::env::join_paths([&file, &dir]).unwrap();
+		assert_eq!(
+			configured_user(Some(list), &config_home, &home),
+			("From File".into(), "dir@example.com".into())
+		);
+	}
+
+	#[test]
+	fn empty_jj_config_reads_no_user_configuration() {
+		let (_temp, home, config_home, ..) = jj_config_fixture();
+		assert_eq!(
+			configured_user(Some(OsString::new()), &config_home, &home),
+			(String::new(), String::new())
+		);
+	}
+
+	#[test]
+	fn unset_jj_config_reads_the_default_locations() {
+		let (_temp, home, config_home, ..) = jj_config_fixture();
+		assert_eq!(
+			configured_user(None, &config_home, &home),
+			("Default Home".into(), "default@example.com".into())
+		);
+	}
+
+	#[test]
+	fn user_config_naming_watchman_still_snapshots() {
+		let temp = tempfile::tempdir().unwrap();
+		let watchman = temp.path().join("watchman.toml");
+		fs::write(&watchman, "[fsmonitor]\nbackend = \"watchman\"\n").unwrap();
+		let settings =
+			UserSettings::from_config_and_home_dir(user_config(&[watchman]), None).unwrap();
+		let root = temp.path().join("repo");
+		fs::create_dir(&root).unwrap();
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.unwrap();
+		runtime
+			.block_on(Workspace::init_internal_git(
+				&settings,
+				&root,
+				jj_lib::ref_name::WorkspaceName::DEFAULT,
+				gix::hash::Kind::Sha1,
+			))
+			.unwrap();
+		fs::write(root.join("alpha.txt"), "one\n").unwrap();
+		let mut workspace = DefaultWorkspaceLoaderFactory
+			.create(&root)
+			.and_then(|loader| {
+				loader.load(&settings, &default_backend_factories(), &default_working_copy_factories())
+			})
+			.unwrap();
+		let snapshot = runtime.block_on(async {
+			let repo = workspace.repo_loader().load_at_head(None).await.unwrap();
+			snapshot_working_copy(&mut workspace, repo)
+				.await
+				.map(|_| ())
+		});
+		assert!(snapshot.is_ok(), "{snapshot:?}");
+	}
+
 	fn init_internal_jj(root: &Path) {
 		let settings = user_settings().unwrap();
 		let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1026,8 +1149,16 @@ mod tests {
 			.unwrap();
 	}
 
+	/// Whether the jj CLI runs here; when not, the calling test skips, after
+	/// this prints `skipped: <reason>`.
 	fn jj_available() -> bool {
-		Command::new("jj").arg("--version").output().is_ok()
+		match Command::new("jj").arg("--version").output() {
+			Ok(_) => true,
+			Err(err) => {
+				eprintln!("skipped: no jj CLI on PATH: {err}");
+				false
+			},
+		}
 	}
 
 	fn run_jj(root: &Path, args: &[&str]) -> String {
@@ -1279,5 +1410,51 @@ mod tests {
 		let details = workspace.commit_details("@").unwrap();
 		assert_eq!(details.sha, workspace.head_id().unwrap().unwrap());
 		assert_eq!(details.parents.len(), 1);
+	}
+
+	/// A read opens the repo at head, which merges divergent operation heads
+	/// and writes the merged view. Since 0.46, `jj` colocates secondary
+	/// workspaces through Git worktrees and records each one's Git HEAD in that
+	/// view; a jj-lib older than that field dropped it on the write, and the
+	/// workspace's next `jj` command re-imported HEAD and replaced its
+	/// working-copy commit with a new empty one.
+	#[test]
+	fn reading_over_divergent_op_heads_keeps_colocated_workspace_working_copy() {
+		if !jj_available() {
+			return;
+		}
+		let temp = tempfile::tempdir().unwrap();
+		let quiet = ["--config", "fsmonitor.backend=none"];
+		let jj = |root: &Path, args: &[&str]| run_jj(root, &[&quiet[..], args].concat());
+		jj(temp.path(), &["git", "init", "--colocate", "main"]);
+		let main = temp.path().join("main");
+		fs::write(main.join("a.txt"), "a\n").unwrap();
+		jj(&main, &["commit", "-m", "base"]);
+		jj(&main, &["--config", "git.colocate=true", "workspace", "add", "../colocated"]);
+		let colocated = temp.path().join("colocated");
+		if !colocated.join(".git").exists() {
+			// This `jj` predates colocated secondary workspaces, so it records no
+			// Git HEAD for one and the read has nothing to drop.
+			return;
+		}
+		jj(&colocated, &["describe", "-m", "work in colocated"]);
+		// A pure-jj workspace for the reader: with no `.git` beside it,
+		// detection takes the jj path.
+		jj(&main, &["--config", "git.colocate=false", "workspace", "add", "../reader"]);
+
+		// Two operations forked from the same parent: divergent op heads.
+		let op = jj(&main, &["op", "log", "--limit", "1", "--no-graph", "-T", "id"]);
+		jj(&main, &["--at-op", op.trim(), "describe", "-m", "side one"]);
+		jj(&main, &["--at-op", op.trim(), "bookmark", "create", "side", "-r", "@-"]);
+
+		let repo = crate::detect(&temp.path().join("reader")).unwrap().unwrap();
+		assert_eq!(repo.kind(), crate::VcsKind::Jj);
+		repo.head_id().unwrap();
+
+		let description = jj(&colocated, &["log", "-r", "@", "--no-graph", "-T", "description"]);
+		assert_eq!(
+			description, "work in colocated\n",
+			"the colocated workspace moved off its working-copy change"
+		);
 	}
 }

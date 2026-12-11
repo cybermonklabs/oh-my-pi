@@ -602,11 +602,12 @@ describe("progress (§4.8: weak fairness of RetireSuccess and AppendStable)", ()
 });
 
 describe("shutdown (§3.7)", () => {
-	// BeginGracefulShutdown freezes every live block and flushes; GracefulExit needs c = γ.
+	// Graceful shutdown writes the settled prefix; an active predecessor remains live.
 	it("ES-09 leaves every row of the transcript in the terminal on a graceful stop", async () => {
 		const driver = new VtDriver({ rows: 6 });
-		const { backend } = mount(driver, () => [<rows key="a" lines={lines("a", 10)} />]);
+		const { backend, surface } = mount(driver, () => [<rows key="a" lines={lines("a", 10)} />]);
 		backend.renderNow();
+		settle(surface.main()[0]!);
 		await stopLikeHost(backend, driver);
 		expect(driver.vt.transcript()).toEqual(lines("a", 10));
 	});
@@ -619,7 +620,7 @@ describe("shutdown (§3.7)", () => {
 		]);
 		backend.renderNow();
 		driver.resize(20, 5);
-		settle(surface.main()[0]!);
+		for (const node of surface.main()) settle(node);
 		backend.renderNow();
 		await stopLikeHost(backend, driver);
 		const transcript = driver.vt.transcript();

@@ -2,6 +2,7 @@
 
 import * as path from "node:path";
 import { $ } from "bun";
+import { createTestChildEnv } from "./test-env";
 
 const RUST_AFFECTING_FILE_NAMES = [
 	"Cargo.toml",
@@ -102,8 +103,10 @@ if (taskName !== "fmt:rs") {
 	if (!decision.run) process.exit(0);
 }
 
+// Cargo has no Bun preload; its tests need the same isolated roots and tool configuration.
+const childEnv = taskName === "test:rs" ? createTestChildEnv(process.env) : process.env;
 for (const command of TASK_COMMANDS[taskName]) {
-	const exitCode = await runCommand(command);
+	const exitCode = await runCommand(command, childEnv);
 	if (exitCode !== 0) {
 		process.exit(exitCode);
 	}
@@ -261,11 +264,11 @@ function toolchainOfCargo(cargo: string): string | undefined {
 	return path.basename(toolchainDir);
 }
 
-async function runCommand(command: readonly string[]): Promise<number> {
+async function runCommand(command: readonly string[], baseEnv: Record<string, string | undefined>): Promise<number> {
 	const [head, ...rest] = command;
 	const isCargo = head === "cargo";
 	const argv = isCargo ? [cargoBinary, ...rest] : [head, ...rest];
-	const env: Record<string, string> = { ...(process.env as Record<string, string>) };
+	const env = { ...baseEnv };
 	if (isCargo) {
 		// Cargo subprocesses (notably `rustc -vV` from `cargo metadata`) resolve
 		// via PATH; ensure the active toolchain bin dir wins over Homebrew's

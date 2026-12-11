@@ -58,6 +58,7 @@ export function PauseScreen(props: PauseScreenProps): JSXNode {
 			gap="md"
 			term={() => ({ since: props.since(), session: props.sessionName, work: props.work() })}
 			onKey={key => {
+				if (key.afterPaste || key.kind === "release") return true;
 				if (!RESUME_KEYS.has(key.id) && !matchesAppInterrupt(key)) return false;
 				props.onResume();
 				return true;

@@ -54,7 +54,7 @@ import {
 	resolveThinkingLevelForModel,
 } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
-import { isAuthenticated, kNoAuth, type ModelRegistry } from "./model-registry";
+import { isAuthenticated, kNoAuth, type ModelRegistry, probeModelApiKey } from "./model-registry";
 import {
 	DEFAULT_MODEL_ROLE_ALIAS,
 	formatModelRoleAlias,
@@ -213,10 +213,31 @@ export function splitCliModelSpeed(
 	return literal ? { base: selector } : split;
 }
 
+/** The upstream routing block an aggregator request of `model` carries (OpenRouter's, Vercel AI Gateway's), if any. */
+function getUpstreamRouting(model: Model<Api>): unknown {
+	const compat = model.compat;
+	if (!compat || typeof compat !== "object") return undefined;
+	if (modelMatchesHost(model, "vercelAIGateway") && "vercelGatewayRouting" in compat) {
+		return compat.vercelGatewayRouting;
+	}
+	if (modelMatchesHost(model, "openrouter") && "openRouterRouting" in compat) {
+		return compat.openRouterRouting;
+	}
+	return undefined;
+}
+
 export function formatModelStringWithRouting(model: Model<Api>): string {
 	const selector = formatModelString(model);
 	const upstream = getUpstreamPin(model);
 	return upstream ? `${selector}@${upstream}` : selector;
+}
+
+/**
+ * Whether `a` and `b` carry the same upstream routing. A route ({@link formatModelStringWithRouting}) names only a
+ * single-upstream `only`, so two models of one route may still restrict their requests to different upstreams.
+ */
+export function hasSameUpstreamRouting(a: Model<Api>, b: Model<Api>): boolean {
+	return Bun.deepEquals(getUpstreamRouting(a), getUpstreamRouting(b));
 }
 
 /** Restore a canonical model identity without interpreting any part of its id as a thinking selector. */
@@ -224,17 +245,40 @@ export function resolveExactModelIdentity(
 	identity: string,
 	modelRegistry: ModelLookupRegistry,
 ): Model<Api> | undefined {
-	const models = modelRegistry.getAvailable();
+	return resolveSpawnModelIdentityIn(identity, modelRegistry.getAvailable());
+}
+
+/** Registry surface {@link resolveSpawnModelIdentity} reads: every model, with credentials or without. */
+export type SpawnModelRegistry = Pick<ModelRegistry, "getAll">;
+
+/**
+ * The model a subagent spawn started on, from its stored identity (`formatModelStringWithRouting`):
+ * a catalog model, an `@upstream` pin, an OpenRouter requested-id clone or a Bedrock inference-profile
+ * model, each rebuilt by the function that made it at spawn, from the identity alone. Searches every
+ * model the registry holds, so a model whose provider has no credentials still resolves; undefined
+ * when no model has the identity. It reads no settings: a caller holds the model to the providers
+ * `disabledProviders` turns off.
+ */
+export function resolveSpawnModelIdentity(identity: string, registry: SpawnModelRegistry): Model<Api> | undefined {
+	return resolveSpawnModelIdentityIn(identity, registry.getAll());
+}
+
+function resolveSpawnModelIdentityIn(identity: string, models: readonly Model<Api>[]): Model<Api> | undefined {
 	const literal = models.find(model => formatModelStringWithRouting(model) === identity);
 	if (literal) return literal;
 	const routing = splitUpstreamRouting(identity);
-	if (!routing) return findOpenRouterRouteVariant(identity, models);
-	const base =
-		models.find(model => formatModelString(model) === routing.base) ??
-		findOpenRouterRouteVariant(routing.base, models);
-	if (!base || !supportsUpstreamRouting(base)) return undefined;
-	const routed = applyUpstreamRouting(base, routing.upstream);
-	return formatModelStringWithRouting(routed) === identity ? routed : undefined;
+	if (routing) {
+		const base = resolveSpawnModelIdentityIn(routing.base, models);
+		if (base && supportsUpstreamRouting(base)) {
+			const routed = applyUpstreamRouting(base, routing.upstream);
+			if (formatModelStringWithRouting(routed) === identity) return routed;
+		}
+	}
+	// Requested-id clones and inference profiles come from the provider reference lookup.
+	const slashIndex = identity.indexOf("/");
+	if (slashIndex <= 0) return undefined;
+	const derived = resolveProviderModelReference(identity.slice(0, slashIndex), identity.slice(slashIndex + 1), models);
+	return derived && formatModelStringWithRouting(derived) === identity ? derived : undefined;
 }
 
 function getOpenRouterRouteSuffix(modelId: string): { baseId: string; suffix: string } | undefined {
@@ -1048,6 +1092,18 @@ export function providerModelHint(selector: string, models: readonly Model<Api>[
 }
 
 /**
+ * The message for model patterns that resolve to no model: `Model "<pattern>" not found`, or
+ * `Model one of "<a>", "<b>" not found`; a single provider-qualified pattern also names its
+ * provider's closest ids ({@link providerModelHint} over `models`).
+ */
+export function modelNotFoundMessage(patterns: readonly string[], models: readonly Model<Api>[]): string {
+	const requested =
+		patterns.length === 1 ? `"${patterns[0]}"` : `one of ${patterns.map(pattern => `"${pattern}"`).join(", ")}`;
+	const hint = patterns.length === 1 ? providerModelHint(patterns[0], models) : "";
+	return `Model ${requested} not found${hint ? `.${hint}` : ""}`;
+}
+
+/**
  * Recover the effort a retired wire-tier id (e.g. `gemini-3.8-flash-high`) implied before it was
  * collapsed into a logical model. Only a route owned by exactly one level carries intent: the
  * model's default wire id and ids shared by several levels imply nothing, so the caller's level
@@ -1513,7 +1569,8 @@ export interface AgentModelPatternResolutionOptions {
 	settingsOverride?: string | string[];
 	agentModel?: string | string[];
 	settings?: Settings;
-	activeModelPattern?: string;
+	/** The parent's model a child inherits when nothing else names one: its requested model, then its candidates. */
+	activeModelPattern?: string | string[];
 	fallbackModelPattern?: string;
 }
 
@@ -1551,8 +1608,11 @@ function resolveEffectiveAgentModelSelection(
 		if (!agentInheritsSessionModel) return { source: agentModel, patterns: configuredAgentPatterns };
 	}
 
+	const inheritedPatterns = normalizeModelPatternList(activeModelPattern);
 	const fallback =
-		activeModelPattern?.trim() || fallbackModelPattern?.trim() || settings?.getModelRole("default")?.trim() || "";
+		inheritedPatterns.length > 0
+			? inheritedPatterns
+			: fallbackModelPattern?.trim() || settings?.getModelRole("default")?.trim() || "";
 	return { patterns: resolveConfiguredModelPatterns(fallback, settings) };
 }
 
@@ -1562,6 +1622,8 @@ export interface AgentModelSelection {
 	patterns: string[];
 	/** Role alias the patterns came from (`@task` -> `task`), when the source named one. */
 	role: string | undefined;
+	/** Set when no request, override or agent definition named a model, so the patterns are the parent session's. */
+	inherited?: true;
 }
 
 /**
@@ -1572,6 +1634,7 @@ export interface AgentModelSelection {
  */
 export function resolveAgentModelSelection(options: AgentModelPatternResolutionOptions): AgentModelSelection {
 	const { source, patterns } = resolveEffectiveAgentModelSelection(options);
+	if (source === undefined) return { patterns, role: undefined, inherited: true };
 	return { patterns, role: resolveExplicitModelRole(source, options.settings) };
 }
 
@@ -1950,11 +2013,22 @@ export function disabledProviderIds(settings?: Settings): ReadonlySet<string> {
 	return new Set(settings ? cfgDisabledProviders.get(settings) : undefined);
 }
 
+/** Models whose provider remains enabled, without copying an unchanged collection. */
+export function enabledProviderModels(models: Model<Api>[], disabled: ReadonlySet<string>): Model<Api>[] {
+	return disabled.size === 0 ? models : models.filter(model => !disabled.has(model.provider));
+}
+
 function parseSessionModelSelector(modelRegistry: Pick<ModelRegistry, "find">, selector: string) {
 	return parseModelString(selector, {
 		...MAX_THINKING_SUFFIX_OPTIONS,
 		isLiteralModelId: (provider, id) => modelRegistry.find(provider, id) !== undefined,
 	});
+}
+
+/** A saved session model selector, resolved: the model and the effort its suffix names. */
+export interface RestoredSessionModel {
+	model: Model<Api>;
+	thinkingLevel?: ConfiguredThinkingLevel;
 }
 
 /**
@@ -2003,14 +2077,13 @@ export function resolveRoutedModelSelector(
 export function resolveSessionModelSelector(
 	modelRegistry: ModelRegistry,
 	selector: string,
-): { model: Model<Api>; thinkingLevel?: ConfiguredThinkingLevel } | undefined {
+	options?: { requireAuth?: boolean },
+): RestoredSessionModel | undefined {
 	const resolved = resolveRoutedModelSelector(modelRegistry, selector);
 	if (!resolved) return undefined;
-	// A runner kind such as web/exa (`search`, api `web-search`) has no chat transport:
-	// mapOptionsForApi throws on its api at the session's next turn.
 	const kind = modelKind(resolved.model);
 	if (kind !== "chat" && kind !== "tiny") return undefined;
-	return modelRegistry.hasConfiguredAuth(resolved.model) ? resolved : undefined;
+	return options?.requireAuth === false || modelRegistry.hasConfiguredAuth(resolved.model) ? resolved : undefined;
 }
 
 /**
@@ -2032,6 +2105,22 @@ export function sessionModelDiscoveryProviders(
 	return providers;
 }
 
+/** What a model-pattern resolution with an auth pre-flight settled on. */
+export interface ModelOverrideAuthResolution {
+	model?: Model<Api>;
+	thinkingLevel?: ConfiguredThinkingLevel;
+	explicitThinkingLevel: boolean;
+	authFallbackUsed: boolean;
+	/** The requested model's key was checked and could not serve this spawn. */
+	primaryAuthFailed: boolean;
+	/**
+	 * With `allowParentFallback: false`, each entry of the override list whose key was checked and did not
+	 * work, set when no entry's key works; the resolution then holds no model.
+	 */
+	unauthenticatedModels?: string[];
+	warning?: string;
+}
+
 /**
  * Resolve a list of override patterns to the first matching model, with an
  * auth-aware fallback to the parent session's active model.
@@ -2051,6 +2140,10 @@ export function sessionModelDiscoveryProviders(
  * providers with multiple OAuth accounts may return `undefined` even though
  * the credential is usable once the subagent session starts — see #5325.
  *
+ * When the registry is scoped to an OAuth account pool, a provider no
+ * permitted account can serve rejects rather than resolving `undefined`; that
+ * is this model's unavailability, so it counts as a failed primary.
+ *
  * Keyless-by-design providers (llama.cpp, ollama, lm-studio) advertise the
  * `kNoAuth` sentinel from `getApiKey` to signal that they do not require
  * credentials. Those are treated as authenticated here so an explicitly
@@ -2059,7 +2152,17 @@ export function sessionModelDiscoveryProviders(
  *
  * If neither the subagent nor the parent has working auth, returns the
  * primary resolution unchanged so the existing error path still surfaces
- * a meaningful failure downstream.
+ * a meaningful failure downstream. `primaryAuthFailed` reports whether the
+ * primary's key was checked and did not work, whether or not a parent model
+ * was given or could replace it; it stays false when an authenticated later
+ * entry of the override list replaces the primary, since that list is the
+ * caller's own choice.
+ *
+ * `allowParentFallback: false` (a subagent held to its named models) never
+ * substitutes the parent's model: when no entry of the list has working
+ * credentials, it returns no model and `unauthenticatedModels`, for the
+ * caller to refuse the spawn with; when `allowedProvider` (offline mode)
+ * leaves no entry of the list, it returns no model either.
  */
 export async function resolveModelOverrideWithAuthFallback(
 	modelPatterns: string[],
@@ -2067,14 +2170,9 @@ export async function resolveModelOverrideWithAuthFallback(
 	modelRegistry: ModelLookupRegistry & Pick<ModelRegistry, "getApiKey">,
 	settings?: Settings,
 	sessionId?: string,
-	options?: { exactOnly?: boolean; allowedProvider?: string | null },
-): Promise<{
-	model?: Model<Api>;
-	thinkingLevel?: ConfiguredThinkingLevel;
-	explicitThinkingLevel: boolean;
-	authFallbackUsed: boolean;
-	warning?: string;
-}> {
+	options?: { exactOnly?: boolean; allowedProvider?: string | null; allowParentFallback?: boolean },
+): Promise<ModelOverrideAuthResolution> {
+	const allowParentFallback = options?.allowParentFallback !== false;
 	const disabledProviders = disabledProviderIds(settings);
 	let lookupRegistry: ModelLookupRegistry = modelRegistry;
 	if (disabledProviders.size > 0 || options?.allowedProvider !== undefined) {
@@ -2088,42 +2186,74 @@ export async function resolveModelOverrideWithAuthFallback(
 		lookupRegistry = { getAvailable: () => enabledModels };
 	}
 	const primary = resolveModelOverride(modelPatterns, lookupRegistry, settings, options);
-	if (!primary.model && options?.allowedProvider !== undefined && parentActiveModelPattern && !options.exactOnly) {
+	if (
+		!primary.model &&
+		allowParentFallback &&
+		options?.allowedProvider !== undefined &&
+		parentActiveModelPattern &&
+		!options.exactOnly
+	) {
 		const fallback = resolveModelOverride([parentActiveModelPattern], lookupRegistry, settings);
-		if (fallback.model) return { ...fallback, authFallbackUsed: true };
+		if (fallback.model) return { ...fallback, authFallbackUsed: true, primaryAuthFailed: false };
 	}
-	if (!primary.model || !parentActiveModelPattern) {
-		return { ...primary, authFallbackUsed: false };
+	if (!primary.model) {
+		return { ...primary, authFallbackUsed: false, primaryAuthFailed: false };
 	}
 
-	const primaryKey = await modelRegistry.getApiKey(primary.model, sessionId);
+	const primaryKey = await probeModelApiKey(modelRegistry, primary.model, sessionId);
 	if (primaryKey === kNoAuth || isAuthenticated(primaryKey)) {
-		return { ...primary, authFallbackUsed: false };
+		return { ...primary, authFallbackUsed: false, primaryAuthFailed: false };
 	}
 	// The ordered override list is the caller's own fallback chain: an
-	// authenticated later entry beats the parent's model.
+	// authenticated later entry beats the parent's model, and serves when no
+	// parent model is given.
+	const unauthenticatedModels = [formatModelStringWithRouting(primary.model)];
 	for (const pattern of resolveConfiguredModelPatterns(modelPatterns, settings)) {
 		const candidate = resolveModelOverride([pattern], lookupRegistry, settings);
 		if (!candidate.model || modelsAreEqual(candidate.model, primary.model)) continue;
-		const candidateKey = await modelRegistry.getApiKey(candidate.model, sessionId);
+		const candidateKey = await probeModelApiKey(modelRegistry, candidate.model, sessionId);
 		if (candidateKey === kNoAuth || isAuthenticated(candidateKey)) {
-			return { ...candidate, authFallbackUsed: false };
+			return { ...candidate, authFallbackUsed: false, primaryAuthFailed: false };
 		}
+		const selector = formatModelStringWithRouting(candidate.model);
+		if (!unauthenticatedModels.includes(selector)) unauthenticatedModels.push(selector);
+	}
+	if (!allowParentFallback) {
+		return {
+			explicitThinkingLevel: false,
+			authFallbackUsed: false,
+			primaryAuthFailed: true,
+			unauthenticatedModels,
+			warning: primary.warning,
+		};
+	}
+	if (!parentActiveModelPattern) {
+		return { ...primary, authFallbackUsed: false, primaryAuthFailed: true };
 	}
 
 	const fallback = resolveModelOverride([parentActiveModelPattern], lookupRegistry, settings);
 	if (!fallback.model) {
-		return { ...primary, authFallbackUsed: false };
+		return { ...primary, authFallbackUsed: false, primaryAuthFailed: true };
 	}
 	if (modelsAreEqual(fallback.model, primary.model)) {
-		return { ...primary, authFallbackUsed: false };
+		return { ...primary, authFallbackUsed: false, primaryAuthFailed: true };
 	}
-	const fallbackKey = await modelRegistry.getApiKey(fallback.model, sessionId);
+	const fallbackKey = await probeModelApiKey(modelRegistry, fallback.model, sessionId);
 	if (!isAuthenticated(fallbackKey)) {
-		return { ...primary, authFallbackUsed: false };
+		return { ...primary, authFallbackUsed: false, primaryAuthFailed: true };
 	}
 
-	return { ...fallback, authFallbackUsed: true, warning: primary.warning ?? fallback.warning };
+	return {
+		...fallback,
+		authFallbackUsed: true,
+		primaryAuthFailed: true,
+		warning: primary.warning ?? fallback.warning,
+	};
+}
+
+/** The refusal of a subagent held to its named models when none of them has working credentials. */
+export function formatUnauthenticatedNamedModelsError(models: readonly string[]): string {
+	return `No working credentials for named subagent model${models.length === 1 ? "" : "s"}: ${models.join(", ")}.`;
 }
 
 /**

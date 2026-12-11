@@ -269,20 +269,25 @@ describe("SessionManager JSONL software-crash durability", () => {
 			return { reloaded, branch, priorId, discarded, discardedId, childId, usageBefore, marker };
 		}
 
-		it("reparents metadata children and keeps billed usage", async () => {
+		it("carries metadata children onto the new branch and keeps billed usage", async () => {
 			const r = await discardAfter(manager => manager.appendServiceTierChange(null));
-			expect(r.branch.some(entry => entry.id === r.discardedId || entry.type === "model_usage")).toBe(false);
-			expect(r.branch).toContainEqual(expect.objectContaining({ id: r.childId, parentId: r.priorId }));
+			expect(r.branch.some(entry => entry.id === r.discardedId || entry.id === r.childId)).toBe(false);
+			expect(r.branch.some(entry => entry.type === "model_usage")).toBe(false);
+			// The discarded turn stays in the journal off the branch and still carries its billed usage.
 			expect(r.reloaded.getEntries()).toContainEqual(
 				expect.objectContaining({
-					type: "model_usage",
-					parentId: r.childId,
-					provider: r.discarded.provider,
-					model: r.discarded.model,
-					usage: r.discarded.usage,
+					id: r.discardedId,
+					message: expect.objectContaining({
+						provider: r.discarded.provider,
+						model: r.discarded.model,
+						usage: r.discarded.usage,
+					}),
 				}),
 			);
-			expect(r.branch.at(-1)).toMatchObject({ ...r.marker, parentId: r.childId });
+			expect(r.branch.slice(-2)).toMatchObject([
+				{ ...r.marker, parentId: r.priorId },
+				{ type: "service_tier_change", serviceTier: null },
+			]);
 			expect(r.reloaded.getUsageStatistics()).toEqual(r.usageBefore);
 			await r.reloaded.close();
 		});
@@ -295,5 +300,125 @@ describe("SessionManager JSONL software-crash durability", () => {
 			expect(r.branch.at(-1)).toMatchObject({ ...r.marker, parentId: r.priorId });
 			await r.reloaded.close();
 		});
+
+		it("keeps sampling overrides off-branch when a discard must recover by appending", async () => {
+			const storage = new MemorySessionStorage();
+			const manager = SessionManager.create("/cwd", "/sessions", storage);
+			await manager.ensureOnDisk();
+			const sessionFile = manager.getSessionFile();
+			if (!sessionFile) throw new Error("Expected a persisted session file path");
+			manager.appendMessage(assistant("prior turn"));
+			const discardedId = manager.appendMessage(assistant("discarded turn"));
+			manager.appendSamplingChange({ temperature: 0.2 });
+			const failure = new Error("synthetic full rewrite failure");
+			const atomic = spyOn(storage, "writeTextAtomic").mockRejectedValue(failure);
+			const sync = spyOn(storage, "writeTextSync").mockImplementation(() => {
+				throw failure;
+			});
+			try {
+				await manager.discardEntryDurably(discardedId);
+				const markerId = manager.getLeafId();
+				const laterId = manager.appendMessage(user("after discard"));
+				const reloaded = await SessionManager.open(sessionFile, "/sessions", storage, {
+					suppressBreadcrumb: true,
+				});
+				try {
+					expect(reloaded.getSamplingOverrides()).toEqual({ temperature: 0.2 });
+					expect(reloaded.getLeafId()).toBe(laterId);
+					expect(
+						reloaded.getBranch().some(entry => entry.id === discardedId || entry.type === "sampling_change"),
+					).toBe(false);
+					expect(reloaded.getEntries().findLast(entry => entry.type === "sampling_change")).toMatchObject({
+						parentId: markerId,
+						activeLeafId: markerId,
+					});
+				} finally {
+					await reloaded.close();
+				}
+			} finally {
+				atomic.mockRestore();
+				sync.mockRestore();
+				await manager.close();
+			}
+		});
+	});
+
+	it("discards an entry by appending alone, so a restart sees it while full rewrites fail", async () => {
+		const storage = new MemorySessionStorage();
+		const manager = SessionManager.create("/cwd", "/sessions", storage);
+		await manager.ensureOnDisk();
+		const sessionFile = manager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected a persisted session file path");
+
+		const priorId = manager.appendMessage(assistant("prior turn"));
+		const discardedId = manager.appendMessage(assistant("discarded turn"));
+		manager.appendServiceTierChange(null);
+		const fullRewriteFailure = new Error("synthetic full rewrite failure");
+		const atomic = spyOn(storage, "writeTextAtomic").mockRejectedValue(fullRewriteFailure);
+		const sync = spyOn(storage, "writeTextSync").mockImplementation(() => {
+			throw fullRewriteFailure;
+		});
+		let markerId: string | undefined;
+		let laterId: string | undefined;
+		try {
+			await manager.discardEntryDurably(discardedId);
+			markerId = manager.getBranch().find(entry => entry.type === "branch_summary")?.id;
+			laterId = manager.appendMessage({ role: "user", content: "after discard", timestamp: Date.now() });
+		} finally {
+			atomic.mockRestore();
+			sync.mockRestore();
+		}
+
+		const reloaded = await SessionManager.open(sessionFile, "/sessions", storage, { suppressBreadcrumb: true });
+		try {
+			const branch = reloaded.getBranch();
+			expect(branch.some(entry => entry.id === discardedId)).toBe(false);
+			expect(branch.map(entry => entry.type)).toEqual([
+				"message",
+				"branch_summary",
+				"service_tier_change",
+				"message",
+			]);
+			expect(branch.map(entry => entry.id)).toEqual([priorId, markerId, expect.any(String), laterId]);
+		} finally {
+			await reloaded.close();
+			await manager.close().catch(() => undefined);
+		}
+	});
+
+	it("does not carry a failed append recovery into the first append after switching sessions", async () => {
+		class FailingAppendStorage extends MemorySessionStorage {
+			failNextAppend = false;
+
+			override appendSync(path: string, chunk: string): void {
+				if (this.failNextAppend) {
+					this.failNextAppend = false;
+					throw new Error("synthetic append failure");
+				}
+				super.appendSync(path, chunk);
+			}
+		}
+
+		const storage = new FailingAppendStorage();
+		const manager = SessionManager.create("/cwd", "/sessions", storage);
+		await manager.ensureOnDisk();
+		storage.failNextAppend = true;
+		manager.appendMessage({ role: "user", content: "lost in the old session", timestamp: Date.now() });
+
+		const replacement = SessionManager.create("/cwd", "/sessions", storage);
+		await replacement.ensureOnDisk();
+		const replacementFile = replacement.getSessionFile();
+		if (!replacementFile) throw new Error("Expected replacement session file");
+		await replacement.close();
+
+		await manager.setSessionFile(replacementFile);
+		const fullRewrite = spyOn(storage, "writeTextSync");
+		try {
+			manager.appendMessage({ role: "user", content: "first turn in the new session", timestamp: Date.now() });
+			expect(fullRewrite).not.toHaveBeenCalled();
+		} finally {
+			fullRewrite.mockRestore();
+			await manager.close().catch(() => undefined);
+		}
 	});
 });

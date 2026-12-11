@@ -179,6 +179,8 @@ describe.skipIf(!available)("Chromium role/ selectors through the accessibility 
 		);
 	});
 
+	// It walks about 120 elements through a real Chromium: 2.3-4.9 s on 8 CPU when it still launched its own, more
+	// beside other work. 30 s is the hang bound, as for the other tests that drive a real Chromium.
 	it("finds every element Chrome's full accessibility tree gives a role, across tags and contexts", async () => {
 		const tags =
 			"a abbr address area article aside audio b blockquote br button canvas caption code datalist dd del details dfn dialog div dl dt em embed fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hgroup hr i iframe img ins label legend li main mark menu meter nav object ol optgroup option output p pre progress ruby s search section select span strong sub summary sup table tbody td textarea tfoot th thead time tr ul video math svg".split(
@@ -277,7 +279,7 @@ describe.skipIf(!available)("Chromium role/ selectors through the accessibility 
 			}
 		}
 		expect(mismatches).toEqual([]);
-	});
+	}, 30_000);
 });
 
 /** Observed role and name of each `observe({ includeAll: true })` entry the kit's own role/ engine cannot reselect. */

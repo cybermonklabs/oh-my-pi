@@ -5,8 +5,8 @@ use std::{collections::VecDeque, sync::Arc};
 use bstr::BString;
 use serde::{Deserialize, Serialize};
 
-use super::state::Scope;
-pub use crate::bash::store::{Job, JobState};
+use super::state::{Level, Random, Scope, Var};
+pub use crate::bash::store::{Job, JobProc, JobProcs, JobState, ProcState};
 use crate::bash::{
 	Image,
 	event::{OriginChain, ResolvedKind, WaitKey},
@@ -16,7 +16,7 @@ use crate::bash::{
 	ids::{CallId, CmdTag, IntrinsicId, JobId, ModeId, NativeRef, RunId, ToolRef, Vpid},
 	ir::Unit,
 	mem::Capture,
-	signal::SigSet,
+	signal::{SigSet, Signal},
 	syntax::Pos,
 };
 
@@ -98,9 +98,21 @@ pub struct Vproc {
 	/// substitution.
 	pub trace_base:      u32,
 	/// `$BASH_SUBSHELL`: the subshell nesting (0 for the shell itself and a
-	/// nested shell). A field, not an image record: a record would cost
-	/// every subshell a ~530-byte map allocation (idle vproc ≤ 2 KiB).
+	/// nested shell) in its low 24 bits ([`super::subshell_depth`]), and the
+	/// vproc's [`Fork`] in its top byte ([`Vproc::fork`]). A field, not an
+	/// image record: a record would cost every subshell a ~530-byte map
+	/// allocation (idle vproc ≤ 2 KiB, which leaves no byte for a field of
+	/// its own).
 	pub subshell:        u32,
+	/// Loops of the shell that forked this vproc that its code runs inside
+	/// (bash's inherited `loop_level`, zsh's `loops`), set by
+	/// [`super::exec::fork_loops`]: a `break` or `continue` that reaches
+	/// past this vproc's own loops ends the vproc, as the end of its code
+	/// would. Zero for the shell itself and for a fork bash runs through
+	/// `execute_in_subshell`, which zeroes the level. A `u16` (saturating
+	/// past 65,535 loops) that shares `trap_frames`'s former 4 bytes, so
+	/// `Vproc` keeps its size.
+	pub outer_loops:     u16,
 	/// The command being run (`BASH_COMMAND`): its unit and syntax node.
 	/// Externalized by unit id (a trap action continuing after a restore
 	/// still names the trapped command).
@@ -114,12 +126,27 @@ pub struct Vproc {
 	/// `errtrace`/`functrace`; bash 5.3 keeps listing inherited signal
 	/// traps until the subshell changes one).
 	pub own_traps:       OwnTraps,
+	/// bash: the signals this vproc ignores as an asynchronous command
+	/// without job control (`INT`, `QUIT`; bash 5.3 `setup_async_signals`,
+	/// `set_signal_async_ignored`), and whether it acts on an ignored `INT`
+	/// itself all the same (a fork of a vproc that named `INT` in `trap`).
+	/// Set by `exec::ignore_async_signals`, read by `exec::async_ignored`;
+	/// its forks inherit it (`exec::fork_async_ignored`). A field, not an
+	/// overlay record: a record would cost every asynchronous vproc a
+	/// ~530-byte map allocation (idle vproc ≤ 2 KiB).
+	pub async_ignored:   AsyncIgnored,
 	/// Trap-action frames ([`ScriptKind::Trap`]) on `frames`: zero lets
 	/// the per-op checks (cancellation, `BASH_COMMAND`, a trap inside its
 	/// own action) skip their frame scans. Kept by
 	/// [`super::exec::push_script`], [`super::exec::pop_frame`] and the
-	/// frame restore; never serialized (recounted from the frames).
-	pub trap_frames:     u32,
+	/// frame restore; never serialized (recounted from the frames). A trap
+	/// never runs inside its own action, so they nest at most once per trap
+	/// kind, far below `u16::MAX`.
+	pub trap_frames:     u16,
+	/// A `break` or `continue` run inside `${ }` or `${| }` that no loop
+	/// has taken yet (bash's `breaking` or `continuing`); boxed, as it is
+	/// rare and an idle vproc pays 8 B for it.
+	pub pending_break:   Option<Box<PendingBreak>>,
 	/// Current mode: the emulation its code runs under, set by
 	/// `emulate`, a mode-switching function call (restored on return) and
 	/// a run's explicit mode; inherited by children. The root's is written
@@ -133,6 +160,156 @@ pub struct Vproc {
 	/// Inherited (copied) by children; never serialized: a restored shell
 	/// starts with zsh's defaults and no line in progress.
 	pub zle:             Option<Box<super::zle::Zle>>,
+	/// A forked vproc's `$RANDOM` generator and `$SECONDS` origin
+	/// ([`Clock`]): its parent's at the fork. `None` for the root vproc,
+	/// whose are the kernel's. Boxed: inline it is 32 B, which the idle
+	/// vproc bound below has no room for beside this tree's `usage` and
+	/// `source_snapshot`; a fork pays one allocation, an idle root a pointer.
+	pub clock:           Option<Box<Clock>>,
+}
+
+/// A forked vproc's `$RANDOM` generator and `$SECONDS` clock
+/// ([`Vproc::clock`]). Both are process state that a fork copies, as
+/// `fork(2)` copies memory, so neither side's draws, `RANDOM=` or
+/// `SECONDS=` reach the other. The shell's own are the kernel's
+/// (`Kernel::rand`, `Kernel::start_ns`, `Kernel::seconds`), which the store
+/// keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Clock {
+	pub rand:          Random,
+	/// The generator is reseeded on the vproc's first `$RANDOM` in bash code
+	/// unless `RANDOM` was assigned first, as bash reseeds a subshell's
+	/// (`get_random_number`'s `seeded_subshell`); zsh draws on from the copy.
+	pub reseed:        bool,
+	/// The host clock reading of the shell's start, or of the last
+	/// `SECONDS=` in bash code (bash's `shellstart`, which `assign_seconds`
+	/// resets to now): `printf '%(…)T' -2` and the shell's `time` report
+	/// count from it.
+	pub start_ns:      u64,
+	/// The value of the last `SECONDS=` in bash code (bash's
+	/// `seconds_value_assigned`): `$SECONDS` is it plus the seconds since
+	/// `start_ns`. zsh's `SECONDS=` moves `start_ns` instead and sets it to 0.
+	pub seconds:       i64,
+	/// `unset SECONDS` or an array assignment in bash code removed the
+	/// special meaning of `SECONDS`: a plain variable from then on (bash
+	/// removes the dynamic variable).
+	pub seconds_plain: bool,
+	/// The same for `RANDOM`.
+	pub random_plain:  bool,
+	/// `unset` in bash code removed these value cells (bits of
+	/// `dynvars::CELLS` indices): plain variables from then on (bash removes
+	/// the dynamic variable).
+	pub cells_plain:   u16,
+}
+
+/// A `break` or `continue` that ran inside `${ }` or `${| }`
+/// ([`Vproc::pending_break`]). bash's `break` only sets `breaking`: the
+/// substitution's body ends there, later substitutions of its command run
+/// nothing, the command itself runs, and the next loop out takes the
+/// levels left ([`super::exec`]'s `pending_break`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingBreak {
+	/// Loop levels left.
+	pub levels: u32,
+	/// `continue` instead of `break`.
+	pub cont:   bool,
+	/// The frame count of the command holding the substitution. A deeper
+	/// frame is one that command entered: its `$(< file)` frame runs on;
+	/// a function, `eval` or `.` runs none of its commands.
+	pub depth:  u32,
+	/// The frame count of the command whose redirections were being expanded
+	/// when the `break` ran (0: not in a redirection). bash expands the
+	/// redirections of a program it runs (an external, a command it cannot
+	/// find) in the forked child, so the break is lost with that child: it is
+	/// dropped once that command's name resolves to one ([`super::command`]'s
+	/// `drop_childs_break`).
+	pub redir:  u32,
+}
+
+/// `extdebug`: the stages of the `Spawn` at frame `frame` of vproc `vproc`
+/// whose DEBUG trap, run in the shell before the fork, failed (their
+/// entries): bash forks no process for such a stage. Moved to the job's
+/// vproc when the pipeline is a background job's. Kept by the kernel
+/// ([`super::Kernel::debug_skips`]), not the vproc or frame (each at its
+/// idle-size bound), and only while a skip waits for its `Spawn`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DebugSkip {
+	pub vproc:   Vpid,
+	pub frame:   u32,
+	pub entries: Vec<u32>,
+}
+
+/// What a vproc's fatal expansion errors reach, whether bash forked it to
+/// run one command, and whether that command's own redirections ended it
+/// ([`Vproc::fork`]), kept in the top byte of [`Vproc::subshell`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fork(u8);
+
+impl Fork {
+	/// A subshell catcher (bash's `execute_in_subshell`, a command
+	/// substitution's) lies between it and the run's top level.
+	const CAUGHT: u8 = 1;
+	/// A subshell, a command substitution, a compound job: bash's
+	/// `execute_in_subshell` (or the substitution's own catcher) catches its
+	/// fatal errors, which exit with the failure status.
+	pub const CHILD: Self = Self(Self::CAUGHT);
+	/// The one command's own redirections (below) met a fatal error: the
+	/// fork exits once their message is written ([`Self::ending`]).
+	const ENDING: u8 = 4;
+	/// The one command it was forked for has its own redirections to come.
+	const ENTRY: u8 = 2;
+	/// The shell itself, or a nested shell: bash's `run_one_command` catches
+	/// its fatal errors (a `-c` string exits 127).
+	pub const SHELL: Self = Self(0);
+
+	/// A fork made to run one command (an async command, a pipeline
+	/// stage), bash's fork before it: that command's own redirections are
+	/// made without undo (`RX_UNDOABLE` unset), and a fatal error in them,
+	/// or anywhere in a simple command, reaches what `parent`'s reach.
+	pub const fn entry(parent: Self) -> Self {
+		Self((parent.0 & Self::CAUGHT) | Self::ENTRY)
+	}
+
+	/// A fatal expansion error here reaches the run's top level.
+	pub const fn catches(self) -> bool {
+		self.0 & Self::CAUGHT == 0
+	}
+
+	/// Forked to run one command whose own redirections are still to come:
+	/// the command at the vproc's base frame is that command.
+	pub const fn at_entry(self) -> bool {
+		self.0 & Self::ENTRY != 0
+	}
+
+	/// The fork whose own redirections met a fatal error: it exits, with
+	/// `$?`, once their message is written (the op that made them waits for
+	/// a full stream, and when it comes back it exits instead of making them
+	/// again).
+	pub const fn end(self) -> Self {
+		Self(self.0 | Self::ENDING)
+	}
+
+	/// [`Self::end`]: the fork only waits to exit.
+	pub const fn ending(self) -> bool {
+		self.0 & Self::ENDING != 0
+	}
+}
+
+/// The bits of [`Vproc::subshell`] that hold the depth.
+pub(super) const SUBSHELL_DEPTH: u32 = 0x00ff_ffff;
+
+impl Vproc {
+	/// What this vproc's fatal expansion errors reach, whether it was forked
+	/// to run one command whose own redirections are still to come, and
+	/// whether they ended it.
+	pub const fn fork(&self) -> Fork {
+		Fork((self.subshell >> 24) as u8)
+	}
+
+	/// Set [`Self::fork`].
+	pub const fn set_fork(&mut self, fork: Fork) {
+		self.subshell = (self.subshell & SUBSHELL_DEPTH) | ((fork.0 as u32) << 24);
+	}
 }
 
 /// The terminal of the session a vproc runs in when it is not the shell's
@@ -220,6 +397,27 @@ pub struct VprocZsh {
 	/// op returned anything else. Never imaged: it lives within one op step.
 	#[serde(skip)]
 	pub glob_hook:          Option<(BString, u32)>,
+	/// A `( … )` the root runs in place of itself, as the last command of
+	/// its `-c` string (zsh's `last1`: no fork). Its own last command runs
+	/// in place of it in turn ([`super::killed::in_place`]). A subshell of
+	/// it starts without.
+	#[serde(default)]
+	pub in_place:           bool,
+	/// The signal (its number) the command this vproc ran in place of
+	/// itself died of: an [`Self::in_place`] subshell's process would have
+	/// been that command, so its parent dies of it too.
+	#[serde(default)]
+	pub died_of:            Option<i32>,
+	/// The background jobs whose end owes a run of the `CHLD` trap, oldest
+	/// first ([`super::owe_chld`]): each run takes the first as its own.
+	#[serde(default)]
+	pub chld_jobs:          VecDeque<Vpid>,
+	/// The job whose end runs the `CHLD` trap now. zsh 5.9 adds its status
+	/// to the background statuses only once the trap is over: while it runs,
+	/// `wait` takes that job for no child of the shell (another finished
+	/// job is one).
+	#[serde(default)]
+	pub chld_own:           Option<Vpid>,
 }
 
 /// A number as zsh's `lastmathval` keeps it ([`VprocZsh::last_math`]); a
@@ -249,6 +447,8 @@ impl VprocZsh {
 			&& !self.exit_from_function
 			&& self.last_math.is_none()
 			&& self.glob_hook.is_none()
+			&& !self.in_place
+			&& self.died_of.is_none()
 	}
 }
 
@@ -257,6 +457,23 @@ impl Vproc {
 	/// [`Self::usage`].
 	pub fn count_usage(&mut self, usage: &crate::bash::host::ProcUsage) {
 		self.usage.get_or_insert_default().add(usage);
+	}
+
+	/// zsh: a `( … )` the root runs in place of itself
+	/// ([`VprocZsh::in_place`]).
+	pub fn in_place(&self) -> bool {
+		self.zsh.as_ref().is_some_and(|z| z.in_place)
+	}
+
+	/// The signal the command this vproc ran in place of itself died of
+	/// ([`VprocZsh::died_of`]).
+	pub fn died_of(&self) -> Option<i32> {
+		self.zsh.as_ref().and_then(|z| z.died_of)
+	}
+
+	/// The vproc's zsh state, created on first use.
+	pub fn zsh_state(&mut self) -> &mut VprocZsh {
+		self.zsh.get_or_insert_with(Box::default)
 	}
 
 	/// zsh's current sticky emulation.
@@ -307,16 +524,18 @@ impl Vproc {
 }
 
 /// A set of trap keys ([`Vproc::own_traps`]): the pseudo-signals and the
-/// signals.
+/// signals; and whether the vproc's trap strings are still to reset
+/// ([`Self::reset_pending`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnTraps {
 	pseudo:  u8,
+	reset:   bool,
 	signals: SigSet,
 }
 
 impl OwnTraps {
 	/// The empty set.
-	pub const EMPTY: Self = Self { pseudo: 0, signals: SigSet::EMPTY };
+	pub const EMPTY: Self = Self { pseudo: 0, reset: false, signals: SigSet::EMPTY };
 
 	const fn bit(key: crate::bash::store::TrapKey) -> u8 {
 		use crate::bash::store::TrapKey;
@@ -341,9 +560,86 @@ impl OwnTraps {
 	pub const fn with(self, key: crate::bash::store::TrapKey) -> Self {
 		match key {
 			crate::bash::store::TrapKey::Signal(sig) => {
-				Self { pseudo: self.pseudo, signals: self.signals.with(sig) }
+				Self { signals: self.signals.with(sig), ..self }
 			},
-			_ => Self { pseudo: self.pseudo | Self::bit(key), signals: self.signals },
+			_ => Self { pseudo: self.pseudo | Self::bit(key), ..self },
+		}
+	}
+
+	/// The set without `key`, a pseudo-signal (a signal key is kept).
+	pub const fn without(self, key: crate::bash::store::TrapKey) -> Self {
+		Self { pseudo: self.pseudo & !Self::bit(key), ..self }
+	}
+
+	/// bash's `SUBSHELL_RESETTRAP`: a fork whose trap strings no `trap` with
+	/// arguments has reset yet. Set in a subshell, a job, a pipeline stage
+	/// and a command substitution (`execute_cmd.c`:1671, :4834,
+	/// subst.c:7266); a process substitution and the not-found hook keep
+	/// their parent's; `trap` clears it (trap.def:208). A jump out of a
+	/// `time` started while it was set reports nothing once it is clear:
+	/// bash's `time_command` skips the report when `subshell_environment`
+	/// changed under it (`execute_cmd.c`:1499).
+	pub const fn reset_pending(self) -> bool {
+		self.reset
+	}
+
+	/// The set with [`Self::reset_pending`] set to `on`.
+	pub const fn with_reset_pending(self, on: bool) -> Self {
+		Self { reset: on, ..self }
+	}
+}
+
+/// The signals of [`Vproc::async_ignored`]: `INT` and `QUIT` ignored, one
+/// bit each, and one bit more each for an ignored signal the vproc acts on
+/// itself all the same ([`Self::trapped`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AsyncIgnored(u8);
+
+impl AsyncIgnored {
+	/// `INT` and `QUIT`, as an asynchronous command starts.
+	pub const INT_QUIT: Self = Self(Self::bit(Signal::Int) | Self::bit(Signal::Quit));
+	/// Neither signal.
+	pub const NONE: Self = Self(0);
+
+	/// The bit of `sig`: none for a signal other than `INT` and `QUIT`.
+	const fn bit(sig: Signal) -> u8 {
+		match sig {
+			Signal::Int => 1,
+			Signal::Quit => 2,
+			_ => 0,
+		}
+	}
+
+	/// The [`Self::trapped`] bit of `sig`.
+	const fn trapped_bit(sig: Signal) -> u8 {
+		Self::bit(sig) << 2
+	}
+
+	/// Whether `sig` is ignored.
+	pub const fn has(self, sig: Signal) -> bool {
+		self.0 & Self::bit(sig) != 0
+	}
+
+	/// Whether the vproc acts on `sig` itself, while what it starts ignores
+	/// it (kept only while `sig` is ignored): the vproc it forked from had
+	/// named `sig` in `trap`, or had this bit itself; bash's fork keeps its
+	/// parent's own disposition (`exec::fork_async_ignored` sets it for
+	/// `INT`).
+	pub const fn trapped(self, sig: Signal) -> bool {
+		self.0 & Self::trapped_bit(sig) != 0
+	}
+
+	/// The set without `sig`, ignored or trapped.
+	pub const fn without(self, sig: Signal) -> Self {
+		Self(self.0 & !(Self::bit(sig) | Self::trapped_bit(sig)))
+	}
+
+	/// The set with `sig`, if ignored, also [`Self::trapped`].
+	pub const fn with_trapped(self, sig: Signal) -> Self {
+		if self.has(sig) {
+			Self(self.0 | Self::trapped_bit(sig))
+		} else {
+			self
 		}
 	}
 }
@@ -384,6 +680,67 @@ pub struct JobTable {
 	/// it without job control and with an empty job table. A command
 	/// substitution keeps both (it lists its parent's jobs).
 	pub subshell: bool,
+	/// Where a command or process substitution leaves this shell: which
+	/// background jobs a signal killed it reports ([`super::killed`]).
+	pub comsub:   Comsub,
+	/// The statuses of background jobs that left the table (bash's bgp
+	/// list: `delete_job`'s `bgp_add`), oldest first, at most [`BGP_MAX`]:
+	/// `wait PID` finds one once its job left the table. The root's is in
+	/// the store too ([`crate::bash::store::Key::BgPid`]). Boxed and `None`
+	/// while empty: one pointer per idle vproc.
+	#[expect(clippy::box_collection, reason = "one pointer per idle vproc; a `VecDeque` is four")]
+	pub bgp:      Option<Box<VecDeque<SavedStatus>>>,
+}
+
+/// How many statuses [`JobTable::bgp`] keeps: bash's `MAX_CHILD_MAX`, the
+/// most `js.c_childmax` takes. Past it the oldest kept goes, as bash's
+/// circular `bgpids.storage` overwrites its oldest cell.
+pub const BGP_MAX: usize = 32_768;
+
+/// A status kept for a job that left the table ([`JobTable::bgp`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedStatus {
+	/// The child vproc.
+	pub vpid:   Vpid,
+	/// The pid `$!` and `jobs -p` showed for it ([`Job::pid`]).
+	pub pid:    u32,
+	/// How it ended (128 plus the signal's number for one a signal killed).
+	pub status: i32,
+	/// Its place in the list: kept later than every smaller one (a store
+	/// image keeps the order by it).
+	pub seq:    u64,
+}
+
+/// A shell's place under a command or process substitution (bash
+/// `SUBSHELL_COMSUB` and `startup_state`), for its notices of the
+/// background jobs a signal killed ([`super::killed`]). bash's
+/// `command_substitute` and `process_substitute` set both in the
+/// substitution's process (`startup_state` to 2, as a `-c` shell's); each
+/// fork of it starts a new `subshell_environment` without the flag
+/// (`execute_in_subshell` for a `( … )`, a compound command that is a
+/// pipeline stage or runs with `&`; `execute_simple_command`'s child for a
+/// simple one) and keeps `startup_state`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Comsub {
+	/// Neither, nor a fork of one.
+	#[default]
+	No,
+	/// The substitution's own process, with what it runs without a fork
+	/// (a function, `eval`, `.`): it reports none.
+	Own,
+	/// A fork of one: it reports them, but in posix mode none, as a posix
+	/// `-c` shell does not (`startup_state` 2).
+	Fork,
+}
+
+impl Comsub {
+	/// Where a fork of a shell in `self` is.
+	pub const fn forked(self) -> Self {
+		match self {
+			Self::No => Self::No,
+			Self::Own | Self::Fork => Self::Fork,
+		}
+	}
 }
 
 /// What a job spec names (bash `get_job_spec`), without its `%`.
@@ -457,9 +814,25 @@ impl JobTable {
 			inherited: false,
 			wd,
 			os_pid: None,
+			signal: None,
+			procs: None,
+			unreaped: false,
 		});
 		self.reset_current();
 		number
+	}
+
+	/// The process of vproc `vpid` of one of the jobs ([`Job::procs`]) is
+	/// the program of OS pid `pid`.
+	pub fn proc_settled(&mut self, vpid: Vpid, pid: u32) {
+		if let Some(p) = self
+			.list
+			.iter_mut()
+			.filter_map(|j| j.procs.as_deref_mut())
+			.find_map(|procs| procs.get_mut(vpid))
+		{
+			p.os_pid = Some(pid);
+		}
 	}
 
 	/// Remove job `number` (bash `delete_job`); a removed current or
@@ -471,6 +844,15 @@ impl JobTable {
 			self.reset_current();
 		}
 		Some(job)
+	}
+
+	/// bash reaped every child that had ended ([`Job::unreaped`]): it does as
+	/// it waits for a foreground command (`wait_for`'s `waitchld` takes in
+	/// each child that ended, not only the one it waits for).
+	pub fn all_reaped(&mut self) {
+		for job in &mut self.list {
+			job.unreaped = false;
+		}
 	}
 
 	/// Remove every job `pick` selects, as [`Self::remove`] does.
@@ -485,6 +867,70 @@ impl JobTable {
 		if reset {
 			self.reset_current();
 		}
+	}
+
+	/// The status kept for child `vpid` (bash `bgp_search`).
+	pub fn bgp_search(&self, vpid: Vpid) -> Option<i32> {
+		self.bgp_saved(vpid).map(|s| s.status)
+	}
+
+	/// The entry kept for child `vpid`, the latest.
+	pub fn bgp_saved(&self, vpid: Vpid) -> Option<&SavedStatus> {
+		self
+			.bgp
+			.iter()
+			.flat_map(|list| list.iter().rev())
+			.find(|s| s.vpid == vpid)
+	}
+
+	/// The child whose kept status `pid` names (its shown pid or vpid).
+	pub fn bgp_named(&self, pid: u32) -> Option<Vpid> {
+		self
+			.bgp
+			.iter()
+			.flat_map(|list| list.iter().rev())
+			.find(|s| s.pid == pid || s.vpid.0 == pid)
+			.map(|s| s.vpid)
+	}
+
+	/// Keep `status` for child `vpid`, shown as `pid` (bash `bgp_add`), as
+	/// the latest, in place of one kept for the same child; past
+	/// [`BGP_MAX`] the oldest goes. The entry kept, and the one gone.
+	pub fn bgp_add(
+		&mut self,
+		vpid: Vpid,
+		pid: u32,
+		status: i32,
+	) -> (SavedStatus, Option<SavedStatus>) {
+		let list = self.bgp.get_or_insert_with(Box::default);
+		if let Some(i) = list.iter().position(|s| s.vpid == vpid) {
+			list.remove(i);
+		}
+		let seq = list.back().map_or(0, |s| s.seq + 1);
+		let saved = SavedStatus { vpid, pid, status, seq };
+		list.push_back(saved);
+		let gone = if list.len() > BGP_MAX {
+			list.pop_front()
+		} else {
+			None
+		};
+		(saved, gone)
+	}
+
+	/// Forget the status kept for child `vpid` (bash `bgp_delete`).
+	pub fn bgp_delete(&mut self, vpid: Vpid) -> Option<SavedStatus> {
+		let list = self.bgp.as_mut()?;
+		let i = list.iter().position(|s| s.vpid == vpid)?;
+		let gone = list.remove(i);
+		if list.is_empty() {
+			self.bgp = None;
+		}
+		gone
+	}
+
+	/// Forget every status kept (bash `bgp_clear`), returned.
+	pub fn bgp_clear(&mut self) -> VecDeque<SavedStatus> {
+		self.bgp.take().map_or_else(VecDeque::new, |list| *list)
 	}
 
 	fn state(&self, number: Option<u32>) -> Option<JobState> {
@@ -663,13 +1109,20 @@ impl LastBg {
 }
 
 /// A background job whose pid is still to be settled, kept by the kernel
-/// ([`super::Kernel::bangs`]) for the vproc that may settle it. The first
-/// command that vproc dispatches decides: the external spawned as the job's
-/// lone command (or `exec`'d, or a pipeline's last stage's) makes the job
-/// known by that program's OS pid ([`Job::os_pid`], `$!`); anything else
-/// (a builtin, a native task, a subshell, a non-`exec` external in a
-/// compound body, the vproc's end) leaves its virtual pid. Readers of the
-/// pid (`$!`, `jobs -l`/`-p`/`-x`) wait for the decision.
+/// ([`super::Kernel::bangs`]) for the vproc that may settle it. The
+/// external spawned as the job's lone command (or `exec`'d, or a
+/// pipeline's last stage's) makes the job known by that program's OS pid
+/// ([`Job::os_pid`], `$!`). Another program (or callout) the job runs,
+/// also in a command substitution, subshell or pipeline stage of its own
+/// ([`super::Kernel::bang_kin`]), keeps its virtual pid: the job waits for
+/// it, and it may wait for the shell. Builtins, loops, command
+/// substitutions and subshells decide nothing, as bash's forked child may
+/// still `exec` its program after them. The job keeps its virtual pid when
+/// it ends, when a redirection or `.` would wait on a FIFO or pipe, or
+/// once it would make a reader of the pid (`$!`, `jobs -l`/`-p`/`-x`), who
+/// waits for the decision, wait: it is stopped or waits for something
+/// outside itself, or has run a scheduler slice since the reader parked
+/// (`Shell::decide_waited_bangs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bang {
 	/// The vproc that decides: the job's own, or the subshell a callout of
@@ -712,24 +1165,44 @@ pub enum DeferPhase {
 	Resume,
 }
 
+/// The spawn of the external that gives a background job its `$!` ([`Bang`])
+/// met a program the kernel refuses as busy (`ETXTBSY`), kept by the kernel
+/// ([`super::Kernel::busy`]). bash's forked child is `$!` before its exec,
+/// and the script goes on; here a process that waits for the program itself
+/// takes its place ([`crate::bash::OnBusy::Child`]), so the spawn first
+/// fails at once ([`crate::bash::OnBusy::Fail`]) and the engine renders the
+/// report its refusal would print, for that process to print if the program
+/// stays busy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BusySpawn {
+	/// The refusal is being rendered (its probes may wait).
+	Render,
+	/// Rendered: the spawn asks for the process that waits.
+	Child(crate::bash::OnBusy),
+}
+
 impl Vproc {
 	/// The vproc a pid operand (`kill`, `wait`, `disown`) names here: a
-	/// job's or `$!`'s OS pid maps to its vproc; any other number is taken
-	/// as a virtual pid.
+	/// job's, `$!`'s or a kept status's ([`JobTable::bgp`]) OS pid maps to
+	/// its vproc; any other number is taken as a virtual pid.
 	pub fn vpid_of(&self, pid: u32) -> Vpid {
 		match self.jobs.by_pid(pid) {
 			Some(job) => job.vpid,
-			None => self.last_bg.named_by(pid).unwrap_or(Vpid(pid)),
+			None => self
+				.last_bg
+				.named_by(pid)
+				.or_else(|| self.jobs.bgp_named(pid))
+				.unwrap_or(Vpid(pid)),
 		}
 	}
 
-	/// The pid the user knows the child `v` by (`wait -p`): its job's or
-	/// `$!`'s OS pid, else its virtual pid.
+	/// The pid the user knows the child `v` by (`wait -p`): its job's,
+	/// `$!`'s or its kept status's OS pid, else its virtual pid.
 	pub fn shown_pid(&self, v: Vpid) -> u32 {
 		match self.jobs.by_vpid(v) {
 			Some(job) => job.pid(),
 			None if self.last_bg.is(v) => self.last_bg.os().unwrap_or(v.0),
-			None => v.0,
+			None => self.jobs.bgp_saved(v).map_or(v.0, |s| s.pid),
 		}
 	}
 }
@@ -738,7 +1211,7 @@ impl Vproc {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BangStage {
 	/// A simple pipeline stage or an exec-like callout's child: its external
-	/// is the program.
+	/// is the program. `eval`, `.` and `source` run their text at this stage.
 	Lone,
 	/// Only an `exec`'d external is (`{ exec cmd; } &`, a function called
 	/// as the lone command).
@@ -796,17 +1269,106 @@ impl Vproc {
 	}
 
 	/// Bash defers trapped signals while waiting for a foreground command.
+	/// Not between the commands of a `${ ;}` or `${| ;}` body that bash runs
+	/// in the shell itself (in a simple command's words, a compound
+	/// command's own redirection): bash runs a pending trap as each command
+	/// there ends (`run_pending_traps`), before a later `break` can leave the
+	/// trap nothing to run. bash expands a program's redirections, and a
+	/// `( … )`'s, in its forked child, so a trap set off there waits for
+	/// that child; this shell expands a simple command's redirections before
+	/// its name resolves, so it holds a trap from them back whatever the
+	/// name runs.
 	pub fn waiting_foreground(&self) -> bool {
+		self
+			.frames
+			.last()
+			.is_some_and(super::exec::redirected_subshell_starts)
+			|| self.frames.iter().enumerate().any(|(i, frame)| {
+				frame.scratch.as_ref().is_some_and(|scratch| {
+					!scratch.children.is_empty()
+						|| match scratch.sub {
+							Some(PendingSub::NoFork { .. }) => {
+								!self
+									.frames
+									.get(i + 1)
+									.is_some_and(|above| above.kind == FrameKind::NoFork)
+									|| scratch
+										.exec
+										.as_deref()
+										.is_some_and(|exec| exec.stage == Stage::Redirect)
+									|| super::exec::subshell_redirection(frame)
+							},
+							Some(_) => true,
+							None => false,
+						}
+						|| matches!(
+							scratch.exec.as_ref().and_then(|exec| exec.waiting),
+							Some(Awaited::Call(_) | Awaited::Task(_) | Awaited::Ext { .. })
+						)
+				})
+			})
+	}
+
+	/// Whether it waits for a forked foreground job: a subshell, a
+	/// pipeline stage, an external (bash's `wait_for` of a job, whose
+	/// `set_job_status_and_cleanup` runs the `INT` trap); not a command
+	/// substitution, which is no job, nor a builtin's callout or task.
+	pub fn waiting_for_a_fork(&self) -> bool {
 		self.frames.iter().any(|frame| {
 			frame.scratch.as_ref().is_some_and(|scratch| {
 				!scratch.children.is_empty()
-					|| scratch.sub.is_some()
 					|| matches!(
 						scratch.exec.as_ref().and_then(|exec| exec.waiting),
-						Some(Awaited::Call(_) | Awaited::Task(_) | Awaited::Ext { .. })
+						Some(Awaited::Ext { .. })
 					)
 			})
 		})
+	}
+
+	/// Whether the `wait` builtin is waiting for its jobs (bash's
+	/// `this_shell_builtin == wait_builtin` while it waits).
+	pub fn in_wait_builtin(&self) -> bool {
+		self.frames.iter().any(|frame| {
+			frame
+				.scratch
+				.as_ref()
+				.and_then(|s| s.exec.as_ref())
+				.is_some_and(|e| {
+					e.target == Some(Target::Intrinsic(crate::bash::ids::IntrinsicId::Wait))
+						&& matches!(
+							e.waiting,
+							Some(Awaited::Jobs { .. } | Awaited::AllJobs | Awaited::AnyJob { .. })
+						)
+						&& !e.wait_for.is_empty()
+				})
+		})
+	}
+
+	/// Whether bash runs with its job list frozen (`jobs_list_frozen` > 0): in
+	/// a trap it runs so ([`FrameFlags::frozen`]), or in the last stage of a
+	/// pipeline it runs in the shell (`lastpipe`, `execute_pipeline`'s
+	/// `freeze_jobs_list (1)`). No job is reported or deleted meanwhile, and
+	/// `wait -n` returns at once.
+	pub fn jobs_frozen(&self) -> bool {
+		let trap = self.trap_frames != 0
+			&& self.frames.iter().any(|f| {
+				f.flags.frozen()
+					&& matches!(f.kind, FrameKind::Script { what: ScriptKind::Trap { .. }, .. })
+			});
+		trap
+			|| (self.mode.dialect() == crate::bash::ids::Dialect::Bash
+				&& self.frames.iter().any(|f| f.kind == FrameKind::Stage))
+	}
+
+	/// Whether bash deletes no job now (`jobs_list_frozen` ≠ 0): its job list
+	/// is frozen ([`Self::jobs_frozen`]), or it runs a function substitution
+	/// (`${ …; }`, `${| …; }`: `function_substitute`'s `freeze_jobs_list
+	/// (-1)`), where jobs are still reported and marked reported. The next
+	/// cleanup outside deletes what was marked.
+	pub fn jobs_kept(&self) -> bool {
+		self.jobs_frozen()
+			|| (self.mode.dialect() == crate::bash::ids::Dialect::Bash
+				&& self.frames.iter().any(|f| f.kind == FrameKind::NoFork))
 	}
 }
 
@@ -840,6 +1402,31 @@ pub struct Run {
 	pub env:               Vec<(BString, BString)>,
 	pub started:           bool,
 	pub exit_trap_started: bool,
+	/// A host callout's subshell runs it (`nohup`, `timeout`, `xargs`,
+	/// `find -exec`): it stands for the external program the callout runs,
+	/// so its frame runs no DEBUG trap ([`FrameFlags::no_debug_trap`]).
+	pub callout:           bool,
+	/// [`Script::too_long_to_host`](super::Script::too_long_to_host).
+	pub too_long_to_host:  bool,
+	/// [`Script::refusals_to_host`](super::Script::refusals_to_host).
+	pub refusals_to_host:  bool,
+}
+
+/// Where the base frame of a child sits in bash's `parse_and_execute` levels
+/// ([`FrameFlags::parse_level`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ParseLevel {
+	/// Outside every level it starts: every frame but such a child's base.
+	#[default]
+	Outside,
+	/// A child forked inside an `eval`, `.` or trap action: bash's fork keeps
+	/// `parse_and_execute_level`, but the child's jumps go to its own top
+	/// (`execute_in_subshell`), which is no level of its own.
+	Kept,
+	/// A command or process substitution, whose text bash runs with
+	/// `parse_and_execute`: a level of its own (`command_substitute`,
+	/// `process_substitute`).
+	Substitution,
 }
 
 /// What kind of activation a frame is.
@@ -881,6 +1468,16 @@ pub enum FrameKind {
 	/// The last stage of a pipeline run in the current shell (`lastpipe`):
 	/// `SubExit` pops, and the `Spawn` op collects its status.
 	Stage,
+	/// The body of a bash `$(< file)` run in the current shell (bash
+	/// `optimize_cat_file`): its `< file` reads the file into `capture`,
+	/// the substitution's own buffer, and leaves the shell's fds alone;
+	/// `SubExit` pops.
+	Cat {
+		/// The substitution's buffer. The frames image keeps it by its memory
+		/// object (`FrameImage::capture`), not here.
+		#[serde(skip)]
+		capture: crate::bash::mem::Capture,
+	},
 	/// The base frame of a job the shell suspended
 	/// ([`super::jobctl::suspend`]): a subshell frame that also ends its
 	/// vproc when its pc reaches `stop_at` (the end of the top-level
@@ -901,6 +1498,10 @@ pub struct ScriptAux {
 	/// text is parsed before any of it runs, so every command parses with
 	/// the features and aliases of the first.
 	pub parse:   Option<ParseSnapshot>,
+	/// The text is a command a builtin built (`jobs -x`), which bash runs
+	/// with `execute_command`: no line of it is read as input, and none
+	/// reports a job ([`super::killed::line_read`]).
+	pub no_line: bool,
 }
 
 /// The parse context a zsh string keeps for all its commands
@@ -929,13 +1530,23 @@ pub enum ScriptKind {
 	Hook,
 	/// A trap action, restoring the interrupted status when it finishes.
 	Trap {
-		key:           crate::bash::store::TrapKey,
-		status:        i32,
-		cancel:        Option<i32>,
-		return_target: Option<usize>,
-		/// An ERR trap run by `set -e`: the shell exits with `status` when
-		/// the trap ends.
-		exit:          bool,
+		key:               crate::bash::store::TrapKey,
+		status:            i32,
+		cancel:            Option<i32>,
+		return_target:     Option<usize>,
+		/// An ERR trap run by `set -e`, or an EXIT trap `exit_shell`
+		/// started: the shell exits with `status` when the trap ends.
+		exit:              bool,
+		/// zsh: the `TRAPNAL` function this frame called ended by `return`
+		/// (zsh's `trapreturn`). Only such a non-zero status ends the
+		/// interrupted code; a function that falls off its end with one
+		/// does not.
+		returned:          bool,
+		/// An EXIT trap started after `set -e` left a function where bash's
+		/// `reset_local_contexts` ran first (the `-c` string's or an `eval`'s
+		/// `parse_and_execute`, a script's `reader_loop` outside posix
+		/// mode): its jumps see no function context until it calls one.
+		outside_functions: bool,
 	},
 	/// Shell code a builtin runs as zsh's `execode`/`execstring` do with
 	/// a context name (`zstyle -e` values, `zregexparse` guards and
@@ -981,6 +1592,98 @@ impl FrameKind {
 	}
 }
 
+/// Bits of a [`Frame`] that only a vproc's base frame, a run's first frame
+/// or a trap action's frame sets, in one byte ([`Frame::flags`]): three
+/// flags and a [`ParseLevel`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameFlags(u8);
+
+impl FrameFlags {
+	const COMMAND_LOOP: u8 = 1;
+	const FROZEN: u8 = 0b1_0000;
+	const NO_DEBUG_TRAP: u8 = 2;
+	/// The two bits of [`Self::parse_level`].
+	const PARSE_LEVEL: u8 = 0b1100;
+	const PARSE_LEVEL_SHIFT: u32 = 2;
+
+	/// A trap action's frame ([`ScriptKind::Trap`]) that bash runs with the
+	/// job list frozen (`jobs_list_frozen`): a `CHLD` trap the `wait`
+	/// builtin runs, an `INT` trap its wait for a forked foreground command
+	/// runs. Nothing reports a job while it runs ([`super::killed`]). A bit
+	/// here rather than a field of [`ScriptKind::Trap`], whose fifth
+	/// one-byte field would make [`FrameKind`], and `Frame`, 8 B larger.
+	#[must_use]
+	pub const fn frozen(self) -> bool {
+		self.0 & Self::FROZEN != 0
+	}
+
+	/// Sets [`Self::frozen`].
+	pub const fn set_frozen(&mut self, on: bool) {
+		self.set(Self::FROZEN, on);
+	}
+
+	/// The base frame of a fork: a fatal error in it, run as a forked
+	/// simple command, reaches bash's command loop when its forking
+	/// shell's would have when it forked (bash's fork copies `top_level`).
+	/// Set from [`super::exec::fatal_reaches_command_loop`] of the forking
+	/// shell and read there.
+	#[must_use]
+	pub const fn command_loop(self) -> bool {
+		self.0 & Self::COMMAND_LOOP != 0
+	}
+
+	/// The base frame of a vproc that runs no DEBUG trap and keeps
+	/// `BASH_COMMAND`: a command or process substitution (bash's or zsh's) a
+	/// DEBUG trap action started (or one such substitution started), as
+	/// bash's and zsh's, so a trap that substitutes does not run itself again
+	/// without end (a subshell it starts runs the trap again, as bash's
+	/// does); and a host callout's subshell ([`Run::callout`]), which stands
+	/// for an external program.
+	#[must_use]
+	pub const fn no_debug_trap(self) -> bool {
+		self.0 & Self::NO_DEBUG_TRAP != 0
+	}
+
+	/// Sets [`Self::command_loop`].
+	pub const fn set_command_loop(&mut self, on: bool) {
+		self.set(Self::COMMAND_LOOP, on);
+	}
+
+	/// Sets [`Self::no_debug_trap`].
+	pub const fn set_no_debug_trap(&mut self, on: bool) {
+		self.set(Self::NO_DEBUG_TRAP, on);
+	}
+
+	/// Where the base frame of a child sits in bash's `parse_and_execute`
+	/// levels; every other frame is outside them.
+	#[must_use]
+	pub const fn parse_level(self) -> ParseLevel {
+		match (self.0 & Self::PARSE_LEVEL) >> Self::PARSE_LEVEL_SHIFT {
+			0 => ParseLevel::Outside,
+			1 => ParseLevel::Kept,
+			_ => ParseLevel::Substitution,
+		}
+	}
+
+	/// Sets [`Self::parse_level`].
+	pub const fn set_parse_level(&mut self, level: ParseLevel) {
+		let bits: u8 = match level {
+			ParseLevel::Outside => 0,
+			ParseLevel::Kept => 1,
+			ParseLevel::Substitution => 2,
+		};
+		self.0 = (self.0 & !Self::PARSE_LEVEL) | (bits << Self::PARSE_LEVEL_SHIFT);
+	}
+
+	const fn set(&mut self, bit: u8, on: bool) {
+		if on {
+			self.0 |= bit;
+		} else {
+			self.0 &= !bit;
+		}
+	}
+}
+
 /// One activation: a unit, a pc and its loop, case, time and redirection
 /// stacks.
 pub struct Frame {
@@ -996,14 +1699,15 @@ pub struct Frame {
 	/// `time` starts.
 	pub times:             Vec<TimeMark>,
 	/// fds saved by `Redir` ops, innermost last.
-	pub redirs:            Vec<Vec<Saved>>,
+	pub redirs:            Vec<Saves>,
 	/// Scratch of the op at `pc` while it is parked or calling.
 	pub scratch:           Option<Box<Scratch>>,
 	/// Lines subtracted from diagnostic line numbers: bash numbers a
 	/// command substitution by re-parsing its text from the line of the
 	/// command that runs it, so its first command reports that line.
 	pub line_shift:        u32,
-	/// Exec op whose DEBUG trap has already run.
+	/// Exec op whose DEBUG trap has already run (for a `Spawn`, see
+	/// [`super::exec::SPAWN_DEBUG`]).
 	pub debug_pc:          Option<u32>,
 	/// Pseudo-traps installed in this function rather than inherited.
 	pub debug_trap_local:  bool,
@@ -1022,10 +1726,17 @@ pub struct Frame {
 	/// `set -e` is ignored: an `if`/`while`/`until` condition, a `&&`/`||`
 	/// list except its last command, a `!` pipeline.
 	pub ignore_errexit:    bool,
-	/// The base frame of a `( … )` child: the line bash reports for errors
-	/// of the compound commands it runs directly (the subshell's last line,
-	/// where bash's parser recorded it).
-	pub subshell_line:     Option<u32>,
+	/// Bits of a base frame ([`FrameFlags`]). One byte: it takes the padding
+	/// byte after `Frame`'s fields smaller than 8 B (two `u32`s, two
+	/// `Option<u32>`s and seven `bool`s: 31 B), so `Frame` keeps its size.
+	pub flags:             FrameFlags,
+	/// The base frame of a child vproc: bash's `line_number` as it forked
+	/// the process, which the process names for what it waits for
+	/// ([`super::killed::wait_line`]): the last line of a `( … )`, where
+	/// bash's parser recorded it (`Subshell->line`; also the line of errors
+	/// of the compound commands a `( … )` runs directly), else the line its
+	/// parent had reached.
+	pub fork_line:         Option<u32>,
 	/// A function frame: the getopts state at the call, put back on return
 	/// when the function made `OPTIND` local (bash
 	/// `sh_getopt_save_istate`/`sh_getopt_restore_istate`). `None` is the
@@ -1055,7 +1766,8 @@ impl Frame {
 			debug_errexit: false,
 			err_reported: false,
 			ignore_errexit: false,
-			subshell_line: None,
+			flags: FrameFlags(0),
+			fork_line: None,
 			getopts: None,
 		}
 	}
@@ -1066,17 +1778,37 @@ impl Frame {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimeMark {
 	/// [`crate::bash::host::Host::now_ns`].
-	pub real: u64,
+	pub real:        u64,
 	/// User CPU time of the shell and its waited-for children.
-	pub user: u64,
+	pub user:        u64,
 	/// System CPU time of the shell and its waited-for children.
-	pub sys:  u64,
+	pub sys:         u64,
+	/// The vproc's [`OwnTraps::reset_pending`] when the `time` started: a
+	/// jump out reports it only while that is unchanged.
+	pub reset_traps: bool,
 }
 
 /// An fd slot saved by a redirection, restored when it ends.
 pub struct Saved {
 	pub fd:   i32,
 	pub prev: Option<FdRef>,
+}
+
+/// What one redirection list left for its end to undo ([`Frame::redirs`]):
+/// the fd slots it saved, and the `{var}`s a bash `( … )`'s own list made,
+/// which bash makes in the subshell's fork: the shell forgets them once
+/// that fork is made (the `Spawn` after it), `None` everywhere else.
+#[derive(Default)]
+pub struct Saves {
+	pub fds:  Vec<Saved>,
+	#[expect(clippy::box_collection, reason = "moved whole from `ScratchIo::var_fds`")]
+	pub vars: Option<Box<Vec<VarFd>>>,
+}
+
+impl From<Vec<Saved>> for Saves {
+	fn from(fds: Vec<Saved>) -> Self {
+		Self { fds, vars: None }
+	}
 }
 
 /// A loop record (`break`/`continue` targets, the loop's status).
@@ -1159,10 +1891,43 @@ pub enum TryEnd {
 /// Bytes still to be written to an fd.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingWrite {
-	pub fd:    i32,
-	pub bytes: BString,
-	pub off:   usize,
+	pub fd:     i32,
+	pub bytes:  BString,
+	pub off:    usize,
+	/// Where the bytes handed off so far went ([`HandedOff`]).
+	#[serde(skip)]
+	pub handed: HandedOff,
 }
+
+impl PendingWrite {
+	/// `bytes` for fd `fd`, nothing written yet.
+	pub fn new(fd: i32, bytes: BString) -> Self {
+		Self { fd, bytes, off: 0, handed: HandedOff::default() }
+	}
+}
+
+/// Where a [`PendingWrite`]'s bytes went once handed off: the object that
+/// took them, and the [`Mark`](crate::bash::Mark) of the chunk its writer
+/// thread took last ([`crate::bash::File::poll_write_marked`]). The writer
+/// settles that chunk before it hands the next one to the same object, so
+/// it stops at its first failed chunk and holds one mark at most; the entry
+/// is done once its last chunk has settled. The fd may name another object
+/// by then (a redirection restored in between), and another writer on the
+/// same object may have chunks of its own in flight. Live state of one host
+/// file: not saved, and not part of the entry's value.
+#[derive(Clone, Debug, Default)]
+pub struct HandedOff {
+	pub file: Option<crate::bash::FdRef>,
+	pub mark: Option<crate::bash::Mark>,
+}
+
+impl PartialEq for HandedOff {
+	fn eq(&self, _: &Self) -> bool {
+		true
+	}
+}
+
+impl Eq for HandedOff {}
 
 /// One logged expansion step (see `expand`): replaying the log reproduces
 /// an expansion that parked on a command substitution without repeating
@@ -1187,6 +1952,31 @@ pub enum Atom {
 	/// assigns again as it replays, so it sees the first pass's state at
 	/// every point.
 	Wrote { name: BString, old: Box<Self>, new: Option<BString> },
+	/// The binding of `name` at `level` an argument of a declaration
+	/// builtin (`declare`, `typeset`, `local`, `export`, `readonly`) was
+	/// about to change, as it was on the builtin's first run (`old`: its
+	/// value, `None` when unset; `bound`: whether the place an assignment at
+	/// `level` lands had the name at all). A run again after a later
+	/// argument's `$(…)` parked it puts the binding back before the
+	/// argument is redone, so each argument applies once (`declare x+=1
+	/// a='($(echo 2))'`); a binding the first run did not have is removed,
+	/// not left declared but unset, so a function's `local x` refused over
+	/// a readonly global `x` is refused again.
+	Bound { name: BString, level: Level, old: Option<Var>, bound: bool },
+	/// No binding to put back at this point of a declaration builtin's
+	/// replay log: on its first run the argument had none there (its name
+	/// is no name reference, no temporary binds it). A run again keeps
+	/// that, because the argument's own effect changes what a run again
+	/// would find (`local r` shadows the global reference `r` whose target
+	/// the first run kept), and a run that logged nothing here would read
+	/// the next point's atom
+	/// ([`Ctx::rollback_point_once`](super::builtins::Ctx::rollback_point_once)).
+	Unbound,
+	/// The results, in order, of the arithmetic an argument of a builtin
+	/// evaluated on its first run (`declare -i y=w++`, `unset 'c[w++]'`): a
+	/// run again takes them and evaluates nothing, so the arithmetic's own
+	/// assignments and `RANDOM` draws happen once.
+	Arith(Vec<i64>),
 }
 
 /// Per-op scratch: expansion replay logs, staged progress and transient
@@ -1207,8 +1997,10 @@ pub struct Scratch {
 	pub live:        Live,
 	/// Children of a `Spawn` op, with their statuses as they exit.
 	pub children:    Vec<(Vpid, Option<i32>)>,
-	/// A `Spawn` running its last stage in this shell (`lastpipe`).
-	pub inline:      Option<InlineStage>,
+	/// A pipeline `Spawn`'s own progress ([`PipelineWait`]), created on
+	/// first use ([`Self::pipeline()`]) and kept, cleared, by
+	/// [`Self::recycle`]: one pointer, most ops have none.
+	pub pipeline:    Option<Box<PipelineWait>>,
 	/// A finished `Exec`'s state kept so the next command reuses its
 	/// allocations; never serialized.
 	pub spare_exec:  Option<Box<ExecState>>,
@@ -1222,7 +2014,7 @@ impl Scratch {
 	/// Clear for the next op, keeping allocations: a finished `Exec`'s
 	/// state becomes the spare.
 	pub fn recycle(&mut self) {
-		let Self { logs, sub, exec, io, live, children, inline, spare_exec, spare_words: _ } = self;
+		let Self { logs, sub, exec, io, live, children, pipeline, spare_exec, spare_words: _ } = self;
 		for log in logs {
 			log.clear();
 		}
@@ -1241,7 +2033,31 @@ impl Scratch {
 			*live = Live::None;
 		}
 		children.clear();
-		*inline = None;
+		if let Some(pipeline) = pipeline {
+			pipeline.inline = None;
+			pipeline.procs.list.clear();
+			pipeline.procs.pipefail = false;
+		}
+	}
+
+	/// A pipeline `Spawn`'s progress, created on first use.
+	pub fn pipeline(&mut self) -> &mut PipelineWait {
+		self.pipeline.get_or_insert_with(Box::default)
+	}
+
+	/// The last stage of a `Spawn`'s pipeline running in this shell
+	/// (`lastpipe`), if any ([`PipelineWait::inline`]).
+	pub fn inline(&self) -> Option<InlineStage> {
+		self.pipeline.as_ref().and_then(|p| p.inline)
+	}
+
+	/// The process of vproc `vpid` of the pipeline the `Spawn` waits for
+	/// ([`PipelineWait::procs`]).
+	pub fn process_mut(&mut self, vpid: Vpid) -> Option<&mut JobProc> {
+		self
+			.pipeline
+			.as_deref_mut()
+			.and_then(|p| p.procs.get_mut(vpid))
 	}
 
 	/// The op's I/O progress, created on first use (the first redirection,
@@ -1265,6 +2081,20 @@ impl Scratch {
 	}
 }
 
+/// What a pipeline `Spawn` keeps beside its children ([`Scratch::pipeline`]).
+#[derive(Default)]
+pub struct PipelineWait {
+	/// Its last stage running in this shell (`lastpipe`).
+	pub inline: Option<InlineStage>,
+	/// Its processes, when the shell waits for it (bash's foreground job's
+	/// `PROCESS` list), each with how it ended as it is reaped, and the
+	/// `pipefail` it ended under: the notice of one a signal killed names
+	/// them ([`super::killed::pipeline_ended`]). None under `lastpipe`, nor
+	/// for the pipeline that is a background job's command (that job's,
+	/// [`Job::procs`]).
+	pub procs:  JobProcs,
+}
+
 /// The I/O progress of an op: redirections, the fds they saved, file
 /// probes, PATH search, fd reads and pathname-expansion walks. Most ops need
 /// none of it (an idle background job's parked `Exec` neither), so a
@@ -1282,8 +2112,9 @@ pub struct ScratchIo {
 	/// The probe whose fs operation is in flight (`Scratch::live`), with its
 	/// partial progress.
 	pub probing: Option<Probe>,
-	/// PATH search of the probe in flight.
-	pub search:  Option<PathSearch>,
+	/// PATH search of the probe in flight (boxed: the size guard below,
+	/// and few ops search).
+	pub search:  Option<Box<PathSearch>>,
 	/// Bytes read so far by an `Input`/`Read` probe.
 	pub input:   Vec<u8>,
 	/// The pathname-expansion walk of the `Glob` probe in flight.
@@ -1291,12 +2122,19 @@ pub struct ScratchIo {
 	/// The zsh part ([`ScratchZsh`]), created by zsh code on first use
 	/// ([`Self::zsh()`]): a bash op's progress neither carries nor clears it.
 	pub zsh:     Option<Box<ScratchZsh>>,
+	/// The `{var}` redirections a bash `( … )`'s own `Redir` op made so far
+	/// (a simple command's are [`ExecState::var_fds`]), which bash makes in
+	/// the subshell's fork: when they fail the shell forgets them at once
+	/// ([`super::redir::forget_var_fds`]), else after the fork
+	/// ([`Saves::vars`]). No other op takes one. Boxed: few ops have one.
+	#[expect(clippy::box_collection, reason = "8 B where a Vec is 24: the size guard below")]
+	pub var_fds: Option<Box<Vec<VarFd>>>,
 }
 
 impl ScratchIo {
 	/// Clear for the next op, keeping the vectors' allocations.
 	fn clear(&mut self) {
-		let Self { redir, saved, probes, probing, search, input, walk, zsh } = self;
+		let Self { redir, saved, probes, probing, search, input, walk, zsh, var_fds } = self;
 		*redir = RedirProgress::default();
 		saved.clear();
 		probes.clear();
@@ -1307,6 +2145,7 @@ impl ScratchIo {
 		if let Some(z) = zsh {
 			z.clear();
 		}
+		*var_fds = None;
 	}
 
 	/// The op's zsh I/O progress, created on first use.
@@ -1567,8 +2406,9 @@ pub struct ExecState {
 	pub scoped:      bool,
 	/// Control transfer to perform once the output is written.
 	pub control:     Option<Transfer>,
-	/// `Task::checkpoint` bytes taken at externalize.
-	pub checkpoint:  Option<Vec<u8>>,
+	/// `Task::checkpoint` bytes taken at externalize (a boxed slice: the
+	/// size guard below counts every byte of this state).
+	pub checkpoint:  Option<Box<[u8]>>,
 	/// Command output still to be written.
 	pub writes:      VecDeque<PendingWrite>,
 	pub status:      i32,
@@ -1583,11 +2423,104 @@ pub struct ExecState {
 	/// Run through `command`: a special builtin's failure does not end a
 	/// posix shell.
 	pub via_command: bool,
+	/// The prefix the command's words start with, as bash's
+	/// `execute_simple_command` and `execute_builtin` read it: the outer
+	/// one, not the last (`command builtin export` is `command`'s).
+	pub prefix:      Prefix,
 	/// The awaited frame was pushed by the builtin, which runs again when
 	/// it returns ([`Control::Resume`](super::builtins::Control::Resume)).
 	pub resume:      bool,
 	/// Times the builtin ran again after a frame it pushed returned.
 	pub resumed:     u32,
+	/// A forked pipeline element's builtin or function was put one
+	/// subshell level down ([`super::exec::raise_element_level`]), once.
+	#[serde(default)]
+	pub raised:      bool,
+	/// The `{var}` redirections made so far of a command bash makes them for
+	/// in its fork (an external, a name not found, a null command that
+	/// forks): neither the fd nor the value reaches the shell, which forgets
+	/// them when they fail or when the command ends
+	/// ([`super::redir::forget_var_fds`]). No other command takes one.
+	/// Boxed: few commands have one.
+	#[expect(
+		clippy::box_collection,
+		reason = "8 B where a Vec is 24: the size guard below counts every byte"
+	)]
+	pub var_fds:     Option<Box<Vec<VarFd>>>,
+	/// bash's notice of the command a signal killed, written to the shell's
+	/// own standard error once the command's redirections are undone
+	/// ([`super::killed`]).
+	#[serde(default)]
+	pub notice:      Option<Box<BString>>,
+	/// Whether the external runs without a fork of its own ([`NoFork`]),
+	/// decided as it starts.
+	#[serde(default)]
+	pub no_fork:     NoFork,
+}
+
+/// How bash runs an `Exec`'s external without a fork of its own
+/// ([`ExecState::no_fork`]): two flags in one byte, which takes the one
+/// byte of padding [`ExecState`] has under its size bound (two `bool`s made
+/// it 8 B larger).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoFork(u8);
+
+impl NoFork {
+	const IN_PLACE: u8 = 1;
+	const SUBSHELL_EXEC: u8 = 2;
+
+	/// The flags `in_place` and `subshell_exec` give ([`Self::in_place`],
+	/// [`Self::subshell_exec`]).
+	#[must_use]
+	pub const fn new(in_place: bool, subshell_exec: bool) -> Self {
+		let mut bits = 0;
+		if in_place {
+			bits |= Self::IN_PLACE;
+		}
+		if subshell_exec {
+			bits |= Self::SUBSHELL_EXEC;
+		}
+		Self(bits)
+	}
+
+	/// The external runs in place of the shell: the last command of a `-c`
+	/// string the real shell runs without a fork ([`super::killed::in_place`]).
+	/// A signal sent to the shell is the program's then, as for `exec`.
+	#[must_use]
+	pub const fn in_place(self) -> bool {
+		self.0 & Self::IN_PLACE != 0
+	}
+
+	/// bash runs this external with `exec` in the subshell's, job's or
+	/// stage's own process ([`super::killed::subshell_exec`]): its end is
+	/// the process's ([`super::transparent`]).
+	#[must_use]
+	pub const fn subshell_exec(self) -> bool {
+		self.0 & Self::SUBSHELL_EXEC != 0
+	}
+}
+
+/// A `{var}` redirection bash makes in a fork (a command bash forks for, a
+/// `( … )`'s own): the fd, and the variable's name and declared binding
+/// before it took the fd (`None`: unbound).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VarFd {
+	pub fd:    i32,
+	pub name:  BString,
+	pub prior: Option<crate::bash::store::Var>,
+}
+
+/// The prefix word a simple command starts with ([`ExecState::prefix`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Prefix {
+	/// No prefix: the command word itself.
+	#[default]
+	None,
+	/// `command` (bash's `CMD_COMMAND_BUILTIN`, every leading one).
+	Command,
+	/// `builtin`: bash runs `builtin_builtin`, which runs the builtin it
+	/// names.
+	Builtin,
 }
 
 /// Options of `exec [-cl] [-a name] command`.
@@ -1609,7 +2542,9 @@ pub enum Transfer {
 		n:    u32,
 		cont: bool,
 	},
-	Exit(i32),
+	/// The shell exits with this status by this jump (it decides what the
+	/// `time`s the jump leaves report).
+	Exit(i32, super::exec::Jump),
 	/// The rest of the line is abandoned with this status (a `-c` string
 	/// whole).
 	DiscardAll(i32),
@@ -1643,6 +2578,10 @@ pub enum Stage {
 	Output,
 	/// Report and finish.
 	Finish,
+	/// The redirections of a command bash forks for failed (its `status` is
+	/// the fork's): resolve the name, as bash does in the shell before it
+	/// forks (hashing it), then finish; the command runs no further.
+	FailedLookup,
 }
 
 /// What a command name resolved to.
@@ -1752,8 +2691,13 @@ pub enum Awaited {
 	},
 	/// Every background child (`wait` without operands); the status is 0.
 	AllJobs,
-	/// The first of the children to finish (`wait -n`); its status.
-	AnyJob,
+	/// The first of the children to finish (`wait -n`); its status. Once it
+	/// waited, `waited` is how many of them had finished then: when one
+	/// more did, bash's second pass takes any finished job, a reported one
+	/// too (`wait_for_any_job`).
+	AnyJob {
+		waited: Option<u32>,
+	},
 }
 
 /// Transient handles; never serialized.
@@ -1770,6 +2714,9 @@ pub enum Live {
 	Open(Box<dyn FsPending<Box<dyn crate::bash::fs::File>>>),
 	/// The opened file of a `Read` probe.
 	File(Box<dyn crate::bash::fs::File>),
+	/// A history file write with a chunk handed off but not settled yet.
+	/// Boxed only when a marked write actually waits, not for regular files.
+	HistWrite(Box<super::builtins::history::io::WriteState>),
 	Task(Box<dyn Task>),
 	Ext(Box<dyn ExtProc>),
 	/// [`Host::spawn`](crate::bash::Host::spawn) of the external of a
@@ -1815,13 +2762,14 @@ impl Live {
 			Self::Fd(live) => live.is_idempotent(),
 			Self::Fs(live) => live.idempotent,
 			Self::File(file) => file.kind() == crate::bash::fs::FileKind::Regular,
-			// Network traffic is not asked twice.
+			// A handed-off write and network traffic are not asked twice.
 			Self::Task(_)
 			| Self::Ext(_)
 			| Self::Timer(_)
 			| Self::ReadDeadline(_)
 			| Self::ReadTimer(_)
 			| Self::Zftp(_)
+			| Self::HistWrite(_)
 			| Self::None => false,
 		}
 	}
@@ -1838,11 +2786,21 @@ impl Live {
 // most 8 B to that, still under 2,048. The resumable `mapfile -C` counter
 // (`ExecState::resumed`, 368 → 376 B): the bench measured 1,832 B per idle
 // vproc with both. The line editor's boxed state (`Vproc::zle`, 8 B) brings
-// that to at most 1,840 B.
-const _: () = assert!(size_of::<Vproc>() <= 672, "Vproc grew (idle vproc ≤ 2 KiB)");
+// that to at most 1,840 B. The forking shell's loop count
+// (`Vproc::outer_loops`) is a `u16` beside a `u16` `Vproc::trap_frames`,
+// in the 4 bytes `trap_frames` had; a `break` waiting in `${ }`
+// (`Vproc::pending_break`, boxed, 8 B) brings it to at most 1,848 B, and
+// bash's kept statuses (`JobTable::bgp`, one pointer, `None` while empty)
+// to at most 1,856 B. bash's pending notice of a killed command
+// (`ExecState::notice`, 8 B) and bash's asynchronous ignore of `INT` and
+// `QUIT` (`Vproc::async_ignored`, one byte, in place of a store record in
+// each background vproc's image: the bench, a debug build, measured 2,458
+// → 1,879 B per idle vproc for that move alone) fit the bounds below with
+// the rest; the idle bench gives the figure for the whole.
+const _: () = assert!(size_of::<Vproc>() <= 688, "Vproc grew (idle vproc ≤ 2 KiB)");
 const _: () = assert!(size_of::<Frame>() <= 256, "Frame grew (idle vproc ≤ 2 KiB)");
 const _: () = assert!(size_of::<Scratch>() <= 216, "Scratch grew (idle vproc ≤ 2 KiB)");
-const _: () = assert!(size_of::<ExecState>() <= 376, "ExecState grew (idle vproc ≤ 2 KiB)");
+const _: () = assert!(size_of::<ExecState>() <= 384, "ExecState grew (idle vproc ≤ 2 KiB)");
 // An op that redirects or probes keeps a `ScratchIo` (cleared per op): its
 // zsh-only progress lives in the boxed `ScratchZsh` (zsh support grew it by one
 // pointer only; `RedirProgress` not at all).
@@ -1861,4 +2819,33 @@ pub const fn vproc_layout() -> [(&'static str, usize); 5] {
 		("ScratchIo", size_of::<ScratchIo>()),
 		("ExecState", size_of::<ExecState>()),
 	]
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{BGP_MAX, JobTable};
+	use crate::bash::ids::Vpid;
+
+	// Failure mode: past `BGP_MAX` the status of the smallest vproc number
+	// went, not the oldest kept (bash's circular `bgpids.storage` overwrites
+	// its oldest cell).
+	#[test]
+	fn the_oldest_kept_status_goes_first() {
+		let mut jobs = JobTable::default();
+		// Kept largest vproc first: the oldest kept has the largest number.
+		let top = u32::try_from(BGP_MAX).expect("BGP_MAX fits u32") + 100;
+		for n in 0..u32::try_from(BGP_MAX).expect("BGP_MAX fits u32") {
+			assert_eq!(jobs.bgp_add(Vpid(top - n), top - n, 1).1, None);
+		}
+		let (_, gone) = jobs.bgp_add(Vpid(1), 1, 2);
+		assert_eq!(gone.map(|s| s.vpid), Some(Vpid(top)), "the oldest kept goes");
+		assert_eq!(jobs.bgp_search(Vpid(top)), None);
+		assert_eq!(jobs.bgp_search(Vpid(1)), Some(2));
+		// Kept again, a status is the latest: the next to go is the one after.
+		assert_eq!(jobs.bgp_add(Vpid(top - 1), top - 1, 3).1, None);
+		let (_, gone) = jobs.bgp_add(Vpid(2), 2, 4);
+		assert_eq!(gone.map(|s| s.vpid), Some(Vpid(top - 2)));
+		assert_eq!(jobs.bgp_search(Vpid(top - 1)), Some(3));
+		assert_eq!(jobs.bgp.as_ref().map_or(0, |list| list.len()), BGP_MAX);
+	}
 }

@@ -17,7 +17,7 @@ import type {
 } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { withEnv } from "./helpers";
+import { withEnv, withOfficialVendorEndpoints } from "./helpers";
 
 type Body = Record<string, unknown>;
 type Options = OpenAIResponsesOptions & SimpleStreamOptions;
@@ -113,6 +113,8 @@ async function capture(
 afterEach(() => {
 	vi.restoreAllMocks();
 });
+
+withOfficialVendorEndpoints();
 
 describe("OpenAI Responses explicit prompt cache policy", () => {
 	const historicalContext: Context = {
@@ -327,6 +329,27 @@ describe("openai-responses cache affinity", () => {
 		expect(headers.get("session-id")).toBe(routingId);
 		expect(headers.get("x-client-request-id")).toBe(routingId);
 		expect(body.prompt_cache_key).toBe(cacheKey);
+	});
+
+	it("routes a side request by its parent while keeping its own request id", async () => {
+		const { headers, body } = await capture({
+			sessionId: "main-session:side:1",
+			parentSessionId: "main-session",
+		});
+
+		expect(headers.get("session-id")).toBe("main-session");
+		expect(headers.get("thread-id")).toBe("main-session");
+		expect(headers.get("x-client-request-id")).toBe("main-session:side:1");
+		expect(body.prompt_cache_key).toBe("main-session");
+	});
+
+	it("sets an OpenRouter side request's body session_id from its parent", async () => {
+		const { body } = await capture(
+			{ sessionId: "workflow-123:side:1", parentSessionId: "workflow-123" },
+			{ model: openRouterModel },
+		);
+
+		expect(body.session_id).toBe("workflow-123");
 	});
 
 	it("forwards textVerbosity through streamSimple to the text config", async () => {

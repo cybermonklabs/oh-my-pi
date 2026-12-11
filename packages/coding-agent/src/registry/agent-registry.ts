@@ -9,10 +9,12 @@
  * revival) and are only removed on explicit release/teardown.
  */
 
+import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { MCPToolGrant } from "../mcp/manager";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import type { AiuTotals } from "../session/aiu-billing";
+import type { SessionStorage } from "../session/session-storage";
 import { AgentAwaits, type AgentAwaitsApi } from "./agent-awaits";
 import { oneLineLabel } from "../task/task-details";
 import { type AgentMetricsSummary, type AgentStatus, MAIN_AGENT_ID } from "./agent-hub-types";
@@ -42,6 +44,12 @@ export interface AgentRunLifecycle {
 	acceptedAt?: number;
 	/** When the ref last left `running` for a terminal status. */
 	terminalAt?: number;
+	/**
+	 * When the run's drive ended, with or without a result (a failure, an
+	 * aborted run kept for resuming): the run takes no further turn of its own,
+	 * though its cleanup may still hold the session until its terminal frame.
+	 */
+	endedAt?: number;
 }
 
 /** Historical identity and telemetry that remain available after the live session is disposed. */
@@ -59,7 +67,10 @@ export interface AgentHistorySummary {
 	readOnly?: boolean;
 	/** Id of the main session whose subagent tree this agent belongs to, recorded at spawn or restore. */
 	rootSessionId?: string;
-	/** Durable task output artifact, when the executor wrote one. */
+	/**
+	 * Durable task output artifact, when the executor wrote one. A record of a session file `<directory>/<id>.jsonl`
+	 * keeps the one beside it (`<directory>/<id>.md`) as a getter that derives it ({@link historyAsKept}).
+	 */
 	outputPath?: string;
 	/** Captured isolated-worktree patch, when patch capture succeeded. */
 	patchPath?: string;
@@ -86,9 +97,19 @@ export interface AgentRef {
 	parentId?: string;
 	/** Identity of the live spawner, independent of its registry name. */
 	parentSessionKey?: string;
+	/**
+	 * The ids above this agent, nearest first, as its registry knew them when it minted this ref; an
+	 * agent in between that is unregistered since (a one-shot subagent that ended) stays in them. Absent
+	 * on a ref no registry minted. Read them through {@link agentAncestors}.
+	 */
+	readonly ancestors?: readonly string[];
 	status: AgentStatus;
 	/** Null exactly when parked/aborted. */
 	session: AgentSessionHandle | null;
+	/**
+	 * The agent's transcript. A ref a registry minted keeps one of the form `<directory>/<id>.jsonl` as an accessor that
+	 * derives it from its id and a directory it shares with the other refs there ({@link keptSessionFile}).
+	 */
 	sessionFile: string | null;
 	createdAt: number;
 	lastActivity: number;
@@ -102,11 +123,144 @@ export interface AgentRef {
 
 export type AgentRefExpectation = AgentRef | AgentSessionHandle;
 
-const kMintedRef = Symbol("agent-registry.ref");
+/** The extension of a subagent's transcript, `<artifacts dir>/<id>.jsonl`. */
+export const SESSION_FILE_EXTENSION = ".jsonl";
+/** The extension of the output artifact the executor writes beside it, `<artifacts dir>/<id>.md`. */
+export const OUTPUT_FILE_EXTENSION = ".md";
+
+/**
+ * A directory minted refs' session files are in, as the prefix (the directory and its separator) of each such file,
+ * `<prefix><id>.jsonl`: one object for each directory a ref names, which every ref there shares
+ * ({@link sessionFileDirectory}).
+ */
+class SessionFileDirectory {
+	constructor(readonly prefix: string) {}
+
+	/** The path of the file `<id><extension>` in this directory. */
+	fileOf(id: string, extension: string): string {
+		return `${this.prefix}${id}${extension}`;
+	}
+}
+
+/** The {@link SessionFileDirectory} of each prefix a live ref names; an entry goes once no ref holds it. */
+const sessionFileDirectories = new Map<string, WeakRef<SessionFileDirectory>>();
+const sessionFileDirectoryFinalizer = new FinalizationRegistry<string>(prefix => {
+	if (!sessionFileDirectories.get(prefix)?.deref()) sessionFileDirectories.delete(prefix);
+});
+
+/** The one {@link SessionFileDirectory} of `prefix`, shared by every ref whose session file is in it. */
+function sessionFileDirectory(prefix: string): SessionFileDirectory {
+	const known = sessionFileDirectories.get(prefix)?.deref();
+	if (known) return known;
+	const directory = new SessionFileDirectory(prefix);
+	sessionFileDirectories.set(prefix, new WeakRef(directory));
+	sessionFileDirectoryFinalizer.register(directory, prefix);
+	return directory;
+}
+
+/**
+ * What the ref of agent `id` keeps of its session file `sessionFile`. Every subagent of a task call has its transcript
+ * at `<artifacts dir>/<id>.jsonl`, so a ref keeps a path of that form as the directory it shares with them, and its own
+ * id gives the path back; it keeps any other path as given.
+ */
+function keptSessionFile(sessionFile: string | null, id: string): SessionFileDirectory | string | null {
+	if (sessionFile === null) return null;
+	const prefixLength = sessionFile.length - id.length - SESSION_FILE_EXTENSION.length;
+	const separator = prefixLength > 0 ? sessionFile[prefixLength - 1] : undefined;
+	if ((separator !== "/" && separator !== path.sep) || !sessionFile.endsWith(`${id}${SESSION_FILE_EXTENSION}`)) {
+		return sessionFile;
+	}
+	return sessionFileDirectory(sessionFile.slice(0, prefixLength));
+}
+
+/**
+ * The session file a minted ref keeps ({@link keptSessionFile}), behind its `sessionFile` accessor. Only refs a
+ * registry minted have it, which tells them apart ({@link isMintedAgentRef}).
+ */
+const kSessionFile = Symbol("agent-registry.session-file");
 
 /** Whether `value` is a ref object minted by an {@link AgentRegistry} on this thread (thread bridges encode these). */
 export function isMintedAgentRef(value: unknown): value is AgentRef {
-	return typeof value === "object" && value !== null && Reflect.get(value, kMintedRef) === true;
+	return typeof value === "object" && value !== null && Object.hasOwn(value, kSessionFile);
+}
+
+/** `sessionFile` of a minted ref: the path it keeps, or the one in the directory it keeps named by its id. */
+function mintedSessionFile(this: AgentRef): string | null {
+	const kept: unknown = Reflect.get(this, kSessionFile);
+	if (kept instanceof SessionFileDirectory) return kept.fileOf(this.id, SESSION_FILE_EXTENSION);
+	return typeof kept === "string" ? kept : null;
+}
+
+function setMintedSessionFile(this: AgentRef, sessionFile: string | null): void {
+	Reflect.set(this, kSessionFile, keptSessionFile(sessionFile, this.id));
+}
+
+/**
+ * A minted ref's `sessionFile`: an enumerable accessor, so a spread, JSON (RPC clients) or a structured clone of the ref
+ * reads the same path a field would hold, and an assignment keeps it as {@link keptSessionFile} does.
+ */
+const SESSION_FILE_ACCESSOR: PropertyDescriptor = {
+	get: mintedSessionFile,
+	set: setMintedSessionFile,
+	enumerable: true,
+	configurable: true,
+};
+
+/** The directory and the id a history's derived `outputPath` names its artifact by; see {@link historyAsKept}. */
+const kOutputPathDirectory = Symbol("agent-registry.output-path-directory");
+const kOutputPathId = Symbol("agent-registry.output-path-id");
+
+/** `outputPath` of a history {@link historyAsKept} made: the artifact of its id in its directory. */
+function derivedOutputPath(this: AgentHistorySummary): string | undefined {
+	const directory: unknown = Reflect.get(this, kOutputPathDirectory);
+	const id: unknown = Reflect.get(this, kOutputPathId);
+	return directory instanceof SessionFileDirectory && typeof id === "string"
+		? directory.fileOf(id, OUTPUT_FILE_EXTENSION)
+		: undefined;
+}
+
+/**
+ * `history` as the minted ref `ref` keeps it. The executor writes a subagent's output artifact beside its session
+ * file, so when the ref keeps its session file as a shared directory ({@link keptSessionFile}), an `outputPath` equal
+ * to the artifact of its id in that directory is kept as an enumerable getter that derives it from them, not as a path
+ * string. Every read returns the same string, in a spread, JSON (RPC clients) or a structured clone (worker threads)
+ * of the history too, and a later change of the ref's session file leaves it unchanged. Any other history is kept as
+ * given.
+ */
+function historyAsKept(history: AgentHistorySummary | undefined, ref: AgentRef): AgentHistorySummary | undefined {
+	const directory: unknown = Reflect.get(ref, kSessionFile);
+	if (history === undefined || !(directory instanceof SessionFileDirectory)) return history;
+	if (Reflect.get(history, kOutputPathDirectory) === directory && Reflect.get(history, kOutputPathId) === ref.id) {
+		return history;
+	}
+	const outputPath = history.outputPath;
+	if (outputPath === undefined || outputPath !== directory.fileOf(ref.id, OUTPUT_FILE_EXTENSION)) {
+		return history;
+	}
+	const { outputPath: _outputPath, ...kept } = history;
+	Object.defineProperty(kept, kOutputPathDirectory, { value: directory });
+	Object.defineProperty(kept, kOutputPathId, { value: ref.id });
+	Object.defineProperty(kept, "outputPath", { get: derivedOutputPath, enumerable: true, configurable: true });
+	return kept;
+}
+
+/**
+ * The storage holding each ref's transcript, when known: the storage of the
+ * session that last attached to it, else the one its registration named (the
+ * session being built, a persisted roster scan, a restored worker). Kept beside
+ * the ref rather than on it, because refs cross the worker RPC boundary and a
+ * storage holds a database client.
+ */
+const refStorages = new WeakMap<AgentRef, SessionStorage>();
+
+/** Record the storage holding `ref`'s transcript; `undefined` keeps what was known. */
+function recordRefSessionStorage(ref: AgentRef, storage: SessionStorage | undefined): void {
+	if (storage) refStorages.set(ref, storage);
+}
+
+/** The storage holding `ref`'s transcript, when its session or its registration said. */
+export function refSessionStorage(ref: AgentRef): SessionStorage | undefined {
+	return refStorages.get(ref);
 }
 
 /**
@@ -117,6 +271,47 @@ export function isMintedAgentRef(value: unknown): value is AgentRef {
 export function isResumable(ref: AgentRef | undefined): boolean {
 	if (ref?.status === "idle") return true;
 	return (ref?.status === "parked" || ref?.status === "aborted") && ref.sessionFile !== null;
+}
+
+/** Whether `ref` is a live agent: `running` or `idle`. */
+export function isLive(ref: AgentRef | undefined): boolean {
+	return ref?.status === "running" || ref?.status === "idle";
+}
+
+/** {@link agentAncestors}' ids one at a time: `registry` is read only once every recorded one is passed. */
+function* ancestorIds(registry: AgentRegistryApi, ref: AgentRef | undefined): Generator<string> {
+	const seen = new Set<string>();
+	for (let next = ref; next;) {
+		const recorded = next.ancestors ?? (next.parentId === undefined ? [] : [next.parentId]);
+		for (const id of recorded) {
+			if (seen.has(id)) return;
+			seen.add(id);
+			yield id;
+		}
+		const last = recorded.at(-1);
+		next = last === undefined ? undefined : registry.get(last);
+	}
+}
+
+/**
+ * The ids above `ref`, nearest first: its recorded {@link AgentRef.ancestors}, so an agent in between
+ * that was unregistered since does not cut them short, continued through `registry` from the last one
+ * (whose own ref may know more: it registered after `ref`, or `ref` records only its parent). Stops at
+ * a repeated id.
+ */
+export function agentAncestors(registry: AgentRegistryApi, ref: AgentRef | undefined): string[] {
+	return [...ancestorIds(registry, ref)];
+}
+
+/**
+ * Whether `ancestorId` is among the ids above `ref` ({@link agentAncestors}); looks no further up
+ * the registry once it is found.
+ */
+export function agentHasAncestor(registry: AgentRegistryApi, ref: AgentRef | undefined, ancestorId: string): boolean {
+	for (const id of ancestorIds(registry, ref)) {
+		if (id === ancestorId) return true;
+	}
+	return false;
 }
 
 export type RegistryEvent =
@@ -148,6 +343,13 @@ export interface RegisterInput {
 	history?: AgentHistorySummary;
 	/** Run lifecycle milestones restored from persisted history, when known. */
 	lifecycle?: AgentRunLifecycle;
+	/**
+	 * Storage holding the transcript at `sessionFile`, for a ref registered
+	 * before or without a live session; a live session's own storage wins. It is
+	 * recorded before the ref is published, so a kill at any point after (even
+	 * from a `registered` listener) writes its tombstone where the transcript is.
+	 */
+	storage?: SessionStorage;
 }
 
 /** Public surface of the process-global agent registry, implemented locally on main and by a proxy in workers. */
@@ -176,6 +378,10 @@ export interface AgentRegistryApi {
 	setStatus(id: string, status: AgentStatus, expected?: AgentRefExpectation): boolean;
 	/** Record that the current run handed over its final result. */
 	markResultAccepted(id: string, expected?: AgentRefExpectation, responseAt?: number): boolean;
+	/** Record that the current run's drive ended, whatever its outcome. */
+	markRunEnded(id: string, expected?: AgentRefExpectation): boolean;
+	/** Start a new run on an existing ref: drop the previous run's milestones. */
+	startRun(id: string, expected?: AgentRefExpectation): boolean;
 	/** Accepted-but-running refs whose run already finished. */
 	staleAcceptedRuns(): AgentRef[];
 	/** Record a roster heartbeat for `id` when it still matches `expected`. */
@@ -191,6 +397,8 @@ export interface AgentRegistryApi {
 	detachSession(id: string, expected?: AgentRefExpectation): boolean;
 	/** Remove `id` when it still matches `expected`. */
 	unregister(id: string, expected?: AgentRefExpectation): boolean;
+	/** Bind `name` to the live agent `targetId` running the journal at `sessionFile`, so {@link get} reaches it. */
+	bindLiveName(name: string, targetId: string, sessionFile: string): boolean;
 	/** The current ref for `id`. */
 	get(id: string): AgentRef | undefined;
 	/** Every registered ref, in registration order; a shared snapshot, so never mutate it. */
@@ -229,6 +437,16 @@ export class AgentRegistry implements AgentRegistryApi {
 	readonly #refs = new Map<string, AgentRef>();
 	/** {@link list}'s snapshot until a ref is added or removed. */
 	#snapshot: readonly AgentRef[] | undefined;
+	/**
+	 * Names that resolve to a live agent registered under a different id, with
+	 * the journal that made them one agent. A pane resumed on a subagent's
+	 * transcript (`omp --resume <name>.jsonl`) runs that transcript as its own
+	 * session, registered as `Main`; peers, the Agent Hub and `task` still know
+	 * it as `<name>`, the name the roster scan derives from its file. Binding
+	 * the name to the live ref is what makes those reach the running session
+	 * instead of a transcript-derived ghost of it.
+	 */
+	readonly #aliases = new Map<string, { targetId: string; sessionFile: string }>();
 	readonly #listeners = new Set<RegistryListener>();
 	/** Last generation minted for a ref object of this registry. */
 	#generation = 0;
@@ -247,28 +465,46 @@ export class AgentRegistry implements AgentRegistryApi {
 	}
 
 	register(input: RegisterInput): AgentRef {
+		const ancestors =
+			input.parentId === undefined ? [] : [input.parentId, ...agentAncestors(this, this.#refs.get(input.parentId))];
+		return this.#mint(input, ancestors);
+	}
+
+	/** Mint and register the ref for `input.id`, with the ancestry it records. */
+	#mint(input: RegisterInput, ancestors: readonly string[]): AgentRef {
 		const now = Date.now();
-		const ref: AgentRef = {
+		// Built in a ref's field order, which a spread or JSON of it lists; its session file is an accessor
+		// ({@link keptSessionFile}).
+		const ref = {
 			id: input.id,
 			generation: ++this.#generation,
 			displayName: input.displayName,
 			kind: input.kind,
 			parentId: input.parentId,
 			parentSessionKey: input.parentSessionKey,
+			ancestors,
 			status: input.status ?? "running",
 			session: input.session,
-			sessionFile: input.sessionFile ?? null,
-			createdAt: input.createdAt ?? now,
-			lastActivity: input.lastActivity ?? now,
-			activity: input.activity,
-			history: input.history,
-			lifecycle: input.lifecycle,
-		};
-		Object.defineProperty(ref, kMintedRef, { value: true });
+		} as AgentRef;
+		Object.defineProperty(ref, kSessionFile, {
+			value: keptSessionFile(input.sessionFile ?? null, input.id),
+			writable: true,
+		});
+		Object.defineProperty(ref, "sessionFile", SESSION_FILE_ACCESSOR);
+		ref.createdAt = input.createdAt ?? now;
+		ref.lastActivity = input.lastActivity ?? now;
+		ref.activity = input.activity;
+		ref.history = historyAsKept(input.history, ref);
+		ref.lifecycle = input.lifecycle;
+		// Before the ref is published. Test doubles and remote proxies may carry no session manager.
+		recordRefSessionStorage(ref, input.session?.sessionManager?.getStorage?.() ?? input.storage);
 		this.#refs.set(ref.id, ref);
 		this.#snapshot = undefined;
 		// Name colours follow arrival order; a re-registered or restored ref keeps its original `createdAt`.
 		if (ref.kind === "sub") noteAgentArrival(this);
+		// A real agent under this id shadows any name bound to a live session,
+		// so the binding is stale from here on.
+		this.#aliases.delete(ref.id);
 		this.#emit({ type: "registered", ref });
 		return ref;
 	}
@@ -282,7 +518,10 @@ export class AgentRegistry implements AgentRegistryApi {
 	registerIfAvailable(input: RegisterInput, expected: AgentRef | null): AgentRef | undefined {
 		const current = this.#refs.get(input.id);
 		if (expected === null) return current ? undefined : this.register(input);
-		return current === expected && current.status === "parked" && !current.session ? current : undefined;
+		if (current !== expected || current.status !== "parked" || current.session) return undefined;
+		// The reused ref keeps its generation; the session being built for it names its storage.
+		recordRefSessionStorage(current, input.storage);
+		return current;
 	}
 
 	reserveLaunch(id: string, token?: string): string | undefined {
@@ -310,18 +549,23 @@ export class AgentRegistry implements AgentRegistryApi {
 	reopen(id: string, expected: AgentRef): AgentRef | undefined {
 		const current = this.#refs.get(id);
 		if (current !== expected || current.status !== "aborted" || current.session) return undefined;
-		return this.register({
-			id,
-			displayName: current.displayName,
-			kind: current.kind,
-			parentId: current.parentId,
-			parentSessionKey: current.parentSessionKey,
-			session: null,
-			sessionFile: current.sessionFile,
-			status: "parked",
-			createdAt: current.createdAt,
-			history: current.history,
-		});
+		// The killed generation's ancestry, recorded while its parents were registered: they may be gone since.
+		return this.#mint(
+			{
+				id,
+				displayName: current.displayName,
+				kind: current.kind,
+				parentId: current.parentId,
+				parentSessionKey: current.parentSessionKey,
+				session: null,
+				sessionFile: current.sessionFile,
+				status: "parked",
+				createdAt: current.createdAt,
+				history: current.history,
+				storage: refSessionStorage(current),
+			},
+			agentAncestors(this, current),
+		);
 	}
 
 	/** Attach transcript-derived identity and telemetry without changing lifecycle state. */
@@ -357,7 +601,7 @@ export class AgentRegistry implements AgentRegistryApi {
 		}
 		// Every empty grant list, a worker's copy included, becomes the one shared array.
 		if (definedHistory.mcpToolGrants?.length === 0) definedHistory.mcpToolGrants = NO_MCP_TOOL_GRANTS;
-		ref.history = { ...ref.history, ...definedHistory };
+		ref.history = historyAsKept({ ...ref.history, ...definedHistory }, ref);
 		this.#emit({ type: "metadata_changed", ref });
 		return true;
 	}
@@ -428,6 +672,43 @@ export class AgentRegistry implements AgentRegistryApi {
 	}
 
 	/**
+	 * Stamp `lifecycle.endedAt`: the current run's drive ended, whatever its
+	 * outcome, so the ref takes no further turn for this run even while its
+	 * cleanup still holds the session. Run-scoped like the other milestones:
+	 * {@link setStatus} clears it when the ref re-enters `running`, and
+	 * {@link startRun} when the next run starts before its first turn does.
+	 *
+	 * Returns false when the id is gone, aborted, or no longer owned by
+	 * `expected`.
+	 */
+	markRunEnded(id: string, expected?: AgentRefExpectation): boolean {
+		const ref = this.#refs.get(id);
+		if (!ref || ref.status === "aborted" || !this.#matchesExpected(ref, expected)) return false;
+		ref.lifecycle = { ...ref.lifecycle, endedAt: Date.now() };
+		this.#emit({ type: "metadata_changed", ref });
+		return true;
+	}
+
+	/**
+	 * Start a new run (a follow-up turn) on an existing ref: drop the previous
+	 * run's milestones (its acceptance, its ended drive), as re-entering
+	 * `running` does, but without a status change. The run announces itself
+	 * before its first turn starts; between those, the idle ref must read as this
+	 * run's, not as the previous run that ended or was accepted.
+	 *
+	 * Returns false when the id is gone, aborted, or no longer owned by
+	 * `expected`.
+	 */
+	startRun(id: string, expected?: AgentRefExpectation): boolean {
+		const ref = this.#refs.get(id);
+		if (!ref || ref.status === "aborted" || !this.#matchesExpected(ref, expected)) return false;
+		if (ref.lifecycle === undefined) return true;
+		ref.lifecycle = undefined;
+		this.#emit({ type: "metadata_changed", ref });
+		return true;
+	}
+
+	/**
 	 * Accepted-but-running refs: the run's final result was handed over but the
 	 * ref never left `running`, and its session has no run open. This is the lifecycle
 	 * leak the `proc://` running-agents roster reports so the parent can cancel it
@@ -474,6 +755,7 @@ export class AgentRegistry implements AgentRegistryApi {
 		// createAgentSession after an explicit kill.
 		if (!ref || ref.status === "aborted" || !this.#matchesExpected(ref, expected)) return false;
 		ref.session = session;
+		recordRefSessionStorage(ref, session.sessionManager?.getStorage?.());
 		if (sessionFile !== undefined) {
 			// A replacement transcript starts a new cumulative-cost identity.
 			if (
@@ -504,8 +786,37 @@ export class AgentRegistry implements AgentRegistryApi {
 		return true;
 	}
 
+	/**
+	 * Bind `name` to the live agent `targetId`, which runs the journal at
+	 * `sessionFile`: everything that resolves an agent through {@link get} — a
+	 * peer's `agent://<name>`, Agent Hub focus, a `task` resume,
+	 * `history://<name>` — then reaches the running session under that name.
+	 * Used by the roster scan for the transcript this process is itself
+	 * running, which is a live agent, not a revivable one.
+	 *
+	 * Refused while a real agent holds the name (that agent is the recipient)
+	 * and when the target is not a live session on that journal.
+	 */
+	bindLiveName(name: string, targetId: string, sessionFile: string): boolean {
+		if (name === targetId || this.#refs.has(name)) return false;
+		const target = this.#refs.get(targetId);
+		if (!target?.session || target.sessionFile !== sessionFile) return false;
+		this.#aliases.set(name, { targetId, sessionFile });
+		return true;
+	}
+
 	get(id: string): AgentRef | undefined {
-		return this.#refs.get(id);
+		const ref = this.#refs.get(id);
+		if (ref) return ref;
+		const alias = this.#aliases.get(id);
+		if (!alias) return undefined;
+		// The binding holds only while that agent still runs that journal: a
+		// released ref, or one that switched session file, is no longer the
+		// agent this name meant.
+		const target = this.#refs.get(alias.targetId);
+		if (target?.sessionFile === alias.sessionFile) return target;
+		this.#aliases.delete(id);
+		return undefined;
 	}
 
 	list(): readonly AgentRef[] {
@@ -519,9 +830,7 @@ export class AgentRegistry implements AgentRegistryApi {
 	 * Flat namespace: every other agent is visible.
 	 */
 	listVisibleTo(id: string): AgentRef[] {
-		return this.list().filter(
-			ref => ref.id !== id && ref.kind !== "advisor" && (ref.status === "running" || ref.status === "idle"),
-		);
+		return this.list().filter(ref => ref.id !== id && ref.kind !== "advisor" && isLive(ref));
 	}
 
 	/**
@@ -555,4 +864,57 @@ export class AgentRegistry implements AgentRegistryApi {
 			}
 		}
 	}
+}
+
+/** Every id transitively reachable from `rootId` by following `AgentRef.parentId` links, plus `rootId` itself. */
+export function collectAgentFamily(registry: AgentRegistryApi, rootId: string): ReadonlySet<string> {
+	const childrenByParent = new Map<string, string[]>();
+	for (const ref of registry.list()) {
+		if (ref.parentId === undefined) continue;
+		const siblings = childrenByParent.get(ref.parentId);
+		if (siblings) siblings.push(ref.id);
+		else childrenByParent.set(ref.parentId, [ref.id]);
+	}
+	const family = new Set<string>([rootId]);
+	const queue = [rootId];
+	for (let i = 0; i < queue.length; i++) {
+		for (const childId of childrenByParent.get(queue[i]) ?? []) {
+			if (family.has(childId)) continue;
+			family.add(childId);
+			queue.push(childId);
+		}
+	}
+	return family;
+}
+
+/**
+ * Disambiguated registry key for a persisted agent id that collides with an
+ * unrelated owner's identically-named entry. `AgentRegistry` is a flat,
+ * process-global map keyed by the bare id, but a subagent name is only
+ * guaranteed unique within its own owning top-level session's tree
+ * (`AgentOutputManager` allocates names per-session) — a host running several
+ * concurrent top-level sessions (ACP) can otherwise have two unrelated
+ * sessions each persist a child under the same bare filename.
+ * Further collisions insert an ordinal before the bare id, preserving all
+ * existing keys and the transcript's filename.
+ */
+export function qualifyPersistedAgentId(ownerId: string, bareId: string, ordinal = 1): string {
+	return ordinal === 1 ? `${ownerId}/${bareId}` : `${ownerId}/${ordinal}/${bareId}`;
+}
+
+/**
+ * Inverse of {@link qualifyPersistedAgentId}: recovers the bare, path-safe id
+ * after an owner qualifier and any collision ordinal. Consumers handing a
+ * revived ref's id onward as a naming basis for FUTURE ids — `parentTaskPrefix`
+ * → `AgentOutputManager` → `runSubprocess`'s `path.join(artifactsDir,
+ * \`${id}.jsonl\`)` — must use this instead of the raw registry key, or a
+ * disambiguated `owner/bareId` id writes its descendants below an unexpected
+ * intermediate directory that the persisted-agent scan never looks inside.
+ * Returns `id` unchanged when it was never qualified against `ownerId` (the
+ * common case, and every case where `ownerId` is undefined).
+ */
+export function bareAgentId(id: string, ownerId: string | undefined): string {
+	if (ownerId === undefined) return id;
+	const prefix = `${ownerId}/`;
+	return id.startsWith(prefix) ? id.slice(id.lastIndexOf("/") + 1) : id;
 }

@@ -19,6 +19,7 @@ import { renderStructuredJson, structuredStatusLabel, taskAgentHandles } from ".
 import { AGENT_KILL_LABEL, type InterruptReason } from "../session/messages";
 import type { StructuredSubagentOutput } from "../task/task-details";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
+import { plainTurnAbortReason } from "../session/exit-diagnostics";
 
 import type { ToolSession } from "../tools";
 
@@ -245,6 +246,9 @@ export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[], live 
 			...(!resultConsumed && latest.errorText ? { errorText: latest.errorText } : {}),
 			...(!resultConsumed && latest.latestDetails?.meta ? { meta: latest.latestDetails.meta } : {}),
 			...(!resultConsumed && latest.structured ? { structured: latest.structured } : {}),
+			// A settled job's result hands over its subagents' results too (a work pool's workers): a `wait` or a kill
+			// that lists the job carries them, or `omp --restore` reads the owner as still waiting on them.
+			...(!running && latest.latestDetails?.agentResults ? { agentResults: latest.latestDetails.agentResults } : {}),
 			...(latest.type === "task" ? { agentUrlId: current?.agentId ?? latest.id } : {}),
 			...(latest.agentOutputPublished !== undefined ? { agentOutputPublished: latest.agentOutputPublished } : {}),
 		};
@@ -595,7 +599,8 @@ export async function executeCancel(
 		const agentKill = runAgent
 			? await cancelAgentRegistration(session, ownerId, runAgent, AGENT_KILL_LABEL)
 			: undefined;
-		const cancelled = manager.cancel(id, { ownerId });
+		// The owner's cancel stops the job's run: a subagent reads its kind from the reason.
+		const cancelled = manager.cancel(id, { ownerId }, plainTurnAbortReason("stop"));
 		cancelOutcomes.push(
 			cancelled
 				? {
@@ -702,10 +707,11 @@ export async function cancelAgentRegistration(
 		if (ref.status === "running" && ref.session) {
 			await ref.session.abort({ reason });
 		}
+		// A kill: the agent's own jobs stop with it, so their subagents end and `--restore` leaves them.
 		if (lifecycle) {
-			await lifecycle.release(id, undefined, { tombstone: true });
+			await lifecycle.release(id, undefined, { tombstone: true, dispose: { ownedJobsEnd: "stop" } });
 		} else {
-			await ref.session?.dispose();
+			await ref.session?.dispose({ ownedJobsEnd: "stop" });
 			registry?.unregister(id);
 		}
 	} catch (error) {

@@ -346,6 +346,48 @@ fn project_origin_is_the_marked_directory_above_the_watched_paths() {
 	assert!(unmarked == Path::new("/elsewhere") || bare.starts_with(&unmarked), "{unmarked:?}");
 }
 
+/// Failure mode: the notifier `--notify` starts keeps Oh My Pi's OOM
+/// adjustment, so the kernel, picking one process to kill for lack of
+/// memory, may kill Oh My Pi in its place; or the spawn changes Oh My Pi's
+/// own value. The notifier is a `notify-send` of the test's, alone on the
+/// host's `PATH`, that records its own value and the title it was given.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_notifier_gets_the_tool_oom_score() {
+	let score = "/proc/self/oom_score_adj";
+	let Some(before) =
+		crate::host::below_tool_score(module_path!(), "the_notifier_gets_the_tool_oom_score")
+	else {
+		return;
+	};
+	let dir = tempfile::tempdir().unwrap();
+	let record = dir.path().join("record");
+	crate::host::executable(
+		dir.path(),
+		"notify-send",
+		&format!(
+			"#!/bin/sh\nread -r score < /proc/self/oom_score_adj\nprintf '%s %s\\n' \"$score\" \"$1\" > '{}'\n",
+			record.display()
+		),
+	);
+	let (mut host, _) = crate::host::Host::for_test("watchexec", "", dir.path());
+	host.set_test_var("PATH", dir.path().to_str().unwrap());
+	super::notify(&host, "Watchexec: change detected", "Running true".to_owned());
+	// The notifier runs on a thread of its own: wait for its whole line.
+	let deadline = std::time::Instant::now() + Duration::from_secs(30);
+	let recorded = loop {
+		match fs::read_to_string(&record) {
+			Ok(text) if text.ends_with('\n') => break text,
+			_ => {
+				assert!(std::time::Instant::now() < deadline, "the notifier recorded nothing");
+				std::thread::sleep(Duration::from_millis(10));
+			},
+		}
+	};
+	assert_eq!(fs::read_to_string(score).unwrap(), before);
+	assert_eq!(recorded, "1000 Watchexec: change detected\n");
+}
+
 #[cfg(unix)]
 mod running {
 	use std::{collections::HashMap, time::Instant};

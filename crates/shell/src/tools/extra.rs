@@ -36,14 +36,22 @@
 //! `entr -r`) runs under a label of its own below the call's, so each signal
 //! reaches that command's tree alone, as one to its process group would;
 //! `KILL` also goes to the externals the tree left running, as for `timeout`.
+//!
+//! A generated exec may report a refused argument list to `xargs` or
+//! `find -exec … +`, which retry its file arguments in halves. Only that
+//! exec, or a wrapper that hands its own refusal up, can request this:
+//! repeating an arbitrary builtin could repeat work it already did.
 
 use std::{
 	ffi::OsStr,
 	future::Future,
 	io,
-	path::PathBuf,
+	path::{Path, PathBuf},
 	pin::Pin,
-	sync::Arc,
+	sync::{
+		Arc,
+		atomic::{AtomicI32, Ordering},
+	},
 	task::{Context, Poll, Waker},
 };
 
@@ -54,8 +62,8 @@ use tokio_util::sync::CancellationToken;
 use super::{Child, ToolConfig, Turn, signal_os};
 use crate::{
 	bash::{
-		CallOutcome, IntrinsicId, Lineage, ModeId, Platform, RunId, RunStdio, Script, ShellApi,
-		SigTarget, Signal, ToolCall, VprocSel,
+		CallOutcome, ExecRefusal, IntrinsicId, Lineage, ModeId, Platform, RunId, RunStdio, Script,
+		ShellApi, SigTarget, Signal, ToolCall, VprocSel,
 	},
 	extras::Done,
 	sys::StdFile,
@@ -98,13 +106,25 @@ struct Run {
 }
 
 /// What a requested command is, decided by the lookup before it is sent.
-enum Program {
+pub(super) enum Program {
 	/// A builtin: runs through `command`.
 	Builtin,
-	/// A program at this path: runs through `exec -a`.
-	Path(PathBuf),
+	/// A program in place of the first `skip` words of the command line.
+	Path { path: PathBuf, skip: usize },
 	/// A command line: its source runs as it is.
 	Line,
+}
+
+const WRAPPERS: [&[u8]; 4] = [b"env", b"ifne", b"nohup", b"timeout"];
+
+impl Program {
+	pub(super) fn hands_up_too_long(&self, name: &[u8]) -> bool {
+		match self {
+			Self::Path { .. } => true,
+			Self::Builtin => WRAPPERS.contains(&name),
+			Self::Line => false,
+		}
+	}
 }
 
 /// The utility, once started.
@@ -113,6 +133,7 @@ struct Running {
 	cancel:    CancellationToken,
 	requests:  flume::Receiver<Request>,
 	env_names: Vec<BString>,
+	too_long:  Option<Arc<AtomicI32>>,
 }
 
 /// A call of an extra that runs command lines.
@@ -178,6 +199,8 @@ impl Extra {
 			);
 			invocation.cancel = Some(cancel.clone());
 			invocation.source_snapshot = call.source_snapshot;
+			let too_long = call.too_long_to_caller.then(|| Arc::new(AtomicI32::new(0)));
+			invocation.too_long_to_caller.clone_from(&too_long);
 			let lookup = Lookup {
 				path:   invocation.env.get("PATH").cloned(),
 				cwd:    invocation.cwd.clone(),
@@ -191,7 +214,7 @@ impl Extra {
 				.iter()
 				.map(|(name, _)| BString::from(name))
 				.collect();
-			self.running = Some(Running { done, cancel, requests: received, env_names });
+			self.running = Some(Running { done, cancel, requests: received, env_names, too_long });
 		}
 		// The externals of an ended command pass to the utility's tree.
 		for label in self.ended.drain(..) {
@@ -226,7 +249,17 @@ impl Extra {
 					} else {
 						api.run_subshell_in(script, lineage)
 					};
-					self.runs.push(Run { id, reply, own, builtin });
+					if let Some(id) = id {
+						self.runs.push(Run { id, reply, own, builtin });
+					} else {
+						// No vpid left: the utility sees its fork fail (EAGAIN).
+						api.release_callout();
+						self.spare.extend(own.map(|(_, label)| label));
+						let _ = reply.send(Err(io::Error::new(
+							io::ErrorKind::WouldBlock,
+							"Resource temporarily unavailable",
+						)));
+					}
 				},
 				Request::Signal { id, signal } => {
 					// A command that ended already has no tree to signal.
@@ -247,14 +280,30 @@ impl Extra {
 		match running.done.poll(&Context::from_waker(turn.waker)) {
 			// The utility waits for every command it started; one whose
 			// reply nobody awaits any more still ends before the call does.
-			Poll::Ready(code) if self.runs.is_empty() => Some(CallOutcome::Exit(code)),
+			Poll::Ready(code) if self.runs.is_empty() => {
+				let refused = running
+					.too_long
+					.as_ref()
+					.map_or(0, |slot| slot.load(Ordering::Relaxed));
+				Some(if refused == 0 {
+					CallOutcome::Exit(code)
+				} else {
+					CallOutcome::TooLong(refused)
+				})
+			},
 			_ => None,
 		}
 	}
 
 	/// `run` ended with `status`; `false` when it is not one of this call's
 	/// commands.
-	pub(super) fn on_done(&mut self, run: RunId, status: i32, signal: Option<i32>) -> bool {
+	pub(super) fn on_done(
+		&mut self,
+		run: RunId,
+		status: i32,
+		signal: Option<i32>,
+		refusal: Option<ExecRefusal>,
+	) -> bool {
 		let Some(at) = self.runs.iter().position(|r| r.id == run) else {
 			return false;
 		};
@@ -262,15 +311,21 @@ impl Extra {
 		self.ended.extend(own.map(|(_, label)| label));
 		let code = u8::try_from(status.rem_euclid(256)).unwrap_or(u8::MAX);
 		let platform = Platform::current();
-		let outcome = match signal {
-			Some(signal) => CommandStatus::Signaled(signal),
-			None if builtin && status == Signal::Pipe.exit_status(platform) => {
-				CommandStatus::Signaled(i32::from(Signal::Pipe.number(platform)))
+		let outcome = match refusal {
+			Some(refusal) if refusal.too_long => Err(io::Error::from_raw_os_error(refusal.errno)),
+			Some(refusal) => {
+				let error = io::Error::from_raw_os_error(refusal.errno);
+				Err(io::Error::new(error.kind(), crate::bash::diag::strerror(&error).into_owned()))
 			},
-			None => CommandStatus::Exited(code),
+			None => Ok(match signal {
+				Some(signal) => CommandStatus::Signaled(signal),
+				None if builtin && status == Signal::Pipe.exit_status(platform) => {
+					CommandStatus::Signaled(i32::from(Signal::Pipe.number(platform)))
+				},
+				None => CommandStatus::Exited(code),
+			}),
 		};
-		// The utility may have stopped waiting (cancelled).
-		let _ = reply.send(Ok(outcome));
+		let _ = reply.send(outcome);
 		true
 	}
 
@@ -330,7 +385,7 @@ fn script(mut command: ShellCommand, program: &Program, env_names: &[BString]) -
 	// the job of `env FOO=1 server &` on its virtual pid. Its changes go
 	// into the subshell's forked state instead. `Clear` needs commands to
 	// mask every exported name, so it keeps the plain script out of reach.
-	let mut plain = matches!(program, Program::Path(_));
+	let mut plain = matches!(program, Program::Path { .. });
 	for change in command.env_changes() {
 		match change {
 			// Every variable goes (a readonly one stops being exported), and
@@ -394,21 +449,19 @@ fn script(mut command: ShellCommand, program: &Program, env_names: &[BString]) -
 		}
 	}
 	let mut args: Vec<BString> = command.args().iter().map(|arg| os_bytes(arg)).collect();
+	let hands_up = command.too_long_is_error()
+		&& args
+			.first()
+			.is_some_and(|name| program.hands_up_too_long(name));
 	match program {
 		Program::Line => {
 			if let Some(line) = command.source() {
 				source.extend_from_slice(line.as_encoded_bytes());
 			}
 		},
-		Program::Builtin => source.extend_from_slice(b"command -- \"$@\""),
-		Program::Path(path) => {
-			let argv0 = command
-				.presented_argv0()
-				.map_or_else(|| args[0].clone(), os_bytes);
-			source.extend_from_slice(b"exec -a ");
-			quote(&mut source, &argv0);
-			source.extend_from_slice(b" -- \"$@\"");
-			args[0] = os_bytes(path.as_os_str());
+		Program::Builtin => source.extend_from_slice(b"\\command -- \"$@\""),
+		Program::Path { path, skip } => {
+			exec_source(&mut source, &mut args, path, *skip, command.presented_argv0().map(os_bytes));
 		},
 	}
 	let mut script = Script::command(source);
@@ -417,6 +470,10 @@ fn script(mut command: ShellCommand, program: &Program, env_names: &[BString]) -
 	script.unexport_env = unexport_env;
 	script.source_snapshot = command.take_source_snapshot();
 	script.args = Some(args);
+	script.as_program = !matches!(program, Program::Line);
+	script.too_long_to_host = hands_up;
+	script.refusals_to_host =
+		hands_up && matches!(program, Program::Path { .. }) && command.refusal_is_error();
 	// The working directory is logical, as after `cd`: `-execdir` hands over
 	// `<root>/./sub`, and the command's `$PWD` is `<root>/sub`.
 	script.cwd = command
@@ -424,6 +481,21 @@ fn script(mut command: ShellCommand, program: &Program, env_names: &[BString]) -
 		.map(|dir| os_bytes(omp_vfs::normalize_lexically(dir).as_os_str()));
 	script.vproc = VprocSel::NewSubshellWithStdio([stdin, stdout, stderr]);
 	(script, plain)
+}
+
+fn exec_source(
+	source: &mut Vec<u8>,
+	args: &mut Vec<BString>,
+	path: &Path,
+	skip: usize,
+	argv0: Option<BString>,
+) {
+	args.drain(..skip);
+	let argv0 = argv0.unwrap_or_else(|| args[0].clone());
+	source.extend_from_slice(b"\\builtin exec -a ");
+	quote(source, &argv0);
+	source.extend_from_slice(b" -- \"$@\"");
+	args[0] = os_bytes(path.as_os_str());
 }
 
 /// fd 0 of a command: the null device unless the utility gave one. A host
@@ -563,28 +635,29 @@ impl Lookup {
 		let name = command
 			.args()
 			.first()
+			.filter(|name| !name.is_empty())
 			.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-		// An empty name names no file: `execve` refuses it with `ENOENT`, where
-		// the search below would take each directory of `PATH` for it.
-		if name.is_empty() {
-			return Err(io::ErrorKind::NotFound.into());
-		}
 		let cwd = command.dir().unwrap_or(&self.cwd);
-		if has_separator(name) {
-			return match executable(cwd.join(name), cwd) {
-				Some(Candidate::Runs(file)) => Ok(Program::Path(file)),
-				Some(Candidate::Denied) => Err(io::ErrorKind::PermissionDenied.into()),
-				None => Err(io::ErrorKind::NotFound.into()),
-			};
+		let builtin = if has_separator(name) {
+			None
+		} else {
+			builtin(&self.config, name.as_encoded_bytes())
+		};
+		match builtin {
+			Some(Builtin::Shell)
+				if only_unexecutable(self.path_for(command.env_changes()), cwd, name) =>
+			{
+				Err(io::ErrorKind::PermissionDenied.into())
+			},
+			Some(_) => Ok(self.wrapped(command, cwd).unwrap_or(Program::Builtin)),
+			None => self
+				.find(command.env_changes(), name, cwd)
+				.map(|path| Program::Path { path, skip: 0 }),
 		}
-		let builtin = self.builtin(name);
-		// What pi adds to the shell's builtins has no program of its name to
-		// match, so `PATH` never refuses it: it runs in-process.
-		if builtin == Some(Builtin::Added) {
-			return Ok(Program::Builtin);
-		}
-		let path = command
-			.env_changes()
+	}
+
+	fn path_for<'a>(&'a self, changes: &'a [EnvChange]) -> &'a str {
+		changes
 			.iter()
 			.fold(self.path.as_deref(), |path, change| match change {
 				EnvChange::Clear => None,
@@ -592,55 +665,82 @@ impl Lookup {
 				EnvChange::Set(var, value) if var == "PATH" => Some(value.as_str()),
 				_ => path,
 			})
-			.unwrap_or(DEFAULT_PATH);
-		if builtin == Some(Builtin::Shell) {
-			// A builtin of the shell stands in for a program of its name, and
-			// runs unless `PATH` holds only files that cannot be executed under
-			// the name (`.` is a directory in each entry): `execvp` refuses it
-			// then.
-			return if only_unexecutable(path, cwd, name) {
-				Err(io::ErrorKind::PermissionDenied.into())
-			} else {
-				Ok(Program::Builtin)
+			.unwrap_or(DEFAULT_PATH)
+	}
+
+	fn find(&self, changes: &[EnvChange], name: &OsStr, cwd: &Path) -> io::Result<PathBuf> {
+		if has_separator(name) {
+			return match executable(cwd.join(name), cwd) {
+				Some(Candidate::Runs(path)) => Ok(path),
+				Some(Candidate::Denied) => Err(io::ErrorKind::PermissionDenied.into()),
+				None => Err(io::ErrorKind::NotFound.into()),
 			};
 		}
 		let mut denied = false;
-		for dir in std::env::split_paths(OsStr::new(path)) {
+		for dir in std::env::split_paths(OsStr::new(self.path_for(changes))) {
 			match executable(cwd.join(dir).join(name), cwd) {
-				Some(Candidate::Runs(file)) => return Ok(Program::Path(file)),
+				Some(Candidate::Runs(path)) => return Ok(path),
 				Some(Candidate::Denied) => denied = true,
 				None => {},
 			}
 		}
-		let kind = if denied {
-			io::ErrorKind::PermissionDenied
-		} else {
-			io::ErrorKind::NotFound
-		};
-		Err(kind.into())
+		Err(
+			if denied {
+				io::ErrorKind::PermissionDenied
+			} else {
+				io::ErrorKind::NotFound
+			}
+			.into(),
+		)
 	}
 
-	/// What runs `name` in-process: an engine intrinsic or a shell the engine
-	/// runs itself (`env bash -c …`, `xargs sh -c …`), or what pi adds to
-	/// them, a tool, an extra this shell offers, or a session command of the
-	/// run in flight ([`PiHost::resolve`](crate::host::PiHost)).
-	fn builtin(&self, name: &OsStr) -> Option<Builtin> {
-		let name = os_bytes(name);
-		if IntrinsicId::lookup(&name, ModeId::Bash).is_some()
-			|| crate::sys::shebang::is_self_shell(&name)
-		{
-			return Some(Builtin::Shell);
+	/// Recognize only wrappers that do nothing before executing their program.
+	fn wrapped(&self, command: &ShellCommand, cwd: &Path) -> Option<Program> {
+		if command.presented_argv0().is_some() {
+			return None;
 		}
-		(self.config.lookup(name.as_bstr()).is_some()
-			|| self.config.native_extra(name.as_bstr()).is_some()
-			|| self.config.commands.lookup(name.as_bstr()).is_some())
-		.then_some(Builtin::Added)
+		let args = command.args();
+		let word = |at: usize| args.get(at).and_then(|arg| arg.to_str());
+		let mut skip = usize::from(word(0) == Some("builtin"));
+		match word(skip)? {
+			"command" | "exec" => {
+				skip += 1;
+				if word(skip) == Some("--") {
+					skip += 1;
+				}
+			},
+			_ => return None,
+		}
+		let name = args.get(skip)?;
+		if name.is_empty()
+			|| name.as_encoded_bytes().first() == Some(&b'-')
+			|| builtin(&self.config, name.as_encoded_bytes()).is_some()
+		{
+			return None;
+		}
+		let path = self.find(command.env_changes(), name, cwd).ok()?;
+		Some(Program::Path { path, skip })
 	}
+}
+
+/// What runs `name` in-process: an engine intrinsic or a shell the engine
+/// runs itself (`env bash -c …`, `xargs sh -c …`), or what pi adds to
+/// them, a tool, an extra this shell offers, or a session command of the
+/// run in flight ([`PiHost::resolve`](crate::host::PiHost)).
+pub(super) fn builtin(config: &ToolConfig, name: &[u8]) -> Option<Builtin> {
+	if IntrinsicId::lookup(name, ModeId::Bash).is_some() || crate::sys::shebang::is_self_shell(name)
+	{
+		return Some(Builtin::Shell);
+	}
+	(config.lookup(name.as_bstr()).is_some()
+		|| config.native_extra(name.as_bstr()).is_some()
+		|| config.commands.lookup(name.as_bstr()).is_some())
+	.then_some(Builtin::Added)
 }
 
 /// What a name that runs in-process is.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Builtin {
+pub(super) enum Builtin {
 	/// A builtin of the shell or a shell the engine runs itself. It stands in
 	/// for the program of its name that `execvp` finds, so `PATH` can refuse
 	/// it ([`only_unexecutable`]).

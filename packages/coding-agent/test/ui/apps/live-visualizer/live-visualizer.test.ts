@@ -11,6 +11,19 @@ test("the live visualizer shows ASCII key names for mute and end", () => {
 	expect(rows.find(row => row.includes("mute"))).toContain("Space mute · Esc end");
 });
 
+test("reduce motion freezes the spectrum and working spinner without freezing the input level", () => {
+	const env = staticEnvironment(loadThemeSync("dark"), { reduceMotion: true });
+	const model = createLiveCallModel();
+	model.setPhase("working");
+	model.setInputLevel(0.02);
+	const view = () => LiveVisualizer({ model, onStop: () => {}, onToggleMute: () => {} });
+	const first = paintAppRows(view, env, 100);
+	model.setFrame(7);
+	expect(paintAppRows(view, env, 100)).toEqual(first);
+	model.setInputLevel(0.1);
+	expect(paintAppRows(view, env, 100)).not.toEqual(first);
+});
+
 const TRANSCRIPT = "hello   world\nthis is a long transcript 日本語 ".repeat(5);
 
 appSuite({

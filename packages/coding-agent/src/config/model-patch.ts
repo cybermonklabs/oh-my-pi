@@ -155,15 +155,15 @@ export function dropProviderModels(
 }
 
 /**
- * Merge `incoming` entries into a copy of `base`, keyed by `provider`+`id`.
- * Matches are replaced with `combine(existing, entry)`; new entries are
- * appended as `combine(undefined, entry)`.
+ * Merge `incoming` entries into a copy of `base`, keyed by `provider`+`id`, with one slice unit per
+ * base model indexed and per entry merged. Matches are replaced with `combine(existing, entry)`; new
+ * entries are appended as `combine(undefined, entry)`.
  */
-export function mergeByModelKey<T extends { provider: string; id: string }>(
+export function* mergeByModelKeySteps<T extends { provider: string; id: string }>(
 	base: readonly Model<Api>[],
 	incoming: readonly T[],
 	combine: (existing: Model<Api> | undefined, entry: T) => Model<Api>,
-): Model<Api>[] {
+): Generator<void, Model<Api>[], undefined> {
 	const merged = [...base];
 	if (incoming.length === 0) return merged;
 	// provider → id → index: no joined key string per row.
@@ -176,8 +176,12 @@ export function mergeByModelKey<T extends { provider: string; id: string }>(
 		}
 		return ids;
 	};
-	for (let i = 0; i < merged.length; i += 1) idsOf(merged[i].provider).set(merged[i].id, i);
+	for (let i = 0; i < merged.length; i += 1) {
+		yield;
+		idsOf(merged[i].provider).set(merged[i].id, i);
+	}
 	for (const entry of incoming) {
+		yield;
 		const ids = idsOf(entry.provider);
 		const existingIndex = ids.get(entry.id);
 		if (existingIndex !== undefined) {
@@ -263,7 +267,7 @@ export interface ModelPatch {
  * - `merge`: fold the patch into the base's (modelOverrides semantics).
  * - `replace`: the patch owns transport wholesale — same-id custom definitions
  *   already folded provider-level headers/compat in during parsing, so bundled
- *   transport metadata must not be re-merged (see `#mergeCustomModels`).
+ *   transport metadata must not be re-merged (see `#mergeCustomModelSteps`).
  */
 type ModelTransportPolicy = "merge" | "replace";
 export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: ModelTransportPolicy): Model<Api> {

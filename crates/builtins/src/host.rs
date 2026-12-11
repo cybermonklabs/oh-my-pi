@@ -34,7 +34,7 @@
 use std::{
 	cell::Cell,
 	collections::HashMap,
-	ffi::OsString,
+	ffi::{OsStr, OsString},
 	future::poll_fn,
 	io::{self, BufWriter, LineWriter, Read, Write},
 	panic::{AssertUnwindSafe, catch_unwind},
@@ -42,7 +42,7 @@ use std::{
 	pin::pin,
 	sync::{
 		Arc, OnceLock,
-		atomic::{AtomicBool, Ordering},
+		atomic::{AtomicBool, AtomicI32, Ordering},
 	},
 	time::{Duration, Instant},
 };
@@ -181,7 +181,8 @@ pub(crate) struct Host {
 	/// Unwrapped stdout retained for provider-aware self-read detection; only
 	/// kept for [`Utility::CHECKS_STDOUT_PATH`] utilities.
 	stdout_handle:         Option<OpenFile>,
-	/// Populated on the utility worker, where virtual handle queries may block.
+	/// Read on first use through the handle's async API (see
+	/// [`Host::stdout_file`]).
 	stdout_metadata:       OnceLock<Option<Metadata>>,
 	/// The effective umask, read once per invocation (see [`Host::umask`]).
 	umask:                 OnceLock<u32>,
@@ -200,7 +201,7 @@ pub(crate) struct Host {
 	sigpipe:               Arc<Sigpipe>,
 	/// Requests to the adapter's [`CommandRunner`]; `None` unless the utility
 	/// set [`Utility::RUNS_COMMANDS`].
-	commands:              Option<flume::Sender<CommandRequest>>,
+	commands:              Option<CommandLink>,
 	/// Raised when the utility reports an error yet goes on; `None` when the
 	/// shell asked for no such report.
 	reported_error:        Option<Arc<AtomicBool>>,
@@ -209,6 +210,8 @@ pub(crate) struct Host {
 	speech:                Option<Arc<dyn SpeechHost>>,
 	/// Immutable input supplied by an enclosing command, if any.
 	pub(crate) source_snapshot: Option<Arc<SourceSnapshot>>,
+	/// [`Invocation::too_long_to_caller`].
+	too_long_to_caller:    Option<Arc<AtomicI32>>,
 	/// The memory-backed stdout and stderr of an async utility; `None` for a
 	/// sync one, whose writers deliver on every write.
 	async_out:             Option<AsyncStreams>,
@@ -234,13 +237,16 @@ fn output_handle(file: &OpenFile) -> Option<OpenFile> {
 ///
 /// The metadata is taken from the handle itself rather than from the path it
 /// was opened by, so two descriptors onto one file compare equal however they
-/// were reached.
-fn handle_metadata(file: &OpenFile) -> Option<Metadata> {
+/// were reached. A provider file is asked through its async API: an async
+/// utility runs on the session's runtime, where pi-vfs's blocking query
+/// panics on a current-thread runtime and holds a worker on a multi-thread
+/// one.
+async fn handle_metadata(file: &OpenFile) -> Option<Metadata> {
 	match file {
 		// `Metadata::from_file` keeps the handle identity a Windows path stat
 		// drops; without it `path_is_stdout` can never match on Windows.
 		OpenFile::File(file) => Metadata::from_file(file).ok(),
-		OpenFile::Vfs(file) => file.metadata().ok(),
+		OpenFile::Vfs(file) => file.metadata_async().await.ok(),
 		OpenFile::Stream(_) => None,
 	}
 }
@@ -863,7 +869,7 @@ impl Host {
 	/// Whether `path` identifies the regular file currently backing stdout.
 	/// Always `false` unless the utility set [`Utility::CHECKS_STDOUT_PATH`].
 	pub async fn path_is_stdout(&self, path: &Path) -> bool {
-		match self.stdout_file() {
+		match self.stdout_file().await {
 			Some(stdout) => stdout.is(&self.vfs(), path).await,
 			None => false,
 		}
@@ -872,10 +878,17 @@ impl Host {
 	/// The regular file backing stdout, as a `Sync` value worker threads can
 	/// test paths against; `None` when stdout is no regular file or the
 	/// utility did not set [`Utility::CHECKS_STDOUT_PATH`].
-	pub fn stdout_file(&self) -> Option<StdoutFile> {
+	pub async fn stdout_file(&self) -> Option<StdoutFile> {
+		if self.stdout_metadata.get().is_none() {
+			let metadata = match &self.stdout_handle {
+				Some(handle) => handle_metadata(handle).await,
+				None => None,
+			};
+			let _ = self.stdout_metadata.set(metadata);
+		}
 		self.stdout_metadata
-			.get_or_init(|| self.stdout_handle.as_ref().and_then(handle_metadata))
-			.as_ref()
+			.get()
+			.and_then(Option::as_ref)
 			.filter(|stdout| stdout.is_file())
 			.map(|stdout| StdoutFile(stdout.clone()))
 	}
@@ -891,8 +904,8 @@ impl Host {
 	/// defeated by a path that is replaced, or a symlink that is retargeted,
 	/// between the check and the open.
 	/// Always `false` unless the utility set [`Utility::CHECKS_STDOUT_PATH`].
-	pub fn opened_is_stdout(&self, opened: &Metadata) -> bool {
-		self.stdout_file().is_some_and(|stdout| stdout.matches(opened))
+	pub async fn opened_is_stdout(&self, opened: &Metadata) -> bool {
+		self.stdout_file().await.is_some_and(|stdout| stdout.matches(opened))
 	}
 
 	/// Whether standard input is the regular file currently backing stdout.
@@ -903,11 +916,11 @@ impl Host {
 	/// paths, and a shell redirection (`< file` with `>> file`) is caught
 	/// without ever opening the file again.
 	/// Always `false` unless the utility set [`Utility::CHECKS_STDOUT_PATH`].
-	pub fn stdin_is_stdout(&self) -> bool {
-		let Some(stdout) = self.stdout_file() else {
+	pub async fn stdin_is_stdout(&self) -> bool {
+		let Some(stdout) = self.stdout_file().await else {
 			return false;
 		};
-		handle_metadata(self.stdin.file()).is_some_and(|stdin| stdout.matches(&stdin))
+		handle_metadata(self.stdin.file()).await.is_some_and(|stdin| stdout.matches(&stdin))
 	}
 
 	/// Whether stdout is the null device (`>/dev/null`).
@@ -957,6 +970,31 @@ impl Host {
 		self.speech.clone()
 	}
 
+	/// Whether the utility's caller retries a command line the system
+	/// refuses as too long ([`Invocation::too_long_to_caller`]): a utility
+	/// that has done nothing a retry would repeat when it runs its command
+	/// (`env` without `--env0-from`, `ifne`) then runs it with
+	/// [`ShellCommand::too_long_as_error`] and hands such a refusal up
+	/// ([`Host::hand_up_too_long`]).
+	#[must_use]
+	pub fn too_long_to_caller(&self) -> bool {
+		self.too_long_to_caller.is_some()
+	}
+
+	/// Hands `error`, a refusal of the utility's command as too long, to the
+	/// caller that retries it ([`Host::too_long_to_caller`]); `false` when
+	/// none asked or `error` carries no error number, and the utility
+	/// reports it itself.
+	pub fn hand_up_too_long(&self, error: &io::Error) -> bool {
+		match (&self.too_long_to_caller, error.raw_os_error()) {
+			(Some(slot), Some(code)) if code != 0 => {
+				slot.store(code, Ordering::Relaxed);
+				true
+			},
+			_ => false,
+		}
+	}
+
 	/// The async facade of the host filesystem, for utilities awaiting
 	/// provider I/O.
 	pub fn vfs(&self) -> omp_vfs::Fs {
@@ -1001,6 +1039,16 @@ impl Host {
 	pub fn error(&mut self, message: impl std::fmt::Display, code: i32) {
 		let _ = writeln!(self.stderr, "{}: {message}", self.name);
 		self.fail(code);
+	}
+
+	/// Writes `<name>: <message>` to stderr and leaves the exit status alone:
+	/// a disclosure, not a failure.
+	///
+	/// Written through a duplicate of the stream, so a caller holding the
+	/// host immutably can report something it could not determine.
+	pub fn warn(&self, message: impl std::fmt::Display) {
+		let mut stderr = self.stderr_clone();
+		let _ = writeln!(stderr, "{}: {message}", self.name);
 	}
 
 	/// Writes `<name>: <message>` followed by GNU's `Try '<name> --help' for
@@ -1209,7 +1257,9 @@ impl Host {
 	///   [`Utility::RUNS_COMMANDS`].
 	/// - Any other shell failure (bad working directory, redirection error).
 	pub fn run_command(&mut self, command: ShellCommand) -> io::Result<CommandStatus> {
-		self.spawn_command(command)?.wait()
+		let (requests, request, response) = self.enqueue(command, false)?;
+		requests.send(request).map_err(|_| cancelled_command())?;
+		response.recv().map_err(|_| cancelled_command())?
 	}
 
 	/// Starts `command` as [`Host::run_command`] does, without waiting for it.
@@ -1228,9 +1278,13 @@ impl Host {
 	///
 	/// Failures to run the command itself surface from [`RunningCommand::wait`].
 	pub fn spawn_command(&mut self, command: ShellCommand) -> io::Result<RunningCommand> {
-		let (commands, request, response) = self.enqueue(command)?;
-		commands.send(request).map_err(|_| cancelled_command())?;
-		Ok(RunningCommand { response })
+		let (requests, request, response) = self.enqueue(command, true)?;
+		let (Some(finished), Some(link)) = (&request.finished, &self.commands) else {
+			return Err(cancelled_command());
+		};
+		let (id, done) = (finished.id, link.finished.1.clone());
+		requests.send(request).map_err(|_| cancelled_command())?;
+		Ok(RunningCommand { response, id, done })
 	}
 
 	/// Async twin of [`Host::run_command`]; the adapter keeps serving command
@@ -1250,27 +1304,70 @@ impl Host {
 	/// As for [`Host::spawn_command`], with [`AsyncUtility::RUNS_COMMANDS`].
 	pub async fn spawn_command_async(&mut self, command: ShellCommand) -> io::Result<RunningCommandAsync> {
 		let _ = self.drain_output(true).await;
-		let (commands, request, response) = self.enqueue(command)?;
-		commands.send_async(request).await.map_err(|_| cancelled_command())?;
+		let (requests, request, response) = self.enqueue(command, false)?;
+		requests.send_async(request).await.map_err(|_| cancelled_command())?;
 		Ok(RunningCommandAsync { response })
 	}
 
 	/// Builds the request for `command`, flushing pending diagnostics first so
-	/// output stays in order.
+	/// output stays in order; `tracked` gives it a [`Finished`] for
+	/// [`RunningCommand::try_wait_any`] and [`RunningCommand::wait_any`].
 	fn enqueue(
 		&mut self,
 		mut command: ShellCommand,
+		tracked: bool,
 	) -> io::Result<(flume::Sender<CommandRequest>, CommandRequest, flume::Receiver<io::Result<CommandStatus>>)> {
-		let Some(commands) = self.commands.clone() else {
+		let Some(link) = self.commands.as_mut() else {
 			return Err(io::Error::new(
 				io::ErrorKind::Unsupported,
 				format!("{} cannot run commands", self.name),
 			));
 		};
+		let finished = tracked.then(|| link.finished());
+		let requests = link.requests.clone();
 		command.cwd = command.cwd.map(|dir| self.paths.resolve(dir));
 		let (reply, response) = flume::bounded(1);
 		let _ = self.stderr.flush();
-		Ok((commands, CommandRequest { command, reply }, response))
+		Ok((requests, CommandRequest { command, reply, finished }, response))
+	}
+}
+
+/// A host's end of the adapter's command requests ([`Host::run_command`]).
+struct CommandLink {
+	requests: flume::Sender<CommandRequest>,
+	/// The ids of the commands started with [`Host::spawn_command`] whose
+	/// reply is in (or will never come), in the order they finished: what
+	/// [`RunningCommand::try_wait_any`] reads instead of asking every
+	/// command it holds.
+	finished: (flume::Sender<u64>, flume::Receiver<u64>),
+	/// The id of the next command started.
+	next:     u64,
+}
+
+impl CommandLink {
+	fn new(requests: flume::Sender<CommandRequest>) -> Self {
+		Self { requests, finished: flume::unbounded(), next: 0 }
+	}
+
+	/// The [`Finished`] of the next command started.
+	fn finished(&mut self) -> Finished {
+		let id = self.next;
+		self.next += 1;
+		Finished { id, to: self.finished.0.clone() }
+	}
+}
+
+/// Sends its command's id to its host's [`CommandLink::finished`] when
+/// dropped: after the adapter sent the command's reply, or with the
+/// adapter, which then never sends it.
+struct Finished {
+	id: u64,
+	to: flume::Sender<u64>,
+}
+
+impl Drop for Finished {
+	fn drop(&mut self) {
+		let _ = self.to.send(self.id);
 	}
 }
 
@@ -1295,6 +1392,9 @@ impl RunningCommandAsync {
 #[must_use = "a started command should be waited for"]
 pub(crate) struct RunningCommand {
 	response: flume::Receiver<io::Result<CommandStatus>>,
+	/// Its id in its host's [`CommandLink::finished`], and that channel.
+	id:       u64,
+	done:     flume::Receiver<u64>,
 }
 
 impl RunningCommand {
@@ -1307,38 +1407,61 @@ impl RunningCommand {
 		self.response.recv().map_err(|_| cancelled_command())?
 	}
 
-	/// Removes a finished command without waiting, if one is ready.
-	pub fn try_wait_any(running: &mut Vec<Self>) -> Option<io::Result<CommandStatus>> {
-		let (index, response) = running.iter().enumerate().find_map(|(index, command)| {
-			match command.response.try_recv() {
-				Ok(status) => Some((index, status)),
-				Err(flume::TryRecvError::Disconnected) => Some((index, Err(cancelled_command()))),
-				Err(flume::TryRecvError::Empty) => None,
+	/// Removes a finished command without waiting, if one is ready, with
+	/// its index in `running`: it goes as by [`Vec::swap_remove`], so a
+	/// caller keeping per-command data in a parallel `Vec` removes the same
+	/// index. Every command of `running` comes from one host: the host's
+	/// [`CommandLink::finished`] names the commands that finished, avoiding
+	/// a scan of every parallel command. A singleton also checks its reply,
+	/// since separate singleton lists share the host's completion channel.
+	pub fn try_wait_any(running: &mut Vec<Self>) -> Option<(usize, io::Result<CommandStatus>)> {
+		loop {
+			let Ok(id) = running.first()?.done.try_recv() else {
+				break;
+			};
+			if let Some(finished) = Self::take(running, id) {
+				return Some(finished);
 			}
-		})?;
-		drop(running.swap_remove(index));
-		Some(response)
+		}
+		// Perl waits for individual children of one host in separate lists.
+		// Another child's poll may have consumed this child's notification;
+		// its own reply still determines whether it has finished.
+		if running.len() != 1 {
+			return None;
+		}
+		let status = match running[0].response.try_recv() {
+			Ok(status) => status,
+			Err(flume::TryRecvError::Disconnected) => Err(cancelled_command()),
+			Err(flume::TryRecvError::Empty) => return None,
+		};
+		drop(running.pop());
+		Some((0, status))
 	}
 
 	/// Waits for whichever of `running` finishes first and removes it from
-	/// the list; `None` when `running` is empty.
+	/// the list as [`RunningCommand::try_wait_any`] does, returning its
+	/// index; `None` when `running` is empty.
 	///
 	/// # Errors
 	///
 	/// As for [`Host::run_command`], for the command that finished.
-	pub fn wait_any(running: &mut Vec<Self>) -> Option<io::Result<CommandStatus>> {
-		if running.is_empty() {
-			return None;
+	pub fn wait_any(running: &mut Vec<Self>) -> Option<(usize, io::Result<CommandStatus>)> {
+		loop {
+			let id = running.first()?.done.recv().ok()?;
+			if let Some(finished) = Self::take(running, id) {
+				return Some(finished);
+			}
 		}
-		let (index, response) = running
-			.iter()
-			.enumerate()
-			.fold(flume::Selector::new(), |selector, (index, command)| {
-				selector.recv(&command.response, move |response| (index, response))
-			})
-			.wait();
-		drop(running.swap_remove(index));
-		Some(response.map_err(|_| cancelled_command()).flatten())
+	}
+
+	/// Removes the command `id` from `running`, with how it ended; `None`
+	/// when it is not there (it was waited for already, or dropped). Its
+	/// reply is in: the id comes after it, or once the adapter is gone.
+	fn take(running: &mut Vec<Self>, id: u64) -> Option<(usize, io::Result<CommandStatus>)> {
+		let index = running.iter().position(|command| command.id == id)?;
+		let command = running.swap_remove(index);
+		let status = command.response.try_recv().unwrap_or_else(|_| Err(cancelled_command()));
+		Some((index, status))
 	}
 }
 
@@ -1389,6 +1512,8 @@ pub struct ShellCommand {
 	source_snapshot: Option<Arc<SourceSnapshot>>,
 	/// Signal numbers to deliver to the command while it runs.
 	signals: Option<flume::Receiver<i32>>,
+	too_long_as_error: bool,
+	refusal_as_error: bool,
 }
 
 /// One environment change a [`ShellCommand`] makes for its own command,
@@ -1418,6 +1543,8 @@ impl ShellCommand {
 			env: Vec::new(),
 			source_snapshot: None,
 			signals: None,
+			too_long_as_error: false,
+			refusal_as_error: false,
 		}
 	}
 
@@ -1436,6 +1563,8 @@ impl ShellCommand {
 			env: Vec::new(),
 			source_snapshot: None,
 			signals: None,
+			too_long_as_error: false,
+			refusal_as_error: false,
 		}
 	}
 
@@ -1578,6 +1707,285 @@ impl ShellCommand {
 		self.signals = Some(signals);
 		self
 	}
+
+	/// Reports a program the system refuses to run because the command line
+	/// is too long (`E2BIG`, `ENAMETOOLONG`, `ENOMEM`: [`command_line_too_long`])
+	/// as that error from [`RunningCommand::wait`], with nothing printed for
+	/// it, so the utility can retry with fewer arguments (`xargs`). Only the
+	/// program the command names counts: a builtin's own `exec` (`eval '…;
+	/// exec prog'`) keeps the shell's diagnostic and status 126, since a retry
+	/// would repeat what the builtin did first. Otherwise, and on Windows, the
+	/// shell prints its diagnostic and the command ends with status 126.
+	pub fn too_long_as_error(mut self) -> Self {
+		self.too_long_as_error = true;
+		self
+	}
+
+	/// Whether [`ShellCommand::too_long_as_error`] was asked for (or
+	/// [`ShellCommand::refusal_as_error`]).
+	#[must_use]
+	pub fn too_long_is_error(&self) -> bool {
+		self.too_long_as_error
+	}
+
+	/// Reports every refusal of the system to start the program the command
+	/// names as that error from [`RunningCommand::wait`], with nothing
+	/// printed for it: a line too long, as [`ShellCommand::too_long_as_error`]
+	/// does, and any other (`EACCES`, `ENOENT` of a `#!` interpreter,
+	/// `ENAMETOOLONG` of a path), so the utility reports a command it cannot
+	/// run in its own words (`env`, in coreutils'). `ENOEXEC` is no refusal:
+	/// the shell runs such a file as a script, as `execvp` does. A builtin's
+	/// own `exec` keeps the shell's diagnostic, as for
+	/// [`ShellCommand::too_long_as_error`]; so does every refusal on Windows.
+	pub fn refusal_as_error(mut self) -> Self {
+		self.too_long_as_error = true;
+		self.refusal_as_error = true;
+		self
+	}
+
+	/// Whether [`ShellCommand::refusal_as_error`] was asked for.
+	#[must_use]
+	pub fn refusal_is_error(&self) -> bool {
+		self.refusal_as_error
+	}
+}
+
+/// Whether `error`, the failure to start `program` in the working directory
+/// `cwd` with a command line whose arguments take `line` bytes
+/// ([`line_bytes`]), is the system refusing the line as too long, as a
+/// command run with [`ShellCommand::too_long_as_error`] reports it: `E2BIG`,
+/// or `ENAMETOOLONG` or `ENOMEM` as GKE Sandbox (gVisor) says it. A utility
+/// that batches arguments retries such a line in halves, as GNU xargs does.
+///
+/// `ENOMEM` counts only for a line past [`GVISOR_EXEC_ARGS_MAX`]: gVisor
+/// before google/gvisor@bd278996 refuses such a line with `ENOMEM` when its
+/// strings end exactly on that limit with more to come. Linux's `ENOMEM` (the
+/// kernel out of memory) of so long a line is retried too, which costs only
+/// the halves' starts. A shorter line's `ENOMEM` is not its length: Linux's,
+/// or gVisor's when the environment's strings fill the limit, which fewer
+/// arguments cannot help.
+///
+/// `ENAMETOOLONG` counts only when nothing else can have caused it:
+/// - The line is longer than POSIX's least `ARG_MAX` (`_POSIX_ARG_MAX`,
+///   4,096 bytes), which no system refuses: a short line's `ENAMETOOLONG`
+///   is a path's, such as a `#!` interpreter's past `NAME_MAX`.
+/// - The program's path and the working directory are each shorter than
+///   `PATH_MAX`, with no name in them longer than `NAME_MAX`: a working
+///   directory past `PATH_MAX` refuses every command alike, however few its
+///   arguments.
+/// - A program named by its path is no `#!` script whose interpreter the
+///   system cannot reach by its path ([`interpreter_path_too_long`]),
+///   whatever the line's size, as GNU's xargs never splits it.
+///
+/// `program` is the name the utility gave: a relative path runs from `cwd`,
+/// and a bare name is looked up on `PATH`, where only a path that fits is
+/// found (the shell's twin reads that program: a refusal it finds to be the
+/// interpreter's reaches the utility without its `errno`). `cwd` is taken
+/// lexically normalized (`-execdir`'s `<dir>/./sub` is `<dir>/sub`), as the
+/// shell enters it.
+///
+/// The shell's twin, `refused_as_too_long` in pi-shell's VM
+/// (`bash/vm/command.rs`), decides which refusals reach the utility; the
+/// two apply the same rule.
+#[cfg(unix)]
+pub(crate) fn command_line_too_long(error: &io::Error, program: &Path, line: usize, cwd: &Path) -> bool {
+	use std::os::unix::ffi::OsStrExt as _;
+	match error.raw_os_error() {
+		Some(libc::E2BIG) => true,
+		Some(libc::ENOMEM) => line > GVISOR_EXEC_ARGS_MAX,
+		Some(libc::ENAMETOOLONG) if line > POSIX_ARG_MAX => {
+			let cwd = omp_vfs::normalize_lexically(cwd);
+			let named = program.as_os_str().as_bytes().contains(&b'/');
+			let program = if named { cwd.join(program) } else { program.to_path_buf() };
+			path_fits(&program) && path_fits(&cwd) && !(named && interpreter_path_too_long(&program, &cwd))
+		},
+		_ => false,
+	}
+}
+
+/// Whether the program at `path` is a `#!` script whose interpreter the
+/// system cannot reach by its path: the interpreter its first line names
+/// (read as the kernel reads it, from the file's first 256 bytes; relative
+/// to `cwd` when relative) is past `PATH_MAX` or holds a name past
+/// `NAME_MAX`, or looking it up fails with `ENAMETOOLONG` (a symlink on its
+/// way names one). Only read for an `ENAMETOOLONG` of a long line, the one
+/// refusal it decides. The shell's twin is `interpreter_path_too_long` in
+/// pi-shell's VM.
+#[cfg(unix)]
+fn interpreter_path_too_long(path: &Path, cwd: &Path) -> bool {
+	use std::{io::Read as _, os::unix::ffi::OsStrExt as _};
+	let Ok(mut file) = std::fs::File::open(path) else {
+		return false;
+	};
+	let mut head = [0; 256];
+	let mut used = 0;
+	while used < head.len() {
+		match file.read(&mut head[used..]) {
+			Ok(0) => break,
+			Ok(n) => used += n,
+			Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
+			Err(_) => return false,
+		}
+	}
+	let Some(line) = head[..used].strip_prefix(b"#!") else {
+		return false;
+	};
+	let line = &line[line.iter().take_while(|&&c| c == b' ' || c == b'\t').count()..];
+	let end = line
+		.iter()
+		.position(|&c| matches!(c, b' ' | b'\t' | b'\n' | b'\0'))
+		.unwrap_or(line.len());
+	if end == 0 {
+		return false;
+	}
+	let interpreter = cwd.join(std::ffi::OsStr::from_bytes(&line[..end]));
+	!path_fits(&interpreter)
+		|| std::fs::metadata(&interpreter).is_err_and(|error| error.raw_os_error() == Some(libc::ENAMETOOLONG))
+}
+
+/// POSIX's least `ARG_MAX` (`_POSIX_ARG_MAX`): no system refuses a command
+/// line whose arguments take no more.
+#[cfg(unix)]
+const POSIX_ARG_MAX: usize = 4096;
+
+/// The most bytes of argument strings, each with its NUL, that gVisor's
+/// `execve` copies (`ExecMaxTotalSize` in its
+/// `pkg/sentry/syscalls/linux/sys_thread.go`). Releases before
+/// google/gvisor@bd278996 refuse a longer line with `ENAMETOOLONG` when a
+/// string crosses the limit, and with `ENOMEM` when the strings end exactly
+/// on it and more follow (`CopyInVector` finds nothing left for the next
+/// one). The shell's twin is `GVISOR_EXEC_ARGS_MAX` in omp-shell's VM.
+#[cfg(unix)]
+const GVISOR_EXEC_ARGS_MAX: usize = 2 << 20;
+
+/// The bytes the arguments `argv` take in a command line: each string and
+/// its terminating NUL, as the system counts them.
+pub(crate) fn line_bytes<S: AsRef<OsStr>>(argv: impl IntoIterator<Item = S>) -> usize {
+	argv.into_iter().map(|arg| arg.as_ref().len() + 1).sum()
+}
+
+/// Whether the system takes `path` as a name: shorter than `PATH_MAX`, with
+/// no name in it longer than `NAME_MAX` (255 on Linux and macOS; the `libc`
+/// crate has no macOS constant).
+#[cfg(unix)]
+fn path_fits(path: &Path) -> bool {
+	use std::os::unix::ffi::OsStrExt as _;
+	const NAME_MAX: usize = 255;
+	let bytes = path.as_os_str().as_bytes();
+	bytes.len() < libc::PATH_MAX as usize && bytes.split(|&b| b == b'/').all(|name| name.len() <= NAME_MAX)
+}
+
+/// Windows commands are not split (the shell keeps its diagnostic for every
+/// refused start): see the Unix twin.
+#[cfg(not(unix))]
+pub(crate) fn command_line_too_long(_error: &io::Error, _program: &Path, _line: usize, _cwd: &Path) -> bool {
+	false
+}
+
+#[cfg(all(test, unix))]
+mod too_long_tests {
+	use std::{io, path::Path};
+
+	use super::{GVISOR_EXEC_ARGS_MAX, POSIX_ARG_MAX, command_line_too_long};
+
+	/// `E2BIG` is always a line too long; `ENAMETOOLONG` only for a line
+	/// longer than `_POSIX_ARG_MAX` when neither the program's path nor the
+	/// (normalized) working directory is past `PATH_MAX` or holds a name past
+	/// `NAME_MAX`; `ENOMEM` only past gVisor's limit (the test below); any
+	/// other error never is.
+	#[test]
+	fn enametoolong_is_a_line_too_long_only_when_no_path_is() {
+		let e2big = io::Error::from_raw_os_error(libc::E2BIG);
+		let enametoolong = io::Error::from_raw_os_error(libc::ENAMETOOLONG);
+		let path_max = libc::PATH_MAX as usize;
+		let longest = format!("/{}", "d/".repeat((path_max - 2) / 2));
+		let longest = &longest[..path_max - 1];
+		let too_long = format!("{longest}d");
+		let name = "n".repeat(255);
+		let long = POSIX_ARG_MAX + 1;
+		let fits = |program: &str, cwd: &str| {
+			command_line_too_long(&enametoolong, Path::new(program), long, Path::new(cwd))
+		};
+		assert!(command_line_too_long(&e2big, Path::new(&too_long), 2, Path::new(&too_long)));
+		assert!(fits("/usr/bin/printf", "/tmp"));
+		assert!(fits("printf", longest), "a bare name is looked up on PATH, not under the directory");
+		assert!(fits(&format!("/{name}"), &format!("/{name}")));
+		assert!(fits("/usr/bin/printf", longest));
+		assert!(!fits("/usr/bin/printf", &too_long), "a working directory past PATH_MAX");
+		assert!(!fits(&too_long, "/tmp"), "a program path past PATH_MAX");
+		assert!(!fits("./sub/printf", longest), "a relative program path runs from the directory");
+		assert!(!fits("/usr/bin/printf", &format!("/{name}n")), "a directory name past NAME_MAX");
+		assert!(!fits(&format!("{name}n"), "/tmp"), "a program name past NAME_MAX");
+		// `-execdir`'s `<dir>/./sub` is entered as `<dir>/sub`: `PATH_MAX`
+		// bytes as given, two fewer normalized.
+		let dir = &longest[..path_max - 4];
+		assert!(fits("/usr/bin/printf", &format!("{dir}/./d")), "the directory is taken normalized");
+		let short = |errno: i32, line: usize| {
+			command_line_too_long(&io::Error::from_raw_os_error(errno), Path::new("./s"), line, Path::new("/tmp"))
+		};
+		assert!(!short(libc::ENAMETOOLONG, POSIX_ARG_MAX), "a line no system refuses: a path's error");
+		assert!(short(libc::ENAMETOOLONG, POSIX_ARG_MAX + 1));
+		assert!(short(libc::E2BIG, 2), "E2BIG is the line's, however short");
+		let other = io::Error::from_raw_os_error(libc::EACCES);
+		assert!(!command_line_too_long(&other, Path::new("/usr/bin/printf"), long, Path::new("/tmp")));
+	}
+
+	/// `ENOMEM` is a line too long only for a line past gVisor's 2 MiB of
+	/// argument strings, which gVisor before google/gvisor@bd278996 refuses
+	/// with it when the strings end exactly on the limit; whatever the
+	/// program's path or the directory, since gVisor says it before it
+	/// looks either up. A line that fits is not refused for its length.
+	#[test]
+	fn enomem_is_a_line_too_long_only_past_gvisors_limit() {
+		let enomem = io::Error::from_raw_os_error(libc::ENOMEM);
+		let too_long = |program: &str, line: usize, cwd: &str| {
+			command_line_too_long(&enomem, Path::new(program), line, Path::new(cwd))
+		};
+		assert_eq!(GVISOR_EXEC_ARGS_MAX, 2 * 1024 * 1024);
+		assert!(too_long("/usr/bin/printf", GVISOR_EXEC_ARGS_MAX + 1, "/tmp"));
+		assert!(too_long("printf", 3 * GVISOR_EXEC_ARGS_MAX, "/tmp"));
+		let name = "n".repeat(256);
+		assert!(too_long(&format!("./{name}"), GVISOR_EXEC_ARGS_MAX + 1, "/tmp"), "a path is no matter");
+		assert!(!too_long("/usr/bin/printf", GVISOR_EXEC_ARGS_MAX, "/tmp"), "a line gVisor takes whole");
+		assert!(!too_long("/usr/bin/printf", POSIX_ARG_MAX + 1, "/tmp"));
+		assert!(!too_long("/usr/bin/printf", 2, "/tmp"));
+	}
+
+	/// An `ENAMETOOLONG` of a long line whose program is a `#!` script with
+	/// an interpreter the system cannot reach by its path (a symlink to a
+	/// name past `NAME_MAX`) is the interpreter's, whatever the line's size;
+	/// a script whose interpreter is reachable, and a program with no `#!`,
+	/// keep the line's (gVisor's `ENAMETOOLONG` for `E2BIG`).
+	#[test]
+	fn enametoolong_of_a_shebang_interpreter_is_no_line_too_long() {
+		use std::os::unix::fs::PermissionsExt as _;
+
+		let dir = tempfile::tempdir().unwrap();
+		let at = |name: &str| dir.path().join(name);
+		std::os::unix::fs::symlink(at(&"0".repeat(256)), at("ll")).unwrap();
+		for (name, text) in [
+			("s", format!("#!{}\n", at("ll").display())),
+			("tab", format!("#! \t{} -x\n", at("ll").display())),
+			("relative", "#!ll\n".to_owned()),
+			("sh", "#!/bin/sh\n".to_owned()),
+			("plain", "echo hi\n".to_owned()),
+		] {
+			std::fs::write(at(name), text).unwrap();
+			std::fs::set_permissions(at(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+		}
+		let enametoolong = io::Error::from_raw_os_error(libc::ENAMETOOLONG);
+		let too_long =
+			|program: &str, line: usize| command_line_too_long(&enametoolong, Path::new(program), line, dir.path());
+		let long = POSIX_ARG_MAX * 4;
+		for program in ["./s", "./tab", "./relative"] {
+			assert!(!too_long(program, long), "{program}: the interpreter's path is the error");
+		}
+		for program in ["./sh", "./plain", "./missing", "/usr/bin/printf"] {
+			assert!(too_long(program, long), "{program}: the line's");
+		}
+		let e2big = io::Error::from_raw_os_error(libc::E2BIG);
+		assert!(command_line_too_long(&e2big, Path::new("./s"), long, dir.path()), "E2BIG is the line's");
+	}
 }
 
 /// How a command run through [`Host::run_command`] ended.
@@ -1622,8 +2030,11 @@ impl From<std::process::ExitStatus> for CommandStatus {
 /// A [`Host::spawn_command`] call in flight from the utility's blocking worker
 /// to the adapter's [`CommandRunner`].
 struct CommandRequest {
-	command: ShellCommand,
-	reply:   flume::Sender<io::Result<CommandStatus>>,
+	command:  ShellCommand,
+	reply:    flume::Sender<io::Result<CommandStatus>>,
+	/// For a command started with [`Host::spawn_command`]: dropped once the
+	/// reply went out.
+	finished: Option<Finished>,
 }
 
 /// The error a utility sees once the adapter stops serving commands: the
@@ -1660,7 +2071,12 @@ pub trait CommandRunner: Send {
 	///
 	/// The future fails with [`io::ErrorKind::NotFound`] when nothing is named
 	/// `argv[0]`, [`io::ErrorKind::PermissionDenied`] when it cannot be
-	/// executed, and any other kind for other failures to run it.
+	/// executed, and any other kind for other failures to run it. A command
+	/// line the system refuses as too long fails with that error (`E2BIG`,
+	/// `ENAMETOOLONG`, `ENOMEM`) at least for a command that asks for it
+	/// ([`ShellCommand::too_long_is_error`]), and so does any other refusal
+	/// to start its program for a command that asks for that
+	/// ([`ShellCommand::refusal_is_error`]).
 	fn start(&mut self, command: ShellCommand) -> BoxFuture<'static, io::Result<CommandStatus>>;
 }
 
@@ -1677,8 +2093,9 @@ pub trait CommandRunner: Send {
 /// the utility exits.
 ///
 /// Construct via [`Host::stdout_writer`]; [`StreamWriter::line`] and
-/// [`StreamWriter::block`] force a policy for utilities with explicit
-/// buffering flags (`rg --line-buffered`).
+/// [`StreamWriter::block`] force a policy. An async utility writes to
+/// [`StreamWriter::Async`] instead and asks the host when to deliver
+/// ([`Host::flush_output`], [`Host::sync_output`]).
 pub(crate) enum StreamWriter {
 	/// Block-buffered: flushed when full, on drop, and on explicit `flush`.
 	Block(BufWriter<OpenFile>),
@@ -1883,10 +2300,314 @@ fn native_working_dir<'a>(filesystem: &BlockingFs, cwd: &'a Path) -> io::Result<
 	}
 }
 
+/// Where the environment of a tool program comes from ([`tool_process`]).
+#[derive(Clone, Copy)]
+pub(crate) enum ToolEnv {
+	/// The command's own variables alone: `env_clear` was called.
+	Cleared,
+	/// This process's environment with the command's changes.
+	Inherited,
+}
+
+/// Gives the program `command` spawns the OOM adjustment of tool processes
+/// on Linux: 1000, the kernel's maximum, so the kernel kills it, and what it
+/// starts, before the host when it picks one process to kill for lack of
+/// memory; a cgroup killed as a whole (`memory.oom.group=1`) takes the host
+/// too. Elsewhere `command` is left as it is.
+///
+/// Call it once the program, its arguments, its `argv[0]` (`arg0`, else the
+/// program) and its environment (`env`) are final: the child execs exactly
+/// these. After the fork the child writes its own value, then execs the
+/// program itself (a `pre_exec` hook): the path it names, else each match in
+/// the `PATH` of its environment (this process's where that sets none), as
+/// `posix_spawnp` does. So the host's value does not change, the program
+/// gets its environment byte for byte and keeps its pid and `argv[0]`, and
+/// the spawn fails with the exec's own error, `ENOEXEC` included, which no
+/// shell turns into a script run or an exit status. The hook makes std fork
+/// instead of using `posix_spawn`, which copies the host's page tables. A
+/// command whose strings hold a NUL byte is left as it is: its spawn fails
+/// as it does without the hook.
+pub(crate) fn tool_process<'a>(
+	command: &'a mut std::process::Command,
+	arg0: Option<&std::ffi::OsStr>,
+	env: ToolEnv,
+) -> &'a mut std::process::Command {
+	#[cfg(target_os = "linux")]
+	if let Some(exec) = ToolExec::new(command, arg0, env) {
+		use std::os::unix::process::CommandExt as _;
+
+		// SAFETY: the hook runs in the forked child, before its exec.
+		let hook = move || Err(unsafe { exec.run() });
+		// SAFETY: the hook makes only system calls on data prepared here,
+		// which a forked child of a multithreaded process may make.
+		unsafe { command.pre_exec(hook) };
+	}
+	#[cfg(not(target_os = "linux"))]
+	let _ = (arg0, env);
+	command
+}
+
+/// What the child of a tool process execs ([`tool_process`]), prepared
+/// before the fork so that the child only makes system calls.
+#[cfg(target_os = "linux")]
+struct ToolExec {
+	/// The files to exec, in order: the program's path, or its matches in
+	/// `PATH`.
+	files:    Vec<std::ffi::CString>,
+	/// The strings `argv` and `envp` point into.
+	_strings: Vec<std::ffi::CString>,
+	argv:     Vec<*const libc::c_char>,
+	envp:     Vec<*const libc::c_char>,
+}
+
+// SAFETY: `argv` and `envp` point into the heap buffers of `_strings`, which
+// live and stay unchanged as long as the struct; the hook only reads them.
+#[cfg(target_os = "linux")]
+unsafe impl Send for ToolExec {}
+// SAFETY: as above.
+#[cfg(target_os = "linux")]
+unsafe impl Sync for ToolExec {}
+
+#[cfg(target_os = "linux")]
+impl ToolExec {
+	/// `command`'s exec, `None` where one of its strings holds a NUL byte.
+	fn new(command: &std::process::Command, arg0: Option<&std::ffi::OsStr>, env: ToolEnv) -> Option<Self> {
+		use std::{
+			ffi::{CString, OsString},
+			os::unix::ffi::OsStrExt as _,
+		};
+
+		let c_string = |bytes: &[u8]| CString::new(bytes).ok();
+		let program = command.get_program();
+		let mut vars: Vec<(OsString, OsString)> = match env {
+			ToolEnv::Cleared => Vec::new(),
+			ToolEnv::Inherited => std::env::vars_os().collect(),
+		};
+		for (key, value) in command.get_envs() {
+			vars.retain(|(name, _)| name != key);
+			if let Some(value) = value {
+				vars.push((key.to_owned(), value.to_owned()));
+			}
+		}
+		let files = if program.as_bytes().contains(&b'/') {
+			vec![c_string(program.as_bytes())?]
+		} else if program.is_empty() {
+			Vec::new()
+		} else {
+			let path = match vars.iter().find(|(name, _)| name == "PATH") {
+				Some((_, path)) => Some(path.clone()),
+				None => std::env::var_os("PATH"),
+			};
+			let path = path.unwrap_or_else(|| OsString::from("/bin:/usr/bin"));
+			let mut files = Vec::new();
+			// An empty entry is the working directory, as `execvp` reads it.
+			for dir in path.as_bytes().split(|&byte| byte == b':') {
+				let mut file = dir.to_vec();
+				if !dir.is_empty() {
+					file.push(b'/');
+				}
+				file.extend_from_slice(program.as_bytes());
+				files.push(c_string(file.as_slice())?);
+			}
+			files
+		};
+		let mut strings = vec![c_string(arg0.unwrap_or(program).as_bytes())?];
+		for arg in command.get_args() {
+			strings.push(c_string(arg.as_bytes())?);
+		}
+		let argc = strings.len();
+		for (name, value) in &vars {
+			let mut var = name.as_bytes().to_vec();
+			var.push(b'=');
+			var.extend_from_slice(value.as_bytes());
+			strings.push(c_string(var.as_slice())?);
+		}
+		let pointers = |strings: &[CString]| {
+			let mut pointers: Vec<*const libc::c_char> = strings.iter().map(|s| s.as_ptr()).collect();
+			pointers.push(std::ptr::null());
+			pointers
+		};
+		let argv = pointers(&strings[..argc]);
+		let envp = pointers(&strings[argc..]);
+		Some(Self { files, _strings: strings, argv, envp })
+	}
+
+	/// Sets the OOM adjustment, then execs each file in turn; returns the
+	/// error of the exec as `execvp` reports it: the first that is not a
+	/// miss, else `EACCES` if a file was refused, else the last miss.
+	///
+	/// # Safety
+	///
+	/// Only in a forked child before it execs ([`prefer_oom_kill`]).
+	unsafe fn run(&self) -> io::Error {
+		// SAFETY: the caller's contract.
+		unsafe { prefer_oom_kill() };
+		let mut refused = false;
+		let mut last = libc::ENOENT;
+		for file in &self.files {
+			// SAFETY: NUL-terminated strings and NULL-terminated arrays that
+			// `self` owns; `execve` returns only on failure.
+			unsafe { libc::execve(file.as_ptr(), self.argv.as_ptr(), self.envp.as_ptr()) };
+			let errno = io::Error::last_os_error().raw_os_error().unwrap_or(libc::ENOENT);
+			match errno {
+				libc::EACCES => refused = true,
+				libc::ENOENT | libc::ESTALE | libc::ENOTDIR | libc::ENODEV | libc::ETIMEDOUT => {},
+				_ => return io::Error::from_raw_os_error(errno),
+			}
+			last = errno;
+		}
+		io::Error::from_raw_os_error(if refused { libc::EACCES } else { last })
+	}
+}
+
+/// Set `/proc/self/oom_score_adj` to 1000, the kernel's maximum, so the
+/// kernel prefers to kill this process over the host when it picks one
+/// process to kill for lack of memory. Best effort: a refused write leaves
+/// the value as it was. Makes only raw system calls: no allocation, no
+/// lock, no cancellation point, so a vfork child sharing the host's memory
+/// may call it too.
+///
+/// # Safety
+///
+/// Only in a child before it execs that is a vfork child (the kernel then
+/// changes its value alone) or has memory of its own (a fork child): a
+/// process sharing the host's memory otherwise sets the host's value too.
+#[cfg(target_os = "linux")]
+pub unsafe fn prefer_oom_kill() {
+	const VALUE: &[u8] = b"1000";
+	// SAFETY: a static C path and buffer; the fd is checked and closed.
+	unsafe {
+		let fd = libc::syscall(
+			libc::SYS_openat,
+			libc::AT_FDCWD,
+			c"/proc/self/oom_score_adj".as_ptr(),
+			libc::O_WRONLY | libc::O_CLOEXEC,
+		);
+		if fd >= 0 {
+			libc::syscall(libc::SYS_write, fd, VALUE.as_ptr(), VALUE.len());
+			libc::syscall(libc::SYS_close, fd);
+		}
+	}
+}
+
+/// Set in the process [`alone`] starts.
+#[cfg(all(test, target_os = "linux"))]
+const ALONE: &str = "OMP_BUILTINS_TEST_ALONE";
+
+/// How long a test run alone ([`alone`]) may take before it is killed.
+#[cfg(all(test, target_os = "linux"))]
+const ALONE_FOR: Duration = Duration::from_secs(120);
+
+/// Run test `name` of module `module` (its `module_path!()`) again, alone,
+/// in a process of its own whose environment adds `env`, and fail where it
+/// fails there; true in that process, where the caller runs the test's
+/// body. A change of the process's state there (its OOM adjustment, its
+/// `PATH`) reaches no other test: under libtest (`cargo test`, Bazel) the
+/// tests share their process. The process is killed and reaped where it
+/// outlasts [`ALONE_FOR`], and ends with this one.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn alone(module: &str, name: &str, env: &[(&str, &std::ffi::OsStr)]) -> bool {
+	use std::{
+		os::unix::process::CommandExt as _,
+		process::{Command, Stdio},
+		sync::mpsc,
+	};
+
+	if std::env::var_os(ALONE).is_some() {
+		return true;
+	}
+	// The test's path below the crate.
+	let module = module.split_once("::").map_or("", |(_, below)| below);
+	let mut command = Command::new(std::env::current_exe().unwrap());
+	command
+		.arg("--exact")
+		.arg(format!("{module}::{name}"))
+		.env(ALONE, "1")
+		.envs(env.iter().copied())
+		.stdin(Stdio::null())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped());
+	// SAFETY: prctl is async-signal-safe and takes no pointers.
+	unsafe {
+		command.pre_exec(|| {
+			libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+			Ok(())
+		});
+	}
+	let mut child = command.spawn().unwrap();
+	// Drained as the process writes, so a full pipe cannot stall it.
+	let (sent, output) = mpsc::channel();
+	let pipes: [Option<Box<dyn io::Read + Send>>; 2] = [
+		child.stdout.take().map(|pipe| Box::new(pipe) as Box<dyn io::Read + Send>),
+		child.stderr.take().map(|pipe| Box::new(pipe) as Box<dyn io::Read + Send>),
+	];
+	for mut pipe in pipes.into_iter().flatten() {
+		let sent = sent.clone();
+		std::thread::spawn(move || {
+			let mut bytes = Vec::new();
+			let _ = pipe.read_to_end(&mut bytes);
+			let _ = sent.send(String::from_utf8_lossy(&bytes).into_owned());
+		});
+	}
+	let deadline = Instant::now() + ALONE_FOR;
+	let status = loop {
+		if let Some(status) = child.try_wait().unwrap() {
+			break Some(status);
+		}
+		if Instant::now() >= deadline {
+			// SIGKILL to the unreaped child, then its reap.
+			let _ = child.kill();
+			child.wait().unwrap();
+			break None;
+		}
+		std::thread::sleep(Duration::from_millis(10));
+	};
+	// A program it started may hold its pipes still: wait for them a while.
+	let mut said = String::new();
+	for _ in 0..2 {
+		match output.recv_timeout(Duration::from_secs(10)) {
+			Ok(text) => said.push_str(&text),
+			Err(_) => said.push_str("<a pipe of the test's process stayed open>"),
+		}
+	}
+	let status = status.unwrap_or_else(|| panic!("the test alone ran past {ALONE_FOR:?}: {said}"));
+	assert!(status.success(), "the test alone failed: {said}");
+	assert!(said.contains("1 passed"), "the process ran no test: {said}");
+	false
+}
+
+/// For test `name` of module `module` (its `module_path!()`): its OOM
+/// adjustment in a process of its own ([`alone`]), lowered there below 1000
+/// where it was 1000; `None` in the process that ran it there, and where
+/// the kernel keeps it at 1000 (a privileged writer set that as the
+/// minimum), so a test that reads 1000 in a child cannot tell whether the
+/// child's spawn set it. A test that a tool process of this build runs (a
+/// bash tool command) starts at 1000; the value of the test runner itself
+/// never changes.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn below_tool_score(module: &str, name: &str) -> Option<String> {
+	if !alone(module, name, &[]) {
+		return None;
+	}
+	let score = "/proc/self/oom_score_adj";
+	if std::fs::read_to_string(score).ok()?.trim() == "1000" {
+		let _ = std::fs::write(score, "999");
+	}
+	let baseline = std::fs::read_to_string(score).ok()?;
+	if baseline.trim() == "1000" {
+		eprintln!("skipping: this process's OOM adjustment cannot go below 1000");
+		return None;
+	}
+	Some(baseline)
+}
+
 impl ChildEnv {
 	/// Builds a `Command` for `program` with the shell's working directory and
 	/// environment, stderr piped, and (unix) in a new session with no
 	/// controlling terminal, so a `/dev/tty` open fails instead of prompting.
+	/// Spawn it through [`tool_process`] (`ToolEnv::Cleared`) once its
+	/// arguments and environment are final, so the program gets the OOM
+	/// adjustment of tool processes on Linux.
 	///
 	/// Stdin and stdout are left untouched for the caller to wire; they default
 	/// to inherited, so a caller that leaves them alone MUST redirect them.
@@ -1903,6 +2624,16 @@ impl ChildEnv {
 		#[cfg(unix)]
 		std::os::unix::process::CommandExt::setsid(&mut command, true);
 		Ok(command)
+	}
+
+	/// The shell's working directory, for something that resolves a relative
+	/// path the way the shell's children do without starting one.
+	///
+	/// `Err` when the shell sits in a virtual directory, which no process can
+	/// enter.
+	#[cfg(unix)]
+	pub fn native_cwd(&self) -> io::Result<&Path> {
+		native_working_dir(&self.filesystem, &self.cwd)
 	}
 
 	/// Drains a child's piped stderr into the command's standard error on a
@@ -2124,6 +2855,18 @@ pub(crate) fn strip_errno(error: &io::Error) -> String {
 	message
 }
 
+/// The `strerror` text of a failure to run a command, as GNU's xargs and
+/// find print it: [`strip_errno`], with POSIX's words for the bare kinds a
+/// [`CommandRunner`] reports for its own lookup (`NotFound`: nothing has
+/// the name; `PermissionDenied`: nothing with it can be executed).
+pub(crate) fn run_strerror(error: &io::Error) -> String {
+	match (error.raw_os_error(), error.kind()) {
+		(None, io::ErrorKind::NotFound) => "No such file or directory".to_owned(),
+		(None, io::ErrorKind::PermissionDenied) => "Permission denied".to_owned(),
+		_ => strip_errno(error),
+	}
+}
+
 /// POSIX `strerror` text for an OS error kind. Kinds that cover several errnos
 /// on unix (`PermissionDenied` is both `EPERM` and `EACCES`) keep the native
 /// text there, which is already exact.
@@ -2265,6 +3008,14 @@ pub struct Invocation {
 	pub speech:         Option<Arc<dyn SpeechHost>>,
 	/// Immutable input carried by the invoking shell, for the snapshot loader.
 	pub source_snapshot: Option<Arc<SourceSnapshot>>,
+	/// Set when the extra's caller retries a command line the system refuses
+	/// as too long (the extra runs as the command of `xargs` or `find -exec
+	/// … +`): an extra that has done nothing a retry would repeat when it
+	/// runs its command (`env` without `--env0-from`, `ifne`) then stores
+	/// here the error of such a refusal of its command
+	/// ([`Host::hand_up_too_long`]), prints nothing for it, and exits 126.
+	/// Zero until then; `None` when nobody asks.
+	pub too_long_to_caller: Option<Arc<AtomicI32>>,
 }
 
 impl Invocation {
@@ -2286,6 +3037,7 @@ impl Invocation {
 			reported_error: None,
 			speech: None,
 			source_snapshot: None,
+			too_long_to_caller: None,
 		}
 	}
 
@@ -2305,6 +3057,7 @@ impl Invocation {
 			reported_error,
 			speech,
 			source_snapshot,
+			too_long_to_caller,
 		} = self;
 		Opened {
 			name: if name.is_empty() { default_name.to_string() } else { name },
@@ -2322,6 +3075,7 @@ impl Invocation {
 			reported_error,
 			speech,
 			source_snapshot,
+			too_long_to_caller,
 		}
 	}
 }
@@ -2341,6 +3095,7 @@ pub(crate) struct Opened {
 	pub reported_error: Option<Arc<AtomicBool>>,
 	pub source_snapshot: Option<Arc<SourceSnapshot>>,
 	pub speech:         Option<Arc<dyn SpeechHost>>,
+	pub too_long_to_caller: Option<Arc<AtomicI32>>,
 }
 
 impl Opened {
@@ -2353,11 +3108,38 @@ impl Opened {
 	}
 }
 
-/// Writes `text` to the descriptor `file` when it is open, ignoring failures:
-/// the diagnostics of an invocation that ends before it has a [`Host`].
-fn write_to(file: Option<&OpenFile>, text: std::fmt::Arguments<'_>) {
-	if let Some(file) = file {
-		let _ = file.clone().write_fmt(text);
+/// How an invocation ends before its body runs: its exit status, and the
+/// text it reports (a usage error, `--help`, a stream it cannot open) with the
+/// descriptor that text goes to.
+///
+/// [`Early::finish`] writes the text through the async output sinks. The
+/// descriptor can be a provider file (an engine pipe, `$(…)`), whose blocking
+/// write would hold the runtime thread the adapter runs on, and panics on a
+/// current-thread runtime. The shell's cancellation of the run ends the wait
+/// for room: a pipe nothing drains must not keep the run past its timeout.
+struct Early {
+	code:   i32,
+	report: Option<(OpenFile, String)>,
+}
+
+impl Early {
+	/// Ends with `code` and reports nothing.
+	const fn status(code: i32) -> Self {
+		Self { code, report: None }
+	}
+
+	/// Ends with `code` after writing `text` to `file`, when it is open.
+	fn report(code: i32, file: Option<&OpenFile>, text: String) -> Self {
+		Self { code, report: file.map(|file| (file.clone(), text)) }
+	}
+
+	/// Writes the report, ignoring failures, until the report is out or
+	/// `cancel` fires, and returns the exit status.
+	async fn finish(self, cancel: Option<CancellationToken>) -> i32 {
+		if let Some((file, text)) = self.report {
+			report_async(Some(file), text, cancel).await;
+		}
+		self.code
 	}
 }
 
@@ -2366,10 +3148,11 @@ fn write_to(file: Option<&OpenFile>, text: std::fmt::Arguments<'_>) {
 /// Must be awaited on a tokio runtime: the body runs on a blocking worker.
 pub(crate) async fn run_utility<U: Utility>(invocation: Invocation) -> i32 {
 	let spec = Spec::of_sync::<U>();
+	let early_cancel = invocation.cancel.clone();
 	let Prepared { parsed, mut host, commands, cancel, cancel_flag, _cancel_on_drop } =
 		match prepare::<U>(invocation, spec) {
 			Ok(prepared) => prepared,
-			Err(code) => return code,
+			Err(early) => return early.finish(early_cancel).await,
 		};
 
 	let handle = tokio::task::spawn_blocking(move || {
@@ -2391,10 +3174,11 @@ pub(crate) async fn run_utility<U: Utility>(invocation: Invocation) -> i32 {
 /// its body on the calling task.
 pub(crate) async fn run_async_utility<U: AsyncUtility>(invocation: Invocation) -> i32 {
 	let spec = Spec::of_async::<U>();
+	let early_cancel = invocation.cancel.clone();
 	let Prepared { parsed, mut host, commands, cancel, cancel_flag, _cancel_on_drop } =
 		match prepare::<U>(invocation, spec) {
 			Ok(prepared) => prepared,
-			Err(code) => return code,
+			Err(early) => return early.finish(early_cancel).await,
 		};
 
 	// On cancel the body is dropped, which cancels whatever it awaits.
@@ -2419,41 +3203,39 @@ struct Prepared<P> {
 /// Rewrites and parses `argv` and builds the host. `Err` carries the exit
 /// status when the invocation ends early (usage error, `--help`, host
 /// failure).
-fn prepare<P: clap::Parser>(invocation: Invocation, spec: Spec) -> Result<Prepared<P>, i32> {
+fn prepare<P: clap::Parser>(invocation: Invocation, spec: Spec) -> Result<Prepared<P>, Early> {
 	let mut invocation = invocation.open(spec.name);
 	let argv = std::mem::take(&mut invocation.argv);
 	let [_, stdout, stderr] = &invocation.stdio;
+	let cancel = invocation.cancel.clone();
 
 	let argv = match (spec.rewrite_argv)(argv) {
 		Ok(argv) => argv,
 		Err(message) => {
-			write_to(stderr.as_ref(), format_args!("{}: {message}\n", spec.name));
-			return Err(spec.usage_error.into());
+			let text = format!("{}: {message}\n", spec.name);
+			return Err(Early::report(spec.usage_error.into(), stderr.as_ref(), text));
 		},
 	};
-
 	let parsed = match P::try_parse_from(&argv) {
 		Ok(parsed) => parsed,
 		Err(err) => {
 			// clap reports `--help` and `--version` as errors; those belong on
 			// stdout with a success status, everything else on stderr.
-			if err.use_stderr() {
-				write_to(stderr.as_ref(), format_args!("{err}"));
-				return Err(spec.usage_error.into());
-			}
-			write_to(stdout.as_ref(), format_args!("{err}"));
-			return Err(0);
+			return Err(if err.use_stderr() {
+				Early::report(spec.usage_error.into(), stderr.as_ref(), err.to_string())
+			} else {
+				Early::report(0, stdout.as_ref(), err.to_string())
+			});
 		},
 	};
 
 	let runner = invocation.commands.take().filter(|_| spec.runs_commands);
-	let cancel = invocation.cancel.clone();
 	let mut host = build_host(invocation, spec)?;
 	let cancel_flag = host.cancel_flag();
 	let cancel_on_drop = CancelOnDrop(Arc::clone(&cancel_flag));
 	let commands = runner.map(|runner| {
 		let (sender, requests) = flume::unbounded();
-		host.commands = Some(sender);
+		host.commands = Some(CommandLink::new(sender));
 		(runner, requests)
 	});
 	Ok(Prepared { parsed, host, commands, cancel, cancel_flag, _cancel_on_drop: cancel_on_drop })
@@ -2510,10 +3292,12 @@ async fn drive(
 				if let Some((runner, _)) = commands.as_mut() {
 					// The answer goes nowhere once the utility stopped waiting
 					// (it was cancelled); the command still runs to its end.
-					let CommandRequest { command, reply } = request;
+					let CommandRequest { command, reply, finished } = request;
 					let started = runner.start(command);
 					running.push(async move {
 						let _ = reply.send(started.await);
+						// After the reply: whoever reads the id finds it in.
+						drop(finished);
 					});
 				}
 			},
@@ -2639,7 +3423,7 @@ fn settle(name: &str, outcome: std::thread::Result<i32>, host: &mut Host) -> i32
 /// environment into an owned [`Host`] that can move to a blocking thread.
 /// `Err` carries the exit status when a closed descriptor cannot be backed by
 /// the null device.
-fn build_host(invocation: Opened, spec: Spec) -> Result<Host, i32> {
+fn build_host(invocation: Opened, spec: Spec) -> Result<Host, Early> {
 	let Spec { checks_stdout_path, owns_cancellation, async_io, .. } = spec;
 	let paths = invocation.paths();
 	let Opened {
@@ -2650,17 +3434,18 @@ fn build_host(invocation: Opened, spec: Spec) -> Result<Host, i32> {
 		reported_error,
 		speech,
 		source_snapshot,
+		too_long_to_caller,
 		..
 	} = invocation;
 	let (stdin, stdout, stderr_file) = match (or_null(stdin), or_null(stdout), or_null(stderr_file)) {
 		(Ok(stdin), Ok(stdout), Ok(stderr_file)) => (stdin, stdout, stderr_file),
 		(stdin, stdout, stderr_file) => {
-			if let Ok(stderr_file) = &stderr_file
-				&& let Some(error) = stdin.err().or(stdout.err())
-			{
-				write_to(Some(stderr_file), format_args!("{invoked}: {error}\n"));
-			}
-			return Err(1);
+			return Err(match (&stderr_file, stdin.err().or(stdout.err())) {
+				(Ok(stderr_file), Some(error)) => {
+					Early::report(1, Some(stderr_file), format!("{invoked}: {error}\n"))
+				},
+				_ => Early::status(1),
+			});
 		},
 	};
 	// The `OpenFile` is kept alive by the `Stdin` below, so the fd stays valid.
@@ -2756,6 +3541,7 @@ fn build_host(invocation: Opened, spec: Spec) -> Result<Host, i32> {
 		reported_error,
 		speech,
 		source_snapshot,
+		too_long_to_caller,
 		async_out,
 		stdin_source: None,
 	})
@@ -3067,17 +3853,30 @@ async fn drained_status(context: &ProcContext, code: i32) -> i32 {
 }
 
 /// Reports `text` on `file` (when open) through the async output sinks, for
-/// invocations that end before they have a host or context.
-pub(crate) async fn report_async(file: Option<OpenFile>, text: String) {
+/// invocations that end before they have a host or context. The shell's
+/// cancellation of the run ends the wait for room: a pipe nothing drains
+/// must not keep the run past its timeout.
+pub(crate) async fn report_async(file: Option<OpenFile>, text: String, cancel: Option<CancellationToken>) {
 	let Some(file) = file else {
 		return;
 	};
 	let sigpipe = Arc::new(Sigpipe::default());
-	let gate = CommandCancel { flag: Arc::new(AtomicBool::new(false)), token: None, silences: false };
+	let gate =
+		CommandCancel { flag: Arc::new(AtomicBool::new(false)), token: cancel.clone(), silences: false };
 	let regular_file = Destination::of(&file).regular_file;
 	let mut out = async_out_for(file, GuardedStream::Stderr, regular_file, &sigpipe, &gate);
 	let _ = out.write_all(text.as_bytes());
-	let _ = out.drain(true).await;
+	match cancel {
+		Some(token) => {
+			tokio::select! {
+				_ = out.drain(true) => {},
+				() = token.cancelled() => {},
+			}
+		},
+		None => {
+			let _ = out.drain(true).await;
+		},
+	}
 }
 
 /// Implements `clap::Parser` for a builder-style utility: `$ty` stores the
@@ -3126,11 +3925,195 @@ mod testing {
 
 	use parking_lot::Mutex;
 
+	#[cfg(all(target_os = "linux", any(feature = "util.cat", feature = "util.rg", feature = "util.find")))]
+	use super::{Fd, Invocation};
 	use super::{
 		Arc, AsyncStreams, AsyncUtility, AtomicBool, CancellationToken, CommandCancel, GuardedStream, HashMap, Host, OpenFile,
 		OsString, PathBuf, Read, ShellPaths, Sigpipe, SigpipeGuard, Spec, Stdin, StreamWriter, Utility, Write,
 		async_out_for, io, openfile, output_handle, run_caught, run_caught_async,
 	};
+	#[cfg(all(target_os = "linux", any(feature = "util.rg", feature = "util.find")))]
+	use super::run_async_utility;
+	#[cfg(all(target_os = "linux", feature = "util.cat"))]
+	use super::run_utility;
+
+	/// `command`, a [`super::ChildEnv::command`] whose arguments are final,
+	/// spawned as its callers spawn it and run to the end.
+	#[cfg(target_os = "linux")]
+	fn tool_output(command: &mut std::process::Command) -> io::Result<std::process::Output> {
+		super::tool_process(command, None, super::ToolEnv::Cleared).output()
+	}
+
+	/// An executable file `name` in `dir` holding `body`.
+	#[cfg(target_os = "linux")]
+	pub(crate) fn executable(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
+		use std::os::unix::fs::PermissionsExt as _;
+
+		let file = dir.join(name);
+		std::fs::write(&file, body).unwrap();
+		std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+		file
+	}
+
+	/// Failure mode: a program a builtin starts, its child included, keeps
+	/// Oh My Pi's OOM adjustment, so the kernel, picking one process to kill
+	/// for lack of memory, may kill Oh My Pi in its place; or the spawn
+	/// changes Oh My Pi's own value.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn child_env_sets_oom_score_without_changing_the_host() {
+		let score = "/proc/self/oom_score_adj";
+		let Some(before) =
+			super::below_tool_score(module_path!(), "child_env_sets_oom_score_without_changing_the_host")
+		else {
+			return;
+		};
+		let (host, _) = Host::for_test("oom-score", "", "/");
+		let mut command = host.child_env().command("/bin/sh").unwrap();
+		command.args([
+			"-c",
+			"read -r score < /proc/self/oom_score_adj; printf '%s\\n' \"$score\"; \
+			 /bin/cat /proc/self/oom_score_adj; :",
+		]);
+		let output = tool_output(&mut command).unwrap();
+		assert_eq!(std::fs::read_to_string(score).unwrap(), before);
+		assert!(output.status.success(), "{output:?}");
+		assert_eq!(output.stdout, b"1000\n1000\n");
+	}
+
+	/// Failure mode: a tool program that cannot start (a script whose `#!`
+	/// interpreter is missing, a file without `#!` that the kernel cannot
+	/// load) is reported as a program that ran and exited 127, or the file
+	/// runs as shell code, where its spawn failed with the OS error before:
+	/// `rsync` reports a remote shell that exited instead of "Failed to
+	/// exec", `sort` keeps a compressor that cannot run.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_tool_program_that_cannot_exec_fails_its_spawn_as_it_does_unwrapped() {
+		let dir = tempfile::tempdir().unwrap();
+		let (host, _) = Host::for_test("oom-score", "", dir.path());
+		let errno = |spawned: io::Result<std::process::Output>| spawned.err().and_then(|err| err.raw_os_error());
+		for (name, body, expected) in [
+			("no-interpreter", "#!/nonexistent/interpreter\n", libc::ENOENT),
+			("no-shebang", "echo ran as shell code\n", libc::ENOEXEC),
+		] {
+			let script = executable(dir.path(), name, body);
+			let wrapped = errno(tool_output(&mut host.child_env().command(&script).unwrap()));
+			let unwrapped = errno(std::process::Command::new(&script).output());
+			assert_eq!((wrapped, unwrapped), (Some(expected), Some(expected)), "{name}");
+		}
+	}
+
+	/// Failure mode: the program gets the environment a shell imports
+	/// instead of the shell's own: `dash` drops names that are not shell
+	/// identifiers (an exported Bash function) and resets `IFS` and
+	/// `OPTIND`.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_tool_program_gets_its_environment_unchanged() {
+		let vars =
+			[("BASH_FUNC_f%%", "() { echo f; }"), ("a.b", "1"), ("IFS", ":"), ("OPTIND", "5")];
+		let (mut host, _) = Host::for_test("oom-score", "", "/");
+		for (name, value) in vars {
+			host.set_test_var(name, value);
+		}
+		let output = tool_output(&mut host.child_env().command("/usr/bin/env").unwrap()).unwrap();
+		let printed = String::from_utf8_lossy(&output.stdout);
+		let mut lines: Vec<&str> = printed.lines().collect();
+		lines.sort_unstable();
+		let mut expected: Vec<String> = vars.iter().map(|(name, value)| format!("{name}={value}")).collect();
+		expected.sort_unstable();
+		assert_eq!(lines, expected, "{output:?}");
+	}
+
+	/// Failure mode: a tool program whose OOM adjustment the kernel refuses
+	/// to raise does not start. A process that is not dumpable owns none of
+	/// its `/proc` files, so its forked child cannot write its value, and
+	/// the exec makes the program dumpable again.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_tool_program_whose_score_write_is_refused_still_starts() {
+		let score = "/proc/self/oom_score_adj";
+		let Some(before) =
+			super::below_tool_score(module_path!(), "a_tool_program_whose_score_write_is_refused_still_starts")
+		else {
+			return;
+		};
+		// SAFETY: prctl with scalar arguments.
+		unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong) };
+		let refused = std::fs::write(score, before.trim()).is_err();
+		let mut command = std::process::Command::new("/bin/cat");
+		command.arg(score);
+		let output = super::tool_process(&mut command, None, super::ToolEnv::Inherited).output();
+		// SAFETY: as above.
+		unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 1 as libc::c_ulong) };
+		if !refused {
+			eprintln!("skipping: a process that is not dumpable still writes its own OOM adjustment here");
+			return;
+		}
+		let output = output.unwrap();
+		assert!(output.status.success(), "{output:?}");
+		assert_eq!(String::from_utf8_lossy(&output.stdout), before);
+	}
+
+	/// Failure mode: a missing or non-executable tool program spawns and
+	/// fails later, or a program found by its bare name runs with another
+	/// `argv[0]`, or without the OOM adjustment, with and without `PATH`.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn tool_programs_keep_their_spawn_errors_and_argv0() {
+		use std::{ffi::OsStr, os::unix::fs::PermissionsExt as _, process::Command};
+
+		if super::below_tool_score(module_path!(), "tool_programs_keep_their_spawn_errors_and_argv0").is_none() {
+			return;
+		}
+		let dir = tempfile::tempdir().unwrap();
+		let plain = dir.path().join("plain");
+		std::fs::write(&plain, "exit 0\n").unwrap();
+		std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
+		let spawn = |command: &mut Command| {
+			super::tool_process(command, None, super::ToolEnv::Inherited).output()
+		};
+		for (program, kind) in [
+			(OsStr::new("/nonexistent/program"), io::ErrorKind::NotFound),
+			(OsStr::new("no-such-program"), io::ErrorKind::NotFound),
+			(plain.as_os_str(), io::ErrorKind::PermissionDenied),
+		] {
+			let spawned = spawn(Command::new(program).env("PATH", "/usr/bin:/bin"));
+			assert_eq!(spawned.map_err(|err| err.kind()).err(), Some(kind), "{program:?}");
+		}
+		let script = ["-c", "printf '%s ' \"$0\"; /bin/cat /proc/self/oom_score_adj"];
+		let output = spawn(Command::new("sh").args(script).env("PATH", "/usr/bin:/bin")).unwrap();
+		assert_eq!(String::from_utf8_lossy(&output.stdout), "sh 1000\n", "{output:?}");
+		// Without `PATH` the child searches this process's.
+		let output = spawn(Command::new("sh").args(script).env_remove("PATH")).unwrap();
+		assert_eq!(String::from_utf8_lossy(&output.stdout), "sh 1000\n", "{output:?}");
+	}
+
+	/// Failure mode: a program named relative to the child's working
+	/// directory, by a path or through an empty `PATH` entry, which
+	/// `execvp` searches as the working directory, is looked up in this
+	/// process's working directory, or runs without the OOM adjustment
+	/// (sed's `s///e` runs `sh` that way).
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_program_relative_to_the_working_directory_runs_there() {
+		use std::process::Command;
+
+		if super::below_tool_score(module_path!(), "a_program_relative_to_the_working_directory_runs_there")
+			.is_none()
+		{
+			return;
+		}
+		let dir = tempfile::tempdir().unwrap();
+		executable(dir.path(), "tool", "#!/bin/sh\nprintf '%s ' \"$0\"; /bin/cat /proc/self/oom_score_adj\n");
+		for (program, path) in [("tool", ""), ("tool", "/nonexistent::/bin"), ("./tool", "/bin")] {
+			let mut command = Command::new(program);
+			command.current_dir(dir.path()).env("PATH", path);
+			let output = super::tool_process(&mut command, None, super::ToolEnv::Inherited).output().unwrap();
+			assert_eq!(String::from_utf8_lossy(&output.stdout), format!("{program} 1000\n"), "{path:?}");
+		}
+	}
 
 	/// Captured in-memory output from [`Host::for_test`].
 	pub(crate) struct Capture {
@@ -3271,6 +4254,7 @@ mod testing {
 				reported_error:        None,
 				speech:                None,
 				source_snapshot:       None,
+				too_long_to_caller:    None,
 				async_out,
 				stdin_source:          None,
 			};
@@ -3311,6 +4295,13 @@ mod testing {
 			self.env.insert(key.to_string(), value.to_string());
 		}
 
+		/// Gives a test host the filesystem `fs` (a provider's, say), keeping
+		/// its working directory.
+		pub(crate) fn set_test_fs(&mut self, fs: &omp_vfs::Fs) {
+			self.paths =
+				ShellPaths::new(self.paths.cwd().to_path_buf(), fs, None, std::iter::empty::<(i32, OpenFile)>());
+		}
+
 		/// Requests cancellation on a test host.
 		pub(crate) fn cancel_for_test(&self) {
 			self.cancel.store(true, super::Ordering::Relaxed);
@@ -3323,6 +4314,43 @@ mod testing {
 		}
 	}
 
+	#[test]
+	fn shell_commands_keep_refusal_reporting_opt_in() {
+		for command in [
+			super::ShellCommand::new(vec!["true".into()]),
+			super::ShellCommand::line("true"),
+		] {
+			assert!(!command.too_long_is_error());
+			assert!(!command.refusal_is_error());
+		}
+	}
+
+	#[test]
+	fn individual_command_waits_keep_replies_after_another_child_polls() {
+		use super::{CommandStatus, RunningCommand};
+
+		let (done, completed) = flume::unbounded();
+		let (first_reply, first_response) = flume::bounded(1);
+		let (second_reply, second_response) = flume::bounded(1);
+		let mut first = vec![RunningCommand { response: first_response, id: 0, done: completed.clone() }];
+		let mut second = vec![RunningCommand { response: second_response, id: 1, done: completed }];
+
+		second_reply.send(Ok(CommandStatus::Signaled(15))).unwrap();
+		done.send(1).unwrap();
+		assert!(RunningCommand::try_wait_any(&mut first).is_none());
+		assert!(matches!(
+			RunningCommand::try_wait_any(&mut second),
+			Some((0, Ok(CommandStatus::Signaled(15))))
+		));
+		assert!(second.is_empty());
+
+		drop(first_reply);
+		let (index, result) = RunningCommand::try_wait_any(&mut first).expect("the adapter dropped the reply");
+		assert_eq!(index, 0);
+		assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+		assert!(first.is_empty());
+	}
+
 	/// `poll` never reports the null device readable on macOS and the BSDs, so
 	/// a utility whose stdin is `/dev/null` (the bash tool wires it there)
 	/// waited for cancellation before it saw EOF. Stdin from a pipe still polls.
@@ -3333,6 +4361,48 @@ mod testing {
 		assert_eq!(super::pollable_fd(&null), None);
 		let (reader, _writer) = std::io::pipe().unwrap();
 		assert!(super::pollable_fd(&OpenFile::from(reader)).is_some());
+	}
+
+	/// The write end of a pipe that no process reads: every write fails with
+	/// `EPIPE`. A child forked by another test may still hold the read end
+	/// after this process drops it, so wait for all such copies to close.
+	#[cfg(unix)]
+	pub(crate) fn widowed_pipe() -> OpenFile {
+		let (reader, writer) = std::io::pipe().expect("pipe");
+		drop(reader);
+		widow(OpenFile::from(writer), || std::thread::sleep(std::time::Duration::from_millis(1)))
+	}
+
+	/// Waits for every read end to close; a lingering reader fails the test
+	/// after a minute rather than hanging it.
+	#[cfg(unix)]
+	fn widow(writer: OpenFile, mut while_read: impl FnMut()) -> OpenFile {
+		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+		while !writer.reader_gone() {
+			assert!(std::time::Instant::now() < deadline, "a read end of the pipe is still open after 60 s");
+			while_read();
+		}
+		writer
+	}
+
+	/// A forked child's read end keeps writes working until it exits.
+	#[cfg(unix)]
+	#[test]
+	fn a_widowed_pipe_waits_for_a_child_that_holds_its_read_end() {
+		let (reader, writer) = std::io::pipe().unwrap();
+		let mut holder = std::process::Command::new("sleep").arg("600").stdin(reader).spawn().unwrap();
+		let mut writer = OpenFile::from(writer);
+		writer.write_all(b"x").expect("the child's copy of the read end keeps the pipe read");
+		let mut waits = 0;
+		let mut writer = widow(writer, || {
+			waits += 1;
+			if waits == 1 {
+				holder.kill().unwrap();
+				holder.wait().unwrap();
+			}
+		});
+		assert!(waits >= 1, "widow returned while the child held the read end");
+		assert_eq!(writer.write(b"x").unwrap_err().kind(), io::ErrorKind::BrokenPipe);
 	}
 
 	#[cfg(windows)]
@@ -3374,7 +4444,7 @@ mod testing {
 		std::fs::write(&other, "other\n").unwrap();
 		std::fs::rename(&other, &path).unwrap();
 		assert!(!host.path_is_stdout(&path).await, "the path no longer names the output file");
-		assert!(host.opened_is_stdout(&opened), "the handle still names the output file");
+		assert!(host.opened_is_stdout(&opened).await, "the handle still names the output file");
 	}
 
 	/// Parses `argv` and runs `U` against an in-memory host, mirroring what the
@@ -3385,8 +4455,42 @@ mod testing {
 		stdin: &str,
 		cwd: impl Into<PathBuf>,
 	) -> (i32, Capture) {
+		run_util_env::<U>(argv, stdin, cwd, &[])
+	}
+
+	/// [`run_util`] with `env` exported in the host environment, for a utility
+	/// whose behaviour depends on a variable (the locale, `RSYNC_*`).
+	pub(crate) fn run_util_env<U: Utility>(
+		argv: &[&str],
+		stdin: &str,
+		cwd: impl Into<PathBuf>,
+		env: &[(&str, &str)],
+	) -> (i32, Capture) {
 		let spec = Spec::of_sync::<U>();
 		let (mut host, capture) = test_host(spec, stdin, cwd);
+		for (key, value) in env {
+			host.set_test_var(key, value);
+		}
+		let code = match parse_for_test::<U>(spec, argv, &mut host) {
+			Ok(parsed) => run_caught::<U>(parsed, &mut host),
+			Err(code) => code,
+		};
+		(code, capture)
+	}
+
+	/// [`run_util`] on the filesystem `fs` (a provider, say) instead of the
+	/// host's own. Only Unix tests use it.
+	#[cfg(unix)]
+	pub(crate) fn run_util_on<U: Utility>(
+		fs: &omp_vfs::Fs,
+		argv: &[&str],
+		stdin: &str,
+		cwd: impl Into<PathBuf>,
+	) -> (i32, Capture) {
+		let cwd = cwd.into();
+		let spec = Spec::of_sync::<U>();
+		let (mut host, capture) = test_host(spec, stdin, cwd.clone());
+		host.paths = ShellPaths::new(cwd, fs, None, std::iter::empty());
 		let code = match parse_for_test::<U>(spec, argv, &mut host) {
 			Ok(parsed) => run_caught::<U>(parsed, &mut host),
 			Err(code) => code,
@@ -3458,6 +4562,212 @@ mod testing {
 		tree
 	}
 
+	/// The pauses between the checks of a wait only polling can see: 1 ms
+	/// at first, twice as long after each failed check, and at most 20 ms, so
+	/// a long wait costs almost no CPU.
+	#[cfg(any(
+		all(feature = "util.rsync", any(unix, windows)),
+		all(feature = "util.cat", target_os = "linux")
+	))]
+	pub(crate) struct Backoff(std::time::Duration);
+
+	#[cfg(any(
+		all(feature = "util.rsync", any(unix, windows)),
+		all(feature = "util.cat", target_os = "linux")
+	))]
+	impl Backoff {
+		pub(crate) const fn new() -> Self {
+			Self(std::time::Duration::from_millis(1))
+		}
+
+		/// The pause before the next check; it doubles the one after, up to
+		/// 20 ms.
+		pub(crate) fn pause(&mut self) -> std::time::Duration {
+			let pause = self.0;
+			self.0 = (pause * 2).min(std::time::Duration::from_millis(20));
+			pause
+		}
+	}
+
+	/// Hooks keyed by path, each run once by a [`run_hook`] for its path, in
+	/// the order registered ([`SwapTree::swap_at`] and [`hook_at`] register
+	/// them).
+	#[cfg(any(feature = "util.cp", feature = "util.find", feature = "util.grep", feature = "util.rg", feature = "util.rm"))]
+	type Hook = (PathBuf, Box<dyn FnOnce() + Send>);
+	#[cfg(any(feature = "util.cp", feature = "util.find", feature = "util.grep", feature = "util.rg", feature = "util.rm"))]
+	static HOOKS: Mutex<Vec<Hook>> = Mutex::new(Vec::new());
+
+	/// Runs `hook` at a later [`run_hook`] for `path`: the first one, or the
+	/// one after those that run the hooks registered before it for `path`.
+	#[cfg(all(unix, any(feature = "util.cp", feature = "util.rm")))]
+	pub(crate) fn hook_at(path: PathBuf, hook: impl FnOnce() + Send + 'static) {
+		HOOKS.lock().push((path, Box::new(hook)));
+	}
+
+	/// Runs (once) the hook a test registered for `path`, if any: the seam
+	/// where a test swaps an entry a walk listed before the utility reaches
+	/// it, or a source cp is about to open.
+	#[cfg(any(feature = "util.cp", feature = "util.find", feature = "util.grep", feature = "util.rg", feature = "util.rm"))]
+	pub(crate) fn run_hook(path: &std::path::Path) {
+		let hook = {
+			let mut hooks = HOOKS.lock();
+			let found = hooks.iter().position(|(hooked, _)| hooked == path);
+			found.map(|index| hooks.remove(index).1)
+		};
+		if let Some(hook) = hook {
+			hook();
+		}
+	}
+
+	/// Errors keyed by path, each returned once by a [`fault`] for its path
+	/// ([`fault_at`] registers them).
+	#[cfg(all(unix, feature = "util.cp"))]
+	static FAULTS: Mutex<Vec<(PathBuf, i32)>> = Mutex::new(Vec::new());
+
+	/// Makes the next [`fault`] for `path` fail with the OS error `errno`.
+	#[cfg(all(unix, feature = "util.cp"))]
+	pub(crate) fn fault_at(path: PathBuf, errno: i32) {
+		FAULTS.lock().push((path, errno));
+	}
+
+	/// Fails (once) with the error a test registered for `path`, if any: the
+	/// seam where a test makes a step of cp past the extended attributes fail.
+	#[cfg(all(unix, feature = "util.cp"))]
+	pub(crate) fn fault(path: &std::path::Path) -> std::io::Result<()> {
+		let mut faults = FAULTS.lock();
+		match faults.iter().position(|(faulted, _)| faulted == path) {
+			Some(index) => Err(std::io::Error::from_raw_os_error(faults.remove(index).1)),
+			None => Ok(()),
+		}
+	}
+
+	/// A tree for the symlink-swap tests in a fresh canonical temporary
+	/// directory `base`: `root/sub/decoy.txt` holding `inside`, and next to
+	/// `root` the directory `outside/` with a `decoy.txt` holding `outside`.
+	#[cfg(all(unix, any(feature = "util.find", feature = "util.grep", feature = "util.rg")))]
+	pub(crate) struct SwapTree {
+		_dir:        tempfile::TempDir,
+		pub base:    PathBuf,
+		/// The walk root.
+		pub root:    PathBuf,
+		/// The directory a swap replaces with a symlink to `outside`.
+		pub sub:     PathBuf,
+		pub outside: PathBuf,
+		/// Where a swap moves `sub`.
+		pub parked:  PathBuf,
+		swapped:     Arc<AtomicBool>,
+	}
+
+	#[cfg(all(unix, any(feature = "util.find", feature = "util.grep", feature = "util.rg")))]
+	impl SwapTree {
+		pub(crate) fn new(inside: &str, outside: &str) -> Self {
+			let dir = tempfile::tempdir().unwrap();
+			let base = std::fs::canonicalize(dir.path()).unwrap();
+			let (root, outside_dir) = (base.join("root"), base.join("outside"));
+			let sub = root.join("sub");
+			std::fs::create_dir_all(&sub).unwrap();
+			std::fs::create_dir_all(&outside_dir).unwrap();
+			std::fs::write(sub.join("decoy.txt"), inside).unwrap();
+			std::fs::write(outside_dir.join("decoy.txt"), outside).unwrap();
+			let parked = base.join("parked");
+			Self { _dir: dir, base, root, sub, outside: outside_dir, parked, swapped: Arc::default() }
+		}
+
+		/// Moves `sub` to `parked` and puts a symlink to `outside` in its
+		/// place at the first [`run_hook`] for `at`.
+		pub(crate) fn swap_at(&self, at: PathBuf) {
+			let (sub, outside, parked) = (self.sub.clone(), self.outside.clone(), self.parked.clone());
+			let swapped = Arc::clone(&self.swapped);
+			HOOKS.lock().push((
+				at,
+				Box::new(move || {
+					std::fs::rename(&sub, parked).unwrap();
+					std::os::unix::fs::symlink(outside, &sub).unwrap();
+					swapped.store(true, std::sync::atomic::Ordering::SeqCst);
+				}),
+			));
+		}
+
+		/// Replaces `sub/decoy.txt` with a symlink to `outside/decoy.txt` at
+		/// the first [`run_hook`] for `at`.
+		#[cfg(feature = "util.grep")]
+		pub(crate) fn swap_file_at(&self, at: PathBuf) {
+			let (file, target) = (self.sub.join("decoy.txt"), self.outside.join("decoy.txt"));
+			let swapped = Arc::clone(&self.swapped);
+			HOOKS.lock().push((
+				at,
+				Box::new(move || {
+					std::fs::remove_file(&file).unwrap();
+					std::os::unix::fs::symlink(target, &file).unwrap();
+					swapped.store(true, std::sync::atomic::Ordering::SeqCst);
+				}),
+			));
+		}
+
+		/// Whether the swap ran.
+		pub(crate) fn swapped(&self) -> bool {
+			self.swapped.load(std::sync::atomic::Ordering::SeqCst)
+		}
+	}
+
+	/// Runs `script` in a real shell with every builtin registered, from `cwd`
+	/// with `stdin` on fd 0, returning its status, stdout, and stderr.
+	///
+	/// Utilities that set [`Utility::RUNS_COMMANDS`] need this: an in-memory
+	/// [`Host::for_test`] has no shell to run their commands in.
+	pub(crate) async fn run_script(
+		script: &str,
+		stdin: &str,
+		cwd: &std::path::Path,
+	) -> (i32, String, String) {
+		use std::io::Seek;
+
+		use bstr::BString;
+		use omp_shell::{
+			session::{RunStdio, Session, SessionConfig},
+			sys::StdFs,
+		};
+
+		let mut shell = Session::new(SessionConfig {
+			env: std::env::vars_os()
+				.filter(|(name, _)| !name.as_encoded_bytes().starts_with(b"PI_"))
+				.map(|(name, value)| {
+					(BString::from(name.as_encoded_bytes()), BString::from(value.as_encoded_bytes()))
+				})
+				.collect(),
+			cwd: BString::from(cwd.as_os_str().as_encoded_bytes()),
+			fs: Box::new(StdFs::default()),
+			vfs: None,
+			runtime: tokio::runtime::Handle::current(),
+			extras: None,
+			output_decoding: None,
+		})
+		.expect("test shell");
+
+		let mut input = tempfile::tempfile().expect("stdin file");
+		input.write_all(stdin.as_bytes()).expect("write stdin");
+		input.rewind().expect("rewind stdin");
+		let output = tempfile::tempfile().expect("stdout file");
+		let error = tempfile::tempfile().expect("stderr file");
+		let stdio = RunStdio {
+			stdin: Some(input),
+			stdout: Some(output.try_clone().expect("stdout")),
+			stderr: Some(error.try_clone().expect("stderr")),
+		};
+		let result = shell
+			.run(script, stdio, tokio_util::sync::CancellationToken::new())
+			.await
+			.expect("run test script");
+
+		let read = |mut file: std::fs::File| {
+			let mut text = String::new();
+			file.rewind().expect("rewind capture");
+			file.read_to_string(&mut text).expect("read capture");
+			text
+		};
+		(result.status, read(output), read(error))
+	}
+
 	/// Runs the extra `argv` through [`run`](crate::extras::run) from `cwd`
 	/// with `stdin` on fd 0 and the process environment plus `env`, returning
 	/// its status, stdout, and stderr.
@@ -3494,6 +4804,35 @@ mod testing {
 		env: &[(&str, &str)],
 		cancel: Option<CancellationToken>,
 	) -> (i32, Vec<u8>, Vec<u8>) {
+		run_extra_cancellable_with(argv, stdin, cwd, env, cancel, |vars, cwd, stdout, stderr| {
+			Box::new(TestRunner::new(vars, cwd, stdout, stderr))
+		})
+		.await
+	}
+
+	/// [`run_extra`] with commands served by the supplied runner.
+	pub(crate) async fn run_extra_with(
+		argv: &[&str],
+		stdin: &str,
+		cwd: &std::path::Path,
+		env: &[(&str, &str)],
+		runner: impl FnOnce(HashMap<String, String>, PathBuf, std::fs::File, std::fs::File)
+			-> Box<dyn super::CommandRunner>,
+	) -> (i32, String, String) {
+		let (code, stdout, stderr) =
+			run_extra_cancellable_with(argv, stdin.as_bytes(), cwd, env, None, runner).await;
+		(code, String::from_utf8_lossy_owned(stdout), String::from_utf8_lossy_owned(stderr))
+	}
+
+	async fn run_extra_cancellable_with(
+		argv: &[&str],
+		stdin: &[u8],
+		cwd: &std::path::Path,
+		env: &[(&str, &str)],
+		cancel: Option<CancellationToken>,
+		runner: impl FnOnce(HashMap<String, String>, PathBuf, std::fs::File, std::fs::File)
+			-> Box<dyn super::CommandRunner>,
+	) -> (i32, Vec<u8>, Vec<u8>) {
 		use std::io::Seek;
 
 		let mut input = tempfile::tempfile().expect("stdin file");
@@ -3503,7 +4842,7 @@ mod testing {
 		let error = tempfile::tempfile().expect("stderr file");
 		let mut vars: HashMap<String, String> = std::env::vars().collect();
 		vars.extend(env.iter().map(|(name, value)| ((*name).to_string(), (*value).to_string())));
-		let runner = TestRunner::new(
+		let runner = runner(
 			vars.clone(),
 			cwd.to_path_buf(),
 			output.try_clone().expect("stdout"),
@@ -3520,7 +4859,7 @@ mod testing {
 			crate::extras::Fd::File(output.try_clone().expect("stdout")),
 			crate::extras::Fd::File(error.try_clone().expect("stderr")),
 		];
-		invocation.commands = Some(Box::new(runner));
+		invocation.commands = Some(runner);
 		invocation.cancel = cancel;
 		let code = crate::extras::run(invocation).await;
 
@@ -3531,6 +4870,246 @@ mod testing {
 			bytes
 		};
 		(code, read(output), read(error))
+	}
+
+	/// A `sh -c` script that prints an `@ N` line for its N arguments, then
+	/// each of them on a line of its own.
+	#[cfg(target_os = "linux")]
+	pub(crate) const SHOW_ARGS: &str = "echo \"@ $#\"; printf '%s\\n' \"$@\"";
+
+	/// The arguments of each line [`SHOW_ARGS`] ran, in order.
+	#[cfg(target_os = "linux")]
+	pub(crate) fn lines_run(stdout: &str) -> Vec<Vec<&str>> {
+		let mut lines: Vec<(usize, Vec<&str>)> = Vec::new();
+		for row in stdout.lines() {
+			match row.strip_prefix("@ ") {
+				Some(count) => lines.push((count.parse().unwrap(), Vec::new())),
+				None => lines.last_mut().expect("an argument before any line").1.push(row),
+			}
+		}
+		for (count, args) in &lines {
+			assert_eq!(*count, args.len(), "a line printed its arguments whole");
+		}
+		lines.into_iter().map(|(_, args)| args).collect()
+	}
+
+	/// How the running kernel answers an `execve` of `argv` with exactly the
+	/// environment `env` from `cwd`, as [`TestRunner`] starts a command:
+	/// `Some(errno)` when it refuses the line as too long (`E2BIG`, or
+	/// `ENAMETOOLONG` or `ENOMEM` as GKE's gVisor says it: `ENOMEM` only for
+	/// argument strings past [`super::GVISOR_EXEC_ARGS_MAX`]), `None` when the
+	/// program starts (it runs to its end, its output discarded). Panics on
+	/// any other failure.
+	///
+	/// The kernels count different things (measured on Linux 6.12 and on GKE's
+	/// gVisor at stack rlimits of 8 MiB, 128 MiB and none). Linux (fs/exec.c,
+	/// `bprm_stack_limits` and `do_execveat_common`) refuses with `E2BIG` once
+	/// the program's path, every argument and environment string with its
+	/// NUL, and a pointer for each argument and environment entry pass a
+	/// quarter of the stack rlimit (at least 128 KiB, at most 6 MiB), or once
+	/// one string passes 128 KiB. gVisor (pkg/sentry/syscalls/linux/
+	/// sys_thread.go, `ExecMaxTotalSize`) counts no pointers, does not count
+	/// the path apart from `argv[0]`, and counts the environment on its own:
+	/// it refuses once the argument strings with their NULs pass 2 MiB, or the
+	/// environment's do, whatever the stack rlimit. GKE's gVisor allows one
+	/// string up to 512 KiB and says `ENAMETOOLONG`, or `ENOMEM` when the
+	/// strings end exactly on 2 MiB with more to come (google/gvisor@bd278996
+	/// makes both `E2BIG`). xargs and find size their lines by glibc's
+	/// `sysconf(_SC_ARG_MAX)`, a quarter of the stack rlimit (6 MiB at most),
+	/// counting the strings, the pointers and the environment, less 2,048
+	/// bytes.
+	#[cfg(target_os = "linux")]
+	pub(crate) fn exec_refusal(argv: &[&str], env: &HashMap<String, String>, cwd: &std::path::Path) -> Option<i32> {
+		let spawned = std::process::Command::new(argv[0])
+			.args(&argv[1..])
+			.current_dir(cwd)
+			.env_clear()
+			.envs(env)
+			.stdin(std::process::Stdio::null())
+			.stdout(std::process::Stdio::null())
+			.stderr(std::process::Stdio::null())
+			.spawn();
+		match spawned {
+			Ok(mut child) => {
+				child.wait().expect("wait for the probe");
+				None
+			},
+			Err(error) => match error.raw_os_error() {
+				Some(errno @ (libc::E2BIG | libc::ENAMETOOLONG)) => Some(errno),
+				Some(libc::ENOMEM) if super::line_bytes(argv) > super::GVISOR_EXEC_ARGS_MAX => Some(libc::ENOMEM),
+				_ => panic!("exec of a {}-word line failed otherwise: {error}", argv.len()),
+			},
+		}
+	}
+
+	/// The kernel and the limits this process execs under, for a test to say
+	/// which rule it saw: the kernel's release, the stack rlimit, and
+	/// `sysconf(_SC_ARG_MAX)`.
+	#[cfg(target_os = "linux")]
+	pub(crate) fn exec_limits() -> String {
+		let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+		let mut stack = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+		// SAFETY: getrlimit writes into the struct it is given.
+		unsafe { libc::getrlimit(libc::RLIMIT_STACK, &mut stack) };
+		// SAFETY: sysconf has no preconditions.
+		let arg_max = unsafe { libc::sysconf(libc::_SC_ARG_MAX) };
+		format!(
+			"kernel {}, stack rlimit {} (hard {}), sysconf(_SC_ARG_MAX) {arg_max}",
+			release.trim(),
+			stack.rlim_cur,
+			stack.rlim_max
+		)
+	}
+
+	/// The first executable `name` on this process's `PATH`, as an absolute path.
+	///
+	/// A test's external program, wherever the machine keeps it (`/usr/bin` on
+	/// Debian, `/run/current-system/sw/bin` on NixOS).
+	#[cfg(unix)]
+	pub(crate) fn on_path(name: &str) -> String {
+		use std::os::unix::fs::PermissionsExt as _;
+
+		let path = std::env::var_os("PATH").unwrap_or_default();
+		std::env::split_paths(&path)
+			.map(|dir| dir.join(name))
+			.find(|file| {
+				file.is_absolute()
+					&& std::fs::metadata(file)
+						.is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+			})
+			.unwrap_or_else(|| panic!("no executable {name} on PATH"))
+			.display()
+			.to_string()
+	}
+
+	/// What a [`Refusing`] runner was asked to run: how many arguments past
+	/// its `fixed` words each line had, and the arguments of the lines it
+	/// "ran".
+	#[cfg(unix)]
+	#[derive(Default)]
+	pub(crate) struct Refused {
+		pub(crate) tried: Vec<usize>,
+		pub(crate) ran:   Vec<String>,
+		/// The argument counts of the lines asked for after the reply to the
+		/// first refusal of a single argument went out: once the utility
+		/// reads that reply, nothing more may start.
+		pub(crate) after_lone_refusal: Vec<usize>,
+		lone_refusal_answered: bool,
+	}
+
+	/// A reply of a [`Refusing`] runner.
+	#[cfg(unix)]
+	type Reply = io::Result<super::CommandStatus>;
+
+	/// A [`CommandRunner`](super::CommandRunner) standing in for a system
+	/// that refuses, with the error `errno`, every command line with more
+	/// than `most` arguments after its first `fixed` words, and runs every
+	/// other line as a command that succeeds without doing anything. A
+	/// refusal reaches the utility as the shell's does: as the error when the
+	/// command asked to hear of it ([`ShellCommand::too_long_as_error`] for a
+	/// line too long by [`command_line_too_long`](super::command_line_too_long),
+	/// [`ShellCommand::refusal_as_error`] for any), else as status 126 (the
+	/// shell's diagnostic, not written here).
+	#[cfg(unix)]
+	pub(crate) struct Refusing {
+		fixed:      usize,
+		most:       usize,
+		errno:      i32,
+		seen:       Arc<Mutex<Refused>>,
+		/// Replies are held back until this many lines were asked for.
+		hold_until: usize,
+		/// The held replies, in the order their lines were asked for, each
+		/// with whether it refuses a single argument.
+		held:       Vec<(flume::Sender<Reply>, Reply, bool)>,
+		/// Disconnects once the last held reply so far has gone out: the
+		/// next one waits for it.
+		delivered:  Option<flume::Receiver<()>>,
+	}
+
+	#[cfg(unix)]
+	impl Refusing {
+		/// The runner, and what it records.
+		pub(crate) fn new(fixed: usize, most: usize, errno: i32) -> (Self, Arc<Mutex<Refused>>) {
+			let seen = Arc::new(Mutex::new(Refused::default()));
+			let runner = Self {
+				fixed,
+				most,
+				errno,
+				seen: Arc::clone(&seen),
+				hold_until: 0,
+				held: Vec::new(),
+				delivered: None,
+			};
+			(runner, seen)
+		}
+
+		/// Answers none of the first `count` lines until the last of them is
+		/// asked for, then all at once, in the order they were asked for: the
+		/// utility finds them all ended together, as when many commands in
+		/// flight finish in one burst.
+		pub(crate) fn holding_replies_until(mut self, count: usize) -> Self {
+			self.hold_until = count;
+			self
+		}
+	}
+
+	#[cfg(unix)]
+	impl super::CommandRunner for Refusing {
+		fn start(&mut self, command: super::ShellCommand) -> futures::future::BoxFuture<'static, Reply> {
+			let args = &command.args()[self.fixed..];
+			let mut seen = self.seen.lock();
+			if seen.lone_refusal_answered {
+				seen.after_lone_refusal.push(args.len());
+			}
+			seen.tried.push(args.len());
+			let refused = args.len() > self.most;
+			let outcome = if refused {
+				let error = io::Error::from_raw_os_error(self.errno);
+				let cwd = command.dir().map_or_else(
+					|| std::env::current_dir().unwrap_or_default(),
+					std::path::Path::to_path_buf,
+				);
+				let program = std::path::Path::new(&command.args()[0]);
+				let line = super::line_bytes(command.args());
+				let too_long = super::command_line_too_long(&error, program, line, &cwd);
+				if command.refusal_is_error() || (command.too_long_is_error() && too_long) {
+					Err(error)
+				} else {
+					Ok(super::CommandStatus::Exited(126))
+				}
+			} else {
+				seen.ran.extend(args.iter().map(|arg| arg.to_string_lossy().into_owned()));
+				Ok(super::CommandStatus::Exited(0))
+			};
+			let lone = outcome.is_err() && args.len() == 1;
+			let asked = seen.tried.len();
+			if asked > self.hold_until {
+				seen.lone_refusal_answered |= lone;
+				return Box::pin(std::future::ready(outcome));
+			}
+			// A held line, or the last of them: each reply waits for the one
+			// before to go out (the utility's adapter sends a reply in the
+			// poll that completes it).
+			let (reply, replied) = flume::bounded(1);
+			let (done, delivered) = flume::bounded::<()>(0);
+			let before = self.delivered.replace(delivered);
+			self.held.push((reply, outcome, lone));
+			if asked == self.hold_until {
+				for (reply, outcome, lone) in self.held.drain(..) {
+					seen.lone_refusal_answered |= lone;
+					let _ = reply.send(outcome);
+				}
+			}
+			drop(seen);
+			Box::pin(async move {
+				if let Some(before) = before {
+					let _ = before.recv_async().await;
+				}
+				let outcome = replied.recv_async().await.unwrap_or_else(|_| Err(io::ErrorKind::Interrupted.into()));
+				drop(done);
+				outcome
+			})
+		}
 	}
 
 	/// Runs the process builtin `P` with `argv` (`argv[0]` naming it), the
@@ -4246,9 +5825,7 @@ mod testing {
 		#[tokio::test]
 		async fn closed_reader_in_the_final_drain_yields_141_and_silences_stderr() {
 			let (mut host, capture) = Host::for_test_async("chatty", "", "/");
-			let (reader, writer) = std::io::pipe().unwrap();
-			drop(reader);
-			host.set_test_stdout(OpenFile::from(writer));
+			host.set_test_stdout(crate::host::widowed_pipe());
 
 			let code = crate::host::run_caught_async::<Chatty>(Chatty, &mut host).await;
 
@@ -4409,11 +5986,369 @@ mod testing {
 		}
 	}
 
+	/// A pipe's read end and its write end, which is full.
+	#[cfg(all(target_os = "linux", any(feature = "util.cat", feature = "util.rg", feature = "util.find")))]
+	fn full_pipe() -> (std::fs::File, std::fs::File, usize) {
+		use std::os::fd::{AsRawFd, OwnedFd};
+
+		let (reader, writer) = std::io::pipe().unwrap();
+		let mut writer = std::fs::File::from(OwnedFd::from(writer));
+		// SAFETY: F_GETPIPE_SZ takes no argument; `writer` owns this fd.
+		let capacity = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_GETPIPE_SZ) };
+		let capacity = usize::try_from(capacity).expect("F_GETPIPE_SZ");
+		writer.write_all(&vec![b'x'; capacity]).unwrap();
+		(std::fs::File::from(OwnedFd::from(reader)), writer, capacity)
+	}
+
+	/// A current-thread runtime for a test that drains a full pipe, and the
+	/// name that its blocking-pool threads carry and no other thread does
+	/// ([`once_the_write_waits`] looks at them).
+	#[cfg(all(target_os = "linux", any(feature = "util.cat", feature = "util.rg", feature = "util.find")))]
+	pub(crate) fn drain_runtime() -> (tokio::runtime::Runtime, String) {
+		use std::sync::atomic::{AtomicUsize, Ordering};
+
+		static RUNTIMES: AtomicUsize = AtomicUsize::new(0);
+		// Within the 15 bytes Linux keeps of a thread's name.
+		let pool = format!("drain-pool-{}", RUNTIMES.fetch_add(1, Ordering::Relaxed));
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.thread_name(pool.as_str())
+			.enable_all()
+			.build()
+			.unwrap();
+		(runtime, pool)
+	}
+
+	/// The bytes in the pipe `reader` reads (`FIONREAD`).
+	#[cfg(all(target_os = "linux", any(feature = "util.cat", feature = "util.rg", feature = "util.find")))]
+	fn queued(reader: &std::fs::File) -> std::io::Result<usize> {
+		use std::os::fd::AsRawFd;
+
+		let mut queued: libc::c_int = 0;
+		// SAFETY: `FIONREAD` writes one `c_int` through the pointer, which is
+		// valid for the call; `reader` owns the fd.
+		if unsafe { libc::ioctl(reader.as_raw_fd(), libc::FIONREAD, &raw mut queued) } != 0 {
+			return Err(std::io::Error::last_os_error());
+		}
+		usize::try_from(queued).map_err(std::io::Error::other)
+	}
+
+	/// Whether every thread named `pool` is asleep (`S` in procfs), and the
+	/// tids of those that are not; `None` when the scan of this process's
+	/// threads did not see the calling one, and so saw nothing.
+	#[cfg(all(target_os = "linux", any(feature = "util.cat", feature = "util.rg", feature = "util.find")))]
+	fn pool_awake(pool: &str) -> Option<Vec<String>> {
+		// SAFETY: `gettid` has no preconditions.
+		let me = unsafe { libc::gettid() }.to_string();
+		let (mut seen_me, mut awake) = (false, Vec::new());
+		for task in std::fs::read_dir("/proc/self/task").ok()?.flatten() {
+			let tid = task.file_name().to_string_lossy().into_owned();
+			seen_me |= tid == me;
+			if !std::fs::read_to_string(task.path().join("comm")).is_ok_and(|comm| comm.trim() == pool) {
+				continue;
+			}
+			// `tid (comm) state ...`; a thread gone since the listing runs
+			// nothing.
+			let running = std::fs::read_to_string(task.path().join("stat"))
+				.ok()
+				.is_some_and(|stat| stat.rsplit_once(") ").is_some_and(|(_, rest)| !rest.starts_with('S')));
+			if running {
+				awake.push(tid);
+			}
+		}
+		seen_me.then_some(awake)
+	}
+
+	/// Ready once the write into the full pipe `reader` reads is seen
+	/// waiting for room: the pipe holds all its `capacity` bytes, every
+	/// worker of this runtime is parked (an odd park/unpark count), and no
+	/// thread of its blocking pool (named `pool`, [`drain_runtime`]) is
+	/// running, all of it unchanged over two polls 10 ms apart. The runs
+	/// these tests make have nothing else to wait on by then: the write is
+	/// the only work left, and the pipe it writes to is full. A write that
+	/// waits in the kernel on the runtime's thread leaves that worker in a
+	/// poll, not parked, so it is never seen waiting and the panic below
+	/// says so; a write on the blocking pool sleeps in `write(2)` there and
+	/// leaves the worker parked, so it is. The route the write takes is not
+	/// read: any writer that leaves the runtime's thread free passes.
+	///
+	/// A thread of its own looks, so that the runtime's thread can park
+	/// (a poll on the runtime would unpark it) and so that a write holding
+	/// that thread is seen. Panics once 4 s pass, naming what was seen last.
+	#[cfg(all(target_os = "linux", any(feature = "util.cat", feature = "util.rg", feature = "util.find")))]
+	async fn once_the_write_waits(reader: &std::fs::File, capacity: usize, pool: &str) {
+		use std::time::{Duration, Instant};
+
+		/// How long the waiting state must hold, over two polls at least.
+		const STEADY: Duration = Duration::from_millis(10);
+
+		let metrics = tokio::runtime::Handle::current().metrics();
+		let pipe = reader.try_clone().expect("a second descriptor of the pipe's read end");
+		let pool = pool.to_owned();
+		let (seen, waits) = tokio::sync::oneshot::channel::<Result<(), String>>();
+		std::thread::spawn(move || {
+			let start = Instant::now();
+			let mut pause = Duration::from_millis(1);
+			let mut steady: Option<(Vec<u64>, Instant)> = None;
+			while !seen.is_closed() {
+				let parks: Vec<u64> =
+					(0..metrics.num_workers()).map(|worker| metrics.worker_park_unpark_count(worker)).collect();
+				let in_pipe = queued(&pipe);
+				let awake = pool_awake(&pool);
+				let waiting = parks.iter().all(|n| !n.is_multiple_of(2))
+					&& in_pipe.as_ref().ok() == Some(&capacity)
+					&& awake.as_deref().is_some_and(<[String]>::is_empty);
+				steady = match (waiting, steady.take()) {
+					(false, _) => None,
+					(true, Some((before, since))) if before == parks => {
+						if since.elapsed() >= STEADY {
+							let _ = seen.send(Ok(()));
+							return;
+						}
+						Some((before, since))
+					},
+					(true, _) => Some((parks.clone(), Instant::now())),
+				};
+				if start.elapsed() >= Duration::from_secs(4) {
+					let _ = seen.send(Err(format!(
+						"the write into the full pipe was never seen waiting for room within 4 s: worker \
+						 park/unpark counts {parks:?} (odd: parked), {in_pipe:?} of {capacity} bytes in the \
+						 pipe, blocking-pool threads running: {awake:?} (None: the scan of this process's \
+						 threads saw nothing)"
+					)));
+					return;
+				}
+				std::thread::sleep(pause);
+				pause = (pause * 2).min(Duration::from_millis(20));
+			}
+		});
+		match waits.await {
+			Ok(Ok(())) => {},
+			Ok(Err(missed)) => panic!("{missed}"),
+			Err(_) => panic!("the thread looking for the waiting write ended without a result"),
+		}
+	}
+
+	/// Ready once this runtime has answered `pings` pings, sent 25 ms apart
+	/// from a thread of its own. A write that waits in the kernel on the
+	/// runtime's only thread answers none from then on, however long it
+	/// first waited on a timer: this never becomes ready, and the caller's
+	/// 5 s deadline ([`sent_within_5s`]) names the run.
+	#[cfg(all(
+		target_os = "linux",
+		any(feature = "util.cat", feature = "util.rg", feature = "util.find")
+	))]
+	async fn while_the_runtime_answers(pings: usize) {
+		let (ask, mut asked) = tokio::sync::mpsc::unbounded_channel::<std::sync::mpsc::Sender<()>>();
+		let (all, answered_all) = tokio::sync::oneshot::channel::<()>();
+		std::thread::spawn(move || {
+			for _ in 0..pings {
+				std::thread::sleep(std::time::Duration::from_millis(25));
+				let (answer, answered) = std::sync::mpsc::channel();
+				if ask.send(answer).is_err() || answered.recv().is_err() {
+					return;
+				}
+			}
+			let _ = all.send(());
+		});
+		// Answers until the thread hangs up, and then waits for ever: the
+		// thread says it is done through `answered_all`, sent before it hangs up.
+		let answering = async {
+			while let Some(answer) = asked.recv().await {
+				let _ = answer.send(());
+			}
+			std::future::pending::<()>().await;
+		};
+		tokio::select! {
+			done = answered_all => done.expect("the pinging thread ended before its last ping was answered"),
+			() = answering => unreachable!("answering never ends"),
+		}
+	}
+
+	/// Reads the `capacity` bytes the fill left in the full pipe `reader`
+	/// reads, once the write into that pipe is seen waiting for room
+	/// ([`once_the_write_waits`]) and has gone on waiting for half a second
+	/// with this runtime free: the runtime answers a thread that pings it
+	/// every 25 ms ([`while_the_runtime_answers`]), and the pipe still holds
+	/// all it held. Read before the write waits, the write would find room,
+	/// and a write that waits in the kernel would pass too. Read as soon as
+	/// it waits, a write that waits on a timer for a while and only then in
+	/// the kernel would pass; half a second is past the 100 ms this drain
+	/// once slept, which caught that.
+	#[cfg(all(target_os = "linux", any(feature = "util.cat", feature = "util.rg", feature = "util.find")))]
+	pub(crate) async fn drain_once_the_write_waits(
+		mut reader: std::fs::File,
+		capacity: usize,
+		pool: &str,
+	) -> std::fs::File {
+		once_the_write_waits(&reader, capacity, pool).await;
+		while_the_runtime_answers(20).await;
+		assert_eq!(queued(&reader).unwrap(), capacity, "something read the full pipe");
+		reader.read_exact(&mut vec![0; capacity]).unwrap();
+		reader
+	}
+
+	/// What a test's runtime thread sent on `finished` within 5 s. Panics
+	/// with `DEADLINE fired: {deadline}` when it sent nothing by then, and
+	/// says so when the thread ended without sending: it panicked, and its
+	/// message is above.
+	#[cfg(all(target_os = "linux", any(feature = "util.cat", feature = "util.rg", feature = "util.find")))]
+	pub(crate) fn sent_within_5s<T>(finished: &std::sync::mpsc::Receiver<T>, deadline: &str) -> T {
+		use std::sync::mpsc::RecvTimeoutError;
+
+		match finished.recv_timeout(std::time::Duration::from_secs(5)) {
+			Ok(sent) => sent,
+			Err(RecvTimeoutError::Timeout) => panic!("DEADLINE fired: {deadline}"),
+			Err(RecvTimeoutError::Disconnected) => {
+				panic!("the runtime's thread panicked before it sent its result; its message is above")
+			},
+		}
+	}
+
+	/// Runs `run` on a current-thread runtime while a task on the same
+	/// thread drains the full stdout pipe ([`drain_once_the_write_waits`]),
+	/// and returns its status; ends the test naming `what` once 5 s pass. A
+	/// write that waits in the kernel holds the only thread, so the drain
+	/// never runs.
+	#[cfg(all(target_os = "linux", any(feature = "util.cat", feature = "util.rg", feature = "util.find")))]
+	fn status_while_a_reader_drains<F: Future<Output = i32>>(
+		what: &'static str,
+		reader: std::fs::File,
+		capacity: usize,
+		run: impl FnOnce() -> F + Send + 'static,
+	) -> i32 {
+		use std::sync::mpsc::channel;
+
+		let (done, finished) = channel();
+		std::thread::spawn(move || {
+			let (runtime, pool) = drain_runtime();
+			let status = runtime.block_on(async {
+				let drain = drain_once_the_write_waits(reader, capacity, &pool);
+				let (status, _reader) = tokio::join!(run(), drain);
+				status
+			});
+			let _ = done.send(status);
+		});
+		sent_within_5s(&finished, &format!("{what} did not return"))
+	}
+
+	/// `argv` as an invocation in a scratch directory with a file `f`
+	/// holding `hit`, its stdout the full pipe `stdout`.
+	#[cfg(all(target_os = "linux", any(feature = "util.cat", feature = "util.rg", feature = "util.find")))]
+	fn invocation_to(argv: &[&str], stdout: std::fs::File) -> (Invocation, tempfile::TempDir) {
+		let tree = tempfile::tempdir().unwrap();
+		std::fs::write(tree.path().join("f"), "hit\n").unwrap();
+		let mut invocation = Invocation::new(
+			argv.iter().map(OsString::from).collect(),
+			tree.path().to_path_buf(),
+			omp_vfs::Fs::native(),
+		);
+		invocation.stdio[1] = Fd::from(stdout);
+		(invocation, tree)
+	}
+
+	/// `--help` is rendered before a Host exists. It must yield to a reader
+	/// when stdout is the full capture pipe; a write on the runtime worker
+	/// never reaches that reader.
+	#[cfg(all(target_os = "linux", feature = "util.cat"))]
+	#[test]
+	fn help_to_a_full_output_pipe_yields_to_the_reader() {
+		let (reader, writer, capacity) = full_pipe();
+		let (invocation, _tree) = invocation_to(&["cat", "--help"], writer);
+		let status = status_while_a_reader_drains("cat --help", reader, capacity, move || {
+			run_utility::<crate::cat::Cat>(invocation)
+		});
+		assert_eq!(status, 0);
+	}
+
+	/// Usage text to a pipe nothing drains ends once the run is cancelled
+	/// (its timeout): the report must not keep the run. The cancel comes
+	/// once the report is seen waiting for room ([`once_the_write_waits`])
+	/// and has gone on waiting for half a second, past the 200 ms the cancel
+	/// once came at, the runtime answering pings all that while
+	/// ([`while_the_runtime_answers`]). A report that waited on a timer and
+	/// then in the kernel holds the thread from the moment it gave up the
+	/// timer, and the cancel never runs.
+	#[cfg(all(target_os = "linux", feature = "util.cat"))]
+	#[test]
+	fn help_to_a_pipe_nothing_drains_ends_when_the_run_is_cancelled() {
+		use std::sync::mpsc::channel;
+
+		let (reader, writer, capacity) = full_pipe();
+		let observed = reader.try_clone().expect("a second descriptor of the pipe's read end");
+		let (mut invocation, _tree) = invocation_to(&["cat", "--help"], writer);
+		let token = tokio_util::sync::CancellationToken::new();
+		invocation.cancel = Some(token.clone());
+		let (done, finished) = channel();
+		std::thread::spawn(move || {
+			let (runtime, pool) = drain_runtime();
+			let status = runtime.block_on(async {
+				let cancel = async {
+					once_the_write_waits(&observed, capacity, &pool).await;
+					while_the_runtime_answers(20).await;
+					token.cancel();
+				};
+				let (status, ()) = tokio::join!(run_utility::<crate::cat::Cat>(invocation), cancel);
+				status
+			});
+			let _ = done.send(status);
+		});
+		sent_within_5s(&finished, "cat --help outlived the run's cancellation");
+		drop(reader);
+	}
+
+	/// The real async adapter, `rg` with each explicit buffering flag, into a
+	/// full stdout pipe.
+	#[cfg(all(target_os = "linux", feature = "util.rg"))]
+	#[test]
+	fn rg_line_buffered_to_a_full_output_pipe_yields_to_the_reader() {
+		let (reader, writer, capacity) = full_pipe();
+		let (invocation, _tree) = invocation_to(&["rg", "--line-buffered", "hit", "f"], writer);
+		let status = status_while_a_reader_drains("rg --line-buffered", reader, capacity, move || {
+			run_async_utility::<crate::rg::Rg>(invocation)
+		});
+		assert_eq!(status, 0);
+	}
+
+	#[cfg(all(target_os = "linux", feature = "util.rg"))]
+	#[test]
+	fn rg_no_line_buffered_to_a_full_output_pipe_yields_to_the_reader() {
+		let (reader, writer, capacity) = full_pipe();
+		let (invocation, _tree) = invocation_to(&["rg", "--no-line-buffered", "hit", "f"], writer);
+		let status = status_while_a_reader_drains("rg --no-line-buffered", reader, capacity, move || {
+			run_async_utility::<crate::rg::Rg>(invocation)
+		});
+		assert_eq!(status, 0);
+	}
+
+	/// `find -help` and `find -version` print from the async body, so to a
+	/// full stdout pipe they must yield to the reader too.
+	#[cfg(all(target_os = "linux", feature = "util.find"))]
+	#[test]
+	fn find_help_to_a_full_output_pipe_yields_to_the_reader() {
+		let (reader, writer, capacity) = full_pipe();
+		let (invocation, _tree) = invocation_to(&["find", "-help"], writer);
+		let status = status_while_a_reader_drains("find -help", reader, capacity, move || {
+			run_async_utility::<crate::find::Find>(invocation)
+		});
+		assert_eq!(status, 0);
+	}
+
+	#[cfg(all(target_os = "linux", feature = "util.find"))]
+	#[test]
+	fn find_version_to_a_full_output_pipe_yields_to_the_reader() {
+		let (reader, writer, capacity) = full_pipe();
+		let (invocation, _tree) = invocation_to(&["find", "-version"], writer);
+		let status = status_while_a_reader_drains("find -version", reader, capacity, move || {
+			run_async_utility::<crate::find::Find>(invocation)
+		});
+		assert_eq!(status, 0);
+	}
+
 	#[cfg(unix)]
 	mod sigpipe {
 		use std::ffi::OsString;
 
-		use crate::host::{Host, OpenFile, SIGPIPE_EXIT_CODE, Utility, Write, run_caught};
+		use crate::host::{Host, SIGPIPE_EXIT_CODE, Utility, Write, run_caught};
 
 		/// A port written the naive way: any write failure is a diagnostic on
 		/// stderr plus exit 1. Nothing in it knows about broken pipes.
@@ -4442,9 +6377,7 @@ mod testing {
 
 		fn closed_pipe_host(args: &[&str]) -> (i32, super::Capture) {
 			let (mut host, capture) = Host::for_test("naive", "", "/");
-			let (reader, writer) = std::io::pipe().unwrap();
-			drop(reader);
-			host.set_test_stdout(OpenFile::from(writer));
+			host.set_test_stdout(super::widowed_pipe());
 			let argv: Vec<OsString> =
 				std::iter::once("naive").chain(args.iter().copied()).map(OsString::from).collect();
 			let parsed = <NaiveWriter as clap::Parser>::try_parse_from(argv).unwrap();
@@ -4475,14 +6408,50 @@ mod testing {
 #[cfg(test)]
 #[allow(unused_imports, reason = "used by utility test modules, which are feature-gated")]
 pub(crate) use testing::{
-	Capture, TestRunner, run_async_util, run_extra, run_extra_bytes, run_extra_cancellable, run_proc, run_util,
+	Capture, TestRunner, run_async_util, run_extra, run_extra_bytes, run_extra_cancellable, run_proc,
+	run_script, run_util, run_util_env,
 };
 #[cfg(all(test, target_os = "linux"))]
 #[allow(unused_imports, reason = "used by the rm and touch test modules, which are feature-gated")]
 pub(crate) use testing::AsNobody;
+#[cfg(all(test, unix))]
+#[allow(unused_imports, reason = "used by utility test modules, which are feature-gated")]
+pub(crate) use testing::run_util_on;
 #[cfg(all(test, unix, feature = "util.grep"))]
 pub(crate) use testing::tree_with_sparse_file;
 #[cfg(all(test, unix))]
 #[allow(unused_imports, reason = "used by process utility test modules, which are feature-gated")]
 pub(crate) use testing::sleeper;
+#[cfg(test)]
+#[allow(unused_imports, reason = "used by utility test modules, which are feature-gated")]
+pub(crate) use testing::run_extra_with;
+#[cfg(all(test, unix))]
+#[allow(unused_imports, reason = "used by utility test modules, which are feature-gated")]
+pub(crate) use testing::{Refused, Refusing, on_path};
+#[cfg(all(test, target_os = "linux"))]
+#[allow(unused_imports, reason = "used by utility test modules, which are feature-gated")]
+pub(crate) use testing::{SHOW_ARGS, exec_limits, exec_refusal, lines_run};
+#[cfg(all(test, target_os = "linux", feature = "util.rg"))]
+pub(crate) use testing::{drain_once_the_write_waits, drain_runtime};
+#[cfg(all(test, target_os = "linux", any(feature = "util.rg", feature = "util.find")))]
+pub(crate) use testing::sent_within_5s;
+#[cfg(all(
+	test,
+	any(all(feature = "util.rsync", any(unix, windows)), all(feature = "util.cat", target_os = "linux"))
+))]
+pub(crate) use testing::Backoff;
+#[cfg(all(test, any(feature = "util.cp", feature = "util.find", feature = "util.grep", feature = "util.rg", feature = "util.rm")))]
+pub(crate) use testing::run_hook;
+#[cfg(all(test, unix, any(feature = "util.cp", feature = "util.rm")))]
+pub(crate) use testing::hook_at;
+#[cfg(all(test, unix, feature = "util.cp"))]
+pub(crate) use testing::{fault, fault_at};
+#[cfg(all(test, unix, any(feature = "util.find", feature = "util.grep", feature = "util.rg")))]
+pub(crate) use testing::SwapTree;
 
+#[cfg(all(test, unix))]
+#[allow(unused_imports, reason = "used by utility test modules, which are feature-gated")]
+pub(crate) use testing::widowed_pipe;
+#[cfg(all(test, target_os = "linux"))]
+#[allow(unused_imports, reason = "used by utility test modules, which are feature-gated")]
+pub(crate) use testing::executable;

@@ -25,6 +25,7 @@ import { formatDuration, logger, Snowflake, sanitizeText } from "@oh-my-pi/pi-ut
 import type { TspText } from "@oh-my-pi/pi-wire";
 import { getActiveProfile, getConfigDirName } from "@oh-my-pi/pi-utils/dirs";
 import { shouldEnableAppendOnlyContext } from "../../config/append-only-context-mode";
+import { formatModelStringWithRouting } from "../../config/model-resolver";
 import { type BashResult, isPersistentShellCdCommand } from "../../exec/bash-executor";
 import { type LoadedCustomShare, loadCustomShare } from "../../export/custom-share";
 import { parseExportArgs } from "../../export/html/args";
@@ -72,6 +73,11 @@ import {
 	runSessionWorktreeHook,
 } from "../../session/session-worktree";
 import type { SessionWorktree } from "../../worktree/backend";
+import {
+	assertSessionsOnDisk,
+	SessionStorageUnsupportedError,
+	STATS_DISK_ONLY_REASON,
+} from "../../session/session-storage-config";
 import { formatShakeSummary, type ShakeMode, type ShakeResult } from "../../session/shake-types";
 import {
 	codexUsagePlan,
@@ -424,6 +430,13 @@ export class CommandController {
 		const sessionFile = this.ctx.session.sessionFile;
 		if (!sessionFile) {
 			this.ctx.showWarning("No session file yet — send a message first.");
+			return;
+		}
+		try {
+			assertSessionsOnDisk(this.ctx.sessionManager.getStorage(), "/trace", STATS_DISK_ONLY_REASON);
+		} catch (error) {
+			if (!(error instanceof SessionStorageUnsupportedError)) throw error;
+			this.ctx.showError(error.message);
 			return;
 		}
 		try {
@@ -1128,7 +1141,8 @@ export class CommandController {
 		if (action === "reset" || action === "clear") {
 			try {
 				await backend.clear(agentDir, this.ctx.sessionManager.getCwd(), this.ctx.session);
-				await this.ctx.session.refreshBaseSystemPrompt();
+				// The cleared recall must not go out again in a request whose context lost it.
+				await this.ctx.session.withdrawMemoryRecall();
 				this.ctx.showStatus("Memory data cleared and system prompt refreshed.");
 			} catch (error) {
 				this.ctx.showError(`Memory clear failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -1621,18 +1635,23 @@ export class CommandController {
 			return;
 		}
 		const sourceSessionFile = path.resolve(sessionFile);
+		let transcriptStored: boolean;
 		try {
-			await fs.access(sourceSessionFile);
+			transcriptStored = await this.ctx.sessionManager.getStorage().exists(sourceSessionFile);
 		} catch {
+			transcriptStored = false;
+		}
+		if (!transcriptStored) {
 			this.ctx.showError("Cannot open a fork in another terminal: the persisted session transcript is unavailable.");
 			return;
 		}
 
 		try {
 			const activeProfile = dependencies.getActiveProfile();
-			const activeModel = this.ctx.session.model;
+			// The child asks for the model this session asked for (`@upstream` pin kept), not the route serving it.
+			const requestedModel = this.ctx.session.requestedModel ?? this.ctx.session.model;
 			if (activeProfile) childArgs.push("--profile", activeProfile);
-			if (activeModel) childArgs.push("--model", `${activeModel.provider}/${activeModel.id}`);
+			if (requestedModel) childArgs.push("--model", formatModelStringWithRouting(requestedModel));
 			const activeThinkingLevel = this.ctx.session.configuredThinkingLevel();
 			if (activeThinkingLevel !== undefined) childArgs.push("--thinking", activeThinkingLevel);
 			// Forcing --model/--thinking marks the fork's cache shape as changed, which would
@@ -1869,6 +1888,9 @@ export class CommandController {
 					path: worktree.path,
 					error: worktree.cloneError,
 				});
+			}
+			for (const note of worktree.notes ?? []) {
+				this.ctx.showWarning(`Worktree ${worktree.path}: ${note}`);
 			}
 			if (!(await this.#relocateSession(worktree.path))) return false;
 			created = worktree;
@@ -2154,7 +2176,7 @@ export class CommandController {
 		customInstructions?: string,
 		mode?: CompactMode,
 		beforeFlush?: (outcome: CompactionOutcome) => void | Promise<void>,
-		options?: Pick<CompactOptions, "internalGuidance" | "readerModel">,
+		options?: Pick<CompactOptions, "internalGuidance" | "readerModel" | "origin">,
 	): Promise<CompactionOutcome> {
 		const entries = this.ctx.sessionManager.getEntries();
 		const messageCount = entries.filter(e => e.type === "message").length;
@@ -2179,9 +2201,17 @@ export class CommandController {
 				beforeFlush,
 				mode,
 				options.readerModel,
+				options.origin,
 			);
 		}
-		return this.executeCompaction(customInstructions, false, beforeFlush, mode, options?.readerModel);
+		return this.executeCompaction(
+			customInstructions,
+			false,
+			beforeFlush,
+			mode,
+			options?.readerModel,
+			options?.origin,
+		);
 	}
 
 	/**
@@ -2253,9 +2283,15 @@ export class CommandController {
 		// `executeCompaction` calls the hook right before it flushes the queue; "Nothing to compact"
 		// returns before both, so the held follow-ups are released here instead.
 		let compactionFlushes = false;
-		await this.handleCompactCommand(request.instructions, request.mode, () => {
-			compactionFlushes = true;
-		});
+		// A person's `/compact`, queued for the next yield: input from outside the session.
+		await this.handleCompactCommand(
+			request.instructions,
+			request.mode,
+			() => {
+				compactionFlushes = true;
+			},
+			{ origin: "outside" },
+		);
 		if (!compactionFlushes) await this.ctx.flushCompactionQueue({ willRetry: false });
 	}
 
@@ -2297,14 +2333,23 @@ export class CommandController {
 		beforeFlush?: (outcome: CompactionOutcome) => void | Promise<void>,
 		mode?: CompactMode,
 		readerModel?: Model,
+		/**
+		 * `"outside"` only from a person's action (`/compact`, a queued `/compact`, a model switch, plan
+		 * approve-and-compact); a `/loop` compaction passes none, and an extension's `ctx.compact()` keeps
+		 * its own `CompactOptions.origin`. The session's compaction gets it, and it changes no behaviour: no
+		 * input ends the cyber-policy hold, which ends only at its deadline (`retry.cyberPolicyCooldownMs`).
+		 */
+		origin?: CompactOptions["origin"],
 	): Promise<CompactionOutcome> {
 		const instructions = typeof customInstructionsOrOptions === "string" ? customInstructionsOrOptions : undefined;
 		const baseOptions = typeof customInstructionsOrOptions === "object" ? customInstructionsOrOptions : undefined;
 		const effectiveMode = mode ?? baseOptions?.mode;
-		const options =
-			baseOptions || effectiveMode || readerModel
-				? { ...baseOptions, mode: effectiveMode, readerModel: readerModel ?? baseOptions?.readerModel }
-				: undefined;
+		const options = {
+			...baseOptions,
+			...(effectiveMode ? { mode: effectiveMode } : {}),
+			...(readerModel ? { readerModel } : {}),
+			...(origin ? { origin } : {}),
+		};
 		const session = this.ctx.session;
 		const background = effectiveMode !== undefined && findCompactMode(effectiveMode)?.background === true;
 		if (session.isBackgroundCompacting || (background && session.isCompacting)) {

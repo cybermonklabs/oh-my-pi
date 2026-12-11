@@ -80,6 +80,7 @@ function createContext(options: ContextOptions = {}) {
 			getSessionFile: vi.fn(() => sessionFile),
 			getSessionId: vi.fn(() => "parent-session-id"),
 			isSessionOnDisk: vi.fn(() => sessionFile !== undefined),
+			getStorage: vi.fn(() => ({ exists: async () => sessionFile !== undefined })),
 			flush,
 		},
 		settings: options.settings ?? {

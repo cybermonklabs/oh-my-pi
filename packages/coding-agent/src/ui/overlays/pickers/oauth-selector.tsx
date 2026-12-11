@@ -13,7 +13,7 @@
  * With more providers than visible rows the list filters as you type.
  */
 import type { CredentialsApi, KeysApi } from "@oh-my-pi/pi-ai";
-import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
+import { getOAuthCredentialProvider, getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
 import type { OAuthProviderInfo } from "@oh-my-pi/pi-ai/oauth/types";
 import {
 	type Accessor,
@@ -65,6 +65,8 @@ export interface OAuthSelectorProps {
 	readonly providers?: readonly OAuthProviderInfo[];
 	/** Login entries to hide (by id or by the provider they store credentials under). */
 	readonly disabledProviders?: readonly string[];
+	/** Providers with removable logins, including failure-disabled accounts. */
+	readonly logoutProviders?: ReadonlySet<string>;
 	/** Credential checks by provider id. */
 	readonly authState?: Accessor<ReadonlyMap<string, OAuthAuthState>>;
 	/** Bumped after a sign-in stored a credential: re-read credential state. */
@@ -113,7 +115,11 @@ export function OAuthSelector(props: OAuthSelectorProps): JSXNode {
 	const login = props.mode === "login";
 	const auth = props.auth;
 	const revision = (): number => props.authRevision?.() ?? 0;
-	const hasAuth = (id: string): boolean => (login ? auth.keys.source(id) !== undefined : auth.credentials.has(id));
+	const hasAuth = (id: string): boolean => {
+		if (login) return auth.keys.source(id) !== undefined;
+		const provider = getOAuthCredentialProvider(id);
+		return props.logoutProviders?.has(provider) ?? auth.credentials.has(provider);
+	};
 	const sourceLabel = (id: string): string | undefined => {
 		const origin = auth.keys.source(id);
 		if (!origin) return undefined;
@@ -122,7 +128,12 @@ export function OAuthSelector(props: OAuthSelectorProps): JSXNode {
 	const catalogue = props.providers ?? getOAuthProviders();
 	const providers = computed(() => {
 		revision();
-		if (!login) return catalogue.filter(provider => hasAuth(provider.id));
+		if (!login) {
+			const listed = catalogue.filter(provider => hasAuth(provider.id));
+			const ids = new Set(listed.map(provider => provider.id));
+			// Alias logins share their target's stored credentials.
+			return listed.filter(provider => !(provider.storeCredentialsAs && ids.has(provider.storeCredentialsAs)));
+		}
 		const disabled = new Set(props.disabledProviders ?? []);
 		// An alias login (`openai-codex-device` ⇒ `openai-codex`) hides with the provider it authenticates.
 		return catalogue.filter(

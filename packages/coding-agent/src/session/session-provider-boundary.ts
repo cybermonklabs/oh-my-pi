@@ -20,7 +20,7 @@ import {
 	type SessionContext,
 	type TranscriptSessionContextOptions,
 } from "./session-context";
-import type { SessionManager } from "./session-manager";
+import type { SessionContextBuildOptions, SessionManager } from "./session-manager";
 
 import {
 	cfgModelLoopGuardCheckAssistantContent,
@@ -43,7 +43,8 @@ export interface SessionProviderBoundaryHost {
 	/** Input-image descriptions for models that cannot see images; side requests carrying history as text use them. */
 	imageDescriptions: ImageDescriptions | undefined;
 	transformContext(messages: AgentMessage[], signal?: AbortSignal): AgentMessage[] | Promise<AgentMessage[]>;
-	convertToLlm(messages: AgentMessage[], model: Model | undefined): Message[] | Promise<Message[]>;
+	/** The conversion for a request to `model` (by default the serving route): its images go out as `model` reads them. */
+	convertToLlm(messages: AgentMessage[], model?: Model): Message[] | Promise<Message[]>;
 	onPayload: SimpleStreamOptions["onPayload"] | undefined;
 	onResponse: SimpleStreamOptions["onResponse"] | undefined;
 	onSseEvent: SimpleStreamOptions["onSseEvent"] | undefined;
@@ -109,14 +110,19 @@ export class SessionProviderBoundary {
 	/**
 	 * Builds the masked context for display and replay as `model` reads it: sized for its
 	 * frame budget, standing on the newest compaction it can replay (the active model unless a caller is about
-	 * to adopt another).
+	 * to adopt another). Pass `measureOnly` for a build that only measures and does not become the agent's
+	 * context.
 	 */
-	buildDisplaySessionContext(model = this.#host.model()): SessionContext {
+	buildDisplaySessionContext(
+		model = this.#host.model(),
+		options?: Pick<SessionContextBuildOptions, "measureOnly">,
+	): SessionContext {
 		return this.#host.sessionManager.buildSessionContext({
 			inFlightToolCallIds: this.#inFlightToolCallIds(),
 			maxFrameDataBytes: snapcompact.frameDataBytesBudget(model),
 			model,
 			retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.#host.settings),
+			measureOnly: options?.measureOnly,
 		});
 	}
 
@@ -305,35 +311,34 @@ export class SessionProviderBoundary {
 		return preparedOptions;
 	}
 
-	/**
-	 * Normalizes image payloads for the active model. `autoResize` is the inverse of `images.noAutoResize`; only
-	 * attached-file messages pass it, so every other caller keeps the default cap.
-	 */
-	normalizeImagesForModel(images: ImageContent[] | undefined, autoResize = true): Promise<ImageContent[] | undefined> {
-		return normalizeModelContextImages(images, { model: this.#host.model(), autoResize });
+	/** Normalizes image payloads for `model`, by default the serving route. */
+	normalizeImagesForModel(
+		images: ImageContent[] | undefined,
+		model = this.#host.model(),
+		autoResize = true,
+	): Promise<ImageContent[] | undefined> {
+		return normalizeModelContextImages(images, { model, autoResize });
 	}
 
-	/**
-	 * Normalizes every image embedded in an agent message. `autoResize` defaults to the cap; only
-	 * an attached-file message passes the inverse of `images.noAutoResize`.
-	 */
-	async normalizeAgentMessageImages<T extends AgentMessage>(message: T, autoResize = true): Promise<T> {
+	/** Normalizes every image embedded in an agent message for `model`, by default the serving route. */
+	async normalizeAgentMessageImages<T extends AgentMessage>(message: T, model?: Model, autoResize = true): Promise<T> {
 		if (!("content" in message)) return message;
 		const content = message.content;
 		if (typeof content !== "string" && !Array.isArray(content)) return message;
-		const normalized = await this.#normalizeMessageContentImages(content, autoResize);
+		const normalized = await this.#normalizeMessageContentImages(content, model, autoResize);
 		if (normalized === content) return message;
 		return Object.assign({}, message, { content: normalized });
 	}
 
 	async #normalizeMessageContentImages(
 		content: string | NormalizableContentBlock[],
+		model: Model | undefined,
 		autoResize: boolean,
 	): Promise<string | NormalizableContentBlock[]> {
 		if (typeof content === "string") return content;
 		const images = content.filter((part): part is ImageContent => part.type === "image");
 		if (images.length === 0) return content;
-		const normalizedImages = await this.normalizeImagesForModel(images, autoResize);
+		const normalizedImages = await this.normalizeImagesForModel(images, model, autoResize);
 		if (!normalizedImages) return content;
 		let imageIndex = 0;
 		return content.map(part => (part.type === "image" ? normalizedImages[imageIndex++]! : part));

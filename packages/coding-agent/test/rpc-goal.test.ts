@@ -569,6 +569,10 @@ describe("RpcGoalController continuation gate", () => {
 			set isRunActive(value: boolean) {
 				settle.set("isRunActive", value);
 			},
+			get wakeSources() {
+				return settle.wakeSources;
+			},
+			subscribeWakeState: settle.subscribeWakeState,
 			getPlanModeState: () => undefined,
 			getGoalModeState: () => state,
 			setGoalModeState: (next: GoalModeState | undefined) => {

@@ -13,6 +13,7 @@ import type { ProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/ty
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import * as hashlineFormat from "@oh-my-pi/pi-coding-agent/tools/hashline-format";
 import { postProcessToolResult, wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import { ReadTool, SNAPSHOT_MAX_BYTES } from "@oh-my-pi/pi-coding-agent/tools/read";
 import * as pdfRead from "@oh-my-pi/pi-coding-agent/tools/read-pdf";
@@ -179,6 +180,39 @@ describe("in-memory range reads keep the requested lines", () => {
 		expect(await readRemote("rows.txt", "1-200")).toMatch(
 			/\[Showing lines 1-\d+ of 200 \(49\.2KB limit\)\. Use :\d+- to continue\]/,
 		);
+	});
+
+	it("reads of one large text share its lines, and a changed text gets new lines", async () => {
+		const split = vi.spyOn(hashlineFormat, "splitAddressableFileLines");
+		const splitsOf = (text: string): number => split.mock.calls.filter(([arg]) => arg === text).length;
+		const rows = (from: number, to: number): string[] =>
+			Array.from({ length: to - from + 1 }, (_, index) => `${from + index} row ${from + index}`);
+		const shownRows = (output: string): string[] =>
+			[...output.matchAll(/^(\d+)[:|](.*)$/gm)].map(match => `${match[1]} ${match[2]}`);
+		// 150,000 short rows are about 1.5 MiB: over the 1 MiB from which reads share a text's lines.
+		const large = Array.from({ length: 150_000 }, (_, index) => `row ${index + 1}`).join("\n");
+		files["large.txt"] = large;
+
+		// The spy keeps each split's lines in `mock.results`, so the lines of the first read to split are
+		// still held when the other reads ask for them, in whatever order the reads get there.
+		const [first, second, multiRange] = await Promise.all([
+			readRemote("large.txt", "70000-70002"),
+			readRemote("large.txt", "70000-70002"),
+			readRemote("large.txt", "5-6,70000-70001"),
+		]);
+
+		expect(splitsOf(large)).toBe(1);
+		expect(second).toBe(first);
+		// The range, with one line of context before it and three after it.
+		expect(shownRows(first)).toEqual(rows(69_999, 70_005));
+		expect(shownRows(multiRange)).toEqual([...rows(5, 6), ...rows(70_000, 70_001)]);
+
+		const changed = `${large}\nrow 150001`;
+		files["large.txt"] = changed;
+
+		expect(shownRows(await readRemote("large.txt", "150001"))).toEqual(rows(150_000, 150_001));
+		expect(splitsOf(changed)).toBe(1);
+		expect(splitsOf(large)).toBe(1);
 	});
 });
 

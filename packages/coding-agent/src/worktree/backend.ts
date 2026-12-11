@@ -10,6 +10,8 @@ export interface SessionWorktree {
 	keptChanges: boolean;
 	clonedWith?: IsoBackendKind;
 	cloneError?: string;
+	/** What the add did besides the checkout, for the user to see. */
+	notes?: string[];
 	ovnfs?: OvnfsCheckout;
 }
 

@@ -117,6 +117,8 @@ Unknown magic names raise `NameError: UsageError: ...` inside the cell.
 - `session` (default)
    - Reuses kernel sessions keyed by namespaced eval session id plus normalized cwd and interpreter.
    - Multiple owners can share the same retained kernel for that key.
+   - When an owner's next cell selects another key (a new cwd, interpreter, or on-disk session file), the previous kernel gets a two-minute grace period. Returning inside the grace reuses its namespace and cancels the timer.
+   - At expiry, another registered owner, an acquiring cell, a borrower such as a subagent with kernel-defined tools, or an in-flight request prevents reclamation. Starting kernels are not scanned. A later cell by the owner reconsiders skipped kernels. Callers without an explicit `kernelOwnerId` reclaim nothing because the registry cannot distinguish them. JavaScript contexts use the same grace and ownership guards.
    - Foreground calls through the tool run in batch order; background cells and kernel-defined tool requests are separate.
    - A dead retained subprocess is replaced before execution.
    - If the subprocess dies during execution, the cell is not replayed because completion is uncertain. The next call starts a fresh kernel.
@@ -137,11 +139,14 @@ Cells support top-level `await`, `async for`, and `async with` on a persistent a
 
 ## Environment filtering and runtime resolution
 
-Environment is filtered before launching the runner:
+Environment is filtered before launching the runner, from the shell environment current when the kernel starts:
 
 - Allowlist includes core vars like `PATH`, `HOME`, locale vars, `VIRTUAL_ENV`, `PYTHONPATH`, etc.
 - Allow-prefixes: `LC_`, `XDG_`, `PI_`
-- Denylist strips common API keys (OpenAI/Anthropic/Gemini/etc.)
+- `eval.envPassthrough.names` and `eval.envPassthrough.prefixes` add names and prefixes, e.g. `eval: { envPassthrough: { names: [MY_TOOL_ID], prefixes: [MY_HARNESS_] } }`. A blank prefix is ignored; matching is case-insensitive on Windows.
+- Denylist strips common API keys (OpenAI/Anthropic/Gemini/etc.), including any `eval.envPassthrough` admits
+
+A kernel started after an extension changes its exported environment (for example at a session switch) sees the new values; a running kernel keeps the environment it started with.
 
 Runtime selection order (skipped entirely when the `python.interpreter` setting names an explicit executable):
 
@@ -254,6 +259,6 @@ Output is streamed through `OutputSink` in `packages/coding-agent/src/tools/stre
 ## Relevant environment variables
 
 - `PI_PY` / `PI_JS` — per-backend exposure overrides
-- `PI_PYTHON_SKIP_CHECK=1` — bypass Python preflight/warm checks
+- `PI_PYTHON_SKIP_CHECK=1` — bypass the Python availability preflight and warm checks; a kernel start that finds several interpreters still probes them once and starts the first that runs
 - `PI_PYTHON_INTEGRATION=1` — enable gated integration tests that spawn a real Python
 - `PI_PYTHON_IPC_TRACE=1` — log NDJSON frames exchanged with the runner subprocess

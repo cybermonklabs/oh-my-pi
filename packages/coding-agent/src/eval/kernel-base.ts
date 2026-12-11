@@ -240,6 +240,11 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 		return this.#alive && !this.#disposed;
 	}
 
+	/** Whether a cell or control request submitted to the runner has not settled. */
+	hasPendingWork(): boolean {
+		return this.#pending.size > 0;
+	}
+
 	/**
 	 * Settles once the kernel stops accepting work: subprocess exit or the start
 	 * of a shutdown. Retained-state reporting uses it to mark the kernel dead.

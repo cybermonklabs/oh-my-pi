@@ -18,11 +18,12 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 // `abort_branch_summary`, which overtakes the serialized commands, releases the oldest open hold.
 // - Every `session_before_switch` holds ("change held"): it runs inside the change's session transition,
 //   before a live run is detached. With SESSION_CHANGE_HOLD=switch, every `session_switch` holds instead:
-//   it runs at the end of the transition, after the live run was detached and aborted.
+//   it runs at the end of the transition, after the live run was detached and aborted. With
+//   SESSION_CHANGE_HOLD=setup, no switch event holds, and the kept context's `setup` step holds instead.
 // - `/new-session-now` starts a new session while the command runs, inside its prompt's admitted submission.
 // - `/keep-context` keeps its command context and returns. The next `abort_branch_summary` that finds no
 //   hold open starts `newSession({ setup })` from that kept context; `setup` runs after the transition has
-//   ended and holds for 8 macrotasks.
+//   ended and holds for 8 macrotasks (with SESSION_CHANGE_HOLD=setup: until released, "change held").
 // - `/wait-gate` holds while its command runs ("command held"), then returns without starting a turn.
 // - A model call whose last user message contains "long turn" stays open until aborted; others reply at once.
 // SESSION_CHANGE_PROVIDER_SESSION_ID=<id> pins AgentSession's providerSessionId.
@@ -32,6 +33,7 @@ authStorage.keys.setRuntime("anthropic", "test-key");
 const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"));
 const sessionManager = SessionManager.create(cwd, cwd);
 const runtime = new ExtensionRuntime();
+const holdAt = Bun.env.SESSION_CHANGE_HOLD;
 
 function nextMacrotask(): Promise<void> {
 	const { promise, resolve } = Promise.withResolvers<void>();
@@ -50,9 +52,9 @@ async function holdUntilReleased(notice: string): Promise<void> {
 let keptContext: ExtensionCommandContext | undefined;
 const extension = await loadExtensionFromFactory(
 	pi => {
-		if (Bun.env.SESSION_CHANGE_HOLD === "switch") {
+		if (holdAt === "switch") {
 			pi.on("session_switch", () => holdUntilReleased("change held"));
-		} else {
+		} else if (holdAt !== "setup") {
 			pi.on("session_before_switch", async () => {
 				await holdUntilReleased("change held");
 				return undefined;
@@ -104,6 +106,7 @@ const session = new AgentSession({
 });
 /** The kept context's `setup` step: it runs after AgentSession's transition has ended. */
 async function setupAfterTransition(): Promise<void> {
+	if (holdAt === "setup") return holdUntilReleased("change held");
 	for (let hop = 0; hop < 8; hop++) await nextMacrotask();
 }
 const originalAbortBranchSummary = session.abortBranchSummary.bind(session);

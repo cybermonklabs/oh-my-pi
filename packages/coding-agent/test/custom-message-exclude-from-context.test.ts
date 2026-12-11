@@ -10,9 +10,10 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { convertToLlm, type CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
 
 import { createAssistantMessage } from "./helpers/agent-session-setup";
@@ -40,6 +41,51 @@ describe("custom message excludeFromContext", () => {
 		// Compaction and branch summaries rebuild messages from entries: the flag must survive there too.
 		const rebuilt = session.getBranch().map(getMessageFromEntry);
 		expect(JSON.stringify(convertToLlm(rebuilt.filter(message => message !== undefined)))).not.toContain("[stats]");
+	});
+
+	it("keeps object-appended excluded messages out of model context after persistence and reload", async () => {
+		using dir = TempDir.createSync("@pi-excluded-message-reload-");
+		const storage = new FileSessionStorage();
+		const manager = SessionManager.create(dir.path(), dir.join("sessions"), storage);
+		const excluded: CustomMessage<{ tokens: number }> = {
+			role: "custom",
+			customType: "plugin-stats",
+			content: "[excluded stats on reload]",
+			display: true,
+			details: { tokens: 42 },
+			attribution: "agent",
+			timestamp: 2_000,
+			excludeFromContext: true,
+		};
+		try {
+			manager.appendMessage({ role: "user", content: "hi", timestamp: 1_000 });
+			manager.appendCustomMessage(excluded);
+			manager.appendCustomMessage({
+				...excluded,
+				customType: "plugin-note",
+				content: "ordinary note on reload",
+				excludeFromContext: false,
+				timestamp: 3_000,
+			});
+			await manager.ensureOnDisk();
+		} finally {
+			await manager.close();
+		}
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("Expected a persisted session");
+		const reopened = await SessionManager.open(file, undefined, storage, { suppressBreadcrumb: true });
+		try {
+			const messages = buildSessionContext(reopened.getBranch()).messages;
+			const restored = messages.find(
+				message => message.role === "custom" && message.customType === excluded.customType,
+			);
+			expect(restored).toEqual(excluded);
+			const modelContext = JSON.stringify(convertToLlm(messages));
+			expect(modelContext).not.toContain(excluded.content);
+			expect(modelContext).toContain("ordinary note on reload");
+		} finally {
+			await reopened.close();
+		}
 	});
 
 	describe("delivery", () => {

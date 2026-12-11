@@ -19,10 +19,12 @@ export function getEditStore(session: ToolSession): EditStore {
 const SEEN_ROW_PREFIX = /^[ *]?(\d+)(?:-(\d+))?:/;
 
 /**
- * Seen-line entry that no edit can anchor (lines are 1-based). An empty seen set
- * means unrestricted provenance (a `write` tag), so a display that fully shows no
- * row (every row column-cut, or only a tagged header kept) records this instead:
- * provenance present, no source line fully shown.
+ * Seen-line entry that no edit can anchor (lines are 1-based). A seen set holding
+ * only this entry means provenance present but no source line fully shown: a
+ * `write` tag (its author knows the content, not the line numbers), or a display
+ * that fully shows no row (every row column-cut, or only a tagged header kept).
+ * An empty seen set would instead read as unrestricted provenance, letting an
+ * edit anchor any line.
  */
 export const NO_FULL_LINE = 0;
 

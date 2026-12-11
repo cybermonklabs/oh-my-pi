@@ -136,7 +136,17 @@ describe("AIError.finalize", () => {
 	it("describes a blank 429 that carries a retry hint as a throttle, keeping the hint", async () => {
 		const error = new AIError.ProviderHttpError("", 429, { headers: new Headers({ "retry-after": "1" }) });
 		const result = await AIError.finalize(error, { provider: "anthropic" });
-		expect(result.message).toBe("anthropic request failed: HTTP 429 retry-after-ms=1000");
+		expect(result.message).toBe("anthropic request failed: HTTP 429");
+		expect(result.displayMessage).toBe("anthropic request failed: HTTP 429 retry-after-ms=1000");
+		expect(result.retryAfterMs).toBe(1000);
+		expect(
+			AIError.isAuthRetryableError({
+				errorId: result.id,
+				errorStatus: result.status,
+				errorMessage: result.message,
+				errorRetryAfterMs: result.retryAfterMs,
+			}),
+		).toBe(false);
 		expect(AIError.is(result.id, UsageLimit)).toBe(false);
 		expect(AIError.is(result.id, Transient)).toBe(true);
 	});

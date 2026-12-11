@@ -54,6 +54,10 @@ class FakeKernel {
 		return this.alive;
 	}
 
+	hasPendingWork(): boolean {
+		return this.#blocked !== undefined;
+	}
+
 	whenDead(): Promise<void> {
 		return this.#death.promise;
 	}

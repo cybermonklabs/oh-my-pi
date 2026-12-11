@@ -72,19 +72,19 @@ pub(crate) use self::vm::{decode_zsh_dollar_quote, exported_function_name};
 pub use crate::bash::vm::newuser_startup_scripts;
 pub use crate::bash::{
 	diag::Diag,
-	engine::{Engine, EngineConfig},
+	engine::{Engine, EngineConfig, os_pid_limit},
 	error::{ExtError, Incompatibility, RestoreError, ShellError},
 	event::{
 		CompiledUnit, CustomEvent, Event, EventData, EventKind, EventMask, EventSink, NodeRef,
 		Origin, SpanRef, WaitKey,
 	},
 	fd::{BadFd, FdFlags, FdRef},
-	fs::{DirEntry, DirIter, File, FileKind, Fs, FsPending, FsPoll, OpenFlags, Stat},
+	fs::{DirEntry, DirIter, File, FileKind, Fs, FsPending, FsPoll, Mark, OpenFlags, Stat},
 	host::{
 		ChildRedir, ChildRedirs, CpuTimes, Deadline, EnvView, ExitStatus, ExtProc, Host, Invocation,
-		Lineage, Login, Logins, OsHandle, PgroupSpec, PipeMirror, PipeTap, ProcEvent, ProcUsage,
-		ResolveCtx, Resolved, Rlimit, SpawnFuture, SpawnSpec, StdFd, StdioSpec, SystemTimeLike,
-		TapSite, Task, Timer, TtyInfo, UserInfo, Verdict, Via,
+		Lineage, Login, Logins, OnBusy, OsHandle, PgroupSpec, PipeMirror, PipeTap, ProcEvent,
+		ProcUsage, ResolveCtx, Resolved, Rlimit, SpawnFuture, SpawnSpec, StdFd, StdioSpec,
+		SystemTimeLike, TapSite, Task, Timer, TtyInfo, UserInfo, Verdict, Via,
 	},
 	ids::{
 		AstNodeId, CallId, CmdTag, Dialect, IntrinsicId, JobId, ModeId, NativeRef, Platform, RunId,
@@ -98,7 +98,7 @@ pub use crate::bash::{
 	store::{Attrs, StateStore, StoreError, VarValue},
 	term::{CtlChar, Pty, SetWhen, Shtty, TermFlag, Terminal, Termios},
 	vm::{
-		Budget, CallOutcome, ControlHandle, Cx, IoPoll, Profile, RunStdio, Script, Shell, ShellApi,
-		ShellInit, Step, ToolCall, VprocSel, WakeToken, vproc_layout,
+		Budget, CallOutcome, ControlHandle, Cx, ExecRefusal, IoPoll, Profile, RunStdio, Script,
+		Shell, ShellApi, ShellInit, Step, ToolCall, VprocSel, WakeToken, vproc_layout,
 	},
 };

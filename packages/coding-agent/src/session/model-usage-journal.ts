@@ -15,6 +15,7 @@
  * ```
  */
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
 import { logger } from "@oh-my-pi/pi-utils";
 import { extractTextContent } from "../commit/utils";
 import type { CompletionRecord } from "./session-entries";
@@ -94,7 +95,7 @@ export function journalCompletion(
 					model: message.model,
 					usage: message.usage,
 					stopReason: message.stopReason,
-					errorMessage: message.errorMessage,
+					errorMessage: errorDisplayText(message),
 					duration: message.duration,
 					ttft: message.ttft,
 					...(options.usageOnly ? {} : { completion: completionRecord(prompt, message) }),

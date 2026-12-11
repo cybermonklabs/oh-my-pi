@@ -8,6 +8,7 @@ import { fetchWithRetry, readSseJson, type SseEventObserver } from "@oh-my-pi/pi
 import { renderDemotedThinking } from "../dialect/demotion";
 import { ThinkingFenceStripper } from "../dialect/thinking-fence-strip";
 import * as AIError from "../error";
+import { guardedRequestUrl } from "../model-call-guard";
 import type {
 	Api,
 	AssistantMessage,
@@ -528,7 +529,7 @@ function resetGoogleStreamOutputForRetry(output: AssistantMessage): void {
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 	};
 	output.stopReason = "stop";
-	output.errorMessage = undefined;
+	AIError.clearErrorText(output);
 	output.timestamp = Date.now();
 }
 
@@ -1210,14 +1211,17 @@ function streamGoogleGenAIOnce<T extends "google-generative-ai" | "google-vertex
 				// leak into the global fallback attempt.
 				skipOuterProviderRetry = false;
 				try {
-					response = await fetchWithRetry(requestUrl, {
+					// Each send (the first, the global-endpoint retry after a regional 404, each empty-response resend
+					// after its backoff, and each continuation attempt) reads the model-call guards right before it goes
+					// out; the URL callback runs outside `fetchWithRetry`'s retry, so a held attempt leaves unretried.
+					response = await fetchWithRetry(guardedRequestUrl(model, requestUrl), {
 						method: "POST",
 						headers: { ...plan.headers, "Content-Type": "application/json", Accept: "text/event-stream" },
 						body: requestBody,
 						signal: options?.signal,
 						prepareInit: () => {
 							clearWatchdog?.();
-							const watchdog = armPreResponseTimeout(options?.signal, firstEventTimeoutMs);
+							const watchdog = armPreResponseTimeout(options?.signal, firstEventTimeoutMs, stream);
 							clearWatchdog = watchdog.clear;
 							watchdogSignal = watchdog.signal;
 							return { signal: watchdog.signal };
@@ -1329,8 +1333,13 @@ function streamGoogleGenAIOnce<T extends "google-generative-ai" | "google-vertex
 				} catch {
 					throw new AIError.AbortError();
 				}
+				// Open the resend before the output is reset for it: `openStreamAt` reads the model-call guards
+				// right before each request (the regional URL, and the global URL after a regional 404), so a
+				// resend held at either one, or one that fails, ends with the answer before the resend (its
+				// thinking and usage) as any held send does.
+				const nextBody = await openStream();
 				resetGoogleStreamOutputForRetry(output);
-				body = await openStream();
+				body = nextBody;
 			}
 
 			finishStream(stream, output, output.stopReason as "length" | "stop" | "toolUse", startTime, firstTokenTime);

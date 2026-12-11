@@ -62,6 +62,18 @@ export interface EvalCellResult {
 	statusEventsElided?: number;
 }
 
+/**
+ * A subagent whose result a bridged call handed the cell (`tool.task`, `tool.wait`, `wait()`),
+ * with the run-end flags its `task` result records.
+ */
+export interface EvalHeldAgentResult {
+	id: string;
+	aborted?: boolean;
+	workerLost?: boolean;
+	/** When the result was handed over (epoch ms), rather than when the containing entry was written. */
+	handedAt?: number;
+}
+
 /** Tool result detail object surfaced to the UI/transcript. */
 export interface EvalToolDetails {
 	cells?: EvalCellResult[];
@@ -88,6 +100,11 @@ export interface EvalToolDetails {
 	languages?: EvalLanguage[];
 	/** Optional human-readable notice (e.g. fallback explanation). */
 	notice?: string;
+	/**
+	 * Subagents whose results the cell's bridged calls handed it. Foreground results carry them;
+	 * `wait()` and `tool.wait` also persist the handover before returning it to the cell.
+	 */
+	agentResults?: EvalHeldAgentResult[];
 	/** Present when the cell was auto-backgrounded as an async job; `cancelled`: killed before it finished. */
 	async?: {
 		state: "running" | "completed" | "failed" | "cancelled";

@@ -74,7 +74,7 @@ Per-target codegen that is not part of the transition lives in `crates/natives/B
 | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | linux gnu (x64/arm64)  | `@zig_sdk//libc_aware/toolchain:linux_*_gnu.2.17` (hermetic zig cc)                                                                                                       | glibc **2.17** portability floor — same floor the previous cross builds used                                                                                                                                                                                                                                                                                |
 | linux musl (x64/arm64) | `@zig_sdk//libc_aware/toolchain:linux_*_musl`                                                                                                                             | dynamic CRT (`-Ctarget-feature=-crt-static` in the crate BUILD)                                                                                                                                                                                                                                                                                             |
-| darwin (x64/arm64)     | linux exec hosts: `//bazel/toolchains/darwin` (`@darwin_cc_{arm64,x64}`): LLVM 23.1.3 clang + ld64.lld against `MacOSX27.0.sdk`; mac exec hosts: the host Xcode toolchain | the SDK comes straight from Apple: `@macos_sdk` downloads the Command Line Tools SDK package from Apple's software update CDN and unpacks it with `extract_pkg.py` (python3 on the host). LLVM ≥ 23.1.3 is required: older ld64.lld rejects the `arm64e.x1` targets in the SDK 27 `.tbd` stubs. Deployment target 12.0 on both hosts (`--macos_minimum_os`) |
+| darwin (x64/arm64)     | linux exec hosts: `//bazel/toolchains/darwin` (`@darwin_cc_{arm64,x64}`): LLVM 23.1.3 clang + ld64.lld against `MacOSX27.2.sdk`; mac exec hosts: the host Xcode toolchain | the SDK comes straight from Apple: `@macos_sdk` downloads the Command Line Tools SDK package from Apple's software update CDN and unpacks it with `extract_pkg.py` (python3 on the host). LLVM ≥ 23.1.3 is required: older ld64.lld rejects the `arm64e.x1` targets in the SDK 27 `.tbd` stubs. Deployment target 12.0 on both hosts (`--macos_minimum_os`) |
 | win32-x64 msvc         | `//bazel/toolchains/msvc` (`@msvc_cc`): clang-cl + lld-link + xwin CRT/SDK                                                                                                | hermetic cross-link from linux-x64 CI pods and darwin dev hosts; **static CRT** (`+crt-static` + `static_link_msvcrt`) so the addon needs no VC++ Redistributable; see `bazel/toolchains/msvc/NOTES.md`                                                                                                                                                     |
 | win32-arm64 msvc       | `//bazel/toolchains/msvc` (`@msvc_cc_arm64`): clang-cl + lld-link + xwin aarch64 CRT/SDK (10.0.22621)                                                                     | same cross-link and **static CRT** as win32-x64; `ring` builds through a GNU-driver `clang` shim and opus with NEON presumed (no RTCD); the binary is smoke-tested on `windows-11-arm`                                                                                                                                                                      |
 
@@ -239,7 +239,7 @@ bazelisk build --nobuild //:natives-win32-x64
 | `opusic-sys` msvc needs the cross CMake toolchain                                  | bundled Opus is configured on Linux/macOS for the Windows target                                           | `@msvc_cc`'s `toolchain.cmake` via `CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc`; the sys crate selects Ninja, static try-compile, and `/MT`                   |
 | win32 link oddities generally                                                      | —                                                                                                          | read `bazel/toolchains/msvc/NOTES.md` first: wrapper self-location, `lld-link` flavor/driver-link behavior, `LIB`, `/MT` static CRT choice, xwin splat caveats |
 | `rust_test(crate = ...)` "can't find crate" at macro expansion                     | rmeta-only pipelined deps break macro_rules re-export harness compiles                                     | rust pipelined_compilation stays OFF (`.bazelrc` note)                                                                                                         |
-| build script can't find cmake/ninja                                                | `--incompatible_strict_action_env` — no host env leaks                                                     | explicit `PATH` in the crate annotation (`MODULE.bazel`), not host env                                                                                         |
+| build script can't find cmake/ninja                                                | `--incompatible_strict_action_env` — no host env leaks                                                     | `@cmake_ninja` (`bazel/toolchains/cmake.bzl`: pinned CMake and Ninja) first on the annotation `PATH` (`MODULE.bazel`), not host tools                          |
 | build script can't find a dependency's generated headers (`wasm.h` in tree-sitter) | rules_rust 0.71.3 writes `DEP_<links>_*` out_dir paths with an `${out_dir}` token dependents never resolve | `bazel/patches/rules_rust-dep-env-exec-root-paths.patch` (`single_version_override` in `MODULE.bazel`) keeps them exec-root relative                           |
 
 ### Cache behavior
@@ -247,6 +247,7 @@ bazelisk build --nobuild //:natives-win32-x64
 - **vmon:** the node's per-repository Bazel HTTP cache (`$VMON_CACHE_URL/bazel`; branch and tag jobs write, pull requests read). `--remote_local_fallback` plus retries make an outage degrade to local execution rather than fail the build.
 - **GitHub-hosted:** no remote cache and no Bazel builds; PR runs restore main's linux-x64 pair from actions/cache.
 - **darwin repos:** `@llvm_darwin_tools` (~2 GiB LLVM 23.1.3), `@swift_linux` (~1.1 GiB Swift 6.4.0) and `@macos_sdk` (~70 MiB Command Line Tools package) are sha256-pinned, repository-cache backed and opt into the repo contents cache. The SDK input set is ~50k files, staged into every darwin compile/link sandbox.
+- **`@macos_sdk` after Apple supersedes the pin:** Apple drops a superseded Command Line Tools product from its software update catalog, and the product's CDN URL then returns 403. Bazel checks the repository cache for the pinned sha256 before it requests the URL, so a host whose repository cache holds the package keeps building with the superseded pin; a host without it fails the fetch with 403. The fix is to pin the catalog's newest product (the "Bumping:" note in `bazel/toolchains/darwin/sdk.bzl`). Recorded case, from commit [77b7e6df4629](https://github.com/cybermonklabs/oh-my-pi/commit/77b7e6df46293be42e1410d7e95edb2ed5b58e65): Apple superseded the Command Line Tools for Xcode 27.0 on 2026-10-29 and dropped the product from its catalog, the pinned package's download then returned 403, and the darwin native addons failed to build on any machine without a warm repository cache. The pin moved to the Xcode 27.2 package (`MacOSX27.2.sdk`), the pin upstream commit 344821012c sets in this tree.
 - **msvc repos:** the ~2 GiB LLVM download is sha256-pinned and repository-cache backed; the ~1 GiB xwin CRT/SDK splat is fetched from the Microsoft CDN inside the repo rule and is **not** repo-cache backed — a cold output base re-downloads it unless `OMP_XWIN_CACHE_DIR` and the repo contents cache hold it (CI: both baked into the `omp-ci` template). Microsoft advances the VS channel payload over time, so remote-cache hit rates for win32 actions degrade gracefully after an MS bump (same property the previous cross toolchain had). Win32 link actions also don't share cache entries across host OSes (linux vs mac clang binaries).
 - Cache layout, policies and poisoning boundary: `infra/docs/03-caching.md`.
 
@@ -268,8 +269,9 @@ Every target: `pi_natives.<platform>-<arch>.node`. musl addons reuse the gnu fil
 
 ## Runtime flags
 
-- `PI_NATIVES_DIR`: overrides the native addon extraction/staging root before XDG/default paths; the loader appends the package version. Values are trimmed, `~`-expanded, and normalized; empty or relative values are ignored. Downloaded tree-sitter grammars live in its `grammars/` subdirectory, which the loader passes to the addon and version cleanup leaves alone; other application data stays at its usual location. The directory must be writable only by the user(s) running `omp`: reuse checks only the file size, and the version sentinel is read after the addon is loaded, so a same-sized file planted by another user would be loaded.
-  A directory shared by several `omp` versions is subject to the normal stale-version cleanup: a newer version's successful load removes older version directories idle for ten minutes that no running process of the same user still uses. Processes of other users cannot be inspected, so in a directory shared between users an older-version run of another user can lose its directory and re-extract on its next fresh process start.
+- `PI_NATIVES_DIR`: shared native-addon and grammar root. Compiled addons extract into `<version>/embedded-<sha256>/`; Windows packages stage into `<version>-<leaf digest prefix>/`. Values are trimmed, `~`-expanded and normalized; empty or relative values are ignored. Other state stays at its usual location. Keep the directory writable only by trusted users. Reuse checks size within a private build path rather than hashing cached bytes before dlopen. The loader checks the addon's version only after loading it, so a same-sized file planted by another user would be loaded.
+  It is one answer per process and its worker threads, fixed before omp applies dotenv. Set directory variables in the launch environment, not omp's dotenv files. Commands retain launch `PI_NATIVES_DIR`; omp children inherit the resolved directory privately. [The natives directory](natives-addon-loader-runtime.md#the-natives-directory) describes precedence and child environments.
+  Cleanup keeps caches used within a day and any older cache it can establish is in use. It claims stale directories by rename, rechecks activity and holders, and recovers a concurrent start's own cached addon when needed. Complete copies remain usable in a read-only cache. If a running process's cache directory is removed, its next fresh process start extracts the addon again.
 - `PI_DEBUG_STARTUP`: writes synchronous `[startup] native:…` markers to stderr around loader entry, embedded extraction, candidate loads, and native Tokio runtime installation; use it to localize startup hangs.
 - `PI_COMPILED`: compiled-mode signal. Release compilation constant-folds `process.env.PI_COMPILED` to `"true"`; a populated embedded-addon manifest and Bun embedded URL markers also signal compiled mode.
 
@@ -281,7 +283,7 @@ Every target: `pi_natives.<platform>-<arch>.node`. musl addons reuse the gnu fil
 2. **Candidate set**:
    - every platform looks for one `pi_natives.<tag>.node` file.
 3. **Validate availability**: that file must exist in `packages/natives/native`.
-4. **Validate release and generate frames + manifest**: the addon must contain the current version stamp or legacy version sentinel. Compress it into an in-memory `native/<addon>.node.zst` zstd frame (level 19) and build an in-memory `native/embedded-addon.js` replacement with platform tag, package version, and one `file` entry (filename, decompressed size, content hash, frame path).
+4. **Validate release and generate frame + manifest**: require the current stamp or legacy sentinel, compress one deterministic zstd frame (level 19), and emit an in-memory manifest with platform, version and one `file` (filename, decompressed size, SHA-256 and frame path). The loader verifies newly decompressed bytes and extracts into `<getNativesDir()>/<version>/embedded-<sha256>/`, never another build's cached path.
 5. **Runtime extraction ready** for compiled mode.
 
 The frames are a pure function of the addon bytes: no container, file names, or timestamps. A release whose addon only changes its version stamp therefore embeds nearly identical bytes, so consecutive binaries differ only where the addon did. Do not reintroduce tar/gzip or per-build metadata into the embedded data.
@@ -295,20 +297,20 @@ The overrides stay in memory on purpose: `Bun.build` shares the runtime's direct
 Typical local loop:
 
 1. Build addon: `bun --cwd=packages/natives run build`.
-2. In a workspace checkout, loader skips npm leaf packages and resolves package-local `native/` then executable-dir candidates per filename. Installed packages probe the platform leaf first.
+2. In a workspace checkout, loader skips npm leaf packages and resolves package-local `native/` then executable-dir candidates per filename. Installed packages probe the platform leaf first. The build writes `<addon>.sources.json`, its record of the Rust sources it compiled; a workspace load whose checkout's sources differ prints the stale-addon notice (`… was built from Rust sources other than this checkout's …`) until the next build.
 3. Generated declarations in `native/index.d.ts` describe the public TS API. The default Cargo-backed host build regenerates them; after a Rust API change, `build:bindings` explicitly performs the same generation.
-4. On Windows package installs, the loader first copies a `node_modules` addon into the versioned cache so a running process does not lock the file Bun must replace during a later global update.
-5. After a successful load, older `major.minor.patch` cache directories with mtime at least ten minutes old and not in use by the same user's running processes are removed best-effort; cleanup failures never abort startup.
+4. On Windows package installs, the loader stages the leaf addon into its digest-named cache so a running process does not lock the package-manager copy.
+5. After a successful load, idle cache directories unused for a day and not held by an inspectable process are reclaimed best-effort; cleanup never aborts startup.
 
 ## Shipped/compiled binary workflow
 
 In compiled mode (`PI_COMPILED`, Bun embedded URL markers, or populated embedded manifest):
 
-1. Loader computes versioned cache dir: `<getNativesDir()>/<packageVersion>`. The root is `PI_NATIVES_DIR` first (trimmed, `~`-expanded, and normalized; empty or relative values are ignored), then `$XDG_DATA_HOME/omp/natives` when `$XDG_DATA_HOME/omp` already exists, otherwise `~/.omp/natives`.
-2. If the embedded manifest matches platform+version and has a selectable file, loader decompresses all missing or wrong-sized manifest files from their embedded `<addon>.node.zst` frames into that versioned directory.
+1. Loader uses `<getNativesDir()>/<packageVersion>` as the version root. The embedded addon's full SHA-256 names its subdirectory, `<version>/embedded-<sha256>/`. Builds with different addon bytes therefore use different paths. The root comes from `@oh-my-pi/pi-natives/natives-dir`, shared with pi-utils ([The natives directory](natives-addon-loader-runtime.md#the-natives-directory)).
+2. If the embedded manifest matches platform and version, the loader selects its one `file`. It decompresses a missing or wrong-sized addon from its embedded `<addon>.node.zst` frame into the hash-named directory. It checks the decompressed bytes against that file's SHA-256 before publication.
 3. Runtime candidate order includes:
    - extracted versioned cache path, if available,
-   - versioned cache dir,
+   - flat versioned-cache paths, only when no matching addon is embedded,
    - legacy compiled-binary dir (`%LOCALAPPDATA%/omp` on Windows, `~/.local/bin` elsewhere),
    - package/executable directories.
 4. The first successfully loaded addon that passes release validation (including legacy identity/compatibility rules) is returned.
@@ -342,7 +344,7 @@ Generated declarations currently include exports from these Rust modules:
 - Unsupported platform tag: throws with supported platform list after probing fails.
 - No candidate could load: throws with full candidate error list and mode-specific remediation hints.
 - Embedded extraction and Windows staging problems: decompress/mkdir/write/copy errors are recorded and included in final diagnostics if load fails.
-- Version mismatch: install/compiled loads normally require the package version through a stamp or legacy sentinel. Pre-sentinel addons with no release identity can pass the loader's narrow compatibility check. Driver installs, local binding builds, and Nix builds stamp artifacts; a raw `bazel-bin` output copied elsewhere is unstamped and reports no version. Workspace loads skip release validation.
+- Version mismatch: install/compiled loads normally require the package version through a stamp or legacy sentinel. Pre-sentinel addons with no release identity can pass the loader's narrow compatibility check. Driver installs, local binding builds, and Nix builds stamp artifacts; a raw `bazel-bin` output copied elsewhere is unstamped and reports no version. Workspace loads skip release validation, and compare the build's `<addon>.sources.json` with the checkout's Rust sources instead.
 
 ## Troubleshooting matrix
 
@@ -351,8 +353,8 @@ Generated declarations currently include exports from these Rust modules:
 | `Cannot find module` or dynamic library load error for every candidate | Missing release artifact, wrong platform tag, or stale compiled cache                       | Inspect loader error list and `packages/natives/native` filenames | Build correct target (`bun scripts/bazel-natives.ts <t> --dest packages/natives/native`); delete stale cache for the package version |
 | Export is missing at runtime but present in TypeScript                 | Stale `.node` loaded, generated declarations newer than binary, or Rust export not compiled | Require the actual candidate and inspect `Object.keys(mod)`       | Rebuild native package and remove stale candidate/cache paths                                                                        |
 | gnu addon overwritten by musl (or vice versa)                          | Both built into one dest — they share canonical basenames by design                         | Compare `bazel-bin/natives-<t>/` sources vs installed file        | Separate invocations with separate `--dest` dirs (release matrix already does this)                                                  |
-| Compiled binary fails after upgrade                                    | Stale extracted cache, embedded frame/size mismatch, or embedded manifest version mismatch  | Inspect `<getNativesDir()>/<version>` and loader error list       | Delete versioned cache for the package version; regenerate embedded frames/manifest during packaging                                 |
-| Binary build fails with `No native addon found for <tag>: expected <path>` | Required platform artifact was not built before embedding | Check the expected path in the error text | Build the target's addon, then rerun the binary build |
+| Compiled binary fails after upgrade | Corrupt extracted bytes, frame size/SHA-256 mismatch, or manifest version mismatch | Inspect `<getNativesDir()>/<version>/embedded-<sha256>` and loader errors | Remove that build's cache and regenerate its frame/manifest |
+| Binary build fails with `No native addon found for <tag>: expected <path>` | Required platform artifact was not built before embedding | Check the expected path in the error | Build that artifact and rerun the binary build |
 
 ## Operational commands
 
@@ -386,8 +388,9 @@ The cache captures the following files from `packages/natives/native/` under the
 - `index.js`
 - `embedded-addon.js`
 - `manifest.json` (cache metadata: key, target triple, capture timestamp, source workspace, commit)
+- `<addon>.sources.json`, optional: the native build's record of the Rust sources it compiled. It is captured with its addon when the build wrote one and restored on a hit; an entry without one is still served, and populate removes any record an earlier build left in the workspace, so the workspace loader judges the restored addon by its own record or not at all. Because copies keep the addon's modification time, by which the record names it, a restored record still describes its addon. The image seed (`Dockerfile`, `cp -p`) carries it too: a Docker layer `COPY` keeps only whole seconds of a modification time, so the build sets the addon's time to a whole second before it writes the record. The two Docker build contexts that hold the natives package (`.dockerignore`, `Dockerfile.dockerignore`) leave out `**/*.node.sources.json`, as they leave out `**/*.node`: a host build's record in the context would change the seed key the image computes. `Dockerfile.robomp.dockerignore` already leaves out `packages/natives/native/` and `crates/`.
 
-An entry is only considered a hit when the `.node` glob matches AND every companion plus the manifest is present. GC removes manifest-less and dot-prefixed staging directories; an entry with a manifest but missing a companion is a miss, not automatically purged for that reason.
+An entry is only considered a hit when the `.node` glob matches AND every companion plus the manifest is present; the sources record is not required. GC removes manifest-less and dot-prefixed staging directories; an entry with a manifest but missing a companion is a miss, not automatically purged for that reason.
 
 ### Cache key
 
@@ -397,11 +400,14 @@ The key is `sha256` over `(path \t git-tree-hash \n)` pairs for the following in
 2. `Cargo.lock`
 3. `Cargo.toml`
 4. `rust-toolchain.toml`
-5. `packages/natives` (whole subtree — build script, `scripts/*`, package.json)
+5. `.cargo` (cargo's configuration: `rustflags`, linker settings)
+6. `packages/natives` (whole subtree — build script, `scripts/*`, package.json)
+
+The Dockerfile's image-seed key (`trees.txt`) lists the same paths in the same order, so a seed captured from the image has the key a robomp workspace computes.
 
 Tree hashes come from one `git cat-file --batch-check` invocation against `HEAD`; paths missing from `HEAD` fold in as a fixed null hash so the key stays deterministic across repos that don't ship every input. The target suffix is `<platform>-<arch>`, matching the addon basename.
 
-Anything outside this input set (Bazel definition files such as `MODULE.bazel`/`BUILD.bazel`, host glibc, env vars other than the target suffix) is **not** in the key. The content hashes also describe committed `HEAD`, not uncommitted worktree changes. Delete the relevant cache entry after an out-of-key or uncommitted build-input change; committing a change under one of the five keyed paths produces a new key automatically.
+Anything outside this input set (Bazel definition files such as `MODULE.bazel`/`BUILD.bazel`, host glibc, env vars other than the target suffix) is **not** in the key. The content hashes also describe committed `HEAD`, not uncommitted worktree changes. Delete the relevant cache entry after an out-of-key or uncommitted build-input change; committing a change under one of the six keyed paths produces a new key automatically.
 
 ### Layout and ownership
 
@@ -442,4 +448,4 @@ Workspaces that hardlinked a `.node` before GC retain access via the kernel inod
 - Everything: `rm -rf /data/cache/pi-natives/*` (preserve the root so its setgid mode survives).
 - Stuck lock: `rm /data/cache/pi-natives/<repo-slug>/.lock` (only when no orchestrator process is touching the repo).
 
-For a fixed target suffix, a committed `HEAD` change under `crates/`, `Cargo.lock`, `Cargo.toml`, `rust-toolchain.toml`, or `packages/natives/` produces an automatic miss. Changing platform/architecture also selects a different key. Merely editing an uncommitted worktree changes neither the `HEAD` hashes nor the key.
+For a fixed target suffix, a committed `HEAD` change under `crates/`, `Cargo.lock`, `Cargo.toml`, `rust-toolchain.toml`, `.cargo/`, or `packages/natives/` produces an automatic miss. Changing platform/architecture also selects a different key. Uncommitted worktree edits change neither the `HEAD` hashes nor that key.

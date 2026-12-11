@@ -142,6 +142,13 @@ describe("InputTokenizer bracketed paste", () => {
 			{ pasteTimeout: 500 },
 		],
 		[
+			"re-arms the watchdog while paste chunks keep arriving",
+			// 80 ms after the paste began and 40 after its last chunk: a
+			// watchdog the chunk did not re-arm would have fired at 50.
+			["\x1b[200~part1 ", 40, "part2", 40, [], "\x1b[201~", ["<paste:part1 part2>"]],
+			{ pasteTimeout: 50 },
+		],
+		[
 			"does not let terminal messages keep a lost paste alive",
 			[
 				"\x1b[200~pasted",

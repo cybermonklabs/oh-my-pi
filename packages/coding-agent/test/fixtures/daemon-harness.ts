@@ -4,7 +4,7 @@
  * `OMP_DAEMON_DIR` is the only seam the client and server share, so it is set
  * (and `OMP_DAEMON_TCP` cleared) for the duration of one test and restored by
  * `dispose()`, which also shuts the daemon down, kills any process the test
- * tracked, and removes the dir.
+ * tracked, and removes the private root with its runtime dir and sidecar.
  */
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -48,25 +48,29 @@ export function daemonLockHeld(): boolean {
 
 export class IsolatedDaemon {
 	readonly dir: string;
+	readonly #root: string;
 	readonly #previousDir: string | undefined;
 	readonly #previousTcp: string | undefined;
 	readonly #pids = new Set<number>();
 
-	private constructor(dir: string, previousDir: string | undefined, previousTcp: string | undefined) {
-		this.dir = dir;
+	private constructor(root: string, previousDir: string | undefined, previousTcp: string | undefined) {
+		this.#root = root;
+		this.dir = path.join(root, "daemon");
 		this.#previousDir = previousDir;
 		this.#previousTcp = previousTcp;
 	}
 
 	static async create(): Promise<IsolatedDaemon> {
 		// Short base: the endpoint is a Unix socket under this dir.
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-dmn-"));
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-dmn-"));
+		const dir = path.join(root, "daemon");
+		await fs.mkdir(dir);
 		const previousDir = process.env[DAEMON_DIR_ENV];
 		const previousTcp = process.env[DAEMON_TCP_ENV];
 		await closeDaemonClient();
 		process.env[DAEMON_DIR_ENV] = dir;
 		delete process.env[DAEMON_TCP_ENV];
-		return new IsolatedDaemon(dir, previousDir, previousTcp);
+		return new IsolatedDaemon(root, previousDir, previousTcp);
 	}
 
 	/** Processes to kill on teardown if they are still alive (daemon, units). */
@@ -109,7 +113,7 @@ export class IsolatedDaemon {
 				else process.env[DAEMON_DIR_ENV] = this.#previousDir;
 				if (this.#previousTcp !== undefined) process.env[DAEMON_TCP_ENV] = this.#previousTcp;
 			}
-			await fs.rm(this.dir, { recursive: true, force: true });
+			await fs.rm(this.#root, { recursive: true, force: true });
 		}
 	}
 }

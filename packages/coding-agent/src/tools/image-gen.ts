@@ -1,7 +1,8 @@
 import * as fs from "node:fs/promises";
 import { type } from "@oh-my-pi/omptype";
-import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { type AgentToolResult, agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import {
+	type FetchImpl,
 	type GeneratedImage,
 	generateImage,
 	type ImageContent,
@@ -11,6 +12,9 @@ import {
 	type Model,
 } from "@oh-my-pi/pi-ai";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
+import { isFactoryDroidModel } from "@oh-my-pi/pi-ai/providers/factory-droid";
+import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
+import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { ToolError } from "./tool-errors";
 import { getEffectiveTokenCost } from "@oh-my-pi/pi-catalog/models";
 import { isEnoent, logger, parseImageMetadata, prompt, ptree, truncate, untilAborted } from "@oh-my-pi/pi-utils";
@@ -25,6 +29,7 @@ import { journalCompletion } from "../session/model-usage-journal";
 import { resolveConfiguredModelTarget } from "../session/role-models";
 import { saveImagesToTemp } from "../utils/image-temp";
 import { resolveReadPath, specialFileKind } from "./path-utils";
+import { pauseHeldFetch } from "./pause-held-fetch";
 
 const IMAGE_TIMEOUT = 3 * 60 * 1000;
 const MAX_IMAGE_SIZE = 35 * 1024 * 1024;
@@ -135,6 +140,17 @@ function resolveHostedImageCarrier(
 }
 
 /**
+ * The fetch the image client that `generateImage` picks for `model` sends with when its caller passes none.
+ * The hosted Responses client trusts `NODE_EXTRA_CA_CERTS` only when `OPENAI_BASE_URL` sends its carrier's
+ * request away from OpenAI's own address; every other client uses Bun's own `fetch`. The `/pause` hold wraps
+ * this one when the context passes no fetch, so the client sends the request it sends with no fetch.
+ */
+function defaultImageFetch(model: Model, carrier: Model | undefined): FetchImpl {
+	if (!carrier || isFactoryDroidModel(model)) return fetch;
+	return vendorRequestFetch(undefined, isRedirectedOpenAIModel(withOpenAIVendorBaseUrl(carrier)));
+}
+
+/**
  * Default image candidates: explicit role entries first, then the session's
  * own provider (its `imageModel` swap, then the session model itself when it
  * carries the hosted image tool), then the remaining built-in chain.
@@ -237,6 +253,11 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 	async execute(_toolCallId, params, _onUpdate, ctx, signal) {
 		return untilAborted(signal, async () => {
 			const sessionId = ctx.sessionManager.getSessionId();
+			// The generation budget bounds the provider, not a human's `/pause`:
+			// wait a pause out before arming it. One engaged once it runs is held at
+			// the fetch below and can still expire it, failing the tool call with a
+			// timeout, as a slow provider does.
+			await agentPauseGate.dispatchHold(signal)();
 			const requestSignal = ptree.combineSignals(signal, IMAGE_TIMEOUT);
 			const effectiveSettings = ctx.settings ?? settings;
 			const registry = ctx.modelRegistry;
@@ -320,7 +341,9 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 					const started = performance.now();
 					const result = await generateImage(withRegistryHeaders(model, registry), request, {
 						apiKey: registry.resolver(carrier ?? model, sessionId),
-						fetch: ctx.fetch ?? fetch,
+						// A refusal recorded while `/pause` holds must still stop the model POST; with no fetch from
+						// the caller, the held fetch is the image client's own default.
+						fetch: pauseHeldFetch(ctx.fetch ?? defaultImageFetch(model, carrier), model),
 						signal: requestSignal,
 						carrier: carrier && withRegistryHeaders(carrier, registry),
 						sessionId,

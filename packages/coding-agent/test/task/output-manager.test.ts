@@ -133,6 +133,7 @@ describe("AgentOutputManager", () => {
 		const mgr = new AgentOutputManager(() => null, { parentPrefix: "Anna" });
 		expect(await mgr.allocate("local")).toBe("Anna.local");
 		expect(await mgr.allocate("mcp")).toBe("Anna.mcp");
+		expect(await mgr.allocate("url-search")).toBe("Anna.url-search");
 	});
 
 	it("reserves Windows device names for a top-level id, in any letter case", async () => {

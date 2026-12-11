@@ -11,9 +11,12 @@
  *
  * Neither mode applies a request deadline or refreshes credentials: the
  * session bounds its requests and, on a 401/403, re-resolves its headers and
- * attaches to the unit those headers identify.
+ * attaches to the unit those headers identify. A legacy resume GET refused
+ * with 401/403 cannot wait for that: the POST behind it was accepted, so the
+ * upstream asks the request's own `resumeCredentials` and sends only the GET
+ * again.
  */
-import { isRecord, logger, postmortem, readSseEvents, readSseJson, sleepLong } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, postmortem, readSseEvents, readSseJson, sleepLong, untilAborted } from "@oh-my-pi/pi-utils";
 import {
 	createMCPJsonRpcError,
 	type MCPFailureStage,
@@ -66,6 +69,14 @@ export function encodeMcpHeaderValue(value: string | number | boolean): string {
 interface SSEResumeState {
 	lastEventId: string | null;
 	retryMs: number;
+}
+
+/** Resumption of the response stream of one POST. */
+interface ResponseResumeState extends SSEResumeState {
+	/** The request's `resumeCredentials`, until it was asked. */
+	refresh?: MCPRequestOptions["resumeCredentials"];
+	/** Headers the refresh returned, sent instead of the configured ones on every later resume of the stream. */
+	headers?: Record<string, string>;
 }
 
 /** How long `initialize` waits for the optional GET listener to open; 0 waits for the server's answer. */
@@ -143,12 +154,13 @@ export class HttpUpstream implements MCPTransport {
 	}
 
 	/**
-	 * Fetch the endpoint with header precedence and origin policy.
+	 * Fetch the endpoint with header precedence and origin policy, sending
+	 * `headers` as the configured ones (the spec's own by default).
 	 * `MCP-Protocol-Version` belongs to the upstream: it is stripped from the
 	 * configured headers so configuration can never inject it.
 	 */
-	#fetch(init: MCPFetchInit, generated: Record<string, string>): Promise<Response> {
-		const configured = withoutHeader(this.#spec.headers, "MCP-Protocol-Version");
+	#fetch(init: MCPFetchInit, generated: Record<string, string>, headers = this.#spec.headers): Promise<Response> {
+		const configured = withoutHeader(headers, "MCP-Protocol-Version");
 		const withVersion =
 			this.#protocolVersion === null ? generated : { "MCP-Protocol-Version": this.#protocolVersion, ...generated };
 		const request = mcpFetch(
@@ -416,11 +428,13 @@ export class HttpUpstream implements MCPTransport {
 
 	/**
 	 * Legacy mode: resume a logical SSE stream via GET + `Last-Event-ID` after
-	 * the server-provided retry interval.
+	 * the server-provided retry interval. A GET refused with 401/403 is sent
+	 * once more, with the same cursor and session, when the request's session
+	 * answers with fresh headers.
 	 *
 	 * @throws MCPTransportError, never retryable: the POST behind the stream was already accepted.
 	 */
-	async #fetchSSEResume(resume: SSEResumeState, signal: AbortSignal): Promise<ReadableStream<Uint8Array>> {
+	async #fetchSSEResume(resume: ResponseResumeState, signal: AbortSignal): Promise<ReadableStream<Uint8Array>> {
 		if (resume.lastEventId === null) {
 			throw resumeError("SSE stream ended without a resumable event ID");
 		}
@@ -430,7 +444,16 @@ export class HttpUpstream implements MCPTransport {
 			"Last-Event-ID": resume.lastEventId,
 		};
 		if (this.#sessionId) generated["Mcp-Session-Id"] = this.#sessionId;
-		const response = await this.#fetch({ method: "GET", signal }, generated);
+		let response = await this.#fetch({ method: "GET", signal }, generated, resume.headers);
+		const refresh = resume.refresh;
+		if (refresh && (response.status === 401 || response.status === 403)) {
+			resume.refresh = undefined;
+			await response.body?.cancel();
+			const headers = await untilAborted(signal, () => refresh(signal));
+			if (!headers) throw resumeError(`HTTP ${response.status} resuming MCP SSE stream: auth refresh failed`);
+			resume.headers = headers;
+			response = await this.#fetch({ method: "GET", signal }, generated, headers);
+		}
 		if (!response.ok) {
 			const text = await response.text().catch(() => {
 				signal.throwIfAborted();
@@ -525,7 +548,7 @@ export class HttpUpstream implements MCPTransport {
 			const contentType = response.headers.get("Content-Type") ?? "";
 			if (contentType.includes("text/event-stream")) {
 				return this.#mode === "legacy"
-					? await this.#parseSSEResponse<T>(response, id, signal, traceId, releaseCaller)
+					? await this.#parseSSEResponse<T>(response, id, signal, traceId, releaseCaller, options)
 					: await this.#readModernStream<T>(response, id, signal, traceId);
 			}
 
@@ -674,7 +697,8 @@ export class HttpUpstream implements MCPTransport {
 	/**
 	 * Legacy mode: read the SSE answer to one POST. The stream may carry
 	 * server requests and notifications around the response and may be cut and
-	 * resumed with `Last-Event-ID`; it is drained to its end in the background
+	 * resumed with `Last-Event-ID`, asking the request's `resumeCredentials`
+	 * once when a resume is refused; it is drained to its end in the background
 	 * even after the response settled the returned promise.
 	 */
 	#parseSSEResponse<T>(
@@ -683,6 +707,7 @@ export class HttpUpstream implements MCPTransport {
 		signal: AbortSignal,
 		traceId: string | undefined,
 		releaseCaller: (() => void) | undefined,
+		options: MCPRequestOptions | undefined,
 	): Promise<T> {
 		const firstBody = response.body;
 		if (!firstBody) {
@@ -700,7 +725,11 @@ export class HttpUpstream implements MCPTransport {
 		// The upstream owns this promise until the physical drain exits; keep a
 		// rejection observer attached even when a caller abandons the request.
 		void promise.catch(() => {});
-		const resume: SSEResumeState = { lastEventId: null, retryMs: DEFAULT_SSE_RETRY_MS };
+		const resume: ResponseResumeState = {
+			lastEventId: null,
+			retryMs: DEFAULT_SSE_RETRY_MS,
+			refresh: options?.resumeCredentials,
+		};
 		let captured = false;
 
 		const drain = async (): Promise<void> => {

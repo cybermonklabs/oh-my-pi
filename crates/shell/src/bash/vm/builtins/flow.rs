@@ -1,19 +1,19 @@
 //! Control-flow builtins: `eval`, `source`, `return`, `exit`, `break`,
 //! `continue`, `wait`.
 
-use bstr::{BString, ByteSlice};
+use bstr::{BStr, BString, ByteSlice};
 
 use super::{Control, Ctx, Outcome, R, Wait, done, number, opts};
 use crate::bash::{
 	diag::Diag,
 	event::EventData,
-	fs::StatKind,
+	fs::{FileKind, FsPoll, StatKind},
 	ids::Vpid,
 	store::{Key, KeyBuf, MiscKey, OptId, Record},
 	vm::{
-		exec::push_script,
+		exec::{Jump, push_script},
 		locale,
-		probe::{absolute, candidates},
+		probe::{absolute, candidates, dev_fd},
 		proc::{Probe, ProbeResult, ScriptKind},
 		quote,
 	},
@@ -107,19 +107,22 @@ pub fn source(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	// bash's `_evalfile` names the file it found.
 	let shown = path.clone().unwrap_or_else(|| file.clone());
 	let path = path.unwrap_or_else(|| absolute(&ctx.vp.cwd, file));
+	bang_before_read(ctx, &path);
 	let text = match ctx.probe(Probe::Read { path: path.clone() })? {
 		ProbeResult::Bytes(Ok(text)) => text,
 		ProbeResult::Bytes(Err(msg)) if msg.as_slice() == b"Is a directory" => {
 			ctx.err(Diag::Usage { msg: format!("{}: is a directory", shown.as_bstr()).into() });
 			return done(1);
 		},
+		// bash's `file_error`: a `report_error` (`set -e` exits at once).
 		ProbeResult::Bytes(Err(msg)) => {
-			ctx.diag(Diag::Usage { msg: format!("{}: {}", file.as_bstr(), msg.as_bstr()).into() });
+			ctx.diag(Diag::FileError { path: file.clone(), msg });
 			ctx.usage_error = true;
 			return done(1);
 		},
 		_ => {
-			ctx.diag(Diag::NoSuchFile { name: file.clone() });
+			let msg = BString::from("No such file or directory");
+			ctx.diag(Diag::FileError { path: file.clone(), msg });
 			ctx.usage_error = true;
 			return done(1);
 		},
@@ -166,6 +169,31 @@ fn source_text(
 	ctx.k
 		.emit_op(ctx.cx, ctx.vp, 0, EventData::SourceEnter { path: path.as_bstr() });
 	Ok(Outcome { status: 0, control: Control::Frame })
+}
+
+/// `.` and `source` read the whole file before they run any of it. A file
+/// that is not a regular file (a FIFO, a pipe as `/dev/stdin`, which is
+/// the shell's own fd 0) may wait for what the shell does after it reads
+/// `$!`, so a background job this vproc decides keeps its virtual pid
+/// before that read, as it does before a redirection's open of a FIFO.
+fn bang_before_read(ctx: &mut Ctx<'_, '_>, path: &BString) {
+	if !ctx.k.bangs.iter().any(|b| b.vproc == ctx.vp.vpid) {
+		return;
+	}
+	let regular = match dev_fd(path) {
+		Some(fd) => ctx
+			.vp
+			.fds
+			.get(fd)
+			.is_some_and(|h| h.kind() == Some(FileKind::Regular)),
+		None => matches!(
+			ctx.cx.host.fs().stat(BStr::new(path), true),
+			FsPoll::Ready(Ok(st)) if st.kind == StatKind::File
+		),
+	};
+	if !regular {
+		ctx.k.settle_bang(ctx.vp.vpid, None);
+	}
 }
 
 /// zsh `. file [args]` / `source file [args]` (`bin_dot`): `source` tries
@@ -234,6 +262,7 @@ pub fn zsh_source(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 		}
 		return done(127);
 	};
+	bang_before_read(ctx, &path);
 	let ProbeResult::Bytes(Ok(text)) = ctx.probe(Probe::Read { path: path.clone() })? else {
 		ctx.err(Diag::NoSuchFile { name: file.clone() });
 		return done(127);
@@ -390,7 +419,7 @@ pub fn exit(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	if let Some(outcome) = bash_logout(ctx, status)? {
 		return Ok(outcome);
 	}
-	Ok(Outcome { status, control: Control::Exit })
+	Ok(Outcome { status, control: Control::Exit(Jump::Exit) })
 }
 
 /// bash's `bash_logout`: `exit`/`logout` in a login shell (not a subshell)
@@ -420,10 +449,19 @@ fn bash_logout(ctx: &mut Ctx<'_, '_>, status: i32) -> Result<Option<Outcome>, su
 	Ok(Some(Outcome { status, control: Control::Frame }))
 }
 
-/// `break [n]` / `continue [n]`. A count below 1 is reported and leaves
-/// every loop (status 1); a non-numeric one ends the (non-interactive)
-/// shell.
+/// `break [n]` / `continue [n]`. With no loop in reach (bash
+/// `check_loop_level`, before the count is read) it complains outside
+/// posix mode and succeeds. A count below 1 is reported and leaves every
+/// loop (status 1); a non-numeric one ends the (non-interactive) shell.
 pub fn break_(ctx: &mut Ctx<'_, '_>, args: &[BString], cont: bool) -> R {
+	if crate::bash::vm::exec::bash_loop_count(ctx.vp) == 0 {
+		if !ctx.option(OptId::Posix)? {
+			ctx.err(Diag::Usage {
+				msg: "only meaningful in a `for', `while', or `until' loop".into(),
+			});
+		}
+		return done(0);
+	}
 	let n = match numeric_arg(ctx, args) {
 		Ok(None) => 1,
 		Ok(Some(n)) if n >= 1 => u32::try_from(n).unwrap_or(u32::MAX),
@@ -431,7 +469,9 @@ pub fn break_(ctx: &mut Ctx<'_, '_>, args: &[BString], cont: bool) -> R {
 			ctx.err(Diag::Usage { msg: format!("{n}: loop count out of range").into() });
 			return Ok(Outcome { status: 1, control: Control::Break { n: u32::MAX, cont: false } });
 		},
-		Err(BadArg::NotNumeric) => return Ok(Outcome { status: 2, control: Control::Exit }),
+		Err(BadArg::NotNumeric) => {
+			return Ok(Outcome { status: 2, control: Control::Exit(Jump::Cleanup) });
+		},
 		Err(BadArg::TooMany) => return done(2),
 	};
 	Ok(Outcome { status: 0, control: Control::Break { n, cont } })
@@ -512,7 +552,7 @@ pub fn zsh_exit(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	if let Some(o) = crate::bash::vm::zle::reader::logout_on_exit(ctx, status)? {
 		return Ok(o);
 	}
-	Ok(Outcome { status, control: Control::Exit })
+	Ok(Outcome { status, control: Control::Exit(Jump::Exit) })
 }
 
 /// `wait [-fn] [-p var] [id …]` (bash `wait.def`): wait for background
@@ -656,10 +696,16 @@ fn zsh_wait_job(ctx: &mut Ctx<'_, '_>, word: &[u8]) -> Result<Option<Vpid>, supe
 }
 
 /// Whether `pid` is a child this shell can wait for: a job of its own, a
-/// finished child whose status is kept (bash's `bgpids`), or the running
-/// process substitution or coprocess `$!` names.
+/// child whose job left the table with its status kept (bash's bgp list,
+/// [`crate::bash::vm::proc::JobTable::bgp`]), a finished child whose
+/// record is not collected yet, or the running process substitution or
+/// coprocess `$!` names. A job `disown` dropped is none of these (its
+/// record names no parent).
 fn is_child(ctx: &mut Ctx<'_, '_>, pid: Vpid) -> bool {
 	if ctx.vp.jobs.by_vpid(pid).is_some_and(|j| !j.inherited) {
+		return true;
+	}
+	if ctx.vp.jobs.bgp_search(pid).is_some() {
 		return true;
 	}
 	// A subshell copies `$!`, not its parent's children.
@@ -728,13 +774,12 @@ fn wait_any(ctx: &mut Ctx<'_, '_>, args: &[BString], into: Option<BString>) -> R
 		// status is kept.
 		let kept = args.iter().find_map(|a| {
 			let pid = ctx.vp.vpid_of(u32::try_from(number(a)?).ok()?);
-			(ctx.vp.jobs.by_vpid(pid).is_none()
-				&& matches!(
+			let kept = ctx.vp.jobs.bgp_search(pid).is_some()
+				|| (matches!(
 					ctx.k.proc_state(ctx.cx.store, pid),
 					Some(crate::bash::vm::ProcState::Exited(_))
-				)
-				&& ctx.k.started(ctx.cx.store, ctx.vp.vpid, pid))
-			.then_some(pid)
+				) && ctx.k.started(ctx.cx.store, ctx.vp.vpid, pid));
+			(ctx.vp.jobs.by_vpid(pid).is_none() && kept).then_some(pid)
 		});
 		if let Some(pid) = kept {
 			let wait = Wait { children: vec![pid], all: false, any: true, into, force: true };

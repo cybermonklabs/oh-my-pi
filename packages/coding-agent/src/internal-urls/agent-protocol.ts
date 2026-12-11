@@ -47,6 +47,7 @@ import agentPromptDoc from "../prompts/internal-urls/agent.md" with { type: "tex
 import agentProgressTemplate from "../prompts/tools/agent-url-progress.md" with { type: "text" };
 import agentSupersededTemplate from "../prompts/tools/agent-url-superseded.md" with { type: "text" };
 import { loadSessionMessagesReadOnly } from "../session/session-loader";
+import { defaultSessionStorage, type SessionStorage, sessionTreeStorage } from "../session/session-storage";
 import { artifactsDirsFromRegistry } from "./registry-helpers";
 import type {
 	InternalResource,
@@ -156,6 +157,8 @@ interface ProgressOptions {
 	publishedEmpty?: boolean;
 	/** A main agent: it never publishes an output, so none is still to come. */
 	main?: boolean;
+	/** Storage holding the caller's transcript tree. */
+	storage?: SessionStorage;
 }
 
 /** Where {@link AgentProtocolHandler.resolve} looks up one output id. */
@@ -164,6 +167,7 @@ interface OutputTarget {
 	segments: string[];
 	dirs: string[];
 	registry?: AgentRegistryApi;
+	storage?: SessionStorage;
 	/** Last status published by the peer that owns this subagent. */
 	remoteStatus?: string;
 	/** Transcript-backed progress source for a peer, including retained agents. */
@@ -456,7 +460,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			};
 		}
 		const result = await executeSend(
-			{ registry, senderId, sessionFileHint: session.getSessionFile?.() },
+			{ registry, senderId, sessionFileHint: session.getSessionFile?.(), storage: sessionTreeStorage(session) },
 			{ to, message: content, progress, remote },
 		);
 		const toLabel = remote ? agentMesh()?.label(pid.address) : undefined;
@@ -489,6 +493,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			segments: pid ? pid.segments : url.pathname.split("/").filter(Boolean).map(decodeSegment),
 			dirs: await this.#outputDirs(context),
 			registry,
+			storage: context?.storage,
 		});
 	}
 
@@ -579,7 +584,12 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			// registry `write agent://<id>` delivers to: answer with its progress.
 			const ref = registry?.get(outputId);
 			const progress = ref && ref.kind !== "advisor" ? ref : await target.remoteProgress?.();
-			if (progress) return this.#resolveProgress(url, progress, { extraction, main: ref?.kind === "main" });
+			if (progress)
+				return this.#resolveProgress(url, progress, {
+					extraction,
+					main: ref?.kind === "main",
+					storage: target.storage,
+				});
 			if (!scan) throw new Error("No session - agent outputs unavailable");
 			if (!scan.anyDirExists) throw new Error("No artifacts directory found");
 			const registered =
@@ -598,7 +608,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (!extraction && !rawContent.trim()) {
 			const ref = registry?.get(outputId);
 			const progress = ref && ref.kind !== "advisor" ? ref : await target.remoteProgress?.();
-			if (progress) return this.#resolveProgress(url, progress, { publishedEmpty: true });
+			if (progress) return this.#resolveProgress(url, progress, { publishedEmpty: true, storage: target.storage });
 		}
 		const notes: string[] = target.remoteStatus === undefined ? [] : [`Status: ${target.remoteStatus}`];
 		let content = rawContent.trim()
@@ -676,14 +686,15 @@ export class AgentProtocolHandler implements ProtocolHandler {
 	 * Progress view of a registered agent that has not published `<id>.md`:
 	 * its status, every accepted `yield` (non-terminal sections included), and
 	 * its latest assistant text. Reads the live session's messages, else the
-	 * retained session file. JSON-path extraction needs the published output.
+	 * retained session file in the caller's session tree `storage`. JSON-path
+	 * extraction needs the published output.
 	 */
 	async #resolveProgress(
 		url: InternalUrl,
 		ref: ProgressSource,
 		options: ProgressOptions = {},
 	): Promise<InternalResource> {
-		const { extraction, publishedEmpty = false, main = false } = options;
+		const { extraction, publishedEmpty = false, main = false, storage = defaultSessionStorage() } = options;
 		if (extraction) {
 			throw new Error(
 				main
@@ -697,7 +708,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			messages = ref.session.messages;
 			source = "live session";
 		} else if (ref.sessionFile) {
-			messages = await loadSessionMessagesReadOnly(ref.sessionFile);
+			messages = await loadSessionMessagesReadOnly(ref.sessionFile, storage);
 			source = "session file (read-only)";
 		}
 		const sections = yieldSections(messages);
@@ -735,7 +746,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 	 */
 	async #outputDirs(context: ResolveContext | undefined): Promise<string[]> {
 		const rootSessionFile = context?.sessionFile
-			? await ensurePersistedRoster(AgentRegistry.global(), context.sessionFile)
+			? await ensurePersistedRoster(AgentRegistry.global(), context.sessionFile, context.storage)
 			: undefined;
 		return artifactsDirsFromRegistry(rootSessionFile ? { preferredDir: rootSessionFile.slice(0, -6) } : undefined);
 	}

@@ -1,6 +1,6 @@
 import { spyOn } from "bun:test";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
-import { startAuthBroker } from "@oh-my-pi/pi-ai/auth-broker";
+import { allowAuthBrokerForTests, startAuthBroker } from "@oh-my-pi/pi-ai/auth-broker";
 
 export interface TestBroker extends AsyncDisposable {
 	store: SqliteAuthCredentialStore;
@@ -19,12 +19,14 @@ export async function startTestBroker(
 	const storage = new AuthStorage(store);
 	await storage.credentials.reload();
 	const handle = startAuthBroker({ storage, bind: "127.0.0.1:0", bearerTokens: [token], disableRefresher: true });
+	const declaration = allowAuthBrokerForTests(handle.url);
 	return {
 		store,
 		storage,
 		url: handle.url,
 		async [Symbol.asyncDispose]() {
 			await handle.close();
+			declaration[Symbol.dispose]();
 			storage.close();
 			store.close();
 		},

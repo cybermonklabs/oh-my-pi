@@ -1,10 +1,127 @@
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
+import { readSessionHeaderIdSync } from "../session/session-header-id";
+import {
+	defaultSessionStorage,
+	isSameJournalFile,
+	type SessionJournalLiveness,
+	sessionJournalLiveness,
+	type SessionStorage,
+} from "../session/session-storage";
+import { RpcClosedError } from "../thread/rpc";
+import { findRemoteSession } from "../thread/session-directory";
 import { type AgentRef, type AgentRegistryApi, MAIN_AGENT_ID } from "./agent-registry";
+
+/** Where the live agent loop that holds a transcript's journal runs. */
+export type LiveJournalHolder = Exclude<SessionJournalLiveness, "free">;
+
+/**
+ * The attached agent that actually runs this journal. A worker's lease is not
+ * in main's module-local lease map: its open canonical mirror, stable session
+ * id and current journal path prove reachability even when the OS probe says
+ * `elsewhere`. Canonical tombstones and same-id copies prove no reachability.
+ */
+export function findAttachedJournalRef(
+	registry: AgentRegistryApi,
+	sessionFile: string,
+	holder: LiveJournalHolder,
+): AgentRef | undefined {
+	if (holder === "copy") return undefined;
+	for (const ref of registry.list()) {
+		const session = ref.session;
+		if (!session || !ref.sessionFile || !isSameJournalFile(ref.sessionFile, sessionFile)) continue;
+		// The local writer probe already identifies this very journal.
+		if (holder === "here") {
+			if ("closed" in session && session.closed !== false) continue;
+			return ref;
+		}
+		if (findRemoteSession(session.instanceKey) !== session || !("closed" in session)) continue;
+		try {
+			if (session.closed !== false) continue;
+			const manager = session.sessionManager;
+			const writerFile = manager.getSessionFile();
+			if (!writerFile || !isSameJournalFile(writerFile, sessionFile)) continue;
+			const sessionId = readSessionHeaderIdSync(sessionFile);
+			// Peer metadata reads cross main: its mirror may close between them.
+			if (sessionId !== undefined && manager.getSessionId() === sessionId && session.closed === false) return ref;
+		} catch (error) {
+			if (error instanceof RpcClosedError) continue;
+			throw error;
+		}
+	}
+	return undefined;
+}
+
+/**
+ * Why a transcript whose journal a live session holds is not revivable here,
+ * and what to do with it instead. A journal running in another process cannot
+ * be reached locally at all; one running here under a different file is a copy
+ * carrying the live session's id, which a second loop must not take; and the
+ * journal of a session this process is still opening is nobody's to revive
+ * until that session attaches.
+ */
+export function liveJournalRefusal(id: string, sessionFile: string, holder: LiveJournalHolder): string {
+	switch (holder) {
+		case "elsewhere":
+			return `Agent "${id}" is the transcript of a session another omp process is running, so it cannot be revived here. Reach it in that process, or read history://${id}.`;
+		case "copy":
+			return `Agent "${id}" is a copy of the transcript this session is running and carries its session id, so reviving it here would run a second agent loop on that session. Open it in its own process (\`omp --resume ${sessionFile}\`), or read history://${id}.`;
+		case "here":
+			return `Agent "${id}" is the transcript of a session this process is opening right now; it is not revivable while that session takes it. Retry in a moment, or read history://${id}.`;
+	}
+}
+
+/**
+ * Transcripts the scan refused to offer as revivable, by the id a sender would
+ * address them with. Without them a name the roster deliberately left out
+ * reads as a name that never existed, and the sender is told to consult a
+ * roster that will never list it. Bounded, and re-checked on read, so an entry
+ * whose session has since exited disappears instead of lying.
+ */
+const suppressedTranscripts = new Map<string, { sessionFile: string }>();
+
+/** How many refusals are remembered; a tree with more live transcripts forgets the least recently met. */
+const MAX_SUPPRESSED_TRANSCRIPTS = 256;
+
+export function noteSuppressedTranscript(id: string, sessionFile: string, holder: SessionJournalLiveness): void {
+	if (holder === "free") {
+		suppressedTranscripts.delete(id);
+		return;
+	}
+	// Re-inserted so the bound below drops the least recently met entry.
+	suppressedTranscripts.delete(id);
+	suppressedTranscripts.set(id, { sessionFile });
+	for (const oldest of suppressedTranscripts.keys()) {
+		if (suppressedTranscripts.size <= MAX_SUPPRESSED_TRANSCRIPTS) break;
+		suppressedTranscripts.delete(oldest);
+	}
+}
+
+/**
+ * What to tell someone who addressed `id` and found no agent, when the last
+ * roster scan met its transcript and refused to offer it as revivable.
+ * Undefined when no scan refused that name, and when the session holding its
+ * journal has since exited — the transcript is revivable again then, and the
+ * next scan registers it.
+ */
+export function suppressedTranscriptNote(id: string): string | undefined {
+	const refusal = suppressedTranscripts.get(id);
+	if (!refusal) return undefined;
+	const holder = sessionJournalLiveness(refusal.sessionFile);
+	if (holder === "free") {
+		suppressedTranscripts.delete(id);
+		return undefined;
+	}
+	return liveJournalRefusal(id, refusal.sessionFile, holder);
+}
 
 export interface PersistedScanOptions {
 	shouldContinue?: () => boolean;
 	hydrateHistory?: boolean;
+	/** Attribute direct children to this session id and qualify collisions instead of replacing another family's refs. */
+	rootParentId?: string;
+	/** Storage holding this session's child transcripts. */
+	storage?: SessionStorage;
 	/**
 	 * When supplied, every (id → sessionFile) pair this scan restores or
 	 * confirms as this root's parked ref is recorded here: the narrowest
@@ -12,6 +129,8 @@ export interface PersistedScanOptions {
 	 * against, bounded by this root's own transcript tree.
 	 */
 	owned?: Map<string, string>;
+	/** Live journals excluded from this scan, re-probed before reusing its latch. */
+	suppressed?: Map<string, string>;
 	/** Observe refs already registered from a different root whose transcript is also present in this root. */
 	onCopiedRef?: (ref: AgentRef) => void;
 }
@@ -53,6 +172,14 @@ interface PersistedRosterLatch {
 	 * tree — no reverse global map.
 	 */
 	owned: Map<string, string>;
+	/**
+	 * The other half of the token: every (id → sessionFile) pair this scan
+	 * refused to offer because a live session holds that journal. They are in
+	 * no registry, so `owned` cannot speak for them, and a settled latch that
+	 * ignored them would keep a sibling pane's transcript out of the roster
+	 * for the rest of this process's life — long after that pane exited.
+	 */
+	suppressed: Map<string, string>;
 }
 
 interface RegistryWithPersistedRosterLatches extends AgentRegistryApi {
@@ -62,20 +189,29 @@ interface RegistryWithPersistedRosterLatches extends AgentRegistryApi {
 
 /**
  * A settled latch is reusable only while every parked ref its scan restored
- * still matches registry identity/session. A missing ref (released) or one
- * re-targeted at a different session file (superseded by another root's scan)
- * invalidates the latch, forcing a re-scan that restores this root's own
- * transcripts. Refs the scan did not restore are not this root's to police.
+ * still matches registry identity/session, and every transcript it refused is
+ * still held by a live session. A missing ref (released) or one re-targeted at
+ * a different session file (superseded by another root's scan) invalidates the
+ * latch, as does a journal whose session has since exited, forcing a re-scan
+ * that restores this root's own transcripts. Refs the scan did not restore are
+ * not this root's to police.
  */
-function latchOwnershipValid(registry: AgentRegistryApi, owned: Map<string, string>): boolean {
-	for (const [id, sessionFile] of owned) {
+function latchStillValid(registry: AgentRegistryApi, latch: PersistedRosterLatch): boolean {
+	for (const [id, sessionFile] of latch.owned) {
 		const ref = registry.get(id);
 		if (!ref || ref.sessionFile !== sessionFile) return false;
+	}
+	for (const sessionFile of latch.suppressed.values()) {
+		if (sessionJournalLiveness(sessionFile) === "free") return false;
 	}
 	return true;
 }
 
-async function resolveRootSessionFile(registry: AgentRegistryApi, hint?: string | null): Promise<string | undefined> {
+function resolveRootSessionFile(
+	registry: AgentRegistryApi,
+	storage: SessionStorage,
+	hint?: string | null,
+): string | undefined {
 	const mainFile = registry.get(MAIN_AGENT_ID)?.sessionFile;
 	const candidate =
 		typeof hint === "string" && hint.endsWith(".jsonl")
@@ -90,7 +226,7 @@ async function resolveRootSessionFile(registry: AgentRegistryApi, hint?: string 
 	// top-level siblings invisible to deep children.
 	for (;;) {
 		const parentFile: string = `${path.dirname(current)}.jsonl`;
-		if (parentFile === current || !(await Bun.file(parentFile).exists())) return current;
+		if (parentFile === current || !storage.existsSync(parentFile)) return current;
 		current = parentFile;
 	}
 }
@@ -187,10 +323,11 @@ export function isCurrentSessionRosterRef(
 export async function ensurePersistedRoster(
 	registry: AgentRegistryApi,
 	sessionFileHint?: string | null,
+	storage: SessionStorage = defaultSessionStorage(),
 ): Promise<string | undefined> {
 	let root: string | undefined;
 	try {
-		root = await resolveRootSessionFile(registry, sessionFileHint);
+		root = resolveRootSessionFile(registry, storage, sessionFileHint);
 	} catch (error) {
 		logger.warn("Persisted agent roster root resolution failed; using in-memory peers", {
 			error: rosterScanError(error),
@@ -210,13 +347,15 @@ export async function ensurePersistedRoster(
 		await existing.pending;
 		if (existing.settled) {
 			// A settled latch is reusable only while every parked ref its scan
-			// restored still matches registry identity/session. Another root's
-			// scan can replace a shared id globally while this root's latch sits
-			// settled; reusing the latch then would leave this root's roster
-			// pointing at the other root's transcripts. On any missing or
-			// re-targeted ref, drop the latch and refresh this root through the
-			// same serialized scan tail so its own transcripts win again.
-			if (latchOwnershipValid(registry, existing.owned)) return root;
+			// restored still matches registry identity/session, and every
+			// transcript it refused is still held by a live session. Another
+			// root's scan can replace a shared id globally while this root's
+			// latch sits settled; reusing the latch then would leave this root's
+			// roster pointing at the other root's transcripts, or keep offering
+			// nothing for a pane that has since exited. On any such change, drop
+			// the latch and refresh this root through the same serialized scan
+			// tail so its own transcripts win again.
+			if (latchStillValid(registry, existing)) return root;
 			if (latches.get(root) === existing) latches.delete(root);
 			// A concurrent superseded waiter may already have inserted the fresh
 			// latch; join it instead of scanning twice.
@@ -244,10 +383,20 @@ export async function ensurePersistedRoster(
 	// calls never reach here: they joined the latch above). The tail always
 	// stores a settled wrapper, so a failed scan settles it and the next root
 	// still proceeds.
-	const latch: PersistedRosterLatch = { pending: undefined!, settled: false, owned: new Map() };
+	const latch: PersistedRosterLatch = {
+		pending: undefined!,
+		settled: false,
+		owned: new Map(),
+		suppressed: new Map(),
+	};
 	const tail = taggedRegistry[kPersistedRosterScanTail] ?? Promise.resolve();
 	const scan = tail.then(() =>
-		registerPersistedSubagents(registry, root, { hydrateHistory: false, owned: latch.owned }),
+		registerPersistedSubagents(registry, root, {
+			hydrateHistory: false,
+			owned: latch.owned,
+			suppressed: latch.suppressed,
+			storage,
+		}),
 	);
 	taggedRegistry[kPersistedRosterScanTail] = scan.then(
 		() => {},
@@ -278,7 +427,17 @@ export async function ensurePersistedRoster(
 	return root;
 }
 
-/** Register persisted subagent and advisor transcripts as parked registry refs. */
+/**
+ * Register persisted subagent and advisor transcripts as parked registry refs.
+ *
+ * `rootParentId` attributes freshly-discovered DIRECT children of `sessionFile`'s
+ * own directory to that id instead of the {@link MAIN_AGENT_ID} default. A
+ * caller scanning under its own session file (e.g. an ACP extension rescanning
+ * `parentSessionFile`) should pass its own agent id so the scan cannot
+ * misattribute another session's children to `MAIN_AGENT_ID` in a process with
+ * several concurrent top-level sessions. Nested grandchildren are unaffected —
+ * they already inherit their direct parent's id from the recursive scan.
+ */
 export async function registerPersistedSubagents(
 	registry: AgentRegistryApi,
 	sessionFile: string | null | undefined,

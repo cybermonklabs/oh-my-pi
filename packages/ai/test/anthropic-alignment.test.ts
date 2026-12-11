@@ -938,6 +938,20 @@ describe("Anthropic request fingerprint alignment", () => {
 		});
 	});
 
+	it("sends a side request with its parent's session id in the header and metadata", async () => {
+		// A gateway pins a conversation to one organization by this id, and each organization
+		// keeps its own prompt cache. A side request that sent `<parent>:side:<n>` had no id the
+		// gateway accepts, so it went to either organization and read the parent's prefix cold.
+		const sent = await send(ANTHROPIC_MODEL, ctx(), {
+			apiKey: "sk-ant-oat-test",
+			isOAuth: true,
+			sessionId: `${SESSION_ID}:side:1`,
+			parentSessionId: SESSION_ID,
+		});
+		expect(sent.headers.get("X-Claude-Code-Session-Id")).toBe(SESSION_ID);
+		expect(parseUserId(sent.body.metadata?.user_id).session_id).toBe(SESSION_ID);
+	});
+
 	it.each([
 		[
 			"escapes client tool names for unambiguous round-trips",

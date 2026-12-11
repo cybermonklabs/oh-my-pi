@@ -26,8 +26,9 @@ pub(crate) fn shell_time_zone(host: &Host) -> TimeZone {
 }
 
 /// `datetime` plus `nanos` as a `SystemTime`, or `None` where the platform
-/// cannot represent it (Windows `SystemTime` starts in 1601).
-#[cfg(test)]
+/// cannot represent it (Windows `SystemTime` starts in 1601). For the
+/// out-of-range timestamp tests of `diff` and `find`.
+#[cfg(all(test, any(feature = "util.diff", feature = "util.find")))]
 pub(crate) fn system_time_at(
 	datetime: chrono::DateTime<chrono::Utc>,
 	nanos: u64,

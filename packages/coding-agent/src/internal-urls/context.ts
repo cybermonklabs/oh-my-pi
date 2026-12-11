@@ -3,6 +3,7 @@
  * their {@link ResolveContext}/{@link WriteContext} here instead of assembling
  * per-tool literals, so every handler sees the same caller identity.
  */
+import { sessionTreeStorage } from "../session/session-storage";
 import type { ToolSession } from "../tools";
 import { owningSessionId } from "../tools/session-id";
 import { getExperimentalContextSession } from "../tools/context-notes";
@@ -55,6 +56,7 @@ export function sessionResolveContext(
 		signal: options.signal,
 		elicit: options.elicit,
 		sessionFile: session.getSessionFile() ?? undefined,
+		storage: sessionTreeStorage(session),
 		experimentalContextManagement: cfgCompactionExperimentalContextManagement.get(session.settings) === true,
 		getSessionBranch: () => getExperimentalContextSession(session).getBranch(),
 		sessionId: owningSessionId(session),
@@ -71,11 +73,12 @@ export function sessionResolveContext(
 /** The single WriteContext builder for a tool session; replaces per-tool literal assembly. */
 export function sessionWriteContext(
 	session: ToolSession,
-	options: { signal?: AbortSignal; toolCall?: WriteContext["toolCall"] } = {},
+	options: { signal?: AbortSignal; onWriteBegin?: () => void; toolCall?: WriteContext["toolCall"] } = {},
 ): WriteContext {
 	return {
 		cwd: session.cwd,
 		signal: options.signal,
+		onWriteBegin: options.onWriteBegin,
 		localProtocolOptions: contextLocalProtocolOptions(session),
 		session,
 		toolCall: options.toolCall,

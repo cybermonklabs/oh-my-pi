@@ -882,16 +882,46 @@ export const cfgTuiMotion = register({
 	},
 });
 
-/** Effective animation settings: `tui.motion`'s preset under the user's own spinner interval and shimmer. */
+export const cfgDisplayReduceMotion = register({
+	id: "display.reduceMotion",
+	type: "enum",
+	values: ["off", "on", "strict"] as const,
+	default: "off",
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Reduce Motion",
+		description: "Freeze cosmetic terminal animations; strict also limits repaint frequency",
+		options: [
+			{ value: "off", label: "Off", description: "Use the configured Motion setting" },
+			{ value: "on", label: "On", description: "Freeze cosmetic animations" },
+			{ value: "strict", label: "Strict", description: "Freeze animations and limit repaints to 4 fps" },
+		],
+	},
+});
+
+/** The terminal repaint interval, including strict reduce-motion's floor. */
+export const cfgFrameInterval = combine(
+	{ maxFps: cfgTuiMaxFps, reduceMotion: cfgDisplayReduceMotion },
+	({ maxFps, reduceMotion }) => Math.max(1000 / maxFps, reduceMotion === "strict" ? 250 : 0),
+);
+
+/** Effective animation settings: reduce-motion freezes `tui.motion` and any explicit spinner or shimmer setting. */
 export const cfgMotionResolved = combine(
-	{ mode: cfgTuiMotion, spinnerInterval: cfgTuiSpinnerInterval, shimmer: cfgDisplayShimmer },
-	({ mode, spinnerInterval, shimmer }) => {
+	{
+		mode: cfgTuiMotion,
+		spinnerInterval: cfgTuiSpinnerInterval,
+		shimmer: cfgDisplayShimmer,
+		reduceMotion: cfgDisplayReduceMotion,
+	},
+	({ mode, spinnerInterval, shimmer, reduceMotion }) => {
 		const preset = MOTION_PRESETS[mode];
+		const still = reduceMotion !== "off";
 		return {
-			spinnerInterval: spinnerInterval ?? preset.spinnerInterval,
-			titleSpinnerInterval: spinnerInterval ?? preset.titleSpinnerInterval,
-			shimmer: preset.effects ? shimmer : ("disabled" as const),
-			effects: preset.effects,
+			spinnerInterval: still ? 0 : (spinnerInterval ?? preset.spinnerInterval),
+			titleSpinnerInterval: still ? 0 : (spinnerInterval ?? preset.titleSpinnerInterval),
+			shimmer: !still && preset.effects ? shimmer : ("disabled" as const),
+			effects: !still && preset.effects,
 		};
 	},
 );

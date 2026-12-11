@@ -36,6 +36,7 @@ import type { MeshPeer } from "../../src/irc/mesh-protocol";
 import * as sessionIndex from "../../src/session/session-index";
 import * as sessionPaths from "../../src/session/session-paths";
 import * as githubCache from "../../src/tools/github-cache";
+import { github } from "../../src/utils/github";
 import { Composer } from "../../src/ui/composer/composer";
 import { key, sendKey } from "../ui/composer/harness";
 
@@ -363,7 +364,10 @@ describe("GithubMentionPart (the GitHub half of Git)", () => {
 	it("identifies a known number's kind from the prefetched index and narrows @git:pr:/@git:issue:", async () => {
 		vi.spyOn(vcs, "git").mockReturnValue({ info: () => ({}) } as never);
 		vi.spyOn(ghCommon, "tryResolveCurrentRepo").mockResolvedValue("owner/repo");
+		vi.spyOn(github, "available").mockReturnValue(true);
+		vi.spyOn(github, "json").mockResolvedValue([]);
 		vi.spyOn(githubCache, "resolveGithubCacheAuthKey").mockReturnValue("key");
+		vi.spyOn(githubCache, "getForgeIndexFreshnessSync").mockImplementation(() => Date.now());
 		vi.spyOn(githubCache, "readForgeIndexSync").mockReturnValue([
 			{
 				kind: "issue",

@@ -62,7 +62,7 @@ async function startTable() {
 		() => store.close(),
 		() => table.shutdown(),
 	);
-	const unit = () => table.list({ op: "list", kind: KIND }).units[0];
+	const unit = async () => (await table.list({ op: "list", kind: KIND })).units[0];
 	/** Close `client`'s connection; returns when, for the idle-timer bound. */
 	const disconnect = (client: UnitConnection & { closed: boolean }) => {
 		client.closed = true;
@@ -86,9 +86,9 @@ describe("daemon open after its connection closed", () => {
 		finishOpen();
 		await opening;
 
-		expect(unit().leases).toBe(0);
+		expect((await unit()).leases).toBe(0);
 		// The idle timer is armed again, after the reconnect grace: the unit is no longer pinned.
-		expect(unit().idleAt).toBeGreaterThanOrEqual(closedAt + LEASE_GRACE_MS);
+		expect((await unit()).idleAt).toBeGreaterThanOrEqual(closedAt + LEASE_GRACE_MS);
 		expect(released).toEqual([client.client.connectionId]);
 	});
 
@@ -103,10 +103,10 @@ describe("daemon open after its connection closed", () => {
 		const created = await creating;
 		await waiting;
 
-		expect(unit().leases).toBe(1);
+		expect((await unit()).leases).toBe(1);
 		expect(released).toEqual([waiter.client.connectionId]);
 		table.release(creator, created.lease!);
-		expect(unit().leases).toBe(0);
-		expect(unit().idleAt).toBeGreaterThanOrEqual(closedAt + LEASE_GRACE_MS);
+		expect((await unit()).leases).toBe(0);
+		expect((await unit()).idleAt).toBeGreaterThanOrEqual(closedAt + LEASE_GRACE_MS);
 	});
 });

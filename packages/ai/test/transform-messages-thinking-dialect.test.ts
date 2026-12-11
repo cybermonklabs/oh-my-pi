@@ -12,11 +12,10 @@ import type { Api, AssistantMessage, Message, Model, ToolResultMessage } from "@
 import { assistantMessage, testModel } from "./helpers/uai2";
 
 /**
- * Cross-provider switches cannot replay a prior turn's `thinking` natively, so
- * `transformMessages` demotes it to `text`, usually in the TARGET model's
- * canonical thinking dialect. Claude targets get bare prose instead: Anthropic's
- * `reasoning_extraction` classifier flags thinking tags in prior history.
- * Same-model continuations keep the native block.
+ * Cross-provider switches usually demote prior thinking into the target's
+ * canonical text dialect. Claude receives no other model's thinking blocks.
+ * Reasoning embedded in plain reply text is still split into demoted blocks,
+ * then dropped or relocated on opt-in. Same-model native thinking is unchanged.
  */
 const REASONING = "The user wants the Paris weather; I will call get_weather with city=Paris.";
 const REPLY = { type: "text", text: "Checking the forecast." } as const;
@@ -75,7 +74,7 @@ describe("transformMessages cross-provider thinking demotion → canonical diale
 		expect(transformedContent(turn, claude(id))).toEqual([REPLY]);
 	});
 
-	it("relocates structured technical items into the turn's non-error toolResult for Claude targets on opt-in", () => {
+	it("relocates structured items embedded in reply text into the turn's non-error toolResult on opt-in", () => {
 		const structured = [
 			"**Reconciling ABI**",
 			"WHOA! Let's inspect `hook/include/ovnfs_shm_abi.h` carefully!",
@@ -90,7 +89,7 @@ describe("transformMessages cross-provider thinking demotion → canonical diale
 			{ role: "user", content: "continue", timestamp: 0 },
 			assistantMessage(
 				[
-					{ type: "thinking", thinking: structured, thinkingSignature: "google-sig" },
+					{ type: "text", text: `<think>${structured}</think>` },
 					{ type: "toolCall", id: "call_err", name: "read", arguments: { path: "missing.rs" } },
 					{ type: "toolCall", id: "call_ok", name: "read", arguments: { path: "options.rs" } },
 				],

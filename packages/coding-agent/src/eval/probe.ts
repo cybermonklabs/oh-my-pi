@@ -19,6 +19,7 @@
  */
 
 import { Process } from "@oh-my-pi/pi-natives";
+import { errorMessage, logger } from "@oh-my-pi/pi-utils";
 
 /** Wall-clock ceiling for a runtime-availability probe when no smaller bound is supplied. */
 export const DEFAULT_PROBE_TIMEOUT_MS = 10_000;
@@ -97,7 +98,16 @@ export async function runBoundedProbe(
 			// leader has exited, because its interpreter can still be in the group.
 			if (Process.killGroup(proc.pid)) return;
 		} else {
-			root?.killTree();
+			try {
+				root?.killTree();
+			} catch (error) {
+				// A walk that could not read the whole tree (no descriptor left) still
+				// killed what it read; the root's status decides the fallback below.
+				logger.warn("Probe process tree killed, but part of it could not be read", {
+					pid: proc.pid,
+					error: errorMessage(error),
+				});
+			}
 			if (root?.status() === "exited") return;
 		}
 		// If native teardown could not reach the root, use the original Bun

@@ -1,4 +1,4 @@
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, isSyntheticToolResultMessage } from "@oh-my-pi/pi-agent-core";
 import { customMessageEntryMessage, isUserRequestEntry, textContent } from "./transcript/transcript-entry";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 import {
@@ -15,7 +15,7 @@ import {
 	type ServiceTierByFamily,
 } from "@oh-my-pi/pi-ai";
 import * as snapcompact from "@oh-my-pi/snapcompact";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isRecord, stringProperty } from "@oh-my-pi/pi-utils";
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
 import {
 	createBranchSummaryMessage,
@@ -30,12 +30,15 @@ import {
 	REWIND_REPORT_MESSAGE_TYPE,
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 } from "./messages";
+import { type ColdLiveVoiceScope, coldLiveVoiceScopeMark, coldRolloverRequestMark } from "./cold-message";
 import { CONTEXT_NOTES_ENTRY_TYPE, getContextNotes, renderContextNotes } from "./context-notes";
 import retainedPromptsTemplate from "../prompts/system/retained-prompts.md" with { type: "text" };
 import {
+	branchPath,
 	type CompactionEntry,
 	type CustomMessageEntry,
 	EPHEMERAL_MODEL_CHANGE_ROLE,
+	type ModeChangeEntry,
 	resolveSessionLeafId,
 	type SessionEntry,
 	type SessionMessageEntry,
@@ -51,14 +54,58 @@ const LEGACY_SNAPCOMPACT_TRUNCATED_CHARS_GUARD = 1_000_000;
 const SUPERSEDED_COMPACTION_SUMMARY = "[Superseded compaction summary elided after a newer compaction]";
 const SUPERSEDED_COMPACTION_SHORT_SUMMARY = "Superseded compaction elided";
 
-function isRolloverRequestEntry(entry: SessionEntry): boolean {
+/**
+ * Custom message type of the hidden reminder that continues a failed turn the
+ * session kept in context (a rate limit or a cut stream after visible text, a
+ * malformed call): pick up where that turn stopped. A rebuilt context keeps it
+ * exactly while it keeps the turn the reminder follows.
+ */
+export const CONTINUE_REMINDER_MESSAGE_TYPE = "continue-reminder";
+
+/**
+ * Whether `message` may sit between a kept turn and its continue reminder in a
+ * rebuilt context: the turn's tool results, and the context notes placed after
+ * a retained assistant turn a native Anthropic summary folds.
+ */
+function sitsBetweenTurnAndReminder(message: AgentMessage | undefined): boolean {
+	return (
+		message?.role === "toolResult" || (message?.role === "custom" && message.customType === CONTEXT_NOTES_ENTRY_TYPE)
+	);
+}
+
+/**
+ * Whether `entry` is a request the context of an `experimental-context-rollover`
+ * compaction can take from before its kept entries: a user's request, or the
+ * parent's IRC message delivered while idle. A cold `custom_message` answers
+ * from the mark it took as it went cold (`coldRolloverRequestMark`), so the
+ * walk over the older entries on every context build reads no record back.
+ */
+export function isRolloverRequestEntry(entry: SessionEntry): boolean {
+	if (entry.type !== "custom_message") return isUserRequestEntry(entry);
+	const marked = coldRolloverRequestMark(entry);
+	if (marked !== undefined) return marked;
 	return (
 		isUserRequestEntry(entry) ||
-		(entry.type === "custom_message" &&
-			entry.customType === "irc:incoming" &&
-			isRecord(entry.details) &&
-			entry.details.fromParent === true)
+		(entry.customType === "irc:incoming" && isRecord(entry.details) && entry.details.fromParent === true)
 	);
+}
+
+/** The change the message of the `custom_message` `entry` makes to a live voice call's scope, as its cold mark keeps it. */
+export function customMessageLiveVoiceScope(entry: CustomMessageEntry): ColdLiveVoiceScope {
+	const message = customMessageEntryMessage(entry);
+	const change = message && liveVoiceScopeChange(message);
+	return change === undefined ? "none" : change ? "open" : "closed";
+}
+
+/**
+ * {@link liveVoiceScopeChange} of the message `entry` restores. A cold `custom_message` answers from the mark it took
+ * as it went cold (`coldLiveVoiceScopeMark`), so the walk back from a compaction's cut reads no record back.
+ */
+function entryLiveVoiceScopeChange(entry: SessionEntry): boolean | undefined {
+	if (entry.type === "message") return liveVoiceScopeChange(entry.message);
+	if (entry.type !== "custom_message") return undefined;
+	const scope = coldLiveVoiceScopeMark(entry) ?? customMessageLiveVoiceScope(entry);
+	return scope === "none" ? undefined : scope === "open";
 }
 
 function hasLegacySnapcompactFrames(archive: snapcompact.Archive): boolean {
@@ -162,7 +209,7 @@ export function getRestorableSessionModels(
 		return defaultModel ? [defaultModel] : [];
 	}
 
-	const roleModel = models[lastModelChangeRole];
+	const roleModel = stringProperty(models, lastModelChangeRole);
 	if (!roleModel) return defaultModel ? [defaultModel] : [];
 	if (!defaultModel || roleModel === defaultModel) return [roleModel];
 	return [roleModel, defaultModel];
@@ -361,6 +408,35 @@ export function isTranscriptEntry(entry: SessionEntry): entry is TranscriptEntry
 }
 
 /**
+ * True when `message` is a not-executed synthetic tool result that `branch`
+ * cannot pair: no assistant turn there emitted its tool call.
+ *
+ * This is the shape that got every later turn of a session refused.
+ * A refused turn is not stored, but the placeholder results its
+ * started calls produced were, so the stored result had no `tool_use` to pair
+ * with and each later request replayed it as a bare user message.
+ *
+ * A result is appended directly after the assistant turn that called it, so
+ * only the newest assistant turn on the branch can own this call — an older
+ * one would mean the result arrived out of its turn, which is itself an
+ * orphan. An empty branch has nothing to pair with either.
+ *
+ * `branch` is a thunk, not an array: only a synthetic result can be orphaned,
+ * and every other message on the persistence path (every user turn, above all)
+ * must not pay a branch lookup to be told so.
+ */
+export function isOrphanedSyntheticResult(branch: () => readonly SessionEntry[], message: AgentMessage): boolean {
+	if (!isSyntheticToolResultMessage(message)) return false;
+	const entries = branch();
+	for (let index = entries.length - 1; index >= 0; index--) {
+		const entry = entries[index];
+		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+		return !entry.message.content.some(block => block.type === "toolCall" && block.id === message.toolCallId);
+	}
+	return true;
+}
+
+/**
  * The newest compaction on `path` that `model` can read (see
  * {@link BuildSessionContextOptions.model}), or null when there is none.
  * Without a model the newest compaction is the boundary.
@@ -420,17 +496,7 @@ export function buildSessionContext(
 		};
 	}
 
-	// Walk from leaf to root, collecting path. Corrupt/pre-fix files can contain
-	// parent cycles; stop at the first repeat so session load is bounded.
-	const path: SessionEntry[] = [];
-	const seenPathIds = new Set<string>();
-	let current: SessionEntry | undefined = leaf;
-	while (current && !seenPathIds.has(current.id)) {
-		seenPathIds.add(current.id);
-		path.push(current);
-		current = current.parentId ? byId.get(current.parentId) : undefined;
-	}
-	path.reverse();
+	const path = branchPath(leaf, byId);
 
 	// Extract settings and find compaction
 	let thinkingLevel: string | undefined = "off";
@@ -439,8 +505,8 @@ export function buildSessionContext(
 	const models: Record<string, string> = {};
 	let compaction: CompactionEntry | null = null;
 	const injectedTtsrRulesSet = new Set<string>();
-	let mode = "none";
-	let modeData: Record<string, unknown> | undefined;
+	// The last mode change on the path: only its data is read, since an older one's lies in the cold store.
+	let lastModeChange: ModeChangeEntry | undefined;
 	// Track whether an explicit `model_change` with role="default" has been
 	// seen on this path. Once a user (or the agent itself) records an
 	// explicit default, later assistant-message inference must NOT overwrite
@@ -451,10 +517,13 @@ export function buildSessionContext(
 	let hasExplicitDefaultModel = false;
 	// A retry-fallback hop is ephemeral: resume and revival restore the
 	// pre-fallback model, so the thinking level the hop applied (a chain entry's
-	// `:level` suffix) must not outlive it either. Snapshot the level in effect
-	// before the first hop; it wins unless a later change (user pick, restore,
-	// non-fallback model switch) superseded the hop's own entry.
-	let preFallbackThinking: { thinkingLevel: string | undefined; configured: string | undefined } | undefined;
+	// `:level` suffix, recorded as the `thinking_level_change` that directly
+	// follows the hop's flagged `model_change`) must not outlive it either. When
+	// the newest thinking entry is such a hop's own level, the level restored is
+	// the newest one anything other than a hop set: a person's pick between two
+	// hops, a restore, or the level in effect when a model change that is no hop
+	// (a person's switch, a promotion, a return) accepted it.
+	let restorableThinking: { thinkingLevel: string | undefined; configured: string | undefined } | undefined;
 	let thinkingFromFallbackHop = false;
 	let hasThinkingEntry = false;
 	let previous: SessionEntry | undefined;
@@ -465,16 +534,23 @@ export function buildSessionContext(
 			configuredThinkingLevel = entry.configured ?? entry.thinkingLevel ?? undefined;
 			hasThinkingEntry = true;
 			thinkingFromFallbackHop = previous?.type === "model_change" && previous.resolvedModelIsFallback === true;
+			if (!thinkingFromFallbackHop) {
+				restorableThinking = { thinkingLevel, configured: configuredThinkingLevel };
+			}
 		} else if (entry.type === "model_change") {
 			if (entry.resolvedModelIsFallback !== true) {
-				preFallbackThinking = undefined;
-			} else if (!preFallbackThinking && hasThinkingEntry) {
-				preFallbackThinking = { thinkingLevel, configured: configuredThinkingLevel };
+				restorableThinking = hasThinkingEntry ? { thinkingLevel, configured: configuredThinkingLevel } : undefined;
 			}
 			// New format: { model: "provider/id", role?: string }
 			if (entry.model) {
 				const role = entry.role ?? "default";
-				models[role] = entry.model;
+				// An own key: assigning a role named `__proto__` would set the map's prototype instead.
+				Object.defineProperty(models, role, {
+					value: entry.model,
+					enumerable: true,
+					writable: true,
+					configurable: true,
+				});
 				if (role === "default") {
 					hasExplicitDefaultModel = true;
 				}
@@ -499,16 +575,17 @@ export function buildSessionContext(
 				injectedTtsrRulesSet.add(ruleName);
 			}
 		} else if (entry.type === "mode_change") {
-			// A recorded plan pause already restored the normal tools and model.
-			mode = entry.mode === "plan_paused" ? "none" : entry.mode;
-			modeData = entry.data;
+			lastModeChange = entry;
 		}
 		previous = entry;
 	}
-	if (preFallbackThinking && thinkingFromFallbackHop) {
-		thinkingLevel = preFallbackThinking.thinkingLevel;
-		configuredThinkingLevel = preFallbackThinking.configured;
+	if (restorableThinking && thinkingFromFallbackHop) {
+		thinkingLevel = restorableThinking.thinkingLevel;
+		configuredThinkingLevel = restorableThinking.configured;
 	}
+	// A recorded plan pause already restored the normal tools and model.
+	const mode = lastModeChange === undefined || lastModeChange.mode === "plan_paused" ? "none" : lastModeChange.mode;
+	const modeData = lastModeChange?.data;
 
 	if (options?.model && !options.transcript) {
 		compaction = getReadableCompactionEntry(path, options.model);
@@ -586,17 +663,21 @@ export function buildSessionContext(
 	// so the provider's cached prefix survives a resume.
 	const notes = options?.transcript ? undefined : getContextNotes(path);
 	let notesAt: number | undefined;
-
+	// Whether the latest assistant entry was left out of model context: the
+	// continue reminder recorded right after a turn goes with it.
+	let turnLeftOut = false;
 	const appendMessage = (entry: SessionEntry) => {
 		if (notes && entry.id === notes.entryId) notesAt = messages.length;
 		handleEntryResetTracking(entry);
 		if (entry.type === "message") {
-			if (
-				!options?.transcript &&
-				entry.message.role === "assistant" &&
-				(entry.message.retryRecovery || isEmptyErrorTurn(entry.message))
-			) {
-				return;
+			// A failed turn automatic retry replaced carries `retryRecovery` and
+			// leaves model context; one a later turn continued from (`continued`:
+			// a retry, a stream-stall or a malformed-call continuation kept it, and
+			// the continuation succeeded) stays, as it does in the live context.
+			if (!options?.transcript && entry.message.role === "assistant") {
+				const { retryRecovery, continued } = entry.message;
+				turnLeftOut = (Boolean(retryRecovery) && continued !== true) || isEmptyErrorTurn(entry.message);
+				if (turnLeftOut) return;
 			}
 			pushMessage(entry.message);
 		} else if (entry.type === "custom_message") {
@@ -604,7 +685,8 @@ export function buildSessionContext(
 				!options?.transcript &&
 				(entry.customType === PREWALK_PLAN_MESSAGE_TYPE ||
 					entry.customType === VIBE_MODE_CONTEXT_MESSAGE_TYPE ||
-					entry.customType === PLAN_MODE_CONTEXT_MESSAGE_TYPE)
+					entry.customType === PLAN_MODE_CONTEXT_MESSAGE_TYPE ||
+					(entry.customType === CONTINUE_REMINDER_MESSAGE_TYPE && turnLeftOut))
 			) {
 				return;
 			}
@@ -761,14 +843,7 @@ export function buildSessionContext(
 		// so that the kept answer (including signed thinking) replays unchanged.
 		if (!options?.transcript) {
 			for (let i = retainedStart - 1; i > resetBoundaryIdx; --i) {
-				const entry = path[i];
-				const message =
-					entry.type === "message"
-						? entry.message
-						: entry.type === "custom_message"
-							? customMessageEntryMessage(entry)
-							: undefined;
-				const change = message && liveVoiceScopeChange(message);
+				const change = entryLiveVoiceScopeChange(path[i]);
 				if (change !== undefined) {
 					if (change) compactionSummaryMsg.liveVoiceOpen = true;
 					break;
@@ -963,12 +1038,25 @@ export function buildSessionContext(
 	// and can spend minutes reprocessing old context before the new prompt.
 	// Keep the interrupted-thinking continuity pair: convertToLlm strips the
 	// unsafe trailing thinking from that assistant and sends the hidden
-	// continuity note instead.
+	// continuity note instead. Keep a failed turn a later turn continued from
+	// (`continued`): the turns after it pick up from it. A continue reminder
+	// stays exactly while the turn before it (see `sitsBetweenTurnAndReminder`
+	// for what may sit between them) is such a kept turn: after a turn this
+	// rebuild leaves out (no continuation finished it, or a compaction cut it
+	// off), it would ask the model to pick up from nothing.
 	if (!options?.transcript) {
 		for (let i = messages.length - 1; i >= 0; i--) {
 			const message = messages[i];
+			if (message?.role === "custom" && message.customType === CONTINUE_REMINDER_MESSAGE_TYPE) {
+				let turnIndex = i - 1;
+				while (sitsBetweenTurnAndReminder(messages[turnIndex])) turnIndex--;
+				const turn = messages[turnIndex];
+				if (turn?.role !== "assistant" || turn.continued !== true) messages.splice(i, 1);
+				continue;
+			}
 			if (message?.role !== "assistant") continue;
 			if (message.stopReason !== "aborted" && message.stopReason !== "error") continue;
+			if (message.continued === true) continue;
 			const next = messages[i + 1];
 			if (next?.role === "custom" && next.customType === INTERRUPTED_THINKING_MESSAGE_TYPE) continue;
 			// A failed turn that emitted tool calls persists paired synthetic
@@ -988,6 +1076,35 @@ export function buildSessionContext(
 					}
 				}
 			}
+		}
+	}
+
+	// Heal a session whose history already carries an orphaned synthetic result:
+	// a not-executed placeholder whose `tool_use` is in no assistant turn on this
+	// path. A refused turn was dropped at persist time while the placeholders its
+	// calls produced were stored, so every later request replayed them as bare
+	// user messages — and the provider's refusal text used to be quoted inside
+	// them, which made the classifier refuse the next turn too, forever.
+	// Nothing below re-pairs such a result: the dangling-call pass
+	// above strips unanswered calls, never unanchored results.
+	//
+	// The predicate is the pairing itself, so it cannot miss a case or invent
+	// one: keep every result whose call is present, drop only a synthetic
+	// not-executed result whose call is absent. A real tool result is never
+	// synthetic, so it is never a candidate however its turn was stored.
+	if (!options?.transcript) {
+		const emittedToolCallIds = new Set<string>();
+		for (const message of messages) {
+			if (message.role !== "assistant") continue;
+			for (const block of message.content) {
+				if (block.type === "toolCall") emittedToolCallIds.add(block.id);
+			}
+		}
+		for (let i = messages.length - 1; i >= 0; i--) {
+			const message = messages[i];
+			if (!isSyntheticToolResultMessage(message)) continue;
+			if (emittedToolCallIds.has(message.toolCallId)) continue;
+			messages.splice(i, 1);
 		}
 	}
 

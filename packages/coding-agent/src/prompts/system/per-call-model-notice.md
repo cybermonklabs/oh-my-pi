@@ -1,0 +1,3 @@
+<system-notice id="per-call-models">
+The models a per-call `model` may name changed; this list replaces the one in the `task` and eval `agent()`/`workpool()` descriptions. Approved: {% for role in roles sep ", " %}{% for pattern in role.patterns sep ", " %}`{{pattern}}`{% endfor %} ({{role.role}}){% endfor %}{% if roles %}; {% endif %}{% if not parentModelWithheld %}your own current model; {% endif %}the selected bundled/user agent's own configured model.{% if allowlist %} Allowlist: {% for pattern in allowlist sep ", " %}`{{pattern}}`{% endfor %} (must also be approved).{% endif %}
+</system-notice>

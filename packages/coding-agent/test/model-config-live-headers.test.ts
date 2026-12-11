@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import { requestOpenAiRemoteCompaction } from "@oh-my-pi/pi-agent-core/compaction/openai";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import {
 	createConfigHeaderResolver,
 	invalidateAllCommandConfigs,
@@ -10,6 +12,38 @@ afterEach(() => {
 });
 
 describe("async config header materialization", () => {
+	it("sends command-backed headers on native Responses compaction", async () => {
+		const command =
+			process.platform === "win32"
+				? `!${JSON.stringify(process.execPath)} -e ${JSON.stringify('setTimeout(() => process.stdout.write("work:compaction"), 150)')}`
+				: "!sleep 0.15; printf %s work:compaction";
+		const model = {
+			...buildModel({
+				id: "gpt-5",
+				name: "Test",
+				api: "openai-responses",
+				provider: "custom",
+				baseUrl: "https://example.test/v1",
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 200000,
+				maxTokens: 4096,
+			}),
+			resolveHeaders: createConfigHeaderResolver([{ "X-Request-Tag": command }]),
+		};
+		let capturedHeaders: Headers | undefined;
+		await requestOpenAiRemoteCompaction(model, "test-key", [], "Summarize.", undefined, {
+			fetch: async (input, init) => {
+				expect(String(input)).toBe("https://example.test/v1/responses/compact");
+				capturedHeaders = new Headers(init?.headers);
+				return Response.json({ output: [{ type: "compaction", encrypted_content: "summary" }] });
+			},
+		});
+
+		expect(capturedHeaders?.get("X-Request-Tag")).toBe("work:compaction");
+	});
+
 	it("cancels while a header source remains pending instead of returning missing headers", async () => {
 		const started = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<Record<string, string>>();

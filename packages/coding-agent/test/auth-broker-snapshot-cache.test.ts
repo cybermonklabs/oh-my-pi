@@ -5,6 +5,7 @@ import * as path from "node:path";
 import {
 	type AuthBrokerStartupRetry,
 	openAuthCredentialStore,
+	allowAuthBrokerForTests,
 	readAuthBrokerSnapshotCache,
 	type SnapshotResponse,
 	writeAuthBrokerSnapshotCache,
@@ -56,8 +57,10 @@ async function waitUntil(predicate: () => Promise<boolean>, timeoutMs = 2_000): 
 	}
 }
 
+const brokerDeclarations: Disposable[] = [];
 /** Points discovery at the broker `url`; a `cachePath` enables the encrypted snapshot cache with a 1h TTL. */
 function brokerEnv(url: string, cachePath?: string): void {
+	brokerDeclarations.push(allowAuthBrokerForTests(url));
 	process.env.OMP_AUTH_BROKER_URL = url;
 	process.env.OMP_AUTH_BROKER_TOKEN = TOKEN;
 	if (cachePath) process.env.OMP_AUTH_BROKER_SNAPSHOT_CACHE = cachePath;
@@ -81,6 +84,7 @@ describe("discoverAuthStorage auth-broker snapshot cache", () => {
 		vi.useRealTimers();
 		vi.restoreAllMocks();
 		restoreEnv();
+		for (const declaration of brokerDeclarations.splice(0)) declaration[Symbol.dispose]();
 		await removeWithRetries(tempDir);
 	});
 

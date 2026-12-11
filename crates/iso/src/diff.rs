@@ -388,8 +388,10 @@ fn plain_change(
 }
 
 /// Read one tree entry without following symlinks: regular files yield their
-/// contents, symlinks yield the link target so an out-of-tree target's data
-/// never lands in the patch (mirroring git's mode-120000 blob).
+/// contents, symlinks yield the link target's bytes so an out-of-tree target's
+/// data never lands in the patch (mirroring git's mode-120000 blob). A target
+/// that is not UTF-8 stays as it is, so two such targets compare by their
+/// bytes and the entry reads as text-unrepresentable.
 fn read_entry(path: &Path) -> IsoResult<(bool, Vec<u8>)> {
 	if std::fs::symlink_metadata(path)
 		.map_err(|err| IsoError::other(format!("metadata {}: {err}", path.display())))?
@@ -397,7 +399,7 @@ fn read_entry(path: &Path) -> IsoResult<(bool, Vec<u8>)> {
 	{
 		let target = std::fs::read_link(path)
 			.map_err(|err| IsoError::other(format!("readlink {}: {err}", path.display())))?;
-		return Ok((true, target.to_string_lossy().into_owned().into_bytes()));
+		return Ok((true, target.into_os_string().into_encoded_bytes()));
 	}
 	let bytes = std::fs::read(path)
 		.map_err(|err| IsoError::other(format!("read {}: {err}", path.display())))?;
@@ -722,6 +724,82 @@ mod tests {
 		);
 		assert_entry_matches(target.path(), "link", &Entry::Link("data.bin"));
 		assert_entry_matches(target.path(), "keep.txt", &Entry::File("keep\n"));
+	}
+
+	/// Move `path`'s mtime one second on, not following a symlink.
+	fn shift_mtime_a_second(path: &Path) {
+		let mtime = fs::symlink_metadata(path)
+			.and_then(|meta| meta.modified())
+			.expect("read test entry mtime");
+		fs::set_times_nofollow(
+			path,
+			fs::FileTimes::new().set_modified(mtime + Duration::from_secs(1)),
+		)
+		.expect("move test entry mtime");
+		let moved = fs::symlink_metadata(path)
+			.and_then(|meta| meta.modified())
+			.expect("read moved test entry mtime");
+		assert_eq!(
+			moved.duration_since(mtime).ok(),
+			Some(Duration::from_secs(1)),
+			"{} did not move one second on",
+			path.display()
+		);
+	}
+
+	/// A file, a binary file and a symlink with the same type and bytes on
+	/// both sides are no change, whichever second each side was written in;
+	/// only the added file is.
+	#[test]
+	fn identical_entries_in_another_second_are_no_change() {
+		let lower = TempDirGuard::new();
+		let merged = TempDirGuard::new();
+		let same = [
+			("keep.txt", Entry::File("keep\n")),
+			("keep.bin", Entry::File("\0keep")),
+			("link", Entry::Link("data.bin")),
+		];
+		let lower_time = UNIX_EPOCH + Duration::from_secs(60);
+		let merged_time = UNIX_EPOCH + Duration::from_secs(120);
+		write_tree(lower.path(), &same, lower_time);
+		write_tree(merged.path(), &same, merged_time);
+		write_tree(merged.path(), &[("new.txt", Entry::File("new\n"))], merged_time);
+		shift_mtime_a_second(&merged.path().join("link"));
+		let diff =
+			walk_diff_blocking(lower.path(), merged.path()).expect("plain walk should produce a diff");
+		let changes: Vec<_> = diff
+			.files
+			.iter()
+			.map(|change| (change.path.as_path(), change.op))
+			.collect();
+		assert_eq!(changes, [(Path::new("new.txt"), ChangeKind::Added)]);
+	}
+
+	/// Two link targets that differ only in bytes that are not UTF-8 are a
+	/// change, in whichever second each side was written: the walk compares
+	/// the targets' bytes, and such a target has no text.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn link_targets_that_differ_outside_utf8_are_a_change() {
+		use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
+		let lower = TempDirGuard::new();
+		let merged = TempDirGuard::new();
+		let link = |dir: &TempDirGuard, target: &[u8]| {
+			std::os::unix::fs::symlink(OsStr::from_bytes(target), dir.path().join("link"))
+				.expect("create test symlink");
+		};
+		link(&lower, b"target\x80");
+		link(&merged, b"target\x81");
+		shift_mtime_a_second(&merged.path().join("link"));
+		let diff =
+			walk_diff_blocking(lower.path(), merged.path()).expect("plain walk should produce a diff");
+		let changes: Vec<_> = diff
+			.files
+			.iter()
+			.map(|change| (change.path.as_path(), change.op, change.diff.is_some()))
+			.collect();
+		assert_eq!(changes, [(Path::new("link"), ChangeKind::Modified, false)]);
 	}
 
 	#[test]

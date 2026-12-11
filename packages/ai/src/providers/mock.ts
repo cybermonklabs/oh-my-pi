@@ -61,6 +61,7 @@ import type {
 	Usage,
 } from "../types";
 import { AssistantMessageEventStream } from "../utils/event-stream";
+import { notifyRequestDispatched } from "../utils/dispatch-hold";
 
 /** The API string this provider serves. */
 export const MOCK_API = "mock" as const;
@@ -268,6 +269,7 @@ export function streamMock(
 	}
 
 	model.calls.push({ context, options });
+	notifyRequestDispatched(options?.beforeDispatch);
 	void runMock(stream, model, context, options);
 	return stream;
 }

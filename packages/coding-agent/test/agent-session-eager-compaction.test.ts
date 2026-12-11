@@ -8,7 +8,8 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { TodoTool, USER_TODO_EDIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/tools";
+import { USER_TODO_EDIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools";
 import { cfgTodoEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import {

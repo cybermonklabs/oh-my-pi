@@ -96,6 +96,8 @@ export interface FramePlan {
 	readonly cursor: { readonly row: number; readonly col: number } | null;
 	/** A fullscreen layer drawn on the alternate screen instead of the inline viewport. */
 	readonly fullscreen?: readonly string[];
+	/** A stop-time flush: cancel a queued destructive clear and preserve already-written history. */
+	readonly flush?: true;
 }
 
 /** The inline-image side of a driver, as the frame loop needs it. */
@@ -105,6 +107,8 @@ export interface FrameImageSettler {
 	 * images, so the frame must be painted again before it is presented.
 	 */
 	settle(): boolean;
+	/** Re-establish addition order while repainting measured image-owning blocks in display order. */
+	order?(paint: () => void): void;
 }
 
 /** A rebuilt normal screen may retain the dock position; an ordinary display reset starts fresh. */
@@ -115,6 +119,8 @@ export interface TerminalDriver {
 	readonly columns: number;
 	readonly rows: number;
 	readonly capabilities: TerminalCapabilities;
+	/** False only for an established empty audience; unknown terminals retain the full animation rate. */
+	readonly hasAudience?: boolean | undefined;
 	/** Start raw mode, probes and input; resolves once the initial probes settled (bounded wait). */
 	start(): Promise<void>;
 	/** Restore the terminal (modes, cursor, title) and flush. */

@@ -1,14 +1,17 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { logger } from "@oh-my-pi/pi-utils";
 import { signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { anchoredRows, RESERVED_ROW } from "@oh-my-pi/pi-tui/driver/images/anchor";
+import { TerminalImages } from "@oh-my-pi/pi-tui/driver/images/store";
 import { createSurface, type Surface, type SurfaceTemplate, settle } from "@oh-my-pi/pi-tui/surface";
-import { TermBackend, type TermBackendOptions } from "@oh-my-pi/pi-tui/term/backend";
+import { driverImages, TermBackend, type TermBackendOptions } from "@oh-my-pi/pi-tui/term/backend";
 import { defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
 import { PLAIN_THEME } from "@oh-my-pi/pi-tui/theme/plain";
 
 import { Vt } from "../driver-output/vt";
 import { FakeDriver, lines } from "../helpers/ttui1";
+import { PNG_1PX, terminalCapabilities } from "../helpers/Utui1";
 
 /** Backends a test started: stopped, and their surfaces disposed, after it. */
 const started: { backend: TermBackend; surface: Surface }[] = [];
@@ -18,6 +21,7 @@ afterEach(() => {
 		surface.dispose();
 	}
 	vi.useRealTimers();
+	vi.restoreAllMocks();
 });
 
 type MountOptions = Partial<Omit<TermBackendOptions, "surface" | "driver">> & { readonly rows?: number };
@@ -50,6 +54,66 @@ defineRolePainter("rows", "test.image", node => {
 });
 
 describe("TermBackend animation", () => {
+	it.each(["content", "input", "clock"] as const)("keeps %s-driven frames at least 250ms apart", source => {
+		vi.useFakeTimers({ now: 0 });
+		vi.spyOn(performance, "now").mockImplementation(() => Date.now());
+		const value = signal("initial");
+		const role = `test.repaint-floor.${source}`;
+		defineRolePainter("rows", role, (_node, cx) => ({
+			rows: [source === "clock" ? String(cx.now()) : value()],
+		}));
+		const { driver } = mount(() => ({ dock: <rows role={role} lines={[]} /> }), {
+			frameInterval: 250,
+			onKey: () => {
+				value.set("typed");
+				return true;
+			},
+		});
+		if (source === "content") value.set("streamed");
+		else if (source === "input") driver.input?.({ type: "key", key: { id: "a", raw: "a", kind: "press" } });
+		vi.advanceTimersByTime(249);
+		expect(driver.frames.length).toBe(1);
+		vi.advanceTimersByTime(1);
+		expect(driver.frames.length).toBe(2);
+		expect(driver.viewport).toEqual([source === "clock" ? "250" : source === "input" ? "typed" : "streamed"]);
+	});
+
+	it("defers an armed clock tick to an increased live frame interval without delaying explicit renders", () => {
+		vi.useFakeTimers({ now: 0 });
+		vi.spyOn(performance, "now").mockImplementation(() => Date.now());
+		const interval = signal(16);
+		defineRolePainter("rows", "test.live-repaint-floor", (_node, cx) => ({ rows: [String(cx.now())] }));
+		const { driver, render } = mount(() => ({ dock: <rows role="test.live-repaint-floor" lines={[]} /> }), {
+			frameInterval: interval,
+		});
+		expect(driver.viewport).toEqual(["0"]);
+
+		vi.advanceTimersByTime(10);
+		interval.set(250);
+		vi.advanceTimersByTime(70); // The clock tick was armed at the original 80 ms cadence.
+		expect(driver.frames.length).toBe(1);
+		expect(driver.viewport).toEqual(["0"]);
+		vi.advanceTimersByTime(169);
+		expect(driver.frames.length).toBe(1);
+		vi.advanceTimersByTime(1);
+		expect(driver.frames.length).toBe(2);
+		expect(driver.viewport).toEqual(["250"]);
+		vi.advanceTimersByTime(249);
+		expect(driver.frames.length).toBe(2);
+		vi.advanceTimersByTime(1);
+		expect(driver.frames.length).toBe(3);
+		expect(driver.viewport).toEqual(["500"]);
+
+		vi.advanceTimersByTime(10);
+		expect(render()).toEqual(["510"]);
+		expect(driver.frames.length).toBe(4);
+		vi.advanceTimersByTime(249);
+		expect(driver.frames.length).toBe(4);
+		vi.advanceTimersByTime(1);
+		expect(driver.frames.length).toBe(5);
+		expect(driver.viewport).toEqual(["760"]);
+	});
+
 	it("keeps ticking past identical output and presents cursor-only changes", () => {
 		vi.useFakeTimers();
 		const start = Date.now();
@@ -481,15 +545,17 @@ describe("TermBackend main surface", () => {
 		{ after: "flush retires the block", stable: 3, flush: true, batch: [R, R, "t0", "t1", "t2"] },
 	])("leaves out a live image whose head went to history, also when the $after", ({ stable, flush, batch }) => {
 		const reply = signal(["h0", "h1", ...IMAGE, "t0", "t1", "t2"]);
-		const { driver, backend } = mount(() => ({
+		const { driver, backend, surface } = mount(() => ({
 			main: <rows key="reply" role="test.image" lines={reply} term={{ stable }} />,
 			dock: <rows key="dock" lines={["dock"]} />,
 		}));
 		expect(driver.history).toEqual(["h0", "h1", ""]);
 		expect(driver.frames.at(-1)!.history?.rows).toEqual(["h0", "h1", R]);
 		expect(driver.frames.at(-1)!.viewport).toEqual([R, R, "t0", "t1", "t2", "dock"]);
-		if (flush) backend.flush();
-		else {
+		if (flush) {
+			settle(surface.main()[0]!);
+			backend.flush();
+		} else {
 			reply.set([...reply(), "t3", "t4", "t5", "t6"]);
 			backend.renderNow();
 		}
@@ -841,4 +907,521 @@ describe("TermBackend main surface", () => {
 		render();
 		expect(driver.frames.at(-1)!.history).toBeUndefined();
 	});
+});
+
+describe("TermBackend bounded exit flush", () => {
+	it.each([undefined, 7, 10, 240])(
+		"writes the newest whole blocks under a %s-row cap and retires the rest",
+		maxRows => {
+			const hidden = signal(true);
+			const { driver, surface, backend } = mount(
+				() => ({
+					main: Array.from({ length: 60 }, (_, i) => <rows key={`b${i}`} lines={lines(`b${i}r`, 3)} />),
+					layer: () =>
+						hidden() ? (
+							<overlay size="full">
+								<rows lines={["overlay"]} />
+							</overlay>
+						) : undefined,
+				}),
+				{ separator: () => 1 },
+			);
+			for (const node of surface.main()) settle(node);
+			backend.flush({ maxRows });
+			const kept = maxRows === 7 || maxRows === 10 ? 2 : 60;
+			const expected = Array.from({ length: kept }, (_, i) => lines(`b${60 - kept + i}r`, 3)).flatMap((rows, i) =>
+				i === 0 ? rows : ["", ...rows],
+			);
+			expect(driver.history).toEqual(expected);
+			expect(surface.main().every(node => backend.retired(node))).toBe(true);
+			hidden.set(false);
+			backend.renderNow();
+			expect(driver.frames.at(-1)?.history).toBeUndefined();
+			expect(driver.history).toEqual(expected);
+		},
+	);
+
+	it.each([7, 10])("renders only the first excluded older block under a %s-row cap, including retries", maxRows => {
+		const renders = new Map<string, number>();
+		defineRolePainter("rows", "test.flush-count", node => {
+			const key = node.key()!;
+			renders.set(key, (renders.get(key) ?? 0) + 1);
+			return { rows: lines(key, 3) };
+		});
+		const { driver, backend, surface } = mount(
+			() => ({
+				main: Array.from({ length: 60 }, (_, i) => <rows key={`b${i}`} role="test.flush-count" lines={[]} />),
+				layer: (
+					<overlay size="full">
+						<rows lines={["overlay"]} />
+					</overlay>
+				),
+			}),
+			{ separator: () => 1 },
+		);
+		for (const node of surface.main()) settle(node);
+		driver.ack = false;
+		backend.flush({ maxRows });
+		const offered = driver.frames.at(-1)!.history!;
+		backend.flush({ maxRows });
+		expect(driver.frames.at(-1)!.history!.rows).toEqual(offered.rows);
+		expect([...renders.keys()].sort()).toEqual(["b57", "b58", "b59"]);
+		driver.ack = true;
+		backend.flush({ maxRows });
+		expect(driver.history).toEqual([...lines("b58", 3), "", ...lines("b59", 3)]);
+		expect(renders.get("b57")).toBe(1);
+	});
+
+	it.each([false, true])("keeps an oversized newest image block whole (oversized=%s)", oversized => {
+		const { driver, backend, surface } = mount(() => ({
+			main: [<rows lines={["older"]} />, <rows lines={IMAGE} />, <rows lines={oversized ? [] : ["tail"]} />],
+			layer: (
+				<overlay size="full">
+					<rows lines={["overlay"]} />
+				</overlay>
+			),
+		}));
+		for (const node of surface.main()) settle(node);
+		backend.flush({ maxRows: oversized ? 2 : 3 });
+		expect(driver.frames.at(-1)!.history!.rows).toEqual(oversized ? IMAGE : ["tail"]);
+	});
+
+	it("packs compact rows across empty blocks and the committed history boundary", () => {
+		const tail = signal(false);
+		const { driver, backend, surface } = mount(
+			() => ({
+				main: [
+					<rows key="c-history" lines={["history"]} />,
+					() =>
+						tail()
+							? Array.from({ length: 6 }, (_, i) => [
+									<rows key={`c${i}`} lines={[`c${i}`]} />,
+									<rows key={`empty${i}`} lines={[]} />,
+								]).flat()
+							: [],
+				],
+			}),
+			{ separator: (above, below) => (above.key()?.startsWith("c") && below.key()?.startsWith("c") ? 0 : 1) },
+		);
+		settle(surface.main()[0]!);
+		backend.flush();
+		tail.set(true);
+		for (const node of surface.main()) settle(node);
+		driver.ack = false;
+		backend.flush({ maxRows: 3 });
+		const offered = driver.frames.at(-1)!.history!;
+		backend.flush({ maxRows: 3 });
+		expect(driver.frames.at(-1)!.history!.rows).toEqual(["c3", "c4", "c5"]);
+		expect(driver.frames.at(-1)!.history!.rows).toEqual(offered.rows);
+		driver.ack = true;
+		backend.flush({ maxRows: 3 });
+		expect(driver.history).toEqual(["history", "c3", "c4", "c5"]);
+		expect(surface.main().every(node => backend.retired(node))).toBe(true);
+	});
+
+	it.each(
+		["streaming", "settled", "replayed"].flatMap(state => [undefined, 2, 9, 11].map(maxRows => ({ state, maxRows }))),
+	)("separates a partly emitted $state head under a $maxRows-row cap", ({ state, maxRows }) => {
+		const tail = signal(false);
+		const head = signal(lines("a", 8));
+		const { driver, surface, backend } = mount(
+			() => ({
+				main: [
+					<rows key="a" role="test.image" lines={head} term={{ stable: 8 }} />,
+					<rows key="empty" lines={[]} />,
+					<rows key="b" lines={() => (tail() ? lines("b", 6) : ["t0"])} />,
+					() => (tail() ? <rows key="c" lines={["c0"]} /> : undefined),
+				],
+			}),
+			{ rows: 4, separator: () => 1 },
+		);
+		if (state !== "streaming") settle(surface.main()[0]!);
+		backend.renderNow();
+		const emitted = [...driver.history];
+		expect(emitted).toEqual(lines("a", 6));
+		if (state === "replayed") {
+			driver.replay();
+			backend.renderNow();
+			expect(driver.history).toEqual(emitted);
+		}
+		tail.set(true);
+		for (const node of surface.main()) settle(node);
+		driver.ack = false;
+		backend.flush({ maxRows });
+		const offered = driver.frames.at(-1)!.history!;
+		backend.flush({ maxRows });
+		expect(driver.frames.at(-1)!.history!.rows).toEqual(offered.rows);
+		if (maxRows !== undefined) expect(offered.rows.length).toBeLessThanOrEqual(maxRows);
+		driver.ack = true;
+		backend.flush({ maxRows });
+		expect(driver.history).toEqual([
+			...emitted,
+			...(maxRows === 2 || maxRows === 9 ? [] : ["a6", "a7"]),
+			...(maxRows === 2 ? [] : ["", ...lines("b", 6)]),
+			"",
+			"c0",
+		]);
+	});
+
+	it("keeps the separator of a fully emitted head across empty blocks and resumes pressure retirement", () => {
+		const tail = signal(false);
+		const after = signal(false);
+		const { driver, surface, backend } = mount(
+			() => ({
+				main: [
+					<rows key="head" role="test.image" lines={["head"]} term={{ stable: 1 }} />,
+					() => (tail() ? [<rows key="empty" lines={[]} />, <rows key="tail" lines={["tail"]} />] : []),
+					() => (after() ? <rows key="after" lines={["after"]} /> : undefined),
+				],
+				dock: <rows lines={["dock"]} />,
+			}),
+			{ rows: 1, separator: () => 1 },
+		);
+		expect(driver.history).toEqual(["head"]);
+		settle(surface.main()[0]!);
+		tail.set(true);
+		for (const node of surface.main()) settle(node);
+		backend.flush({ maxRows: 3 });
+		expect(driver.history).toEqual(["head", "", "tail"]);
+		backend.stop();
+		driver.rows = 10;
+		backend.start();
+		backend.renderNow();
+		after.set(true);
+		settle(surface.main().at(-1)!);
+		backend.renderNow();
+		expect(backend.retired(surface.main().at(-1)!)).toBe(false);
+		expect(driver.viewport.filter(Boolean)).toEqual(["after", "dock"]);
+	});
+
+	it.each([undefined, 3])("preserves committed scrollback when a replay is pending at a %s-row flush", maxRows => {
+		const { driver, surface, backend } = mount(() => ({
+			main: Array.from({ length: 30 }, (_, i) => <rows key={`b${i}`} lines={[`b${i}`]} />),
+		}));
+		for (const node of surface.main()) settle(node);
+		backend.renderNow();
+		expect(driver.history).toHaveLength(24);
+		driver.replay();
+		backend.flush({ maxRows });
+		expect(driver.history).toEqual([
+			...lines("b", 24),
+			...(maxRows === undefined ? Array.from({ length: 6 }, (_, i) => `b${24 + i}`) : ["b27", "b28", "b29"]),
+		]);
+		expect(driver.frames.at(-1)!.history!.kind).not.toBe("replay");
+	});
+
+	it.each([undefined, 4])("never retires an active predecessor or its settled successors (cap=%s)", maxRows => {
+		const { driver, surface, backend } = mount(
+			() => ({
+				main: [
+					<rows lines={lines("a", 3)} />,
+					<rows lines={lines("b", 3)} />,
+					<rows lines={["active"]} />,
+					<rows lines={["after"]} />,
+				],
+				layer: (
+					<overlay size="full">
+						<rows lines={["overlay"]} />
+					</overlay>
+				),
+			}),
+			{ separator: () => 1 },
+		);
+		for (const i of [0, 1, 3]) settle(surface.main()[i]!);
+		backend.flush({ maxRows });
+		expect(driver.history).toEqual(maxRows === undefined ? [...lines("a", 3), "", ...lines("b", 3)] : lines("b", 3));
+		expect(surface.main().map(node => backend.retired(node))).toEqual([true, true, false, false]);
+	});
+
+	it("reports the number of older eligible blocks omitted by a cap", () => {
+		const debug = vi.spyOn(logger, "debug");
+		try {
+			const { surface, backend } = mount(() => ({
+				main: Array.from({ length: 4 }, (_, i) => <rows lines={[`b${i}`]} />),
+				layer: (
+					<overlay size="full">
+						<rows lines={["overlay"]} />
+					</overlay>
+				),
+			}));
+			for (const node of surface.main()) settle(node);
+			backend.flush({ maxRows: 2 });
+			expect(debug).toHaveBeenCalledWith("Capped history flush skipped older blocks", { skippedBlocks: 2 });
+		} finally {
+			debug.mockRestore();
+		}
+	});
+
+	it.each([false, true])(
+		"separates a compact prefix from its still-active successor only when needed (%s)",
+		compact => {
+			const { driver, surface, backend } = mount(
+				() => ({
+					main: [
+						<rows key="c0" lines={["old0", "old1"]} />,
+						<rows key="c1" lines={["new0", "new1"]} />,
+						<rows key={compact ? "c2" : "plain"} lines={["active"]} />,
+					],
+				}),
+				{
+					rows: 10,
+					separator: (above, below) => (above.key()!.startsWith("c") && below.key()!.startsWith("c") ? 0 : 1),
+				},
+			);
+			for (const node of surface.main().slice(0, 2)) settle(node);
+			backend.flush({ maxRows: 4 });
+			expect(driver.history).toEqual(["old0", "old1", "new0", "new1"]);
+			expect(backend.retired(surface.main()[2]!)).toBe(false);
+			settle(surface.main()[2]!);
+			backend.flush({ maxRows: 4 });
+			expect(driver.history).toEqual(["old0", "old1", "new0", "new1", ...(compact ? [] : [""]), "active"]);
+		},
+	);
+
+	it("counts the compact-history separator on capped retries and the following flush", () => {
+		const tail = signal(false);
+		const after = signal(false);
+		const { driver, surface, backend } = mount(
+			() => ({
+				main: [
+					<rows key="compact" lines={["history"]} />,
+					() => (tail() ? [<rows lines={["older"]} />, <rows lines={["newest"]} />] : []),
+					() => (after() ? <rows lines={["after"]} /> : undefined),
+				],
+			}),
+			{ separator: () => 1 },
+		);
+		settle(surface.main()[0]!);
+		backend.flush();
+		tail.set(true);
+		for (const node of surface.main()) settle(node);
+		driver.ack = false;
+		backend.flush({ maxRows: 3 });
+		const offered = driver.frames.at(-1)!.history!;
+		expect(offered.rows).toEqual(["", "newest"]);
+		backend.flush({ maxRows: 3 });
+		expect(driver.frames.at(-1)!.history!.rows).toEqual(offered.rows);
+		driver.ack = true;
+		backend.flush({ maxRows: 3 });
+		after.set(true);
+		settle(surface.main().at(-1)!);
+		backend.flush({ maxRows: 3 });
+		expect(driver.history).toEqual(["history", "", "newest", "", "after"]);
+	});
+
+	it.each(["pressure", "flush", "capped flush"])(
+		"keeps a fully emitted head's separator through an empty-only batch (%s)",
+		path => {
+			const tail = signal(false);
+			const { driver, surface, backend } = mount(
+				() => ({
+					main: [
+						<rows key="head" role="test.image" lines={["head"]} term={{ stable: 1 }} />,
+						() => (tail() ? [<rows lines={[]} />, <rows lines={["tail"]} />] : []),
+					],
+					dock: <rows lines={["dock"]} />,
+				}),
+				{ rows: 1, separator: () => 1 },
+			);
+			expect(driver.history).toEqual(["head"]);
+			settle(surface.main()[0]!);
+			tail.set(true);
+			settle(surface.main()[1]!);
+			const drain = () => {
+				if (path === "pressure") backend.renderNow();
+				else backend.flush(path === "flush" ? {} : { maxRows: 3 });
+			};
+			drain();
+			expect(driver.history).toEqual(["head"]);
+			expect(backend.retired(surface.main()[2]!)).toBe(false);
+			settle(surface.main()[2]!);
+			drain();
+			expect(driver.history).toEqual(["head", "", "tail"]);
+		},
+	);
+
+	it.each(["pressure", "flush", "capped flush"])(
+		"keeps the separator when a split head shrinks to its emitted rows (%s)",
+		path => {
+			const head = signal(lines("a", 8));
+			const { driver, surface, backend } = mount(
+				() => ({
+					main: [<rows lines={head} />, <rows lines={["tail"]} />],
+					dock: <rows lines={["dock"]} />,
+				}),
+				{ rows: 5, separator: () => 1 },
+			);
+			for (const node of surface.main()) settle(node);
+			backend.renderNow();
+			expect(driver.history).toEqual(lines("a", 6));
+			head.set(lines("a", 6));
+			// Four transcript rows initially; the dock leaves none after the shrink.
+			driver.rows = 1;
+			if (path === "pressure") {
+				backend.renderNow();
+				backend.renderNow();
+			} else backend.flush(path === "flush" ? {} : { maxRows: 3 });
+			expect(driver.history).toEqual([...lines("a", 6), "", "tail"]);
+		},
+	);
+
+	it.each([5, 6, 7, 8, 9, 10, 11])(
+		"keeps an anchored image's reserved rows before its placement under a %s-row cap",
+		maxRows => {
+			const { driver, surface, backend } = mount(
+				() => ({
+					main: [
+						<rows lines={["before"]} />,
+						<rows lines={IMAGE} />,
+						...Array.from({ length: 3 }, (_, i) => <rows lines={[`after-${i}`]} />),
+					],
+					layer: (
+						<overlay size="full">
+							<rows lines={["overlay"]} />
+						</overlay>
+					),
+				}),
+				{ separator: () => 1 },
+			);
+			for (const node of surface.main()) settle(node);
+			const full = ["before", "", ...IMAGE, "", "after-0", "", "after-1", "", "after-2"];
+			for (let pass = 0; pass < 3; pass++) {
+				driver.ack = pass === 2;
+				backend.flush({ maxRows });
+				const rows = driver.frames.at(-1)!.history!.rows;
+				expect(rows).toEqual(full.slice(-(maxRows < 9 ? 5 : maxRows < 11 ? 9 : 11)));
+				expect(rows.length).toBeLessThanOrEqual(maxRows);
+				for (const [index, row] of rows.entries()) {
+					const up = /\x1b\[(\d+)A/.exec(row);
+					if (!up) continue;
+					const reserved = Number(up[1]);
+					expect(index).toBeGreaterThanOrEqual(reserved);
+					expect(rows.slice(index - reserved, index)).toEqual(Array(reserved).fill(R));
+				}
+			}
+			expect(surface.main().every(node => backend.retired(node))).toBe(true);
+		},
+	);
+});
+
+describe("TermBackend flush image order", () => {
+	it.each([false, true])("keeps the newest images graphical after reverse measurements (live frame=%s)", liveFrame => {
+		const rowCaps = [undefined, ...Array.from({ length: 28 }, (_, i) => i + 7)];
+		for (const heights of [
+			[1, 2, 3, 4, 5],
+			[5, 4, 3, 2, 1],
+		]) {
+			for (const maxRows of rowCaps) {
+				const capabilities = terminalCapabilities({ images: "kitty", cell: { w: 10, h: 10 } });
+				const driver = new (class extends FakeDriver {
+					readonly images = new TerminalImages({ capabilities: () => capabilities, budget: 2 });
+				})();
+				const imageKeys = new Map<number, string>();
+				defineRolePainter("rows", "test.flush-image", (node, cx) => {
+					const height = heights[Number(node.key()!.slice(1))]!;
+					const rows = cx.images!.rows(
+						{ key: node.key()!, data: PNG_1PX, mime: "image/png", widthPx: 10, heightPx: height * 10 },
+						{ fallback: `[${node.key()}]` },
+					).rows;
+					for (const row of rows) {
+						const placed = /\x1b_Ga=p[^\x1b]*\bi=(\d+)/.exec(row);
+						if (placed) imageKeys.set(Number(placed[1]), node.key()!);
+					}
+					return { rows };
+				});
+				const surface = createSurface(() => ({
+					main: heights.flatMap((height, i) => [
+						<rows key={`L${i}`} lines={[`label-${i}`]} />,
+						<rows key={`I${i}`} role="test.flush-image" lines={[String(height)]} />,
+					]),
+					layer: liveFrame ? undefined : (
+						<overlay size="full">
+							<rows lines={["overlay"]} />
+						</overlay>
+					),
+				}));
+				const backend = new TermBackend({
+					surface,
+					driver,
+					theme: () => PLAIN_THEME,
+					images: driverImages(driver.images, () => capabilities),
+					separator: () => 1,
+				});
+				backend.start();
+				started.push({ backend, surface });
+				for (const node of surface.main()) settle(node);
+				driver.ack = false;
+				const before = driver.frames.length;
+				backend.flush({ maxRows });
+				const first = driver.frames.at(-1)!.history!.rows;
+				backend.flush({ maxRows });
+				expect(driver.frames.at(-1)!.history!.rows).toEqual(first);
+				if (maxRows !== undefined) expect(first.length).toBeLessThanOrEqual(maxRows);
+				const text = first.join("\n");
+				expect(text).not.toContain("[I3]");
+				expect(text).not.toContain("[I4]");
+				if (maxRows === undefined || maxRows >= 29) {
+					for (let i = 0; i < 3; i++) expect(text).toContain(`[I${i}]`);
+					const ids = [...text.matchAll(/\x1b_Ga=p[^\x1b]*\bi=(\d+)/g)].map(match => match[1]);
+					expect(new Set(ids).size).toBe(2);
+				}
+				driver.ack = true;
+				backend.flush({ maxRows });
+				const blocks = heights.flatMap((_, i) => [`L${i}`, `I${i}`]);
+				for (const [pass, frame] of driver.frames.slice(before).entries()) {
+					const rows = frame.history!.rows;
+					const where = `heights=${heights}, live=${liveFrame}, cap=${maxRows}, pass=${pass}`;
+					if (maxRows !== undefined) expect(rows.length, where).toBeLessThanOrEqual(maxRows);
+					const seen: string[] = [];
+					const graphical = new Map<string, boolean>();
+					for (const [index, row] of rows.entries()) {
+						const up = /\x1b\[(\d+)A/.exec(row);
+						if (up) {
+							const reserved = Number(up[1]);
+							expect(index, where).toBeGreaterThanOrEqual(reserved);
+							expect(rows.slice(index - reserved, index), where).toEqual(Array(reserved).fill(R));
+						}
+						const label = /^label-(\d+)$/.exec(row.trimEnd());
+						const fallback = /\[(I\d+)\]/.exec(row);
+						const placed = /\x1b_Ga=p[^\x1b]*\bi=(\d+)/.exec(row);
+						const key = label
+							? `L${label[1]}`
+							: (fallback?.[1] ?? (placed ? imageKeys.get(Number(placed[1])) : undefined));
+						if (placed) expect(key, where).toBeDefined();
+						if (key && seen.at(-1) !== key) seen.push(key);
+						if (key?.startsWith("I")) graphical.set(key, placed !== null);
+					}
+					expect(seen.length, where).toBeGreaterThan(0);
+					expect(seen, where).toEqual(blocks.slice(-seen.length));
+					expect([...graphical.values()], where).toEqual(
+						[...graphical.keys()].map(key => Number(key.slice(1)) >= 3),
+					);
+				}
+				expect(surface.main().every(node => backend.retired(node))).toBe(true);
+			}
+		}
+	});
+});
+
+it("counts a separator that appears only when its predecessor retires against the flush cap", () => {
+	const driver = new FakeDriver();
+	const surface = createSurface(() => ({
+		main: [<rows key="welcome" lines={["welcome"]} />, <rows key="tail" lines={["tail"]} />],
+		layer: (
+			<overlay size="full">
+				<rows lines={["overlay"]} />
+			</overlay>
+		),
+	}));
+	const backend = new TermBackend({
+		surface,
+		driver,
+		theme: () => PLAIN_THEME,
+		separator: above => (above.key() === "welcome" && backend.retired(above) ? 1 : 0),
+	});
+	backend.start();
+	started.push({ backend, surface });
+	for (const node of surface.main()) settle(node);
+	backend.flush({ maxRows: 2 });
+	expect(driver.history).toEqual(["tail"]);
 });

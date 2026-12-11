@@ -111,6 +111,7 @@ mod unix {
 			lineage: omp_shell::bash::Lineage::default(),
 			redirs: None,
 			ctty: None,
+			on_busy: omp_shell::bash::OnBusy::Retry,
 		}
 	}
 

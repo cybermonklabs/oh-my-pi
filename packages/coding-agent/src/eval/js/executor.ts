@@ -7,6 +7,7 @@ import {
 	resolveOutputSinkArtifactMaxBytes,
 	resolveOutputSinkHeadBytes,
 } from "../../tools/output-meta";
+import type { ExecutorBackendExecOptions } from "../backend";
 import { isEvalTimeoutControlEvent, withBridgeTimeoutPause } from "../bridge-timeout";
 import { DisplayOutputCollector, type EvalCellResult } from "../executor-base";
 import { executeInVmContext, hasLiveVmContext, JsRunStoppedError } from "./context-manager";
@@ -36,6 +37,10 @@ export interface JsExecutorOptions {
 	onReply?: (text: string) => void;
 	/** Each file the cell's `sh()` and `write()` calls change. */
 	onFileChange?: (change: FileChange) => void;
+	/** Receives the subagents whose results the cell's bridged calls hand it. */
+	onAgentResults?: ExecutorBackendExecOptions["onAgentResults"];
+	/** The `eval` call the cell runs under ({@link ExecutorBackendExecOptions.spawnCallId}). */
+	spawnCallId?: string;
 	signal?: AbortSignal;
 	sessionId: string;
 	parentToolCallId?: string;
@@ -179,6 +184,8 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 				onFileChange: options.onFileChange,
 				touchLog,
 				parentToolCallId: options.parentToolCallId,
+				onAgentResults: options.onAgentResults,
+				spawnCallId: options.spawnCallId,
 				onText: chunk => outputSink.push(chunk),
 				onDisplay: output => {
 					if (output.type === "status") {

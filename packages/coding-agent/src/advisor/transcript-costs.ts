@@ -1,7 +1,7 @@
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
 import { visitEntriesFromFileStream } from "../session/session-loader";
+import { defaultSessionStorage, retryRacedRead, type SessionStorage } from "../session/session-storage";
 import {
 	ADVISOR_TRANSCRIPT_FILENAME,
 	ADVISOR_TRANSCRIPT_STEM,
@@ -28,6 +28,8 @@ export interface LoadAdvisorTranscriptCostsOptions {
 	 * scan (#10129).
 	 */
 	providersBySlug?: Map<string, Set<string>>;
+	/** Storage holding the owning session's advisor transcripts; omitted uses the process default. */
+	storage?: SessionStorage;
 }
 
 interface AdvisorTranscriptCostFileSnapshot {
@@ -54,22 +56,29 @@ export async function loadAdvisorTranscriptCosts(
 	options: LoadAdvisorTranscriptCostsOptions = {},
 ): Promise<Map<string, number>> {
 	await options.beforeSnapshot;
+	const storage = options.storage ?? defaultSessionStorage();
 	const snapshots: AdvisorTranscriptCostFileSnapshot[] = [];
 	if (sessionFile?.endsWith(JSONL_SUFFIX)) {
 		const directory = sessionFile.slice(0, -JSONL_SUFFIX.length);
-		const dirents = await fs.readdir(directory, { withFileTypes: true }).catch(() => []);
-		for (const dirent of dirents) {
+		await storage.refresh?.();
+		let files: string[] = [];
+		try {
+			files = storage.listFilesSync(directory, "*.jsonl");
+		} catch (err) {
+			logger.debug("advisor transcript listing failed", { err: String(err) });
+		}
+		for (const file of files) {
 			if (options.shouldContinue?.() === false) break;
-			if (!dirent.isFile() || !isAdvisorTranscriptName(dirent.name)) continue;
-			const file = path.join(directory, dirent.name);
+			const name = path.basename(file);
+			if (!isAdvisorTranscriptName(name)) continue;
 			try {
 				snapshots.push({
 					file,
 					slug:
-						dirent.name === ADVISOR_TRANSCRIPT_FILENAME
+						name === ADVISOR_TRANSCRIPT_FILENAME
 							? ""
-							: dirent.name.slice(`${ADVISOR_TRANSCRIPT_STEM}.`.length, -JSONL_SUFFIX.length),
-					maxBytes: (await fs.stat(file)).size,
+							: name.slice(`${ADVISOR_TRANSCRIPT_STEM}.`.length, -JSONL_SUFFIX.length),
+					maxBytes: storage.statSync(file).size,
 				});
 			} catch {}
 		}
@@ -82,32 +91,38 @@ export async function loadAdvisorTranscriptCosts(
 		const providers = new Set<string>();
 		let validHeader: boolean | undefined;
 		try {
-			await visitEntriesFromFileStream(
-				snapshot.file,
-				entry => {
-					const isObject = typeof entry === "object" && entry !== null;
-					if (validHeader === undefined) {
-						validHeader = isObject && entry.type === "session" && typeof entry.id === "string";
-						return;
-					}
-					// A syntactically valid but non-object entry (e.g. a bare
-					// `null` line) must cost only itself, not crash entry.type
-					// access and discard everything accumulated for this transcript.
-					if (!validHeader || !isObject || entry.type !== "message") return;
-					const message = entry.message;
-					if (!message || typeof message !== "object" || message.role !== "assistant") return;
-					// One malformed usage block must cost that entry only, not the
-					// whole transcript's total.
-					const total_ = message.usage?.cost?.total;
-					if (typeof total_ === "number" && Number.isFinite(total_)) {
-						total += total_;
-						if (total_ > 0 && typeof message.provider === "string" && message.provider) {
-							providers.add(message.provider);
+			// A full rewrite between two chunks fails the read: read it again from its start.
+			await retryRacedRead(() => {
+				total = 0;
+				providers.clear();
+				validHeader = undefined;
+				return visitEntriesFromFileStream(
+					snapshot.file,
+					entry => {
+						const isObject = typeof entry === "object" && entry !== null;
+						if (validHeader === undefined) {
+							validHeader = isObject && entry.type === "session" && typeof entry.id === "string";
+							return;
 						}
-					}
-				},
-				{ maxBytes: snapshot.maxBytes, shouldContinue: options.shouldContinue },
-			);
+						// A syntactically valid but non-object entry (e.g. a bare
+						// `null` line) must cost only itself, not crash entry.type
+						// access and discard everything accumulated for this transcript.
+						if (!validHeader || !isObject || entry.type !== "message") return;
+						const message = entry.message;
+						if (!message || typeof message !== "object" || message.role !== "assistant") return;
+						// One malformed usage block must cost that entry only, not the
+						// whole transcript's total.
+						const total_ = message.usage?.cost?.total;
+						if (typeof total_ === "number" && Number.isFinite(total_)) {
+							total += total_;
+							if (total_ > 0 && typeof message.provider === "string" && message.provider) {
+								providers.add(message.provider);
+							}
+						}
+					},
+					{ maxBytes: snapshot.maxBytes, shouldContinue: options.shouldContinue, storage },
+				);
+			});
 		} catch (err) {
 			logger.debug("advisor transcript cost read failed", { file: path.basename(snapshot.file), err: String(err) });
 			continue;

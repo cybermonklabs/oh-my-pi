@@ -10,6 +10,7 @@
  */
 import type { ChildSpawn, ManagedChild, ManagedChildState } from "../../daemon/module";
 import type { MCPDiscoverResult, MCPSubscriptionFilter } from "../protocol";
+import type { MCPRequestOptions } from "../types";
 import type { McpEra, McpServerSpec, McpUpstreamExit } from "./contract";
 
 /** A filesystem root a session exposes to servers. */
@@ -36,6 +37,8 @@ export interface McpPeerRequestOptions {
 	signal?: AbortSignal;
 	/** Receives the `params` of each `notifications/progress` for this request, minus the token. */
 	onProgress?: (progress: Record<string, unknown>) => void;
+	/** Asks the session the request is for; see {@link MCPRequestOptions.resumeCredentials}. */
+	resumeCredentials?: MCPRequestOptions["resumeCredentials"];
 }
 
 /** An open `subscriptions/listen` stream on a peer. */

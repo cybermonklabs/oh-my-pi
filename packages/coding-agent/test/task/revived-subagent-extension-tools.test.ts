@@ -1,13 +1,13 @@
 /**
  * A parked subagent is rebuilt on revival: its extensions are bound again and see `session_start`,
- * but its turns are agent-initiated (IRC wakes), which skip `before_agent_start`. A tool an extension
- * registers from that hook must still reach the revived session's first request.
+ * but its turns are agent-initiated (IRC wakes), which fire `before_agent_start` only as a wake. A tool
+ * an extension registers from that hook must still reach the revived session's first request.
  */
 import { expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import type { ExtensionFactory, PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -108,14 +108,17 @@ async function spawnAndPark() {
 		},
 	});
 	const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
+	const catalogAll = modelRegistry.getAll.bind(modelRegistry);
 	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [mock, ...catalogAvailable(kind)]);
+	vi.spyOn(modelRegistry, "getAll").mockImplementation(() => [mock, ...catalogAll()]);
 	const settings = quietWorkerSettings({
+		"task.agentIdleTtlMs": 0,
 		"async.enabled": false,
 		"todo.enabled": false,
 		modelRoles: { default: "mock/mock-model" },
 	});
-	const preparedExtensions = [
-		{ path: "<inline-0>", resolvedPath: "<inline-0>", factory: registersAtFirstTurn, error: null },
+	const preparedExtensions: PreparedExtension[] = [
+		{ path: "<inline-0>", scope: "inline", resolvedPath: "<inline-0>", factory: registersAtFirstTurn, error: null },
 	];
 	try {
 		const result = await runSubprocess({
@@ -197,8 +200,8 @@ it("warm-revives with the tools an extension registered at its first turn", asyn
 		expect(wake.tools).toEqual(run.parked.tools);
 		expect(wake.systemPrompt).toEqual(run.parked.systemPrompt);
 		expect(lateToolOutput(revived)).toBe("late_tool ok");
-		// The spawn's prompt, then the revive's replay; the wake turn fires none.
-		expect(turnStartReasons).toEqual(["prompt", "revive"]);
+		// The spawn's prompt, the revive's replay, then the wake turn's preparation.
+		expect(turnStartReasons).toEqual(["prompt", "revive", "wake"]);
 	} finally {
 		run.close();
 	}

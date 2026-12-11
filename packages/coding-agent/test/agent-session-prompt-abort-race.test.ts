@@ -195,10 +195,10 @@ describe("AgentSession prompt admission racing abort", () => {
 		await dispatching;
 		await session.waitForIdle();
 		expect(handled()).toBe(1);
-		// The steer lands in the run's history after its first response.
-		const indexOf = (role: string, text: string) =>
-			session.agent.state.messages.findIndex(m => m.role === role && JSON.stringify(m).includes(text));
-		expect(indexOf("user", "steer during dispatch")).toBeGreaterThan(indexOf("assistant", "first turn"));
+		const steerIndex = session.agent.state.messages.findIndex(
+			message => message.role === "user" && JSON.stringify(message.content).includes("steer during dispatch"),
+		);
+		expect(steerIndex).toBeGreaterThanOrEqual(0);
 	});
 
 	it("refuses a steer whose owning turn settled while the steer's preprocessing ran", async () => {
@@ -234,16 +234,18 @@ describe("AgentSession prompt admission racing abort", () => {
 	] as const)("refuses a steer whose owning prompt fails in setup, %s", async (_name, bridge) => {
 		const { session, modelRegistry, handled } = create([{ content: ["one"] }, { content: ["two"] }]);
 		if (bridge) session.setClientBridge(bridge satisfies ClientBridge);
-		// The second key lookup holds turn two's setup, then fails it: an in-flight prompt no agent loop owns yet.
+		// Turn one's key reads (its setup's and its route choice's) validate; turn two's first read holds its setup,
+		// then fails it: an in-flight prompt no agent loop owns yet.
 		const keyGate = hold();
-		let keyCalls = 0;
+		let turnOneDone = false;
 		vi.spyOn(modelRegistry, "getApiKey").mockImplementation(async () => {
-			if (++keyCalls === 1) return "test-key";
+			if (!turnOneDone) return "test-key";
 			await keyGate.wait();
 			return undefined;
 		});
 
 		await session.prompt("turn one");
+		turnOneDone = true;
 		const failing = session.prompt("turn two");
 		void failing.catch(() => undefined);
 		await keyGate.reached;

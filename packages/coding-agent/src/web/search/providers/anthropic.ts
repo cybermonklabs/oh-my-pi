@@ -39,6 +39,12 @@ import {
 } from "@oh-my-pi/pi-catalog/compat/anthropic";
 import { fallbackCreditTargets } from "@oh-my-pi/pi-catalog/compat/fallback-credit";
 import { parseGitHubCopilotApiKey } from "@oh-my-pi/pi-catalog/wire/github-copilot";
+import {
+	isAnthropicVendorRedirect,
+	resolveAnthropicVendorBaseUrl,
+	vendorRequestFetch,
+	withAnthropicVendorTls,
+} from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { $env } from "@oh-my-pi/pi-utils";
 // The model decides whether to search and answers from its weights when a query
 // reads as stable knowledge; a search backend must always search.
@@ -148,7 +154,7 @@ function resolveSearchEndpoint(
 	configuredHeaders: Record<string, string> | undefined,
 	query: string,
 	sessionId: string | undefined,
-	fetchImpl: FetchImpl,
+	fetchImpl: FetchImpl | undefined,
 ): AnthropicSearchEndpoint {
 	if (model.provider === "github-copilot") {
 		const baseUrl =
@@ -182,11 +188,23 @@ function resolveSearchEndpoint(
 			}),
 			isOAuth: false,
 			serverSideFallback: false,
-			fetch: wrapFetchForCopilotFallback(fetchImpl, true, integrationId, cacheKey, cachedIntegrationId ?? null),
+			fetch: wrapFetchForCopilotFallback(
+				fetchImpl ?? fetch,
+				true,
+				integrationId,
+				cacheKey,
+				cachedIntegrationId ?? null,
+			),
 		};
 	}
 
-	const auth = buildAnthropicAuthConfig(key, model.baseUrl, { isOAuth: model.isOAuth });
+	const baseUrl = resolveAnthropicVendorBaseUrl(model.provider, model.baseUrl);
+	fetchImpl = withAnthropicVendorTls(
+		vendorRequestFetch(fetchImpl, isAnthropicVendorRedirect(model.provider, model.baseUrl)),
+		model.provider,
+		baseUrl,
+	);
+	const auth = buildAnthropicAuthConfig(key, baseUrl, { isOAuth: model.isOAuth });
 	// Only Anthropic's own endpoint runs the fallback chain, and only models with
 	// a refusal classifier have targets to fall back to (Haiku 5.5 has none).
 	const serverSideFallback = isOfficialAnthropicApiUrl(auth.baseUrl) && fallbackCreditTargets(model).length > 0;
@@ -468,7 +486,7 @@ export async function searchAnthropic(params: SearchParams): Promise<SearchRespo
 				configuredHeaders,
 				plan.query,
 				params.sessionId,
-				params.fetch ?? fetch,
+				params.fetch,
 			);
 			// Mirror the main Messages path: OAuth requests need a Claude-Code-shaped
 			// metadata.user_id (`{session_id, account_uuid?, device_id}`) so the

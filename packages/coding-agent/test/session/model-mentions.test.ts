@@ -169,7 +169,13 @@ describe("model mentions", () => {
 	test("a canceled RPC skill never authorizes its tagged model", async () => {
 		const skill = await createTaggedSkill();
 		const { agentSession } = createSession([], { skills: [skill], skillsSettings: { enableSkillCommands: true } });
-		const state = { isStreaming: false, hasAdmittedSubmission: false, queuedMessageCount: 0, isRunActive: false };
+		const state = {
+			isStreaming: false,
+			hasAdmittedSubmission: false,
+			queuedMessageCount: 0,
+			isRunActive: false,
+			wakeSources: undefined,
+		};
 		const results = new RpcPromptResults(state, () => {});
 		const outcome = await dispatchRpcSkillPrompt({
 			ticket: results.begin("cancelled-skill"),

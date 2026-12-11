@@ -1,10 +1,12 @@
+import type * as nodeFs from "node:fs";
+
 export interface EmbeddedAddonFile {
 	/** Basename of the extracted `.node` file. */
 	filename: string;
 	/** Decompressed addon size in bytes. */
 	size: number;
-	/** Build-time xxHash64 (hex) of the decompressed addon; names its extraction directory (`embedded-<hash>/`). */
-	hash: string;
+	/** SHA-256 of the decompressed addon; identifies its `embedded-<sha256>/` path. */
+	sha256: string;
 	/** Embedded zstd frame holding the addon bytes. */
 	zstdPath: string;
 }
@@ -23,8 +25,6 @@ export interface DetectCompiledBinaryInput {
 }
 
 export function detectCompiledBinary(input: DetectCompiledBinaryInput): boolean;
-
-
 export interface ShouldStageNodeModulesAddonInput {
 	platform: NodeJS.Platform | string;
 	isCompiledBinary: boolean;
@@ -54,15 +54,32 @@ export interface InitLoaderContextOverrides {
 	leafPackageDir?: string | null;
 }
 
+/**
+ * The addons a native leaf package records in its package.json (`nativeAddons`), written
+ * when the package is built by `scripts/gen-npm-packages.ts`.
+ */
+export interface PackageAddons {
+	/** SHA-256 over every file's name and `sha256`, hex; names the staging directory. */
+	digest: string;
+	files: { filename: string; size: number; sha256: string }[];
+}
+
 export interface NativeLoaderContext {
 	platformTag: string;
 	packageVersion: string;
 	nativeDir: string;
 	leafPackageDir: string | null;
+	/**
+	 * `<nativesDir>/<version>`, with each compiled build isolated below it in
+	 * `embedded-<sha256>/`; Windows packages stage in `<version>-<leaf digest prefix>`.
+	 */
 	versionedDir: string;
 	isCompiledBinary: boolean;
+	/** A Windows `node_modules` install whose leaf package records its addons. */
 	stageFromNodeModules: boolean;
 	addonFilename: string;
+	/** The leaf's build-time addon records, or null when nothing is staged. */
+	stagedAddons: PackageAddons | null;
 	candidates: string[];
 	isWorkspaceLoad: boolean;
 	nativesDir: string;
@@ -85,14 +102,19 @@ export type NativeCacheInUse = (dir: string) => boolean;
 
 export interface CleanupStaleNativeVersionsInput {
 	nativesDir: string;
-	currentVersion: string;
+	/** This process's version or leaf-build directory; never removed. */
+	currentDir: string;
 	inUse?: NativeCacheInUse;
 }
 
-/** Reclaims idle older releases' cache directories; returns the directories removed. */
+/** Reclaim cache directories idle for a day and not held by a running process. */
 export function cleanupStaleNativeVersions(input: CleanupStaleNativeVersionsInput): string[];
 
+/** Create an addon cache directory and mark it used now. */
 export function prepareNativeVersionDir(versionedDir: string): void;
+
+/** Replace cache file calls in this module instance only; undefined restores node:fs. */
+export function __setAddonFileIoForTests(replacement: Partial<typeof nodeFs> | undefined): void;
 
 export interface ExtractEmbeddedAddonInput {
 	file: EmbeddedAddonFile;
@@ -100,22 +122,26 @@ export interface ExtractEmbeddedAddonInput {
 }
 
 /**
- * Decompress the manifest addon to its `embedded-<hash>/<filename>` path unless that build is already there; returns the path written, or null when nothing was written.
- * Creates and touches `targetDir` and the `embedded-<hash>` directory first; failing that (read-only or foreign-owned directory) throws only if the addon is missing.
+ * Verify and durably publish one addon to its `embedded-<sha256>/<filename>`
+ * path. A complete cached copy remains usable on a read-only cache.
+ * Returns the path written, or null when an existing copy was reused.
  */
 export function extractEmbeddedAddon(input: ExtractEmbeddedAddonInput): string | null;
 
-/** Where `extractEmbeddedAddon` puts `file`: `<targetDir>/embedded-<hash>/<filename>`. */
+/** This build's isolated extraction path below targetDir. */
 export function embeddedAddonPath(targetDir: string, file: EmbeddedAddonFile): string;
+
+/** Verify and durably stage the leaf addon; append failures to errors. */
+export function maybeStageNodeModulesAddon(ctx: NativeLoaderContext, errors: string[]): string | null;
 
 export interface PruneStaleEmbeddedAddonsInput {
 	targetDir: string;
-	/** Hash of the running binary's addon, whose directory is kept. */
+	/** SHA-256 of the current addon, whose directory is kept. */
 	keepHash: string;
 	inUse?: NativeCacheInUse;
 }
 
-/** Reclaims idle sibling builds' `embedded-<hash>` directories; returns the directories removed. */
+/** Reclaim other builds' embedded directories idle for a day and not in use. */
 export function pruneStaleEmbeddedAddons(input: PruneStaleEmbeddedAddonsInput): string[];
 
 export interface ResolveRuntimeCandidatesInput {
@@ -150,9 +176,32 @@ export interface NativeAddonStatus {
 	version: string | null;
 	/** `package.json#version` of the loader that loaded it. */
 	packageVersion: string;
-	/** True when the addon carries a different release than this package. */
+	/**
+	 * True when the addon carries a different release than this package, or (on a workspace
+	 * load) {@link NativeAddonStatus.builtFromOtherSources}.
+	 */
 	stale: boolean;
+	/**
+	 * True on a workspace load whose addon, of this release, was built from Rust sources other
+	 * than the checkout's, as the build's `<addon>.sources.json` record shows. False without a
+	 * record, and on every other load.
+	 */
+	builtFromOtherSources: boolean;
 }
+
+export interface DescribeLoadedAddonContext {
+	packageVersion: string;
+	isWorkspaceLoad: boolean;
+	/** `<checkout>/packages/natives/native` on a workspace load. */
+	nativeDir: string;
+}
+
+/** The identity `loadNative()` records for the addon it loaded from `candidate`. */
+export function describeLoadedAddon(
+	bindings: Record<string, unknown>,
+	candidate: string,
+	ctx: DescribeLoadedAddonContext,
+): NativeAddonStatus;
 
 /** The addon behind this process's exports; `null` before a successful load. */
 export function nativeAddonStatus(): NativeAddonStatus | null;
@@ -178,10 +227,18 @@ export function missingNativeClass(
 /** Actionable text for {@link missingNativeExport}. */
 export function missingNativeExportMessage(symbolName: string, addon?: NativeAddonStatus | null): string;
 
-/**
- * Open one `.node` addon with `process.dlopen` and return its exports, as
- * `require` does; unlike Bun's `require`, it loads from a path that holds `?`.
- */
+/** Workspace-addon provenance notice, including its sources record when available. */
+export function staleWorkspaceAddonNotice(addon: NativeAddonStatus): string;
+
+/** Report a stale workspace addon once, on the main thread only. */
+export function reportStaleWorkspaceAddon(
+	ctx: { isWorkspaceLoad: boolean },
+	addon: NativeAddonStatus,
+	deps?: { write?: (text: string) => void; state?: { reported: boolean } },
+): boolean;
+
+/** Open a path verbatim with process.dlopen, reusing that path's exports. */
 export function openNativeAddon(candidate: string): Record<string, unknown>;
 
+/** Load the addon, restoring this build's cache once if cleanup claimed it during startup. */
 export function loadNative(): Record<string, unknown>;

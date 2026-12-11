@@ -35,7 +35,7 @@ defineRolePainter("card", "omp.app.live", (node, cx): Block => {
 	const theme = cx.theme;
 	const facts = (node.props() as { term?: LiveCardTerm }).term;
 	const phase = (facts?.phase ?? "connecting") as LivePhase;
-	const frame = facts?.frame ?? 0;
+	const frame = cx.reduceMotion ? 0 : (facts?.frame ?? 0);
 	const width = Math.max(2, cx.width);
 	const round = width >= 4;
 	const inner = round ? width - 4 : width - 2;

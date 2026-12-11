@@ -49,6 +49,13 @@ Scope fake timers to the deadline a test exercises, then restore real timers
 before real socket listeners are started. Bun's mocked clock can defer
 `server.listen` callbacks, leaving registry publication and teardown waiting.
 
+Tests with fake kernels should stub `Settings.init()` per test with `Settings.isolated()`,
+then restore the spy in `afterEach`, rather than running first-use `agent.db` migrations.
+For SQLite fixtures needed only as input files, build the schema and rows in memory and
+serialize them into the test's temporary directory. Keep the file opens, migrations,
+and close/reopen checks under test real; fixture setup should not spend its budget on
+SQLite durability syncs.
+
 Tests that call `setAgentDir()` or `setProfile()` must save the whole resolver
 state with `__saveDirsForTests()` from `@oh-my-pi/pi-utils` and call the function
 it returns afterwards. Restoring `PI_CODING_AGENT_DIR`, `OMP_PROFILE` and

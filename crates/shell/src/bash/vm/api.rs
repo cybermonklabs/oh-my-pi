@@ -17,7 +17,7 @@ use crate::bash::{
 	event::{CustomEvent, EventData},
 	host::Lineage,
 	ids::{CallId, RunId},
-	store::{Attrs, OptId, StateStore, VarValue},
+	store::{Attrs, Key, OptId, Record, StateStore, VarValue},
 };
 
 /// Access to the calling virtual process during a host callout
@@ -69,10 +69,41 @@ impl ShellApi<'_, '_> {
 		self.io(|cx| h.poll_read(cx, buf))
 	}
 
-	/// Write to fd `fd` of the calling vproc (possibly partially).
+	/// Write to fd `fd` of the calling vproc (possibly partially). A chunk a
+	/// writer thread takes reports no error here: use [`Self::write_marked`]
+	/// and [`Self::settle_marked`] to get it.
 	pub fn write(&mut self, fd: i32, bytes: &[u8]) -> IoPoll<usize> {
 		let h = self.vproc().fds.handle(fd);
 		self.io(|cx| h.poll_write(cx, bytes))
+	}
+
+	/// Ready once what fd `fd` of the calling vproc took is out
+	/// ([`crate::bash::File::poll_settle`]): a tool settles its output
+	/// before it ends, so what runs next comes after it.
+	pub fn settle(&mut self, fd: i32) -> IoPoll<()> {
+		let h = self.vproc().fds.handle(fd);
+		self.io(|cx| h.poll_settle(cx))
+	}
+
+	/// [`Self::write`], with the [`Mark`](crate::bash::Mark) of the chunk a
+	/// writer thread took (`None` when it wrote as it took): settle it with
+	/// [`Self::settle_marked`] to get that chunk's error
+	/// ([`crate::bash::File::poll_write_marked`]).
+	pub fn write_marked(
+		&mut self,
+		fd: i32,
+		bytes: &[u8],
+	) -> IoPoll<(usize, Option<crate::bash::Mark>)> {
+		let h = self.vproc().fds.handle(fd);
+		self.io(|cx| h.poll_write_marked(cx, bytes))
+	}
+
+	/// Ready once the chunks of `marks`, which fd `fd` of the calling vproc
+	/// took, are out, with the first of their errors
+	/// ([`crate::bash::File::poll_settle_marked`]).
+	pub fn settle_marked(&mut self, fd: i32, marks: &[crate::bash::Mark]) -> IoPoll<()> {
+		let h = self.vproc().fds.handle(fd);
+		self.io(|cx| h.poll_settle_marked(cx, marks))
 	}
 
 	/// A variable as the calling vproc sees it. A store failure reads as
@@ -84,6 +115,20 @@ impl ShellApi<'_, '_> {
 			Err(err) => {
 				k.fail(err);
 				None
+			},
+		}
+	}
+
+	/// Whether the calling vproc sees a shell function named `name` (its
+	/// own or one it inherits; not one a callout hides). A store failure
+	/// reads as none and abandons the running scripts at the next step.
+	pub fn has_function(&mut self, name: &BStr) -> bool {
+		let k = &mut self.shell.k;
+		match state::record(self.cx.store, &self.shell.procs[self.vp], Key::Func(name)) {
+			Ok(found) => matches!(found, Some(Record::Func { .. })),
+			Err(err) => {
+				k.fail(err);
+				false
 			},
 		}
 	}
@@ -150,8 +195,10 @@ impl ShellApi<'_, '_> {
 	/// Run `script` in a new subshell of the calling vproc (for callouts
 	/// such as `xargs` or `find -exec`); `script.vproc` only selects the
 	/// stdio. The run reports `Done` like any other. A `Subshell` event on
-	/// the calling command links the child before its `RunStart`.
-	pub fn run_subshell(&mut self, script: Script) -> RunId {
+	/// the calling command links the child before its `RunStart`. `None`: no
+	/// vpid is left ([`Vpid::CEILING`](crate::bash::ids::Vpid::CEILING)),
+	/// nothing started; the tool fails as its fork would.
+	pub fn run_subshell(&mut self, script: Script) -> Option<RunId> {
 		self.submit_subshell(script, None)
 	}
 
@@ -163,7 +210,10 @@ impl ShellApi<'_, '_> {
 	/// of a tree it runs in) reaches the tree too, as a signal to a process
 	/// reaches what it `exec`s or forwards to. A detached lineage stays
 	/// detached in every descendant, whatever `lineage` says.
-	pub fn run_subshell_in(&mut self, script: Script, mut lineage: Lineage) -> RunId {
+	pub fn run_subshell_in(&mut self, script: Script, mut lineage: Lineage) -> Option<RunId> {
+		if self.shell.k.vpids_left() == 0 {
+			return None;
+		}
 		let caller = self.vproc();
 		lineage.detached |= caller.lineage.detached;
 		if lineage.label != 0 {
@@ -175,7 +225,10 @@ impl ShellApi<'_, '_> {
 		self.submit_subshell(script, Some(lineage))
 	}
 
-	fn submit_subshell(&mut self, mut script: Script, lineage: Option<Lineage>) -> RunId {
+	fn submit_subshell(&mut self, mut script: Script, lineage: Option<Lineage>) -> Option<RunId> {
+		if self.shell.k.vpids_left() == 0 {
+			return None;
+		}
 		if matches!(script.vproc, VprocSel::Root) {
 			script.vproc = VprocSel::NewSubshell;
 		}
@@ -183,13 +236,12 @@ impl ShellApi<'_, '_> {
 		let run = self
 			.shell
 			.submit_from(self.vp, script, Some(store), lineage);
-		let child = self
-			.shell
-			.k
-			.spawned
-			.last()
-			.expect("submitted subshell")
-			.vpid;
+		let child = self.shell.k.spawned.last_mut().expect("submitted subshell");
+		// It stands for the external program the callout runs.
+		if let Some(run) = child.runs.back_mut() {
+			run.callout = true;
+		}
+		let child = child.vpid;
 		let vp = &self.shell.procs[self.vp];
 		let node = vp
 			.frames
@@ -200,7 +252,7 @@ impl ShellApi<'_, '_> {
 			.shell
 			.k
 			.emit_op(self.cx, vp, node, EventData::Subshell { child, script_file: false });
-		run
+		Some(run)
 	}
 
 	/// [`Self::run_subshell_in`] for a callout that stands for the command
@@ -211,8 +263,8 @@ impl ShellApi<'_, '_> {
 	/// program's OS pid, as for `cmd &`. Called while the host handles the
 	/// [`Step::Call`](super::Step::Call), before it steps the shell again
 	/// (later, the job already settled on its virtual pid).
-	pub fn exec_subshell_in(&mut self, script: Script, lineage: Lineage) -> RunId {
-		let run = self.run_subshell_in(script, lineage);
+	pub fn exec_subshell_in(&mut self, script: Script, lineage: Lineage) -> Option<RunId> {
+		let run = self.run_subshell_in(script, lineage)?;
 		let caller = self.vproc().vpid;
 		let child = self.shell.k.spawned.last().map(|p| p.vpid);
 		if let (Some(child), Some(bang)) = (
@@ -224,7 +276,7 @@ impl ShellApi<'_, '_> {
 			bang.vproc = child;
 			bang.stage = BangStage::Lone;
 		}
-		run
+		Some(run)
 	}
 
 	/// For a callout that runs its one command on a later turn: keeps the

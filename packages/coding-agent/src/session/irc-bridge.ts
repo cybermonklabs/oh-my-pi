@@ -1,9 +1,15 @@
-import type { Agent, AgentMessage } from "@oh-my-pi/pi-agent-core";
+import {
+	type Agent,
+	type AgentMessage,
+	ASIDE_MESSAGE_COMMIT,
+	ASIDE_MESSAGE_DISCARD,
+	type CommittableAsideMessage,
+} from "@oh-my-pi/pi-agent-core";
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import { type IrcMessage } from "../irc/irc-types";
 import parentIrcSteerTemplate from "../prompts/steering/parent-irc.md" with { type: "text" };
 import ircIncomingTemplate from "../prompts/system/irc-incoming.md" with { type: "text" };
-import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { AgentRegistry, agentHasAncestor, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { AgentSessionEvent } from "./agent-session-events";
 import { escapeHarnessTags } from "./harness-tags";
 import type { CustomMessage } from "./messages";
@@ -21,11 +27,21 @@ export interface IrcBridgeHost {
 }
 
 /** Every queued IRC record, by queue: what a session transition clears and a rollback restores. */
-interface PendingIrc {
+export interface IrcPendingSnapshot {
 	interrupts: AgentMessage[];
 	asides: AgentMessage[];
 	deferredWakes: AgentMessage[];
 	idleWakes: AgentMessage[];
+}
+
+/** Settle each record's delivery receipt once the record reaches the transcript. */
+export function commitRecordReceipts(records: readonly AgentMessage[]): void {
+	for (const record of records) (record as CommittableAsideMessage)[ASIDE_MESSAGE_COMMIT]?.();
+}
+
+/** Discard each record's delivery receipt when the record will never reach the transcript. */
+export function discardRecordReceipts(records: readonly AgentMessage[], error: Error): void {
+	for (const record of records) (record as CommittableAsideMessage)[ASIDE_MESSAGE_DISCARD]?.(error);
 }
 
 /** Owns incoming IRC queues and the session's non-interrupting aside queue. */
@@ -94,6 +110,11 @@ export class IrcBridge {
 		return this.hasWakeable() || this.#deferredWakes.length > 0;
 	}
 
+	/** Whether a record eligible to wake the current run satisfies `predicate`; parked wakes belong to a later run. */
+	someWakeable(predicate: (record: AgentMessage) => boolean): boolean {
+		return this.#interrupts.some(predicate) || this.#asides.some(predicate) || this.#idleWakes.some(predicate);
+	}
+
 	/** Whether an IRC message from `from` is still queued for a turn yet to run. */
 	hasQueuedFrom(from: string): boolean {
 		return [this.#interrupts, this.#asides, this.#deferredWakes, this.#idleWakes].some(queue =>
@@ -156,7 +177,7 @@ export class IrcBridge {
 	 *  contract clear could wake the new transcript with a peer message belonging to the
 	 *  previous session; idle wakes likewise. Pass the snapshot to `restorePending` to undo
 	 *  the clear if the transition is rolled back. */
-	clearPending(): PendingIrc {
+	clearPending(): IrcPendingSnapshot {
 		const snapshot = {
 			interrupts: this.#interrupts,
 			asides: this.#asides,
@@ -175,7 +196,7 @@ export class IrcBridge {
 	 *  the rolled-back switch's async load/hooks were still running) instead of overwriting it, so
 	 *  those newly arrived records aren't silently discarded — snapshot records precede them since
 	 *  they arrived first. */
-	restorePending(snapshot: PendingIrc): void {
+	restorePending(snapshot: IrcPendingSnapshot): void {
 		this.#interrupts = [...snapshot.interrupts, ...this.#interrupts];
 		this.#asides = [...snapshot.asides, ...this.#asides];
 		this.#deferredWakes = [...snapshot.deferredWakes, ...this.#deferredWakes];
@@ -226,19 +247,7 @@ export class IrcBridge {
 		// own descendants, whose questions it must see in-run. Anyone else's
 		// message, or a broadcast leg, gets a turn of its own: a broadcast asks
 		// everyone, so answering it must never replace a finished report.
-		let fromDescendant = false;
-		const seen = new Set<string>();
-		for (
-			let id = registry.get(msg.from)?.parentId;
-			id !== undefined && !seen.has(id);
-			id = registry.get(id)?.parentId
-		) {
-			if (id === msg.to) {
-				fromDescendant = true;
-				break;
-			}
-			seen.add(id);
-		}
+		const fromDescendant = agentHasAncestor(registry, registry.get(msg.from), msg.to);
 		// The recipient's ancestor: its parent, grandparent, and so on. The main
 		// agent is the only broadcaster and every subagent descends from it, so a
 		// broadcast leg from it interrupts a busy descendant (ending its `wait`)
@@ -322,13 +331,7 @@ export class IrcBridge {
 		}
 		if (this.#host.planModeEnabled()) {
 			this.#host.agent.appendMessage(record);
-			this.#host.sessionManager.appendCustomMessageEntry(
-				record.customType,
-				record.content,
-				record.display,
-				record.details,
-				record.attribution ?? "agent",
-			);
+			this.#host.sessionManager.appendCustomMessage(record);
 			return "injected";
 		}
 		this.#host.wakeForIrc([record]);
@@ -345,6 +348,7 @@ export class IrcBridge {
 		for (const record of [...this.drainPending(), ...this.drainIdleWakes()]) {
 			this.#host.agent.emitExternalEvent({ type: "message_start", message: record });
 			this.#host.agent.emitExternalEvent({ type: "message_end", message: record });
+			commitRecordReceipts([record]);
 		}
 	}
 }

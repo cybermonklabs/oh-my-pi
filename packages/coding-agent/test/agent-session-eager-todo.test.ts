@@ -129,6 +129,9 @@ describe("AgentSession eager todo enforcement", () => {
 
 	beforeEach(() => {
 		delete Bun.env.PI_NO_TITLE;
+		// The host flag is process-wide and another file in the same process may have left it set,
+		// so every case starts on a headless host; the interactive cases opt in themselves.
+		setInteractiveHost(false);
 	});
 
 	afterEach(async () => {
@@ -254,7 +257,7 @@ describe("AgentSession eager todo enforcement", () => {
 
 	it.each([
 		["the current title is user-authored", { "title.refreshOnReplan": true }, {}, "user", false],
-		// #5910: a headless subagent has no operator-visible title (isInteractiveHost() is false under bun test).
+		// #5910: a headless subagent has no operator-visible title (the beforeEach pins a headless host).
 		["the session is a headless subagent", { "title.refreshOnReplan": true }, { agentKind: "sub" }, "auto", false],
 		["title refresh on replan is disabled", {}, {}, "auto", false],
 		["automatic titles are disabled", { "title.refreshOnReplan": true }, {}, "auto", true],

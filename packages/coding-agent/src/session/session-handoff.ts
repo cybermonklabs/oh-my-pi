@@ -40,9 +40,11 @@ function throwIfHandoffTimedOut(deadline: AbortSignal | undefined, timeoutSecond
 	}
 }
 
-/** Request snapshot and cancellation owned by the compaction pass. */
+/**
+ * Request snapshot and cancellation owned by the compaction pass. The document's model is the route
+ * {@link SessionHandoffHost.chooseSideRoute} chooses from the requested model.
+ */
 export interface HandoffGenerationOptions {
-	model: Model;
 	signal: AbortSignal;
 	messages?: readonly AgentMessage[];
 	autoTriggered?: boolean;
@@ -57,6 +59,13 @@ export interface SessionHandoffHost {
 	settings: Settings;
 	modelRegistry: ModelRegistry;
 	sideStreamFn: StreamFn;
+	/**
+	 * The route a side request of the session's conversation goes to: the router's choice from the session's
+	 * requested model (not the route that served the last run), made before the request is built (it waits within
+	 * `retry.maxDelayMs`; past it, a `ModelCooldownError`). It throws, and nothing is sent, when no route can serve
+	 * and the requested model lacks more than a key (the turn's own tests pass it over).
+	 */
+	chooseSideRoute(signal?: AbortSignal): Promise<Model>;
 	obfuscator(): SecretObfuscator | undefined;
 	thinkingLevel(): ThinkingLevel | undefined;
 	sessionId(): string;
@@ -87,7 +96,7 @@ export class SessionHandoff {
 	 */
 	async generateDocument(
 		customInstructions: string | undefined,
-		{ model, signal: cancelSignal, messages, autoTriggered, onAttempt }: HandoffGenerationOptions,
+		{ signal: cancelSignal, messages, autoTriggered, onAttempt }: HandoffGenerationOptions,
 	): Promise<string | undefined> {
 		const timeoutSeconds = cfgCompactionHandoffTimeoutSeconds.get(this.#host.settings);
 		const deadline = timeoutSeconds > 0 ? AbortSignal.timeout(timeoutSeconds * 1000) : undefined;
@@ -96,6 +105,9 @@ export class SessionHandoff {
 		const signal = ptree.combineSignals(cancelSignal, deadline) ?? cancelSignal;
 		try {
 			throwIfHandoffAborted(cancelSignal);
+			// The handoff starts from the requested model, as the next run does, and is built for the route chosen
+			// for it before anything is built.
+			const model = await this.#host.chooseSideRoute(signal);
 
 			// Build the handoff request through the SAME pipeline a live turn uses
 			// (`runEphemeralTurn` / `/btw` share it) so the oneshot reads the
@@ -134,7 +146,7 @@ export class SessionHandoff {
 			// prompt-specific hook state.
 			const handoffContext = await this.#host.agent.buildSideRequestContext(
 				handoffLlmMessages,
-				this.#host.baseSystemPrompt(),
+				{ model, systemPrompt: this.#host.baseSystemPrompt() },
 				signal,
 			);
 			const handoffStreamOptions = this.#host.prepareSimpleStreamOptions(

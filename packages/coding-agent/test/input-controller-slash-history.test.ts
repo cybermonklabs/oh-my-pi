@@ -54,6 +54,7 @@ describe("input controller — slash command history (#3148)", () => {
 		expect(t.session.prompt).toHaveBeenCalledWith("/id [Image #1]", {
 			images: [image],
 			richText: ["/id ", { type: "image", n: 1, link: "file:///draft.png" }],
+			origin: "outside",
 		});
 		expect(t.addToHistory.mock.calls.map(([text]) => text)).toContain("/id [Image #1]");
 		expect(t.onInput).not.toHaveBeenCalled();
@@ -93,6 +94,7 @@ describe("input controller — slash command history (#3148)", () => {
 		t.editor.setText(input);
 		await t.submit(input);
 		expect(t.session.followUp.mock.calls.map(call => call[0])).toEqual(queued);
+		expect(t.session.followUp.mock.calls.map(call => call[2]?.origin)).toEqual(queued.map(() => "outside"));
 		expect(t.addToHistory.mock.calls.map(([text]) => text)).toContain(input);
 		expect(t.ctx.showStatus).toHaveBeenCalledWith(status);
 	});
@@ -182,7 +184,10 @@ describe("input controller — bare slash commands opt-in", () => {
 	it("runs a bare extension command locally", async () => {
 		const t = makeCtx(false, [], { extensionRunner: ID_RUNNER });
 		await t.submit("id");
-		expect(t.session.prompt).toHaveBeenCalledWith("/id", expect.objectContaining({ images: undefined }));
+		expect(t.session.prompt).toHaveBeenCalledWith(
+			"/id",
+			expect.objectContaining({ images: undefined, origin: "outside" }),
+		);
 		expect(t.onInput).not.toHaveBeenCalled();
 	});
 

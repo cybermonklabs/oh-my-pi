@@ -24,8 +24,10 @@
  *   its lanes from main's, so every thread shares one state per account.
  */
 import { AuthStorage, type SessionRestrictionLease, type UsageProvider } from "@oh-my-pi/pi-ai";
+import { AuthBrokerRemovalNotRecordedError } from "@oh-my-pi/pi-ai/auth-broker/remote-store";
 import { getBundledProviders } from "@oh-my-pi/pi-catalog/models";
 import {
+	AccountPoolUnavailableError,
 	ApiKeyRequiredError,
 	AuthBrokerError,
 	AuthBrokerStreamUnsupportedError,
@@ -37,7 +39,7 @@ import {
 	OnPromptRequiredError,
 } from "@oh-my-pi/pi-ai/error";
 import { logger } from "@oh-my-pi/pi-utils";
-import { ModelRegistry } from "../../config/model-registry";
+import { ModelRegistry, permitsIdentityOrWarn } from "../../config/model-registry";
 import {
 	AnthropicSlowModeController,
 	type AnthropicSlowModeHookOptions,
@@ -271,6 +273,11 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 		},
 		"sessions.permits": (storage, provider, sessionId, credentialId) =>
 			storage.sessions.permits(provider, sessionId, credentialId),
+		// A worker's key retry asks once `sessions.permits` refused a disabled login. A main `SessionsApi`
+		// without `permitsIdentity` cannot place it in the session's pool: the answer is no, so the worker waits for
+		// no such login (fail closed), and the main thread's one warning per provider says why, as in-process.
+		"sessions.permitsIdentity": (storage, provider, sessionId, identityKey) =>
+			permitsIdentityOrWarn(storage.sessions, provider, sessionId, identityKey),
 		"sessions.release": (storage, provider, sessionId) => storage.sessions.release(provider, sessionId),
 
 		"usage.reports": (storage, options) =>
@@ -378,6 +385,10 @@ function serveModelRegistry(state: PeerAuthState): RpcServe<ModelRegistry, Model
 			};
 		},
 		invalidateCommandConfigs: (registry, provider) => registry.invalidateCommandConfigs(provider),
+		suppressSelector: (registry, selector, untilMs, cause, walkOnly) =>
+			registry.suppressSelector(selector, untilMs, cause, walkOnly),
+		clearSuppressedSelectors: registry => registry.clearSuppressedSelectors(),
+		commandKeyRetryAfterMs: (registry, provider) => registry.commandKeyRetryAfterMs(provider),
 		refresh: (registry, strategy, options) => registry.refresh(strategy, options),
 		refreshProvider: (registry, providerId, strategy, options) =>
 			registry.refreshProvider(providerId, strategy, options),
@@ -434,6 +445,13 @@ function registerAuthErrors(): void {
 	if (authErrorsRegistered) return;
 	authErrorsRegistered = true;
 	registerRpcError("MissingApiKeyError", message => new MissingApiKeyError(undefined, message));
+	registerRpcError("AccountPoolUnavailableError", message => {
+		// A worker's turn must read the pool error's own class: that is what makes its key
+		// failure retryable rather than the end of the turn.
+		const error = new AccountPoolUnavailableError("", undefined);
+		error.message = message;
+		return error;
+	});
 	registerRpcError("OAuthRefreshUnavailableError", message => {
 		const error = new OAuthRefreshUnavailableError("", undefined);
 		error.message = message;
@@ -450,6 +468,11 @@ function registerAuthErrors(): void {
 	registerRpcError("ConfigurationError", message => new ConfigurationError(message));
 	registerRpcError("AuthBrokerError", message => new AuthBrokerError(message));
 	registerRpcError("AuthBrokerStreamUnsupportedError", message => new AuthBrokerStreamUnsupportedError(message));
+	registerRpcError("AuthBrokerRemovalNotRecordedError", message => {
+		const error = new AuthBrokerRemovalNotRecordedError("", []);
+		error.message = message;
+		return error;
+	});
 }
 
 function isAuthServiceGlobals(

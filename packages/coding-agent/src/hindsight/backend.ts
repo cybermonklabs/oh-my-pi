@@ -8,16 +8,17 @@
  */
 
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { logger, prompt } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import type { MemoryBackend, MemoryBackendStartOptions, MemoryPromptPreparation } from "../memory-backend/types";
 import hindsightInstructions from "../prompts/system/hindsight-instructions.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
 import { shortenPath } from "../utils/render-utils";
 import { type BankScope, computeBankScope, type HindsightBankSet } from "./bank";
-import { createHindsightClient } from "./client";
+import { createHindsightClient, hindsightAccountToken, hindsightServer } from "./client";
 import { type HindsightConfig, isHindsightConfigured, loadHindsightConfig } from "./config";
 import { type HindsightMessage, hasSubstantiveContent } from "./content";
+import { sessionDisposalSignal } from "./session-lifetime";
 import { HindsightSessionState } from "./state";
 
 import { cfgMemoryBackend } from "../memory-backend/settings";
@@ -37,9 +38,10 @@ export const hindsightBackend: MemoryBackend = {
 		if (!sessionId) return;
 
 		// Subagents alias the parent's state so recall/retain/reflect tool calls
-		// persist to the same Hindsight bank. Auto-recall and auto-retain stay
-		// with the parent — running them per subagent would double-recall and
-		// pollute the bank with internal exploration transcripts.
+		// persist to the same Hindsight bank. First-turn recall and auto-retain
+		// stay with the parent — running them per subagent would double-recall and
+		// pollute the bank with internal exploration transcripts. A subagent's
+		// compaction recall shares the parent's pause after a failed recall.
 		if (options.taskDepth > 0) {
 			const parent = options.parentHindsightSessionState;
 			if (!parent) return;
@@ -60,7 +62,7 @@ export const hindsightBackend: MemoryBackend = {
 					aliasOf: parent,
 				}),
 			);
-			// Aliases don't run auto-recall/auto-retain, so any pending retain
+			// Aliases run no first-turn recall and no auto-retain, so any pending retain
 			// queue belongs to the previous alias and is safe to drop after a
 			// best-effort flush (`flushRetainQueue` is no-op when empty).
 			await previous?.flushRetainQueue();
@@ -77,7 +79,7 @@ export const hindsightBackend: MemoryBackend = {
 		await installPrimaryState(session, settings, new Set());
 	},
 
-	async buildDeveloperInstructions(_agentDir, _cwd, settings, session): Promise<string | undefined> {
+	async buildDeveloperInstructions(_agentDir, _cwd, settings, session, options): Promise<string | undefined> {
 		const config = loadHindsightConfig(settings);
 		if (!isHindsightConfigured(config)) return undefined;
 
@@ -91,7 +93,7 @@ export const hindsightBackend: MemoryBackend = {
 		// anchored on curated knowledge.
 		const parts = [prompt.render(hindsightInstructions)];
 		if (mentalModelsSnippet) parts.push(mentalModelsSnippet);
-		if (recallSnippet) parts.push(recallSnippet);
+		if (recallSnippet && !options?.recallDelivered) parts.push(recallSnippet);
 		return parts.join("\n\n");
 	},
 
@@ -103,10 +105,14 @@ export const hindsightBackend: MemoryBackend = {
 		const state = session.getHindsightSessionState();
 		if (!state) return undefined;
 
-		const preparation = await state.beforeAgentStartPrompt(promptText, signal);
+		const preparation = state.hasRecalledForFirstTurn
+			? await state.beforeLateRecall(promptText, signal)
+			: await state.beforeAgentStartPrompt(promptText, signal);
 		if (!preparation) return undefined;
 		return {
 			context: preparation.context,
+			reused: preparation.reused,
+			hidden: preparation.hidden,
 			commit: () => session.getHindsightSessionState() === state && preparation.commit(),
 		};
 	},
@@ -308,7 +314,10 @@ async function installPrimaryState(
 	const config = loadHindsightConfig(settings);
 	if (!isHindsightConfigured(config)) return undefined;
 
-	const client = createHindsightClient(config);
+	// A request this client holds for `/pause` belongs to the session, not to
+	// this state: the bank outlives a rebuild, and a rebuild drains the retain
+	// queue first. Only the session going away ends the wait.
+	const client = createHindsightClient(config, sessionDisposalSignal(session));
 	const scope = computeBankScope(config, session.sessionManager.getCwd());
 
 	// Cleanup any stale state for this session (defensive — prevents leaks
@@ -356,7 +365,10 @@ async function installPrimaryState(
 	// Kick off mental-model bootstrap. Resolves asynchronously; the first
 	// turn races and is covered in `beforeAgentStartPrompt` via
 	// `mentalModelsLoadPromise`. Subsequent turns see the populated cache
-	// because `runMentalModelLoad` calls `refreshBaseSystemPrompt`.
+	// because `runMentalModelLoad` calls `refreshBaseSystemPrompt`; while the
+	// switch or edit that installed this state is held on a bound prompt, or a
+	// resumed process still sends the transcript's stored prompt, that rebuild
+	// joins the withheld change and goes out with it.
 	if (config.mentalModelsEnabled) {
 		state.mentalModelsLoadPromise = state.runMentalModelLoad(scope).catch(err => {
 			logger.debug("Hindsight: mental-model bootstrap failed", { bankId: state.bankId, error: String(err) });
@@ -402,13 +414,14 @@ async function reconcilePrimaryState(session: AgentSession): Promise<boolean> {
 	// A confirmed bank includes its mission metadata, not just its server/id.
 	// Reuse confirmations only while the effective PUT payload is unchanged.
 	const sameBankConfig =
-		current.config.hindsightApiUrl === config.hindsightApiUrl &&
+		hindsightServer(current.config) === hindsightServer(config) &&
 		current.config.bankMission.trim() === config.bankMission.trim() &&
 		(current.config.retainMission?.trim() || "") === (config.retainMission?.trim() || "");
 	const state = await installPrimaryState(session, settings, sameBankConfig ? current.banksSet : new Set());
 	if (!state) return false;
-	// A destination with no recall injection must not reuse the source bank's prompt.
-	await session.refreshBaseSystemPrompt();
+	// The fresh state recalls afresh at the next turn: the old state's recall goes out in no later request, and a
+	// destination with no recall injection must not reuse the source bank's prompt.
+	await session.withdrawMemoryRecall();
 	return true;
 }
 
@@ -416,18 +429,34 @@ async function reconcilePrimaryState(session: AgentSession): Promise<boolean> {
  * Structural compare of two resolved Hindsight configs. Both sides come from
  * `loadHindsightConfig`, so iterating one side's keys covers the whole shape
  * and a newly added config field is picked up without touching this compare.
+ * The server and token compare as the client reaches the server and as the
+ * recall scope names the account ({@link hindsightServer},
+ * {@link hindsightAccountToken}).
  */
 function hindsightConfigsEqual(a: HindsightConfig, b: HindsightConfig): boolean {
+	if (hindsightServer(a) !== hindsightServer(b) || hindsightAccountToken(a) !== hindsightAccountToken(b)) return false;
 	for (const key of Object.keys(a) as (keyof HindsightConfig)[]) {
+		if (key === "hindsightApiUrl" || key === "hindsightApiToken") continue;
 		const left = a[key];
 		const right = b[key];
 		if (Array.isArray(left) || Array.isArray(right)) {
 			if (!Array.isArray(left) || !Array.isArray(right) || !stringArraysEqual(left, right)) return false;
 			continue;
 		}
+		if (isRecord(left) || isRecord(right)) {
+			if (!isRecord(left) || !isRecord(right) || !recordsEqual(left, right)) return false;
+			continue;
+		}
 		if (left !== right) return false;
 	}
 	return true;
+}
+
+/** Record equality by entries: `loadHindsightConfig` builds a new record on every read. */
+function recordsEqual(a: Readonly<Record<string, unknown>>, b: Readonly<Record<string, unknown>>): boolean {
+	const keys = Object.keys(a);
+	if (keys.length !== Object.keys(b).length) return false;
+	return keys.every(key => Object.hasOwn(b, key) && a[key] === b[key]);
 }
 
 /** Tag-array equality: order matters because we never reorder on the way in. */

@@ -19,6 +19,7 @@ import { type SlashCommand, slashCommandCapability } from "../capability/slash-c
 import { type CustomTool, toolCapability } from "../capability/tool";
 import type { LoadContext, LoadResult } from "../capability/types";
 import { legacyProviderAllowed } from "./agent-plugin-format";
+import { realpathIfExists } from "./contained-path";
 import {
 	discoverRuleFromMarkdown,
 	type ClaudePluginRoot,
@@ -27,6 +28,7 @@ import {
 	listClaudePluginRoots,
 	loadFilesFromDir,
 	mergeLoadResults,
+	parseMcpBooleanField,
 	scanSkillsFromDir,
 } from "./helpers";
 
@@ -71,6 +73,13 @@ interface ResolvedPluginDir {
 	/** A manifest named a path, even if it resolved to the conventional directory or was rejected. */
 	declared: boolean;
 	warnings: string[];
+	/**
+	 * Dirs that came from a manifest declaration (rather than the
+	 * conventional fallback). A declared entry may point directly at a
+	 * single skill directory, so skill scans treat its own `SKILL.md` as a
+	 * leaf boundary; the fallback collection root never is.
+	 */
+	declaredDirs: Set<string>;
 }
 
 interface ResolvePluginDirOptions {
@@ -189,12 +198,13 @@ async function resolvePluginDir(root: ClaudePluginRoot, options: ResolvePluginDi
 	}
 
 	if (configured.length === 0) {
-		return { dirs: [fallbackDir], declared: false, warnings: [] };
+		return { dirs: [fallbackDir], declared: false, warnings: [], declaredDirs: new Set() };
 	}
 
 	const seen = new Set<string>();
 	const dirs: string[] = [];
 	const warnings: string[] = [];
+	const declaredDirs = new Set<string>();
 	if (options.includeFallback && !options.marketplaceRootManifest) {
 		seen.add(fallbackDir);
 		dirs.push(fallbackDir);
@@ -210,9 +220,10 @@ async function resolvePluginDir(root: ClaudePluginRoot, options: ResolvePluginDi
 		if (seen.has(resolved)) continue;
 		seen.add(resolved);
 		dirs.push(resolved);
+		declaredDirs.add(resolved);
 	}
 
-	return { dirs, declared: true, warnings };
+	return { dirs, declared: true, warnings, declaredDirs };
 }
 
 // =============================================================================
@@ -253,12 +264,14 @@ async function loadSkills(ctx: LoadContext): Promise<LoadResult<Skill>> {
 				dirs: skillsDirs,
 				declared,
 				warnings: resolveWarnings,
+				declaredDirs,
 			} = await resolvePluginDir(root, {
 				manifestKeys: ["skills"],
 				fallback: "skills",
 				includeFallback: true,
 				marketplaceRootManifest,
 			});
+			const realRoot = await realpathIfExists(root.path);
 			// Claude Code >= 2.1.142 parity: a plugin with no `skills` manifest
 			// path and no `skills/` directory whose root holds a `SKILL.md` is
 			// itself a single skill.
@@ -272,8 +285,11 @@ async function loadSkills(ctx: LoadContext): Promise<LoadResult<Skill>> {
 					includeSelf: true,
 					origin: root.origin,
 					pluginName: root.plugin,
+					containWithin: realRoot ?? undefined,
 				});
-				rootResult.items = rootResult.items.filter(item => item.path === rootSkillPath);
+				rootResult.items = rootResult.items.filter(
+					item => item.path === path.join(realRoot ?? root.path, "SKILL.md"),
+				);
 				return {
 					scanResults: [withPluginRoot(rootResult, root.path)],
 					resolveWarnings,
@@ -288,6 +304,11 @@ async function loadSkills(ctx: LoadContext): Promise<LoadResult<Skill>> {
 						includeSelf: true,
 						origin: root.origin,
 						pluginName: root.plugin,
+						// Only a manifest-DECLARED entry may be an individual skill
+						// leaf; the conventional `skills/` collection keeps loading a
+						// root SKILL.md alongside its children.
+						selfIsBoundary: declaredDirs.has(dir),
+						containWithin: realRoot ?? undefined,
 					}),
 				),
 			);
@@ -620,6 +641,7 @@ async function loadMCPServers(ctx: LoadContext): Promise<LoadResult<MCPServer>> 
 			if (!serverCfg || typeof serverCfg !== "object" || Array.isArray(serverCfg)) continue;
 			const raw = serverCfg as {
 				enabled?: boolean;
+				lazy?: boolean | string;
 				timeout?: number;
 				command?: string;
 				args?: string[];
@@ -669,9 +691,24 @@ async function loadMCPServers(ctx: LoadContext): Promise<LoadResult<MCPServer>> 
 				timeout = undefined;
 			}
 			const resolvedEnv = raw.env !== undefined ? await resolveMarketplaceEnv(raw.env, root.path) : undefined;
+			// Marketplace `.mcp.json` entries may ship `lazy` as one of the
+			// coercible string forms (or an `${ENV_VAR}` placeholder resolving to
+			// one) rather than a real boolean, same as every other JSON discovery
+			// path — forwarding the raw value verbatim let a truthy string like
+			// `"false"` reach `connectServers` and leave the server dormant.
+			let lazy: boolean | undefined;
+			if (raw.lazy !== undefined) {
+				lazy = parseMcpBooleanField(expandEnvVarsDeep(raw.lazy));
+				if (lazy === undefined) {
+					warnings.push(
+						`[claude-plugins] MCP server "${serverName}" in ${sourcePath} has invalid 'lazy' value, ignoring`,
+					);
+				}
+			}
 			const server: MCPServer = {
 				name: namespacedName,
 				...(raw.enabled !== undefined && { enabled: raw.enabled }),
+				...(lazy !== undefined && { lazy }),
 				...(timeout !== undefined && { timeout }),
 				...(rooted.command !== undefined && { command: rooted.command }),
 				...(raw.args !== undefined && { args: substitutePluginRoot(raw.args, root.path) }),

@@ -234,8 +234,10 @@ export function formatPrCheckoutResult(options: {
 	remoteUrl: string;
 	reused: boolean;
 	clonedWith?: IsoBackendKind;
+	/** What the worktree add did besides the checkout. */
+	notes?: string[];
 }): string {
-	const { data, localBranch, worktreePath, remoteName, remoteUrl, reused, clonedWith } = options;
+	const { data, localBranch, worktreePath, remoteName, remoteUrl, reused, clonedWith, notes } = options;
 	const lines: string[] = [
 		reused ? `# Pull Request #${data.number ?? "?"} Worktree` : `# Checked Out Pull Request #${data.number ?? "?"}`,
 		"",
@@ -256,6 +258,9 @@ export function formatPrCheckoutResult(options: {
 			? "Reused the existing PR worktree."
 			: "Created a dedicated worktree for this PR and configured the local branch to push back to the PR head branch.",
 	);
+	if (notes && notes.length > 0) {
+		lines.push("", "Notes:", ...notes.map(note => `- ${note}`));
+	}
 	return lines.join("\n").trim();
 }
 
@@ -323,7 +328,7 @@ export async function ensureCheckoutWorktree(
 	existingWorktrees: VcsWorktreeEntry[],
 	existingWorktree: VcsWorktreeEntry | undefined,
 	signal: AbortSignal | undefined,
-): Promise<{ resolvedWorktreePath: string; clonedWith: IsoBackendKind | undefined }> {
+): Promise<{ resolvedWorktreePath: string; clonedWith: IsoBackendKind | undefined; notes?: string[] }> {
 	if (existingWorktree) {
 		return { resolvedWorktreePath: await fs.realpath(existingWorktree.path), clonedWith: undefined };
 	}
@@ -345,7 +350,11 @@ export async function ensureCheckoutWorktree(
 			error: result.cloneError,
 		});
 	}
-	return { resolvedWorktreePath: await fs.realpath(finalWorktreePath), clonedWith: result.clonedWith ?? undefined };
+	return {
+		resolvedWorktreePath: await fs.realpath(finalWorktreePath),
+		clonedWith: result.clonedWith ?? undefined,
+		notes: result.notes,
+	};
 }
 
 /**
@@ -465,6 +474,8 @@ export interface PrCheckoutOutcome {
 	headRefName: string;
 	reused: boolean;
 	clonedWith?: IsoBackendKind;
+	/** What the worktree add did besides the checkout. */
+	notes?: string[];
 }
 
 export async function checkoutPullRequest(
@@ -548,7 +559,7 @@ export async function checkoutPullRequest(
 				signal,
 			);
 
-			const { resolvedWorktreePath, clonedWith } = await ensureCheckoutWorktree(
+			const { resolvedWorktreePath, clonedWith, notes } = await ensureCheckoutWorktree(
 				session,
 				repository,
 				localBranch,
@@ -567,6 +578,7 @@ export async function checkoutPullRequest(
 				headRefName,
 				reused: Boolean(existingWorktree),
 				clonedWith,
+				notes,
 			};
 		},
 		signal,

@@ -1,4 +1,3 @@
-import type * as fs from "node:fs";
 import type { SessionMessageEntryLike } from "../../../session/transcript/transcript-entry";
 
 /**
@@ -10,15 +9,20 @@ export type AgentTranscriptEntry =
 	| { type: "model_change"; model: string }
 	| { type: "custom"; customType: string; timestamp: string; data?: unknown };
 
-/** Local filesystem and session parsing capabilities supplied by the host. */
+/** Size and modification time of a stored transcript. */
+export interface AgentTranscriptStat {
+	size: number;
+	mtimeMs: number;
+}
+
+/** Transcript reads and session parsing supplied by the host. */
 export interface AgentTranscriptSource {
+	stat(path: string): AgentTranscriptStat;
 	/**
-	 * Sync primitives drive the first paint and the incremental tail. When the
-	 * host also supplies `promises.readFile` (e.g. passes `node:fs` itself), full
-	 * reloads after rotation/rewrite read the file off the UI thread.
+	 * UTF-8 text from byte `offset`, optionally capped at `maxBytes`. Without a cap, a long transcript may return
+	 * a window of at least 8 MiB whose last newline lies in its second half. The viewer overlaps up to 4096
+	 * characters of rendered text and reads on from the last complete line on the next poll.
 	 */
-	fs: Pick<typeof fs, "openSync" | "closeSync" | "readSync" | "readFileSync" | "statSync"> & {
-		promises?: Pick<typeof fs.promises, "readFile">;
-	};
+	readFrom(path: string, offset: number, maxBytes?: number): Promise<string>;
 	parseEntries(text: string): AgentTranscriptEntry[];
 }

@@ -72,6 +72,7 @@ function focusedSession(turn: Turn, artifacts?: string): Session {
 			getSessionId: () => "worker-session",
 			getArtifactsDir: () => artifacts,
 			ensureOnDisk: async () => {},
+			storeMask: () => null,
 		},
 	});
 }
@@ -92,6 +93,7 @@ function makeCtx(session: Session, settings: Readonly<Record<string, unknown>> =
 			getSessionId: () => sessionId,
 			getArtifactsDir: () => undefined,
 			ensureOnDisk: async () => {},
+			storeMask: () => null,
 		},
 		showStatus: vi.fn(),
 		showError: vi.fn(),
@@ -482,7 +484,7 @@ describe("BtwController", () => {
 			await drain();
 			await controller.flush();
 			const questions = async (scope?: string) =>
-				(await BtwHistoryStore.open(artifacts, scope)).getRecords().map(record => record.question);
+				(await BtwHistoryStore.open(artifacts, { scope })).getRecords().map(record => record.question);
 			expect(await questions()).toEqual(["Main question?"]);
 			expect(await questions("worker-session")).toEqual(["Worker question?"]);
 		});
@@ -730,10 +732,11 @@ describe("BtwController inject", () => {
 		expect(shown(ctx)).not.toContain("<inject>");
 
 		expect(controller.handleInject()).toBe(true);
-		// A leading slash stays text: no slash-command or template expansion.
+		// A leading slash stays text: no slash-command or template expansion. A person sends it with the inject
+		// key, so it is input from outside the session: it ends a cyber-policy hold.
 		expect(session.prompt).toHaveBeenCalledWith(
 			steeringPrompt,
-			expect.objectContaining({ expandPromptTemplates: false }),
+			expect.objectContaining({ expandPromptTemplates: false, origin: "outside" }),
 		);
 		expect(shown(ctx)).toContain(BTW_INJECTED_LABEL);
 		expect(controller.canInject()).toBe(false);

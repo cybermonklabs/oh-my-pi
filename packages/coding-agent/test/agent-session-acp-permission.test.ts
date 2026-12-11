@@ -177,7 +177,9 @@ async function createSession(tools: AgentTool[], options: SessionOptions = {}): 
 			? SessionManager.create(tempDir.path(), `${tempDir.path()}/sessions`)
 			: SessionManager.inMemory(tempDir.path()),
 		settings: Settings.isolated({ "compaction.enabled": false, ...options.settings }),
-		modelRegistry: mock ? ({ getApiKey } as never) : new ModelRegistry(authStorage, tempDir.join("models.yml")),
+		modelRegistry: mock
+			? ({ getApiKey, find: () => undefined, selectorSuppression: () => undefined } as never)
+			: new ModelRegistry(authStorage, tempDir.join("models.yml")),
 		toolRegistry,
 		toolCommands: options.toolCommands,
 		builtInToolNames: options.builtInToolNames,
@@ -952,9 +954,14 @@ it("parks a steer that lands mid-dispatch until the owning prompt goes live, the
 	await promptDone;
 	await session!.waitForIdle();
 
+	// The run went live and the parked steer was answered. The run's route choice reads the key before the run's
+	// first steering poll (the route is chosen before the run dequeues anything), so that poll takes the parked steer
+	// into the run's first request, or a later boundary poll takes it: either way a reply follows it.
 	const steerIndex = messageIndex("user", "steer the dispatching turn");
 	expect(steerIndex).toBeGreaterThanOrEqual(0);
-	expect(messageIndex("assistant", "steer answer")).toBeGreaterThan(steerIndex);
+	expect(session!.agent.state.messages.findLastIndex(message => message.role === "assistant")).toBeGreaterThan(
+		steerIndex,
+	);
 });
 
 it("refuses a steer into an agent-initiated turn whose output has no client forwarder", async () => {

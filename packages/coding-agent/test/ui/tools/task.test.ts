@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import * as os from "node:os";
-import { corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
+import { createRoot, isUiNode, resolveChildren } from "@oh-my-pi/pi-tui";
+import { corpusEnvironment, describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { stageTest } from "../deviations";
 import "../../../src/ui/styles/tools/task";
 import { AgentRegistry, MAIN_AGENT_ID } from "../../../src/registry/agent-registry";
@@ -9,7 +10,9 @@ import { taskPresenter } from "../../../src/ui/tools/task";
 import { registerSubprocessToolView } from "../../../src/ui/tools/task/subprocess-views";
 import { checkFlowCase, flowCaseFiles, loadFlowCase } from "../transcript/tool-flows";
 import { loadScreenCase, plainToolRows, screenCaseFiles, toolScreenSuite } from "./screens";
-import { ToolCall } from "../../../src/ui/transcript/tool-block";
+import { ToolBlock, ToolCall } from "../../../src/ui/transcript/tool-block";
+import type { AgentProgress, SingleResult, TaskToolDetails } from "../../../src/task/task-details";
+import { taskResult } from "../../helpers/Ucodingagen10";
 
 /**
  * The fixtures register every agent id they draw, sorted, before any case
@@ -76,4 +79,216 @@ test("a saved task result without results paints the cancellation text", () => {
 	expect(rendered).toContain("~/.omp/settings.json");
 	expect(rendered).not.toContain(home);
 	expect(rendered).not.toContain("\t");
+});
+
+const CREDIT_REASON = "Your credit balance is too low to access the Anthropic API.";
+const CREDIT_PROVIDER_ERROR = `400 ${JSON.stringify({
+	type: "error",
+	error: { type: "invalid_request_error", message: CREDIT_REASON },
+})}`;
+const CREDIT_DISPLAY_ERROR = `${CREDIT_PROVIDER_ERROR}\nraw-http-request=/tmp/omp\nlogs/http-400-requests/1.json`;
+
+function retryProgress(fields: Partial<AgentProgress>): AgentProgress {
+	return {
+		index: 0,
+		id: "Retrying",
+		agent: "task",
+		agentSource: "bundled",
+		status: "running",
+		task: "repair",
+		recentTools: [],
+		recentOutput: [],
+		toolCount: 0,
+		requests: 0,
+		tokens: 0,
+		cost: 0,
+		durationMs: 0,
+		...fields,
+	};
+}
+
+function retryTaskSnapshot(details: TaskToolDetails, expanded = false, isPartial = true) {
+	return createRoot(dispose => {
+		try {
+			const env = corpusEnvironment("dark");
+			const result = { content: [], details };
+			const call = new ToolCall({ id: "call_task_retry", name: "task", args: { i: "repair" } });
+			call.setExecutionStarted();
+			call.updateResult(result, isPartial);
+			call.setExpanded(expanded);
+			const rows = plainToolRows(call, env, 400).join("\n");
+			const view = taskPresenter.result!(result, {
+				expanded,
+				isPartial,
+				argsComplete: true,
+				executionStarted: true,
+				renderContext: { nowMs: 4_000 },
+			});
+			const native = JSON.stringify(resolveChildren(view?.body)().map(node => describeTree(node, env)));
+			return { rows, native };
+		} finally {
+			dispose();
+		}
+	});
+}
+
+test("waiting task rows and native retry props name the provider reason, not its envelope", () => {
+	const { rows, native } = retryTaskSnapshot({
+		projectAgentsDir: null,
+		results: [],
+		totalDurationMs: 0,
+		progress: [
+			retryProgress({
+				retryState: {
+					attempt: 3,
+					maxAttempts: 10,
+					delayMs: 30_000,
+					startedAtMs: Date.now(),
+					errorMessage: CREDIT_PROVIDER_ERROR,
+				},
+			}),
+		],
+	});
+	expect(rows).toMatch(/retrying 3\/10 in [\d.]+s: 400 Your credit balance is too low/);
+	expect(rows).not.toContain("invalid_request_error");
+	expect(native).toContain(`"error":"400 ${CREDIT_REASON}"`);
+	expect(native).not.toContain("invalid_request_error");
+});
+
+test("exhausted live task rows and native failures name the provider reason", () => {
+	const { rows, native } = retryTaskSnapshot({
+		projectAgentsDir: null,
+		results: [],
+		totalDurationMs: 0,
+		progress: [
+			retryProgress({
+				status: "failed",
+				retryFailure: { attempt: 10, errorMessage: CREDIT_PROVIDER_ERROR },
+			}),
+		],
+	});
+	for (const text of [rows, native]) {
+		expect(text).toContain("auto-retry gave up after 10 attempts: 400 Your credit balance is too low");
+		expect(text).not.toContain("invalid_request_error");
+	}
+});
+
+test.each([false, true])("settled retry failures keep full diagnostics only when expanded=%s", expanded => {
+	const failed: SingleResult = {
+		index: 0,
+		id: "Failed",
+		agent: "task",
+		agentSource: "bundled",
+		task: "repair",
+		exitCode: 1,
+		output: "",
+		stderr: "",
+		truncated: false,
+		durationMs: 0,
+		tokens: 0,
+		requests: 0,
+		error: CREDIT_DISPLAY_ERROR,
+		retryFailure: { attempt: 10, errorMessage: CREDIT_PROVIDER_ERROR },
+	};
+	const { rows, native } = retryTaskSnapshot(
+		{
+			projectAgentsDir: null,
+			results: [failed],
+			totalDurationMs: 0,
+		},
+		expanded,
+		false,
+	);
+	for (const text of [rows, native]) {
+		expect(text).toContain("auto-retry gave up after 10 attempts: 400 Your credit balance is too low");
+		if (expanded) {
+			expect(text).toContain("raw-http-request=/tmp/omp");
+			expect(text).toContain("http-400-requests/1.json");
+		} else {
+			expect(text).not.toContain("invalid_request_error");
+			expect(text).not.toContain("raw-http-request=");
+		}
+	}
+});
+
+test.each([
+	["initial", "SYSTEM WARNING: Subagent exited without calling yield tool after 3 reminders."],
+	["wake", "SYSTEM WARNING: Structured subagent replied without calling yield."],
+] as const)("renders metadata-backed %s warnings in terminal and native task cards", (missingYield, warning) => {
+	createRoot(dispose => {
+		try {
+			const env = corpusEnvironment("dark");
+			for (const exitCode of [0, 1]) {
+				const output = exitCode === 0 ? `${warning}\n\nreport` : warning;
+				const call = new ToolCall({
+					id: `task-${missingYield}-${exitCode}`,
+					name: "task",
+					presenter: taskPresenter,
+				});
+				call.setExpanded(true);
+				call.updateResult(
+					{
+						content: [],
+						details: {
+							projectAgentsDir: null,
+							results: [taskResult("WarningAgent", "task", { output, missingYield, exitCode })],
+							totalDurationMs: 1,
+						},
+					},
+					false,
+				);
+				const node = ToolBlock({ call });
+				if (!isUiNode(node)) throw new Error("Expected a task tool node");
+				const native = JSON.stringify(describeTree(node, env, 200));
+				const terminal = plainToolRows(call, env, 200).join("\n");
+
+				expect(native).toContain(warning);
+				expect(terminal).toContain(warning);
+				expect(native.split(warning).length - 1).toBe(1);
+				expect(terminal.split(warning).length - 1).toBe(1);
+				expect(native).toContain(exitCode === 0 ? "1 succeeded" : "1 failed");
+				expect(terminal).toContain(exitCode === 0 ? "1 succeeded" : "1 failed");
+				if (exitCode === 0) {
+					expect(native).toContain('"text":"warning"');
+					expect(terminal).toContain("warning");
+				}
+			}
+		} finally {
+			dispose();
+		}
+	});
+});
+
+test("does not infer task warning status from report text in either view", () => {
+	createRoot(dispose => {
+		try {
+			const env = corpusEnvironment("dark");
+			const warning = "SYSTEM WARNING: Subagent exited without calling yield tool after 3 reminders.";
+			const call = new ToolCall({ id: "task-ordinary-report", name: "task", presenter: taskPresenter });
+			call.setExpanded(true);
+			call.updateResult(
+				{
+					content: [],
+					details: {
+						projectAgentsDir: null,
+						results: [taskResult("ReportAgent", "task", { output: `${warning}\n\nordinary yielded report` })],
+						totalDurationMs: 1,
+					},
+				},
+				false,
+			);
+			const node = ToolBlock({ call });
+			if (!isUiNode(node)) throw new Error("Expected a task tool node");
+			const native = JSON.stringify(describeTree(node, env, 200));
+			const terminal = plainToolRows(call, env, 200).join("\n");
+			expect(native).toContain(warning);
+			expect(native).not.toContain('"text":"warning"');
+			expect(native).not.toContain('"role":"omp.tool.error"');
+			expect(terminal).toContain(warning);
+			expect(terminal).toContain("done");
+			expect(terminal).toContain("1 succeeded");
+		} finally {
+			dispose();
+		}
+	});
 });

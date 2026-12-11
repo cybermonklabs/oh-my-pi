@@ -87,18 +87,25 @@ describe("openai-codex cyber access programs", () => {
 		expect(next.sent).toEqual([rejectsProgram ? undefined : DAYBREAK]);
 	});
 
-	it.each(["SSE", "HTTP"])("surfaces %s cyber policy errors without replaying or disabling Daybreak", async path => {
+	// OpenAI's cyber-policy text names `access_programs.cyber`, so a body that carries no specific code
+	// must not read as the backend refusing the program: a replay would send the flagged request again.
+	it.each([
+		["SSE", true],
+		["HTTP", true],
+		["SSE without a code", false],
+		["HTTP without a code", false],
+	] as const)("surfaces %s cyber policy errors without replaying or disabling Daybreak", async (path, withCode) => {
 		const run = daybreakRunner(`cyber-policy-${path}`);
 		const message =
 			"This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. Otherwise, confirm that the access_programs.cyber parameter is set to the appropriate tier, and note that some cybersecurity requests are still limited, even when Daybreak is on.";
-		const policyError =
-			path === "HTTP"
-				? httpError({ code: "cyber_policy", message })
-				: () => sseResponse(toSse([{ type: "error", code: "cyber_policy", message }]));
+		const code = withCode ? { code: "cyber_policy" } : {};
+		const policyError = path.startsWith("HTTP")
+			? httpError({ ...code, message })
+			: () => sseResponse(toSse([{ type: "error", ...code, message }]));
 
 		const failed = await run([policyError]);
 		expect(failed.result.stopReason).toBe("error");
-		expect(failed.result.errorMessage).toContain(message);
+		expect(failed.result.errorMessage).toContain("This content was flagged for possible cybersecurity risk.");
 		expect(failed.sent).toEqual([DAYBREAK]);
 
 		const next = await run();

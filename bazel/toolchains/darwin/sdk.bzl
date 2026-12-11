@@ -16,8 +16,12 @@ opts into the repo contents cache.
 
 Bumping: the catalog lists every Command Line Tools release; the product whose
 `.dist` names "Command Line Tools for Xcode <version>" carries the package.
-Apple drops superseded packages from the CDN (GET returns 403), so a fetch
-failing with 403 means the pin needs bumping.
+Apple drops a superseded product from the catalog and its package from the
+CDN (GET returns 403). A superseded pin can keep working on a host whose Bazel
+repository cache already holds its package. Bazel finds it there by its sha256
+and does not request the URL. A fresh fetch on a host without that package
+fails with 403, which means the pin needs bumping to the catalog's newest
+product.
 
     curl -fsSL https://swscan.apple.com/content/catalogs/others/index-27-26-15-14-13-12-10.16-10.15-10.14-10.13-10.12-10.11-10.10-10.9-mountainlion-lion-snowleopard-leopard.merged-1.sucatalog \\
       | grep -o 'https://swcdn[^<]*CLTools_macOSNMOS_SDK.pkg'

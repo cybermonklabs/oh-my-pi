@@ -16,6 +16,7 @@ import {
 	WORKOS_TOKEN,
 } from "./helpers/factory-droid";
 import { eventTypes, factoryTurn, prompt } from "./helpers/tai6";
+import { assistantMessage } from "./helpers/tai8";
 
 const FALLBACK_BETAS = ["server-side-fallback-2026-06-01", "fallback-credit-2026-06-01"];
 const betas = (request: CapturedRequest) => request.headers["anthropic-beta"] ?? "";
@@ -352,6 +353,35 @@ describe("Factory Droid native thinking-history boundary", () => {
 		if (stripped) expect(body.output_config).toEqual({ effort: "high" });
 	});
 
+	it("omits both budget thinking and its interleaved beta after a whitespace-only assistant error", async () => {
+		const id = "claude-sonnet-4-5-20250929";
+		const error = assistantMessage([{ type: "text", text: " \t\n" }], {
+			api: "anthropic-messages",
+			provider: "factory-droid",
+			model: id,
+		});
+		const captured: CapturedRequest[] = [];
+		await streamFactoryDroid(
+			factoryModel(id),
+			{
+				messages: [
+					{ role: "user", content: "one", timestamp: 1 },
+					{ ...error, stopReason: "error", timestamp: 2 },
+					{ role: "user", content: "two", timestamp: 3 },
+				],
+				tools: readTool,
+			},
+			{ apiKey: WORKOS_TOKEN, reasoning: Effort.High, fetch: captureFetch(captured, anthropicChunks("OK")) },
+		).result();
+		const { body, headers } = captured[0];
+		expect({
+			thinking: body.thinking,
+			interleaved: (headers["anthropic-beta"] ?? "")
+				.split(",")
+				.some(beta => beta.trim() === "interleaved-thinking-2025-05-14"),
+		}).toEqual({ thinking: undefined, interleaved: false });
+	});
+
 	it("leaves direct Anthropic budget thinking and its history untouched", async () => {
 		const model = buildModel({
 			id: "claude-opus-4-5",
@@ -443,7 +473,7 @@ describe("Factory Droid native thinking-history boundary", () => {
 		let expiryReads = 0;
 		const late = redemption("fct_late", { messages: [{ role: "user", content: "saved" }] });
 		Object.defineProperty(late, "expiresAt", {
-			get: () => (expiryReads++ === 0 ? Date.now() + 60_000 : Date.now() - 1),
+			get: () => (expiryReads++ === 0 ? Date.now() + 60_000 : 0),
 		});
 		const { captured } = await factoryTurn(
 			factoryModel("claude-sonnet-5-5", ["bedrock_anthropic"]),

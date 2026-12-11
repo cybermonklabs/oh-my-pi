@@ -304,24 +304,26 @@ async fn wait_claims_callback_published_after_it_starts() {
 	let home = temp_home("late-callback");
 	fs::create_dir_all(&home).unwrap();
 	let callback = home.join("callback.url");
-	let publisher = {
-		let callback = callback.clone();
-		tokio::spawn(async move {
-			// Lets the wait fail its first claim and sleep until its next poll.
-			tokio::time::sleep(Duration::from_millis(50)).await;
-			publication::publish_once(&callback, b"omp-test://callback?code=late").unwrap();
-		})
-	};
-	let url = wait_for_callback_async(
+	let cancel = CancelToken::default();
+	let mut wait = std::pin::pin!(wait_for_callback_async(
 		&callback,
 		"omp-test",
 		"0123456789abcdef0123456789abcdef",
 		1,
-		&CancelToken::default(),
-	)
-	.await
-	.unwrap();
-	publisher.await.unwrap();
+		&cancel,
+	));
+	// Publish only once the wait has failed its first claim and waits for its
+	// next poll: the future returns `Pending` at that point.
+	std::future::poll_fn(|cx| {
+		assert!(
+			wait.as_mut().poll(cx).is_pending(),
+			"the wait finished before anything was published"
+		);
+		std::task::Poll::Ready(())
+	})
+	.await;
+	publication::publish_once(&callback, b"omp-test://callback?code=late").unwrap();
+	let url = wait.await.unwrap();
 	assert_eq!(url, "omp-test://callback?code=late");
 	fs::remove_dir_all(home).unwrap();
 }

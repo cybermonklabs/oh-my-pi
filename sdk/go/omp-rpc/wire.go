@@ -658,23 +658,28 @@ func (v DeveloperMessage) MarshalJSON() ([]byte, error) {
 }
 
 type AssistantMessage struct {
-	Content          []AssistantContent         `json:"content"`
-	API              string                     `json:"api"`
-	Provider         string                     `json:"provider"`
-	Model            string                     `json:"model"`
-	Usage            Usage                      `json:"usage"`
-	StopReason       StopReason                 `json:"stopReason"`
-	Timestamp        float64                    `json:"timestamp"`
-	ResponseID       *string                    `json:"responseId,omitempty"`
-	UpstreamProvider *string                    `json:"upstreamProvider,omitempty"`
-	UpstreamModel    *string                    `json:"upstreamModel,omitempty"`
-	ErrorMessage     *string                    `json:"errorMessage,omitempty"`
-	ErrorStatus      *int64                     `json:"errorStatus,omitempty"`
-	ErrorID          *float64                   `json:"errorId,omitempty"`
-	ProviderPayload  map[string]json.RawMessage `json:"providerPayload,omitempty"`
-	Duration         *float64                   `json:"duration,omitempty"`
-	Ttft             *float64                   `json:"ttft,omitempty"`
-	CompletedAt      *float64                   `json:"completedAt,omitempty"`
+	Content          []AssistantContent `json:"content"`
+	API              string             `json:"api"`
+	Provider         string             `json:"provider"`
+	Model            string             `json:"model"`
+	Usage            Usage              `json:"usage"`
+	StopReason       StopReason         `json:"stopReason"`
+	Timestamp        float64            `json:"timestamp"`
+	ResponseID       *string            `json:"responseId,omitempty"`
+	UpstreamProvider *string            `json:"upstreamProvider,omitempty"`
+	UpstreamModel    *string            `json:"upstreamModel,omitempty"`
+	// The failure's own text: what the provider sent, or omp's text for a failure it detected itself. Retry and classification decisions read this.
+	ErrorMessage *string `json:"errorMessage,omitempty"`
+	// `errorMessage` as omp shows it, when that differs: with the rejected request's dump path, a provider-specific explanation or the response's retry hint added. Display only; it can name local paths.
+	ErrorDisplayMessage *string `json:"errorDisplayMessage,omitempty"`
+	// The delay, in milliseconds, the failed response's headers asked for before a retry. Retry decisions read this with `errorMessage`.
+	ErrorRetryAfterMs *float64                   `json:"errorRetryAfterMs,omitempty"`
+	ErrorStatus       *int64                     `json:"errorStatus,omitempty"`
+	ErrorID           *float64                   `json:"errorId,omitempty"`
+	ProviderPayload   map[string]json.RawMessage `json:"providerPayload,omitempty"`
+	Duration          *float64                   `json:"duration,omitempty"`
+	Ttft              *float64                   `json:"ttft,omitempty"`
+	CompletedAt       *float64                   `json:"completedAt,omitempty"`
 	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
 	// Encoding writes them back, over a declared field with the same key.
 	Extra map[string]json.RawMessage `json:"-"`
@@ -699,6 +704,8 @@ func (v *AssistantMessage) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("upstreamProvider", &out.UpstreamProvider)
 	d.optional("upstreamModel", &out.UpstreamModel)
 	d.optional("errorMessage", &out.ErrorMessage)
+	d.optional("errorDisplayMessage", &out.ErrorDisplayMessage)
+	d.optional("errorRetryAfterMs", &out.ErrorRetryAfterMs)
 	d.optional("errorStatus", &out.ErrorStatus)
 	d.optional("errorId", &out.ErrorID)
 	d.optional("providerPayload", &out.ProviderPayload)
@@ -3913,6 +3920,7 @@ type AgentEndEvent struct {
 	AwaitingAsyncWork *bool                      `json:"awaitingAsyncWork,omitempty"`
 	Telemetry         map[string]json.RawMessage `json:"telemetry,omitempty"`
 	Coverage          map[string]json.RawMessage `json:"coverage,omitempty"`
+	Stop              map[string]json.RawMessage `json:"stop,omitempty"`
 }
 
 func (v *AgentEndEvent) UnmarshalJSON(data []byte) error {
@@ -3930,6 +3938,7 @@ func (v *AgentEndEvent) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("awaitingAsyncWork", &out.AwaitingAsyncWork)
 	d.optional("telemetry", &out.Telemetry)
 	d.optional("coverage", &out.Coverage)
+	d.optional("stop", &out.Stop)
 	if d.err != nil {
 		return d.err
 	}
@@ -4361,6 +4370,10 @@ type AutoRetryEndEvent struct {
 	Success    bool    `json:"success"`
 	Attempt    int64   `json:"attempt"`
 	FinalError *string `json:"finalError,omitempty"`
+	// Error kind of the failure that ended the retry: kind labels joined by `|` (e.g. `usage-limit`, `transient|usage-limit`), or `status:<code>` for an error known only by its HTTP status; test membership, not equality.
+	Kind *string `json:"kind,omitempty"`
+	// Epoch ms when the failing credential's limit resets, as the provider stated it; absent when the provider stated no time. Covers only the account this run used; another stored account may become usable sooner.
+	ResetAtMs *int64 `json:"resetAtMs,omitempty"`
 	// Persisted retry errors whose presentation changed when the retry settled.
 	RetryErrors []map[string]json.RawMessage `json:"retryErrors"`
 }
@@ -4376,6 +4389,8 @@ func (v *AutoRetryEndEvent) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("success", &out.Success)
 	d.required("attempt", &out.Attempt)
 	d.optional("finalError", &out.FinalError)
+	d.optional("kind", &out.Kind)
+	d.optional("resetAtMs", &out.ResetAtMs)
 	d.defaulted("retryErrors", &out.RetryErrors, `[]`)
 	if d.err != nil {
 		return d.err
@@ -5035,8 +5050,10 @@ type PromptError struct {
 	Provider   *string `json:"provider,omitempty"`
 	Model      *string `json:"model,omitempty"`
 	HTTPStatus *int64  `json:"httpStatus,omitempty"`
-	// `cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request.
-	Code *PromptErrorCode `json:"code,omitempty"`
+	// `cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request. `session_busy`: the agent was busy: the prompt was refused, or it waited at least 30 s and another run still held the agent. `cyber_policy`: OpenAI refused the content for cybersecurity risk, or omp held the request after such a refusal; resubmitting the same content is refused again. `model_cooldown`: every model the turn can use is cooling past `retry.maxDelayMs`, so omp sent nothing; retryable after `retryAtMs` (`route` names the cooldown that ends soonest). `context_overflow`: the model the turn chose (`route`) cannot hold its context, compacted or not, so omp sent nothing. `no_route`: no model the turn can use may serve it (each is above the effort cap or held back by the turn) and none is cooling, so omp sent nothing (`route` names the model the turn asked for).
+	Code      *PromptErrorCode `json:"code,omitempty"`
+	Route     *string          `json:"route,omitempty"`
+	RetryAtMs *int64           `json:"retryAtMs,omitempty"`
 }
 
 func (v *PromptError) UnmarshalJSON(data []byte) error {
@@ -5052,6 +5069,8 @@ func (v *PromptError) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("model", &out.Model)
 	d.optional("httpStatus", &out.HTTPStatus)
 	d.optional("code", &out.Code)
+	d.optional("route", &out.Route)
+	d.optional("retryAtMs", &out.RetryAtMs)
 	if d.err != nil {
 		return d.err
 	}
@@ -5062,7 +5081,12 @@ func (v *PromptError) decodeFrom(raw map[string]json.RawMessage) error {
 type PromptErrorCode string
 
 const (
-	PromptErrorCodeCostCap PromptErrorCode = "cost_cap"
+	PromptErrorCodeCostCap         PromptErrorCode = "cost_cap"
+	PromptErrorCodeSessionBusy     PromptErrorCode = "session_busy"
+	PromptErrorCodeCyberPolicy     PromptErrorCode = "cyber_policy"
+	PromptErrorCodeModelCooldown   PromptErrorCode = "model_cooldown"
+	PromptErrorCodeContextOverflow PromptErrorCode = "context_overflow"
+	PromptErrorCodeNoRoute         PromptErrorCode = "no_route"
 )
 
 func (v *PromptErrorCode) UnmarshalJSON(data []byte) error {
@@ -5071,7 +5095,7 @@ func (v *PromptErrorCode) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	switch value := PromptErrorCode(s); value {
-	case PromptErrorCodeCostCap:
+	case PromptErrorCodeCostCap, PromptErrorCodeSessionBusy, PromptErrorCodeCyberPolicy, PromptErrorCodeModelCooldown, PromptErrorCodeContextOverflow, PromptErrorCodeNoRoute:
 		*v = value
 		return nil
 	}
@@ -7754,7 +7778,7 @@ func (v *CancelSubagentResult) decodeFrom(raw map[string]json.RawMessage) error 
 }
 
 type LiveStartResult struct {
-	Voice string `json:"voice"`
+	Voice *string `json:"voice,omitempty"`
 }
 
 func (v *LiveStartResult) UnmarshalJSON(data []byte) error {
@@ -7764,7 +7788,7 @@ func (v *LiveStartResult) UnmarshalJSON(data []byte) error {
 func (v *LiveStartResult) decodeFrom(raw map[string]json.RawMessage) error {
 	var out LiveStartResult
 	d := fieldDecoder{raw: raw, owner: "LiveStartResult"}
-	d.required("voice", &out.Voice)
+	d.optional("voice", &out.Voice)
 	if d.err != nil {
 		return d.err
 	}
@@ -7773,8 +7797,8 @@ func (v *LiveStartResult) decodeFrom(raw map[string]json.RawMessage) error {
 }
 
 type LiveConnectResult struct {
-	Voice     string `json:"voice"`
-	SdpAnswer string `json:"sdpAnswer"`
+	SdpAnswer string  `json:"sdpAnswer"`
+	Voice     *string `json:"voice,omitempty"`
 }
 
 func (v *LiveConnectResult) UnmarshalJSON(data []byte) error {
@@ -7784,8 +7808,8 @@ func (v *LiveConnectResult) UnmarshalJSON(data []byte) error {
 func (v *LiveConnectResult) decodeFrom(raw map[string]json.RawMessage) error {
 	var out LiveConnectResult
 	d := fieldDecoder{raw: raw, owner: "LiveConnectResult"}
-	d.required("voice", &out.Voice)
 	d.required("sdpAnswer", &out.SdpAnswer)
+	d.optional("voice", &out.Voice)
 	if d.err != nil {
 		return d.err
 	}
@@ -8481,8 +8505,8 @@ type LiveStartCommand struct {
 	Instructions *string `json:"instructions,omitempty"`
 }
 
-// LiveStart sends "live_start": Start a live voice session bound to this session; returns the voice in use.
-func (c Commands) LiveStart(ctx context.Context, p LiveStartCommand) (string, error) {
+// LiveStart sends "live_start": Start a live voice session bound to this session; returns the voice in use, none with `live.provider: openai`.
+func (c Commands) LiveStart(ctx context.Context, p LiveStartCommand) (*string, error) {
 	var out LiveStartResult
 	err := c.call(ctx, "live_start", p, 0, &out)
 	return out.Voice, err

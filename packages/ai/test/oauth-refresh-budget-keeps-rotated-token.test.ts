@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { type AuthCredential, AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import { removeWithRetries } from "../../utils/src/temp";
+import { nextTask } from "./helpers";
 
 const PROVIDER = "unit-oauth-rotating";
 const TOKEN_URL = "https://auth.example.test/token";
@@ -20,6 +21,26 @@ const oauth = (refresh: string, expires = Date.now() - 60_000): AuthCredential =
 });
 const rotated = (refresh: string) => ({ access: `access-${refresh}`, refresh, expires: Date.now() + HOUR_MS });
 
+/**
+ * Wait until `caller` sleeps on the fake clock, waiting on a lease another owner holds: it has
+ * armed a timer beyond the `timersBefore` already armed. Fails when the caller settles instead.
+ */
+async function untilWaitingOnLease(caller: Promise<unknown>, timersBefore: number): Promise<void> {
+	let settled = false;
+	const settle = () => {
+		settled = true;
+	};
+	void caller.then(settle, settle);
+	while (vi.getTimerCount() <= timersBefore) {
+		if (settled) throw new Error("The caller settled before it waited on the held lease");
+		await nextTask();
+	}
+}
+
+// Every test here hands the refresher a budget that the product measures with `Date.now()` and
+// `setTimeout` from the call. They run it on a fake clock that moves only when the test moves it:
+// on the real clock a loaded host spends the budget before the step under test is reached.
+
 describe("OAuth refresh budget", () => {
 	let tempDir = "";
 	let store: SqliteAuthCredentialStore;
@@ -32,6 +53,12 @@ describe("OAuth refresh budget", () => {
 	});
 
 	afterEach(async () => {
+		if (vi.isFakeTimers()) {
+			// A failed test can leave a refresh waiting on the fake clock. Fire what is pending so it
+			// settles: a refresh that never settles holds the process at exit for its shutdown drain.
+			vi.runOnlyPendingTimers();
+			vi.useRealTimers();
+		}
 		vi.restoreAllMocks();
 		store.close();
 		await removeWithRetries(tempDir);
@@ -70,11 +97,14 @@ describe("OAuth refresh budget", () => {
 	}
 
 	test("persists a refresh token the provider rotated when post-exchange work outlasts the budget", async () => {
+		vi.useFakeTimers();
+		const budgetMs = 50;
 		// Token endpoint that rotates the refresh token on every grant, so the
 		// previous one is dead server-side as soon as the grant answers.
 		const validRefreshTokens = new Set(["r0"]);
 		let rotations = 0;
 		// Post-exchange work (e.g. an org lookup) stays pending until the caller has given up.
+		const whoamiRequested = Promise.withResolvers<void>();
 		const whoamiGate = Promise.withResolvers<void>();
 		vi.spyOn(globalThis, "fetch").mockImplementation(
 			Object.assign(
@@ -88,6 +118,7 @@ describe("OAuth refresh budget", () => {
 						validRefreshTokens.add(next);
 						return Response.json({ access_token: `access-${next}`, refresh_token: next, expires_in: 3600 });
 					}
+					whoamiRequested.resolve();
 					// Like a real request, the lookup ends early if the exchange is aborted.
 					const aborted = Promise.withResolvers<never>();
 					init?.signal?.addEventListener("abort", () => aborted.reject(init.signal?.reason), { once: true });
@@ -112,7 +143,7 @@ describe("OAuth refresh budget", () => {
 			credentialId,
 			credentialFromRow: row => row,
 			forceRefresh: true,
-			refreshTimeoutMs: 50,
+			refreshTimeoutMs: budgetMs,
 			onRefreshFailure: error => failures.push(error),
 			refresh: async (credential, signal) => {
 				exchangeSignal = signal;
@@ -133,10 +164,21 @@ describe("OAuth refresh budget", () => {
 			},
 		});
 
+		// The grant has answered and the post-exchange work is pending: only now does the budget run out.
+		const firstEvent = await Promise.race([
+			whoamiRequested.promise.then(() => "post-exchange work started"),
+			refresh.then(
+				() => "refresh resolved",
+				() => "refresh rejected",
+			),
+		]);
+		expect(firstEvent).toBe("post-exchange work started");
+		expect(validRefreshTokens).toEqual(new Set(["r1"]));
+		vi.advanceTimersByTime(budgetMs);
+
 		// The caller stops waiting at the budget and sees the timeout.
 		await expect(refresh).rejects.toMatchObject(TIMED_OUT);
 		expect(failures).toHaveLength(1);
-		expect(validRefreshTokens).toEqual(new Set(["r1"]));
 
 		// The exchange itself runs on and still holds the lease.
 		expect(exchangeSignal?.aborted).toBe(false);
@@ -157,26 +199,38 @@ describe("OAuth refresh budget", () => {
 	});
 
 	test("a peer waiting on a held lease gives up at its budget", async () => {
+		vi.useFakeTimers();
+		const budgetMs = 50;
 		const [credentialId] = await seed(oauth("r0"));
+		const exchangeStarted = Promise.withResolvers<void>();
 		const hung = Promise.withResolvers<never>();
 		const first = auth.oauth.refreshStored(PROVIDER, {
 			credentialId,
 			credentialFromRow: row => row,
 			forceRefresh: true,
-			refreshTimeoutMs: 50,
-			refresh: () => hung.promise,
+			refreshTimeoutMs: budgetMs,
+			refresh: () => {
+				exchangeStarted.resolve();
+				return hung.promise;
+			},
 		});
+		await exchangeStarted.promise;
+		vi.advanceTimersByTime(budgetMs);
 		await expect(first).rejects.toMatchObject(TIMED_OUT);
 
-		const started = Date.now();
-		const peer = budgetedRefresh(credentialId!, 50);
+		const timersBefore = vi.getTimerCount();
+		const peer = budgetedRefresh(credentialId!, budgetMs);
+		await untilWaitingOnLease(peer.promise, timersBefore);
+		vi.advanceTimersByTime(budgetMs);
+		await nextTask();
+		expect(vi.getTimerCount()).toBe(timersBefore);
 		await expect(peer.promise).rejects.toMatchObject(TIMED_OUT);
-		expect(Date.now() - started).toBeLessThan(1_000);
 		expect(peer.state.exchanged).toBe(false);
 		hung.reject(new Error("done"));
 	});
 
 	test("closing auth storage mid-exchange still saves the rotated token and refuses new refreshes", async () => {
+		vi.useFakeTimers();
 		await seed(oauth("r0", 0));
 		const started = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
@@ -202,10 +256,12 @@ describe("OAuth refresh budget", () => {
 		).rejects.toMatchObject(SHUTDOWN);
 		release.resolve();
 		await expect(refresh).resolves.toMatchObject({ refreshed: true, credential: { refresh: "r1" } });
+		vi.useRealTimers();
 		expect(await reopenedCredential()).toMatchObject({ type: "oauth", refresh: "r1" });
 	});
 
 	test("closing auth storage mid-refresh on a store without leases still saves the rotated token", async () => {
+		vi.useFakeTimers();
 		// A store without the durable lease concern refreshes outside `refreshStored`.
 		const leaseless = new Proxy(store, {
 			get(target, key) {
@@ -231,6 +287,7 @@ describe("OAuth refresh budget", () => {
 		await expect(auth.oauth.refresh(credentialId!)).rejects.toMatchObject(SHUTDOWN);
 		release.resolve();
 		await refresh;
+		vi.useRealTimers();
 		expect(await reopenedCredential()).toMatchObject({ type: "oauth", refresh: "r1" });
 	});
 
@@ -240,7 +297,9 @@ describe("OAuth refresh budget", () => {
 	])(
 		"a credential removed while a $outcome exchange ran is not restored to the pool",
 		async ({ fails, result, pooled }) => {
+			vi.useFakeTimers();
 			const ids = await seed(oauth("a0"), oauth("b0", Date.now() + HOUR_MS), oauth("c0", Date.now() + HOUR_MS));
+			const exchangeStarted = Promise.withResolvers<void>();
 			const gate = Promise.withResolvers<void>();
 			const refresh = auth.oauth.refreshStored(PROVIDER, {
 				credentialId: ids[0],
@@ -248,12 +307,13 @@ describe("OAuth refresh budget", () => {
 				forceRefresh: true,
 				isDefinitiveFailure: () => true,
 				refresh: async () => {
+					exchangeStarted.resolve();
 					await gate.promise;
 					if (fails) throw new Error("invalid_grant");
 					return rotated("a1");
 				},
 			});
-			await Bun.sleep(0);
+			await exchangeStarted.promise;
 			await store.deleteAuthCredential(ids[1]!, "deleted by user");
 			gate.resolve();
 			await expect(refresh).resolves.toMatchObject(result);
@@ -262,27 +322,27 @@ describe("OAuth refresh budget", () => {
 	);
 
 	test("a waiter whose budget ran out does not take a lease that frees up", async () => {
+		vi.useFakeTimers();
+		const budgetMs = 20;
 		const [credentialId] = await seed(oauth("r0"));
 		expect(peerCanLease(credentialId!)).toBe(true);
-		// The peer lets go exactly when the waiter's budget has run out.
-		const start = Date.now();
-		const sleep = Bun.sleep;
-		vi.spyOn(Bun, "sleep").mockImplementation(async ms => {
-			await sleep(ms);
-			if (Date.now() - start >= 20) store.releaseCredentialRefreshLease(credentialId!, "peer");
-		});
-		const waiter = budgetedRefresh(credentialId!);
+		const timersBefore = vi.getTimerCount();
+		const waiter = budgetedRefresh(credentialId!, budgetMs);
+		await untilWaitingOnLease(waiter.promise, timersBefore);
+		store.releaseCredentialRefreshLease(credentialId!, "peer");
+		vi.advanceTimersByTime(budgetMs);
 		await expect(waiter.promise).rejects.toMatchObject(TIMED_OUT);
 		expect(waiter.state.exchanged).toBe(false);
 	});
 
 	test("a caller whose lease acquisition outlasts its budget does not start the exchange", async () => {
+		vi.useFakeTimers();
 		const [credentialId] = await seed(oauth("r0"));
-		// Acquisition succeeds, but only after a SQLite busy wait longer than the budget.
+		// Simulate a SQLite busy wait that spends more than the caller's 20ms budget.
 		const acquire = store.tryAcquireCredentialRefreshLease.bind(store);
 		vi.spyOn(store, "tryAcquireCredentialRefreshLease").mockImplementation((id, owner, expiresAt) => {
 			const acquired = acquire(id, owner, expiresAt);
-			Bun.sleepSync(30);
+			vi.advanceTimersByTime(30);
 			return acquired;
 		});
 		const caller = budgetedRefresh(credentialId!);

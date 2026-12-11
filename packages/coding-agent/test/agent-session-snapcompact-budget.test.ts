@@ -191,6 +191,10 @@ describe("AgentSession snapcompact frame-budget sizing", () => {
 	it("sizes a forced 2576px shape on OpenAI by the price the tokenizer will charge each frame", async () => {
 		// `5x8-bw` forces 2576px frames; OpenAI bills them 81² × 1.2 = 7,874 each, above the 5,024 default estimate.
 		const model = { ...getBundledModel("openai-codex", "gpt-6.1-sol")!, contextWindow: 400_000, maxTokens: 32_000 };
+		// Compaction sizes to the smallest window the chain reads, the requested model's included: the requested
+		// model is this one too, not only the route the agent holds.
+		session.modelRegistry.authStorage.keys.setRuntime("openai-codex", "test-key");
+		await session.setModelTemporary(model);
 		session.agent.setModel(model);
 		cfgSnapcompactShape.set(session.settings, "5x8-bw");
 		const shape = snapcompact.resolveShape(model, "5x8-bw");

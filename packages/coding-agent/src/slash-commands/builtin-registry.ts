@@ -27,6 +27,7 @@ import { parseSlashCommand } from "./helpers/parse";
 import type {
 	BuiltinSlashCommand,
 	ParsedSlashCommand,
+	SlashCommandHost,
 	SlashCommandResult,
 	SlashCommandRuntime,
 	SlashCommandSpec,
@@ -135,6 +136,17 @@ export function buildTuiBuiltinSlashCommands(runtime: TuiSlashCommandRuntime): R
  * ACP dispatcher requires `handle` and skips TUI-only entries.
  */
 export const BUILTIN_SLASH_COMMANDS_INTERNAL: ReadonlyArray<SlashCommandSpec> = BUILTIN_SLASH_COMMAND_REGISTRY;
+
+/** Host hooks shared by typed built-ins and extension `sendUserInput`. */
+export function tuiSlashCommandHost(ctx: InteractiveModeContext): SlashCommandHost {
+	return {
+		output: text => ctx.showStatus(text),
+		report: (title, text) => ctx.showCommandReport({ title, body: () => reportTextView(text.trim()) }),
+		refreshCommands: () => ctx.refreshSlashCommandState(),
+		reloadPlugins: () => reloadTuiPluginState(ctx),
+		notifySessionPinChanged: (sessionId, pinned) => ctx.applySessionPin(sessionId, pinned),
+	};
+}
 
 /**
  * Execute a builtin slash command in the interactive TUI.
@@ -245,19 +257,14 @@ function buildTuiSlashCommandRuntime(
 	command: SlashCommandSpec,
 	multilineReport = false,
 ): SlashCommandRuntime {
-	const showReport = (title: string, text: string) => {
-		ctx.showCommandReport({ title, body: () => reportTextView(text.trim()) });
-	};
+	const host = tuiSlashCommandHost(ctx);
 	return {
 		...facts,
-		output: (text: string) => {
-			if (multilineReport && text.includes("\n")) showReport(command.description, text);
-			else ctx.showStatus(text);
+		...host,
+		output: text => {
+			if (multilineReport && text.includes("\n")) host.report?.(command.description, text);
+			else host.output(text);
 		},
-		report: (title: string, text: string) => showReport(title, text),
-		refreshCommands: () => ctx.refreshSlashCommandState(),
-		reloadPlugins: () => reloadTuiPluginState(ctx),
-		notifySessionPinChanged: (sessionId: string, pinned: boolean) => ctx.applySessionPin(sessionId, pinned),
 	};
 }
 

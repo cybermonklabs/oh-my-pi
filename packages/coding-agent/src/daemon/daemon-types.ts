@@ -69,6 +69,12 @@ export interface UnitSnapshot {
 	state: DaemonState;
 	/** Every process the unit owns, main one first. */
 	pids: number[];
+	/**
+	 * Kernel start mark of the main process, independent of the wall clock.
+	 * Absent in older records or when it could not be read; such a process is
+	 * never signalled by its pid without first recovering its identity.
+	 */
+	processStart?: string;
 	createdAt: number;
 	startedAt: number;
 	readyAt?: number;

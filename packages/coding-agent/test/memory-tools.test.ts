@@ -118,7 +118,7 @@ function registerState(opts: RegisterStateOptions = {}): HindsightSessionState {
 		config: { ...loadHindsightConfig(Settings.isolated()), scoping: "global", globalScope: false, ...opts.config },
 		session: {
 			sessionId: TEST_SESSION_ID,
-			sessionManager: { getEntries: () => [] } as never,
+			sessionManager: { getEntries: () => [], getBranch: () => [] } as never,
 			emitNotice: opts.emitNotice ?? (() => {}),
 			getHindsightSessionState: () => registeredState,
 		} as never,
@@ -208,6 +208,9 @@ function hostSession(options: HostSessionOptions = {}): never {
 			options.listeners?.add(listener);
 			return () => options.listeners?.delete(listener);
 		},
+		// A state the backend installs binds its `/pause` holds to the session's disposal.
+		isDisposed: false,
+		addDisposer: () => {},
 	};
 	return session as never;
 }
@@ -460,6 +463,31 @@ describe("Hindsight memory tools", () => {
 		);
 		reflect.mockResolvedValue({ text: "  " } as never);
 		expect(await reflectText(session, "anything")).toBe(NO_REFLECTION);
+	});
+
+	it("the recall tool neither waits for the pause nor ends it", async () => {
+		const recallSpy = vi.spyOn(HindsightApi.prototype, "recall").mockRejectedValue(new Error("HTTP 503"));
+		const state = registerState({ config: { autoRecall: true, mentalModelsEnabled: false } });
+		// Left uncommitted so the second automatic attempt can only be held off by the pause.
+		const failed = await state.beforeAgentStartPrompt("Where is the deploy host?");
+		expect(failed?.context).toBeUndefined();
+		expect(typeof failed?.commit).toBe("function");
+		expect(state.hasRecalledForFirstTurn).toBe(false);
+		expect(recallSpy).toHaveBeenCalledTimes(1);
+
+		recallSpy.mockResolvedValueOnce({ results: [{ text: "the deploy host is alpha-7", id: "1" }] });
+		const tool = MemoryRecallTool.createIf(hindsightSession())!;
+		const result = await tool.execute("call-pause", { query: "deploy host" });
+		expect(result.content[0]).toEqual({
+			type: "text",
+			text: expect.stringContaining("- the deploy host is alpha-7"),
+		});
+		expect(recallSpy).toHaveBeenCalledTimes(2);
+
+		const paused = await state.beforeAgentStartPrompt("And the staging host?");
+		expect(paused?.context).toBeUndefined();
+		expect(typeof paused?.commit).toBe("function");
+		expect(recallSpy).toHaveBeenCalledTimes(2);
 	});
 });
 

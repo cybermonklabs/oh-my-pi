@@ -20,7 +20,7 @@ import { daemonClient } from "../../daemon/client";
 import type { UnitPolicy, UnitSnapshot } from "../../daemon/daemon-types";
 import { canonicalProjectDir } from "../../daemon/paths";
 import { type DaemonClient, type OpenRequest, type OpenResult, projectScope } from "../../daemon/protocol";
-import { workerEnvFromParent } from "../../subprocess/worker-client";
+import { commandEnvFromParent } from "../../subprocess/worker-client";
 import { ToolError, throwIfAborted } from "../tool-errors";
 import { findProfileLockOwner, probeCdpStatus } from "./attach";
 import { discardOwnedProfileSessions, resolveSharedBrowserLaunchSpec, seedOwnedProfilePreferences } from "./launch";
@@ -149,7 +149,7 @@ export async function ensureSharedBrowser(opts: {
 		proc: {
 			application: launch.executablePath,
 			args: launch.args,
-			env: workerEnvFromParent(),
+			env: commandEnvFromParent(),
 			cwd: projectDir,
 			pty: false,
 			ready: { log: READY_LOG_PATTERN, timeoutMs: READY_TIMEOUT_MS },

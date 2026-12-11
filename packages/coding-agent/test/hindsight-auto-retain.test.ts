@@ -10,8 +10,10 @@ import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state
 import type { HindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 
 import { hindsightConfig } from "./helpers/Ucodingagen27";
+import { assistantMessage } from "./hindsight-retain-harness";
 
 /** Retain stub whose calls block until the test releases them, tracking overlap. */
 class GatedHindsightApi extends HindsightApi {
@@ -52,21 +54,18 @@ class GatedHindsightApi extends HindsightApi {
 
 /** `priorTurns`: turns the transcript holds before the state starts tracking (a resumed session). */
 function makeHarness(overrides: Partial<HindsightConfig> = {}, aliasOf?: HindsightSessionState, priorTurns = 0) {
-	const entries: unknown[] = [];
+	const sessionManager = SessionManager.inMemory();
 	let turn = 0;
 	const addTurn = () => {
 		turn++;
-		entries.push({ type: "message", message: { role: "user", content: `question ${turn}` } });
-		entries.push({
-			type: "message",
-			message: { role: "assistant", content: [{ type: "text", text: `answer ${turn}` }] },
-		});
+		sessionManager.appendMessage({ role: "user", content: `question ${turn}`, timestamp: Date.now() });
+		sessionManager.appendMessage(assistantMessage([{ type: "text", text: `answer ${turn}` }], "stop"));
 	};
 	for (let i = 0; i < priorTurns; i++) addTurn();
 	const listeners = new Set<(event: AgentSessionEvent) => void>();
 	let owner: HindsightSessionState | undefined;
 	const session = {
-		sessionManager: { getEntries: () => entries },
+		sessionManager,
 		subscribe(listener: (event: AgentSessionEvent) => void) {
 			listeners.add(listener);
 			return () => listeners.delete(listener);

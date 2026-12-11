@@ -150,6 +150,7 @@ export function mergeRefreshedCredential<T extends OAuthCredential>(current: T, 
 		kiroProfileArn: refreshed.kiroProfileArn ?? current.kiroProfileArn,
 		dpopNonce: refreshed.dpopNonce ?? current.dpopNonce,
 		...mergeRefreshedOrganizationScope(current, refreshed),
+		workspaceId: refreshed.workspaceId ?? current.workspaceId,
 		authorizedAt: refreshed.authorizedAt ?? current.authorizedAt,
 		// Login states when the grant ends. A refresh may report a per-rotation
 		// lifetime, so like Claude Code it can only bring a known end forward.

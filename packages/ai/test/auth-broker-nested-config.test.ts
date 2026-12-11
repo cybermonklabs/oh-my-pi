@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { resolveAuthBrokerConfig } from "@oh-my-pi/pi-ai/auth-broker";
+import { allowAuthBrokerForTests, resolveAuthBrokerConfig } from "@oh-my-pi/pi-ai/auth-broker";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { withEnv } from "./helpers";
 
@@ -12,6 +12,8 @@ test.each([
 		`"auth.broker.url": https://flat.example\n"auth.broker.token": flat-token\n${NESTED}`,
 	],
 ])("%s", async (_name, yaml) => {
+	using _nestedBroker = allowAuthBrokerForTests("https://nested.example");
+	using _flatBroker = allowAuthBrokerForTests("https://flat.example");
 	await using temp = await TempDir.create("@pi-ai-auth-broker-config-");
 	await Bun.write(temp.join("config.yml"), yaml);
 	await withEnv({ OMP_AUTH_BROKER_URL: undefined, OMP_AUTH_BROKER_TOKEN: undefined }, async () => {

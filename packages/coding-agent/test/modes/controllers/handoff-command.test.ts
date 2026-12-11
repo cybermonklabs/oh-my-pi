@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, expect, it } from "bun:test";
+import { afterEach, beforeAll, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
@@ -13,7 +13,10 @@ import { initTheme } from "../../../src/ui/theme/service";
 import { createModeTerminal } from "../../helpers/mode-terminal";
 
 beforeAll(() => initTheme());
-afterEach(() => resetSettingsForTest());
+afterEach(() => {
+	vi.restoreAllMocks();
+	resetSettingsForTest();
+});
 
 /** The background run's working row in the empty status row. */
 const IDLE_ROW = "Compacting context in the background…";
@@ -96,10 +99,15 @@ it("runs /handoff from the live composer and keeps the reply on the compacted tr
 	const livePrompt = h.session.prompt("Keep working on the report");
 	await h.liveStarted.promise;
 	await h.shows("Working");
+	const compact = vi.spyOn(h.session, "compact");
 
 	h.terminal.type("/handoff keep report constraints");
 	h.terminal.press("enter");
 	await h.handoffStarted.promise;
+	expect(compact).toHaveBeenCalledWith("keep report constraints", {
+		mode: "handoff",
+		origin: "outside",
+	});
 	await h.shows(HUD_ROW, "Working");
 	expect(JSON.stringify(h.side.calls[0]?.context.messages)).toContain("keep report constraints");
 

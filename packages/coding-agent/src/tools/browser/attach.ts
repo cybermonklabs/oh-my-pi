@@ -914,12 +914,15 @@ async function pickPageFromList(pages: Page[], options: PickTargetOptions): Prom
 
 /**
  * SIGTERM the process tree, wait briefly, then SIGKILL anything still alive.
- * Single-process variant for our own spawned children.
+ * A child that leads its own process group (as Chromium launched by puppeteer does) is ended with that group,
+ * so a process forked during shutdown cannot outlive its parent outside the tree. An app in omp's own group
+ * is ended by its tree alone.
  */
 export async function gracefulKillTreeOnce(pid: number, gracePeriodMs = 2000): Promise<void> {
 	const process = Process.fromPid(pid);
 	if (!process) return;
-	await process.terminate({ gracefulMs: gracePeriodMs, timeoutMs: 500 });
+	const group = process.groupId() === pid;
+	await process.terminate({ gracefulMs: gracePeriodMs, timeoutMs: 500, group });
 }
 
 /** SIGKILL the process tree at once, for our own child whose graceful shutdown has nothing worth keeping. */

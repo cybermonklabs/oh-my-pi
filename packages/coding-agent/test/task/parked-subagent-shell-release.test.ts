@@ -7,6 +7,7 @@
 import { expect, it, vi } from "bun:test";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { resetSettingsForTest } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -77,6 +78,8 @@ it("releases a parked subagent's persistent shell so a revive starts a fresh one
 		expect(checked).toContain("mark-unset");
 		expect(checked).not.toContain("kept");
 	} finally {
+		// Before the shared workspace teardown closes the settings store.
+		resetSettingsForTest();
 		mock.reset();
 		authStorage.close();
 	}

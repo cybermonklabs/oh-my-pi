@@ -4,6 +4,7 @@ import {
 	type AgentMessage,
 	type AgentOptions,
 	type AgentTool,
+	agentPauseGate,
 	AppendOnlyContextManager,
 	type StreamFn,
 	ThinkingLevel,
@@ -13,6 +14,7 @@ import {
 	type AssistantMessage,
 	type Context,
 	clearCustomApis,
+	type completeSimple,
 	type ImageContent,
 	type Message,
 	type Model,
@@ -56,6 +58,7 @@ import { convertToLlm, INTERRUPTED_THINKING_MESSAGE_TYPE } from "@oh-my-pi/pi-co
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgTemperature, cfgTopP } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { ImageDescriptions } from "@oh-my-pi/pi-coding-agent/utils/image-vision-fallback";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { acpSlash, tuiSlash } from "./helpers/codingagen-29";
@@ -69,6 +72,8 @@ function createModelRegistryStub(key = "key") {
 		resolver: vi.fn(() => async () => key),
 		authStorage: { usage: { ingestHeaders: vi.fn() }, oauth: { identity: vi.fn() } },
 		hasLazyRuntimeMetadata: vi.fn(() => false),
+		find: vi.fn(() => undefined),
+		selectorSuppression: vi.fn(() => undefined),
 	};
 }
 
@@ -223,6 +228,9 @@ describe("AgentSession message pipeline", () => {
 	const cleanups: Array<() => void> = [];
 
 	afterEach(async () => {
+		// The gate is process-global and every loop parks on it: a failed
+		// assertion inside a pause would strand every test that follows.
+		agentPauseGate.resume();
 		vi.restoreAllMocks();
 		clearCustomApis();
 		for (const session of sessions.splice(0)) await session.dispose();
@@ -378,10 +386,11 @@ describe("AgentSession message pipeline", () => {
 		return { ...scripted, sdk: sdkSession(localModel(scripted.api), { settings, toolNames: [tool], ...options }) };
 	}
 
-	function sideSession(chunks: string[], obfuscator?: SecretObfuscator): AgentSession {
+	function sideSession(chunks: string[], obfuscator?: SecretObfuscator, onStream?: () => void): AgentSession {
 		return makeSession({
 			obfuscator,
 			sideStreamFn: () => {
+				onStream?.();
 				const stream = new AssistantMessageEventStream();
 				const message = createAssistantMessage(chunks.join(""));
 				for (const delta of chunks) stream.push({ type: "text_delta", contentIndex: 0, delta, partial: message });
@@ -390,6 +399,111 @@ describe("AgentSession message pipeline", () => {
 			},
 		});
 	}
+
+	// A side turn runs outside `agentLoop`, which is where `/pause` is polled:
+	// a paused session was still paying for automatic titles and predictions.
+	it("holds an ephemeral side turn until the pause gate releases", async () => {
+		let streams = 0;
+		const session = sideSession(["A"], undefined, () => {
+			streams++;
+		});
+		agentPauseGate.pause();
+		try {
+			const turn = session.runEphemeralTurn({ promptText: "Question?" });
+			for (let tick = 0; tick < 50; tick++) await Promise.resolve();
+			expect(streams).toBe(0);
+			agentPauseGate.resume();
+			expect((await turn).replyText).toBe("A");
+			expect(streams).toBe(1);
+		} finally {
+			agentPauseGate.resume();
+		}
+	});
+
+	// The entry test is passed by the time `/pause` arrives here: the turn is
+	// already awaiting its image, history and side-context preparation, and the
+	// provider request is what must not start.
+	it("holds an ephemeral side turn paused after it began preparing", async () => {
+		let streams = 0;
+		const session = sideSession(["A"], undefined, () => {
+			streams++;
+		});
+		const turn = session.runEphemeralTurn({ promptText: "Question?" });
+		agentPauseGate.pause();
+		try {
+			for (let tick = 0; tick < 200; tick++) await Promise.resolve();
+			expect(streams).toBe(0);
+		} finally {
+			agentPauseGate.resume();
+		}
+		expect((await turn).replyText).toBe("A");
+		expect(streams).toBe(1);
+	});
+
+	it.each(["in-flight", "paused"] as const)(
+		"disposal aborts an ephemeral turn's shared image description while %s",
+		async phase => {
+			using artifacts = TempDir.createSync("@ephemeral-image-disposal-");
+			const settings = isolated();
+			const entered = Promise.withResolvers<AbortSignal>();
+			const stopped = Promise.withResolvers<void>();
+			const completeImpl = (async (_model, _context, options) => {
+				const signal = options!.signal!;
+				if (phase === "paused") agentPauseGate.pause();
+				entered.resolve(signal);
+				try {
+					if (phase === "paused") await options!.beforeDispatch?.();
+					signal.throwIfAborted();
+					const aborted = Promise.withResolvers<never>();
+					signal.addEventListener("abort", () => aborted.reject(signal.reason), { once: true });
+					return await aborted.promise;
+				} finally {
+					stopped.resolve();
+				}
+			}) as typeof completeSimple;
+			const descriptions = new ImageDescriptions(() => ({
+				settings,
+				modelRegistry: {
+					...createModelRegistryStub(),
+					getAvailable: () => [MINI],
+					getAvailableForProviders: () => [MINI],
+				},
+				localProtocolOptions: { getArtifactsDir: () => artifacts.path(), getSessionId: () => "test-session" },
+				completeImpl,
+			}));
+			const side = recorder();
+			const caller = new AbortController();
+			const session = makeSession({
+				model: { ...MINI, input: ["text"] },
+				settings,
+				imageDescriptions: descriptions,
+				agentOptions: { transformProviderContext: descriptions.transform },
+				sideStreamFn: side.fn,
+			});
+			const turn = session.runEphemeralTurn({
+				promptText: "Describe the image",
+				promptImages: [
+					{
+						type: "image",
+						mimeType: "image/png",
+						data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
+					},
+				],
+				signal: caller.signal,
+			});
+			// Bun's promise matchers wait eagerly; observe settlement without blocking disposal.
+			const settled = turn.catch(() => {});
+			const signal = await entered.promise;
+			await session.dispose();
+			expect(signal.aborted).toBe(true);
+			expect(caller.signal.aborted).toBe(false);
+			await settled;
+			await expect(turn).rejects.toThrow("Session disposed");
+			await stopped.promise;
+			agentPauseGate.resume();
+			expect(side.contexts).toHaveLength(0);
+		},
+	);
 
 	const sideSecret = "EPHEMERAL_DISPLAY_SECRET";
 	const makeSideObfuscator = () => new SecretObfuscator([{ type: "plain", content: sideSecret }]);
@@ -735,6 +849,38 @@ describe("AgentSession message pipeline", () => {
 		await expect(nested).resolves.toMatchObject({ replyText: "Answer" });
 		expect(side.contexts).toHaveLength(3);
 		expect(hookErrors).toHaveLength(3);
+	});
+
+	it("applies transformContext before convertToLlm", async () => {
+		const inputMessages: AgentMessage[] = [{ role: "user", content: "hello", timestamp: Date.now() }];
+		const transformedMessages: AgentMessage[] = [
+			...inputMessages,
+			{ role: "user", content: "injected context", timestamp: Date.now() },
+		];
+		const convertedMessages: Message[] = [
+			{
+				role: "user",
+				content: [{ type: "text", text: "converted" }],
+				attribution: "user",
+				timestamp: Date.now(),
+			},
+		];
+		const transformContext = vi.fn(async (messages: AgentMessage[], signal?: AbortSignal) => {
+			expect(signal).toBe(abortController.signal);
+			return [...messages, ...transformedMessages.slice(messages.length)];
+		});
+		const convertToLlm = vi.fn(async (_messages: AgentMessage[]) => {
+			return convertedMessages;
+		});
+		const abortController = new AbortController();
+		const session = makeSession({ transformContext, convertToLlm });
+
+		const result = await session.convertMessagesToLlm(inputMessages, abortController.signal);
+
+		expect(transformContext).toHaveBeenCalledWith(inputMessages, abortController.signal);
+		// The conversion also gets the route the request goes to (the serving route here), so it builds for that route.
+		expect(convertToLlm.mock.calls[0]?.[0]).toEqual(transformedMessages);
+		expect(result).toEqual(convertedMessages);
 	});
 
 	it("applies the destination's reasoning policy to notes added by a context transform", async () => {
@@ -1270,7 +1416,12 @@ describe("AgentSession message pipeline", () => {
 		);
 		const session = makeSession({
 			model,
-			modelRegistry: { getApiKey: vi.fn(async () => "old-key"), resolver } as never,
+			modelRegistry: {
+				getApiKey: vi.fn(async () => "old-key"),
+				resolver,
+				find: () => undefined,
+				selectorSuppression: () => undefined,
+			} as never,
 		});
 
 		const result = await session.runEphemeralTurn({ promptText: "Question?" });
@@ -1453,6 +1604,14 @@ describe("AgentSession message pipeline", () => {
 		setMnemopiSessionState(session, {
 			aliasOf: undefined,
 			setSessionId(_sessionId: string) {},
+			conversationTracking() {
+				return {
+					lastRetainedTurn: 0,
+					retentionCursorLoaded: false,
+					hasRecalledForFirstTurn: memory.remembered,
+					lastRecallSnippet: undefined,
+				};
+			},
 			resetConversationTracking() {
 				memory.remembered = false;
 			},

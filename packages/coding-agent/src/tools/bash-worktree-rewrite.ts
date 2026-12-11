@@ -1,4 +1,4 @@
-import { extractFlatShellCommandSegments, tokenizeShellSegments } from "./shell-tokenize";
+import { extractFlatShellCommandSegments, lexShellCommand, tokenizeShellSegments } from "./shell-tokenize";
 
 const SHELL_EXPANSION = /[$`~*?[\]{}<>]/;
 const BARE_SAFE = /^[A-Za-z0-9_./:@%+=,-]+$/;
@@ -7,11 +7,26 @@ function shellQuote(value: string): string {
 	return BARE_SAFE.test(value) ? value : `'${value.replaceAll("'", `'\\''`)}'`;
 }
 
-function rewriteSegment(text: string, ompCmd: readonly string[]): string | undefined {
+export interface RewriteGitWorktreeAddOptions {
+	/**
+	 * Lock every rewritten add that names no `--lock` of its own with this
+	 * reason, as a git wrapper that locks every add would. The rewrite runs omp
+	 * in place of `git`, so no such wrapper sees the call. Empty or absent
+	 * leaves the worktree unlocked.
+	 */
+	lockReason?: string;
+}
+
+function rewriteSegment(
+	text: string,
+	ompCmd: readonly string[],
+	options: RewriteGitWorktreeAddOptions,
+): string | undefined {
 	if (SHELL_EXPANSION.test(text)) return undefined;
-	const tokenLists = tokenizeShellSegments(text);
-	if (tokenLists.length !== 1) return undefined;
-	const tokens = tokenLists[0];
+	if (tokenizeShellSegments(text).length !== 1) return undefined;
+	// Every word, an empty quoted one (`--reason ''`) included, so a value
+	// never shifts onto the next argument.
+	const tokens = lexShellCommand(text).flatMap(token => (token.kind === "word" ? [token.value] : []));
 	if (tokens[0] !== "git") return undefined;
 
 	let index = 1;
@@ -27,6 +42,8 @@ function rewriteSegment(text: string, ompCmd: readonly string[]): string | undef
 	let branch: [flag: string, name: string] | undefined;
 	let detach = false;
 	let quiet = false;
+	let lock = false;
+	let reason: string | undefined;
 	let flagsEnded = false;
 	const positionals: string[] = [];
 	while (index < tokens.length) {
@@ -39,21 +56,51 @@ function rewriteSegment(text: string, ompCmd: readonly string[]): string | undef
 			branch = [token, value];
 		} else if (token === "--detach" || token === "-d") detach = true;
 		else if (token === "-q" || token === "--quiet") quiet = true;
+		else if (token === "--lock") lock = true;
+		else if (token === "--reason") {
+			const value = tokens[index++];
+			if (value === undefined) return undefined;
+			reason = value;
+		} else if (token.startsWith("--reason=")) reason = token.slice("--reason=".length);
 		else return undefined;
 	}
 	if (positionals.length < 1 || positionals.length > 2) return undefined;
+	// git refuses a reason without a lock; let it say so.
+	if (reason !== undefined && !lock) return undefined;
+	// git refuses `-b`/`-B` with `--detach` and creates nothing; let it say so.
+	if (branch && detach) return undefined;
 
 	const argv = [...ompCmd, "worktree", "add"];
 	if (cwd) argv.push("-C", cwd);
 	if (branch) argv.push(...branch);
 	if (detach) argv.push("--detach");
 	if (quiet) argv.push("-q");
+	// One `--reason=<value>` argument, so a reason that starts with `-` is
+	// never read as an option.
+	if (lock) {
+		argv.push("--lock");
+		if (reason !== undefined) argv.push(`--reason=${reason}`);
+	} else if (options.lockReason?.trim()) {
+		argv.push("--lock", `--reason=${options.lockReason}`);
+	}
 	argv.push("--", ...positionals);
 	return argv.map(shellQuote).join(" ");
 }
 
-/** Route supported `git worktree add` segments through omp (clone-first materialization); anything else is left to git. */
-export function rewriteGitWorktreeAdd(command: string, ompCmd: readonly string[]): string {
+/**
+ * Rewrites supported `git worktree add` shell segments through omp so worktree
+ * creation uses clone-first materialization. Unsupported shell syntax and git
+ * flags are deliberately left for git to handle unchanged.
+ */
+export function rewriteGitWorktreeAdd(
+	command: string,
+	ompCmd: readonly string[],
+	options: RewriteGitWorktreeAddOptions = {},
+): string {
+	// Bash removes a backslash-newline (a line continuation) outside single
+	// quotes, and the lexer keeps both bytes; a command holding one is left to
+	// git, so no argument reaches omp with other bytes than bash gives git.
+	if (/\\\n/.test(command)) return command;
 	const segments = extractFlatShellCommandSegments(command);
 	if (segments.length === 0 || segments.some(segment => segment.pipedStdin)) return command;
 
@@ -63,7 +110,7 @@ export function rewriteGitWorktreeAdd(command: string, ompCmd: readonly string[]
 		const start = command.indexOf(segment.text, cursor);
 		if (start < 0) return command;
 		result += command.slice(cursor, start);
-		result += rewriteSegment(segment.text, ompCmd) ?? segment.text;
+		result += rewriteSegment(segment.text, ompCmd, options) ?? segment.text;
 		cursor = start + segment.text.length;
 	}
 	return result + command.slice(cursor);

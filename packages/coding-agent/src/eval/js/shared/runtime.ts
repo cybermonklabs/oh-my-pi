@@ -16,6 +16,7 @@ import type { EvalTableColumn } from "../../../tools/details/eval";
 import { type EvalDisplayOutput, evalImageMetadata } from "../../types";
 import { indexPreludeSnippets, samePreludeSnippet } from "../../prelude-sync";
 import type { EvalPreludeSource } from "../worker-protocol";
+import { abandonedRunError, REALM_RUN, throwIfRunAbandoned } from "./abandoned-run";
 import { createHelpers, type HelperBundle } from "./helpers";
 import { awaitMaybePromise, indirectEval } from "./indirect-eval";
 import { LocalModuleLoader } from "./local-module-loader";
@@ -74,6 +75,8 @@ export interface RunContext {
 	touchLog?: RunTouchLog;
 	finalExpressionSet: boolean;
 	finalExpressionValue: unknown;
+	/** Set when the runtime was disposed before this run's code settled. */
+	abandoned?: { reason: unknown };
 }
 
 export interface RuntimeOptions {
@@ -205,6 +208,8 @@ export class JsRuntime {
 	#installedPreludes = new Map<string, EvalPreludeSource>();
 	#disposed = false;
 	#runHookResolver = () => this.#als.getStore()?.hooks;
+	/** Runs whose code has not settled; disposal abandons them. */
+	#liveRuns = new Set<RunContext>();
 
 	#ownGlobal(key: string): void {
 		if (this.#ownedGlobalKeys.has(key)) return;
@@ -254,13 +259,15 @@ export class JsRuntime {
 		this.helpers = createHelpers({
 			cwd: () => this.#activeCwd(),
 			env: this.#env,
-			localRoots: () => this.#als.getStore()?.localRoots ?? this.#localRoots,
+			localRoots: () => this.#activeRun()?.localRoots ?? this.#localRoots,
 			writeText: async (filePath, text) => {
 				const hooks = this.#activeHooks("write");
 				// Outside a run there is no host session to journal it under; write in place.
 				// `__write__`: host handler in `eval/write-bridge.ts`.
-				if (hooks) await hooks.callTool("__write__", { path: filePath, content: text });
-				else await Bun.write(filePath, text);
+				if (hooks) {
+					await this.#hostCall(() => hooks.callTool("__write__", { path: filePath, content: text }));
+					throwIfRunAbandoned();
+				} else await Bun.write(filePath, text);
 			},
 			emitStatus: event => this.#activeHooks("emitStatus")?.onDisplay({ type: "status", event }),
 		});
@@ -369,9 +376,11 @@ export class JsRuntime {
 			finalExpressionSet: false,
 			finalExpressionValue: undefined,
 		};
+		this.#liveRuns.add(context);
 		try {
-			return await this.#als.run(context, callback);
+			return await REALM_RUN.run(context, () => this.#als.run(context, callback));
 		} finally {
+			this.#liveRuns.delete(context);
 			this.#recordGlobals();
 			leaveRun();
 		}
@@ -395,46 +404,52 @@ export class JsRuntime {
 			finalExpressionSet: false,
 			finalExpressionValue: undefined,
 		};
+		this.#liveRuns.add(context);
 		try {
-			return await this.#als.run(context, async () => {
-				const wrapped = await wrapCode(code);
-				let value: unknown;
-				hooks.onEvaluate?.();
-				try {
-					value = indirectEval(wrapped.source, filename);
-				} catch (error) {
-					// The engine's own compile SyntaxError has no usable cell position; surface Babel's.
-					// Sync cells run inside indirectEval, so a SyntaxError may also be a runtime one
-					// (e.g. JSON.parse); only diagnose when the source itself fails to compile as a script.
-					if (error instanceof SyntaxError && !compiles(wrapped.source)) {
-						throw (await diagnoseCellSyntaxError(code)) ?? error;
+			return await REALM_RUN.run(context, () =>
+				this.#als.run(context, async () => {
+					const wrapped = await wrapCode(code);
+					// Compiling can wait while disposal gives another runtime this realm.
+					if (context.abandoned) throw abandonedRunError(context.abandoned.reason);
+					let value: unknown;
+					hooks.onEvaluate?.();
+					try {
+						value = indirectEval(wrapped.source, filename);
+					} catch (error) {
+						// The engine's own compile SyntaxError has no usable cell position; surface Babel's.
+						// Sync cells run inside indirectEval, so a SyntaxError may also be a runtime one
+						// (e.g. JSON.parse); only diagnose when the source itself fails to compile as a script.
+						if (error instanceof SyntaxError && !compiles(wrapped.source)) {
+							throw (await diagnoseCellSyntaxError(code)) ?? error;
+						}
+						throw error;
 					}
-					throw error;
-				}
-				if (wrapped.finalExpressionReturned) {
-					const awaited = await awaitMaybePromise(value);
-					if (context.finalExpressionSet) {
-						const finalValue = context.finalExpressionValue;
-						context.finalExpressionSet = false;
-						context.finalExpressionValue = undefined;
-						const settled = await awaitMaybePromise(finalValue);
-						return wrapped.finalExpressionSuppressed ? undefined : settled;
+					if (wrapped.finalExpressionReturned) {
+						const awaited = await awaitMaybePromise(value);
+						if (context.finalExpressionSet) {
+							const finalValue = context.finalExpressionValue;
+							context.finalExpressionSet = false;
+							context.finalExpressionValue = undefined;
+							const settled = await awaitMaybePromise(finalValue);
+							return wrapped.finalExpressionSuppressed ? undefined : settled;
+						}
+						return awaited;
 					}
-					return awaited;
-				}
-				// Classification is best-effort; keep the engine's completion for valid syntax
-				// the parser does not understand rather than silently dropping its result.
-				if (wrapped.finalExpressionReturned === null) return await awaitMaybePromise(value);
-				// The async wrapper's value is an explicit top-level `return`. A plain script's completion
-				// value is whatever statement ran last (an `if` body, the expression before a trailing
-				// `const`); as in Python, that is not the cell's result.
-				if (wrapped.asyncWrapped) return await awaitMaybePromise(value);
-				// Discard the displayed value, not its failure: assigned promises must still
-				// settle inside this run instead of rejecting unhandled in a persistent worker.
-				await awaitMaybePromise(value);
-				return undefined;
-			});
+					// Classification is best-effort; keep the engine's completion for valid syntax
+					// the parser does not understand rather than silently dropping its result.
+					if (wrapped.finalExpressionReturned === null) return await awaitMaybePromise(value);
+					// The async wrapper's value is an explicit top-level `return`. A plain script's completion
+					// value is whatever statement ran last (an `if` body, the expression before a trailing
+					// `const`); as in Python, that is not the cell's result.
+					if (wrapped.asyncWrapped) return await awaitMaybePromise(value);
+					// Discard the displayed value, not its failure: assigned promises must still
+					// settle inside this run instead of rejecting unhandled in a persistent worker.
+					await awaitMaybePromise(value);
+					return undefined;
+				}),
+			);
 		} finally {
+			this.#liveRuns.delete(context);
 			this.#recordGlobals();
 			leaveRun();
 		}
@@ -446,17 +461,32 @@ export class JsRuntime {
 		logConsoleArgs("log", [value], hooks);
 	}
 
+	/** This runtime's current run; abandoned code of any runtime is refused. */
+	#activeRun(): RunContext | undefined {
+		throwIfRunAbandoned();
+		return this.#als.getStore();
+	}
+
 	#activeCwd(): string {
-		return this.#als.getStore()?.cwd ?? this.#cwd;
+		return this.#activeRun()?.cwd ?? this.#cwd;
 	}
 
 	#activeFilename(): string | undefined {
-		const filename = this.#als.getStore()?.filename;
+		const filename = this.#activeRun()?.filename;
 		return filename && path.isAbsolute(filename) ? filename : undefined;
 	}
 
+	/**
+	 * Host tool calls and work they start must write to the real streams, even after the guest is abandoned.
+	 * Leave both run stores, but keep the browser runner's separate nesting context so a tool can start a run.
+	 * The bridge checks for abandonment again after returning to the guest's context.
+	 */
+	#hostCall<T>(call: () => T): T {
+		return REALM_RUN.exit(() => this.#als.exit(call));
+	}
+
 	#activeHooks(action: string): RuntimeHooks | undefined {
-		const hooks = this.#als.getStore()?.hooks;
+		const hooks = this.#activeRun()?.hooks;
 		if (!hooks) {
 			logger.warn("js runtime helper called outside an active run", { action });
 		}
@@ -506,13 +536,17 @@ export class JsRuntime {
 			__omp_call_tool__: async (name: string, args: unknown) => {
 				const hooks = this.#activeHooks("tool");
 				if (!hooks) return undefined;
-				return surfaceBridgedToolImages(await hooks.callTool(name, args), hooks);
+				const result = await this.#hostCall(() => hooks.callTool(name, args));
+				throwIfRunAbandoned();
+				return surfaceBridgedToolImages(result, hooks);
 			},
 			__omp_prelude__: async (name: string, parameters: unknown) => {
 				const hooks = this.#activeHooks("prelude");
 				if (!hooks) return undefined;
 				const payload = { name, parameters };
-				return surfaceBridgedToolImages(await hooks.callTool("__prelude__", payload), hooks);
+				const result = await this.#hostCall(() => hooks.callTool("__prelude__", payload));
+				throwIfRunAbandoned();
+				return surfaceBridgedToolImages(result, hooks);
 			},
 			__omp_import__: async (source: string, options?: ImportCallOptions) => {
 				const filename = this.#activeFilename();
@@ -559,7 +593,7 @@ export class JsRuntime {
 				if (table) hooks.onDisplay({ type: "view", text: buffer, view: table });
 			},
 			__omp_set_final_expr__: (value: unknown) => {
-				const context = this.#als.getStore();
+				const context = this.#activeRun();
 				if (!context) {
 					logger.warn("js runtime final expression set outside an active run");
 					return;
@@ -604,6 +638,10 @@ export class JsRuntime {
 			activeGlobalRunOwner = null;
 			activeGlobalRunDepth = 0;
 		}
+		// In-process code cannot be stopped; fence it from every runtime if it resumes later.
+		const reason = new Error("The JS runtime was disposed during this run");
+		for (const context of this.#liveRuns) context.abandoned = { reason };
+		this.#liveRuns.clear();
 		RUN_HOOK_RESOLVERS.delete(this.#runHookResolver);
 		for (const key of this.#ownedGlobalKeys) releaseGlobalKey(key, this.#globalOwner);
 		this.#ownedGlobalKeys.clear();
@@ -721,6 +759,21 @@ function enterGlobalRun(owner: symbol, action: string): () => void {
 /** Resolvers for each live runtime's active-run hooks (one per JsRuntime instance). */
 const RUN_HOOK_RESOLVERS = new Set<() => RuntimeHooks | undefined>();
 
+/** How much of the realm's shared global table live runtimes hold. */
+export interface GlobalTableSize {
+	/** Owner entries over every reserved global's stack. */
+	entries: number;
+	/** Runtimes whose active-run hooks the stdio routing consults. */
+	runtimes: number;
+}
+
+/** Test hook: a runtime that ends without disposal leaves its entries here. */
+export function globalTableSizeForTest(): GlobalTableSize {
+	let entries = 0;
+	for (const stack of GLOBAL_STACKS.values()) entries += stack.entries.length;
+	return { entries, runtimes: RUN_HOOK_RESOLVERS.size };
+}
+
 /** Streams whose `write` the runtime has already wrapped (patch-once guard). */
 const PATCHED_STDIO_STREAMS = new WeakSet<NodeJS.WriteStream>();
 
@@ -751,9 +804,16 @@ function patchStdioOnce(): void {
 		PATCHED_STDIO_STREAMS.add(stream);
 		const original = stream.write.bind(stream) as (...args: unknown[]) => boolean;
 		const routed = (chunk: unknown, encoding?: unknown, callback?: unknown): boolean => {
+			const cb = typeof encoding === "function" ? encoding : callback;
+			// A disposed runtime's resolver is gone, but its guest's late writes must not reach the real stream.
+			// Do not throw: host code reached through a facade can treat a throwing write as fatal.
+			// Tool calls leave the run stores in #hostCall, so their host writes are never dropped.
+			if (REALM_RUN.getStore()?.abandoned) {
+				if (typeof cb === "function") (cb as (error?: Error | null) => void)();
+				return true;
+			}
 			const hooks = activeRunHooks();
 			if (!hooks) return original(chunk, encoding, callback);
-			const cb = typeof encoding === "function" ? encoding : callback;
 			const enc = typeof encoding === "string" ? (encoding as BufferEncoding) : undefined;
 			hooks.onText(chunkToString(chunk, enc));
 			if (typeof cb === "function") (cb as (error?: Error | null) => void)();

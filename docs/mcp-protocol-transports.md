@@ -33,11 +33,18 @@ Declared in `src/mcp/host/contract.ts`; the host strips `omp/*` `_meta` keys bef
 | Extension | Direction | Meaning |
 | --- | --- | --- |
 | `_meta["omp/cache"] = "stale-ok"` | request | answer from the store even past its TTL without starting the server; the host revalidates and notifies on change |
+| `_meta["omp/cache"] = "cache-only"` | request | answer only from the store, even past its TTL, never starting or revalidating the server; a miss is a host error with `code: "cache_miss"`. A dormant `lazy` server's link sends it; the host also reads results stored under the server's other `requestIdFormat` values |
+| `cacheOnly: true` in the `resolve` spec | session → host | return stored era metadata or a typed `{ seed: tools }` snapshot without an era or capabilities; never probe (`cache_miss` when neither is available) |
+| `catalogKey` / `catalogSeed` in the `resolve` spec | session → host | `catalogKey` is a hash scoped to the unresolved configuration, helper cwd and account/profile context. It selects an existing host catalog, not a live identity. A verified old `catalogSeed` imports tools only into the same result store; it cannot establish discovery or an era |
+| `unresolvedCredentials: true` in the `resolve` spec | session → host | command references are not credential values: a dormant lookup may use its configuration-scoped tool seed, but cannot treat those references as a native endpoint identity |
 | `_meta["omp/cache"] = "no-store"` | request | ask the server itself and leave the store untouched (connection tests, auth probes) |
 | `_meta["omp/stale"] = true` | result | the served entry was past its TTL |
 | `omp/status` | host → session | era, state (`idle`, `starting`, `running`, `failed`), pid, attached sessions, last exit |
 | `omp/restart` | session → host | stop the upstream now and clear its crash history |
 | `omp/roots` | session → host | the session's roots, for a handshake-era server's `roots/list` |
+| `omp/credentials { requestId }` | host → session request | a handshake-era server refused to resume the stream of accepted request `requestId` with `401`/`403`; the session answers `{ headers }` with refreshed request headers or `{}` |
+
+A session uses the daemon's host only when the daemon advertises the `mcp` module version (`MCP_MODULE_VERSION`, now 2) the session was built with; any other version, older or newer, means the in-process host. `omp/credentials` arrived with version 2, so neither end ever receives a request it cannot answer.
 
 ### Errors
 
@@ -103,7 +110,15 @@ Modern mode:
 
 Legacy mode (handshake-era servers) is the 2025-11-25 binding: `Mcp-Session-Id`, the optional GET listener started after `notifications/initialized`, `Last-Event-ID` resumption that never replays a POST, and DELETE on close. A GET answered with 405, another error status or a body that is not `text/event-stream` runs without a listener; a listener stream that ends without a resumable event id is dropped while the session stays open. Session loss is a 404 on a POST that carried the session id.
 
-Both modes: generated headers win over configured ones case-insensitively; origin-locked headers are dropped on cross-origin redirects. A non-OK response becomes `HTTP <status>: <text>` with `WWW-Authenticate` and `Mcp-Auth-Server` hints appended. The transport does not refresh credentials: on `401`/`403` the session's refresh hook resolves new headers, the link retargets to that identity, and the request is retried once.
+A resume GET refused with `401`/`403` is the one place an upstream asks for credentials, because the POST behind it was accepted and may have run. The unit asks the session of that request with `omp/credentials`; for a shared fetch it asks one whose request still waits, the next one when that one leaves first. The upstream asks once per stream and sends the answered headers instead of the configured ones on that stream's resume GETs only, with the same `Last-Event-ID`, `Mcp-Session-Id` and `MCP-Protocol-Version`; the POST is never sent again. No answer, or another refusal, fails the request as a non-retryable lost answer (`failure: "eof"`, no HTTP code). The wait belongs to the request: its deadline, counted from before the POST was accepted, its abort, the link's close and the tunnel's loss all end it. The unit's spec and identity never change.
+
+A shared fetch that obtains fresh resume credentials stops accepting new waiters and does not cache its result under the old unit's identity. Its existing waiters still receive the result of the request they already shared.
+
+The session uses the same credential hook and shared refresh as below. It answers only for a request still pending on the asking attachment. When credentials arrive, the link checks which requests still wait, regardless of which request started the refresh. While an accepted request waits to resume, the link moves later work to the refreshed identity without failing in-flight requests. An ordinary refused request sharing that refresh is sent again on the new attachment. Existing requests finish on their old attachment within their original deadlines; its subscriptions end as on any re-attach, and it closes after its last request settles.
+
+If no accepted request still waits to resume, a refresh that an ordinary refused request joined retargets as before, even if that request gave up meanwhile. Only credentials that resumed requests alone asked for are dropped when all of them settled first; they are never sent for a request that already settled.
+
+Both modes: generated headers win over configured ones case-insensitively; origin-locked headers are dropped on cross-origin redirects; headers a session answered for a resume pass the same policy. A non-OK response becomes `HTTP <status>: <text>` with `WWW-Authenticate` and `Mcp-Auth-Server` hints appended. The transport never refreshes the credentials of a refused POST: on `401`/`403` the session's refresh hook resolves new headers, the link retargets to that identity, and the request is retried once.
 
 ### Legacy HTTP+SSE (`host/sse-upstream.ts`)
 

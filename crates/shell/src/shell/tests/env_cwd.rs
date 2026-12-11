@@ -18,9 +18,17 @@ fn session_with(vars: HashMap<String, String>, cwd: &std::path::Path) -> ShellSe
 		runtime,
 		extras: None,
 		output_decoding: None,
+		term_grace: crate::host::TERM_GRACE,
 	})
 	.expect("start session");
-	ShellSessionCore { session, slot, filesystem: Fs::native(), cwd, errexit: false }
+	ShellSessionCore {
+		session,
+		slot,
+		filesystem: Fs::native(),
+		cwd,
+		errexit: false,
+		reader_grace: super::super::CANCEL_READER_GRACE,
+	}
 }
 
 /// The shell starts in, and a run's requested working directory moves it

@@ -13,13 +13,17 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import * as path from "node:path";
 import { mkdir } from "node:fs/promises";
 
+/**
+ * A reply whose prompt the cache held, large enough that a probe's added question keeps 95% of the probe's prompt
+ * in the cache (completion-probe-cache-life.test.ts covers that gate).
+ */
 function usage(cost: number): Usage {
 	return {
 		input: 10,
 		output: 2,
-		cacheRead: 0,
+		cacheRead: 100_000,
 		cacheWrite: 0,
-		totalTokens: 12,
+		totalTokens: 100_012,
 		cost: { input: cost, output: 0, cacheRead: 0, cacheWrite: 0, total: cost },
 	};
 }
@@ -72,6 +76,8 @@ describe("completion probe cost persistence", () => {
 			settings: Settings.isolated({ "compaction.enabled": false }),
 		});
 		agent.state.isStreaming = true;
+		// Billing tests isolate the lifetime gate; cache-life tests exercise it.
+		vi.spyOn(session, "promptCacheExpiresAt").mockReturnValue(Number.POSITIVE_INFINITY);
 		return session;
 	}
 
@@ -193,6 +199,7 @@ describe("completion probe cost persistence", () => {
 		} finally {
 			controller.abort();
 			vi.useRealTimers();
+			vi.restoreAllMocks();
 			await restoredSession?.close();
 			await session?.dispose();
 			if (!sessionManagerClosed) await sessionManager.close();
@@ -201,7 +208,8 @@ describe("completion probe cost persistence", () => {
 
 	it("journals the provider error even when the probe turn rejects", async () => {
 		const sessionManager = SessionManager.inMemory();
-		const parentId = sessionManager.appendMessage({ role: "user", content: "Check task", timestamp: 1 });
+		sessionManager.appendMessage({ role: "user", content: "Check task", timestamp: 1 });
+		const parentId = sessionManager.appendMessage(assistant(target, 0, "Cached answer before probing"));
 		const session = createSession(sessionManager);
 		const controller = new AbortController();
 		const failedMessage: AssistantMessage = {

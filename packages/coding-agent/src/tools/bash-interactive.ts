@@ -1,8 +1,8 @@
-import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { type PtyRunResult, PtySession } from "@oh-my-pi/pi-natives";
 import { Settings } from "../config/settings";
 import { buildNonInteractiveEnv } from "../exec/non-interactive-env";
+import type { ExtensionHostUIContext } from "../extensibility/extensions/runner";
 import { cfgPtyNotify } from "../modes/settings";
 import { type ArtifactAllocator, OutputSink, type OutputSummary } from "./streaming-output";
 import { StreamNewlineNormalizer } from "../utils/stream-newlines";
@@ -93,7 +93,7 @@ function watchInputWait(command: string, settings: Settings, session: PtySession
 
 /** Run `application` with `args` on a pseudo-terminal the user drives through an overlay showing `command`. */
 export async function runInteractiveBashPty(
-	ui: Pick<NonNullable<AgentToolContext["ui"]>, "custom">,
+	ui: Pick<ExtensionHostUIContext, "custom">,
 	options: {
 		command: string;
 		application: string;
@@ -209,7 +209,7 @@ export async function runInteractiveBashPty(
 					});
 				return sheetView(nativeRendering(), CONSOLE_SHEET, PtyConsole({ model }));
 			},
-			{ overlay: true },
+			{ overlay: true, managesStatus: true },
 		);
 	} finally {
 		teardown?.();

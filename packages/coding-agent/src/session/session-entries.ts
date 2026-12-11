@@ -16,8 +16,11 @@ import type { StructuredSubagentSchemaMode } from "../task/task-details";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { CompactionMethod } from "./compaction-methods";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
+import type { SubagentSpawnSpec } from "../task/spawn-spec";
 import type { RetryFallbackRole } from "./retry-fallback-chains";
 import type { RuntimeIdentity } from "./runtime-identity";
+import type { SystemPromptSource } from "./context-usage";
+import type { CommittedPromptRequestSwitches } from "./session-tools";
 
 export const CURRENT_SESSION_VERSION = 3;
 
@@ -69,6 +72,8 @@ export type SessionOrigin = "chrome";
 export function parseSessionOrigin(value: unknown): SessionOrigin | undefined {
 	return value === "chrome" ? value : undefined;
 }
+/** `custom` type of the entry with the candidates a list gave the session's requested model (`ModelCandidates`). */
+export const MODEL_CANDIDATES_ENTRY_TYPE = "model-candidates";
 
 export interface SessionHeader {
 	type: "session";
@@ -113,6 +118,8 @@ export interface SessionHeader {
 	providerPromptCacheKey?: string;
 	/** Local-only Task candidate, gated by the actual request model's cache policy; omitted from shares and HTML. */
 	taskPromptCacheKey?: string;
+	/** Read-only legacy marker, retained only to refuse revival of the retired historical-session consult. */
+	readonly seanceSource?: string;
 	/**
 	 * Last entry a fork copied from its parent with the inherited spend reset (`forkFrom` with
 	 * `resetInheritedCost`). Model calls at or before it, in file order, are the parent's: billing
@@ -302,18 +309,26 @@ export interface ThinkingLevelChangeEntry extends SessionEntryBase {
 	configured?: string | null;
 }
 
-/** Why a retry fallback moved the session off a model. */
+/** Why startup or retry recovery selected a replacement model. */
 export interface ModelFallbackCause {
-	/** The model the session left, named as in `retry_fallback_applied.from` (`provider/modelId`, plus any `:thinking` level). */
+	/** The replaced model selector, including any configured routing or thinking suffix. */
 	from: string;
 	/**
 	 * - `request-error`: a request to `from` failed.
 	 * - `agent-loop`: the agent loop stopped the turn itself (e.g. an unmet soft tool requirement); no request failed.
 	 * - `usage-preflight`: usage health moved the request before it was sent.
 	 * - `missing-credential`: `from`'s provider had no usable credential.
+	 * - `effort-cap`: `from` has no effort at or under the session's effort cap.
+	 * - `model-unavailable`: startup could not use the requested model.
 	 */
-	trigger: "request-error" | "agent-loop" | "usage-preflight" | "missing-credential";
-	/** The failed turn's error, or the usage or credential condition. */
+	trigger:
+		| "request-error"
+		| "agent-loop"
+		| "usage-preflight"
+		| "missing-credential"
+		| "effort-cap"
+		| "model-unavailable";
+	/** The failed turn's error, or the usage, credential or effort-cap condition. */
 	reason?: string;
 }
 
@@ -323,10 +338,34 @@ export interface ModelChangeEntry extends SessionEntryBase {
 	model: string;
 	/** Role: "default", "smol", "slow", etc. Undefined treated as "default" */
 	role?: string;
-	/** True when this transition selected a retry-fallback model rather than the configured model. */
+	/**
+	 * True when this transition selected a model other than the requested one: a run's route moving onto a fallback
+	 * (an older build's transcript may also flag a model that replaced the requested one at startup). The return to
+	 * the requested model is recorded unflagged under the same fallback role, with {@link fallbackReturn}.
+	 */
 	resolvedModelIsFallback?: boolean;
 	/** Why the retry fallback that wrote this entry switched models. */
 	fallback?: ModelFallbackCause;
+	/**
+	 * Set on the entry a run's route writes when it goes back to the requested model after a recorded move to a
+	 * fallback: unflagged, under the fallback role, naming the requested model. A context promotion writes the same
+	 * role unflagged without it, so restores tell the two apart by this field alone ({@link isRouterModelChange}).
+	 */
+	fallbackReturn?: true;
+}
+
+/**
+ * Whether the router wrote `entry` for its route: under the fallback role ({@link EPHEMERAL_MODEL_CHANGE_ROLE}), a
+ * move to a fallback (flagged `resolvedModelIsFallback`) or the return to the requested model
+ * ({@link ModelChangeEntry.fallbackReturn}). Restores pass over these, so the requested model's own entry, under its
+ * own role, decides what a resumed or revived session uses. A flagged entry of another role (an older build's
+ * startup replacement under the role it was started for) is no router record: restores read it as before.
+ */
+export function isRouterModelChange(entry: ModelChangeEntry): boolean {
+	return (
+		entry.role === EPHEMERAL_MODEL_CHANGE_ROLE &&
+		(entry.resolvedModelIsFallback === true || entry.fallbackReturn === true)
+	);
 }
 
 /** Agent sampling knobs that users can override for one session. */
@@ -437,12 +476,26 @@ export interface CredentialPinEntry extends SessionEntryBase {
 }
 
 /**
+ * A session's live build of its base prompt where the base keeps other bytes in place of it, with the digest of that
+ * base: where the live texts of the base's instruction sections are ({@link PersistedSessionInit.livePromptBuild}).
+ */
+export interface LivePromptBuild {
+	/** Digest of the base prompt the build stands beside, as a `system-prompt-digest` record gives it. */
+	promptDigest: string;
+	/** The build's blocks. */
+	build: string[];
+}
+
+/**
  * What a subagent session was spawned with: the `session_init` payload `SessionManager.appendSessionInit`
  * records and a cold revive rebuilds the subagent from.
  */
 export interface PersistedSessionInit {
 	/** System prompt blocks exactly as sent to the model. */
 	systemPrompt: string[];
+	/** Exact request decisions and source locations for these blocks, absent on older records. */
+	systemPromptRequestSwitches?: CommittedPromptRequestSwitches;
+	systemPromptSources?: readonly SystemPromptSource[];
 	/** Initial task/user message */
 	task: string;
 	/** Tools available to the agent */
@@ -497,11 +550,27 @@ export interface PersistedSessionInit {
 	isolated?: boolean;
 	/** Work-pool yield items of the last model call; revival restores them so the yield tool matches. Absent when none. */
 	workPoolYieldItems?: WorkPoolYieldItem[];
+	/** Plain-data inputs the subagent was spawned with; a revive builds the session from them. Absent on older files and `/tan` clones. */
+	spawnSpec?: SubagentSpawnSpec;
+	/**
+	 * The parent's top-level tool call the spawn was requested under (a `task` call, or the `eval`
+	 * call whose cell spawned it). `omp --restore` reads it to tell which cut-off call started a
+	 * subagent it relaunches. Absent on older files and on spawns no call made.
+	 */
+	spawnCallId?: string;
 	/**
 	 * Id of the parent's `task` call that spawned this subagent. `omp --restore` reads it to tell
 	 * which of the parent's cut-off calls continue as restored background jobs. Absent on older files.
 	 */
 	parentToolCallId?: string;
+	/**
+	 * Written as the session parks or ends while its base prompt keeps other bytes in place of its live build (a kept
+	 * restored transcript prompt, one a release kept as the base, or a `/tan` clone's copy of its parent's): that build
+	 * and the base's digest. A cold revive gets it beside the prompt it sends, so while its base has that digest the
+	 * instruction-section notices tell the live texts that build gives, not the stored prompt's. Absent otherwise; a
+	 * build that predates the field ignores it.
+	 */
+	livePromptBuild?: LivePromptBuild;
 }
 
 /** Session init entry - captures initial context for subagent sessions (debugging/replay). */
@@ -542,6 +611,8 @@ export interface CustomMessageEntry<T = unknown> extends SessionEntryBase {
 	attribution?: MessageAttribution;
 	/** Rendered and saved, never sent to the model (like `!!` bash rows). */
 	excludeFromContext?: boolean;
+	/** Caller correlation id of the input this message came from (an extension's `sendUserInput` `tag`). */
+	tag?: string;
 }
 
 /** Session entry - has id/parentId for tree structure (returned by "read" methods in SessionManager) */
@@ -588,6 +659,83 @@ export function resolveSessionLeafId(entries: readonly SessionEntry[]): string |
 	const leafId = sessionEntryLeafId(last);
 	if (leafId === null || leafId === last.id || entries.some(entry => entry.id === leafId)) return leafId;
 	return lastSelfSelectedLeafId(entries);
+}
+
+/**
+ * The phases a successful `todo` tool result records, or undefined: the
+ * snapshot the to-do list restores from. A `view` changes nothing and
+ * records none.
+ */
+function todoResultPhases(entry: SessionEntry): unknown[] | undefined {
+	if (entry.type !== "message") return undefined;
+	const message = entry.message;
+	if (message.role !== "toolResult" || message.toolName !== "todo" || message.isError) return undefined;
+	const details: unknown = message.details;
+	if (typeof details !== "object" || details === null) return undefined;
+	if ("op" in details && details.op === "view") return undefined;
+	return "phases" in details && Array.isArray(details.phases) ? details.phases : undefined;
+}
+
+/** `custom` type of the entry a user's edit of the to-do list appends: its `data.phases` is the whole list. */
+export const USER_TODO_EDIT_CUSTOM_TYPE = "user_todo_edit";
+
+/**
+ * `custom` type of the entry that records whether the to-do HUD is dismissed
+ * or revealed for one canonical snapshot ({@link todoSnapshotPhases}), named
+ * by its entry id and the JSON text of its list.
+ */
+export const TODO_HUD_STATE_CUSTOM_TYPE = "todo_hud_state";
+
+/**
+ * `custom` type of the entry a completed goal appends after its `mode_change`
+ * to `none`: its `data` holds the goal's objective, its token budget and the
+ * tokens and time it used (`objective`, `tokenBudget`, `tokensUsed`, `timeUsedSeconds`).
+ */
+export const GOAL_COMPLETED_CUSTOM_TYPE = "goal-completed";
+
+/**
+ * The phases a canonical to-do snapshot records, or undefined: a user's edit
+ * of the list ({@link USER_TODO_EDIT_CUSTOM_TYPE}) or a successful `todo`
+ * result ({@link todoResultPhases}). The to-do list restores from the newest
+ * one on the branch.
+ */
+export function todoSnapshotPhases(entry: SessionEntry): unknown[] | undefined {
+	if (entry.type === "custom" && entry.customType === USER_TODO_EDIT_CUSTOM_TYPE) {
+		const data: unknown = entry.data;
+		const phases = typeof data === "object" && data !== null && "phases" in data ? data.phases : undefined;
+		return Array.isArray(phases) ? phases : undefined;
+	}
+	return todoResultPhases(entry);
+}
+
+/**
+ * Entries from the root to `leaf`, following `parentId`. Corrupt or pre-fix files can contain
+ * parent cycles; the walk stops at the first repeat, so it is bounded.
+ */
+export function branchPath(leaf: SessionEntry, byId: ReadonlyMap<string, SessionEntry>): SessionEntry[] {
+	const path: SessionEntry[] = [];
+	const seen = new Set<string>();
+	let current: SessionEntry | undefined = leaf;
+	while (current && !seen.has(current.id)) {
+		seen.add(current.id);
+		path.push(current);
+		current = current.parentId ? byId.get(current.parentId) : undefined;
+	}
+	return path.reverse();
+}
+
+/**
+ * The branch a file's replay selects: the entries from the root to its active leaf (see {@link resolveSessionLeafId}).
+ * A caller that already resolved the leaf of these same entries passes it as `leafId`.
+ */
+export function activeBranch(
+	entries: readonly SessionEntry[],
+	leafId: string | null = resolveSessionLeafId(entries),
+): SessionEntry[] {
+	if (leafId === null) return [];
+	const byId = new Map(entries.map(entry => [entry.id, entry]));
+	const leaf = byId.get(leafId);
+	return leaf ? branchPath(leaf, byId) : [];
 }
 
 /** Raw logical file entry after loaders strip any fixed-width title slot. */

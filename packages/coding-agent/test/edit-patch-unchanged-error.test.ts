@@ -8,7 +8,7 @@ import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import * as lsp from "@oh-my-pi/pi-coding-agent/lsp";
 import * as lspClient from "@oh-my-pi/pi-coding-agent/lsp/client";
 import * as lspConfig from "@oh-my-pi/pi-coding-agent/lsp/config";
-import type { LinterClient, ServerConfig } from "@oh-my-pi/pi-coding-agent/lsp/types";
+import { FileChangeType, type LinterClient, type ServerConfig } from "@oh-my-pi/pi-coding-agent/lsp/types";
 import * as fileWriteFallback from "@oh-my-pi/pi-coding-agent/tools/file-write-fallback";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { resultText, toolSession } from "./helpers/Ucodingagen27";
@@ -85,18 +85,19 @@ describe("EditTool patch post-write verification", () => {
 	test.each([false, true])("accepts formatting back to the original text (LSP timeout=%s)", async expires => {
 		const relPath = "example.py";
 		const original = "def run():\n    pass\n";
-		const file = Bun.file(path.join(tempDir, relPath));
+		const filePath = path.join(tempDir, relPath);
+		const file = Bun.file(filePath);
 		await file.write(original);
 		stubFormatter("py", async () => original);
 		if (expires) {
 			const budget = new AbortController();
 			const realTimeout = AbortSignal.timeout.bind(AbortSignal);
 			vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => (ms === 5_000 ? budget.signal : realTimeout(ms)));
-			vi.spyOn(lspClient, "notifyWorkspaceWatchedFiles").mockImplementation(async (_cwd, _changes, signal) => {
-				if (signal) {
-					budget.abort();
-					signal.throwIfAborted();
-				}
+			vi.spyOn(lspClient, "notifyWorkspaceWatchedFiles").mockImplementation(async (_cwd, changes) => {
+				// The final bytes are committed before the notice, which must not fail with the operation budget.
+				expect(changes).toEqual([{ filePath, type: FileChangeType.Changed }]);
+				expect(await file.text()).toBe(original);
+				budget.abort();
 			});
 		}
 		const result = await patchTool(true).execute("formatted", {
@@ -106,6 +107,10 @@ describe("EditTool patch post-write verification", () => {
 		expect(result.isError).not.toBe(true);
 		expect(await file.text()).toBe(original);
 		expect(result.details?.newText).toBe(original);
+		expect(lspClient.notifyWorkspaceWatchedFiles).toHaveBeenCalledTimes(1);
+		expect(lspClient.notifyWorkspaceWatchedFiles).toHaveBeenCalledWith(tempDir, [
+			{ filePath, type: FileChangeType.Changed },
+		]);
 		if (expires) expect(result.details?.diagnostics).toBeUndefined();
 		else expect(result.details?.diagnostics).toMatchObject({ formatter: lsp.FileFormatResult.FORMATTED });
 	});

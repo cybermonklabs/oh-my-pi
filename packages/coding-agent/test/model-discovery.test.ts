@@ -41,6 +41,31 @@ import { resetSettingsForTest } from "@oh-my-pi/pi-coding-agent/config/settings"
 import { resolveDialect } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { logger, removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { nextSlice } from "@oh-my-pi/pi-utils/event-loop-slice";
+import { withOfficialVendorEndpoints } from "./helpers/anthropic-endpoint";
+
+withOfficialVendorEndpoints();
+
+/** Run discovery with a deterministic work clock and count timers that run before it settles. */
+// Real timers are the observable contract here; fake timers cannot prove event-loop responsiveness.
+async function discoveryInTurns<T>(discover: () => Promise<T>): Promise<{ result: T; turns: number }> {
+	await nextSlice();
+	let now = 1_000;
+	const clock = vi.spyOn(performance, "now").mockImplementation(() => now++);
+	let turns = 0;
+	const tick = () => {
+		turns++;
+		timer = setTimeout(tick, 0);
+	};
+	let timer = setTimeout(tick, 0);
+	try {
+		return { result: await discover(), turns };
+	} finally {
+		clearTimeout(timer);
+		clock.mockRestore();
+		await nextSlice();
+	}
+}
 
 type Json = Record<string, unknown>;
 interface FetchCall {
@@ -421,6 +446,87 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(await registry.refreshIfStale()).toBe(true);
 		expect(registry.find("gw", "added-model")).toBeDefined();
 		expect(await registry.refreshIfStale()).toBe(false);
+	});
+
+	test("refreshIfStale keeps the last models config that parsed while the file is broken", async () => {
+		const gateway = (modelId: string, apiKey: string) => ({
+			gateway: {
+				baseUrl: "http://127.0.0.1:9991",
+				api: "openai-completions",
+				apiKey,
+				models: [{ id: modelId, reasoning: false, input: ["text"] }],
+			},
+		});
+		writeRawModelsJson(gateway("first-model", "first-key"));
+		const registry = newRegistry();
+		expect(registry.find("gateway", "first-model")).toBeDefined();
+
+		// A half-saved edit: the file no longer parses.
+		const next = new Date(fs.statSync(modelsJsonPath).mtimeMs + 1_000);
+		fs.writeFileSync(modelsJsonPath, '{"providers": {"gateway": {"baseUrl": ');
+		fs.utimesSync(modelsJsonPath, next, next);
+		expect(await registry.refreshIfStale()).toBe(true);
+
+		expect(registry.getError()?.message).toContain("Failed to load config file models");
+		expect(registry.find("gateway", "first-model")).toBeDefined();
+		expect(await registry.getApiKeyForProvider("gateway")).toBe("first-key");
+
+		// Fixing the file applies the new config in full, including removals.
+		rewriteModelsJson(gateway("second-model", "second-key"));
+		expect(await registry.refreshIfStale()).toBe(true);
+
+		expect(registry.getError()).toBeUndefined();
+		expect(registry.find("gateway", "second-model")).toBeDefined();
+		expect(registry.find("gateway", "first-model")).toBeUndefined();
+		expect(await registry.getApiKeyForProvider("gateway")).toBe("second-key");
+	});
+
+	test("refreshIfStale drops a provider that a valid models config edit removes", async () => {
+		const keyedProvider = (baseUrl: string, apiKey: string, modelId: string) => ({
+			baseUrl,
+			api: "openai-completions",
+			apiKey,
+			models: [{ id: modelId, reasoning: false, input: ["text"] }],
+		});
+		writeRawModelsJson({
+			gateway: keyedProvider("http://127.0.0.1:9991", "gateway-key", "gateway-model"),
+			other: keyedProvider("http://127.0.0.1:9992", "other-key", "other-model"),
+		});
+		const registry = newRegistry();
+		expect(registry.find("other", "other-model")).toBeDefined();
+
+		rewriteModelsJson({ gateway: keyedProvider("http://127.0.0.1:9991", "gateway-key", "gateway-model") });
+		expect(await registry.refreshIfStale()).toBe(true);
+
+		expect(registry.find("other", "other-model")).toBeUndefined();
+		expect(await registry.getApiKeyForProvider("other")).toBeUndefined();
+		expect(registry.find("gateway", "gateway-model")).toBeDefined();
+	});
+
+	test("refreshIfStale does not bring back a deleted models config when a broken one replaces it", async () => {
+		writeRawModelsJson({
+			gateway: {
+				baseUrl: "http://127.0.0.1:9991",
+				api: "openai-completions",
+				apiKey: "first-key",
+				models: [{ id: "first-model", reasoning: false, input: ["text"] }],
+			},
+		});
+		const registry = newRegistry();
+		expect(registry.find("gateway", "first-model")).toBeDefined();
+
+		fs.rmSync(modelsJsonPath);
+		expect(await registry.refreshIfStale()).toBe(true);
+		expect(registry.find("gateway", "first-model")).toBeUndefined();
+
+		fs.writeFileSync(modelsJsonPath, '{"providers": {"gateway": {"baseUrl": ');
+		const next = new Date(fs.statSync(modelsJsonPath).mtimeMs + 1_000);
+		fs.utimesSync(modelsJsonPath, next, next);
+		expect(await registry.refreshIfStale()).toBe(true);
+
+		expect(registry.getError()?.message).toContain("Failed to load config file models");
+		expect(registry.find("gateway", "first-model")).toBeUndefined();
+		expect(await registry.getApiKeyForProvider("gateway")).toBeUndefined();
 	});
 
 	test("refreshIfStale picks up models another process discovered once the catalog is a TTL old", async () => {
@@ -2534,6 +2640,70 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(registry.find("lms", "local-llm")?.contextWindow).toBe(82_000);
 	});
 
+	test("lm-studio discovery rebuilds a long model list in slices after its refresh", async () => {
+		writeRawModelsJson({
+			"lm-studio-test": {
+				baseUrl: "http://127.0.0.1:9995",
+				api: "openai-completions",
+				auth: "none",
+				discovery: { type: "lm-studio" },
+				compat: { thinkingFormat: "qwen" },
+				remoteCompaction: { enabled: true, api: "openai-responses", endpoint: "http://127.0.0.1:9995/v1/compact" },
+			},
+		});
+		const count = 2_000;
+		const data = Array.from({ length: count }, (_, index) => ({ id: `local-${index}`, object: "model" }));
+		const fetchMock: FetchImpl = async input => {
+			const url = String(input);
+			if (url === "http://127.0.0.1:9995/v1/models") return Response.json({ data });
+			if (url === "http://127.0.0.1:9995/api/v0/models") return Response.json({ data: [] });
+			throw new Error(`Unexpected URL: ${url}`);
+		};
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock, cacheDbPath });
+		const { turns } = await discoveryInTurns(() =>
+			registry.refreshDiscoverableProviders(["lm-studio-test"], "online"),
+		);
+		const last = registry.find("lm-studio-test", `local-${count - 1}`);
+		expect(last?.imageInputDecoder).toBe("stb");
+		expect((last?.compatConfig as OpenAICompat | undefined)?.thinkingFormat).toBe("qwen");
+		expect(last?.remoteCompaction?.endpoint).toBe("http://127.0.0.1:9995/v1/compact");
+		expect(turns).toBeGreaterThan(0);
+	});
+
+	test("an unauthenticated provider rebuilds its cached model list in slices", async () => {
+		writeRawModelsJson({
+			"custom-local": {
+				baseUrl: "http://127.0.0.1:11434/v1",
+				api: "openai-completions",
+				discovery: { type: "ollama" },
+				remoteCompaction: { enabled: true, api: "openai-responses", endpoint: "http://127.0.0.1:11434/v1/compact" },
+			},
+		});
+		const count = 2_000;
+		const names = Array.from({ length: count }, (_, index) => `local-${index}`);
+		authStorage.keys.setRuntime("custom-local", "test-key");
+		const fetchMock: FetchImpl = async input => {
+			const url = String(input);
+			if (url === "http://127.0.0.1:11434/api/tags") return Response.json({ models: names.map(name => ({ name })) });
+			if (url === "http://127.0.0.1:11434/api/show") return new Response("not found", { status: 404 });
+			throw new Error(`Unexpected URL: ${url}`);
+		};
+		await new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock, cacheDbPath }).refreshProvider(
+			"custom-local",
+		);
+		authStorage.keys.setRuntime("custom-local", "");
+		const noNetwork: FetchImpl = input => {
+			throw new Error(`Unexpected network call during unauthenticated discovery: ${String(input)}`);
+		};
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: noNetwork, cacheDbPath });
+		const { turns } = await discoveryInTurns(() => registry.refreshProvider("custom-local"));
+		expect(registry.getProviderDiscoveryState("custom-local")?.status).toBe("unauthenticated");
+		expect(registry.find("custom-local", `local-${count - 1}`)?.remoteCompaction?.endpoint).toBe(
+			"http://127.0.0.1:11434/v1/compact",
+		);
+		expect(turns).toBeGreaterThan(0);
+	});
+
 	test("lm-studio discovery serves decision models as judges over /v1/decisions", async () => {
 		writeRawModelsJson({ lms: provider(GW, "lm-studio") });
 		const registry = newRegistry(
@@ -3130,4 +3300,44 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(registry.find("github-copilot", cachedAlias.id)).toBeUndefined();
 		expect(registry.find("github-copilot", base.id)?.headers).toEqual(base.headers);
 	});
+});
+
+describe("configured discovery model-list slicing", () => {
+	test.each(["openai-models-list", "litellm", "ollama"] as const)(
+		"%s returns to timers while mapping and building a long list",
+		async protocol => {
+			const count = 2_000;
+			// Match numeric fixture order to LiteLLM's lexical ID order without changing its behavior.
+			const data = Array.from({ length: count }, (_, index) => ({
+				id: `local-${String(index).padStart(4, "0")}`,
+			}));
+			const fetch: FetchImpl = async input => {
+				const url = String(input);
+				if (url.endsWith("/v1/models")) return Response.json({ data });
+				if (url.endsWith("/model_group/info")) {
+					return Response.json({ data: data.map(row => ({ model_group: row.id, providers: ["openai"] })) });
+				}
+				if (url.endsWith("/api/tags")) return Response.json({ models: data.map(row => ({ name: row.id })) });
+				if (url.endsWith("/api/show")) return new Response("not found", { status: 404 });
+				throw new Error(`Unexpected URL: ${url}`);
+			};
+			const config: DiscoveryProviderConfig = {
+				provider: "slice-test",
+				api: "openai-completions",
+				baseUrl: "https://catalog.example/v1",
+				discovery: { type: protocol },
+			};
+			const ctx = { fetch, getBearerApiKeyResolver: async () => undefined };
+			const discover =
+				protocol === "ollama"
+					? discoverOllamaModels
+					: protocol === "litellm"
+						? discoverLiteLLMModels
+						: discoverOpenAIModelsList;
+			const { result, turns } = await discoveryInTurns(() => discover(config, ctx));
+			expect(result).toHaveLength(count);
+			expect(result.at(-1)?.id).toBe(`local-${count - 1}`);
+			expect(turns).toBeGreaterThan(0);
+		},
+	);
 });

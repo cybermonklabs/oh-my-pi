@@ -3,7 +3,11 @@
 
 mod obash_support;
 
-use std::{fmt::Write as _, fs, path::PathBuf};
+use std::{
+	fmt::Write as _,
+	fs,
+	path::{Path, PathBuf},
+};
 #[cfg(unix)]
 use std::{os::unix::process::CommandExt, time::UNIX_EPOCH};
 
@@ -13,8 +17,16 @@ use crate::obash_support::{command, obash, output};
 
 const LOOP: &str = "for i in 1 2; do echo $i; done";
 
+/// Cargo runs from the crate root; Bazel stages the event fixtures as `data`
+/// under the workspace runfiles root.
 fn events_fixture(name: &str) -> PathBuf {
-	PathBuf::from("src/testkit/fixtures/events").join(name)
+	let fixtures = Path::new("src/testkit/fixtures/events");
+	let root = if fixtures.is_dir() {
+		fixtures
+	} else {
+		Path::new("crates/shell/src/testkit/fixtures/events")
+	};
+	root.join(name)
 }
 
 #[test]

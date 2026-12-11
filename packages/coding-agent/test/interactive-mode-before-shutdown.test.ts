@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "bun:test";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { ExtensionSendQueue } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-queue";
 import type {
 	Extension,
 	ExtensionActions,
@@ -284,6 +285,7 @@ async function createShutdownHost() {
 		getComposerShapes: () => [],
 		onError() {},
 		async emit() {},
+		sends: new ExtensionSendQueue(),
 	};
 	// Own data properties shadow the mode's accessors (which read private state this fake never has).
 	const host = Object.create(
@@ -293,7 +295,9 @@ async function createShutdownHost() {
 			syncComposerShape() {},
 			syncExtensionLinks() {},
 			session: {
+				getAgentId: () => undefined,
 				extensionRunner: runner,
+				discoverStartupSkillPaths: async () => {},
 				get isStreaming() {
 					return state.streaming;
 				},

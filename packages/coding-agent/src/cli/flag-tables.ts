@@ -11,6 +11,7 @@ import { isServiceTierOpenAISettingValue, SERVICE_TIER_OPENAI_VALUES } from "../
 import { parseMaxFps } from "../config/frame-rate";
 import { parseMotionMode } from "../config/motion-presets";
 import { parseSpinnerInterval } from "../config/spinner-interval";
+import { CANONICAL_SESSION_ID_RE } from "../session/session-id-format";
 import type { ApprovalMode } from "../tools/approval";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { Args, Mode } from "./args";
@@ -86,6 +87,7 @@ const BOOLEAN_FIELDS = {
 	"--allow-home": "allowHome",
 	"--continue": "continue",
 	"-c": "continue",
+	"--resume-in-cwd": "resumeInCwd",
 	"--from-claude": "fromClaude",
 	"--from-codex": "fromCodex",
 	"--no-session": "noSession",
@@ -203,6 +205,12 @@ export const STRING_SETTERS: Record<string, StringSetter> = {
 	...settersFor(LIST_FIELDS, field => (result, value) => {
 		(result[field] ??= []).push(value);
 	}),
+	"--session-id": assign("sessionId", value => {
+		if (!CANONICAL_SESSION_ID_RE.test(value)) {
+			throw new CliUsageError(`Invalid --session-id value: ${JSON.stringify(value)}. Expected a UUID.`);
+		}
+		return value;
+	}),
 	"--mode": oneOf("mode", MODES),
 	"--goal": assign("goal", value => {
 		if (!value.trim()) throw new CliUsageError("--goal requires a non-empty objective.");
@@ -215,6 +223,12 @@ export const STRING_SETTERS: Record<string, StringSetter> = {
 		if (isServiceTierOpenAISettingValue(value)) return value;
 		throw new CliUsageError(
 			`Invalid --service-tier value: ${JSON.stringify(value)}. Expected one of: ${SERVICE_TIER_OPENAI_VALUES.join(", ")}.`,
+		);
+	}),
+	"--reduce-motion": assign("reduceMotion", value => {
+		if (value === "off" || value === "on" || value === "strict") return value;
+		throw new CliUsageError(
+			`Invalid --reduce-motion value: ${JSON.stringify(value)}. Expected one of: off, on, strict.`,
 		);
 	}),
 	"--spinner-interval": assign("spinnerInterval", withFlagError(parseSpinnerInterval)),

@@ -916,6 +916,7 @@ mod os {
 	}
 
 	/// The set of signals whose bits (n - 1) are set in `bits`.
+	#[cfg(not(any(target_os = "linux", target_os = "android")))]
 	fn set_of(bits: u64) -> libc::sigset_t {
 		// SAFETY: sigset_t is plain data; sigemptyset initializes it.
 		let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
@@ -948,14 +949,42 @@ mod os {
 	}
 
 	/// Set this thread's signal mask to the signals in `bits`.
+	///
+	/// On Linux with the system call on the kernel's 64-signal set, which
+	/// `bits` is: glibc's `sigaddset` refuses its internal signals 32 and 33
+	/// and its `pthread_sigmask` leaves them out of a set it sets, so either
+	/// would drop a block of them that [`block_signals`] read.
 	pub fn set_signal_mask(bits: u64) -> io::Result<()> {
-		let set = set_of(bits);
-		// SAFETY: the set is valid; the old mask is not wanted.
-		let rc = unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &raw const set, ptr::null_mut()) };
-		if rc == 0 {
-			Ok(())
-		} else {
-			Err(io::Error::from_raw_os_error(rc))
+		#[cfg(any(target_os = "linux", target_os = "android"))]
+		{
+			// SAFETY: the kernel only reads the set; the old mask is not
+			// wanted.
+			let rc = unsafe {
+				libc::syscall(
+					libc::SYS_rt_sigprocmask,
+					libc::SIG_SETMASK,
+					&raw const bits,
+					ptr::null_mut::<u64>(),
+					size_of::<u64>(),
+				)
+			};
+			if rc == 0 {
+				Ok(())
+			} else {
+				Err(io::Error::last_os_error())
+			}
+		}
+		#[cfg(not(any(target_os = "linux", target_os = "android")))]
+		{
+			let set = set_of(bits);
+			// SAFETY: the set is valid; the old mask is not wanted.
+			let rc =
+				unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &raw const set, ptr::null_mut()) };
+			if rc == 0 {
+				Ok(())
+			} else {
+				Err(io::Error::from_raw_os_error(rc))
+			}
 		}
 	}
 
@@ -1145,5 +1174,52 @@ mod tests {
 			(stats.skipped, stats.skipped_ext, stats.skipped_task, stats.skipped_fd),
 			(2, 1, 1, 1)
 		);
+	}
+
+	/// glibc's own signals 32 and 33: bit `n - 1` for signal `n`.
+	#[cfg(target_os = "linux")]
+	const GLIBC_SIGNALS: u64 = (1 << (32 - 1)) | (1 << (33 - 1));
+
+	/// Change the calling thread's mask by `how` with `set` through the
+	/// system call, which takes glibc's signals 32 and 33 too
+	/// (`pthread_sigmask` leaves them out); the mask it had, as the kernel
+	/// holds it. `SIG_BLOCK` with an empty set only reads it.
+	#[cfg(target_os = "linux")]
+	fn raw_mask(how: libc::c_int, set: u64) -> u64 {
+		let mut old = 0u64;
+		// SAFETY: the kernel's 64-signal sets, valid for the call.
+		let rc = unsafe {
+			libc::syscall(
+				libc::SYS_rt_sigprocmask,
+				how,
+				&raw const set,
+				&raw mut old,
+				size_of::<u64>(),
+			)
+		};
+		assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+		old
+	}
+
+	/// Failure mode: `exec` mode puts back the mask it saved when it blocked
+	/// every signal ([`super::os::block_signals`], then
+	/// [`super::os::set_signal_mask`]) through glibc, which leaves its own
+	/// signals 32 and 33 out of a set it sets: a shell that blocked them
+	/// through the raw call has them unblocked after the round trip.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_saved_mask_comes_back_with_signals_32_and_33_blocked() {
+		let (held, saved, after) = std::thread::spawn(|| {
+			raw_mask(libc::SIG_BLOCK, GLIBC_SIGNALS);
+			let held = raw_mask(libc::SIG_BLOCK, 0);
+			let saved = super::os::block_signals().unwrap();
+			super::os::set_signal_mask(saved).unwrap();
+			(held, saved, raw_mask(libc::SIG_BLOCK, 0))
+		})
+		.join()
+		.unwrap();
+		assert_eq!(held & GLIBC_SIGNALS, GLIBC_SIGNALS, "the raw block took");
+		assert_eq!(saved, held, "the mask block_signals saved");
+		assert_eq!(after, held, "the thread's mask {held:#x} became {after:#x}");
 	}
 }

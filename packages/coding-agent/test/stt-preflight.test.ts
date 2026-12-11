@@ -7,8 +7,13 @@ import { Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as asrClient from "@oh-my-pi/pi-coding-agent/stt/asr-client";
 import * as downloader from "@oh-my-pi/pi-coding-agent/stt/downloader";
 import { STTController, type STTControllerDependencies } from "@oh-my-pi/pi-coding-agent/stt/stt-controller";
-import { getTinyModelsCacheDir, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
-import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
+import { __saveDirsForTests, getTinyModelsCacheDir, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+import {
+	beginSettingsTest,
+	restoreEnvValue,
+	restoreSettingsTestState,
+	type SettingsTestState,
+} from "./helpers/settings-test-state";
 
 const WHISPER_BASE_REPO = "onnx-community/whisper-base";
 const NEMOTRON_REPO = "csukuangfj2/sherpa-onnx-nemotron-speech-streaming-en-0.6b-160ms-int8-2026-04-25";
@@ -29,16 +34,22 @@ describe("isSttModelCached completeness", () => {
 	let state: SettingsTestState | undefined;
 	let tmp = "";
 	let cacheDir = "";
+	let restoreDirs: () => void;
 
 	beforeEach(async () => {
+		restoreDirs = __saveDirsForTests();
 		state = beginSettingsTest();
 		tmp = await fs.mkdtemp(path.join(os.tmpdir(), "omp-stt-cache-"));
+		// The fixtures below write fake model files: the cache must be this test's agent dir,
+		// not the shared download root the test preload names. `restoreSettingsTestState` puts it back.
+		restoreEnvValue("OMP_DOWNLOAD_ROOT", undefined);
 		setAgentDir(tmp);
 		cacheDir = getTinyModelsCacheDir();
 	});
 
 	afterEach(async () => {
 		restoreSettingsTestState(state);
+		restoreDirs();
 		await removeWithRetries(tmp);
 	});
 

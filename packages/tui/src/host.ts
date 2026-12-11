@@ -28,6 +28,8 @@ import type { UiNode } from "./node";
 import type { Surface } from "./surface";
 import {
 	driverImages,
+	EXIT_FLUSH_MAX_ROWS,
+	type HistoryFlushOptions,
 	type ReplayOptions,
 	type SelectionMotion,
 	TermBackend,
@@ -39,8 +41,10 @@ import type { FramePlan, InputEvent, TerminalDriver } from "./driver/contract";
 import type { MouseTracking } from "./driver/io";
 import { CURSOR_HIDE } from "./driver/output/ansi";
 import { logger } from "@oh-my-pi/pi-utils";
-import { markExpectedCleanupError } from "@oh-my-pi/pi-utils/postmortem";
+import { markExpectedCleanupError, Reason } from "@oh-my-pi/pi-utils/postmortem";
 import { type Accessor, type Reactive, signal } from "./reactive";
+
+export { EXIT_FLUSH_MAX_ROWS, type HistoryFlushOptions } from "./term/backend";
 
 /** Configuration of {@link startHost}. */
 export interface HostOptions extends Pick<
@@ -100,6 +104,8 @@ export interface HostOptions extends Pick<
 	 * terminal-only painters lazily so native Tern sessions never load them.
 	 */
 	readonly beforeTerminalRenderer?: () => void;
+	/** Read at an exiting stop or non-signal restoration; absent, the eligible transcript is flushed in full. */
+	readonly exitFlush?: () => HistoryFlushOptions;
 }
 
 /** A running surface. */
@@ -171,7 +177,7 @@ export interface Host {
 	/**
 	 * Hand the terminal to `run` (an external editor, a job-control stop): rendering and input pause
 	 * and the terminal is restored; once `run` settles the driver starts again and the display is
-	 * redrawn whole.
+	 * redrawn whole. Inline handoffs flush the settled prefix in full; fullscreen handoffs flush nothing.
 	 */
 	suspend<R>(run: () => Promise<R>): Promise<R>;
 	/**
@@ -184,6 +190,8 @@ export interface Host {
 	 * listeners hear one (a no-op natively).
 	 */
 	requestFrame(): void;
+	/** Paint now and wait until the terminal accepts that frame, bounded to 5 s. */
+	renderAccepted(): Promise<void>;
 	/**
 	 * Set the terminal's mouse reporting (the driver's `setMouse`). Turning it off also forgets
 	 * the hovered hit, whose band no report would clear anymore.
@@ -292,9 +300,10 @@ type Renderer = Pick<
 	| "extendSelection"
 	| "suspend"
 	| "requestFrame"
+	| "renderAccepted"
 > & {
 	/** Stop rendering and release the renderer (not the driver). */
-	stop(): void;
+	stop(flushHistory?: boolean): void;
 };
 
 /**
@@ -313,7 +322,8 @@ export async function startHost(options: HostOptions): Promise<Host> {
 	const native = options.native ?? true;
 	const watchdog = new LoopWatchdog();
 	let stopped = false;
-	let haltRenderer: (() => void) | undefined;
+	let stopping: Promise<void> | undefined;
+	let haltRenderer: ((reason?: Reason) => void) | undefined;
 	let cancelConfirmation: (() => void) | undefined;
 	const driver = createTerminalDriver(
 		{
@@ -322,12 +332,12 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			...options.driver,
 			...(native ? { hello: encodeHelloQuery(options.version ? { ver: options.version } : {}) } : {}),
 		},
-		() => {
+		reason => {
 			if (stopped) return;
 			stopped = true;
 			watchdog.stop();
 			cancelConfirmation?.();
-			haltRenderer?.();
+			haltRenderer?.(reason);
 		},
 	);
 	// Both read the reply to the driver's `hello` probe, so they exist before it starts.
@@ -431,6 +441,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			copySelection: () => false,
 			extendSelection: () => false,
 			requestFrame: () => {},
+			renderAccepted: () => backend.accepted(),
 			async suspend(run) {
 				backend.stop(false);
 				await driver.stop();
@@ -484,10 +495,22 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			environment: backend.environment,
 			stop: host.stop,
 		});
-		haltRenderer = () => {
+		const halt = (reason?: Reason, flushHistory = true): void => {
 			debug?.stop();
-			backend.stop();
+			try {
+				// Never retire a shutdown transcript behind a backlog that could not drain.
+				if (flushHistory) {
+					backend.flush(
+						reason === Reason.SIGHUP || reason === Reason.SIGTERM || reason === Reason.SIGINT
+							? { maxRows: EXIT_FLUSH_MAX_ROWS }
+							: options.exitFlush?.(),
+					);
+				}
+			} finally {
+				backend.stop();
+			}
 		};
+		haltRenderer = halt;
 		backend.start();
 		return {
 			native: false,
@@ -501,6 +524,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			feature: () => false,
 			checkoutShown: () => false,
 			requestFrame: () => backend.requestRender(),
+			renderAccepted: () => driver.renderAccepted(() => backend.renderNow()),
 			setMouse(tracking) {
 				mouse = tracking;
 				driver.setMouse(tracking, options.screen?.() === "fullscreen");
@@ -511,7 +535,8 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			copySelection: () => backend.copySelection(),
 			extendSelection: motion => backend.extendSelection(motion),
 			async suspend(run) {
-				backend.renderNow();
+				if (backend.fullscreen) backend.renderNow();
+				else backend.flush();
 				backend.stop();
 				await driver.stop();
 				try {
@@ -526,14 +551,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 					backend.start();
 				}
 			},
-			stop() {
-				// Graceful shutdown: the whole transcript goes into terminal history before the terminal is handed back.
-				try {
-					backend.flush();
-				} finally {
-					backend.stop();
-				}
-			},
+			stop: flushHistory => halt(undefined, flushHistory),
 		};
 	};
 
@@ -558,6 +576,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 		checkoutShown: () => renderer.checkoutShown(),
 		suspend: run => renderer.suspend(run),
 		requestFrame: () => renderer.requestFrame(),
+		renderAccepted: () => renderer.renderAccepted(),
 		onFrame(listener) {
 			frameListeners.add(listener);
 			return () => frameListeners.delete(listener);
@@ -572,16 +591,25 @@ export async function startHost(options: HostOptions): Promise<Host> {
 		copySelection: () => renderer.copySelection(),
 		extendSelection: motion => renderer.extendSelection(motion),
 		async stop() {
+			if (stopping) return stopping;
 			if (stopped) return driver.stop();
 			stopped = true;
 			watchdog.stop();
 			cancelConfirmation?.();
 			debug?.stop();
-			try {
-				renderer.stop();
-			} finally {
-				await driver.stop();
-			}
+			stopping = (async () => {
+				try {
+					let drained = false;
+					try {
+						drained = await driver.settleOutput();
+					} finally {
+						renderer.stop(drained);
+					}
+				} finally {
+					await driver.stop();
+				}
+			})();
+			return stopping;
 		},
 	};
 	if (!connection && options.clear) driver.resetDisplay();

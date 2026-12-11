@@ -44,7 +44,7 @@ import {
 import { type CellTouchLog, openCellTouchLog } from "../touch-log";
 import type { FileChange } from "../../tools/file-changes";
 import { envPassthroughKey, resolveExplicitPythonRuntime } from "./runtime";
-import { ensurePyToolBridge, registerPyToolBridge } from "./tool-bridge";
+import { ensurePyToolBridge, type PyToolBridgeEntry, registerPyToolBridge } from "./tool-bridge";
 
 export type PythonKernelMode = "session" | "per-call";
 
@@ -136,6 +136,10 @@ export interface PythonExecutorOptions {
 	onReply?: (text: string) => void;
 	/** Each file the cell changed: its own file I/O and Python it started, `sh()` and `write()`. */
 	onFileChange?: (change: FileChange) => void;
+	/** Receives the subagents whose results the cell's bridged calls hand it. */
+	onAgentResults?: PyToolBridgeEntry["onAgentResults"];
+	/** The `eval` call the cell runs under ({@link PyToolBridgeEntry.spawnCallId}). */
+	spawnCallId?: string;
 	/** @internal Bridge session id, set by `executePython` before delegating. */
 	bridgeSessionId?: string;
 	/** @internal Bridge endpoint info, set by `executePython` before delegating. */
@@ -567,6 +571,29 @@ export async function callPythonTool(
 /** Live retained kernels `ownerId` holds; the session's {@link PythonMemoryGuard} watches them. */
 export function livePythonKernelsOwnedBy(ownerId: string): PythonKernel[] {
 	return sessionRegistry.liveKernelsOwnedBy(ownerId);
+}
+
+/**
+ * Hold a retained Python kernel so the superseded-kernel reclaim leaves it
+ * alone, and return the release.
+ *
+ * Kernel-defined tools handed to a subagent are resolved against the *parent's*
+ * kernel identity, and the subagent calls them between the parent's own cells.
+ * Nothing else marks that kernel as in use, so without this hold the parent's
+ * next cell in another directory would shut the kernel out from under a live
+ * subagent. Release it once that subagent can no longer call the tools.
+ */
+export function borrowPythonKernelSession(options: {
+	cwd: string;
+	sessionId: string;
+	interpreter?: string;
+	kernelOwnerId?: string;
+}): () => void {
+	return sessionRegistry.borrowSession(normalizeKernelSessionCwd(options.cwd), {
+		sessionId: options.sessionId,
+		interpreter: options.interpreter,
+		kernelOwnerId: options.kernelOwnerId,
+	});
 }
 
 export async function disposeAllKernelSessions(): Promise<void> {

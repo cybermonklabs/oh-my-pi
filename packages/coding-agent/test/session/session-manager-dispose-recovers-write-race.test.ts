@@ -1,14 +1,28 @@
 /**
- * Dispose (`seal()` then `close()`) must not report a durably-recoverable session as lost when
- * `AgentSession#recordSessionExit`'s `flushSync()` raced the previous sync rewrite's deferred
- * publish: the indexed storage's local index advances synchronously, but `SessionManager`'s
- * `#expectedDiskSize` only after the async confirm, so the second rewrite conflicts locally.
- * `close()` must drain and retry the terminal rewrite instead of refusing on the latched failure.
+ * `close()` -- the method `AgentSession#doDispose` actually calls, via
+ * `seal()` then `close()` -- must not report a durably-recoverable session as
+ * lost just because two synchronous rewrites (`flushSync`) for the same path
+ * raced a deferred-publish backend's (any indexed/SQL storage) confirm.
+ * `writeTextSync` only queues the backend publish, and `SessionManager`'s own
+ * `#expectedDiskSize` only advances once that publish is confirmed (an async
+ * step) -- so a second synchronous rewrite for the same path, issued before
+ * that confirm, queues nothing and leaves the transcript to the confirmation,
+ * which re-issues it. No artificial delay is needed to reproduce this: it is
+ * deterministic whenever two `flushSync`-driven rewrites for one path have no
+ * `await` between them.
+ *
+ * This is exactly the shape `AgentSession#recordSessionExit` produces at
+ * dispose: it appends the session-exit bookkeeping entry and calls
+ * `flushSync()` immediately after the final turn's own message-persist, and
+ * `seal()` then refuses the re-issue the late confirmation owes. `close()`
+ * must publish the whole transcript itself -- not merely the exit-record
+ * bookkeeping -- or that transcript is lost.
  */
 import { describe, expect, it } from "bun:test";
 import {
 	IndexedSessionStorage,
 	type SessionStorageBackend,
+	type SessionStorageFullRead,
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { MemorySessionStorage, SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -22,11 +36,17 @@ class FakeIndexedBackend implements SessionStorageBackend {
 	async loadIndex(): Promise<[]> {
 		return [];
 	}
-	async readFull(path: string): Promise<string | null> {
-		return this.files.get(path) ?? null;
+
+	async readFull(path: string): Promise<SessionStorageFullRead | null> {
+		const text = this.files.get(path);
+		return text === undefined ? null : { text, title: undefined };
 	}
-	async readSlices(path: string): Promise<[string, string]> {
-		return [this.files.get(path) ?? "", ""];
+
+	async readSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string, undefined]> {
+		const bytes = Buffer.from(this.files.get(path) ?? "", "utf8");
+		const prefix = bytes.subarray(0, prefixBytes).toString("utf8");
+		const suffix = suffixBytes > 0 ? bytes.subarray(Math.max(0, bytes.length - suffixBytes)).toString("utf8") : "";
+		return [prefix, suffix, undefined];
 	}
 	async append(path: string, line: string): Promise<void> {
 		this.files.set(path, (this.files.get(path) ?? "") + line);
@@ -53,7 +73,7 @@ class FakeIndexedBackend implements SessionStorageBackend {
 
 const message = (text: string) => assistantMessage(sonnet(), [{ type: "text", text }]);
 
-/** Persists the final turn, then reproduces recordSessionExit's conflicting append+flushSync; returns that error. */
+/** Reproduce recordSessionExit's immediate append+flushSync, then seal before its first publish confirms. */
 async function raceExitRecord() {
 	const backend = new FakeIndexedBackend();
 	const storage = new IndexedSessionStorage(backend);
@@ -68,14 +88,14 @@ async function raceExitRecord() {
 		exitRecordError = err;
 	}
 	manager.seal();
-	return { backend, manager, exitRecordError };
+	return { backend, storage, manager, exitRecordError };
 }
 
-describe("SessionManager seal()+close() recovers a sync-rewrite conflict against a deferred-publish backend", () => {
+describe("SessionManager seal()+close() lands a transcript whose publish raced dispose on a deferred-publish backend", () => {
 	it("dispose's seal-then-close still lands the final message and the exit record", async () => {
 		const { backend, manager, exitRecordError } = await raceExitRecord();
-		// The bug's own fingerprint: the exit-record rewrite conflicted locally.
-		expect(exitRecordError).toBeInstanceOf(SessionWriteConflictError);
+		// The exit record's rewrite waits for the first publish's confirmation instead of conflicting with it.
+		expect(exitRecordError).toBeUndefined();
 		await manager.close();
 
 		const body = backend.files.get(manager.getSessionFile()!) ?? "";
@@ -84,8 +104,16 @@ describe("SessionManager seal()+close() recovers a sync-rewrite conflict against
 		expect(manager.captureState().expectedDiskSize).toBe(Buffer.byteLength(body, "utf8"));
 	});
 
-	it("still throws when the retried rewrite itself cannot reach the backend", async () => {
-		const { backend, manager } = await raceExitRecord();
+	it("still rejects when close()'s publish of the exit record cannot reach the backend", async () => {
+		const { backend, storage, manager } = await raceExitRecord();
+		// The first publish confirms after the seal, so the exit record is left for close() to publish.
+		await storage.drain();
+		const body = backend.files.get(manager.getSessionFile()!) ?? "";
+		expect(body).toContain("FINAL MESSAGE");
+		expect(body).not.toContain("session_exit");
+
+		// The backend is genuinely gone now: close() must surface the failure of its own publish
+		// rather than report the exit record durable.
 		backend.writeFull = (): Promise<void> => {
 			throw new Error("connection reset");
 		};

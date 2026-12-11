@@ -10,6 +10,7 @@
  * the run ended. {@link CleanseRun} is the board the cleanse command drives.
  */
 import { type JSXNode, signal } from "@oh-my-pi/pi-tui";
+import { httpErrorReason } from "@oh-my-pi/pi-ai/error/http-body";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatNumber } from "@oh-my-pi/pi-utils";
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
@@ -65,6 +66,7 @@ interface Lane {
 	readonly startedAt: number;
 	tokens: number;
 	cost: number;
+	retryState?: AgentProgress["retryState"];
 }
 
 interface RepairState {
@@ -159,6 +161,8 @@ export class CleanseRun implements CleanseStatusBoard {
 		const p = progress as { tokens?: number; cost?: number };
 		lane.tokens = p.tokens ?? lane.tokens;
 		lane.cost = p.cost ?? lane.cost;
+		lane.retryState = progress.retryState;
+		this.#touchRepair();
 	}
 	agentFinished(outcome: CleanseAgentOutcome, assignment: CleanseAssignment): void {
 		if (this.#closed) return;
@@ -280,7 +284,19 @@ export function CleanseLive(props: { readonly run: CleanseRun }): JSXNode {
 								status="running"
 								task={[{ s: "path", t: assignmentLabel(lane.assignment) }]}
 								tool={null}
-								retry={null}
+								retry={
+									lane.retryState
+										? {
+												attempt: lane.retryState.attempt,
+												max: lane.retryState.maxAttempts,
+												age: Math.max(0, now - lane.retryState.startedAtMs),
+												delay: lane.retryState.delayMs,
+												error: sanitizeDisplayText(httpErrorReason(lane.retryState.errorMessage))
+													.replace(/\s+/g, " ")
+													.trim(),
+											}
+										: null
+								}
 								stats={{ age: now - lane.startedAt }}
 							/>
 						))}

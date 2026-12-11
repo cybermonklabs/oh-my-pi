@@ -38,6 +38,42 @@ export function isTaskToolDetails(value: unknown): value is TaskToolDetails {
 	);
 }
 
+/** Subagent ids in persisted task results and nested in-flight snapshots. */
+export function taskCardAgentIds(details: unknown): string[] {
+	if (typeof details !== "object" || details === null) return [];
+	const ids: string[] = [];
+	const seen = new Set<unknown>();
+	const pushId = (item: unknown): void => {
+		if (typeof item !== "object" || item === null || !("id" in item)) return;
+		const id = item.id;
+		if (typeof id === "string" && id.length > 0 && !ids.includes(id)) ids.push(id);
+	};
+	const collectDetails = (value: unknown, depth: number): void => {
+		if (typeof value !== "object" || value === null || depth > 8) return;
+		if (seen.has(value)) return;
+		seen.add(value);
+		collectList("results" in value ? value.results : undefined, depth);
+		collectList("progress" in value ? value.progress : undefined, depth);
+	};
+	const collectList = (value: unknown, depth: number): void => {
+		if (!Array.isArray(value)) return;
+		for (const item of value) {
+			pushId(item);
+			if (typeof item !== "object" || item === null || seen.has(item)) continue;
+			seen.add(item);
+			const nested: unknown = "extractedToolData" in item ? item.extractedToolData : undefined;
+			if (typeof nested === "object" && nested !== null && "task" in nested) {
+				const tasks = nested.task;
+				if (Array.isArray(tasks)) for (const task of tasks) collectDetails(task, depth + 1);
+			}
+			collectDetails("inflightTaskDetails" in item ? item.inflightTaskDetails : undefined, depth + 1);
+		}
+	};
+	collectList("progress" in details ? details.progress : undefined, 0);
+	collectList("results" in details ? details.results : undefined, 0);
+	return ids;
+}
+
 /** Source of an agent definition */
 export type AgentSource = "bundled" | "user" | "project";
 
@@ -80,7 +116,7 @@ export interface TaskItem {
 	name?: string;
 	/** Agent type to run this item (e.g. "scout"). Defaults to the spawn policy's default agent. */
 	agent?: string;
-	/** One exact per-call model, gated by `task.perCallModel`. */
+	/** One approval-gated per-call model. */
 	model?: string;
 	/** Inline instructions; exactly one of task or steps is required. */
 	task?: string;
@@ -225,7 +261,7 @@ export interface AgentProgress extends WireAgentProgress {
 	resolvedModelIdentity?: string;
 	/** Explicit thinking metadata; never inferred from the model identity. */
 	resolvedThinkingLevel?: ConfiguredThinkingLevel;
-	/** True when {@link resolvedModel} is the target of an active retry fallback (not the originally configured model). Lets observer-only UIs (collab guests, Agent Hub rows with no live session) flag the fallback and keep the provider. */
+	/** True when the session's router serves a route other than the requested model. */
 	resolvedModelIsFallback?: boolean;
 	/** Extension routing note (e.g. model-pools) explaining why {@link resolvedModel} was chosen. */
 	resolvedModelRoute?: string;
@@ -267,10 +303,7 @@ export interface AgentProgress extends WireAgentProgress {
 	 * the final error so the parent UI can render "blocked: rate-limited"
 	 * instead of waiting for a status that never arrives.
 	 */
-	retryFailure?: {
-		attempt: number;
-		errorMessage: string;
-	};
+	retryFailure?: TaskRetryFailure;
 	/**
 	 * Snapshot of the most recent `task` tool call's in-flight `TaskToolDetails`,
 	 * captured from `tool_execution_update`. Lets the parent UI surface live
@@ -294,6 +327,16 @@ export function isWaitingOnOwnWork(progress: AgentProgress | undefined): boolean
 	return tool !== undefined && WAITING_TOOLS[tool] === true;
 }
 
+/** How a subagent's auto-retry gave up: copied from its failing `auto_retry_end`. */
+export interface TaskRetryFailure {
+	attempt: number;
+	errorMessage: string;
+	/** Error labels joined by `|`, or `status:<code>` for an HTTP-only error; test membership, not equality. */
+	kind?: string;
+	/** Provider-stated reset epoch ms for the failing account; another account may become usable sooner. */
+	resetAtMs?: number;
+}
+
 /** Result from a single agent execution */
 export interface SingleResult {
 	index: number;
@@ -308,6 +351,8 @@ export interface SingleResult {
 	output: string;
 	stderr: string;
 	truncated: boolean;
+	/** A schema-bound child bypassed its required yield protocol. */
+	missingYield?: "initial" | "wake";
 	/**
 	 * Parsed structured completion and validation metadata, when this invocation
 	 * selected an output schema or strict schema mode.
@@ -331,7 +376,7 @@ export interface SingleResult {
 	resolvedModelIdentity?: string;
 	/** Retains {@link AgentProgress.resolvedThinkingLevel} after settlement. */
 	resolvedThinkingLevel?: ConfiguredThinkingLevel;
-	/** True when {@link resolvedModel} is the target of an active retry fallback. Mirrors {@link AgentProgress.resolvedModelIsFallback} onto the settled result. */
+	/** True when the session's router serves a route other than the requested model. */
 	resolvedModelIsFallback?: boolean;
 	/** Mirrors {@link AgentProgress.resolvedModelRoute} onto the settled result. */
 	resolvedModelRoute?: string;
@@ -340,6 +385,20 @@ export interface SingleResult {
 	error?: string;
 	aborted?: boolean;
 	abortReason?: string;
+	/**
+	 * The worker thread died before settlement; `error` names the worker.
+	 * Its transcript retains the turn exactly as the worker left it.
+	 */
+	workerLost?: boolean;
+	/**
+	 * True when the soft request budget intervened: a wrap-up steer was
+	 * attempted or a budget stop was requested, regardless of final status.
+	 * With notices disabled, crossing the soft threshold alone does not set it.
+	 * A completed result may follow either a cooperative or a forced final yield.
+	 */
+	budgetCrossed?: boolean;
+	/** The run's soft budget. Producers set a value exactly when {@link budgetCrossed} is true; otherwise both are undefined. */
+	softRequestBudget?: number;
 	/** Aggregated usage from the subprocess, accumulated incrementally from message_end events. */
 	usage?: Usage;
 	/** Output path for the task result */
@@ -382,10 +441,7 @@ export interface SingleResult {
 	 * Lets the parent task tool surface a "blocked: rate-limited" outcome
 	 * instead of a generic failure.
 	 */
-	retryFailure?: {
-		attempt: number;
-		errorMessage: string;
-	};
+	retryFailure?: TaskRetryFailure;
 	/** Output metadata for agent:// URL integration */
 	outputMeta?: { lineCount: number; charCount: number };
 	/** Bash jobs still running when the agent finished, now the parent's (`task.pendingJobs: handoff`). */

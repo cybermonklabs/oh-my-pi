@@ -77,6 +77,11 @@
       "import": "./native/path.js",
       "default": "./native/path.js"
     },
+    "./natives-dir": {
+      "types": "./native/natives-dir.d.ts",
+      "import": "./native/natives-dir.js",
+      "default": "./native/natives-dir.js"
+    },
     "./desktop": {
       "types": "./native/desktop.d.ts",
       "import": "./native/desktop.js",
@@ -101,6 +106,11 @@
       "types": "./native/sqlite-locks.d.ts",
       "import": "./native/sqlite-locks.js",
       "default": "./native/sqlite-locks.js"
+    },
+    "./fs-publication": {
+      "types": "./native/fs-publication.d.ts",
+      "import": "./native/fs-publication.js",
+      "default": "./native/fs-publication.js"
     }
   }
 }

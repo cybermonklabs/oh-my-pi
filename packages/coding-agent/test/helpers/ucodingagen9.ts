@@ -7,6 +7,7 @@ import type { LoadExtensionsResult } from "@oh-my-pi/pi-coding-agent/extensibili
 import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession, AgentSessionEvent, PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { type ExecutorOptions, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -18,6 +19,9 @@ export const taskAgent: AgentDefinition = {
 	systemPrompt: "test",
 	source: "bundled",
 };
+
+/** The real manager a mocked SDK session must close when it is disposed. */
+const mockOwnedManagers = new WeakMap<AgentSession, SessionManager>();
 
 /** A scriptable in-memory session the executor drives through `createAgentSession`. */
 export interface FakeSession {
@@ -47,6 +51,8 @@ export function fakeSession(hooks: FakeSessionHooks = {}): FakeSession {
 	let tools = hooks.tools ?? ["read", "yield"];
 	let last: unknown;
 	let idles = 0;
+	// Teardowns registered through `addDisposer` run at dispose, as AgentSession runs its own.
+	const disposers: Array<() => void> = [];
 	const fake: FakeSession = {
 		session: undefined as unknown as AgentSession,
 		prompts: [],
@@ -66,6 +72,13 @@ export function fakeSession(hooks: FakeSessionHooks = {}): FakeSession {
 		...createSessionDefaults(),
 		state: { messages: [] },
 		agent: { state: { systemPrompt: ["test"] } },
+		get baseSystemPromptState() {
+			return {
+				systemPrompt: fake.session.agent.state.systemPrompt,
+				pruneToolDescriptions: false,
+				intentTracing: false,
+			};
+		},
 		model: undefined,
 		extensionRunner: undefined,
 		sessionManager: { appendSessionInit: () => {} },
@@ -95,8 +108,14 @@ export function fakeSession(hooks: FakeSessionHooks = {}): FakeSession {
 			fake.aborts += 1;
 			await hooks.onAbort?.(fake);
 		},
+		addDisposer: (dispose: () => void) => {
+			disposers.push(dispose);
+		},
 		dispose: async () => {
 			fake.disposes += 1;
+			// As AgentSession: its disposers run, then the session manager it was handed closes.
+			for (const dispose of disposers.splice(0)) dispose();
+			await mockOwnedManagers.get(fake.session)?.close();
 		},
 		...hooks.extra,
 	} as unknown as AgentSession;
@@ -156,9 +175,11 @@ export function mockCreateAgentSession(
 	session: AgentSession | ((options: CreateAgentSessionOptions) => AgentSession | Promise<AgentSession>),
 ) {
 	const spy = vi.spyOn(sdkModule, "createAgentSession");
-	if (typeof session === "function")
-		return spy.mockImplementation(async (options = {}) => sessionResult(await session(options)));
-	return spy.mockResolvedValue(sessionResult(session));
+	return spy.mockImplementation(async (options = {}) => {
+		const built = typeof session === "function" ? await session(options) : session;
+		if (options.sessionManager) mockOwnedManagers.set(built, options.sessionManager);
+		return sessionResult(built);
+	});
 }
 
 export function fakeModelRegistry(
@@ -169,8 +190,11 @@ export function fakeModelRegistry(
 	return {
 		authStorage: {},
 		refresh: async () => {},
+		refreshInBackground: () => {},
 		awaitBackgroundRefresh: async () => {},
 		getAvailable: () => available,
+		getAll: () => available,
+		find: (provider: string, id: string) => available.find(model => model.provider === provider && model.id === id),
 		getApiKey,
 		hasConfiguredAuth: () => true,
 	} as unknown as ModelRegistry;

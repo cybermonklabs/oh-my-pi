@@ -23,6 +23,7 @@ import {
 	AsyncJobManager,
 	type AsyncJobProcess,
 	type AsyncJobRegisterOptions,
+	type AsyncJobRunContext,
 } from "../../async/job-manager";
 import { TextTap } from "../../job-widgets/text-tap";
 import type { JobTextSource, JobWidgetBrief, JobWidgetInputs } from "../../job-widgets/types";
@@ -132,6 +133,10 @@ class JobFeedMirror implements JobWidgetInputs {
 	}
 }
 
+/** Each worker registration's row identity, independent of its display id. */
+const registrationIds = new WeakMap<AsyncJob, number>();
+let nextRegistrationId = 1;
+
 /** Cloneable projection of a main job row. */
 export function toJobWire(job: AsyncJob): AsyncJobWire {
 	const process = job.process;
@@ -167,6 +172,7 @@ export function toJobWire(job: AsyncJob): AsyncJobWire {
 				}
 			: undefined,
 		hasWidgetInputs: job.widgetInputs !== undefined,
+		registrationId: registrationIds.get(job),
 	};
 }
 
@@ -191,6 +197,29 @@ function mainRegisterOptions(options: WireRegisterOptions | undefined, feed: Job
 	return result;
 }
 
+/**
+ * Exported callbacks reach the row and feed only until the worker's run settles.
+ * A worker may retain its context afterwards; revoked callbacks keep no row and do nothing.
+ */
+function workerRunContext(ctx: AsyncJobRunContext, feed: JobFeedMirror | undefined) {
+	let live: { readonly ctx: AsyncJobRunContext; readonly feed: JobFeedMirror | undefined } | undefined = { ctx, feed };
+	const wire: WireRunContext = {
+		jobId: ctx.jobId,
+		signal: toWireSignal(ctx.signal),
+		reportProgress: async (text, details) => {
+			await live?.ctx.reportProgress(text, details);
+		},
+		markRunning: () => live?.ctx.markRunning(),
+		pushFeed: feed ? delta => live?.feed?.apply(delta, true) : undefined,
+	};
+	return {
+		wire,
+		revoke: () => {
+			live = undefined;
+		},
+	};
+}
+
 /** Everything workers registered on main managers (sinks, listeners, subscriptions). */
 let cleanups: PeerCleanups | undefined;
 
@@ -211,29 +240,40 @@ function serveManager(
 				threadId,
 				manager.onJobsChanged(() => ignoreSettle(listener()), ids),
 			),
+		onDeliverySettled: (manager, listener) =>
+			subscriptions.track(
+				threadId,
+				manager.onDeliverySettled(() => ignoreSettle(listener())),
+			),
 		register: (manager, type, label, run, options) => {
 			const feed = options?.feed ? new JobFeedMirror(options.feed) : undefined;
-			return manager.register(
+			const id = manager.register(
 				type,
 				label,
-				ctx => {
-					const wire: WireRunContext = {
-						jobId: ctx.jobId,
-						signal: toWireSignal(ctx.signal),
-						reportProgress: ctx.reportProgress,
-						markRunning: ctx.markRunning,
-						pushFeed: feed ? delta => feed.apply(delta, true) : undefined,
-					};
-					return run(wire);
+				async ctx => {
+					const context = workerRunContext(ctx, feed);
+					try {
+						return await run(context.wire);
+					} finally {
+						context.revoke();
+					}
 				},
 				mainRegisterOptions(options, feed),
 			);
+			const registrationId = nextRegistrationId++;
+			const job = manager.getJob(id);
+			if (job) {
+				registrationIds.set(job, registrationId);
+				const onDiscard = options?.onDiscard;
+				if (onDiscard) manager.onForegroundDiscard(job, () => ignoreSettle(onDiscard(id, registrationId)));
+			}
+			return { id, registrationId };
 		},
 		publishCompleted: (manager, type, label, result, options) =>
 			manager.publishCompleted(type, label, result, options),
 		publishFailed: (manager, type, label, errorText, options) =>
 			manager.publishFailed(type, label, errorText, options),
-		cancel: (manager, id, filter) => manager.cancel(id, filter),
+		cancel: (manager, id, filter, reason) => manager.cancel(id, filter, fromWireReason(reason)),
 		getJob: (manager, id) => {
 			const job = manager.getJob(id);
 			return job ? toJobWire(job) : undefined;
@@ -264,7 +304,8 @@ function serveManager(
 				),
 			),
 		waitForOwnerJobs: (manager, ownerId, options) => manager.waitForOwnerJobs(ownerId, options),
-		cancelAndReapOwnerJobs: (manager, ownerId, deadlineAt) => manager.cancelAndReapOwnerJobs(ownerId, deadlineAt),
+		cancelAndReapOwnerJobs: (manager, ownerId, deadlineAt, reason) =>
+			manager.cancelAndReapOwnerJobs(ownerId, deadlineAt, fromWireReason(reason)),
 		drainDeliveries: (manager, options) => manager.drainDeliveries(options),
 		isDeliverySuppressed: (manager, jobId) => manager.isDeliverySuppressed(jobId),
 		isDeliveryPending: (manager, jobId) => manager.isDeliveryPending(jobId),

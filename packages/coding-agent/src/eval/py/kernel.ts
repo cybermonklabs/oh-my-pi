@@ -13,12 +13,14 @@ import type { Subprocess } from "bun";
 import { $env, $flag, getSafeProjectCwd, isBunTestRuntime, isRecord, logger, Snowflake } from "@oh-my-pi/pi-utils";
 import { Settings } from "../../config/settings";
 import { registerOnBoard } from "../../daemon/client";
+import { withTimeoutSignal } from "../../utils/fetch-timeout";
 import {
 	BaseKernel,
 	getRemainingTimeMs,
 	type KernelExecuteOptions,
 	type KernelExecuteResult,
 	type KernelStartOptions,
+	throwIfAborted,
 } from "../kernel-base";
 import { type BackendProbeOptions, probeCandidates } from "../probe";
 import { stageRunnerScript } from "../runner-cache";
@@ -31,8 +33,8 @@ import {
 	enumeratePythonRuntimes,
 	envPassthroughKey,
 	type PythonRuntime,
+	rebasePythonRuntime,
 	resolveExplicitPythonRuntime,
-	resolvePythonRuntime,
 	settingsPythonEnv,
 } from "./runtime";
 import { hostHasInheritableConsole, shouldDetachKernel, shouldHideKernelWindow } from "./spawn-options";
@@ -93,7 +95,7 @@ export interface PythonKernelAvailability {
 	ok: boolean;
 	pythonPath?: string;
 	reason?: string;
-	/** The probed-working runtime, when one was found. */
+	/** The probed-working runtime; start rebuilds its probe-time environment from the current shell config. */
 	runtime?: PythonRuntime;
 	/** Cancellation or an exhausted probe budget does not establish runtime unavailability. */
 	transient?: boolean;
@@ -108,6 +110,8 @@ export interface PythonPreludeSource {
 // Retain definitive results for synchronous capability advertisement. Execution
 // reuses only successes: failed probes are retried on an explicit invocation, so
 // installing Python mid-session remains discoverable without restarting.
+// Cache keys include the filtered environment. A start also rebuilds the selected
+// runtime's environment after probing, so refreshes during the probe take effect.
 const availabilityCache = new Map<string, PythonKernelAvailability>();
 
 function availabilityKey(cwd: string, interpreter: string | undefined, settings: Settings): string {
@@ -148,6 +152,15 @@ export async function checkPythonKernelAvailability(
 	if (!options?.forceProbe && (isBunTestRuntime() || $flag("PI_PYTHON_SKIP_CHECK"))) {
 		return { ok: true };
 	}
+	return probePythonKernelAvailabilityCached(cwd, interpreter, options);
+}
+
+/** Probe even when the availability check is skipped, while retaining its cache and session settings. */
+async function probePythonKernelAvailabilityCached(
+	cwd: string,
+	interpreter?: string,
+	options?: PythonKernelAvailabilityOptions,
+): Promise<PythonKernelAvailability> {
 	const settings = options?.settings ?? (await Settings.init());
 	const resolvedCwd = path.resolve(cwd);
 	const key = availabilityKey(resolvedCwd, interpreter, settings);
@@ -403,12 +416,31 @@ export class PythonKernel extends BaseKernel {
 			throw new Error(availability.reason ?? "Python kernel unavailable");
 		}
 
-		let runtime = availability.runtime;
+		// A shell-config refresh can happen while availability is pending.
+		const baseEnv = settingsPythonEnv(settings);
+		let runtime = availability.runtime ? rebasePythonRuntime(availability.runtime, baseEnv) : undefined;
 		if (!runtime) {
-			const baseEnv = settingsPythonEnv(settings);
-			runtime = options.interpreter
-				? resolveExplicitPythonRuntime(options.interpreter, options.cwd, baseEnv)
-				: resolvePythonRuntime(options.cwd, baseEnv);
+			if (options.interpreter) {
+				runtime = resolveExplicitPythonRuntime(options.interpreter, options.cwd, baseEnv);
+			} else {
+				const found = enumeratePythonRuntimes(options.cwd, baseEnv);
+				if (found.length === 0) throw new Error("Python executable not found on PATH");
+				if (found.length === 1) {
+					runtime = found[0];
+				} else {
+					// A broken version-manager shim must not hide a working interpreter when
+					// bun test or PI_PYTHON_SKIP_CHECK bypassed the availability probe.
+					const remainingMs = getRemainingTimeMs(options.deadlineMs);
+					const signal =
+						remainingMs === undefined
+							? options.signal
+							: withTimeoutSignal(Math.max(1, remainingMs), options.signal);
+					const probed = await probePythonKernelAvailabilityCached(options.cwd, undefined, { settings, signal });
+					throwIfAborted(signal, "Python kernel start");
+					if (!probed.ok || !probed.runtime) throw new Error(probed.reason ?? "Python kernel unavailable");
+					runtime = probed.runtime;
+				}
+			}
 		}
 		const spawnEnv: Record<string, string> = {};
 		for (const [key, value] of Object.entries(runtime.env)) {

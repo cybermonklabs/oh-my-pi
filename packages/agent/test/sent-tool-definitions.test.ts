@@ -1,5 +1,11 @@
 import { describe, expect, it } from "bun:test";
-import type { Context } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Context } from "@oh-my-pi/pi-ai";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { Agent } from "../src/agent";
+import { normalizeTools } from "../src/agent-loop";
+import { toolSpecsFingerprint } from "../src/append-only-context";
+import { withNativeDialectEnv } from "./helpers";
 import { clearDialectPerTest, okReply, okTool, recordingAgent, toLlm } from "./helpers/uagent2";
 
 const declared = (names: string[], active: string[], deferred: string[] = []) => ({
@@ -81,5 +87,58 @@ describe("Agent — inactive tool definitions", () => {
 		expect(contexts[1]?.inactiveTools).toEqual(standby ? [standby] : []);
 		expect(contexts[2]?.tools?.find(tool => tool.name === "goal")).toEqual(standby);
 		expect(contexts[2]?.inactiveTools).toBeUndefined();
+	});
+});
+
+describe("Agent — a refused request's tool declaration", () => {
+	it("is not read: the declared tools follow the request before it, as the replay sends no refusal", async () => {
+		await withNativeDialectEnv(async () => {
+			// A model whose requests keep their tool declaration across the conversation.
+			const model = getBundledModel("anthropic", "claude-opus-5-5");
+			if (!model) throw new Error("expected the bundled claude-opus-5-5");
+			const contexts: Context[] = [];
+			const refusal: AssistantMessage = {
+				...okReply({
+					messageIndex: 3,
+					tools: { declared: ["read", "grep"], deferred: ["grep"], active: ["read", "grep"] },
+				}),
+				stopReason: "error",
+				stopDetails: { type: "refusal" },
+			};
+			const responses = [
+				okReply({ messageIndex: 1, tools: { declared: ["read"], deferred: [], active: ["read"] } }),
+				refusal,
+			];
+			const read = okTool("read");
+			const agent = new Agent({
+				initialState: { model, systemPrompt: ["system"], tools: [read] },
+				streamFn: (_model, context) => {
+					contexts.push(context);
+					const message = responses[contexts.length - 1] ?? okReply();
+					const stream = new AssistantMessageEventStream();
+					queueMicrotask(() =>
+						stream.push(
+							message.stopReason === "error"
+								? { type: "error", reason: "error", error: message }
+								: { type: "done", reason: "stop", message },
+						),
+					);
+					return stream;
+				},
+			});
+
+			await agent.prompt("first");
+			// The refused request adds grep; grep is withdrawn before the next request.
+			agent.setTools([read, okTool("grep")]);
+			await agent.prompt("second");
+			agent.setTools([read]);
+			// Precondition: the transcript keeps the refusal, with the declaration its request recorded.
+			expect(agent.state.messages.at(-1)).toMatchObject({ stopDetails: { type: "refusal" } });
+
+			expect(agent.declaredTools(model).map(tool => tool.name)).toEqual(["read"]);
+			expect(agent.declaredToolsFingerprint(model)).toBe(
+				toolSpecsFingerprint(normalizeTools([read], { injectIntent: false }) ?? []),
+			);
+		});
 	});
 });

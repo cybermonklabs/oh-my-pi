@@ -30,7 +30,7 @@ it.each(["bare.git", path.join("source", "mirrors", "bare.git")])(
 		await $`git clone -q --bare ${source} ${bareDir}`.quiet();
 		const worktree = path.join(root, "wt");
 
-		await addWorktree({ cwd: bareDir, path: worktree, commit: "HEAD", detach: true, quiet: true });
+		await addWorktree({ cwd: bareDir, path: worktree, commit: "HEAD", detach: true, quiet: true, lock: false });
 
 		expect(process.exitCode ?? 0).toBe(0);
 		const head = (await $`git -C ${worktree} rev-parse HEAD`.quiet().text()).trim();

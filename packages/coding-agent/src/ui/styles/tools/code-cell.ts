@@ -50,8 +50,8 @@ export function outputLine(theme: Theme, line: string): string {
 	return normalized.includes("\x1b[") ? normalized : theme.fg("toolOutput", normalized);
 }
 
-function moreLines(count: number): string {
-	return `… ${count} more ${count === 1 ? "line" : "lines"}`;
+function moreLines(count: number, orMore = false): string {
+	return `… ${count}${orMore ? "+" : ""} more ${count === 1 && !orMore ? "line" : "lines"}`;
 }
 
 /** The cell's head: language icon, status (with its word while active), `[i/n]`, title; and the duration meta. */
@@ -174,6 +174,8 @@ export function markdownCellRows(
 	cell: Omit<CodeCell, "code" | "language"> & {
 		readonly rendered: readonly string[];
 		readonly contentMaxLines?: number;
+		/** The rows cover only a prefix, so the hidden-row count is a minimum. */
+		readonly truncated?: boolean;
 	},
 	width: number,
 ): string[] {
@@ -181,7 +183,10 @@ export function markdownCellRows(
 	const max = cell.contentMaxLines ?? 12;
 	const shown = cell.expanded ? [...cell.rendered] : cell.rendered.slice(0, max);
 	const hidden = cell.rendered.length - shown.length;
-	if (hidden > 0) shown.push(theme.fg("dim", `${moreLines(hidden)}${cell.expanded ? "" : ` ${expandHint(theme)}`}`));
+	if (hidden > 0)
+		shown.push(
+			theme.fg("dim", `${moreLines(hidden, cell.truncated)}${cell.expanded ? "" : ` ${expandHint(theme)}`}`),
+		);
 	const output = cellOutputLines(theme, cell.output, cell.expanded, cell.outputMaxLines ?? 6);
 	const sections: { label?: string; lines: readonly string[] }[] = [{ lines: shown }];
 	if (output.length > 0) sections.push({ label: theme.fg("toolTitle", "Output"), lines: output });

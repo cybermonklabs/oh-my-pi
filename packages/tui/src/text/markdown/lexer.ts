@@ -194,6 +194,16 @@ export function lexMarkdown(source: string): TokensList {
 }
 
 /**
+ * The top-level block tokens of `source` under the same rules, inline content left unlexed. Unlike
+ * {@link lexMarkdown} it does not turn CRs into LFs or expand tabs: give it a source that holds neither,
+ * so its tokens lex the same text a whole-document lex sees.
+ */
+export function lexBlocks(source: string): Token[] {
+	const lexer = new Lexer(parser.defaults);
+	return lexer.blockTokens(source, lexer.tokens);
+}
+
+/**
  * The reference-link definitions among top-level `tokens`, one per line ("" for none). A run split
  * out of their document (a chart's prose, a figure's) is prefixed with them so its references still
  * resolve.

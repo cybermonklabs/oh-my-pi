@@ -15,8 +15,11 @@ import {
 	createInterruptedTurnAbortMessage,
 	describePendingToolCalls,
 	hasRestorableTurn,
+	isRestoreSkippedCallResult,
+	restoreSkippedCallReason,
 	SESSION_EXIT_CUSTOM_TYPE,
 	TOOL_EXECUTION_START_CUSTOM_TYPE,
+	type ToolExecutionStartData,
 } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -258,6 +261,28 @@ describe("session exit diagnostics", () => {
 		expect(describePendingToolCalls(sm.getBranch())).toBeUndefined();
 	});
 
+	it("reports only the calls of the last assistant message, not those older messages and markers left unanswered", () => {
+		// The next reply supersedes an older unanswered call: warning of it on resume, or closing it with a
+		// synthetic result, would answer a call the model no longer waits on.
+		const sessionManager = SessionManager.inMemory();
+		sessionManager.appendMessage({
+			...pendingAssistant,
+			content: [{ type: "toolCall", id: "toolu_older", name: "read", arguments: { path: "old.txt" } }],
+		});
+		for (const marker of [
+			{ toolCallId: "toolu_older", toolName: "read" },
+			{ toolCallId: "toolu_orphan", toolName: "bash" },
+		]) {
+			sessionManager.appendCustomEntry(TOOL_EXECUTION_START_CUSTOM_TYPE, {
+				...marker,
+				startedAt: new Date().toISOString(),
+			} satisfies ToolExecutionStartData);
+		}
+		sessionManager.appendMessage(pendingAssistant);
+
+		expect(collectPendingToolCalls(sessionManager.getBranch()).map(call => call.toolCallId)).toEqual(["toolu_repro"]);
+	});
+
 	it("reconstructs an abnormal process-exit tail as one terminal aborted assistant message", () => {
 		const sm = turn();
 		sm.appendMessage(toolResult("toolu_repro", "bash", "partial result stays in history"));
@@ -306,6 +331,39 @@ describe("session exit diagnostics", () => {
 		expect(hasRestorableTurn(sm.getBranch())).toBe(false);
 	});
 
+	it("row 8: leaves nothing to restore behind a /clear, even a turn whose key could not be resolved", () => {
+		// If this regresses, `--restore` relaunches a turn the user cleared. Without the marker the key-unresolved
+		// tail is never restorable at all, so the first check fails.
+		const keyUnresolved: AssistantMessage = {
+			...pendingAssistant,
+			content: [],
+			stopReason: "error",
+			errorMessage: "Retry budget exhausted after 2 retries: No API key for provider: anthropic",
+			credentialUnavailable: true,
+		};
+		for (const tail of [keyUnresolved, pendingAssistant]) {
+			const sessionManager = SessionManager.inMemory();
+			sessionManager.appendMessage({ role: "user", content: "inspect the file", timestamp: Date.now() });
+			sessionManager.appendMessage(tail);
+			expect(hasRestorableTurn(sessionManager.getBranch())).toBe(true);
+
+			sessionManager.appendResetBoundary();
+
+			const cleared = sessionManager.getBranch();
+			expect({ stopReason: tail.stopReason, restorable: hasRestorableTurn(cleared) }).toEqual({
+				stopReason: tail.stopReason,
+				restorable: false,
+			});
+			expect(createInterruptedTurnAbortMessage(cleared, undefined, { assumeExit: true })).toBeUndefined();
+			// After a normal exit too: a worker that exits on the cleared session has nothing to go on with.
+			sessionManager.appendCustomEntry(SESSION_EXIT_CUSTOM_TYPE, {
+				reason: "manual exit",
+				kind: "normal",
+				recordedAt: "2026-07-11T02:20:08.800Z",
+			});
+			expect(hasRestorableTurn(sessionManager.getBranch())).toBe(false);
+		}
+	});
 	it.each([
 		["a process exit with stopReason toolUse", turn(), "process_exit", {}],
 		["a process exit with stopReason stop", turn({ ...pendingAssistant, stopReason: "stop" }), "process_exit", {}],
@@ -402,5 +460,30 @@ describe("session exit diagnostics", () => {
 		for (const sm of [normalExit, malformedPending, completedTurn, closedBySyntheticResults, supersededExit]) {
 			expect(createInterruptedTurnAbortMessage(sm.getBranch())).toBeUndefined();
 		}
+	});
+});
+
+describe("isRestoreSkippedCallResult", () => {
+	/** The key a skip result's details carry on disk (`RESTORE_SKIPPED_CALL_DETAIL`), as a transcript holds it. */
+	const SKIP_FLAG = "restoreSkippedCall";
+	const skipResult = (details: unknown, isError = true) => ({
+		role: "toolResult" as const,
+		toolCallId: "call_eval",
+		toolName: "eval",
+		content: [{ type: "text" as const, text: restoreSkippedCallReason(["Worker"]) }],
+		details,
+		isError,
+		timestamp: Date.now(),
+	});
+
+	it("reads a skip by the details flag the session sets, not by the result's text", () => {
+		// If this regresses, a result whose text only begins as a skip's (a tool or the model can write any text) is
+		// read as an earlier restore's skip, and a later `--restore` does not run that call again.
+		expect(isRestoreSkippedCallResult(skipResult({ [SKIP_FLAG]: true }))).toBe(true);
+		expect(isRestoreSkippedCallResult(skipResult({}))).toBe(false);
+		expect(isRestoreSkippedCallResult(skipResult(undefined))).toBe(false);
+		expect(isRestoreSkippedCallResult(skipResult({ [SKIP_FLAG]: "true" }))).toBe(false);
+		// A skip is an error result.
+		expect(isRestoreSkippedCallResult(skipResult({ [SKIP_FLAG]: true }, false))).toBe(false);
 	});
 });

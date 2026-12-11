@@ -219,16 +219,26 @@ it("refuses to branch /btw while user bash work is running", async () => {
 	// The bun running this test, by path (PATH's `bun` may be a shim); `ready` proves the work is running.
 	const bun = `'${process.execPath.replaceAll("'", `'\\''`)}'`;
 	const ready = Promise.withResolvers<void>();
+	let output = "";
 	const bash = harness.session.executeBash(
 		`${bun} -e "console.log('ready'); await Bun.sleep(60_000)"`,
-		chunk => chunk.includes("ready") && ready.resolve(),
+		chunk => {
+			output += chunk;
+			if (output.includes("ready")) ready.resolve();
+		},
 		{ useUserShell: false },
 	);
 	onDispose(() => {
 		harness.session.abortBash();
 		return bash.catch(() => undefined);
 	});
-	await Promise.race([ready.promise, bash.then(() => Promise.reject(new Error("bash ended before it ran")))]);
+	await Promise.race([
+		ready.promise,
+		bash.then(() => {
+			throw new Error(`the bash work ended before it ran: ${output}`);
+		}),
+	]);
+	expect(harness.session.isBashRunning).toBe(true);
 	await expectBusy(harness);
 });
 

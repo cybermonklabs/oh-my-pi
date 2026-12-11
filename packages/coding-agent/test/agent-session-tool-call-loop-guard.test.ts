@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, it } from "bun:test";
+import { beforeAll, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
@@ -119,5 +119,22 @@ describe("AgentSession tool-call loop guard", () => {
 		expect(redirects).toHaveLength(1);
 		expect(redirects[0]!.details).toMatchObject({ kind: "unresolved_tool_call", toolName: "ed", count: 2 });
 		expect(JSON.stringify(redirects[0]!.content)).toContain("tools that do not exist");
+	});
+
+	it("stores the redirect under its sent timestamp", async () => {
+		const now = Date.now.bind(Date);
+		const clock = vi.spyOn(Date, "now").mockImplementation(() => now() + 1_000);
+		try {
+			const call: [string, Record<string, unknown>] = ["bash", { command: "pytest -q" }];
+			const { session, redirects } = await run(mockTool("bash", "1263 passed, 4 skipped"), [call, call], ["wait"]);
+			const sent = redirects[0];
+			if (!sent) throw new Error("Expected the redirect in agent state");
+			const reread = session.sessionManager
+				.buildSessionContext()
+				.messages.find(message => message.role === "custom" && message.customType === "tool-call-loop-redirect");
+			expect(reread?.timestamp).toBe(sent.timestamp);
+		} finally {
+			clock.mockRestore();
+		}
 	});
 });

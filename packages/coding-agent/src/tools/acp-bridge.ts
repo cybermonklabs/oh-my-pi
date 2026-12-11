@@ -4,7 +4,7 @@ import { notifyWorkspaceWatchedFiles } from "../lsp/client";
 import { FileChangeType } from "../lsp/types";
 import type { ToolSession } from ".";
 import { resolvePlanPath, targetsLocalSandbox } from "./plan-mode-guard";
-import { ToolError } from "./tool-errors";
+import { ToolError, throwIfAborted } from "./tool-errors";
 
 /** Whether a bridge write fits this path: not an internal URL, sandbox artifact, or the active plan file. */
 export async function shouldRouteWriteThroughBridge(
@@ -50,15 +50,18 @@ export async function routeWriteThroughBridge(
 	const existed = await file.exists();
 	const preImage = existed ? await file.text().catch(() => undefined) : undefined;
 	// ACP has no cancellation for fs writes: refuse to start after abort, never race a started one.
-	signal?.throwIfAborted();
+	// Use an Error rather than the signal's DOMException so napi keeps the writer's abort message.
+	throwIfAborted(signal);
 	try {
 		await bridge.writeTextFile({ path: absolutePath, content });
 	} catch (error) {
 		throw new ToolError(error instanceof Error ? error.message : String(error));
 	}
+	// The client has written the file, so the notice goes out even if the call
+	// was aborted meanwhile (bounded by the notice's own timeout).
 	if (session.enableLsp ?? true) {
 		const type = existed ? FileChangeType.Changed : FileChangeType.Created;
-		await notifyWorkspaceWatchedFiles(session.cwd, [{ filePath: absolutePath, type }], signal);
+		await notifyWorkspaceWatchedFiles(session.cwd, [{ filePath: absolutePath, type }]);
 	}
 	session.bumpFileMutationVersion?.(absolutePath);
 

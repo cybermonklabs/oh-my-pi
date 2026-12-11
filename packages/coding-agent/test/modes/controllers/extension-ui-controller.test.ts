@@ -1,8 +1,10 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, type Mock, spyOn, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
+import { type PtyRunResult, PtySession } from "@oh-my-pi/pi-natives";
 import { type KeyEvent, UiNode } from "@oh-my-pi/pi-tui";
 import { bubbleEvent } from "@oh-my-pi/pi-tui/dispatch";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
+import * as terminalSession from "@oh-my-pi/pi-tui/driver/session";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { setTerminalHeadless } from "@oh-my-pi/pi-utils";
@@ -14,9 +16,14 @@ import type {
 	ExtensionUIContext,
 } from "../../../src/extensibility/extensions";
 import type { ExtensionRows } from "../../../src/extensibility/extensions/render-types";
+import { trackUserWaits } from "../../../src/extensibility/extensions/user-wait";
 import { ExtensionUiController } from "../../../src/modes/controllers/extension-ui-controller";
+import { EventController } from "../../../src/modes/controllers/event-controller";
 import { InputController } from "../../../src/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "../../../src/modes/types";
+import { presentApproval } from "../../../src/tools/approval";
+import { runInteractiveBashPty } from "../../../src/tools/bash-interactive";
+import type { OverlayHandle } from "../../../src/ui/shell/overlays";
 import { initTheme } from "../../../src/ui/theme/service";
 import * as externalEditor from "../../../src/utils/external-editor";
 import {
@@ -493,7 +500,14 @@ describe("ExtensionUiController custom view", () => {
 		const h = makeHarness();
 		const ui = await h.init();
 		const onHandle = vi.fn();
-		void ui.custom<void>(() => ({ render: () => ["overlay view"] }), { overlay: true, onHandle });
+		let finish: (() => void) | undefined;
+		const pending = ui.custom<void>(
+			(_ui, _theme, _keys, done) => {
+				finish = done;
+				return { render: () => ["overlay view"] };
+			},
+			{ overlay: true, onHandle },
+		);
 		await flushMicrotasks();
 		expect(h.ctx.shell.overlays.open()).toBe(true);
 		const handle = onHandle.mock.calls[0]![0] as ExtensionOverlayHandle;
@@ -504,6 +518,8 @@ describe("ExtensionUiController custom view", () => {
 		handle.close();
 		expect(handle.closed).toBe(true);
 		expect(h.ctx.shell.overlays.open()).toBe(false);
+		finish!();
+		await pending;
 	});
 
 	it("captures wheel input for a fullscreen canvas and restores terminal mouse reporting on close", async () => {
@@ -847,6 +863,367 @@ describe("ExtensionUiController OSC 7501 run status", () => {
 		if (ttyDescriptor) Object.defineProperty(process.stdout, "isTTY", ttyDescriptor);
 		else Reflect.deleteProperty(process.stdout, "isTTY");
 		setTerminalHeadless(prevHeadless);
+	});
+
+	it("reports a startup dialog before agent events arrive and keeps it over a new run", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		setRunStatus({ state: "idle" });
+		writes.length = 0;
+		// Startup hooks use this UI before the event controller subscribes.
+		const answer = ui.confirm("Trust this workspace?", "startup");
+		setRunStatus({ state: "working" });
+		expect(writes).toEqual([blocked("permission", "Trust this workspace? startup")]);
+		h.press("enter");
+		expect(await answer).toBe(true);
+		expect(writes.at(-1)).toBe(report("state=working:app=omp"));
+	});
+
+	it("reports a startup dialog before any run event and restores idle after its answer", async () => {
+		setRunStatus({ state: "idle" });
+		writes.length = 0;
+		const h = makeHarness();
+		const ui = await h.init();
+		const pending = ui.input("Sign in before startup continues?");
+		expect(writes).toEqual([blocked("question", "Sign in before startup continues?")]);
+		h.press("escape");
+		expect(await pending).toBeUndefined();
+		expect(writes.at(-1)).toBe(report("state=idle:app=omp"));
+	});
+
+	it.each(["select", "input", "editor"] as const)(
+		"reports an extension's %s permission only while that dialog is presented",
+		async method => {
+			const h = makeHarness();
+			const ui = await h.init();
+			const first = ui.confirm("Review deployment?", "Review", { waitKind: "question" });
+			let permission: Promise<string | undefined>;
+			switch (method) {
+				case "select":
+					permission = ui.select("Deploy production?", ["Approve", "Deny"], { waitKind: "permission" });
+					break;
+				case "input":
+					permission = ui.input("Deploy production?", undefined, { waitKind: "permission" });
+					break;
+				case "editor":
+					permission = ui.editor("Deploy production?", undefined, { waitKind: "permission" });
+					break;
+			}
+			expect(writes).toEqual([blocked("question", "Review deployment? Review")]);
+			setRunStatus({ state: "done" });
+			h.press("enter");
+			expect(await first).toBe(true);
+			expect(writes).toEqual([
+				blocked("question", "Review deployment? Review"),
+				blocked("permission", "Deploy production?"),
+			]);
+			h.press("escape");
+			expect(await permission).toBeUndefined();
+			expect(writes.at(-1)).toBe(report("state=done:app=omp"));
+		},
+	);
+
+	it("keeps an approval answered through an ordinary selector classified as permission until cancellation", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		const abort = new AbortController();
+		const answer = presentApproval(
+			{ select: ui.select },
+			{ full: "Deploy production?", compact: "Deploy?" },
+			abort.signal,
+		);
+		try {
+			expect(writes).toEqual([blocked("permission", "Deploy production?")]);
+			setRunStatus({ state: "done" });
+			abort.abort();
+			expect(await answer).toBe("deny");
+			expect(writes).toEqual([blocked("permission", "Deploy production?"), report("state=done:app=omp")]);
+		} finally {
+			abort.abort();
+			await answer;
+		}
+	});
+
+	it("reports a tool console working between input waits and releases its own hold on exit", async () => {
+		if (!isSettingsInitialized()) await Settings.init({ inMemory: true });
+		const h = makeHarness();
+		// Tools receive this same UI through the session's user-wait accounting proxy.
+		const ui = trackUserWaits(await h.init(), dialog => dialog());
+		const started = Promise.withResolvers<void>();
+		const exited = Promise.withResolvers<PtyRunResult>();
+		const result = { exitCode: 0, cancelled: false, timedOut: false };
+		let waiting = false;
+		spyOn(PtySession.prototype, "startArgv").mockImplementation(() => {
+			started.resolve();
+			return exited.promise;
+		});
+		spyOn(PtySession.prototype, "awaitsInput").mockImplementation(() => waiting);
+		spyOn(PtySession.prototype, "write").mockImplementation(() => {
+			waiting = false;
+		});
+		spyOn(terminalSession, "notifyTerminal").mockImplementation(() => {});
+		vi.useFakeTimers();
+		const running = runInteractiveBashPty(ui, {
+			command: "deploy",
+			application: "deploy",
+			args: [],
+			cwd: h.ctx.sessionManager.getCwd(),
+			env: {},
+		});
+		try {
+			await started.promise;
+			await flushMicrotasks();
+			expect(h.screen()).toContain("Console");
+			vi.advanceTimersByTime(1_000);
+			expect(writes).toEqual([]);
+
+			waiting = true;
+			vi.advanceTimersByTime(500);
+			expect(writes).toEqual([blocked("question", "Console: deploy")]);
+			h.term.type("y");
+			vi.advanceTimersByTime(250);
+			expect(writes.at(-1)).toBe(report("state=working:app=omp"));
+			expect(h.ctx.shell.overlays.open()).toBe(true);
+
+			waiting = true;
+			vi.advanceTimersByTime(500);
+			expect(writes.at(-1)).toBe(blocked("question", "Console: deploy"));
+			setRunStatus({ state: "done" });
+			exited.resolve(result);
+			expect((await running).exitCode).toBe(0);
+			expect(h.ctx.shell.overlays.open()).toBe(false);
+			const expected = [
+				blocked("question", "Console: deploy"),
+				report("state=working:app=omp"),
+				blocked("question", "Console: deploy"),
+				report("state=done:app=omp"),
+			];
+			expect(writes).toEqual(expected);
+			vi.advanceTimersByTime(1_000);
+			expect(writes).toEqual(expected);
+		} finally {
+			exited.resolve(result);
+			vi.useRealTimers();
+			await running;
+		}
+	});
+
+	it.each([
+		{ name: "unnamed editor view", options: undefined, kind: "question", cancel: false },
+		{
+			name: "permission overlay",
+			options: { overlay: true, waitKind: "permission" },
+			kind: "permission",
+			cancel: true,
+		},
+	] as const)("keeps an untimed custom $name blocked until it settles", async ({ options, kind, cancel }) => {
+		const h = makeHarness();
+		const ui = await h.init();
+		const abort = new AbortController();
+		let finish: ((value: string) => void) | undefined;
+		const pending = ui.custom<string>(
+			(_ui, _theme, _keys, done) => {
+				finish = done;
+				return { render: () => ["custom status view"] };
+			},
+			{ ...options, signal: abort.signal },
+		);
+		try {
+			await flushMicrotasks();
+			expect(h.screen()).toContain("custom status view");
+			expect(writes).toEqual([blocked(kind, "an extension custom dialog")]);
+			setRunStatus({ state: "done" });
+			expect(writes).toEqual([blocked(kind, "an extension custom dialog")]);
+			if (cancel) {
+				abort.abort();
+				await expect(pending).rejects.toBe(abort.signal.reason);
+			} else {
+				finish!("answer");
+				expect(await pending).toBe("answer");
+			}
+			expect(writes).toEqual([blocked(kind, "an extension custom dialog"), report("state=done:app=omp")]);
+		} finally {
+			abort.abort();
+			await pending.catch(() => {});
+		}
+	});
+
+	it.each([false, true])("does not block a timed custom view (overlay: %s)", async overlay => {
+		const h = makeHarness();
+		const ui = await h.init();
+		const abort = new AbortController();
+		let timer: NodeJS.Timeout | undefined;
+		vi.useFakeTimers();
+		const pending = ui.custom<string>(
+			(_ui, _theme, _keys, done) => {
+				timer = setTimeout(() => done("expired"), 10);
+				return { render: () => ["timed custom view"] };
+			},
+			{ overlay, timeout: 10, waitKind: "permission", signal: abort.signal },
+		);
+		try {
+			await flushMicrotasks();
+			expect(h.ctx.shell.overlays.open()).toBe(true);
+			expect(writes).toEqual([]);
+			setRunStatus({ state: "done" });
+			vi.advanceTimersByTime(10);
+			expect(await pending).toBe("expired");
+			expect(writes).toEqual([report("state=done:app=omp")]);
+		} finally {
+			clearTimeout(timer);
+			abort.abort();
+			await pending.catch(() => {});
+			vi.useRealTimers();
+		}
+	});
+
+	it("releases a replaced custom view's status without settling its result", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		let editorArea: OverlayHandle | undefined;
+		// Match InteractiveMode's close-before-mount behavior for editor-area dialogs.
+		h.ctx.showEditorAreaDialog = (view, options) => {
+			editorArea?.close();
+			editorArea = h.ctx.shell.overlays.show(view, options);
+			return editorArea;
+		};
+		let finish: ((value: string) => void) | undefined;
+		let settled = false;
+		const pending = ui
+			.custom<string>((_ui, _theme, _keys, done) => {
+				finish = done;
+				return { render: () => ["displaced custom view"] };
+			})
+			.then(value => {
+				settled = true;
+				return value;
+			});
+		try {
+			await flushMicrotasks();
+			expect(h.screen()).toContain("displaced custom view");
+			expect(writes).toEqual([blocked("question", "an extension custom dialog")]);
+			const replacement = ui.confirm("Replace custom view?", "Confirm");
+			expect(h.screen()).not.toContain("displaced custom view");
+			setRunStatus({ state: "done" });
+			h.press("escape");
+			expect(await replacement).toBe(false);
+			await flushMicrotasks();
+			expect(settled).toBe(false);
+			const expected = [
+				blocked("question", "an extension custom dialog"),
+				blocked("permission", "Replace custom view? Confirm"),
+				report("state=done:app=omp"),
+			];
+			expect(writes).toEqual(expected);
+			finish!("late answer");
+			expect(await pending).toBe("late answer");
+			expect(writes).toEqual(expected);
+		} finally {
+			h.press("escape");
+			finish?.("cleanup");
+			await pending;
+		}
+	});
+
+	it("releases a custom overlay's status on handle close but waits for done to resolve", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		let handle: ExtensionOverlayHandle | undefined;
+		let finish: (() => void) | undefined;
+		let settled = false;
+		const pending = ui
+			.custom<void>(
+				(_ui, _theme, _keys, done) => {
+					finish = done;
+					return { render: () => ["custom overlay"] };
+				},
+				{ overlay: true, onHandle: opened => (handle = opened) },
+			)
+			.then(() => {
+				settled = true;
+			});
+		try {
+			await flushMicrotasks();
+			expect(writes).toEqual([blocked("question", "an extension custom dialog")]);
+			setRunStatus({ state: "done" });
+			handle!.close();
+			await flushMicrotasks();
+			expect(handle!.closed).toBe(true);
+			expect(settled).toBe(false);
+			const expected = [blocked("question", "an extension custom dialog"), report("state=done:app=omp")];
+			expect(writes).toEqual(expected);
+			handle!.close();
+			finish!();
+			await pending;
+			expect(settled).toBe(true);
+			expect(writes).toEqual(expected);
+		} finally {
+			finish?.();
+			await pending;
+		}
+	});
+
+	it("does not label a built-in custom picker as an extension wait", async () => {
+		const h = makeHarness();
+		let finish: (() => void) | undefined;
+		const pending = h.controller.showHookCustom<void>(
+			(_ui, _theme, _keys, done) => {
+				finish = done;
+				return { render: () => ["built-in picker"] };
+			},
+			{ overlay: true },
+		);
+		try {
+			await flushMicrotasks();
+			expect(h.screen()).toContain("built-in picker");
+			expect(writes).toEqual([]);
+			finish!();
+			await pending;
+			expect(writes).toEqual([]);
+		} finally {
+			finish?.();
+			await pending;
+		}
+	});
+
+	it("keeps a dialog's operation across transcript resets and run transitions until it is answered", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		const events = new EventController(h.ctx);
+		const abort = new AbortController();
+		const pending = ui.approve!(
+			{ full: "Allow tool: deploy", compact: "Deploy production?" },
+			{ signal: abort.signal },
+		);
+		try {
+			// Focus switches reset transcript anchors; run starts and ends update only the flow status.
+			events.resetTranscriptAnchors();
+			setRunStatus({ state: "working" });
+			events.resetTranscriptAnchors();
+			setRunStatus({ state: "done" });
+			expect(writes).toEqual([blocked("permission", "Deploy production?")]);
+			abort.abort();
+			expect(await pending).toBe("deny");
+			expect(writes.at(-1)).toBe(report("state=done:app=omp"));
+		} finally {
+			abort.abort();
+			await pending;
+			events.dispose();
+		}
+	});
+
+	it("drops a queued dialog answered by cancellation without changing the visible dialog's report", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		const abort = new AbortController();
+		const first = ui.confirm("Approve deployment?", "production");
+		const second = ui.input("Queued question?", undefined, { signal: abort.signal });
+		abort.abort();
+		expect(await second).toBeUndefined();
+		expect(writes).toEqual([blocked("permission", "Approve deployment? production")]);
+		h.press("enter");
+		expect(await first).toBe(true);
+		expect(writes.at(-1)).toBe(report("state=working:app=omp"));
 	});
 
 	it("reports a hook confirm as blocked on permission until answered, also across a settled run", async () => {

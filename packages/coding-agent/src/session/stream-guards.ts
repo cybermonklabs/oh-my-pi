@@ -49,6 +49,8 @@ export interface StreamGuardsHost {
 	promptSequence(): number;
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
 	schedulePostPromptTask(task: (signal: AbortSignal) => Promise<void>): void;
+	/** Continue the agent loop as a session-owned run, ending that run's prepared prompt with it. */
+	continueAgent(): Promise<void>;
 }
 
 /** Guards streamed edit calls against invalid final previews. */
@@ -160,22 +162,23 @@ export class StreamingEditGuard {
 			if (signal.aborted || this.#host.isDisposed()) return;
 			if (this.#host.promptGeneration() !== generation || this.#host.promptSequence() !== sequence) return;
 			const content = prompt.render(streamingEditRecoveryTemplate, { diagnostic });
-			this.#host.agent.appendMessage({
+			const recovery: CustomMessage = {
 				role: "custom",
 				customType: STREAMING_EDIT_RECOVERY_TYPE,
 				content,
 				display: false,
 				attribution: "agent",
 				timestamp: Date.now(),
-			});
-			this.#host.sessionManager.appendCustomMessageEntry(STREAMING_EDIT_RECOVERY_TYPE, content, false);
+			};
+			this.#host.agent.appendMessage(recovery);
+			this.#host.sessionManager.appendCustomMessage(recovery);
 			this.#host.emitNotice(
 				"info",
 				`Streaming edit preview failed; retrying with the error context (attempt ${attempt}/${STREAMING_EDIT_RECOVERY_LIMIT}).`,
 				STREAMING_EDIT_NOTICE_SOURCE,
 			);
 			try {
-				await this.#host.agent.continue();
+				await this.#host.continueAgent();
 			} catch (error) {
 				logger.warn("streaming edit recovery continue failed", { error: String(error) });
 			}
@@ -217,12 +220,6 @@ export class LoopGuards {
 		};
 		messages.push(redirectMessage);
 		if (this.#host.agent.state.messages !== messages) this.#host.agent.appendMessage(redirectMessage);
-		this.#host.sessionManager.appendCustomMessageEntry(
-			TOOL_CALL_LOOP_REDIRECT_TYPE,
-			content,
-			false,
-			details,
-			"agent",
-		);
+		this.#host.sessionManager.appendCustomMessage(redirectMessage);
 	}
 }
