@@ -2165,10 +2165,14 @@ async fn uutils_head_stdin_read_is_cancellable() {
 		},
 	};
 	assert!(early.is_none(), "head ended before the cancel");
-	// Count from the cancel, and read elapsed time where the run returns,
-	// so even a late return that beats the timeout's wake-up fails. Measured
-	// alone and beside 64 busy loops, on gVisor and runc, as root and uid
-	// 1000, this took at most 0.25 s: 10 s is 40 times that.
+	// Only this limit tells a prompt cancel from a late one: the test
+	// runner's per-test bound fails a run that never ends, not one that ends
+	// a minute late. It counts from the cancel, and the run's end is read
+	// where the run returns, so a late return fails even when it beats the
+	// timeout's own wake-up. Measured from the cancel to the run's end, idle
+	// and beside 64 busy loops, on gVisor and runc, as root and as uid 1000,
+	// each test alone (30 runs per case) and in the whole test binary: at
+	// most 0.25 s. 10 s is 40 times that.
 	let cancelled_at = time::Instant::now();
 	token.cancel();
 	let result = time::timeout(limit, &mut run).await;

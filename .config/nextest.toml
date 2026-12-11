@@ -95,45 +95,52 @@ threads-required = "num-test-threads"
 # they can run concurrently, each with its own worker pool. These overrides
 # set their bounds, not their scheduling.
 #
-# Each piece keeps the single test's 20 periods of 60 s (1,200 s). Nextest
-# applies this to each test's duration; the originating shared-libtest gate
-# used these bounds for whole-binary silence instead. At that gate's cell
-# shape (2 CPUs of quota), the longest measured silence was 217.6 s beside
-# 16 busy loops and 594.9 s beside 32: 1,200 s is 5.5 and 2.0 times those.
-# No bound is raised; the matrix now reports four results instead of one.
-# One exact override per piece preserves the originating gate runner's
-# single-test filter format, which refused regular expressions.
+# Each piece's bound is 5 periods of 60 s (300 s):
+# a quarter of the 1,200 s the single test had, so a cp slowdown that takes the
+# whole matrix past 1,200 s takes a piece past 300 s and fails it, here and
+# under the gate's runner (`libtest-bound.py`), where a piece's result is the
+# only event of its silence once the other tests have reported. Giving each
+# piece the whole 1,200 s let such a slowdown pass: a cp slowdown taking the
+# matrix to about 2,000 s, red at 1,200 s as one test, ran green in four pieces
+# of about 510 s each. In the gate the longest piece took 123.3 s (sami-checks
+# run 46114158392, gVisor row), and the whole matrix before the split at most
+# 600.5 s (45657005123): 2.4 times inside this bound, and 2.0 times inside the
+# whole test's 1,200 s. The silences measured at the gate's cell shape beside
+# busy loops (217.6 s beside 16, 594.9 s beside 32) are cluster cells no CI
+# runner has been shown to match. One override per piece, because the gate's
+# runner (`libtest-bound.py`) reads a filter that names one test and refuses a
+# regular expression.
 [[profile.default.overrides]]
 filter = 'package(omp-builtins) & test(=cp::tests::cp_does_what_gnu_does_across_the_probe_matrix_1)'
-slow-timeout = { period = "60s", terminate-after = 20 }
+slow-timeout = { period = "60s", terminate-after = 5 }
 
 [[profile.default.overrides]]
 filter = 'package(omp-builtins) & test(=cp::tests::cp_does_what_gnu_does_across_the_probe_matrix_2)'
-slow-timeout = { period = "60s", terminate-after = 20 }
+slow-timeout = { period = "60s", terminate-after = 5 }
 
 [[profile.default.overrides]]
 filter = 'package(omp-builtins) & test(=cp::tests::cp_does_what_gnu_does_across_the_probe_matrix_3)'
-slow-timeout = { period = "60s", terminate-after = 20 }
+slow-timeout = { period = "60s", terminate-after = 5 }
 
 [[profile.default.overrides]]
 filter = 'package(omp-builtins) & test(=cp::tests::cp_does_what_gnu_does_across_the_probe_matrix_4)'
-slow-timeout = { period = "60s", terminate-after = 20 }
+slow-timeout = { period = "60s", terminate-after = 5 }
 
 [[profile.ci.overrides]]
 filter = 'package(omp-builtins) & test(=cp::tests::cp_does_what_gnu_does_across_the_probe_matrix_1)'
-slow-timeout = { period = "60s", terminate-after = 20 }
+slow-timeout = { period = "60s", terminate-after = 5 }
 
 [[profile.ci.overrides]]
 filter = 'package(omp-builtins) & test(=cp::tests::cp_does_what_gnu_does_across_the_probe_matrix_2)'
-slow-timeout = { period = "60s", terminate-after = 20 }
+slow-timeout = { period = "60s", terminate-after = 5 }
 
 [[profile.ci.overrides]]
 filter = 'package(omp-builtins) & test(=cp::tests::cp_does_what_gnu_does_across_the_probe_matrix_3)'
-slow-timeout = { period = "60s", terminate-after = 20 }
+slow-timeout = { period = "60s", terminate-after = 5 }
 
 [[profile.ci.overrides]]
 filter = 'package(omp-builtins) & test(=cp::tests::cp_does_what_gnu_does_across_the_probe_matrix_4)'
-slow-timeout = { period = "60s", terminate-after = 20 }
+slow-timeout = { period = "60s", terminate-after = 5 }
 
 # The four original symlink-swap tests ran `rm -r`, `mv`'s tree removal and
 # `find -delete` 2,000 times each while a path flipped between a directory and
@@ -141,137 +148,144 @@ slow-timeout = { period = "60s", terminate-after = 20 }
 # shared-libtest gate, cp's single matrix test could keep the quiet timer above
 # the 240 s default for up to 1,552 s, so the swap tests' own bound never
 # applied. Splitting the matrix made these the longest silence of that run.
-# Each swap test is also split into four pieces of 500 runs. Nextest bounds
-# each piece's duration here at 5 periods of 60 s (300 s), more than five times
-# the longest piece measured in those whole-binary runs, 56.3 s.
+# They are split the same way, into four pieces
+# of 500 runs each, and each piece has its own bound here: 1 period of 60 s,
+# a quarter of the 240 s each 2,000-run test had, so a slowdown of the removal
+# that would have taken a test past 240 s takes a piece past 60 s. A bound of
+# 300 s per piece let a slowdown of 0.3 s per run pass, four pieces of about
+# 150 s each. In the gate the longest piece took 2.5 s (sami-checks run
+# 46114158392, gVisor row), and the whole 2,000-run test before the split at
+# most 6.5 s (45273671287). Cluster runs beside 64 busy loops, where the
+# 2,000-run tests took 849 to 922 s and failed their 240 s, are a load no CI
+# runner has been shown to match.
 
 [[profile.default.overrides]]
 filter = 'package(omp-builtins) & test(=rm::tests::recursive_removal_deletes_nothing_through_a_directory_swapped_for_a_symlink_1)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.default.overrides]]
 filter = 'package(omp-builtins) & test(=rm::tests::recursive_removal_deletes_nothing_through_an_operand_swapped_for_a_symlink_1)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.default.overrides]]
 filter = 'package(omp-builtins) & test(=mv::tests::the_moved_tree_removal_deletes_nothing_through_a_directory_swapped_for_a_symlink_1)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.default.overrides]]
 filter = 'package(omp-builtins) & test(=find::tests::delete_removes_nothing_through_an_operand_swapped_for_a_symlink_1)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.default.overrides]]
 filter = 'package(omp-builtins) & test(=rm::tests::recursive_removal_deletes_nothing_through_a_directory_swapped_for_a_symlink_2)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.default.overrides]]
 filter = 'package(omp-builtins) & test(=rm::tests::recursive_removal_deletes_nothing_through_an_operand_swapped_for_a_symlink_2)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.default.overrides]]
 filter = 'package(omp-builtins) & test(=mv::tests::the_moved_tree_removal_deletes_nothing_through_a_directory_swapped_for_a_symlink_2)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.default.overrides]]
 filter = 'package(omp-builtins) & test(=find::tests::delete_removes_nothing_through_an_operand_swapped_for_a_symlink_2)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.default.overrides]]
 filter = 'package(omp-builtins) & test(=rm::tests::recursive_removal_deletes_nothing_through_a_directory_swapped_for_a_symlink_3)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.default.overrides]]
 filter = 'package(omp-builtins) & test(=rm::tests::recursive_removal_deletes_nothing_through_an_operand_swapped_for_a_symlink_3)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.default.overrides]]
 filter = 'package(omp-builtins) & test(=mv::tests::the_moved_tree_removal_deletes_nothing_through_a_directory_swapped_for_a_symlink_3)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.default.overrides]]
 filter = 'package(omp-builtins) & test(=find::tests::delete_removes_nothing_through_an_operand_swapped_for_a_symlink_3)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.default.overrides]]
 filter = 'package(omp-builtins) & test(=rm::tests::recursive_removal_deletes_nothing_through_a_directory_swapped_for_a_symlink_4)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.default.overrides]]
 filter = 'package(omp-builtins) & test(=rm::tests::recursive_removal_deletes_nothing_through_an_operand_swapped_for_a_symlink_4)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.default.overrides]]
 filter = 'package(omp-builtins) & test(=mv::tests::the_moved_tree_removal_deletes_nothing_through_a_directory_swapped_for_a_symlink_4)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.default.overrides]]
 filter = 'package(omp-builtins) & test(=find::tests::delete_removes_nothing_through_an_operand_swapped_for_a_symlink_4)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.ci.overrides]]
 filter = 'package(omp-builtins) & test(=rm::tests::recursive_removal_deletes_nothing_through_a_directory_swapped_for_a_symlink_1)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.ci.overrides]]
 filter = 'package(omp-builtins) & test(=rm::tests::recursive_removal_deletes_nothing_through_an_operand_swapped_for_a_symlink_1)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.ci.overrides]]
 filter = 'package(omp-builtins) & test(=mv::tests::the_moved_tree_removal_deletes_nothing_through_a_directory_swapped_for_a_symlink_1)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.ci.overrides]]
 filter = 'package(omp-builtins) & test(=find::tests::delete_removes_nothing_through_an_operand_swapped_for_a_symlink_1)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.ci.overrides]]
 filter = 'package(omp-builtins) & test(=rm::tests::recursive_removal_deletes_nothing_through_a_directory_swapped_for_a_symlink_2)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.ci.overrides]]
 filter = 'package(omp-builtins) & test(=rm::tests::recursive_removal_deletes_nothing_through_an_operand_swapped_for_a_symlink_2)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.ci.overrides]]
 filter = 'package(omp-builtins) & test(=mv::tests::the_moved_tree_removal_deletes_nothing_through_a_directory_swapped_for_a_symlink_2)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.ci.overrides]]
 filter = 'package(omp-builtins) & test(=find::tests::delete_removes_nothing_through_an_operand_swapped_for_a_symlink_2)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.ci.overrides]]
 filter = 'package(omp-builtins) & test(=rm::tests::recursive_removal_deletes_nothing_through_a_directory_swapped_for_a_symlink_3)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.ci.overrides]]
 filter = 'package(omp-builtins) & test(=rm::tests::recursive_removal_deletes_nothing_through_an_operand_swapped_for_a_symlink_3)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.ci.overrides]]
 filter = 'package(omp-builtins) & test(=mv::tests::the_moved_tree_removal_deletes_nothing_through_a_directory_swapped_for_a_symlink_3)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.ci.overrides]]
 filter = 'package(omp-builtins) & test(=find::tests::delete_removes_nothing_through_an_operand_swapped_for_a_symlink_3)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.ci.overrides]]
 filter = 'package(omp-builtins) & test(=rm::tests::recursive_removal_deletes_nothing_through_a_directory_swapped_for_a_symlink_4)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.ci.overrides]]
 filter = 'package(omp-builtins) & test(=rm::tests::recursive_removal_deletes_nothing_through_an_operand_swapped_for_a_symlink_4)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.ci.overrides]]
 filter = 'package(omp-builtins) & test(=mv::tests::the_moved_tree_removal_deletes_nothing_through_a_directory_swapped_for_a_symlink_4)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.ci.overrides]]
 filter = 'package(omp-builtins) & test(=find::tests::delete_removes_nothing_through_an_operand_swapped_for_a_symlink_4)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 1 }
 
 # omp-ast's whole-repository corpus test sweeps every file of the repository.
 # Its bound is 10 periods of 60 s (600 s), below the 1,200 s Bazel gives the
