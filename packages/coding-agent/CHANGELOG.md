@@ -112,6 +112,9 @@
 
 ### Fixed
 
+- Forking a session that strips stale replay metadata now reports the same body-revision change as resuming it.
+- Proxy-backed sessions now report successful response headers to the configured response observer.
+- A successful `todo` retry with deeply nested arguments clears its queued error reminder without overflowing the stack.
 - Context counts follow image omission settings, invalidate incompatible provider-usage anchors, and count the latest answer as the next request replays it; fallback models are judged by their own token counts.
 - Prune and shake leave pre-`/clear` history alone unless a later compaction still sends it, and release cached prefix calls when the conversation ends.
 - Branch-summary budgets include the rendered transcript's framing, app messages and image descriptions.
