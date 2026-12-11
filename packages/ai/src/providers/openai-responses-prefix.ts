@@ -9,15 +9,15 @@ export interface OpenAIResponsesPrefix {
 	reasoning?: ResponseCreateParamsStreaming["reasoning"] & ({ effort?: string } | { enabled: false });
 	textFormat?: ResponseTextConfig["format"];
 	effort?: OpenAIEffortControlState;
-	/**
-	 * The leading developer items: as built for a request, as sent when recorded. The session keeps them apart
-	 * from these fields, and a record from a delta request, which sends none, has none.
-	 */
-	systemPrompt?: string[];
 }
 
 /** The main session supplies its current model's record and stores accepted changes. */
 export interface OpenAIResponsesPrefixStore {
 	previous: OpenAIResponsesPrefix | undefined;
 	record(prefix: OpenAIResponsesPrefix): void;
+	/**
+	 * Keep the leading developer items an accepted full main request sent, any request that keeps no prefix
+	 * included, with `built`, the same items before any payload hook.
+	 */
+	recordSystemPrompt(sent: string[], built: string[]): void;
 }

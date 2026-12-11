@@ -79,23 +79,29 @@ export class AppendOnlyResponses {
 		return this.#recordsOf(epoch).get(modelKey);
 	}
 
-	/** Whether any model keeps a prefix in the current compaction epoch: its stored tool results must not change. */
+	/**
+	 * Whether the current compaction epoch keeps a prefix or an append-only system prompt for any model: its stored
+	 * tool results must not change.
+	 */
 	retainsPrefix(): boolean {
-		return this.#recordsOf(this.prompt.epoch).size > 0;
+		return this.#recordsOf(this.prompt.epoch).size > 0 || this.prompt.keepsPrompt();
 	}
 
 	store(model: Model, context: Context): OpenAIResponsesPrefixStore {
 		const modelKey = promptCacheModelKey(model, undefined);
 		const epoch = this.prompt.epoch;
 		const sessionId = this.session.getSessionId();
+		const current = () => this.session.getSessionId() === sessionId && this.prompt.epoch === epoch;
 		let previous = this.#recordFor(modelKey, epoch);
 		return {
 			get previous() {
 				return previous;
 			},
-			record: ({ systemPrompt, ...prefix }) => {
-				if (this.session.getSessionId() !== sessionId || this.prompt.epoch !== epoch) return;
-				if (systemPrompt) this.prompt.record(model, systemPrompt);
+			recordSystemPrompt: (sent, built) => {
+				if (current()) this.prompt.record(model, sent, built);
+			},
+			record: prefix => {
+				if (!current()) return;
 				const active = new Set(context.tools?.map(tool => tool.name));
 				const declared = new Set(prefix.toolNames);
 				for (const message of context.messages) {

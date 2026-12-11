@@ -849,9 +849,12 @@ const streamOpenAIResponsesOnce = (
 					resetOpenAIResponsesChainState(chainState);
 				}
 			}
+			// Every accepted main request to an append-only model records the leading items it sent. Only one that keeps
+			// the prefix (`prefixStore`) holds and records the prefix fields.
+			const appendOnlyStore = isAppendOnlyModel(model) ? options?.openAIResponsesPrefix : undefined;
 			const prefixStore = appendOnlyPrefixStore(model, context, options);
 			const heldPrefix = prefixStore?.previous;
-			// Set when a request that builds a prefix opens. Its first event that does not reject it records the prefix.
+			// Set when an append-only request opens. Its first event that does not reject it records what it sent.
 			let acceptPrefix: (() => void) | undefined;
 			const requestReasoningEffortFallbacks = new Map<string, OpenAIReasoningEffortFallback>();
 			const attemptedReasoningEffortFallbacks = new Set<string>();
@@ -875,8 +878,8 @@ const streamOpenAIResponsesOnce = (
 			};
 			const applyPayloadReplacement = async (
 				requestParams: OpenAIResponsesSamplingParams,
-				held?: OpenAIResponsesPrefix,
-				plannedEffortUpdate?: ConfigurationUpdateItem,
+				held: OpenAIResponsesPrefix | undefined,
+				built: { plannedEffortUpdate?: ConfigurationUpdateItem; systemPrompt?: string[] },
 			) => {
 				const hookPayload =
 					held && options?.onPayload
@@ -894,12 +897,12 @@ const streamOpenAIResponsesOnce = (
 				// A request whose tools carry MCP credentials keeps no prefix: it goes out as the hook left it, except
 				// that the effort change it planned rides `reasoning`, and the next request places the item.
 				if (held && carriesToolCredentials(payload.tools)) {
-					if (plannedEffortUpdate) withoutPlannedEffortUpdate(payload, plannedEffortUpdate);
+					if (built.plannedEffortUpdate) withoutPlannedEffortUpdate(payload, built.plannedEffortUpdate);
 				} else if (held) {
 					applyResponsesPrefixFields(payload, held);
 					// A delta request carries no leading items. A full one sends the kept ones, whatever the hook left there.
-					if (held.systemPrompt && requestParams.previous_response_id == null) {
-						restoreSystemPrompt(payload, held.systemPrompt);
+					if (built.systemPrompt && requestParams.previous_response_id == null) {
+						restoreSystemPrompt(payload, built.systemPrompt);
 					}
 				}
 				return payload;
@@ -929,16 +932,14 @@ const streamOpenAIResponsesOnce = (
 				const held = heldPrefix ? builtParams.appendOnlyPrefix : undefined;
 				return {
 					builtParams,
-					chained: {
-						...chained,
-						params: await applyPayloadReplacement(chained.params, held, builtParams.plannedEffortUpdate),
-					},
+					chained: { ...chained, params: await applyPayloadReplacement(chained.params, held, builtParams) },
 				};
 			};
 			let { builtParams, chained } = await prepareRequest();
 			let activeParams = builtParams.params;
 			let activeTrailingScaffoldingItems = builtParams.trailingScaffoldingItems;
 			let activePrefix = builtParams.appendOnlyPrefix;
+			let activeSystemPrompt = builtParams.systemPrompt;
 			if (webSocketLease) {
 				const connection = webSocketLease.session.connection;
 				const freshHandshake = !connection.isOpen();
@@ -991,6 +992,7 @@ const streamOpenAIResponsesOnce = (
 					activeParams = builtParams.params;
 					activeTrailingScaffoldingItems = builtParams.trailingScaffoldingItems;
 					activePrefix = builtParams.appendOnlyPrefix;
+					activeSystemPrompt = builtParams.systemPrompt;
 				}
 			}
 			const activeRawRequestDump: RawHttpRequestDump = {
@@ -1139,11 +1141,18 @@ const streamOpenAIResponsesOnce = (
 							}
 							// A 200 is no acceptance: an SSE stream can still reject the request in its first event.
 							const sentPrefix = activePrefix;
+							const sentSystemPrompt = activeSystemPrompt;
 							const sentParams = chained.params;
-							acceptPrefix =
-								prefixStore && sentPrefix
-									? () => recordAcceptedPrefix(prefixStore, sentPrefix, sentParams, !heldPrefix)
-									: undefined;
+							acceptPrefix = appendOnlyStore
+								? () =>
+										recordAcceptedPrefix(
+											appendOnlyStore,
+											sentPrefix,
+											sentParams,
+											sentSystemPrompt,
+											!heldPrefix,
+										)
+								: undefined;
 							if (pendingReasoningEffortFallback) {
 								// Explicit-disable fallbacks (none -> lowest allowed) are
 								// per-request: persisting them under the model key would
@@ -1267,16 +1276,13 @@ const streamOpenAIResponsesOnce = (
 							// breaker only trips when each retry stores and the next turn re-chains.
 							currentParams.store = !zdrRejection;
 							const held = heldPrefix ? currentBuilt.appendOnlyPrefix : undefined;
-							const retryParams = await applyPayloadReplacement(
-								currentParams,
-								held,
-								currentBuilt.plannedEffortUpdate,
-							);
+							const retryParams = await applyPayloadReplacement(currentParams, held, currentBuilt);
 							chained = { params: retryParams };
 							activeRawRequestDump.body = retryParams;
 							activeParams = currentParams;
 							activeTrailingScaffoldingItems = currentBuilt.trailingScaffoldingItems;
 							activePrefix = currentBuilt.appendOnlyPrefix;
+							activeSystemPrompt = currentBuilt.systemPrompt;
 							activeStrictToolsApplied = currentBuilt.strictToolsApplied;
 						}
 					}
@@ -1882,6 +1888,8 @@ export function buildParams(
 	appendOnlyPrefix?: OpenAIResponsesPrefix;
 	/** The `configuration_update` item this request planned for its effort change, as spliced into its input. */
 	plannedEffortUpdate?: ConfigurationUpdateItem;
+	/** An append-only request's leading developer items as built, before any payload hook. */
+	systemPrompt?: string[];
 } {
 	const policy = resolveOpenAICompatPolicy(model, {
 		endpoint: "responses",
@@ -2138,7 +2146,6 @@ export function buildParams(
 				reasoning: params.reasoning,
 				textFormat: params.text?.format,
 				effort: state,
-				systemPrompt: needsDeveloperRole ? systemPrompts : undefined,
 			};
 			strictToolsApplied = params.tools?.some(tool => tool.type === "function" && tool.strict === true) ?? false;
 		}
@@ -2163,6 +2170,7 @@ export function buildParams(
 		toolNamesByWire: wireToolNames,
 		appendOnlyPrefix,
 		plannedEffortUpdate,
+		systemPrompt: appendOnlyStore && needsDeveloperRole ? systemPrompts : undefined,
 	};
 }
 
@@ -2212,15 +2220,26 @@ function carriesToolCredentials(tools: readonly unknown[] | undefined): boolean 
 	);
 }
 
-/** The system prompt blocks a full request sends as its leading developer items, as {@link buildParams} builds them. */
+/** The text of a developer item, in the short form {@link buildParams} sends or the explicit `message` form. */
+function developerItemText(item: unknown): string | undefined {
+	if (!isRecord(item) || item.role !== "developer" || (item.type !== undefined && item.type !== "message")) {
+		return undefined;
+	}
+	if (typeof item.content === "string") return item.content;
+	const [part, ...rest] = Array.isArray(item.content) ? item.content : [];
+	return rest.length === 0 && isRecord(part) && part.type === "input_text" && typeof part.text === "string"
+		? part.text
+		: undefined;
+}
+
+/** The texts of a full request's leading developer items, in either form. */
 function leadingSystemPrompt(input: unknown): string[] {
 	const blocks: string[] = [];
 	if (!Array.isArray(input)) return blocks;
 	for (const item of input as readonly unknown[]) {
-		if (!isRecord(item) || item.type !== undefined || item.role !== "developer" || typeof item.content !== "string") {
-			break;
-		}
-		blocks.push(item.content);
+		const text = developerItemText(item);
+		if (text === undefined) break;
+		blocks.push(text);
 	}
 	return blocks;
 }
@@ -2235,42 +2254,61 @@ function withoutPlannedEffortUpdate(params: OpenAIResponsesSamplingParams, plann
 	if (isResponsesStableEffort(effort)) params.reasoning = { ...params.reasoning, effort };
 }
 
-/** Send the kept system prompt as a full request's leading developer items, in place of the ones the hook left. */
+/**
+ * Send the kept system prompt as a full request's leading developer items, whatever the hook left. The run of
+ * developer items that holds a kept item, found by its text in either form, is replaced in place; with no kept item
+ * left, the developer items the hook left first are replaced; the kept items go first only when there are none.
+ */
 function restoreSystemPrompt(params: OpenAIResponsesSamplingParams, systemPrompt: readonly string[]): void {
 	const input = Array.isArray(params.input) ? params.input : [];
-	const sent = leadingSystemPrompt(input);
-	if (sent.length === systemPrompt.length && sent.every((block, index) => block === systemPrompt[index])) return;
-	params.input = [
-		...systemPrompt.map(content => ({ role: "developer" as const, content })),
-		...input.slice(sent.length),
-	];
+	const texts = input.map(developerItemText);
+	const found = texts.findIndex(text => text !== undefined && systemPrompt.includes(text));
+	let start = found >= 0 ? found : texts[0] !== undefined ? 0 : -1;
+	// The run holding a kept item also holds the kept items the hook edited, before it.
+	while (start > 0 && texts[start - 1] !== undefined) start--;
+	const kept = systemPrompt.map(content => ({ role: "developer" as const, content }));
+	if (start < 0) {
+		params.input = [...kept, ...input];
+		return;
+	}
+	let end = start;
+	while (end < input.length && texts[end] !== undefined) end++;
+	const unchanged =
+		end - start === systemPrompt.length &&
+		systemPrompt.every((block, index) => {
+			const item = input[start + index];
+			return isRecord(item) && item.type === undefined && item.content === block;
+		});
+	if (!unchanged) params.input = [...input.slice(0, start), ...kept, ...input.slice(end)];
 }
 
 /**
- * Record the prefix an accepted request sent. A request whose tools carry MCP credentials keeps no prefix, and a
- * full request whose payload hook removed a built system prompt block, or moved one, leaves nothing to keep: neither
- * records anything. A delta request sends no leading items, so its record holds no system prompt.
+ * Record what an accepted main request sent. A full request records its leading developer items, with the build
+ * before any payload hook, unless the hook removed or moved a built block: then it records nothing. Only a request
+ * that keeps a prefix and whose tools carry no MCP credentials records the prefix fields. A delta request sends no
+ * leading items.
  */
 function recordAcceptedPrefix(
 	store: OpenAIResponsesPrefixStore,
-	prefix: OpenAIResponsesPrefix,
+	prefix: OpenAIResponsesPrefix | undefined,
 	sent: OpenAIResponsesSamplingParams,
+	built: string[] | undefined,
 	establishes: boolean,
 ): void {
-	const { tools, reasoning, text } = sent;
-	if (carriesToolCredentials(tools)) return;
-	const built = prefix.systemPrompt;
-	const systemPrompt = built && sent.previous_response_id == null ? leadingSystemPrompt(sent.input) : undefined;
-	if (built && systemPrompt) {
-		if (systemPrompt.length < built.length) return;
-		if (built.some((block, index) => systemPrompt[index] !== block && systemPrompt.includes(block))) return;
+	if (built && sent.previous_response_id == null) {
+		const leading = leadingSystemPrompt(sent.input);
+		if (leading.length < built.length) return;
+		if (built.some((block, index) => leading[index] !== block && leading.includes(block))) return;
+		store.recordSystemPrompt(leading, built);
 	}
+	const { tools, reasoning, text } = sent;
+	if (!prefix || carriesToolCredentials(tools)) return;
 	const effort = prefix.effort;
 	if (establishes && effort) {
 		const wireEffort = reasoning && "effort" in reasoning ? reasoning.effort : undefined;
 		if (typeof wireEffort === "string") effort.baseEffort = effort.currentEffort = wireEffort;
 	}
-	store.record({ ...prefix, tools, reasoning, textFormat: text?.format, systemPrompt });
+	store.record({ ...prefix, tools, reasoning, textFormat: text?.format });
 }
 
 function hasRejectedKeptStrictTool(error: unknown, tools: OpenAITool[] | undefined): boolean {

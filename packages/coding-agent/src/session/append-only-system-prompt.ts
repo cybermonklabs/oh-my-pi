@@ -60,7 +60,11 @@ interface BranchScan {
 	scanned: number;
 	epoch: string;
 	leading: Map<string, string[]>;
+	/** The same items before any payload hook, where the hook changed them: what prompt changes compare with. */
+	built: Map<string, string[]>;
 	legacy: Map<string, string[]>;
+	/** An append-only record (one that names its model) is in the epoch. */
+	keyed: boolean;
 	legacyDigest?: string;
 }
 
@@ -79,7 +83,15 @@ export class AppendOnlySystemPrompt {
 		const branch = this.session.getBranchView();
 		let scan = this.#scan;
 		if (scan?.branch !== branch) {
-			scan = { branch, scanned: 0, epoch: "", leading: new Map(), legacy: new Map() };
+			scan = {
+				branch,
+				scanned: 0,
+				epoch: "",
+				leading: new Map(),
+				built: new Map(),
+				legacy: new Map(),
+				keyed: false,
+			};
 			this.#scan = scan;
 		}
 		for (; scan.scanned < branch.length; scan.scanned++) {
@@ -87,15 +99,22 @@ export class AppendOnlySystemPrompt {
 			if (entry.type === "compaction" || entry.type === "reset_boundary") {
 				scan.epoch = entry.id;
 				scan.leading.clear();
+				scan.built.clear();
 				scan.legacy.clear();
+				scan.keyed = false;
 				scan.legacyDigest = undefined;
 			} else if (entry.type === "custom" && entry.customType === SYSTEM_PROMPT_CUSTOM_TYPE && isRecord(entry.data)) {
-				const { modelKey, blocks, digest } = entry.data;
+				const { modelKey, blocks, digest, built } = entry.data;
 				if (typeof digest !== "string" || !isStringList(blocks)) continue;
 				// A masked record no longer hashes to the live prompt's digest. Replay its stored blocks.
 				if (systemPromptDigest(blocks) !== digest && !blocks.some(block => block.includes(MARKER_PREFIX))) continue;
-				if (typeof modelKey === "string") scan.leading.set(modelKey, blocks);
-				else scan.legacy.set(digest, blocks);
+				if (typeof modelKey === "string") {
+					scan.leading.set(modelKey, blocks);
+					if (isStringList(built)) scan.built.set(modelKey, built);
+					scan.keyed = true;
+				} else {
+					scan.legacy.set(digest, blocks);
+				}
 			} else if (entry.type === "custom" && entry.customType === SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE) {
 				scan.legacyDigest = typeof entry.data === "string" ? entry.data : undefined;
 			} else if (
@@ -121,14 +140,24 @@ export class AppendOnlySystemPrompt {
 		return this.#readBranch().leading.get(promptCacheModelKey(model, undefined));
 	}
 
-	/** Record the leading developer items a main request sent, once the provider accepted it. */
-	record(model: Model, blocks: string[]): void {
+	/** Whether the current epoch holds an append-only record of any model's leading items. */
+	keepsPrompt(): boolean {
+		return this.#readBranch().keyed;
+	}
+
+	/**
+	 * Record the leading developer items a main request sent, once the provider accepted it, with `built`, the same
+	 * items before any payload hook, when the hook changed them.
+	 */
+	record(model: Model, blocks: string[], built: string[]): void {
 		const modelKey = promptCacheModelKey(model, undefined);
 		if (this.#readBranch().leading.has(modelKey)) return;
+		const unchanged = built.length === blocks.length && built.every((block, index) => block === blocks[index]);
 		this.session.appendCustomEntry(SYSTEM_PROMPT_CUSTOM_TYPE, {
 			modelKey,
 			digest: systemPromptDigest(blocks),
 			blocks,
+			...(unchanged ? {} : { built }),
 		});
 	}
 
@@ -137,9 +166,10 @@ export class AppendOnlySystemPrompt {
 		built: readonly string[],
 		messages: readonly AgentMessage[],
 	): CustomMessage<PromptChangeDetails> | undefined {
-		const { epoch, leading } = this.#readBranch();
+		const { epoch, leading, built: builds } = this.#readBranch();
 		const modelKey = promptCacheModelKey(model, undefined);
-		const base = leading.get(modelKey);
+		// A hook's edit stays out of the comparison: the live build has never had it.
+		const base = builds.get(modelKey) ?? leading.get(modelKey);
 		if (!base) return undefined;
 		const mask = this.session.storeMask();
 		const masked = (text: string) => mask?.maskText(text) ?? text;

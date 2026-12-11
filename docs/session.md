@@ -370,20 +370,22 @@ Current core-owned values include:
 A `before_agent_start` override that contains the old base more than once (for example, a hook that prepends a byte-identical copy of it) is ambiguous. Like an override that rewrites or drops base blocks, it goes out unchanged on the request that replaces the base; the next run prepares a new override. While a turn override still contains the restored base, roster and mount notices reconcile what that base advertised, not what the new process started with.
 
 An append-only model uses a different `system-prompt` record. It stores `{ modelKey, digest, blocks }` when the
-provider first accepts a full request to that model, from the leading developer items that request actually sent.
+provider first accepts a full main request to that model, one that keeps no prefix included, from the leading
+developer items that request actually sent. When a payload hook changed those items, the record also stores the
+items as built before the hook in `built`.
 A restart or a switch back to that model uses those blocks even if the cache entry expired or the prompt settings
 changed. If the session store masked the blocks, the request uses the stored markers. If there is no usable record,
 the session sends its current build and records the items the accepted request sent.
 
 On these models, the session does not hold prompt settings changes. The next request sends one hidden
 `system-prompt-change` message listing the new text of each changed section and naming any removed sections.
-The session compares the current build with the recorded blocks and all later changes for that model. It compares
+The session compares the current build with the recorded build (`built`, else `blocks`) and all later changes for that model. It compares
 the text in the form the session store keeps. Compaction ends this record and the next request sends the current
 prompt as its leading items. Other models continue to use the restore and hold rules in the table.
 
 An `openai-responses-prefix` custom entry records the first accepted `tools`, `reasoning` and `text.format`
 for an append-only Responses model; a request whose tools carry MCP credentials, or that forces a named tool on a
-host without named tool choice, keeps no prefix and records nothing. Its `modelKey` identifies the model and
+host without named tool choice, keeps no prefix and writes no entry of this kind. Its `modelKey` identifies the model and
 endpoint. Its `epoch` is empty until the first compaction or reset, and then holds the id of that entry. The record
 includes the tool names and which declared tools are no longer available. A strict-schema fallback replaces the
 recorded `tools` with the same declarations without `strict`.
