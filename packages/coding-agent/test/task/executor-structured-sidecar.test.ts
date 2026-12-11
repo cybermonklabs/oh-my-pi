@@ -10,7 +10,15 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	FileSessionStorage,
+	isSessionLeaseHeld,
+	sessionJournalLiveness,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import {
 	childSessionDefaults,
@@ -69,6 +77,28 @@ describe("structured output sidecar lifecycle", () => {
 		// ...but the sidecar write failed, so the stale sidecar must not survive
 		// to keep answering agent://<id>/<field> with the superseded payload.
 		await expect(fs.stat(sidecarPath)).rejects.toThrow();
+
+		// The executor opened this real persistent manager before the SDK fake
+		// ran. Final disposal must give its lease back, even on this failure path.
+		const journalPath = path.join(artifactsDir, `${id}.jsonl`);
+		const sessionId = await readSessionHeaderId(journalPath);
+		if (!sessionId) throw new Error("the executor journal has no session id");
+		expect(isSessionLeaseHeld(sessionId)).toBe(false);
+		expect(sessionJournalLiveness(journalPath)).toBe("free");
+		const resumed = await SessionManager.open(journalPath, artifactsDir, new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+			throwIfMissing: true,
+		});
+		try {
+			resumed.claimForWriting();
+			resumed.appendMessage({ role: "user", content: "next turn", timestamp: Date.now() });
+			await resumed.flush();
+			expect(resumed.getSessionId()).toBe(sessionId);
+			expect(resumed.getSessionFile()).toBe(journalPath);
+			expect(sessionJournalLiveness(journalPath)).toBe("here");
+		} finally {
+			await resumed.close();
+		}
 	});
 
 	it("removes a stale sidecar instead of leaving it when the serialized data is undefined", async () => {
@@ -125,4 +155,52 @@ describe("structured output sidecar lifecycle", () => {
 		const sidecar = JSON.parse(await fs.readFile(sidecarPath, "utf-8"));
 		expect(sidecar).toEqual({ ok: "not-a-boolean" });
 	});
+
+	for (const rejects of [false, true]) {
+		it(`releases the real manager after the original delayed disposal ${rejects ? "rejects" : "resolves"}`, async () => {
+			artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-sidecar-dispose-"));
+			const manager = SessionManager.create(artifactsDir, artifactsDir, new FileSessionStorage());
+			manager.claimForWriting();
+			await manager.ensureOnDisk();
+			const journalPath = manager.getSessionFile();
+			if (!journalPath) throw new Error("the fixture manager did not persist its journal");
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const failure = new Error("original disposal rejected");
+			const originalDispose = vi.fn(async function (this: AgentSession) {
+				expect(this).toBe(fake);
+				entered.resolve();
+				await release.promise;
+				if (rejects) throw failure;
+			});
+			const fake = { ...childSessionDefaults(), dispose: originalDispose } as unknown as AgentSession;
+			mockCreateAgentSession(fake);
+			const created = await sdk.createAgentSession({ sessionManager: manager });
+			let settled = false;
+			const outcome = created.session.dispose().then(
+				() => {
+					settled = true;
+				},
+				(error: unknown) => {
+					settled = true;
+					return error;
+				},
+			);
+			try {
+				await entered.promise;
+				expect(settled).toBe(false);
+				expect(sessionJournalLiveness(journalPath)).toBe("here");
+				expect(isSessionLeaseHeld(manager.getSessionId())).toBe(true);
+				release.resolve();
+				expect(await outcome).toBe(rejects ? failure : undefined);
+				expect(originalDispose).toHaveBeenCalledTimes(1);
+				expect(isSessionLeaseHeld(manager.getSessionId())).toBe(false);
+				expect(sessionJournalLiveness(journalPath)).toBe("free");
+			} finally {
+				release.resolve();
+				await outcome;
+				await manager.close();
+			}
+		});
+	}
 });

@@ -18,6 +18,14 @@ describe("MemorySessionStorage indexed mirror", () => {
 		}
 	}
 
+	test("reads a UTF-8 byte range across chunks and stops at the end", async () => {
+		await appendChunks("alpha\n", "é\n", "charlie\n");
+		// Bytes 4..12 span the end of "alpha\n", all of "é\n", and the start of "charlie\n".
+		expect(storage.readTextRangeSync(path, 4, 12)).toBe("a\né\ncha");
+		expect(storage.readTextRangeSync(path, 9, 100)).toBe("charlie\n");
+		expect(storage.readTextRangeSync(path, 17, 100)).toBe("");
+	});
+
 	test("appends across repeated materialization and tracks bytes", async () => {
 		const writer = storage.openWriter(path, { flags: "w" });
 		try {

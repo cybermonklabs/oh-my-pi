@@ -44,10 +44,13 @@ describe("session runtime identity", () => {
 		appendTurn(original);
 		await original.ensureOnDisk();
 		const file = original.getSessionFile()!;
+		// That build's process has ended before another resumes its journal.
+		await original.close();
 		runAs(BUILD_B);
 		const resumed = await SessionManager.open(file, tempDir.path());
 		appendTurn(resumed);
 		await resumed.flush();
+		await resumed.close();
 
 		const reloaded = await SessionManager.open(file, tempDir.path());
 		expect(writers(reloaded)).toEqual(["will/a", "beef"]);

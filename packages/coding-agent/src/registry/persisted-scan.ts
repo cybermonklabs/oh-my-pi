@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { logger } from "@oh-my-pi/pi-utils";
 import { ADVISOR_TRANSCRIPT_FILENAME, isAdvisorTranscriptName } from "../advisor/transcript-names";
 import { resolveExplicitModelRole } from "../config/model-resolver";
 import { assistantTurnProducedOutput, usageContextTokens } from "../session/messages";
@@ -9,6 +10,8 @@ import { readSessionHeaderId, visitEntriesFromFileStream } from "../session/sess
 import {
 	defaultSessionStorage,
 	FileSessionStorage,
+	isSameJournalFile,
+	sessionJournalLiveness,
 	type SessionStorage,
 	type SessionStorageStat,
 } from "../session/session-storage";
@@ -26,7 +29,12 @@ import {
 	MAIN_AGENT_ID,
 	qualifyPersistedAgentId,
 } from "./agent-registry";
-import { type PersistedScanOptions, sessionFileBelongsToRoot } from "./persisted-agents";
+import {
+	findAttachedJournalRef,
+	noteSuppressedTranscript,
+	type PersistedScanOptions,
+	sessionFileBelongsToRoot,
+} from "./persisted-agents";
 import { getAgentTombstonePath } from "./agent-tombstone";
 import { MetadataWindowConflictError, metadataPrefixChunks, metadataWindowChunks } from "./persisted-agent-prefix";
 
@@ -531,6 +539,7 @@ export async function scanPersistedSubagents(
 		storage,
 		options.owned,
 		options.rootParentId !== undefined,
+		options.suppressed,
 		options.onCopiedRef,
 	);
 	if (!hydrateHistory || !shouldContinue()) return;
@@ -595,6 +604,7 @@ async function registerPersistedSubagentsFromDir(
 	owned: Map<string, string> | undefined,
 	// Unscoped roster refreshes retain their existing cross-root supersession behavior.
 	scoped: boolean,
+	suppressed?: Map<string, string>,
 	onCopiedRef?: (ref: AgentRef) => void,
 ): Promise<void> {
 	if (!shouldContinue()) return;
@@ -606,6 +616,98 @@ async function registerPersistedSubagentsFromDir(
 	const localEntries = await localDirEntries(dir);
 	if (!shouldContinue() || names.length === 0) return;
 	const childDirectories = new Set(storage.listDirsSync(dir));
+	// Only real child directories from this listing may be traversed: transcript
+	// stems such as "." and "..", or symlinks, must not revisit ancestors.
+	// Child directories retain their on-disk stems, not qualified registry keys.
+	const registerChildrenOf = async (fsId: string, id = fsId): Promise<void> => {
+		if (!childDirectories.has(fsId)) return;
+		await registerPersistedSubagentsFromDir(
+			registry,
+			path.join(dir, fsId),
+			id,
+			vibeOwned,
+			rootSessionId,
+			transcripts,
+			shouldContinue,
+			rootSessionFile,
+			storage,
+			owned,
+			scoped,
+			suppressed,
+			onCopiedRef,
+		);
+	};
+	const recordExistingTranscript = async (ref: AgentRef, sessionFile: string): Promise<void> => {
+		// A fork that copied this tree moved the ref onto its own id; its transcript still names this root.
+		const rootId = await rootSessionId();
+		if (!shouldContinue()) return;
+		if (rootId !== undefined && ref.history?.rootSessionId !== rootId) {
+			registry.setHistory(ref.id, { rootSessionId: rootId }, sessionFile);
+		}
+		owned?.set(ref.id, sessionFile);
+		transcripts.push({
+			id: ref.id,
+			sessionFile,
+			createdAt: ref.createdAt,
+			lastActivity: ref.lastActivity,
+		});
+	};
+	// A journal with a writer is not a parked transcript. Resolve its name to
+	// the local session that runs it, or remember why it cannot be revived.
+	// Its parked children remain restorable in either case.
+	const takeLiveJournal = async (entryName: string, sessionFile: string): Promise<boolean> => {
+		const liveness = sessionJournalLiveness(sessionFile);
+		if (liveness === "free") return false;
+		if (isAdvisorTranscriptName(entryName)) return true;
+		const id = entryName.slice(0, -".jsonl".length);
+		const live = findAttachedJournalRef(registry, sessionFile, liveness);
+		if (live?.sessionFile) {
+			noteSuppressedTranscript(id, sessionFile, "free");
+			suppressed?.delete(id);
+			if (live.id === id && live.sessionFile === sessionFile) {
+				await recordExistingTranscript(live, sessionFile);
+			} else {
+				if (live.id !== id) {
+					const phantom = registry.get(id);
+					if (
+						phantom &&
+						!phantom.session &&
+						phantom.sessionFile &&
+						isSameJournalFile(phantom.sessionFile, sessionFile)
+					) {
+						registry.unregister(id, phantom);
+					}
+					registry.bindLiveName(id, live.id, live.sessionFile);
+				}
+				owned?.set(id, live.sessionFile);
+			}
+		} else if (liveness === "here") {
+			// An opening revive or a disposing park already owns this transition.
+			logger.debug("Roster scan skipped a journal this process is opening", { id, sessionFile });
+		} else {
+			noteSuppressedTranscript(id, sessionFile, liveness);
+			suppressed?.set(id, sessionFile);
+			// Preserve fork/rewind copy reporting without offering the copy as
+			// another agent. Only matching header ids prove it is this ref's copy.
+			const existing = registry.get(id);
+			if (
+				onCopiedRef &&
+				existing?.kind === "sub" &&
+				existing.sessionFile &&
+				!isSameJournalFile(existing.sessionFile, sessionFile) &&
+				existing.status !== "parked"
+			) {
+				const [sourceId, copiedId] = await Promise.all([
+					readSessionHeaderId(existing.sessionFile, storage),
+					readSessionHeaderId(sessionFile, storage),
+				]);
+				if (!shouldContinue()) return true;
+				if (sourceId !== undefined && sourceId === copiedId && registry.get(id) === existing) onCopiedRef(existing);
+			}
+		}
+		await registerChildrenOf(id);
+		return true;
+	};
 	let entriesSinceYield = 0;
 	for (const name of names) {
 		if (!shouldContinue()) return;
@@ -615,6 +717,7 @@ async function registerPersistedSubagentsFromDir(
 		}
 		if (!shouldContinue()) return;
 		const sessionFile = path.join(dir, name);
+		if (await takeLiveJournal(name, sessionFile)) continue;
 		// The advisor transcript is observability-only: register it as a non-peer
 		// `advisor` kind under its owning session so the Hub can show its read-only
 		// transcript, but it never joins agent-facing rosters and is not revivable.
@@ -670,6 +773,7 @@ async function registerPersistedSubagentsFromDir(
 			continue;
 		}
 		const fsId = name.slice(0, -6);
+		noteSuppressedTranscript(fsId, sessionFile, "free");
 		const existingBare = registry.get(fsId);
 		if (existingBare?.sessionFile !== sessionFile && (await vibeOwned()).has(fsId)) continue;
 		let tombstoned = false;
@@ -686,6 +790,9 @@ async function registerPersistedSubagentsFromDir(
 		const ownerId = parentId ?? MAIN_AGENT_ID;
 		let id = scoped ? scopedPersistedAgentId(registry, ownerId, fsId, sessionFile) : fsId;
 		const existing = scoped ? registry.get(id) : existingBare;
+		// Both probes yield: re-check before latching an existing ref or
+		// deriving a parked ref from an answer that may have become stale.
+		if (await takeLiveJournal(name, sessionFile)) continue;
 		const replaceable =
 			existing !== undefined &&
 			existing.kind === "sub" &&
@@ -702,7 +809,7 @@ async function registerPersistedSubagentsFromDir(
 			if (
 				existing.kind === "sub" &&
 				existing.sessionFile !== null &&
-				existing.sessionFile !== sessionFile &&
+				!isSameJournalFile(existing.sessionFile, sessionFile) &&
 				existing.status !== "parked"
 			) {
 				const [sourceHeaderId, copiedHeaderId] = await Promise.all([
@@ -715,19 +822,7 @@ async function registerPersistedSubagentsFromDir(
 				}
 			}
 			if (existing.sessionFile === sessionFile) {
-				// A fork that copied this tree moved the live ref onto its own id; its transcript still names this root.
-				const rootId = await rootSessionId();
-				if (!shouldContinue()) return;
-				if (rootId !== undefined && existing.history?.rootSessionId !== rootId) {
-					registry.setHistory(id, { rootSessionId: rootId }, sessionFile);
-				}
-				owned?.set(id, sessionFile);
-				transcripts.push({
-					id,
-					sessionFile,
-					createdAt: existing.createdAt,
-					lastActivity: existing.lastActivity,
-				});
+				await recordExistingTranscript(existing, sessionFile);
 			}
 		} else {
 			const expected = existing ?? null;
@@ -736,9 +831,9 @@ async function registerPersistedSubagentsFromDir(
 				rootSessionId(),
 			]);
 			if (!shouldContinue()) return;
-			// Metadata reads yield. A spawn may claim the id while this scan is
-			// inspecting the file; never replace that live generation with a
-			// transcript-derived parked ref.
+			// A resume can claim the journal before its session is registered.
+			if (await takeLiveJournal(name, sessionFile)) continue;
+			// A spawn may claim the id while metadata is read: never replace it.
 			let current = registry.get(id);
 			// A scan or spawn can claim any candidate while metadata is read.
 			// Resolve again before attributing descendants to that candidate.
@@ -781,24 +876,6 @@ async function registerPersistedSubagentsFromDir(
 				}
 			}
 		}
-		// A transcript stem is not proof of a child directory: "." and ".."
-		// revisit ancestors, and symlinks can point back into the same tree.
-		// Child directories retain their on-disk stems, not qualified registry keys.
-		if (childDirectories.has(fsId)) {
-			await registerPersistedSubagentsFromDir(
-				registry,
-				path.join(dir, fsId),
-				id,
-				vibeOwned,
-				rootSessionId,
-				transcripts,
-				shouldContinue,
-				rootSessionFile,
-				storage,
-				owned,
-				scoped,
-				onCopiedRef,
-			);
-		}
+		await registerChildrenOf(fsId, id);
 	}
 }

@@ -19,20 +19,23 @@ import { importExtensionModule } from "../../src/extensibility/extensions/loader
 import { Settings } from "../../src/config/settings";
 import { IrcBus } from "../../src/irc/bus";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
-import { AgentRegistry, MAIN_AGENT_ID } from "../../src/registry/agent-registry";
+import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../../src/registry/agent-registry";
+import { registerPersistedSubagents, suppressedTranscriptNote } from "../../src/registry/persisted-agents";
 import { AgentSession } from "../../src/session/agent-session";
 import { AgentStorage } from "../../src/session/agent-storage";
 import type { AuthStorage } from "../../src/session/auth-storage";
 import { CostGate } from "../../src/session/cost-gate";
 import { convertToLlm } from "../../src/session/messages";
 import { SessionManager } from "../../src/session/session-manager";
-import { MemorySessionStorage } from "../../src/session/session-storage";
+import { isSessionLeaseHeld, MemorySessionStorage, sessionJournalLiveness } from "../../src/session/session-storage";
 import { createEvalCustomTools } from "../../src/task/eval-tools";
 import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess } from "../../src/task/executor";
 import { createPersistedSubagentReviverFactory } from "../../src/task/persisted-revive";
 import { type AgentDefinition, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "../../src/task/types";
-import { RemoteAgentSession } from "../../src/thread/remote-agent-session";
+import { RemoteAgentSession, SessionHostClient } from "../../src/thread/remote-agent-session";
+import { findRemoteSession } from "../../src/thread/session-directory";
 import * as sessionMirror from "../../src/thread/session-mirror";
+import { type AgentsThreadGlobals, agentsThreadService } from "../../src/thread/services/agents";
 import { SubagentWorkerPool, setSubagentWorkerPoolForTests } from "../../src/thread/subagent-worker";
 import { EventBus } from "../../src/utils/event-bus";
 import type { ToolSession } from "../../src/tools";
@@ -491,6 +494,249 @@ describe("subagent runs routed into pooled workers", () => {
 		// The async bash job the child started ran as a row of main's manager.
 		const bash = jobs.getAllJobs().filter(job => job.type === "bash");
 		expect(bash.map(job => job.status)).toEqual(["completed"]);
+	});
+
+	it("keeps an attached worker's journal owned and repairs transcript aliases without reviving held copies", async () => {
+		const parent = SessionManager.create(cwd, path.join(root, "sessions"));
+		cleanups.push(() => parent.close());
+		await parent.ensureOnDisk();
+		const parentFile = parent.getSessionFile();
+		const artifactsDir = parent.getArtifactsDir();
+		if (!parentFile || !artifactsDir) throw new Error("the parent session was not persisted");
+		const result = await runSubprocess(runOptions("Attached", "ping", { artifactsDir }));
+		expect(result.error).toBeUndefined();
+		expect(result.output).toBe("pong");
+		const registry = AgentRegistry.global();
+		const ref = registry.get("Attached");
+		const mirror = mirrorOf(ref?.session);
+		const sessionFile = mirror.sessionManager.getSessionFile();
+		if (!ref || !sessionFile) throw new Error("the worker did not publish its journal");
+		expect(pool.forThread(mirror.home)?.alive).toBe(true);
+		await mirror.sessionManager.flush();
+		// Main's OS probe sees the worker's real lease, not a local-map writer.
+		expect(sessionJournalLiveness(sessionFile)).toBe("elsewhere");
+		registry.setHistory(ref.id, { rootSessionId: "fork-root", directCost: -1 }, sessionFile);
+		const owned = new Map<string, string>();
+		const suppressed = new Map<string, string>();
+		const copied: AgentRef[] = [];
+		const scanOptions = { owned, suppressed, onCopiedRef: (copy: AgentRef) => copied.push(copy) };
+
+		await registerPersistedSubagents(registry, parentFile, { ...scanOptions, hydrateHistory: false });
+		expect(ref.history?.rootSessionId).toBe(parent.getSessionId());
+		expect(ref.history?.directCost).toBe(-1);
+		expect(owned.get(ref.id)).toBe(sessionFile);
+		expect(suppressed.has(ref.id)).toBe(false);
+		await registerPersistedSubagents(registry, parentFile, scanOptions);
+		expect(ref.history?.directCost).toBeGreaterThan(0);
+		expect(ref.history?.directCost).toBeCloseTo(mirror.sessionManager.getUsageStatistics().cost, 10);
+		expect(ref.history?.metrics?.requests).toBe(1);
+		expect(registry.get(ref.id)).toBe(ref);
+		expect(ref.session).toBe(mirror);
+		expect(copied).toEqual([]);
+
+		const lifecycle = AgentLifecycleManager.global();
+		// Hard links name the same journal. Both lifecycle lookup and a scan
+		// must remove stale parked refs and bind their names to this mirror.
+		for (const name of ["LookupAlias", "ScanAlias"]) {
+			const aliasFile = path.join(artifactsDir, `${name}.jsonl`);
+			await fs.link(sessionFile, aliasFile);
+			registry.register({
+				id: name,
+				displayName: name,
+				kind: "sub",
+				parentId: MAIN_AGENT_ID,
+				session: null,
+				sessionFile: aliasFile,
+				status: "parked",
+			});
+		}
+		const target = await lifecycle.ensureLiveTarget("LookupAlias");
+		expect(target).toMatchObject({ agentId: ref.id, revived: false });
+		expect(target.session).toBe(mirror);
+		await registerPersistedSubagents(registry, parentFile, scanOptions);
+		for (const name of ["LookupAlias", "ScanAlias"]) {
+			expect(registry.get(name)).toBe(ref);
+			expect(owned.get(name)).toBe(sessionFile);
+			expect(suppressed.has(name)).toBe(false);
+		}
+		expect(registry.list()).toEqual([ref]);
+		expect(copied).toEqual([]);
+
+		// Identical contents are not the same file: the worker's held session
+		// id still forbids a second loop on this copy.
+		const copyFile = path.join(artifactsDir, "HeldCopy.jsonl");
+		await fs.copyFile(sessionFile, copyFile);
+		await registerPersistedSubagents(registry, parentFile, scanOptions);
+		expect(suppressed.get("HeldCopy")).toBe(copyFile);
+		expect(owned.has("HeldCopy")).toBe(false);
+		expect(registry.get("HeldCopy")).toBeUndefined();
+		await expect(lifecycle.ensureLiveTarget("HeldCopy")).rejects.toThrow("another omp process is running");
+
+		// Without the attached canonical mirror, even the original held file
+		// is unreachable; a held OS lease alone must never authorize revival.
+		const foreign = new AgentRegistry();
+		const foreignLifecycle = new AgentLifecycleManager(foreign);
+		cleanups.push(() => foreignLifecycle.dispose());
+		foreign.register({
+			id: ref.id,
+			displayName: ref.id,
+			kind: "sub",
+			session: null,
+			sessionFile,
+			status: "parked",
+		});
+		const foreignOwned = new Map<string, string>();
+		const foreignSuppressed = new Map<string, string>();
+		await registerPersistedSubagents(foreign, parentFile, { owned: foreignOwned, suppressed: foreignSuppressed });
+		expect(foreignOwned.size).toBe(0);
+		expect(foreignSuppressed.get(ref.id)).toBe(sessionFile);
+		expect(foreign.get(ref.id)?.session).toBeNull();
+		await expect(foreignLifecycle.ensureLiveTarget(ref.id)).rejects.toThrow("another omp process is running");
+		expect(registry.get(ref.id)?.session).toBe(mirror);
+		expect(mirror.sessionManager.getSessionFile()).toBe(sessionFile);
+		expect(sessionJournalLiveness(sessionFile)).toBe("elsewhere");
+	});
+
+	it("keeps a closed worker mirror suppressed and leaves its parked transcript alias intact while its lease is held", async () => {
+		// One additional real worker exercises PeerAgentSession's bridge read.
+		pool.dispose();
+		pool = new SubagentWorkerPool({
+			maxWorkers: () => 2,
+			threshold: 1,
+			idleMs: 600_000,
+			hostsOnMain: false,
+			worker: { initTimeoutMs: 60_000 },
+		});
+		setSubagentWorkerPoolForTests(pool);
+		const parent = SessionManager.create(cwd, path.join(root, "sessions"));
+		cleanups.push(() => parent.close());
+		await parent.ensureOnDisk();
+		const parentFile = parent.getSessionFile();
+		const artifactsDir = parent.getArtifactsDir();
+		if (!parentFile || !artifactsDir) throw new Error("the parent session was not persisted");
+		const placement = await pool.acquire();
+		const worker = placement.worker;
+		if (!worker) throw new Error("the pool kept the run on the main thread");
+		const { bridge } = agentsThreadService.globals?.(worker) as AgentsThreadGlobals;
+		const opened = vi.spyOn(bridge, "opened");
+		cleanups.push(() => opened.mockRestore());
+		placement.release();
+		const result = await runSubprocess(runOptions("Closing", "ping", { artifactsDir }));
+		expect(result.output).toBe("pong");
+		const registry = AgentRegistry.global();
+		const ref = registry.get("Closing");
+		const mirror = mirrorOf(ref?.session);
+		const sessionFile = mirror.sessionManager.getSessionFile();
+		const publisher = opened.mock.calls.find(([notification]) => notification.key === mirror.instanceKey)?.[0].host;
+		if (!ref || !sessionFile || !(publisher instanceof SessionHostClient)) {
+			throw new Error("the real worker did not publish its session");
+		}
+		try {
+			await mirror.sessionManager.flush();
+			expect(mirror.home).toBe(worker.threadId);
+			expect(mirror.closed).toBe(false);
+			const openAliasFile = path.join(artifactsDir, "OpenPeerAlias.jsonl");
+			await fs.link(sessionFile, openAliasFile);
+			registry.register({
+				id: "OpenPeerAlias",
+				displayName: "OpenPeerAlias",
+				kind: "sub",
+				session: null,
+				sessionFile: openAliasFile,
+				status: "parked",
+			});
+			registry.setHistory(ref.id, { rootSessionId: "before-peer-scan" }, sessionFile);
+			const releaseOpenBusy = worker.beginRun();
+			try {
+				const active = await runSubprocess(
+					runOptions("OpenPeerObserver", "ping", {
+						artifactsDir,
+						agent: { ...AGENT, tools: ["read", "write"] },
+						enableIrc: true,
+					}),
+				);
+				expect(active.error).toBeUndefined();
+				expect(active.output).toBe("pong");
+				expect(mirrorOf(registry.get("OpenPeerObserver")?.session).home).not.toBe(mirror.home);
+				expect(registry.get("OpenPeerAlias")).toBe(ref);
+				expect(ref.history?.rootSessionId).toBe(parent.getSessionId());
+			} finally {
+				releaseOpenBusy();
+			}
+			// Reintroduce a parked alias generation. Its file spelling differs
+			// from the live target, invalidating the peer's settled roster latch.
+			const aliasFile = openAliasFile;
+			const alias = registry.register({
+				id: "OpenPeerAlias",
+				displayName: "OpenPeerAlias",
+				kind: "sub",
+				session: null,
+				sessionFile: aliasFile,
+				status: "parked",
+			});
+			const suppressed = new Map<string, string>();
+			// Seed suppression through a real scan without an attached recipient.
+			await registerPersistedSubagents(new AgentRegistry(), parentFile, { suppressed, hydrateHistory: false });
+			registry.setHistory(ref.id, { rootSessionId: "unrepaired-root" }, sessionFile);
+			// Drive the exact main-side publisher-close transition. The real
+			// worker still holds its journal, pinning the disposal-drain window
+			// without a sleep or a fabricated session mirror.
+			bridge.closed(mirror.instanceKey);
+			expect(mirror.closed).toBe(true);
+			expect(bridge.session(mirror.instanceKey)).toBeUndefined();
+			expect(findRemoteSession(mirror.instanceKey)).toBe(mirror);
+			expect(isSessionLeaseHeld(mirror.sessionManager.getSessionId())).toBe(true);
+			expect(sessionJournalLiveness(sessionFile)).toBe("elsewhere");
+
+			const owned = new Map<string, string>();
+			const copied: AgentRef[] = [];
+			await registerPersistedSubagents(registry, parentFile, {
+				owned,
+				suppressed,
+				onCopiedRef: copy => copied.push(copy),
+			});
+			expect(owned.has(ref.id)).toBe(false);
+			expect(owned.has(alias.id)).toBe(false);
+			expect(suppressed.get(ref.id)).toBe(sessionFile);
+			expect(suppressed.get(alias.id)).toBe(aliasFile);
+			expect(suppressedTranscriptNote(ref.id)).toContain("another omp process is running");
+			expect(ref.history?.rootSessionId).toBe("unrepaired-root");
+			expect(copied).toEqual([]);
+			await expect(AgentLifecycleManager.global().ensureLiveTarget(alias.id)).rejects.toThrow(
+				"another omp process is running",
+			);
+			expect(registry.get(alias.id)).toBe(alias);
+			expect(alias.session).toBeNull();
+			expect(registry.get(ref.id)?.session).toBe(mirror);
+			expect(isSessionLeaseHeld(mirror.sessionManager.getSessionId())).toBe(true);
+
+			// The second worker scans this root through RemoteAgentRegistry.
+			// Its handle for Closing is a peer, not main's RemoteAgentSession.
+			const releaseBusy = worker.beginRun();
+			try {
+				const observed = await runSubprocess(
+					runOptions("PeerObserver", "ping", {
+						artifactsDir,
+						agent: { ...AGENT, tools: ["read", "write"] },
+						enableIrc: true,
+					}),
+				);
+				expect(observed.error).toBeUndefined();
+				expect(observed.output).toBe("pong");
+				expect(mirrorOf(registry.get("PeerObserver")?.session).home).not.toBe(mirror.home);
+				expect(registry.get(alias.id)).toBe(alias);
+				expect(alias.session).toBeNull();
+				expect(ref.history?.rootSessionId).toBe("unrepaired-root");
+				expect(isSessionLeaseHeld(mirror.sessionManager.getSessionId())).toBe(true);
+			} finally {
+				releaseBusy();
+			}
+		} finally {
+			// A closed mirror deliberately ignores dispose; keep the real host
+			// endpoint so the fixture still tears down its actual worker session.
+			await publisher.remote.call("dispose");
+		}
+		expect(isSessionLeaseHeld(mirror.sessionManager.getSessionId())).toBe(false);
 	});
 
 	it("holds a worker-homed child's pending wake while its run streams and aborts the run with main's signal", async () => {

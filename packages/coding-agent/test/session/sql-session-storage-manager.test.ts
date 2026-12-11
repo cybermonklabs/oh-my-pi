@@ -210,6 +210,81 @@ describe("SessionManager + SqlSessionStorage (SQLite)", () => {
 	});
 });
 
+/** Fails every statement that names `failing`, as a store that refuses one session's writes; others pass through. */
+class PathFailingSqlClient implements SqlSessionStorageClient {
+	readonly options: SqlSessionStorageClient["options"];
+	failing: string | undefined;
+	readonly #client: InstanceType<typeof SQL>;
+
+	constructor(client: InstanceType<typeof SQL>) {
+		this.#client = client;
+		this.options = client.options;
+	}
+
+	unsafe(query: string, values?: unknown[]) {
+		return this.#run(this.#client, query, values);
+	}
+
+	transaction(callback: (transaction: SqlSessionStorageTransaction) => Promise<void>): Promise<void> {
+		return this.#client.transaction(transaction =>
+			callback({ unsafe: (query, values) => this.#run(transaction, query, values) }),
+		);
+	}
+
+	async reserve(): Promise<SqlSessionStorageReservedConnection> {
+		const reserved = await this.#client.reserve();
+		return {
+			unsafe: (query, values) => this.#run(reserved, query, values),
+			release: () => reserved.release(),
+			close: () => reserved.close(),
+		};
+	}
+
+	#run(executor: SqlSessionStorageTransaction, query: string, values?: unknown[]) {
+		const failing = this.failing;
+		if (failing !== undefined && values?.some(value => value === failing)) {
+			return Promise.reject(new Error(`synthetic refusal of a write to ${failing}`));
+		}
+		return executor.unsafe(query, values);
+	}
+}
+
+describe("SqlSessionStorage drains of two sessions sharing one store (SQLite)", () => {
+	it("reports a session's failed queued write to its own drain only, once another session's write landed", async () => {
+		// If this fails, SqlSessionStorage.drain drops the path its caller names: the whole-store drain throws
+		// session A's failure into session B and clears it, so A's own drain no longer reports it.
+		const client = new SQL("sqlite::memory:");
+		const failingClient = new PathFailingSqlClient(client);
+		const storage = await SqlSessionStorage.create({ client: failingClient });
+		const sessionDir = virtualDir("/sessions/shared-drain");
+		const a = SessionManager.create("/cwd", sessionDir, storage);
+		const b = SessionManager.create("/cwd", sessionDir, storage);
+		a.appendMessage(assistant("a stored"));
+		b.appendMessage(assistant("b stored"));
+		await a.flush();
+		await b.flush();
+		const aFile = a.getSessionFile() as string;
+		const bFile = b.getSessionFile() as string;
+		expect(aFile).not.toBe(bFile);
+
+		const aFailed = Promise.withResolvers<void>();
+		a.onPersistenceError(() => aFailed.resolve());
+		failingClient.failing = aFile;
+		a.appendMessage(assistant("a refused"));
+		await aFailed.promise;
+		failingClient.failing = undefined;
+
+		b.appendMessage(assistant("b after the refusal"));
+		await expect(b.flush()).resolves.toBeUndefined();
+		await expect(storage.drain(bFile)).resolves.toBeUndefined();
+		await expect(storage.drain(aFile)).rejects.toThrow("synthetic refusal of a write to");
+
+		await b.close();
+		await a.close().catch(() => undefined);
+		await client.end();
+	});
+});
+
 /** SQLite always; PostgreSQL when `OMP_TEST_SQL_POSTGRES_URL` names a database. Each case uses a table of its own. */
 const BACKENDS: ReadonlyArray<{ adapter: SqlSessionStorageAdapter; url: string | undefined }> = [
 	{ adapter: "sqlite", url: "sqlite::memory:" },

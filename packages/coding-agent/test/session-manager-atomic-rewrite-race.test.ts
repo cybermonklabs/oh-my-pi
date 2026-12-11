@@ -16,11 +16,13 @@ import {
 import {
 	FileSessionStorage,
 	MemorySessionStorage,
+	type SessionStorageWriteOptions,
 	type SessionStorageWriter,
 	type WriteTextAtomicOptions,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { SessionTitleUpdate } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { UnleasedSessionStorage } from "./helpers/unleased-session-storage";
 
 const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
 
@@ -159,6 +161,30 @@ function branchTexts(entries: readonly SessionEntry[]): string[] {
 		return content.flatMap(part => (part.type === "text" ? [part.text] : []));
 	});
 }
+
+/** Parks atomic publishes until released and fails the next synchronous full rewrite, as a full disk would. */
+class FailingFencedRewriteStorage extends MemorySessionStorage {
+	readonly rewriteStarted = Promise.withResolvers<void>();
+	readonly allowRewrite = Promise.withResolvers<void>();
+	failNextSyncRewrite = false;
+
+	override async writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void> {
+		this.rewriteStarted.resolve();
+		await this.allowRewrite.promise;
+		await super.writeTextAtomic(path, content, options);
+	}
+
+	override writeTextSync(path: string, content: string, options?: SessionStorageWriteOptions): void {
+		if (this.failNextSyncRewrite) {
+			this.failNextSyncRewrite = false;
+			throw new Error("ENOSPC: synthetic synchronous rewrite failure");
+		}
+		super.writeTextSync(path, content, options);
+	}
+}
+
+const userTurnsOf = (entries: readonly SessionEntry[]) =>
+	entries.flatMap(entry => (entry.type === "message" && entry.message.role === "user" ? [entry.message.content] : []));
 
 describe("SessionManager atomic rewrite fencing", () => {
 	it("keeps post-compaction appends on the current JSONL path", async () => {
@@ -317,13 +343,39 @@ describe("SessionManager atomic rewrite fencing", () => {
 		expect(storage.guardRejections).toBeGreaterThanOrEqual(1);
 		expect(storage.detachedLines).toEqual([]);
 	});
+
+	it("restores an append whose fenced synchronous rewrite failed before a later append extends the file", async () => {
+		const storage = new FailingFencedRewriteStorage();
+		const sessionManager = SessionManager.create("/cwd", "/sessions", storage);
+		sessionManager.appendMessage(assistant("seed response"));
+		sessionManager.appendMessage(userTurn("before rewrite"));
+		await sessionManager.flush();
+
+		// A maintenance rewrite holds the fence, so the next append is persisted
+		// only by a synchronous full rewrite, and that rewrite fails.
+		const rewritePublished = sessionManager.rewriteEntries();
+		await storage.rewriteStarted.promise;
+		storage.failNextSyncRewrite = true;
+		sessionManager.appendMessage(userTurn("fenced append"));
+		// Its successor is parented to the fenced append, so it must not land
+		// on the file until the fenced append is there too.
+		sessionManager.appendMessage(userTurn("after failed rewrite"));
+		storage.allowRewrite.resolve();
+		await rewritePublished;
+
+		const sessionFile = sessionManager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected session file");
+		const reloaded = await SessionManager.open(sessionFile, "/sessions", storage, {
+			initialCwd: "/cwd",
+			suppressBreadcrumb: true,
+		});
+		expect(userTurnsOf(reloaded.getEntries())).toEqual(["before rewrite", "fenced append", "after failed rewrite"]);
+		expect(userTurnsOf(reloaded.getBranch())).toEqual(["before rewrite", "fenced append", "after failed rewrite"]);
+		await sessionManager.close();
+	});
 });
 
 describe("SessionManager cross-process rewrite freshness", () => {
-	const userTurnsOf = (entries: readonly SessionEntry[]) =>
-		entries.flatMap(entry =>
-			entry.type === "message" && entry.message.role === "user" ? [entry.message.content] : [],
-		);
 	const before = "our turn before the conflict";
 	const ourTurnsAfter = Array.from({ length: 5 }, (_, turn) => `our turn ${turn} after the conflict`);
 
@@ -378,7 +430,7 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		const storage = new FileSessionStorage();
 		const ours = await openFile(file, tempDir.path(), storage);
 		// A writer without the ownership lease appends to the same file.
-		const theirs = await openFile(file, tempDir.path());
+		const theirs = await openFile(file, tempDir.path(), new UnleasedSessionStorage());
 		theirs.appendMessage(userTurn("durable second-writer turn"));
 		await theirs.close();
 		const { notices, errors } = watch(ours);
@@ -414,7 +466,7 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		const { file } = await createSession(tempDir.path());
 		const storage = new RacedStorage();
 		const ours = await openFile(file, tempDir.path(), storage);
-		const theirs = await openFile(file, tempDir.path());
+		const theirs = await openFile(file, tempDir.path(), new UnleasedSessionStorage());
 		const racingTurns: string[] = [];
 		storage.raced = file;
 		storage.race = () => {

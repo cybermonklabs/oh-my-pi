@@ -27,6 +27,7 @@ import * as path from "node:path";
 import { logger, postmortem, untilAborted } from "@oh-my-pi/pi-utils";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import type { AgentSessionDisposeOptions } from "../session/agent-session-types";
+import { isSameJournalFile, sessionJournalLiveness } from "../session/session-storage";
 import { trackLateCleanup } from "../utils/late-cleanup";
 import {
 	type AgentRef,
@@ -39,8 +40,28 @@ import {
 } from "./agent-registry";
 import { defaultSessionStorage, FileSessionStorage, type SessionStorage } from "../session/session-storage";
 import { getAgentTombstonePath } from "./agent-tombstone";
+import {
+	findAttachedJournalRef,
+	type LiveJournalHolder,
+	liveJournalRefusal,
+	suppressedTranscriptNote,
+} from "./persisted-agents";
 
 export type AgentReviver = (expected: AgentRef) => Promise<AgentSessionHandle>;
+
+/** Where a request to reach an agent by name landed. */
+export interface LiveAgentTarget {
+	/** The live session the name reached. */
+	session: AgentSessionHandle;
+	/**
+	 * The id that session is registered under. Not always the name asked for:
+	 * the transcript a pane is running is that pane's own session, so peers
+	 * that know it by its file name reach it under the id it runs as.
+	 */
+	agentId: string;
+	/** Whether getting there rebuilt a parked transcript into a new session. */
+	revived: boolean;
+}
 
 const AGENT_RELEASE_GRACE_MS = 5000;
 
@@ -200,6 +221,8 @@ export interface AgentLifecycleApi {
 	park(id: string): Promise<void>;
 	/** Return the live session, reviving it if parked or killed (with `coldRevive` over the global factory when given). */
 	ensureLive(id: string, coldRevive?: ColdReviveOptions): Promise<AgentSessionHandle>;
+	/** {@link ensureLive}, with the id the request reached and whether a transcript was rebuilt. */
+	ensureLiveTarget(id: string, coldRevive?: ColdReviveOptions): Promise<LiveAgentTarget>;
 	/** Dispose if live and drop timers; `tombstone` keeps a terminal `aborted` row. */
 	release(id: string, expected?: AgentRefExpectation, options?: AgentReleaseOptions): Promise<boolean>;
 	/** Tear down every adopted agent. */
@@ -513,19 +536,33 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * - the ref is being killed (retry once it has stopped) or removed;
 	 * - the ref was replaced, released, or killed while its park was in flight;
 	 * - the ref was replaced while its killed transcript was being reopened;
-	 * - its transcript cannot be revived (no reviver, no session contract, workspace gone).
+	 * - its transcript cannot be revived (no reviver, no session contract, workspace gone, or a live journal).
 	 *
 	 * `coldRevive` takes precedence over the global persisted factory for this
 	 * call only, including reopening a killed ref. ACP supplies its session's
 	 * own auth/model/settings through it.
 	 */
 	async ensureLive(id: string, coldRevive?: ColdReviveOptions): Promise<AgentSessionHandle> {
+		return (await this.ensureLiveTarget(id, coldRevive)).session;
+	}
+
+	/**
+	 * {@link ensureLive}, with where the request landed: a name can resolve to
+	 * an agent registered under another id (the transcript a pane is running
+	 * is that pane's session, not a peer of it), and a caller that reports
+	 * delivery needs the id that actually received it and whether a transcript
+	 * was rebuilt to get there.
+	 */
+	async ensureLiveTarget(id: string, coldRevive?: ColdReviveOptions): Promise<LiveAgentTarget> {
 		let ref = this.#registry.get(id);
 		if (!ref) {
 			throw new Error(
-				`Unknown agent "${id}" — it was never registered or has been released. If a transcript exists, read history://${id}.`,
+				suppressedTranscriptNote(id) ??
+					`Unknown agent "${id}" — it was never registered or has been released. If a transcript exists, read history://${id}.`,
 			);
 		}
+		// Lifecycle maps are keyed by the registered agent, not its transcript name.
+		id = ref.id;
 		const fence = this.#releasing.get(ref);
 		if (fence) {
 			throw new Error(
@@ -551,7 +588,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				// Park cleared the idle timer; re-arm so TTL park still works.
 				const adopted = this.#adopted.get(id);
 				if (adopted?.ref === ref && ref.status === "idle") this.#armTimer(id, adopted);
-				return ref.session;
+				return { session: ref.session, agentId: ref.id, revived: false };
 			}
 		}
 
@@ -560,18 +597,52 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			if (this.#registry.get(id) !== ref) throw new Error(`Agent "${id}" changed while reopening its transcript.`);
 		}
 		// A revive attaches its session before it finishes initializing it: join the revive rather
-		// than hand out a session whose extensions have not re-registered their tools yet.
+		// than hand out a session whose extensions have not re-registered their tools yet. This
+		// comes before the liveness probe below: a revive in flight has already claimed the
+		// journal, so probing first would read this process's own revive as a live session
+		// holding the transcript and refuse to join it.
 		const inflight = this.#revivals.get(id);
-		if (inflight?.ref === ref) return inflight.promise;
-		if (ref.session) return ref.session;
+		if (inflight?.ref === ref) return { session: await inflight.promise, agentId: ref.id, revived: true };
+		if (ref.session) return { session: ref.session, agentId: ref.id, revived: false };
+		// A ref whose journal a live agent loop writes is not revivable, however
+		// it got here (a scan that ran before the session went live, a kill and
+		// re-registration, a collab mirror): rebuilding it would run a second
+		// agent loop on a running session.
+		if (ref.sessionFile) {
+			const holder = sessionJournalLiveness(ref.sessionFile);
+			if (holder !== "free") return this.#liveJournalTarget(ref.id, ref.sessionFile, holder);
+		}
 		const revival = this.#resolveAndRevive(id, ref, coldRevive);
 		const pending: RevivingAgent = { ref, promise: revival };
 		this.#revivals.set(id, pending);
 		try {
-			return await revival;
+			return { session: await revival, agentId: ref.id, revived: true };
 		} finally {
 			if (this.#revivals.get(id) === pending) this.#revivals.delete(id);
 		}
+	}
+
+	/**
+	 * Where a request for a ref whose journal a live session holds goes. When
+	 * that session runs here, the name means it: hand the request to it, and
+	 * repair the registry — drop the dead ref, bind the name to the live agent
+	 * — so every later lookup agrees without re-deriving this. A journal held
+	 * in another process, or a copy of a live journal (same session id,
+	 * different file), has no local session to hand back; say what holds it
+	 * instead of forking the agent.
+	 */
+	#liveJournalTarget(id: string, sessionFile: string, holder: LiveJournalHolder): LiveAgentTarget {
+		const live = findAttachedJournalRef(this.#registry, sessionFile, holder);
+		if (live?.session && live.sessionFile && live.id !== id) {
+			const stale = this.#registry.get(id);
+			if (stale && !stale.session && stale.sessionFile && isSameJournalFile(stale.sessionFile, sessionFile)) {
+				this.#registry.unregister(id, stale);
+			}
+			this.#registry.bindLiveName(id, live.id, live.sessionFile);
+			logger.debug("Resolved a live session's transcript to the agent running it", { id, agentId: live.id });
+			return { session: live.session, agentId: live.id, revived: false };
+		}
+		throw new Error(liveJournalRefusal(id, sessionFile, holder));
 	}
 
 	/**

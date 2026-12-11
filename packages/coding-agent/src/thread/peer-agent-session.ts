@@ -35,6 +35,7 @@ import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import type { ThreadId } from "./identity";
 import { emptyMirrorState } from "./remote-agent-session";
+import { RpcClosedError } from "./rpc";
 import { findRemoteSession, rememberRemoteSession } from "./session-directory";
 import type {
 	PeerStateField,
@@ -109,6 +110,16 @@ export class PeerAgentSession implements AgentSessionHandle {
 			getUsageStatistics: () => this.#field("usageStatistics"),
 			getForkBaseline: () => this.#field("forkBaseline"),
 		};
+	}
+
+	/** Main's current open-state verdict, not the last retained session data. */
+	get closed(): boolean {
+		try {
+			return !mainBridge().remote.callSync("isOpen", this);
+		} catch (error) {
+			if (error instanceof RpcClosedError) return true;
+			throw error;
+		}
 	}
 
 	get isStreaming(): boolean {

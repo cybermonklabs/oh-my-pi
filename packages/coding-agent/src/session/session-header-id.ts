@@ -79,7 +79,16 @@ export function sessionIdFromContent(content: string): string | undefined {
  */
 export function readSessionHeaderIdSync(filePath: string): string | undefined {
 	try {
-		return peekFileSync(filePath, SESSION_HEADER_READ_LIMIT, sessionHeaderIdFromPrefix);
+		const header = peekFileSync(
+			filePath,
+			SESSION_HEADER_FIRST_READ,
+			prefix =>
+				sessionHeaderIdFromPrefix(prefix) ??
+				(prefix.length === SESSION_HEADER_FIRST_READ ? HEADER_INCOMPLETE : undefined),
+		);
+		return header === HEADER_INCOMPLETE
+			? peekFileSync(filePath, SESSION_HEADER_READ_LIMIT, sessionHeaderIdFromPrefix)
+			: header;
 	} catch {
 		return undefined;
 	}
