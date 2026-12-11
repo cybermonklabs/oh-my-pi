@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, AgentBusyError, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import { createAssistantMessage, createUserMessage, refusalOwner } from "./helpers";
+import { createAssistantMessage, createUserMessage, refusalDisplayRows, refusalOwner } from "./helpers";
 
 function userTexts(messages: readonly AgentMessage[]): string[] {
 	return messages.flatMap(message => {
@@ -36,6 +36,36 @@ function trackQueueViews(agent: Agent): { views: QueueView[]; latest: () => Queu
 }
 
 describe("queued message preparation", () => {
+	it.each(refusalDisplayRows())(
+		"notifies later queue listeners when a %s listener throws",
+		async (_label, failure) => {
+			const mock = createMockModel({ responses: [{ content: ["done"] }] });
+			const agent = new Agent({ initialState: { model: mock.model }, streamFn: mock.stream });
+			const queued = createUserMessage("retained follow-up");
+			const later: string[][] = [];
+			const first = agent.onQueueChange(() => {
+				throw failure;
+			});
+			const second = agent.onQueueChange(() => later.push(userTexts(agent.peekFollowUpQueue())));
+			let threw = false;
+			try {
+				try {
+					agent.followUp(queued);
+				} catch {
+					threw = true;
+				}
+				expect(later).toEqual([["retained follow-up"]]);
+				expect(threw).toBe(false);
+			} finally {
+				first();
+				second();
+			}
+			await agent.continue();
+			expect(mock.calls).toHaveLength(1);
+			expect(userTexts(mock.calls[0].context.messages)).toEqual(["retained follow-up"]);
+		},
+	);
+
 	it("prepares a fresh opening steering batch after independent gates and appends context exactly once", async () => {
 		const mock = createMockModel({ handler: { content: ["done"] } });
 		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model }, steeringMode: "all" });

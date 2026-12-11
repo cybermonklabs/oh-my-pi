@@ -130,3 +130,19 @@ export function refusalResponse(
 	}
 	return stream;
 }
+
+/** Error is the control; the other values cannot safely be converted with String(). */
+export function refusalDisplayRows(): ReadonlyArray<readonly [string, unknown]> {
+	return [
+		["Error", new Error("observer failed")],
+		["null-prototype", Object.create(null)],
+		[
+			"throwing-toString",
+			{
+				toString() {
+					throw new Error("display failed");
+				},
+			},
+		],
+	];
+}

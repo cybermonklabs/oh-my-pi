@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import {
 	Agent,
@@ -13,9 +13,76 @@ import type { Context, Message, SimpleStreamOptions, ToolResultMessage } from "@
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
-import { createAssistantMessage, createUserMessage } from "./helpers";
+import { createAssistantMessage, createUserMessage, refusalDisplayRows } from "./helpers";
 
 describe("Agent", () => {
+	afterEach(() => vi.restoreAllMocks());
+
+	it.each(refusalDisplayRows())(
+		"finishes a prompt and notifies later subscribers when a %s subscriber throws",
+		async (_label, failure) => {
+			const mock = createMockModel({ responses: [{ content: ["done"] }] });
+			const agent = new Agent({ initialState: { model: mock.model }, streamFn: mock.stream });
+			const received: string[] = [];
+			const first = agent.subscribe(event => {
+				if (event.type === "agent_start") throw failure;
+			});
+			const second = agent.subscribe(event => {
+				if (event.type === "agent_start") received.push(event.type);
+			});
+			try {
+				const outcome = await agent.prompt("hello").then(
+					() => false,
+					() => true,
+				);
+				expect(received).toEqual(["agent_start"]);
+				expect(outcome).toBe(false);
+				expect(agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+			} finally {
+				first();
+				second();
+			}
+		},
+	);
+
+	it.each(refusalDisplayRows())(
+		"contains a %s Agent subscriber rejection without rejecting its catch child",
+		async (_label, failure) => {
+			const mock = createMockModel({ responses: [{ content: ["done"] }] });
+			const agent = new Agent({ initialState: { model: mock.model }, streamFn: mock.stream });
+			const rejection = Promise.withResolvers<void>();
+			const settled = Promise.withResolvers<boolean>();
+			const originalCatch = rejection.promise.catch.bind(rejection.promise);
+			const spy = vi.spyOn(rejection.promise, "catch").mockImplementation(onRejected => {
+				const child = originalCatch(onRejected);
+				void child.then(
+					() => settled.resolve(true),
+					() => settled.resolve(false),
+				);
+				return child;
+			});
+			const received: string[] = [];
+			const first = agent.subscribe(event => {
+				if (event.type === "agent_start") return rejection.promise;
+			});
+			const second = agent.subscribe(event => {
+				if (event.type === "agent_start") received.push(event.type);
+			});
+			try {
+				const running = agent.prompt("hello");
+				rejection.reject(failure);
+				expect(await settled.promise, "The subscriber containment catch must fulfill").toBe(true);
+				await running;
+				expect(received).toEqual(["agent_start"]);
+				expect(agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+			} finally {
+				first();
+				second();
+				spy.mockRestore();
+			}
+		},
+	);
+
 	it("classifies agent-authored steering as a parent steering message", async () => {
 		const toolSchema = type({ value: type("string") });
 		const executed: string[] = [];
