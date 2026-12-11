@@ -80,6 +80,24 @@ function setClock(offsetMs: number): void {
 	vi.spyOn(Date, "now").mockImplementation(() => realNow() + offsetMs);
 }
 
+/**
+ * The system prompt `request` carries, exactly: the text of each of its `system` blocks, one per prompt block (a fixed
+ * string prompt is one block, an array one block per element), joined by a line break. {@link textOf} ends each text
+ * block with a line break of its own, so it cannot compare a whole prompt.
+ */
+function systemTextOf(request: MessagesRequest | undefined): string {
+	const system = request?.system;
+	if (!Array.isArray(system)) throw new Error("Expected the request's system blocks");
+	return system
+		.map(block => {
+			if (!isRecord(block) || block.type !== "text" || typeof block.text !== "string") {
+				throw new Error("Expected a text block in the request's system prompt");
+			}
+			return block.text;
+		})
+		.join("\n");
+}
+
 describe("system prompt of a resumed session", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
@@ -343,7 +361,7 @@ describe("system prompt of a resumed session", () => {
 				["refresh a fixed prompt without a generated inventory"],
 				live.sessionFile,
 			);
-			expect(textOf(refreshed.requests[0]?.system)).toBe(
+			expect(systemTextOf(refreshed.requests[0])).toBe(
 				Array.isArray(systemPrompt) ? systemPrompt.join("\n") : systemPrompt,
 			);
 			expectPairedRequest(refreshed.requests[0], false, true);
@@ -407,7 +425,7 @@ describe("system prompt of a resumed session", () => {
 			["after callback resume"],
 			live.sessionFile,
 		);
-		expect(textOf(resumed.requests[0]?.system)).toBe("Callback paired-state instructions.");
+		expect(systemTextOf(resumed.requests[0])).toBe("Callback paired-state instructions.");
 		expectPairedRequest(resumed.requests[0], false, true);
 		expect(textOf(resumed.requests[0]?.messages)).toContain("before callback resume");
 	}, 60_000);
