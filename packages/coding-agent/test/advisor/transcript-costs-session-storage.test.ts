@@ -99,6 +99,31 @@ describe("loadAdvisorTranscriptCosts", () => {
 		});
 	});
 
+	it("does not restore a copied advisor call's cost twice", async () => {
+		using tmp = TempDir.createSync("@omp-advisor-copied-cost-");
+		setDefaultSessionStorage(new FileSessionStorage());
+		const sessionFile = tmp.join("sess.jsonl");
+		const recorder = new AdvisorTranscriptRecorder(
+			() => sessionFile,
+			() => tmp.path(),
+		);
+		recorder.record(assistantMessage(0.25));
+		await recorder.close();
+		const file = path.join(tmp.join("sess"), advisorTranscriptFilename(""));
+		const text = await Bun.file(file).text();
+		const entries: Array<Record<string, unknown>> = text
+			.trim()
+			.split("\n")
+			.map(line => JSON.parse(line));
+		const original = entries.find(entry => entry.type === "message");
+		if (!original) throw new Error("Expected the recorded advisor call");
+		await Bun.write(
+			file,
+			text + JSON.stringify({ ...original, id: "copied-call", parentId: original.id, copyOf: original.id }) + "\n",
+		);
+		expect(Object.fromEntries(await loadAdvisorTranscriptCosts(sessionFile))).toEqual({ "": 0.25 });
+	});
+
 	it("writes and restores advisor spend through its parent manager's SQL storage", async () => {
 		using tmp = TempDir.createSync("@omp-advisor-costs-parent-storage-");
 		const client = new SQL("sqlite::memory:");

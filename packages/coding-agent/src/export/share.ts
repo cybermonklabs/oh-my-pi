@@ -338,6 +338,8 @@ function redactShareEntry(
 				workPoolYieldItems: undefined,
 				// Revival-only state; it repeats the task context, plan reference and agent prompt.
 				spawnSpec: undefined,
+				// Revival-only state; it can contain unredacted prompt blocks and held setting values.
+				heldChangeBase: undefined,
 				// Source locations are local presentation metadata and can expose private paths.
 				systemPromptSources: undefined,
 				// The live build a revive reads its instruction texts from: prompt blocks, redacted as `systemPrompt` is.

@@ -221,10 +221,14 @@ describe("AgentSession empty stop guard", () => {
 			...discardMarker,
 			details: { ...discardMarker.details, errorMessage: expect.stringContaining("after retry cap") },
 		});
+		expect(h.session.sessionManager.getEntries().at(-1)).toMatchObject({
+			details: { errorMessage: h.retryEnds[0]?.finalError },
+		});
 		expect(h.session.getContextUsage()?.tokens).toBeLessThan(10_000);
 		expect(h.retryStarts).toEqual([]);
 		expect(h.retryEnds).toEqual([expect.objectContaining({ success: false, attempt: 3 })]);
 		expect(h.retryEnds[0]?.finalError).toContain(finalError);
+		expect(h.retryEnds[0]?.finalError).toContain("after retry cap");
 		expect([h.session.isRetrying, h.session.retryAttempt]).toEqual([false, 0]);
 
 		h.mock.push(reply("fresh final answer"));

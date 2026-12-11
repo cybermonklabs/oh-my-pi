@@ -725,6 +725,7 @@ export class SessionEntryIndex {
 	#labels = new Map<string, string>();
 	#leaf: string | null = null;
 	#usage = emptyUsageStatistics();
+	readonly #usageOrigins = new Set<string>();
 	// Branch memo: getBranch() walks leaf-to-root per call (array + Set +
 	// reverse) on per-frame/per-turn paths. The branch only changes on
 	// insert/rebuild/setLeaf, so cache the array keyed on (leaf, generation).
@@ -751,6 +752,7 @@ export class SessionEntryIndex {
 		this.#labels.clear();
 		this.#leaf = null;
 		this.#usage = emptyUsageStatistics();
+		this.#usageOrigins.clear();
 		this.#generation++;
 		this.#branchCache = undefined;
 		this.#compactionMemo = undefined;
@@ -812,11 +814,15 @@ export class SessionEntryIndex {
 		}
 
 		const usage = entryUsage(entry);
-		addUsage(this.#usage, usage);
-		// Completed `task` results carry the child's spend; tracked apart so the
-		// status line can split the session's own cost from its subagents'.
-		if (usage && entry.type === "message" && entry.message.role === "toolResult") {
-			this.#usage.subagentCost += usage.cost.total;
+		const origin = entry.copyOf ?? entry.id;
+		if (usage) {
+			if (this.#usageOrigins.has(origin)) return;
+			this.#usageOrigins.add(origin);
+			addUsage(this.#usage, usage);
+			// Completed task results include the child's spend; keep it separate from own-session cost.
+			if (entry.type === "message" && entry.message.role === "toolResult") {
+				this.#usage.subagentCost += usage.cost.total;
+			}
 		}
 		// Credits count only where calls are recorded; a reset fork's copies had theirs cleared.
 		const call: AiuCall | undefined =
@@ -8597,27 +8603,33 @@ export class SessionManager {
 		return entry.id;
 	}
 
-	/** Record usage on its initiating branch without moving a successor branch or session. */
+	/**
+	 * Record usage on its initiating branch without moving a successor branch or session.
+	 * `preserveActiveLeaf` also leaves an unchanged initiating leaf in place; `timestamp` can
+	 * retain the provider reply's time when a later conversation row represents the same call.
+	 */
 	appendModelUsage(
 		usage: ModelUsageRecord,
 		owner: { sessionId: string; parentId: string | null },
+		options?: { preserveActiveLeaf?: boolean; timestamp?: string },
 	): string | undefined {
 		if (this.#sessionId !== owner.sessionId || (owner.parentId !== null && !this.#index.has(owner.parentId))) {
 			return undefined;
 		}
 		const activeLeafId = this.#index.leafId();
+		const preserveActiveLeaf = options?.preserveActiveLeaf === true || activeLeafId !== owner.parentId;
 		const entry: ModelUsageEntry = {
 			type: "model_usage",
 			id: generateId(this.#index),
 			parentId: owner.parentId,
-			timestamp: nowIso(),
+			timestamp: options?.timestamp ?? nowIso(),
 			runtime: currentRuntimeIdentity(),
 			...usage,
-			...(activeLeafId !== owner.parentId ? { activeLeafId } : {}),
+			...(preserveActiveLeaf ? { activeLeafId } : {}),
 		};
 		this.#recordEntry(entry);
 		// Through #setLeaf so an in-flight atomic batch restores this leaf, not the usage entry, on rollback.
-		if (activeLeafId !== owner.parentId) this.#setLeaf(activeLeafId);
+		if (preserveActiveLeaf) this.#setLeaf(activeLeafId);
 		return entry.id;
 	}
 
@@ -9240,17 +9252,17 @@ export class SessionManager {
 	 * The loader reconstructs the active branch from the last physical journal
 	 * entry, so changing the in-memory leaf alone is lost on reload. A
 	 * metadata-only branch marker under the discarded entry's parent moves the
-	 * leaf, followed by fresh copies of its children when they are all service
-	 * tier or sampling changes. A subtree that may carry content stays off-branch.
-	 * The discard only appends, so it survives while full rewrites fail.
+	 * leaf, followed by fresh copies ({@link appendEntryCopies}) of `rowsAfter`,
+	 * the rows the active branch held after the entry that the branch keeps, or,
+	 * without them, of its children when they are all service tier or sampling
+	 * changes. Any other subtree stays off-branch. The discard only appends, so
+	 * it survives while full rewrites fail.
 	 *
-	 * The discarded entry stays in the journal off-branch, so a discarded
-	 * assistant turn keeps its billed usage: session totals and `omp stats`
-	 * count every entry. Its line on disk is the one written when it was
-	 * appended, so the marker also records the turn's `errorMessage`: a retry
-	 * cap sets it on the in-memory message after that append.
+	 * The discarded entry stays off-branch, preserving its billed usage. Its
+	 * marker records the final `errorMessage`, which a retry cap may set after
+	 * the original entry was written.
 	 */
-	async discardEntryDurably(entryId: string): Promise<void> {
+	async discardEntryDurably(entryId: string, rowsAfter: readonly SessionEntry[] = []): Promise<void> {
 		const entry = this.#index.get(entryId);
 		if (!entry) return;
 		const children = this.#index.childrenOf(entryId);
@@ -9261,7 +9273,9 @@ export class SessionManager {
 			discardedEntryId: entryId,
 			...(errorMessage === undefined ? {} : { errorMessage }),
 		});
-		if (children.every(child => child.type === "service_tier_change" || child.type === "sampling_change")) {
+		if (rowsAfter.length > 0) {
+			this.appendEntryCopies(rowsAfter);
+		} else if (children.every(child => child.type === "service_tier_change" || child.type === "sampling_change")) {
 			for (const child of children) {
 				if (child.type === "service_tier_change") this.appendServiceTierChange(child.serviceTier);
 				else if (child.type === "sampling_change") this.appendSamplingChange(child.sampling);
@@ -9270,11 +9284,38 @@ export class SessionManager {
 		await this.flush();
 	}
 
-	/** Copy surviving entries after a dropped reply onto the branch's new leaf. */
+	/**
+	 * Append copies to the current leaf in order, with fresh ids, parents and runtimes; keep timestamps,
+	 * usage and cache-refresh state. `copyOf` always names the first original, so journal-wide totals
+	 * count a logical call once while branch readers retain its active copy.
+	 *
+	 * References follow the copied branch: labels mark their target's copy, and compactions keep the
+	 * region they kept (`compactionKeptStart`). A copied boundary names its copy; a boundary left off
+	 * the branch names the first copy (`firstKeptEntryId`) or the leaf before copying
+	 * (`providerReplayThroughEntryId`).
+	 */
 	appendEntryCopies(entries: readonly SessionEntry[]): void {
+		const leafBefore = this.#index.leafId();
+		let branchIds: Set<string> | undefined;
+		const leftOff = (id: string): boolean =>
+			!(branchIds ??= new Set(this.#index.pathTo(leafBefore).map(entry => entry.id))).has(id);
+		const copyIds = new Map<string, string>();
+		let firstCopyId: string | undefined;
 		for (const entry of entries) {
 			const { id, parentId, runtime } = this.#freshEntryFields();
-			this.#recordEntry({ ...entry, id, parentId, runtime });
+			copyIds.set(entry.id, id);
+			firstCopyId ??= id;
+			const copy = { ...entry, id, parentId, runtime, copyOf: entry.copyOf ?? entry.id };
+			if (copy.type === "label") copy.targetId = copyIds.get(copy.targetId) ?? copy.targetId;
+			if (copy.type === "compaction") {
+				const keptId = copy.firstKeptEntryId;
+				if (keptId !== "" && leftOff(keptId)) copy.firstKeptEntryId = copyIds.get(keptId) ?? firstCopyId;
+				const throughId = copy.providerReplayThroughEntryId;
+				if (throughId && leftOff(throughId)) {
+					copy.providerReplayThroughEntryId = copyIds.get(throughId) ?? leafBefore ?? undefined;
+				}
+			}
+			this.#recordEntry(copy);
 		}
 	}
 
@@ -10276,6 +10317,7 @@ export function extractSessionInit(entries: readonly FileEntry[]): PersistedSess
 			...(entry.parentToolCallId !== undefined ? { parentToolCallId: entry.parentToolCallId } : undefined),
 			...(entry.spawnSpec !== undefined ? { spawnSpec: entry.spawnSpec } : undefined),
 			...(entry.livePromptBuild !== undefined ? { livePromptBuild: entry.livePromptBuild } : undefined),
+			...(entry.heldChangeBase !== undefined ? { heldChangeBase: entry.heldChangeBase } : undefined),
 			...(entry.spawnCallId !== undefined ? { spawnCallId: entry.spawnCallId } : undefined),
 		};
 	}

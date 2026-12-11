@@ -306,12 +306,21 @@ describe("buildShareSnapshot", () => {
 			return JSON.parse(JSON.stringify(buildShareSnapshot(sm, { obfuscator }))) as SessionData;
 		};
 
-		const snapshot = shared({ ...init, spawnSpec });
+		const snapshot = shared({
+			...init,
+			spawnSpec,
+			heldChangeBase: {
+				systemPrompt: [`held prompt ${contextMarker}`],
+				systemPromptSources: init.systemPromptSources,
+				settings: [{ id: "personality", value: planMarker }],
+			},
+		});
 		const flat = JSON.stringify(snapshot);
 
 		expect(flat).not.toContain(contextMarker);
 		expect(flat).not.toContain(planMarker);
 		expect(snapshot.entries[0]).not.toHaveProperty("spawnSpec");
+		expect(snapshot.entries[0]).not.toHaveProperty("heldChangeBase");
 		expect(flat).not.toContain(sourcePathMarker);
 		expect(snapshot).toEqual(shared(init));
 	});

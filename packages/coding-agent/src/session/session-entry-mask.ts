@@ -17,7 +17,7 @@
  * array-element position a plain object; any other shape there is free content, every string masked.
  *
  * The `KRn` tags on the table's rows name the keep rules:
- * - KR1: every entry: its `type`, `id`, `parentId`, `timestamp`, `activeLeafId` and the build that wrote it.
+ * - KR1: every entry: its `type`, `id`, `parentId`, `timestamp`, `activeLeafId`, `copyOf` and the build that wrote it.
  * - KR2: the session header, which is not an entry: its working directories, the links to other
  *   sessions and the cache keys.
  * - KR3: the fields of each entry `type`; a `service_tier_change` keeps only the tier of each provider family.
@@ -175,7 +175,7 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 	systemPromptSource: { strings: ["kind"] },
 	/** KR1: every entry; KR3 adds the fields of each entry `type`. */
 	entry: {
-		strings: ["type", "id", "parentId", "timestamp", "activeLeafId"],
+		strings: ["type", "id", "parentId", "timestamp", "activeLeafId", "copyOf"],
 		objects: { runtime: "runtime" },
 		variants: {
 			key: "type",

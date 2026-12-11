@@ -2,10 +2,11 @@
  * Headless `/btw` turn lifecycle shared by the TUI controller and RPC mode:
  * record bookkeeping for a new topic or follow-up, and the ephemeral model turn.
  */
-import type { AssistantMessage, ImageContent, Message } from "@oh-my-pi/pi-ai";
+import type { ImageContent, Message } from "@oh-my-pi/pi-ai";
 import { prompt, Snowflake } from "@oh-my-pi/pi-utils";
 import btwUserPrompt from "../prompts/system/btw-user.md" with { type: "text" };
 import type { AgentSession } from "./agent-session";
+import type { EphemeralTurnResult } from "./agent-session-types";
 import { type BtwHistoryRecord, type BtwHistoryTurn, getBtwTurns } from "./btw-history";
 
 export interface BtwTurnStart {
@@ -55,6 +56,7 @@ export function patchLatestBtwTurn(record: BtwHistoryRecord, patch: Partial<BtwH
 
 /**
  * Run one `/btw` question as an ephemeral turn; earlier turns of its topic are replayed as context.
+ * Its call is billed at once; the reply's `btwUsageOrigin` names that billing row for `branchFromBtw`.
  * Not `async`: returns the session's own promise so callers settle on the same tick as the turn.
  */
 export function runBtwTurn(
@@ -70,7 +72,7 @@ export function runBtwTurn(
 		onTextDelta: (delta: string) => void;
 		signal: AbortSignal;
 	},
-): Promise<{ replyText: string; assistantMessage: AssistantMessage }> {
+): Promise<EphemeralTurnResult> {
 	const model = session.model;
 	if (!model) throw new Error("No active model available for /btw.");
 	const history: Message[] = [];
