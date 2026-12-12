@@ -76,6 +76,7 @@
 - Native Responses compaction resolves configured request headers, including command-backed headers.
 - A turn that fails with a thrown `CredentialUnavailableError` now carries its transient classification (`errorId`) on the error message, so a host's turn retry can treat it as retryable, and marks the message `credentialUnavailable`, so a resume can go on with the turn ([#17764](https://github.com/can1357/oh-my-pi/pull/17764) by [@sjawhar](https://github.com/sjawhar)).
 - Synthetic results for tools that never ran now keep provider errors only in metadata, including aborted turns, while preserving local cancellation instructions through replay and custom converters.
+- `Agent.declaredToolsFingerprint()` hashes tool descriptions pruned or kept by the agent's `pruneToolDescriptions` switch, as the main request sends them, not by the side-request `pruneToolDescriptionsFor` policy. A resumed session whose stored prompt pruned tool descriptions, while the live setting no longer does, keeps that prompt instead of releasing it at the first request.
 
 ## [19.4.8] - 2026-12-07
 

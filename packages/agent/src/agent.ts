@@ -929,7 +929,10 @@ export class Agent {
 	declaredToolsFingerprint(model: Model | undefined, tools: AgentTool[] = this.#state.tools): string {
 		const intentTracing = this.#intentTracing;
 		const intentDescription = this.#intentDescription;
-		const pruneDescriptions = this.prunesToolDescriptions(model);
+		// The main loop prunes by the agent's switch alone (`prepareProviderCall`), never by a side request's route
+		// policy (`pruneToolDescriptionsFor`): a switch the host set apart from its live settings (a resumed session's
+		// stored prompt) is hashed as the request sends it.
+		const pruneDescriptions = this.#pruneToolDescriptions && model !== undefined && !this.#ownedDialect(model);
 		const wire = this.#wireModel(model);
 		const anthropicWire = wire !== undefined && isAnthropicMessagesModel(wire) ? wire : undefined;
 		const declaration = this.#toolDeclaration(anthropicWire, this.#state.messages);
