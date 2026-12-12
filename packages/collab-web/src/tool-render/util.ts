@@ -42,6 +42,20 @@ export function shortenPath(p: string): string {
 }
 
 /**
+ * A URL, kept whole, or a `/Users/<x>` / `/home/<x>` home directory that starts the text or
+ * follows whitespace or an opening delimiter. A trailing `.` ends the sentence, not the name.
+ */
+const EMBEDDED_HOME_RE =
+	/[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s"'<>]+|(^|[\s"'`([{=,:<>&|])\/(?:Users|home)\/[^/\s"'`()[\]{}<>,;:]+?(?=$|[/\s"'`)\]}<>,;:]|\.(?:$|\s))/g;
+
+/** {@link shortenPath} for every home directory embedded in display text, such as a diagnostic reason. */
+export function shortenEmbeddedPaths(text: string): string {
+	return text.replace(EMBEDDED_HOME_RE, (match, boundary: string | undefined) =>
+		boundary === undefined ? match : `${boundary}~`,
+	);
+}
+
+/**
  * Search scope for display: the current `path` argument (else the legacy
  * `paths`), normalized from a single string, a JSON-encoded string array
  * (`'["a.ts","b.ts"]'`), or an actual array into a flat `string[]`. Mirrors the

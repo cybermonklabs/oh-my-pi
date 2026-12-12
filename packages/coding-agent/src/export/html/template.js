@@ -429,6 +429,18 @@
         return p;
       }
 
+      // A URL, kept whole, or a /Users/<x> or /home/<x> home directory that starts the text or
+      // follows whitespace or an opening delimiter. A trailing '.' ends the sentence, not the name.
+      const EMBEDDED_HOME_RE = /[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s"'<>]+|(^|[\s"'`([{=,:<>&|])\/(?:Users|home)\/[^/\s"'`()[\]{}<>,;:]+?(?=$|[/\s"'`)\]}<>,;:]|\.(?:$|\s))/g;
+
+      /** shortenPath for every home directory embedded in display text. */
+      function shortenEmbeddedPaths(text) {
+        return text.replace(EMBEDDED_HOME_RE, (match, boundary) => (boundary === undefined ? match : boundary + '~'));
+      }
+
+      // Late LSP diagnostics name files by absolute path; their display shortens it, their content keeps it.
+      const LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE = 'lsp-late-diagnostic';
+
       function formatToolCall(name, args) {
         switch (name) {
           case 'read': {
@@ -552,7 +564,8 @@
           }
           case 'custom_message': {
             const content = typeof entry.content === 'string' ? entry.content : extractContent(entry.content);
-            return labelHtml + `<span class="tree-custom">[${escapeHtml(entry.customType)}]:</span> ${escapeHtml(truncate(normalizeTreeText(content)))}`;
+            const shown = entry.customType === LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE ? shortenEmbeddedPaths(content) : content;
+            return labelHtml + `<span class="tree-custom">[${escapeHtml(entry.customType)}]:</span> ${escapeHtml(truncate(normalizeTreeText(shown)))}`;
           }
           case 'model_change':
             return labelHtml + `<span class="tree-muted">[model: ${escapeHtml(entry.model)}]</span>`;
@@ -1266,9 +1279,11 @@
         }
 
         if (entry.type === 'custom_message' && entry.display) {
+          const content = typeof entry.content === 'string' ? entry.content : JSON.stringify(entry.content);
+          const shown = entry.customType === LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE ? shortenEmbeddedPaths(content) : content;
           return `<div class="hook-message" id="${entryId}">${tsHtml}
             <div class="hook-type">[${escapeHtml(entry.customType)}]</div>
-            <div class="markdown-content">${safeMarkedParse(typeof entry.content === 'string' ? entry.content : JSON.stringify(entry.content))}</div>
+            <div class="markdown-content">${safeMarkedParse(shown)}</div>
           </div>`;
         }
 

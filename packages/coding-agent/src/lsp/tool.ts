@@ -39,6 +39,7 @@ import {
 } from "./client";
 import { clearLinterClientCache, runLinterRequest } from "./clients";
 import { configCache, getConfig, getServersForFile } from "./config";
+import { deferredDiagnosticsVersion, supersedeDeferredDiagnostics } from "./deferred-diagnostics";
 import {
 	BATCH_DIAGNOSTICS_WAIT_TIMEOUT_MS,
 	formatLocationWithContext,
@@ -370,11 +371,20 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				const uri = fileToUri(resolved);
 				const relPath = formatPathRelativeToCwd(resolved, this.session.cwd);
 				const allDiagnostics: Diagnostic[] = [];
+				/** The server whose report produced each collected diagnostic. */
+				const diagnosticServers = new Map<Diagnostic, string>();
+				const collect = (serverName: string, diagnostics: Diagnostic[]) => {
+					allDiagnostics.push(...diagnostics);
+					for (const diagnostic of diagnostics) {
+						if (!diagnosticServers.has(diagnostic)) diagnosticServers.set(diagnostic, serverName);
+					}
+				};
 				const failedServers: string[] = [];
 				let succeededServers = 0;
 				// Servers with no fresh report within the wait: the file is unverified, not clean.
 				const unreportedServers: string[] = [];
-				const startVersion = this.session.getFileMutationVersion?.(resolved);
+				// Automatic work registered after this point may report newer state than this refresh sees.
+				const startVersion = deferredDiagnosticsVersion(this.session, resolved);
 
 				// Query all applicable servers for this file
 				for (const [serverName, serverConfig] of servers) {
@@ -392,7 +402,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 								signal,
 								this.session.lspSession,
 							);
-							allDiagnostics.push(...diagnostics);
+							collect(serverName, diagnostics);
 							succeededServers++;
 							continue;
 						}
@@ -453,7 +463,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 							unreportedServers.push(serverName);
 							continue;
 						}
-						allDiagnostics.push(...diagnostics);
+						collect(serverName, diagnostics);
 						succeededServers++;
 					} catch (err) {
 						if (callerSignal?.aborted) throw new ToolAbortError();
@@ -468,19 +478,6 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						});
 					}
 				}
-				// Supersede pending automatic reports only when every selected server verified the file:
-				// a failed, cancelled or missing report may hold findings this one lacks. Work registered
-				// after this request began may report newer state, so a moved version keeps it.
-				if (
-					succeededServers > 0 &&
-					failedServers.length === 0 &&
-					unreportedServers.length === 0 &&
-					!signal?.aborted &&
-					this.session.getFileMutationVersion?.(resolved) === startVersion
-				) {
-					this.session.bumpFileMutationVersion?.(resolved);
-				}
-
 				// Deduplicate diagnostics
 				const seen = new Set<string>();
 				const uniqueDiagnostics: Diagnostic[] = [];
@@ -493,6 +490,27 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				}
 
 				sortDiagnostics(uniqueDiagnostics);
+				const messages = uniqueDiagnostics.map(d => formatDiagnostic(d, relPath));
+
+				// Supersede pending automatic reports only when every selected server verified the file:
+				// a failed, cancelled or missing report may hold findings this one lacks. The ledger then
+				// takes the findings shown here. Work registered after this request began may report newer
+				// state, so a moved version leaves that work and the ledger as they are.
+				if (
+					succeededServers > 0 &&
+					failedServers.length === 0 &&
+					unreportedServers.length === 0 &&
+					!signal?.aborted
+				) {
+					supersedeDeferredDiagnostics(this.session, resolved, startVersion, {
+						server: servers.map(([name]) => name).join(", "),
+						messages,
+						// Deduplication kept each first report, so that report's server is the one recorded.
+						messageServers: uniqueDiagnostics.map(d => diagnosticServers.get(d)!),
+						summary: uniqueDiagnostics.length > 0 ? formatDiagnosticsSummary(uniqueDiagnostics) : "OK",
+						errored: uniqueDiagnostics.some(d => d.severity === 1),
+					});
+				}
 
 				const notes: string[] = [];
 				if (unreportedServers.length > 0) {
@@ -512,7 +530,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				} else if (uniqueDiagnostics.length > 0) {
 					const summary = formatDiagnosticsSummary(uniqueDiagnostics);
 					lines.push(detailed ? `${theme.status.error} ${relPath}: ${summary}` : `${summary}:`);
-					lines.push(formatGroupedDiagnosticMessages(uniqueDiagnostics.map(d => formatDiagnostic(d, relPath))));
+					lines.push(formatGroupedDiagnosticMessages(messages));
 				} else if (succeededServers > 0 && failedServers.length === 0 && unreportedServers.length === 0) {
 					lines.push(detailed ? `${theme.status.success} ${relPath}: no issues` : "OK");
 				}

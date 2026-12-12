@@ -150,6 +150,45 @@ describe("Transcript message Markdown", () => {
 	});
 });
 
+describe("Transcript late diagnostics", () => {
+	it("shortens home paths in a late diagnostics message's display, and in no other message", () => {
+		const lateContent = [
+			"Late LSP diagnostics arrived after the edit returned:",
+			"/home/alice/project/src/a.ts — diagnostics incomplete: biome: Biome executable not found for /home/alice/project: biome",
+		].join("\n");
+		const entries: SessionEntry[] = [
+			{
+				type: "custom_message",
+				id: "late-diagnostics",
+				parentId: null,
+				timestamp: "2026-07-15T00:00:00Z",
+				customType: "lsp-late-diagnostic",
+				content: lateContent,
+				display: true,
+			},
+			{
+				type: "custom_message",
+				id: "other-notice",
+				parentId: "late-diagnostics",
+				timestamp: "2026-07-15T00:00:01Z",
+				customType: "other-notice",
+				content: "Saved /home/alice/notes.md",
+				display: true,
+			},
+		];
+
+		const html = renderTranscript({ entries, working: false });
+
+		expect(html).toContain(
+			"~/project/src/a.ts — diagnostics incomplete: biome: Biome executable not found for ~/project: biome",
+		);
+		expect(html).not.toContain("/home/alice/project");
+		expect(html).toContain("Saved /home/alice/notes.md");
+		// Display only: the stored content the model read keeps its paths.
+		expect(entries[0]).toMatchObject({ content: lateContent });
+	});
+});
+
 describe("Transcript tail-follow scroll operations", () => {
 	it("restores tail-follow when a connection becomes live", () => {
 		const element = { scrollTop: 0, scrollHeight: 1_000, clientHeight: 200 };

@@ -5,8 +5,18 @@ import { createLspWritethrough } from "@oh-my-pi/pi-coding-agent/lsp";
 import { type FileDiagnosticsResult, FileFormatResult } from "@oh-my-pi/pi-tui/tools/lsp";
 import * as lspClient from "@oh-my-pi/pi-coding-agent/lsp/client";
 import * as lspConfig from "@oh-my-pi/pi-coding-agent/lsp/config";
-import { formatContent, INLINE_DIAGNOSTICS_WAIT_TIMEOUT_MS } from "@oh-my-pi/pi-coding-agent/lsp/diagnostics";
-import type { Diagnostic, LinterClient, LspClient, ServerConfig } from "@oh-my-pi/pi-coding-agent/lsp/types";
+import {
+	formatContent,
+	getDiagnosticsForFile,
+	INLINE_DIAGNOSTICS_WAIT_TIMEOUT_MS,
+} from "@oh-my-pi/pi-coding-agent/lsp/diagnostics";
+import type {
+	Diagnostic,
+	DiagnosticSeverity,
+	LinterClient,
+	LspClient,
+	ServerConfig,
+} from "@oh-my-pi/pi-coding-agent/lsp/types";
 import { EquivalentUriMap, fileToUri } from "@oh-my-pi/pi-coding-agent/lsp/utils";
 import type { DeferredDiagnosticsEntry, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
@@ -149,6 +159,25 @@ function versionedSession(cwd: string, queued: DeferredDiagnosticsEntry[]): Tool
 	};
 }
 
+/** A custom linter whose requests `script.lint` answers; a test swaps it as the file's findings change. */
+function scriptedLinter(command: string, script: { lint: () => Promise<Diagnostic[]> }): ServerConfig {
+	return {
+		command,
+		fileTypes: [".ts"],
+		rootMarkers: [],
+		createClient: () => ({ format: async (_path, content) => content, lint: () => script.lint() }),
+	};
+}
+
+/** Select `servers` for every file, as configuration discovery would. */
+function useServers(servers: Array<[string, ServerConfig]>): void {
+	vi.spyOn(lspConfig, "getConfig").mockReturnValue({ servers: Object.fromEntries(servers) });
+	vi.spyOn(lspConfig, "getServersForFile").mockReturnValue(servers);
+}
+
+const REPORTED_ERROR = createDiagnostic("Cannot find name 'missing'.");
+const ADDED_ERROR = createDiagnostic("Cannot find name 'other'.");
+
 describe("LSP diagnostics freshness", () => {
 	let tempDir: TempDir;
 
@@ -160,6 +189,27 @@ describe("LSP diagnostics freshness", () => {
 		vi.restoreAllMocks();
 		tempDir.removeSync();
 	});
+
+	/**
+	 * A file whose "test" server reports `REPORTED_ERROR`, in a session where a write's automatic
+	 * report of it was queued for the model. `extra` servers are selected beside "test". `report()`
+	 * is the report a later write's automatic fetch from "test" delivers.
+	 */
+	async function errorReported(name: string, extra: Array<[string, ServerConfig]> = []) {
+		const target = path.join(tempDir.path(), `${name}.ts`);
+		await Bun.write(target, "export const value = missing;\n");
+		const script = { lint: async (): Promise<Diagnostic[]> => [REPORTED_ERROR] };
+		const test: [string, ServerConfig] = ["test", scriptedLinter(name, script)];
+		useServers([test, ...extra]);
+		const queued: DeferredDiagnosticsEntry[] = [];
+		const session = versionedSession(tempDir.path(), queued);
+		const report = async () => (await getDiagnosticsForFile(target, tempDir.path(), [test]))!;
+		const shown = await report();
+		new DeferredDiagnostics(session).begin(target).onDeferredDiagnostics(shown);
+		expect(queued.map(entry => entry.messages)).toEqual([shown.messages]);
+		const messageOf = (diagnostic: Diagnostic) => `${name}.ts:1:1 [error] ${diagnostic.message}`;
+		return { target, script, session, queued, report, messageOf };
+	}
 
 	it("announces watched-file creates even when no server owns the file type", async () => {
 		const filePath = path.join(tempDir.path(), "probe.module.scss");
@@ -1398,7 +1448,8 @@ describe("LSP diagnostics freshness", () => {
 			await Bun.write(dependency, "export const value = 1;\n");
 			const result = await new LspTool(session).execute("explicit-refresh", { action: "diagnostics", file: target });
 			expect(result.details?.success).toBe(true);
-			expect(versions.get(target)).toBe(2);
+			// An explicit refresh is not a file mutation: an overlapping one must still apply its report.
+			expect(versions.get(target)).toBe(1);
 			expect(await Bun.file(target).text()).toBe(content);
 			if (delivery === "pending") {
 				automatic.onDeferredDiagnostics(olderReport);
@@ -1409,6 +1460,186 @@ describe("LSP diagnostics freshness", () => {
 			}
 		},
 	);
+
+	it.each(["pending", "queued"] as const)(
+		"announces an error reintroduced after a clean explicit refresh invalidated %s automatic diagnostics",
+		async delivery => {
+			const { target, script, session, queued, report, messageOf } = await errorReported(`reintroduced-${delivery}`);
+			// "queued": the model has not seen the error's report yet. "pending": it has, and the write
+			// that fixes the error is still fetching its own report when the explicit refresh runs.
+			const fixing = delivery === "pending" ? new DeferredDiagnostics(session).begin(target) : undefined;
+			script.lint = async () => [];
+			const refresh = await new LspTool(session).execute("clean-refresh", { action: "diagnostics", file: target });
+			expect(refresh.content).toEqual([{ type: "text", text: "OK" }]);
+			expect(queued[0]?.isStale()).toBe(true);
+			fixing?.onDeferredDiagnostics(await report());
+			expect(queued).toHaveLength(1);
+
+			script.lint = async () => [REPORTED_ERROR];
+			new DeferredDiagnostics(session).begin(target).onDeferredDiagnostics(await report());
+			expect(queued).toHaveLength(2);
+			expect(queued[1]?.messages).toEqual([messageOf(REPORTED_ERROR)]);
+			expect(queued[1]?.isStale()).toBe(false);
+		},
+	);
+
+	it("does not announce again a finding an explicit refresh showed", async () => {
+		const target = path.join(tempDir.path(), "shown.ts");
+		await Bun.write(target, "export const value = missing;\n");
+		const script = { lint: async (): Promise<Diagnostic[]> => [REPORTED_ERROR] };
+		const servers: Array<[string, ServerConfig]> = [["test", scriptedLinter("shown", script)]];
+		useServers(servers);
+		const queued: DeferredDiagnosticsEntry[] = [];
+		const session = versionedSession(tempDir.path(), queued);
+		const refresh = await new LspTool(session).execute("explicit-finding", { action: "diagnostics", file: target });
+		expect(refresh.content).toEqual([
+			{ type: "text", text: expect.stringContaining(`[error] ${REPORTED_ERROR.message}`) },
+		]);
+
+		// The next write keeps that finding and adds another: only the new one reaches the model.
+		script.lint = async () => [REPORTED_ERROR, ADDED_ERROR];
+		const next = await getDiagnosticsForFile(target, tempDir.path(), servers);
+		new DeferredDiagnostics(session).begin(target).onDeferredDiagnostics(next!);
+		expect(queued.map(entry => entry.messages)).toEqual([[`shown.ts:1:1 [error] ${ADDED_ERROR.message}`]]);
+	});
+
+	it("records which server reported each finding an explicit refresh showed", async () => {
+		const target = path.join(tempDir.path(), "provenance.ts");
+		await Bun.write(target, "export const value = 1;\n");
+		const finding = (message: string, line: number, severity: DiagnosticSeverity): Diagnostic => ({
+			message,
+			severity,
+			range: { start: { line, character: 0 }, end: { line, character: 1 } },
+		});
+		const shared = finding("shared", 4, 2);
+		const firstOnly = finding("first only", 9, 1);
+		const secondOnly = finding("second only", 1, 1);
+		const first = { lint: async (): Promise<Diagnostic[]> => [shared, firstOnly] };
+		const second = { lint: async (): Promise<Diagnostic[]> => [shared, secondOnly] };
+		const servers: Array<[string, ServerConfig]> = [
+			["first", scriptedLinter("first", first)],
+			["second", scriptedLinter("second", second)],
+		];
+		useServers(servers);
+		const queued: DeferredDiagnosticsEntry[] = [];
+		const session = versionedSession(tempDir.path(), queued);
+		// The refresh keeps "shared" from the first server's report and sorts "second only" first.
+		const refresh = await new LspTool(session).execute("provenance", { action: "diagnostics", file: target });
+		expect(refresh.details?.success).toBe(true);
+		const deliver = async () => {
+			const report = await getDiagnosticsForFile(target, tempDir.path(), servers);
+			new DeferredDiagnostics(session).begin(target).onDeferredDiagnostics(report!);
+		};
+
+		// "first" fails and "second" verifies its own finding gone: only that finding leaves the ledger.
+		first.lint = async () => {
+			throw new Error("first crashed");
+		};
+		second.lint = async () => [];
+		await deliver();
+		first.lint = async () => [shared, firstOnly];
+		second.lint = async () => [shared, secondOnly];
+		await deliver();
+		expect(queued.map(entry => entry.messages)).toEqual([[], ["provenance.ts:2:1 [error] second only"]]);
+	});
+
+	it("records the later of two overlapping explicit refreshes, so an error it no longer showed is announced", async () => {
+		const { target, script, session, queued, report, messageOf } = await errorReported("overlap");
+		// Two explicit refreshes of the unchanged file start at the same version. Between their scans
+		// a dependency changes: the first to finish still sees the error, the second does not.
+		const scans = [Promise.withResolvers<Diagnostic[]>(), Promise.withResolvers<Diagnostic[]>()];
+		const started = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+		let scan = 0;
+		script.lint = () => {
+			const index = scan++;
+			started[index]!.resolve();
+			return scans[index]!.promise;
+		};
+		const tool = new LspTool(session);
+		const first = tool.execute("first-refresh", { action: "diagnostics", file: target });
+		await started[0]!.promise;
+		const second = tool.execute("second-refresh", { action: "diagnostics", file: target });
+		await started[1]!.promise;
+		scans[0]!.resolve([REPORTED_ERROR]);
+		expect((await first).content).toEqual([
+			{ type: "text", text: expect.stringContaining(`[error] ${REPORTED_ERROR.message}`) },
+		]);
+		scans[1]!.resolve([]);
+		expect((await second).content).toEqual([{ type: "text", text: "OK" }]);
+
+		// A write reintroduces the error the model last saw as gone.
+		script.lint = async () => [REPORTED_ERROR];
+		new DeferredDiagnostics(session).begin(target).onDeferredDiagnostics(await report());
+		expect(queued).toHaveLength(2);
+		expect(queued[1]?.messages).toEqual([messageOf(REPORTED_ERROR)]);
+		expect(queued[1]?.isStale()).toBe(false);
+	});
+
+	it("keeps the ledger and a newer write's report when that write began during the explicit refresh", async () => {
+		const { target, script, session, queued, report, messageOf } = await errorReported("moved-version");
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<Diagnostic[]>();
+		script.lint = () => {
+			entered.resolve();
+			return release.promise;
+		};
+		const refresh = new LspTool(session).execute("overtaken-refresh", { action: "diagnostics", file: target });
+		await entered.promise;
+		const newer = new DeferredDiagnostics(session).begin(target);
+		release.resolve([]);
+		expect((await refresh).content).toEqual([{ type: "text", text: "OK" }]);
+
+		script.lint = async () => [REPORTED_ERROR, ADDED_ERROR];
+		newer.onDeferredDiagnostics(await report());
+		expect(queued).toHaveLength(2);
+		expect(queued[1]?.messages).toEqual([messageOf(ADDED_ERROR)]);
+		expect(queued[1]?.isStale()).toBe(false);
+	});
+
+	it("keeps the ledger and pending automatic work when a server fails the explicit refresh", async () => {
+		await initTheme();
+		const failing = scriptedLinter("failing-guard", {
+			lint: async () => {
+				throw new Error("Biome diagnostics cancelled: request cancelled");
+			},
+		});
+		const { target, script, session, queued, report, messageOf } = await errorReported("failed-guard", [
+			["failing", failing],
+		]);
+		const pending = new DeferredDiagnostics(session).begin(target);
+		script.lint = async () => [];
+		const refresh = await new LspTool(session).execute("failed-guard", { action: "diagnostics", file: target });
+		expect(refresh.content).toEqual([{ type: "text", text: expect.stringContaining("some servers failed") }]);
+
+		script.lint = async () => [REPORTED_ERROR, ADDED_ERROR];
+		pending.onDeferredDiagnostics(await report());
+		expect(queued).toHaveLength(2);
+		expect(queued[1]?.messages).toEqual([messageOf(ADDED_ERROR)]);
+		expect(queued[1]?.isStale()).toBe(false);
+	});
+
+	it("keeps the ledger and pending automatic work when a server sends the explicit refresh no report", async () => {
+		await initTheme();
+		const { target, script, session, queued, report, messageOf } = await errorReported("unreported-guard", [
+			["silent", TEST_SERVER],
+		]);
+		vi.spyOn(lspClient, "getOrCreateClient").mockResolvedValue(createClient(tempDir.path(), TEST_SERVER));
+		// The server never publishes for the target; virtual time runs out its wait at once.
+		vi.spyOn(lspClient, "refreshFile").mockResolvedValue();
+		installVirtualTime(new VirtualClock(Date.now()));
+		const pending = new DeferredDiagnostics(session).begin(target);
+		script.lint = async () => [];
+		const refresh = await new LspTool(session).execute("unreported-guard", { action: "diagnostics", file: target });
+		expect(refresh.content).toEqual([
+			{ type: "text", text: expect.stringContaining("no diagnostics report yet from silent") },
+		]);
+
+		script.lint = async () => [REPORTED_ERROR, ADDED_ERROR];
+		pending.onDeferredDiagnostics(await report());
+		expect(queued).toHaveLength(2);
+		expect(queued[1]?.messages).toEqual([messageOf(ADDED_ERROR)]);
+		expect(queued[1]?.isStale()).toBe(false);
+	});
 
 	it("keeps an older automatic report valid when explicit diagnostics fail", async () => {
 		await initTheme();

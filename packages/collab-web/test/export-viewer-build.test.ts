@@ -24,6 +24,91 @@ beforeAll(async () => {
 
 afterAll(() => temp[Symbol.dispose]());
 
+/**
+ * Run the built viewer over an export page of `entries` (the last one is the leaf) in a
+ * lightweight DOM. React's scheduled work runs only when the caller calls `flushWork`.
+ */
+function runViewer(entries: ReadonlyArray<Record<string, unknown> & { id: string }>) {
+	const { document, window } = parseHTML(
+		'<html><head><style id="custom-theme">:root { --accent: red; }</style></head><body><p id="viewer-status">Loading viewer…</p><script id="session-data"></script></body></html>',
+	);
+	const sessionData = document.getElementById("session-data");
+	if (!sessionData) throw new Error("Missing test session data");
+	sessionData.textContent = Buffer.from(
+		JSON.stringify({
+			header: {
+				type: "session",
+				version: 3,
+				id: "shared-runtime",
+				timestamp: "2026-01-01T00:00:00Z",
+				cwd: "/tmp",
+			},
+			leafId: entries.at(-1)?.id,
+			entries,
+		}),
+	).toBase64();
+	Object.defineProperty(window, "location", { value: new URL("https://example.test/export.html") });
+	const matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+	Object.defineProperty(window, "matchMedia", { value: matchMedia });
+
+	const parsers: Marked[] = [];
+	class SharedMarked extends Marked {
+		constructor(...extensions: MarkedExtension[]) {
+			super(...extensions);
+			parsers.push(this);
+		}
+	}
+	const highlighted: string[] = [];
+	const hljs = {
+		getLanguage: () => true,
+		highlight(code: string) {
+			highlighted.push(code);
+			return { value: `<span class="shared-highlight">${code}</span>` };
+		},
+		highlightAuto(code: string) {
+			return this.highlight(code);
+		},
+	};
+	const elements = new Map<string, typeof HTMLElement>();
+	const scheduled: Array<() => void> = [];
+	const flushWork = () => {
+		while (scheduled.length > 0) scheduled.shift()?.();
+	};
+	const context = createContext({
+		window,
+		document,
+		HTMLElement: class extends HTMLElement {
+			constructor() {
+				super("omp-tool-view", document);
+			}
+		},
+		customElements: {
+			get: (name: string) => elements.get(name),
+			define: (name: string, element: typeof HTMLElement) => elements.set(name, element),
+		},
+		ompMarkdown: { Marked: SharedMarked },
+		hljs,
+		URL,
+		URLSearchParams,
+		TextDecoder,
+		Uint8Array,
+		atob,
+		navigator: window.navigator,
+		localStorage: { getItem: () => null, setItem() {} },
+		matchMedia,
+		getComputedStyle: (element: HTMLElement) => element.style,
+		// Drive React's scheduled work explicitly; ignore transcript layout-only scroll timers.
+		setImmediate: (callback: () => void) => scheduled.push(callback),
+		setTimeout: () => 0,
+		clearTimeout() {},
+		queueMicrotask: (callback: () => void) => scheduled.push(callback),
+		performance,
+		console,
+	});
+	runInContext(bytes.toString("utf8"), context);
+	return { document, context, parsers, SharedMarked, highlighted, flushWork };
+}
+
 describe("hosted export viewer build", () => {
 	it("hashes the exact uploaded bytes and removes only obsolete viewer files", async () => {
 		const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
@@ -114,96 +199,20 @@ describe("hosted export viewer build", () => {
 	});
 
 	it("shares dependencies with real tool cards without leaking their math configuration into the transcript", () => {
-		const { document, window } = parseHTML(
-			'<html><head><style id="custom-theme">:root { --accent: red; }</style></head><body><p id="viewer-status">Loading viewer…</p><script id="session-data"></script></body></html>',
-		);
-		const sessionData = document.getElementById("session-data");
-		if (!sessionData) throw new Error("Missing test session data");
-		sessionData.textContent = Buffer.from(
-			JSON.stringify({
-				header: {
-					type: "session",
-					version: 3,
-					id: "shared-runtime",
-					timestamp: "2026-01-01T00:00:00Z",
-					cwd: "/tmp",
+		const { document, context, parsers, SharedMarked, highlighted, flushWork } = runViewer([
+			{
+				type: "message",
+				id: "assistant-1",
+				parentId: null,
+				timestamp: "2026-01-01T00:00:01Z",
+				message: {
+					role: "assistant",
+					content: [{ type: "text", text: "$x^2$\n\n```js\nconst transcriptCode = 1;\n```" }],
+					stopReason: "stop",
+					timestamp: 1,
 				},
-				leafId: "assistant-1",
-				entries: [
-					{
-						type: "message",
-						id: "assistant-1",
-						parentId: null,
-						timestamp: "2026-01-01T00:00:01Z",
-						message: {
-							role: "assistant",
-							content: [{ type: "text", text: "$x^2$\n\n```js\nconst transcriptCode = 1;\n```" }],
-							stopReason: "stop",
-							timestamp: 1,
-						},
-					},
-				],
-			}),
-		).toBase64();
-		Object.defineProperty(window, "location", { value: new URL("https://example.test/export.html") });
-		const matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
-		Object.defineProperty(window, "matchMedia", { value: matchMedia });
-
-		const parsers: Marked[] = [];
-		class SharedMarked extends Marked {
-			constructor(...extensions: MarkedExtension[]) {
-				super(...extensions);
-				parsers.push(this);
-			}
-		}
-		const highlighted: string[] = [];
-		const hljs = {
-			getLanguage: () => true,
-			highlight(code: string) {
-				highlighted.push(code);
-				return { value: `<span class="shared-highlight">${code}</span>` };
 			},
-			highlightAuto(code: string) {
-				return this.highlight(code);
-			},
-		};
-		const elements = new Map<string, typeof HTMLElement>();
-		const scheduled: Array<() => void> = [];
-		const flushWork = () => {
-			while (scheduled.length > 0) scheduled.shift()?.();
-		};
-		const context = createContext({
-			window,
-			document,
-			HTMLElement: class extends HTMLElement {
-				constructor() {
-					super("omp-tool-view", document);
-				}
-			},
-			customElements: {
-				get: (name: string) => elements.get(name),
-				define: (name: string, element: typeof HTMLElement) => elements.set(name, element),
-			},
-			ompMarkdown: { Marked: SharedMarked },
-			hljs,
-			URL,
-			URLSearchParams,
-			TextDecoder,
-			Uint8Array,
-			atob,
-			navigator: window.navigator,
-			localStorage: { getItem: () => null, setItem() {} },
-			matchMedia,
-			getComputedStyle: (element: HTMLElement) => element.style,
-			// Drive React's scheduled work explicitly; ignore transcript layout-only scroll timers.
-			setImmediate: (callback: () => void) => scheduled.push(callback),
-			setTimeout: () => 0,
-			clearTimeout() {},
-			queueMicrotask: (callback: () => void) => scheduled.push(callback),
-			performance,
-			console,
-		});
-		runInContext(bytes.toString("utf8"), context);
+		]);
 		expect(
 			document.getElementById("viewer-status"),
 			document.getElementById("viewer-status")?.textContent ?? "",
@@ -257,5 +266,52 @@ describe("hosted export viewer build", () => {
 			runInContext("tool.remove(); tool.disconnectedCallback();", context);
 			flushWork();
 		}
+	});
+
+	it("shortens home paths in the display of late diagnostics messages and of no other message", () => {
+		const late = [
+			"Late LSP diagnostics arrived after the edit returned:",
+			"/home/alice/project/src/a.ts — diagnostics incomplete: biome: Biome executable not found for /home/alice/project: biome",
+		].join("\n");
+		const { document } = runViewer([
+			{
+				type: "custom_message",
+				id: "late-diagnostics",
+				parentId: null,
+				timestamp: "2026-01-01T00:00:01Z",
+				customType: "lsp-late-diagnostic",
+				content: late,
+				display: true,
+			},
+			{
+				type: "custom_message",
+				id: "other-notice",
+				parentId: "late-diagnostics",
+				timestamp: "2026-01-01T00:00:02Z",
+				customType: "other-notice",
+				content: "Saved /home/alice/notes.md",
+				display: true,
+			},
+		]);
+
+		const [lateMessage, otherMessage] = Array.from(
+			document.querySelectorAll(".hook-message"),
+			node => node.textContent,
+		);
+		expect(lateMessage).toContain(
+			"~/project/src/a.ts — diagnostics incomplete: biome: Biome executable not found for ~/project: biome",
+		);
+		expect(lateMessage).not.toContain("/home/alice");
+		expect(otherMessage).toContain("Saved /home/alice/notes.md");
+		// The session tree previews each message's text.
+		const [lateRow, otherRow] = Array.from(
+			document.querySelectorAll(".tree-node .tree-content"),
+			node => node.textContent,
+		);
+		expect(lateRow).toContain(
+			"[lsp-late-diagnostic]: Late LSP diagnostics arrived after the edit returned: ~/project/src/a.ts",
+		);
+		expect(lateRow).not.toContain("/home/alice");
+		expect(otherRow).toContain("[other-notice]: Saved /home/alice/notes.md");
 	});
 });

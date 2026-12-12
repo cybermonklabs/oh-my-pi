@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- LSP diagnostics cards, write and edit diagnostic summaries, and late diagnostics messages show home directories as `~`, including in server failure reasons, in collab sessions and HTML exports
+
 ## [18.18.3] - 2026-11-09
 
 ### Changed

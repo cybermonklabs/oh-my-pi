@@ -3,7 +3,7 @@ import type { ReactNode } from "react";
 import type { Tone } from "../parts";
 import { Badge, InvalidArg, Kv, KvGrid, Output, PathText, ResultText, Row } from "../parts";
 import type { ToolRenderer, ToolRenderProps } from "../types";
-import { detailsRecord, normalizeWs, num, resultTextOf, str, truncate } from "../util";
+import { detailsRecord, normalizeWs, num, resultTextOf, shortenEmbeddedPaths, str, truncate } from "../util";
 
 /** `file:line:col [severity] message` — the diagnostics line format the tool emits. */
 const DIAG_RE = /^(.*):(\d+):(\d+)\s+\[(\w+)\]\s*(.*)$/;
@@ -174,6 +174,9 @@ function Body({ args, result }: ToolRenderProps): ReactNode {
 		diags.length === 0 && text && ((action != null && LOCATION_ACTIONS[action]) || /\d+\s+reference\(s\)/.test(text))
 			? parseLocations(text)
 			: [];
+	// Diagnostics without findings print server failure reasons, which can embed home paths.
+	const diagnosticsText =
+		action === "diagnostics" && diags.length === 0 ? shortenEmbeddedPaths(resultTextOf(result).trim()) : "";
 
 	return (
 		<>
@@ -202,6 +205,8 @@ function Body({ args, result }: ToolRenderProps): ReactNode {
 				<DiagnosticRows text={text} rows={diags} />
 			) : locs.length > 0 ? (
 				<LocationRows text={text} rows={locs} />
+			) : diagnosticsText ? (
+				<Output text={diagnosticsText} maxLines={12} error={result?.isError === true} />
 			) : (
 				<ResultText result={result} maxLines={12} />
 			)}

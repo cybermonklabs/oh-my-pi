@@ -7,6 +7,8 @@ import { cfgLspDiagnosticsDeduplicate } from "./settings";
 interface DeferredState {
 	pending: Map<string, AbortController>;
 	versions: Map<string, number>;
+	/** Per path, the highest mutation version whose automatic work a verified explicit refresh superseded. */
+	superseded: Map<string, number>;
 	disposed: boolean;
 	generation: number;
 }
@@ -31,13 +33,39 @@ export function disposeDeferredDiagnostics(session: ToolSession): void {
 	cancelDeferredDiagnostics(session);
 }
 
+/** The mutation version of `path` that delivery checks automatic reports against. */
+export function deferredDiagnosticsVersion(session: ToolSession, path: string): number {
+	return session.getFileMutationVersion?.(path) ?? states.get(session)?.versions.get(path) ?? 0;
+}
+
+/**
+ * Record a fully verified explicit refresh of `path`. `startVersion` is
+ * {@link deferredDiagnosticsVersion} before the refresh began, and `verified` is the report it
+ * showed. The ledger takes that report, and automatic work registered up to `startVersion` becomes
+ * stale. A write since then may report newer state, so a moved version changes nothing. The
+ * mutation version itself does not move: an overlapping explicit refresh of the unchanged file
+ * still records the report it shows.
+ */
+export function supersedeDeferredDiagnostics(
+	session: ToolSession,
+	path: string,
+	startVersion: number,
+	verified: FileDiagnosticsResult,
+): void {
+	if (deferredDiagnosticsVersion(session, path) !== startVersion) return;
+	if (cfgLspDiagnosticsDeduplicate.get(session.settings)) getDiagnosticsLedger(session).reduce(path, verified);
+	const state = states.get(session);
+	if (!state) return;
+	state.superseded.set(path, Math.max(state.superseded.get(path) ?? 0, startVersion));
+}
+
 export class DeferredDiagnostics {
 	readonly #state: DeferredState;
 
 	constructor(private readonly session: ToolSession) {
 		let state = states.get(session);
 		if (!state) {
-			state = { pending: new Map(), versions: new Map(), disposed: false, generation: 0 };
+			state = { pending: new Map(), versions: new Map(), superseded: new Map(), disposed: false, generation: 0 };
 			states.set(session, state);
 			session.registerDisposeCallback?.(() => disposeDeferredDiagnostics(session));
 			session.registerSessionChangeCallback?.(() => cancelDeferredDiagnostics(session));
@@ -87,10 +115,11 @@ export class DeferredDiagnostics {
 	}
 
 	#isStale(path: string, mutationVersion: number, generation: number): boolean {
-		return this.#state.disposed || this.#state.generation !== generation || this.#version(path) !== mutationVersion;
-	}
-
-	#version(path: string): number {
-		return this.session.getFileMutationVersion?.(path) ?? this.#state.versions.get(path) ?? 0;
+		return (
+			this.#state.disposed ||
+			this.#state.generation !== generation ||
+			deferredDiagnosticsVersion(this.session, path) !== mutationVersion ||
+			mutationVersion <= (this.#state.superseded.get(path) ?? 0)
+		);
 	}
 }

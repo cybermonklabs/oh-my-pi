@@ -4,7 +4,7 @@ import type { ReactNode } from "react";
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ActiveTool, ConnectionPhase } from "../../lib/client";
 import { fmtTokens } from "../../lib/format";
-import type { ToolRenderHost } from "../../tool-render";
+import { shortenEmbeddedPaths, type ToolRenderHost } from "../../tool-render";
 import { Markdown, StreamingMarkdown } from "./Markdown";
 import { ToolCard } from "./ToolCard";
 import "./transcript.css";
@@ -21,6 +21,9 @@ export interface TranscriptProps {
 	/** Main connection phase; absent for the agent drawer's compact transcript. */
 	phase?: ConnectionPhase;
 }
+
+/** customType of the host's late LSP diagnostics message, whose summaries name files by absolute path. */
+const LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE = "lsp-late-diagnostic";
 
 interface ScrollGeometry {
 	scrollTop: number;
@@ -101,6 +104,14 @@ function MsgContent({ content }: { content: string | readonly (TextContent | Ima
 			})}
 		</>
 	);
+}
+
+/** Message content with home directories shortened in its text, for display only. */
+function shortenContentPaths(
+	content: string | readonly (TextContent | ImageContent)[],
+): string | readonly (TextContent | ImageContent)[] {
+	if (typeof content === "string") return shortenEmbeddedPaths(content);
+	return content.map(block => (block.type === "text" ? { ...block, text: shortenEmbeddedPaths(block.text) } : block));
 }
 
 function AssistantBody({
@@ -226,7 +237,13 @@ const EntryRow = memo(function EntryRow({ entry, results, active, host }: EntryR
 				<Row kind="custom" gutter="" title={entry.timestamp}>
 					<div className="tr-custom">
 						<span className="tr-chip">{entry.customType}</span>
-						<MsgContent content={entry.content} />
+						<MsgContent
+							content={
+								entry.customType === LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE
+									? shortenContentPaths(entry.content)
+									: entry.content
+							}
+						/>
 					</div>
 				</Row>
 			);

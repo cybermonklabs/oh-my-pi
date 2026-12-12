@@ -240,3 +240,88 @@ describe("ToolView ask renderer", () => {
 		expect(html).toContain("at least one named control");
 	});
 });
+
+describe("ToolView diagnostic home paths", () => {
+	const reason = "biome: Biome executable not found for /home/alice/project: biome";
+	const shortened = "biome: Biome executable not found for ~/project: biome";
+	const summary = `diagnostics incomplete: ${reason}`;
+	// File contents written with the diagnostics keep their paths: only diagnostic text is shortened.
+	const written = 'export const root = "/home/alice/project";';
+	const writtenHtml = "export const root = &quot;/home/alice/project&quot;;";
+
+	it("shortens a failure-only diagnostics result and keeps its error styling", () => {
+		const html = renderToStaticMarkup(
+			<ToolView
+				name="lsp"
+				defaultOpen
+				args={{ action: "diagnostics", file: "src/a.ts" }}
+				result={{
+					content: [{ type: "text", text: `✘ src/a.ts: all language servers failed (${reason})` }],
+					details: { action: "diagnostics", serverName: "biome", success: false },
+					isError: true,
+				}}
+			/>,
+		);
+
+		expect(html).toContain(`tv-pre--error">✘ src/a.ts: all language servers failed (${shortened})</pre>`);
+		expect(html).not.toContain("/home/alice");
+	});
+
+	it("shortens a clean server's result beside a failed server", () => {
+		const html = renderToStaticMarkup(
+			<ToolView
+				name="lsp"
+				defaultOpen
+				args={{ action: "diagnostics", file: "src/a.ts" }}
+				result={{
+					content: [{ type: "text", text: `⚠ src/a.ts: some servers failed (${reason})` }],
+					details: { action: "diagnostics", serverName: "tsserver, biome", success: true },
+				}}
+			/>,
+		);
+
+		expect(html).toContain(`⚠ src/a.ts: some servers failed (${shortened})`);
+		expect(html).not.toContain("/home/alice");
+		expect(html).not.toContain("tv-pre--error");
+	});
+
+	it("shortens the write card's diagnostics summary", () => {
+		const html = renderToStaticMarkup(
+			<ToolView
+				name="write"
+				defaultOpen
+				args={{ path: "src/a.ts", content: written }}
+				result={{
+					content: [{ type: "text", text: "Successfully wrote 1 lines to src/a.ts" }],
+					details: { diagnostics: { server: "biome", messages: [], summary, errored: false } },
+				}}
+			/>,
+		);
+
+		expect(html).toContain(`diagnostics incomplete: ${shortened}`);
+		expect(html).not.toContain(`not found for /home/alice`);
+		expect(html).toContain(writtenHtml);
+	});
+
+	it("shortens the edit card's diagnostics summary", () => {
+		const html = renderToStaticMarkup(
+			<ToolView
+				name="edit"
+				defaultOpen
+				args={{ path: "src/a.ts" }}
+				result={{
+					content: [{ type: "text", text: "Updated src/a.ts" }],
+					details: {
+						path: "src/a.ts",
+						diff: `+1 ${written}`,
+						diagnostics: { summary, messages: [], errored: false },
+					},
+				}}
+			/>,
+		);
+
+		expect(html).toContain(`tv-note--warn">diagnostics incomplete: ${shortened}`);
+		expect(html).not.toContain(`not found for /home/alice`);
+		expect(html).toContain(writtenHtml);
+	});
+});
