@@ -32,7 +32,14 @@ import {
 	withoutCacheControl,
 } from "./helpers/anthropic-gateway";
 import { asGlobalFetch } from "./helpers/fetch-mock";
-import { assistant, deterministic, FIXED_NOW, REOPEN_IDS, user } from "./session/resume-tail-fixture";
+import {
+	assistant,
+	deterministic,
+	FIXED_NOW,
+	REOPEN_IDS,
+	user,
+	withoutResumeRecords,
+} from "./session/resume-tail-fixture";
 
 /** The Hindsight server the settings name; the `fetch` spy answers it, so no request leaves the process. */
 const HINDSIGHT_URL = "http://127.0.0.1:1";
@@ -265,11 +272,9 @@ describe("a held settings change across a restart, under Hindsight with mental m
 				const reset = deterministic(REOPEN_IDS);
 				try {
 					if (cache === "expired") setSystemTime(new Date(FIXED_NOW + 60 * 60_000 + 1));
-					await Bun.write(seed.file, seed.bytes);
+					await Bun.write(seed.file, full ? withoutResumeRecords(seed.bytes) : seed.bytes);
 					const storage = new FileSessionStorage();
 					const manager = await SessionManager.open(seed.file, dir.path(), storage, { suppressBreadcrumb: true });
-					// The reference must restore in its constructor, not load history after constructing AgentSession.
-					if (full) await manager.loadHistory();
 					expect(manager.isHistoryLoaded()).toBe(full);
 					const line = manager.readReducer(promptRecordsReducer, { record: seed.digest }).storedPromptRecord?.line;
 					if (!line) throw new Error("Expected S's pre-cut physical prompt range");
