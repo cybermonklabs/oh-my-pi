@@ -129,7 +129,9 @@ export async function acquireBrowser(kind: BrowserKind, opts: AcquireBrowserOpti
 			if ("client" in existing) return existing;
 			if ("tern" in existing ? existing.tern.connected : existing.browser.connected) return existing;
 			browsers.delete(key);
-			await disposeBrowserHandle(existing, { kill: false });
+			// A surviving holder may still own this handle after its connection drops.
+			// The last release disposes it, including its shared-browser lease.
+			if (existing.refCount === 0) await disposeBrowserHandle(existing, { kill: false });
 			continue;
 		}
 		// Short-circuit before launching: the tool wrapper's `untilAborted` only

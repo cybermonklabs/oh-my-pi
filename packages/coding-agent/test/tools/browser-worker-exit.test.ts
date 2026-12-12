@@ -1,8 +1,12 @@
 import { afterAll, describe, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import * as toolBridge from "@oh-my-pi/pi-coding-agent/eval/js/tool-bridge";
+import * as brokerClients from "@oh-my-pi/pi-coding-agent/launch/client";
+import { daemonRuntimeDir } from "@oh-my-pi/pi-coding-agent/launch/paths";
 import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
 import {
 	getTab,
@@ -13,10 +17,14 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { WorkerInbound } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-protocol";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
+import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
+import * as utils from "@oh-my-pi/pi-utils";
 import { rejectionOf } from "../helpers/rejection";
+import { expectOwnBroker, startBroker } from "../launch/helpers";
 import { chromiumAvailable } from "./chromium-probe";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
+const DISCONNECTED_OWNER_TEST = "keeps a live tab usable after its supervisor disconnects and a replacement tab closes";
 const session: ToolSession = {
 	cwd: process.cwd(),
 	hasUI: false,
@@ -144,6 +152,139 @@ afterAll(async () => {
 });
 
 describe.skipIf(!CHROMIUM_AVAILABLE)("browser tab worker exit", () => {
+	it(
+		DISCONNECTED_OWNER_TEST,
+		async () => {
+			if (process.env.OMP_TEST_BROWSER_OWNER_PROBE !== "1") {
+				// Headless registry keys are process-global, not cwd-scoped. Other files and this
+				// suite's earlier tabs must not supply a handle or an extra lease to this case.
+				const childDeadlineMs = 80_000;
+				const child = Bun.spawn(
+					[process.execPath, "test", import.meta.path, "--test-name-pattern", DISCONNECTED_OWNER_TEST],
+					{
+						cwd: path.resolve(import.meta.dir, "../.."),
+						env: { ...process.env, OMP_TEST_BROWSER_OWNER_PROBE: "1" },
+						stdin: "ignore",
+						stdout: "pipe",
+						stderr: "pipe",
+						detached: true,
+						timeout: childDeadlineMs,
+						killSignal: "SIGKILL",
+					},
+				);
+				const captured = Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]).then(
+					([stdout, stderr]) => `${stdout}\n${stderr}`,
+				);
+				let exitCode: number;
+				try {
+					exitCode = await child.exited;
+				} finally {
+					try {
+						// Only this detached child's process group, including any descendants retaining its pipes.
+						process.kill(-child.pid, "SIGKILL");
+					} catch {
+						// The group is already empty.
+					}
+					await child.exited;
+				}
+				// Use real time to bound inherited OS pipes; fake timers cannot make descendants close them.
+				const output = await Promise.race([
+					captured,
+					Bun.sleep(5_000).then(() => "<the test process's output stayed open>"),
+				]);
+				if (child.signalCode === "SIGKILL")
+					throw new Error(`the test process was SIGKILLed (configured deadline ${childDeadlineMs} ms): ${output}`);
+				expect(exitCode, output).toBe(0);
+				// A child that skipped Chromium or matched no test is not consumer proof.
+				expect(output).toMatch(/^\s*1 pass$/m);
+				expect(output).toMatch(/^\s*0 fail$/m);
+				return;
+			}
+
+			using dir = utils.TempDir.createSync("@omp-browser-disconnected-owner-");
+			const project = path.join(dir.path(), "project");
+			await fs.mkdir(project);
+			const runtime = daemonRuntimeDir(project);
+			const client = await brokerClients.createDaemonBrokerClient(project);
+			const previousTitle = process.title;
+			const broker = await startBroker(client, project, runtime);
+			// Select the real shared-browser path without declaring this test file a CLI
+			// worker host. Chromium discovery, launch, CDP, and tab workers stay real.
+			const shared = spyOn(utils, "isCompiledBinary").mockReturnValue(true);
+			const route = spyOn(brokerClients, "daemonClientForProject").mockResolvedValue(client);
+			try {
+				await client.request({ op: "ping" });
+				await expectOwnBroker(runtime);
+				const nameA = "disconnected-owner-a";
+				const nameB = "disconnected-owner-b";
+				const readMarker = "return await tab.evaluate(() => document.body.dataset.mark);";
+				await open(nameA, "surviving tab");
+				await run(nameA, `await tab.evaluate(() => { document.body.dataset.mark = "kept"; });`);
+				expect(await run(nameA, readMarker)).toBe("kept");
+				const a = getTab(nameA);
+				if (a?.backend !== "worker" || !a.browser.daemonLease) throw new Error("expected a shared worker tab");
+				const original = a.browser;
+				const worker = a.worker;
+				expect(worker.mode).toBe("worker");
+				const lease = a.browser.daemonLease;
+				const daemon = lease.daemon;
+				if (daemon.pid === undefined) throw new Error("expected a broker-owned Chromium process");
+				const browserProcess = Process.fromPid(daemon.pid);
+				if (!browserProcess) throw new Error("Chromium exited before the disconnect");
+
+				// Disconnect only the supervisor: A's worker keeps its own CDP connection.
+				original.browser.disconnect();
+				expect(original.browser.connected).toBe(false);
+				expect(await run(nameA, readMarker)).toBe("kept");
+				expect(a.worker).toBe(worker);
+
+				// A is never reopened or transferred to the new handle.
+				await open(nameB, "replacement handle");
+				const b = getTab(nameB);
+				if (b?.backend !== "worker" || !b.browser.daemonLease)
+					throw new Error("expected a second shared worker tab");
+				expect(b.browser).not.toBe(original);
+				expect(b.targetId).not.toBe(a.targetId);
+				expect(b.browser.wsEndpoint).toBe(original.wsEndpoint);
+				expect(b.browser.daemonLease.daemon.id).toBe(daemon.id);
+				expect(b.browser.daemonLease.daemon.startedAt).toBe(daemon.startedAt);
+				expect(b.browser.daemonLease.generation).toBe(lease.generation);
+				await prelude.invoke({ action: "close", name: nameB }, context);
+
+				// The real client sends unitLeases:true, so wait does not adopt a legacy
+				// keeper. Outwait the 3,000 ms idle policy and the broker's 2,000 ms stop
+				// budget, so a premature stop cannot pass while Chromium is still exiting.
+				const held = await client.request({ op: "wait", name: daemon.name, for: "exit", timeoutMs: 6_000 });
+				if (held.op !== "wait") throw new Error(`Unexpected ${held.op}`);
+				expect(held.timedOut, "A must keep Chromium alive after B closes").toBe(true);
+				expect(browserProcess.status()).toBe(ProcessStatus.Running);
+				expect(await run(nameA, readMarker)).toBe("kept");
+				expect(getTab(nameA)).toBe(a);
+				expect(a.browser).toBe(original);
+				expect(a.worker).toBe(worker);
+				expect(listTabs().map(tab => tab.name)).toEqual([nameA]);
+
+				await prelude.invoke({ action: "close", name: nameA }, context);
+				const exited = await client.request({ op: "wait", name: daemon.name, for: "exit", timeoutMs: 8_000 });
+				if (exited.op !== "wait") throw new Error(`Unexpected ${exited.op}`);
+				expect(exited.timedOut).toBe(false);
+				expect(exited.daemon.id).toBe(daemon.id);
+				expect(["exited", "failed"]).toContain(exited.daemon.state);
+				expect(await browserProcess.waitForExit({ timeoutMs: 2_000 })).toBe(true);
+			} finally {
+				await releaseAllTabs({ kill: false }).catch(() => undefined);
+				route.mockRestore();
+				shared.mockRestore();
+				await client.request({ op: "shutdown" }).catch(() => undefined);
+				client.close();
+				await broker.finished;
+				process.title = previousTitle;
+				await fs.rm(runtime, { recursive: true, force: true });
+			}
+		},
+		105_000,
+	);
+
 	it("fails the call at once and continues on the same page with a new worker", async () => {
 		const name = "worker-exit-reattach";
 		await open(name, "alive");

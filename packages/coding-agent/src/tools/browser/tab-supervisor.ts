@@ -1490,10 +1490,10 @@ async function releaseTabInner(tab: TabSession, name: string, opts: ReleaseTabOp
 		const scope = sharedScopeOf(tab.browser);
 		if (scope) {
 			if (targetCloseFailed) {
-				// The target outlived its close, so it is still open in the
+				// The target's close was not confirmed, so it may still be open in
 				// shared Chromium. Keep its durable ownership record — the only
 				// handle a later reap has on it — instead of forgetting a target
-				// that was never closed, and re-check the browser itself: a
+				// that may not be closed, and re-check the browser itself: a
 				// Chromium that stopped answering its CDP endpoint holds every
 				// unclosable target and must be replaced, not left to grow until
 				// the last omp client in the project exits.
