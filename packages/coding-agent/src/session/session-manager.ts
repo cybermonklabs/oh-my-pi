@@ -222,6 +222,7 @@ import { branchFactsReducer, sessionFactsReducer } from "./open-facts";
 import {
 	computeDefaultSessionDir,
 	hasPositiveMovedProjectEvidence,
+	materializeTerminalBreadcrumb,
 	readTerminalBreadcrumbEntry,
 	resolveManagedSessionRoot,
 	worktreeSessionDirs,
@@ -2413,9 +2414,9 @@ export class SessionManager {
 	#ownActivePatchTokens = new Set<PatchWriteToken>();
 	/**
 	 * The last breadcrumb this manager wrote marked a lazy fresh session whose
-	 * JSONL is not yet on disk. Cleared (and the crumb re-stamped non-fresh) once
-	 * the session materializes, so a materialized-then-deleted session still falls
-	 * back to the most-recent session instead of being treated as a fresh crumb.
+	 * JSONL is not yet on disk. Publication clears this state so a later external
+	 * deletion does not preserve the boundary. Delayed held confirmation only
+	 * re-stamps a still-matching fresh crumb, leaving later pointers alone.
 	 */
 	#breadcrumbFresh = false;
 	#sessionNameChangedCallbacks = new Set<() => void>();
@@ -2570,12 +2571,25 @@ export class SessionManager {
 	}
 
 	/**
-	 * Re-stamp a fresh-session breadcrumb as non-fresh once the session has
-	 * materialized on disk. A no-op unless the current breadcrumb is still fresh.
+	 * Re-stamp this manager's fresh-session breadcrumb as non-fresh once the
+	 * session has materialized on disk, preserving ordinary publication behavior.
 	 */
 	#materializeBreadcrumb(): void {
 		if (!this.#breadcrumbFresh || !this.#sessionFile) return;
 		this.#rememberBreadcrumb(this.#cwd, this.#sessionFile, false);
+	}
+
+	/**
+	 * Complete a sealed or held first publication without replacing a newer
+	 * terminal pointer. Local freshness ends even when that pointer moved on.
+	 */
+	#materializeOwnFreshBreadcrumb(): void {
+		if (!this.#breadcrumbFresh || !this.#sessionFile) return;
+		this.#breadcrumbFresh = false;
+		if (this.#suppressBreadcrumb) return;
+		materializeTerminalBreadcrumb(this.#cwd, this.#sessionFile, {
+			remoteStorage: !(this.#storage instanceof FileSessionStorage),
+		});
 	}
 
 	#clearDiskError(): void {
@@ -3887,10 +3901,11 @@ export class SessionManager {
 		this.#rewriteRequired = true;
 		this.#artifactManager = null;
 		this.#artifactManagerSessionFile = null;
+		// The unpublished boundary follows its sibling until that sibling's first publication is confirmed.
 		this.#pendingArtifactCopy = { sessionFile: to, done: copySessionArtifacts(from, to, this.#storage) };
 		sessionMoveOffs.set(path.resolve(from), { to: path.resolve(to), copied: this.#pendingArtifactCopy.done });
 		this.#movedOffFrom.add(path.resolve(from));
-		this.#rememberBreadcrumb(this.#cwd, to);
+		this.#rememberBreadcrumb(this.#cwd, to, this.#breadcrumbFresh);
 		this.#claimSession();
 		const notice: SessionPersistenceNotice = { reason, from, to };
 		this.#movedOffSessionIds.set(notice, previousSessionId);
@@ -4115,10 +4130,12 @@ export class SessionManager {
 	 * body, tolerating a write whose own acknowledgment failed but that
 	 * landed anyway: a readback matching the intended body still counts as
 	 * durable. Callers own serialization (the disk queue) and any
-	 * `#released`/epoch guard; this only writes and records the published
-	 * body through {@link #recordPublish}. The body is the whole file: the
-	 * entries before the newest compaction's cut of a session read from it on
-	 * are read first, and nothing moves off another writer's file before then.
+	 * `#released`/epoch guard; this records the published body through
+	 * {@link #recordPublish} and materializes its current-target breadcrumb,
+	 * preserving a newer terminal pointer when this manager is sealed.
+	 * The body is the whole file: the entries before the newest compaction's
+	 * cut of a session read from it on are read first, and nothing moves off
+	 * another writer's file before then.
 	 */
 	async #publishAuthoritativeBody(
 		sessionFile: string,
@@ -4199,6 +4216,10 @@ export class SessionManager {
 			}
 			if (refused) return;
 			this.#recordPublish(body.stamp, body.bytes, body.oversizedLines, target === this.#sessionFile, writeToken);
+			if (target === this.#sessionFile) {
+				if (this.#released) this.#materializeOwnFreshBreadcrumb();
+				else this.#materializeBreadcrumb();
+			}
 			published = true;
 		} finally {
 			this.#settleWholeWrite(writeToken, published);
@@ -5360,8 +5381,10 @@ export class SessionManager {
 	 * is captured before the task resolves. Skips (`skipped`) when the disk
 	 * epoch moved so callers skip current-marking updates; a body that landed
 	 * before that change still advances the durable byte record after
-	 * readback. A refusal it hands to the queued-conflict recovery is
-	 * `handedOver`, not thrown: the caller settles with that recovery.
+	 * readback. If seal overtook the reply, a confirmed current body also
+	 * clears its own fresh breadcrumb without replacing a newer pointer.
+	 * A refusal handed to queued-conflict recovery is `handedOver`, not
+	 * thrown: the caller settles with that recovery.
 	 */
 	async #runFencedAtomicRewrite(epoch: number, queuedRecovery: boolean): Promise<FencedRewriteOutcome> {
 		if (this.#released) return "skipped";
@@ -5443,6 +5466,14 @@ export class SessionManager {
 						try {
 							if (await this.#bodyMatchesStorage(sessionFile, body)) {
 								this.#recordPublish(body.stamp, body.bytes, body.oversizedLines, true, writeToken);
+								if (
+									this.#released &&
+									sessionFile === this.#sessionFile &&
+									this.#allEntriesHandedToStorage() &&
+									!this.#rewriteRequired
+								) {
+									this.#materializeOwnFreshBreadcrumb();
+								}
 								published = true;
 							}
 						} catch {
@@ -9115,6 +9146,7 @@ export class SessionManager {
 	#heldSent(body: SessionFileBody, writeToken: WholeWriteToken): void {
 		this.#clearDiskError();
 		this.#recordPublish(body.stamp, body.bytes, body.oversizedLines, true, writeToken);
+		this.#materializeOwnFreshBreadcrumb();
 		this.#unhold();
 	}
 

@@ -121,6 +121,7 @@
 
 ### Fixed
 
+- `--continue` no longer starts an empty conversation after a confirmed first save is externally deleted, reopens an older conversation after recovery cannot save a new session, or replaces a newer session's pointer when a sealed or held save finishes late.
 - `SqlSessionStorage` on PostgreSQL keeps its connection when a statement of an operation fails (a rename onto a taken path, say) on a connection where another client left a short `idle_in_transaction_session_timeout`: each transaction's settings now hold until the store's `ROLLBACK`, so the operation fails with its own error and the connection goes back to the pool instead of being ended by the server. Each writing transaction now uses one additional PostgreSQL transaction ID, beyond any IDs needed by existing nested work; read-only transactions still need none.
 - Tool results still sent after a native compaction across `/clear` are pruned when superseded or useless, including after a partial resume, without loading older history each turn.
 - Shared Chromium now stops shortly after its last browser consumer releases it, including failed attaches and cancelled opens, without closing browsers still held by another client.

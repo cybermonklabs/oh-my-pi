@@ -512,6 +512,26 @@ export function writeTerminalBreadcrumb(
 	}
 }
 
+/**
+ * Clear `fresh` only if this terminal still records the exact cwd and session
+ * file. A delayed sealed or held publication must not replace a later session's
+ * pointer or recreate a missing/unreadable breadcrumb. The synchronous check
+ * and write prevent in-process interleaving, not cross-process filesystem races.
+ */
+export function materializeTerminalBreadcrumb(cwd: string, sessionFile: string, scope?: CustomSessionFileScope): void {
+	const terminalId = getTerminalId();
+	if (!terminalId) return;
+
+	try {
+		const breadcrumbFile = path.join(getTerminalSessionsDir(), terminalId);
+		const current = parseTerminalBreadcrumb(fs.readFileSync(breadcrumbFile, "utf8"));
+		if (!current?.fresh || current.cwd !== cwd || current.sessionFile !== sessionFile) return;
+		writeTerminalBreadcrumb(cwd, sessionFile, false, scope);
+	} catch (err) {
+		if (!isEnoent(err)) logger.debug("Terminal breadcrumb materialization failed", { err });
+	}
+}
+
 export interface TerminalBreadcrumb {
 	cwd: string;
 	sessionFile: string;

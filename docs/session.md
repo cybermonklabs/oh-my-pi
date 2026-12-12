@@ -66,6 +66,12 @@ Terminal breadcrumb files are written under:
 
 Breadcrumb content begins with cwd and session file path. Optional extra lines are `fresh` and `cwdstat <device> <inode>`. A fresh breadcrumb preserves an initially created, lazy session whose JSONL file does not exist yet, preventing `continueRecent()` from reopening the previous session. Explicit `newSession()` boundaries materialize their header before returning, except the lazy successor created by `drop` (`/delete`). The directory identity permits automatic re-rooting after a same-filesystem project rename; a missing cwd alone is not move evidence. Writes are synchronous, ordered, and best-effort.
 
+Confirmed publication at the current session path clears `fresh`, including a terminal `close()` publication after `seal()`, a write whose failed acknowledgment is verified by readback, a first save committed before `seal()` but confirmed after it, and a later send of a transcript held after a refused close. A later external deletion therefore makes the breadcrumb stale.
+
+A sealed or held transcript's confirmed publication clears the manager's local freshness even if a newer session now owns the terminal. It only clears the recorded `fresh` marker when the breadcrumb still contains this manager's exact cwd and session-file strings and is still marked fresh. A newer pointer is preserved whether its transcript is already published or still lazy. Missing, unreadable, malformed, non-fresh, or different pointers are left untouched. This synchronous check and update prevents in-process interleaving; it is not a cross-process filesystem compare-and-swap. Ordinary unsealed publication keeps its existing breadcrumb behavior.
+
+Ownership recovery carries an unmaterialized fresh boundary to its sibling until publication is confirmed; a refused sibling write must not let `--continue` reopen an older conversation. Recovery from an already published session keeps its non-fresh behavior.
+
 ## File Format
 
 Session files are JSONL: one JSON object per line. Current files physically begin with a fixed-width, 256-byte `type: "title"` slot (including its newline), followed by the session header and then `SessionEntry` values. Legacy files may begin directly with the header. Loaders strip the physical slot and fold its current title/source into the logical header.
