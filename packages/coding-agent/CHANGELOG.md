@@ -156,7 +156,6 @@
 - Browser shutdown now ends the process group of a browser omp launched. Cleanup no longer kills a spawned app by pid after that app has exited.
 - Loading commands, prompts, rules, instructions, hooks and tools from a directory, `omp ttsr scan`, and the `find` tool searching a host directory no longer read a file through a symlink swapped in for it, or for a directory on its way, after the directory was listed: such a file is skipped with the warning, the `unreadable` count or the read failure an unreadable file gets. A file that was a symlink when the directory was listed still loads
 - Anthropic refusal fallback now uses an otherwise eligible non-target when no permitted credit target in the current fallback walk can serve, including when the credit expires during a credential probe. Unexpected credential lookup failures in the real fallback walk are reported without sending a request to a later model.
-- Context hooks allocate less memory when processing long conversations without changing their message isolation
 - Eval-state notices no longer reread compacted message bodies on each context rebuild
 - Stored system prompts before the current compaction can leave memory, and append-only ones are not reread on resume
 - Parked task subagents retain a spec digest and small revive cache instead of their whole spawn recipe and rendered peer roster. Warm revival reads the recipe and roster from the transcript, preserves process-local SDK schemas and per-model effort ceilings, and restores the run's settings writes over the live parent settings.

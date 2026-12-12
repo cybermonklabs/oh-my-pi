@@ -30,13 +30,7 @@ import { canonicalKeyId, type KeyId } from "../../config/keybindings/key-id";
 import { KeybindingsManager } from "../../config/keybindings/keybindings";
 import { KEYBINDINGS, type Keybinding } from "../../config/keybindings/app-keybindings";
 import { appApproveKeys, appFollowUpKeys } from "../../config/keybindings/matchers";
-import {
-	cloneContainersKeepingSymbolKeys,
-	deepEqualsAnyDepth,
-	isRecord,
-	logger,
-	structuredCloneDeep,
-} from "@oh-my-pi/pi-utils";
+import { deepEqualsAnyDepth, isRecord, jsonDeepEquals, logger, structuredCloneDeep } from "@oh-my-pi/pi-utils";
 import { refreshShellConfigCache } from "@oh-my-pi/pi-utils/procmgr";
 import { MAIN_AGENT_RULE_NAME } from "../../capability/rule";
 import type { ModelRegistry } from "../../config/model-registry";
@@ -504,6 +498,34 @@ async function awaitDeliveryTurn(ready: Promise<void>, deadline: number, signal?
 	} finally {
 		clearTimeout(timer);
 		signal?.removeEventListener("abort", onAbort);
+	}
+}
+
+/**
+ * Copies the enumerable symbol-keyed tags of `original` and of every object nested in it (a message's session entry
+ * id, a streamed tool call's parse state on its block) onto `clone`, its `structuredClone`, which drops them.
+ * `Bun.deepEquals` compares them: without them a clone a context hook leaves untouched reads as changed and goes out
+ * per-call. Binary data is skipped, and each object once (`visited`), as the clone shares what the original shares.
+ * The walk keeps its own stack: a tool call's arguments nest as deep as a transcript line holds, past where a
+ * recursive walk runs out of stack.
+ */
+function restoreSymbolTags(original: object, clone: object, visited: Set<object>): void {
+	const pending: Array<readonly [object, object]> = [[original, clone]];
+	for (let pair = pending.pop(); pair !== undefined; pair = pending.pop()) {
+		const [from, to] = pair;
+		if (visited.has(from)) continue;
+		visited.add(from);
+		for (const key of Object.getOwnPropertySymbols(from)) {
+			if (Object.prototype.propertyIsEnumerable.call(from, key)) {
+				Reflect.set(to, key, Reflect.get(from, key));
+			}
+		}
+		for (const key of Object.keys(from)) {
+			const value: unknown = Reflect.get(from, key);
+			const copy: unknown = Reflect.get(to, key);
+			if (typeof value !== "object" || value === null || typeof copy !== "object" || copy === null) continue;
+			if (!ArrayBuffer.isView(value)) pending.push([value, copy]);
+		}
 	}
 }
 
@@ -3052,18 +3074,24 @@ export class ExtensionRunner {
 
 		let currentMessages: AgentMessage[];
 		try {
-			// Copy string-keyed containers at any depth, sharing strings and keeping symbol-keyed tags by reference.
-			// A Map in a tool result's details stays one, and a hook's ordinary data writes stay out of history.
-			currentMessages = cloneContainersKeepingSymbolKeys(messages);
+			// As `structuredClone` copies (a Map in a tool result's details stays one), at any depth a
+			// transcript line holds: a tool call's arguments are any JSON.
+			currentMessages = structuredCloneDeep(messages);
 		} catch {
 			// Messages may contain non-cloneable objects (e.g. in ToolResultMessage.details
 			// or ProviderPayload). Fall back to a shallow array clone — extensions should
 			// return new message arrays rather than mutating in place.
 			currentMessages = [...messages];
 		}
+		const visited = new Set<object>();
 		for (let index = 0; index < currentMessages.length; index++) {
 			const message = currentMessages[index];
-			if (message) setContextHistoryIndex(message, index);
+			if (!message) continue;
+			// Restore the tags `structuredClone` dropped, nested blocks included, so an untouched clone compares
+			// equal to its original below.
+			const original = messages[index];
+			if (original && original !== message) restoreSymbolTags(original, message, visited);
+			setContextHistoryIndex(message, index);
 		}
 
 		for (const ext of this.extensions) {
@@ -3092,7 +3120,7 @@ export class ExtensionRunner {
 						const historyIndex = getContextHistoryIndex(previousMessage);
 						if (historyIndex === undefined) continue;
 						setContextHistoryIndex(message, historyIndex);
-						if (!deepEqualsAnyDepth(message, previousMessage)) clearContextHistoryIndex(message);
+						if (!jsonDeepEquals(message, previousMessage)) clearContextHistoryIndex(message);
 					}
 					// Dropped after pairing, so a dropped entry does not shift later ones off their history slot.
 					currentMessages = dropMalformedContextMessages(nextMessages, count =>
@@ -3110,7 +3138,7 @@ export class ExtensionRunner {
 			const historyIndex = getContextHistoryIndex(message);
 			const historyMessage = historyIndex === undefined ? undefined : messages[historyIndex];
 			if (historyMessage && historyIndex !== undefined) setContextHistoryIndex(historyMessage, historyIndex);
-			const unchanged = historyMessage !== undefined && deepEqualsAnyDepth(message, historyMessage);
+			const unchanged = historyMessage !== undefined && jsonDeepEquals(message, historyMessage);
 			clearContextHistoryIndex(message);
 			if (historyMessage) clearContextHistoryIndex(historyMessage);
 			if (unchanged) {
