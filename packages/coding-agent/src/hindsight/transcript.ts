@@ -73,6 +73,46 @@ export function messageEntryAt(entries: readonly SessionEntry[], index: number):
 	return message ? { entryId: entry.id, message } : undefined;
 }
 
+/**
+ * Recovery leaves originals off-branch and appends copies under fresh ids. Retains read file
+ * order, so copies must share their origin's first position to avoid sending a message twice.
+ * A fork can hold only copies: its first copy then stands for the missing origin. Marker and
+ * pending-record ids use the same lookup, whether they name the origin or a copy.
+ * Only message origins are read because cold core-custom entries load other fields from storage.
+ */
+export class EntryOrigins {
+	#firstIndexes: Map<string, number> | undefined;
+
+	constructor(readonly entries: readonly SessionEntry[]) {}
+
+	/** Resolves both a message's origin id and its copy ids to the first held occurrence. */
+	indexOf(id: string): number {
+		return this.#indexes().get(id) ?? -1;
+	}
+
+	isRepeat(index: number): boolean {
+		const entry = this.entries[index];
+		return entry.type === "message" && entry.copyOf !== undefined && this.indexOf(entry.copyOf) < index;
+	}
+
+	#indexes(): Map<string, number> {
+		if (this.#firstIndexes) return this.#firstIndexes;
+		const indexes = new Map<string, number>();
+		for (let index = 0; index < this.entries.length; index++) {
+			const entry = this.entries[index];
+			if (entry.type === "message" && entry.copyOf !== undefined) {
+				const originIndex = indexes.get(entry.copyOf) ?? index;
+				indexes.set(entry.copyOf, originIndex);
+				indexes.set(entry.id, originIndex);
+			} else {
+				indexes.set(entry.id, index);
+			}
+		}
+		this.#firstIndexes = indexes;
+		return indexes;
+	}
+}
+
 function toHindsightMessage(entry: SessionEntry): HindsightMessage | undefined {
 	if (entry.type !== "message") return undefined;
 	const msg = entry.message;
@@ -212,14 +252,16 @@ const MAX_TARGET_CHARS = 100;
  * tool calls and no text still gives its actions. A tool result's text is never read: only the
  * structured paths of its `details` name what a call changed, from the results at index
  * `resultsFrom` on. Every text is cut with `excludePatterns`; a message left with nothing is left
- * out, and its entry still counts.
+ * out, and its entry still counts. A message copy that counts at an earlier entry
+ * ({@link EntryOrigins}) is no record: its origin is.
  */
 export function extractAppendRecords(
-	entries: readonly SessionEntry[],
+	origins: EntryOrigins,
 	from: number,
 	options: AppendExtractOptions,
 	resultsFrom: number = from,
 ): AppendEntryRecord[] {
+	const { entries } = origins;
 	const results = new Map<string, ToolResultMessage>();
 	for (let index = resultsFrom; index < entries.length; index++) {
 		const entry = entries[index];
@@ -230,7 +272,7 @@ export function extractAppendRecords(
 	const records: AppendEntryRecord[] = [];
 	for (let index = from; index < entries.length; index++) {
 		const entry = entries[index];
-		if (entry.type !== "message") continue;
+		if (entry.type !== "message" || origins.isRepeat(index)) continue;
 		const msg = entry.message;
 		if (msg.role === "user") {
 			const text = extractUserText(msg);
@@ -296,7 +338,10 @@ function describeToolCall(
 				const pattern = stringsOf([args.pattern, args.pat, args.query]).slice(0, 1);
 				targets = [...pattern, ...stringsOf([args.path]).map(relative)];
 			} else if (call.name === "bash" || typeof args.command === "string") {
-				targets = stringsOf([args.command]);
+				// Cut before the cap so a longer excluded text still matches whole.
+				targets = stringsOf([args.command]).map(command =>
+					cutExcludedText(command, options.excludePatterns).slice(0, MAX_TARGET_CHARS),
+				);
 			} else {
 				const target = stringsOf(TARGET_FIELDS.map(field => args[field]))[0];
 				targets = target === undefined ? [] : [relative(target.split("\n")[0].slice(0, MAX_TARGET_CHARS))];

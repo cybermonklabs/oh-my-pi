@@ -29,6 +29,11 @@
  * newest copied message at or before the source's position, and a `refused` one (storing the
  * first copied message of the refused window) where it holds a message of a refused window
  * that its own markers do not cover, so the copy keeps the refusal too.
+ *
+ * A message that a recovery copied after a dropped turn (`copyOf`) counts as its origin
+ * ({@link EntryOrigins}): no window holds a copy of a message that comes before it in the file,
+ * which an earlier window sent or the bank refused, or the same window holds; and an entry id
+ * that a marker or a record names is found at its first copy where the file holds only copies.
  */
 import type { SessionEntry } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
@@ -42,7 +47,7 @@ import {
 	isHindsightAppendPendingEntryData,
 } from "./append-entry";
 import type { HindsightMessage } from "./content";
-import { type HindsightMessageEntry, messageEntryAt } from "./transcript";
+import { EntryOrigins, type HindsightMessageEntry, messageEntryAt } from "./transcript";
 
 export const HINDSIGHT_RETAIN_ENTRY_TYPE = "hindsight_retain";
 
@@ -164,33 +169,37 @@ function refusedPosition(entry: SessionEntry, scope: string): string | undefined
 	return appendMarker?.refused ? fromCodes(appendMarker.lastEntryCodes) : undefined;
 }
 
-/**
- * Index in `entries` of the last entry of a window of `scope` that the bank refused: the largest
- * index that a refused marker of `scope`, of either type, names among the entries before it in
- * file order. Reads the entries from the newest down to `from` only; -1 when no such index is at
- * or after `from`.
- */
-function refusedThrough(entries: readonly SessionEntry[], scope: string, from = 0): number {
-	const named = new Set<string>();
-	for (let index = entries.length - 1; index >= from; index--) {
-		const entry = entries[index];
-		if (named.has(entry.id)) return index;
-		const lastEntryId = refusedPosition(entry, scope);
-		if (lastEntryId !== undefined) named.add(lastEntryId);
+function refusedThrough(
+	entries: readonly SessionEntry[],
+	scope: string,
+	from = 0,
+	origins = new EntryOrigins(entries),
+): number {
+	let through = -1;
+	for (let index = entries.length - 1; index >= from && index > through; index--) {
+		const lastEntryId = refusedPosition(entries[index], scope);
+		if (lastEntryId === undefined) continue;
+		const named = origins.indexOf(lastEntryId);
+		if (named >= from && named < index) through = Math.max(through, named);
 	}
-	return -1;
+	return through;
 }
 
 /**
  * The position of `scope` in `entries`: the entry that the newest marker of `scope` whose entry
- * is still in `entries` names, or `start` when a start marker (`""`) comes first.
+ * is still in `entries` names ({@link EntryOrigins.indexOf}), or `start` when a start marker
+ * (`""`) comes first.
  */
-export function retainedPosition(entries: readonly SessionEntry[], scope: string): { index: number; start: boolean } {
+export function retainedPosition(
+	entries: readonly SessionEntry[],
+	scope: string,
+	origins = new EntryOrigins(entries),
+): { index: number; start: boolean } {
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const lastEntryId = markerPosition(entries[index], scope);
 		if (lastEntryId === undefined) continue;
 		if (lastEntryId === "") return { index: -1, start: true };
-		const position = entries.findIndex(candidate => candidate.id === lastEntryId);
+		const position = origins.indexOf(lastEntryId);
 		if (position !== -1) return { index: position, start: false };
 	}
 	return { index: -1, start: false };
@@ -291,13 +300,9 @@ export type PendingRecord =
 	| { kind: "retain"; data: HindsightRetainPendingEntryData }
 	| { kind: "append"; data: HindsightAppendPendingEntryData };
 
-/**
- * A pending record of `scope` counts only while the session still holds its window's last entry.
- * Finding the unfinished window and completing a record both read it, so they cannot disagree.
- */
 function countedPending(
 	entry: SessionEntry,
-	entries: readonly SessionEntry[],
+	origins: EntryOrigins,
 	scope: string,
 ): (PendingRecord & { lastIndex: number }) | undefined {
 	let record: PendingRecord | undefined;
@@ -310,8 +315,7 @@ function countedPending(
 		if (data) record = { kind: "append", data };
 	}
 	if (!record) return undefined;
-	const lastEntryId = fromCodes(record.data.lastEntryCodes);
-	const lastIndex = entries.findIndex(candidate => candidate.id === lastEntryId);
+	const lastIndex = origins.indexOf(fromCodes(record.data.lastEntryCodes));
 	return lastIndex === -1 ? undefined : { ...record, lastIndex };
 }
 
@@ -320,10 +324,11 @@ export function findUnfinishedRecord(
 	entries: readonly SessionEntry[],
 	scope: string,
 ): (PendingRecord & { index: number; lastIndex: number }) | undefined {
+	const origins = new EntryOrigins(entries);
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const entry = entries[index];
 		if (markerPosition(entry, scope) !== undefined) return undefined;
-		const pending = countedPending(entry, entries, scope);
+		const pending = countedPending(entry, origins, scope);
 		if (pending) return { index, ...pending };
 	}
 	return undefined;
@@ -331,8 +336,9 @@ export function findUnfinishedRecord(
 
 /** The id of the newest counted pending record of `scope`, of either mode. */
 export function newestPendingRecord(entries: readonly SessionEntry[], scope: string): string | undefined {
+	const origins = new EntryOrigins(entries);
 	for (let index = entries.length - 1; index >= 0; index--) {
-		if (countedPending(entries[index], entries, scope)) return entries[index].id;
+		if (countedPending(entries[index], origins, scope)) return entries[index].id;
 	}
 	return undefined;
 }
@@ -402,6 +408,7 @@ function retainScopes(entries: readonly SessionEntry[]): Map<string, boolean> {
  */
 function refusedRanges(entries: readonly SessionEntry[], scope: string): Array<{ first: number; last: number }> {
 	const ranges: Array<{ first: number; last: number }> = [];
+	const origins = new EntryOrigins(entries);
 	// Each entry's index, for the entries before the current one.
 	const seen = new Map<string, number>();
 	// The index of the entry the newest marker of `scope` names; -1 for none or a start marker.
@@ -424,7 +431,7 @@ function refusedRanges(entries: readonly SessionEntry[], scope: string): Array<{
 					if (marker) {
 						const record = records.findLast(
 							data =>
-								codesMatch(data.lastEntryCodes, named) &&
+								origins.indexOf(fromCodes(data.lastEntryCodes)) === last &&
 								(marker.documentTime === undefined || data.documentTime === marker.documentTime),
 						);
 						first = record && seen.get(fromCodes(record.firstEntryCodes));
@@ -444,7 +451,9 @@ function refusedRanges(entries: readonly SessionEntry[], scope: string): Array<{
 			const claim = appendClaimOf(entry, scope);
 			if (claim) claimedAt.set(fromCodes(claim.operationCodes), position);
 		}
-		seen.set(entry.id, index);
+		const originIndex = entry.type === "message" ? origins.indexOf(entry.id) : index;
+		seen.set(entry.id, originIndex);
+		if (entry.type === "message" && entry.copyOf !== undefined) seen.set(entry.copyOf, originIndex);
 	}
 	return ranges;
 }
@@ -454,7 +463,8 @@ function refusedRanges(entries: readonly SessionEntry[], scope: string): Array<{
  * the source's position, and when the copy holds a message of a window the bank refused that its
  * own markers do not cover, a marker that says `refused` naming the newest such message and
  * storing the first copied message of that refused window (in place of the first marker when both
- * name one message, else before it), so the copy keeps the refusal.
+ * name one message, else before it), so the copy keeps the refusal. A recovery copy must be
+ * compared at its origin's position: its fresh id does not make it unsent.
  */
 export function carryRetainPosition(
 	sessionManager: Pick<SessionManager, "getEntries" | "appendCustomEntry">,
@@ -464,16 +474,17 @@ export function carryRetainPosition(
 	if (scopes.size === 0) return;
 	const copyEntries = sessionManager.getEntries();
 	const copyIds = new Set(copyEntries.map(entry => entry.id));
-	const sourceIndex = new Map(sourceEntries.map((entry, index) => [entry.id, index]));
-	// The source's index of the copy's entry at `copyAt`; -1 for none.
-	const inSource = (copyAt: number) => (copyAt === -1 ? -1 : (sourceIndex.get(copyEntries[copyAt].id) ?? -1));
+	const origins = new EntryOrigins(sourceEntries);
+	const inSource = (copyAt: number) => (copyAt === -1 ? -1 : origins.indexOf(copyEntries[copyAt].id));
 	// Every copied message entry, a tool call's included: the append mode's window counts each one.
-	const held = sourceEntries.flatMap((entry, index) =>
-		entry.type === "message" && copyIds.has(entry.id) ? [{ entryId: entry.id, index }] : [],
+	const held = sourceEntries.flatMap(entry =>
+		entry.type === "message" && copyIds.has(entry.id)
+			? [{ entryId: entry.id, index: origins.indexOf(entry.id) }]
+			: [],
 	);
 	for (const [scope, hasMarker] of scopes) {
 		const pending = findUnfinishedRecord(sourceEntries, scope);
-		const furthest = Math.max(findRetainedThrough(sourceEntries, scope), pending?.lastIndex ?? -1);
+		const furthest = Math.max(retainedPosition(sourceEntries, scope, origins).index, pending?.lastIndex ?? -1);
 		const done = held.findLast(record => record.index <= furthest);
 		if (done) {
 			const copyPosition = inSource(findRetainedThrough(copyEntries, scope));
@@ -537,7 +548,9 @@ export interface RetainWindowOptions {
  * keeps what came before its first user message. In every case, and for `forced` too, no
  * window starts at or before the last entry of a window that a marker of `scope`, of either
  * type, says the bank refused ({@link refusedThrough}): the bank would refuse that text again,
- * and the new messages sent with it. Undefined when there is nothing to send.
+ * and the new messages sent with it. A message that a recovery copied counts once, at its first
+ * entry in the file ({@link EntryOrigins}), so no window holds a copy of a message that it or an
+ * earlier window holds, and a copy is no user turn of its own. Undefined when there is nothing to send.
  *
  * The messages are read back from the newest entry, no further than the window reaches
  * (without a marker, to one user turn before it, which tells whether the session holds more
@@ -548,9 +561,10 @@ export function nextRetainWindow(
 	scope: string,
 	options: RetainWindowOptions,
 ): RetainWindow | undefined {
-	const retained = retainedPosition(entries, scope);
+	const origins = new EntryOrigins(entries);
+	const retained = retainedPosition(entries, scope, origins);
 	const lastTurns = options.everyNTurns + options.overlapTurns;
-	const back = new MessagesFromEnd(entries);
+	const back = new MessagesFromEnd(origins);
 	let size: number;
 	if (retained.index === -1 && !retained.start) {
 		if (lastTurns <= 0) return undefined;
@@ -565,7 +579,7 @@ export function nextRetainWindow(
 	if (size === 0) return undefined;
 	// No window starts at or before the last entry of a window the bank refused: the floor is read
 	// from the window's first entry on.
-	const refused = refusedThrough(entries, scope, back.records[size - 1]!.index);
+	const refused = refusedThrough(entries, scope, back.records[size - 1]!.index, origins);
 	if (refused !== -1) {
 		let kept = 0;
 		while (kept < size && back.records[kept]!.index > refused) kept++;
@@ -580,7 +594,6 @@ export function nextRetainWindow(
 	};
 }
 
-/** A session's messages read back from its newest entry, as far as asked and no further. */
 class MessagesFromEnd {
 	/** The messages read, newest first, each with its index in `entries`. */
 	readonly records: (HindsightMessageEntry & { index: number })[] = [];
@@ -589,8 +602,8 @@ class MessagesFromEnd {
 	/** Position in `entries` of the next entry to read. */
 	#next: number;
 
-	constructor(readonly entries: readonly SessionEntry[]) {
-		this.#next = entries.length - 1;
+	constructor(readonly origins: EntryOrigins) {
+		this.#next = origins.entries.length - 1;
 	}
 
 	/** User messages read so far. */
@@ -619,7 +632,8 @@ class MessagesFromEnd {
 
 	#readOne(): void {
 		const index = this.#next--;
-		const record = messageEntryAt(this.entries, index);
+		if (this.origins.isRepeat(index)) return;
+		const record = messageEntryAt(this.origins.entries, index);
 		if (!record) return;
 		if (record.message.role === "user") this.#userPositions.push(this.records.length);
 		this.records.push({ ...record, index });

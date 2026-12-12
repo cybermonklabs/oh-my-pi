@@ -986,10 +986,11 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			const claim = unfinishedAppendOf(entries, record);
 			const outcome = await this.#sendAppendClaim(sessionManager, ownership, claim, true);
 			if (outcome === undefined) return false;
-			if (claim.documentId !== currentDocument && !repaired.has(claim.documentId)) {
+			if (claim.documentId !== currentDocument && (outcome === "conflict" || !repaired.has(claim.documentId))) {
 				repaired.add(claim.documentId);
 				this.#claimRepair(sessionManager, ownership.scope, claim);
 			}
+			if (outcome === "conflict") return false;
 		}
 	}
 
@@ -1147,6 +1148,8 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				if (outcome === "sent") {
 					for (const record of window) sentMessages += record.messages.length;
 				}
+				// A conflicting operation may never become ours; try its replacement on the next run.
+				if (outcome === "conflict") break;
 			}
 			this.#clearHeldRetain();
 			this.lastRetainedTurn = userTurns;

@@ -25,9 +25,11 @@ import {
 	branchAt,
 	cleanUp,
 	customData,
+	dropTurn,
 	entryIdOf,
 	expectEachOnce,
 	FakeBank,
+	failedTurn,
 	type FakeSourceFact,
 	heldRequest,
 	holdAndStop,
@@ -418,6 +420,92 @@ describe("Hindsight append retain", () => {
 		expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("three")]);
 	});
 
+	it("a run that the bank answers 409 sends nothing more, and the next turn's run sends the document whole", async () => {
+		const bank = new FakeBank();
+		const omp = new Process(newSession(tempDir()), bank, appendConfig());
+		omp.userTurn("question one");
+		await omp.endTurn();
+		let conflicts = 2;
+		bank.refuseStatus = () => (conflicts-- > 0 ? 409 : undefined);
+
+		const perTurn: string[][] = [];
+		for (const n of ["two", "three", "four"]) {
+			const from = bank.requests.length;
+			omp.userTurn(`question ${n}`);
+			await omp.endTurn();
+			perTurn.push(bank.requests.slice(from).map(req => req.updateMode ?? "none"));
+		}
+		await omp.exit();
+
+		expect(perTurn).toEqual([["append"], ["replace"], ["replace"]]);
+		expect(bank.documents.size).toBe(1);
+		expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("three"), ...turn("four")]);
+	});
+
+	it("an unfinished append whose replay answers 409 stops the run until the next retain", async () => {
+		vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const bank = new FakeBank();
+		const omp = new Process(newSession(tempDir()), bank, appendConfig());
+		omp.userTurn("question one");
+		await omp.endTurn();
+		bank.failing = true;
+		omp.userTurn("question two");
+		await omp.endTurn();
+		bank.failing = false;
+		let conflicts = 1;
+		bank.refuseStatus = () => (conflicts-- > 0 ? 409 : undefined);
+
+		const from = bank.requests.length;
+		omp.userTurn("question three");
+		await omp.endTurn();
+		expect(bank.requests.slice(from).map(request => request.updateMode)).toEqual(["append"]);
+
+		omp.userTurn("question four");
+		await omp.endTurn();
+		await omp.exit();
+		expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("three"), ...turn("four")]);
+	});
+
+	for (const conflictOn of ["replay", "repair"] as const) {
+		it(`a foreign append document whose ${conflictOn} answers 409 keeps its repair for the next retain`, async () => {
+			vi.spyOn(logger, "warn").mockImplementation(() => {});
+			const dir = tempDir();
+			const bank = new FakeBank();
+			const first = new Process(newSession(dir), bank, appendConfig());
+			first.userTurn("question one");
+			await first.endTurn();
+			const { request: held, file } = await holdAndStop(
+				first,
+				"question two",
+				conflictOn === "replay" ? "drop-and-hold" : "fail-later",
+				{ hold: true },
+			);
+			if (conflictOn === "repair") bank.failOperation(expectUuid(held.operationId));
+			let conflicts = 1;
+			bank.refuseStatus = request => {
+				if (conflicts === 0 || (conflictOn === "repair" && request.updateMode !== "replace")) return undefined;
+				conflicts--;
+				return 409;
+			};
+
+			const second = new Process(await reopen(dir, file), bank);
+			const from = bank.requests.length;
+			second.userTurn("question three");
+			await second.endTurn();
+			expect(bank.requests.slice(from).map(request => request.updateMode)).toEqual(
+				conflictOn === "replay" ? ["append"] : ["append", "replace"],
+			);
+
+			const afterConflict = bank.requests.length;
+			second.userTurn("question four");
+			await second.endTurn();
+			await second.exit();
+			expect(bank.requests[afterConflict]?.updateMode).toBe("replace");
+			expect(bank.requests[afterConflict]?.documentId).toBe(held.documentId);
+			expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("three"), ...turn("four")]);
+		});
+	}
+
 	it("an append whose operation failed is read after its replay, and the client sends the document whole before its next window", async () => {
 		const dir = tempDir();
 		const bank = new FakeBank();
@@ -779,6 +867,58 @@ describe("Hindsight append retain", () => {
 		expect(enqueued[0]?.updateMode).toBe("replace");
 		expect(enqueued[0]?.async).toBe(true);
 		expectUuid(enqueued[0]?.operationId);
+		expect(bank.documents.size).toBe(1);
+		expectEachOnce(bank, [...turn("one"), ...turn("two")]);
+	});
+
+	it("rows a recovery copied after a dropped failed turn are not appended again, and /memory enqueue's replace holds each message once", async () => {
+		const bank = new FakeBank();
+		const omp = new Process(newSession(tempDir()), bank, appendConfig());
+		const headerId = headerIdOf(omp);
+		omp.userTurn("question one");
+		await omp.endTurn();
+		const failed = failedTurn(omp);
+		omp.userTurn("question two");
+		await omp.endTurn();
+		await dropTurn(omp, failed);
+
+		const from = bank.requests.length;
+		omp.userTurn("question three");
+		await omp.endTurn();
+		const afterDrop = bank.requests.slice(from);
+		expect(afterDrop.map(request => [request.updateMode, messageTexts(request.content)])).toEqual([
+			["append", turn("three")],
+		]);
+		expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("three")]);
+
+		await omp.enqueue();
+		await omp.exit();
+		expect(bank.requests.slice(from + afterDrop.length).map(request => request.updateMode)).toEqual(["replace"]);
+		expect(bank.documents.size).toBe(1);
+		expectAppendDocumentId([...bank.documents.keys()][0], headerId);
+		expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("three")]);
+	});
+
+	it("a document's first write that the bank failed, copied with its claim by a recovery, is sent again as that replace and the document holds each message once", async () => {
+		vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const bank = new FakeBank();
+		const omp = new Process(newSession(tempDir()), bank, appendConfig());
+		omp.sessionManager.appendCustomMessageEntry("notification-card", "card one", true);
+		const failed = failedTurn(omp);
+		bank.failing = true;
+		omp.userTurn("question one");
+		await omp.endTurn();
+		bank.failing = false;
+		await dropTurn(omp, failed);
+
+		const from = bank.requests.length;
+		omp.userTurn("question two");
+		await omp.endTurn();
+		await omp.exit();
+		const resend = bank.requests[from];
+		expect(resend?.updateMode).toBe("replace");
+		expect(resend?.operationId).toBe(expectUuid(bank.requests[0]?.operationId));
+		expect(messageTexts(resend?.content ?? "")).toEqual(turn("one"));
 		expect(bank.documents.size).toBe(1);
 		expectEachOnce(bank, [...turn("one"), ...turn("two")]);
 	});
@@ -1995,6 +2135,22 @@ describe("Hindsight append retain: actions, metadata and cut texts", () => {
 		expect(actions[0]).toContain("echo first line");
 		expect(actions[0]).toContain("echo third line");
 		expect(actions[0]).not.toContain("Working copy: /acme/secret-banner");
+	});
+
+	it("a bash action turn names at most the first 100 characters of its command", async () => {
+		const dir = tempDir();
+		await initGitRepo(dir);
+		const bank = new FakeBank();
+		const omp = new Process(newSession(dir), bank, actionsConfig());
+		const command = `${"a".repeat(98)}bc${"d".repeat(200)} --token=tail-secret`;
+		appendToolTurn(omp, "run a long command", "Running it.", [
+			{ id: "call-bash-long", name: "bash", args: { command }, resultText: "ok" },
+		]);
+		await omp.endTurn();
+		await omp.exit();
+
+		expect(actionTexts(bank.requests[0]?.content ?? "")).toEqual([`bash ${command.slice(0, 100)}`]);
+		for (const req of bank.requests) expect(req.content).not.toContain("tail-secret");
 	});
 });
 

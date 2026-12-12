@@ -31,10 +31,12 @@ import {
 	documentIdOf,
 	documentNumber,
 	documentTimeOf,
+	dropTurn,
 	entriesAfter,
 	entryIdOf,
 	expectEachOnce,
 	FakeBank,
+	failedTurn,
 	type HoldMode,
 	heldRequest,
 	holdAndStop,
@@ -315,6 +317,113 @@ async function stopAfterAnswer(config: Partial<HindsightConfig> = {}): Promise<L
 	await second.endTurn();
 	await second.exit();
 	return { bank, mustHold: [...turn("one"), ...turn("two"), ...turn("three")], mayRepeat: [] };
+}
+
+interface DropRun extends Lifecycle {
+	/** The message texts of each request made after the drop, in order. */
+	afterDrop: string[][];
+}
+
+/**
+ * q1 retained; a failed turn (an empty length stop) stored after it; q2 retained; a recovery drops
+ * the failed turn, and the branch takes copies of the rows saved after it: q2, its reply, q2's
+ * record and its marker; q3, in this process or, with `resume`, in a new one that reopens the file.
+ */
+async function copiesOfSentRows(config: Partial<HindsightConfig> = {}, resume = false): Promise<DropRun> {
+	const dir = tempDir();
+	const bank = new FakeBank();
+	let omp = new Process(newSession(dir), bank, config);
+	omp.userTurn("question one");
+	await omp.endTurn();
+	const failed = failedTurn(omp);
+	omp.userTurn("question two");
+	await omp.endTurn();
+	await dropTurn(omp, failed);
+	if (resume) {
+		const file = sessionFileOf(omp.sessionManager);
+		await omp.exit();
+		omp = new Process(await reopen(dir, file), bank, config);
+	}
+	const from = bank.requests.length;
+	omp.userTurn("question three");
+	await omp.endTurn();
+	await omp.exit();
+	return {
+		bank,
+		afterDrop: bank.requests.slice(from).map(request => messageTexts(request.transcript)),
+		mustHold: [...turn("one"), ...turn("two"), ...turn("three")],
+		mayRepeat: [],
+	};
+}
+
+/**
+ * With `retainEveryNTurns` 2: q1 and q2 retained together; a failed turn; q3, which no retain has
+ * sent yet; a recovery drops the failed turn, and the branch takes copies of q3 and its reply; q4.
+ */
+async function copiesOfUnsentRows(config: Partial<HindsightConfig> = {}): Promise<Lifecycle> {
+	const bank = new FakeBank();
+	const omp = new Process(newSession(tempDir()), bank, { ...config, retainEveryNTurns: 2 });
+	for (const n of ["one", "two"]) {
+		omp.userTurn(`question ${n}`);
+		await omp.endTurn();
+	}
+	const failed = failedTurn(omp);
+	omp.userTurn("question three");
+	await omp.endTurn();
+	await dropTurn(omp, failed);
+	omp.userTurn("question four");
+	await omp.endTurn();
+	await omp.exit();
+	return {
+		bank,
+		mustHold: [...turn("one"), ...turn("two"), ...turn("three"), ...turn("four")],
+		mayRepeat: [],
+	};
+}
+
+/**
+ * q1 retained; a failed turn; q2, whose send fails, so its record stays unfinished; a recovery drops
+ * the failed turn, and the branch takes copies of q2, its reply and that record; q3.
+ */
+async function copiesOfUnfinishedRecord(config: Partial<HindsightConfig> = {}): Promise<Lifecycle> {
+	vi.spyOn(logger, "warn").mockImplementation(() => {});
+	const bank = new FakeBank();
+	const omp = new Process(newSession(tempDir()), bank, config);
+	omp.userTurn("question one");
+	await omp.endTurn();
+	const failed = failedTurn(omp);
+	bank.failing = true;
+	omp.userTurn("question two");
+	await omp.endTurn();
+	bank.failing = false;
+	await dropTurn(omp, failed);
+	omp.userTurn("question three");
+	await omp.endTurn();
+	await omp.exit();
+	return { bank, mustHold: [...turn("one"), ...turn("two"), ...turn("three")], mayRepeat: [] };
+}
+
+/**
+ * A fork made before the copied marker cannot read that marker: it must carry the parent's
+ * completed position through the copied reply's origin.
+ */
+async function forkAfterCopies(config: Partial<HindsightConfig> = {}, atReply = false): Promise<Lifecycle> {
+	const dir = tempDir();
+	const bank = new FakeBank();
+	const parent = new Process(newSession(dir), bank, config);
+	parent.userTurn("question one");
+	await parent.endTurn();
+	const failed = failedTurn(parent);
+	parent.userTurn("question two");
+	await parent.endTurn();
+	await dropTurn(parent, failed);
+	const replyId = entryIdOf(parent.sessionManager, "reply to question two");
+	const leaf = atReply
+		? parent.sessionManager.getEntries().find(entry => entry.copyOf === replyId)?.id
+		: parent.sessionManager.getLeafId();
+	if (!leaf) throw new Error("the session has no entry to fork at");
+	await onCopy(dir, bank, await branchAt(parent, leaf), omp => omp.userTurn("question in fork"), config);
+	return { bank, mustHold: [...turn("one"), ...turn("two"), ...turn("in fork")], mayRepeat: [] };
 }
 
 interface FailedFlushRun extends Lifecycle {
@@ -2083,6 +2192,42 @@ describe("Hindsight last-turn retain position", () => {
 	});
 });
 
+describe("Hindsight last-turn retain after a recovery copies the rows saved after a dropped turn", () => {
+	beforeEach(startClock);
+	afterEach(stopClock);
+
+	it("a dropped failed turn before retained rows: the next retain sends only the new turn, and each message is in one document", async () => {
+		const run = await copiesOfSentRows();
+
+		expect(run.afterDrop).toEqual([turn("three")]);
+		expectEachOnce(run.bank, run.mustHold);
+	});
+
+	it("a session resumed after a recovery copied retained rows sends none of them again", async () => {
+		const run = await copiesOfSentRows({}, true);
+
+		expect(run.afterDrop).toEqual([turn("three")]);
+		expectEachOnce(run.bank, run.mustHold);
+	});
+
+	it("rows that no retain had sent when a recovery copied them reach the bank once", async () => {
+		const run = await copiesOfUnsentRows();
+
+		expect(run.bank.documentTexts()).toEqual([
+			[...turn("one"), ...turn("two")],
+			[...turn("three"), ...turn("four")],
+		]);
+		expectEachOnce(run.bank, run.mustHold);
+	});
+
+	it("a window whose send failed, copied with its record by a recovery, reaches the bank once", async () => {
+		const run = await copiesOfUnfinishedRecord();
+
+		expect(run.bank.documentTexts()).toEqual([turn("one"), turn("two"), turn("three")]);
+		expectEachOnce(run.bank, run.mustHold);
+	});
+});
+
 describe("Hindsight retain stopped between its send and its marker", () => {
 	beforeEach(startClock);
 	afterEach(stopClock);
@@ -3214,6 +3359,7 @@ describe("Hindsight retain: every way a session goes on sends each message", () 
 	type InventoryMode = "last-turn" | "append";
 	const BOTH: readonly InventoryMode[] = ["last-turn", "append"];
 	const LAST_TURN_ONLY: readonly InventoryMode[] = ["last-turn"];
+	const APPEND_ONLY: readonly InventoryMode[] = ["append"];
 	const configFor = (mode: InventoryMode): Partial<HindsightConfig> => (mode === "append" ? appendConfig() : {});
 
 	/** Each way a session goes on, as the scenario that its own row also runs, with the modes it runs in. */
@@ -3296,6 +3442,17 @@ describe("Hindsight retain: every way a session goes on sends each message", () 
 		["a /clear during a send's flush", BOTH, clearDuringFlush],
 		["a fork that edits a message again after an enqueue at a moved leaf", BOTH, forkToEditAfterMovedEnqueue],
 		["a copy whose newest record lost its window's last entry", BOTH, copyAtPassedOverRecord],
+		["a recovery's copies of retained rows after a dropped turn", BOTH, config => copiesOfSentRows(config)],
+		[
+			"a recovery's copies of retained rows after a dropped turn, then a new process",
+			BOTH,
+			config => copiesOfSentRows(config, true),
+		],
+		// In last-turn mode the repeat stays inside one document, which the check below does not count; its own row does.
+		["a recovery's copies of rows no retain had sent", APPEND_ONLY, copiesOfUnsentRows],
+		["a recovery's copies of a window whose send failed, with its record", BOTH, copiesOfUnfinishedRecord],
+		["a fork holding a recovery's copied marker but not the entry it names", BOTH, forkAfterCopies],
+		["a fork ending before a recovery's copied marker", BOTH, config => forkAfterCopies(config, true)],
 		["a stop after a stored send, with the session store masked", LAST_TURN_ONLY, () => stopWithStoreMasked()],
 		[
 			"a stop with the store mask matching part of the bank and a tag, when the bank had stored the window",
