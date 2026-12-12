@@ -220,7 +220,8 @@ function buildTransportFetch(
 
 	const inner: FetchImpl = async (input, init) => {
 		const method = init?.method ?? (input instanceof Request ? input.method : "GET");
-		const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+		// An explicit `init.signal` replaces the Request's own, even when it is `null`, as `fetch` reads it.
+		const signal = init?.signal !== undefined ? init.signal : input instanceof Request ? input.signal : undefined;
 		signal?.throwIfAborted();
 		const authorize = (init as AuthorizedRequestInit | undefined)?.[WIRE_AUTHORIZATION];
 		const observeDispatch = (init as AuxiliaryRequestInit | undefined)?.[SKIP_DISPATCH_OBSERVATION] !== true;
