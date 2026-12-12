@@ -7,7 +7,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { Type } from "@oh-my-pi/omptype/typebox";
 import type { AgentMessage, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent, TextContent, TSchema } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, TextContent, ToolResultMessage, TSchema } from "@oh-my-pi/pi-ai";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { MessageCreateParams } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
 import {
@@ -798,6 +798,16 @@ describe("ExtensionRunner", () => {
 			expect(isPerCallContextMessage(copied)).toBe(false);
 		});
 
+		const readToolResult = (details: unknown): ToolResultMessage => ({
+			role: "toolResult",
+			toolCallId: "call-1",
+			toolName: "read",
+			content: [{ type: "text", text: "read a.ts" }],
+			details,
+			isError: false,
+			timestamp: 2,
+		});
+
 		it("preserves a Map in tool result details for a context handler", async () => {
 			const { runner } = await setup({
 				"context-details-map.ts": ext(`pi.on("context", event => ({
@@ -809,33 +819,117 @@ describe("ExtensionRunner", () => {
 					}),
 				}));`),
 			});
-			const result: AgentMessage = {
-				role: "toolResult",
-				toolCallId: "call-1",
-				toolName: "read",
-				content: [{ type: "text", text: "read a.ts" }],
-				details: { lines: new Map([["a.ts", 12]]) },
-				isError: false,
-				timestamp: 2,
-			};
+			const result = readToolResult({ lines: new Map([["a.ts", 12]]) });
 			const projected = await runner.emitContext([{ role: "user", content: "read it", timestamp: 1 }, result]);
 			expect(projected[1]?.role === "toolResult" && projected[1].content).toEqual([
 				{ type: "text", text: "a.ts has 12" },
 			]);
 		});
 
+		it("keeps a shallow tool result's Map/plain aliases consistent without mutating history", async () => {
+			const { runner } = await setup({
+				"context-details-alias.ts": ext(`
+					let first = true;
+					pi.on("context", event => {
+						if (first) { first = false; return; }
+						const message = event.messages.find(message => message.role === "toolResult");
+						message.details.shared.lines = 0;
+						message.details.files.set("b.ts", { lines: 3 });
+						message.content = [{ type: "text", text: "a.ts has " + message.details.files.get("a.ts").lines }];
+						return { messages: event.messages };
+					});`),
+			});
+			const shared = { lines: 12 };
+			const details = { shared, files: new Map([["a.ts", shared]]) };
+			const toolResult = readToolResult(details);
+			const messages: AgentMessage[] = [{ role: "user", content: "read it", timestamp: 1 }, toolResult];
+			// Establish unchanged history before the rewrite; a first stable projection stays cacheable.
+			await runner.emitContext(messages);
+
+			const projected = await runner.emitContext(messages);
+
+			const rewritten = projected[1];
+			if (rewritten?.role !== "toolResult") throw new Error("Expected the tool result");
+			const copiedDetails = rewritten.details as typeof details;
+			expect(rewritten.content).toEqual([{ type: "text", text: "a.ts has 0" }]);
+			expect(copiedDetails.files.get("a.ts")).toBe(copiedDetails.shared);
+			expect(copiedDetails.shared).not.toBe(shared);
+			expect(shared.lines).toBe(12);
+			expect([...details.files]).toEqual([["a.ts", { lines: 12 }]]);
+			expect(toolResult.content).toEqual([{ type: "text", text: "read a.ts" }]);
+			expect(isPerCallContextMessage(rewritten)).toBe(true);
+			expect(isPerCallContextMessage(toolResult)).toBe(false);
+		});
+
+		it("preserves native Map, Date and Blob brands behind Object.prototype for context handlers", async () => {
+			const { runner } = await setup({
+				"context-native-brands.ts": ext(`pi.on("context", async event => {
+					const message = event.messages.find(message => message.role === "toolResult");
+					const { files, at, blob } = message.details;
+					files.set("a.ts", 0);
+					at.setTime(2000);
+					message.content = [{
+						type: "text",
+						text: [files.get("a.ts"), at.getTime(), await blob.text()].join("|"),
+					}];
+					return { messages: event.messages };
+				});`),
+			});
+			const details = {
+				files: new Map([["a.ts", 12]]),
+				at: new Date(1_000),
+				blob: new Blob(["a.ts"], { type: "text/plain" }),
+			};
+			for (const value of Object.values(details)) Object.setPrototypeOf(value, Object.prototype);
+			const toolResult = readToolResult(details);
+
+			const projected = await runner.emitContext([{ role: "user", content: "read it", timestamp: 1 }, toolResult]);
+
+			const rewritten = projected[1];
+			expect(rewritten?.role === "toolResult" && rewritten.content).toEqual([{ type: "text", text: "0|2000|a.ts" }]);
+			expect(Map.prototype.get.call(details.files, "a.ts")).toBe(12);
+			expect(Date.prototype.getTime.call(details.at)).toBe(1_000);
+			expect(await Blob.prototype.text.call(details.blob)).toBe("a.ts");
+			expect(toolResult.content).toEqual([{ type: "text", text: "read a.ts" }]);
+		});
+
+		it("keeps enumerable symbol tags and their raw values without marking untouched history per-call", async () => {
+			const { runner } = await setup({
+				"context-symbol-tags.ts": ext(`pi.on("context", event => ({
+					messages: event.messages.map(message => ({ ...message })),
+				}));`),
+			});
+			const tag = Symbol("context-tag");
+			const hidden = Symbol("hidden");
+			const state = { parsed: 3, parse: () => 3 };
+			const toolCall = {
+				type: "toolCall" as const,
+				id: "call-1",
+				name: "read",
+				arguments: { path: "a.ts" },
+				[tag]: state,
+			};
+			Object.defineProperty(toolCall, hidden, { value: "internal", enumerable: false });
+			const assistant = { ...createAssistantMessage("reading"), content: [toolCall], [tag]: "entry-1" };
+
+			const projected = await runner.emitContext([{ role: "user", content: "read it", timestamp: 1 }, assistant]);
+
+			const copy = projected[1];
+			if (copy?.role !== "assistant") throw new Error("Expected the assistant message");
+			const call = copy.content[0];
+			if (!call) throw new Error("Expected the tool call");
+			expect(call).not.toBe(toolCall);
+			expect(Reflect.get(copy, tag)).toBe("entry-1");
+			expect(Reflect.get(call, tag)).toBe(state);
+			expect(Object.hasOwn(call, hidden)).toBe(false);
+			expect(projected.map(message => isPerCallContextMessage(message))).toEqual([false, false]);
+			expect(isPerCallContextMessage(assistant)).toBe(false);
+		});
+
 		const cyclicToolResult = (): AgentMessage => {
 			const details: Record<string, unknown> = { path: "a.ts" };
 			details.self = details;
-			return {
-				role: "toolResult",
-				toolCallId: "call-1",
-				toolName: "read",
-				content: [{ type: "text", text: "read a.ts" }],
-				details,
-				isError: false,
-				timestamp: 2,
-			};
+			return readToolResult(details);
 		};
 
 		it("keeps an unchanged copy of self-referencing details in the cached prefix", async () => {
