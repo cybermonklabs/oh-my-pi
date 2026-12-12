@@ -601,7 +601,9 @@ export async function startHost(options: HostOptions): Promise<Host> {
 				try {
 					let drained = false;
 					try {
-						drained = await driver.settleOutput();
+						// Only the rows exit flush reads the settle. A native surface closes at once: its hand-back
+						// fences the close with DA1 and bounds its own drain, replaying a close it had to drop.
+						if (!renderer.native) drained = await driver.settleOutput();
 					} finally {
 						renderer.stop(drained);
 					}
