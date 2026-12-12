@@ -867,7 +867,7 @@ export class SessionMaintenance {
 	#manualCompactionCleanup: Promise<void> | undefined;
 	#readyCompaction: ReadyCompaction | undefined;
 	#watchingForIdleCompaction = false;
-	/** Idle starters wait until a background replacement commits or fails; active runs may still queue follow-ups. */
+	/** Resolves once a background compaction commits or fails. Cards, IRC wakes and deliveries wait for it ({@link waitForContextReplacement}); prompts do not. */
 	#backgroundCompactionCleanup: Promise<void> | undefined;
 	/** Resolves after an idle pass finishes rewriting history; holds new prompt setup outside that pass. */
 	#idleCompactionCleanup: Promise<void> | undefined;
@@ -2677,12 +2677,7 @@ export class SessionMaintenance {
 	 * open. Otherwise the caller MUST invoke the returned `release` after dispatch.
 	 */
 	async waitForMaintenanceCleanup(): Promise<((startedTurn: boolean) => void) | undefined> {
-		while (
-			this.#idleCompactionCleanup ||
-			(!this.#host.agent.state.isStreaming && this.#backgroundCompactionCleanup)
-		) {
-			await (this.#idleCompactionCleanup ?? this.#backgroundCompactionCleanup);
-		}
+		while (this.#idleCompactionCleanup) await this.#idleCompactionCleanup;
 		const cleanup = this.#manualCompactionCleanup;
 		// No compaction to wait for, but an earlier parked prompt is still settling:
 		// this prompt competes for the same session, so it takes part in the
@@ -2694,12 +2689,14 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * The active idle compaction's, manual compaction's or manual handoff's
-	 * history-replacement barrier, if any. Idle turn starters wait for it before
-	 * reading the agent's messages; the common path adds no await. Manual
-	 * compaction resolves it after reconnecting the persistence subscription, a
-	 * manual handoff once its compaction commits or fails: a run started while the
-	 * handoff generates would keep sending the replaced history until it ends.
+	 * The active manual, background or idle compaction's history-replacement barrier, if any.
+	 * Cards, IRC wakes and background-job deliveries wait for it before reading the agent's
+	 * messages; the common path adds no await. Manual compaction resolves it after
+	 * reconnecting the persistence subscription, a background compaction (`/handoff`) once it
+	 * commits or fails: a run started while the handoff generates would keep sending the replaced
+	 * history until it ends. A prompt does not wait for a background compaction
+	 * ({@link waitForMaintenanceCleanup}): its turn starts at once and the summary applies at the
+	 * next safe boundary.
 	 */
 	waitForContextReplacement(): Promise<void> | undefined {
 		return this.#manualCompactionCleanup ?? this.#backgroundCompactionCleanup ?? this.#idleCompactionCleanup;

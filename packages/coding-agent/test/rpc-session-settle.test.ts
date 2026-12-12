@@ -593,17 +593,18 @@ describe("RPC session settlement over RpcClient", () => {
 		}
 	}, 30_000);
 
-	// A follow-up sent to an idle session starts a queue drain. Taking it back while the
-	// usage preflight is held leaves only the in-flight continuation busy; aborting that
-	// continuation must close the busy report even though no agent_start or agent_end follows.
-	test("waitForSettled resolves after abort skips a queued-message drain held in the usage preflight", async () => {
+	// A follow-up sent to an idle session starts the queued-message drain: a continuation that streams before
+	// agent_start while its usage preflight runs. When the host takes the follow-up back, the
+	// preflight is cancelled with its only queued input: the continuation ends with no run, and
+	// no agent_end follows.
+	test("waitForSettled resolves after remove_queued_message ends a queued-message drain held in the usage preflight", async () => {
 		await client.start();
 		const followUp = "hold-preflight: take me back";
 		let followUpSent = false;
-		let abortSent = false;
+		let removalSent = false;
 		let agentStartedAfterFollowUp = false;
-		let settledBeforeAbort = false;
-		let settledAfterAbort = false;
+		let settledBeforeRemoval = false;
+		let settledAfterRemoval = false;
 		const firstRunSettled = Promise.withResolvers<void>();
 		const preflightHeld = Promise.withResolvers<void>();
 
@@ -614,8 +615,8 @@ describe("RPC session settlement over RpcClient", () => {
 			if (event.type === "notice" && event.message === "preflight held") preflightHeld.resolve();
 		});
 		const unsubSettled = client.onSessionSettled(() => {
-			if (abortSent) settledAfterAbort = true;
-			else if (followUpSent) settledBeforeAbort = true;
+			if (removalSent) settledAfterRemoval = true;
+			else if (followUpSent) settledBeforeRemoval = true;
 			else firstRunSettled.resolve();
 		});
 
@@ -628,28 +629,28 @@ describe("RPC session settlement over RpcClient", () => {
 			followUpSent = true;
 			await client.followUp(followUp);
 			await withTimeout(preflightHeld.promise, 10_000, "the drain never reached the usage preflight");
-			expect(await client.removeQueuedMessage(followUp, "followUp")).toEqual({ removed: true });
-			// Nothing is queued and no background work is pending: only the in-flight continuation is busy.
+			// The follow-up is still queued and no background work is pending: its drain streams before agent_start.
 			expect(await client.getState()).toMatchObject({
 				isSettled: false,
 				isStreaming: true,
-				queuedMessageCount: 0,
+				queuedMessageCount: 1,
 				hasPendingAsyncWork: false,
 			});
 			expect(agentStartedAfterFollowUp).toBe(false);
 
 			const settled = client.waitForSettled(3000);
-			// Ensure waitForSettled's own get_state has already been answered before aborting.
+			// Ensure waitForSettled's own get_state has already been answered before taking the follow-up back.
 			expect((await client.getState()).isSettled).toBe(false);
 			void settled.catch(() => {});
 
 			// Set before sending: the client can read the response and the session_settled behind it in one chunk.
-			abortSent = true;
-			await client.abort();
+			removalSent = true;
+			expect(await client.removeQueuedMessage(followUp, "followUp")).toEqual({ removed: true });
 			await settled;
-			expect(settledBeforeAbort).toBe(false);
-			expect(settledAfterAbort).toBe(true);
+			expect(settledBeforeRemoval).toBe(false);
+			expect(settledAfterRemoval).toBe(true);
 			expect(agentStartedAfterFollowUp).toBe(false);
+			expect(await client.getState()).toMatchObject({ isSettled: true, isStreaming: false, queuedMessageCount: 0 });
 		} finally {
 			unsubEvent();
 			unsubSession();
@@ -743,9 +744,10 @@ describe("RPC session settlement over RpcClient", () => {
 			unsubSettled();
 		}
 	}, 30_000);
-	// `resume` on an idle session schedules a continuation that streams before agent_start while
-	// its usage preflight runs; an RPC abort there skips the continuation and no agent_end follows.
-	test("waitForSettled resolves after abort skips a resume held in the usage preflight", async () => {
+	// `resume` on an idle session schedules a continuation. The fixture's before_agent_start handler could switch the
+	// model, so the resume's run starts and its first request's usage check holds at step 4 of the admission point;
+	// an RPC abort there ends that run before any request.
+	test("waitForSettled resolves after abort ends a resume held in its first request's usage check", async () => {
 		await client.start();
 		let resumeSent = false;
 		let secondAbortSent = false;
@@ -780,7 +782,8 @@ describe("RPC session settlement over RpcClient", () => {
 			await client.resume();
 			await withTimeout(preflightHeld.promise, 10_000, "the resume never reached the usage preflight");
 			expect((await client.getState()).isSettled).toBe(false);
-			expect(agentStartedAfterResume).toBe(false);
+			// The run started; its usage check holds at step 4, before the first request.
+			expect(agentStartedAfterResume).toBe(true);
 
 			const settled = client.waitForSettled(3000);
 			// Ensure waitForSettled's own get_state has already been answered before aborting.
@@ -793,7 +796,7 @@ describe("RPC session settlement over RpcClient", () => {
 			await settled;
 			expect(settledBeforeSecondAbort).toBe(false);
 			expect(settledAfterSecondAbort).toBe(true);
-			expect(agentStartedAfterResume).toBe(false);
+			expect(agentStartedAfterResume).toBe(true);
 		} finally {
 			unsubEvent();
 			unsubSession();

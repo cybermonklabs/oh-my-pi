@@ -886,8 +886,10 @@ export class TtsrCoordinator {
 						timestamp: Date.now(),
 					};
 					this.#host.agent.appendMessage(injected);
+					// The session stores it as it stores every input a run takes, and records the injected rules then
+					// (`markInjectedFromDetails`). Marked here too, synchronously, with the retry as the turn it lands in.
 					this.#host.persistAppendedMessage(injected);
-					this.#markInjected(details.rules, retryTurn);
+					this.#manager?.markInjectedByNames(details.rules, retryTurn);
 				}
 				this.#host.scheduleAgentContinue({
 					source: "ttsr-interrupt",

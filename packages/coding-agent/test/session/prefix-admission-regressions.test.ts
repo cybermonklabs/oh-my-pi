@@ -6611,8 +6611,8 @@ async function withMaintenanceSession(
 }
 
 // A client's background handoff generates its document while the session is idle, and a card that
-// asks for a turn arrives meanwhile. The card's run must start from the conversation the handoff commits, as a prompt
-// does: a run that starts before the commit copies the old history, keeps sending it after the commit until it ends,
+// asks for a turn arrives meanwhile. The card's run must start from the conversation the handoff commits:
+// a run that starts before the commit copies the old history, keeps sending it after the commit until it ends,
 // and the next process, which rebuilds the compacted conversation, writes all of it to the provider's cache again.
 it("O14: a card that arrives while a handoff generates runs on the compacted context, and a resume continues it", async () => {
 	const old = "ARCHIVED HISTORY";

@@ -19,11 +19,12 @@ import { untilAborted } from "@oh-my-pi/pi-utils";
 // - a prompt starting with "hold-start:" pauses inside before_agent_start (after
 //   admission, before agent_start), notifies the client, and releases right after
 //   session.abort() returns so the admitted prompt drops before any run starts;
-// - a prompt containing "hold-resume" arms a one-shot hold in the usage preflight
+// - a prompt containing "hold-resume" arms a one-shot hold in the usage check
 //   (retry.usageAwareFallback is on) right after the next session.abort() returns:
 //   the next authStorage.health.model call notifies the client and settles only when
-//   its signal aborts, so a resumed continuation waits there, before agent_start,
-//   until the next abort; every other call reports unknown usage health at once;
+//   its signal aborts. The before_agent_start handler above could switch the model, so a
+//   resumed continuation's run starts and waits there, in its first request's step-4 usage
+//   check, until the next abort; every other call reports unknown usage health at once;
 // - input containing "hold-preflight" arms the same hold immediately, so an idle
 //   queued-message drain can be aborted before agent_start;
 // - input containing "refuse-step4" or "hold-step4" prepares a drain whose first check and route choice pass;

@@ -5638,16 +5638,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#wakeSources(): WakeSources | undefined {
 		if (this.#agentInitiatedTurnsSuppressed()) {
 			// Use delivery's decision for queued peers and `triggerTurn` asides, unless a
-			// client that defers agent-initiated turns owns the turn lifecycle.
+			// client that defers agent-initiated turns owns the turn lifecycle. After a route
+			// stop, the records wait for the next prompt's run (#resumeStrandedIrcAsides).
 			const queued =
 				!this.#clientBridge?.deferAgentInitiatedTurns &&
+				!this.#routeStopped &&
 				this.#irc.someWakeable(record => this.#strandedRecordWakes(record));
 			return queued ? { jobs: [], agents: [], queued: true } : undefined;
 		}
 		const jobs = new Set<string>();
 		const manager = this.#asyncJobManager;
-		// Without an agent id this session has no delivery sink: another owner's jobs cannot wake it.
-		if (manager && this.#agentId) {
+		if (manager) {
+			// Without an agent id this session has no delivery sink of its own: its manager's unowned jobs
+			// (`ownerId: undefined` matches only those) can wake it, another owner's jobs cannot.
 			const ownerFilter = { ownerId: this.#agentId };
 			for (const job of manager.getRunningJobs(ownerFilter)) {
 				if (!manager.isDeliverySuppressed(job.id)) jobs.add(job.id);
@@ -5674,7 +5677,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.yieldQueue.hasDeliverable(ASYNC_RESULT_MESSAGE_TYPE) ||
 			this.yieldQueue.hasDeliverable(ASYNC_NOTIFY_MESSAGE_TYPE) ||
 			this.yieldQueue.hasDeliverable(LAUNCH_COMPLETION_MESSAGE_TYPE) ||
-			this.#irc.hasWakeable() ||
+			// After a route stop, IRC records wait for the next prompt's run (#resumeStrandedIrcAsides).
+			(!this.#routeStopped && this.#irc.hasWakeable()) ||
 			this.#ircWakesAwaitingCompaction > 0;
 		if (jobs.size === 0 && agents.length === 0 && !queued) return undefined;
 		return { jobs: [...jobs], agents, queued };
@@ -13348,6 +13352,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * asks the model to pick its work back up. A conversation with neither a user
 	 * turn nor a compaction/branch summary of earlier ones cannot be continued.
 	 * Resolves when the continuation it started ends (an interrupt-and-send returns once the interrupt landed).
+	 * `onAdmitted` fires once the continuation is under way: the directive prompt claimed the session, or the bare
+	 * resume scheduled its continuation. A caller that answers then (RPC `resume`) does not wait for the run's end.
 	 *
 	 * @throws {AgentBusyError} when another turn claims the session between the interrupt and the continuation.
 	 * @throws {Error} when there is no conversation to resume.
@@ -13359,7 +13365,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async resume(options?: { onAdmitted?: () => void; origin?: InputOrigin }): Promise<void> {
 		const onAdmitted = options?.onAdmitted;
-		if (!this.isStreaming) return this.#resumeIdle(onAdmitted);
+		if (!this.isStreaming) return this.#resumeIdle(onAdmitted, onAdmitted);
 		// waitForIdle() reads a pending unwind as busy. Hold one from the interrupt
 		// until the continuation is live, so a host driving this session to a result
 		// (the subagent executor) never mistakes the gap for the end of the run.
@@ -13373,10 +13379,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.abort({ reason: USER_INTERRUPT_LABEL, deliverQueuedMessages: queued, detachTools: queued });
 			// Interrupt-and-send: the abort's own drain resumes the run with the queued input.
 			if (queued) return;
-			await this.#resumeIdle(() => {
-				onAdmitted?.();
-				void this.#waitForPromptDispatchLive().then(release);
-			}, release);
+			await this.#resumeIdle(
+				() => {
+					onAdmitted?.();
+					void this.#waitForPromptDispatchLive().then(release);
+				},
+				() => {
+					release();
+					onAdmitted?.();
+				},
+			);
 		} finally {
 			release();
 		}

@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentOptions, type StreamFn } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage, type AgentOptions, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Message, Model } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModel, type MockModelOptions } from "@oh-my-pi/pi-ai/providers/mock";
@@ -24,7 +24,6 @@ import {
 	cfgCompactionHandoffSaveToDisk,
 	cfgCompactionMethodOrder,
 } from "@oh-my-pi/pi-coding-agent/session/context-settings";
-import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -258,37 +257,33 @@ describe("AgentSession handoff", () => {
 		expect(countEvents("auto_compaction_end")).toBe(0);
 	});
 
-	it("dispatches a prompt only after background handoff commits its compaction", async () => {
+	it("runs an idle prompt's turn while background handoff generates, then commits it without losing that turn", async () => {
 		const { started, document } = pendingHandoff();
-		const mock = useMock([{ content: ["post-handoff answer"] }]);
-		const enteredAdmission = Promise.withResolvers<void>();
-		let admissionSettled = false;
-		const waitForCleanup = SessionMaintenance.prototype.waitForMaintenanceCleanup;
-		vi.spyOn(SessionMaintenance.prototype, "waitForMaintenanceCleanup").mockImplementation(function (
-			this: SessionMaintenance,
-		) {
-			const waiting = waitForCleanup.call(this);
-			enteredAdmission.resolve();
-			void waiting.then(() => {
-				admissionSettled = true;
-			});
-			return waiting;
-		});
+		const mock = useMock([{ content: ["answer during handoff"] }]);
 		const handoff = session.compact(undefined, { mode: "handoff" });
 		expect(session.isBackgroundCompacting).toBe(true);
 		await started;
-		const prompt = session.prompt("next task");
-		await enteredAdmission.promise;
-		await Promise.resolve();
-		await Promise.resolve();
-		expect(admissionSettled).toBe(false);
-		expect(session.isStreaming).toBe(false);
-		expect(mock.calls).toHaveLength(0);
+		// The prompt does not wait for the summary: its turn runs to its end while the handoff is still pending.
+		await session.prompt("next task");
+		expect(mock.calls).toHaveLength(1);
+		expect(session.isBackgroundCompacting).toBe(true);
+		expect(hasCompaction()).toBe(false);
+
 		document.resolve("## Goal\nContinue from handoff");
 		await handoff;
-		await prompt;
-		expect(mock.calls).toHaveLength(1);
-		expect(JSON.stringify(mock.calls[0]?.context)).toContain("Continue from handoff");
+		await drainMaintenance();
+
+		expect(lastCompaction().summary).toContain("Continue from handoff");
+		const occurrences = (messages: readonly AgentMessage[], role: AgentMessage["role"], text: string) =>
+			messages.filter(message => message.role === role && JSON.stringify(message).includes(text)).length;
+		const stored = sessionManager.getBranch().flatMap(entry => (entry.type === "message" ? [entry.message] : []));
+		const rebuilt = sessionManager.buildSessionContext().messages;
+		for (const messages of [stored, rebuilt, session.agent.state.messages]) {
+			expect(occurrences(messages, "user", "next task")).toBe(1);
+			expect(occurrences(messages, "assistant", "answer during handoff")).toBe(1);
+		}
+		expect(rebuilt.some(message => message.role === "compactionSummary")).toBe(true);
+		expect(session.agent.state.messages.some(message => message.role === "compactionSummary")).toBe(true);
 	});
 
 	it("releases a waiting prompt when background handoff fails", async () => {

@@ -92,7 +92,7 @@ Capture is direct from the oneshot response; no agent-loop events or latest-assi
 
 The summary applies after the current turn and its tool results have been persisted, before the next provider call, or when the session is idle. If the snapshot is no longer on the active branch or a newer compaction or reset superseded it, the result is discarded.
 
-Idle prompt setup, cards, IRC wakes and background-job deliveries wait until a background replacement commits or fails before reading history. A follow-up submitted while the current tool loop is live may still queue immediately. The commit updates that loop at its next compaction boundary, then releases idle starters.
+A prompt submitted while the summary generates starts its turn at once, and a follow-up submitted while the current tool loop is live may still queue immediately; the summary then applies at that turn's next compaction boundary, or once the session is idle again. Cards, IRC wakes and background-job deliveries wait until the background replacement commits or fails before reading history.
 
 The standard compaction commit:
 
