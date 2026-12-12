@@ -142,19 +142,34 @@ function isWireSessionEntry(entry: StoredSessionEntry): entry is StoredSessionEn
  * The nearest ancestor guests receive; an unknown id stays unchanged and a
  * parent cycle ends at null. Patch records are skipped even in live links,
  * so older guests and guests that missed an oversized patch keep their chain.
+ * `anchors` keeps each skipped id's answer, `null` included, for one snapshot.
  */
-function wireAncestorId(id: string | null, getEntry: (id: string) => StoredSessionEntry | undefined): string | null {
+function wireAncestorId(
+	id: string | null,
+	getEntry: (id: string) => StoredSessionEntry | undefined,
+	anchors?: Map<string, string | null>,
+): string | null {
 	let current = id;
-	let seen: Set<string> | undefined;
+	let skipped: Set<string> | undefined;
 	while (current !== null) {
+		const known = anchors?.get(current);
+		if (known !== undefined) {
+			current = known;
+			break;
+		}
 		const entry = getEntry(current);
-		if (!entry || isWireSessionEntry(entry)) return current;
-		seen ??= new Set();
-		if (seen.has(current)) return null;
-		seen.add(current);
+		if (!entry || isWireSessionEntry(entry)) break;
+		skipped ??= new Set();
+		if (skipped.has(current)) {
+			current = null;
+			break;
+		}
+		skipped.add(current);
 		current = entry.parentId;
 	}
-	return null;
+	// Every skipped id leads to the same answer: the same wire entry, unknown id, root or cycle.
+	if (anchors && skipped) for (const skippedId of skipped) anchors.set(skippedId, current);
+	return current;
 }
 
 /**
@@ -164,22 +179,26 @@ function wireAncestorId(id: string | null, getEntry: (id: string) => StoredSessi
  * guest's parent links (the replica a guest resumes, the context it builds again after a compaction) would stop
  * there. The host holds the whole tree, so the link follows the host's own branch, also after a `/tree` move.
  * Guests receive `/clear` boundaries and apply their usual context-reset rule.
- * Returns a copy when a link changes, else `entry` itself; never changes `entry`.
+ * Returns a copy when a link changes, else `entry` itself; never changes `entry`. `anchors` is the
+ * {@link wireAncestorId} memo of one snapshot.
  */
 function linkToWireAncestors<E extends StoredSessionEntry>(
 	entry: E,
 	getEntry: (id: string) => StoredSessionEntry | undefined,
+	anchors?: Map<string, string | null>,
 ): E {
-	const parentId = wireAncestorId(entry.parentId, getEntry);
+	const parentId = wireAncestorId(entry.parentId, getEntry, anchors);
 	const activeLeafId =
-		typeof entry.activeLeafId === "string" ? wireAncestorId(entry.activeLeafId, getEntry) : entry.activeLeafId;
+		typeof entry.activeLeafId === "string"
+			? wireAncestorId(entry.activeLeafId, getEntry, anchors)
+			: entry.activeLeafId;
 	const linked =
 		parentId === entry.parentId && activeLeafId === entry.activeLeafId ? entry : { ...entry, parentId, activeLeafId };
 	if (linked.type !== "compaction") return linked;
 	const firstKeptEntryId = firstKeptIdForGuests(linked, getEntry);
 	const replayThrough = linked.providerReplayThroughEntryId;
 	const providerReplayThroughEntryId = replayThrough
-		? (wireAncestorId(replayThrough, getEntry) ?? replayThrough)
+		? (wireAncestorId(replayThrough, getEntry, anchors) ?? replayThrough)
 		: replayThrough;
 	return firstKeptEntryId === linked.firstKeptEntryId && providerReplayThroughEntryId === replayThrough
 		? linked
@@ -1054,10 +1073,11 @@ export class CollabHost {
 		// copy. Chunk frames are assembled from these strings only as the
 		// transport drains.
 		const snapshot = this.#ctx.sessionManager.snapshotForReplication();
+		const anchors = new Map<string, string | null>();
 		const snapshotEntries = this.#serializeSnapshotEntries(
 			snapshot.entries
 				.filter(isWireSessionEntry)
-				.map(entry => linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id))),
+				.map(entry => linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id), anchors)),
 		);
 		const state = this.#buildState();
 		const welcome = encodeFrame({
