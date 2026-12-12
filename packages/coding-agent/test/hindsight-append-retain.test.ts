@@ -1817,50 +1817,93 @@ describe("Hindsight append retain: actions, metadata and cut texts", () => {
 		expect(messageTexts(bank.requests[0]?.content ?? "")).toEqual([nearMiss, `reply to ${nearMiss}`]);
 	});
 
-	it("each write names every file entity of the document so far", async () => {
+	const readA: ToolStep = { id: "call-read-a", name: "read", args: { path: "src/a.ts" }, resultText: "contents of a" };
+	const editB = (dir: TempDir): ToolStep => ({
+		id: "call-edit-b",
+		name: "edit",
+		args: { input: "[src/b.ts#ABCD]\nPUT 1-1:\n+export const b = 1;\n" },
+		resultText: "ok",
+		details: { path: path.join(dir.path(), "src/b.ts"), diff: "+export const b = 1;\n" },
+	});
+	const readC: ToolStep = { id: "call-read-c", name: "read", args: { path: "src/c.ts" }, resultText: "contents of c" };
+	const issue = { text: "ACME-1", type: "issue" };
+	const file = (text: string) => ({ text, type: "file" });
+
+	it("each write names the issue and only the files of its own window, a /memory enqueue's replace the issue alone", async () => {
 		const dir = tempDir();
 		await initGitRepo(dir);
 		const bank = new FakeBank();
 		const omp = new Process(newSession(dir), bank, actionsConfig());
 		const headerId = headerIdOf(omp);
 
-		appendToolTurn(omp, "read file a", "Read a.", [
-			{
-				id: "call-read-a",
-				name: "read",
-				args: { path: "src/a.ts" },
-				resultText: "contents of a",
-			},
-		]);
+		appendToolTurn(omp, "read file a", "Read a.", [readA]);
 		await omp.endTurn();
-
-		appendToolTurn(omp, "edit file b", "Edited b.", [
-			{
-				id: "call-edit-b",
-				name: "edit",
-				args: { input: "[src/b.ts#ABCD]\nPUT 1-1:\n+export const b = 1;\n" },
-				resultText: "ok",
-				details: {
-					path: path.join(dir.path(), "src/b.ts"),
-					diff: "+export const b = 1;\n",
-				},
-			},
-		]);
+		appendToolTurn(omp, "edit file b", "Edited b.", [editB(dir)]);
 		await omp.endTurn();
-
-		const docId = expectAppendDocumentId(bank.requests[0]?.documentId, headerId);
-		const expectedAll = sortEntities([
-			{ text: "ACME-1", type: "issue" },
-			{ text: "src/a.ts", type: "file" },
-			{ text: "src/b.ts", type: "file" },
-		]);
-		expect(sortEntities(bank.documentEntities.get(docId))).toEqual(expectedAll);
-
 		await omp.enqueue();
 		await omp.exit();
 
-		expect(bank.requests.at(-1)?.updateMode).toBe("replace");
-		expect(sortEntities(bank.documentEntities.get(docId))).toEqual(expectedAll);
+		const docId = expectAppendDocumentId(bank.requests[0]?.documentId, headerId);
+		expect(bank.requests.map(req => [req.updateMode, sortEntities(req.entities)])).toEqual([
+			["replace", sortEntities([issue, file("src/a.ts")])],
+			["append", sortEntities([issue, file("src/b.ts")])],
+			["replace", [issue]],
+		]);
+		expect(bank.documentEntities.get(docId)).toEqual([issue]);
+	});
+
+	it("the resend of a stopped append names the issue and only the files of its own window", async () => {
+		const dir = tempDir();
+		await initGitRepo(dir);
+		const bank = new FakeBank();
+		const first = new Process(newSession(dir), bank, actionsConfig());
+		appendToolTurn(first, "read file a", "Read a.", [readA]);
+		await first.endTurn();
+		const held = bank.next("store-and-hold");
+		appendToolTurn(first, "edit file b", "Edited b.", [editB(dir)]);
+		first.emitEnd();
+		await arrival(held, "the append of the edit of b");
+		const sessionFile = sessionFileOf(first.sessionManager);
+		await first.stop();
+
+		const fromReq = bank.requests.length;
+		const second = new Process(await reopen(dir, sessionFile), bank, actionsConfig());
+		appendToolTurn(second, "read file c", "Read c.", [readC]);
+		await second.endTurn();
+		await second.exit();
+
+		const [resend, next] = bank.requests.slice(fromReq);
+		expect(resend?.operationId).toBe(heldRequest(held).operationId);
+		expect(sortEntities(heldRequest(held).entities)).toEqual(sortEntities([issue, file("src/b.ts")]));
+		expect(sortEntities(resend?.entities)).toEqual(sortEntities([issue, file("src/b.ts")]));
+		expect(next?.updateMode).toBe("append");
+		expect(sortEntities(next?.entities)).toEqual(sortEntities([issue, file("src/c.ts")]));
+	});
+
+	it("the whole-document replace after a failed append names the issue alone, and the next window its own files", async () => {
+		const dir = tempDir();
+		await initGitRepo(dir);
+		const bank = new FakeBank();
+		const omp = new Process(newSession(dir), bank, actionsConfig());
+		appendToolTurn(omp, "read file a", "Read a.", [readA]);
+		await omp.endTurn();
+		const failLater = bank.next("fail-later");
+		appendToolTurn(omp, "edit file b", "Edited b.", [editB(dir)]);
+		await omp.endTurn();
+		await arrival(failLater, "the fail-later append of the edit of b");
+		bank.failOperation(expectUuid(heldRequest(failLater).operationId));
+
+		const fromReq = bank.requests.length;
+		appendToolTurn(omp, "read file c", "Read c.", [readC]);
+		await omp.endTurn();
+		await omp.exit();
+
+		const after = bank.requests.slice(fromReq);
+		expect(after.map(req => [req.updateMode, sortEntities(req.entities)])).toEqual([
+			["replace", [issue]],
+			["append", sortEntities([issue, file("src/c.ts")])],
+		]);
+		expect(messageTexts(after[0]?.content ?? "")).toContain("edit file b");
 	});
 
 	it("a command line that matches a cut entry is in no request, and the rest of the action turn is", async () => {
