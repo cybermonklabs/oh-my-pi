@@ -184,6 +184,134 @@ describe("queued message preparation", () => {
 		},
 	);
 
+	type ParkedEdit = (agent: Agent, parked: AgentMessage, pending: AgentMessage) => void;
+	const A_SENT = ["A", "preview:A", "context:A"];
+	const B_SENT = ["B", "preview:B", "context:B"];
+	it.each<{ label: string; queue: "steering" | "followUp"; edit: ParkedEdit; history: string[] }>([
+		{ label: "no edit (control)", queue: "followUp", edit: () => {}, history: [...A_SENT, ...B_SENT] },
+		{
+			label: "a follow-up snapshot replace that drops B",
+			queue: "followUp",
+			edit: (agent, _a, b) =>
+				agent.replaceQueue(
+					"followUp",
+					agent.peekFollowUpQueue().filter(m => m !== b),
+				),
+			history: A_SENT,
+		},
+		{
+			label: "a steering snapshot replace that drops B",
+			queue: "steering",
+			edit: (agent, _a, b) =>
+				agent.replaceQueue(
+					"steering",
+					agent.peekSteeringQueue().filter(m => m !== b),
+				),
+			history: A_SENT,
+		},
+		{
+			label: "a snapshot replace that keeps A",
+			queue: "followUp",
+			edit: agent => agent.replaceQueue("followUp", [...agent.peekFollowUpQueue()]),
+			history: [...A_SENT, ...B_SENT],
+		},
+		{
+			label: "a two-queue snapshot replace that drops B",
+			queue: "followUp",
+			edit: (agent, _a, b) =>
+				agent.replaceQueues(
+					[...agent.peekSteeringQueue()],
+					agent.peekFollowUpQueue().filter(m => m !== b),
+				),
+			history: A_SENT,
+		},
+		{
+			label: "an identity removal of the parked A",
+			queue: "followUp",
+			edit: (agent, a) => agent.removePendingQueuedMessages(new Set([a])),
+			history: B_SENT,
+		},
+		{
+			label: "a withdrawal of the parked A",
+			queue: "followUp",
+			edit: (agent, a) =>
+				expect(agent.withdrawUndeliveredQueuedMessages(message => message === a).followUp).toEqual([a]),
+			history: B_SENT,
+		},
+		{
+			label: "a LIFO pop of B",
+			queue: "followUp",
+			edit: (agent, _a, b) => expect(agent.popLastFollowUp()).toBe(b),
+			history: A_SENT,
+		},
+	])("keeps a parked handoff a member of its queue under $label", async ({ queue, edit, history }) => {
+		const mock = createMockModel({ handler: { content: ["done"] } });
+		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });
+		agent.replaceMessages([createAssistantMessage([{ type: "text", text: "ready" }])]);
+		const prepared: string[] = [];
+		agent.prepareQueuedMessages = messages => {
+			const owners = userTexts(messages).join("+");
+			prepared.push(owners);
+			const preview = {
+				systemPrompt: ["policy"],
+				baseSystemPrompt: ["policy"],
+				claimsRecall: false,
+				messages: [createUserMessage(`preview:${owners}`)],
+				isCurrent: () => true,
+				commit: () => true,
+			};
+			return {
+				commit: () => [createUserMessage(`context:${owners}`)],
+				inputContext: { owners: messages, initial: preview, isOwned: () => true, prepare: () => preview },
+			};
+		};
+		const a = createUserMessage("A");
+		const b = createUserMessage("B");
+		const removeGate = agent.addBeforeModelCall(() => ({ stop: true, requeueUndelivered: true }));
+		if (queue === "steering") agent.steer(a);
+		else agent.followUp(a);
+		await agent.continue();
+		removeGate();
+		expect(mock.calls).toHaveLength(0);
+		expect(prepared).toEqual(["A"]);
+		if (queue === "steering") agent.steer(b);
+		else agent.followUp(b);
+
+		edit(agent, a, b);
+		const failure = await agent.continue().then(
+			() => undefined,
+			(error: unknown) => (error instanceof Error ? error.message : String(error)),
+		);
+
+		expect(failure).toBeUndefined();
+		expect(userTexts(agent.state.messages)).toEqual(history);
+		expect(userTexts(mock.calls.at(-1)?.context.messages ?? [])).toEqual(history);
+		// The parked A keeps its preparation: no edit that keeps it prepares it again.
+		expect(prepared.filter(owners => owners === "A")).toEqual(["A"]);
+		expect(agent.hasQueuedMessages()).toBe(false);
+	});
+
+	it("clearing a queue removes its parked handoff and releases the gate's claim on it", async () => {
+		const mock = createMockModel({ handler: { content: ["done"] } });
+		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });
+		agent.replaceMessages([createAssistantMessage([{ type: "text", text: "ready" }])]);
+		const released: AgentMessage[] = [];
+		agent.queuedMessageGate = { claim: () => [], release: messages => released.push(...messages) };
+		const a = createUserMessage("A");
+		const removeGate = agent.addBeforeModelCall(() => ({ stop: true, requeueUndelivered: true }));
+		agent.followUp(a);
+		await agent.continue();
+		removeGate();
+		expect(agent.hasHandedOffQueuedMessages("followUp")).toBe(true);
+		expect(released).toEqual([]);
+
+		agent.clearFollowUpQueue();
+
+		expect(agent.hasHandedOffQueuedMessages()).toBe(false);
+		expect(agent.hasQueuedMessages()).toBe(false);
+		expect(released).toEqual([a]);
+	});
+
 	it("prepares a fresh opening steering batch after independent gates and appends context exactly once", async () => {
 		const mock = createMockModel({ handler: { content: ["done"] } });
 		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model }, steeringMode: "all" });

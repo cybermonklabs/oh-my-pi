@@ -1819,9 +1819,15 @@ async function runLoopBody(
 			return;
 		}
 
+		// A run whose opening input was taken back before its first request (a continuation whose adopted input a
+		// clear or a withdrawal removed while its route was chosen) has nothing to answer: it goes to its stop poll,
+		// and ends there unless input arrived meanwhile, instead of sending a request with no new input.
+		let firstTurnOwed =
+			modelCallOwed || messagesToEmit.length > 0 || pendingMessages.length > 0 || signal?.aborted === true;
 		// Outer loop: continues when queued follow-up messages arrive after agent would stop
 		while (true) {
-			let hasMoreToolCalls = true;
+			let hasMoreToolCalls = firstTurnOwed;
+			firstTurnOwed = true;
 			let unacceptedReminders: readonly AgentMessage[] | undefined;
 			let rebuiltStaleInputs: AgentMessage[] | undefined;
 

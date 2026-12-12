@@ -480,12 +480,16 @@ interface QueuedMessageDelivery {
 		preparations: readonly AgentInputPreparation[];
 		publishedPolicies: readonly AgentMessage[];
 	};
+	/** Its continuation adopted it but has not taken it into a turn yet: no request holds it. */
+	adopted?: true;
 }
 
 interface UndeliveredQueuedBatch {
 	queue: QueuedMessageQueue;
 	/** Whether the socket already sent this live-steering batch. */
 	sent: boolean;
+	/** Whether a stopped run parked this batch for its continuation: no run holds it. */
+	handedOff: boolean;
 	messages: readonly AgentMessage[];
 	start: number;
 }
@@ -1625,10 +1629,29 @@ export class Agent {
 			this.#handoffReprepare.delete(queue);
 			if (this.#retryQueuedMessageClaims) delete this.#retryQueuedMessageClaims[queue];
 			for (const delivery of this.#queuedMessageDeliveries) {
-				if (delivery.queue === queue) this.#queuedMessageDeliveries.delete(delivery);
+				// No pending view lists handed-off input, parked or adopted by a continuation that has not taken it
+				// into a turn, so a replaced queue keeps it.
+				if (delivery.queue === queue && !delivery.handoff && !delivery.adopted) {
+					this.#queuedMessageDeliveries.delete(delivery);
+				}
 			}
 		}
 		this.#cancelQueuedMessageClaim(queue, restore);
+	}
+
+	/**
+	 * Clearing `queue` removes the handed-off input no turn has taken yet, parked or adopted by its continuation, and
+	 * releases the gate's claim on it. A continuation left with nothing to answer then sends no request.
+	 */
+	#dropHandoffInput(queue: QueuedMessageQueue): void {
+		let dropped: AgentMessage[] | undefined;
+		for (const delivery of this.#queuedMessageDeliveries) {
+			if ((!delivery.handoff && !delivery.adopted) || delivery.queue !== queue) continue;
+			this.#queuedMessageDeliveries.delete(delivery);
+			dropped ??= [];
+			for (let i = delivery.next; i < delivery.messages.length; i++) dropped.push(delivery.messages[i]);
+		}
+		if (dropped) this.queuedMessageGate?.release(dropped);
 	}
 
 	#cancelQueuedMessageClaim(queue: QueuedMessageQueue, restore = false): void {
@@ -1758,6 +1781,7 @@ export class Agent {
 			if (!handoff) continue;
 			delivery.controller = controller;
 			delete delivery.handoff;
+			delivery.adopted = true;
 			for (const preparation of handoff.preparations) this.#stageInputContext(controller, preparation);
 			if (handoff.publishedPolicies.length > 0) {
 				let policies = this.#publishedInputPolicies.get(controller);
@@ -1770,6 +1794,13 @@ export class Agent {
 			messages.push(...delivery.additional);
 		}
 		return messages;
+	}
+
+	/** The continuation took its adopted input into a turn: its request holds it now, as any input a run dequeued. */
+	#takeAdoptedQueuedMessages(controller: AbortController): void {
+		for (const delivery of this.#queuedMessageDeliveries) {
+			if (delivery.controller === controller) delete delivery.adopted;
+		}
 	}
 
 	/** Whether a stopped run has parked unaccepted input in `queue` for its continuation. */
@@ -1872,7 +1903,6 @@ export class Agent {
 		const withdrawn: Record<QueuedMessageQueue, AgentMessage[]> = { steering: [], followUp: [] };
 		const shouldWithdraw = (message: AgentMessage): boolean =>
 			!matches || (!this.hasEmittedRunInput(message) && matches(message));
-		const retry: Record<QueuedMessageQueue, AgentMessage[]> = { steering: [], followUp: [] };
 		let keptLive: LiveSteeredEntry[] | undefined;
 		for (let i = 0; i < this.#liveSteered.length; i++) {
 			const entry = this.#liveSteered[i];
@@ -1892,7 +1922,29 @@ export class Agent {
 			}
 		}
 		if (keptLive) this.#liveSteered = keptLive;
+		this.#withdrawFromDeliveries(shouldWithdraw, withdrawn, false, matches !== undefined);
+		if (withdrawn.steering.length > 0 || withdrawn.followUp.length > 0) {
+			this.queuedMessageGate?.release([...withdrawn.steering, ...withdrawn.followUp]);
+		}
+		// Only live-steered input still appears in the queue display.
+		if (keptLive) this.#emitQueueChanged();
+		return withdrawn;
+	}
+
+	/**
+	 * Take the input `shouldWithdraw` matches out of the queue deliveries, oldest first, into `withdrawn`;
+	 * `handedOffOnly` leaves the deliveries a run holds alone. `filtered` keeps a partly taken delivery's
+	 * context with the run once its first record went out.
+	 */
+	#withdrawFromDeliveries(
+		shouldWithdraw: (message: AgentMessage) => boolean,
+		withdrawn: Record<QueuedMessageQueue, AgentMessage[]>,
+		handedOffOnly: boolean,
+		filtered: boolean,
+	): void {
+		const retry: Record<QueuedMessageQueue, AgentMessage[]> = { steering: [], followUp: [] };
 		for (const delivery of this.#queuedMessageDeliveries) {
+			if (handedOffOnly && !delivery.handoff) continue;
 			const messages = withdrawn[delivery.queue];
 			const start = messages.length;
 			let kept: AgentMessage[] | undefined;
@@ -1917,17 +1969,11 @@ export class Agent {
 				delivery.messages = kept;
 				delivery.next = 0;
 			} else {
-				if (!matches || delivery.next === 0) this.#suppressRunMessages(delivery.controller, delivery.additional);
+				if (!filtered || delivery.next === 0) this.#suppressRunMessages(delivery.controller, delivery.additional);
 				this.#queuedMessageDeliveries.delete(delivery);
 			}
 		}
 		this.#requeuePartialHandoffs(retry);
-		if (withdrawn.steering.length > 0 || withdrawn.followUp.length > 0) {
-			this.queuedMessageGate?.release([...withdrawn.steering, ...withdrawn.followUp]);
-		}
-		// Only live-steered input still appears in the queue display.
-		if (keptLive) this.#emitQueueChanged();
-		return withdrawn;
 	}
 
 	/** Omit records the host has withdrawn from this run's transcript events. */
@@ -2333,7 +2379,9 @@ export class Agent {
 	 * {@link peekFollowUpQueue}, which prepend the live claimed batch. Installing
 	 * it while that claim is still live would commit a removed message anyway and
 	 * deliver the surviving claimed prefix twice, so the claim and its pending
-	 * delivery are dropped here exactly as {@link replaceQueues} does.
+	 * delivery are dropped here exactly as {@link replaceQueues} does. Input a
+	 * stopped run parked for its continuation ({@link hasHandedOffQueuedMessages})
+	 * is in neither view, so the snapshot cannot drop it and it stays parked.
 	 */
 	replaceQueue(queue: "steering" | "followUp", messages: readonly AgentMessage[]): void {
 		if (queue === "steering") {
@@ -2347,7 +2395,10 @@ export class Agent {
 		this.#emitQueueChanged();
 	}
 
-	/** Remove pending records by identity, without disturbing deliveries a run already owns. */
+	/**
+	 * Remove pending records by identity, without disturbing deliveries a run already owns. Input a stopped run
+	 * parked for its continuation is owned by no run, so a record of it named here goes too.
+	 */
 	removePendingQueuedMessages(removed: ReadonlySet<AgentMessage>): void {
 		let changed = false;
 		for (const queue of ["steering", "followUp"] as const) {
@@ -2365,6 +2416,12 @@ export class Agent {
 			for (const message of removed) this.#forgetHandoffReprepare(queue, message);
 			if (cancelClaim) this.#cancelQueuedMessageClaim(queue);
 			if (queue === "steering") this.#notifySteeringWaiters();
+			changed = true;
+		}
+		if (this.hasHandedOffQueuedMessages(undefined, message => removed.has(message))) {
+			const parked: Record<QueuedMessageQueue, AgentMessage[]> = { steering: [], followUp: [] };
+			this.#withdrawFromDeliveries(message => removed.has(message), parked, true, true);
+			this.queuedMessageGate?.release([...parked.steering, ...parked.followUp]);
 			changed = true;
 		}
 		if (changed) this.#emitQueueChanged();
@@ -2486,6 +2543,7 @@ export class Agent {
 	clearSteeringQueue() {
 		this.#steeringQueue = [];
 		this.#cancelQueuedMessagePreparation("steering");
+		this.#dropHandoffInput("steering");
 		this.#notifySteeringWaiters();
 		this.#emitQueueChanged();
 	}
@@ -2493,6 +2551,7 @@ export class Agent {
 	clearFollowUpQueue() {
 		this.#followUpQueue = [];
 		this.#cancelQueuedMessagePreparation("followUp");
+		this.#dropHandoffInput("followUp");
 		this.#emitQueueChanged();
 	}
 
@@ -2520,6 +2579,8 @@ export class Agent {
 		this.#liveSteered = [];
 		this.#cancelQueuedMessagePreparation("steering");
 		this.#cancelQueuedMessagePreparation("followUp");
+		this.#dropHandoffInput("steering");
+		this.#dropHandoffInput("followUp");
 		this.#queuedMessageOrder = new WeakMap();
 		this.#nextQueuedMessageOrder = 0;
 		this.#notifySteeringWaiters();
@@ -2593,7 +2654,7 @@ export class Agent {
 		for (const { message, delivery, sent } of this.#liveSteered) {
 			if (!live || delivery !== previous || batches.at(-1)?.sent !== sent) {
 				live = [];
-				batches.push({ queue: "steering", sent, messages: live, start: 0 });
+				batches.push({ queue: "steering", sent, handedOff: false, messages: live, start: 0 });
 				previous = delivery;
 			}
 			live.push(message);
@@ -2602,6 +2663,7 @@ export class Agent {
 			batches.push({
 				queue: delivery.queue,
 				sent: false,
+				handedOff: delivery.handoff !== undefined,
 				messages: delivery.messages,
 				start: delivery.next,
 			});
@@ -3353,6 +3415,7 @@ export class Agent {
 				const transferred = handedOff?.filter(
 					message => !withdrawn?.has(message) && this.#isUndeliveredQueuedMessage(message),
 				);
+				if (handedOff) this.#takeAdoptedQueuedMessages(loopAbortController);
 				handedOff = undefined;
 				// A newly queued steer follows a transferred batch. Preserve the
 				// existing one-at-a-time boundary for an ordinary opening steer.
