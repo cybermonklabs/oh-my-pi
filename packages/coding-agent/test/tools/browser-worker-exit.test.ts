@@ -24,7 +24,7 @@ import { expectOwnBroker, startBroker } from "../launch/helpers";
 import { chromiumAvailable } from "./chromium-probe";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
-const DISCONNECTED_OWNER_TEST = "keeps a live tab usable after its supervisor disconnects and a replacement tab closes";
+const DISCONNECTED_OWNER_TEST = "keeps a live tab usable after its supervisor disconnects and another tab closes";
 const session: ToolSession = {
 	cwd: process.cwd(),
 	hasUI: false,
@@ -175,19 +175,14 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tab worker exit", () => {
 				const captured = Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]).then(
 					([stdout, stderr]) => `${stdout}\n${stderr}`,
 				);
-				let exitCode: number;
+				const exitCode = await child.exited;
 				try {
-					exitCode = await child.exited;
-				} finally {
-					try {
-						// Only this detached child's process group, including any descendants retaining its pipes.
-						process.kill(-child.pid, "SIGKILL");
-					} catch {
-						// The group is already empty.
-					}
-					await child.exited;
+					// Only this detached child's process group, including any descendants retaining its pipes.
+					process.kill(-child.pid, "SIGKILL");
+				} catch {
+					// The group is already empty.
 				}
-				// Use real time to bound inherited OS pipes; fake timers cannot make descendants close them.
+				// Bound the wait on pipes a surviving descendant may still hold.
 				const output = await Promise.race([
 					captured,
 					Bun.sleep(5_000).then(() => "<the test process's output stayed open>"),
@@ -195,7 +190,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tab worker exit", () => {
 				if (child.signalCode === "SIGKILL")
 					throw new Error(`the test process was SIGKILLed (configured deadline ${childDeadlineMs} ms): ${output}`);
 				expect(exitCode, output).toBe(0);
-				// A child that skipped Chromium or matched no test is not consumer proof.
+				// Exactly this test ran and passed: a child that skipped Chromium or matched no test exits 0 too.
 				expect(output).toMatch(/^\s*1 pass$/m);
 				expect(output).toMatch(/^\s*0 fail$/m);
 				return;

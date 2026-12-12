@@ -173,7 +173,7 @@ Each named tab permits one active run; Chromium-backed tabs have one worker, whi
 
 By default, omp-owned managed Chromium tabs freeze at turn settle and unfreeze on next use (`browser.freezeOnTurnEnd = true`). Owned Chromium and Tern tabs idle for 1,800 seconds are closed (`browser.idleCloseSec`; `0` disables this). `persist: true` opts a tab out of both policies, but explicit close still releases it. Relay, connected, spawned, and cmux tabs are not auto-frozen or idle-closed. When a session ends, the relay tabs omp opened close, except `persist` ones, which stay open in the user's Chrome.
 
-Project-shared managed Chromium stays running for an open tab even if the connection omp used to open it drops. Opening and closing another tab after that disconnect does not stop the original tab. Once no tabs or other clients are using Chromium, it stops after the idle delay.
+Project-shared managed Chromium stays running for an open tab even if the connection omp used to open it drops. Opening and closing another tab after that disconnect does not close the first one. Chromium stops shortly after the last tab or other client using it lets go.
 
 ## Common recovery
 
