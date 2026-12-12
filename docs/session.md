@@ -668,11 +668,49 @@ Ordinary completed appends update memory and local file storage synchronously on
 - With a daemon, local writers coordinate journal ownership by session ID and publication by path. Opening a journal to inspect it does not claim it. Closing a writer releases its claim; a lost connection releases its daemon leases. A changed byte size still raises `SessionWriteConflictError`.
 - If an older daemon lacks the session-lease protocol, the writer or `omp mv` requests a handoff to its build and uses the successor's leases. If the daemon declines or no compatible daemon is available, OMP proceeds without lock files. Concurrent appends, rewrites, moves and GC are not protected across processes in that mode.
 - A process never writes a session whose lease another live process holds: its first write moves the session to a fresh sibling `<timestamp>_<new-session-id>.jsonl` in the same directory, publishes the whole in-memory transcript there once, and continues appending incrementally. The owner's file is left untouched. Like `fork`, the sibling gets a new session id with `parentSession` pointing at the old one and keeps the provider prompt-cache key, so resume-by-id, the title index, and the picker never see two files for one id. The artifacts directory is copied in the background without overwriting files the moved session has already written; its artifact manager waits for the copy before allocating ids or resolving spills, and `flush()`/`close()` await it. `local://` and `agent://` reads that bypass the artifact manager can miss pre-move files until the copy finishes.
-- `moveTo()` refuses, before anything moves or any directory is created, to move a session another live process writes or to replace a destination file whose session (by its header id) another live process writes.
+- Explicit `moveTo()` preserves the session ID and retained entry objects, including a pending startup message. It moves the journal through the configured storage, carries stored drafts, markers, known child/advisor transcripts and their sidecars, and relocates real filesystem artifacts.
+- Where storage supports ownership claims, `moveTo()` refuses, before anything moves or any directory is created, to move a session another live process writes or to replace a destination file whose session (by its header id) another live process writes. Indexed storage also refuses relocation while that storage instance has an open writer in the source or destination session tree. This is not a cross-client tree lock; callers must quiesce independent writers before explicit movement.
+- On a journal/artifact relocation failure, the manager attempts rollback, but does not guarantee complete rollback. If a lost acknowledgement leaves the journal's location or a created sidecar's ownership unverified, the manager preserves unverified data and fails closed instead of resuming publication.
 - `isSessionLeaseHeld(sessionId)`, `omp session lease --json -- <id>...` (`{"held": [...], "unknown": [...]}`), and RPC `get_session_lease` observe ownership without taking a claim. Cross-process ownership tests run against a private daemon.
 - On the file and memory backends, a `SessionWriteConflictError` on durable bytes during a full rewrite means a writer without the lease (an older omp, an external tool) changed the file. The manager reads it back, keeps the entries it lacks as a side branch (the active leaf stays its own), and retries against the size it read, up to three times per rewrite. If that writer changes the file inside every retry, the session leaves the file to it and moves to a sibling (`reason: "contested"`) rather than re-serializing the transcript on every later write. A deleted file is recreated; a file that no longer reads as this session is left untouched and the session moves to a sibling. Indexed backends keep reporting the conflict, since there it can be the manager racing its own unconfirmed publish.
 - `appendEntriesAtomically()` groups a synchronous callback's appends into one atomic publication. Failure rolls back staged entries and repairs retained concurrent work.
 - Rewrites serve renames, entry rewrites, migrations/sanitization, move/fork, and recovery. Session-title changes normally update the fixed-width title slot and append a `title_change` audit entry instead of rewriting the body.
+
+### Per-entry write receipts
+
+`SessionManager.appendCustomMessageEntryWithWrite(...)` accepts the same custom
+message fields as `appendCustomMessageEntry(...)` and returns `{ id, write }`.
+It retains exactly one entry and forces materialization of a fresh persistent
+session, bypassing the lazy assistant-message gate. A nonpersistent manager
+refuses the operation before retaining the entry. Ordinary
+`appendCustomMessageEntry(...)` keeps its existing lazy behavior and return type.
+
+`write.state` reports pending attempts, a failed attempt's error, or a confirmed
+write's actual `sessionId` and `sessionFile`. Its fields are read-only.
+`write.subscribe(listener)` replays the current state and reports subsequent
+transitions; its return value removes the listener. `write.dispose()` stops
+observation. `write.isRetained` checks whether the manager still owns that exact
+entry object, rather than comparing paths or session IDs. A captured journal
+restored on rollback retains the same objects.
+
+Confirmation is captured with the append or full-body publication that contains
+the entry. Deferred stores must confirm that publication, not just update their
+local index. When a deferring store has no `confirmWrites`, an opted-in full-body
+write uses the manager's existing serialized async atomic publication instead of
+queueing an unconfirmable synchronous publish. Its publication promise, not an
+empty drain, confirms the write. Fenced rewrites confirm only the entries in the
+body they published; entries recorded during the write wait for their own later
+append or rewrite.
+
+Authoritative recovery republishes the retained journal after closing a failed
+writer. It can also confirm a publish whose acknowledgement was lost when
+readback matches the intended body. Receipts report a sibling destination if
+ownership recovery moved the journal. A startup recovery checks retained-entry
+ownership again inside the manager's persistence reservation; it does not rewrite
+a successor journal for an entry that journal no longer retains. Neither
+`onEntryAppended`, an empty flush/drain, nor file existence establishes per-entry
+confirmation. As with other session writes, confirmation protects against
+software crashes, not power loss; it does not add `fsync`.
 
 ### Error behavior
 

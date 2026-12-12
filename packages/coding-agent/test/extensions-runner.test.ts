@@ -64,6 +64,7 @@ import type { ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-comm
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import { getProjectAgentDir, logger, TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { noopExtensionActions } from "./helpers/sdk-bare-session";
 
 /** Extension source: `body` runs inside the default export with `pi` in scope. */
 const ext = (body: string) => `export default function(pi) {\n${body}\n}\n`;
@@ -83,19 +84,7 @@ const collectErrors = (runner: ExtensionRunner): ExtensionError[] => {
 };
 
 const actions = (overrides: Partial<ExtensionActions> = {}): ExtensionActions => ({
-	sendMessage: () => {},
-	sendUserMessage: async () => {},
-	appendEntry: () => {},
-	setLabel: () => {},
-	getActiveTools: () => [],
-	getAllTools: () => [],
-	setActiveTools: async () => {},
-	getCommands: () => [],
-	setModel: async () => false,
-	getThinkingLevel: () => undefined,
-	setThinkingLevel: () => {},
-	getSessionName: () => undefined,
-	setSessionName: async () => {},
+	...noopExtensionActions(),
 	...overrides,
 });
 

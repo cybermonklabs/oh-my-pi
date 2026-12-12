@@ -18,8 +18,10 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { stripOuterDoubleQuotes } from "@oh-my-pi/pi-coding-agent/tools/path-utils";
-import { getConfigRootDir, setAgentDir, spillFileName } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, setAgentDir, spillFileName } from "@oh-my-pi/pi-utils";
+import { SQL } from "bun";
 import { makeAssistantMessage } from "./helpers";
 
 async function headerOf(file: string): Promise<SessionHeader | undefined> {
@@ -84,9 +86,16 @@ describe("SessionManager.moveTo", () => {
 	let testAgentDir: string;
 	let cwdA: string;
 	let cwdB: string;
-	const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
+	let restoreDirs: () => void;
+	const managers = new Set<SessionManager>();
+
+	function own(manager: SessionManager): SessionManager {
+		managers.add(manager);
+		return manager;
+	}
 
 	beforeEach(async () => {
+		restoreDirs = __saveDirsForTests();
 		testAgentDir = await fsp.mkdtemp(path.join(os.tmpdir(), "omp-move-test-"));
 		setAgentDir(testAgentDir);
 		cwdA = path.join(testAgentDir, "cwd-a");
@@ -96,16 +105,22 @@ describe("SessionManager.moveTo", () => {
 	});
 
 	afterEach(async () => {
-		// Title changes open history.db under testAgentDir; Windows cannot delete an open file.
-		closeSessionIndex();
-		setAgentDir(originalAgentDir || path.join(getConfigRootDir(), "agent"));
-		if (!originalAgentDir) delete process.env.PI_CODING_AGENT_DIR;
-		await fsp.rm(testAgentDir, { recursive: true, force: true });
+		try {
+			const closed = await Promise.allSettled([...managers].map(manager => manager.close()));
+			const errors = closed.flatMap(result => (result.status === "rejected" ? [result.reason] : []));
+			if (errors.length) throw new AggregateError(errors, "Move test manager cleanup failed");
+		} finally {
+			managers.clear();
+			// Title changes open history.db; Windows cannot remove an open file.
+			closeSessionIndex();
+			restoreDirs();
+			await fsp.rm(testAgentDir, { recursive: true, force: true });
+		}
 	});
 
 	/** A cwdA session holding a flushed user + assistant turn. */
 	async function persistedSession(): Promise<SessionManager> {
-		const session = SessionManager.create(cwdA);
+		const session = own(SessionManager.create(cwdA));
 		session.appendMessage({ role: "user", content: "hello", timestamp: 1 });
 		session.appendMessage(makeAssistantMessage());
 		await session.flush();
@@ -114,7 +129,7 @@ describe("SessionManager.moveTo", () => {
 
 	/** A materialized session under a custom dir, plus its file. */
 	async function customSession() {
-		const session = SessionManager.create(cwdA, path.join(testAgentDir, "custom"));
+		const session = own(SessionManager.create(cwdA, path.join(testAgentDir, "custom")));
 		await session.ensureOnDisk();
 		const oldFile = session.getSessionFile()!;
 		return { session, oldFile, oldArtifacts: oldFile.slice(0, -".jsonl".length) };
@@ -159,7 +174,7 @@ describe("SessionManager.moveTo", () => {
 	});
 
 	it("parks non-loop input and delivers it to the same turn after the moved runtime thaws", async () => {
-		const journal = SessionManager.create(cwdA);
+		const journal = own(SessionManager.create(cwdA));
 		const id = journal.getSessionId();
 		const bucket = journal.getSessionDir();
 		const newBucket = path.join(testAgentDir, "parked-bucket");
@@ -236,7 +251,7 @@ describe("SessionManager.moveTo", () => {
 
 	for (const draft of [false, true]) {
 		it(`adopts a moved ${draft ? "lazy draft" : "persisted journal"} without recreating the old bucket`, async () => {
-			const session = draft ? SessionManager.create(cwdA) : await persistedSession();
+			const session = draft ? own(SessionManager.create(cwdA)) : await persistedSession();
 			const id = session.getSessionId();
 			const file = session.getSessionFile()!;
 			const bucket = session.getSessionDir();
@@ -320,6 +335,61 @@ describe("SessionManager.moveTo", () => {
 		const entries = await loadEntriesFromFile(session.getSessionFile()!);
 		expect(entries[0]).toMatchObject({ cwd: path.resolve(cwdB), previousSessionFiles: [path.resolve(oldFile)] });
 		expect(hasAssistant(entries)).toBe(true);
+	});
+
+	it("moves real artifacts for a SQL session into an absent parent without creating a filesystem journal", async () => {
+		const client = new SQL("sqlite::memory:");
+		const storage = await SqlSessionStorage.create({ client });
+		const session = own(SessionManager.create(cwdA, path.join(testAgentDir, "sql-source"), storage));
+		try {
+			await session.saveDraft("SQL draft beside real artifacts");
+			const originalFile = session.getSessionFile()!;
+			const originalArtifacts = artifactsOf(session);
+			const snapshot = session.captureState();
+			await Bun.write(spillPath(originalArtifacts, "7"), "real filesystem output");
+			const destinationDir = path.join(testAgentDir, "absent-parent", "nested-bucket");
+			expect(fs.existsSync(destinationDir)).toBe(false);
+
+			await session.moveTo(cwdB, destinationDir);
+
+			const movedFile = session.getSessionFile()!;
+			const movedArtifacts = artifactsOf(session);
+			expect(fs.existsSync(originalFile)).toBe(false);
+			expect(fs.existsSync(movedFile)).toBe(false);
+			expect(fs.existsSync(originalArtifacts)).toBe(false);
+			expect(await Bun.file(spillPath(movedArtifacts, "7")).text()).toBe("real filesystem output");
+			expect(await storage.readText(path.join(movedArtifacts, "draft.txt"))).toBe("SQL draft beside real artifacts");
+			const rows = (await client.unsafe("SELECT path, content FROM omp_session_files")) as Array<{
+				path: string;
+				content: string;
+			}>;
+			expect(rows.map(row => row.path).sort()).toEqual(
+				[
+					movedFile,
+					path.join(movedArtifacts, ".draft-only-session"),
+					path.join(movedArtifacts, "draft.txt"),
+				].sort(),
+			);
+			expect(rows.find(row => row.path === movedFile)?.content).toContain(session.getSessionId());
+			expect(storage.existsConfirmedSync(movedFile)).toBe(true);
+			expect(storage.existsSync(originalFile)).toBe(false);
+
+			await session.rollbackMove(snapshot);
+
+			expect(session.getSessionFile()).toBe(originalFile);
+			expect(fs.existsSync(movedArtifacts)).toBe(false);
+			expect(await Bun.file(spillPath(originalArtifacts, "7")).text()).toBe("real filesystem output");
+			expect(await session.consumeDraft()).toBe("SQL draft beside real artifacts");
+			expect(fs.existsSync(originalFile)).toBe(false);
+			expect(storage.existsConfirmedSync(originalFile)).toBe(true);
+		} finally {
+			try {
+				await session.close();
+			} finally {
+				managers.delete(session);
+				await client.end();
+			}
+		}
 	});
 
 	it("moves a custom session and artifacts when rename crosses devices", async () => {
@@ -431,7 +501,7 @@ describe("SessionManager.moveTo", () => {
 			return realAccess(target, mode);
 		});
 		await withSpies([access], async () => {
-			const session = await SessionManager.open(deniedFile, undefined, undefined, { initialCwd: cwdA });
+			const session = own(await SessionManager.open(deniedFile, undefined, undefined, { initialCwd: cwdA }));
 			const snapshot = session.captureState();
 			await session.moveTo(cwdA);
 			const movedFile = session.getSessionFile()!;
@@ -447,7 +517,7 @@ describe("SessionManager.moveTo", () => {
 	});
 
 	it("moves a fresh session's artifacts without ENOENT, then deferred persistence works", async () => {
-		const session = SessionManager.create(cwdA);
+		const session = own(SessionManager.create(cwdA));
 		const { path: artifactPath } = await session.allocateArtifactPath();
 		if (!artifactPath) throw new Error("Expected artifact path");
 		const oldArtifactDir = path.dirname(artifactPath);
@@ -486,7 +556,7 @@ describe("SessionManager.moveTo", () => {
 	// A pending user message resets #flushed; the header rewrite must still run (#flushed regression).
 	it.each([false, true])("moves a header-only session and rewrites cwd (pending user message: %p)", async pending => {
 		const explicitPath = path.join(cwdA, "explicit-session.jsonl");
-		const session = await SessionManager.open(explicitPath);
+		const session = own(await SessionManager.open(explicitPath));
 		expect(fs.existsSync(explicitPath)).toBe(true);
 		if (pending) session.appendMessage({ role: "user", content: "hello", timestamp: 1 });
 
@@ -551,7 +621,7 @@ describe("SessionManager.moveTo", () => {
 			expect(fs.existsSync(oldFile)).toBe(false);
 			const crashPath = path.join(testAgentDir, "crashed-move.jsonl");
 			fs.writeFileSync(crashPath, fs.readFileSync(dest, "utf8"));
-			const reopened = (await SessionManager.open(crashPath)).getEntries();
+			const reopened = own(await SessionManager.open(crashPath)).getEntries();
 			expect(hasUserMessage(reopened, "during move crash window")).toBe(true);
 			expect(
 				reopened.some(
@@ -565,7 +635,7 @@ describe("SessionManager.moveTo", () => {
 
 	it("materializes an ensureOnDisk session when moveTo races the queued rewrite", async () => {
 		// Starting moveTo() before ensureOnDisk()'s queued rewrite runs must not cancel it.
-		const session = SessionManager.create(cwdA);
+		const session = own(SessionManager.create(cwdA));
 		const ensure = session.ensureOnDisk();
 		await session.moveTo(cwdB);
 		await ensure;

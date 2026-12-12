@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
-import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import {
@@ -10,15 +9,15 @@ import {
 	watchAndReportPromptResult,
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-prompt-results";
 import { RpcSessionSettleWatcher } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-session-settle";
-import type { RpcCommand, RpcPromptStatus } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
-import { isRecord, readJsonl, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { withTimeout } from "@oh-my-pi/pi-utils";
 import type { ExtensionActions } from "../src/extensibility/extensions/types";
 import { type InitializeExtensionsOptions, initializeExtensions } from "../src/modes/runtime-init";
 import { type AgentSession, type AgentSessionEvent, PromptDroppedError } from "../src/session/agent-session";
 import type { CostCapRefusal } from "../src/session/cost-gate";
 import { USER_INTERRUPT_LABEL } from "../src/session/messages";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { expectWireResult, withRawRpc } from "./helpers/raw-rpc";
 import { fakeSettleSession } from "./helpers/settle-session";
 import { createTestSession, disposeTestSessions, onDispose } from "./helpers/t-agent-session-7";
 
@@ -94,112 +93,6 @@ const WAIT_MS = 5_000;
 const interrupt = { reason: USER_INTERRUPT_LABEL };
 // The normalization spy holds these bytes before any image decoder sees them.
 const image: ImageContent = { type: "image", mimeType: "image/png", data: "AAAA" };
-
-type WireFrame = Record<string, unknown>;
-
-type RawRpc = {
-	send: (command: RpcCommand) => Promise<void>;
-	until: (description: string, done: () => boolean) => Promise<void>;
-	response: (id: string) => Promise<void>;
-	held: (message: string) => Promise<void>;
-	finish: (...ids: string[]) => Promise<void>;
-	seen: WireFrame[];
-};
-
-async function withRawRpc(run: (rpc: RawRpc) => Promise<void>, { holdFirstSetup = false } = {}): Promise<void> {
-	await using dir = await TempDir.create("omp-rpc-prompt-drop-");
-	const child = Bun.spawn(
-		[
-			process.execPath,
-			path.join(import.meta.dir, "fixtures", "prompt-drop-rpc-agent.ts"),
-			...(holdFirstSetup ? ["hold-first-setup"] : []),
-		],
-		{
-			cwd: dir.path(),
-			env: { ...Bun.env, PI_CODING_AGENT_DIR: dir.path(), PI_NO_TITLE: "1" },
-			stdin: "pipe",
-			stdout: "pipe",
-			stderr: "inherit",
-		},
-	);
-	const seen: WireFrame[] = [];
-	const reader = readJsonl<unknown>(child.stdout)[Symbol.asyncIterator]();
-	const read = async () => {
-		const next = await reader.next();
-		if (next.done) return false;
-		if (isRecord(next.value)) seen.push(next.value);
-		return true;
-	};
-	const send = async (command: RpcCommand) => {
-		child.stdin.write(`${JSON.stringify(command)}\n`);
-		await withTimeout(Promise.resolve(child.stdin.flush()), WAIT_MS, `writing ${command.type} ${command.id}`);
-	};
-	const until = (description: string, done: () => boolean, timeoutMs = WAIT_MS) =>
-		withTimeout(
-			(async () => {
-				while (!done()) {
-					if (!(await read())) throw new Error(`RPC output ended while waiting for ${description}`);
-				}
-			})(),
-			timeoutMs,
-			`RPC timed out waiting for ${description}`,
-		);
-	const response = async (id: string) => {
-		const find = () => seen.find(frame => frame.type === "response" && frame.id === id);
-		await until(`response ${id}`, () => find() !== undefined);
-		expect(find()).toMatchObject({ success: true });
-	};
-	const held = (message: string) =>
-		until(message, () =>
-			seen.some(
-				frame => frame.type === "extension_ui_request" && frame.method === "notify" && frame.message === message,
-			),
-		);
-	const finish = async (...ids: string[]) => {
-		await until(`prompt_result for ${ids.join(", ")}`, () =>
-			ids.every(id => seen.some(frame => frame.type === "prompt_result" && frame.id === id)),
-		);
-		// Read through EOF so an extra result after either prompt's yield still fails the row.
-		child.stdin.end();
-		await withTimeout(
-			(async () => {
-				while (await read()) {}
-			})(),
-			WAIT_MS,
-			"RPC stdout did not close",
-		);
-		expect(await withTimeout(child.exited, WAIT_MS, "RPC fixture did not exit")).toBe(0);
-	};
-	try {
-		// Cold Bun child startup loads RPC and extension dependencies before emitting `ready`.
-		await until("ready", () => seen.some(frame => frame.type === "ready"), 20_000);
-		await run({ send, until, response, held, finish, seen });
-	} catch (cause) {
-		const trace = seen.map(({ type, id, command, success, status, agentInvoked, message }) => ({
-			type,
-			id,
-			command,
-			success,
-			status,
-			agentInvoked,
-			...(type === "extension_ui_request" ? { message } : {}),
-		}));
-		const message = cause instanceof Error ? cause.message : String(cause);
-		throw new Error(`${message}\nRPC frames: ${JSON.stringify(trace)}`, { cause });
-	} finally {
-		child.kill("SIGKILL");
-		await withTimeout(child.exited, WAIT_MS, "RPC fixture did not stop");
-	}
-}
-
-function expectWireResult(frames: WireFrame[], id: string, status: RpcPromptStatus): void {
-	const response = frames.findIndex(frame => frame.type === "response" && frame.id === id);
-	const results = frames.filter(frame => frame.type === "prompt_result" && frame.id === id);
-	expect(response).toBeGreaterThanOrEqual(0);
-	expect(results).toHaveLength(1);
-	expect(frames.indexOf(results[0])).toBeGreaterThan(response);
-	expect(results[0]).toMatchObject({ status, agentInvoked: true });
-}
 
 describe("RPC prompt_result for a dropped prompt", () => {
 	test.each([
@@ -369,7 +262,7 @@ function startWatchedPrompt(session: AgentSession, images?: ImageContent[]) {
 	);
 	const ack = watchAndReportPromptResult({
 		ticket: results.begin("P"),
-		startPrompt: onPromptAdmitted => session.prompt("racing", { images, onPromptAdmitted, throwOnDrop: true }),
+		startPrompt: ownership => session.prompt("racing", { images, ...ownership, throwOnDrop: true }),
 		results,
 		onError: () => {},
 		extensionUserMessageTracker: new RpcExtensionUserMessageTracker(),
@@ -935,31 +828,6 @@ describe("reportPromptResult", () => {
 			outcome("req_1", "error", { agentInvoked: false, error: { message: "No model selected.", retryable: false } }),
 		]);
 	});
-});
-
-test("marks triggerTurn extension custom messages as agent work", async () => {
-	let markCount = 0;
-	let sentOptions: { triggerTurn?: boolean } | undefined;
-	const actions = await extensionActions(
-		{
-			sendCustomMessage: async (_message: unknown, options?: { triggerTurn?: boolean }) => {
-				sentOptions = options;
-				return true;
-			},
-		},
-		{
-			reportSendError: (_action, error) => {
-				throw error;
-			},
-			markAgentInvokingMessage: () => {
-				markCount++;
-			},
-		},
-	);
-	actions.sendMessage({ ...custom, attribution: "user" }, { triggerTurn: true });
-	await flushFrames();
-	expect(markCount).toBe(1);
-	expect(sentOptions).toEqual({ triggerTurn: true });
 });
 
 test("a no-turn extension send outside a prompt scope does not leak a rejection", async () => {

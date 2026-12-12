@@ -57,6 +57,7 @@ import type { LoopConditionConfig } from "../../modes/view-model/status-line/loo
 import type { LivePhase } from "../../modes/view-model/apps/live-visualizer";
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
 import type { ContextBreakdown } from "../../session/context-usage";
+import type { StartupMessageReceipt } from "../../session/startup-message-barrier";
 import type {
 	Api,
 	AssistantMessage,
@@ -2484,6 +2485,9 @@ export interface ExtensionAPI {
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" },
 	): void;
 
+	/** Retain one startup message without a turn, with a receipt for its confirmed backing write. */
+	sendStartupMessage<T = unknown>(message: CustomMessagePayload<T>): Promise<StartupMessageReceipt>;
+
 	/** Send a user prompt: idle starts a turn; streaming queues as steer unless deliverAs is set.
 	 *  `deliverAs: "aside"` injects at the next step boundary without interrupting the in-flight tool
 	 *  batch while streaming, except that it ends a running interruptible `wait`; idle still starts a turn.
@@ -2799,6 +2803,7 @@ export interface ExtensionRuntimeState {
 /** Action implementations for ExtensionAPI methods. */
 export interface ExtensionActions {
 	sendMessage: SendMessageHandler;
+	sendStartupMessage: <T = unknown>(message: CustomMessagePayload<T>) => Promise<StartupMessageReceipt>;
 	sendUserMessage: SendUserMessageHandler;
 	appendEntry: AppendEntryHandler;
 	setLabel: (targetId: string, label: string | undefined) => void;

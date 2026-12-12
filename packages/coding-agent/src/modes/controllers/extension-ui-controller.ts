@@ -381,6 +381,7 @@ export class ExtensionUiController {
 		const sessionManager = this.ctx.sessionManager;
 		const actions: ExtensionActions = {
 			sendMessage: this.#sendExtensionMessage,
+			sendStartupMessage: message => session.sendStartupMessage(message),
 			sendUserMessage: this.#sendExtensionUserMessage,
 			appendEntry: (customType, data) => {
 				sessionManager.appendCustomEntry(customType, data);

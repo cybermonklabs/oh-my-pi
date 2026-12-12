@@ -11,8 +11,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { IpcConnection, ipcEndpoint, Process, processOutputFiles } from "@oh-my-pi/pi-natives";
-import { isSameProcess, processStartTime } from "../../src/daemon/children";
+import { isSameProcess, processStartTime } from "@oh-my-pi/pi-coding-agent/daemon/children";
 import {
 	DAEMON_DIR_ENV,
 	DAEMON_PROTOCOL_VERSION,
@@ -27,10 +26,10 @@ import {
 	type OpenRequest,
 	type ProcSpec,
 	type UnitSnapshot,
-} from "../../src/daemon/protocol";
+} from "@oh-my-pi/pi-coding-agent/daemon/protocol";
+import { IpcConnection, ipcEndpoint, Process, processOutputFiles } from "@oh-my-pi/pi-natives";
 
 const PACKAGE_ROOT = path.resolve(import.meta.dir, "..", "..");
-const CLI_ENTRY = path.join(PACKAGE_ROOT, "src", "cli.ts");
 const START_TIMEOUT_MS = 20_000;
 const HELLO_TIMEOUT_MS = 5_000;
 
@@ -201,24 +200,30 @@ export class TestDaemon {
 	/** `OMP_DAEMON_DIR` of the daemon. */
 	readonly dir: string;
 	readonly #env: Record<string, string>;
+	readonly #packageRoot: string;
 	readonly #conns = new Set<DaemonConn>();
 	/** Every unit pid any answer named, with its start time, so nothing outlives the test. */
 	readonly #pids = new Map<number, number>();
 	#proc: Bun.Subprocess | undefined;
 	#spawns = 0;
 
-	private constructor(root: string, env: Record<string, string>) {
+	private constructor(root: string, env: Record<string, string>, packageRoot: string) {
 		this.root = root;
 		this.dir = path.join(root, "daemon");
 		this.#env = env;
+		this.#packageRoot = packageRoot;
 	}
 
 	/** Spawn a daemon in a fresh temp dir and return it with a first connection. */
 	static async start(
-		options: { env?: Record<string, string> } = {},
+		options: {
+			env?: Record<string, string>;
+			/** Run this source package's CLI instead of the harness workspace's CLI. */
+			packageRoot?: string;
+		} = {},
 	): Promise<{ daemon: TestDaemon; conn: DaemonConn }> {
 		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "omp-dt-")));
-		const daemon = new TestDaemon(root, options.env ?? {});
+		const daemon = new TestDaemon(root, options.env ?? {}, options.packageRoot ?? PACKAGE_ROOT);
 		try {
 			const conn = await daemon.spawn();
 			return { daemon, conn };
@@ -261,8 +266,8 @@ export class TestDaemon {
 		env.PI_CODING_AGENT_DIR = path.join(this.root, "agent");
 		Object.assign(env, this.#env);
 		this.#spawns++;
-		const proc = Bun.spawn([process.execPath, CLI_ENTRY, DAEMON_WORKER_ARG], {
-			cwd: PACKAGE_ROOT,
+		const proc = Bun.spawn([process.execPath, path.join(this.#packageRoot, "src", "cli.ts"), DAEMON_WORKER_ARG], {
+			cwd: this.#packageRoot,
 			env,
 			stdin: "ignore",
 			stdout: "ignore",

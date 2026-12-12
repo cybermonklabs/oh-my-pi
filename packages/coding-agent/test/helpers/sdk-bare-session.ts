@@ -21,6 +21,9 @@ export function bareSessionOptions(): CreateAgentSessionOptions {
 
 export const noopExtensionActions = (): ExtensionActions => ({
 	sendMessage: () => {},
+	sendStartupMessage: async () => {
+		throw new Error("Startup message action is not configured in this test.");
+	},
 	sendUserMessage: async () => {},
 	appendEntry: () => {},
 	setLabel: () => {},

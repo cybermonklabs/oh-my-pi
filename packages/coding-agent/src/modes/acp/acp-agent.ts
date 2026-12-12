@@ -3445,6 +3445,7 @@ export class AcpAgent implements Agent {
 
 		extensionRunner.initialize(
 			{
+				sendStartupMessage: message => record.session.sendStartupMessage(message),
 				sendMessage: (message, options) => {
 					record.session.sendCustomMessage(message, options).catch((error: unknown) => {
 						logger.warn("ACP extension sendMessage failed", { error });

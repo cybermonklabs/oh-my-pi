@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Added
+
+- Extensions can send a startup message with `pi.sendStartupMessage()`: `receipt.written` resolves once the note is stored, and the session starts no turn until then. RPC prompts held meanwhile keep their original ticket.
+
+### Fixed
+
+- RPC `prompt_result` reports the run its prompt claimed, not an unrelated run that started while the prompt waited.
+- An `abort_and_prompt` that already answered reports a later replacement failure only in its `prompt_result`, without a second response.
+- Moving SQL-backed sessions keeps startup messages, drafts, subagent transcripts and saved artifacts with the same session.
+
 ## [19.5.0] - 2026-12-11
 
 ### Breaking Changes

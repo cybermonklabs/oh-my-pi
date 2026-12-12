@@ -33,7 +33,7 @@ Extensions can combine all of the following in one module:
 - slash commands (`pi.registerCommand(...)`)
 - keyboard shortcuts and flags
 - custom message rendering
-- session/message injection APIs (`sendMessage`, `sendUserMessage`, `appendEntry`)
+- session/message injection APIs (`sendMessage`, `sendStartupMessage`, `sendUserMessage`, `appendEntry`)
 
 Import host values from the package root, `@oh-my-pi/pi-coding-agent`, and UI from `@oh-my-pi/pi-tui` (nodes, JSX, signals). Both resolve to the host's own copy inside the omp binary. Deeper coding-agent paths also resolve, but they name internal files: when a file moves, a static import of it stops the whole extension from loading. `@oh-my-pi/pi-tui` is gone; an extension importing it does not load (see [Migrating from pi-tui](#migrating-from-pi-tui)). Besides the extension types and the theme service (`getThemeByName`, `onThemeChange`, …), the root exports these helpers:
 
@@ -128,7 +128,7 @@ Core methods:
 - `registerMessageRenderer`, `registerAssistantThinkingRenderer`, `registerAssistantTextRenderer`, `registerTranscriptPresenter`, `registerLinkScheme`
 - `registerComposerShape`
 - `setLabel`, `getFlag`
-- `sendMessage`, `sendUserMessage`, `appendEntry`, `exec`
+- `sendMessage`, `sendStartupMessage`, `sendUserMessage`, `appendEntry`, `exec`
 - `getActiveTools`, `getAllTools`, `setActiveTools` — tool selection belongs to `pi`, not to handler contexts (`ctx` has no tool-selection methods). They throw while the factory runs and work from `session_start` on: every session, subagents included, activates its initial tools before `session_start`, so `pi.getActiveTools()` there returns the starting set and `await pi.setActiveTools(...)` there shapes what the model sees from the first turn (e.g. hide tools when `ctx.agent.kind === "sub"`).
 - `getCommands`
 - `getSessionName`, `setSessionName`
@@ -447,6 +447,97 @@ ends or the next prompt starts; a `/new` or session switch that interrupts the
 run saves it to the session being left. Like `!!` and `$$` runs, it leaves a
 shown composer prediction in place and does not hold back a queued follow-up,
 since the model's view is unchanged.
+
+### Startup messages and write receipts
+
+`await pi.sendStartupMessage(message)` retains one custom message in agent state
+and the session journal without starting a turn. It uses the same payload
+normalization as `sendMessage`; `display: true` paints the message immediately.
+It is available after runtime initialization, including from `session_start`.
+It does not wait for `session_start` handlers to finish.
+
+```ts
+import { StartupMessageCancelledError } from "@oh-my-pi/pi-coding-agent";
+import startupContext from "./startup-context.md" with { type: "text" };
+
+pi.on("session_start", async (_event, ctx) => {
+	const receipt = await pi.sendStartupMessage({
+		customType: "com.example.startup",
+		content: startupContext,
+		display: true,
+	});
+	// Acquisition means the journal retains the entry, not that storage accepted it.
+	void receipt.written.then(
+		written => {
+			// written.entryId identifies that same entry in written.sessionFile.
+			ctx.ui.notify(`Startup context written: ${written.entryId}`, "info");
+		},
+		error => {
+			if (error instanceof StartupMessageCancelledError) {
+				ctx.ui.notify(`Startup context cancelled: ${error.reason}`, "info");
+				return;
+			}
+			ctx.ui.notify(String(error), "error");
+		},
+	);
+});
+```
+
+Do not await `receipt.written` inside `session_start`: that handler has a
+30-second timeout, while backing-write recovery can take longer. Attach an
+observer and return after acquiring the receipt, as above.
+
+The returned `StartupMessageReceipt` has `entryId`, a live read-only `state` view,
+and `written: Promise<StartupMessageWritten>`. `written` resolves only when the
+backing write containing that entry is confirmed. Its result includes the
+actual `sessionId` and `sessionFile` targeted by that write, including a sibling
+file chosen after an ownership conflict. A local index update, file existence
+check, or empty flush is not confirmation.
+
+The call installs a session-owned first-turn write barrier synchronously, before
+payload normalization. The barrier remains closed through pending and failed
+writes; only the entry's write confirmation opens it. The host holds primary
+turns before model-capable setup and before claiming a run. This includes
+prompts, extension turns, IRC wakes, idle background deliveries, queue drains,
+scheduled continuations, and streaming-edit recovery. A held admission keeps
+the session unsettled without making `isStreaming` true. Ordinary non-turn
+`sendMessage` writes keep their existing delivery and return contracts.
+
+After a failed attempt, the host retries the retained journal through persistence
+recovery. It never appends another copy of the startup message. One recovery runs
+at a time, starting after 250 ms, with the delay doubling to a 5000 ms maximum.
+Retries continue while the manager retains the original entry, including after
+indeterminate failures. A recovery that returns without confirming the entry does
+not open the barrier or resolve `written`. If a failed replacement or terminal
+journal release loses that entry, recovery stops and the receipt is cancelled.
+An internal move to a sibling file retains the entry and continues recovery.
+Recovery waits for a pending replacement to settle before treating entry loss as
+terminal, so a rolled-back switch can restore the original entry.
+
+`state` is `pending` (with `attempts` and optional `lastError`), `failed` (with
+`attempts` and `error`), `written` (with `attempts`, `sessionId`, and `sessionFile`),
+or `cancelled` (with `reason`). Transient errors never reject `written`. Disposing
+the session, or committing a new session, switch, fork, or branch, cancels an
+unwritten receipt and rejects `written` with `StartupMessageCancelledError`. An
+in-place clear/reset keeps the barrier; a vetoed or rolled-back switch does not
+cancel it.
+
+Aborting an input cancels that input's wait, not the startup note or its recovery
+timer. Later input in the same session still waits for the same write. An
+in-place clear waits for the note to be written before changing context; an
+abort or session end can cancel that wait. Print mode drains extension sends
+held by the startup write before it submits its own initial input. Receipt
+acquisition is not part of that send drain, so it cannot wait for its own startup turn.
+
+The call refuses a second startup message while one is unwritten, refuses while
+a run is streaming, and requires a persistent session. Nonpersistent sessions
+fail explicitly after installing a closed barrier; they retain no startup entry
+and return no receipt. Payload normalization or append-acquisition errors also
+leave the installed barrier failed and closed. These no-receipt failures schedule
+no recovery: there is no acquired entry to confirm. Ordinary non-opt-in
+nonpersistent sessions are unchanged. The startup entry forces materialization
+even before any assistant reply. Confirmation provides the existing
+software-crash durability guarantee, not `fsync` or power-loss safety.
 
 ## 2) Handler context (`ExtensionContext`)
 

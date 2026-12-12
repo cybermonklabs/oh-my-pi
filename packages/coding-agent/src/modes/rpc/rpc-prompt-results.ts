@@ -13,12 +13,14 @@
  * queue reports at the first yield after its own message left the queue, and
  * `aborted` once a host queue edit takes that message back.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { stripRawHttpRequestDiagnostics } from "@oh-my-pi/pi-ai/utils/http-inspector";
 import { toError } from "@oh-my-pi/pi-utils";
 import { type AgentSessionEvent, PromptDroppedError } from "../../session/agent-session";
+import type { PromptOptions } from "../../session/agent-session-types";
 import type { CostCapRefusal } from "../../session/cost-gate";
 import { isSessionSettled, type SessionSettleState } from "../../session/session-settle";
 import type { RpcScheduledTurnProbe } from "./rpc-session-settle";
@@ -34,10 +36,14 @@ interface RunOutcome {
 	error?: RpcPromptError;
 }
 
+interface ClaimedRun {
+	outcome?: RunOutcome;
+}
+
 interface OpenPrompt {
-	/** `agent_start` count at acceptance; a later start begins a run this prompt may own. */
+	/** Legacy builtin/scheduled-work boundary; direct prompt pipelines require an explicit claim. */
 	startsAtBegin: number;
-	/** Outcome of the first run started after acceptance, once the agent yielded it. */
+	/** The first yield carrying this prompt's own work, retained until its promise settles. */
 	ownOutcome?: RunOutcome;
 	/** The prompt's own message on the steer or follow-up queue: the last message `onPromptQueued` reported. */
 	queuedMessage?: AgentMessage;
@@ -51,6 +57,9 @@ interface OpenPrompt {
 	ownRunStarted: boolean;
 	/** The cost gate's latest refusal at acceptance; a newer one refused this prompt before dispatch. */
 	refusalAtBegin: CostCapRefusal | undefined;
+	/** Explicit prompt pipelines cannot adopt runs observed before their successful claim. */
+	requiresClaim: boolean;
+	claimedMessage?: AgentMessage;
 }
 
 /**
@@ -63,9 +72,8 @@ interface OpenPrompt {
  * a child agent (see {@link RpcSessionSettleWatcher}), which `sessionSettled`
  * on the frame reports.
  *
- * A prompt dispatched as a fresh turn owns the first run that starts after it
- * was accepted, so a late `agent_end` from an earlier run never settles it, and
- * it reports that run's yield even while a steer or follow-up stays queued. A
+ * A direct prompt owns only the run whose exact message its successful claim
+ * reports. Observations made while it is unclaimed cannot settle it. A
  * prompt queued into a live run (steer/follow-up) resolves while that run
  * streams and reports at the first yield after its own message left the queue;
  * other queued input does not delay it, and a host queue edit that takes its
@@ -73,7 +81,11 @@ interface OpenPrompt {
  */
 export class RpcPromptResults {
 	#agentStarts = 0;
+	#currentRun: ClaimedRun | undefined;
+	#messageRuns = new WeakMap<AgentMessage, ClaimedRun>();
 	#open = new Map<RpcPromptTicket, OpenPrompt>();
+	#pendingReports = 0;
+	#reportsDrained: PromiseWithResolvers<void> | undefined;
 	readonly #session: SessionSettleState;
 	readonly #output: (frame: RpcPromptResultFrame) => void;
 	readonly #scheduledTurn: RpcScheduledTurnProbe | undefined;
@@ -116,13 +128,14 @@ export class RpcPromptResults {
 	}
 
 	/** Open a ticket before the prompt starts any work. Close it with exactly one report or {@link discard}. */
-	begin(id: string | undefined): RpcPromptTicket {
+	begin(id: string | undefined, requiresClaim = false): RpcPromptTicket {
 		const ticket: RpcPromptTicket = { id };
 		this.#open.set(ticket, {
 			startsAtBegin: this.#agentStarts,
 			refusalAtBegin: this.#costCapRefusal?.(),
 			waiting: false,
 			ownRunStarted: false,
+			requiresClaim,
 		});
 		return ticket;
 	}
@@ -130,6 +143,38 @@ export class RpcPromptResults {
 	/** Drop a ticket whose command was rejected before it was accepted (no `prompt_result` is owed). */
 	discard(ticket: RpcPromptTicket): void {
 		this.#open.delete(ticket);
+	}
+
+	/**
+	 * Switch a direct prompt pipeline to explicit claims before it starts. A
+	 * builtin/local command keeps its existing own-work contract until then.
+	 * Discard observations made during native input preprocessing.
+	 */
+	unclaimed(ticket: RpcPromptTicket): void {
+		const open = this.#open.get(ticket);
+		if (!open) return;
+		open.requiresClaim = true;
+		open.ownOutcome = undefined;
+		open.ownRunStarted = false;
+	}
+
+	/** Bind only the successful claim's exact message, irrespective of agent_start timing. */
+	claimed(ticket: RpcPromptTicket, message: AgentMessage): void {
+		const open = this.#open.get(ticket);
+		if (!open) return;
+		open.claimedMessage = message;
+		const outcome = this.#messageRuns.get(message)?.outcome;
+		if (outcome) open.ownOutcome ??= outcome;
+	}
+
+	/** Builtins such as /retry own their scheduled work rather than a direct prompt claim. */
+	localWork(ticket: RpcPromptTicket): void {
+		const open = this.#open.get(ticket);
+		if (!open) return;
+		open.requiresClaim = false;
+		open.startsAtBegin = this.#agentStarts;
+		open.ownOutcome = undefined;
+		open.refusalAtBegin = this.#costCapRefusal?.();
 	}
 
 	/**
@@ -149,9 +194,16 @@ export class RpcPromptResults {
 	settle(ticket: RpcPromptTicket): void {
 		const open = this.#open.get(ticket);
 		if (!open) return;
+		if (open.requiresClaim && !open.claimedMessage && !open.queuedMessage) {
+			// Explicit pipelines report their own pre-dispatch drop through dropped().
+			// Neither streaming state nor a session-wide cost refusal proves ownership.
+			this.dropped(ticket);
+			return;
+		}
 		if (open.ownOutcome) {
 			this.#report(ticket, true, open.ownOutcome);
 		} else if (
+			open.claimedMessage !== undefined ||
 			this.#session.isStreaming ||
 			this.#agentStarts > open.startsAtBegin ||
 			(open.queuedMessage !== undefined && this.#isQueued?.(open.queuedMessage) === true)
@@ -159,7 +211,8 @@ export class RpcPromptResults {
 			// Queued into a live run, its own run paused for agent-owned follow-up work (e.g. a retry),
 			// or its own message still queued on an idle session (held by an abort).
 			open.waiting = true;
-			open.ownRunStarted = this.#agentStarts > open.startsAtBegin;
+			open.ownRunStarted =
+				open.claimedMessage !== undefined || (!open.requiresClaim && this.#agentStarts > open.startsAtBegin);
 		} else {
 			// Idle with no run since acceptance: the cost gate refused the work, or an
 			// abort won the race before it reached the agent. A prompt that reports its
@@ -199,11 +252,18 @@ export class RpcPromptResults {
 	 */
 	abortOpen(): void {
 		for (const [ticket, open] of this.#open) {
-			if (open.waiting) this.#report(ticket, true, { status: "aborted" });
-			// A prompt with no run started since it was accepted was not detached: a
-			// command still running (for example the extension command that made the
-			// change) keeps its ticket for the run it starts in the new session.
-			else if (this.#agentStarts > open.startsAtBegin) open.ownOutcome ??= { status: "aborted" };
+			if (open.waiting && (!open.requiresClaim || open.claimedMessage || open.queuedMessage)) {
+				this.#report(ticket, true, { status: "aborted" });
+			}
+			// A command still executing a local session change keeps its ticket
+			// for the work it starts afterwards. Held admissions unwind via dropped().
+			else if (
+				open.claimedMessage ||
+				open.queuedMessage ||
+				(!open.requiresClaim && this.#agentStarts > open.startsAtBegin)
+			) {
+				open.ownOutcome ??= { status: "aborted" };
+			}
 		}
 	}
 
@@ -232,20 +292,27 @@ export class RpcPromptResults {
 	observe(event: AgentSessionEvent): void {
 		if (event.type === "agent_start") {
 			this.#agentStarts++;
+			this.#currentRun = {};
 			this.#refusalAtRunStart = this.#costCapRefusal?.();
+			return;
+		}
+		if (event.type === "message_start" && this.#currentRun) {
+			if (event.message.role === "assistant" || event.message.role === "toolResult") return;
+			this.#messageRuns.set(event.message, this.#currentRun);
 			return;
 		}
 		if (this.#open.size === 0) return;
 		if (event.type !== "agent_end" && (event.type !== "agent_pause" || !event.yielded)) return;
 		// A request the cost gate refused during this run is its outcome, whatever message ended it.
 		const outcome = this.#costCapOutcome(this.#refusalAtRunStart) ?? runOutcome(event.messages);
+		if (this.#currentRun) this.#currentRun.outcome = outcome;
 		// A joined prompt with no message of its own on a queue waits until no steer/follow-up stays queued.
 		const queueDrained = this.#session.queuedMessageCount === 0;
 		for (const [ticket, open] of this.#open) {
 			if (this.#ownsYield(open)) {
 				if (open.waiting) this.#report(ticket, true, outcome);
 				else open.ownOutcome ??= outcome;
-			} else if (open.waiting && !open.queuedMessage && queueDrained) {
+			} else if (!open.requiresClaim && open.waiting && !open.queuedMessage && queueDrained) {
 				this.#report(ticket, true, outcome);
 			}
 		}
@@ -259,6 +326,7 @@ export class RpcPromptResults {
 	 */
 	#ownsYield(open: OpenPrompt): boolean {
 		if (open.queuedMessage) return this.#isQueued?.(open.queuedMessage) !== true;
+		if (open.requiresClaim) return open.claimedMessage !== undefined && this.#messageRuns.has(open.claimedMessage);
 		if (open.waiting) return open.ownRunStarted;
 		return this.#agentStarts > open.startsAtBegin;
 	}
@@ -270,22 +338,37 @@ export class RpcPromptResults {
 		return costCapOutcome(refusal);
 	}
 
+	/** Flush deferred results before the RPC output channel closes during teardown. */
+	drain(): Promise<void> {
+		if (this.#pendingReports === 0) return Promise.resolve();
+		this.#reportsDrained ??= Promise.withResolvers<void>();
+		return this.#reportsDrained.promise;
+	}
+
 	#report(ticket: RpcPromptTicket, agentInvoked: boolean, outcome: RunOutcome): void {
 		if (!this.#open.delete(ticket)) return;
+		this.#pendingReports++;
 		// A prompt command's response is written after the handler's remaining
 		// microtasks; deferring to the next macrotask keeps every prompt_result
 		// behind the response for the same id and lets queue drains land before
 		// `sessionSettled` is read.
 		setImmediate(() => {
-			const frame: RpcPromptResultFrame = {
-				type: "prompt_result",
-				id: ticket.id,
-				agentInvoked,
-				status: outcome.status,
-				sessionSettled: this.#sessionSettled?.() ?? isSessionSettled(this.#session, this.#scheduledTurn),
-			};
-			if (outcome.error) frame.error = outcome.error;
-			this.#output(frame);
+			try {
+				const frame: RpcPromptResultFrame = {
+					type: "prompt_result",
+					id: ticket.id,
+					agentInvoked,
+					status: outcome.status,
+					sessionSettled: this.#sessionSettled?.() ?? isSessionSettled(this.#session, this.#scheduledTurn),
+				};
+				if (outcome.error) frame.error = outcome.error;
+				this.#output(frame);
+			} finally {
+				if (--this.#pendingReports === 0) {
+					this.#reportsDrained?.resolve();
+					this.#reportsDrained = undefined;
+				}
+			}
 		});
 	}
 }
@@ -326,9 +409,14 @@ function promptError(message: AssistantMessage): RpcPromptError {
 	return error;
 }
 
+type RpcPromptOwnership = Pick<PromptOptions, "onPromptClaimed" | "onPromptQueued">;
+
 type RpcExtensionUserMessageScope = {
+	active: boolean;
+	ownership?: RpcPromptOwnership;
 	hasAgentMessageTask: boolean;
 	pendingAgentMessageTasks: Set<Promise<void>>;
+	dropped?: PromptDroppedError;
 };
 
 /**
@@ -338,18 +426,32 @@ type RpcExtensionUserMessageScope = {
  * with triggerTurn; that prompt's result must wait for the agent work.
  */
 export class RpcExtensionUserMessageTracker {
-	#activePromptScopes = new Set<RpcExtensionUserMessageScope>();
+	#scope = new AsyncLocalStorage<RpcExtensionUserMessageScope>();
+
+	/** Capture at send creation, not after its promise resolves or across other prompts. */
+	promptOptions(): RpcPromptOwnership | undefined {
+		const scope = this.#scope.getStore();
+		if (!scope?.active || !scope.ownership) return undefined;
+		return {
+			onPromptClaimed: message => {
+				scope.hasAgentMessageTask = true;
+				scope.ownership?.onPromptClaimed?.(message);
+			},
+			onPromptQueued: messages => {
+				scope.hasAgentMessageTask = true;
+				scope.ownership?.onPromptQueued?.(messages);
+			},
+		};
+	}
 
 	markAgentMessageTask(): void {
-		for (const scope of this.#activePromptScopes) {
-			scope.hasAgentMessageTask = true;
-		}
+		const scope = this.#scope.getStore();
+		if (scope?.active) scope.hasAgentMessageTask = true;
 	}
 
 	trackAgentMessageTask(task: Promise<unknown>): void {
-		for (const scope of this.#activePromptScopes) {
-			this.#trackAgentMessageTaskForScope(scope, task);
-		}
+		const scope = this.#scope.getStore();
+		if (scope?.active) this.#trackAgentMessageTaskForScope(scope, task);
 	}
 
 	#trackAgentMessageTaskForScope(scope: RpcExtensionUserMessageScope, task: Promise<unknown>): void {
@@ -357,7 +459,9 @@ export class RpcExtensionUserMessageTracker {
 			() => {
 				scope.hasAgentMessageTask = true;
 			},
-			() => {},
+			error => {
+				if (error instanceof PromptDroppedError) scope.dropped = error;
+			},
 		);
 		scope.pendingAgentMessageTasks.add(scopedTask);
 		void scopedTask.finally(() => {
@@ -371,29 +475,35 @@ export class RpcExtensionUserMessageTracker {
 		}
 	}
 
-	watchPrompt<T>(startPrompt: () => Promise<T>): {
+	watchPrompt<T>(
+		startPrompt: () => Promise<T>,
+		ownership?: RpcPromptOwnership,
+	): {
 		prompt: Promise<T>;
 		hasAgentMessageTask: () => boolean;
 		waitForAgentMessageTasks: () => Promise<void>;
+		droppedPrompt: () => PromptDroppedError | undefined;
 	} {
 		const scope: RpcExtensionUserMessageScope = {
+			active: true,
+			ownership,
 			hasAgentMessageTask: false,
 			pendingAgentMessageTasks: new Set(),
 		};
-		this.#activePromptScopes.add(scope);
 		let prompt: Promise<T>;
 		try {
-			prompt = startPrompt();
+			prompt = this.#scope.run(scope, startPrompt);
 		} catch (error) {
-			this.#activePromptScopes.delete(scope);
+			scope.active = false;
 			throw error;
 		}
 		return {
 			prompt: prompt.finally(() => {
-				this.#activePromptScopes.delete(scope);
+				scope.active = false;
 			}),
 			hasAgentMessageTask: () => scope.hasAgentMessageTask,
 			waitForAgentMessageTasks: () => this.#waitForAgentMessageTasks(scope),
+			droppedPrompt: () => scope.dropped,
 		};
 	}
 }
@@ -402,26 +512,30 @@ export class RpcExtensionUserMessageTracker {
  * Route a started prompt's resolution into its `prompt_result`: `false` without
  * extension-scheduled agent work completes locally, agent work settles through
  * the run, and a drop before dispatch reports its own outcome. Other rejections
- * are reported via `onError` and as a failed result.
+ * fail the result and call `onError` when a command-error response is still owed.
  */
 export function reportPromptResult(input: {
 	ticket: RpcPromptTicket;
 	prompt: Promise<boolean>;
 	results: RpcPromptResults;
-	onError: (error: Error) => void;
+	onError?: (error: Error) => void;
 	hasExtensionAgentMessageTask?: () => boolean;
 	waitForExtensionAgentMessageTasks?: () => Promise<void>;
+	droppedExtensionPrompt?: () => PromptDroppedError | undefined;
 }): void {
 	void input.prompt
 		.then(async agentInvoked => {
 			if (!agentInvoked) await input.waitForExtensionAgentMessageTasks?.();
-			if (agentInvoked || input.hasExtensionAgentMessageTask?.()) input.results.settle(input.ticket);
+			const extensionInvoked = input.hasExtensionAgentMessageTask?.() === true;
+			const dropped = input.droppedExtensionPrompt?.();
+			if (dropped && !agentInvoked && !extensionInvoked) return input.results.dropped(input.ticket, dropped.refusal);
+			if (agentInvoked || extensionInvoked) input.results.settle(input.ticket);
 			else input.results.completeLocal(input.ticket);
 		})
 		.catch(cause => {
 			if (cause instanceof PromptDroppedError) return input.results.dropped(input.ticket, cause.refusal);
 			const error = toError(cause);
-			input.onError(error);
+			input.onError?.(error);
 			input.results.fail(input.ticket, error.message);
 		});
 }
@@ -429,21 +543,29 @@ export function reportPromptResult(input: {
 /**
  * Start a prompt under extension-message tracking and report its `prompt_result`.
  *
- * `startPrompt` receives an admission callback to forward as
- * `PromptOptions.onPromptAdmitted`. The returned promise resolves once the
- * prompt is admitted, or once it settles without ever being admitted; it never
- * rejects, since drops and failures already report their `prompt_result`.
+ * `startPrompt` receives one ownership object to forward into the prompt options:
+ * admission, successful claim, and exact queued messages. The returned promise
+ * resolves once the prompt is admitted, or once it settles without admission;
+ * it never rejects, since drops and failures already report their `prompt_result`.
  * Await it to acknowledge the command only after admission.
  */
 export function watchAndReportPromptResult(input: {
 	ticket: RpcPromptTicket;
-	startPrompt: (onPromptAdmitted: () => void) => Promise<boolean>;
+	startPrompt: (
+		ownership: Pick<PromptOptions, "onPromptAdmitted" | "onPromptClaimed" | "onPromptQueued">,
+	) => Promise<boolean>;
 	results: RpcPromptResults;
-	onError: (error: Error) => void;
+	onError?: (error: Error) => void;
 	extensionUserMessageTracker: RpcExtensionUserMessageTracker;
 }): Promise<void> {
 	const admitted = Promise.withResolvers<void>();
-	const trackedPrompt = input.extensionUserMessageTracker.watchPrompt(() => input.startPrompt(admitted.resolve));
+	input.results.unclaimed(input.ticket);
+	const ownership = {
+		onPromptAdmitted: admitted.resolve,
+		onPromptClaimed: (message: AgentMessage) => input.results.claimed(input.ticket, message),
+		onPromptQueued: (messages: readonly AgentMessage[]) => input.results.queued(input.ticket, messages),
+	};
+	const trackedPrompt = input.extensionUserMessageTracker.watchPrompt(() => input.startPrompt(ownership), ownership);
 	reportPromptResult({
 		ticket: input.ticket,
 		prompt: trackedPrompt.prompt,
@@ -451,6 +573,7 @@ export function watchAndReportPromptResult(input: {
 		onError: input.onError,
 		hasExtensionAgentMessageTask: trackedPrompt.hasAgentMessageTask,
 		waitForExtensionAgentMessageTasks: trackedPrompt.waitForAgentMessageTasks,
+		droppedExtensionPrompt: trackedPrompt.droppedPrompt,
 	});
 	const settled = () => admitted.resolve();
 	void trackedPrompt.prompt.then(settled, settled);

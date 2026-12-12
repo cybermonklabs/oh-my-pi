@@ -257,6 +257,11 @@ the run goes on.
 
 `session.prompt(text, options?)` is the primary entry point.
 
+If a startup message is unwritten, primary-turn admission waits before
+model-capable setup and run ownership. The session remains unsettled during
+this hold without making `isStreaming` true. With no startup barrier, prompt
+timing and busy behavior are unchanged.
+
 Behavior:
 
 1. optional command/template expansion (`/` commands, custom commands, file slash commands, prompt templates)
@@ -276,9 +281,38 @@ Related APIs:
 - `steer(text, images?, { attribution? })`
 - `followUp(text, images?, { synthetic?, attribution? })`
 - `sendCustomMessage({ customType, content, ... }, { deliverAs?, triggerTurn? })`
+- `sendStartupMessage({ customType, content, ... })`
+- `isStartupMessageBarrierOpen` (read-only property)
+- `waitForStartupMessageBarrier(signal?)`
 - `abort()`
 
 `deliverAs: "aside"` (both APIs) delivers at the next agent step boundary without interrupting the current tool batch, instead of steering (which skips remaining tools) or waiting for the run to finish. The one exception is a running interruptible `wait` or `vibe_wait`, which an aside ends so the message is not delayed behind it. When the session is idle both start a turn instead (in plan mode the custom message is folded into context without a turn).
+
+`sendStartupMessage` installs its barrier synchronously and returns a receipt
+after retaining one custom message without starting a turn. Receipt acquisition
+is not backing confirmation: `receipt.written` resolves only when storage
+confirms the write containing that entry, with its actual session ID and path.
+Pending and failed writes keep primary turns held while the host retries the
+retained journal. The call requires persistent storage and refuses while a run
+is streaming or another startup write is pending. A payload-normalization or
+append-acquisition error leaves the installed barrier closed; without a retained
+entry, no recovery is scheduled.
+
+`isStartupMessageBarrierOpen` is true when no barrier is installed or its write
+has been confirmed; it is not a session-liveness check.
+`waitForStartupMessageBarrier(signal?)` returns `"open"`, `"aborted"` (signal,
+disposal or barrier cancellation), or `"woken"` (an input-generation change).
+After `"woken"`, recheck the session and barrier before waiting again: waking
+does not confirm the write. There is no built-in deadline, and aborting the
+observer's signal does not cancel the startup note.
+
+An input abort cancels that input's admission, not the note or recovery; later
+input in the same session still waits. Disposal or a committed session
+replacement cancels an unwritten receipt and rejects `written` with
+`StartupMessageCancelledError`; a vetoed or rolled-back replacement retains it.
+Do not await `written` inside the 30-second `session_start` handler. Observe its
+completion and cancellation separately from acquisition, as in
+[Startup messages and write receipts](extensions.md#startup-messages-and-write-receipts).
 
 ## Idle maintenance
 

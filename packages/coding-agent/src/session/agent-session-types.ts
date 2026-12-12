@@ -545,6 +545,12 @@ export interface PromptOptions {
 	 */
 	onPromptAdmitted?: () => void;
 	/**
+	 * Called only after this prompt successfully claims a fresh agent run, not
+	 * on admission or a rejected busy/missing-model claim. `message` is the exact
+	 * message submitted to that run; its events can arrive before this callback.
+	 */
+	onPromptClaimed?: (message: AgentMessage) => void;
+	/**
 	 * Called synchronously when this prompt is pushed onto the steer or
 	 * follow-up queue, just before {@link onPromptAdmitted}, with the messages it
 	 * pushed (its hidden companions, then the prompt), so a caller can tell them
@@ -562,6 +568,32 @@ export interface PromptOptions {
 	 * prompt before anything is sent.
 	 */
 	followUps?: readonly PromptFollowUp[];
+}
+
+/** Synchronous admission on the open path; a closed barrier returns a wait. */
+export type AdmitPrompt = (generation: number, signal?: AbortSignal) => boolean | Promise<boolean>;
+
+export type PromptCustomMessageOptions = Pick<
+	PromptOptions,
+	| "streamingBehavior"
+	| "toolChoice"
+	| "onPromptAdmitted"
+	| "onPromptClaimed"
+	| "followUps"
+	| "throwOnDrop"
+	| "onPromptQueued"
+> & {
+	queueChipText?: string;
+	queueOnly?: boolean;
+};
+
+export interface SendCustomMessageOptions {
+	triggerTurn?: boolean;
+	deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
+	queueChipText?: string;
+	acceptTerminalEmptyStop?: boolean;
+	onPromptClaimed?: PromptOptions["onPromptClaimed"];
+	onPromptQueued?: PromptOptions["onPromptQueued"];
 }
 
 /** Payload for {@link AgentSession.setPromptDropped}: a user prompt cancelled
@@ -615,6 +647,9 @@ export interface SendUserMessageOptions {
 	deliverAs?: "steer" | "followUp" | "aside";
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
+	/** Host correlation for a fresh run or the exact messages put onto a queue. */
+	onPromptClaimed?: PromptOptions["onPromptClaimed"];
+	onPromptQueued?: PromptOptions["onPromptQueued"];
 }
 
 /** Result from cycleModel(). */

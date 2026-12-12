@@ -231,8 +231,12 @@ async function runPrintModeCore(
 		}
 	}
 	// Set up extensions for print mode (no UI, no command context)
+	let startupSends: Promise<unknown>[] | undefined = [];
 	await initializeExtensions(session, {
 		mode: mode === "json" ? "json" : "print",
+		trackExtensionSend: task => {
+			if (!session.isStartupMessageBarrierOpen) startupSends?.push(task);
+		},
 		reportSendError: (action, err) => {
 			process.stderr.write(
 				`Extension ${action === "extension_send" ? "sendMessage" : "sendUserMessage"} failed: ${err.message}\n`,
@@ -524,6 +528,14 @@ async function runPrintModeCore(
 		costCapRefusalBeforeTurn = session.costCapRefusal;
 		await logger.time("print:prompt", () => submitCliPrompt(cliPromptHost, text, { images, commandStart }));
 	};
+
+	// Startup acquisition is not an ordinary send. Its independent write can release
+	// these extension turns before print input takes the next turn.
+	while (startupSends.length > 0) {
+		const pending = startupSends.splice(0);
+		await Promise.allSettled(pending);
+	}
+	startupSends = undefined;
 
 	// Inputs run in order. The merged stdin/@file message is never dispatched
 	// (see dispatchCliMessage): it always prompts the model with its text.

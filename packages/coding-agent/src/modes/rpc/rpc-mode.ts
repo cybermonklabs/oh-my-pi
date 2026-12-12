@@ -13,7 +13,7 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { type AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { OAuthError } from "@oh-my-pi/pi-ai/error";
 import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
@@ -65,7 +65,7 @@ import { agentMesh } from "../../irc/mesh";
 import { disposeLocalMcpHost } from "../../mcp/host/local";
 import type { MCPManager } from "../../mcp/manager";
 import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
-import type { RestoredQueuedMessage } from "../../session/agent-session-types";
+import type { PromptOptions, RestoredQueuedMessage } from "../../session/agent-session-types";
 import { CACHE_WARMING_MODES } from "../../session/cache-warmer";
 import type { NewSessionOptions } from "../../session/session-entries";
 import {
@@ -318,16 +318,14 @@ export async function runRpcSkillCommand(
 	invocation: RpcSkillInvocation,
 	streamingBehavior: "steer" | "followUp" = "steer",
 	prebuilt?: BuiltSkillPromptMessage,
-	onPromptAdmitted?: () => void,
+	ownership?: Pick<PromptOptions, "onPromptAdmitted" | "onPromptQueued" | "onPromptClaimed">,
 	images?: ImageContent[],
-	onPromptQueued?: (queued: readonly AgentMessage[]) => void,
 ): Promise<boolean> {
 	const built = prebuilt ?? (await session.buildUserSkillPrompt(invocation.skill, invocation));
 	return session.promptCustomMessage(createSkillPromptMessage(built, images), {
 		streamingBehavior,
 		queueChipText: built.details.prompt,
-		onPromptAdmitted,
-		onPromptQueued,
+		...ownership,
 		throwOnDrop: true,
 	});
 }
@@ -369,15 +367,14 @@ export async function dispatchRpcSkillPrompt(input: {
 	// reports it separately as a prompt_result.
 	await watchAndReportPromptResult({
 		ticket: input.ticket,
-		startPrompt: onPromptAdmitted =>
+		startPrompt: ownership =>
 			runRpcSkillCommand(
 				input.session,
 				invocation,
 				input.streamingBehavior ?? "steer",
 				built,
-				onPromptAdmitted,
+				ownership,
 				input.images,
-				queued => input.results.queued(input.ticket, queued),
 			),
 		results: input.results,
 		onError: input.onError,
@@ -407,6 +404,8 @@ export interface RpcInputFrameDeps {
 	output: RpcOutput;
 	errorResponse: (id: string | undefined, command: string, message: string) => RpcResponse;
 	trackBackgroundTask?: (task: Promise<void>) => void;
+	/** A startup-held clear must leave the serial tail free for cancellation and replacement. */
+	isStartupMessageBarrierOpen?: () => boolean;
 	pendingExtensionRequests: Map<string, PendingExtensionRequest>;
 	onHostToolResult: (frame: RpcHostToolResult) => void;
 	onHostToolUpdate: (frame: RpcHostToolUpdate) => void;
@@ -518,6 +517,7 @@ export function dispatchRpcInputFrame(parsed: unknown, deps: RpcInputFrameDeps):
 		command.type === "prompt" ||
 		command.type === "steer" ||
 		command.type === "resume" ||
+		(command.type === "clear_context" && deps.isStartupMessageBarrierOpen?.() === false) ||
 		command.type === "abort_and_deliver_queue" ||
 		command.type === "dictation_start" ||
 		command.type === "follow_up" ||
@@ -2145,11 +2145,14 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		},
 		onShutdown: () => {
 			shutdownState.requested = true;
+			// A held admission must unwind before the shutdown coordinator drains it.
+			if (!session.isStartupMessageBarrierOpen) session.beginDispose();
 			dictationBridge.dispose();
 		},
 		trackAgentInvokingMessage: task => {
 			extensionUserMessageTracker.trackAgentMessageTask(task);
 		},
+		getPromptOwnership: () => extensionUserMessageTracker.promptOptions(),
 		// Headless hosts get the extension runner's no-op UI: hasUI=false, dialogs resolve to defaults.
 		uiContext: headless ? undefined : rpcUiContext,
 	});
@@ -2204,6 +2207,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			await disposeLocalMcpHost();
 			// The notice frame this failure queued must reach the client before the
 			// process ends (review 3983906393).
+			await promptResults.drain();
 			await outputWriter.close();
 			try {
 				await writeStderrLineFlushed(formatPersistenceDurabilityFailure(persistenceFailure.message));
@@ -2214,6 +2218,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		}
 		// A failure that already reported and then recovered still leaves its notice
 		// queued here, so the success path drains the same queue before it exits.
+		await promptResults.drain();
 		await outputWriter.close();
 		process.exit(0);
 	};
@@ -2239,8 +2244,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// extensions run). Wait for its outcome before admitting that frame or discarding it.
 	let clearingContext: Promise<void> | undefined;
 	const isCurrentInput = async (command: RpcCommand): Promise<boolean> => {
-		if (clearingContext) await clearingContext;
-		return inputGate.isCurrent(command);
+		while (clearingContext) await clearingContext;
+		return !session.isDisposed && inputGate.isCurrent(command);
 	};
 	type OrderedUserInput = Extract<RpcCommand, { type: "prompt" | "steer" | "follow_up" | "abort_and_prompt" }>;
 	type OrderedInputOutcome = "local" | "cancelled" | "admitted" | "builtin-agent";
@@ -2298,6 +2303,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				// it leads to, come before session_settled. Released before a returned prompt is dispatched.
 				const releaseSettle = settleWatcher.hold();
 				try {
+					promptResults.localWork(ticket);
 					const builtinResult = await executeAcpBuiltinSlashCommand(text, {
 						session,
 						sessionManager: session.sessionManager,
@@ -2361,16 +2367,16 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			if (!(await isCurrent()) || !ticket) return "cancelled";
 			await watchAndReportPromptResult({
 				ticket,
-				startPrompt: onPromptAdmitted =>
+				startPrompt: ownership =>
 					session.prompt(text, {
 						images,
 						...(command.type === "prompt" ? { streamingBehavior: command.streamingBehavior } : {}),
-						onPromptAdmitted,
-						onPromptQueued: queued => promptResults.queued(ticket, queued),
+						...ownership,
 						throwOnDrop: true,
 					}),
 				results: promptResults,
-				onError: onPromptError(command.id, command.type),
+				// A responded replacement carries any setup error in its original result.
+				onError: command.type === "prompt" ? onPromptError(command.id, command.type) : undefined,
 				extensionUserMessageTracker,
 			});
 			return "admitted";
@@ -2404,7 +2410,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			case "prompt": {
 				// Taken before any dispatch so a builtin that schedules a turn (e.g. `/retry`)
 				// cannot start its run ahead of the prompt's event-stream position.
-				const ticket = promptResults.begin(id);
+				const ticket = promptResults.begin(id, true);
 				try {
 					// Ack after admission, including hooks and skill image preparation, so a
 					// queue edit sent after this response finds the message.
@@ -2500,16 +2506,17 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				goalController.stopForHostAbort();
 				abortBuiltinCommands("RPC command aborted by host");
 				await session.abort({ reason: USER_INTERRUPT_LABEL });
-				const ticket = promptResults.begin(id);
+				const ticket = promptResults.begin(id, true);
+				// This command keeps its response-after-abort exception. The same
+				// ticket stays unclaimed if preprocessing installs a startup barrier.
 				void dispatchOrderedUserInput(command, ticket).then(
 					outcome => {
 						if (outcome === "cancelled") promptResults.dropped(ticket);
 						else if (outcome === "local") promptResults.completeLocal(ticket);
 					},
 					(cause: unknown) => {
-						// Already acknowledged: owe the late same-id error and a failed prompt_result.
+						// Already acknowledged: fail this ticket without a second response.
 						const promptError = cause instanceof Error ? cause : new Error(String(cause));
-						onPromptError(id, "abort_and_prompt")(promptError);
 						promptResults.fail(ticket, promptError.message);
 					},
 				);
@@ -2534,7 +2541,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					void settleWatcher.check();
 					return success(id, "clear_context", { droppedCount: result.droppedCount });
 				} finally {
-					clearingContext = undefined;
+					if (clearingContext === clear.promise) clearingContext = undefined;
 					clear.resolve();
 				}
 			}
@@ -3380,6 +3387,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		output,
 		errorResponse: error,
 		trackBackgroundTask: task => shutdownCoordinator.track(task),
+		isStartupMessageBarrierOpen: () => session.isStartupMessageBarrierOpen,
 		pendingExtensionRequests,
 		onHostToolResult: frame => hostToolBridge.handleResult(frame),
 		onHostToolUpdate: frame => hostToolBridge.handleUpdate(frame),
@@ -3408,6 +3416,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	hostToolBridge.close("RPC client disconnected before host tool execution completed");
 	hostUriBridge.clear("RPC client disconnected before host URI request completed");
 	dictationBridge.dispose();
+	// Cancel startup admissions before either serial or background command drains.
+	if (!session.isStartupMessageBarrierOpen) session.beginDispose();
 	await liveBridge.stop();
 	await inputDispatcher.drain();
 	// A backgrounded builtin (e.g. a /mcp reauth browser wait) must not park
