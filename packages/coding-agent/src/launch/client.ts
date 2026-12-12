@@ -21,6 +21,8 @@ import {
 const CONNECT_TIMEOUT_MS = 10_000;
 const CONNECT_RETRY_MS = 50;
 const TOKEN_FILE = "broker.token";
+/** Delay before replaying a completion its sink failed to handle, without dropping browser leases. */
+const COMPLETION_RETRY_MS = 2_000;
 /**
  * The broker must outlive whichever omp process happened to spawn it: other
  * clients (and persistent daemons) still hold its lease. Bun on Windows puts
@@ -60,6 +62,8 @@ export interface DaemonBrokerClient {
 	/** Canonical project directory or synthetic directory identifying a global scope. */
 	readonly projectDir: string;
 	request(operation: DaemonOperation, signal?: AbortSignal): Promise<DaemonRpcResult>;
+	/** Called after a dropped connection reconnects so holders can retake connection-owned leases. */
+	onReconnect(sink: () => void): () => void;
 	close(): void;
 }
 
@@ -102,6 +106,8 @@ function requestTimeoutMs(operation: DaemonOperation): number {
 	switch (operation.op) {
 		case "start":
 			return (operation.spec.ready?.timeoutMs ?? CONNECT_TIMEOUT_MS) + 5_000;
+		case "open":
+			return (operation.awaitReady === false ? 0 : (operation.spec.ready?.timeoutMs ?? 0)) + 30_000;
 		case "wait":
 		case "logs":
 		case "stop":
@@ -119,12 +125,18 @@ class SocketDaemonClient implements DaemonBrokerClient {
 	readonly #seenCompletionIds = new Set<string>();
 	readonly #idleGraceMs: number | undefined;
 	readonly #pending = new Map<string, PendingRequest>();
+	/** Opens whose caller gave up; their eventual successful answer still needs its lease returned. */
+	readonly #abandonedOpens = new Map<string, DaemonOperation>();
+	readonly #reconnectSinks = new Set<() => void>();
 	readonly #completionSinks = new Map<string, (notification: DaemonCompletionNotification) => Promise<void> | void>();
 	readonly #completionUnsubscribes = new Set<string>();
 	readonly #preservedCompletionOwners = new Set<string>();
 	readonly #completionReplays = new Set<string>();
 	readonly #inFlightCompletionIds = new Set<string>();
 	readonly #completionSubscriptionId = crypto.randomUUID();
+	readonly #retryCompletionOwners = new Set<string>();
+	#completionReplayTimer: NodeJS.Timeout | undefined;
+	#connectedOnce = false;
 	#socket: IpcConnection | undefined;
 	#connectPromise: Promise<void> | undefined;
 	#closed = false;
@@ -143,6 +155,7 @@ class SocketDaemonClient implements DaemonBrokerClient {
 		if (signal?.aborted) throw new Error("Daemon broker request aborted");
 		await this.#connect();
 		const socket = this.#socket;
+		if (signal?.aborted) throw new Error("Daemon broker request aborted");
 		if (!socket || socket.closed) throw new Error("Daemon broker socket is unavailable");
 
 		const completionUnsubscribes = [...this.#completionUnsubscribes];
@@ -153,6 +166,7 @@ class SocketDaemonClient implements DaemonBrokerClient {
 			const pending = this.#pending.get(id);
 			if (!pending) return;
 			this.#pending.delete(id);
+			if (operation.op === "open") this.#abandonedOpens.set(id, operation);
 			pending.removeAbort?.();
 			reject(new Error(`Daemon ${operation.op} request timed out`));
 		}, requestTimeoutMs(operation));
@@ -160,6 +174,7 @@ class SocketDaemonClient implements DaemonBrokerClient {
 		if (signal) {
 			const abort = (): void => {
 				if (!this.#pending.delete(id)) return;
+				if (operation.op === "open") this.#abandonedOpens.set(id, operation);
 				clearTimeout(timer);
 				reject(new Error("Daemon broker request aborted"));
 				// Dropping the local entry alone leaves the broker polling a wait or
@@ -182,6 +197,7 @@ class SocketDaemonClient implements DaemonBrokerClient {
 			JSON.stringify({
 				id,
 				token: this.#token,
+				unitLeases: true,
 				owners: [...this.#completionSinks.keys()],
 				detachedOwners: [...this.#preservedCompletionOwners],
 				completionEvents: true,
@@ -206,12 +222,26 @@ class SocketDaemonClient implements DaemonBrokerClient {
 		this.#closed = true;
 		clearTimeout(this.#completionReconnectTimer);
 		this.#completionReconnectTimer = undefined;
+		clearTimeout(this.#completionReplayTimer);
+		this.#completionReplayTimer = undefined;
+		this.#retryCompletionOwners.clear();
+		this.#reconnectSinks.clear();
+		this.#abandonedOpens.clear();
 		this.#socket?.destroy();
 		this.#completionSinks.clear();
 		this.#preservedCompletionOwners.clear();
 		this.#completionReplays.clear();
 		this.#socket = undefined;
 		this.#rejectPending(new Error("Daemon broker client closed"));
+	}
+
+	onReconnect(sink: () => void): () => void {
+		this.#reconnectSinks.add(sink);
+		this.#scheduleReconnect();
+		return () => {
+			this.#reconnectSinks.delete(sink);
+			this.#cancelReconnectIfUnused();
+		};
 	}
 
 	onCompletion(
@@ -225,29 +255,35 @@ class SocketDaemonClient implements DaemonBrokerClient {
 		return options => {
 			if (this.#completionSinks.get(owner) !== sink) return;
 			this.#completionSinks.delete(owner);
+			this.#retryCompletionOwners.delete(owner);
+			this.#completionReplays.delete(owner);
 			if (options?.preservePending) {
 				this.#preservedCompletionOwners.add(owner);
 			} else {
 				this.#preservedCompletionOwners.delete(owner);
 				this.#completionUnsubscribes.add(owner);
 			}
-			if (this.#completionSinks.size === 0 && this.#completionReconnectTimer) {
-				clearTimeout(this.#completionReconnectTimer);
-				this.#completionReconnectTimer = undefined;
-			}
+			this.#cancelReconnectIfUnused();
 			this.#publishCompletionOwners();
 		};
 	}
 
 	#publishCompletionOwners(): void {
 		if (this.#closed) return;
-		void this.request({ op: "ping" }).catch(() => this.#scheduleCompletionReconnect());
+		void this.request({ op: "ping" }).catch(() => this.#scheduleReconnect());
 	}
 
-	#scheduleCompletionReconnect(): void {
+	#cancelReconnectIfUnused(): void {
+		if (this.#completionSinks.size === 0 && this.#reconnectSinks.size === 0) {
+			clearTimeout(this.#completionReconnectTimer);
+			this.#completionReconnectTimer = undefined;
+		}
+	}
+
+	#scheduleReconnect(): void {
 		if (
 			this.#closed ||
-			this.#completionSinks.size === 0 ||
+			(this.#completionSinks.size === 0 && this.#reconnectSinks.size === 0) ||
 			this.#completionReconnectTimer !== undefined ||
 			(this.#socket !== undefined && !this.#socket.closed)
 		) {
@@ -258,6 +294,20 @@ class SocketDaemonClient implements DaemonBrokerClient {
 			this.#publishCompletionOwners();
 		}, CONNECT_RETRY_MS);
 		this.#completionReconnectTimer.unref();
+	}
+
+	#scheduleCompletionReplay(owner: string): void {
+		this.#retryCompletionOwners.add(owner);
+		if (this.#completionReplayTimer !== undefined) return;
+		this.#completionReplayTimer = setTimeout(() => {
+			this.#completionReplayTimer = undefined;
+			for (const retry of this.#retryCompletionOwners) {
+				if (this.#completionSinks.has(retry)) this.#completionReplays.add(retry);
+			}
+			this.#retryCompletionOwners.clear();
+			this.#publishCompletionOwners();
+		}, COMPLETION_RETRY_MS);
+		this.#completionReplayTimer.unref();
 	}
 
 	async #connect(): Promise<void> {
@@ -328,12 +378,24 @@ class SocketDaemonClient implements DaemonBrokerClient {
 		socket.start(
 			line => this.#onLine(line),
 			() => {
-				// One stable error regardless of the close reason.
-				if (this.#socket === socket) this.#socket = undefined;
+				if (this.#socket !== socket) return;
+				this.#socket = undefined;
+				this.#abandonedOpens.clear();
 				this.#rejectPending(new Error("Daemon broker connection closed"));
-				this.#scheduleCompletionReconnect();
+				this.#scheduleReconnect();
 			},
 		);
+		const reconnected = this.#connectedOnce;
+		this.#connectedOnce = true;
+		if (reconnected) {
+			for (const sink of this.#reconnectSinks) {
+				try {
+					sink();
+				} catch (error) {
+					logger.warn("Daemon broker reconnect sink failed", { error: toError(error).message });
+				}
+			}
+		}
 	}
 
 	#onLine(line: string): void {
@@ -367,7 +429,24 @@ class SocketDaemonClient implements DaemonBrokerClient {
 		}
 		const response = message;
 		const pending = this.#pending.get(response.id);
-		if (!pending) return;
+		if (!pending) {
+			const abandoned = this.#abandonedOpens.get(response.id);
+			if (!abandoned) return;
+			this.#abandonedOpens.delete(response.id);
+			if (response.ok) {
+				try {
+					const result = parseDaemonRpcResult(abandoned, response.result);
+					if (result.op === "open" && result.lease !== undefined) {
+						void this.request({ op: "release", lease: result.lease }).catch(error =>
+							logger.debug("Failed to release an abandoned browser lease", { error: toError(error).message }),
+						);
+					}
+				} catch (error) {
+					logger.warn("Invalid abandoned browser open response", { error: toError(error).message });
+				}
+			}
+			return;
+		}
 		this.#pending.delete(response.id);
 		clearTimeout(pending.timer);
 		pending.removeAbort?.();
@@ -405,7 +484,9 @@ class SocketDaemonClient implements DaemonBrokerClient {
 				completionId: message.completionId,
 				error: error instanceof Error ? error.message : String(error),
 			});
-			this.#socket?.destroy();
+			// A socket close would relinquish every active browser lease. Replay the unacked
+			// completion on this connection instead; failure again schedules another replay.
+			this.#scheduleCompletionReplay(message.owner);
 		} finally {
 			this.#inFlightCompletionIds.delete(message.completionId);
 		}
@@ -418,6 +499,7 @@ class SocketDaemonClient implements DaemonBrokerClient {
 			JSON.stringify({
 				id: crypto.randomUUID(),
 				token: this.#token,
+				unitLeases: true,
 				owners: [...this.#completionSinks.keys()],
 				detachedOwners: [...this.#preservedCompletionOwners],
 				completionEvents: true,

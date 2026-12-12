@@ -605,6 +605,24 @@ const STOP_TRANSACTION_TIMER: PgOpeningStatement = {
 	needs: "transaction_timeout",
 };
 
+/**
+ * The last statement of every opening, after every `SET LOCAL`: the store's
+ * own bounds, its statements, and an append's check of the read-only default
+ * and its fence run in this savepoint. An error there aborts only the
+ * savepoint, which undoes only the settings made in it
+ * (`AbortSubTransaction`, `src/backend/access/transam/xact.c`), so every
+ * `SET LOCAL` of the opening stays in force until the store's `ROLLBACK`
+ * (or, after an append's first round trip, its `COMMIT`, which then answers
+ * `ROLLBACK`). Without it the error aborts the transaction itself, and
+ * `AbortTransaction` discards the transaction's `SET LOCAL` values at once:
+ * while the aborted transaction waits for the store's `ROLLBACK`, the
+ * session's own values hold again, and an `idle_in_transaction_session_timeout`
+ * another client left (1 ms, say) ends the connection before the `ROLLBACK`
+ * arrives. `COMMIT` commits the savepoint with the transaction and `ROLLBACK`
+ * rolls back both, so the store sends no `RELEASE` and no `ROLLBACK TO`.
+ */
+const WORK_SAVEPOINT: PgOpeningStatement = { sql: "SAVEPOINT omp_session_work" };
+
 function buildOpening(): PgOpeningStatement[] {
 	const statements = new Map<string, PgOpeningStatement>();
 	for (const setting of PG_SESSION_SETTINGS) {
@@ -627,16 +645,17 @@ function buildOpening(): PgOpeningStatement[] {
 		...rest.filter(statement => statement.needs === undefined),
 		...conditionalHead,
 		...rest.filter(statement => statement.needs !== undefined),
+		WORK_SAVEPOINT,
 	];
 }
 
 /**
  * The write opening's statements in the order the store sends them: `BEGIN`,
  * the `application_name` mark, `exit_on_error`, the three timeouts, every
- * other set-local entry in list order, and last the statements that need a
+ * other set-local entry in list order, then the statements that need a
  * parameter some supported server lacks, each with that parameter:
  * `transaction_timeout`'s two ({@link STOP_TRANSACTION_TIMER}, then `TO
- * DEFAULT`) first.
+ * DEFAULT`) first. Last, on every server, {@link WORK_SAVEPOINT}.
  */
 export const PG_OPENING: readonly PgOpeningStatement[] = buildOpening();
 

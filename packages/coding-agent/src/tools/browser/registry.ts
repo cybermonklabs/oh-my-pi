@@ -24,6 +24,7 @@ import { UPDATE_RELAY_EXTENSION, waitForRelayExtension } from "./relay/probe";
 import { ensureSharedBrowser } from "./shared-daemon";
 import type { TernKind } from "./tern/kind";
 import { TernSocketClient } from "./tern/wire";
+import type { UnitLease } from "./unit-lease";
 
 export type PuppeteerBrowserKind =
 	| {
@@ -57,8 +58,10 @@ export interface PuppeteerBrowserHandle extends BrowserHandleCommon {
 	pid?: number;
 	/** OMP-owned temp Chromium profile directory removed on dispose (process-local headless launches). */
 	userDataDir?: string;
-	/** Broker daemon backing this handle; dispose disconnects instead of closing, kill routes to the broker. */
+	/** Broker daemon backing this handle; dispose disconnects rather than stopping a shared browser. */
 	sharedDaemon?: { name: string; projectDir: string };
+	/** Exactly this acquisition's lease; other consumers keep their own. */
+	daemonLease?: UnitLease;
 	subprocess?: Subprocess;
 	stealth: { browserSession: CDPSession | null; override: UserAgentOverride | null };
 }
@@ -416,13 +419,9 @@ async function disposeBrowserHandle(handle: BrowserHandle, opts: ReleaseBrowserO
 	}
 	if (handle.kind.kind === "headless") {
 		if (handle.sharedDaemon) {
-			// The broker owns the Chromium; this process only drops its CDP
-			// connection. `kill` is scoped to spawned-app browsers — stopping the
-			// shared daemon here would tear down every other session's tabs. The
-			// daemon dies with the last omp client in the project (broker idle
-			// teardown), when its CDP endpoint stops answering after a failed tab
-			// cleanup (`stopSharedBrowserIfUnreachable`), or via an explicit stop
-			// (`write proc://<name>/kill`).
+			// The broker owns Chromium. Drop only our CDP connection and lease;
+			// its idle policy decides when the last consumer has let go. `kill`
+			// must never stop another session's shared browser.
 			if (handle.browser.connected) {
 				try {
 					handle.browser.disconnect();
@@ -430,6 +429,7 @@ async function disposeBrowserHandle(handle: BrowserHandle, opts: ReleaseBrowserO
 					logger.debug("Failed to disconnect from shared browser", { error: (err as Error).message });
 				}
 			}
+			await handle.daemonLease?.release();
 			return;
 		}
 		if (handle.browser.connected) await closeLaunchedBrowser(handle.browser);
@@ -479,6 +479,7 @@ async function openSharedHeadlessHandle(
 		);
 	}
 	const vp = opts.viewport ?? DEFAULT_VIEWPORT;
+	let lease: UnitLease | undefined;
 	try {
 		const shared = await ensureSharedBrowser({
 			projectDir: opts.cwd,
@@ -491,6 +492,7 @@ async function openSharedHeadlessHandle(
 				`Shared browser daemon unavailable (broker start or Chromium launch failed); check \`omp ps\` for omp.browser.* daemons and ${getLogsDir()} for details`,
 			);
 		}
+		lease = shared.lease;
 		const puppeteer = await loadPuppeteer();
 		const browser = await connectPuppeteer(puppeteer, {
 			browserWSEndpoint: shared.wsEndpoint,
@@ -514,10 +516,12 @@ async function openSharedHeadlessHandle(
 			browser,
 			wsEndpoint: shared.wsEndpoint,
 			sharedDaemon: { name: shared.daemonName, projectDir: shared.projectDir },
+			daemonLease: shared.lease,
 			refCount: 0,
 			stealth: { browserSession: null, override: null },
 		};
 	} catch (err) {
+		await lease?.release();
 		if (err instanceof ToolAbortError || err instanceof ToolError) throw err;
 		if (opts.signal?.aborted) throw new ToolAbortError("Browser open aborted");
 		throw new ToolError(`Shared browser attach failed: ${err instanceof Error ? err.message : String(err)}`);
