@@ -13,6 +13,8 @@
 - RPC stdin EOF cancels a session's Biome scans without discarding diagnostic outcomes that settle before the session is disposed.
 - Unusable Biome reports retain the CLI's stderr cause instead of reporting only a missing or malformed JSON report.
 - Biome takes its executable from a configured path, a local install between the file and the session directory, or `$PATH`. A file outside the session directory never runs that project's own install; its project still supplies the working directory and configuration.
+- A successful explicit `lsp` diagnostics call supersedes a file's older late diagnostics. Later late diagnostics do not repeat the findings it showed, and still report an error it no longer showed when a write brings it back, also when two explicit calls of an unchanged file overlap.
+- HTML exports show home directories in late diagnostics messages as `~`.
 
 ## [18.18.6] - 2026-11-09
 

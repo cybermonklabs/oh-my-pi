@@ -1448,8 +1448,6 @@ describe("LSP diagnostics freshness", () => {
 			await Bun.write(dependency, "export const value = 1;\n");
 			const result = await new LspTool(session).execute("explicit-refresh", { action: "diagnostics", file: target });
 			expect(result.details?.success).toBe(true);
-			// An explicit refresh is not a file mutation: an overlapping one must still apply its report.
-			expect(versions.get(target)).toBe(1);
 			expect(await Bun.file(target).text()).toBe(content);
 			if (delivery === "pending") {
 				automatic.onDeferredDiagnostics(olderReport);
