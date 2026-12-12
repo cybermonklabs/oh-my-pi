@@ -27,11 +27,13 @@ import {
 	$which,
 	ContainerPath,
 	DEEP_JSON_LEVELS,
+	isNonNullObject,
 	isRecord,
 	logger,
 	type NestedWalk,
 	nestsDeeperThan,
 	runNested,
+	stringifyDeepJson,
 	stringifyJsonIteratively,
 } from "@oh-my-pi/pi-utils";
 import { DEFAULT_SHARE_URL } from "@oh-my-pi/pi-wire";
@@ -588,10 +590,12 @@ interface SealedSession {
 /** Seal `data`, trimming content until the sealed blob fits `maxBytes`. Exported for tests. */
 export async function sealToFit(key: CryptoKey, data: SessionData, maxBytes: number): Promise<SealedSession> {
 	// One rule for every seal: a snapshot nested past DEEP_JSON_LEVELS skips the `JSON.stringify` that takes seconds
-	// or runs out of stack on it. No trim makes a snapshot deeper.
+	// or runs out of stack on it. No trim makes a snapshot deeper. The depth check calls no getter, proxy or `toJSON`,
+	// so it misses depth that only they produce; `stringifyDeepJson` writes such a snapshot and switches to the
+	// iterative writer when `JSON.stringify` runs out of stack.
 	const deep = nestsDeeperThan(data, DEEP_JSON_LEVELS);
 	const seal = (snapshot: SessionData): Promise<Uint8Array<ArrayBuffer>> =>
-		sealSessionData(key, deep ? stringifyJsonIteratively(snapshot)! : JSON.stringify(snapshot));
+		sealSessionData(key, (deep ? stringifyJsonIteratively(snapshot) : stringifyDeepJson(snapshot))!);
 	let sealed = await seal(data);
 	if (sealed.byteLength <= maxBytes) return { sealed, truncated: false };
 
@@ -649,7 +653,8 @@ function* stripContainerImages(container: object, inside: ContainerPath): Nested
 		let out: unknown[] | undefined;
 		for (let index = 0; index < container.length; index++) {
 			const item: unknown = container[index];
-			const next = strippedImageBlock(item) ?? (isContainer(item) ? yield stripContainerImages(item, inside) : item);
+			const next =
+				strippedImageBlock(item) ?? (isNonNullObject(item) ? yield stripContainerImages(item, inside) : item);
 			if (next === item) continue;
 			out ??= container.slice();
 			out[index] = next;
@@ -661,18 +666,13 @@ function* stripContainerImages(container: object, inside: ContainerPath): Nested
 	let out: Record<string, unknown> | undefined;
 	for (const key of Object.keys(holder)) {
 		const item = holder[key];
-		const next = isContainer(item) ? yield stripContainerImages(item, inside) : strippedDataUrl(item);
+		const next = isNonNullObject(item) ? yield stripContainerImages(item, inside) : strippedDataUrl(item);
 		if (next === item) continue;
 		out ??= { ...holder };
 		out[key] = next;
 	}
 	inside.leave(container);
 	return out ?? container;
-}
-
-/** Whether {@link stripContainerImages} walks into `value`: an object or an array. */
-function isContainer(value: unknown): value is object {
-	return typeof value === "object" && value !== null;
 }
 
 /** The text block that stands in for `item` when it is an image block whose string `data` is over 1024 characters; undefined when not. */
