@@ -1,3 +1,4 @@
+import { deriveApiKeyCredential } from "../utils/api-key-reread";
 import { parseMuseCodeCredential } from "./oauth/muse-code";
 import type { ProviderTransport } from "./build";
 
@@ -6,6 +7,15 @@ export const museCodeTransport: ProviderTransport = {
 	prepareRequest: (model, options) => {
 		if (!options.apiKey) return { model, options };
 		const { apiKey } = parseMuseCodeCredential(options.apiKey);
+		// Requests carry the Model API key inside this credential: a key read again before a send (a
+		// retry included, `transportFetch`) puts its own there.
+		deriveApiKeyCredential(key => {
+			try {
+				return parseMuseCodeCredential(key).apiKey;
+			} catch {
+				return undefined;
+			}
+		});
 		return {
 			model,
 			options: {

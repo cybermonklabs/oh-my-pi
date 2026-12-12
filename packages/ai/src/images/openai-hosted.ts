@@ -11,6 +11,7 @@ import { prompt, readSseJson, USER_AGENT } from "@oh-my-pi/pi-utils";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import { applySessionHeader } from "../providers/inference-headers";
+import { rereadApiKey } from "../utils/api-key-reread";
 import {
 	errorMessage,
 	ImageApiError,
@@ -66,13 +67,15 @@ function responsesUrl(model: Model<Api>): string {
 		.replace(URL_PATHS.RESPONSES, URL_PATHS.CODEX_RESPONSES);
 }
 
+/** Request headers; the key is read again after the carrier's header step (see `rereadApiKey`). */
 async function headers(
 	carrier: Model<Api>,
-	key: string,
+	resolvedKey: string,
 	sessionId: string | undefined,
 	signal?: AbortSignal,
 ): Promise<Headers> {
 	const result = new Headers(await modelHeaders(carrier, signal));
+	const key = await rereadApiKey(resolvedKey, signal);
 	result.set("Content-Type", "application/json");
 	result.set("Authorization", `Bearer ${key}`);
 	applySessionHeader(result, carrier.compat, sessionId);

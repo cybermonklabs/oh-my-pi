@@ -30,6 +30,7 @@ import { validateImageInput } from "../images/shared";
 import { withInferenceUserAgent } from "../providers/inference-headers";
 import { redactSensitiveInObject } from "../providers/transform-messages";
 import type { ImageContent, Model, Usage } from "../types";
+import { rereadApiKey } from "../utils/api-key-reread";
 import { getRetryAfterMsFromHeaders } from "../utils/retry-after";
 import { openaiDecisionsWire } from "./openai-decisions";
 import { openrouterDecisionsWire, referencedImageAssets, typesafeWire, workersAiWire } from "./systemone";
@@ -505,20 +506,21 @@ export class NativeJudge implements Judge {
 
 	async #attempt(
 		body: string,
-		key: string,
+		resolvedKey: string,
 		signal: AbortSignal | undefined,
 		requestHeaders: Readonly<Record<string, string>> | undefined,
 	): Promise<unknown> {
-		const target = this.#wire.target(this.baseUrl, this.model, key);
-		const headers: Record<string, string> = {
-			...this.#headers,
-			...requestHeaders,
-			Authorization: `Bearer ${target.token}`,
-			Accept: "application/json",
-			"Content-Type": "application/json",
-		};
 		for (let attempt = 0; ; attempt++) {
 			signal?.throwIfAborted();
+			// Read the key after the backoff before this attempt, so a retry never resends an aged one.
+			const target = this.#wire.target(this.baseUrl, this.model, await rereadApiKey(resolvedKey, signal));
+			const headers: Record<string, string> = {
+				...this.#headers,
+				...requestHeaders,
+				Authorization: `Bearer ${target.token}`,
+				Accept: "application/json",
+				"Content-Type": "application/json",
+			};
 			const timeout = AbortSignal.timeout(this.#timeoutMs);
 			let response: Response;
 			try {

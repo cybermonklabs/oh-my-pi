@@ -138,11 +138,13 @@ export class SessionAccountPoolScope {
 				target.getApiKeyForProvider(provider, this.#sessionIdFor(provider, sessionId), options),
 			getApiKeyAndHeaders: async model => {
 				try {
+					// Headers first, as `ModelRegistry.getApiKeyAndHeaders`: the key is read after them.
+					const headers = await target.getProviderHeaders(model.provider);
 					const apiKey = await getApiKey(model);
 					if (apiKey === undefined) {
 						return { ok: false, error: `No API key found for "${model.provider}"` };
 					}
-					return { ok: true, apiKey, headers: await target.getProviderHeaders(model.provider) };
+					return { ok: true, apiKey, headers };
 				} catch (error) {
 					return { ok: false, error: error instanceof Error ? error.message : String(error) };
 				}
