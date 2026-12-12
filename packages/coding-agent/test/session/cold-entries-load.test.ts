@@ -214,14 +214,14 @@ describe("stored system prompts of a resumed session", () => {
 			suppressBreadcrumb: true,
 		});
 		const livePrompt = new AppendOnlySystemPrompt(live);
-		livePrompt.record(primary, [`primary before ${BODY}`]);
-		livePrompt.record(other, [`other before ${BODY}`]);
+		livePrompt.record(primary, [`primary before ${BODY}`], [`primary before ${BODY}`]);
+		livePrompt.record(other, [`other before ${BODY}`], [`other before ${BODY}`]);
 		live.appendMessage(user(`u1 ${BODY}`));
 		live.appendMessage(assistant(`a1 ${BODY}`));
 		const keep = live.appendMessage(user("keep"));
 		const compaction = live.appendCompaction(`summary ${BODY}`, undefined, keep, 1000);
 		const current = [`primary now ${BODY}`, "Check the build output."];
-		livePrompt.record(primary, current);
+		livePrompt.record(primary, current, current);
 		live.appendMessage(assistant("after"));
 		await live.flush();
 		const file = live.getSessionFile();
@@ -249,7 +249,7 @@ describe("stored system prompts of a resumed session", () => {
 			expect(prompt.change(other, otherLive, [])).toBeUndefined();
 			expect(resumed.coldStoreStats().materializations).toBe(0);
 			// That request records the live build, which leads the other model's later requests.
-			prompt.record(other, otherLive);
+			prompt.record(other, otherLive, otherLive);
 			expect(prompt.leading(other)).toEqual(otherLive);
 		} finally {
 			await resumed.close();

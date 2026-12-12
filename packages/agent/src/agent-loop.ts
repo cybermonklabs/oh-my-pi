@@ -1819,9 +1819,15 @@ async function runLoopBody(
 			return;
 		}
 
+		// A run whose opening input was taken back before its first request (a continuation whose adopted input a
+		// clear or a withdrawal removed while its route was chosen) has nothing to answer: it goes to its stop poll,
+		// and ends there unless input arrived meanwhile, instead of sending a request with no new input.
+		let firstTurnOwed =
+			modelCallOwed || messagesToEmit.length > 0 || pendingMessages.length > 0 || signal?.aborted === true;
 		// Outer loop: continues when queued follow-up messages arrive after agent would stop
 		while (true) {
-			let hasMoreToolCalls = true;
+			let hasMoreToolCalls = firstTurnOwed;
+			firstTurnOwed = true;
 			let unacceptedReminders: readonly AgentMessage[] | undefined;
 			let rebuiltStaleInputs: AgentMessage[] | undefined;
 
@@ -2140,7 +2146,23 @@ async function runLoopBody(
 							throw error;
 						}
 					}
-					await recordTurnInputs();
+					if (gateResult.requeueUndelivered && config.handoffUndeliveredQueuedMessages) {
+						// Nothing in the queue-owned part of this draft was sent. Keep its
+						// preparations with the delivery rather than publishing them here.
+						// Live steering at the front already reached the previous provider.
+						const queued = config.handoffUndeliveredQueuedMessages(turnMessages.slice(replay?.count ?? 0));
+						if (queued.length === 0) {
+							await recordTurnInputs();
+						} else {
+							const removed = new WeakSet(queued);
+							dropMessages(currentContext.messages, removed);
+							dropMessages(newMessages, removed);
+							const retained = turnMessages.filter(message => !removed.has(message));
+							await emitRecordOnly(retained, replacements ?? undefined);
+						}
+					} else {
+						await recordTurnInputs();
+					}
 					if (turnOpen) {
 						const stopMessage = createGateStopMessage(preparedProviderCall.model, gateResult.reason);
 						currentContext.messages.push(stopMessage);
@@ -2218,7 +2240,7 @@ async function runLoopBody(
 						() => {
 							if (staged || config.isUndeliveredQueuedMessage || settled) signal?.throwIfAborted();
 							if (
-								(settled && turnMessages.some(message => config.isInputSuppressed?.(message))) ||
+								turnMessages.some(message => config.isInputSuppressed?.(message)) ||
 								staged?.preparations.some(
 									preparation => !ownsInputPreparation(config, preparation, turnMessages, replacements),
 								)
@@ -2671,7 +2693,7 @@ async function runLoopBody(
 						if (message.role === "user") message.liveSteered = true;
 					}
 				}
-				if (liveReachedModel && config.prepareInputMessages) {
+				if (liveReachedModel) {
 					liveReplay = { count: liveAccepted.length, replacements: liveAcceptedReplacements };
 				}
 				liveAcceptedReplacements = undefined;

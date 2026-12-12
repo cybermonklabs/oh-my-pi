@@ -1484,6 +1484,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * serves that choice.
 	 */
 	#runContinueSource: string | undefined;
+	/** Leave a model-return handoff's route to the next run's hook, including later selections made before it starts. */
+	#modelReturnPending: { session: number; prompt: number } | undefined;
 	/** Entries of tools mounted under `xd://`; empty when virtual devices are unmounted. */
 	getXdevToolEntries: () => Array<{ name: string; summary: string }>;
 	readonly yieldQueue: YieldQueue;
@@ -1535,12 +1537,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #queuedPrewalkSwitches = new WeakMap<AgentMessage, TaggedPrewalkSwitch>();
 	readonly #prewalkRollbacks = new Set<Promise<void>>();
 	#modelSelectionRevision = 0;
-	/**
-	 * The selection revision ({@link #modelSelectionRevision}) whose requested model the run in flight chose its route
-	 * for ({@link #chooseRoute}). A return to the requested model at a turn boundary undoes only a fallback of that
-	 * requested model ({@link #returnToRequestedModel}): a model chosen during the run is the next run's.
-	 */
-	#runRouteRevision: number | undefined;
 
 	readonly #providerBoundary: SessionProviderBoundary;
 	#promptTemplates: PromptTemplate[];
@@ -1902,6 +1898,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** OAuth account pools enforced on this session's key lookups; lifted on dispose. */
 	#accountPoolScope: SessionAccountPoolScope | undefined;
 	#inheritedProviderPromptCacheKey: string | undefined;
+	#pendingPrewalkCacheRestore: { model: Model; key: string; revision: number; session: number } | undefined;
 	#autolearnCaptureAbortController: AbortController | undefined;
 	#autolearnCaptureTask: Promise<void> | undefined;
 	#isDisposed = false;
@@ -4185,7 +4182,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		this.#appendOnlyResponses = new AppendOnlyResponses(
 			this.sessionManager,
-			() => this.#tools.appendOnlyPrompt.epoch,
+			this.#tools.appendOnlyPrompt,
 			(model, tools) => this.agent.normalizeNativeTools(model, tools),
 		);
 		this.#ttsr = new TtsrCoordinator(ttsrHost, config.ttsrManager);
@@ -4582,6 +4579,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			getContextBreakdown: options => this.getContextBreakdown(options),
 			getContextUsage: options => this.getContextUsage(options),
 			observedPromptCacheEntry: () => this.observedPromptCacheEntry(),
+			retainsAppendOnlyPrefix: () => this.#appendOnlyResponses.retainsPrefix(),
 			getContextAnswer: reader => this.#stats.getContextAnswer(reader),
 			shake: (mode, options) => this.shake(mode, options),
 			dropImages: () => this.dropImages(),
@@ -5543,8 +5541,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const requested = this.#requestedModel ?? serving;
 			const answer = await this.#router.choose({ ...this.#recovery.routeRequest(requested), signal });
 			if (answer.kind !== "aborted" && (this.#requestedModel ?? serving) !== requested) continue;
-			this.#runRouteRevision = this.#modelSelectionRevision;
-			if (answer.kind !== "wait" && answer.kind !== "aborted") this.#requestedRoutePending = false;
+			if (answer.kind !== "wait" && answer.kind !== "aborted") {
+				this.#requestedRoutePending = false;
+				this.#modelReturnPending = undefined;
+			}
 			switch (answer.kind) {
 				case "model":
 					this.#routePassReason = answer.passedOver;
@@ -5660,6 +5660,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#usagePreflightReadyForNextModelCall = true;
 				this.#usagePreflightReadyModel = this.model;
 			}
+			this.#restorePendingPrewalkCache(to);
 			return undefined;
 		}
 		const stop: AgentRouteStop = {
@@ -5767,16 +5768,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (served.changed) {
 			await this.#tools.syncAfterModelChange(previousEditMode, previousModel, { retryFallback: hop });
 		}
+		this.#restorePendingPrewalkCache(served.model);
 		return served.changed;
 	}
 
 	/**
 	 * The synchronous part of {@link #serveRequestedModel}: the switch to the likely route and its publication
-	 * ({@link #publishModelSwitch}), without the view rebuild; undefined while a run is in flight or the session
-	 * requests no model.
+	 * ({@link #publishModelSwitch}), without the view rebuild. A run in flight or a model-return handoff leaves the
+	 * route for the next run's hook; undefined also when the session requests no model.
 	 */
 	#serveRequestedRoute(isCurrent?: () => boolean): { model: Model; changed: boolean } | undefined {
-		if (this.agent.state.isStreaming) return undefined;
+		if (this.agent.state.isStreaming || this.#hasPendingModelReturn()) return undefined;
 		const candidate = this.#likelyRoute();
 		if (!candidate) return undefined;
 		const currentModel = this.model;
@@ -5784,6 +5786,29 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.setModel(candidate.model);
 		this.#applyRouteLevel(this.#candidateLevel(candidate));
 		return { model: candidate.model, changed: this.#publishModelSwitch(currentModel, candidate.model, isCurrent) };
+	}
+
+	#hasPendingModelReturn(): boolean {
+		const pending = this.#modelReturnPending;
+		return pending?.session === this.#sessionGeneration && pending.prompt === this.#promptGeneration;
+	}
+
+	#restorePendingPrewalkCache(model: Model): void {
+		const pending = this.#pendingPrewalkCacheRestore;
+		if (!pending) return;
+		if (
+			pending.revision !== this.#modelSelectionRevision ||
+			pending.session !== this.#sessionGeneration ||
+			this.#requestedModel !== pending.model
+		) {
+			this.#pendingPrewalkCacheRestore = undefined;
+			return;
+		}
+		if (formatModelStringWithRouting(model) !== formatModelStringWithRouting(pending.model)) return;
+		this.#pendingPrewalkCacheRestore = undefined;
+		if (this.agent.promptCacheKey === undefined) {
+			this.agent.promptCacheKey = this.#inheritedProviderPromptCacheKey = pending.key;
+		}
 	}
 
 	/** The agent runs at `level`: its effort, and reasoning off for an explicit `off`. */
@@ -7981,7 +8006,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Later requests are checked at step 4 of {@link #admitModelCall}.
 	 */
 	#continuationKeepsModel(): boolean {
-		if (this.#pendingWithdrawnBatchRestore) return false;
+		if (this.#pendingWithdrawnBatchRestore || this.#hasPendingModelReturn()) return false;
 		const messages = this.agent.state.messages;
 		const tail = messages.at(-1);
 		const startsOnQueued = !tail || (tail.role === "assistant" && !unpairedToolCallTail(messages));
@@ -8270,9 +8295,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * The return to the requested model at a turn boundary (the session's `Agent.addBeforeModelCall` gate). A run that
-	 * serves a route other than the requested model ends before the request that opens its next turn
-	 * ({@link AgentModelCall.turnBoundary}) once the router would choose the requested model's route for it:
+	 * The handoff to the requested model at a turn boundary (the session's `Agent.addBeforeModelCall` gate). A run that
+	 * serves a route other than the requested model, including one selected during the run, ends before the request
+	 * that opens its next turn ({@link AgentModelCall.turnBoundary}) once the router would choose that route:
 	 * `ModelRouter.choose` over `TurnRecovery.routeRequest`, the request the next run's hook asks ({@link #chooseRoute}),
 	 * so the requested model is not cooling (a walk-only record holds a return too), not held back by the turn's walk
 	 * (a refused model, a held route, a signer retry, a refusal credit), within the effort cap, its usage admitted and
@@ -8287,9 +8312,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		signal: AbortSignal | undefined,
 	): Promise<AgentPreModelCallResult> {
 		const requested = this.#requestedModel;
-		// A model chosen during the run (a person's, an extension's, prewalk's) is the next run's: only a fallback this
-		// run's route choice made for the requested model in force is undone here.
-		if (!call.turnBoundary || !requested || this.#runRouteRevision !== this.#modelSelectionRevision) return undefined;
+		if (!call.turnBoundary || !requested) return undefined;
 		const requestedRoute = formatModelStringWithRouting(requested);
 		if (formatModelStringWithRouting(call.model) === requestedRoute) return undefined;
 		// A capped session stops at the cost cap's gate, whichever gate runs first, and starts nothing.
@@ -8314,11 +8337,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		) {
 			return undefined;
 		}
-		logger.debug("A fallback run hands the task to the requested model at a turn boundary", {
+		// Do not pre-install the between-run view: the next run's route hook must fit the chosen route.
+		this.#modelReturnPending = { session: this.#sessionGeneration, prompt: this.#promptGeneration };
+		logger.debug("The run hands the task to the requested model at a turn boundary", {
 			from: formatModelStringWithRouting(call.model),
 			to: requestedRoute,
 		});
-		return { stop: true, reason: `${requestedRoute} can serve again: the task goes on on it in a new run.` };
+		return {
+			stop: true,
+			requeueUndelivered: true,
+			reason: `${requestedRoute} can serve: the task goes on on it in a new run.`,
+		};
 	}
 
 	#scheduleAgentContinue(options: ScheduledAgentContinueOptions): void {
@@ -9212,11 +9241,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Marks the captured primary model call as sent by its transport. */
 	markPrimaryCallDispatched(): void {
 		this.#tools.markPrimaryCallDispatched();
-	}
-
-	/** Keeps the first system prompt dispatched on each append-only model. */
-	recordDispatchedSystemPrompt(model: Model, context: Context): void {
-		if (isAppendOnlyModel(model)) this.#tools.appendOnlyPrompt.record(model, context.systemPrompt ?? []);
 	}
 
 	openAIResponsesPrefix(model: Model, context: Context): OpenAIResponsesPrefixStore | undefined {
@@ -13632,6 +13656,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						if (restoredRoute) await this.#reconcileModelDependentState(restoredRoute, stillRestoring);
 						if (!stillRestoring()) return;
 						await this.#tools.syncAfterModelChange(editMode, routeBeforeRestore, { isCurrent: stillRestoring });
+						if (inheritedCacheKey !== undefined && restoredRoute === undefined) {
+							this.#pendingPrewalkCacheRestore = {
+								model: previousModel,
+								key: inheritedCacheKey,
+								revision: restoredRevision,
+								session: generation,
+							};
+						}
 						// A change to the base prompt clears inherited affinity. Restore it only
 						// after the rebuild, and only if no newer selection or key took over.
 						if (
@@ -15178,9 +15210,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A prior interrupt leaves ordinary follow-ups dormant. Only a fresh tagged
 		// input in the actual delivery batch may provisionally authorize this wake.
 		if (this.#advisors.autoResumeSuppressed) {
-			return this.#canWakeForTaggedFollowUp(this.agent.peekNextFollowUpBatch());
+			const parked = this.agent.peekHandedOffQueuedBatch("followUp");
+			const queued = this.agent.peekNextFollowUpBatch();
+			const batch =
+				parked && this.agent.getFollowUpMode() === "all" && queued.length
+					? [...parked, ...queued]
+					: (parked ?? queued);
+			return this.#canWakeForTaggedFollowUp(batch);
 		}
-		if (this.agent.peekFollowUpQueue().length === 0) return false;
+		if (this.agent.peekFollowUpQueue().length === 0 && !this.agent.hasHandedOffQueuedMessages("followUp")) {
+			return false;
+		}
 		// Follow-up-only resume has no steer to inject, so Agent.continue() continues from the
 		// existing context tail — which must itself be a valid provider tail. An injected
 		// non-conversational tail (advisor card → `developer`, bash/python execution) would make
@@ -15210,7 +15250,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		for (const message of this.agent.peekSteeringQueue()) {
 			if (!this.#nextRunSteers.has(message)) return true;
 		}
-		return false;
+		return (
+			this.agent.hasHandedOffQueuedMessages("steering") &&
+			this.agent.hasHandedOffQueuedMessages("steering", message => !this.#nextRunSteers.has(message))
+		);
 	}
 
 	/**
@@ -15220,7 +15263,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * or frame-rescue continuation starts a turn for it alone.
 	 */
 	#hasDrainableQueuedMessages(): boolean {
-		return this.agent.peekFollowUpQueue().length > 0 || this.#hasDrainableSteer();
+		return (
+			this.agent.peekFollowUpQueue().length > 0 ||
+			this.agent.hasHandedOffQueuedMessages("followUp") ||
+			this.#hasDrainableSteer()
+		);
 	}
 
 	queueDeferredMessage(message: CustomMessage): void {
@@ -16181,7 +16228,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					batch.start,
 					isEmitted,
 				)) {
-					if (options?.forInterrupt && !batch.sent) {
+					// A batch a stopped run parked for its continuation is in no run: no interrupt is needed to take it back.
+					if ((options?.forInterrupt || batch.handedOff) && !batch.sent) {
 						note(queue, "dequeued", message, companions);
 						for (const record of companions) undelivered.add(record);
 						undelivered.add(message);
@@ -20793,7 +20841,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#clearPendingNextTurnMessages();
 		this.#scheduledHiddenNextTurnGeneration = undefined;
 		this.#releaseQueuedInputReservations();
-		this.agent.replaceQueues([], []);
+		this.agent.clearSteeringQueue();
+		this.agent.clearFollowUpQueue();
 		this.#queuedMessageDrainBlocked = false;
 		this.#usagePreflightReadyForNextModelCall = false;
 		if (this.#tools.hasPendingPromptApply) await this.applyPendingPrompt("stored prompt btw branch");

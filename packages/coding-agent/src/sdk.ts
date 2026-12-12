@@ -5456,7 +5456,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					request.dispatched = true;
 					session.markPromptCacheDispatched(context);
 					session.markPrimaryCallDispatched();
-					session.recordDispatchedSystemPrompt(streamModel, context);
 					loopHold?.onDispatch?.();
 				};
 				const beforeDispatch: DispatchHold = loopHold

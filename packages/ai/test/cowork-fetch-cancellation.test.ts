@@ -162,11 +162,10 @@ describe("coworkFetch abort before response headers", () => {
 	});
 });
 
-// A session keeps one abort signal for a whole turn and sends many requests
-// through it, so a request that registers an abort listener and never removes
-// it leaves a closure holding that request — its headers, its body, and every
-// tool definition in it — for the rest of the session. The observable contract
-// is therefore a count that does not grow with the number of requests.
+// A streamed response read to its end, and a synchronous `https.request`
+// refusal, must each leave the caller signal's abort-listener count unchanged.
+// Before the fix, each refusal left a listener; a later abort of that signal
+// threw an uncaught `ReferenceError: Cannot access 'request' before initialization`.
 describe("coworkFetch abort listener retention", () => {
 	it("holds no listener per completed response on one long-lived signal", async () => {
 		const controller = new AbortController();
@@ -219,5 +218,39 @@ describe("coworkFetch abort listener retention", () => {
 		}
 
 		expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+	});
+});
+
+// A `HEAD` response has no body, so nothing read the message: it never emitted
+// `close`, the abort listener stayed armed, and the connection prewarm's
+// `AbortSignal.timeout` later destroyed the finished request. Under Bun 1.4.6
+// that error lands on the pooled socket with no listener and kills `omp -p`.
+describe("coworkFetch bodyless response", () => {
+	it("disarms the abort signal once the response has ended", async () => {
+		const message = new ManualIncomingMessage(new net.Socket());
+		message.statusCode = 200;
+		message.statusMessage = "OK";
+		message.headers = {};
+		message.rawHeaders = [];
+		message.push(null);
+		const request = new StubClientRequest();
+		vi.spyOn(https, "request").mockImplementation((_options, callback) => {
+			if (typeof callback === "function") callback(message);
+			return request;
+		});
+		const controller = new AbortController();
+		const closed = Promise.withResolvers<void>();
+		message.once("close", closed.resolve);
+
+		const response = await coworkFetch("https://api.anthropic.com/api/hello", {
+			method: "HEAD",
+			headers: {},
+			signal: controller.signal,
+		});
+		expect(response.body).toBeNull();
+		await closed.promise;
+		controller.abort(new DOMException("The operation timed out.", "TimeoutError"));
+
+		expect(request.destroyed).toBe(false);
 	});
 });

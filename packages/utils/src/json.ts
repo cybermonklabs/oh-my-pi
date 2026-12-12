@@ -411,25 +411,6 @@ export function jsonDeepEquals(a: unknown, b: unknown): boolean {
 		: Bun.deepEquals(a, b);
 }
 
-/**
- * `Bun.deepEquals(a, b)` (not strict), also for a value nested deeper than its
- * recursion allows: on that stack overflow ({@link isStackOverflow}), near
- * 16,000 levels and sooner on a deep call stack, {@link jsonDeepEquals}
- * answers, so the getters ahead of the overflow run twice on that path. Any
- * other error is its own. Where `Bun.deepEquals` answers, this is its answer,
- * without the step per container that the walk of {@link jsonDeepEquals}
- * takes; past its stack, the answer of {@link jsonDeepEquals}, which is the
- * same but for a cycle through a `Map`, `Set`, `Date` or class instance.
- */
-export function deepEqualsAnyDepth(a: unknown, b: unknown): boolean {
-	try {
-		return Bun.deepEquals(a, b);
-	} catch (error) {
-		if (!isStackOverflow(error)) throw error;
-		return jsonDeepEquals(a, b);
-	}
-}
-
 /** Whether {@link jsonDeepEquals} walks `value` itself: an array, or an object whose prototype is `Object.prototype` or `null`. */
 function isWalkedContainer(value: unknown): value is object {
 	return isNonNullObject(value) && (Array.isArray(value) || isJsonRecord(value));
