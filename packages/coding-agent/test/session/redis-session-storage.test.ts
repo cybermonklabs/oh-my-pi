@@ -1067,6 +1067,37 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 		]);
 	}, 30_000);
 
+	it("readStoredHeads omits keys removed behind its index, keeps empty keys and preserves stored BOM/title bytes", async () => {
+		await using cleanup = new AsyncDisposableStack();
+		const { client, prefix, connect } = open(cleanup);
+		const storage = await createLoaded({ client, prefix });
+		const peer = connect();
+		const empty = "/s/empty.jsonl";
+		const present = "/s/present.jsonl";
+		const absent = "/s/absent.jsonl";
+		const body = `\uFEFF${serializeTitleSlot({ title: "Stored", source: "auto", updatedAt: "t1" })}${SESSION_HEADER}`;
+		const title: SessionTitleUpdate = { title: "Display", source: "user", updatedAt: "t2" };
+		await storage.writeText(empty, "");
+		await storage.writeText(present, body);
+		await storage.updateSessionTitle(present, title);
+		await storage.writeText(absent, "temporary\n");
+		await storage.drain();
+		// A peer removes only the physical key, leaving this store's loaded index stale.
+		await peer.del(`${prefix}file:${absent}`);
+		expect(storage.existsSync(absent)).toBe(true);
+
+		const prefixBytes = 64;
+		const heads = await storage.readStoredHeads([empty, absent, present], prefixBytes);
+		expect(heads.has(absent)).toBe(false);
+		expect(heads.get(empty)).toBe("");
+		expect(heads.get(present)).toBe(Buffer.from(body).subarray(0, prefixBytes).toString("utf8"));
+
+		const display = await storage.readTextHeads([present], prefixBytes);
+		expect(display.get(present)).toBe(
+			Buffer.from(serializeTitleSlot(title)).subarray(0, prefixBytes).toString("utf8"),
+		);
+	}, 30_000);
+
 	it("refreshing loader reads preserve Redis read errors and missing-file results on the capped-small path", async () => {
 		await using cleanup = new AsyncDisposableStack();
 		const { client, prefix } = open(cleanup);
