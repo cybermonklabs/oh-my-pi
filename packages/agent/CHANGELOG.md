@@ -40,6 +40,9 @@
 
 ### Fixed
 
+- Input adopted from a stopped run stays queued until its continuation takes it into a turn: snapshot replacements keep it, and clearing its queue removes it and releases its claim once. A run with nothing to answer at its first request sends no request, including when all opening input was withdrawn, or `Agent.prompt([])` or `agentLoop([], …)` starts on empty history or an assistant reply with no unanswered tool call and no steering queued. It polls for input before ending.
+- Replacing a queue from a pending-view snapshot (`replaceQueue`, `replaceQueues`, `moveFollowUpsToSteering`) keeps input parked for a continuation. `removePendingQueuedMessages` can remove parked records by identity, clearing a queue releases their claims, and `peekUndeliveredQueuedBatches` marks parked batches `handedOff`.
+- Clearing or replacing a queue, including on session reset, removes the priority of partially withdrawn handoff input; new steering and follow-ups keep their normal order. Parked handoff deliveries count as queued until accepted or removed.
 - Compaction summaries and native OpenAI history serialize tool arguments nested past the native JSON writer's stack.
 - Image token estimates validate optional resolution hints on unchecked image blocks, while blocked images keep their placeholder-text charge.
 - Tool-free turns on Messages keep the tool inventory for cache reuse, decline every client tool call, start no argument previews or speculation, and make at most one hard-none continuation after a tool-call ending or an output-limit cut after a call
