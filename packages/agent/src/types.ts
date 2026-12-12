@@ -175,6 +175,8 @@ export interface AgentPreModelCallStop {
 	stop: true;
 	/** Optional owner-facing reason, logged by the loop when it stops. */
 	reason?: string;
+	/** Preserve unaccepted queued inputs for the continuation committed by this stop. */
+	requeueUndelivered?: boolean;
 }
 
 export type AgentPreModelCallResult = AgentPreModelCallStop | undefined;
@@ -191,9 +193,9 @@ export interface AgentModelCall {
 	 * that reply left open. False for a re-sample or retry inside an open turn (a Harmony re-sample) and for a
 	 * continuation of the same turn: a re-sample of a paused reply (`pause_turn`), also once the tool calls it carried
 	 * ran, the continuation after a reply cut at its output limit, a soft tool requirement's forced turn, the nudge
-	 * after a tool call leaked as text, whatever steer or aside joins it. A gate that stops here ends the run as a turn
-	 * boundary does: the turn's input is recorded, no turn is left open, and a host can go on in a new run, whose route
-	 * hook chooses again.
+	 * after a tool call leaked as text, whatever steer or aside joins it. A gate that stops here leaves no turn open;
+	 * it records the turn's input unless {@link AgentPreModelCallStop.requeueUndelivered} keeps queued input for the
+	 * continuation. A host can go on in a new run, whose route hook chooses again.
 	 */
 	turnBoundary: boolean;
 }
@@ -590,6 +592,8 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 
 	/** Whether input is still owned by a queue until the run records it. */
 	isUndeliveredQueuedMessage?: (message: AgentMessage) => boolean;
+	/** Hand queued input in a stopped request to the next run without accepting it. */
+	handoffUndeliveredQueuedMessages?: (messages: readonly AgentMessage[]) => readonly AgentMessage[];
 
 	/** Whether the call includes an unrecorded tagged aside drained by the existing run. */
 	hasPendingDrainedAside?: (messages: readonly AgentMessage[]) => boolean;

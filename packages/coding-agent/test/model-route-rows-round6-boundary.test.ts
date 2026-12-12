@@ -2,8 +2,8 @@
  * Model-route regression tests (round 6)
  * that hold the run boundary: findings 1, 2, 3 and 16, each named after its finding
  * (`round 6, finding N (...)`). A run's route and its effort are the router's choice at the run's start and stay
- * fixed for the run; a model chosen meanwhile is the requested model of the next run; a refit of a model's metadata
- * changes neither field's route; and the receipt reports the effort the serving route ran at. Each row drives an
+ * fixed for the run; an available model chosen meanwhile serves the next turn in a new run; a refit of a model's
+ * metadata changes neither field's route; and the receipt reports the effort the serving route ran at. Each row drives an
  * AgentSession and fails at 9aa51ddd for its finding's reason. Round 5's rows of finding 4 and finding 21 hold the
  * same boundary for a key read and a compaction (`model-route-rows-round5.test.ts`).
  */
@@ -68,7 +68,7 @@ async function until(holds: () => boolean, what: string, timeoutMs = 5_000): Pro
 }
 
 describe("model-route rows: review round 6, the run boundary", () => {
-	it("round 6, finding 1 (keep a running turn on the route it chose): a person's model choice between tool calls of a run admitted on Opus leaves that run's later requests on Opus, and the next run serves the chosen model", async () => {
+	it("round 6, finding 1: a person's model choice during a tool call starts the next turn on the chosen route in a new run", async () => {
 		rows.registry.suppressSelector(SOL_ROUTE, Date.now() + HOUR_MS);
 		const toolStarted = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
@@ -95,13 +95,19 @@ describe("model-route rows: review round 6, the run boundary", () => {
 
 		expect({
 			routes: routesOf(requests),
-			firstRunKeptItsRoute: requests[1]?.run === requests[0]?.run,
+			firstRunKeptItsRoute: requests
+				.filter(request => request.run === requests[0]?.run)
+				.every(request => request.route === OPUS_ROUTE),
+			switchRunIsNew: (requests[1]?.run ?? 0) > (requests[0]?.run ?? 0),
 			nextRunIsNew: (requests[2]?.run ?? 0) > (requests[1]?.run ?? 0),
+			toolResults: requests[1]?.context.messages.filter(message => message.role === "toolResult").length,
 			requested: requestedRoute(live),
 		}).toEqual({
-			routes: [OPUS_ROUTE, OPUS_ROUTE, MINI_ROUTE],
+			routes: [OPUS_ROUTE, MINI_ROUTE, MINI_ROUTE],
 			firstRunKeptItsRoute: true,
+			switchRunIsNew: true,
 			nextRunIsNew: true,
+			toolResults: 1,
 			requested: MINI_ROUTE,
 		});
 	});
