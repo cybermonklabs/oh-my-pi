@@ -317,6 +317,7 @@ export class ExtensionUiController {
 			compact: instructionsOrOptions => this.#compactSession(instructionsOrOptions),
 			getSystemPrompt: () => this.ctx.session.systemPrompt,
 			runEphemeralTurn: args => this.ctx.session.runEphemeralTurn(args),
+			withdrawQueued: (tags, options) => this.ctx.session.withdrawQueued(tags, options),
 			startLive: options => this.ctx.startRemoteLive(options),
 		};
 		const commandActions: ExtensionCommandContextActions = {
@@ -567,6 +568,7 @@ export class ExtensionUiController {
 			compact: instructionsOrOptions => this.#compactSession(instructionsOrOptions),
 			getSystemPrompt: () => this.ctx.session.systemPrompt,
 			runEphemeralTurn: args => this.ctx.session.runEphemeralTurn(args),
+			withdrawQueued: (tags, options) => this.ctx.session.withdrawQueued(tags, options),
 			startLive: options => this.ctx.startRemoteLive(options),
 		};
 		const commandActions: ExtensionCommandContextActions = {
@@ -1763,7 +1765,9 @@ export class ExtensionUiController {
 		const wasStreaming = this.ctx.session.isStreaming;
 		const messageCountBefore = this.ctx.session.messages.length;
 		const normalized = normalizeCustomMessagePayload(message);
-		this.#dispatchExtensionSend(() => this.ctx.session.sendCustomMessage(normalized, options))
+		const held = this.ctx.session.extensionRunner?.sends?.holding === true;
+		const task = this.#dispatchExtensionSend(() => this.ctx.session.sendCustomMessage(normalized, options));
+		task
 			.then(() => {
 				// `deliverAs: "nextTurn"` without a trigger is the one idle arm that appends
 				// to the session silently (no message_start/message_end), so nothing else
@@ -1774,6 +1778,9 @@ export class ExtensionUiController {
 			.catch((err: unknown) => {
 				this.ctx.showError(`Extension sendMessage failed: ${err instanceof Error ? err.message : String(err)}`);
 			});
+		// The extension's own result: the delivery, or the failure (a route stop's `ModelCooldownError`). A send held
+		// until the startup or reload handlers return resolves once accepted (`ExtensionSendQueue.holding`).
+		return held ? Promise.resolve() : task.then(() => {});
 	};
 
 	/** Every `sendUserMessage` form prompts or queues a user turn (see `AgentSession.sendUserMessage`). */

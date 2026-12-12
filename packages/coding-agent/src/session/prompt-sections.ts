@@ -1,13 +1,16 @@
 /**
  * The sections of a system prompt's instruction texts, and what changed in them between two builds of the prompt.
  *
- * A resumed process that sends its transcript's stored system prompt again in place of its own build tells the model
- * of each instruction section its own build changed, at the tail of the request (`SessionTools`), so the cached prefix
- * keeps its bytes. Only the instruction texts are compared:
+ * A process that sends a system prompt in place of its own build (a resumed transcript's stored prompt, or a bound
+ * prompt a rebuild in the middle of the session keeps) tells the model of each instruction section its own build
+ * changed, at the tail of the request (`SessionTools`), so the cached prefix keeps its bytes. Only the instruction
+ * texts are compared:
  * - the appended text (the operator's role prompt and instructions, after the project prompt's `<critical>` block),
  *   split at each Markdown heading outside a code fence;
  * - each context file under `<repo-rules>`, whole;
- * - the `<skills>` list, whole.
+ * - the `<skills>` list, whole;
+ * - each rules block, whole: the template's `<generic-rules>` (the rule files every request carries) and
+ *   `<domain-rules>` (the rulebook), and the project prompt's `<dir-context>` (the context files of subdirectories).
  *
  * The rest of the prompt (the workspace tree, `<workstation>`, the environment lines, the template's own text) is no
  * instruction text: it stays as stored until the stored prompt is released.
@@ -18,7 +21,7 @@ export type PromptSectionKind = "heading" | "file" | "skills" | "preamble" | "ta
 
 /** Whether `value` names a {@link PromptSectionKind}. */
 export function isPromptSectionKind(value: unknown): value is PromptSectionKind {
-	return value === "heading" || value === "file" || value === "skills" || value === "preamble";
+	return value === "heading" || value === "file" || value === "skills" || value === "preamble" || value === "tag";
 }
 
 /** Which section of the instruction texts: its kind, its name, and which of the sections of that name it is. */
@@ -26,7 +29,8 @@ export interface PromptSectionRef {
 	readonly kind: PromptSectionKind;
 	/**
 	 * A heading section's heading path, the headings above it and its own joined by {@link HEADING_PATH_SEPARATOR}; a
-	 * context file's path; `<skills>` for the skills list; empty for the appended text before its first heading.
+	 * context file's path; `<skills>` for the skills list; a tag section's opening tag, such as `<generic-rules>`; empty
+	 * for the appended text before its first heading.
 	 */
 	readonly name: string;
 	/** 1 for the first section of this kind and name in the prompt, 2 for the second, and so on. */
@@ -64,7 +68,10 @@ const CRITICAL_CLOSE = "</critical>";
 const REPO_RULES_OPEN = "<repo-rules>";
 const REPO_RULES_CLOSE = "</repo-rules>";
 const SKILLS_OPEN = "<skills>";
-const SKILLS_CLOSE = "</skills>";
+/** The opening lines of the template block's tag sections: the skills list and the rules blocks. */
+const TEMPLATE_TAG_OPENS: readonly string[] = [SKILLS_OPEN, "<generic-rules>", "<domain-rules>"];
+/** The opening lines of the project prompt's tag sections, after its context files. */
+const PROJECT_TAG_OPENS: readonly string[] = ["<dir-context>"];
 
 /** The skills list's section: a prompt holds one at most. */
 export const SKILLS_SECTION: PromptSectionRef = { kind: "skills", name: SKILLS_OPEN, ordinal: 1 };
@@ -168,6 +175,27 @@ function addContextFiles(list: SectionList, lines: readonly string[], end: numbe
 }
 
 /**
+ * Adds each tag section in `lines[from, end)` whose opening line is one of `opens`, through its closing line, in the
+ * order they come: the skills list as its own kind, any other as a tag section named by its opening tag.
+ */
+function addTagSections(
+	list: SectionList,
+	lines: readonly string[],
+	opens: readonly string[],
+	from: number,
+	end: number,
+): void {
+	for (let index = from; index < end; index++) {
+		const open = lines[index];
+		if (!opens.includes(open)) continue;
+		const close = lineIndex(lines, `</${open.slice(1)}`, index + 1, end);
+		if (close < 0) continue;
+		list.add(open === SKILLS_OPEN ? "skills" : "tag", open, lines, index, close + 1);
+		index = close;
+	}
+}
+
+/**
  * Adds the sections of the appended text from `appendedStart`: the text before its first heading, then one per
  * Markdown heading outside a code fence, each up to the next such heading of any level, named by its heading path.
  */
@@ -232,9 +260,10 @@ function addFrame(list: SectionList, lines: readonly string[]): void {
 
 /**
  * The sections of the instruction texts `blocks`, a system prompt's blocks, hold, in prompt order: the `<skills>` list
- * of the first block, the template's; then, in the project prompt's block (the first that opens with
- * `<project-context>`), each context file under `<repo-rules>` and the sections of the appended text after the project
- * prompt's `<critical>` block. A prompt without those parts has none of their sections.
+ * and the rules blocks (`<generic-rules>`, `<domain-rules>`) of the first block, the template's; then, in the project
+ * prompt's block (the first that opens with `<project-context>`), each context file under `<repo-rules>`, the
+ * `<dir-context>` block after them and the sections of the appended text after the project prompt's `<critical>`
+ * block. A prompt without those parts has none of their sections.
  */
 /** `options.includeFrame` also splits the text outside those sections into top-level tags and Markdown sections. */
 export function promptSections(blocks: readonly string[], options?: { includeFrame?: boolean }): PromptSection[];
@@ -270,12 +299,8 @@ export function promptSections(
 	}
 	if (template !== undefined && !template.startsWith(PROJECT_BLOCK_START)) {
 		const lines = template.split("\n");
-		const open = lineIndex(lines, SKILLS_OPEN, 0);
-		const close = open < 0 ? -1 : lineIndex(lines, SKILLS_CLOSE, open + 1);
-		if (close >= 0) {
-			list.enterBlock(0, lines);
-			list.add("skills", SKILLS_OPEN, lines, open, close + 1);
-		}
+		list.enterBlock(0, lines);
+		addTagSections(list, lines, TEMPLATE_TAG_OPENS, 0, lines.length);
 	}
 	const projectIndex = blocks.findIndex(block => block.startsWith(PROJECT_BLOCK_START));
 	if (projectIndex >= 0) {
@@ -284,6 +309,8 @@ export function promptSections(
 		if (frame) {
 			list.enterBlock(projectIndex, lines);
 			addContextFiles(list, lines, frame.contextEnd);
+			const afterContextFiles = lines.lastIndexOf(REPO_RULES_CLOSE, frame.contextEnd - 1) + 1;
+			addTagSections(list, lines, PROJECT_TAG_OPENS, afterContextFiles, frame.contextEnd);
 			addAppendedText(list, lines, frame.criticalEnd + 1);
 		}
 	}

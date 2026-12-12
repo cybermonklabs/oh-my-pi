@@ -108,6 +108,10 @@ const NO_RESERVE =
 const PROBE = /^SELECT name FROM pg_catalog\.pg_settings WHERE name\b/;
 const LOOK = /^SELECT pg_catalog\.to_regclass\(\$1\) IS NOT NULL AS session, /;
 const TITLE_UPDATE = /^UPDATE "public"\.omp_session_files SET title = /;
+/** The index load: each session's path, size and time, and no title. */
+const INDEX_LOAD = /^SELECT path, mtime_ms, byte_len FROM "public"\.omp_session_files$/;
+/** A whole read: the session row's content, with its title columns, then its parts. */
+const FULL_READ = /^SELECT 0 AS kind, 0 AS start_offset, content\b/;
 const SLICES = /^SELECT 0 AS kind, 0 AS start_offset, CASE /;
 const APPEND = /^WITH s AS \(INSERT INTO "public"\.omp_session_files /;
 const UPSERT = /^INSERT INTO "public"\.omp_session_files \(path, content, .* ON CONFLICT \(path\) DO UPDATE SET /;
@@ -140,6 +144,8 @@ const RENAME_PARTS = /^UPDATE "public"\.omp_session_files_parts SET path = /;
 const CHUNKS_START = /^SELECT byte_len, octet_length\(content\) AS content_len, /;
 const CHUNKS_PAGE =
 	/^SELECT start_offset, content FROM "public"\.omp_session_files_parts WHERE path = \$1 AND start_offset >= /;
+/** The title columns of a session row no title update or titled full write set, as each read of the row gives them. */
+const UNTITLED = { title: null, title_source: null, title_updated_at: null };
 
 /** The statements that make the store's tables, exactly as buildQueries gives them. */
 const SCHEMA = [
@@ -376,32 +382,36 @@ function answer(
 		return reply((KEYS[table] ?? []).map(name => ({ name })));
 	}
 	if (sql.startsWith("SELECT pg_catalog.has_table_privilege(")) return reply([{ can: true }]);
+	// A title update answers the row it updated, the path it was bound (its last value); with no row the store throws
+	// `ENOENT`, which this file's transactions do not test.
+	if (TITLE_UPDATE.test(sql)) return reply([{ path: bound.at(-1) }]);
 
-	if (sql.startsWith("SELECT path, mtime_ms, byte_len, ")) {
-		return reply(
-			[...server.sessions].map(([path, size]) => ({
-				path,
-				mtime_ms: 1,
-				byte_len: size,
-				title: null,
-				title_source: null,
-				title_updated_at: null,
-			})),
-		);
+	if (INDEX_LOAD.test(sql)) {
+		return reply([...server.sessions].map(([path, size]) => ({ path, mtime_ms: 1, byte_len: size })));
 	}
-	if (sql.startsWith("SELECT 0 AS kind, 0 AS start_offset, content ")) {
-		return reply(session === undefined ? [] : [{ kind: 0, start_offset: 0, content: "" }]);
+	if (FULL_READ.test(sql)) {
+		return reply(session === undefined ? [] : [{ kind: 0, start_offset: 0, content: "", ...UNTITLED }]);
 	}
 	if (SLICES.test(sql)) {
 		return reply(
-			session === undefined ? [] : [{ kind: 0, start_offset: 0, head: new Uint8Array(), tail: new Uint8Array() }],
+			session === undefined
+				? []
+				: [{ kind: 0, start_offset: 0, head: new Uint8Array(), tail: new Uint8Array(), ...UNTITLED }],
 		);
 	}
 	if (sql.startsWith("SELECT 0 AS kind, 0 AS start_offset, byte_len, ")) {
 		return reply(
 			session === undefined
 				? []
-				: [{ kind: 0, start_offset: 0, byte_len: server.sessions.get(session), bytes: new Uint8Array() }],
+				: [
+						{
+							kind: 0,
+							start_offset: 0,
+							byte_len: server.sessions.get(session),
+							bytes: new Uint8Array(),
+							...UNTITLED,
+						},
+					],
 		);
 	}
 	if (sql.startsWith(`SELECT path FROM ${SESSIONS} WHERE path IN (`)) {
@@ -428,6 +438,7 @@ function answer(
 			{
 				byte_len: size,
 				content_len: 0,
+				...UNTITLED,
 				head: new Uint8Array(),
 				first_part: size > 0 ? 0 : -1,
 				first_id: size > 0 ? "1" : null,
@@ -1501,13 +1512,13 @@ const OPERATIONS = {
 		async drive(fake) {
 			await (await claiming(fake)).refresh();
 		},
-		sites: [[/^SELECT path, mtime_ms, byte_len, title, title_source, title_updated_at FROM /, "read"]],
+		sites: [[INDEX_LOAD, "read"]],
 	},
 	readFull: {
 		async drive(fake) {
 			await (await claiming(fake)).readText(FILE);
 		},
-		sites: [[/^SELECT 0 AS kind, 0 AS start_offset, content FROM /, "read"]],
+		sites: [[FULL_READ, "read"]],
 	},
 	readSlices: {
 		async drive(fake) {

@@ -76,6 +76,8 @@ describe("advisor fallback walk", () => {
 			"compaction.enabled": false,
 			"advisor.syncBacklog": "1",
 			"retry.baseDelayMs": 1,
+			// No same-model retry: each failure walks at once, so the walk from the failing fallback meets the alias.
+			"retry.maxRetries": 0,
 			"retry.fallbackChains": {
 				advisor: [formatModelString(ADVISOR_FALLBACK)],
 				[formatModelString(ADVISOR_FALLBACK)]: ["pi/advisor", formatModelString(NEXT_FALLBACK)],

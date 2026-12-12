@@ -917,7 +917,8 @@ even when its spec declares `input: [text, image]`; `--json` keeps the declared 
 ## Context promotion
 
 Context promotion switches to an explicitly configured larger-context model before compaction.
-It is attempted on context overflow errors and at pre-prompt or post-turn compaction thresholds.
+It is attempted on context overflow errors and at pre-prompt, mid-turn or post-turn compaction thresholds.
+A promotion at a mid-turn tool-loop boundary ends the run there and goes on in a new run, whose route hook serves the promoted model: a run keeps the route it started with.
 
 Context promotion and [retry model fallback](./non-compaction-retry-policy.md) are independent.
 Turning off **Auto-Promote Context** (`contextPromotion.enabled`) does not disable

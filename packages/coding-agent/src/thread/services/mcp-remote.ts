@@ -29,7 +29,7 @@ export interface McpToolsReply {
 export type McpManagerProtocol = {
 	/** One scope's tools as plain cross-thread views (data + `execute` running on main), unless `knownVersion` is current. */
 	tools: RpcMethod<[knownVersion: number, scope: MCPToolScope | undefined], McpToolsReply>;
-	openToolScope: RpcMethod<[scope: MCPToolScope, seed: MCPToolScope | null | undefined], void>;
+	openToolScope: RpcMethod<[scope: MCPToolScope, seed: MCPToolScope | null | undefined], boolean>;
 	closeToolScope: RpcMethod<[scope: MCPToolScope], MCPToolGrant[]>;
 	grantToolScope: RpcMethod<[scope: MCPToolScope, tools: readonly MCPToolGrant[]], void>;
 	/** Attribute a tool call; the returned release is synchronous for the worker. */
@@ -74,8 +74,8 @@ export class RemoteMCPManager implements MCPManagerApi {
 		return reply.tools;
 	}
 
-	openToolScope(scope: MCPToolScope, seed?: MCPToolScope | null): void {
-		this.#remote.callSync("openToolScope", scope, seed);
+	openToolScope(scope: MCPToolScope, seed?: MCPToolScope | null): boolean {
+		return this.#remote.callSync("openToolScope", scope, seed);
 	}
 
 	/** Closes the view on main and drops this worker's cached copy of it. */

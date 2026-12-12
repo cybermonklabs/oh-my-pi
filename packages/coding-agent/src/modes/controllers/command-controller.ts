@@ -26,6 +26,7 @@ import { formatDuration, logger, Snowflake, sanitizeText } from "@oh-my-pi/pi-ut
 import { getActiveProfile, getConfigDirName } from "@oh-my-pi/pi-utils/dirs";
 import { classifyTerminalMultiplexer } from "@oh-my-pi/pi-tui/terminal-multiplexer";
 import { shouldEnableAppendOnlyContext } from "../../config/append-only-context-mode";
+import { formatModelStringWithRouting } from "../../config/model-resolver";
 import { type BashResult, isPersistentShellCdCommand } from "../../exec/bash-executor";
 import { type LoadedCustomShare, loadCustomShare } from "../../export/custom-share";
 import { parseExportArgs } from "../../export/html/args";
@@ -1569,9 +1570,10 @@ export class CommandController {
 
 		try {
 			const activeProfile = dependencies.getActiveProfile();
-			const activeModel = this.ctx.session.model;
+			// The child asks for the model this session asked for (`@upstream` pin kept), not the route serving it.
+			const requestedModel = this.ctx.session.requestedModel ?? this.ctx.session.model;
 			if (activeProfile) childArgs.push("--profile", activeProfile);
-			if (activeModel) childArgs.push("--model", `${activeModel.provider}/${activeModel.id}`);
+			if (requestedModel) childArgs.push("--model", formatModelStringWithRouting(requestedModel));
 			const activeThinkingLevel = this.ctx.session.configuredThinkingLevel();
 			if (activeThinkingLevel !== undefined) childArgs.push("--thinking", activeThinkingLevel);
 			// Forcing --model/--thinking marks the fork's cache shape as changed, which would
@@ -2270,8 +2272,9 @@ export class CommandController {
 		readerModel?: Model,
 		/**
 		 * `"outside"` only from a person's action (`/compact`, a queued `/compact`, a model switch, plan
-		 * approve-and-compact): it ends the session's cyber-policy hold. A `/loop` compaction passes none,
-		 * and an extension's `ctx.compact()` keeps its own `CompactOptions.origin`.
+		 * approve-and-compact); a `/loop` compaction passes none, and an extension's `ctx.compact()` keeps
+		 * its own `CompactOptions.origin`. The session's compaction gets it, and it changes no behaviour: no
+		 * input ends the cyber-policy hold, which ends only at its deadline (`retry.cyberPolicyCooldownMs`).
 		 */
 		origin?: CompactOptions["origin"],
 	): Promise<CompactionOutcome> {

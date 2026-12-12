@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { reset as resetCapabilities } from "@oh-my-pi/pi-coding-agent/capability";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -7,10 +8,13 @@ import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { createAgentSession, type ExtensionFactory } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AppendOnlySystemPrompt } from "@oh-my-pi/pi-coding-agent/session/append-only-system-prompt";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
 import type { ObservedPromptCacheEntry } from "@oh-my-pi/pi-coding-agent/session/prompt-cache-status";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { reloadOverlay } from "./helpers/agent-session-setup";
 import {
 	answer,
@@ -26,6 +30,7 @@ import {
 	textOf,
 	withoutCacheControl,
 } from "./helpers/anthropic-gateway";
+import { COLLECT_DEADLINE_MS, collected } from "./helpers/gc";
 
 /**
  * What one process builds its prompt from: a context file whose text differs between runs, the operator's role text,
@@ -134,6 +139,36 @@ function branchRecords(sessionManager: SessionManager, customType: string): unkn
 		.flatMap(entry => (entry.type === "custom" && entry.customType === customType ? [entry.data] : []));
 }
 
+/** The `system-prompt` records of `branch`, oldest first. */
+function storedPromptRecords(branch: readonly SessionEntry[]): SessionEntry[] {
+	return branch.filter(entry => entry.type === "custom" && entry.customType === "system-prompt");
+}
+
+/**
+ * A weak reference to the blocks the one `system-prompt` record of `branch` holds, taken here so that no local of
+ * the caller keeps them.
+ */
+function weakStoredBlocks(branch: readonly SessionEntry[]): WeakRef<object> {
+	const records = storedPromptRecords(branch);
+	const record = records[0];
+	const blocks = record?.type === "custom" && isRecord(record.data) ? record.data.blocks : undefined;
+	if (records.length !== 1 || !Array.isArray(blocks)) throw new Error("Expected one stored prompt with its blocks");
+	return new WeakRef(blocks);
+}
+
+/**
+ * Compacts the session from its newest prompt on, as a `/compact` that keeps only the newest turn does, and rebuilds
+ * its context from the compaction, as after any compaction: what the earlier turns recorded lies before the cut.
+ */
+function compactFromNewestPrompt(session: AgentSession, sessionManager: SessionManager): void {
+	const newest = sessionManager
+		.getBranchView()
+		.findLast(entry => entry.type === "message" && entry.message.role === "user");
+	if (!newest) throw new Error("Expected a prompt on the branch");
+	sessionManager.appendCompaction("summary of the earlier turns", undefined, newest.id, 1000);
+	session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+}
+
 /** Appended operator text of two sections, `# Role` and `# Rules`, its rules section `rules`. */
 function roleAndRules(rules: string): string {
 	return `# Role\n${ROLE}\n\n# Rules\n${rules}`;
@@ -229,6 +264,119 @@ describe("system prompt of a resumed session", () => {
 		expect(resumed.cacheEntryAtStart?.change).toBeUndefined();
 		// The resumed reply was produced under the recorded prompt, so nothing new is recorded for it.
 		expect(resumed.promptDigests).toEqual(live.promptDigests);
+	}, 30_000);
+
+	// Each prompt a prefix-bound model was sent with is stored on the branch once, whole, and a compaction moves a
+	// record before its cut to the store. If this regresses, the lookup that finds a stored prompt by its digest keeps
+	// the blocks of every record a compaction moved to the store in memory for as long as the session runs.
+	it("lets the blocks of a stored prompt leave memory once a compaction moved its record before the cut", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		let blocksCollected: boolean | undefined;
+		let coldRecords: boolean[] = [];
+		const live = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with make.", appendSystemPrompt: ROLE },
+			[],
+			undefined,
+			async (session, sessionManager) => {
+				await session.prompt("first");
+				// The second reply looks its prompt up among the stored ones, the first reply's record among them.
+				await session.prompt("second");
+				// Written out, so no pending write holds the record's values.
+				await sessionManager.flush();
+				const branch = sessionManager.getBranchView();
+				const blocks = weakStoredBlocks(branch);
+				compactFromNewestPrompt(session, sessionManager);
+				blocksCollected = await collected(blocks, COLLECT_DEADLINE_MS);
+				// Read after the collection, so the branch the lookup scanned and the record on it stay alive through it.
+				coldRecords = storedPromptRecords(branch).map(isColdEntry);
+				await session.prompt("after the compaction");
+			},
+		);
+
+		// Precondition: the record is cold, on the branch the lookup scanned.
+		expect(coldRecords).toEqual([true]);
+		expect(blocksCollected).toBe(true);
+		// The lookup still finds the record: the request after the compaction stores its prompt no second time.
+		expect(live.storedPrompts).toBe(1);
+	}, 45_000);
+
+	// A prompt is stored once per digest, so after a compaction that keeps only the newest turn the prompt's only
+	// record lies before the cut. If this regresses (a lookup that reads only the records from the cut on), every
+	// restart after a compaction writes the whole prompt to the cache again.
+	it("R4: a restart after a compaction past the stored prompt's only record sends the stored prompt", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		const live = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with make.", appendSystemPrompt: ROLE },
+			[],
+			undefined,
+			async (session, sessionManager) => {
+				await session.prompt("first");
+				await session.prompt("second");
+				compactFromNewestPrompt(session, sessionManager);
+				await session.prompt("after the compaction");
+			},
+		);
+		let coldRecords: boolean[] = [];
+		// The context file changed while no process ran: the new process's own build differs.
+		const resumed = await runProcess(
+			tempDir,
+			{ agentsMd: "Build with ninja.", appendSystemPrompt: ROLE },
+			["third"],
+			live.sessionFile,
+			async (_session, sessionManager) => {
+				coldRecords = storedPromptRecords(sessionManager.getBranchView()).map(isColdEntry);
+			},
+		);
+
+		const lastBefore = live.requests.at(-1);
+		if (!lastBefore) throw new Error("Expected the first process's requests");
+		// Precondition: the branch stores the prompt once, before the cut.
+		expect(coldRecords).toEqual([true]);
+		expect(withoutCacheControl(resumed.requests[0]?.system)).toBe(withoutCacheControl(lastBefore.system));
+		// The resumed reply was produced under the recorded prompt, so nothing new is recorded for it.
+		expect(resumed.promptDigests).toEqual(live.promptDigests);
+	}, 30_000);
+
+	// A resumed process finds a stored prompt by its digest on the branch it resumed, whose records before the cut are
+	// cold, an append-only model's among them, which the lookup passes over. If this regresses, the first lookup on
+	// each new branch view (a resume's first committed rebuild, each leaf change) reads every cold prompt record back
+	// from the store: a whole prompt each, the append-only ones only to drop them.
+	it("reads back at a resumed process's first committed rebuild only the stored prompt it commits", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		const inputs = { agentsMd: "Build with make.", appendSystemPrompt: ROLE };
+		const live = await runProcess(tempDir, inputs, [], undefined, async (session, sessionManager) => {
+			await session.prompt("first");
+			// The prompts the session's earlier requests on two append-only models led with, recorded as they were sent.
+			const appendOnly = new AppendOnlySystemPrompt(sessionManager);
+			for (const id of ["claude-sonnet-4-5", "claude-opus-4-5"]) {
+				const model = getBundledModel("anthropic", id);
+				if (!model) throw new Error(`Expected the bundled anthropic/${id}`);
+				appendOnly.record(model, [`${id} prompt ${"x".repeat(4096)}`], [`${id} prompt ${"x".repeat(4096)}`]);
+			}
+			await session.prompt("second");
+			compactFromNewestPrompt(session, sessionManager);
+			await session.prompt("after the compaction");
+		});
+		let coldRecords: boolean[] = [];
+		let reads: number | undefined;
+		// The same inputs: this process's own build is the transcript's prompt, so its start restores none, and the
+		// rebuild's lookup of the prompt it commits is the first on the resumed branch.
+		await runProcess(tempDir, inputs, [], live.sessionFile, async (session, sessionManager) => {
+			coldRecords = storedPromptRecords(sessionManager.getBranchView()).map(isColdEntry);
+			const before = sessionManager.coldStoreStats().materializations;
+			await session.refreshBaseSystemPrompt();
+			reads = sessionManager.coldStoreStats().materializations - before;
+		});
+
+		// Precondition: the base prompt's record and the two append-only ones lie before the cut, cold.
+		expect(coldRecords).toEqual([true, true, true]);
+		// The record of the prompt the rebuild committed, read for what that prompt lists, and no other.
+		expect(reads).toBe(1);
 	}, 30_000);
 
 	/**
@@ -1427,10 +1575,10 @@ describe("system prompt of a resumed session", () => {
 		}, 30_000);
 	}
 
-	// A top-level tool the stored record names that this process never registers changes the tool list itself, which
-	// comes first in cache order: the entry cannot be read, so the stored prompt goes, and this process's own build
-	// lists the tool nowhere, `eval`'s description included, leaving no notice to take it back.
-	it("R4: a restart without a top-level tool the stored prompt lists sends this process's own build, which lists the tool nowhere", async () => {
+	// A top-level tool the stored record names that this process never registers (its extension is not loaded): the
+	// request declares it from the definition the transcript stores, as the transcript's last request did, so the cache
+	// entry stays readable and the stored prompt goes out, and the request's tail tells the model the tool is gone.
+	it("R4: a restart without a top-level tool the stored prompt lists keeps the stored prompt and tells the model the tool is gone", async () => {
 		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
 		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
 		const live = await runProcess(
@@ -1457,13 +1605,13 @@ describe("system prompt of a resumed session", () => {
 		// Precondition: the transcript's last request declared `legion` at the top level and listed it to cells.
 		expect(lastBefore.tools?.map(tool => tool.name)).toContain("legion");
 		expect(evalDescription(lastBefore)).toContain("`legion`");
-		expect(first.tools?.map(tool => tool.name)).not.toContain("legion");
-		expect(evalDescription(first)).not.toContain("`legion`");
-		const system = withoutCacheControl(first.system);
-		expect(system).not.toContain("`legion`");
-		expect(system).toContain("Build with ninja.");
-		expect(instructionSectionNotices(first)).toEqual([]);
-		expect(textOf(first.messages)).not.toContain("Tool availability changed.");
+		expect(firstPromptDifference(lastBefore, first)).toBeUndefined();
+		// The extension's tool, declared last, is the one this process never registers: the request's tail names it gone.
+		const gone = lastBefore.tools?.at(-1)?.name;
+		expect(copiesIn(first.messages.slice(lastBefore.messages.length), `No longer available: ${gone}.`)).toBe(1);
+		const notices = instructionSectionNotices(first);
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toContain("Build with ninja.");
 	}, 30_000);
 
 	// A device the stored record names that this process never registers (its extension is not loaded): the stored
@@ -1540,24 +1688,16 @@ describe("system prompt of a resumed session", () => {
 			expect(copiesIn(opening.messages, removal)).toBe(0);
 			expect(copiesIn(withdrawn.messages, removal)).toBe(1);
 			expect(evalDescription(withdrawn)).toContain("`bash`");
-			if (available) {
-				expect(withoutCacheControl(first.tools)).toBe(withoutCacheControl(withdrawn.tools));
-				expect(withoutCacheControl(first.system)).toBe(withoutCacheControl(withdrawn.system));
-				expect(copiesIn(first.messages, removal)).toBe(1);
-				expect(copiesIn(first.messages.slice(withdrawn.messages.length), removal)).toBe(0);
-				expect(copiesIn(first.messages.slice(withdrawn.messages.length), addition)).toBe(1);
-				expect(firstPromptDifference(withdrawn, first)).toBeUndefined();
-				expect(instructionSectionNotices(first)).toEqual([expect.stringContaining("Build with ninja.")]);
-			} else {
-				expect(textOf(first.system)).toContain("Build with ninja.");
-				expect(first.tools?.map(tool => tool.name)).toEqual(["read", "eval"]);
-				expect(evalDescription(first)).toBeDefined();
-				expect(evalDescription(first)).not.toContain("`bash`");
-				// The inherited withdrawal is history; nothing in the new request tail needs to repeat or undo it.
-				const tail = first.messages.slice(withdrawn.messages.length);
-				expect(copiesIn(tail, removal)).toBe(0);
-				expect(copiesIn(tail, addition)).toBe(0);
-			}
+			// Either way the request declares `bash` as the transcript's requests did, so it reads the cache entry.
+			expect(withoutCacheControl(first.tools)).toBe(withoutCacheControl(withdrawn.tools));
+			expect(withoutCacheControl(first.system)).toBe(withoutCacheControl(withdrawn.system));
+			expect(firstPromptDifference(withdrawn, first)).toBeUndefined();
+			expect(instructionSectionNotices(first)).toEqual([expect.stringContaining("Build with ninja.")]);
+			// The inherited withdrawal is history; the new request tail only tells a tool available again.
+			const tail = first.messages.slice(withdrawn.messages.length);
+			expect(copiesIn(first.messages, removal)).toBe(1);
+			expect(copiesIn(tail, removal)).toBe(0);
+			expect(copiesIn(tail, addition)).toBe(available ? 1 : 0);
 		}, 30_000);
 	}
 

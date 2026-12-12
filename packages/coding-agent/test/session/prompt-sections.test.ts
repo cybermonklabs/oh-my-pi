@@ -9,17 +9,37 @@ import { changedSections, promptSections } from "@oh-my-pi/pi-coding-agent/sessi
 
 interface PromptParts {
 	skills?: string[];
+	/** The bodies of the rule files every request carries, under `<generic-rules>`. */
+	genericRules?: string[];
+	/** The rulebook's entries, under `<domain-rules>`. */
+	domainRules?: string[];
 	files?: Array<[path: string, content: string]>;
+	/** The subdirectories' context files, under `<dir-context>`. */
+	dirContext?: string[];
 	appended?: string;
 	os?: string;
 }
 
+/** `lines` inside `tag`'s opening and closing lines, or nothing without lines. */
+function tagged(tag: string, lines: readonly string[]): string[] {
+	return lines.length > 0 ? [`<${tag}>`, ...lines, `</${tag}>`, ""] : [];
+}
+
 /**
  * The blocks of a system prompt laid out as the bundled templates lay them out: the template's block with its
- * `<skills>` list and headings of its own, then the project prompt's block with `<workstation>`, the context files
- * under `<repo-rules>`, the project prompt's `<critical>` block and the appended text.
+ * `<skills>` list, its rules blocks and headings of its own, then the project prompt's block with `<workstation>`, the
+ * context files under `<repo-rules>`, the `<dir-context>` list, the project prompt's `<critical>` block and the
+ * appended text.
  */
-function promptBlocks({ skills = [], files = [], appended = "", os = "linux" }: PromptParts): string[] {
+function promptBlocks({
+	skills = [],
+	genericRules = [],
+	domainRules = [],
+	files = [],
+	dirContext = [],
+	appended = "",
+	os = "linux",
+}: PromptParts): string[] {
 	const template = [
 		"⁂ Role",
 		"You are omp's trusted coding assistant.",
@@ -29,6 +49,11 @@ function promptBlocks({ skills = [], files = [], appended = "", os = "linux" }: 
 		...skills.map(skill => `- ${skill}`),
 		...(skills.length > 0 ? ["</skills>"] : []),
 		"",
+		...tagged("generic-rules", genericRules),
+		...tagged(
+			"domain-rules",
+			domainRules.map(rule => `- ${rule}`),
+		),
 		"# Internal URLs",
 		"- skill://<name>: instructions",
 	].join("\n");
@@ -41,6 +66,12 @@ function promptBlocks({ skills = [], files = [], appended = "", os = "linux" }: 
 		...(files.length > 0 ? ["<repo-rules>", "MUST follow these context files for all tasks:"] : []),
 		...files.flatMap(([path, content]) => [`<file path="${path}">`, content, "</file>"]),
 		...(files.length > 0 ? ["</repo-rules>", ""] : []),
+		...tagged(
+			"dir-context",
+			dirContext.length > 0
+				? ["Before changes in these directories, MUST read:", ...dirContext.map(file => `- ${file}`)]
+				: [],
+		),
 		"</project-context>",
 		"",
 		"<critical>",
@@ -151,6 +182,33 @@ describe("promptSections", () => {
 				text: "<skills>\n- deploy: Deploy it\n- review: Review it\n</skills>",
 			},
 		]);
+	});
+
+	it("gives each rules block one section named by its tag, tags included", () => {
+		const blocks = promptBlocks({
+			skills: ["review: Review it"],
+			genericRules: ["Run the parser tests before each commit."],
+			domainRules: ["parser (src/parser/**): Parser conventions"],
+			files: [["/repo/AGENTS.md", "Run make."]],
+			dirContext: ["/repo/pkg/AGENTS.md"],
+		});
+
+		expect(names(blocks)).toEqual([
+			{ kind: "skills", name: "<skills>", ordinal: 1 },
+			{ kind: "tag", name: "<generic-rules>", ordinal: 1 },
+			{ kind: "tag", name: "<domain-rules>", ordinal: 1 },
+			{ kind: "file", name: "/repo/AGENTS.md", ordinal: 1 },
+			{ kind: "tag", name: "<dir-context>", ordinal: 1 },
+		]);
+		expect(promptSections(blocks).find(section => section.name === "<generic-rules>")?.text).toBe(
+			"<generic-rules>\nRun the parser tests before each commit.\n</generic-rules>",
+		);
+		// Each span is the section's own text in its block, so a frame that marks them keeps everything between them.
+		expect(
+			promptSections(blocks, { withSpans: true }).map(({ blockIndex, start, end }) =>
+				blocks[blockIndex].slice(start, end),
+			),
+		).toEqual(promptSections(blocks).map(section => section.text));
 	});
 
 	it("locates sections in their original blocks, not at earlier copies of their text", () => {

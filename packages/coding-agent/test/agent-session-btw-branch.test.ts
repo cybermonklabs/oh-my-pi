@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import type { Api, AssistantMessage, ImageContent, Model } from "@oh-my-pi/pi-ai";
+import type { Api, AssistantMessage, ImageContent, Message, Model } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockHandler } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { loadAdvisorTranscriptCosts } from "@oh-my-pi/pi-coding-agent/advisor/transcript-recorder";
@@ -12,6 +12,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { runBtwTurn } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as imageVisionFallback from "@oh-my-pi/pi-coding-agent/utils/image-vision-fallback";
 import { Snowflake } from "@oh-my-pi/pi-utils";
@@ -99,6 +100,7 @@ describe("AgentSession.branchFromBtw", () => {
 			settings,
 			modelRegistry,
 			extensionRunner: options?.extensionRunner,
+			sideStreamFn: mock.stream,
 		});
 		return session;
 	}
@@ -153,6 +155,99 @@ describe("AgentSession.branchFromBtw", () => {
 		expect(promoted?.role).toBe("assistant");
 		if (promoted?.role !== "assistant") throw new Error("Expected promoted assistant message");
 		expectSanitizedBtwAssistant(promoted);
+	});
+
+	it("first-writes a paid /btw reply on promotion while replayed topic history carries zero usage", async () => {
+		const paidUsage = {
+			input: 100,
+			output: 1,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 101,
+			cost: { input: 0.01, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.01 },
+		};
+		let replayed: Message | undefined;
+		const activeSession = await createSession({
+			handler: context => {
+				replayed = context.messages.find(
+					message =>
+						message.role === "assistant" &&
+						message.content.some(block => block.type === "text" && block.text === "Earlier side answer."),
+				);
+				return { content: ["The paid side answer."], usage: paidUsage, responseId: "paid-btw-reply" };
+			},
+		});
+		const manager = activeSession.sessionManager;
+		const now = Date.now();
+		const leafId = manager.appendMessage({ role: "user", content: "Seed.", timestamp: now });
+		activeSession.agent.replaceMessages(manager.buildSessionContext().messages);
+		await manager.ensureOnDisk();
+		await manager.flush();
+		const sourceFile = manager.getSessionFile();
+		if (!sourceFile) throw new Error("Expected the source journal");
+		const sourceId = manager.getSessionId();
+		const before = manager.getUsageStatistics();
+		const originalEntries = manager.getEntries().map(entry => entry.id);
+		const answer = await runBtwTurn(activeSession, {
+			question: "What should I do next?",
+			history: [
+				{
+					question: "What happened earlier?",
+					answer: "Earlier side answer.",
+					status: "complete",
+					createdAt: now - 2,
+					updatedAt: now - 1,
+				},
+			],
+			conversationKey: "btw:first-write",
+			onTextDelta: () => {},
+			signal: new AbortController().signal,
+		});
+		expect(replayed?.role === "assistant" ? replayed.usage : undefined).toEqual({
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		});
+		expect(answer.assistantMessage).toMatchObject({ responseId: "paid-btw-reply", usage: paidUsage });
+		expect(manager.getEntries().map(entry => entry.id)).toEqual(originalEntries);
+		expect(manager.getLeafId()).toBe(leafId);
+		expect(manager.getUsageStatistics()).toEqual(before);
+		expect(before).toMatchObject({ input: 0, output: 0, totalTokens: 0, cost: 0 });
+		const result = await activeSession.branchFromBtw(
+			"What should I do next?",
+			answer.assistantMessage,
+			leafId,
+			sourceId,
+		);
+		expect(result.cancelled).toBe(false);
+		const promoted = manager
+			.getBranch()
+			.filter(entry => entry.type === "message" && entry.message.role === "assistant");
+		expect(promoted).toHaveLength(1);
+		expect(promoted[0]?.copyOf).toBeUndefined();
+		expect(manager.getUsageStatistics()).toMatchObject({ input: 100, output: 1, totalTokens: 101, cost: 0.01 });
+		expect(activeSession.getSessionStats()).toMatchObject({
+			tokens: { input: 100, output: 1, total: 101 },
+			cost: 0.01,
+		});
+		await manager.flush();
+		const file = manager.getSessionFile();
+		if (!file || file === sourceFile) throw new Error("Expected a new promoted journal");
+		const source = await SessionManager.open(sourceFile);
+		const reopened = await SessionManager.open(file);
+		try {
+			expect(source.getEntries().map(entry => entry.id)).toEqual(originalEntries);
+			expect(source.getUsageStatistics()).toEqual(before);
+			expect(reopened.getUsageStatistics()).toEqual(manager.getUsageStatistics());
+			expect(reopened.getEntry(promoted[0]!.id)?.type).toBe("message");
+			expect(reopened.getEntry(promoted[0]!.id)?.copyOf).toBeUndefined();
+		} finally {
+			await reopened.close();
+			await source.close();
+		}
 	});
 
 	it.each([

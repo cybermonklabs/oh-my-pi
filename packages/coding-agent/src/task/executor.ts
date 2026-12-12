@@ -42,6 +42,8 @@ import {
 } from "@oh-my-pi/pi-tui/render/render-utils";
 import { type EditMode, getEditInputPaths } from "@oh-my-pi/pi-tui/tools/edit";
 import {
+	disabledProviderIds,
+	enabledProviderModels,
 	formatModelStringWithRouting,
 	formatUnauthenticatedNamedModelsError,
 	resolveAgentAdvisorRolePattern,
@@ -77,8 +79,19 @@ import type { MnemopiSessionStateApi } from "../mnemopi/state";
 import subagentAsyncPendingTemplate from "../prompts/system/subagent-async-pending.md" with { type: "text" };
 import submitReminderTemplate from "../prompts/system/subagent-yield-reminder.md" with { type: "text" };
 import taskBudgetNoticeTemplate from "../prompts/tools/task-budget-notice.md" with { type: "text" };
-import { type AdoptedReviver, AgentLifecycleManager, type AgentReviveState } from "../registry/agent-lifecycle";
-import { AgentRegistry, OUTPUT_FILE_EXTENSION, SESSION_FILE_EXTENSION } from "../registry/agent-registry";
+import {
+	type AdoptedReviver,
+	AgentIdOwnedError,
+	AgentLifecycleManager,
+	type AgentReviveState,
+	freeAgentIdForSpawn,
+} from "../registry/agent-lifecycle";
+import {
+	AgentRegistry,
+	type AgentRegistryApi,
+	OUTPUT_FILE_EXTENSION,
+	SESSION_FILE_EXTENSION,
+} from "../registry/agent-registry";
 import { type CreateAgentSessionOptions, discoverAuthStorage } from "../sdk";
 import { type SessionStoreMask, settingsStoreMask, storeMaskingOf } from "../secrets/session-store-mask";
 import {
@@ -149,7 +162,6 @@ import {
 	spawnSpecFromSpawn,
 } from "./spawn-spec";
 import { reviveWarmSubagent, type WarmReviveCache, type WarmReviveState, warmReviveState } from "./subagent-revive";
-import { startupModelFallbacks } from "./subagent-run-state";
 import {
 	buildSubagentSession,
 	perCallDispatchAssertion,
@@ -440,6 +452,12 @@ export interface ExecutorOptions {
 	description?: string;
 	index: number;
 	id: string;
+	/**
+	 * Token of the launch reservation of {@link id} the caller holds (the isolation runner's; see
+	 * {@link AgentRegistryApi.reserveLaunch}). The run confirms it instead of reserving the id, and leaves its release
+	 * to the caller.
+	 */
+	launchReservation?: string;
 	parentToolCallId?: string;
 	/**
 	 * The parent's top-level tool call this spawn was requested under: the `task` call, or the
@@ -648,6 +666,13 @@ export interface ExecutorOptions {
 	 * passes its own `getAgentId()`).
 	 */
 	parentAgentId?: string;
+	/**
+	 * Id of the main session whose subagent tree this spawn joins: the spawning session's own when it is the main
+	 * one, else the root it was spawned under. Recorded on the agent's registry record (`history.rootSessionId`), where
+	 * the status line's subagent cost finds it, and handed to its session for its own spawns. Absent: nothing is
+	 * recorded, and the agent's transcript places it.
+	 */
+	rootSessionId?: string;
 	/** Same-type siblings share a cache route without sharing conversation state. */
 	parentPromptCacheKey?: string;
 	/**
@@ -1154,10 +1179,14 @@ export interface MCPToolFollower {
 	proxyTools(): CustomTool[];
 	/**
 	 * Attach the created session; replays any change seen since subscribing, then follows later ones.
-	 * The session's dispose ends pending rebind waits, closes the view, and hands its grants to {@link MCPToolView.onClose}.
+	 * The session's dispose ends pending rebind waits and, when this follower opened the view, closes it and hands
+	 * its grants to {@link MCPToolView.onClose}.
 	 */
 	bind(session: MCPToolFollowerSession): void;
-	/** Drop the subscription, release rebind waiters, and close an unbound view without handing over grants. */
+	/**
+	 * Drop the subscription, release rebind waiters, and, when this follower opened the view, close it unbound
+	 * without handing over grants.
+	 */
 	dispose(): void;
 }
 
@@ -1209,6 +1238,9 @@ export function recordMCPToolGrants(id: string): (grants: readonly MCPToolGrant[
  *
  * The view lives as long as the session: its dispose closes it, so the manager
  * keeps nothing of a parked subagent, and its grants go to the record its revive reads.
+ * Only the follower that opened the view closes it: a second holder of the scope
+ * (a launch refused for the id whose session that is) leaves the view of the
+ * session using it.
  */
 export function followMCPTools(
 	mcpManager: MCPManagerApi,
@@ -1216,11 +1248,12 @@ export function followMCPTools(
 	reservedNames?: ReadonlySet<string>,
 ): MCPToolFollower {
 	const { scope, grants, onClose } = view;
+	let opened: boolean;
 	if (grants) {
-		mcpManager.openToolScope(scope, null);
+		opened = mcpManager.openToolScope(scope, null);
 		mcpManager.grantToolScope(scope, grants);
 	} else {
-		mcpManager.openToolScope(scope, view.seed);
+		opened = mcpManager.openToolScope(scope, view.seed);
 	}
 	let session: MCPToolFollowerSession | undefined;
 	let pending = false;
@@ -1266,6 +1299,7 @@ export function followMCPTools(
 			session = next;
 			next.addDisposer(() => {
 				stop();
+				if (!opened) return;
 				const closed = mcpManager.closeToolScope(scope);
 				onClose?.(closed);
 			});
@@ -1273,7 +1307,7 @@ export function followMCPTools(
 		},
 		dispose() {
 			stop();
-			mcpManager.closeToolScope(scope);
+			if (opened) mcpManager.closeToolScope(scope);
 		},
 	};
 }
@@ -1788,14 +1822,16 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	// a UI label (e.g. the eval bridge's `label`), compress the assignment into a
 	// tiny-model one-sentence label off the spawn's critical path. Best-effort —
 	// a late label still lands via the finalize-time reads of `progress.description`;
-	// failures just leave the label unset.
+	// failures just leave the label unset. A label that resolves before the session
+	// is live (its agent registered) sends no frame of its own: the run's next frame
+	// carries it.
 	const labelSource = assignment?.trim();
 	if (!args.description && args.modelRegistry && args.settings && labelSource) {
 		generateTaskLabel(labelSource, args.modelRegistry, args.settings, id, abortSignal)
 			.then(label => {
 				if (!label || abortSignal.aborted || progress.description) return;
 				progress.description = label;
-				if (!resolved) scheduleProgress();
+				if (!resolved && activeSession) scheduleProgress();
 			})
 			.catch(err => {
 				logger.debug("Subagent label generation failed", {
@@ -2318,7 +2354,6 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	};
 
 	const attach = (session: AgentSession): (() => void) => {
-		const startupFallback = startupModelFallbacks.get(session);
 		// The session owns attribution: it knows which model produced its output
 		// and withholds an armed-but-unproven fallback. Re-deriving that here from
 		// the event stream got it wrong twice over — the stream also carries
@@ -2327,25 +2362,17 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		const publishServingModel = (): void => {
 			const serving = session.servingModel;
 			if (!serving) return;
-			// The startup replacement stays a fallback for the requested model
-			// whenever it serves, including after a runtime hop away and back has
-			// cleared the session's own retry-fallback state. Only its own reason
-			// is reported; a runtime hop's target serves with none.
-			const onStartupFallback = startupFallback !== undefined && serving.modelIdentity === startupFallback.model;
-			const isFallback = serving.isFallback || onStartupFallback;
 			// A model swap moves the window the usage gauge divides by. Without
 			// this the Agent Hub kept the startup model's window while labelling
 			// the row with the fallback that replaced it. Models with no declared
 			// window keep the last known one rather than blanking the gauge.
 			const contextWindow =
 				serving.contextWindow && serving.contextWindow > 0 ? serving.contextWindow : progress.contextWindow;
-			const fallbackReason = onStartupFallback ? startupFallback.reason : undefined;
 			if (
 				serving.selector === progress.resolvedModel &&
 				serving.modelIdentity === progress.resolvedModelIdentity &&
 				serving.thinkingLevel === progress.resolvedThinkingLevel &&
-				(progress.resolvedModelIsFallback ?? false) === isFallback &&
-				fallbackReason === progress.resolvedModelFallbackReason &&
+				(progress.resolvedModelIsFallback ?? false) === serving.isFallback &&
 				contextWindow === progress.contextWindow
 			) {
 				return;
@@ -2353,8 +2380,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			progress.resolvedModel = serving.selector;
 			progress.resolvedModelIdentity = serving.modelIdentity;
 			progress.resolvedThinkingLevel = serving.thinkingLevel;
-			progress.resolvedModelIsFallback = isFallback;
-			progress.resolvedModelFallbackReason = fallbackReason;
+			progress.resolvedModelIsFallback = serving.isFallback;
 			progress.contextWindow = contextWindow;
 			scheduleProgress(true);
 		};
@@ -2674,6 +2700,9 @@ async function driveSessionToResult(
 		}
 	};
 
+	// A run whose route hook let no request go out leaves its stop here; one recorded before this drive is not its.
+	const routeStopAtStart = session.lastRouteStop;
+
 	try {
 		try {
 			// An IRC wake may own the session when this turn dispatches. Its prompt
@@ -2900,6 +2929,14 @@ async function driveSessionToResult(
 			error ??= refusal.message;
 		}
 
+		// No route could serve the run (every route cooling past the wait bound, or none that holds the context):
+		// the stop names the route, its cause and its deadline, which is why the run produced no result.
+		const routeStop = session.lastRouteStop;
+		if (!delivered && routeStop !== undefined && routeStop !== routeStopAtStart && !aborted) {
+			exitCode = 1;
+			error ??= routeStop.reason;
+		}
+
 		// A recorded yield that async-result deliveries superseded and the
 		// model never refreshed is stale: fail the run instead of letting the
 		// parent act on a payload that predates the background job outcomes
@@ -2962,7 +2999,18 @@ function truncateResultOutput(
 
 interface FinalizeRunArgs {
 	monitor: SubagentRunMonitor;
-	done: { exitCode: number; error?: string; aborted?: boolean; abortReason?: string; durationMs: number };
+	/**
+	 * The run's outcome. `refused`: the session refused the id because another agent holds it, so this launch never
+	 * held the id and changes nothing keyed by it.
+	 */
+	done: {
+		exitCode: number;
+		error?: string;
+		aborted?: boolean;
+		abortReason?: string;
+		durationMs: number;
+		refused?: boolean;
+	};
 	index: number;
 	id: string;
 	agent: AgentDefinition;
@@ -3087,7 +3135,8 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		!signal?.aborted &&
 		!monitor.runtimeLimitExceeded() &&
 		rawOutput.trim().length > 0;
-	if (args.artifactsDir && (!args.followUpTurn || hasYield || hasMessageResult)) {
+	// A launch that never held its id writes no `<id>.md` or `<id>.json`: they are the owner's.
+	if (args.artifactsDir && !done.refused && (!args.followUpTurn || hasYield || hasMessageResult)) {
 		const candidatePath = path.join(args.artifactsDir, `${id}${OUTPUT_FILE_EXTENSION}`);
 		// `agent://<id>` serves these files: they hold markers, the returned result keeps the values. A
 		// mask that cannot be built fails this write, and so the sidecar's, and nothing else.
@@ -3178,21 +3227,25 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 						: monitor.resolveAbortReasonText()
 		: undefined;
 	progress.status = wasAborted ? "aborted" : exitCode === 0 ? "completed" : "failed";
-	monitor.scheduleProgress(true);
+	// A launch that never held its id sends no frame under it: the observers' row for the id is the owner's. The
+	// refused call's caller gets the refusal through the result.
+	if (!done.refused) monitor.scheduleProgress(true);
 
-	// Emit lifecycle end event after finalization so yield status is reflected
-	const settledPayload = {
-		id,
-		agent: agent.name,
-		parentToolCallId: args.parentToolCallId,
-		detached: args.detached,
-		agentSource: agent.source,
-		description: progress.description,
-		status: progress.status as "completed" | "failed" | "aborted",
-		sessionFile: args.sessionFile,
-		index,
-	};
-	emitSubagentFrame(args.eventBus, args.subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, settledPayload);
+	if (!done.refused) {
+		// Emit lifecycle end event after finalization so yield status is reflected
+		const settledPayload = {
+			id,
+			agent: agent.name,
+			parentToolCallId: args.parentToolCallId,
+			detached: args.detached,
+			agentSource: agent.source,
+			description: progress.description,
+			status: progress.status as "completed" | "failed" | "aborted",
+			sessionFile: args.sessionFile,
+			index,
+		};
+		emitSubagentFrame(args.eventBus, args.subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, settledPayload);
+	}
 
 	// A run that crossed its soft request budget — the wrap-up notice was
 	// delivered, or the run was force-stopped into a forced final yield — may
@@ -3227,7 +3280,6 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		resolvedModelIdentity: progress.resolvedModelIdentity,
 		resolvedThinkingLevel: progress.resolvedThinkingLevel,
 		resolvedModelIsFallback: progress.resolvedModelIsFallback,
-		resolvedModelFallbackReason: progress.resolvedModelFallbackReason,
 		resolvedModelRoute: progress.resolvedModelRoute,
 		advisor: progress.advisor,
 		error: exitCode !== 0 && stderr ? stderr : undefined,
@@ -4530,19 +4582,23 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 		storeMaskCwd,
 	};
 
-	const runSubagent = async (): Promise<{
-		exitCode: number;
-		error?: string;
-		aborted?: boolean;
-		abortReason?: string;
-		durationMs: number;
-	}> => {
+	/**
+	 * The launch reservation of `id` this run took, and the registry holding it (a caller's, `options.launchReservation`,
+	 * stays the caller's to release). The run holds it until nothing of the run can still write or delete anything
+	 * under the id: until its late cleanups settle, else to its end.
+	 */
+	let heldReservation: { registry: AgentRegistryApi; token: string } | undefined;
+	/** Settles once every cleanup the run deferred past its deadline has settled; unset when it deferred none. */
+	let lateCleanupsSettled: Promise<void> | undefined;
+
+	const runSubagent = async (): Promise<FinalizeRunArgs["done"]> => {
 		const sessionAbortController = new AbortController();
 		const abortSignal = monitor.abortSignal;
 		let exitCode = 0;
 		let error: string | undefined;
 		let aborted = false;
 		let abortReasonText: string | undefined;
+		let refused = false;
 		const checkAbort = () => {
 			if (abortSignal.aborted) {
 				throw new ToolAbortError();
@@ -4576,6 +4632,21 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 
 		try {
 			checkAbort();
+			// This launch is a fresh spawn (it passes `expectedAgentRef: null`). Its first step, before the transcript
+			// opens or forks (opening a missing one writes it and claims a lease for a new session), reserves the id in
+			// main's registry, or confirms the caller's reservation, and asks whether the id is free while it holds
+			// that, so no second launch of the id passes in between. Session creation checks again.
+			const registry = AgentRegistry.global();
+			const reservation = registry.reserveLaunch(id, options.launchReservation);
+			if (reservation === undefined) {
+				refused = true;
+				throw new AgentIdOwnedError(id);
+			}
+			if (options.launchReservation === undefined) heldReservation = { registry, token: reservation };
+			if (!(await freeAgentIdForSpawn(registry, id))) {
+				refused = true;
+				throw new AgentIdOwnedError(id);
+			}
 			// Pin authStorage to modelRegistry.authStorage — mirrors the createAgentSession invariant.
 			const registryFromParent = options.modelRegistry !== undefined;
 			const modelRegistry =
@@ -4653,13 +4724,37 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			// spawn) and marks whatever replaces it as a fallback. That holds whether
 			// or not the parent's model could stand in for it.
 			const { primaryAuthFailed, warning: modelResolutionWarning } = resolution;
-			const model = primaryAuthFailed ? undefined : resolution.model;
-			const resolvedThinkingLevel = primaryAuthFailed ? undefined : resolution.thinkingLevel;
-			const explicitThinkingLevel = !primaryAuthFailed && resolution.explicitThinkingLevel;
+			// A list makes its first model the requested one, with or without a key: a later entry (or the
+			// parent's model) the preflight found working is a candidate of that request, which session creation
+			// installs, not the request itself. The first entry names the model it resolves to among the models with
+			// configured auth, else among every enabled model, as session creation resolves a list: a model with no
+			// credential configured at all is still the requested one.
+			const firstListed =
+				modelPatterns.length > 1 && !options.perCallModelGrants
+					? (resolveModelOverride([modelPatterns[0]], modelRegistry, settings).model ??
+						(typeof modelRegistry.getAll === "function"
+							? resolveModelOverride(
+									[modelPatterns[0]],
+									{
+										getAvailable: () =>
+											enabledProviderModels(modelRegistry.getAll(), disabledProviderIds(settings)),
+									},
+									settings,
+								).model
+							: undefined))
+					: undefined;
+			const servedByLaterEntry =
+				firstListed !== undefined &&
+				resolution.model !== undefined &&
+				formatModelStringWithRouting(resolution.model) !== formatModelStringWithRouting(firstListed);
+			const deferToList = primaryAuthFailed || servedByLaterEntry;
+			const model = deferToList ? undefined : resolution.model;
+			const resolvedThinkingLevel = deferToList ? undefined : resolution.thinkingLevel;
+			const explicitThinkingLevel = !deferToList && resolution.explicitThinkingLevel;
 			// Session creation resolves what dispatch could not: an explicit request
-			// it found no model for, a named model held to its own list, or any
-			// requested model without credentials.
-			const deferModelPatterns = !model && (modelOverride !== undefined || namedModelsOnly || primaryAuthFailed);
+			// it found no model for, a named model held to its own list, any
+			// requested model without credentials, or a list.
+			const deferModelPatterns = !model && (modelOverride !== undefined || namedModelsOnly || deferToList);
 			if (options.perCallModelGrants && !model) {
 				throw new PerCallModelError(
 					`Requested exact model ${JSON.stringify(modelPatterns)} is unavailable. Use an exact provider/model[:level] selector; do not substitute another model.`,
@@ -4836,6 +4931,8 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 				subagentEventBus: options.subagentEventBus,
 				mcpManager: options.mcpManager,
 				customTools: options.customTools,
+				// The main session whose subagent tree the spawn joins, recorded on its registry record below.
+				rootSessionId: options.rootSessionId,
 				settingsParent: settings,
 				eventBus: options.eventBus,
 				storeMaskCwd,
@@ -5001,7 +5098,9 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 					sessionCreatedAt = performance.now();
 					monitor.setActiveSession(created);
 					if (preparedSession) untrackedSession = undefined;
-					const registry = AgentRegistry.global();
+					if (options.rootSessionId !== undefined) {
+						registry.setHistory(id, { rootSessionId: options.rootSessionId });
+					}
 					const runRef = registry.get(id);
 					if (runRef) {
 						// Agent Hub kills bypass this run's caller signal: lifecycle.release()
@@ -5054,16 +5153,14 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 							? (created.configuredThinkingLevel() ?? null)
 							: undefined;
 					const perCallThinkingLevel = perCallModelGrants ? startedThinkingLevel : undefined;
-					const startupFallback = startupModelFallbacks.get(created);
-					// The spec as the session started: its exact model and the startup fallback that chose it, the
-					// level of a per-call worker or of a spawn whose effort session creation mapped, the overlay a
-					// deferred model resolution installed its retry-fallback role into, and the devices it mounted.
+					// The spec as the session started: its exact requested model (the route serving it is each run's
+					// choice), the level of a per-call worker or of a spawn whose effort session creation mapped, the
+					// overlay a deferred model resolution installed its retry-fallback role into, and the devices it
+					// mounted.
+					const requestedModel = created.requestedModel ?? created.model;
 					const spawnSpec: SubagentSpawnSpec = {
 						...spec,
-						model: created.model ? formatModelStringWithRouting(created.model) : null,
-						...(startupFallback
-							? { startupFallback: { model: startupFallback.model, reason: startupFallback.reason } }
-							: {}),
+						model: requestedModel ? formatModelStringWithRouting(requestedModel) : null,
 						thinkingLevel: startedThinkingLevel === undefined ? spec.thinkingLevel : startedThinkingLevel,
 						// Without the value of a credential setting: the transcript file stores what it is given.
 						settings: storedSpawnSettings(subagentSettings),
@@ -5244,6 +5341,9 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			aborted = outcome.aborted;
 			abortReasonText = outcome.abortReasonText;
 		} catch (err) {
+			// Another agent holds the id: the reservation or session creation refused it before this launch wrote
+			// anything keyed by it.
+			if (err instanceof AgentIdOwnedError) refused = true;
 			exitCode = 1;
 			if (!abortSignal.aborted) {
 				error = err instanceof Error ? err.stack || err.message : String(err);
@@ -5307,7 +5407,9 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 				}
 				unsubscribe = null;
 			}
-			const jobManager = options.asyncJobManager;
+			// The jobs owned by the id are its holder's when the launch was refused: a refused launch started none, so
+			// it reaps none.
+			const jobManager = refused ? undefined : options.asyncJobManager;
 			if (jobManager) {
 				const reap = await jobManager.cancelAndReapOwnerJobs(id, cleanupDeadlineAt, monitor.ownedJobsAbortReason());
 				if (!reap.settled) {
@@ -5425,6 +5527,7 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			}
 			if (lateCleanups.length > 0) {
 				const completion = Promise.allSettled(lateCleanups).then(() => {});
+				lateCleanupsSettled = completion;
 				trackLateCleanup(completion, { id, resource: "subagent" });
 				options.onCleanupDeferred?.(completion);
 			}
@@ -5466,6 +5569,7 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			aborted,
 			abortReason: aborted ? abortReasonText : undefined,
 			durationMs: Date.now() - startTime,
+			refused,
 		};
 	};
 
@@ -5498,12 +5602,20 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			storeMaskSettings: settings,
 			storeMaskCwd,
 		});
-		AgentRegistry.global().setHistory(id, { outputPath: result.outputPath });
+		// A launch that never held its id records nothing on the agent that holds it.
+		if (!done.refused) AgentRegistry.global().setHistory(id, { outputPath: result.outputPath });
 		return result;
 	} finally {
 		// The result is published: messages held during the run get their own
 		// turns, unless the caller still has work to finish first.
 		if (releaseIrcWakes && options.deferIrcWakeRelease) options.deferIrcWakeRelease(releaseIrcWakes);
 		else releaseIrcWakes?.();
+		// The run's last step under the id, once its late cleanups settle: a second launch of it may start from there.
+		const held = heldReservation;
+		if (held) {
+			const release = () => held.registry.releaseLaunch(id, held.token);
+			if (lateCleanupsSettled) void lateCleanupsSettled.then(release);
+			else release();
+		}
 	}
 }

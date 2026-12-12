@@ -11,6 +11,7 @@ import { afterEach, beforeEach, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Agent, type AgentTelemetryConfig } from "@oh-my-pi/pi-agent-core";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import {
 	type Api,
@@ -28,6 +29,7 @@ import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
+import * as skillsModule from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { artifactsDirsFromRegistry } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -39,27 +41,32 @@ import {
 } from "@oh-my-pi/pi-coding-agent/mnemopi/settings";
 import { cfgSecretsMaskSessionStore } from "@oh-my-pi/pi-coding-agent/secrets/settings";
 import { cfgContextPromotionEnabled } from "@oh-my-pi/pi-coding-agent/session/context-settings";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
-import { runSubagentFollowUpTurn, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { runStructuredSubagent } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
+import { reviveWarmSubagent, type WarmReviveState } from "@oh-my-pi/pi-coding-agent/task/subagent-revive";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
-import { __resetDirsFromEnvForTests, isRecord, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+import { __resetDirsFromEnvForTests, getAgentDir, isRecord, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
-import { COLLECT_DEADLINE_MS, collected } from "../helpers/gc";
 
 const AGENT_ID = "ParkedRelease";
 const TASK_AGENT: AgentDefinition = { name: "task", description: "test", systemPrompt: "test", source: "bundled" };
+/** Children of one parent, each kept alive. */
+const SIBLING_IDS = ["ParkedSiblingA", "ParkedSiblingB"] as const;
 const MOCK_API_SOURCE = "test/parked-subagent-session-release";
 /**
  * Set only in the process {@link checkReleaseInItsOwnProcess} starts, as `<what>:<reference>`: which release its probe
- * row checks (`roster`: the peer roster the transcript recorded; `settings`: the run's settings overlay), and which
+ * row checks (`session`: the parked subagent's session; `roster`: the peer roster the transcript recorded; `settings`:
+ * the run's settings overlay; `model`: the model the registry replaced after the park; `skills`: the copy of a parent's
+ * skill list that a released child held; `live`: the live inputs that parked children of one parent share), and which
  * reference the row keeps to it (`dropped`: none; `held`: one of its own, the control).
  */
 const RELEASE_PROBE = process.env.OMP_TEST_PARKED_RELEASE_PROBE;
@@ -117,11 +124,15 @@ function weakRefToLiveSession(id: string): WeakRef<AgentSession> {
 /**
  * Runs this file's probe row for `what` in a process of its own with concurrent JIT compilation off, and checks that
  * the row ran and passed. In a process whose earlier test files warmed the subagent code, an optimizing-JIT compile
- * plan on a background thread can keep the parked subagent's roster, or its settings overlay through the extension
- * runner that holds it, reachable past any deadline the check sets. So a collection there says nothing about what the
- * parked state holds: in whole `bun test` runs each check failed or passed with the set of test files before it.
+ * plan on a background thread can keep the object a probe row watches (the parked subagent's session or roster, its
+ * settings overlay through the extension runner that holds it, the model the registry replaced, the copy of a parent's
+ * skill list) reachable past any deadline the check sets. So a collection there says nothing about what the parked
+ * state holds: in whole `bun test` runs each check failed or passed with the set of test files before it.
  */
-async function checkReleaseInItsOwnProcess(what: "roster" | "settings", reference: "dropped" | "held"): Promise<void> {
+async function checkReleaseInItsOwnProcess(
+	what: "session" | "roster" | "settings" | "model" | "skills" | "live",
+	reference: "dropped" | "held",
+): Promise<void> {
 	const env: Record<string, string> = {};
 	for (const [key, value] of Object.entries(process.env)) if (value !== undefined) env[key] = value;
 	// The probe's own beforeEach makes its own home; it starts from the environment this file's beforeEach replaced.
@@ -237,24 +248,34 @@ interface KeptAliveRun {
 	close(): void;
 }
 
+/** How a kept-alive run's parent is set up, and how its children run. */
+interface KeptAliveRunOptions {
+	handler?: MockHandler;
+	tools?: string[];
+	enableIrc?: boolean;
+	context?: string;
+	/** Settings beside the test's own, by setting path. */
+	settings?: Readonly<Record<string, unknown>>;
+	/** A model the model registry does not hold, which the subagent runs on. */
+	model?: Model<Api>;
+	/** A provider the model registry registers (as an extension does), on whose first model the subagent runs. */
+	provider?: { name: string; config: ProviderConfigInput };
+}
+
+/** Inputs a spawn passes as the parent session holds them at that spawn, beside the ones every spawn passes. */
+type SpawnerInputs = Pick<ExecutorOptions, "skills" | "inheritedSessionAgents" | "parentTelemetry">;
+
+interface KeptAliveParent extends KeptAliveRun {
+	/** Runs the child `id` to a finished keep-alive state, with `inputs` beside the parent's own. */
+	spawn(id: string, inputs?: SpawnerInputs): Promise<void>;
+}
+
 /**
- * Runs `AGENT_ID` to a finished keep-alive state, with `options.context` as its task context, on `options.model`
- * or the first model of `options.provider` when given (the mock still labels the task).
+ * A parent whose children run to a finished keep-alive state under its settings, auth storage and model registry,
+ * each with `options.context` as its task context, on `options.model` or the first model of `options.provider` when
+ * given (the mock still labels the task).
  */
-async function runKeptAliveSubagent(
-	options: {
-		handler?: MockHandler;
-		tools?: string[];
-		enableIrc?: boolean;
-		context?: string;
-		/** Settings beside the test's own, by setting path. */
-		settings?: Readonly<Record<string, unknown>>;
-		/** A model the model registry does not hold, which the subagent runs on. */
-		model?: Model<Api>;
-		/** A provider the model registry registers (as an extension does), on whose first model the subagent runs. */
-		provider?: { name: string; config: ProviderConfigInput };
-	} = {},
-): Promise<KeptAliveRun> {
+async function keptAliveParent(options: KeptAliveRunOptions = {}): Promise<KeptAliveParent> {
 	// Under the isolated HOME: project discovery walks up from cwd and stops at os.homedir(). On Windows
 	// os.tmpdir() lives under the real home, so a cwd outside the fake HOME would walk into the real
 	// ~/.omp and load the developer's installed plugins as project plugins.
@@ -297,32 +318,30 @@ async function runKeptAliveSubagent(
 	const availableSpy = vi
 		.spyOn(modelRegistry, "getAvailable")
 		.mockImplementation(kind => [...(options.model ? [options.model] : []), mock, ...catalogAvailable(kind)]);
-	try {
-		const result = await runSubprocess({
-			cwd,
-			artifactsDir,
-			agent: { ...TASK_AGENT, tools: options.tools ?? ["read"] },
-			task: "report done",
-			context: options.context,
-			index: 0,
-			id: AGENT_ID,
-			modelOverride,
-			authStorage,
-			modelRegistry,
-			settings,
-			enableLsp: false,
-			enableMCP: false,
-			enableIrc: options.enableIrc ?? false,
-		});
-		expect(result.exitCode).toBe(0);
-	} catch (error) {
-		authStorage.close();
-		throw error;
-	}
 	return {
 		mock,
 		modelRegistry,
 		settings,
+		spawn: async (id, inputs) => {
+			const result = await runSubprocess({
+				cwd,
+				artifactsDir,
+				agent: { ...TASK_AGENT, tools: options.tools ?? ["read"] },
+				task: "report done",
+				context: options.context,
+				index: 0,
+				id,
+				modelOverride,
+				authStorage,
+				modelRegistry,
+				settings,
+				enableLsp: false,
+				enableMCP: false,
+				enableIrc: options.enableIrc ?? false,
+				...inputs,
+			});
+			expect(result.exitCode).toBe(0);
+		},
 		// Recorded mock calls carry stream options with closures bound to the session.
 		release: () => {
 			mock.reset();
@@ -332,22 +351,63 @@ async function runKeptAliveSubagent(
 	};
 }
 
-it("releases a parked keep-alive subagent's session while the agent stays revivable", async () => {
-	const run = await runKeptAliveSubagent();
+/**
+ * Runs `AGENT_ID` to a finished keep-alive state as the only child of a {@link keptAliveParent}, with
+ * `options.context` as its task context, on `options.model` or the first model of `options.provider` when given (the
+ * mock still labels the task).
+ */
+async function runKeptAliveSubagent(options: KeptAliveRunOptions = {}): Promise<KeptAliveRun> {
+	const parent = await keptAliveParent(options);
 	try {
-		const sessionRef = weakRefToLiveSession(AGENT_ID);
-		await AgentLifecycleManager.global().park(AGENT_ID);
-		expect(AgentRegistry.global().get(AGENT_ID)).toMatchObject({ status: "parked", session: null });
-		expect(AgentLifecycleManager.global().has(AGENT_ID)).toBe(true);
-
-		run.release();
-		expect(await collected(sessionRef, COLLECT_DEADLINE_MS)).toBe(true);
-		// Still adopted after collection: the release did not come from dropping the reviver.
-		expect(AgentLifecycleManager.global().has(AGENT_ID)).toBe(true);
-	} finally {
-		run.close();
+		await parent.spawn(AGENT_ID);
+	} catch (error) {
+		parent.close();
+		throw error;
 	}
-}, 30_000);
+	return parent;
+}
+
+// If this regresses, every parked subagent keeps its disposed session for as long as it stays revivable.
+it.skipIf(RELEASE_PROBE !== undefined)(
+	"releases a parked keep-alive subagent's session while the agent stays revivable",
+	async () => {
+		await checkReleaseInItsOwnProcess("session", "dropped");
+	},
+	30_000,
+);
+
+it.skipIf(RELEASE_PROBE !== undefined)(
+	"finds a parked subagent's session alive while something else still holds it (control)",
+	async () => {
+		await checkReleaseInItsOwnProcess("session", "held");
+	},
+	30_000,
+);
+
+// Runs only in the process checkReleaseInItsOwnProcess starts. With `held`, the row keeps the session itself and must
+// find it alive, so a check that cannot see a reference fails.
+it.skipIf(!RELEASE_PROBE?.startsWith("session:"))(
+	"parked session probe",
+	async () => {
+		const run = await runKeptAliveSubagent();
+		try {
+			const sessionRef = weakRefToLiveSession(AGENT_ID);
+			if (RELEASE_PROBE === "session:held") heldByProbe.push(sessionRef.deref() ?? {});
+			await AgentLifecycleManager.global().park(AGENT_ID);
+			expect(AgentRegistry.global().get(AGENT_ID)).toMatchObject({ status: "parked", session: null });
+			expect(AgentLifecycleManager.global().has(AGENT_ID)).toBe(true);
+
+			run.release();
+			await collectFromFreshTurns();
+			expect(sessionRef.deref() === undefined).toBe(RELEASE_PROBE === "session:dropped");
+			// Still adopted after collection: the release did not come from dropping the reviver.
+			expect(AgentLifecycleManager.global().has(AGENT_ID)).toBe(true);
+		} finally {
+			run.close();
+		}
+	},
+	30_000,
+);
 
 it("parks and revives with the settings it wrote", async () => {
 	const run = await runKeptAliveSubagent();
@@ -756,10 +816,15 @@ async function forgeSpecSettingsKey(sessionFile: string, key: string): Promise<v
  * is how many cold revives the lifecycle began. The file's `afterEach` disposes the lifecycle, which drops the factory.
  */
 function installColdReviver(run: KeptAliveRun, model: Model<Api>): { count: number } {
-	// What a cold revive reads of a root session that holds no tool session: its cwd, its artifacts, its extension
-	// policy, and its model, which a subagent whose model the registry does not hold revives on.
+	// What a cold revive reads of a root session that holds no tool session: its cwd, its artifacts, its session id
+	// (the main session a revived agent whose record names none joins), its extension policy, and its model, which a
+	// subagent whose model the registry does not hold revives on.
 	const rootSession = {
-		sessionManager: { getCwd: () => path.join(root, "home", "work"), getArtifactManager: () => undefined },
+		sessionManager: {
+			getCwd: () => path.join(root, "home", "work"),
+			getArtifactManager: () => undefined,
+			getSessionId: () => "root-session",
+		},
 		effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
 		model,
 	} as unknown as AgentSession;
@@ -855,42 +920,66 @@ function registryReplaced(modelRegistry: ModelRegistry, model: WeakRef<Model<Api
 // own copy of that model for the rest of the process once the model registry rebuilds its catalog after the park, as
 // it does when its configuration or credentials change; or a revived subagent runs on a model other than the one it
 // parked with.
-it("keeps no model the registry replaced after the park, and revives on the registry's equal one", async () => {
-	const models: Model<Api>[] = [];
-	registerCustomApi(REGISTRY_MODEL_API, answeringStream(models), MOCK_API_SOURCE);
-	const run = await runKeptAliveSubagent({ provider: { name: REGISTRY_PROVIDER, config: registryProvider } });
-	try {
-		expect(models.length).toBeGreaterThan(0);
-		const parked = observeRegistryModel(run.modelRegistry);
-		await AgentLifecycleManager.global().park(AGENT_ID);
-		run.release();
-		models.length = 0;
+it.skipIf(RELEASE_PROBE !== undefined)(
+	"keeps no model the registry replaced after the park, and revives on the registry's equal one",
+	async () => {
+		await checkReleaseInItsOwnProcess("model", "dropped");
+	},
+	30_000,
+);
 
-		// A catalog rebuild: the registry replaces its model objects with equal copies.
-		await run.modelRegistry.refresh("offline", { refreshCommandCredentials: true });
-		expect(registryReplaced(run.modelRegistry, parked.model)).toBe(true);
-		expect(await collected(parked.model, COLLECT_DEADLINE_MS)).toBe(true);
+it.skipIf(RELEASE_PROBE !== undefined)(
+	"finds a model the registry replaced alive while something else still holds it (control)",
+	async () => {
+		await checkReleaseInItsOwnProcess("model", "held");
+	},
+	30_000,
+);
 
-		const followUp = await runSubagentFollowUpTurn({
-			id: AGENT_ID,
-			agent: TASK_AGENT,
-			message: "anything else?",
-			storeMaskCwd: path.join(root, "home", "work"),
-		});
-		expect(followUp.exitCode).toBe(0);
-		const revivedModel = models.at(-1);
-		// Equal in every field to the row the registry holds: the revive takes the model from the registry under
-		// the identity its spawn spec stores, and keeps none of its own. Not the same object, because session
-		// startup recomposes the catalog after the build resolved it; that copy dies with the revived session,
-		// and its next park keeps no model the registry holds an equal one of (the collection above).
-		expect(Bun.deepEquals(revivedModel, run.modelRegistry.find(REGISTRY_PROVIDER, REGISTRY_MODEL_ID), true)).toBe(
-			true,
-		);
-		expect(Bun.deepEquals(revivedModel, parked.fields, true)).toBe(true);
-	} finally {
-		run.close();
-	}
-}, 30_000);
+// Runs only in the process checkReleaseInItsOwnProcess starts. With `held`, the row keeps the replaced model itself
+// and must find it alive, so a check that cannot see a reference fails.
+it.skipIf(!RELEASE_PROBE?.startsWith("model:"))(
+	"parked model probe",
+	async () => {
+		const models: Model<Api>[] = [];
+		registerCustomApi(REGISTRY_MODEL_API, answeringStream(models), MOCK_API_SOURCE);
+		const run = await runKeptAliveSubagent({ provider: { name: REGISTRY_PROVIDER, config: registryProvider } });
+		try {
+			expect(models.length).toBeGreaterThan(0);
+			const parked = observeRegistryModel(run.modelRegistry);
+			if (RELEASE_PROBE === "model:held") heldByProbe.push(parked.model.deref() ?? {});
+			await AgentLifecycleManager.global().park(AGENT_ID);
+			run.release();
+			models.length = 0;
+
+			// A catalog rebuild: the registry replaces its model objects with equal copies.
+			await run.modelRegistry.refresh("offline", { refreshCommandCredentials: true });
+			expect(registryReplaced(run.modelRegistry, parked.model)).toBe(true);
+			await collectFromFreshTurns();
+			expect(parked.model.deref() === undefined).toBe(RELEASE_PROBE === "model:dropped");
+
+			const followUp = await runSubagentFollowUpTurn({
+				id: AGENT_ID,
+				agent: TASK_AGENT,
+				message: "anything else?",
+				storeMaskCwd: path.join(root, "home", "work"),
+			});
+			expect(followUp.exitCode).toBe(0);
+			const revivedModel = models.at(-1);
+			// Equal in every field to the row the registry holds: the revive takes the model from the registry under
+			// the identity its spawn spec stores, and keeps none of its own. Not the same object, because session
+			// startup recomposes the catalog after the build resolved it; that copy dies with the revived session,
+			// and its next park keeps no model the registry holds an equal one of (the collection above).
+			expect(Bun.deepEquals(revivedModel, run.modelRegistry.find(REGISTRY_PROVIDER, REGISTRY_MODEL_ID), true)).toBe(
+				true,
+			);
+			expect(Bun.deepEquals(revivedModel, parked.fields, true)).toBe(true);
+		} finally {
+			run.close();
+		}
+	},
+	30_000,
+);
 
 /** Answers `done` (through `yield` when the run offers it), or `label` to the task label call, which offers no tools. */
 const doneHandler: MockHandler = context => {
@@ -956,8 +1045,14 @@ interface SkillParent {
 	close(): void;
 }
 
+/** What the agent a parent spawns autoloads, and how the parent rediscovers its skills for a name its list lacks. */
+interface AutoloadOptions {
+	autoloadSkills: string[];
+	refreshSkills(): Promise<void>;
+}
+
 /** A parent session whose skills are what `skills` returns when a child spawns. */
-async function skillParent(skills: () => readonly Skill[]): Promise<SkillParent> {
+async function skillParent(skills: () => readonly Skill[], autoload?: AutoloadOptions): Promise<SkillParent> {
 	const cwd = path.join(root, "home", "work");
 	await fs.mkdir(cwd, { recursive: true });
 	const { authStorage, modelRegistry, settings, releaseRecordings } = childModel();
@@ -969,6 +1064,7 @@ async function skillParent(skills: () => readonly Skill[]): Promise<SkillParent>
 				systemPrompt: "test",
 				source: "project",
 				tools: ["read"],
+				...(autoload && { autoloadSkills: autoload.autoloadSkills }),
 			},
 		],
 		projectAgentsDir: null,
@@ -990,6 +1086,7 @@ async function skillParent(skills: () => readonly Skill[]): Promise<SkillParent>
 		get skills() {
 			return skills();
 		},
+		...(autoload && { refreshSkills: autoload.refreshSkills }),
 		contextFiles: [],
 		promptTemplates: [],
 		rules: [],
@@ -1097,9 +1194,45 @@ async function revivedSkillNames(id: string): Promise<string[]> {
 	return namesOf(localSession(await AgentLifecycleManager.global().ensureLive(id)).skills);
 }
 
-/** Observes weakly the skill list child `id`'s live session holds (outside the test body). */
-function weakRefToLiveSkills(id: string): WeakRef<readonly Skill[]> {
-	return new WeakRef(localSession(AgentRegistry.global().get(id)?.session).skills);
+/** Observes weakly the skill list child `id`'s live session holds, and whether it is frozen (outside the test body). */
+function observeLiveSkills(id: string): { ref: WeakRef<readonly Skill[]>; frozen: boolean } {
+	const skills = localSession(AgentRegistry.global().get(id)?.session).skills;
+	return { ref: new WeakRef(skills), frozen: Object.isFrozen(skills) };
+}
+
+/** Writes a skill file for each of `names` in the user's skill directory, where a session's discovery finds it. */
+async function writeUserSkills(names: readonly string[]): Promise<void> {
+	for (const name of names) {
+		await Bun.write(
+			path.join(getAgentDir(), "skills", name, "SKILL.md"),
+			`---\nname: ${name}\ndescription: The ${name} skill\n---\nUse the ${name} skill.\n`,
+		);
+	}
+}
+
+/** A top-level session in `cwd` with no fixed skill list: it finds its skills by discovery each time it reloads them. */
+function discoveringSession(cwd: string): { session: AgentSession; close(): Promise<void> } {
+	const authStorage = createInMemoryAuthStorage();
+	const session = new AgentSession({
+		agent: new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model: createMockModel({ handler: doneHandler }), systemPrompt: ["test"], tools: [] },
+			convertToLlm,
+		}),
+		sessionManager: SessionManager.inMemory(cwd),
+		settings: Settings.isolated(),
+		modelRegistry: new ModelRegistry(authStorage),
+		skillsReloadable: true,
+	});
+	return {
+		session,
+		close: async () => {
+			await session.dispose();
+			authStorage.close();
+			// A top-level session's reload publishes its list as the process's active skills.
+			skillsModule.resetActiveSkillsForTests();
+		},
+	};
 }
 
 // If this regresses, a child spawned once its parent replaced its skill list (as a skill refresh does) gets the old
@@ -1163,37 +1296,104 @@ it("spawns a child with its parent's skill list as edited in place and revives a
 	}
 }, 60_000);
 
-// If this regresses, a parent that empties its skill list in place keeps its copy of the old list in memory for as long
-// as the list lives, even once no child holds that copy.
-it("lets the copy of a parent's skill list go once a child spawns from the emptied list", async () => {
-	const alpha = skillNamed("alpha");
-	const beta = skillNamed("beta");
-	const parentSkills = [alpha, beta];
-	const parent = await skillParent(() => parentSkills);
+// If this regresses, each spawn whose agent autoloads a skill its parent lacks has the parent rediscover its skills into
+// a new list, so each child gets a copy of its own, which it keeps while parked, even though discovery found the same
+// skills.
+it("spawns children that autoload a skill their parent lacks with one list when discovery finds the same skills", async () => {
+	const cwd = path.join(root, "home", "work");
+	await fs.mkdir(cwd, { recursive: true });
+	await writeUserSkills(["alpha", "beta"]);
+	const discovering = discoveringSession(cwd);
 	try {
-		const first = await parent.spawn("EvictedFirst");
-		const copyRef = weakRefToLiveSkills("EvictedFirst");
-		// End the only child holding the copy, with its reviver.
-		const released = await AgentLifecycleManager.global().release("EvictedFirst");
-		parentSkills.length = 0;
-		const emptied = await parent.spawn("EvictedSecond");
-		parent.releaseRecordings();
-		// The parent's list is still live here, so the copy is collected only if nothing keeps it for that list.
-		const copyCollected = await collected(copyRef, COLLECT_DEADLINE_MS);
-		// Refilled with the same skills, in the same order.
-		parentSkills.push(alpha, beta);
-		const refilled = await parent.spawn("EvictedThird");
-		expect({ first, released, emptied, copyCollected, refilled }).toEqual({
-			first: ["alpha", "beta"],
-			released: true,
-			emptied: [],
-			copyCollected: true,
-			refilled: ["alpha", "beta"],
+		const parentSession = discovering.session;
+		await parentSession.reloadSkills();
+		let reloads = 0;
+		// Wired as the SDK wires a session's tools: the session's live list, and a reload of its own discovery.
+		const parent = await skillParent(() => parentSession.skills, {
+			autoloadSkills: ["absent"],
+			refreshSkills: () => {
+				reloads++;
+				return parentSession.reloadSkills();
+			},
 		});
+		try {
+			await parent.spawn("AutoloadFirst");
+			await parent.spawn("AutoloadSecond");
+			const [first, second] = ["AutoloadFirst", "AutoloadSecond"].map(
+				id => localSession(AgentRegistry.global().get(id)?.session).skills,
+			);
+			expect({ reloads, names: [namesOf(first), namesOf(second)], shared: first === second }).toEqual({
+				reloads: 2,
+				names: [
+					["alpha", "beta"],
+					["alpha", "beta"],
+				],
+				shared: true,
+			});
+		} finally {
+			parent.close();
+		}
 	} finally {
-		parent.close();
+		await discovering.close();
 	}
 }, 60_000);
+
+// If this regresses, a parent that empties its skill list in place keeps its copy of the old list in memory for as long
+// as the list lives, even once no child holds that copy.
+it.skipIf(RELEASE_PROBE !== undefined)(
+	"lets the copy of a parent's skill list go once a child spawns from the emptied list",
+	async () => {
+		await checkReleaseInItsOwnProcess("skills", "dropped");
+	},
+	60_000,
+);
+
+it.skipIf(RELEASE_PROBE !== undefined)(
+	"finds the copy of a parent's skill list alive while something else still holds it (control)",
+	async () => {
+		await checkReleaseInItsOwnProcess("skills", "held");
+	},
+	60_000,
+);
+
+// Runs only in the process checkReleaseInItsOwnProcess starts. With `held`, the row keeps the copy itself and must
+// find it alive, so a check that cannot see a reference fails.
+it.skipIf(!RELEASE_PROBE?.startsWith("skills:"))(
+	"parked skills probe",
+	async () => {
+		const alpha = skillNamed("alpha");
+		const beta = skillNamed("beta");
+		const parentSkills = [alpha, beta];
+		const parent = await skillParent(() => parentSkills);
+		try {
+			const first = await parent.spawn("EvictedFirst");
+			const copy = observeLiveSkills("EvictedFirst");
+			if (RELEASE_PROBE === "skills:held") heldByProbe.push(copy.ref.deref() ?? {});
+			// End the only child holding the copy, with its reviver.
+			const released = await AgentLifecycleManager.global().release("EvictedFirst");
+			parentSkills.length = 0;
+			const emptied = await parent.spawn("EvictedSecond");
+			parent.releaseRecordings();
+			// The parent's list is still live here, so the copy is collected only if nothing keeps it for that list.
+			await collectFromFreshTurns();
+			const copyCollected = copy.ref.deref() === undefined;
+			// Refilled with the same skills, in the same order.
+			parentSkills.push(alpha, beta);
+			const refilled = await parent.spawn("EvictedThird");
+			expect({ first, frozen: copy.frozen, released, emptied, copyCollected, refilled }).toEqual({
+				first: ["alpha", "beta"],
+				frozen: true,
+				released: true,
+				emptied: [],
+				copyCollected: RELEASE_PROBE === "skills:dropped",
+				refilled: ["alpha", "beta"],
+			});
+		} finally {
+			parent.close();
+		}
+	},
+	60_000,
+);
 
 /** Skills in the parent's list in the retention tests, and in the calibration lists the test holds itself. */
 const MARKED_SKILLS = 128;
@@ -1203,7 +1403,8 @@ const WARMUP_CHILDREN = 8;
 const MEASURED_CHILDREN = 32;
 /**
  * Lists a census may count that no parked child keeps: an object let go just before a census can stay reachable for a
- * few seconds (see {@link COLLECT_DEADLINE_MS}). A copy for each child adds {@link MEASURED_CHILDREN} lists.
+ * few seconds (see `COLLECT_DEADLINE_MS` in `test/helpers/gc.ts`). A copy for each child adds {@link MEASURED_CHILDREN}
+ * lists.
  */
 const TRANSIENT_LISTS = MEASURED_CHILDREN / 4;
 
@@ -1346,10 +1547,12 @@ it("keeps no copy of its parent's skill list for each parked task child", async 
 }, 120_000);
 
 // Control for the case above: if the census missed the copies parked children keep, both cases would pass.
-it("counts one skill list for each parked task child given a copy of its own", async () => {
+it("counts one skill list for each parked task child given a list of its own", async () => {
 	const fixture = markedSkills("fixture");
-	// A new array on each read, as when each spawn copies the list: each child keeps a copy of its own.
-	const parent = await skillParent(() => [...fixture.skills]);
+	// A new array on each read with one skill of its own: each child keeps a list of its own. A copy of the same skills
+	// would not do, since the parked children of one parent share a list of the same elements (part 10).
+	let lists = 0;
+	const parent = await skillParent(() => [...fixture.skills, skillNamed(`own-${++lists}`)]);
 	try {
 		const spawnChild = async (id: string) => {
 			await parent.spawn(id);
@@ -1381,10 +1584,12 @@ it("keeps no copy of its parent's skill list for each parked vibe worker", async
 }, 120_000);
 
 // Control for the case above: if the census missed the copies parked workers keep, both cases would pass.
-it("counts one skill list for each parked vibe worker given a copy of its own", async () => {
+it("counts one skill list for each parked vibe worker given a list of its own", async () => {
 	const fixture = markedSkills("fixture");
-	// A new array on each read, as when each spawn copies the list: each worker keeps a copy of its own.
-	const parent = await vibeParent(() => [...fixture.skills]);
+	// A new array on each read with one skill of its own: each worker keeps a list of its own. A copy of the same skills
+	// would not do, since the parked children of one parent share a list of the same elements (part 10).
+	let lists = 0;
+	const parent = await vibeParent(() => [...fixture.skills, skillNamed(`own-${++lists}`)]);
 	try {
 		const retention = await parkedChildRetention(fixture, parent.spawn, parent.releaseRecordings);
 		expect(retention.after.fixture - retention.before.fixture, JSON.stringify(retention)).toBeGreaterThan(
@@ -1395,3 +1600,182 @@ it("counts one skill list for each parked vibe worker given a copy of its own", 
 		await parent.close();
 	}
 }, 120_000);
+
+/** The warm revive states the lifecycle adopted kept-alive subagents with, by subagent id. */
+interface ObservedReviveStates {
+	states: Map<string, WarmReviveState>;
+	/** Ends the recording and keeps no reference to a state. */
+	stop(): void;
+}
+
+/** Records the warm revive state each kept-alive spawn hands the lifecycle to adopt its subagent with. */
+function observeWarmReviveStates(): ObservedReviveStates {
+	const lifecycle = AgentLifecycleManager.global();
+	const adopt = lifecycle.adopt.bind(lifecycle);
+	const states = new Map<string, WarmReviveState>();
+	const spy = vi.spyOn(lifecycle, "adopt").mockImplementation((id, opts, expected) => {
+		const revive = opts.revive;
+		// The warm reviver is called with this state, so the state is the warm revive's.
+		if (typeof revive === "object" && revive.reviver === reviveWarmSubagent) {
+			states.set(id, revive.state as WarmReviveState);
+		}
+		adopt(id, opts, expected);
+	});
+	return {
+		states,
+		stop: () => {
+			spy.mockClear();
+			spy.mockRestore();
+			states.clear();
+		},
+	};
+}
+
+function reviveStateOf(observed: ObservedReviveStates, id: string): WarmReviveState {
+	const state = observed.states.get(id);
+	if (!state) throw new Error(`subagent ${id} was adopted with no warm revive state`);
+	return state;
+}
+
+/** Observes weakly the live inputs `id`'s revive state holds, then ends the recording (outside the test body). */
+function weakRefToReviveLiveInputs(observed: ObservedReviveStates, id: string): WeakRef<object> {
+	const live = new WeakRef(reviveStateOf(observed, id).live);
+	observed.stop();
+	return live;
+}
+
+/** A skill the parent session loaded, which each of its spawns passes on. */
+function parentSkill(name: string): Skill {
+	const baseDir = path.join(root, "skills", name);
+	return { name, description: `${name} fixture`, filePath: path.join(baseDir, "SKILL.md"), baseDir, source: "user" };
+}
+
+/** A model agent the parent session's user authorized: each spawn passes it in a new list (`getSessionAgents()`). */
+const SESSION_AGENT: AgentDefinition = {
+	name: "mention",
+	description: "test",
+	systemPrompt: "test",
+	source: "bundled",
+};
+
+// If this regresses, every kept-alive child of a parent keeps its own copy of the parent's live inputs for as long as it
+// stays parked, or a parked child woken for a follow-up answers without the conversation it had.
+it("keeps one frozen live-input object for every parked child of one parent that takes the same live inputs, and revives each child from it", async () => {
+	const parent = await keptAliveParent({ handler: recallingHandler });
+	try {
+		const observed = observeWarmReviveStates();
+		for (const id of SIBLING_IDS) await parent.spawn(id, { inheritedSessionAgents: [SESSION_AGENT] });
+		for (const id of SIBLING_IDS) await AgentLifecycleManager.global().park(id);
+		parent.release();
+
+		const first = reviveStateOf(observed, SIBLING_IDS[0]);
+		expect(reviveStateOf(observed, SIBLING_IDS[1]).live).toBe(first.live);
+		// Shared by every child, so a revive that wrote its live inputs in place would throw.
+		expect(Object.isFrozen(first.live)).toBe(true);
+
+		for (const id of SIBLING_IDS) {
+			const followUp = await runSubagentFollowUpTurn({
+				id,
+				agent: TASK_AGENT,
+				message: "what did you report?",
+				storeMaskCwd: path.join(root, "home", "work"),
+			});
+			expect(followUp.exitCode).toBe(0);
+			expect(followUp.output).toContain("recalled report done");
+		}
+	} finally {
+		parent.close();
+	}
+}, 60_000);
+
+// If this regresses, every child of a parent with telemetry keeps its own copy of the parent's live inputs while
+// parked; or a revived child reports its spans under another child's identity, or runs on the inputs of another of its
+// parent's spawns.
+it("keeps one shared live object for children that differ only in the fields made for each agent, with each child's own telemetry beside it", async () => {
+	const spanAgents: (string | undefined)[] = [];
+	const parentTelemetry: AgentTelemetryConfig = {
+		onSpanStart: ({ agent }) => {
+			spanAgents.push(agent?.id);
+		},
+	};
+	const skills = [parentSkill("parent-skill")];
+	const laterId = "ParkedSiblingLater";
+	const parent = await keptAliveParent();
+	try {
+		const observed = observeWarmReviveStates();
+		for (const id of SIBLING_IDS) await parent.spawn(id, { parentTelemetry, skills });
+		// The parent's inputs change before its next spawn: it loaded another skill.
+		await parent.spawn(laterId, { parentTelemetry, skills: [...skills, parentSkill("later-skill")] });
+		for (const id of [...SIBLING_IDS, laterId]) await AgentLifecycleManager.global().park(id);
+		parent.release();
+
+		const first = reviveStateOf(observed, SIBLING_IDS[0]);
+		const second = reviveStateOf(observed, SIBLING_IDS[1]);
+		expect(second.live).toBe(first.live);
+		expect(first.liveOwn?.telemetry?.agent?.id).toBe(SIBLING_IDS[0]);
+		expect(second.liveOwn?.telemetry?.agent?.id).toBe(SIBLING_IDS[1]);
+		expect(reviveStateOf(observed, laterId).live).not.toBe(first.live);
+
+		for (const [id, skillNames] of [
+			[SIBLING_IDS[0], ["parent-skill"]],
+			[SIBLING_IDS[1], ["parent-skill"]],
+			[laterId, ["parent-skill", "later-skill"]],
+		] as const) {
+			spanAgents.length = 0;
+			const revived = localSession(await AgentLifecycleManager.global().ensureLive(id));
+			expect(revived.skills.map(skill => skill.name)).toEqual([...skillNames]);
+			const followUp = await runSubagentFollowUpTurn({
+				id,
+				agent: TASK_AGENT,
+				message: "anything else?",
+				storeMaskCwd: path.join(root, "home", "work"),
+			});
+			expect(followUp.exitCode).toBe(0);
+			// Every span of the revived child's run names that child.
+			expect(new Set(spanAgents)).toEqual(new Set([id]));
+		}
+	} finally {
+		parent.close();
+	}
+}, 90_000);
+
+// If this regresses, the live inputs that a parent's parked children shared stay in memory for the rest of the process
+// once the last of those children is released.
+it.skipIf(RELEASE_PROBE !== undefined)(
+	"drops the interned live inputs once no parked child uses them",
+	async () => {
+		await checkReleaseInItsOwnProcess("live", "dropped");
+	},
+	60_000,
+);
+
+it.skipIf(RELEASE_PROBE !== undefined)(
+	"finds the interned live inputs alive while something else still holds them (control)",
+	async () => {
+		await checkReleaseInItsOwnProcess("live", "held");
+	},
+	60_000,
+);
+
+// Runs only in the process checkReleaseInItsOwnProcess starts. With `held`, the row keeps the live inputs itself and
+// must find them alive, so a check that cannot see a reference fails.
+it.skipIf(!RELEASE_PROBE?.startsWith("live:"))(
+	"parked live probe",
+	async () => {
+		const parent = await keptAliveParent();
+		try {
+			const observed = observeWarmReviveStates();
+			for (const id of SIBLING_IDS) await parent.spawn(id);
+			const live = weakRefToReviveLiveInputs(observed, SIBLING_IDS[0]);
+			if (RELEASE_PROBE === "live:held") heldByProbe.push(live.deref() ?? {});
+			for (const id of SIBLING_IDS) await AgentLifecycleManager.global().park(id);
+			parent.release();
+			for (const id of SIBLING_IDS) await AgentLifecycleManager.global().release(id);
+			await collectFromFreshTurns();
+			expect(live.deref() === undefined).toBe(RELEASE_PROBE === "live:dropped");
+		} finally {
+			parent.close();
+		}
+	},
+	30_000,
+);

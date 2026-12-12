@@ -316,49 +316,43 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			expect(run.fallbacks).toEqual([formatModelString(NEXT_FALLBACK)]);
 			expect(modelOf(run.session)).toBe(formatModelString(NEXT_FALLBACK));
 			expect(lastAssistant(run.session).stopReason).toBe("stop");
-			// The session history never records a switch onto the spent model.
+			// The session history records only the requested model: no switch onto either fallback.
 			const entries = run.sessionManager.getEntries();
 			const modelChanges = entries.flatMap(entry => (entry.type === "model_change" ? [entry.model] : []));
-			expect(modelChanges).toContain(formatModelString(NEXT_FALLBACK));
 			expect(modelChanges).not.toContain(formatModelString(FALLBACK));
+			expect(modelChanges).not.toContain(formatModelString(NEXT_FALLBACK));
 		});
 
-		it("pins the fallback after a spent one, so the primary is not restored when its cooldown ends", async () => {
-			// The walk's switch from the spent model to the fallback after it is
-			// pinned, like the switch the check before a model call makes from a
-			// depleted model. `cooldown-expiry` restores only an unpinned fallback's
-			// primary.
+		it("returns to the primary once its cooldown ends, and walks past the spent fallback again", async () => {
+			// The walk's move past the spent model holds only for its turn: once the primary's cooldown
+			// ends, the next turn's route is the requested model again.
 			stubUsageReads({ [formatModelString(FALLBACK)]: depletedRead("usage") });
 			const requestedModels: string[] = [];
 			const run = startSession(
 				createWalkAgent(PRIMARY, requestedModels, ACCOUNT_POLICY_DENIAL),
-				walkSettings(PRIMARY, {
-					"retry.fallbackChains": chainOf(FALLBACK, NEXT_FALLBACK),
-					"retry.fallbackRevertPolicy": "cooldown-expiry",
-				}),
+				walkSettings(PRIMARY, { "retry.fallbackChains": chainOf(FALLBACK, NEXT_FALLBACK) }),
 			);
 			let now = Date.now();
 			vi.spyOn(Date, "now").mockImplementation(() => now);
 
 			await runTurn(run.session, "Fail on the primary");
-			// Past every fallback cooldown (30 minutes at most), so only the pin keeps
-			// the session on the fallback.
+			// Past every cooldown the first turn recorded.
 			now += 60 * 60 * 1000;
-			await runTurn(run.session, "Stay on the fallback after the cooldown");
+			await runTurn(run.session, "Return to the primary after the cooldown");
 
 			expect(requestedModels).toEqual([
 				formatModelString(PRIMARY),
 				formatModelString(NEXT_FALLBACK),
+				formatModelString(PRIMARY),
 				formatModelString(NEXT_FALLBACK),
 			]);
 			expect(modelOf(run.session)).toBe(formatModelString(NEXT_FALLBACK));
 			expect(lastAssistant(run.session).stopReason).toBe("stop");
 		});
 
-		it("answers on the fallback after a spent one at the level the spent fallback's selector names", async () => {
-			// The fallback after the spent one names no level, so it takes the level
-			// the switch onto the spent fallback would set: low, which that
-			// fallback's selector names.
+		it("answers on the fallback after a spent one at the requested effort, since its own entry names none", async () => {
+			// A route's effort is its own chain entry's, else the requested effort fitted to it: the spent
+			// fallback's level is no part of the next fallback's run.
 			stubUsageReads({ [formatModelString(CODEX_FALLBACK)]: depletedRead("usage") });
 			const requests: string[] = [];
 			const mock = createMockModel();
@@ -391,9 +385,9 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 
 			expect(requests).toEqual([
 				`${formatModelString(PRIMARY)} at high`,
-				`${formatModelString(NEXT_FALLBACK)} at low`,
+				`${formatModelString(NEXT_FALLBACK)} at high`,
 			]);
-			expect(run.session.thinkingLevel).toBe(Effort.Low);
+			expect(run.session.thinkingLevel).toBe(Effort.High);
 			expect(lastAssistant(run.session).stopReason).toBe("stop");
 		});
 
@@ -417,61 +411,6 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			expect(requestedModels).toEqual([formatModelString(PRIMARY), formatModelString(NEXT_FALLBACK)]);
 			expect(run.fallbacks).toEqual([formatModelString(NEXT_FALLBACK)]);
 			expect(modelOf(run.session)).toBe(formatModelString(NEXT_FALLBACK));
-			expect(lastAssistant(run.session).stopReason).toBe("stop");
-		});
-
-		it("keeps the walk's chain after a switch that the spent fallback's own chain names, for a later failure", async () => {
-			// A switch to a model that only the spent model's own chain names records
-			// the walk's chain when no fallback is active yet, so a later failure
-			// walks from that chain: back to the primary first, then on.
-			stubUsageReads({ [formatModelString(FALLBACK)]: depletedRead("usage") });
-			const requestedModels: string[] = [];
-			let failNextFallback = false;
-			const mock = createMockModel();
-			const agent = new Agent({
-				getApiKey: model => `${model.provider}-test-key`,
-				initialState: { model: PRIMARY, systemPrompt: ["Test"], tools: [], messages: [] },
-				streamFn: (model, context, options) => {
-					requestedModels.push(formatModelString(model));
-					if (model.provider === PRIMARY.provider && model.id === PRIMARY.id) {
-						mock.push(ACCOUNT_POLICY_DENIAL);
-					} else if (failNextFallback) {
-						failNextFallback = false;
-						return providerErrorStream(model, SERVER_ERROR, 500);
-					} else {
-						mock.push({ content: ["answered"] });
-					}
-					return mock.stream(model, context, options);
-				},
-			});
-			const run = startSession(
-				agent,
-				walkSettings(PRIMARY, {
-					"retry.maxRetries": 1,
-					"retry.fallbackRevertPolicy": "cooldown-expiry",
-					"retry.fallbackChains": {
-						default: [formatModelString(FALLBACK)],
-						[formatModelString(FALLBACK)]: [formatModelString(NEXT_FALLBACK), formatModelString(CODEX_FALLBACK)],
-					},
-				}),
-			);
-			let now = Date.now();
-			vi.spyOn(Date, "now").mockImplementation(() => now);
-
-			await runTurn(run.session, "Fail on the primary");
-			// Past every fallback cooldown, so the later walk may go back to the primary.
-			now += 2 * 60 * 60 * 1000;
-			failNextFallback = true;
-			await runTurn(run.session, "Fail on the fallback");
-
-			expect(requestedModels).toEqual([
-				formatModelString(PRIMARY),
-				formatModelString(NEXT_FALLBACK),
-				formatModelString(NEXT_FALLBACK),
-				formatModelString(PRIMARY),
-				formatModelString(CODEX_FALLBACK),
-			]);
-			expect(modelOf(run.session)).toBe(formatModelString(CODEX_FALLBACK));
 			expect(lastAssistant(run.session).stopReason).toBe("stop");
 		});
 
@@ -522,11 +461,10 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			expect(lastAssistant(run.session).stopReason).toBe("stop");
 		});
 
-		it("switches to a fallback at the reserve after a spent fallback under the fail-closed reserve policy, whose check then refuses it", async () => {
-			// The step past the spent fallback takes the fallback at the reserve
-			// under every reserve policy. Under `fail-closed` the check before that
-			// model call refuses a reserve model, so no request reaches it: the
-			// retry ends on the check's error, and no assistant reply is kept.
+		it("ends the turn with no move onto a fallback at the reserve after a spent fallback under the fail-closed reserve policy", async () => {
+			// Under `fail-closed` the route choice after the primary's failure admits no candidate at its reserve:
+			// it passes over the spent fallback and the reserve one, so the retry ends with no move and no request
+			// reaches either.
 			stubUsageReads({
 				[formatModelString(FALLBACK)]: depletedRead("usage"),
 				[formatModelString(NEXT_FALLBACK)]: {
@@ -551,13 +489,10 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			await runTurn(run.session, "Fail on the primary");
 
 			expect(requestedModels).toEqual([formatModelString(PRIMARY)]);
-			expect(run.fallbacks).toEqual([formatModelString(NEXT_FALLBACK)]);
-			expect(retryEnds).toHaveLength(1);
-			expect(retryEnds[0]?.success).toBe(false);
-			expect(retryEnds[0]?.finalError).toContain(
-				`Usage preflight blocked: reserve reached for ${formatModelString(NEXT_FALLBACK)}`,
-			);
-			expect(run.session.messages.at(-1)?.role).toBe("user");
+			expect(run.fallbacks).toEqual([]);
+			expect(modelOf(run.session)).toBe(formatModelString(PRIMARY));
+			// No retry saga starts: the route choice after the failure finds no admissible route.
+			expect(retryEnds).toEqual([]);
 		});
 
 		it("switches to a fallback whose usage is unknown after a spent fallback", async () => {
@@ -701,77 +636,6 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			const last = lastAssistant(run.session);
 			expect(last.stopReason).toBe("error");
 			expect(last.errorMessage).toBe(`Retry budget exhausted after 2 retries: ${SERVER_ERROR}`);
-		});
-
-		it("makes no switch, and pins the fallback in use, when its cooldown ends while the walk reads the spent fallback's usage", async () => {
-			// The primary's denial switches to the fallback, unpinned. The fallback
-			// then fails, which puts it in cooldown, and the walk reaches the spent
-			// fallback after it, whose own chain names the fallback in use. Its usage
-			// read outlasts every cooldown the failures set, so the step past it
-			// finds the fallback in use at the level it runs at. That pick is no
-			// switch: the walk only pins that fallback's record, and the spent retry
-			// budget ends the turn. `cooldown-expiry` restores only an unpinned
-			// fallback's primary, so the next turn stays on the fallback.
-			let now = Date.now();
-			vi.spyOn(Date, "now").mockImplementation(() => now);
-			let spentReads = 0;
-			stubUsageReads({
-				[formatModelString(NEXT_FALLBACK)]: async () => {
-					// Past every fallback cooldown (30 minutes at most).
-					if (spentReads++ === 0) now += 60 * 60 * 1000;
-					return depletedRead("usage");
-				},
-			});
-			const requestedModels: string[] = [];
-			let failFallback = false;
-			const mock = createMockModel();
-			const agent = new Agent({
-				getApiKey: model => `${model.provider}-test-key`,
-				initialState: { model: PRIMARY, systemPrompt: ["Test"], tools: [], messages: [] },
-				streamFn: (model, context, options) => {
-					requestedModels.push(formatModelString(model));
-					if (model.provider === PRIMARY.provider && model.id === PRIMARY.id) {
-						mock.push(ACCOUNT_POLICY_DENIAL);
-					} else if (failFallback && model.provider === FALLBACK.provider && model.id === FALLBACK.id) {
-						failFallback = false;
-						return providerErrorStream(model, SERVER_ERROR, 500);
-					} else {
-						mock.push({ content: ["answered"] });
-					}
-					return mock.stream(model, context, options);
-				},
-			});
-			const run = startSession(
-				agent,
-				walkSettings(PRIMARY, {
-					"retry.maxRetries": 0,
-					"retry.fallbackRevertPolicy": "cooldown-expiry",
-					"retry.fallbackChains": {
-						default: [formatModelString(FALLBACK), formatModelString(NEXT_FALLBACK)],
-						[formatModelString(NEXT_FALLBACK)]: [formatModelString(FALLBACK)],
-					},
-				}),
-			);
-
-			await runTurn(run.session, "Fail on the primary");
-			failFallback = true;
-			await runTurn(run.session, "Fail on the fallback");
-
-			const failed = lastAssistant(run.session);
-			expect(failed.stopReason).toBe("error");
-			expect(failed.errorMessage).toBe(`Retry budget exhausted after 0 retries: ${SERVER_ERROR}`);
-
-			await runTurn(run.session, "Stay on the fallback after the cooldowns");
-
-			expect(requestedModels).toEqual([
-				formatModelString(PRIMARY),
-				formatModelString(FALLBACK),
-				formatModelString(FALLBACK),
-				formatModelString(FALLBACK),
-			]);
-			expect(run.fallbacks).toEqual([formatModelString(FALLBACK)]);
-			expect(modelOf(run.session)).toBe(formatModelString(FALLBACK));
-			expect(lastAssistant(run.session).stopReason).toBe("stop");
 		});
 
 		it("passes over an alias of the failed primary in cooldown when a fallback fails, to the model after it", async () => {
@@ -1029,15 +893,13 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			],
 			["depleted by a short account-policy block", depletedRead("account-policy"), "confirm"],
 		] satisfies [string, ModelUsageHealth, "auto" | "confirm"][]) {
-			it(`passes over a model that refused in the turn in the check before a model call, to the model after it (${condition})`, async () => {
-				// The primary refuses, and the refusal walk moves to the fallback. The
-				// fallback is not spent, so the walk switches to it, and the check
-				// before its model call switches away from it. The fallback's own
-				// chain names `pi/default`, which resolves to the primary, and then
-				// the next fallback: the check passes over the primary, which refused
-				// in the turn, and the next fallback answers. No request reaches the
-				// fallback. The session has no confirmer, so `confirm` applies the
-				// fallback as `auto` does.
+			it(`passes over a model that refused in the turn and a fallback at its reserve, to the model after it (${condition})`, async () => {
+				// The primary refuses. The route choice passes over the fallback, which is at its reserve (or held by a
+				// short block) while a later candidate is not (SrcV6 ruling 30). The fallback's own chain names
+				// `pi/default`, which resolves to the primary, and then the next fallback: the primary refused in the
+				// turn and is passed over, and the next fallback answers. No request reaches the fallback, and the
+				// session moves only onto the next fallback. The session has no confirmer, so `confirm` applies the
+				// reserve rule as `auto` does.
 				stubUsageReads({ [formatModelString(FALLBACK)]: read });
 				const requestedModels: string[] = [];
 				const run = startSession(
@@ -1060,7 +922,7 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 					formatModelString(PRIMARY),
 					formatModelString(NEXT_FALLBACK),
 				]);
-				expect(run.fallbacks).toEqual([formatModelString(FALLBACK), formatModelString(NEXT_FALLBACK)]);
+				expect(run.fallbacks).toEqual([formatModelString(NEXT_FALLBACK)]);
 				expect(modelOf(run.session)).toBe(formatModelString(NEXT_FALLBACK));
 				expect(lastAssistant(run.session).stopReason).toBe("stop");
 			});
@@ -1150,10 +1012,10 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 		});
 
 		it("asks again about the primary's reserve after a walk passed over a spent fallback", async () => {
-			// The user keeps the primary at the reserve once. A walk that passes over
-			// a spent fallback ends that approval, as the check before a model call
-			// does when it reads a depleted model, so the reserve is asked about
-			// again once the session is back on the primary.
+			// The user keeps the primary at the reserve once. A route choice that passes over a spent fallback ends
+			// that approval, as the check before a model call does when it reads a depleted model, so the reserve is
+			// asked about again once the run is back on the primary. A person's switch ends no cooldown: the
+			// primary serves again once the cooldown its denial started has ended.
 			stubUsageReads({
 				[formatModelString(PRIMARY)]: {
 					state: "reserve",
@@ -1194,6 +1056,8 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			denyPrimary = true;
 			await runTurn(run.session, "Fail on the primary");
 			denyPrimary = false;
+			const realNow = Date.now.bind(Date);
+			vi.spyOn(Date, "now").mockImplementation(() => realNow() + 60 * 60 * 1000);
 			await run.session.setModel(PRIMARY);
 			await runTurn(run.session, "Spend the primary's reserve again");
 
@@ -1480,16 +1344,14 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			};
 		}
 
-		// The walk sends no request to the spent target. It takes what the check
-		// before a model call would pick from the target: the model after it in
-		// the chain, which no credit holds back. With no model after the target,
-		// the credit counts as absent and the other Claude model, which the credit
-		// held back, answers.
+		// The walk sends no request to the spent target. A credit holds the same-provider Claude models back only
+		// while one of its targets can serve (SrcV6 ruling 31): with its only target spent, the credit counts as
+		// absent and the first open model of the chain answers.
 		for (const [order, chain, answer] of [
 			["the target first", chainOf(CREDIT_TARGET, OTHER_CLAUDE), OTHER_CLAUDE],
 			["the other model first", chainOf(OTHER_CLAUDE, CREDIT_TARGET), OTHER_CLAUDE],
 			["the target first, another provider last", chainOf(CREDIT_TARGET, OTHER_CLAUDE, FALLBACK), OTHER_CLAUDE],
-			["the other model first, another provider last", chainOf(OTHER_CLAUDE, CREDIT_TARGET, FALLBACK), FALLBACK],
+			["the other model first, another provider last", chainOf(OTHER_CLAUDE, CREDIT_TARGET, FALLBACK), OTHER_CLAUDE],
 		] as const) {
 			it(`steps a refusal past its spent fallback-credit target to the next model (${order})`, async () => {
 				stubUsageReads({ [formatModelString(CREDIT_TARGET)]: depletedRead("usage") });
@@ -1524,7 +1386,6 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 					walkSettings(FABLE, {
 						"retry.maxRetries": 1,
 						"retry.fallbackChains": chain,
-						"retry.fallbackRevertPolicy": "cooldown-expiry",
 					}),
 				);
 				await runTurn(run.session, "Seed signed thinking");
@@ -1597,7 +1458,6 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 				walkSettings(FABLE, {
 					"retry.maxRetries": 1,
 					"retry.fallbackChains": chain,
-					"retry.fallbackRevertPolicy": "cooldown-expiry",
 				}),
 				undefined,
 				thinkingLevelCeiling,
@@ -1613,33 +1473,10 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			return { run, requestedModels };
 		}
 
-		it("keeps holding the same-provider Claude models for a live credit whose targets are not in the chain", async () => {
-			// No fallback the walk reaches is spent, so the credit stays live and the
-			// walk passes over the Claude model that cannot redeem it.
+		it("lets the other Claude model serve when no credit target is in the chain", async () => {
+			// No target of the live credit can serve (none is a candidate), so the credit holds nothing back
+			// (SrcV6 ruling 31) and the other Claude model answers.
 			const { run, requestedModels } = await runCreditRefusal(chainOf(OTHER_CLAUDE), {});
-
-			expect(requestedModels).toEqual([
-				formatModelString(FABLE),
-				formatModelString(FABLE),
-				formatModelString(FABLE),
-			]);
-			expect(run.fallbacks).toEqual([]);
-			expect(modelOf(run.session)).toBe(formatModelString(FABLE));
-			// The refusal ends the turn. The session drops it from the active
-			// context and keeps it as the last assistant message.
-			const refusal = run.session.getLastAssistantMessage();
-			expect(refusal?.stopReason).toBe("error");
-			expect(refusal?.stopDetails?.type).toBe("refusal");
-		});
-
-		it("answers on the model after a spent first target, ahead of the next target", async () => {
-			// The walk sends no request to the spent target. The check before a model
-			// call would pick the model after it in the chain, which no credit holds
-			// back, so the other Claude model answers before Opus 5 is reached.
-			const { run, requestedModels } = await runCreditRefusal(
-				chainOf(CREDIT_TARGET, OTHER_CLAUDE, NEXT_CREDIT_TARGET),
-				{ [formatModelString(CREDIT_TARGET)]: depletedRead("usage") },
-			);
 
 			expect(requestedModels).toEqual([
 				formatModelString(FABLE),
@@ -1649,6 +1486,25 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			]);
 			expect(run.fallbacks).toEqual([formatModelString(OTHER_CLAUDE)]);
 			expect(modelOf(run.session)).toBe(formatModelString(OTHER_CLAUDE));
+			expect(lastAssistant(run.session).stopReason).toBe("stop");
+		});
+
+		it("holds the other Claude model back for the next credit target after a spent first target", async () => {
+			// The walk sends no request to the spent target. Opus 5, the credit's next target, can serve, so the
+			// credit still holds the other Claude model back (SrcV6 ruling 31) and Opus 5 answers.
+			const { run, requestedModels } = await runCreditRefusal(
+				chainOf(CREDIT_TARGET, OTHER_CLAUDE, NEXT_CREDIT_TARGET),
+				{ [formatModelString(CREDIT_TARGET)]: depletedRead("usage") },
+			);
+
+			expect(requestedModels).toEqual([
+				formatModelString(FABLE),
+				formatModelString(FABLE),
+				formatModelString(FABLE),
+				formatModelString(NEXT_CREDIT_TARGET),
+			]);
+			expect(run.fallbacks).toEqual([formatModelString(NEXT_CREDIT_TARGET)]);
+			expect(modelOf(run.session)).toBe(formatModelString(NEXT_CREDIT_TARGET));
 			expect(lastAssistant(run.session).stopReason).toBe("stop");
 		});
 
@@ -1934,7 +1790,6 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 					"retry.fallbackChains": {
 						default: [formatModelString(OTHER_CLAUDE), `${formatModelString(CREDIT_TARGET)}:low`],
 					},
-					"retry.fallbackRevertPolicy": "cooldown-expiry",
 				}),
 				undefined,
 				Effort.High,
@@ -1986,14 +1841,13 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			expect(refusal?.stopDetails?.type).toBe("refusal");
 		});
 
-		it("leaves the fallback in use unpinned when the step past a spent target finds only Fable, which refused, so the primary is restored when its cooldown ends", async () => {
-			// An account-policy denial on the primary switches to Fable, unpinned.
-			// Fable then refuses with a live credit, and the walk reaches the spent
-			// target, whose own chain names only Fable. Fable refused in the turn, so
-			// the step past the target passes over it: the turn ends on the refusal
-			// with no switch and no pin. `cooldown-expiry` restores an unpinned
-			// fallback's primary once its cooldown ends; the primary fails again, and
-			// the walk goes back to Fable.
+		it("serves on Fable while the primary cools after a refusal finds no other route, and returns to the primary once its cooldown ends", async () => {
+			// An account-policy denial on the primary cools it for 5 minutes, and Fable serves. Fable then refuses
+			// with a live credit, and the route after the refusal finds the spent target, whose own chain names only
+			// Fable, which refused in the turn. The only other route is the cooling primary, whose cooldown runs past
+			// `retry.maxDelayMs`, so the turn ends without a wait and with no move (a run waits for a cooling route
+			// only within that bound, and this test's clock stands still). No route is pinned: once the primary's
+			// cooldown ends, the next run goes to the requested model again; it fails again, and Fable answers.
 			let now = Date.now();
 			vi.spyOn(Date, "now").mockImplementation(() => now);
 			stubUsageReads({ [formatModelString(CREDIT_TARGET)]: depletedRead("usage") });
@@ -2022,11 +1876,11 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			const run = startSession(
 				agent,
 				walkSettings(PRIMARY, {
+					"retry.maxDelayMs": 1_000,
 					"retry.fallbackChains": {
 						default: [formatModelString(FABLE), formatModelString(CREDIT_TARGET)],
 						[formatModelString(CREDIT_TARGET)]: [formatModelString(FABLE)],
 					},
-					"retry.fallbackRevertPolicy": "cooldown-expiry",
 				}),
 			);
 
@@ -2297,12 +2151,11 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			expect(last.errorMessage).toBe(WEEKLY_LIMIT_ERROR);
 		});
 
-		it("keeps the provider of a long usage limit out of the check before the call that the walk's switch leads to", async () => {
-			// The spent fallback's own chain names Claude Sonnet 4.5, which is at
-			// the reserve, and its own chain names deepseek-v4-pro and then the next
-			// fallback. The step past the spent fallback takes the reserve model.
-			// The check before its call moves off it under the auto reserve policy,
-			// and that check also passes over OpenCode Go.
+		it("passes over a reserve model and the provider of a long usage limit after a spent fallback, to the model after it", async () => {
+			// The spent fallback's own chain names Claude Sonnet 4.5, which is at the reserve, and its own chain
+			// names deepseek-v4-pro and then the next fallback. The route choice passes over the reserve model while
+			// a later candidate can serve (SrcV6 ruling 30) and passes over OpenCode Go, the provider of the long
+			// limit, for the rest of the saga: the next fallback answers, and the session moves only onto it.
 			stubUsageReads({
 				[formatModelString(FALLBACK)]: depletedRead("usage"),
 				[formatModelString(PRIMARY)]: RESERVE,
@@ -2323,21 +2176,16 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			await runTurn(run.session, "Hit the weekly usage limit");
 
 			expect(requestedModels).toEqual([formatModelString(OPENCODE_FLASH), formatModelString(NEXT_FALLBACK)]);
-			expect(run.fallbacks).toEqual([formatModelString(PRIMARY), formatModelString(NEXT_FALLBACK)]);
+			expect(run.fallbacks).toEqual([formatModelString(NEXT_FALLBACK)]);
 			expect(modelOf(run.session)).toBe(formatModelString(NEXT_FALLBACK));
 			expect(lastAssistant(run.session).stopReason).toBe("stop");
 		});
 
-		it("lets the check before a later call switch to the provider of a long usage limit", async () => {
-			// The first turn runs as in the test above. In the second turn the next
-			// fallback is at the reserve, and its own chain names deepseek-v4-pro.
-			// The check before that call searches the pinned default chain first:
-			// deepseek-v4-flash is in its cooldown and the fallback is spent. Then
-			// it searches the next fallback's own chain. The exclusion bound only
-			// the check before the first call after the walk's switch, so this
-			// check switches to deepseek-v4-pro. That request hits the weekly limit
-			// too. The walk after it switches to Claude Sonnet 4.5, and the check
-			// before that call passes over deepseek-v4-pro and the next fallback.
+		it("takes the provider of a long usage limit again in a later turn's route choice", async () => {
+			// The first turn runs as in the test above. In the second turn the next fallback is at the reserve, and
+			// its own chain names deepseek-v4-pro. The long limit's exclusion bound only the first turn's saga, so
+			// this turn's route choice takes deepseek-v4-pro: that request hits the weekly limit too, and the route
+			// after it is Claude Sonnet 4.5 (deepseek-v4-pro now cools and the next fallback is at its reserve).
 			let turn = 1;
 			stubUsageReads({
 				[formatModelString(FALLBACK)]: depletedRead("usage"),
@@ -2368,34 +2216,13 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 				formatModelString(OPENCODE_PRO),
 				formatModelString(PRIMARY),
 			]);
+			// No move onto the reserve model in the first turn (ruling 30).
 			expect(run.fallbacks).toEqual([
-				formatModelString(PRIMARY),
 				formatModelString(NEXT_FALLBACK),
 				formatModelString(OPENCODE_PRO),
 				formatModelString(PRIMARY),
 			]);
 			expect(modelOf(run.session)).toBe(formatModelString(PRIMARY));
-			expect(lastAssistant(run.session).stopReason).toBe("stop");
-		});
-
-		it("wraps around the chain in the step past a spent fallback after a long usage limit", async () => {
-			// The default role's model is the next fallback, and its chain names
-			// Claude Sonnet 4.5, deepseek-v4-flash and the spent fallback, which has
-			// no own chain. The session runs on deepseek-v4-flash. The walk wraps
-			// around the chain after the long limit, and so does the step past the
-			// spent fallback, so the role's model answers.
-			stubUsageReads({ [formatModelString(FALLBACK)]: depletedRead("usage") });
-			const requestedModels: string[] = [];
-			const run = startSession(
-				createWeeklyLimitAgent(requestedModels),
-				weeklyLimitSettings(NEXT_FALLBACK, { "retry.fallbackChains": chainOf(PRIMARY, OPENCODE_FLASH, FALLBACK) }),
-			);
-
-			await runTurn(run.session, "Hit the weekly usage limit");
-
-			expect(requestedModels).toEqual([formatModelString(OPENCODE_FLASH), formatModelString(NEXT_FALLBACK)]);
-			expect(run.fallbacks).toEqual([formatModelString(NEXT_FALLBACK)]);
-			expect(modelOf(run.session)).toBe(formatModelString(NEXT_FALLBACK));
 			expect(lastAssistant(run.session).stopReason).toBe("stop");
 		});
 	});

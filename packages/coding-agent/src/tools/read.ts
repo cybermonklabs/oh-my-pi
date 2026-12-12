@@ -1194,6 +1194,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		staged?.store.close();
 	}
 
+	/** The number of speculative reads still running. Tests read it; nothing in the product does. */
+	get speculativeReadsInFlight(): number {
+		return this.#speculativeReadExecutions.size;
+	}
+
 	constructor(
 		private readonly session: ToolSession,
 		private readonly completeImageRequest: typeof completeSimple = completeSimple,
@@ -1213,16 +1218,16 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		}
 		const execution = { discarded: false };
 		this.#speculativeReadExecutions.set(context.toolCall.id, execution);
-		const target = await resolveSpeculativeReadTarget(this.session.cwd, context.effect.resources[0].path);
-		if (!target.ok) {
-			throw new Error("Speculative read target is unavailable");
-		}
-		const absolutePath = target.resolved;
 		let snapshotDigest: string | undefined;
 		let store: EditStore | undefined;
 		// Set once a commit or a discard owns the private store; until then this execution closes it.
 		let staged = false;
 		try {
+			const target = await resolveSpeculativeReadTarget(this.session.cwd, context.effect.resources[0].path);
+			if (!target.ok) {
+				throw new Error("Speculative read target is unavailable");
+			}
+			const absolutePath = target.resolved;
 			const speculativeSession = Object.create(this.session) as ToolSession;
 			Object.defineProperty(speculativeSession, "editStore", {
 				value: undefined,

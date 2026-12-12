@@ -23,17 +23,19 @@
  * through a symbol-keyed property, so a cold entry costs no closure.
  */
 import { isRecord, stringifyJson } from "@oh-my-pi/pi-utils";
+import { SYSTEM_PROMPT_CUSTOM_TYPE } from "./append-only-system-prompt";
 import { isBlobRef } from "./blob-store";
 import {
 	approvedPlanFileOf,
 	COLD_APPROVED_PLAN_FILE,
+	COLD_ENTRY_MARKS,
+	COLD_EVAL_CALL,
 	COLD_OWNER,
 	COLD_ROLLOVER_REQUEST,
-	type ColdCustomMessageSlots,
+	COLD_STORED_PROMPT_DIGEST,
+	type ColdEntryMarkSlots,
 	type ColdMessageSlots,
-	type ColdModeChangeSlots,
-	coldApprovedPlanFileMark,
-	coldRolloverRequestMark,
+	isEvalActivityEntry,
 } from "./cold-message";
 import { belongsCold, type ColdBoundary, coldKindOf } from "./cold-entry-policy";
 import { type ColdEntryStore, type ColdRecord, paceCollection } from "./cold-entry-store";
@@ -43,6 +45,7 @@ import { isRolloverRequestEntry } from "./session-context";
 import type { FileEntry, SessionEntry } from "./session-entries";
 import { repairTruncatedSnapcompactFrames } from "./session-loader";
 import { entryRecordText, loadedEntryRecordText } from "./session-persistence";
+import { storedPromptOfEntry } from "./stored-system-prompt";
 
 /**
  * A string value of a cold entry stays in memory up to this many UTF-16 units:
@@ -331,10 +334,8 @@ export function hydrateColdEntry(entry: object, options?: { resolveBlobs?: boole
 	delete slots[COLD_STORE];
 	delete slots[COLD_OFFSET];
 	delete slots[COLD_LENGTH];
-	const markSlots: ColdCustomMessageSlots = entry;
-	delete markSlots[COLD_ROLLOVER_REQUEST];
-	const modeChangeSlots: ColdModeChangeSlots = entry;
-	delete modeChangeSlots[COLD_APPROVED_PLAN_FILE];
+	const marks: ColdEntryMarkSlots = entry;
+	for (const mark of COLD_ENTRY_MARKS) delete marks[mark];
 	setHiddenSlot(entry, COLD_FORMER, record);
 	record.store.noteHydration();
 	return true;
@@ -442,10 +443,11 @@ export function copyColdEntry(entry: SessionEntry, overrides?: Readonly<Record<s
 		if (!Object.hasOwn(copy, key)) setOwnField(copy, key, overrides?.[key]);
 	}
 	setRecordSlots(copy, record);
-	const mark = coldRolloverRequestMark(entry);
-	if (mark !== undefined) setHiddenSlot(copy, COLD_ROLLOVER_REQUEST, mark);
-	const planFile = coldApprovedPlanFileMark(entry);
-	if (planFile !== undefined) setHiddenSlot(copy, COLD_APPROVED_PLAN_FILE, planFile);
+	const marks: ColdEntryMarkSlots = entry as object;
+	for (const mark of COLD_ENTRY_MARKS) {
+		const value = marks[mark];
+		if (value !== undefined) setHiddenSlot(copy, mark, value);
+	}
 	return copy as unknown as SessionEntry;
 }
 
@@ -508,9 +510,15 @@ export function convertToColdEntry(
 	const former = slots[COLD_FORMER];
 	const record = former && store.holds(former, data) ? former : store.append(data);
 	delete slots[COLD_FORMER];
-	// Decided while every value is still in memory; see COLD_ROLLOVER_REQUEST and COLD_APPROVED_PLAN_FILE.
+	// Decided while every value is still in memory; see COLD_ROLLOVER_REQUEST, COLD_APPROVED_PLAN_FILE,
+	// COLD_EVAL_CALL and COLD_STORED_PROMPT_DIGEST.
 	if (entry.type === "custom_message") setHiddenSlot(entry, COLD_ROLLOVER_REQUEST, isRolloverRequestEntry(entry));
 	else if (entry.type === "mode_change") setHiddenSlot(entry, COLD_APPROVED_PLAN_FILE, approvedPlanFileOf(entry));
+	else if (entry.type === "message" && isRecord(message) && message.role === "assistant") {
+		setHiddenSlot(entry, COLD_EVAL_CALL, isEvalActivityEntry(entry));
+	} else if (entry.type === "custom" && entry.customType === SYSTEM_PROMPT_CUSTOM_TYPE) {
+		setHiddenSlot(entry, COLD_STORED_PROMPT_DIGEST, storedPromptOfEntry(entry)?.digest ?? null);
+	}
 	setRecordSlots(entry, record);
 	for (const key of entryKeys) Object.defineProperty(entry, key, entryFieldAccessor(key));
 	if (shell && messageKeys.length > 0) {

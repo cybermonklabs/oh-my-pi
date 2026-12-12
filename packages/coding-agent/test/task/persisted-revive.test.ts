@@ -66,6 +66,8 @@ import { createSessionDefaults } from "../helpers/session-defaults";
 import { cfgAdvisorEnabled } from "@oh-my-pi/pi-coding-agent/advisor/settings";
 
 const tempDirs: TempDir[] = [];
+/** Session id of the live root session the revives join. */
+const ROOT_SESSION_ID = "root-session";
 
 /** Matches `DEFAULT_SPAWN_AGENT` — the agent an unqualified `task` spawn resolves to. */
 const TASK_AGENT: AgentDefinition = {
@@ -86,7 +88,7 @@ function fakeMcpManager(getTools: () => Array<{ name: string; label: string }>):
 	return {
 		getTools,
 		addToolsChangedListener: () => () => {},
-		openToolScope: () => {},
+		openToolScope: () => true,
 		closeToolScope: () => [],
 		grantToolScope: () => {},
 	} as unknown as MCPManager;
@@ -259,6 +261,7 @@ function createFactory(cwd: string, eventBus?: EventBus, owner: ReviveOwnerOptio
 		sessionManager: {
 			getCwd: () => cwd,
 			getArtifactManager: () => undefined,
+			getSessionId: () => ROOT_SESSION_ID,
 		},
 		get sessionFile() {
 			return path.join(cwd, "parent.jsonl");
@@ -1362,7 +1365,11 @@ describe("persisted subagent revival", () => {
 			const ref = { ...createRef(sessionFile), parentId: parent };
 			const factory = createPersistedSubagentReviverFactory({
 				session: {
-					sessionManager: { getCwd: () => cwd, getArtifactManager: () => undefined },
+					sessionManager: {
+						getCwd: () => cwd,
+						getArtifactManager: () => undefined,
+						getSessionId: () => "root-session",
+					},
 					effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
 					getSessionAgents: () => [],
 					model: rootModel,
@@ -2167,6 +2174,8 @@ describe("cold revival replays the system prompt the last request sent", () => {
 				getAvailable: () => [],
 				find: () => agent.state.model,
 				hasConfiguredAuth: () => true,
+				// No route cools: the session's router and model-call guard read cooldowns from the registry.
+				selectorSuppression: () => undefined,
 			} as never,
 			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
 			extensionRunner: {
@@ -2235,12 +2244,17 @@ describe("cold revival replays the system prompt the last request sent", () => {
 			id: "prompt-blocks",
 			settings: Settings.isolated(),
 			// Holds no catalog: a park asks it for the model its session ran on, which this registry never held.
-			modelRegistry: { refresh: async () => {}, find: () => undefined } as unknown as ModelRegistry,
+			// Nor any cooldown, which the model-call guard reads from it before each request.
+			modelRegistry: {
+				refresh: async () => {},
+				find: () => undefined,
+				selectorSuppression: () => undefined,
+			} as unknown as ModelRegistry,
 			enableLsp: false,
 			artifactsDir: cwd,
 			keepAlive,
 		});
-		expect(result.exitCode).toBe(0);
+		expect(result.exitCode, result.error).toBe(0);
 		if (!spawned) throw new Error("Expected the spawn to create a session");
 		return spawned;
 	}
@@ -2929,12 +2943,17 @@ describe("cold revival replays the system prompt the last request sent", () => {
 			id: "prompt-blocks",
 			settings: Settings.isolated(),
 			// Holds no catalog: a park asks it for the model its session ran on, which this registry never held.
-			modelRegistry: { refresh: async () => {}, find: () => undefined } as unknown as ModelRegistry,
+			// Nor any cooldown, which the model-call guard reads from it before each request.
+			modelRegistry: {
+				refresh: async () => {},
+				find: () => undefined,
+				selectorSuppression: () => undefined,
+			} as unknown as ModelRegistry,
 			enableLsp: false,
 			sessionFile: parentFile,
 			artifactsDir: childrenDir,
 		});
-		expect(result.exitCode).toBe(0);
+		expect(result.exitCode, result.error).toBe(0);
 
 		const restored = new AgentRegistry();
 		await registerPersistedSubagents(restored, parentFile);

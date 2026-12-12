@@ -9,7 +9,7 @@
 
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
-import { logger, prompt } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import { memoryToolRefs } from "../memory-backend/tool-names";
 import type { MemoryBackend, MemoryBackendStartOptions, MemoryPromptPreparation } from "../memory-backend/types";
@@ -102,15 +102,17 @@ export const hindsightBackend: MemoryBackend = {
 		session: AgentSession,
 		promptText: string,
 		signal?: AbortSignal,
+		staged?: boolean,
 	): Promise<MemoryPromptPreparation | undefined> {
 		const state = session.getHindsightSessionState();
 		if (!state) return undefined;
 
-		const preparation = await state.beforeAgentStartPrompt(promptText, signal);
+		const preparation = await state.beforeAgentStartPrompt(promptText, signal, staged);
 		if (!preparation) return undefined;
 		return {
 			context: preparation.context,
 			reused: preparation.reused,
+			canCommit: () => session.getHindsightSessionState() === state && preparation.canCommit?.() !== false,
 			commit: () => session.getHindsightSessionState() === state && preparation.commit(),
 		};
 	},
@@ -439,9 +441,20 @@ function hindsightConfigsEqual(a: HindsightConfig, b: HindsightConfig): boolean 
 			if (!Array.isArray(left) || !Array.isArray(right) || !stringArraysEqual(left, right)) return false;
 			continue;
 		}
+		if (isRecord(left) || isRecord(right)) {
+			if (!isRecord(left) || !isRecord(right) || !recordsEqual(left, right)) return false;
+			continue;
+		}
 		if (left !== right) return false;
 	}
 	return true;
+}
+
+/** Record equality by entries: `loadHindsightConfig` builds a new record on every read. */
+function recordsEqual(a: Readonly<Record<string, unknown>>, b: Readonly<Record<string, unknown>>): boolean {
+	const keys = Object.keys(a);
+	if (keys.length !== Object.keys(b).length) return false;
+	return keys.every(key => Object.hasOwn(b, key) && a[key] === b[key]);
 }
 
 /** Tag-array equality: order matters because we never reorder on the way in. */

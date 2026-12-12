@@ -12,7 +12,7 @@ import type { Effort, JsonValue } from "@oh-my-pi/pi-ai";
 import { type ConfiguredThinkingLevel, parseConfiguredThinkingLevel, parseEffort } from "@oh-my-pi/pi-tui/thinking";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { EvalToolDescriptor } from "../eval/types";
-import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "../sdk";
+import type { CreateAgentSessionOptions } from "../sdk";
 import type { PersistedSessionInit } from "../session/session-manager";
 import type { IrcWakeTurnMonitorOptions } from "./executor";
 import type { WarmReviveCache, WarmReviveState } from "./subagent-revive";
@@ -37,9 +37,6 @@ export interface SpawnSpecPrewalk {
 	target: string;
 	thinkingLevel?: ConfiguredThinkingLevel;
 }
-
-/** The startup fallback of a session: the model session creation started it on in place of the one requested. */
-export type SpawnSpecStartupFallback = NonNullable<CreateAgentSessionResult["startupModelFallback"]>;
 
 /** The subagent settings overlay the spawn wrote. */
 export interface SpawnSpecSettings {
@@ -169,13 +166,6 @@ export interface SubagentSpawnSpec {
 	exclusiveRetryFallbackRole?: string;
 	/** Absent when the spawn armed no prewalk. */
 	prewalk?: SpawnSpecPrewalk;
-	/**
-	 * The model session creation started the session on in place of the one the spawn requested (`model`, an
-	 * identity, the spec's `model` too), and the notice saying why; absent when the session started on the
-	 * model requested. Both revives record it for the revived session, so its runs report that model as a
-	 * fallback while it serves.
-	 */
-	startupFallback?: SpawnSpecStartupFallback;
 	settings: SpawnSpecSettings;
 	tools: SpawnSpecTools;
 	policy: SpawnSpecPolicy;
@@ -351,6 +341,8 @@ const createAgentSessionOptionClasses: InputClasses<CreateAgentSessionOptions> =
 	jobWidgetAuthor: "N",
 	jobCaptionWriter: "N",
 	parentAgentId: "S",
+	// At a revive, the main session the agent's registry record names (a cold revive's default: the live root's).
+	rootSessionId: "L",
 	sessionManager: "L",
 	localProtocolOptions: "L",
 	settings: "S over L",
@@ -393,6 +385,7 @@ const warmReviveStateClasses: InputClasses<WarmReviveState> = {
 	// The session store the transcript lives in: never stored in the spec, never sent to a worker.
 	storage: "L",
 	live: "L",
+	liveOwn: "L",
 	// A per-call worker's approval is built again at each revive over these.
 	perCallGrants: "L",
 	cache: "nested",
@@ -408,12 +401,6 @@ const warmReviveCacheClasses: InputClasses<WarmReviveCache> = {
 	// The runs' writes beyond the layers the spec stores.
 	settingsWrites: "S+P",
 	pendingCacheCandidate: "P",
-};
-
-const startupModelFallbackClasses: InputClasses<SpawnSpecStartupFallback> = {
-	// Stored as the spec's `startupFallback`, which both revives record for the revived session.
-	model: "S",
-	reason: "S",
 };
 
 const ircWakeTurnMonitorOptionClasses: InputClasses<IrcWakeTurnMonitorOptions> = {
@@ -448,7 +435,6 @@ export const SPAWN_INPUT_CLASSES = {
 	warmReviveState: warmReviveStateClasses,
 	warmReviveCache: warmReviveCacheClasses,
 	ircWakeTurnMonitorOptions: ircWakeTurnMonitorOptionClasses,
-	startupModelFallback: startupModelFallbackClasses,
 } as const;
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -636,8 +622,6 @@ export interface SpawnSpecParts {
 	thinking?: { thinkingLevel: ConfiguredThinkingLevel | null; thinkingLevelCeiling?: Effort };
 	/** Absent where the spawn armed no prewalk, as where the part is malformed. */
 	prewalk?: SpawnSpecPrewalk;
-	/** Absent where the session started on the model requested, as where the part is malformed. */
-	startupFallback?: SpawnSpecStartupFallback;
 	settings?: SpawnSpecSettings;
 	tools?: SpawnSpecTools;
 	policy?: SpawnSpecPolicy;
@@ -843,10 +827,6 @@ function isPrewalk(value: unknown): value is SpawnSpecPrewalk {
 	return isRecord(value) && hasShape(value, { target: isString }, { thinkingLevel: isThinkingLevel });
 }
 
-function isStartupFallback(value: unknown): value is SpawnSpecStartupFallback {
-	return isRecord(value) && hasShape(value, { model: isString, reason: isString });
-}
-
 const liveInputNames: ReadonlySet<string> = new Set(SPAWN_LIVE_INPUT_NAMES);
 
 function isLiveInputName(name: string): name is SpawnLiveInputName {
@@ -883,7 +863,6 @@ export function readSpawnSpec(init: PersistedSessionInit): SpawnSpecParts {
 				? definedMembers({ thinkingLevel, thinkingLevelCeiling })
 				: undefined,
 		prewalk: isPrewalk(prewalk) ? prewalk : undefined,
-		startupFallback: isStartupFallback(spec.startupFallback) ? spec.startupFallback : undefined,
 		settings: isSettings(spec.settings) ? spec.settings : undefined,
 		tools: isTools(spec.tools) ? spec.tools : undefined,
 		policy: isPolicy(spec.policy) ? spec.policy : undefined,

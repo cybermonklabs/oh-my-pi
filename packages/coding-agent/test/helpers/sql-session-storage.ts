@@ -1,4 +1,9 @@
-import type { SqlSessionStorageAdapter } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import type {
+	SqlSessionStorageAdapter,
+	SqlSessionStorageClient,
+	SqlSessionStorageResult,
+	SqlSessionStorageTransaction,
+} from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import type { SQL } from "bun";
 
 type SqlClient = InstanceType<typeof SQL>;
@@ -79,4 +84,33 @@ export async function readOnlyDefault(client: SqlClient): Promise<{ setting: str
 		"SELECT setting, reset_val FROM pg_settings WHERE name = 'default_transaction_read_only'",
 	)) as Array<{ setting: string; reset_val: string }>;
 	return rows[0];
+}
+
+/**
+ * `client` handing the next title update the store sends (`UPDATE <table> SET title = …`, in a transaction or not)
+ * to `race`, once, with its statement and bound values: `race` runs the update itself through `update` when it is
+ * due, so another client's write lands right before or right after it, before the store's next statement. No
+ * `reserve()`: the store's reads through it run in `transaction()`.
+ */
+export function racingTitleUpdate(
+	client: SqlSessionStorageClient,
+	race: (
+		update: () => Promise<SqlSessionStorageResult>,
+		query: string,
+		values: unknown[],
+	) => Promise<SqlSessionStorageResult>,
+): SqlSessionStorageClient {
+	let due = true;
+	const exec = (executor: SqlSessionStorageTransaction, query: string, values: unknown[] = []) => {
+		if (!due || !/^UPDATE \S+ SET title = /.test(query)) return executor.unsafe(query, values);
+		due = false;
+		return race(() => executor.unsafe(query, values), query, values);
+	};
+	return {
+		options: client.options,
+		unsafe: (query, values) => exec(client, query, values),
+		transaction: callback =>
+			client.transaction(transaction => callback({ unsafe: (query, values) => exec(transaction, query, values) })),
+		end: () => client.end?.() ?? Promise.resolve(),
+	};
 }

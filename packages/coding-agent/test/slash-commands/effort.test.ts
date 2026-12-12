@@ -39,10 +39,10 @@ function harness(options: { reasoning?: boolean; efforts?: readonly Effort[]; ce
 	} as unknown as Model;
 	// Real ModelControls, so the selector list under test is the production one
 	// rather than a double: the exercised paths read the active model's supported
-	// efforts and push the resolved level at the agent.
+	// efforts and apply the resolved level through the host.
 	const controls = new ModelControls(
 		{
-			agent: { setThinkingLevel: () => {}, setDisableReasoning: () => {} },
+			applyThinkingLevel: () => {},
 			model: () => model,
 			promptGeneration: () => 0,
 			sessionManager: { appendThinkingLevelChange: () => Promise.resolve() },

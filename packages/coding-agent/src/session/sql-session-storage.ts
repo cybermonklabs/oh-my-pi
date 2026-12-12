@@ -9,8 +9,14 @@ import {
 	IndexedSessionStorage,
 	SessionAppendBatchRolledBackError,
 	type SessionStorageBackend,
+	type SessionStorageChunk,
+	type SessionStorageFullRead,
 	type SessionStorageIndexEntry,
+	type SessionStorageReadTitle,
+	type SessionStorageStoredWindow,
+	type SessionStorageWindowRead,
 } from "./indexed-session-storage";
+import { SESSION_TITLE_SLOT_BYTES } from "./session-entries";
 import { STALE_STAGING_MS, utf8PartEnd, utf8Parts } from "./session-staging";
 import {
 	type SessionAcquireOptions,
@@ -50,9 +56,9 @@ export interface SqlSessionStorageTransaction {
  * One server connection that {@link SqlSessionStorageClient.reserve} gives the
  * store alone, until the store calls `release()` (its transaction ended, and
  * the pool may hand the connection to another caller) or `close()` (the
- * store cannot repair the connection, so nobody may use it again). On it the
- * store runs one PostgreSQL transaction that it opens and ends itself, and
- * sends, in order:
+ * store cannot repair the connection, or cannot end its transaction there,
+ * so nobody may use it again). On it the store runs one PostgreSQL
+ * transaction that it opens and ends itself, and sends, in order:
  * - the opening: one `unsafe()` call with no values (one simple query), which
  *   begins the transaction (`BEGIN ISOLATION LEVEL READ COMMITTED`, then
  *   `READ WRITE`, or `READ ONLY` for a read) and sets with `SET LOCAL` every
@@ -64,11 +70,16 @@ export interface SqlSessionStorageTransaction {
  * - `COMMIT`, or `ROLLBACK` after an error. The store reads the `command` tag
  *   of the `COMMIT` answer, as `Bun.SQL` gives it: `ROLLBACK` there fails the
  *   operation.
+ * On MySQL the store runs on it a chunked read's snapshot transaction, which
+ * it opens and ends itself: `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ`,
+ * `START TRANSACTION`, the statements that read the title and the bytes, then
+ * `COMMIT`; the check at the read's end runs after that, on the client.
  * So a wrapper's `reserve()` must hand back one real server connection that
  * sends each message of the store to that connection, and nothing else:
- * `SET LOCAL`, the transaction and its locks hold only on that connection,
- * and a wrapper that sends each message on any free connection runs the
- * store's statements outside the transaction the store opened.
+ * `SET LOCAL`, the transaction, its level, its snapshot and its locks hold
+ * only on that connection, and a wrapper that sends each message on any free
+ * connection runs the store's statements outside the transaction the store
+ * opened.
  */
 export interface SqlSessionStorageReservedConnection extends SqlSessionStorageTransaction {
 	release(): void | Promise<void>;
@@ -83,11 +94,20 @@ export interface SqlSessionStorageReservedConnection extends SqlSessionStorageTr
  * On PostgreSQL the store sends nothing through the client's own `unsafe()`
  * or `transaction()`: it runs every statement on a connection that
  * `reserve()` gives it (see {@link SqlSessionStorageReservedConnection}), so
- * a PostgreSQL client must provide `reserve()`. MySQL and SQLite never call it.
+ * a PostgreSQL client must provide `reserve()`. On MySQL the store calls it
+ * only for a chunked read's snapshot (see `reserve`); SQLite never calls it.
  */
 export interface SqlSessionStorageClient extends SqlSessionStorageTransaction {
 	transaction(callback: (transaction: SqlSessionStorageTransaction) => Promise<void>): Promise<void>;
-	/** One server connection for the store alone (PostgreSQL); `Bun.SQL` provides it. */
+	/**
+	 * One server connection for the store alone (see
+	 * {@link SqlSessionStorageReservedConnection}); `Bun.SQL` provides it. On
+	 * PostgreSQL the store runs every transaction on one. On MySQL a chunked
+	 * read from inside the title slot runs its snapshot transaction on one, at
+	 * REPEATABLE READ whatever the server's default level is; without
+	 * `reserve()` that transaction runs in `transaction()`, at the server's
+	 * default level. SQLite never calls it.
+	 */
 	reserve?(): Promise<SqlSessionStorageReservedConnection>;
 	/**
 	 * `Bun.SQL` exposes the parsed connection options here. We only consult
@@ -210,7 +230,7 @@ interface DialectQueries {
 	backfillByteLen: string;
 	/** Column names of the table named `@table`; none when it does not exist. */
 	columns: Statement;
-	/** Warm the synchronous index from session rows only, never content. */
+	/** Warm the synchronous index from session rows only: path, size and time, never content or title. */
 	loadIndex: string;
 	/**
 	 * One append: grow the session row's `byte_len` (taking its row lock), then
@@ -304,24 +324,39 @@ interface DialectQueries {
 	renameRow: Statement;
 	renameParts: Statement;
 	exists: Statement;
-	/** Update indexed title metadata without touching the content. */
+	/**
+	 * Update indexed title metadata without touching the content; answers the row it updated (MySQL:
+	 * `affectedRows`, which counts 0 for a matched row the update left as it was).
+	 */
 	updateTitle: Statement;
-	/** The session row's content and every part, in one statement so they come from one snapshot. */
+	/**
+	 * The session row's title columns and `mtime_ms`: on MySQL, whether a
+	 * title update that changed no row finds there every value it set.
+	 */
+	titleRow: Statement;
+	/**
+	 * The session row's content and title columns and every part, in one
+	 * statement so they come from one snapshot.
+	 */
 	readFull: Statement;
-	/** Bounded head and tail bytes from the session row and the parts covering each window. */
+	/** Bounded head and tail bytes from the session row and the parts covering each window, and the row's title columns. */
 	readSlices: Statement;
-	/** The session's size and its bytes from an offset: the session row's and those of the parts covering the window. */
+	/**
+	 * The session's size, its title columns and its bytes from an offset: the
+	 * session row's and those of the parts covering the window, the untitled
+	 * or the titled one as the row's title time picks.
+	 */
 	readFrom: Statement;
 	/**
-	 * The session's size, the byte length of the row's own content and its bytes
-	 * from `@offset` on, and the part the read starts at: its start
-	 * (`first_part`, -1 when there is none) and its row identity (`first_id`,
-	 * see {@link partRowids}; null on MySQL, which has none). That part is the
-	 * last one starting at or before `@offset`, or, for a read from inside the
-	 * row's own content, the first one. On MySQL also the session's last part,
-	 * the last one starting before the size: its start (`tail_part`) and the
-	 * SHA-256 in hex of its start in decimal, ":" and its bytes
-	 * (`tail_digest`), both null when there is none.
+	 * The session's size and title columns, the byte length of the row's own
+	 * content and its bytes from `@offset` on, and the part the read starts
+	 * at: its start (`first_part`, -1 when there is none) and its row identity
+	 * (`first_id`, see {@link partRowids}; null on MySQL, which has none).
+	 * That part is the last one starting at or before `@offset`, or, for a
+	 * read from inside the row's own content, the first one. On MySQL also the
+	 * session's last part, the last one starting before the size: its start
+	 * (`tail_part`) and the SHA-256 in hex of its start in decimal, ":" and
+	 * its bytes (`tail_digest`), both null when there is none.
 	 */
 	readChunksStart: Statement;
 	/**
@@ -583,6 +618,13 @@ interface IndexRow {
 	path: string;
 	byte_len: number | bigint | string | null;
 	mtime_ms: number | bigint | string;
+}
+
+/**
+ * The title metadata columns of the session row a read takes them from, in
+ * the statement that reads its bytes; null on a part's row.
+ */
+interface TitleColumns {
 	title?: string | null;
 	title_source?: string | null;
 	title_updated_at?: string | null;
@@ -606,23 +648,28 @@ interface ReadOnlySettingsRow {
 	reset_val: string;
 }
 
-/** `readFull` row: kind 0 is the session row's own content, kind 1 a part. */
-interface ContentRow {
+/** `titleRow` row: the session row's title columns and time. */
+interface TitleRow extends TitleColumns {
+	mtime_ms: number | bigint | string;
+}
+
+/** `readFull` row: kind 0 is the session row's own content, with its title, kind 1 a part. */
+interface ContentRow extends TitleColumns {
 	kind: number | string;
 	start_offset: number | bigint | string;
 	content: string;
 }
 
-/** `readSlices` row: kind 0 is the session row, kind 1 a part in the head window, kind 2 a part in the tail window. */
-interface SliceRow {
+/** `readSlices` row: kind 0 is the session row, with its title, kind 1 a part in the head window, kind 2 a part in the tail window. */
+interface SliceRow extends TitleColumns {
 	kind: number | string;
 	start_offset: number | bigint | string;
 	head: Uint8Array | null;
 	tail: Uint8Array | null;
 }
 
-/** `readFrom` row: kind 0 is the session row (with its size), kind 1 a part covering the window. */
-interface ReadFromRow {
+/** `readFrom` row: kind 0 is the session row (with its size and title), kind 1 a part covering the window. */
+interface ReadFromRow extends TitleColumns {
 	kind: number | string;
 	start_offset: number | bigint | string;
 	byte_len: number | bigint | string | null;
@@ -634,9 +681,10 @@ interface ReadFromRow {
  * `first_part` the start of the part the read starts at, -1 when there is none,
  * and `first_id` that part's row identity (a rowid on SQLite, as text past
  * 2^53, which a JavaScript number does not hold exactly; `xmin` as text on
- * PostgreSQL), null on MySQL or when there is no such part.
+ * PostgreSQL), null on MySQL or when there is no such part; the title
+ * columns are the row's.
  */
-interface ChunksStartRow {
+interface ChunksStartRow extends TitleColumns {
 	byte_len: number | bigint | string | null;
 	content_len: number | bigint | string;
 	head: Uint8Array | null;
@@ -687,6 +735,14 @@ interface ChunksPass {
 	 */
 	mark?: string;
 	/**
+	 * MySQL, a read from inside the title slot (see `SqlSessionStorageBackend.readChunks`), while its
+	 * snapshot transaction is open: that transaction, whose snapshot every statement of the pass reads.
+	 * The check at the read's end runs after it ended, on the client.
+	 */
+	snapshot?: SqlSessionStorageTransaction;
+	/** The title metadata the first query read with the size: what the read's start record gives. */
+	title?: SessionTitleUpdate;
+	/**
 	 * MySQL: the session's last part as the first query saw it, its start and
 	 * its {@link partDigest}, and whether the pass fetched it.
 	 */
@@ -697,7 +753,10 @@ interface ChunksPass {
 	first: number;
 	/** The end of the last part the pass read. */
 	next: number;
-	/** The queries whose bytes the pass yielded: the first one's head, and each page. */
+	/**
+	 * The queries whose bytes, or title, the pass yielded: the first one's head,
+	 * or its title for a read from inside the title slot, and each page.
+	 */
 	sources: number;
 }
 
@@ -1029,11 +1088,38 @@ function pgErrorCode(error: unknown): string | undefined {
 	return typeof code === "string" ? code : undefined;
 }
 const utf8Decoder = new TextDecoder("utf-8");
+/** A read from an offset: a U+FEFF there is the text's own character, not a byte order mark. */
+const utf8DecoderKeepingBom = new TextDecoder("utf-8", { ignoreBOM: true });
 /**
  * Most bytes one `readFrom` piece asks for: PostgreSQL's substr takes integer
  * lengths, and no stored value reaches it (a value is at most 1 GB there).
  */
 const MAX_PIECE_BYTES = 0x7fff_ffff;
+
+/** What `readFrom` binds for one window: see {@link readFromBounds}. */
+interface ReadFromBounds {
+	offset: number;
+	end: number;
+	take: number;
+	row_from: number;
+}
+
+/**
+ * The bounds `readFrom` binds for a window from byte `offset` of at most
+ * `maxBytes` bytes (to the end without them), both whole numbers, the
+ * offset signed: `take`, the bytes each piece reads and the window holds;
+ * `end`, at or past which no part is read; and `row_from`, the session row's
+ * 1-based position of `offset`, clamped where the row cannot reach.
+ */
+function readFromBounds(offset: number, maxBytes: number | undefined): ReadFromBounds {
+	const take = Math.min(maxBytes ?? MAX_PIECE_BYTES, MAX_PIECE_BYTES);
+	return {
+		offset,
+		end: maxBytes === undefined ? Number.MAX_SAFE_INTEGER : Math.min(offset + take, Number.MAX_SAFE_INTEGER),
+		take,
+		row_from: Math.min(offset, MAX_PIECE_BYTES - 1) + 1,
+	};
+}
 
 /** Tail of one SQLite database's call queue; see {@link sqliteQueue}. */
 interface SqliteQueue {
@@ -1199,6 +1285,31 @@ function run(
 			return value;
 		}),
 	);
+}
+
+/**
+ * The level of a MySQL chunked read's snapshot transaction (see
+ * `SqlSessionStorageBackend.#inReadSnapshot`), sent on its reserved connection
+ * right before `START TRANSACTION`. Without `SESSION` or `GLOBAL` it applies
+ * to the next transaction on that connection alone; MySQL and MariaDB refuse
+ * it inside a transaction, so no transaction `transaction()` opens can set it.
+ */
+const MYSQL_SNAPSHOT_LEVEL = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ";
+
+/**
+ * End a MySQL read's snapshot transaction on `connection` and give the
+ * connection back: `COMMIT` (the read wrote nothing), then `release()`. A
+ * connection whose `COMMIT` fails is closed instead, so no caller gets it
+ * with the transaction open, and the error thrown.
+ */
+async function endReadSnapshot(connection: SqlSessionStorageReservedConnection): Promise<void> {
+	try {
+		await connection.unsafe("COMMIT");
+	} catch (err) {
+		await connection.close();
+		throw err;
+	}
+	await connection.release();
 }
 
 /**
@@ -1617,6 +1728,15 @@ function buildQueries(
 				sql(`DELETE FROM ${table} WHERE ${startsWith("path", "@dir")}`),
 			],
 		})[adapter];
+	// `readFrom` binds two windows: `@offset`, `@end`, `@take` and `@row_from` for a session without a title time,
+	// from the caller's offset, and `@titled_*` for a titled one, the window its title slot needs. The session row's
+	// title time picks one, in the statement that reads the bytes, by its byte length: a title time is one when it
+	// holds a byte, as `rowTitle` takes it. (MySQL and MariaDB compare `' '` equal to `''` under the table's
+	// collation, so a comparison with `''` would take a space for no title time.)
+	const titleTimeBytes = byteLengthOf("title_updated_at");
+	const untitledSession = `coalesce((SELECT ${titleTimeBytes} FROM ${table} WHERE path = @path), 0) = 0`;
+	const windowBound = (name: string, cast: (expr: string) => string): string =>
+		`CASE WHEN ${untitledSession} THEN ${cast(`@${name}`)} ELSE ${cast(`@titled_${name}`)} END`;
 
 	return {
 		createTable: mysql
@@ -1676,7 +1796,7 @@ function buildQueries(
 				sqlite: "SELECT name AS column_name FROM pragma_table_info(@table)",
 			}[adapter],
 		),
-		loadIndex: `SELECT path, mtime_ms, byte_len, title, title_source, title_updated_at FROM ${table}`,
+		loadIndex: `SELECT path, mtime_ms, byte_len FROM ${table}`,
 		append:
 			adapter === "postgres"
 				? [
@@ -1740,11 +1860,13 @@ function buildQueries(
 		exists: sql(`SELECT path FROM ${table} WHERE path = @path`),
 		updateTitle: sql(
 			`UPDATE ${table} SET title = @title, title_source = @title_source, title_updated_at = @title_updated_at, ` +
-				"mtime_ms = @mtime WHERE path = @path",
+				`mtime_ms = @mtime WHERE path = @path${mysql ? "" : " RETURNING path"}`,
 		),
+		titleRow: sql(`SELECT title, title_source, title_updated_at, mtime_ms FROM ${table} WHERE path = @path`),
 		readFull: sql(
-			`SELECT 0 AS kind, 0 AS start_offset, content FROM ${table} WHERE path = @path ` +
-				`UNION ALL SELECT 1, start_offset, content FROM ${parts} WHERE path = @path`,
+			`SELECT 0 AS kind, 0 AS start_offset, content, title, title_source, title_updated_at FROM ${table} ` +
+				`WHERE path = @path UNION ALL SELECT 1, start_offset, content, NULL, NULL, NULL FROM ${parts} ` +
+				"WHERE path = @path",
 		),
 		// The session row holds bytes [0, length(content)), its parts the rest.
 		// A head part starts before `@prefix`; the tail starts in the last part
@@ -1755,32 +1877,36 @@ function buildQueries(
 				`CASE WHEN @prefix > 0 THEN substr(${contentBytes}, 1, @prefix) ELSE ${emptyBytes} END AS head, ` +
 				`CASE WHEN @suffix > 0 AND byte_len - @suffix < ${contentByteLength} ` +
 				`THEN substr(${contentBytes}, ${position(`${greatest}(0, byte_len - @suffix) + 1`)}) ` +
-				`ELSE ${emptyBytes} END AS tail FROM ${table} WHERE path = @path ` +
-				`UNION ALL SELECT 1, start_offset, substr(${contentBytes}, 1, ${position("@prefix - start_offset")}), NULL ` +
-				`FROM ${parts} WHERE path = @path AND start_offset < @prefix ` +
+				`ELSE ${emptyBytes} END AS tail, title, title_source, title_updated_at FROM ${table} WHERE path = @path ` +
+				`UNION ALL SELECT 1, start_offset, substr(${contentBytes}, 1, ${position("@prefix - start_offset")}), NULL, ` +
+				`NULL, NULL, NULL FROM ${parts} WHERE path = @path AND start_offset < @prefix ` +
 				`UNION ALL SELECT 2, start_offset, NULL, ` +
-				`substr(${contentBytes}, ${position(`${greatest}(0, ${tailStart} - start_offset) + 1`)}) ` +
+				`substr(${contentBytes}, ${position(`${greatest}(0, ${tailStart} - start_offset) + 1`)}), NULL, NULL, NULL ` +
 				`FROM ${parts} WHERE @suffix > 0 AND path = @path AND start_offset >= (` +
 				`SELECT coalesce(max(start_offset), -1) FROM ${parts} WHERE path = @path AND start_offset <= ${tailStart})`,
 		),
 		// The session row holds bytes [0, length(content)), its parts the rest. The
-		// parts read are those that end after `@offset` and start before `@end`,
-		// from the last one starting at or before `@offset` (every part when none
-		// does, i.e. the window starts in the row's own content). Each piece is
-		// at most `@take` bytes from where the window enters it; `@row_from` is
-		// the 1-based row position `@offset + 1`, clamped where the row cannot reach.
+		// parts read are those that end after the window's offset and start before
+		// its end, from the last one starting at or before the offset (every part
+		// when none does, i.e. the window starts in the row's own content). Each
+		// piece is at most the window's take from where the window enters it; its
+		// row position is the 1-based `offset + 1`, clamped where the row cannot
+		// reach. Each is the untitled or the titled window's, as the session row's
+		// title time picks.
 		readFrom: sql(
-			`SELECT 0 AS kind, 0 AS start_offset, byte_len, ` +
-				`CASE WHEN ${bigint("@offset")} < ${contentByteLength} ` +
-				`THEN substr(${contentBytes}, ${position("@row_from")}, ${position("@take")}) ` +
-				`ELSE ${emptyBytes} END AS bytes FROM ${table} WHERE path = @path ` +
+			`SELECT 0 AS kind, 0 AS start_offset, byte_len, CASE WHEN coalesce(${titleTimeBytes}, 0) = 0 ` +
+				`THEN CASE WHEN ${bigint("@offset")} < ${contentByteLength} ` +
+				`THEN substr(${contentBytes}, ${position("@row_from")}, ${position("@take")}) ELSE ${emptyBytes} END ` +
+				`ELSE CASE WHEN ${bigint("@titled_offset")} < ${contentByteLength} ` +
+				`THEN substr(${contentBytes}, ${position("@titled_row_from")}, ${position("@titled_take")}) ` +
+				`ELSE ${emptyBytes} END END AS bytes, title, title_source, title_updated_at FROM ${table} WHERE path = @path ` +
 				`UNION ALL SELECT 1, start_offset, NULL, ` +
-				`substr(${contentBytes}, ${position(`${greatest}(0, ${bigint("@offset")} - start_offset) + 1`)}, ` +
-				`${position("@take")}) ` +
-				`FROM ${parts} WHERE path = @path AND start_offset < ${bigint("@end")} ` +
-				`AND start_offset + ${contentByteLength} > ${bigint("@offset")} AND start_offset >= (` +
+				`substr(${contentBytes}, ${position(`${greatest}(0, ${windowBound("offset", bigint)} - start_offset) + 1`)}, ` +
+				`${windowBound("take", position)}), NULL, NULL, NULL ` +
+				`FROM ${parts} WHERE path = @path AND start_offset < ${windowBound("end", bigint)} ` +
+				`AND start_offset + ${contentByteLength} > ${windowBound("offset", bigint)} AND start_offset >= (` +
 				`SELECT coalesce(max(start_offset), -1) FROM ${parts} WHERE path = @path ` +
-				`AND start_offset <= ${bigint("@offset")})`,
+				`AND start_offset <= ${windowBound("offset", bigint)})`,
 		),
 		// Only the row's own bytes from `@offset` on (`@row_from` is the 1-based
 		// `@offset + 1`, clamped as in readFrom), so a read from inside the content
@@ -1789,7 +1915,7 @@ function buildQueries(
 		// when `@offset` is inside the row's own content, the one starting where
 		// that content ends.
 		readChunksStart: sql(
-			`SELECT byte_len, ${contentByteLength} AS content_len, ` +
+			`SELECT byte_len, ${contentByteLength} AS content_len, title, title_source, title_updated_at, ` +
 				`CASE WHEN ${bigint("@offset")} < ${contentByteLength} ` +
 				`THEN substr(${contentBytes}, ${position("@row_from")}) ELSE ${emptyBytes} END AS head, ` +
 				`(SELECT coalesce(max(p.start_offset), -1) ${startPart}) AS first_part, ` +
@@ -2097,8 +2223,15 @@ function rowNumber(value: number | bigint | string): number {
 	if (typeof value === "bigint") return Number(value);
 	return Number.parseInt(value, 10);
 }
-function rowTitleSource(value: string | null | undefined): SessionTitleUpdate["source"] | undefined {
-	return value === "auto" || value === "user" ? value : undefined;
+/**
+ * The title metadata a session row's title columns hold: `undefined` when no
+ * title update or titled full write set its time (`title_updated_at`), as on a
+ * row from before the columns existed, which keeps the title slot it stores.
+ */
+function rowTitle(row: TitleColumns): SessionTitleUpdate | undefined {
+	if (!row.title_updated_at) return undefined;
+	const source = row.title_source === "auto" || row.title_source === "user" ? row.title_source : undefined;
+	return { title: row.title ?? undefined, source, updatedAt: row.title_updated_at };
 }
 function isDuplicateColumnError(error: unknown): boolean {
 	const message = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
@@ -2821,7 +2954,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	readonly #holder = randomBytes(16).toString("hex");
 	/** The sessions this store claimed, by session id. */
 	readonly #leases = new Map<string, LeaseClaim>();
-	/** The claim each claimed path is written under. */
+	/**
+	 * The claim each claimed path is written under. A path its claim no longer holds leaves at once while other
+	 * references to the claim remain; the claim's last release removes the rest once its queued writes settle.
+	 */
 	readonly #leasedPaths = new Map<string, LeaseClaim>();
 	/** Claim releases in flight, by session id; a new claim of the id waits for its release. */
 	readonly #releases = new Map<string, Promise<void>>();
@@ -3157,11 +3293,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * Drop one reference to `claim`, made at `file`. The last one waits until
-	 * `settle` reports this store's queued writes under the claim settled,
-	 * then deletes the lease row this store holds (or releases the SQLite
-	 * lock), unless a new claim revived it meanwhile; `drain()` waits for
-	 * that delete, so a clean exit frees the session at once.
+	 * Drop one reference to `claim`, made at `file`. Where other references
+	 * to the claim remain and this was the last one made at `file`, the path
+	 * leaves the claim at once: a write still queued there is fenced by the
+	 * session its name belongs to (see {@link sessionLeaseId}), which for a
+	 * subagent transcript under the session's artifacts directory is this
+	 * same claim. The last reference waits until `settle` reports this
+	 * store's queued writes under the claim settled, then deletes the lease
+	 * row this store holds (or releases the SQLite lock), unless a new claim
+	 * revived it meanwhile; `drain()` waits for that delete, so a clean exit
+	 * frees the session at once.
 	 *
 	 * The release callback itself never waits. `SessionManager.close()` gives
 	 * its claim up before it drains, so writes are still queued, and some in
@@ -3182,7 +3323,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			claim.paths.delete(file);
 			claim.headers.delete(file);
 		}
-		if (--claim.refs > 0) return;
+		if (--claim.refs > 0) {
+			if (count <= 0 && this.#leasedPaths.get(file) === claim) this.#leasedPaths.delete(file);
+			return;
+		}
 		const { sessionId } = claim;
 		const previous = this.#releases.get(sessionId) ?? Promise.resolve();
 		const released = previous
@@ -3701,19 +3845,24 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (postgres) await transaction.unsafe("SET LOCAL lock_timeout TO DEFAULT");
 	}
 
-	/** After a move: the claim `src` was written under now covers `dst`. */
+	/**
+	 * After a move: the claim that holds `src` now covers `dst`. A path its
+	 * claim no longer holds (released, its claim's last release settling)
+	 * leaves the claim instead, and `dst` is left under no claim of this store's.
+	 */
 	#moveLease(src: string, dst: string): void {
 		const from = path.resolve(src);
 		const to = path.resolve(dst);
 		const claim = this.#leasedPaths.get(from);
 		if (!claim) return;
-		const count = claim.paths.get(from) ?? 1;
+		this.#leasedPaths.delete(from);
+		const count = claim.paths.get(from);
+		if (count === undefined) return;
 		const header = claim.headers.get(from);
 		claim.paths.delete(from);
 		claim.headers.delete(from);
 		claim.paths.set(to, (claim.paths.get(to) ?? 0) + count);
 		if (header !== undefined) claim.headers.set(to, header);
-		this.#leasedPaths.delete(from);
 		this.#leasedPaths.set(to, claim);
 	}
 
@@ -4330,31 +4479,28 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const rows = (await this.#exclusive(() => this.#readOne("loadIndex", this.#q.loadIndex))) as IndexRow[];
 		return rows.map(row => {
 			if (row.byte_len === null) throw this.#unmeasured(row.path);
-			return {
-				path: row.path,
-				size: rowNumber(row.byte_len),
-				mtimeMs: rowNumber(row.mtime_ms),
-				title: row.title ?? undefined,
-				titleSource: rowTitleSource(row.title_source),
-				titleUpdatedAt: row.title_updated_at ?? undefined,
-			};
+			return { path: row.path, size: rowNumber(row.byte_len), mtimeMs: rowNumber(row.mtime_ms) };
 		});
 	}
 
-	async readFull(path: string): Promise<string | null> {
+	async readFull(path: string): Promise<SessionStorageFullRead | null> {
 		const rows = (await this.#exclusive(() => this.#readOne("readFull", this.#q.readFull, { path }))) as ContentRow[];
-		let head: string | undefined;
+		let session: ContentRow | undefined;
 		const parts: Array<{ offset: number; content: string }> = [];
 		for (const row of rows) {
-			if (rowNumber(row.kind) === 0) head = row.content;
+			if (rowNumber(row.kind) === 0) session = row;
 			else parts.push({ offset: rowNumber(row.start_offset), content: row.content });
 		}
-		if (head === undefined) return null;
+		if (session === undefined) return null;
 		parts.sort((a, b) => a.offset - b.offset);
-		return head + parts.map(part => part.content).join("");
+		return { text: session.content + parts.map(part => part.content).join(""), title: rowTitle(session) };
 	}
 
-	async readSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]> {
+	async readSlices(
+		path: string,
+		prefixBytes: number,
+		suffixBytes: number,
+	): Promise<[prefix: string, suffix: string, title: SessionStorageReadTitle]> {
 		const rows = (await this.#exclusive(() =>
 			this.#readOne("readSlices", this.#q.readSlices, { path, prefix: prefixBytes, suffix: suffixBytes }),
 		)) as SliceRow[];
@@ -4370,26 +4516,31 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (!session) throw enoent(path);
 		return [
 			utf8Decoder.decode(joinSliceBytes(session.head, headParts)),
-			utf8Decoder.decode(joinSliceBytes(session.tail, tailParts)),
+			utf8DecoderKeepingBom.decode(joinSliceBytes(session.tail, tailParts)),
+			rowTitle(session),
 		];
 	}
 
-	async readFrom(path: string, offset: number, maxBytes?: number): Promise<{ text: string; size: number } | null> {
-		const take = Math.min(
-			maxBytes === undefined ? MAX_PIECE_BYTES : Math.max(0, Math.trunc(maxBytes)),
-			MAX_PIECE_BYTES,
-		);
+	async readFrom(
+		path: string,
+		offset: number,
+		maxBytes: number | undefined,
+		titled: SessionStorageStoredWindow,
+	): Promise<SessionStorageWindowRead | null> {
+		const untitledBounds = readFromBounds(offset, maxBytes);
+		const titledBounds = readFromBounds(titled.start, titled.maxBytes);
 		const rows = (await this.#exclusive(() =>
 			this.#readOne("readFrom", this.#q.readFrom, {
 				path,
-				offset,
-				end: maxBytes === undefined ? Number.MAX_SAFE_INTEGER : Math.min(offset + take, Number.MAX_SAFE_INTEGER),
-				take,
-				row_from: Math.min(offset, MAX_PIECE_BYTES - 1) + 1,
+				...untitledBounds,
+				titled_offset: titledBounds.offset,
+				titled_end: titledBounds.end,
+				titled_take: titledBounds.take,
+				titled_row_from: titledBounds.row_from,
 			}),
 		)) as ReadFromRow[];
 		let size: number | undefined;
-		let head: Uint8Array | null = null;
+		let session: ReadFromRow | undefined;
 		const pieces: Array<{ offset: number; bytes: Uint8Array | null }> = [];
 		for (const row of rows) {
 			if (rowNumber(row.kind) !== 0) {
@@ -4398,24 +4549,29 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			}
 			if (row.byte_len === null) throw this.#unmeasured(path);
 			size = rowNumber(row.byte_len);
-			head = row.bytes;
+			session = row;
 		}
-		if (size === undefined) return null;
-		const bytes = joinSliceBytes(head, pieces);
+		if (size === undefined || session === undefined) return null;
+		const bytes = joinSliceBytes(session.bytes, pieces);
+		// The statement read the window the row's title time picked: the one its title picks here.
+		const title = rowTitle(session);
+		const bounds = title ? titledBounds : untitledBounds;
 		// Each piece is capped on its own; the window is capped as a whole.
-		return { text: utf8Decoder.decode(maxBytes === undefined ? bytes : bytes.subarray(0, take)), size };
+		const capped = (title ? titled.maxBytes : maxBytes) !== undefined;
+		return { bytes: capped ? bytes.subarray(0, bounds.take) : bytes, size, title };
 	}
 
 	/**
-	 * The stored bytes from `fromByte`: the row's own content from there when
-	 * it holds any, then the parts in `start_offset` order, one page per query:
-	 * the parts that start within the page's span of where the read is, each
-	 * part a chunk of its own. The first page spans
-	 * {@link FIRST_PAGE_SPAN_BYTES} from `fromByte` and each next one twice the
-	 * last, up to {@link PAGE_SPAN_BYTES}, so a reader that stops early fetches
-	 * little past where it stopped. The read stops at the size its first query
-	 * saw, so an append made meanwhile, which only adds parts past it, is left
-	 * out.
+	 * The read's start record, with the title metadata its first query reads
+	 * with the session's size, then the stored bytes from `fromByte`: the row's
+	 * own content from there when it holds any, then the parts in
+	 * `start_offset` order, one page per query: the parts that start within
+	 * the page's span of where the read is, each part a chunk of its own. The
+	 * first page spans {@link FIRST_PAGE_SPAN_BYTES} from `fromByte` and each
+	 * next one twice the last, up to {@link PAGE_SPAN_BYTES}, so a reader that
+	 * stops early fetches little past where it stopped. The read stops at the
+	 * size its first query saw, so an append made meanwhile, which only adds
+	 * parts past it, is left out.
 	 *
 	 * A full write or a delete replaces every part of the session, the one the
 	 * read starts at included. So on PostgreSQL and SQLite the query of each
@@ -4480,15 +4636,28 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * session on the server (a probe of a 256 MiB session took 5,723 ms instead
 	 * of 49 ms on MySQL 8.4). PostgreSQL and SQLite see it by row identity.
 	 *
-	 * Both end checks run once the bytes the read yielded come from more than
-	 * one query (the first query's head and a page, or two pages): when the
-	 * read ends, and also when its consumer closes it before that (a `break`
-	 * out of its loop, which resumes the read at its `yield` to return). A
-	 * closed read rejects its `return()` with the conflict, so the consumer's
-	 * loop throws it. Bytes from one query alone come from one snapshot and
-	 * need no check.
+	 * Both end checks run once what the read gives comes from more than one
+	 * query (the first query's head and a page, or two pages): when the read
+	 * ends, and also when its consumer closes it before that (a `break` out of
+	 * its loop, which resumes the read at its `yield` to return). A closed read
+	 * rejects its `return()` with the conflict, so the consumer's loop throws
+	 * it. Bytes from one query alone come from one snapshot and need no check.
+	 *
+	 * A read from inside the title slot (before {@link SESSION_TITLE_SLOT_BYTES})
+	 * gives its title too, which its storage lays over those bytes, so it must
+	 * give one snapshot's title with them. On PostgreSQL the page checks see
+	 * every rewrite since the first query. On SQLite the first query of such a
+	 * read of a titled session counts as a query of what it gives, so the
+	 * check at its end also runs for one page alone, and a check pass must
+	 * find the same title. On MySQL, whose checks miss a rewrite that keeps
+	 * the part boundaries and the last part, such a read runs in one
+	 * transaction of its own at REPEATABLE READ, whatever the server's
+	 * default level ({@link #inReadSnapshot}), so every statement of it reads
+	 * the snapshot its first one fixed; it ends with the read, and the digest
+	 * check at the read's end runs after it, outside the snapshot, so a
+	 * rewrite made during the read still fails the read.
 	 */
-	async *readChunks(path: string, fromByte: number): AsyncGenerator<Uint8Array> {
+	async *readChunks(path: string, fromByte: number): AsyncGenerator<SessionStorageChunk> {
 		const digestQuery = this.#q.readChunksDigest;
 		const pass: ChunksPass = {
 			digest: digestQuery ? Buffer.alloc(CHUNKS_DIGEST_BYTES) : undefined,
@@ -4501,25 +4670,26 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		};
 		let failed = false;
 		try {
-			yield* this.#readPass(path, fromByte, pass);
+			if (this.#adapter === "mysql" && fromByte < SESSION_TITLE_SLOT_BYTES) {
+				yield* this.#inReadSnapshot(snapshot => this.#readChunksIn(path, fromByte, pass, snapshot));
+			} else {
+				yield* this.#readChunksIn(path, fromByte, pass, undefined);
+			}
 		} catch (err) {
 			failed = true;
 			throw err;
 		} finally {
-			// At the read's end, or where its consumer closed it, unless it is failing already.
+			// At the read's end, or where its consumer closed it, unless it is failing already; after the read's
+			// snapshot transaction ended, when it has one (MySQL), so the check reads what the database holds now.
 			if (!failed && pass.sources > 1) {
 				if (digestQuery && pass.digest) {
-					await this.#confirmChunksDigest(
+					await this.#confirmChunksDigest(path, pass.digest, digestQuery, {
 						path,
-						{ query: digestQuery, digest: pass.digest },
-						{
-							path,
-							offset: fromByte,
-							row_from: Math.min(fromByte, MAX_PIECE_BYTES - 1) + 1,
-							first: pass.first,
-							end: pass.next,
-						},
-					);
+						offset: fromByte,
+						row_from: Math.min(fromByte, MAX_PIECE_BYTES - 1) + 1,
+						first: pass.first,
+						end: pass.next,
+					});
 				} else if (pass.mark !== undefined) {
 					await this.#confirmChunks(path, fromByte, pass);
 				}
@@ -4528,22 +4698,160 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * One pass of {@link readChunks} over `path` from `fromByte`, with the
-	 * checks of every page, recording in `pass` what the checks at the read's
-	 * end compare. It ends at the size its first query saw; with `length` (the
-	 * SQLite end check), after `length` bytes, or where the session ends when
-	 * that is sooner.
+	 * The start record and the bytes of {@link readChunks}, recorded in `pass`;
+	 * its statements in `snapshot` while it has one (MySQL).
 	 */
-	async *#readPass(path: string, fromByte: number, pass: ChunksPass, length?: number): AsyncGenerator<Uint8Array> {
+	async *#readChunksIn(
+		path: string,
+		fromByte: number,
+		pass: ChunksPass,
+		snapshot: SqlSessionStorageTransaction | undefined,
+	): AsyncGenerator<SessionStorageChunk> {
+		pass.snapshot = snapshot;
+		try {
+			const start = await this.#startPass(path, fromByte, pass);
+			yield { title: pass.title };
+			yield* this.#passBytes(path, fromByte, pass, start);
+		} finally {
+			// The snapshot transaction ends right after this; nothing at the read's end runs in it.
+			pass.snapshot = undefined;
+		}
+	}
+
+	/**
+	 * MySQL: what `read` yields, its statements run in one transaction at
+	 * REPEATABLE READ, whose first consistent read fixes the snapshot every
+	 * later one reads. The level is set for that transaction alone, on a
+	 * connection `reserve()` gives the read ({@link MYSQL_SNAPSHOT_LEVEL}, then
+	 * `START TRANSACTION`): a server or a session whose default is READ
+	 * COMMITTED would give each statement a snapshot of its own, and the
+	 * connection's own level stays as it was. The transaction ends with
+	 * `COMMIT` (it wrote nothing), and the connection goes back, when the read
+	 * ends, fails, or its consumer closes it; it holds no lock. A connection
+	 * on which the opening or the `COMMIT` fails is closed, so no caller gets
+	 * it with that level pending or the transaction open. A client without
+	 * `reserve()` runs the transaction in `transaction()`, at the server's
+	 * default level ({@link #inClientTransaction}).
+	 *
+	 * The snapshot gives the read its title and its bytes from one version of
+	 * the session, but a read inside it sees no rewrite that another store
+	 * commits meanwhile: its page checks read the snapshot too. So
+	 * {@link readChunks} runs the digest check at the read's end after this
+	 * transaction ended and the connection went back, on the client: it
+	 * compares what the read yielded with what the database holds then, and a
+	 * rewrite made during the read fails the read with
+	 * {@link SessionReadConflictError}, as it fails a read outside a snapshot.
+	 * The check runs for the same reads as outside one: those whose bytes come
+	 * from more than one query. A read whose bytes come from one query skips
+	 * it there because one query reads one version; in the snapshot every
+	 * query reads one version, the title's too, so such a read skips it here
+	 * as well. The title check stays as it is: a SQLite check pass still
+	 * compares its title with the read's ({@link #confirmChunks}), and here the
+	 * title comes with the size from the snapshot's first statement while the
+	 * end check compares bytes alone. Run on a second connection while this
+	 * one is still held, the check would make a read hold two connections at
+	 * once; with the CLI's pool of two, two reads could each hold one and wait
+	 * for ever for the other's.
+	 */
+	async *#inReadSnapshot(
+		read: (snapshot: SqlSessionStorageTransaction) => AsyncGenerator<SessionStorageChunk>,
+	): AsyncGenerator<SessionStorageChunk> {
+		const reserving = this.#client.reserve?.();
+		if (!reserving) {
+			yield* this.#inClientTransaction(read);
+			return;
+		}
+		const connection = await reserving;
+		try {
+			await connection.unsafe(MYSQL_SNAPSHOT_LEVEL);
+			await connection.unsafe("START TRANSACTION");
+		} catch (err) {
+			await connection.close();
+			throw err;
+		}
+		let failed = false;
+		try {
+			yield* read(connection);
+		} catch (err) {
+			failed = true;
+			// The read's own error is the one thrown, whatever the end of its transaction gives.
+			await endReadSnapshot(connection).catch(() => undefined);
+			throw err;
+		} finally {
+			if (!failed) await endReadSnapshot(connection);
+		}
+	}
+
+	/**
+	 * {@link #inReadSnapshot} on a client without `reserve()`: one
+	 * `transaction()`, open until the read ends, fails, or its consumer closes
+	 * it, at the server's default level.
+	 */
+	async *#inClientTransaction(
+		read: (snapshot: SqlSessionStorageTransaction) => AsyncGenerator<SessionStorageChunk>,
+	): AsyncGenerator<SessionStorageChunk> {
+		const opened = Promise.withResolvers<SqlSessionStorageTransaction>();
+		const ended = Promise.withResolvers<void>();
+		const transaction = this.#client.transaction(async snapshot => {
+			opened.resolve(snapshot);
+			await ended.promise;
+		});
+		// A transaction that fails before it opens fails the read; one that fails later fails it where it ends.
+		transaction.catch((err: unknown) => opened.reject(err));
+		const snapshot = await opened.promise;
+		try {
+			yield* read(snapshot);
+		} finally {
+			ended.resolve();
+			await transaction;
+		}
+	}
+
+	/**
+	 * A statement of a chunked read: in the read's snapshot transaction when it has one (MySQL), else on its own
+	 * as a `readChunks` read.
+	 */
+	#readChunksOne(pass: ChunksPass, query: Statement, values: StatementValues): Promise<SqlSessionStorageResult> {
+		return pass.snapshot ? run(pass.snapshot, query, values) : this.#readOne("readChunks", query, values);
+	}
+
+	/**
+	 * The first query of a pass of {@link readChunks} over `path` from
+	 * `fromByte`: its row, with the session's size, and the title it read,
+	 * recorded in `pass`.
+	 */
+	async #startPass(path: string, fromByte: number, pass: ChunksPass): Promise<{ row: ChunksStartRow; size: number }> {
 		const rowFrom = Math.min(fromByte, MAX_PIECE_BYTES - 1) + 1;
 		const [row] = (await this.#exclusive(async () => {
 			// The read's own pass on SQLite: its start mark, with no write of this client between it and the query.
 			if (pass.hash) pass.mark = await this.#sqliteMark(path);
-			return this.#readOne("readChunks", this.#q.readChunksStart, { path, offset: fromByte, row_from: rowFrom });
+			return this.#readChunksOne(pass, this.#q.readChunksStart, { path, offset: fromByte, row_from: rowFrom });
 		})) as ChunksStartRow[];
 		if (!row) throw enoent(path);
 		if (row.byte_len === null) throw this.#unmeasured(path);
-		const size = rowNumber(row.byte_len);
+		pass.title = rowTitle(row);
+		return { row, size: rowNumber(row.byte_len) };
+	}
+
+	/** A pass of {@link readChunks} without its start record: what the SQLite end check reads again. */
+	async *#readPass(path: string, fromByte: number, pass: ChunksPass, length: number): AsyncGenerator<Uint8Array> {
+		yield* this.#passBytes(path, fromByte, pass, await this.#startPass(path, fromByte, pass), length);
+	}
+
+	/**
+	 * The bytes of one pass of {@link readChunks} over `path` from `fromByte`,
+	 * after its first query (`start`), with the checks of every page,
+	 * recording in `pass` what the checks at the read's end compare. It ends
+	 * at the size its first query saw; with `length` (the SQLite end check),
+	 * after `length` bytes, or where the session ends when that is sooner.
+	 */
+	async *#passBytes(
+		path: string,
+		fromByte: number,
+		pass: ChunksPass,
+		{ row, size }: { row: ChunksStartRow; size: number },
+		length?: number,
+	): AsyncGenerator<Uint8Array> {
 		if (row.tail_digest && row.tail_part !== null && row.tail_part !== undefined) {
 			pass.tail = { start: rowNumber(row.tail_part), digest: Buffer.from(row.tail_digest, "hex"), fetched: false };
 		}
@@ -4555,20 +4863,23 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		let skip = Math.max(0, fromByte - pass.next);
 		// SQLite: the last part fetched, which the next page's query finds unchanged; none yet.
 		let last = this.#adapter === "sqlite" ? { last: -1, last_content: "" } : undefined;
-		if (row.head && row.head.byteLength > 0) {
-			if (pass.digest) addChunkDigest(pass.digest, partDigest(fromByte, row.head));
-			pass.sources++;
-			const head = row.head.subarray(0, Math.max(0, stop - fromByte));
-			pass.hash?.update(head);
-			pass.yielded += head.byteLength;
-			yield head;
+		const head = row.head && row.head.byteLength > 0 ? row.head : undefined;
+		// The first query gave the head, or, for a read whose storage lays the title over its bytes and that
+		// runs in no snapshot, the title: the end check pairs it with the pages, as a head.
+		if (head || (pass.title && fromByte < SESSION_TITLE_SLOT_BYTES && !pass.snapshot)) pass.sources++;
+		if (head) {
+			if (pass.digest) addChunkDigest(pass.digest, partDigest(fromByte, head));
+			const out = head.subarray(0, Math.max(0, stop - fromByte));
+			pass.hash?.update(out);
+			pass.yielded += out.byteLength;
+			yield out;
 		}
 		if (fromByte >= stop) return;
 		for (let span = FIRST_PAGE_SPAN_BYTES; pass.next < stop; span = Math.min(span * 2, PAGE_SPAN_BYTES)) {
 			// The first page starts at the part `fromByte` lies in, but spans from `fromByte` itself.
 			const end = Math.max(pass.next, fromByte) + span;
 			const parts = (await this.#exclusive(() =>
-				this.#readOne("readChunks", this.#q.readParts, { path, next: pass.next, end, ...anchor, ...last }),
+				this.#readChunksOne(pass, this.#q.readParts, { path, next: pass.next, end, ...anchor, ...last }),
 			)) as PartRow[];
 			if (parts.length === 0) throw new SessionReadConflictError(path);
 			pass.sources++;
@@ -4627,30 +4938,40 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/**
 	 * SQLite: fail with {@link SessionReadConflictError} unless the bytes a
 	 * chunked read yielded (`read`, from `fromByte`) are still stored there,
+	 * and, for a read from inside the title slot, with the title it gave,
 	 * when the database or this client's writes of `path` moved since the read
 	 * took `read.mark` (see {@link #sqliteMark}). A check pass then reads exactly
 	 * that range again, with the checks of every page, and must give as many
-	 * bytes with the same SHA-256, or the read is a conflict at once. A write
-	 * during that pass can make it read the same mix the read yielded, so when
-	 * the mark moved during it a second check pass must match too: a read end
-	 * runs at most two check passes.
+	 * bytes with the same SHA-256 (and that title), or the read is a conflict at
+	 * once. A write during that pass can make it read the same mix the read
+	 * yielded, so when the mark moved during it a second check pass must match
+	 * too: a read end runs at most two check passes.
 	 */
 	async #confirmChunks(path: string, fromByte: number, read: ChunksPass): Promise<void> {
 		const before = await this.#exclusive(() => this.#sqliteMark(path));
 		if (before === read.mark) return;
 		const yieldedHash = read.hash?.digest("hex");
+		const titled = fromByte < SESSION_TITLE_SLOT_BYTES;
 		const check = async (): Promise<void> => {
+			const checked: ChunksPass = { yielded: 0, first: 0, next: 0, sources: 0 };
 			let stored: { hash: string; bytes: number };
 			try {
-				stored = await digestStream(
-					this.#readPass(path, fromByte, { yielded: 0, first: 0, next: 0, sources: 0 }, read.yielded),
-				);
+				stored = await digestStream(this.#readPass(path, fromByte, checked, read.yielded));
 			} catch (err) {
 				// The session is gone: what the read yielded is no longer all there.
 				if (isEnoent(err)) throw new SessionReadConflictError(path);
 				throw err;
 			}
 			if (stored.bytes !== read.yielded || stored.hash !== yieldedHash) throw new SessionReadConflictError(path);
+			const { title } = checked;
+			if (
+				titled &&
+				(title?.title !== read.title?.title ||
+					title?.source !== read.title?.source ||
+					title?.updatedAt !== read.title?.updatedAt)
+			) {
+				throw new SessionReadConflictError(path);
+			}
 		};
 		await check();
 		// A write that made this pass read the read's mix again would have to do it once more to pass a second one.
@@ -4659,18 +4980,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/**
 	 * MySQL: fail with {@link SessionReadConflictError} unless the database
-	 * computes `check.digest`, the digest of what a chunked read yielded, over
-	 * what it holds now (`check.query`, `DialectQueries.readChunksDigest`).
+	 * computes `digest`, the digest of what a chunked read yielded, over what
+	 * it holds now (`query`, `DialectQueries.readChunksDigest`). It reads on
+	 * the client, never in a read's snapshot transaction (see
+	 * {@link #inReadSnapshot}).
 	 */
-	async #confirmChunksDigest(
-		path: string,
-		check: { query: Statement; digest: Buffer },
-		values: StatementValues,
-	): Promise<void> {
-		const [stored] = (await this.#exclusive(() =>
-			this.#readOne("readChunks", check.query, values),
-		)) as ChunksDigestRow[];
-		if (stored?.digest !== check.digest.toString("hex").toUpperCase()) throw new SessionReadConflictError(path);
+	async #confirmChunksDigest(path: string, digest: Buffer, query: Statement, values: StatementValues): Promise<void> {
+		const [stored] = (await this.#exclusive(() => this.#readOne("readChunks", query, values))) as ChunksDigestRow[];
+		if (stored?.digest !== digest.toString("hex").toUpperCase()) throw new SessionReadConflictError(path);
 	}
 
 	#unmeasured(path: string): Error {
@@ -4865,17 +5182,44 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 	}
 
+	/**
+	 * Rejects with `ENOENT`, writing nothing, when the table holds no row at
+	 * `path` as the update runs; on MySQL also when the update changes no row
+	 * and the row read after it does not hold every value the update set.
+	 */
 	async updateSessionTitle(path: string, title: SessionTitleUpdate, mtimeMs: number): Promise<void> {
 		const fences = this.#fencesOf([path]);
 		await this.#awaitClaims(fences);
+		const values = {
+			path,
+			title: title.title ?? null,
+			title_source: title.source ?? null,
+			title_updated_at: title.updatedAt,
+			mtime: mtimeMs,
+		};
 		await this.#fencedTransaction("updateSessionTitle", fences, async transaction => {
-			await run(transaction, this.#q.updateTitle, {
-				path,
-				title: title.title ?? null,
-				title_source: title.source ?? null,
-				title_updated_at: title.updatedAt,
-				mtime: mtimeMs,
-			});
+			const result = await run(transaction, this.#q.updateTitle, values);
+			if (this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1) return;
+			// MySQL reports `affectedRows: 0` both for no row and for a matched row the update left as it was (the
+			// same title, source, time and `mtime_ms`), so only a read tells them apart. A row the read finds may be
+			// one another client created after the update matched none (no gap lock holds that insert back at READ
+			// COMMITTED): only a row that holds every value the update set counts as stored. The fences read with
+			// locks, so at REPEATABLE READ this read is the transaction's first consistent read, taken after the
+			// update: it sees the row the update matched as committed, and the check holds at either level.
+			if (this.#adapter === "mysql") {
+				const [row] = (await run(transaction, this.#q.titleRow, { path })) as TitleRow[];
+				if (
+					row &&
+					row.title === values.title &&
+					row.title_source === values.title_source &&
+					row.title_updated_at === values.title_updated_at &&
+					rowNumber(row.mtime_ms) === mtimeMs
+				) {
+					return;
+				}
+			}
+			// The throw rolls the transaction back.
+			throw enoent(path);
 		});
 	}
 

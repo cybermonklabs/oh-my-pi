@@ -1,3 +1,4 @@
+import { BTW_HISTORY_DIR } from "./artifacts-dir-entries";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
@@ -5,7 +6,8 @@ import { type BtwHistoryRecord, type BtwHistoryTurn, getBtwLatestTurn } from "@o
 import { acquireFileLock, type FileLockHandle, isEnoent, logger, toError } from "@oh-my-pi/pi-utils";
 import type { SessionStoreMask } from "../secrets/session-store-mask";
 import { writeFileAtomically } from "../utils/atomic-file";
-import { maskBtwRecord } from "./session-entry-mask";
+import type { SideConversationNotices } from "./agent-session-types";
+import { maskBtwRecord, maskStoredData } from "./session-entry-mask";
 
 export {
 	type BtwHistoryRecord,
@@ -32,9 +34,30 @@ const recordSchema = type({
 	...turnFields,
 	id: "string > 0",
 	leafId: "string | null",
-	// `title` lives in the `entry-<id>.title` sidecar: older builds reject unknown record keys.
+	// `title` lives in the `entry-<id>.title` sidecar and the turns' notices in `entry-<id>.notices`: older builds
+	// reject unknown record keys.
 	"followUps?": turnSchema.array(),
 	"+": "reject",
+});
+
+const safeIntegerSchema = "0 <= number.integer <= 9007199254740991";
+/** {@link SideConversationNotices}: what a follow-up needs to replay each notice; other keys of a message are kept. */
+const noticesSchema = type({
+	promptDigest: "string",
+	baseLength: safeIntegerSchema,
+	"baseEntryId?": "string | null",
+	notices: type({
+		turn: safeIntegerSchema,
+		message: {
+			role: "'custom'",
+			customType: "string",
+			content: "string",
+			display: "boolean",
+			"details?": "unknown",
+			"attribution?": "'user' | 'agent'",
+			timestamp: "number",
+		},
+	}).array(),
 });
 
 function parseRecord(value: unknown): BtwHistoryRecord {
@@ -66,6 +89,14 @@ function recordFileName(id: string): string {
 /** Older builds only read `.json` names, so the title sidecar never breaks their history. */
 function titleFileName(id: string): string {
 	return `entry-${id}.title`;
+}
+
+/**
+ * The notices file of topic `id`: the {@link SideConversationNotices} its turns sent, as JSON. No `.json` suffix:
+ * older builds read every `.json` name as a record, and one that is not would fail their whole history.
+ */
+function noticesFileName(id: string): string {
+	return `entry-${id}.notices`;
 }
 
 interface StoredRecord {
@@ -103,8 +134,27 @@ async function readTitle(filePath: string): Promise<string | undefined> {
 	}
 }
 
+/**
+ * A missing or unreadable notices file only loses the notices' places: the topic's next follow-up tells what is due
+ * after its replayed turns, as a topic saved before the file existed does.
+ */
+async function readNotices(filePath: string): Promise<SideConversationNotices | undefined> {
+	try {
+		const stat = await fs.lstat(filePath);
+		if (!stat.isFile()) throw new Error("Expected a regular file");
+		const notices = noticesSchema(JSON.parse(await fs.readFile(filePath, "utf8")));
+		if (notices instanceof type.errors) throw new Error(notices.summary);
+		return notices;
+	} catch (error) {
+		if (!isEnoent(error)) {
+			logger.warn("Ignoring unreadable BTW history notices", { path: filePath, error: toError(error).message });
+		}
+		return undefined;
+	}
+}
+
 function historyDirectory(artifactsDir: string, scope: string | undefined): string {
-	const root = path.join(artifactsDir, "btw-history");
+	const root = path.join(artifactsDir, BTW_HISTORY_DIR);
 	if (scope === undefined) return root;
 	// Session ids come from session headers; never let one escape the history root.
 	const segment = /^[\w-]+$/.test(scope) ? scope : new Bun.CryptoHasher("sha256").update(scope).digest("hex");
@@ -125,6 +175,8 @@ export class BtwHistoryStore {
 	readonly #storeMask: (() => SessionStoreMask | null) | undefined;
 	readonly #records = new Map<string, BtwHistoryRecord>();
 	readonly #revisions = new Map<string, string>();
+	/** The notices each topic's turns sent, from its `entry-<id>.notices` file; topics that sent none have no entry. */
+	readonly #notices = new Map<string, SideConversationNotices>();
 	readonly #leases = new Map<string, FileLockHandle>();
 	#snapshot: readonly BtwHistoryRecord[] = Object.freeze([]);
 	#pending: Promise<void> = Promise.resolve();
@@ -158,8 +210,10 @@ export class BtwHistoryStore {
 			if (isEnoent(error)) return store;
 			throw error;
 		}
-		// Only titled topics have a sidecar; skip the lookup for the rest.
+		// Only titled topics have a title file, and only topics whose turns sent a notice a notices file; skip the
+		// lookup for the rest.
 		const titleNames = new Set(names.filter(name => name.endsWith(".title")));
+		const noticesNames = new Set(names.filter(name => name.endsWith(".notices")));
 		for (const name of names.sort()) {
 			if (!name.endsWith(".json")) continue;
 			const stored = await readRecord(path.join(store.#directory, name));
@@ -173,6 +227,11 @@ export class BtwHistoryStore {
 				snapshotRecord(title === undefined ? stored.record : { ...stored.record, title }, true),
 			);
 			store.#revisions.set(stored.record.id, stored.revision);
+			const noticesName = noticesFileName(stored.record.id);
+			const notices = noticesNames.has(noticesName)
+				? await readNotices(path.join(store.#directory, noticesName))
+				: undefined;
+			if (notices) store.#notices.set(stored.record.id, notices);
 		}
 		store.#refreshSnapshot();
 		return store;
@@ -182,23 +241,40 @@ export class BtwHistoryStore {
 		return this.#snapshot;
 	}
 
-	upsert(record: BtwHistoryRecord): Promise<void> {
-		return this.#upsert(record, false);
+	/** The notices topic `id`'s turns sent, to pass to its next turn; undefined when they sent none. */
+	getNotices(id: string): SideConversationNotices | undefined {
+		return this.#notices.get(id);
+	}
+
+	/**
+	 * Save `record`. `notices`, the ones its finished turn returned (`EphemeralTurnResult.notices`), replace the topic's
+	 * `entry-<id>.notices` file, written before the record as the title is, and removed when they are empty; without
+	 * them the file stays as it is.
+	 */
+	upsert(record: BtwHistoryRecord, notices?: SideConversationNotices): Promise<void> {
+		return this.#upsert(record, false, notices);
 	}
 
 	/** Retry a failed checkpoint against the original revision, without rebasing onto disk changes. */
-	retry(record: BtwHistoryRecord): Promise<void> {
-		return this.#upsert(record, true);
+	retry(record: BtwHistoryRecord, notices?: SideConversationNotices): Promise<void> {
+		return this.#upsert(record, true, notices);
 	}
 
-	async #upsert(record: BtwHistoryRecord, retry: boolean): Promise<void> {
+	async #upsert(
+		record: BtwHistoryRecord,
+		retry: boolean,
+		notices: SideConversationNotices | undefined,
+	): Promise<void> {
 		if (this.#writeError && !retry) throw this.#writeError;
 		// Capture before yielding: callers may keep mutating their streaming record.
 		const { title, ...fields } = record;
 		const saved = snapshotRecord(parseRecord(fields));
 		const snapshot = title === undefined ? saved : Object.freeze({ ...saved, title });
+		const kept = notices?.notices.length ? notices : undefined;
 		if (this.#directory === undefined) {
 			this.#records.set(snapshot.id, snapshot);
+			if (kept) this.#notices.set(snapshot.id, kept);
+			else if (notices) this.#notices.delete(snapshot.id);
 			this.#refreshSnapshot();
 			return;
 		}
@@ -206,6 +282,7 @@ export class BtwHistoryStore {
 		// Disk gets the masked copy, the live record keeps the value; the conflict check hashes the bytes written.
 		const mask = this.#storeMask?.() ?? null;
 		const content = `${JSON.stringify(maskBtwRecord(saved, mask))}\n`;
+		const noticesContent = kept && `${JSON.stringify(maskStoredData(kept, mask))}\n`;
 		const write = this.#pending.then(async () => {
 			// Reset only at this queue boundary: earlier attempts and their error
 			// handlers must settle before an explicit retry can recover the store.
@@ -232,9 +309,16 @@ export class BtwHistoryStore {
 				if (title === undefined) await fs.rm(titlePath, { force: true });
 				else await writeFileAtomically(titlePath, mask?.maskText(title) ?? title);
 			}
+			// The notices go before the record, as the title does. A turn that kept none drops the file, and a vanished
+			// record's leftover file must not place a new topic's notices.
+			const noticesPath = path.join(directory, noticesFileName(snapshot.id));
+			if (noticesContent) await writeFileAtomically(noticesPath, noticesContent);
+			else if (notices || !stored) await fs.rm(noticesPath, { force: true });
 			await writeFileAtomically(filePath, content);
 			this.#revisions.set(snapshot.id, new Bun.CryptoHasher("sha256").update(content).digest("hex"));
 			this.#records.set(snapshot.id, snapshot);
+			if (kept) this.#notices.set(snapshot.id, kept);
+			else if (notices || !stored) this.#notices.delete(snapshot.id);
 			this.#refreshSnapshot();
 			if (getBtwLatestTurn(snapshot).status !== "running") {
 				lease.release();

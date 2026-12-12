@@ -377,8 +377,7 @@ describe("ReviewCommand", () => {
 `,
 					)
 					.join("\n");
-				const lookup = makePrDiffLookup(diff);
-				lookup.payload = parsePrUnifiedDiff(diff);
+				const lookup = { ...makePrDiffLookup(diff), payload: parsePrUnifiedDiff(diff) };
 				spyOn(gh, "getOrFetchPrDiff").mockResolvedValue(lookup);
 				const command = new ReviewCommand({ cwd: createTempDir() } as unknown as CustomCommandAPI);
 				const result = await command.execute(["https://github.com/owner/repo/pull/123"], {
@@ -937,8 +936,7 @@ describe("ReviewCommand", () => {
 			const diff = paths
 				.map(file => `diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1 +1 @@\n-old\n+new\n`)
 				.join("\n");
-			const lookup = makePrDiffLookup(diff);
-			lookup.payload = parsePrUnifiedDiff(diff);
+			const lookup = { ...makePrDiffLookup(diff), payload: parsePrUnifiedDiff(diff) };
 			spyOn(glab, "getOrFetchMrDiff").mockResolvedValue(lookup);
 			const command = new ReviewCommand({ cwd: createTempDir() } as unknown as CustomCommandAPI);
 

@@ -383,7 +383,7 @@ async fn wait_for_watchable_exits(
 	let mut polled = Vec::new();
 	let mut watched = Vec::new();
 	for process in processes {
-		let Ok(proc_snapshot::sys::Pidfd::Open(fd)) = proc_snapshot::sys::pidfd_open(process.pid(), None)
+		let Ok(proc_snapshot::sys::Pidfd::Open(fd)) = proc_snapshot::sys::pidfd_open(process.pid())
 		else {
 			polled.push(process);
 			continue;

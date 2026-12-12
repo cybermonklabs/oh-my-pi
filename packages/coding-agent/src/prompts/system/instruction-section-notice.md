@@ -1,5 +1,5 @@
 <system-notice id="instruction-section">
-Section: {{#if heading}}`{{heading}}`{{#if ordinal}} (occurrence {{ordinal}} of that heading){{/if}}{{else if file}}context file `<file path="{{file}}">`{{else if skills}}`<skills>`{{else}}the appended instructions' text before their first heading{{/if}}
+Section: {{#if heading}}`{{heading}}`{{#if ordinal}} (occurrence {{ordinal}} of that heading){{/if}}{{else if file}}context file `<file path="{{file}}">`{{else if skills}}`<skills>`{{else if tag}}`{{tag}}`{{else}}the appended instructions' text before their first heading{{/if}}
 {{#if removed}}
 This section of your system prompt no longer applies; disregard it.
 {{else if reverted}}

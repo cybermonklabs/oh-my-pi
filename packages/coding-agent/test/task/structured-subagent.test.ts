@@ -1774,6 +1774,7 @@ describe("per-call model preflight", () => {
 			}),
 			{
 				getActiveModelString: () => "mock/parent",
+				getRequestedModelPatterns: () => ["mock/parent"],
 				modelRegistry: {
 					getAll: () => [target, painter],
 					getAvailable: (kind?: string) => (!warm ? [] : kind === "chat" ? [target] : [target, painter]),

@@ -89,13 +89,18 @@ async fn run(s: &mut Session, command: &str) -> Ran {
 	run_with(s, command, CancellationToken::new()).await
 }
 
-/// Waits for `pid` to have ended ([`proc::ended`]: a zombie counts, since
-/// under a PID 1 that reaps nothing but its own child an orphan stays one),
-/// however long that takes: the tests' processes never end by themselves
-/// while a test runs, so a process the tool did not end hangs the test until
-/// the runner's timeout instead of being timed.
+/// Whether `pid` is still running (a zombie counts as gone, since under a
+/// PID 1 that reaps nothing but its own child an orphan stays one).
+fn running(pid: i32) -> bool {
+	proc::info(pid).is_some_and(|p| p.state != proc::ProcState::Zombie)
+}
+
+/// Waits for `pid` to have ended, however long that takes: the tests'
+/// processes never end by themselves while a test runs, so a process the
+/// tool did not end hangs the test until the runner's timeout instead of
+/// being timed.
 async fn ends(pid: i32) {
-	while !proc::ended(pid) {
+	while running(pid) {
 		tokio::time::sleep(Duration::from_millis(20)).await;
 	}
 }
@@ -134,7 +139,7 @@ async fn timeout_expires_with_124_and_leaves_no_process() {
 	});
 	assert_eq!(r.status, 124, "{}", r.stderr);
 	// `timeout` returns only once its command is gone.
-	assert!(proc::ended(pid), "sleep {pid} survived the timeout");
+	assert!(!running(pid), "sleep {pid} survived the timeout");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -295,11 +300,11 @@ async fn nohup_operand_survives_cancel_and_teardown() {
 	let _reap = Reap(pid);
 	assert_ne!(r.status, 0, "the run was cancelled");
 	tokio::time::sleep(Duration::from_millis(1500)).await;
-	assert!(proc::running(pid), "the nohup operand died with the cancel");
+	assert!(running(pid), "the nohup operand died with the cancel");
 	assert_eq!(run(&mut s, "echo ok").await.stdout, "ok\n");
 	drop(s);
 	tokio::time::sleep(Duration::from_millis(1500)).await;
-	assert!(proc::running(pid), "the nohup operand died with the session");
+	assert!(running(pid), "the nohup operand died with the session");
 }
 
 /// Kills a process when dropped (a test's cleanup, even when it fails).

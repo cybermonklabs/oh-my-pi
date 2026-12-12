@@ -261,7 +261,10 @@ describe("AgentSession unexpected stop guard", () => {
 		await session.prompt("record alpha");
 		await session.waitForIdle();
 
+		// The loop hands the stream function `none` on the turn after the forced one, marked tool-free;
+		// the Anthropic adapter drops `tool_choice` from that request unless a provider-run tool is declared.
 		expect(mock.calls.map(call => call.options?.toolChoice)).toEqual([{ type: "tool", name: "record" }, "none"]);
+		expect(mock.calls[1]?.options?.toolFreeTurn).toBe(true);
 		expect(spy).not.toHaveBeenCalled();
 		expect(reminderMessages(session.agent.state.messages)).toHaveLength(0);
 	});

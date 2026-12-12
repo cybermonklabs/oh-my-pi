@@ -20,10 +20,10 @@
  * Unlike typed input, the answer says what happened, so a bridge that forwards
  * a person's text can report a refusal instead of guessing.
  */
-import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import { resolveRpcSkillInvocation, runRpcSkillCommand } from "../../modes/rpc/rpc-skill-invocation";
 import type { AgentSession } from "../../session/agent-session";
+import type { PromptOptions } from "../../session/agent-session-types";
 import { BUILTIN_SLASH_COMMANDS_INTERNAL, lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
 import type { SlashCommandHost } from "../../slash-commands/types";
@@ -73,6 +73,16 @@ export function headlessSlashCommandHost(
 	};
 }
 
+type UserInputRoute = Pick<PromptOptions, "tag" | "origin" | "inputAdmission" | "prepareInput" | "images"> & {
+	streamingBehavior: NonNullable<PromptOptions["streamingBehavior"]>;
+};
+
+function trackLiveQueue(session: AgentSession, route: UserInputRoute): void {
+	if (!route.inputAdmission && session.hasRunInProgress) {
+		route.inputAdmission = route.prepareInput?.(true);
+	}
+}
+
 /**
  * Run `text` in `session` as typed input; see {@link ExtensionAPI.sendUserInput}. `host` is the
  * {@link SlashCommandHost} the host's own typed input passes to built-ins, so a built-in's output, title
@@ -86,24 +96,58 @@ export async function sendSessionUserInput(
 ): Promise<SendUserInputResult> {
 	const streamingBehavior = options?.deliverAs ?? "steer";
 	const tag = options?.tag;
-	// A person's input the extension relays (`origin: "outside"`) ends the cyber-policy hold, as typed input does.
-	const origin = options?.origin;
-	let images: ImageContent[] | undefined;
+	let admission: PromptOptions["inputAdmission"];
+	const prepareInput: PromptOptions["prepareInput"] =
+		tag === undefined
+			? undefined
+			: queueBound => {
+					admission = session.createQueuedInputAdmission(tag, streamingBehavior);
+					if (queueBound) admission.track();
+					return admission;
+				};
+	if (prepareInput && session.hasRunInProgress) prepareInput(true);
+	try {
+		// Keep the origin read inside admission cleanup in case its getter throws.
+		const route: UserInputRoute = {
+			streamingBehavior,
+			tag,
+			origin: options?.origin,
+			inputAdmission: admission,
+			prepareInput,
+		};
+		const result = await submitUserInput(session, text, route, host);
+		return admission?.withdrawn ? { handled: "withdrawn" } : result;
+	} catch (error) {
+		if (admission?.withdrawn) return { handled: "withdrawn" };
+		throw error;
+	} finally {
+		admission?.finish();
+	}
+}
 
+async function submitUserInput(
+	session: AgentSession,
+	text: string,
+	route: UserInputRoute,
+	host: SlashCommandHost | undefined,
+): Promise<SendUserInputResult> {
 	// The ingress hook RPC's `prompt` and interactive Enter run before anything else; a handler that
 	// forwards input through `sendUserInput` tells its own calls apart by `source`.
 	const runner = session.extensionRunner;
 	if (runner?.hasHandlers("input")) {
-		const input = await runner.emitInput(text, undefined, "extension");
+		const admission = route.inputAdmission;
+		const input = await runner.emitInput(text, undefined, "extension", admission && (() => admission.withdrawn));
+		if (admission?.withdrawn) return { handled: "withdrawn" };
 		if (input.handled) return { handled: "command" };
 		if (input.text !== undefined) text = input.text;
-		images = input.images;
+		route.images = input.images;
 	}
-	if (!text.trim() && !images?.length) return { handled: "command" };
+	if (!text.trim() && !route.images?.length) return { handled: "command" };
 
 	const skill = resolveRpcSkillInvocation(session, text);
 	if (skill) {
-		await runRpcSkillCommand(session, skill, { streamingBehavior, images, tag, origin });
+		trackLiveQueue(session, route);
+		await runRpcSkillCommand(session, skill, route);
 		return { handled: "skill" };
 	}
 
@@ -115,6 +159,9 @@ export async function sendSessionUserInput(
 		if (!builtin.handle) return { handled: "terminal-only" };
 		const commandHost = host ?? headlessSlashCommandHost(session);
 		const printed: string[] = [];
+		// A local command can have side effects as soon as its handler begins.
+		route.inputAdmission?.finish();
+		route.inputAdmission = undefined;
 		const result = await builtin.handle(parsed, {
 			session,
 			sessionManager: session.sessionManager,
@@ -123,7 +170,7 @@ export async function sendSessionUserInput(
 			...commandHost,
 			// After the host: the caller's origin decides, so a host built from a typed-input runtime (one that
 			// carries `origin: "outside"`) cannot mark the extension's own command as a person's.
-			origin,
+			origin: route.origin,
 			output: line => {
 				printed.push(line);
 				return commandHost.output(line);
@@ -131,7 +178,8 @@ export async function sendSessionUserInput(
 		});
 		const output = printed.length > 0 ? { output: printed.join("\n") } : undefined;
 		if (result && "prompt" in result) {
-			await session.prompt(result.prompt, { streamingBehavior, images, tag, origin });
+			trackLiveQueue(session, route);
+			await session.prompt(result.prompt, route);
 			return { handled: "prompt", ...output };
 		}
 		// `/retry` and the like start a turn without submitting a message; hosts must not treat it as local.
@@ -139,7 +187,8 @@ export async function sendSessionUserInput(
 		return { handled: "command", ...agentInvoked, ...output };
 	}
 
-	const submitted = await session.prompt(text, { streamingBehavior, images, tag, origin });
-	// `prompt()` answers false only when an extension or custom command handled the text locally.
+	trackLiveQueue(session, route);
+	const submitted = await session.prompt(text, route);
+	// The outer admission converts a withdrawn prompt separately from locally handled commands.
 	return { handled: submitted ? "prompt" : "command" };
 }

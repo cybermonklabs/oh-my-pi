@@ -16,7 +16,7 @@ import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import type { LoadExtensionsResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { type AgentRef, AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
@@ -218,6 +218,27 @@ function registerRunning(session: AgentSession) {
 	});
 }
 
+/**
+ * Session creation standing in for the SDK's: it registers the agent's ref, as the SDK does once the run reserved the
+ * id, and attaches `session`. Returns a reader of that ref.
+ */
+function createRegisteredSession(session: AgentSession): () => AgentRef {
+	let ref: AgentRef | undefined;
+	vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async () => {
+		ref = registerRunning(session);
+		return {
+			session,
+			extensionsResult: {} as unknown as LoadExtensionsResult,
+			setToolUIContext: () => {},
+			eventBus: new EventBus(),
+		} as CreateAgentSessionResult;
+	});
+	return () => {
+		if (!ref) throw new Error("The run created no session.");
+		return ref;
+	};
+}
+
 async function flushMicrotasks(): Promise<void> {
 	for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
 }
@@ -239,13 +260,7 @@ describe("runSubprocess result acceptance", () => {
 
 	it("terminalizes the ref and stamps the run lifecycle when the yield is accepted", async () => {
 		const harness = createHarness();
-		const ref = registerRunning(harness.session);
-		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue({
-			session: harness.session,
-			extensionsResult: {} as unknown as LoadExtensionsResult,
-			setToolUIContext: () => {},
-			eventBus: new EventBus(),
-		} as CreateAgentSessionResult);
+		const registered = createRegisteredSession(harness.session);
 
 		const result = await runSubprocess({
 			cwd: "/tmp",
@@ -263,18 +278,12 @@ describe("runSubprocess result acceptance", () => {
 		expect(settled?.lifecycle?.terminalAt).toBeNumber();
 		expect(AgentRegistry.global().staleAcceptedRuns()).toEqual([]);
 		// Launch milestone is the registration timestamp the acceptance must not move.
-		expect(settled?.createdAt).toBe(ref.createdAt);
+		expect(settled?.createdAt).toBe(registered().createdAt);
 	});
 
 	it("settles the owning task job when Agent Hub tombstones a running subagent", async () => {
 		const harness = createHarness({ hangPrompt: true });
-		const ref = registerRunning(harness.session);
-		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue({
-			session: harness.session,
-			extensionsResult: {} as unknown as LoadExtensionsResult,
-			setToolUIContext: () => {},
-			eventBus: new EventBus(),
-		} as CreateAgentSessionResult);
+		const registered = createRegisteredSession(harness.session);
 		const delivered = Promise.withResolvers<{ id: string; text: string }>();
 		const manager = new AsyncJobManager({
 			onJobComplete: (id, text) => delivered.resolve({ id, text }),
@@ -295,7 +304,7 @@ describe("runSubprocess result acceptance", () => {
 		try {
 			await harness.promptEntered;
 			await harness.session.abort();
-			await AgentLifecycleManager.global().release(AGENT_ID, ref, { tombstone: true });
+			await AgentLifecycleManager.global().release(AGENT_ID, registered(), { tombstone: true });
 
 			const job = manager.getJob(jobId);
 			expect(job).toBeDefined();

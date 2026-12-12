@@ -60,6 +60,7 @@ export interface Args {
 	externalThinking?: boolean;
 	continue?: boolean;
 	resume?: string | true;
+	resumeInCwd?: boolean;
 	/**
 	 * `--restore`: resume the session {@link resume} names, then go on with what its last
 	 * process left unfinished (the turn it was in, the subagents it was running).
@@ -393,6 +394,8 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 			result.alias = arg.slice("--alias=".length);
 		} else if (arg === "--continue" || arg === "-c") {
 			result.continue = true;
+		} else if (arg === "--resume-in-cwd") {
+			result.resumeInCwd = true;
 		} else if (arg === "--from-claude") {
 			result.fromClaude = true;
 		} else if (arg === "--from-codex") {

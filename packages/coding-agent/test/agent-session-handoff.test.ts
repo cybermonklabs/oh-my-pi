@@ -1190,7 +1190,7 @@ describe("AgentSession handoff", () => {
 			expect.objectContaining({ type: "agent_end", isTerminal: true, yielded: true }),
 		]);
 	});
-	it("resets to the base system prompt before generating a handoff", async () => {
+	it("sends the handoff with the system prompt of the run before it, so it reads that run's cache", async () => {
 		const model = session.model;
 		if (!model) {
 			throw new Error("Expected model to be set");
@@ -1265,7 +1265,7 @@ describe("AgentSession handoff", () => {
 		expect(mock.calls.map(c => c.context.systemPrompt?.join("\n\n") ?? "")).toEqual(["Hook override"]);
 		const handoffCall = generateHandoffSpy.mock.calls[0];
 		if (!handoffCall) throw new Error("Expected generateHandoffFromContext call");
-		expect(handoffCall[0].systemPrompt).toEqual(["Test"]);
+		expect(handoffCall[0].systemPrompt).toEqual(["Hook override"]);
 	});
 
 	it("forwards the agent's provider prompt-cache key to the handoff request", async () => {

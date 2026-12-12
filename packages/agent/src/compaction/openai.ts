@@ -1166,27 +1166,24 @@ async function sendOpenAiRemoteCompaction(
  * forwarded as `Authorization: Bearer`. Custom summarizers receive no model
  * credentials. `opts.onPayload` can inspect or replace either request body.
  * Callers wrap this in `withAuth` so 401s force-refresh through the standard
- * credential rotation policy.
+ * credential rotation policy. `opts.model` is the session's model: the POST
+ * passes pi-ai's model-call checkpoint as that model's call, so no remote
+ * compaction leaves while a guard holds it.
  */
 export async function requestRemoteCompaction(
 	endpoint: string,
 	request: RemoteCompactionRequest,
-	signal?: AbortSignal,
-	opts?: {
+	signal: AbortSignal | undefined,
+	opts: {
 		fetch?: FetchImpl;
 		timeoutMs?: number;
-		model?: Model;
+		model: Model;
 		apiKey?: string;
 		beforeDispatch?: DispatchHold;
 		onPayload?: SimpleStreamOptions["onPayload"];
 	},
 ): Promise<RemoteCompactionResponse> {
-	// The endpoint summarizes the session's history: with the session's model given, the request passes
-	// pi-ai's model-call checkpoint as that model's call.
-	const model = opts?.model;
-	return model
-		? guardModelRequest(model, () => postRemoteCompaction(endpoint, request, signal, opts, model))
-		: postRemoteCompaction(endpoint, request, signal, opts, undefined);
+	return guardModelRequest(opts.model, () => postRemoteCompaction(endpoint, request, signal, opts));
 }
 
 async function postRemoteCompaction(
@@ -1194,8 +1191,8 @@ async function postRemoteCompaction(
 	request: RemoteCompactionRequest,
 	signal: AbortSignal | undefined,
 	opts: Parameters<typeof requestRemoteCompaction>[3],
-	guardedModel: Model | undefined,
 ): Promise<RemoteCompactionResponse> {
+	const { model } = opts;
 	let endpointPath = endpoint;
 	try {
 		endpointPath = new URL(endpoint).pathname;
@@ -1205,12 +1202,11 @@ async function postRemoteCompaction(
 	const isChatCompletions = /\/chat\/completions\/?$/.test(endpointPath);
 	const headers = new Headers({ "content-type": "application/json" });
 	if (isChatCompletions) {
-		if (opts?.apiKey) headers.set("Authorization", `Bearer ${opts.apiKey}`);
-		const model = opts?.model;
-		const resolveHeaders = model?.resolveHeaders;
+		if (opts.apiKey) headers.set("Authorization", `Bearer ${opts.apiKey}`);
+		const resolveHeaders = model.resolveHeaders;
 		const configuredHeaders = resolveHeaders
 			? await untilAborted(signal, () => resolveHeaders(signal))
-			: model?.headers;
+			: model.headers;
 		signal?.throwIfAborted();
 		// `set` replaces case-insensitively, so a configured `authorization` overrides the default bearer.
 		if (configuredHeaders) {
@@ -1220,7 +1216,7 @@ async function postRemoteCompaction(
 
 	let body: unknown = isChatCompletions
 		? {
-				model: opts?.model ? resolveOpenAiCompactModel(opts.model) : undefined,
+				model: resolveOpenAiCompactModel(model),
 				messages: [
 					{ role: "system", content: request.systemPrompt },
 					{ role: "user", content: request.prompt },
@@ -1229,20 +1225,20 @@ async function postRemoteCompaction(
 				max_tokens: request.maxTokens,
 			}
 		: { systemPrompt: request.systemPrompt, prompt: request.prompt, maxTokens: request.maxTokens };
-	const replacement = await opts?.onPayload?.(body, opts.model, signal);
+	const replacement = await opts.onPayload?.(body, model, signal);
 	if (replacement !== undefined) body = replacement;
 
 	// Held before the timeout is armed, sent in the same synchronous step as the
 	// last read of the hold's probe, and timed by a pre-response guard a
 	// holding transport stops, like the Responses request above. The model-call
 	// guards are read in that step too.
-	const response = await dispatchWhenOpen(opts?.beforeDispatch, signal, () => {
-		if (guardedModel) assertModelCallAllowed(guardedModel);
-		return (opts?.fetch ?? fetch)(endpoint, {
+	const response = await dispatchWhenOpen(opts.beforeDispatch, signal, () => {
+		assertModelCallAllowed(model);
+		return (opts.fetch ?? fetch)(endpoint, {
 			method: "POST",
 			headers,
 			body: stringifyJson(body),
-			signal: armPreResponseTimeout(signal, opts?.timeoutMs ?? REMOTE_COMPACTION_TIMEOUT_MS).signal,
+			signal: armPreResponseTimeout(signal, opts.timeoutMs ?? REMOTE_COMPACTION_TIMEOUT_MS).signal,
 		});
 	});
 

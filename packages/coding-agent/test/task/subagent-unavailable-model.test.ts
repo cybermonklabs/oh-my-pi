@@ -2,11 +2,10 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { ServingModel } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
-import { runSubagentFollowUpTurn, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { createSessionDefaults } from "../helpers/session-defaults";
 
@@ -109,62 +108,13 @@ describe("subagent whose declared model cannot serve", () => {
 		modelIdentity: "parent/session-model",
 		isFallback: false,
 	};
-	const startupModelFallback = {
-		model: "parent/session-model",
-		reason:
-			"Fallback: primary/declared-model -> parent/session-model\nprimary/declared-model has no working credentials",
-	};
 	const unauthenticatedRegistry = {
 		refresh: async () => {},
 		getAvailable: () => [model("primary", "declared-model")],
 		getApiKey: async () => undefined,
 	};
 
-	it("reports the startup fallback on a follow-up turn of the same live session", async () => {
-		const session = createYieldingSession(parentFallback);
-		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(
-			async () => ({ session, startupModelFallback, extensionsResult: {}, setToolUIContext: () => {} }) as never,
-		);
-		await runSubprocess({
-			cwd: "/tmp",
-			agent,
-			task: "work",
-			index: 0,
-			id: "startup-follow-up",
-			modelOverride: ["primary/declared-model"],
-			settings: Settings.isolated(),
-			modelRegistry: unauthenticatedRegistry as never,
-			enableLsp: false,
-		});
-		AgentRegistry.global().unregister("startup-follow-up");
-		AgentRegistry.global().register({
-			id: "startup-follow-up",
-			displayName: "startup-follow-up",
-			kind: "sub",
-			status: "idle",
-			session,
-		});
-
-		try {
-			const followUp = await runSubagentFollowUpTurn({
-				cwd: "/tmp",
-				agent,
-				index: 0,
-				id: "startup-follow-up",
-				message: "continue",
-				settings: Settings.isolated(),
-				enableLsp: false,
-			} as never);
-
-			expect(followUp.resolvedModel).toBe("parent/session-model");
-			expect(followUp.resolvedModelIsFallback).toBe(true);
-			expect(followUp.resolvedModelFallbackReason).toBe(startupModelFallback.reason);
-		} finally {
-			AgentRegistry.global().unregister("startup-follow-up");
-		}
-	});
-
-	it("stops giving the startup reason once a runtime hop moves the run to another model", async () => {
+	it("reports the route a runtime hop moved the run to as a fallback", async () => {
 		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(
 			async () =>
 				({
@@ -173,7 +123,6 @@ describe("subagent whose declared model cannot serve", () => {
 						modelIdentity: "fallback/working-model",
 						isFallback: true,
 					}),
-					startupModelFallback,
 					extensionsResult: {},
 					setToolUIContext: () => {},
 				}) as never,
@@ -193,6 +142,5 @@ describe("subagent whose declared model cannot serve", () => {
 
 		expect(result.resolvedModel).toBe("fallback/working-model");
 		expect(result.resolvedModelIsFallback).toBe(true);
-		expect(result.resolvedModelFallbackReason).toBeUndefined();
 	});
 });

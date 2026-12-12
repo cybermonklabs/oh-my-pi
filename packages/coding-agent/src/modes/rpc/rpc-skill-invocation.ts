@@ -7,13 +7,14 @@
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import {
 	type BuiltSkillPromptMessage,
+	loadSkillPrompt,
 	parseSkillInvocation,
 	type Skill,
 	type SkillPromptInput,
 	type SkillRediscoverySource,
 } from "../../extensibility/skills";
 import type { AgentSession } from "../../session/agent-session";
-import type { InputOrigin } from "../../session/agent-session-types";
+import type { InputOrigin, PromptOptions, QueuedInputAdmission } from "../../session/agent-session-types";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "../../session/messages";
 
 export type RpcSkillCommandSession = Pick<
@@ -49,11 +50,23 @@ export interface RpcSkillCommandOptions {
 	prebuilt?: BuiltSkillPromptMessage;
 	/** Called once the session admits the prompt. */
 	onPromptAdmitted?: () => void;
+	/** Called with the messages the skill prompt pushed onto the steer or follow-up queue (see `PromptOptions.onPromptQueued`). */
+	onPromptQueued?: PromptOptions["onPromptQueued"];
+	/** Reject with `PromptDroppedError` on a drop other than an input withdrawal. */
+	throwOnDrop?: boolean;
 	/** Images sent after the skill prompt text. */
 	images?: ImageContent[];
 	/** Caller correlation id recorded as `tag` on the skill prompt message. */
 	tag?: string;
-	/** `"outside"` when a person or a client sent the invocation: it ends the session's cyber-policy hold. */
+	/** Owns this input's effects until the skill opens a run or enters a queue. */
+	inputAdmission?: QueuedInputAdmission;
+	/** Track a tagged invocation that started its file read without a competing run. */
+	prepareInput?: PromptOptions["prepareInput"];
+	/**
+	 * `"outside"` when a person or a client sent the invocation; the skill's prompt carries it. It changes no
+	 * behaviour: no input ends the session's cyber-policy hold, which ends only at its deadline
+	 * (`retry.cyberPolicyCooldownMs`).
+	 */
 	origin?: InputOrigin;
 }
 
@@ -69,8 +82,19 @@ export async function runRpcSkillCommand(
 	invocation: RpcSkillInvocation,
 	options: RpcSkillCommandOptions = {},
 ): Promise<boolean> {
-	const { streamingBehavior = "steer", prebuilt, onPromptAdmitted, images, tag, origin } = options;
-	const built = prebuilt ?? (await session.buildUserSkillPrompt(invocation.skill, invocation));
+	const { streamingBehavior = "steer", prebuilt, onPromptAdmitted, images, tag, origin, prepareInput } = options;
+	let inputAdmission = options.inputAdmission;
+	if (inputAdmission?.withdrawn) return false;
+	let built = prebuilt;
+	if (!built && (inputAdmission || prepareInput)) {
+		inputAdmission ??= prepareInput?.(false);
+		const finishSkillRead = options.inputAdmission ? undefined : inputAdmission?.trackSkillRead();
+		const loaded = await loadSkillPrompt(invocation.skill, session);
+		finishSkillRead?.();
+		if (inputAdmission?.withdrawn) return false;
+		built = session.renderUserSkillPrompt(loaded.skill, invocation, loaded.body, inputAdmission);
+	}
+	built ??= await session.buildUserSkillPrompt(invocation.skill, invocation);
 	return session.promptCustomMessage(
 		{
 			customType: SKILL_PROMPT_MESSAGE_TYPE,
@@ -80,6 +104,14 @@ export async function runRpcSkillCommand(
 			attribution: "user",
 			...(tag !== undefined && { tag }),
 		},
-		{ streamingBehavior, queueChipText: invocation.queueChipText, onPromptAdmitted, origin },
+		{
+			streamingBehavior,
+			queueChipText: invocation.queueChipText,
+			onPromptAdmitted,
+			onPromptQueued: options.onPromptQueued,
+			origin,
+			inputAdmission,
+			throwOnDrop: options.throwOnDrop,
+		},
 	);
 }

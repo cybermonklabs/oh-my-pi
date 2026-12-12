@@ -1,14 +1,22 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON, type AsyncJob, type AsyncJobManager } from "../../src/async/job-manager";
+import {
+	ASYNC_JOB_MANAGER_SHUTDOWN_REASON,
+	type AsyncJob,
+	type AsyncJobManager,
+	type AsyncJobRegisterOptions,
+} from "../../src/async/job-manager";
 import { Settings } from "../../src/config/settings";
 import type { JobWidgetInputs } from "../../src/job-widgets/types";
 import { AgentStorage } from "../../src/session/agent-storage";
 import { ArtifactManager } from "../../src/session/artifacts";
 import { CostGate } from "../../src/session/cost-gate";
 import { cfgSessionMaxCost } from "../../src/session/settings";
+import type { RemoteObject } from "../../src/thread/rpc";
+import type { AsyncJobManagerProtocol, AsyncJobWire, WireJobRun } from "../../src/thread/services/async-jobs-protocol";
+import { RemoteAsyncJobManager } from "../../src/thread/services/async-jobs-remote";
 import { EventBus } from "../../src/utils/event-bus";
 import { runEach } from "../helpers/cleanup";
 import { collectGarbage } from "../helpers/heap-snapshot";
@@ -81,6 +89,83 @@ async function collectBothThreads(probe: Probe): Promise<void> {
 		await probe("gc");
 		await collectGarbage();
 	}
+}
+
+/** An hour: past the ten minutes a worker keeps a settled job's live inputs readable. */
+const PAST_RETENTION_MS = 60 * 60 * 1000;
+
+/**
+ * Main's end of a worker's job manager link, served in this thread so that a case runs the worker's manager under
+ * this thread's clock. It serves what registering and reading a job takes: each `register` gets the id it names and
+ * a registration id no other row carries, as main gives them, and `getJob` answers with the row of the latest
+ * registration under an id.
+ */
+class InThreadJobsLink implements RemoteObject<AsyncJobManagerProtocol> {
+	readonly id = 1;
+	readonly #rows = new Map<string, AsyncJobWire>();
+	readonly #bodies = new Map<number, WireJobRun>();
+	#nextRegistration = 1;
+	readonly #serve: {
+		[K in keyof AsyncJobManagerProtocol]?: (
+			...args: AsyncJobManagerProtocol[K]["args"]
+		) => AsyncJobManagerProtocol[K]["result"];
+	};
+
+	constructor() {
+		this.#serve = {
+			register: (type, label, run, options) => {
+				const id = options?.id;
+				if (id === undefined) throw new Error("the in-thread link gives out no ids");
+				const registrationId = this.#nextRegistration++;
+				const hasWidgetInputs = options?.feed?.brief !== undefined;
+				this.#rows.set(id, { id, type, label, status: "running", startTime: 0, hasWidgetInputs, registrationId });
+				this.#bodies.set(registrationId, run);
+				return { id, registrationId };
+			},
+			getJob: id => this.#rows.get(id),
+		};
+	}
+
+	/** Run the body of the latest registration under `id` to its end, as main runs a job a worker registered. */
+	async run(id: string): Promise<void> {
+		const row = this.#rows.get(id);
+		const body = row?.registrationId === undefined ? undefined : this.#bodies.get(row.registrationId);
+		if (!row || !body) throw new Error(`no registration under ${id}`);
+		const signal = new AbortController().signal;
+		await body({ jobId: id, signal, reportProgress: async () => {}, markRunning: () => {} });
+		this.#rows.set(id, { ...row, status: "completed" });
+	}
+
+	callSync<K extends keyof AsyncJobManagerProtocol & string>(
+		method: K,
+		...args: AsyncJobManagerProtocol[K]["args"]
+	): AsyncJobManagerProtocol[K]["result"] {
+		const serve = this.#serve[method];
+		if (!serve) throw new Error(`the in-thread link serves no ${method}`);
+		return serve(...args);
+	}
+
+	async call<K extends keyof AsyncJobManagerProtocol & string>(
+		method: K,
+		...args: AsyncJobManagerProtocol[K]["args"]
+	): Promise<AsyncJobManagerProtocol[K]["result"]> {
+		return this.callSync(method, ...args);
+	}
+
+	notify<K extends keyof AsyncJobManagerProtocol & string>(
+		method: K,
+		...args: AsyncJobManagerProtocol[K]["args"]
+	): void {
+		this.callSync(method, ...args);
+	}
+}
+
+/** A process and widget inputs, as a bash job registers them, whose process reports `pid`. */
+function liveInputs(pid: number): Pick<AsyncJobRegisterOptions, "process" | "widgetInputs"> {
+	return {
+		process: { command: "job --run", cwd: "/job", pids: () => [pid] },
+		widgetInputs: { sources: () => [], brief: () => ({ kind: "bash", command: "job --run" }) },
+	};
 }
 
 describe("runtime thread services: async jobs", () => {
@@ -324,6 +409,37 @@ describe("runtime thread services: async jobs", () => {
 			reusedNamed: await probe("localInputs", manager, named),
 		}).toEqual({ reusedAuto: none, reusedNamed: none });
 	}, 30_000);
+
+	it("keeps a reused job id's live inputs on the worker past the retention time of the earlier job that had the id", async () => {
+		// If this regresses, the retention timer of a settled worker job drops, once its time is up, the live
+		// process and output of the later job from that worker that main gave the same id: `proc://<id>` then
+		// shows the later job, still running, without them.
+		vi.useFakeTimers();
+		try {
+			const link = new InThreadJobsLink();
+			const jobs = new RemoteAsyncJobManager(link);
+			const register = (id: string, pid: number) =>
+				jobs.register("bash", "job", async () => "done", { id, ...liveInputs(pid) });
+			// The control: a settled job's inputs go once its retention time is up.
+			register("settled", 4141);
+			await link.run("settled");
+			// The earlier job settles, which starts its retention time; then main gives its id to a later job.
+			register("reused", 4242);
+			await link.run("reused");
+			expect(register("reused", 4343)).toBe("reused");
+			vi.advanceTimersByTime(PAST_RETENTION_MS);
+			const inputs = (id: string) => {
+				const job = jobs.getJob(id);
+				return { hasWidgetInputs: job?.widgetInputs !== undefined, pids: job?.process?.pids() ?? null };
+			};
+			expect({ settled: inputs("settled"), reused: inputs("reused") }).toEqual({
+				settled: { hasWidgetInputs: false, pids: null },
+				reused: { hasWidgetInputs: true, pids: [4343] },
+			});
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 
 	it("dead-letters a dead worker's owned deliveries instead of calling its closed sink", async () => {
 		const manager = newManager();

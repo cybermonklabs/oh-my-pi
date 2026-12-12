@@ -1,3 +1,4 @@
+import { logger } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import type { DispatchHold } from "../types";
 import { raceWithSignal } from "./abort";
@@ -98,6 +99,25 @@ export async function dispatchWhenOpen<T>(
 		if (asked === holds.length && !holds.some(held => held.isClosed?.() === true)) {
 			throwIfAborted(signal);
 			return send();
+		}
+	}
+}
+
+/**
+ * Tell each hold of one request that the request goes out ({@link DispatchHold.onDispatch}). Call it in the same
+ * synchronous step as the wire operation in {@link dispatchWhenOpen}'s `send`, after every guard that step reads, so
+ * no request a hold, a guard or an abort stopped is reported. A hold whose callback throws is logged, and the others
+ * are still told.
+ */
+export function reportDispatch(hold: DispatchHold | readonly DispatchHold[] | undefined): void {
+	const holds = hold === undefined ? NO_HOLDS : typeof hold === "function" ? [hold] : hold;
+	for (const held of holds) {
+		try {
+			held.onDispatch?.();
+		} catch (error) {
+			logger.warn("Dispatch hold's onDispatch threw after its request went out", {
+				error: error instanceof Error ? error.message : String(error),
+			});
 		}
 	}
 }

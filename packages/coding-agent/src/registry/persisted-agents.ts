@@ -11,6 +11,7 @@ import { EPHEMERAL_MODEL_CHANGE_ROLE, PREWALK_MODEL_CHANGE_ROLE } from "../sessi
 import { readSessionHeaderId, visitEntriesFromFileStream } from "../session/session-loader";
 import {
 	defaultSessionStorage,
+	FileSessionStorage,
 	isSameJournalFile,
 	retryRacedRead,
 	type SessionJournalLiveness,
@@ -32,9 +33,14 @@ import {
 	qualifyPersistedAgentId,
 } from "./agent-registry";
 import { getAgentTombstonePath } from "./agent-tombstone";
+import { metadataPrefixChunks, metadataWindowChunks } from "./persisted-agent-prefix";
 
 /** Maximum prefix entries inspected for task metadata. */
 const MAX_METADATA_LINES = 64;
+/** Bytes of a transcript a key-indexed store reads first for a roster row. */
+const METADATA_FIRST_READ_BYTES = 64 * 1024;
+/** Bytes of the bounded prefix read after it, and of each window read past it. */
+const MAX_METADATA_PREFIX_BYTES = 1024 * 1024;
 /**
  * Upper bound on records scanned to compute an advisor transcript's Hub metrics.
  * Well above any healthy advisor file (post issue #9553 the file grows O(new
@@ -277,12 +283,13 @@ async function readPersistedAgentHistory(
 	const modelChangeById = new Map<string, { model: string; role?: string; resolvedModelIsFallback: boolean }>();
 	// The content an `entry_patch` record set on a turn read after it, by the turn's id; the later record wins.
 	const contentBeforeTurn = new Map<string, EntryPatchContent>();
+	const usageOrigins = new Set<string>();
 	// Raw-record copy of `sessionEntryLeafId`/`resolveSessionLeafId` (session-entries.ts); keep them in sync.
 	let leafId: string | undefined;
 	let selfSelectedLeafId: string | undefined;
 	let leafTimestamp: number | undefined;
 	let directCost = 0;
-	// Direct cost mirrors lifetime SessionManager usage; legacy metrics below stay leaf-scoped.
+	// Direct cost mirrors lifetime SessionManager usage, a copied call counted once; legacy metrics below stay leaf-scoped.
 	try {
 		// A full rewrite between two chunks fails the read: read it again from its start.
 		await retryRacedRead(() => {
@@ -290,6 +297,7 @@ async function readPersistedAgentHistory(
 			assistantById.clear();
 			modelChangeById.clear();
 			contentBeforeTurn.clear();
+			usageOrigins.clear();
 			leafId = undefined;
 			selfSelectedLeafId = undefined;
 			leafTimestamp = undefined;
@@ -316,10 +324,14 @@ async function readPersistedAgentHistory(
 					}
 					const parsedTimestamp = timestampOf(record.timestamp);
 					if (parsedTimestamp !== undefined) leafTimestamp = parsedTimestamp;
+					const usageOrigin = typeof record.copyOf === "string" ? record.copyOf : id;
 					if (record.type === "model_usage") {
 						const usage = recordOf(record.usage);
 						const cost = recordOf(usage?.cost);
-						directCost += finiteNumber(cost?.total);
+						if (!usageOrigins.has(usageOrigin)) {
+							usageOrigins.add(usageOrigin);
+							directCost += finiteNumber(cost?.total);
+						}
 						return;
 					}
 					if (record.type === "model_change" && typeof record.model === "string") {
@@ -352,7 +364,10 @@ async function readPersistedAgentHistory(
 							setAssistantContent(assistant, patched);
 						}
 						assistantById.set(id, assistant);
-						directCost += assistant.cost;
+						if (!usageOrigins.has(usageOrigin)) {
+							usageOrigins.add(usageOrigin);
+							directCost += assistant.cost;
+						}
 					}
 				},
 				// Advisor transcripts are the one file that can grow pathologically large
@@ -488,9 +503,12 @@ async function localDirEntries(dir: string): Promise<fs.Dirent[]> {
 }
 
 /**
- * Read only the small session prefix needed by the Hub. A subagent's first
- * `session_init` is written before its conversation, so this never walks a
- * multi-megabyte historical transcript just to populate one roster row.
+ * The few records a roster row needs: a subagent's first `session_init`,
+ * which normally precedes its conversation, or an advisor's header (its
+ * recorder writes no `session_init`). A key-indexed store has no stream to
+ * open, so its prefix comes from a bounded query and reaches the parser one
+ * record at a time, and past a subagent transcript's first MiB it is read on
+ * a window at a time where the store reads windows (`readTextFrom`).
  */
 async function readPersistedAgentMetadata(
 	sessionFile: string,
@@ -512,21 +530,28 @@ async function readPersistedAgentMetadata(
 	let history: AgentHistorySummary = {};
 	let hasSessionInit = false;
 	let hasConversation = false;
-	try {
-		// A full rewrite between two chunks fails the read: read it again from its start.
-		await retryRacedRead(() => {
+	let records = 0;
+	// The advisor recorder writes a header and messages, never a `session_init`
+	// or a `model_change`, so an advisor row takes only the header's timestamp.
+	const advisor = isAdvisorTranscriptName(path.basename(sessionFile));
+	// A full rewrite between two chunks fails the read: read it again from its start.
+	const scan = (chunks?: () => AsyncIterable<Uint8Array>) =>
+		retryRacedRead(() => {
 			createdAt = undefined;
 			activity = undefined;
 			history = {};
 			hasSessionInit = false;
 			hasConversation = false;
+			records = 0;
 			return visitEntriesFromFileStream(
 				sessionFile,
 				entry => {
+					records++;
 					const record = recordOf(entry);
 					if (!record) return;
 					if (record.type === "session") {
 						createdAt ??= timestampOf(record.timestamp);
+						if (advisor) return false;
 						return;
 					}
 					if (record.type === "model_change") {
@@ -569,9 +594,33 @@ async function readPersistedAgentMetadata(
 					};
 					return false;
 				},
-				{ maxRecords: MAX_METADATA_LINES, storage },
+				{
+					maxRecords: MAX_METADATA_LINES,
+					storage,
+					chunks: chunks?.(),
+				},
 			);
 		});
+	try {
+		if (storage instanceof FileSessionStorage) {
+			await scan();
+		} else {
+			await scan(() => metadataPrefixChunks(storage, sessionFile, METADATA_FIRST_READ_BYTES));
+			if (!advisor && !hasSessionInit && (stat?.size ?? 0) > METADATA_FIRST_READ_BYTES) {
+				await scan(() => metadataPrefixChunks(storage, sessionFile, MAX_METADATA_PREFIX_BYTES));
+			}
+			// A record of more than a MiB can come before the init (a large tool
+			// output, a seance fork's copied conversation). Read on a window at a
+			// time: `readText` would hold the whole transcript. A scan that already
+			// visited the record cap would only end where it did.
+			if (!advisor && !hasSessionInit && records < MAX_METADATA_LINES) {
+				const windows = storage.readTextFrom
+					? () => metadataWindowChunks(storage, sessionFile, MAX_METADATA_PREFIX_BYTES)
+					: undefined;
+				// A transcript rewritten between two windows is read again from its start.
+				await scan(windows);
+			}
+		}
 	} catch (error) {
 		// Malformed and truncated records are skipped in-band by the stream
 		// visitor, so the only errors reaching this catch are storage faults
@@ -874,6 +923,15 @@ export async function ensurePersistedRoster(
  * misattribute another session's children to `MAIN_AGENT_ID` in a process with
  * several concurrent top-level sessions. Nested grandchildren are unaffected —
  * they already inherit their direct parent's id from the recursive scan.
+ *
+ * Each agent a scan restores records the main session whose tree it joins
+ * (`history.rootSessionId`): the one `sessionFile`'s header names, when that
+ * is a main session's transcript. A scan scoped to a subagent's own transcript
+ * (`rootParentId` names a subagent or advisor) takes the main session that
+ * agent's record names instead, or records none: that header names the
+ * subagent's own session, which is no main session's. A scan scoped to an
+ * agent the registry does not hold records none too, since it cannot tell
+ * which kind of transcript it reads.
  */
 export async function registerPersistedSubagents(
 	registry: AgentRegistryApi,
@@ -910,12 +968,21 @@ export async function registerPersistedSubagents(
 	let vibeOwnedIds: Promise<Set<string>> | undefined;
 	const vibeOwned = () => (vibeOwnedIds ??= readPersistedVibeChildIds(sessionFile, shouldContinue, storage));
 	const root = sessionFile.slice(0, -6);
+	// The main session a restored agent's record names (`history.rootSessionId`): the one whose tree this restores.
+	const scanner = options.rootParentId === undefined ? undefined : registry.get(options.rootParentId);
+	let rootSessionId: Promise<string | undefined> | undefined;
+	const readRootSessionId = () =>
+		(rootSessionId ??=
+			options.rootParentId !== undefined && scanner?.kind !== "main"
+				? Promise.resolve(scanner?.history?.rootSessionId)
+				: readSessionHeaderId(sessionFile, storage));
 	const transcripts: PersistedTranscript[] = [];
 	await registerPersistedSubagentsFromDir(
 		registry,
 		root,
 		options.rootParentId,
 		vibeOwned,
+		readRootSessionId,
 		transcripts,
 		shouldContinue,
 		sessionFile,
@@ -964,6 +1031,7 @@ async function registerPersistedSubagentsFromDir(
 	dir: string,
 	parentId: string | undefined,
 	vibeOwned: () => Promise<ReadonlySet<string>>,
+	rootSessionId: () => Promise<string | undefined>,
 	transcripts: PersistedTranscript[],
 	shouldContinue: () => boolean,
 	rootSessionFile: string,
@@ -1016,6 +1084,7 @@ async function registerPersistedSubagentsFromDir(
 			path.join(dir, fsId),
 			id,
 			vibeOwned,
+			rootSessionId,
 			transcripts,
 			shouldContinue,
 			rootSessionFile,
@@ -1113,7 +1182,10 @@ async function registerPersistedSubagentsFromDir(
 			// user task literally named `<owner>/advisor`): leave it, skip the advisor.
 			if (existing && existing.kind !== "advisor") continue;
 			if (existing?.sessionFile !== sessionFile) {
-				const metadata = await readPersistedAgentMetadata(sessionFile, [], storage);
+				const [metadata, rootId] = await Promise.all([
+					readPersistedAgentMetadata(sessionFile, [], storage),
+					rootSessionId(),
+				]);
 				if (!shouldContinue()) return;
 				// The id is reused across `/new`; refresh it to the current session's file.
 				if (existing) registry.unregister(advisorId);
@@ -1127,7 +1199,7 @@ async function registerPersistedSubagentsFromDir(
 					activity: metadata.activity,
 					createdAt: metadata.createdAt,
 					lastActivity: metadata.lastActivity,
-					history: { ...metadata.history, readOnly: true },
+					history: { ...metadata.history, readOnly: true, rootSessionId: rootId },
 					status: "parked",
 					storage,
 				});
@@ -1240,11 +1312,10 @@ async function registerPersistedSubagentsFromDir(
 			}
 		} else {
 			const expected = existing ?? null;
-			const metadata = await readPersistedAgentMetadata(
-				sessionFile,
-				nestedPatchFilesFor(dir, name, localEntries),
-				storage,
-			);
+			const [metadata, rootId] = await Promise.all([
+				readPersistedAgentMetadata(sessionFile, nestedPatchFilesFor(dir, name, localEntries), storage),
+				rootSessionId(),
+			]);
 			if (!shouldContinue()) return;
 			// Metadata reads yield, and a session can take this journal while
 			// they do: a resume claims its file before it registers its agent.
@@ -1301,7 +1372,7 @@ async function registerPersistedSubagentsFromDir(
 					activity: metadata.activity,
 					createdAt: metadata.createdAt,
 					lastActivity: metadata.lastActivity,
-					history: metadata.history,
+					history: { ...metadata.history, rootSessionId: rootId },
 					status: tombstoned ? ("aborted" as const) : ("parked" as const),
 					// A kill of the parked agent writes its sidecar beside the transcript this storage holds.
 					storage,

@@ -18,8 +18,8 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
-import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { $env, isRecord, logger, postmortem, Snowflake, toError } from "@oh-my-pi/pi-utils";
+import { formatModelStringWithRouting } from "../../config/model-resolver";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import {
 	type ExtensionAskDialogQuestion,
@@ -98,7 +98,6 @@ import {
 	watchAndReportPromptResult,
 } from "./rpc-prompt-results";
 import { RpcSessionEventForwarder } from "./rpc-session-events";
-import { isSessionSettled } from "../../session/session-settle";
 import { RpcSessionSettleWatcher, watchedScheduledTurnProbe } from "./rpc-session-settle";
 import {
 	type RpcOwnedSubagent,
@@ -299,8 +298,8 @@ export async function dispatchRpcSkillPrompt(input: {
 	const loaded = await loadSkillPrompt(invocation.skill, input.session);
 	if (input.isCurrent && !input.isCurrent()) return "cancelled";
 	const built = input.session.renderUserSkillPrompt(loaded.skill, invocation, loaded.body);
-	// A failure before admission still resolves this wait (without rejecting this
-	// call) — reportPromptResult already routed it to onError and a failed prompt_result.
+	// A drop or failure before admission still resolves this wait: the watcher
+	// reports it separately as a prompt_result.
 	await watchAndReportPromptResult({
 		ticket: input.ticket,
 		startPrompt: onPromptAdmitted =>
@@ -311,6 +310,8 @@ export async function dispatchRpcSkillPrompt(input: {
 				images: input.images,
 				// An RPC client's command: input from outside the session.
 				origin: "outside",
+				throwOnDrop: true,
+				onPromptQueued: queued => input.results.queued(input.ticket, queued),
 			}),
 		results: input.results,
 		onError: input.onError,
@@ -1084,10 +1085,12 @@ export async function handleRpcSessionChange(
 	throw new Error("Unsupported RPC session change command");
 }
 
+/** `requestedModel` is optional: a host that records no requested model compares the model it serves. */
 export type RpcOpenSessionSession = Pick<
 	AgentSession,
 	"newSession" | "switchSession" | "sessionFile" | "sessionId" | "messages" | "model" | "setModel"
->;
+> &
+	Partial<Pick<AgentSession, "requestedModel">>;
 
 /**
  * Continue the newest non-empty session in `sessionDir`, or start a fresh one
@@ -1125,8 +1128,14 @@ export async function openRpcSession(
 		if (!cancelled) subagentRegistry?.clear();
 	}
 	// A resumed session is bound to the model by the switch; an already-open or
-	// fresh one selects it as `set_model` would.
-	if (!cancelled && model && !modelsAreEqual(session.model, model)) await session.setModel(model);
+	// fresh one selects it as `set_model` would, unless the session already asks for that route.
+	const requested = session.requestedModel ?? session.model;
+	if (
+		!cancelled &&
+		model &&
+		(!requested || formatModelStringWithRouting(requested) !== formatModelStringWithRouting(model))
+	)
+		await session.setModel(model);
 	return {
 		cancelled,
 		resumed: !cancelled && latest !== null,
@@ -1635,6 +1644,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const settleWatcher = new RpcSessionSettleWatcher(session, output, goalTurnScheduled);
 	const promptResults = new RpcPromptResults(session, output, goalTurnScheduled, {
 		costCapRefusal: () => session.costCapRefusal,
+		// A follow-up an IRC wake parks off the queue is put back after the wake turn, which never read it.
+		isQueued: message =>
+			session.agent.peekSteeringQueue().includes(message) ||
+			session.agent.peekFollowUpQueue().includes(message) ||
+			session.heldQueuedMessages.has(message),
+		sessionSettled: () => settleWatcher.isSettled(),
 		settledWithoutRun: () => void settleWatcher.check(),
 	});
 	const sessionEvents = new RpcSessionEventForwarder(output);
@@ -1682,10 +1697,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	let sessionChangesInProgress = 0;
 	const withSessionChange = async <T>(change: () => Promise<T>): Promise<T> => {
 		sessionChangesInProgress++;
+		// The whole change is one unit of settlement: every prompt_result it causes comes before session_settled.
+		const releaseSettle = settleWatcher.hold();
 		try {
 			return await change();
 		} finally {
 			sessionChangesInProgress--;
+			releaseSettle();
 		}
 	};
 	const subagentRegistry = subagentEventBus ? new RpcSubagentRegistry(subagentEventBus, output) : undefined;
@@ -1944,7 +1962,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			output({ type: "session_info_update", title: session.sessionName, sessionId: session.sessionId });
 		},
 		notifyConfigChanged: async () => {
-			output({ type: "config_update", model: session.model, thinkingLevel: session.thinkingLevel });
+			// The configuration a client set: the requested model (`get_state.model` is the route serving it).
+			output({
+				type: "config_update",
+				model: session.requestedModel ?? session.model,
+				thinkingLevel: session.thinkingLevel,
+			});
 		},
 		// `/live on|off|status` typed as a `prompt`, or sent through `sendUserInput`, drive this server's live call.
 		live: liveBridge,
@@ -2103,38 +2126,45 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				const builtinAbort = new AbortController();
 				builtinCommandAborts.add(builtinAbort);
 				let backgroundedBuiltin = false;
-				const builtinResult = await executeAcpBuiltinSlashCommand(text, {
-					session,
-					sessionManager: session.sessionManager,
-					settings: session.settings,
-					cwd: session.sessionManager.getCwd(),
-					...slashCommandHost,
-					// An RPC client's command: input from outside the session.
-					origin: "outside",
-					signal: builtinAbort.signal,
-					runCommandInBackground: task => {
-						backgroundedBuiltin = true;
-						shutdownCoordinator.track(task().finally(() => builtinCommandAborts.delete(builtinAbort)));
-					},
-				});
-				if (!backgroundedBuiltin) builtinCommandAborts.delete(builtinAbort);
-				if (!isCurrent()) return "cancelled";
-				if (builtinResult !== false) {
-					if (!("prompt" in builtinResult)) {
-						if (builtinResult.agentInvoked === true && ticket) {
-							void session.waitForIdle().then(
-								() => promptResults.settle(ticket),
-								(idleError: unknown) =>
-									promptResults.fail(
-										ticket,
-										idleError instanceof Error ? idleError.message : String(idleError),
-									),
-							);
-							return "builtin-agent";
+				// A builtin can change the session: its outcome, and the prompt_result it leads to,
+				// come before session_settled. Released before a returned prompt is dispatched.
+				const releaseSettle = settleWatcher.hold();
+				try {
+					const builtinResult = await executeAcpBuiltinSlashCommand(text, {
+						session,
+						sessionManager: session.sessionManager,
+						settings: session.settings,
+						cwd: session.sessionManager.getCwd(),
+						...slashCommandHost,
+						// An RPC client's command: input from outside the session.
+						origin: "outside",
+						signal: builtinAbort.signal,
+						runCommandInBackground: task => {
+							backgroundedBuiltin = true;
+							shutdownCoordinator.track(task().finally(() => builtinCommandAborts.delete(builtinAbort)));
+						},
+					});
+					if (!backgroundedBuiltin) builtinCommandAborts.delete(builtinAbort);
+					if (!isCurrent()) return "cancelled";
+					if (builtinResult !== false) {
+						if (!("prompt" in builtinResult)) {
+							if (builtinResult.agentInvoked === true && ticket) {
+								void session.waitForIdle().then(
+									() => promptResults.settle(ticket),
+									(idleError: unknown) =>
+										promptResults.fail(
+											ticket,
+											idleError instanceof Error ? idleError.message : String(idleError),
+										),
+								);
+								return "builtin-agent";
+							}
+							return "local";
 						}
-						return "local";
+						text = builtinResult.prompt;
 					}
-					text = builtinResult.prompt;
+				} finally {
+					releaseSettle();
 				}
 			}
 			if (!isCurrent() || !ticket) return "cancelled";
@@ -2146,6 +2176,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						...(command.type === "prompt" ? { streamingBehavior: command.streamingBehavior } : {}),
 						onPromptAdmitted,
 						origin: "outside",
+						throwOnDrop: true,
+						onPromptQueued: queued => promptResults.queued(ticket, queued),
 					}),
 				results: promptResults,
 				onError: onPromptError(command.id, command.type),
@@ -2192,10 +2224,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						return success(id, "prompt", { agentInvoked: false });
 					}
 					if (outcome === "builtin-agent") return success(id, "prompt", { agentInvoked: true });
-					if (outcome === "cancelled") {
-						promptResults.settle(ticket);
-						return success(id, "prompt");
-					}
+					if (outcome === "cancelled") promptResults.dropped(ticket);
 					return success(id, "prompt");
 				} catch (promptSetupError) {
 					promptResults.discard(ticket);
@@ -2218,7 +2247,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				}
 				return fitRemoveQueuedMessageResponse(
 					id,
-					session.takeQueuedMessage(command.message, command.queue),
+					promptResults.withdraw(() => session.takeQueuedMessage(command.message, command.queue)),
 					frameEncoder.maxResponseBytes,
 				);
 			}
@@ -2241,7 +2270,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				// Mirrors the TUI Esc restore: withdraw queued user input (including input the run
 				// dequeued but never recorded) before aborting, so neither the aborted turn nor
 				// abort()'s stranded-queue drain can run it.
-				const restored = session.clearQueue({ forInterrupt: true });
+				const restored = promptResults.withdraw(() => session.clearQueue({ forInterrupt: true }));
 				goalController.stopForHostAbort();
 				abortBuiltinCommands("RPC command aborted by host");
 				await session.abort({ reason: USER_INTERRUPT_LABEL });
@@ -2255,7 +2284,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				const ticket = promptResults.begin(id);
 				void dispatchOrderedUserInput(command, ticket).then(
 					outcome => {
-						if (outcome === "cancelled") promptResults.settle(ticket);
+						if (outcome === "cancelled") promptResults.dropped(ticket);
 						else if (outcome === "local") promptResults.completeLocal(ticket);
 					},
 					(cause: unknown) => {
@@ -2320,43 +2349,50 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					const busy = new SessionBusyError("navigate the session tree");
 					return error(id, "navigate_tree", busy.message, "session_busy");
 				}
-				await btw.close();
-				// A goal continuation waiting to start is held until the navigation ends, then resumes (same session).
-				await goalController.beginSessionChange();
-				let result: NavigateTreeResult;
+				// Held from the first await to the response, as a session change holds it.
+				const releaseSettle = settleWatcher.hold();
 				try {
-					result = await session.navigateTree(command.entryId, {
-						summarize: command.summarize === true,
-						customInstructions:
-							typeof command.customInstructions === "string" ? command.customInstructions : undefined,
-						// Only to detect a re-answer, which moves nothing yet: refused below, since it needs a picker here.
-						allowAskReopen: true,
-						// Rechecked after the summary: work may have started while it ran.
-						requireIdle: true,
-						// An RPC client's request: input from outside the session.
-						origin: "outside",
+					await btw.close();
+					// A goal continuation waiting to start is held until the navigation ends, then resumes (same session).
+					await goalController.beginSessionChange();
+					let result: NavigateTreeResult;
+					try {
+						result = await session.navigateTree(command.entryId, {
+							summarize: command.summarize === true,
+							customInstructions:
+								typeof command.customInstructions === "string" ? command.customInstructions : undefined,
+							// Only to detect a re-answer, which moves nothing yet: refused below, since it needs a
+							// picker here.
+							allowAskReopen: true,
+							// Rechecked after the summary: work may have started while it ran.
+							requireIdle: true,
+							// An RPC client's request: input from outside the session.
+							origin: "outside",
+						});
+					} catch (err) {
+						if (err instanceof SessionBusyError) return error(id, "navigate_tree", err.message, "session_busy");
+						throw err;
+					} finally {
+						await goalController.endSessionChange();
+						// Respond only once a resumed continuation is scheduled.
+						await goalController.settled();
+					}
+					if (result.reopenAsk) {
+						return error(
+							id,
+							"navigate_tree",
+							"Re-answering an ask is not available over RPC; select another entry",
+							"ask_reanswer_unsupported",
+						);
+					}
+					return success(id, "navigate_tree", {
+						cancelled: result.cancelled,
+						aborted: result.aborted,
+						editorText: result.editorText,
 					});
-				} catch (err) {
-					if (err instanceof SessionBusyError) return error(id, "navigate_tree", err.message, "session_busy");
-					throw err;
 				} finally {
-					await goalController.endSessionChange();
-					// Respond only once a resumed continuation is scheduled.
-					await goalController.settled();
+					releaseSettle();
 				}
-				if (result.reopenAsk) {
-					return error(
-						id,
-						"navigate_tree",
-						"Re-answering an ask is not available over RPC; select another entry",
-						"ask_reanswer_unsupported",
-					);
-				}
-				return success(id, "navigate_tree", {
-					cancelled: result.cancelled,
-					aborted: result.aborted,
-					editorText: result.editorText,
-				});
 			}
 
 			case "abort_branch_summary": {
@@ -2422,8 +2458,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					autoCompactionEnabled: session.autoCompactionEnabled,
 					queuedMessageCount: session.queuedMessageCount,
 					hasPendingAsyncWork: session.hasPendingAsyncWork(),
-					// A scheduled goal continuation will start a turn: not settled.
-					isSettled: isSessionSettled(session, goalTurnScheduled),
+					// A scheduled goal continuation will start a turn: not settled. A "not settled"
+					// answer opens a stretch that `session_settled` closes.
+					isSettled: settleWatcher.isSettled(),
 					queuedMessages: {
 						steering: [...queuedMessages.steering],
 						followUp: [...queuedMessages.followUp],
@@ -3186,6 +3223,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					// Reattaches only if the session actually changed, then re-checks settlement.
 					// A change that throws may already have detached the run: count it as detached.
 					await goalController.endSessionChange({ detachedRun: detachesRun && result?.cancelled !== true });
+					// A reconcile this change queued behind a running one can outlast every handler's hold:
+					// hold settlement until it has run. Never awaited here, since an extension hook inside
+					// that running reconcile may be what started this change.
+					const releaseTail = settleWatcher.hold();
+					void goalController.settled().then(releaseTail, releaseTail);
 					if (result && !result.cancelled) {
 						// As for the host's new/switch commands: a detached run never yields, so
 						// close the prompts it was answering. Branch and navigation leave a live

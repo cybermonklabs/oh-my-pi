@@ -102,26 +102,37 @@ export function createAgentHubRuntime(
 /**
  * Agent Hub cost total for the main session's subagent tree (descendants
  * included). Excludes the main session's own advisors, which the status line
- * bills separately. Refs with a transcript count only inside `rootSessionFile`'s
- * artifacts tree (the process-global registry keeps earlier sessions' agents);
- * file-less refs count only while this session's observer tracks them.
+ * bills separately. A ref whose record names its main session
+ * (`history.rootSessionId`, written at spawn and restore) counts when that is
+ * `rootSessionId`, with or without a transcript (a run with no session keeps
+ * its subagents' transcripts outside any session tree). A record that names
+ * none (written before records named it) counts by its transcript, only
+ * inside `rootSessionFile`'s artifacts tree (the process-global registry keeps
+ * earlier sessions' agents), and a file-less one only while this session's
+ * observer tracks it.
  */
 export function sumSubagentTreeCost(args: {
 	refs: readonly AgentRef[];
 	observers: SessionObserverRegistry;
 	rootSessionFile: string | undefined;
+	/** Id of the main session whose tree is summed. */
+	rootSessionId?: string;
 	sessionCosts: WeakMap<object, AgentCostSnapshot>;
 }): number {
-	const { observers, rootSessionFile, sessionCosts } = args;
+	const { observers, rootSessionFile, rootSessionId, sessionCosts } = args;
 	const rows: AgentRef[] = [];
 	const observedById = new Map<string, ObservableSession>();
 	for (const ref of args.refs) {
 		if (ref.id === MAIN_AGENT_ID) continue;
 		if (ref.kind === "advisor" && (ref.parentId ?? MAIN_AGENT_ID) === MAIN_AGENT_ID) continue;
 		const observed = observers.getSession(ref.id);
-		const inTree = ref.sessionFile
-			? rootSessionFile !== undefined && sessionFileBelongsToRoot(ref.sessionFile, rootSessionFile)
-			: observed !== undefined;
+		const refRootSessionId = ref.history?.rootSessionId;
+		const inTree =
+			refRootSessionId !== undefined
+				? refRootSessionId === rootSessionId
+				: ref.sessionFile
+					? rootSessionFile !== undefined && sessionFileBelongsToRoot(ref.sessionFile, rootSessionFile)
+					: observed !== undefined;
 		if (!inTree) continue;
 		rows.push(ref);
 		if (observed) observedById.set(ref.id, observed);

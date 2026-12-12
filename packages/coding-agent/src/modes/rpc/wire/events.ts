@@ -37,6 +37,7 @@ export const eventDefs = {
 		"awaitingAsyncWork?": doc("boolean", "Non-terminal end whose only possible resume is a background-job result."),
 		"telemetry?": JSON_OBJECT,
 		"coverage?": JSON_OBJECT,
+		"stop?": JSON_OBJECT,
 	},
 	TurnStartEvent: { type: "'turn_start'" },
 	TurnEndEvent: { type: "'turn_end'", message: "AgentMessage", toolResults: "ToolResultMessage[]" },

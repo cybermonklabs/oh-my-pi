@@ -255,8 +255,21 @@ export interface RpcPromptError {
 	 * `session_busy`: the agent was busy: the prompt was refused, or it waited at least 30 s and another run still held the agent.
 	 * `cyber_policy`: OpenAI refused the content for cybersecurity risk, or omp held the request after such a
 	 * refusal; resubmitting the same content is refused again.
+	 * `model_cooldown` (retryable): every model the turn can use is cooling past `retry.maxDelayMs`, so omp sent
+	 * nothing; resubmit after `retryAtMs` (`route` names the cooldown that ends soonest).
+	 * `context_overflow`: the model the turn chose (`route`) cannot hold its context, compacted or not, so omp sent
+	 * nothing.
+	 * `no_route`: no model the turn can use may serve it (each is above the effort cap or held back by the turn) and
+	 * none is cooling, so omp sent nothing (`route` names the model the turn asked for).
 	 */
-	code?: "cost_cap" | "session_busy" | "cyber_policy";
+	code?: "cost_cap" | "session_busy" | "cyber_policy" | "model_cooldown" | "context_overflow" | "no_route";
+	/**
+	 * For `model_cooldown`: the route whose cooldown ends soonest; for `context_overflow`: the route chosen; for
+	 * `no_route`: the model the turn asked for.
+	 */
+	route?: string;
+	/** For `model_cooldown`: when that cooldown ends (epoch ms). */
+	retryAtMs?: number;
 }
 
 /**

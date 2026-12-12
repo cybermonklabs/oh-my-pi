@@ -56,6 +56,8 @@ import type { SettingsGatedToolDelta, SystemPromptRebuilder } from "./session-to
 import type { CostGateApi } from "./cost-gate";
 import type { CyberPolicyClosureApi } from "./cyber-policy-closure";
 import type { SessionManager } from "./session-manager";
+import type { CustomMessage } from "./messages";
+import type { ModelCandidates } from "./retry-fallback-chains";
 
 /** Maximum time the interactive shutdown path waits for Mnemopi consolidation. */
 export const SHUTDOWN_CONSOLIDATE_BUDGET_MS = 1_500;
@@ -249,7 +251,8 @@ export interface AgentSessionConfig {
 	costGate?: CostGateApi;
 	/**
 	 * The session tree's cyber-policy closure; a subagent receives its root's. Without one the session
-	 * owns a closure of its own, which only its own prompts from a person end.
+	 * owns a closure of its own. No input ends its hold, which ends only at its deadline
+	 * (`retry.cyberPolicyCooldownMs`).
 	 */
 	cyberPolicyClosure?: CyberPolicyClosureApi;
 	/** The session's spawn policy (an agent's `spawns` frontmatter): which agents it may spawn. Defaults to `*`, any. */
@@ -275,8 +278,12 @@ export interface AgentSessionConfig {
 	 * and context promotion is off. A hinted role (the advisor's) keeps its own chain.
 	 */
 	exclusiveRetryFallbackRole?: string;
-	/** Retry chain ownership when startup selected one of its fallback entries. */
-	initialRetryFallback?: InitialRetryFallbackState;
+	/**
+	 * The candidates a list gave the requested model (its role, the list's later models and the tail after the
+	 * model's own chain: a spawn's default chain, then the parent's model a task spawn or cold revive names), as
+	 * `TurnRecovery.routeCandidates` reads them. They are this session's alone, never read from a shared `Settings`.
+	 */
+	modelCandidates?: ModelCandidates;
 	/** Skip retry.fallbackChains validation at construction; the host calls `validateRetryFallbackChains()` later. */
 	deferRetryFallbackValidation?: boolean;
 	/**
@@ -415,8 +422,11 @@ export interface AgentSessionConfig {
 	onSseEvent?: SimpleStreamOptions["onSseEvent"];
 	/** Per-session raw SSE diagnostic buffer. */
 	rawSseDebugBuffer?: RawSseDebugBuffer;
-	/** Current session message-to-LLM conversion pipeline. */
-	convertToLlm?: (messages: AgentMessage[]) => Message[] | Promise<Message[]>;
+	/**
+	 * Current session message-to-LLM conversion pipeline, for a request to `model` (a side request's route; by
+	 * default the agent's model): its images go out as that model reads them.
+	 */
+	convertToLlm?: (messages: AgentMessage[], model?: Model) => Message[] | Promise<Message[]>;
 	/** System prompt builder that can consider tool availability. */
 	rebuildSystemPrompt?: SystemPromptRebuilder;
 	/** Each setting the startup system prompt's build read, with the value it read: a bound prompt holds their changes. */
@@ -539,10 +549,22 @@ export interface AgentSessionConfig {
  * `"outside"`: a person, or the harness or an RPC client on their behalf (typed input, an RPC
  * prompt, steer, follow-up or skill command, the CLI's initial message, the `.`/`c` continue, an
  * extension relaying a person's turn). Anything else, unset included, came from inside the session:
- * its extensions, loops, job results, queued drains, other agents. Only outside input ends the
- * session's cyber-policy closure.
+ * its extensions, loops, job results, queued drains, other agents. No input of either kind ends a
+ * route's cooldown or the cyber-policy hold: each ends at its deadline.
  */
 export type InputOrigin = "outside" | "inside";
+
+/** Lifetime of a tagged extension input until it opens a run or enters a queue. */
+export interface QueuedInputAdmission {
+	readonly withdrawn: boolean;
+	readonly signal: AbortSignal;
+	/** Make this input withdrawable once it is preparing for a queue. */
+	track(): void;
+	/** Allow withdrawal during an idle skill's read only behind a competing run. The returned function ends the read. */
+	trackSkillRead(): () => void;
+	/** Stop tracking admission. Transfer staged effects only if the input entered the queue. */
+	finish(admitted?: boolean): void;
+}
 
 /** Options for AgentSession.prompt(). */
 export interface PromptOptions {
@@ -557,8 +579,8 @@ export interface PromptOptions {
 	 */
 	runCommands?: boolean;
 	/**
-	 * Reject with `PromptDroppedError` when the prompt is dropped before
-	 * reaching the agent, instead of resolving `true` (default: false).
+	 * Reject with `PromptDroppedError` when `prompt()` or `promptCustomMessage()`
+	 * drops the prompt before reaching the agent (default: false).
 	 */
 	throwOnDrop?: boolean;
 	/** Image attachments. */
@@ -589,6 +611,10 @@ export interface PromptOptions {
 	attribution?: MessageAttribution;
 	/** Caller correlation id recorded as `tag` on the user message this prompt submits (see `sendUserInput`). */
 	tag?: string;
+	/** Internal admission shared with the extension input handler. */
+	inputAdmission?: QueuedInputAdmission;
+	/** Prepare a tagged input's effects and track it immediately if it is queue-bound. */
+	prepareInput?: (queueBound: boolean) => QueuedInputAdmission;
 	/** Skip pre-send compaction checks for this prompt. */
 	skipCompactionCheck?: boolean;
 	/** Delegator's open-endedness description (task tool `solutionSpace`); replaces the prompt as `auto` thinking classification input. */
@@ -825,6 +851,18 @@ export interface EphemeralTurnOptions {
 	history?: readonly Message[];
 	/** Opaque provider-lineage key for a series of related side turns. Rotate it after cancellation or failure before retrying. */
 	conversationKey?: string;
+	/**
+	 * The keyed conversation's topic (a `/btw` record id), which outlives the rotations of `conversationKey`: the
+	 * instruction-section notices its turns sent are kept by topic, so a follow-up after a failed or cancelled turn
+	 * places them as the turns before it did. Defaults to `conversationKey`.
+	 */
+	topicId?: string;
+	/**
+	 * The notices the topic's earlier turns sent ({@link EphemeralTurnResult.notices}), as saved with the topic. Read
+	 * when this session keeps none for the topic (a reopened session): each is replayed before its turn while the main
+	 * conversation's base is the one they were computed against.
+	 */
+	notices?: SideConversationNotices;
 	/** Omit tool definitions and request no tool calls. Rejects before inference on transports with mandatory native tools (Cursor). Tool calls are never executed, even when this option is omitted. */
 	tools?: false;
 	/** Optional positive safe-integer output-token cap. Transports that omit or overwrite caller output limits reject this option before inference. On budget-thinking models a cap disables optional thinking (models that require it reject the cap). */
@@ -843,6 +881,12 @@ export interface EphemeralTurnOptions {
 	onUsage?: (message: AssistantMessage) => void;
 	signal?: AbortSignal;
 	dedupeReply?: boolean;
+	/**
+	 * Send only on the route serving the session (`AgentSession.model`), whose prompt cache the caller judged
+	 * (`AgentSession.promptCacheExpiresAt`): when the router chooses another route for the turn, it rejects before
+	 * anything is built and sends nothing.
+	 */
+	servingRouteOnly?: boolean;
 	/** UTF-8 byte cap of the deduped reply (default 4 KiB); `Infinity` keeps a long answer whole. */
 	replyMaxBytes?: number;
 }
@@ -851,4 +895,44 @@ export interface EphemeralTurnOptions {
 export interface EphemeralTurnResult {
 	replyText: string;
 	assistantMessage: AssistantMessage;
+	/**
+	 * For a keyed conversation (`conversationKey`): the notices the topic's turns sent up to this one, this turn's
+	 * included, against the base this request read. Save them with the topic and pass them back as
+	 * {@link EphemeralTurnOptions.notices}, so a follow-up in a later process sends the same bytes.
+	 */
+	notices?: SideConversationNotices;
+}
+
+/**
+ * The instruction-section notices a keyed side conversation (a `/btw` topic) sent, each with the side turn it came
+ * before, and the main conversation they were computed against. A follow-up on the same base replays each notice right
+ * before its turn, so it sends the bytes the earlier requests sent and reads their cached prefix; on another base they
+ * are dropped, and what is due is told after the replayed turns.
+ *
+ * A `/btw` topic keeps this as JSON in `entry-<id>.notices`, beside its record `entry-<id>.json`, in the session's
+ * `btw-history/` directory (`BtwHistoryStore`), so a reopened session places them too. The record's own format does
+ * not change: a build that predates the file reads every record and ignores the file.
+ */
+export interface SideConversationNotices {
+	/** Digest of the base system prompt the notices were computed against (`currentPromptDigest`). */
+	promptDigest: string;
+	/** How many messages of the main conversation the side requests carried before their own. */
+	baseLength: number;
+	/**
+	 * The id of the main conversation's newest conversation entry then, on its branch (`null` when it had none): what a
+	 * reopened session compares in place of the live last message. Entries that hold no message (the exit marker a
+	 * closing process appends) do not move it. Absent when the base ended with a reply still streaming, which no entry
+	 * holds: no later request can tell it reads the same base.
+	 */
+	baseEntryId?: string | null;
+	/** Each notice as it went out, in the order sent. */
+	notices: SideConversationNotice[];
+}
+
+/** One instruction-section notice a side conversation sent. */
+export interface SideConversationNotice {
+	/** The side turn it came right before: 0 for the topic's first question, n for its n-th follow-up. */
+	turn: number;
+	/** The notice as sent: its full text (`content`) and the section it tells (`details`). */
+	message: CustomMessage;
 }

@@ -842,6 +842,9 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 			: logger.time("resolveActiveRepoContext", () => resolveActiveRepoContext(resolvedCwd));
 	// "none" (explicit off — and every subagent) omits the block and skips the file lookup.
 	const bundledPersonality = personality === "none" ? "" : PERSONALITY_SPECS[personality].trim();
+	// The file is read outside the preparation deadline: a read that passed it would send the bundled preset in the
+	// first requests and the file in the next rebuild's, and the file renders outside every compared instruction
+	// section, so no notice could tell the model of it. The read is one small local file; a missing one is no wait.
 	const personalityPromise: Promise<string> =
 		personality === "none"
 			? Promise.resolve("")
@@ -880,7 +883,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		withDeadline("loadSkills", skillsPromise, prepDefaults.skills),
 		withDeadline("buildWorkspaceTree", workspaceTreePromise, prepDefaults.workspaceTree),
 		withDeadline("resolveActiveRepoContext", activeRepoContextPromise, prepDefaults.activeRepoContext),
-		withDeadline("loadPersonalityOverride", personalityPromise, bundledPersonality),
+		personalityPromise,
 	]);
 	clearTimeout(deadlineTimer);
 	const agentsMdFiles = noContextFiles

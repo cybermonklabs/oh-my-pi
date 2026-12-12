@@ -5,7 +5,7 @@
  * when a woken subagent re-yields, so a parent reads the same shape (status,
  * preview, `agent://` pointer) regardless of which path delivered it.
  */
-import { escapeXmlAttribute, escapeXmlText, prompt } from "@oh-my-pi/pi-utils";
+import { escapeXmlAttribute, prompt } from "@oh-my-pi/pi-utils";
 import taskSummaryTemplate from "../prompts/tools/task-summary.md" with { type: "text" };
 import { AgentRegistry, isResumable } from "../registry/agent-registry";
 import { ASYNC_INLINE_RESULT_MAX_CHARS } from "../session/async-job-delivery";
@@ -94,11 +94,10 @@ export function formatTaskResultSummary(
 	// not read as resumable.
 	const resumable = !result.isolated && isResumable(AgentRegistry.global().get(result.id));
 	const budgetCrossed = result.budgetCrossed === true;
-	// A fallback answered for the requested model: name what served, and why
-	// when the session started on it, so the parent never reads a substituted
-	// run as the model it dispatched. The template renders unescaped, so the
-	// selectors are escaped as attribute values and the reason, which quotes
-	// them, as element text: neither can close the `<model>` line early.
+	// A fallback answered for the requested model: name what served, so the
+	// parent never reads a substituted run as the model it dispatched. The
+	// template renders unescaped, so the selectors are escaped as attribute
+	// values: neither can close the `<model>` line early.
 	const modelFallback =
 		result.resolvedModelIsFallback && result.resolvedModel
 			? {
@@ -107,10 +106,6 @@ export function formatTaskResultSummary(
 						result.modelOverride === undefined
 							? undefined
 							: escapeXmlAttribute([result.modelOverride].flat().join(", ")),
-					reason:
-						result.resolvedModelFallbackReason === undefined
-							? undefined
-							: escapeXmlText(result.resolvedModelFallbackReason),
 				}
 			: undefined;
 	const render = (truncated: boolean): string =>

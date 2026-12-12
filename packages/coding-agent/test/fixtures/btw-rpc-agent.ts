@@ -14,7 +14,9 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 // `runEphemeralTurn` (the provider stream is covered by AgentSession tests): a question
 // containing "slow" streams one chunk, then waits for its abort signal, where it writes
 // `btw-aborted` and emits a late chunk that must never reach the host; "fail" rejects;
-// anything else streams two chunks naming the number of replayed context messages.
+// "notice" sends one instruction-section notice, returns it, and answers with the turn's topic
+// and the notices it was handed; anything else streams two chunks naming the number of replayed
+// context messages.
 const cwd = process.cwd();
 const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
 authStorage.keys.setRuntime("anthropic", "test-key");
@@ -79,6 +81,30 @@ session.runEphemeralTurn = async args => {
 			{ once: true },
 		);
 		return promise;
+	}
+	if (args.promptText.includes("notice")) {
+		const text = `Topic ${args.topicId} handed ${JSON.stringify(args.notices ?? null)}`;
+		args.onTextDelta?.(text);
+		return {
+			...reply(text),
+			notices: {
+				promptDigest: "prompt-digest",
+				baseLength: 0,
+				baseEntryId: null,
+				notices: [
+					{
+						turn: 0,
+						message: {
+							role: "custom" as const,
+							customType: "instruction-section-notice",
+							content: "<system-notice>Build with ninja.</system-notice>",
+							display: false,
+							timestamp: 3,
+						},
+					},
+				],
+			},
+		};
 	}
 	const text = `Answer with ${args.history?.length ?? 0} context messages.`;
 	args.onTextDelta?.(text.slice(0, 7));

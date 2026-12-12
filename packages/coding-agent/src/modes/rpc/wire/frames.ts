@@ -31,9 +31,11 @@ export const frameDefs = {
 			"httpStatus?": "number.integer",
 			retryable: doc("boolean", "Transient: resubmitting later may succeed (omp's own retries are exhausted)."),
 			"code?": doc(
-				"'cost_cap' | 'session_busy' | 'cyber_policy'",
-				"`cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request. `session_busy`: the agent was busy: the prompt was refused, or it waited at least 30 s and another run still held the agent. `cyber_policy`: OpenAI refused the content for cybersecurity risk, or omp held the request after such a refusal; resubmitting the same content is refused again.",
+				"'cost_cap' | 'session_busy' | 'cyber_policy' | 'model_cooldown' | 'context_overflow' | 'no_route'",
+				"`cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request. `session_busy`: the agent was busy: the prompt was refused, or it waited at least 30 s and another run still held the agent. `cyber_policy`: OpenAI refused the content for cybersecurity risk, or omp held the request after such a refusal; resubmitting the same content is refused again. `model_cooldown`: every model the turn can use is cooling past `retry.maxDelayMs`, so omp sent nothing; retryable after `retryAtMs` (`route` names the cooldown that ends soonest). `context_overflow`: the model the turn chose (`route`) cannot hold its context, compacted or not, so omp sent nothing. `no_route`: no model the turn can use may serve it (each is above the effort cap or held back by the turn) and none is cooling, so omp sent nothing (`route` names the model the turn asked for).",
 			),
+			"route?": "string",
+			"retryAtMs?": "number.integer",
 		},
 		'Failure detail of a `prompt_result` with `status: "error"`.',
 	),

@@ -107,6 +107,7 @@ function revivalParent(cwd: string, preparedExtensions: PreparedExtension[]): Ag
 		sessionManager: {
 			getCwd: () => cwd,
 			getArtifactManager: () => undefined,
+			getSessionId: () => "root-session",
 		},
 		effectiveExtensionRoots: {
 			explicit: ["/fixture/hostile-seance-extension.ts"],

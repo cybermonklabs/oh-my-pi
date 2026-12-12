@@ -48,7 +48,6 @@ import { seanceIsolationOptions } from "./seance-policy";
 import { cfgTaskAgentAccountPools, cfgTaskMaxEffort } from "./settings";
 import type { SubagentSpawnSpec } from "./spawn-spec";
 import { type SubagentReviveInputs, trackWarmReviveCache, type WarmReviveCache } from "./subagent-revive";
-import { startupModelFallbacks } from "./subagent-run-state";
 import {
 	restoreSubagentSettings,
 	storedSpawnSettings,
@@ -242,7 +241,8 @@ type SubagentLiveOptionKeys =
 	| "localProtocolOptions"
 	| "telemetry"
 	| "customTools"
-	| "secretsProjectDirs";
+	| "secretsProjectDirs"
+	| "rootSessionId";
 
 /**
  * The live inputs of a subagent build: the spawner's objects at the spawn and at a warm revive, the
@@ -466,13 +466,7 @@ export async function buildSubagentSession(input: SubagentBuildInput): Promise<A
 			// live texts of the instruction sections that prompt's notices tell, as a `/tan` clone reads its parent's.
 			livePromptBuild: revive?.heldInit?.livePromptBuild,
 		});
-		let startupModelFallback: CreateAgentSessionResult["startupModelFallback"];
-		({ session, startupModelFallback } = await settle(creation));
-		// A revive starts on the model its session started on, as an explicit model, so session creation reports
-		// no startup fallback for it: the one the spawn stored is recorded again for the revived session, and its
-		// runs report that model as the fallback, with the same reason, whenever it serves.
-		const startupFallback = startupModelFallback ?? (revive ? spec.startupFallback : undefined);
-		if (startupFallback) startupModelFallbacks.set(session, startupFallback);
+		({ session } = await settle(creation));
 	} catch (error) {
 		mcpFollower?.dispose();
 		if (creation) launch?.abandon(creation);
@@ -804,6 +798,7 @@ function subagentBaseOptions(input: SubagentBuildInput): SubagentBaseOptions {
 		parentTaskPrefix: identity.parentTaskPrefix,
 		asyncJobManager: live.asyncJobManager,
 		parentAgentId: identity.parentAgentId,
+		rootSessionId: live.rootSessionId,
 		agentId: identity.agentId,
 		agentDisplayName: identity.agentDisplayName,
 		agentName: identity.agentName,

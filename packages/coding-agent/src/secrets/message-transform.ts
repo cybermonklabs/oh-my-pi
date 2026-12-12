@@ -8,6 +8,12 @@ import type {
 	ProviderPayload,
 	TextContent,
 } from "@oh-my-pi/pi-ai";
+import {
+	getLeftOutTurns,
+	type LeftOutTurn,
+	type LeftOutTurnsCarrier,
+	setLeftOutTurns,
+} from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { isRecord, stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import type { SessionContext } from "../session/session-context";
 import type { JsonValue, SecretObfuscator } from "./obfuscator";
@@ -34,36 +40,62 @@ export function deobfuscateSessionContext(
 	return messages === sessionContext.messages ? sessionContext : { ...sessionContext, messages };
 }
 
+function deobfuscateLeftOutTurns(obfuscator: SecretObfuscator, turns: readonly LeftOutTurn[]): readonly LeftOutTurn[] {
+	let changed = false;
+	const next = turns.map((turn): LeftOutTurn => {
+		if (turn.role !== "assistant") return turn;
+		const content = deobfuscateAssistantContent(obfuscator, turn.content);
+		if (content === turn.content) return turn;
+		changed = true;
+		return { ...turn, content };
+	});
+	return changed ? next : turns;
+}
+
 export function deobfuscateAgentMessages(obfuscator: SecretObfuscator, messages: AgentMessage[]): AgentMessage[] {
 	const deob = (text: string): string => obfuscator.deobfuscate(text);
 	let changed = false;
 	const result = messages.map((message): AgentMessage => {
+		let updated: AgentMessage = message;
 		switch (message.role) {
 			case "assistant": {
 				const content = deobfuscateAssistantContent(obfuscator, message.content);
-				if (content === message.content) return message;
-				changed = true;
-				return { ...message, content };
+				if (content !== message.content) {
+					changed = true;
+					updated = { ...message, content };
+				}
+				break;
 			}
 			case "branchSummary": {
 				const summary = deob(message.summary);
-				if (summary === message.summary) return message;
-				changed = true;
-				return { ...message, summary };
+				if (summary !== message.summary) {
+					changed = true;
+					updated = { ...message, summary };
+				}
+				break;
 			}
 			case "compactionSummary": {
 				const summary = deob(message.summary);
 				const shortSummary = message.shortSummary === undefined ? undefined : deob(message.shortSummary);
 				const blocks = message.blocks === undefined ? undefined : deobfuscateTextBlocks(obfuscator, message.blocks);
-				if (summary === message.summary && shortSummary === message.shortSummary && blocks === message.blocks) {
-					return message;
+				if (summary !== message.summary || shortSummary !== message.shortSummary || blocks !== message.blocks) {
+					changed = true;
+					updated = { ...message, summary, shortSummary, blocks };
 				}
-				changed = true;
-				return { ...message, summary, shortSummary, blocks };
+				break;
 			}
-			default:
-				return message;
 		}
+		const leftOut = getLeftOutTurns(message);
+		if (leftOut?.length) {
+			const deobLeftOut = deobfuscateLeftOutTurns(obfuscator, leftOut);
+			if (deobLeftOut !== leftOut) {
+				changed = true;
+				const copy: AgentMessage & LeftOutTurnsCarrier = updated === message ? { ...message } : updated;
+				setLeftOutTurns(copy, deobLeftOut);
+				updated = copy;
+			}
+		}
+		return updated;
 	});
 	return changed ? result : messages;
 }

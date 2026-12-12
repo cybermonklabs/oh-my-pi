@@ -1007,7 +1007,7 @@ describe("subagent runtime fallback on a real provider error", () => {
 			modelRegistry,
 			getSessionFile: () => null,
 			getSessionSpawns: () => "*",
-			getActiveModelString: () => parentModel,
+			getRequestedModelPatterns: () => [parentModel],
 			enableMCP: false,
 			enableLsp: false,
 			enableIrc: false,
@@ -1056,6 +1056,8 @@ describe("subagent runtime fallback on a real provider error", () => {
 			[named, listed, other],
 			namedWorkerSettings({
 				"task.namedModelFallback": false,
+				// The named model still cools (45 to 75 s) when the listed one fails: past this bound the task ends.
+				"retry.maxDelayMs": 1_000,
 				"retry.fallbackChains": { [NAMED]: [OTHER], [LISTED]: [OTHER], default: [OTHER] },
 			}),
 			{ modelOverride: [NAMED, LISTED] },
@@ -1064,7 +1066,8 @@ describe("subagent runtime fallback on a real provider error", () => {
 		expect(listed.calls.length).toBeGreaterThan(0);
 		expect(other.calls).toHaveLength(0);
 		expect(result.exitCode).not.toBe(0);
-		expect(result.error).toContain(`[${LISTED}]`);
+		// Both listed models cool past retry.maxDelayMs: the task ends with the stop that names the soonest of them.
+		expect(result.error).toContain("Every model this turn can use is cooling");
 		expect(result.error).toContain(OVERLOADED);
 	});
 

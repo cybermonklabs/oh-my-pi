@@ -676,8 +676,9 @@ export class SelectorController {
 	async showAgentsDashboard(): Promise<void> {
 		if (this.#focusOpenMenu("agents-dashboard")) return;
 		const menu = this.#claimMenu("agents-dashboard");
-		const activeModel = this.ctx.session.model;
-		const activeModelPattern = activeModel ? `${activeModel.provider}/${activeModel.id}` : undefined;
+		// An agent that inherits takes the model the session asked for, not the route serving it.
+		const requestedModel = this.ctx.session.requestedModel ?? this.ctx.session.model;
+		const activeModelPattern = requestedModel ? `${requestedModel.provider}/${requestedModel.id}` : undefined;
 		const defaultModelPattern = this.ctx.settings.getModelRole("default");
 		let closed = false;
 		const done = () => {
@@ -833,7 +834,8 @@ export class SelectorController {
 		}
 		const viewed = this.ctx.viewSession;
 		const currentContextTokens = viewed.getContextUsage()?.tokens ?? 0;
-		const current = viewed.model;
+		// The picker marks the model the session asked for; the route serving it shows in the status line.
+		const current = viewed.requestedModel ?? viewed.model;
 		const quickRoleOrder = cfgCycleOrder.get(this.ctx.settings);
 		const quickRoleCycle = viewed.getRoleModelCycle(quickRoleOrder);
 		const currentSelector = selectOnly
@@ -953,6 +955,8 @@ export class SelectorController {
 			this.focusActiveEditorArea();
 			this.ctx.ui.requestRender();
 		};
+		// The hub marks the model the session asked for, not the route serving it.
+		const requestedModel = this.ctx.session.requestedModel ?? this.ctx.session.model;
 		const hub = new ModelHubComponent(
 			this.ctx.ui,
 			createModelBrowserSource(this.ctx.settings, model => this.ctx.session.effectiveServiceTier(model)),
@@ -1082,7 +1086,7 @@ export class SelectorController {
 								const resolved = resolveModelRoleValue(fallbackRoleValue, availableModels, {
 									settings: this.ctx.settings,
 								});
-								const live = this.ctx.session.model;
+								const live = this.ctx.session.requestedModel ?? this.ctx.session.model;
 								const liveDiffers =
 									!live ||
 									!resolved.model ||
@@ -1224,9 +1228,7 @@ export class SelectorController {
 			},
 			{
 				initialProviderId: hubOptions.initialProviderId,
-				currentSelector: this.ctx.session.model
-					? `${this.ctx.session.model.provider}/${this.ctx.session.model.id}`
-					: undefined,
+				currentSelector: requestedModel ? `${requestedModel.provider}/${requestedModel.id}` : undefined,
 			},
 		);
 		const menu = this.#claimMenu("model-hub");

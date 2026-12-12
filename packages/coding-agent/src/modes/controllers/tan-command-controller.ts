@@ -84,7 +84,8 @@ export class TanCommandController {
 
 		const session = this.ctx.session;
 
-		const model = session.model;
+		// The clone asks for the model this session asked for; its own runs choose the route that serves them.
+		const model = session.requestedModel ?? session.model;
 		if (!model) {
 			this.ctx.showError("No active model available for /tan.");
 			return false;
@@ -249,6 +250,8 @@ export class TanCommandController {
 								parentTaskPrefix: cloneId,
 								asyncJobManager: manager,
 								parentAgentId: ownerId,
+								// The clone's own spawns join the owner's subagent tree, as their transcripts nest in it.
+								rootSessionId: parentLocalSessionId,
 								agentRegistry,
 								disableExtensionDiscovery: true,
 								// `[]` is truthy and would make the child pick bindPreparedExtensions([])

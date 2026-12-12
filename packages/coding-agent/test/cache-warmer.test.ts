@@ -821,7 +821,7 @@ describe("cache warmer lifecycle", () => {
 		},
 	);
 
-	test("arms a forced tool choice the model sends as auto", async () => {
+	test("arms a forced tool choice the model sends as no tool_choice", async () => {
 		const h = harness();
 		const model = buildModel({
 			id: "claude-opus-5-5",
@@ -836,7 +836,7 @@ describe("cache warmer lifecycle", () => {
 			contextWindow: 200_000,
 			maxTokens: 8_192,
 		});
-		// Precondition: the model takes no forced tool choice; the provider sends the request with `auto`.
+		// Precondition: the model takes no forced tool choice; the provider sends the request with no `tool_choice`.
 		expect(model.compat).toMatchObject({ supportsForcedToolChoice: false });
 		const toolChoice: ToolChoice = { type: "tool", name: "write" };
 		h.warmer.start({ model, context: { messages: [] }, options: {} }, () => change(h));
@@ -936,8 +936,8 @@ describe("cache warmer lifecycle", () => {
 	);
 
 	// A wrapper transport sends the request as a model of its own: Factory Droid's Claude route as an Anthropic model,
-	// whose provider sends a forced choice the model line takes none of as `auto`.
-	test("arms a forced tool choice Factory Droid's Claude Opus 5.5 route sends as auto", () => {
+	// whose provider sends no `tool_choice` for a forced choice the model line takes none of.
+	test("arms a forced tool choice Factory Droid's Claude Opus 5.5 route sends as no tool_choice", () => {
 		const h = harness();
 		const model = { ...factoryModel("claude-opus-5-5"), promptCache: { short: 300, long: 3600 } };
 		// Precondition: the model line takes no forced tool choice on any host.

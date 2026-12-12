@@ -6,7 +6,10 @@ import * as path from "node:path";
 import {
 	IndexedSessionStorage,
 	type SessionStorageBackend,
+	type SessionStorageChunk,
+	type SessionStorageFullRead,
 	type SessionStorageIndexEntry,
+	type SessionStorageReadTitle,
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { SESSION_TITLE_SLOT_BYTES } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import {
@@ -15,26 +18,32 @@ import {
 	SessionWriteConflictError,
 	type WriteTextAtomicOptions,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { type SessionTitleUpdate, serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
+import {
+	parseTitleSlotLine,
+	type SessionTitleUpdate,
+	serializeTitleSlot,
+} from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 
+/**
+ * One session whose title metadata holds only the title updates that
+ * committed: the first one waits until the test fails it
+ * ({@link rejectFirstUpdate}), which commits nothing, and every later one
+ * commits at once. Readers get that title with the bytes, as a shared backend
+ * gives it to every store over it.
+ */
 class ControlledTitleUpdateBackend implements SessionStorageBackend {
 	readonly #sessionPath: string;
-	readonly #initialEntry: SessionStorageIndexEntry;
 	#content: string;
+	#mtimeMs = 1;
+	#title: SessionStorageReadTitle = { title: "Old", source: "auto", updatedAt: "t0" };
 	#firstUpdate: PromiseWithResolvers<void> | undefined;
 	#updateCount = 0;
+	/** Resolves once the first title update reached this backend. */
+	readonly firstUpdateStarted = Promise.withResolvers<void>();
 
 	constructor(sessionPath: string, content: string) {
 		this.#sessionPath = sessionPath;
 		this.#content = content;
-		this.#initialEntry = {
-			path: sessionPath,
-			size: content.length,
-			mtimeMs: 1,
-			title: "Old",
-			titleSource: "auto",
-			titleUpdatedAt: "t0",
-		};
 	}
 
 	init(): Promise<void> {
@@ -42,40 +51,53 @@ class ControlledTitleUpdateBackend implements SessionStorageBackend {
 	}
 
 	loadIndex(): Promise<Iterable<SessionStorageIndexEntry>> {
-		return Promise.resolve([this.#initialEntry]);
+		return Promise.resolve([
+			{ path: this.#sessionPath, size: Buffer.byteLength(this.#content), mtimeMs: this.#mtimeMs },
+		]);
 	}
 
-	readFull(path: string): Promise<string | null> {
-		return Promise.resolve(path === this.#sessionPath ? this.#content : null);
+	readFull(path: string): Promise<SessionStorageFullRead | null> {
+		return Promise.resolve(path === this.#sessionPath ? { text: this.#content, title: this.#title } : null);
 	}
 
-	readSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]> {
-		if (path !== this.#sessionPath) return Promise.resolve(["", ""]);
+	readSlices(
+		path: string,
+		prefixBytes: number,
+		suffixBytes: number,
+	): Promise<[string, string, SessionStorageReadTitle]> {
+		if (path !== this.#sessionPath) return Promise.resolve(["", "", undefined]);
 		const suffix = suffixBytes > 0 ? this.#content.slice(-suffixBytes) : "";
-		return Promise.resolve([this.#content.slice(0, prefixBytes), suffix]);
+		return Promise.resolve([this.#content.slice(0, prefixBytes), suffix, this.#title]);
 	}
 
-	writeFull(_path: string, content: string, _mtimeMs: number, _title?: SessionTitleUpdate): Promise<void> {
+	writeFull(_path: string, content: string, mtimeMs: number, title?: SessionTitleUpdate): Promise<void> {
 		this.#content = content;
+		this.#mtimeMs = mtimeMs;
+		this.#title = title;
 		return Promise.resolve();
 	}
 
-	append(_path: string, line: string, _mtimeMs: number): Promise<void> {
+	append(_path: string, line: string, mtimeMs: number): Promise<void> {
 		this.#content += line;
+		this.#mtimeMs = mtimeMs;
 		return Promise.resolve();
 	}
 
-	updateSessionTitle(_path: string, _title: SessionTitleUpdate, _mtimeMs: number): Promise<void> {
+	async updateSessionTitle(_path: string, title: SessionTitleUpdate, mtimeMs: number): Promise<void> {
 		this.#updateCount++;
 		if (this.#updateCount === 1) {
 			this.#firstUpdate = Promise.withResolvers<void>();
-			return this.#firstUpdate.promise;
+			this.firstUpdateStarted.resolve();
+			await this.#firstUpdate.promise;
 		}
-		return Promise.resolve();
+		this.#title = title;
+		this.#mtimeMs = mtimeMs;
 	}
 
-	truncate(_path: string, _mtimeMs: number): Promise<void> {
+	truncate(_path: string, mtimeMs: number): Promise<void> {
 		this.#content = "";
+		this.#mtimeMs = mtimeMs;
+		this.#title = undefined;
 		return Promise.resolve();
 	}
 
@@ -88,6 +110,7 @@ class ControlledTitleUpdateBackend implements SessionStorageBackend {
 		return Promise.resolve();
 	}
 
+	/** Fail the first title update before it commits anything. */
 	rejectFirstUpdate(error: Error): void {
 		if (!this.#firstUpdate) throw new Error("First title update has not started");
 		this.#firstUpdate.reject(error);
@@ -681,22 +704,78 @@ describe("FileSessionStorage.updateSessionTitle", () => {
 	});
 });
 
+describe("FileSessionStorage reads from an offset", () => {
+	let tempDir: string;
+
+	beforeEach(async () => {
+		tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), "omp-session-storage-bom-"));
+	});
+
+	afterEach(async () => {
+		await fsp.rm(tempDir, { recursive: true, force: true });
+	});
+
+	it("keeps a U+FEFF that a read from an offset starts at", async () => {
+		const storage = new FileSessionStorage();
+		const header = JSON.stringify({ type: "session", id: "s", timestamp: "t", cwd: tempDir });
+		const record = JSON.stringify({ type: "custom", customType: "pad", id: "pad", parentId: null, data: "\uFEFFp" });
+		const body = `${header}\n${record}\n`;
+		const rest = body.slice(body.indexOf("\uFEFF"));
+		const sessionPath = path.join(tempDir, "session.jsonl");
+		const archivePath = path.join(tempDir, "archived.jsonl.gz");
+		await Bun.write(sessionPath, body);
+		await Bun.write(archivePath, Bun.gzipSync(body));
+
+		expect({
+			from: await storage.readTextFrom(sessionPath, Buffer.byteLength(body) - Buffer.byteLength(rest)),
+			tail: (await storage.readTextSlices(sessionPath, 0, Buffer.byteLength(rest)))[1],
+			archivedTail: (await storage.readTextSlices(archivePath, 0, Buffer.byteLength(rest)))[1],
+		}).toEqual({ from: { text: rest, size: Buffer.byteLength(body) }, tail: rest, archivedTail: rest });
+	});
+});
+
 describe("IndexedSessionStorage.updateSessionTitle", () => {
+	const sessionPath = "/sessions/session.jsonl";
+	const content = `${serializeTitleSlot({ title: "Old", source: "auto", updatedAt: "t0" })}${JSON.stringify({
+		type: "session",
+		id: "session-id",
+		timestamp: "t0",
+		cwd: "/cwd",
+	})}\n`;
+
+	/** The title each reader of `storage` gives the session: its text, its head slice, its head window and its first line. */
+	async function titlesOf(storage: IndexedSessionStorage): Promise<Record<string, string | undefined>> {
+		const titleOf = (text: string): string | undefined => parseTitleSlotLine(text.split("\n")[0] ?? "")?.title;
+		let firstLine = "";
+		await storage.scanLines(sessionPath, line => {
+			firstLine = line;
+			return true;
+		});
+		return {
+			readText: titleOf(await storage.readText(sessionPath)),
+			readTextSlices: titleOf((await storage.readTextSlices(sessionPath, 256, 0))[0]),
+			readTextFrom: titleOf((await storage.readTextFrom(sessionPath, 0, 256)).text),
+			scanLines: titleOf(firstLine),
+		};
+	}
+
+	/** `title` from every reader {@link titlesOf} asks. */
+	function everywhere(title: string): Record<string, string> {
+		return { readText: title, readTextSlices: title, readTextFrom: title, scanLines: title };
+	}
+
+	// If this regresses, a title update that fails after a newer one was queued puts the old title back over the
+	// newer one, or the newer one's time, on this store or on another store over the same backend.
 	it("does not roll a newer optimistic title back when an older backend write fails", async () => {
-		const sessionPath = "/sessions/session.jsonl";
-		const content = `${serializeTitleSlot({ title: "Old", source: "auto", updatedAt: "t0" })}${JSON.stringify({
-			type: "session",
-			id: "session-id",
-			timestamp: "t0",
-			cwd: "/cwd",
-		})}\n`;
 		const backend = new ControlledTitleUpdateBackend(sessionPath, content);
 		const storage = new IndexedSessionStorage(backend);
 		await storage.initialize();
+		const peer = new IndexedSessionStorage(backend);
+		await peer.initialize();
 
 		const first = storage.updateSessionTitle(sessionPath, { title: "First", source: "auto", updatedAt: "t1" });
 		const second = storage.updateSessionTitle(sessionPath, { title: "Second", source: "user", updatedAt: "t2" });
-		for (let i = 0; i < 10; i++) await Promise.resolve();
+		await backend.firstUpdateStarted.promise;
 
 		backend.rejectFirstUpdate(new Error("first title write failed"));
 		await expect(first).rejects.toThrow("first title write failed");
@@ -704,17 +783,56 @@ describe("IndexedSessionStorage.updateSessionTitle", () => {
 
 		const [slotLine] = (await storage.readText(sessionPath)).split("\n");
 		expect(JSON.parse(slotLine)).toMatchObject({ type: "title", title: "Second", source: "user", updatedAt: "t2" });
+		const local = storage.statSync(sessionPath).mtimeMs;
+		await peer.refresh();
+		expect({
+			local: await titlesOf(storage),
+			peer: await titlesOf(peer),
+			timeIsTheCommittedOne: local === peer.statSync(sessionPath).mtimeMs && local > 1,
+		}).toEqual({ local: everywhere("Second"), peer: everywhere("Second"), timeIsTheCommittedOne: true });
+	});
+
+	// If this regresses, a title update the backend never stored shows on this store (or the update's time does)
+	// until a refresh, or a later update after it is lost on another store over the same backend.
+	it("keeps the durable title and time after a title write fails before it commits, and a later one wins everywhere", async () => {
+		const backend = new ControlledTitleUpdateBackend(sessionPath, content);
+		const storage = new IndexedSessionStorage(backend);
+		await storage.initialize();
+		const peer = new IndexedSessionStorage(backend);
+		await peer.initialize();
+		const before = storage.statSync(sessionPath).mtimeMs;
+
+		const failed = storage.updateSessionTitle(sessionPath, { title: "Lost", source: "user", updatedAt: "t1" });
+		await backend.firstUpdateStarted.promise;
+		backend.rejectFirstUpdate(new Error("title write failed before its commit"));
+		await expect(failed).rejects.toThrow("title write failed before its commit");
+		expect({
+			local: await titlesOf(storage),
+			peer: await titlesOf(peer),
+			time: storage.statSync(sessionPath).mtimeMs,
+		}).toEqual({ local: everywhere("Old"), peer: everywhere("Old"), time: before });
+
+		await storage.updateSessionTitle(sessionPath, { title: "Later", source: "user", updatedAt: "t2" });
+		expect({ local: await titlesOf(storage), peer: await titlesOf(peer) }).toEqual({
+			local: everywhere("Later"),
+			peer: everywhere("Later"),
+		});
 	});
 });
 
-/** A backend holding one session's stored bytes under the index row `row`, which it reads whole only. */
+/**
+ * A backend holding one session's stored bytes and title metadata under the
+ * index row `row`, which it reads whole only.
+ */
 class StoredSessionBackend implements SessionStorageBackend {
 	readonly bytes: Buffer;
 	readonly row: SessionStorageIndexEntry;
+	readonly title: SessionStorageReadTitle;
 
-	constructor(row: SessionStorageIndexEntry, content: string) {
+	constructor(row: SessionStorageIndexEntry, content: string, title: SessionStorageReadTitle) {
 		this.row = row;
 		this.bytes = Buffer.from(content, "utf-8");
+		this.title = title;
 	}
 
 	init(): Promise<void> {
@@ -723,11 +841,11 @@ class StoredSessionBackend implements SessionStorageBackend {
 	loadIndex(): Promise<Iterable<SessionStorageIndexEntry>> {
 		return Promise.resolve([this.row]);
 	}
-	readFull(path: string): Promise<string | null> {
-		return Promise.resolve(path === this.row.path ? this.bytes.toString("utf-8") : null);
+	readFull(path: string): Promise<SessionStorageFullRead | null> {
+		return Promise.resolve(path === this.row.path ? { text: this.bytes.toString("utf-8"), title: this.title } : null);
 	}
-	readSlices(): Promise<[string, string]> {
-		return Promise.resolve(["", ""]);
+	readSlices(): Promise<[string, string, undefined]> {
+		return Promise.resolve(["", "", undefined]);
 	}
 	writeFull(): Promise<void> {
 		return Promise.resolve();
@@ -753,13 +871,14 @@ class StoredSessionBackend implements SessionStorageBackend {
 class ChunkedSessionBackend extends StoredSessionBackend {
 	readonly #chunkBytes: number;
 
-	constructor(row: SessionStorageIndexEntry, content: string, chunkBytes: number) {
-		super(row, content);
+	constructor(row: SessionStorageIndexEntry, content: string, title: SessionStorageReadTitle, chunkBytes: number) {
+		super(row, content, title);
 		this.#chunkBytes = chunkBytes;
 	}
 
-	async *readChunks(path: string, fromByte: number): AsyncGenerator<Uint8Array> {
+	async *readChunks(path: string, fromByte: number): AsyncGenerator<SessionStorageChunk> {
 		if (path !== this.row.path) throw Object.assign(new Error(`File not found: ${path}`), { code: "ENOENT" });
+		yield { title: this.title };
 		for (let start = fromByte; start < this.bytes.byteLength; start += this.#chunkBytes) {
 			yield this.bytes.subarray(start, start + this.#chunkBytes);
 		}
@@ -768,20 +887,14 @@ class ChunkedSessionBackend extends StoredSessionBackend {
 
 describe("IndexedSessionStorage.readChunks", () => {
 	const sessionPath = "/sessions/chunked.jsonl";
-	// The stored body carries an older title slot; every read lays the index row's newer title over it.
-	const indexedSlot = serializeTitleSlot({ title: "Indexed", source: "user", updatedAt: "t1" });
+	// The stored body carries an older title slot; every read lays the newer title the backend reads with it over it.
+	const title: SessionTitleUpdate = { title: "Renamed", source: "user", updatedAt: "t1" };
+	const renamedSlot = serializeTitleSlot(title);
 	const stored =
 		serializeTitleSlot({ title: "Stored", source: "auto", updatedAt: "t0" }) +
 		`${JSON.stringify({ type: "session", id: "session-id", timestamp: "t0", cwd: "/cwd" })}\n` +
 		`${JSON.stringify({ type: "custom", id: "c1", data: "café ".repeat(60) })}\n`;
-	const row: SessionStorageIndexEntry = {
-		path: sessionPath,
-		size: Buffer.byteLength(stored, "utf-8"),
-		mtimeMs: 1,
-		title: "Indexed",
-		titleSource: "user",
-		titleUpdatedAt: "t1",
-	};
+	const row: SessionStorageIndexEntry = { path: sessionPath, size: Buffer.byteLength(stored, "utf-8"), mtimeMs: 1 };
 
 	async function readAll(chunks: AsyncIterable<Uint8Array>): Promise<Buffer> {
 		const parts: Uint8Array[] = [];
@@ -790,7 +903,7 @@ describe("IndexedSessionStorage.readChunks", () => {
 	}
 
 	it("reads the bytes readText reads from each offset when 100-byte chunks split the title slot", async () => {
-		const backend = new ChunkedSessionBackend(row, stored, 100);
+		const backend = new ChunkedSessionBackend(row, stored, title, 100);
 		const storage = new IndexedSessionStorage(backend);
 		await storage.initialize();
 		const readChunks = storage.readChunks;
@@ -801,18 +914,37 @@ describe("IndexedSessionStorage.readChunks", () => {
 
 		const read = await Promise.all(offsets.map(offset => readAll(readChunks(sessionPath, offset))));
 
-		expect(text.subarray(0, SESSION_TITLE_SLOT_BYTES).toString("utf-8")).toBe(indexedSlot);
+		expect(text.subarray(0, SESSION_TITLE_SLOT_BYTES).toString("utf-8")).toBe(renamedSlot);
 		expect(read).toEqual(offsets.map(offset => text.subarray(offset)));
-		// The slot is laid over a copy: the chunks the backend handed out keep the stored slot.
+		// The chunks the backend handed out keep the stored slot.
 		expect(backend.bytes.toString("utf-8")).toBe(stored);
 	});
 
 	it("is absent when the backend reads whole only, so callers read the text", async () => {
-		const storage = new IndexedSessionStorage(new StoredSessionBackend(row, stored));
+		const storage = new IndexedSessionStorage(new StoredSessionBackend(row, stored, title));
 		await storage.initialize();
 
 		expect(storage.readChunks).toBeUndefined();
-		expect(await storage.readText(sessionPath)).toBe(indexedSlot + stored.slice(SESSION_TITLE_SLOT_BYTES));
+		expect(await storage.readText(sessionPath)).toBe(renamedSlot + stored.slice(SESSION_TITLE_SLOT_BYTES));
+	});
+});
+
+describe("IndexedSessionStorage.readTextFrom", () => {
+	// If this regresses, a negative `maxBytes` at an offset past the 256-byte title slot reaches a fallback backend's
+	// `Buffer.subarray(offset, offset + maxBytes)` as a negative end index and returns bytes past `offset` instead of none.
+	it("clamps a negative maxBytes to zero on a fallback backend, before and past the title slot", async () => {
+		const sessionPath = "/sessions/window.jsonl";
+		const body = "a".repeat(1_000);
+		const storage = new IndexedSessionStorage(new ControlledTitleUpdateBackend(sessionPath, body));
+		await storage.initialize();
+
+		expect({
+			beforeSlot: await storage.readTextFrom(sessionPath, 10, -5),
+			pastSlot: await storage.readTextFrom(sessionPath, 300, -301),
+		}).toEqual({
+			beforeSlot: { text: "", size: 1_000 },
+			pastSlot: { text: "", size: 1_000 },
+		});
 	});
 });
 
@@ -828,11 +960,11 @@ class PausableWriteFullBackend implements SessionStorageBackend {
 	loadIndex(): Promise<Iterable<SessionStorageIndexEntry>> {
 		return Promise.resolve([]);
 	}
-	readFull(): Promise<string | null> {
+	readFull(): Promise<null> {
 		return Promise.resolve(null);
 	}
-	readSlices(): Promise<[string, string]> {
-		return Promise.resolve(["", ""]);
+	readSlices(): Promise<[string, string, undefined]> {
+		return Promise.resolve(["", "", undefined]);
 	}
 	async writeFull(_path: string, content: string, mtimeMs: number): Promise<void> {
 		if (!this.#firstReleased) {

@@ -5,7 +5,7 @@
  * - `omp -p "prompt"` - text output
  * - `omp --mode json "prompt"` - JSON event stream
  */
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { AgentMessage, AgentRouteStop } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { errorDisplayText } from "@oh-my-pi/pi-ai/error/error-text";
 import { httpErrorReason } from "@oh-my-pi/pi-ai/error/http-body";
@@ -288,6 +288,9 @@ async function runPrintModeCore(
 	let admittedAgentTurn = false;
 	// The session's cost-cap refusal when the last admitted turn started; a newer one stopped that turn.
 	let costCapRefusalBeforeTurn = session.costCapRefusal;
+	// The route stop the last run ended with, when the router let no request go out. Only a run that starts clears
+	// it: an input that starts none (a local extension command) leaves the last run's outcome as the result.
+	let lastRunRouteStop: AgentRouteStop | undefined;
 	// The print-mode-dispatched commands. Only commands whose runtime hooks
 	// are real in the headless runtime belong here: each runs a session API
 	// (`/mcp reauth` engine, `session.compact`, `session.handoff`,
@@ -356,6 +359,8 @@ async function runPrintModeCore(
 	// Subscribed before initializeExtensions so events from a turn a
 	// session_start/resources_discover handler triggers are not lost.
 	session.subscribe(event => {
+		if (event.type === "agent_start") lastRunRouteStop = undefined;
+		else if (event.type === "agent_end") lastRunRouteStop = event.stop;
 		// In JSON mode, output all events
 		if (mode === "json") {
 			stdout.writeLine(`${stringifyDeepJson(printableEvent(event), EVENT_JSON)}\n`);
@@ -591,15 +596,18 @@ async function runPrintModeCore(
 	// includes and only dispose cancels: skip it so teardown can run.
 	if (!asyncWaitExpired) await session.waitForIdle();
 
-	// Read via the session accessor, not the raw state tail: a classifier
-	// refusal is pruned from active context at settle, and an aborted turn
-	// can trail synthetic tool results — both would hide the terminal
-	// assistant message (and its error) from a last-element read.
-	const assistantMsg = admittedAgentTurn ? session.getLastAssistantMessage() : undefined;
 	// A request refused during the last admitted turn ends the run short of an
 	// answer; the refusal (already on stderr, or a `cost-gate` notice in the JSON
 	// stream) is the outcome, with its own exit code.
 	const costCapped = admittedAgentTurn && !strictMCPFailure && session.costCapRefusal !== costCapRefusalBeforeTurn;
+	// A run the route hook stopped before any request ends with no assistant message: reading the session's
+	// last assistant message would print an earlier turn's answer (or nothing on a fresh session) and exit 0.
+	const routeStop = admittedAgentTurn && !strictMCPFailure && !costCapped ? lastRunRouteStop : undefined;
+	// Read via the session accessor, not the raw state tail: a classifier
+	// refusal is pruned from active context at settle, and an aborted turn
+	// can trail synthetic tool results — both would hide the terminal
+	// assistant message (and its error) from a last-element read.
+	const assistantMsg = admittedAgentTurn && !routeStop ? session.getLastAssistantMessage() : undefined;
 	// The terminal stop reason decides the process exit code in every output
 	// mode: `--mode json` used to report success for the same turn-fatal error
 	// text mode exits 1 on (issue #11498). Silent aborts (plan-mode compaction
@@ -608,11 +616,11 @@ async function runPrintModeCore(
 	const terminalFailure =
 		!strictMCPFailure &&
 		!costCapped &&
-		assistantMsg !== undefined &&
-		(assistantMsg.stopReason === "error" || assistantMsg.stopReason === "aborted") &&
-		!isSilentAbort(assistantMsg) &&
-		!signalTeardownActive();
-
+		!signalTeardownActive() &&
+		(routeStop !== undefined ||
+			(assistantMsg !== undefined &&
+				(assistantMsg.stopReason === "error" || assistantMsg.stopReason === "aborted") &&
+				!isSilentAbort(assistantMsg)));
 	// In text mode, output the final response. A terminal failure prints only
 	// the error line below; JSON mode already emitted the assistant message and
 	// stop reason through the event subscription.
@@ -685,9 +693,11 @@ async function runPrintModeCore(
 
 	// Text mode reports the terminal failure on stderr exactly as before: same
 	// line, same ordering after dispose, without terminating the process here.
-	if (mode === "text" && terminalFailure && assistantMsg) {
-		const errorLine = sanitizeText(errorDisplayText(assistantMsg) || `Request ${assistantMsg.stopReason}`);
-		if (!process.stderr.write(`${errorLine}\n`)) {
+	if (mode === "text" && terminalFailure) {
+		const errorLine = routeStop
+			? routeStop.reason
+			: assistantMsg && (errorDisplayText(assistantMsg) || `Request ${assistantMsg.stopReason}`);
+		if (errorLine && !process.stderr.write(`${sanitizeText(errorLine)}\n`)) {
 			const { promise, resolve } = Promise.withResolvers<void>();
 			process.stderr.once("drain", resolve);
 			await promise;

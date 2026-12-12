@@ -353,6 +353,7 @@ describe("remote compaction sends only while no probed gate reads closed", () =>
 				{ systemPrompt: "summarize", prompt: "hello", maxTokens: 1024 },
 				undefined,
 				{
+					model: compactionModel,
 					beforeDispatch: hold,
 					fetch: async () => {
 						onWire();

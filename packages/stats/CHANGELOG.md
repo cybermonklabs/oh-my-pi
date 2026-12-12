@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Recovery copies count once in usage totals, including orphan-copy forks and copies cached by older `omp stats` versions. The next sync repairs readable transcripts. Deleted transcripts retain their cached rows. Copied tails stay incremental, and request details keep their physical entry ids
 - Usage stats (user message metrics, tool call and result sizes, Spotlight rows) count each entry's content as a later `entry_patch` record set it, such as an elided output's placeholder, also when the record arrives after the entry was synced; rows stored before this fix are derived again once, at the next sync
 - The trace timeline, its span drawer and the request drawer show each entry with the fields its `entry_patch` records set (an elided output's placeholder, a compaction's corrected `tokensAfter`, a retry's `retryRecovery`), and no longer return a record as an entry
 - A user message whose reply was appended after an `entry_patch` record (so the reply names the record as its parent) is linked to the reply's model and provider, as it is with the record's fields written inline, also when the record and the reply are read in different syncs

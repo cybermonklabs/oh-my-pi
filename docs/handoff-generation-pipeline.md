@@ -52,11 +52,11 @@ The same minimum-content guard exists inside `SessionMaintenance.handoff()` and 
 
 `SessionHandoff.generateDocument(customInstructions?, options?)` owns generation and the abort controller (`isGeneratingHandoff`):
 
-- Requires a selected model and an API key/resolver for that model.
+- Requires a selected model. The handoff model is the route the model router answers for the session's requested model (not the route that served the last run, so a requested model whose cooldown ended serves it again), chosen before anything is built; it needs an API key/resolver.
 - Builds the handoff request through the **same side-request pipeline a live turn uses**, shared with ephemeral turns:
    1. Renders the handoff prompt (`renderHandoffPrompt(...)` with optional focus, after secret obfuscation) and appends it as an agent-attributed `user` message to a snapshot of `agent.state.messages`.
-   2. Converts the snapshot with `convertMessagesToLlm(...)` for the handoff model (the snapcompact archive view that model may read, session `transformContext`, LLM conversion, and obfuscation).
-   3. Builds provider `Context` with `agent.buildSideRequestContext(llmMessages, baseSystemPrompt)` — normalized tools and provider-context transforms matching the loop, told the request is a side request, so it drops the images the conversation drops and changes none of its drops. The base system prompt is pinned, so the committed summary does not inherit a per-turn `before_agent_start` override.
+   2. Converts the snapshot with `convertMessagesToLlm(...)` for the handoff model (the snapcompact archive view that model may read, session `transformContext`, LLM conversion with the images as that model reads them, and obfuscation).
+   3. Builds provider `Context` with `agent.buildSideRequestContext(llmMessages, { model })` — for the handoff model: its tool dialect (an owned dialect sends no native tools, and its history goes out in the dialect as the loop sends it), its tool-description pruning, normalized history and provider-context transforms matching the loop, told the request is a side request, so it drops the images the conversation drops and changes none of its drops. It carries the system prompt the agent holds, the one the live requests send (a run's `before_agent_start` override included), so the handoff request continues the prefix those requests wrote; the committed summary is the document's text alone, so it inherits no override.
    4. Builds simple-stream options with the live provider cache key, a unique side `sessionId` (`<sid>:side:<snowflake>`), service tier/payload hooks, `preferWebsockets: false`, `initiatorOverride: "agent"`, and the abort signal.
 - Obfuscates the final provider context and calls `generateHandoffFromContext(...)` through the host side-stream transport.
 - Deobfuscates the returned handoff text.
@@ -111,6 +111,8 @@ If text was generated and not aborted, `SessionMaintenance.handoff()` commits th
 5. Returns `{ document, savedPath? }`.
 
 The session id, session file, transcript scrollback, and provider prompt-cache key are all unchanged. Recent history from `firstKeptEntryId` onward is kept verbatim, exactly like every other compaction method; only the summarized prefix is replaced by the document.
+
+From the start of generation until the commit or a failure, a prompt waits (`waitForMaintenanceCleanup`), and so do the idle turn starters that read `waitForContextReplacement`: an extension message that asks for a turn (`triggerTurn`) or an aside, an IRC wake, and a background job's delivery. The turn each one starts sends the compacted conversation. A run that already streams when the handoff commits keeps sending the history it started with until it ends; the TUI and RPC refuse a handoff while a response streams.
 
 On LLM conversion, `method: "handoff"` selects `packages/agent/src/compaction/prompts/handoff-summary-context.md` instead of the generic compaction wrapper. This identifies the document as a prior agent instance's working context rather than fresh user instructions.
 

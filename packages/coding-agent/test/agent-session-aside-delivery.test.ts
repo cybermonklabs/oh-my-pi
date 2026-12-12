@@ -1406,15 +1406,65 @@ describe("AgentSession aside delivery", () => {
 		expect(irc.drainDeferredWakes()).toEqual([wake]);
 		expect(irc.hasPending()).toBe(false);
 	});
+
+	it("I1: IrcBridge withdraws the asides with a named tag and the companions queued before each, from the aside queue and the deferred wakes, returns them in order and keeps every other record", () => {
+		const host: IrcBridgeHost = {
+			agent: {} as Agent,
+			sessionManager: {} as SessionManager,
+			isDisposed: () => false,
+			isStreaming: () => true,
+			planModeEnabled: () => false,
+			emitSessionEvent: async () => {},
+			wakeForIrc: () => {},
+		};
+		const irc = new IrcBridge(host);
+		const tag = "bridge-msg-1";
+		const user = (text: string, tag?: string): AgentMessage => ({
+			role: "user",
+			content: [{ type: "text", text }],
+			attribution: "user",
+			timestamp: Date.now(),
+			...(tag === undefined ? {} : { tag }),
+		});
+		const companion = (content: string): CustomMessage => ({
+			role: "custom",
+			customType: "ultrathink-notice",
+			content,
+			display: false,
+			attribution: "user",
+			timestamp: Date.now(),
+		});
+		const typed = user("typed aside");
+		const asideNotice = companion("aside notice");
+		const aside = user("matching aside", tag);
+		const keepNotice = companion("unrelated aside notice");
+		const otherAside = user("other aside", "bridge-msg-2");
+		const typedWake = user("typed wake");
+		const firstWakeNotice = companion("first wake notice");
+		const secondWakeNotice = companion("second wake notice");
+		const wake = user("matching wake", tag);
+		const otherWake = user("other wake", "bridge-msg-2");
+		irc.queueAside([typed, asideNotice, aside, keepNotice, otherAside]);
+		irc.queueDeferredWake([typedWake, firstWakeNotice, secondWakeNotice, wake, otherWake]);
+
+		const matches = (record: AgentMessage) =>
+			(record.role === "user" || record.role === "custom") && record.tag === tag;
+		expect(irc.withdrawAsides(matches)).toEqual([asideNotice, aside, firstWakeNotice, secondWakeNotice, wake]);
+		const remaining = irc.clearPending();
+		expect(remaining.asides).toEqual([typed, keepNotice, otherAside]);
+		expect(remaining.deferredWakes).toEqual([typedWake, otherWake]);
+		expect([...remaining.asides, ...remaining.deferredWakes].some(matches)).toBe(false);
+		irc.restorePending(remaining);
+		expect(irc.drainPending()).toEqual([typed, keepNotice, otherAside]);
+		expect(irc.drainDeferredWakes()).toEqual([typedWake, otherWake]);
+	});
+
 	it("IrcBridge parks deferred wakes where turn injection cannot flush them", () => {
 		// A wake deferred while pooled must survive the next pooled turn's
 		// pre-dispatch flush and loop aside poll: with no observer attached,
 		// flushing it as an ordinary aside would answer the sender never.
-		const emitted: AgentMessage[] = [];
 		const host: IrcBridgeHost = {
-			agent: {
-				emitExternalEvent: (event: { message: AgentMessage }) => emitted.push(event.message),
-			} as unknown as Agent,
+			agent: {} as Agent,
 			sessionManager: {} as SessionManager,
 			isDisposed: () => false,
 			isStreaming: () => false,
@@ -1441,8 +1491,7 @@ describe("AgentSession aside delivery", () => {
 		irc.queueDeferredWake([wake]);
 		irc.queueAside([aside]);
 		expect(irc.hasPending()).toBe(true);
-		irc.flushPending();
-		expect(emitted).toEqual([aside, aside]);
+		expect(irc.drainPending()).toEqual([aside]);
 		expect(irc.drainPending()).toEqual([]);
 		expect(irc.drainDeferredWakes()).toEqual([wake]);
 		expect(irc.hasPending()).toBe(false);
@@ -1651,6 +1700,61 @@ describe("AgentSession aside delivery", () => {
 
 			expect(await dispatched).toBe(false);
 			expect(JSON.stringify(session.agent.state.messages)).not.toContain("IDLE_GENERATION_ASIDE");
+		} finally {
+			normalizeSpy.mockRestore();
+		}
+	});
+
+	it("rejects a queued custom aside with throwOnDrop when newSession replaces its transcript", async () => {
+		const sessionManager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "sessions"));
+		const modelRegistry = new ModelRegistry(authStorage);
+		const mock = createMockModel({ provider: "openai", id: "gpt-test" });
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model: mock.model, systemPrompt: ["Test"], tools: [], messages: [] },
+			convertToLlm,
+			streamFn: mock.stream,
+		});
+		const settings = Settings.isolated({ "compaction.enabled": false, "todo.enabled": false });
+		settings.setModelRole("default", `${mock.model.provider}/${mock.model.id}`);
+		session = new AgentSession({ agent, sessionManager, settings, modelRegistry, toolRegistry: new Map() });
+		await session.prompt("original session");
+		await session.waitForIdle();
+		await sessionManager.ensureOnDisk();
+		const originalFile = sessionManager.getSessionFile();
+		if (!originalFile) throw new Error("Expected original session file");
+
+		const marker = "DROPPED_CUSTOM_ASIDE";
+		const normalizeStarted = Promise.withResolvers<void>();
+		const releaseNormalize = Promise.withResolvers<void>();
+		const normalizeSpy = spyOn(imageLoading, "normalizeModelContextImages").mockImplementation(async images => {
+			normalizeStarted.resolve();
+			await releaseNormalize.promise;
+			return images;
+		});
+		try {
+			const image: ImageContent = { type: "image", data: "aW1hZ2U=", mimeType: "image/png" };
+			const aside = session.promptCustomMessage(
+				{
+					customType: "ext-aside",
+					content: [{ type: "text", text: marker }, image],
+					display: true,
+					attribution: "agent",
+				},
+				{ streamingBehavior: "aside", queueOnly: true, throwOnDrop: true },
+			);
+			try {
+				await normalizeStarted.promise;
+				expect(await session.newSession()).toBe(true);
+			} finally {
+				releaseNormalize.resolve();
+			}
+
+			await expect(aside).rejects.toBeInstanceOf(PromptDroppedError);
+			await session.waitForIdle();
+			expect(await Bun.file(originalFile).text()).not.toContain(marker);
+			expect(JSON.stringify(sessionManager.getEntries())).not.toContain(marker);
+			expect(JSON.stringify(session.agent.state.messages)).not.toContain(marker);
 		} finally {
 			normalizeSpy.mockRestore();
 		}

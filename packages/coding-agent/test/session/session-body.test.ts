@@ -10,7 +10,10 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { IndexedSessionStorage } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
+import {
+	IndexedSessionStorage,
+	type SessionStorageChunk,
+} from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import {
 	LINE_STREAM_CHUNK,
 	type SessionStorageWriteOptions,
@@ -951,7 +954,8 @@ describe("IndexedSessionStorage full writes of lines a generator yields", () => 
 		/** A backend that reads its bodies back in chunks of four bytes, counting the chunks it reads. */
 		class ChunkedBackend extends StreamingMemoryBackend {
 			chunksRead = 0;
-			async *readChunks(file: string, fromByte: number): AsyncGenerator<Uint8Array> {
+			async *readChunks(file: string, fromByte: number): AsyncGenerator<SessionStorageChunk> {
+				yield { title: undefined };
 				const bytes = Buffer.from(this.sessions.get(file) ?? "");
 				for (let i = fromByte; i < bytes.length; i += 4) {
 					this.chunksRead++;

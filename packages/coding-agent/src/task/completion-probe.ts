@@ -227,8 +227,9 @@ function inflightToolCalls(session: AgentSession): InflightToolCall[] {
  * of the probe's prompt is in the cache (a provider that keeps no cache reports none;
  * a large tool result came back after the agent's last request), the entry ends within
  * {@link PROBE_EXPIRY_MARGIN_MS}, or no lifetime is known ({@link AgentSession.promptCacheExpiresAt});
- * the progress line keeps its last estimate. Failures are logged. Every skip still
- * advances the schedule.
+ * the progress line keeps its last estimate. That cache is the serving route's, so a probe the
+ * router would send to another route (a requested model whose cooldown ended) sends nothing
+ * (`servingRouteOnly`). Failures are logged. Every skip still advances the schedule.
  */
 export function startCompletionProbe(options: CompletionProbeOptions): void {
 	const { signal } = options;
@@ -263,7 +264,11 @@ export function startCompletionProbe(options: CompletionProbeOptions): void {
 				sessionId: session.sessionManager.getSessionId(),
 				parentId: session.sessionManager.getLeafId(),
 			};
-			const { replyText, assistantMessage } = await session.runEphemeralTurn({ promptText, signal });
+			const { replyText, assistantMessage } = await session.runEphemeralTurn({
+				promptText,
+				signal,
+				servingRouteOnly: true,
+			});
 			if (assistantMessage.usage) {
 				session.sessionManager.appendModelUsage(
 					{

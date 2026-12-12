@@ -3,6 +3,9 @@ import * as path from "node:path";
 import { ConcatSink, logger, toError } from "@oh-my-pi/pi-utils";
 import { encodeLines, type FullBody, FullBodies } from "./session-body";
 import {
+	byteLimit,
+	byteOffset,
+	byteWindow,
 	childDirNames,
 	childKeyName,
 	SessionLeaseLostError,
@@ -16,43 +19,111 @@ import {
 import { SESSION_TITLE_SLOT_BYTES } from "./session-entries";
 import { eexist, enoent } from "./session-storage-errors";
 import {
-	overlayTitleSlotChunks,
 	overlayTitleSlotContent,
 	overlayTitleSlotPrefix,
 	parseTitleSlotFromContent,
 	type SessionTitleUpdate,
+	serializeTitleSlot,
 	titleUpdateFromSlot,
 } from "./session-title-slot";
 
+/** A session a backend holds, as its index load lists it: its path, size in bytes and time, never its title. */
 export interface SessionStorageIndexEntry {
 	path: string;
 	size: number;
 	mtimeMs: number;
-	title?: string;
-	titleSource?: SessionTitleUpdate["source"];
-	titleUpdatedAt?: string;
 }
 
+/**
+ * The title metadata a backend read returns with the bytes it read, from the
+ * same snapshot of the session: `undefined` when the session records none (no
+ * title update or titled full write set it). A title update with an empty
+ * title is a title (a clear), not `undefined`. The storage lays it over the
+ * head of the bytes as the session's title slot.
+ */
+export type SessionStorageReadTitle = SessionTitleUpdate | undefined;
+
+/** {@link SessionStorageBackend.readFull}: the stored text as it is, and the title metadata stored with it. */
+export interface SessionStorageFullRead {
+	text: string;
+	title: SessionStorageReadTitle;
+}
+
+/** {@link SessionStorageBackend.readFrom}: stored bytes as they are, the session's stored size, and its title metadata. */
+export interface SessionStorageWindowRead {
+	bytes: Uint8Array;
+	size: number;
+	title: SessionStorageReadTitle;
+}
+
+/** A window of a session's stored bytes: from byte `start`, at most `maxBytes` of them (to the end without them). */
+export interface SessionStorageStoredWindow {
+	start: number;
+	maxBytes: number | undefined;
+}
+
+/**
+ * What {@link SessionStorageBackend.readChunks} yields first, before any
+ * byte: the title metadata of the snapshot its bytes come from.
+ */
+export interface SessionStorageChunksStart {
+	readonly title: SessionStorageReadTitle;
+}
+
+/** An item of {@link SessionStorageBackend.readChunks}: its start record, then stored bytes. */
+export type SessionStorageChunk = SessionStorageChunksStart | Uint8Array;
+
+/**
+ * A store of session files under {@link IndexedSessionStorage}. Every read
+ * returns the bytes as they are stored, with the title metadata the store
+ * holds for the session from the same snapshot as those bytes: the storage
+ * lays the title over the head it returns, so a reader never gets one
+ * version's title with another's bytes, and keeps no title of its own.
+ */
 export interface SessionStorageBackend {
 	init(): Promise<void>;
+	/** Every session the store holds, with its size and time; no title. */
 	loadIndex(): Promise<Iterable<SessionStorageIndexEntry>>;
-	readFull(path: string): Promise<string | null>;
-	readSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]>;
+	/** The stored text and its title metadata, from one read; `null` when `path` holds no session. */
+	readFull(path: string): Promise<SessionStorageFullRead | null>;
 	/**
-	 * The UTF-8 text from byte `offset` to the end, or at most `maxBytes` of
-	 * it, and the session's size in bytes, both from one read of the backing
-	 * store; `null` when `path` holds no session. A capped read may end inside
-	 * a character. Optional: without it the storage reads the whole session
-	 * and cuts it.
+	 * At most the first `prefixBytes` and the last `suffixBytes` of the
+	 * stored bytes, as text, and the title metadata, from one read. Each count
+	 * is one {@link normalizeByteLimit} gave: a whole number, 0 for no window.
 	 */
-	readFrom?(path: string, offset: number, maxBytes?: number): Promise<{ text: string; size: number } | null>;
+	readSlices(
+		path: string,
+		prefixBytes: number,
+		suffixBytes: number,
+	): Promise<[prefix: string, suffix: string, title: SessionStorageReadTitle]>;
 	/**
-	 * The stored bytes from byte `fromByte` to the end, as chunks in order:
-	 * what {@link readFull} returns from that offset, without holding it whole.
-	 * Iterating rejects with ENOENT when `path` holds no session. Optional:
-	 * without it the storage has no readChunks, and its callers read the whole text.
+	 * A window of the stored bytes, the session's stored size in bytes, and
+	 * its title metadata, all from one read of the backing store; `null` when
+	 * `path` holds no session. The title the read finds picks the window:
+	 * without one, the bytes from byte `offset`, at most `maxBytes` of them
+	 * (to the end without them), each a whole number {@link byteOffset} and
+	 * {@link byteLimit} gave from the caller's, placed by the store's own byte
+	 * positions (a negative offset lands where they put it); with one, the
+	 * window `titled` names, in whole numbers {@link byteWindow} gave, which the
+	 * title slot's window needs. Optional: without it the storage reads the
+	 * whole session and cuts it.
 	 */
-	readChunks?(path: string, fromByte: number): AsyncIterable<Uint8Array>;
+	readFrom?(
+		path: string,
+		offset: number,
+		maxBytes: number | undefined,
+		titled: SessionStorageStoredWindow,
+	): Promise<SessionStorageWindowRead | null>;
+	/**
+	 * A {@link SessionStorageChunksStart} with the session's title metadata,
+	 * then the stored bytes from byte `fromByte` to the end, as chunks in
+	 * order, all from the snapshot the start record describes (or the read
+	 * fails as a conflict): what {@link readFull} returns from that offset,
+	 * without holding it whole. Iterating rejects with ENOENT when `path`
+	 * holds no session. Optional: without it the storage has no readChunks,
+	 * and its callers read the whole text.
+	 */
+	readChunks?(path: string, fromByte: number): AsyncIterable<SessionStorageChunk>;
 	/**
 	 * Replace content, atomically rejecting when the shared backend's current
 	 * UTF-8 byte length differs from `expectedSize`.
@@ -102,6 +173,10 @@ export interface SessionStorageBackend {
 	 * storage appends a path's queued lines one {@link append} each.
 	 */
 	appendBatch?(path: string, lines: readonly string[], mtimeMs: number, expectedSize?: number): Promise<void>;
+	/**
+	 * Set the session's title metadata and time; its stored bytes and size stay as they are. Rejects with
+	 * `ENOENT`, writing nothing, when the store holds no session at `path`.
+	 */
 	updateSessionTitle(path: string, title: SessionTitleUpdate, mtimeMs: number): Promise<void>;
 	truncate(path: string, mtimeMs: number): Promise<void>;
 	/**
@@ -135,12 +210,14 @@ export class SessionAppendBatchRolledBackError extends Error {
 	}
 }
 
+/**
+ * What the index keeps of a path: its size and time, for the synchronous
+ * answers (`existsSync`, `statSync`, the listings). No title: every read
+ * takes the title from the backend read it makes, with the bytes.
+ */
 interface IndexEntry {
 	size: number;
 	mtimeMs: number;
-	title?: string;
-	titleSource?: SessionTitleUpdate["source"];
-	titleUpdatedAt?: string;
 	/**
 	 * Set on an entry restored after a failed removal: the backend may have
 	 * deleted part of the path (Redis deletes the file key before the
@@ -328,6 +405,30 @@ function normalizeByteLimit(maxBytes: number): number {
 	return Math.trunc(maxBytes);
 }
 
+/** A read from an offset: a U+FEFF there is the text's own character, not a byte order mark. */
+const utf8DecoderKeepingBom = new TextDecoder("utf-8", { ignoreBOM: true });
+
+/**
+ * The bytes `[start, end)` of the text {@link IndexedSessionStorage.readText}
+ * gives a session titled `title`, from its stored bytes from byte `storedFrom`
+ * (`stored`): below {@link SESSION_TITLE_SLOT_BYTES} the title slot's (which
+ * stands for the stored head, and for the whole of a shorter body), past it
+ * the stored ones.
+ */
+function titledWindow(
+	stored: Uint8Array,
+	storedFrom: number,
+	start: number,
+	end: number,
+	title: SessionTitleUpdate,
+): Uint8Array {
+	if (start >= end) return stored.subarray(0, 0);
+	const slot = Buffer.from(serializeTitleSlot(title), "utf-8");
+	if (start >= slot.length) return stored.subarray(start - storedFrom, end - storedFrom);
+	if (end <= slot.length) return slot.subarray(start, end);
+	return Buffer.concat([slot.subarray(start), stored.subarray(slot.length - storedFrom, end - storedFrom)]);
+}
+
 function uniquePaths(paths: readonly string[]): string[] {
 	const out: string[] = [];
 	const seen = new Set<string>();
@@ -338,9 +439,39 @@ function uniquePaths(paths: readonly string[]): string[] {
 	}
 	return out;
 }
-function titleUpdateForIndex(entry: IndexEntry): SessionTitleUpdate | undefined {
-	if (!entry.titleUpdatedAt) return undefined;
-	return { title: entry.title, source: entry.titleSource, updatedAt: entry.titleUpdatedAt };
+
+/** The stored bytes a backend's chunked read yields, without its start record. */
+async function* storedChunks(read: AsyncIterable<SessionStorageChunk>): AsyncGenerator<Uint8Array> {
+	for await (const item of read) if (item instanceof Uint8Array) yield item;
+}
+
+/**
+ * The bytes from `fromByte` of a backend's chunked read from there (its
+ * start record, then its stored chunks), as {@link IndexedSessionStorage}'s
+ * `readText` gives them: with the read's title, the title slot it makes is
+ * the first {@link SESSION_TITLE_SLOT_BYTES} bytes, over whatever is stored
+ * there (a body shorter than the slot reads as the slot alone), and the
+ * stored bytes follow from there on; without one, the stored bytes as they
+ * are. The bytes before `fromByte` are never read.
+ */
+async function* titledChunks(read: AsyncIterable<SessionStorageChunk>, fromByte: number): AsyncGenerator<Uint8Array> {
+	// The stored bytes the slot stands in for that are still to come.
+	let skip = 0;
+	for await (const item of read) {
+		if (!(item instanceof Uint8Array)) {
+			if (item.title && fromByte < SESSION_TITLE_SLOT_BYTES) {
+				yield Buffer.from(serializeTitleSlot(item.title), "utf-8").subarray(fromByte);
+				skip = SESSION_TITLE_SLOT_BYTES - fromByte;
+			}
+			continue;
+		}
+		if (skip >= item.byteLength) {
+			skip -= item.byteLength;
+			continue;
+		}
+		yield skip > 0 ? item.subarray(skip) : item;
+		skip = 0;
+	}
 }
 
 export class IndexedSessionStorage implements SessionStorage {
@@ -354,8 +485,8 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * when the backend has its own {@link SessionStorageBackend.readChunks}, so a
 	 * caller that finds it reads in bounded pieces; a caller that does not
 	 * reads the session whole once. The bytes are those {@link readText} reads
-	 * from there: the title slot is synthesized over the stored head, so a read
-	 * that starts inside it reads from the start and overlays it.
+	 * from there: the title slot the read's title makes stands for the first
+	 * {@link SESSION_TITLE_SLOT_BYTES} stored bytes.
 	 */
 	readonly readChunks?: (path: string, fromByte?: number) => AsyncIterable<Uint8Array>;
 	readonly #backend: SessionStorageBackend;
@@ -423,6 +554,7 @@ export class IndexedSessionStorage implements SessionStorage {
 
 	constructor(backend: SessionStorageBackend) {
 		this.#backend = backend;
+		// A failed publish's read-back compares the stored bytes as they are, without the title.
 		this.#bodies = new FullBodies(backend, (path, maxBytes) => this.#storedChunks(path, maxBytes));
 		if (backend.readChunks) this.readChunks = (path, fromByte = 0) => this.#readChunks(path, fromByte);
 	}
@@ -493,15 +625,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		try {
 			const rows = await this.#backend.loadIndex();
 			const fresh = new Map<string, IndexEntry>();
-			for (const row of rows) {
-				fresh.set(row.path, {
-					size: row.size,
-					mtimeMs: row.mtimeMs,
-					title: row.titleUpdatedAt ? row.title : undefined,
-					titleSource: row.titleUpdatedAt ? row.titleSource : undefined,
-					titleUpdatedAt: row.titleUpdatedAt,
-				});
-			}
+			for (const row of rows) fresh.set(row.path, { size: row.size, mtimeMs: row.mtimeMs });
 			const settled = (path: string): boolean => !window.has(path) && !this.#pendingFrames.has(path);
 			for (const path of [...this.#index.keys()]) {
 				if (!fresh.has(path) && settled(path)) this.#index.delete(path);
@@ -632,27 +756,24 @@ export class IndexedSessionStorage implements SessionStorage {
 	#queueFullWrite(path: string, body: FullBody, expectedSize: number | null | undefined): void {
 		const previous = this.#index.get(path);
 		const mtimeMs = this.#allocMtimeMs();
-		this.#setIndex(path, body.byteLength, mtimeMs, body.title ?? null);
+		this.#setIndex(path, body.byteLength, mtimeMs);
 		this.#pushFrame(path, { mtimeMs, previous });
 		const write = this.#enqueuePath(path, () => body.publish(mtimeMs, expectedSize), { trackDrain: true });
 		this.#trackFrame(path, mtimeMs, write);
 		if (body.release) void write.then(body.release, body.release);
 	}
 
+	/**
+	 * Set `path`'s title in the backend's metadata. The index takes only the
+	 * update's time: readers read the title with the bytes, from the backend.
+	 */
 	async updateSessionTitle(path: string, title: SessionTitleUpdate): Promise<void> {
 		if (this.#deferredOpen) await this.pendingOpen();
 		await this.#inAsyncWriteOrder([path], async () => {
 			const previous = this.#index.get(path);
 			if (!previous) throw enoent(path);
 			const mtimeMs = this.#allocMtimeMs();
-			const next = {
-				...previous,
-				title: title.title,
-				titleSource: title.source,
-				titleUpdatedAt: title.updatedAt,
-				mtimeMs,
-			};
-			this.#index.set(path, next);
+			this.#index.set(path, { ...previous, mtimeMs });
 			this.#pushFrame(path, { mtimeMs, previous });
 			const pending = this.#enqueuePath(path, () => this.#backend.updateSessionTitle(path, title, mtimeMs), {
 				trackDrain: false,
@@ -701,104 +822,114 @@ export class IndexedSessionStorage implements SessionStorage {
 		return opening ? opening.then(() => this.existsSync(path)) : Promise.resolve(this.existsSync(path));
 	}
 
+	/** The text, with the title slot the read's own title makes laid over the stored head ({@link overlayTitleSlotContent}). */
 	async readText(path: string): Promise<string> {
 		if (this.#deferredOpen) await this.pendingOpen();
-		const entry = this.#index.get(path);
-		if (!entry) throw enoent(path);
+		if (!this.#index.has(path)) throw enoent(path);
 		await this.#awaitPath(path);
-		const content = await this.#backend.readFull(path);
-		if (content === null) throw enoent(path);
-		const title = titleUpdateForIndex(entry);
-		return title ? overlayTitleSlotContent(content, title) : content;
+		const read = await this.#backend.readFull(path);
+		if (read === null) throw enoent(path);
+		return read.title ? overlayTitleSlotContent(read.text, read.title) : read.text;
 	}
 
+	/**
+	 * The text's first `prefixBytes` and last `suffixBytes`, with the title
+	 * slot the read's own title makes laid over the prefix
+	 * ({@link overlayTitleSlotPrefix}); the suffix is the stored one.
+	 */
 	async readTextSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]> {
 		if (this.#deferredOpen) await this.pendingOpen();
-		const entry = this.#index.get(path);
-		if (!entry) throw enoent(path);
+		if (!this.#index.has(path)) throw enoent(path);
 		const prefixLimit = normalizeByteLimit(prefixBytes);
 		const suffixLimit = normalizeByteLimit(suffixBytes);
 		if (prefixLimit === 0 && suffixLimit === 0) return ["", ""];
 		await this.#awaitPath(path);
-		const [prefix, suffix] = await this.#backend.readSlices(path, prefixLimit, suffixLimit);
-		const title = titleUpdateForIndex(entry);
+		const [prefix, suffix, title] = await this.#backend.readSlices(path, prefixLimit, suffixLimit);
 		return [title ? overlayTitleSlotPrefix(prefix, prefixLimit, title) : prefix, suffix];
 	}
 
 	/**
 	 * The text from byte `offset`, at most `maxBytes` of it, and the size the
-	 * read saw: the bytes and the size of what {@link readText} reads. Both come
-	 * from the backend's read, not this storage's index, so an append another
-	 * process made since the index loaded is read too. The title slot is
-	 * synthesized over the stored head, so a read that starts inside it reads
-	 * from the start and overlays the slot; a stored body shorter than the slot
-	 * reads as the slot alone, so the size is never less than the slot's.
+	 * read saw: the window {@link byteWindow} cuts from the bytes
+	 * {@link readText} reads, and their size. Both come from the backend's read,
+	 * not this storage's index, so an append another process made since the
+	 * index loaded is read too. The title slot the read's title makes stands for
+	 * the first {@link SESSION_TITLE_SLOT_BYTES} stored bytes, and for the whole
+	 * of a shorter body, so with a title the size is never less than the slot's.
+	 *
+	 * Each read keeps the answers it has always given to whole numbers, and
+	 * makes any other offset or limit whole by {@link byteLimit}'s rule before
+	 * it reads: without the backend's `readFrom`, a whole read counts a negative
+	 * offset from the end and decodes the window as it is; with it, an untitled
+	 * read takes the window the backend's own byte positions place from the
+	 * offset, and a titled read takes a negative offset as byte 0. Each keeps
+	 * a U+FEFF that starts the window: the text's own character, not a byte
+	 * order mark.
 	 */
 	async readTextFrom(path: string, offset: number, maxBytes?: number): Promise<{ text: string; size: number }> {
 		if (this.#deferredOpen) await this.pendingOpen();
-		const entry = this.#index.get(path);
-		if (!entry) throw enoent(path);
+		if (!this.#index.has(path)) throw enoent(path);
 		await this.#awaitPath(path);
-		const title = titleUpdateForIndex(entry);
-		const start = title && offset < SESSION_TITLE_SLOT_BYTES ? 0 : offset;
-		const limit = maxBytes === undefined ? undefined : offset - start + Math.max(0, maxBytes);
-		const read = await this.#readBackendFrom(path, start, limit);
+		if (!this.#backend.readFrom) {
+			const read = await this.#backend.readFull(path);
+			if (read === null) throw enoent(path);
+			const bytes = Buffer.from(read.title ? overlayTitleSlotContent(read.text, read.title) : read.text, "utf-8");
+			const { start, end } = byteWindow(offset, maxBytes, bytes.length);
+			return { text: bytes.toString("utf-8", start, end), size: bytes.length };
+		}
+		// The stored bytes a titled window can cover, whatever the session's size: the title slot needs none of them.
+		const stored = byteWindow(offset, maxBytes, Number.POSITIVE_INFINITY, "from-start");
+		const read = await this.#backend.readFrom(
+			path,
+			byteOffset(offset),
+			maxBytes === undefined ? undefined : byteLimit(maxBytes),
+			{
+				start: stored.start,
+				maxBytes: stored.end === Number.POSITIVE_INFINITY ? undefined : stored.end - stored.start,
+			},
+		);
 		if (!read) throw enoent(path);
-		if (!title) return read;
+		if (!read.title) return { text: utf8DecoderKeepingBom.decode(read.bytes), size: read.size };
 		const size = Math.max(read.size, SESSION_TITLE_SLOT_BYTES);
-		if (start > 0) return { text: read.text, size };
-		// The window of the overlaid head, cut as readText's bytes would be.
-		const head = Buffer.from(overlayTitleSlotContent(read.text, title), "utf-8");
-		return { text: head.subarray(offset, limit).toString("utf-8"), size };
-	}
-
-	async #readBackendFrom(
-		path: string,
-		offset: number,
-		maxBytes: number | undefined,
-	): Promise<{ text: string; size: number } | null> {
-		if (this.#backend.readFrom) return this.#backend.readFrom(path, offset, maxBytes);
-		const content = await this.#backend.readFull(path);
-		if (content === null) return null;
-		const bytes = Buffer.from(content, "utf-8");
-		if (offset >= bytes.length) return { text: "", size: bytes.length };
-		const end = maxBytes === undefined ? undefined : offset + maxBytes;
-		return { text: bytes.subarray(offset, end).toString("utf-8"), size: bytes.length };
+		const { start, end } = byteWindow(offset, maxBytes, size, "from-start");
+		const titled = titledWindow(read.bytes, stored.start, start, end, read.title);
+		return { text: utf8DecoderKeepingBom.decode(titled), size };
 	}
 
 	/**
-	 * {@link readChunks}: the backend's chunks from `fromByte`, with the index's
-	 * title slot laid over a read that starts inside it.
+	 * {@link readChunks}: the backend's chunks from `fromByte`, with the title
+	 * slot the read's own title makes laid over a read that starts inside it.
 	 */
 	async *#readChunks(path: string, fromByte: number): AsyncGenerator<Uint8Array> {
 		if (this.#deferredOpen) await this.pendingOpen();
-		const entry = this.#index.get(path);
-		if (!entry) throw enoent(path);
+		if (!this.#index.has(path)) throw enoent(path);
 		await this.#awaitPath(path);
 		const start = Math.max(0, fromByte);
-		const title = start < SESSION_TITLE_SLOT_BYTES ? titleUpdateForIndex(entry) : undefined;
-		if (title) yield* overlayTitleSlotChunks(this.#backendChunks(path, 0), title, start);
-		else yield* this.#backendChunks(path, start);
+		yield* titledChunks(this.#backendChunks(path, start), start);
 	}
 
-	/** The stored bytes from a backend that advertised chunked reads in the constructor. */
-	#backendChunks(path: string, fromByte: number): AsyncIterable<Uint8Array> {
+	/**
+	 * The backend's chunked read from `fromByte`, from a backend that advertised
+	 * chunked reads in the constructor: the start record, then the stored bytes.
+	 */
+	#backendChunks(path: string, fromByte: number): AsyncIterable<SessionStorageChunk> {
 		return this.#backend.readChunks!(path, fromByte);
 	}
 
 	/**
-	 * Bytes for read-back verification, chunked by the backend or encoded from
-	 * a whole read. Neither is read past the first chunk that exceeds the
-	 * intended size: the stored body differs from it once it does.
+	 * Bytes for read-back verification, as they are stored, without the title:
+	 * chunked by the backend or encoded from a whole read. Neither is read past
+	 * the first chunk that exceeds the intended size: the stored body differs
+	 * from it once it does.
 	 */
 	async *#storedChunks(path: string, maxBytes: number): AsyncGenerator<Uint8Array> {
 		let chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>;
 		if (this.#backend.readChunks) {
-			chunks = this.#backendChunks(path, 0);
+			chunks = storedChunks(this.#backendChunks(path, 0));
 		} else {
-			const content = await this.#backend.readFull(path);
-			if (content === null) throw enoent(path);
-			chunks = encodeLines([content], true);
+			const read = await this.#backend.readFull(path);
+			if (read === null) throw enoent(path);
+			chunks = encodeLines([read.text], true);
 		}
 		let bytes = 0;
 		for await (const chunk of chunks) {
@@ -833,7 +964,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			const previous = this.#index.get(path);
 			const mtimeMs = this.#allocMtimeMs();
 			const title = titleUpdateFromSlot(parseTitleSlotFromContent(content));
-			this.#setIndex(path, byteLength(content), mtimeMs, title ?? null);
+			this.#setIndex(path, byteLength(content), mtimeMs);
 			this.#pushFrame(path, { mtimeMs, previous });
 			const pending = this.#enqueuePath(path, () => this.#backend.writeFull(path, content, mtimeMs, title), {
 				trackDrain: false,
@@ -897,7 +1028,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			this.#assertExpectedSize(path, options?.expectedSize);
 			const previous = this.#index.get(path);
 			const mtimeMs = this.#allocMtimeMs();
-			this.#setIndex(path, ready.byteLength, mtimeMs, ready.title ?? null);
+			this.#setIndex(path, ready.byteLength, mtimeMs);
 			this.#pushFrame(path, { mtimeMs, previous });
 			// Set when the commit guard refuses the publish, which then writes nothing.
 			let refused = false;
@@ -1075,7 +1206,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	_truncateForWriter(path: string): number {
 		const mtimeMs = this.#allocMtimeMs();
 		this.#pushFrame(path, { mtimeMs, previous: this.#index.get(path) });
-		this.#setIndex(path, 0, mtimeMs, null);
+		this.#setIndex(path, 0, mtimeMs);
 		return mtimeMs;
 	}
 
@@ -1097,7 +1228,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		const mtimeMs = this.#allocMtimeMs();
 		const previous = this.#index.get(path);
 		const size = (previous?.size ?? 0) + byteLength(line);
-		this.#setIndex(path, size, mtimeMs);
+		this.#setIndex(path, size, mtimeMs, previous);
 		return { mtimeMs, previous };
 	}
 
@@ -1205,23 +1336,15 @@ export class IndexedSessionStorage implements SessionStorage {
 		}
 	}
 
-	#setIndex(
-		path: string,
-		size: number,
-		mtimeMs: number,
-		title: SessionTitleUpdate | null | undefined = undefined,
-	): void {
+	/**
+	 * Set `path`'s size and time. An append passes the entry it extends,
+	 * whose unconfirmed mark it keeps: it does not restore what a failed
+	 * removal deleted. A full write or a truncation passes none, and a full
+	 * write confirms the path.
+	 */
+	#setIndex(path: string, size: number, mtimeMs: number, extended?: IndexEntry): void {
 		this.#touch(path);
-		const current = title === undefined ? this.#index.get(path) : undefined;
-		this.#index.set(path, {
-			size,
-			mtimeMs,
-			title: title === undefined ? current?.title : (title?.title ?? undefined),
-			titleSource: title === undefined ? current?.titleSource : (title?.source ?? undefined),
-			titleUpdatedAt: title === undefined ? current?.titleUpdatedAt : (title?.updatedAt ?? undefined),
-			// An append extends the current content, so it does not restore what a failed removal deleted.
-			...(current?.unconfirmed ? { unconfirmed: true } : {}),
-		});
+		this.#index.set(path, extended?.unconfirmed ? { size, mtimeMs, unconfirmed: true } : { size, mtimeMs });
 		if (mtimeMs > this.#nextMtimeMs) this.#nextMtimeMs = mtimeMs;
 	}
 

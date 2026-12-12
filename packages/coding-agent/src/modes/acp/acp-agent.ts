@@ -2533,7 +2533,8 @@ export class AcpAgent implements Agent {
 		];
 
 		const models = session.getAvailableModels();
-		const currentModel = session.model;
+		// ACP's current model and its effort are the model the session asked for, not the route serving it.
+		const currentModel = session.requestedModel ?? session.model;
 		if (models.length > 0) {
 			configOptions.push({
 				id: MODEL_CONFIG_ID,
@@ -2555,7 +2556,7 @@ export class AcpAgent implements Agent {
 			category: "thought_level",
 			type: "select",
 			currentValue: this.#toThinkingConfigValue(
-				session.model?.reasoning ? this.#getConfiguredThinkingLevel(session) : undefined,
+				currentModel?.reasoning ? this.#getConfiguredThinkingLevel(session) : undefined,
 			),
 			options: this.#buildThinkingOptions(session),
 		});
@@ -3377,11 +3378,14 @@ export class AcpAgent implements Agent {
 		extensionRunner.initialize(
 			{
 				sendMessage: (message, options) => {
-					extensionRunner.sends
-						.dispatch(() => record.session.sendCustomMessage(message, options))
-						.catch((error: unknown) => {
-							logger.warn("ACP extension sendMessage failed", { error });
-						});
+					const held = extensionRunner.sends.holding;
+					const task = extensionRunner.sends.dispatch(() => record.session.sendCustomMessage(message, options));
+					task.catch((error: unknown) => {
+						logger.warn("ACP extension sendMessage failed", { error });
+					});
+					// The extension's own result: the delivery, or the failure (a route stop's `ModelCooldownError`). A send
+					// held until the startup handlers return resolves once accepted (`ExtensionSendQueue.holding`).
+					return held ? Promise.resolve() : task.then(() => {});
 				},
 				sendUserMessage: (content, options) => {
 					const sendTask = extensionRunner.sends.dispatch(() => record.session.sendUserMessage(content, options));
@@ -3443,6 +3447,7 @@ export class AcpAgent implements Agent {
 				getContextUsage: () => record.session.getContextUsage(),
 				getSystemPrompt: () => record.session.systemPrompt,
 				runEphemeralTurn: args => record.session.runEphemeralTurn(args),
+				withdrawQueued: (tags, options) => record.session.withdrawQueued(tags, options),
 				compact: instructionsOrOptions => runExtensionCompact(record.session, instructionsOrOptions),
 			},
 			{

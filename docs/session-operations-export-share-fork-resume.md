@@ -418,7 +418,7 @@ Each consult forks only the source transcript, into `<current session artifacts>
 
 The model comes from the source's active branch when restorable; `--model selector` overrides it. When the source has no saved model, the model picker opens directly.
 
-The consult excludes additional workspace roots, the workspace tree, context files, skills, rules, inherited agents, extensions, MCP, IRC, and LSP; the source's `session_init` contracts become inert `source_session_init` entries. Tools are limited to `read`, `grep`, and `glob` (as enabled); `task.structured` adds `yield`. Cold revival requires the `seanceSource` header and restores the persisted prompt with the same read-only tools.
+The consult excludes additional workspace roots, the workspace tree, context files, skills, rules, inherited agents, extensions, MCP, IRC, and LSP; the source's `session_init` contracts become inert `source_session_init` entries, and the candidates the source's model list gave its requested model (`model-candidates`) inert `source_model-candidates` entries, so the consult walks only its own model list even when it names the source's requested model. Tools are limited to `read`, `grep`, and `glob` (as enabled); `task.structured` adds `yield`. Cold revival requires the `seanceSource` header and restores the persisted prompt with the same read-only tools.
 
 Inherited source charges are zeroed; new consultation turns use existing task/Agent Hub usage tracking.
 
@@ -455,10 +455,12 @@ With an argument:
 2. Else `resolveResumableSession(...)` searches:
    - current scope (`SessionManager.list(cwd, sessionDir)`)
    - global sessions (`SessionManager.listAll()`) only when no explicit `sessionDir` was provided
+   - then, also only without an explicit `sessionDir`, the transcripts `omp gc --archive` moved out of the sessions tree, newest first; the one that opens is first restored to its own path
 3. Matching accepts case-insensitive session id prefixes, full JSONL filename prefixes, and the id suffix after the timestamp in `<timestamp>_<sessionId>.jsonl`. In each scope a session whose id is exactly the value wins over one whose id or file name only starts with it.
-4. When nothing matches, the resolver (`resolveResumeTarget`) looks in the same scopes for a `<timestamp>_<sessionId>.jsonl` file whose name matches but which no longer reads as a session (the listing skips it), and takes the copy that continues it (see below). Otherwise resolution fails with `Session "<value>" not found.`
+4. A whole session id (`8-4-4-4-12` hex digits, either case) opens only a session whose header holds that id, and no continuation is followed. Its lookup lists no sessions: in the current scope first and then, without an explicit `sessionDir`, in each project directory under the sessions root, it reads the file named `<timestamp>_<sessionId>.jsonl` for the id, then, when none of those holds the id, the files whose names hold no id (`current.jsonl`, which a session resumed by path keeps writing). It never reads a file named for another id. A file named for the id that holds no session (it no longer parses) or another session never matches, so when no other file holds the id resolution fails with `Session "<id>" not found.`; `--session-id <id>` follows the copies that continue such a file instead (see CLI `--session-id`). On file storage, without an explicit `sessionDir`, archives follow the same rule: of the archives named for the id, newest first, the first whose header holds the id opens; when none does, the newest that does not read as a session is handed back by its name, so opening it reports why it cannot be read; when each holds another session, nothing matches.
+5. When another key matches nothing, the resolver (`resolveResumeTarget`) looks in the same scopes for a `<timestamp>_<sessionId>.jsonl` file whose name matches but which no longer reads as a session (the listing skips it), and takes the copy that continues it (see below). Otherwise resolution fails with `Session "<value>" not found.`
 
-Both forms then follow the session's continuations (`findSessionContinuation`, through `resolveResumeTarget` for a key): when its conversation went on in another file of the same directory (a sibling whose header names it in `continuationOf`), the copy with the newest turn opens instead, unless the named file has turns of its own that copy lacks, and a notice names both files. A file that no longer holds the session its generated `<timestamp>_<sessionId>.jsonl` name records was replaced under that session (conflict recovery leaves it as it found it); resume then opens the copy that continues the named session, when one exists. That applies to a path whose file no longer parses, and to a key that matched only the file name (the file holds another session) or found an unlisted file in step 4. A path whose file holds another session opens that session; a file without a generated name records no session id and is never taken as replaced.
+Both forms then follow the session's continuations (`findSessionContinuation`, through `resolveResumeTarget` for a key other than a whole session id, which opens as step 4 says): when its conversation went on in another file of the same directory (a sibling whose header names it in `continuationOf`), the copy with the newest turn opens instead, unless the named file has turns of its own that copy lacks, and a notice names both files. A file that no longer holds the session its generated `<timestamp>_<sessionId>.jsonl` name records was replaced under that session (conflict recovery leaves it as it found it); resume then opens the copy that continues the named session, when one exists. That applies to a path whose file no longer parses, and to a key that matched only the file name (the file holds another session) or found an unlisted file in step 5. A path whose file holds another session opens that session; a file without a generated name records no session id and is never taken as replaced.
 
 Id/filename-prefix match behavior (local or global):
 
@@ -488,24 +490,31 @@ Any other value, or the flag with no value, is a usage error raised while the
 arguments are parsed, so no other session flag acts first.
 
 `createSessionManager()` first looks for a stored session that holds the id, as
-`--resume <id>` opens a whole id: exactly that session (`resolveResumableSession`
-with `exactId`, the session storage's scopes, no continuation followed), else a
-file named for the id that no longer reads as a session, through the copy that
-continues it (`resolveResumeTarget` with `exactId`). It opens that session as
-`--resume <id>` does, the moved-directory prompt included, and claims it as an
-explicit resume does (`claimOpenedSession`). Without `OMP_SESSION_EXCLUSIVE=1`, a
-session that was packed and moved to another machine (`omp session pack`) forks
-to a copy under a new id each time it opens, as with `--resume <id>`: every
-launch under the id starts another copy, and the id no longer names the
-conversation that goes on. Under `OMP_SESSION_EXCLUSIVE=1` it opens in place.
+`--resume <id>` opens a whole id (step 4 of CLI `--resume <value>`): exactly that
+session (`resolveResumableSession` with `exactId`: the session storage's scopes,
+read by file name, then the archive, no continuation followed), else a file named
+for the id that holds no session or another session, through the copy that
+continues it (`findUnlistedSessionContinuation` with `exactId`, in the same
+scopes). It opens that session as `--resume <id>` does, the moved-directory
+prompt included, and claims it as an explicit resume does
+(`claimOpenedSession`). Without `OMP_SESSION_EXCLUSIVE=1`, a session that was
+packed and moved to another machine (`omp session pack`) forks to a copy under a
+new id each time it opens, as with `--resume <id>`: every launch under the id
+starts another copy, and the id no longer names the conversation that goes on.
+Under `OMP_SESSION_EXCLUSIVE=1` it opens in place.
 
 When no stored session holds the id, `SessionManager.createWithSessionId()`
 creates the session object without touching the terminal's last-session record,
 claims the id's ownership lease for this process (on SQL storage, the claim the
-database confirms), and asks again whether a stored session holds the id. If one
-does now, the launch resumes it. Otherwise the session's header is written at
-once, rather than with its first entry, so a later launch under the same id finds
-it, and only then is the terminal's record updated.
+database confirms), and asks again whether a stored session holds the id. The
+first lookup reads the session store's index as the store loaded it when it
+opened; this second one refreshes it once (on `session.storage: sql`, a load of
+the whole index), so it finds a session another launch stored in between. If one
+does now, the launch resumes the session that lookup found. On file storage,
+without `--session-dir`, an archived session counts as stored, so a launch never
+starts a new session under an id that an archive holds. Otherwise the session's header is written at once, rather than
+with its first entry, so a later launch under the same id finds it, and only then
+is the terminal's record updated.
 
 The header is first published on the condition that its file does not exist yet,
 so a launch that drew the same file name (the same id at the same millisecond)
@@ -754,13 +763,13 @@ falls back to spawning the replacement with inherited terminal streams.
 12.   Restore target advisor cost state, finish the bash transition, notify session-change callbacks when the session id changed, and return `true`.
       `switchSession()` returns `false` when a before-switch hook cancels or cwd policy rejects the transition. A cross-project switch without a cwd-change callback is rejected rather than silently adopting the target cwd; callback rejection is also cancellation. The interactive selector checks this result and leaves the existing session/UI unchanged.
 
-If a throwing step in the guarded transition fails, `switchSession()` restores the captured session, agent queues/messages, tools/prompts, model/thinking/service-tier, provider/cache, memory, and checkpoint state; it reconnects the prior agent subscription and re-runs mode reconciliation before rethrowing.
+If a throwing step in the guarded transition fails, `switchSession()` restores the captured session, agent queues/messages, tools/prompts, requested model with its list candidates and serving route, thinking/service-tier, provider/cache, memory, and checkpoint state; it reconnects the prior agent subscription and re-runs mode reconciliation before rethrowing.
 
 Normal resume switching opens an existing transcript. Because it delegates to
 `setSessionFile()`, a missing/empty explicit target can instead materialize a
 new session at that path; malformed non-empty headers are rejected.
 
-Model restoration fails closed, like startup resume: a switch never silently moves a transcript to a model it did not record. Only a session created with `hasUI` and `allowSessionModelFallback` (the TUI), with `retry.modelFallback` on, keeps its current model instead, and warns `Could not restore model <provider/id>. Using <provider/id>`. An explicit `model` option (RPC `open_session`/`switch_session` with `provider`/`modelId`) replaces the recorded model, and a same-file reload keeps the current one.
+Model restoration fails closed, like startup resume: a switch never silently moves a transcript to a model it did not record. Only a session created with `hasUI` and `allowSessionModelFallback` (the TUI), with `retry.modelFallback` on, keeps its current model instead, and warns `Could not restore model <provider/id>. Using <provider/id>`. An explicit `model` option (RPC `open_session`/`switch_session` with `provider`/`modelId`) replaces the recorded model, and a same-file reload keeps the current one. As at startup resume, the target's `model-candidates` entry gives its requested model's candidates (that model restores without a key while they serve), and its `model-cooldown` entries hold each route until its deadline.
 
 ## Event emissions and cancellation points
 

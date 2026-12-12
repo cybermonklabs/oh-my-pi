@@ -817,11 +817,13 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		promptText: string,
 		signal?: AbortSignal,
 		budget: (block: string) => string = block => this.budgetRecallBlock(block),
+		staged = false,
 	): Promise<MemoryPromptPreparation | undefined> {
 		if (!this.config.autoRecall || this.hasRecalledForFirstTurn) return undefined;
 		const latestPrompt = promptText.trim();
 		if (!latestPrompt) return undefined;
-		const generation = ++this.#recallGeneration;
+		const generation = staged ? this.#recallGeneration : ++this.#recallGeneration;
+		const canCommit = () => this.#canCommitRecall(generation);
 		// The transcript's recall is history: a resumed session sends it unchanged, so the
 		// prompt cache still matches, and reports what changed since as a new message.
 		const scope = getMnemopiRecallScope(this.config);
@@ -837,6 +839,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 					content: changes.content,
 					details: { scope, memories: changes.memories } satisfies MemoryRecallChangesDetails,
 				},
+				canCommit,
 				commit: () => this.#commitRecall(generation, persisted.text, undefined),
 			};
 		}
@@ -852,8 +855,14 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		// full one, which every later prompt render cuts to the current budget.
 		return {
 			context: record?.text || undefined,
+			canCommit,
 			commit: () => this.#commitRecall(generation, recall?.text ?? "", record),
 		};
+	}
+
+	/** A pending recall loses the first-turn slot when another turn supersedes it or the conversation resets. */
+	#canCommitRecall(generation: number): boolean {
+		return this.#recallGeneration === generation && !this.hasRecalledForFirstTurn;
 	}
 
 	/**
@@ -861,7 +870,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 	 * writes a fresh recall, `record`, to the transcript.
 	 */
 	#commitRecall(generation: number, text: string, record: PersistedRecall | undefined): boolean {
-		if (this.#recallGeneration !== generation) return false;
+		if (!this.#canCommitRecall(generation)) return false;
 		this.hasRecalledForFirstTurn = true;
 		if (text) this.lastRecallSnippet = text;
 		if (record) persistRecall(this.session.sessionManager, getMnemopiRecallScope(this.config), record);

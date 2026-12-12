@@ -530,6 +530,7 @@ function streamMessagesWire(a: Attempt, inner: Model<"anthropic-messages">): Ass
 		stopSequences: options?.stopSequences,
 		serviceTier: options?.serviceTier,
 		toolChoice: mapAnthropicToolChoice(options?.toolChoice),
+		toolFreeTurn: options?.toolFreeTurn,
 	});
 }
 

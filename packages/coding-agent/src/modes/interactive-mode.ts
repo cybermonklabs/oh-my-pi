@@ -86,7 +86,7 @@ import type { CollabHost } from "../collab/host";
 import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
 import { appKey, editorKey, rawKeyHint } from "@oh-my-pi/pi-tui/chrome/keybinding-hints";
 import { reduceMotionLevel } from "@oh-my-pi/pi-tui/reduce-motion";
-import { formatModelString, type ResolvedModelRoleValue, resolveModelRoleValue } from "../config/model-resolver";
+import { type ResolvedModelRoleValue, resolveModelRoleValue } from "../config/model-resolver";
 import { isSettingsInitialized, Settings, settings } from "../config/settings";
 import { clearClaudePluginRootsCache } from "../discovery/helpers";
 import type {
@@ -4941,6 +4941,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				refs: AgentRegistry.global().list(),
 				observers: this.#observerRegistry,
 				rootSessionFile,
+				rootSessionId: this.sessionManager.getSessionId(),
 				sessionCosts: this.#subagentSessionCosts,
 			});
 		}
@@ -5781,6 +5782,15 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
+	/**
+	 * The model the session asked for. Readers that choose a model (plan mode's entry, exit and restore, the
+	 * model plan approval executes and compacts for, a worker's inherited model) read it; readers that show what
+	 * serves read `session.model`, the route serving the session's runs.
+	 */
+	get #requestedModel(): Model | undefined {
+		return this.session.requestedModel ?? this.session.model;
+	}
+
 	#vibeParentSession(): VibeParentSession {
 		return {
 			getAgentId: () => this.session.getAgentId() ?? null,
@@ -5789,11 +5799,11 @@ export class InteractiveMode implements InteractiveModeContext {
 			sessionManager: this.sessionManager,
 			asyncJobManager: this.session.asyncJobManager,
 			settings: this.session.settings,
-			// Resolve restored/switched-to workers against this session's active model
+			// Resolve restored/switched-to workers against this session's requested model and its candidates
 			// (same as the spawn-path ToolSession), not the settings default. This is
 			// the primary fallback in resolveAgentModelPatterns, so the `good` worker's
 			// pi/task inheritance tracks the reopened session's model.
-			getActiveModelString: () => (this.session.model ? formatModelString(this.session.model) : undefined),
+			getRequestedModelPatterns: () => this.session.requestedModelPatterns,
 		};
 	}
 
@@ -5880,7 +5890,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const resolved = this.session.resolveRoleModelWithThinking("plan");
 		if (!resolved.model) return;
 
-		const currentModel = this.session.model;
+		const currentModel = this.#requestedModel;
 		// Capture the pre-plan model so #exitPlanMode can restore it. Only the
 		// entry path records this — a mid-planning role change (below) leaves the
 		// active model on the plan role, so overwriting here would restore the old
@@ -5910,7 +5920,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#clearPendingPlanModelSwitch();
 			return;
 		}
-		await this.#applyPlanModelTransition(this.session.model, resolved);
+		await this.#applyPlanModelTransition(this.#requestedModel, resolved);
 	}
 
 	/**
@@ -6238,7 +6248,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	async #restorePlanPreviousModel(prev: { model: Model; thinkingLevel?: ConfiguredThinkingLevel }): Promise<void> {
-		if (modelsAreEqual(this.session.model, prev.model)) {
+		if (modelsAreEqual(this.#requestedModel, prev.model)) {
 			// Same model — only thinking level may differ. Avoid setModelTemporary()
 			// which would reset provider-side sessions and break continuity.
 			this.session.setThinkingLevel(prev.thinkingLevel);
@@ -6305,9 +6315,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		const planModeState = this.session.getPlanModeState();
 		const planModeTools = this.session.getEnabledToolNames();
 		const planModeMountedTools = this.session.getMountedXdevToolNames();
-		const planModeModelState = this.session.model
+		const requestedModel = this.#requestedModel;
+		const planModeModelState = requestedModel
 			? {
-					model: this.session.model,
+					model: requestedModel,
 					thinkingLevel: this.session.configuredThinkingLevel(),
 				}
 			: undefined;
@@ -6336,7 +6347,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.session.setPlanModeState(planModeState);
 			if (
 				planModeModelState &&
-				(!modelsAreEqual(this.session.model, planModeModelState.model) ||
+				(!modelsAreEqual(this.#requestedModel, planModeModelState.model) ||
 					this.session.configuredThinkingLevel() !== planModeModelState.thinkingLevel)
 			) {
 				try {
@@ -6663,7 +6674,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	#getPlanApprovalContextUsage(): ContextUsage | undefined {
-		const executionModel = this.#planModePreviousModelState?.model ?? this.session.model;
+		const executionModel = this.#planModePreviousModelState?.model ?? this.#requestedModel;
 		const contextWindow = executionModel?.contextWindow;
 		if (typeof contextWindow === "number") {
 			return this.session.getContextUsage({ contextWindow });
@@ -6949,7 +6960,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			reviewOwner: object;
 			/**
 			 * The pick's origin: `"outside"` for a person's pick in the review, and for an extension's only
-			 * when it passes `origin: "outside"`. It ends the session's cyber-policy hold only then.
+			 * when it passes `origin: "outside"`. The compaction and the prompt the pick starts carry it, and it
+			 * changes no behaviour: no input ends the session's cyber-policy hold, which ends only at its
+			 * deadline (`retry.cyberPolicyCooldownMs`).
 			 */
 			origin: InputOrigin | undefined;
 		},
@@ -6996,12 +7009,8 @@ export class InteractiveMode implements InteractiveModeContext {
 				const compactionPrompt = prompt.render(planModeCompactInstructionsPrompt, {
 					planFilePath: options.planFilePath,
 				});
-				// Pin the plan reference path BEFORE compaction so any user messages
-				// queued during the compaction await (which `handleCompactCommand`
-				// flushes via `flushCompactionQueue` before returning) see the
-				// approved plan in `#buildPlanReferenceMessage`. Reassignment after
-				// the try/finally is idempotent and kept for the !compactBeforeExecute
-				// branch.
+				// Approve before compaction so the turns flushed during that wait can carry this approval.
+				// Compaction resets delivery, not the approval itself.
 				this.session.setPlanReferencePath(options.planFilePath);
 				// Ride the plan-mode distillation prompt through as `internalGuidance`
 				// so it reaches native summarization without leaking into the public
@@ -7010,7 +7019,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				// summary toward the plan boilerplate (issue #4359). The model the
 				// transition below restores reads the summary.
 				const readerModel =
-					options.executionModel?.model ?? this.#planModePreviousModelState?.model ?? this.session.model;
+					options.executionModel?.model ?? this.#planModePreviousModelState?.model ?? this.#requestedModel;
 				compactOutcome = await this.handleCompactCommand(
 					undefined,
 					undefined,
@@ -7037,7 +7046,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			previousPresentation.mounted,
 			previousPresentation.registered,
 		);
-		this.session.setPlanReferencePath(options.planFilePath);
+		if (!options.preserveContext || !options.compactBeforeExecute) {
+			this.session.setPlanReferencePath(options.planFilePath);
+		}
 		this.sessionManager.appendModeChange("none", { approvedPlanFilePath: options.planFilePath });
 		try {
 			const autosaved = await autosaveApprovedPlan({

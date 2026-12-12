@@ -77,6 +77,7 @@ import type {
 	ModelRegistryMirrorInputs,
 	ModelRegistryRefreshOptions,
 	ProviderConfigInput,
+	SelectorCooldown,
 } from "../../config/model-registry";
 import type {
 	AnthropicSlowModeAvailability,
@@ -365,6 +366,12 @@ export type ModelRegistryProtocol = {
 	/** Sync: subscribe `listener` to main's change batches (until the worker exits) and return the mirror's inputs. */
 	mirror: RpcMethod<[listener: (batch: WireMirrorBatch) => void], ModelRegistryMirrorWire>;
 	invalidateCommandConfigs: RpcMethod<[provider?: string], void>;
+	/**
+	 * Sync: a worker's cooldown write, with its kind (`walkOnly`). Main keeps the one record, the cooldown of a
+	 * route that stands, sends it to every mirror, and answers with it, which the worker's mirror keeps at once.
+	 */
+	suppressSelector: RpcMethod<[selector: string, untilMs: number, cause?: string, walkOnly?: true], SelectorCooldown>;
+	clearSuppressedSelectors: RpcMethod<[], void>;
 	commandKeyRetryAfterMs: RpcMethod<[provider: string], number | undefined>;
 	refresh: RpcMethod<[strategy: ModelRefreshStrategy, options?: ModelRegistryRefreshOptions], void>;
 	refreshProvider: RpcMethod<

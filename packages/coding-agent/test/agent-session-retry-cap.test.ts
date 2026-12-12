@@ -1073,7 +1073,6 @@ describe("AgentSession retry delay cap", () => {
 				"compaction.enabled": false,
 				"retry.baseDelayMs": 5,
 				"retry.fallbackChains": { [primarySelector]: [fallbackSelector] },
-				"retry.fallbackRevertPolicy": "cooldown-expiry",
 			});
 			settings.setModelRole("default", primarySelector);
 
@@ -1194,7 +1193,6 @@ describe("AgentSession retry delay cap", () => {
 				"retry.baseDelayMs": 5,
 				"retry.maxRetries": 1,
 				"retry.fallbackChains": { [primarySelector]: [fallbackSelector] },
-				"retry.fallbackRevertPolicy": "cooldown-expiry",
 			});
 			settings.setModelRole("default", primarySelector);
 
@@ -1703,7 +1701,7 @@ describe("AgentSession retry delay cap", () => {
 		}
 	});
 
-	it("ends a long OpenCode Go usage limit on the spent budget when its only earlier cross-provider fallback refused in the turn", async () => {
+	it("goes back to the primary once its cooldown ends when a long OpenCode Go usage limit leaves no fallback (its only cross-provider fallback refused in the turn)", async () => {
 		const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
 		const alternateOpenCodeModel = getBundledModel("opencode-go", "deepseek-v4-pro");
 		const exhaustedModel = getBundledModel("opencode-go", "deepseek-v4-flash");
@@ -1733,6 +1731,7 @@ describe("AgentSession retry delay cap", () => {
 				{
 					throw: "429 Weekly usage limit reached. Resets in 55min. type=GoUsageLimitError retry-after-ms=3242000",
 				},
+				{ content: ["The primary answered once its cooldown ended."] },
 			],
 		});
 		const requestedModels: string[] = [];
@@ -1782,13 +1781,14 @@ describe("AgentSession retry delay cap", () => {
 		await session.waitForIdle();
 
 		// gpt-5.5 refused earlier in the turn, so the walk after the usage limit
-		// passes over it: the primary is in its cooldown and OpenCode Go is
-		// excluded, so nothing is switched to and the spent budget ends the turn.
+		// passes over it, and OpenCode Go is excluded: the walk waits for the
+		// primary's cooldown (within retry.maxDelayMs) and goes back to it.
 		expect(requestedModels).toEqual([
 			`${primaryModel.provider}/${primaryModel.id}`,
 			`${alternateOpenCodeModel.provider}/${alternateOpenCodeModel.id}`,
 			`${fallbackModel.provider}/${fallbackModel.id}`,
 			`${exhaustedModel.provider}/${exhaustedModel.id}`,
+			`${primaryModel.provider}/${primaryModel.id}`,
 		]);
 		expect(fallbackEvents.map(event => event.to)).toEqual([
 			`${alternateOpenCodeModel.provider}/${alternateOpenCodeModel.id}`,
@@ -1799,12 +1799,11 @@ describe("AgentSession retry delay cap", () => {
 			expect(call[0]).toBeLessThan(300_000);
 		}
 		const last = lastAssistant(session);
-		expect(last.stopReason).toBe("error");
-		expect(last.errorMessage).toStartWith("Retry budget exhausted after 1 retry: ");
-		expect(last.errorMessage).toContain("429 Weekly usage limit reached");
+		expect(last.stopReason).toBe("stop");
+		expect(last.content).toEqual([{ type: "text", text: "The primary answered once its cooldown ended." }]);
 	});
 
-	it("switches a long OpenCode Go usage limit to an earlier cross-provider fallback that did not refuse", async () => {
+	it("walks a long OpenCode Go usage limit past the other OpenCode Go model to the chain's cross-provider fallback", async () => {
 		const alternateOpenCodeModel = getBundledModel("opencode-go", "deepseek-v4-pro");
 		const exhaustedModel = getBundledModel("opencode-go", "deepseek-v4-flash");
 		const fallbackModel = getBundledModel("openai", "gpt-5.5");
@@ -1827,7 +1826,7 @@ describe("AgentSession retry delay cap", () => {
 		const agent = new Agent({
 			getApiKey: requestedModel => `${requestedModel.provider}-test-key`,
 			initialState: {
-				model: exhaustedModel,
+				model: alternateOpenCodeModel,
 				systemPrompt: ["Test"],
 				tools: [],
 				messages: [],
@@ -1844,13 +1843,13 @@ describe("AgentSession retry delay cap", () => {
 			"retry.modelFallback": true,
 			"retry.fallbackChains": {
 				default: [
-					`${fallbackModel.provider}/${fallbackModel.id}`,
 					`${exhaustedModel.provider}/${exhaustedModel.id}`,
+					`${fallbackModel.provider}/${fallbackModel.id}`,
 				],
 			},
 		});
-		// The default chain is the other OpenCode Go model, gpt-5.5, then the
-		// exhausted model, which the session runs on.
+		// The requested model is the default role's OpenCode Go model; its chain is the other OpenCode Go model,
+		// then gpt-5.5.
 		settings.setModelRole("default", `${alternateOpenCodeModel.provider}/${alternateOpenCodeModel.id}`);
 
 		session = new AgentSession({
@@ -1868,18 +1867,16 @@ describe("AgentSession retry delay cap", () => {
 		await session.prompt("Trigger the long OpenCode Go weekly usage limit");
 		await session.waitForIdle();
 
-		// No entry follows the exhausted model, so the walk after the usage limit
-		// wraps around to the start of the chain. It passes over the other
-		// OpenCode Go model, on the exhausted provider, and switches to gpt-5.5,
-		// which did not refuse and is not in cooldown.
+		// The usage limit is the whole OpenCode Go provider's: the walk passes over the other OpenCode Go
+		// model and switches to gpt-5.5, which did not refuse and is not in cooldown.
 		expect(requestedModels).toEqual([
-			`${exhaustedModel.provider}/${exhaustedModel.id}`,
+			`${alternateOpenCodeModel.provider}/${alternateOpenCodeModel.id}`,
 			`${fallbackModel.provider}/${fallbackModel.id}`,
 		]);
 		expect(fallbackEvents).toEqual([
 			{
 				type: "retry_fallback_applied",
-				from: `${exhaustedModel.provider}/${exhaustedModel.id}`,
+				from: `${alternateOpenCodeModel.provider}/${alternateOpenCodeModel.id}`,
 				to: `${fallbackModel.provider}/${fallbackModel.id}`,
 				role: "default",
 				reason: expect.stringContaining("429 Weekly usage limit reached"),
@@ -2537,12 +2534,14 @@ describe("AgentSession retry delay cap", () => {
 		await session.waitForIdle();
 
 		// One request: no sibling account (transport or turn), no same-route retry, and the only
-		// fallback is another OpenAI route.
+		// fallback is another OpenAI route, which the refusal's hold cools too: the turn ends with the
+		// retryable cooldown stop, which names the refusal.
 		expect(requestedModels).toEqual([`${primaryModel.provider}/${primaryModel.id}`]);
 		expect(requestedKeys).toHaveLength(1);
 		expect(fallbackEvents).toEqual([]);
 		expect(session.isRetrying).toBe(false);
-		expect(lastAssistant(session).errorMessage).toContain("code=cyber_policy");
+		expect(session.lastRouteStop).toMatchObject({ code: "model_cooldown", retryable: true });
+		expect(session.lastRouteStop?.reason).toContain("cyber_policy");
 	});
 
 	it.each([false, true])(
@@ -2923,7 +2922,7 @@ describe("AgentSession retry delay cap", () => {
 			expect(run.advisorRequests[0]).toStartWith("anthropic/");
 		});
 
-		it("holds an OpenAI advisor's batch when no other family is reachable", async () => {
+		it("sends nothing from an OpenAI advisor while the hold runs and no other family is reachable, a person's next prompt included", async () => {
 			const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5");
 			if (!sonnet) throw new Error("Expected bundled test models to exist");
 			// A refusal elsewhere in the session tree (a subagent's, say) during the primary's first turn.
@@ -2944,11 +2943,10 @@ describe("AgentSession retry delay cap", () => {
 			expect(run.mainRequests).toEqual([`${sonnet.provider}/${sonnet.id}`]);
 			expect(run.advisorRequests).toEqual([]);
 
-			// A person's next prompt ends the closure, and the held batch goes out.
+			// A person's next prompt does not end the hold: the advisor still sends nothing.
 			await session?.prompt("Carry on", { origin: "outside" });
-			await run.answered;
 			await session?.waitForIdle();
-			expect(run.advisorRequests[0]).toBe(advisorSelector);
+			expect(run.advisorRequests).toEqual([]);
 		});
 
 		it("still reviews on a Claude advisor after the primary's refusal, as before", async () => {

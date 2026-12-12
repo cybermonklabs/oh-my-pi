@@ -285,26 +285,28 @@ describe("Anthropic preserved-thinking request shaping", () => {
 	});
 });
 
+// A model that rejects forced tool use gets the request with no `tool_choice` (Anthropic's default, `auto`), as every
+// request that forces nothing, rather than an `auto` of its own that would change the cached messages' key.
 describe("Anthropic forced tool_choice", () => {
-	it("downgrades a forced tool to auto for Fable (which rejects forced tool use)", async () => {
+	it("sends no tool_choice for a forced tool on Fable (which rejects forced tool use)", async () => {
 		const payload = await capturePayload(adaptiveModel("claude-fable-5"), {
 			toolChoice: { type: "tool", name: "get_weather" },
 		});
-		expect(payload.tool_choice?.type).toBe("auto");
+		expect(payload.tool_choice).toBeUndefined();
 	});
 
-	it("downgrades tool_choice:'any' to auto for Mythos", async () => {
+	it("sends no tool_choice for tool_choice:'any' on Mythos", async () => {
 		const payload = await capturePayload(adaptiveModel("claude-mythos-5"), {
 			toolChoice: "any",
 		});
-		expect(payload.tool_choice?.type).toBe("auto");
+		expect(payload.tool_choice).toBeUndefined();
 	});
 
-	it("downgrades a forced tool to auto for Opus 5.5 (rejects forced tool use)", async () => {
+	it("sends no tool_choice for a forced tool on Opus 5.5 (rejects forced tool use)", async () => {
 		const payload = await capturePayload(adaptiveModel("claude-opus-5-5"), {
 			toolChoice: { type: "tool", name: "get_weather" },
 		});
-		expect(payload.tool_choice?.type).toBe("auto");
+		expect(payload.tool_choice).toBeUndefined();
 	});
 
 	it("preserves a forced tool_choice below the Opus 5.5 floor (Opus 5, Opus 4.8)", async () => {

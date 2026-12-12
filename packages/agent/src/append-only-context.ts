@@ -18,6 +18,7 @@ import type { AgentTool } from "./types";
 import type { Context, Message, Tool } from "@oh-my-pi/pi-ai";
 import { toolWireSchema } from "@oh-my-pi/pi-ai";
 import type { AnthropicHashedTool } from "@oh-my-pi/pi-ai/providers/anthropic-tool-schema";
+import { isReplyLeftOut } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import { normalizeTools } from "./agent-loop";
 import { messageEstimateVersion } from "./compaction/message-cache";
@@ -369,8 +370,10 @@ export class AppendOnlyContextManager {
 	 *    rewrote a single message (#3406). Preserving the stable prefix
 	 *    lets the provider's KV cache stay warm up to the divergence
 	 *    point — the model only re-prefills from the changed message on.
+	 *
+	 * Returns the number of entries kept from the existing log, before appending the new tail.
 	 */
-	syncMessages(normalizedMessages: any[]): void {
+	syncMessages(normalizedMessages: readonly unknown[]): number {
 		// Compaction (array shrunk) — every previously-synced message is gone,
 		// so the log can't carry any byte-stable bytes forward.
 		if (normalizedMessages.length < this.#lastSyncCount) this.#clearLog(normalizedMessages);
@@ -389,6 +392,7 @@ export class AppendOnlyContextManager {
 			}
 		}
 
+		const retainedCount = this.#lastSyncCount;
 		// Append the diverged tail (or the full delta on a normal turn).
 		for (let i = this.#lastSyncCount; i < normalizedMessages.length; i++) {
 			const msg = normalizedMessages[i];
@@ -396,6 +400,7 @@ export class AppendOnlyContextManager {
 			this.#messageDigests.push(this.#messageDigest(msg));
 		}
 		this.#lastSyncCount = normalizedMessages.length;
+		return retainedCount;
 	}
 
 	/**
@@ -476,10 +481,12 @@ export class AppendOnlyContextManager {
 	/** Deterministic digest over every field the provider may serialize — role,
 	 * content, provider-native replay payloads, tool calls (both `toolCalls` and
 	 * OpenAI-wire `tool_calls`), tool-result ids/names/error flags (both internal
-	 * camelCase and wire snake_case), and assistant `id` — so an in-place rewrite
-	 * of *any* of these fields is visible to {@link #longestStablePrefix}. Their
-	 * JSON is written by `stringifyDeepJson`: a tool call's arguments are any
-	 * JSON, as deep as a transcript line holds. */
+	 * camelCase and wire snake_case), and assistant `id` — and over the mark of a
+	 * reply left out after the message ({@link isReplyLeftOut}), which changes the
+	 * role a provider sends it with, so an in-place rewrite of *any* of these is
+	 * visible to {@link #longestStablePrefix}. Their JSON is written by
+	 * `stringifyDeepJson`: a tool call's arguments are any JSON, as deep as a
+	 * transcript line holds. */
 	#messageDigest(msg: unknown): number {
 		if (!msg || typeof msg !== "object") return 0;
 		const m = msg as Record<string, unknown>;
@@ -496,6 +503,7 @@ export class AppendOnlyContextManager {
 				tn: m.toolName ?? m.name ?? null,
 				err: m.isError ?? null,
 				id: m.id ?? null,
+				rlo: isReplyLeftOut(m),
 			}) ?? "";
 		let hash = 0;
 		for (let j = 0; j < payload.length; j++) {

@@ -162,6 +162,15 @@ const SPOTLIGHT_TOGGLE_BACKFILL_KEY = "spotlight_v6_toggle";
 // (`REPLY_VERSION` in parser.ts), so it needs no backfill of its own.
 const ENTRY_PATCH_BACKFILL_KEY = "entry_patch_v1";
 const ENTRY_PATCH_SINCE_MS = Date.parse("2026-11-15T13:34:58Z");
+// A reader that ignored `copyOf` stored a marked recovery copy as a call of its
+// own, and the `origin` migration gives such a row its own entry id: with that
+// migration, and never again, the files modified since the floor are derived
+// again once, so the copy's row yields to its call's first stored row. No
+// journal holds `copyOf` before the build that first writes it. The floor
+// precedes that build, so no older file holds a marked copy and older
+// cursors stay put.
+const ORIGIN_BACKFILL_KEY = "messages_origin_v1";
+const ORIGIN_SINCE_MS = Date.parse("2026-12-06T07:53:12Z");
 function shouldResetBackfill(value: string | undefined): boolean {
 	return value !== BACKFILL_COMPLETE && value !== BACKFILL_PENDING;
 }
@@ -226,6 +235,7 @@ export async function initDb(): Promise<Database> {
 			cost_unpriced INTEGER NOT NULL DEFAULT 0,
 			agent_type TEXT NOT NULL DEFAULT 'main',
 			service_tier TEXT,
+			origin TEXT,
 			UNIQUE(session_file, entry_id)
 		);
 
@@ -438,6 +448,20 @@ export async function initDb(): Promise<Database> {
 		db.run("ALTER TABLE spotlight_calls ADD COLUMN arg_tokens TEXT");
 	}
 	const messageColumns = db.query("PRAGMA table_info(messages)").all() as { name: string }[];
+	// Keep physical ids for request details and links; a recovery copy bills its original call.
+	// Nullable so older builds, which name their INSERT columns, can still write this database.
+	if (!messageColumns.some(column => column.name === "origin")) {
+		const database = db;
+		database.transaction(() => {
+			database.run("ALTER TABLE messages ADD COLUMN origin TEXT");
+			database.run("UPDATE messages SET origin = entry_id");
+			reparseModifiedSince(database, ORIGIN_BACKFILL_KEY, ORIGIN_SINCE_MS);
+		})();
+	}
+	// The rows an older writer stored after the migration, without origins: each sync repairs their sessions from
+	// their journals (`prepareSessionSync`). After a repair whose journals were readable, the index is empty until such
+	// a writer runs again; the rows of a deleted journal cannot be reconciled and stay in it.
+	db.run("CREATE INDEX IF NOT EXISTS idx_messages_origin_missing ON messages(session_file) WHERE origin IS NULL");
 	if (!messageColumns.some(column => column.name === "premium_requests")) {
 		db.run("ALTER TABLE messages ADD COLUMN premium_requests REAL NOT NULL DEFAULT 0");
 	}
@@ -796,7 +820,9 @@ function backfillNoCacheInputCosts(database: Database): void {
  * replacing their rows. Keys: {@link SPOTLIGHT_BACKFILL_KEY} (the Spotlight
  * tables are new), {@link SPOTLIGHT_TOGGLE_BACKFILL_KEY} (the experiment became
  * a toggle), both since {@link SPOTLIGHT_SINCE_MS}; {@link ENTRY_PATCH_BACKFILL_KEY}
- * (entries carry their records' fields) since {@link ENTRY_PATCH_SINCE_MS}.
+ * (entries carry their records' fields) since {@link ENTRY_PATCH_SINCE_MS};
+ * {@link ORIGIN_BACKFILL_KEY} (rows carry their call's origin) since {@link ORIGIN_SINCE_MS}, run by the
+ * migration that adds the origin column.
  */
 function reparseModifiedSince(database: Database, key: string, sinceMs: number): void {
 	const row = database.query<{ value: string }, [string]>("SELECT value FROM meta WHERE key = ?").get(key);
@@ -1132,8 +1158,29 @@ export function getDataVersion(): number | null {
 	return db.query<{ data_version: number }, []>("PRAGMA data_version").get()?.data_version ?? null;
 }
 
+/**
+ * Start a sync: drop the cursors of the sessions holding a row that an older writer stored without its
+ * origin, so this sync derives them again as for any lost cursor. Each row gets its origin, and a marked
+ * copy's row yields to its call's first stored row. Reads only the partial index of such rows; after a
+ * repair whose journals were readable, it is empty until an older writer runs again. The repair has two
+ * limits. A copy written before `copyOf` existed carries no marker, so its row stays a call of its own. A
+ * deleted journal cannot be derived again, so its rows keep their NULL origin and their usage and stay in the
+ * index: each later sync finds them again without reading another journal or dropping another session's
+ * cursor for them. Returns whether a reconciliation replay is pending.
+ */
 export function prepareSessionSync(): boolean {
-	return Boolean(db?.query("SELECT 1 FROM meta WHERE key = 'session_reconciliation'").get());
+	if (!db) return false;
+	const database = db;
+	const sessions = database
+		.query<{ session_file: string }, []>("SELECT DISTINCT session_file FROM messages WHERE origin IS NULL")
+		.all();
+	if (sessions.length > 0) {
+		const drop = database.query("DELETE FROM file_offsets WHERE session_file = ?");
+		database.transaction(() => {
+			for (const { session_file } of sessions) drop.run(session_file);
+		})();
+	}
+	return Boolean(database.query("SELECT 1 FROM meta WHERE key = 'session_reconciliation'").get());
 }
 
 export function completeSessionSync(reconcile: boolean): void {
@@ -1143,18 +1190,14 @@ export function completeSessionSync(reconcile: boolean): void {
 /**
  * Insert message stats into the database.
  *
- * Forked / branched sessions (see `SessionManager.fork()` and
- * `createBranchedSession()` in `@oh-my-pi/pi-coding-agent`) deep-copy a parent
- * session's entries into a new JSONL — same `entry_id`, `timestamp`, `model`,
- * `provider`, token counts, and `responseId`. The `UNIQUE(session_file,
- * entry_id)` constraint alone keys each row by file, so without the guard
- * below the same provider request would land twice and inflate every
- * aggregate. The {@link ChunkedInsert} fork guard skips inserts whose
- * `(entry_id, timestamp)` already exists under a different `session_file` —
- * first-write-wins across the lineage. Same-file re-syncs still hit the
- * `ON CONFLICT(session_file, entry_id)` upsert below, which re-derives the
- * stored cost (orchestration-aware) and keeps `premium_requests` monotonic, so
- * a forced re-parse repairs historical `premium_requests` and cost fix-ups.
+ * Forks retain physical entry ids; recovery copies have new ids but the same
+ * logical origin (`copyOf ?? id`). The fork guard counts `(origin, timestamp)`
+ * once, both across transcripts and between copies in one transcript: the
+ * first stored row owns the call. Its physical-row discriminator still allows
+ * a re-sync of the stored entry to upsert cost and premium requests. A NULL
+ * origin comes from an older writer and means `entry_id`, as it did before the
+ * column existed; when a later insert names the origin of such a row, the row
+ * that was stored second is deleted.
  */
 export function insertMessageStats(stats: Iterable<MessageStatsInput>): number {
 	if (!db) return 0;
@@ -1164,6 +1207,7 @@ export function insertMessageStats(stats: Iterable<MessageStatsInput>): number {
 		columns: [
 			"session_file",
 			"entry_id",
+			"origin",
 			"folder",
 			"model",
 			"provider",
@@ -1189,8 +1233,10 @@ export function insertMessageStats(stats: Iterable<MessageStatsInput>): number {
 			"agent_type",
 			"service_tier",
 		],
-		identity: ["entry_id", "timestamp"],
+		identity: ["COALESCE(origin, entry_id)", "timestamp"],
+		rowIdentity: "entry_id",
 		upsert: `ON CONFLICT(session_file, entry_id) DO UPDATE SET
+			origin = excluded.origin,
 			premium_requests = MAX(messages.premium_requests, excluded.premium_requests),
 			cost_input = excluded.cost_input,
 			cost_output = excluded.cost_output,
@@ -1205,12 +1251,14 @@ export function insertMessageStats(stats: Iterable<MessageStatsInput>): number {
 		for (const s of stats) {
 			const { cost, unpriced } = resolveStoredCost(s);
 			const noCacheInputCost = calculateNoCacheInputCost(s.provider, s.model, s.usage, s.timestamp) ?? 0;
+			const origin = s.origin ?? s.entryId;
 			writer.add(
 				s.sessionFile,
-				[s.entryId, s.timestamp],
+				[origin, s.timestamp],
 				[
 					s.sessionFile,
 					s.entryId,
+					origin,
 					s.folder,
 					s.model,
 					s.provider,

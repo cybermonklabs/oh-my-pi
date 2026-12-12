@@ -24,8 +24,9 @@
  * turn's. The injector's state for that turn shows in the copy of it the injector sent.
  *
  * The date/cwd reminder rides on a first turn of its own, before the observed turns, whose copy with the
- * reminder the probe observes on its own. The cold store keeps the 8 records it read last, and a context
- * rebuild reads every assistant entry's content, so the heap check leaves the assistant's bodies out.
+ * reminder the probe observes on its own. The heap check covers the assistant's bodies too: the eval state
+ * snapshot tells eval activity before the cut from what a cold entry keeps in memory, so no context rebuild
+ * reads them back into the cold store's cache of the records it read last.
  *
  * Compiled code is counted in the heap and can keep objects alive, so the probe runs with the JIT off and has
  * the engine drop the code of functions that stopped running at the next collection.

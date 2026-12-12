@@ -5,6 +5,7 @@ import type { AssistantMessage, Context, Model, UserMessage } from "@oh-my-pi/pi
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { formatModelStringWithRouting } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { type CompactionMethod, resolveSpeculationMethod } from "@oh-my-pi/pi-coding-agent/session/compaction-methods";
@@ -167,6 +168,11 @@ describe("async speculative compaction", () => {
 			setModelTemporary: async () => {},
 			abort: async () => {},
 			abortHandoff: () => {},
+			// No route cools here: a summary request's route is the first model it names that was not tried.
+			chooseSideRoute: async (models: readonly Model[], _signal: AbortSignal, tried: ReadonlySet<string>) =>
+				models.find(model => !tried.has(formatModelStringWithRouting(model))),
+			sideRouteServes: async (models: readonly Model[], _signal: AbortSignal, tried: ReadonlySet<string>) =>
+				models.some(model => !tried.has(formatModelStringWithRouting(model))),
 		} as unknown as SessionMaintenanceHost;
 		return new SessionMaintenance(host);
 	}

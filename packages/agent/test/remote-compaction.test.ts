@@ -2659,7 +2659,7 @@ describe("requestRemoteCompaction wire formats", () => {
 			"https://compaction.example.test/summarize",
 			{ systemPrompt: "summarize", prompt: "<conversation>hello</conversation>", maxTokens: 16_384 },
 			undefined,
-			{ fetch: fetchMock, apiKey: "unused-for-generic" },
+			{ fetch: fetchMock, model: makeOpenAiModel(), apiKey: "unused-for-generic" },
 		);
 
 		expect(result).toEqual({ summary: "generic summary", shortSummary: "generic" });

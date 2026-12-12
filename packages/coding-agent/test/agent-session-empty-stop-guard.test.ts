@@ -193,11 +193,13 @@ async function expectPromptCompletes(prompt: Promise<boolean>): Promise<void> {
 }
 
 // Every harness is disposed and its directory removed, also when another cleanup throws; mocks are restored last.
+// A saga that spent its retries cools its route in the shared registry; no later test inherits that cooldown.
 afterEach(async () => {
 	await using cleanup = new AsyncDisposableStack();
 	cleanup.defer(() => {
 		vi.restoreAllMocks();
 	});
+	cleanup.defer(() => sharedModelRegistry.clearSuppressedSelectors());
 	for (const harness of activeHarnesses.splice(0)) {
 		cleanup.defer(() => harness.tempDir.removeSync());
 		cleanup.defer(() => harness.session.dispose());

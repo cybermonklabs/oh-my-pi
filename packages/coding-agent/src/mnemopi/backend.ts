@@ -173,14 +173,15 @@ export const mnemopiBackend: MemoryBackend = {
 		});
 	},
 
-	async beforeAgentStartPrompt(session, promptText, signal): Promise<MemoryPromptPreparation | undefined> {
+	async beforeAgentStartPrompt(session, promptText, signal, staged): Promise<MemoryPromptPreparation | undefined> {
 		const state = getMnemopiSessionState(session);
-		const preparation = await state?.beforeAgentStartPrompt(promptText, signal);
+		const preparation = await state?.beforeAgentStartPrompt(promptText, signal, undefined, staged);
 		if (!state || !preparation) return undefined;
 		return {
 			context: preparation.context,
 			reused: preparation.reused,
 			notice: preparation.notice,
+			canCommit: () => getMnemopiSessionState(session) === state && preparation.canCommit?.() !== false,
 			commit: () => getMnemopiSessionState(session) === state && preparation.commit(),
 		};
 	},

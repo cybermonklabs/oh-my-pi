@@ -3,7 +3,7 @@ import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { logger, prompt, untilAborted, toError } from "@oh-my-pi/pi-utils";
 import { Memo } from "@oh-my-pi/pi-tui/native/memo";
 import { isHindsightConfigured, loadHindsightConfig } from "../hindsight/config";
-import { formatCurrentTime, formatMemories } from "../hindsight/content";
+import { formatCurrentTime, formatMemories, recallIncludeOptions, recallReferences } from "../hindsight/content";
 import recallDescription from "../prompts/tools/recall.md" with { type: "text" };
 import { sessionMemoryToolRefs } from "../memory-backend/tool-names";
 import type { ToolSession } from ".";
@@ -84,6 +84,7 @@ export class MemoryRecallTool implements AgentTool<typeof memoryRecallSchema> {
 					types: state.config.recallTypes.length > 0 ? state.config.recallTypes : undefined,
 					tags: state.recallTags,
 					tagsMatch: state.recallTagsMatch,
+					include: recallIncludeOptions(state.config.recallReferenceKeys),
 				});
 				const results = response.results ?? [];
 				if (results.length === 0) {
@@ -93,7 +94,7 @@ export class MemoryRecallTool implements AgentTool<typeof memoryRecallSchema> {
 						useless: true,
 					};
 				}
-				const formatted = formatMemories(results);
+				const formatted = formatMemories(results, recallReferences(state.config.recallReferenceKeys, response));
 				return {
 					content: [
 						{

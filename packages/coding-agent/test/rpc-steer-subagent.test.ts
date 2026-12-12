@@ -296,21 +296,24 @@ describe("handleRpcSteerSubagent", () => {
 			subscribeRunState: () => () => {},
 			addDisposer: () => {},
 		} as unknown as AgentSession;
-		// A new session's ref reads running from its registration, before its first turn.
-		AgentRegistry.global().register({
-			id,
-			displayName: id,
-			kind: "sub",
-			session,
-			sessionFile: path.join(sessionDir, `${id}.jsonl`),
-			status: "running",
+		// A new session's ref reads running from its registration, before its first turn: session creation registers
+		// it, as the SDK does once the run reserved the id.
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async () => {
+			AgentRegistry.global().register({
+				id,
+				displayName: id,
+				kind: "sub",
+				session,
+				sessionFile: path.join(sessionDir, `${id}.jsonl`),
+				status: "running",
+			});
+			return {
+				session,
+				extensionsResult: {} as unknown as LoadExtensionsResult,
+				setToolUIContext: () => {},
+				eventBus: new EventBus(),
+			} as CreateAgentSessionResult;
 		});
-		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue({
-			session,
-			extensionsResult: {} as unknown as LoadExtensionsResult,
-			setToolUIContext: () => {},
-			eventBus: new EventBus(),
-		} as CreateAgentSessionResult);
 		const agent: AgentDefinition = { name: "task", description: "test", systemPrompt: "test", source: "bundled" };
 		const teardown = new AbortController();
 		const run = runSubprocess({

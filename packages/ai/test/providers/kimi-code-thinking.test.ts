@@ -445,7 +445,7 @@ describe("Kimi K3 thinking transport", () => {
 			);
 			await stream.result();
 
-			expect(payload?.tool_choice).toEqual(forced ? { type: "tool", name: "set_title" } : { type: "auto" });
+			expect(payload?.tool_choice).toEqual(forced ? { type: "tool", name: "set_title" } : undefined);
 			if (forced) {
 				expect(payload?.thinking).toBeUndefined();
 			} else {

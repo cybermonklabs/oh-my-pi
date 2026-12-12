@@ -60,6 +60,15 @@ export interface LoadAdvisorTranscriptCostsOptions {
 	 * session storage.
 	 */
 	storage?: SessionStorage;
+	/**
+	 * `false`: list the transcripts from the storage's index as it stands. Default `true`:
+	 * refresh it first, so a shared store (`session.storage: sql`) shows the transcripts
+	 * another process wrote since this one loaded it, at the cost of loading the store's
+	 * whole index again. A caller passes `false` when no other process can have written a
+	 * transcript this process has not loaded: a launch whose session held no entry when it
+	 * got it (a session that ran no turn has no advisor transcript).
+	 */
+	refresh?: boolean;
 }
 
 interface AdvisorTranscriptCostFileSnapshot {
@@ -94,7 +103,7 @@ export async function loadAdvisorTranscriptCosts(
 	const snapshots: AdvisorTranscriptCostFileSnapshot[] = [];
 	if (sessionFile?.endsWith(JSONL_SUFFIX)) {
 		const directory = sessionFile.slice(0, -JSONL_SUFFIX.length);
-		await storage.refresh?.();
+		if (options.refresh !== false) await storage.refresh?.();
 		let files: string[] = [];
 		try {
 			files = storage.listFilesSync(directory, "*.jsonl");
@@ -123,12 +132,14 @@ export async function loadAdvisorTranscriptCosts(
 	for (const snapshot of snapshots) {
 		let total = 0;
 		const providers = new Set<string>();
+		const usageOrigins = new Set<string>();
 		let validHeader: boolean | undefined;
 		try {
 			// A full rewrite between two chunks fails the read: read it again from its start.
 			await retryRacedRead(() => {
 				total = 0;
 				providers.clear();
+				usageOrigins.clear();
 				validHeader = undefined;
 				return visitEntriesFromFileStream(
 					snapshot.file,
@@ -148,6 +159,9 @@ export async function loadAdvisorTranscriptCosts(
 						// whole transcript's total.
 						const total_ = message.usage?.cost?.total;
 						if (typeof total_ === "number" && Number.isFinite(total_)) {
+							const origin = entry.copyOf ?? entry.id;
+							if (origin !== undefined && usageOrigins.has(origin)) return;
+							if (origin !== undefined) usageOrigins.add(origin);
 							total += total_;
 							if (total_ > 0 && typeof message.provider === "string" && message.provider) {
 								providers.add(message.provider);

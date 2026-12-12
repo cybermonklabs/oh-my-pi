@@ -54,6 +54,18 @@ describe("generateFileMentionMessages path resolution", () => {
 		expect(message.files[0]?.content).toContain("export const x = 1;");
 	});
 
+	test("records the hashline snapshot shown by an ordinary file mention", async () => {
+		const cwd = await createTempDir();
+		const file = path.join(cwd, "notes.txt");
+		await Bun.write(file, "some text");
+		const snapshotStore = new EditStore();
+		const messages = await generateFileMentionMessages(["notes.txt"], cwd, { useHashLines: true, snapshotStore });
+		const hash = snapshotStore.headHash(file);
+		expect(hash).not.toBeNull();
+		expect(messages[0]?.files[0]?.content).toContain(`[notes.txt#${hash}]`);
+		expect(snapshotStore.headText(file)).toBe("some text");
+	});
+
 	test("lists an exact directory path", async () => {
 		const cwd = await createTempDir();
 		await fs.mkdir(path.join(cwd, "src"), { recursive: true });

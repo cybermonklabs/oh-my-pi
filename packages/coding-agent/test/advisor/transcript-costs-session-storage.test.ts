@@ -7,7 +7,7 @@
  * advisor budget at zero.
  */
 import { SQL } from "bun";
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import {
@@ -99,6 +99,31 @@ describe("loadAdvisorTranscriptCosts", () => {
 		});
 	});
 
+	it("does not restore a copied advisor call's cost twice", async () => {
+		using tmp = TempDir.createSync("@omp-advisor-copied-cost-");
+		setDefaultSessionStorage(new FileSessionStorage());
+		const sessionFile = tmp.join("sess.jsonl");
+		const recorder = new AdvisorTranscriptRecorder(
+			() => sessionFile,
+			() => tmp.path(),
+		);
+		recorder.record(assistantMessage(0.25));
+		await recorder.close();
+		const file = path.join(tmp.join("sess"), advisorTranscriptFilename(""));
+		const text = await Bun.file(file).text();
+		const entries: Array<Record<string, unknown>> = text
+			.trim()
+			.split("\n")
+			.map(line => JSON.parse(line));
+		const original = entries.find(entry => entry.type === "message");
+		if (!original) throw new Error("Expected the recorded advisor call");
+		await Bun.write(
+			file,
+			text + JSON.stringify({ ...original, id: "copied-call", parentId: original.id, copyOf: original.id }) + "\n",
+		);
+		expect(Object.fromEntries(await loadAdvisorTranscriptCosts(sessionFile))).toEqual({ "": 0.25 });
+	});
+
 	it("writes and restores advisor spend through its parent manager's SQL storage", async () => {
 		using tmp = TempDir.createSync("@omp-advisor-costs-parent-storage-");
 		const client = new SQL("sqlite::memory:");
@@ -129,6 +154,40 @@ describe("loadAdvisorTranscriptCosts", () => {
 			"": 0.75,
 		});
 		await parent.close();
+	});
+
+	it("lists the transcripts from the SQL store's index as it stands with refresh off, and refreshes it by default", async () => {
+		using tmp = TempDir.createSync("@omp-advisor-costs-refresh-");
+		const url = `sqlite://${tmp.join("sessions.db")}`;
+		const [readerClient, writerClient] = [new SQL(url), new SQL(url)];
+		clients.push(readerClient, writerClient);
+		const reader = await SqlSessionStorage.create({ client: readerClient });
+		const writer = await SqlSessionStorage.create({ client: writerClient });
+		const sessionFile = tmp.join("sess.jsonl");
+		const record = async (storage: SessionStorage, slug: string, cost: number): Promise<void> => {
+			const recorder = new AdvisorTranscriptRecorder(
+				() => sessionFile,
+				() => tmp.path(),
+				advisorTranscriptFilename(slug),
+				undefined,
+				storage,
+			);
+			recorder.record(assistantMessage(cost));
+			await recorder.close();
+			await storage.drain();
+		};
+		// One transcript is in the reader's index; another client writes the other after it loaded.
+		await record(reader, "", 0.25);
+		await record(writer, "security", 0.75);
+		const refresh = spyOn(reader, "refresh");
+
+		const asItStands = await loadAdvisorTranscriptCosts(sessionFile, { storage: reader, refresh: false });
+		expect(Object.fromEntries(asItStands)).toEqual({ "": 0.25 });
+		expect(refresh).not.toHaveBeenCalled();
+
+		const refreshed = await loadAdvisorTranscriptCosts(sessionFile, { storage: reader });
+		expect(Object.fromEntries(refreshed)).toEqual({ "": 0.25, security: 0.75 });
+		expect(refresh).toHaveBeenCalledTimes(1);
 	});
 
 	for (const { adapter, url } of LEASE_BACKENDS) {

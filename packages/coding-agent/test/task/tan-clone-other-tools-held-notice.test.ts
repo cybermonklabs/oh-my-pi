@@ -51,6 +51,16 @@ function declared(request: MessagesRequest): string[] {
 	return (request.tools ?? []).map(tool => tool.name);
 }
 
+function removedTools(request: MessagesRequest): string[] {
+	return request.messages.flatMap(message =>
+		Array.isArray(message.content)
+			? (message.content as Array<{ type?: string; tool?: { name?: string } }>).flatMap(block =>
+					block.type === "tool_removal" && typeof block.tool?.name === "string" ? [block.tool.name] : [],
+				)
+			: [],
+	);
+}
+
 interface CloneRequests {
 	/** The session's request that carries the held change's notice. */
 	parentHeld: MessagesRequest;
@@ -186,11 +196,12 @@ describe("a /tan clone that declares other tools than its session while the sess
 	it("tells its model a tool the change disables is gone now, and sends one prompt", async () => {
 		const { parentHeld, cloneFirst, cloneLate } = await cloneOfHeldSession(OVERLAY, GREP_OFF);
 		const toldFirst = textOf(cloneFirst.messages);
-		// Preconditions: the session's held request still declares `grep` and tells of the held change; the clone
-		// declares no `grep`.
+		// Preconditions: the session's held request still declares `grep` and tells of the held change; the clone keeps
+		// `grep` declared from the stored tool definitions and removes it through a `tool_removal` control.
 		expect(declared(parentHeld)).toContain("grep");
 		expect(textOf(parentHeld.messages)).toContain("`grep.enabled`: `true` → `false`");
-		expect(declared(cloneFirst)).not.toContain("grep");
+		expect(declared(cloneFirst)).toContain("grep");
+		expect(removedTools(cloneFirst)).toContain("grep");
 		expect(cloneLate.messages.length).toBeGreaterThan(cloneFirst.messages.length);
 
 		expect(toldFirst.slice(toldFirst.lastIndexOf(SETTINGS_NOTICE))).toContain(RELEASED);

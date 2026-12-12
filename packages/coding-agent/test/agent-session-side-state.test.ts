@@ -84,6 +84,7 @@ describe("one-shot side request state", () => {
 				resolver: () => async () => "test-key",
 				authStorage: { usage: { ingestHeaders() {} }, oauth: { identity() {} } },
 				hasLazyRuntimeMetadata: () => false,
+				selectorSuppression: () => undefined,
 			} as never,
 			sideStreamFn,
 		});

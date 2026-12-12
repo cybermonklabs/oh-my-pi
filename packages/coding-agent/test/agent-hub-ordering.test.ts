@@ -1120,6 +1120,8 @@ describe("Agent hub row ordering", () => {
 	});
 
 	it("renders parent lineage with bash-style tree connectors", () => {
+		// Equal activity timestamps keep the sibling order used by the rail assertions deterministic.
+		setSystemTime(1_000);
 		geometry = stubStdoutGeometry(120);
 		geometry.setRows(32);
 		const agents = new AgentRegistry();

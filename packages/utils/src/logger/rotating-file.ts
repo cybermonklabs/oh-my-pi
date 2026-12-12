@@ -1,8 +1,17 @@
 /** Process-local rotating file sink: local-day and size rotation with bounded retention. */
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { localDay } from "../dirs";
+
+/**
+ * Runs a function in the async context this module was loaded in, before any caller's store was set. A timer keeps
+ * the async context it is set in (the value of every `AsyncLocalStorage` store then) until it runs, and the batch flush
+ * timer is set by whichever write starts a batch: set there, it would keep that writer's stores, and all they reach,
+ * for up to a flush interval.
+ */
+const inLoadContext = AsyncLocalStorage.snapshot();
 
 /** Write batching for {@link RotatingFileSink}. */
 export interface RotatingFileBatchOptions {
@@ -124,7 +133,7 @@ export class RotatingFileSink {
 		if (flushNow || !batch || this.#pendingBytes >= batch.maxBytes) {
 			this.flush();
 		} else if (this.#flushTimer === undefined) {
-			this.#flushTimer = setTimeout(this.#flushFromTimer, batch.intervalMs);
+			this.#flushTimer = inLoadContext(() => setTimeout(this.#flushFromTimer, batch.intervalMs));
 			this.#flushTimer.unref();
 		}
 	}

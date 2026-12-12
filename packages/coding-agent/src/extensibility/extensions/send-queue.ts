@@ -1,6 +1,6 @@
 /**
  * Extension-originated `sendMessage`/`sendUserMessage` calls start an async
- * session send the action itself never exposes a promise for. The action
+ * session send. The action
  * wiring in runtime-init.ts (`initializeExtensions`, which print mode, RPC mode
  * and task subagents use), acp-agent.ts and extension-ui-controller.ts
  * dispatches through {@link ExtensionSendQueue.dispatch}, so
@@ -48,6 +48,16 @@ export class ExtensionSendQueue {
 				}
 			}
 		}
+	}
+
+	/**
+	 * Whether a {@link withHeld} task runs, so a send {@link dispatch} starts now waits for it to settle. That task
+	 * runs the extensions' own `session_start` and `resources_discover` handlers: a handler that awaited such a
+	 * send's delivery would wait on itself until the handler timeout dropped its result. The hosts' `sendMessage`
+	 * therefore resolves a held send once it is accepted, and reports its failure as it reports any send's.
+	 */
+	get holding(): boolean {
+		return this.#hold !== undefined;
 	}
 
 	/** Starts `send` now, or once the active {@link withHeld} task settles. */

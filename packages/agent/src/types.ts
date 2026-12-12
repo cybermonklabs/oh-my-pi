@@ -34,10 +34,74 @@ export type StreamFn = (
 	...args: Parameters<typeof streamSimple>
 ) => AssistantMessageEventStream | Promise<AssistantMessageEventStream>;
 
+/** Runtime identity copied by request transforms, never serialized as part of a message. */
+export const INPUT_THINKING_OWNER = Symbol("input-thinking-owner");
+export type InputThinkingOwner = { [INPUT_THINKING_OWNER]?: object };
+
+/** Request options belonging to input that is about to reach the provider. */
+export interface PreparedInputThinking {
+	reasoning: Effort | undefined;
+	disableReasoning: boolean;
+	promptCacheKey: string | undefined;
+}
+
+/** Effects that require a provider start, not just a recorded input. */
+export interface PreparedInputDelivery {
+	/** History as it reads after an input-owned live model switch. */
+	history?: readonly AgentMessage[];
+	modelState?: {
+		appendOnlyContext: AppendOnlyContextManager | undefined;
+		thinking: PreparedInputThinking;
+	};
+	messages?: readonly AgentMessage[];
+	removeHistory?: (message: AgentMessage) => boolean;
+	commit(): void;
+}
+
+/** A policy and its companions rendered for one request, not yet published to the agent or transcript. */
+export interface PreparedInputContext {
+	systemPrompt: string[];
+	baseSystemPrompt: string[];
+	/** Later inputs in this request prepare against this base instead of performing their own first recall. */
+	claimsRecall: boolean;
+	messages: readonly AgentMessage[];
+	delivery?: PreparedInputDelivery;
+	isCurrent(recordAborted?: boolean): boolean;
+	commit(publishSystemPrompt: boolean): boolean;
+}
+
+export interface AgentInputPreparation {
+	/** Exact original inputs that contributed to the preparation. A subset cannot accept it. */
+	owners: readonly AgentMessage[];
+	initial: PreparedInputContext;
+	isOwned(recordAborted?: boolean): boolean;
+	/** Re-render if the base changed or an earlier preparation in this request owns the recall. */
+	prepare(
+		recallBase: string[] | undefined,
+		signal?: AbortSignal,
+		forProvider?: boolean,
+	): PreparedInputContext | undefined | Promise<PreparedInputContext | undefined>;
+}
+
 /** Staged queue preparation; commit synchronously only while the batch is still owned. */
 export interface QueuedMessagePreparation {
 	/** Append context after the originals; undefined stops this attempt, retaining originals unless explicitly removed. */
 	commit(): readonly AgentMessage[] | undefined;
+	/** Policy that still belongs to these originals after this queue claim is handed to the run. */
+	inputContext?: AgentInputPreparation;
+	/** This queue batch installed its system prompt without staging it. */
+	publishedSystemPrompt?: boolean;
+}
+
+/** The draft before the model gate and credential waits. */
+export interface PreparedModelCall {
+	systemPrompt: string[];
+	baseSystemPrompt?: string[];
+	model: Model;
+	/** Active definitions before wire normalization, for replaying a held declaration. */
+	sourceTools: AgentContext["tools"];
+	tools: Context["tools"];
+	recountTools: () => string;
 }
 
 /** Which agent queue a batch came from: steering amends the running task, follow-ups start the next one. */
@@ -109,18 +173,110 @@ export interface AgentPreModelCallStop {
 	stop: true;
 	/** Optional owner-facing reason, logged by the loop when it stops. */
 	reason?: string;
+	/** Preserve unaccepted queued inputs for the continuation committed by this stop. */
+	requeueUndelivered?: boolean;
 }
 
 export type AgentPreModelCallResult = AgentPreModelCallStop | undefined;
 
 /**
+ * What a pre-model-call gate is told about the request it gates ({@link AgentBeforeModelCall}).
+ */
+export interface AgentModelCall {
+	/** The route the request goes to: the run's model. */
+	model: Model;
+	/**
+	 * True when the request opens a new turn after a turn of this run ended: no turn is open, the run has had a reply
+	 * (so this is not the run's first request after its route was chosen), and the request is not the rest of the turn
+	 * that reply left open. False for a re-sample or retry inside an open turn (a Harmony re-sample) and for a
+	 * continuation of the same turn: a re-sample of a paused reply (`pause_turn`), also once the tool calls it carried
+	 * ran, the continuation after a reply cut at its output limit, a soft tool requirement's forced turn, the nudge
+	 * after a tool call leaked as text, whatever steer or aside joins it. A gate that stops here leaves no turn open;
+	 * it records the turn's input unless {@link AgentPreModelCallStop.requeueUndelivered} keeps queued input for the
+	 * continuation. A host can go on in a new run, whose route hook chooses again.
+	 */
+	turnBoundary: boolean;
+}
+
+/**
  * A pre-model-call gate. Return {@link AgentPreModelCallStop} to refuse the
- * request, or nothing to proceed; the signal aborts with the run.
+ * request, or nothing to proceed; the signal aborts with the run. `call`
+ * names the request's route and whether it opens a new turn.
  */
 export type AgentBeforeModelCall = (
 	context: Context,
-	signal?: AbortSignal,
+	signal: AbortSignal | undefined,
+	call: AgentModelCall,
 ) => AgentPreModelCallResult | void | Promise<AgentPreModelCallResult | void>;
+
+/**
+ * Why a run's route hook let no request go out ({@link AgentRouteChoice} `blocked`, or the stop an
+ * {@link AgentRouteChange} returns). The run's `agent_end` carries it (`stop`), so every caller that started the run
+ * reads one code:
+ * - `model_cooldown`: every route the run may take is cooling, and the soonest cooldown (`route`, until
+ *   `retryAtMs`) ends past the host's wait bound. Retryable: the same input can go once the cooldown ends.
+ * - `context_overflow`: the route the run chose (`route`) cannot hold the run's history, compacted or not.
+ * - `no_route`: no route the run may take can serve it and none is cooling: each is above the run's effort cap or
+ *   held back by the host's own tests, and none lacks only a key. `route` names the model the run was asked for.
+ */
+export interface AgentRouteStop {
+	code: "model_cooldown" | "context_overflow" | "no_route";
+	/** Owner-facing text naming the route, and its deadline for a cooldown. */
+	reason: string;
+	/** Whether the same input may be sent again later and succeed (a cooldown ends by its time). */
+	retryable: boolean;
+	/**
+	 * The route the stop names (`provider/id` with its `@upstream`): the cooldown that ends soonest, the route chosen,
+	 * or, for `no_route`, the model the run was asked for.
+	 */
+	route: string;
+	/** When that cooldown ends (epoch ms), for `model_cooldown`. */
+	retryAtMs?: number;
+}
+
+/**
+ * The route that serves one run, as a host's route hook answers it ({@link AgentRouteHook}):
+ * - `model`: every request of the run goes to `model`, at `thinkingLevel` when the key is present (`undefined`
+ *   there: no effort, for a model without reasoning or a route run with reasoning off), with reasoning turned off
+ *   when `disableReasoning` is true (an explicit `off`) and on otherwise. Answering the agent's own model object keeps
+ *   the route, and keeps its effort unless `thinkingLevel` is present; any other model object installs it for the run.
+ * - `wait`: no route can serve yet; the run waits `wait` ms (the run's abort signal ends the wait) and asks again.
+ * - `blocked`: no route can serve within the host's bound; the run ends where it would send its first request, as a
+ *   gate stop does ({@link AgentPreModelCallStop}): its input is recorded and nothing is sent (a resumed tail of
+ *   unpaired tool calls runs first, so their results pair with them). Its `agent_end` carries `stop`.
+ */
+export type AgentRouteChoice =
+	| { model: Model; thinkingLevel?: Effort; disableReasoning?: boolean }
+	| { wait: number }
+	| { blocked: AgentRouteStop };
+
+/** What a route hook is asked: the model the agent holds, and the run's abort signal. */
+export interface AgentRouteRequest {
+	model: Model;
+	signal: AbortSignal;
+}
+
+/** Chooses the route that serves a run; asked once per run, before its first request. */
+export type AgentRouteHook = (request: AgentRouteRequest) => Promise<AgentRouteChoice>;
+
+/**
+ * Called once a run installed a route other than the agent's model (the agent already holds `to` and its effort).
+ * The host makes its own state follow the switch (provider sessions, prompt cache key, system prompt), and leaves
+ * the agent's messages as the history the run goes on from: the history rebuilt for `to`, compacted to fit it. A
+ * stop it returns (`to` cannot hold that history) ends the run as a `blocked` answer does, before any request.
+ */
+export type AgentRouteChange = (change: {
+	from: Model;
+	to: Model;
+	signal: AbortSignal;
+}) => Promise<AgentRouteStop | undefined | void>;
+
+/**
+ * The loop's view of a route answer ({@link AgentLoopConfig.chooseRoute}). `history`, set when the route changed,
+ * is the history the run started from, rebuilt for the new route: the run's context becomes it followed by the run's
+ * new messages.
+ */
+export type AgentRunRoute = { history?: AgentMessage[] } | { wait: number } | { blocked: AgentRouteStop };
 
 /**
  * A soft tool requirement: the host wants `toolName` called before the loop
@@ -198,8 +354,21 @@ export interface ProviderContextRequest {
 }
 
 /**
- * Configuration for the agent loop.
+ * Delivery-time substitutions keyed by the original queued records.
  */
+export type InputMessageReplacements = ReadonlyMap<AgentMessage, readonly AgentMessage[]>;
+
+/** Input effects staged for the provider boundary. No effect may remain published across a correction wait. */
+export interface PreparedInputSettlement {
+	/** Edits needed before the first publication attempt. */
+	replacements?: InputMessageReplacements;
+	/** Return cumulative edits on a new failure, with no newly published effects left behind. */
+	publish(): InputMessageReplacements | undefined;
+	/** Accept publication or roll back only the newly published effects. The host owns private staging. */
+	finish(result: "accept" | "rollback"): void;
+}
+
+/** Configuration for the agent loop. */
 export interface AgentLoopConfig extends SimpleStreamOptions {
 	model: Model;
 
@@ -318,8 +487,35 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 */
 	getSteeringMessages?: (signal?: AbortSignal) => Promise<AgentMessage[]>;
 
-	/** Whether input is still owned by a queue and must be restored if a model call is aborted before it starts. */
+	/** Whether input is still owned by a queue until the run records it. */
 	isUndeliveredQueuedMessage?: (message: AgentMessage) => boolean;
+	/** Hand queued input in a stopped request to the next run without accepting it. */
+	handoffUndeliveredQueuedMessages?: (messages: readonly AgentMessage[]) => readonly AgentMessage[];
+
+	/** Whether the call includes an unrecorded tagged aside drained by the existing run. */
+	hasPendingDrainedAside?: (messages: readonly AgentMessage[]) => boolean;
+
+	/** Refresh companions, retaining the notices already accepted by the provider as prior announcements. */
+	prepareInputMessages?: (
+		inputs: readonly AgentMessage[],
+		acceptedReplacements?: InputMessageReplacements,
+	) => InputMessageReplacements | undefined;
+
+	/** Settle record-only input effects and return any companion edits. */
+	settleInputMessages?: (messages: readonly AgentMessage[]) => InputMessageReplacements | undefined;
+
+	/** Screen provider input effects while the input can still be withdrawn. */
+	prepareInputSettlement?: (messages: readonly AgentMessage[]) => PreparedInputSettlement | undefined;
+
+	/** Original input records committed to the event stream. `forProvider` distinguishes a request from record-only input. */
+	onInputMessagesEmitted?: (
+		messages: readonly AgentMessage[],
+		replacements?: InputMessageReplacements,
+		forProvider?: boolean,
+	) => void;
+
+	/** Commit pending effort after input recording, using the messages this request will carry. */
+	commitInputThinking?: (messages: readonly Message[], model: Model) => PreparedInputThinking | undefined;
 
 	/**
 	 * Peeks whether steering messages are queued, without consuming them.
@@ -358,6 +554,8 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * unrecorded for the host to requeue.
 	 */
 	onLiveSteeringTaken?: (messages: AgentMessage[]) => void;
+	/** Called synchronously on socket send with the original messages taken for the live frame. */
+	onLiveSteeringSent?: (messages: readonly AgentMessage[]) => void;
 
 	/**
 	 * Peeks whether IRC messages should interrupt an interruptible waiting tool.
@@ -444,14 +642,56 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	getToolContext?: (toolCall?: ToolCallContext) => AgentToolContext | undefined;
 
 	/**
+	 * Chooses the route that serves this run, once, before anything else the run does that a route bears on: before
+	 * the run's first steering dequeue, the tool calls of a resumed tail and its first provider call, so the run has
+	 * recorded and emitted none of its messages yet. The route then stays fixed for the run: provider state, the
+	 * prompt cache key, tools and the system prompt follow the model. `wait` sleeps under the run's signal and asks
+	 * again; `blocked` ends the run where it would make its first provider call, as a gate stop does (its input
+	 * recorded, nothing sent), after the tool calls of a resumed tail, so their results pair with them: the steering
+	 * and follow-ups queued for it are taken and recorded as its input too, after those results, and its `agent_end`
+	 * carries the stop ({@link AgentRouteStop}); `history` replaces
+	 * the run's starting history, so the context becomes `history` followed by the run's new messages.
+	 */
+	chooseRoute?: (signal: AbortSignal | undefined) => Promise<AgentRunRoute>;
+
+	/**
+	 * Read after each turn ends ({@link onTurnEnd} included): true ends the run there, before another model call, as an
+	 * elapsed {@link deadline} does. The host goes on in a new run, whose {@link chooseRoute} chooses again: a
+	 * hand-off to another model at a turn boundary takes effect at a run boundary, so no route changes inside a run.
+	 */
+	endsRunAfterTurn?: () => boolean;
+
+	/**
 	 * Refreshes prompt/tool context from live session state before each model call.
 	 * Use this when tool availability or the system prompt can change mid-turn.
 	 *
 	 * Runs after pending messages are folded in and before provider conversion.
 	 * Mutate the agent context here; use `beforeModelCall` to inspect the
 	 * provider-bound context.
+	 * The third argument says whether that call owes its existence only to withdrawable input.
 	 */
-	syncContextBeforeModelCall?: (context: AgentContext, signal?: AbortSignal) => void | Promise<void>;
+	syncContextBeforeModelCall?: (
+		context: AgentContext,
+		signal: AbortSignal | undefined,
+		dependsOnWithdrawableInput: boolean,
+	) => void | Promise<void>;
+
+	/** Staged preparations from this run, in the order their original inputs enter the request. */
+	getInputPreparations?: (inputs: readonly AgentMessage[]) => readonly AgentInputPreparation[] | undefined;
+	isPublishedInputPolicy?: (input: AgentMessage) => boolean;
+	isInputSuppressed?: (input: AgentMessage) => boolean;
+	cancelPreparedInput?: () => void;
+	/** Records an ordinary model call as soon as its context is synced, including on a later request error. */
+	onModelCallSystemPrompt?: (systemPrompt: string[]) => void;
+	/** Captures bookkeeping without publishing; the returned stamp runs only for an accepted draft. */
+	capturePreparedModelCall?: (
+		model: Model,
+		context: Context,
+		systemPrompt: string[],
+		baseSystemPrompt: string[] | undefined,
+		inBandTools: Context["tools"],
+		sourceTools: AgentContext["tools"],
+	) => (() => void) | undefined;
 
 	/**
 	 * Messages the next model call must carry that its context lacks, asked before each model call once
@@ -459,7 +699,11 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * the call opens, and emitted with its other inputs, so a host records them where the call sent them and later
 	 * calls replay them as history.
 	 */
-	getMissingContextMessages?: (context: AgentContext) => AgentMessage[] | Promise<AgentMessage[]>;
+	getMissingContextMessages?: (
+		context: AgentContext,
+		recallOwner?: PreparedInputContext,
+		promptOwner?: PreparedInputContext,
+	) => AgentMessage[] | Promise<AgentMessage[]>;
 
 	/**
 	 * Asked after the complete provider context has been built, including
@@ -467,7 +711,9 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * dialect prompt injection. Returning {@link AgentPreModelCallStop} ends
 	 * the stream without emitting `turn_start`, so no turn is left open and no
 	 * request is billed. Return nothing to proceed. The signal aborts when
-	 * the run is canceled or its deadline expires.
+	 * the run is canceled or its deadline expires. The call ({@link AgentModelCall})
+	 * names the request's route and whether it opens a new turn: a gate that hands
+	 * the task to another model in a new run stops only where `turnBoundary` is true.
 	 */
 	beforeModelCall?: AgentBeforeModelCall;
 
@@ -574,7 +820,7 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * reminder pays no message-cache invalidation), or `undefined` to fall back
 	 * to the static `toolChoice`.
 	 */
-	getToolChoice?: () => ToolChoiceDirective | undefined;
+	getToolChoice?: (inputs?: readonly AgentMessage[]) => ToolChoiceDirective | undefined;
 
 	/**
 	 * Soft-requirement lifecycle retained by the host when a pre-model-call
@@ -588,6 +834,14 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * was served, so the host can retain it for the next admitted request.
 	 */
 	onToolChoiceRejected?: () => void;
+
+	/**
+	 * Called when the loop resolves a logical turn's tool choice, before that turn's first request, with whether the
+	 * turn takes no tool call: nothing of a tool call its reply makes runs, not even while the call streams. The turn's
+	 * continuations keep the value. A host that starts work from a streaming tool call (a subagent worker's boot) skips
+	 * it for such a turn, as the loop skips its own speculative work.
+	 */
+	onToolFreeTurn?: (toolFree: boolean) => void;
 
 	/**
 	 * Dynamic reasoning effort override, resolved per LLM call.
@@ -1395,6 +1649,8 @@ export type AgentEvent =
 			/** Present iff `AgentTelemetryConfig` was supplied on this run. */
 			telemetry?: AgentRunSummary;
 			coverage?: AgentRunCoverage;
+			/** Set when the run's route hook let no request go out ({@link AgentRouteStop}). */
+			stop?: AgentRouteStop;
 	  }
 	// Turn lifecycle - a turn is one assistant response + any tool calls/results
 	| { type: "turn_start" }

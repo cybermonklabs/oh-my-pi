@@ -3149,7 +3149,7 @@ describe("Anthropic request fingerprint alignment", () => {
 		expect(payload.output_config).toBeUndefined();
 	});
 
-	it("downgrades forced tool choice for Claude Fable/Mythos without deleting adaptive thinking", async () => {
+	it("sends no tool_choice for a forced choice on Claude Fable/Mythos, keeping adaptive thinking", async () => {
 		for (const id of ["claude-fable-5", "claude-mythos-5"] as const) {
 			const payload = (await captureAnthropicPayload(
 				buildModel({
@@ -3185,7 +3185,7 @@ describe("Anthropic request fingerprint alignment", () => {
 				output_config?: { effort?: string };
 			};
 
-			expect(payload.tool_choice).toEqual({ type: "auto" });
+			expect(payload.tool_choice).toBeUndefined();
 			expect(payload.thinking).toEqual({ type: "adaptive", display: "summarized" });
 			expect(payload.output_config).toEqual({ effort: "high" });
 		}

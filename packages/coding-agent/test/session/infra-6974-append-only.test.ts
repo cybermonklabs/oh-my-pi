@@ -1173,7 +1173,6 @@ inventory("model-switch retry.fallbackChains", target => {
 				"retry.maxRetries": 1,
 				"retry.baseDelayMs": 1,
 				"retry.fallbackChains": { default: [`openai/${alternate}`] },
-				"retry.fallbackRevertPolicy": "cooldown-expiry",
 			}),
 		},
 		reply(_request, turn) {

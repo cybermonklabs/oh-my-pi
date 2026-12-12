@@ -125,9 +125,10 @@ function messageFrames(itemId: string, text: string): Frame[] {
 	];
 }
 
-/** A source holding one steering message; records how the provider settled it. */
-function oneShotSteering(text: string): { source: LiveSteering; settled: () => "accepted" | "rejected" | undefined } {
+/** A source holding one steering message; records its send and acknowledgment. */
+function oneShotSteering(text: string, marker: "working" | "missing" | "throwing" = "working") {
 	let claimed = false;
+	let sent = false;
 	let outcome: "accepted" | "rejected" | undefined;
 	const idle = (signal: AbortSignal) => {
 		const { promise, resolve } = Promise.withResolvers<void>();
@@ -142,6 +143,12 @@ function oneShotSteering(text: string): { source: LiveSteering; settled: () => "
 			claimed = true;
 			return {
 				messages: [{ role: "user", content: text, timestamp: Date.now() }],
+				...(marker !== "missing" && {
+					markSent: () => {
+						sent = true;
+						if (marker === "throwing") throw new Error("the steering observer failed");
+					},
+				}),
 				accept: () => {
 					outcome = "accepted";
 				},
@@ -151,7 +158,7 @@ function oneShotSteering(text: string): { source: LiveSteering; settled: () => "
 			};
 		},
 	};
-	return { source, settled: () => outcome };
+	return { source, sent: () => sent, settled: () => outcome };
 }
 
 function options(providerSessionState: Map<string, ProviderSessionState>, liveSteering?: LiveSteering) {
@@ -237,7 +244,7 @@ function installRefusingLane(): void {
 }
 
 describe("codex live steering", () => {
-	it("steers the streaming response and reads the server's automatic continuation without sending a request", async () => {
+	it.each(["working", "missing", "throwing"] as const)("keeps the successor (%s marker)", async marker => {
 		installSocket((frame, socket) => {
 			if (frame.type === "response.create") {
 				// Stream part of an answer, then wait for the steer.
@@ -263,7 +270,7 @@ describe("codex live steering", () => {
 		});
 		const model = createGpt6Model();
 		const state = new Map<string, ProviderSessionState>();
-		const steering = oneShotSteering("use tabs");
+		const steering = oneShotSteering("use tabs", marker);
 		const user: UserMessage = { role: "user", content: "Draft a plan", timestamp: Date.now() };
 
 		const first = await streamOpenAICodexResponses(
@@ -272,6 +279,7 @@ describe("codex live steering", () => {
 			options(state, steering.source),
 		).result();
 
+		expect(steering.sent()).toBe(marker !== "missing");
 		expect(steering.settled()).toBe("accepted");
 		expect(first.stopReason).toBe("stop");
 		expect(steers()).toEqual([
@@ -311,6 +319,7 @@ describe("codex live steering", () => {
 			socket.emit({ type: "response.created", response: { id: "resp_1" } }, ...messageFrames("msg_1", "Plan"));
 		});
 		let outcome: "accepted" | "rejected" | undefined;
+		let sent = false;
 		let claimed = false;
 		const source: LiveSteering = {
 			// After its one claim the source idles until the pump stops.
@@ -325,6 +334,9 @@ describe("codex live steering", () => {
 				claimed = true;
 				return {
 					messages: [{ role: "user", content: "use tabs", timestamp: Date.now() }],
+					markSent: () => {
+						sent = true;
+					},
 					accept: () => {
 						outcome = "accepted";
 					},
@@ -349,6 +361,7 @@ describe("codex live steering", () => {
 				{ systemPrompt: SYSTEM, messages: [user] },
 				options(new Map(), source),
 			).result();
+			expect(sent).toBe(false);
 
 			expect(outcome).toBe("rejected");
 			expect(steers()).toEqual([]);

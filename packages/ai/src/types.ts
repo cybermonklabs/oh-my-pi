@@ -542,6 +542,21 @@ export interface DispatchHold {
 	 * A probe that throws fails the attempt with nothing sent.
 	 */
 	isClosed?: () => boolean;
+	/**
+	 * Told that a request this hold held goes out. The transport calls it in the same synchronous step as the wire
+	 * operation, after every hold, probe and guard that step reads, and so only for a request that passed them all
+	 * and was not cancelled by then: never for one a hold, a model-call guard or an abort stopped, or one still being
+	 * built. A caller that must know whether the provider can have seen a request, not only that its payload was
+	 * built (`onPayload` runs before the dispatch hold, which a human may hold for minutes), reads it here. It is
+	 * called once for each request put on the wire, so again for each attempt a provider's retry loop sends.
+	 *
+	 * Each site that sends a request through {@link beforeDispatch} reports it: the transport fetch for each POST,
+	 * as it hands the request to the fetch (a fetch answers asynchronously, so what it runs before it returns is the
+	 * provider's time, after the send), and right after the frame or stream goes out on the Responses and Codex
+	 * websockets, Cursor's HTTP/2 stream and the GitLab Duo workflow socket, whose sends can throw. A throw from it
+	 * is logged and does not fail the request.
+	 */
+	onDispatch?: () => void;
 }
 
 /**
@@ -896,6 +911,13 @@ export interface StreamOptions {
 	 * observes limit headers, and decides capacity waits.
 	 */
 	anthropicSlowMode?: AnthropicSlowModeHooks;
+	/**
+	 * With a `none` tool choice: the caller declines any tool call the reply makes itself, so the Anthropic Messages
+	 * adapter sends no `tool_choice` (the one the cached messages are keyed on) unless the request as sent, after
+	 * `onPayload`, declares a tool the provider runs itself, which only `tool_choice: none` stops. Other adapters send
+	 * `none` as given.
+	 */
+	toolFreeTurn?: boolean;
 }
 
 /**
@@ -915,6 +937,8 @@ export interface LiveSteering {
  */
 export interface LiveSteerClaim {
 	readonly messages: readonly UserMessage[];
+	/** Optional notification of a successful socket send, before observers or an acknowledgment. */
+	markSent?(): void;
 	/** The server owns the input: the caller records it right after the current response. */
 	accept(): void;
 	/** Not delivered: the caller sends the input with its next request. */
@@ -1254,12 +1278,16 @@ export interface AnthropicMessagePayload {
  * Controls an Anthropic request declared, recorded on its response so later
  * requests over the same transcript replay a byte-identical prefix.
  * Written by the Anthropic provider; read by it and by the Agent's inactive-tool lookup.
+ * A failed turn's controls are replayed too: a session rebuild that leaves the
+ * turn out of its context hands it on with the message before it, and the
+ * conversion puts it back where a later turn follows (`getLeftOutTurns` in
+ * `utils/block-symbols`).
  */
 export interface AnthropicRequestControls {
 	/**
-	 * `context.messages.length` of the request that produced this response, i.e. the
-	 * response's own index. A record found at another index belongs to a history that was
-	 * rewritten before it (compaction, dropped messages) and is not replayed as controls.
+	 * The response's index, counted over the request's messages other than empty
+	 * error turns. Replay treats a record at a different counted index as rewritten
+	 * history and does not replay its control changes.
 	 */
 	messageIndex: number;
 	/** Present when the request kept a stable tool declaration (`supportsMidConversationToolChanges`). Source tool names, not wire names. */

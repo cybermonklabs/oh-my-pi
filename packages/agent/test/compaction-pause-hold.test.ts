@@ -110,6 +110,7 @@ describe("remote compaction holds every request at the caller's beforeDispatch",
 			{ systemPrompt: "summarize", prompt: "<conversation>hello</conversation>", maxTokens: 1024 },
 			undefined,
 			{
+				model: openAiModel,
 				beforeDispatch: hold,
 				fetch: async () => {
 					sent++;
@@ -185,6 +186,7 @@ describe("remote compaction holds every request at the caller's beforeDispatch",
 			undefined,
 			{
 				timeoutMs: 20,
+				model: openAiModel,
 				beforeDispatch: hold,
 				fetch: async (_input, init) => {
 					sent++;
@@ -212,6 +214,7 @@ describe("remote compaction holds every request at the caller's beforeDispatch",
 			{ systemPrompt: "summarize", prompt: "hello", maxTokens: 1024 },
 			abort.signal,
 			{
+				model: openAiModel,
 				beforeDispatch: hold,
 				fetch: async () => {
 					sent++;

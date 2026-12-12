@@ -463,11 +463,21 @@ impl<D: DataT> Native<D> {
 /// `reduce`) produces no output until its input iterator is exhausted.
 fn stop_on_cancel<'a, D: DataT, T: 'a>(
     data: D::Data<'a>,
-    mut values: ValXs<'a, T, D::V<'a>>,
+    values: ValXs<'a, T, D::V<'a>>,
 ) -> ValXs<'a, T, D::V<'a>> {
-    Box::new(core::iter::from_fn(move || {
-        if D::cancelled(&data) { None } else { values.next() }
-    }))
+    // keep the upper size bound of `values`: `next_if_one` relies on it to
+    // move values instead of cloning them, which keeps updates in place
+    struct StopOnCancel<'a, D: DataT, I>(D::Data<'a>, I);
+    impl<'a, D: DataT, I: Iterator> Iterator for StopOnCancel<'a, D, I> {
+        type Item = I::Item;
+        fn next(&mut self) -> Option<I::Item> {
+            if D::cancelled(&self.0) { None } else { self.1.next() }
+        }
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            (0, self.1.size_hint().1)
+        }
+    }
+    Box::new(StopOnCancel::<D, _>(data, values))
 }
 
 impl Id {

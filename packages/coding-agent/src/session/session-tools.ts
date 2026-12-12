@@ -4,11 +4,14 @@ import {
 	type AgentMessage,
 	type AgentTool,
 	type AgentToolContext,
+	type PreparedModelCall,
 	latestToolDeclaration,
 } from "@oh-my-pi/pi-agent-core";
 import type { Model, Tool } from "@oh-my-pi/pi-ai";
 import { isAppendOnlyModel } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { getLeftOutTurns } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { resolveDelegationBias } from "@oh-my-pi/pi-catalog/compat/delegation";
+import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import {
 	isRecord,
 	isStringList,
@@ -106,7 +109,7 @@ import {
 } from "../tools/xdev";
 import type { EditModeSetting } from "../edit/settings";
 import { resolveEditMode } from "../utils/edit-mode";
-import { TOOL_DECLARATION_KEYS } from "../utils/tool-declarations";
+import { declaredTools, TOOL_DECLARATION_KEYS } from "../utils/tool-declarations";
 import {
 	extractPermissionLocations,
 	getPermissionIntent,
@@ -117,6 +120,7 @@ import {
 import type { ClientBridge, ClientBridgePermissionOutcome } from "./client-bridge";
 import { cfgSystemPromptInputs, toolReadsSkillUris } from "../system-prompt";
 import { plainTurnAbortReason } from "./exit-diagnostics";
+import { messageAfterLeftOutTurns } from "./messages";
 
 import {
 	AppendOnlySystemPrompt,
@@ -130,6 +134,7 @@ import {
 	isPromptSectionKind,
 	type PromptSectionChange,
 	type PromptSectionRef,
+	type PromptSectionSpan,
 	promptSectionKey,
 	promptSections,
 	SKILLS_SECTION,
@@ -137,6 +142,14 @@ import {
 import { SESSION_AGENT_NOTICE_TYPE } from "./queued-messages";
 import type { HeldChangeBase, LivePromptBuild, SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
+import {
+	type HeldSettingRecord,
+	isHeldSettingRecords,
+	isListedSkill,
+	type StoredSystemPrompt,
+	storedPromptDigestOf,
+	storedPromptOfEntry,
+} from "./stored-system-prompt";
 
 import { cfgDisabledExtensions, cfgSkills, type SkillsSettings } from "../extensibility/settings";
 import { cfgExternalThinking, cfgIncludeModelInPrompt, cfgInlineToolDescriptors, cfgSkillful } from "./settings";
@@ -148,6 +161,14 @@ import {
 	cfgToolsXdevInlineDevices,
 	cfgToolsXdevNotices,
 } from "../tools/settings";
+
+/** Snapshot of the active turn-prompt override state for rolling back a withdrawn queued batch. */
+export interface TurnSystemPromptSnapshot {
+	override: string[] | undefined;
+	lastOverride: { prompt: string[]; base: string[] } | undefined;
+	prepared: boolean;
+	agentPrompt: string[];
+}
 
 /** Capabilities borrowed from the owning AgentSession. */
 export interface SessionToolsHost {
@@ -285,6 +306,8 @@ export interface BasePromptRebuildOptions extends SettingsChangeOptions {
 	 * goes out with it.
 	 */
 	joinsHeldChange?: boolean;
+	/** A tentative model rebuild must not take in an unrelated pending settings change. */
+	preserveHeldSettings?: boolean;
 }
 
 /**
@@ -379,12 +402,23 @@ interface SessionToolsOptions {
 	mergeDiscoveredSkillPaths?: boolean;
 }
 
-interface SystemPromptPreparation {
+export interface PreparedMemoryRecall {
+	hiddenRecall: string | undefined;
+	recallChanges: readonly RecallChangesReport[];
+}
+
+export interface SystemPromptPreparation {
 	systemPrompt: string[];
 	/** Each setting the render read, with the value it read; undefined for a preparation that keeps the base. */
 	settingsRead?: ReadonlyMap<AnySetting, unknown>;
 	/** Memory backend note to deliver with the turn ({@link MemoryPromptPreparation.notice}). */
 	memoryNotice?: MemoryPromptPreparation["notice"];
+	/** A deferred recall's view for the request that owns it, including a successful empty recall. */
+	recall?: PreparedMemoryRecall;
+	canCommit?(): boolean;
+	/** A tagged recall can be rendered against a new base without querying the backend again. */
+	sourceBase?: string[];
+	rerender?(): SystemPromptPreparation | undefined;
 	/** Publish staged state at validated delivery; false declines the prepared turn without mutation. */
 	commit?(): boolean;
 }
@@ -476,9 +510,9 @@ const TASK_AGENT_NOTICE_MESSAGE_TYPE = "task-agent-notice";
 const PER_CALL_MODEL_NOTICE_MESSAGE_TYPE = "per-call-model-notice";
 const SETTINGS_NOTICE_MESSAGE_TYPE = "settings-notice";
 /**
- * Hidden notice of an instruction section (a section of the appended text, a context file, the skills list) whose live
- * text differs from what the request's system prompt and the newest notice of that section in its context give: one
- * message per section, at the request's tail ({@link SessionTools.missingContextNotices}).
+ * Hidden notice of an instruction section (a section of the appended text, a context file, the skills list, a rules
+ * block) whose live text differs from what the request's system prompt and the newest notice of that section in its
+ * context give: one message per section, at the request's tail ({@link SessionTools.missingContextNotices}).
  */
 const INSTRUCTION_SECTION_NOTICE_MESSAGE_TYPE = "instruction-section-notice";
 
@@ -488,39 +522,20 @@ const INSTRUCTION_SECTION_NOTICE_MESSAGE_TYPE = "instruction-section-notice";
  */
 const TOOL_DEFINITIONS_DIGEST_CUSTOM_TYPE = "tool-definitions-digest";
 
+/**
+ * Custom entry holding wire definitions ({@link Tool} fields only) of tools the branch's primary model calls declared,
+ * each stored once per change: where the branch stores none for its name, or another one. A resumed process
+ * re-declares a tool the conversation's declaration keeps that it does not have active in the bytes the transcript's
+ * requests sent it in.
+ */
+const TOOL_DEFINITIONS_CUSTOM_TYPE = "tool-definitions";
+
 /** What a primary model call was sent with, as the branch records it before the call's reply. */
 interface ModelCallDigests {
 	/** Digest of its base prompt ({@link SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE}). */
 	readonly prompt: string;
 	/** Digest of its tool definitions ({@link TOOL_DEFINITIONS_DIGEST_CUSTOM_TYPE}). */
 	readonly tools: string;
-}
-
-/** Data of a {@link SYSTEM_PROMPT_CUSTOM_TYPE} entry: a prompt a resumed process may send again. */
-interface StoredSystemPrompt {
-	/** Digest of {@link blocks}, as {@link SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE} records it. */
-	digest: string;
-	/** Base prompt blocks, before a per-turn hook override. */
-	blocks: string[];
-	/** The top-level tools the blocks list ({@link PromptListing.toolNames}). */
-	toolNames: string[];
-	/** The `xd://` devices the blocks list ({@link PromptListing.xdevNames}). */
-	xdevNames: string[];
-	/** The skills the blocks list, each with the description they give ({@link PromptListing.skills}). */
-	skills: Array<{ name: string; description: string }>;
-	/** {@link SessionToolsOptions.operatorPromptDigest} of the process that stored them. */
-	operatorDigest: string;
-	/**
-	 * {@link SessionToolsOptions.operatorFrameDigest} of the process that stored them: a resumed process under the
-	 * same one sends them again though the appended text changed. Absent from records written before it was added.
-	 */
-	operatorFrameDigest?: string;
-	/**
-	 * Each setting the build of the blocks read, with the value it read ({@link heldSettingRecord}: a credential by id
-	 * only, an unset setting without a value): the values a resumed process that sends the blocks again names as the
-	 * ones they were built with. Absent from records written before it was added.
-	 */
-	settingsRead?: HeldSettingRecord[];
 }
 
 /**
@@ -568,17 +583,6 @@ interface SystemPromptHoldEnd {
  * this one.
  */
 const SYSTEM_PROMPT_HELD_SETTINGS_CUSTOM_TYPE = "system-prompt-held-settings";
-
-/**
- * A setting a {@link SYSTEM_PROMPT_HELD_SETTINGS_CUSTOM_TYPE} entry names, or a settings notice gives
- * ({@link SettingsNoticeDetails.values}), with its value.
- */
-interface HeldSettingRecord {
-	/** The setting's id. */
-	id: string;
-	/** The value; absent when the setting is unset, and for a credential, whose value is never recorded. */
-	value?: unknown;
-}
 
 /** Data of a {@link SYSTEM_PROMPT_HELD_SETTINGS_CUSTOM_TYPE} entry. */
 interface SystemPromptHeldSettings {
@@ -687,34 +691,143 @@ function withheldChangeDeadline(change: WithheldChange): string {
 const UNKNOWN_SKILL_REDISCOVERY_INTERVAL_MS = 2_000;
 
 /**
- * `blocks`, a system prompt's, with each instruction section's text ({@link promptSections}) replaced in place
- * by a mark that names the section.
+ * Removes a `<repo-rules>` block left with no `<file>` section after {@link sectionFrame} dropped context files the
+ * compared prompt lacks, along with the auto-loaded context-file line that follows it directly (not when `<dir-context>`
+ * keeps that line after itself) and the blank lines that parted it from its neighbours.
  */
-function sectionFrame(blocks: readonly string[]): string[] {
+function stripEmptyRepoRules(block: string): string {
+	const lines = block.split("\n");
+	const contextEnd = lines.indexOf("</project-context>");
+	if (contextEnd < 0) return block;
+	const open = lines.indexOf("<repo-rules>");
+	if (open < 0 || open >= contextEnd) return block;
+	const close = lines.lastIndexOf("</repo-rules>", contextEnd - 1);
+	if (close <= open) return block;
+	for (let i = open + 1; i < close; i++) {
+		if (lines[i].includes("\u0000")) return block;
+	}
+	let after = close + 1;
+	while (after < contextEnd && lines[after].trim().length === 0) after++;
+	if (after < contextEnd && lines[after].startsWith("Context files above auto-loaded.")) {
+		after++;
+	} else {
+		after = close + 1;
+	}
+	let start = open;
+	while (start > 0 && lines[start - 1].trim().length === 0) start--;
+	while (after < contextEnd && lines[after].trim().length === 0) after++;
+	return [...lines.slice(0, start), ...lines.slice(after)].join("\n");
+}
+
+/**
+ * Removes a `# Skills & Rules` heading left with no section directly under it after {@link sectionFrame} dropped a
+ * `<generic-rules>` block the compared prompt lacks, along with the blank lines that parted it from its neighbours.
+ */
+function stripEmptySkillsAndRules(block: string): string {
+	const lines = block.split("\n");
+	const runtime = lines.indexOf("⁂ Runtime");
+	if (runtime < 0) return block;
+	const heading = lines.indexOf("# Skills & Rules", runtime + 1);
+	if (heading < 0) return block;
+	let next = heading + 1;
+	while (next < lines.length && lines[next].trim().length === 0) next++;
+	if (next < lines.length && !lines[next].startsWith("# ")) return block;
+	let start = heading;
+	while (start > runtime + 1 && lines[start - 1].trim().length === 0) start--;
+	return [...lines.slice(0, start), ...lines.slice(next)].join("\n");
+}
+
+/**
+ * Collapses blank-line differences immediately before or after a `<generic-rules>` block that {@link sectionFrame}
+ * dropped: `prompt.format` removes runs of two or more blank lines, so adding or removing `<generic-rules>` can
+ * turn a single blank line between `<skills>` or `# Skills & Rules` and `<domain-rules>` or `# Internal URLs` into
+ * zero blank lines (or back). Normalising blank lines between the lines inside the `# Skills & Rules` … `# Internal URLs`
+ * span lets both frames compare equal without touching the rest of the block.
+ */
+function normalizeSkillsAndRulesSpacing(block: string): string {
+	const lines = block.split("\n");
+	const runtime = lines.indexOf("⁂ Runtime");
+	if (runtime < 0) return block;
+	const end = lines.indexOf("# Internal URLs", runtime + 1);
+	if (end < 0) return block;
+	const middle = lines.slice(runtime + 1, end).filter(line => line.trim().length > 0);
+	return [...lines.slice(0, runtime + 1), ...middle, ...lines.slice(end)].join("\n");
+}
+
+/**
+ * `blocks`, a system prompt's, with each instruction section's text (`sections`, its {@link promptSections} with
+ * spans) replaced in place by a mark that names the section, but for a context file or `<generic-rules>` block
+ * `others` (the section keys of the prompt it is compared with) lacks: a dropped context file leaves out the line
+ * breaks before it and any emptied `<repo-rules>` wrapper with its auto-loaded line; a dropped `<generic-rules>`
+ * block leaves out its span, any emptied `# Skills & Rules` heading, and blank-line shifts inside the runtime
+ * skills/rules span, so the frame is the one the prompt without that section has.
+ */
+function sectionFrame(
+	blocks: readonly string[],
+	sections: readonly PromptSectionSpan[],
+	others: ReadonlySet<string>,
+	normalizeGenericRules: boolean,
+): string[] {
 	const frame = [...blocks];
-	const sections = promptSections(blocks, { withSpans: true });
+	const droppedFileBlocks = new Set<number>();
+	const droppedGenericRulesBlocks = new Set<number>();
 	// Work backwards so that replacing a span does not move any span we have yet to replace.
 	for (let i = sections.length - 1; i >= 0; i--) {
 		const section = sections[i];
 		const { blockIndex, start, end } = section;
 		const block = frame[blockIndex];
-		const mark = `\u0000${promptSectionKey(section)}\u0000`;
+		const key = promptSectionKey(section);
+		if (section.kind === "file" && !others.has(key)) {
+			frame[blockIndex] = block.slice(0, start).trimEnd() + block.slice(end);
+			droppedFileBlocks.add(blockIndex);
+			continue;
+		}
+		if (section.kind === "tag" && section.name === "<generic-rules>" && !others.has(key)) {
+			frame[blockIndex] = block.slice(0, start).trimEnd() + block.slice(end);
+			droppedGenericRulesBlocks.add(blockIndex);
+			continue;
+		}
+		const mark = `\u0000${key}\u0000`;
 		frame[blockIndex] = block.slice(0, start) + mark + block.slice(end);
+	}
+	for (const blockIndex of droppedFileBlocks) {
+		frame[blockIndex] = stripEmptyRepoRules(frame[blockIndex]);
+	}
+	for (const blockIndex of droppedGenericRulesBlocks) {
+		frame[blockIndex] = stripEmptySkillsAndRules(frame[blockIndex]);
+	}
+	if (normalizeGenericRules && frame.length > 0) {
+		frame[0] = normalizeSkillsAndRulesSpacing(frame[0]);
 	}
 	return frame;
 }
 
 /**
  * Whether `built` differs from `base` in the texts of instruction sections alone ({@link changedSections}): putting
- * the text each changed section has in `built` in its place in `base` gives `built`. A build that adds or removes a
- * section, or changes anything outside the sections, differs elsewhere: a section's text holds its own lines alone,
- * so the change gives no place, separator or surrounding text to apply it with. A first skill is such a build: it
- * adds the `<skills>` section with the template's `# Skills & Rules` heading, the line before the list and the
- * `Read relevant skills first` bullet around it, and it turns on the skills hint of `bash`'s description; a
- * refresh that renders it commits as without the section rule ({@link SessionTools.refreshBaseSystemPrompt}).
+ * the text each changed section has in `built` in its place in `base` gives `built`. A context file is a whole
+ * `<file>` element, so a build that adds or removes one under `<repo-rules>` (including the first or the last context
+ * file, whose `<repo-rules>` wrapper and auto-loaded note carry no other state) differs in it alone, and its notice
+ * gives it whole: a file a slow preparation step read after its deadline, which an earlier build went out without
+ * (`buildSystemPrompt`'s fallback), is such a change. So is adding or removing the whole `<generic-rules>` block (the
+ * first `RULES.md` added or the last removed, whose `# Skills & Rules` heading carries no other state). A build
+ * that adds or removes any other section, or changes anything outside the sections, differs elsewhere: a section's
+ * text holds its own lines alone, so the change gives no place, separator or surrounding text to apply it with. A
+ * first skill is such a build: it adds the `<skills>` section with the template's `# Skills & Rules` heading, the line
+ * before the list and the `Read relevant skills first` bullet around it, and it turns on the skills hint of `bash`'s
+ * description; a refresh that renders it commits as without the section rule
+ * ({@link SessionTools.refreshBaseSystemPrompt}).
  */
 function differsInSectionsAlone(base: readonly string[], built: readonly string[]): boolean {
-	return sameItems(sectionFrame(base), sectionFrame(built));
+	const baseSections = promptSections(base, { withSpans: true });
+	const builtSections = promptSections(built, { withSpans: true });
+	const baseKeys = new Set(baseSections.map(section => promptSectionKey(section)));
+	const builtKeys = new Set(builtSections.map(section => promptSectionKey(section)));
+	const genericRulesKey = promptSectionKey({ kind: "tag", name: "<generic-rules>", ordinal: 1 });
+	const normalizeGenericRules = baseKeys.has(genericRulesKey) !== builtKeys.has(genericRulesKey);
+	return sameItems(
+		sectionFrame(base, baseSections, builtKeys, normalizeGenericRules),
+		sectionFrame(built, builtSections, baseKeys, normalizeGenericRules),
+	);
 }
 
 /** First contiguous occurrence of `run` in `blocks` at or after `from`; -1 when absent or `run` is empty. */
@@ -762,9 +875,11 @@ function keptDeclaration(own: Pick<AgentTool, "name" | "label">, fields: ToolDec
 }
 
 /** `tool`'s {@link ToolDeclarationFields} as they read now. */
-function toolDeclarationFields(tool: AgentTool): ToolDeclarationFields {
+function toolDeclarationFields(tool: AgentTool | Tool): ToolDeclarationFields {
 	const fields: Partial<Record<keyof ToolDeclarationFields, unknown>> = {};
-	for (const key of TOOL_DECLARATION_FIELD_KEYS) fields[key] = tool[key];
+	for (const key of TOOL_DECLARATION_FIELD_KEYS) {
+		fields[key] = key === "intent" ? ("intent" in tool ? tool.intent : undefined) : tool[key];
+	}
 	return fields as ToolDeclarationFields;
 }
 
@@ -804,36 +919,59 @@ export function toolsDigestOfEntry(entry: SessionEntry): string | undefined | nu
 	return typeof entry.data === "string" ? entry.data : undefined;
 }
 
+/** Whether `value` is a tool definition as a {@link TOOL_DEFINITIONS_CUSTOM_TYPE} entry stores one. */
+function isStoredToolDefinition(value: unknown): value is Tool {
+	return (
+		isRecord(value) &&
+		typeof value.name === "string" &&
+		typeof value.description === "string" &&
+		isRecord(value.parameters)
+	);
+}
+
+/** The tool definitions a branch entry stores, or `undefined` when it is no such record or a malformed one. */
+function toolDefinitionsOfEntry(entry: SessionEntry): readonly Tool[] | undefined {
+	if (entry.type !== "custom" || entry.customType !== TOOL_DEFINITIONS_CUSTOM_TYPE || !Array.isArray(entry.data)) {
+		return undefined;
+	}
+	return entry.data.every(isStoredToolDefinition) ? entry.data : undefined;
+}
+
 /** The newest record of one kind a branch view holds, and how much of the view was scanned for it. */
 interface NewestRecordScan {
-	branch: readonly SessionEntry[];
 	scanned: number;
 	value: string | undefined;
 }
 
 /**
- * Folds `branch` into `scan` for the newest value `read` finds (`null`: the entry is no such record). The session
+ * Folds `branch` into `scans` for the newest value `read` finds (`null`: the entry is no such record). The session
  * manager's memoized view only grows in place, so a later read of the same array scans just the appended entries;
- * another array is scanned back from its end. Returns the scan to keep.
+ * another array is scanned back from its end, and keying by `WeakMap` lets replaced branch views be collected.
  */
 function scanNewestRecord(
-	scan: NewestRecordScan | undefined,
+	scans: WeakMap<readonly SessionEntry[], NewestRecordScan>,
 	branch: readonly SessionEntry[],
 	read: (entry: SessionEntry) => string | undefined | null,
-): NewestRecordScan {
-	if (scan?.branch === branch) {
-		for (let index = scan.scanned; index < branch.length; index++) {
+): string | undefined {
+	const existing = scans.get(branch);
+	if (existing) {
+		for (let index = existing.scanned; index < branch.length; index++) {
 			const value = read(branch[index]);
-			if (value !== null) scan.value = value;
+			if (value !== null) existing.value = value;
 		}
-		scan.scanned = branch.length;
-		return scan;
+		existing.scanned = branch.length;
+		return existing.value;
 	}
+	let value: string | undefined;
 	for (let index = branch.length - 1; index >= 0; index--) {
-		const value = read(branch[index]);
-		if (value !== null) return { branch, scanned: branch.length, value };
+		const candidate = read(branch[index]);
+		if (candidate !== null) {
+			value = candidate;
+			break;
+		}
 	}
-	return { branch, scanned: branch.length, value: undefined };
+	scans.set(branch, { scanned: branch.length, value });
+	return value;
 }
 
 /**
@@ -879,7 +1017,7 @@ export type CustomMessagesByType = ReadonlyMap<string, readonly CustomMessage[]>
 const NO_CUSTOM_MESSAGES: readonly CustomMessage[] = [];
 
 /** Reads `messages` once into its custom messages by `customType`, each list in the order `messages` holds them. */
-export function customMessagesByType(messages: readonly AgentMessage[]): CustomMessagesByType {
+export function customMessagesByType(messages: readonly AgentMessage[]): Map<string, readonly CustomMessage[]> {
 	const byType = new Map<string, CustomMessage[]>();
 	for (const message of messages) {
 		if (message.role !== "custom") continue;
@@ -893,37 +1031,6 @@ export function customMessagesByType(messages: readonly AgentMessage[]): CustomM
 /** The custom messages of `customType` in `byType`, in context order. */
 export function customMessagesOf(byType: CustomMessagesByType, customType: string): readonly CustomMessage[] {
 	return byType.get(customType) ?? NO_CUSTOM_MESSAGES;
-}
-
-/** Whether `value` is a skill listed by name with its description, as a {@link StoredSystemPrompt} stores each. */
-function isListedSkill(value: unknown): value is StoredSystemPrompt["skills"][number] {
-	return isRecord(value) && typeof value.name === "string" && typeof value.description === "string";
-}
-
-/** Whether `value` lists skills by name, each with a description, as a {@link StoredSystemPrompt} stores them. */
-function isListedSkills(value: unknown): value is StoredSystemPrompt["skills"] {
-	return Array.isArray(value) && value.every(isListedSkill);
-}
-
-/**
- * The prompt a branch entry stores, or `undefined` when it is no such record or a malformed one: one without the
- * devices and skills it lists cannot tell the `xd://` and skill notices what the model holds. A record whose
- * {@link StoredSystemPrompt.settingsRead} or {@link StoredSystemPrompt.operatorFrameDigest} is missing or malformed is
- * read without it.
- */
-function storedPromptOfEntry(entry: SessionEntry): StoredSystemPrompt | undefined {
-	if (entry.type !== "custom" || entry.customType !== SYSTEM_PROMPT_CUSTOM_TYPE || !isRecord(entry.data)) {
-		return undefined;
-	}
-	const { digest, blocks, toolNames, xdevNames, skills, operatorDigest, operatorFrameDigest, settingsRead } =
-		entry.data;
-	if (entry.data.modelKey !== undefined) return undefined;
-	if (typeof digest !== "string" || typeof operatorDigest !== "string" || !isListedSkills(skills)) return undefined;
-	if (!isStringList(blocks) || !isStringList(toolNames) || !isStringList(xdevNames)) return undefined;
-	const stored: StoredSystemPrompt = { digest, blocks, toolNames, xdevNames, skills, operatorDigest };
-	if (typeof operatorFrameDigest === "string") stored.operatorFrameDigest = operatorFrameDigest;
-	if (isHeldSettingRecords(settingsRead)) stored.settingsRead = settingsRead;
-	return stored;
 }
 
 /** The change a branch entry records as withheld, or `undefined` when it is no such record or a malformed one. */
@@ -943,16 +1050,6 @@ function promptHoldEndOfEntry(entry: SessionEntry): string | undefined {
 	}
 	const { digest } = entry.data;
 	return typeof digest === "string" ? digest : undefined;
-}
-
-/** Whether `value` names a setting with its value, as a {@link HeldSettingRecord} does. */
-function isHeldSettingRecord(value: unknown): value is HeldSettingRecord {
-	return isRecord(value) && typeof value.id === "string";
-}
-
-/** Whether `value` lists settings with their values, as {@link HeldSettingRecord}s. */
-function isHeldSettingRecords(value: unknown): value is HeldSettingRecord[] {
-	return Array.isArray(value) && value.every(isHeldSettingRecord);
 }
 
 /** The held settings a branch entry names, or `undefined` when it is no such record or a malformed one. */
@@ -1130,6 +1227,7 @@ function instructionSectionNotice(
 			ordinal: ordinal > 1 ? ordinal : undefined,
 			file: kind === "file" ? name : undefined,
 			skills: kind === "skills",
+			tag: kind === "tag" ? name : undefined,
 			added: change === "added",
 			removed: change === "removed",
 			reverted: change === "reverted",
@@ -1548,9 +1646,12 @@ interface BaseStandIn {
 	readonly settingsRead: ReadonlyMap<AnySetting, unknown>;
 }
 
-/** This process's own build a release kept the stored bytes in place of ({@link SessionTools.#releasedBuild}). */
+/**
+ * This process's own build the base keeps other bytes in place of: after a release that kept the stored bytes, or a
+ * rebuild on a bound prompt that changed instruction texts alone ({@link SessionTools.#releasedBuild}).
+ */
 interface ReleasedBuild {
-	/** The stored bytes the release kept as the base. */
+	/** The bytes kept as the base: the stored prompt's, or the bound prompt's. */
 	readonly base: readonly string[];
 	readonly build: readonly string[];
 }
@@ -1582,15 +1683,24 @@ interface RestoredTranscript {
 }
 
 /**
+ * The Model line a retry-fallback hop keeps ({@link SessionTools.keepModelLineForHop}): `line` names the model the
+ * prompt was rendered for while the requests go to `requests`, the model the hop moved them to.
+ */
+interface KeptModelLine {
+	readonly line: string;
+	readonly requests: Model;
+}
+
+/**
  * The committed base prompt with what a commit records beside it ({@link SessionTools.basePromptState}): what it
  * lists, the roster it rendered and whether a roster change is held out of it, the surface the tool definitions render
  * from, the tool signature it was applied for, the model key and inline-descriptor decision it was rendered with, the
- * settings its build read, and the ones it did not read that changed since; what the base keeps in place of a
- * rebuild: the restored transcript's stored prompt with the build it stands in for (a move to another transcript ends
- * it), the build a release kept the stored bytes in place of, the held settings rebuild and the skill list the prompt
- * renders (a rebuild that renders the live state ends the hold and takes the registry's skills), and a spent hold not
- * yet ended; and what the transcript's last request declared for each tool, which a move to another transcript leaves
- * behind.
+ * Model line a retry-fallback hop keeps in it (a move to another transcript ends it), the settings its build read, and
+ * the ones it did not read that changed since; what the base keeps in place of a rebuild: the restored transcript's
+ * stored prompt with the build it stands in for (a move to another transcript ends it), the build a release kept the
+ * stored bytes in place of, the held settings rebuild and the skill list the prompt renders (a rebuild that renders
+ * the live state ends the hold and takes the registry's skills), and a spent hold not yet ended; and what the
+ * transcript's last request declared for each tool, which a move to another transcript leaves behind.
  */
 export interface SessionToolsSnapshot {
 	readonly systemPrompt: string[];
@@ -1600,7 +1710,9 @@ export interface SessionToolsSnapshot {
 	readonly surface: PromptSurface;
 	readonly appliedToolSignature: string | undefined;
 	readonly modelKey: string | undefined;
+	readonly modelLine: KeptModelLine | undefined;
 	readonly inlineDescriptors: boolean | undefined;
+	readonly appendOnly: boolean;
 	readonly settingsRead: ReadonlyMap<AnySetting, unknown>;
 	readonly unreadChanges: ReadonlyMap<AnySetting, unknown>;
 	readonly restoredTranscript: RestoredTranscript | undefined;
@@ -1646,16 +1758,19 @@ export class SessionTools {
 	 */
 	#restoredTranscript: RestoredTranscript | undefined;
 	/**
-	 * The last primary model call, until its reply ends: its digests, the active tools when it captured them, and the
-	 * model it went to.
+	 * The last primary model call, until its reply ends: its digests, the active tools when it captured them, the model
+	 * it went to, and whether its transport put the request on the wire ({@link markPrimaryCallDispatched}).
 	 */
-	#capturedCall: { digests: ModelCallDigests; activeTools: AgentTool[]; model: Model | undefined } | undefined;
-	/** Digests of the call each primary reply with provider output was produced by. */
+	#capturedCall:
+		| { digests: ModelCallDigests; activeTools: AgentTool[]; model: Model | undefined; dispatched: boolean }
+		| { digests: ModelCallDigests; recountTools: () => string; dispatched: boolean }
+		| undefined;
+	/** Digests of the call each primary reply (with output, or stopped after dispatch) was produced by. */
 	readonly #replyCalls = new WeakMap<AgentMessage, ModelCallDigests>();
 	/** Newest {@link SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE} record of a branch view ({@link scanNewestRecord}). */
-	#recordedDigestScan: NewestRecordScan | undefined;
+	#recordedDigestScans = new WeakMap<readonly SessionEntry[], NewestRecordScan>();
 	/** Newest {@link TOOL_DEFINITIONS_DIGEST_CUSTOM_TYPE} record of a branch view ({@link scanNewestRecord}). */
-	#recordedToolsDigestScan: NewestRecordScan | undefined;
+	#recordedToolsDigestScans = new WeakMap<readonly SessionEntry[], NewestRecordScan>();
 	/** {@link currentPromptDigest} for the base prompt array it hashed. */
 	#currentPromptDigest: { base: readonly string[]; digest: string } | undefined;
 	/** {@link SessionToolsOptions.operatorPromptDigest}. */
@@ -1676,11 +1791,14 @@ export class SessionTools {
 	 */
 	#basePromptRestored = false;
 	/**
-	 * This process's own build that a release kept the stored prompt's bytes in place of, the stored prompt's held
-	 * settings all set back ({@link replaceRestoredPromptIfDue}): the stand-in ends there, and the stored bytes stay the
-	 * base, which differs from this build only in what the build changed since they were stored, the instruction texts
-	 * among it. Spent once a rebuild replaces its `base`; a lapse of the cache entry, a compaction included, rebuilds the
-	 * base from the live texts ({@link keepsStoredPromptBytes}).
+	 * This process's own build that the base keeps other bytes in place of: the build a release kept the stored
+	 * prompt's bytes in place of, the stored prompt's held settings all set back ({@link replaceRestoredPromptIfDue}),
+	 * where the stand-in ends and the stored bytes stay the base, which differs from this build only in what the build
+	 * changed since they were stored, the instruction texts among it; or the render of a rebuild on a bound prompt that
+	 * differs from it in the texts of instruction sections alone (a context file edited in the middle of the session,
+	 * {@link #prepareBaseSystemPrompt}), where the prompt the requests sent stays the base. The instruction-section
+	 * notices tell its live texts. Spent once a rebuild replaces its `base`; a lapse of the cache entry, a compaction
+	 * included, rebuilds the base from the live texts ({@link keepsStoredPromptBytes}).
 	 */
 	#releasedBuild: ReleasedBuild | undefined;
 	/** {@link SessionToolsOptions.livePromptBuild}. */
@@ -1716,10 +1834,17 @@ export class SessionTools {
 	 * ({@link #prepareBaseSystemPrompt}).
 	 */
 	#baseStandIn: BaseStandIn | undefined;
-	/** Newest prompt a branch view stores for each digest, and how much of it was scanned (as {@link #recordedDigestScan}). */
-	#storedPromptScan:
-		| { branch: readonly SessionEntry[]; scanned: number; prompts: Map<string, StoredSystemPrompt> }
-		| undefined;
+	/**
+	 * The newest valid prompt record a branch view stores for each digest, and how much of it was scanned (as
+	 * {@link #recordedDigestScans}). It holds the entry, which the view holds too, not its prompt: a record that went
+	 * cold keeps its blocks in the store, and {@link #storedPrompt} reads them from the entry when asked.
+	 */
+	#storedPromptScans = new WeakMap<readonly SessionEntry[], { scanned: number; entries: Map<string, SessionEntry> }>();
+	/**
+	 * Newest definition a branch view stores for each tool name ({@link TOOL_DEFINITIONS_CUSTOM_TYPE}), and how much of
+	 * it was scanned (as {@link #storedPromptScans}).
+	 */
+	#storedToolDefinitionsScans = new WeakMap<readonly SessionEntry[], { scanned: number; tools: Map<string, Tool> }>();
 	/**
 	 * What the session's startup prompt listed: the top-level tools and `xd://` devices it was constructed with. A
 	 * per-turn `before_agent_start` override stands in for that prompt ({@link #promptListing}).
@@ -1756,6 +1881,12 @@ export class SessionTools {
 	#turnSystemPromptOverride: string[] | undefined;
 	/** The latest per-turn override and the base its hook was given; kept after the turn ends. */
 	#lastTurnSystemPromptOverride: { prompt: string[]; base: string[] } | undefined;
+	/**
+	 * Whether a run preparation committed the system prompt of the turn in progress, as an override
+	 * ({@link setTurnSystemPromptOverride}) or as the base ({@link setTurnBasePrompt}). The turn's end unsets it with the
+	 * override ({@link clearTurnSystemPromptOverride}).
+	 */
+	#turnPromptPrepared = false;
 	#lastAppliedToolSignature: string | undefined;
 	/** Roster {@link #baseSystemPrompt} rendered; captured only for prefix-bound models. */
 	#basePromptRoster: PromptRoster | undefined;
@@ -1803,10 +1934,17 @@ export class SessionTools {
 	#promptSurfaceScope = new AsyncLocalStorage<PromptSurface>();
 	#toolRegistryMutationTail: Promise<void> = Promise.resolve();
 	#promptModelKey: string | undefined;
+	/**
+	 * The Model line the base prompt keeps while a retry-fallback hop sends the requests to another model than it
+	 * names ({@link promptModelString}); undefined while the line names the model the requests go to.
+	 */
+	#keptModelLine: KeptModelLine | undefined;
 	/** The model switch in progress, settled; see {@link settleModelSwitch}. */
 	#modelSwitch: Promise<void> | undefined;
 	/** Inline-descriptor decision of the model the base prompt was rendered for. */
 	#promptInlineDescriptors: boolean | undefined;
+	/** Whether the model the base prompt was rendered for uses the append-only Responses prompt layout. */
+	#promptAppendOnly = false;
 	#rebuildSystemPrompt: SessionToolsOptions["rebuildSystemPrompt"];
 	#getMcpServerInstructions: SessionToolsOptions["getMcpServerInstructions"];
 	/**
@@ -1938,12 +2076,12 @@ export class SessionTools {
 		for (const name of this.#xdev?.mountedNames ?? []) this.#enabledToolNames.add(name);
 		this.#mergeDiscoveredSkillPaths = options.mergeDiscoveredSkillPaths === true;
 		this.#promptSurface = this.#derivePromptSurface();
+		this.#restoreSentToolDefinitions();
 		// After the surface: a restored transcript prompt puts the eval tool names its record lists in it.
 		const restoredReply = this.#latestReply();
 		this.#restoredTranscript = restoredReply && { reply: restoredReply, promptDigest: this.recordedPromptDigest() };
 		this.#restoreTranscriptPrompt();
-		this.#promptModelKey = this.#currentPromptModelKey();
-		this.#promptInlineDescriptors = this.#currentInlineDescriptors();
+		this.#recordPromptModel(this.#host.model());
 	}
 
 	/** Mutable registry shared with controller hosts that inspect available tools. */
@@ -1971,7 +2109,9 @@ export class SessionTools {
 			surface: this.#promptSurface,
 			appliedToolSignature: this.#lastAppliedToolSignature,
 			modelKey: this.#promptModelKey,
+			modelLine: this.#keptModelLine,
 			inlineDescriptors: this.#promptInlineDescriptors,
+			appendOnly: this.#promptAppendOnly,
 			settingsRead: this.#promptSettingsRead,
 			unreadChanges: this.#promptUnreadChanges,
 			restoredTranscript: this.#restoredTranscript,
@@ -2008,7 +2148,9 @@ export class SessionTools {
 		this.#promptSurface = state.surface;
 		this.#lastAppliedToolSignature = state.appliedToolSignature;
 		this.#promptModelKey = state.modelKey;
+		this.#keptModelLine = state.modelLine;
 		this.#promptInlineDescriptors = state.inlineDescriptors;
+		this.#promptAppendOnly = state.appendOnly;
 		this.#promptSettingsRead = state.settingsRead;
 		this.#promptUnreadChanges = state.unreadChanges;
 		this.#restoredTranscript = state.restoredTranscript;
@@ -2053,7 +2195,23 @@ export class SessionTools {
 	setTurnSystemPromptOverride(prompt: string[], base: string[]): void {
 		this.#turnSystemPromptOverride = prompt;
 		this.#lastTurnSystemPromptOverride = { prompt, base };
+		this.#turnPromptPrepared = true;
 		this.#host.agent.setSystemPrompt(prompt);
+	}
+
+	/**
+	 * Commits the base prompt as the turn's system prompt, for a preparation whose hooks returned none: base rebuilds
+	 * during the turn apply theirs.
+	 */
+	setTurnBasePrompt(): void {
+		this.#turnSystemPromptOverride = undefined;
+		this.#turnPromptPrepared = true;
+		this.#host.agent.setSystemPrompt(this.#baseSystemPrompt);
+	}
+
+	/** Whether a run preparation committed the system prompt of the turn in progress ({@link #turnPromptPrepared}). */
+	get turnPromptPrepared(): boolean {
+		return this.#turnPromptPrepared;
 	}
 
 	/**
@@ -2090,9 +2248,27 @@ export class SessionTools {
 		return prompt === this.#lastTurnSystemPromptOverride?.prompt ? this.#lastTurnSystemPromptOverride.base : prompt;
 	}
 
-	/** Drops the active per-turn override; later rebuilds fall back to the base prompt. */
 	clearTurnSystemPromptOverride(): void {
 		this.#turnSystemPromptOverride = undefined;
+		this.#turnPromptPrepared = false;
+	}
+
+	/** Captures the active turn-prompt state so a withdrawn queued-batch commit can roll it back cleanly. */
+	snapshotTurnSystemPrompt(): TurnSystemPromptSnapshot {
+		return {
+			override: this.#turnSystemPromptOverride,
+			lastOverride: this.#lastTurnSystemPromptOverride,
+			prepared: this.#turnPromptPrepared,
+			agentPrompt: this.#host.agent.state.systemPrompt,
+		};
+	}
+
+	/** Restores turn-prompt state captured by {@link snapshotTurnSystemPrompt}. */
+	restoreTurnSystemPrompt(snapshot: TurnSystemPromptSnapshot): void {
+		this.#turnSystemPromptOverride = snapshot.override;
+		this.#lastTurnSystemPromptOverride = snapshot.lastOverride;
+		this.#turnPromptPrepared = snapshot.prepared;
+		this.#host.agent.setSystemPrompt(snapshot.agentPrompt);
 	}
 
 	/** The live skill registry: what `skill://` and `/skill:` resolve. */
@@ -2612,61 +2788,128 @@ export class SessionTools {
 		this.#installedVibeToolNames.clear();
 	}
 
-	#getEditModeSession() {
-		return {
-			settings: this.#host.settings,
-			getActiveModelString: () => {
-				const model = this.#host.model();
-				return model ? formatModelString(model) : undefined;
-			},
-		} as const;
-	}
-
 	/** Resolves the edit mode for the active model and settings; `"none"` when the edit tool is disabled. */
 	resolveActiveEditMode(): EditModeSetting {
-		return resolveEditMode(this.#getEditModeSession());
+		return this.#editModeFor(this.#host.model());
 	}
 
-	/** Whether the active model inlines tool descriptors into the prompt and prunes them from the provider schemas. */
-	#currentInlineDescriptors(): boolean | undefined {
-		const activeModel = this.#host.model();
-		if (!activeModel) return undefined;
-		return shouldInlineToolDescriptors(cfgInlineToolDescriptors.get(this.#host.settings), activeModel.id);
+	/** The edit mode `model` resolves to under the session's settings; `"none"` when the edit tool is disabled. */
+	#editModeFor(model: Model | undefined): EditModeSetting {
+		return resolveEditMode({
+			settings: this.#host.settings,
+			getActiveModelString: () => (model ? formatModelString(model) : undefined),
+		});
 	}
 
-	#currentPromptModelKey(): string | undefined {
-		const activeModel = this.#host.model();
-		if (!activeModel) return undefined;
-		if (cfgIncludeModelInPrompt.get(this.#host.settings)) return formatModelString(activeModel);
-		// The inline-descriptor decision is per model and selects both the prompt's
-		// tool catalog and provider-side description pruning (see `sdk.ts`).
-		return `delegation-bias:${resolveDelegationBias(activeModel)}|inline-descriptors:${this.#currentInlineDescriptors()}`;
+	/** Whether `model` inlines tool descriptors into the prompt and prunes them from the provider schemas. */
+	#inlineDescriptorsFor(model: Model | undefined): boolean | undefined {
+		if (!model) return undefined;
+		return shouldInlineToolDescriptors(cfgInlineToolDescriptors.get(this.#host.settings), model.id);
+	}
+
+	/** The key of what a render for `model` selects by model: its Model line or policy, and its edit mode. */
+	#promptModelKeyFor(model: Model | undefined): string | undefined {
+		if (!model) return undefined;
+		// Track what was rendered, not just the outgoing model's policy: an
+		// explicit selection can replace a provisional fallback of the same model.
+		const modelKey = cfgIncludeModelInPrompt.get(this.#host.settings)
+			? formatModelString(model)
+			: `delegation-bias:${resolveDelegationBias(model)}|inline-descriptors:${this.#inlineDescriptorsFor(model)}`;
+		return this.#host.agent.state.tools.some(tool => tool.name === "edit")
+			? `${modelKey}|edit-mode:${this.#editModeFor(model)}`
+			: modelKey;
 	}
 
 	/**
-	 * Rebuilds model-dependent tool prompts after a model change.
-	 *
-	 * `retryFallback` marks a hop down the retry fallback chain. It keeps the Model line and the
-	 * Delegation wording the prompt was rendered with: re-rendering them changed the prompt's bytes,
-	 * and the provider then wrote the whole cached conversation again on every hop. It still rebuilds
-	 * when the hop changes what the request must carry for the new model: the edit-mode policy
-	 * (#11983), or the inline-descriptor decision, which also turns provider-side description pruning
-	 * on or off (#14200). The kept key makes a later switch back to the rendered model a no-op, and a
-	 * deliberate switch (`/model`, `setModel`) compares against the model the prompt describes.
+	 * Records, beside a committed base prompt, the model it was rendered for: its prompt key, inline-descriptor
+	 * decision and append-only layout. `model` is the model the committed render started on, not the one serving at
+	 * the commit: a render that read the model before a switch and commits after it is recorded for the model it
+	 * read, so the switch's {@link syncAfterModelChange} compares the new model with that one and rebuilds what
+	 * differs.
 	 */
-	async syncAfterModelChange(previousEditMode: EditModeSetting, options?: { retryFallback?: boolean }): Promise<void> {
-		const currentEditMode = this.resolveActiveEditMode();
-		if (options?.retryFallback) {
-			const inlineDescriptorsChanged = this.#currentInlineDescriptors() !== this.#promptInlineDescriptors;
-			if (previousEditMode !== currentEditMode || inlineDescriptorsChanged) await this.refreshBaseSystemPrompt();
-			return;
-		}
-		const editModeChanged = previousEditMode !== currentEditMode && this.getActiveToolNames().includes("edit");
-		// The system prompt selects model-specific policy even when it does not display the model id.
-		const modelChanged = this.#currentPromptModelKey() !== this.#promptModelKey;
-		if (editModeChanged || modelChanged) {
-			await this.refreshBaseSystemPrompt();
-		}
+	#recordPromptModel(model: Model | undefined): void {
+		this.#promptModelKey = this.#promptModelKeyFor(model);
+		this.#promptInlineDescriptors = this.#inlineDescriptorsFor(model);
+		this.#promptAppendOnly = isAppendOnlyModel(model);
+	}
+
+	/**
+	 * The model the system prompt's Model line names: the model the requests go to, unless a retry-fallback hop that
+	 * keeps the cached prefix moved them while keeping the line ({@link keepModelLineForHop}). A rebuild while they stay
+	 * on the hop's model renders the line the prompt already has, so the provider reads the cached conversation on; once
+	 * they move to another model, the line names that model.
+	 */
+	get promptModelString(): string | undefined {
+		return this.#modelLineFor(this.#host.model());
+	}
+
+	/** The model the Model line names while the requests go to `model` ({@link promptModelString}). */
+	#modelLineFor(model: Model | undefined): string | undefined {
+		const kept = this.#keptModelLine;
+		if (kept && modelsAreEqual(model, kept.requests)) return kept.line;
+		return model && formatModelString(model);
+	}
+
+	/**
+	 * Records the Model line a retry-fallback hop from `previousModel`, the model the requests went to, keeps while the
+	 * requests go to the hop's model ({@link promptModelString}). The hop's caller runs it right after the model write,
+	 * before its first await, so a rebuild still in flight in the tool-registry queue renders that line whether it
+	 * finishes before or after the hop's {@link syncAfterModelChange}. A hop that keeps the cached prefix keeps the line
+	 * the prompt names for `previousModel`: re-rendering it changed the prompt's bytes, and the provider then wrote the
+	 * whole cached conversation again on every hop. A hop across the append-only Responses layout shares no cached
+	 * prefix with the route it left, so it keeps no line: the prompt names the model the requests go to.
+	 */
+	keepModelLineForHop(previousModel: Model | undefined): void {
+		const currentModel = this.#host.model();
+		const line = this.#modelLineFor(previousModel);
+		const keepsPrefix = isAppendOnlyModel(previousModel) === isAppendOnlyModel(currentModel);
+		this.#keptModelLine =
+			keepsPrefix && line !== undefined && currentModel ? { line, requests: currentModel } : undefined;
+	}
+
+	/**
+	 * Rebuilds model-dependent tool prompts after a model change from `previousModel`, the model the requests went to.
+	 *
+	 * `retryFallback` marks a hop down the retry fallback chain, whose Model line {@link keepModelLineForHop} recorded
+	 * at the hop's model write. The hop keeps the prompt it was rendered with, its Delegation wording and any kept Model
+	 * line: re-rendering them changed the prompt's bytes, and the provider then wrote the whole cached conversation
+	 * again on every hop. It still rebuilds when the hop changes what the request must carry for the new model: the
+	 * edit-mode policy (#11983), or the inline-descriptor decision, which also turns provider-side description pruning
+	 * on or off (#14200), or the append-only Responses layout, which has no shared cached prefix with a non-append-only
+	 * model: that hop keeps no line, so its rebuild names the model the requests go to. The kept key makes a later
+	 * switch back to the rendered model a no-op.
+	 * A deliberate switch (`/model`, `setModel`, a context promotion) that moves the requests to another
+	 * model ends the kept line, and re-renders when the prompt describes another model. A switch to the
+	 * model a hop already sends to moves nothing: it keeps the prompt and its line, since re-rendering
+	 * them would change the Model line while the requests' model stays the same, and the provider would
+	 * write the whole cached conversation again. The check runs inside the tool-registry mutation queue
+	 * so any prompt refresh in flight settles on the serving route first.
+	 */
+	async syncAfterModelChange(
+		previousEditMode: EditModeSetting,
+		previousModel: Model | undefined,
+		options?: { retryFallback?: boolean; isCurrent?: () => boolean; preserveHeldSettings?: boolean },
+	): Promise<void> {
+		await this.runToolRegistryMutation(async () => {
+			const currentEditMode = this.resolveActiveEditMode();
+			const currentModel = this.#host.model();
+			if (options?.retryFallback) {
+				const inlineDescriptorsChanged = this.#inlineDescriptorsFor(currentModel) !== this.#promptInlineDescriptors;
+				const appendOnlyChanged = isAppendOnlyModel(currentModel) !== this.#promptAppendOnly;
+				if (previousEditMode !== currentEditMode || inlineDescriptorsChanged || appendOnlyChanged) {
+					await this.refreshBaseSystemPrompt(options.isCurrent, options);
+				}
+				return;
+			}
+			const editModeChanged = previousEditMode !== currentEditMode && this.getActiveToolNames().includes("edit");
+			const requestsMoved = !modelsAreEqual(previousModel, currentModel);
+			if (requestsMoved) this.#keptModelLine = undefined;
+			// The system prompt selects model-specific policy even when it does not display the model id.
+			const modelChanged = requestsMoved && this.#promptModelKeyFor(currentModel) !== this.#promptModelKey;
+			if (editModeChanged || modelChanged) {
+				await this.refreshBaseSystemPrompt(options?.isCurrent);
+			}
+		});
 	}
 
 	/**
@@ -3199,7 +3442,12 @@ export class SessionTools {
 		);
 	}
 
-	async #applyToolSet(toolNames: string[], forcePromptRefresh: boolean, signal?: AbortSignal): Promise<void> {
+	async #applyToolSet(
+		toolNames: string[],
+		forcePromptRefresh: boolean,
+		signal?: AbortSignal,
+		isCurrent?: () => boolean,
+	): Promise<void> {
 		signal?.throwIfAborted();
 		toolNames = normalizeToolNames(toolNames);
 		let builtInWriteAvailable = this.#builtInToolNames.has("write");
@@ -3291,6 +3539,8 @@ export class SessionTools {
 		let rebuiltXdevCatalogNames: readonly string[] | undefined;
 		let rebuiltSettingsRead: ReadonlyMap<AnySetting, unknown> | undefined;
 		let candidateSurface: PromptSurface | undefined;
+		// The model the render started on, which the commit records the prompt as rendered for.
+		let renderedFor: Model | undefined;
 		try {
 			if (restrictDeviceOnlyWrite) this.#setDeviceOnlyWrite?.(true);
 			if (upgradeDeviceOnlyWrite) this.#setPendingFullWriteDescription?.(true);
@@ -3335,6 +3585,7 @@ export class SessionTools {
 					frozenSignature = triggerSignature;
 				} else if (forcePromptRefresh || triggerSignature !== this.#lastAppliedToolSignature) {
 					const signature = computeSignature(candidate);
+					renderedFor = this.#host.model();
 					const built = await untilAborted(
 						signal,
 						this.#renderBasePrompt(
@@ -3361,7 +3612,7 @@ export class SessionTools {
 			throw error;
 		}
 
-		if (this.#host.isDisposed()) {
+		if (this.#host.isDisposed() || isCurrent?.() === false) {
 			if (restrictDeviceOnlyWrite) this.#setDeviceOnlyWrite?.(false);
 			if (upgradeDeviceOnlyWrite) this.#setPendingFullWriteDescription?.(false);
 			this.#setMountedNames(previousMounted);
@@ -3412,8 +3663,7 @@ export class SessionTools {
 				invalidateToolSchemaMetadata(this.#host.agent.state.tools);
 				this.#lastAppliedToolSignature = rebuiltSignature;
 				this.#recordBasePromptListing(validToolNames, rebuiltXdevCatalogNames);
-				this.#promptModelKey = this.#currentPromptModelKey();
-				this.#promptInlineDescriptors = this.#currentInlineDescriptors();
+				this.#recordPromptModel(renderedFor);
 				// Publish the exact surface the prompt rendered with — never
 				// re-derive from live settings, which could diverge mid-flight.
 				this.#promptSurface = this.#committedSurface(candidateSurface ?? this.#promptSurface);
@@ -3473,7 +3723,19 @@ export class SessionTools {
 	}
 
 	#latestReply(): AgentMessage | undefined {
-		return this.#host.agent.state.messages.findLast(message => message.role === "assistant");
+		const messages = this.#host.agent.state.messages;
+		for (let index = messages.length - 1; index >= 0; index--) {
+			const message = messages[index];
+			const leftOut = getLeftOutTurns(message);
+			if (leftOut?.length && messageAfterLeftOutTurns(messages, index)?.role !== "assistant") {
+				for (let turn = leftOut.length - 1; turn >= 0; turn--) {
+					const candidate = leftOut[turn];
+					if (candidate?.role === "assistant") return candidate;
+				}
+			}
+			if (message?.role === "assistant") return message;
+		}
+		return undefined;
 	}
 
 	/**
@@ -3499,15 +3761,13 @@ export class SessionTools {
 	/** Digest of the base prompt the current branch's newest reply with provider output was produced under. */
 	recordedPromptDigest(): string | undefined {
 		const branch = this.#host.sessionManager.getBranchView();
-		this.#recordedDigestScan = scanNewestRecord(this.#recordedDigestScan, branch, promptDigestOfEntry);
-		return this.#recordedDigestScan.value;
+		return scanNewestRecord(this.#recordedDigestScans, branch, promptDigestOfEntry);
 	}
 
 	/** Digest of the tool definitions the current branch's newest reply with provider output was produced under. */
 	recordedToolsDigest(): string | undefined {
 		const branch = this.#host.sessionManager.getBranchView();
-		this.#recordedToolsDigestScan = scanNewestRecord(this.#recordedToolsDigestScan, branch, toolsDigestOfEntry);
-		return this.#recordedToolsDigestScan.value;
+		return scanNewestRecord(this.#recordedToolsDigestScans, branch, toolsDigestOfEntry);
 	}
 
 	/** Digest of the agent's current base prompt, comparable with the digests recorded on the branch. */
@@ -3545,6 +3805,7 @@ export class SessionTools {
 			digests: { prompt: promptDigest, tools: toolsDigest },
 			activeTools: this.#host.agent.state.tools,
 			model: this.#host.model(),
+			dispatched: false,
 		};
 		if (this.#heldSettingsRebuild) return;
 		if (this.#host.model()?.thinking?.prefixBinding !== true) {
@@ -3558,6 +3819,38 @@ export class SessionTools {
 		this.#sentDeclarations = { promptDigest, toolsDigest, tools };
 	}
 
+	/** Marks the captured primary model call as sent by its transport (`DispatchHold.onDispatch`). */
+	markPrimaryCallDispatched(): void {
+		if (this.#capturedCall) this.#capturedCall.dispatched = true;
+	}
+
+	/** Read the draft's declarations and base without changing the session until they are accepted. */
+	capturePrimaryModelCall(base: string[], draft: PreparedModelCall): () => void {
+		const promptDigest = systemPromptDigest(base);
+		const toolsDigest = draft.recountTools();
+		let declarations: SentDeclarations | undefined;
+		if (draft.model.thinking?.prefixBinding) {
+			const previous = this.#sentDeclarations;
+			const continued = previous?.toolsDigest === this.#boundToolsDigest() ? previous : undefined;
+			const sources = new Map(draft.sourceTools?.map(tool => [tool.name, tool]));
+			const tools = new Map<string, ToolDeclarationFields>();
+			for (const tool of draft.tools ?? []) {
+				const source = sources.get(tool.name);
+				const fields = source ? toolDeclarationFields(source) : continued?.tools.get(tool.name);
+				tools.set(tool.name, fields ?? toolDeclarationFields(tool));
+			}
+			declarations = { promptDigest, toolsDigest, tools };
+		}
+		return () => {
+			this.#restoredTranscript = undefined;
+			this.#capturedCall = {
+				digests: { prompt: promptDigest, tools: toolsDigest },
+				recountTools: draft.recountTools,
+				dispatched: false,
+			};
+			if (!this.#heldSettingsRebuild) this.#sentDeclarations = declarations;
+		};
+	}
 	/**
 	 * Digest of the tool definitions the conversation's newest request declared, which the next request declares to
 	 * read the cache entry it left: the call in flight's, else that of the call the newest reply was produced by, as
@@ -3582,7 +3875,8 @@ export class SessionTools {
 		const call = this.#capturedCall;
 		if (!call) return false;
 		const { digests } = call;
-		const recounted = this.#host.toolDefinitionsDigest(call.activeTools, call.model);
+		const recounted =
+			"recountTools" in call ? call.recountTools() : this.#host.toolDefinitionsDigest(call.activeTools, call.model);
 		if (recounted === digests.tools) return false;
 		this.#capturedCall = { ...call, digests: { prompt: digests.prompt, tools: recounted } };
 		const sent = this.#sentDeclarations;
@@ -3595,15 +3889,18 @@ export class SessionTools {
 
 	/**
 	 * Called synchronously when a primary reply ends. A reply carrying provider
-	 * output was produced by the last captured call; one without (a call
-	 * stopped before it was sent, an abort before the first event) binds nothing,
-	 * so the replies before it keep their prompt and tools.
+	 * output, or stopped after the request reached the provider (`dispatched`,
+	 * not a provider error such as 429 which caches nothing), binds the last
+	 * captured call so its prompt blocks and digests are recorded with it. A
+	 * call stopped before dispatch (a before-model-call gate, a failed
+	 * credential lookup) binds nothing, so earlier replies keep their prompt.
 	 */
 	bindReplyToCapturedPrompt(reply: AgentMessage): void {
 		const call = this.#capturedCall;
 		this.#capturedCall = undefined;
 		if (call === undefined || reply.role !== "assistant") return;
-		if (reply.content.some(block => block.type !== "text" || block.text.length > 0)) {
+		const hasOutput = reply.content.some(block => block.type !== "text" || block.text.length > 0);
+		if (hasOutput || (call.dispatched && reply.stopReason !== "error")) {
 			this.#replyCalls.set(reply, call.digests);
 		}
 	}
@@ -3612,7 +3909,13 @@ export class SessionTools {
 	 * Called just before a primary reply is appended to the branch: records the
 	 * digests of the prompt and the tool definitions it was produced under where
 	 * they differ from the branch's, ahead of the reply so every path to the
-	 * reply carries them. A reply under a prompt that withholds a change (a kept
+	 * reply carries them, with the definitions of the tools it declared where
+	 * the branch stores none or other ones ({@link #storeSentToolDefinitions}).
+	 * An unbound reply (e.g. an empty error turn) records no prompt digest,
+	 * but the definitions its request declared are stored all the same: the
+	 * agent keeps them as sent, and the live context keeps the reply's
+	 * declaration until a retry drops it.
+	 * A reply under a prompt that withholds a change (a kept
 	 * restored transcript prompt, a held settings rebuild) also records when the
 	 * change was made, unless the branch records it already: a branch `/tree`
 	 * moved to, or one copied into another session file, then carries it as the
@@ -3621,9 +3924,14 @@ export class SessionTools {
 	 */
 	recordReplyPrompt(reply: AgentMessage): void {
 		const call = this.#replyCalls.get(reply);
-		if (call === undefined) return;
+		if (call === undefined) {
+			this.#storeSentToolDefinitions(reply, true);
+			return;
+		}
 		this.recordPromptDigest(call.prompt);
+		const toolsChanged = call.tools !== this.recordedToolsDigest();
 		this.recordToolsDigest(call.tools);
+		this.#storeSentToolDefinitions(reply, toolsChanged);
 		this.#settleRestoredPrompt();
 		this.#endSpentHold(call.prompt);
 		// A reply under another prompt records it, which ends the spent hold's record on this branch.
@@ -3676,6 +3984,53 @@ export class SessionTools {
 	}
 
 	/**
+	 * Stores on the current branch, ahead of `reply`, the definition its call sent for each tool its request declared
+	 * (`requestControls.tools`) where the branch stores none for the name, or, when the call's tool definitions differ
+	 * from those of the branch's newest record (`toolsChanged`), another one. Each definition is stored once per change,
+	 * so the entries grow with the changes, not with the requests.
+	 */
+	#storeSentToolDefinitions(reply: AgentMessage, toolsChanged: boolean): void {
+		const declared = reply.role === "assistant" ? reply.requestControls?.tools?.declared : undefined;
+		if (!declared?.length) return;
+		const stored = this.#storedToolDefinitions();
+		if (!toolsChanged && declared.every(name => stored.has(name))) return;
+		const sent: Tool[] = [];
+		for (const name of declared) {
+			const tool = this.#host.agent.sentToolDefinition(name);
+			if (tool) sent.push(tool);
+		}
+		const changed = structuredCloneJSON(declaredTools(sent) ?? []).filter(tool => {
+			const previous = stored.get(tool.name);
+			return previous === undefined || JSON.stringify(previous) !== JSON.stringify(tool);
+		});
+		if (changed.length > 0) this.#host.sessionManager.appendCustomEntry(TOOL_DEFINITIONS_CUSTOM_TYPE, changed);
+	}
+
+	/** The newest definition the current branch stores for each tool name ({@link TOOL_DEFINITIONS_CUSTOM_TYPE}). */
+	#storedToolDefinitions(): ReadonlyMap<string, Tool> {
+		const branch = this.#host.sessionManager.getBranchView();
+		let scan = this.#storedToolDefinitionsScans.get(branch);
+		if (!scan) {
+			scan = { scanned: 0, tools: new Map() };
+			this.#storedToolDefinitionsScans.set(branch, scan);
+		}
+		for (; scan.scanned < branch.length; scan.scanned++) {
+			for (const tool of toolDefinitionsOfEntry(branch[scan.scanned]) ?? []) scan.tools.set(tool.name, tool);
+		}
+		return scan.tools;
+	}
+
+	/**
+	 * Gives the agent the definitions the current branch stores as ones it sent: a tool the transcript's newest
+	 * declaration keeps that this process does not have active (withdrawn before a restart, or an MCP server's not
+	 * registered yet) goes out in the bytes the transcript's requests sent it in, not dropped from the declaration.
+	 */
+	#restoreSentToolDefinitions(): void {
+		const stored = this.#storedToolDefinitions();
+		if (stored.size > 0) this.#host.agent.restoreSentToolDefinitions([...stored.values()]);
+	}
+
+	/**
 	 * The skills the base prompt lists, by name, with the description it gives each, in the order it lists them: those
 	 * of a prompt whose bytes the branch stores ({@link PromptListing.skills}), else the ones this process's prompt
 	 * renders.
@@ -3699,7 +4054,7 @@ export class SessionTools {
 		const operatorDigest = this.#operatorPromptDigest;
 		const model = this.#host.model();
 		if (operatorDigest === undefined || model?.thinking?.prefixBinding !== true || isAppendOnlyModel(model)) return;
-		if (this.#storedPrompt(digest) !== undefined || digest !== this.currentPromptDigest()) return;
+		if (this.#storedPromptEntry(digest) !== undefined || digest !== this.currentPromptDigest()) return;
 		const stored: StoredSystemPrompt = {
 			digest,
 			blocks: [...this.baseOfSystemPrompt(this.#host.agent.state.systemPrompt)],
@@ -3713,19 +4068,29 @@ export class SessionTools {
 		this.#host.sessionManager.appendCustomEntry(SYSTEM_PROMPT_CUSTOM_TYPE, stored);
 	}
 
-	/** The newest prompt the current branch stores for `digest`. */
+	/** The newest prompt the current branch stores for `digest`, read from its record ({@link #storedPromptEntry}). */
 	#storedPrompt(digest: string): StoredSystemPrompt | undefined {
+		const entry = this.#storedPromptEntry(digest);
+		return entry === undefined ? undefined : storedPromptOfEntry(entry);
+	}
+
+	/**
+	 * The newest valid prompt record the current branch stores for `digest`. A cold record tells its digest from its
+	 * mark ({@link storedPromptDigestOf}), so the scan reads no record back from the store.
+	 */
+	#storedPromptEntry(digest: string): SessionEntry | undefined {
 		const branch = this.#host.sessionManager.getBranchView();
-		let scan = this.#storedPromptScan;
-		if (scan?.branch !== branch) {
-			scan = { branch, scanned: 0, prompts: new Map() };
-			this.#storedPromptScan = scan;
+		let scan = this.#storedPromptScans.get(branch);
+		if (!scan) {
+			scan = { scanned: 0, entries: new Map() };
+			this.#storedPromptScans.set(branch, scan);
 		}
 		for (; scan.scanned < branch.length; scan.scanned++) {
-			const stored = storedPromptOfEntry(branch[scan.scanned]);
-			if (stored) scan.prompts.set(stored.digest, stored);
+			const entry = branch[scan.scanned];
+			const stored = storedPromptDigestOf(entry);
+			if (stored !== undefined) scan.entries.set(stored, entry);
 		}
-		return scan.prompts.get(digest);
+		return scan.entries.get(digest);
 	}
 
 	/**
@@ -3927,9 +4292,10 @@ export class SessionTools {
 	 * (the record names the settings that build read, each at its live value)
 	 * withholds only what its own build changes in the instruction texts, and
 	 * each changed instruction section (of the appended text, a context file,
-	 * the skills list) reaches the model as an instruction-section notice at
-	 * the first request's tail ({@link missingContextNotices}): the change is
-	 * told in full ({@link WithheldChange.toldInFull}), so no age releases it,
+	 * the skills list, a rules block) reaches the model as an
+	 * instruction-section notice at the first request's tail
+	 * ({@link missingContextNotices}): the change is told in full
+	 * ({@link WithheldChange.toldInFull}), so no age releases it,
 	 * and the stored prompt is kept until a lapse, a compaction, a change of
 	 * the model or a move to another transcript, a later restart's included
 	 * (its hold record carries the mark), through a prompt rebuild that
@@ -4142,17 +4508,19 @@ export class SessionTools {
 
 	/**
 	 * Records `build`, which read `settingsRead`, a render of this process's own build that leaves the base its bytes
-	 * (it has them, a held roster keeps them, or it differs from the kept restored transcript prompt in told instruction
-	 * sections alone, {@link #prepareBaseSystemPrompt}), as the live build the base keeps its bytes in place of
+	 * (it has them, a held roster keeps them, or it differs from the base in told instruction sections alone,
+	 * {@link #prepareBaseSystemPrompt}), as the live build the base keeps its bytes in place of
 	 * ({@link #liveBuild}), so the instruction texts are told as the render gives them: the build the kept restored
-	 * transcript prompt stands in for ({@link #baseStandIn}), or, after a release that kept the stored bytes, the build
-	 * that release saved ({@link #releasedBuild}), which a render of the base's own bytes ends.
+	 * transcript prompt stands in for ({@link #baseStandIn}), or, while no restored transcript prompt is kept or after a
+	 * release that kept the stored bytes, the build beside the base ({@link #releasedBuild}), which a render of the base's
+	 * own bytes ends.
 	 */
 	#recordOwnBuild(build: string[], settingsRead: ReadonlyMap<AnySetting, unknown> | undefined): void {
 		const base = this.#baseSystemPrompt;
-		if (this.#keptRestoredPrompt() && this.#baseStandIn?.base === base) {
+		const restored = this.#keptRestoredPrompt();
+		if (restored && this.#baseStandIn?.base === base) {
 			this.#baseStandIn = { base, build, settingsRead: settingsRead ?? NO_SETTINGS };
-		} else if (this.#releasedBuild?.base === base) {
+		} else if (!restored || this.#releasedBuild?.base === base) {
 			this.#releasedBuild = sameItems(build, base) ? undefined : { base, build };
 		}
 	}
@@ -4167,9 +4535,9 @@ export class SessionTools {
 
 	/**
 	 * Whether the base keeps bytes for the cached prefix that a lapse of the prompt cache entry gives up (a compaction,
-	 * another model included): it withholds a change ({@link withholdsPromptChange}), or a release kept the stored bytes
-	 * in place of this process's own build ({@link #releasedBuild}). The first request after such a lapse rebuilds it
-	 * from the live state ({@link replaceRestoredPromptIfDue}).
+	 * another model included): it withholds a change ({@link withholdsPromptChange}), or it keeps its bytes in place of
+	 * this process's own build after a release or a rebuild on a bound prompt ({@link #releasedBuild}). The first
+	 * request after such a lapse rebuilds it from the live state ({@link replaceRestoredPromptIfDue}).
 	 */
 	get keepsStoredPromptBytes(): boolean {
 		if (isAppendOnlyModel(this.#host.model())) return false;
@@ -4311,7 +4679,7 @@ export class SessionTools {
 		});
 	}
 
-	/** Whether the base is the stored bytes a release kept in place of this process's own build ({@link #releasedBuild}). */
+	/** Whether the base keeps its bytes in place of this process's own build ({@link #releasedBuild}). */
 	#keepsReleasedBuild(): boolean {
 		return this.#releasedBuild?.base === this.#baseSystemPrompt;
 	}
@@ -4320,15 +4688,20 @@ export class SessionTools {
 	 * The session moved to another transcript (`/new`, `/clear`, a switch to another session). A restored transcript
 	 * prompt was kept for the restored transcript's cache entry, which the next request does not read: it stops
 	 * standing in for this process's own build, so the rebuild that follows the move commits that build, and is due
-	 * at the next request should that rebuild fail. What the left transcript's last request declared stays with it:
-	 * the new transcript's record says what its own last request declared ({@link #transcriptDeclarations}).
+	 * at the next request should that rebuild fail. So does a Model line a retry-fallback hop kept for the left
+	 * transcript's cache entry ({@link promptModelString}): the rebuild names the model the requests go to. What the left
+	 * transcript's last request declared stays with it: the new transcript's record says what its own last request
+	 * declared ({@link #transcriptDeclarations}), and a withdrawn tool that declaration keeps goes out as the new
+	 * transcript stores it ({@link #restoreSentToolDefinitions}).
 	 */
 	leaveRestoredTranscript(): void {
 		this.#restoredTranscript = undefined;
 		this.#basePromptRestored = false;
+		this.#keptModelLine = undefined;
 		// The left transcript's hold records stay as they are in its session file.
 		this.#spentHold = undefined;
 		this.#sentDeclarations = undefined;
+		this.#restoreSentToolDefinitions();
 		const restored = this.#restoredPrompt;
 		if (!restored) return;
 		restored.due = true;
@@ -4372,9 +4745,10 @@ export class SessionTools {
 	/** Drops retained transcript references when the session is disposed. */
 	releaseRestoredTranscript(): void {
 		this.#restoredTranscript = undefined;
-		this.#recordedDigestScan = undefined;
-		this.#recordedToolsDigestScan = undefined;
-		this.#storedPromptScan = undefined;
+		this.#recordedDigestScans = new WeakMap();
+		this.#recordedToolsDigestScans = new WeakMap();
+		this.#storedPromptScans = new WeakMap();
+		this.#storedToolDefinitionsScans = new WeakMap();
 		this.appendOnlyPrompt.clear();
 	}
 
@@ -4458,19 +4832,23 @@ export class SessionTools {
 
 	/**
 	 * What `systemPrompt`, a request's, tells the model of: the roster and `xd://` devices the base prompt lists
-	 * ({@link #basePromptListing}). A turn override that still contains the restored base lists what that base
-	 * listed. A replacement override otherwise stands in for the session's startup prompt ({@link #startupListing}),
-	 * and each change since reaches the model as a notice (issue #7139).
+	 * ({@link #basePromptListing}). A turn override that still contains the base its hook was given lists what that
+	 * base lists where the base keeps other bytes than this process's live tools would render: the restored transcript
+	 * prompt it keeps, the bytes a release kept, or a bound prompt that holds a tool change out
+	 * ({@link #promptRosterHeld}), such as the `write` plan-yolo turns on, which the startup listing may already name.
+	 * A replacement override otherwise stands in for the session's startup prompt ({@link #startupListing}), and each
+	 * change since reaches the model as a notice (issue #7139).
 	 */
-	#promptListing(systemPrompt: readonly string[]): PromptListing {
+	#promptListing(systemPrompt: readonly string[], overrideBase?: readonly string[]): PromptListing {
 		const override = this.#lastTurnSystemPromptOverride;
 		const base = this.#baseSystemPrompt;
-		if (systemPrompt !== base && systemPrompt === override?.prompt) {
-			const containsRestoredBase =
-				(this.#keptRestoredPrompt() !== undefined || this.#keepsReleasedBuild()) &&
-				sameItems(override.base, base) &&
+		const overridden = overrideBase ?? (systemPrompt === override?.prompt ? override.base : undefined);
+		if (systemPrompt !== base && overridden) {
+			const containsKeptBase =
+				(this.#promptRosterHeld || this.#keptRestoredPrompt() !== undefined || this.#keepsReleasedBuild()) &&
+				sameItems(overridden, base) &&
 				blockRunIndex(systemPrompt, base) >= 0;
-			if (!containsRestoredBase) return this.#startupListing;
+			if (!containsKeptBase) return this.#startupListing;
 		}
 		return this.#basePromptListing;
 	}
@@ -4490,9 +4868,10 @@ export class SessionTools {
 	takeToolRosterNotice(
 		messages: readonly AgentMessage[] = this.#host.agent.state.messages,
 		systemPrompt: readonly string[] = this.#host.agent.state.systemPrompt,
+		overrideBase?: readonly string[],
 	): CustomMessage<ToolRosterNoticeDetails> | undefined {
 		if (!this.#rebuildSystemPrompt) return undefined;
-		const known = new Set(this.#promptListing(systemPrompt).toolNames);
+		const known = new Set(this.#promptListing(systemPrompt, overrideBase).toolNames);
 		for (const message of messages) {
 			if (message.role !== "custom" || message.customType !== TOOL_ROSTER_NOTICE_MESSAGE_TYPE) continue;
 			applyNameNotice(known, message.details);
@@ -4529,12 +4908,21 @@ export class SessionTools {
 		byType: CustomMessagesByType,
 		systemPrompt: readonly string[],
 		enabledToolNames: readonly string[],
+		overrideBase?: readonly string[],
 	): AgentMessage[] {
 		return [
 			this.#xdevMountNoticeDeferred
 				? undefined
-				: this.#xdevMountNotice(customMessagesOf(byType, XDEV_MOUNT_NOTICE_MESSAGE_TYPE), systemPrompt),
-			this.takeToolRosterNotice(customMessagesOf(byType, TOOL_ROSTER_NOTICE_MESSAGE_TYPE), systemPrompt),
+				: this.#xdevMountNotice(
+						customMessagesOf(byType, XDEV_MOUNT_NOTICE_MESSAGE_TYPE),
+						systemPrompt,
+						overrideBase,
+					),
+			this.takeToolRosterNotice(
+				customMessagesOf(byType, TOOL_ROSTER_NOTICE_MESSAGE_TYPE),
+				systemPrompt,
+				overrideBase,
+			),
 			...(isAppendOnlyModel(this.#host.model())
 				? []
 				: this.#instructionSectionNotices(customMessagesOf(byType, INSTRUCTION_SECTION_NOTICE_MESSAGE_TYPE))),
@@ -4543,13 +4931,13 @@ export class SessionTools {
 	}
 
 	/**
-	 * This process's live build of the base prompt where the base keeps other bytes in place of it: the build a release
-	 * kept the stored bytes in place of ({@link #releasedBuild}); in a `/tan` clone whose base has the bytes of its
-	 * parent's, the parent's live build ({@link SessionToolsOptions.livePromptBuild}), since the clone's fixed prompt is a
-	 * copy of what the parent sends; while the restored transcript prompt is kept, the build it stands in for
-	 * ({@link #baseStandIn}, which a rebuild that renders this process's own build moves to its render, and one that
-	 * renders the base's bytes again records, {@link #recordOwnBuild}). Undefined where the base is this process's own
-	 * build.
+	 * This process's live build of the base prompt where the base keeps other bytes in place of it: the build a release,
+	 * or a rebuild on a bound prompt, kept the base's bytes in place of ({@link #releasedBuild}); in a `/tan` clone
+	 * whose base has the bytes of its parent's, the parent's live build ({@link SessionToolsOptions.livePromptBuild}),
+	 * since the clone's fixed prompt is a copy of what the parent sends; while the restored transcript prompt is kept,
+	 * the build it stands in for ({@link #baseStandIn}, which a rebuild that renders this process's own build moves to
+	 * its render, and one that renders the base's bytes again records, {@link #recordOwnBuild}). Undefined where the
+	 * base is this process's own build.
 	 */
 	#liveBuild(): readonly string[] | undefined {
 		const base = this.#baseSystemPrompt;
@@ -4596,14 +4984,14 @@ export class SessionTools {
 
 	/**
 	 * The instruction-section notices a request lacks, given those its context holds (`told`). For each instruction
-	 * section (a section of the appended text, a context file, the `<skills>` list), the model was last told its text in
-	 * the system prompt the request sends, overlaid by the newest notice of that section in the context, of that
-	 * prompt's digest (a request leaves out the others, {@link withoutReleasedSectionNotices}). Where that differs from
-	 * the section's live text ({@link #liveSections}, else the base's own), one notice gives the live text (`changed`,
-	 * `added`, `removed`), or tells the section `reverted` where the live text is the prompt's own; where it is the same,
-	 * none. Only that state counts: no release (its bytes kept or not), rebuild, set back, restart, `/tree` move or
-	 * `/tan` clone (which reads its parent's live build) leaves a mark the rule reads, and each request gets the notices
-	 * its context lacks, at the tail, which keeps the prefix.
+	 * section (a section of the appended text, a context file, the `<skills>` list, a rules block), the model was last
+	 * told its text in the system prompt the request sends, overlaid by the newest notice of that section in the
+	 * context, of that prompt's digest (a request leaves out the others, {@link withoutReleasedSectionNotices}). Where
+	 * that differs from the section's live text ({@link #liveSections}, else the base's own), one notice gives the live
+	 * text (`changed`, `added`, `removed`), or tells the section `reverted` where the live text is the prompt's own;
+	 * where it is the same, none. Only that state counts: no release (its bytes kept or not), rebuild, set back,
+	 * restart, `/tree` move or `/tan` clone (which reads its parent's live build) leaves a mark the rule reads, and each
+	 * request gets the notices its context lacks, at the tail, which keeps the prefix.
 	 */
 	#instructionSectionNotices(told: readonly AgentMessage[]): CustomMessage<InstructionSectionNoticeDetails>[] {
 		const live = this.#liveSections();
@@ -4622,6 +5010,35 @@ export class SessionTools {
 			notices.push(instructionSectionNotice(digest, newest.details, "reverted", undefined));
 		}
 		return notices;
+	}
+
+	/**
+	 * The instruction-section notices a side request (`/btw`, handoff, remote compaction) lacks, given the messages in
+	 * its snapshot: the same live texts {@link #instructionSectionNotices} tells the main loop when the base keeps
+	 * other bytes in place of this process's own build. Empty on append-only models, which carry prompt changes on
+	 * their own path ({@link appendOnlyPrompt}).
+	 */
+	missingInstructionSectionNotices(messages: readonly AgentMessage[]): CustomMessage[] {
+		if (isAppendOnlyModel(this.#host.model())) return [];
+		const told: CustomMessage[] = [];
+		for (const message of messages) {
+			if (message.role === "custom" && message.customType === INSTRUCTION_SECTION_NOTICE_MESSAGE_TYPE) {
+				told.push(message);
+			}
+		}
+		return this.#instructionSectionNotices(told);
+	}
+
+	/**
+	 * Plain-text instruction-section notices a compaction request lacks, given the messages it summarizes: rendered
+	 * from {@link missingInstructionSectionNotices} for requests that carry extra instructions outside the message
+	 * prefix (Anthropic on-demand compaction, which must keep the summarized prefix byte-identical to what live
+	 * requests sent).
+	 */
+	missingInstructionSectionNoticeTexts(messages: readonly AgentMessage[]): string[] {
+		return this.missingInstructionSectionNotices(messages)
+			.map(notice => (typeof notice.content === "string" ? notice.content : ""))
+			.filter(text => text.length > 0);
 	}
 
 	/**
@@ -4773,6 +5190,12 @@ export class SessionTools {
 			this.#host.sessionAgents(),
 			messages,
 		);
+	}
+
+	/** A withdrawable input carries only the new aliases it can authorize. */
+	previewSessionAgentNotice(agents: readonly AgentDefinition[]): CustomMessage<AgentNoticeDetails> | undefined {
+		if (agents.length === 0) return undefined;
+		return this.#agentRosterNotice(SESSION_AGENT_NOTICE_TYPE, sessionAgentNoticePrompt, [], agents, []);
 	}
 
 	/**
@@ -4954,8 +5377,7 @@ export class SessionTools {
 
 	/**
 	 * Previews, for a prompt's pre-prompt context maintenance, the hidden `xd://` mount notice its request needs: the
-	 * only hidden notice that can carry substantial inline docs (up to XDEV_DOCS_TOTAL_BUDGET). Ends a deferral an
-	 * earlier prompt made ({@link takeXdevMountNotice}).
+	 * only hidden notice that can carry substantial inline docs (up to XDEV_DOCS_TOTAL_BUDGET).
 	 */
 	peekXdevMountNotice(): XdevMountNoticePreview {
 		this.#xdevMountNoticeDeferred = false;
@@ -4967,15 +5389,16 @@ export class SessionTools {
 	/**
 	 * The mount notice a prompt's request carries once its pre-prompt maintenance ran with `preview` in its estimate.
 	 * A hidden base rebuild can leave it byte-identical: the exact content was budgeted, so it goes out. Maintenance
-	 * that replaced the history (a compaction) made room for what the context it left lacks, so the notice is derived
-	 * from that context. If only removals remain and every one was previewed, the notice still fits the estimate:
-	 * a rebuilt catalog may no longer list a device, but a device announced in history still needs its removal.
-	 * Defer other changes, including new or changed device docs, until the next prompt budgets them.
+	 * that replaced the history (a compaction) made room for what the context it left lacks.
+	 * If only previewed removals remain, they still fit. Defer other changes, including new or changed device docs,
+	 * until the next prompt budgets them.
 	 */
 	takeXdevMountNotice(preview: XdevMountNoticePreview): CustomMessage<XdevMountNoticeDetails> | undefined {
 		const history = this.#host.agent.state.messages;
 		const notice = this.#xdevMountNotice(history, this.#host.agent.state.systemPrompt);
-		if (history !== preview.history || this.#xdevNoticeContentKey(notice) === preview.contentKey) return notice;
+		if (history !== preview.history || this.#xdevNoticeContentKey(notice) === preview.contentKey) {
+			return notice;
+		}
 		const estimatedRemovals = preview.notice?.details?.removed;
 		const details = notice?.details;
 		if (
@@ -5002,8 +5425,12 @@ export class SessionTools {
 	 * The `xd://` devices the model was told of in a request: the devices its `systemPrompt` lists
 	 * ({@link #promptListing}), then every mount notice in its `messages`, applied in order.
 	 */
-	#toldXdevNames(messages: readonly AgentMessage[], systemPrompt: readonly string[]): Set<string> {
-		const known = new Set(this.#promptListing(systemPrompt).xdevNames);
+	#toldXdevNames(
+		messages: readonly AgentMessage[],
+		systemPrompt: readonly string[],
+		overrideBase?: readonly string[],
+	): Set<string> {
+		const known = new Set(this.#promptListing(systemPrompt, overrideBase).xdevNames);
 		for (const message of messages) {
 			if (message.role !== "custom" || message.customType !== XDEV_MOUNT_NOTICE_MESSAGE_TYPE) continue;
 			if (applyNameNotice(known, message.details)) continue;
@@ -5052,10 +5479,11 @@ export class SessionTools {
 	#xdevMountNotice(
 		messages: readonly AgentMessage[],
 		systemPrompt: readonly string[],
+		overrideBase?: readonly string[],
 	): CustomMessage<XdevMountNoticeDetails> | undefined {
 		const xdev = this.#xdev;
 		if (!xdev) return undefined;
-		const known = this.#toldXdevNames(messages, systemPrompt);
+		const known = this.#toldXdevNames(messages, systemPrompt, overrideBase);
 		const mounted = xdev.mountedNames;
 		const addedNames = [...mounted].filter(name => !known.has(name));
 		const removedNames = [...known].filter(name => !mounted.has(name));
@@ -5388,7 +5816,16 @@ export class SessionTools {
 		resetCapabilities();
 		if (!this.#skillsReloadable) return;
 		const { discovered, skillsSettings } = await this.#discoverSkills();
-		this.#skills = discovered.skills;
+		// Discovery builds new skill objects on every pass. Keep the list when they equal its skills, in order:
+		// subagents spawned from it share the one frozen copy `spawnedSubagentSkills` keeps for this list, and a new
+		// list would give each later spawn, and each parked child it leaves, a copy of its own.
+		const skills = discovered.skills;
+		if (
+			skills.length !== this.#skills.length ||
+			!skills.every((skill, index) => Bun.deepEquals(skill, this.#skills[index], true))
+		) {
+			this.#skills = skills;
+		}
 		this.#skillWarnings = discovered.warnings;
 		this.#skillsSettings = skillsSettings;
 		if (this.#host.agentKind() === "main") {
@@ -5699,30 +6136,32 @@ export class SessionTools {
 	 *
 	 * @returns false when enabling was requested but this session cannot build the tool.
 	 */
-	reconcileThinkTool(): Promise<boolean> {
+	reconcileThinkTool(isCurrent?: () => boolean): Promise<boolean> {
 		return this.#setThinkToolActive(
 			cfgExternalThinking.get(this.#host.settings) && supportsExternalThinking(this.#host.model()),
+			isCurrent,
 		);
 	}
 
-	#setThinkToolActive(enabled: boolean): Promise<boolean> {
+	#setThinkToolActive(enabled: boolean, isCurrent?: () => boolean): Promise<boolean> {
 		return this.runToolRegistryMutation(async () => {
+			if (isCurrent?.() === false) return true;
 			const active = this.getEnabledToolNames();
-			if (!enabled) {
-				if (active.includes("think")) {
-					await this.#applyActiveToolsByName(active.filter(name => name !== "think"));
-				}
-				return true;
-			}
-			if (!this.#toolRegistry.has("think")) {
+			if (enabled && !this.#toolRegistry.has("think")) {
 				const tool = await this.#createThinkTool?.();
+				if (isCurrent?.() === false) return true;
 				if (tool?.name !== "think") return false;
 				const wrapped = this.#wrapRuntimeTool(tool);
 				this.#toolRegistry.set(wrapped.name, wrapped);
 				this.#builtInToolNames.add(wrapped.name);
 			}
-			if (!active.includes("think")) {
-				await this.#applyActiveToolsByName([...active, "think"]);
+			if (enabled !== active.includes("think")) {
+				await this.#applyToolSet(
+					enabled ? [...active, "think"] : active.filter(name => name !== "think"),
+					false,
+					undefined,
+					isCurrent,
+				);
 			}
 			return true;
 		});
@@ -5806,12 +6245,16 @@ export class SessionTools {
 	 * renders the build the base stands in for again, {@link #baseStandIn})
 	 * keeps the base and the hold, and so does one whose render differs from
 	 * the kept restored transcript prompt in instruction sections alone while
-	 * that prompt's change is told in full: the render is the build the
-	 * instruction-section notices tell from then on (a skill an extension's
-	 * startup `resources_discover` adds, {@link #prepareBaseSystemPrompt}).
+	 * that prompt's change is told in full, or from a bound prompt that
+	 * withholds no change (a context file edited in the middle of the
+	 * session): the render is the build the instruction-section notices tell
+	 * from then on (a skill an extension's startup `resources_discover` adds,
+	 * {@link #prepareBaseSystemPrompt}), and a bound prompt's goes out at the
+	 * first request after a lapse of the cache entry, a compaction's included.
 	 */
 	refreshBaseSystemPrompt(commitIf?: () => boolean, options?: BasePromptRebuildOptions): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
+			if (commitIf?.() === false) return;
 			const settingsChange = options?.settingsChange;
 			if (settingsChange && this.#holdsSettings && !this.#heldSettingsRebuild && this.#keptRestoredPrompt()) {
 				if (this.#settleKeptRestoredPrompt(await this.#prepareBaseSystemPrompt(commitIf))) return;
@@ -5827,10 +6270,20 @@ export class SessionTools {
 				return;
 			}
 			const base = this.#baseSystemPrompt;
-			let prepared = await this.#prepareBaseSystemPrompt(undefined, { keepsToldSections: true });
-			if (this.#heldSettingsRebuild && prepared && !sameItems(prepared.systemPrompt, base)) {
-				await this.#absorbHeldSettingsRebuild();
-				prepared = await this.#prepareBaseSystemPrompt();
+			const preserveHeldSettings = options?.preserveHeldSettings;
+			let prepared = await this.#prepareBaseSystemPrompt(commitIf, {
+				keepsToldSections: true,
+				preserveHeldSettings,
+			});
+			if (commitIf?.() === false) return;
+			if (
+				!preserveHeldSettings &&
+				this.#heldSettingsRebuild &&
+				prepared &&
+				!sameItems(prepared.systemPrompt, base)
+			) {
+				await this.#absorbHeldSettingsRebuild(commitIf);
+				prepared = await this.#prepareBaseSystemPrompt(commitIf);
 			}
 			if (commitIf && !commitIf()) return;
 			prepared?.commit?.();
@@ -6356,21 +6809,28 @@ export class SessionTools {
 	}
 
 	/** Runs a held settings rebuild: the live settings, tool set and skills go into the prompt. */
-	async #absorbHeldSettingsRebuild(): Promise<void> {
+	async #absorbHeldSettingsRebuild(isCurrent?: () => boolean): Promise<void> {
 		const held = this.#heldSettingsRebuild;
-		if (!held) return;
+		if (!held || isCurrent?.() === false) return;
+		const toolNames = held.reconcile ? [...this.#enabledAfterHold(held)] : undefined;
 		// The rebuild commits the live state, whatever the base stood in for.
+		const standIn = this.#baseStandIn;
 		this.#baseStandIn = undefined;
-		if (held.reconcile) {
-			// The forced apply ends the hold and activates the tools it enables.
-			const toolNames = [...this.#enabledAfterHold(held)];
-			await this.#runReleasingHold(held, () => this.#applyToolSet(toolNames, true));
-			return;
+		try {
+			await this.#runReleasingHold(held, async () => {
+				if (toolNames) {
+					// The forced apply ends the hold and activates the tools it enables.
+					await this.#applyToolSet(toolNames, true, undefined, isCurrent);
+				} else {
+					const prepared = await this.#prepareBaseSystemPrompt(isCurrent);
+					prepared?.commit?.();
+				}
+				if (isCurrent?.() === false) throw new DOMException("Model selection superseded", "AbortError");
+			});
+		} catch (error) {
+			if (isCurrent?.() !== false) throw error;
+			this.#baseStandIn ??= standIn;
 		}
-		await this.#runReleasingHold(held, async () => {
-			const prepared = await this.#prepareBaseSystemPrompt();
-			prepared?.commit?.();
-		});
 	}
 
 	/**
@@ -6724,11 +7184,18 @@ export class SessionTools {
 	 * ({@link WithheldChange.toldInFull}), a render that differs from the base in the texts of instruction sections
 	 * alone ({@link differsInSectionsAlone}) keeps the base: the commit records the render as this process's own build
 	 * ({@link #recordOwnBuild}), whose changed sections the instruction-section notices tell, as they tell the build the
-	 * restore kept the stored prompt in place of. A render that differs anywhere else commits as without it.
+	 * restore kept the stored prompt in place of. So does such a render on a bound prompt that withholds no change (a
+	 * context file edited in the middle of the session): the prompt the requests sent stays the base, the render is the
+	 * build beside it ({@link #releasedBuild}), and the first request after a lapse of the cache entry, a compaction's
+	 * included, sends the render ({@link replaceRestoredPromptIfDue}). A render that differs anywhere else commits as
+	 * without it.
 	 */
 	async #prepareBaseSystemPrompt(
 		isCurrent?: () => boolean,
-		{ keepsToldSections = false }: { keepsToldSections?: boolean } = {},
+		{
+			keepsToldSections = false,
+			preserveHeldSettings = false,
+		}: { keepsToldSections?: boolean; preserveHeldSettings?: boolean } = {},
 	): Promise<SystemPromptPreparation | undefined> {
 		if (this.#host.isDisposed() || !this.#rebuildSystemPrompt || isCurrent?.() === false) return;
 		// Local alias: closures below cannot observe the field narrowing.
@@ -6736,9 +7203,13 @@ export class SessionTools {
 		const activeToolNames = this.getActiveToolNames();
 		this.#setActiveToolNames?.(activeToolNames);
 		const previousBaseSystemPrompt = this.#baseSystemPrompt;
+		// A kept transcript prompt and its hold share the identity of the base.
+		// Leave both in place until the model selection is accepted.
+		if (preserveHeldSettings && this.#keptRestoredPrompt()) return;
+		const held = preserveHeldSettings ? this.#heldSettingsRebuild : undefined;
 		const heldRoster =
 			this.#promptRosterHeld && this.#implicitRebuildBinding() !== "free" ? this.#basePromptRoster : undefined;
-		if (heldRoster) {
+		if (heldRoster && !held) {
 			const kept = await this.#prepareHeldRosterPrompt(heldRoster, rebuildSystemPrompt, isCurrent);
 			if (kept) return kept;
 		}
@@ -6750,9 +7221,24 @@ export class SessionTools {
 		// scope frame (not a rollback write) guarantees no clobbering of a newer
 		// winner. Under a held settings rebuild the render lists what that rebuild
 		// lists, so it is the build that rebuild commits ({@link #basePromptListed}).
-		const listed = this.#basePromptListed();
+		const listed: ListedPromptRoster = held
+			? (this.#basePromptRoster ?? { toolNames: activeToolNames, tools: this.#toolRegistry, xdev: this.#xdev })
+			: this.#basePromptListed();
 		const candidate = this.#derivePromptSurface(listed.skills);
-		const built = await this.#renderBasePrompt(rebuildSystemPrompt, listed, candidate);
+		// Re-render if the serving route changed while the async build was in flight. The commit records the model
+		// the committed render started on ({@link #recordPromptModel}): a switch after the last check, before the
+		// commit, leaves the record naming the model the prompt was rendered for, and the switch's sync rebuilds.
+		let renderModel = this.#host.model();
+		let renderModelKey = this.#promptModelKeyFor(renderModel);
+		let built = await this.#renderBasePrompt(rebuildSystemPrompt, listed, candidate, held?.before);
+		for (let retries = 0; retries < 2; retries++) {
+			const liveModel = this.#host.model();
+			const liveModelKey = this.#promptModelKeyFor(liveModel);
+			if (liveModelKey === renderModelKey || this.#host.isDisposed() || isCurrent?.() === false) break;
+			renderModel = liveModel;
+			renderModelKey = liveModelKey;
+			built = await this.#renderBasePrompt(rebuildSystemPrompt, listed, candidate, held?.before);
+		}
 		// A rebuild that renders the build the base stands in for again changes nothing of its own: the base keeps
 		// its bytes. Under a held settings rebuild the tool definitions keep theirs too; otherwise they follow this
 		// process's state, as its own build's would, but for `eval`'s tool names while the base is the kept restored
@@ -6766,7 +7252,7 @@ export class SessionTools {
 						commit: () => !this.#host.isDisposed() && isCurrent?.() !== false,
 					};
 				}
-				return this.#keptBasePreparation(previousBaseSystemPrompt, candidate, isCurrent);
+				return this.#keptBasePreparation(previousBaseSystemPrompt, candidate, renderModel, isCurrent);
 			}
 			if (
 				keepsToldSections &&
@@ -6775,8 +7261,18 @@ export class SessionTools {
 				!sameItems(built.systemPrompt, previousBaseSystemPrompt) &&
 				differsInSectionsAlone(previousBaseSystemPrompt, built.systemPrompt)
 			) {
-				return this.#keptBasePreparation(previousBaseSystemPrompt, candidate, isCurrent, built);
+				return this.#keptBasePreparation(previousBaseSystemPrompt, candidate, renderModel, isCurrent, built);
 			}
+		}
+		if (
+			keepsToldSections &&
+			this.#promptBound &&
+			!isAppendOnlyModel(this.#host.model()) &&
+			!this.withholdsPromptChange &&
+			!sameItems(built.systemPrompt, previousBaseSystemPrompt) &&
+			differsInSectionsAlone(previousBaseSystemPrompt, built.systemPrompt)
+		) {
+			return this.#keptBasePreparation(previousBaseSystemPrompt, candidate, renderModel, isCurrent, built);
 		}
 		const promptTools = activeToolNames
 			.map(name => this.#toolRegistry.get(name))
@@ -6800,8 +7296,13 @@ export class SessionTools {
 				// snapshot, so only carry the prompt forward.
 				if (this.#baseSystemPrompt !== previousBaseSystemPrompt) return true;
 				this.#baseSystemPrompt = this.#committedBase(built.systemPrompt, built.settingsRead);
-				this.#promptSettingsRead = built.settingsRead ?? NO_SETTINGS;
-				this.#promptUnreadChanges = NO_SETTINGS;
+				if (held && standIn?.base === previousBaseSystemPrompt) {
+					this.#baseStandIn = { ...standIn, base: this.#baseSystemPrompt };
+				}
+				if (!held) {
+					this.#promptSettingsRead = built.settingsRead ?? NO_SETTINGS;
+					this.#promptUnreadChanges = NO_SETTINGS;
+				}
 				this.#promptSurface = this.#committedSurface(candidate);
 				this.#host.clearMemoryPromotionSnapshot();
 				if (!sameItems(previousBaseSystemPrompt, this.#baseSystemPrompt)) {
@@ -6809,10 +7310,9 @@ export class SessionTools {
 				}
 				this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
 				invalidateToolSchemaMetadata(this.#host.agent.state.tools);
-				this.#promptModelKey = this.#currentPromptModelKey();
-				this.#promptInlineDescriptors = this.#currentInlineDescriptors();
+				this.#recordPromptModel(renderModel);
 				this.#lastAppliedToolSignature = signature;
-				this.#recordBasePromptListing(activeToolNames, built.xdevCatalogNames);
+				if (!held) this.#recordBasePromptListing(activeToolNames, built.xdevCatalogNames);
 				return true;
 			},
 		};
@@ -6837,21 +7337,23 @@ export class SessionTools {
 			...this.#derivePromptSurface(),
 			evalToolNames: this.#promptSurface.evalToolNames,
 		};
+		const renderModel = this.#host.model();
 		const built = await this.#renderBasePrompt(rebuildSystemPrompt, roster, candidate);
 		if (!sameItems(built.systemPrompt, previousBaseSystemPrompt)) return undefined;
-		return this.#keptBasePreparation(previousBaseSystemPrompt, candidate, isCurrent, built);
+		return this.#keptBasePreparation(previousBaseSystemPrompt, candidate, renderModel, isCurrent, built);
 	}
 
 	/**
 	 * A rebuild that keeps `base`, the base prompt it was prepared against: the commit publishes `candidate`, the
-	 * surface the tool definitions render from, and what a commit records beside it, and leaves the base's bytes. With
-	 * `render`, a render of this process's own build that leaves the base its bytes (it has them, or differs from the
-	 * base in told instruction sections alone), the commit records it as that build
-	 * ({@link #recordOwnBuild}).
+	 * surface the tool definitions render from, and what a commit records beside it, `renderModel` (the model the
+	 * render started on) included, and leaves the base's bytes. With `render`, a render of this process's own build
+	 * that leaves the base its bytes (it has them, or differs from the base in told instruction sections alone), the
+	 * commit records it as that build ({@link #recordOwnBuild}).
 	 */
 	#keptBasePreparation(
 		base: string[],
 		candidate: PromptSurface,
+		renderModel: Model | undefined,
 		isCurrent: (() => boolean) | undefined,
 		render?: { systemPrompt: string[]; settingsRead?: ReadonlyMap<AnySetting, unknown> },
 	): SystemPromptPreparation {
@@ -6865,8 +7367,7 @@ export class SessionTools {
 				this.#host.clearMemoryPromotionSnapshot();
 				this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
 				invalidateToolSchemaMetadata(this.#host.agent.state.tools);
-				this.#promptModelKey = this.#currentPromptModelKey();
-				this.#promptInlineDescriptors = this.#currentInlineDescriptors();
+				this.#recordPromptModel(renderModel);
 				return true;
 			},
 		};
@@ -6877,14 +7378,21 @@ export class SessionTools {
 		promptText: string,
 		isCurrent: () => boolean,
 		signal?: AbortSignal,
+		staged = false,
 	): Promise<SystemPromptPreparation> {
 		const backend = await resolveMemoryBackend(this.#host.settings);
 		if (!isCurrent() || !backend.beforeAgentStartPrompt) return { systemPrompt: this.#baseSystemPrompt };
 
 		try {
-			const memory = await backend.beforeAgentStartPrompt(this.#host.memoryBackendSession(), promptText, signal);
+			const memory = await backend.beforeAgentStartPrompt(
+				this.#host.memoryBackendSession(),
+				promptText,
+				signal,
+				staged,
+			);
 			if (!isCurrent()) return { systemPrompt: this.#baseSystemPrompt };
 			const injected = memory?.context;
+			if (staged && memory) return this.#stageMemoryRecall(memory, isCurrent, backend.id);
 			// No recall this turn, or one that found nothing: the base prompt stays as it is. A recall the conversation
 			// carries as a hidden message stays its recall unless the backend adopted an empty one in its place.
 			if (!memory || !injected) {
@@ -6990,22 +7498,72 @@ export class SessionTools {
 		}
 	}
 
+	#stageMemoryRecall(
+		memory: MemoryPromptPreparation,
+		isCurrent: () => boolean,
+		backendId: string,
+	): SystemPromptPreparation {
+		const base = this.#baseSystemPrompt;
+		const wasBound = this.#promptBound;
+		const injected = memory.context;
+		const hidden =
+			!!injected &&
+			(memory.reused
+				? findDeliveredRecall(this.#host.sessionManager.getBranchView(), () => this.#host.memoryRecallScope()) !==
+					undefined
+				: wasBound);
+		// A speculative recall cannot release a held tool/settings rebuild. The independent
+		// before-model hook still releases due holds.
+		const keepRestored = !!(injected && memory.reused && this.#keptRestoredPrompt());
+		const systemPrompt = injected && !hidden && !keepRestored ? appendRecallBlock(base, injected) : base;
+		const changes = this.#memoryRecallChanges(memory);
+		const ownsRecall = () => isCurrent() && memory.canCommit?.() !== false;
+		const canCommit = () => ownsRecall() && (!injected || memory.reused === true || wasBound === this.#promptBound);
+		return {
+			systemPrompt,
+			sourceBase: base,
+			memoryNotice: memory.notice,
+			recall: { hiddenRecall: hidden ? injected : undefined, recallChanges: changes },
+			rerender: () => (ownsRecall() ? this.#stageMemoryRecall(memory, isCurrent, backendId) : undefined),
+			canCommit,
+			commit: () => {
+				if (!canCommit() || !memory.commit()) return false;
+				this.#host.adoptMemoryRecall(injected ? { text: injected, hidden } : undefined, changes);
+				if (systemPrompt !== base) {
+					this.#host.captureMemoryPromotionSnapshot(this.#baseSystemPrompt);
+					this.#baseSystemPrompt = systemPrompt;
+					this.#applyAgentSystemPrompt(systemPrompt);
+				}
+				if (keepRestored && !hidden) {
+					void this.refreshBaseSystemPrompt(isCurrent, { joinsHeldChange: true }).catch(error => {
+						logger.debug("Prompt rebuild after a reused recall failed", {
+							backend: backendId,
+							error: String(error),
+						});
+					});
+				}
+				return true;
+			},
+		};
+	}
+
 	/**
 	 * Records what the recall the backend just adopted leaves the conversation carrying: `recall`, as a hidden message
 	 * or as the system prompt's own last block (undefined when it found nothing), and a reused recall's change
 	 * reports, the branch's and the one this turn delivers. A fresh recall carries none.
 	 */
 	#adoptMemoryRecall(memory: MemoryPromptPreparation, recall: ConversationRecall | undefined): void {
-		if (!memory.reused) {
-			this.#host.adoptMemoryRecall(recall, []);
-			return;
-		}
+		this.#host.adoptMemoryRecall(recall, this.#memoryRecallChanges(memory));
+	}
+
+	#memoryRecallChanges(memory: MemoryPromptPreparation): RecallChangesReport[] {
+		if (!memory.reused) return [];
 		const changes = findDeliveredRecallChanges(this.#host.sessionManager.getBranchView(), () =>
 			this.#host.memoryRecallScope(),
 		);
 		const notice = memory.notice;
 		if (notice && !changes.some(report => report.content === notice.content)) changes.push(notice);
-		this.#host.adoptMemoryRecall(recall, changes);
+		return changes;
 	}
 
 	/**

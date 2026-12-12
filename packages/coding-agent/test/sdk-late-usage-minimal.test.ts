@@ -162,7 +162,9 @@ describe("SDK delayed quota error after a provider switch", () => {
 		const prompting = session.prompt("hello");
 		try {
 			await secondStarted.promise;
-			session.agent.setModel(selectedModel);
+			// A person's switch writes the session's requested model; the agent's model is the route the router
+			// chose for the run in flight, and the next run's route follows the requested model.
+			await session.setModel(selectedModel);
 		} finally {
 			release.resolve();
 		}

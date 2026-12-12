@@ -3,7 +3,7 @@ import * as path from "node:path";
 import type { AgentIdentity } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { type ConfiguredThinkingLevel, modelSupportsEffortCeiling } from "@oh-my-pi/pi-tui/thinking";
-import { logger, prompt } from "@oh-my-pi/pi-utils";
+import { logger, normalizePathForComparison, prompt } from "@oh-my-pi/pi-utils";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { MAIN_AGENT_RULE_NAME, SUB_AGENT_RULE_NAME } from "../capability/rule";
 import type { ModelRegistry } from "../config/model-registry";
@@ -112,6 +112,8 @@ export interface PersistedSubagentReviveContext {
 	settings: Settings;
 	/** LSP policy of the top-level session; revived subagents inherit it rather than defaulting on. */
 	enableLsp: boolean;
+	/** The top-level session was explicitly resumed in the launch directory. */
+	resumeInCwd?: boolean;
 	/**
 	 * Shared event bus feeding RPC/collab subagent subscriptions. Passed through
 	 * to the wake-turn monitor so an IRC send to a cold-revived subagent emits
@@ -246,8 +248,10 @@ export interface PersistedReviveSpec {
 	readonly parentId: string | undefined;
 	readonly sessionFile: string;
 	readonly storage?: SessionStorage;
-	/** The cwd its file's header holds, as the factory read it: where its tools run. */
+	/** The cwd its file's header holds, as the factory read it. */
 	readonly storedCwd: string;
+	/** The live tool directory for a child that shares the explicitly resumed root's recorded cwd. */
+	readonly resumeCwd?: string;
 	/** Depth derived from the persisted parent chain (drives capability gating). */
 	readonly taskDepth: number;
 	/** The consulted source of a persisted seance session. */
@@ -346,6 +350,7 @@ export function createPersistedSubagentReviverFactory(
 	ctx: PersistedSubagentReviveContext,
 ): PersistedSubagentReviverFactory {
 	const registry = AgentRegistry.global();
+	const resumedSessionFile = ctx.resumeInCwd ? ctx.session.sessionManager.getSessionFile() : undefined;
 	// ACP hosts several concurrent top-level sessions in one process, so it
 	// never installs one process-global `PersistedSubagentReviverFactory`
 	// (see main.ts's non-ACP bootstrap comment) — a cold-revived subagent's
@@ -418,6 +423,18 @@ export function createPersistedSubagentReviverFactory(
 		}
 		return async expectedRef => {
 			// Live state is read per revive, so a later `/new`, cwd move or registry change is followed.
+			const manager = ctx.session.sessionManager;
+			const recordedCwd =
+				resumedSessionFile && !restoredSeance && manager.getSessionFile() === resumedSessionFile
+					? manager.getRecordedCwd()
+					: undefined;
+			const launchCwd = manager.getCwd();
+			const resumeCwd =
+				recordedCwd &&
+				normalizePathForComparison(peek.cwd) === normalizePathForComparison(recordedCwd) &&
+				normalizePathForComparison(launchCwd) !== normalizePathForComparison(peek.cwd)
+					? launchCwd
+					: undefined;
 			const target: ColdReviveTarget = {
 				id: ref.id,
 				displayName: ref.displayName,
@@ -425,6 +442,7 @@ export function createPersistedSubagentReviverFactory(
 				sessionFile,
 				storage,
 				storedCwd: peek.cwd,
+				resumeCwd,
 				taskDepth,
 				restoredSeance,
 				root: ctx.session,
@@ -477,7 +495,7 @@ export async function prepareColdRevive(
 		parts.liveInputs,
 		target.hostMcp,
 		// A seance consult takes the seance isolation, whatever directory its source ran in.
-		target.restoredSeance ? undefined : target.storedCwd,
+		target.restoredSeance ? undefined : (target.resumeCwd ?? target.storedCwd),
 	);
 	const settingsParent = coldReviveSettingsParent(target, parts, live);
 	const modelRegistry = live.modelRegistry;
@@ -1105,6 +1123,13 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			`Cannot revive subagent "${spec.id}": session file "${spec.sessionFile}" has no persisted session contract. The agent was not revived.`,
 		);
 	}
+	if (spec.resumeCwd !== undefined) {
+		if (normalizePathForComparison(reopened.getCwd()) !== normalizePathForComparison(spec.storedCwd)) {
+			await reopened.close();
+			throw new Error(`Cannot revive subagent "${spec.id}": its recorded directory changed during revival.`);
+		}
+		reopened.setCwdWithoutRelocation(spec.resumeCwd);
+	}
 	// Where the subagent's tools run, as the reopened manager reads it: the build and the tools share one directory.
 	const cwd = reopened.getCwd();
 	// The settings overlay as the main thread checked it, once per revive; the other parts as the record holds them.
@@ -1126,6 +1151,9 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		parentArtifactManager: restoredSeance ? undefined : prepared.live.parentArtifactManager,
 		// The output files go to the parent's artifacts directory, so the root session's secrets mask them.
 		storeMaskCwd: spec.settings.getCwd(),
+		// A revived agent joins the root session's tree its record names (a restored agent's, or one spawned before
+		// a `/new`), else the live root's, and so do its spawns.
+		rootSessionId: expectedRef.history?.rootSessionId ?? spec.root.sessionManager.getSessionId(),
 		seance: restoredSeance ? {} : undefined,
 	};
 	const model = await coldReviveModel(spec, init, { spec: spawnSpec, live, sessionManager: reopened });
@@ -1309,8 +1337,6 @@ function coldReviveSpawnSpec(
 				? subagentRetryFallbackRole(id)
 				: undefined,
 		prewalk: parts.prewalk,
-		// The constructor records it for the revived session; a record with no spec holds none.
-		startupFallback: parts.startupFallback,
 		settings: parts.settings ?? legacySubagentSettings(id, init, settingsParent),
 		tools,
 		// A host that keeps MCP per top-level session gives the revived agent its own manager

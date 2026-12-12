@@ -8,10 +8,12 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionMemory } from "@oh-my-pi/pi-coding-agent/session/session-memory";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { isEvalStateContext } from "@oh-my-pi/pi-coding-agent/eval/state";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const temp = TempDir.createSync("@pi-eval-resume-");
@@ -24,11 +26,11 @@ afterEach(async () => {
 	temp.removeSync();
 });
 
-/** Records one `eval` call and its result, as a process that ran eval would persist them. */
-function appendEval(manager: SessionManager, id: string): void {
+/** Records one call of tool `name`, as a process that started it would persist it. */
+function appendToolCall(manager: SessionManager, id: string, name: string, args: Record<string, unknown>): void {
 	manager.appendMessage({
 		role: "assistant",
-		content: [{ type: "toolCall", id, name: "eval", arguments: { code: "print(6*7)" } }],
+		content: [{ type: "toolCall", id, name, arguments: args }],
 		api: "anthropic-messages",
 		provider: "anthropic",
 		model: "claude-sonnet-4-5",
@@ -43,14 +45,30 @@ function appendEval(manager: SessionManager, id: string): void {
 		},
 		timestamp: Date.now(),
 	});
+}
+
+/** Records one call of tool `name` and its result, as a process that ran it would persist them. */
+function appendToolTurn(
+	manager: SessionManager,
+	id: string,
+	name: string,
+	args: Record<string, unknown>,
+	output: string,
+): void {
+	appendToolCall(manager, id, name, args);
 	manager.appendMessage({
 		role: "toolResult",
 		toolCallId: id,
-		toolName: "eval",
-		content: [{ type: "text", text: "42" }],
+		toolName: name,
+		content: [{ type: "text", text: output }],
 		isError: false,
 		timestamp: Date.now(),
 	});
+}
+
+/** Records one `eval` call and its result, as a process that ran eval would persist them. */
+function appendEval(manager: SessionManager, id: string): void {
+	appendToolTurn(manager, id, "eval", { code: "print(6*7)" }, "42");
 }
 
 interface Process {
@@ -262,3 +280,67 @@ it("writes no snapshot into the target of a failed session switch", async () => 
 	}
 	expect(await Bun.file(targetFile).text()).toBe(before);
 });
+
+/** Larger than any value a cold entry keeps in memory. */
+const BODY = "x".repeat(4096);
+
+/**
+ * Tool turns before the cut: more than the cold store's cache of read records holds (8), so a walk that reads each
+ * turn's body reads records back from the store however often it ran before.
+ */
+const COLD_TURNS = 12;
+
+/** The tool call that ends a seeded history before its cut. */
+type LastCall = "eval" | "interrupted-eval" | "read";
+
+/**
+ * Seeds a session file whose history before its compaction's cut holds {@link COLD_TURNS} turns with large bodies
+ * and then one tool call: `eval` and its result, `eval` without one (its process died while the call ran), or `read`.
+ */
+async function seedColdHistory(sessionDir: string, last: LastCall): Promise<string> {
+	const seed = SessionManager.create(temp.path(), sessionDir);
+	for (let turn = 0; turn < COLD_TURNS; turn++) {
+		seed.appendMessage({ role: "user", content: `question ${turn} ${BODY}`, timestamp: Date.now() });
+		appendToolTurn(seed, `read-${turn}`, "read", { path: `file-${turn}.ts` }, `contents ${turn} ${BODY}`);
+	}
+	if (last === "eval") appendEval(seed, "eval-cold");
+	else if (last === "interrupted-eval") appendToolCall(seed, "eval-cold", "eval", { code: "print(6*7)" });
+	else appendToolTurn(seed, "read-last", "read", { path: "last.ts" }, `contents ${BODY}`);
+	const keep = seed.appendMessage({ role: "user", content: "keep", timestamp: Date.now() });
+	seed.appendCompaction(`summary ${BODY}`, undefined, keep, 1000);
+	await seed.flush();
+	const file = seed.getSessionFile();
+	if (!file) throw new Error("Expected a persisted session");
+	await seed.close();
+	return file;
+}
+
+/**
+ * A resumed session holds its history before the compaction's cut cold, in the store. Whether that history ran
+ * `eval` (a fresh process then says the eval state was not restored) is checked at every display-context rebuild and
+ * twice per compaction; a call whose process died while it ran left no result, so only the call tells it. If this
+ * regresses, each check reads back every cold assistant turn, and a long session's memory climbs at each compaction;
+ * or a resumed session whose last process died in an `eval` call tells the model nothing of the state it lost.
+ */
+for (const [last, history] of [
+	["eval", "with an eval call"],
+	["interrupted-eval", "with an interrupted eval call that left no result"],
+	["read", "without an eval call"],
+] as const) {
+	it(`tells cold history ${history} apart without reading a cold record back`, async () => {
+		const registry = await createRegistry();
+		const sessionDir = path.join(temp.path(), "sessions");
+		const file = await seedColdHistory(sessionDir, last);
+		const proc = await openProcess(file, sessionDir, registry, `cold-${last}`);
+		const lastCall = proc.manager
+			.getBranchView()
+			.findLast(entry => entry.type === "message" && entry.message.role === "assistant");
+		expect(lastCall !== undefined && isColdEntry(lastCall)).toBe(true);
+
+		const before = proc.manager.coldStoreStats().materializations;
+		const snapshot = proc.session.buildDisplaySessionContext().messages.find(isEvalStateContext);
+		expect(proc.manager.coldStoreStats().materializations).toBe(before);
+		if (last === "read") expect(snapshot).toBeUndefined();
+		else expect(snapshot?.content).toContain("were not restored");
+	});
+}
