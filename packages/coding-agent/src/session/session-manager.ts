@@ -25,10 +25,12 @@ import {
 	isRecord,
 	logger,
 	pathIsWithin,
+	stringifyDeepJson,
 	stringifyJson,
 	toError,
 	withLoopPhase,
 } from "@oh-my-pi/pi-utils";
+import { isEntryPatchData } from "@oh-my-pi/pi-utils/entry-patches";
 import { isTaskToolDetails } from "../task/task-details";
 import { isUserRequestEntry } from "./transcript/transcript-entry";
 import { TRANSCRIPT_READ_CAP } from "../collab/protocol";
@@ -275,6 +277,13 @@ export const DISCARDED_ENTRY_BRANCH_MARKER = "discarded-entry-branch";
  * inside every read-to-publish window exhausts them.
  */
 const MAX_WRITE_CONFLICT_RECOVERIES = 3;
+/**
+ * How an `entry_patch` record's line writes its data: a bigint as its decimal
+ * string, and a value nested past `JSON.stringify`'s reach (an elided turn's
+ * tool call) by the deep writer.
+ */
+const RECORD_LINE_JSON = { bigintAsString: true, probeDepth: true } as const;
+
 /** Where an automatic fork branches off: the last entry it kept, and the session whose own turn that is. */
 export interface SessionBranchOrigin {
 	forkedAt: string | null;
@@ -8775,10 +8784,13 @@ export class SessionManager {
 	 * {@link rewriteEntries} does, instead: a record would leave that line whole.
 	 *
 	 * Rejects before changing anything when a patch names an entry this
-	 * session lacks or a field that entry's kind does not have. A failed write
-	 * does not reject: like every append, it reaches the persistence-error
-	 * observers, the fields stay set, and the next successful write lands them.
-	 * Resolves once pending writes, the record's or the rewrite's included, have settled.
+	 * session lacks or a field that entry's kind does not have, or when the
+	 * record as its line holds it fails the check every reader applies (a
+	 * count that is not a finite number writes as `null`): a reader skips such
+	 * a record whole, its valid patches with it. A failed write does not
+	 * reject: like every append, it reaches the persistence-error observers,
+	 * the fields stay set, and the next successful write lands them. Resolves
+	 * once pending writes, the record's or the rewrite's included, have settled.
 	 */
 	async patchEntries(patches: readonly EntryPatch[]): Promise<void> {
 		if (patches.length === 0) return;
@@ -8790,6 +8802,11 @@ export class SessionManager {
 			}
 			return { target, patch };
 		});
+		// The record as its line holds it, as deep as a transcript line nests (an elided turn's tool call).
+		const written = stringifyDeepJson(data, RECORD_LINE_JSON);
+		if (!isEntryPatchData(JSON.parse(written ?? "null"))) {
+			throw new Error("Entry patch holds a value its session line cannot hold");
+		}
 		for (const { target, patch } of changes) setPatchedFields(target, patch);
 		const rewrite = patches.some(patch => this.#oversizedLines.has(patch.entryId));
 		if (!rewrite) {
