@@ -51,7 +51,7 @@ import {
 import { HINDSIGHT_APPEND_PENDING_ENTRY_TYPE } from "../hindsight/append-entry";
 import { carryRetainPosition, HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE } from "../hindsight/retain-entry";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
-import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
+import { type BlobPutOptions, type BlobPutResult, BlobStore, isBlobRef, lazyImageDataSync } from "./blob-store";
 import {
 	coldEntryForPersistence,
 	convertColdEntries,
@@ -1228,14 +1228,16 @@ class LoadedValueInterner {
 
 /**
  * The JSON text of `runtime` as the key the loaded entries share it under, or
- * `undefined` when it is longer than {@link INTERNED_RUNTIME_MAX_UNITS} and so
- * shared with nothing. {@link jsonTextMayFit} rejects a large runtime without
- * serializing it, so an entry carrying one nested deeper than `JSON.stringify`
- * recurses (a transcript line can nest 400,000 levels) is read without the
- * `RangeError` serializing it raises, and one it accepts serializes.
+ * `undefined` when it is longer than {@link INTERNED_RUNTIME_MAX_UNITS} or
+ * holds a blob reference, and so is shared with nothing: the load resolves a
+ * reference in place after the stream, which a frozen runtime would refuse.
+ * {@link jsonTextMayFit} rejects a large runtime without serializing it, so
+ * an entry carrying one nested deeper than `JSON.stringify` recurses (a
+ * transcript line can nest 400,000 levels) is read without the `RangeError`
+ * serializing it raises, and one it accepts serializes.
  */
 function internedRuntimeKey(runtime: object): string | undefined {
-	if (!jsonTextMayFit(runtime, INTERNED_RUNTIME_MAX_UNITS)) return undefined;
+	if (!jsonTextMayFit(runtime, INTERNED_RUNTIME_MAX_UNITS, isBlobRef)) return undefined;
 	const key = stringifyJson(runtime);
 	return key !== undefined && key.length <= INTERNED_RUNTIME_MAX_UNITS ? key : undefined;
 }
@@ -4849,7 +4851,10 @@ export class SessionManager {
 			logger.warn("Assistant message recorded with incomplete usage", { id: entry.id });
 		}
 		this.#entries.push(entry);
+		const leafBefore = this.#index.leafId();
 		this.#index.insert(entry);
+		// An insert that selects an off-branch entry moves the leaf as `#setLeaf` does.
+		if (this.#index.leafId() !== leafBefore && entry.parentId !== leafBefore) this.#coldCutStale = true;
 		// A compaction moves the cut once the agent's context is rebuilt from it
 		// (the next context build). A model change moves it at the first build
 		// for the new model, which adopts that model.
