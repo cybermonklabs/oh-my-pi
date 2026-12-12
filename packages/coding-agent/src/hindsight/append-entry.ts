@@ -48,7 +48,7 @@ export interface HindsightAppendPendingEntryData {
 	/** The session header id the document belongs to (`session_id` metadata). */
 	sessionIdCodes: number[];
 	metadata: Record<string, string>;
-	/** The window's own entities; a send adds those of the document's earlier claims. */
+	/** The window's own entities: the `retainEntityKeys` values and the files of this window alone. */
 	entities: RetainEntity[];
 	/** UTF-16 code units of the window's first entry id; omitted when the write adds no window and on older records. */
 	firstEntryCodes?: number[];
@@ -328,32 +328,6 @@ export function appendRequestText(
 	before: number = entries.length,
 ): string {
 	return replace ? appendDocumentText(entries, scope, documentId, parts, before) : joinParts(parts);
-}
-
-/**
- * The entities a write of `documentId` claimed at index `before` carries: those of each earlier
- * claim of the document that the bank did not refuse, then `ownEntities`, without repeats.
- * Hindsight keeps a document's entities from its last write, so each write names them all.
- */
-export function appendDocumentEntities(
-	entries: readonly SessionEntry[],
-	scope: string,
-	documentId: string,
-	ownEntities: readonly RetainEntity[],
-	before: number = entries.length,
-): RetainEntity[] {
-	const seen = new Set<string>();
-	const entities: RetainEntity[] = [];
-	for (const entity of [
-		...keptClaims(entries, scope, documentId, before).flatMap(claim => claim.entities),
-		...ownEntities,
-	]) {
-		const key = `${entity.type}\n${entity.text}`;
-		if (seen.has(key)) continue;
-		seen.add(key);
-		entities.push({ text: entity.text, type: entity.type });
-	}
-	return entities;
 }
 
 /**

@@ -10,7 +10,6 @@ import type { SessionManager } from "../session/session-manager";
 import { resolveEditMode } from "../utils/edit-mode";
 import {
 	type AppendDocumentState,
-	appendDocumentEntities,
 	appendDocumentId,
 	appendOperationId,
 	appendRequestText,
@@ -908,9 +907,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				);
 				const files = [...new Set(window.flatMap(record => record.files))];
 				const entities: RetainEntity[] = [
-					...(this.config.retainEntityKeys ?? []).flatMap(key =>
-						metadata[key] ? [{ text: metadata[key], type: key }] : [],
-					),
+					...this.#keyEntities(metadata),
 					...files.map(file => ({ text: file, type: "file" })),
 				];
 				const data = {
@@ -958,10 +955,13 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 
 	/**
 	 * Sends `claim` as it was claimed (its joined parts, or for a replace every earlier claim's
-	 * text and its own; its metadata; the document's entities so far), then records the answer in
-	 * a marker while the claim is still the newest record of its scope. `resend`: the claim may
-	 * have reached the bank before, so the document's open operations, its own included, are read
-	 * after the answer. Undefined when this run must stop, sending or writing nothing more.
+	 * text and its own; its metadata; its own entities), then records the answer in a marker while
+	 * the claim is still the newest record of its scope. A write names only its own window's
+	 * entities: Hindsight attaches each one to every fact it extracts from the write and links each
+	 * pair of them, so a document's earlier files on every write grow both without bound.
+	 * `resend`: the claim may have reached the bank before, so the document's open operations, its
+	 * own included, are read after the answer. Undefined when this run must stop, sending or writing
+	 * nothing more.
 	 */
 	async #sendAppendClaim(
 		sessionManager: SessionManager,
@@ -990,7 +990,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 					async: true,
 					updateMode: data.replace ? "replace" : "append",
 					operationId,
-					entities: appendDocumentEntities(entries, scope, documentId, data.entities, at),
+					entities: data.entities,
 				},
 			);
 			outcome = "sent";
@@ -1073,8 +1073,13 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			operationCodes: toCodes(operationId),
 			replace: true,
 			parts: [],
-			entities: [],
+			entities: this.#keyEntities(claim.data.metadata),
 		});
+	}
+
+	/** The entities of the `hindsight.retainEntityKeys` that `metadata` gives a value: every write names them. */
+	#keyEntities(metadata: Readonly<Record<string, string>>): RetainEntity[] {
+		return (this.config.retainEntityKeys ?? []).flatMap(key => (metadata[key] ? [{ text: metadata[key], type: key }] : []));
 	}
 
 	/**
