@@ -635,7 +635,10 @@ export function createTerminalDriver(
 			}
 		},
 		present: (frame: FramePlan) => {
-			if (dead || !running || settlingOutput || handoffStalled) return undefined;
+			if (!running || settlingOutput || handoffStalled) return undefined;
+			// A disconnect's exit flush retires its capped batch without output: the terminal is gone, and the
+			// writer would hold the frame through a resize or anchor probe only to drop it when it stops.
+			if (dead) return frame.flush ? frame.history?.id : undefined;
 			if (forcePresent || !backlogged()) return writer.present(frame);
 			// Skipped for the backlog; the last one is still written when the driver stops (a shutdown flush).
 			writer.hold(frame);
