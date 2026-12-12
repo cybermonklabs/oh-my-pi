@@ -30,6 +30,7 @@ import {
 	resolveOpenAIRequestSetup,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
+import { currentApiKeyReread, rereadApiKey } from "@oh-my-pi/pi-ai/utils/api-key-reread";
 import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { armPreResponseTimeout } from "@oh-my-pi/pi-ai/utils/idle-iterator";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
@@ -355,27 +356,36 @@ async function sendCompactionV2Streaming(
 			// stops its clock while it holds and starts it again when it leaves.
 			// The attempt reads the model-call guards in that same step, right
 			// before its fetch, so a refusal recorded during the hold holds it.
-			return await dispatchWhenOpen(options?.beforeDispatch, signal, () => {
-				sent = true;
-				const timeoutSignal = armPreResponseTimeout(signal, options?.timeoutMs ?? V2_COMPACTION_TIMEOUT_MS).signal;
-				return attemptCompactionV2Streaming(
-					endpoint,
-					apiKey,
-					model,
-					guardedModel,
-					request,
-					fetchImpl,
-					timeoutSignal,
-					{
-						codexMetadata,
-						providerSessionState: options?.providerSessionState,
-						codexCompaction: options?.codexCompaction,
-						preferWebsockets: options?.preferWebsockets,
-						codexAccessPrograms: options?.codexAccessPrograms,
-						beforeDispatch: options?.beforeDispatch,
-					},
-				);
-			});
+			// An age-limited key is read again after the hold, on every round.
+			return await dispatchWhenOpen(
+				options?.beforeDispatch,
+				signal,
+				() => {
+					sent = true;
+					const timeoutSignal = armPreResponseTimeout(signal, options?.timeoutMs ?? V2_COMPACTION_TIMEOUT_MS).signal;
+					return attemptCompactionV2Streaming(
+						endpoint,
+						apiKey,
+						model,
+						guardedModel,
+						request,
+						fetchImpl,
+						timeoutSignal,
+						{
+							codexMetadata,
+							providerSessionState: options?.providerSessionState,
+							codexCompaction: options?.codexCompaction,
+							preferWebsockets: options?.preferWebsockets,
+							codexAccessPrograms: options?.codexAccessPrograms,
+							beforeDispatch: options?.beforeDispatch,
+						},
+					);
+				},
+				currentApiKeyReread() &&
+					(async () => {
+						apiKey = await rereadApiKey(apiKey, signal);
+					}),
+			);
 		} catch (err) {
 			// A hold that failed or was cancelled fails the compaction as itself:
 			// nothing was sent, so there is nothing to retry.

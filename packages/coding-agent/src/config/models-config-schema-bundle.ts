@@ -376,6 +376,12 @@ export const getModelsConfigSchemaBundle = once(() => {
 	const ProviderConfigSchema = type({
 		"baseUrl?": "string",
 		"apiKey?": "string",
+		/**
+		 * Seconds a `!command` `apiKey`'s output stays in use, counted from the start
+		 * of the run that printed it; at or past it the next request runs the command
+		 * again. Without it the output stays until a 401 or a credential refresh.
+		 */
+		"apiKeyMaxAgeSeconds?": "number",
 		"api?": ApiSchema,
 		"headers?": { "[string]": "string" },
 		"compat?": ApiCompatSchema,
@@ -415,6 +421,12 @@ export const getModelsConfigSchemaBundle = once(() => {
 		}
 		if (value.apiKey !== undefined && typeof value.apiKey === "string" && value.apiKey.length === 0) {
 			return ctx.mustBe("apiKey a non-empty string");
+		}
+		if (
+			value.apiKeyMaxAgeSeconds !== undefined &&
+			(!Number.isSafeInteger(value.apiKeyMaxAgeSeconds) || value.apiKeyMaxAgeSeconds <= 0)
+		) {
+			return ctx.mustBe("apiKeyMaxAgeSeconds a positive integer");
 		}
 		return true;
 	});

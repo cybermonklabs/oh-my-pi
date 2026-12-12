@@ -6,6 +6,7 @@ import * as AIError from "../error";
 import { factoryDroidImageRoute } from "../providers/factory-droid";
 import { googleStreamChunkError } from "../providers/google-shared";
 import type { GenerateContentResponse } from "../providers/google-types";
+import { rereadApiKey } from "../utils/api-key-reread";
 import geminiSystemTemplate from "./factory-droid-gemini-system.md" with { type: "text" };
 import { type GeminiImageResponse, geminiImageResult } from "./google-generative-ai";
 import {
@@ -99,11 +100,15 @@ export async function generateFactoryDroidImage(
 	const auth = trackIdentities(options.apiKey);
 	const result = await withAuth(
 		auth.apiKey,
-		async (token): Promise<ImageGenerationResult & { blockReason?: string }> => {
-			const route = factoryDroidImageRoute(model, token, options.sessionId, auth.identityOf(token));
+		async (resolvedToken): Promise<ImageGenerationResult & { blockReason?: string }> => {
+			const configuredHeaders = await modelHeaders(model, options.signal);
+			// Read after the header step: a slow header must not age an age-limited key. The route
+			// follows the token, and the account identity stays the one resolved with it.
+			const token = await rereadApiKey(resolvedToken, options.signal);
+			const route = factoryDroidImageRoute(model, token, options.sessionId, auth.identityOf(resolvedToken));
 			validateReferences(model, request, route.wire === "openai-responses" && inputImages.length > 0);
 			const headers = {
-				...(await modelHeaders(model, options.signal)),
+				...configuredHeaders,
 				...route.headers,
 				Authorization: `Bearer ${token}`,
 				"Content-Type": "application/json",
