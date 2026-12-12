@@ -455,6 +455,7 @@ describe("AgentSession per-turn prune persistence", () => {
 					ended = !(await session.branch(prompt.id)).cancelled;
 				} else {
 					const manager = SessionManager.create(harnessDir().path(), harnessDir().join("other-sessions"));
+					onDispose(() => manager.close());
 					manager.appendMessage(user("Another conversation."));
 					await manager.ensureOnDisk();
 					const file = manager.getSessionFile();
