@@ -4318,7 +4318,7 @@ def selftest():
     rc, out = summary()
     check("summary: a damaged report whose every failure is known reads UNKNOWN, not KNOWN",
           (f"| {ca_title} | **UNKNOWN** |" in out, f"`shard 9/{CODING_AGENT_SHARDS}` (runner): UNKNOWN: every failure is "
-           f"known, but {bytes_note}; a case its damage hid may have failed" in out, rc), (True, True, 1))
+           f"known, but {bytes_note}; a case its damage hid may have failed" in out, rc), (True, True, 2))
     json.dump(result("ts-ca", f"shard 9/{CODING_AGENT_SHARDS}", "runner", "PASS", 0, 1, passed=1, tests=[("t", 1.0)]),
               open(ca9, "w"))
     open(known_file, "w").write("set-runner\trunner\tomp-shell::zle_pty\tk\tthe host's zsh\n")
