@@ -383,7 +383,7 @@ describe("system prompt of a resumed session", () => {
 			for (const id of ["claude-sonnet-4-5", "claude-opus-4-5"]) {
 				const model = getBundledModel("anthropic", id);
 				if (!model) throw new Error(`Expected the bundled anthropic/${id}`);
-				appendOnly.record(model, [`${id} prompt ${"x".repeat(4096)}`]);
+				appendOnly.record(model, [`${id} prompt ${"x".repeat(4096)}`], [`${id} prompt ${"x".repeat(4096)}`]);
 			}
 			await session.prompt("second");
 			compactFromNewestPrompt(session, sessionManager);
