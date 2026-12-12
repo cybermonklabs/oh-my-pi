@@ -2,6 +2,7 @@ import { resolveExtraCa, withExtraCaInit } from "@oh-my-pi/pi-utils";
 import { coworkFetch } from "../providers/cowork-fetch";
 import { withInferenceUserAgent } from "../providers/inference-headers";
 import type { Api, FetchImpl, Model } from "../types";
+import { currentApiKeyReread, rereadApiKey, withCurrentApiKey } from "./api-key-reread";
 import { getProxyForProvider, withProxyInit } from "./proxy";
 import { createFetchRequestDebugSession, isRequestDebugEnabled } from "./request-debug";
 
@@ -18,6 +19,10 @@ type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: true };
  *
  * `beforeDispatch` runs for every HTTP attempt, including retries, before
  * dispatch bookkeeping; a thrown refusal prevents that attempt.
+ *
+ * An attempt whose key can be read again (`utils/api-key-reread`) reads it
+ * before each HTTP send, a provider's own retries included, and a request
+ * still carrying an earlier key of the attempt sends the key read instead.
  *
  * Idempotent: the built fetch is stamped and returned as-is on later passes.
  * `streamSimple` re-enters `stream`, and `streamSimpleRequest` re-enters itself
@@ -37,6 +42,18 @@ export function transportFetch(
 
 	const fetch: TransportFetch = async (input, init) => {
 		beforeDispatch?.();
+		const reread = currentApiKeyReread();
+		if (reread) {
+			await rereadApiKey(reread.key, init?.signal ?? undefined);
+			if (init?.headers) {
+				const headers = withCurrentApiKey(reread, init.headers);
+				if (headers !== init.headers) init = { ...init, headers };
+			}
+			if (input instanceof Request) {
+				const headers = withCurrentApiKey(reread, input.headers);
+				if (headers !== input.headers) input = new Request(input, { headers });
+			}
+		}
 		if ((init?.method ?? (input instanceof Request ? input.method : "GET")) === "POST") {
 			recordDispatchOrigin(model, input);
 		}

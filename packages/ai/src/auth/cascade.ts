@@ -15,6 +15,7 @@ import type {
 	AuthCredential,
 	AuthSource,
 	AuthSourceOptions,
+	ConfigValueResolverOptions,
 	KeysApi,
 	LimitsApi,
 	OAuthRequestIdentity,
@@ -35,6 +36,7 @@ export class KeyOverrides {
 	#configOverrides: Map<string, string> = new Map();
 	#configFallbacks: Map<string, string> = new Map();
 	#configValueResolver: (config: string) => Promise<string | undefined>;
+	#configValueRereadable: ConfigValueResolverOptions["rereadable"];
 
 	constructor(resolver?: (config: string) => Promise<string | undefined>) {
 		this.#configValueResolver = resolver ?? defaultConfigValueResolver;
@@ -71,6 +73,11 @@ export class KeyOverrides {
 	/** Resolve a config value (env var name, "!command", literal) to the secret. */
 	resolve(config: string): Promise<string | undefined> {
 		return this.#configValueResolver(config);
+	}
+
+	/** Whether `config`'s resolution can go stale while a request holds it (see {@link ConfigValueResolverOptions}). */
+	rereadable(config: string): boolean {
+		return this.#configValueRereadable?.(config) === true;
 	}
 
 	/**
@@ -134,10 +141,12 @@ export class KeyOverrides {
 	 * Install the host's async config-value resolver. Coding-agent uses this so
 	 * every stored/config credential reference shares command caching,
 	 * failure backoff, and process hardening even when AuthStorage was created
-	 * independently and later attached to a registry.
+	 * independently and later attached to a registry. `options` replaces the
+	 * hooks installed with the previous resolver.
 	 */
-	setResolver(resolver: (config: string) => Promise<string | undefined>): void {
+	setResolver(resolver: (config: string) => Promise<string | undefined>, options?: ConfigValueResolverOptions): void {
 		this.#configValueResolver = resolver;
+		this.#configValueRereadable = options?.rereadable;
 	}
 }
 
@@ -327,6 +336,8 @@ export class KeyCascade implements KeysApi {
 	 * {@link AIError.OAuthRefreshUnavailableError} (transient, retryable) when OAuth
 	 * refresh failed with a retryable error and no other permitted source could serve
 	 * the request, so request paths retry instead of reporting a missing key.
+	 * A bearer from a config key the host marks rereadable carries
+	 * {@link ResolvedApiKey.reread}.
 	 */
 	async getWithCredential(
 		provider: string,
@@ -337,18 +348,46 @@ export class KeyCascade implements KeysApi {
 		let credentialId: number | undefined;
 		let oauthIdentity: OAuthRequestIdentity | undefined;
 		let oauthAccess: string | undefined;
-		const apiKey = await this.#resolve(provider, sessionId, options, (id, identity, access) => {
-			credentialId = id;
-			oauthIdentity = identity;
-			oauthAccess = access;
-		});
+		let rereadable = false;
+		const apiKey = await this.#resolve(
+			provider,
+			sessionId,
+			options,
+			(id, identity, access) => {
+				credentialId = id;
+				oauthIdentity = identity;
+				oauthAccess = access;
+			},
+			config => {
+				rereadable = this.#deps.overrides.rereadable(config);
+			},
+		);
 		if (apiKey === undefined) return undefined;
 		return {
 			apiKey,
 			credentialId,
 			...(oauthAccess ? { oauthAccess } : {}),
 			...(oauthIdentity ? { oauthIdentity } : {}),
+			...(rereadable
+				? { reread: (signal?: AbortSignal) => this.#reread(provider, sessionId, options, signal) }
+				: {}),
 		};
+	}
+
+	/** {@link ResolvedApiKey.reread}: resolve `provider` again as the first resolution did, without its forced refresh. */
+	async #reread(
+		provider: string,
+		sessionId: string | undefined,
+		options: AuthApiKeyOptions | undefined,
+		signal: AbortSignal | undefined,
+	): Promise<string | undefined> {
+		const {
+			forceRefresh: _forceRefresh,
+			refreshReason: _refreshReason,
+			rejectedAccessToken: _rejectedAccessToken,
+			...rest
+		} = options ?? {};
+		return (await this.getWithCredential(provider, sessionId, { ...rest, signal }))?.apiKey;
 	}
 
 	/**
@@ -385,6 +424,8 @@ export class KeyCascade implements KeysApi {
 		sessionId?: string,
 		options?: AuthApiKeyOptions,
 		onCredentialId?: (id: number, identity?: OAuthRequestIdentity, oauthAccess?: string) => void,
+		/** Told the config key (override or fallback) the bearer is resolved from. */
+		onConfigValue?: (config: string) => void,
 	): Promise<string | undefined> {
 		// A provider turned off in its auth rules is reached by no key source:
 		// runtime, models.yml, stored, env or broker.
@@ -409,6 +450,7 @@ export class KeyCascade implements KeysApi {
 		}
 		const configKey = restricted ? undefined : this.#deps.overrides.configKey(provider);
 		if (configKey !== undefined) {
+			onConfigValue?.(configKey);
 			return this.#deps.overrides.resolve(configKey);
 		}
 
@@ -463,7 +505,10 @@ export class KeyCascade implements KeysApi {
 		if (sessionId) this.#deps.affinity.forget(provider, sessionId);
 
 		const fallbackKey = this.#deps.overrides.fallbackKey(provider);
-		if (fallbackKey !== undefined) return this.#deps.overrides.resolve(fallbackKey);
+		if (fallbackKey !== undefined) {
+			onConfigValue?.(fallbackKey);
+			return this.#deps.overrides.resolve(fallbackKey);
+		}
 
 		const envKey = getEnvApiKey(provider);
 		if (envKey) return envKey;
@@ -492,7 +537,9 @@ export class KeyCascade implements KeysApi {
 	 *
 	 * - initial (`error: undefined`) → resolve the session credential.
 	 * - step (b) `!lastChance` → force-refresh the SAME session-sticky credential.
-	 * - step (c) `lastChance` → rotate to a sibling and re-resolve, unless quota exhaustion has no sibling.
+	 * - step (c) `lastChance` → rotate to a sibling and re-resolve, unless quota exhaustion has no sibling,
+	 *   or the bearer is an age-limited config key ({@link ResolvedApiKey.reread}): its 401 recovery
+	 *   ends at step (b), so a second 401 goes back to the caller.
 	 *
 	 * Used by web-search providers and other consumers that hold a KeyCascade
 	 * directly (no ModelRegistry in scope).
@@ -502,9 +549,12 @@ export class KeyCascade implements KeysApi {
 		// One resolver serves many requests, and they fail out of order, so the
 		// token a 401 rejected is looked up from the bearer that request sent.
 		const provenance = createOAuthProvenance();
+		// Whether the provider's last served bearer came from an age-limited config key.
+		let servedRereadable = false;
 		const resolve = async (extra: AuthApiKeyOptions): Promise<ResolvedApiKey | undefined> => {
 			const resolved = await this.getWithCredential(provider, sessionId, { baseUrl, modelId, ...extra });
 			provenance.record(resolved);
+			servedRereadable = resolved?.reread !== undefined;
 			return resolved;
 		};
 		return async ({ lastChance, error, signal, previousKey }) => {
@@ -526,6 +576,9 @@ export class KeyCascade implements KeysApi {
 					// already-blocked fallback. Hard-auth declines still re-resolve
 					// because a peer may have refreshed the failed bearer.
 					if (AIError.isUsageLimit(error) || isUsageLimitOutcome(status, message)) return undefined;
+					// An age-limited config key had its forced resolution at step (b): resolving again
+					// would run its command once its output passed the limit, and send a third request.
+					if (servedRereadable) return undefined;
 				}
 				const resolved = await resolve({ signal });
 				return rotation.afterSiblingWait ? markAfterSiblingWait(resolved) : resolved;
@@ -623,7 +676,7 @@ export class KeyCascade implements KeysApi {
 		this.#deps.overrides.clearConfig();
 	}
 
-	setResolver(resolver: (config: string) => Promise<string | undefined>): void {
-		this.#deps.overrides.setResolver(resolver);
+	setResolver(resolver: (config: string) => Promise<string | undefined>, options?: ConfigValueResolverOptions): void {
+		this.#deps.overrides.setResolver(resolver, options);
 	}
 }

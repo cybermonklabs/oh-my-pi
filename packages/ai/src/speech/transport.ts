@@ -3,6 +3,7 @@ import type { Api, Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { USER_AGENT } from "@oh-my-pi/pi-utils";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { rereadApiKey } from "../utils/api-key-reread";
 import { SPEECH_FORMAT_MIME_TYPES, type SpeechFormat, type SpeechOptions, type SpeechResult } from "./types";
 
 const SPEECH_TIMEOUT_MS = 60_000;
@@ -24,8 +25,10 @@ export async function postSpeechRequest(
 	const label = `${model.provider}/${model.id}`;
 	const audio = await withAuth(
 		options.apiKey,
-		async key => {
+		async resolvedKey => {
 			const configuredHeaders = model.resolveHeaders ? await model.resolveHeaders(signal) : model.headers;
+			// Read after the header step: a slow header must not age an age-limited key.
+			const key = await rereadApiKey(resolvedKey, signal);
 			const response = await fetchImpl(`${model.baseUrl.replace(/\/+$/, "")}${path}`, {
 				method: "POST",
 				headers: {

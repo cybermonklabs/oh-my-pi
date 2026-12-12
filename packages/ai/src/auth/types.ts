@@ -516,6 +516,16 @@ export type AuthApiKeyOptions = {
 	recordAffinity?: boolean;
 };
 
+/** Hooks installed with the config-value resolver ({@link KeysApi.setResolver}). */
+export interface ConfigValueResolverOptions {
+	/**
+	 * Whether a config value's resolution can go stale while a request holds it
+	 * (a `!command` whose output has an age limit). A key resolved from a config
+	 * key that this accepts carries {@link ResolvedApiKey.reread}.
+	 */
+	rereadable?: (config: string) => boolean;
+}
+
 /**
  * Identity that multi-account discovery records in `Model.accountAccess` and
  * that {@link AuthApiKeyOptions.accountIds} selection matches: the provider
@@ -1048,9 +1058,10 @@ export interface KeysApi {
 	 * Install the host's async config-value resolver. Coding-agent uses this so
 	 * every stored/config credential reference shares command caching,
 	 * failure backoff, and process hardening even when AuthStorage was created
-	 * independently and later attached to a registry.
+	 * independently and later attached to a registry. `options` replaces the
+	 * hooks installed with the previous resolver.
 	 */
-	setResolver(resolver: (config: string) => Promise<string | undefined>): void;
+	setResolver(resolver: (config: string) => Promise<string | undefined>, options?: ConfigValueResolverOptions): void;
 	/**
 	 * Build an {@link ApiKeyResolver} backed by this storage, implementing the
 	 * central a/b/c auth-retry policy:

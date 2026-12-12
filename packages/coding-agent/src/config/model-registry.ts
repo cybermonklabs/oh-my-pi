@@ -65,10 +65,14 @@ import {
 	resolveModelOverrideWithAliases,
 } from "./custom-models";
 import {
+	type CommandOwnerRead,
+	clearCommandMaxAges,
 	createConfigHeaderResolver,
+	hasCommandMaxAge,
 	invalidateAllCommandConfigs,
 	invalidateCommandConfig,
 	isCommandConfigValue,
+	registerCommandMaxAge,
 	resolveConfigHeaders,
 	resolveConfigValue,
 } from "./resolve-config-value";
@@ -295,6 +299,24 @@ export type ResolvedRequestAuth =
 	  }
 	| { ok: false; error: string };
 
+// `apiKeyMaxAgeSeconds` limits live as long as the registry that loaded them: once it is collected, its limits
+// go with it. Another live registry that loaded the same models.yml keeps its own registration of them.
+const commandMaxAgeScopes = new FinalizationRegistry<object>(clearCommandMaxAges);
+
+/**
+ * A mirror's {@link CommandOwnerRead} of `provider`'s age-limited command key: the key the owner
+ * resolves from that command, read as the mirror reads the request's `apiKey`, so an `authHeader`
+ * bearer or a header set to the same command carries that key. `undefined` while the owner's key
+ * comes from another source. Holds the mirror weakly, so the limit registry does not keep it alive.
+ */
+function mirrorKeyRead(mirror: WeakRef<ModelRegistry>, provider: string): CommandOwnerRead {
+	return () => {
+		const registry = mirror.deref();
+		if (!registry || registry.authStorage.keys.source(provider)?.kind !== "config") return undefined;
+		return registry.getApiKeyForProvider(provider);
+	};
+}
+
 /**
  * Model registry - loads and manages models, resolves API keys via AuthStorage.
  */
@@ -332,6 +354,10 @@ export class ModelRegistry {
 	// retry invalidates these command caches so the request-boundary resolver
 	// re-materializes refreshed headers, not just the apiKey (#9760).
 	#commandConfigsByProvider: Map<string, Set<string>> = new Map();
+	// Scope of the `apiKeyMaxAgeSeconds` limits this registry's load of models.yml registered.
+	// A token rather than the registry, so the module's limit registry never holds a registry alive;
+	// `commandMaxAgeScopes` drops the scope's limits once the registry is collected.
+	readonly #commandMaxAgeScope: object = {};
 	#keylessProviders: Set<string> = new Set();
 	#discoverableProviders: DiscoveryProviderConfig[] = [];
 	/**
@@ -641,7 +667,8 @@ export class ModelRegistry {
 		this.#modelsConfigFile = ModelsConfigFile.relocate(modelsPath ?? path.join(getAgentDir(), "models.yml"));
 		this.#cacheDbPath =
 			options?.cacheDbPath ?? (modelsPath ? path.join(path.dirname(modelsPath), "models.db") : undefined);
-		if (!this.#owner) this.authStorage.keys.setResolver(resolveConfigValue);
+		if (!this.#owner) this.authStorage.keys.setResolver(resolveConfigValue, { rereadable: hasCommandMaxAge });
+		commandMaxAgeScopes.register(this, this.#commandMaxAgeScope);
 		// Load config and cache-backed layers synchronously in the constructor.
 		this.#loadModels();
 	}
@@ -1355,6 +1382,8 @@ export class ModelRegistry {
 		this.#internedStaticModels.clear();
 		this.#providerLookupSnapshots.clear();
 		this.#commandConfigsByProvider.clear();
+		// `#loadCustomModels` registers the limits of the models.yml it reads (owner and mirror alike).
+		clearCommandMaxAges(this.#commandMaxAgeScope);
 	}
 
 	#knownStaticProviders(): string[] {
@@ -2155,6 +2184,17 @@ export class ModelRegistry {
 			// must authenticate the outbound request.
 			if (providerConfig.apiKey) {
 				this.#installProviderApiKey(providerName, providerConfig.apiKey);
+				// A mirror registers too: its header resolvers run `!command` values in its own thread, and
+				// read this key through the owner, as its requests' `apiKey` is.
+				if (providerConfig.apiKeyMaxAgeSeconds !== undefined) {
+					registerCommandMaxAge(
+						this.#commandMaxAgeScope,
+						providerConfig.apiKey,
+						providerConfig.apiKeyMaxAgeSeconds,
+						providerName,
+						this.#owner ? mirrorKeyRead(new WeakRef(this), providerName) : undefined,
+					);
+				}
 			}
 
 			// Parse per-model overrides. Header values stay raw (`!cmd` intact)
@@ -3518,6 +3558,11 @@ export class ModelRegistry {
 		return isCommandConfigValue(keyConfig);
 	}
 
+	/** Whether the provider's configured API key is a `!command` whose output has an `apiKeyMaxAgeSeconds` limit. */
+	#hasAgeLimitedCommandKey(provider: string): boolean {
+		return hasCommandMaxAge(this.#customProviderApiKeys.get(provider));
+	}
+
 	getDiscoverableProviders(): string[] {
 		const disabledProviders = getDisabledProviderIdsFromSettings(this.#settings);
 		return this.#discoverableProviders
@@ -3688,11 +3733,12 @@ export class ModelRegistry {
 	/** Resolve request authentication through the historical Pi extension facade. */
 	async getApiKeyAndHeaders(model: Model<Api>): Promise<ResolvedRequestAuth> {
 		try {
+			// Headers first: a slow header command must not age an age-limited key before the request.
+			const headers = await this.getProviderHeaders(model.provider);
 			const apiKey = await this.getApiKey(model);
 			if (apiKey === undefined) {
 				return { ok: false, error: `No API key found for "${model.provider}"` };
 			}
-			const headers = await this.getProviderHeaders(model.provider);
 			return { ok: true, apiKey, headers };
 		} catch (error) {
 			return { ok: false, error: error instanceof Error ? error.message : String(error) };
@@ -3728,6 +3774,10 @@ export class ModelRegistry {
 	 * `options.forceRefresh` powers step (b) of the auth-retry policy. Rejects
 	 * with `OAuthRefreshUnavailableError` (transient, retryable) when OAuth
 	 * refresh failed with a retryable error and nothing else can serve.
+	 *
+	 * A key from an age-limited `!command` ({@link #hasAgeLimitedCommandKey})
+	 * carries `reread`. The owner's AuthStorage attaches it; a mirror gets main's
+	 * resolution without it and attaches its own, which asks main again.
 	 */
 	async getApiKeyWithCredentialForProvider(
 		provider: string,
@@ -3740,7 +3790,7 @@ export class ModelRegistry {
 			return { apiKey: kNoAuth };
 		}
 		const accountAccess = options?.modelId ? this.find(provider, options.modelId)?.accountAccess : undefined;
-		return this.authStorage.keys.getWithCredential(provider, sessionId, {
+		const resolved = await this.authStorage.keys.getWithCredential(provider, sessionId, {
 			baseUrl: options?.baseUrl,
 			modelId: options?.modelId,
 			accountIds: accountAccess && Object.keys(accountAccess),
@@ -3749,6 +3799,21 @@ export class ModelRegistry {
 			rejectedAccessToken: options?.rejectedAccessToken,
 			signal: options?.signal,
 		});
+		// Main's `reread` stays on main: a mirror attaches its own to a key from this provider's age-limited command.
+		if (
+			!this.#owner ||
+			resolved === undefined ||
+			!this.#hasAgeLimitedCommandKey(provider) ||
+			this.authStorage.keys.source(provider)?.kind !== "config"
+		) {
+			return resolved;
+		}
+		const { baseUrl, modelId } = options ?? {};
+		return {
+			...resolved,
+			reread: async signal =>
+				(await this.getApiKeyWithCredentialForProvider(provider, sessionId, { baseUrl, modelId, signal }))?.apiKey,
+		};
 	}
 
 	/**

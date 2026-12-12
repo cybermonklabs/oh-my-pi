@@ -50,6 +50,7 @@ import {
 	stripOpenAIResponsesOutputOnlyStatusesForReplay,
 	truncateResponseItemId,
 } from "@oh-my-pi/pi-ai/utils";
+import { rereadApiKey } from "@oh-my-pi/pi-ai/utils/api-key-reread";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { isBedrockOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
 import {
@@ -1070,8 +1071,9 @@ export async function requestOpenAiRemoteCompaction(
  *
  * On chat-completions endpoints the model's request headers are resolved for
  * each call, its wire id is sent (llama.cpp requires it), and `opts.apiKey` is
- * forwarded as `Authorization: Bearer`. Custom summarizers receive no model
- * credentials. `opts.onPayload` can inspect or replace either request body.
+ * forwarded as `Authorization: Bearer`, read again after the header step (see
+ * `rereadApiKey`). Custom summarizers receive no model credentials.
+ * `opts.onPayload` can inspect or replace either request body.
  * Callers wrap this in `withAuth` so 401s force-refresh through the standard
  * credential rotation policy.
  */
@@ -1096,13 +1098,15 @@ export async function requestRemoteCompaction(
 	const isChatCompletions = /\/chat\/completions\/?$/.test(endpointPath);
 	const headers = new Headers({ "content-type": "application/json" });
 	if (isChatCompletions) {
-		if (opts?.apiKey) headers.set("Authorization", `Bearer ${opts.apiKey}`);
 		const model = opts?.model;
 		const resolveHeaders = model?.resolveHeaders;
 		const configuredHeaders = resolveHeaders
 			? await untilAborted(signal, () => resolveHeaders(signal))
 			: model?.headers;
 		signal?.throwIfAborted();
+		// Read after the header step: a slow header must not age an age-limited key.
+		const apiKey = opts?.apiKey && (await rereadApiKey(opts.apiKey, signal));
+		if (apiKey) headers.set("Authorization", `Bearer ${apiKey}`);
 		// `set` replaces case-insensitively, so a configured `authorization` overrides the default bearer.
 		if (configuredHeaders) {
 			for (const name in configuredHeaders) headers.set(name, configuredHeaders[name]!);

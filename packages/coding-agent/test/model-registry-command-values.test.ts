@@ -1,32 +1,43 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { scheduler } from "node:timers/promises";
+import { type AgentMessage, agentLoop } from "@oh-my-pi/pi-agent-core";
 import { streamSimple } from "@oh-my-pi/pi-ai";
-import { withAuth } from "@oh-my-pi/pi-ai/auth-retry";
-import type { Api, Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
+import { createAuthGatewayRouter } from "@oh-my-pi/pi-ai/auth-gateway";
+import { type ApiKey, withAuth } from "@oh-my-pi/pi-ai/auth-retry";
+import { __providerInFlightForTesting } from "@oh-my-pi/pi-ai/stream";
+import type {
+	Api,
+	AssistantMessage,
+	Context,
+	FetchImpl,
+	Message,
+	Model,
+	SimpleStreamOptions,
+} from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { invalidateAllCommandConfigs, resolveConfigValue } from "@oh-my-pi/pi-coding-agent/config/resolve-config-value";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
-
-function shellQuote(value: string): string {
-	return `'${value.replaceAll("'", "'\\''")}'`;
-}
+import {
+	type FakeClocks,
+	type KeySource,
+	keySource,
+	sentCredential,
+	shellQuote,
+	trackedTokenCommand,
+	useFakeClocks,
+} from "./helpers/command-key";
+import { rejectionOf } from "./helpers/rejection";
+import { waitForFile } from "./helpers/skill-image-vision";
 
 function stdoutCommand(value: string): string {
 	if (process.platform !== "win32") return `printf %s ${shellQuote(value)}`;
 	return `${JSON.stringify(process.execPath)} -e ${JSON.stringify(`process.stdout.write(${JSON.stringify(value)})`)}`;
-}
-
-function trackedTokenCommand(tokenFile: string, counterFile: string): string {
-	if (process.platform !== "win32") {
-		return `IFS= read -r token < ${shellQuote(tokenFile)}; printf 1 >> ${shellQuote(counterFile)}; [ "$token" = FAIL ] && exit 1; printf %s "$token"`;
-	}
-	const script = `const fs=require("node:fs");fs.appendFileSync(${JSON.stringify(counterFile)}, "1");const token=fs.readFileSync(${JSON.stringify(tokenFile)}, "utf8").trim();if(token==="FAIL")process.exit(1);process.stdout.write(token);`;
-	return `${JSON.stringify(process.execPath)} -e ${JSON.stringify(script)}`;
 }
 
 function failedTrackingCommand(counterFile: string): string {
@@ -40,6 +51,24 @@ function stdoutFileCommand(file: string): string {
 	if (process.platform !== "win32") return `IFS= read -r t < ${shellQuote(file)}; printf %s "$t"`;
 	const script = `const fs=require("node:fs");process.stdout.write(fs.readFileSync(${JSON.stringify(file)}, "utf8").trim());`;
 	return `${JSON.stringify(process.execPath)} -e ${JSON.stringify(script)}`;
+}
+
+/**
+ * Like {@link trackedTokenCommand}, but each run touches `startedFile` and then
+ * waits for `gateFile` to exist before printing its token.
+ */
+function gatedTokenCommand(tokenFile: string, counterFile: string, startedFile: string, gateFile: string): string {
+	return `printf 1 >> ${shellQuote(counterFile)}; : > ${shellQuote(startedFile)}; while [ ! -e ${shellQuote(gateFile)} ]; do sleep 0.01; done; IFS= read -r token < ${shellQuote(tokenFile)}; printf %s "$token"`;
+}
+
+/** Header command that appends `H-start` and `H-end` lines to `logFile` around a real 3 s sleep. */
+function slowHeaderCommand(logFile: string): string {
+	return `printf 'H-start\\n' >> ${shellQuote(logFile)}; sleep 3; printf 'H-end\\n' >> ${shellQuote(logFile)}; printf h`;
+}
+
+/** Key command that appends one line to `logFile` and prints `key-<number of that line>`. */
+function loggedKeyCommand(logFile: string): string {
+	return `printf 'K\\n' >> ${shellQuote(logFile)}; printf 'key-%s' "$(grep -c . ${shellQuote(logFile)})"`;
 }
 
 /** Minimal successful chat-completions SSE stream for the openai-completions provider. */
@@ -63,6 +92,70 @@ function okChatCompletionStream(): Response {
 	});
 }
 
+/** Minimal successful Anthropic Messages SSE stream. */
+function okAnthropicStream(): Response {
+	const usage = { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
+	const events = [
+		{ type: "message_start", message: { id: "msg_acme", usage: { ...usage, output_tokens: 0 } } },
+		{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+		{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } },
+		{ type: "content_block_stop", index: 0 },
+		{ type: "message_delta", delta: { stop_reason: "end_turn" }, usage },
+		{ type: "message_stop" },
+	];
+	return new Response(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), {
+		status: 200,
+		headers: { "Content-Type": "text/event-stream" },
+	});
+}
+
+function unauthorizedResponse(): Response {
+	return new Response(JSON.stringify({ error: { message: "invalid api key", type: "authentication_error" } }), {
+		status: 401,
+		headers: { "Content-Type": "application/json" },
+	});
+}
+
+/** 429 asking the client to retry after 3 s. */
+function rateLimitedResponse(body: object): Response {
+	return new Response(JSON.stringify(body), {
+		status: 429,
+		headers: { "Content-Type": "application/json", "retry-after": "3" },
+	});
+}
+
+/** Fetch that records each request's credential and streams a successful completion. */
+function recordingFetch(sent: string[]): FetchImpl {
+	return async (input, init) => {
+		sent.push(sentCredential(input, init));
+		return okChatCompletionStream();
+	};
+}
+
+/** Fetch that records each request's credential and answers the first `rejections` requests 401. */
+function rejectingFetch(sent: string[], rejections: number, onReject: (count: number) => void): FetchImpl {
+	return async (input, init) => {
+		sent.push(sentCredential(input, init));
+		if (sent.length > rejections) return okChatCompletionStream();
+		onReject(sent.length);
+		return unauthorizedResponse();
+	};
+}
+
+/** `withAuth` attempt that records each key and throws a 401 for the first `rejections` attempts. */
+function rejectingAttempt(
+	attempts: string[],
+	rejections: number,
+	onReject: (count: number) => void,
+): (key: string) => Promise<string> {
+	return async key => {
+		attempts.push(key);
+		if (attempts.length > rejections) return "ok";
+		onReject(attempts.length);
+		throw Object.assign(new Error("401 authentication_error"), { status: 401 });
+	};
+}
+
 /**
  * Fetch that records each request's credential headers, 401s until BOTH the
  * bearer and the tenant header carry their refreshed values, then streams a
@@ -74,12 +167,7 @@ function refreshGateFetch(seen: Array<{ auth?: string; tenant?: string }>): Fetc
 		const auth = headers.Authorization;
 		const tenant = headers["x-tenant-token"];
 		seen.push({ auth, tenant });
-		if (auth !== "Bearer fresh-bearer" || tenant !== "fresh-tenant") {
-			return new Response(JSON.stringify({ error: { message: "invalid api key", type: "authentication_error" } }), {
-				status: 401,
-				headers: { "Content-Type": "application/json" },
-			});
-		}
+		if (auth !== "Bearer fresh-bearer" || tenant !== "fresh-tenant") return unauthorizedResponse();
 		return okChatCompletionStream();
 	};
 }
@@ -821,5 +909,672 @@ describe("ModelRegistry command-resolved models.yml values", () => {
 			{ auth: "Bearer stale-bearer", tenant: "stale-tenant" },
 			{ auth: "Bearer fresh-bearer", tenant: "fresh-tenant" },
 		]);
+	});
+
+	describe("apiKeyMaxAgeSeconds", () => {
+		const context: Context = { systemPrompt: ["s"], messages: [{ role: "user", content: "hi", timestamp: 0 }] };
+		let clocks: FakeClocks;
+
+		afterEach(() => {
+			vi.restoreAllMocks();
+			__providerInFlightForTesting.setWaitObserver(undefined);
+			__providerInFlightForTesting.setRoot(undefined);
+		});
+
+		function advanceClocks(ms: number): void {
+			clocks.monotonicMs += ms;
+			clocks.wallMs += ms;
+		}
+
+		/** Retry sleeps of 1 s or more return at once, after moving both fake clocks by their delay. */
+		function fastForwardRetryWaits(): void {
+			const realWait = scheduler.wait.bind(scheduler);
+			spyOn(scheduler, "wait").mockImplementation(async (delay, options) => {
+				if (delay < 1_000) return realWait(delay, options);
+				advanceClocks(delay);
+			});
+		}
+
+		function completionsProvider(
+			command: string,
+			settings: Record<string, unknown>,
+			modelId = "acme-model",
+		): Record<string, unknown> {
+			return {
+				baseUrl: "https://acme.example.com/v1",
+				api: "openai-completions",
+				apiKey: `!${command}`,
+				models: [{ id: modelId, name: modelId }],
+				...settings,
+			};
+		}
+
+		async function registryWith(providers: Record<string, Record<string, unknown>>): Promise<ModelRegistry> {
+			await Bun.write(modelsPath, JSON.stringify({ providers }));
+			return new ModelRegistry(authStorage, modelsPath);
+		}
+
+		function requireModel(registry: ModelRegistry, provider: string, modelId = "acme-model"): Model<Api> {
+			const model = registry.find(provider, modelId);
+			if (!model) throw new Error(`Expected ${provider}/${modelId}`);
+			return model;
+		}
+
+		/** One request through `streamSimple`, drained to its final message. */
+		async function send(
+			model: Model<Api>,
+			apiKey: ApiKey,
+			fetch: FetchImpl,
+			options?: SimpleStreamOptions,
+		): Promise<AssistantMessage> {
+			const handle = streamSimple(model, context, { ...options, apiKey, fetch, maxTokens: 16 });
+			for await (const _event of handle) {
+				// drain
+			}
+			return handle.result();
+		}
+
+		// A1
+		test("reuses the key output under the limit and sends a new run's output past it", async () => {
+			clocks = useFakeClocks();
+			const key = keySource(tempDir);
+			const registry = await registryWith({ acme: completionsProvider(key.command, { apiKeyMaxAgeSeconds: 2 }) });
+			const model = requireModel(registry, "acme");
+			const sent: string[] = [];
+			const fetch = recordingFetch(sent);
+
+			await send(model, registry.resolver(model), fetch);
+			key.emit("key-2");
+			advanceClocks(1_000);
+			await send(model, registry.resolver(model), fetch);
+			expect(key.runs()).toBe(1);
+			advanceClocks(2_000);
+			await send(model, registry.resolver(model), fetch);
+
+			expect(sent).toEqual(["key-1", "key-1", "key-2"]);
+			expect(key.runs()).toBe(2);
+		});
+
+		// A2
+		test("runs again at exactly the limit and not 1 ms before, counting the age from the run's start", async () => {
+			clocks = useFakeClocks();
+			const tokenFile = path.join(tempDir, "token.txt");
+			const counterFile = path.join(tempDir, "counter.txt");
+			const startedFile = path.join(tempDir, "started");
+			const gateFile = path.join(tempDir, "gate");
+			fs.writeFileSync(tokenFile, "key-1");
+			fs.writeFileSync(counterFile, "");
+			const registry = await registryWith({
+				acme: completionsProvider(gatedTokenCommand(tokenFile, counterFile, startedFile, gateFile), {
+					apiKeyMaxAgeSeconds: 2,
+				}),
+			});
+			const model = requireModel(registry, "acme");
+			const sent: string[] = [];
+			const fetch = recordingFetch(sent);
+			const runs = () => fs.readFileSync(counterFile, "utf8").length;
+
+			// The first run takes 0.5 s of monotonic time.
+			const first = send(model, registry.resolver(model), fetch);
+			await waitForFile(startedFile);
+			advanceClocks(500);
+			fs.writeFileSync(gateFile, "");
+			await first;
+			fs.writeFileSync(tokenFile, "key-2");
+
+			advanceClocks(1_499);
+			await send(model, registry.resolver(model), fetch);
+			expect(runs()).toBe(1);
+			advanceClocks(1);
+			await send(model, registry.resolver(model), fetch);
+
+			expect(sent).toEqual(["key-1", "key-1", "key-2"]);
+			expect(runs()).toBe(2);
+		});
+
+		// A3
+		test("without the setting reuses the key output after two hours with a single run", async () => {
+			clocks = useFakeClocks();
+			const key = keySource(tempDir);
+			const registry = await registryWith({ acme: completionsProvider(key.command, {}) });
+			const model = requireModel(registry, "acme");
+			const sent: string[] = [];
+			const fetch = recordingFetch(sent);
+
+			await send(model, registry.resolver(model), fetch);
+			key.emit("key-2");
+			advanceClocks(2 * 60 * 60 * 1_000);
+			await send(model, registry.resolver(model), fetch);
+
+			expect(sent).toEqual(["key-1", "key-1"]);
+			expect(key.runs()).toBe(1);
+		});
+
+		// A4
+		test("ten concurrent requests past the limit share one run and all send its output", async () => {
+			clocks = useFakeClocks();
+			const key = keySource(tempDir);
+			const registry = await registryWith({ acme: completionsProvider(key.command, { apiKeyMaxAgeSeconds: 2 }) });
+			const model = requireModel(registry, "acme");
+			const sent: string[] = [];
+			const fetch = recordingFetch(sent);
+
+			await send(model, registry.resolver(model), fetch);
+			key.emit("key-2");
+			advanceClocks(3_000);
+			await Promise.all(Array.from({ length: 10 }, () => send(model, registry.resolver(model), fetch)));
+
+			expect(sent).toEqual(["key-1", ...Array.from({ length: 10 }, () => "key-2")]);
+			expect(key.runs()).toBe(2);
+		});
+
+		// A5: real clocks, since a real `sleep` in the header command cannot move a fake one.
+		test("through the agent loop's seeded key, sends the output of a key run that started after a slow header command ended", async () => {
+			const logFile = path.join(tempDir, "order.log");
+			const registry = await registryWith({
+				acme: completionsProvider(loggedKeyCommand(logFile), {
+					apiKeyMaxAgeSeconds: 2,
+					headers: { "x-slow": `!${slowHeaderCommand(logFile)}` },
+				}),
+			});
+			const model = requireModel(registry, "acme");
+			const sent: string[] = [];
+			const convertToLlm = (messages: AgentMessage[]): Message[] =>
+				messages.filter(
+					message => message.role === "user" || message.role === "assistant" || message.role === "toolResult",
+				) as Message[];
+
+			await agentLoop(
+				[{ role: "user", content: "hi", timestamp: 0 }],
+				{ systemPrompt: ["s"], messages: [], tools: [] },
+				{
+					model,
+					convertToLlm,
+					getApiKey: target => registry.resolver(target),
+					fetch: recordingFetch(sent),
+					maxTokens: 16,
+				},
+			).result();
+
+			const lines = (await Bun.file(logFile).text()).trim().split("\n");
+			const headerEndLine = lines.indexOf("H-end") + 1;
+			expect(headerEndLine).toBeGreaterThan(0);
+			expect(sent).toHaveLength(1);
+			// The key names the log line its run wrote when it started.
+			expect(Number(sent[0].slice("key-".length))).toBeGreaterThan(headerEndLine);
+		}, 20_000);
+
+		/**
+		 * Hold one request in its provider's only in-flight slot, start a second that
+		 * waits for it, then move the clocks 3 s and emit a new token while it waits:
+		 * the waiting request carries the output of one run made after the wait.
+		 */
+		async function expectKeyReadAfterSlotWait(settings: Record<string, unknown>): Promise<void> {
+			clocks = useFakeClocks();
+			__providerInFlightForTesting.setRoot(path.join(tempDir, "in-flight"));
+			const key = keySource(tempDir);
+			const registry = await registryWith({
+				acme: completionsProvider(key.command, { apiKeyMaxAgeSeconds: 2, ...settings }),
+			});
+			const model = requireModel(registry, "acme");
+			const holderDispatched = Promise.withResolvers<void>();
+			const releaseHolder = Promise.withResolvers<void>();
+			const sent: string[] = [];
+			const fetch: FetchImpl = async (input, init) => {
+				sent.push(sentCredential(input, init));
+				if (sent.length === 1) {
+					holderDispatched.resolve();
+					await releaseHolder.promise;
+				}
+				return okChatCompletionStream();
+			};
+			const limits: SimpleStreamOptions = { maxInFlightRequests: { acme: 1 } };
+
+			const holder = send(model, registry.resolver(model), fetch, limits);
+			await holderDispatched.promise;
+			const waiting = Promise.withResolvers<void>();
+			__providerInFlightForTesting.setWaitObserver(provider => {
+				if (provider === "acme") waiting.resolve();
+			});
+			const waiter = send(model, registry.resolver(model), fetch, limits);
+			await waiting.promise;
+			key.emit("key-2");
+			advanceClocks(3_000);
+			releaseHolder.resolve();
+			await Promise.all([holder, waiter]);
+
+			expect(sent).toEqual(["key-1", "key-2"]);
+			expect(key.runs()).toBe(2);
+		}
+
+		// A6
+		test("a request that waits past the limit for its provider slot sends a key read after the wait", async () => {
+			await expectKeyReadAfterSlotWait({});
+		});
+
+		// A6
+		test("with authHeader, the bearer of a request that waited past the limit for its slot carries the key read after the wait", async () => {
+			await expectKeyReadAfterSlotWait({ authHeader: true });
+		});
+
+		/**
+		 * One request per simulated second for 120 s while the monotonic clock steps
+		 * 1 s forward and the wall clock 30 s back; a run in second N prints
+		 * `key-<N>`. Returns the seconds at which the key command ran.
+		 */
+		async function requestEachSecondWhileWallClockStepsBack(
+			registry: ModelRegistry,
+			model: Model<Api>,
+			key: KeySource,
+		): Promise<number[]> {
+			const runsAt: number[] = [];
+			const fetch = recordingFetch([]);
+			for (let second = 0; second <= 120; second++) {
+				if (second > 0) {
+					clocks.monotonicMs += 1_000;
+					clocks.wallMs -= 30_000;
+				}
+				key.emit(`key-${second}`);
+				const before = key.runs();
+				await send(model, registry.resolver(model), fetch);
+				if (key.runs() > before) runsAt.push(second);
+			}
+			return runsAt;
+		}
+
+		// A7
+		test("measures the age on the monotonic clock while the wall clock steps back", async () => {
+			clocks = useFakeClocks();
+			const key = keySource(tempDir);
+			const registry = await registryWith({ acme: completionsProvider(key.command, { apiKeyMaxAgeSeconds: 60 }) });
+			const model = requireModel(registry, "acme");
+
+			expect(await requestEachSecondWhileWallClockStepsBack(registry, model, key)).toEqual([0, 60, 120]);
+		});
+
+		// A8
+		test("a wall-clock jump forward does not age the key output", async () => {
+			clocks = useFakeClocks();
+			const key = keySource(tempDir);
+			const registry = await registryWith({ acme: completionsProvider(key.command, { apiKeyMaxAgeSeconds: 60 }) });
+			const model = requireModel(registry, "acme");
+			const fetch = recordingFetch([]);
+			const runsAt: number[] = [];
+
+			for (let second = 0; second <= 60; second++) {
+				if (second > 0) advanceClocks(1_000);
+				if (second === 1) clocks.wallMs += 2 * 60 * 60 * 1_000;
+				const before = key.runs();
+				await send(model, registry.resolver(model), fetch);
+				if (key.runs() > before) runsAt.push(second);
+			}
+
+			expect(runsAt).toEqual([0, 60]);
+		});
+
+		// A9
+		test("after the wall clock stepped back, a 401 forces one new run and the resent request carries its output", async () => {
+			clocks = useFakeClocks();
+			const key = keySource(tempDir);
+			const registry = await registryWith({ acme: completionsProvider(key.command, { apiKeyMaxAgeSeconds: 60 }) });
+			const model = requireModel(registry, "acme");
+			await requestEachSecondWhileWallClockStepsBack(registry, model, key);
+
+			key.emit("key-forced");
+			const sent: string[] = [];
+			const result = await send(
+				model,
+				registry.resolver(model),
+				rejectingFetch(sent, 1, () => {}),
+			);
+
+			expect(result.stopReason).not.toBe("error");
+			expect(sent).toEqual(["key-120", "key-forced"]);
+			// Runs at 0, 60 and 120 s, then the one 401-forced run.
+			expect(key.runs()).toBe(4);
+		});
+
+		// A10
+		test("a single 401 forces one new run and one retry through streamSimple and withAuth", async () => {
+			clocks = useFakeClocks();
+			const alpha = keySource(tempDir, "alpha");
+			const beta = keySource(tempDir, "beta");
+			const registry = await registryWith({
+				alpha: completionsProvider(alpha.command, { apiKeyMaxAgeSeconds: 2 }, "alpha-model"),
+				beta: completionsProvider(beta.command, { apiKeyMaxAgeSeconds: 2 }, "beta-model"),
+			});
+
+			const streamModel = requireModel(registry, "alpha", "alpha-model");
+			const sent: string[] = [];
+			const result = await send(
+				streamModel,
+				registry.resolver(streamModel),
+				rejectingFetch(sent, 1, () => alpha.emit("key-2")),
+			);
+			expect(result.stopReason).not.toBe("error");
+			expect(sent).toEqual(["key-1", "key-2"]);
+			expect(alpha.runs()).toBe(2);
+
+			const attempts: string[] = [];
+			const outcome = await withAuth(
+				registry.resolver(requireModel(registry, "beta", "beta-model")),
+				rejectingAttempt(attempts, 1, () => beta.emit("key-2")),
+			);
+			expect(outcome).toBe("ok");
+			expect(attempts).toEqual(["key-1", "key-2"]);
+			expect(beta.runs()).toBe(2);
+		});
+
+		/** Each 401 moves the clocks past the limit and makes the key command print the next token. */
+		function passLimitOnReject(key: KeySource): (count: number) => void {
+			return count => {
+				advanceClocks(3_000);
+				key.emit(`key-${count + 1}`);
+			};
+		}
+
+		/**
+		 * Two 401s through both drivers. Each 401 emits a new token (and, with
+		 * `pastLimitOnReject`, first moves the clocks past the limit), so any extra
+		 * run would yield a key the drivers have not tried yet.
+		 */
+		async function expectSecond401ReturnedAfterOneNewRun(pastLimitOnReject: boolean): Promise<void> {
+			clocks = useFakeClocks();
+			const alpha = keySource(tempDir, "alpha");
+			const beta = keySource(tempDir, "beta");
+			const registry = await registryWith({
+				alpha: completionsProvider(alpha.command, { apiKeyMaxAgeSeconds: 2 }, "alpha-model"),
+				beta: completionsProvider(beta.command, { apiKeyMaxAgeSeconds: 2 }, "beta-model"),
+			});
+			const onReject = (source: KeySource): ((count: number) => void) =>
+				pastLimitOnReject ? passLimitOnReject(source) : count => source.emit(`key-${count + 1}`);
+
+			const streamModel = requireModel(registry, "alpha", "alpha-model");
+			const sent: string[] = [];
+			const result = await send(
+				streamModel,
+				registry.resolver(streamModel),
+				rejectingFetch(sent, 2, onReject(alpha)),
+			);
+			expect(result.stopReason).toBe("error");
+			expect(sent).toEqual(["key-1", "key-2"]);
+			expect(alpha.runs()).toBe(2);
+
+			const attempts: string[] = [];
+			const failure = await rejectionOf(
+				withAuth(
+					registry.resolver(requireModel(registry, "beta", "beta-model")),
+					rejectingAttempt(attempts, 2, onReject(beta)),
+				),
+			);
+			expect((failure as { status?: number } | undefined)?.status).toBe(401);
+			expect(attempts).toEqual(["key-1", "key-2"]);
+			expect(beta.runs()).toBe(2);
+		}
+
+		// A11
+		test("a second 401 goes back to the caller after two requests and one new run through both drivers", async () => {
+			await expectSecond401ReturnedAfterOneNewRun(false);
+		});
+
+		// A12
+		test("a second 401 still goes back to the caller when the clock passed the limit between attempts", async () => {
+			await expectSecond401ReturnedAfterOneNewRun(true);
+		});
+
+		// A12 through `authStorage.keys.resolver`
+		test("through authStorage.keys.resolver, a second 401 goes back to the caller when the clock passed the limit between attempts", async () => {
+			clocks = useFakeClocks();
+			const key = keySource(tempDir);
+			const registry = await registryWith({ acme: completionsProvider(key.command, { apiKeyMaxAgeSeconds: 2 }) });
+
+			const attempts: string[] = [];
+			const failure = await rejectionOf(
+				withAuth(authStorage.keys.resolver("acme"), rejectingAttempt(attempts, 2, passLimitOnReject(key))),
+			);
+
+			expect((failure as { status?: number } | undefined)?.status).toBe(401);
+			expect(attempts).toEqual(["key-1", "key-2"]);
+			expect(key.runs()).toBe(2);
+			// Read after the requests: the row holds the registry whose limits its key has (a collected one drops them).
+			expect(registry.getError()).toBeUndefined();
+		});
+
+		// A12 through the auth gateway's resolver
+		test("through the auth gateway, a second 401 goes back to the client when the clock passed the limit between attempts", async () => {
+			clocks = useFakeClocks();
+			const key = keySource(tempDir);
+			const registry = await registryWith({ acme: completionsProvider(key.command, { apiKeyMaxAgeSeconds: 2 }) });
+			const model = requireModel(registry, "acme");
+			const sent: string[] = [];
+			const router = createAuthGatewayRouter({
+				storage: authStorage,
+				resolveModel: () => model,
+				fetch: rejectingFetch(sent, 2, passLimitOnReject(key)),
+			});
+			let succeeded = true;
+			try {
+				const response = await router.route(
+					new Request("http://gateway.test/v1/chat/completions", {
+						method: "POST",
+						headers: { "Content-Type": "application/json" },
+						body: JSON.stringify({
+							model: "acme/acme-model",
+							messages: [{ role: "user", content: "hi" }],
+							stream: false,
+						}),
+					}),
+					"test",
+				);
+				await response.arrayBuffer();
+				succeeded = response.ok;
+			} finally {
+				router.close();
+			}
+
+			// The gateway answers the client with the upstream failure; a third request would have succeeded.
+			expect(succeeded).toBe(false);
+			expect(sent).toEqual(["key-1", "key-2"]);
+			expect(key.runs()).toBe(2);
+			// Read after the requests: the row holds the registry whose limits its key has (a collected one drops them).
+			expect(registry.getError()).toBeUndefined();
+		});
+
+		// A13
+		test("a failed age re-run sends the last output and backs off 30 s on the monotonic clock", async () => {
+			clocks = useFakeClocks();
+			const key = keySource(tempDir);
+			const registry = await registryWith({ acme: completionsProvider(key.command, { apiKeyMaxAgeSeconds: 2 }) });
+			const model = requireModel(registry, "acme");
+			const sent: string[] = [];
+			const fetch = recordingFetch(sent);
+
+			await send(model, registry.resolver(model), fetch);
+			key.emit("FAIL");
+			advanceClocks(3_000);
+			await send(model, registry.resolver(model), fetch);
+			expect(sent).toEqual(["key-1", "key-1"]);
+			expect(key.runs()).toBe(2);
+
+			key.emit("key-2");
+			advanceClocks(10_000);
+			await send(model, registry.resolver(model), fetch);
+			expect(key.runs()).toBe(2);
+			advanceClocks(21_000);
+			await send(model, registry.resolver(model), fetch);
+
+			expect(sent).toEqual(["key-1", "key-1", "key-1", "key-2"]);
+			expect(key.runs()).toBe(3);
+		});
+
+		// A14
+		test("the failure backoff of an age-limited command ignores a wall clock stepped back", async () => {
+			clocks = useFakeClocks();
+			const key = keySource(tempDir);
+			const registry = await registryWith({ acme: completionsProvider(key.command, { apiKeyMaxAgeSeconds: 2 }) });
+			const model = requireModel(registry, "acme");
+			const sent: string[] = [];
+			const fetch = recordingFetch(sent);
+
+			await send(model, registry.resolver(model), fetch);
+			key.emit("FAIL");
+			advanceClocks(3_000);
+			await send(model, registry.resolver(model), fetch);
+			expect(key.runs()).toBe(2);
+
+			clocks.wallMs -= 60 * 60 * 1_000;
+			key.emit("key-2");
+			advanceClocks(30_000);
+			await send(model, registry.resolver(model), fetch);
+
+			expect(sent).toEqual(["key-1", "key-1", "key-2"]);
+			expect(key.runs()).toBe(3);
+		});
+
+		// A20
+		test("without the setting a failed run backs off on the wall clock", async () => {
+			clocks = useFakeClocks();
+			const key = keySource(tempDir);
+			key.emit("FAIL");
+			const registry = await registryWith({ acme: completionsProvider(key.command, {}) });
+			const model = requireModel(registry, "acme");
+
+			expect(await registry.getApiKey(model)).toBeUndefined();
+			expect(key.runs()).toBe(1);
+			clocks.wallMs += 31_000;
+			await registry.getApiKey(model);
+			expect(key.runs()).toBe(2);
+			clocks.monotonicMs += 31_000;
+			await registry.getApiKey(model);
+			expect(key.runs()).toBe(2);
+		});
+
+		// A15
+		test("providers that share one key command use the smallest limit", async () => {
+			clocks = useFakeClocks();
+			const key = keySource(tempDir);
+			const registry = await registryWith({
+				alpha: completionsProvider(key.command, { apiKeyMaxAgeSeconds: 2 }, "alpha-model"),
+				beta: completionsProvider(key.command, { apiKeyMaxAgeSeconds: 60 }, "beta-model"),
+			});
+			const model = requireModel(registry, "beta", "beta-model");
+			const sent: string[] = [];
+			const fetch = recordingFetch(sent);
+
+			await send(model, registry.resolver(model), fetch);
+			key.emit("key-2");
+			advanceClocks(3_000);
+			await send(model, registry.resolver(model), fetch);
+
+			expect(sent).toEqual(["key-1", "key-2"]);
+			expect(key.runs()).toBe(2);
+		});
+
+		// A16
+		test("models.yml validation refuses a zero, negative, fractional or string limit, naming the field", async () => {
+			const key = keySource(tempDir);
+			for (const value of [0, -1, 1.5, "60"]) {
+				const registry = await registryWith({
+					acme: completionsProvider(key.command, { apiKeyMaxAgeSeconds: value }),
+				});
+				expect(registry.getError()?.message ?? "").toContain("apiKeyMaxAgeSeconds");
+			}
+		});
+
+		// A16
+		test("a built-in provider overriding only baseUrl and apiKey takes the limit", async () => {
+			clocks = useFakeClocks();
+			const key = keySource(tempDir);
+			const registry = await registryWith({
+				anthropic: {
+					baseUrl: "https://anthropic-proxy.example.com/v1",
+					apiKey: `!${key.command}`,
+					apiKeyMaxAgeSeconds: 60,
+				},
+			});
+			expect(registry.getError()).toBeUndefined();
+			const model = registry.getAll().find(candidate => candidate.provider === "anthropic");
+			if (!model) throw new Error("Expected an anthropic model");
+
+			expect(await registry.getApiKey(model)).toBe("key-1");
+			key.emit("key-2");
+			advanceClocks(59_000);
+			expect(await registry.getApiKey(model)).toBe("key-1");
+			advanceClocks(1_000);
+			expect(await registry.getApiKey(model)).toBe("key-2");
+			expect(key.runs()).toBe(2);
+		});
+
+		// A17
+		test("migrating models.json to models.yml keeps the limit", async () => {
+			const key = keySource(tempDir);
+			const ymlPath = path.join(tempDir, "models.yml");
+			await Bun.write(
+				modelsPath,
+				JSON.stringify({ providers: { acme: completionsProvider(key.command, { apiKeyMaxAgeSeconds: 60 }) } }),
+			);
+
+			new ModelRegistry(authStorage, ymlPath);
+
+			const migrated = Bun.YAML.parse(await Bun.file(ymlPath).text()) as {
+				providers?: Record<string, { apiKeyMaxAgeSeconds?: unknown }>;
+			};
+			expect(migrated.providers?.acme?.apiKeyMaxAgeSeconds).toBe(60);
+		});
+
+		// A21
+		test("an Anthropic provider retry after a 429 carries a key read after the retry wait", async () => {
+			clocks = useFakeClocks();
+			fastForwardRetryWaits();
+			const key = keySource(tempDir);
+			const registry = await registryWith({
+				acme: {
+					baseUrl: "https://acme.example.com",
+					api: "anthropic-messages",
+					apiKey: `!${key.command}`,
+					apiKeyMaxAgeSeconds: 2,
+					models: [{ id: "acme-model", name: "acme-model" }],
+				},
+			});
+			const model = requireModel(registry, "acme");
+			const sent: string[] = [];
+			const fetch: FetchImpl = async (input, init) => {
+				sent.push(sentCredential(input, init));
+				if (sent.length > 1) return okAnthropicStream();
+				key.emit("key-2");
+				return rateLimitedResponse({
+					type: "error",
+					error: { type: "rate_limit_error", message: "Too many requests" },
+				});
+			};
+
+			const result = await send(model, registry.resolver(model), fetch);
+
+			expect(result.stopReason).not.toBe("error");
+			expect(sent).toEqual(["key-1", "key-2"]);
+			expect(key.runs()).toBe(2);
+		});
+
+		// A21
+		test("an OpenAI-compatible transport retry after a 429 carries a key read after the retry wait", async () => {
+			clocks = useFakeClocks();
+			fastForwardRetryWaits();
+			const key = keySource(tempDir);
+			const registry = await registryWith({ acme: completionsProvider(key.command, { apiKeyMaxAgeSeconds: 2 }) });
+			const model = requireModel(registry, "acme");
+			const sent: string[] = [];
+			const fetch: FetchImpl = async (input, init) => {
+				sent.push(sentCredential(input, init));
+				if (sent.length > 1) return okChatCompletionStream();
+				key.emit("key-2");
+				return rateLimitedResponse({ error: { message: "Too many requests", type: "rate_limit_error" } });
+			};
+
+			const result = await send(model, registry.resolver(model), fetch);
+
+			expect(result.stopReason).not.toBe("error");
+			expect(sent).toEqual(["key-1", "key-2"]);
+			expect(key.runs()).toBe(2);
+		});
 	});
 });

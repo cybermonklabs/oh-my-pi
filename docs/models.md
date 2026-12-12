@@ -55,6 +55,7 @@ providers:
       headers:
          X-Team: platform
       authHeader: true
+      apiKeyMaxAgeSeconds: 3000 # only with a `!command` apiKey: run it again once its output is this old
       auth: apiKey
       disableStrictTools: false # set true for Anthropic-compatible endpoints that reject the strict field
       discovery:
@@ -379,6 +380,10 @@ a custom non-AWS `baseUrl` needs `remoteCompaction.enabled: true`, and `enabled:
 [compaction](./compaction.md#summary-generation). The separate Anthropic Messages `/anthropic` route has
 its own [setup](./models.md#claude-on-bedrocks-anthropic-messages-api-anthropic).
 
+### Provider value checks
+
+- `apiKeyMaxAgeSeconds` is a whole number of seconds, 1 or more; `0`, a negative number, a fraction and a string fail validation with the field named
+
 ### Model value checks
 
 - `id` is required and non-empty; optional `name`, model `baseUrl`, `contextPromotionTarget`, and `compactionModel` must also be non-empty
@@ -405,7 +410,21 @@ providers:
          X-Team-Key: "!bw get password omp-team-key"
 ```
 
-Successful command outputs are cached for the process lifetime, and concurrent requests share an in-flight execution. Failures back off for 30 seconds. Refresh callers that request `refreshCommandCredentials` (including the model hub's explicit refresh) and 401 credential recovery invalidate the relevant cached API keys and headers; an ordinary catalog refresh does not. Runtime API-key overrides, including `--api-key`, take precedence over configured credentials.
+A successful command output is kept until a 401 or an explicit credential refresh, and concurrent requests share an in-flight execution. Failures back off for 30 seconds. Refresh callers that request `refreshCommandCredentials` (including the model hub's explicit refresh) and 401 credential recovery invalidate the relevant cached API keys and headers; an ordinary catalog refresh does not. On a 401, the command runs once more and the request is sent once more with the new key; a second 401 is returned to the caller. Runtime API-key overrides, including `--api-key`, take precedence over configured credentials.
+
+A command that prints a short-lived token (a cloud identity token, or a token file that another process renews) can set `apiKeyMaxAgeSeconds` on its provider, so that the token is not kept past its life:
+
+```yaml
+providers:
+   my-gateway:
+      baseUrl: https://gateway.example.com/v1
+      apiKey: "!gcloud auth print-identity-token --audiences=my-gateway"
+      apiKeyMaxAgeSeconds: 3000
+```
+
+With it, the output is kept only while its age is below the limit. The age is measured on a monotonic clock from the start of the run that produced the output, so a change of the system clock does not make an old key look new. Once the age reaches the limit, the command runs again just before the next request is sent: after the request's header commands, after any wait for a concurrency slot, and again before each HTTP retry of that request. Requests that need the key at the same time share one run, and the request's `apiKey` and an `authHeader: true` `Authorization` header carry its output. When that run fails or prints nothing, the request sends the last successful output, the command backs off 30 seconds on the same monotonic clock, and a warning names the provider. Within one thread, providers whose `apiKey` is the same command, and a header whose value is that command, share its output and the smallest limit. A subagent worker reads an age-limited key, its `authHeader` bearer and a header whose value is that command through the main thread, so they carry the key the main thread resolved.
+
+`apiKeyMaxAgeSeconds` has no effect when `apiKey` is not a `!command`, when the provider has no `apiKey`, or under a runtime API-key override such as `--api-key`. Providers registered by extensions do not take it. Without the field, a command output is kept as described above.
 
 ## Merge and override order
 
