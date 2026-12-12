@@ -2462,6 +2462,7 @@ async function recallRestoreAnswers(
 					tools: withoutCacheControl(opened.requests[0]!.tools),
 					messages: withoutCacheControl(opened.requests[0]!.messages),
 				},
+				fullRequest: withoutCacheControl(opened.requests[0]!),
 				errors,
 				// Read after the collection, so the partial manager stays live through it.
 				loaded: manager.isHistoryLoaded(),
@@ -2521,6 +2522,7 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "file" || kind
 						expect(actual.hooks).toEqual(reference.hooks);
 						expect(actual.state).toEqual(reference.state);
 						expect(actual.request).toEqual(reference.request);
+						expect(actual.fullRequest).toEqual(reference.fullRequest);
 						expect(actual.errors).toEqual([]);
 						expect(reference.errors).toEqual([]);
 						expect(actual.loaded).toBe(false);
@@ -2682,6 +2684,7 @@ async function legacyRecallRestoreAnswers(
 						tools: withoutCacheControl(opened.requests[0]!.tools),
 						messages: withoutCacheControl(opened.requests[0]!.messages),
 					},
+					fullRequest: withoutCacheControl(opened.requests[0]!),
 					reads: startupReads,
 					ranges: startupRanges,
 					planned: planned.length,
@@ -2742,6 +2745,7 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "file" || kind
 							expect(actual.hooks).toEqual(reference.hooks);
 							expect(actual.state).toEqual(reference.state);
 							expect(actual.request).toEqual(reference.request);
+							expect(actual.fullRequest).toEqual(reference.fullRequest);
 							expect(actual.reads).toBe(1);
 							expect(actual.planned).toBe(1);
 							expect(actual.unavailable).toBe(0);
