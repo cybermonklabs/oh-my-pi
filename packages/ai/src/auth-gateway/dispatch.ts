@@ -174,7 +174,9 @@ export async function resolveGatewayApiKey(
  * In both branches we return the next `getWithCredential` result (sticky on the
  * same `sessionId`) so the client can transparently retry the pre-emit
  * failure with a fresh credential. Returning `undefined` aborts the retry
- * and surfaces the original error to the caller.
+ * and surfaces the original error to the caller: so does an auth failure of
+ * an age-limited config key (`rereadable`, see {@link ResolvedApiKey.reread})
+ * that matched no stored credential, whose recovery ended at step (b).
  */
 async function refreshGatewayApiKeyAfterAuthError(
 	storage: AuthStorage,
@@ -182,6 +184,7 @@ async function refreshGatewayApiKeyAfterAuthError(
 	sessionId: string,
 	provider: string,
 	oldKey: string,
+	rereadable: boolean,
 	error: unknown,
 	signal: AbortSignal,
 	format: string,
@@ -215,7 +218,9 @@ async function refreshGatewayApiKeyAfterAuthError(
 		if (!switched) return undefined;
 		return storage.keys.getWithCredential(provider, sessionId, modelKeyOptions(model, signal));
 	}
-	await storage.limits.invalidateMatching(provider, oldKey, { sessionId, signal });
+	const invalidated = await storage.limits.invalidateMatching(provider, oldKey, { sessionId, signal });
+	// Resolving again would run the key's command once its output passed the limit, and send a third request.
+	if (!invalidated && rereadable) return undefined;
 	logger.debug("auth-gateway retrying provider request after credential invalidation", {
 		format,
 		provider,
@@ -248,8 +253,9 @@ function modelKeyOptions(model: Model<Api>, signal: AbortSignal): AuthApiKeyOpti
  * - step (c) `lastChance` → {@link refreshGatewayApiKeyAfterAuthError} switches
  *   to a sibling (usage-limit block vs credential invalidation by error class).
  *
- * `lastKey` tracks the most recent bearer so the switch step invalidates the
- * credential that actually failed; a retry context's `previousKey` wins, since
+ * `lastServed` tracks the most recent resolution so the switch step invalidates
+ * the credential that actually failed, and knows whether it was an age-limited
+ * config key (`reread`); a retry context's `previousKey` wins, since
  * concurrent operations sharing one resolver (split judgment chunks) each know
  * the bearer they sent. Every step resolves under the scoped client's
  * credential session when `opts.client` binds the provider, so refresh,
@@ -269,7 +275,7 @@ export function buildGatewayApiKeyResolver(
 	onResolvedKey?: (resolved: ResolvedApiKey) => void,
 ): ApiKeyResolver {
 	const { storage } = opts;
-	let lastKey = initialKey.apiKey;
+	let lastServed = initialKey;
 	// One resolver serves many requests, and they fail out of order, so the
 	// token a 401 rejected is looked up from the bearer that request sent.
 	const provenance = createOAuthProvenance();
@@ -287,7 +293,7 @@ export function buildGatewayApiKeyResolver(
 			);
 			provenance.record(current);
 			if (current) {
-				lastKey = current.apiKey;
+				lastServed = current;
 				onResolvedKey?.(current);
 			}
 			return current;
@@ -307,8 +313,10 @@ export function buildGatewayApiKeyResolver(
 				},
 			);
 			provenance.record(refreshed);
-			lastKey = refreshed?.apiKey ?? lastKey;
-			if (refreshed) onResolvedKey?.(refreshed);
+			if (refreshed) {
+				lastServed = refreshed;
+				onResolvedKey?.(refreshed);
+			}
 			return refreshed;
 		}
 		const next = await refreshGatewayApiKeyAfterAuthError(
@@ -316,15 +324,18 @@ export function buildGatewayApiKeyResolver(
 			model,
 			gatewayCredentialSessionId(opts, model, sessionId),
 			model.provider,
-			previousKey ?? lastKey,
+			previousKey ?? lastServed.apiKey,
+			lastServed.reread !== undefined,
 			error,
 			sig,
 			format,
 			peer,
 		);
 		provenance.record(next);
-		lastKey = next?.apiKey ?? lastKey;
-		if (next) onResolvedKey?.(next);
+		if (next) {
+			lastServed = next;
+			onResolvedKey?.(next);
+		}
 		return next;
 	});
 }

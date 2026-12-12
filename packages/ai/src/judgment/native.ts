@@ -33,6 +33,7 @@ import { withInferenceUserAgent } from "../providers/inference-headers";
 import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "../providers/openai-vendor-model";
 import { redactSensitiveInObject } from "../providers/transform-messages";
 import type { ImageContent, Model, Usage } from "../types";
+import { currentApiKeyReread, rereadApiKey, withCurrentApiKey } from "../utils/api-key-reread";
 import { dispatchWhenOpen } from "../utils/dispatch-hold";
 import { getRetryAfterMsFromHeaders } from "../utils/retry-after";
 import { openaiDecisionsWire } from "./openai-decisions";
@@ -540,14 +541,24 @@ export class NativeJudge implements Judge {
 		requestHeaders: Readonly<Record<string, string>> | undefined,
 		hold: JudgeOptions["beforeDispatch"],
 	): Promise<unknown> {
-		const target = this.#wire.target(this.baseUrl, this.model, key);
-		const headers: Record<string, string> = {
+		let target = this.#wire.target(this.baseUrl, this.model, key);
+		let headers: Record<string, string> = {
 			...this.#headers,
 			...requestHeaders,
 			Authorization: `Bearer ${target.token}`,
 			Accept: "application/json",
 			"Content-Type": "application/json",
 		};
+		// An age-limited key is read again after each attempt's hold (a retry's after its backoff), on every
+		// round a closed gate sends the attempt back to wait: the route and the bearer follow the key read, and
+		// each other copy of the key in the headers (a header resolved with the judge) holds it too.
+		const reread = currentApiKeyReread();
+		const rereadKey =
+			reread &&
+			(async () => {
+				target = this.#wire.target(this.baseUrl, this.model, await rereadApiKey(key, signal));
+				headers = { ...withCurrentApiKey(reread, headers), Authorization: `Bearer ${target.token}` };
+			});
 		for (let attempt = 0; ; attempt++) {
 			signal?.throwIfAborted();
 			const catalogModel = this.#catalogModel;
@@ -562,20 +573,25 @@ export class NativeJudge implements Judge {
 				// step too, before `sent` is set: each attempt (the first, each retry
 				// after a 408, 429 or 5xx backoff, and each auth-retry key) reads
 				// them after the hold, and a held one sends nothing and is not retried.
-				response = await dispatchWhenOpen(hold, signal, () => {
-					if (catalogModel) assertModelCallAllowed(catalogModel);
-					sent = true;
-					const timeout = AbortSignal.timeout(this.#timeoutMs);
-					return this.#fetch(
-						target.url,
-						withInferenceUserAgent(target.url, {
-							method: "POST",
-							headers,
-							body,
-							signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-						}),
-					);
-				});
+				response = await dispatchWhenOpen(
+					hold,
+					signal,
+					() => {
+						if (catalogModel) assertModelCallAllowed(catalogModel);
+						sent = true;
+						const timeout = AbortSignal.timeout(this.#timeoutMs);
+						return this.#fetch(
+							target.url,
+							withInferenceUserAgent(target.url, {
+								method: "POST",
+								headers,
+								body,
+								signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+							}),
+						);
+					},
+					rereadKey,
+				);
 			} catch (error) {
 				// A hold that failed or was cancelled fails the judgment as itself:
 				// nothing was sent, so there is nothing to retry.

@@ -36,6 +36,7 @@ import {
 	sanitizeOpenAIResponsesAssistantHistoryItemsForReplay,
 } from "../utils";
 import { createAbortSourceTracker } from "../utils/abort";
+import { currentApiKeyReread, rereadApiKeyInHeaders } from "../utils/api-key-reread";
 import { dispatchWhenOpen } from "../utils/dispatch-hold";
 import { withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
@@ -949,9 +950,21 @@ const streamOpenAIResponsesOnce = (
 				const freshHandshake = !connection.isOpen();
 				try {
 					// A fresh handshake is traffic of its own: the socket is constructed
-					// in the same synchronous step as the hold's last check.
-					await dispatchWhenOpen(freshHandshake ? webSocketHold : undefined, requestSignal, () =>
-						connection.connect(requestSignal),
+					// in the same synchronous step as the hold's last check. Its headers
+					// were built before the payload hook and the hold, so an age-limited
+					// key is read again in the hold's preparation, on every round a closed
+					// gate sends the handshake back to wait, and the socket carries the
+					// headers that read returned.
+					let handshakeHeaders: Record<string, string> | undefined;
+					await dispatchWhenOpen(
+						freshHandshake ? webSocketHold : undefined,
+						requestSignal,
+						() => connection.connect(requestSignal, handshakeHeaders),
+						freshHandshake && currentApiKeyReread()
+							? async () => {
+									handshakeHeaders = await rereadApiKeyInHeaders(connection.headers, requestSignal);
+								}
+							: undefined,
 					);
 					if (freshHandshake && connection.handshakeHeaders) {
 						await options?.onResponse?.(

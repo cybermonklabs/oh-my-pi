@@ -1,5 +1,6 @@
 import { type Api, type AuthStorage, type Model, withAuth } from "@oh-my-pi/pi-ai";
 import { guardModelRequest } from "@oh-my-pi/pi-ai/model-call-guard";
+import { fetchWithApiKeyReread, rereadApiKey } from "@oh-my-pi/pi-ai/utils/api-key-reread";
 import type { SearchCitation, SearchResponse, SearchSource, SearchUsage } from "../types";
 import { asRecord } from "@oh-my-pi/pi-utils";
 import { SearchProviderError } from "../../../web/search/types";
@@ -179,10 +180,13 @@ export async function searchOpenRouterGrounded(params: SearchParams): Promise<Se
 		keyOrResolver,
 		// A model call like any other: each attempt passes the model-call checkpoint, which holds it while a
 		// hold stands on this model and records a refusal it meets (the query is drawn from the conversation).
-		apiKey =>
+		resolvedKey =>
 			guardModelRequest(params.model, async () => {
 				const configuredHeaders = await params.modelRegistry.resolveModelHeaders(params.model, params.signal);
-				const httpResponse = await (params.fetch ?? fetch)(
+				// Read after the header step: a slow header must not age an age-limited key.
+				const apiKey = await rereadApiKey(resolvedKey, params.signal);
+				// Each copy of the key the send carries (a header the header step resolved early too) holds the key read now.
+				const httpResponse = await fetchWithApiKeyReread(params.fetch ?? fetch)(
 					`${params.model.baseUrl.replace(/\/+$/, "")}/chat/completions`,
 					{
 						method: "POST",

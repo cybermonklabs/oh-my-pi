@@ -32,6 +32,7 @@ import type {
 	ToolCall,
 } from "../types";
 import { normalizeSystemPrompts } from "../utils";
+import { deriveApiKeyCredential } from "../utils/api-key-reread";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { extractGoogleValidationUrl, formatGoogleValidationRequiredMessage } from "../utils/google-validation";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
@@ -529,6 +530,15 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 			const isAntigravity = model.provider === "google-antigravity";
 			const parsedCredentials = parseGeminiCliCredentials(apiKeyRaw);
 			const { accessToken, projectId } = parsedCredentials;
+			// Requests carry the token of this JSON key: a key read again before a send (a retry
+			// included, `transportFetch`) puts its own token there.
+			deriveApiKeyCredential(key => {
+				try {
+					return parseGeminiCliCredentials(key).accessToken;
+				} catch {
+					return undefined;
+				}
+			});
 			// AuthStorage already refreshed credentials before threading them
 			// here (see {@link OAUTH_REFRESH_SKEW_MS}). If the credential lands
 			// expired we bail rather than POSTing a stale token; the next call

@@ -164,6 +164,11 @@ export class ResponsesWebSocketConnection {
 		return this.#handshakeHeaders;
 	}
 
+	/** The headers of this socket's handshake: the ones it was built with, or those {@link connect} was given. */
+	get headers(): Record<string, string> {
+		return this.#options.headers;
+	}
+
 	get closedError(): ResponsesWebSocketTransportError | undefined {
 		return this.#closedError;
 	}
@@ -202,7 +207,14 @@ export class ResponsesWebSocketConnection {
 		);
 	}
 
-	async connect(signal?: AbortSignal): Promise<void> {
+	/**
+	 * Open the socket, or join the handshake already in progress. The socket is constructed before the first
+	 * await, so a caller that connects in the step of a dispatch hold's last check starts the handshake in
+	 * that step. `headers`, when given, replace the ones the connection was built with for a socket opened
+	 * here: the caller read them after its last wait (an age-limited key read again in the hold's
+	 * preparation, see `dispatchWhenOpen`). Joining a handshake, or an open socket, takes none of them.
+	 */
+	async connect(signal?: AbortSignal, headers?: Record<string, string>): Promise<void> {
 		if (signal?.aborted) {
 			throw new ResponsesWebSocketTransportError("aborted", "connect", "request was aborted", {
 				cause: signal.reason,
@@ -239,6 +251,7 @@ export class ResponsesWebSocketConnection {
 				),
 			this.#options.connectTimeoutMs,
 		);
+		if (headers) this.#options = { ...this.#options, headers };
 		try {
 			const socketOptions: Bun.WebSocketOptions = { headers: this.#options.headers, proxy: this.#options.proxy };
 			let socket: Bun.WebSocket;

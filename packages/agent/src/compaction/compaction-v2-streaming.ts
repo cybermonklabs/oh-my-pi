@@ -30,6 +30,7 @@ import {
 	resolveOpenAIRequestSetup,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
+import { currentApiKeyReread, rereadApiKey, withCurrentApiKey } from "@oh-my-pi/pi-ai/utils/api-key-reread";
 import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { armPreResponseTimeout } from "@oh-my-pi/pi-ai/utils/idle-iterator";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
@@ -345,6 +346,10 @@ async function sendCompactionV2Streaming(
 	for (let attempt = 0; attempt <= V2_COMPACTION_MAX_RETRIES; attempt++) {
 		let sent = false;
 		try {
+			// Each other copy of the key the request carries (`model.headers`, which a caller can freeze with an
+			// `authHeader` bearer that wins over the key's own) holds the key read too.
+			const reread = currentApiKeyReread();
+			let sendModel = model;
 			// Held before the attempt's timeout is armed: the timeout bounds the
 			// provider, and a `/pause` that outlasted it would otherwise fail a held
 			// compaction instead of sending it on resume. Each retry holds again.
@@ -355,27 +360,41 @@ async function sendCompactionV2Streaming(
 			// stops its clock while it holds and starts it again when it leaves.
 			// The attempt reads the model-call guards in that same step, right
 			// before its fetch, so a refusal recorded during the hold holds it.
-			return await dispatchWhenOpen(options?.beforeDispatch, signal, () => {
-				sent = true;
-				const timeoutSignal = armPreResponseTimeout(signal, options?.timeoutMs ?? V2_COMPACTION_TIMEOUT_MS).signal;
-				return attemptCompactionV2Streaming(
-					endpoint,
-					apiKey,
-					model,
-					guardedModel,
-					request,
-					fetchImpl,
-					timeoutSignal,
-					{
-						codexMetadata,
-						providerSessionState: options?.providerSessionState,
-						codexCompaction: options?.codexCompaction,
-						preferWebsockets: options?.preferWebsockets,
-						codexAccessPrograms: options?.codexAccessPrograms,
-						beforeDispatch: options?.beforeDispatch,
-					},
-				);
-			});
+			// An age-limited key is read again after the hold, on every round, so a
+			// retry also sends a key read after its backoff.
+			return await dispatchWhenOpen(
+				options?.beforeDispatch,
+				signal,
+				() => {
+					sent = true;
+					const timeoutSignal = armPreResponseTimeout(
+						signal,
+						options?.timeoutMs ?? V2_COMPACTION_TIMEOUT_MS,
+					).signal;
+					return attemptCompactionV2Streaming(
+						endpoint,
+						apiKey,
+						sendModel,
+						guardedModel,
+						request,
+						fetchImpl,
+						timeoutSignal,
+						{
+							codexMetadata,
+							providerSessionState: options?.providerSessionState,
+							codexCompaction: options?.codexCompaction,
+							preferWebsockets: options?.preferWebsockets,
+							codexAccessPrograms: options?.codexAccessPrograms,
+							beforeDispatch: options?.beforeDispatch,
+						},
+					);
+				},
+				reread &&
+					(async () => {
+						apiKey = await rereadApiKey(apiKey, signal);
+						if (model.headers) sendModel = { ...model, headers: withCurrentApiKey(reread, model.headers) };
+					}),
+			);
 		} catch (err) {
 			// A hold that failed or was cancelled fails the compaction as itself:
 			// nothing was sent, so there is nothing to retry.

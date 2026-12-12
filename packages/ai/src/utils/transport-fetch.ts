@@ -3,6 +3,12 @@ import { assertModelCallAllowed } from "../model-call-guard";
 import { coworkFetch } from "../providers/cowork-fetch";
 import { withInferenceUserAgent } from "../providers/inference-headers";
 import type { Api, DispatchHold, FetchImpl, Model, TransportWrapper } from "../types";
+import {
+	currentApiKeyReread,
+	fetchWithApiKeyReread,
+	markApiKeyReadAtSend,
+	rereadApiKeyForSend,
+} from "./api-key-reread";
 import { dispatchWhenOpen, reportDispatch } from "./dispatch-hold";
 import { preResponseGuard } from "./idle-iterator";
 import { getProxyForProvider, withProxyInit } from "./proxy";
@@ -68,6 +74,13 @@ type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: TransportFetchStamp };
  * awaited. As the POST is handed to `fetchImpl`, in that same step, each hold
  * is told it goes out ({@link DispatchHold.onDispatch}).
  *
+ * An attempt whose key can be read again (`utils/api-key-reread`) reads it
+ * after the holds open, on every round a closed gate sends the request back to
+ * wait, before each HTTP send, a provider's own retries included; a request
+ * still carrying an earlier key of the attempt sends the key read instead.
+ * Traffic sent through {@link withoutDispatchHold} is not an inference attempt
+ * and does not read it.
+ *
  * `wrap` is the caller's `wrapTransport`: a wrapper around the built fetch,
  * for a caller that must *see* each attempt and its response — the only way
  * to answer a provider SDK's own HTTP retry loop, whose budget is a
@@ -115,7 +128,7 @@ export function transportFetch(
 	const holds = stamp ? [...stamp.holds] : [];
 	if (addHold) holds.push(addHold);
 	const wraps = addWrap ? [...(stamp?.wraps ?? []), addWrap] : (stamp?.wraps ?? []);
-	return buildTransportFetch(model, base, holds, wraps, wraps.length > 0);
+	return buildTransportFetch(model, base, holds, wraps, wraps.length > 0, true);
 }
 
 /**
@@ -149,7 +162,7 @@ export function withoutDispatchHold(fetchImpl: FetchImpl): FetchImpl {
 	if (!stamp || (stamp.holds.length === 0 && !stamp.live)) return fetchImpl;
 	// Not live, so a hold given for it later builds another transport instead
 	// of gating this one.
-	stamp.unheld ??= buildTransportFetch(stamp.model, stamp.base, [], [], false);
+	stamp.unheld ??= buildTransportFetch(stamp.model, stamp.base, [], [], false, false);
 	return stamp.unheld;
 }
 
@@ -204,6 +217,12 @@ type TransportRequestInit = RequestInit & {
  * `authorize` runs just before the call; a fetch that wraps a transport must
  * itself send through this helper to keep the ordering.
  *
+ * An authorization can take time (an attestation, a token mint). An attempt
+ * whose key can be read again (`utils/api-key-reread`) therefore reads it
+ * after the authorization too, and the request carries the key read: in the
+ * transport's barrier, or here before the call to any other fetch that does
+ * not read it after its own wait.
+ *
  * The step rides on the request's init, so a caller's `wrapTransport` must
  * pass on the init it was given, as it must for the body and the signal.
  */
@@ -217,7 +236,7 @@ export async function fetchAuthorizedAtWire(
 		const deferred: TransportRequestInit = { ...init, [WIRE_AUTHORIZATION]: authorize };
 		return fetchImpl(input, deferred);
 	}
-	return fetchImpl(input, await authorize(init));
+	return fetchWithApiKeyReread(fetchImpl)(input, await authorize(init));
 }
 
 function buildTransportFetch(
@@ -226,6 +245,8 @@ function buildTransportFetch(
 	holds: DispatchHold[],
 	wraps: readonly TransportWrapper[],
 	live: boolean,
+	/** Whether its requests are inference attempts, which read an age-limited key again; the unheld build's are not. */
+	inference: boolean,
 ): TransportFetch {
 	const proxyUrl = getProxyForProvider(model.provider);
 
@@ -234,6 +255,7 @@ function buildTransportFetch(
 		const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
 		const authorize = (init as TransportRequestInit | undefined)?.[WIRE_AUTHORIZATION];
 		const skipDispatchReport = (init as TransportRequestInit | undefined)?.[SKIP_DISPATCH_REPORT] === true;
+		const reread = inference ? currentApiKeyReread() : undefined;
 		// A pre-response budget bounds the provider's latency, so its clock must
 		// not run while we prepare the request or hold it: a hold a human
 		// releases would otherwise fail the resumed request with `TimeoutError`
@@ -248,6 +270,7 @@ function buildTransportFetch(
 		const debug = isRequestDebugEnabled() ? await createFetchRequestDebugSession(input, init) : undefined;
 		const prepared = init;
 		let wireInit = init;
+		let wireInput = input;
 		// The holds' probes are read in the same synchronous step as the call
 		// below, so nothing in this callback may await before `base` runs:
 		// recording the origin and restarting the pre-response clock are both
@@ -265,7 +288,7 @@ function buildTransportFetch(
 				if (method === "POST" && (holds.length > 0 || authorize)) assertModelCallAllowed(model);
 				// Recorded for the request that is now going out, not for one a
 				// hold still gates or an abort cancelled.
-				if (method === "POST") recordDispatchOrigin(model, input);
+				if (method === "POST") recordDispatchOrigin(model, wireInput);
 				deadline?.resume();
 				// Each hold hears of the request it held going out (`DispatchHold.onDispatch`), and of no request
 				// the step above stopped: nothing between this and the call can still stop it. Told as the
@@ -273,13 +296,20 @@ function buildTransportFetch(
 				// whatever it runs before it returns (a gateway that answers in the call) is the provider's time,
 				// after the send, not ours.
 				if (method === "POST" && !skipDispatchReport) reportDispatch(holds);
-				return base(input, wireInit);
+				return base(wireInput, wireInit);
 			},
 			// Authorized after the last wait, so what goes out was authorized
-			// for the moment it goes out (see `fetchAuthorizedAtWire`).
-			authorize &&
+			// for the moment it goes out (see `fetchAuthorizedAtWire`). An age-limited
+			// key is read again in the same step, and the request then carries the
+			// key read in place of each earlier key of its attempt; an authorization
+			// that may take time (an attestation, a token mint) is followed by one
+			// more read, so no copy of the key the request carries is older than it.
+			(authorize || reread) &&
 				(async () => {
-					wireInit = await authorize(prepared ?? {});
+					let next = prepared;
+					if (reread) [wireInput, next] = await rereadApiKeyForSend(wireInput, prepared, signal);
+					wireInit = authorize ? await authorize(next ?? {}) : next;
+					if (reread && authorize) [wireInput, wireInit] = await rereadApiKeyForSend(wireInput, wireInit, signal);
 				}),
 		);
 		return debug ? debug.wrapResponse(response) : response;
@@ -289,7 +319,8 @@ function buildTransportFetch(
 	const fetch = wraps.reduce<TransportFetch>((wrapped, wrap) => wrap(wrapped), inner);
 	if (base.preconnect) fetch.preconnect = base.preconnect;
 	fetch[TRANSPORT_FETCH] = { model, base, holds, wraps, live };
-	return fetch;
+	// An inference build reads an age-limited key in its barrier's preparation: a caller's per-send read wraps nothing.
+	return inference ? markApiKeyReadAtSend(fetch) : fetch;
 }
 
 /**
@@ -306,7 +337,7 @@ function layerWrapper(live: TransportFetch, stamp: TransportFetchStamp, wrap: Tr
 		wraps: [...stamp.wraps, wrap],
 		live: true,
 	};
-	return fetch;
+	return markApiKeyReadAtSend(fetch);
 }
 
 const dispatchOrigins = new Map<string, string>();

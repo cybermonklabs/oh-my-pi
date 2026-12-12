@@ -216,6 +216,7 @@ import type {
 	Usage,
 } from "../types";
 import { normalizeSystemPrompts, normalizeToolCallId } from "../utils";
+import { currentApiKeyReread, rereadApiKeyInHeaders } from "../utils/api-key-reread";
 import {
 	type CursorExecResolvedCarrier,
 	clearStreamingPartialJson,
@@ -913,6 +914,8 @@ function readConnectFrameMessage(frame: Uint8Array): Uint8Array {
 function createHttp1RunTransport(options: CursorHttp1RunTransportOptions): CursorRunTransport {
 	const abortController = new AbortController();
 	const signal = options.signal ? AbortSignal.any([options.signal, abortController.signal]) : abortController.signal;
+	// The transport fetch: RunSSE and every BidiAppend (run request, heartbeats, tool results) send these
+	// headers, some long after they were built, and each send carries the key read after its hold.
 	const fetchImpl = options.fetch;
 	const requestId = create(BidiRequestIdSchema, { requestId: options.requestId });
 	const pendingAppends: CursorPendingAppend[] = [];
@@ -1600,13 +1603,26 @@ function streamCursorWithWireMode(
 				// fallbacks) reads the model-call guards in that same step, after the `onPayload` hooks, the
 				// proxy tunnel and the hold. A held request fails like any other send error and ends with the
 				// output streamed so far.
+				//
+				// The headers were built before all of those waits. An age-limited key is read again after the
+				// hold opens, in its preparation, on every round a closed gate sends the request back to wait,
+				// and `client.request` sends the headers that read returned.
+				let h2Headers = requestHeaders;
 				runTransport = await stream.trackLocalWork(
-					dispatchWhenOpen(options?.beforeDispatch, options?.signal, () => {
-						assertModelCallAllowed(model);
-						const opened = wrapHttp2RunTransport(client.request(requestHeaders));
-						reportDispatch(options?.beforeDispatch);
-						return opened;
-					}),
+					dispatchWhenOpen(
+						options?.beforeDispatch,
+						options?.signal,
+						() => {
+							assertModelCallAllowed(model);
+							const opened = wrapHttp2RunTransport(client.request(h2Headers));
+							reportDispatch(options?.beforeDispatch);
+							return opened;
+						},
+						currentApiKeyReread() &&
+							(async () => {
+								h2Headers = await rereadApiKeyInHeaders(requestHeaders, options?.signal);
+							}),
+					),
 				);
 			} else {
 				// The model-call guards' read before the request is built (see the HTTP/2 branch above). The

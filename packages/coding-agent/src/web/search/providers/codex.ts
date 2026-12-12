@@ -7,6 +7,7 @@
 import { type Api, type AuthStorage, type FetchImpl, type Model, withAuth, withOAuthAccess } from "@oh-my-pi/pi-ai";
 import { guardModelRequest } from "@oh-my-pi/pi-ai/model-call-guard";
 import { resolveCodexResponsesUrl } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
+import { fetchWithApiKeyReread, rereadApiKey } from "@oh-my-pi/pi-ai/utils/api-key-reread";
 import {
 	applyCodexResidencyHeader,
 	CODEX_BASE_URL,
@@ -387,7 +388,8 @@ async function callCodexSearch(
 		instructions: options.systemPrompt ?? DEFAULT_INSTRUCTIONS,
 	};
 
-	const fetchImpl = options.fetch ?? fetch;
+	// Each copy of the key the send carries (a header the header step resolved early too) holds the key read before it.
+	const fetchImpl = fetchWithApiKeyReread(options.fetch ?? fetch);
 	const response = await fetchImpl(options.transport.url, {
 		method: "POST",
 		headers,
@@ -569,10 +571,12 @@ export async function searchCodex(params: SearchParams): Promise<SearchResponse>
 		// Re-resolved per attempt so a retried or rotated credential sees the
 		// registry headers current at call time.
 		const requestTransport = await resolveCodexSearchTransport(params);
+		// Read after the header step: a slow header must not age an age-limited key.
+		const accessToken = await rereadApiKey(auth.accessToken, params.signal);
 		// A model call like any other: the model-call checkpoint holds it while a hold stands on this model,
 		// and a refusal it meets is recorded (the query is drawn from the conversation).
 		return guardModelRequest(params.model, () =>
-			callCodexSearch(auth, query, {
+			callCodexSearch({ ...auth, accessToken }, query, {
 				signal: params.signal,
 				timeoutMs: params.timeoutMs,
 				systemPrompt: params.systemPrompt,

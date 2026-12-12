@@ -20,6 +20,7 @@ import {
 	withAuth,
 } from "@oh-my-pi/pi-ai";
 import { buildAnthropicSystemBlocks, wrapFetchForCch } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { fetchWithApiKeyReread, rereadApiKey } from "@oh-my-pi/pi-ai/utils/api-key-reread";
 import {
 	anthropicApiVersionAcceptsSamplingParams,
 	resolveAnthropicApiVersion,
@@ -192,7 +193,9 @@ async function callSearch(
 
 	// OAuth requests inject the CC billing header (buildSystemBlocks); patch its
 	// cch attestation like the streaming path instead of shipping `cch=00000`.
-	const doFetch = auth.isOAuth ? wrapFetchForCch(fetchImpl) : fetchImpl;
+	// Each copy of the key the send carries (a header the header step resolved early too) holds the key read before it.
+	const send = fetchWithApiKeyReread(fetchImpl);
+	const doFetch = auth.isOAuth ? wrapFetchForCch(send) : send;
 	const response = await doFetch(url, {
 		method: "POST",
 		headers,
@@ -349,9 +352,11 @@ export async function searchAnthropic(params: SearchParams): Promise<SearchRespo
 	);
 	const response = await withAuth(
 		keyOrResolver,
-		async key => {
-			const auth = buildAnthropicAuthConfig(key, baseUrl, { isOAuth: params.model.isOAuth });
+		async resolvedKey => {
 			const configuredHeaders = await params.modelRegistry.resolveModelHeaders(params.model, params.signal);
+			// Read after the header step: a slow header must not age an age-limited key.
+			const key = await rereadApiKey(resolvedKey, params.signal);
+			const auth = buildAnthropicAuthConfig(key, baseUrl, { isOAuth: params.model.isOAuth });
 			// Mirror the main Messages path: OAuth requests need a Claude-Code-shaped
 			// metadata.user_id (`{session_id, account_uuid?, device_id}`) so the
 			// CC billing header + system fingerprint installed by

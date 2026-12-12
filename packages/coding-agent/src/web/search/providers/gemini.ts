@@ -18,6 +18,11 @@ import {
 	withOAuthAccess,
 } from "@oh-my-pi/pi-ai";
 import { guardedRequestUrl, guardModelRequest } from "@oh-my-pi/pi-ai/model-call-guard";
+import {
+	currentApiKeyReread,
+	deriveApiKeyCredential,
+	fetchWithApiKeyReread,
+} from "@oh-my-pi/pi-ai/utils/api-key-reread";
 import { clampThinkingLevelForModel, resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
 import { parseCloudflareCredential } from "@oh-my-pi/pi-catalog/wire/cloudflare";
 import { getAntigravityHeaders, getGeminiCliHeaders } from "@oh-my-pi/pi-catalog/wire/gemini-headers";
@@ -478,9 +483,17 @@ async function callGeminiSearch(
 	return finalizeGeminiSearchResult(await parseGeminiSearchStream(response.body, model), fetchImpl, signal);
 }
 
+/**
+ * The credential a Gemini developer request carries for `key`: the gateway
+ * token inside it where the endpoint is a Cloudflare AI Gateway.
+ */
+function geminiDeveloperCredential(key: string, endpoint: GeminiDeveloperEndpoint): string | undefined {
+	return endpoint.isCloudflareGateway ? parseCloudflareCredential(key)?.token : key;
+}
+
 async function callGeminiDeveloperSearch(
 	guardModel: Model<Api>,
-	apiKey: string,
+	resolvedKey: string,
 	endpoint: GeminiDeveloperEndpoint,
 	configuredHeaders: Record<string, string> | undefined,
 	model: string,
@@ -493,6 +506,10 @@ async function callGeminiDeveloperSearch(
 	signal: AbortSignal | undefined,
 	timeoutMs: number | undefined,
 ): Promise<GeminiSearchResult> {
+	const apiKey = geminiDeveloperCredential(resolvedKey, endpoint);
+	if (!apiKey) {
+		throw new SearchProviderError("gemini", "Selected Gemini credential is empty", 401);
+	}
 	const normalizedSystemPrompt = systemPrompt?.toWellFormed();
 	const requestBody: Record<string, unknown> = {
 		contents: [
@@ -520,6 +537,8 @@ async function callGeminiDeveloperSearch(
 		requestBody.generationConfig = generationConfig;
 	}
 
+	// A key read again before a send puts the gateway token inside it in place of this one.
+	if (endpoint.isCloudflareGateway) deriveApiKeyCredential(key => geminiDeveloperCredential(key, endpoint));
 	// Each attempt (the first and every retry after its backoff) reads the model-call guards first.
 	const response = await fetchWithRetry(
 		guardedRequestUrl(guardModel, `${endpoint.url}/models/${model}:streamGenerateContent?alt=sse`),
@@ -535,7 +554,9 @@ async function callGeminiDeveloperSearch(
 			},
 			body: JSON.stringify(requestBody),
 			signal: withHardTimeout(signal, timeoutMs),
-			fetch: fetchImpl,
+			// Each attempt, a retry after its wait included, reads an age-limited key right before it goes
+			// out, and every copy of the key in these headers (an `authHeader` bearer too) carries the key read.
+			fetch: fetchWithApiKeyReread(fetchImpl ?? fetch),
 			maxAttempts: MAX_RETRIES + 1,
 			defaultDelayMs: attempt => BASE_DELAY_MS * 2 ** attempt,
 			maxDelayMs: RATE_LIMIT_BUDGET_MS,
@@ -544,7 +565,9 @@ async function callGeminiDeveloperSearch(
 
 	if (!response.ok) {
 		const rawErrorText = await response.text();
-		const errorText = apiKey ? rawErrorText.split(apiKey).join("[redacted]") : rawErrorText;
+		// The credential the latest attempt sent: the attempt's key as last read.
+		const sentApiKey = geminiDeveloperCredential(currentApiKeyReread()?.key ?? resolvedKey, endpoint) ?? apiKey;
+		const errorText = rawErrorText.split(sentApiKey).join("[redacted]");
 		const classified = classifyProviderHttpError("gemini", response.status, errorText);
 		if (classified) throw classified;
 		throw new SearchProviderError(
@@ -628,16 +651,13 @@ export async function searchGemini(params: GeminiSearchParams): Promise<SearchRe
 		const keyOrResolver = params.modelRegistry.resolver(params.model, params.sessionId);
 		result = await withAuth(
 			keyOrResolver,
-			async storedApiKey => {
+			async resolvedKey => {
 				const configuredHeaders = await params.modelRegistry.resolveModelHeaders(params.model, params.signal);
-				const apiKey = endpoint.isCloudflareGateway ? parseCloudflareCredential(storedApiKey)?.token : storedApiKey;
-				if (!apiKey) {
-					throw new SearchProviderError("gemini", "Selected Gemini credential is empty", 401);
-				}
+				// Each attempt reads the key after the header step and any retry wait (see `callGeminiDeveloperSearch`).
 				return guardModelRequest(params.model, () =>
 					callGeminiDeveloperSearch(
 						params.model,
-						apiKey,
+						resolvedKey,
 						endpoint,
 						configuredHeaders,
 						selectedModel,

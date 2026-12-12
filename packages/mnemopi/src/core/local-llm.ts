@@ -354,8 +354,10 @@ export async function callRemoteLlm(
 	try {
 		return await guardModelRequest(model, async () => {
 			// withAuth re-resolves the key on 401 (force-refresh, then sibling
-			// rotation) when the configured key is a resolver. An empty static key
-			// attempts without an Authorization header (local/proxy setups).
+			// rotation) when the configured key is a resolver; `fetchImpl` reads an
+			// age-limited key again for each fetchWithRetry attempt, after the wait
+			// before it. An empty static key attempts without an Authorization
+			// header (local/proxy setups).
 			const response = await withAuth(llmApiKey(), async key => {
 				// The deadline bounds the endpoint, not a wait the host imposes, so
 				// wait the hold out before arming it. This wait does not gate the

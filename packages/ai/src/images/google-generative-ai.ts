@@ -1,6 +1,7 @@
 import type { Model } from "@oh-my-pi/pi-catalog/types";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { fetchWithApiKeyReread, rereadApiKey } from "../utils/api-key-reread";
 import { errorMessage, ImageApiError, imageBaseUrl, modelHeaders, usageFromWire, validateImageInput } from "./shared";
 import type { GeneratedImage, ImageGenerationOptions, ImageGenerationRequest, ImageGenerationResult } from "./types";
 
@@ -62,7 +63,8 @@ export async function generateGoogleImage(
 		request.aspectRatio || request.imageSize
 			? { aspectRatio: request.aspectRatio, imageSize: request.imageSize }
 			: undefined;
-	const fetchImpl = options.fetch ?? fetch;
+	// Each copy of the key a send carries (a header the header step resolved early too) holds the key read before it.
+	const fetchImpl = fetchWithApiKeyReread(options.fetch ?? fetch);
 	const body = {
 		contents: geminiImageContents(request),
 		generationConfig: {
@@ -73,13 +75,16 @@ export async function generateGoogleImage(
 	};
 	const response = await withAuth(
 		options.apiKey,
-		async key => {
+		async resolvedKey => {
+			const configuredHeaders = await modelHeaders(model, options.signal);
+			// Read after the header step: a slow header must not age an age-limited key.
+			const key = await rereadApiKey(resolvedKey, options.signal);
 			const result = await fetchImpl(
 				`${imageBaseUrl(model)}/models/${encodeURIComponent(model.requestModelId ?? model.id)}:generateContent`,
 				{
 					method: "POST",
 					headers: {
-						...(await modelHeaders(model, options.signal)),
+						...configuredHeaders,
 						"Content-Type": "application/json",
 						"x-goog-api-key": key,
 					},

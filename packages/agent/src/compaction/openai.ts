@@ -55,6 +55,7 @@ import {
 	stripOpenAIResponsesOutputOnlyStatusesForReplay,
 	truncateResponseItemId,
 } from "@oh-my-pi/pi-ai/utils";
+import { currentApiKeyReread, rereadApiKeyInHeaders } from "@oh-my-pi/pi-ai/utils/api-key-reread";
 import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { armPreResponseTimeout } from "@oh-my-pi/pi-ai/utils/idle-iterator";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
@@ -1083,8 +1084,11 @@ async function sendOpenAiRemoteCompaction(
 	//
 	// Codex's DeviceCheck attestation is ephemeral, so it is minted after the
 	// hold answers, and again on every round a closed gate sends the request
-	// back to wait.
+	// back to wait. An age-limited key is read again in that step too, after the
+	// header step, the hold and the attestation, and each copy of it in the
+	// headers carries the key read.
 	let wireHeaders = headers;
+	const rereadsKey = currentApiKeyReread() !== undefined;
 	const response = await dispatchWhenOpen(
 		opts?.beforeDispatch,
 		signal,
@@ -1097,10 +1101,11 @@ async function sendOpenAiRemoteCompaction(
 				signal: armPreResponseTimeout(signal, opts?.timeoutMs ?? REMOTE_COMPACTION_TIMEOUT_MS).signal,
 			});
 		},
-		isCodexResponses
+		isCodexResponses || rereadsKey
 			? async () => {
-					const attestation = await getCodexAttestationHeader(codexAccountId);
-					wireHeaders = attestation ? { ...headers, [OPENAI_HEADERS.ATTESTATION]: attestation } : headers;
+					const attestation = isCodexResponses ? await getCodexAttestationHeader(codexAccountId) : undefined;
+					const keyed = rereadsKey ? await rereadApiKeyInHeaders(headers, signal) : headers;
+					wireHeaders = attestation ? { ...keyed, [OPENAI_HEADERS.ATTESTATION]: attestation } : keyed;
 				}
 			: undefined,
 	);
@@ -1163,8 +1168,10 @@ async function sendOpenAiRemoteCompaction(
  *
  * On chat-completions endpoints the model's request headers are resolved for
  * each call, its wire id is sent (llama.cpp requires it), and `opts.apiKey` is
- * forwarded as `Authorization: Bearer`. Custom summarizers receive no model
- * credentials. `opts.onPayload` can inspect or replace either request body.
+ * forwarded as `Authorization: Bearer`, read again after the last wait before
+ * the send (the header step, `opts.onPayload`, the dispatch hold; see
+ * `rereadApiKeyInHeaders`). Custom summarizers receive no model credentials.
+ * `opts.onPayload` can inspect or replace either request body.
  * Callers wrap this in `withAuth` so 401s force-refresh through the standard
  * credential rotation policy. `opts.model` is the session's model: the POST
  * passes pi-ai's model-call checkpoint as that model's call, so no remote
@@ -1231,16 +1238,29 @@ async function postRemoteCompaction(
 	// Held before the timeout is armed, sent in the same synchronous step as the
 	// last read of the hold's probe, and timed by a pre-response guard a
 	// holding transport stops, like the Responses request above. The model-call
-	// guards are read in that step too.
-	const response = await dispatchWhenOpen(opts.beforeDispatch, signal, () => {
-		assertModelCallAllowed(model);
-		return (opts.fetch ?? fetch)(endpoint, {
-			method: "POST",
-			headers,
-			body: stringifyJson(body),
-			signal: armPreResponseTimeout(signal, opts.timeoutMs ?? REMOTE_COMPACTION_TIMEOUT_MS).signal,
-		});
-	});
+	// guards are read in that step too. An age-limited key is read again after
+	// the last wait before the send (the header step, the payload hook, the
+	// hold), on every round a closed gate sends the request back to wait, and
+	// each copy of it in the headers, a configured `authHeader` bearer
+	// included, carries the key read.
+	let wireHeaders = headers;
+	const response = await dispatchWhenOpen(
+		opts.beforeDispatch,
+		signal,
+		() => {
+			assertModelCallAllowed(model);
+			return (opts.fetch ?? fetch)(endpoint, {
+				method: "POST",
+				headers: wireHeaders,
+				body: stringifyJson(body),
+				signal: armPreResponseTimeout(signal, opts.timeoutMs ?? REMOTE_COMPACTION_TIMEOUT_MS).signal,
+			});
+		},
+		currentApiKeyReread() &&
+			(async () => {
+				wireHeaders = await rereadApiKeyInHeaders(headers, signal);
+			}),
+	);
 
 	if (!response.ok) {
 		// The decoded body is the cause, so a `cyber_policy` refusal the endpoint relays reaches the guards
