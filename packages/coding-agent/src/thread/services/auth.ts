@@ -22,6 +22,11 @@
  *   {@link prewarmModelRegistryMirror} builds and composes a mirror eagerly.
  * - The Anthropic slow-mode lane registry: the worker's process singleton takes
  *   its lanes from main's, so every thread shares one state per account.
+ * - The outputs of age-limited `!command` keys (`apiKeyMaxAgeSeconds`): main
+ *   posts each output it records to every worker, ahead of any reply that
+ *   carries it, and answers a worker's read of one command with its output and
+ *   how long that stays current, so a worker's sends recognize and refresh
+ *   every copy of such a key (see `config/resolve-config-value.ts`).
  */
 import { AuthStorage, type SessionRestrictionLease, type UsageProvider } from "@oh-my-pi/pi-ai";
 import { AuthBrokerError, AuthBrokerStreamUnsupportedError } from "@oh-my-pi/pi-ai/auth-broker";
@@ -37,6 +42,15 @@ import {
 } from "@oh-my-pi/pi-ai/error";
 import { logger } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../config/model-registry";
+import {
+	answerCommandOutput,
+	attachCommandOutputOwner,
+	type CommandOutputGrant,
+	type CommandOutputOwner,
+	type CommandOutputRecord,
+	receiveCommandOutput,
+	watchCommandOutputs,
+} from "../../config/resolve-config-value";
 import {
 	AnthropicSlowModeController,
 	type AnthropicSlowModeHookOptions,
@@ -78,6 +92,17 @@ export interface AuthServiceGlobals {
 	readonly slowModeLanes: AnthropicSlowModeLanes;
 	/** The worker hands main its mirror host at boot; {@link prewarmModelRegistryMirror} calls it. */
 	readonly attachMirrorHost: (host: MirrorHost) => void;
+	/** Main's age-limited `!command` outputs, which the worker reads through main (see `resolve-config-value`). */
+	readonly commandOutputs: CommandOutputService;
+}
+
+/**
+ * The outputs of age-limited `!command` keys that main records, as a worker reads them: a
+ * subscription to each new output (plus every earlier one) and main's output of one command now.
+ * Main posts each output on the worker's link before any reply that carries it.
+ */
+interface CommandOutputService extends CommandOutputOwner {
+	watch(listener: WireCallback<[command: string, grant: CommandOutputGrant]>): Promise<readonly CommandOutputRecord[]>;
 }
 
 /** One `sessions.restrict` lease a worker holds, by the id it knows. */
@@ -186,6 +211,21 @@ function authAvailability(storage: AuthStorage, providers: readonly string[]): A
 	for (const provider of domain) table[provider] = providerAvailability(storage, provider);
 	return table;
 }
+
+/** Main-side {@link CommandOutputService} for one worker; its subscription ends when the worker exits. */
+function serveCommandOutputs(state: PeerAuthState): CommandOutputService {
+	return {
+		watch: async listener => {
+			const { outputs, unsubscribe } = watchCommandOutputs((command, grant) =>
+				settleQuietly(listener(command, grant)),
+			);
+			trackWorkerSubscription(state.subscriptions, unsubscribe);
+			return outputs;
+		},
+		current: command => answerCommandOutput(command),
+	};
+}
+
 /** Main-side implementation of {@link AuthStorageProtocol} for one worker. */
 function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStorageProtocol> {
 	return {
@@ -436,14 +476,26 @@ function registerAuthErrors(): void {
 	registerRpcError("AuthBrokerStreamUnsupportedError", message => new AuthBrokerStreamUnsupportedError(message));
 }
 
-function isAuthServiceGlobals(
-	value: unknown,
-): value is { slowModeLanes: unknown; attachMirrorHost: (host: MirrorHost) => unknown } {
+function isCommandOutputService(value: unknown): value is CommandOutputService {
+	return (
+		typeof value === "object" &&
+		value !== null &&
+		typeof Reflect.get(value, "watch") === "function" &&
+		typeof Reflect.get(value, "current") === "function"
+	);
+}
+
+function isAuthServiceGlobals(value: unknown): value is {
+	slowModeLanes: unknown;
+	attachMirrorHost: (host: MirrorHost) => unknown;
+	commandOutputs: CommandOutputService;
+} {
 	return (
 		typeof value === "object" &&
 		value !== null &&
 		"slowModeLanes" in value &&
-		typeof Reflect.get(value, "attachMirrorHost") === "function"
+		typeof Reflect.get(value, "attachMirrorHost") === "function" &&
+		isCommandOutputService(Reflect.get(value, "commandOutputs"))
 	);
 }
 
@@ -478,7 +530,11 @@ export const authService: ThreadService = {
 
 	globals(peer: WorkerPeer): AuthServiceGlobals {
 		const state = peerState(peer.link);
-		return { slowModeLanes: anthropicSlowModeLanes, attachMirrorHost: host => state.mirrorHost.resolve(host) };
+		return {
+			slowModeLanes: anthropicSlowModeLanes,
+			attachMirrorHost: host => state.mirrorHost.resolve(host),
+			commandOutputs: serveCommandOutputs(state),
+		};
 	},
 
 	onWorkerExit(peer: WorkerPeer): void {
@@ -502,7 +558,7 @@ export const authService: ThreadService = {
 		);
 	},
 
-	boot(globals: unknown): void {
+	async boot(globals: unknown): Promise<void> {
 		if (!isAuthServiceGlobals(globals) || !(globals.slowModeLanes instanceof RemoteSlowModeLanes)) {
 			throw new Error("auth service: boot globals lack the main thread's slow-mode lanes");
 		}
@@ -515,5 +571,8 @@ export const authService: ThreadService = {
 			registry.getAvailable("all");
 		};
 		settleQuietly(globals.attachMirrorHost(host));
+		// Before any key crosses: what main recorded so far, then each output it records, in link order.
+		const commandOutputs = globals.commandOutputs;
+		attachCommandOutputOwner(commandOutputs, await commandOutputs.watch(receiveCommandOutput));
 	},
 };

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `setApiKeySource`, `registerApiKeyDerivation` and `refreshApiKeysInHeaders` (`utils/api-key-reread`), `ResolvedApiKey.rereadable`, and the `rereadable` and `refresh` options of `KeysApi.setResolver`: every copy of a key whose source ages carries the source's current value at each send, retries included, and a 401 reads the key from its source again
+
 ## [18.18.4] - 2026-11-09
 
 ### Added

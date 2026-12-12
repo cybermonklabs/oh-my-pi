@@ -3,6 +3,7 @@ import * as fsp from "node:fs/promises";
 import * as nodePath from "node:path";
 import { type ApiKey, getOpenRouterHeaders, withAuth } from "@oh-my-pi/pi-ai";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
+import { fetchWithApiKeyReread } from "@oh-my-pi/pi-ai/utils/api-key-reread";
 import { hostMatchesUrl } from "@oh-my-pi/pi-catalog/hosts";
 import {
 	$env,
@@ -426,8 +427,9 @@ async function embedApiBatch(texts: readonly string[]): Promise<EmbeddingMatrix 
 	try {
 		// withAuth re-resolves the key on 401 (force-refresh, then sibling
 		// rotation) when `apiKey` is a resolver. The 429 backoff stays inside
-		// the attempt via fetchWithRetry. An empty static key attempts without
-		// an Authorization header (local/proxy setups).
+		// the attempt via fetchWithRetry, whose every attempt reads an
+		// age-limited key again after the wait before it. An empty static key
+		// attempts without an Authorization header (local/proxy setups).
 		const response = await withAuth(apiKey, async key => {
 			const headers: Record<string, string> = {
 				"Content-Type": "application/json",
@@ -443,6 +445,7 @@ async function embedApiBatch(texts: readonly string[]): Promise<EmbeddingMatrix 
 				signal: AbortSignal.timeout(30000),
 				maxAttempts: 3,
 				defaultDelayMs: attempt => 2 ** attempt * 1000,
+				fetch: fetchWithApiKeyReread(fetch),
 			});
 			if (res.status === 401) {
 				// Keep the provider's denial text: the log can only show what the error carries.

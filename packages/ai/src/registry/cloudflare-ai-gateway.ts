@@ -11,6 +11,7 @@ import { $env } from "@oh-my-pi/pi-utils";
 import { NO_AUTH_SENTINEL } from "../auth-retry";
 import * as AIError from "../error";
 import type { Api, Model } from "../types";
+import { registerApiKeyDerivation } from "../utils/api-key-reread";
 import type { ProviderTransport } from "./build";
 
 /**
@@ -30,6 +31,16 @@ function sameOwnFields(a: object, b: object): boolean {
 	}
 	return true;
 }
+
+/**
+ * The token a Cloudflare JSON credential carries: requests send it in place of the key, so the rewrite at each send
+ * puts the current key's token in place of an earlier key's (see `utils/api-key-reread`).
+ */
+export function cloudflareCredentialToken(key: string): string | undefined {
+	return parseCloudflareCredential(key)?.token;
+}
+
+registerApiKeyDerivation(cloudflareCredentialToken);
 
 /** Cloudflare AI Gateway model/request shaping; login lives in `oauth/cloudflare-ai-gateway.ts` + its auth rule. */
 export const cloudflareAiGatewayTransport: ProviderTransport = {

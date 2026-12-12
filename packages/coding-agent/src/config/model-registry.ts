@@ -17,6 +17,7 @@ import type {
 	SimpleStreamOptions,
 	ThinkingConfig,
 } from "@oh-my-pi/pi-ai/types";
+import { fetchWithApiKeyReread } from "@oh-my-pi/pi-ai/utils/api-key-reread";
 import type { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildDiscoveredModel, buildModel, nextBuildPriceChange } from "@oh-my-pi/pi-catalog/build";
 import { collapseBuiltVariants } from "@oh-my-pi/pi-catalog/compat/collapse";
@@ -65,10 +66,15 @@ import {
 	resolveModelOverrideWithAliases,
 } from "./custom-models";
 import {
+	type CommandOwnerGate,
+	clearCommandMaxAges,
 	createConfigHeaderResolver,
+	hasCommandMaxAge,
+	installCommandKeySource,
 	invalidateAllCommandConfigs,
 	invalidateCommandConfig,
 	isCommandConfigValue,
+	registerCommandMaxAge,
 	resolveConfigHeaders,
 	resolveConfigValue,
 } from "./resolve-config-value";
@@ -295,6 +301,21 @@ export type ResolvedRequestAuth =
 	  }
 	| { ok: false; error: string };
 
+// `apiKeyMaxAgeSeconds` limits live as long as the registry that loaded them: once it is collected, its limits
+// go with it. Another live registry that loaded the same models.yml keeps its own registration of them.
+const commandMaxAgeScopes = new FinalizationRegistry<object>(clearCommandMaxAges);
+
+/**
+ * A mirror's {@link CommandOwnerGate} for `provider`'s age-limited command key: the mirror reads the
+ * command's output through main (whose key for the provider it is), so an `authHeader` bearer or a
+ * header set to the same command carries the key main sends, while main's key for `provider` comes
+ * from that config key; otherwise the mirror runs the command itself. Holds the mirror weakly, so
+ * the limit registry does not keep it alive.
+ */
+function mirrorReadsThroughOwner(mirror: WeakRef<ModelRegistry>, provider: string): CommandOwnerGate {
+	return () => mirror.deref()?.authStorage.keys.source(provider)?.kind === "config";
+}
+
 /**
  * Model registry - loads and manages models, resolves API keys via AuthStorage.
  */
@@ -332,6 +353,10 @@ export class ModelRegistry {
 	// retry invalidates these command caches so the request-boundary resolver
 	// re-materializes refreshed headers, not just the apiKey (#9760).
 	#commandConfigsByProvider: Map<string, Set<string>> = new Map();
+	// Scope of the `apiKeyMaxAgeSeconds` limits this registry's load of models.yml registered.
+	// A token rather than the registry, so the module's limit registry never holds a registry alive;
+	// `commandMaxAgeScopes` drops the scope's limits once the registry is collected.
+	readonly #commandMaxAgeScope: object = {};
 	#keylessProviders: Set<string> = new Set();
 	#discoverableProviders: DiscoveryProviderConfig[] = [];
 	/**
@@ -633,15 +658,29 @@ export class ModelRegistry {
 			settings: options?.settings,
 		};
 		this.#settings = options?.settings;
-		this.#fetch =
+		// Every discovery and catalog send (metadata routes tried in turn, later pages, a key in the URL) carries
+		// an age-limited key's value at the send.
+		this.#fetch = fetchWithApiKeyReread(
 			options?.fetch ??
-			(isBunTestRuntime()
-				? () => Promise.reject(new Error("network disabled in model-registry runtime test"))
-				: wrapFetchForExtraCa(fetch));
+				(isBunTestRuntime()
+					? () => Promise.reject(new Error("network disabled in model-registry runtime test"))
+					: wrapFetchForExtraCa(fetch)),
+		);
 		this.#modelsConfigFile = ModelsConfigFile.relocate(modelsPath ?? path.join(getAgentDir(), "models.yml"));
 		this.#cacheDbPath =
 			options?.cacheDbPath ?? (modelsPath ? path.join(path.dirname(modelsPath), "models.db") : undefined);
-		if (!this.#owner) this.authStorage.keys.setResolver(resolveConfigValue);
+		// A forced resolution (the auth-retry step after a 401) of an age-limited key runs its command again,
+		// or joins the run in flight, on every path that reads it through AuthStorage; and every send of this
+		// thread carries such a key's current output in place of an earlier one (a worker's auth service
+		// installs its own).
+		if (!this.#owner) {
+			this.authStorage.keys.setResolver(resolveConfigValue, {
+				rereadable: hasCommandMaxAge,
+				refresh: invalidateCommandConfig,
+			});
+			installCommandKeySource();
+		}
+		commandMaxAgeScopes.register(this, this.#commandMaxAgeScope);
 		// Load config and cache-backed layers synchronously in the constructor.
 		this.#loadModels();
 	}
@@ -1355,6 +1394,8 @@ export class ModelRegistry {
 		this.#internedStaticModels.clear();
 		this.#providerLookupSnapshots.clear();
 		this.#commandConfigsByProvider.clear();
+		// `#loadCustomModels` registers the limits of the models.yml it reads (owner and mirror alike).
+		clearCommandMaxAges(this.#commandMaxAgeScope);
 	}
 
 	#knownStaticProviders(): string[] {
@@ -2155,6 +2196,17 @@ export class ModelRegistry {
 			// must authenticate the outbound request.
 			if (providerConfig.apiKey) {
 				this.#installProviderApiKey(providerName, providerConfig.apiKey);
+				// A mirror registers too: its header resolvers run `!command` values in its own thread, and
+				// read this key through the owner, as its requests' `apiKey` is.
+				if (providerConfig.apiKeyMaxAgeSeconds !== undefined) {
+					registerCommandMaxAge(
+						this.#commandMaxAgeScope,
+						providerConfig.apiKey,
+						providerConfig.apiKeyMaxAgeSeconds,
+						providerName,
+						this.#owner ? mirrorReadsThroughOwner(new WeakRef(this), providerName) : undefined,
+					);
+				}
 			}
 
 			// Parse per-model overrides. Header values stay raw (`!cmd` intact)
@@ -3688,11 +3740,12 @@ export class ModelRegistry {
 	/** Resolve request authentication through the historical Pi extension facade. */
 	async getApiKeyAndHeaders(model: Model<Api>): Promise<ResolvedRequestAuth> {
 		try {
+			// Headers first: a slow header command must not age an age-limited key before the request.
+			const headers = await this.getProviderHeaders(model.provider);
 			const apiKey = await this.getApiKey(model);
 			if (apiKey === undefined) {
 				return { ok: false, error: `No API key found for "${model.provider}"` };
 			}
-			const headers = await this.getProviderHeaders(model.provider);
 			return { ok: true, apiKey, headers };
 		} catch (error) {
 			return { ok: false, error: error instanceof Error ? error.message : String(error) };

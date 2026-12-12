@@ -5,6 +5,7 @@
  * the unified SearchResponse shape used by the web search tool.
  */
 import { type ApiKey, type AuthStorage, type FetchImpl, getEnvApiKey, withAuth } from "@oh-my-pi/pi-ai";
+import { rereadApiKey } from "@oh-my-pi/pi-ai/utils/api-key-reread";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { SearchResponse, SearchSource } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
@@ -115,7 +116,7 @@ function parseZaiMcpResponse(rawText: string): unknown {
 }
 
 async function postZaiMcp(
-	apiKey: string,
+	resolvedKey: string,
 	method: string,
 	params: Record<string, unknown>,
 	sessionId: string | undefined,
@@ -124,6 +125,9 @@ async function postZaiMcp(
 	expectResponse: boolean,
 	timeoutMs?: number,
 ): Promise<ZaiMcpPostResult> {
+	// Each MCP request reads the key after the requests before it: a search's later requests must not
+	// send an age-limited key that aged while the earlier ones were answered.
+	const apiKey = await rereadApiKey(resolvedKey, signal);
 	const headers: Record<string, string> = {
 		Authorization: `Bearer ${apiKey}`,
 		"Content-Type": "application/json",

@@ -32,12 +32,7 @@ export class StandardResponsesWebSocketSession {
 	#lastRequest?: ResponseCreateParamsBase;
 	#lastResponseItems?: ResponseInput;
 
-	constructor(
-		url: string,
-		readonly headers: Record<string, string>,
-		proxy: string | undefined,
-		connectTimeoutMs: number,
-	) {
+	constructor(url: string, headers: Record<string, string>, proxy: string | undefined, connectTimeoutMs: number) {
 		this.connection = new ResponsesWebSocketConnection({
 			url: toWebSocketUrl(url),
 			headers,
@@ -47,6 +42,11 @@ export class StandardResponsesWebSocketSession {
 			messageQueueCapacity: 4096,
 			inspectUpgradeResponse: true,
 		});
+	}
+
+	/** The handshake headers, carrying the key the handshake read (see `ResponsesWebSocketConnection.headers`). */
+	get headers(): Record<string, string> {
+		return this.connection.headers;
 	}
 
 	get reusable(): boolean {

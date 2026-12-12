@@ -4,6 +4,7 @@ import * as AIError from "./error";
 import { isAuthRetryableError, isInvalidatedOAuthTokenError } from "./error/auth-classify";
 import { isAccountPolicyError, isUsageLimit } from "./error/flags";
 import { isConcurrencyCapExclusion, isUsageLimitOutcome } from "./error/rate-limit";
+import { recordSentApiKeys } from "./utils/api-key-reread";
 
 /**
  * Context passed to an {@link ApiKeyResolver} on each resolution attempt.
@@ -57,6 +58,15 @@ export interface ResolvedApiKey {
 	afterSiblingWait?: boolean;
 	/** Non-secret request scope belonging to this bearer, replaced on account rotation. */
 	oauthIdentity?: OAuthRequestIdentity;
+	/**
+	 * The bearer came from an age-limited config key (a `!command` whose
+	 * output has an age limit, `apiKeyMaxAgeSeconds` in coding-agent's
+	 * `models.yml`): a forced resolution after a 401 already read it from its
+	 * source again, so the retry policy stops at step (b) for it. Plain data,
+	 * so it crosses threads; sends refresh such a key by its value (see
+	 * `utils/api-key-reread`), not through this resolution.
+	 */
+	rereadable?: boolean;
 }
 
 export type ApiKeyResolution = string | ResolvedApiKey | undefined;
@@ -242,6 +252,17 @@ export function createAuthRetryKeyState(initialKey: string): AuthRetryKeyState {
 	};
 }
 
+/**
+ * Record a key an attempt actually sent. The rewrite at the send
+ * (`utils/api-key-reread`) may have put a fresher key in place of the one the
+ * attempt was given; the next retry step then names the key the provider
+ * rejected and never offers it again.
+ */
+export function recordAuthRetrySentKey(state: AuthRetryKeyState, key: string): void {
+	state.attemptedKeys.add(key);
+	state.lastKey = key;
+}
+
 function acceptRetryKey(
 	state: AuthRetryKeyState,
 	key: string,
@@ -330,6 +351,9 @@ async function runOAuthAttempt<T>(
  * - A resolver that throws on the initial resolve surfaces its cause (a
  *   broker/OAuth/network failure) instead of reading as a missing key; only a
  *   resolver that resolves without a credential is a "No API key" case.
+ * - Each attempt records the keys the rewrite at the send put in place of
+ *   the one it was given (`recordSentApiKeys`): the retry steps continue
+ *   from the key the provider saw.
  *
  * Used by non-streaming consumers (image generation, web search, completion
  * helpers). The streaming driver in `stream.ts` implements the same policy with
@@ -366,10 +390,19 @@ export async function withAuth<T>(
 	if (initialKey === undefined) throw missingKey();
 
 	const state = createAuthRetryKeyState(initialKey);
+	// One attempt; `state` then holds each key the rewrite sent in place of `attemptKey`.
+	const send = async (attemptKey: string): Promise<T> => {
+		const sent = new Set<string>();
+		try {
+			return await recordSentApiKeys(sent, () => attempt(attemptKey));
+		} finally {
+			for (const key of sent) recordAuthRetrySentKey(state, key);
+		}
+	};
 	let lastError: unknown;
 	let reportedError: unknown;
 	try {
-		return await attempt(initialKey);
+		return await send(initialKey);
 	} catch (error) {
 		if (!isAuthError(error)) throw error;
 		lastError = error;
@@ -380,7 +413,7 @@ export async function withAuth<T>(
 		const nextKey = await resolveNextAuthRetryKey(state, resolver, lastError, signal);
 		if (nextKey === undefined) break;
 		try {
-			return await attempt(nextKey);
+			return await send(nextKey);
 		} catch (error) {
 			if (!isAuthError(error)) throw error;
 			lastError = error;

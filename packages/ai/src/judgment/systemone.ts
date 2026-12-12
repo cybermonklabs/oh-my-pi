@@ -19,7 +19,9 @@ import { parseCloudflareCredential } from "@oh-my-pi/pi-catalog/wire/cloudflare"
 import { $env, isRecord } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { embeddedImageDataUrl } from "../images/shared";
+import { cloudflareCredentialToken } from "../registry/cloudflare-ai-gateway";
 import type { ImageContent } from "../types";
+import { registerApiKeyDerivation } from "../utils/api-key-reread";
 import {
 	type BoxQuestion,
 	type JsonValue,
@@ -176,6 +178,9 @@ export const openrouterDecisionsWire: JudgmentWire = {
 		};
 	},
 };
+
+// The Workers AI request carries the Cloudflare credential's token (see `cloudflareCredentialToken`).
+registerApiKeyDerivation(cloudflareCredentialToken);
 
 /** Cloudflare Workers AI decision models (Clef) through the account-scoped `ai/run` route. */
 export const workersAiWire: JudgmentWire = {

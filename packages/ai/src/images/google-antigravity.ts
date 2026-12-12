@@ -8,6 +8,7 @@ import { getAntigravityHeaders } from "@oh-my-pi/pi-catalog/wire/gemini-headers"
 import { readSseJson } from "@oh-my-pi/pi-utils";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { rereadApiKey } from "../utils/api-key-reread";
 import { errorMessage, ImageApiError, usageFromWire, validateImageInput } from "./shared";
 import type { GeneratedImage, ImageGenerationOptions, ImageGenerationRequest, ImageGenerationResult } from "./types";
 
@@ -151,10 +152,13 @@ export async function generateAntigravityImage(
 			const body = buildRequest(request, target.model, credentials.projectId);
 			let lastError: ImageApiError | undefined;
 			for (let index = 0; index < target.endpoints.length; index++) {
+				// Read the key after the waits before this request (the model lookup, an earlier endpoint's answer).
+				const { accessToken } =
+					parseAntigravityCredentials(await rereadApiKey(rawKey, options.signal)) ?? credentials;
 				const result = await fetchImpl(`${target.endpoints[index]}/v1internal:streamGenerateContent?alt=sse`, {
 					method: "POST",
 					headers: {
-						Authorization: `Bearer ${credentials.accessToken}`,
+						Authorization: `Bearer ${accessToken}`,
 						"Content-Type": "application/json",
 						...getAntigravityHeaders(),
 					},

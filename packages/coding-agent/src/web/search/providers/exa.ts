@@ -7,6 +7,7 @@
  * them into a combined `answer` string on the SearchResponse.
  */
 import { type ApiKey, type AuthStorage, type FetchImpl, getEnvApiKey, withAuth } from "@oh-my-pi/pi-ai";
+import { rereadApiKey } from "@oh-my-pi/pi-ai/utils/api-key-reread";
 import { $env, asRecord } from "@oh-my-pi/pi-utils";
 import { settings } from "../../../config/settings";
 import { normalizeMcpToolPayload } from "../../../exa/mcp-client";
@@ -272,11 +273,13 @@ export function buildExaRequestBody(params: ExaSearchParams): Record<string, unk
 }
 
 /** Call Exa Search API */
-async function callExaSearch(apiKey: string, params: ExaSearchParams): Promise<ExaSearchResponse> {
+async function callExaSearch(resolvedKey: string, params: ExaSearchParams): Promise<ExaSearchResponse> {
 	const body = buildExaRequestBody(params);
 
 	const fetchImpl = params.fetch ?? fetch;
 	await waitForExaSearchSlot(params.signal);
+	// Read after the pacing wait: a queued search must not age an age-limited key.
+	const apiKey = await rereadApiKey(resolvedKey, params.signal);
 	const response = await fetchImpl(EXA_API_URL, {
 		method: "POST",
 		headers: {

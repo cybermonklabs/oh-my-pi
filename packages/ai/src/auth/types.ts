@@ -501,6 +501,8 @@ export type AuthApiKeyOptions = {
 	 * bypassing the not-yet-expired short-circuit. Powers step (b) of the
 	 * auth-retry policy ("refresh the SAME account") so a locally-cached token
 	 * that a peer/broker rotated out from under us is replaced before retrying.
+	 * A config key the host marks rereadable is read from its source again
+	 * ({@link ConfigValueResolverOptions.refresh}).
 	 */
 	forceRefresh?: boolean;
 	/** Explicit provider-401 recovery; generic force refreshes leave this unset. */
@@ -515,6 +517,24 @@ export type AuthApiKeyOptions = {
 	/** When false, select as `sessionId` would without recording the choice as that session's sticky credential. */
 	recordAffinity?: boolean;
 };
+
+/** Hooks installed with the config-value resolver ({@link KeysApi.setResolver}). */
+export interface ConfigValueResolverOptions {
+	/**
+	 * Whether a config value's resolution can go stale while a request holds it
+	 * (a `!command` whose output has an age limit). A key resolved from a config
+	 * key that this accepts carries {@link ResolvedApiKey.rereadable}.
+	 */
+	rereadable?: (config: string) => boolean;
+	/**
+	 * Drop what the host holds of a config value that {@link rereadable} accepts,
+	 * so that resolving it next reads its source again (a `!command` runs again,
+	 * or the run in flight serves it). Called before a forced resolution
+	 * ({@link AuthApiKeyOptions.forceRefresh}, the auth-retry step after a 401)
+	 * of that value.
+	 */
+	refresh?: (config: string) => void;
+}
 
 /**
  * Identity that multi-account discovery records in `Model.accountAccess` and
@@ -1048,9 +1068,10 @@ export interface KeysApi {
 	 * Install the host's async config-value resolver. Coding-agent uses this so
 	 * every stored/config credential reference shares command caching,
 	 * failure backoff, and process hardening even when AuthStorage was created
-	 * independently and later attached to a registry.
+	 * independently and later attached to a registry. `options` replaces the
+	 * hooks installed with the previous resolver.
 	 */
-	setResolver(resolver: (config: string) => Promise<string | undefined>): void;
+	setResolver(resolver: (config: string) => Promise<string | undefined>, options?: ConfigValueResolverOptions): void;
 	/**
 	 * Build an {@link ApiKeyResolver} backed by this storage, implementing the
 	 * central a/b/c auth-retry policy:

@@ -1,5 +1,6 @@
 import { $env } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
+import { registerApiKeyDerivation } from "../utils/api-key-reread";
 import type { ProviderTransport } from "./build";
 
 // Catalog rows carry this origin until prepareRequest swaps in the account URL. It must
@@ -117,6 +118,10 @@ function parseSnowflakeCredential(value: string): SnowflakeCredential | null {
 	}
 	return { token: credential.token.trim(), accountUrl };
 }
+
+// Requests carry the credential's token: the rewrite at each send puts the current credential's token in place of an
+// earlier credential's (see `utils/api-key-reread`).
+registerApiKeyDerivation(key => parseSnowflakeCredential(key)?.token);
 
 export const snowflakeTransport: ProviderTransport = {
 	prepareRequest: (model, options) => {

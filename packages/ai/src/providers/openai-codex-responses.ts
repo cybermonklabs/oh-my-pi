@@ -60,6 +60,7 @@ import {
 	sanitizeOpenAIResponsesAssistantHistoryItemsForReplay,
 	stripOpenAIResponsesComputerLinkedReasoningIdsForReplay,
 } from "../utils";
+import { carriesAgingApiKey, refreshApiKeysInHeaders } from "../utils/api-key-reread";
 import { clearStreamingPartialJson, kStreamingLastParseLen, kStreamingPartialJson } from "../utils/block-symbols";
 import { hasVisibleAssistantContent } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
@@ -3758,7 +3759,6 @@ interface CodexWebSocketConnectionOptions {
 /** Codex steering and legacy error boundary around the shared physical channel. */
 class CodexWebSocketConnection {
 	#channel: ResponsesWebSocketConnection;
-	#headers: Record<string, string>;
 	#pendingRequests = 0;
 	#steerWaiters: CodexSteerWaiter[] = [];
 	#acceptedSteers = new Set<string>();
@@ -3766,7 +3766,6 @@ class CodexWebSocketConnection {
 	#attachSteerIds?: ReadonlySet<string>;
 
 	constructor(url: string, headers: Record<string, string>, options: CodexWebSocketConnectionOptions) {
-		this.#headers = headers;
 		this.#channel = new ResponsesWebSocketConnection({
 			url,
 			headers,
@@ -3856,11 +3855,11 @@ class CodexWebSocketConnection {
 	}
 
 	matchesAuth(headers: Record<string, string>): boolean {
-		return this.#headers.authorization === headers.authorization;
+		return this.#channel.headers.authorization === headers.authorization;
 	}
 
 	matchesRoutingHint(headers: Record<string, string>): boolean {
-		return this.#headers[OPENAI_HEADERS.ROUTING_HINT] === headers[OPENAI_HEADERS.ROUTING_HINT];
+		return this.#channel.headers[OPENAI_HEADERS.ROUTING_HINT] === headers[OPENAI_HEADERS.ROUTING_HINT];
 	}
 
 	close(reason = "done"): void {
@@ -3997,7 +3996,11 @@ async function getOrCreateCodexWebSocketConnection(
 	signal?: AbortSignal,
 ): Promise<CodexWebSocketConnection> {
 	const proxy = getProxyForUrl(provider, new URL(url));
-	const headerRecord = headersToRecord(headers);
+	let headerRecord = headersToRecord(headers);
+	// The headers took the key before the caller's waits (the attestation step): compare with the open socket, and
+	// open a new one, with each aging key copy carrying its value now. Before the join below, which settles any
+	// handshake started meanwhile.
+	if (carriesAgingApiKey(undefined, headerRecord)) headerRecord = await refreshApiKeysInHeaders(headerRecord, signal);
 	// Join an in-flight handshake instead of tearing it down: closing a
 	// CONNECTING socket rejects the concurrent caller (prewarm racing the first
 	// request) with a fatal "websocket closed before open", which would disable

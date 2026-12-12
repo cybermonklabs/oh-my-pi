@@ -31,6 +31,7 @@ import {
 	sanitizeOpenAIResponsesAssistantHistoryItemsForReplay,
 } from "../utils";
 import { createAbortSourceTracker } from "../utils/abort";
+import { carriesAgingApiKey, refreshApiKeysInHeaders } from "../utils/api-key-reread";
 import { withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
@@ -826,9 +827,14 @@ const streamOpenAIResponsesOnce = (
 				} else {
 					transportSessions ??= new OpenAIResponsesTransportSessions();
 					if (providerSessionState) providerSessionState.transports = transportSessions;
+					// Compare with the retained socket's handshake only once each aging key copy carries its
+					// value now: a copy that aged out must open a new handshake, not reuse the old socket.
+					const socketHeaders = carriesAgingApiKey(undefined, headers)
+						? await refreshApiKeysInHeaders(headers, options?.signal)
+						: headers;
 					webSocketLease = transportSessions.acquire({
 						scope,
-						headers,
+						headers: socketHeaders,
 						proxy: getProxyForUrl(model.provider, endpoint),
 						connectTimeoutMs: Math.min(30_000, requestTimeoutMs ?? 30_000),
 						retainConnection: routingSessionId !== undefined,

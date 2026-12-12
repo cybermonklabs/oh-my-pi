@@ -1,5 +1,6 @@
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
 import type { FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
+import { rereadApiKey } from "@oh-my-pi/pi-ai/utils/api-key-reread";
 import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { untilAborted } from "@oh-my-pi/pi-utils";
 
@@ -15,14 +16,15 @@ export interface BedrockCompactionRequest {
  * configured headers, transport fetch (proxy, CA, User-Agent, request
  * recording), then the provider's model and request hooks. The bundled
  * `bedrock-mantle` provider's hook fills in `{region}` and picks bearer or
- * SigV4 auth; without it compaction targets an unresolved host.
+ * SigV4 auth; without it compaction targets an unresolved host. The key is
+ * read again after the header step (see `rereadApiKey`).
  *
  * Only Bedrock requests come through here; other providers' compaction
  * requests keep their own transport.
  */
 export async function prepareBedrockCompactionRequest(
 	model: Model,
-	apiKey: string,
+	resolvedKey: string,
 	fetch: FetchImpl | undefined,
 	signal: AbortSignal | undefined,
 ): Promise<BedrockCompactionRequest> {
@@ -33,6 +35,7 @@ export async function prepareBedrockCompactionRequest(
 		signal?.throwIfAborted();
 		resolvedModel = { ...model, resolveHeaders: undefined, headers: headers ? { ...headers } : undefined };
 	}
+	const apiKey = await rereadApiKey(resolvedKey, signal);
 	const baseFetch = transportFetch(resolvedModel, fetch);
 	const provider = getProviderDefinition(resolvedModel.provider);
 	const providerModel = provider?.prepareModel?.(resolvedModel) ?? resolvedModel;

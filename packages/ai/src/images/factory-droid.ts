@@ -6,6 +6,7 @@ import * as AIError from "../error";
 import { factoryDroidImageRoute } from "../providers/factory-droid";
 import { googleStreamChunkError } from "../providers/google-shared";
 import type { GenerateContentResponse } from "../providers/google-types";
+import { fetchWithApiKeyReread, rereadApiKey } from "../utils/api-key-reread";
 import geminiSystemTemplate from "./factory-droid-gemini-system.md" with { type: "text" };
 import { type GeminiImageResponse, geminiImageResult } from "./google-generative-ai";
 import {
@@ -95,22 +96,29 @@ export async function generateFactoryDroidImage(
 	options: ImageGenerationOptions,
 ): Promise<ImageGenerationResult> {
 	const fetchImpl = options.fetch ?? fetch;
+	// The image requests: each copy of the key they carry (a header the header step resolved early too)
+	// holds the key read right before the send. Image downloads carry no key and use `fetchImpl`.
+	const send = fetchWithApiKeyReread(fetchImpl);
 	const inputImages = request.inputImages ?? [];
 	const auth = trackIdentities(options.apiKey);
 	const result = await withAuth(
 		auth.apiKey,
-		async (token): Promise<ImageGenerationResult & { blockReason?: string }> => {
-			const route = factoryDroidImageRoute(model, token, options.sessionId, auth.identityOf(token));
+		async (resolvedToken): Promise<ImageGenerationResult & { blockReason?: string }> => {
+			const configuredHeaders = await modelHeaders(model, options.signal);
+			// Read after the header step: a slow header must not age an age-limited key. The route
+			// follows the token, and the account identity stays the one resolved with it.
+			const token = await rereadApiKey(resolvedToken, options.signal);
+			const route = factoryDroidImageRoute(model, token, options.sessionId, auth.identityOf(resolvedToken));
 			validateReferences(model, request, route.wire === "openai-responses" && inputImages.length > 0);
 			const headers = {
-				...(await modelHeaders(model, options.signal)),
+				...configuredHeaders,
 				...route.headers,
 				Authorization: `Bearer ${token}`,
 				"Content-Type": "application/json",
 			};
 			const wireModel = model.requestModelId ?? model.id;
 			if (route.wire === "google-generate") {
-				const response = await fetchImpl(`${route.baseUrl}/generate`, {
+				const response = await send(`${route.baseUrl}/generate`, {
 					method: "POST",
 					headers: { ...headers, Accept: "*/*" },
 					body: JSON.stringify({
@@ -187,7 +195,7 @@ export async function generateFactoryDroidImage(
 					input_images: inputImages.map(image => ({ media_type: image.mimeType.toLowerCase(), data: image.data })),
 				}),
 			};
-			const response = await fetchImpl(
+			const response = await send(
 				`${route.baseUrl}${inputImages.length > 0 ? "/images/edits" : "/images/generations"}`,
 				{ method: "POST", headers, body: JSON.stringify(body), signal: options.signal },
 			);

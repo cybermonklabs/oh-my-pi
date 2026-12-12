@@ -63,6 +63,8 @@ export function createApiKeyResolver(
 	// One resolver serves many requests, and they fail out of order, so the
 	// token a 401 rejected is looked up from the bearer that request sent.
 	const provenance = createOAuthProvenance();
+	// Whether the last bearer served came from an age-limited config key (`ResolvedApiKey.rereadable`).
+	let servedRereadable = false;
 	const resolveKey = async (
 		forceRefresh: boolean | undefined,
 		signal?: AbortSignal,
@@ -78,6 +80,7 @@ export function createApiKeyResolver(
 			rejectedAccessToken,
 		});
 		provenance.record(resolved);
+		servedRereadable = typeof resolved === "object" && resolved.rereadable === true;
 		return resolved;
 	};
 	return async ({ lastChance, error, signal, previousKey }) => {
@@ -105,6 +108,9 @@ export function createApiKeyResolver(
 				// whole-turn retry layer can honor the recorded backoff. A hard
 				// auth decline can instead mean a peer refreshed the bearer.
 				if (AIError.isUsageLimit(error) || isUsageLimitOutcome(status, message)) return undefined;
+				// An age-limited config key had its forced resolution at step (b): resolving again would
+				// run its command once its output passed the limit, and send a third request.
+				if (servedRereadable) return undefined;
 			}
 			const resolved = await resolveKey(undefined);
 			return rotation.afterSiblingWait ? markAfterSiblingWait(resolved) : resolved;

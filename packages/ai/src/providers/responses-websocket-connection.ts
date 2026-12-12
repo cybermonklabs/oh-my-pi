@@ -1,5 +1,6 @@
 import type { IncomingMessage } from "node:http";
 import type { RawSseEvent } from "../types";
+import { carriesAgingApiKey, refreshApiKeysInHeaders } from "../utils/api-key-reread";
 import { createRequestDebugSession, isRequestDebugEnabled, type RequestDebugResponseLog } from "../utils/request-debug";
 import { notifyRawSseEvent } from "../utils/sse-debug";
 import {
@@ -149,6 +150,11 @@ export class ResponsesWebSocketConnection {
 		return this.#handshakeHeaders;
 	}
 
+	/** The headers of this socket's handshake: the ones it was built with, carrying the key values {@link connect} sent. */
+	get headers(): Record<string, string> {
+		return this.#options.headers;
+	}
+
 	get closedError(): ResponsesWebSocketTransportError | undefined {
 		return this.#closedError;
 	}
@@ -216,6 +222,7 @@ export class ResponsesWebSocketConnection {
 			this.#rejectConnect = undefined;
 		};
 		signal?.addEventListener("abort", onAbort, { once: true });
+		// The connect timeout bounds the key read below as well as the handshake.
 		const timeout = setTimeout(
 			() =>
 				this.#retire(
@@ -224,6 +231,25 @@ export class ResponsesWebSocketConnection {
 				),
 			this.#options.connectTimeoutMs,
 		);
+		if (carriesAgingApiKey(undefined, this.#options.headers)) {
+			// The headers were built before this call, and a wait since (a payload hook, a joined
+			// handshake, a reconnect backoff) may have aged their key: the handshake carries its value now.
+			try {
+				this.#options = { ...this.#options, headers: await refreshApiKeysInHeaders(this.#options.headers, signal) };
+			} catch (error) {
+				this.#retire(
+					new ResponsesWebSocketTransportError(
+						"socket-error",
+						"connect",
+						`websocket key read failed: ${error instanceof Error ? error.message : String(error)}`,
+						{ cause: error },
+					),
+					"socket-error",
+				);
+			}
+			// Retired while the key was read (an abort, a close): no socket opens.
+			if (!this.#rejectConnect) return this.#settleConnect(promise);
+		}
 		try {
 			const socketOptions: Bun.WebSocketOptions = { headers: this.#options.headers, proxy: this.#options.proxy };
 			let socket: Bun.WebSocket;
@@ -329,6 +355,10 @@ export class ResponsesWebSocketConnection {
 				"socket-error",
 			);
 		}
+		return this.#settleConnect(promise);
+	}
+
+	async #settleConnect(promise: Promise<void>): Promise<void> {
 		try {
 			await promise;
 		} finally {

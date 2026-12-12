@@ -6,6 +6,7 @@ import { type AuthStorage, type Context, type SimpleStreamOptions, streamSimple 
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { ModelRegistry, type ProviderConfigInput } from "../../src/config/model-registry";
+import { clearConfigValueCache } from "../../src/config/resolve-config-value";
 import { authService, prewarmModelRegistryMirror } from "../../src/thread/services/auth";
 import { type FetchSeen, scriptedFetch } from "../fixtures/model-registry-mirror-fetch";
 import type { MirrorProbe, StreamRecord } from "../fixtures/model-registry-mirror-worker";
@@ -177,6 +178,8 @@ describe("worker model registry mirror", () => {
 	afterEach(async () => {
 		await fixture.stop();
 		registry.clearSourceRegistrations([SOURCE, DYNAMIC_SOURCE]);
+		// The outputs an age-limited key command printed on main are no later test's.
+		clearConfigValueCache();
 		authStorage.close();
 		removeSyncWithRetries(dir);
 	});
@@ -224,6 +227,87 @@ describe("worker model registry mirror", () => {
 		await flushToMirrors();
 		expect(await workerHeader()).toBe("fresh-header");
 	});
+
+	// W. Real clocks: a spy on this thread's clocks cannot reach the worker thread's.
+	it("re-runs an age-limited `!command` key for the worker's apiKey and Authorization bearer once past the limit", async () => {
+		const tokenFile = path.join(dir, "key-token.txt");
+		const counterFile = path.join(dir, "key-counter.txt");
+		fs.writeFileSync(tokenFile, "key-1");
+		fs.writeFileSync(counterFile, "");
+		fs.writeFileSync(
+			path.join(dir, "models.yml"),
+			JSON.stringify({
+				providers: {
+					"aged-key-proxy": {
+						baseUrl: "https://aged-key-proxy.example.invalid/v1",
+						api: "openai-completions",
+						apiKey: `!printf 1 >> ${JSON.stringify(counterFile)}; cat ${JSON.stringify(tokenFile)}`,
+						authHeader: true,
+						apiKeyMaxAgeSeconds: 2,
+						models: [{ id: "aged-key-model", name: "Aged Key Model" }],
+					},
+				},
+			}),
+		);
+		await registry.refresh("offline");
+		await flushToMirrors();
+		// Build the worker's mirror before the clock starts.
+		expect(await probe.find(registry, "aged-key-proxy", "aged-key-model")).toBeDefined();
+		const runs = () => fs.readFileSync(counterFile, "utf8").length;
+		const workerRequest = async () => ({
+			apiKey: await probe.apiKey(registry, "aged-key-proxy"),
+			authorization: (await probe.resolveHeaders(registry, "aged-key-proxy", "aged-key-model"))?.Authorization,
+		});
+
+		const startedAt = performance.now();
+		expect(await workerRequest()).toEqual({ apiKey: "key-1", authorization: "Bearer key-1" });
+		const firstDoneAt = performance.now();
+		const firstRuns = runs();
+		fs.writeFileSync(tokenFile, "key-2");
+
+		await Bun.sleep(Math.max(0, startedAt + 1_000 - performance.now()));
+		expect(await workerRequest()).toEqual({ apiKey: "key-1", authorization: "Bearer key-1" });
+		expect(runs()).toBe(firstRuns);
+
+		await Bun.sleep(Math.max(0, firstDoneAt + 3_000 - performance.now()));
+		expect(await workerRequest()).toEqual({ apiKey: "key-2", authorization: "Bearer key-2" });
+	}, 20_000);
+
+	// W. Real clocks: a spy on this thread's clocks cannot reach the worker thread's. The key command
+	// prints a new key on every run, so a key run in the worker would differ from the one main sent.
+	it("past the limit, a worker request's authHeader bearer carries the apiKey main resolved for it", async () => {
+		const logFile = path.join(dir, "counting-key.log");
+		fs.writeFileSync(
+			path.join(dir, "models.yml"),
+			JSON.stringify({
+				providers: {
+					"counting-key-proxy": {
+						baseUrl: "https://counting-key-proxy.example.invalid/v1",
+						api: "openai-completions",
+						apiKey: `!printf 'K\\n' >> ${JSON.stringify(logFile)}; printf 'key-%s' "$(grep -c . ${JSON.stringify(logFile)})"`,
+						authHeader: true,
+						apiKeyMaxAgeSeconds: 2,
+						models: [{ id: "counting-key-model", name: "Counting Key Model" }],
+					},
+				},
+			}),
+		);
+		await registry.refresh("offline");
+		await flushToMirrors();
+		expect(await probe.find(registry, "counting-key-proxy", "counting-key-model")).toBeDefined();
+		const workerRequest = async () => ({
+			apiKey: await probe.apiKey(registry, "counting-key-proxy"),
+			authorization: (await probe.resolveHeaders(registry, "counting-key-proxy", "counting-key-model"))
+				?.Authorization,
+		});
+
+		const first = await workerRequest();
+		await Bun.sleep(3_000);
+		const second = await workerRequest();
+
+		expect(second.apiKey).not.toBe(first.apiKey);
+		expect(second.authorization).toBe(`Bearer ${second.apiKey}`);
+	}, 20_000);
 
 	function mainProviderModels(provider: string): string {
 		return JSON.stringify(registry.getAll("all").filter(model => model.provider === provider));

@@ -31,6 +31,7 @@ import type {
 	ToolCall,
 } from "../types";
 import { normalizeSystemPrompts } from "../utils";
+import { registerApiKeyDerivation } from "../utils/api-key-reread";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { extractGoogleValidationUrl, formatGoogleValidationRequiredMessage } from "../utils/google-validation";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
@@ -407,6 +408,10 @@ export function parseGeminiCliCredentials(apiKeyRaw: string): ParsedGeminiCliCre
 		accountId,
 	};
 }
+
+// Requests carry the token of the JSON key: the rewrite at each send puts the current key's token in place of an
+// earlier key's (see `utils/api-key-reread`).
+registerApiKeyDerivation(key => parseGeminiCliCredentials(key).accessToken);
 
 export function shouldRefreshGeminiCliCredentials(
 	expiresAt: number | undefined,
