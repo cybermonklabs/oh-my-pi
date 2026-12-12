@@ -381,12 +381,15 @@ describe("omp gc disk-only phases under session.storage: sql", () => {
 		});
 	}
 
-	test("an unqualified run reports the archive phase as not run without failing", async () => {
+	test("an unqualified run leaves the archive phase alone without failing", async () => {
+		// `gc.archive` is off by default (#17398): an unqualified run does not
+		// select the phase, so there is nothing to refuse.
 		const { file, bytes } = await coldLocalSession();
 
 		const result = await runGcCommand({ flags: { agentDir: root, apply: true } });
 
-		expect(result.refused).toEqual([{ phase: "archive", requested: false, reason: expect.any(String) }]);
+		expect(result.refused).toBeUndefined();
+		expect(result.archive).toBeUndefined();
 		expect(collectGcErrors(result)).toEqual([]);
 		expect(await Bun.file(file).bytes()).toEqual(new Uint8Array(bytes));
 	});

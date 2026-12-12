@@ -19,9 +19,6 @@
  * - A retry that starts while an earlier retry's close writes keeps its own retry promise and refusal walk: the
  *   earlier close's end resolved the promise the new retry had reused, and cleared the new retry's walk.
  *
- * This base saves the retry's outcome through `rewriteEntries()`, not an `entry_patch` record: the holds below wrap
- * that real persistence method and detect each newly assigned `retryRecovery` object.
- *
  * SQLite always; PostgreSQL and MySQL when `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a database.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
@@ -151,22 +148,6 @@ function recordRefusals(storage: SqlSessionStorage, file: string): Refusal[] {
 	return refusals;
 }
 
-/** Each close assigns fresh outcome objects; unrelated rewrites keep those same objects. */
-function retryOutcomeWrites(manager: SessionManager): () => boolean {
-	const seen = new WeakSet<object>();
-	return () => {
-		let changed = false;
-		for (const entry of manager.getBranchView()) {
-			if (entry.type !== "message" || entry.message.role !== "assistant") continue;
-			const outcome = entry.message.retryRecovery;
-			if (!outcome || seen.has(outcome)) continue;
-			seen.add(outcome);
-			changed = true;
-		}
-		return changed;
-	};
-}
-
 afterEach(() => {
 	vi.restoreAllMocks();
 });
@@ -233,15 +214,10 @@ async function retriedTurnAndNext(
 	// too, should no tool result pass through appendMessage first.
 	let releasedBy = "none";
 	const releaseHold = (by: string): void => {
-		if (released) return;
-		// A queued rewrite may reach SQL after the tool result and next model call have already run.
-		// Remember their release request, but open the test gate only once the statement is held.
-		void hold.reached.then(() => {
-			if (released) return;
-			released = true;
-			releasedBy = by;
-			hold.release();
-		});
+		if (!held || released) return;
+		released = true;
+		releasedBy = by;
+		hold.release();
 	};
 	const appendMessage = manager.appendMessage.bind(manager);
 	manager.appendMessage = ((message: Parameters<SessionManager["appendMessage"]>[0]) => {
@@ -259,11 +235,10 @@ async function retriedTurnAndNext(
 	const outcomePending = Promise.withResolvers<void>();
 	const nextReplySettled = Promise.withResolvers<void>();
 	if (options.holdOutcome) {
-		const writesOutcome = retryOutcomeWrites(manager);
-		const rewriteEntries = manager.rewriteEntries.bind(manager);
-		manager.rewriteEntries = async () => {
-			const outcome = armed && writesOutcome();
-			const writing = rewriteEntries();
+		const patchEntries = manager.patchEntries.bind(manager);
+		manager.patchEntries = (async (patches: Parameters<SessionManager["patchEntries"]>[0]) => {
+			const writing = patchEntries(patches);
+			const outcome = armed && patches.some(patch => patch.message?.retryRecovery !== undefined);
 			if (outcome && outcomeWrites++ === 0) {
 				outcomeHeld = "held";
 				outcomePending.resolve();
@@ -271,7 +246,7 @@ async function retriedTurnAndNext(
 				outcomeHeld = "held until the next reply settled";
 			}
 			await writing;
-		};
+		}) as SessionManager["patchEntries"];
 	}
 
 	const retryEnded = Promise.withResolvers<void>();
@@ -429,17 +404,16 @@ async function secondRetryDuringClose(db: LeaseDb): Promise<{
 	const outcomePending = Promise.withResolvers<void>();
 	const secondRetryStarted = Promise.withResolvers<void>();
 	const firstRetryEnded = Promise.withResolvers<void>();
-	const writesOutcome = retryOutcomeWrites(manager);
-	const rewriteEntries = manager.rewriteEntries.bind(manager);
-	manager.rewriteEntries = async () => {
-		const outcome = armed && writesOutcome();
-		const writing = rewriteEntries();
+	const patchEntries = manager.patchEntries.bind(manager);
+	manager.patchEntries = (async (patches: Parameters<SessionManager["patchEntries"]>[0]) => {
+		const writing = patchEntries(patches);
+		const outcome = armed && patches.some(patch => patch.message?.retryRecovery !== undefined);
 		if (outcome && outcomeWrites++ === 0) {
 			outcomePending.resolve();
 			await secondRetryStarted.promise;
 		}
 		await writing;
-	};
+	}) as SessionManager["patchEntries"];
 
 	let toolRuns = 0;
 	const readTool: AgentTool = {
