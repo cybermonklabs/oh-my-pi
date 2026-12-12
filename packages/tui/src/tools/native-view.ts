@@ -8,7 +8,13 @@ import type { TspSpan, TspText, TspTone } from "@oh-my-pi/pi-wire";
 import { ansi, code, compact, keyed, node, row, span, text } from "../native/describe";
 import type { NativeChild, NativeNode } from "../native/node";
 import { tryFileUri } from "../render/hyperlink";
-import { type ParsedDiagnostic, parseDiagnosticMessage, pathNameStart, shortenPath } from "../render/render-utils";
+import {
+	type ParsedDiagnostic,
+	parseDiagnosticMessage,
+	pathNameStart,
+	shortenEmbeddedPaths,
+	shortenPath,
+} from "../render/render-utils";
 import { plainText } from "../native/spans";
 import type { FileDiagnosticsResult } from "./lsp";
 import { hasUnverifiedDiagnostics } from "./diagnostics";
@@ -371,7 +377,12 @@ export function diagnosticsSection(
 	const withPath = opts?.withPath === true || new Set(parsed.map(d => d.filePath)).size > 1;
 	const rows: NativeNode[] = [
 		...(incomplete
-			? [text([span(plainText(diagnostics.summary), "warning")], { wrap: "word", key: "incomplete" })]
+			? [
+					text([span(shortenEmbeddedPaths(plainText(diagnostics.summary)), "warning")], {
+						wrap: "word",
+						key: "incomplete",
+					}),
+				]
 			: []),
 		...parsed.map((d, i) => diagnosticRow(d, withPath, `d${i}`)),
 		...unparsed.map((message, i) =>

@@ -2,7 +2,7 @@ import { type Component, Container } from "../tui";
 import { isNativeRendering } from "../native/state";
 import { Disclosure } from "../components/disclosure";
 import { Text } from "../components/text";
-import { formatDiagnostics } from "../render/render-utils";
+import { formatDiagnostics, shortenEmbeddedPaths } from "../render/render-utils";
 import { getLanguageFromPath, getThemeEpoch, theme } from "../theme";
 import { card, span, text, withHidden } from "../native/describe";
 import { type NativeNode, type NativeUiEvent, rootToggleExpanded } from "../native/node";
@@ -111,7 +111,7 @@ export class LateDiagnosticsMessageComponent extends Container {
 			const input = this.#diagnosticInput();
 			const icon = input?.errored ? theme.status.error : theme.status.warning;
 			const head = [span(`${icon} `, input?.errored ? "error" : "warning"), span("Late diagnostics", "toolTitle")];
-			if (input?.summary) head.push(span(` (${plainText(input.summary)})`, "dim"));
+			if (input?.summary) head.push(span(` (${shortenEmbeddedPaths(plainText(input.summary))})`, "dim"));
 			const diagnostics = card(
 				{
 					role: "omp.diagnostics.late",

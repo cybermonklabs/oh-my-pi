@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
 import { clearLinterClientCache, getLinterClient } from "../src/lsp/clients";
 import { BiomeClient } from "../src/lsp/clients/biome-client";
+import { scheduleBiomeScan } from "../src/lsp/clients/biome-scheduler";
 import type { Diagnostic, ServerConfig } from "../src/lsp/types";
 import { writeFakeExecutable } from "./helpers/fake-executable";
 
@@ -658,6 +659,37 @@ process.exit(1);
 			await old;
 		}
 	}, 10_000);
+
+	test("queues a same-state request under another identity behind the active scan instead of cancelling it", async () => {
+		const target = "/biome-identity-queue/target.ts";
+		const events: string[] = [];
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const finding = (message: string): Diagnostic => ({
+			message,
+			severity: 2,
+			range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+		});
+		// Two sessions resolve different executables or arguments for the same unchanged bytes.
+		const first = scheduleBiomeScan({}, target, "unchanged", "identity-a", async signal => {
+			events.push("a started");
+			signal.addEventListener("abort", () => events.push("a aborted"), { once: true });
+			started.resolve();
+			await release.promise;
+			events.push("a finished");
+			return [finding("a")];
+		});
+		await started.promise;
+		const second = scheduleBiomeScan({}, target, "unchanged", "identity-b", async () => {
+			events.push("b started");
+			return [finding("b")];
+		});
+		release.resolve();
+
+		expect((await first).map(diagnostic => diagnostic.message)).toEqual(["a"]);
+		expect((await second).map(diagnostic => diagnostic.message)).toEqual(["b"]);
+		expect(events).toEqual(["a started", "a finished", "b started"]);
+	});
 
 	test.each(["abort", "dispose"] as const)(
 		"joins native descendant exit on %s and lets the next scan progress",

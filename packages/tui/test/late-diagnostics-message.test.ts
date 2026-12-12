@@ -1,10 +1,12 @@
-import { beforeEach, describe, expect, it } from "bun:test";
+import { beforeEach, describe, expect, it, spyOn } from "bun:test";
+import * as os from "node:os";
 import { stripVTControlCharacters } from "node:util";
 import { createCustomMessage } from "@oh-my-pi/pi-agent-core/compaction/messages";
 import { LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE } from "@oh-my-pi/pi-tui/chat/messages";
 import { messageBlock, PresentedBlock, setTranscriptPresenters } from "@oh-my-pi/pi-tui/chat/transcript-presentation";
 import { LateDiagnosticsMessageComponent } from "@oh-my-pi/pi-tui/chat/late-diagnostics-message";
 import { getThemeByName, setThemeInstance } from "@oh-my-pi/pi-tui/theme";
+import { diagnosticsSection } from "@oh-my-pi/pi-tui/tools/native-view";
 
 const darkTheme = await getThemeByName("dark");
 
@@ -124,6 +126,45 @@ describe("LateDiagnosticsMessageComponent", () => {
 		]);
 		expect(plain(component)).toContain("biome");
 		expect(plain(component)).toContain("native was killed");
+	});
+
+	it("shows a home path in an incomplete reason as ~ in every diagnostics display", () => {
+		const home = spyOn(os, "homedir").mockReturnValue("/home/alice");
+		setTranscriptPresenters([() => "compact"]);
+		try {
+			const reason = "Biome executable not found for /home/alice/project: biome";
+			const file = {
+				path: "/home/alice/project/a.ts",
+				summary: `diagnostics incomplete: biome: ${reason}`,
+				messages: [],
+				errored: false,
+				incomplete: [{ server: "biome", reason }],
+			};
+			const files = [file];
+			const late = new LateDiagnosticsMessageComponent(files);
+			const message = createCustomMessage(LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE, "", true, { files }, "2026-01-01");
+			const compact = new PresentedBlock(new LateDiagnosticsMessageComponent(files), messageBlock(message));
+			try {
+				const surfaces = {
+					tree: plain(late),
+					lateCard: JSON.stringify(late.describe()),
+					compactHeader: stripVTControlCharacters(compact.render(160).join("\n")),
+					mutationCard: JSON.stringify(diagnosticsSection(file)),
+				};
+				for (const [surface, text] of Object.entries(surfaces)) {
+					expect({
+						surface,
+						shortened: text.includes("for ~/project: biome"),
+						leaked: text.includes("/home/alice"),
+					}).toEqual({ surface, shortened: true, leaked: false });
+				}
+			} finally {
+				compact.dispose();
+			}
+		} finally {
+			setTranscriptPresenters([]);
+			home.mockRestore();
+		}
 	});
 
 	it.each(["unreported", "incomplete"] as const)(

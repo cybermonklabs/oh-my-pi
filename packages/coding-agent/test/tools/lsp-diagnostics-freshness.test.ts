@@ -130,6 +130,25 @@ function installVirtualTime(clock: VirtualClock): void {
 	}) as typeof Bun.sleep);
 }
 
+/** A tool session that counts mutations per path, as the SDK does, and collects queued late diagnostics. */
+function versionedSession(cwd: string, queued: DeferredDiagnosticsEntry[]): ToolSession {
+	const versions = new Map<string, number>();
+	return {
+		cwd,
+		hasUI: false,
+		getSessionFile: () => null,
+		getSessionSpawns: () => "*",
+		settings: Settings.isolated(),
+		queueDeferredDiagnostics: entry => queued.push(entry),
+		bumpFileMutationVersion: file => {
+			const version = (versions.get(file) ?? 0) + 1;
+			versions.set(file, version);
+			return version;
+		},
+		getFileMutationVersion: file => versions.get(file) ?? 0,
+	};
+}
+
 describe("LSP diagnostics freshness", () => {
 	let tempDir: TempDir;
 
@@ -434,6 +453,54 @@ describe("LSP diagnostics freshness", () => {
 
 		expect(result?.diagnostics?.formatter).toBe(FileFormatResult.FORMATTED);
 		expect(result?.diagnostics?.summary).not.toBe("OK");
+	});
+
+	it("formats with the LSP server when the only custom formatter is an unresolved, target-discovered Biome", async () => {
+		const filePath = path.join(tempDir.path(), "formatted.ts");
+		const uri = fileToUri(filePath);
+		await Bun.write(path.join(tempDir.path(), "biome.json"), "{}\n");
+		const client = createClient(tempDir.path(), TEST_SERVER);
+		client.serverCapabilities = { documentFormattingProvider: true };
+		// The definition `getServersForFile` adds for an ancestor biome.json: no resolved executable.
+		const biome: ServerConfig = {
+			command: "omp-test-unresolvable-biome",
+			fileTypes: [".ts"],
+			rootMarkers: ["biome.json"],
+			createClient: BiomeClient.create,
+		};
+		installVirtualTime(new VirtualClock(Date.now()));
+		vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers: {}, idleTimeoutMs: undefined });
+		vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([
+			["test-lsp", TEST_SERVER],
+			["biome", biome],
+		]);
+		vi.spyOn(lspClient, "getOrCreateClient").mockResolvedValue(client);
+		vi.spyOn(lspClient, "sendRequest").mockResolvedValue([
+			{
+				range: { start: { line: 0, character: 0 }, end: { line: 1, character: 0 } },
+				newText: "export const value = 1;\n",
+			},
+		]);
+		vi.spyOn(lspClient, "syncContent").mockImplementation(async mockClient => {
+			mockClient.openFiles.set(uri, { version: 1, languageId: "typescript", lastUsedAt: Date.now() });
+		});
+		vi.spyOn(lspClient, "notifySaved").mockImplementation(async mockClient => {
+			publishDiagnostics(mockClient, uri, [], 1);
+		});
+		vi.spyOn(lspClient, "notifyWorkspaceWatchedFiles").mockResolvedValue();
+
+		const writethrough = createLspWritethrough(tempDir.path(), {
+			enableFormat: true,
+			enableDiagnostics: true,
+		});
+		const result = await writethrough(filePath, "export const value=1\n");
+
+		expect(result?.diagnostics?.formatter).toBe(FileFormatResult.FORMATTED);
+		expect(await Bun.file(filePath).text()).toBe("export const value = 1;\n");
+		expect(result?.diagnostics?.incomplete).toEqual([
+			{ server: "biome", reason: expect.stringContaining("Biome executable not found") },
+		]);
+		expect(result?.diagnostics?.summary).toContain("diagnostics incomplete: biome");
 	});
 
 	it("announces batched sibling writes before syncing the diagnostic target", async () => {
@@ -1369,6 +1436,90 @@ describe("LSP diagnostics freshness", () => {
 		expect(result.details?.success).toBe(false);
 		expect(version).toBe(1);
 		automatic.onDeferredDiagnostics({ messages: ["older finding"], summary: "1 error(s)", errored: true });
+		expect(queued).toHaveLength(1);
+		expect(queued[0]?.isStale()).toBe(false);
+	});
+
+	it.each(["before", "during"] as const)(
+		"an explicit refresh supersedes automatic work registered before it began, not during it (%s)",
+		async registered => {
+			const target = path.join(tempDir.path(), "concurrent.ts");
+			await Bun.write(target, "export const value = 1;\n");
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<Diagnostic[]>();
+			const server: ServerConfig = {
+				command: "gated-refresh",
+				fileTypes: [".ts"],
+				rootMarkers: [],
+				createClient: () => ({
+					format: async (_path, content) => content,
+					lint: () => {
+						entered.resolve();
+						return release.promise;
+					},
+				}),
+			};
+			vi.spyOn(lspConfig, "getConfig").mockReturnValue({ servers: { test: server } });
+			vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([["test", server]]);
+			const queued: DeferredDiagnosticsEntry[] = [];
+			const session = versionedSession(tempDir.path(), queued);
+			const earlier = registered === "before" ? new DeferredDiagnostics(session).begin(target) : undefined;
+			const explicit = new LspTool(session).execute("explicit-refresh", { action: "diagnostics", file: target });
+			await entered.promise;
+			// "during": a mutation outside the tool batch registers while the explicit request waits.
+			const automatic = earlier ?? new DeferredDiagnostics(session).begin(target);
+			release.resolve([]);
+			expect((await explicit).details?.success).toBe(true);
+			automatic.onDeferredDiagnostics({
+				messages: ["concurrent.ts:1:1 [error] finding the explicit request never saw"],
+				summary: "1 error(s)",
+				errored: true,
+			});
+			if (registered === "before") {
+				expect(queued).toHaveLength(0);
+			} else {
+				expect(queued).toHaveLength(1);
+				expect(queued[0]?.isStale()).toBe(false);
+			}
+		},
+	);
+
+	it("keeps a pending automatic report when one explicit server succeeds and another fails", async () => {
+		await initTheme();
+		const target = path.join(tempDir.path(), "partial-refresh.ts");
+		await Bun.write(target, "export const value = 1;\n");
+		const healthy: ServerConfig = {
+			command: "healthy-refresh",
+			fileTypes: [".ts"],
+			rootMarkers: [],
+			createClient: () => ({ format: async (_path, content) => content, lint: async () => [] }),
+		};
+		const failing: ServerConfig = {
+			command: "failing-refresh",
+			fileTypes: [".ts"],
+			rootMarkers: [],
+			createClient: () => ({
+				format: async (_path, content) => content,
+				lint: async () => {
+					throw new Error("Biome diagnostics cancelled: request cancelled");
+				},
+			}),
+		};
+		vi.spyOn(lspConfig, "getConfig").mockReturnValue({ servers: { healthy, failing } });
+		vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([
+			["healthy", healthy],
+			["failing", failing],
+		]);
+		const queued: DeferredDiagnosticsEntry[] = [];
+		const session = versionedSession(tempDir.path(), queued);
+		const automatic = new DeferredDiagnostics(session).begin(target);
+		const result = await new LspTool(session).execute("partial-refresh", { action: "diagnostics", file: target });
+		expect(result.details?.success).toBe(true);
+		automatic.onDeferredDiagnostics({
+			messages: ["partial-refresh.ts:1:1 [error] finding of the server that failed"],
+			summary: "1 error(s)",
+			errored: true,
+		});
 		expect(queued).toHaveLength(1);
 		expect(queued[0]?.isStale()).toBe(false);
 	});

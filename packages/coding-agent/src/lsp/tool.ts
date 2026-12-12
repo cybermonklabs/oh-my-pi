@@ -374,6 +374,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				let succeededServers = 0;
 				// Servers with no fresh report within the wait: the file is unverified, not clean.
 				const unreportedServers: string[] = [];
+				const startVersion = this.session.getFileMutationVersion?.(resolved);
 
 				// Query all applicable servers for this file
 				for (const [serverName, serverConfig] of servers) {
@@ -467,7 +468,18 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						});
 					}
 				}
-				if (succeededServers > 0) this.session.bumpFileMutationVersion?.(resolved);
+				// Supersede pending automatic reports only when every selected server verified the file:
+				// a failed, cancelled or missing report may hold findings this one lacks. Work registered
+				// after this request began may report newer state, so a moved version keeps it.
+				if (
+					succeededServers > 0 &&
+					failedServers.length === 0 &&
+					unreportedServers.length === 0 &&
+					!signal?.aborted &&
+					this.session.getFileMutationVersion?.(resolved) === startVersion
+				) {
+					this.session.bumpFileMutationVersion?.(resolved);
+				}
 
 				// Deduplicate diagnostics
 				const seen = new Set<string>();

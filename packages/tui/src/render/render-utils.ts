@@ -587,7 +587,7 @@ export function formatDiagnostics(
 	const headerIcon = diag.errored
 		? theme.styledSymbol("status.error", "error")
 		: theme.styledSymbol("status.warning", "warning");
-	const summary = sanitizeDiagnosticDisplayText(diag.summary);
+	const summary = shortenEmbeddedPaths(sanitizeDiagnosticDisplayText(diag.summary));
 	const summaryTag = summary ? ` ${theme.fg("dim", `(${summary})`)}` : "";
 	let output = `\n\n${headerIcon} ${theme.fg("toolTitle", options?.title ?? "Diagnostics")}${summaryTag}`;
 

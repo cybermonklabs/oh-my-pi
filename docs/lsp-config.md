@@ -32,7 +32,8 @@ OMP does not flatten configurations or disable project/type rules.
 An explicit executable path in `servers.biome.command` takes precedence.
 For a bare command, OMP checks project-local installations from the target's directory up to the session directory, never above it, then `$PATH`.
 For a target outside the session directory, OMP never runs that project's local installations and uses `$PATH` or the configured path; the target's own project still supplies the working directory and configuration.
-Formatting uses the same target-specific project selection.
+Formatting uses the same target-specific project selection when the session's Biome server resolves an executable.
+When it does not, a Biome configuration found from the target still reports diagnostics, including an incomplete outcome, but never formats: format-on-write uses the other selected formatters instead.
 A target without an applicable Biome root starts no Biome command and reports an incomplete diagnostic outcome when Biome was selected.
 
 On RPC stdin EOF, OMP cancels and joins the session's current native Biome requests without invalidating their diagnostic reports.

@@ -6,7 +6,7 @@
 import type { TspProps, TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import { type Component, Container, ownDescription } from "../tui";
 import { theme } from "../theme";
-import { truncateToWidth } from "../render";
+import { shortenEmbeddedPaths, truncateToWidth } from "../render";
 import { card, col, node, span, text, withHidden } from "../native/describe";
 import { type DescribeContext, type NativeNode, type NativeUiEvent, rootToggleExpanded } from "../native/node";
 import { Memo } from "../native/memo";
@@ -452,7 +452,7 @@ function blockHead(block: WrappedTranscriptBlock): BlockHead {
 		case LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE: {
 			const files = (message.details as { files?: LateDiagnosticsFile[] } | undefined)?.files ?? [];
 			const count = files.reduce((sum, file) => sum + (file.messages?.length ?? 0), 0);
-			const summary = files.flatMap(file => (file.summary ? [file.summary] : [])).join(", ");
+			const summary = shortenEmbeddedPaths(files.flatMap(file => (file.summary ? [file.summary] : [])).join(", "));
 			const errored = files.some(file => file.errored);
 			const status =
 				count === 0 && files.some(hasUnverifiedDiagnostics)
