@@ -2,7 +2,12 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentIdentity } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
-import { effortCeilingFor, modelSupportsEffortCeiling, type ThinkingLevelCeiling } from "../thinking/levels";
+import {
+	assertModelFitsTaskEffortCeiling,
+	effortCeilingFor,
+	modelSupportsEffortCeiling,
+	type ThinkingLevelCeiling,
+} from "../thinking/levels";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import { isRecord, logger, normalizePathForComparison, prompt } from "@oh-my-pi/pi-utils";
 import { MAIN_AGENT_RULE_NAME, SUB_AGENT_RULE_NAME } from "../capability/rule";
@@ -1219,6 +1224,19 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		// An explicit unset selector must not inherit a new default while reviving.
 		if (!parts.thinking && init.perCallThinkingLevel === null) session.setThinkingLevel(undefined);
 	}
+	// The ceiling cannot clamp a model with no effort at or below it, the narrower of the stored and the live one, so
+	// the revive fails there, as its spawn does, instead of sending its first request above task.maxEffort.
+	if (session.model) {
+		try {
+			assertModelFitsTaskEffortCeiling(
+				session.model,
+				liveEffortCeiling(spawnSpec.thinkingLevelCeiling, settingsParent),
+			);
+		} catch (error) {
+			await session.dispose();
+			throw error;
+		}
+	}
 	if (prepared.unavailableTools.length > 0) {
 		// After the transcript, so the held prompt, the tool list and the conversation keep their bytes.
 		await session.sendCustomMessage(
@@ -1351,10 +1369,11 @@ function coldReviveSpawnSpec(
 		v: SPAWN_SPEC_VERSION,
 		model: parts.model?.model ?? null,
 		thinkingLevel: parts.thinking?.thinkingLevel ?? null,
-		// A per-call model keeps the live task.maxEffort ceiling the spawn ran under.
+		// A per-call model, and an effort hint whose record marks that it held to task.maxEffort, keep the live
+		// ceiling the spawn ran under; an unmarked record carries none.
 		thinkingLevelCeiling: parts.thinking
 			? parts.thinking.thinkingLevelCeiling
-			: perCall
+			: perCall || init.taskEffortCeiling === true
 				? cfgTaskMaxEffort.get(settingsParent)
 				: undefined,
 		perCallModel: perCall,

@@ -63,6 +63,9 @@ async function spawnSubagent(id: string, effort: TaskEffort | undefined, overrid
 	);
 	const available = modelRegistry.getAvailable.bind(modelRegistry);
 	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [...mocks, ...available(kind)]);
+	// A warm revive resolves its model through `getAll`: it must list the models `find` holds.
+	const all = modelRegistry.getAll.bind(modelRegistry);
+	vi.spyOn(modelRegistry, "getAll").mockImplementation(kind => [...mocks, ...all(kind)]);
 	vi.spyOn(modelRegistry, "awaitBackgroundRefresh").mockResolvedValue(undefined);
 	const settings = quietWorkerSettings({
 		"task.maxEffort": "low",
@@ -147,8 +150,12 @@ async function spawnSubagent(id: string, effort: TaskEffort | undefined, overrid
 	};
 }
 
-/** Rewrites each `session_init` of `sessionFile` without `taskEffortCeiling`, as a file written before it; returns their count. */
-async function asOlderRecord(sessionFile: string): Promise<number> {
+/**
+ * Rewrites each `session_init` of `sessionFile` as a file written before a ceiling was kept: without its
+ * `taskEffortCeiling` mark and the ceiling its spawn spec stores. With `keepSpawnSpecCeiling`, the spec keeps its
+ * `thinkingLevelCeiling`, as a record of an earlier build that kept the ceiling in the spec alone. Returns their count.
+ */
+async function asOlderRecord(sessionFile: string, { keepSpawnSpecCeiling = false } = {}): Promise<number> {
 	let inits = 0;
 	const lines = (await Bun.file(sessionFile).text()).split("\n").map(line => {
 		if (!line.trim()) return line;
@@ -156,6 +163,26 @@ async function asOlderRecord(sessionFile: string): Promise<number> {
 		if (entry.type !== "session_init") return line;
 		inits++;
 		delete entry.taskEffortCeiling;
+		const spawnSpec = entry.spawnSpec as Record<string, unknown> | undefined;
+		if (spawnSpec) {
+			delete spawnSpec.taskEffortCeiling;
+			if (!keepSpawnSpecCeiling) delete spawnSpec.thinkingLevelCeiling;
+		}
+		return JSON.stringify(entry);
+	});
+	await Bun.write(sessionFile, lines.join("\n"));
+	return inits;
+}
+
+/** Rewrites each `session_init` of `sessionFile` without its spawn spec, keeping its `taskEffortCeiling` mark, as a record written before spawn specs; returns their count. */
+async function asMarkerOnlyRecord(sessionFile: string): Promise<number> {
+	let inits = 0;
+	const lines = (await Bun.file(sessionFile).text()).split("\n").map(line => {
+		if (!line.trim()) return line;
+		const entry = JSON.parse(line) as Record<string, unknown>;
+		if (entry.type !== "session_init") return line;
+		inits++;
+		delete entry.spawnSpec;
 		return JSON.stringify(entry);
 	});
 	await Bun.write(sessionFile, lines.join("\n"));
@@ -248,6 +275,63 @@ it("lets a raised level through after a revive from the stored session of a reco
 		const applied = await revived.applyAgentModelChange({ effort: ThinkingLevel.High });
 
 		expect(applied.effort).toBe(Effort.High);
+	} finally {
+		await run.close();
+	}
+}, 30_000);
+
+it("holds task.maxEffort after a revive from the stored session of a record whose spawn spec alone keeps the ceiling", async () => {
+	const run = await spawnSubagent("Hinted", "hi");
+	try {
+		await run.park();
+		expect(await asOlderRecord(run.sessionFile, { keepSpawnSpecCeiling: true })).toBeGreaterThan(0);
+		const stored = (await SessionManager.peekSessionInit(run.sessionFile))?.init;
+		expect(stored?.taskEffortCeiling).toBeUndefined();
+		expect(stored?.spawnSpec?.thinkingLevelCeiling).toBe(Effort.Low);
+		const revived = await run.reviveFromStoredSession();
+		expect(revived.configuredThinkingLevel()).toBe(Effort.Low);
+
+		// The spec says its spawn held it to task.maxEffort, so the revive holds it there.
+		const applied = await revived.applyAgentModelChange({ effort: ThinkingLevel.High });
+
+		expect(applied.effort).toBe(Effort.Low);
+		expect(revived.configuredThinkingLevel()).toBe(Effort.Low);
+	} finally {
+		await run.close();
+	}
+}, 30_000);
+
+it("holds task.maxEffort after a revive from the stored session of a marked record with no spawn spec", async () => {
+	const run = await spawnSubagent("Hinted", "hi");
+	try {
+		await run.park();
+		expect(await asMarkerOnlyRecord(run.sessionFile)).toBeGreaterThan(0);
+		const stored = (await SessionManager.peekSessionInit(run.sessionFile))?.init;
+		expect(stored?.taskEffortCeiling).toBe(true);
+		expect(stored?.spawnSpec).toBeUndefined();
+		const revived = await run.reviveFromStoredSession();
+		expect(revived.configuredThinkingLevel()).toBe(Effort.Low);
+
+		// The mark says its spawn held it to task.maxEffort, so the revive holds it to the live ceiling.
+		const applied = await revived.applyAgentModelChange({ effort: ThinkingLevel.High });
+
+		expect(applied.effort).toBe(Effort.Low);
+		expect(revived.configuredThinkingLevel()).toBe(Effort.Low);
+	} finally {
+		await run.close();
+	}
+}, 30_000);
+
+it("refuses a revive from the stored session of a marked record with no spawn spec onto a model with no effort at or below a lowered task.maxEffort", async () => {
+	const run = await spawnSubagent("Hinted", "hi");
+	try {
+		await run.park();
+		expect(await asMarkerOnlyRecord(run.sessionFile)).toBeGreaterThan(0);
+		cfgTaskMaxEffort.override(run.settings, Effort.Minimal);
+
+		await expect(run.reviveFromStoredSession()).rejects.toThrow(
+			"mock/mock-model has no supported thinking effort at or below task.maxEffort=minimal",
+		);
 	} finally {
 		await run.close();
 	}
