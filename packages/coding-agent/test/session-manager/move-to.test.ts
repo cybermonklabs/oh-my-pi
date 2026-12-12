@@ -8,8 +8,10 @@ import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-l
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { stripOuterDoubleQuotes } from "@oh-my-pi/pi-coding-agent/tools/path-utils";
-import { getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, setAgentDir } from "@oh-my-pi/pi-utils";
+import { SQL } from "bun";
 
 // -- helpers ----------------------------------------------------------------
 
@@ -59,10 +61,16 @@ describe("SessionManager.moveTo", () => {
 	let testAgentDir: string;
 	let cwdA: string;
 	let cwdB: string;
-	const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
-	const fallbackAgentDir = path.join(getConfigRootDir(), "agent");
+	let restoreDirs: () => void;
+	const managers = new Set<SessionManager>();
+
+	function own(manager: SessionManager): SessionManager {
+		managers.add(manager);
+		return manager;
+	}
 
 	beforeEach(async () => {
+		restoreDirs = __saveDirsForTests();
 		testAgentDir = await fsp.mkdtemp(path.join(os.tmpdir(), "omp-move-test-"));
 		setAgentDir(testAgentDir);
 		cwdA = path.join(testAgentDir, "cwd-a");
@@ -72,19 +80,21 @@ describe("SessionManager.moveTo", () => {
 	});
 
 	afterEach(async () => {
-		// Title changes open history.db under testAgentDir; Windows cannot delete an open file.
-		closeSessionIndex();
-		if (originalAgentDir) {
-			setAgentDir(originalAgentDir);
-		} else {
-			setAgentDir(fallbackAgentDir);
-			delete process.env.PI_CODING_AGENT_DIR;
+		try {
+			const closed = await Promise.allSettled([...managers].map(manager => manager.close()));
+			const errors = closed.flatMap(result => (result.status === "rejected" ? [result.reason] : []));
+			if (errors.length) throw new AggregateError(errors, "Move test manager cleanup failed");
+		} finally {
+			managers.clear();
+			// Title changes open history.db; Windows cannot remove an open file.
+			closeSessionIndex();
+			restoreDirs();
+			await fsp.rm(testAgentDir, { recursive: true, force: true });
 		}
-		await fsp.rm(testAgentDir, { recursive: true, force: true });
 	});
 
 	it("moves session file and updates header cwd (baseline)", async () => {
-		const session = SessionManager.create(cwdA);
+		const session = own(SessionManager.create(cwdA));
 		session.appendMessage({ role: "user", content: "hello", timestamp: 1 });
 		session.appendMessage(makeAssistantMessage());
 		await session.flush();
@@ -108,8 +118,63 @@ describe("SessionManager.moveTo", () => {
 		expect(hasAssistantEntry(entries)).toBe(true);
 	});
 
+	it("moves real artifacts for a SQL session into an absent parent without creating a filesystem journal", async () => {
+		const client = new SQL("sqlite::memory:");
+		const storage = await SqlSessionStorage.create({ client });
+		const session = own(SessionManager.create(cwdA, path.join(testAgentDir, "sql-source"), storage));
+		try {
+			await session.saveDraft("SQL draft beside real artifacts");
+			const originalFile = session.getSessionFile()!;
+			const originalArtifacts = originalFile.slice(0, -".jsonl".length);
+			const snapshot = session.captureState();
+			await Bun.write(path.join(originalArtifacts, "7.bash.log"), "real filesystem output");
+			const destinationDir = path.join(testAgentDir, "absent-parent", "nested-bucket");
+			expect(fs.existsSync(destinationDir)).toBe(false);
+
+			await session.moveTo(cwdB, destinationDir);
+
+			const movedFile = session.getSessionFile()!;
+			const movedArtifacts = movedFile.slice(0, -".jsonl".length);
+			expect(fs.existsSync(originalFile)).toBe(false);
+			expect(fs.existsSync(movedFile)).toBe(false);
+			expect(fs.existsSync(originalArtifacts)).toBe(false);
+			expect(await Bun.file(path.join(movedArtifacts, "7.bash.log")).text()).toBe("real filesystem output");
+			expect(await storage.readText(path.join(movedArtifacts, "draft.txt"))).toBe("SQL draft beside real artifacts");
+			const rows = (await client.unsafe("SELECT path, content FROM omp_session_files")) as Array<{
+				path: string;
+				content: string;
+			}>;
+			expect(rows.map(row => row.path).sort()).toEqual(
+				[
+					movedFile,
+					path.join(movedArtifacts, ".draft-only-session"),
+					path.join(movedArtifacts, "draft.txt"),
+				].sort(),
+			);
+			expect(rows.find(row => row.path === movedFile)?.content).toContain(session.getSessionId());
+			expect(storage.existsConfirmedSync(movedFile)).toBe(true);
+			expect(storage.existsSync(originalFile)).toBe(false);
+
+			await session.rollbackMove(snapshot);
+
+			expect(session.getSessionFile()).toBe(originalFile);
+			expect(fs.existsSync(movedArtifacts)).toBe(false);
+			expect(await Bun.file(path.join(originalArtifacts, "7.bash.log")).text()).toBe("real filesystem output");
+			expect(await session.consumeDraft()).toBe("SQL draft beside real artifacts");
+			expect(fs.existsSync(originalFile)).toBe(false);
+			expect(storage.existsConfirmedSync(originalFile)).toBe(true);
+		} finally {
+			try {
+				await session.close();
+			} finally {
+				managers.delete(session);
+				await client.end();
+			}
+		}
+	});
+
 	it("moves a custom session and artifacts when rename crosses devices", async () => {
-		const session = SessionManager.create(cwdA, path.join(testAgentDir, "custom"));
+		const session = own(SessionManager.create(cwdA, path.join(testAgentDir, "custom")));
 		await session.ensureOnDisk();
 		const oldFile = session.getSessionFile()!;
 		const oldArtifacts = oldFile.slice(0, -6);
@@ -146,7 +211,7 @@ describe("SessionManager.moveTo", () => {
 	});
 
 	it("retains the source when cross-device publication finds an occupied destination", async () => {
-		const session = SessionManager.create(cwdA, path.join(testAgentDir, "custom"));
+		const session = own(SessionManager.create(cwdA, path.join(testAgentDir, "custom")));
 		await session.ensureOnDisk();
 		const oldFile = session.getSessionFile()!;
 		const destinationDir = path.join(testAgentDir, "occupied");
@@ -171,7 +236,7 @@ describe("SessionManager.moveTo", () => {
 	});
 
 	it("includes completed appends made while a cross-device copy is staged", async () => {
-		const session = SessionManager.create(cwdA, path.join(testAgentDir, "custom"));
+		const session = own(SessionManager.create(cwdA, path.join(testAgentDir, "custom")));
 		await session.ensureOnDisk();
 		const oldFile = session.getSessionFile()!;
 		const rename = fs.promises.rename.bind(fs.promises);
@@ -208,7 +273,7 @@ describe("SessionManager.moveTo", () => {
 	});
 
 	it("rolls a cross-device session back when its artifacts cannot be relocated", async () => {
-		const session = SessionManager.create(cwdA, path.join(testAgentDir, "custom"));
+		const session = own(SessionManager.create(cwdA, path.join(testAgentDir, "custom")));
 		await session.ensureOnDisk();
 		const oldFile = session.getSessionFile()!;
 		const oldArtifacts = oldFile.slice(0, -6);
@@ -239,7 +304,7 @@ describe("SessionManager.moveTo", () => {
 	});
 
 	it("retains the source when cross-device source cleanup fails", async () => {
-		const session = SessionManager.create(cwdA, path.join(testAgentDir, "custom"));
+		const session = own(SessionManager.create(cwdA, path.join(testAgentDir, "custom")));
 		await session.ensureOnDisk();
 		const oldFile = session.getSessionFile()!;
 		const destinationDir = path.join(testAgentDir, "destination");
@@ -266,7 +331,7 @@ describe("SessionManager.moveTo", () => {
 	});
 
 	it("persists the captured header and workspace roots after a rollback relocation", async () => {
-		const session = SessionManager.create(cwdA);
+		const session = own(SessionManager.create(cwdA));
 		session.appendMessage({ role: "user", content: "hello", timestamp: 1 });
 		session.appendMessage(makeAssistantMessage());
 		await session.addWorkspaceDirectory(cwdB);
@@ -308,7 +373,7 @@ describe("SessionManager.moveTo", () => {
 			return realAccess(target, mode);
 		});
 		try {
-			const session = await SessionManager.open(deniedFile, undefined, undefined, { initialCwd: cwdA });
+			const session = own(await SessionManager.open(deniedFile, undefined, undefined, { initialCwd: cwdA }));
 			try {
 				const snapshot = session.captureState();
 				await session.moveTo(cwdA);
@@ -329,7 +394,7 @@ describe("SessionManager.moveTo", () => {
 	});
 
 	it("succeeds on fresh session without ENOENT, then deferred persistence works", async () => {
-		const session = SessionManager.create(cwdA);
+		const session = own(SessionManager.create(cwdA));
 		// No messages — file never written to disk
 		const oldFile = session.getSessionFile()!;
 		expect(fs.existsSync(oldFile)).toBe(false);
@@ -354,7 +419,7 @@ describe("SessionManager.moveTo", () => {
 	});
 
 	it("recreates file from memory when old file is deleted (assistant exists)", async () => {
-		const session = SessionManager.create(cwdA);
+		const session = own(SessionManager.create(cwdA));
 		session.appendMessage({ role: "user", content: "hello", timestamp: 1 });
 		session.appendMessage(makeAssistantMessage());
 		await session.flush();
@@ -381,7 +446,7 @@ describe("SessionManager.moveTo", () => {
 	it("moves header-only session and rewrites cwd", async () => {
 		// Create a header-only session via open() with a non-existent explicit path
 		const explicitPath = path.join(cwdA, "explicit-session.jsonl");
-		const session = await SessionManager.open(explicitPath);
+		const session = own(await SessionManager.open(explicitPath));
 
 		expect(fs.existsSync(explicitPath)).toBe(true);
 
@@ -401,7 +466,7 @@ describe("SessionManager.moveTo", () => {
 	it("moves header-only session with pending user message (#flushed regression)", async () => {
 		// Create a header-only session
 		const explicitPath = path.join(cwdA, "explicit-session-2.jsonl");
-		const session = await SessionManager.open(explicitPath);
+		const session = own(await SessionManager.open(explicitPath));
 
 		expect(fs.existsSync(explicitPath)).toBe(true);
 
@@ -423,7 +488,7 @@ describe("SessionManager.moveTo", () => {
 	});
 
 	it("moves artifact dir independently when session file does not exist", async () => {
-		const session = SessionManager.create(cwdA);
+		const session = own(SessionManager.create(cwdA));
 		// Allocate an artifact — creates dir via ArtifactManager
 		const { path: artifactPath } = await session.allocateArtifactPath("bash");
 		if (!artifactPath) throw new Error("Expected artifact path");
@@ -446,7 +511,7 @@ describe("SessionManager.moveTo", () => {
 		expect(fs.existsSync(newArtifactDir)).toBe(true);
 	});
 	it("does not orphan appends that race the session file rename", async () => {
-		const session = SessionManager.create(cwdA);
+		const session = own(SessionManager.create(cwdA));
 		session.appendMessage({ role: "user", content: "before move", timestamp: 1 });
 		session.appendMessage(makeAssistantMessage());
 		await session.flush();
@@ -489,7 +554,7 @@ describe("SessionManager.moveTo", () => {
 	});
 
 	it("does not orphan a flushSync that races the session file rename", async () => {
-		const session = SessionManager.create(cwdA);
+		const session = own(SessionManager.create(cwdA));
 		session.appendMessage({ role: "user", content: "before move", timestamp: 1 });
 		session.appendMessage(makeAssistantMessage());
 		await session.flush();
@@ -535,7 +600,7 @@ describe("SessionManager.moveTo", () => {
 	});
 
 	it("does not orphan title changes that race the session file rename", async () => {
-		const session = SessionManager.create(cwdA);
+		const session = own(SessionManager.create(cwdA));
 		session.appendMessage({ role: "user", content: "before move", timestamp: 1 });
 		session.appendMessage(makeAssistantMessage());
 		await session.flush();
@@ -577,7 +642,7 @@ describe("SessionManager.moveTo", () => {
 		// ensureOnDisk(), which schedules its materializing rewrite on the disk
 		// chain. Starting moveTo() before that task runs must not cancel it, or
 		// the explicitly materialized session is lost and never discoverable.
-		const session = SessionManager.create(cwdA);
+		const session = own(SessionManager.create(cwdA));
 		const ensure = session.ensureOnDisk();
 		await session.moveTo(cwdB);
 		await ensure;
@@ -599,7 +664,7 @@ describe("SessionManager.moveTo", () => {
 		// still the source path, and the trailing atomic rewrite has not run.
 		// Completed entries appended in this window must land on dest (not recreate
 		// source) and survive a crash-equivalent snapshot + reopen.
-		const session = SessionManager.create(cwdA);
+		const session = own(SessionManager.create(cwdA));
 		session.appendMessage({ role: "user", content: "before move", timestamp: 1 });
 		session.appendMessage(makeAssistantMessage());
 		await session.flush();
@@ -646,7 +711,7 @@ describe("SessionManager.moveTo", () => {
 
 			const crashPath = path.join(testAgentDir, "crashed-move.jsonl");
 			fs.writeFileSync(crashPath, crashBytes);
-			const reopened = await SessionManager.open(crashPath);
+			const reopened = own(await SessionManager.open(crashPath));
 			const reopenedEntries = reopened.getEntries();
 			expect(
 				reopenedEntries.some(
@@ -691,7 +756,7 @@ describe("SessionManager.moveTo", () => {
 	});
 
 	it("keeps the manager pointed at the moved file when the inverse relocation fails", async () => {
-		const session = SessionManager.create(cwdA);
+		const session = own(SessionManager.create(cwdA));
 		session.appendMessage({ role: "user", content: "hello", timestamp: 1 });
 		session.appendMessage(makeAssistantMessage());
 		await session.flush();
@@ -722,7 +787,7 @@ describe("SessionManager.moveTo", () => {
 		homeArtifactsDir: string;
 		awayArtifactsDir: string;
 	}> {
-		const session = SessionManager.create(cwdA);
+		const session = own(SessionManager.create(cwdA));
 		session.appendMessage({ role: "user", content: "hello", timestamp: 1 });
 		session.appendMessage(makeAssistantMessage());
 		await session.flush();
@@ -740,7 +805,7 @@ describe("SessionManager.moveTo", () => {
 		// rename(2) onto a non-empty dir is ENOTEMPTY and used to abort the
 		// resume; the move must merge instead, including directories that exist
 		// on both sides.
-		const session = SessionManager.create(cwdA);
+		const session = own(SessionManager.create(cwdA));
 		session.appendMessage({ role: "user", content: "hello", timestamp: 1 });
 		session.appendMessage(makeAssistantMessage());
 		await session.flush();
@@ -974,7 +1039,7 @@ describe("SessionManager.moveTo", () => {
 	});
 
 	it("restores a copied session file when artifact relocation fails", async () => {
-		const session = SessionManager.create(cwdA);
+		const session = own(SessionManager.create(cwdA));
 		session.appendMessage({ role: "user", content: "hello", timestamp: 1 });
 		session.appendMessage(makeAssistantMessage());
 		await session.flush();

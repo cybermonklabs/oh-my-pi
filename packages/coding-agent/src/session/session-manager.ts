@@ -44,6 +44,7 @@ import {
 } from "./messages";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import { createInterruptedToolResults, sessionExitFollowsLastMessage } from "./exit-diagnostics";
+import { IndexedSessionStorage } from "./indexed-session-storage";
 import type { RetryFallbackRole } from "./retry-fallback-chains";
 import {
 	type BuildSessionContextOptions,
@@ -912,6 +913,85 @@ export class ForkSourceNotFoundError extends Error {
 	}
 }
 
+export interface SessionEntryWritten {
+	sessionId: string;
+	sessionFile: string;
+}
+
+export type SessionEntryWriteState =
+	| Readonly<{ status: "pending"; attempts: number; lastError?: Error }>
+	| Readonly<{ status: "failed"; attempts: number; error: Error }>
+	| Readonly<{ status: "written"; attempts: number } & SessionEntryWritten>;
+
+/** Observes only backing writes that contain this entry, not local index updates or unrelated drains. */
+export interface SessionEntryWrite {
+	readonly state: SessionEntryWriteState;
+	/** The manager still owns this exact retained entry, independent of its current path or session ID. */
+	readonly isRetained: boolean;
+	subscribe(listener: (state: SessionEntryWriteState) => void): () => void;
+	dispose(): void;
+}
+
+class EntryWriteTracker implements SessionEntryWrite {
+	readonly entry: SessionEntry;
+	readonly #release: () => void;
+	readonly #isRetained: () => boolean;
+	state: SessionEntryWriteState = { status: "pending", attempts: 0 };
+	readonly #listeners = new Set<(state: SessionEntryWriteState) => void>();
+	#disposed = false;
+
+	constructor(entry: SessionEntry, isRetained: () => boolean, release: () => void) {
+		this.entry = entry;
+		this.#isRetained = isRetained;
+		this.#release = release;
+	}
+
+	get isRetained(): boolean {
+		return this.#isRetained();
+	}
+
+	subscribe(listener: (state: SessionEntryWriteState) => void): () => void {
+		if (this.#disposed) return () => {};
+		this.#listeners.add(listener);
+		listener(this.state);
+		return () => this.#listeners.delete(listener);
+	}
+
+	start(): void {
+		if (this.#disposed || this.state.status === "written") return;
+		const lastError = this.state.status === "failed" ? this.state.error : this.state.lastError;
+		this.#update({ status: "pending", attempts: this.state.attempts + 1, lastError });
+	}
+
+	fail(error: Error): void {
+		if (this.#disposed || this.state.status === "written") return;
+		this.#update({ status: "failed", attempts: Math.max(1, this.state.attempts), error });
+	}
+
+	confirm(target: SessionEntryWritten): void {
+		if (this.#disposed || !this.isRetained || this.state.status === "written") return;
+		this.#update({ status: "written", attempts: this.state.attempts, ...target });
+		this.#release();
+	}
+
+	#update(state: SessionEntryWriteState): void {
+		this.state = state;
+		for (const listener of this.#listeners) listener(state);
+	}
+
+	dispose(): void {
+		this.#disposed = true;
+		this.#listeners.clear();
+		this.#release();
+	}
+}
+
+interface EntryWriteAttempt {
+	readonly trackers: readonly EntryWriteTracker[];
+	confirm(): void;
+	fail(error: unknown): void;
+}
+
 /**
  * Stores and navigates an append-only conversation journal.
  *
@@ -1002,6 +1082,8 @@ export class SessionManager {
 
 	/** The single open append writer; the manager only ever writes one file at a time. */
 	#writer: SessionStorageWriter | undefined;
+	/** Allocated only for callers that request per-entry backing-write confirmation. */
+	#entryWrites?: Map<string, EntryWriteTracker>;
 	/** Sealed by {@link releaseRetainedEntries}: every later append/title/rewrite is a dropped no-op. */
 	#released = false;
 	/** Set by {@link releaseRetainedEntries}: `#entries` was cleared, so `#serializeBody()` is no longer authoritative. */
@@ -1010,6 +1092,8 @@ export class SessionManager {
 	#diskTail: Promise<void> = Promise.resolve();
 	#diskFailure: Error | undefined;
 	#diskFailureLogged = false;
+	/** Only unverified relocations are terminal; ordinary write failures remain recoverable. */
+	#relocationFailures = new Map<string, SessionPersistenceIndeterminateError>();
 	/** FIFO reservation for atomic batches and authoritative recovery. */
 	#atomicPersistenceTail: Promise<void> = Promise.resolve();
 	/** Observer notifications withheld until their entries are proven durable. */
@@ -1028,12 +1112,15 @@ export class SessionManager {
 	/** Set by synchronous appends that land while an atomic replacement is active. */
 	#atomicRewriteDirty = false;
 	/**
-	 * Active {@link moveTo} relocation. Concurrent completed appends write a
-	 * full body to the live path: source while it still exists, destination
-	 * once rename has landed (source gone). Never recreates a vacated source.
-	 * `null` outside an active relocation.
+	 * File-backed appends follow the live relocation path. Indexed appends wait
+	 * for the backend move to settle rather than trusting optimistic paths.
 	 */
-	#sessionFileRelocating: { source: string; dest: string; copying?: boolean } | null = null;
+	#sessionFileRelocating: {
+		source: string;
+		dest: string;
+		copying?: boolean;
+		backendPending?: Promise<void>;
+	} | null = null;
 	/** Atomic entry batch currently staged for a full-file commit. */
 	#atomicEntryBatch: AtomicEntryBatch | undefined;
 
@@ -1101,6 +1188,11 @@ export class SessionManager {
 	#clearDiskError(): void {
 		this.#diskFailure = undefined;
 		this.#diskFailureLogged = false;
+	}
+
+	#assertRelocationWritable(): void {
+		const error = this.#relocationFailures.get(this.#sessionId);
+		if (error) throw error;
 	}
 
 	/**
@@ -1379,6 +1471,8 @@ export class SessionManager {
 		this.#atomicPersistenceTail = predecessor.catch(() => undefined).then(() => turn.promise);
 		await predecessor.catch(() => undefined);
 		try {
+			// Admission can predate a move that failed while this operation waited.
+			this.#assertRelocationWritable();
 			return await operation();
 		} finally {
 			turn.resolve();
@@ -1412,8 +1506,18 @@ export class SessionManager {
 		await writer.close();
 	}
 
-	#latchIndeterminate(operationError: Error, recoveryErrors: readonly Error[]): SessionPersistenceIndeterminateError {
+	#latchIndeterminate(
+		operationError: Error,
+		recoveryErrors: readonly Error[],
+		relocation = false,
+	): SessionPersistenceIndeterminateError {
 		const error = new SessionPersistenceIndeterminateError(operationError, recoveryErrors);
+		if (relocation) {
+			this.#relocationFailures.set(this.#sessionId, error);
+			this.#diskEpoch++;
+			this.#fileIsCurrent = false;
+			this.#rewriteRequired = true;
+		}
 		this.#diskFailure = error;
 		forgetExternalizedImages(this.#blobs);
 		if (!this.#diskFailureLogged) {
@@ -1424,6 +1528,17 @@ export class SessionManager {
 			});
 			this.#notifyPersistenceErrorObservers(error);
 		}
+		return error;
+	}
+
+	#latchAndFail(
+		operationError: Error,
+		recoveryErrors: readonly Error[],
+		attempt?: EntryWriteAttempt,
+	): SessionPersistenceIndeterminateError {
+		const error = this.#latchIndeterminate(operationError, recoveryErrors);
+		attempt?.fail(error);
+		this.#failPendingTrackedEntries(error, attempt?.trackers);
 		return error;
 	}
 
@@ -1438,7 +1553,8 @@ export class SessionManager {
 		}
 	}
 
-	async #authoritativelyRewriteCurrentStateLocked(operationError: Error): Promise<void> {
+	async #authoritativelyRewriteCurrentStateLocked(operationError: Error, write?: SessionEntryWrite): Promise<void> {
+		this.#assertRelocationWritable();
 		if (this.#released) {
 			// Terminal seal: repair would reset the disk tail (escaping the
 			// close() serialization) and atomically publish #serializeBody() — after
@@ -1478,27 +1594,29 @@ export class SessionManager {
 				drainError = toError(error);
 			}
 			if (writer?.isOpen()) {
-				throw this.#latchIndeterminate(operationError, [
+				throw this.#latchAndFail(operationError, [
 					closeError ?? new Error("Failed to close session writer before authoritative repair."),
 					...(drainError ? [drainError] : []),
 				]);
 			}
 
 			do {
+				if (write && !write.isRetained) return;
 				this.#atomicRewriteDirty = false;
 				const sessionFile = this.#sessionFile;
 				if (!sessionFile) {
-					throw this.#latchIndeterminate(operationError, [
+					throw this.#latchAndFail(operationError, [
 						new Error("Session file disappeared during authoritative repair."),
 					]);
 				}
 				await this.#publishAuthoritativeBody(
 					sessionFile,
 					operationError,
-					() => !this.#released && this.#diskEpoch === epoch,
+					() => !this.#released && this.#diskEpoch === epoch && (!write || write.isRetained),
 				);
+				if (write && !write.isRetained) return;
 				if (this.#diskEpoch !== epoch) {
-					throw this.#latchIndeterminate(operationError, [
+					throw this.#latchAndFail(operationError, [
 						new Error("Authoritative session repair was superseded before verification."),
 					]);
 				}
@@ -1510,7 +1628,7 @@ export class SessionManager {
 			this.#clearDiskError();
 		} catch (error) {
 			if (error instanceof SessionPersistenceIndeterminateError) throw error;
-			throw this.#latchIndeterminate(operationError, [toError(error)]);
+			throw this.#latchAndFail(operationError, [toError(error)]);
 		} finally {
 			if (this.#atomicRewriteFenceEpoch === epoch) this.#atomicRewriteFenceEpoch = null;
 		}
@@ -1530,12 +1648,16 @@ export class SessionManager {
 		commitGuard?: () => boolean,
 		recoveries = 0,
 	): Promise<void> {
+		this.#assertRelocationWritable();
+		if (commitGuard && !commitGuard()) return;
 		const target =
 			sessionFile === this.#sessionFile && this.#sessionOwnedElsewhere()
 				? this.#moveOffSessionFile("open-elsewhere")
 				: sessionFile;
 		const body = this.#serializeBody();
+		const attempt = this.#trackEntryWrite(this.#entries, target);
 		const options = { expectedSize: this.#expectedDiskSize, commitGuard };
+		let verifiedByReadback = false;
 		try {
 			await (this.#storage.writeLinesAtomic
 				? this.#storage.writeLinesAtomic(target, body.lines, options)
@@ -1554,14 +1676,19 @@ export class SessionManager {
 				actual = await this.#storage.readText(target);
 			} catch (readFailure) {
 				recoveryErrors.push(toError(readFailure));
-				throw this.#latchIndeterminate(operationError, recoveryErrors);
+				throw this.#latchAndFail(operationError, recoveryErrors, attempt);
 			}
 			if (!textMatchesLines(actual, body.lines)) {
 				recoveryErrors.push(new Error("Authoritative session repair did not match durable storage."));
-				throw this.#latchIndeterminate(operationError, recoveryErrors);
+				throw this.#latchAndFail(operationError, recoveryErrors, attempt);
 			}
+			verifiedByReadback = true;
 		}
-		this.#recordFullRewrite(body.bytes);
+		this.#assertRelocationWritable();
+		if (verifiedByReadback || !commitGuard || commitGuard()) {
+			this.#recordFullRewrite(body.bytes);
+			attempt?.confirm();
+		}
 	}
 
 	#appendWriter(): SessionStorageWriter {
@@ -1587,6 +1714,40 @@ export class SessionManager {
 		this.#expectedDiskSize = bytes;
 	}
 
+	#trackEntryWrite(entries: readonly SessionEntry[], sessionFile: string): EntryWriteAttempt | undefined {
+		if (!this.#entryWrites?.size) return undefined;
+		const trackers = [...this.#entryWrites.values()].filter(tracker => entries.includes(tracker.entry));
+		if (trackers.length === 0) return undefined;
+		const target = { sessionId: this.#sessionId, sessionFile };
+		for (const tracker of trackers) tracker.start();
+		return {
+			trackers,
+			confirm: () => {
+				const failure = this.#relocationFailures.get(target.sessionId);
+				if (failure) {
+					for (const tracker of trackers) tracker.fail(failure);
+					return;
+				}
+				for (const tracker of trackers) tracker.confirm(target);
+			},
+			fail: error => {
+				const failure = toError(error);
+				for (const tracker of trackers) tracker.fail(failure);
+			},
+		};
+	}
+
+	#failPendingTrackedEntries(error: unknown, exclude?: readonly EntryWriteTracker[]): void {
+		if (!this.#entryWrites?.size) return;
+		const failure = toError(error);
+		// Observers can retain or dispose entries while failure notifications run.
+		const pending = Array.from(this.#entryWrites.values());
+		for (const tracker of pending) {
+			if (exclude?.includes(tracker)) continue;
+			if (this.#entries.includes(tracker.entry)) tracker.fail(failure);
+		}
+	}
+
 	/**
 	 * Confirm a publish the backend only queued. The manager's durability state
 	 * (durable size, current-marking) advances only here, never at queue time:
@@ -1604,14 +1765,26 @@ export class SessionManager {
 	 * store's queue-time size check fail-fasts before a second provisional
 	 * publish can queue behind the unconfirmed one.
 	 */
-	#confirmDeferredPublish(sessionFile: string, onConfirm?: () => void): void {
+	#confirmDeferredPublish(sessionFile: string, onConfirm?: () => void, attempt?: EntryWriteAttempt): void {
+		const sessionId = this.#sessionId;
 		const confirmed = this.#storage.confirmWrites?.(sessionFile);
-		if (!confirmed) return;
+		if (!confirmed) {
+			attempt?.fail(
+				new Error("Storage cannot confirm queued startup writes; asynchronous publication is required."),
+			);
+			return;
+		}
 		void confirmed
 			.then(() => {
+				if (sessionId !== this.#sessionId) return;
+				this.#assertRelocationWritable();
+				attempt?.confirm();
 				onConfirm?.();
 			})
 			.catch(err => {
+				if (sessionId !== this.#sessionId) return;
+				attempt?.fail(err);
+				if (this.#relocationFailures.has(sessionId)) return;
 				this.#fileIsCurrent = false;
 				this.#rewriteRequired = true;
 				try {
@@ -1690,12 +1863,26 @@ export class SessionManager {
 	 */
 	#rewriteSynchronously(): void {
 		if (this.#released) return;
+		this.#assertRelocationWritable();
+		if (this.#sessionFileRelocating?.backendPending) {
+			this.#fileIsCurrent = false;
+			this.#rewriteRequired = true;
+			return;
+		}
 		if (!this.#persist || !this.#shouldHaveSessionFile()) return;
 		let targetPath = this.#liveRelocationWritePath() ?? this.#sessionFile;
 		if (!targetPath) return;
+		if (this.#entryWrites?.size && this.#storage.defersSyncPublish && !this.#storage.confirmWrites) {
+			// Without a queued-write acknowledgement, use the existing serialized
+			// atomic publication: its own promise proves the body reached storage.
+			void this.#rewriteAtomically().catch(error => this.#failPendingTrackedEntries(error));
+			return;
+		}
+		let attempt: EntryWriteAttempt | undefined;
 
 		try {
 			if (this.#sessionOwnedElsewhere()) targetPath = this.#moveOffSessionFile("open-elsewhere");
+			attempt = this.#trackEntryWrite(this.#entries, targetPath);
 			let body = this.#serializeBody();
 			this.#diskEpoch++;
 			this.#diskTail = Promise.resolve();
@@ -1710,6 +1897,7 @@ export class SessionManager {
 					const retryPath = this.#recoverFromWriteConflictSync(err, recoveries);
 					if (!retryPath) throw err;
 					targetPath = retryPath;
+					attempt = this.#trackEntryWrite(this.#entries, targetPath);
 					body = this.#serializeBody();
 				}
 			}
@@ -1728,40 +1916,45 @@ export class SessionManager {
 				// becomes durable state.
 				const generation = ++this.#deferredPublishGen;
 				const { bytes, stamp } = body;
-				this.#confirmDeferredPublish(targetPath, () => {
-					// A newer deferred publish owns the durability record now;
-					// this body is no longer on the backend, so record nothing.
-					if (generation !== this.#deferredPublishGen) return;
-					this.#recordFullRewrite(bytes);
-					const entries = this.#entries;
-					const bodyIsCurrent =
-						stamp.entries === entries &&
-						stamp.entryCount === entries.length &&
-						stamp.lastEntry === entries.at(-1) &&
-						stamp.revision === this.#bodyRevision &&
-						stamp.prefix === this.#titleSlotLine() + this.#lineFor(this.#header);
-					if (!bodyIsCurrent) {
-						// Entries raced the unconfirmed publish: the confirmed
-						// body predates them. Stay non-current and re-issue the
-						// full transcript instead of declaring it durable
-						// (rvEW); the re-issued publish carries the
-						// just-confirmed size token, so its queue-time check
-						// passes.
-						this.#fileIsCurrent = false;
-						this.#rewriteRequired = true;
-						this.#rewriteSynchronously();
-						return;
-					}
-					if (!this.#sessionFileRelocating || targetPath === this.#sessionFile) {
-						this.#fileIsCurrent = true;
-						this.#materializeBreadcrumb();
-						this.#rewriteRequired = false;
-						this.#hasTitleSlot = true;
-					}
-				});
+				this.#confirmDeferredPublish(
+					targetPath,
+					() => {
+						// A newer deferred publish owns the durability record now;
+						// this body is no longer on the backend, so record nothing.
+						if (generation !== this.#deferredPublishGen) return;
+						this.#recordFullRewrite(bytes);
+						const entries = this.#entries;
+						const bodyIsCurrent =
+							stamp.entries === entries &&
+							stamp.entryCount === entries.length &&
+							stamp.lastEntry === entries.at(-1) &&
+							stamp.revision === this.#bodyRevision &&
+							stamp.prefix === this.#titleSlotLine() + this.#lineFor(this.#header);
+						if (!bodyIsCurrent) {
+							// Entries raced the unconfirmed publish: the confirmed
+							// body predates them. Stay non-current and re-issue the
+							// full transcript instead of declaring it durable
+							// (rvEW); the re-issued publish carries the
+							// just-confirmed size token, so its queue-time check
+							// passes.
+							this.#fileIsCurrent = false;
+							this.#rewriteRequired = true;
+							this.#rewriteSynchronously();
+							return;
+						}
+						if (!this.#sessionFileRelocating || targetPath === this.#sessionFile) {
+							this.#fileIsCurrent = true;
+							this.#materializeBreadcrumb();
+							this.#rewriteRequired = false;
+							this.#hasTitleSlot = true;
+						}
+					},
+					attempt,
+				);
 				return;
 			}
 			this.#recordFullRewrite(body.bytes);
+			attempt?.confirm();
 			// Only mark the manager current when writing the active session path.
 			// Mid-move writes update the live relocation path; `#sessionFile` is
 			// still the pre-repoint source until moveTo repoints it.
@@ -1778,6 +1971,7 @@ export class SessionManager {
 				this.#hasTitleSlot = true;
 			}
 		} catch (err) {
+			attempt?.fail(err);
 			this.#noteDiskFailure(err);
 		}
 	}
@@ -1793,6 +1987,8 @@ export class SessionManager {
 	 * before it ran.
 	 */
 	async #rewriteAtomically(): Promise<void> {
+		if (this.#sessionFileRelocating?.backendPending) await this.#sessionFileRelocating.backendPending;
+		this.#assertRelocationWritable();
 		if (!this.#persist || !this.#sessionFile) return;
 		if (this.#released) return;
 
@@ -1820,6 +2016,7 @@ export class SessionManager {
 	 * that change still advances the durable byte record after readback.
 	 */
 	async #runFencedAtomicRewrite(epoch: number): Promise<boolean> {
+		this.#assertRelocationWritable();
 		if (this.#released) return false;
 		this.#atomicRewriteFenceEpoch = epoch;
 		let recoveries = 0;
@@ -1827,11 +2024,13 @@ export class SessionManager {
 			do {
 				this.#atomicRewriteDirty = false;
 				await this.#closeWriterHandle();
+				this.#assertRelocationWritable();
 				if (this.#sessionOwnedElsewhere()) this.#moveOffSessionFile("open-elsewhere");
 				const sessionFile = this.#sessionFile;
 				if (!sessionFile) return false;
 				if (this.#diskEpoch !== epoch) return false;
 				const body = this.#serializeBody();
+				const attempt = this.#trackEntryWrite(this.#entries, sessionFile);
 				const options = {
 					expectedSize: this.#expectedDiskSize,
 					commitGuard: () => !this.#released && this.#diskEpoch === epoch,
@@ -1841,25 +2040,33 @@ export class SessionManager {
 						? this.#storage.writeLinesAtomic(sessionFile, body.lines, options)
 						: this.#storage.writeTextAtomic(sessionFile, body.lines.join(""), options));
 				} catch (error) {
+					this.#assertRelocationWritable();
 					if (await this.#recoverFromWriteConflict(error, recoveries)) {
 						recoveries++;
 						// Publish the whole transcript against what the recovery found on the next pass.
 						this.#atomicRewriteDirty = true;
 						continue;
 					}
+					let confirmedByReadback = false;
 					try {
 						if (textMatchesLines(await this.#storage.readText(sessionFile), body.lines)) {
 							this.#recordFullRewrite(body.bytes);
+							attempt?.confirm();
+							confirmedByReadback = true;
 						}
 					} catch {
 						// Preserve the publish error when durable state cannot be read back.
 					}
+					if (!confirmedByReadback) attempt?.fail(error);
+					this.#failPendingTrackedEntries(error, attempt?.trackers);
 					throw error;
 				}
+				this.#assertRelocationWritable();
 				if (this.#diskEpoch !== epoch) {
 					try {
 						if (textMatchesLines(await this.#storage.readText(sessionFile), body.lines)) {
 							this.#recordFullRewrite(body.bytes);
+							attempt?.confirm();
 						}
 					} catch {
 						// A superseding rewrite owns the durability record when its body cannot be read back.
@@ -1867,6 +2074,7 @@ export class SessionManager {
 					return false;
 				}
 				this.#recordFullRewrite(body.bytes);
+				attempt?.confirm();
 			} while (this.#atomicRewriteDirty);
 			return true;
 		} finally {
@@ -1882,6 +2090,7 @@ export class SessionManager {
 
 	#appendToSessionFile(entry: SessionEntry): void {
 		if (this.#released || !this.#persist || !this.#sessionFile) return;
+		this.#assertRelocationWritable();
 		if (this.#atomicEntryBatch) {
 			this.#fileIsCurrent = false;
 			this.#rewriteRequired = true;
@@ -1918,6 +2127,7 @@ export class SessionManager {
 			} catch (err) {
 				this.#fileIsCurrent = false;
 				this.#rewriteRequired = true;
+				this.#entryWrites?.get(entry.id)?.fail(toError(err));
 				this.#noteDiskFailure(err);
 			}
 			return;
@@ -1960,12 +2170,14 @@ export class SessionManager {
 		// to the OS page cache before return.
 		// A mid-close writer leaves `#writer` undefined, so `#appendWriter` simply
 		// opens a fresh append handle and the entry still lands.
+		const attempt = this.#sessionFile ? this.#trackEntryWrite([entry], this.#sessionFile) : undefined;
 		try {
 			const writer = this.#appendWriter();
 			const line = this.#lineFor(entry);
 			if (writer.appendSync && !this.#storage.defersSyncPublish) {
 				writer.appendSync(line);
 				this.#recordDurableAppend(line);
+				attempt?.confirm();
 			} else {
 				// A backend that only queues the publish (indexed) has no synchronous
 				// durability, so the durable size may advance only once it confirms
@@ -1974,9 +2186,17 @@ export class SessionManager {
 				// backend CAS an impossible `expectedSize`.
 				if (writer.appendSync) writer.appendSync(line);
 				const confirmed = writer.appendSync ? writer.flush() : writer.append(line);
+				const sessionId = this.#sessionId;
 				void confirmed
-					.then(() => this.#recordDurableAppend(line))
+					.then(() => {
+						if (sessionId !== this.#sessionId) return;
+						this.#assertRelocationWritable();
+						this.#recordDurableAppend(line);
+						attempt?.confirm();
+					})
 					.catch(err => {
+						attempt?.fail(err);
+						if (sessionId !== this.#sessionId || this.#relocationFailures.has(sessionId)) return;
 						this.#fileIsCurrent = false;
 						this.#rewriteRequired = true;
 						this.#noteDiskFailure(err);
@@ -1985,11 +2205,13 @@ export class SessionManager {
 		} catch (err) {
 			this.#fileIsCurrent = false;
 			this.#rewriteRequired = true;
+			attempt?.fail(err);
 			this.#noteDiskFailure(err);
 		}
 	}
 
 	async #persistTitleChangeEntry(entry: TitleChangeEntry, update: SessionTitleUpdate): Promise<void> {
+		this.#assertRelocationWritable();
 		if (!this.#persist || !this.#sessionFile) return;
 		if (this.#diskFailure) {
 			this.#fileIsCurrent = false;
@@ -2160,6 +2382,7 @@ export class SessionManager {
 			logger.warn("Dropped session entry appended after terminal release", { type: entry.type });
 			return;
 		}
+		this.#assertRelocationWritable();
 		if (entry.type === "message" && entry.message.role === "assistant" && normalizeAssistantUsage(entry.message)) {
 			logger.warn("Assistant message recorded with incomplete usage", { id: entry.id });
 		}
@@ -2315,6 +2538,7 @@ export class SessionManager {
 		const persist = options?.persist ?? this.#persist;
 		const clone = new SessionManager(this.#cwd, this.#sessionDir, persist, this.#storage);
 		clone.#suppressBreadcrumb = true;
+		clone.#relocationFailures = this.#relocationFailures;
 		clone.restoreState(this.captureState());
 		if (!persist) {
 			clone.#sessionFile = undefined;
@@ -2566,8 +2790,135 @@ export class SessionManager {
 		return { oldSessionFile, newSessionFile: this.#sessionFile };
 	}
 
+	/** Read the configured store, not a filesystem alias or an optimistic index entry. */
+	async #storedSessionId(file: string): Promise<string | null> {
+		try {
+			for (const limit of [16 * 1024, 1024 * 1024]) {
+				const [prefix] = await this.#storage.readTextSlices(file, limit, 0);
+				const { entries, invalidHeader } = parseSessionContent(prefix);
+				const header = entries[0];
+				if (!invalidHeader && header?.type === "session") return header.id;
+				if (Buffer.byteLength(prefix, "utf8") < limit) break;
+			}
+			throw new Error(`Cannot identify the stored session at "${file}".`);
+		} catch (error) {
+			if (isEnoent(error)) return null;
+			throw error;
+		}
+	}
+
+	/** Preserve the file backend's cross-device move and reconcile indexed acknowledgement loss. */
+	async #moveSessionFile(from: string, to: string, mode: "move" | "rollback"): Promise<void> {
+		const indexed = this.#storage instanceof IndexedSessionStorage ? this.#storage : undefined;
+		const sourceExisted = indexed?.existsSync(from) ?? false;
+		try {
+			await this.#storage.rename(from, to);
+		} catch (error) {
+			if (indexed && sourceExisted && (!isFsError(error) || error.code !== "EBUSY")) {
+				let sourceId: string | null;
+				let destinationId: string | null = null;
+				try {
+					await indexed.refresh();
+					sourceId = await this.#storedSessionId(from);
+					if (sourceId === null) destinationId = await this.#storedSessionId(to);
+				} catch (verificationError) {
+					throw this.#latchIndeterminate(
+						toError(error),
+						[
+							new Error(`Cannot verify journal relocation from "${from}" to "${to}".`),
+							toError(verificationError),
+						],
+						true,
+					);
+				}
+				if (sourceId === null && destinationId === this.#sessionId) return;
+				if (sourceId !== this.#sessionId) {
+					throw this.#latchIndeterminate(
+						toError(error),
+						[new Error(`Cannot establish this session's journal location between "${from}" and "${to}".`)],
+						true,
+					);
+				}
+			}
+			if (!(this.#storage instanceof FileSessionStorage) || !isFsError(error) || error.code !== "EXDEV") throw error;
+			if (mode === "move" && this.#sessionFileRelocating) this.#sessionFileRelocating.copying = true;
+			await moveFileAcrossDevices(from, to);
+		}
+	}
+
+	/** Only an acknowledged create-only write proves ownership of a destination sidecar. */
+	async #createStoredArtifact(file: string, content: string): Promise<void> {
+		try {
+			if (this.#storage.defersSyncPublish && !this.#storage.confirmWrites) {
+				throw new SessionMoveRefusedError(
+					"Cannot move stored session data without create-only write acknowledgement.",
+				);
+			}
+			this.#storage.writeTextSync(file, content, { expectedSize: null });
+			await this.#storage.confirmWrites?.(file);
+		} catch (error) {
+			if (!(this.#storage instanceof IndexedSessionStorage)) throw error;
+			const verificationErrors: Error[] = [];
+			try {
+				await this.#storage.drain();
+			} catch (drainError) {
+				if (drainError !== error) verificationErrors.push(toError(drainError));
+			}
+			if (error instanceof SessionWriteConflictError) {
+				if (verificationErrors.length > 0) {
+					throw new AggregateError(
+						[error, ...verificationErrors],
+						"Create-only publication and queued writes failed.",
+					);
+				}
+				throw error;
+			}
+			let destinationExists = true;
+			try {
+				await this.#storage.refresh();
+				destinationExists = this.#storage.existsSync(file);
+			} catch (refreshError) {
+				verificationErrors.push(toError(refreshError));
+			}
+			if (!destinationExists && verificationErrors.length === 0) throw error;
+			throw this.#latchIndeterminate(
+				toError(error),
+				[
+					new Error(
+						`Create-only publication at "${file}" has no ownership acknowledgement; its row was not removed.`,
+					),
+					...verificationErrors,
+				],
+				true,
+			);
+		}
+	}
+
+	/** Follow known transcript stems, as child discovery does, including advisor trees. */
+	#storedArtifactFiles(sessionFile: string): string[] {
+		if (this.#storage instanceof FileSessionStorage) return [];
+		const files: string[] = [];
+		const transcripts = [sessionFile];
+		for (let i = 0; i < transcripts.length; i++) {
+			const dir = artifactsDirectoryFor(transcripts[i]);
+			if (!dir) continue;
+			for (const file of this.#storage.listFilesSync(dir, "*")) {
+				files.push(file);
+				const stem = path.basename(file, ".jsonl");
+				if (file.endsWith(".jsonl") && stem && stem !== "." && stem !== ".." && !stem.includes(".bak")) {
+					transcripts.push(file);
+				}
+			}
+		}
+		return files;
+	}
+
 	/** Move the session to a new working directory. */
 	async moveTo(newCwd: string, targetSessionDir?: string): Promise<void> {
+		return this.#withAtomicPersistenceLock(() => this.#moveToLocked(newCwd, targetSessionDir));
+	}
+
+	async #moveToLocked(newCwd: string, targetSessionDir?: string): Promise<void> {
 		const resolvedCwd = path.resolve(newCwd);
 		const resolvedTargetDir = targetSessionDir ? path.resolve(targetSessionDir) : undefined;
 		const managedRoot = resolveManagedSessionRoot(this.#sessionDir, this.#cwd);
@@ -2612,8 +2963,11 @@ export class SessionManager {
 		// session replaced it, moving it would carry that session away from its
 		// writer, whose lease our id never covered.
 		const assertSourceIsOurs = async (file: string): Promise<void> => {
-			const id = await readSessionHeaderId(file);
-			if (id !== undefined && id !== this.#sessionId) {
+			const id =
+				this.#storage instanceof FileSessionStorage
+					? await readSessionHeaderId(file)
+					: await this.#storedSessionId(file);
+			if (id !== undefined && id !== null && id !== this.#sessionId) {
 				throw new SessionMoveRefusedError(
 					`Cannot move session "${file}": the file now holds a different session. Nothing was moved.`,
 				);
@@ -2635,6 +2989,7 @@ export class SessionManager {
 		}
 
 		let sessionFileExisted = false;
+		let completeBackendMove: (() => void) | undefined;
 		// Track source+dest for concurrent completed appends during relocation
 		// (see `#sessionFileRelocating`). Existence of either path decides the
 		// live write target — not a `#diskEpoch` bump, which would cancel any
@@ -2651,6 +3006,12 @@ export class SessionManager {
 				this.#storage.ensureDirSync(nextSessionDir);
 				await this.#drainAndCloseWriter();
 				this.#clearDiskError();
+				if (!(this.#storage instanceof FileSessionStorage) && this.#sessionFileRelocating) {
+					const completion = Promise.withResolvers<void>();
+					completeBackendMove = completion.resolve;
+					this.#sessionFileRelocating.backendPending = completion.promise;
+					if (this.#storage instanceof IndexedSessionStorage) await this.#storage.refresh();
+				}
 
 				const oldSessionFile = this.#sessionFile;
 				const newSessionFile = path.join(nextSessionDir, path.basename(oldSessionFile));
@@ -2664,21 +3025,34 @@ export class SessionManager {
 				sessionFileExisted = this.#storage.existsSync(oldSessionFile);
 				let sessionMoved = false;
 				let artifactsRenamed = false;
+				const storedArtifactsMoved: { from: string; to: string }[] = [];
+				const storedArtifacts = artifactPathChanged ? this.#storedArtifactFiles(oldSessionFile) : [];
+				if (!sessionFileExisted && storedArtifacts.length > 0) {
+					throw new SessionMoveRefusedError(
+						"Cannot move stored session data without its journal. Nothing was moved.",
+					);
+				}
 
 				try {
-					if (sessionFileExisted && sessionPathChanged) {
-						// The drain awaited: re-check that both paths still hold the
-						// sessions we checked.
-						await assertSourceIsOurs(oldSessionFile);
+					// Every persisted move can rewrite the source, including cwd-only moves.
+					await assertSourceIsOurs(oldSessionFile);
+					if (sessionPathChanged && (sessionFileExisted || this.#storage instanceof IndexedSessionStorage)) {
 						await claimDestination(newSessionFile);
 						try {
-							await fs.promises.rename(oldSessionFile, newSessionFile);
+							await this.#moveSessionFile(oldSessionFile, newSessionFile, "move");
+							sessionMoved = true;
 						} catch (error) {
-							if (!isFsError(error) || error.code !== "EXDEV") throw error;
-							if (this.#sessionFileRelocating) this.#sessionFileRelocating.copying = true;
-							await moveFileAcrossDevices(oldSessionFile, newSessionFile);
+							// Still check live writers for a lazy indexed journal.
+							if (sessionFileExisted || !isEnoent(error)) throw error;
 						}
-						sessionMoved = true;
+					}
+
+					// Independent producers must be quiescent: source removal is not conditional.
+					for (const from of storedArtifacts) {
+						const to = path.join(newArtifactsDir!, path.relative(oldArtifactsDir!, from));
+						await this.#createStoredArtifact(to, await this.#storage.readText(from));
+						storedArtifactsMoved.push({ from, to });
+						await this.#storage.unlink(from);
 					}
 
 					if (artifactPathChanged) {
@@ -2689,6 +3063,7 @@ export class SessionManager {
 							if (!isEnoent(err)) throw err;
 						}
 						if (artifactStat?.isDirectory()) {
+							await fs.promises.mkdir(path.dirname(newArtifactsDir), { recursive: true });
 							// Only a whole-directory rename can be undone by renaming back;
 							// a merge leaves the rollback below to the session file alone.
 							artifactsRenamed =
@@ -2696,29 +3071,55 @@ export class SessionManager {
 						}
 					}
 				} catch (err) {
+					const rollbackErrors: unknown[] = [];
+					if (this.#storage instanceof IndexedSessionStorage) {
+						try {
+							await this.#storage.drain();
+						} catch (drainError) {
+							if (drainError !== err) rollbackErrors.push(drainError);
+						}
+						try {
+							await this.#storage.refresh();
+						} catch (refreshError) {
+							rollbackErrors.push(refreshError);
+						}
+					}
 					if (artifactsRenamed && oldArtifactsDir && newArtifactsDir) {
 						try {
 							await fs.promises.rename(newArtifactsDir, oldArtifactsDir);
 						} catch (rollbackErr) {
-							throw new Error(
-								`Failed to move artifacts and rollback: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
-							);
+							rollbackErrors.push(rollbackErr);
+						}
+					}
+					for (let i = storedArtifactsMoved.length - 1; i >= 0; i--) {
+						const { from, to } = storedArtifactsMoved[i];
+						try {
+							const content = await this.#storage.readText(to);
+							try {
+								if ((await this.#storage.readText(from)) !== content) {
+									throw new Error(`Cannot restore stored session data: "${from}" changed during the move.`);
+								}
+							} catch (readError) {
+								if (!isEnoent(readError)) throw readError;
+								await this.#createStoredArtifact(from, content);
+							}
+							await this.#storage.unlink(to);
+						} catch (rollbackErr) {
+							rollbackErrors.push(rollbackErr);
 						}
 					}
 
 					if (sessionMoved) {
 						try {
-							try {
-								await fs.promises.rename(newSessionFile, oldSessionFile);
-							} catch (error) {
-								if (!isFsError(error) || error.code !== "EXDEV") throw error;
-								await moveFileAcrossDevices(newSessionFile, oldSessionFile);
-							}
+							await this.#moveSessionFile(newSessionFile, oldSessionFile, "rollback");
 						} catch (rollbackErr) {
-							throw new Error(
-								`Failed to move session file and rollback: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
-							);
+							rollbackErrors.push(rollbackErr);
+							this.#sessionFile = newSessionFile;
+							this.#sessionDir = nextSessionDir;
 						}
+					}
+					if (rollbackErrors.length > 0) {
+						throw this.#latchIndeterminate(toError(err), rollbackErrors.map(toError), true);
 					}
 
 					throw err;
@@ -2774,8 +3175,14 @@ export class SessionManager {
 			}
 
 			if (this.#sessionFile) this.#rememberBreadcrumb(resolvedCwd, this.#sessionFile);
+		} catch (error) {
+			if (!(error instanceof SessionMoveRefusedError) && (!isFsError(error) || error.code !== "EBUSY")) {
+				this.#failPendingTrackedEntries(error);
+			}
+			throw error;
 		} finally {
 			this.#sessionFileRelocating = null;
+			completeBackendMove?.();
 			// The destination is ours or untouched now.
 			destination?.release();
 		}
@@ -2786,6 +3193,7 @@ export class SessionManager {
 	 * session/new must create a discoverable file immediately).
 	 */
 	async ensureOnDisk(): Promise<void> {
+		this.#assertRelocationWritable();
 		if (!this.#persist || !this.#sessionFile) return;
 		this.#forceFileCreation = true;
 		if (this.#fileIsCurrent && !this.#rewriteRequired) return;
@@ -2891,19 +3299,22 @@ export class SessionManager {
 	 * Callers must only use this for monotonic recovery where every retained
 	 * entry remains intended (for example, an explicit terminal tombstone).
 	 */
-	recoverPersistenceFromCurrentState(): Promise<void> {
+	recoverPersistenceFromCurrentState(write?: SessionEntryWrite): Promise<void> {
 		return this.#withAtomicPersistenceLock(async () => {
+			if (write && !write.isRetained) return;
 			if (!this.#persist || !this.#sessionFile) return;
 			if (this.#atomicEntryBatch) throw new Error("Atomic persistence lock ownership was violated.");
 			const operationError =
 				this.#diskFailure ?? new Error("Authoritative session persistence recovery was requested.");
-			await this.#authoritativelyRewriteCurrentStateLocked(operationError);
+			await this.#authoritativelyRewriteCurrentStateLocked(operationError, write);
 			this.#notifyDurableEntries();
 		});
 	}
 
 	/** Flush pending writes. Call before switching sessions or on shutdown. */
 	async flush(): Promise<void> {
+		if (this.#sessionFileRelocating?.backendPending) await this.#sessionFileRelocating.backendPending;
+		this.#assertRelocationWritable();
 		if (!this.#persist || !this.#sessionFile) return;
 		await this.#scheduleDiskWork(async () => {
 			if (this.#writer?.isOpen()) await this.#writer.flush();
@@ -2925,6 +3336,7 @@ export class SessionManager {
 	 */
 	flushSync(): void {
 		if (!this.#persist || !this.#sessionFile) return;
+		this.#assertRelocationWritable();
 		if (this.#atomicEntryBatch) throw new Error("Cannot synchronously flush during an atomic session batch.");
 		if (this.#diskFailure) throw this.#diskFailure;
 		if (this.#fileIsCurrent && !this.#rewriteRequired) {
@@ -2992,6 +3404,7 @@ export class SessionManager {
 	/** Flush, then close the append writer. */
 	async close(): Promise<void> {
 		if (!this.#persist) return;
+		let closeError: Error | undefined;
 		// Closing gives up this process's ownership claim; a later write reclaims it.
 		const claim = this.#sessionClaim;
 		claim?.release?.();
@@ -3003,13 +3416,18 @@ export class SessionManager {
 			async () => {
 				const hadWriter = this.#writer !== undefined;
 				await this.#closeWriterHandle();
-				if (hadWriter || (this.#sessionFile && this.#storage.existsSync(this.#sessionFile)))
+				if (
+					!this.#relocationFailures.has(this.#sessionId) &&
+					(hadWriter || (this.#sessionFile && this.#storage.existsSync(this.#sessionFile)))
+				)
 					this.#fileIsCurrent = true;
 			},
-			{ ignorePriorError: true },
-		);
+			{ ignorePriorError: true, ignoreEpoch: true },
+		).catch(error => {
+			closeError = toError(error);
+		});
 		await this.#pendingArtifactCopy?.done;
-		await this.#dropIfEmptyAndNoDraft();
+		if (!this.#relocationFailures.has(this.#sessionId)) await this.#dropIfEmptyAndNoDraft();
 		// Wait for any queued backing writes (IndexedSessionStorage per-path
 		// tail) to become durable so a graceful shutdown does not exit while
 		// a fire-and-forget publish is still on the wire.
@@ -3017,8 +3435,13 @@ export class SessionManager {
 			async () => {
 				await this.#storage.drain();
 			},
-			{ ignorePriorError: true },
-		);
+			{ ignorePriorError: true, ignoreEpoch: true },
+		).catch(error => {
+			closeError ??= toError(error);
+		});
+		this.#assertRelocationWritable();
+		// A failed close or drain must reject, not trigger an implicit repair.
+		if (closeError) throw closeError;
 		if (
 			this.#diskFailure &&
 			this.#sessionFile &&
@@ -3085,6 +3508,8 @@ export class SessionManager {
 		this.#entries = [];
 		this.#index.clear();
 		this.#inMemoryArtifacts = null;
+		this.#entryWrites?.clear();
+		this.#entryWrites = undefined;
 		this.#closeWriterEventually();
 		this.#entriesReleased = true;
 	}
@@ -3460,6 +3885,7 @@ export class SessionManager {
 	 */
 	async setSessionName(name: string, source: SessionTitleSource = "auto", trigger?: string): Promise<boolean> {
 		if (this.#released) return false;
+		this.#assertRelocationWritable();
 		if (this.#titleSource === "user" && source === "auto") return false;
 
 		const title = SessionManager.#cleanTitle(name);
@@ -3784,25 +4210,17 @@ export class SessionManager {
 		await this.#rewriteAtomically();
 	}
 
-	/**
-	 * Append a custom message entry (for extensions) that participates in LLM context.
-	 * @param customType Hook identifier for filtering on reload
-	 * @param content Message content (string or TextContent/ImageContent array)
-	 * @param display Whether to show in TUI (true = styled display, false = hidden)
-	 * @param details Optional extension-specific metadata (not sent to LLM)
-	 * @param attribution Who initiated this message for billing/attribution semantics
-	 */
-	appendCustomMessageEntry<T = unknown>(
+	#buildCustomMessageEntry<T = unknown>(
 		customType: string | undefined,
 		content: string | (TextContent | ImageContent)[] | undefined,
 		display: boolean | undefined,
 		details?: T,
 		attribution: MessageAttribution | undefined = "agent",
 		timestamp?: number,
-	): string {
+	): CustomMessageEntry<T> {
 		const normalized = normalizeCustomMessagePayload<T>({ customType, content, display, details, attribution });
 		const fresh = this.#freshEntryFields();
-		const entry: CustomMessageEntry<T> = {
+		return {
 			type: "custom_message",
 			customType: normalized.customType,
 			content: normalized.content,
@@ -3816,8 +4234,65 @@ export class SessionManager {
 			// preparation / hook time from the prompt→yield anchor.
 			timestamp: timestamp !== undefined ? new Date(timestamp).toISOString() : fresh.timestamp,
 		};
+	}
+
+	/**
+	 * Append a custom message entry (for extensions) that participates in LLM context.
+	 * @param customType Hook identifier for filtering on reload
+	 * @param content Message content (string or TextContent/ImageContent array)
+	 * @param display Whether to show in TUI (true = styled display, false = hidden)
+	 * @param details Optional extension-specific metadata (not sent to LLM)
+	 * @param attribution Who initiated this message for billing/attribution semantics
+	 * @param timestamp The message's own timestamp; defaults to now
+	 */
+	appendCustomMessageEntry<T = unknown>(
+		customType: string | undefined,
+		content: string | (TextContent | ImageContent)[] | undefined,
+		display: boolean | undefined,
+		details?: T,
+		attribution: MessageAttribution | undefined = "agent",
+		timestamp?: number,
+	): string {
+		const entry = this.#buildCustomMessageEntry(customType, content, display, details, attribution, timestamp);
 		this.#recordEntry(entry);
 		return entry.id;
+	}
+
+	/**
+	 * Retain one custom message and track the backing write that contains it.
+	 * Unlike ordinary appends, this forces a fresh persistent session to materialize.
+	 */
+	appendCustomMessageEntryWithWrite<T = unknown>(
+		customType: string | undefined,
+		content: string | (TextContent | ImageContent)[] | undefined,
+		display: boolean | undefined,
+		details?: T,
+		attribution: MessageAttribution | undefined = "agent",
+		timestamp?: number,
+	): { id: string; write: SessionEntryWrite } {
+		if (!this.#persist || !this.#sessionFile) {
+			throw new Error("Startup messages require a persistent session.");
+		}
+		if (this.#released) throw new Error("Cannot append a startup message after session release.");
+		const entry = this.#buildCustomMessageEntry(customType, content, display, details, attribution, timestamp);
+		const writes = (this.#entryWrites ??= new Map());
+		const write = new EntryWriteTracker(
+			entry,
+			() => !this.#released && this.#index.get(entry.id) === entry,
+			() => {
+				writes.delete(entry.id);
+				if (writes.size === 0 && this.#entryWrites === writes) this.#entryWrites = undefined;
+			},
+		);
+		writes.set(entry.id, write);
+		this.#forceFileCreation = true;
+		try {
+			this.#recordEntry(entry);
+		} catch (error) {
+			write.dispose();
+			throw error;
+		}
+		return { id: entry.id, write };
 	}
 
 	/** Append a TTSR injection entry recording which rules were injected. */

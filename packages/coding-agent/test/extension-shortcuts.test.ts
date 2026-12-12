@@ -13,6 +13,7 @@ import {
 } from "@oh-my-pi/pi-tui";
 import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
 import { logger } from "@oh-my-pi/pi-utils";
+import { unconfiguredStartupMessage } from "./helpers/agent-session-setup";
 
 const noop = (): void => {};
 
@@ -47,6 +48,7 @@ async function loadRunner(
 	runner.initialize(
 		{
 			sendMessage: noop,
+			sendStartupMessage: unconfiguredStartupMessage,
 			sendUserMessage: async () => {},
 			appendEntry: noop,
 			setLabel: noop,

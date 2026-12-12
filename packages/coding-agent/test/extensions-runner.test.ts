@@ -34,7 +34,7 @@ import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/ex
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { getProjectAgentDir, logger, TempDir } from "@oh-my-pi/pi-utils";
-import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { createAssistantMessage, unconfiguredStartupMessage } from "./helpers/agent-session-setup";
 
 describe("ExtensionRunner", () => {
 	let tempDir: TempDir;
@@ -126,6 +126,7 @@ describe("ExtensionRunner", () => {
 		);
 		const actions = {
 			sendMessage: () => {},
+			sendStartupMessage: unconfiguredStartupMessage,
 			sendUserMessage: async () => {},
 			appendEntry: () => {},
 			setLabel: () => {},
@@ -177,6 +178,7 @@ describe("ExtensionRunner", () => {
 		runner.initialize(
 			{
 				sendMessage: () => {},
+				sendStartupMessage: unconfiguredStartupMessage,
 				sendUserMessage: async () => {},
 				appendEntry: () => {},
 				setLabel: () => {},
@@ -1018,6 +1020,7 @@ describe("ExtensionRunner", () => {
 			runner.initialize(
 				{
 					sendMessage: () => {},
+					sendStartupMessage: unconfiguredStartupMessage,
 					sendUserMessage: async () => {},
 					appendEntry: () => {},
 					setLabel: () => {},
@@ -1233,6 +1236,7 @@ describe("ExtensionRunner", () => {
 			runner.initialize(
 				{
 					sendMessage: () => {},
+					sendStartupMessage: unconfiguredStartupMessage,
 					sendUserMessage: async () => {},
 					appendEntry: () => {},
 					setLabel: () => {},
@@ -1488,6 +1492,7 @@ describe("ExtensionRunner", () => {
 			runner.initialize(
 				{
 					sendMessage: () => {},
+					sendStartupMessage: unconfiguredStartupMessage,
 					sendUserMessage: async () => {},
 					appendEntry: () => {},
 					setLabel: () => {},
@@ -1818,6 +1823,7 @@ describe("ExtensionRunner", () => {
 			runner.initialize(
 				{
 					sendMessage: () => {},
+					sendStartupMessage: unconfiguredStartupMessage,
 					sendUserMessage: async () => {},
 					appendEntry: () => {},
 					setLabel: () => {},
@@ -2490,6 +2496,7 @@ describe("ExtensionRunner", () => {
 			runner.initialize(
 				{
 					sendMessage: () => {},
+					sendStartupMessage: unconfiguredStartupMessage,
 					sendUserMessage: async () => {},
 					appendEntry: () => {},
 					setLabel: () => {},
@@ -2565,6 +2572,7 @@ describe("ExtensionRunner", () => {
 			runner.initialize(
 				{
 					sendMessage: () => {},
+					sendStartupMessage: unconfiguredStartupMessage,
 					sendUserMessage: async () => {},
 					appendEntry: (_customType, data) => {
 						snapshots.push(data);
@@ -2636,6 +2644,7 @@ describe("ExtensionRunner", () => {
 			runner.initialize(
 				{
 					sendMessage: () => {},
+					sendStartupMessage: unconfiguredStartupMessage,
 					sendUserMessage: async () => {},
 					appendEntry: () => {},
 					setLabel: () => {},
@@ -2694,6 +2703,7 @@ describe("ExtensionRunner", () => {
 			runner.initialize(
 				{
 					sendMessage: () => {},
+					sendStartupMessage: unconfiguredStartupMessage,
 					sendUserMessage: async () => {},
 					appendEntry: () => {},
 					setLabel: () => {},
@@ -3440,6 +3450,7 @@ describe("ExtensionRunner", () => {
 			runner.initialize(
 				{
 					sendMessage: () => {},
+					sendStartupMessage: unconfiguredStartupMessage,
 					sendUserMessage: () => {},
 					appendEntry: () => {},
 					setLabel: () => {},
@@ -4505,6 +4516,7 @@ describe("ExtensionRunner", () => {
 			runner.initialize(
 				{
 					sendMessage: () => {},
+					sendStartupMessage: unconfiguredStartupMessage,
 					sendUserMessage: async () => {},
 					appendEntry: () => {},
 					setLabel: () => {},
@@ -4580,6 +4592,7 @@ describe("ExtensionRunner", () => {
 			runner.initialize(
 				{
 					sendMessage: () => {},
+					sendStartupMessage: unconfiguredStartupMessage,
 					sendUserMessage: async () => {},
 					appendEntry: () => {},
 					setLabel: () => {},
@@ -4670,6 +4683,7 @@ describe("ExtensionRunner", () => {
 			runner.initialize(
 				{
 					sendMessage: () => {},
+					sendStartupMessage: unconfiguredStartupMessage,
 					sendUserMessage: async () => {},
 					appendEntry: () => {},
 					setLabel: () => {},

@@ -33,7 +33,7 @@ Extensions can combine all of the following in one module:
 - slash commands (`pi.registerCommand(...)`)
 - keyboard shortcuts and flags
 - custom message rendering
-- session/message injection APIs (`sendMessage`, `sendUserMessage`, `appendEntry`)
+- session/message injection APIs (`sendMessage`, `sendStartupMessage`, `sendUserMessage`, `appendEntry`)
 
 ## Runtime model
 
@@ -120,7 +120,7 @@ Core methods:
 - `registerMessageRenderer`, `registerAssistantThinkingRenderer`, `registerAssistantTextRenderer`, `registerTranscriptPresenter`, `registerLinkScheme`
 - `registerComposerShape`
 - `setLabel`, `getFlag`
-- `sendMessage`, `sendUserMessage`, `appendEntry`, `exec`
+- `sendMessage`, `sendStartupMessage`, `sendUserMessage`, `appendEntry`, `exec`
 - `getActiveTools`, `getAllTools`, `setActiveTools`
 - `getCommands`
 - `getSessionName`, `setSessionName`
@@ -355,6 +355,95 @@ Payloads passed to `pi.sendMessage` are normalized before delivery
 re-exported by `session/messages.ts`): non-object payloads are coerced to string
 content under the default custom type, missing `customType`/`attribution` fields
 are defaulted, and invalid content collapses to an empty string.
+
+### Startup messages and write receipts
+
+`await pi.sendStartupMessage(message)` retains one custom message in agent state
+and the session journal without starting a turn. It uses the same payload
+normalization as `sendMessage`; `display: true` paints the message immediately.
+It is available after runtime initialization, including from `session_start`.
+It does not wait for `session_start` handlers to finish.
+
+```ts
+import { StartupMessageCancelledError } from "@oh-my-pi/pi-coding-agent";
+import startupContext from "./startup-context.md" with { type: "text" };
+
+pi.on("session_start", async (_event, ctx) => {
+	const receipt = await pi.sendStartupMessage({
+		customType: "com.example.startup",
+		content: startupContext,
+		display: true,
+	});
+	// Acquisition means the journal retains the entry, not that storage accepted it.
+	void receipt.written.then(
+		written => {
+			// written.entryId identifies that same entry in written.sessionFile.
+			ctx.ui.notify(`Startup context written: ${written.entryId}`, "info");
+		},
+		error => {
+			if (error instanceof StartupMessageCancelledError) {
+				ctx.ui.notify(`Startup context cancelled: ${error.reason}`, "info");
+				return;
+			}
+			ctx.ui.notify(String(error), "error");
+		},
+	);
+});
+```
+
+Do not await `receipt.written` inside `session_start`: that handler has a
+30-second timeout, while backing-write recovery can take longer. Attach an
+observer and return after acquiring the receipt, as above.
+
+The returned `StartupMessageReceipt` has `entryId`, a live read-only `state` view,
+and `written: Promise<StartupMessageWritten>`. `written` resolves only when the
+backing write containing that entry is confirmed. Its result includes the actual
+`sessionId` and `sessionFile`, including a sibling chosen after an ownership
+conflict. A local index update, file existence check, or empty flush is not
+confirmation.
+
+The call installs its session-owned barrier synchronously, before payload
+normalization. Pending and failed writes keep it closed. Primary turns wait
+before model-capable setup and before claiming a run: prompts, extension turns,
+IRC wakes, idle background deliveries, queue drains, scheduled continuations,
+streaming-edit recovery and Gemini header-runaway recovery. Held admissions
+keep the session unsettled without making `isStreaming` true. Ordinary
+non-turn `sendMessage` writes keep their delivery and return contracts.
+
+After a failed write, the host recovers the retained journal without appending
+another note. One attempt runs at a time, starting after 250 ms, with the delay
+doubling to a 5000 ms cap. Retries continue while the logical session retains
+the original entry. Only its confirmed backing write opens the barrier.
+Recovery follows an internal move to a sibling and waits for a replacement to
+settle before treating entry loss as terminal.
+
+`state` is `pending` (with `attempts` and optional `lastError`), `failed` (with
+`attempts` and `error`), `written` (with `attempts`, `sessionId`, `sessionFile`),
+or `cancelled` (with `reason`). Transient errors never reject `written`.
+Disposal or a committed new session, switch, fork or branch cancels an unwritten
+receipt with `StartupMessageCancelledError`. A vetoed or rolled-back replacement
+retains it. An input abort cancels that input's wait, not the note or recovery
+timer; later input still waits. An in-place clear waits before changing context,
+and abort or session end can cancel that wait.
+
+Pending IRC wakes stay with the logical session across an input abort. After
+publication they can start their own turn; replacement drops the old session's
+wakes instead. `AgentSession.waitForIdle()` drains their admission, run and
+rearm cleanup without waiting for the turn observer's separate async-job replies.
+Queued idle-delivery receipts remain pending until the host dispatches or folds
+their messages into context.
+
+Print mode drains startup-held extension sends before its initial input.
+Receipt acquisition is independent of this drain, so it cannot wait for its own
+startup turn.
+
+The call refuses while streaming or while another startup write is pending,
+and requires persistent storage. Nonpersistent sessions fail explicitly after
+installing a closed barrier, with no retained entry or receipt. Normalization
+or append-acquisition failures also leave the barrier closed; they schedule no
+recovery without an acquired entry. Ordinary non-opt-in sessions are unchanged.
+A startup entry forces materialization before any assistant reply. Write
+confirmation provides software-crash durability, not `fsync` or power-loss safety.
 
 ## 2) Handler context (`ExtensionContext`)
 

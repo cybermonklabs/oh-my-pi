@@ -14,6 +14,7 @@ import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/
 import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "@oh-my-pi/pi-coding-agent/session/credential-disabled-notice";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { unconfiguredStartupMessage } from "./helpers/agent-session-setup";
 
 interface SessionDirs {
 	cwd: string;
@@ -52,6 +53,7 @@ const initializeRunnerForTest = (runner: ExtensionRunner | undefined): void => {
 	runner.initialize(
 		{
 			sendMessage: () => {},
+			sendStartupMessage: unconfiguredStartupMessage,
 			sendUserMessage: async () => {},
 			appendEntry: () => {},
 			setLabel: () => {},
@@ -477,6 +479,7 @@ describe("createAgentSession credential_disabled subscription", () => {
 			runner.initialize(
 				{
 					sendMessage: () => {},
+					sendStartupMessage: unconfiguredStartupMessage,
 					sendUserMessage: async () => {},
 					appendEntry: () => {},
 					setLabel: () => {},

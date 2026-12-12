@@ -11,6 +11,7 @@ import { runExtensionCompact, runExtensionSetModel } from "../extensibility/exte
 import { getSessionSlashCommands } from "../extensibility/extensions/get-commands-handler";
 import type { ExtensionError, ExtensionMode, ExtensionUIContext } from "../extensibility/extensions/types";
 import type { AgentSession } from "../session/agent-session";
+import type { PromptOwnership } from "../session/agent-session-types";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
 
 /** Action name for an extension-originated send failure. */
@@ -31,6 +32,8 @@ export interface InitializeExtensionsOptions {
 	markAgentInvokingMessage?: () => void;
 	/** Optional lifecycle hook for extension-originated sends whose success/failure determines turn ownership. */
 	trackAgentInvokingMessage?: (task: Promise<unknown>) => void;
+	/** Capture a watched prompt's ownership callbacks when an extension creates its send. */
+	getPromptOwnership?: () => PromptOwnership | undefined;
 	/** Optional observer of every extension-originated send, turn-triggering or not. */
 	trackExtensionSend?: (task: Promise<unknown>) => void;
 	/** Optional filter applied to tool names an extension activates. */
@@ -46,6 +49,14 @@ export interface InitializeExtensionsOptions {
 		change: () => Promise<T>,
 		options: { detachesRun: boolean },
 	) => Promise<T>;
+}
+
+function withPromptOwnership<T extends object | undefined>(
+	sendOptions: T,
+	getPromptOwnership: InitializeExtensionsOptions["getPromptOwnership"],
+): T | (T & PromptOwnership) {
+	const ownership = getPromptOwnership?.();
+	return ownership ? { ...sendOptions, ...ownership } : sendOptions;
 }
 
 /**
@@ -66,6 +77,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 		uiContext,
 		markAgentInvokingMessage,
 		trackAgentInvokingMessage,
+		getPromptOwnership,
 		trackExtensionSend,
 		filterActiveTools,
 		wrapSessionChange = change => change(),
@@ -75,10 +87,15 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 	runner.initialize(
 		// ExtensionActions
 		{
+			sendStartupMessage: message => session.sendStartupMessage(message),
 			sendMessage: (message, sendOptions) => {
-				const sendTask = session.sendCustomMessage(message, sendOptions);
+				const invokesAgent = sendOptions?.triggerTurn || sendOptions?.deliverAs === "aside";
+				const sendTask = session.sendCustomMessage(
+					message,
+					withPromptOwnership(sendOptions, invokesAgent ? getPromptOwnership : undefined),
+				);
 				trackExtensionSend?.(sendTask);
-				if (sendOptions?.triggerTurn || sendOptions?.deliverAs === "aside") {
+				if (invokesAgent) {
 					// sendCustomMessage resolves `false` for outcomes that provably start no turn
 					// (streaming queue, idle plan-mode fold, deferred ACP turn) — only a `true`
 					// result should mark this send as agent-invoking, so downstream trackers (RPC's
@@ -106,7 +123,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 				});
 			},
 			sendUserMessage: (content, sendOptions) => {
-				const sendTask = session.sendUserMessage(content, sendOptions);
+				const sendTask = session.sendUserMessage(content, withPromptOwnership(sendOptions, getPromptOwnership));
 				trackExtensionSend?.(sendTask);
 				if (trackAgentInvokingMessage) {
 					trackAgentInvokingMessage(sendTask);

@@ -34,6 +34,7 @@ import { type CreateAgentSessionOptions, createAgentSession, discoverAuthStorage
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { FileWriteFallbackRequest } from "@oh-my-pi/pi-coding-agent/tools/file-write-fallback";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { unconfiguredStartupMessage } from "./helpers/agent-session-setup";
 
 /**
  * Drives `ExtensionRunner.initialize` with no-op stubs, mirroring what a mode
@@ -46,6 +47,7 @@ function initializeRunnerForTest(runner: ExtensionRunner | undefined): void {
 	if (!runner) return;
 	const actions: ExtensionActions = {
 		sendMessage: () => {},
+		sendStartupMessage: unconfiguredStartupMessage,
 		sendUserMessage: async () => {},
 		appendEntry: () => {},
 		setLabel: () => {},

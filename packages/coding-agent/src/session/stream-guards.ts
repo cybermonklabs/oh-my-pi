@@ -12,6 +12,7 @@ import { logger, prompt } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import geminiToolReminderTemplate from "../prompts/system/gemini-tool-call-reminder.md" with { type: "text" };
 import streamingEditRecoveryTemplate from "../prompts/system/streaming-edit-recovery.md" with { type: "text" };
+import type { AdmitPrompt } from "./agent-session-types";
 import type { CustomMessage } from "./messages";
 import type { SessionManager } from "./session-manager";
 import {
@@ -59,6 +60,7 @@ export interface StreamGuardsHost {
 	promptGeneration(): number;
 	/** Monotonic per-prompt counter; changes on each user/agent prompt start. */
 	promptSequence(): number;
+	admitPrompt?: AdmitPrompt;
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
 	schedulePostPromptTask(task: (signal: AbortSignal) => Promise<void>): void;
 	discardAssistantTurn(message: AssistantMessage): void;
@@ -167,11 +169,24 @@ export class StreamingEditGuard {
 		const attempt = this.#recoveryCount;
 		const generation = this.#host.promptGeneration();
 		this.#host.schedulePostPromptTask(async signal => {
-			if (signal.aborted || this.#host.isDisposed()) return;
-			if (this.#host.promptGeneration() !== generation || this.#host.promptSequence() !== sequence) return;
+			const stale = () =>
+				signal.aborted ||
+				this.#host.isDisposed() ||
+				this.#host.promptGeneration() !== generation ||
+				this.#host.promptSequence() !== sequence;
+			if (stale()) return;
 			await this.#host.agent.waitForIdle();
-			if (signal.aborted || this.#host.isDisposed()) return;
-			if (this.#host.promptGeneration() !== generation || this.#host.promptSequence() !== sequence) return;
+			if (stale()) return;
+			for (;;) {
+				const admission = this.#host.admitPrompt?.(generation, signal);
+				if (admission instanceof Promise) {
+					if (!(await admission)) return;
+					continue;
+				}
+				if (admission === false) return;
+				break;
+			}
+			if (stale()) return;
 			const content = prompt.render(streamingEditRecoveryTemplate, { diagnostic });
 			this.#host.agent.appendMessage({
 				role: "custom",
@@ -188,7 +203,17 @@ export class StreamingEditGuard {
 				STREAMING_EDIT_NOTICE_SOURCE,
 			);
 			try {
-				await this.#host.agent.continue();
+				for (;;) {
+					const admission = this.#host.admitPrompt?.(generation, signal);
+					if (admission instanceof Promise) {
+						if (!(await admission)) return;
+						continue;
+					}
+					if (admission === false) return;
+					break;
+				}
+				if (stale()) return;
+				await this.#host.agent.continue(signal);
 			} catch (error) {
 				logger.warn("streaming edit recovery continue failed", { error: String(error) });
 			}
@@ -300,9 +325,20 @@ export class LoopGuards {
 		this.#host.agent.abort(GEMINI_HEADER_INTERRUPT_REASON);
 		const generation = this.#host.promptGeneration();
 		this.#host.schedulePostPromptTask(async signal => {
-			if (signal.aborted || this.#host.isDisposed() || this.#host.promptGeneration() !== generation) return;
+			const stale = () => signal.aborted || this.#host.isDisposed() || this.#host.promptGeneration() !== generation;
+			if (stale()) return;
 			await this.#host.agent.waitForIdle();
-			if (signal.aborted || this.#host.isDisposed() || this.#host.promptGeneration() !== generation) return;
+			if (stale()) return;
+			for (;;) {
+				const admission = this.#host.admitPrompt?.(generation, signal);
+				if (admission instanceof Promise) {
+					if (!(await admission)) return;
+					continue;
+				}
+				if (admission === false) return;
+				break;
+			}
+			if (stale()) return;
 			const aborted = this.#host.agent.state.messages.findLast(
 				(message): message is AssistantMessage =>
 					message.role === "assistant" && message.timestamp === targetTimestamp,
@@ -327,7 +363,17 @@ export class LoopGuards {
 				"agent",
 			);
 			try {
-				await this.#host.agent.continue();
+				for (;;) {
+					const admission = this.#host.admitPrompt?.(generation, signal);
+					if (admission instanceof Promise) {
+						if (!(await admission)) return;
+						continue;
+					}
+					if (admission === false) return;
+					break;
+				}
+				if (stale()) return;
+				await this.#host.agent.continue(signal);
 			} catch (error) {
 				logger.warn("gemini tool-call reminder continue failed", { error: String(error) });
 			}

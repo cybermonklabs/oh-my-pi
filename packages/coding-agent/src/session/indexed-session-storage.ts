@@ -1,5 +1,5 @@
 import * as path from "node:path";
-import { toError } from "@oh-my-pi/pi-utils";
+import { pathIsWithin, toError } from "@oh-my-pi/pi-utils";
 import {
 	directChildKeyName,
 	SessionWriteConflictError,
@@ -116,6 +116,14 @@ function titleUpdateForIndex(entry: IndexEntry): SessionTitleUpdate | undefined 
 	return { title: entry.title, source: entry.titleSource, updatedAt: entry.titleUpdatedAt };
 }
 
+/** A transcript relocation also changes the storage prefix of its children and sidecars. */
+function renameAffectsPath(from: string, candidate: string): boolean {
+	return (
+		path.resolve(from) === path.resolve(candidate) ||
+		(from.endsWith(".jsonl") && pathIsWithin(from.slice(0, -".jsonl".length), candidate))
+	);
+}
+
 export class IndexedSessionStorage implements SessionStorage {
 	/**
 	 * Sync writes only update {@link #index} and queue the remote publish, so a
@@ -126,6 +134,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	readonly #index = new Map<string, IndexEntry>();
 	readonly #writers = new Set<IndexedSessionStorageWriter>();
 	readonly #pathTails = new Map<string, Promise<void>>();
+	readonly #renames = new Set<{ source: string; destination: string }>();
 	readonly #pathPending = new Map<string, Promise<void>>();
 	readonly #drainPending = new Set<Promise<void>>();
 	/**
@@ -374,25 +383,43 @@ export class IndexedSessionStorage implements SessionStorage {
 	async rename(src: string, dst: string): Promise<void> {
 		await this.#awaitPath(src);
 		await this.#awaitPath(dst);
+		// Indexed writers retain a path, not a movable descriptor. Refuse before
+		// touching the index rather than silently closing or stranding a child.
+		for (const writer of this.#writers) {
+			if (src !== dst && (writer.isAffectedByRename(src) || writer.isAffectedByRename(dst))) {
+				throw Object.assign(
+					new Error(`Cannot move "${src}" to "${dst}": a session tree writer is still open. Close it first.`),
+					{ code: "EBUSY" },
+				);
+			}
+		}
 		const entry = this.#index.get(src);
 		if (!entry) throw enoent(src);
 		if (src === dst) {
 			await this.#enqueuePath(src, () => this.#backend.move(src, dst, entry.mtimeMs), { trackDrain: false });
 			return;
 		}
-		const dstPrevious = this.#index.get(dst);
-		this.#index.delete(src);
-		this.#index.set(dst, { ...entry });
-		this.#pushFrame(src, { mtimeMs: entry.mtimeMs, previous: entry, removal: true });
-		this.#pushFrame(dst, { mtimeMs: entry.mtimeMs, previous: dstPrevious });
+		const reservation = { source: src, destination: dst };
+		this.#renames.add(reservation);
 		try {
-			await this.#enqueuePaths([src, dst], () => this.#backend.move(src, dst, entry.mtimeMs), { trackDrain: false });
-			this.#dropFrame(src, entry.mtimeMs);
-			this.#dropFrame(dst, entry.mtimeMs);
-		} catch (err) {
-			this.#failFrame(src, entry.mtimeMs);
-			this.#failFrame(dst, entry.mtimeMs);
-			throw toError(err);
+			const dstPrevious = this.#index.get(dst);
+			this.#index.delete(src);
+			this.#index.set(dst, { ...entry });
+			this.#pushFrame(src, { mtimeMs: entry.mtimeMs, previous: entry, removal: true });
+			this.#pushFrame(dst, { mtimeMs: entry.mtimeMs, previous: dstPrevious });
+			try {
+				await this.#enqueuePaths([src, dst], () => this.#backend.move(src, dst, entry.mtimeMs), {
+					trackDrain: false,
+				});
+				this.#dropFrame(src, entry.mtimeMs);
+				this.#dropFrame(dst, entry.mtimeMs);
+			} catch (err) {
+				this.#failFrame(src, entry.mtimeMs);
+				this.#failFrame(dst, entry.mtimeMs);
+				throw toError(err);
+			}
+		} finally {
+			this.#renames.delete(reservation);
 		}
 	}
 
@@ -445,6 +472,11 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	openWriter(path: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter {
+		for (const moving of this.#renames) {
+			if (renameAffectsPath(moving.source, path) || renameAffectsPath(moving.destination, path)) {
+				throw new Error(`Cannot open writer "${path}": its session tree is moving.`);
+			}
+		}
 		const writer = new IndexedSessionStorageWriter(this, path, options);
 		this.#writers.add(writer);
 		return writer;
@@ -725,6 +757,10 @@ class IndexedSessionStorageWriter implements SessionStorageWriter {
 		if (this.#error) throw this.#error;
 		await this.#pendingChain;
 		if (this.#error) throw this.#error;
+	}
+
+	isAffectedByRename(from: string): boolean {
+		return renameAffectsPath(from, this.#path);
 	}
 
 	isOpen(): boolean {

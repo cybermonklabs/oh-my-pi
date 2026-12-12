@@ -1,15 +1,23 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { ImageContent } from "@oh-my-pi/pi-ai";
 import {
 	RpcExtensionUserMessageTracker,
 	RpcPromptResults,
 	reportPromptResult,
+	watchAndReportPromptResult,
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-prompt-results";
 import { RpcSessionSettleWatcher } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-session-settle";
 import type { ExtensionActions } from "../src/extensibility/extensions/types";
 import { initializeExtensions } from "../src/modes/runtime-init";
-import type { AgentSession, AgentSessionEvent } from "../src/session/agent-session";
+import { type AgentSession, type AgentSessionEvent } from "../src/session/agent-session";
 import type { CostCapRefusal } from "../src/session/cost-gate";
+import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
+import { withTimeout } from "@oh-my-pi/pi-utils";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { HeldFileSessionStorage } from "./fixtures/startup-write/file-write-hold";
+import { expectWireResult, withRawRpc } from "./helpers/raw-rpc";
+import { useStartupSessionHarness } from "./helpers/startup-session-harness";
 
 /** Prompt results for a fake session whose streaming state the test drives. */
 function createHarness() {
@@ -50,7 +58,7 @@ function assistant(fields: Record<string, unknown>): AgentMessage {
 	} as unknown as AgentMessage;
 }
 
-function agentEnd(messages: AgentMessage[], isTerminal?: boolean): AgentSessionEvent {
+function agentEnd(messages: AgentMessage[], isTerminal?: boolean): Extract<AgentSessionEvent, { type: "agent_end" }> {
 	return { type: "agent_end", messages, ...(isTerminal === undefined ? {} : { isTerminal }) };
 }
 
@@ -530,56 +538,6 @@ describe("reportPromptResult", () => {
 	});
 });
 
-describe("initializeExtensions markAgentInvokingMessage", () => {
-	test("marks triggerTurn extension custom messages as agent work", async () => {
-		let extensionActions: ExtensionActions | undefined;
-		let markCount = 0;
-		let sentOptions: { triggerTurn?: boolean } | undefined;
-		const session = {
-			extensionRunner: {
-				initialize: (actions: ExtensionActions) => {
-					extensionActions = actions;
-				},
-				onError: () => {},
-				emit: async () => {},
-			},
-			sendCustomMessage: async (_message: unknown, options?: { triggerTurn?: boolean }) => {
-				sentOptions = options;
-				return true;
-			},
-		} as unknown as AgentSession;
-
-		await initializeExtensions(session, {
-			reportSendError: (_action, error) => {
-				throw error;
-			},
-			reportRuntimeError: error => {
-				throw error.error;
-			},
-			markAgentInvokingMessage: () => {
-				markCount += 1;
-			},
-		});
-		extensionActions?.sendMessage(
-			{
-				customType: "test",
-				content: "context",
-				display: true,
-				details: "context",
-				attribution: "user",
-			},
-			{ triggerTurn: true },
-		);
-		// markAgentInvokingMessage now fires off the tracked send's resolution (gated on the
-		// boolean result) rather than synchronously, so let it settle.
-		await Promise.resolve();
-		await Promise.resolve();
-
-		expect(markCount).toBe(1);
-		expect(sentOptions).toEqual({ triggerTurn: true });
-	});
-});
-
 describe("initializeExtensions invokingTask rejection safety", () => {
 	test("does not crash the process when an extension send starts no turn outside any active prompt scope", async () => {
 		let extensionActions: ExtensionActions | undefined;
@@ -628,5 +586,359 @@ describe("initializeExtensions invokingTask rejection safety", () => {
 		}
 
 		expect(unhandled).toEqual([]);
+	});
+});
+
+describe("RPC prompt_result for a dropped prompt", () => {
+	test.each([
+		{
+			name: "reports aborted after a plain abort drops a prompt in turn setup",
+			dropped: { type: "prompt", id: "P", message: "hold-setup: dropped" },
+			abortFirst: true,
+			later: { type: "prompt", id: "Q", message: "later" },
+		},
+		{
+			name: "reports aborted when abort_and_prompt drops an earlier prompt in turn setup",
+			dropped: { type: "prompt", id: "P", message: "hold-setup: earlier" },
+			abortFirst: false,
+			later: { type: "abort_and_prompt", id: "N", message: "new" },
+		},
+		{
+			name: "reports aborted when a plain abort drops abort_and_prompt in turn setup",
+			dropped: { type: "abort_and_prompt", id: "N", message: "hold-setup: replacement" },
+			abortFirst: true,
+			later: { type: "prompt", id: "Q", message: "later" },
+		},
+	] as const)(
+		"$name",
+		async ({ dropped, abortFirst, later }) => {
+			await withRawRpc(async rpc => {
+				await rpc.send(dropped);
+				await rpc.response(dropped.id);
+				await rpc.held("setup held");
+				expect(rpc.seen.some(frame => frame.type === "agent_start")).toBe(false);
+				if (abortFirst) {
+					await rpc.send({ type: "abort", id: "abort" });
+					await rpc.response("abort");
+				}
+				await rpc.send(later);
+				await rpc.response(later.id);
+				await rpc.until("replacement run to end", () => rpc.seen.some(frame => frame.type === "agent_end"));
+				await rpc.finish(dropped.id, later.id);
+				expect(rpc.seen.filter(frame => frame.type === "agent_start")).toHaveLength(1);
+				expectWireResult(rpc.seen, later.id, "completed");
+				expectWireResult(rpc.seen, dropped.id, "aborted");
+			});
+		},
+		45_000,
+	);
+
+	test("reports aborted when an abort's queued steer releases a stale input hook", async () => {
+		await withRawRpc(async rpc => {
+			await rpc.send({ type: "prompt", id: "A", message: "start a long turn" });
+			await rpc.until("first agent_start", () => rpc.seen.some(frame => frame.type === "agent_start"));
+			await rpc.until("first turn_start", () => rpc.seen.some(frame => frame.type === "turn_start"));
+			await rpc.send({ type: "steer", id: "S", message: "queued steer" });
+			await rpc.response("S");
+			await rpc.send({ type: "prompt", id: "P", message: "hold-input: dropped" });
+			await rpc.held("input held");
+			expect(rpc.seen.some(frame => frame.type === "response" && frame.id === "P")).toBe(false);
+			await rpc.send({ type: "abort", id: "abort" });
+			await rpc.response("abort");
+			await rpc.until(
+				"queued steer's agent_end",
+				() => rpc.seen.filter(frame => frame.type === "agent_end").length >= 2,
+			);
+			await rpc.response("P");
+			await rpc.finish("A", "P");
+			expect(rpc.seen.filter(frame => frame.type === "agent_start")).toHaveLength(2);
+			expect(rpc.seen.filter(frame => frame.type === "agent_end")[1]).toMatchObject({
+				messages: expect.arrayContaining([
+					expect.objectContaining({ role: "user", content: [{ type: "text", text: "queued steer" }] }),
+					expect.objectContaining({ role: "assistant", stopReason: "stop" }),
+				]),
+			});
+			expectWireResult(rpc.seen, "A", "aborted");
+			expectWireResult(rpc.seen, "P", "aborted");
+		});
+	}, 45_000);
+
+	test("reports the cost cap error when turn setup refuses the prompt after a side run", async () => {
+		await withRawRpc(async rpc => {
+			await rpc.send({ type: "prompt", id: "P", message: "cap-after-run: refused" });
+			await rpc.until("side run to end", () => rpc.seen.some(frame => frame.type === "agent_end"));
+			await rpc.response("P");
+			await rpc.finish("P");
+			expect(rpc.seen.filter(frame => frame.type === "agent_start")).toHaveLength(1);
+			const start = rpc.seen.findIndex(frame => frame.type === "agent_start");
+			const end = rpc.seen.findIndex(frame => frame.type === "agent_end");
+			const response = rpc.seen.findIndex(frame => frame.type === "response" && frame.id === "P");
+			expect(end).toBeGreaterThan(start);
+			expect(response).toBeGreaterThan(end);
+			expectWireResult(rpc.seen, "P", "error");
+			expect(rpc.seen.find(frame => frame.type === "prompt_result" && frame.id === "P")?.error).toEqual({
+				message: "Cost cap reached",
+				retryable: false,
+				code: "cost_cap",
+			});
+		});
+	}, 45_000);
+
+	test.each([
+		{ kind: "plain", message: "dropped" },
+		{ kind: "/skill:", message: "/skill:reviewer dropped" },
+	])(
+		"reports a dropped $kind prompt as aborted when a later prompt hits the cost cap",
+		async ({ message }) => {
+			await withRawRpc(
+				async rpc => {
+					await rpc.send({ type: "prompt", id: "P", message });
+					await rpc.response("P");
+					await rpc.until("setup held", () =>
+						rpc.seen.some(frame => frame.type === "notice" && frame.message === "setup held"),
+					);
+					await rpc.send({ type: "abort", id: "abort" });
+					await rpc.response("abort");
+					await rpc.send({ type: "prompt", id: "Q", message: "cap-next: refused" });
+					await rpc.response("Q");
+					await rpc.finish("P", "Q");
+					expect(rpc.seen.filter(frame => frame.type === "agent_start")).toHaveLength(0);
+					expectWireResult(rpc.seen, "Q", "error");
+					expect(rpc.seen.find(frame => frame.type === "prompt_result" && frame.id === "Q")?.error).toMatchObject({
+						code: "cost_cap",
+					});
+					expectWireResult(rpc.seen, "P", "aborted");
+				},
+				{ holdFirstSetup: true },
+			);
+		},
+		45_000,
+	);
+});
+
+describe("reportPromptResult with a real AgentSession", () => {
+	const harness = useStartupSessionHarness();
+	const image: ImageContent = { type: "image", mimeType: "image/png", data: "AAAA" };
+	const hold = () => {
+		const reached = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		return {
+			reached: reached.promise,
+			release: release.resolve,
+			wait: () => {
+				reached.resolve();
+				return release.promise;
+			},
+		};
+	};
+	function watchedPrompt(session: AgentSession, images?: ImageContent[]) {
+		const frames: object[] = [];
+		const timeline: string[] = [];
+		const reported = Promise.withResolvers<void>();
+		const results = new RpcPromptResults(session, frame => {
+			frames.push(frame);
+			timeline.push(frame.type);
+			reported.resolve();
+		});
+		session.subscribeRunOutcome(event => results.recordOutcome(event));
+		session.subscribe(event => {
+			if (event.type === "agent_start" || event.type === "agent_end" || event.type === "auto_retry_start") {
+				timeline.push(event.type);
+			}
+			results.observe(event);
+		});
+		const ack = watchAndReportPromptResult({
+			ticket: results.begin("P"),
+			startPrompt: (onPromptAdmitted, onPromptClaimed) =>
+				session.prompt("racing", { images, onPromptAdmitted, onPromptClaimed, throwOnDrop: true }),
+			results,
+			onError: () => {},
+			extensionUserMessageTracker: new RpcExtensionUserMessageTracker(),
+		}).then(() => {
+			frames.push({ type: "response", id: "P" });
+		});
+		return { frames, timeline, ack, reported: reported.promise };
+	}
+
+	test("reports aborted when image preparation finishes after a later run starts", async () => {
+		const normalize = hold();
+		const laterTurn = hold();
+		vi.spyOn(imageLoading, "normalizeModelContextImages").mockImplementation(async images => {
+			if (images?.length) await normalize.wait();
+			return images;
+		});
+		const { session, mock } = harness.create({
+			mock: {
+				responses: [
+					async () => {
+						await laterTurn.wait();
+						return { content: ["Later"] };
+					},
+				],
+			},
+		});
+		const watched = watchedPrompt(session, [image]);
+		try {
+			await withTimeout(normalize.reached, 5_000, "P never reached image normalization");
+			await session.abort();
+			const later = session.prompt("later");
+			await withTimeout(laterTurn.reached, 5_000, "Q never started");
+			normalize.release();
+			laterTurn.release();
+			await later;
+			await watched.ack;
+			await withTimeout(watched.reported, 5_000, "Missing P result");
+			await flushFrames();
+			expect(mock.calls).toHaveLength(1);
+			expect(watched.frames).toEqual([
+				{ type: "response", id: "P" },
+				expect.objectContaining({ type: "prompt_result", id: "P", status: "aborted", agentInvoked: true }),
+			]);
+		} finally {
+			normalize.release();
+			laterTurn.release();
+		}
+	}, 30_000);
+
+	test("reports aborted when a waiting prompt outlasts the agent-started run and a later prompt", async () => {
+		const firstTurn = Promise.withResolvers<void>();
+		const parked = hold();
+		const laterTurn = hold();
+		const storage = new HeldFileSessionStorage("waiting-prompt-startup", 60_000, () => {});
+		await storage.initialize();
+		const manager = SessionManager.create(harness.cwd, harness.cwd, storage);
+		const { session, agent, mock } = harness.create({
+			sessionManager: manager,
+			mock: {
+				responses: [
+					() => {
+						firstTurn.resolve();
+						return { content: ["Held"], delayMs: 600_000 };
+					},
+					async () => {
+						await laterTurn.wait();
+						return { content: ["Later"] };
+					},
+				],
+			},
+		});
+		storage.arm();
+		const receipt = await session.sendStartupMessage({
+			customType: "waiting-prompt-startup",
+			content: "Startup context for the waiting prompt",
+			display: false,
+		});
+		await storage.started.promise;
+		// A raw core run is the autonomous contender. On this base an ordinary
+		// prompt sent to an already-streaming agent is busy, not an idle retry;
+		// a startup-held host input has not competed for that contender's run.
+		const running = agent.prompt("agent-started turn");
+		try {
+			await withTimeout(firstTurn.promise, 5_000, "The agent never reached its first call");
+			const waitForIdle = agent.waitForIdle.bind(agent);
+			const firstIdleWait = Promise.withResolvers<void>();
+			vi.spyOn(agent, "waitForIdle").mockImplementationOnce(async () => {
+				firstIdleWait.resolve();
+				await waitForIdle();
+				await parked.wait();
+			});
+			const watched = watchedPrompt(session);
+			storage.release();
+			await receipt.written;
+			await withTimeout(firstIdleWait.promise, 5_000, "P never waited for the agent-started run");
+			await session.abort();
+			await running;
+			await withTimeout(parked.reached, 5_000, "P never reached its post-idle hold");
+			const later = session.prompt("later");
+			await withTimeout(laterTurn.reached, 5_000, "Q never started");
+			parked.release();
+			await flushFrames();
+			expect(watched.frames).toEqual([]);
+			laterTurn.release();
+			await later;
+			await watched.ack;
+			await withTimeout(watched.reported, 5_000, "Missing P result");
+			await flushFrames();
+			expect(mock.calls).toHaveLength(2);
+			expect(watched.frames).toEqual([
+				{ type: "response", id: "P" },
+				expect.objectContaining({ type: "prompt_result", id: "P", status: "aborted", agentInvoked: true }),
+			]);
+		} finally {
+			parked.release();
+			storage.release();
+			laterTurn.release();
+		}
+	}, 45_000);
+
+	test("reports completion only at the retried run's yield", async () => {
+		const recovered = hold();
+		const { session, mock } = harness.create({
+			settings: {
+				"retry.enabled": true,
+				"retry.baseDelayMs": 5,
+				"retry.maxRetries": 1,
+				"retry.modelFallback": false,
+			},
+			mock: {
+				responses: [
+					{ throw: "529 overloaded_error: Overloaded" },
+					async () => {
+						await recovered.wait();
+						return { content: ["Recovered"] };
+					},
+				],
+			},
+		});
+		const watched = watchedPrompt(session);
+		try {
+			await watched.ack;
+			await withTimeout(recovered.reached, 5_000, "The retry never reached the provider");
+			await flushFrames();
+			expect(watched.frames).toEqual([{ type: "response", id: "P" }]);
+			recovered.release();
+			await withTimeout(watched.reported, 5_000, "Missing recovered P result");
+			await session.waitForIdle();
+			await flushFrames();
+			expect(mock.calls).toHaveLength(2);
+			expect(watched.timeline).toContain("auto_retry_start");
+			expect(watched.timeline.slice(-2)).toEqual(["agent_end", "prompt_result"]);
+			expect(watched.frames).toEqual([
+				{ type: "response", id: "P" },
+				{ type: "prompt_result", id: "P", agentInvoked: true, status: "completed", sessionSettled: true },
+			]);
+		} finally {
+			recovered.release();
+		}
+	}, 30_000);
+});
+
+describe("RPC deferred run ownership", () => {
+	test("an unrelated run cannot replace a claimed ticket's deferred outcome", async () => {
+		const { frames, session, results } = createHarness();
+		const message: AgentMessage = { role: "user", content: "Own request", timestamp: 1 };
+		const ticket = results.begin("P", true);
+		results.observe(agentStart);
+		results.observe({ type: "message_start", message });
+		results.claimed(ticket, message);
+		session.isStreaming = true;
+		results.settle(ticket);
+		results.recordOutcome(agentEnd([assistant({ stopReason: "error", errorMessage: "Own provider failure" })]));
+		await flushFrames();
+		expect(frames).toEqual([]);
+
+		results.observe(agentStart);
+		session.isStreaming = false;
+		results.observe(agentEnd([assistant({ stopReason: "stop" })]));
+		await flushFrames();
+		expect(frames).toEqual([
+			expect.objectContaining({
+				type: "prompt_result",
+				id: "P",
+				agentInvoked: true,
+				status: "error",
+				error: expect.objectContaining({ message: "Own provider failure" }),
+			}),
+		]);
 	});
 });

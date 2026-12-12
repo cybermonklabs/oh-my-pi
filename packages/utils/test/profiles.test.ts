@@ -5,6 +5,7 @@ import * as path from "node:path";
 import * as url from "node:url";
 import {
 	__resetProfileSnapshotForTests,
+	__saveDirsForTests,
 	getActiveProfile,
 	getAgentDbPath,
 	getAgentDir,
@@ -484,4 +485,59 @@ describe("dirs module import behavior", () => {
 			await fs.rm(root, { recursive: true, force: true });
 		}
 	});
+});
+
+it("restores default directories without activating an environment-only profile", () => {
+	const restore = __saveDirsForTests();
+	try {
+		setProfile(undefined);
+		const baseline = path.join(os.tmpdir(), `profile-restore-baseline-${Snowflake.next()}`);
+		const temporary = path.join(os.tmpdir(), `profile-restore-temporary-${Snowflake.next()}`);
+		setAgentDir(baseline);
+		process.env.OMP_PROFILE = "environment-only";
+		delete process.env.PI_PROFILE;
+		const restoreDefault = __saveDirsForTests();
+		setProfile("temporary");
+		setAgentDir(temporary);
+		restoreDefault();
+		const restoredDefaultProfile = getActiveProfile();
+		const restoredDefaultOmpProfile = process.env.OMP_PROFILE;
+		const restoredDefaultPiProfile = process.env.PI_PROFILE;
+		expect(restoredDefaultProfile).toBeUndefined();
+		expect(getAgentDir()).toBe(baseline);
+		expect(restoredDefaultOmpProfile).toBe("environment-only");
+		expect(restoredDefaultPiProfile).toBeUndefined();
+		setProfile(undefined);
+		expect(getAgentDir()).toBe(baseline);
+	} finally {
+		restore();
+	}
+});
+
+it("restores an active profile and its pre-profile agent directory", () => {
+	const restore = __saveDirsForTests();
+	try {
+		setProfile(undefined);
+		const baseline = path.join(os.tmpdir(), `profile-restore-baseline-${Snowflake.next()}`);
+		const temporary = path.join(os.tmpdir(), `profile-restore-temporary-${Snowflake.next()}`);
+		setAgentDir(baseline);
+		setProfile("work");
+		const profileAgentDir = getAgentDir();
+		const restoreProfile = __saveDirsForTests();
+		setAgentDir(temporary);
+		setProfile("changed");
+		restoreProfile();
+		const restoredProfile = getActiveProfile();
+		const restoredOmpProfile = process.env.OMP_PROFILE;
+		const restoredPiProfile = process.env.PI_PROFILE;
+		expect(restoredProfile).toBe("work");
+		expect(getAgentDir()).toBe(profileAgentDir);
+		expect(restoredOmpProfile).toBe("work");
+		expect(restoredPiProfile).toBe("work");
+		setProfile(undefined);
+		expect(getAgentDir()).toBe(baseline);
+		expect(process.env.PI_CODING_AGENT_DIR).toBe(baseline);
+	} finally {
+		restore();
+	}
 });

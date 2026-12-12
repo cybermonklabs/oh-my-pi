@@ -564,6 +564,67 @@ Ordinary completed appends update memory and local file storage synchronously on
 - `appendEntriesAtomically()` groups a synchronous callback's appends into one atomic publication. Failure rolls back staged entries and repairs retained concurrent work.
 - Rewrites serve renames, entry rewrites, migrations/sanitization, move/fork, and recovery. Session-title changes normally update the fixed-width title slot and append a `title_change` audit entry instead of rewriting the body.
 
+#### Explicit backend moves
+
+`moveTo()` moves the journal through its configured storage backend. Stored
+drafts, draft markers, child and advisor transcripts, and their sidecars move
+with it. Real filesystem artifacts still use the existing directory move,
+merge and cross-device behavior. The session keeps its ID and retained entry
+objects; a pending startup receipt confirms only after a backing write at the
+final path.
+
+Indexed storage refuses a rename while it knows of an open writer in either
+session tree, without closing that writer. Its rename reservations prevent new
+writers on that storage instance while the rename is pending. This is not a
+cross-client tree lock: independent clients and other producers must coordinate
+before moving a tree.
+
+Sidecar copies require acknowledged create-only writes. Identical destination
+bytes do not prove that the move created them. A lost journal-rename
+acknowledgement can be reconciled only by refreshing actual backend state and
+checking stored session IDs. If the journal's location or a created sidecar's
+ownership cannot be established, the move preserves unverified data and blocks
+further publication for that logical journal, including queued recovery and
+close-time repair. It does not promise a complete rollback. A new session does
+not inherit that terminal relocation failure; ordinary write failures retain
+their existing recovery behavior.
+
+### Per-entry write receipts
+
+`SessionManager.appendCustomMessageEntryWithWrite(...)` accepts the same custom
+message fields as `appendCustomMessageEntry(...)` and returns `{ id, write }`.
+It retains exactly one entry and forces materialization of a fresh persistent
+session, bypassing the lazy assistant-message gate. A nonpersistent manager
+refuses the operation before retaining the entry. Ordinary
+`appendCustomMessageEntry(...)` keeps its existing lazy behavior and return type.
+
+`write.state` reports pending attempts, a failed attempt's error, or a confirmed
+write's actual `sessionId` and `sessionFile`. Its fields are read-only.
+`write.subscribe(listener)` replays the current state and reports subsequent
+transitions; its return value removes the listener. `write.dispose()` stops
+observation. `write.isRetained` checks whether the manager still owns that exact
+entry object, rather than comparing paths or session IDs. A captured journal
+restored on rollback retains the same objects.
+
+Confirmation is captured with the append or full-body publication that contains
+the entry. Deferred stores must confirm that publication, not just update their
+local index. When a deferring store has no `confirmWrites`, an opted-in full-body
+write uses the manager's existing serialized async atomic publication instead of
+queueing an unconfirmable synchronous publish. Its publication promise, not an
+empty drain, confirms the write. Fenced rewrites confirm only the entries in the
+body they published; entries recorded during the write wait for their own later
+append or rewrite.
+
+Authoritative recovery republishes the retained journal after closing a failed
+writer. It can also confirm a publish whose acknowledgement was lost when
+readback matches the intended body. Receipts report a sibling destination if
+ownership recovery moved the journal. A startup recovery checks retained-entry
+ownership again inside the manager's persistence reservation; it does not rewrite
+a successor journal for an entry that journal no longer retains. Neither
+`onEntryAppended`, an empty flush/drain, nor file existence establishes per-entry
+confirmation. As with other session writes, confirmation protects against
+software crashes, not power loss; it does not add `fsync`.
+
 ### Error behavior
 
 - Ordinary append failures are latched and logged once with session-file context rather than thrown into the turn loop. Later appends may retry the complete in-memory journal; `flush()`/`flushSync()` and close surface unresolved failures.

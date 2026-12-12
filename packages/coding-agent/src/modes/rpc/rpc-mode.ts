@@ -13,7 +13,7 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
@@ -292,6 +292,8 @@ export async function runRpcSkillCommand(
 	prebuilt?: BuiltSkillPromptMessage,
 	onPromptAdmitted?: () => void,
 	images?: ImageContent[],
+	onPromptQueued?: (queued: readonly AgentMessage[]) => void,
+	onPromptClaimed?: (message: AgentMessage) => void,
 ): Promise<boolean> {
 	const built = prebuilt ?? (await session.buildUserSkillPrompt(invocation.skill, invocation));
 	return session.promptCustomMessage(
@@ -302,7 +304,14 @@ export async function runRpcSkillCommand(
 			details: built.details,
 			attribution: "user",
 		},
-		{ streamingBehavior, queueChipText: invocation.queueChipText, onPromptAdmitted },
+		{
+			streamingBehavior,
+			queueChipText: invocation.queueChipText,
+			onPromptAdmitted,
+			onPromptQueued,
+			onPromptClaimed,
+			throwOnDrop: true,
+		},
 	);
 }
 
@@ -342,7 +351,7 @@ export async function dispatchRpcSkillPrompt(input: {
 	// call) — reportPromptResult already routed it to onError and a failed prompt_result.
 	await watchAndReportPromptResult({
 		ticket: input.ticket,
-		startPrompt: onPromptAdmitted =>
+		startPrompt: (onPromptAdmitted, onPromptClaimed) =>
 			runRpcSkillCommand(
 				input.session,
 				invocation,
@@ -350,6 +359,8 @@ export async function dispatchRpcSkillPrompt(input: {
 				built,
 				onPromptAdmitted,
 				input.images,
+				queued => input.results.queued(input.ticket, queued),
+				onPromptClaimed,
 			),
 		results: input.results,
 		onError: input.onError,
@@ -1459,10 +1470,27 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		() => settleWatcher,
 	);
 	const settleWatcher = new RpcSessionSettleWatcher(session, output, goalTurnScheduled);
+	const isQueued = (message: AgentMessage): boolean =>
+		session.agent.peekSteeringQueue().includes(message) ||
+		session.agent.peekFollowUpQueue().includes(message) ||
+		session.agent.peekUndeliveredQueuedMessages().includes(message) ||
+		session.heldQueuedMessages.has(message);
+	const queuedSnapshot = (): AgentMessage[] => [
+		...session.agent.peekSteeringQueue(),
+		...session.agent.peekFollowUpQueue(),
+		...session.agent.peekUndeliveredQueuedMessages(),
+		...session.heldQueuedMessages,
+	];
 	const promptResults = new RpcPromptResults(session, output, goalTurnScheduled, {
 		costCapRefusal: () => session.costCapRefusal,
 		settledWithoutRun: () => void settleWatcher.check(),
+		isQueued,
 	});
+	const cancelStartupAdmissions = (): void => {
+		// beginDispose also marks the session disposed; ordinary shutdown keeps its existing path.
+		if (!session.isStartupMessageBarrierOpen) session.beginDispose();
+	};
+	session.subscribeRunOutcome(event => promptResults.recordOutcome(event));
 	const sessionEvents = new RpcSessionEventForwarder(output);
 
 	const pendingExtensionRequests = new RpcPendingExtensionRequests();
@@ -1787,11 +1815,14 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		},
 		onShutdown: () => {
 			shutdownState.requested = true;
+			// A held admission must unwind before the shutdown coordinator drains it.
+			cancelStartupAdmissions();
 			dictationBridge.dispose();
 		},
 		trackAgentInvokingMessage: task => {
 			extensionUserMessageTracker.trackAgentMessageTask(task);
 		},
+		getPromptOwnership: () => extensionUserMessageTracker.promptOptions(),
 		// Headless hosts get the extension runner's no-op UI: hasUI=false, dialogs resolve to defaults.
 		uiContext: headless ? undefined : rpcUiContext,
 	});
@@ -1842,6 +1873,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			if (!persistenceFailure || error !== persistenceFailure) throw error;
 			// The notice frame this failure queued must reach the client before the
 			// process ends (review 3983906393).
+			await promptResults.drain();
 			await outputWriter.close();
 			try {
 				if (!process.stderr.write(`${formatPersistenceDurabilityFailure(persistenceFailure.message)}\n`)) {
@@ -1866,6 +1898,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		}
 		// A failure that already reported and then recovered still leaves its notice
 		// queued here, so the success path drains the same queue before it exits.
+		await promptResults.drain();
 		await outputWriter.close();
 		process.exit(0);
 	};
@@ -1896,7 +1929,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		inputGate.enqueue(async () => {
 			const sessionId = session.sessionId;
 			const isCurrent = () =>
-				inputGate.isCurrent(command) && !shutdownState.requested && session.sessionId === sessionId;
+				!session.isDisposed &&
+				inputGate.isCurrent(command) &&
+				!shutdownState.requested &&
+				session.sessionId === sessionId;
 			if (!isCurrent()) return "cancelled";
 			let text = command.message;
 			let images = command.images;
@@ -1936,6 +1972,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				const builtinAbort = new AbortController();
 				builtinCommandAborts.add(builtinAbort);
 				let backgroundedBuiltin = false;
+				promptResults.localWork(ticket);
 				const builtinResult = await executeAcpBuiltinSlashCommand(text, {
 					session,
 					sessionManager: session.sessionManager,
@@ -1992,14 +2029,18 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			if (!isCurrent() || !ticket) return "cancelled";
 			await watchAndReportPromptResult({
 				ticket,
-				startPrompt: onPromptAdmitted =>
+				startPrompt: (onPromptAdmitted, onPromptClaimed) =>
 					session.prompt(text, {
 						images,
 						...(command.type === "prompt" ? { streamingBehavior: command.streamingBehavior } : {}),
 						onPromptAdmitted,
+						onPromptClaimed,
+						onPromptQueued: queued => promptResults.queued(ticket, queued),
+						throwOnDrop: true,
 					}),
 				results: promptResults,
-				onError: onPromptError(command.id, command.type),
+				// abort_and_prompt already responded; its result carries any setup error.
+				onError: command.type === "prompt" ? onPromptError(command.id, command.type) : undefined,
 				extensionUserMessageTracker,
 			});
 			return "admitted";
@@ -2033,7 +2074,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			case "prompt": {
 				// Taken before any dispatch so a builtin that schedules a turn (e.g. `/retry`)
 				// cannot start its run ahead of the prompt's event-stream position.
-				const ticket = promptResults.begin(id);
+				const ticket = promptResults.begin(id, true);
 				try {
 					// Ack after admission, including hooks and skill image preparation, so a
 					// queue edit sent after this response finds the message.
@@ -2044,7 +2085,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					}
 					if (outcome === "builtin-agent") return success(id, "prompt", { agentInvoked: true });
 					if (outcome === "cancelled") {
-						promptResults.settle(ticket);
+						promptResults.dropped(ticket);
 						return success(id, "prompt");
 					}
 					return success(id, "prompt");
@@ -2067,11 +2108,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (command.queue !== "steering" && command.queue !== "followUp") {
 					return error(id, "remove_queued_message", 'queue must be "steering" or "followUp"');
 				}
-				return fitRemoveQueuedMessageResponse(
-					id,
-					session.takeQueuedMessage(command.message, command.queue),
-					frameEncoder.maxResponseBytes,
-				);
+				const before = queuedSnapshot();
+				const removed = session.takeQueuedMessage(command.message, command.queue);
+				if (removed) promptResults.withdraw(before.filter(message => !isQueued(message)));
+				return fitRemoveQueuedMessageResponse(id, removed, frameEncoder.maxResponseBytes);
 			}
 
 			case "promote_queued_message": {
@@ -2092,7 +2132,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				// Mirrors the TUI Esc restore: withdraw queued user input (including input the run
 				// dequeued but never recorded) before aborting, so neither the aborted turn nor
 				// abort()'s stranded-queue drain can run it.
+				const before = queuedSnapshot();
 				const restored = session.clearQueue({ forInterrupt: true });
+				promptResults.withdraw(before.filter(message => !isQueued(message)));
 				goalController.stopForHostAbort();
 				abortBuiltinCommands("RPC command aborted by host");
 				await session.abort({ reason: USER_INTERRUPT_LABEL });
@@ -2103,16 +2145,15 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				goalController.stopForHostAbort();
 				abortBuiltinCommands("RPC command aborted by host");
 				await session.abort({ reason: USER_INTERRUPT_LABEL });
-				const ticket = promptResults.begin(id);
+				const ticket = promptResults.begin(id, true);
 				void dispatchOrderedUserInput(command, ticket).then(
 					outcome => {
-						if (outcome === "cancelled") promptResults.settle(ticket);
+						if (outcome === "cancelled") promptResults.dropped(ticket);
 						else if (outcome === "local") promptResults.completeLocal(ticket);
 					},
 					(cause: unknown) => {
-						// Already acknowledged: owe the late same-id error and a failed prompt_result.
+						// Already acknowledged: report failure through this ticket's own result.
 						const promptError = cause instanceof Error ? cause : new Error(String(cause));
-						onPromptError(id, "abort_and_prompt")(promptError);
 						promptResults.fail(ticket, promptError.message);
 					},
 				);
@@ -2959,6 +3000,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	hostToolBridge.close("RPC client disconnected before host tool execution completed");
 	hostUriBridge.clear("RPC client disconnected before host URI request completed");
 	dictationBridge.dispose();
+	// Cancel startup admissions before either serial or background command drains.
+	cancelStartupAdmissions();
 	await liveBridge.stop();
 	await inputDispatcher.drain();
 	// A backgrounded builtin (e.g. a /mcp reauth browser wait) must not park

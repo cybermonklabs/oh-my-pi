@@ -37,6 +37,7 @@ import {
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { unconfiguredStartupMessage } from "./helpers/agent-session-setup";
 
 // Mock stream that mimics AssistantMessageEventStream
 
@@ -2140,6 +2141,7 @@ describe("AgentSession TTSR resume gate", () => {
 		extensionRunner.initialize(
 			{
 				sendMessage: () => {},
+				sendStartupMessage: unconfiguredStartupMessage,
 				sendUserMessage: () => {},
 				appendEntry: () => {},
 				setLabel: () => {},

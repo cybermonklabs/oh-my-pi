@@ -28,6 +28,7 @@ import { execCommand } from "../../exec/exec";
 import { getCodingAgentApi } from "../host-api";
 import type { SendUserMessageOptions } from "../../session/agent-session";
 import type { CustomMessagePayload } from "../../session/messages";
+import type { StartupMessageReceipt } from "../../session/startup-message-barrier";
 import type { FileDeleteFallbackHandler, FileWriteFallbackHandler } from "../../tools/file-write-fallback";
 import { isFilesystemSourcePath } from "../../tools/path-utils";
 import { InternalUrlRouter } from "../../internal-urls/router";
@@ -138,6 +139,10 @@ export class ExtensionRuntime implements IExtensionRuntime {
 	}
 
 	sendMessage(): void {
+		throw new ExtensionRuntimeNotInitializedError();
+	}
+
+	sendStartupMessage(): Promise<StartupMessageReceipt> {
 		throw new ExtensionRuntimeNotInitializedError();
 	}
 
@@ -374,6 +379,10 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" },
 	): void {
 		this.runtime.sendMessage(message, options);
+	}
+
+	sendStartupMessage<T = unknown>(message: CustomMessagePayload<T>): Promise<StartupMessageReceipt> {
+		return this.runtime.sendStartupMessage(message);
 	}
 
 	sendUserMessage(content: string | (TextContent | ImageContent)[], options?: SendUserMessageOptions): Promise<void> {

@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import type { StartupMessageReceipt } from "@oh-my-pi/pi-coding-agent/session/startup-message-barrier";
 import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools";
 
 /**
@@ -51,4 +52,9 @@ export function activateTodoTool(session: AgentSession, cwd: string): void {
 			settings: session.settings,
 		}),
 	]);
+}
+
+/** Action stub for tests that never acquire a startup write receipt. */
+export async function unconfiguredStartupMessage(): Promise<StartupMessageReceipt> {
+	throw new Error("Startup message action is not configured in this test.");
 }

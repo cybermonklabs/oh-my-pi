@@ -53,6 +53,72 @@ must clear and restore `PI_CODING_AGENT_DIR` so inherited overrides cannot bypas
 the fixture. Reuse `restoreEnvValue()` from `test/helpers/settings-test-state.ts`
 to preserve unset values.
 
+### Startup-write ordering probe
+
+Run the probe from the repository root. Each `--out` must name a new or empty
+evidence directory. Use `--case all` for the full matrix and `--hold-ms 31000`
+for real-time holds greater than 30000 ms. S02/P01 require those long holds
+with a live event loop; fake timers do not prove the ordering contract.
+
+```sh
+bun packages/coding-agent/scripts/probe-startup-write.ts \
+  --source-root "$PWD" --storage file --case all --hold-ms 31000 \
+  --out /absolute/path/to/evidence/source-file
+
+bun packages/coding-agent/scripts/probe-startup-write.ts \
+  --source-root "$PWD" --storage postgres \
+  --dsn-file /absolute/path/to/disposable-postgres.dsn \
+  --case all --hold-ms 31000 --out /absolute/path/to/evidence/source-postgres
+
+bun packages/coding-agent/scripts/probe-startup-write.ts \
+  --binary "$PWD/packages/coding-agent/dist/omp" \
+  --binary-source-root /absolute/path/to/exact-binary-source-export \
+  --binary-revision FULL_SOURCE_REVISION_USED_TO_BUILD_BINARY \
+  --storage file --case all --hold-ms 31000 \
+  --out /absolute/path/to/evidence/binary-file
+```
+
+The binary example names the local build output; use the actual binary path
+when testing another artifact. Supply its exact source export and full build
+revision with `--binary-source-root` and `--binary-revision`. The driver records
+the binary hash and version, but does not infer its source revision from them.
+For a binary PostgreSQL run, replace `--storage file` with
+`--storage postgres --dsn-file /absolute/path/to/disposable-postgres.dsn` and
+choose a different empty output directory.
+
+The DSN file must contain a PostgreSQL connection URL for a disposable database
+with permission to create and drop probe tables. Do not use a live-session DSN;
+the driver rejects the inherited live-session DSN file, including aliases.
+Probe tables are run-owned and dropped after evidence capture.
+
+Each stimulus directory records `invocation.json`, `result.json` and artifact
+hashes. Executed hosts also capture `timeline.jsonl` and backing snapshots.
+Their `capture-layout.json` names the raw captures: stdout/stderr, RPC JSONL,
+a PTY transcript or ACP request/response bytes. Incomplete experiments can lack
+these captures. Per-row results and the top-level `summary.json` retain each
+stimulus's verdict and evidence path.
+
+| Verdict | Meaning |
+| --- | --- |
+| `ordered` | The executed stimulus satisfied its measured ordering checks. |
+| `ordering_violation` | A valid experiment observed an ordering contract violation (exit 1). |
+| `fixture_error` | Setup, instrumentation or evidence was missing or failed; the experiment is incomplete (exit 2). |
+| `not_applicable` | Source evidence supports a backend-specific exclusion, recorded separately from passes. |
+| `unreachable` | The exact tested source revision lacks the production route, with source evidence; this is not a pass. |
+
+An absent fixture API or an undriven route is a `fixture_error`, not a pass or
+a production exclusion. Exit 0 can include `not_applicable` and `unreachable`;
+read the verdicts rather than treating the exit code as a full-matrix pass.
+
+The real binary ACP probe drives `session/new` and `session/prompt`. For
+PostgreSQL, an excluded file-backed warm-up arms a storage-only injection.
+The next native ACP factory creates the measured manager with fixture-selected,
+real native `SqlSessionStorage` through its existing storage parameter. This
+does not prove CLI SQL-backend selection or SQL persisted `session/load`
+discovery, which this fork does not provide.
+See [session.md](../../docs/session.md), [rpc.md](../../docs/rpc.md) and
+[extensions.md](../../docs/extensions.md) for the feature contracts.
+
 ## Boot flow
 
 ```text

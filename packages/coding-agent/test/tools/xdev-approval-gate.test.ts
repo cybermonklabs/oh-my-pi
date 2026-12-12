@@ -18,6 +18,7 @@ import type { Tool } from "@oh-my-pi/pi-coding-agent/tools";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { resolveXdevTool, type XdevState } from "@oh-my-pi/pi-coding-agent/tools/xdev";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { unconfiguredStartupMessage } from "../helpers/agent-session-setup";
 
 const DEVICE = "mcp__jira_addcomment";
 
@@ -40,6 +41,7 @@ function runnerWith(sessionManager: SessionManager, select: ExtensionUIContext["
 	runner.initialize(
 		{
 			sendMessage: () => {},
+			sendStartupMessage: unconfiguredStartupMessage,
 			sendUserMessage: async () => {},
 			appendEntry: () => {},
 			setLabel: () => {},

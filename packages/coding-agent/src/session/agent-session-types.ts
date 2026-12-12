@@ -484,6 +484,12 @@ export interface PromptOptions {
 	 */
 	onPromptAdmitted?: () => void;
 	/**
+	 * Called only after this prompt successfully claims a fresh agent run, not
+	 * on admission or a rejected busy/missing-model claim. `message` is the exact
+	 * message submitted to that run; its events can arrive before this callback.
+	 */
+	onPromptClaimed?: (message: AgentMessage) => void;
+	/**
 	 * Called synchronously when this prompt is pushed onto the steer or
 	 * follow-up queue, just before {@link onPromptAdmitted}, with the messages it
 	 * pushed (its hidden companions, then the prompt), so a caller can tell them
@@ -502,6 +508,30 @@ export interface PromptOptions {
 	 */
 	followUps?: readonly string[];
 }
+
+/** Host correlation for a fresh run or the exact messages put onto a queue. */
+export type PromptOwnership = Pick<PromptOptions, "onPromptClaimed" | "onPromptQueued">;
+
+/** Options for AgentSession.promptCustomMessage(). */
+export type CustomPromptOptions = Pick<
+	PromptOptions,
+	"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps" | "throwOnDrop"
+> &
+	PromptOwnership & {
+		queueChipText?: string;
+		queueOnly?: boolean;
+	};
+
+/** Options for AgentSession.sendCustomMessage(). */
+export interface SendCustomMessageOptions extends PromptOwnership {
+	triggerTurn?: boolean;
+	deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
+	queueChipText?: string;
+	acceptTerminalEmptyStop?: boolean;
+}
+
+/** Synchronous admission on the open path; a closed barrier returns a wait. */
+export type AdmitPrompt = (generation: number, signal?: AbortSignal) => boolean | Promise<boolean>;
 
 /** Payload for {@link AgentSession.setPromptDropped}: a user prompt cancelled
  *  before it reached the agent (an abort or usage preflight denial raced turn
@@ -540,7 +570,7 @@ export interface SteerOptions {
 }
 
 /** Options for AgentSession.sendUserMessage(). */
-export interface SendUserMessageOptions {
+export interface SendUserMessageOptions extends PromptOwnership {
 	/** Queue behavior; omitted starts a turn when idle and steers while streaming. */
 	deliverAs?: "steer" | "followUp" | "aside";
 	/** Explicit billing/initiator attribution. */

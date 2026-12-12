@@ -48,6 +48,7 @@ import type { EditModeSetting } from "../edit/settings";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ResetRecoveryResult } from "./codex-auto-reset";
 import type {
+	AdmitPrompt,
 	InitialRetryFallbackState,
 	UsageFallbackConfirmation,
 	UsageFallbackConfirmer,
@@ -285,6 +286,8 @@ export interface TurnRecoveryHost {
 	streamingEditAbortTriggered(): boolean;
 	promptGeneration(): number;
 	promptSequence(): number;
+	/** Check startup and input cancellation synchronously, or wait without claiming a turn. */
+	admitPrompt?: AdmitPrompt;
 	/**
 	 * Live post-prompt abort signal; aborted when the user interrupts (Esc),
 	 * the turn is superseded, or the session is torn down. The unexpected-stop
@@ -871,15 +874,19 @@ export class TurnRecovery {
 		return (await recorded).switchedCredential;
 	}
 
-	/** Prompts after transient overlap with a prior agent run. `onClaimed` fires synchronously
-	 *  right after a successful `agent.prompt` claim (before the run is awaited), letting the
-	 *  caller mark the exact moment its own run went live. */
+	/** Prompts after admission. `retryBusy` retries overlap with a prior agent run; a wait at
+	 *  startup admission enables it. `onClaimed` fires synchronously right after a successful
+	 *  `agent.prompt` claim (before the run is awaited), letting the caller mark the exact
+	 *  moment its own run went live. */
 	promptAgentWithIdleRetry(
 		messages: AgentMessage[],
-		options?: { toolChoice?: ToolChoice },
-		onClaimed?: () => void,
-	): Promise<void> {
-		return this.#promptAgentWithIdleRetry(messages, options, onClaimed);
+		options: { toolChoice?: ToolChoice } | undefined,
+		onClaimed: (() => void) | undefined,
+		generation: number,
+		signal: AbortSignal | undefined,
+		retryBusy: boolean,
+	): Promise<boolean> {
+		return this.#promptAgentWithIdleRetry(messages, options, onClaimed, generation, signal, retryBusy);
 	}
 
 	/** Parses provider retry and rate-limit reset hints into a delay. */
@@ -3363,11 +3370,24 @@ export class TurnRecovery {
 
 	async #promptAgentWithIdleRetry(
 		messages: AgentMessage[],
-		options?: { toolChoice?: ToolChoice },
-		onClaimed?: () => void,
-	): Promise<void> {
-		const deadline = Date.now() + 30_000;
+		options: { toolChoice?: ToolChoice } | undefined,
+		onClaimed: (() => void) | undefined,
+		generation: number,
+		signal: AbortSignal | undefined,
+		retryBusy: boolean,
+	): Promise<boolean> {
+		let deadline: number | undefined;
 		for (;;) {
+			const admission = this.#host.admitPrompt?.(generation, signal);
+			if (admission instanceof Promise) {
+				retryBusy = true;
+				if (!(await admission)) return false;
+				// Recheck synchronously after every wait, including busy retries.
+				continue;
+			}
+			if (admission === false || signal?.aborted || this.#host.promptGeneration() !== generation) return false;
+			// A startup hold can outlast the idle-retry budget before any claim is attempted.
+			if (retryBusy) deadline ??= Date.now() + 30_000;
 			// A claim whose synchronous prefix throws (busy agent, missing
 			// model) returns an already-rejected promise. Probe for that
 			// before firing `onClaimed`: a busy-retry parked behind an
@@ -3386,12 +3406,12 @@ export class TurnRecovery {
 				await Promise.resolve();
 				if (!claimFailed) onClaimed?.();
 				await claim;
-				return;
+				return true;
 			} catch (err) {
-				if (!(err instanceof AgentBusyError)) {
+				if (!retryBusy || !(err instanceof AgentBusyError)) {
 					throw err;
 				}
-				if (Date.now() >= deadline) {
+				if (deadline !== undefined && Date.now() >= deadline) {
 					throw new Error("Timed out waiting for prior agent run to finish before prompting.");
 				}
 				await this.#host.agent.waitForIdle();

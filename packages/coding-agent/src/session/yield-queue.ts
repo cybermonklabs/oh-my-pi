@@ -12,6 +12,8 @@ export interface YieldDispatcher<P> {
 
 export interface YieldQueueOptions {
 	isStreaming: () => boolean;
+	/** Wait before removing idle deliveries, keeping their original receipts queued on cancellation. */
+	admitIdle?(): boolean | Promise<boolean>;
 	injectStreaming?(msg: AgentMessage): void;
 	injectIdle(messages: AgentMessage[]): Promise<void>;
 	scheduleIdleFlush(run: () => Promise<void>): void;
@@ -134,7 +136,13 @@ export class YieldQueue {
 
 	async flush(mode: YieldFlushMode): Promise<void> {
 		if (mode === "idle") {
+			const admission = this.#options.admitIdle?.();
+			if (admission instanceof Promise && (await admission)) {
+				await this.flush(mode);
+				return;
+			}
 			this.#idleFlushPending = false;
+			if (admission === false || admission instanceof Promise) return;
 		}
 		const idleMessages: BuiltMessage[] = [];
 		for (const [kind, dispatcher] of this.#dispatchers) {

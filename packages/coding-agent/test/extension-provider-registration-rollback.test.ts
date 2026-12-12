@@ -9,6 +9,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { unconfiguredStartupMessage } from "./helpers/agent-session-setup";
 
 const testProviderConfig: ProviderConfig = {
 	baseUrl: "https://example.invalid/v1",
@@ -155,6 +156,7 @@ describe("extension provider registration rollback", () => {
 			runner.initialize(
 				{
 					sendMessage: () => {},
+					sendStartupMessage: unconfiguredStartupMessage,
 					sendUserMessage: async () => {},
 					appendEntry: () => {},
 					setLabel: () => {},

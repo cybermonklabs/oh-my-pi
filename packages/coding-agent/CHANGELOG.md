@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Added
+
+- Extensions can send a startup message with a confirmed-write receipt that holds the session's first turn until the note is stored; held RPC prompts keep their original ticket and report only their own turn's result.
+
+### Fixed
+
+- Moving SQL-backed sessions keeps startup messages, drafts, subagent transcripts and saved artifacts with the same session.
+- RPC `prompt_result` reports the run its prompt successfully claimed, not an unrelated run that started during prompt setup.
+- RPC queue edits that withdraw a prompt's message report its result as `aborted`.
+- After `abort_and_prompt` responds, a later replacement failure is reported only in its `prompt_result`, without a second response.
+
 ## [18.18.6] - 2026-11-09
 
 ### Added
