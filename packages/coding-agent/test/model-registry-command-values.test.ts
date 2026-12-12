@@ -269,6 +269,46 @@ describe("ModelRegistry command-resolved models.yml values", () => {
 		expect((await registry.resolveModelHeaders(model))?.Authorization).toBe("Bearer fresh-key");
 	});
 
+	test("a failed command during 401 recovery is surfaced as a retryable credential failure", async () => {
+		const tokenFile = path.join(tempDir, "token.txt");
+		const counterFile = path.join(tempDir, "counter.txt");
+		fs.writeFileSync(tokenFile, "stale-key");
+		fs.writeFileSync(counterFile, "");
+		fs.writeFileSync(
+			modelsPath,
+			JSON.stringify({
+				providers: {
+					"custom-proxy": {
+						baseUrl: "https://custom-proxy.example.com/v1",
+						api: "openai-completions",
+						apiKey: `!${trackedTokenCommand(tokenFile, counterFile)}`,
+						models: [{ id: "custom-model", name: "Custom Model" }],
+					},
+				},
+			}),
+		);
+		const registry = new ModelRegistry(authStorage, modelsPath);
+		const model = registry.find("custom-proxy", "custom-model");
+		if (!model) throw new Error("Expected custom model");
+		const context: Context = { systemPrompt: ["s"], messages: [{ role: "user", content: "hi", timestamp: 0 }] };
+		const fetch: FetchImpl = async () => {
+			fs.writeFileSync(tokenFile, "FAIL");
+			return new Response('{"error":{"message":"Token Expired","type":"expired_key","code":"401"}}', {
+				status: 401,
+				headers: { "Content-Type": "application/json" },
+			});
+		};
+		const error = await streamSimple(model, context, { apiKey: registry.turnResolver(model), fetch })
+			.result()
+			.then(
+				() => undefined,
+				(failure: unknown) => failure,
+			);
+		expect(error).toBeInstanceOf(AIError.CredentialUnavailableError);
+		expect((error as Error).message).toContain("apiKey command for provider custom-proxy produced no key");
+		expect(fs.readFileSync(counterFile, "utf8")).toBe("11");
+	});
+
 	test("failed 401 refresh discards the rejected command-backed key", async () => {
 		const tokenFile = path.join(tempDir, "token.txt");
 		const counterFile = path.join(tempDir, "counter.txt");

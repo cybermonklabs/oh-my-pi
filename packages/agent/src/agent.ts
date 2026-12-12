@@ -2241,7 +2241,7 @@ export class Agent {
 			// A credential source that produced no key (a failed key command, stored
 			// credentials that cannot serve now, a transient OAuth refresh failure)
 			// keeps its Transient flag so turn recovery retries it: the key may come
-			// back, and nothing was sent. Only that error marks the message
+			// back, and no request was accepted. Only that error marks the message
 			// `credentialUnavailable`, so the turn stays resumable if the retries run
 			// out. Other thrown errors stay classified by text and are not marked.
 			const credentialUnavailable =

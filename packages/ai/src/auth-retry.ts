@@ -200,7 +200,7 @@ export function preferAuthRetryError(reported: unknown, next: unknown): unknown 
 		: next;
 }
 
-/** Resolve a single retry step, swallowing resolver failures into `undefined`. */
+/** Resolve a retry step; a failed command key remains a retryable turn failure. */
 export async function resolveRetryKey(
 	resolver: ApiKeyResolver,
 	lastChance: boolean,
@@ -214,7 +214,8 @@ export async function resolveRetryKey(
 		const resolved = await resolver({ lastChance: rotateSibling, error, signal, previousKey });
 		onResolved?.(resolved);
 		return resolvedApiKeyBearer(resolved);
-	} catch {
+	} catch (error) {
+		if (error instanceof AIError.CommandKeyUnavailableError && !signal?.aborted) throw error;
 		return undefined;
 	}
 }

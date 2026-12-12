@@ -26,6 +26,7 @@ export interface MirrorProbe {
 	find(registry: ModelRegistry, provider: string, id: string): Promise<string | undefined>;
 	available(registry: ModelRegistry, provider: string, id: string): Promise<boolean>;
 	apiKey(registry: ModelRegistry, provider: string): Promise<string | undefined>;
+	commandRefreshFailure(registry: ModelRegistry, provider: string, id: string, signal?: AbortSignal): Promise<string>;
 	/** `hasConfiguredAuth` of `provider/id` on the mirror: the pre-flight every model switch runs. */
 	hasConfiguredAuth(registry: ModelRegistry, provider: string, id: string): Promise<boolean>;
 	/**
@@ -112,6 +113,21 @@ const probe: MirrorProbe = {
 	available: async (registry, provider, id) =>
 		registry.getAvailable("all").some(model => model.provider === provider && model.id === id),
 	apiKey: (registry, provider) => registry.getApiKeyForProvider(provider),
+	commandRefreshFailure: async (registry, provider, id, signal) => {
+		const model = registry.find(provider, id);
+		if (!model) throw new Error(`mirror has no ${provider}/${id}`);
+		try {
+			await registry.turnResolver(model)({
+				lastChance: false,
+				error: Object.assign(new Error("401 Token Expired"), { status: 401 }),
+				previousKey: "stale-key",
+				signal,
+			});
+			return "no error";
+		} catch (error) {
+			return error instanceof Error ? (error.name === "AbortError" ? "aborted" : error.message) : String(error);
+		}
+	},
 	hasConfiguredAuth: async (registry, provider, id) => {
 		const model = registry.find(provider, id);
 		if (!model) throw new Error(`mirror has no ${provider}/${id}`);

@@ -51,8 +51,8 @@ export class AccountPoolUnavailableError extends MissingApiKeyError {
  * A configured credential source produced no key for this request (for example
  * a key helper failed, or the stored credentials are disabled or refreshing).
  * Unlike {@link MissingApiKeyError} it is transient: the same source may produce
- * a key on retry. Nothing was sent, so an agent turn that ends on it is marked
- * `credentialUnavailable` on its assistant message and a resume can go on with it.
+ * a key on retry. A turn that ends on it is marked `credentialUnavailable` on
+ * its assistant message and a resume can go on with it.
  */
 export class CredentialUnavailableError extends Error {
 	constructor(message: string, options?: ErrorOptions) {
@@ -61,6 +61,9 @@ export class CredentialUnavailableError extends Error {
 		attach(this, create(Flag.Transient));
 	}
 }
+
+/** A command-backed key could not be obtained, including during an auth retry. */
+export class CommandKeyUnavailableError extends CredentialUnavailableError {}
 
 /**
  * Every usable OAuth credential for a provider failed to refresh with a

@@ -1351,16 +1351,16 @@ function streamSimpleRequest<TApi extends Api>(
 				if (signal?.aborted) break;
 				let nextCredentialId: number | undefined;
 				let nextOAuthIdentity: OAuthRequestIdentity | undefined;
-				const nextKey = await resolveNextAuthRetryKey(
-					retryState,
-					apiKeyResolver,
-					failure.error,
-					signal,
-					resolved => {
+				let nextKey: string | undefined;
+				try {
+					nextKey = await resolveNextAuthRetryKey(retryState, apiKeyResolver, failure.error, signal, resolved => {
 						nextCredentialId = typeof resolved === "string" ? undefined : resolved?.credentialId;
 						nextOAuthIdentity = typeof resolved === "string" ? undefined : resolved?.oauthIdentity;
-					},
-				);
+					});
+				} catch (error) {
+					outer.fail(error);
+					return;
+				}
 				if (nextKey === undefined) break;
 				const next = await runAttempt(nextKey, nextCredentialId, nextOAuthIdentity);
 				if (!next) return;

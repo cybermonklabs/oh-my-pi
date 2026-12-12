@@ -1373,9 +1373,9 @@ export interface AssistantMessage {
 	/** Structured machine-readable error classifier; see `utils/error-id.ts` for bit layout and helpers. */
 	errorId?: number;
 	/**
-	 * The turn failed because no credential could give a key when the request was
-	 * made (a thrown `CredentialUnavailableError`): nothing was sent to the
-	 * provider, so a resume can go on with the turn.
+	 * The turn failed because no credential could give a usable key (a thrown
+	 * `CredentialUnavailableError`). No request was accepted, so a resume can
+	 * go on with the turn.
 	 */
 	credentialUnavailable?: true;
 	/**

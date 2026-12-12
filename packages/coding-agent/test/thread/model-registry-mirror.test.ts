@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -223,6 +223,75 @@ describe("worker model registry mirror", () => {
 		await registry.refresh("offline", { refreshCommandCredentials: true });
 		await flushToMirrors();
 		expect(await workerHeader()).toBe("fresh-header");
+	});
+
+	it("reports the owner's command backoff when a worker's 401 refresh fails", async () => {
+		const tokenFile = path.join(dir, "key.txt");
+		fs.writeFileSync(tokenFile, "stale-key");
+		fs.writeFileSync(
+			path.join(dir, "models.yml"),
+			JSON.stringify({
+				providers: {
+					"command-proxy": {
+						baseUrl: "https://command-proxy.example.invalid/v1",
+						api: "openai-completions",
+						apiKey: `!cat ${JSON.stringify(tokenFile)}`,
+						models: [{ id: "command-model", name: "Command Model" }],
+					},
+				},
+			}),
+		);
+		await registry.refresh("offline");
+		await flushToMirrors();
+		expect(await probe.apiKey(registry, "command-proxy")).toBe("stale-key");
+		fs.writeFileSync(tokenFile, "");
+		const message = await probe.commandRefreshFailure(registry, "command-proxy", "command-model");
+		const backoff = Number(/retry-after-ms=(\d+)/.exec(message)?.[1]);
+		expect(backoff).toBeGreaterThan(1_000);
+		expect(backoff).toBeLessThanOrEqual(30_000);
+	});
+
+	it("aborts a worker refresh while the owner backoff query is pending", async () => {
+		const tokenFile = path.join(dir, "abort-key.txt");
+		fs.writeFileSync(tokenFile, "stale-key");
+		fs.writeFileSync(
+			path.join(dir, "models.yml"),
+			JSON.stringify({
+				providers: {
+					"command-proxy": {
+						baseUrl: "https://command-proxy.example.invalid/v1",
+						api: "openai-completions",
+						apiKey: `!cat ${JSON.stringify(tokenFile)}`,
+						models: [{ id: "command-model", name: "Command Model" }],
+					},
+				},
+			}),
+		);
+		await registry.refresh("offline");
+		await flushToMirrors();
+		expect(await probe.apiKey(registry, "command-proxy")).toBe("stale-key");
+		fs.writeFileSync(tokenFile, "");
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<number | undefined>();
+		const held = spyOn(registry, "commandKeyRetryAfterMs").mockImplementation(() => {
+			entered.resolve();
+			return release.promise;
+		});
+		const abort = new AbortController();
+		const result = probe.commandRefreshFailure(registry, "command-proxy", "command-model", abort.signal);
+		// This deadline bounds a real cross-thread cancellation while the owner is deliberately held.
+		const deadline = Promise.withResolvers<string>();
+		const timer = setTimeout(() => deadline.resolve("still waiting"), 2_000);
+		try {
+			await entered.promise;
+			abort.abort();
+			expect(await Promise.race([result, deadline.promise])).toBe("aborted");
+		} finally {
+			clearTimeout(timer);
+			release.resolve(undefined);
+			await result;
+			held.mockRestore();
+		}
 	});
 
 	function mainProviderModels(provider: string): string {

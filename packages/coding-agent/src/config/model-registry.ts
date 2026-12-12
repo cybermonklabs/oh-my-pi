@@ -29,6 +29,7 @@ import { getEnvApiKey } from "@oh-my-pi/pi-ai/env-api-key";
 import {
 	AccountPoolUnavailableError,
 	CredentialUnavailableError,
+	status as errorStatus,
 	OAuthRefreshUnavailableError,
 } from "@oh-my-pi/pi-ai/error";
 import type {
@@ -3947,13 +3948,12 @@ export class ModelRegistry {
 
 	/**
 	 * `resolve` with {@link resolver}'s abort handling: for a provider whose apiKey
-	 * is a `!command`, the initial resolve settles as soon as the request's signal
-	 * aborts instead of waiting on the command. Other providers get `resolve`
-	 * itself. A registry view that builds its own resolvers wraps them with this.
+	 * is a `!command`, resolution settles as soon as the request's signal aborts.
+	 * A registry view that builds its own resolvers wraps them with this.
 	 */
 	settleCommandKeyOnAbort(provider: string, resolve: ApiKeyResolver): ApiKeyResolver {
 		if (!this.hasCommandBackedApiKey(provider)) return resolve;
-		return async ctx => (ctx.error === undefined ? untilAborted(ctx.signal, async () => resolve(ctx)) : resolve(ctx));
+		return async ctx => untilAborted(ctx.signal, async () => resolve(ctx));
 	}
 
 	/**
@@ -3968,9 +3968,9 @@ export class ModelRegistry {
 	}
 
 	/**
-	 * `resolve` as {@link turnResolver} hands it out. An initial resolve that
-	 * finds no key throws a transient {@link CredentialUnavailableError} when the
-	 * key may come back without the user configuring one:
+	 * `resolve` as {@link turnResolver} hands it out. An initial resolve or a
+	 * 401 refresh that finds no command key throws a transient error. An initial
+	 * resolve also reports other sources that may recover without configuration:
 	 * - the provider's apiKey is a `!command` that produced nothing ({@link ApiKeyCommandError});
 	 * - the provider's stored credentials exist but none can serve now, or the store
 	 *   could not tell ({@link #storedCredentialsOutage}), also when the session's OAuth
@@ -3993,13 +3993,14 @@ export class ModelRegistry {
 				}
 				throw error;
 			}
-			if (ctx.error !== undefined || resolvedApiKeyBearer(resolved) !== undefined) return resolved;
-			if (this.retriesFailedCommandKey(provider)) {
+			if (resolvedApiKeyBearer(resolved) !== undefined) return resolved;
+			if ((ctx.error === undefined || errorStatus(ctx.error) === 401) && this.retriesFailedCommandKey(provider)) {
 				throw new ApiKeyCommandError(
 					provider,
-					commandFailureRetryAfterMs(this.#customProviderApiKeys.get(provider)),
+					await untilAborted(ctx.signal, () => this.commandKeyRetryAfterMs(provider)),
 				);
 			}
+			if (ctx.error !== undefined) return resolved;
 			const outage = await this.#storedCredentialsOutage(provider, sessionId, ctx.signal);
 			if (outage !== undefined) {
 				throw new CredentialUnavailableError(
@@ -4010,6 +4011,12 @@ export class ModelRegistry {
 			}
 			return resolved;
 		};
+	}
+
+	/** The remaining command-key failure backoff, read from the owner of the cache. */
+	async commandKeyRetryAfterMs(provider: string): Promise<number | undefined> {
+		if (this.#owner) return this.#owner.commandKeyRetryAfterMs(provider);
+		return commandFailureRetryAfterMs(this.#customProviderApiKeys.get(provider));
 	}
 
 	async #peekApiKeyForProvider(provider: string, options?: AuthPeekOptions): Promise<string | undefined> {
@@ -4456,6 +4463,8 @@ export class ModelRegistry {
 export interface ModelRegistryOwner {
 	/** Drop the owner's cached `!command` results for `provider` (every provider when omitted). */
 	invalidateCommandConfigs(provider?: string): void;
+	/** Read the owner's command-key backoff, which its key resolver maintains. */
+	commandKeyRetryAfterMs(provider: string): Promise<number | undefined>;
 	/** {@link ModelRegistry.refresh} on the owner. */
 	refresh(strategy: ModelRefreshStrategy, options?: ModelRegistryRefreshOptions): Promise<void>;
 	/** {@link ModelRegistry.refreshProvider} on the owner. */
