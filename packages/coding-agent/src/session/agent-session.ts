@@ -16383,7 +16383,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					batch.start,
 					isEmitted,
 				)) {
-					if (options?.forInterrupt && !batch.sent) {
+					// A batch a stopped run parked for its continuation is in no run: no interrupt is needed to take it back.
+					if ((options?.forInterrupt || batch.handedOff) && !batch.sent) {
 						note(queue, "dequeued", message, companions);
 						for (const record of companions) undelivered.add(record);
 						undelivered.add(message);
@@ -20954,7 +20955,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#clearPendingNextTurnMessages();
 		this.#scheduledHiddenNextTurnGeneration = undefined;
 		this.#releaseQueuedInputReservations();
-		this.agent.replaceQueues([], []);
+		this.agent.clearSteeringQueue();
+		this.agent.clearFollowUpQueue();
 		this.#queuedMessageDrainBlocked = false;
 		this.#usagePreflightReadyForNextModelCall = false;
 		await this.#bash.flushPending();

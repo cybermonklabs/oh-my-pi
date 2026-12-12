@@ -40,6 +40,7 @@
 
 ### Fixed
 
+- Replacing a queue from a pending-view snapshot (`replaceQueue`, `replaceQueues`, `moveFollowUpsToSteering`) keeps the input a stopped run parked for its continuation, which no snapshot lists, where it used to delete it so that the input reached neither the provider nor the history. `removePendingQueuedMessages` removes a parked record it names, clearing a queue removes its parked input and releases the queue gate's claim on it, and `peekUndeliveredQueuedBatches` marks a parked batch `handedOff`.
 - Clearing or replacing a queue, including on session reset, removes the priority of partially withdrawn handoff input; new steering and follow-ups keep their normal order. Parked handoff deliveries count as queued until accepted or removed.
 - A provider-native Anthropic compaction whose `thinkingLevel` is `ThinkingLevel.Off` now sends thinking off, as the live turn does, where it thought at the effort the conversation's effort controls left in force
 - `generateHandoffFromContext` and `generateHandoff` send `toolChoice: "none"` with `toolFreeTurn: true` to an Anthropic Messages model, so the adapter sends no `tool_choice` (matching a live turn) unless the request as sent, after `onPayload`, declares a tool the provider runs itself; the tools stay for the cache only, the handoff prompt says no tool runs, the reply's tool calls are dropped, and a reply that ends on a tool call, whether it stopped for the call or ended its turn there, is asked once more with `toolFreeTurn: false` (hard `tool_choice: none`) and the same tools

@@ -624,6 +624,86 @@ it("newSession removes a parked partial follow-up's priority before new steering
 	expect(await afterNewSession(true)).toEqual(control);
 });
 
+describe("a queue edit while a model-return handoff holds parked input", () => {
+	/** A fallback run on Sol whose follow-up A is parked by the return to Opus; `queue` adds input meanwhile. */
+	function parkingSession(queue: (live: AgentSession) => Promise<unknown>[]) {
+		const start = Date.now();
+		clockAt(start);
+		const until = start + MINUTE_MS;
+		rows.registry.suppressSelector(OPUS_ROUTE, until);
+		const queued: Promise<unknown>[] = [];
+		const session = rows.session({
+			model: rows.opus,
+			chains: OPUS_TO_SOL,
+			answer: (model, attempt) => {
+				if (routeOf(model) !== SOL_ROUTE || attempt !== 1) return { content: ["done"] };
+				clockAt(until + 1);
+				queued.push(...queue(session.live));
+				return { content: ["previous task done"], delayMs: 30 };
+			},
+		});
+		session.live.setFollowUpMode("one-at-a-time", false);
+		/** Run `edit` synchronously at the fallback run's end, while A is parked and before the continuation. */
+		const atHandoff = <T>(edit: () => T): { result: () => T | undefined; parked: () => boolean | undefined } => {
+			let result: T | undefined;
+			let parked: boolean | undefined;
+			session.live.agent.subscribe(event => {
+				if (event.type !== "agent_end" || parked !== undefined) return;
+				parked = session.live.agent.hasHandedOffQueuedMessages("followUp");
+				result = edit();
+			});
+			return { result: () => result, parked: () => parked };
+		};
+		return { ...session, queued, atHandoff };
+	}
+
+	const historyText = (live: AgentSession): string =>
+		JSON.stringify(live.sessionManager.buildSessionContext().messages);
+
+	it("taking back the pending follow-up B keeps the parked A, and A and an aside each reach Opus once", async () => {
+		const { live, requests, queued, atHandoff } = parkingSession(live => [
+			live.followUp("PARKED-A"),
+			live.followUp("PENDING-B"),
+			sendSessionUserInput(live, "ASIDE-C", { deliverAs: "aside" }),
+		]);
+		const handoff = atHandoff(() => live.takeQueuedMessage("PENDING-B", "followUp"));
+
+		await settle(turn(live, "ONE-PROMPT"));
+		await Promise.all(queued);
+		await live.waitForIdle();
+
+		expect(handoff.parked()).toBe(true);
+		expect(handoff.result()?.text).toBe("PENDING-B");
+		expect(routesOf(requests)).toEqual([SOL_ROUTE, OPUS_ROUTE]);
+		expect(requests[1]!.run).toBeGreaterThan(requests[0]!.run);
+		expect(occurrences(requestText(requests[1]), "PARKED-A")).toBe(1);
+		expect(occurrences(requestText(requests[1]), "ASIDE-C")).toBe(1);
+		expect(requests.some(request => requestText(request).includes("PENDING-B"))).toBe(false);
+		expect(occurrences(historyText(live), "PARKED-A")).toBe(1);
+		expect(occurrences(historyText(live), "ASIDE-C")).toBe(1);
+		expect(historyText(live)).not.toContain("PENDING-B");
+		expect(live.agent.hasQueuedMessages()).toBe(false);
+	});
+
+	it("withdrawing the parked tagged A by its tag takes it back without an interrupt", async () => {
+		const { live, requests, queued, atHandoff } = parkingSession(live => [
+			sendSessionUserInput(live, "PARKED-A", { tag: "parked-a", deliverAs: "followUp" }),
+		]);
+		const handoff = atHandoff(() => live.withdrawQueued(["parked-a"]));
+
+		await settle(turn(live, "ONE-PROMPT"));
+		await Promise.all(queued);
+		await live.waitForIdle();
+
+		expect(handoff.parked()).toBe(true);
+		expect(handoff.result()?.withdrawn.map(input => input.tag)).toEqual(["parked-a"]);
+		expect(handoff.result()?.taken).toEqual([]);
+		expect(requests.some(request => requestText(request).includes("PARKED-A"))).toBe(false);
+		expect(historyText(live)).not.toContain("PARKED-A");
+		expect(live.agent.hasQueuedMessages()).toBe(false);
+	});
+});
+
 describe("c-boundary: the return loses and repeats no work", () => {
 	it("(2) a steering message, a follow-up and an aside queued during the fallback's tool run each reach the returned model once", async () => {
 		const start = Date.now();
