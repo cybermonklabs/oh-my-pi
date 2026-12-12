@@ -1,6 +1,7 @@
 import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import type { Api, FetchImpl, Model } from "@oh-my-pi/pi-ai";
 import { assertModelCallAllowed } from "@oh-my-pi/pi-ai/model-call-guard";
+import { currentApiKeyReread, rereadApiKeyForSend } from "@oh-my-pi/pi-ai/utils/api-key-reread";
 import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 
 /**
@@ -24,14 +25,27 @@ import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
  * the hold's error (`ModelCallRefusedError`). Any other method (the image
  * tool's GET of an image the generation already made) is no model call and
  * is not held, as `transportFetch` reads only a POST.
+ *
+ * A request whose key comes from an age-limited `!command` (see
+ * `utils/api-key-reread`) reads it again once the gate is open, on every round
+ * a closed gate sends it back to wait, and sends the key read.
  */
 export function pauseHeldFetch(fetchImpl: FetchImpl, model: Model<Api>): FetchImpl {
 	return (input, init) => {
 		const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
 		const method = init?.method ?? (input instanceof Request ? input.method : "GET");
-		return dispatchWhenOpen(agentPauseGate.dispatchHold(signal ?? undefined), signal, () => {
-			if (method === "POST") assertModelCallAllowed(model);
-			return fetchImpl(input, init);
-		});
+		let wire: [string | URL | Request, RequestInit | undefined] = [input, init];
+		return dispatchWhenOpen(
+			agentPauseGate.dispatchHold(signal ?? undefined),
+			signal,
+			() => {
+				if (method === "POST") assertModelCallAllowed(model);
+				return fetchImpl(...wire);
+			},
+			currentApiKeyReread() &&
+				(async () => {
+					wire = await rereadApiKeyForSend(wire[0], init, signal);
+				}),
+		);
 	};
 }

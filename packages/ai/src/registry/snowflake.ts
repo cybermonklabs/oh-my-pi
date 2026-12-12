@@ -1,5 +1,6 @@
 import { $env } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
+import { deriveApiKeyCredential } from "../utils/api-key-reread";
 import type { ProviderTransport } from "./build";
 
 // Catalog rows carry this origin until prepareRequest swaps in the account URL. It must
@@ -123,6 +124,15 @@ export const snowflakeTransport: ProviderTransport = {
 		// Match stream.ts: an empty apiKey falls through to the environment.
 		const credential = parseSnowflakeCredential(options.apiKey?.trim() || $env.SNOWFLAKE_PAT || "");
 		if (!credential) return { model, options };
+		// Requests carry this credential's token: a key read again before a send (a retry included,
+		// `transportFetch`) puts its own token there.
+		deriveApiKeyCredential(key => {
+			try {
+				return parseSnowflakeCredential(key)?.token;
+			} catch {
+				return undefined;
+			}
+		});
 		let baseUrl = model.baseUrl;
 		if (
 			baseUrl === SNOWFLAKE_ACCOUNT_ORIGIN_PLACEHOLDER ||

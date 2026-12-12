@@ -62,6 +62,7 @@ import {
 	sanitizeOpenAIResponsesAssistantHistoryItemsForReplay,
 	stripOpenAIResponsesComputerLinkedReasoningIdsForReplay,
 } from "../utils";
+import { rereadApiKeyInHeaders } from "../utils/api-key-reread";
 import { clearStreamingPartialJson, kStreamingLastParseLen, kStreamingPartialJson } from "../utils/block-symbols";
 import { dispatchWhenOpen } from "../utils/dispatch-hold";
 import { hasVisibleAssistantContent } from "../utils/empty-completion-retry";
@@ -3826,7 +3827,6 @@ interface CodexWebSocketConnectionOptions {
 /** Codex steering and legacy error boundary around the shared physical channel. */
 class CodexWebSocketConnection {
 	#channel: ResponsesWebSocketConnection;
-	#headers: Record<string, string>;
 	#pendingRequests = 0;
 	#steerWaiters: CodexSteerWaiter[] = [];
 	#acceptedSteers = new Set<string>();
@@ -3834,7 +3834,6 @@ class CodexWebSocketConnection {
 	#attachSteerIds?: ReadonlySet<string>;
 
 	constructor(url: string, headers: Record<string, string>, options: CodexWebSocketConnectionOptions) {
-		this.#headers = headers;
 		this.#channel = new ResponsesWebSocketConnection({
 			url,
 			headers,
@@ -3924,11 +3923,11 @@ class CodexWebSocketConnection {
 	}
 
 	matchesAuth(headers: Record<string, string>): boolean {
-		return this.#headers.authorization === headers.authorization;
+		return this.#channel.headers.authorization === headers.authorization;
 	}
 
 	matchesRoutingHint(headers: Record<string, string>): boolean {
-		return this.#headers[OPENAI_HEADERS.ROUTING_HINT] === headers[OPENAI_HEADERS.ROUTING_HINT];
+		return this.#channel.headers[OPENAI_HEADERS.ROUTING_HINT] === headers[OPENAI_HEADERS.ROUTING_HINT];
 	}
 
 	close(reason = "done"): void {
@@ -4083,7 +4082,9 @@ function translateCodexWebSocketError(error: unknown): unknown {
  * `attest` mints the DeviceCheck attestation the handshake carries. It is
  * minted after the hold has answered, on every round a closed gate sends the
  * connect back to wait, because the token is ephemeral and a pause outlasts
- * any one minted before it. `headers` therefore carry none.
+ * any one minted before it. `headers` therefore carry none. An age-limited key
+ * in `headers` is read again at the same point (`rereadApiKeyInHeaders`): they
+ * were built before every wait above, and the socket carries the key read.
  */
 async function getOrCreateCodexWebSocketConnection(
 	state: CodexWebSocketSessionState,
@@ -4174,10 +4175,9 @@ async function getOrCreateCodexWebSocketConnection(
 				return connected;
 			},
 			async () => {
+				const keyed = await rereadApiKeyInHeaders(headerRecord, signal);
 				const attestation = await attest();
-				connectHeaders = attestation
-					? { ...headerRecord, [OPENAI_HEADERS.ATTESTATION]: attestation }
-					: headerRecord;
+				connectHeaders = attestation ? { ...keyed, [OPENAI_HEADERS.ATTESTATION]: attestation } : keyed;
 			},
 		);
 		if (opened) return opened;

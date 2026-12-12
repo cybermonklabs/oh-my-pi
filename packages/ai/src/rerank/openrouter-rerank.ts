@@ -5,6 +5,7 @@ import { type ApiKey, NO_AUTH_SENTINEL, withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import { modelHeaders } from "../images/shared";
 import { mergeHeaders } from "../providers/anthropic-headers";
+import { rereadApiKey } from "../utils/api-key-reread";
 import type { RerankRequest, RerankResult } from "./types";
 
 export interface RerankOptions {
@@ -99,14 +100,17 @@ export async function rerankOpenRouter(
 	const fetchImpl = options.fetch ?? fetch;
 	const response = await withAuth(
 		options.apiKey,
-		async key => {
+		async resolvedKey => {
+			const configuredHeaders = await modelHeaders(model, options.signal);
+			// Read after the header step: a slow header must not age an age-limited key.
+			const key = await rereadApiKey(resolvedKey, options.signal);
 			const attempt = await fetchImpl(`${model.baseUrl.replace(/\/+$/, "")}/rerank`, {
 				method: "POST",
 				// A configured Authorization (any case) replaces the bearer, and a
 				// keyless provider's sentinel is never sent as one.
 				headers: mergeHeaders(
 					key === NO_AUTH_SENTINEL ? undefined : { Authorization: `Bearer ${key}` },
-					await modelHeaders(model, options.signal),
+					configuredHeaders,
 					{ Accept: "application/json", "Content-Type": "application/json" },
 				),
 				body,

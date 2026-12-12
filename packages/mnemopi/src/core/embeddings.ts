@@ -446,8 +446,10 @@ async function embedApiBatch(
 		return await guardModelRequest(model, async () => {
 			// withAuth re-resolves the key on 401 (force-refresh, then sibling
 			// rotation) when `apiKey` is a resolver. The 429 backoff stays inside
-			// the attempt via fetchWithRetry. An empty static key attempts without
-			// an Authorization header (local/proxy setups).
+			// the attempt via fetchWithRetry, and `fetchImpl` reads an age-limited
+			// key again for each of its attempts, after the wait before it. An
+			// empty static key attempts without an Authorization header
+			// (local/proxy setups).
 			const response = await withAuth(apiKey, async key => {
 				// Held before the deadline is armed, like a remote completion; the
 				// send itself is gated by `fetchImpl`, in the same step as the fetch.

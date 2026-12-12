@@ -1,5 +1,6 @@
 import { type ApiKey, type FetchImpl, withAuth } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { rereadApiKey } from "@oh-my-pi/pi-ai/utils/api-key-reread";
 
 import { getDiagnostics } from "./diagnostics";
 import { EXTRACTION_SYSTEM_PROMPT, EXTRACTION_USER_TEMPLATE } from "./prompts";
@@ -74,13 +75,13 @@ export class ExtractionClient {
 			try {
 				// withAuth re-resolves the key on 401/usage-limit (force-refresh,
 				// then sibling rotation) when `apiKey` is a resolver; the 429
-				// backoff loop stays inside the attempt so rate-limit retries
-				// reuse the already-resolved key.
+				// backoff loop stays inside the attempt, and each try reads an
+				// age-limited key again after the backoff before it.
 				const result = await withAuth(this.apiKey, async key => {
 					let rateLimitError: unknown = null;
 					for (let attempt = 0; attempt < 3; attempt += 1) {
 						try {
-							return await this.callApi(model, messages, temperature, maxTokens, key);
+							return await this.callApi(model, messages, temperature, maxTokens, await rereadApiKey(key));
 						} catch (exc) {
 							const flags = AIError.classify(exc);
 							if (AIError.is(flags, AIError.Flag.UsageLimit) || AIError.is(flags, AIError.Flag.Transient)) {

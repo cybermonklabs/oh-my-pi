@@ -11,6 +11,7 @@ import { $env } from "@oh-my-pi/pi-utils";
 import { NO_AUTH_SENTINEL } from "../auth-retry";
 import * as AIError from "../error";
 import type { Api, Model } from "../types";
+import { deriveApiKeyCredential } from "../utils/api-key-reread";
 import { sameOwnFields } from "../utils/same-own-fields";
 import type { ProviderTransport } from "./build";
 
@@ -77,6 +78,9 @@ export const cloudflareAiGatewayTransport: ProviderTransport = {
 	prepareRequest: (model, options) => {
 		const credential = parseCloudflareCredential(options.apiKey ?? $env.CLOUDFLARE_AI_GATEWAY_API_KEY ?? "");
 		if (!credential) return { model, options };
+		// Requests carry this credential's token: a key read again before a send (a retry included,
+		// `transportFetch`) puts its own token there.
+		deriveApiKeyCredential(key => parseCloudflareCredential(key)?.token);
 		const accountId = credential.accountId ?? $env.CLOUDFLARE_ACCOUNT_ID;
 		const gatewayId = credential.gatewayId ?? $env.CLOUDFLARE_GATEWAY_ID;
 		let baseUrl = model.baseUrl;
