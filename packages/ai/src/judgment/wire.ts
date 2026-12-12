@@ -34,6 +34,11 @@ export interface JudgmentWire {
 	 * Throws when the credential cannot address the endpoint (e.g. no account id).
 	 */
 	target(baseUrl: string, model: string, key: string): JudgmentTarget;
+	/**
+	 * The bearer token {@link target} sends for `key` where that is not the key itself (a token inside
+	 * a JSON credential), `undefined` for a key it cannot read; absent when the token is the key.
+	 */
+	credential?: (key: string) => string | undefined;
 	/** Request body for `model`, with optional asset context for dialects that preserve references. */
 	encode(request: JudgmentRequest, model: string, imageAssets?: JudgmentImageAssets): Record<string, unknown>;
 	/** Headers this dialect adds to requests that carry images. */

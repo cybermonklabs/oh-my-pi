@@ -227,6 +227,7 @@ import {
 } from "../utils/block-symbols";
 import { deterministicUuid } from "../utils/deterministic-id";
 import { AssistantMessageEventStream } from "../utils/event-stream";
+import { fetchWithApiKeyReread, rereadApiKeyInHeaders } from "../utils/api-key-reread";
 import { connectProxiedSocket, getProxyForUrl, wrapFetchForProxy } from "../utils/proxy";
 import { createRequestDebugSession, isRequestDebugEnabled, type RequestDebugResponseLog } from "../utils/request-debug";
 import { waitForRetry } from "../utils/retry-wait";
@@ -879,7 +880,9 @@ function readConnectFrameMessage(frame: Uint8Array): Uint8Array {
 function createHttp1RunTransport(options: CursorHttp1RunTransportOptions): CursorRunTransport {
 	const abortController = new AbortController();
 	const signal = options.signal ? AbortSignal.any([options.signal, abortController.signal]) : abortController.signal;
-	const fetchImpl = wrapFetchForProxy(globalThis.fetch, "cursor");
+	// RunSSE and every BidiAppend (run request, heartbeats, tool results) send these headers, some long
+	// after they were built: each send carries the key read right before it.
+	const fetchImpl = fetchWithApiKeyReread(wrapFetchForProxy(globalThis.fetch, "cursor"));
 	const requestId = create(BidiRequestIdSchema, { requestId: options.requestId });
 	const pendingAppends: CursorPendingAppend[] = [];
 	let appendSeqno = 0n;
@@ -1526,7 +1529,10 @@ function streamCursorWithWireMode(
 				}
 				h2Client = client;
 				client.on("error", error => settleH2(mapH2TransportError(error, baseUrl)));
-				runTransport = wrapHttp2RunTransport(client.request(requestHeaders));
+				// The headers were built before the payload hook and the proxy tunnel: the request carries
+				// the key read after the last of those waits, right before `client.request` sends it.
+				const h2Headers = await rereadApiKeyInHeaders(requestHeaders, options?.signal);
+				runTransport = wrapHttp2RunTransport(client.request(h2Headers));
 			} else {
 				runTransport = createHttp1RunTransport({
 					baseUrl,

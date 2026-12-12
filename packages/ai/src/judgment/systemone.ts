@@ -187,6 +187,7 @@ export const workersAiWire: JudgmentWire = {
 		maxTotalBytes: 8 * 1024 * 1024,
 		maxPixels: 16_000_000,
 	},
+	credential: key => parseCloudflareCredential(key)?.token,
 	target(baseUrl, model, key) {
 		const credential = parseCloudflareCredential(key);
 		const accountId = credential?.accountId ?? $env.CLOUDFLARE_ACCOUNT_ID?.trim();

@@ -9,6 +9,7 @@ import {
 	withAuth,
 } from "@oh-my-pi/pi-ai";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
+import { fetchWithApiKeyReread } from "@oh-my-pi/pi-ai/utils/api-key-reread";
 import { fetchWithRetry } from "@oh-my-pi/pi-utils";
 import { type CompleteOptions, callHostLlm, getHostLlmBackend } from "./llm-backends";
 import { envFlag, envInt, envString } from "../util/env";
@@ -335,8 +336,10 @@ export async function callRemoteLlm(
 	const fetchImpl = options.fetch ?? fetch;
 	try {
 		// withAuth re-resolves the key on 401 (force-refresh, then sibling
-		// rotation) when the configured key is a resolver. An empty static key
-		// attempts without an Authorization header (local/proxy setups).
+		// rotation) when the configured key is a resolver; each fetchWithRetry
+		// attempt reads an age-limited key again after the wait before it. An
+		// empty static key attempts without an Authorization header (local/proxy
+		// setups).
 		const response = await withAuth(llmApiKey(), async key => {
 			const headers: Record<string, string> = { "Content-Type": "application/json" };
 			if (key !== "") {
@@ -347,7 +350,7 @@ export async function callRemoteLlm(
 				headers,
 				body,
 				signal: AbortSignal.timeout(60000),
-				fetch: fetchImpl,
+				fetch: fetchWithApiKeyReread(fetchImpl),
 			});
 			if (res.status === 401) {
 				throw new ProviderHttpError("mnemopi remote LLM request unauthorized (401)", 401, { headers: res.headers });

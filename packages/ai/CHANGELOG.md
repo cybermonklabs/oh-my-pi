@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `ResolvedApiKey.reread` and the `rereadable` and `refresh` options of `KeysApi.setResolver`: a key whose source ages is read again before each send, retries included, and read from its source again after a 401
+
 ## [18.18.4] - 2026-11-09
 
 ### Added

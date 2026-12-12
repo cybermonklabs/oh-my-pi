@@ -21,6 +21,7 @@ import {
 	parseAzureDeploymentNameMap,
 	resolveOpenAIRequestSetup,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { fetchWithApiKeyReread, rereadApiKey } from "@oh-my-pi/pi-ai/utils/api-key-reread";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { isBedrockOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
@@ -277,7 +278,11 @@ export async function requestCompactionV2Streaming(
 		codexAccessPrograms?: boolean;
 	},
 ): Promise<CompactionV2Response> {
-	let fetchImpl: FetchImpl = options?.fetch ?? globalThis.fetch;
+	// Each send reads an age-limited key right before it goes out, and each copy of the key in its
+	// headers (`model.headers` included) carries the key read: neither a retry after its backoff nor the
+	// Codex transport's SSE request after its own waits (attestation) sends an aged key. The Codex socket
+	// handshake reads it in `connect()`, and the Bedrock route's transport fetch reads it too.
+	let fetchImpl: FetchImpl = fetchWithApiKeyReread(options?.fetch ?? globalThis.fetch);
 	if (isBedrockOpenAIUrl(model.baseUrl)) {
 		({
 			model,
@@ -390,9 +395,12 @@ async function attemptCompactionV2Streaming(
 		return collectCompactionV2Events(eventStream, request);
 	}
 
+	// Read after the waits before this send (the backoff before a retry): the headers built from the key
+	// (an account id, a token parsed from a JSON key) follow the key read.
+	const attemptKey = await rereadApiKey(apiKey, signal);
 	const response = await fetchImpl(endpoint, {
 		method: "POST",
-		headers: buildCompactionV2Headers(model, apiKey, request, options.codexMetadata),
+		headers: buildCompactionV2Headers(model, attemptKey, request, options.codexMetadata),
 		body: stringifyJson(body),
 		signal,
 	});

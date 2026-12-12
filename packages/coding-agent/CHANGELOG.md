@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `apiKeyMaxAgeSeconds` to `models.yml` providers: a `!command` API key runs again once its output reaches that age, so a short-lived token is not sent after it expires
+
 ## [18.18.6] - 2026-11-09
 
 ### Added

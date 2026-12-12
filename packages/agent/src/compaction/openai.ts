@@ -50,6 +50,7 @@ import {
 	stripOpenAIResponsesOutputOnlyStatusesForReplay,
 	truncateResponseItemId,
 } from "@oh-my-pi/pi-ai/utils";
+import { fetchWithApiKeyReread, rereadApiKeyInHeaders } from "@oh-my-pi/pi-ai/utils/api-key-reread";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { isBedrockOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
 import {
@@ -889,7 +890,10 @@ export async function requestOpenAiRemoteCompaction(
 		rewriteOutputs?: boolean;
 	},
 ): Promise<OpenAiRemoteCompactionResponse> {
-	let fetchImpl: FetchImpl = opts?.fetch ?? fetch;
+	// The send reads an age-limited key right before it goes out, after the Codex steps below (a module
+	// load, the attestation), and each copy of the key in its headers (`model.headers` included) carries
+	// the key read. The Bedrock route's transport fetch reads it too.
+	let fetchImpl: FetchImpl = fetchWithApiKeyReread(opts?.fetch ?? fetch);
 	if (isBedrockOpenAIUrl(model.baseUrl)) {
 		({ model, apiKey, fetch: fetchImpl } = await prepareBedrockCompactionRequest(model, apiKey, opts?.fetch, signal));
 	}
@@ -1070,8 +1074,10 @@ export async function requestOpenAiRemoteCompaction(
  *
  * On chat-completions endpoints the model's request headers are resolved for
  * each call, its wire id is sent (llama.cpp requires it), and `opts.apiKey` is
- * forwarded as `Authorization: Bearer`. Custom summarizers receive no model
- * credentials. `opts.onPayload` can inspect or replace either request body.
+ * forwarded as `Authorization: Bearer`, read again after the last wait before
+ * the send (the header step, `opts.onPayload`; see `rereadApiKeyInHeaders`).
+ * Custom summarizers receive no model credentials. `opts.onPayload` can
+ * inspect or replace either request body.
  * Callers wrap this in `withAuth` so 401s force-refresh through the standard
  * credential rotation policy.
  */
@@ -1123,9 +1129,12 @@ export async function requestRemoteCompaction(
 	const replacement = await opts?.onPayload?.(body, opts.model, signal);
 	if (replacement !== undefined) body = replacement;
 
+	// Read after the last wait before the send (the header step, the payload hook): each copy of the
+	// key in the headers, a configured `authHeader` bearer included, carries the key read now.
+	const sendHeaders = isChatCompletions ? await rereadApiKeyInHeaders(headers, signal) : headers;
 	const response = await (opts?.fetch ?? fetch)(endpoint, {
 		method: "POST",
-		headers,
+		headers: sendHeaders,
 		body: stringifyJson(body),
 		signal: ptree.combineSignals(signal, opts?.timeoutMs ?? REMOTE_COMPACTION_TIMEOUT_MS),
 	});

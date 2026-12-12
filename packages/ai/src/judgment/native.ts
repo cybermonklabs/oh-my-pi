@@ -30,6 +30,7 @@ import { validateImageInput } from "../images/shared";
 import { withInferenceUserAgent } from "../providers/inference-headers";
 import { redactSensitiveInObject } from "../providers/transform-messages";
 import type { ImageContent, Model, Usage } from "../types";
+import { deriveApiKeyCredential, fetchWithApiKeyReread } from "../utils/api-key-reread";
 import { getRetryAfterMsFromHeaders } from "../utils/retry-after";
 import { openaiDecisionsWire } from "./openai-decisions";
 import { openrouterDecisionsWire, referencedImageAssets, typesafeWire, workersAiWire } from "./systemone";
@@ -346,7 +347,9 @@ export class NativeJudge implements Judge {
 		this.baseUrl = (options.baseUrl ?? typesafeBaseUrl()).replace(/\/+$/, "");
 		this.model = options.model ?? typesafeModel();
 		this.#headers = options.headers;
-		this.#fetch = options.fetch ?? fetch;
+		// Each send, every retry included, reads an age-limited key right before it goes out, and each
+		// copy of the key in its headers (`headers`, resolved with the judge, included) carries the key read.
+		this.#fetch = fetchWithApiKeyReread(options.fetch ?? fetch);
 		this.#timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 		if (options.maxQuestions !== undefined && !(Number.isInteger(options.maxQuestions) && options.maxQuestions > 0)) {
 			throw new RangeError(`NativeJudge maxQuestions must be a positive integer, got ${options.maxQuestions}`);
@@ -517,6 +520,8 @@ export class NativeJudge implements Judge {
 			Accept: "application/json",
 			"Content-Type": "application/json",
 		};
+		// The key `#fetch` reads again before a send puts its own token where this wire's token differs from the key.
+		if (this.#wire.credential) deriveApiKeyCredential(this.#wire.credential);
 		for (let attempt = 0; ; attempt++) {
 			signal?.throwIfAborted();
 			const timeout = AbortSignal.timeout(this.#timeoutMs);
