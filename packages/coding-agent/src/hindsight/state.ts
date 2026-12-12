@@ -60,7 +60,7 @@ import {
 	type UnfinishedRetain,
 	unfinishedRetainOf,
 } from "./retain-entry";
-import { type AppendExtractOptions, countUserTurns, extractMessages } from "./transcript";
+import { type AppendExtractOptions, countUserTurns, extractMessages, windowEntityFiles } from "./transcript";
 import { type DrainResult, HindsightOutbox, type RetainInput } from "./outbox";
 
 /** `notice` source of Hindsight recall/retain failures; print mode writes these to stderr. */
@@ -106,6 +106,12 @@ const FINAL_OPERATION_STATES: Record<string, "completed" | "lost"> = {
 	not_found: "lost",
 };
 const NO_PATTERNS: readonly string[] = [];
+/**
+ * The most files one append write names as entities. Hindsight links each pair of a write's entities on
+ * every fact of the write, so the pairs grow with the square of this; a file left out is still named in
+ * its action turn's text.
+ */
+const MAX_FILE_ENTITIES = 20;
 const MENTAL_MODEL_LOAD_TIMED_OUT = Symbol("mental-model-load-timed-out");
 
 interface RecallOutcome {
@@ -905,7 +911,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 					state.lastOperationId,
 					text,
 				);
-				const files = [...new Set(window.flatMap(record => record.files))];
+				const files = windowEntityFiles(window, MAX_FILE_ENTITIES);
 				const entities: RetainEntity[] = [
 					...this.#keyEntities(metadata),
 					...files.map(file => ({ text: file, type: "file" })),

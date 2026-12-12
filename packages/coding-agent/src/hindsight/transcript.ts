@@ -155,6 +155,12 @@ export function cutExcludedText(text: string, patterns: readonly string[]): stri
 	return rest.trim();
 }
 
+/** A file one tool call touched: `changed` when the call wrote or edited it, else it only read it. */
+export interface FileTouch {
+	file: string;
+	changed: boolean;
+}
+
 /** One `message` entry as the append mode reads it. */
 export interface AppendEntryRecord {
 	entryId: string;
@@ -164,8 +170,31 @@ export interface AppendEntryRecord {
 	userTurn: boolean;
 	/** Its turns after the cut: a user's text, or an assistant's text and one `action` turn per tool call; may be empty. */
 	messages: HindsightMessage[];
-	/** The files its tool calls changed (from their results) or read, relative to the working directory. */
-	files: string[];
+	/** Each file its tool calls changed (from their results) or read, relative to the working directory, in call order. */
+	touches: FileTouch[];
+}
+
+/**
+ * At most `max` of the files that `records`' tool calls touched: those they changed, in the order
+ * first changed, then those they only read, the most read first and ties by first read.
+ */
+export function windowEntityFiles(records: readonly AppendEntryRecord[], max: number): string[] {
+	const changed = new Set<string>();
+	const reads = new Map<string, { count: number; first: number }>();
+	for (const touch of records.flatMap(record => record.touches)) {
+		if (touch.changed) {
+			changed.add(touch.file);
+			continue;
+		}
+		const read = reads.get(touch.file);
+		if (read) read.count++;
+		else reads.set(touch.file, { count: 1, first: reads.size });
+	}
+	const onlyRead = [...reads]
+		.filter(([file]) => !changed.has(file))
+		.sort(([, a], [, b]) => b.count - a.count || a.first - b.first)
+		.map(([file]) => file);
+	return [...changed, ...onlyRead].slice(0, max);
 }
 
 export interface AppendExtractOptions {
@@ -179,6 +208,8 @@ export interface AppendExtractOptions {
 
 /** Tools that search: their action names the pattern and the path, never a match. */
 const SEARCH_TOOLS: Record<string, true> = { grep: true, glob: true, find: true, ast_grep: true };
+/** Tools whose result names the files the call changed; every other tool's files were only read. */
+const CHANGING_TOOLS: Record<string, true> = { write: true, edit: true, ast_edit: true };
 /** Argument fields that name an unknown tool's target, first match wins. */
 const TARGET_FIELDS = ["file_path", "path", "notebook_path", "url", "name", "id"];
 const MAX_TARGET_CHARS = 100;
@@ -218,20 +249,21 @@ export function extractAppendRecords(
 				index,
 				userTurn: hasSubstantiveContent(text),
 				messages: hasSubstantiveContent(content) ? [{ role: "user", content, timestamp: entry.timestamp }] : [],
-				files: [],
+				touches: [],
 			});
 		} else if (msg.role === "assistant") {
 			const messages: HindsightMessage[] = [];
-			const files: string[] = [];
+			const touches: FileTouch[] = [];
 			const content = cutExcludedText(extractAssistantText(msg), options.excludePatterns);
 			if (hasSubstantiveContent(content)) messages.push({ role: "assistant", content, timestamp: entry.timestamp });
 			for (const block of msg.content) {
 				if (block.type !== "toolCall") continue;
 				const action = describeToolCall(block, results.get(block.id), options);
 				messages.push({ role: "action", content: action.text, timestamp: entry.timestamp });
-				files.push(...action.files);
+				const changed = CHANGING_TOOLS[block.name] === true;
+				touches.push(...action.files.map(file => ({ file, changed })));
 			}
-			records.push({ entryId: entry.id, index, userTurn: false, messages, files });
+			records.push({ entryId: entry.id, index, userTurn: false, messages, touches });
 		}
 	}
 	return records;

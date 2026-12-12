@@ -15,6 +15,7 @@
 - Fixed Hindsight `retainMode: append` naming on each write every file the session had touched; each write now names the `retainEntityKeys` values and the files of its own window only
 - Fixed Hindsight `retainMode: append` sending replace after replace in one run while the bank answers 409; a run now stops after a 409, and the next retain sends the replace
 - Fixed Hindsight `retainMode: append` sending a `bash` command whole in its action turn; the turn names at most its first 100 characters, as it does for every other target
+- Fixed Hindsight `retainMode: append` naming every file a long run touched as an entity; a write names at most 20 files of its own window, those it changed first, then those it read most
 
 ## [18.18.6] - 2026-11-09
 

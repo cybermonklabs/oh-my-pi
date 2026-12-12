@@ -1959,6 +1959,52 @@ describe("Hindsight append retain: actions, metadata and cut texts", () => {
 		expect(sortEntities(childWrite?.entities)).toEqual(sortEntities([issue, file("src/c.ts")]));
 	});
 
+	it("a write names at most 20 files: the changed ones in the order first changed, then the read ones, the most read first", async () => {
+		const dir = tempDir();
+		await initGitRepo(dir);
+		const bank = new FakeBank();
+		const omp = new Process(newSession(dir), bank, actionsConfig());
+		const read = (n: number, i: number): ToolStep => ({
+			id: `call-read-${n}-${i}`,
+			name: "read",
+			args: { path: `src/r${String(n).padStart(2, "0")}.ts` },
+			resultText: "contents",
+		});
+		const edit = (name: string): ToolStep => ({
+			id: `call-edit-${name}`,
+			name: "edit",
+			args: { input: `[src/${name}.ts#ABCD]\nPUT 1-1:\n+export const x = 1;\n` },
+			resultText: "ok",
+			details: { path: path.join(dir.path(), `src/${name}.ts`), diff: "+export const x = 1;\n" },
+		});
+		const range = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => from + i);
+		appendToolTurn(omp, "change three files and read thirty", "Done.", [
+			...range(1, 16).map(n => read(n, 0)),
+			edit("c1"),
+			read(17, 0),
+			read(17, 1),
+			edit("c2"),
+			...range(18, 30).map(n => read(n, 0)),
+			read(17, 2),
+			read(17, 3),
+			read(17, 4),
+			edit("c3"),
+		]);
+		await omp.endTurn();
+		await omp.exit();
+
+		const named = (bank.requests[0]?.entities ?? []).map(entity => entity.text);
+		expect(named).toEqual([
+			"ACME-1",
+			"src/c1.ts",
+			"src/c2.ts",
+			"src/c3.ts",
+			"src/r17.ts",
+			...range(1, 16).map(n => `src/r${String(n).padStart(2, "0")}.ts`),
+		]);
+		expect(actionTexts(bank.requests[0]?.content ?? "")).toContain("read src/r30.ts");
+	});
+
 	it("a command line that matches a cut entry is in no request, and the rest of the action turn is", async () => {
 		const dir = tempDir();
 		await initGitRepo(dir);
