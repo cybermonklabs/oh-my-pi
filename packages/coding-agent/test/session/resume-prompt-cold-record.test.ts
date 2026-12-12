@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
+import type { Model } from "@oh-my-pi/pi-ai";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type {
 	CredentialDisabledEvent,
@@ -12,7 +14,11 @@ import { persistRecall, recallReducer, recallStateReader } from "@oh-my-pi/pi-co
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { readRpcPromptState } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import * as promptBuilder from "@oh-my-pi/pi-coding-agent/system-prompt";
-import { systemPromptDigest } from "@oh-my-pi/pi-coding-agent/session/append-only-system-prompt";
+import {
+	AppendOnlySystemPrompt,
+	SYSTEM_PROMPT_CUSTOM_TYPE,
+	systemPromptDigest,
+} from "@oh-my-pi/pi-coding-agent/session/append-only-system-prompt";
 import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
@@ -115,6 +121,19 @@ function appendStoredPrompt(manager: SessionManager, label: string) {
 		operatorDigest: "another-build",
 	});
 	return { id, digest, blocks: new WeakRef(blocks) };
+}
+
+/** Records an append-only prompt, keeping only a weak reference to the stored entry's own blocks. */
+function appendOnlyStoredPrompt(prompt: AppendOnlySystemPrompt, manager: SessionManager, model: Model) {
+	const blocks = [`append-only prompt ${BODY}`];
+	prompt.record(model, blocks, blocks);
+	const entry = manager
+		.getBranchFromCut()
+		.findLast(item => item.type === "custom" && item.customType === SYSTEM_PROMPT_CUSTOM_TYPE);
+	if (!entry || entry.type !== "custom" || !isRecord(entry.data) || !Array.isArray(entry.data.blocks)) {
+		throw new Error("Expected the recorded append-only prompt blocks");
+	}
+	return { id: entry.id, blocks: new WeakRef(entry.data.blocks) };
 }
 
 /** Read the resume record's prompt through the live reducer cache, keeping only a weak reference to its blocks. */
@@ -788,6 +807,63 @@ describe("prompt records after a resume-record partial open", () => {
 		expect(outcomes[0]).toEqual(outcomes[1]!);
 	}, 120_000);
 });
+
+for (const backend of MEMORY_STORES.filter(store => store.kind !== "redis" && store.kind !== "mysql")) {
+	for (const loaded of [false, true]) {
+		it.skipIf(backend.kind !== "file" && backend.kind !== "sqlite" && !backend.url && !requireAllStores)(
+			`${backend.kind} (loaded=${loaded}): releases a warmed append-only prompt scan when only prune checks follow a compaction`,
+			async () => {
+				using dir = TempDir.createSync("@omp-append-only-prompt-cold-");
+				const fixture = await seedPrompt(dir, false);
+				const store = await memoryWindowStore(backend.kind, backend.url);
+				try {
+					await installMemoryTranscript(store, await Bun.file(fixture.file).bytes());
+					const manager = await SessionManager.open(store.target, undefined, store.storage, {
+						suppressBreadcrumb: true,
+					});
+					try {
+						if (loaded) await manager.loadHistory();
+						expect(manager.isHistoryLoaded()).toBe(loaded);
+						const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+						if (!model) throw new Error("Expected the bundled anthropic/claude-sonnet-4-5");
+						const prompt = new AppendOnlySystemPrompt(manager);
+						const stored = appendOnlyStoredPrompt(prompt, manager, model);
+						expect(prompt.leading(model)).toEqual([`append-only prompt ${BODY}`]);
+						const branch = loaded ? manager.getBranchView() : undefined;
+						const reads = manager.coldStoreStats().materializations;
+						// After leaving the append-only model, prunes read only the epoch and prompt membership.
+						expect(prompt.epoch).toBe(fixture.compaction);
+						expect(prompt.keepsPrompt()).toBe(true);
+						expect(manager.isHistoryLoaded()).toBe(loaded);
+						expect(manager.coldStoreStats().materializations).toBe(reads);
+						manager.appendMessage(assistant("answer before the compaction", "anthropic"));
+						const keep = manager.appendMessage(user("keep the newest request"));
+						const compaction = manager.appendCompaction("summary after switching models", undefined, keep, 1000);
+						manager.appendMessage(assistant("answer after the compaction", "anthropic"));
+						// Rebuilding the context applies the new cut and makes the earlier prompt record cold.
+						manager.buildSessionContext();
+						await manager.flush();
+						if (branch !== undefined) expect(manager.getBranchView()).toBe(branch);
+						expect(isColdEntry(manager.getEntry(stored.id)!)).toBe(true);
+						expect(prompt.epoch).toBe(compaction);
+						expect(prompt.keepsPrompt()).toBe(false);
+						expect(await collected(stored.blocks, COLLECT_DEADLINE_MS)).toBe(true);
+						// Keep the scan owner live until collection has settled.
+						expect(prompt.epoch).toBe(compaction);
+						expect(manager.isHistoryLoaded()).toBe(loaded);
+						expect(manager.coldStoreStats().materializations).toBe(reads);
+						expect(prompt.leading(model)).toBeUndefined();
+					} finally {
+						await manager.close();
+					}
+				} finally {
+					await store.close();
+				}
+			},
+			60_000,
+		);
+	}
+}
 
 for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "sqlite" || kind === "postgres")) {
 	it.skipIf(backend.kind !== "sqlite" && !backend.url && !requireAllStores)(

@@ -133,6 +133,10 @@ export class AppendOnlySystemPrompt {
 				scan.keyed = typeof promptRecord(entry)?.modelKey === "string";
 			}
 		}
+		if (this.#scan && (this.#scan.branch !== branch || this.#scan.epoch !== scan.epoch)) {
+			// Release obsolete prompt blocks even when only epoch checks run on another model.
+			this.#scan = undefined;
+		}
 		return scan;
 	}
 
