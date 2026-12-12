@@ -509,6 +509,48 @@ describe("AgentSession entry patch persistence", () => {
 		});
 	});
 
+	// Every reader skips a record whose data fails its check, valid patches included. `NaN` is a TypeScript
+	// `number`, but the record's line holds it as `null`: written, the live session would show the warning beside
+	// it, and a resume would lose that warning too.
+	it("rejects patches whose record its line cannot hold, before changing the file or any entry", async () => {
+		const { dir, manager } = await persistedManager(SHORT_HISTORY);
+		const firstKept = manager.getEntries().at(-1);
+		if (!firstKept) throw new Error("Expected the history's entries");
+		const compactionId = manager.appendCompaction("summary", undefined, firstKept.id, 100);
+		await manager.flush();
+		const file = sessionFileOf(manager);
+		const fileBefore = await Bun.file(file).text();
+		const entriesBefore = JSON.stringify(manager.getEntries());
+		const warning = "Compaction freed too little context";
+
+		await expect(
+			manager.patchEntries([
+				{ entryId: compactionId, entry: { warning } },
+				{ entryId: compactionId, entry: { tokensAfter: Number.NaN } },
+			]),
+		).rejects.toThrow("Entry patch holds a value its session line cannot hold");
+		await manager.flush();
+		expect({
+			fileUnchanged: (await Bun.file(file).text()) === fileBefore,
+			entriesUnchanged: JSON.stringify(manager.getEntries()) === entriesBefore,
+		}).toEqual({ fileUnchanged: true, entriesUnchanged: true });
+
+		// Control: the valid patch alone lands, live and on resume.
+		await manager.patchEntries([{ entryId: compactionId, entry: { warning } }]);
+		const resumed = await SessionManager.open(file, dir);
+		try {
+			expect({
+				live: compactionStamp({ entries: manager.getEntries() }),
+				resumed: compactionStamp({ entries: resumed.getEntries() }),
+			}).toEqual({
+				live: { warning, tokensAfter: undefined },
+				resumed: { warning, tokensAfter: undefined },
+			});
+		} finally {
+			await resumed.close();
+		}
+	});
+
 	it("loads a session past a malformed entry patch record and still applies the valid ones", async () => {
 		const { dir, manager } = await persistedManager(SHORT_HISTORY);
 		const errorId = manager.appendMessage(
