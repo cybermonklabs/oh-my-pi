@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { clearLinterClientCache, getLinterClient } from "../../src/lsp/clients";
+import { acquireLinterClient, clearLinterClientCache } from "../../src/lsp/clients";
 import { BiomeClient } from "../../src/lsp/clients/biome-client";
 import * as biomeProcess from "../../src/lsp/clients/biome-process";
 import { getServersForFile, loadConfig } from "../../src/lsp/config";
@@ -110,8 +110,12 @@ describe("Biome applicable project and source policy", () => {
 		await Bun.write(target, "export const value = 1;\n");
 		await Bun.write(external, "export const value = 1;\n");
 		const cwdOf = async (file: string) => {
-			const client = await getLinterClient("biome", config(), session, file);
-			await client.lint(file);
+			const lease = await acquireLinterClient("biome", config(), session, file);
+			try {
+				await lease.client.lint(file);
+			} finally {
+				lease.release();
+			}
 		};
 		const seen: string[] = [];
 		vi.spyOn(biomeProcess, "runBiome").mockImplementation(async (_args, cwd) => {
@@ -126,7 +130,7 @@ describe("Biome applicable project and source policy", () => {
 			expect(seen).toEqual([session, nested, outside]);
 			const unsupported = path.join(root, "loose.ts");
 			await Bun.write(unsupported, "export const value = 1;\n");
-			await expect(getLinterClient("biome", config(), session, unsupported)).rejects.toThrow(
+			await expect(acquireLinterClient("biome", config(), session, unsupported)).rejects.toThrow(
 				/applicable Biome project/,
 			);
 			expect(seen).toHaveLength(3);
@@ -150,24 +154,28 @@ describe("Biome applicable project and source policy", () => {
 		const selected = config(name);
 		const inSession = path.join(session, "target.ts");
 		try {
-			const allowed = await getLinterClient("biome", selected, session, inSession);
+			const allowed = await acquireLinterClient("biome", selected, session, inSession);
 			const run = vi.spyOn(biomeProcess, "runBiome").mockResolvedValue({
 				stdout: '{"diagnostics":[]}',
 				stderr: "",
 				exitCode: 0,
 				ok: true,
 			});
-			await allowed.lint(inSession);
+			try {
+				await allowed.client.lint(inSession);
+			} finally {
+				allowed.release();
+			}
 			expect(run.mock.calls[0]?.[2]).toContain(path.join(session, "node_modules", ".bin", name));
 			await expect(
-				getLinterClient("biome", selected, session, inSession, {
+				acquireLinterClient("biome", selected, session, inSession, {
 					projectConfig: true,
 					localBinaries: false,
 				}),
 			).rejects.toThrow(/executable not found/);
-			await expect(getLinterClient("biome", selected, session, path.join(external, "target.ts"))).rejects.toThrow(
-				/executable not found/,
-			);
+			await expect(
+				acquireLinterClient("biome", selected, session, path.join(external, "target.ts")),
+			).rejects.toThrow(/executable not found/);
 			expect(run).toHaveBeenCalledTimes(1);
 		} finally {
 			await clearLinterClientCache(session);
@@ -202,8 +210,14 @@ console.log(JSON.stringify({diagnostics:[{message: marker, severity:"warning",
 				syntax === "separate"
 					? ["lsp-proxy", "--config-path", "override.json"]
 					: ["lsp-proxy", "--config-path=override.json"];
-			const client = await getLinterClient("biome", selected, root, target);
-			expect((await client.lint(target)).map(diagnostic => diagnostic.message)).toEqual(["configured project rule"]);
+			const lease = await acquireLinterClient("biome", selected, root, target);
+			try {
+				expect((await lease.client.lint(target)).map(diagnostic => diagnostic.message)).toEqual([
+					"configured project rule",
+				]);
+			} finally {
+				lease.release();
+			}
 		},
 	);
 

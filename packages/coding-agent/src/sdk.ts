@@ -5828,6 +5828,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			names: () => {
 				if (!advisorAvailableToolNames) {
 					const probeSession = createAdvisorToolSession();
+					// This metadata-only session has no owner to release tool registrations.
+					probeSession.registerSessionChangeCallback = undefined;
 					advisorAvailableToolNames = advisorBuiltinNames.filter(name => buildAdvisorTool(name, probeSession));
 				}
 				return advisorAvailableToolNames;

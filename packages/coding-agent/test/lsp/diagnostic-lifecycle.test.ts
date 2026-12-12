@@ -8,7 +8,7 @@ import * as biomeProcess from "../../src/lsp/clients/biome-process";
 import { nextBiomeRequest, scheduleBiomeScan } from "../../src/lsp/clients/biome-scheduler";
 import * as lspClient from "../../src/lsp/client";
 import * as lspConfig from "../../src/lsp/config";
-import { DeferredDiagnostics } from "../../src/lsp/deferred-diagnostics";
+import { DeferredDiagnostics, disposeDeferredDiagnostics } from "../../src/lsp/deferred-diagnostics";
 import { getDiagnosticsForFile } from "../../src/lsp/diagnostics";
 import * as lspDiagnostics from "../../src/lsp/diagnostics";
 import { getDiagnosticsLedger } from "../../src/lsp/diagnostics-ledger";
@@ -444,6 +444,42 @@ describe("incomplete diagnostic outcomes", () => {
 });
 
 describe("shared diagnostic ownership and freshness", () => {
+	test("real disposal removes the shared session-change registration once, but a reset preserves it", () => {
+		const { session, queued, disposers } = sessionFixture();
+		const changes = new Set<() => void>();
+		const remove = vi.fn((callback: () => void) => changes.delete(callback));
+		session.registerSessionChangeCallback = callback => {
+			changes.add(callback);
+			return () => {
+				remove(callback);
+			};
+		};
+		const coordinator = new DeferredDiagnostics(session);
+		new DeferredDiagnostics(session);
+		expect(changes.size).toBe(1);
+		const previous = coordinator.begin("before-reset.ts");
+		for (const change of changes) change();
+		expect(previous.signal.aborted).toBe(true);
+		expect(remove).not.toHaveBeenCalled();
+		expect(changes.size).toBe(1);
+		const current = coordinator.begin("after-reset.ts");
+		current.onDeferredDiagnostics({ messages: ["current finding"], summary: "1 error(s)", errored: true });
+		expect(queued.map(entry => entry.messages)).toEqual([["current finding"]]);
+		expect(queued[0]!.isStale()).toBe(false);
+		const pending = coordinator.begin("pending.ts");
+		for (const dispose of disposers) {
+			dispose();
+			dispose();
+		}
+		disposeDeferredDiagnostics(session);
+		expect(remove).toHaveBeenCalledTimes(1);
+		expect(changes.size).toBe(0);
+		expect(pending.signal.aborted).toBe(true);
+		pending.onDeferredDiagnostics({ messages: ["retired finding"], summary: "1 error(s)", errored: true });
+		expect(queued).toHaveLength(1);
+		expect(queued[0]!.isStale()).toBe(true);
+	});
+
 	test("cross-tool supersession rejects stale results before they can suppress the latest finding", () => {
 		const { session, queued } = sessionFixture();
 		const target = path.join(cwd, "shared.ts");

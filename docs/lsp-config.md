@@ -33,6 +33,14 @@ Outside projects use `$PATH` only. An explicitly configured executable path rema
 Configured CLI arguments are retained, except the built-in `lsp-proxy` mode.
 Relative `--config-path` values resolve from the session directory.
 
+The custom-linter cache retains at most 128 reusable adapters.
+Each request holds a lease through its actual completion, including abort cleanup.
+Capacity eviction and factory replacement retire busy adapters without cancelling their requests; disposal waits for their last lease.
+Retired adapters remain owned until disposal settles.
+An explicit workspace reload instead disposes all adapters owned by that session directory immediately and joins cleanup already in progress, including retired adapters.
+If any disposal fails, reload still joins every matching cleanup before reporting the failure.
+The retention bound is not a limit on active requests and does not guarantee a native-memory bound.
+
 All automatic and explicit Biome diagnostic requests share one native scan slot within an OMP process.
 Worker-thread subagents route their requests to the main thread's scheduler and share that slot.
 Pending requests for the same target state share an attempt, but each consumer can cancel independently.
@@ -43,6 +51,8 @@ When an active scan loses its last consumer, OMP cancels its native descendants 
 Tool aborts and deadlines also own work deferred after a mutation returns.
 Session changes, disposal, RPC disconnect and handled process shutdown cancel owned work.
 The supported cleanup budget is five seconds. Unobserved cleanup remains incomplete and prevents another native scan.
+Deferred edit/write diagnostics keep their session-change callback while the tool session is live, including across generation resets.
+Disposing the tool session removes that callback. Releasing an advisor's edit/write slate does the same; the metadata-only advisor tool-name probe registers none.
 
 On RPC stdin EOF, OMP cancels and joins the session's current native Biome requests without invalidating their diagnostic reports.
 A diagnostic outcome that settles before final session disposal keeps successful servers' findings and Biome's cancellation reason; requests started after that cancellation use a fresh request signal.

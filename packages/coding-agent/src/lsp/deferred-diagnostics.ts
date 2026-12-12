@@ -11,6 +11,7 @@ interface DeferredState {
 	superseded: Map<string, number>;
 	disposed: boolean;
 	generation: number;
+	removeSessionChangeCallback?: () => void;
 }
 
 // Edit and Write share ownership, including requests still in their inline window.
@@ -28,6 +29,8 @@ export function disposeDeferredDiagnostics(session: ToolSession): void {
 	const state = states.get(session);
 	if (!state || state.disposed) return;
 	state.disposed = true;
+	state.removeSessionChangeCallback?.();
+	state.removeSessionChangeCallback = undefined;
 	cancelDeferredDiagnostics(session);
 }
 
@@ -68,7 +71,8 @@ export class DeferredDiagnostics {
 			state = { pending: new Map(), versions: new Map(), superseded: new Map(), disposed: false, generation: 0 };
 			states.set(session, state);
 			session.registerDisposeCallback?.(() => disposeDeferredDiagnostics(session));
-			session.registerSessionChangeCallback?.(() => cancelDeferredDiagnostics(session));
+			const remove = session.registerSessionChangeCallback?.(() => cancelDeferredDiagnostics(session));
+			if (typeof remove === "function") state.removeSessionChangeCallback = remove;
 		}
 		this.#state = state;
 	}

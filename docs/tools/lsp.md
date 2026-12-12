@@ -336,16 +336,20 @@ Uses the same location normalization and output shape as `definition`, but sends
    - Caches config per cwd in `configCache`; workspace `reload` invalidates the entry.
    - Caches LSP clients by spawn/initialization identity and cwd, with `pendingRequests`, `diagnostics`, `openFiles`, `serverCapabilities`, and project-load state. The transport may represent a shared mux link rather than an owned process.
    - Caches custom linter adapters by server configuration, session directory and applicable project. Biome resolves its executable before lookup and does not cache completed diagnostic reports.
+   - Each custom-linter request acquires a lease before the adapter becomes visible to asynchronous callers and releases it after the actual request settles. Capacity eviction and factory replacement retire adapters until their last lease ends. Retired adapters remain owned until disposal settles; workspace `reload` immediately disposes cached and retired adapters in its session-directory scope and joins any cleanup already started.
+   - Workspace `reload` waits for every matching adapter's cleanup to settle before surfacing a disposal failure; one rejection does not let the remaining cleanup escape the join.
    - Updates client `lastActivity`; idle-timeout cleanup (default 15 min) is driven by workspace `idleTimeoutMs` or `setIdleTimeout()`.
    - Stamps each open document's `lastUsedAt` when an operation opens, syncs, saves, reconciles, or explicitly refreshes it. Before sending a `didOpen`, the client sends `didClose` for documents unused for 5 minutes, so the server can drop their projects; a queued close is written even if the opener is cancelled first, so a later use always reopens with a `didOpen` of the current text, and a close whose write is in flight when the opener is cancelled tears down a server that stopped reading stdin. A reopen resumes past the old version, and within the deferred-diagnostics window diagnostics waits treat an empty publish, or one versioned before the reopen, as provisional, since it may predate the close. Overlays ahead of disk and documents mid-operation stay open, and refreshing every open document after a watched-file change or `reload`, or syncing every open document before a query or diagnostics, does not count as a use.
 - Background work / cancellation
    - Every request has an abortable timeout signal.
    - Aborting an in-flight LSP request sends `$/cancelRequest`.
    - Tool aborts and deadlines reach already-deferred native diagnostic work. Session changes, disposal, RPC EOF and handled process shutdown also cancel owned work. Biome retains its diagnostic slot until native tree cleanup is observed.
+   - Deferred edit/write diagnostics keep session-change registration through live generation resets and remove it on tool-session disposal. Advisor edit/write slates release their registration when retired; the metadata-only advisor names probe creates none.
    - Background message readers persist for each live client until process exit/shutdown.
 
 ## Limits & Caps
 
+- Custom-linter cache: at most `128` reusable adapters. Retired adapters can remain in use beyond that bound; it limits neither active requests nor native memory.
 - Tool timeout clamp: default `20` (raised to `lsp.requestTimeout` when that is higher), min `5`, max `300` seconds — `TOOL_TIMEOUTS.lsp` / `resolveLspTimeouts()` in `packages/coding-agent/src/tools/tool-timeouts.ts`.
 - `sendRequest()` uses an explicitly supplied request timeout first; otherwise a provided abort signal owns the deadline. Only calls with neither use `30_000ms` (`DEFAULT_REQUEST_TIMEOUT_MS` in `client.ts`), so the tool's `timeout` is not silently shortened to 30 seconds.
 - Warmup initialize timeout default: `5_000ms` — `WARMUP_TIMEOUT_MS` in `packages/coding-agent/src/lsp/client.ts`.
