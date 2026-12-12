@@ -1,7 +1,9 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import type { SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { findSessionFiles } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import * as sessionLoader from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
@@ -12,8 +14,9 @@ import {
 	packSession,
 	unpackSession,
 } from "@oh-my-pi/pi-coding-agent/session/session-transfer";
-import { setAgentDir } from "@oh-my-pi/pi-utils";
-import { useTempAgentDir } from "./helpers/session-dirs-3";
+import { closeTranscriptIndex } from "@oh-my-pi/pi-coding-agent/session/transcript-index";
+import { removeSyncWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+import { useAgentDir } from "./helpers/settings-test-state";
 import { makeAssistantMessage } from "./session-manager/helpers";
 
 async function userTexts(file: string): Promise<string[]> {
@@ -32,10 +35,27 @@ async function appendTurn(session: SessionManager, text: string): Promise<void> 
 }
 
 describe("omp session unpack against a local copy", () => {
-	const dirs = useTempAgentDir("omp-session-transfer-copy-");
-	afterEach(() => {
-		vi.restoreAllMocks();
+	const dirs = { dir: "", cwd: "" };
+	/** What the running test acquired; afterEach releases it newest first, each release even after another throws. */
+	let cleanup: AsyncDisposableStack;
+	beforeEach(() => {
+		cleanup = new AsyncDisposableStack();
+		closeSessionIndex();
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-session-transfer-copy-"));
+		dirs.dir = dir;
+		// Released last: the temporary directory goes even when restoring the dirs state or closing an index throws.
+		cleanup.defer(() => removeSyncWithRetries(dir));
+		dirs.cwd = path.join(dir, "project");
+		fs.mkdirSync(dirs.cwd, { recursive: true });
+		// `setAgentDir` drops the active profile and replaces the pre-profile agent dir, which the env alone cannot
+		// rebuild, so teardown restores the whole resolver snapshot taken here.
+		useAgentDir(cleanup, dir);
+		// Windows cannot delete the open history.db.
+		cleanup.defer(() => closeTranscriptIndex());
+		cleanup.defer(() => closeSessionIndex());
+		cleanup.defer(() => vi.restoreAllMocks());
 	});
+	afterEach(() => cleanup.disposeAsync());
 
 	/** A one-turn laptop session packed to `out.tar`; returns its file and id. */
 	async function laptopSessionPacked(): Promise<{ file: string; id: string }> {
