@@ -947,6 +947,8 @@ pub(crate) fn process_umask() -> u32 {
 mod umask_tests {
 	use std::cell::Cell;
 
+	use super::{GLIBC_SIGNALS, raw_mask};
+
 	thread_local! {
 		/// The processes this thread forked while [`forks_while`] watched it.
 		static FORKS: Cell<Option<usize>> = const { Cell::new(None) };
@@ -1031,23 +1033,6 @@ mod umask_tests {
 		assert_eq!(forks, 0, "the read forked a process");
 		assert!(mask.is_some(), "no mask read");
 		assert_eq!(mask, super::umask_without_fork(), "the read and the clone route disagree");
-	}
-
-	/// glibc's own signals 32 and 33: bit `n - 1` for signal `n`.
-	const GLIBC_SIGNALS: u64 = (1 << (32 - 1)) | (1 << (33 - 1));
-
-	/// Change the calling thread's mask by `how` with `set` through the system
-	/// call, which takes glibc's signals 32 and 33 too (`pthread_sigmask`
-	/// leaves them out); the mask it had, as the kernel holds it. `SIG_BLOCK`
-	/// with an empty set only reads it.
-	fn raw_mask(how: libc::c_int, set: u64) -> u64 {
-		let mut old = 0u64;
-		// SAFETY: the kernel's 64-signal sets, valid for the call.
-		let rc = unsafe {
-			libc::syscall(libc::SYS_rt_sigprocmask, how, &raw const set, &raw mut old, size_of::<u64>())
-		};
-		assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
-		old
 	}
 
 	/// Failure mode: the clone read of the mask puts the thread's signal mask
@@ -4324,6 +4309,41 @@ mod testing {
 		file
 	}
 
+	/// glibc's own signals 32 and 33: bit `n - 1` for signal `n`.
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	pub(crate) const GLIBC_SIGNALS: u64 = (1 << (32 - 1)) | (1 << (33 - 1));
+
+	/// Change the calling thread's mask by `how` with `set` through the system
+	/// call, which takes glibc's signals 32 and 33 too (`pthread_sigmask`
+	/// leaves them out); the mask it had, as the kernel holds it. `SIG_BLOCK`
+	/// with an empty set only reads it.
+	///
+	/// `set` and the result use bit `n - 1` for signal `n`. The kernel uses
+	/// native `unsigned long` words, not a native `u64`: on 32-bit
+	/// big-endian machines such as powerpc, a `u64` puts the high word
+	/// first. Pack and unpack the words in signal-number order so signals
+	/// 32 and 33 cannot become 64 and 1.
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	pub(crate) fn raw_mask(how: libc::c_int, set: u64) -> u64 {
+		const WIDE: usize = libc::c_ulong::BITS as usize;
+		const WORDS: usize = 64 / WIDE;
+		let mut new: [libc::c_ulong; WORDS] = [0; WORDS];
+		for (word, value) in new.iter_mut().enumerate() {
+			*value = (set >> (word * WIDE)) as libc::c_ulong;
+		}
+		let mut old: [libc::c_ulong; WORDS] = [0; WORDS];
+		// SAFETY: the kernel's 64-signal sets, valid for the call.
+		let rc = unsafe {
+			libc::syscall(libc::SYS_rt_sigprocmask, how, new.as_ptr(), old.as_mut_ptr(), size_of_val(&new))
+		};
+		assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+		let mut mask = 0;
+		for (word, value) in old.into_iter().enumerate() {
+			mask |= (value as u64) << (word * WIDE);
+		}
+		mask
+	}
+
 	/// Failure mode: a program a builtin starts, its child included, keeps
 	/// Oh My Pi's OOM adjustment, so the kernel, picking one process to kill
 	/// for lack of memory, may kill Oh My Pi in its place; or the spawn
@@ -6842,3 +6862,5 @@ pub(crate) use testing::widowed_pipe;
 #[cfg(all(test, target_os = "linux"))]
 #[allow(unused_imports, reason = "used by utility test modules, which are feature-gated")]
 pub(crate) use testing::executable;
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+pub(crate) use testing::{GLIBC_SIGNALS, raw_mask};
