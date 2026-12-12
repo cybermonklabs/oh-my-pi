@@ -1973,6 +1973,14 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		return heads;
 	}
 
+	/** Redis replies already keep a leading U+FEFF, so both head views share the same bounded reads. */
+	readStoredHeads(
+		paths: readonly string[],
+		prefixBytes: number,
+	): Promise<Map<string, { head: string; title: SessionStorageReadTitle }>> {
+		return this.readHeads(paths, prefixBytes);
+	}
+
 	/**
 	 * The window the script picks by the title it reads with it, which starts
 	 * and ends between characters so its text encodes back to its bytes, cut
