@@ -8,6 +8,7 @@ import type {
 	ExtensionFactory,
 	McpNotificationEvent,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { persistRecall, recallReducer, recallStateReader } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { readRpcPromptState } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import * as promptBuilder from "@oh-my-pi/pi-coding-agent/system-prompt";
@@ -21,10 +22,20 @@ import {
 	readStoredText,
 	type SessionStorage,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { promptRecordsReducer, readStoredPrompt, SessionTools } from "@oh-my-pi/pi-coding-agent/session/session-tools";
-import { decodeReducerState, encodeReducerState } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
+import {
+	DEFERRED_PROMPT_RECALL_PAST_BOUND,
+	promptRecordsReducer,
+	readStoredPrompt,
+	SessionTools,
+} from "@oh-my-pi/pi-coding-agent/session/session-tools";
+import {
+	decodeReducerState,
+	encodeReducerState,
+	fullReadSessionReducer,
+	pastReducerBound,
+} from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { storedPromptDigestOf } from "@oh-my-pi/pi-coding-agent/session/stored-system-prompt";
-import { logger, TempDir } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, TempDir } from "@oh-my-pi/pi-utils";
 import type { ContextUsage } from "@oh-my-pi/pi-tui/status-line/types";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import {
@@ -36,7 +47,7 @@ import {
 } from "../helpers/memory-window-store";
 import { RELOAD_CALLS, reloadOverlay } from "../helpers/agent-session-setup";
 import { answer, type MessagesRequest, textOf, withoutCacheControl } from "../helpers/anthropic-gateway";
-import { COLLECT_DEADLINE_MS, collected } from "../helpers/gc";
+import { COLLECT_DEADLINE_MS, collected, liveAfterGc } from "../helpers/gc";
 import { readFromRecord } from "./reducer-readers";
 import {
 	assistant,
@@ -123,6 +134,7 @@ async function seedPrompt(
 	trim: boolean,
 	inputs: Partial<CreateAgentSessionOptions> = {},
 	startup?: StartupPromptHooks,
+	recalls?: (manager: SessionManager, lastBlock: string) => void,
 ) {
 	const manager = SessionManager.create(dir.path(), dir.join("sessions"), new FileSessionStorage(), {
 		suppressBreadcrumb: true,
@@ -156,6 +168,11 @@ async function seedPrompt(
 		if (!digest) throw new Error("Expected the provider-recorded prompt digest");
 		const source = manager.getBranchView().find(entry => storedPromptDigestOf(entry) === digest);
 		if (!source) throw new Error("Expected the prompt's source record");
+		if (recalls) {
+			const lastBlock = manager.readReducer(promptRecordsReducer, digest).storedPrompt?.blocks.at(-1);
+			if (lastBlock === undefined) throw new Error("Expected the stored prompt's last block");
+			recalls(manager, lastBlock);
+		}
 		if (trim) {
 			for (let index = 0; index < 3; index++) {
 				const newer = appendStoredPrompt(manager, `newer-${index}`);
@@ -2256,5 +2273,486 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "file" || kind
 			}
 		},
 		120_000,
+	);
+}
+
+type RecallPromptPlacement = "trimmed" | "unrecorded" | "kept";
+
+interface RecallPromptFixture {
+	file: string;
+	bytes: Uint8Array;
+	digest: string;
+	system: string;
+	lastBlock: string;
+}
+
+const RESTORE_RECALL_SCOPE = "test.prompt-restore.recall";
+
+/** Two followed recalls force real bound trimming; the stored last block may be old, absent or still kept. */
+async function seedRecallPrompt(dir: TempDir, placement: RecallPromptPlacement): Promise<RecallPromptFixture> {
+	let lastBlock = "";
+	const recalls = (manager: SessionManager, text: string) => {
+		lastBlock = text;
+		const texts = {
+			trimmed: [text, "the newer recall replaces the stored prompt's recall"],
+			unrecorded: ["an older recall unrelated to the prompt", "a newer recall unrelated to the prompt"],
+			kept: ["an older recall unrelated to the prompt", text],
+		};
+		for (const recall of texts[placement]) {
+			persistRecall(manager, RESTORE_RECALL_SCOPE, { text: recall, memories: [] });
+			manager.appendMessage(user("a turn followed this recall"));
+			manager.appendMessage(assistant("the recall's turn completed", "anthropic"));
+		}
+	};
+	const fixture = await seedPrompt(dir, false, { extensions: [declareStartupPromptReader] }, undefined, recalls);
+	return { ...fixture, lastBlock, bytes: await Bun.file(fixture.file).bytes() };
+}
+
+/** Fixed-reason counter deltas contain no prompt bodies and distinguish planned reads from unrelated fallbacks. */
+function countsSince(before: Readonly<Record<string, number>>, after: Readonly<Record<string, number>>) {
+	return Object.fromEntries(
+		Object.entries(after)
+			.filter(([reason, count]) => count !== (before[reason] ?? 0))
+			.map(([reason, count]) => [reason, count - (before[reason] ?? 0)]),
+	);
+}
+
+/**
+ * A real full open fixes restoration at construction. A partial open must make the same decision before its startup
+ * hooks and first request, even if recalls arrive after construction or a benign append lands inside its prefix read.
+ */
+async function recallRestoreAnswers(
+	dir: TempDir,
+	store: MemoryWindowStore,
+	fixture: RecallPromptFixture,
+	full: boolean,
+	change: "none" | "append" | "read-failure" = "none",
+) {
+	const reset = deterministic(REOPEN_IDS);
+	let opened: OpenedSession | undefined;
+	let hookManager: ExtensionContext["sessionManager"] | undefined;
+	const hooks: StartupPromptObservation[] = [];
+	const fallbacks = { ...SessionManager.historyFallbacks };
+	const declines = { ...SessionTools.storedPromptRestoreDeclines };
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const prefixRefs: WeakRef<SessionEntry>[] = [];
+	const prefixIds: string[] = [];
+	try {
+		if (!full) await installMemoryTranscript(store, fixture.bytes);
+		const manager = full
+			? await openFullReference(fixture.file, dir.path(), fixture.bytes)
+			: await SessionManager.open(store.target, dir.path(), store.storage, { suppressBreadcrumb: true });
+		expect(manager.isHistoryLoaded()).toBe(full);
+		const storage = manager.getStorage();
+		const chunks = store.storage.readChunks!.bind(store.storage);
+		const ranges = vi.spyOn(store.storage, "readBytesRange");
+		const whole = vi.spyOn(storage, "readText");
+		const loads = vi.spyOn(manager, "loadHistory");
+		const info = vi.spyOn(logger, "info");
+		const warn = vi.spyOn(logger, "warn");
+		const reads = vi.spyOn(store.storage, "readChunks").mockImplementation((file: string, ...rest: unknown[]) => {
+			return (async function* () {
+				if (!full && change === "read-failure") throw new Error("recall prefix is unavailable");
+				let paused = false;
+				for await (const chunk of Reflect.apply(chunks, store.storage, [file, ...rest])) {
+					yield chunk;
+					if (!full && change === "append" && !paused) {
+						paused = true;
+						entered.resolve();
+						await release.promise;
+					}
+				}
+			})();
+		});
+		const step = recallStateReader.step;
+		const fold = vi.spyOn(recallStateReader, "step").mockImplementation((state, entry, context) => {
+			if (prefixRefs.length < 8) {
+				prefixRefs.push(new WeakRef(entry));
+				prefixIds.push(entry.id);
+			}
+			step(state, entry, context);
+		});
+		try {
+			const materializations = manager.coldStoreStats().materializations;
+			opened = await openAgentSession(
+				full ? fixture.file : store.target,
+				dir.path(),
+				storage,
+				{
+					...options(dir, "Build with ninja."),
+					extensions: [declareStartupPromptReader],
+					sessionManager: manager,
+				},
+				answerFrom(22000),
+			);
+			expect(opened.path).toBe(full ? "full" : "partial");
+			expect(ranges).not.toHaveBeenCalled();
+			expect(reads).not.toHaveBeenCalled();
+			expect(whole).not.toHaveBeenCalled();
+			if (!full) expect(manager.coldStoreStats().materializations).toBe(materializations);
+			// Only fallback folding, not the SDK's bounded fold, contributes to the lifetime probe below.
+			prefixRefs.length = 0;
+			prefixIds.length = 0;
+			hookManager = opened.session.extensionRunner?.createContext().sessionManager;
+			if (!hookManager) throw new Error("Expected the declared startup reader");
+			startupPromptHooks.set(hookManager, {
+				observe: ctx => {
+					hooks.push({ prompt: [...ctx.getSystemPrompt()], usage: ctx.getContextUsage() });
+				},
+			});
+			if (change === "append") {
+				persistRecall(manager, RESTORE_RECALL_SCOPE, { text: fixture.lastBlock, memories: [] });
+			}
+			if (full && change === "append") {
+				manager.appendCustomEntry("test.benign-startup-append", { arrived: true });
+			}
+			const errors: unknown[] = [];
+			const startup = initializeExtensions(opened.session, {
+				reportSendError: (_action, error) => errors.push(error),
+				reportRuntimeError: error => errors.push(error),
+			});
+			if (!full && change === "append") {
+				// A rejection or missing fallback cannot strand this test on the read barrier.
+				const arrival = await Promise.race([entered.promise.then(() => "reading"), startup.then(() => "settled")]);
+				expect(arrival).toBe("reading");
+				manager.appendCustomEntry("test.benign-startup-append", { arrived: true });
+				release.resolve();
+			}
+			await startup;
+			const startupReads = reads.mock.calls.length;
+			const startupRanges = ranges.mock.calls.length;
+			const state = await readRpcPromptState(opened.session);
+			await opened.session.prompt("send the recall-checked startup prompt");
+			await opened.session.applyPendingPrompt("stored prompt later recall boundary");
+			await readRpcPromptState(opened.session);
+			expect(reads).toHaveBeenCalledTimes(startupReads);
+			expect(ranges).toHaveBeenCalledTimes(startupRanges);
+			expect(loads).not.toHaveBeenCalled();
+			expect(whole).not.toHaveBeenCalled();
+			expect(opened.requests).toHaveLength(1);
+			if (!full) {
+				expect(manager.getLoadedBranch().filter(entry => prefixIds.includes(entry.id))).toEqual([]);
+			}
+			// Observer records are not session state: keep what the assertions read, then release them before the GC.
+			const planned = info.mock.calls.flatMap(([message, detail]) =>
+				message === "Session stored prompt session_start window past the record's bound: planned whole read"
+					? [detail]
+					: [],
+			);
+			const warnings = warn.mock.calls.map(([message]) => String(message));
+			const disagreements = warnings.filter(message => message.includes("window disagrees with transcript"));
+			const unavailable = warnings.filter(
+				message => message === "Stored prompt restore recall transcript unavailable",
+			);
+			const rangeCount = ranges.mock.calls.length;
+			const wholeReads = reads.mock.calls.length;
+			reads.mockClear();
+			info.mockClear();
+			warn.mockClear();
+			fold.mockClear();
+			fold.mockRestore();
+			const prefixCount = prefixRefs.length;
+			const retainedPrefix = await liveAfterGc(prefixRefs);
+			return {
+				hooks,
+				state: state.systemPrompt,
+				request: {
+					system: withoutCacheControl(opened.requests[0]!.system),
+					tools: withoutCacheControl(opened.requests[0]!.tools),
+					messages: withoutCacheControl(opened.requests[0]!.messages),
+				},
+				errors,
+				// Read after the collection, so the partial manager stays live through it.
+				loaded: manager.isHistoryLoaded(),
+				fallbacks: countsSince(fallbacks, SessionManager.historyFallbacks),
+				declines: countsSince(declines, SessionTools.storedPromptRestoreDeclines),
+				ranges: rangeCount,
+				wholeReads,
+				planned,
+				disagreements,
+				unavailable,
+				prefixCount,
+				retainedPrefix,
+			};
+		} finally {
+			release.resolve();
+			fold.mockClear();
+			fold.mockRestore();
+			reads.mockRestore();
+			ranges.mockRestore();
+			whole.mockRestore();
+			loads.mockRestore();
+			info.mockRestore();
+			warn.mockRestore();
+			if (!opened) await manager.close();
+		}
+	} finally {
+		if (hookManager) startupPromptHooks.delete(hookManager);
+		try {
+			await opened?.close();
+		} finally {
+			reset();
+		}
+	}
+}
+
+for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "file" || kind === "sqlite" || kind === "postgres")) {
+	describe.skipIf(backend.kind !== "file" && backend.kind !== "sqlite" && !backend.url && !requireAllStores)(
+		`${backend.kind} frozen recall prompt restoration`,
+		() => {
+			for (const scenario of ["trimmed", "append", "kept", "read-failure"] as const) {
+				it(`${scenario}: startup hooks and the complete first request match the real open-time full open, without retaining history or re-reading`, async () => {
+					using dir = TempDir.createSync("@omp-frozen-recall-prompt-");
+					const reset = deterministic();
+					let fixture: RecallPromptFixture;
+					try {
+						const placement = scenario === "append" ? "unrecorded" : scenario === "kept" ? "kept" : "trimmed";
+						fixture = await seedRecallPrompt(dir, placement);
+					} finally {
+						reset();
+					}
+					const store = await memoryWindowStore(backend.kind, backend.url);
+					try {
+						const change = scenario === "append" || scenario === "read-failure" ? scenario : "none";
+						const reference = await recallRestoreAnswers(dir, store, fixture, true, change);
+						const actual = await recallRestoreAnswers(dir, store, fixture, false, change);
+						expect(actual.hooks).toHaveLength(1);
+						expect(actual.hooks).toEqual(reference.hooks);
+						expect(actual.state).toEqual(reference.state);
+						expect(actual.request).toEqual(reference.request);
+						expect(actual.errors).toEqual([]);
+						expect(reference.errors).toEqual([]);
+						expect(actual.loaded).toBe(false);
+						expect(reference.loaded).toBe(true);
+						expect(actual.disagreements).toEqual([]);
+						expect(actual.ranges).toBe(1);
+						expect(reference.fallbacks).toEqual({});
+						if (scenario === "kept") {
+							expect(actual.wholeReads).toBe(0);
+							expect(actual.fallbacks).toEqual({});
+							expect(actual.planned).toEqual([]);
+						} else {
+							const reason = pastReducerBound(recallReducer, DEFERRED_PROMPT_RECALL_PAST_BOUND).message;
+							expect(actual.wholeReads).toBe(1);
+							expect(actual.fallbacks).toEqual({ [reason]: 1 });
+							expect(actual.planned).toEqual([expect.objectContaining({ reducer: recallReducer.id, reason })]);
+						}
+						if (scenario === "trimmed" || scenario === "append") {
+							expect(actual.prefixCount).toBe(8);
+							expect(actual.retainedPrefix).toBeLessThanOrEqual(1);
+						}
+						if (scenario === "append") {
+							expect(actual.request.system).toBe(fixture.system);
+							expect(actual.declines).toEqual({});
+						} else {
+							expect(actual.request.system).not.toBe(fixture.system);
+							expect(actual.declines).toEqual({
+								[scenario === "read-failure" ? "recall-unreadable" : "recall-mismatch"]: 1,
+							});
+						}
+						expect(actual.unavailable).toHaveLength(scenario === "read-failure" ? 1 : 0);
+					} finally {
+						await store.close();
+					}
+				}, 240_000);
+			}
+		},
+	);
+}
+
+/** A real legacy hook forces admission to load history before prompt application. */
+const legacyRecallStartupReader: ExtensionFactory = pi => {
+	pi.on("session_start", (_event, ctx) => {
+		legacyRecallStartupPrompts.get(ctx.sessionManager)?.push([...ctx.getSystemPrompt()]);
+	});
+};
+
+const legacyRecallStartupPrompts = new WeakMap<ExtensionContext["sessionManager"], string[][]>();
+
+/**
+ * The SDK caller edits a now-loaded older recall after construction, either only in memory or by a persisted whole
+ * rewrite. The former must still answer from the original prefix; the latter invalidates its stored byte boundary.
+ */
+async function legacyRecallRestoreAnswers(
+	dir: TempDir,
+	store: MemoryWindowStore,
+	fixture: RecallPromptFixture,
+	full: boolean,
+	change: "none" | "body-update" | "whole-rewrite",
+) {
+	const reset = deterministic(REOPEN_IDS);
+	let opened: OpenedSession | undefined;
+	let hookManager: ExtensionContext["sessionManager"] | undefined;
+	const hooks: string[][] = [];
+	try {
+		if (!full) await installMemoryTranscript(store, fixture.bytes);
+		const manager = full
+			? await openFullReference(fixture.file, dir.path(), fixture.bytes)
+			: await SessionManager.open(store.target, dir.path(), store.storage, { suppressBreadcrumb: true });
+		try {
+			opened = await openAgentSession(
+				full ? fixture.file : store.target,
+				dir.path(),
+				manager.getStorage(),
+				{
+					...options(dir, "Build with ninja."),
+					extensions: [declareStartupPromptReader, legacyRecallStartupReader],
+					sessionManager: manager,
+				},
+				answerFrom(24000),
+			);
+			expect(manager.isHistoryLoaded()).toBe(full);
+			const initialPrompt = [...opened.session.systemPrompt];
+			const reads = vi.spyOn(store.storage, "readChunks");
+			const ranges = vi.spyOn(store.storage, "readBytesRange");
+			const info = vi.spyOn(logger, "info");
+			const warn = vi.spyOn(logger, "warn");
+			const load = manager.loadHistory.bind(manager);
+			let fallbacks: Readonly<Record<string, number>> = { ...SessionManager.historyFallbacks };
+			const historyLoads = SessionManager.transcriptLoads.history;
+			let materialized = false;
+			const afterHistory = async () => {
+				// Set before any await: a nested load the edit or rewrite starts edits nothing a second time.
+				materialized = true;
+				expect(manager.isHistoryLoaded()).toBe(true);
+				const query = { scope: undefined, texts: [fixture.lastBlock] };
+				const entries = manager.getEntries();
+				const branch = manager.getBranch();
+				expect(fullReadSessionReducer(recallReducer, entries, branch, Date.now(), query).recorded).toEqual([false]);
+				if (change !== "none") {
+					const recall = branch.find(entry => entry.type === "custom" && entry.customType === "memory_recall");
+					if (!recall) throw new Error("Expected the pre-cut recall the SDK caller can edit");
+					manager.updateEntryBody(recall.id, entry => {
+						if (entry.type !== "custom" || !isRecord(entry.data)) throw new Error("Expected recall data");
+						entry.data = { ...entry.data, text: fixture.lastBlock };
+					});
+					expect(fullReadSessionReducer(recallReducer, entries, branch, Date.now(), query).recorded).toEqual([
+						true,
+					]);
+					if (change === "whole-rewrite") await manager.rewriteEntries();
+				}
+				// Admission and an explicit rewrite are separate from the deferred restore's planned read.
+				reads.mockClear();
+				ranges.mockClear();
+				fallbacks = { ...SessionManager.historyFallbacks };
+			};
+			const loads = vi.spyOn(manager, "loadHistory").mockImplementation(async reason => {
+				await load(reason);
+				if (!materialized && manager.isHistoryLoaded()) await afterHistory();
+			});
+			try {
+				if (full) await afterHistory();
+				hookManager = opened.session.extensionRunner?.createContext().sessionManager;
+				if (!hookManager) throw new Error("Expected the legacy startup hook");
+				legacyRecallStartupPrompts.set(hookManager, hooks);
+				const errors: unknown[] = [];
+				await initializeExtensions(opened.session, {
+					reportSendError: (_action, error) => errors.push(error),
+					reportRuntimeError: error => errors.push(error),
+				});
+				expect(materialized).toBe(true);
+				const startupReads = reads.mock.calls.length;
+				const startupRanges = ranges.mock.calls.length;
+				const state = await readRpcPromptState(opened.session);
+				await opened.session.prompt("send the legacy-admitted recall prompt");
+				await opened.session.applyPendingPrompt("stored prompt later legacy recall boundary");
+				await readRpcPromptState(opened.session);
+				expect(reads).toHaveBeenCalledTimes(startupReads);
+				expect(ranges).toHaveBeenCalledTimes(startupRanges);
+				// The transcript-load counter, not the API call count, says how often older history was spliced in.
+				expect(SessionManager.transcriptLoads.history - historyLoads).toBe(full ? 0 : 1);
+				expect(errors).toEqual([]);
+				expect(manager.isHistoryLoaded()).toBe(true);
+				expect(hooks).toHaveLength(1);
+				expect(opened.requests).toHaveLength(1);
+				const planned = info.mock.calls.filter(
+					([message]) =>
+						message === "Session stored prompt session_start window past the record's bound: planned whole read",
+				);
+				const unavailable = warn.mock.calls.filter(
+					([message]) => message === "Stored prompt restore recall transcript unavailable",
+				);
+				return {
+					hooks,
+					state: state.systemPrompt,
+					initialPrompt,
+					request: {
+						system: withoutCacheControl(opened.requests[0]!.system),
+						tools: withoutCacheControl(opened.requests[0]!.tools),
+						messages: withoutCacheControl(opened.requests[0]!.messages),
+					},
+					reads: startupReads,
+					ranges: startupRanges,
+					planned: planned.length,
+					unavailable: unavailable.length,
+					fallbacks: countsSince(fallbacks, SessionManager.historyFallbacks),
+				};
+			} finally {
+				loads.mockRestore();
+				reads.mockRestore();
+				ranges.mockRestore();
+				info.mockRestore();
+				warn.mockRestore();
+			}
+		} finally {
+			if (!opened) await manager.close();
+		}
+	} finally {
+		if (hookManager) legacyRecallStartupPrompts.delete(hookManager);
+		try {
+			await opened?.close();
+		} finally {
+			reset();
+		}
+	}
+}
+
+for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "file" || kind === "sqlite" || kind === "postgres")) {
+	describe.skipIf(backend.kind !== "file" && backend.kind !== "sqlite" && !backend.url && !requireAllStores)(
+		`${backend.kind} frozen recall after legacy history materialization`,
+		() => {
+			for (const change of ["none", "body-update", "whole-rewrite"] as const) {
+				it(`${change}: benign materialization and SDK body edits preserve the open-time decision; a rewritten prefix declines once`, async () => {
+					using dir = TempDir.createSync("@omp-legacy-frozen-recall-");
+					const reset = deterministic();
+					let fixture: RecallPromptFixture;
+					try {
+						fixture = await seedRecallPrompt(dir, "unrecorded");
+					} finally {
+						reset();
+					}
+					const store = await memoryWindowStore(backend.kind, backend.url);
+					try {
+						const reference = await legacyRecallRestoreAnswers(dir, store, fixture, true, change);
+						const actual = await legacyRecallRestoreAnswers(dir, store, fixture, false, change);
+						expect(reference.request.system).toBe(fixture.system);
+						expect(reference.fallbacks).toEqual({});
+						expect(reference.unavailable).toBe(0);
+						expect(actual.ranges).toBe(0);
+						if (change === "whole-rewrite") {
+							expect(actual.hooks[0]).toEqual(actual.initialPrompt);
+							expect(actual.state).toEqual(actual.initialPrompt);
+							expect(actual.request.system).not.toBe(fixture.system);
+							expect(actual.reads).toBe(0);
+							expect(actual.fallbacks).toEqual({});
+							expect(actual.planned).toBe(0);
+							expect(actual.unavailable).toBe(1);
+						} else {
+							expect(actual.hooks).toEqual(reference.hooks);
+							expect(actual.state).toEqual(reference.state);
+							expect(actual.request).toEqual(reference.request);
+							expect(actual.reads).toBe(1);
+							expect(actual.planned).toBe(1);
+							expect(actual.unavailable).toBe(0);
+							const reason = pastReducerBound(recallReducer, DEFERRED_PROMPT_RECALL_PAST_BOUND).message;
+							expect(actual.fallbacks).toEqual({ [reason]: 1 });
+						}
+					} finally {
+						await store.close();
+					}
+				}, 240_000);
+			}
+		},
 	);
 }

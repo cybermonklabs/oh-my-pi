@@ -153,7 +153,8 @@ import {
 	type SessionReducer,
 	type SessionReducerWindowPlan,
 } from "./session-reducers";
-import type { SessionManager } from "./session-manager";
+import type { SessionManager, SessionReducerBranchSnapshot } from "./session-manager";
+import { SessionHistoryNotLoadedError } from "./session-history-error";
 import {
 	type HeldSettingRecord,
 	isHeldSettingRecords,
@@ -2000,13 +2001,20 @@ interface RestoredTranscript {
 	readonly unkeptHold?: boolean;
 }
 
+/** The deferred restore's frozen recall bound refusal, counted in SessionManager.historyFallbacks. */
+export const DEFERRED_PROMPT_RECALL_PAST_BOUND = "a deferred prompt restore's frozen recall from before the cut";
+
+/** Only the frozen recall read may request the deferred restore's planned whole read. */
+class FrozenPromptRecallPastBound extends Error {}
+
 /** Open-time decisions retained without reading a pre-cut prompt body. */
 interface PromptRestoreInputs {
 	readonly now: number;
 	readonly model: Model | undefined;
 	readonly cacheLive: boolean;
 	readonly recall: ConversationRecall | undefined;
-	readonly recallState: RecallState;
+	readonly recallState: RecallState | undefined;
+	readonly branch: SessionReducerBranchSnapshot;
 	readonly hold: RecordedHold | undefined;
 	readonly settings: ReadonlyMap<AnySetting, unknown>;
 }
@@ -2017,6 +2025,7 @@ type StoredPromptDeclineReason =
 	| "stored-blocks-digest-mismatch"
 	| "cache-not-live"
 	| "recall-mismatch"
+	| "recall-unreadable"
 	| "untellable-held-setting"
 	| "withheld-change-due"
 	| "non-restoring-model"
@@ -4503,6 +4512,7 @@ export class SessionTools {
 			cacheLive,
 			recall: this.#host.memoryRecall(),
 			recallState: manager.readReducer(recallStateReader, { scope: undefined }, now),
+			branch: manager.captureReducerBranch(),
 			hold,
 			settings: new Map(allSettings().map(setting => [setting, setting.get(this.#host.settings)])),
 		};
@@ -4586,7 +4596,15 @@ export class SessionTools {
 							listing: stored && storedPromptListing(stored),
 						});
 					}
-					const decline = this.#restoreTranscriptPrompt(plan.restore, stored);
+					let decline: StoredPromptDeclineReason | undefined;
+					try {
+						decline = this.#restoreTranscriptPrompt(plan.restore, stored);
+					} catch (error) {
+						if (!(error instanceof FrozenPromptRecallPastBound)) throw error;
+						const recallState = await this.#readOpenRecallState(plan.restore, label);
+						if (this.#promptApplyPlan !== plan) return;
+						decline = this.#restoreTranscriptPrompt({ ...plan.restore, recallState }, stored);
+					}
 					if (wasPartial && decline !== undefined) {
 						SessionTools.storedPromptRestoreDeclines[decline] =
 							(SessionTools.storedPromptRestoreDeclines[decline] ?? 0) + 1;
@@ -4606,6 +4624,28 @@ export class SessionTools {
 			}
 		} finally {
 			if (this.#applyingPromptPlan === plan) this.#applyingPromptPlan = undefined;
+		}
+	}
+
+	/** Read failure declines this restore, not the stored-prompt range read, whose failure still leaves apply pending. */
+	async #readOpenRecallState(inputs: PromptRestoreInputs, label: string): Promise<RecallState | undefined> {
+		try {
+			return await this.#host.sessionManager.readReducerBranchFallback(
+				recallStateReader,
+				{ scope: undefined },
+				inputs.branch,
+				inputs.now,
+				pastReducerBound(recallReducer, DEFERRED_PROMPT_RECALL_PAST_BOUND),
+				label,
+			);
+		} catch (error) {
+			if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
+			logger.warn("Stored prompt restore recall transcript unavailable", {
+				reason: "recall-unreadable",
+				label,
+				error: error.message,
+			});
+			return undefined;
 		}
 	}
 
@@ -4888,15 +4928,9 @@ export class SessionTools {
 		// own build does.
 		const lastBlock = stored.blocks.at(-1);
 		const recall = inputs ? inputs.recall : this.#host.memoryRecall();
-		if (
-			lastBlock !== undefined &&
-			(recall?.hidden !== false || recall.text !== lastBlock) &&
-			(inputs
-				? recallReducer.read(inputs.recallState, inputs.now, { scope: undefined, texts: [lastBlock] }).recorded[0]
-				: this.#host.sessionManager.readReducer(recallReducer, { scope: undefined, texts: [lastBlock] })
-						.recorded[0])
-		) {
-			return "recall-mismatch";
+		if (lastBlock !== undefined && (recall?.hidden !== false || recall.text !== lastBlock)) {
+			if (inputs && inputs.recallState === undefined) return "recall-unreadable";
+			if (this.#storedBlockIsRecall(lastBlock, inputs)) return "recall-mismatch";
 		}
 		recorded ??= inputs ? inputs.hold : this.#recordedHold(promptDigest);
 		const before = recorded ? this.#heldSettingValues(recorded.settings) : new Map<AnySetting, unknown>();
@@ -4958,6 +4992,21 @@ export class SessionTools {
 		};
 		invalidateToolSchemaMetadata(this.#host.agent.state.tools);
 		return undefined;
+	}
+
+	/** Keep the catch at the frozen recall read: no other bound error authorizes this whole-read exception. */
+	#storedBlockIsRecall(text: string, inputs?: PromptRestoreInputs): boolean {
+		const query = { scope: undefined, texts: [text] };
+		if (!inputs) {
+			return this.#host.sessionManager.readReducer(recallReducer, query).recorded[0] === true;
+		}
+		if (!inputs.recallState) return false;
+		try {
+			return recallReducer.read(inputs.recallState, inputs.now, query).recorded[0] === true;
+		} catch (error) {
+			if (!(error instanceof SessionHistoryNotLoadedError) || !error.pastBound) throw error;
+			throw new FrozenPromptRecallPastBound(error.message, { cause: error });
+		}
 	}
 
 	/**

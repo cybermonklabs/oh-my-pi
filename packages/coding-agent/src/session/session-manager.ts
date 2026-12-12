@@ -105,6 +105,7 @@ import {
 	snapcompactHistoryBlockOptions,
 } from "./session-context";
 import {
+	activeBranch,
 	type BranchSummaryEntry,
 	branchPath,
 	type CompactionEntry,
@@ -1294,6 +1295,15 @@ type MemoryReducerFallbackCause =
 	| string
 	| SessionHistoryNotLoadedError
 	| { kind: "admission" | "capability" | "byte-limit"; reason: string };
+
+/** A deferred reader's open-time leaf and tail; cold entries stay cold until the operation needs them. */
+export interface SessionReducerBranchSnapshot {
+	readonly history: SessionHistory | undefined;
+	readonly provenance: JournalProvenance;
+	readonly wholeRevision: number | undefined;
+	readonly leafId: string | null;
+	readonly tail: readonly SessionEntry[];
+}
 
 /**
  * Where a manager that read its session from a compaction's cut on (`SessionManager.#loadTranscriptTail`) reads the
@@ -9723,10 +9733,68 @@ export class SessionManager {
 		}
 	}
 
+	/** Capture a deferred reader's branch without accessing cold bodies or reading storage. */
+	captureReducerBranch(): SessionReducerBranchSnapshot {
+		return {
+			history: this.#history,
+			provenance: this.#journalProvenance,
+			wholeRevision:
+				this.#journalProvenance.activeWholeWrites === 0 ? this.#journalProvenance.wholeRevision : undefined,
+			leafId: this.#index.leafId(),
+			tail: this.#entries.map(entry => (isColdEntry(entry) ? copyColdEntry(entry) : structuredCloneDeep(entry))),
+		};
+	}
+
+	/**
+	 * Answer a frozen recall refusal along its open-time leaf. The captured prefix and tail still answer after a
+	 * legacy history load, even if the now-loaded entries were edited in memory. A whole-journal write invalidates
+	 * the prefix before or during I/O. The shared fallback retains no cache and ignores benign branch growth.
+	 */
+	async readReducerBranchFallback<State, Answer, Query>(
+		reducer: SessionReducer<State, Answer, Query>,
+		query: Query,
+		snapshot: SessionReducerBranchSnapshot,
+		now: number,
+		refusal: SessionHistoryNotLoadedError,
+		operation: string,
+	): Promise<Answer> {
+		if (!refusal.pastBound) throw refusal;
+		const history = snapshot.history;
+		const current = () =>
+			snapshot.provenance === this.#journalProvenance &&
+			snapshot.wholeRevision !== undefined &&
+			snapshot.wholeRevision === snapshot.provenance.wholeRevision &&
+			snapshot.provenance.activeWholeWrites === 0;
+		if (!current()) {
+			throw new SessionHistoryNotLoadedError(`read a ${operation} transcript after its snapshot changed`);
+		}
+		if (!history) {
+			return fullReadSessionReducer(
+				reducer,
+				snapshot.tail,
+				activeBranch(snapshot.tail, snapshot.leafId),
+				now,
+				query,
+			);
+		}
+		return this.#memoryReducerFallback(
+			reducer,
+			query,
+			history,
+			structuredCloneDeep(snapshot.tail),
+			snapshot.leafId,
+			now,
+			refusal,
+			undefined,
+			operation,
+			current,
+		);
+	}
+
 	/**
 	 * The first Hindsight full-session retain is a deliberate exception to the memory-window byte bound: its upsert needs
-	 * every message. The other whole reads are {@link readReducerWindow}'s. Read the prefix once into this operation's
-	 * own map, never into the manager, then use its cache.
+	 * every message. Other whole reads use {@link readReducerWindow} or {@link readReducerBranchFallback}. Read the prefix
+	 * once into this operation's own map, never into the manager, then use its cache.
 	 * With the messages come the entries the manager holds (`residentTail`, from a partial open's cut on), the file
 	 * order of the first of them (`residentFrom`: the count of entries before the cut, which the history load checks)
 	 * and their messages' estimate versions (`messageVersions`), all taken before the read awaits, for the cache to
@@ -9760,13 +9828,17 @@ export class SessionManager {
 	 */
 	async #memoryOperationEntries(
 		history: SessionHistory,
-		tail: SessionEntry[],
+		tail: readonly SessionEntry[],
 		operation = "memory",
+		currentSnapshot?: () => boolean,
 	): Promise<SessionEntry[]> {
 		const branch = this.#index.branchView(false);
 		const revision = this.#bodyRevision;
 		const entries: SessionEntry[] = [];
 		let headerId: string | undefined;
+		if (currentSnapshot && !currentSnapshot()) {
+			throw new SessionHistoryNotLoadedError(`read a ${operation} transcript after its snapshot changed`);
+		}
 		try {
 			await visitEntriesFromFileStream(
 				history.file,
@@ -9786,9 +9858,11 @@ export class SessionManager {
 			throw new SessionHistoryNotLoadedError(`read a ${operation} transcript (${toError(error).message})`);
 		}
 		if (
-			this.#history !== history ||
-			this.#bodyRevision !== revision ||
-			this.#index.branchView(false) !== branch ||
+			(currentSnapshot
+				? !currentSnapshot()
+				: this.#history !== history ||
+					this.#bodyRevision !== revision ||
+					this.#index.branchView(false) !== branch) ||
 			headerId !== history.sessionId
 		) {
 			throw new SessionHistoryNotLoadedError(`read a ${operation} transcript after its snapshot changed`);
@@ -9814,12 +9888,13 @@ export class SessionManager {
 		reducer: SessionReducer<State, Answer, Query>,
 		query: Query,
 		history: SessionHistory,
-		tail: SessionEntry[],
+		tail: readonly SessionEntry[],
 		leafId: string | null,
 		now: number,
 		cause: MemoryReducerFallbackCause,
 		cache?: SessionReducerWindowCache,
 		operation = "memory",
+		currentSnapshot?: () => boolean,
 	): Promise<Answer> {
 		const reason = typeof cause === "string" ? cause : cause instanceof Error ? cause.message : cause.reason;
 		const kind =
@@ -9848,7 +9923,7 @@ export class SessionManager {
 			case "disagreement":
 				logger.warn(`Session ${operation} window disagrees with transcript`, detail);
 		}
-		const entries = await this.#memoryOperationEntries(history, tail, operation);
+		const entries = await this.#memoryOperationEntries(history, tail, operation, currentSnapshot);
 		if (cache) cache.fullPrefix = entries.slice(0, entries.length - tail.length);
 		const byId = new Map(entries.map(entry => [entry.id, entry]));
 		const leaf = leafId === null ? undefined : byId.get(leafId);
