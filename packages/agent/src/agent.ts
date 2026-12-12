@@ -480,6 +480,8 @@ interface QueuedMessageDelivery {
 		preparations: readonly AgentInputPreparation[];
 		publishedPolicies: readonly AgentMessage[];
 	};
+	/** Its continuation adopted it but has not taken it into a turn yet: no request holds it. */
+	adopted?: true;
 }
 
 interface UndeliveredQueuedBatch {
@@ -1627,18 +1629,24 @@ export class Agent {
 			this.#handoffReprepare.delete(queue);
 			if (this.#retryQueuedMessageClaims) delete this.#retryQueuedMessageClaims[queue];
 			for (const delivery of this.#queuedMessageDeliveries) {
-				// No pending view lists parked handoff input, so a replaced queue keeps it.
-				if (delivery.queue === queue && !delivery.handoff) this.#queuedMessageDeliveries.delete(delivery);
+				// No pending view lists handed-off input, parked or adopted by a continuation that has not taken it
+				// into a turn, so a replaced queue keeps it.
+				if (delivery.queue === queue && !delivery.handoff && !delivery.adopted) {
+					this.#queuedMessageDeliveries.delete(delivery);
+				}
 			}
 		}
 		this.#cancelQueuedMessageClaim(queue, restore);
 	}
 
-	/** Clearing `queue` removes its parked handoff input too, and releases the gate's claim on it. */
-	#dropHandedOff(queue: QueuedMessageQueue): void {
+	/**
+	 * Clearing `queue` removes the handed-off input no turn has taken yet, parked or adopted by its continuation, and
+	 * releases the gate's claim on it. A continuation left with nothing to answer then sends no request.
+	 */
+	#dropHandoffInput(queue: QueuedMessageQueue): void {
 		let dropped: AgentMessage[] | undefined;
 		for (const delivery of this.#queuedMessageDeliveries) {
-			if (!delivery.handoff || delivery.queue !== queue) continue;
+			if ((!delivery.handoff && !delivery.adopted) || delivery.queue !== queue) continue;
 			this.#queuedMessageDeliveries.delete(delivery);
 			dropped ??= [];
 			for (let i = delivery.next; i < delivery.messages.length; i++) dropped.push(delivery.messages[i]);
@@ -1773,6 +1781,7 @@ export class Agent {
 			if (!handoff) continue;
 			delivery.controller = controller;
 			delete delivery.handoff;
+			delivery.adopted = true;
 			for (const preparation of handoff.preparations) this.#stageInputContext(controller, preparation);
 			if (handoff.publishedPolicies.length > 0) {
 				let policies = this.#publishedInputPolicies.get(controller);
@@ -1785,6 +1794,13 @@ export class Agent {
 			messages.push(...delivery.additional);
 		}
 		return messages;
+	}
+
+	/** The continuation took its adopted input into a turn: its request holds it now, as any input a run dequeued. */
+	#takeAdoptedQueuedMessages(controller: AbortController): void {
+		for (const delivery of this.#queuedMessageDeliveries) {
+			if (delivery.controller === controller) delete delivery.adopted;
+		}
 	}
 
 	/** Whether a stopped run has parked unaccepted input in `queue` for its continuation. */
@@ -2527,7 +2543,7 @@ export class Agent {
 	clearSteeringQueue() {
 		this.#steeringQueue = [];
 		this.#cancelQueuedMessagePreparation("steering");
-		this.#dropHandedOff("steering");
+		this.#dropHandoffInput("steering");
 		this.#notifySteeringWaiters();
 		this.#emitQueueChanged();
 	}
@@ -2535,7 +2551,7 @@ export class Agent {
 	clearFollowUpQueue() {
 		this.#followUpQueue = [];
 		this.#cancelQueuedMessagePreparation("followUp");
-		this.#dropHandedOff("followUp");
+		this.#dropHandoffInput("followUp");
 		this.#emitQueueChanged();
 	}
 
@@ -2563,8 +2579,8 @@ export class Agent {
 		this.#liveSteered = [];
 		this.#cancelQueuedMessagePreparation("steering");
 		this.#cancelQueuedMessagePreparation("followUp");
-		this.#dropHandedOff("steering");
-		this.#dropHandedOff("followUp");
+		this.#dropHandoffInput("steering");
+		this.#dropHandoffInput("followUp");
 		this.#queuedMessageOrder = new WeakMap();
 		this.#nextQueuedMessageOrder = 0;
 		this.#notifySteeringWaiters();
@@ -3399,6 +3415,7 @@ export class Agent {
 				const transferred = handedOff?.filter(
 					message => !withdrawn?.has(message) && this.#isUndeliveredQueuedMessage(message),
 				);
+				if (handedOff) this.#takeAdoptedQueuedMessages(loopAbortController);
 				handedOff = undefined;
 				// A newly queued steer follows a transferred batch. Preserve the
 				// existing one-at-a-time boundary for an ordinary opening steer.

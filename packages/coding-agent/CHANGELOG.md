@@ -88,6 +88,7 @@
 
 ### Fixed
 
+- Clearing the queue while a model-return continuation chooses its route no longer sends the returned model an empty request after removing the only input, and the queue gate's claim on that input is released; taking back another queued message at that moment no longer loses the parked input.
 - A queue edit while a model-return handoff holds parked input (taking back or dropping another queued message, clearing the queue, an IRC wake's hold) no longer loses that input: it reaches the returned model once. `withdrawQueued` takes back parked tagged input without an interrupt, since no run holds it, where it reported the input as taken and delivered it; the `/btw` branch drops parked input with the rest of the queue.
 - A steer or follow-up parked for a model-return continuation is drained when that continuation is skipped and the session can resume; next-run steers and interrupt-suppressed follow-ups keep their usual eligibility rules.
 - A `/model` switch during a running task now takes effect at its next turn when the selected model can serve, without a new prompt. The current run keeps its route until that boundary; a cooling or held model does not cause an empty run.
