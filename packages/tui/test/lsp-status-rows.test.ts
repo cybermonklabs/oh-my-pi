@@ -1,4 +1,5 @@
-import { beforeAll, describe, expect, it } from "bun:test";
+import { beforeAll, describe, expect, it, spyOn } from "bun:test";
+import * as os from "node:os";
 import { getThemeByName, setThemeInstance, type Theme } from "../src/theme";
 import { lspToolRenderer } from "../src/tools/lsp";
 
@@ -114,5 +115,27 @@ describe("LSP diagnostics", () => {
 		expect(rows[0]).not.toContain("No issues");
 		expect(rows.join("\n")).toContain("biome");
 		expect(rows.join("\n")).toContain("code 7");
+	});
+
+	it("shows a home path in a Biome failure row as ~ in both diagnostics views", () => {
+		const home = spyOn(os, "homedir").mockReturnValue("/home/alice");
+		try {
+			const text = `${theme.status.error} src/a.ts: all language servers failed (biome: bad /home/alice/p/biome.json)`;
+			const result = { content: [{ type: "text" as const, text }] };
+			const request = { action: "diagnostics" as const, file: "src/a.ts" };
+			const view = lspToolRenderer.describeResult(result, { expanded: false, isPartial: false }, request);
+			for (const [surface, shown] of Object.entries({
+				rows: render(text).join("\n"),
+				native: JSON.stringify(view),
+			})) {
+				expect({
+					surface,
+					shortened: shown.includes("bad ~/p/biome.json"),
+					leaked: shown.includes("/home/alice"),
+				}).toEqual({ surface, shortened: true, leaked: false });
+			}
+		} finally {
+			home.mockRestore();
+		}
 	});
 });

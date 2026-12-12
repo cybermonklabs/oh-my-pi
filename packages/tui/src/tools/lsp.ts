@@ -24,6 +24,7 @@ import {
 	parseDiagnosticMessage,
 	replaceTabs,
 	sanitizeDiagnosticDisplayText,
+	shortenEmbeddedPaths,
 	shortenPath,
 	TRUNCATE_LENGTHS,
 	truncateToWidth,
@@ -435,7 +436,10 @@ function diagnosticsView(lines: string[], theme: Theme): LspResultView {
 	if (parsed.failures.length > 0) meta.push(formatCount("server failure", parsed.failures.length));
 	if (parsed.unreported.length > 0) meta.push(formatCount("unverified file", parsed.unreported.length));
 
-	const raw = (color: ThemeColor) => (line: string) => ({ raw: sanitizeDiagnosticDisplayText(line), color });
+	const raw = (color: ThemeColor) => (line: string) => ({
+		raw: shortenEmbeddedPaths(sanitizeDiagnosticDisplayText(line)),
+		color,
+	});
 	const items: DiagnosticItem[] = [
 		...parsed.failures.map(raw("error")),
 		...parsed.unreported.map(raw("warning")),
@@ -953,8 +957,9 @@ function diagnosticRow(diag: ParsedDiagnostic, key: string): NativeNode {
 
 /** A server failure / partial-failure row: the status icon and the message, in its tone. */
 function statusRow(message: string, tone: "error" | "warning", key: string): NativeNode {
+	const body = text([span(shortenEmbeddedPaths(plainText(message)), tone)], { wrap: "word", grow: 1 });
 	return keyed(
-		row([diagnosticGlyph(tone), text([span(plainText(message), tone)], { wrap: "word", grow: 1 })], {
+		row([diagnosticGlyph(tone), body], {
 			role: tone === "error" ? "omp.tool.error" : "omp.tool.diagnostic",
 		}),
 		key,
@@ -982,7 +987,9 @@ function describeLspDiagnostics(request: Partial<LspParams> | undefined, fallbac
 		...parsed.diagnostics.map((diag, i) => diagnosticRow(diag, `d${i}`)),
 		...parsed.warnings.map((message, i) => statusRow(message, "warning", `w${i}`)),
 	];
-	if (parsed.other.length > 0) rows.push(keyed(code(parsed.other.join("\n"), { wrap: true }), "other"));
+	if (parsed.other.length > 0) {
+		rows.push(keyed(code(shortenEmbeddedPaths(parsed.other.join("\n")), { wrap: true }), "other"));
+	}
 	const hasErrors = parsed.failures.length > 0 || parsed.diagnostics.some(d => d.severity === "error");
 	const meta = compact<TspText>([counts, failed, unverified, rows.length === 0 && "No issues"]);
 	const head = lspNativeHead(request, fallbackAction, meta);

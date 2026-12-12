@@ -1,11 +1,11 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
 import { clearLinterClientCache, getLinterClient } from "../src/lsp/clients";
 import { BiomeClient } from "../src/lsp/clients/biome-client";
-import { scheduleBiomeScan } from "../src/lsp/clients/biome-scheduler";
+import { nextBiomeRequest, scheduleBiomeScan } from "../src/lsp/clients/biome-scheduler";
 import type { Diagnostic, ServerConfig } from "../src/lsp/types";
 import { writeFakeExecutable } from "./helpers/fake-executable";
 
@@ -671,7 +671,7 @@ process.exit(1);
 			range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
 		});
 		// Two sessions resolve different executables or arguments for the same unchanged bytes.
-		const first = scheduleBiomeScan({}, target, "unchanged", "identity-a", async signal => {
+		const first = scheduleBiomeScan({}, nextBiomeRequest(), target, "unchanged", "identity-a", async signal => {
 			events.push("a started");
 			signal.addEventListener("abort", () => events.push("a aborted"), { once: true });
 			started.resolve();
@@ -680,7 +680,7 @@ process.exit(1);
 			return [finding("a")];
 		});
 		await started.promise;
-		const second = scheduleBiomeScan({}, target, "unchanged", "identity-b", async () => {
+		const second = scheduleBiomeScan({}, nextBiomeRequest(), target, "unchanged", "identity-b", async () => {
 			events.push("b started");
 			return [finding("b")];
 		});
@@ -690,6 +690,116 @@ process.exit(1);
 		expect((await second).map(diagnostic => diagnostic.message)).toEqual(["b"]);
 		expect(events).toEqual(["a started", "a finished", "b started"]);
 	});
+
+	test("a request made before a newer state's request cannot cancel the newer scan", async () => {
+		const target = "/biome-request-order/target.ts";
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const finding = (message: string): Diagnostic => ({
+			message,
+			severity: 1,
+			range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+		});
+		let newerSignal: AbortSignal | undefined;
+		// The older request read the target before the newer one, but is admitted after it.
+		const older = nextBiomeRequest();
+		const newer = scheduleBiomeScan({}, nextBiomeRequest(), target, "y", "identity", async signal => {
+			newerSignal = signal;
+			started.resolve();
+			await release.promise;
+			return [finding("y")];
+		}).then(
+			diagnostics => diagnostics.map(diagnostic => diagnostic.message),
+			error => String(error),
+		);
+		await started.promise;
+		try {
+			const stale = scheduleBiomeScan({}, older, target, "x", "identity", async () => [finding("x")]).then(
+				() => "completed",
+				error => String(error),
+			);
+			expect(newerSignal?.aborted).toBe(false);
+			release.resolve();
+			expect(await stale).toMatch(/superseded by a newer target state/);
+			expect(await newer).toEqual(["y"]);
+		} finally {
+			release.resolve();
+			await newer;
+		}
+	});
+
+	test("a request whose target read finishes after a newer request's scan started cannot cancel it", async () => {
+		const root = await fs.realpath(await makeTempDir());
+		const started = path.join(root, "started");
+		const release = path.join(root, "release");
+		const log = path.join(root, "attempts");
+		const command = writeFakeExecutable(
+			root,
+			"biome-request-order",
+			`
+const fs = require("node:fs");
+const target = process.argv.at(-1);
+const content = fs.readFileSync(target, "utf8").trim();
+fs.appendFileSync(${JSON.stringify(log)}, content + "\\n");
+fs.writeFileSync(${JSON.stringify(started)}, "started");
+while (!fs.existsSync(${JSON.stringify(release)})) await Bun.sleep(10);
+console.log(JSON.stringify({diagnostics:[{message:content, severity:"error", category:"lint/test",
+	location:{path:target,start:{line:1,column:1},end:{line:1,column:2}}}]}));
+process.exit(1);
+`,
+		);
+		const target = path.join(root, "target.ts");
+		await Bun.write(target, "x\n");
+		const client = new BiomeClient(biomeConfig(command), root);
+		ownedClients.push(client);
+		const realFile = Bun.file.bind(Bun);
+		const staleRead = Promise.withResolvers<void>();
+		const finishStaleRead = Promise.withResolvers<void>();
+		let held = false;
+		// The first request's state read gets the first bytes, then finishes only on demand.
+		const fileSpy = spyOn(Bun, "file").mockImplementation((source, options) => {
+			const file = realFile(source as string, options);
+			if (held || String(source) !== target) return file;
+			held = true;
+			const bytes = file.arrayBuffer();
+			file.arrayBuffer = async () => {
+				const read = await bytes;
+				staleRead.resolve();
+				await finishStaleRead.promise;
+				return read;
+			};
+			return file;
+		});
+		try {
+			const stale = client.lint(target).then(
+				() => "completed",
+				error => String(error),
+			);
+			await staleRead.promise;
+			await Bun.write(target, "y\n");
+			const latest = client.lint(target).then(
+				diagnostics => diagnostics.map(diagnostic => diagnostic.message),
+				error => String(error),
+			);
+			await waitForFile(started);
+			finishStaleRead.resolve();
+			const staleOutcome = await stale;
+			await Bun.write(release, "release");
+			expect({
+				stale: staleOutcome,
+				latest: await latest,
+				attempts: (await Bun.file(log).text()).trim().split("\n"),
+			}).toEqual({
+				stale: expect.stringMatching(/superseded by a newer target state/),
+				latest: ["y"],
+				attempts: ["y"],
+			});
+		} finally {
+			finishStaleRead.resolve();
+			await Bun.write(release, "release");
+			fileSpy.mockRestore();
+		}
+	}, 10_000);
 
 	test.each(["abort", "dispose"] as const)(
 		"joins native descendant exit on %s and lets the next scan progress",

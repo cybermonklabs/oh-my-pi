@@ -15,7 +15,7 @@ import { type ptree, TempDir } from "@oh-my-pi/pi-utils";
 import { DeferredDiagnostics } from "@oh-my-pi/pi-coding-agent/lsp/deferred-diagnostics";
 import { formatOutputNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
 import { LspTool } from "@oh-my-pi/pi-coding-agent/lsp/tool";
-import { scheduleBiomeScan } from "@oh-my-pi/pi-coding-agent/lsp/clients/biome-scheduler";
+import { nextBiomeRequest, scheduleBiomeScan } from "@oh-my-pi/pi-coding-agent/lsp/clients/biome-scheduler";
 import { clearLinterClientCache } from "@oh-my-pi/pi-coding-agent/lsp/clients";
 import { BiomeClient } from "@oh-my-pi/pi-coding-agent/lsp/clients/biome-client";
 import * as biomeProcess from "@oh-my-pi/pi-coding-agent/lsp/clients/biome-process";
@@ -1266,7 +1266,14 @@ describe("LSP diagnostics freshness", () => {
 		]);
 		vi.spyOn(lspClient, "notifyWorkspaceWatchedFiles").mockResolvedValue();
 		const release = Promise.withResolvers<Diagnostic[]>();
-		const blocker = scheduleBiomeScan({}, `${target}.blocker`, "blocker", cwd, () => release.promise);
+		const blocker = scheduleBiomeScan(
+			{},
+			nextBiomeRequest(),
+			`${target}.blocker`,
+			"blocker",
+			cwd,
+			() => release.promise,
+		);
 		const joined = Promise.withResolvers<void>();
 		let requests = 0;
 		let attempts = 0;
@@ -1275,6 +1282,7 @@ describe("LSP diagnostics freshness", () => {
 		vi.spyOn(BiomeClient.prototype, "lint").mockImplementation((file, signal) => {
 			const pending = scheduleBiomeScan(
 				{},
+				nextBiomeRequest(),
 				file,
 				"unchanged",
 				cwd,
@@ -1529,7 +1537,14 @@ describe("LSP diagnostics freshness", () => {
 		const target = path.join(tempDir.path(), "coalesced.ts");
 		await Bun.write(target, "export const value = 1;\n");
 		const release = Promise.withResolvers<Diagnostic[]>();
-		const blocker = scheduleBiomeScan({}, `${target}.blocker`, "blocker", "coalesced-test", () => release.promise);
+		const blocker = scheduleBiomeScan(
+			{},
+			nextBiomeRequest(),
+			`${target}.blocker`,
+			"blocker",
+			"coalesced-test",
+			() => release.promise,
+		);
 		const explicitJoined = Promise.withResolvers<void>();
 		const deadline = new AbortController();
 		let scans = 0;
@@ -1544,7 +1559,15 @@ describe("LSP diagnostics freshness", () => {
 			createClient: () => ({
 				format: async (_path, content) => content,
 				lint: (_path, signal) => {
-					const pending = scheduleBiomeScan({}, target, "unchanged", "coalesced-test", run, signal);
+					const pending = scheduleBiomeScan(
+						{},
+						nextBiomeRequest(),
+						target,
+						"unchanged",
+						"coalesced-test",
+						run,
+						signal,
+					);
 					explicitJoined.resolve();
 					return pending;
 				},
@@ -1566,15 +1589,21 @@ describe("LSP diagnostics freshness", () => {
 			getFileMutationVersion: () => version,
 		};
 		const automatic = new DeferredDiagnostics(session).begin(target);
-		const pendingAutomatic = scheduleBiomeScan({}, target, "unchanged", "coalesced-test", run, automatic.signal).then(
-			diagnostics => {
-				automatic.onDeferredDiagnostics({
-					messages: diagnostics.map(diagnostic => diagnostic.message),
-					summary: "1 error(s)",
-					errored: true,
-				});
-			},
-		);
+		const pendingAutomatic = scheduleBiomeScan(
+			{},
+			nextBiomeRequest(),
+			target,
+			"unchanged",
+			"coalesced-test",
+			run,
+			automatic.signal,
+		).then(diagnostics => {
+			automatic.onDeferredDiagnostics({
+				messages: diagnostics.map(diagnostic => diagnostic.message),
+				summary: "1 error(s)",
+				errored: true,
+			});
+		});
 		const explicit = new LspTool(session).execute("coalesced-timeout", { action: "diagnostics", file: target });
 		try {
 			await explicitJoined.promise;
