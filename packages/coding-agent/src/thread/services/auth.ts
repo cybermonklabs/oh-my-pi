@@ -23,7 +23,13 @@
  * - The Anthropic slow-mode lane registry: the worker's process singleton takes
  *   its lanes from main's, so every thread shares one state per account.
  */
-import { AuthStorage, type SessionRestrictionLease, type UsageProvider } from "@oh-my-pi/pi-ai";
+import {
+	type ApiKeyResolver,
+	AuthStorage,
+	type ResolvedApiKey,
+	type SessionRestrictionLease,
+	type UsageProvider,
+} from "@oh-my-pi/pi-ai";
 import {
 	AuthBrokerError,
 	AuthBrokerRemovalNotRecordedError,
@@ -191,6 +197,17 @@ function authAvailability(storage: AuthStorage, providers: readonly string[]): A
 	for (const provider of domain) table[provider] = providerAvailability(storage, provider);
 	return table;
 }
+
+/**
+ * A key resolution as it crosses to a worker: `reread` stays on main rather than cross as one
+ * exported function per request. A worker's mirror registry attaches its own.
+ */
+function withoutReread(resolved: ResolvedApiKey | undefined): ResolvedApiKey | undefined {
+	if (resolved?.reread === undefined) return resolved;
+	const { reread: _reread, ...sent } = resolved;
+	return sent;
+}
+
 /** Main-side implementation of {@link AuthStorageProtocol} for one worker. */
 function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStorageProtocol> {
 	return {
@@ -223,8 +240,8 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 		"keys.get": (storage, provider, sessionId, options) => storage.keys.get(provider, sessionId, options),
 		"keys.prefetchUsage": (storage, provider, sessionId, options) =>
 			storage.keys.prefetchUsage(provider, sessionId, options),
-		"keys.getWithCredential": (storage, provider, sessionId, options) =>
-			storage.keys.getWithCredential(provider, sessionId, options),
+		"keys.getWithCredential": async (storage, provider, sessionId, options) =>
+			withoutReread(await storage.keys.getWithCredential(provider, sessionId, options)),
 		"keys.peek": (storage, provider, options) => storage.keys.peek(provider, options),
 		"keys.source": (storage, provider, options) => storage.keys.source(provider, options),
 		"keys.availability": (storage, providers) => authAvailability(storage, providers),
@@ -236,7 +253,14 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 		"keys.removeConfig": (storage, provider) => storage.keys.removeConfig(provider),
 		"keys.clearConfig": storage => storage.keys.clearConfig(),
 		"keys.setResolver": (storage, resolver) => storage.keys.setResolver(resolver),
-		"keys.resolver": (storage, provider, options) => storage.keys.resolver(provider, options),
+		"keys.resolver": (storage, provider, options) => {
+			const resolve = storage.keys.resolver(provider, options);
+			const sent: ApiKeyResolver = async ctx => {
+				const resolved = await resolve(ctx);
+				return typeof resolved === "string" ? resolved : withoutReread(resolved);
+			};
+			return sent;
+		},
 
 		"oauth.login": (storage, provider, ctrl) => storage.oauth.login(provider, ctrl),
 		"oauth.access": (storage, provider, sessionId, options) => storage.oauth.access(provider, sessionId, options),

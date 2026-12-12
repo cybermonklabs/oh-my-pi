@@ -5,6 +5,7 @@ import { isAuthRetryableError, isInvalidatedOAuthTokenError } from "./error/auth
 import { getHeadersFromError, getRetryAfterMsFromHeaders } from "./utils/retry-after";
 import { isAccountPolicyError, isUsageLimit } from "./error/flags";
 import { isConcurrencyCapExclusion, isUsageLimitOutcome } from "./error/rate-limit";
+import { type ApiKeyRereadState, runWithApiKeyReread } from "./utils/api-key-reread";
 
 /**
  * Context passed to an {@link ApiKeyResolver} on each resolution attempt.
@@ -65,6 +66,16 @@ export interface ResolvedApiKey {
 	afterSiblingWait?: boolean;
 	/** Non-secret request scope belonging to this bearer, replaced on account rotation. */
 	oauthIdentity?: OAuthRequestIdentity;
+	/**
+	 * Read the bearer again from its age-limited source (a `!command` config key
+	 * whose output has an age limit, `apiKeyMaxAgeSeconds` in coding-agent's
+	 * `models.yml`), so a driver sends a key read right before the request
+	 * instead of one that aged while the request waited. Present only on a
+	 * resolution from such a source; absent, the bearer is used as resolved.
+	 * Resolves `undefined` when no key is available, and the caller keeps this
+	 * one. Lives in the thread that resolved it: never sent to another thread.
+	 */
+	reread?: (signal?: AbortSignal) => Promise<string | undefined>;
 }
 
 export type ApiKeyResolution = string | ResolvedApiKey | undefined;
@@ -158,8 +169,8 @@ export async function resolveApiKeyOnce(
  *
  * Callers that preflight credentials can pass the returned resolver to the
  * auth-retry driver without making the driver know about that preflight: the
- * first initial resolution reuses `seed` (including its credential identity),
- * and all later resolutions delegate to `resolver`.
+ * first initial resolution reuses `seed` as is (its credential identity and
+ * `reread` included), and all later resolutions delegate to `resolver`.
  */
 export function seedApiKeyResolver(seed: ApiKeyResolution, resolver: ApiKeyResolver): ApiKeyResolver {
 	let seedPending = resolvedApiKeyBearer(seed) !== undefined;
@@ -261,11 +272,18 @@ export function createAuthRetryKeyState(): AuthRetryKeyState {
  * Record `key` as the one an attempt of this operation took to the wire: the
  * retry after it names it to the resolver as the failed key and never sends it
  * again. A driver calls this where the attempt sends the key, not where the
- * resolver returns it.
+ * resolver returns it; after a late read (`rereadApiKey` in
+ * `utils/api-key-reread`) that is the key the read returned.
  */
 export function recordAuthRetryKeySent(state: AuthRetryKeyState, key: string): void {
 	state.attemptedKeys.add(key);
 	state.lastKey = key;
+}
+
+/** The bearer state an attempt sending `key` runs in, when `resolved` can read its bearer again. */
+export function apiKeyRereadStateFor(key: string, resolved: ApiKeyResolution): ApiKeyRereadState | undefined {
+	const reread = typeof resolved === "object" ? resolved.reread : undefined;
+	return reread ? { key, reread } : undefined;
 }
 
 function acceptRetryKey(
@@ -359,6 +377,10 @@ async function runOAuthAttempt<T>(
  * - A resolver that throws on the initial resolve surfaces its cause (a
  *   broker/OAuth/network failure) instead of reading as a missing key; only a
  *   resolver that resolves without a credential is a "No API key" case.
+ * - A resolution with {@link ResolvedApiKey.reread} runs its attempt inside
+ *   `runWithApiKeyReread`: an attempt that waits before it sends (header
+ *   resolution) reads the key again with `rereadApiKey`, and the retry steps
+ *   continue from the key it sent.
  *
  * Used by non-streaming consumers (image generation, web search, completion
  * helpers). The streaming driver in `stream.ts` implements the same policy with
@@ -379,9 +401,13 @@ export async function withAuth<T>(
 
 	const resolver = key;
 	const signal = opts?.signal;
+	let resolution: ApiKeyResolution;
+	const onResolved = (resolved: ApiKeyResolution): void => {
+		resolution = resolved;
+	};
 	let initialKey: string | undefined;
 	try {
-		initialKey = await resolveApiKeyOnce(resolver, signal);
+		initialKey = await resolveApiKeyOnce(resolver, signal, onResolved);
 	} catch (error) {
 		// An abort during the resolve is the caller's cancellation, not a resolver failure.
 		signal?.throwIfAborted();
@@ -401,12 +427,25 @@ export async function withAuth<T>(
 	}
 
 	const state = createAuthRetryKeyState();
+	// One attempt with the latest resolution's bearer state. `attempt` sends the key it is handed, so
+	// that key is recorded as it starts; an attempt whose bearer can be read again sends the key its
+	// last read returned, recorded once it ends.
+	const send = async (attemptKey: string): Promise<T> => {
+		const reread = apiKeyRereadStateFor(attemptKey, resolution);
+		if (!reread) {
+			recordAuthRetryKeySent(state, attemptKey);
+			return attempt(attemptKey);
+		}
+		try {
+			return await runWithApiKeyReread(reread, () => attempt(attemptKey));
+		} finally {
+			recordAuthRetryKeySent(state, reread.key);
+		}
+	};
 	let lastError: unknown;
-	// `attempt` sends the key it is handed, so each is recorded as it starts.
-	recordAuthRetryKeySent(state, initialKey);
 	let reportedError: unknown;
 	try {
-		return await attempt(initialKey);
+		return await send(initialKey);
 	} catch (error) {
 		if (!isAuthError(error)) throw error;
 		lastError = error;
@@ -414,11 +453,10 @@ export async function withAuth<T>(
 	}
 
 	while (true) {
-		const nextKey = await resolveNextAuthRetryKey(state, resolver, lastError, signal);
+		const nextKey = await resolveNextAuthRetryKey(state, resolver, lastError, signal, onResolved);
 		if (nextKey === undefined) break;
-		recordAuthRetryKeySent(state, nextKey);
 		try {
-			return await attempt(nextKey);
+			return await send(nextKey);
 		} catch (error) {
 			if (!isAuthError(error)) throw error;
 			lastError = error;

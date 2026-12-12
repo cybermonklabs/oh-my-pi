@@ -1,0 +1,1362 @@
+/**
+ * Every request path that sends a models.yml provider key, driven with an
+ * age-limited `!command` key (`apiKeyMaxAgeSeconds: 2`) and fake clocks.
+ *
+ * Each row starts with one run of the key command at 0 s (`key-1`). Where the
+ * path resolves headers, that resolution takes 3 s of monotonic time and makes
+ * the command print `key-2` before it returns; the request must then carry
+ * `key-2`, the output of a run that started after the headers, and the command
+ * must have run exactly once more. Where the path resolves no headers, the 3 s
+ * pass before the request.
+ */
+import { afterEach, beforeEach, describe, expect, spyOn, test, vi } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { type } from "@oh-my-pi/omptype";
+import { Agent, type AgentTool, agentLoop, agentPauseGate } from "@oh-my-pi/pi-agent-core";
+import {
+	type CompactionPreparation,
+	compact,
+	DEFAULT_COMPACTION_SETTINGS,
+	generateSummary,
+} from "@oh-my-pi/pi-agent-core/compaction/compaction";
+import { type ChoiceQuestion, completeSimple, streamSimple } from "@oh-my-pi/pi-ai";
+import { createAuthGatewayRouter } from "@oh-my-pi/pi-ai/auth-gateway";
+import { embed } from "@oh-my-pi/pi-ai/embeddings";
+import { generateImage } from "@oh-my-pi/pi-ai/images";
+import { rerank } from "@oh-my-pi/pi-ai/rerank";
+import { synthesizeSpeech } from "@oh-my-pi/pi-ai/speech";
+import { transcribeAudio } from "@oh-my-pi/pi-ai/transcription";
+import type { Api, Context, DispatchHold, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { submitVideo } from "@oh-my-pi/pi-ai/video";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { factoryDroidRegistry } from "@oh-my-pi/pi-catalog/compat/factory-droid";
+import { buildFactoryDroidModel } from "@oh-my-pi/pi-catalog/discovery";
+import { SessionAccountPoolScope } from "@oh-my-pi/pi-coding-agent/config/account-pools";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import * as configValues from "@oh-my-pi/pi-coding-agent/config/resolve-config-value";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { ChainJudge } from "@oh-my-pi/pi-coding-agent/judgment";
+import { createAutoLearnCaptureRunner } from "@oh-my-pi/pi-coding-agent/sdk";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { pauseHeldFetch } from "@oh-my-pi/pi-coding-agent/tools/pause-held-fetch";
+import {
+	getProviderSemaphore,
+	wrapStreamFnWithProviderConcurrency,
+} from "@oh-my-pi/pi-coding-agent/task/provider-concurrency";
+import { searchAnthropic } from "@oh-my-pi/pi-coding-agent/web/search/providers/anthropic";
+import { searchCodex } from "@oh-my-pi/pi-coding-agent/web/search/providers/codex";
+import { GeminiProvider } from "@oh-my-pi/pi-coding-agent/web/search/providers/gemini";
+import { searchOpenAIResponses } from "@oh-my-pi/pi-coding-agent/web/search/providers/openai";
+import { searchOpenRouterGrounded } from "@oh-my-pi/pi-coding-agent/web/search/providers/openrouter";
+import { searchXAI } from "@oh-my-pi/pi-coding-agent/web/search/providers/xai";
+import { embed as embedMemories } from "@oh-my-pi/pi-mnemopi/core/embeddings";
+import { complete as completeMemoryLlm } from "@oh-my-pi/pi-mnemopi/core/local-llm";
+import { Mnemopi } from "@oh-my-pi/pi-mnemopi/core/memory";
+import { withMnemopiRuntimeOptions } from "@oh-my-pi/pi-mnemopi/core/runtime-options";
+import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import * as snapcompact from "@oh-my-pi/snapcompact";
+import { type KeySource, keySource, sentCredential, useFakeClocks } from "./helpers/command-key";
+import { asGlobalFetch } from "./helpers/fetch-mock";
+
+/** Server-sent events; an event with a string `type` also gets an `event:` line. */
+function sse(events: readonly Record<string, unknown>[]): Response {
+	const frames = events.map(event =>
+		typeof event.type === "string"
+			? `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`
+			: `data: ${JSON.stringify(event)}\n\n`,
+	);
+	return new Response(frames.join(""), { status: 200, headers: { "Content-Type": "text/event-stream" } });
+}
+
+/** Minimal successful chat-completions SSE stream for the openai-completions provider. */
+function okChatCompletionStream(): Response {
+	const chunks = [
+		JSON.stringify({
+			id: "cmpl",
+			object: "chat.completion.chunk",
+			choices: [{ index: 0, delta: { role: "assistant", content: "ok" }, finish_reason: null }],
+		}),
+		JSON.stringify({
+			id: "cmpl",
+			object: "chat.completion.chunk",
+			choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+		}),
+		"[DONE]",
+	];
+	return new Response(chunks.map(c => `data: ${c}\n\n`).join(""), {
+		status: 200,
+		headers: { "Content-Type": "text/event-stream" },
+	});
+}
+
+/** `/models` lists one model; every other discovery probe (`/props`, LiteLLM metadata routes) is absent. */
+function discoveryResponse(url: string): Response {
+	if (new URL(url).pathname.endsWith("/models")) return Response.json({ data: [{ id: "found-model" }] });
+	return new Response("not found", { status: 404 });
+}
+
+const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+const IMAGES_RESPONSE = { data: [{ b64_json: PNG }] };
+const TIER_QUESTION: ChoiceQuestion<"low" | "high"> = {
+	type: "choice",
+	instructions: "Choose the reasoning tier.",
+	criteria: { low: "simple", high: "complex" },
+};
+const TYPESAFE_ANSWER = {
+	model: "acme-judge",
+	answers: { level: { type: "choice", choice: "high", probabilities: { low: 0.1, high: 0.9 }, confidence: 0.8 } },
+	usage: { input_tokens: 8, output_tokens: 2 },
+};
+const CONTEXT: Context = { systemPrompt: ["s"], messages: [{ role: "user", content: "hi", timestamp: 0 }] };
+const NOTE_TOOL: AgentTool = {
+	name: "note",
+	label: "note",
+	description: "Remember a fact",
+	parameters: type({}),
+	execute: async () => ({ content: [{ type: "text", text: "noted" }] }),
+};
+
+const CHAT_MODELS = [{ id: "acme-model", name: "acme-model" }];
+const COMPLETIONS = { api: "openai-completions", models: CHAT_MODELS };
+/** Clock moves before the two requests of a path with no header resolution: one at 1 s, one at 3 s. */
+const REQUEST_DELAYS_MS = [1_000, 2_000];
+
+function runnerModels(id: string, api: string, kind: string): { models: Record<string, string>[] } {
+	return { models: [{ id, name: id, api, kind }] };
+}
+
+function compactionPreparation(remoteStreamingV2Enabled: boolean): CompactionPreparation {
+	return {
+		firstKeptEntryId: "kept-1",
+		messagesToSummarize: [{ role: "user", content: "long history", timestamp: 1 }],
+		turnPrefixMessages: [],
+		recentMessages: [{ role: "user", content: "recent", timestamp: 2 }],
+		isSplitTurn: false,
+		tokensBefore: 100_000,
+		fileOps: snapcompact.createFileOps(),
+		settings: { ...DEFAULT_COMPACTION_SETTINGS, remoteStreamingV2Enabled },
+	};
+}
+
+async function drain(stream: AssistantMessageEventStream): Promise<void> {
+	for await (const _event of stream) {
+		// drain
+	}
+	await stream.result();
+}
+
+type Providers = Record<string, Record<string, unknown>>;
+type Responder = (url: string, init: RequestInit | undefined) => Response;
+
+interface RequestPathContext {
+	readonly authStorage: AuthStorage;
+	/** The row's own directory. */
+	readonly tempDir: string;
+	/** Credential each recorded upstream request carried, in order. */
+	readonly sent: string[];
+	readonly key: KeySource;
+	/** A models.yml provider entry whose `apiKey` is the age-limited key command. */
+	provider(fields: Record<string, unknown>): Record<string, unknown>;
+	/** A registry over `providers` whose key command has already run once, at 0 s. */
+	registry(providers: Providers, fetch?: FetchImpl): Promise<ModelRegistry>;
+	model(registry: ModelRegistry, provider: string, id: string): Model<Api>;
+	/** Move the fake monotonic clock forward; the fake wall clock stays still. */
+	advance(ms: number): void;
+	/** Move the monotonic clock 3 s, past the 2 s limit, and make the key command print `key-2`. */
+	passLimit(): void;
+	/** `model` whose header resolution takes 3 s and makes the command print `key-2` before it returns. */
+	slowHeaders<TApi extends Api>(model: Model<TApi>): Model<TApi>;
+	/** The same 3 s header step on the registry method the path calls. */
+	slowRegistryHeaders(registry: ModelRegistry, method: "resolveModelHeaders" | "getProviderHeaders"): void;
+	/** The same 3 s header step on the config-header resolution configured discovery runs first. */
+	slowConfigHeaders(): void;
+	/** A dispatch hold whose `call`-th call (1-based) takes the 3 s of {@link passLimit}; its other calls answer at once. */
+	hold(call?: number): DispatchHold;
+	/** Fetch that records the credential of each request `record` accepts and answers with `respond`. */
+	fetch(respond: Responder, record?: (url: string) => boolean): FetchImpl;
+}
+
+interface RequestPathRow {
+	id: string;
+	/** The request path the row drives: function and file. */
+	path: string;
+	run?: (ctx: RequestPathContext) => Promise<void>;
+	/** Why a listed path has no row. */
+	reason?: string;
+	/** What the recorded requests must carry; defaults to `["key-2"]`. */
+	expected?: string[];
+}
+
+function createContext(tempDir: string, authStorage: AuthStorage): RequestPathContext {
+	const clocks = useFakeClocks();
+	const key = keySource(tempDir);
+
+	const sent: string[] = [];
+	const advance = (ms: number): void => {
+		clocks.monotonicMs += ms;
+	};
+	const passLimit = (): void => {
+		advance(3_000);
+		key.emit("key-2");
+	};
+	let headerStepTaken = false;
+	/** The first header resolution of a row takes the 3 s; later ones are instant. */
+	const headerStep = (): void => {
+		if (headerStepTaken) return;
+		headerStepTaken = true;
+		passLimit();
+	};
+
+	return {
+		authStorage,
+		tempDir,
+		sent,
+		key,
+		provider: fields => ({
+			baseUrl: "https://acme.example.com/v1",
+			apiKey: `!${key.command}`,
+			apiKeyMaxAgeSeconds: 2,
+			...fields,
+		}),
+		async registry(providers, fetch) {
+			const modelsPath = path.join(tempDir, "models.json");
+			await Bun.write(modelsPath, JSON.stringify({ providers }));
+			const registry = new ModelRegistry(authStorage, modelsPath, {
+				fetch,
+				cacheDbPath: path.join(tempDir, "models.db"),
+			});
+			const error = registry.getError();
+			if (error) throw error;
+			for (const provider in providers) await registry.getApiKeyForProvider(provider);
+			return registry;
+		},
+		model(registry, provider, id) {
+			const model = registry.find(provider, id);
+			if (!model) throw new Error(`Expected ${provider}/${id}`);
+			return model;
+		},
+		advance,
+		passLimit,
+		slowHeaders: model => ({
+			...model,
+			resolveHeaders: async signal => {
+				headerStep();
+				return model.resolveHeaders ? await model.resolveHeaders(signal) : model.headers;
+			},
+		}),
+		slowRegistryHeaders(registry, method) {
+			if (method === "resolveModelHeaders") {
+				const resolve = registry.resolveModelHeaders.bind(registry);
+				spyOn(registry, "resolveModelHeaders").mockImplementation(async (model, signal) => {
+					headerStep();
+					return resolve(model, signal);
+				});
+				return;
+			}
+			const resolve = registry.getProviderHeaders.bind(registry);
+			spyOn(registry, "getProviderHeaders").mockImplementation(async provider => {
+				headerStep();
+				return resolve(provider);
+			});
+		},
+		slowConfigHeaders() {
+			const resolve = configValues.resolveConfigHeaders;
+			spyOn(configValues, "resolveConfigHeaders").mockImplementation(async (headers, signal) => {
+				headerStep();
+				return resolve(headers, signal);
+			});
+		},
+		hold(call = 1) {
+			let calls = 0;
+			return () => {
+				calls += 1;
+				if (calls === call) passLimit();
+			};
+		},
+		fetch:
+			(respond, record = () => true) =>
+			async (input, init) => {
+				const url = input instanceof Request ? input.url : String(input);
+				if (record(url)) sent.push(sentCredential(input, init));
+				return respond(url, init);
+			},
+	};
+}
+
+/** One request through the auth gateway's routes, the way `omp auth-gateway stdio` serves its own models. */
+async function routeThroughGateway(
+	ctx: RequestPathContext,
+	model: Model<Api>,
+	pathname: string,
+	body: Record<string, unknown>,
+	fetch: FetchImpl,
+): Promise<void> {
+	const router = createAuthGatewayRouter({ storage: ctx.authStorage, resolveModel: () => model, fetch });
+	try {
+		const response = await router.route(
+			new Request(`http://gateway.test${pathname}`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify(body),
+			}),
+			"test",
+		);
+		await response.arrayBuffer();
+	} finally {
+		router.close();
+	}
+}
+
+const REQUEST_PATHS: RequestPathRow[] = [
+	{
+		id: "I1",
+		path: "agentLoop (agent/src/agent-loop.ts) seeds the key, then wrapStreamFnWithProviderConcurrency (task/provider-concurrency.ts) holds the request 3 s for its slot before streamSimple",
+		async run(ctx) {
+			const settings = Settings.isolated({ "providers.ollama-cloud.maxConcurrency": 1 });
+			const registry = await ctx.registry({ "ollama-cloud": ctx.provider(COMPLETIONS) });
+			const model = ctx.model(registry, "ollama-cloud", "acme-model");
+			const semaphore = getProviderSemaphore(settings, "ollama-cloud");
+			if (!semaphore) throw new Error("Expected an ollama-cloud semaphore");
+			const held = new AssistantMessageEventStream();
+			await wrapStreamFnWithProviderConcurrency(settings, () => held)(model, { messages: [] });
+			const waiting = Promise.withResolvers<void>();
+			const acquire = semaphore.acquire.bind(semaphore);
+			spyOn(semaphore, "acquire").mockImplementation(signal => {
+				waiting.resolve();
+				return acquire(signal);
+			});
+			const loop = agentLoop(
+				[{ role: "user", content: "hi", timestamp: 0 }],
+				{ systemPrompt: ["s"], messages: [], tools: [] },
+				{
+					model,
+					convertToLlm,
+					getApiKey: target => registry.resolver(target),
+					fetch: ctx.fetch(okChatCompletionStream),
+					maxTokens: 16,
+				},
+				undefined,
+				wrapStreamFnWithProviderConcurrency(settings, streamSimple),
+			);
+			try {
+				await waiting.promise;
+				ctx.passLimit();
+			} finally {
+				held.end();
+			}
+			await loop.result();
+		},
+	},
+	{
+		id: "I2a",
+		path: "streamSimple (ai/src/stream.ts) with registry.resolver(model): key read, then headers",
+		async run(ctx) {
+			const registry = await ctx.registry({ acme: ctx.provider(COMPLETIONS) });
+			const model = ctx.model(registry, "acme", "acme-model");
+			await drain(
+				streamSimple(ctx.slowHeaders(model), CONTEXT, {
+					apiKey: registry.resolver(model),
+					fetch: ctx.fetch(okChatCompletionStream),
+					maxTokens: 16,
+				}),
+			);
+		},
+	},
+	{
+		id: "I2b",
+		path: "completeSimple (ai/src/stream.ts) with registry.resolver(model)",
+		async run(ctx) {
+			const registry = await ctx.registry({ acme: ctx.provider(COMPLETIONS) });
+			const model = ctx.model(registry, "acme", "acme-model");
+			await completeSimple(ctx.slowHeaders(model), CONTEXT, {
+				apiKey: registry.resolver(model),
+				fetch: ctx.fetch(okChatCompletionStream),
+				maxTokens: 16,
+			});
+		},
+	},
+	{
+		id: "I4",
+		path: "compact sendV2 (agent/src/compaction/compaction.ts) to requestCompactionV2Streaming: no header resolution, so the 3 s pass before the request",
+		async run(ctx) {
+			const registry = await ctx.registry({
+				acme: ctx.provider({
+					api: "openai-responses",
+					remoteCompaction: { enabled: true, v2StreamingEnabled: true },
+					models: CHAT_MODELS,
+				}),
+			});
+			const model = ctx.model(registry, "acme", "acme-model");
+			ctx.passLimit();
+			await compact(compactionPreparation(true), model, registry.resolver(model), undefined, undefined, {
+				fetch: ctx.fetch(() =>
+					sse([
+						{
+							type: "response.output_item.done",
+							output_index: 0,
+							item: { type: "compaction", encrypted_content: "enc" },
+						},
+						{
+							type: "response.completed",
+							response: { usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } },
+						},
+					]),
+				),
+			});
+		},
+	},
+	{
+		id: "I4b",
+		path: "compact sendV2 (agent/src/compaction/compaction.ts) on an Amazon Bedrock OpenAI route: prepareBedrockCompactionRequest (agent/src/compaction/bedrock.ts) resolves the model headers, then requestCompactionV2Streaming sends",
+		async run(ctx) {
+			const registry = await ctx.registry({
+				acme: ctx.provider({
+					baseUrl: "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1",
+					api: "openai-responses",
+					models: CHAT_MODELS,
+				}),
+			});
+			const model = ctx.model(registry, "acme", "acme-model");
+			await compact(
+				compactionPreparation(true),
+				ctx.slowHeaders(model),
+				registry.resolver(model),
+				undefined,
+				undefined,
+				{
+					fetch: ctx.fetch(() =>
+						sse([
+							{
+								type: "response.output_item.done",
+								output_index: 0,
+								item: { type: "compaction", encrypted_content: "enc" },
+							},
+							{
+								type: "response.completed",
+								response: { usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } },
+							},
+						]),
+					),
+				},
+			);
+		},
+	},
+	{
+		id: "I5",
+		path: "compact sendV1 (agent/src/compaction/compaction.ts) to requestOpenAiRemoteCompaction: no header resolution, so the 3 s pass before the request",
+		async run(ctx) {
+			const registry = await ctx.registry({
+				acme: ctx.provider({
+					api: "openai-responses",
+					remoteCompaction: { enabled: true, v2StreamingEnabled: false },
+					models: CHAT_MODELS,
+				}),
+			});
+			const model = ctx.model(registry, "acme", "acme-model");
+			ctx.passLimit();
+			await compact(compactionPreparation(false), model, registry.resolver(model), undefined, undefined, {
+				fetch: ctx.fetch(() => Response.json({ output: [{ type: "compaction", encrypted_content: "enc" }] })),
+			});
+		},
+	},
+	{
+		id: "I6",
+		path: "generateSummary remote endpoint (agent/src/compaction/compaction.ts) to requestRemoteCompaction /chat/completions (compaction/openai.ts)",
+		async run(ctx) {
+			const registry = await ctx.registry({ acme: ctx.provider(COMPLETIONS) });
+			const model = ctx.model(registry, "acme", "acme-model");
+			await generateSummary(
+				[{ role: "user", content: "long history", timestamp: 1 }],
+				ctx.slowHeaders(model),
+				16_384,
+				registry.resolver(model),
+				undefined,
+				undefined,
+				undefined,
+				{
+					remoteEndpoint: "https://acme.example.com/v1/chat/completions",
+					fetch: ctx.fetch(() => Response.json({ choices: [{ message: { content: "summary" } }] })),
+				},
+			);
+		},
+	},
+	{
+		id: "I7a",
+		path: "generateImage openai-images generations: postJson withAuth (ai/src/images/shared.ts), then headers",
+		async run(ctx) {
+			const registry = await ctx.registry({
+				acme: ctx.provider(runnerModels("acme-image", "openai-images", "image")),
+			});
+			const model = ctx.model(registry, "acme", "acme-image");
+			await generateImage(
+				ctx.slowHeaders(model),
+				{ prompt: "a red circle" },
+				{ apiKey: registry.resolver(model), fetch: ctx.fetch(() => Response.json(IMAGES_RESPONSE)) },
+			);
+		},
+	},
+	{
+		id: "I7b",
+		path: "generateImage openai-images edits: postMultipart withAuth (ai/src/images/shared.ts), then headers",
+		async run(ctx) {
+			const registry = await ctx.registry({
+				openai: ctx.provider(runnerModels("acme-image", "openai-images", "image")),
+			});
+			const model = ctx.model(registry, "openai", "acme-image");
+			await generateImage(
+				ctx.slowHeaders(model),
+				{ prompt: "make it blue", inputImages: [{ data: PNG, mimeType: "image/png" }] },
+				{ apiKey: registry.resolver(model), fetch: ctx.fetch(() => Response.json(IMAGES_RESPONSE)) },
+			);
+		},
+	},
+	{
+		id: "I7c",
+		path: "generateImage google-generative-ai: generateGoogleImage withAuth (ai/src/images/google-generative-ai.ts), then headers",
+		async run(ctx) {
+			const registry = await ctx.registry({
+				acme: ctx.provider(runnerModels("acme-image", "google-generative-ai", "image")),
+			});
+			const model = ctx.model(registry, "acme", "acme-image");
+			await generateImage(
+				ctx.slowHeaders(model),
+				{ prompt: "a red circle" },
+				{
+					apiKey: registry.resolver(model),
+					fetch: ctx.fetch(() =>
+						Response.json({
+							candidates: [{ content: { parts: [{ inlineData: { data: PNG, mimeType: "image/png" } }] } }],
+						}),
+					),
+				},
+			);
+		},
+	},
+	{
+		id: "I7d",
+		path: "generateImage openai-responses carrier: generateHostedImage withAuth (ai/src/images/openai-hosted.ts), then carrier headers",
+		async run(ctx) {
+			const registry = await ctx.registry({ acme: ctx.provider({ api: "openai-responses", models: CHAT_MODELS }) });
+			const model = ctx.model(registry, "acme", "acme-model");
+			await generateImage(
+				model,
+				{ prompt: "a red circle" },
+				{
+					apiKey: registry.resolver(model),
+					carrier: ctx.slowHeaders(model),
+					fetch: ctx.fetch(() => Response.json({ output: [{ type: "image_generation_call", result: PNG }] })),
+				},
+			);
+		},
+	},
+	{
+		id: "I7e",
+		path: "generateImage factory-droid-agent: generateFactoryDroidImage withAuth (ai/src/images/factory-droid.ts), then headers; the model comes from the Factory catalog (models.yml cannot declare this api), the key from the models.yml factory-droid provider",
+		async run(ctx) {
+			const registry = await ctx.registry({ "factory-droid": ctx.provider({}) });
+			const entry = factoryDroidRegistry().find(candidate => candidate.spec.id === "gpt-image-2.5-flare");
+			if (!entry) throw new Error("Expected the Factory gpt-image-2.5-flare model");
+			const model = buildModel(buildFactoryDroidModel(entry));
+			await generateImage(
+				ctx.slowHeaders(model),
+				{ prompt: "a red circle" },
+				{ apiKey: registry.resolver(model), fetch: ctx.fetch(() => Response.json(IMAGES_RESPONSE)) },
+			);
+		},
+	},
+	{
+		id: "I8",
+		path: "synthesizeSpeech openai-speech: postSpeechRequest withAuth (ai/src/speech/transport.ts), then headers",
+		async run(ctx) {
+			const registry = await ctx.registry({
+				acme: ctx.provider(runnerModels("acme-voice", "openai-speech", "tts")),
+			});
+			const model = ctx.model(registry, "acme", "acme-voice");
+			await synthesizeSpeech(
+				ctx.slowHeaders(model),
+				{ text: "hello", format: "mp3" },
+				{ apiKey: registry.resolver(model), fetch: ctx.fetch(() => new Response(new Uint8Array([1, 2, 3]))) },
+			);
+		},
+	},
+	{
+		id: "I9a",
+		path: "rerank openrouter-rerank: rerankOpenRouter withAuth (ai/src/rerank/openrouter-rerank.ts), then headers",
+		async run(ctx) {
+			const registry = await ctx.registry({
+				acme: ctx.provider(runnerModels("acme-rerank", "openrouter-rerank", "rerank")),
+			});
+			const model = ctx.model(registry, "acme", "acme-rerank");
+			await rerank(
+				ctx.slowHeaders(model),
+				{ query: "acme", documents: ["alpha", "beta"] },
+				{
+					apiKey: registry.resolver(model),
+					fetch: ctx.fetch(() => Response.json({ results: [{ index: 0, relevance_score: 0.9 }] })),
+				},
+			);
+		},
+	},
+	{
+		id: "I9b",
+		path: "auth gateway POST /v1/rerank (ai/src/auth-gateway/routes/rerank.ts): gateway key read, then rerankOpenRouter headers",
+		async run(ctx) {
+			const registry = await ctx.registry({
+				acme: ctx.provider(runnerModels("acme-rerank", "openrouter-rerank", "rerank")),
+			});
+			const model = ctx.model(registry, "acme", "acme-rerank");
+			await routeThroughGateway(
+				ctx,
+				ctx.slowHeaders(model),
+				"/v1/rerank",
+				{ model: "acme/acme-rerank", query: "acme", documents: ["alpha"] },
+				ctx.fetch(() => Response.json({ results: [{ index: 0, relevance_score: 0.9 }] })),
+			);
+			// Read after the requests: the row holds the registry whose limits its key has (a collected one drops them).
+			expect(registry.getError()).toBeUndefined();
+		},
+	},
+	{
+		id: "I10a",
+		path: "searchOpenAIResponses withAuth (coding-agent/src/web/search/providers/openai.ts), then resolveModelHeaders",
+		async run(ctx) {
+			const registry = await ctx.registry({ acme: ctx.provider({ api: "openai-responses", models: CHAT_MODELS }) });
+			const model = ctx.model(registry, "acme", "acme-model");
+			ctx.slowRegistryHeaders(registry, "resolveModelHeaders");
+			await searchOpenAIResponses({
+				query: "acme",
+				systemPrompt: "s",
+				authStorage: ctx.authStorage,
+				model,
+				modelRegistry: registry,
+				fetch: ctx.fetch(() =>
+					Response.json({
+						output: [
+							{
+								type: "web_search_call",
+								status: "completed",
+								action: {
+									type: "search",
+									query: "acme",
+									sources: [{ url: "https://alpha.example.com", title: "Alpha" }],
+								},
+							},
+							{ type: "message", content: [{ type: "output_text", text: "answer" }] },
+						],
+					}),
+				),
+			});
+		},
+	},
+	{
+		id: "I10b",
+		path: "searchOpenRouterGrounded withAuth (coding-agent/src/web/search/providers/openrouter.ts), then resolveModelHeaders",
+		async run(ctx) {
+			const registry = await ctx.registry({ acme: ctx.provider(COMPLETIONS) });
+			const model = ctx.model(registry, "acme", "acme-model");
+			ctx.slowRegistryHeaders(registry, "resolveModelHeaders");
+			await searchOpenRouterGrounded({
+				query: "acme",
+				systemPrompt: "s",
+				authStorage: ctx.authStorage,
+				model,
+				modelRegistry: registry,
+				fetch: ctx.fetch(() =>
+					Response.json({ id: "gen-1", model: "acme-model", choices: [{ message: { content: "answer" } }] }),
+				),
+			});
+		},
+	},
+	{
+		id: "I10c",
+		path: "searchXAI: requestXAIResponses withAuth (coding-agent/src/web/search/providers/xai.ts), then resolveModelHeaders",
+		async run(ctx) {
+			const registry = await ctx.registry({ xai: ctx.provider({ api: "openai-responses", models: CHAT_MODELS }) });
+			const model = ctx.model(registry, "xai", "acme-model");
+			ctx.slowRegistryHeaders(registry, "resolveModelHeaders");
+			await searchXAI({
+				query: "acme",
+				systemPrompt: "s",
+				authStorage: ctx.authStorage,
+				model,
+				modelRegistry: registry,
+				fetch: ctx.fetch(() =>
+					Response.json({
+						id: "resp-1",
+						model: "acme-model",
+						output: [{ type: "message", content: [{ type: "output_text", text: "answer" }] }],
+					}),
+				),
+			});
+		},
+	},
+	{
+		id: "I10d",
+		path: "searchAnthropic withAuth (coding-agent/src/web/search/providers/anthropic.ts), then resolveModelHeaders",
+		async run(ctx) {
+			const registry = await ctx.registry({
+				acme: ctx.provider({ api: "anthropic-messages", auth: "apiKey", models: CHAT_MODELS }),
+			});
+			const model = ctx.model(registry, "acme", "acme-model");
+			ctx.slowRegistryHeaders(registry, "resolveModelHeaders");
+			await searchAnthropic({
+				query: "acme",
+				systemPrompt: "s",
+				authStorage: ctx.authStorage,
+				model,
+				modelRegistry: registry,
+				fetch: ctx.fetch(() =>
+					Response.json({
+						id: "msg_acme",
+						model: "acme-model",
+						content: [{ type: "text", text: "answer" }],
+						usage: { input_tokens: 1, output_tokens: 1 },
+					}),
+				),
+			});
+		},
+	},
+	{
+		id: "I10e",
+		path: "GeminiProvider.search google-generative-ai: searchGemini withAuth (coding-agent/src/web/search/providers/gemini.ts), then resolveModelHeaders",
+		async run(ctx) {
+			const registry = await ctx.registry({
+				acme: ctx.provider({
+					baseUrl: "https://acme.example.com/v1beta",
+					api: "google-generative-ai",
+					models: CHAT_MODELS,
+				}),
+			});
+			const model = ctx.model(registry, "acme", "acme-model");
+			ctx.slowRegistryHeaders(registry, "resolveModelHeaders");
+			await new GeminiProvider().search({
+				query: "acme",
+				systemPrompt: "s",
+				authStorage: ctx.authStorage,
+				model,
+				modelRegistry: registry,
+				fetch: ctx.fetch(() => sse([{ candidates: [{ content: { parts: [{ text: "answer" }] } }] }])),
+			});
+		},
+	},
+	{
+		id: "I10f",
+		path: "searchCodex custom endpoint: transport headers (coding-agent/src/web/search/providers/codex.ts), then withAuth",
+		async run(ctx) {
+			const registry = await ctx.registry({
+				acme: ctx.provider({ api: "openai-codex-responses", models: CHAT_MODELS }),
+			});
+			const model = ctx.model(registry, "acme", "acme-model");
+			ctx.slowRegistryHeaders(registry, "resolveModelHeaders");
+			await searchCodex({
+				query: "acme",
+				systemPrompt: "s",
+				authStorage: ctx.authStorage,
+				model,
+				modelRegistry: registry,
+				fetch: ctx.fetch(() =>
+					sse([
+						{
+							type: "response.output_item.done",
+							item: {
+								type: "web_search_call",
+								action: { sources: [{ url: "https://alpha.example.com", title: "Alpha" }] },
+							},
+						},
+						{
+							type: "response.output_item.done",
+							item: { type: "message", content: [{ type: "output_text", text: "answer" }] },
+						},
+						{ type: "response.completed", response: { id: "resp-1", model: "acme-model" } },
+					]),
+				),
+			});
+		},
+	},
+	{
+		id: "I11",
+		path: "ChainJudge native judge: #createJudge resolveModelHeaders (coding-agent/src/judgment/index.ts), then NativeJudge withAuth (ai/src/judgment/native.ts) on the global fetch",
+		async run(ctx) {
+			const registry = await ctx.registry({
+				acme: ctx.provider({
+					baseUrl: "https://acme.example.com",
+					...runnerModels("acme-judge", "typesafe", "judge"),
+				}),
+			});
+			ctx.slowRegistryHeaders(registry, "resolveModelHeaders");
+			const fetch = ctx.fetch(() => Response.json(TYPESAFE_ANSWER));
+			spyOn(globalThis, "fetch").mockImplementation(asGlobalFetch(fetch));
+			const settings = Settings.isolated({ modelRoles: { judge: "acme/acme-judge" } });
+			await new ChainJudge({ settings, registry, purpose: "test" }).judge({
+				state: "redesign the scheduler",
+				questions: { level: TIER_QUESTION },
+			});
+		},
+	},
+	{
+		id: "I12",
+		path: "createAutoLearnCaptureRunner (coding-agent/src/sdk.ts) freezes the source model's headers, then the capture agent loop reads the key",
+		async run(ctx) {
+			const registry = await ctx.registry({ acme: ctx.provider(COMPLETIONS) });
+			const model = ctx.model(registry, "acme", "acme-model");
+			const fetch = ctx.fetch(okChatCompletionStream);
+			const sourceAgent = new Agent({
+				initialState: {
+					model: ctx.slowHeaders(model),
+					systemPrompt: ["s"],
+					tools: [],
+					messages: [{ role: "user", content: "hi", timestamp: 0 }],
+				},
+				convertToLlm,
+				getApiKey: target => registry.resolver(target),
+			});
+			const runCapture = createAutoLearnCaptureRunner({
+				sourceAgent,
+				captureTools: () => [NOTE_TOOL],
+				createAgent: options =>
+					new Agent({
+						...options,
+						convertToLlm,
+						streamFn: (target, context, streamOptions) =>
+							streamSimple(target, context, { ...streamOptions, fetch }),
+					}),
+			});
+			await runCapture("note one fact");
+		},
+	},
+	{
+		id: "I13a",
+		path: "configured discovery openai-models-list: config headers (coding-agent/src/config/model-registry.ts), then discoverOpenAIModelsList withAuth (config/model-discovery.ts)",
+		async run(ctx) {
+			const fetch = ctx.fetch(discoveryResponse, url => url.endsWith("/models"));
+			const registry = await ctx.registry(
+				{ acme: ctx.provider({ api: "openai-completions", discovery: { type: "openai-models-list" } }) },
+				fetch,
+			);
+			ctx.slowConfigHeaders();
+			await registry.refreshProvider("acme", "online");
+		},
+	},
+	{
+		id: "I13b",
+		path: "configured discovery llama.cpp: config headers (coding-agent/src/config/model-registry.ts), then discoverLlamaCppModelsAt withAuth (config/model-discovery.ts)",
+		async run(ctx) {
+			const fetch = ctx.fetch(discoveryResponse, url => url.endsWith("/models"));
+			const registry = await ctx.registry(
+				{
+					acme: ctx.provider({
+						baseUrl: "https://acme.example.com",
+						api: "openai-completions",
+						discovery: { type: "llama.cpp" },
+					}),
+				},
+				fetch,
+			);
+			ctx.slowConfigHeaders();
+			await registry.refreshProvider("acme", "online");
+		},
+	},
+	{
+		id: "I13c",
+		path: "configured discovery proxy: config headers (coding-agent/src/config/model-registry.ts), then discoverProxyModels withAuth (config/model-discovery.ts)",
+		async run(ctx) {
+			const fetch = ctx.fetch(discoveryResponse, url => url.endsWith("/models"));
+			const registry = await ctx.registry(
+				{ acme: ctx.provider({ api: "openai-completions", discovery: { type: "proxy" } }) },
+				fetch,
+			);
+			ctx.slowConfigHeaders();
+			await registry.refreshProvider("acme", "online");
+		},
+	},
+	{
+		id: "I13d",
+		path: "configured discovery litellm: config headers (coding-agent/src/config/model-registry.ts), then discoverLiteLLMModels withAuth (config/model-discovery.ts), first metadata probe recorded",
+		async run(ctx) {
+			const fetch = ctx.fetch(discoveryResponse, url => url.endsWith("/model_group/info"));
+			const registry = await ctx.registry(
+				{ acme: ctx.provider({ api: "openai-completions", discovery: { type: "litellm" } }) },
+				fetch,
+			);
+			ctx.slowConfigHeaders();
+			await registry.refreshProvider("acme", "online");
+		},
+	},
+	{
+		id: "I14",
+		path: "refreshSelectedModelMetadata llama.cpp: resolveModelHeaders (coding-agent/src/config/model-registry.ts) carries the key only in the authHeader bearer",
+		async run(ctx) {
+			const fetch = ctx.fetch(discoveryResponse, url => url.endsWith("/models"));
+			const registry = await ctx.registry(
+				{
+					acme: ctx.provider({
+						baseUrl: "https://acme.example.com",
+						api: "openai-completions",
+						authHeader: true,
+						discovery: { type: "llama.cpp" },
+						models: CHAT_MODELS,
+					}),
+				},
+				fetch,
+			);
+			const model = ctx.model(registry, "acme", "acme-model");
+			ctx.slowRegistryHeaders(registry, "resolveModelHeaders");
+			await registry.refreshSelectedModelMetadata(model);
+		},
+	},
+	{
+		id: "I15a",
+		path: "ModelRegistry.getApiKeyAndHeaders (coding-agent/src/config/model-registry.ts): provider headers, then key",
+		async run(ctx) {
+			const registry = await ctx.registry({ acme: ctx.provider(COMPLETIONS) });
+			const model = ctx.model(registry, "acme", "acme-model");
+			ctx.slowRegistryHeaders(registry, "getProviderHeaders");
+			const auth = await registry.getApiKeyAndHeaders(model);
+			if (!auth.ok) throw new Error(auth.error);
+			ctx.sent.push(auth.apiKey ?? "");
+		},
+	},
+	{
+		id: "I15b",
+		path: "SessionAccountPoolScope registry getApiKeyAndHeaders (coding-agent/src/config/account-pools.ts): provider headers, then key",
+		async run(ctx) {
+			const registry = await ctx.registry({ acme: ctx.provider(COMPLETIONS) });
+			const model = ctx.model(registry, "acme", "acme-model");
+			ctx.slowRegistryHeaders(registry, "getProviderHeaders");
+			const scoped = new SessionAccountPoolScope(ctx.authStorage, {}, "session-1").registry(registry);
+			const auth = await scoped.getApiKeyAndHeaders(model);
+			if (!auth.ok) throw new Error(auth.error);
+			ctx.sent.push(auth.apiKey ?? "");
+		},
+	},
+	{
+		id: "I16a",
+		path: "auth gateway POST /v1/chat/completions (ai/src/auth-gateway/server.ts): gateway key read, then completeSimple and its headers (ai/src/stream.ts)",
+		async run(ctx) {
+			const registry = await ctx.registry({ acme: ctx.provider(COMPLETIONS) });
+			const model = ctx.model(registry, "acme", "acme-model");
+			await routeThroughGateway(
+				ctx,
+				ctx.slowHeaders(model),
+				"/v1/chat/completions",
+				{ model: "acme/acme-model", messages: [{ role: "user", content: "hi" }], stream: false },
+				ctx.fetch(okChatCompletionStream),
+			);
+			// Read after the requests: the row holds the registry whose limits its key has (a collected one drops them).
+			expect(registry.getError()).toBeUndefined();
+		},
+	},
+	{
+		id: "I16b",
+		path: "auth gateway POST /v1/images/generations (ai/src/auth-gateway/routes/images.ts): gateway key read, then postJson headers",
+		async run(ctx) {
+			const registry = await ctx.registry({
+				acme: ctx.provider(runnerModels("acme-image", "openai-images", "image")),
+			});
+			const model = ctx.model(registry, "acme", "acme-image");
+			await routeThroughGateway(
+				ctx,
+				ctx.slowHeaders(model),
+				"/v1/images/generations",
+				{ model: "acme/acme-image", prompt: "a red circle" },
+				ctx.fetch(() => Response.json(IMAGES_RESPONSE)),
+			);
+			// Read after the requests: the row holds the registry whose limits its key has (a collected one drops them).
+			expect(registry.getError()).toBeUndefined();
+		},
+	},
+	{
+		id: "I16c",
+		path: "auth gateway POST /v1/audio/speech (ai/src/auth-gateway/routes/speech.ts): gateway key read, then postSpeechRequest headers",
+		async run(ctx) {
+			const registry = await ctx.registry({
+				acme: ctx.provider(runnerModels("acme-voice", "openai-speech", "tts")),
+			});
+			const model = ctx.model(registry, "acme", "acme-voice");
+			await routeThroughGateway(
+				ctx,
+				ctx.slowHeaders(model),
+				"/v1/audio/speech",
+				{ model: "acme/acme-voice", input: "hello", response_format: "mp3" },
+				ctx.fetch(() => new Response(new Uint8Array([1, 2, 3]))),
+			);
+			// Read after the requests: the row holds the registry whose limits its key has (a collected one drops them).
+			expect(registry.getError()).toBeUndefined();
+		},
+	},
+	{
+		id: "I16d",
+		path: "auth gateway POST /v1/systemone (ai/src/auth-gateway/routes/systemone.ts): the judge gets no headers, so the 3 s pass before the request",
+		async run(ctx) {
+			const registry = await ctx.registry({
+				acme: ctx.provider({
+					baseUrl: "https://acme.example.com",
+					...runnerModels("acme-judge", "typesafe", "judge"),
+				}),
+			});
+			const model = ctx.model(registry, "acme", "acme-judge");
+			ctx.passLimit();
+			await routeThroughGateway(
+				ctx,
+				model,
+				"/v1/systemone",
+				{ model: "acme/acme-judge", state: "redesign the scheduler", questions: { level: TIER_QUESTION } },
+				ctx.fetch(() => Response.json(TYPESAFE_ANSWER)),
+			);
+			// Read after the requests: the row holds the registry whose limits its key has (a collected one drops them).
+			expect(registry.getError()).toBeUndefined();
+		},
+	},
+	{
+		id: "I17a",
+		path: "transcribeAudio openai-transcriptions withAuth (ai/src/transcription/openai-transcriptions.ts), no header resolution: a request at 1 s, then one at 3 s",
+		expected: ["key-1", "key-2"],
+		async run(ctx) {
+			const registry = await ctx.registry({
+				acme: ctx.provider(runnerModels("acme-listen", "openai-transcriptions", "stt")),
+			});
+			const model = ctx.model(registry, "acme", "acme-listen");
+			const fetch = ctx.fetch(() => Response.json({ text: "hello" }));
+			ctx.key.emit("key-2");
+			for (const delayMs of REQUEST_DELAYS_MS) {
+				ctx.advance(delayMs);
+				await transcribeAudio(
+					model,
+					{ audio: new Uint8Array([1, 2, 3]), mimeType: "audio/wav", responseFormat: "json" },
+					{ apiKey: registry.resolver(model), fetch },
+				);
+			}
+		},
+	},
+	{
+		id: "I17b",
+		path: "embed openai-embeddings withAuth (ai/src/embeddings/openai-embeddings.ts), no header resolution: a request at 1 s, then one at 3 s",
+		expected: ["key-1", "key-2"],
+		async run(ctx) {
+			const registry = await ctx.registry({
+				acme: ctx.provider(runnerModels("acme-embed", "openai-embeddings", "embedding")),
+			});
+			const model = ctx.model(registry, "acme", "acme-embed");
+			const fetch = ctx.fetch(() => Response.json({ data: [{ index: 0, embedding: [0.5] }], model: "acme-embed" }));
+			ctx.key.emit("key-2");
+			for (const delayMs of REQUEST_DELAYS_MS) {
+				ctx.advance(delayMs);
+				await embed(
+					model,
+					{ input: "hello", encodingFormat: "float" },
+					{ apiKey: registry.resolver(model), fetch },
+				);
+			}
+		},
+	},
+	{
+		id: "I17c",
+		path: "submitVideo openrouter-video: authenticatedFetch withAuth (ai/src/video/openrouter-video.ts), no header resolution: a request at 1 s, then one at 3 s",
+		expected: ["key-1", "key-2"],
+		async run(ctx) {
+			const registry = await ctx.registry({
+				acme: ctx.provider(runnerModels("acme-video", "openrouter-video", "video")),
+			});
+			const model = ctx.model(registry, "acme", "acme-video");
+			const fetch = ctx.fetch(() => Response.json({ id: "job-1", status: "queued" }));
+			ctx.key.emit("key-2");
+			for (const delayMs of REQUEST_DELAYS_MS) {
+				ctx.advance(delayMs);
+				await submitVideo(model, { prompt: "a red circle" }, { apiKey: registry.resolver(model), fetch });
+			}
+		},
+	},
+	{
+		id: "I18",
+		path: "resolveModelHeaders with authHeader: createConfigHeaderResolver (coding-agent/src/config/resolve-config-value.ts) puts the key in Authorization, read at 1 s, then at 3 s",
+		expected: ["key-1", "key-2"].map(token => `Bearer ${token}`),
+		async run(ctx) {
+			const registry = await ctx.registry({ acme: ctx.provider({ ...COMPLETIONS, authHeader: true }) });
+			const model = ctx.model(registry, "acme", "acme-model");
+			ctx.key.emit("key-2");
+			for (const delayMs of REQUEST_DELAYS_MS) {
+				ctx.advance(delayMs);
+				ctx.sent.push((await registry.resolveModelHeaders(model))?.Authorization ?? "");
+			}
+		},
+	},
+	{
+		id: "H1",
+		path: "streamSimple (ai/src/stream.ts): the chokepoint sends at 0 s, then transportFetch (ai/src/utils/transport-fetch.ts) holds the HTTP request 3 s at the caller's beforeDispatch",
+		async run(ctx) {
+			const registry = await ctx.registry({ acme: ctx.provider(COMPLETIONS) });
+			const model = ctx.model(registry, "acme", "acme-model");
+			await drain(
+				streamSimple(model, CONTEXT, {
+					apiKey: registry.resolver(model),
+					fetch: ctx.fetch(okChatCompletionStream),
+					beforeDispatch: ctx.hold(2),
+					maxTokens: 16,
+				}),
+			);
+		},
+	},
+	{
+		id: "H2",
+		path: "generateSummary remote endpoint to requestRemoteCompaction /chat/completions (agent/src/compaction/openai.ts): key read and headers built, then the beforeDispatch hold",
+		async run(ctx) {
+			const registry = await ctx.registry({ acme: ctx.provider(COMPLETIONS) });
+			const model = ctx.model(registry, "acme", "acme-model");
+			await generateSummary(
+				[{ role: "user", content: "long history", timestamp: 1 }],
+				model,
+				16_384,
+				registry.resolver(model),
+				undefined,
+				undefined,
+				undefined,
+				{
+					remoteEndpoint: "https://acme.example.com/v1/chat/completions",
+					beforeDispatch: ctx.hold(),
+					fetch: ctx.fetch(() => Response.json({ choices: [{ message: { content: "summary" } }] })),
+				},
+			);
+		},
+	},
+	{
+		id: "H3a",
+		path: "compact sendV1 to requestOpenAiRemoteCompaction (agent/src/compaction/openai.ts): key read, then the model's header step",
+		async run(ctx) {
+			const registry = await ctx.registry({
+				acme: ctx.provider({
+					api: "openai-responses",
+					remoteCompaction: { enabled: true, v2StreamingEnabled: false },
+					models: CHAT_MODELS,
+				}),
+			});
+			const model = ctx.model(registry, "acme", "acme-model");
+			await compact(
+				compactionPreparation(false),
+				ctx.slowHeaders(model),
+				registry.resolver(model),
+				undefined,
+				undefined,
+				{
+					fetch: ctx.fetch(() => Response.json({ output: [{ type: "compaction", encrypted_content: "enc" }] })),
+				},
+			);
+		},
+	},
+	{
+		id: "H3b",
+		path: "compact sendV1 to requestOpenAiRemoteCompaction (agent/src/compaction/openai.ts): key read and headers built, then the beforeDispatch hold",
+		async run(ctx) {
+			const registry = await ctx.registry({
+				acme: ctx.provider({
+					api: "openai-responses",
+					remoteCompaction: { enabled: true, v2StreamingEnabled: false },
+					models: CHAT_MODELS,
+				}),
+			});
+			const model = ctx.model(registry, "acme", "acme-model");
+			await compact(compactionPreparation(false), model, registry.resolver(model), undefined, undefined, {
+				beforeDispatch: ctx.hold(),
+				fetch: ctx.fetch(() => Response.json({ output: [{ type: "compaction", encrypted_content: "enc" }] })),
+			});
+		},
+	},
+	{
+		id: "H4",
+		path: "compact sendV2 to requestCompactionV2Streaming (agent/src/compaction/compaction-v2-streaming.ts): key read, then the attempt's beforeDispatch hold",
+		async run(ctx) {
+			const registry = await ctx.registry({
+				acme: ctx.provider({
+					api: "openai-responses",
+					remoteCompaction: { enabled: true, v2StreamingEnabled: true },
+					models: CHAT_MODELS,
+				}),
+			});
+			const model = ctx.model(registry, "acme", "acme-model");
+			await compact(compactionPreparation(true), model, registry.resolver(model), undefined, undefined, {
+				beforeDispatch: ctx.hold(),
+				fetch: ctx.fetch(() =>
+					sse([
+						{
+							type: "response.output_item.done",
+							output_index: 0,
+							item: { type: "compaction", encrypted_content: "enc" },
+						},
+						{
+							type: "response.completed",
+							response: { usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } },
+						},
+					]),
+				),
+			});
+		},
+	},
+	{
+		id: "H5",
+		path: "ChainJudge native judge: NativeJudge withAuth (ai/src/judgment/native.ts) reads the key, then the attempt's beforeDispatch hold (the caller's, behind the /pause hold ChainJudge adds)",
+		async run(ctx) {
+			const registry = await ctx.registry({
+				acme: ctx.provider({
+					baseUrl: "https://acme.example.com",
+					...runnerModels("acme-judge", "typesafe", "judge"),
+				}),
+			});
+			const fetch = ctx.fetch(() => Response.json(TYPESAFE_ANSWER));
+			spyOn(globalThis, "fetch").mockImplementation(asGlobalFetch(fetch));
+			const settings = Settings.isolated({ modelRoles: { judge: "acme/acme-judge" } });
+			await new ChainJudge({ settings, registry, purpose: "test" }).judge(
+				{ state: "redesign the scheduler", questions: { level: TIER_QUESTION } },
+				{ beforeDispatch: ctx.hold() },
+			);
+		},
+	},
+	{
+		id: "H6",
+		path: "mnemopi embed (mnemopi/src/core/embeddings.ts) with a models.yml provider's key resolver, as the memory backend passes one: key read, then the instance's beforeDispatch hold",
+		async run(ctx) {
+			const registry = await ctx.registry({ acme: ctx.provider(COMPLETIONS) });
+			const fetch = ctx.fetch((_url, init) => {
+				const { input } = JSON.parse(String(init?.body)) as { input: string[] };
+				return Response.json({ data: input.map(() => ({ embedding: [1, 2, 3] })) });
+			});
+			spyOn(globalThis, "fetch").mockImplementation(asGlobalFetch(fetch));
+			const memory = new Mnemopi({
+				dbPath: path.join(ctx.tempDir, "mnemopi.db"),
+				reconcile: false,
+				embeddings: {
+					model: "acme-embedding",
+					apiUrl: "https://acme.example.com/v1",
+					apiKey: registry.resolver("acme"),
+				},
+				beforeDispatch: ctx.hold(),
+			});
+			try {
+				await withMnemopiRuntimeOptions(memory.runtimeOptions, () => embedMemories(["held memory"]));
+			} finally {
+				memory.close();
+			}
+		},
+	},
+	{
+		id: "H7",
+		path: "mnemopi remote completion callRemoteLlm (mnemopi/src/core/local-llm.ts) with a models.yml provider's key resolver: key read, then the instance's beforeDispatch hold",
+		async run(ctx) {
+			const registry = await ctx.registry({ acme: ctx.provider(COMPLETIONS) });
+			const memory = new Mnemopi({
+				dbPath: path.join(ctx.tempDir, "mnemopi.db"),
+				reconcile: false,
+				llm: { baseUrl: "https://acme.example.com/v1", apiKey: registry.resolver("acme"), model: "acme-model" },
+				beforeDispatch: ctx.hold(),
+			});
+			try {
+				await withMnemopiRuntimeOptions(memory.runtimeOptions, () =>
+					completeMemoryLlm("summarize", 0.3, {
+						fetch: ctx.fetch(() => Response.json({ choices: [{ message: { content: "summary" } }] })),
+					}),
+				);
+			} finally {
+				memory.close();
+			}
+		},
+	},
+	{
+		id: "H8",
+		path: "generateImage openai-images through pauseHeldFetch (coding-agent/src/tools/pause-held-fetch.ts), as the image tool sends it: key read and headers built, then the /pause hold",
+		async run(ctx) {
+			const registry = await ctx.registry({
+				acme: ctx.provider(runnerModels("acme-image", "openai-images", "image")),
+			});
+			const model = ctx.model(registry, "acme", "acme-image");
+			const hold = ctx.hold();
+			spyOn(agentPauseGate, "dispatchHold").mockImplementation(() => hold);
+			await generateImage(
+				model,
+				{ prompt: "a red circle" },
+				{
+					apiKey: registry.resolver(model),
+					fetch: pauseHeldFetch(
+						ctx.fetch(() => Response.json(IMAGES_RESPONSE)),
+						model,
+					),
+				},
+			);
+		},
+	},
+	{
+		id: "H9",
+		path: "synthesizeSpeech openai-speech through pauseHeldFetch (coding-agent/src/tools/pause-held-fetch.ts), as the tts tool sends it: key read and headers built, then the /pause hold",
+		async run(ctx) {
+			const registry = await ctx.registry({
+				acme: ctx.provider(runnerModels("acme-voice", "openai-speech", "tts")),
+			});
+			const model = ctx.model(registry, "acme", "acme-voice");
+			const hold = ctx.hold();
+			spyOn(agentPauseGate, "dispatchHold").mockImplementation(() => hold);
+			await synthesizeSpeech(
+				model,
+				{ text: "hello", format: "mp3" },
+				{
+					apiKey: registry.resolver(model),
+					fetch: pauseHeldFetch(
+						ctx.fetch(() => new Response(new Uint8Array([1, 2, 3]))),
+						model,
+					),
+				},
+			);
+		},
+	},
+	{
+		id: "H10",
+		path: "a socket send after the chokepoint: the Cursor HTTP/2 run request (ai/src/providers/cursor.ts), the Responses and Codex websocket handshakes (ai/src/providers/openai-responses.ts, ai/src/providers/responses-websocket-connection.ts), the GitLab Duo workflow socket (ai/src/providers/gitlab-duo-workflow.ts)",
+		reason:
+			"These transports get the key from the provider chokepoint, which reads it after the dispatch holds open (K1, H1), and then hold once more at their own socket send. Only a hold that closes again after the chokepoint opened outlives that read; the provider then answers 401, and the auth retry runs the command once and sends again. GitLab Duo's socket carries a token minted after its holds, and the key goes out only on its held HTTP setup requests, which H1 covers.",
+	},
+	{
+		id: "3",
+		path: "stream() and complete() given a string key (ai/src/stream.ts)",
+		reason:
+			"The caller hands over the key string; no models.yml command is read on this path, so there is no output whose age could pass the limit.",
+	},
+	{
+		id: "17b",
+		path: "key reads with no header resolution through authStorage.keys.resolver(...) or withAuth: web search deepseek, ollama, synthetic, kimi, brave, kagi, exa, firecrawl, jina, keenable, parallel, sofya, tavily, tinyfish, zai; images google-antigravity; mnemopi extraction client",
+		reason:
+			"Nothing between the key read and the send can take time, so no read goes stale inside the request; I17a to I17c hold the age rule at the key read these paths share. Mnemopi's embeddings and remote completion wait at a dispatch hold: H6 and H7.",
+	},
+];
+
+describe("apiKeyMaxAgeSeconds on every request path", () => {
+	let tempDir = "";
+	let authStorage: AuthStorage;
+
+	beforeEach(async () => {
+		tempDir = path.join(os.tmpdir(), `pi-test-command-key-paths-${Snowflake.next()}`);
+		fs.mkdirSync(tempDir, { recursive: true });
+		authStorage = await AuthStorage.create(":memory:");
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+		authStorage.close();
+		if (!tempDir || !fs.existsSync(tempDir)) return;
+		try {
+			removeSyncWithRetries(tempDir);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EBUSY") throw error;
+		}
+	});
+
+	for (const row of REQUEST_PATHS) {
+		const run = row.run;
+		if (!run) continue;
+		test(`${row.id} ${row.path}`, async () => {
+			const ctx = createContext(tempDir, authStorage);
+			await run(ctx);
+			expect(ctx.sent).toEqual(row.expected ?? ["key-2"]);
+			expect(ctx.key.runs()).toBe(2);
+		});
+	}
+});

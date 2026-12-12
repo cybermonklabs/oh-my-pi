@@ -4,6 +4,7 @@ import type { ApiKey } from "../auth-retry";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import type { ImageContent } from "../types";
+import { rereadApiKey } from "../utils/api-key-reread";
 import type { GeneratedImage, ImageInput } from "./types";
 
 export class ImageApiError extends AIError.ProviderHttpError {
@@ -83,12 +84,15 @@ export async function postJson(options: {
 }): Promise<unknown> {
 	return withAuth(
 		options.apiKey,
-		async key => {
+		async resolvedKey => {
+			const configuredHeaders = await modelHeaders(options.model, options.signal);
+			// Read after the header step: a slow header must not age an age-limited key.
+			const key = await rereadApiKey(resolvedKey, options.signal);
 			const url = typeof options.url === "string" ? options.url : options.url(key);
 			const response = await options.fetch(url, {
 				method: "POST",
 				headers: {
-					...(await modelHeaders(options.model, options.signal)),
+					...configuredHeaders,
 					Authorization: `Bearer ${key}`,
 					"Content-Type": "application/json",
 					"User-Agent": USER_AGENT,
@@ -112,12 +116,15 @@ export async function postMultipart(options: {
 }): Promise<unknown> {
 	return withAuth(
 		options.apiKey,
-		async key => {
+		async resolvedKey => {
+			const configuredHeaders = await modelHeaders(options.model, options.signal);
+			// Read after the header step: a slow header must not age an age-limited key.
+			const key = await rereadApiKey(resolvedKey, options.signal);
 			const url = typeof options.url === "string" ? options.url : options.url(key);
 			const response = await options.fetch(url, {
 				method: "POST",
 				headers: {
-					...(await modelHeaders(options.model, options.signal)),
+					...configuredHeaders,
 					Authorization: `Bearer ${key}`,
 					"User-Agent": USER_AGENT,
 				},

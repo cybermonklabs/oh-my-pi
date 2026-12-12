@@ -2,6 +2,7 @@ import { type Api, type AuthStorage, type Model, withAuth } from "@oh-my-pi/pi-a
 import { guardModelRequest } from "@oh-my-pi/pi-ai/model-call-guard";
 import { applySessionHeader } from "@oh-my-pi/pi-ai/providers/inference-headers";
 import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
+import { rereadApiKey } from "@oh-my-pi/pi-ai/utils/api-key-reread";
 import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { asRecord } from "@oh-my-pi/pi-utils";
 import {
@@ -234,9 +235,11 @@ export async function searchOpenAIResponses(params: SearchParams): Promise<Searc
 		keyOrResolver,
 		// A model call like any other: each attempt passes the model-call checkpoint, which holds it while a
 		// hold stands on this model and records a refusal it meets (the query is drawn from the conversation).
-		apiKey =>
+		resolvedKey =>
 			guardModelRequest(params.model, async () => {
 				const configuredHeaders = await params.modelRegistry.resolveModelHeaders(params.model, params.signal);
+				// Read after the header step: a slow header must not age an age-limited key.
+				const apiKey = await rereadApiKey(resolvedKey, params.signal);
 				const headers = new Headers(configuredHeaders);
 				headers.set("Authorization", `Bearer ${apiKey}`);
 				headers.set("Content-Type", "application/json");

@@ -18,6 +18,7 @@ import {
 	withOAuthAccess,
 } from "@oh-my-pi/pi-ai";
 import { guardedRequestUrl, guardModelRequest } from "@oh-my-pi/pi-ai/model-call-guard";
+import { rereadApiKey } from "@oh-my-pi/pi-ai/utils/api-key-reread";
 import { clampThinkingLevelForModel, resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
 import { parseCloudflareCredential } from "@oh-my-pi/pi-catalog/wire/cloudflare";
 import { getAntigravityHeaders, getGeminiCliHeaders } from "@oh-my-pi/pi-catalog/wire/gemini-headers";
@@ -628,8 +629,10 @@ export async function searchGemini(params: GeminiSearchParams): Promise<SearchRe
 		const keyOrResolver = params.modelRegistry.resolver(params.model, params.sessionId);
 		result = await withAuth(
 			keyOrResolver,
-			async storedApiKey => {
+			async resolvedKey => {
 				const configuredHeaders = await params.modelRegistry.resolveModelHeaders(params.model, params.signal);
+				// Read after the header step: a slow header must not age an age-limited key.
+				const storedApiKey = await rereadApiKey(resolvedKey, params.signal);
 				const apiKey = endpoint.isCloudflareGateway ? parseCloudflareCredential(storedApiKey)?.token : storedApiKey;
 				if (!apiKey) {
 					throw new SearchProviderError("gemini", "Selected Gemini credential is empty", 401);

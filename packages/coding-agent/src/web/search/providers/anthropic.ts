@@ -20,6 +20,7 @@ import {
 	withAuth,
 } from "@oh-my-pi/pi-ai";
 import { buildAnthropicSystemBlocks, wrapFetchForCch } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { rereadApiKey } from "@oh-my-pi/pi-ai/utils/api-key-reread";
 import {
 	anthropicApiVersionAcceptsSamplingParams,
 	resolveAnthropicApiVersion,
@@ -349,9 +350,11 @@ export async function searchAnthropic(params: SearchParams): Promise<SearchRespo
 	);
 	const response = await withAuth(
 		keyOrResolver,
-		async key => {
-			const auth = buildAnthropicAuthConfig(key, baseUrl, { isOAuth: params.model.isOAuth });
+		async resolvedKey => {
 			const configuredHeaders = await params.modelRegistry.resolveModelHeaders(params.model, params.signal);
+			// Read after the header step: a slow header must not age an age-limited key.
+			const key = await rereadApiKey(resolvedKey, params.signal);
+			const auth = buildAnthropicAuthConfig(key, baseUrl, { isOAuth: params.model.isOAuth });
 			// Mirror the main Messages path: OAuth requests need a Claude-Code-shaped
 			// metadata.user_id (`{session_id, account_uuid?, device_id}`) so the
 			// CC billing header + system fingerprint installed by

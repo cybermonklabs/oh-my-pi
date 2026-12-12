@@ -1,6 +1,7 @@
 import type { Model } from "@oh-my-pi/pi-catalog/types";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { rereadApiKey } from "../utils/api-key-reread";
 import { errorMessage, ImageApiError, imageBaseUrl, modelHeaders, usageFromWire, validateImageInput } from "./shared";
 import type { GeneratedImage, ImageGenerationOptions, ImageGenerationRequest, ImageGenerationResult } from "./types";
 
@@ -73,13 +74,16 @@ export async function generateGoogleImage(
 	};
 	const response = await withAuth(
 		options.apiKey,
-		async key => {
+		async resolvedKey => {
+			const configuredHeaders = await modelHeaders(model, options.signal);
+			// Read after the header step: a slow header must not age an age-limited key.
+			const key = await rereadApiKey(resolvedKey, options.signal);
 			const result = await fetchImpl(
 				`${imageBaseUrl(model)}/models/${encodeURIComponent(model.requestModelId ?? model.id)}:generateContent`,
 				{
 					method: "POST",
 					headers: {
-						...(await modelHeaders(model, options.signal)),
+						...configuredHeaders,
 						"Content-Type": "application/json",
 						"x-goog-api-key": key,
 					},

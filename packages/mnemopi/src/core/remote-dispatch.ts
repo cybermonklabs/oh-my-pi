@@ -1,5 +1,6 @@
 import type { Api, DispatchHold, FetchImpl, Model } from "@oh-my-pi/pi-ai";
 import { assertModelCallAllowed } from "@oh-my-pi/pi-ai/model-call-guard";
+import { currentApiKeyReread, rereadApiKeyForSend } from "@oh-my-pi/pi-ai/utils/api-key-reread";
 import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 
 /**
@@ -13,14 +14,27 @@ import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
  * (`guardedRequestUrl`) comes before the wait, and a refusal recorded during
  * it (an OpenAI `cyber_policy` refusal another call met) must hold the send.
  * A held send is not made and rejects with `ModelCallRefusedError`.
+ *
+ * A send whose key comes from an age-limited `!command` (see
+ * `utils/api-key-reread` in pi-ai) reads it again after the hold, on every
+ * round a closed gate sends it back to wait, and carries the key read.
  */
 export function fetchBehindHold(fetchImpl: FetchImpl, hold: DispatchHold | undefined, model: Model<Api>): FetchImpl {
 	if (!hold) return fetchImpl;
 	return (input, init) => {
 		const method = init?.method ?? (input instanceof Request ? input.method : "GET");
-		return dispatchWhenOpen(hold, init?.signal, () => {
-			if (method === "POST") assertModelCallAllowed(model);
-			return fetchImpl(input, init);
-		});
+		let wire: [string | URL | Request, RequestInit | undefined] = [input, init];
+		return dispatchWhenOpen(
+			hold,
+			init?.signal,
+			() => {
+				if (method === "POST") assertModelCallAllowed(model);
+				return fetchImpl(...wire);
+			},
+			currentApiKeyReread() &&
+				(async () => {
+					wire = await rereadApiKeyForSend(wire[0], init, init?.signal);
+				}),
+		);
 	};
 }
