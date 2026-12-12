@@ -17,6 +17,7 @@ import {
 	type MemoryTranscriptState,
 } from "@oh-my-pi/pi-coding-agent/hindsight/memory-transcript";
 import { persistRetainedThrough, toCodes } from "@oh-my-pi/pi-coding-agent/hindsight/retain-entry";
+import type { HindsightConversationTracking } from "@oh-my-pi/pi-coding-agent/hindsight/state";
 import { loadMnemopiConfig } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
 import {
 	loadMnemopi,
@@ -401,6 +402,11 @@ async function reader(engine: Engine, manager: SessionManager, data: Fixture) {
 					.map(([text]) => (typeof text === "string" ? text : text.content)),
 		};
 	}
+	return hindsightReader(engine, manager, data);
+}
+
+/** The Hindsight state of `engine`'s retain mode over `manager` ({@link reader}), with the bank it retains to. */
+function hindsightReader(engine: Exclude<Engine, "mnemopi">, manager: SessionManager, data: Fixture) {
 	const bank = new FakeBank();
 	if (engine === "hindsight-append")
 		bank.documents.set(appendDocumentId(manager.getSessionId(), data.scope), data.seedText);
@@ -418,6 +424,7 @@ async function reader(engine: Engine, manager: SessionManager, data: Fixture) {
 	cleanup.push(() => process.state.dispose());
 	return {
 		state: process.state,
+		bank,
 		recall: (prompt: string) => process.state.beforeAgentStartPrompt(prompt),
 		retain: () => process.state.maybeRetainOnAgentEnd(),
 		position: () => process.state.lastRetainedTurn,
@@ -911,6 +918,104 @@ for (const kind of MEMORY_STORES) {
 			expect(partial.isHistoryLoaded()).toBe(false);
 		});
 
+		for (const patched of ["answer", "result"] as const) {
+			it(`full-session Hindsight sends the full open's transcript after a covered ${patched} is patched before a same-process compaction`, async () => {
+				const data = await fixture("hindsight-full-session");
+				const store = await newStore(kind);
+				const { partial, full } = await pair(data, store);
+				const actual = await reader("hindsight-full-session", partial, data);
+				const reference = await reader("hindsight-full-session", full, data);
+				await reference.retain();
+				await actual.retain();
+				expect(actual.transcripts()).toEqual(reference.transcripts());
+				expect(actual.transcripts()[0]).toContain("answer 5");
+				const patchedText = `patched covered ${patched} before compaction`;
+				for (const manager of [partial, full]) {
+					await manager.patchEntries([
+						{ entryId: data.turns[4]![patched], message: { content: [{ type: "text", text: patchedText }] } },
+					]);
+				}
+				turn(partial, 6);
+				turn(full, 6);
+				const seven = { partial: turn(partial, 7), full: turn(full, 7) };
+				await partial.flush();
+				await full.flush();
+				// The cut passes both the patched message and the last entry the first retain covered.
+				const compaction = partial.appendCompaction(
+					"summary before turn seven",
+					undefined,
+					seven.partial.user,
+					100,
+				);
+				full.appendCompaction("summary before turn seven", undefined, seven.full.user, 100);
+				await partial.flush();
+				await full.flush();
+				const written = partial.getEntry(compaction);
+				expect(written?.type === "compaction" ? written.resume?.cutEntryId : undefined).toBe(seven.partial.user);
+				turn(partial, 8);
+				turn(full, 8);
+				await partial.flush();
+				await full.flush();
+				const chunks = vi.spyOn(store.storage, "readChunks");
+				const ranges = vi.spyOn(store.storage, "readBytesRange");
+				const load = vi.spyOn(partial, "loadHistory");
+				await reference.retain();
+				await actual.retain();
+				expect(actual.transcripts()).toHaveLength(2);
+				expect(actual.transcripts()).toEqual(reference.transcripts());
+				expect(actual.transcripts()[1]).toContain("question 1:");
+				expect(actual.transcripts()[1]).toContain("answer 8");
+				if (patched === "answer") {
+					expect(actual.transcripts()[1]).toContain(patchedText);
+					expect(actual.transcripts()[1]).not.toContain("answer 5");
+					// The changed covered text requires the existing operation-local full read, not stale cache reuse.
+					expect(chunks.mock.calls.filter(([, from, view]) => from === 0 && view === "stored")).toHaveLength(1);
+				} else {
+					// Tool-result text is not retained in full-session mode: its body revision leaves this cache valid.
+					expect(actual.transcripts()[1]).toContain("answer 5");
+					expect(actual.transcripts()[1]).not.toContain(patchedText);
+					expect(chunks).not.toHaveBeenCalled();
+				}
+				expect(ranges).not.toHaveBeenCalled();
+				expect(load).not.toHaveBeenCalled();
+				expect(partial.isHistoryLoaded()).toBe(false);
+			});
+		}
+
+		it("full-session Hindsight's first forced retain sends the full open's whole transcript from one read, then a forced retain extends that cache with no stored read", async () => {
+			const data = await fixture("hindsight-full-session");
+			const store = await newStore(kind);
+			const { partial, full } = await pair(data, store);
+			const actual = await reader("hindsight-full-session", partial, data);
+			const reference = await reader("hindsight-full-session", full, data);
+			const chunks = vi.spyOn(store.storage, "readChunks");
+			const load = vi.spyOn(partial, "loadHistory");
+			const warn = vi.spyOn(logger, "warn");
+			await reference.force();
+			await actual.force();
+			expect(actual.transcripts()).toEqual(reference.transcripts());
+			expect(actual.transcripts()[0]).toContain("question 1:");
+			expect(actual.transcripts()[0]).toContain("answer 5");
+			expect(actual.position()).toBe(5);
+			expect(chunks.mock.calls.filter(([, from, view]) => from === 0 && view === "stored")).toHaveLength(1);
+			chunks.mockClear();
+			const ranges = vi.spyOn(store.storage, "readBytesRange");
+			turn(partial, 6);
+			turn(full, 6);
+			// `/memory enqueue` sends the whole document again: the cache it built, then the turn after it.
+			await reference.force();
+			await actual.force();
+			expect(actual.transcripts()).toEqual(reference.transcripts());
+			expect(actual.transcripts()[1]).toContain("question 1:");
+			expect(actual.transcripts()[1]).toContain("answer 6");
+			expect(actual.position()).toBe(6);
+			expect(chunks).not.toHaveBeenCalled();
+			expect(ranges).not.toHaveBeenCalled();
+			expect(load).not.toHaveBeenCalled();
+			expect(defectCount(warn.mock.calls)).toBe(0);
+			expect(partial.isHistoryLoaded()).toBe(false);
+		});
+
 		it("omits a record whose pre-cut patch names a post-cut target, instead of admitting an incorrect range plan", async () => {
 			const data = await fixture("hindsight-append", "forward-u5");
 			expect(data.compaction.resume).toBeUndefined();
@@ -1242,6 +1347,256 @@ describe("memory refusal and later delivery", () => {
 			expect(partial.isHistoryLoaded()).toBe(false);
 		});
 	}
+});
+
+describe("Hindsight full-session retain on a real partial open: failures, a queued retain and a reset", () => {
+	/** The warning a failed retain logs, by who asked for it, as on a manager that holds every entry. */
+	const FAILED = { auto: "Hindsight: auto-retain failed", forced: "Hindsight: forced retain failed" } as const;
+
+	/** Whether `calls`, a `logger.warn` spy's, logged `message` with an error that names `cause`. */
+	function loggedFailure(calls: readonly (readonly unknown[])[], message: string, cause: string): boolean {
+		return calls.some(([logged, detail]) => {
+			if (logged !== message || !isRecord(detail)) return false;
+			return typeof detail.error === "string" && detail.error.includes(cause);
+		});
+	}
+
+	for (const consumer of ["auto", "forced"] as const) {
+		for (const failure of ["read", "send"] as const) {
+			it(`a ${consumer} retain whose ${failure} of the whole transcript fails is logged, moves neither cache nor position, and a later retain sends the full open's transcript`, async () => {
+				const data = await fixture("hindsight-full-session");
+				const store = await newStore({ kind: "file" });
+				const { partial, full } = await pair(data, store);
+				const actual = hindsightReader("hindsight-full-session", partial, data);
+				const reference = hindsightReader("hindsight-full-session", full, data);
+				const run = consumer === "forced" ? actual.force : actual.retain;
+				const runReference = consumer === "forced" ? reference.force : reference.retain;
+				const cause = failure === "read" ? "whole transcript temporarily unavailable" : "HTTP 503";
+				const before = actual.state.conversationTracking();
+				const stored = await store.storage.readText(store.target);
+				const warn = vi.spyOn(logger, "warn");
+				const load = vi.spyOn(partial, "loadHistory");
+				const chunks = vi.spyOn(store.storage, "readChunks");
+				if (failure === "read") {
+					chunks.mockImplementationOnce(() => {
+						throw new Error(cause);
+					});
+				} else {
+					actual.bank.next("status:503");
+				}
+				await run();
+				expect(actual.position()).toBe(2);
+				expect(actual.transcripts()).toEqual([]);
+				expect(actual.state.conversationTracking()).toEqual(before);
+				expect(loggedFailure(warn.mock.calls, FAILED[consumer], cause)).toBe(true);
+				expect(await store.storage.readText(store.target)).toBe(stored);
+				// The next retain reads the whole transcript again and sends what a full open sends.
+				await runReference();
+				await run();
+				expect(actual.transcripts()).toEqual(reference.transcripts());
+				expect(actual.transcripts()[0]).toContain("question 1:");
+				expect(actual.position()).toBe(5);
+				expect(chunks.mock.calls.filter(([, from, view]) => from === 0 && view === "stored")).toHaveLength(2);
+				// The retain after it extends that cache and reads no stored byte before the cut.
+				chunks.mockClear();
+				const ranges = vi.spyOn(store.storage, "readBytesRange");
+				for (const number of [6, 7]) {
+					turn(partial, number);
+					turn(full, number);
+				}
+				await runReference();
+				await run();
+				expect(actual.transcripts()).toEqual(reference.transcripts());
+				expect(actual.transcripts()[1]).toContain("answer 7");
+				expect(actual.position()).toBe(7);
+				expect(chunks).not.toHaveBeenCalled();
+				expect(ranges).not.toHaveBeenCalled();
+				expect(load).not.toHaveBeenCalled();
+				expect(partial.isHistoryLoaded()).toBe(false);
+			});
+		}
+	}
+
+	// The first retain fails where it is held; a turn end and a `/memory enqueue` queued behind it coalesce into one
+	// forced retain.
+	for (const [consumer, held] of [
+		["auto", "read"],
+		["forced", "send"],
+	] as const) {
+		it(`a ${consumer} retain whose held ${held} fails lets the retain queued behind it run, and every waiter settles`, async () => {
+			const data = await fixture("hindsight-full-session");
+			const store = await newStore({ kind: "file" });
+			const { partial, full } = await pair(data, store);
+			const actual = hindsightReader("hindsight-full-session", partial, data);
+			const reference = hindsightReader("hindsight-full-session", full, data);
+			await reference.force();
+			const cause = `held ${held} failed`;
+			const arrived = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const readChunks = store.storage.readChunks!;
+			let holdRead = held === "read";
+			const chunks = vi.spyOn(store.storage, "readChunks");
+			chunks.mockImplementation((path: string, ...rest: unknown[]) =>
+				(async function* () {
+					if (holdRead) {
+						holdRead = false;
+						arrived.resolve();
+						await release.promise;
+						throw new Error(cause);
+					}
+					yield* Reflect.apply(readChunks, store.storage, [path, ...rest]);
+				})(),
+			);
+			const bank = actual.bank;
+			if (held === "send") {
+				bank.onRequest = async () => {
+					bank.onRequest = undefined;
+					arrived.resolve();
+					await release.promise;
+					throw new Error(cause);
+				};
+			}
+			const warn = vi.spyOn(logger, "warn");
+			const load = vi.spyOn(partial, "loadHistory");
+			const first = consumer === "forced" ? actual.force() : actual.retain();
+			const waiters = [first];
+			try {
+				const reached = await Promise.race([arrived.promise.then(() => "held"), first.then(() => "settled")]);
+				expect(reached).toBe("held");
+				waiters.push(actual.retain(), actual.force());
+			} finally {
+				release.resolve();
+			}
+			const settled = await Promise.allSettled(waiters);
+			expect(settled.map(result => result.status)).toEqual(["fulfilled", "fulfilled", "fulfilled"]);
+			expect(loggedFailure(warn.mock.calls, FAILED[consumer], cause)).toBe(true);
+			// The coalesced forced retain read the whole transcript again and sent what a full open sends.
+			expect(actual.transcripts()).toEqual(reference.transcripts());
+			expect(actual.position()).toBe(5);
+			expect(chunks.mock.calls.filter(([, from, view]) => from === 0 && view === "stored")).toHaveLength(2);
+			expect(load).not.toHaveBeenCalled();
+			expect(partial.isHistoryLoaded()).toBe(false);
+		});
+	}
+
+	for (const [consumer, held] of [
+		["forced", "send"],
+		["auto", "read"],
+	] as const) {
+		it(`a conversation reset during a ${consumer} retain's held ${held} keeps the tracking it set, and the next retain reads the whole transcript again`, async () => {
+			const data = await fixture("hindsight-full-session");
+			const store = await newStore({ kind: "file" });
+			const { partial, full } = await pair(data, store);
+			const actual = hindsightReader("hindsight-full-session", partial, data);
+			const reference = hindsightReader("hindsight-full-session", full, data);
+			await reference.retain();
+			const arrived = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const readChunks = store.storage.readChunks!;
+			let holdRead = held === "read";
+			const chunks = vi.spyOn(store.storage, "readChunks");
+			chunks.mockImplementation((path: string, ...rest: unknown[]) =>
+				(async function* () {
+					if (holdRead) {
+						holdRead = false;
+						arrived.resolve();
+						await release.promise;
+					}
+					yield* Reflect.apply(readChunks, store.storage, [path, ...rest]);
+				})(),
+			);
+			const bank = actual.bank;
+			if (held === "send") {
+				bank.onRequest = async () => {
+					bank.onRequest = undefined;
+					arrived.resolve();
+					await release.promise;
+				};
+			}
+			const load = vi.spyOn(partial, "loadHistory");
+			const first = consumer === "forced" ? actual.force() : actual.retain();
+			let reset: HindsightConversationTracking | undefined;
+			try {
+				const reached = await Promise.race([arrived.promise.then(() => "held"), first.then(() => "settled")]);
+				expect(reached).toBe("held");
+				// The same session's conversation starts again: its session id, and so its document id, stay.
+				actual.state.resetConversationTracking();
+				reset = actual.state.conversationTracking();
+			} finally {
+				release.resolve();
+			}
+			await first;
+			expect(actual.state.conversationTracking()).toEqual(reset);
+			// A send under way goes out as it was built; a read the reset overtook sends nothing.
+			const documents = bank.requests.map(request => request.documentId);
+			expect(documents).toEqual(held === "send" ? [actual.state.sessionId] : []);
+			expect(actual.transcripts()).toEqual(held === "send" ? reference.transcripts() : []);
+			// No turn is retained now: the next turn end is due at once, and reads the whole transcript again.
+			await actual.retain();
+			expect(actual.transcripts().at(-1)).toBe(reference.transcripts()[0]);
+			expect(actual.position()).toBe(5);
+			expect(chunks.mock.calls.filter(([, from, view]) => from === 0 && view === "stored")).toHaveLength(2);
+			expect(load).not.toHaveBeenCalled();
+			expect(partial.isHistoryLoaded()).toBe(false);
+		});
+	}
+
+	it("tracking a failed session switch puts back during an auto retain's held read stays as put back, and its cache still serves the next retain", async () => {
+		const data = await fixture("hindsight-full-session");
+		const store = await newStore({ kind: "file" });
+		const { partial, full } = await pair(data, store);
+		const actual = hindsightReader("hindsight-full-session", partial, data);
+		const reference = hindsightReader("hindsight-full-session", full, data);
+		await reference.retain();
+		await actual.retain();
+		// What a session switch takes before it resets the tracking, and puts back when it fails.
+		const restored = actual.state.conversationTracking();
+		actual.state.resetConversationTracking();
+		const arrived = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const readChunks = store.storage.readChunks!;
+		let holdRead = true;
+		const chunks = vi.spyOn(store.storage, "readChunks");
+		chunks.mockImplementation((path: string, ...rest: unknown[]) =>
+			(async function* () {
+				if (holdRead) {
+					holdRead = false;
+					arrived.resolve();
+					await release.promise;
+				}
+				yield* Reflect.apply(readChunks, store.storage, [path, ...rest]);
+			})(),
+		);
+		// With no turn retained after the reset, this retain reads the whole transcript again.
+		const second = actual.retain();
+		try {
+			const reached = await Promise.race([arrived.promise.then(() => "held"), second.then(() => "settled")]);
+			expect(reached).toBe("held");
+			actual.state.restoreConversationTracking(restored);
+		} finally {
+			release.resolve();
+		}
+		await second;
+		expect(actual.state.conversationTracking()).toEqual(restored);
+		expect(actual.transcripts()).toEqual(reference.transcripts());
+		// The put-back cache covers turns 1 to 5: the next due retain extends it and reads no stored byte.
+		chunks.mockClear();
+		const ranges = vi.spyOn(store.storage, "readBytesRange");
+		const load = vi.spyOn(partial, "loadHistory");
+		for (const number of [6, 7]) {
+			turn(partial, number);
+			turn(full, number);
+		}
+		await reference.retain();
+		await actual.retain();
+		expect(actual.transcripts()).toEqual(reference.transcripts());
+		expect(actual.transcripts()[1]).toContain("answer 7");
+		expect(actual.position()).toBe(7);
+		expect(chunks).not.toHaveBeenCalled();
+		expect(ranges).not.toHaveBeenCalled();
+		expect(load).not.toHaveBeenCalled();
+		expect(partial.isHistoryLoaded()).toBe(false);
+	});
 });
 
 describe("SDK memory readers and range admission", () => {

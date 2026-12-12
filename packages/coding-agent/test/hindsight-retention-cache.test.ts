@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type {
 	BankProfileResponse,
 	CreateBankOptions,
@@ -11,6 +11,21 @@ import type { HindsightMessage } from "@oh-my-pi/pi-coding-agent/hindsight/conte
 import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { sessionReducerReader } from "./helpers/session-reducer-reader";
+import {
+	arrival,
+	cleanUp,
+	FakeBank,
+	heldRequest,
+	messageTexts,
+	newSession,
+	otherSession,
+	Process,
+	startClock,
+	stopClock,
+	switchTo,
+	tempDir,
+	turn,
+} from "./hindsight-retain-harness";
 
 const makeConfig = (overrides: Partial<HindsightConfig> = {}): HindsightConfig => ({
 	hindsightApiUrl: "http://localhost:8888",
@@ -344,5 +359,90 @@ describe("Hindsight incremental full-session retention cache", () => {
 		expect(client.calls[0].transcript).toContain("[timestamp: 2026-08-17T09:00:00.000Z]");
 		expect(client.calls[0].transcript).not.toContain("[timestamp: 2026-08-17T10:00:00.000Z]");
 		expect(client.calls[0].transcript).toContain("hello second turn");
+	});
+});
+
+describe("Hindsight full-session retain overtaken by a session switch or a conversation reset", () => {
+	beforeEach(startClock);
+	afterEach(async () => {
+		stopClock();
+		await cleanUp();
+	});
+
+	// A turn end's retain extends the cache of the session's entries, and `/memory enqueue` sends the messages whole:
+	// each records the cache and the retain position in its own place. A switch takes another session; a reset keeps
+	// this one, and its id; a rekey keeps the conversation under a fresh provider session id, as a fresh session does.
+	const RUNS: [consumer: "auto" | "forced", change: "switch" | "reset" | "rekey"][] = [
+		["auto", "switch"],
+		["forced", "switch"],
+		["auto", "reset"],
+		["forced", "reset"],
+		["auto", "rekey"],
+	];
+
+	it.each(RUNS)(
+		"a held %s retain overtaken by a %s goes out for the session it read and keeps the tracking that change set",
+		async (consumer, change) => {
+			const dir = tempDir();
+			const bank = new FakeBank();
+			const otherFile = await otherSession(dir);
+			const omp = new Process(newSession(dir), bank, { retainMode: "full-session", retainEveryNTurns: 2 });
+			const readId = omp.state.sessionId;
+			omp.userTurn("question one");
+			omp.userTurn("question two");
+			const held = bank.next("store-and-hold");
+			const retain = consumer === "forced" ? omp.enqueue() : omp.endTurn();
+			await arrival(held, "the full-session retain");
+			if (change === "switch") await switchTo(omp, otherFile);
+			else if (change === "reset") omp.state.resetConversationTracking();
+			else omp.state.setSessionId("fresh-provider-session");
+			const changed = omp.state.conversationTracking();
+			held.release();
+			await retain;
+
+			// The request went out as it was built, for the session it read, and its document stays that session's.
+			expect(heldRequest(held).documentId).toBe(readId);
+			expect(heldRequest(held).metadata?.session_id).toBe(readId);
+			expect(messageTexts(bank.documents.get(readId) ?? "")).toEqual([...turn("one"), ...turn("two")]);
+			// Its answer, after the change, moves neither the cache nor the retain position the change set.
+			expect(omp.state.conversationTracking()).toEqual(changed);
+			// With no turn retained, the transcript the state follows now is due at its next turn end, and goes whole.
+			if (change === "switch") omp.userTurn("question in other");
+			await omp.endTurn();
+			expect(bank.requests).toHaveLength(2);
+			expect(bank.requests[1]?.documentId).toBe(omp.state.sessionId);
+			expect(messageTexts(bank.requests[1]?.transcript ?? "")).toEqual(
+				change === "switch"
+					? ["other question", "reply to other question", ...turn("in other")]
+					: [...turn("one"), ...turn("two")],
+			);
+			await omp.exit();
+		},
+	);
+
+	it("a public retainSession held across a reset of the same session keeps the tracking the reset set, so the next one sends the messages whole again", async () => {
+		const bank = new FakeBank();
+		const omp = new Process(newSession(tempDir()), bank, { retainMode: "full-session" });
+		const messages: HindsightMessage[] = [
+			{ role: "user", content: "hello first turn" },
+			{ role: "assistant", content: "hi there first response" },
+		];
+		const held = bank.next("store-and-hold");
+		const retain = omp.state.retainSession(messages);
+		await arrival(held, "the public retain");
+		omp.state.resetConversationTracking();
+		const reset = omp.state.conversationTracking();
+		held.release();
+		await retain;
+
+		expect(heldRequest(held).documentId).toBe(omp.state.sessionId);
+		expect(omp.state.conversationTracking()).toEqual(reset);
+		// The reset dropped the cache the held retain would have extended: the same messages go again, whole.
+		await omp.state.retainSession(messages);
+		expect(bank.requests.map(request => messageTexts(request.transcript))).toEqual([
+			["hello first turn", "hi there first response"],
+			["hello first turn", "hi there first response"],
+		]);
+		await omp.exit();
 	});
 });
