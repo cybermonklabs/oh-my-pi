@@ -135,9 +135,10 @@ export interface SessionStorageBackend {
 	 * rewrite's commit guard again at that end, and fails the stream when the
 	 * guard no longer passes. A stream that fails or yields a different byte
 	 * count replaces nothing.
-	 * Optional: without it the storage reads the spooled body back whole and
-	 * calls {@link writeFull}, and a full rewrite whose spool cannot be used
-	 * fails.
+	 * Optional: without it the storage joins a full rewrite's lines into one
+	 * string and calls {@link writeFull}, with no spool or compressed copy, so
+	 * that rewrite holds the whole body in memory and an unusable spool does
+	 * not refuse it.
 	 */
 	writeFullStream?(
 		path: string,
@@ -719,13 +720,13 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * Streaming {@link writeTextSync}: reads `lines` once, into a temporary
-	 * file, or, where the platform has no account ids, into compressed blocks
-	 * in memory, and publishes the body from there, so it is never one string.
-	 * When the spool cannot be used it streams the lines to the backend instead
-	 * (see {@link FullBodies.linesSync}). A subclass or spy that intercepts
-	 * {@link writeTextSync} sees full rewrites joined and routed through it,
-	 * unless it also intercepts the line writer, which keeps the streamed path.
+	 * Streaming {@link writeTextSync}: with a backend that has `writeFullStream`,
+	 * spools `lines` to a temporary file, or, where the platform has no account
+	 * ids, to compressed blocks in memory, then publishes the body from there.
+	 * Without streamed writes it joins the lines directly; an unusable spool
+	 * streams repeatable lines (see {@link FullBodies.linesSync}). A subclass
+	 * or spy that intercepts {@link writeTextSync} sees full rewrites joined and
+	 * routed through it, unless it also intercepts the line writer.
 	 */
 	writeLinesSync(path: string, lines: Iterable<string>, options?: SessionStorageWriteOptions): void {
 		if (

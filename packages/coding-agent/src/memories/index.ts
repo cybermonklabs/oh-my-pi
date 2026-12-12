@@ -1074,8 +1074,8 @@ async function stage1Items(
  * Build the stage-1 `response_items_json` payload for a rollout file.
  *
  * Equivalent to `truncateByApproxTokens(JSON.stringify(persistableMessages), tokenLimit)` over the
- * rollout's messages with its `entry_patch` records applied, but never holds the rollout whole. A
- * first pass finds the records (a record sets fields on messages before it, and an elide pass's
+ * rollout's messages with its `entry_patch` records applied. A first pass finds the records
+ * (a record sets fields on messages before it, and an elide pass's
  * placeholder must reach the model in place of what it replaced). A file backend then reads byte
  * windows from the front and back only until the head and tail budgets fill, all through the one
  * descriptor it opened, so the records and the messages come from one file even when another is
@@ -1085,11 +1085,12 @@ async function stage1Items(
  * separate window reads could join the head of one body to the tail of another that a rewrite put
  * in its place. A full rewrite between two chunks of one pass fails it, and one between the two
  * passes fails the second, which reads the whole rollout and compares its SHA-256 with the
- * first's; the passes then read the rollout again from its start. Peak memory is bounded by the
- * budgets plus a window, the largest single JSONL record (a record spanning windows is carried
- * until its newline) and the records, not by rollout size (a storage without chunked reads holds
- * the rollout's text once, for both passes). The rollout is read through `storage`, where
- * {@link collectThreads} found it (the current session's).
+ * first's; the passes then read the rollout again from its start. Peak memory includes the head
+ * and tail budgets, a window, the largest single JSONL record (carried until its newline), and
+ * all parsed patch records. The records term grows with the number and payload size of the
+ * rollout's `entry_patch` records. A storage without chunked reads also holds the rollout's text
+ * once, for both passes. The rollout is read through `storage`, where {@link collectThreads}
+ * found it (the current session's).
  */
 export async function buildStage1RolloutItems(
 	rolloutPath: string,
