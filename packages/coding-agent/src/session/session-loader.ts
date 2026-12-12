@@ -787,6 +787,8 @@ export interface SessionFileVisit {
 	malformedRecords: number;
 	/** Bytes read, or `null` when the path did not exist. */
 	sourceSize: number | null;
+	/** Raw post-header prefix fingerprint of the bytes visited, when requested. */
+	contentSnapshot?: SessionContentSnapshot;
 	/** Non-empty session data without a valid leading session header: nothing was visited. */
 	invalidHeader: boolean;
 }
@@ -820,6 +822,7 @@ export function visitLoadedSession(
 		titleSlot: loaded.titleSlot,
 		malformedRecords: loaded.malformedRecords,
 		sourceSize: loaded.sourceSize ?? null,
+		contentSnapshot: loaded.contentSnapshot,
 		invalidHeader: loaded.invalidHeader,
 	};
 }
@@ -828,10 +831,13 @@ export function visitLoadedSession(
  * Visit a session's entries in file order, the header first, from any
  * storage. A transcript of 8 MiB or more streams from file storage or a
  * storage with `readChunks`, so it is never held whole; a smaller one is read
- * whole, as {@link loadSessionFile} reads it. Missing files and headers follow
- * {@link loadSessionFile}: a missing path visits nothing (or throws with
- * `throwIfMissing`), and a file whose first record is not a valid header
- * visits nothing. `visit` returning `false` stops the visit.
+ * whole, as {@link loadSessionFile} reads it. An initially missing path visits
+ * nothing (or throws with `throwIfMissing`). A file whose first record is not a
+ * valid header visits nothing. `visit` returning `false` stops the visit.
+ *
+ * Disappearance after bytes were read raises `SessionReadConflictError`, even
+ * without `throwIfMissing`. Callers that retry raced reads must use
+ * {@link retryRacedRead}. Errors thrown by `visit` propagate unchanged.
  */
 export async function visitSessionFile(
 	filePath: string,
@@ -853,6 +859,8 @@ export async function visitSessionFile(
 	let sawEntry = false;
 	let invalidHeader = false;
 	let visitorError: { error: unknown } | undefined;
+	const fingerprint =
+		options.contentSnapshotBytes === undefined ? undefined : new SessionContentHasher(options.contentSnapshotBytes);
 	try {
 		const titleSlot = await visitEntriesFromFileStream(
 			filePath,
@@ -879,6 +887,7 @@ export async function visitSessionFile(
 				},
 				onChunk: chunk => {
 					sourceSize += chunk.byteLength;
+					fingerprint?.update(chunk);
 				},
 			},
 		);
@@ -886,10 +895,12 @@ export async function visitSessionFile(
 			titleSlot,
 			malformedRecords,
 			sourceSize,
+			contentSnapshot: fingerprint?.finish().snapshot,
 			invalidHeader: invalidHeader || (!sawEntry && malformedRecords > 0),
 		};
 	} catch (caught) {
 		if (visitorError) throw visitorError.error;
+		if (sourceSize > 0 && isEnoent(caught)) throw new SessionReadConflictError(filePath);
 		return missingSessionVisit(caught, filePath, storage, options);
 	}
 }
