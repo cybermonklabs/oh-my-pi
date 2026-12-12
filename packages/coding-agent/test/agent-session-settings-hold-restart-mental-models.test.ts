@@ -143,8 +143,8 @@ describe("a held settings change across a restart, under Hindsight with mental m
 			skills: [],
 			...inputs,
 		});
-		// Keep measured reply timings deterministic too; compare every context field unchanged.
-		const monotonic = vi.spyOn(performance, "now").mockReturnValue(0);
+		// Keep duration and ttft present and deterministic at zero; compare every context field unchanged.
+		const monotonic = vi.spyOn(performance, "now").mockReturnValue(1_000);
 		try {
 			controls.constructed?.(session);
 			// SDK startup runs in the background; settleMemoryBackend only drains settings transitions.
