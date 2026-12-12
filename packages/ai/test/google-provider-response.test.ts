@@ -177,7 +177,6 @@ describe("direct Google response observers", () => {
 					{
 						env: {
 							...process.env,
-							GOOGLE_VERTEX_LOCATION: "us-central1",
 							OMP_TEST_VERTEX_RESPONSE_OBSERVER_CHILD: "1",
 						},
 						stdout: "pipe",
@@ -192,6 +191,9 @@ describe("direct Google response observers", () => {
 				expect(exitCode, `${stdout}\n${stderr}`).toBe(0);
 				return;
 			}
+			// The test preload clears GOOGLE_VERTEX_LOCATION from every `bun test` process it starts,
+			// the child included, so the child sets its own ambient location.
+			Bun.env.GOOGLE_VERTEX_LOCATION = "us-central1";
 
 			const urls: string[] = [];
 			const answer = segment("ok", "vertex-hit");
