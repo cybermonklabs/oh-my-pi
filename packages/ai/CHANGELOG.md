@@ -94,6 +94,7 @@
 - Wire failures reported only as `err.code` (`ECONNRESET`, `EPIPE`, `ECONNABORTED`, undici's `UND_ERR_SOCKET`) now carry the connection-failure distinction as well as the transient classification.
 - A wire errno no longer makes an otherwise terminal HTTP client error retriable, including when the errno is on a nested cause.
 - For a tool with `lenientArgValidation` (the flag now lives on the base `Tool` type), `validateToolArguments` keeps every argument repair but puts back any unrecognized key it deleted to reach success, so a tool that owns its refusal sees every key the model wrote instead of a silently narrowed "valid" subset (a key the null-is-absent repair drops, such as a null optional field or an unknown null-valued key inside a closed nested object, stays dropped) ([#12871](https://github.com/can1357/oh-my-pi/pull/12871) by [@sjawhar](https://github.com/sjawhar)).
+- `DispatchHold.onDispatch` receives the time the transport handed the request to its send (`sentAt`), read before the HTTP fetch, WebSocket send or HTTP/2 request is called. Synchronous work in the send or its post-send callbacks does not move that timestamp.
 
 ## [19.4.8] - 2026-12-07
 

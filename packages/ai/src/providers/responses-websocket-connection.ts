@@ -546,7 +546,9 @@ export class ResponsesWebSocketConnection {
 	 * Callers run this in the same synchronous step as a dispatch hold's last
 	 * check, and the observer is caller code: told before the send, it could
 	 * close the gate on a frame that goes out anyway, and it would hear of a
-	 * frame the socket then refused. A send that throws tells it nothing.
+	 * frame the socket then refused. A send that throws tells it nothing. The
+	 * hold hears the time read just before `socket.send`: what the send and
+	 * `onSent` run is after the frame went out.
 	 */
 	sendControl(frame: Record<string, unknown>, dispatch?: DispatchHold, onSent?: () => void): void {
 		const payload = JSON.stringify(frame);
@@ -559,6 +561,7 @@ export class ResponsesWebSocketConnection {
 		const arrived: (() => void)[] = [];
 		this.#reportsAfterSend = arrived;
 		try {
+			const sentAt = Date.now();
 			try {
 				socket.send(payload);
 			} catch (error) {
@@ -570,7 +573,7 @@ export class ResponsesWebSocketConnection {
 				);
 			}
 			onSent?.();
-			notifyRequestDispatched(dispatch);
+			notifyRequestDispatched(dispatch, sentAt);
 			notifyFrame(this.#streamObserver, frame, payload, "→");
 		} finally {
 			this.#reportsAfterSend = undefined;

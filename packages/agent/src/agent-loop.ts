@@ -3360,8 +3360,8 @@ async function streamAssistantResponse(
 		agentPauseGate.paused || finalRequestSignal?.aborted === true || callerHold?.isClosed?.() === true;
 	// Keep the caller's transport observer separate from response-backed per-call settlement.
 	if (callerHold?.onDispatch) {
-		beforeDispatch.onDispatch = () => {
-			callerHold?.onDispatch?.();
+		beforeDispatch.onDispatch = sentAt => {
+			callerHold?.onDispatch?.(sentAt);
 		};
 	}
 

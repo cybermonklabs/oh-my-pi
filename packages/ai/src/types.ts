@@ -599,9 +599,11 @@ export interface DispatchHold {
 	/**
 	 * The transport calls this after its synchronous inference-send operation returns, without waiting for a response.
 	 * A synchronous send error triggers no notification. The transport logs observer errors and preserves the send result.
-	 * Wait-only checks, socket handshakes, credential requests and cleanup requests do not notify it.
+	 * Wait-only checks, socket handshakes, credential requests and cleanup requests do not notify it. Transports supply
+	 * `sentAt`, the clock (`Date.now()`) read immediately before their send operation. Synchronous work inside that
+	 * operation or its post-send callbacks (such as a WebSocket's `onSent`) does not move that timestamp.
 	 */
-	onDispatch?: () => void;
+	onDispatch?: (sentAt?: number) => void;
 }
 
 /**

@@ -57,21 +57,23 @@ it("resamples a mid-stream reasoning_extraction refusal on the same model withou
 	expect(JSON.stringify(records[0]?.data)).not.toContain("credit-token");
 });
 
+// The composed retry rule keeps one per-model allowance of unchanged resends, which the mid-stream resample shares.
 it.each([
 	{
-		label: "resamples only once per turn",
+		label: "resamples a mid-stream refusal, then resends the second refusal unchanged within the same allowance",
 		responses: [refusal(REFUSED_THINKING), refusal(REFUSED_THINKING)],
-		requests: 2,
+		requests: 3,
 		recorded: 2,
 	},
 	{
-		label: "does not resample a refusal of the request itself",
+		label: "resends a refusal of the request itself unchanged once",
 		responses: [refusal(), DONE],
-		requests: 1,
+		requests: 2,
 		recorded: 1,
 	},
 ])("$label", async ({ responses, requests, recorded }) => {
 	const { contexts, records } = await run(responses);
 	expect(contexts).toHaveLength(requests);
+	for (const resend of contexts.slice(1)) expect(resend.messages).toEqual(contexts[0]?.messages);
 	expect(records).toHaveLength(recorded);
 });

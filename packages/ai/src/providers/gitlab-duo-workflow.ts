@@ -2190,8 +2190,10 @@ export function runGitLabDuoWorkflowSocket(
 			if (holdsSend()) return;
 			try {
 				for (const frame of frames) {
-					ws.send(JSON.stringify(frame));
-					notifyRequestDispatched(options.beforeDispatch);
+					const payload = JSON.stringify(frame);
+					const sentAt = Date.now();
+					ws.send(payload);
+					notifyRequestDispatched(options.beforeDispatch, sentAt);
 				}
 			} catch (error) {
 				close();

@@ -37,11 +37,16 @@ export async function holdBeforeDispatch(hold: DispatchHold | undefined, signal?
 /**
  * Report a successful invocation of the inference-send primitive. Call only after that operation, never from a hold or probe.
  * This observes local submission, not network acknowledgement. Observer errors cannot change a request already submitted.
+ * `sentAt` is `Date.now()` read immediately before that operation ({@link DispatchHold.onDispatch}): what the
+ * operation and any post-send callback run happens after the request went out.
  */
-export function notifyRequestDispatched(hold: DispatchHold | readonly DispatchHold[] | undefined): void {
+export function notifyRequestDispatched(
+	hold: DispatchHold | readonly DispatchHold[] | undefined,
+	sentAt: number,
+): void {
 	if (!hold) return;
 	if (typeof hold === "function") {
-		notifyDispatchObserver(hold.onDispatch);
+		notifyDispatchObserver(hold.onDispatch, sentAt);
 		return;
 	}
 	const count = hold.length;
@@ -55,14 +60,14 @@ export function notifyRequestDispatched(hold: DispatchHold | readonly DispatchHo
 				break;
 			}
 		}
-		if (!duplicate) notifyDispatchObserver(observer);
+		if (!duplicate) notifyDispatchObserver(observer, sentAt);
 	}
 }
 
-function notifyDispatchObserver(observer: (() => void) | undefined): void {
+function notifyDispatchObserver(observer: ((sentAt?: number) => void) | undefined, sentAt: number): void {
 	if (!observer) return;
 	try {
-		observer();
+		observer(sentAt);
 	} catch (error) {
 		logger.warn("Dispatch observer failed", { error: error instanceof Error ? error.message : String(error) });
 	}

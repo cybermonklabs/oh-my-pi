@@ -645,6 +645,7 @@ export class NativeJudge implements Judge {
 					if (catalogModel) assertModelCallAllowed(catalogModel);
 					sent = true;
 					const timeout = AbortSignal.timeout(this.#timeoutMs);
+					const sentAt = Date.now();
 					const pending = this.#fetch(
 						target.url,
 						withInferenceUserAgent(target.url, {
@@ -654,7 +655,7 @@ export class NativeJudge implements Judge {
 							signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
 						}),
 					);
-					notifyRequestDispatched(hold);
+					notifyRequestDispatched(hold, sentAt);
 					return pending;
 				});
 			} catch (error) {

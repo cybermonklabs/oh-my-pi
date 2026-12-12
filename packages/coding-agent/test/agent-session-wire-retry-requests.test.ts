@@ -141,6 +141,8 @@ describe("wire retries reaching the provider", () => {
 	beforeEach(() => {
 		tempDir = TempDir.createSync("@pi-wire-retry-");
 		vi.spyOn(envApiKey, "getEnvApiKey").mockReturnValue(undefined);
+		// The registry is the file's: each test starts with no cooldown an earlier test's failures recorded.
+		modelRegistry.clearSuppressedSelectors();
 	});
 	afterEach(async () => {
 		for (const cleanup of cleanups.splice(0).reverse()) await cleanup();

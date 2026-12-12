@@ -2492,7 +2492,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Transcript the warmer was last armed for: its confirmed entry describes no other transcript. */
 	#promptCacheArmSessionId: string | undefined;
 	/** Each armed main-loop request's dispatch hook, keyed by the context it was armed with. */
-	readonly #promptCacheDispatch = new WeakMap<Context, () => void>();
+	readonly #promptCacheDispatch = new WeakMap<Context, (sentAt?: number) => void>();
 	/**
 	 * The newest main-loop request, recorded with or without a warmer: a side request repeats that request's prefix
 	 * only while none of it changed (see {@link promptCacheExpiresAt}); the warmer compares against its shape; a provider
@@ -9826,11 +9826,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Starts the prompt cache entry's lifetime for the request armed with `context` (see
-	 * {@link CacheWarmer.start}). The session streamFn calls it when the transport puts the request on the wire,
-	 * past any wait for an in-flight slot, payload hook or dispatch hold.
+	 * {@link CacheWarmer.start}) at `sentAt`, when the transport handed the request to its send. The session streamFn
+	 * calls it when the transport puts the request on the wire, past any wait for an in-flight slot, payload hook or
+	 * dispatch hold.
 	 */
-	markPromptCacheDispatched(context: Context): void {
-		this.#promptCacheDispatch.get(context)?.();
+	markPromptCacheDispatched(context: Context, sentAt?: number): void {
+		this.#promptCacheDispatch.get(context)?.(sentAt);
 	}
 
 	/** Marks the captured primary model call as sent by its transport. */

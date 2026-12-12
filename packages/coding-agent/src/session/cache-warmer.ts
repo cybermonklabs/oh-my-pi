@@ -736,12 +736,15 @@ export class CacheWarmer {
 
 	/**
 	 * Keep the prompt cache entry written by `request` warm until `change` reports a difference in the next request.
-	 * Returns the request's dispatch hook: call it each time the provider sends the request (its `onPayload`),
-	 * so the entry's lifetime counts from when it left rather than from a wait for a provider slot. Undefined for a
-	 * request with another tool choice than the default ({@link sendsNonDefaultToolChoice}): it is not tracked, and the
-	 * entry and run of the request before it stay.
+	 * Returns the request's dispatch hook: call it each time the transport sends the request, with the time it handed
+	 * the request to its send (`DispatchHold.onDispatch`), so the entry's lifetime counts from when it left rather than
+	 * from a wait for a provider slot. Undefined for a request with another tool choice than the default
+	 * ({@link sendsNonDefaultToolChoice}): it is not tracked, and the entry and run of the request before it stay.
 	 */
-	start(request: CacheWarmRequest, change: () => PromptCacheChange | undefined): (() => void) | undefined {
+	start(
+		request: CacheWarmRequest,
+		change: () => PromptCacheChange | undefined,
+	): ((sentAt?: number) => void) | undefined {
 		if (sendsNonDefaultToolChoice(request)) return undefined;
 		this.#clearRun();
 		// A string key is classified up front. Resolver keys (rotating
@@ -754,9 +757,9 @@ export class CacheWarmer {
 		const tier = resolvePromptCacheTier(request.model, request.options, isOAuthToken);
 		const entry = tier === undefined ? undefined : { model: request.model, tier, touchedAt: Date.now(), change };
 		// The entry's lifetime, and so the next decision, counts from the send, past any wait for a provider slot.
-		const dispatched = () => {
+		const dispatched = (sentAt = Date.now()) => {
 			if (!entry) return;
-			entry.touchedAt = Date.now();
+			entry.touchedAt = sentAt;
 			const run = this.#run;
 			if (run?.entry !== entry || run.timer === undefined) return;
 			clearTimeout(run.timer);

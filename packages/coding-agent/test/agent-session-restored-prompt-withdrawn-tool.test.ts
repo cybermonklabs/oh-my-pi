@@ -22,8 +22,12 @@ import {
 	withoutCacheControl,
 } from "./helpers/anthropic-gateway";
 
-/** One-hour cache entries, so a restart a minute later still reads the entry the transcript left. */
-const LONG_ENTRIES = "providers:\n  cacheRetention: long\n";
+/**
+ * One-hour cache entries, so a restart a minute later still reads the entry the transcript left. Goal mode declares a
+ * standby `goal` tool from the first request, and Auto-QA puts `report_issue` on a roster without `bash`: with both
+ * off, each process's requests declare the tools these runs name and nothing else.
+ */
+const LONG_ENTRIES = "providers:\n  cacheRetention: long\ngoal:\n  enabled: false\ndev:\n  autoqa: false\n";
 
 const MINUTE_MS = 60_000;
 

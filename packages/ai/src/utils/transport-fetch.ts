@@ -264,9 +264,11 @@ function buildTransportFetch(
 				if (method === "POST") recordDispatchOrigin(model, input);
 				deadline?.resume();
 				const holdCount = holds.length;
+				// Read before the call: what the fetch runs before it returns is the provider's time, after the send.
+				const sentAt = Date.now();
 				const pending = wireFetch(input, wireInit);
 				if (method === "POST" && observeDispatch) {
-					notifyRequestDispatched(holds.length === holdCount ? holds : holds.slice(0, holdCount));
+					notifyRequestDispatched(holds.length === holdCount ? holds : holds.slice(0, holdCount), sentAt);
 				}
 				return pending;
 			},

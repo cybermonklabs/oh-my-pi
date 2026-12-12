@@ -6040,10 +6040,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				mainRequest = request;
 				mainRequestImagePlaceholder = convertedImagePlaceholder;
 				const loopHold = merged.beforeDispatch;
-				const markDispatched = () => {
-					loopHold?.onDispatch?.();
+				const markDispatched = (sentAt?: number) => {
+					loopHold?.onDispatch?.(sentAt);
 					request.dispatched = true;
-					session.markPromptCacheDispatched(context);
+					session.markPromptCacheDispatched(context, sentAt);
 					session.markPrimaryCallDispatched();
 					session.recordDispatchedSystemPrompt(streamModel, context);
 				};

@@ -77,10 +77,19 @@ import { resolveKimiApiFormat } from "./settings-stream-fn";
 import { cfgDefaultThinkingLevel, cfgProvidersFireworksTier, cfgTiers } from "./settings";
 import { cfgDisabledProviders, cfgEnabledModels } from "../config/model-settings";
 
-/** Whether changing non-off effort keeps the request's cached prefix. */
+/**
+ * Whether a change between two thinking levels other than off keeps the cached prefix of a request on `model`, read on
+ * the model the request goes out as ({@link wireModel}) in the Kimi Code API format `kimiApiFormat`: Anthropic's
+ * per-message effort (`compat.supportsPerMessageEffort`) and an OpenAI `configuration_update`, which only the Responses
+ * and Codex providers send ({@link sendsConfigurationUpdates}), carry the new level after the newest content and keep
+ * the request's effort. The catalog's `supportsConfigurationUpdate` alone does not: Azure Responses sends the level as
+ * the request's own effort, ahead of every cached message.
+ */
 export function effortChangeKeepsPrefix(model: Model, kimiApiFormat: SimpleStreamOptions["kimiApiFormat"]): boolean {
 	const wire = wireModel(model, { kimiApiFormat });
-	return sendsConfigurationUpdates(wire) || takesPerMessageEffort(wire);
+	if (sendsConfigurationUpdates(wire)) return true;
+	const { compat } = wire;
+	return compat !== undefined && "supportsPerMessageEffort" in compat && compat.supportsPerMessageEffort === true;
 }
 /**
  * Role-model cycle in `roleOrder` for a session running `currentModel` whose
