@@ -998,7 +998,23 @@ describe("ProviderImageClamp", () => {
 			false,
 		]);
 		expect(imageData(sent[7])).toEqual(["image-6-1", "image-6-2", "image-7-0", "image-7-1", "image-7-2"]);
-		expect(textData(sent[7])).toEqual(Array.from({ length: 8 }, (_, turn) => `turn-${turn}`));
+		expect(textData(sent[7])).toEqual([
+			"turn-0",
+			omitted(3),
+			"turn-1",
+			omitted(3),
+			"turn-2",
+			omitted(3),
+			"turn-3",
+			omitted(3),
+			"turn-4",
+			omitted(3),
+			"turn-5",
+			omitted(3),
+			"turn-6",
+			omitted(1),
+			"turn-7",
+		]);
 	});
 
 	it("recomputes its drops for the history a compaction leaves and for a model with another budget", () => {

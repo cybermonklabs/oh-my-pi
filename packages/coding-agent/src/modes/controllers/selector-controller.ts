@@ -555,7 +555,8 @@ export class SelectorController {
 			? this.ctx.session.modelRegistry.authStorage.oauth.identity(currentProvider, this.ctx.session.sessionId)
 			: undefined;
 		const usageModelSelectors = this.ctx.session.getUsageReportingModelSelectors(reports);
-		const storage = this.ctx.sessionManager.getStorage();
+		// The storage holding this session's transcripts, else the default one sessions are written to.
+		const storage = this.ctx.sessionManager?.getStorage?.() ?? defaultSessionStorage();
 		const menu = this.#claimMenu(kind);
 		const size = this.ctx.shell.size;
 		const dashboard = new UsageDashboardModel({
@@ -2952,7 +2953,8 @@ export class SelectorController {
 			remote,
 			sessionFile,
 			sessionId: this.ctx.sessionManager.getSessionId(),
-			storage: this.ctx.sessionManager.getStorage(),
+			// Without the session manager's storage the runtime reads the default session storage.
+			storage: this.ctx.sessionManager.getStorage?.(),
 		});
 		const size = this.ctx.shell.size;
 		let cancelled = false;
