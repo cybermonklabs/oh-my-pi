@@ -10,8 +10,9 @@
  * rather than rewriting the block.
  */
 import { isRecord, once } from "@oh-my-pi/pi-utils";
+import { SYSTEM_PROMPT_CUSTOM_TYPE } from "../session/append-only-system-prompt";
 import { setOwnField } from "../session/cold-entries";
-import type { SessionEntry } from "../session/session-entries";
+import type { SessionEntry, SessionInitEntry } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 import { pastReducerBound, type SessionReducer } from "../session/session-reducers";
 import type { MemoryBackendId } from "./types";
@@ -534,3 +535,30 @@ export const recallStateReader: SessionReducer<RecallState, RecallState, { reado
 	...recallReducer,
 	read: state => structuredClone(state),
 };
+
+/**
+ * `entry` as the frozen recall capture of a deferred prompt restore keeps it ({@link SessionManager.captureReducerBranch}).
+ * Neither {@link recallStateReader} nor the capture's fallback passes read a stored system prompt record's `data`, or
+ * any field of a `session_init` but its place in the branch. So the record keeps every field but `data`, and a
+ * `session_init` keeps only its id, parent, timestamp, runtime, active leaf and copy origin, with an empty prompt, task
+ * and tool list. Every other entry is `entry` itself, so recalls, recall messages and every message, entry patch and
+ * prune record stay exact. `entry` itself is never changed.
+ */
+export function recallBranchEntry(entry: SessionEntry): SessionEntry {
+	if (entry.type === "custom" && entry.customType === SYSTEM_PROMPT_CUSTOM_TYPE) return { ...entry, data: undefined };
+	if (entry.type !== "session_init") return entry;
+	const { id, parentId, timestamp, runtime, activeLeafId, copyOf } = entry;
+	const init: SessionInitEntry = {
+		type: "session_init",
+		id,
+		parentId,
+		timestamp,
+		systemPrompt: [],
+		task: "",
+		tools: [],
+	};
+	if (runtime !== undefined) init.runtime = runtime;
+	if (Object.hasOwn(entry, "activeLeafId")) init.activeLeafId = activeLeafId;
+	if (copyOf !== undefined) init.copyOf = copyOf;
+	return init;
+}

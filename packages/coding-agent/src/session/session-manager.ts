@@ -1297,7 +1297,10 @@ type MemoryReducerFallbackCause =
 	| SessionHistoryNotLoadedError
 	| { kind: "admission" | "capability" | "byte-limit"; reason: string };
 
-/** A deferred reader's open-time leaf and tail; cold entries stay cold until the operation needs them. */
+/**
+ * A deferred reader's open-time leaf and tail; cold entries stay cold until the operation needs them, and each warm
+ * one is a copy of what the capture's projection gives ({@link SessionManager.captureReducerBranch}).
+ */
 export interface SessionReducerBranchSnapshot {
 	readonly history: SessionHistory | undefined;
 	readonly provenance: JournalProvenance;
@@ -9765,15 +9768,24 @@ export class SessionManager {
 		}
 	}
 
-	/** Capture a deferred reader's branch without accessing cold bodies or reading storage. */
-	captureReducerBranch(): SessionReducerBranchSnapshot {
+	/**
+	 * Capture a deferred reader's branch without accessing cold bodies or reading storage. `project` gives what each
+	 * warm entry's copy is cloned from, before the clone: it must not change its input, and may leave out only fields
+	 * that neither the reducer the snapshot is read with nor {@link readReducerBranchFallback}'s passes (tool-result
+	 * prunes, entry patches, assistant usage normalization and sanitation) read. It keeps every entry's id, parent,
+	 * timestamp and active leaf, so the open-time leaf, tail order and entry count stay the open's. A cold entry is
+	 * copied over its record, unprojected.
+	 */
+	captureReducerBranch(project: (entry: SessionEntry) => SessionEntry): SessionReducerBranchSnapshot {
 		return {
 			history: this.#history,
 			provenance: this.#journalProvenance,
 			wholeRevision:
 				this.#journalProvenance.activeWholeWrites === 0 ? this.#journalProvenance.wholeRevision : undefined,
 			leafId: this.#index.leafId(),
-			tail: this.#entries.map(entry => (isColdEntry(entry) ? copyColdEntry(entry) : structuredCloneDeep(entry))),
+			tail: this.#entries.map(entry =>
+				isColdEntry(entry) ? copyColdEntry(entry) : structuredCloneDeep(project(entry)),
+			),
 		};
 	}
 

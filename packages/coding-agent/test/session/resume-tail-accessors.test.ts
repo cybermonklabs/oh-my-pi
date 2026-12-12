@@ -57,13 +57,14 @@ const WINDOW_RECALL_TURNS = 18;
  * The frozen branch fallback read as its one consumer (`#readOpenRecallState` in session-tools.ts) reads it: the
  * captured branch folded along its open-time leaf after a planned past-bound refusal, by an operation-local read that
  * loads no history. `captureReducerBranch` and `readReducerBranchFallback` are one pair, so both census names read
- * through it.
+ * through it. The census captures each warm entry whole (`entry => entry`): the consumer's projection leaves out only
+ * what the recall fold never reads, and this reducer is not that fold.
  */
 const readFrozenBranchFallback: Read = manager =>
 	manager.readReducerBranchFallback(
 		branchFactsReducer,
 		undefined,
-		manager.captureReducerBranch(),
+		manager.captureReducerBranch(entry => entry),
 		FIXED_NOW,
 		new SessionHistoryNotLoadedError("read the branch facts from before the cut", true),
 		"census",

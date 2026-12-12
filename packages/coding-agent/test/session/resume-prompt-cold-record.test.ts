@@ -10,7 +10,13 @@ import type {
 	ExtensionFactory,
 	McpNotificationEvent,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
-import { persistRecall, recallReducer, recallStateReader } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
+import {
+	persistRecall,
+	recallBranchEntry,
+	recallReducer,
+	recallStateReader,
+	type RecallState,
+} from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { readRpcPromptState } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import * as promptBuilder from "@oh-my-pi/pi-coding-agent/system-prompt";
@@ -22,7 +28,7 @@ import {
 import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionManager, type SessionReducerBranchSnapshot } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	FileSessionStorage,
 	readStoredText,
@@ -2833,6 +2839,422 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "file" || kind
 					}
 				}, 240_000);
 			}
+		},
+	);
+}
+
+/** The mark each unused prompt body starts with: the capture observation counts the strings that carry it. */
+const UNUSED_PROMPT_MARK = "unused prompt body of another build";
+/** UTF-16 units of each unused prompt body: far more than every entry a frozen capture without one holds. */
+const UNUSED_BODY_UNITS = 256 * 1024;
+
+/** The unused prompt bodies a resident tail can hold: another build's stored prompt, or `session_init` fields. */
+const UNUSED_PROMPT_KINDS = ["system-prompt", "session_init"] as const;
+type UnusedPromptKind = (typeof UNUSED_PROMPT_KINDS)[number];
+
+/** A distinct prompt body no compression shrinks much: hex digits of hashes after the mark and `label`. */
+function unusedPromptBody(label: string): string {
+	let text = `${UNUSED_PROMPT_MARK}: ${label} `;
+	for (let index = 0; text.length < UNUSED_BODY_UNITS; index++) {
+		text += Bun.hash(`${label}:${index}`).toString(16).padStart(16, "0");
+	}
+	return text;
+}
+
+/** The newest `session_init`: its prompt, held base and live build are the session's live state, never unused. */
+function activeSessionInit() {
+	return {
+		systemPrompt: ["the active build's prompt"],
+		task: "the active build's task",
+		tools: ["read"],
+		heldChangeBase: { systemPrompt: ["the active build's held base"], settings: [] },
+		livePromptBuild: { promptDigest: "active-build-digest", build: ["the active build's live prompt"] },
+	};
+}
+
+/** The fields of `entry` that {@link activeSessionInit} gives, as the manager holds them; undefined for others. */
+function sessionInitState(entry: SessionEntry | undefined) {
+	if (!entry || entry.type !== "session_init") return undefined;
+	const { systemPrompt, task, tools, heldChangeBase, livePromptBuild } = entry;
+	return { systemPrompt, task, tools, heldChangeBase, livePromptBuild };
+}
+
+/** What {@link appendUnusedPrompts} recorded: ids, and only weak references to the bodies. */
+interface UnusedPrompts {
+	/** The entries whose prompt bodies the deferred restore never reads. */
+	unused: string[];
+	/** The newest `session_init`, appended after the unused one; undefined for a stored prompt record. */
+	active: string | undefined;
+	/** Each unused body's list, as the manager's own entry holds it. */
+	bodies: WeakRef<object>[];
+}
+
+/** Records `kind`'s unused prompt bodies at the end of the resident tail, as another build of the session did. */
+function appendUnusedPrompts(manager: SessionManager, kind: UnusedPromptKind): UnusedPrompts {
+	if (kind === "system-prompt") {
+		const blocks = [unusedPromptBody("system-prompt blocks")];
+		const id = manager.appendCustomEntry(SYSTEM_PROMPT_CUSTOM_TYPE, {
+			digest: systemPromptDigest(blocks),
+			blocks,
+			toolNames: [],
+			xdevNames: [],
+			skills: [],
+			operatorDigest: "another-build",
+		});
+		const entry = manager.getEntry(id);
+		if (!entry || entry.type !== "custom" || !isRecord(entry.data) || !Array.isArray(entry.data.blocks)) {
+			throw new Error("Expected the other build's stored prompt blocks");
+		}
+		return { unused: [id], active: undefined, bodies: [new WeakRef(entry.data.blocks)] };
+	}
+	const unused = manager.appendSessionInit({
+		systemPrompt: [unusedPromptBody("session_init systemPrompt")],
+		task: unusedPromptBody("session_init task"),
+		tools: ["read"],
+		heldChangeBase: { systemPrompt: [unusedPromptBody("session_init heldChangeBase")], settings: [] },
+		livePromptBuild: {
+			promptDigest: "earlier-build-digest",
+			build: [unusedPromptBody("session_init livePromptBuild")],
+		},
+	});
+	// A later init: the cold policy keeps only the newest whole, so a cut after both leaves the earlier one cold.
+	const active = manager.appendSessionInit(activeSessionInit());
+	const entry = manager.getEntry(unused);
+	if (
+		!entry ||
+		entry.type !== "session_init" ||
+		!Array.isArray(entry.systemPrompt) ||
+		!entry.heldChangeBase ||
+		!entry.livePromptBuild
+	) {
+		throw new Error("Expected the earlier build's session_init prompt fields");
+	}
+	return {
+		unused: [unused],
+		active,
+		bodies: [
+			new WeakRef(entry.systemPrompt),
+			new WeakRef(entry.heldChangeBase.systemPrompt),
+			new WeakRef(entry.livePromptBuild.build),
+		],
+	};
+}
+
+/** What a frozen recall capture held, as plain values: the observation keeps nothing of the capture itself. */
+interface CapturedBodies {
+	/** Each target entry in the captured tail: "warm", "cold" or "absent". */
+	targets: string[];
+	/** UTF-16 units of the strings, and bytes of the binary data, that the captured target entries hold. */
+	targetUnits: number;
+	/** Strings anywhere in the captured tail that carry an unused body's mark. */
+	bodyStrings: number;
+}
+
+/**
+ * Adds what `value` holds to `held`: the units of each string and the bytes of any binary data, so a body kept as
+ * text, as encoded or compressed bytes, or under another field counts. Only data fields are followed: a cold entry's
+ * accessors would read its record back from the store, which is not what the capture holds.
+ */
+function tallyHeld(value: unknown, held: { units: number; marked: number }, seen: Set<object>): void {
+	if (typeof value === "string") {
+		held.units += value.length;
+		if (value.includes(UNUSED_PROMPT_MARK)) held.marked++;
+		return;
+	}
+	if (typeof value !== "object" || value === null || seen.has(value)) return;
+	seen.add(value);
+	if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
+		held.units += value.byteLength;
+		return;
+	}
+	if (value instanceof Blob) {
+		held.units += value.size;
+		return;
+	}
+	if (value instanceof Map || value instanceof Set) {
+		for (const item of value) tallyHeld(item, held, seen);
+		return;
+	}
+	for (const key of Object.getOwnPropertyNames(value)) {
+		const field = Object.getOwnPropertyDescriptor(value, key);
+		if (field && "value" in field) tallyHeld(field.value, held, seen);
+	}
+}
+
+/** {@link CapturedBodies} of `snapshot`, for the entries `ids` name. */
+function capturedBodies(snapshot: SessionReducerBranchSnapshot, ids: readonly string[]): CapturedBodies {
+	const target = { units: 0, marked: 0 };
+	const seen = new Set<object>();
+	const targets = ids.map(id => {
+		const entry = snapshot.tail.find(candidate => candidate.id === id);
+		if (!entry) return "absent";
+		tallyHeld(entry, target, seen);
+		return isColdEntry(entry) ? "cold" : "warm";
+	});
+	const tail = { units: 0, marked: 0 };
+	tallyHeld(snapshot.tail, tail, new Set());
+	return { targets, targetUnits: target.units, bodyStrings: tail.marked };
+}
+
+/**
+ * A restore of `fixture` whose resident tail holds `kind`'s unused prompt bodies, from a real full open or from a
+ * partial one whose restore stays pending. A plain wrapper observes the partial open's capture as plain values and
+ * keeps neither the capture nor a body. A direct compaction then leaves the unused entries before its cut, and the
+ * context build makes them cold, before startup applies the restore and the first request goes out.
+ */
+async function unusedPromptRestoreAnswers(
+	dir: TempDir,
+	store: MemoryWindowStore,
+	fixture: Pick<RecallPromptFixture, "file" | "bytes">,
+	full: boolean,
+	kind: UnusedPromptKind,
+) {
+	const reset = deterministic(REOPEN_IDS);
+	let opened: OpenedSession | undefined;
+	const fallbacks = { ...SessionManager.historyFallbacks };
+	const declines = { ...SessionTools.storedPromptRestoreDeclines };
+	try {
+		if (!full) await installMemoryTranscript(store, fixture.bytes);
+		const manager = full
+			? await openFullReference(fixture.file, dir.path(), fixture.bytes)
+			: await SessionManager.open(store.target, dir.path(), store.storage, { suppressBreadcrumb: true });
+		const ranges = vi.spyOn(store.storage, "readBytesRange");
+		const reads = vi.spyOn(store.storage, "readChunks");
+		try {
+			const prompts = appendUnusedPrompts(manager, kind);
+			const targets = prompts.active === undefined ? prompts.unused : [...prompts.unused, prompts.active];
+			const captures: CapturedBodies[] = [];
+			const capture = manager.captureReducerBranch.bind(manager);
+			// A wrapper, not a spy, forwards the projection: a spy's result log would keep the capture alive.
+			manager.captureReducerBranch = project => {
+				const snapshot = capture(project);
+				captures.push(capturedBodies(snapshot, targets));
+				return snapshot;
+			};
+			opened = await openAgentSession(
+				full ? fixture.file : store.target,
+				dir.path(),
+				manager.getStorage(),
+				{ ...options(dir, "Build with ninja."), extensions: [declareStartupPromptReader], sessionManager: manager },
+				answerFrom(26000),
+			).finally(() => Reflect.deleteProperty(manager, "captureReducerBranch"));
+			expect(opened.path).toBe(full ? "full" : "partial");
+			// The weak references name the bodies of the manager's own entries, which the capture left in place.
+			const heldAtOpen = full ? undefined : await liveAfterGc(prompts.bodies);
+			const keep = manager.appendMessage(user("keep the newest request"));
+			manager.appendCompaction("summary after the open", undefined, keep, 1000);
+			opened.session.agent.replaceMessages(opened.session.buildDisplaySessionContext().messages);
+			await manager.flush();
+			const cold = prompts.unused.map(id => isColdEntry(manager.getEntry(id)!));
+			const released: boolean[] = [];
+			if (!full) for (const body of prompts.bodies) released.push(await collected(body, COLLECT_DEADLINE_MS));
+			// Still pending: the restore has read no stored prompt, folded no capture and sent nothing.
+			const pending = {
+				ranges: ranges.mock.calls.length,
+				wholeReads: reads.mock.calls.length,
+				requests: opened.requests.length,
+			};
+			const active = sessionInitState(prompts.active === undefined ? undefined : manager.getEntry(prompts.active));
+			const errors: unknown[] = [];
+			await initializeExtensions(opened.session, {
+				reportSendError: (_action, error) => errors.push(error),
+				reportRuntimeError: error => errors.push(error),
+			});
+			const state = await readRpcPromptState(opened.session);
+			await opened.session.prompt("send the first request after the unused prompts went cold");
+			expect(opened.requests).toHaveLength(1);
+			return {
+				captures,
+				heldAtOpen,
+				cold,
+				released,
+				pending,
+				active,
+				errors,
+				state: state.systemPrompt,
+				request: withoutCacheControl(opened.requests[0]!),
+				loaded: manager.isHistoryLoaded(),
+				ranges: ranges.mock.calls.length,
+				wholeReads: reads.mock.calls.length,
+				fallbacks: countsSince(fallbacks, SessionManager.historyFallbacks),
+				declines: countsSince(declines, SessionTools.storedPromptRestoreDeclines),
+			};
+		} finally {
+			ranges.mockRestore();
+			reads.mockRestore();
+			if (!opened) await manager.close();
+		}
+	} finally {
+		try {
+			await opened?.close();
+		} finally {
+			reset();
+		}
+	}
+}
+
+for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "file" || kind === "sqlite" || kind === "postgres")) {
+	describe.skipIf(backend.kind !== "file" && backend.kind !== "sqlite" && !backend.url && !requireAllStores)(
+		`${backend.kind} frozen recall capture without unused prompt bodies`,
+		() => {
+			for (const kind of UNUSED_PROMPT_KINDS) {
+				it(`${kind}: a pending restore keeps no copy of another build's unused prompt body once its entry goes cold, and the first request equals a full open's`, async () => {
+					using dir = TempDir.createSync("@omp-frozen-recall-unused-");
+					const seeded = deterministic();
+					let fixture: Pick<RecallPromptFixture, "file" | "bytes" | "system">;
+					try {
+						// The session_init row's stored prompt ends with a recall its record trimmed, which the restore
+						// can tell only by folding the capture.
+						if (kind === "session_init") {
+							fixture = await seedRecallPrompt(dir, "trimmed");
+						} else {
+							const seed = await seedPrompt(dir, false, { extensions: [declareStartupPromptReader] });
+							fixture = { ...seed, bytes: await Bun.file(seed.file).bytes() };
+						}
+					} finally {
+						seeded();
+					}
+					const store = await memoryWindowStore(backend.kind, backend.url);
+					try {
+						const reference = await unusedPromptRestoreAnswers(dir, store, fixture, true, kind);
+						const actual = await unusedPromptRestoreAnswers(dir, store, fixture, false, kind);
+						// Only the partial open captures, once, each target warm and without its body in any form.
+						expect(reference.captures).toEqual([]);
+						expect(actual.captures).toHaveLength(1);
+						const [captured] = actual.captures;
+						expect(captured?.targets).toEqual(kind === "session_init" ? ["warm", "warm"] : ["warm"]);
+						expect(captured?.bodyStrings).toBe(0);
+						expect(captured?.targetUnits).toBeLessThan(UNUSED_BODY_UNITS / 64);
+						// The sources kept their bodies through the capture, then went cold and released them while the
+						// restore was still pending; the newest init's prompt state stays as it was written.
+						expect(actual.heldAtOpen).toBe(kind === "session_init" ? 3 : 1);
+						expect(actual.cold).toEqual([true]);
+						expect(actual.released).toEqual(kind === "session_init" ? [true, true, true] : [true]);
+						expect(actual.pending).toEqual({ ranges: 0, wholeReads: 0, requests: 0 });
+						expect(actual.active).toEqual(kind === "session_init" ? activeSessionInit() : undefined);
+						// The restore decides and sends as the real full open does, without loading history.
+						expect(actual.errors).toEqual([]);
+						expect(reference.errors).toEqual([]);
+						expect(actual.state).toEqual(reference.state);
+						expect(actual.request).toEqual(reference.request);
+						expect(actual.loaded).toBe(false);
+						expect(reference.loaded).toBe(true);
+						expect(actual.ranges).toBe(1);
+						expect(reference.fallbacks).toEqual({});
+						const restored = withoutCacheControl(actual.state.map(text => ({ type: "text", text })));
+						if (kind === "session_init") {
+							const reason = pastReducerBound(recallReducer, DEFERRED_PROMPT_RECALL_PAST_BOUND).message;
+							expect(restored).not.toBe(fixture.system);
+							expect(actual.wholeReads).toBe(1);
+							expect(actual.fallbacks).toEqual({ [reason]: 1 });
+							expect(actual.declines).toEqual({ "recall-mismatch": 1 });
+						} else {
+							expect(restored).toBe(fixture.system);
+							expect(actual.wholeReads).toBe(0);
+							expect(actual.fallbacks).toEqual({});
+							expect(actual.declines).toEqual({});
+						}
+					} finally {
+						await store.close();
+					}
+				}, 240_000);
+			}
+
+			it("the frozen recall fold over a capture without unused prompt bodies answers as over the whole capture and as a full open, and the live entries keep every body", async () => {
+				using dir = TempDir.createSync("@omp-frozen-recall-parity-");
+				const seeded = deterministic();
+				let fixture: RecallPromptFixture;
+				try {
+					fixture = await seedRecallPrompt(dir, "trimmed");
+				} finally {
+					seeded();
+				}
+				const store = await memoryWindowStore(backend.kind, backend.url);
+				try {
+					const referenceIds = deterministic(REOPEN_IDS);
+					let expected: RecallState;
+					try {
+						const reference = await openFullReference(fixture.file, dir.path(), fixture.bytes);
+						try {
+							for (const kind of UNUSED_PROMPT_KINDS) appendUnusedPrompts(reference, kind);
+							expected = fullReadSessionReducer(
+								recallStateReader,
+								reference.getEntries(),
+								reference.getBranch(),
+								Date.now(),
+								{ scope: undefined },
+							);
+						} finally {
+							await reference.close();
+						}
+					} finally {
+						referenceIds();
+					}
+					await installMemoryTranscript(store, fixture.bytes);
+					const partialIds = deterministic(REOPEN_IDS);
+					try {
+						const manager = await SessionManager.open(store.target, dir.path(), store.storage, {
+							suppressBreadcrumb: true,
+						});
+						try {
+							const prompts = UNUSED_PROMPT_KINDS.map(kind => appendUnusedPrompts(manager, kind));
+							const targets = prompts.flatMap(({ unused, active }) =>
+								active === undefined ? unused : [...unused, active],
+							);
+							const query = { scope: undefined, texts: [fixture.lastBlock] };
+							// The record trimmed the stored prompt's recall: only a fold of the captured branch tells it.
+							expect(() => manager.readReducer(recallReducer, query)).toThrow(SessionHistoryNotLoadedError);
+							const projected = manager.captureReducerBranch(recallBranchEntry);
+							const whole = manager.captureReducerBranch(entry => entry);
+							const projectedBodies = capturedBodies(projected, targets);
+							expect(projectedBodies.targets).toEqual(["warm", "warm", "warm"]);
+							expect(projectedBodies.bodyStrings).toBe(0);
+							expect(projectedBodies.targetUnits).toBeLessThan(UNUSED_BODY_UNITS / 64);
+							// The same observation finds all five bodies in a capture that keeps them.
+							const wholeBodies = capturedBodies(whole, targets);
+							expect(wholeBodies.bodyStrings).toBe(5);
+							expect(wholeBodies.targetUnits).toBeGreaterThan(5 * UNUSED_BODY_UNITS);
+							const refusal = pastReducerBound(recallReducer, DEFERRED_PROMPT_RECALL_PAST_BOUND);
+							const now = Date.now();
+							const frozen = await manager.readReducerBranchFallback(
+								recallStateReader,
+								{ scope: undefined },
+								projected,
+								now,
+								refusal,
+								"projected frozen recall",
+							);
+							const wholeFrozen = await manager.readReducerBranchFallback(
+								recallStateReader,
+								{ scope: undefined },
+								whole,
+								now,
+								refusal,
+								"whole frozen recall",
+							);
+							expect(frozen).toEqual(wholeFrozen);
+							expect(frozen).toEqual(expected);
+							expect(recallReducer.read(frozen, now, query).recorded).toEqual([true]);
+							expect(manager.isHistoryLoaded()).toBe(false);
+							// The projection copied: the live entries keep all five bodies, the newest init its prompt state.
+							const live = { units: 0, marked: 0 };
+							tallyHeld(
+								targets.map(id => manager.getEntry(id)),
+								live,
+								new Set(),
+							);
+							expect(live.marked).toBe(5);
+							expect(sessionInitState(manager.getEntry(prompts[1]!.active!))).toEqual(activeSessionInit());
+						} finally {
+							await manager.close();
+						}
+					} finally {
+						partialIds();
+					}
+				} finally {
+					await store.close();
+				}
+			}, 240_000);
 		},
 	);
 }

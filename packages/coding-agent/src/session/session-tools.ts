@@ -62,6 +62,7 @@ import { deduplicateMCPToolsByName, resolveMCPToolAlias } from "../mcp/tool-brid
 import {
 	appendRecallBlock,
 	type ConversationRecall,
+	recallBranchEntry,
 	recallReducer,
 	recallStateReader,
 	type RecallState,
@@ -4514,7 +4515,7 @@ export class SessionTools {
 			cacheLive,
 			recall: this.#host.memoryRecall(),
 			recallState: manager.readReducer(recallStateReader, { scope: undefined }, now),
-			branch: manager.captureReducerBranch(),
+			branch: manager.captureReducerBranch(recallBranchEntry),
 			hold,
 			settings: new Map(allSettings().map(setting => [setting, setting.get(this.#host.settings)])),
 		};

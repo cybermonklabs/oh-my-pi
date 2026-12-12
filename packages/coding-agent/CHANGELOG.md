@@ -122,6 +122,7 @@
 ### Fixed
 
 - Switching from an append-only model to another no longer keeps an earlier compaction epoch's stored system prompt blocks in memory.
+- A resumed session whose stored system prompt is still waiting to be restored no longer keeps a copy of another build's unused system prompt in memory after a compaction moves that prompt's record out of the context.
 - `--continue` no longer starts an empty conversation after a confirmed first save is externally deleted, reopens an older conversation after recovery cannot save a new session, or replaces a newer session's pointer when a sealed or held save finishes late.
 - Partial resumes with Hindsight mental models keep a warm stored prompt and its inherited cache prefix until the original settings hold ends, even when the mental-model load finishes before prompt restoration.
 - Partial resumes no longer fail repeatedly when a stored prompt's recall check reaches past the compaction record's bound; if the transcript is unavailable, that restore is declined and startup continues.
