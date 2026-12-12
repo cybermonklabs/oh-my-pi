@@ -2030,7 +2030,7 @@ exports[`model-switch retry.fallbackChains / gpt-6.2-sol gateway 1`] = `
       "message/assistant",
       "user",
     ],
-    "sha256": "0da431852c32132aa3231fd966eb12d2617a5d867ef47e99d1a47796ef19bd5a",
+    "sha256": "78dd474a5925bb6820d110602ff954f96ac79b5e07bfd6306f2196bcf12081ae",
     "tools": [
       "read",
       "bash",
@@ -2050,7 +2050,7 @@ exports[`model-switch retry.fallbackChains / gpt-6.2-sol api.openai.com 1`] = `
       "message/assistant",
       "user",
     ],
-    "sha256": "51c2cfd8c2cea5271c4754ede06a056d24f37877509d222fe95c4c073062466e",
+    "sha256": "883a08dca52c3d01717d13b6f321a5724c2048cc2171beacf1b65396d93b2b9e",
     "tools": [
       "read",
       "bash",
