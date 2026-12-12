@@ -1979,7 +1979,8 @@ describe("system prompt of a resumed session", () => {
 		expect(lastBefore.tools?.map(tool => tool.name)).toContain("fixture_report");
 		expect(evalNames(lastBefore)).toContain("fixture_report");
 		expect(firstPromptDifference(lastBefore, first)).toBeUndefined();
-		const gone = lastBefore.tools?.at(-1)?.name;
+		// The extension's tool is the one this process never registers; built-in tools may follow it in the roster.
+		const gone = "fixture_report";
 		expect(copiesIn(first.messages.slice(lastBefore.messages.length), `No longer available: ${gone}.`)).toBe(1);
 		const notices = instructionSectionNotices(first);
 		expect(notices).toHaveLength(1);
