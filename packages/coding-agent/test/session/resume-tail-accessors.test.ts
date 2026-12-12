@@ -53,6 +53,22 @@ type Read = (manager: SessionManager) => unknown;
  */
 const WINDOW_RECALL_TURNS = 18;
 
+/**
+ * The frozen branch fallback read as its one consumer (`#readOpenRecallState` in session-tools.ts) reads it: the
+ * captured branch folded along its open-time leaf after a planned past-bound refusal, by an operation-local read that
+ * loads no history. `captureReducerBranch` and `readReducerBranchFallback` are one pair, so both census names read
+ * through it.
+ */
+const readFrozenBranchFallback: Read = manager =>
+	manager.readReducerBranchFallback(
+		branchFactsReducer,
+		undefined,
+		manager.captureReducerBranch(),
+		FIXED_NOW,
+		new SessionHistoryNotLoadedError("read the branch facts from before the cut", true),
+		"census",
+	);
+
 // Turn iterators and maps into the values their consumers actually read.
 const REDUCED: Record<string, Read> = {
 	getUsageStatistics: manager => manager.getUsageStatistics(),
@@ -76,6 +92,8 @@ const REDUCED: Record<string, Read> = {
 			memoryTranscriptWindow,
 			FIXED_NOW + 24 * 60 * 60_000,
 		),
+	captureReducerBranch: readFrozenBranchFallback,
+	readReducerBranchFallback: readFrozenBranchFallback,
 	// The messages a full-session Hindsight retain sends, as it extracts them (`hindsight/state.ts`). Its resident tail
 	// and their versions are the manager's own loaded entries, which a partial open holds fewer of by design.
 	readFullRetentionMessages: async manager =>
