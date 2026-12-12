@@ -121,6 +121,7 @@
 
 ### Fixed
 
+- Partial resumes with Hindsight mental models keep a warm stored prompt and its inherited cache prefix until the original settings hold ends, even when the mental-model load finishes before prompt restoration.
 - `SqlSessionStorage` on PostgreSQL keeps its connection when a statement of an operation fails (a rename onto a taken path, say) on a connection where another client left a short `idle_in_transaction_session_timeout`: each transaction's settings now hold until the store's `ROLLBACK`, so the operation fails with its own error and the connection goes back to the pool instead of being ended by the server. Each writing transaction now uses one additional PostgreSQL transaction ID, beyond any IDs needed by existing nested work; read-only transactions still need none.
 - Tool results still sent after a native compaction across `/clear` are pruned when superseded or useless, including after a partial resume, without loading older history each turn.
 - Shared Chromium now stops shortly after its last browser consumer releases it, including failed attaches and cancelled opens, without closing browsers still held by another client.

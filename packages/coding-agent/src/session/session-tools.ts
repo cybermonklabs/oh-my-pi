@@ -317,6 +317,8 @@ export interface BasePromptRebuildOptions extends SettingsChangeOptions {
 	 * mental-model load of a memory backend state the change or the startup installed): while a settings rebuild is
 	 * held, or the restored transcript prompt is kept in place of this process's own build, it joins that change and
 	 * goes out with it.
+	 * If prompt restoration is pending, `joinsHeldChange` stays with the rendered deferred commit and is applied after
+	 * restoration.
 	 */
 	joinsHeldChange?: boolean;
 	/** A tentative model rebuild must not take in an unrelated pending settings change. */
@@ -6791,6 +6793,7 @@ export class SessionTools {
 			const preserveHeldSettings = options?.preserveHeldSettings;
 			let prepared = await this.#prepareBaseSystemPrompt(commitIf, {
 				keepsToldSections: true,
+				joinsHeldChange: options?.joinsHeldChange,
 				preserveHeldSettings,
 			});
 			if (commitIf?.() === false) return;
@@ -7715,9 +7718,10 @@ export class SessionTools {
 	async #prepareBaseSystemPrompt(
 		isCurrent?: () => boolean,
 		{
-			keepsToldSections = false,
+			keepsToldSections: keepsToldSectionsOption = false,
+			joinsHeldChange = false,
 			preserveHeldSettings = false,
-		}: { keepsToldSections?: boolean; preserveHeldSettings?: boolean } = {},
+		}: { keepsToldSections?: boolean; joinsHeldChange?: boolean; preserveHeldSettings?: boolean } = {},
 	): Promise<SystemPromptPreparation | undefined> {
 		if (this.#host.isDisposed() || !this.#rebuildSystemPrompt || isCurrent?.() === false) return;
 		// Local alias: closures below cannot observe the field narrowing.
@@ -7778,6 +7782,9 @@ export class SessionTools {
 			disposing?: () => boolean,
 		): Promise<SystemPromptPreparation | undefined> => {
 			if (preserveHeldSettings && this.#keptRestoredPrompt()) return undefined;
+			// Joining a restored hold uses the same preparation as the immediate joining path, not an ordinary
+			// rebuild's instruction-section-only keep policy.
+			const keepsToldSections = keepsToldSectionsOption && !(joinsHeldChange && this.withholdsPromptChange);
 			// A rebuild that renders the build the base stands in for again changes nothing of its own: the base keeps
 			// its bytes. Under a held settings rebuild the tool definitions keep theirs too; otherwise they follow this
 			// process's state, as its own build's would, but for `eval`'s tool names while the base is the kept restored
@@ -7881,7 +7888,21 @@ export class SessionTools {
 			commit: () => {
 				if (this.#host.isDisposed() || isCurrent?.() === false || this.#promptApplyPlan !== pending) return false;
 				pending.commits.push(async disposing => {
-					(await decide(this.#baseSystemPrompt, disposing))?.commit?.();
+					const joinsHold = joinsHeldChange && this.withholdsPromptChange;
+					const render = await decide(this.#baseSystemPrompt, disposing);
+					if (joinsHold) {
+						if (
+							!render ||
+							(!disposing?.() && this.#host.isDisposed()) ||
+							isCurrent?.() === false ||
+							this.#settleKeptRestoredPrompt(render)
+						) {
+							return;
+						}
+						await this.#recordHeldSettingsBuild(render);
+					} else {
+						render?.commit?.();
+					}
 				});
 				pending.signature = signature;
 				return true;
