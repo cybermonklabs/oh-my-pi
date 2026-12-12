@@ -417,6 +417,17 @@ describe("browser targets with the relay", () => {
 });
 
 describe("browser targets with a relay per Chrome profile", () => {
+	// The mocked home holds each case's relay files only without the config root the test preload sets.
+	let configRoot: string | undefined;
+	beforeEach(() => {
+		configRoot = process.env.OMP_CONFIG_ROOT;
+		delete process.env.OMP_CONFIG_ROOT;
+	});
+	afterEach(() => {
+		if (configRoot === undefined) delete process.env.OMP_CONFIG_ROOT;
+		else process.env.OMP_CONFIG_ROOT = configRoot;
+	});
+
 	/**
 	 * Two relay hosts under a home of their own, as the extensions of two Chrome profiles serve them: `older` started
 	 * first and `newer` last, so a new tab goes to `newer`. Without the change a page of `older` is invisible.

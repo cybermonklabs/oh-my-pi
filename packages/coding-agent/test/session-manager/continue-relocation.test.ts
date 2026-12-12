@@ -290,6 +290,19 @@ describe("SessionManager.continueRecent relocation", () => {
 		const sibling = owner.getSessionFile() ?? "";
 		const newId = owner.getSessionId();
 		expect(sibling).not.toBe(oldFile);
+		// The sibling must be a fork; then seed the `continuationOf` an older build wrote, which `--continue` still follows.
+		const oldId = await headerId(oldFile);
+		const lines = (await Bun.file(sibling).text()).split("\n");
+		const index = lines.findIndex(line => line.includes('"type":"session"'));
+		const siblingHeader = JSON.parse(lines[index] ?? "{}");
+		expect({ parentSession: siblingHeader.parentSession, continuationOf: siblingHeader.continuationOf }).toEqual({
+			parentSession: oldId,
+			continuationOf: undefined,
+		});
+		// Put the legacy marker inside the 4 KB the listing reads, before the carried-over fields.
+		const { type, id, timestamp, parentSession, ...carried } = siblingHeader;
+		lines[index] = JSON.stringify({ type, id, timestamp, parentSession, continuationOf: oldId, ...carried });
+		await Bun.write(sibling, lines.join("\n"));
 		await leaveA(oldFile, "move");
 
 		const followed: string[] = [];
