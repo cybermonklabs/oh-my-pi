@@ -40,12 +40,17 @@ function additionalTools(message: AgentMessage, modelKey: string, epoch: string)
 		: undefined;
 }
 
-/** Restores only the active branch's records for the current model and compaction epoch. */
+/**
+ * Restores only the active branch's records for the current model and compaction epoch. Holds the view weakly and
+ * each record by position, as {@link AppendOnlySystemPrompt}'s scans do. Prefix records stay whole by kind.
+ */
 export class AppendOnlyResponses {
-	#branch: readonly SessionEntry[] | undefined;
+	/** The branch view `#records` indexes, held weakly. */
+	#branch: WeakRef<readonly SessionEntry[]> | undefined;
 	#scanned = 0;
 	#epoch = "";
-	#records = new Map<string, PrefixRecord>();
+	/** The epoch's latest record of each model: its position in the view, by model key. */
+	#records = new Map<string, number>();
 
 	constructor(
 		private readonly session: SessionManager,
@@ -53,30 +58,33 @@ export class AppendOnlyResponses {
 		private readonly normalize: (model: Model, tools: AgentTool[]) => Tool[],
 	) {}
 
-	#recordsOf(epoch: string): ReadonlyMap<string, PrefixRecord> {
+	/** Updates the positions in `#records` for this epoch and returns the current view they index. */
+	#scanRecords(epoch: string): readonly SessionEntry[] {
 		const branch = this.session.isHistoryLoaded() ? this.session.getBranchView() : this.session.getBranchFromCut();
-		if (this.#branch !== branch || this.#epoch !== epoch) {
-			this.#branch = branch;
+		if (this.#branch?.deref() !== branch || this.#epoch !== epoch) {
+			this.#branch = new WeakRef(branch);
 			this.#epoch = epoch;
 			this.#scanned = 0;
 			this.#records.clear();
 		}
 		for (; this.#scanned < branch.length; this.#scanned++) {
 			const entry = branch[this.#scanned];
-			if (
-				entry.type === "custom" &&
-				entry.customType === PREFIX_RECORD_TYPE &&
-				isPrefixRecord(entry.data) &&
-				entry.data.epoch === epoch
-			) {
-				this.#records.set(entry.data.modelKey, entry.data);
-			}
+			if (entry.type !== "custom" || entry.customType !== PREFIX_RECORD_TYPE) continue;
+			const data = entry.data;
+			if (isPrefixRecord(data) && data.epoch === epoch) this.#records.set(data.modelKey, this.#scanned);
 		}
-		return this.#records;
+		return branch;
 	}
 
+	/** `epoch`'s latest record for `modelKey`: the entry at its position, its `data` read once. */
 	#recordFor(modelKey: string, epoch: string): PrefixRecord | undefined {
-		return this.#recordsOf(epoch).get(modelKey);
+		const branch = this.#scanRecords(epoch);
+		const position = this.#records.get(modelKey);
+		if (position === undefined) return undefined;
+		const entry = branch[position];
+		if (entry.type !== "custom") return undefined;
+		const data = entry.data;
+		return isPrefixRecord(data) ? data : undefined;
 	}
 
 	/**
@@ -84,7 +92,8 @@ export class AppendOnlyResponses {
 	 * tool results must not change.
 	 */
 	retainsPrefix(): boolean {
-		return this.#recordsOf(this.prompt.epoch).size > 0 || this.prompt.keepsPrompt();
+		this.#scanRecords(this.prompt.epoch);
+		return this.#records.size > 0 || this.prompt.keepsPrompt();
 	}
 
 	store(model: Model, context: Context): OpenAIResponsesPrefixStore {

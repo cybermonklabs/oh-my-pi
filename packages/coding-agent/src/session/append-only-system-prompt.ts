@@ -68,10 +68,10 @@ interface PromptRecord {
 
 /** The fields of a `system-prompt` record whose blocks hash to its digest, or whose blocks are masked. */
 function promptRecord(entry: SessionEntry): PromptRecord | undefined {
-	if (entry.type !== "custom" || entry.customType !== SYSTEM_PROMPT_CUSTOM_TYPE || !isRecord(entry.data)) {
-		return undefined;
-	}
-	const { modelKey, blocks, digest, built } = entry.data;
+	if (entry.type !== "custom" || entry.customType !== SYSTEM_PROMPT_CUSTOM_TYPE) return undefined;
+	const data = entry.data;
+	if (!isRecord(data)) return undefined;
+	const { modelKey, blocks, digest, built } = data;
 	if (typeof digest !== "string" || !isStringList(blocks)) return undefined;
 	// A masked record no longer hashes to the live prompt's digest. Replay its stored blocks.
 	if (systemPromptDigest(blocks) !== digest && !blocks.some(block => block.includes(MARKER_PREFIX))) return undefined;
@@ -79,40 +79,54 @@ function promptRecord(entry: SessionEntry): PromptRecord | undefined {
 }
 
 /**
- * The `blocks` or `built` list of a record {@link promptRecord} accepted, read from its entry: a plain property read
- * of a current-epoch record, which a context build keeps whole for any model.
+ * Reads the accepted record's `data` once at its position in the current branch view. A whole record returns its own
+ * list. Retry can select a still-cold record before the next context build: each use reads through the record cache
+ * in `cold-entry-store.ts`. An uncached record is parsed again, with equal values but possibly a different array.
  */
-function recordList(entry: SessionEntry | undefined, field: "blocks" | "built"): string[] | undefined {
-	if (entry?.type !== "custom" || !isRecord(entry.data)) return undefined;
-	const list = entry.data[field];
+function recordList(
+	branch: readonly SessionEntry[],
+	position: number | undefined,
+	field: "blocks" | "built",
+): string[] | undefined {
+	if (position === undefined) return undefined;
+	const entry = branch[position];
+	if (entry.type !== "custom") return undefined;
+	const data = entry.data;
+	if (!isRecord(data)) return undefined;
+	const list = data[field];
 	return isStringList(list) ? list : undefined;
 }
 
 /**
- * The accepted `system-prompt` records of the branch's current epoch, each held by its entry, never by its lists: each
- * use reads the list from the entry ({@link recordList}). Cold conversion rewrites the same entry object in place, so
- * once a record goes cold its blocks leave memory, whatever model serves, whichever prune runs and however the leaf
- * moved.
+ * The accepted `system-prompt` records of the branch's current epoch, each by its position in the branch view the scan
+ * read, never by its entry, its data or its lists. The scan holds that view only weakly and uses the positions only
+ * against the view a read found current: a view grows only at its end, so a position names the same entry for as long
+ * as its view is current. Each use reads the list from the entry there ({@link recordList}). So the scan keeps no entry
+ * alive, whatever model serves and whichever prune runs: a record that goes cold leaves its blocks to the store, and
+ * once the manager replaces the view, or its entry set (a branch into a new session, a new or switched session, a
+ * release of its retained entries), the scan holds none of the entries it leaves behind.
  */
 interface BranchScan {
-	branch: readonly SessionEntry[];
+	/** The branch view the positions index, held weakly. */
+	view: WeakRef<readonly SessionEntry[]>;
 	scanned: number;
 	epoch: string;
-	/** Each model's record of its leading items, by model key. */
-	leading: Map<string, SessionEntry>;
+	/** Each model's record of its leading items: its position in the view, by model key. */
+	leading: Map<string, number>;
 	/**
 	 * Each model's record whose `built` holds the same items before any payload hook, where the hook changed them: what
-	 * prompt changes compare with.
+	 * prompt changes compare with. Its position in the view, by model key.
 	 */
-	built: Map<string, SessionEntry>;
-	/** Each record that names no model, by digest. */
-	legacy: Map<string, SessionEntry>;
+	built: Map<string, number>;
+	/** Each record that names no model: its position in the view, by digest. */
+	legacy: Map<string, number>;
 	legacyDigest?: string;
 }
 
 /** The branch's current epoch, and whether it holds an append-only record, read without any record's blocks. */
 interface EpochScan {
-	branch: readonly SessionEntry[];
+	/** The branch view scanned, held weakly as {@link BranchScan.view} is. */
+	view: WeakRef<readonly SessionEntry[]>;
 	scanned: number;
 	epoch: string;
 	/** An append-only record (one that names its model) is in the epoch. */
@@ -126,7 +140,7 @@ export class AppendOnlySystemPrompt {
 
 	constructor(private readonly session: SessionManager) {}
 
-	/** Drops the branch view and the record entries it holds on terminal session disposal. */
+	/** Drops both scans, their weak views and record positions, on terminal session disposal. */
 	clear(): void {
 		this.#scan = undefined;
 		this.#epochScan = undefined;
@@ -140,8 +154,13 @@ export class AppendOnlySystemPrompt {
 	#readEpoch(): EpochScan {
 		const branch = this.session.isHistoryLoaded() ? this.session.getBranchView() : this.session.getBranchFromCut();
 		let scan = this.#epochScan;
-		if (scan?.branch !== branch) {
-			scan = { branch, scanned: Math.max(branch.findLastIndex(startsEpoch), 0), epoch: "", keyed: false };
+		if (scan?.view.deref() !== branch) {
+			scan = {
+				view: new WeakRef(branch),
+				scanned: Math.max(branch.findLastIndex(startsEpoch), 0),
+				epoch: "",
+				keyed: false,
+			};
 			this.#epochScan = scan;
 		}
 		for (; scan.scanned < branch.length; scan.scanned++) {
@@ -156,15 +175,16 @@ export class AppendOnlySystemPrompt {
 		return scan;
 	}
 
-	#readBranch(): BranchScan {
+	/** Updates the scan and returns the current branch view its positions index for this call. */
+	#readBranch(): { scan: BranchScan; branch: readonly SessionEntry[] } {
 		const branch = this.session.isHistoryLoaded() ? this.session.getBranchView() : this.session.getBranchFromCut();
 		let scan = this.#scan;
-		if (scan?.branch !== branch) {
+		if (scan?.view.deref() !== branch) {
 			// From the last compaction or reset, which drops all the loop below read before it: no older record is
 			// read, so their bodies stay in the store.
 			const start = branch.findLastIndex(startsEpoch);
 			scan = {
-				branch,
+				view: new WeakRef(branch),
 				scanned: Math.max(start, 0),
 				epoch: "",
 				leading: new Map(),
@@ -185,10 +205,10 @@ export class AppendOnlySystemPrompt {
 				const record = promptRecord(entry);
 				if (!record) continue;
 				if (typeof record.modelKey === "string") {
-					scan.leading.set(record.modelKey, entry);
-					if (isStringList(record.built)) scan.built.set(record.modelKey, entry);
+					scan.leading.set(record.modelKey, scan.scanned);
+					if (isStringList(record.built)) scan.built.set(record.modelKey, scan.scanned);
 				} else {
-					scan.legacy.set(record.digest, entry);
+					scan.legacy.set(record.digest, scan.scanned);
 				}
 			} else if (entry.type === "custom" && entry.customType === SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE) {
 				scan.legacyDigest = typeof entry.data === "string" ? entry.data : undefined;
@@ -199,12 +219,12 @@ export class AppendOnlySystemPrompt {
 				scan.legacyDigest
 			) {
 				const stored = scan.legacy.get(scan.legacyDigest);
-				if (stored && !scan.leading.has(entry.message.promptCacheModelKey)) {
+				if (stored !== undefined && !scan.leading.has(entry.message.promptCacheModelKey)) {
 					scan.leading.set(entry.message.promptCacheModelKey, stored);
 				}
 			}
 		}
-		return scan;
+		return { scan, branch };
 	}
 
 	get epoch(): string {
@@ -212,7 +232,8 @@ export class AppendOnlySystemPrompt {
 	}
 
 	leading(model: Model): string[] | undefined {
-		return recordList(this.#readBranch().leading.get(promptCacheModelKey(model, undefined)), "blocks");
+		const { scan, branch } = this.#readBranch();
+		return recordList(branch, scan.leading.get(promptCacheModelKey(model, undefined)), "blocks");
 	}
 
 	/** Whether the current epoch holds an append-only record of any model's leading items. */
@@ -226,7 +247,7 @@ export class AppendOnlySystemPrompt {
 	 */
 	record(model: Model, blocks: string[], built: string[]): void {
 		const modelKey = promptCacheModelKey(model, undefined);
-		if (this.#readBranch().leading.has(modelKey)) return;
+		if (this.#readBranch().scan.leading.has(modelKey)) return;
 		const unchanged = built.length === blocks.length && built.every((block, index) => block === blocks[index]);
 		this.session.appendCustomEntry(SYSTEM_PROMPT_CUSTOM_TYPE, {
 			modelKey,
@@ -241,10 +262,13 @@ export class AppendOnlySystemPrompt {
 		built: readonly string[],
 		messages: readonly AgentMessage[],
 	): CustomMessage<PromptChangeDetails> | undefined {
-		const { epoch, leading, built: builds } = this.#readBranch();
+		const { scan, branch } = this.#readBranch();
+		const { epoch } = scan;
 		const modelKey = promptCacheModelKey(model, undefined);
 		// A hook's edit stays out of the comparison: the live build has never had it.
-		const base = recordList(builds.get(modelKey), "built") ?? recordList(leading.get(modelKey), "blocks");
+		const base =
+			recordList(branch, scan.built.get(modelKey), "built") ??
+			recordList(branch, scan.leading.get(modelKey), "blocks");
 		if (!base) return undefined;
 		const mask = this.session.storeMask();
 		const masked = (text: string) => mask?.maskText(text) ?? text;
@@ -297,7 +321,7 @@ export class AppendOnlySystemPrompt {
 
 	/** Changes from a different model or from before the latest compaction do not apply to this request. */
 	filter(messages: AgentMessage[], model: Model): AgentMessage[] {
-		const { epoch } = this.#readBranch();
+		const { epoch } = this.#readBranch().scan;
 		const modelKey = promptCacheModelKey(model, undefined);
 		const keep = (message: AgentMessage) => {
 			if (message.role !== "custom" || message.customType !== SYSTEM_PROMPT_CHANGE_MESSAGE_TYPE) return true;

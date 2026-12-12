@@ -916,6 +916,47 @@ for (const backend of MEMORY_STORES.filter(store => store.kind !== "redis" && st
 			60_000,
 		);
 	}
+
+	it.skipIf(backend.kind !== "file" && backend.kind !== "sqlite" && !backend.url && !requireAllStores)(
+		`${backend.kind} (loaded=true): a warmed append-only prompt scan's blocks leave memory once a branch into a new session leaves its record behind, with nothing reading the scan`,
+		async () => {
+			using dir = TempDir.createSync("@omp-append-only-prompt-branched-");
+			const fixture = await seedPrompt(dir, false);
+			const store = await memoryWindowStore(backend.kind, backend.url);
+			try {
+				await installMemoryTranscript(store, await Bun.file(fixture.file).bytes());
+				const manager = await SessionManager.open(store.target, undefined, store.storage, {
+					suppressBreadcrumb: true,
+				});
+				try {
+					// A branch into a new session copies the path from its root: the history is read first.
+					await manager.loadHistory();
+					const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+					if (!model) throw new Error("Expected the bundled anthropic/claude-sonnet-4-5");
+					const prompt = new AppendOnlySystemPrompt(manager);
+					const fork = manager.getLeafId();
+					if (!fork) throw new Error("Expected the resumed session's leaf");
+					const stored = appendOnlyStoredPrompt(prompt, manager, model);
+					// A request on the append-only model warms the scan with the record.
+					expect(prompt.leading(model)).toEqual([`append-only prompt ${BODY}`]);
+					// As a session does, write the entries before the branch copies them.
+					await manager.flush();
+					// The new session holds the path to the entry before the record: its entry set leaves the record out.
+					manager.createBranchedSession(fork);
+					expect(manager.getEntries().map(entry => entry.id)).not.toContain(stored.id);
+					// Nothing reads the scan before collection: the replaced entry set alone lets go of the blocks.
+					expect(await collected(stored.blocks, COLLECT_DEADLINE_MS)).toBe(true);
+					// Read only now, the scan owner stayed live until collection settled; the new session holds no record.
+					expect(prompt.leading(model)).toBeUndefined();
+				} finally {
+					await manager.close();
+				}
+			} finally {
+				await store.close();
+			}
+		},
+		60_000,
+	);
 }
 
 it("a warm append-only prompt scan serves its record's stored blocks and finds a changed section, then the next epoch's record in place of the earlier one", async () => {

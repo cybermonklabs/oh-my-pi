@@ -121,7 +121,7 @@
 
 ### Fixed
 
-- An append-only model's stored system prompt blocks now leave memory as soon as a compaction or a tree move off their record takes that record out of the context, whatever model is selected and with no prune needing to run.
+- An append-only model's stored system prompt blocks now leave memory as soon as a compaction or a tree move off their record takes that record out of the context, or a branch into a new session, a new session or a session switch leaves that record behind, whatever model is selected and with no prune needing to run.
 - A resumed session whose stored system prompt is still waiting to be restored no longer keeps a copy of another build's unused system prompt in memory after a compaction moves that prompt's record out of the context.
 - `--continue` no longer starts an empty conversation after a confirmed first save is externally deleted, reopens an older conversation after recovery cannot save a new session, or replaces a newer session's pointer when a sealed or held save finishes late.
 - Partial resumes with Hindsight mental models keep a warm stored prompt and its inherited cache prefix until the original settings hold ends, even when the mental-model load finishes before prompt restoration.

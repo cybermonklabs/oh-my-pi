@@ -2211,7 +2211,7 @@ for (const target of APPEND_ONLY_TARGETS) {
 						await manager.flush();
 						const records = weakPromptRecords(session);
 						expect(records, "GPT-6.2 recorded no system prompt").not.toEqual([]);
-						// The second request led with the recorded blocks: the scan holds the record.
+						// The second request led with the recorded blocks: the scan found the record.
 						const warmed = logical(capture.requests).at(-1)!;
 						for (const record of records) {
 							expect(leadingDeveloperTexts(warmed), "the second request's leading items").toEqual(record.texts);
@@ -2252,6 +2252,101 @@ for (const target of APPEND_ONLY_TARGETS) {
 						const recorded = weakPromptRecords(session, new Set(records.map(record => record.id)));
 						expect([back], "the new epoch's record of what the request sent").toEqual(
 							recorded.map(record => record.texts),
+						);
+					},
+					() => undefined,
+				);
+			} finally {
+				capture.restore();
+				restoreHost();
+			}
+		}, 90_000);
+	}
+}
+
+// A branch into a new session (`createBranchedSession`) and a new session (`newSession`, which empties the entry set)
+// each replace the manager's entry set: the GPT-6.2 prompt records are in no entry set the manager holds, so no cold
+// conversion reaches them, and only a scan could keep their blocks. From the replacement to the collection check nothing
+// reads either append-only scan: no turn, no return to GPT-6.2, no prune, no compaction.
+const SESSION_REPLACEMENTS = [
+	{
+		name: "a branch into a new session",
+		leave: async (session: AgentSession) => {
+			const [first] = session.getUserMessagesForBranching();
+			if (!first) throw new Error("Expected a user message to branch from");
+			const { cancelled } = await session.branch(first.entryId);
+			expect(cancelled, "the branch into a new session was cancelled").toBe(false);
+		},
+	},
+	{
+		name: "a new session",
+		leave: async (session: AgentSession) => {
+			expect(await session.newSession(), "the new session was cancelled").toBe(true);
+		},
+	},
+] as const;
+
+for (const target of APPEND_ONLY_TARGETS) {
+	for (const { name, leave } of SESSION_REPLACEMENTS) {
+		it(`${name} releases the stored prompt blocks it leaves behind before any later turn / ${target.name}`, async () => {
+			using dir = TempDir.createSync("@pi-append-only-");
+			await writeModels(dir, target);
+			const capture = captureRequests();
+			const restoreHost = pinSnapshotHost();
+			try {
+				await withSession(
+					dir,
+					target,
+					{},
+					async fixture => {
+						const { session, registry } = fixture;
+						const manager = session.sessionManager;
+						// A model switch and a personality change each rebuild the prompt in the background; a no-op
+						// mutation queued behind that rebuild settles it before the next prompt.
+						const settle = () => session.runToolRegistryMutation(async () => undefined);
+						// Each GPT-6.2 request reads both append-only scans: the system prompt's and the Responses prefix's.
+						await session.prompt("First on GPT-6.2.");
+						await session.prompt("Second on GPT-6.2.");
+						await manager.flush();
+						const records = weakPromptRecords(session);
+						expect(records, "GPT-6.2 recorded no system prompt").not.toEqual([]);
+						// The second request led with the recorded blocks: the scan found the record.
+						const warmed = logical(capture.requests).at(-1)!;
+						for (const record of records) {
+							expect(leadingDeveloperTexts(warmed), "the second request's leading items").toEqual(record.texts);
+						}
+						await session.setModel(findModel(registry, GPT61));
+						await settle();
+						await session.prompt("Third on a model that keeps no prefix.");
+						await leave(session);
+						const entryIds = manager.getEntries().map(entry => entry.id);
+						for (const record of records) {
+							expect(entryIds, "the new session holds a prompt record it left behind").not.toContain(record.id);
+						}
+						for (const record of records) {
+							expect(
+								await collected(record.blocks, COLLECT_DEADLINE_MS),
+								"a prompt record the session left behind kept its blocks in memory",
+							).toBe(true);
+						}
+						// Back on GPT-6.2 with a changed build: the new session's request leads with it and records it.
+						await session.setModel(findModel(registry, target.model));
+						await settle();
+						await changePersonality(fixture);
+						await settle();
+						await session.prompt("Back on GPT-6.2 in the new session.");
+						expect(capture.errors, "requests outside the scripted routes or missing chain anchors").toEqual([]);
+						expect(
+							capture.requests.map(request => request.body.model),
+							"model stints",
+						).toEqual([GPT62, GPT62, GPT61, GPT62]);
+						const back = leadingDeveloperTexts(logical(capture.requests).at(-1)!);
+						expect(textOf(back), "the current build in the new session").toContain(PRAGMATIC);
+						for (const record of records) {
+							expect(textOf(record.texts), "a record the session left behind").not.toContain(PRAGMATIC);
+						}
+						expect([back], "the new session's record of what the request sent").toEqual(
+							weakPromptRecords(session).map(record => record.texts),
 						);
 					},
 					() => undefined,
