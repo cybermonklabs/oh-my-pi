@@ -274,7 +274,10 @@ function describeToolCall(
 				const pattern = stringsOf([args.pattern, args.pat, args.query]).slice(0, 1);
 				targets = [...pattern, ...stringsOf([args.path]).map(relative)];
 			} else if (call.name === "bash" || typeof args.command === "string") {
-				targets = stringsOf([args.command]);
+				// Cut before the cap, so that a left-out text longer than the cap is matched whole.
+				targets = stringsOf([args.command]).map(command =>
+					cutExcludedText(command, options.excludePatterns).slice(0, MAX_TARGET_CHARS),
+				);
 			} else {
 				const target = stringsOf(TARGET_FIELDS.map(field => args[field]))[0];
 				targets = target === undefined ? [] : [relative(target.split("\n")[0].slice(0, MAX_TARGET_CHARS))];

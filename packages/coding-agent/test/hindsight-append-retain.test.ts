@@ -413,6 +413,28 @@ describe("Hindsight append retain", () => {
 		expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("three")]);
 	});
 
+	it("a run that the bank answers 409 sends nothing more, and the next turn's run sends the document whole", async () => {
+		const bank = new FakeBank();
+		const omp = new Process(newSession(tempDir()), bank, appendConfig());
+		omp.userTurn("question one");
+		await omp.endTurn();
+		let conflicts = 2;
+		bank.refuseStatus = () => (conflicts-- > 0 ? 409 : undefined);
+
+		const perTurn: string[][] = [];
+		for (const n of ["two", "three", "four"]) {
+			const from = bank.requests.length;
+			omp.userTurn(`question ${n}`);
+			await omp.endTurn();
+			perTurn.push(bank.requests.slice(from).map(req => req.updateMode ?? "none"));
+		}
+		await omp.exit();
+
+		expect(perTurn).toEqual([["append"], ["replace"], ["replace"]]);
+		expect(bank.documents.size).toBe(1);
+		expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("three"), ...turn("four")]);
+	});
+
 	it("an append whose operation failed is read after its replay, and the client sends the document whole before its next window", async () => {
 		const dir = tempDir();
 		const bank = new FakeBank();
@@ -1970,6 +1992,22 @@ describe("Hindsight append retain: actions, metadata and cut texts", () => {
 		expect(actions[0]).toContain("echo first line");
 		expect(actions[0]).toContain("echo third line");
 		expect(actions[0]).not.toContain("Working copy: /acme/secret-banner");
+	});
+
+	it("a bash action turn names at most the first 100 characters of its command", async () => {
+		const dir = tempDir();
+		await initGitRepo(dir);
+		const bank = new FakeBank();
+		const omp = new Process(newSession(dir), bank, actionsConfig());
+		const command = `${"a".repeat(98)}bc${"d".repeat(200)} --token=tail-secret`;
+		appendToolTurn(omp, "run a long command", "Running it.", [
+			{ id: "call-bash-long", name: "bash", args: { command }, resultText: "ok" },
+		]);
+		await omp.endTurn();
+		await omp.exit();
+
+		expect(actionTexts(bank.requests[0]?.content ?? "")).toEqual([`bash ${command.slice(0, 100)}`]);
+		for (const req of bank.requests) expect(req.content).not.toContain("tail-secret");
 	});
 });
 

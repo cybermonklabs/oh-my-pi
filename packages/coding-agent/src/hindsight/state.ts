@@ -931,6 +931,9 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				if (outcome === "sent") {
 					for (const record of window) sentMessages += record.messages.length;
 				}
+				// The marker says `replaceNext`; the next run sends that replace, so a bank that keeps answering
+				// 409 gets one write per run instead of an endless loop of replaces under new operation ids.
+				if (outcome === "conflict") break;
 			}
 			this.#clearHeldRetain();
 			this.lastRetainedTurn = userTurns;
