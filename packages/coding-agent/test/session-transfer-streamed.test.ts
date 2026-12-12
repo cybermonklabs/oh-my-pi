@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { CURRENT_SESSION_VERSION, type SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -16,9 +15,12 @@ import {
 	SESSION_TRANSFER_MESSAGE_TYPE,
 	unpackSession,
 } from "@oh-my-pi/pi-coding-agent/session/session-transfer";
-import { formatBytes, getBlobsDir, getConfigRootDir, setAgentDir, VERSION } from "@oh-my-pi/pi-utils";
+import { sha256File } from "@oh-my-pi/pi-coding-agent/utils/file-hash";
+import { formatBytes, getBlobsDir, setAgentDir, TempDir, VERSION } from "@oh-my-pi/pi-utils";
+import * as ar from "@oh-my-pi/pi-utils/ar";
 import { ArchiveReader, encodeArchive, openArchive, readArchiveEntries, writeArchive } from "@oh-my-pi/pi-utils/ar";
 import type { BunFile } from "bun";
+import { useAgentDir } from "./helpers/settings-test-state";
 import { makeAssistantMessage } from "./session-manager/helpers";
 
 const SESSION_ID = "streamed-session";
@@ -106,12 +108,6 @@ async function watchWholeValues<T>(
 	} finally {
 		vi.restoreAllMocks();
 	}
-}
-
-async function sha256OfFile(file: string): Promise<string> {
-	const digest = new Bun.SHA256();
-	for await (const chunk of Bun.file(file).stream()) digest.update(chunk);
-	return digest.digest("hex");
 }
 
 /** Store `bytes` in the current agent's blob store; returns its hash. */
@@ -212,35 +208,30 @@ function longJournal(cwd: string, ids: readonly string[]): string {
 }
 
 describe("omp session pack/unpack of a long session", () => {
+	let cleanup: AsyncDisposableStack;
 	let root: string;
 	let agentA: string;
 	let agentB: string;
 	let cwdA: string;
 	let cwdB: string;
-	const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
 
 	beforeEach(async () => {
-		root = await fsp.mkdtemp(path.join(os.tmpdir(), "omp-session-transfer-streamed-"));
+		// Disposed in reverse: mocks, the session index, the agent directory, then the temp directory. Each step
+		// runs even when one before it throws.
+		cleanup = new AsyncDisposableStack();
+		root = cleanup.use(await TempDir.create("@omp-session-transfer-streamed-")).path();
 		agentA = path.join(root, "agent-a");
 		agentB = path.join(root, "agent-b");
 		cwdA = path.join(root, "laptop", "project");
 		cwdB = path.join(root, "cloud", "project");
-		fs.mkdirSync(cwdA, { recursive: true });
-		fs.mkdirSync(cwdB, { recursive: true });
-		setAgentDir(agentA);
+		await fs.promises.mkdir(cwdA, { recursive: true });
+		await fs.promises.mkdir(cwdB, { recursive: true });
+		useAgentDir(cleanup, agentA);
+		cleanup.defer(() => closeSessionIndex());
+		cleanup.defer(() => vi.restoreAllMocks());
 	});
 
-	afterEach(async () => {
-		vi.restoreAllMocks();
-		closeSessionIndex();
-		if (originalAgentDir) {
-			setAgentDir(originalAgentDir);
-		} else {
-			setAgentDir(path.join(getConfigRootDir(), "agent"));
-			delete process.env.PI_CODING_AGENT_DIR;
-		}
-		await fsp.rm(root, { recursive: true, force: true });
-	});
+	afterEach(() => cleanup.disposeAsync(), 30_000);
 
 	it("packs a journal over 32 MB to the bytes the in-memory writer gives and unpacks it whole, holding no text or buffer over 16 MiB", async () => {
 		const journalImage = Buffer.alloc(4096, 7);
@@ -316,7 +307,7 @@ describe("omp session pack/unpack of a long session", () => {
 				.map(([hash, bytes]) => [`blobs/${hash}`, bytes] as const),
 		]);
 		expect(Bun.file(archive).size).toBe(Bun.file(expected).size);
-		expect(await sha256OfFile(archive)).toBe(await sha256OfFile(expected));
+		expect(await sha256File(archive)).toBe(await sha256File(expected));
 
 		// The cloud machine already holds a copy of the session, so unpack also checks that it is a prefix.
 		setAgentDir(agentB);
@@ -472,97 +463,102 @@ describe("omp session pack/unpack of a long session", () => {
 		{
 			writer: "appends a line naming another blob to",
 			write: (artifact: string, _scanned: string, added: string) =>
-				fs.appendFileSync(artifact, `${JSON.stringify({ image: `${REF_PREFIX}${added}` })}\n`),
+				fs.promises.appendFile(artifact, `${JSON.stringify({ image: `${REF_PREFIX}${added}` })}\n`),
 		},
 		{
 			writer: "rewrites to the same size, naming another blob,",
-			write: (artifact: string, scanned: string, added: string) =>
-				fs.writeFileSync(artifact, fs.readFileSync(artifact, "utf8").replace(scanned, added)),
+			write: async (artifact: string, scanned: string, added: string) =>
+				Bun.write(artifact, (await Bun.file(artifact).text()).replace(scanned, added)),
 		},
 	])(
-		"packs every blob its transcripts name, or no archive, when another writer $writer an artifact transcript between the blob scan and the archive write",
+		"packs every blob an artifact transcript names when another writer $writer it just before the archive takes it",
 		async ({ write }) => {
-			const scanned = await storeBlob(Buffer.from("the image the blob scan finds"));
-			const added = await storeBlob(Buffer.from("the image named after the blob scan"));
+			const scanned = await storeBlob(Buffer.from("the image the transcript names first"));
+			const added = await storeBlob(Buffer.from("the image the other writer names"));
 			const source = path.join(root, "sessions", JOURNAL_NAME);
 			await Bun.write(source, `${JSON.stringify(header(cwdA))}\n`);
+			const artifactMember = "artifacts/0-Explore.jsonl";
 			const artifact = path.join(source.slice(0, -".jsonl".length), "0-Explore.jsonl");
 			await Bun.write(
 				artifact,
 				`${JSON.stringify({ type: "session", id: "sub", cwd: "/x" })}\n${JSON.stringify({ image: `${REF_PREFIX}${scanned}` })}\n`,
 			);
-			// The other writer acts once the scan has named every blob: the pack then asks the store for each
-			// one's size (`BlobStore.size`), after the transcripts are written and before the blobs are.
-			const size = BlobStore.prototype.size;
+			// The other writer acts when the archive writer takes the artifact member: after the members before
+			// it are written and after any read of the transcripts ahead of the write, before its bytes stream.
+			const writeTarArchive = ar.writeTarArchive;
 			let raced = false;
-			vi.spyOn(BlobStore.prototype, "size").mockImplementation(function (this: BlobStore, hash: string) {
-				if (!raced) {
-					raced = true;
-					write(artifact, scanned, added);
-				}
-				return size.call(this, hash);
-			});
-
-			const archive = path.join(root, "out", "session.tar");
-			const packed = await packSession(source, archive).then(
-				() => undefined,
-				(error: unknown) => error,
+			vi.spyOn(ar, "writeTarArchive").mockImplementation((destPath, entries) =>
+				writeTarArchive(
+					destPath,
+					(async function* () {
+						for await (const member of entries) {
+							if (member[0] === artifactMember && !raced) {
+								await write(artifact, scanned, added);
+								raced = true;
+							}
+							yield member;
+						}
+					})(),
+				),
 			);
 
+			const archive = path.join(root, "out", "session.tar");
+			const packed = await packSession(source, archive);
+
 			expect(raced).toBe(true);
-			if (packed === undefined) {
-				expect(await blobsMissingFrom(archive)).toEqual([]);
-			} else {
-				expect(packed).toBeInstanceOf(Error);
-				// Neither the archive nor its staging file is left behind.
-				const out = path.dirname(archive);
-				expect(fs.existsSync(out) ? fs.readdirSync(out) : []).toEqual([]);
-			}
+			expect(packed.missingBlobs).toEqual([]);
+			// The archive holds the artifact as the other writer left it, and every blob that text names.
+			const members = await readArchiveEntries({ path: archive, format: "tar" });
+			expect(new TextDecoder().decode(members.get(artifactMember))).toBe(await Bun.file(artifact).text());
+			expect(await blobsMissingFrom(archive)).toEqual([]);
 		},
+		30_000,
 	);
 
 	// Regressed: an archive replaced (renamed over) while it is unpacked lands a journal made of both
 	// archives' bytes, so the session on this machine holds turns that no session ever had.
-	it("unpacks one archive's journal, or refuses, when another archive is renamed over it during the unpack", async () => {
-		const archive = path.join(root, "session.tar");
-		const replacement = path.join(root, "replacement.tar");
-		await writeArchive(archive, "tar", archiveMembers("a"));
-		await writeArchive(replacement, "tar", archiveMembers("b"));
-		expect(Bun.file(replacement).size).toBe(Bun.file(archive).size);
-		// The replacement lands right after the first chunk of the journal member is read.
-		const readFileChunks = ArchiveReader.prototype.readFileChunks;
-		let raced = false;
-		vi.spyOn(ArchiveReader.prototype, "readFileChunks").mockImplementation(function (
-			this: ArchiveReader,
-			subPath: string,
-		) {
-			const chunks = readFileChunks.call(this, subPath);
-			if (subPath !== "session.jsonl" || raced) return chunks;
-			return (async function* () {
-				for await (const chunk of chunks) {
-					yield chunk;
-					if (raced) continue;
-					raced = true;
-					fs.renameSync(replacement, archive);
-				}
-			})();
-		});
+	// Windows can refuse to rename over a file that is still open.
+	it.skipIf(process.platform === "win32")(
+		"unpacks the original archive's journal when another archive is renamed over it during the unpack",
+		async () => {
+			const archive = path.join(root, "session.tar");
+			const replacement = path.join(root, "replacement.tar");
+			await writeArchive(archive, "tar", archiveMembers("a"));
+			await writeArchive(replacement, "tar", archiveMembers("b"));
+			expect(Bun.file(replacement).size).toBe(Bun.file(archive).size);
+			// The replacement lands right after the first chunk of the journal member is read. The rename counts
+			// only once it succeeded, and the chunks read after it show the journal was still being read.
+			const readFileChunks = ArchiveReader.prototype.readFileChunks;
+			let renamed = false;
+			let chunksAfterRename = 0;
+			vi.spyOn(ArchiveReader.prototype, "readFileChunks").mockImplementation(function (
+				this: ArchiveReader,
+				subPath: string,
+			) {
+				const chunks = readFileChunks.call(this, subPath);
+				if (subPath !== "session.jsonl") return chunks;
+				return (async function* () {
+					for await (const chunk of chunks) {
+						if (renamed) chunksAfterRename++;
+						yield chunk;
+						if (renamed) continue;
+						await fs.promises.rename(replacement, archive);
+						renamed = true;
+					}
+				})();
+			});
 
-		setAgentDir(agentB);
-		const unpacked = await unpackSession(archive, { cwd: cwdB }).then(
-			result => result,
-			(error: unknown) => (error instanceof Error ? error : new Error(String(error))),
-		);
+			setAgentDir(agentB);
+			const unpacked = await unpackSession(archive, { cwd: cwdB });
 
-		expect(raced).toBe(true);
-		if (unpacked instanceof Error) {
-			expect(await findSessionFiles(SESSION_ID)).toEqual([]);
-		} else {
+			expect(renamed).toBe(true);
+			expect(chunksAfterRename).toBeGreaterThan(0);
 			const entries = await loadEntriesFromFile(unpacked.sessionFile);
 			const fills = new Set(entries.flatMap(entry => (entry.type === "custom" ? [fillOf(entry.data)] : [])));
-			expect([...fills].join(",")).toMatch(/^(a|b)$/);
-		}
-	});
+			expect([...fills]).toEqual(["a"]);
+		},
+		30_000,
+	);
 
 	// Regressed: a local copy that another writer replaces (temp file and rename) while unpack checks it
 	// is judged from a mix of its old and new bytes, so a copy that diverged is taken for a stale prefix

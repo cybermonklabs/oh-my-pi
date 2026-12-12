@@ -384,42 +384,31 @@ describe("IndexedSessionStorage full writes of lines a generator yields", () => 
 	it.skipIf(process.getuid === undefined)(
 		"refuses a read of a spooled body after its release, through a streamed write and a whole one",
 		async () => {
-			const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "omp-spool-released-"));
-			vi.spyOn(os, "tmpdir").mockReturnValue(tmp);
+			const tmp = await useTmpDir("omp-spool-released-");
 			const other = path.join(tmp, "other");
-			fs.writeFileSync(other, "o".repeat(Buffer.byteLength(body)));
-			try {
-				const outcomes: Array<{ failure: string | undefined; stored: string | undefined }> = [];
-				for (const backend of [new StreamingMemoryBackend(), new MemoryBackend()]) {
-					// What the backend holds, read back after a failed publish.
-					async function* stored(target: string): AsyncGenerator<Uint8Array> {
-						const text = backend.sessions.get(target);
-						if (text !== undefined) yield Buffer.from(text);
-					}
-					const bodies = new FullBodies(backend, stored);
-					const released = await bodies.lines("/sessions/released.jsonl", serialized());
-					released.release?.();
-					// The next file opened takes the descriptor number the spool held.
-					const fd = fs.openSync(other, "r");
-					try {
-						// Called inside a task, as the store's path queue calls a publish.
-						const failure = await Promise.resolve()
-							.then(() => released.publish(1, null))
-							.then(
-								() => undefined,
-								(error: unknown) => String(error),
-							);
-						outcomes.push({ failure, stored: backend.sessions.get("/sessions/released.jsonl") });
-					} finally {
-						fs.closeSync(fd);
-					}
+			await Bun.write(other, "o".repeat(Buffer.byteLength(body)));
+			const outcomes: Array<{ failure: string; stored: string | undefined }> = [];
+			for (const backend of [new StreamingMemoryBackend(), new MemoryBackend()]) {
+				// What the backend holds, read back after a failed publish.
+				async function* stored(target: string): AsyncGenerator<Uint8Array> {
+					const text = backend.sessions.get(target);
+					if (text !== undefined) yield Buffer.from(text);
 				}
-				const refused = { failure: expect.stringContaining(RELEASED_BODY), stored: undefined };
-				expect(outcomes).toEqual([refused, refused]);
-			} finally {
-				vi.restoreAllMocks();
-				await fsp.rm(tmp, { recursive: true, force: true });
+				const bodies = new FullBodies(backend, stored);
+				const released = await bodies.lines("/sessions/released.jsonl", serialized());
+				released.release?.();
+				// The next file opened takes the descriptor number the spool held.
+				const fd = fs.openSync(other, "r");
+				try {
+					// Called inside a task, as the store's path queue calls a publish.
+					const failure = String(await rejectionOf(Promise.resolve().then(() => released.publish(1, null))));
+					outcomes.push({ failure, stored: backend.sessions.get("/sessions/released.jsonl") });
+				} finally {
+					fs.closeSync(fd);
+				}
 			}
+			const refused = { failure: expect.stringContaining(RELEASED_BODY), stored: undefined };
+			expect(outcomes).toEqual([refused, refused]);
 		},
 	);
 
@@ -428,31 +417,22 @@ describe("IndexedSessionStorage full writes of lines a generator yields", () => 
 	it.skipIf(process.getuid === undefined)(
 		"refuses a streamed read of an empty spooled body after its release",
 		async () => {
-			const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "omp-spool-released-empty-"));
-			vi.spyOn(os, "tmpdir").mockReturnValue(tmp);
-			try {
-				const backend = new StreamingMemoryBackend();
-				const bodies = new FullBodies(backend, async function* () {});
-				const released = await bodies.lines("/sessions/empty.jsonl", []);
-				released.release?.();
-				const failure = await released.publish(1, null).then(
-					() => undefined,
-					(error: unknown) => String(error),
-				);
+			await useTmpDir("omp-spool-released-empty-");
+			const backend = new StreamingMemoryBackend();
+			const bodies = new FullBodies(backend, async function* () {});
+			const released = await bodies.lines("/sessions/empty.jsonl", []);
+			released.release?.();
+			const failure = String(await rejectionOf(released.publish(1, null)));
 
-				expect({
-					byteLength: released.byteLength,
-					failure,
-					stored: backend.sessions.get("/sessions/empty.jsonl"),
-				}).toEqual({
-					byteLength: 0,
-					failure: expect.stringContaining(RELEASED_BODY),
-					stored: undefined,
-				});
-			} finally {
-				vi.restoreAllMocks();
-				await fsp.rm(tmp, { recursive: true, force: true });
-			}
+			expect({
+				byteLength: released.byteLength,
+				failure,
+				stored: backend.sessions.get("/sessions/empty.jsonl"),
+			}).toEqual({
+				byteLength: 0,
+				failure: expect.stringContaining(RELEASED_BODY),
+				stored: undefined,
+			});
 		},
 	);
 
@@ -461,26 +441,17 @@ describe("IndexedSessionStorage full writes of lines a generator yields", () => 
 	// reports one fault two ways.
 	it("refuses a read of a body kept in memory after its release, through a streamed write and a whole one, as a spool does", async () => {
 		withoutAccountId();
-		try {
-			const outcomes: Array<{ failure: string | undefined; stored: string | undefined }> = [];
-			for (const backend of [new StreamingMemoryBackend(), new MemoryBackend()]) {
-				const bodies = new FullBodies(backend, async function* () {});
-				const released = await bodies.lines("/sessions/released.jsonl", serialized());
-				released.release?.();
-				// Called inside a task, as the store's path queue calls a publish.
-				const failure = await Promise.resolve()
-					.then(() => released.publish(1, null))
-					.then(
-						() => undefined,
-						(error: unknown) => String(error),
-					);
-				outcomes.push({ failure, stored: backend.sessions.get("/sessions/released.jsonl") });
-			}
-			const refused = { failure: expect.stringContaining(RELEASED_BODY), stored: undefined };
-			expect(outcomes).toEqual([refused, refused]);
-		} finally {
-			vi.restoreAllMocks();
+		const outcomes: Array<{ failure: string; stored: string | undefined }> = [];
+		for (const backend of [new StreamingMemoryBackend(), new MemoryBackend()]) {
+			const bodies = new FullBodies(backend, async function* () {});
+			const released = await bodies.lines("/sessions/released.jsonl", serialized());
+			released.release?.();
+			// Called inside a task, as the store's path queue calls a publish.
+			const failure = String(await rejectionOf(Promise.resolve().then(() => released.publish(1, null))));
+			outcomes.push({ failure, stored: backend.sessions.get("/sessions/released.jsonl") });
 		}
+		const refused = { failure: expect.stringContaining(RELEASED_BODY), stored: undefined };
+		expect(outcomes).toEqual([refused, refused]);
 	});
 
 	// If this regresses, every rewrite on a backend without a streamed write (an SDK backend) writes the
@@ -1031,7 +1002,10 @@ describe("streamed full-write review regressions", () => {
 		}
 	});
 
-	it("stops a chunked read-back at the first chunk past the intended size, and confirms exact bytes", async () => {
+	// If this regresses, a failed small rewrite on a backend that reads in chunks reads back and hashes all
+	// of the body the backend holds, however large, after its size already shows the rewrite is not stored.
+	it("stops a chunked read-back at the first chunk past the intended size, and still confirms exact bytes", async () => {
+		/** A backend that reads its bodies back in chunks of four bytes, counting the chunks it reads. */
 		class ChunkedBackend extends StreamingMemoryBackend {
 			chunksRead = 0;
 			async *readChunks(file: string, fromByte: number): AsyncGenerator<Uint8Array> {
@@ -1050,15 +1024,20 @@ describe("streamed full-write review regressions", () => {
 		const failure = new Error("write response lost");
 		vi.spyOn(backend, "writeFullStream").mockRejectedValue(failure);
 		try {
+			// Nine bytes, which the third chunk read back passes.
 			const intended = "new body\n";
+			// 250 chunks.
 			backend.sessions.set(target, "x".repeat(1000));
 			await expect(storage.writeLinesAtomic(target, [intended])).rejects.toBe(failure);
-			expect(backend.chunksRead).toBe(3);
+			const chunksReadPastSize = backend.chunksRead;
 			backend.chunksRead = 0;
 			backend.sessions.set(target, intended);
 			await expect(storage.writeLinesAtomic(target, [intended])).resolves.toBeUndefined();
-			expect(backend.chunksRead).toBe(3);
-			expect(storage.statSync(target).size).toBe(Buffer.byteLength(intended));
+			expect({
+				chunksReadPastSize,
+				chunksReadExact: backend.chunksRead,
+				size: storage.statSync(target).size,
+			}).toEqual({ chunksReadPastSize: 3, chunksReadExact: 3, size: Buffer.byteLength(intended) });
 		} finally {
 			vi.restoreAllMocks();
 		}
