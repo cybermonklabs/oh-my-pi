@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
-import { clearLinterClientCache, getLinterClient } from "../src/lsp/clients";
+import { acquireLinterClient, clearLinterClientCache, runLinterRequest } from "../src/lsp/clients";
 import { BiomeClient } from "../src/lsp/clients/biome-client";
 import { nextBiomeRequest, scheduleBiomeScan } from "../src/lsp/clients/biome-scheduler";
 import type { Diagnostic, ServerConfig } from "../src/lsp/types";
@@ -877,16 +877,20 @@ console.log(JSON.stringify({diagnostics:[{message:process.cwd(), severity:"warni
 			[nestedTarget, outsideTarget, unsupported].map(file => Bun.write(file, "export const value = 1;\n")),
 		);
 		const config: ServerConfig = { ...biomeConfig(command), command, createClient: BiomeClient.create };
-		const nestedClient = await getLinterClient("biome", config, root, nestedTarget);
-		expect((await nestedClient.lint(nestedTarget))[0]?.message).toBe(await fs.realpath(root));
+		const nestedDiagnostics = await runLinterRequest("biome", config, root, nestedTarget, client =>
+			client.lint(nestedTarget),
+		);
+		expect(nestedDiagnostics[0]?.message).toBe(await fs.realpath(root));
 		await Bun.write(path.join(nested, "biome.json"), '{"root":true}\n');
-		const independent = await getLinterClient("biome", config, root, nestedTarget);
-		expect((await independent.lint(nestedTarget))[0]?.message).toBe(await fs.realpath(nested));
-		const outsideClient = await getLinterClient("biome", config, root, outsideTarget);
-		expect((await outsideClient.lint(outsideTarget))[0]?.message).toBe(await fs.realpath(outside));
-		await expect(
-			getLinterClient("biome", config, root, unsupported).then(client => client.lint(unsupported)),
-		).rejects.toThrow(/applicable Biome project/);
+		const independent = await runLinterRequest("biome", config, root, nestedTarget, client =>
+			client.lint(nestedTarget),
+		);
+		expect(independent[0]?.message).toBe(await fs.realpath(nested));
+		const outsideDiagnostics = await runLinterRequest("biome", config, root, outsideTarget, client =>
+			client.lint(outsideTarget),
+		);
+		expect(outsideDiagnostics[0]?.message).toBe(await fs.realpath(outside));
+		await expect(acquireLinterClient("biome", config, root, unsupported)).rejects.toThrow(/applicable Biome project/);
 	}, 10_000);
 });
 
@@ -946,15 +950,19 @@ console.log(JSON.stringify({ diagnostics: [{
 		const originalPath = process.env.PATH;
 		process.env.PATH = originalPath ? `${pathDir}${path.delimiter}${originalPath}` : pathDir;
 		try {
-			const client = await getLinterClient(
+			const lease = await acquireLinterClient(
 				"biome",
 				routedBiomeConfig(fixture.sessionBiome),
 				fixture.sessionRoot,
 				fixture.target,
 			);
-			const expected = { label: "path", cwd: fixture.outsideCwd };
-			expect(JSON.parse((await client.lint(fixture.target))[0]!.message)).toEqual(expected);
-			expect(JSON.parse(await client.format(fixture.target, "export const value=2\n"))).toEqual(expected);
+			try {
+				const expected = { label: "path", cwd: fixture.outsideCwd };
+				expect(JSON.parse((await lease.client.lint(fixture.target))[0]!.message)).toEqual(expected);
+				expect(JSON.parse(await lease.client.format(fixture.target, "export const value=2\n"))).toEqual(expected);
+			} finally {
+				lease.release();
+			}
 		} finally {
 			if (originalPath === undefined) delete process.env.PATH;
 			else process.env.PATH = originalPath;
@@ -964,16 +972,20 @@ console.log(JSON.stringify({ diagnostics: [{
 
 	test("runs a configured executable path for an outside target in the target's project", async () => {
 		const fixture = await outsideTargetFixture();
-		const client = await getLinterClient(
+		const lease = await acquireLinterClient(
 			"biome",
 			{ ...routedBiomeConfig(fixture.sessionBiome), command: fixture.sessionBiome },
 			fixture.sessionRoot,
 			fixture.target,
 		);
-		expect(JSON.parse((await client.lint(fixture.target))[0]!.message)).toEqual({
-			label: "session",
-			cwd: fixture.outsideCwd,
-		});
+		try {
+			expect(JSON.parse((await lease.client.lint(fixture.target))[0]!.message)).toEqual({
+				label: "session",
+				cwd: fixture.outsideCwd,
+			});
+		} finally {
+			lease.release();
+		}
 		expect(await Bun.file(fixture.marker).exists()).toBe(false);
 	}, 10_000);
 
@@ -988,8 +1000,10 @@ console.log(JSON.stringify({ diagnostics: [{
 		] as const) {
 			const target = path.join(root, "target.ts");
 			await Bun.write(target, "export const value = 1;\n");
-			const client = await getLinterClient("biome", config, sessionRoot, target);
-			expect(JSON.parse((await client.lint(target))[0]!.message)).toEqual({ label, cwd: await fs.realpath(root) });
+			const diagnostics = await runLinterRequest("biome", config, sessionRoot, target, client =>
+				client.lint(target),
+			);
+			expect(JSON.parse(diagnostics[0]!.message)).toEqual({ label, cwd: await fs.realpath(root) });
 		}
 	}, 10_000);
 

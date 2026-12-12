@@ -333,16 +333,17 @@ Uses the same location normalization and output shape as `definition`, but sends
 - Session state (transcript, memory, jobs, checkpoints, registries)
    - Caches config per cwd in `configCache`; workspace `reload` invalidates the entry.
    - Caches LSP clients by spawn/initialization identity and cwd, with `pendingRequests`, `diagnostics`, `openFiles`, `serverCapabilities`, and project-load state. The transport may represent a shared mux link rather than an owned process.
-   - Caches custom linter adapters by server configuration, session directory, applicable project, and executable. Workspace reload disposes matching cached adapters. Completed Biome diagnostic reports are never cached.
+   - Caches custom linter adapters by server configuration, session directory, applicable project, and executable. Requests hold leases until their actual work settles. Evicted or replaced adapters remain owned until their last lease ends and disposal settles. Workspace reload immediately disposes matching cached and retired adapters, including busy ones, joins cleanup already in progress, and waits for every matching cleanup to settle before surfacing a disposal failure. Completed Biome diagnostic reports are never cached.
    - Updates client `lastActivity`; optional idle-timeout cleanup is driven by workspace `idleTimeoutMs` or `setIdleTimeout()`.
    - Stamps each open document's `lastUsedAt` when an operation opens, syncs, saves, reconciles, or explicitly refreshes it. Before sending a `didOpen`, the client sends `didClose` for documents unused for 5 minutes, so the server can drop their projects; a queued close is written even if the opener is cancelled first, so a later use always reopens with a `didOpen` of the current text, and a close whose write is in flight when the opener is cancelled tears down a server that stopped reading stdin. A reopen resumes past the old version, and within the deferred-diagnostics window diagnostics waits treat an empty publish, or one versioned before the reopen, as provisional, since it may predate the close. Overlays ahead of disk and documents mid-operation stay open, and refreshing every open document after a watched-file change or `reload`, or syncing every open document before a query or diagnostics, does not count as a use.
 - Background work / cancellation
    - Every request has an abortable timeout signal.
    - Aborting an in-flight LSP request sends `$/cancelRequest`.
    - Background message readers persist for each live client until process exit/shutdown.
-   - Biome's queue retains at most 256 pending scans. A full queue returns an incomplete outcome rather than silently dropping a target. The adapter cache retains at most 128 entries.
+   - Biome's queue retains at most 256 pending scans. A full queue returns an incomplete outcome rather than silently dropping a target. The adapter cache retains at most 128 reusable entries; this is neither a limit on active requests nor a native-memory guarantee.
    - If native-tree cleanup cannot be confirmed within its observation budget, the affected caller receives an incomplete outcome. OMP does not start an overlapping diagnostic tree.
    - Serialization limits diagnostic concurrency, not one scan's memory. Other OMP processes can scan concurrently. Resource-killed scans remain unverified.
+   - Deferred diagnostics keep their session-change registration across generation resets and remove it when their tool session is disposed.
 
 ## Limits & Caps
 

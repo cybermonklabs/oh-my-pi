@@ -4,11 +4,13 @@
 
 ### Changed
 
-- `getLinterClient(serverName, config, cwd, target)` now resolves the target's project asynchronously and returns `Promise<LinterClient>`. `clearLinterClientCache(cwd?)` returns `Promise<void>` and must be awaited for cleanup. `LinterClient.lint(filePath, signal?)` and `format(filePath, content, signal?)` accept an optional `AbortSignal`; optional `dispose()` may return `void | Promise<void>`.
+- `acquireLinterClient(serverName, config, cwd, target)` resolves the target's project asynchronously and returns a `Promise<LinterClientLease>`. Callers must release the lease after their request settles. `clearLinterClientCache(cwd?)` returns `Promise<void>` and must be awaited for cleanup. `LinterClient.lint(filePath, signal?)` and `format(filePath, content, signal?)` accept an optional `AbortSignal`; optional `dispose()` may return `void | Promise<void>`.
 
 ### Fixed
 
 - Automatic and explicit Biome diagnostics now queue across projects, cancel owned native processes, select each target's configuration, and report incomplete scans instead of false clean results.
+- Cache pressure and adapter replacement no longer cancel active linter requests. Reload still cancels and waits for all matching cleanup, including adapters removed from the reusable cache, before reporting a disposal failure.
+- Disposing deferred diagnostics removes its session-change callback without disabling resets on a live session.
 - A failure, timeout, or cancellation from any selected diagnostic server now produces an incomplete outcome, including scans with no findings and partial results from other servers.
 - RPC stdin EOF cancels a session's Biome scans without discarding diagnostic outcomes that settle before the session is disposed.
 - Unusable Biome reports retain the CLI's stderr cause instead of reporting only a missing or malformed JSON report.
