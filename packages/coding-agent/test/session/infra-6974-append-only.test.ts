@@ -10,6 +10,7 @@ import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/e
 import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -21,7 +22,7 @@ import {
 import { refreshAgentDiscovery } from "@oh-my-pi/pi-coding-agent/task";
 import { cfgComputerEnabled, cfgTodoEnabled, cfgToolsMaxTimeout } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { type } from "@oh-my-pi/omptype";
-import { isRecord, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { isRecord, isStringList, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import type { RestartInput, RestartResult } from "../fixtures/append-only-restart-process";
 import {
@@ -33,6 +34,7 @@ import {
 	toolCallAnswer,
 } from "../helpers/anthropic-gateway";
 import { asGlobalFetch } from "../helpers/fetch-mock";
+import { COLLECT_DEADLINE_MS, collected } from "../helpers/gc";
 import {
 	apiOpenAIModelsYml,
 	appendOnlyGatewayModelsYml,
@@ -2140,6 +2142,126 @@ for (const target of APPEND_ONLY_TARGETS) {
 			restoreHost();
 		}
 	}, 60_000);
+}
+
+/** A GPT-6.2 system prompt record: its id, its blocks' text, and only a weak reference to its blocks. */
+interface WeakPromptRecord {
+	id: string;
+	texts: string[];
+	blocks: WeakRef<string[]>;
+}
+
+/**
+ * Each GPT-6.2 system prompt record on the branch but those `skip` names, keeping no strong reference to its blocks. A
+ * skipped record's data are not read, so a cold one is not read back from the store.
+ */
+function weakPromptRecords(session: AgentSession, skip: ReadonlySet<string> = new Set()): WeakPromptRecord[] {
+	const records: WeakPromptRecord[] = [];
+	for (const entry of session.sessionManager.getBranch()) {
+		if (skip.has(entry.id)) continue;
+		if (entry.type !== "custom" || entry.customType !== "system-prompt" || !isRecord(entry.data)) continue;
+		const { modelKey, blocks } = entry.data;
+		if (typeof modelKey === "string" && isStringList(blocks)) {
+			records.push({ id: entry.id, texts: [...blocks], blocks: new WeakRef(blocks) });
+		}
+	}
+	return records;
+}
+
+// The production transition: two GPT-6.2 requests warm the session's append-only prompt scan, a
+// switch to a model that keeps no prefix serves a turn, and a real manual compaction makes the stored prompt records
+// cold. From the compaction to the collection check nothing reads the scan: no turn, no return to GPT-6.2, no prune.
+// Each setting decides which prune passes a turn runs.
+const PRUNE_SETTINGS = [
+	{ name: "auto-compaction and stale-read prunes off", settings: {} },
+	{ name: "compaction.supersedeReads", settings: { "compaction.supersedeReads": true } },
+	{ name: "compaction.enabled", settings: { "compaction.enabled": true } },
+] as const;
+
+for (const target of APPEND_ONLY_TARGETS) {
+	for (const { name, settings } of PRUNE_SETTINGS) {
+		it(`a compaction after leaving GPT-6.2 releases its stored prompt blocks before any later turn (${name}) / ${target.name}`, async () => {
+			using dir = TempDir.createSync("@pi-append-only-");
+			await writeModels(dir, target);
+			const capture = captureRequests();
+			const restoreHost = pinSnapshotHost();
+			try {
+				await withSession(
+					dir,
+					target,
+					{
+						settings: Settings.isolated({
+							...defaultSettings,
+							// The real manual compaction, by the remote method the gateway answers, puts the earlier turns
+							// before its cut.
+							"compaction.keepRecentTokens": 1,
+							"compaction.methodOrder": ["remote"],
+							"compaction.remoteStreamingV2Enabled": false,
+							...settings,
+						}),
+					},
+					async fixture => {
+						const { session, registry } = fixture;
+						const manager = session.sessionManager;
+						// A model switch and a personality change each rebuild the prompt in the background; a no-op
+						// mutation queued behind that rebuild settles it before the next prompt.
+						const settle = () => session.runToolRegistryMutation(async () => undefined);
+						await session.prompt("First on GPT-6.2.");
+						await session.prompt("Second on GPT-6.2.");
+						await manager.flush();
+						const records = weakPromptRecords(session);
+						expect(records, "GPT-6.2 recorded no system prompt").not.toEqual([]);
+						// The second request led with the recorded blocks: the scan holds the record.
+						const warmed = logical(capture.requests).at(-1)!;
+						for (const record of records) {
+							expect(leadingDeveloperTexts(warmed), "the second request's leading items").toEqual(record.texts);
+						}
+						await session.setModel(findModel(registry, GPT61));
+						await settle();
+						await session.prompt("Third on a model that keeps no prefix.");
+						await session.compact();
+						await manager.flush();
+						for (const record of records) {
+							expect(
+								isColdEntry(manager.getEntry(record.id)!),
+								"the compaction left a prompt record whole",
+							).toBe(true);
+						}
+						for (const record of records) {
+							expect(
+								await collected(record.blocks, COLLECT_DEADLINE_MS),
+								"a cold record's prompt blocks stayed in memory",
+							).toBe(true);
+						}
+						// Back on GPT-6.2 with a changed build: the request leads with it, not the earlier epoch's record.
+						await session.setModel(findModel(registry, target.model));
+						await settle();
+						await changePersonality(fixture);
+						await settle();
+						await session.prompt("Back on GPT-6.2.");
+						expect(capture.errors, "requests outside the scripted routes or missing chain anchors").toEqual([]);
+						expect(
+							capture.requests.map(request => (request.compact ? "compact" : request.body.model)),
+							"model stints and the compaction",
+						).toEqual([GPT62, GPT62, GPT61, "compact", GPT62]);
+						const back = leadingDeveloperTexts(logical(capture.requests).at(-1)!);
+						expect(textOf(back), "the current build after the compaction").toContain(PRAGMATIC);
+						for (const record of records) {
+							expect(textOf(record.texts), "the earlier epoch's record").not.toContain(PRAGMATIC);
+						}
+						const recorded = weakPromptRecords(session, new Set(records.map(record => record.id)));
+						expect([back], "the new epoch's record of what the request sent").toEqual(
+							recorded.map(record => record.texts),
+						);
+					},
+					() => undefined,
+				);
+			} finally {
+				capture.restore();
+				restoreHost();
+			}
+		}, 90_000);
+	}
 }
 
 inventory(

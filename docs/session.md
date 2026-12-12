@@ -517,7 +517,10 @@ On these models, the session does not hold prompt settings changes. The next req
 `system-prompt-change` message listing the new text of each changed section and naming any removed sections.
 The session compares the current build with the recorded build (`built`, else `blocks`) and all later changes for that model. It compares
 the text in the form the session store keeps. Compaction ends this record and the next request sends the current
-prompt as its leading items. Other models continue to use the restore and hold rules in the table.
+prompt as its leading items. The session keeps each current-epoch record's entry and reads its blocks from it, so a
+record's blocks leave memory once its entry goes cold (a compaction moves the record before its cut, or a tree move
+takes it off the active branch), whatever model serves and whichever prune runs. Other models
+continue to use the restore and hold rules in the table.
 
 An `openai-responses-prefix` custom entry records the first accepted `tools`, `reasoning` and `text.format`
 for an append-only Responses model; a request whose tools carry MCP credentials, or that forces a named tool on a

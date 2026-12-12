@@ -817,7 +817,7 @@ describe("prompt records after a resume-record partial open", () => {
 for (const backend of MEMORY_STORES.filter(store => store.kind !== "redis" && store.kind !== "mysql")) {
 	for (const loaded of [false, true]) {
 		it.skipIf(backend.kind !== "file" && backend.kind !== "sqlite" && !backend.url && !requireAllStores)(
-			`${backend.kind} (loaded=${loaded}): releases a warmed append-only prompt scan when only prune checks follow a compaction`,
+			`${backend.kind} (loaded=${loaded}): a warmed append-only prompt scan's blocks leave memory once a compaction makes its record cold, with nothing reading the scan`,
 			async () => {
 				using dir = TempDir.createSync("@omp-append-only-prompt-cold-");
 				const fixture = await seedPrompt(dir, false);
@@ -834,7 +834,6 @@ for (const backend of MEMORY_STORES.filter(store => store.kind !== "redis" && st
 						if (!model) throw new Error("Expected the bundled anthropic/claude-sonnet-4-5");
 						const prompt = new AppendOnlySystemPrompt(manager);
 						const stored = appendOnlyStoredPrompt(prompt, manager, model);
-						expect(prompt.leading(model)).toEqual([`append-only prompt ${BODY}`]);
 						const branch = loaded ? manager.getBranchView() : undefined;
 						const reads = manager.coldStoreStats().materializations;
 						// After leaving the append-only model, prunes read only the epoch and prompt membership.
@@ -842,6 +841,8 @@ for (const backend of MEMORY_STORES.filter(store => store.kind !== "redis" && st
 						expect(prompt.keepsPrompt()).toBe(true);
 						expect(manager.isHistoryLoaded()).toBe(loaded);
 						expect(manager.coldStoreStats().materializations).toBe(reads);
+						// The last request on the append-only model warms the scan with the record.
+						expect(prompt.leading(model)).toEqual([`append-only prompt ${BODY}`]);
 						manager.appendMessage(assistant("answer before the compaction", "anthropic"));
 						const keep = manager.appendMessage(user("keep the newest request"));
 						const compaction = manager.appendCompaction("summary after switching models", undefined, keep, 1000);
@@ -851,11 +852,11 @@ for (const backend of MEMORY_STORES.filter(store => store.kind !== "redis" && st
 						await manager.flush();
 						if (branch !== undefined) expect(manager.getBranchView()).toBe(branch);
 						expect(isColdEntry(manager.getEntry(stored.id)!)).toBe(true);
+						// Nothing reads the scan before collection: the cold entry alone lets go.
+						expect(await collected(stored.blocks, COLLECT_DEADLINE_MS)).toBe(true);
+						// Read only now, the scan owner stayed live until collection settled.
 						expect(prompt.epoch).toBe(compaction);
 						expect(prompt.keepsPrompt()).toBe(false);
-						expect(await collected(stored.blocks, COLLECT_DEADLINE_MS)).toBe(true);
-						// Keep the scan owner live until collection has settled.
-						expect(prompt.epoch).toBe(compaction);
 						expect(manager.isHistoryLoaded()).toBe(loaded);
 						expect(manager.coldStoreStats().materializations).toBe(reads);
 						expect(prompt.leading(model)).toBeUndefined();
@@ -868,8 +869,97 @@ for (const backend of MEMORY_STORES.filter(store => store.kind !== "redis" && st
 			},
 			60_000,
 		);
+
+		it.skipIf(backend.kind !== "file" && backend.kind !== "sqlite" && !backend.url && !requireAllStores)(
+			`${backend.kind} (loaded=${loaded}): a warmed append-only prompt scan's blocks leave memory once a tree move makes its record cold, with nothing reading the scan`,
+			async () => {
+				using dir = TempDir.createSync("@omp-append-only-prompt-moved-");
+				const fixture = await seedPrompt(dir, false);
+				const store = await memoryWindowStore(backend.kind, backend.url);
+				try {
+					await installMemoryTranscript(store, await Bun.file(fixture.file).bytes());
+					const manager = await SessionManager.open(store.target, undefined, store.storage, {
+						suppressBreadcrumb: true,
+					});
+					try {
+						if (loaded) await manager.loadHistory();
+						expect(manager.isHistoryLoaded()).toBe(loaded);
+						const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+						if (!model) throw new Error("Expected the bundled anthropic/claude-sonnet-4-5");
+						const prompt = new AppendOnlySystemPrompt(manager);
+						const fork = manager.getLeafId();
+						if (!fork) throw new Error("Expected the resumed session's leaf");
+						const stored = appendOnlyStoredPrompt(prompt, manager, model);
+						// A request on the append-only model warms the scan with the record.
+						expect(prompt.leading(model)).toEqual([`append-only prompt ${BODY}`]);
+						const reads = manager.coldStoreStats().materializations;
+						// Back to the entry before the record, then a new message: the record is off the branch.
+						manager.branch(fork);
+						manager.appendMessage(user("ask again on another branch"));
+						// The context build for the new leaf makes every entry off its branch cold.
+						manager.buildSessionContext();
+						await manager.flush();
+						expect(isColdEntry(manager.getEntry(stored.id)!)).toBe(true);
+						// Nothing reads the scan before collection: the cold entry alone lets go of the blocks.
+						expect(await collected(stored.blocks, COLLECT_DEADLINE_MS)).toBe(true);
+						// Read only now, the scan owner stayed live until collection settled; the new branch holds no record.
+						expect(prompt.leading(model)).toBeUndefined();
+						expect(manager.isHistoryLoaded()).toBe(loaded);
+						expect(manager.coldStoreStats().materializations).toBe(reads);
+					} finally {
+						await manager.close();
+					}
+				} finally {
+					await store.close();
+				}
+			},
+			60_000,
+		);
 	}
 }
+
+it("a warm append-only prompt scan serves its record's stored blocks and finds a changed section, then the next epoch's record in place of the earlier one", async () => {
+	using dir = TempDir.createSync("@omp-append-only-prompt-epochs-");
+	const manager = SessionManager.create(dir.path(), dir.join("sessions"), new FileSessionStorage(), {
+		suppressBreadcrumb: true,
+	});
+	try {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected the bundled anthropic/claude-sonnet-4-5");
+		const prompt = new AppendOnlySystemPrompt(manager);
+		const built = ["# Rules\nRun the parser tests.\n\n# Review\nCheck output text."];
+		const changed = ["# Rules\nRun the renderer tests.\n\n# Review\nCheck output text."];
+		// A payload hook edited the items the accepted request sent: the record keeps them and the build before the hook.
+		const sent = [`${built[0]}\n\nHook edit.`];
+		prompt.record(model, [...sent], [...built]);
+		const record = manager
+			.getBranch()
+			.findLast(entry => entry.type === "custom" && entry.customType === SYSTEM_PROMPT_CUSTOM_TYPE);
+		if (record?.type !== "custom" || !isRecord(record.data)) throw new Error("Expected the append-only record");
+		expect(record.data.blocks).toEqual(sent);
+		// The scan serves the record's own stored array, read from its entry.
+		expect(record.data.blocks).toBe(prompt.leading(model));
+		// Changes compare with the build before the hook: the hook's edit is no change, a changed section is one.
+		expect(prompt.change(model, built, [])).toBeUndefined();
+		expect(prompt.change(model, changed, [])?.details?.changes).toEqual([
+			{ kind: "heading", name: "Rules", ordinal: 1, change: "changed", text: "# Rules\nRun the renderer tests." },
+		]);
+		manager.appendMessage(assistant("first answer", "anthropic"));
+		const keep = manager.appendMessage(user("keep the newest request"));
+		const compaction = manager.appendCompaction("summary of the first epoch", undefined, keep, 1000);
+		// The first request of the new epoch sends the current build and records it.
+		prompt.record(model, [...changed], [...changed]);
+		expect(prompt.epoch).toBe(compaction);
+		expect(prompt.leading(model)).toEqual(changed);
+		// Later changes compare with the new epoch's record, not with the earlier epoch's build.
+		expect(prompt.change(model, changed, [])).toBeUndefined();
+		expect(prompt.change(model, built, [])?.details?.changes).toEqual([
+			{ kind: "heading", name: "Rules", ordinal: 1, change: "changed", text: "# Rules\nRun the parser tests." },
+		]);
+	} finally {
+		await manager.close();
+	}
+});
 
 for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "sqlite" || kind === "postgres")) {
 	it.skipIf(backend.kind !== "sqlite" && !backend.url && !requireAllStores)(

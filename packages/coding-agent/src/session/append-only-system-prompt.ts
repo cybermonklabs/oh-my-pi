@@ -63,7 +63,6 @@ function startsEpoch(entry: SessionEntry): boolean {
 interface PromptRecord {
 	modelKey: unknown;
 	digest: string;
-	blocks: string[];
 	built: unknown;
 }
 
@@ -76,17 +75,38 @@ function promptRecord(entry: SessionEntry): PromptRecord | undefined {
 	if (typeof digest !== "string" || !isStringList(blocks)) return undefined;
 	// A masked record no longer hashes to the live prompt's digest. Replay its stored blocks.
 	if (systemPromptDigest(blocks) !== digest && !blocks.some(block => block.includes(MARKER_PREFIX))) return undefined;
-	return { modelKey, digest, blocks, built };
+	return { modelKey, digest, built };
 }
 
+/**
+ * The `blocks` or `built` list of a record {@link promptRecord} accepted, read from its entry: a plain property read
+ * of a current-epoch record, which a context build keeps whole for any model.
+ */
+function recordList(entry: SessionEntry | undefined, field: "blocks" | "built"): string[] | undefined {
+	if (entry?.type !== "custom" || !isRecord(entry.data)) return undefined;
+	const list = entry.data[field];
+	return isStringList(list) ? list : undefined;
+}
+
+/**
+ * The accepted `system-prompt` records of the branch's current epoch, each held by its entry, never by its lists: each
+ * use reads the list from the entry ({@link recordList}). Cold conversion rewrites the same entry object in place, so
+ * once a record goes cold its blocks leave memory, whatever model serves, whichever prune runs and however the leaf
+ * moved.
+ */
 interface BranchScan {
 	branch: readonly SessionEntry[];
 	scanned: number;
 	epoch: string;
-	leading: Map<string, string[]>;
-	/** The same items before any payload hook, where the hook changed them: what prompt changes compare with. */
-	built: Map<string, string[]>;
-	legacy: Map<string, string[]>;
+	/** Each model's record of its leading items, by model key. */
+	leading: Map<string, SessionEntry>;
+	/**
+	 * Each model's record whose `built` holds the same items before any payload hook, where the hook changed them: what
+	 * prompt changes compare with.
+	 */
+	built: Map<string, SessionEntry>;
+	/** Each record that names no model, by digest. */
+	legacy: Map<string, SessionEntry>;
 	legacyDigest?: string;
 }
 
@@ -106,16 +126,16 @@ export class AppendOnlySystemPrompt {
 
 	constructor(private readonly session: SessionManager) {}
 
-	/** Drops the branch view and its prompt blocks on terminal session disposal. */
+	/** Drops the branch view and the record entries it holds on terminal session disposal. */
 	clear(): void {
 		this.#scan = undefined;
 		this.#epochScan = undefined;
 	}
 
 	/**
-	 * The epoch and its append-only records, scanned from the same start as {@link #readBranch} but keeping no block:
-	 * a session on any model asks before each prune ({@link keepsPrompt}), and the blocks of a stored prompt leave
-	 * memory once a compaction moves its record before the cut.
+	 * The epoch and whether it holds an append-only record, scanned from the same start as {@link #readBranch} without
+	 * its per-model maps, validating records only until the first one that names its model: a session on any model asks
+	 * before each prune ({@link keepsPrompt}).
 	 */
 	#readEpoch(): EpochScan {
 		const branch = this.session.isHistoryLoaded() ? this.session.getBranchView() : this.session.getBranchFromCut();
@@ -132,10 +152,6 @@ export class AppendOnlySystemPrompt {
 			} else if (!scan.keyed) {
 				scan.keyed = typeof promptRecord(entry)?.modelKey === "string";
 			}
-		}
-		if (this.#scan && (this.#scan.branch !== branch || this.#scan.epoch !== scan.epoch)) {
-			// Release obsolete prompt blocks even when only epoch checks run on another model.
-			this.#scan = undefined;
 		}
 		return scan;
 	}
@@ -169,10 +185,10 @@ export class AppendOnlySystemPrompt {
 				const record = promptRecord(entry);
 				if (!record) continue;
 				if (typeof record.modelKey === "string") {
-					scan.leading.set(record.modelKey, record.blocks);
-					if (isStringList(record.built)) scan.built.set(record.modelKey, record.built);
+					scan.leading.set(record.modelKey, entry);
+					if (isStringList(record.built)) scan.built.set(record.modelKey, entry);
 				} else {
-					scan.legacy.set(record.digest, record.blocks);
+					scan.legacy.set(record.digest, entry);
 				}
 			} else if (entry.type === "custom" && entry.customType === SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE) {
 				scan.legacyDigest = typeof entry.data === "string" ? entry.data : undefined;
@@ -196,7 +212,7 @@ export class AppendOnlySystemPrompt {
 	}
 
 	leading(model: Model): string[] | undefined {
-		return this.#readBranch().leading.get(promptCacheModelKey(model, undefined));
+		return recordList(this.#readBranch().leading.get(promptCacheModelKey(model, undefined)), "blocks");
 	}
 
 	/** Whether the current epoch holds an append-only record of any model's leading items. */
@@ -228,7 +244,7 @@ export class AppendOnlySystemPrompt {
 		const { epoch, leading, built: builds } = this.#readBranch();
 		const modelKey = promptCacheModelKey(model, undefined);
 		// A hook's edit stays out of the comparison: the live build has never had it.
-		const base = builds.get(modelKey) ?? leading.get(modelKey);
+		const base = recordList(builds.get(modelKey), "built") ?? recordList(leading.get(modelKey), "blocks");
 		if (!base) return undefined;
 		const mask = this.session.storeMask();
 		const masked = (text: string) => mask?.maskText(text) ?? text;
