@@ -1,4 +1,4 @@
-import { describe, expect, it, spyOn } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import * as vm from "node:vm";
 import {
 	deepEqualsAnyDepth,
@@ -9,6 +9,7 @@ import {
 	stringifyJsonIteratively,
 	stringifyJsonLine,
 } from "@oh-my-pi/pi-utils/json";
+import { nestedChain } from "../../ai/test/helpers/deep-nesting";
 
 describe("bounded JSON display", () => {
 	it("writes a complete small value but stops before reading members beyond a display prefix", () => {
@@ -430,32 +431,31 @@ describe("stringifyDeepJson", () => {
 	}, 20_000);
 
 	// Bun's `JSON.stringify` spends 1.5 s or more running out of stack on a value 40,000 levels deep before the
-	// fallback writes it; a caller that writes the same messages again and again paid that on every write. Below
-	// 10,000 levels it takes milliseconds, faster than the iterative writer, so `probeDepth` leaves such a value to it.
-	it("writes a value without trying JSON.stringify on it past 1,000 levels given space, and past 10,000 given probeDepth", () => {
-		const nested = (levels: number): unknown => {
-			let node: unknown = { leaf: "bottom" };
-			for (let index = 0; index < levels; index++) node = { next: node };
-			return node;
-		};
-		const deep = nested(50_000);
-		const middle = nested(5_000);
-		const shallow = { a: [1, { b: "c" }], d: null };
-		const stringify = spyOn(JSON, "stringify");
-		try {
-			for (const options of [{ space: 2 }, { probeDepth: true }]) {
-				expect(stringifyDeepJson(deep, options) === stringifyJsonIteratively(deep)).toBe(true);
-			}
-			expect(stringifyDeepJson(middle, { space: 2 }) === stringifyJsonIteratively(middle)).toBe(true);
-			expect(stringifyDeepJson(middle, { probeDepth: true }) === stringifyJsonIteratively(middle)).toBe(true);
-			expect({
-				deep: stringify.mock.calls.filter(([value]) => value === deep).length,
-				middle: stringify.mock.calls.filter(([value]) => value === middle).length,
-			}).toEqual({ deep: 0, middle: 1 });
-			expect(stringifyDeepJson(shallow, { probeDepth: true })).toBe(JSON.stringify(shallow));
-		} finally {
-			stringify.mockRestore();
+	// fallback writes it again, calling each getter ahead of the overflow a second time; a caller that writes the
+	// same messages again and again paid that on every write. Given `space` past 1,000 levels, `probeDepth` past
+	// 10,000, or `deep`, the value goes to the iterative writer alone.
+	it("writes a value it routes to the iterative writer once, its getters read once", () => {
+		for (const options of [{ space: 2 }, { probeDepth: true }, { deep: true }]) {
+			let reads = 0;
+			const value = {
+				get count() {
+					return ++reads;
+				},
+				tree: nestedChain(),
+			};
+			expect(stringifyDeepJson(value, options) === stringifyJsonIteratively({ count: 1, tree: nestedChain() })).toBe(
+				true,
+			);
+			expect(reads).toBe(1);
 		}
+		// At 5,000 levels, `space` omits indentation while `probeDepth` still uses `JSON.stringify`.
+		// `deep` goes straight to the iterative writer at any depth, without indentation.
+		const middle = nestedChain(undefined, 5_000);
+		expect(stringifyDeepJson(middle, { space: 2 }) === stringifyJsonIteratively(middle)).toBe(true);
+		expect(stringifyDeepJson(middle, { probeDepth: true }) === stringifyJsonIteratively(middle)).toBe(true);
+		const shallow = { a: [1, { b: "c" }], d: null };
+		expect(stringifyDeepJson(shallow, { probeDepth: true })).toBe(JSON.stringify(shallow));
+		expect(stringifyDeepJson(shallow, { deep: true, space: 2 })).toBe(JSON.stringify(shallow));
 	}, 20_000);
 });
 

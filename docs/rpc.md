@@ -1143,6 +1143,7 @@ and `leafId` to the records' parents (none when a record has no `parentId`).
 The clients do not apply these records again: the server's live entries already
 hold their fields, and replaying an older record could restore content a later
 rewrite-only pass removed.
+Rust `Client::call` and Go `Commands` return the answer as the server sent it.
 
 `get_available_thinking_levels` returns `{ levels }`: the selectable levels
 for the live model with `"off"` first (it is accepted by

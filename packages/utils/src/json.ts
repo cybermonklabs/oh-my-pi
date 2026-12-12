@@ -129,9 +129,17 @@ export interface DeepJsonTextOptions extends DeepJsonOptions {
 	 * a value 40,000 levels deep. The check ({@link nestsDeeperThan}) costs one
 	 * step per object or array, so it is for a caller that writes the same
 	 * kind of value again and again (a page of messages, a request's
-	 * telemetry), not one that knows the depth.
+	 * telemetry), not one that knows the depth. It calls no getter or `toJSON`,
+	 * so a value nested that deep only below one is written as without the
+	 * check: by `JSON.stringify` until it runs out of stack.
 	 */
 	readonly probeDepth?: boolean;
+	/**
+	 * The caller already knows the value is deep, from a walk of its own or one
+	 * check for several writes: it goes to {@link stringifyJsonIteratively} at
+	 * once, without the depth check or a `JSON.stringify` attempt.
+	 */
+	readonly deep?: boolean;
 }
 
 /** Options for a one-line writer that can stop after the requested display prefix. */
@@ -154,17 +162,20 @@ export const DEEP_JSON_LEVELS = 10_000;
 /**
  * `JSON.stringify(value)` ({@link stringifyJson} with `bigintAsString`), also
  * for a value nested deeper than the engine's recursion allows (Bun's throws a
- * stack overflow at 40,000 levels, while its `JSON.parse` reads 400,000): on
- * that overflow ({@link isStackOverflow}) the value is written again by
- * {@link stringifyJsonIteratively}, which gives the same bytes. Any other
- * error is its own, including a `RangeError` a getter or `toJSON` throws, so
- * user callbacks are not repeated for those errors. With `space`, a
- * value nested past {@link INDENTED_JSON_LEVELS} levels, and with
- * `probeDepth` one nested past {@link DEEP_JSON_LEVELS} ({@link nestsDeeperThan}),
- * goes to {@link stringifyJsonIteratively} directly, without indentation;
- * any other is written (and indented) as `JSON.stringify` writes it.
+ * `RangeError` at 40,000 levels, while its `JSON.parse` reads 400,000): on
+ * that stack overflow ({@link isStackOverflow}) the value is written again by
+ * {@link stringifyJsonIteratively}, which gives the same bytes, so the getters
+ * and `toJSON` methods ahead of the overflow run twice on that path. Any value
+ * `JSON.stringify` writes gets its result, and any other error is its own,
+ * a `RangeError` the value's code throws (a `toJSON`, a getter) included:
+ * that value is not written again. With `deep`, and with `space` a value
+ * nested past {@link INDENTED_JSON_LEVELS} levels and with `probeDepth` one
+ * nested past {@link DEEP_JSON_LEVELS} ({@link nestsDeeperThan}), it goes to
+ * {@link stringifyJsonIteratively} directly, without indentation; any other is
+ * written (and indented) as `JSON.stringify` writes it.
  */
 export function stringifyDeepJson(value: unknown, options?: DeepJsonTextOptions): string | undefined {
+	if (options?.deep) return stringifyJsonIteratively(value, options);
 	const space = options?.space;
 	const levels = space !== undefined ? INDENTED_JSON_LEVELS : options?.probeDepth ? DEEP_JSON_LEVELS : undefined;
 	if (levels !== undefined && nestsDeeperThan(value, levels)) return stringifyJsonIteratively(value, options);
