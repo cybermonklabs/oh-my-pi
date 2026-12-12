@@ -172,7 +172,6 @@ import {
 import {
 	collectBlobRefNames,
 	isValidSessionHeader,
-	loadSessionFile,
 	normalizeAssistantUsage,
 	parseSessionContent,
 	probeSessionFile,
@@ -1257,6 +1256,8 @@ interface ForkEntryOptions {
 /** Where `SessionManager.#loadTranscript` reads a transcript from and what it does to each entry. */
 interface TranscriptLoadOptions {
 	throwIfMissing?: boolean;
+	/** Request a raw-byte fingerprint of this many post-header bytes, not a transcript read cap. */
+	contentSnapshotBytes?: number;
 	fork?: ForkEntryOptions;
 	/** The transcript already read whole (a small file `probeSessionFile` loaded): visited instead of reading it again. */
 	preloaded?: SessionLoadResult;
@@ -5522,41 +5523,18 @@ export class SessionManager {
 		);
 	}
 
-	/** A recovery result always requires a fresh, non-empty valid load, never new-session loading. */
-	static async #loadSessionAfterRecovery(
-		requestedFile: string,
-		storage: SessionStorage,
-		recovery: SessionRecovery,
-		throwIfMissing = false,
-	): Promise<SessionLoadResult> {
-		const restored = recovery.kind === "restored" ? recovery.restored : undefined;
-		const loadPath = restored?.sessionPath ?? requestedFile;
-		try {
-			const loaded = await loadSessionFile(loadPath, storage, {
-				throwIfMissing: throwIfMissing || recovery.kind !== "none",
-				contentSnapshotBytes: restored?.lineage?.snapshot.bytes,
-			});
-			if (recovery.kind !== "none") {
-				if (loaded.invalidHeader) {
-					throw new Error(`Cannot resume session "${loadPath}": the session header is missing or malformed.`);
-				}
-				if (loaded.entries.length === 0) {
-					throw new Error(`Cannot resume session "${loadPath}": the session file holds no entries.`);
-				}
-			}
-			return loaded;
-		} catch (error) {
-			if (recovery.kind === "live") throw recovery.failure;
-			if (restored) {
-				throw SessionManager.#recoveryError(
-					"Cannot finish archive recovery",
-					requestedFile,
-					restored.archivePath,
-					error,
-				);
-			}
-			throw error;
+	/** Keep the recovery's cause and retry command when its fresh probe or load fails. */
+	static #recoveryLoadError(requestedFile: string, recovery: SessionRecovery, error: unknown): unknown {
+		if (recovery.kind === "live") return recovery.failure;
+		if (recovery.kind === "restored") {
+			return SessionManager.#recoveryError(
+				"Cannot finish archive recovery",
+				requestedFile,
+				recovery.restored.archivePath,
+				error,
+			);
 		}
+		return error;
 	}
 
 	async #setSessionFile(
@@ -5615,28 +5593,29 @@ export class SessionManager {
 			const recovery =
 				options?.recovery ?? (await SessionManager.#resolveSessionRecovery(requestedFile, this.#storage));
 			restored = recovery.kind === "restored" ? recovery.restored : undefined;
-			// A recovery result requires a fresh, non-empty valid load (#loadSessionAfterRecovery), read whole once
-			// with the content snapshot that proves a restored transcript's archive lineage.
-			const preloaded =
-				options?.preloaded ??
-				(recovery.kind === "none"
-					? undefined
-					: await SessionManager.#loadSessionAfterRecovery(
-							requestedFile,
-							this.#storage,
-							recovery,
-							options?.throwIfMissing,
-						));
-			if (restored) {
-				resolvedSessionFile = restored.sessionPath;
-				if (restored.lineage && Bun.deepEquals(preloaded?.contentSnapshot, restored.lineage.snapshot)) {
-					archiveLineage = { ...restored.lineage };
+			if (restored) resolvedSessionFile = restored.sessionPath;
+			try {
+				// Never reuse a recovery's workspace probe as its transcript. Read a fresh valid file through the
+				// ordinary cold loader, fingerprinting the same raw bytes before migration or patch replay.
+				loaded = await this.#loadTranscript(resolvedSessionFile, {
+					throwIfMissing: options?.throwIfMissing || recovery.kind !== "none",
+					preloaded: recovery.kind === "none" ? options?.preloaded : undefined,
+					contentSnapshotBytes: restored?.lineage?.snapshot.bytes,
+				});
+				if (recovery.kind !== "none" && (loaded.invalidHeader || !loaded.header)) {
+					loaded.coldStore?.close();
+					throw new Error(
+						loaded.invalidHeader
+							? `Cannot resume session "${resolvedSessionFile}": the session header is missing or malformed.`
+							: `Cannot resume session "${resolvedSessionFile}": the session file holds no entries.`,
+					);
 				}
+			} catch (error) {
+				throw SessionManager.#recoveryLoadError(requestedFile, recovery, error);
 			}
-			loaded = await this.#loadTranscript(resolvedSessionFile, {
-				throwIfMissing: options?.throwIfMissing,
-				preloaded,
-			});
+			if (restored?.lineage && Bun.deepEquals(loaded.contentSnapshot, restored.lineage.snapshot)) {
+				archiveLineage = { ...restored.lineage };
+			}
 			try {
 				if (loaded.invalidHeader) {
 					throw new Error(
@@ -5900,13 +5879,20 @@ export class SessionManager {
 		visit: (entry: FileEntry) => void | boolean,
 	): Promise<SessionFileVisit> {
 		if (options.preloaded) return visitLoadedSession(options.preloaded, visit);
-		return visitSessionFile(filePath, this.#storage, visit, { throwIfMissing: options.throwIfMissing });
+		return visitSessionFile(filePath, this.#storage, visit, {
+			throwIfMissing: options.throwIfMissing,
+			contentSnapshotBytes: options.contentSnapshotBytes,
+		});
 	}
 
 	/** Whether `filePath` has non-header entries and none of them has an id. */
 	async #transcriptIsUnindexed(filePath: string, options: TranscriptLoadOptions): Promise<boolean> {
 		const count = new UnindexedCount();
-		await this.#visitTranscript(filePath, options, entry => !count.add(entry));
+		await this.#visitTranscript(
+			filePath,
+			{ ...options, contentSnapshotBytes: undefined },
+			entry => !count.add(entry),
+		);
 		return count.unindexed;
 	}
 
@@ -9862,22 +9848,18 @@ export class SessionManager {
 		// readable session must not first require allocating/reading its old gzip.
 		const recovery = await SessionManager.#resolveSessionRecovery(path.resolve(filePath), storage);
 		const loadPath = recovery.kind === "restored" ? recovery.restored.sessionPath : filePath;
-		// A streamed transcript yields only its header here; its entries stream in below. A recovered one is
-		// read whole, with the content snapshot that proves its archive lineage.
-		let probed: { header: SessionHeader | undefined; loaded: SessionLoadResult | undefined };
-		if (recovery.kind === "none") {
-			probed = await probeSessionFile(filePath, storage, {
-				throwIfMissing: options?.throwIfMissing,
-				digest: options?.throwIfMissing,
-			});
-		} else {
-			const loaded = await SessionManager.#loadSessionAfterRecovery(
-				filePath,
-				storage,
-				recovery,
-				options?.throwIfMissing,
-			);
-			probed = { header: loaded.entries[0] as SessionHeader | undefined, loaded };
+		// A large transcript yields only its header here; its entries stream into the cold store below.
+		const probed = await probeSessionFile(loadPath, storage, {
+			throwIfMissing: options?.throwIfMissing || recovery.kind !== "none",
+			digest: recovery.kind === "none" && options?.throwIfMissing,
+		}).catch(error => {
+			throw SessionManager.#recoveryLoadError(filePath, recovery, error);
+		});
+		if (recovery.kind !== "none" && probed.loaded) {
+			// Recovery always loads again after workspace selection, even for a plain open: neither a valid
+			// probe nor the header checked before an availability warning certifies the later file.
+			probed.loaded.entries = [];
+			probed.loaded = undefined;
 		}
 		const probedCwd = probed.header?.cwd;
 		const workspace = await SessionManager.#openWorkspace(
@@ -9903,8 +9885,7 @@ export class SessionManager {
 		// replaced transcript then still fails closed, and a stable
 		// multi-gigabyte session is read once more but parsed only once. A
 		// streamed transcript was not parsed above: it streams in after the probe.
-		// A recovered transcript's probe carries no digest, so a fail-closed
-		// caller reloads it fresh after the probe.
+		// Recovery never reuses the probe, with or without `throwIfMissing`.
 		const preloaded =
 			probed.loaded && options?.throwIfMissing && !(await sessionSnapshotIsCurrent(storage, loadPath, probed.loaded))
 				? undefined

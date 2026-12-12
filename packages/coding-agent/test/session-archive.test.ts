@@ -10,6 +10,8 @@ import { planStrip } from "@oh-my-pi/pi-coding-agent/cli/gc-strip";
 import { exportFromFile } from "@oh-my-pi/pi-coding-agent/export/html";
 import { registerRpcPersistenceSurface } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
+import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
+import { ColdEntryStore } from "@oh-my-pi/pi-coding-agent/session/cold-entry-store";
 import * as sessionArchive from "@oh-my-pi/pi-coding-agent/session/session-archive";
 import {
 	archiveRestoreCommand,
@@ -23,7 +25,12 @@ import { withGcLock } from "@oh-my-pi/pi-coding-agent/session/gc-lock";
 import * as gcLock from "@oh-my-pi/pi-coding-agent/session/gc-lock";
 import { resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager, type SessionStorageNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { MemorySessionStorage, sessionStagingPath } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	FileSessionStorage,
+	MemorySessionStorage,
+	SessionReadConflictError,
+	sessionStagingPath,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import * as fsPublication from "@oh-my-pi/pi-natives/fs-publication";
 import { __saveDirsForTests, getBlobsDir, getSessionsDir, logger, readJsonl, setAgentDir } from "@oh-my-pi/pi-utils";
 import { makeAssistantMessage } from "./session-manager/helpers";
@@ -34,6 +41,7 @@ let root: string;
 let restoreDirs: () => void;
 let sessionFile: string;
 let archiveFile: string;
+const MiB = 1024 * 1024;
 
 /** The archive copy `gc --archive --apply` writes for a live transcript. */
 function archivePathFor(file: string): string {
@@ -106,6 +114,81 @@ async function writeSession(stamp: string, id: string, prompt = PROMPT): Promise
 	const file = path.join(dir, `${stamp}_${id}.jsonl`);
 	await Bun.write(file, sessionBody(id, prompt, root));
 	return file;
+}
+
+/**
+ * Layout from `COMPACTED_BODY` in `test/session/session-manager-read-race-retry.test.ts`:
+ * an early cut, then a record larger than the streaming threshold.
+ */
+async function writeLargeCompactedSession(): Promise<void> {
+	const timestamp = "2026-01-01T00:00:00.000Z";
+	const entries = [
+		{ type: "session", version: 3, id: SESSION_ID, timestamp, cwd: root },
+		{
+			type: "message",
+			id: "older",
+			parentId: null,
+			timestamp,
+			message: { role: "user", content: "older ".repeat(200), timestamp: 1 },
+		},
+		{
+			type: "message",
+			id: "kept",
+			parentId: "older",
+			timestamp,
+			message: { role: "user", content: "kept", timestamp: 2 },
+		},
+		{
+			type: "compaction",
+			id: "cut",
+			parentId: "kept",
+			timestamp,
+			summary: "summary",
+			firstKeptEntryId: "kept",
+			tokensBefore: 1000,
+		},
+		{ type: "custom", id: "pad", parentId: "cut", timestamp, customType: "pad", data: "x".repeat(9 * MiB) },
+		{ type: "message", id: "after", parentId: "pad", timestamp, message: makeAssistantMessage() },
+	];
+	await Bun.write(sessionFile, entries.map(entry => `${JSON.stringify(entry)}\n`).join(""));
+}
+
+/** Observe actual record bytes leaving the transcript before EOF, not loader calls or process heap estimates. */
+function watchColdSpooling(storage: FileSessionStorage, beforeChunk?: (offset: number) => void) {
+	const stores: ColdEntryStore[] = [];
+	let spooledBeforeEof = 0;
+	const open = ColdEntryStore.open;
+	const opening = spyOn(ColdEntryStore, "open").mockImplementation(blobs => {
+		const store = open(blobs);
+		stores.push(store);
+		return store;
+	});
+	const readChunks = storage.readChunks.bind(storage);
+	const reading = spyOn(storage, "readChunks").mockImplementation(async function* (file, fromByte = 0) {
+		let offset = fromByte;
+		for await (const chunk of readChunks(file, fromByte)) {
+			// Bound the test's chunks too: the first compaction must be consumed before the last record arrives.
+			for (let at = 0; at < chunk.byteLength; at += MiB) {
+				if (file === sessionFile) {
+					if (offset > 0) {
+						for (const store of stores) spooledBeforeEof = Math.max(spooledBeforeEof, store.bytes);
+					}
+					beforeChunk?.(offset);
+				}
+				const part = chunk.subarray(at, at + MiB);
+				yield part;
+				offset += part.byteLength;
+			}
+		}
+	});
+	return {
+		stores,
+		spooledBeforeEof: () => spooledBeforeEof,
+		restore: () => {
+			reading.mockRestore();
+			opening.mockRestore();
+		},
+	};
 }
 
 async function archiveEverything(): Promise<GcResult> {
@@ -2456,6 +2539,180 @@ test("a recovery lookup failure without detected intent logs once and refreshes 
 		warnings.mockRestore();
 	}
 });
+
+test.each([
+	["lookup failure", "open", true],
+	["archive access failure", "switch", true],
+	["restoration", "open", true],
+	["restoration", "switch", true],
+	["lookup failure", "open", false],
+] as const)(
+	"%s through %s loads the complete recovered transcript with coldStore=%s",
+	async (recovery, route, coldStore) => {
+		await writeLargeCompactedSession();
+		const conflict = path.join(sessionFile.slice(0, -".jsonl".length), "blocked.txt");
+		const source = path.join(archiveFile.slice(0, -".jsonl.gz".length), "blocked.txt");
+		if (recovery === "restoration") {
+			await Bun.write(archiveFile, gzipSync(await fs.readFile(sessionFile)));
+			await fs.unlink(sessionFile);
+			await Bun.write(source, "LARGE-RESTORE-ARTIFACT\n");
+			await fs.mkdir(conflict, { recursive: true });
+		}
+		const storage = new FileSessionStorage();
+		const previous =
+			route === "switch"
+				? SessionManager.create(root, path.join(root, "previous"), storage, { suppressBreadcrumb: true })
+				: undefined;
+		const failure = Object.assign(new Error("archive metadata unavailable"), { code: "EACCES" });
+		const lookup =
+			recovery === "lookup failure"
+				? spyOn(sessionArchive, "archiveForSessionRestore").mockRejectedValue(failure)
+				: undefined;
+		const exists = storage.exists.bind(storage);
+		const access =
+			recovery === "archive access failure"
+				? spyOn(storage, "exists").mockImplementation(file => {
+						if (file === archiveFile) return Promise.reject(failure);
+						return exists(file);
+					})
+				: undefined;
+		const warnings = spyOn(logger, "warn").mockImplementation(() => {});
+		const spool = watchColdSpooling(storage);
+		let manager: SessionManager | undefined;
+		try {
+			const requested = recovery === "restoration" ? archiveFile : sessionFile;
+			if (previous) {
+				await previous.setSessionFile(requested);
+				manager = previous;
+			} else {
+				manager = await SessionManager.open(requested, undefined, storage, { suppressBreadcrumb: true, coldStore });
+			}
+			// A whole preloaded entries array cannot satisfy this: it reaches EOF before any record goes cold.
+			expect(spool.spooledBeforeEof() > 0).toBe(coldStore);
+			expect(manager.getSessionId()).toBe(SESSION_ID);
+			expect(manager.getSessionFile()).toBe(sessionFile);
+			const older = manager.getEntry("older");
+			expect(older && isColdEntry(older)).toBe(coldStore);
+			const materializations = manager.coldStoreStats().materializations;
+			const context = manager.buildSessionContext();
+			expect(context.messages.filter(message => message.role === "user").map(message => message.content)).toEqual([
+				"kept",
+			]);
+			expect(context.messages.at(-1)).toMatchObject({ role: "assistant", content: [{ type: "text", text: "ok" }] });
+			expect(manager.coldStoreStats().materializations).toBe(materializations);
+			expect(older).toMatchObject({ type: "message", message: { content: "older ".repeat(200) } });
+			const pad = manager.getEntry("pad");
+			expect(pad?.type === "custom" && typeof pad.data === "string" && pad.data.length).toBe(9 * MiB);
+			if (recovery === "restoration") {
+				// A real byte-changing rewrite must extend the streamed snapshot's lineage, or retry refuses it.
+				expect(archiveNotices(manager)).toMatchObject([{ reason: "archive-recovery", archiveFile }]);
+				await manager.setSessionName("large recovered session", "user");
+				await manager.rewriteEntries();
+				await manager.close();
+				await fs.rmdir(conflict);
+				expect(await restoreArchivedSession(archiveFile, root)).toMatchObject({
+					sessionPath: sessionFile,
+					artifactsRestored: true,
+					notRestored: [],
+				});
+				expect(await Bun.file(conflict).text()).toBe("LARGE-RESTORE-ARTIFACT\n");
+				expect(await Bun.file(archiveFile).exists()).toBe(false);
+				expect(await Bun.file(pendingPath()).exists()).toBe(false);
+			} else {
+				expect(archiveNotices(manager)).toEqual([]);
+			}
+		} finally {
+			spool.restore();
+			lookup?.mockRestore();
+			access?.mockRestore();
+			warnings.mockRestore();
+			await (manager ?? previous)?.close();
+		}
+	},
+);
+
+test.each(["read failure", "raced read"] as const)(
+	"a recovered cold load closes every partial store after %s and preserves the recovery error",
+	async kind => {
+		await writeLargeCompactedSession();
+		const failure = Object.assign(new Error("recovery directory unavailable"), { code: "EACCES" });
+		const lookup = spyOn(sessionArchive, "archiveForSessionRestore").mockRejectedValue(failure);
+		const warnings = spyOn(logger, "warn").mockImplementation(() => {});
+		const storage = new FileSessionStorage();
+		const spool = watchColdSpooling(storage, offset => {
+			if (offset < MiB) return;
+			if (kind === "raced read") throw new SessionReadConflictError(sessionFile);
+			throw Object.assign(new Error("live read denied"), { code: "EACCES", path: sessionFile });
+		});
+		let manager: SessionManager | undefined;
+		try {
+			const opening = SessionManager.open(sessionFile, undefined, storage, { suppressBreadcrumb: true }).then(
+				opened => {
+					manager = opened;
+					return opened;
+				},
+			);
+			await expect(opening).rejects.toMatchObject({
+				cause: failure,
+				message: expect.stringContaining(archiveRestoreCommand(archiveFile)),
+			});
+			expect(spool.spooledBeforeEof()).toBeGreaterThan(0);
+			expect(spool.stores.every(store => !store.writable)).toBe(true);
+		} finally {
+			spool.restore();
+			lookup.mockRestore();
+			warnings.mockRestore();
+			await manager?.close();
+		}
+	},
+);
+
+test.each(["empty", "malformed", "header-only"] as const)(
+	"a live recovery reloads a file replaced after its workspace probe with %s content",
+	async state => {
+		const header = (await Bun.file(sessionFile).text()).split("\n")[0]!;
+		const replacement =
+			state === "empty" ? "" : state === "malformed" ? '{"type":"message","id":"bad"}\n' : `${header}\n`;
+		const failure = Object.assign(new Error("recovery lookup denied"), { code: "EACCES" });
+		const lookup = spyOn(sessionArchive, "archiveForSessionRestore").mockRejectedValue(failure);
+		const warnings = spyOn(logger, "warn").mockImplementation(() => {});
+		const storage = new FileSessionStorage();
+		const ensure = storage.ensureDirSync.bind(storage);
+		let replaced = false;
+		const workspace = spyOn(storage, "ensureDirSync").mockImplementation(directory => {
+			ensure(directory);
+			// Construction follows the header/cwd probe, before adoption reads the transcript.
+			if (!replaced && directory === path.dirname(sessionFile)) {
+				replaced = true;
+				fsSync.writeFileSync(sessionFile, replacement);
+			}
+		});
+		let manager: SessionManager | undefined;
+		try {
+			const opening = SessionManager.open(sessionFile, path.dirname(sessionFile), storage, {
+				suppressBreadcrumb: true,
+			});
+			if (state === "header-only") {
+				manager = await opening;
+				expect(manager.getSessionId()).toBe(SESSION_ID);
+				expect(manager.getEntries()).toEqual([]);
+				expect(manager.getSessionFile()).toBe(sessionFile);
+			} else {
+				await expect(opening).rejects.toMatchObject({
+					cause: failure,
+					message: expect.stringContaining(archiveRestoreCommand(archiveFile)),
+				});
+			}
+			expect(replaced).toBe(true);
+			expect(await Bun.file(sessionFile).text()).toBe(replacement);
+		} finally {
+			workspace.mockRestore();
+			lookup.mockRestore();
+			warnings.mockRestore();
+			await manager?.close();
+		}
+	},
+);
 
 test("stale-only GC keeps moved recovery sources and removes an unrelated expired replica", async () => {
 	const agentDir = path.join(root, "agent");
