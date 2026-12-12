@@ -1529,7 +1529,8 @@ interface SettingsNoticeDetails {
 	values: HeldSettingRecord[];
 	/**
 	 * Tools it gives as disabled that no notice before it on its branch did; in a notice that the change is no longer
-	 * held, tools a notice before it gave so that are gone now: the prompt does not list them, no request declares them.
+	 * held, tools a notice before it gave so that remain unavailable, with calls refused even if requests retain their
+	 * cached declarations.
 	 */
 	disabledTools: string[];
 	/** Tools a notice before it on its branch gave as disabled that run again. */
@@ -7778,7 +7779,7 @@ export class SessionTools {
 	 * change whose time has not come, sends that change from its first request ({@link RestoredTranscript.unkeptHold}):
 	 * its first notice says so whether or not anything else is contradicted, names each tool they gave as available
 	 * after the rebuild that is enabled as available now, and each they gave as disabled, listed until the rebuild,
-	 * that is not enabled as gone now: this process's own build does not list it, and its requests do not declare it.
+	 * that is not enabled as unavailable with calls refused, even if its declaration remains cached.
 	 */
 	#releasedSettingsNotice(earlier: EarlierNoticesTold): CustomMessage<SettingsNoticeDetails> | undefined {
 		const { newest } = earlier;
