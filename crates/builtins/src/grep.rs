@@ -4939,13 +4939,16 @@ mod tests {
 	/// `-o -w`, in both locales. Without `-z` the same bytes are lines that a
 	/// newline ends. Each expectation is GNU grep 3.11's measured answer;
 	/// every row that differs is reported.
+	/// Failure mode: `.` stopped at a newline under `-z`, so
+	/// `printf 'a\nb\0' | grep -zc 'a.b'` counted 0 and `grep -azcw 'a.b'`
+	/// missed the matching invalid record `a\nb\377`.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn a_newline_inside_a_nul_record_is_read_as_gnu() {
 		const RECORD: &[u8] = b"a\nb\0";
 		const DASHED: &[u8] = b"a\n-b\0";
 		const INVALID: &[u8] = b"\xff a\nb\0";
 		const INVALID_DASHED: &[u8] = b"\xff a\n-b\0";
-		const REPORTED: &[u8] = b"a\nb\xff\0";
+		const INVALID_AFTER: &[u8] = b"a\nb\xff\0";
 		let mut wrong = Vec::new();
 		for (locale, args, stdin, (code, out)) in [
 			// The primary matcher with no word edge, in both locales, and on a
@@ -4953,9 +4956,10 @@ mod tests {
 			("C", &["-zc", "a.b"][..], RECORD, (0, &b"1\n"[..])),
 			("C.UTF-8", &["-zc", "a.b"], RECORD, (0, b"1\n")),
 			("C.UTF-8", &["-azc", "a.b"], INVALID, (0, b"1\n")),
-			// The reported record: `ByteWords` in C.UTF-8, the primary matcher in C.
-			("C.UTF-8", &["-azcw", "a.b"], REPORTED, (0, b"1\n")),
-			("C", &["-azcw", "a.b"], REPORTED, (0, b"1\n")),
+			// An invalid byte right after the word: `ByteWords` in C.UTF-8,
+			// the primary matcher in C.
+			("C.UTF-8", &["-azcw", "a.b"], INVALID_AFTER, (0, b"1\n")),
+			("C", &["-azcw", "a.b"], INVALID_AFTER, (0, b"1\n")),
 			// `ByteWords`, each word edge.
 			("C.UTF-8", &["-azc", r"\<a.b"], INVALID, (0, b"1\n")),
 			("C.UTF-8", &["-azc", r"a.b\>"], INVALID, (0, b"1\n")),
@@ -4983,8 +4987,8 @@ mod tests {
 			("C.UTF-8", &["-zowE", "a|a.b"], RECORD, (0, b"a\nb\0")),
 			("C", &["-zo", r"a.b\|a"], RECORD, (0, b"a\nb\0")),
 			// Without `-z`: `ByteWords`, the primary matcher and `LongestWord`.
-			("C.UTF-8", &["-acw", "a.b"], REPORTED, (1, b"0\n")),
-			("C", &["-acw", "a.b"], REPORTED, (1, b"0\n")),
+			("C.UTF-8", &["-acw", "a.b"], INVALID_AFTER, (1, b"0\n")),
+			("C", &["-acw", "a.b"], INVALID_AFTER, (1, b"0\n")),
 			("C.UTF-8", &["-ac", r"\<a.b"], RECORD, (1, b"0\n")),
 			("C.UTF-8", &["-aow", r"a\|a.b"], RECORD, (0, b"a\n")),
 		] {
