@@ -134,10 +134,8 @@ export interface SessionStorageBackend {
 	 * also once `byteLength` bytes have come: the storage checks a guarded
 	 * rewrite's commit guard again at that end, and fails the stream when the
 	 * guard no longer passes. A stream that fails or yields a different byte
-	 * count replaces nothing.
-	 * Optional: without it the storage reads the spooled body back whole and
-	 * calls {@link writeFull}, and a full rewrite whose spool cannot be used
-	 * fails.
+	 * count replaces nothing. Optional: without it the storage passes one
+	 * string to {@link writeFull} and keeps no spool for a rewrite.
 	 */
 	writeFullStream?(
 		path: string,
