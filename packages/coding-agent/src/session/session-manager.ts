@@ -322,6 +322,84 @@ const sessionMoveOffs = new Map<string, { to: string; copied: Promise<void> }>()
 /** How long a subagent transcript whose parent's lease is lost waits for the parent to go on in a sibling. */
 const PARENT_MOVE_WAIT_MS = 1000;
 
+/**
+ * This process is still copying a session's artifacts into a file's directory (a move, a branch or a fork) past the
+ * wait of {@link awaitSessionArtifactsCopied}: the directory holds only part of them, so read it again later.
+ */
+export class SessionArtifactsPendingError extends Error {
+	constructor(sessionFile: string) {
+		super(`The artifacts of ${sessionFile} are still being copied in from another session; try again.`);
+		this.name = "SessionArtifactsPendingError";
+	}
+}
+
+/**
+ * The running copies of a session's artifacts into another session's directory ({@link copySessionArtifacts}: a move
+ * to a sibling, a branch or a fork), by the resolved session file each copies into. An entry stays until its copy
+ * settles, whatever the manager that started it does meanwhile (moves again, switches away, closes), and another copy
+ * into the same file replaces it with an entry that settles once both have.
+ */
+const pendingArtifactCopies = new Map<string, Promise<void>>();
+
+/** Records `copied`, a copy into the artifacts of `sessionFile`, in {@link pendingArtifactCopies}; returns it. */
+function trackArtifactCopy(sessionFile: string, copied: Promise<void>): Promise<void> {
+	const key = path.resolve(sessionFile);
+	const earlier = pendingArtifactCopies.get(key);
+	const pending = earlier ? Promise.all([earlier, copied]).then(() => undefined) : copied;
+	pendingArtifactCopies.set(key, pending);
+	const drop = () => {
+		if (pendingArtifactCopies.get(key) === pending) pendingArtifactCopies.delete(key);
+	};
+	pending.then(drop, drop);
+	return copied;
+}
+
+/**
+ * Holds readers of the artifacts of `sessionFile` from now, before a fork writes that file. `done` adopts the copy
+ * passed to `settle`; settling without a copy releases the reservation after a failed write.
+ */
+function reserveArtifactCopy(sessionFile: string): {
+	sessionFile: string;
+	done: Promise<void>;
+	settle: (copied?: Promise<void>) => void;
+} {
+	const reserved = Promise.withResolvers<void>();
+	trackArtifactCopy(sessionFile, reserved.promise);
+	return { sessionFile, done: reserved.promise, settle: copied => reserved.resolve(copied) };
+}
+
+/**
+ * Waits until the artifacts directory of `sessionFile` holds what a copy into it brings there, when this process is
+ * still copying a session's artifacts into it ({@link pendingArtifactCopies}); at once otherwise. A move copies in
+ * the background, keeping a large directory off the turn loop, and a fork's file is written before its copy runs,
+ * so a reader that lists the directory (subagent transcripts, tool artifacts) waits here first. It waits as long as a
+ * subagent waits for its parent's move ({@link PARENT_MOVE_WAIT_MS}), for every copy into the file that starts
+ * meanwhile too, and throws {@link SessionArtifactsPendingError} past that, so the reader fails and can retry instead
+ * of reading part of the directory. False, and no more waiting, once `shouldContinue` says no.
+ */
+export async function awaitSessionArtifactsCopied(
+	sessionFile: string,
+	shouldContinue: () => boolean = () => true,
+): Promise<boolean> {
+	const key = path.resolve(sessionFile);
+	const deadline = performance.now() + PARENT_MOVE_WAIT_MS;
+	// A copy into the same file that starts while this waits replaces the entry: wait for that one too, by the
+	// same deadline.
+	for (let copied = pendingArtifactCopies.get(key); copied; copied = pendingArtifactCopies.get(key)) {
+		let done = false;
+		const settled = copied.then(() => {
+			done = true;
+		});
+		while (!done) {
+			if (!shouldContinue()) return false;
+			const left = deadline - performance.now();
+			if (left <= 0) throw new SessionArtifactsPendingError(sessionFile);
+			await Promise.race([settled, Bun.sleep(Math.min(20, left))]);
+		}
+	}
+	return true;
+}
+
 /** How long an `OMP_SESSION_EXCLUSIVE=1` stop waits to learn who holds the session before it ends the process without naming them. */
 const EXCLUSIVE_STOP_HOLDER_LOOKUP_MS = 2000;
 
@@ -374,12 +452,24 @@ function artifactsDirectoryFor(sessionFile: string | undefined): string | null {
  * in it are copied through `storage`, which holds them as rows under
  * `session.storage: sql` (under file storage the directory copy already
  * placed them, and the storage pass finds nothing left to do). Failures are
- * logged, never thrown.
+ * logged, never thrown. A reader of the destination's artifacts waits for the
+ * copy while it runs ({@link awaitSessionArtifactsCopied}).
  */
-export async function copySessionArtifacts(
+export function copySessionArtifacts(
 	sourceSessionFile: string,
 	destinationSessionFile: string,
 	storage: SessionStorage = defaultSessionStorage(),
+): Promise<void> {
+	return trackArtifactCopy(
+		destinationSessionFile,
+		copyArtifactsInto(sourceSessionFile, destinationSessionFile, storage),
+	);
+}
+
+async function copyArtifactsInto(
+	sourceSessionFile: string,
+	destinationSessionFile: string,
+	storage: SessionStorage,
 ): Promise<void> {
 	// Artifacts sit beside the journal's real name: a session reached through a
 	// symlink keeps them next to the link's target, not next to the link.
@@ -6469,11 +6559,14 @@ export class SessionManager {
 	/**
 	 * Fork the current session into a new file with the same entries. With `subagentTree`, the spend of the
 	 * session's subagent tree, the fork records what the copy already holds as its {@link SessionHeader.forkBaseline}.
-	 * @returns the old and new session file paths, or undefined when not persisting.
+	 * With `copyArtifacts`, the old session's artifacts are copied into the new one's once its file is written; a
+	 * reader of them waits from before the write until the copy ends.
+	 * @returns the old and new session file paths, and that copy (`artifactsCopied`), or undefined when not persisting.
 	 */
 	async fork(
 		subagentTree?: SubagentTreeSpend,
-	): Promise<{ oldSessionFile: string; newSessionFile: string } | undefined> {
+		options?: { copyArtifacts?: boolean },
+	): Promise<{ oldSessionFile: string; newSessionFile: string; artifactsCopied?: Promise<void> } | undefined> {
 		if (!this.#persist || !this.#sessionFile) return undefined;
 
 		await this.#drainAndCloseWriter();
@@ -6526,9 +6619,25 @@ export class SessionManager {
 		this.#artifactManagerLocalRoot = null;
 		this.#rememberBreadcrumb(this.#cwd, this.#sessionFile);
 
-		await this.#rewriteAtomically();
+		const reservedCopy = options?.copyArtifacts ? reserveArtifactCopy(this.#sessionFile) : undefined;
+		if (reservedCopy) this.#pendingArtifactCopy = reservedCopy;
+		try {
+			await this.#rewriteAtomically();
+		} catch (error) {
+			reservedCopy?.settle();
+			if (reservedCopy && this.#pendingArtifactCopy === reservedCopy) {
+				this.#pendingArtifactCopy = undefined;
+				this.#artifactManager = null;
+				this.#artifactManagerLocalRoot = null;
+			}
+			throw error;
+		}
+		if (reservedCopy) {
+			reservedCopy.settle(copySessionArtifacts(oldSessionFile, this.#sessionFile, this.#storage));
+		}
+		const artifactsCopied = reservedCopy?.done;
 		this.#notifySessionFileChanged(oldSessionFile);
-		return { oldSessionFile, newSessionFile: this.#sessionFile };
+		return { oldSessionFile, newSessionFile: this.#sessionFile, artifactsCopied };
 	}
 
 	/**
@@ -9748,12 +9857,17 @@ export class SessionManager {
 			SessionManager.#repairForkedInterruptedTail(history, manager.#index.pathTo());
 			for (const entry of history.slice(repairedFrom)) manager.#index.insert(entry);
 		}
+		// A reader of the fork's artifacts waits from before its file is written until they are copied in.
+		const reservedCopy = options?.copyArtifacts !== false ? reserveArtifactCopy(manager.#sessionFile!) : undefined;
 		try {
 			await manager.#writeNewSessionFile();
-			if (options?.copyArtifacts !== false) {
-				await copySessionArtifacts(sourcePath, manager.#sessionFile!, storage);
+			if (reservedCopy) {
+				const copied = copySessionArtifacts(sourcePath, manager.#sessionFile!, storage);
+				reservedCopy.settle(copied);
+				await copied;
 			}
 		} catch (error) {
+			reservedCopy?.settle();
 			// No caller gets the fork to close, so the store its load opened closes now, not at a collection.
 			manager.#releaseColdStore();
 			throw error;

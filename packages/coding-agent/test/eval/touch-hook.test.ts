@@ -330,7 +330,17 @@ console.log(await touchHookDir());`,
 			],
 			{
 				cwd: import.meta.dir,
-				env: { ...process.env, BUN_OPTIONS: "", OMP_HOOK_TEST_ROOT: temp.path(), XDG_CACHE_HOME: xdg },
+				// The test preload's config root would replace `~/<PI_CONFIG_DIR>`, so `setAgentDir` below would
+				// not name the default agent dir, which alone takes the XDG cache.
+				env: {
+					...process.env,
+					OMP_CONFIG_ROOT: undefined,
+					OMP_DOWNLOAD_ROOT: undefined,
+					PI_CODING_AGENT_DIR: undefined,
+					BUN_OPTIONS: "",
+					OMP_HOOK_TEST_ROOT: temp.path(),
+					XDG_CACHE_HOME: xdg,
+				},
 				stdout: "pipe",
 				stderr: "pipe",
 			},

@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import * as ai from "@oh-my-pi/pi-ai";
-import type { Context, Message, OneshotRetryInfo, OneshotRetryOptions } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Context, Message, OneshotRetryInfo, OneshotRetryOptions } from "@oh-my-pi/pi-ai";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { CompactionMethod } from "@oh-my-pi/pi-coding-agent/session/compaction-methods";
 import { cfgCompaction } from "@oh-my-pi/pi-coding-agent/session/context-settings";
@@ -10,6 +11,19 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { createTestRegistry, createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { assistantMsg, userMsg } from "./utilities";
+
+/** `message` as a side stream delivers it: its `error` event for a failed request, else its `done` event. */
+function streamOf(message: AssistantMessage): AssistantMessageEventStream {
+	const stream = new AssistantMessageEventStream();
+	queueMicrotask(() =>
+		stream.push(
+			message.stopReason === "error"
+				? { type: "error", reason: "error", error: message }
+				: { type: "done", reason: "stop", message },
+		),
+	);
+	return stream;
+}
 
 const UNRENDERABLE = "\u{378}".repeat(100);
 const QWEN = "alibaba/qwen3-coder-480b-a35b-instruct";
@@ -48,6 +62,8 @@ function createHarness({ provider, id, seed, methodOrder = ["snapcompact", "soft
 			modelRoles: { vision: `aimlapi/${AIML_CLAUDE}` },
 			...settings,
 		},
+		// Soft summaries go out on the session's side stream; read `streamSimple` per request so a test can stub it.
+		config: { sideStreamFn: (streamModel, context, options) => ai.streamSimple(streamModel, context, options) },
 	});
 	const firstKeptEntryId = sessionManager.getBranch()[0].id;
 	const compact = vi.spyOn(compactionModule, "compact").mockResolvedValue({
@@ -93,12 +109,14 @@ function createHarness({ provider, id, seed, methodOrder = ["snapcompact", "soft
 		const requests: string[] = [];
 		const policies: unknown[] = [];
 		const retries: OneshotRetryInfo[] = [];
-		vi.spyOn(ai, "completeSimple").mockImplementation(async model => {
+		vi.spyOn(ai, "streamSimple").mockImplementation(model => {
 			requests.push(`${model.provider}/${model.id}`);
 			const errorMessage = failureFor(requests.length);
-			return errorMessage === undefined
-				? assistantMsg("soft summary")
-				: { ...assistantMsg(""), stopReason: "error" as const, errorMessage };
+			return streamOf(
+				errorMessage === undefined
+					? assistantMsg("soft summary")
+					: { ...assistantMsg(""), stopReason: "error" as const, errorMessage },
+			);
 		});
 		compact.mockImplementation(async (preparation, model, _apiKey, _instructions, _signal, options) => {
 			const complete = options?.completeImpl;

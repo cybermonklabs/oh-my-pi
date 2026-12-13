@@ -22,6 +22,7 @@ import { writeArchive } from "@oh-my-pi/pi-utils/ar";
 import { JSONL_SUFFIX } from "../advisor/transcript-names";
 import { LOCAL_ROOT_DIR } from "../session/artifacts-dir-entries";
 import { readSessionHeaderId, transcriptByteChunks } from "../session/session-loader";
+import { awaitSessionArtifactsCopied } from "../session/session-manager";
 import { collectSubSessions, isSubSessionTranscriptName } from "../session/sub-sessions";
 import {
 	defaultSessionStorage,
@@ -152,6 +153,8 @@ export async function createReportBundle(options: ReportBundleOptions): Promise<
 	if (options.sessionFile) {
 		const storage = options.storage ?? defaultSessionStorage();
 		await storage.refresh?.();
+		// A session this process just moved here copies its subtree in the background: bundle it once it is whole.
+		await awaitSessionArtifactsCopied(options.sessionFile);
 		const sessionContent = await readTranscript(storage, options.sessionFile);
 		if (sessionContent !== undefined) {
 			data["session.jsonl"] = sessionContent;

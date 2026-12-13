@@ -3258,7 +3258,9 @@ export class TurnRecovery {
 							return health.accounts.every(
 								account =>
 									account.state === "healthy" || (account.resetsAt !== undefined && account.resetsAt <= now),
-							);
+							)
+								? true
+								: "spent";
 						}
 						if (health.state === "depleted") return "reserve";
 						if (health.state !== "reserve") return true;
@@ -4010,7 +4012,7 @@ export class TurnRecovery {
 					admits &&
 					(async (candidate, candidateSignal) => {
 						const admitted = await admits(candidate, candidateSignal);
-						if (admitted === false) this.#usageReserveApproval = undefined;
+						if (admitted === false || admitted === "spent") this.#usageReserveApproval = undefined;
 						return admitted;
 					}),
 				signal: controller.signal,

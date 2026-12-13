@@ -9,6 +9,7 @@ import { resolveExplicitModelRole } from "../config/model-resolver";
 import { assistantTurnProducedOutput, usageContextTokens } from "../session/messages";
 import { modelRoleOf } from "../session/session-entries";
 import { readSessionHeaderId, visitEntriesFromFileStream } from "../session/session-loader";
+import { awaitSessionArtifactsCopied } from "../session/session-manager";
 import {
 	defaultSessionStorage,
 	FileSessionStorage,
@@ -587,6 +588,10 @@ export async function scanPersistedSubagents(
 	if (!shouldContinue()) return;
 	const storage = options.storage ?? defaultSessionStorage();
 	await storage.refresh?.();
+	// A session this process moved onto `sessionFile` (a reopened journal another manager here still holds goes on in
+	// a sibling) copies its subagent transcripts into the sibling's artifacts in the background: list them once there.
+	// A copy still running past the wait throws, so the caller's roster stays retryable instead of caching a part.
+	if (!(await awaitSessionArtifactsCopied(sessionFile, shouldContinue))) return;
 	// The main transcript can be large: read it once, and only for a transcript the registry does not hold yet.
 	let vibeOwnedIds: Promise<Set<string>> | undefined;
 	const vibeOwned = () => (vibeOwnedIds ??= readPersistedVibeChildIds(sessionFile, shouldContinue, storage));
