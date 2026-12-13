@@ -88,6 +88,9 @@
 
 ### Fixed
 
+- Hindsight `last-turn` and `append` retains no longer send a message again after a recovery drops a failed turn and copies the messages saved after it: each copied message reaches the bank once, also after a resume or `/memory enqueue`
+- Hindsight `append` retention stops after a 409 instead of retrying replacements indefinitely in one run; the next retain retries the replacement
+- Hindsight `append` action turns include at most the first 100 characters of a bash command, matching other action targets
 - Shared Chromium now stops shortly after its last browser consumer releases it, including failed attaches and cancelled opens, without closing browsers still held by another client.
 - Fixed the browser extension opening multiple connections at startup and reconnecting after saving its browser id, which could make newly opened tabs disappear
 - Fixed tabs missing or remaining listed after an extension reconnect, stale hellos replacing newer tab lists, and interrupted attaches remaining hidden or unattached

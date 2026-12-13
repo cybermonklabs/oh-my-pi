@@ -1150,6 +1150,25 @@ export async function holdAndStop(
 	return { request: heldRequest(held), file };
 }
 
+/** A failed assistant turn stored on `omp`'s branch: an empty reply that stopped at the length limit. Its entry id. */
+export function failedTurn(omp: Process): string {
+	omp.sessionManager.appendMessage(assistantMessage([{ type: "text", text: "" }], "length"));
+	const entryId = omp.sessionManager.getLeafId();
+	if (!entryId) throw new Error("the failed turn made no entry");
+	return entryId;
+}
+
+/**
+ * A recovery's durable drop of the stored turn `entryId`, which is not the branch's last entry: the
+ * branch moves back past it and takes a copy of each row it held after it (`discardEntryDurably`).
+ */
+export async function dropTurn(omp: Process, entryId: string): Promise<void> {
+	const branch = omp.sessionManager.getBranch();
+	const at = branch.findIndex(entry => entry.id === entryId);
+	if (at === -1) throw new Error(`the branch holds no entry ${entryId}`);
+	await omp.sessionManager.discardEntryDurably(entryId, branch.slice(at + 1));
+}
+
 /** Another session in `dir`, with one answered turn, written and closed. Its own bank keeps it out of the test's. */
 export async function otherSession(dir: TempDir, config: Partial<HindsightConfig> = {}): Promise<string> {
 	const other = new Process(newSession(dir), new FakeBank(), config);

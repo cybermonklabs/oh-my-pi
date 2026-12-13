@@ -13,15 +13,22 @@
  * the next retain sends it again, the same request, under its own operation id.
  *
  * A replace is built from the claims, never from the entries: the joined parts of every earlier
- * claim of the document that the bank did not refuse, followed by its own. Every field that a
- * reader matches on or makes an id from is a number, a boolean or a list of UTF-16 code units.
+ * claim of the document that the bank did not refuse, each once, followed by its own. A recovery's
+ * copy of a claim counts as the original. Every field that a reader matches on or makes an id from
+ * is a number, a boolean or a list of UTF-16 code units.
  */
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { SessionEntry } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 import type { RetainEntity, UpdateMode } from "./client";
 import { codesMatch, fromCodes, isCodes, isFiniteNumber, isStrings, joinParts, retainedPosition } from "./retain-entry";
-import { type AppendEntryRecord, type AppendExtractOptions, extractAppendRecords, isUserTurn } from "./transcript";
+import {
+	type AppendEntryRecord,
+	type AppendExtractOptions,
+	EntryOrigins,
+	extractAppendRecords,
+	isUserTurn,
+} from "./transcript";
 
 export const HINDSIGHT_APPEND_ENTRY_TYPE = "hindsight_append";
 
@@ -223,17 +230,25 @@ function refusedOperations(entries: readonly SessionEntry[], scope: string, docu
 	return refused;
 }
 
-/** The claims of `documentId` before index `before`, in file order. */
 function documentClaims(
 	entries: readonly SessionEntry[],
 	scope: string,
 	documentId: string,
 	before: number,
 ): HindsightAppendPendingEntryData[] {
+	const own: SessionEntry | undefined = entries[before];
+	const ownOrigin = own && (own.copyOf ?? own.id);
+	const counted = new Set<string>();
 	const claims: HindsightAppendPendingEntryData[] = [];
 	for (let index = 0; index < before; index++) {
-		const claim = appendClaimOf(entries[index], scope);
-		if (claim && codesMatch(claim.documentCodes, documentId)) claims.push(claim);
+		const entry = entries[index];
+		const claim = appendClaimOf(entry, scope);
+		if (!claim || !codesMatch(claim.documentCodes, documentId)) continue;
+		const origin = entry.copyOf ?? entry.id;
+		if (origin === ownOrigin) break;
+		if (counted.has(origin)) continue;
+		counted.add(origin);
+		claims.push(claim);
 	}
 	return claims;
 }
@@ -360,7 +375,9 @@ export function appendDocumentEntities(
  * The entries the next append retain to `scope` sends: each one after the position. Without a
  * position, the last `everyNTurns` user turns, or the whole session when it holds no more user
  * turns than that, as `last-turn`'s first window; only those entries are read. `retainOverlapTurns`
- * does not apply: a window holds only what no claim of the document holds.
+ * does not apply: a window holds only what no claim of the document holds. A message that a
+ * recovery copied counts once, at its first entry in the file ({@link EntryOrigins}), and a copy is
+ * no user turn of its own.
  */
 export function nextAppendWindow(
 	entries: readonly SessionEntry[],
@@ -368,19 +385,20 @@ export function nextAppendWindow(
 	everyNTurns: number,
 	options: AppendExtractOptions,
 ): AppendEntryRecord[] {
-	const position = retainedPosition(entries, scope);
-	if (position.index !== -1 || position.start) return extractAppendRecords(entries, position.index + 1, options);
+	const origins = new EntryOrigins(entries);
+	const position = retainedPosition(entries, scope, origins);
+	if (position.index !== -1 || position.start) return extractAppendRecords(origins, position.index + 1, options);
 	// No turn to send for a count that is not positive, `NaN` included.
 	if (!(everyNTurns > 0)) return [];
 	let start = entries.length;
 	let seen = 0;
 	for (let index = entries.length - 1; index >= 0; index--) {
-		if (!isUserTurn(entries[index])) continue;
+		if (origins.isRepeat(index) || !isUserTurn(entries[index])) continue;
 		// A user turn before the last `everyNTurns`: the window starts at the oldest of those. Tool
 		// results are still read from the session's start, as a whole-session read reads them.
-		if (seen >= everyNTurns) return extractAppendRecords(entries, start, options, 0);
+		if (seen >= everyNTurns) return extractAppendRecords(origins, start, options, 0);
 		seen++;
 		start = index;
 	}
-	return extractAppendRecords(entries, 0, options);
+	return extractAppendRecords(origins, 0, options);
 }
