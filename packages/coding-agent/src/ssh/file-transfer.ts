@@ -8,6 +8,7 @@
  */
 import { type ShellFsDirEntry, ShellFsFileType } from "@oh-my-pi/pi-natives";
 import { ConcatSink, ptree } from "@oh-my-pi/pi-utils";
+import { abortableSource } from "@oh-my-pi/pi-utils/abortable";
 import { buildRemoteCommand, ensureConnection, ensureHostInfo, type SSHConnectionTarget } from "./connection-manager";
 import { quotePosixArgument } from "../utils/shell-quote";
 import { wrapInPosixShell } from "./utils";
@@ -244,12 +245,11 @@ export async function listRemoteDir(
 		`cd ${quotePosixArgument(remotePath)} && ` +
 		`LC_ALL=C find . ! -name . -prune -exec ${shell} -c ${quotePosixArgument(classify)} ${shell} {} +`;
 	const args = await buildRemoteCommand(target, wrapInPosixShell(shell, command));
-	using child = ptree.spawn(["ssh", ...args], {
-		signal: ptree.combineSignals(opts.signal, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS),
-	});
+	const signal = ptree.combineSignals(opts.signal, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+	using child = ptree.spawn(["ssh", ...args], { signal });
 	const buffer = new ConcatSink();
 	let size = 0;
-	for await (const chunk of child.proc.stdout) {
+	for await (const chunk of abortableSource(child.proc.stdout, signal)) {
 		size += chunk.length;
 		if (size > DIRECTORY_MAX_BYTES) {
 			throw new Error("ssh://: directory listing exceeds the 1 MiB limit; use a narrower directory scope");

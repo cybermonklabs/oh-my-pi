@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Cancelling an `ssh://` directory listing now stops it at once, even while a background process on the remote keeps its output open
+
 ## [18.18.6] - 2026-11-09
 
 ### Added
