@@ -3497,7 +3497,10 @@ export class TurnRecovery {
 	/** Ends a retry saga whose continued run the route hook stopped before any request (`model_cooldown`). */
 	async endRetryOnRouteStop(stop: AgentRouteStop): Promise<void> {
 		if (this.#retryAttempt === 0) return;
-		await this.#closeRetrySaga({ success: false, attempt: this.#retryAttempt, finalError: stop.reason }, {});
+		await this.#closeRetrySaga(
+			{ success: false, attempt: this.#retryAttempt, finalError: stop.reason, resetAtMs: stop.retryAtMs },
+			{},
+		);
 	}
 
 	/**

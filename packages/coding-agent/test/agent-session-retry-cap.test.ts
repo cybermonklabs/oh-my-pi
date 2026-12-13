@@ -70,6 +70,21 @@ const CYBER_POLICY_FAILURE: MockResponse = {
 };
 const MODEL_DENIAL =
 	"Codex error event: The 'gpt-5.6-sol' model is not supported when using Codex with a ChatGPT account. (code=model_not_found)";
+const GEMINI_QUOTA_ERROR = `Google API error (429): ${JSON.stringify({
+	error: {
+		code: 429,
+		status: "RESOURCE_EXHAUSTED",
+		message: "Resets in 2s.",
+		details: [
+			{
+				"@type": "type.googleapis.com/google.rpc.ErrorInfo",
+				reason: "RATE_LIMIT_EXCEEDED",
+				domain: "generativelanguage.googleapis.com",
+				metadata: { quotaResetDelay: "30m" },
+			},
+		],
+	},
+})}`;
 
 /** Retry knobs shared by the delay-cap cases. */
 const CAP = { "retry.baseDelayMs": 5, "retry.maxDelayMs": 100 };
@@ -667,24 +682,9 @@ describe("AgentSession retry delay cap", () => {
 		},
 	])("Gemini quota $name", async ({ maxDelayMs, outcome }) => {
 		authStorage.keys.setRuntime("openai", "openai-test-key");
-		const quotaError = `Google API error (429): ${JSON.stringify({
-			error: {
-				code: 429,
-				status: "RESOURCE_EXHAUSTED",
-				message: "Resets in 2s.",
-				details: [
-					{
-						"@type": "type.googleapis.com/google.rpc.ErrorInfo",
-						reason: "RATE_LIMIT_EXCEEDED",
-						domain: "generativelanguage.googleapis.com",
-						metadata: { quotaResetDelay: "30m" },
-					},
-				],
-			},
-		})}`;
 		const { session, requested, times, events } = await run({
 			model: GEMINI,
-			replies: [{ throw: quotaError }, { content: ["Recovered"] }],
+			replies: [{ throw: GEMINI_QUOTA_ERROR }, { content: ["Recovered"] }],
 			settings: {
 				"retry.maxDelayMs": maxDelayMs,
 				"retry.maxRetries": 1,
@@ -701,7 +701,7 @@ describe("AgentSession retry delay cap", () => {
 			expect(events("auto_retry_end")).toEqual([
 				expect.objectContaining({
 					success: false,
-					finalError: `Provider requested 1800000ms wait, exceeds retry.maxDelayMs (${maxDelayMs}ms). Original error: ${quotaError}`,
+					finalError: `Provider requested 1800000ms wait, exceeds retry.maxDelayMs (${maxDelayMs}ms). Original error: ${GEMINI_QUOTA_ERROR}`,
 				}),
 			]);
 			return;
@@ -713,6 +713,31 @@ describe("AgentSession retry delay cap", () => {
 		if (outcome !== "fallback") expect(times[1] - times[0]).toBeGreaterThanOrEqual(1_800_000);
 		expect(events("auto_retry_end")).toEqual([expect.objectContaining({ success: true })]);
 		expect(lastAssistant(session).content).toContainEqual({ type: "text", text: "Recovered" });
+	});
+
+	it("gives auto_retry_end the cooldown's end when every route of the chain cools past retry.maxDelayMs", async () => {
+		authStorage.keys.setRuntime("openai", "openai-test-key");
+		const miniCoolsUntil = Date.now() + 3_600_000;
+		modelRegistry.suppressSelector(MINI, miniCoolsUntil);
+		// Gemini's 30-minute quota and Mini's hour both outlast the 25-minute bound, so the retry's run sends nothing.
+		const { session, requested, events } = await run({
+			model: GEMINI,
+			replies: [{ throw: GEMINI_QUOTA_ERROR }],
+			settings: {
+				"retry.maxDelayMs": 1_500_000,
+				"retry.maxRetries": 1,
+				"retry.modelFallback": true,
+				"retry.fallbackOn": "usage-limit",
+				"retry.fallbackChains": { [GEMINI]: [MINI] },
+			},
+		});
+
+		expect(requested).toEqual([GEMINI]);
+		const stop = session.lastRouteStop;
+		expect(stop).toMatchObject({ code: "model_cooldown", retryable: true, route: MINI, retryAtMs: miniCoolsUntil });
+		expect(events("auto_retry_end")).toEqual([
+			{ type: "auto_retry_end", success: false, attempt: 1, finalError: stop?.reason, resetAtMs: stop?.retryAtMs },
+		]);
 	});
 
 	it("continues a quota-blocked turn after sleep passes the wall deadline but not the uptime deadline", async () => {
