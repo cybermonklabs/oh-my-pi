@@ -3,6 +3,7 @@ import { collapseVariants, type EffortVariantFamily } from "../compat/collapse";
 import { Effort, THINKING_EFFORTS } from "../effort";
 import type { DevinCompat, FetchImpl, ModelCost, ModelSpec } from "../types";
 import { discoveryFetch } from "../utils";
+import { type DiscoveryKeySource, resolveDiscoveryApiKey } from "./key-source";
 import { DEVIN_DEFAULT_BASE_URL, devinDiscoveryMetadata } from "../wire/devin";
 import { decodeDevinUnaryMessage } from "../wire/devin-proto";
 import {
@@ -291,7 +292,7 @@ function devinDynamicFamilies(lanes: Iterable<DevinFamilyLane>): EffortVariantFa
 /**
  * Options for fetching dynamic Devin (Codeium Cascade) models from `GetCliModelConfigs`.
  */
-export interface DevinModelDiscoveryOptions {
+export interface DevinModelDiscoveryOptions extends DiscoveryKeySource {
 	/** Stored Devin credential; encoded into protobuf `Metadata.apiKey` by shape. */
 	apiKey?: string;
 	/** Optional Codeium API base URL override. */
@@ -325,14 +326,14 @@ export async function fetchDevinModels(
 	const timer = setTimeout(() => controller.abort(), timeoutMs);
 	const signal = options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal;
 
-	const request = create(GetCliModelConfigsRequestSchema, {
-		metadata: create(MetadataSchema, {
-			...devinDiscoveryMetadata(options.apiKey),
-			supportedModelDisplays: [...DEVIN_SUPPORTED_MODEL_DISPLAYS],
-		}),
-	});
 	let payload: Uint8Array;
 	try {
+		const request = create(GetCliModelConfigsRequestSchema, {
+			metadata: create(MetadataSchema, {
+				...devinDiscoveryMetadata(options.rereadApiKey ? await resolveDiscoveryApiKey(options) : options.apiKey),
+				supportedModelDisplays: [...DEVIN_SUPPORTED_MODEL_DISPLAYS],
+			}),
+		});
 		const response = await discoveryFetch(options.fetch)(requestUrl, {
 			method: "POST",
 			headers: {

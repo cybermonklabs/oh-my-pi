@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Model discovery can reread credentials for pagination, fallback requests and repeated refreshes instead of retaining an expired command key.
+
 ## [18.18.6] - 2026-11-09
 
 ### Fixed

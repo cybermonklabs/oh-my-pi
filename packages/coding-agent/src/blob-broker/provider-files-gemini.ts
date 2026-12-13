@@ -1,4 +1,5 @@
 import type { Model } from "@oh-my-pi/pi-ai";
+import type { ApiKeyReread } from "@oh-my-pi/pi-ai/utils/call-key";
 import type { ProviderFileClient, ProviderFileHandle, ProviderFileUploadRequest } from "./provider-file-types";
 import type { FetchImpl } from "./uploader-runtime";
 
@@ -82,6 +83,7 @@ export function createGeminiProviderFileClient(
 	model: Model,
 	credential: string,
 	fetchImpl: FetchImpl = globalThis.fetch,
+	rereadApiKey?: ApiKeyReread,
 ): ProviderFileClient | null {
 	if (!isOfficialGeminiModel(model)) return null;
 	if (credential.trim().length === 0) throw new Error("Gemini Files API credential is required");
@@ -90,6 +92,7 @@ export function createGeminiProviderFileClient(
 		provider: "google",
 		async upload(request: ProviderFileUploadRequest): Promise<ProviderFileHandle> {
 			const byteLength = request.bytes.byteLength;
+			const uploadCredential = rereadApiKey ? (await rereadApiKey()).apiKey : credential;
 			let startResponse: Response;
 			try {
 				startResponse = await fetchImpl(GEMINI_FILES_UPLOAD_URL, {
@@ -100,7 +103,7 @@ export function createGeminiProviderFileClient(
 						"X-Goog-Upload-Header-Content-Length": String(byteLength),
 						"X-Goog-Upload-Header-Content-Type": request.mimeType,
 						"X-Goog-Upload-Protocol": "resumable",
-						"x-goog-api-key": credential,
+						"x-goog-api-key": uploadCredential,
 					},
 					body: JSON.stringify(request.filename ? { file: { display_name: request.filename } } : { file: {} }),
 					signal: request.signal,
@@ -146,7 +149,7 @@ export function createGeminiProviderFileClient(
 				delete: {
 					method: "DELETE",
 					url: `${GEMINI_FILES_RESOURCE_URL}/${file.name}`,
-					headers: { "x-goog-api-key": credential },
+					headers: { "x-goog-api-key": uploadCredential },
 				},
 			};
 		},
@@ -157,11 +160,12 @@ export function createGeminiProviderFileClient(
 			if (typeof name !== "string" || !/^files\/[^/]+$/.test(name)) {
 				throw new Error("Gemini Files API delete requires a valid file name");
 			}
+			const deleteCredential = rereadApiKey ? (await rereadApiKey()).apiKey : credential;
 			let response: Response;
 			try {
 				response = await fetchImpl(`${GEMINI_FILES_RESOURCE_URL}/${name}`, {
 					method: "DELETE",
-					headers: { "x-goog-api-key": credential },
+					headers: { "x-goog-api-key": deleteCredential },
 				});
 			} catch {
 				throw new Error("Gemini Files API delete request failed");

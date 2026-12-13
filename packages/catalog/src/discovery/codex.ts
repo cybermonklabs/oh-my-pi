@@ -4,6 +4,7 @@ import { classifyModel } from "../compat/taxonomy";
 import { getBundledModels } from "../models";
 import type { FetchImpl, ModelSpec } from "../types";
 import { discoveryFetch, parseServiceTierIds } from "../utils";
+import { type DiscoveryKeySource, resolveDiscoveryApiKey } from "./key-source";
 import { CODEX_BASE_URL, CODEX_CLIENT_VERSION, OPENAI_HEADER_VALUES, OPENAI_HEADERS } from "../wire/codex";
 
 const DEFAULT_MODEL_LIST_PATHS = ["/codex/models", "/models"] as const;
@@ -87,7 +88,7 @@ interface NormalizedCodexModel {
 /**
  * Fetch options for OpenAI Codex model discovery.
  */
-export interface CodexModelDiscoveryOptions {
+export interface CodexModelDiscoveryOptions extends DiscoveryKeySource {
 	/** OAuth access token used for `Authorization: Bearer ...`. */
 	accessToken: string;
 	/** ChatGPT account id value used for `chatgpt-account-id` header. */
@@ -131,13 +132,16 @@ export async function fetchCodexModels(options: CodexModelDiscoveryOptions): Pro
 	const baseUrl = normalizeBaseUrl(options.baseUrl);
 	const paths = normalizePaths(options.paths);
 	const clientVersion = normalizeClientVersion(options.clientVersion) ?? CODEX_CLIENT_VERSION;
-	const headers = buildCodexHeaders(options, clientVersion);
 
 	let sawSuccessfulResponse = false;
 	for (const path of paths) {
 		const requestUrl = buildModelsUrl(baseUrl, path, clientVersion);
 		let response: Response;
 		try {
+			const current = options.rereadApiKey
+				? { ...options, accessToken: await resolveDiscoveryApiKey(options, options.accessToken) }
+				: options;
+			const headers = buildCodexHeaders(current, clientVersion);
 			response = await fetchFn(requestUrl, {
 				method: "GET",
 				headers,

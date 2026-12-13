@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -6,10 +6,12 @@ import { type AuthStorage, type Context, type SimpleStreamOptions, streamSimple 
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { ModelRegistry, type ProviderConfigInput } from "../../src/config/model-registry";
+import { clearConfigValueCache } from "../../src/config/resolve-config-value";
 import { authService, prewarmModelRegistryMirror } from "../../src/thread/services/auth";
 import { type FetchSeen, scriptedFetch } from "../fixtures/model-registry-mirror-fetch";
 import type { MirrorProbe, StreamRecord } from "../fixtures/model-registry-mirror-worker";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { keySource, useFakeClocks } from "../helpers/command-key";
 import { type ServiceWorker, startServiceWorker } from "../helpers/service-worker";
 
 const PROVIDER = "unit-runtime-mirror";
@@ -177,6 +179,9 @@ describe("worker model registry mirror", () => {
 	afterEach(async () => {
 		await fixture.stop();
 		registry.clearSourceRegistrations([SOURCE, DYNAMIC_SOURCE]);
+		vi.restoreAllMocks();
+		// The outputs a test's key command printed on main are no later test's.
+		clearConfigValueCache();
 		authStorage.close();
 		removeSyncWithRetries(dir);
 	});
@@ -223,6 +228,84 @@ describe("worker model registry mirror", () => {
 		await registry.refresh("offline", { refreshCommandCredentials: true });
 		await flushToMirrors();
 		expect(await workerHeader()).toBe("fresh-header");
+	});
+
+	/** Write `provider` with the `!command` key `command` and `settings` to main's models.yml, and build the worker's mirror of it. */
+	async function commandKeyProvider(
+		provider: string,
+		command: string,
+		settings: Record<string, unknown>,
+	): Promise<void> {
+		fs.writeFileSync(
+			path.join(dir, "models.yml"),
+			JSON.stringify({
+				providers: {
+					[provider]: {
+						baseUrl: `https://${provider}.example.invalid/v1`,
+						api: "openai-completions",
+						apiKey: `!${command}`,
+						models: [{ id: `${provider}-model`, name: `${provider} model` }],
+						...settings,
+					},
+				},
+			}),
+		);
+		await registry.refresh("offline");
+		await flushToMirrors();
+		expect(await probe.find(registry, provider, `${provider}-model`)).toBeDefined();
+	}
+
+	// Real clocks: a spy on this thread's clocks cannot reach the worker thread's.
+	it("re-runs an age-limited `!command` key once past the limit, for the worker's apiKey and for the Authorization bearer the worker resolves itself", async () => {
+		const key = keySource(dir);
+		await commandKeyProvider("aged-key-proxy", key.command, { authHeader: true, apiKeyMaxAgeSeconds: 2 });
+		const workerRequest = async () => ({
+			apiKey: await probe.apiKey(registry, "aged-key-proxy"),
+			authorization: (await probe.resolveHeaders(registry, "aged-key-proxy", "aged-key-proxy-model"))?.Authorization,
+		});
+		const sends = (token: string) => ({ apiKey: token, authorization: `Bearer ${token}` });
+
+		const startedAt = performance.now();
+		expect(await workerRequest()).toEqual(sends(key.token(1)));
+		const firstDoneAt = performance.now();
+		const firstRuns = key.runs();
+		key.emit(key.token(2));
+
+		await Bun.sleep(Math.max(0, startedAt + 1_000 - performance.now()));
+		expect(await workerRequest()).toEqual(sends(key.token(1)));
+		expect(key.runs()).toBe(firstRuns);
+
+		await Bun.sleep(Math.max(0, firstDoneAt + 3_000 - performance.now()));
+		expect(await workerRequest()).toEqual(sends(key.token(2)));
+	}, 20_000);
+
+	it("without apiKeyMaxAgeSeconds, main reuses a key output two simulated hours old, posting nothing to the worker, and a worker request crosses the link as before", async () => {
+		const key = keySource(dir);
+		await commandKeyProvider("plain-key-proxy", key.command, {});
+		const workerKey = () => probe.apiKey(registry, "plain-key-proxy");
+		expect(await workerKey()).toBe(key.token(1));
+
+		const clocks = useFakeClocks();
+		const posted = spyOn(fixture.worker, "postMessage");
+		/** Frames main posts to the worker while `request` runs, and what it returned. */
+		const crossing = async <T>(request: () => Promise<T>): Promise<{ frames: number; value: T }> => {
+			const before = posted.mock.calls.length;
+			const value = await request();
+			return { frames: posted.mock.calls.length - before, value };
+		};
+		const first = await crossing(workerKey);
+		key.emit(key.token(2));
+		clocks.monotonicMs += 2 * 60 * 60 * 1_000;
+		clocks.wallMs += 2 * 60 * 60 * 1_000;
+
+		expect(await crossing(() => registry.getApiKeyForProvider("plain-key-proxy"))).toEqual({
+			frames: 0,
+			value: key.token(1),
+		});
+		expect(await crossing(workerKey)).toEqual(first);
+		expect(first.value).toBe(key.token(1));
+		expect(first.frames).toBeGreaterThan(0);
+		expect(key.runs()).toBe(1);
 	});
 
 	function mainProviderModels(provider: string): string {

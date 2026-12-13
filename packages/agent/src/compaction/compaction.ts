@@ -2036,13 +2036,14 @@ export async function compact(
 					});
 			const remote = await withAuth(
 				apiKey,
-				key =>
+				(key, rereadApiKey) =>
 					requestCompactionV2Streaming(model, key, request, signal, {
 						fetch: summaryOptions.fetch,
 						providerSessionState: summaryOptions.providerSessionState,
 						preferWebsockets: summaryOptions.preferWebsockets,
 						codexAccessPrograms: summaryOptions.codexAccessPrograms,
 						codexCompaction: summaryOptions.codexCompaction,
+						rereadApiKey,
 					}),
 				{ signal },
 			);

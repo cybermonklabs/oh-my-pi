@@ -17,6 +17,7 @@ import {
 	withAuth,
 	withOAuthAccess,
 } from "@oh-my-pi/pi-ai";
+import type { ApiKeyReread } from "@oh-my-pi/pi-ai/utils/call-key";
 import { clampThinkingLevelForModel, resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
 import { parseCloudflareCredential } from "@oh-my-pi/pi-catalog/wire/cloudflare";
 import { getAntigravityHeaders, getGeminiCliHeaders } from "@oh-my-pi/pi-catalog/wire/gemini-headers";
@@ -485,7 +486,14 @@ async function callGeminiDeveloperSearch(
 	fetchImpl: FetchImpl | undefined,
 	signal: AbortSignal | undefined,
 	timeoutMs: number | undefined,
+	reread?: ApiKeyReread,
 ): Promise<GeminiSearchResult> {
+	const requestHeaders = (key: string, headers: Record<string, string> | undefined): Record<string, string> => ({
+		...headers,
+		...(endpoint.isCloudflareGateway ? { "cf-aig-authorization": `Bearer ${key}` } : { "x-goog-api-key": key }),
+		"Content-Type": "application/json",
+		Accept: "text/event-stream",
+	});
 	const normalizedSystemPrompt = systemPrompt?.toWellFormed();
 	const requestBody: Record<string, unknown> = {
 		contents: [
@@ -515,14 +523,16 @@ async function callGeminiDeveloperSearch(
 
 	const response = await fetchWithRetry(() => `${endpoint.url}/models/${model}:streamGenerateContent?alt=sse`, {
 		method: "POST",
-		headers: {
-			...configuredHeaders,
-			...(endpoint.isCloudflareGateway
-				? { "cf-aig-authorization": `Bearer ${apiKey}` }
-				: { "x-goog-api-key": apiKey }),
-			"Content-Type": "application/json",
-			Accept: "text/event-stream",
-		},
+		headers: requestHeaders(apiKey, configuredHeaders),
+		refreshHeaders: reread
+			? async () => {
+					const next = await reread();
+					const key = endpoint.isCloudflareGateway
+						? (parseCloudflareCredential(next.apiKey)?.token ?? apiKey)
+						: next.apiKey;
+					return requestHeaders(key, next.modelHeaders);
+				}
+			: undefined,
 		body: JSON.stringify(requestBody),
 		signal: withHardTimeout(signal, timeoutMs),
 		fetch: fetchImpl,
@@ -612,7 +622,7 @@ export async function searchGemini(params: GeminiSearchParams): Promise<SearchRe
 		const keyOrResolver = params.modelRegistry.resolver(params.model, params.sessionId);
 		result = await withAuth(
 			keyOrResolver,
-			async storedApiKey => {
+			async (storedApiKey, reread) => {
 				const configuredHeaders = await params.modelRegistry.resolveModelHeaders(params.model, params.signal);
 				const apiKey = endpoint.isCloudflareGateway ? parseCloudflareCredential(storedApiKey)?.token : storedApiKey;
 				if (!apiKey) {
@@ -635,6 +645,14 @@ export async function searchGemini(params: GeminiSearchParams): Promise<SearchRe
 					params.fetch,
 					params.signal,
 					params.timeoutMs,
+					reread &&
+						(async signal => ({
+							...(await reread(signal)),
+							modelHeaders: await params.modelRegistry.resolveModelHeaders(
+								params.model,
+								signal === undefined ? params.signal : (signal ?? undefined),
+							),
+						})),
 				);
 			},
 			{

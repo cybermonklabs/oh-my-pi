@@ -428,7 +428,7 @@ async function embedApiBatch(texts: readonly string[]): Promise<EmbeddingMatrix 
 		// rotation) when `apiKey` is a resolver. The 429 backoff stays inside
 		// the attempt via fetchWithRetry. An empty static key attempts without
 		// an Authorization header (local/proxy setups).
-		const response = await withAuth(apiKey, async key => {
+		const response = await withAuth(apiKey, async (key, reread) => {
 			const headers: Record<string, string> = {
 				"Content-Type": "application/json",
 				...getOpenRouterHeaders(),
@@ -439,6 +439,7 @@ async function embedApiBatch(texts: readonly string[]): Promise<EmbeddingMatrix 
 			const res = await fetchWithRetry(`${baseUrl.replace(/\/+$/, "")}/embeddings`, {
 				method: "POST",
 				headers,
+				refreshHeaders: reread ? async () => ({ Authorization: `Bearer ${(await reread()).apiKey}` }) : undefined,
 				body,
 				signal: AbortSignal.timeout(30000),
 				maxAttempts: 3,

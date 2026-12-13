@@ -94,6 +94,7 @@ export interface AnthropicClientOptions {
 	defaultHeaders?: Record<string, string>;
 	fetch?: FetchImpl;
 	fetchOptions?: AnthropicFetchOptions;
+	refreshCredential?: () => Promise<Pick<AnthropicClientOptions, "apiKey" | "authToken" | "defaultHeaders">>;
 }
 
 function createAbortError(): Error {
@@ -227,8 +228,7 @@ export class AnthropicHttpClient {
 		this.baseURL = options.baseURL ?? DEFAULT_BASE_URL;
 	}
 
-	#buildHeaders(requestHeaders?: Record<string, string>): Record<string, string> {
-		const opts = this.#options;
+	#buildHeaders(requestHeaders?: Record<string, string>, opts = this.#options): Record<string, string> {
 		const defaults = opts.defaultHeaders ?? {};
 		const headers: Record<string, string> = {};
 		if (opts.apiKey != null && !hasHeaderCaseInsensitive(defaults, "x-api-key")) {
@@ -262,11 +262,15 @@ export class AnthropicHttpClient {
 		const maxRetries = Math.max(0, options?.maxRetries ?? opts.maxRetries ?? DEFAULT_MAX_RETRIES);
 		const maxRetryDelayMs = options?.maxRetryDelayMs ?? opts.maxRetryDelayMs ?? 60_000;
 		const url = `${this.baseURL}${path}`;
-		const headers = this.#buildHeaders(options?.headers);
+		let headers = this.#buildHeaders(options?.headers);
 		const body = params === undefined ? undefined : JSON.stringify(params);
 
 		for (let attempt = 0; ; attempt++) {
 			if (callerSignal?.aborted) throw createAbortError();
+			if (opts.refreshCredential) {
+				const credential = await opts.refreshCredential();
+				headers = this.#buildHeaders(options?.headers, { ...opts, ...credential });
+			}
 
 			let response: Response;
 			try {

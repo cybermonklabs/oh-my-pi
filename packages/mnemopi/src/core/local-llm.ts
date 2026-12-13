@@ -337,7 +337,7 @@ export async function callRemoteLlm(
 		// withAuth re-resolves the key on 401 (force-refresh, then sibling
 		// rotation) when the configured key is a resolver. An empty static key
 		// attempts without an Authorization header (local/proxy setups).
-		const response = await withAuth(llmApiKey(), async key => {
+		const response = await withAuth(llmApiKey(), async (key, reread) => {
 			const headers: Record<string, string> = { "Content-Type": "application/json" };
 			if (key !== "") {
 				headers.Authorization = `Bearer ${key}`;
@@ -345,6 +345,7 @@ export async function callRemoteLlm(
 			const res = await fetchWithRetry(`${baseUrl}/chat/completions`, {
 				method: "POST",
 				headers,
+				refreshHeaders: reread ? async () => ({ Authorization: `Bearer ${(await reread()).apiKey}` }) : undefined,
 				body,
 				signal: AbortSignal.timeout(60000),
 				fetch: fetchImpl,

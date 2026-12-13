@@ -73,6 +73,8 @@ export interface OpenAIStreamRequestInit {
 	maxAttempts?: number;
 	/** Optional caller-specific gate composed with shared transport retry exclusions. */
 	shouldRetryResponse?: (response: Response, bodyText: string) => boolean | Promise<boolean>;
+	/** The headers of each transport retry, read again (`fetchWithRetry`'s `refreshHeaders`). */
+	refreshHeaders?: () => Promise<Record<string, string>>;
 	/**
 	 * Raw wire-frame observer (`onSseEvent` debug pipeline). Leave it unset
 	 * when no diagnostic listener exists: any observer turns on per-line raw
@@ -107,6 +109,7 @@ export async function postOpenAIStream<TEvent>(init: OpenAIStreamRequestInit): P
 			body: JSON.stringify(init.body),
 			signal: init.signal,
 			fetch: init.fetch,
+			refreshHeaders: init.refreshHeaders,
 			maxAttempts: init.maxAttempts ?? DEFAULT_MAX_ATTEMPTS,
 			// A server/gateway `x-should-retry: false` verdict is terminal, as it was
 			// under the removed SDK client. A proxy concurrency-admission 429

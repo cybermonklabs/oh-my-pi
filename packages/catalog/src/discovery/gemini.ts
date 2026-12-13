@@ -3,6 +3,7 @@ import { getBundledModels } from "../models";
 import { toModelSpec } from "../provider-models/bundled-references";
 import type { FetchImpl, Model, ModelSpec } from "../types";
 import { discoveryFetch } from "../utils";
+import { type DiscoveryKeySource, resolveDiscoveryApiKey } from "./key-source";
 
 const GOOGLE_GENERATIVE_AI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
 const DEFAULT_PAGE_SIZE = 100;
@@ -55,7 +56,7 @@ const geminiModelListResponseSchema = type({
 /**
  * Configuration for Google Generative AI model discovery.
  */
-export interface GeminiDiscoveryOptions {
+export interface GeminiDiscoveryOptions extends DiscoveryKeySource {
 	/** API key for the Google Generative AI public endpoint. */
 	apiKey: string;
 	/** Optional endpoint override for testing or proxying. */
@@ -96,7 +97,12 @@ export async function fetchGeminiModels(
 	let nextPageToken: string | undefined;
 
 	for (let page = 0; page < maxPages; page += 1) {
-		const requestUrl = buildModelsUrl(baseUrl, options.apiKey, pageSize, nextPageToken);
+		const requestUrl = buildModelsUrl(
+			baseUrl,
+			await resolveDiscoveryApiKey(options, options.apiKey),
+			pageSize,
+			nextPageToken,
+		);
 		let response: Response;
 		try {
 			response = await fetchImpl(requestUrl, {

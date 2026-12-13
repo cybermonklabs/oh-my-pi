@@ -1,4 +1,5 @@
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { type DiscoveryKeySource, resolveDiscoveryApiKey } from "./key-source";
 import {
 	type FactoryDroidRegistryModel,
 	factoryDroidRegionalLimits,
@@ -154,7 +155,7 @@ function isModelAvailable(
 	return true;
 }
 
-export interface FactoryDroidModelDiscoveryOptions extends AccountScope {
+export interface FactoryDroidModelDiscoveryOptions extends AccountScope, DiscoveryKeySource {
 	/** OMP-stored WorkOS access token (from `/login factory-droid`), when present. */
 	apiKey?: string;
 	fetch?: FetchImpl;
@@ -212,7 +213,10 @@ export async function fetchFactoryDroidModels(
 	const token = options.apiKey?.trim();
 	if (!token) return null;
 	const fetchImpl = options.fetch ?? fetch;
-	const headers = { Authorization: `Bearer ${token}`, ...factoryDroidClientHeaders(options.orgId) };
+	const headers = async () => ({
+		Authorization: `Bearer ${(await resolveDiscoveryApiKey(options))?.trim()}`,
+		...factoryDroidClientHeaders(options.orgId),
+	});
 	const apiBaseUrl = factoryDroidApiBaseUrl(options.region);
 	let flags: Record<string, boolean>;
 	let policy: FactoryModelPolicy | null = null;
@@ -221,8 +225,10 @@ export async function fetchFactoryDroidModels(
 	const servingRegion = resolveFactoryDroidInferenceRegion(options);
 	try {
 		const [flagsResponse, settingsResponse] = await Promise.all([
-			fetchImpl(`${apiBaseUrl}/api/feature-flags`, { headers }),
-			fetchImpl(`${apiBaseUrl}/api/organization/managed-settings`, { headers }).catch(() => null),
+			headers().then(headers => fetchImpl(`${apiBaseUrl}/api/feature-flags`, { headers })),
+			headers()
+				.then(headers => fetchImpl(`${apiBaseUrl}/api/organization/managed-settings`, { headers }))
+				.catch(() => null),
 		]);
 		if (!flagsResponse.ok) return null;
 		const body: unknown = await flagsResponse.json();

@@ -1,6 +1,7 @@
 import { type } from "@oh-my-pi/omptype";
 import type { Api, FetchImpl, ModelSpec, Provider } from "../types";
 import { discoveryFetch } from "../utils";
+import { type DiscoveryKeySource, resolveDiscoveryApiKey } from "./key-source";
 
 const MODELS_PATH = "/models";
 
@@ -95,7 +96,7 @@ export interface OpenAICompatibleModelMapperContext<TApi extends Api> {
 /**
  * Options for fetching and normalizing OpenAI-compatible `/models` catalogs.
  */
-export interface FetchOpenAICompatibleModelsOptions<TApi extends Api> {
+export interface FetchOpenAICompatibleModelsOptions<TApi extends Api> extends DiscoveryKeySource {
 	/** API type assigned to normalized models. */
 	api: TApi;
 	/** Provider id assigned to normalized models. */
@@ -152,8 +153,9 @@ export async function fetchOpenAICompatibleModels<TApi extends Api>(
 		Accept: "application/json",
 		...options.headers,
 	};
-	if (options.apiKey) {
-		requestHeaders.Authorization = `Bearer ${options.apiKey}`;
+	const apiKey = await resolveDiscoveryApiKey(options);
+	if (apiKey) {
+		requestHeaders.Authorization = `Bearer ${apiKey}`;
 	}
 
 	const fetchImpl = discoveryFetch(options.fetch);

@@ -74,6 +74,7 @@ import {
 	resolveCacheRetention,
 } from "../utils";
 import { createAbortSourceTracker } from "../utils/abort";
+import { type ApiKeyReread, rekeyCall } from "../utils/call-key";
 import {
 	clearStreamingPartialJson,
 	copyPerCallContextMessage,
@@ -109,6 +110,7 @@ import { notifyRawSseEvent } from "../utils/sse-debug";
 import { isForcedToolChoice } from "../utils/tool-choice";
 import {
 	AnthropicConnectionTimeoutError,
+	type AnthropicClientOptions,
 	type AnthropicFetchOptions,
 	AnthropicMessagesClient,
 	type AnthropicMessagesClientLike,
@@ -906,6 +908,7 @@ export type AnthropicClientOptionsArgs = {
 	 * build. `undefined` rereads the cache at dispatch.
 	 */
 	copilotCacheSnapshot?: string | null;
+	rereadApiKey?: ApiKeyReread;
 };
 
 export type AnthropicClientOptionsResult = {
@@ -918,6 +921,7 @@ export type AnthropicClientOptionsResult = {
 	defaultHeaders: Record<string, string>;
 	fetch?: FetchImpl;
 	fetchOptions?: AnthropicFetchOptions;
+	refreshCredential?: AnthropicClientOptions["refreshCredential"];
 };
 
 function resolveEagerToolInputStreamingSupport(
@@ -1929,6 +1933,9 @@ const streamAnthropicOnce = (
 			// (and any consumer awaiting `result()`) hanging forever.
 			if (transport) options = transport.prepareOptions(options ?? {});
 			const apiKey = options?.apiKey ?? getEnvApiKey(model.provider) ?? "";
+			let clientKey = apiKey;
+			let clientModel = model;
+			let clientHeaders = options?.headers;
 			const copilotApiKey = model.provider === "github-copilot" ? parseGitHubCopilotApiKey(apiKey) : undefined;
 			const copilotBaseUrl =
 				model.provider === "github-copilot"
@@ -2221,12 +2228,12 @@ const streamAnthropicOnce = (
 					};
 				}
 				clientArgs = {
-					model,
-					apiKey,
+					model: clientModel,
+					apiKey: clientKey,
 					extraBetas,
 					stream: true,
 					interleavedThinking: options?.interleavedThinking ?? true,
-					headers: options?.headers,
+					headers: clientHeaders,
 					dynamicHeaders: copilotDynamicHeaders?.headers,
 					isOAuth: options?.isOAuth,
 					omitClaudeCodeAppHeaders: options?.omitClaudeCodeAppHeaders,
@@ -2245,8 +2252,9 @@ const streamAnthropicOnce = (
 						options?.promptCacheKey,
 					disableStrictTools,
 					dropPromptCacheBetas: dropCacheControl || dropCacheControlOptions,
+					rereadApiKey: options?.rereadApiKey,
 				};
-				const created = createClient(model, clientArgs);
+				const created = createClient(clientModel, clientArgs);
 				clientDefaultHeaders = created.defaultHeaders;
 				return created;
 			};
@@ -2536,7 +2544,16 @@ const streamAnthropicOnce = (
 			let slowWaitSinceMs: number | undefined;
 			let slowWaitAttempts = 0;
 			let sentSlow = false;
+			let sends = 0;
 			while (true) {
+				// Caller-owned clients and transports own their credentials.
+				if (sends++ > 0 && clientArgs && options?.rereadApiKey) {
+					const [sendModel, sendOptions] = await rekeyCall(model, options);
+					clientKey = sendOptions?.apiKey ?? apiKey;
+					clientModel = sendModel;
+					clientHeaders = sendOptions?.headers;
+					({ client, isOAuthToken } = resolveClient());
+				}
 				activeAbortTracker = createAbortSourceTracker(options?.signal);
 				const { requestSignal } = activeAbortTracker;
 				// The provider loop owns retries: pin the client's internal retry loop
@@ -3384,7 +3401,7 @@ const streamAnthropicOnce = (
 							model: model.id,
 							version: getClaudeCodeVersion(),
 						});
-						client = createClient(model, { ...clientArgs, disableStrictTools }).client;
+						client = createClient(clientModel, { ...clientArgs, disableStrictTools }).client;
 						// The version only changes client headers; a redemption keeps its frozen body.
 						if (!usingFallbackCredit) params = await prepareParams();
 						providerRetryAttempt = 0;
@@ -3993,7 +4010,20 @@ export function buildAnthropicSystemBlocks(
 	return blocks.length > 0 ? blocks : undefined;
 }
 
+// Reuse the provider's credential policy; request-level headers remain caller-owned.
 export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): AnthropicClientOptionsResult {
+	const options = buildKeyedAnthropicClientOptions(args);
+	if (!args.rereadApiKey) return options;
+	return {
+		...options,
+		refreshCredential: async () => {
+			const [model, options] = await rekeyCall(args.model, args);
+			return buildKeyedAnthropicClientOptions({ ...args, ...options, model });
+		},
+	};
+}
+
+function buildKeyedAnthropicClientOptions(args: AnthropicClientOptionsArgs): AnthropicClientOptionsResult {
 	const {
 		model,
 		apiKey,

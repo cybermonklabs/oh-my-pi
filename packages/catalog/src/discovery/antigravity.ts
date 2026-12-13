@@ -4,6 +4,7 @@ import { collapseVariants, type VariantCollapseTable } from "../compat/collapse"
 import type { AntigravityModelWireProfile, ModelSpec } from "../types";
 import { discoveryFetch, toPositiveNumber } from "../utils";
 import { ensureAntigravityVersion, getAntigravityHeaders } from "../wire/gemini-headers";
+import { type DiscoveryKeySource, resolveDiscoveryApiKey } from "./key-source";
 
 export const ANTIGRAVITY_PRIMARY_ENDPOINT = "https://daily-cloudcode-pa.googleapis.com";
 export const ANTIGRAVITY_SANDBOX_ENDPOINT = "https://daily-cloudcode-pa.sandbox.googleapis.com";
@@ -152,7 +153,7 @@ const AntigravityDiscoveryApiResponseSchema = type({
 /**
  * Options for fetching Antigravity discovery models.
  */
-export interface FetchAntigravityDiscoveryModelsOptions {
+export interface FetchAntigravityDiscoveryModelsOptions extends DiscoveryKeySource {
 	/** OAuth access token used as `Authorization: Bearer <token>`. */
 	token: string;
 	/** Optional endpoint override. Defaults to Antigravity fallback endpoints. */
@@ -309,7 +310,7 @@ async function fetchAntigravityDiscoveryResponse(
 			response = await fetcher(`${endpoint}${FETCH_AVAILABLE_MODELS_PATH}`, {
 				method: "POST",
 				headers: {
-					Authorization: `Bearer ${options.token}`,
+					Authorization: `Bearer ${await resolveDiscoveryApiKey(options, options.token)}`,
 					"Content-Type": "application/json",
 					...getAntigravityHeaders(options.userAgent),
 				},
