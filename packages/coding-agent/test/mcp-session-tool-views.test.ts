@@ -399,12 +399,15 @@ describe("per-session MCP tool views", () => {
 		manager.grantToolScope("S", grants);
 		expect([sees("S"), sees("sibling")]).toEqual([false, true]);
 
-		// B ignored the grant for its issuer alone: B's own grant of that tool names the same server, tool, and entry.
+		// B ignored the grant for its issuer alone: B's own grant of that tool names the same server, tool, and entry,
+		// and B takes it back.
 		manager.openToolScope("probe", "sibling");
 		const [own] = manager.closeToolScope("probe");
 		const [foreign] = grants;
 		expect(own).toEqual({ ...foreign, issuer: expect.any(String) });
 		expect(own.issuer).not.toBe(foreign.issuer);
+		manager.grantToolScope("S", [own]);
+		expect(sees("S")).toBe(true);
 	}, 30_000);
 
 	it("a tools change queued at dispose fetches no tools for the closed view", async () => {
