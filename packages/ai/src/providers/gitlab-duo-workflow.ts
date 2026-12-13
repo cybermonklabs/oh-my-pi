@@ -1092,6 +1092,9 @@ async function runGitLabDuoWorkflow(
 	const apiKey = options.apiKey;
 	if (!apiKey) throw new AIError.MissingApiKeyError("gitlab-duo-agent");
 	const baseUrl = normalizeGitLabBaseUrl(model.baseUrl || DEFAULT_GITLAB_BASE_URL);
+	// Setup REST calls (`/api/graphql`, `/direct_access`, `/workflows`) still wait on the caller's dispatch hold,
+	// but they carry namespace and workflow identifiers rather than the conversation: the model dispatch is
+	// reported only when the WebSocket sends the model frame below (`notifyRequestDispatched(options.beforeDispatch)`).
 	const fetchImpl = withoutDispatchObservation(options.fetch ?? fetch);
 	const providerSessionState = getGitLabDuoWorkflowProviderSessionState(
 		options.providerSessionState,

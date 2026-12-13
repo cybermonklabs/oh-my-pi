@@ -5,7 +5,12 @@ import * as AIError from "../error";
 import { ANTHROPIC_THINKING, mapAnthropicToolChoice } from "../stream";
 import type { Api, Context, FetchImpl, Model, ModelSpec, SimpleStreamOptions } from "../types";
 import { AssistantMessageEventStream } from "../utils/event-stream";
-import { fetchAuthorizedAtWire, type WireAuthorization, withoutDispatchHold } from "../utils/transport-fetch";
+import {
+	fetchAuthorizedAtWire,
+	type WireAuthorization,
+	withoutDispatchHold,
+	withoutDispatchObservation,
+} from "../utils/transport-fetch";
 import { createProviderErrorMessage } from "./error-message";
 import type { OpenAICompletionsOptions } from "./openai-completions";
 import type { OpenAIResponsesOptions } from "./openai-responses";
@@ -173,7 +178,7 @@ export function streamGitLabDuo(
 				throw new AIError.ConfigurationError(`Missing GitLab Duo API route for model: ${model.id}`);
 			}
 
-			const directAccess = await getDirectAccessToken(apiKey, options.fetch);
+			const directAccess = await getDirectAccessToken(apiKey, withoutDispatchObservation(options.fetch ?? fetch));
 			const headers = {
 				...directAccess.headers,
 				...options.headers,

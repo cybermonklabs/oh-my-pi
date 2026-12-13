@@ -54,3 +54,57 @@ it.each(["init", "request"])("rejects an already-aborted %s signal before admiss
 		expect(send).toHaveBeenCalledTimes(1);
 	}
 });
+
+it("reports DispatchHold.onDispatch only when a POST reaches the wire, and never fails a sent request", async () => {
+	const model = modelFixture({
+		id: "dispatch-report",
+		api: "openai-completions",
+		provider: "test-dispatch-report-transport",
+		baseUrl: "https://dispatch.invalid/v1",
+	});
+	const events: string[] = [];
+	let block = false;
+	const firstHold = Object.assign(
+		() => {
+			if (block) throw new Error("blocked");
+		},
+		{
+			onDispatch: () => {
+				events.push("first");
+				throw new Error("observer failure");
+			},
+		},
+	);
+	const secondHold = Object.assign(() => {}, {
+		onDispatch: () => {
+			events.push("second");
+		},
+	});
+	const wrapped = transportFetch(
+		model,
+		transportFetch(
+			model,
+			async () => {
+				events.push("send");
+				return new Response("ok", { status: 200 });
+			},
+			firstHold,
+		),
+		secondHold,
+	);
+
+	const response = await wrapped("https://dispatch.invalid/v1/chat/completions", { method: "POST" });
+	expect(response.status).toBe(200);
+	expect(events).toEqual(["send", "first", "second"]);
+
+	events.length = 0;
+	await wrapped("https://dispatch.invalid/v1/models", { method: "GET" });
+	const aborted = new AbortController();
+	aborted.abort(new Error("cancelled"));
+	await expect(
+		wrapped("https://dispatch.invalid/v1/chat/completions", { method: "POST", signal: aborted.signal }),
+	).rejects.toThrow("cancelled");
+	block = true;
+	await expect(wrapped("https://dispatch.invalid/v1/chat/completions", { method: "POST" })).rejects.toThrow("blocked");
+	expect(events).toEqual(["send"]);
+});
