@@ -4902,6 +4902,75 @@ mod tests {
 		assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 	}
 
+	/// Under `-z` a NUL ends each record, so `.` matches a newline inside one,
+	/// as GNU grep 3.11 reads it: in the primary matcher with and without a
+	/// word edge, in `ByteWords` on a record that is not UTF-8 (each word edge,
+	/// choosing the record and printing the match) and in `LongestWord` under
+	/// `-o -w`, in both locales. Without `-z` the same bytes are lines that a
+	/// newline ends. Each expectation is GNU grep 3.11's measured answer;
+	/// every row that differs is reported.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_newline_inside_a_nul_record_is_read_as_gnu() {
+		const RECORD: &[u8] = b"a\nb\0";
+		const DASHED: &[u8] = b"a\n-b\0";
+		const INVALID: &[u8] = b"\xff a\nb\0";
+		const INVALID_DASHED: &[u8] = b"\xff a\n-b\0";
+		const REPORTED: &[u8] = b"a\nb\xff\0";
+		let mut wrong = Vec::new();
+		for (locale, args, stdin, (code, out)) in [
+			// The primary matcher with no word edge, in both locales, and on a
+			// record that is not UTF-8.
+			("C", &["-zc", "a.b"][..], RECORD, (0, &b"1\n"[..])),
+			("C.UTF-8", &["-zc", "a.b"], RECORD, (0, b"1\n")),
+			("C.UTF-8", &["-azc", "a.b"], INVALID, (0, b"1\n")),
+			// The reported record: `ByteWords` in C.UTF-8, the primary matcher in C.
+			("C.UTF-8", &["-azcw", "a.b"], REPORTED, (0, b"1\n")),
+			("C", &["-azcw", "a.b"], REPORTED, (0, b"1\n")),
+			// `ByteWords`, each word edge.
+			("C.UTF-8", &["-azc", r"\<a.b"], INVALID, (0, b"1\n")),
+			("C.UTF-8", &["-azc", r"a.b\>"], INVALID, (0, b"1\n")),
+			("C.UTF-8", &["-azc", r"\ba.b\b"], INVALID, (0, b"1\n")),
+			("C.UTF-8", &["-azc", r"a.\B-b"], INVALID_DASHED, (0, b"1\n")),
+			("C.UTF-8", &["-azow", "a.b"], INVALID, (0, b"a\nb\0")),
+			("C.UTF-8", &["-azo", r"\<a.b"], INVALID, (0, b"a\nb\0")),
+			("C.UTF-8", &["-azo", r"a.b\>"], INVALID, (0, b"a\nb\0")),
+			("C.UTF-8", &["-azo", r"\ba.b\b"], INVALID, (0, b"a\nb\0")),
+			("C.UTF-8", &["-azo", r"a.\B-b"], INVALID_DASHED, (0, b"a\n-b\0")),
+			// The primary matcher, each word edge, in both locales.
+			("C.UTF-8", &["-azcw", "a.b"], RECORD, (0, b"1\n")),
+			("C.UTF-8", &["-azc", r"\<a.b"], RECORD, (0, b"1\n")),
+			("C.UTF-8", &["-azc", r"a.b\>"], RECORD, (0, b"1\n")),
+			("C.UTF-8", &["-azc", r"\ba.b\b"], RECORD, (0, b"1\n")),
+			("C.UTF-8", &["-azc", r"a.\B-b"], DASHED, (0, b"1\n")),
+			("C", &["-azc", r"\<a.b"], RECORD, (0, b"1\n")),
+			("C", &["-azc", r"a.b\>"], RECORD, (0, b"1\n")),
+			("C", &["-azc", r"\ba.b\b"], RECORD, (0, b"1\n")),
+			("C", &["-azc", r"a.\B-b"], DASHED, (0, b"1\n")),
+			// `LongestWord` in both locales and the ERE path, and the primary
+			// matcher alone when the longer alternative comes first.
+			("C", &["-zow", r"a\|a.b"], RECORD, (0, b"a\nb\0")),
+			("C.UTF-8", &["-zow", r"a\|a.b"], RECORD, (0, b"a\nb\0")),
+			("C.UTF-8", &["-zowE", "a|a.b"], RECORD, (0, b"a\nb\0")),
+			("C", &["-zo", r"a.b\|a"], RECORD, (0, b"a\nb\0")),
+			// Without `-z`: `ByteWords`, the primary matcher and `LongestWord`.
+			("C.UTF-8", &["-acw", "a.b"], REPORTED, (1, b"0\n")),
+			("C", &["-acw", "a.b"], REPORTED, (1, b"0\n")),
+			("C.UTF-8", &["-ac", r"\<a.b"], RECORD, (1, b"0\n")),
+			("C.UTF-8", &["-aow", r"a\|a.b"], RECORD, (0, b"a\n")),
+		] {
+			let (found, output, err) = run_in_locale(args, stdin, locale).await;
+			if (found, output.as_slice()) != (code, out) || !err.is_empty() {
+				wrong.push(format!(
+					"grep {args:?} on {} in {locale}: got ({found}, {:?}), want ({code}, {:?}); stderr={err:?}",
+					stdin.escape_ascii(),
+					output.escape_ascii().to_string(),
+					out.escape_ascii().to_string()
+				));
+			}
+		}
+		assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+	}
+
 	/// Controls that deliberately pin the primary matcher's unchanged non-GNU
 	/// answers: `-Eo` without `-w` keeps the first-alternative match (GNU
 	/// prints the longest match), and 248 nested groups keep the primary
