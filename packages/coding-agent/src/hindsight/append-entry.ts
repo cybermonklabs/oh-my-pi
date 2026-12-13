@@ -75,7 +75,10 @@ export interface HindsightAppendEntryData {
 	refused: boolean;
 	/** UTF-16 code units of the refused window's first entry id; omitted on accepted markers and older records. */
 	firstEntryCodes?: number[];
-	/** Operation ids that a read showed ended without their write applied; omitted when none and on older records. */
+	/**
+	 * Operation ids that ended without their write applied: a read showed them lost, or the bank
+	 * answered 409, which writes nothing. Omitted when none and on older records.
+	 */
 	lostOperationCodes?: number[][];
 }
 
@@ -261,7 +264,7 @@ function keptClaims(
 	);
 }
 
-/** The operation ids of `documentId` that a marker of `scope` says a read showed lost. */
+/** The operation ids of `documentId` that a marker of `scope` records as lost. */
 function lostOperations(entries: readonly SessionEntry[], scope: string, documentId: string): Set<string> {
 	const lost = new Set<string>();
 	for (const entry of entries) {
@@ -274,27 +277,26 @@ function lostOperations(entries: readonly SessionEntry[], scope: string, documen
 }
 
 /**
- * The file entities of each window of `documentId` claimed before index `before` whose text no
- * completed write secured: a claim whose operation a read showed lost, unless a later replace
- * that was not lost carried its text. A failed operation may have stored part of its text, and
- * the replace that sends it again is the write whose facts the files must reach.
+ * The file entities, each once, of each window of `documentId` whose text no completed write
+ * secured: a claim whose operation ended lost, unless a later replace that was not lost carried
+ * its text. A failed operation may have stored part of its text, and the replace that sends it
+ * again is the write whose facts the files must reach.
  */
 export function unsecuredWindowFiles(
 	entries: readonly SessionEntry[],
 	scope: string,
 	documentId: string,
-	before: number = entries.length,
 ): RetainEntity[] {
 	const lost = lostOperations(entries, scope, documentId);
 	let files: RetainEntity[] = [];
-	for (const claim of keptClaims(entries, scope, documentId, before)) {
+	for (const claim of keptClaims(entries, scope, documentId, entries.length)) {
 		if (!lost.has(fromCodes(claim.operationCodes))) {
 			if (claim.replace) files = [];
 			continue;
 		}
 		files.push(...claim.entities.filter(entity => entity.type === FILE_ENTITY_TYPE));
 	}
-	return files;
+	return distinctEntities(files);
 }
 
 /** The state of `documentId`: its newest marker of `scope`, and the claims the file holds. */
