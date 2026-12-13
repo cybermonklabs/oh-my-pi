@@ -13,10 +13,10 @@ import type { BasePromptRebuildOptions } from "../session/session-tools";
 import { resolveEditMode } from "../utils/edit-mode";
 import {
 	type AppendDocumentState,
-	distinctEntities,
 	appendDocumentId,
 	appendOperationId,
 	appendRequestText,
+	distinctEntities,
 	FILE_ENTITY_TYPE,
 	findAppendState,
 	nextAppendWindow,
@@ -1126,11 +1126,11 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				const storedMetadata: Record<string, string> = {};
 				for (const [key, value] of Object.entries(metadata)) storedMetadata[key] = stored(value);
 				const files = [...new Set(window.flatMap(record => record.files))];
-				const entities: RetainEntity[] = [
+				const entities = distinctEntities([
 					...this.#keyEntities(storedMetadata),
 					...files.map(file => ({ text: stored(file), type: FILE_ENTITY_TYPE })),
 					...(replace ? unsecuredWindowFiles(entries, scope, documentId) : []),
-				];
+				]);
 				const data = {
 					version: 1 as const,
 					scopeCodes: toCodes(scope),
@@ -1225,12 +1225,13 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				? [...new Set([...prior.openOperationIds, operationId])]
 				: prior.openOperationIds;
 		let replaceNext = outcome === "conflict" || outcome === "no-text" || (prior.replaceNext && !data.replace);
-		let lost: string[] = [];
+		// A 409 wrote nothing, so its window stays unsecured as a lost write's does.
+		const lost: string[] = outcome === "conflict" ? [operationId] : [];
 		if (resend && open.length > 0) {
 			const read = await this.#readOperations(open);
 			open = read.open;
-			lost = read.lost;
-			replaceNext ||= lost.length > 0;
+			lost.push(...read.lost);
+			replaceNext ||= read.lost.length > 0;
 		}
 		if (!this.#mayComplete(sessionManager, ownership, claim.entryId, claim.lastEntryId)) return undefined;
 		persistAppendMarker(sessionManager, {
@@ -1296,7 +1297,10 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			operationCodes: toCodes(operationId),
 			replace: true,
 			parts: [],
-			entities: [...this.#keyEntities(claim.data.metadata), ...unsecuredWindowFiles(entries, scope, documentId)],
+			entities: distinctEntities([
+				...this.#keyEntities(claim.data.metadata),
+				...unsecuredWindowFiles(entries, scope, documentId),
+			]),
 		});
 	}
 

@@ -17,11 +17,13 @@ import recallSourceFactsTruncatedFixture from "./fixtures/hindsight-1.2.0/recall
 import {
 	APPEND_DOC_ID_RE,
 	APPEND_MARKER,
+	APPEND_PENDING,
 	appendConfig,
 	appendSettings,
 	arrival,
 	assistantMessage,
 	type BankEntity,
+	type BankRequest,
 	branchAt,
 	cleanUp,
 	customData,
@@ -1927,6 +1929,12 @@ describe("Hindsight append retain: actions, metadata and cut texts", () => {
 	const readC: ToolStep = { id: "call-read-c", name: "read", args: { path: "src/c.ts" }, resultText: "contents of c" };
 	const readD: ToolStep = { id: "call-read-d", name: "read", args: { path: "src/d.ts" }, resultText: "contents of d" };
 	const readE: ToolStep = { id: "call-read-e", name: "read", args: { path: "src/e.ts" }, resultText: "contents of e" };
+	const readOf = (name: string): ToolStep => ({
+		id: `call-read-${name}`,
+		name: "read",
+		args: { path: `src/${name}.ts` },
+		resultText: `contents of ${name}`,
+	});
 	const issue = { text: "ACME-1", type: "issue" };
 	const file = (text: string) => ({ text, type: "file" });
 
@@ -2037,7 +2045,93 @@ describe("Hindsight append retain: actions, metadata and cut texts", () => {
 		]);
 	});
 
-	it("a whole-file copy's replace that repairs its parent's document names the issue and the failed window's files", async () => {
+	it("lost replaces in a row store each entity once, and the sixth names the failed window and every later one", async () => {
+		const dir = tempDir();
+		await initGitRepo(dir);
+		const bank = new FakeBank();
+		const omp = new Process(newSession(dir), bank, actionsConfig());
+		appendToolTurn(omp, "read file a", "Read a.", [readA]);
+		await omp.endTurn();
+		const failB = bank.next("fail-later");
+		appendToolTurn(omp, "edit file b", "Edited b.", [editB(dir)]);
+		await omp.endTurn();
+		await arrival(failB, "the fail-later append of the edit of b");
+		bank.failOperation(expectUuid(heldRequest(failB).operationId));
+		const later = ["c", "d", "e", "f", "g", "h"];
+		let sixth: BankRequest | undefined;
+		for (const name of later) {
+			const fail = bank.next("fail-later");
+			appendToolTurn(omp, `read file ${name}`, `Read ${name}.`, [readOf(name)]);
+			await omp.endTurn();
+			await arrival(fail, `the fail-later replace of the read of ${name}`);
+			sixth = heldRequest(fail);
+			expect(sixth.updateMode).toBe("replace");
+			bank.failOperation(expectUuid(sixth.operationId));
+		}
+		const claims = omp.sessionManager.getEntries().flatMap(entry => {
+			const data = customData(entry, APPEND_PENDING) as { entities: BankEntity[] } | undefined;
+			return data ? [data] : [];
+		});
+		await omp.exit();
+
+		expect(claims).toHaveLength(2 + later.length);
+		for (const claim of claims) {
+			expect(new Set(claim.entities.map(entity => `${entity.type}\n${entity.text}`)).size).toBe(
+				claim.entities.length,
+			);
+		}
+		expect(sortEntities(sixth?.entities)).toEqual(
+			sortEntities([issue, file("src/b.ts"), ...later.map(name => file(`src/${name}.ts`))]),
+		);
+	});
+
+	it("an append the bank answers 409 for wrote nothing, so the replace after it names that window's files", async () => {
+		const dir = tempDir();
+		await initGitRepo(dir);
+		const bank = new FakeBank();
+		const omp = new Process(newSession(dir), bank, actionsConfig());
+		appendToolTurn(omp, "read file a", "Read a.", [readA]);
+		await omp.endTurn();
+
+		const fromReq = bank.requests.length;
+		bank.next("status:409");
+		appendToolTurn(omp, "edit file b", "Edited b.", [editB(dir)]);
+		await omp.endTurn();
+		await omp.exit();
+
+		expect(bank.requests.slice(fromReq).map(req => [req.updateMode, sortEntities(req.entities)])).toEqual([
+			["append", sortEntities([issue, file("src/b.ts")])],
+			["replace", sortEntities([issue, file("src/b.ts")])],
+		]);
+	});
+
+	it("a replace the bank answers 409 for leaves the windows it carried unsecured, so the next replace names them", async () => {
+		const dir = tempDir();
+		await initGitRepo(dir);
+		const bank = new FakeBank();
+		const omp = new Process(newSession(dir), bank, actionsConfig());
+		appendToolTurn(omp, "read file a", "Read a.", [readA]);
+		await omp.endTurn();
+		const failB = bank.next("fail-later");
+		appendToolTurn(omp, "edit file b", "Edited b.", [editB(dir)]);
+		await omp.endTurn();
+		await arrival(failB, "the fail-later append of the edit of b");
+		bank.failOperation(expectUuid(heldRequest(failB).operationId));
+
+		const fromReq = bank.requests.length;
+		bank.next("status:409");
+		appendToolTurn(omp, "read file c", "Read c.", [readC]);
+		await omp.endTurn();
+		await omp.exit();
+
+		const named = sortEntities([issue, file("src/b.ts"), file("src/c.ts")]);
+		expect(bank.requests.slice(fromReq).map(req => [req.updateMode, sortEntities(req.entities)])).toEqual([
+			["replace", named],
+			["replace", named],
+		]);
+	});
+
+	it("a whole-file copy's replace that repairs its parent's document names the issue and the failed window's files, not the completed window's", async () => {
 		const dir = tempDir();
 		await initGitRepo(dir);
 		const bank = new FakeBank();
@@ -2045,12 +2139,16 @@ describe("Hindsight append retain: actions, metadata and cut texts", () => {
 		const parentHeaderId = headerIdOf(parent);
 		appendToolTurn(parent, "read file a", "Read a.", [readA]);
 		await parent.endTurn();
+		const writeA = expectUuid(bank.requests.at(-1)?.operationId);
 		const held = bank.next("fail-later", { hold: true });
 		appendToolTurn(parent, "edit file b", "Edited b.", [editB(dir)]);
 		parent.emitEnd();
 		await arrival(held, "the parent's fail-later append of the edit of b");
 		const parentDocId = expectAppendDocumentId(heldRequest(held).documentId, parentHeaderId);
 		bank.failOperation(expectUuid(heldRequest(held).operationId));
+		expect(bank.operationReads.filter(read => read.operationId === writeA).map(read => read.status)).toEqual([
+			"completed",
+		]);
 		const forked = await parent.sessionManager.fork();
 		if (!forked) throw new Error("fork made no file");
 		await parent.stop();
