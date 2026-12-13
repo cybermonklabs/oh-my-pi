@@ -454,6 +454,7 @@ const warmReviveStateClasses: InputClasses<WarmReviveState> = {
 	// The session store the transcript lives in: never stored in the spec, never sent to a worker.
 	storage: "L",
 	live: "L",
+	liveOwn: "L",
 	// A per-call worker's approval and the offline provider gate are built again at each revive over these.
 	perCallGrants: "L",
 	allowedProvider: "L",
