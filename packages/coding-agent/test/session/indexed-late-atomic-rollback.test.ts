@@ -103,6 +103,36 @@ class GatedBackend implements SessionStorageBackend {
 		else this.titles.delete(dst);
 	}
 }
+
+// A backend without writeFullStream takes a rewrite's lines as one string and confirms it with readFull, so only
+// a streamed write reaches the read-back that digests the stored chunks.
+class ChunkedGatedBackend extends GatedBackend {
+	async writeFullStream(
+		path: string,
+		chunks: AsyncIterable<Uint8Array>,
+		_byteLength: number,
+		mtimeMs: number,
+		title?: SessionTitleUpdate,
+		expectedSize?: number | null,
+	): Promise<void> {
+		const parts: Uint8Array[] = [];
+		for await (const chunk of chunks) parts.push(chunk);
+		await this.writeFull(path, Buffer.concat(parts).toString("utf8"), mtimeMs, title, expectedSize);
+	}
+
+	async *readChunks(
+		path: string,
+		fromByte: number,
+		onTitle?: (title: SessionStorageReadTitle) => void,
+	): AsyncGenerator<Uint8Array> {
+		const text = this.files.get(path);
+		if (text === undefined) throw Object.assign(new Error(`ENOENT: ${path}`), { code: "ENOENT" });
+		onTitle?.(this.titles.get(path));
+		const bytes = Buffer.from(text, "utf8").subarray(fromByte);
+		for (let at = 0; at < bytes.byteLength; at += 7) yield bytes.subarray(at, at + 7);
+	}
+}
+
 describe("late atomic rollback preserves a newer durable write", () => {
 	it("keeps B durable when A's gated readback settles after B commits", async () => {
 		const backend = new GatedBackend();
@@ -144,41 +174,52 @@ describe("a failed atomic publish's read-back compares the stored bytes, not the
 	// counts as failed whenever the session's title metadata differs from the title slot the body carries (another
 	// store renamed the session meanwhile): the index rolls back to the old size, and the next guarded write of the
 	// session is refused as a conflict with what is stored.
-	it("keeps the stored body of writeTextAtomic when the session was renamed right after it stored", async () => {
-		const backend = new GatedBackend();
-		const storage = new IndexedSessionStorage(backend);
-		await storage.initialize();
-		const path = "titled.jsonl";
-		const base = "base-line\n";
-		await storage.writeText(path, base);
-		const body = [
-			serializeTitleSlot({ title: "Title in the body", source: "auto", updatedAt: "2026-11-01T00:00:00.000Z" }),
-			`${JSON.stringify({ type: "session", version: 3, id: "rollback", timestamp: "t0", cwd: "/cwd" })}\n`,
-			`${JSON.stringify({ type: "custom", customType: "pad", id: "p", parentId: null, data: "x".repeat(300) })}\n`,
-		].join("");
-		const renamed: SessionTitleUpdate = {
-			title: "Renamed by a peer",
-			source: "user",
-			updatedAt: "2026-11-02T00:00:00.000Z",
-		};
+	const BODY_LINES = [
+		serializeTitleSlot({ title: "Title in the body", source: "auto", updatedAt: "2026-11-01T00:00:00.000Z" }),
+		`${JSON.stringify({ type: "session", version: 3, id: "rollback", timestamp: "t0", cwd: "/cwd" })}\n`,
+		`${JSON.stringify({ type: "custom", customType: "pad", id: "p", parentId: null, data: "x".repeat(300) })}\n`,
+	];
+	const RENAMED: SessionTitleUpdate = {
+		title: "Renamed by a peer",
+		source: "user",
+		updatedAt: "2026-11-02T00:00:00.000Z",
+	};
 
-		backend.storeThenFail = 1;
-		backend.titleAfterStore = renamed;
-		const outcome = await storage.writeTextAtomic(path, body, { expectedSize: Buffer.byteLength(base) }).then(
-			() => "landed",
-			(err: unknown) => `failed: ${err instanceof Error ? err.message : String(err)}`,
-		);
+	for (const { how, Backend, lines } of [
+		{ how: "writeTextAtomic, compared whole", Backend: GatedBackend, lines: false },
+		{ how: "writeLinesAtomic, compared by its streamed digest", Backend: ChunkedGatedBackend, lines: true },
+	]) {
+		it(`keeps the stored body of ${how}, when the session was renamed right after it stored`, async () => {
+			const backend = new Backend();
+			const storage = new IndexedSessionStorage(backend);
+			await storage.initialize();
+			const path = "titled.jsonl";
+			const base = "base-line\n";
+			await storage.writeText(path, base);
+			const body = BODY_LINES.join("");
 
-		const size = Buffer.byteLength(body);
-		expect({
-			outcome,
-			stored: backend.files.get(path) === body,
-			size: storage.statSync(path).size,
-			// Every reader lays the peer's title over the stored body.
-			title: (await storage.readText(path)).slice(0, serializeTitleSlot(renamed).length),
-		}).toEqual({ outcome: "landed", stored: true, size, title: serializeTitleSlot(renamed) });
-		storage.writeTextSync(path, "next\n", { expectedSize: size });
-		await storage.drain();
-		expect(backend.files.get(path)).toBe("next\n");
-	}, 10_000);
+			backend.storeThenFail = 1;
+			backend.titleAfterStore = RENAMED;
+			const expectedSize = Buffer.byteLength(base);
+			const published = lines
+				? storage.writeLinesAtomic(path, BODY_LINES, { expectedSize })
+				: storage.writeTextAtomic(path, body, { expectedSize });
+			const outcome = await published.then(
+				() => "landed",
+				(err: unknown) => `failed: ${err instanceof Error ? err.message : String(err)}`,
+			);
+
+			const size = Buffer.byteLength(body);
+			expect({
+				outcome,
+				stored: backend.files.get(path) === body,
+				size: storage.statSync(path).size,
+				// Every reader lays the peer's title over the stored body.
+				title: (await storage.readText(path)).slice(0, serializeTitleSlot(RENAMED).length),
+			}).toEqual({ outcome: "landed", stored: true, size, title: serializeTitleSlot(RENAMED) });
+			storage.writeTextSync(path, "next\n", { expectedSize: size });
+			await storage.drain();
+			expect(backend.files.get(path)).toBe("next\n");
+		}, 10_000);
+	}
 });
