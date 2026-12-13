@@ -278,6 +278,8 @@
 - Fixed running subagent costs disappearing from the original session after returning from a fork.
 - SQL roster reads parse only subagents' opening metadata and advisors' headers, using bounded windows and retrying transcripts rewritten during a scan instead of loading each transcript whole.
 - SQL and Redis session reads show another process's renamed or cleared title immediately, with the transcript version it belongs to, without keeping titles in the in-memory index.
+- SQL chunked reads keep titles paired with their transcript bytes, including on early close. On MySQL this holds for clients with `reserve()`, which read in a transaction-local snapshot without changing the connection's default isolation or holding a second pool connection for the completion check.
+- A MySQL title update that changes no row no longer reports success when a peer replaced the session with different title metadata or modification time.
 - Closing a SQL subagent session releases its path from its parent's lease records, and moving that closed path no longer puts it back under the parent's lease.
 - Under `OMP_SESSION_EXCLUSIVE=1`, `flush()`, `flushSync()` and `close()` reject with `SessionExclusiveStopError` after the stop line when any entry remains unsaved. A switch interrupted by the stop keeps the stopped session's entries and claim, and RPC and print mode exit 1 without a crash dump; a stop that left every entry saved still flushes and closes cleanly.
 - A SQL write refused by the lease fence during a sealed main session's close now reports the exclusive stop, or saves the entries and copies artifacts to a sibling without exclusive mode. A sealed subagent transcript keeps its existing close behavior.
