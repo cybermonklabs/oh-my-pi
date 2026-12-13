@@ -74,6 +74,7 @@
 
 ### Changed
 
+- Extension `context` hooks and `/context` no longer see secrets in reopened failed replies in plaintext: they see the placeholders the model was sent, as only tool execution receives secrets in plaintext.
 - A subagent parked while its worker still runs another no longer keeps a reviver closure on the main thread and on the worker: main keeps its adoption as plain data, and the worker keeps its revive state in one table, so it still revives warm on a follow-up.
 - A skill rediscovery that finds the same skills keeps the list subagents share, rather than leaving each later spawn and parked child with another copy.
 - Resuming or switching to a session whose provider was removed now walks that model's exact `retry.fallbackChains` key to the same model under its new provider, or refuses with `--model` and migration-key remedies instead of silently using the default model
