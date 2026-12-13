@@ -1041,14 +1041,16 @@ struct LongestWord {
 
 impl LongestWord {
 	/// For the `compiled` patterns, read as the primary matcher `regex` reads
-	/// them under its effective NFA budget `size_limit`. `Ok(None)` means no
-	/// extension is needed; `Err` means the required auxiliary matcher failed
-	/// to build within those limits.
+	/// them under its effective NFA budget `size_limit`, with `.` matching any
+	/// character but the record `terminator`. `Ok(None)` means no extension is
+	/// needed; `Err` means the required auxiliary matcher failed to build
+	/// within those limits.
 	fn new<P: AsRef<str>>(
 		regex: &RegexMatcher,
 		compiled: &[P],
 		ignore_case: bool,
 		unicode: bool,
+		terminator: u8,
 		size_limit: usize,
 	) -> Result<Option<Self>, String> {
 		if compiled.len() < 2 && !compiled.iter().any(|pattern| pattern.as_ref().contains(['|', '*', '+', '?', '{'])) {
@@ -1065,7 +1067,14 @@ impl LongestWord {
 					.utf8_empty(false)
 					.nfa_size_limit(Some(size_limit)),
 			)
-			.syntax(syntax::Config::new().case_insensitive(ignore_case).unicode(unicode).utf8(false).nest_limit(WRAPPED_NEST_LIMIT))
+			.syntax(
+				syntax::Config::new()
+					.case_insensitive(ignore_case)
+					.unicode(unicode)
+					.utf8(false)
+					.line_terminator(terminator)
+					.nest_limit(WRAPPED_NEST_LIMIT),
+			)
 			.build(&format!(r"\b{{start-half}}(?:{alternation})\b{{end-half}}"))
 			.map_err(|error| match (error.size_limit(), error.syntax_error()) {
 				(Some(limit), _) => format!("longest word matcher exceeds size limit of {limit} bytes"),
@@ -1126,10 +1135,17 @@ type ScratchFn = Box<dyn Fn() -> Scratch + Send + Sync>;
 impl ByteWords {
 	/// The reading of `patterns`, compiled as the regex crate's matcher
 	/// compiles them under `-w` (`word`), `-x` (`line`), `-i`, and its
-	/// effective NFA budget `size_limit`. `Ok(None)` means no word edge is
-	/// read; `Err` means parsing or NFA construction failed within those
-	/// limits.
-	fn new<P: AsRef<str>>(patterns: &[P], word: bool, line: bool, ignore_case: bool, size_limit: usize) -> Result<Option<Self>, String> {
+	/// effective NFA budget `size_limit`, with `.` matching any character but
+	/// the record `terminator`. `Ok(None)` means no word edge is read; `Err`
+	/// means parsing or NFA construction failed within those limits.
+	fn new<P: AsRef<str>>(
+		patterns: &[P],
+		word: bool,
+		line: bool,
+		ignore_case: bool,
+		terminator: u8,
+		size_limit: usize,
+	) -> Result<Option<Self>, String> {
 		let word = word && !line;
 		if patterns.is_empty() || !(word || patterns.iter().any(|pattern| holds_word_assertion(pattern.as_ref()))) {
 			return Ok(None);
@@ -1142,7 +1158,12 @@ impl ByteWords {
 		} else {
 			alternation
 		};
-		let hir = syntax::parse_with(&pattern, &syntax::Config::new().case_insensitive(ignore_case).utf8(false).nest_limit(WRAPPED_NEST_LIMIT))
+		let config = syntax::Config::new()
+			.case_insensitive(ignore_case)
+			.utf8(false)
+			.line_terminator(terminator)
+			.nest_limit(WRAPPED_NEST_LIMIT);
+		let hir = syntax::parse_with(&pattern, &config)
 			.map_err(|error| format!("word matcher: {}", engine_error_line(&error.to_string())))?;
 		let nfa = thompson::Compiler::new()
 			.configure(thompson::Config::new().utf8(false).which_captures(thompson::WhichCaptures::None).nfa_size_limit(Some(size_limit)))
@@ -1466,9 +1487,16 @@ fn rust_matcher<P: AsRef<str>>(
 	ignore_case: bool,
 	size_limit: usize,
 ) -> Result<GrepMatcher, String> {
-	let words = if locale_utf8 { ByteWords::new(compiled, cli.word, cli.line_regexp, ignore_case, size_limit)? } else { None };
+	// `.` matches a newline where a NUL ends each record (`-z`), as in the
+	// primary matcher.
+	let terminator = if cli.null_data { b'\0' } else { b'\n' };
+	let words = if locale_utf8 {
+		ByteWords::new(compiled, cli.word, cli.line_regexp, ignore_case, terminator, size_limit)?
+	} else {
+		None
+	};
 	let longest = if cli.only_matching && cli.word && !cli.line_regexp {
-		LongestWord::new(&regex, compiled, ignore_case, unicode, size_limit)?
+		LongestWord::new(&regex, compiled, ignore_case, unicode, terminator, size_limit)?
 	} else {
 		None
 	};
@@ -1537,7 +1565,9 @@ fn build_matcher(
 		.word(cli.word && !cli.line_regexp)
 		.whole_line(cli.line_regexp);
 	if cli.null_data {
-		builder.line_terminator(Some(b'\0'));
+		// A NUL ends each record, so `.` matches a newline, as in GNU grep, and
+		// never the NUL.
+		builder.line_terminator(Some(b'\0')).dot_matches_new_line(true);
 	}
 	if mode == MatchMode::Fixed {
 		let escaped: Vec<String> = patterns
@@ -5040,26 +5070,26 @@ mod tests {
 	#[test]
 	fn word_matchers_refuse_past_limits_instead_of_dropping_checks() {
 		let regex = RegexMatcherBuilder::new().build("a").unwrap();
-		assert!(LongestWord::new(&regex, &["abc"], false, true, ENGINE_SIZE_LIMIT).unwrap().is_none());
-		let size_err = LongestWord::new(&regex, &[r"a|a \w{1000}"], false, true, 1 << 10).err().unwrap();
+		assert!(LongestWord::new(&regex, &["abc"], false, true, b'\n', ENGINE_SIZE_LIMIT).unwrap().is_none());
+		let size_err = LongestWord::new(&regex, &[r"a|a \w{1000}"], false, true, b'\n', 1 << 10).err().unwrap();
 		assert_eq!(size_err, "longest word matcher exceeds size limit of 1024 bytes");
 		let deep = format!("a|{}a-{}", "(".repeat(250), ")".repeat(250));
-		let nest_err = LongestWord::new(&regex, &[deep.as_str()], false, true, ENGINE_SIZE_LIMIT).err().unwrap();
+		let nest_err = LongestWord::new(&regex, &[deep.as_str()], false, true, b'\n', ENGINE_SIZE_LIMIT).err().unwrap();
 		assert_eq!(
 			nest_err,
 			format!("longest word matcher: exceed the maximum number of nested parentheses/brackets ({WRAPPED_NEST_LIMIT})")
 		);
 
-		assert!(ByteWords::new(&["abc"], false, false, false, ENGINE_SIZE_LIMIT).unwrap().is_none());
-		let bw_size_err = ByteWords::new(&[r"a|a \w{1000}"], true, false, false, 1 << 10).err().unwrap();
+		assert!(ByteWords::new(&["abc"], false, false, false, b'\n', ENGINE_SIZE_LIMIT).unwrap().is_none());
+		let bw_size_err = ByteWords::new(&[r"a|a \w{1000}"], true, false, false, b'\n', 1 << 10).err().unwrap();
 		assert_eq!(bw_size_err, "word matcher exceeds size limit of 1024 bytes");
-		let bw_nest_err = ByteWords::new(&[deep.as_str()], true, false, false, ENGINE_SIZE_LIMIT).err().unwrap();
+		let bw_nest_err = ByteWords::new(&[deep.as_str()], true, false, false, b'\n', ENGINE_SIZE_LIMIT).err().unwrap();
 		assert_eq!(
 			bw_nest_err,
 			format!("word matcher: exceed the maximum number of nested parentheses/brackets ({WRAPPED_NEST_LIMIT})")
 		);
 		let deep_x = format!(r"\<a|{}a-{}", "(".repeat(250), ")".repeat(250));
-		let bw_x_err = ByteWords::new(&[deep_x.as_str()], false, true, false, ENGINE_SIZE_LIMIT).err().unwrap();
+		let bw_x_err = ByteWords::new(&[deep_x.as_str()], false, true, false, b'\n', ENGINE_SIZE_LIMIT).err().unwrap();
 		assert_eq!(
 			bw_x_err,
 			format!("word matcher: exceed the maximum number of nested parentheses/brackets ({WRAPPED_NEST_LIMIT})")
@@ -5082,15 +5112,12 @@ mod tests {
 
 	async fn assert_bounded_unicode_primary_refuses_auxiliary_error(flags: &str, small: &str, large: &str) {
 		let normal = run_in_locale(&[flags, small], "é\n".as_bytes(), "C.UTF-8").await;
-		eprintln!("{flags} Unicode primary with normal auxiliary budget: {normal:?}");
 		assert_eq!(normal, (0, b"1\n".to_vec(), String::new()));
 
 		let primary_fallback = run_with_auxiliary_size_limit(&[flags, large], b"a\n", 1 << 10).await;
-		eprintln!("{flags} primary refusal with small auxiliary budget: {primary_fallback:?}");
 		assert_eq!(primary_fallback, (0, b"1\n".to_vec(), String::new()));
 
 		let auxiliary_refusal = run_with_auxiliary_size_limit(&[flags, small], "é\n".as_bytes(), 1 << 10).await;
-		eprintln!("{flags} successful Unicode primary, required auxiliary failure: {auxiliary_refusal:?}");
 		assert_eq!(
 			auxiliary_refusal,
 			(2, Vec::new(), "grep: word matcher exceeds size limit of 1024 bytes\n".to_owned())

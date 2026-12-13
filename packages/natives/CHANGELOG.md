@@ -2,10 +2,15 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Changed the shell's built-in `grep` to refuse with exit 2 and the limit or syntax error when a word matcher it needs for `-w`, `\<`, `\>`, `\b`, `\B` or `-o -w` cannot build within the engine's limits ([#22016](https://github.com/can1357/oh-my-pi/pull/22016) by [@sjawhar](https://github.com/sjawhar)).
+
 ### Fixed
 
 - Fixed the shell's built-in `grep` in a UTF-8 locale missing `-w` matches beside a byte that is not valid UTF-8, and reading such a byte for `\<`, `\>`, `\b` and `\B` otherwise than GNU grep: a letter's byte (`\377`, `ÿ`) is now a word character there ([#22016](https://github.com/can1357/oh-my-pi/pull/22016) by [@sjawhar](https://github.com/sjawhar)).
-- Fixed the shell's built-in `grep -o -w` printing the first alternative instead of the longest word match at a start, and refusing with exit 2 if a required word matcher cannot build within the engine's limits ([#22016](https://github.com/can1357/oh-my-pi/pull/22016) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed the shell's built-in `grep -o -w` printing the first alternative instead of the longest word match at a start ([#22016](https://github.com/can1357/oh-my-pi/pull/22016) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed the shell's built-in `grep -z` stopping `.` at a newline inside a record, where GNU grep matches the newline, also with `-w`, `\<`, `\>`, `\b`, `\B` and `-o -w` ([#22016](https://github.com/can1357/oh-my-pi/pull/22016) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.4.5] - 2026-12-05
 
