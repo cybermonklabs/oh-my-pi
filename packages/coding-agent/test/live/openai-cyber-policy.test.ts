@@ -79,7 +79,10 @@ function gptLiveServer(hooks: ServerHooks = {}) {
 
 function transportFor(base: string, holdReason: () => string | undefined): OpenAILiveTransport {
 	return new OpenAILiveTransport({
-		registry: { getProviderBaseUrl: () => base, getApiKeyForProvider: async () => "sk-test" },
+		registry: {
+			getProviderBaseUrl: () => base,
+			getApiKeyWithCredentialForProvider: async () => ({ apiKey: "sk-test" }),
+		},
 		sessionId: "s1",
 		instructions: "Be brief.",
 		sdpOffer: "v=0 offer",
@@ -226,10 +229,10 @@ function liveCall(base: string, closure: CyberPolicyClosure, onKey: () => void =
 		modelRegistry: {
 			authStorage: {},
 			getProviderBaseUrl: () => base,
-			getApiKeyForProvider: async () => {
+			getApiKeyWithCredentialForProvider: async () => {
 				keyLookups++;
 				onKey();
-				return "sk-test";
+				return { apiKey: "sk-test" };
 			},
 		},
 		settings: Settings.isolated({ "live.provider": "openai" }),

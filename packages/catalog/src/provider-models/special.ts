@@ -18,13 +18,14 @@ import { DEVIN_DEFAULT_BASE_URL } from "../wire/devin";
 import { unionAccountCatalogs } from "./account-access";
 import { toModelSpec } from "./bundled-references";
 import { resolveModelCacheProviderId } from "./cache-provider-id";
+import type { DiscoveryKeySource } from "../discovery/key-source";
 
 // ---------------------------------------------------------------------------
 // OpenAI Codex
 // ---------------------------------------------------------------------------
 
 /** One Codex OAuth account to fetch a catalog for. */
-export interface OpenAICodexAccount {
+export interface OpenAICodexAccount extends DiscoveryKeySource {
 	/** OAuth access token used for `Authorization: Bearer ...`. */
 	accessToken: string;
 	/** ChatGPT account id sent as the `chatgpt-account-id` header. */
@@ -75,6 +76,7 @@ export function openaiCodexModelManagerOptions(
 								accountId: account.accountId,
 								result: await fetchCodexModels({
 									accessToken: account.accessToken,
+									rereadApiKey: account.rereadApiKey,
 									accountId: account.accountId,
 									baseUrl,
 									clientVersion,
@@ -121,7 +123,7 @@ function unionCodexModels(
 // Cursor
 // ---------------------------------------------------------------------------
 
-export interface CursorModelManagerConfig {
+export interface CursorModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	clientVersion?: string;
@@ -137,7 +139,7 @@ export function cursorModelManagerOptions(config: CursorModelManagerConfig = {})
 			? {
 					fetchDynamicModels: async () => {
 						const { fetchCursorUsableModels } = await cursorDiscovery();
-						return fetchCursorUsableModels({ apiKey, baseUrl, clientVersion });
+						return fetchCursorUsableModels({ apiKey, rereadApiKey: config.rereadApiKey, baseUrl, clientVersion });
 					},
 				}
 			: undefined),
@@ -275,7 +277,7 @@ export function getGitLabDuoModels(): Model<Api>[] {
 // GitLab Duo Workflow
 // ---------------------------------------------------------------------------
 
-export interface GitLabDuoWorkflowModelManagerConfig {
+export interface GitLabDuoWorkflowModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -309,6 +311,7 @@ export function gitLabDuoWorkflowModelManagerOptions(
 					fetchDynamicModels: async () =>
 						fetchGitLabDuoWorkflowModels({
 							apiKey,
+							rereadApiKey: config.rereadApiKey,
 							baseUrl: config.baseUrl,
 							fetch: config.fetch,
 							namespaceId: config.namespaceId,
@@ -335,7 +338,7 @@ function gitLabDuoWorkflowModelCacheProviderId(apiKey: string, config: GitLabDuo
 // Devin (Codeium Cascade)
 // ---------------------------------------------------------------------------
 
-export interface DevinModelManagerConfig {
+export interface DevinModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: DevinModelDiscoveryOptions["fetch"];
@@ -357,7 +360,7 @@ export function devinModelManagerOptions(config: DevinModelManagerConfig = {}): 
 			? {
 					fetchDynamicModels: async () => {
 						const { fetchDevinModels } = await devinDiscovery();
-						return fetchDevinModels({ apiKey, baseUrl, fetch });
+						return fetchDevinModels({ apiKey, rereadApiKey: config.rereadApiKey, baseUrl, fetch });
 					},
 				}
 			: undefined),
@@ -415,7 +418,7 @@ export function cloudflareWorkersAiModelManagerOptions(): ModelManagerOptions<"w
 }
 
 /** Credentials and endpoint overrides for the TypeSafe catalog manager. */
-export interface TypeSafeModelManagerConfig {
+export interface TypeSafeModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -444,7 +447,12 @@ export function typesafeModelManagerOptions(config: TypeSafeModelManagerConfig =
 		...(apiKey
 			? {
 					fetchDynamicModels: async () => {
-						const discovered = await fetchTypeSafeModels({ apiKey, baseUrl, fetch: config.fetch });
+						const discovered = await fetchTypeSafeModels({
+							apiKey,
+							rereadApiKey: config.rereadApiKey,
+							baseUrl,
+							fetch: config.fetch,
+						});
 						if (!discovered) return discovered;
 						const listed = new Set(discovered.map(model => model.id));
 						return [...discovered, ...staticModels.filter(model => !listed.has(model.id))];

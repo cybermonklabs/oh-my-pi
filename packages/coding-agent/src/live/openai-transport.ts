@@ -72,14 +72,16 @@ type Lifecycle = "idle" | "connecting" | "connected" | "closing" | "closed";
 export interface OpenAILiveRoute {
 	/** Base URL the live paths hang off, e.g. `https://api.openai.com/v1`. */
 	baseUrl: string;
-	/** The `openai` provider's key, the bearer of the session request and the sideband. */
+	/** The `openai` provider's key as resolved when the call connects. */
 	apiKey: string;
+	/** The key comes from a `!command` with `apiKeyMaxAgeSeconds`: each send resolves it again. */
+	rereadable: boolean;
 	/** GPT-Live model. */
 	model: string;
 }
 
 /** The model registry calls the route needs. */
-export type OpenAILiveRegistry = Pick<ModelRegistry, "getProviderBaseUrl" | "getApiKeyForProvider">;
+export type OpenAILiveRegistry = Pick<ModelRegistry, "getProviderBaseUrl" | "getApiKeyWithCredentialForProvider">;
 
 /**
  * The route of a GPT-Live call: the `openai` provider's key as omp resolves it for any OpenAI model
@@ -90,14 +92,15 @@ export async function resolveOpenAILiveRoute(
 	registry: OpenAILiveRegistry,
 	sessionId: string,
 ): Promise<OpenAILiveRoute> {
-	const apiKey = await registry.getApiKeyForProvider(OPENAI_PROVIDER, sessionId);
+	const resolved = await registry.getApiKeyWithCredentialForProvider(OPENAI_PROVIDER, sessionId);
+	const apiKey = resolved?.apiKey;
 	if (!apiKey || apiKey === kNoAuth) {
 		throw new Error(
 			"live.provider openai: the openai provider has no key (its apiKey in models.yml, or OPENAI_API_KEY)",
 		);
 	}
 	const baseUrl = registry.getProviderBaseUrl(OPENAI_PROVIDER)?.trim() || DEFAULT_OPENAI_BASE_URL;
-	return { baseUrl, apiKey, model: OPENAI_LIVE_MODEL };
+	return { baseUrl, apiKey, rereadable: resolved?.rereadable === true, model: OPENAI_LIVE_MODEL };
 }
 
 /** Appends `path` to the base URL's path, keeping its query. */
@@ -293,11 +296,8 @@ export class OpenAILiveTransport implements Pick<
 	#handedOverOffsetMs = Number.NEGATIVE_INFINITY;
 	/** The speaker of the transcript line being said, and its words so far; see {@link #mapEvent}. */
 	#line: { role: "user" | "assistant"; text: string } | undefined;
-	/**
-	 * Removes the key from server text bound for an error or a log; set once the key is resolved. The key
-	 * stays in this closure for the call's life, as it does in the sideband's headers.
-	 */
-	#redact: (text: string) => string = text => text;
+	/** Every key this call has resolved, which {@link #redact} removes from server text. */
+	readonly #keys = new Set<string>();
 
 	constructor(options: OpenAILiveTransportOptions) {
 		this.#options = options;
@@ -338,7 +338,7 @@ export class OpenAILiveTransport implements Pick<
 	async #connect(): Promise<void> {
 		// Resolved here, not before the transport exists, so a close while the key resolves stops the call.
 		const route = await resolveOpenAILiveRoute(this.#options.registry, this.#options.sessionId);
-		this.#redact = text => redactKey(text, route.apiKey);
+		this.#keys.add(route.apiKey);
 		if (this.#state !== "connecting") throw new Error("Live transport is closed");
 		let offer = this.#options.sdpOffer;
 		let peer: LiveWebRtcPeer | undefined;
@@ -357,9 +357,33 @@ export class OpenAILiveTransport implements Pick<
 			this.#sdpAnswer = session.answer;
 		}
 		if (this.#state !== "connecting") throw new Error("Live transport is closed");
-		await this.#connectSideband(openAILiveAttachUrl(route.baseUrl, session.id), route.apiKey);
+		await this.#connectSideband(openAILiveAttachUrl(route.baseUrl, session.id), route);
 		if (this.#state !== "connecting") throw new Error("Live transport is closed");
 		this.#state = "connected";
+	}
+
+	/** `text` with each key this call resolved replaced: a server can echo the bearer back in any text it sends. */
+	#redact(text: string): string {
+		let redacted = text;
+		for (const key of this.#keys) redacted = redactKey(redacted, key);
+		return redacted;
+	}
+
+	/**
+	 * The key for the next send. An age-limited `!command` key is resolved again here, after every wait
+	 * before the send, so the caller reads the hold and sends in the step after this resolves.
+	 */
+	async #sendKey(route: OpenAILiveRoute): Promise<string> {
+		if (!route.rereadable) return route.apiKey;
+		const resolved = await this.#options.registry.getApiKeyWithCredentialForProvider(
+			OPENAI_PROVIDER,
+			this.#options.sessionId,
+			{ signal: this.#requestSignal },
+		);
+		const apiKey = resolved?.apiKey && resolved.apiKey !== kNoAuth ? resolved.apiKey : route.apiKey;
+		this.#keys.add(apiKey);
+		if (this.#state !== "connecting") throw new Error("Live transport is closed");
+		return apiKey;
 	}
 
 	#createPeer(): LiveWebRtcPeer {
@@ -392,12 +416,13 @@ export class OpenAILiveTransport implements Pick<
 			session: { model: route.model, instructions: this.#options.instructions, delegation: { type: "client" } },
 			transport: { type: "webrtc", sdp: offer },
 		};
+		const apiKey = await this.#sendKey(route);
 		// The request carries the instructions and the key: read the hold in its step, so a held request is not sent.
 		this.#throwIfHeld();
 		const response = await fetch(url, {
 			method: "POST",
 			headers: {
-				Authorization: `Bearer ${route.apiKey}`,
+				Authorization: `Bearer ${apiKey}`,
 				Accept: "application/json",
 				"Content-Type": "application/json",
 			},
@@ -410,10 +435,7 @@ export class OpenAILiveTransport implements Pick<
 		// Server text is redacted before it is cut, so a cut cannot leave part of an echoed key behind.
 		if (response.status >= 300 && response.status < 400) {
 			await response.body?.cancel();
-			const location = bounded(
-				redactKey(response.headers.get("location") ?? "nowhere", route.apiKey),
-				MAX_LOCATION_LENGTH,
-			);
+			const location = bounded(this.#redact(response.headers.get("location") ?? "nowhere"), MAX_LOCATION_LENGTH);
 			throw new Error(
 				`GPT-Live session request was redirected (${response.status}) to ${location}; no redirect is followed`,
 			);
@@ -421,7 +443,7 @@ export class OpenAILiveTransport implements Pick<
 		const received = await readBodyCapped(response, MAX_SESSION_RESPONSE_BYTES);
 		const text = received ? new TextDecoder().decode(received.bytes) : "";
 		if (!response.ok) {
-			const reply = redactKey(text.trim().replaceAll(/\s+/g, " "), route.apiKey);
+			const reply = this.#redact(text.trim().replaceAll(/\s+/g, " "));
 			const detail = bounded(reply || response.statusText, MAX_ERROR_BODY_LENGTH);
 			throw new Error(`GPT-Live session failed (${response.status}): ${detail}`);
 		}
@@ -440,11 +462,11 @@ export class OpenAILiveTransport implements Pick<
 		return { id, answer: sdp };
 	}
 
-	async #connectSideband(url: string, apiKey: string): Promise<void> {
+	async #connectSideband(url: string, route: OpenAILiveRoute): Promise<void> {
 		let failure = new Error("GPT-Live sideband connection failed");
 		for (let attempt = 0; attempt < SIDEBAND_CONNECT_ATTEMPTS; attempt++) {
 			try {
-				await this.#openSideband(url, apiKey);
+				await this.#openSideband(url, await this.#sendKey(route));
 				return;
 			} catch (cause) {
 				failure = toError(cause);

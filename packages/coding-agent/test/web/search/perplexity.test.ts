@@ -11,9 +11,15 @@ const RESPONSES_URL = "https://api.perplexity.ai/v1/responses";
 const apiKeyAuthStorage = {
 	oauth: { access: async () => undefined },
 	keys: {
-		get: async (provider: string) => {
-			if (provider === "perplexity") return process.env.PERPLEXITY_API_KEY;
-			if (provider === "openrouter") return process.env.OPENROUTER_API_KEY;
+		getWithCredential: async (provider: string) => {
+			if (provider === "perplexity") {
+				const apiKey = process.env.PERPLEXITY_API_KEY;
+				return apiKey ? { apiKey } : undefined;
+			}
+			if (provider === "openrouter") {
+				const apiKey = process.env.OPENROUTER_API_KEY;
+				return apiKey ? { apiKey } : undefined;
+			}
 			return undefined;
 		},
 		source: (provider: string) => {
@@ -281,7 +287,7 @@ const OAUTH_ASK_URL = "https://www.perplexity.ai/rest/sse/perplexity_ask";
 const oauthAuthStorage = {
 	oauth: { access: async () => ({ accessToken: "test-oauth-token" }) },
 	keys: {
-		get: async () => undefined,
+		getWithCredential: async () => undefined,
 		source: (provider: string) => (provider === "perplexity" ? { kind: "oauth", concrete: true } : undefined),
 	},
 } as unknown as AuthStorage;
@@ -289,7 +295,7 @@ const oauthAuthStorage = {
 const anonymousAuthStorage = {
 	oauth: { access: async () => undefined },
 	keys: {
-		get: async () => undefined,
+		getWithCredential: async () => undefined,
 		source: () => undefined,
 	},
 } as unknown as AuthStorage;
@@ -476,12 +482,14 @@ describe("Perplexity OAuth transport failure (issue #5315)", () => {
 		else process.env.PERPLEXITY_COOKIES = savedCookies;
 	});
 
-	// Mirrors production: an active OAuth session makes keys.get("perplexity")
+	// Mirrors production: an active OAuth session makes keys.getWithCredential("perplexity")
 	// return the OAuth JWT itself, and keys.source reports origin "oauth".
+	const sessionToken = "oauth-session-jwt";
 	const oauthOriginStorage = {
-		oauth: { access: async () => ({ accessToken: "oauth-session-jwt" }) },
+		oauth: { access: async () => ({ accessToken: sessionToken }) },
 		keys: {
-			get: async (provider: string) => (provider === "perplexity" ? "oauth-session-jwt" : undefined),
+			getWithCredential: async (provider: string) =>
+				provider === "perplexity" ? { apiKey: sessionToken } : undefined,
 			source: (provider: string) => (provider === "perplexity" ? { kind: "oauth", concrete: true } : undefined),
 		},
 		limits: { rotate: async () => ({ switched: false }) },
@@ -668,7 +676,7 @@ describe("Perplexity OpenRouter auto-chain admission (issue #3251)", () => {
 		const openrouterOnly = {
 			oauth: { access: async () => undefined },
 			keys: {
-				get: async () => undefined,
+				getWithCredential: async () => undefined,
 				source: (provider: string) => (provider === "openrouter" ? { kind: "env", concrete: true } : undefined),
 			},
 		} as unknown as AuthStorage;
@@ -686,7 +694,7 @@ describe("Perplexity OpenRouter auto-chain admission (issue #3251)", () => {
 		const perplexityOnly = {
 			oauth: { access: async () => undefined },
 			keys: {
-				get: async () => undefined,
+				getWithCredential: async () => undefined,
 				source: (provider: string) => (provider === "perplexity" ? { kind: "env", concrete: true } : undefined),
 			},
 		} as unknown as AuthStorage;
@@ -725,7 +733,7 @@ describe("Perplexity Authentication order", () => {
 		const mixedAuthStorage = {
 			oauth: { access: async () => ({ accessToken: "test-oauth-token" }) },
 			keys: {
-				get: async () => undefined,
+				getWithCredential: async () => undefined,
 				source: (provider: string) => (provider === "perplexity" ? { kind: "oauth", concrete: true } : undefined),
 			},
 		} as unknown as AuthStorage;
@@ -744,10 +752,12 @@ describe("Perplexity Authentication order", () => {
 		delete process.env.PERPLEXITY_COOKIES;
 		delete Bun.env.PERPLEXITY_COOKIES;
 
+		const storedKey = ["stored", "value"].join("-");
 		const oauthAndApiKeyAuthStorage = {
 			oauth: { access: async () => ({ accessToken: "oauth-token" }) },
 			keys: {
-				get: async (provider: string) => (provider === "perplexity" ? "api-key" : undefined),
+				getWithCredential: async (provider: string) =>
+					provider === "perplexity" ? { apiKey: storedKey } : undefined,
 				source: (provider: string) => (provider === "perplexity" ? { kind: "oauth", concrete: true } : undefined),
 			},
 		} as unknown as AuthStorage;

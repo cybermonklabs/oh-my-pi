@@ -4,8 +4,9 @@ import type { ModelManagerOptions } from "../model-manager";
 import type { FetchImpl, ModelSpec } from "../types";
 import { discoveryFetch } from "../utils";
 import { createBundledReferenceMap, createReferenceResolver } from "./bundled-references";
+import { type DiscoveryKeySource, resolveDiscoveryApiKey } from "../discovery/key-source";
 
-export interface OllamaCloudModelManagerConfig {
+export interface OllamaCloudModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -125,6 +126,9 @@ export function ollamaCloudModelManagerOptions(
 				method: "GET",
 				headers: createCloudHeaders(apiKey),
 				fetch: discoveryFetch(config?.fetch),
+				...(config?.rereadApiKey && {
+					prepareInit: async () => ({ headers: createCloudHeaders(await resolveDiscoveryApiKey(config, apiKey)) }),
+				}),
 				defaultDelayMs: OLLAMA_RETRY_DELAYS_MS,
 			});
 			if (!response.ok) {
@@ -142,7 +146,12 @@ export function ollamaCloudModelManagerOptions(
 					const providerReference = getProviderReferences().get(id);
 					let metadata: OllamaShowResponse | undefined;
 					try {
-						metadata = await fetchShowMetadata(baseUrl, apiKey, id, config?.fetch);
+						metadata = await fetchShowMetadata(
+							baseUrl,
+							await resolveDiscoveryApiKey(config ?? {}, apiKey),
+							id,
+							config?.fetch,
+						);
 					} catch {
 						metadata = undefined;
 					}

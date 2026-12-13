@@ -1,5 +1,6 @@
 import type { Model } from "@oh-my-pi/pi-ai";
 import { resolveOpenAIVendorBaseUrl } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
+import type { ApiKeyReread } from "@oh-my-pi/pi-ai/utils/call-key";
 import type { ProviderFileClient, ProviderFileHandle, ProviderFileUploadRequest } from "./provider-file-types";
 import type { FetchImpl } from "./uploader-runtime";
 
@@ -69,12 +70,12 @@ export function createOpenAIFileClient(
 	model: Model,
 	credential: string,
 	fetchImpl?: FetchImpl,
+	rereadApiKey?: ApiKeyReread,
 ): ProviderFileClient | null {
 	if (!isOfficialOpenAIResponsesModel(model)) return null;
 	if (credential.trim().length === 0) throw new Error("An OpenAI API credential is required for file uploads");
 
 	const request = fetchImpl ?? globalThis.fetch;
-	const authorization = `Bearer ${credential}`;
 
 	return {
 		provider: "openai",
@@ -87,6 +88,8 @@ export function createOpenAIFileClient(
 				fileName(uploadRequest),
 			);
 
+			const uploadCredential = rereadApiKey ? (await rereadApiKey()).apiKey : credential;
+			const authorization = `Bearer ${uploadCredential}`;
 			let response: Response;
 			try {
 				response = await request(OPENAI_FILES_URL, {
@@ -128,6 +131,8 @@ export function createOpenAIFileClient(
 			if (handle.provider !== "openai" || typeof handle.id !== "string" || handle.id.trim().length === 0) {
 				throw new Error("Cannot delete an invalid OpenAI file handle");
 			}
+			const deleteCredential = rereadApiKey ? (await rereadApiKey()).apiKey : credential;
+			const authorization = `Bearer ${deleteCredential}`;
 
 			let response: Response;
 			try {

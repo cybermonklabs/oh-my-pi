@@ -90,7 +90,11 @@ function liveCall(base: string, apiKey: () => Promise<string> = async () => KEY)
 	const transcripts: LiveTranscript[] = [];
 	let listener: ((event: AgentSessionEvent) => void) | undefined;
 	const session = {
-		modelRegistry: { authStorage: {}, getProviderBaseUrl: () => base, getApiKeyForProvider: apiKey },
+		modelRegistry: {
+			authStorage: {},
+			getProviderBaseUrl: () => base,
+			getApiKeyWithCredentialForProvider: async () => ({ apiKey: await apiKey() }),
+		},
 		settings: Settings.isolated({ "live.provider": "openai" }),
 		sessionId: "s1",
 		// The session tree's cyber-policy hold, which the call reads before each send to OpenAI; none stands here.

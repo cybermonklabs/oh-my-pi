@@ -1,6 +1,11 @@
-import { afterEach, describe, expect, test, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { OPENAI_HEADERS } from "@oh-my-pi/pi-catalog/wire/codex";
 import { kNoAuth } from "@oh-my-pi/pi-coding-agent/config/model-provider-discovery";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { clearConfigValueCache } from "@oh-my-pi/pi-coding-agent/config/resolve-config-value";
 import {
 	OpenAILiveTransport,
 	type OpenAILiveTransportOptions,
@@ -13,8 +18,11 @@ import {
 	buildSessionContextAppend,
 	type LiveServerEvent,
 } from "@oh-my-pi/pi-coding-agent/live/protocol";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import * as natives from "@oh-my-pi/pi-natives";
-import { logger } from "@oh-my-pi/pi-utils";
+import * as piUtils from "@oh-my-pi/pi-utils";
+import { logger, removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { type FakeClocks, type KeySource, keySource, useFakeClocks } from "../helpers/command-key";
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -28,12 +36,20 @@ interface ApiServerOptions {
 	answer?: () => Response;
 	/** Frames the sideband sends once attached. */
 	events?: unknown[];
+	/** How many sideband attaches are answered 404 before one is accepted; `onRefusedAttach` runs at each. */
+	refuseAttaches?: number;
+	onRefusedAttach?: () => void;
 }
 
 /** A local server speaking GPT-Live's public API, recording what it receives. */
 function liveApiServer(options: ApiServerOptions = {}) {
 	const posts: { request: Request; body: unknown }[] = [];
 	const upgrades: Request[] = [];
+	/**
+	 * The Authorization of every attach, refused or accepted, in arrival order, read as it arrives: a
+	 * request answered without an upgrade no longer exposes its headers once its response has gone out.
+	 */
+	const attachAuthorizations: Array<string | null> = [];
 	const received: unknown[] = [];
 	let nextMessage = (_: unknown) => {};
 	const server = Bun.serve({
@@ -48,9 +64,16 @@ function liveApiServer(options: ApiServerOptions = {}) {
 					Response.json({ session: { id: "live_123" }, transport: { sdp: "v=0 answer" } }, { status: 201 })
 				);
 			}
-			if (url.pathname === "/v1/live/sessions/live_123/attach" && srv.upgrade(request)) {
-				upgrades.push(request);
-				return undefined;
+			if (url.pathname === "/v1/live/sessions/live_123/attach") {
+				attachAuthorizations.push(request.headers.get("authorization"));
+				if (attachAuthorizations.length <= (options.refuseAttaches ?? 0)) {
+					options.onRefusedAttach?.();
+					return new Response("not found", { status: 404 });
+				}
+				if (srv.upgrade(request)) {
+					upgrades.push(request);
+					return undefined;
+				}
 			}
 			return new Response("not found", { status: 404 });
 		},
@@ -70,7 +93,15 @@ function liveApiServer(options: ApiServerOptions = {}) {
 		nextMessage = resolve;
 		return promise;
 	};
-	return { server, posts, upgrades, received, message, base: `http://127.0.0.1:${server.port}/v1` };
+	return {
+		server,
+		posts,
+		upgrades,
+		attachAuthorizations,
+		received,
+		message,
+		base: `http://127.0.0.1:${server.port}/v1`,
+	};
 }
 
 function transportFor(
@@ -79,7 +110,10 @@ function transportFor(
 	options: Partial<OpenAILiveTransportOptions> = {},
 ): OpenAILiveTransport {
 	return new OpenAILiveTransport({
-		registry: { getProviderBaseUrl: () => base, getApiKeyForProvider: async () => "sk-test" },
+		registry: {
+			getProviderBaseUrl: () => base,
+			getApiKeyWithCredentialForProvider: async () => ({ apiKey: "sk-test" }),
+		},
 		sessionId: "s1",
 		instructions: "Be brief.",
 		sdpOffer: "v=0 offer",
@@ -96,9 +130,9 @@ interface NativePeer {
 
 /**
  * Replaces the native media peer with a stand-in whose data channel opens at once, after `onOpen`
- * runs; returns each one made.
+ * runs; `onOffer` runs as it makes its SDP offer. Returns each one made.
  */
-function nativePeers(onOpen: (peer: NativePeer) => void = () => {}): NativePeer[] {
+function nativePeers(onOpen: (peer: NativePeer) => void = () => {}, onOffer: () => void = () => {}): NativePeer[] {
 	const made: NativePeer[] = [];
 	// bun's spyOn types a class export's implementation as `never`; a plain function (called with `new`) stands in.
 	const spy = vi.spyOn(natives, "LiveWebRtcPeer") as unknown as {
@@ -107,7 +141,10 @@ function nativePeers(onOpen: (peer: NativePeer) => void = () => {}): NativePeer[
 	spy.mockImplementation(function (onEvent) {
 		const peer = {
 			emit: (event: unknown) => onEvent(null, JSON.stringify(event)),
-			createOffer: async () => "v=0 native offer",
+			createOffer: async () => {
+				onOffer();
+				return "v=0 native offer";
+			},
 			acceptAnswer: async () => {},
 			waitForOpen: async () => onOpen(peer),
 			setMuted: () => {},
@@ -150,24 +187,31 @@ describe("GPT-Live route", () => {
 				asked.push(provider);
 				return "https://gateway.example/v1";
 			},
-			getApiKeyForProvider: async (provider: string, sessionId?: string) => {
+			getApiKeyWithCredentialForProvider: async (provider: string, sessionId?: string) => {
 				asked.push(`${provider} key for ${sessionId}`);
-				return "sk-test";
+				return { apiKey: "sk-test" };
 			},
 		};
 		expect(await resolveOpenAILiveRoute(registry, "s1")).toEqual({
 			baseUrl: "https://gateway.example/v1",
 			apiKey: "sk-test",
+			rereadable: false,
 			model: "gpt-live-1.1",
 		});
 		expect(asked).toEqual(["openai key for s1", "openai"]);
 	});
 
 	test("defaults to OpenAI's API, and refuses to start without a key", async () => {
-		const keyed = { getProviderBaseUrl: () => undefined, getApiKeyForProvider: async () => "sk-test" };
+		const keyed = {
+			getProviderBaseUrl: () => undefined,
+			getApiKeyWithCredentialForProvider: async () => ({ apiKey: "sk-test" }),
+		};
 		expect((await resolveOpenAILiveRoute(keyed, "s1")).baseUrl).toBe("https://api.openai.com/v1");
 		for (const key of [undefined, kNoAuth]) {
-			const keyless = { ...keyed, getApiKeyForProvider: async () => key };
+			const keyless = {
+				...keyed,
+				getApiKeyWithCredentialForProvider: async () => (key === undefined ? undefined : { apiKey: key }),
+			};
 			await expect(resolveOpenAILiveRoute(keyless, "s1")).rejects.toThrow(/openai provider has no key/);
 		}
 	});
@@ -503,9 +547,9 @@ describe("GPT-Live transport", () => {
 	test("a close while the key resolves makes no native peer and sends no session request", async () => {
 		const api = liveApiServer();
 		const peers = nativePeers();
-		const key = Promise.withResolvers<string>();
+		const key = Promise.withResolvers<{ apiKey: string }>();
 		const transport = transportFor(api.base, undefined, {
-			registry: { getProviderBaseUrl: () => api.base, getApiKeyForProvider: () => key.promise },
+			registry: { getProviderBaseUrl: () => api.base, getApiKeyWithCredentialForProvider: () => key.promise },
 			sdpOffer: undefined,
 		});
 		try {
@@ -514,7 +558,7 @@ describe("GPT-Live transport", () => {
 				(error: unknown) => `refused: ${String(error)}`,
 			);
 			await transport.close();
-			key.resolve("sk-test");
+			key.resolve({ apiKey: "sk-test" });
 			expect(await connecting).toStartWith("refused");
 			expect(peers).toEqual([]);
 			expect(api.posts).toEqual([]);
@@ -587,6 +631,170 @@ describe("GPT-Live transport", () => {
 			await transport.close();
 			// By identity: every Timeout equals every other under `toHaveBeenCalledWith`'s deep equality.
 			expect(clearTimer.mock.calls.some(([cleared]) => cleared === timer)).toBe(true);
+		} finally {
+			await transport.close();
+			api.server.stop(true);
+		}
+	});
+});
+
+describe("GPT-Live transport with an apiKeyMaxAgeSeconds `!command` key", () => {
+	let tempDir = "";
+	let authStorage: AuthStorage;
+	// Held for the whole test: a collected registry drops the limits its load registered.
+	let registry: ModelRegistry | undefined;
+	let clocks: FakeClocks;
+
+	function advance(ms: number): void {
+		clocks.monotonicMs += ms;
+		clocks.wallMs += ms;
+	}
+
+	beforeEach(async () => {
+		tempDir = path.join(os.tmpdir(), `pi-test-live-command-key-${Snowflake.next()}`);
+		fs.mkdirSync(tempDir, { recursive: true });
+		authStorage = await AuthStorage.create(":memory:");
+		clocks = useFakeClocks();
+		// The sideband's backoff waits on the monotonic clock, which only the test moves.
+		vi.spyOn(piUtils, "sleepLong").mockImplementation(async delayMs => advance(delayMs));
+	});
+
+	afterEach(() => {
+		// The outputs a test's key command printed are no later test's.
+		clearConfigValueCache();
+		registry = undefined;
+		authStorage.close();
+		removeSyncWithRetries(tempDir);
+	});
+
+	/** A registry from a models.yml whose `openai` provider points at `base` with `key` as its `!command` key. */
+	async function openaiRegistry(
+		base: string,
+		key: KeySource,
+		settings: Record<string, unknown>,
+	): Promise<ModelRegistry> {
+		const modelsPath = path.join(tempDir, "models.yml");
+		await Bun.write(
+			modelsPath,
+			JSON.stringify({ providers: { openai: { baseUrl: base, apiKey: `!${key.command}`, ...settings } } }),
+		);
+		return new ModelRegistry(authStorage, modelsPath);
+	}
+
+	function bearers(requests: readonly Request[]): Array<string | null> {
+		return requests.map(request => request.headers.get("authorization"));
+	}
+
+	test("with a limit of 2 s, a session request after a 3 s SDP offer carries the key command's new output, and the attach reuses it", async () => {
+		const api = liveApiServer();
+		const key = keySource(tempDir);
+		registry = await openaiRegistry(api.base, key, { apiKeyMaxAgeSeconds: 2 });
+		nativePeers(undefined, () => {
+			key.emit(key.token(2));
+			advance(3_000);
+		});
+		const transport = transportFor(api.base, undefined, { registry, sdpOffer: undefined });
+		try {
+			await transport.connect();
+			expect(bearers(api.posts.map(post => post.request))).toEqual([`Bearer ${key.token(2)}`]);
+			expect(api.attachAuthorizations).toEqual([`Bearer ${key.token(2)}`]);
+			expect(key.runs()).toBe(2);
+		} finally {
+			await transport.close();
+			api.server.stop(true);
+		}
+	});
+
+	test("with a limit of 2 s, an attach retried after the first attach failed at 3 s carries the key command's new output", async () => {
+		const key = keySource(tempDir);
+		const api = liveApiServer({
+			refuseAttaches: 1,
+			onRefusedAttach: () => {
+				key.emit(key.token(2));
+				advance(3_000);
+			},
+		});
+		registry = await openaiRegistry(api.base, key, { apiKeyMaxAgeSeconds: 2 });
+		const transport = transportFor(api.base, undefined, { registry });
+		try {
+			await transport.connect();
+			expect(bearers(api.posts.map(post => post.request))).toEqual([`Bearer ${key.token(1)}`]);
+			expect(api.attachAuthorizations).toEqual([`Bearer ${key.token(1)}`, `Bearer ${key.token(2)}`]);
+			expect(key.runs()).toBe(2);
+		} finally {
+			await transport.close();
+			api.server.stop(true);
+		}
+	});
+
+	test("without the setting, the session request after a 3 s SDP offer and an attach retried 3 s later carry the first output, from one run", async () => {
+		const key = keySource(tempDir);
+		const api = liveApiServer({
+			refuseAttaches: 1,
+			onRefusedAttach: () => {
+				key.emit(key.token(3));
+				advance(3_000);
+			},
+		});
+		registry = await openaiRegistry(api.base, key, {});
+		nativePeers(undefined, () => {
+			key.emit(key.token(2));
+			advance(3_000);
+		});
+		const transport = transportFor(api.base, undefined, { registry, sdpOffer: undefined });
+		try {
+			await transport.connect();
+			expect(bearers(api.posts.map(post => post.request))).toEqual([`Bearer ${key.token(1)}`]);
+			expect(api.attachAuthorizations).toEqual([`Bearer ${key.token(1)}`, `Bearer ${key.token(1)}`]);
+			expect(key.runs()).toBe(1);
+		} finally {
+			await transport.close();
+			api.server.stop(true);
+		}
+	});
+
+	test("a hold that begins while the session request's key command runs again keeps the request from going out", async () => {
+		const api = liveApiServer();
+		const key = keySource(tempDir);
+		registry = await openaiRegistry(api.base, key, { apiKeyMaxAgeSeconds: 2 });
+		nativePeers(undefined, () => {
+			key.emit(key.token(2));
+			advance(3_000);
+		});
+		const transport = transportFor(api.base, undefined, {
+			registry,
+			sdpOffer: undefined,
+			// The hold begins with the key command's second run, the one the request's own resolution starts.
+			holdReason: () => (key.runs() >= 2 ? "held for the session" : undefined),
+		});
+		try {
+			await expect(transport.connect()).rejects.toThrow("held for the session");
+			expect(api.posts).toEqual([]);
+			expect(key.runs()).toBe(2);
+		} finally {
+			await transport.close();
+			api.server.stop(true);
+		}
+	});
+
+	test("a hold that begins while a retried attach's key command runs again keeps that attach from going out", async () => {
+		const key = keySource(tempDir);
+		const api = liveApiServer({
+			refuseAttaches: 1,
+			onRefusedAttach: () => {
+				key.emit(key.token(2));
+				advance(3_000);
+			},
+		});
+		registry = await openaiRegistry(api.base, key, { apiKeyMaxAgeSeconds: 2 });
+		const transport = transportFor(api.base, undefined, {
+			registry,
+			holdReason: () => (key.runs() >= 2 ? "held for the session" : undefined),
+		});
+		try {
+			await expect(transport.connect()).rejects.toThrow("held for the session");
+			expect(api.attachAuthorizations).toEqual([`Bearer ${key.token(1)}`]);
+			expect(key.runs()).toBe(2);
 		} finally {
 			await transport.close();
 			api.server.stop(true);

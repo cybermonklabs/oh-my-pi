@@ -356,7 +356,7 @@ export async function callRemoteLlm(
 			// withAuth re-resolves the key on 401 (force-refresh, then sibling
 			// rotation) when the configured key is a resolver. An empty static key
 			// attempts without an Authorization header (local/proxy setups).
-			const response = await withAuth(llmApiKey(), async key => {
+			const response = await withAuth(llmApiKey(), async (key, reread) => {
 				// The deadline bounds the endpoint, not a wait the host imposes, so
 				// wait the hold out before arming it. This wait does not gate the
 				// send: `fetchImpl` does, reading the hold in the same step as each
@@ -370,6 +370,9 @@ export async function callRemoteLlm(
 				const res = await fetchWithRetry(url, {
 					method: "POST",
 					headers,
+					refreshHeaders: reread
+						? async () => ({ Authorization: `Bearer ${(await reread()).apiKey}` })
+						: undefined,
 					body,
 					signal: AbortSignal.timeout(60000),
 					fetch: fetchImpl,

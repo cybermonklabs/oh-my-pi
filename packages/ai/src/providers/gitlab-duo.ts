@@ -4,6 +4,7 @@ import { getGitLabDuoModels, resolveGitLabDuoModelIdentity } from "@oh-my-pi/pi-
 import * as AIError from "../error";
 import { ANTHROPIC_THINKING, mapAnthropicToolChoice } from "../stream";
 import type { Api, Context, FetchImpl, Model, ModelSpec, SimpleStreamOptions } from "../types";
+import { type ApiKeyReread, rekeyCall } from "../utils/call-key";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import {
 	fetchAuthorizedAtWire,
@@ -99,33 +100,35 @@ export function clearGitLabDuoDirectAccessCache(): void {
  * inside its dispatch barrier after the holds answer, and again on every round
  * a closed gate sends the request back to wait (see `fetchAuthorizedAtWire`).
  *
- * The routed provider was built with `initial`, the token in hand when the
- * request started, as its key and with that token's gateway headers. The
- * token expires and a `/pause` lasts as long as a human wants, so at the wire
- * the token is taken from the cache again, minted afresh once it has aged
- * out, and put wherever the provider put `initial`, along with the gateway
+ * The routed provider was built with the token in hand when the request
+ * started, as its key and with that token's gateway headers, and a send after
+ * the first carries the token `rereadApiKey` minted for it. `current` names
+ * that sent token and the GitLab token it came from. The token expires and a
+ * `/pause` lasts as long as a human wants, so at the wire the token is taken
+ * from the cache again, minted afresh from that GitLab token once it has aged
+ * out, and put wherever the provider put the sent one, along with the gateway
  * headers that came with it. A header the caller set itself is left alone.
  * Minting is the request's own credential prerequisite and goes out unheld
  * (see `withoutDispatchHold`).
  */
 function directAccessAtWire(
-	gitlabAccessToken: string,
-	initial: DirectAccessToken,
+	current: () => { gitlabAccessToken: string; sent: DirectAccessToken },
 	options: SimpleStreamOptions,
 ): FetchImpl {
 	const base = options.fetch ?? fetch;
 	const tokenFetch = withoutDispatchHold(base);
 	const callerHeaders = new Set(Object.keys(options.headers ?? {}).map(name => name.toLowerCase()));
 	const authorize: WireAuthorization = async init => {
-		const current = await getDirectAccessToken(gitlabAccessToken, tokenFetch);
-		if (current === initial) return init;
+		const { gitlabAccessToken, sent: initial } = current();
+		const next = await getDirectAccessToken(gitlabAccessToken, tokenFetch);
+		if (next === initial) return init;
 		const sent = new Headers(init.headers);
 		const headers = new Headers(sent);
 		for (const [name, value] of sent) {
-			if (value === initial.token) headers.set(name, current.token);
-			else if (value === `Bearer ${initial.token}`) headers.set(name, `Bearer ${current.token}`);
+			if (value === initial.token) headers.set(name, next.token);
+			else if (value === `Bearer ${initial.token}`) headers.set(name, `Bearer ${next.token}`);
 		}
-		for (const [name, value] of Object.entries(current.headers)) {
+		for (const [name, value] of Object.entries(next.headers)) {
 			if (!callerHeaders.has(name.toLowerCase())) headers.set(name, value);
 		}
 		return { ...init, headers };
@@ -180,15 +183,32 @@ export function streamGitLabDuo(
 
 			// The token request waits on the caller's dispatch hold like the request it authorizes, but it carries no
 			// conversation: only the Messages request reports a model dispatch.
-			const directAccess = await getDirectAccessToken(
-				apiKey,
-				options.fetch ? withoutDispatchReport(options.fetch) : undefined,
-			);
+			const tokenFetch = options.fetch ? withoutDispatchReport(options.fetch) : undefined;
+			const directAccess = await getDirectAccessToken(apiKey, tokenFetch);
 			const headers = {
 				...directAccess.headers,
 				...options.headers,
 			};
-			const wireFetch = directAccessAtWire(apiKey, directAccess, options);
+			let wireSource = { gitlabAccessToken: apiKey, sent: directAccess };
+			const wireFetch = directAccessAtWire(() => wireSource, options);
+			const sourceReread = options.rereadApiKey;
+			const rereadApiKey: ApiKeyReread | undefined =
+				sourceReread &&
+				(async signal => {
+					const [currentModel, currentOptions] = await rekeyCall(
+						model,
+						{ ...options, apiKey, rereadApiKey: sourceReread },
+						signal,
+					);
+					const gitlabAccessToken = currentOptions?.apiKey ?? apiKey;
+					const currentDirectAccess = await getDirectAccessToken(gitlabAccessToken, tokenFetch);
+					wireSource = { gitlabAccessToken, sent: currentDirectAccess };
+					return {
+						apiKey: currentDirectAccess.token,
+						modelHeaders: currentModel.headers,
+						headers: { ...currentDirectAccess.headers, ...currentOptions?.headers },
+					};
+				});
 
 			// This wrapper dispatches directly to the routed provider and bypasses
 			// mapOptionsForApi(), so preserve the shared reasoning contracts here as
@@ -206,6 +226,7 @@ export function streamGitLabDuo(
 				upstreamModel.api === "anthropic-messages"
 					? streamAnthropic(upstreamModel as Model<"anthropic-messages">, context, {
 							apiKey: directAccess.token,
+							rereadApiKey,
 							isOAuth: true,
 							temperature: options.temperature,
 							topP: options.topP,
@@ -240,6 +261,7 @@ export function streamGitLabDuo(
 					: upstreamModel.api === "openai-responses"
 						? streamOpenAIResponses(upstreamModel as Model<"openai-responses">, context, {
 								apiKey: directAccess.token,
+								rereadApiKey,
 								temperature: options.temperature,
 								topP: options.topP,
 								topK: options.topK,
@@ -268,6 +290,7 @@ export function streamGitLabDuo(
 							} satisfies OpenAIResponsesOptions)
 						: streamOpenAICompletions(upstreamModel as Model<"openai-completions">, context, {
 								apiKey: directAccess.token,
+								rereadApiKey,
 								temperature: options.temperature,
 								topP: options.topP,
 								topK: options.topK,

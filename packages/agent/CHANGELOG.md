@@ -76,6 +76,7 @@
 - Fixed an OpenAI remote compaction (V2 on the HTTP and Azure routes) sending the previous compaction's stored items with their `created_by` field, which the Responses API refuses on input.
 - Fixed the context estimate for a Claude model counting another model's thinking that the request leaves out: the tokenizer now follows `dropsForeignThinking`, the rule the request applies.
 - A turn that takes no tool call on an Anthropic Messages model adds its hidden reminder only when its messages hold none after the last reply, so a retry of such a turn whose reply was dropped asks for no tool call once, as the first request did
+- Fixed V2 compaction retries to resolve age-limited command keys again before each send.
 
 ## [18.18.2] - 2026-11-08
 

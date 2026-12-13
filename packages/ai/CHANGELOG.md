@@ -39,6 +39,7 @@
 - Added `isAppendOnlyModel()` to identify prefix-bound OpenAI Responses models that use the developer system role.
 - Added `DispatchHold.onDispatch`, called right after a transport puts a request the hold held on the wire (the HTTP fetch, the Responses and Codex websockets, Cursor's HTTP/2 stream, the GitLab Duo workflow socket), so a caller can tell a request that was sent from one whose payload was only built (`onPayload` runs before the hold)
 - Added `StreamOptions.toolFreeTurn`: on Anthropic Messages with `toolChoice: "none"`, the adapter drops `tool_choice` unless the request body as finally shaped (after `onPayload`) declares a tool the provider runs itself (a gateway's own `web_search` while its header is on, a typed server tool, or `mcp_servers`)
+- Added the `rereadable` and `refresh` options of `KeysApi.setResolver` and `ResolvedApiKey.rereadable`: a 401 on a key from a rereadable config value reads it from its source again, and a second 401 goes back to the caller. Provider retry loops also resolve these keys before sending them again, including bearer headers and credentials derived from structured keys, while preserving literal headers and caller overrides.
 
 ### Changed
 

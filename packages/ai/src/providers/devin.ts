@@ -30,7 +30,6 @@ import {
 } from "@oh-my-pi/pi-catalog/discovery/devin-proto";
 import { create, fromBinary, toBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
-import type { CompatOf } from "@oh-my-pi/pi-catalog/types";
 import { DEVIN_DEFAULT_BASE_URL, devinCliMetadata } from "@oh-my-pi/pi-catalog/wire/devin";
 import { decodeDevinUnaryMessage } from "@oh-my-pi/pi-catalog/wire/devin-proto";
 import { isRecord, logger, parseStreamingJsonThrottled, sanitizeText } from "@oh-my-pi/pi-utils";
@@ -55,6 +54,7 @@ import type {
 } from "../types";
 import { normalizeSystemPrompts } from "../utils";
 import { isDemotedThinking } from "../utils/block-symbols";
+import { rekeyCall } from "../utils/call-key";
 import { deterministicUuid } from "../utils/deterministic-id";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { armPreResponseTimeout, getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/idle-iterator";
@@ -300,21 +300,23 @@ export const streamDevin: StreamFunction<"devin-agent"> = (
 			// sees every body built. The URL the first exchange named stays: it is
 			// already the request's address.
 			const authorize: WireAuthorization = async wireInit => {
+				let [sendModel, sendOptions] = await rekeyCall(model, options);
+				turn.apiKey = sendOptions?.apiKey;
 				// Router models (`adaptive`) are not valid chat model uids: the server
 				// resolves them through AssignModel and expects the returned uid plus
 				// assignment JWT on the chat request that shares the cascade id.
 				let assignment: ModelAssignment | undefined;
 				if (model.compat.modelRouter) {
-					assignment = await assignDevinModel(model, turn, chatBaseUrl, heldFetch, options?.signal);
+					assignment = await assignDevinModel(sendModel, turn, chatBaseUrl, heldFetch, options?.signal);
 					output.upstreamModel = assignment.modelUid;
+					[sendModel, sendOptions] = await rekeyCall(model, options);
+					turn.apiKey = sendOptions?.apiKey;
 				}
 				// After the assignment, whose own request may have waited on a hold.
 				if (!devinJwtOutlivesSend(turn.userJwt)) {
-					turn.userJwt = (
-						await fetchDevinAuthMetadata(options?.apiKey, baseUrl, authFetch, options?.signal)
-					).userJwt;
+					turn.userJwt = (await fetchDevinAuthMetadata(turn.apiKey, baseUrl, authFetch, options?.signal)).userJwt;
 				}
-				const sent = await buildDevinChatBody(model, context, options, turn, assignment);
+				const sent = await buildDevinChatBody(sendModel, context, sendOptions, turn, assignment);
 				chat.sent = sent;
 				// The record below is a plain one and the transport keeps a plain
 				// record one, so the request it hands back is still one.
@@ -324,12 +326,11 @@ export const streamDevin: StreamFunction<"devin-agent"> = (
 					headers: {
 						...sentHeaders,
 						...(sent.compressedBytes !== undefined ? { "connect-content-encoding": "gzip" } : undefined),
-						...options?.headers,
+						...sendOptions?.headers,
 					},
 					body: sent.frame,
 				};
 			};
-
 			const response = await watchFirstEvent(options?.signal, signal =>
 				fetchAuthorizedAtWire(
 					fetchImpl,

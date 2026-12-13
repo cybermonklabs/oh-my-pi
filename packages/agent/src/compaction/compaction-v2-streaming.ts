@@ -32,6 +32,7 @@ import {
 import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
 import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { armPreResponseTimeout } from "@oh-my-pi/pi-ai/utils/idle-iterator";
+import { type ApiKeyReread, rekeyCall } from "@oh-my-pi/pi-ai/utils/call-key";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
@@ -295,6 +296,8 @@ export function requestCompactionV2Streaming(
 		codexAccessPrograms?: boolean;
 		/** Awaited before each attempt goes out; see `SummaryOptions.beforeDispatch`. */
 		beforeDispatch?: DispatchHold;
+		/** Read the key again before each retry ({@link ApiKeyReread}, from `withAuth`). */
+		rereadApiKey?: ApiKeyReread;
 	},
 ): Promise<CompactionV2Response> {
 	model = withOpenAIVendorBaseUrl(model);
@@ -311,6 +314,10 @@ async function sendCompactionV2Streaming(
 	// The model the guards judge: the caller's, before a Bedrock route swaps in its own.
 	const guardedModel = model;
 	let fetchImpl: FetchImpl = vendorRequestFetch(options?.fetch, isRedirectedOpenAIModel(model), globalThis.fetch);
+	const sourceModel = model;
+	const sourceKey = apiKey;
+	const bedrock = isBedrockOpenAIUrl(model.baseUrl);
+	const reread = options?.rereadApiKey;
 	if (isBedrockOpenAIUrl(model.baseUrl)) {
 		// Bedrock's fetch signs the request on its way to the wire, so an
 		// attempt's send is not one synchronous call: the hold rides into the
@@ -345,6 +352,9 @@ async function sendCompactionV2Streaming(
 	for (let attempt = 0; attempt <= V2_COMPACTION_MAX_RETRIES; attempt++) {
 		let sent = false;
 		try {
+			let sendModel = model;
+			let sendKey = apiKey;
+			let sendFetch = fetchImpl;
 			// Held before the attempt's timeout is armed: the timeout bounds the
 			// provider, and a `/pause` that outlasted it would otherwise fail a held
 			// compaction instead of sending it on resume. Each retry holds again.
@@ -355,27 +365,53 @@ async function sendCompactionV2Streaming(
 			// stops its clock while it holds and starts it again when it leaves.
 			// The attempt reads the model-call guards in that same step, right
 			// before its fetch, so a refusal recorded during the hold holds it.
-			return await dispatchWhenOpen(options?.beforeDispatch, signal, () => {
-				sent = true;
-				const timeoutSignal = armPreResponseTimeout(signal, options?.timeoutMs ?? V2_COMPACTION_TIMEOUT_MS).signal;
-				return attemptCompactionV2Streaming(
-					endpoint,
-					apiKey,
-					model,
-					guardedModel,
-					request,
-					fetchImpl,
-					timeoutSignal,
-					{
-						codexMetadata,
-						providerSessionState: options?.providerSessionState,
-						codexCompaction: options?.codexCompaction,
-						preferWebsockets: options?.preferWebsockets,
-						codexAccessPrograms: options?.codexAccessPrograms,
-						beforeDispatch: options?.beforeDispatch,
-					},
-				);
-			});
+			return await dispatchWhenOpen(
+				options?.beforeDispatch,
+				signal,
+				() => {
+					sent = true;
+					const timeoutSignal = armPreResponseTimeout(
+						signal,
+						options?.timeoutMs ?? V2_COMPACTION_TIMEOUT_MS,
+					).signal;
+					return attemptCompactionV2Streaming(
+						endpoint,
+						sendKey,
+						sendModel,
+						guardedModel,
+						request,
+						sendFetch,
+						timeoutSignal,
+						{
+							codexMetadata,
+							providerSessionState: options?.providerSessionState,
+							codexCompaction: options?.codexCompaction,
+							preferWebsockets: options?.preferWebsockets,
+							codexAccessPrograms: options?.codexAccessPrograms,
+							beforeDispatch: options?.beforeDispatch,
+							rereadApiKey: bedrock ? undefined : reread,
+						},
+					);
+				},
+				attempt > 0 && reread
+					? async () => {
+							const [rekeyedModel, rekeyedOptions] = await rekeyCall(sourceModel, {
+								apiKey: sourceKey,
+								rereadApiKey: reread,
+								signal,
+							});
+							sendModel = rekeyedModel;
+							sendKey = rekeyedOptions?.apiKey ?? sourceKey;
+							if (bedrock) {
+								const heldFetch = transportFetch(sourceModel, options?.fetch, options?.beforeDispatch);
+								const prepared = await prepareBedrockCompactionRequest(sendModel, sendKey, heldFetch, signal);
+								sendModel = prepared.model;
+								sendKey = prepared.apiKey;
+								sendFetch = prepared.fetch;
+							}
+						}
+					: undefined,
+			);
 		} catch (err) {
 			// A hold that failed or was cancelled fails the compaction as itself:
 			// nothing was sent, so there is nothing to retry.
@@ -423,6 +459,7 @@ async function attemptCompactionV2Streaming(
 		preferWebsockets?: boolean;
 		codexAccessPrograms?: boolean;
 		beforeDispatch?: DispatchHold;
+		rereadApiKey?: ApiKeyReread;
 	},
 ): Promise<CompactionV2Response> {
 	// Faithful to Codex: append the compaction trigger as the final input item
@@ -444,6 +481,7 @@ async function attemptCompactionV2Streaming(
 		const eventStream = await openCodexCompactionEventStream(model, body, {
 			apiKey,
 			signal,
+			rereadApiKey: options.rereadApiKey,
 			fetch: fetchImpl,
 			sessionId: request.sessionId,
 			providerSessionState: options.providerSessionState,

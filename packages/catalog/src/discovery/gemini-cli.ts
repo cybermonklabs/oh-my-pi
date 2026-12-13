@@ -8,6 +8,7 @@ import { createBundledReferenceMap } from "../provider-models/bundled-references
 import type { ModelSpec } from "../types";
 import { discoveryFetch } from "../utils";
 import { getGeminiCliHeaders } from "../wire/gemini-headers";
+import { type DiscoveryKeySource, resolveDiscoveryApiKey } from "./key-source";
 
 const DEFAULT_ENDPOINT = "https://cloudcode-pa.googleapis.com";
 const LOAD_CODE_ASSIST_PATH = "/v1internal:loadCodeAssist";
@@ -53,7 +54,7 @@ const RetrieveUserQuotaResponseSchema = type({
 /**
  * Options for the Gemini CLI quota-based discovery fallback.
  */
-export interface FetchGeminiCliQuotaModelsOptions {
+export interface FetchGeminiCliQuotaModelsOptions extends DiscoveryKeySource {
 	/** OAuth access token sent as `Authorization: Bearer <token>`. */
 	token: string;
 	/** Cloud Code Assist endpoint. Defaults to `https://cloudcode-pa.googleapis.com`. */
@@ -86,11 +87,11 @@ export async function fetchGeminiCliQuotaModels(
 ): Promise<ModelSpec<"google-gemini-cli">[] | null> {
 	const fetcher = discoveryFetch(options.fetcher);
 	const endpoint = (options.endpoint?.trim() || DEFAULT_ENDPOINT).replace(/\/+$/, "");
-	const headers = {
-		Authorization: `Bearer ${options.token}`,
+	const headers = async () => ({
+		Authorization: `Bearer ${await resolveDiscoveryApiKey(options, options.token)}`,
 		"Content-Type": "application/json",
 		...getGeminiCliHeaders(),
-	};
+	});
 
 	const projectId = options.projectId ?? (await loadProjectId(fetcher, endpoint, headers, options.signal));
 
@@ -98,7 +99,7 @@ export async function fetchGeminiCliQuotaModels(
 	try {
 		response = await fetcher(`${endpoint}${RETRIEVE_USER_QUOTA_PATH}`, {
 			method: "POST",
-			headers,
+			headers: await headers(),
 			body: JSON.stringify(projectId ? { project: projectId } : {}),
 			signal: options.signal,
 		});
@@ -169,14 +170,14 @@ export async function fetchGeminiCliQuotaModels(
 async function loadProjectId(
 	fetcher: FetchImpl,
 	endpoint: string,
-	headers: Record<string, string>,
+	headers: () => Promise<Record<string, string>>,
 	signal: AbortSignal | undefined,
 ): Promise<string | undefined> {
 	let response: Response;
 	try {
 		response = await fetcher(`${endpoint}${LOAD_CODE_ASSIST_PATH}`, {
 			method: "POST",
-			headers,
+			headers: await headers(),
 			body: JSON.stringify({
 				metadata: { ideType: "IDE_UNSPECIFIED", platform: "PLATFORM_UNSPECIFIED", pluginType: "GEMINI" },
 			}),

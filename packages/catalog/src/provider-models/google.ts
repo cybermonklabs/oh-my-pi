@@ -9,8 +9,9 @@ import { fetchGeminiCliQuotaModels } from "../discovery/gemini-cli";
 import type { ModelManagerOptions } from "../model-manager";
 import type { FetchImpl, ModelSpec } from "../types";
 import { unionAccountCatalogs } from "./account-access";
+import type { DiscoveryKeySource } from "../discovery/key-source";
 
-export interface GoogleModelManagerConfig {
+export interface GoogleModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -25,7 +26,7 @@ export interface GoogleVertexModelManagerConfig {
 }
 
 /** One Antigravity OAuth account whose `fetchAvailableModels` roster discovery reads. */
-export interface GoogleAntigravityAccount {
+export interface GoogleAntigravityAccount extends DiscoveryKeySource {
 	/** OAuth access token used for `Authorization: Bearer ...`. */
 	accessToken: string;
 	/**
@@ -55,7 +56,7 @@ export interface GoogleAntigravityModelManagerConfig {
 	fetch?: FetchImpl;
 }
 
-export interface GoogleGeminiCliModelManagerConfig {
+export interface GoogleGeminiCliModelManagerConfig extends DiscoveryKeySource {
 	oauthToken?: string;
 	/** GCP project id required by Workspace/Standard credentials for quota discovery. */
 	projectId?: string;
@@ -87,7 +88,12 @@ export function googleModelManagerOptions(
 		...(apiKey
 			? {
 					fetchDynamicModels: () =>
-						fetchGeminiModels({ apiKey, baseUrl: config?.baseUrl, fetch: toDiscoveryFetch(config?.fetch) }),
+						fetchGeminiModels({
+							apiKey,
+							rereadApiKey: config?.rereadApiKey,
+							baseUrl: config?.baseUrl,
+							fetch: toDiscoveryFetch(config?.fetch),
+						}),
 				}
 			: undefined),
 	};
@@ -118,6 +124,7 @@ export function googleAntigravityModelManagerOptions(
 								accountKey: account.accountKey,
 								result: await fetchAntigravityDiscoveryModels({
 									token: account.accessToken,
+									rereadApiKey: account.rereadApiKey,
 									endpoint: config?.endpoint,
 									projectId: account.projectId,
 									fetcher,
@@ -182,6 +189,7 @@ export function googleGeminiCliModelManagerOptions(
 						}
 						const result = await fetchAntigravityDiscoveryModels({
 							token,
+							rereadApiKey: config?.rereadApiKey,
 							projectId: config?.projectId,
 							fetcher,
 							collapseTable,
@@ -191,7 +199,13 @@ export function googleGeminiCliModelManagerOptions(
 						// Standard returns HTTP 403). Fall back to the account's own
 						// retrieveUserQuota list on Cloud Code Assist.
 						if (result === null || result.rejectedStatus !== undefined) {
-							return fetchGeminiCliQuotaModels({ token, projectId: config?.projectId, endpoint, fetcher });
+							return fetchGeminiCliQuotaModels({
+								token,
+								rereadApiKey: config?.rereadApiKey,
+								projectId: config?.projectId,
+								endpoint,
+								fetcher,
+							});
 						}
 						return result.models
 							.filter(m => classifyModel("google-gemini-cli", m.id, { lenient: true }).class === "gemini")

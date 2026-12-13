@@ -32,6 +32,7 @@
 - Added `ptree.spawnToolProcess`, `ptree.exec`'s `toolOomScore` option, and `setToolOomScore`/`toolShellScript` (`@oh-my-pi/pi-utils/oom-score`) to start Linux tool processes with `oom_score_adj` 1000
 - Added `getPrivateTempDir(prefix, uid)` for an account's own directory (`<tmpdir>/<prefix>-<uid>`) under the OS temp dir
 - Added `readFileRange(handle, start, end)`, which reads a byte range of an open file by position, so every read sees the file the handle opened
+- Added `fetchWithRetry.refreshHeaders` to resolve request credentials again before each retry.
 
 ### Changed
 

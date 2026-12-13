@@ -15,6 +15,7 @@ import {
 	type Context,
 	type FetchImpl,
 	type Usage,
+	withAuth,
 	withOAuthAccess,
 } from "@oh-my-pi/pi-ai";
 import { guardModelCall } from "@oh-my-pi/pi-ai/model-call-guard";
@@ -501,43 +502,51 @@ async function callPerplexityApi(
 		collectPerplexityMetadata(metadata, event.data);
 	};
 
-	// Direct provider calls (Perplexity's own wire options) pass the process's model-call guard here,
-	// as `stream`/`streamSimple` callers do there.
-	let events: AssistantMessageEventStream;
-	if (config.useResponses) {
-		const model = buildPerplexityResponsesModel(request);
-		events = guardModelCall(model, () =>
-			streamOpenAIResponses(model, context, {
-				apiKey: config.apiKey,
-				maxTokens: request.max_tokens ?? undefined,
-				temperature: request.temperature ?? undefined,
-				signal: requestSignal,
-				fetch: fetchImpl,
-				extraBody: buildPerplexityExtraBody(request),
-				onSseEvent,
-			}),
-		);
-	} else {
-		const model = buildPerplexityCompletionsModel(request);
-		events = guardModelCall(model, () =>
-			streamOpenAICompletions(model, context, {
-				apiKey: config.apiKey,
-				maxTokens: request.max_tokens ?? undefined,
-				temperature: request.temperature ?? undefined,
-				signal: requestSignal,
-				fetch: fetchImpl,
-				onPayload: payload => applyPerplexityExtraBody(payload, request),
-				onSseEvent,
-			}),
-		);
-	}
-	const message = await drainAssistantStream(events);
+	return withAuth(
+		config.resolver ?? config.apiKey,
+		async (apiKey, rereadApiKey) => {
+			// Direct provider calls (Perplexity's own wire options) pass the process's model-call guard here,
+			// as `stream`/`streamSimple` callers do there.
+			let events: AssistantMessageEventStream;
+			if (config.useResponses) {
+				const model = buildPerplexityResponsesModel(request);
+				events = guardModelCall(model, () =>
+					streamOpenAIResponses(model, context, {
+						apiKey,
+						rereadApiKey,
+						maxTokens: request.max_tokens ?? undefined,
+						temperature: request.temperature ?? undefined,
+						signal: requestSignal,
+						fetch: fetchImpl,
+						extraBody: buildPerplexityExtraBody(request),
+						onSseEvent,
+					}),
+				);
+			} else {
+				const model = buildPerplexityCompletionsModel(request);
+				events = guardModelCall(model, () =>
+					streamOpenAICompletions(model, context, {
+						apiKey,
+						rereadApiKey,
+						maxTokens: request.max_tokens ?? undefined,
+						temperature: request.temperature ?? undefined,
+						signal: requestSignal,
+						fetch: fetchImpl,
+						onPayload: payload => applyPerplexityExtraBody(payload, request),
+						onSseEvent,
+					}),
+				);
+			}
+			const message = await drainAssistantStream(events);
 
-	if (message.stopReason === "error" || message.stopReason === "aborted") {
-		throwPerplexityStreamError(message);
-	}
+			if (message.stopReason === "error" || message.stopReason === "aborted") {
+				throwPerplexityStreamError(message);
+			}
 
-	return parseStreamedApiResponse(message, metadata);
+			return parseStreamedApiResponse(message, metadata);
+		},
+		{ signal: requestSignal },
+	);
 }
 
 function oauthSourceKey(url: string): string {

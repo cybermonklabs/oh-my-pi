@@ -1079,6 +1079,7 @@ interface GitLabDuoWorkflowNamespaceSetup {
 	startPayload: GitLabDuoWorkflowStartRequest;
 	webSocketProjectId: string | undefined;
 	workflowConnection: GitLabDuoWorkflowDirectAccessConnection;
+	workflowConnectionApiKey: string;
 	workflowId: string;
 	selectedModelIdentifier: string;
 }
@@ -1091,6 +1092,10 @@ async function runGitLabDuoWorkflow(
 ): Promise<void> {
 	const apiKey = options.apiKey;
 	if (!apiKey) throw new AIError.MissingApiKeyError("gitlab-duo-agent");
+	const rereadApiKey = options.rereadApiKey;
+	const requestApiKey: GitLabDuoWorkflowApiKey = rereadApiKey
+		? async signal => (await rereadApiKey(signal)).apiKey
+		: apiKey;
 	const baseUrl = normalizeGitLabBaseUrl(model.baseUrl || DEFAULT_GITLAB_BASE_URL);
 	// Setup REST calls (`/api/graphql`, `/direct_access`, `/workflows`) still wait on the caller's dispatch hold,
 	// but they carry namespace and workflow identifiers rather than the conversation: the model dispatch is
@@ -1125,7 +1130,14 @@ async function runGitLabDuoWorkflow(
 		);
 		pendingSession.pendingActions = undefined;
 		const resumeResult = await resumeGitLabDuoWorkflowSocket(
-			{ fetchImpl, baseUrl, apiKey, workflowId: pendingSession.workflowId, state, providerSessionState },
+			{
+				fetchImpl,
+				baseUrl,
+				apiKey: requestApiKey,
+				workflowId: pendingSession.workflowId,
+				state,
+				providerSessionState,
+			},
 			() => runGitLabDuoWorkflowSocket(pendingSession.ws, pendingSession.startPayload, state, options, responses),
 		);
 		// A stall on the resumed socket means the server-side turn stopped advancing even
@@ -1141,7 +1153,7 @@ async function runGitLabDuoWorkflow(
 		session.pauseBuffer = [];
 		const sessionWorkflowId = session.workflowId;
 		const resumeResult = await resumeGitLabDuoWorkflowSocket(
-			{ fetchImpl, baseUrl, apiKey, workflowId: sessionWorkflowId, state, providerSessionState },
+			{ fetchImpl, baseUrl, apiKey: requestApiKey, workflowId: sessionWorkflowId, state, providerSessionState },
 			() => runGitLabDuoWorkflowSocket(session.ws, session.startPayload, state, options, undefined, replay),
 		);
 		// As with the action resume, a stall falls through to a fresh-workflow seed
@@ -1175,7 +1187,7 @@ async function runGitLabDuoWorkflow(
 			// Ignore close failures from already-closed sockets.
 		}
 		if (providerSessionState) providerSessionState.active = undefined;
-		await stopGitLabDuoWorkflow(fetchImpl, baseUrl, apiKey, pendingSession.workflowId);
+		await stopGitLabDuoWorkflow(fetchImpl, baseUrl, requestApiKey, pendingSession.workflowId);
 	}
 	const workflowDefinition = resolveGitLabDuoWorkflowDefinition(options.workflowDefinition);
 	const explicitNamespace = hasGitLabDuoWorkflowExplicitNamespace(options);
@@ -1213,7 +1225,9 @@ async function runGitLabDuoWorkflow(
 			// success or 4xx). A transient network error / 5xx returns false so a later
 			// turn retries instead of permanently skipping the PUT on a namespace whose
 			// flags are still off.
-			if (await ensureGitLabDuoWorkflowSettings(fetchImpl, baseUrl, apiKey, restNamespaceId, options.signal)) {
+			if (
+				await ensureGitLabDuoWorkflowSettings(fetchImpl, baseUrl, requestApiKey, restNamespaceId, options.signal)
+			) {
 				markGitLabDuoWorkflowSettingsEnsured(apiKey, baseUrl, options.cwd);
 			}
 		}
@@ -1228,7 +1242,13 @@ async function runGitLabDuoWorkflow(
 			!configuredProjectPath && !configuredProjectId && isGitLabDuoWorkflowInlineFlow(workflowDefinition)
 				? namespaceSelection.projectPath
 					? { path: namespaceSelection.projectPath }
-					: await discoverGitLabDuoWorkflowProject(fetchImpl, baseUrl, apiKey, restNamespaceId, options.signal)
+					: await discoverGitLabDuoWorkflowProject(
+							fetchImpl,
+							baseUrl,
+							requestApiKey,
+							restNamespaceId,
+							options.signal,
+						)
 				: undefined;
 		if (discoveredProject) {
 			traceGitLabDuoWorkflow("project.discover", {
@@ -1250,14 +1270,21 @@ async function runGitLabDuoWorkflow(
 		const webSocketProjectId =
 			projectId ??
 			(projectPath
-				? await resolveGitLabDuoWorkflowNumericProjectId(fetchImpl, baseUrl, apiKey, projectPath, options.signal)
+				? await resolveGitLabDuoWorkflowNumericProjectId(
+						fetchImpl,
+						baseUrl,
+						requestApiKey,
+						projectPath,
+						options.signal,
+					)
 				: undefined);
+		const workflowConnectionApiKey = typeof requestApiKey === "string" ? requestApiKey : await requestApiKey();
 		const workflowConnection: GitLabDuoWorkflowDirectAccessConnection = options.workflowToken
 			? { token: options.workflowToken, headers: {}, serviceEndpoint: false }
 			: await requestGitLabDuoWorkflowDirectAccess(
 					fetchImpl,
 					baseUrl,
-					apiKey,
+					workflowConnectionApiKey,
 					rootNamespaceId,
 					restProjectId,
 					workflowDefinition,
@@ -1268,7 +1295,7 @@ async function runGitLabDuoWorkflow(
 			(await createGitLabDuoWorkflow(
 				fetchImpl,
 				baseUrl,
-				apiKey,
+				requestApiKey,
 				createNamespaceId,
 				goal,
 				restProjectId,
@@ -1278,7 +1305,7 @@ async function runGitLabDuoWorkflow(
 		const availableModels = await fetchGitLabDuoWorkflowAvailableModels(
 			fetchImpl,
 			baseUrl,
-			apiKey,
+			requestApiKey,
 			rootNamespaceId,
 			options.signal,
 		);
@@ -1312,6 +1339,7 @@ async function runGitLabDuoWorkflow(
 			startPayload,
 			webSocketProjectId,
 			workflowConnection,
+			workflowConnectionApiKey,
 			workflowId,
 			selectedModelIdentifier,
 		};
@@ -1363,6 +1391,7 @@ async function runGitLabDuoWorkflow(
 	const restProjectId = setup.restProjectId;
 	const webSocketProjectId = setup.webSocketProjectId;
 	let workflowConnection = setup.workflowConnection;
+	let workflowConnectionApiKey = setup.workflowConnectionApiKey;
 	const selectedModelIdentifier = setup.selectedModelIdentifier;
 	let workflowId = setup.workflowId;
 	let startPayload = setup.startPayload;
@@ -1390,7 +1419,7 @@ async function runGitLabDuoWorkflow(
 		// Stop the freshly created server-side workflow so it is not stranded, then
 		// return without opening the socket — the request is never spent.
 		if (providerSessionState) providerSessionState.active = undefined;
-		await stopGitLabDuoWorkflow(fetchImpl, baseUrl, apiKey, workflowId);
+		await stopGitLabDuoWorkflow(fetchImpl, baseUrl, requestApiKey, workflowId);
 		return;
 	}
 	if (renderedGoalBytes >= GITLAB_DUO_WORKFLOW_GOAL_SOFT_OVERFLOW_BYTES) {
@@ -1453,29 +1482,36 @@ async function runGitLabDuoWorkflow(
 							startPayload,
 							ws,
 							stop: () => {
-								void stopGitLabDuoWorkflow(fetchImpl, baseUrl, apiKey, stopWorkflowId);
+								void stopGitLabDuoWorkflow(fetchImpl, baseUrl, requestApiKey, stopWorkflowId);
 							},
 						};
 					}
 					return runGitLabDuoWorkflowSocket(ws, startPayload, state, options);
 				},
 				// The socket authenticates at its handshake with a token GitLab
-				// minted during setup, and a pause can outlast it. One that has
-				// aged out is minted afresh here, after the hold answered and before
-				// its last check, so a pause landing while it is minted sends the
-				// barrier round again. Minting is the request's own credential
-				// prerequisite and goes out unheld (see `withoutDispatchHold`).
+				// minted from the provider key, and a pause can outlast it. One that
+				// has aged out, or that came from a provider key read again to a new
+				// value, is minted afresh here, after the hold answered and before its
+				// last check, so a pause landing while it is minted sends the barrier
+				// round again. Minting is the request's own credential prerequisite
+				// and goes out unheld (see `withoutDispatchHold`).
 				async () => {
-					if (workflowConnection.refreshAt === undefined || Date.now() < workflowConnection.refreshAt) return;
+					let currentApiKey = workflowConnectionApiKey;
+					if (typeof requestApiKey !== "string" && !options.workflowToken) {
+						currentApiKey = await requestApiKey();
+					}
+					const aged = workflowConnection.refreshAt !== undefined && Date.now() >= workflowConnection.refreshAt;
+					if (currentApiKey === workflowConnectionApiKey && !aged) return;
 					workflowConnection = await requestGitLabDuoWorkflowDirectAccess(
 						withoutDispatchHold(fetchImpl),
 						baseUrl,
-						apiKey,
+						currentApiKey,
 						rootNamespaceId,
 						restProjectId,
 						workflowDefinition,
 						options.signal,
 					);
+					workflowConnectionApiKey = currentApiKey;
 				},
 			);
 			if (lastSocketResult === "approval") {
@@ -1495,11 +1531,11 @@ async function runGitLabDuoWorkflow(
 			if (lastSocketResult === "timeout" && !timeoutReconnected) {
 				timeoutReconnected = true;
 				traceGitLabDuoWorkflow("websocket.idle_restart", { workflowId });
-				await stopGitLabDuoWorkflow(fetchImpl, baseUrl, apiKey, workflowId);
+				await stopGitLabDuoWorkflow(fetchImpl, baseUrl, requestApiKey, workflowId);
 				workflowId = await createGitLabDuoWorkflow(
 					fetchImpl,
 					baseUrl,
-					apiKey,
+					requestApiKey,
 					createNamespaceId,
 					goal,
 					restProjectId,
@@ -1523,11 +1559,11 @@ async function runGitLabDuoWorkflow(
 				stepLimitRestarts++;
 				state.stepLimitRequested = false;
 				traceGitLabDuoWorkflow("websocket.step_limit_restart", { workflowId, restart: stepLimitRestarts });
-				await stopGitLabDuoWorkflow(fetchImpl, baseUrl, apiKey, workflowId);
+				await stopGitLabDuoWorkflow(fetchImpl, baseUrl, requestApiKey, workflowId);
 				workflowId = await createGitLabDuoWorkflow(
 					fetchImpl,
 					baseUrl,
-					apiKey,
+					requestApiKey,
 					createNamespaceId,
 					goal,
 					restProjectId,
@@ -1550,11 +1586,11 @@ async function runGitLabDuoWorkflow(
 				stallRestarts++;
 				state.stalledRequested = false;
 				traceGitLabDuoWorkflow("websocket.stall_restart", { workflowId, restart: stallRestarts });
-				await stopGitLabDuoWorkflow(fetchImpl, baseUrl, apiKey, workflowId);
+				await stopGitLabDuoWorkflow(fetchImpl, baseUrl, requestApiKey, workflowId);
 				workflowId = await createGitLabDuoWorkflow(
 					fetchImpl,
 					baseUrl,
-					apiKey,
+					requestApiKey,
 					createNamespaceId,
 					goal,
 					restProjectId,
@@ -1578,11 +1614,11 @@ async function runGitLabDuoWorkflow(
 				// Clear the stashed message: it only surfaces if the retry also fails.
 				AIError.clearErrorText(state.output);
 				traceGitLabDuoWorkflow("websocket.generic_error_retry", { workflowId, retry: genericErrorRetries });
-				await stopGitLabDuoWorkflow(fetchImpl, baseUrl, apiKey, workflowId);
+				await stopGitLabDuoWorkflow(fetchImpl, baseUrl, requestApiKey, workflowId);
 				workflowId = await createGitLabDuoWorkflow(
 					fetchImpl,
 					baseUrl,
-					apiKey,
+					requestApiKey,
 					createNamespaceId,
 					goal,
 					restProjectId,
@@ -1640,15 +1676,17 @@ async function runGitLabDuoWorkflow(
 			if (providerSessionState) {
 				providerSessionState.active = undefined;
 			}
-			await stopGitLabDuoWorkflow(fetchImpl, baseUrl, apiKey, workflowId);
+			await stopGitLabDuoWorkflow(fetchImpl, baseUrl, requestApiKey, workflowId);
 		}
 	}
 }
 
+type GitLabDuoWorkflowApiKey = string | ((signal?: AbortSignal | null) => Promise<string>);
+
 async function fetchGitLabDuoWorkflowAvailableModels(
 	fetchImpl: FetchImpl,
 	baseUrl: string,
-	apiKey: string,
+	apiKey: GitLabDuoWorkflowApiKey,
 	rootNamespaceId: string,
 	signal?: AbortSignal,
 ): Promise<GitLabAvailableModelsPayload | undefined> {
@@ -1656,7 +1694,7 @@ async function fetchGitLabDuoWorkflowAvailableModels(
 		const response = await fetchImpl(gitLabApiUrl(baseUrl, "/api/graphql"), {
 			method: "POST",
 			headers: {
-				Authorization: `Bearer ${apiKey}`,
+				Authorization: `Bearer ${typeof apiKey === "string" ? apiKey : await apiKey()}`,
 				"content-type": "application/json",
 			},
 			body: JSON.stringify({
@@ -1700,7 +1738,7 @@ function parseGitLabAvailableModelArray(value: unknown): GitLabAvailableModel[] 
 async function resolveGitLabDuoWorkflowNumericProjectId(
 	fetchImpl: FetchImpl,
 	baseUrl: string,
-	apiKey: string,
+	apiKey: GitLabDuoWorkflowApiKey,
 	projectPath: string,
 	signal?: AbortSignal,
 ): Promise<string | undefined> {
@@ -1708,7 +1746,7 @@ async function resolveGitLabDuoWorkflowNumericProjectId(
 		const response = await fetchImpl(gitLabApiUrl(baseUrl, `/api/v4/projects/${encodeURIComponent(projectPath)}`), {
 			method: "GET",
 			headers: {
-				Authorization: `Bearer ${apiKey}`,
+				Authorization: `Bearer ${typeof apiKey === "string" ? apiKey : await apiKey()}`,
 				"content-type": "application/json",
 			},
 			signal: gitLabDuoWorkflowRestSignal(signal),
@@ -1741,7 +1779,7 @@ interface GitLabDuoWorkflowDiscoveredProject {
 async function discoverGitLabDuoWorkflowProject(
 	fetchImpl: FetchImpl,
 	baseUrl: string,
-	apiKey: string,
+	apiKey: GitLabDuoWorkflowApiKey,
 	restNamespaceId: string,
 	signal?: AbortSignal,
 ): Promise<GitLabDuoWorkflowDiscoveredProject | undefined> {
@@ -1755,7 +1793,7 @@ async function discoverGitLabDuoWorkflowProject(
 			const response = await fetchImpl(gitLabApiUrl(baseUrl, endpoint), {
 				method: "GET",
 				headers: {
-					Authorization: `Bearer ${apiKey}`,
+					Authorization: `Bearer ${typeof apiKey === "string" ? apiKey : await apiKey()}`,
 					"content-type": "application/json",
 				},
 				signal: gitLabDuoWorkflowRestSignal(signal),
@@ -1777,7 +1815,7 @@ async function discoverGitLabDuoWorkflowProject(
 async function requestGitLabDuoWorkflowDirectAccess(
 	fetchImpl: FetchImpl,
 	baseUrl: string,
-	apiKey: string,
+	apiKey: GitLabDuoWorkflowApiKey,
 	rootNamespaceId: string,
 	projectId?: string,
 	workflowDefinition: GitLabDuoWorkflowDefinition = GITLAB_DUO_WORKFLOW_DEFINITION,
@@ -1792,7 +1830,7 @@ async function requestGitLabDuoWorkflowDirectAccess(
 	const response = await fetchImpl(gitLabApiUrl(baseUrl, "/api/v4/ai/duo_workflows/direct_access"), {
 		method: "POST",
 		headers: {
-			Authorization: `Bearer ${apiKey}`,
+			Authorization: `Bearer ${typeof apiKey === "string" ? apiKey : await apiKey()}`,
 			"content-type": "application/json",
 		},
 		body: JSON.stringify(buildGitLabDuoWorkflowDirectAccessBody(rootNamespaceId, projectId, workflowDefinition)),
@@ -1865,7 +1903,7 @@ function gitLabDuoWorkflowTokenExpiry(payload: GitLabDirectAccessResponse): numb
 async function createGitLabDuoWorkflow(
 	fetchImpl: FetchImpl,
 	baseUrl: string,
-	apiKey: string,
+	apiKey: GitLabDuoWorkflowApiKey,
 	namespaceId: string,
 	goal?: string,
 	projectId?: string,
@@ -1880,7 +1918,7 @@ async function createGitLabDuoWorkflow(
 	const response = await fetchImpl(gitLabApiUrl(baseUrl, "/api/v4/ai/duo_workflows/workflows"), {
 		method: "POST",
 		headers: {
-			Authorization: `Bearer ${apiKey}`,
+			Authorization: `Bearer ${typeof apiKey === "string" ? apiKey : await apiKey()}`,
 			"content-type": "application/json",
 		},
 		body: JSON.stringify(body),
@@ -1913,7 +1951,7 @@ async function createGitLabDuoWorkflow(
 async function stopGitLabDuoWorkflow(
 	fetchImpl: FetchImpl,
 	baseUrl: string,
-	apiKey: string,
+	apiKey: GitLabDuoWorkflowApiKey,
 	workflowId: string,
 ): Promise<void> {
 	// Stop rides a FRESH timeout signal, deliberately decoupled from `options.signal`
@@ -1932,7 +1970,7 @@ async function stopGitLabDuoWorkflow(
 		await stopFetch(gitLabApiUrl(baseUrl, `/api/v4/ai/duo_workflows/workflows/${encodeURIComponent(workflowId)}`), {
 			method: "PATCH",
 			headers: {
-				Authorization: `Bearer ${apiKey}`,
+				Authorization: `Bearer ${typeof apiKey === "string" ? apiKey : await apiKey(null)}`,
 				"content-type": "application/json",
 			},
 			body: JSON.stringify(buildGitLabDuoWorkflowStopBody()),
@@ -1972,7 +2010,7 @@ export function buildGitLabDuoWorkflowSettingsBody(): Record<string, unknown> {
 async function ensureGitLabDuoWorkflowSettings(
 	fetchImpl: FetchImpl,
 	baseUrl: string,
-	apiKey: string,
+	apiKey: GitLabDuoWorkflowApiKey,
 	restNamespaceId: string,
 	signal?: AbortSignal,
 ): Promise<boolean> {
@@ -1985,7 +2023,7 @@ async function ensureGitLabDuoWorkflowSettings(
 		const response = await fetchImpl(gitLabApiUrl(baseUrl, `/api/v4/groups/${encodeURIComponent(restNamespaceId)}`), {
 			method: "PUT",
 			headers: {
-				Authorization: `Bearer ${apiKey}`,
+				Authorization: `Bearer ${typeof apiKey === "string" ? apiKey : await apiKey()}`,
 				"content-type": "application/json",
 			},
 			body: JSON.stringify(buildGitLabDuoWorkflowSettingsBody()),
@@ -2783,7 +2821,7 @@ async function resumeGitLabDuoWorkflowSocket(
 	args: {
 		fetchImpl: FetchImpl;
 		baseUrl: string;
-		apiKey: string;
+		apiKey: GitLabDuoWorkflowApiKey;
 		workflowId: string;
 		state: GitLabDuoWorkflowStreamState;
 		providerSessionState: GitLabDuoWorkflowProviderSessionState | undefined;
@@ -3144,6 +3182,7 @@ export async function resolveGitLabDuoWorkflowNamespaceSelection(
 	// trusting model.gitlabDuoWorkflowRootNamespaceId, which can be stale (the account's
 	// other top-level groups, or a cwd/env shift between model refresh and this turn).
 	void model;
+	const rereadApiKey = options.rereadApiKey;
 	const configured =
 		nonEmptyString(options.rootNamespaceId) ??
 		nonEmptyString(options.namespaceId) ??
@@ -3157,6 +3196,7 @@ export async function resolveGitLabDuoWorkflowNamespaceSelection(
 			nonEmptyString(Bun.env.GITLAB_DUO_PROJECT_PATH);
 		return await discoverGitLabDuoWorkflowRuntimeNamespace({
 			apiKey,
+			rereadApiKey: rereadApiKey && (async () => (await rereadApiKey()).apiKey),
 			baseUrl,
 			fetch: fetchImpl,
 			namespaceId: configured,

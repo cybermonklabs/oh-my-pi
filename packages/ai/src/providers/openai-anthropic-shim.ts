@@ -11,6 +11,7 @@
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { ANTHROPIC_THINKING, mapAnthropicToolChoice } from "../stream";
 import type { Context, Model, ModelSpec, SimpleStreamOptions, ThinkingControlMode } from "../types";
+import type { ApiKeyReread } from "../utils/call-key";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { createProviderErrorMessage } from "./error-message";
 import { streamAnthropic, streamOpenAICompletions } from "./register-builtins";
@@ -88,16 +89,26 @@ export function streamOpenAIAnthropicShim(
 	config: OpenAIAnthropicShimConfig,
 ): AssistantMessageEventStream {
 	const stream = new AssistantMessageEventStream();
-	// The resolver form of `apiKey` is resolved upstream in `streamSimple`;
-	// this shim only ever receives a static bearer string.
+	const format = options?.format ?? config.defaultFormat;
 	const apiKey = typeof options?.apiKey === "string" ? options.apiKey : undefined;
 
 	(async () => {
 		try {
+			const extraHeaders = config.extraHeaders?.();
 			const mergedHeaders = {
-				...config.extraHeaders?.(),
+				...extraHeaders,
 				...options?.headers,
 			};
+			const reread = options?.rereadApiKey;
+			const rereadApiKey: ApiKeyReread | undefined =
+				reread &&
+				(async signal => {
+					const next = await reread(signal);
+					const sendHeaders = { ...extraHeaders, ...("headers" in next ? next.headers : options?.headers) };
+					return format === "anthropic" || config.openaiBaseUrl
+						? { ...next, modelHeaders: sendHeaders, headers: sendHeaders }
+						: { ...next, headers: sendHeaders };
+				});
 
 			const requestModel = openAIAnthropicShimModel(model, options?.format, config, mergedHeaders);
 			if (requestModel.api === "anthropic-messages") {
@@ -109,6 +120,7 @@ export function streamOpenAIAnthropicShim(
 
 				const innerStream = streamAnthropic(requestModel, context, {
 					apiKey,
+					rereadApiKey,
 					temperature: options?.temperature,
 					topP: options?.topP,
 					topK: options?.topK,
@@ -143,6 +155,7 @@ export function streamOpenAIAnthropicShim(
 				const reasoningEffort = options?.reasoning;
 				const innerStream = streamOpenAICompletions(requestModel, context, {
 					apiKey,
+					rereadApiKey,
 					temperature: options?.temperature,
 					topP: options?.topP,
 					topK: options?.topK,

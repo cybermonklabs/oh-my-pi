@@ -27,6 +27,7 @@ import type {
 } from "../types";
 import { shouldSendServiceTier } from "../types";
 import { normalizeSystemPrompts, normalizeToolCallId } from "../utils";
+import { createSendHeaders } from "../utils/call-key";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
 import { armPreResponseTimeout, getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/idle-iterator";
@@ -1023,7 +1024,10 @@ export function streamGoogleGenAI<T extends "google-generative-ai" | "google-ver
 	model: Model<T>;
 	options: GoogleSharedStreamOptions | undefined;
 	api: T;
-	prepare: () => GoogleGenAIRequestPlan | Promise<GoogleGenAIRequestPlan>;
+	prepare: (
+		model: Model<T>,
+		options: GoogleSharedStreamOptions | undefined,
+	) => GoogleGenAIRequestPlan | Promise<GoogleGenAIRequestPlan>;
 }): AssistantMessageEventStream {
 	const { model, options, api, prepare } = args;
 	const stream = new AssistantMessageEventStream();
@@ -1052,7 +1056,7 @@ export function streamGoogleGenAI<T extends "google-generative-ai" | "google-ver
 		let rawRequestDump: RawHttpRequestDump | undefined;
 
 		try {
-			const plan = await prepare();
+			const plan = await prepare(model, options);
 			let params = plan.params;
 			const replacement = await options?.onPayload?.(params, model);
 			if (replacement !== undefined) {
@@ -1078,7 +1082,14 @@ export function streamGoogleGenAI<T extends "google-generative-ai" | "google-ver
 			const firstEventTimeoutMs =
 				options?.streamFirstEventTimeoutMs ??
 				getStreamFirstEventTimeoutMs(options?.streamIdleTimeoutMs ?? getStreamIdleTimeoutMs());
+			const sendHeaders = createSendHeaders(
+				model,
+				options,
+				plan.headers,
+				async (sendModel, sendOptions) => (await prepare(sendModel, sendOptions)).headers,
+			);
 			const openStreamAt = async (requestUrl: string): Promise<ReadableStream<Uint8Array>> => {
+				const headers = await sendHeaders.next();
 				// `stream` rides along so the stream watchdog `register-builtins`
 				// installs skips the same held time the guard does instead of
 				// failing a request parked on a dispatch hold.
@@ -1086,7 +1097,7 @@ export function streamGoogleGenAI<T extends "google-generative-ai" | "google-ver
 				// `timeout` is a Bun fetch extension absent from the DOM `RequestInit`.
 				const init: RequestInit & { timeout: false } = {
 					method: "POST",
-					headers: { ...plan.headers, "Content-Type": "application/json", Accept: "text/event-stream" },
+					headers: { ...headers, "Content-Type": "application/json", Accept: "text/event-stream" },
 					body: bodyJson,
 					signal: watchdog.signal,
 					timeout: false,

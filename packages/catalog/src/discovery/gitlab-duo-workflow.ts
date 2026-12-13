@@ -5,6 +5,7 @@ import { readJsonInSlices } from "@oh-my-pi/pi-utils/event-loop-slice";
 import { seedModels } from "../compat/providers";
 import type { FetchImpl, ModelSpec } from "../types";
 import { discoveryFetch, isRecord } from "../utils";
+import { type DiscoveryKeySource, resolveDiscoveryApiKey } from "./key-source";
 
 const GITLAB_DEFAULT_BASE_URL = "https://gitlab.com";
 const GRAPHQL_PATH = "/api/graphql";
@@ -112,7 +113,7 @@ interface GitLabDuoWorkflowNamespaceSelectionWithModels extends GitLabDuoWorkflo
 /**
  * GitLab Duo Workflow model/namespace discovery configuration.
  */
-export interface GitLabDuoWorkflowDiscoveryConfig {
+export interface GitLabDuoWorkflowDiscoveryConfig extends DiscoveryKeySource {
 	apiKey: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -356,7 +357,7 @@ async function fetchNamespaceOverrideCandidate(
 	try {
 		response = await fetchImpl(`${baseUrl}${GROUPS_PATH}/${encodeURIComponent(restNamespaceId)}`, {
 			method: "GET",
-			headers: buildGitLabJsonHeaders(config.apiKey),
+			headers: buildGitLabJsonHeaders(await resolveDiscoveryApiKey(config, config.apiKey)),
 		});
 	} catch {
 		return null;
@@ -422,7 +423,7 @@ async function fetchProjectRootNamespaceViaRest(
 	try {
 		response = await fetchImpl(`${baseUrl}${PROJECTS_PATH}/${encodeURIComponent(projectIdOrPath)}`, {
 			method: "GET",
-			headers: buildGitLabJsonHeaders(config.apiKey),
+			headers: buildGitLabJsonHeaders(await resolveDiscoveryApiKey(config, config.apiKey)),
 		});
 	} catch {
 		return null;
@@ -479,7 +480,7 @@ async function fetchTopLevelGroupNamespaceCandidates(
 		try {
 			response = await fetchImpl(url, {
 				method: "GET",
-				headers: buildGitLabJsonHeaders(config.apiKey),
+				headers: buildGitLabJsonHeaders(await resolveDiscoveryApiKey(config, config.apiKey)),
 			});
 		} catch {
 			break;
@@ -534,7 +535,7 @@ async function postGraphQL(
 	try {
 		response = await fetchImpl(`${baseUrl}${GRAPHQL_PATH}`, {
 			method: "POST",
-			headers: buildGitLabJsonHeaders(config.apiKey),
+			headers: buildGitLabJsonHeaders(await resolveDiscoveryApiKey(config, config.apiKey)),
 			body: JSON.stringify({ query, variables }),
 		});
 	} catch {

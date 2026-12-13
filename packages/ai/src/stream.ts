@@ -22,6 +22,7 @@ import {
 	isApiKeyResolver,
 	preferAuthRetryError,
 	recordAuthRetryKeySent,
+	recordRereadKey,
 	resolvedApiKeyBearer,
 	resolveNextAuthRetryKey,
 } from "./auth-retry";
@@ -67,6 +68,7 @@ import {
 	streamOpenAIResponses,
 } from "./providers/register-builtins";
 import { getProviderDefinition } from "./registry";
+import type { PreparedProviderRequest } from "./registry/types";
 import type {
 	Api,
 	AssistantMessage,
@@ -92,6 +94,7 @@ import {
 	withoutDispatchHold,
 	withTransportFetch,
 } from "./utils/transport-fetch";
+import { type ApiKeyReread, createApiKeyReread, rekeyCall } from "./utils/call-key";
 
 function isGoogleVertexAuthenticatedModel(model: Model<Api>): boolean {
 	return (
@@ -669,6 +672,11 @@ interface ResolvedCredential {
 	apiKey: string;
 	credentialId: number | undefined;
 	oauthIdentity: OAuthRequestIdentity | undefined;
+	/**
+	 * The key came from a rereadable config value (`ResolvedApiKey.rereadable`): the chokepoint asks the
+	 * resolver again after every wait, whose own age limit decides whether its command runs again.
+	 */
+	rereadable: boolean;
 	/** `Date.now()` when {@link apiKey} was resolved. */
 	resolvedAt: number;
 	/** Resolve the key again and record it here; a resolver with nothing to give keeps the current one. */
@@ -721,11 +729,12 @@ function dispatchApiKey(options: { apiKey?: unknown } | undefined, fallback: str
 }
 
 function withProviderInFlightLimit<
-	TOptions extends Pick<StreamOptions, "signal" | "maxInFlightRequests" | "beforeDispatch">,
+	TModel extends Model<Api>,
+	TOptions extends Pick<StreamOptions, "signal" | "maxInFlightRequests" | "beforeDispatch" | "rereadApiKey">,
 >(
-	model: Model<Api>,
+	model: TModel,
 	options: TOptions | undefined,
-	dispatch: (limited: boolean, options: TOptions | undefined) => AssistantMessageEventStream,
+	dispatch: (limited: boolean, options: TOptions | undefined, model: TModel) => AssistantMessageEventStream,
 ): AssistantMessageEventStream {
 	// Leaked-thinking healing folds in here — the one shared provider-dispatch
 	// chokepoint — so the loop guard (which wraps this) sees healed events and all
@@ -742,7 +751,7 @@ function withProviderInFlightLimit<
 		// The guards' second read: a hold that began while this call waited (a key, its headers) holds it.
 		const held = heldModelCall(model);
 		if (held) return held;
-		return healLeakedThinking(model, dispatch(false, options));
+		return healLeakedThinking(model, dispatch(false, options, model));
 	}
 
 	const outer = new AssistantMessageEventStream();
@@ -769,6 +778,7 @@ function withProviderInFlightLimit<
 				});
 			}
 		};
+		let sendModel = model;
 		try {
 			if (limit !== undefined) {
 				const startedWaitingAt = Date.now();
@@ -800,7 +810,7 @@ function withProviderInFlightLimit<
 						dispatched = withCurrentCredential(options, credential);
 						credential.sent();
 					}
-					return healLeakedThinking(model, dispatch(limit !== undefined, dispatched));
+					return healLeakedThinking(model, dispatch(limit !== undefined, dispatched, sendModel));
 				},
 				// A resolved key that the slot wait or the hold may have outlived is
 				// resolved again here, after the holds answer, on every round a
@@ -813,8 +823,14 @@ function withProviderInFlightLimit<
 				// that resolved the key replays the request with a refreshed one.
 				credential &&
 					(async () => {
-						if (Date.now() - credential.resolvedAt > RESOLVED_CREDENTIAL_REUSE_MS) {
+						if (credential.rereadable || Date.now() - credential.resolvedAt > RESOLVED_CREDENTIAL_REUSE_MS) {
 							await credential.refresh(options?.signal);
+						}
+						// Headers materialized from command sources before the wait (an `authHeader` bearer
+						// among them) are read again with the key, or the refreshed key goes out beside them.
+						if (credential.rereadable && options?.rereadApiKey) {
+							const next = await options.rereadApiKey(options.signal);
+							if ("modelHeaders" in next) sendModel = { ...model, headers: next.modelHeaders };
 						}
 					}),
 			);
@@ -948,17 +964,31 @@ function resolveVertexRequest(input: string | URL | Request): string | URL | Req
 function withResolvedModelHeaders<TApi extends Api>(
 	model: Model<TApi>,
 	signal: AbortSignal | undefined,
-	run: (resolvedModel: Model<TApi>) => AssistantMessageEventStream,
+	reread: ApiKeyReread | undefined,
+	run: (resolvedModel: Model<TApi>, rereadApiKey: ApiKeyReread | undefined) => AssistantMessageEventStream,
 ): AssistantMessageEventStream {
 	const resolveHeaders = model.resolveHeaders;
-	if (!resolveHeaders) return run(model);
+	if (!resolveHeaders) return run(model, reread);
 
 	const outer = new AssistantMessageEventStream();
 	void (async () => {
 		try {
 			const headers = await untilAborted(signal, () => resolveHeaders(signal));
 			signal?.throwIfAborted();
-			const inner = run({ ...model, resolveHeaders: undefined, headers: headers ? { ...headers } : undefined });
+			// Materialization removes resolveHeaders, but retries still need its source.
+			const rereadApiKey: ApiKeyReread | undefined =
+				reread &&
+				(async overrideSignal => {
+					const rereadSignal = overrideSignal === undefined ? signal : (overrideSignal ?? undefined);
+					return {
+						...(await reread(overrideSignal)),
+						modelHeaders: await untilAborted(rereadSignal, () => resolveHeaders(rereadSignal)),
+					};
+				});
+			const inner = run(
+				{ ...model, resolveHeaders: undefined, headers: headers ? { ...headers } : undefined },
+				rereadApiKey,
+			);
 			for await (const event of inner) {
 				outer.push(event);
 				if (outer.done) return;
@@ -986,13 +1016,15 @@ function streamUnguarded<TApi extends Api>(
 	options?: OptionsForApi<TApi>,
 ): AssistantMessageEventStream {
 	if (model.resolveHeaders) {
-		return withResolvedModelHeaders(model, options?.signal, resolvedModel =>
-			streamUnguarded(resolvedModel, context, options),
+		return withResolvedModelHeaders(model, options?.signal, options?.rereadApiKey, (resolvedModel, rereadApiKey) =>
+			streamUnguarded(resolvedModel, context, { ...options, rereadApiKey }),
 		);
 	}
 	if (!model.requiresGlyphTokenization) {
 		return withThinkingLoopGuard(model, options, guarded =>
-			withProviderInFlightLimit(model, guarded, (limited, opts) => streamDispatch(model, context, opts, limited)),
+			withProviderInFlightLimit(model, guarded, (limited, opts, sendModel) =>
+				streamDispatch(sendModel, context, opts, limited),
+			),
 		);
 	}
 	const codec = applyGlyphCodec(context);
@@ -1001,11 +1033,29 @@ function streamUnguarded<TApi extends Api>(
 		execHandlers === undefined ? options : { ...options, execHandlers: codec.wrapCursorExecHandlers(execHandlers) };
 	return codec.wrap(
 		withThinkingLoopGuard(model, wireOptions, guarded =>
-			withProviderInFlightLimit(model, guarded, (limited, opts) =>
-				streamDispatch(model, codec.context, opts, limited),
+			withProviderInFlightLimit(model, guarded, (limited, opts, sendModel) =>
+				streamDispatch(sendModel, codec.context, opts, limited),
 			),
 		),
 	);
+}
+
+function rereadPreparedKey(
+	reread: ApiKeyReread,
+	model: Model,
+	options: StreamOptions,
+	prepare: (model: Model, options: StreamOptions) => PreparedProviderRequest,
+): ApiKeyReread {
+	return async signal => {
+		const next = await reread(signal);
+		const [sendModel, sendOptions] = await rekeyCall(model, { ...options, rereadApiKey: async () => next }, signal);
+		const current = prepare(sendModel, sendOptions ?? options);
+		return {
+			apiKey: current.options.apiKey ?? next.apiKey,
+			modelHeaders: current.model.headers,
+			headers: current.options.headers,
+		};
+	};
 }
 
 function streamDispatch<TApi extends Api>(
@@ -1067,20 +1117,30 @@ function streamDispatch<TApi extends Api>(
 
 	const providerDefinition = getProviderDefinition(model.provider);
 	const requestModel = providerDefinition?.prepareModel?.(model) ?? model;
-	const prepared = providerDefinition?.prepareRequest?.(requestModel, requestOptions as StreamOptions);
+	const prepare = providerDefinition?.prepareRequest;
+	const prepared = prepare?.(requestModel, requestOptions as StreamOptions);
 	const providerModel = prepared?.model ?? requestModel;
 	const preparedOptions = prepared?.options ?? (requestOptions as StreamOptions);
 	const apiKey = preparedOptions.apiKey || getEnvApiKey(providerModel.provider);
 	if (!apiKey) {
 		throw new AIError.MissingApiKeyError(providerModel.provider);
 	}
+	const reread = (requestOptions as StreamOptions).rereadApiKey;
 	const providerOptions = isGoogleVertexAuthenticatedModel(providerModel)
 		? {
 				...preparedOptions,
 				apiKey: "vertex-adc",
 				fetch: createVertexAuthenticatedFetch(preparedOptions),
+				rereadApiKey: undefined,
 			}
-		: { ...preparedOptions, apiKey };
+		: {
+				...preparedOptions,
+				apiKey,
+				rereadApiKey:
+					prepare && prepared && reread
+						? rereadPreparedKey(reread, requestModel, requestOptions as StreamOptions, prepare)
+						: reread,
+			};
 
 	const api: Api = providerModel.api;
 	if (api === "openrouter" && $env.PI_OPENROUTER_RESPONSES !== "0") {
@@ -1184,11 +1244,11 @@ function isRetryableThinkingLoop(message: AssistantMessage): boolean {
  */
 async function resolveWithThinkingLoopRetries(
 	signal: AbortSignal | undefined,
-	dispatch: () => AssistantMessageEventStream,
+	dispatch: (attempt: number) => AssistantMessageEventStream | Promise<AssistantMessageEventStream>,
 	onAttempt?: (message: AssistantMessage) => void,
 ): Promise<AssistantMessage> {
-	const dispatchAttempt = async (): Promise<AssistantMessage> => {
-		const response = dispatch();
+	const dispatchAttempt = async (attempt: number): Promise<AssistantMessage> => {
+		const response = await dispatch(attempt);
 		for await (const _event of response) {
 			// Completion callers do not consume deltas; drain them as they arrive to avoid retaining the response history.
 		}
@@ -1196,7 +1256,7 @@ async function resolveWithThinkingLoopRetries(
 		onAttempt?.(message);
 		return message;
 	};
-	let message = await dispatchAttempt();
+	let message = await dispatchAttempt(0);
 	let thinkingLoopRetry = isRetryableThinkingLoop(message);
 	for (let attempt = 1; thinkingLoopRetry && attempt < THINKING_LOOP_MAX_ATTEMPTS; attempt += 1) {
 		// A caller abort surfaces as a thrown abort (never the stall, which would
@@ -1205,9 +1265,7 @@ async function resolveWithThinkingLoopRetries(
 		signal?.throwIfAborted();
 		const delay = Math.min(THINKING_LOOP_RETRY_BASE_DELAY_MS * 2 ** (attempt - 1), THINKING_LOOP_RETRY_MAX_DELAY_MS);
 		await scheduler.wait(delay, { signal });
-		// The hold a caller supplies runs at the provider-dispatch chokepoint
-		// (`withProviderInFlightLimit`), which this re-sample passes through.
-		message = await dispatchAttempt();
+		message = await dispatchAttempt(attempt);
 		thinkingLoopRetry = isRetryableThinkingLoop(message);
 	}
 	if (thinkingLoopRetry) signal?.throwIfAborted();
@@ -1219,7 +1277,11 @@ export async function complete<TApi extends Api>(
 	context: Context,
 	options?: OptionsForApi<TApi>,
 ): Promise<AssistantMessage> {
-	return resolveWithThinkingLoopRetries(options?.signal, () => stream(model, context, options), undefined);
+	return resolveWithThinkingLoopRetries(options?.signal, async attempt => {
+		if (attempt === 0) return stream(model, context, options);
+		const [rekeyedModel, rekeyedOptions] = await rekeyCall(model, options);
+		return stream(rekeyedModel, context, rekeyedOptions);
+	});
 }
 
 type AuthRetryFailure = {
@@ -1403,8 +1465,12 @@ function streamSimpleRequest<TApi extends Api>(
 		const signal = requestOptions?.signal;
 		// One inner attempt against a resolved key, or against the Bedrock AWS
 		// credential chain when its optional resolver has no stored bearer key.
-		// Retryable auth failures are buffered until replay is safe.
-		const runAttempt = async (credential?: ResolvedCredential): Promise<AuthRetryFailure | undefined> => {
+		// Retryable auth failures are buffered until replay is safe. A key from a
+		// rereadable config value comes with its reread, for the attempt's loops.
+		const runAttempt = async (
+			credential?: ResolvedCredential,
+			rereadApiKey?: ApiKeyReread,
+		): Promise<AuthRetryFailure | undefined> => {
 			const bufferedEvents: AssistantMessageEvent[] = [];
 			let emittedReplayUnsafeEvent = false;
 			const flushBuffered = (): void => {
@@ -1418,6 +1484,7 @@ function streamSimpleRequest<TApi extends Api>(
 					apiKey: credential?.apiKey,
 					credentialId: credential?.credentialId,
 					oauthIdentity: credential?.oauthIdentity,
+					rereadApiKey,
 					[RESOLVED_CREDENTIAL]: credential,
 				};
 				const inner = streamSimpleRequest(model, context, attemptOptions);
@@ -1492,11 +1559,12 @@ function streamSimpleRequest<TApi extends Api>(
 			let lastKey: string | undefined;
 			let credentialId: number | undefined;
 			let oauthIdentity: OAuthRequestIdentity | undefined;
+			let resolution: ApiKeyResolution;
 			try {
-				const resolved = await apiKeyResolver({ lastChance: false, error: undefined, signal });
-				lastKey = resolvedApiKeyBearer(resolved);
-				credentialId = typeof resolved === "string" ? undefined : resolved?.credentialId;
-				oauthIdentity = typeof resolved === "string" ? undefined : resolved?.oauthIdentity;
+				resolution = await apiKeyResolver({ lastChance: false, error: undefined, signal });
+				lastKey = resolvedApiKeyBearer(resolution);
+				credentialId = typeof resolution === "string" ? undefined : resolution?.credentialId;
+				oauthIdentity = typeof resolution === "string" ? undefined : resolution?.oauthIdentity;
 			} catch (error) {
 				// A thrown resolver is a broker/OAuth/network failure, not a missing
 				// key — surface the cause instead of masking it as "No API key".
@@ -1526,10 +1594,12 @@ function streamSimpleRequest<TApi extends Api>(
 				apiKey: string,
 				id: number | undefined,
 				identity: OAuthRequestIdentity | undefined,
+				resolved: ApiKeyResolution,
 			): ResolvedCredential => ({
 				apiKey,
 				credentialId: id,
 				oauthIdentity: identity,
+				rereadable: typeof resolved === "object" && resolved.rereadable === true,
 				resolvedAt: Date.now(),
 				async refresh(refreshSignal) {
 					let resolved: ApiKeyResolution;
@@ -1545,13 +1615,18 @@ function streamSimpleRequest<TApi extends Api>(
 					this.apiKey = key;
 					this.credentialId = typeof resolved === "string" ? undefined : resolved?.credentialId;
 					this.oauthIdentity = typeof resolved === "string" ? undefined : resolved?.oauthIdentity;
+					this.rereadable = typeof resolved === "object" && resolved.rereadable === true;
 					this.resolvedAt = Date.now();
 				},
 				sent() {
 					recordAuthRetryKeySent(retryState, this.apiKey);
 				},
 			});
-			let failure = await runAttempt(credentialFor(lastKey, credentialId, oauthIdentity));
+			const onRereadKey = (key: string): void => recordRereadKey(retryState, key);
+			let failure = await runAttempt(
+				credentialFor(lastKey, credentialId, oauthIdentity, resolution),
+				createApiKeyReread(apiKeyResolver, resolution, signal, onRereadKey),
+			);
 			if (!failure) return;
 			let reportedFailure = failure;
 			while (true) {
@@ -1560,19 +1635,23 @@ function streamSimpleRequest<TApi extends Api>(
 				if (signal?.aborted) break;
 				let nextCredentialId: number | undefined;
 				let nextOAuthIdentity: OAuthRequestIdentity | undefined;
+				let nextResolution: ApiKeyResolution;
 				const nextKey = await resolveNextAuthRetryKey(
 					retryState,
 					apiKeyResolver,
 					failure.error,
 					signal,
 					resolved => {
+						nextResolution = resolved;
 						nextCredentialId = typeof resolved === "string" ? undefined : resolved?.credentialId;
 						nextOAuthIdentity = typeof resolved === "string" ? undefined : resolved?.oauthIdentity;
 					},
 				);
 				if (nextKey === undefined) break;
-				// Any hold the caller supplied runs inside this attempt, at the dispatch chokepoint.
-				const next = await runAttempt(credentialFor(nextKey, nextCredentialId, nextOAuthIdentity));
+				const next = await runAttempt(
+					credentialFor(nextKey, nextCredentialId, nextOAuthIdentity, nextResolution),
+					createApiKeyReread(apiKeyResolver, nextResolution, signal, onRereadKey),
+				);
 				if (!next) return;
 				reportedFailure =
 					preferAuthRetryError(reportedFailure.error, next.error) === reportedFailure.error
@@ -1586,8 +1665,12 @@ function streamSimpleRequest<TApi extends Api>(
 	}
 
 	if (model.resolveHeaders) {
-		return withResolvedModelHeaders(model, requestOptions.signal, resolvedModel =>
-			streamSimpleRequest(resolvedModel, context, requestOptions),
+		return withResolvedModelHeaders(
+			model,
+			requestOptions.signal,
+			requestOptions.rereadApiKey,
+			(resolvedModel, rereadApiKey) =>
+				streamSimpleRequest(resolvedModel, context, { ...requestOptions, rereadApiKey }),
 		);
 	}
 
@@ -1599,27 +1682,27 @@ function streamSimpleRequest<TApi extends Api>(
 	// pi-native transport.
 	if (model.transport === "pi-native") {
 		return withThinkingLoopGuard(model, requestOptions, guarded =>
-			withProviderInFlightLimit(model, guarded, (_limited, opts) => {
+			withProviderInFlightLimit(model, guarded, (_limited, opts, sendModel) => {
 				const nativeOptions =
-					model.api === "bedrock-converse-stream"
+					sendModel.api === "bedrock-converse-stream"
 						? {
 								...opts,
-								guardrailIdentifier: model.guardrailIdentifier ?? opts?.guardrailIdentifier,
-								guardrailVersion: model.guardrailVersion ?? opts?.guardrailVersion,
-								guardrailTrace: model.guardrailTrace ?? opts?.guardrailTrace,
+								guardrailIdentifier: sendModel.guardrailIdentifier ?? opts?.guardrailIdentifier,
+								guardrailVersion: sendModel.guardrailVersion ?? opts?.guardrailVersion,
+								guardrailTrace: sendModel.guardrailTrace ?? opts?.guardrailTrace,
 								// The model itself never crosses the wire — the client sends only
 								// `modelId` and the gateway resolves its own model — so the model's
 								// tags must be flattened in here or they are lost entirely. Per-call
 								// entries win per key; the merged map then wins per key over the
 								// gateway-resolved model's own tags in its `streamBedrock`.
 								requestMetadata:
-									model.requestMetadata || opts?.requestMetadata
-										? { ...model.requestMetadata, ...opts?.requestMetadata }
+									sendModel.requestMetadata || opts?.requestMetadata
+										? { ...sendModel.requestMetadata, ...opts?.requestMetadata }
 										: undefined,
-								headers: forwardBedrockUserAgent(model.headers, opts?.headers),
+								headers: forwardBedrockUserAgent(sendModel.headers, opts?.headers),
 							}
 						: opts;
-				return streamPiNative(model, context, nativeOptions);
+				return streamPiNative(sendModel, context, nativeOptions);
 			}),
 		);
 	}
@@ -1628,8 +1711,8 @@ function streamSimpleRequest<TApi extends Api>(
 	const customApiProvider = getCustomApi(model.api);
 	if (customApiProvider) {
 		return withThinkingLoopGuard(model, requestOptions, guarded =>
-			withProviderInFlightLimit(model, guarded, (limited, opts) =>
-				customApiProvider.streamSimple(model, context, { ...opts, waitForTerminalDrain: limited }),
+			withProviderInFlightLimit(model, guarded, (limited, opts, sendModel) =>
+				customApiProvider.streamSimple(sendModel, context, { ...opts, waitForTerminalDrain: limited }),
 			),
 		);
 	}
@@ -1664,8 +1747,8 @@ function streamSimpleRequest<TApi extends Api>(
 	// GitLab Duo - wraps Anthropic/OpenAI behind GitLab AI Gateway direct access tokens
 	if (model.provider === "gitlab-duo") {
 		return withThinkingLoopGuard(model, requestOptions, guarded =>
-			withProviderInFlightLimit(model, guarded, (limited, opts) =>
-				streamGitLabDuo(model, context, {
+			withProviderInFlightLimit(model, guarded, (limited, opts, sendModel) =>
+				streamGitLabDuo(sendModel, context, {
 					...opts,
 					apiKey: dispatchApiKey(opts, apiKey),
 					waitForTerminalDrain: limited,
@@ -1681,8 +1764,8 @@ function streamSimpleRequest<TApi extends Api>(
 		// exception would have been the one dispatch on the wire it never saw;
 		// the wrapper heals the same way, so nothing else changes here.
 		return withThinkingLoopGuard(model, requestOptions, guarded =>
-			withProviderInFlightLimit(model, guarded, (_limited, opts) =>
-				streamGitLabDuoWorkflow(model as Model<"gitlab-duo-agent">, context, {
+			withProviderInFlightLimit(model, guarded, (_limited, opts, sendModel) =>
+				streamGitLabDuoWorkflow(sendModel as Model<"gitlab-duo-agent">, context, {
 					...opts,
 					apiKey: dispatchApiKey(opts, apiKey),
 				}),
@@ -1699,8 +1782,8 @@ function streamSimpleRequest<TApi extends Api>(
 		// (mirrors the mapOptionsForApi path every other provider takes).
 		const kimiOptions = normalizeMandatoryReasoningOptions(model, requestOptions);
 		return withThinkingLoopGuard(model, kimiOptions, guarded =>
-			withProviderInFlightLimit(model, guarded, (limited, opts) =>
-				streamKimi(model as Model<"openai-completions">, context, {
+			withProviderInFlightLimit(model, guarded, (limited, opts, sendModel) =>
+				streamKimi(sendModel as Model<"openai-completions">, context, {
 					...opts,
 					apiKey: dispatchApiKey(opts, apiKey),
 					format: opts?.kimiApiFormat,
@@ -1714,8 +1797,8 @@ function streamSimpleRequest<TApi extends Api>(
 	if (model.provider === "synthetic") {
 		// Pass raw SimpleStreamOptions - streamSynthetic handles mapping internally.
 		return withThinkingLoopGuard(model, requestOptions, guarded =>
-			withProviderInFlightLimit(model, guarded, (limited, opts) =>
-				streamSynthetic(model as Model<"openai-completions">, context, {
+			withProviderInFlightLimit(model, guarded, (limited, opts, sendModel) =>
+				streamSynthetic(sendModel as Model<"openai-completions">, context, {
 					...opts,
 					apiKey: dispatchApiKey(opts, apiKey),
 					format: opts?.syntheticApiFormat ?? "openai",
@@ -1741,7 +1824,16 @@ export async function completeSimple<TApi extends Api>(
 	const sessionOptions = withInferenceSessionId(streamOptions);
 	return resolveWithThinkingLoopRetries(
 		options?.signal,
-		() => streamSimple(model, context, sessionOptions),
+		async attempt => {
+			if (attempt === 0 || typeof sessionOptions.apiKey !== "string" || !sessionOptions.rereadApiKey) {
+				return streamSimple(model, context, sessionOptions);
+			}
+			const [rekeyedModel, rekeyedOptions] = await rekeyCall(model, {
+				...sessionOptions,
+				apiKey: sessionOptions.apiKey,
+			});
+			return streamSimple(rekeyedModel, context, rekeyedOptions);
+		},
 		onAttempt,
 	);
 }
@@ -2037,6 +2129,7 @@ function mapOptionsForApi<TApi extends Api>(
 		apiKey: apiKey ?? (typeof options?.apiKey === "string" ? options.apiKey : undefined),
 		credentialId: options?.credentialId,
 		oauthIdentity: options?.oauthIdentity,
+		rereadApiKey: options?.rereadApiKey,
 		cacheRetention: options?.cacheRetention,
 		headers: options?.headers,
 		initiatorOverride: options?.initiatorOverride,

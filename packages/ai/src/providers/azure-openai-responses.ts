@@ -12,6 +12,7 @@ import type {
 } from "../types";
 import { resolveCacheRetention } from "../utils";
 import { createAbortSourceTracker } from "../utils/abort";
+import { createSendHeaders } from "../utils/call-key";
 import { withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
@@ -157,7 +158,15 @@ const streamAzureOpenAIResponsesOnce = (
 			// request guard spends the part before headers, and the event iterator
 			// below waits on what it left, not on a fresh budget.
 			let firstEventBudgetLeftMs = firstEventTimeoutMs;
+			const sendHeaders = createSendHeaders(
+				model,
+				options,
+				headers,
+				(sendModel, sendOptions) =>
+					buildAzureResponsesRequest(sendModel, sendOptions?.apiKey ?? apiKey, sendOptions).headers,
+			);
 			while (true) {
+				const attemptHeaders = await sendHeaders.next();
 				// A guard rather than a plain timer: it rides on the request signal,
 				// so the transport stops its clock while the request is prepared and
 				// parked on a dispatch hold, and `stream` (which a stream watchdog
@@ -168,7 +177,7 @@ const streamAzureOpenAIResponsesOnce = (
 					if (!requestSignal.aborted) abortTracker.abortLocally(firstEventTimeoutAbortError);
 				});
 				try {
-					const headersWithTimeout = { ...headers };
+					const headersWithTimeout = { ...attemptHeaders };
 					if (requestTimeoutMs !== undefined) {
 						headersWithTimeout["X-Stainless-Timeout"] = Math.floor(requestTimeoutMs / 1000).toString();
 					}
@@ -178,6 +187,7 @@ const streamAzureOpenAIResponsesOnce = (
 						headers: headersWithTimeout,
 						body: params,
 						signal: guardedRequestSignal,
+						refreshHeaders: sendHeaders.resend,
 						fetch: options?.fetch,
 						// Transient 408/429/5xx get Retry-After-aware transport retries;
 						// the guard above covers every attempt and backoff sleep with one

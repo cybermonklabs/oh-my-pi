@@ -46,6 +46,7 @@ import {
 	kStreamingLastParseLen,
 	kStreamingPartialJson,
 } from "../utils/block-symbols";
+import { createSendHeaders, rekeyCall } from "../utils/call-key";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
 import { armPreResponseTimeout, getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/idle-iterator";
@@ -248,38 +249,43 @@ async function sendBedrockRequest(
 	// `Content-Type` beside the fixed `content-type` leaves TWO object keys, which
 	// SigV4 signs as one value while fetch joins both into a single comma-joined
 	// wire header, so AWS validates different bytes than were signed.
-	const callerHeaders: Record<string, string> = {};
-	for (const source of [model.headers, options.headers]) {
-		for (const [name, value] of Object.entries(source ?? {})) {
-			const field = name.toLowerCase();
-			if (SIGNER_OWNED_HEADERS.has(field) || BEDROCK_RESERVED_HEADERS.has(field)) continue;
-			callerHeaders[field] = value;
+	const buildHeaders = (sendModel: Model<"bedrock-converse-stream">, sendOptions: BedrockOptions) => {
+		const callerHeaders: Record<string, string> = {};
+		for (const source of [sendModel.headers, sendOptions.headers]) {
+			for (const [name, value] of Object.entries(source ?? {})) {
+				const field = name.toLowerCase();
+				if (SIGNER_OWNED_HEADERS.has(field) || BEDROCK_RESERVED_HEADERS.has(field)) continue;
+				callerHeaders[field] = value;
+			}
 		}
-	}
-	// SigV4 never signs `user-agent` (UNSIGNABLE in aws-sigv4.ts), so this default
-	// cannot break the signature. Without it Bun's fetch sends `Bun/<version>`,
-	// and that is what CloudTrail records for every request.
-	callerHeaders["user-agent"] ??= USER_AGENT;
-	// Content-type and accept stay last: the eventstream framing is not the caller's to change.
-	const headers: Record<string, string> = {
-		...callerHeaders,
-		"content-type": "application/json",
-		accept: "application/vnd.amazon.eventstream",
+		// SigV4 never signs `user-agent` (UNSIGNABLE in aws-sigv4.ts), so this default
+		// cannot break the signature. Without it Bun's fetch sends `Bun/<version>`,
+		// and that is what CloudTrail records for every request.
+		callerHeaders["user-agent"] ??= USER_AGENT;
+		// Content-type and accept stay last: the eventstream framing is not the caller's to change.
+		const headers: Record<string, string> = {
+			...callerHeaders,
+			"content-type": "application/json",
+			accept: "application/vnd.amazon.eventstream",
+		};
+		if (endpoint === "invoke-with-response-stream") {
+			headers["x-amzn-bedrock-accept"] = "application/json";
+			if (sendOptions.guardrailIdentifier) {
+				headers["x-amzn-bedrock-guardrailidentifier"] = sendOptions.guardrailIdentifier;
+				headers["x-amzn-bedrock-guardrailversion"] = sendOptions.guardrailVersion ?? "DRAFT";
+				if (sendOptions.guardrailTrace)
+					headers["x-amzn-bedrock-guardrailtrace"] = sendOptions.guardrailTrace.toUpperCase();
+			}
+			const requestMetadata = sanitizeRequestMetadata(
+				sendModel.requestMetadata || sendOptions.requestMetadata
+					? { ...sendModel.requestMetadata, ...sendOptions.requestMetadata }
+					: undefined,
+			);
+			if (requestMetadata) headers["x-amzn-bedrock-request-metadata"] = JSON.stringify(requestMetadata);
+		}
+		return headers;
 	};
-	if (endpoint === "invoke-with-response-stream") {
-		headers["x-amzn-bedrock-accept"] = "application/json";
-		if (options.guardrailIdentifier) {
-			headers["x-amzn-bedrock-guardrailidentifier"] = options.guardrailIdentifier;
-			headers["x-amzn-bedrock-guardrailversion"] = options.guardrailVersion ?? "DRAFT";
-			if (options.guardrailTrace) headers["x-amzn-bedrock-guardrailtrace"] = options.guardrailTrace.toUpperCase();
-		}
-		const requestMetadata = sanitizeRequestMetadata(
-			model.requestMetadata || options.requestMetadata
-				? { ...model.requestMetadata, ...options.requestMetadata }
-				: undefined,
-		);
-		if (requestMetadata) headers["x-amzn-bedrock-request-metadata"] = JSON.stringify(requestMetadata);
-	}
+	const headers = buildHeaders(model, options);
 	const body = new TextEncoder().encode(JSON.stringify(input));
 	const bearerToken = resolveBearerToken(options);
 	const wireFetch = options.fetch ?? (globalThis.fetch as FetchImpl);
@@ -339,6 +345,12 @@ async function sendBedrockRequest(
 		response = await fetchWithRetry(guardedRequestUrl(model, url), {
 			method: "POST",
 			headers: requestHeaders,
+			refreshHeaders: bearerToken
+				? createSendHeaders(model, options, requestHeaders, (sendModel, sendOptions) => ({
+						...buildHeaders(sendModel, sendOptions ?? options),
+						Authorization: `Bearer ${resolveBearerToken(sendOptions ?? options)}`,
+					})).resend
+				: undefined,
 			body,
 			signal: watchdog.signal,
 			fetch: sendFetch,
@@ -920,6 +932,8 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 
 			let prefixBindingRetryAttempted = false;
 			let response: Response;
+			let sendModel = model;
+			let sendOptions = options;
 			while (true) {
 				rawRequestDump = {
 					provider: model.provider,
@@ -930,8 +944,8 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 					body: commandInput,
 				};
 				({ response } = await sendBedrockRequest(
-					model,
-					options,
+					sendModel,
+					sendOptions,
 					region,
 					base,
 					commandInput,
@@ -962,6 +976,7 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 						...commandInput,
 						messages: dropBedrockReasoningContent(commandInput.messages),
 					};
+					[sendModel, sendOptions = options] = await rekeyCall(model, options);
 					continue;
 				}
 				throw new AIError.BedrockApiError(errorMessage, response.status, {

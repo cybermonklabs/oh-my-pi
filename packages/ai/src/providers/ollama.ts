@@ -19,6 +19,7 @@ import type {
 } from "../types";
 import { normalizeSystemPrompts } from "../utils";
 import { clearStreamingPartialJson, kStreamingPartialJson } from "../utils/block-symbols";
+import { createSendHeaders } from "../utils/call-key";
 import { withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { CapturedHttpErrorResponse, RawHttpRequestDump } from "../utils/http-inspector";
@@ -607,15 +608,17 @@ const streamOllamaOnce = (
 			const watchdog = armPreResponseTimeout(options.signal, firstEventTimeoutMs, stream);
 			let response: Response;
 			try {
-				// Each attempt (the first and every retry after its backoff) reads the model-call guards first.
+				const buildHeaders = (sendModel: Model<"ollama-chat">, sendOptions: OllamaChatOptions | undefined) => ({
+					...sendModel.headers,
+					...sendOptions?.headers,
+					Authorization: `Bearer ${sendOptions?.apiKey ?? apiKey}`,
+					"Content-Type": "application/json",
+				});
+				const headers = buildHeaders(model, options);
 				response = await fetchWithRetry(guardedRequestUrl(model, `${baseUrl}/api/chat`), {
 					method: "POST",
-					headers: {
-						...model.headers,
-						...options.headers,
-						Authorization: `Bearer ${apiKey}`,
-						"Content-Type": "application/json",
-					},
+					headers,
+					refreshHeaders: createSendHeaders(model, options, headers, buildHeaders).resend,
 					body: JSON.stringify(body),
 					signal: watchdog.signal,
 					defaultDelayMs: OLLAMA_RETRY_DELAYS_MS,

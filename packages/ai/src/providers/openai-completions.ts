@@ -37,6 +37,7 @@ import type {
 } from "../types";
 import { normalizeSystemPrompts, normalizeToolCallId, resolveCacheRetention } from "../utils";
 import { createAbortSourceTracker } from "../utils/abort";
+import { createSendHeaders } from "../utils/call-key";
 import { isDemotedThinking, kStreamingLastParseLen } from "../utils/block-symbols";
 import { hasVisibleAssistantContent, withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
@@ -855,6 +856,21 @@ const streamOpenAICompletionsOnce = (
 			const requestTimeoutMs =
 				firstEventTimeoutMs !== undefined && firstEventTimeoutMs > 0 ? firstEventTimeoutMs : undefined;
 			const promptCacheSessionId = getOpenAIPromptCacheKey(options);
+			const requestSetup = (
+				sendModel: Model<"openai-completions">,
+				sendOptions: OpenAICompletionsOptions | undefined,
+			) =>
+				createRequestSetup(
+					sendModel,
+					context,
+					sendOptions?.apiKey ?? apiKey,
+					sendOptions?.headers,
+					sendOptions?.initiatorOverride,
+					promptCacheSessionId,
+					sendOptions?.sessionId,
+					sendOptions?.promptCacheKey ? promptCacheSessionId : undefined,
+					sendOptions?.parentSessionId,
+				);
 			const {
 				copilotPremiumRequests,
 				baseUrl,
@@ -863,20 +879,14 @@ const streamOpenAICompletionsOnce = (
 				requestHeaders,
 				copilotCacheKey,
 				copilotCacheSnapshot,
-			} = createRequestSetup(
-				model,
-				context,
-				apiKey,
-				options?.headers,
-				options?.initiatorOverride,
-				promptCacheSessionId,
-				options?.sessionId,
-				// The family affinity key rides only an explicit prompt-cache
-				// identity; the sessionId-derived cache-id fallback never does.
-				options?.promptCacheKey ? promptCacheSessionId : undefined,
-				options?.parentSessionId,
-			);
+			} = requestSetup(model, options);
 			const premiumRequestsTotal = copilotPremiumRequests;
+			const sendHeaders = createSendHeaders(
+				model,
+				options,
+				headers,
+				(sendModel, sendOptions) => requestSetup(sendModel, sendOptions).headers,
+			);
 			let appliedStrictTools = false;
 			const requestReasoningEffortFallbacks = new Map<string, OpenAIReasoningEffortFallback>();
 			const attemptedReasoningEffortFallbacks = new Set<string>();
@@ -930,6 +940,7 @@ const streamOpenAICompletionsOnce = (
 					headers: requestHeaders,
 					body: params,
 				};
+				const attemptHeaders = await sendHeaders.next();
 				// A guard rather than a plain timer: it rides on the request signal,
 				// so the transport stops its clock while the request is prepared and
 				// parked on a dispatch hold, and `stream` (which a stream watchdog
@@ -940,7 +951,7 @@ const streamOpenAICompletionsOnce = (
 					if (!requestSignal.aborted) abortTracker.abortLocally(firstEventTimeoutAbortError);
 				});
 				try {
-					const headersWithTimeout = { ...headers };
+					const headersWithTimeout = { ...attemptHeaders };
 					if (requestTimeoutMs !== undefined && !options?.omitStainlessTimeoutHeader) {
 						headersWithTimeout["X-Stainless-Timeout"] = Math.floor(requestTimeoutMs / 1000).toString();
 					}
@@ -951,6 +962,7 @@ const streamOpenAICompletionsOnce = (
 						body: params,
 						signal: guardedRequestSignal,
 						maxAttempts: options?.maxHttpAttempts,
+						refreshHeaders: sendHeaders.resend,
 						fetch: wrapFetchForCopilotFallback(
 							wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
 							model.provider === "github-copilot",

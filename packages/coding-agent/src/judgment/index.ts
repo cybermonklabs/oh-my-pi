@@ -614,7 +614,7 @@ export class ChainJudge implements Judge {
 		};
 		if (isJudgmentApi(model.api)) {
 			const headers = await this.#deps.registry.resolveModelHeaders(model, signal);
-			const judge = createNativeJudge(model, { apiKey, headers });
+			const judge = createNativeJudge(model, { apiKey, headers, resolveHeaders: model.resolveHeaders });
 			return withCandidateSignal(
 				pauseHeld(nativeJudge(judge, model, this.#deps.cache, attempt => this.#report(attempt, authKind))),
 				signal,

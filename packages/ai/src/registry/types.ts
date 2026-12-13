@@ -36,6 +36,7 @@ export type ProviderSimpleOptionsMapper = (options: SimpleStreamOptions) => Read
 
 export interface ProviderModelDiscoveryConfig {
 	readonly apiKey?: string;
+	readonly rereadApiKey?: () => Promise<string>;
 	readonly baseUrl?: string;
 	readonly fetch?: FetchImpl;
 	readonly authenticated?: boolean;

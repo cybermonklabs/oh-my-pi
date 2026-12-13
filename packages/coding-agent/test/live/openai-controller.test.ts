@@ -45,7 +45,7 @@ function call(settings: Record<string, unknown>) {
 		modelRegistry: {
 			authStorage: {} as AuthStorage,
 			getProviderBaseUrl: () => "https://gateway.example/v1",
-			getApiKeyForProvider: async () => "sk-test",
+			getApiKeyWithCredentialForProvider: async () => ({ apiKey: "sk-test" }),
 		},
 		settings: Settings.isolated(settings),
 		sessionId: "s1",

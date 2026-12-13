@@ -448,7 +448,7 @@ async function embedApiBatch(
 			// rotation) when `apiKey` is a resolver. The 429 backoff stays inside
 			// the attempt via fetchWithRetry. An empty static key attempts without
 			// an Authorization header (local/proxy setups).
-			const response = await withAuth(apiKey, async key => {
+			const response = await withAuth(apiKey, async (key, reread) => {
 				// Held before the deadline is armed, like a remote completion; the
 				// send itself is gated by `fetchImpl`, in the same step as the fetch.
 				await holdBeforeDispatch(hold, signal);
@@ -462,6 +462,9 @@ async function embedApiBatch(
 				const res = await fetchWithRetry(url, {
 					method: "POST",
 					headers,
+					refreshHeaders: reread
+						? async () => ({ Authorization: `Bearer ${(await reread()).apiKey}` })
+						: undefined,
 					body,
 					signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000),
 					maxAttempts: 3,

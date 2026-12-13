@@ -2015,25 +2015,35 @@ export function createAutoLearnCaptureRunner(
 			options.sourceAgent.promptCacheKey ??
 			options.sourceAgent.sessionId;
 		// Resolve headers once so the tool list and the request agree on which tools the host runs.
-		const captureModel: Model = sourceModel.resolveHeaders
-			? { ...sourceModel, resolveHeaders: undefined, headers: { ...(await sourceModel.resolveHeaders(signal)) } }
+		const sourceHeaders = sourceModel.resolveHeaders;
+		const toolSafetyModel: Model = sourceHeaders
+			? { ...sourceModel, resolveHeaders: undefined, headers: { ...(await sourceHeaders(signal)) } }
 			: sourceModel;
 		if (signal?.aborted) return;
-		const hostRuns = (name: string) => hostRunsTool(captureModel, name);
+		const hostRuns = (name: string) => hostRunsTool(toolSafetyModel, name);
+		// Only an age-limited credential the request actually selected re-reads its header source.
+		let rereadableKey = false;
+		const captureModel: Model = sourceHeaders
+			? {
+					...toolSafetyModel,
+					resolveHeaders: async requestSignal =>
+						rereadableKey ? await sourceHeaders(requestSignal) : toolSafetyModel.headers,
+				}
+			: sourceModel;
 
 		const captureSessionId = options.createSessionId?.() ?? Bun.randomUUIDv7();
 		const captureProviderSessionState = new Map<string, ProviderSessionState>();
 		const stripInheritedReasoning =
-			captureModel.api === "openai-responses" ||
-			(captureModel.api === "openrouter" && $env.PI_OPENROUTER_RESPONSES !== "0");
+			sourceModel.api === "openai-responses" ||
+			(sourceModel.api === "openrouter" && $env.PI_OPENROUTER_RESPONSES !== "0");
 		const captureMessages = sourceMessages.map((message): AgentMessage => {
 			if (message.role === "assistant") {
 				let content = message.content;
 				if (
 					stripInheritedReasoning &&
-					message.provider === captureModel.provider &&
-					message.api === captureModel.api &&
-					message.model === captureModel.id &&
+					message.provider === sourceModel.provider &&
+					message.api === sourceModel.api &&
+					message.model === sourceModel.id &&
 					content.some(block => block.type === "thinking" && block.thinkingSignature !== undefined)
 				) {
 					// Fresh capture transport skips inherited native reasoning on its first request.
@@ -2070,7 +2080,16 @@ export function createAutoLearnCaptureRunner(
 			// Withdrawn tools the replayed history declares keep their sent definitions; host-run ones are dropped.
 			sentToolDefinitions: sourceSentToolDefinitions.copy(name => !hostRuns(name)),
 			providerSessionState: captureProviderSessionState,
-			getApiKey: requestModel => options.sourceAgent.getApiKey?.(requestModel),
+			getApiKey: async requestModel => {
+				const apiKey = await options.sourceAgent.getApiKey?.(requestModel);
+				rereadableKey = false;
+				if (typeof apiKey !== "function") return apiKey;
+				return async context => {
+					const resolved = await apiKey(context);
+					rereadableKey = typeof resolved === "object" && resolved.rereadable === true;
+					return resolved;
+				};
+			},
 			onPayload: options.onPayload,
 			onResponse: options.onResponse,
 		});
@@ -5142,7 +5161,21 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const blobBroker = new LiveImageUrlService(
 			settings,
 			() => sessionManager.getCwd(),
-			model => modelRegistry.getApiKey(model, providerSessionId),
+			async model => {
+				const resolver = modelRegistry.resolver(model, providerSessionId);
+				const resolved = await resolver({ lastChance: false, error: undefined });
+				if (typeof resolved !== "object" || resolved.rereadable !== true) {
+					return typeof resolved === "string" ? resolved : resolved?.apiKey;
+				}
+				return {
+					apiKey: resolved.apiKey,
+					rereadApiKey: async (signal?: AbortSignal | null) => {
+						const apiKey = await resolveApiKeyOnce(resolver, signal ?? undefined);
+						if (!apiKey) throw new Error("Provider-file API credential is unavailable");
+						return { apiKey };
+					},
+				};
+			},
 		);
 		disposeCallbacks.add(() => blobBroker.dispose());
 		// Always installed; the getter-backed options are snapshotted per request,

@@ -64,6 +64,7 @@ import {
 } from "../utils";
 import { clearStreamingPartialJson, kStreamingLastParseLen, kStreamingPartialJson } from "../utils/block-symbols";
 import { dispatchWhenOpen } from "../utils/dispatch-hold";
+import { rekeyCall } from "../utils/call-key";
 import { hasVisibleAssistantContent } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { escapeHarmonyControlTokens, isHarmonyDialectModel } from "../utils/harmony-leak";
@@ -717,6 +718,12 @@ export function createOpenAICodexCompatibilityMetadata(
 	};
 }
 
+interface CodexSendCredential {
+	apiKey: string;
+	accountId?: string;
+	requestHeaders?: Record<string, string>;
+}
+
 interface CodexRequestContext {
 	apiKey: string;
 	accountId?: string;
@@ -733,6 +740,21 @@ interface CodexRequestContext {
 	requestMetadata?: CodexRequestMetadata;
 	transformedBody: RequestBody;
 	rawRequestDump: RawHttpRequestDump;
+	sent?: boolean;
+}
+
+async function rekeyCodexSend(
+	model: Model<"openai-codex-responses">,
+	options: OpenAICodexResponsesOptions | undefined,
+	requestContext: CodexRequestContext,
+): Promise<void> {
+	if (requestContext.sent && options?.rereadApiKey) {
+		const [sendModel, sendOptions] = await rekeyCall(model, options);
+		requestContext.apiKey = sendOptions?.apiKey ?? requestContext.apiKey;
+		requestContext.accountId = getCodexAccountId(requestContext.apiKey);
+		requestContext.requestHeaders = { ...sendModel.headers, ...sendOptions?.headers };
+	}
+	requestContext.sent = true;
 }
 
 interface CodexRequestSetup {
@@ -1695,6 +1717,7 @@ async function openCodexWebSocketTransport(
 }> {
 	let canAppendBeforeRequest = websocketState.canAppend === true;
 	let chainedBody = buildCodexChainedRequestBody(requestContext.transformedBody, websocketState);
+	await rekeyCodexSend(model, options, requestContext);
 	const websocketHeaders = createCodexHeaders(
 		requestContext.requestHeaders,
 		requestContext.accountId,
@@ -1933,6 +1956,7 @@ async function openCodexSseTransport(
 	const open = async (wireBody: RequestBody) => {
 		// Keep the 400 dump honest: record the body actually sent on the wire.
 		requestContext.rawRequestDump.body = wireBody;
+		await rekeyCodexSend(model, options, requestContext);
 		const { events, firstEventBudgetLeftMs } = await openCodexSseEventStream(
 			model,
 			requestContext.url,
@@ -1951,9 +1975,15 @@ async function openCodexSseTransport(
 			options?.codexSseMaxAttempts,
 			event => options?.onSseEvent?.(event, model),
 			wrapFetchForRequestCompression(
-				withCodexAttestationAtWire(options?.fetch ?? fetch, requestContext.accountId),
+				withCodexAttestationAtWire(options?.fetch ?? fetch, () => requestContext.accountId),
 				model,
 			),
+			options?.rereadApiKey
+				? async () => {
+						await rekeyCodexSend(model, options, requestContext);
+						return requestContext;
+					}
+				: undefined,
 		);
 		return requestSetup.wrapCodexSseStream(events, firstEventBudgetLeftMs);
 	};
@@ -4191,9 +4221,9 @@ async function getOrCreateCodexWebSocketConnection(
  * wait (see `fetchAuthorizedAtWire`). The token is ephemeral, and a pause
  * outlasts one minted while the request was built.
  */
-function withCodexAttestationAtWire(fetchImpl: FetchImpl, accountId: string | undefined): FetchImpl {
+function withCodexAttestationAtWire(fetchImpl: FetchImpl, accountId: () => string | undefined): FetchImpl {
 	const authorize: WireAuthorization = async init => {
-		const attestation = await getCodexAttestationHeader(accountId);
+		const attestation = await getCodexAttestationHeader(accountId());
 		if (!attestation) return init;
 		const headers = new Headers(init.headers);
 		headers.set(OPENAI_HEADERS.ATTESTATION, attestation);
@@ -4221,20 +4251,23 @@ async function openCodexSseEventStream(
 	codexSseMaxAttempts: number | undefined,
 	onSseEvent?: OpenAICodexResponsesOptions["onSseEvent"],
 	fetchOverride?: FetchImpl,
+	rereadCredential?: () => Promise<CodexSendCredential>,
 ): Promise<{ events: AsyncGenerator<Record<string, unknown>>; firstEventBudgetLeftMs: number | undefined }> {
-	const headers = createCodexHeaders(
-		requestHeaders,
-		accountId,
-		apiKey,
-		codexClientVersion,
-		sessionId,
-		"sse",
-		state,
-		turnState,
-		responsesLite,
-		requestMetadata,
-		body,
-	);
+	const buildHeaders = (credential: CodexSendCredential) =>
+		createCodexHeaders(
+			credential.requestHeaders,
+			credential.accountId,
+			credential.apiKey,
+			codexClientVersion,
+			sessionId,
+			"sse",
+			state,
+			turnState,
+			responsesLite,
+			requestMetadata,
+			body,
+		);
+	const headers = buildHeaders({ apiKey, accountId, requestHeaders });
 	// `wrapCodexSseStream` arms the iterator-level idle watchdog only after this
 	// fetch resolves. Each transport attempt needs its own pre-response timer:
 	// the retry loop's base signal remains reserved for caller cancellation, so
@@ -4278,6 +4311,9 @@ async function openCodexSseEventStream(
 		response = await fetchWithRetry(guardedRequestUrl(model, url), {
 			method: "POST",
 			headers,
+			refreshHeaders: rereadCredential
+				? async () => Object.fromEntries(buildHeaders(await rereadCredential()).entries())
+				: undefined,
 			body: JSON.stringify(body),
 			signal,
 			prepareInit: () => {

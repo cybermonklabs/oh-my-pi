@@ -34,6 +34,7 @@ import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "../providers/o
 import { redactSensitiveInObject } from "../providers/transform-messages";
 import type { ImageContent, Model, Usage } from "../types";
 import { dispatchWhenOpen } from "../utils/dispatch-hold";
+import { type ApiKeyReread, rekeyCall } from "../utils/call-key";
 import { getRetryAfterMsFromHeaders } from "../utils/retry-after";
 import { openaiDecisionsWire } from "./openai-decisions";
 import { openrouterDecisionsWire, referencedImageAssets, typesafeWire, workersAiWire } from "./systemone";
@@ -174,6 +175,8 @@ export interface NativeJudgeConnection {
 	apiKey: ApiKey;
 	/** Static headers attached to judgment requests (e.g. proxy routing, gateway auth). */
 	headers?: Record<string, string>;
+	/** Original header source, so age-limited credentials do not retain a materialized copy. */
+	resolveHeaders?: Model["resolveHeaders"];
 	fetch?: FetchImpl;
 }
 
@@ -343,6 +346,7 @@ export class NativeJudge implements Judge {
 	readonly #wire: JudgmentWire;
 	readonly #apiKey: ApiKey;
 	readonly #headers: Record<string, string> | undefined;
+	readonly #resolveHeaders: Model["resolveHeaders"];
 	readonly #fetch: FetchImpl;
 	readonly #timeoutMs: number;
 	readonly #maxQuestions: number | undefined;
@@ -358,6 +362,7 @@ export class NativeJudge implements Judge {
 		this.baseUrl = (options.baseUrl ?? typesafeBaseUrl()).replace(/\/+$/, "");
 		this.model = options.model ?? typesafeModel();
 		this.#headers = options.headers;
+		this.#resolveHeaders = options.resolveHeaders;
 		this.#fetch = vendorRequestFetch(options.fetch, options.redirected ?? false);
 		this.#timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 		if (options.maxQuestions !== undefined && !(Number.isInteger(options.maxQuestions) && options.maxQuestions > 0)) {
@@ -495,7 +500,7 @@ export class NativeJudge implements Judge {
 		const signal = options?.signal;
 		const payload = await withAuth(
 			this.#apiKey,
-			key => this.#attempt(body, key, signal, requestHeaders, options?.beforeDispatch),
+			(key, reread) => this.#attempt(body, key, signal, requestHeaders, options?.beforeDispatch, reread),
 			{ signal },
 		);
 		const decoded = this.#wire.decode(payload);
@@ -539,15 +544,22 @@ export class NativeJudge implements Judge {
 		signal: AbortSignal | undefined,
 		requestHeaders: Readonly<Record<string, string>> | undefined,
 		hold: JudgeOptions["beforeDispatch"],
+		reread: ApiKeyReread | undefined,
 	): Promise<unknown> {
-		const target = this.#wire.target(this.baseUrl, this.model, key);
-		const headers: Record<string, string> = {
-			...this.#headers,
-			...requestHeaders,
-			Authorization: `Bearer ${target.token}`,
-			Accept: "application/json",
-			"Content-Type": "application/json",
+		const build = (apiKey: string, modelHeaders: Record<string, string> | undefined) => {
+			const target = this.#wire.target(this.baseUrl, this.model, apiKey);
+			const headers: Record<string, string> = {
+				...modelHeaders,
+				...requestHeaders,
+				Authorization: `Bearer ${target.token}`,
+				Accept: "application/json",
+				"Content-Type": "application/json",
+			};
+			return { url: target.url, headers };
 		};
+		const headerSource = { headers: this.#headers, resolveHeaders: this.#resolveHeaders };
+		const initialHeaders = reread && this.#resolveHeaders ? await this.#resolveHeaders(signal) : this.#headers;
+		let send = build(key, initialHeaders);
 		for (let attempt = 0; ; attempt++) {
 			signal?.throwIfAborted();
 			const catalogModel = this.#catalogModel;
@@ -562,20 +574,34 @@ export class NativeJudge implements Judge {
 				// step too, before `sent` is set: each attempt (the first, each retry
 				// after a 408, 429 or 5xx backoff, and each auth-retry key) reads
 				// them after the hold, and a held one sends nothing and is not retried.
-				response = await dispatchWhenOpen(hold, signal, () => {
-					if (catalogModel) assertModelCallAllowed(catalogModel);
-					sent = true;
-					const timeout = AbortSignal.timeout(this.#timeoutMs);
-					return this.#fetch(
-						target.url,
-						withInferenceUserAgent(target.url, {
-							method: "POST",
-							headers,
-							body,
-							signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-						}),
-					);
-				});
+				response = await dispatchWhenOpen(
+					hold,
+					signal,
+					() => {
+						if (catalogModel) assertModelCallAllowed(catalogModel);
+						sent = true;
+						const timeout = AbortSignal.timeout(this.#timeoutMs);
+						return this.#fetch(
+							send.url,
+							withInferenceUserAgent(send.url, {
+								method: "POST",
+								headers: send.headers,
+								body,
+								signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+							}),
+						);
+					},
+					attempt > 0 && reread
+						? async () => {
+								const [sendModel, sendOptions] = await rekeyCall(headerSource, {
+									apiKey: key,
+									signal,
+									rereadApiKey: reread,
+								});
+								send = build(sendOptions?.apiKey ?? key, sendModel.headers);
+							}
+						: undefined,
+				);
 			} catch (error) {
 				// A hold that failed or was cancelled fails the judgment as itself:
 				// nothing was sent, so there is nothing to retry.

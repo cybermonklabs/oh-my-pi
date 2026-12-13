@@ -69,7 +69,11 @@ function gptLiveServer() {
 /** The real bridge, controller and GPT-Live transport (an SDP offer: signaling only, no host audio), run by `/live`. */
 function typedLive(base: string) {
 	const session = {
-		modelRegistry: { authStorage: {}, getProviderBaseUrl: () => base, getApiKeyForProvider: async () => "sk-test" },
+		modelRegistry: {
+			authStorage: {},
+			getProviderBaseUrl: () => base,
+			getApiKeyWithCredentialForProvider: async () => ({ apiKey: "sk-test" }),
+		},
 		settings: Settings.isolated({ "live.provider": "openai" }),
 		sessionId: "s1",
 		cyberPolicyClosure: { active: false },
