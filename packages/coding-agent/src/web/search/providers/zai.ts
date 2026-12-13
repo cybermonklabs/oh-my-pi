@@ -5,6 +5,7 @@
  * the unified SearchResponse shape used by the web search tool.
  */
 import { type ApiKey, type AuthStorage, type FetchImpl, getEnvApiKey, withAuth } from "@oh-my-pi/pi-ai";
+import type { ApiKeyReread } from "@oh-my-pi/pi-ai/utils/call-key";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { SearchResponse, SearchSource } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
@@ -115,7 +116,7 @@ function parseZaiMcpResponse(rawText: string): unknown {
 }
 
 async function postZaiMcp(
-	apiKey: string,
+	apiKey: () => Promise<string>,
 	method: string,
 	params: Record<string, unknown>,
 	sessionId: string | undefined,
@@ -125,7 +126,7 @@ async function postZaiMcp(
 	timeoutMs?: number,
 ): Promise<ZaiMcpPostResult> {
 	const headers: Record<string, string> = {
-		Authorization: `Bearer ${apiKey}`,
+		Authorization: `Bearer ${await apiKey()}`,
 		"Content-Type": "application/json",
 		Accept: "application/json, text/event-stream",
 	};
@@ -209,7 +210,7 @@ export async function findApiKey(
 }
 
 async function callZaiTool(
-	apiKey: string,
+	apiKey: () => Promise<string>,
 	args: Record<string, unknown>,
 	signal: AbortSignal | undefined,
 	fetchImpl: FetchImpl,
@@ -281,7 +282,7 @@ async function callZaiTool(
 	return toolCall.parsed;
 }
 
-async function callZaiSearch(apiKey: string, params: ZaiSearchParams): Promise<unknown> {
+async function callZaiSearch(apiKey: string, params: ZaiSearchParams, rereadApiKey?: ApiKeyReread): Promise<unknown> {
 	const count = params.num_results ?? DEFAULT_NUM_RESULTS;
 	const fetchImpl = params.fetch ?? fetch;
 	const attempts: Record<string, unknown>[] = [
@@ -290,10 +291,17 @@ async function callZaiSearch(apiKey: string, params: ZaiSearchParams): Promise<u
 		{ search_query: params.query, search_engine: "search-prime", count },
 	];
 
+	let sent = false;
+	const currentApiKey = async (): Promise<string> => {
+		if (sent && rereadApiKey) return (await rereadApiKey()).apiKey;
+		sent = true;
+		return apiKey;
+	};
+
 	let lastError: unknown;
 	for (let i = 0; i < attempts.length; i++) {
 		try {
-			return await callZaiTool(apiKey, attempts[i], params.signal, fetchImpl, params.timeoutMs);
+			return await callZaiTool(currentApiKey, attempts[i], params.signal, fetchImpl, params.timeoutMs);
 		} catch (error) {
 			lastError = error;
 			const isLastAttempt = i === attempts.length - 1;
@@ -415,7 +423,7 @@ export async function searchZai(params: ZaiSearchParams): Promise<SearchResponse
 		sessionId: params.sessionId,
 	});
 
-	const rawResult = await withAuth(keyOrResolver, key => callZaiSearch(key, params), {
+	const rawResult = await withAuth(keyOrResolver, (key, rereadApiKey) => callZaiSearch(key, params, rereadApiKey), {
 		signal: params.signal,
 		missingKeyMessage: "Z.AI credentials not found. Set ZAI_API_KEY or login with 'omp /login zai'.",
 	});

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `fetchWithRetry.refreshHeaders` to resolve request credentials again before each retry.
+
 ## [18.18.2] - 2026-11-08
 
 ### Added

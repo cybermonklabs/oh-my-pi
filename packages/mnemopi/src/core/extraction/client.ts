@@ -72,15 +72,12 @@ export class ExtractionClient {
 
 		for (const model of models) {
 			try {
-				// withAuth re-resolves the key on 401/usage-limit (force-refresh,
-				// then sibling rotation) when `apiKey` is a resolver; the 429
-				// backoff loop stays inside the attempt so rate-limit retries
-				// reuse the already-resolved key.
-				const result = await withAuth(this.apiKey, async key => {
+				const result = await withAuth(this.apiKey, async (key, rereadApiKey) => {
 					let rateLimitError: unknown = null;
 					for (let attempt = 0; attempt < 3; attempt += 1) {
 						try {
-							return await this.callApi(model, messages, temperature, maxTokens, key);
+							const apiKey = attempt > 0 && rereadApiKey ? (await rereadApiKey()).apiKey : key;
+							return await this.callApi(model, messages, temperature, maxTokens, apiKey);
 						} catch (exc) {
 							const flags = AIError.classify(exc);
 							if (AIError.is(flags, AIError.Flag.UsageLimit) || AIError.is(flags, AIError.Flag.Transient)) {

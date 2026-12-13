@@ -225,6 +225,7 @@ import {
 	kStreamingLastParseLen,
 	kStreamingPartialJson,
 } from "../utils/block-symbols";
+import { rekeyCall } from "../utils/call-key";
 import { deterministicUuid } from "../utils/deterministic-id";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { connectProxiedSocket, getProxyForUrl, wrapFetchForProxy } from "../utils/proxy";
@@ -2166,14 +2167,17 @@ function streamCursorWithWireMode(
 					delayMs,
 				});
 				let retryDelayCompleted = false;
+				let retryModel = model;
+				let retryOptions = options;
 				try {
 					await waitForRetry(options?.providerRetryWait, delayMs, options?.signal);
+					[retryModel, retryOptions] = await rekeyCall(model, options);
 					retryDelayCompleted = !options?.signal?.aborted;
 				} catch (waitError) {
 					error = waitError;
 				}
 				if (retryDelayCompleted) {
-					const retryStream = streamCursorWithWireMode(model, context, options, wireMode, {
+					const retryStream = streamCursorWithWireMode(retryModel, context, retryOptions, wireMode, {
 						startTime,
 						timestamp: output.timestamp,
 						transport: transportMode,

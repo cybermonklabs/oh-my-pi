@@ -37,6 +37,7 @@ import type {
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { Api, FetchImpl, KnownApi, Model, Provider, ThinkingBudgets, Usage } from "@oh-my-pi/pi-catalog/types";
 import type { ApiKey } from "./auth-retry";
+import type { ApiKeyReread } from "./utils/call-key";
 import type { OAuthRequestIdentity } from "./auth/types";
 import type { BedrockOptions } from "./providers/amazon-bedrock";
 import type { AnthropicOptions } from "./providers/anthropic";
@@ -517,6 +518,13 @@ export interface StreamOptions {
 	credentialId?: number;
 	/** @internal Non-secret identity of the bearer serving this attempt; never persisted in history. */
 	oauthIdentity?: OAuthRequestIdentity;
+	/**
+	 * @internal Read the call's key again before each send after the call's first, for
+	 * a key from a rereadable config value (`ResolvedApiKey.rereadable`); set by the
+	 * auth drivers. Each loop inside the call that sends the key again calls it and
+	 * builds that send's credential from what it returns (`utils/call-key.ts`).
+	 */
+	rereadApiKey?: ApiKeyReread;
 	cacheRetention?: CacheRetention;
 	/**
 	 * Anthropic preserved-thinking behavior when a signed block no longer matches

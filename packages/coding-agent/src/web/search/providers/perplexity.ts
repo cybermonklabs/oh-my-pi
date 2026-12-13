@@ -15,6 +15,7 @@ import {
 	type Context,
 	type FetchImpl,
 	type Usage,
+	withAuth,
 	withOAuthAccess,
 } from "@oh-my-pi/pi-ai";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
@@ -500,35 +501,43 @@ async function callPerplexityApi(
 		collectPerplexityMetadata(metadata, event.data);
 	};
 
-	const message = config.useResponses
-		? await drainAssistantStream(
-				streamOpenAIResponses(buildPerplexityResponsesModel(request), context, {
-					apiKey: config.apiKey,
-					maxTokens: request.max_tokens ?? undefined,
-					temperature: request.temperature ?? undefined,
-					signal: requestSignal,
-					fetch: fetchImpl,
-					extraBody: buildPerplexityExtraBody(request),
-					onSseEvent,
-				}),
-			)
-		: await drainAssistantStream(
-				streamOpenAICompletions(buildPerplexityCompletionsModel(request), context, {
-					apiKey: config.apiKey,
-					maxTokens: request.max_tokens ?? undefined,
-					temperature: request.temperature ?? undefined,
-					signal: requestSignal,
-					fetch: fetchImpl,
-					onPayload: payload => applyPerplexityExtraBody(payload, request),
-					onSseEvent,
-				}),
-			);
+	return withAuth(
+		config.resolver ?? config.apiKey,
+		async (apiKey, rereadApiKey) => {
+			const message = config.useResponses
+				? await drainAssistantStream(
+						streamOpenAIResponses(buildPerplexityResponsesModel(request), context, {
+							apiKey,
+							rereadApiKey,
+							maxTokens: request.max_tokens ?? undefined,
+							temperature: request.temperature ?? undefined,
+							signal: requestSignal,
+							fetch: fetchImpl,
+							extraBody: buildPerplexityExtraBody(request),
+							onSseEvent,
+						}),
+					)
+				: await drainAssistantStream(
+						streamOpenAICompletions(buildPerplexityCompletionsModel(request), context, {
+							apiKey,
+							rereadApiKey,
+							maxTokens: request.max_tokens ?? undefined,
+							temperature: request.temperature ?? undefined,
+							signal: requestSignal,
+							fetch: fetchImpl,
+							onPayload: payload => applyPerplexityExtraBody(payload, request),
+							onSseEvent,
+						}),
+					);
 
-	if (message.stopReason === "error" || message.stopReason === "aborted") {
-		throwPerplexityStreamError(message);
-	}
+			if (message.stopReason === "error" || message.stopReason === "aborted") {
+				throwPerplexityStreamError(message);
+			}
 
-	return parseStreamedApiResponse(message, metadata);
+			return parseStreamedApiResponse(message, metadata);
+		},
+		{ signal: requestSignal },
+	);
 }
 
 function oauthSourceKey(url: string): string {

@@ -18,6 +18,7 @@ import type {
 	ThinkingConfig,
 } from "@oh-my-pi/pi-ai/types";
 import type { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { createApiKeyReread } from "@oh-my-pi/pi-ai/utils/call-key";
 import { buildDiscoveredModel, buildModel, nextBuildPriceChange } from "@oh-my-pi/pi-catalog/build";
 import { collapseBuiltVariants } from "@oh-my-pi/pi-catalog/compat/collapse";
 import {
@@ -65,10 +66,13 @@ import {
 	resolveModelOverrideWithAliases,
 } from "./custom-models";
 import {
+	clearCommandMaxAges,
 	createConfigHeaderResolver,
+	hasCommandMaxAge,
 	invalidateAllCommandConfigs,
 	invalidateCommandConfig,
 	isCommandConfigValue,
+	registerCommandMaxAge,
 	resolveConfigHeaders,
 	resolveConfigValue,
 } from "./resolve-config-value";
@@ -295,6 +299,10 @@ export type ResolvedRequestAuth =
 	  }
 	| { ok: false; error: string };
 
+// `apiKeyMaxAgeSeconds` limits live as long as the registry that loaded them: once it is collected, its limits
+// go with it. Another live registry that loaded the same models.yml keeps its own registration of them.
+const commandMaxAgeScopes = new FinalizationRegistry<object>(clearCommandMaxAges);
+
 /**
  * Model registry - loads and manages models, resolves API keys via AuthStorage.
  */
@@ -332,6 +340,10 @@ export class ModelRegistry {
 	// retry invalidates these command caches so the request-boundary resolver
 	// re-materializes refreshed headers, not just the apiKey (#9760).
 	#commandConfigsByProvider: Map<string, Set<string>> = new Map();
+	// Scope of the `apiKeyMaxAgeSeconds` limits this registry's load of models.yml registered.
+	// A token rather than the registry, so the module's limit registry never holds a registry alive;
+	// `commandMaxAgeScopes` drops the scope's limits once the registry is collected.
+	readonly #commandMaxAgeScope: object = {};
 	#keylessProviders: Set<string> = new Set();
 	#discoverableProviders: DiscoveryProviderConfig[] = [];
 	/**
@@ -641,7 +653,15 @@ export class ModelRegistry {
 		this.#modelsConfigFile = ModelsConfigFile.relocate(modelsPath ?? path.join(getAgentDir(), "models.yml"));
 		this.#cacheDbPath =
 			options?.cacheDbPath ?? (modelsPath ? path.join(path.dirname(modelsPath), "models.db") : undefined);
-		if (!this.#owner) this.authStorage.keys.setResolver(resolveConfigValue);
+		// A forced resolution (the auth-retry step after a 401) of an age-limited key runs its command again,
+		// or joins the run in flight, on every path that reads it through AuthStorage.
+		if (!this.#owner) {
+			this.authStorage.keys.setResolver(resolveConfigValue, {
+				rereadable: hasCommandMaxAge,
+				refresh: invalidateCommandConfig,
+			});
+		}
+		commandMaxAgeScopes.register(this, this.#commandMaxAgeScope);
 		// Load config and cache-backed layers synchronously in the constructor.
 		this.#loadModels();
 	}
@@ -1098,16 +1118,17 @@ export class ModelRegistry {
 		const headers = await this.resolveModelHeaders(model);
 		const { resolveHeaders: _resolveHeaders, ...plainModel } = model;
 		const requestModel = { ...plainModel, headers };
+		const runtimeContext = await this.#runtimeMetadataDiscoveryContext(model, headers);
 		const runtimeMetadata =
 			discoveryConfig.discovery.type === "lm-studio"
 				? await discoverLmStudioModelRuntimeMetadata(
 						requestModel,
-						this.#nonResolvingDiscoveryContext(),
+						runtimeContext,
 						discoveryConfig.discovery.timeoutMs,
 					)
 				: await discoverLlamaCppModelRuntimeMetadata(
 						requestModel,
-						this.#nonResolvingDiscoveryContext(),
+						runtimeContext,
 						discoveryConfig.discovery.timeoutMs,
 					);
 		if (runtimeMetadata === undefined) {
@@ -1355,6 +1376,8 @@ export class ModelRegistry {
 		this.#internedStaticModels.clear();
 		this.#providerLookupSnapshots.clear();
 		this.#commandConfigsByProvider.clear();
+		// `#loadCustomModels` registers the limits of the models.yml it reads, in an owner and a mirror alike.
+		clearCommandMaxAges(this.#commandMaxAgeScope);
 	}
 
 	#knownStaticProviders(): string[] {
@@ -2155,6 +2178,15 @@ export class ModelRegistry {
 			// must authenticate the outbound request.
 			if (providerConfig.apiKey) {
 				this.#installProviderApiKey(providerName, providerConfig.apiKey);
+				// A mirror registers too: its header and `authHeader` resolvers run `!command` values in its own thread.
+				if (providerConfig.apiKeyMaxAgeSeconds !== undefined) {
+					registerCommandMaxAge(
+						this.#commandMaxAgeScope,
+						providerConfig.apiKey,
+						providerConfig.apiKeyMaxAgeSeconds,
+						providerName,
+					);
+				}
 			}
 
 			// Parse per-model overrides. Header values stay raw (`!cmd` intact)
@@ -2438,7 +2470,12 @@ export class ModelRegistry {
 		const fetchDynamicModels = async (): Promise<readonly ModelSpec<Api>[] | null> => {
 			try {
 				const resolvedHeaders = await resolveConfigHeaders(providerConfig.headers);
-				const requestConfig = { ...providerConfig, headers: resolvedHeaders };
+				const rereadApiKey = await this.#rereadDiscoveryApiKey(providerId);
+				const requestConfig = {
+					...providerConfig,
+					headers: resolvedHeaders,
+					resolveHeaders: rereadApiKey ? () => resolveConfigHeaders(providerConfig.headers) : undefined,
+				};
 				const models = this.#applyProviderModelOverrides(
 					providerId,
 					await discoverModelsByProviderType(requestConfig, this.#discoveryContext()),
@@ -2602,6 +2639,35 @@ export class ModelRegistry {
 		return { models, authoritativeProviders, replaceRuntimeProviders };
 	}
 
+	async #rereadDiscoveryApiKey(provider: string): Promise<(() => Promise<string>) | undefined> {
+		const config = this.#customProviderApiKeys.get(provider);
+		if (!config || !hasCommandMaxAge(config)) return undefined;
+		const selected = await this.getApiKeyWithCredentialForProvider(provider);
+		const reread = createApiKeyReread(this.resolver(provider), selected);
+		return reread && (async () => (await reread()).apiKey);
+	}
+
+	async #runtimeMetadataDiscoveryContext(
+		model: Model<Api>,
+		initialHeaders: Record<string, string> | undefined,
+	): Promise<DiscoveryContext> {
+		const ctx = this.#nonResolvingDiscoveryContext();
+		const rereadApiKey = await this.#rereadDiscoveryApiKey(model.provider);
+		if (!rereadApiKey) return ctx;
+		const headerNames = Object.keys(initialHeaders ?? {});
+		return {
+			...ctx,
+			fetch: async (input, init) => {
+				await rereadApiKey();
+				const current = await this.resolveModelHeaders(model);
+				const headers = new Headers(init?.headers);
+				for (const name of headerNames) headers.delete(name);
+				for (const [name, value] of Object.entries(current ?? {})) headers.set(name, value);
+				return ctx.fetch(input, { ...init, headers });
+			},
+		};
+	}
+
 	/**
 	 * Resolve the key built-in discovery uses for `providerId`. `cacheProviderId`
 	 * is the namespace probed to skip an OAuth refresh while its cache is fresh;
@@ -2684,14 +2750,28 @@ export class ModelRegistry {
 		const specialProviderDescriptors: Array<{
 			providerId: string;
 			resolveKey: (value: string | undefined) => string | undefined;
-			createOptions: (key: string, raw: string | undefined) => ModelManagerOptions<Api>;
+			createOptions: (
+				key: string,
+				raw: string | undefined,
+				rereadApiKey?: () => Promise<string>,
+			) => ModelManagerOptions<Api>;
 		}> = [
 			{
 				providerId: "google-antigravity",
 				resolveKey: extractGoogleOAuthToken,
-				createOptions: oauthToken =>
+				createOptions: (oauthToken, _raw, rereadApiKey) =>
 					googleAntigravityModelManagerOptions({
 						resolveAccounts: async () => {
+							if (rereadApiKey) {
+								const current = await rereadApiKey();
+								return [
+									{
+										accessToken: extractGoogleOAuthToken(current) ?? "",
+										projectId: extractGoogleOAuthProjectId(current),
+										rereadApiKey: async () => extractGoogleOAuthToken(await rereadApiKey()) ?? "",
+									},
+								];
+							}
 							const accounts = await resolveOAuthDiscoveryAccounts(
 								this.authStorage,
 								"google-antigravity",
@@ -2712,9 +2792,12 @@ export class ModelRegistry {
 			{
 				providerId: "google-gemini-cli",
 				resolveKey: extractGoogleOAuthToken,
-				createOptions: (oauthToken, raw) =>
+				createOptions: (oauthToken, raw, rereadApiKey) =>
 					googleGeminiCliModelManagerOptions({
 						oauthToken,
+						rereadApiKey: rereadApiKey
+							? async () => extractGoogleOAuthToken(await rereadApiKey()) ?? ""
+							: undefined,
 						projectId: extractGoogleOAuthProjectId(raw) ?? this.#resolveGeminiCliDiscoveryProjectId(oauthToken),
 						endpoint: this.#descriptorBaseUrl("google-gemini-cli"),
 						fetch: this.#fetch,
@@ -2723,7 +2806,7 @@ export class ModelRegistry {
 			{
 				providerId: "openai-codex",
 				resolveKey: value => value,
-				createOptions: accessToken => {
+				createOptions: (accessToken, _raw, rereadApiKey) => {
 					// A custom endpoint (models.yml `baseUrl`) receives only a configured,
 					// runtime, or command key. Official credentials (stored ChatGPT OAuth or
 					// the provider env token) keep discovering against chatgpt.com, as on a
@@ -2731,6 +2814,13 @@ export class ModelRegistry {
 					// actually being sent: a runtime provider's command key is only a
 					// fallback behind a live OAuth token, which `peek` returns first.
 					const configuredBaseUrl = this.#descriptorBaseUrl("openai-codex");
+					if (rereadApiKey) {
+						return openaiCodexModelManagerOptions({
+							baseUrl: configuredBaseUrl,
+							resolveAccounts: async () => [{ accessToken: await rereadApiKey(), rereadApiKey }],
+							fetch: this.#fetch,
+						});
+					}
 					const officialCredential =
 						accessToken === getEnvApiKey("openai-codex") ||
 						getOAuthCredentialsForProvider(this.authStorage, "openai-codex").some(
@@ -2811,6 +2901,7 @@ export class ModelRegistry {
 				);
 				const discoveryConfig = {
 					apiKey: isDiscoveryBearerApiKey(apiKey) ? apiKey : undefined,
+					rereadApiKey: await this.#rereadDiscoveryApiKey(descriptor.providerId),
 					baseUrl: this.#descriptorBaseUrl(descriptor.providerId),
 					fetch: this.#fetch,
 					region: identity?.region,
@@ -2834,7 +2925,9 @@ export class ModelRegistry {
 			if (!isAuthenticated(key)) {
 				continue;
 			}
-			options.push(descriptor.createOptions(key, specialKeys[i]));
+			options.push(
+				descriptor.createOptions(key, specialKeys[i], await this.#rereadDiscoveryApiKey(descriptor.providerId)),
+			);
 		}
 
 		// Catalog-only providers have no endpoint manager. Give their bundled

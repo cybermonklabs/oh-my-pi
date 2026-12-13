@@ -27,6 +27,7 @@ import {
 	GetUsableModelsResponseSchema,
 } from "./cursor-proto";
 import { create, fromBinary, toBinary, type MessageCodec, type ProtoMessage } from "./protobuf";
+import { type DiscoveryKeySource, resolveDiscoveryApiKey } from "./key-source";
 
 const DEFAULT_CONTEXT_WINDOW = 200_000;
 const DEFAULT_MAX_TOKENS = 64_000;
@@ -74,7 +75,7 @@ const CursorDecodedResponseSchema = type({
 type CursorModelDetailsValue = typeof CursorModelDetailsSchema.infer;
 
 /** Options for authenticated Cursor model discovery. */
-export interface CursorModelDiscoveryOptions {
+export interface CursorModelDiscoveryOptions extends DiscoveryKeySource {
 	/** Cursor access token used for bearer authentication. */
 	apiKey: string;
 	/** Optional Cursor API base URL override. */
@@ -198,7 +199,9 @@ async function fetchCursorUnary(
 		response = await fetch(new URL(path, baseUrl), {
 			method: "POST",
 			headers: {
-				...cursorClientHeaders(options.apiKey, { clientVersion: options.clientVersion }),
+				...cursorClientHeaders(await resolveDiscoveryApiKey(options, options.apiKey), {
+					clientVersion: options.clientVersion,
+				}),
 				"connect-protocol-version": "1",
 				"x-request-id": crypto.randomUUID(),
 			},
@@ -227,6 +230,7 @@ async function fetchViaHttp2(
 	options: CursorModelDiscoveryOptions,
 	timeoutMs: number,
 ): Promise<Uint8Array | null> {
+	const apiKey = await resolveDiscoveryApiKey(options, options.apiKey);
 	const { promise, resolve } = Promise.withResolvers<Uint8Array | null>();
 	const client = http2.connect(baseUrl);
 	let settled = false;
@@ -247,7 +251,7 @@ async function fetchViaHttp2(
 		":method": "POST",
 		":path": path,
 		te: "trailers",
-		...cursorClientHeaders(options.apiKey, { clientVersion: options.clientVersion }),
+		...cursorClientHeaders(apiKey, { clientVersion: options.clientVersion }),
 		"connect-protocol-version": "1",
 		"x-request-id": crypto.randomUUID(),
 	});

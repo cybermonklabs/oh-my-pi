@@ -39,10 +39,16 @@ export function parseAntigravityCredentials(raw: string): AntigravityCredentials
 		if (typeof parsed.token === "string" && typeof parsed.projectId === "string") {
 			return { accessToken: parsed.token, projectId: parsed.projectId };
 		}
-	} catch {
-		// Report the same validation error below.
-	}
+	} catch {}
 	return undefined;
+}
+
+function requireAntigravityCredentials(raw: string): AntigravityCredentials {
+	const credentials = parseAntigravityCredentials(raw);
+	if (!credentials) {
+		throw new AIError.ValidationError("Antigravity image credentials must contain token and projectId");
+	}
+	return credentials;
 }
 
 function antigravityEndpoints(model: Model): string[] {
@@ -55,10 +61,12 @@ async function resolveTarget(
 	credentials: AntigravityCredentials,
 	fetchImpl: ImageGenerationOptions["fetch"],
 	signal?: AbortSignal,
+	rereadApiKey?: () => Promise<string>,
 ): Promise<AntigravityTarget> {
 	const endpoints = antigravityEndpoints(model);
 	const advertised = await fetchAntigravityImageModel({
 		token: credentials.accessToken,
+		rereadApiKey,
 		projectId: credentials.projectId,
 		endpoint: endpoints.length === 1 ? endpoints[0] : undefined,
 		signal,
@@ -142,19 +150,19 @@ export async function generateAntigravityImage(
 	const fetchImpl = options.fetch ?? fetch;
 	const response = await withAuth(
 		options.apiKey,
-		async rawKey => {
-			const credentials = parseAntigravityCredentials(rawKey);
-			if (!credentials) {
-				throw new AIError.ValidationError("Antigravity image credentials must contain token and projectId");
-			}
-			const target = await resolveTarget(model, credentials, fetchImpl, options.signal);
+		async (rawKey, rereadApiKey) => {
+			const credentials = requireAntigravityCredentials(rawKey);
+			const rereadToken =
+				rereadApiKey && (async () => requireAntigravityCredentials((await rereadApiKey()).apiKey).accessToken);
+			const target = await resolveTarget(model, credentials, fetchImpl, options.signal, rereadToken);
 			const body = buildRequest(request, target.model, credentials.projectId);
 			let lastError: ImageApiError | undefined;
 			for (let index = 0; index < target.endpoints.length; index++) {
+				const accessToken = rereadToken ? await rereadToken() : credentials.accessToken;
 				const result = await fetchImpl(`${target.endpoints[index]}/v1internal:streamGenerateContent?alt=sse`, {
 					method: "POST",
 					headers: {
-						Authorization: `Bearer ${credentials.accessToken}`,
+						Authorization: `Bearer ${accessToken}`,
 						"Content-Type": "application/json",
 						...getAntigravityHeaders(),
 					},

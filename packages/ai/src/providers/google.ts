@@ -31,24 +31,24 @@ export const streamGoogle: StreamFunction<"google-generative-ai"> = (
 		model,
 		options,
 		api: "google-generative-ai",
-		prepare: (): GoogleGenAIRequestPlan => {
-			const params = buildGoogleGenerateContentParams(model, context, options ?? {});
+		prepare: (sendModel, sendOptions): GoogleGenAIRequestPlan => {
+			const params = buildGoogleGenerateContentParams(sendModel, context, sendOptions ?? {});
 			// `model.baseUrl` already includes the API version segment when set (mirrors the
 			// `apiVersion: ""` reset that the SDK relied on for custom base URLs).
-			const base = model.baseUrl?.trim() || DEFAULT_GENERATIVE_LANGUAGE_BASE;
-			const url = `${base}/models/${model.id}:streamGenerateContent?alt=sse`;
+			const base = sendModel.baseUrl?.trim() || DEFAULT_GENERATIVE_LANGUAGE_BASE;
+			const url = `${base}/models/${sendModel.id}:streamGenerateContent?alt=sse`;
 			const headers: Record<string, string> = {
-				"x-goog-api-key": apiKey,
-				...model.headers,
-				...options?.headers,
+				"x-goog-api-key": sendOptions?.apiKey ?? apiKey,
+				...sendModel.headers,
+				...sendOptions?.headers,
 			};
 			applyInferenceHeaders(headers, {
-				provider: model.provider,
-				providerType: model.providerType,
+				provider: sendModel.provider,
+				providerType: sendModel.providerType,
 				protocol: "google",
-				sessionId: options?.sessionId ?? options?.promptCacheKey,
+				sessionId: sendOptions?.sessionId ?? sendOptions?.promptCacheKey,
 			});
-			return { params, url, headers, fetch: options?.fetch };
+			return { params, url, headers, fetch: sendOptions?.fetch };
 		},
 	});
 };

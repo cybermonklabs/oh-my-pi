@@ -1,4 +1,5 @@
 import type { Model } from "@oh-my-pi/pi-ai";
+import type { ApiKeyReread } from "@oh-my-pi/pi-ai/utils/call-key";
 import { resolveAnthropicApiVersion } from "@oh-my-pi/pi-catalog/compat/anthropic";
 import { isAnthropicOAuthToken } from "@oh-my-pi/pi-catalog/utils";
 import type { ProviderFileClient, ProviderFileHandle, ProviderFileUploadRequest } from "./provider-file-types";
@@ -94,6 +95,7 @@ export function createAnthropicFileClient(
 	model: Model,
 	credential: string,
 	fetchImpl: FetchImpl = globalThis.fetch,
+	rereadApiKey?: ApiKeyReread,
 ): ProviderFileClient | null {
 	if (
 		model.provider !== "anthropic" ||
@@ -107,7 +109,7 @@ export function createAnthropicFileClient(
 	return {
 		provider: "anthropic",
 		async upload(request: ProviderFileUploadRequest): Promise<ProviderFileHandle> {
-			const headers = requestHeaders(credential);
+			const headers = requestHeaders(rereadApiKey ? (await rereadApiKey()).apiKey : credential);
 			const form = new FormData();
 			form.append("file", uploadedFile(request));
 			const response = await expectAnthropicOk(
@@ -133,7 +135,7 @@ export function createAnthropicFileClient(
 		async delete(handle: ProviderFileHandle): Promise<void> {
 			if (handle.provider !== "anthropic" || !handle.id)
 				throw new Error("Cannot delete an invalid Anthropic file handle");
-			const headers = requestHeaders(credential);
+			const headers = requestHeaders(rereadApiKey ? (await rereadApiKey()).apiKey : credential);
 			await expectAnthropicOk(
 				await fetchImpl(`${ANTHROPIC_FILES_URL}/${encodeURIComponent(handle.id)}`, {
 					method: "DELETE",

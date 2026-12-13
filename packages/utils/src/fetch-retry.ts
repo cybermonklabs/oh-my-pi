@@ -296,6 +296,12 @@ export interface FetchWithRetryOptions extends RequestInit {
 	 */
 	prepareInit?: (attempt: number) => RequestInit | Promise<RequestInit>;
 	/**
+	 * Read the request's credential again before each attempt after the first: the
+	 * headers it returns are set over that attempt's headers (and `prepareInit`'s).
+	 * Callers can refresh credentials that age during an earlier attempt or wait.
+	 */
+	refreshHeaders?: () => Promise<NonNullable<RequestInit["headers"]>>;
+	/**
 	 * Optional `fetch` implementation override. Defaults to `globalThis.fetch`.
 	 * Useful for routing requests through a proxy, instrumented transport, or
 	 * mock during tests.
@@ -338,6 +344,7 @@ export async function fetchWithRetry(
 		maxDelayMs = DEFAULT_MAX_DELAY_MS,
 		defaultDelayMs,
 		prepareInit,
+		refreshHeaders,
 		shouldRetryResponse,
 		fetch: fetchImpl = fetch,
 		timeout = false,
@@ -355,11 +362,12 @@ export async function fetchWithRetry(
 		// silently dropped, so long-running streams were killed at ~300s (issue #602).
 		// Only forward when the caller actually set `timeout`, so callers that never
 		// set it keep Bun's default ceiling.
-		const init = prepareInit
+		let init = prepareInit
 			? mergeInit(baseInit, await prepareInit(attempt), timeout)
 			: "timeout" in options
 				? ({ ...baseInit, timeout } as unknown as RequestInit)
 				: baseInit;
+		if (attempt > 0 && refreshHeaders) init = { ...init, headers: setHeaders(init.headers, await refreshHeaders()) };
 
 		let response: Response;
 		try {
@@ -386,6 +394,14 @@ export async function fetchWithRetry(
 		if (!response.bodyUsed) response.body?.cancel().catch(() => {});
 		await waitForRetry(delayMs, signal);
 	}
+}
+
+function setHeaders(base: RequestInit["headers"], overlay: NonNullable<RequestInit["headers"]>): Headers {
+	const headers = new Headers(base ?? undefined);
+	new Headers(overlay).forEach((value, key) => {
+		headers.set(key, value);
+	});
+	return headers;
 }
 
 function mergeInit(base: RequestInit, overlay: RequestInit, timeout: number | false): RequestInit {

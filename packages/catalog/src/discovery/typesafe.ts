@@ -1,5 +1,6 @@
 import type { FetchImpl, ModelSpec } from "../types";
 import { discoveryFetch, isRecord } from "../utils";
+import { type DiscoveryKeySource, resolveDiscoveryApiKey } from "./key-source";
 
 /** Public TypeSafe API root shared by discovery and judgment requests. */
 export const TYPESAFE_DEFAULT_BASE_URL = "https://api.typesafe.ai";
@@ -12,7 +13,7 @@ export interface TypeSafeModelCard {
 }
 
 /** Credentials and transport overrides for TypeSafe account model discovery. */
-export interface FetchTypeSafeModelsOptions {
+export interface FetchTypeSafeModelsOptions extends DiscoveryKeySource {
 	apiKey: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -79,7 +80,7 @@ export async function fetchTypeSafeModels(
 			method: "GET",
 			headers: {
 				Accept: "application/json",
-				Authorization: `Bearer ${options.apiKey}`,
+				Authorization: `Bearer ${await resolveDiscoveryApiKey(options, options.apiKey)}`,
 			},
 			signal: options.signal,
 		});

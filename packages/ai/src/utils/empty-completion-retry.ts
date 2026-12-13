@@ -15,6 +15,7 @@
  */
 import * as AIError from "../error";
 import type { AssistantMessage, AssistantMessageEvent, Context } from "../types";
+import { type RekeyableCallOptions, rekeyCall } from "./call-key";
 import { AssistantMessageEventStream } from "./event-stream";
 import { waitForRetry } from "./retry-wait";
 
@@ -57,7 +58,7 @@ function isMeaningfulCompletionEvent(event: AssistantMessageEvent): boolean {
 	}
 }
 
-interface StreamRetryOptions {
+interface StreamRetryOptions extends RekeyableCallOptions {
 	signal?: AbortSignal;
 	providerRetryWait?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
 	acceptEmptyResponse?: boolean;
@@ -86,9 +87,10 @@ class FinalizedProviderStreamError extends Error {
 /**
  * Re-issues a fresh provider request only while the current attempt remains
  * replay-safe. Buffered pre-output events from discarded attempts never reach
- * consumers.
+ * consumers. Each attempt after the first carries the key read now
+ * (`rereadApiKey`), not the one the call started with.
  */
-export function withReplaySafeStreamRetry<M, O extends StreamRetryOptions>(
+export function withReplaySafeStreamRetry<M extends { headers?: Record<string, string> }, O extends StreamRetryOptions>(
 	model: M,
 	context: Context,
 	options: O | undefined,
@@ -100,6 +102,8 @@ export function withReplaySafeStreamRetry<M, O extends StreamRetryOptions>(
 	void (async () => {
 		let emptyRetries = 0;
 		let providerErrorRetries = 0;
+		let attemptModel = model;
+		let attemptOptions = options;
 		while (true) {
 			const buffered: AssistantMessageEvent[] = [];
 			let committed = options?.acceptEmptyResponse === true;
@@ -113,7 +117,7 @@ export function withReplaySafeStreamRetry<M, O extends StreamRetryOptions>(
 				// The attempt factory can throw synchronously (e.g. a config error
 				// raised before it creates its stream); surface it on the outer stream
 				// rather than leaking an unhandled rejection that never settles.
-				inner = attempt(model, context, options);
+				inner = attempt(attemptModel, context, attemptOptions);
 				for await (const event of inner) {
 					if (event.type === "done" || event.type === "error") {
 						terminal = event;
@@ -172,6 +176,7 @@ export function withReplaySafeStreamRetry<M, O extends StreamRetryOptions>(
 			if (delayMs !== undefined && !signal?.aborted) {
 				try {
 					await waitForRetry(options?.providerRetryWait, delayMs, signal);
+					[attemptModel, attemptOptions] = await rekeyCall(model, options);
 				} catch (waitError) {
 					flush();
 					if (signal?.aborted) {

@@ -4,6 +4,7 @@ import { getGitLabDuoModels, resolveGitLabDuoModelIdentity } from "@oh-my-pi/pi-
 import * as AIError from "../error";
 import { ANTHROPIC_THINKING, mapAnthropicToolChoice } from "../stream";
 import type { Api, Context, FetchImpl, Model, ModelSpec, SimpleStreamOptions } from "../types";
+import { type ApiKeyReread, rekeyCall } from "../utils/call-key";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { createProviderErrorMessage } from "./error-message";
 import type { OpenAICompletionsOptions } from "./openai-completions";
@@ -122,6 +123,22 @@ export function streamGitLabDuo(
 				...directAccess.headers,
 				...options.headers,
 			};
+			const sourceReread = options.rereadApiKey;
+			const rereadApiKey: ApiKeyReread | undefined =
+				sourceReread &&
+				(async signal => {
+					const [currentModel, currentOptions] = await rekeyCall(
+						model,
+						{ ...options, apiKey, rereadApiKey: sourceReread },
+						signal,
+					);
+					const currentDirectAccess = await getDirectAccessToken(currentOptions?.apiKey ?? apiKey, options.fetch);
+					return {
+						apiKey: currentDirectAccess.token,
+						modelHeaders: currentModel.headers,
+						headers: { ...currentDirectAccess.headers, ...currentOptions?.headers },
+					};
+				});
 
 			// This wrapper dispatches directly to the routed provider and bypasses
 			// mapOptionsForApi(), so preserve the shared reasoning contracts here as
@@ -148,6 +165,7 @@ export function streamGitLabDuo(
 							context,
 							{
 								apiKey: directAccess.token,
+								rereadApiKey,
 								isOAuth: true,
 								temperature: options.temperature,
 								topP: options.topP,
@@ -190,6 +208,7 @@ export function streamGitLabDuo(
 								context,
 								{
 									apiKey: directAccess.token,
+									rereadApiKey,
 									temperature: options.temperature,
 									topP: options.topP,
 									topK: options.topK,
@@ -227,6 +246,7 @@ export function streamGitLabDuo(
 								context,
 								{
 									apiKey: directAccess.token,
+									rereadApiKey,
 									temperature: options.temperature,
 									topP: options.topP,
 									topK: options.topK,

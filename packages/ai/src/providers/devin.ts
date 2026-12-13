@@ -52,6 +52,7 @@ import type {
 } from "../types";
 import { normalizeSystemPrompts } from "../utils";
 import { isDemotedThinking } from "../utils/block-symbols";
+import { rekeyCall } from "../utils/call-key";
 import { deterministicUuid } from "../utils/deterministic-id";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { MIN_COMPRESSED_BODY_BYTES } from "../utils/request-compression";
@@ -265,10 +266,14 @@ export const streamDevin: StreamFunction<"devin-agent"> = (
 			// assignment JWT on the chat request that shares the cascade id.
 			let assignment: ModelAssignment | undefined;
 			if (model.compat.modelRouter) {
-				assignment = await assignDevinModel(model, turn, chatBaseUrl, fetchImpl, options?.signal);
+				const [sendModel, sendOptions] = await rekeyCall(model, options);
+				turn.apiKey = sendOptions?.apiKey;
+				assignment = await assignDevinModel(sendModel, turn, chatBaseUrl, fetchImpl, sendOptions?.signal);
 				output.upstreamModel = assignment.modelUid;
 			}
-			let request = buildDevinChatRequest(model, context, options, turn, assignment);
+			const [chatModel, chatOptions] = await rekeyCall(model, options);
+			turn.apiKey = chatOptions?.apiKey;
+			let request = buildDevinChatRequest(chatModel, context, chatOptions, turn, assignment);
 			const replacementRequest = await options?.onPayload?.(request, model);
 			if (replacementRequest !== undefined) request = replacementRequest as typeof request;
 			const reqBytes = toBinary(GetChatMessageRequestSchema, request);
@@ -294,7 +299,7 @@ export const streamDevin: StreamFunction<"devin-agent"> = (
 					"accept-encoding": "identity",
 					"user-agent": "connect-go/1.18.1 (go1.26.3)",
 					"connect-accept-encoding": "gzip",
-					...options?.headers,
+					...chatOptions?.headers,
 				},
 				body: frame,
 				signal: options?.signal,

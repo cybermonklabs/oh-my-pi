@@ -31,6 +31,7 @@ import type {
 	ToolCall,
 } from "../types";
 import { normalizeSystemPrompts } from "../utils";
+import { createSendHeaders } from "../utils/call-key";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { extractGoogleValidationUrl, formatGoogleValidationRequiredMessage } from "../utils/google-validation";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
@@ -608,8 +609,8 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 			if (isAntigravity) await ensureAntigravityVersion(options?.fetch ?? fetch, options?.signal);
 			// Antigravity mirrors the native Go client: no `Accept`, gzip only, and
 			// no Claude-thinking beta on Claude 5.x (the compat flag scopes it).
-			const requestHeaders = {
-				Authorization: `Bearer ${accessToken}`,
+			const buildHeaders = (token: string, headers: Record<string, string> | undefined) => ({
+				Authorization: `Bearer ${token}`,
 				"Content-Type": "application/json",
 				...(isAntigravity
 					? getAntigravityHeaders()
@@ -617,8 +618,12 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 				...(model.compat.claudeThinkingBetaHeader && model.identity.class === "anthropic" && model.reasoning
 					? { "anthropic-beta": CLAUDE_THINKING_BETA_HEADER }
 					: {}),
-				...options?.headers,
-			};
+				...headers,
+			});
+			const requestHeaders = buildHeaders(accessToken, options?.headers);
+			const sendHeaders = createSendHeaders(model, options, requestHeaders, (_sendModel, sendOptions) =>
+				buildHeaders(parseGeminiCliCredentials(sendOptions?.apiKey ?? apiKeyRaw).accessToken, sendOptions?.headers),
+			);
 			const requestBodyJson = JSON.stringify(requestBody);
 			rawRequestDump = {
 				provider: model.provider,
@@ -961,12 +966,14 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 					// Per attempt: arm a pre-response (TTFT) timer, cleared the instant
 					// headers arrive so it never aborts the actively streaming body —
 					// an absolute `AbortSignal.timeout` would (issue #2422).
+					const attemptHeaders = await sendHeaders.next();
 					const watchdog = armPreResponseTimeout(callerSignal, firstEventTimeoutMs);
 					let response: Response;
 					try {
 						response = await fetchWithRetry(() => `${endpoint}/v1internal:streamGenerateContent?alt=sse`, {
 							method: "POST",
-							headers: requestHeaders,
+							headers: attemptHeaders,
+							refreshHeaders: sendHeaders.resend,
 							body: requestBodyJson,
 							signal: watchdog.signal,
 							maxAttempts: isLastEndpoint ? MAX_RETRIES + 1 : 1,
@@ -1023,7 +1030,7 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 
 							currentResponse = await (options?.fetch ?? fetch)(requestUrl, {
 								method: "POST",
-								headers: requestHeaders,
+								headers: await sendHeaders.next(),
 								body: requestBodyJson,
 								signal: options?.signal,
 							});

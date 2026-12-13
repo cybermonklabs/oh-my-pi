@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `rereadable` and `refresh` options of `KeysApi.setResolver` and `ResolvedApiKey.rereadable`: a 401 on a key from a rereadable config value reads it from its source again, and a second 401 goes back to the caller. Provider retry loops also resolve these keys before sending them again, including bearer headers and credentials derived from structured keys, while preserving literal headers and caller overrides.
+
 ## [18.18.4] - 2026-11-09
 
 ### Added

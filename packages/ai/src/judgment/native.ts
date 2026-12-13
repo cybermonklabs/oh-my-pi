@@ -30,6 +30,7 @@ import { validateImageInput } from "../images/shared";
 import { withInferenceUserAgent } from "../providers/inference-headers";
 import { redactSensitiveInObject } from "../providers/transform-messages";
 import type { ImageContent, Model, Usage } from "../types";
+import { type ApiKeyReread, rekeyCall } from "../utils/call-key";
 import { getRetryAfterMsFromHeaders } from "../utils/retry-after";
 import { openaiDecisionsWire } from "./openai-decisions";
 import { openrouterDecisionsWire, referencedImageAssets, typesafeWire, workersAiWire } from "./systemone";
@@ -170,6 +171,8 @@ export interface NativeJudgeConnection {
 	apiKey: ApiKey;
 	/** Static headers attached to judgment requests (e.g. proxy routing, gateway auth). */
 	headers?: Record<string, string>;
+	/** Original header source, so age-limited credentials do not retain a materialized copy. */
+	resolveHeaders?: Model["resolveHeaders"];
 	fetch?: FetchImpl;
 }
 
@@ -332,6 +335,7 @@ export class NativeJudge implements Judge {
 	readonly #wire: JudgmentWire;
 	readonly #apiKey: ApiKey;
 	readonly #headers: Record<string, string> | undefined;
+	readonly #resolveHeaders: Model["resolveHeaders"];
 	readonly #fetch: FetchImpl;
 	readonly #timeoutMs: number;
 	readonly #maxQuestions: number | undefined;
@@ -346,6 +350,7 @@ export class NativeJudge implements Judge {
 		this.baseUrl = (options.baseUrl ?? typesafeBaseUrl()).replace(/\/+$/, "");
 		this.model = options.model ?? typesafeModel();
 		this.#headers = options.headers;
+		this.#resolveHeaders = options.resolveHeaders;
 		this.#fetch = options.fetch ?? fetch;
 		this.#timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 		if (options.maxQuestions !== undefined && !(Number.isInteger(options.maxQuestions) && options.maxQuestions > 0)) {
@@ -467,7 +472,11 @@ export class NativeJudge implements Judge {
 		const hasImages = (request.images?.length ?? 0) > 0 || Object.keys(options?.imageAssets ?? {}).length > 0;
 		const requestHeaders = hasImages ? this.#wire.imageHeaders : undefined;
 		const signal = options?.signal;
-		const payload = await withAuth(this.#apiKey, key => this.#attempt(body, key, signal, requestHeaders), { signal });
+		const payload = await withAuth(
+			this.#apiKey,
+			(key, reread) => this.#attempt(body, key, signal, requestHeaders, reread),
+			{ signal },
+		);
 		const decoded = this.#wire.decode(payload);
 		if (!decoded) {
 			throw new AIError.ProviderResponseError(`${this.label} returned a malformed judgment response`, {
@@ -508,25 +517,40 @@ export class NativeJudge implements Judge {
 		key: string,
 		signal: AbortSignal | undefined,
 		requestHeaders: Readonly<Record<string, string>> | undefined,
+		reread: ApiKeyReread | undefined,
 	): Promise<unknown> {
-		const target = this.#wire.target(this.baseUrl, this.model, key);
-		const headers: Record<string, string> = {
-			...this.#headers,
-			...requestHeaders,
-			Authorization: `Bearer ${target.token}`,
-			Accept: "application/json",
-			"Content-Type": "application/json",
+		const build = (apiKey: string, modelHeaders: Record<string, string> | undefined) => {
+			const target = this.#wire.target(this.baseUrl, this.model, apiKey);
+			const headers: Record<string, string> = {
+				...modelHeaders,
+				...requestHeaders,
+				Authorization: `Bearer ${target.token}`,
+				Accept: "application/json",
+				"Content-Type": "application/json",
+			};
+			return { url: target.url, headers };
 		};
+		const headerSource = { headers: this.#headers, resolveHeaders: this.#resolveHeaders };
+		const initialHeaders = reread && this.#resolveHeaders ? await this.#resolveHeaders(signal) : this.#headers;
+		let send = build(key, initialHeaders);
 		for (let attempt = 0; ; attempt++) {
 			signal?.throwIfAborted();
+			if (attempt > 0 && reread) {
+				const [sendModel, sendOptions] = await rekeyCall(headerSource, {
+					apiKey: key,
+					signal,
+					rereadApiKey: reread,
+				});
+				send = build(sendOptions?.apiKey ?? key, sendModel.headers);
+			}
 			const timeout = AbortSignal.timeout(this.#timeoutMs);
 			let response: Response;
 			try {
 				response = await this.#fetch(
-					target.url,
-					withInferenceUserAgent(target.url, {
+					send.url,
+					withInferenceUserAgent(send.url, {
 						method: "POST",
-						headers,
+						headers: send.headers,
 						body,
 						signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
 					}),

@@ -21,6 +21,7 @@ import {
 	parseAzureDeploymentNameMap,
 	resolveOpenAIRequestSetup,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { type ApiKeyReread, rekeyCall } from "@oh-my-pi/pi-ai/utils/call-key";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { isBedrockOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
@@ -275,8 +276,14 @@ export async function requestCompactionV2Streaming(
 		codexCompaction?: CodexCompactionContext;
 		preferWebsockets?: boolean;
 		codexAccessPrograms?: boolean;
+		/** Read the key again before each retry ({@link ApiKeyReread}, from `withAuth`). */
+		rereadApiKey?: ApiKeyReread;
 	},
 ): Promise<CompactionV2Response> {
+	const sourceModel = model;
+	const sourceKey = apiKey;
+	const bedrock = isBedrockOpenAIUrl(model.baseUrl);
+	const reread = options?.rereadApiKey;
 	let fetchImpl: FetchImpl = options?.fetch ?? globalThis.fetch;
 	if (isBedrockOpenAIUrl(model.baseUrl)) {
 		({
@@ -312,12 +319,30 @@ export async function requestCompactionV2Streaming(
 	for (let attempt = 0; attempt <= V2_COMPACTION_MAX_RETRIES; attempt++) {
 		const timeoutSignal = ptree.combineSignals(signal, options?.timeoutMs ?? V2_COMPACTION_TIMEOUT_MS);
 		try {
-			return await attemptCompactionV2Streaming(endpoint, apiKey, model, request, fetchImpl, timeoutSignal, {
+			let sendModel = model;
+			let sendKey = apiKey;
+			let sendFetch = fetchImpl;
+			if (attempt > 0 && reread) {
+				const [rekeyedModel, rekeyedOptions] = await rekeyCall(sourceModel, {
+					apiKey: sourceKey,
+					rereadApiKey: reread,
+				});
+				sendModel = rekeyedModel;
+				sendKey = rekeyedOptions?.apiKey ?? sourceKey;
+				if (bedrock) {
+					const prepared = await prepareBedrockCompactionRequest(sendModel, sendKey, options?.fetch, signal);
+					sendModel = prepared.model;
+					sendKey = prepared.apiKey;
+					sendFetch = prepared.fetch;
+				}
+			}
+			return await attemptCompactionV2Streaming(endpoint, sendKey, sendModel, request, sendFetch, timeoutSignal, {
 				codexMetadata,
 				providerSessionState: options?.providerSessionState,
 				codexCompaction: options?.codexCompaction,
 				preferWebsockets: options?.preferWebsockets,
 				codexAccessPrograms: options?.codexAccessPrograms,
+				rereadApiKey: bedrock ? undefined : reread,
 			});
 		} catch (err) {
 			const error = toError(err);
@@ -355,6 +380,7 @@ async function attemptCompactionV2Streaming(
 		codexCompaction?: CodexCompactionContext;
 		preferWebsockets?: boolean;
 		codexAccessPrograms?: boolean;
+		rereadApiKey?: ApiKeyReread;
 	},
 ): Promise<CompactionV2Response> {
 	// Faithful to Codex: append the compaction trigger as the final input item
@@ -376,6 +402,7 @@ async function attemptCompactionV2Streaming(
 		const eventStream = await openCodexCompactionEventStream(model, body, {
 			apiKey,
 			signal,
+			rereadApiKey: options.rereadApiKey,
 			fetch: fetchImpl,
 			sessionId: request.sessionId,
 			providerSessionState: options.providerSessionState,

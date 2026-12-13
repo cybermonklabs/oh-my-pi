@@ -4,6 +4,7 @@ import * as AIError from "./error";
 import { isAuthRetryableError, isInvalidatedOAuthTokenError } from "./error/auth-classify";
 import { isAccountPolicyError, isUsageLimit } from "./error/flags";
 import { isConcurrencyCapExclusion, isUsageLimitOutcome } from "./error/rate-limit";
+import { type ApiKeyReread, createApiKeyReread } from "./utils/call-key";
 
 /**
  * Context passed to an {@link ApiKeyResolver} on each resolution attempt.
@@ -57,6 +58,13 @@ export interface ResolvedApiKey {
 	afterSiblingWait?: boolean;
 	/** Non-secret request scope belonging to this bearer, replaced on account rotation. */
 	oauthIdentity?: OAuthRequestIdentity;
+	/**
+	 * The bearer came from a config key the host marks rereadable (a `!command`
+	 * whose output has an age limit, coding-agent's `apiKeyMaxAgeSeconds`): the
+	 * forced resolution after a 401 already read it from its source again, so
+	 * the retry policy stops at that step for it. Plain data, so it crosses threads.
+	 */
+	rereadable?: boolean;
 }
 
 export type ApiKeyResolution = string | ResolvedApiKey | undefined;
@@ -242,6 +250,10 @@ export function createAuthRetryKeyState(initialKey: string): AuthRetryKeyState {
 	};
 }
 
+export function recordRereadKey(state: AuthRetryKeyState, key: string): void {
+	state.lastKey = key;
+}
+
 function acceptRetryKey(
 	state: AuthRetryKeyState,
 	key: string,
@@ -331,13 +343,17 @@ async function runOAuthAttempt<T>(
  *   broker/OAuth/network failure) instead of reading as a missing key; only a
  *   resolver that resolves without a credential is a "No API key" case.
  *
+ * An attempt whose key came from a rereadable config value
+ * ({@link ResolvedApiKey.rereadable}) also gets an {@link ApiKeyReread}: a loop
+ * inside the attempt that sends the key again calls it before each such send.
+ *
  * Used by non-streaming consumers (image generation, web search, completion
  * helpers). The streaming driver in `stream.ts` implements the same policy with
  * its replay-safe buffering machinery.
  */
 export async function withAuth<T>(
 	key: ApiKey | undefined,
-	attempt: (key: string) => Promise<T>,
+	attempt: (key: string, rereadApiKey?: ApiKeyReread) => Promise<T>,
 	opts?: { isAuthError?: (error: unknown) => boolean; signal?: AbortSignal; missingKeyMessage?: string },
 ): Promise<T> {
 	const isAuthError = opts?.isAuthError ?? isAuthRetryableError;
@@ -351,8 +367,11 @@ export async function withAuth<T>(
 	const resolver = key;
 	const signal = opts?.signal;
 	let initialKey: string | undefined;
+	let initialResolution: ApiKeyResolution;
 	try {
-		initialKey = await resolveApiKeyOnce(resolver, signal);
+		initialKey = await resolveApiKeyOnce(resolver, signal, resolved => {
+			initialResolution = resolved;
+		});
 	} catch (error) {
 		// A resolver that deliberately reports a missing key keeps that type.
 		if (error instanceof AIError.MissingApiKeyError) throw error;
@@ -366,10 +385,11 @@ export async function withAuth<T>(
 	if (initialKey === undefined) throw missingKey();
 
 	const state = createAuthRetryKeyState(initialKey);
+	const onRereadKey = (sent: string): void => recordRereadKey(state, sent);
 	let lastError: unknown;
 	let reportedError: unknown;
 	try {
-		return await attempt(initialKey);
+		return await attempt(initialKey, createApiKeyReread(resolver, initialResolution, signal, onRereadKey));
 	} catch (error) {
 		if (!isAuthError(error)) throw error;
 		lastError = error;
@@ -377,10 +397,13 @@ export async function withAuth<T>(
 	}
 
 	while (true) {
-		const nextKey = await resolveNextAuthRetryKey(state, resolver, lastError, signal);
+		let nextResolution: ApiKeyResolution;
+		const nextKey = await resolveNextAuthRetryKey(state, resolver, lastError, signal, resolved => {
+			nextResolution = resolved;
+		});
 		if (nextKey === undefined) break;
 		try {
-			return await attempt(nextKey);
+			return await attempt(nextKey, createApiKeyReread(resolver, nextResolution, signal, onRereadKey));
 		} catch (error) {
 			if (!isAuthError(error)) throw error;
 			lastError = error;

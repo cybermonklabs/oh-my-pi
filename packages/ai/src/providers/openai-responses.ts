@@ -31,6 +31,7 @@ import {
 	sanitizeOpenAIResponsesAssistantHistoryItemsForReplay,
 } from "../utils";
 import { createAbortSourceTracker } from "../utils/abort";
+import { createSendHeaders } from "../utils/call-key";
 import { withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
@@ -280,6 +281,8 @@ export async function pollOpenAIResponsesResultForCompletion(args: {
 	fetchImpl: NonNullable<StreamOptions["fetch"]>;
 	url: string;
 	headers: Record<string, string>;
+	/** The headers of each poll, read again (a poll is a send after the call's first); else `headers`. */
+	nextHeaders?: () => Promise<Record<string, string>>;
 	responseId: string;
 	signal?: AbortSignal;
 	/** Sleep between polls; defaults to a real wait honoring `signal`. */
@@ -297,6 +300,7 @@ export async function pollOpenAIResponsesResultForCompletion(args: {
 			}
 			if (args.signal?.aborted) return undefined;
 		}
+		const headers = args.nextHeaders ? await args.nextHeaders() : args.headers;
 		const remainingMs = deadline - Date.now();
 		if (remainingMs <= 0) return undefined;
 		const attemptTimeout = AbortSignal.timeout(
@@ -306,7 +310,7 @@ export async function pollOpenAIResponsesResultForCompletion(args: {
 		let body: OpenAIResponsesPolledResult | undefined;
 		try {
 			const response = await args.fetchImpl(args.url, {
-				headers: args.headers,
+				headers,
 				signal: args.signal ? AbortSignal.any([args.signal, attemptTimeout]) : attemptTimeout,
 			});
 			status = response.status;
@@ -787,19 +791,28 @@ const streamOpenAIResponsesOnce = (
 			const routingSessionId = getOpenAIResponsesRoutingSessionId(options);
 			const promptCacheSessionId = getOpenAIPromptCacheKey(options);
 			const apiKey = options?.apiKey || getEnvApiKey(model.provider) || "";
-			const { headers, copilotPremiumRequests, baseUrl, copilotCacheKey, copilotCacheSnapshot } =
-				resolveOpenAIRequestSetup(model, {
-					apiKey,
-					extraHeaders: options?.headers,
-					initiatorOverride: options?.initiatorOverride,
+			const requestSetup = (sendModel: Model<"openai-responses">, sendOptions: OpenAIResponsesOptions | undefined) =>
+				resolveOpenAIRequestSetup(sendModel, {
+					apiKey: sendOptions?.apiKey ?? apiKey,
+					extraHeaders: sendOptions?.headers,
+					initiatorOverride: sendOptions?.initiatorOverride,
 					messages: context.messages,
-					sessionId: options?.sessionId ?? routingSessionId,
+					sessionId: sendOptions?.sessionId ?? routingSessionId,
 					promptCacheSessionId,
-					// The family affinity key rides only an explicit prompt-cache
-					// identity; the sessionId-derived cache-id fallback never does.
-					promptCacheAffinityKey: options?.promptCacheKey ? promptCacheSessionId : undefined,
+					// Family affinity must not use a session-derived fallback.
+					promptCacheAffinityKey: sendOptions?.promptCacheKey ? promptCacheSessionId : undefined,
 				});
+			const { headers, copilotPremiumRequests, baseUrl, copilotCacheKey, copilotCacheSnapshot } = requestSetup(
+				model,
+				options,
+			);
 			const premiumRequestsTotal = copilotPremiumRequests;
+			const sendHeaders = createSendHeaders(
+				model,
+				options,
+				headers,
+				(sendModel, sendOptions) => requestSetup(sendModel, sendOptions).headers,
+			);
 			const providerSessionState = getOpenAIResponsesProviderSessionState(model, options?.providerSessionState);
 			const resolvedBaseUrl = (baseUrl ?? "https://api.openai.com/v1").replace(/\/+$/, "");
 			const requestUrl = `${resolvedBaseUrl}/responses`;
@@ -828,7 +841,7 @@ const streamOpenAIResponsesOnce = (
 					if (providerSessionState) providerSessionState.transports = transportSessions;
 					webSocketLease = transportSessions.acquire({
 						scope,
-						headers,
+						headers: await sendHeaders.next(),
 						proxy: getProxyForUrl(model.provider, endpoint),
 						connectTimeoutMs: Math.min(30_000, requestTimeoutMs ?? 30_000),
 						retainConnection: routingSessionId !== undefined,
@@ -974,6 +987,7 @@ const streamOpenAIResponsesOnce = (
 				);
 				activeRequestParams = requestParams;
 				lastSubmittedRequestWasFullReplay = requestParams.previous_response_id === undefined;
+				const attemptHeaders = useWebSocket ? headers : await sendHeaders.next();
 				let requestTimeout: NodeJS.Timeout | undefined;
 				if (!useWebSocket && requestTimeoutMs !== undefined) {
 					requestTimeout = setTimeout(
@@ -1000,7 +1014,7 @@ const streamOpenAIResponsesOnce = (
 							onChainResult: accepted => lease.recordChainResult(accepted),
 						});
 					}
-					const headersWithTimeout = { ...headers };
+					const headersWithTimeout = { ...attemptHeaders };
 					if (requestTimeoutMs !== undefined && !options?.omitStainlessTimeoutHeader) {
 						headersWithTimeout["X-Stainless-Timeout"] = Math.floor(requestTimeoutMs / 1000).toString();
 					}
@@ -1009,6 +1023,7 @@ const streamOpenAIResponsesOnce = (
 						headers: headersWithTimeout,
 						body: requestParams,
 						signal: requestSignal,
+						refreshHeaders: sendHeaders.resend,
 						fetch: wrapFetchForCopilotFallback(
 							wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
 							model.provider === "github-copilot",
@@ -1266,7 +1281,7 @@ const streamOpenAIResponsesOnce = (
 					) {
 						const nativeError = await readOpenRouterGenerationError({
 							baseUrl: resolvedBaseUrl,
-							headers,
+							headers: await sendHeaders.next(),
 							responseId: output.responseId,
 							outputTokens: output.usage.output,
 							reasoningTokens: output.usage.reasoningTokens,
@@ -1319,6 +1334,7 @@ const streamOpenAIResponsesOnce = (
 							),
 							url: `${resolvedBaseUrl}/responses/${resumeId}`,
 							headers,
+							nextHeaders: sendHeaders.resend,
 							responseId: resumeId,
 							signal: options?.signal,
 							wait: options?.providerRetryWait,

@@ -12,6 +12,7 @@ import type {
 } from "../types";
 import { resolveCacheRetention } from "../utils";
 import { createAbortSourceTracker } from "../utils/abort";
+import { createSendHeaders } from "../utils/call-key";
 import { withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
@@ -152,7 +153,15 @@ const streamAzureOpenAIResponsesOnce = (
 			);
 			const attemptedReasoningEffortFallbacks = new Set<string>();
 			let openaiStream: AsyncIterable<ResponseStreamEvent>;
+			const sendHeaders = createSendHeaders(
+				model,
+				options,
+				headers,
+				(sendModel, sendOptions) =>
+					buildAzureResponsesRequest(sendModel, sendOptions?.apiKey ?? apiKey, sendOptions).headers,
+			);
 			while (true) {
+				const attemptHeaders = await sendHeaders.next();
 				let requestTimeout: NodeJS.Timeout | undefined;
 				if (requestTimeoutMs !== undefined) {
 					requestTimeout = setTimeout(
@@ -161,7 +170,7 @@ const streamAzureOpenAIResponsesOnce = (
 					);
 				}
 				try {
-					const headersWithTimeout = { ...headers };
+					const headersWithTimeout = { ...attemptHeaders };
 					if (requestTimeoutMs !== undefined) {
 						headersWithTimeout["X-Stainless-Timeout"] = Math.floor(requestTimeoutMs / 1000).toString();
 					}
@@ -170,6 +179,7 @@ const streamAzureOpenAIResponsesOnce = (
 						headers: headersWithTimeout,
 						body: params,
 						signal: requestSignal,
+						refreshHeaders: sendHeaders.resend,
 						fetch: options?.fetch,
 						// Transient 408/429/5xx get Retry-After-aware transport retries;
 						// the first-event watchdog aborts `requestSignal`, so retries

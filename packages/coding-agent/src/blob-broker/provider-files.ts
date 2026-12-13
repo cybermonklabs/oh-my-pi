@@ -1,4 +1,5 @@
 import type { Context, ImageContent, Model } from "@oh-my-pi/pi-ai";
+import type { ApiKeyReread } from "@oh-my-pi/pi-ai/utils/call-key";
 import { logger } from "@oh-my-pi/pi-utils";
 import { contextHasImages, decorateContextProviderFiles } from "./context-images";
 import {
@@ -15,8 +16,13 @@ import { createAnthropicFileClient } from "./provider-files-anthropic";
 import { createGeminiProviderFileClient } from "./provider-files-gemini";
 import { createOpenAIFileClient } from "./provider-files-openai";
 
+export interface ProviderFileCredential {
+	apiKey: string;
+	rereadApiKey?: ApiKeyReread;
+}
+
 /** Resolve the current account credential for a model without retaining it. */
-export type ProviderFileCredentialResolver = (model: Model) => Promise<string | undefined>;
+export type ProviderFileCredentialResolver = (model: Model) => Promise<string | ProviderFileCredential | undefined>;
 
 /** Select a provider-native file client for a model and resolved credential. */
 export type ProviderFileClientFactory = (model: Model, credential: string) => ProviderFileClient | null;
@@ -103,9 +109,9 @@ export class ProviderFileManager {
 		const images = imageBlocks(context);
 		if (!images.some(block => !block.url && block.data.length > 0)) return context;
 
-		let credential: string | undefined;
+		let resolved: string | ProviderFileCredential | undefined;
 		try {
-			credential = await this.#resolveCredential(model);
+			resolved = await this.#resolveCredential(model);
 		} catch (error) {
 			logger.warn("blob-broker: provider-file credential resolution failed; trying next image backend", {
 				provider: model.provider,
@@ -113,6 +119,8 @@ export class ProviderFileManager {
 			});
 			return context;
 		}
+		const credential = typeof resolved === "string" ? resolved : resolved?.apiKey;
+		const rereadApiKey = typeof resolved === "object" ? resolved.rereadApiKey : undefined;
 		if (!credential) return context;
 		let client: ProviderFileClient | null;
 		try {
@@ -145,12 +153,14 @@ export class ProviderFileManager {
 		}
 
 		await Promise.all(
-			[...groups].map(async ([hash, group]) => {
+			[...groups].map(async ([hash, group], index) => {
 				try {
-					// Decode only when the handle cache misses and an upload is needed.
+					const uploadCredential = index > 0 && rereadApiKey ? (await rereadApiKey()).apiKey : credential;
+					const uploadClient = index > 0 && rereadApiKey ? this.#clientFor(model, uploadCredential) : client;
+					if (!uploadClient) return;
 					const handle = await this.#ensureHandle(
-						client,
-						credential,
+						uploadClient,
+						uploadCredential,
 						hash,
 						() => (group.bytes ??= Buffer.from(group.blocks[0].data, "base64")),
 						group.blocks[0].mimeType,
@@ -176,7 +186,8 @@ export class ProviderFileManager {
 		if (blocks.length === 0) return;
 		let credential: string | undefined;
 		try {
-			credential = await this.#resolveCredential(model);
+			const resolved = await this.#resolveCredential(model);
+			credential = typeof resolved === "string" ? resolved : resolved?.apiKey;
 		} catch {
 			return;
 		}

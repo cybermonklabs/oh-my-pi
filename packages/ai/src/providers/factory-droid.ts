@@ -33,6 +33,7 @@ import type {
 	ToolCall,
 	ToolChoice,
 } from "../types";
+import { rekeyCall } from "../utils/call-key";
 import { deterministicUuid } from "../utils/deterministic-id";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { toolNamesByWire } from "../utils/tool-names";
@@ -350,6 +351,7 @@ type ForwardedOptions = Pick<
 	StreamOptions,
 	| "signal"
 	| "fetch"
+	| "rereadApiKey"
 	| "credentialId"
 	| "cacheRetention"
 	| "providerSessionState"
@@ -706,6 +708,16 @@ export function isFactoryDroidModel(model: Model<Api>): model is Model<"factory-
 	return model.api === "factory-droid-agent";
 }
 
+function requireHarnessToken(apiKey: string | undefined): string {
+	const token = apiKey?.trim();
+	if (!token || token === NO_AUTH_SENTINEL) {
+		throw new AIError.ConfigurationError(
+			"No Factory Droid credentials found. Run `/login factory-droid` (WorkOS device code).",
+		);
+	}
+	return token;
+}
+
 export const streamFactoryDroid: StreamFunction<"factory-droid-agent"> = (
 	model: Model<"factory-droid-agent">,
 	context: Context,
@@ -714,16 +726,8 @@ export const streamFactoryDroid: StreamFunction<"factory-droid-agent"> = (
 	const stream = new AssistantMessageEventStream();
 
 	(async () => {
-		// Sole credential path: the OMP-stored WorkOS session from `/login
-		// factory-droid`, resolved and refreshed by the harness and passed as
-		// apiKey. The no-auth sentinel means no stored credential.
-		const harnessToken = options?.apiKey?.trim();
 		try {
-			if (!harnessToken || harnessToken === NO_AUTH_SENTINEL) {
-				throw new AIError.ConfigurationError(
-					"No Factory Droid credentials found. Run `/login factory-droid` (WorkOS device code).",
-				);
-			}
+			const harnessToken = requireHarnessToken(options?.apiKey);
 			const registry = resolveFactoryDroidPolicy(model);
 			const wire = registry?.wire ?? "openai-completions";
 			const scope = scopeToAccount(model, registry, wire, options?.oauthIdentity, harnessToken);
@@ -734,6 +738,21 @@ export const streamFactoryDroid: StreamFunction<"factory-droid-agent"> = (
 			const sessionUuid = options?.sessionId ? deterministicUuid(options.sessionId) : requestId;
 			const systemPrompt = context.systemPrompt ?? [];
 			const route = resolveRoute(model, scope, wire);
+			const buildHeaders = (current: AccountScope, headers: Record<string, string> | undefined) => ({
+				...buildIdentityHeaders({
+					upstream: current.upstream,
+					routingSource:
+						route.policy.routingSessionLock || context.messages.some(message => message.role === "assistant")
+							? "session_lock"
+							: (current.model.factoryDroidRoutingSource ?? "registry_default"),
+					sessionUuid,
+					requestId,
+					orgId: current.orgId,
+					wire,
+					openaiPlatformHeader: route.policy.openaiPlatformHeader,
+				}),
+				...headers,
+			});
 			const attempt: Attempt = {
 				model: scope.model,
 				route,
@@ -749,6 +768,18 @@ export const streamFactoryDroid: StreamFunction<"factory-droid-agent"> = (
 				options,
 				forwarded: {
 					apiKey: harnessToken,
+					rereadApiKey:
+						options?.rereadApiKey &&
+						(async signal => {
+							const [sendModel, sendOptions] = await rekeyCall(model, options, signal);
+							const apiKey = requireHarnessToken(sendOptions?.apiKey);
+							const sendScope = scopeToAccount(sendModel, registry, wire, options?.oauthIdentity, apiKey);
+							return {
+								apiKey,
+								modelHeaders: sendModel.headers,
+								headers: buildHeaders(sendScope, sendOptions?.headers),
+							};
+						}),
 					signal: options?.signal,
 					fetch: options?.fetch,
 					credentialId: options?.credentialId,
@@ -764,23 +795,7 @@ export const streamFactoryDroid: StreamFunction<"factory-droid-agent"> = (
 					streamFirstEventTimeoutMs: options?.streamFirstEventTimeoutMs,
 					maxTokens: options?.maxTokens ?? scope.model.maxTokens ?? undefined,
 					waitForTerminalDrain: options?.waitForTerminalDrain,
-					headers: {
-						...buildIdentityHeaders({
-							upstream: scope.upstream,
-							// The upstream locks for the session once a turn has been served.
-							routingSource:
-								route.policy.routingSessionLock ||
-								context.messages.some(message => message.role === "assistant")
-									? "session_lock"
-									: (scope.model.factoryDroidRoutingSource ?? "registry_default"),
-							sessionUuid,
-							requestId,
-							orgId: scope.orgId,
-							wire,
-							openaiPlatformHeader: route.policy.openaiPlatformHeader,
-						}),
-						...options?.headers,
-					},
+					headers: buildHeaders(scope, options?.headers),
 				},
 			};
 

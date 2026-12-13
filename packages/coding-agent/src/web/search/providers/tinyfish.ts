@@ -173,11 +173,12 @@ export async function searchTinyFish(params: SearchParams): Promise<SearchRespon
 	});
 	const sources = await withAuth(
 		keyOrResolver,
-		async key => {
+		async (key, rereadApiKey) => {
 			const collected: SearchSource[] = [];
 			const seenUrls = new Set<string>();
 			for (let page = 0; page <= MAX_PAGE && collected.length < numResults; page += 1) {
-				const searchPage = await callTinyFishSearch(key, { ...tinyFishParams, page });
+				const pageKey = page > 0 && rereadApiKey ? (await rereadApiKey()).apiKey : key;
+				const searchPage = await callTinyFishSearch(pageKey, { ...tinyFishParams, page });
 				if (!Array.isArray(searchPage.results)) {
 					throw new Error("TinyFish Search API returned an unexpected response shape");
 				}
