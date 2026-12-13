@@ -5,6 +5,7 @@
 import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
+import { currentToolExecution, type ToolExecution } from "@oh-my-pi/pi-agent-core/tool-context";
 import type {
 	AgentContext,
 	AgentEvent,
@@ -105,6 +106,52 @@ describe("per-call tool deadline (BeforeToolCallResult.deadlineMs)", () => {
 		);
 		expect(replayed).toHaveLength(1);
 		expect(messages.at(-1)?.role).toBe("assistant");
+	});
+
+	it("retires a call at its deadline, so its body's later work answers for no live call", async () => {
+		const owner = {};
+		const release = Promise.withResolvers<void>();
+		let body: Promise<unknown> | undefined;
+		let liveBeforeDeadline: ToolExecution | undefined;
+		let liveAfterDeadline: ToolExecution | undefined;
+		const tool: AgentTool<typeof schema> = {
+			name: "late",
+			label: "Late",
+			description: "Keeps working after its deadline",
+			parameters: schema,
+			execute() {
+				liveBeforeDeadline = currentToolExecution(owner);
+				body = (async () => {
+					await release.promise;
+					liveAfterDeadline = currentToolExecution(owner);
+					return { content: [{ type: "text", text: "late" }], details: {} };
+				})();
+				return body as never;
+			},
+		};
+		const mock = createMockModel({
+			responses: [
+				{ content: [{ type: "toolCall", id: "call-late", name: "late", arguments: { value: "x" } }] },
+				{ content: ["moved on"] },
+			],
+		});
+
+		await run(
+			{ systemPrompt: [""], messages: [], tools: [tool] },
+			{
+				model: mock.model,
+				convertToLlm: identityConverter,
+				owner,
+				beforeToolCall: () => ({ deadlineMs: 60 }),
+			},
+			mock.stream,
+		);
+		expect(mock.calls).toHaveLength(2);
+		release.resolve();
+		await body;
+
+		expect(liveBeforeDeadline?.toolCallId).toBe("call-late");
+		expect(liveAfterDeadline).toBeUndefined();
 	});
 
 	it("drops the result and partial updates of a call that settles after its deadline", async () => {

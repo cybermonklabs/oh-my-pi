@@ -94,10 +94,12 @@ import type { InheritedToolDescriptions } from "./inherited-tool-descriptions";
 import { validateAgentToolArguments } from "./tool-arguments";
 import {
 	createAdditionalContextMessage,
+	expireToolExecution,
 	isNonBlankContext,
 	joinAdditionalContext,
 	runToolExecution,
 	TOOL_RESULT_ADDITIONAL_CONTEXT,
+	type ToolExecution,
 	type ToolResultWithAdditionalContext,
 	transformToolResultMessage,
 } from "./tool-context";
@@ -4899,6 +4901,7 @@ async function executeToolCalls(
 				// bookkeeping; whatever it left uncommitted is discarded below.
 				const streamSession = speculationCoordinator?.takeStreamSession(toolCall.id);
 				let rawResult: unknown;
+				let execution: ToolExecution | undefined;
 				try {
 					if (abortBeforeToolExecution()) return;
 					// Keep expanded secrets out of dispatch records and observer callbacks.
@@ -4908,32 +4911,37 @@ async function executeToolCalls(
 					if (abortBeforeToolExecution()) return;
 					executionStarted = true;
 					deadline?.start();
-					const running = runToolExecution(
-						{ owner: config.owner, toolCallId: toolCall.id, finished: false, acceptedSteering: responseSteering },
-						() =>
-							tool.execute(
-								toolCall.id,
-								privateArgs,
-								record.signal,
-								partialResult => {
-									if (deadline?.expired) return;
-									const event: Extract<AgentEvent, { type: "tool_execution_update" }> = {
-										type: "tool_execution_update",
-										toolCallId: toolCall.id,
-										toolName: toolCall.name,
-										args: observableArgs,
-										partialResult: transformResult(coerceToolResult(partialResult).result),
-									};
-									if (stream.done) config.onDetachedToolUpdate?.(event);
-									else stream.push(event);
-								},
-								toolContext,
-							),
+					execution = {
+						owner: config.owner,
+						toolCallId: toolCall.id,
+						finished: false,
+						acceptedSteering: responseSteering,
+					};
+					const running = runToolExecution(execution, () =>
+						tool.execute(
+							toolCall.id,
+							privateArgs,
+							record.signal,
+							partialResult => {
+								if (deadline?.expired) return;
+								const event: Extract<AgentEvent, { type: "tool_execution_update" }> = {
+									type: "tool_execution_update",
+									toolCallId: toolCall.id,
+									toolName: toolCall.name,
+									args: observableArgs,
+									partialResult: transformResult(coerceToolResult(partialResult).result),
+								};
+								if (stream.done) config.onDetachedToolUpdate?.(event);
+								else stream.push(event);
+							},
+							toolContext,
+						),
 					);
 					// Stop waiting even when the tool ignores its aborted signal.
 					rawResult = await (deadline ? deadline.race(running) : running);
 				} finally {
 					if (deadline?.expired) {
+						if (execution) expireToolExecution(execution);
 						// Cleanup tied to an abandoned body must not keep the batch waiting.
 						if (streamSession) {
 							void (async () => streamSession.discard("outer tool ran past its deadline"))().catch(
