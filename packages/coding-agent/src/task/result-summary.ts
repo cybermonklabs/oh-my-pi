@@ -99,11 +99,10 @@ export function formatTaskResultSummary(
 		(result.aborted === true || budgetCrossed) &&
 		!result.isolated &&
 		(options.resumeAvailable ?? (result.aborted === true && isResumable(AgentRegistry.global().get(result.id))));
-	// A fallback answered for the requested model: name what served, and why
-	// when the session started on it, so the parent never reads a substituted
-	// run as the model it dispatched. The template renders unescaped, so the
-	// selectors are escaped as attribute values and the reason, which quotes
-	// them, as element text: neither can close the `<model>` line early.
+	// A fallback answered for the requested model: name what served, so the
+	// parent never reads a substituted run as the model it dispatched. The
+	// template renders unescaped, so the selectors are escaped as attribute
+	// values: neither can close the `<model>` line early.
 	const modelFallback =
 		result.resolvedModelIsFallback && result.resolvedModel
 			? {

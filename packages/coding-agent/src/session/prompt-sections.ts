@@ -1,13 +1,17 @@
 /**
  * The sections of a system prompt's instruction texts, and what changed in them between two builds of the prompt.
  *
- * A resumed process that sends its transcript's stored system prompt again in place of its own build tells the model
- * of each instruction section its own build changed, at the tail of the request (`SessionTools`), so the cached prefix
- * keeps its bytes. Only the instruction texts are compared:
+ * A process that sends a system prompt in place of its own build (a resumed transcript's stored prompt, or a bound
+ * prompt a rebuild in the middle of the session keeps) tells the model of each instruction section its own build
+ * changed, at the tail of the request (`SessionTools`), so the cached prefix keeps its bytes. Only the instruction
+ * texts are compared:
  * - the appended text (the operator's role prompt and instructions, after the project prompt's `<critical>` block),
  *   split at each Markdown heading outside a code fence;
  * - each context file under `<repo-rules>`, whole;
- * - the `<skills>` list, whole.
+ * - the `<skills>` list, whole;
+ * - each rules block, whole: the template's `<generic-rules>` (the rule files every request carries) and
+ *   `<domain-rules>` (the rulebook), and the project prompt's `<dir-context>` (the list of subdirectory context
+ *   files).
  *
  * The rest of the prompt (the workspace tree, `<workstation>`, the environment lines, the template's own text) is no
  * instruction text: it stays as stored until the stored prompt is released.
@@ -26,7 +30,8 @@ export interface PromptSectionRef {
 	readonly kind: PromptSectionKind;
 	/**
 	 * A heading section's heading path, the headings above it and its own joined by {@link HEADING_PATH_SEPARATOR}; a
-	 * context file's path; `<skills>` for the skills list; empty for the appended text before its first heading.
+	 * context file's path; `<skills>` for the skills list; a tag section's opening tag, such as `<generic-rules>`; empty
+	 * for the appended text before its first heading.
 	 */
 	readonly name: string;
 	/** 1 for the first section of this kind and name in the prompt, 2 for the second, and so on. */
@@ -251,9 +256,10 @@ function addFrame(list: SectionList, lines: readonly string[]): void {
 
 /**
  * The sections of the instruction texts `blocks`, a system prompt's blocks, hold, in prompt order: the `<skills>` list
- * of the first block, the template's; then, in the project prompt's block (the first that opens with
- * `<project-context>`), each context file under `<repo-rules>` and the sections of the appended text after the project
- * prompt's `<critical>` block. A prompt without those parts has none of their sections.
+ * and the rules blocks (`<generic-rules>`, `<domain-rules>`) of the first block, the template's; then, in the project
+ * prompt's block (the first that opens with `<project-context>`), each context file under `<repo-rules>`, the
+ * `<dir-context>` block after them and the sections of the appended text after the project prompt's `<critical>`
+ * block. A prompt without those parts has none of their sections.
  */
 /** `options.includeFrame` also splits the text outside those sections into top-level tags and Markdown sections. */
 export function promptSections(blocks: readonly string[], options?: { includeFrame?: boolean }): PromptSection[];

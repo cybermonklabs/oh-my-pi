@@ -396,12 +396,6 @@ pub fn process_output_files(pid: i32) -> ProcessOutputFiles {
 /// member leads, then SIGCONT the stopped ones. With `spareHangupIgnoring`,
 /// members ignoring SIGHUP and everything descended (ppid chain) from them
 /// are left alone. Windows kills each pid's tree.
-///
-/// Without `spareHangupIgnoring`, an incomplete snapshot still signals
-/// every readable, identity-verified member, then throws a partial-walk error.
-/// A signal failure is reported instead of that partial-walk error. With
-/// `spareHangupIgnoring`, an incomplete snapshot throws before any signal,
-/// since an unread ancestor could protect a readable member.
 #[napi]
 pub fn kill_process_family(
 	pids: Vec<i32>,

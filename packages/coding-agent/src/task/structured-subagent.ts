@@ -609,6 +609,9 @@ export async function resolveEffectiveSubagentPolicy(
 						? parentModelGrantPattern(parentActiveModel)
 						: request.session.getActiveModelString?.(),
 				);
+	// A child that inherits the parent's model asks for the parent's requested model with the candidates its list
+	// gave it, so it can serve where the parent can; the requested model alone stands in for a child model
+	// without working credentials.
 	const inheritedModelPatterns = perCallModelGrants ? undefined : request.session.getRequestedModelPatterns?.();
 	const parentActiveModelPattern = inheritedModelPatterns?.[0];
 	const modelResolution = {

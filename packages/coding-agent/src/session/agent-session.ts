@@ -1439,6 +1439,7 @@ interface AcceptedAliasOwner {
 
 interface DrainedAsideRun {
 	idle: Promise<void>;
+	/** The prompt maps to its companions; companion keys are present only until emitted. */
 	pending: Map<AgentMessage, readonly AgentMessage[] | undefined>;
 }
 
@@ -4867,8 +4868,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A held settings rebuild, and a kept restored transcript prompt, give way to this process's live build at the
 		// first request after a compaction, which rewrites everything after the system prompt and tools anyway, after
 		// the prompt cache entry lapses, or five minutes after the change they withhold, whichever comes first
-		// ({@link #releaseWithheldPromptChangesIfDue}); so does a stored prompt a release kept in place of that build,
-		// at the lapse.
+		// ({@link #releaseWithheldPromptChangesIfDue}); so does a base kept in place of that build (a stored prompt a
+		// release kept, or a bound prompt a rebuild that changed instruction texts alone kept), at the lapse.
 		this.addDisposer(
 			this.subscribe(event => {
 				if (event.type !== "auto_compaction_end" && event.type !== "manual_compaction_end") return;
@@ -9174,8 +9175,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * prompt: a kept restored transcript prompt ({@link SessionTools.replaceRestoredPromptIfDue}) and a held settings
 	 * rebuild ({@link SessionTools.absorbHeldSettingsRebuild}), each at the first request after a compaction, which
 	 * rewrites every message, after the prompt cache entry it reads has lapsed, or five minutes after the change it
-	 * withholds, whichever comes first, however warm requests kept the entry meanwhile; and a stored prompt a release
-	 * kept in place of this process's own build, at that lapse. Called before a
+	 * withholds, whichever comes first, however warm requests kept the entry meanwhile; and a base kept in place of
+	 * this process's own build (a stored prompt a release kept, or a bound prompt a rebuild that changed instruction
+	 * texts alone kept), at that lapse. Called before a
 	 * user prompt takes its hidden notices, and before every main request; the first of the run that prompt starts
 	 * carries those notices, so it calls this only when the entry lapsed since they were written (the request writes
 	 * the whole prompt anyway), and what came due by its time goes out at the run's next request.
@@ -13804,6 +13806,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const imageRoute = options?.images?.length ? this.#likelyRoute()?.model : undefined;
 		const normalizedImages = await this.#normalizeImagesForModel(options?.images, imageRoute);
 		if (admission?.withdrawn) return false;
+		// Normalization can outlast idle routing. Register before a second
+		// preparation request if this input now belongs to another run.
 		if (this.isStreaming && this.#promptGeneration === preflightGeneration) admission?.track();
 
 		const userContent: (TextContent | ImageContent)[] = [
@@ -16057,6 +16061,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		inputEffects?: TaggedInputEffects,
 	): AgentMessage[] | undefined {
 		this.#allowQueuedMessageDrainRetry();
+		// Explicit user input lifts the route-stop latch so an idle steer or follow-up starts a run and lets
+		// the router choose again.
 		this.#routeStopped = false;
 		const userMessage: AgentMessage = {
 			role: "user",

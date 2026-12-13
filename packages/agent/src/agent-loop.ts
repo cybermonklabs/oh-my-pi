@@ -1767,7 +1767,8 @@ async function runLoopBody(
 		}
 		// Check for steering messages at start (user may have typed while waiting).
 		// Skip when the run is already externally aborted — dequeuing would strand
-		// The messages stay queued when a route stop ends this run.
+		// the messages in a run that is about to die. The messages stay queued when
+		// a route stop ends this run, and the stop takes them.
 		if (!routeStop) {
 			try {
 				pendingMessages = signal?.aborted ? [] : dequeued((await config.getSteeringMessages?.(signal)) || []);
