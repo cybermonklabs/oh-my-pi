@@ -85,7 +85,6 @@ import {
 	type AdoptedReviver,
 	type AgentReviveState,
 	freeAgentIdForSpawn,
-	releaseLaunchAfter,
 } from "../registry/agent-lifecycle";
 import type { InitializeExtensionsOptions } from "../modes/runtime-init";
 import {
@@ -6349,8 +6348,11 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 		if (releaseIrcWakes && options.deferIrcWakeRelease) options.deferIrcWakeRelease(releaseIrcWakes);
 		else releaseIrcWakes?.();
 		// The run's last step under the id, once its late cleanups settle: a second launch of it may start from there.
-		if (heldReservation) {
-			releaseLaunchAfter(heldReservation.registry, id, heldReservation.token, lateCleanupsSettled);
+		const held = heldReservation;
+		if (held) {
+			const release = () => held.registry.releaseLaunch(id, held.token);
+			if (lateCleanupsSettled) void lateCleanupsSettled.then(release);
+			else release();
 		}
 	}
 }
