@@ -33,6 +33,9 @@ const OPERATION_ID_NAMESPACE = "3d6a8f52-1c4e-4b7a-9e2d-5f0c8b1a7e64";
 /** Separates the claims' texts in a replace, as a transcript separates its messages. */
 const CLAIM_SEPARATOR = "\n\n";
 
+/** The entity type of a file that a window's tool actions changed or read. */
+export const FILE_ENTITY_TYPE = "file";
+
 /** A claim: one write of an append document, recorded before it is sent. */
 export interface HindsightAppendPendingEntryData {
 	version: 1;
@@ -48,7 +51,10 @@ export interface HindsightAppendPendingEntryData {
 	/** The session header id the document belongs to (`session_id` metadata). */
 	sessionIdCodes: number[];
 	metadata: Record<string, string>;
-	/** Only this window's entities: Hindsight attaches them to each newly extracted fact. */
+	/**
+	 * This window's entities and, on a replace, the files of each earlier window that no completed
+	 * write secured: Hindsight attaches them to each fact it extracts from this write.
+	 */
 	entities: RetainEntity[];
 	/** UTF-16 code units of the window's first entry id; omitted when the write adds no window and on older records. */
 	firstEntryCodes?: number[];
@@ -69,6 +75,8 @@ export interface HindsightAppendEntryData {
 	refused: boolean;
 	/** UTF-16 code units of the refused window's first entry id; omitted on accepted markers and older records. */
 	firstEntryCodes?: number[];
+	/** Operation ids that a read showed ended without their write applied; omitted when none and on older records. */
+	lostOperationCodes?: number[][];
 }
 
 function isMetadata(value: unknown): value is Record<string, string> {
@@ -139,7 +147,9 @@ export function isHindsightAppendEntryData(data: unknown): data is HindsightAppe
 		typeof data.replaceNext === "boolean" &&
 		"refused" in data &&
 		typeof data.refused === "boolean" &&
-		(!("firstEntryCodes" in data) || isCodes(data.firstEntryCodes))
+		(!("firstEntryCodes" in data) || isCodes(data.firstEntryCodes)) &&
+		(!("lostOperationCodes" in data) ||
+			(Array.isArray(data.lostOperationCodes) && data.lostOperationCodes.every(isCodes)))
 	);
 }
 
@@ -249,6 +259,42 @@ function keptClaims(
 	return documentClaims(entries, scope, documentId, before).filter(
 		claim => !refused.has(fromCodes(claim.operationCodes)),
 	);
+}
+
+/** The operation ids of `documentId` that a marker of `scope` says a read showed lost. */
+function lostOperations(entries: readonly SessionEntry[], scope: string, documentId: string): Set<string> {
+	const lost = new Set<string>();
+	for (const entry of entries) {
+		const marker = appendMarkerOf(entry, scope);
+		if (marker?.lostOperationCodes && codesMatch(marker.documentCodes, documentId)) {
+			for (const codes of marker.lostOperationCodes) lost.add(fromCodes(codes));
+		}
+	}
+	return lost;
+}
+
+/**
+ * The file entities of each window of `documentId` claimed before index `before` whose text no
+ * completed write secured: a claim whose operation a read showed lost, unless a later replace
+ * that was not lost carried its text. A failed operation may have stored part of its text, and
+ * the replace that sends it again is the write whose facts the files must reach.
+ */
+export function unsecuredWindowFiles(
+	entries: readonly SessionEntry[],
+	scope: string,
+	documentId: string,
+	before: number = entries.length,
+): RetainEntity[] {
+	const lost = lostOperations(entries, scope, documentId);
+	let files: RetainEntity[] = [];
+	for (const claim of keptClaims(entries, scope, documentId, before)) {
+		if (!lost.has(fromCodes(claim.operationCodes))) {
+			if (claim.replace) files = [];
+			continue;
+		}
+		files.push(...claim.entities.filter(entity => entity.type === FILE_ENTITY_TYPE));
+	}
+	return files;
 }
 
 /** The state of `documentId`: its newest marker of `scope`, and the claims the file holds. */
