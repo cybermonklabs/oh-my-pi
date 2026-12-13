@@ -1137,6 +1137,32 @@ describe("AgentSession retry fallback", () => {
 		expect(sent[2]).toContain(OVERLOADED_503);
 	});
 
+	it("adds no notice in a new session for a fallback move made in the previous one (retry.fallbackNotice)", async () => {
+		let refuse = true;
+		const { session, sent } = noticeRun({
+			chains: [MINI],
+			settings: {
+				"retry.fallbackNotice": true,
+				"retry.maxRetries": 1,
+				// The primary still cools (45 to 75 s) when its fallback fails: past this bound the turn ends rather than wait.
+				"retry.maxDelayMs": 1_000,
+			},
+			respond: model => (refuse ? { throw: OVERLOADED_503 } : { content: [`ok:${sel(model)}`] }),
+		});
+
+		// The move to the fallback is made, but no turn is served on it before the transcript changes.
+		await turn(session, "First turn: every model of the chain refuses");
+		await session.newSession();
+		// Both models' cooldowns end before the new session's first turn.
+		h.registry.clearSuppressedSelectors();
+		refuse = false;
+		await turn(session, "First turn of the new session");
+		await turn(session, "Second turn: which model are you?");
+
+		expect(sel(session.model!)).toBe(SONNET);
+		expect(sent.slice(-2).flatMap(fallbackNotices)).toEqual([]);
+	});
+
 	it("re-syncs the edit-mode system prompt after a retry-fallback model swap (#11983)", async () => {
 		const { session } = await promptRenderingFallback(
 			h,
