@@ -98,6 +98,14 @@ describe("sdk edit-store session reset", () => {
 		expect(store.headText(file)).toBeNull();
 	}
 
+	/** Records a different snapshot in each store; a store two owners shared would read back only the last one. */
+	function expectIndependent(stores: Array<[string, EditStore]>) {
+		const recorded = (name: string) => `recorded in the ${name}\n`;
+		for (const [name, store] of stores) store.recordSnapshot(file, recorded(name), undefined);
+		const kept = Object.fromEntries(stores.map(([name, store]) => [name, store.headText(file)]));
+		expect(kept).toEqual(Object.fromEntries(stores.map(([name]) => [name, recorded(name)])));
+	}
+
 	it("clears and closes the tool-side and advisor hashline stores on /new so stale tags stop resolving (#13370)", async () => {
 		const session = await createSession();
 		const toolSession = toolSessionOf(session.getToolByName("read"));
@@ -122,11 +130,13 @@ describe("sdk edit-store session reset", () => {
 		const session = await createSession();
 		await Bun.write(file, "read by the rebuilt advisor\n");
 		const old = startAdvisor(session);
+		const oldAdvisor = session.getAdvisorAgent();
 		old.store.recordSnapshot(file, "read by the old advisor\n", undefined);
 
 		// A WATCHDOG.yml edit rebuilds the roster, as do role changes, context reloads and toggles.
-		session.applyAdvisorConfigs(ADVISOR_ROSTER, undefined);
+		expect(session.applyAdvisorConfigs(ADVISOR_ROSTER, undefined)).toBe(1);
 
+		expect(session.getAdvisorAgent()).not.toBe(oldAdvisor);
 		expect(toolSessionOf(advisorRead(session))).not.toBe(old.toolSession);
 		// The rebuild aborted the old advisor's turn; a read still in flight records through its own tool session.
 		expectClosed(getEditStore(old.toolSession));
@@ -149,13 +159,14 @@ describe("sdk edit-store session reset", () => {
 			session.settings.setModelRole("advisor", ADVISOR_MODEL);
 			expect(session.setAdvisorEnabled(true)).toBe(true);
 			const advisorSession = toolSessionOf(advisorRead(session));
+			expect(advisorSession).not.toBe(toolSession);
 			const stores: Array<[string, () => EditStore]> = [
 				["tool session's store", () => getEditStore(toolSession)],
 				["advisor tool session's store", () => getEditStore(advisorSession)],
 				["session's own store", () => (session.editStore ??= new EditStore())],
 			];
 			if (recordedBeforeDispose) {
-				for (const [, store] of stores) store().recordSnapshot(file, "recorded before dispose\n", undefined);
+				expectIndependent(stores.map(([name, store]): [string, EditStore] => [name, store()]));
 			} else {
 				expect(toolSession.state?.editStore).toBeUndefined();
 				expect(advisorSession.state?.editStore).toBeUndefined();
@@ -192,12 +203,13 @@ describe("sdk edit-store session reset", () => {
 			const session = await createSession();
 			const primary = toolSessionOf(session.getToolByName("read"));
 			const advisor = startAdvisor(session);
+			expect(advisor.toolSession).not.toBe(primary);
 			const stores: Array<[string, EditStore]> = [
 				["tool", getEditStore(primary)],
 				["advisor", advisor.store],
 				["session", (session.editStore ??= new EditStore())],
 			];
-			for (const [, store] of stores) store.recordSnapshot(file, "before failed close\n");
+			expectIndependent(stores);
 			const failure = new Error("injected transcript close failure");
 			const close = vi.spyOn(session.sessionManager, "close").mockRejectedValue(failure);
 			try {
