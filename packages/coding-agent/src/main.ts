@@ -1037,7 +1037,10 @@ const SESSION_ID_HINT =
  * does: only in `--session-dir` when given, else this project's sessions, then every project's. An unused id stays
  * to start a new session under it, as it always does with `--fork` and `--no-session`. Returns the exact
  * target selected for a saved id, including a replaced file's continuation, so startup opens that same file.
- * Runs before startup reads which session the launch selects; repeated calls change no flags.
+ * Runs before startup reads which session the launch selects; repeated calls change no flags. For an id the launch
+ * may resume, it reads the session store's index as the store loaded it when it opened: the check
+ * {@link createSessionManager} makes once it holds a new id refreshes the index, so it still finds a session another
+ * launch stored in between. A `--fork`/`--no-session` start makes no such check, so its lookup here refreshes.
  * @throws SessionResolutionError beside `--continue`, `--resume` or `--restore`, or for an id that is not a
  *   lowercase UUID or that it cannot start: a session outside `--session-dir`, the `--fork`/`--no-session` target,
  *   or a running process before its first write already carries it.
@@ -1052,12 +1055,14 @@ export async function normalizeSessionIdArg(parsed: Args, cwd: string): Promise<
 		);
 	}
 	try {
+		const createOnly = Boolean(parsed.fork || parsed.noSession);
 		const action = await resolveExplicitSessionId(sessionId, {
 			sessionDir: parsed.sessionDir ?? sessionDirForCwd(cwd),
-			resume: parsed.fork || parsed.noSession ? "never" : parsed.sessionDir !== undefined ? "local" : "global",
+			resume: createOnly ? "never" : parsed.sessionDir !== undefined ? "local" : "global",
+			refresh: createOnly,
 		});
 		if (action === "resume") {
-			const target = await findSessionIdTarget(sessionId, cwd, parsed.sessionDir);
+			const target = await findSessionIdTarget(sessionId, cwd, parsed.sessionDir, false);
 			if (!target) throw sessionNotFound(sessionId);
 			parsed.resume = sessionId;
 			parsed.sessionId = undefined;
@@ -1069,15 +1074,22 @@ export async function normalizeSessionIdArg(parsed: Args, cwd: string): Promise<
 	}
 }
 
-/** Match exactly the recorded id, else the continuation of a file that no longer holds it. */
+/**
+ * Match exactly the recorded id, else the continuation of a file that no longer holds it. `refresh` refreshes the
+ * store's index once first; the continuation step reads the index as the lookup left it.
+ */
 async function findSessionIdTarget(
 	sessionId: string,
 	cwd: string,
 	sessionDir: string | undefined,
+	refresh: boolean,
 ): Promise<ResumeTarget | undefined> {
-	const match = await resolveResumableSession(sessionId, cwd, sessionDir, { exactId: true });
+	const match = await resolveResumableSession(sessionId, cwd, sessionDir, { exactId: true, refresh });
 	if (match) return match;
-	const continuation = await findUnlistedSessionContinuation(sessionId, cwd, sessionDir, { exactId: true });
+	const continuation = await findUnlistedSessionContinuation(sessionId, cwd, sessionDir, {
+		exactId: true,
+		refresh: false,
+	});
 	return continuation ? { session: continuation.session, continuation } : undefined;
 }
 
@@ -1402,7 +1414,9 @@ export async function createSessionManager(
 		const id = parsed.sessionId;
 		let held: ResumeTarget | undefined;
 		const creation = await SessionManager.createWithSessionId(cwd, parsed.sessionDir, id, async () => {
-			held = await findSessionIdTarget(id, cwd, parsed.sessionDir);
+			// The lookups before the claim read the index as the store loaded it; this check refreshes it, so it
+			// finds a session another launch stored in between.
+			held = await findSessionIdTarget(id, cwd, parsed.sessionDir, true);
 			return held !== undefined;
 		});
 		if (creation.status === "created") return creation.manager;
@@ -1422,7 +1436,9 @@ export async function createSessionManager(
 		if (parsed.noSession) throw new SessionResolutionError("--fork requires session persistence");
 		const forkSource = parsed.fork;
 		const isPath = isSessionPathArg(forkSource);
-		const match = isPath ? undefined : await resolveResumableSession(forkSource, cwd, sessionDir);
+		// A whole id is looked up in the index the store loaded when it opened; any other key lists the
+		// sessions, which refreshes it.
+		const match = isPath ? undefined : await resolveResumableSession(forkSource, cwd, sessionDir, { refresh: false });
 		if (!isPath && !match) throw sessionNotFound(forkSource);
 		try {
 			return await SessionManager.forkFrom(match?.session.path ?? forkSource, cwd, sessionDir, undefined, {
@@ -1473,10 +1489,11 @@ export async function createSessionManager(
 			}
 			return await claimOpenedSession(await forkIfMovedAwayUnlessExclusive(manager, sessionDir));
 		}
+		// As for `--fork`, a whole id is looked up in the index the store loaded when it opened.
 		const target =
 			followContinuation && !WHOLE_SESSION_ID_RE.test(sessionArg)
 				? await resolveResumeTarget(sessionArg, cwd, sessionDir)
-				: await resolveResumableSession(sessionArg, cwd, sessionDir);
+				: await resolveResumableSession(sessionArg, cwd, sessionDir, { refresh: false });
 		if (!target) throw sessionNotFound(sessionArg);
 		const continuation = "continuation" in target ? target.continuation : undefined;
 		if (continuation) options.onSessionContinuation?.(continuation);

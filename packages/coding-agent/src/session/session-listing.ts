@@ -1556,7 +1556,8 @@ export interface ResumeTarget {
  * that continue the named one. A file that no longer reads as a session is
  * not listed at all, and a whole id matches no file holding another session.
  * Such a file is found here by its generated name, in the same scopes the
- * lookup searched.
+ * lookup searched. That step reads the store's index as the lookup left it:
+ * the lookup refreshed it, or `options.refresh` said not to.
  */
 export async function resolveResumeTarget(
 	sessionArg: string,
@@ -1569,7 +1570,7 @@ export async function resolveResumeTarget(
 		? await findSessionContinuation(match.session.path, undefined, {
 				matchedByFileName: !match.session.id.toLowerCase().startsWith(sessionArg.toLowerCase()),
 			})
-		: await findUnlistedSessionContinuation(sessionArg, cwd, sessionDir, options);
+		: await findUnlistedSessionContinuation(sessionArg, cwd, sessionDir, { ...options, refresh: false });
 	const session = continuation?.session ?? match?.session;
 	return session ? { session, continuation } : undefined;
 }
@@ -1579,7 +1580,8 @@ export async function resolveResumeTarget(
  * session whose file, found by `idPrefix` in its generated name, no longer
  * holds that session (it was replaced; see {@link findSessionContinuation}).
  * The files are picked by name, case aside, from the local directory first,
- * then, when global fallback applies, from every project directory.
+ * then, when global fallback applies, from every project directory. The index
+ * is refreshed first unless `options.refresh` is false.
  */
 export async function findUnlistedSessionContinuation(
 	idPrefix: string,
@@ -1590,7 +1592,7 @@ export async function findUnlistedSessionContinuation(
 ): Promise<SessionContinuation | undefined> {
 	const prefix = idPrefix.toLowerCase();
 	if (!/^[\w-]+$/.test(prefix)) return undefined;
-	await storage.refresh?.();
+	if (options.refresh !== false) await storage.refresh?.();
 	const localDir = sessionDir ?? (await computeDefaultSessionDirAsync(cwd, storage));
 	const globalToo = !sessionDir || options.allowGlobalFallback === true;
 	const exactOnly = options.exactId === true || WHOLE_SESSION_ID_RE.test(idPrefix);
@@ -2168,16 +2170,17 @@ async function hasExactSessionId(files: string[], sessionId: string, storage: Se
 
 /**
  * Decide whether to resume an exact caller-chosen id or create it. Check the named directory before scanning
- * all project buckets; `resume` controls which hits may be opened, never where collisions are rejected.
+ * all project buckets; `resume` controls which hits may be opened, never where collisions are rejected. The store's
+ * index is refreshed first unless `refresh` is false, for a caller whose store loaded it moments ago.
  * @throws SessionIdError for a malformed id, a saved session outside the allowed scope, or an unwritten live session.
  */
 export async function resolveExplicitSessionId(
 	sessionId: string,
-	options: { sessionDir?: string; resume: "never" | "local" | "global" },
+	options: { sessionDir?: string; resume: "never" | "local" | "global"; refresh?: boolean },
 	storage: SessionStorage = defaultSessionStorage(),
 ): Promise<"resume" | "create"> {
 	assertSessionIdFormat(sessionId);
-	await storage.refresh?.();
+	if (options.refresh !== false) await storage.refresh?.();
 	const { sessionDir, resume } = options;
 	if (
 		sessionDir !== undefined &&
@@ -2264,12 +2267,19 @@ function findResumeMatch(sessions: SessionInfo[], sessionArg: string, exactId: b
 	return sessions.find(session => sessionMatchesResumeArg(session, sessionArg));
 }
 
-/** Controls cross-directory fallback for resumable session lookup. */
+/** How {@link resolveResumableSession} looks a resume key up. */
 export interface ResolveResumableSessionOptions {
 	/** Search default global session buckets after the active/custom session directory misses. */
 	allowGlobalFallback?: boolean;
 	/** Match only a header id equal to the key; a whole session id always matches this way. */
 	exactId?: boolean;
+	/**
+	 * `false`: a whole-id lookup, and {@link findUnlistedSessionContinuation}, read the store's index as it
+	 * stands, for a caller whose store loaded or refreshed it moments ago. Default `true`: each refreshes it
+	 * once first (on `session.storage: sql`, a load of the whole index). A lookup by any other key lists the
+	 * sessions, which always refreshes.
+	 */
+	refresh?: boolean;
 }
 
 function isSessionStorage(value: SessionStorage | ResolveResumableSessionOptions): value is SessionStorage {
@@ -2307,16 +2317,24 @@ async function findSessionByIdName(
 	);
 }
 
-/** Look up a whole id locally first, without reading any other session's named file. */
+/**
+ * Look up a whole id locally first, without reading any other session's named file. The store's index is
+ * refreshed once first unless `refresh` is false.
+ */
 async function resolveWholeSessionId(
 	sessionArg: string,
 	localDir: string,
 	globalToo: boolean,
 	storage: SessionStorage,
+	refresh: boolean,
 ): Promise<ResolvedSessionMatch | undefined> {
+	// A failed refresh fails the lookup: on an index that did not load, a miss would let a launch start a
+	// second session under an id the store holds.
+	if (refresh) await storage.refresh?.();
 	let localFiles: string[] = [];
 	try {
-		localFiles = await listSessionDirFiles(localDir, storage);
+		await recoverOrphanedBackups(localDir, storage);
+		localFiles = storage.listFilesSync(localDir, "*.jsonl");
 	} catch {
 		// Unlistable: nothing local to read.
 	}
@@ -2345,10 +2363,11 @@ async function resolveWholeSessionId(
 
 /**
  * The session a resume key names: local first, then, without `sessionDir` or with
- * `allowGlobalFallback`, in every project directory. A whole id (or `exactId`)
- * reads only files named for it and files whose names hold no id; only its header
- * id matches. Other keys list sessions and prefer an exact id over a prefix.
- * An explicit key also opens {@link isForeignSession}s, which the listings hide.
+ * `allowGlobalFallback`, in every project directory, then among the archive copies.
+ * A whole id (or `exactId`) reads only files named for it and files whose names hold
+ * no id; only its header id matches. Other keys list sessions and prefer an exact id
+ * over a prefix. An explicit key also opens {@link isForeignSession}s, which the
+ * listings hide.
  */
 export async function resolveResumableSession(
 	sessionArg: string,
@@ -2362,7 +2381,13 @@ export async function resolveResumableSession(
 	const localSessionDir = sessionDir ?? (await computeDefaultSessionDirAsync(cwd, storage));
 	const globalToo = !sessionDir || resolvedOptions.allowGlobalFallback === true;
 	if (resolvedOptions.exactId === true || WHOLE_SESSION_ID_RE.test(sessionArg)) {
-		const whole = await resolveWholeSessionId(sessionArg, localSessionDir, globalToo, storage);
+		const whole = await resolveWholeSessionId(
+			sessionArg,
+			localSessionDir,
+			globalToo,
+			storage,
+			resolvedOptions.refresh !== false,
+		);
 		if (whole || !globalToo) return whole;
 		return await resolveArchivedSession(sessionArg, storage, true);
 	}
@@ -2387,8 +2412,10 @@ export async function resolveResumableSession(
 /**
  * `gc --archive` moves cold transcripts out of the sessions tree. They stay
  * resumable: the match is restored to its original path when it is opened.
- * With `exactId` only an archive named for the whole id matches, as a whole
- * id matches only exactly in the live tree.
+ * A key takes the newest archive it names. With `exactId`, as a whole id
+ * matches only its own header in the live tree, the archives named for the id
+ * are read newest first and the first whose header holds it matches; when none
+ * does, the newest that does not read as a session is handed back by its name.
  */
 async function resolveArchivedSession(
 	sessionArg: string,
@@ -2400,17 +2427,23 @@ async function resolveArchivedSession(
 		return stem.slice(stem.lastIndexOf("_") + 1);
 	};
 	const needle = sessionArg.toLowerCase();
-	const [archiveFile] = (await findArchivedSessionFiles(sessionArg)).filter(
-		file => !exactId || archivedId(file).toLowerCase() === needle,
-	);
-	if (!archiveFile) return undefined;
-	const [archived] = await collectSessionsFromFiles([archiveFile], storage, true);
+	const archiveFiles = await findArchivedSessionFiles(sessionArg);
+	const candidates = exactId
+		? archiveFiles.filter(file => archivedId(file).toLowerCase() === needle)
+		: archiveFiles.slice(0, 1);
+	let damaged: string | undefined;
+	for (const file of candidates) {
+		const archived = await scanSessionFile(file, storage, true);
+		if (!archived) damaged ??= file;
+		else if (!exactId || archived.id.toLowerCase() === needle) return { session: archived, scope: "archive" };
+	}
+	if (!damaged) return undefined;
 	// A damaged archive must not read as "no such session": the file is right
 	// there under the id the caller named. Hand back what its name says and
 	// let opening it report why it cannot be read.
-	const session = archived ?? {
-		path: archiveFile,
-		id: archivedId(archiveFile) || sessionArg,
+	const session = {
+		path: damaged,
+		id: archivedId(damaged) || sessionArg,
 		cwd: "",
 		created: new Date(0),
 		modified: new Date(0),

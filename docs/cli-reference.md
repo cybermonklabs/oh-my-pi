@@ -110,7 +110,8 @@ named `<time>_<id>.jsonl` for that ID before files whose names hold no ID
 `--session-id` uses the same lookup. If no file holds the ID and a file named
 for it holds another session or no longer parses, `--resume <id>` fails with
 `Session "<id>" not found.`; `--session-id <id>` opens the copy that continues
-the named session, when one exists. See [session operations](./session-operations-export-share-fork-resume.md#--resume-value).
+the named session, when one exists. On file storage, without `--session-dir`,
+sessions moved out by `omp gc --archive` follow the same rule. See [session operations](./session-operations-export-share-fork-resume.md#--resume-value).
 
 #### Model selection
 

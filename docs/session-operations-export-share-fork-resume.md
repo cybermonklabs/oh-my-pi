@@ -448,8 +448,9 @@ With an argument:
 2. Else `resolveResumableSession(...)` searches:
    - current scope (`SessionManager.list(cwd, sessionDir)`)
    - global sessions (`SessionManager.listAll()`) only when no explicit `sessionDir` was provided
+   - then, also only without an explicit `sessionDir`, the transcripts `omp gc --archive` moved out of the sessions tree, newest first; the one that opens is first restored to its own path
 3. Matching accepts case-insensitive session id prefixes, full JSONL filename prefixes, and the id suffix after the timestamp in `<timestamp>_<sessionId>.jsonl`. In each scope a session whose id is exactly the value wins over one whose id or file name only starts with it.
-4. A whole session id (`8-4-4-4-12` hex digits, either case) opens only a session whose header holds that id, without following continuations. In the current scope first and then, without an explicit `sessionDir`, in each project directory under the sessions root, it reads files named `<timestamp>_<sessionId>.jsonl` for that id, then files whose names hold no id (`current.jsonl`, which a session resumed by path keeps writing). It never reads a file named for another id. A file named for the id that holds another session or no longer parses never matches. When no file holds the id, resolution fails with `Session "<id>" not found.`; `--session-id <id>` instead follows the copies that continue such a file (see below).
+4. A whole session id (`8-4-4-4-12` hex digits, either case) opens only a session whose header holds that id, without following continuations. In the current scope first and then, without an explicit `sessionDir`, in each project directory under the sessions root, it reads files named `<timestamp>_<sessionId>.jsonl` for that id, then files whose names hold no id (`current.jsonl`, which a session resumed by path keeps writing). It never reads a file named for another id. A file named for the id that holds another session or no longer parses never matches. When no file holds the id, resolution fails with `Session "<id>" not found.`; `--session-id <id>` instead follows the copies that continue such a file (see below). On file storage, without an explicit `sessionDir`, archives follow the same rule: of the archives named for the id, newest first, the first whose header holds the id opens; when none does, the newest that does not read as a session is handed back by its name, so opening it reports why it cannot be read; when each holds another session, nothing matches.
 5. When another key matches nothing, `resolveResumeTarget` looks in the same scopes for a `<timestamp>_<sessionId>.jsonl` file whose name matches but which no longer reads as a session, and takes the copy that continues it. Otherwise resolution fails with `Session "<value>" not found.`
 
 Paths and keys other than a whole session id then follow the session's continuations (`findSessionContinuation`, through `resolveResumeTarget` for a key): when its conversation went on in another file of the same directory (a sibling whose header names it in `continuationOf`), the copy with the newest turn opens instead, unless the named file has turns of its own that copy lacks, and a notice names both files. A file that no longer holds the session its generated `<timestamp>_<sessionId>.jsonl` name records was replaced under that session (conflict recovery leaves it as it found it); resume then opens the copy that continues the named session, when one exists. That applies to a path whose file no longer parses, and to a key that matched only the file name (the file holds another session) or found an unlisted file in step 5. A path whose file holds another session opens that session; a file without a generated name records no session id and is never taken as replaced.
@@ -514,8 +515,13 @@ another machine still forks on open, unless `OMP_SESSION_EXCLUSIVE=1` keeps it
 in place, as with `--resume`.
 
 For an unused id, startup first takes a confirmed ownership claim and checks
-again for a stored session. If another launch stored it meanwhile, startup
-resumes that session. New sessions retain normal lazy persistence: creation
+again for a stored session. The lookups before the claim read the session
+store's index as the store loaded it when it opened; this check refreshes it
+once (on `session.storage: sql`, a load of the whole index), so it finds a
+session another launch stored in between. If one does now, startup resumes the
+session that check found. On file storage, without `--session-dir`, an archived
+session counts as stored, so a launch never starts a new session under an id
+that an archive holds. New sessions retain normal lazy persistence: creation
 claims the id and records a fresh terminal breadcrumb, and file storage writes
 the session file when the session acquires content or persistence is requested.
 SQL and other indexed stores publish the new header conditionally before

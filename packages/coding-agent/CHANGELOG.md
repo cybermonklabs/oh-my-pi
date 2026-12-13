@@ -113,6 +113,7 @@
 
 ### Fixed
 
+- `--resume <id>` and `--session-id <id>` with a whole session id open, among the sessions `omp gc --archive` moved out, the newest archive named for the id whose header holds it, so a newer archive under that name holding another session no longer opens in its place and a start never makes a new session under an id an archive holds. A `--session-id` start that makes a new session loads a `session.storage: sql` index once beyond the store's open, in the check it makes once it holds the id, and a start whose index load fails reports the error instead of making a second session under an id the store holds.
 - Shared Chromium now stops shortly after its last browser consumer releases it, including failed attaches and cancelled opens, without closing browsers still held by another client.
 - Paused side requests wait before describing images, and selecting another model while paused cancels the stale request without a vision call.
 - Prompt and triggered-message admission now follows extension preparation and checks the prepared route; continued work prepares a fresh wake only after its governing turn ends.

@@ -1,27 +1,42 @@
 /**
  * Launcher-chosen session ids use the current open-or-create path, reserve unwritten sessions,
  * and reject invalid input before session selection. A whole resume id opens only its own header id,
- * from a file named for it or a file whose name records no id, never a longer id or another named file.
+ * from a file named for it or a file whose name records no id, never a longer id or another named file;
+ * among the archives named for it, the newest whose header holds it. A launch reads the session store's
+ * index as it loaded it, and refreshes it once, in the check it makes after it claims a new id.
  */
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { gzipSync } from "node:zlib";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { type Args, parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { restartArgv } from "@oh-my-pi/pi-coding-agent/cli/flag-tables";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createSessionManager, normalizeSessionIdArg, SessionResolutionError } from "@oh-my-pi/pi-coding-agent/main";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import { getArchivedSessionsDir } from "@oh-my-pi/pi-coding-agent/session/session-archive";
 import {
 	resolveExplicitSessionId,
 	resolveResumableSession,
 	type SessionContinuation,
 } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as sessionPaths from "@oh-my-pi/pi-coding-agent/session/session-paths";
-import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	defaultSessionStorage,
+	FileSessionStorage,
+	type SessionStorage,
+	setDefaultSessionStorage,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
+import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { assistant, useTempAgentDir } from "../helpers/session-dirs-3";
+import { withEnv } from "../helpers/Ucodingagen4";
 
 const cliEntry = path.resolve(import.meta.dir, "../../src/cli.ts");
 const SESSION_ID = "019ea530-5e55-7000-8000-00000000c0de";
@@ -403,6 +418,142 @@ describe("omp --session-id", () => {
 	it("is dropped from a relaunch, whose caller supplies --restore", () => {
 		expect(restartArgv(["--session-id", SESSION_ID, "--model", "m"])).toEqual(["--model", "m"]);
 	});
+
+	it("resumes a session another launch stored under the id after the lookup, and writes no second one", async () => {
+		using dir = TempDir.createSync("@omp-session-id-stored-between-");
+		const create = SessionManager.createWithSessionId.bind(SessionManager);
+		let stored: string | undefined;
+		// The other launch stores the session after this launch's first lookup found none, before the
+		// check this launch makes once it holds the id.
+		vi.spyOn(SessionManager, "createWithSessionId").mockImplementation(async (...args) => {
+			stored = await storeSession(new FileSessionStorage(), dir.path(), SESSION_ID, dir.path(), EARLIER);
+			return await create(...args);
+		});
+		const manager = await createSessionManager(
+			{ ...parseArgs(["--session-id", SESSION_ID]), sessionDir: dir.path() },
+			dir.path(),
+			settings(),
+		);
+		try {
+			if (!stored) throw new Error("the launch found the id held before the other launch stored it");
+			expect(manager?.getSessionFile()).toBe(stored);
+			expect(manager?.getEntries().map(entry => entry.id)).toEqual(["m1", "m2"]);
+			expect(
+				fs.readdirSync(dir.path()).filter(name => name.endsWith(".jsonl")),
+				"no second session named for the id",
+			).toEqual([path.basename(stored)]);
+		} finally {
+			await manager?.close();
+		}
+	});
+
+	describe("on SQL storage with claims, as the CLI opens it", () => {
+		const authStorage = createInMemoryAuthStorage();
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		const modelRegistry = new ModelRegistry(authStorage);
+		afterAll(() => authStorage.close());
+
+		/** A store over the SQLite database in `dir`, opened as the CLI opens it, and installed as the default. */
+		async function cliStore(dir: TempDir) {
+			const client = new SQL(`sqlite://${dir.join("sessions.db")}`);
+			const storage = await SqlSessionStorage.create({ client, claims: true });
+			const previous = defaultSessionStorage();
+			setDefaultSessionStorage(storage);
+			return {
+				storage,
+				refresh: vi.spyOn(storage, "refresh"),
+				async [Symbol.asyncDispose]() {
+					setDefaultSessionStorage(previous);
+					await client.end();
+				},
+			};
+		}
+
+		/**
+		 * The rest of the start: the agent takes `manager`'s session as the CLI start hands it over, and
+		 * restores the advisor spend recorded beside it. Disposing the agent closes `manager`.
+		 */
+		async function startAgent(manager: SessionManager, dir: TempDir): Promise<void> {
+			const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+			const { session } = await createAgentSession({
+				cwd: dir.path(),
+				agentDir: dir.join("agent"),
+				sessionManager: manager,
+				authStorage,
+				modelRegistry,
+				settings: Settings.isolated({ "async.enabled": false, "compaction.enabled": false }),
+				model,
+				disableExtensionDiscovery: true,
+				skills: [],
+				contextFiles: [],
+				workspaceTree: { rootPath: dir.path(), rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
+				promptTemplates: [],
+				slashCommands: [],
+				enableMCP: false,
+				enableLsp: false,
+			});
+			try {
+				await session.advisorCostRestore;
+			} finally {
+				await session.dispose();
+			}
+		}
+
+		it("starts a new session under the id with one refresh of the index, in the check made once it holds the id", async () => {
+			using dir = TempDir.createSync("@omp-session-id-sql-new-");
+			await using store = await cliStore(dir);
+			const sessionDir = path.resolve("/sessions/session-id-sql-new");
+			const manager = await createSessionManager(
+				{ ...parseArgs(["--session-id", SESSION_ID]), sessionDir },
+				dir.path(),
+				settings(),
+			);
+			if (!manager) throw new Error("--session-id selected no session");
+			expect(manager.getSessionId()).toBe(SESSION_ID);
+			expect(manager.getEntries()).toEqual([]);
+			// The session ran no turn, so the advisor restore lists its transcripts from the index as it stands.
+			await startAgent(manager, dir);
+			// The store loaded its index when it opened; the lookups before the claim read that index.
+			expect(store.refresh).toHaveBeenCalledTimes(1);
+		});
+
+		it("resumes a session another process stored after the store loaded its index, with one refresh", async () => {
+			using dir = TempDir.createSync("@omp-session-id-sql-between-");
+			await using store = await cliStore(dir);
+			const otherClient = new SQL(`sqlite://${dir.join("sessions.db")}`);
+			try {
+				const other = await SqlSessionStorage.create({ client: otherClient });
+				const sessionDir = path.resolve("/sessions/session-id-sql-between");
+				const create = SessionManager.createWithSessionId.bind(SessionManager);
+				let stored: string | undefined;
+				vi.spyOn(SessionManager, "createWithSessionId").mockImplementation(async (...args) => {
+					stored = await storeSession(other, sessionDir, SESSION_ID, dir.path(), EARLIER);
+					await other.drain();
+					return await create(...args);
+				});
+				const manager = await createSessionManager(
+					{ ...parseArgs(["--session-id", SESSION_ID]), sessionDir },
+					dir.path(),
+					settings(),
+				);
+				if (!manager) throw new Error("--session-id selected no session");
+				if (!stored) throw new Error("the launch found the id held before the other process stored it");
+				expect(manager.getSessionFile()).toBe(stored);
+				expect(manager.getEntries().map(entry => entry.id)).toEqual(["m1", "m2"]);
+				expect(store.refresh).toHaveBeenCalledTimes(1);
+				// The session has turns, whose process may have written advisor transcripts since the index loaded.
+				await startAgent(manager, dir);
+				expect(store.refresh).toHaveBeenCalledTimes(2);
+				await store.storage.refresh();
+				const named = store.storage
+					.listFilesSync(sessionDir, "*.jsonl")
+					.filter(file => file.endsWith(`_${SESSION_ID}.jsonl`));
+				expect(named, "no second session named for the id").toEqual([stored]);
+			} finally {
+				await otherClient.end();
+			}
+		});
+	});
 });
 
 describe("omp --resume <id>", () => {
@@ -541,4 +692,85 @@ describe("a whole id whose file no longer holds its session", () => {
 		}
 		expect(followed).toEqual([]);
 	});
+});
+
+describe("an archived session and a whole id", () => {
+	const dirs = useTempAgentDir("omp-cli-session-id-archive-");
+
+	/** Where `gc --archive` leaves the transcript of a session started at `at`, in a file named for `nameId`. */
+	function archivePath(nameId: string, at: Date): string {
+		const name = `${at.toISOString().replace(/[:.]/g, "-")}_${nameId}.jsonl.gz`;
+		return path.join(getArchivedSessionsDir(), "--work--", name);
+	}
+
+	/** Archive the transcript of session `id`, started in `cwd`, in a file named for `nameId`. Returns its path. */
+	async function archiveSession(
+		id: string,
+		at: Date,
+		{ nameId = id, cwd = "/work" }: { nameId?: string; cwd?: string } = {},
+	): Promise<string> {
+		const file = archivePath(nameId, at);
+		const header = JSON.stringify({ type: "session", version: 3, id, cwd, timestamp: at.toISOString() });
+		await Bun.write(file, gzipSync(`${header}\n`));
+		return file;
+	}
+
+	/** An archive named for SESSION_ID, stored at `at`, that does not read as a session. */
+	async function archiveDamaged(at: Date): Promise<string> {
+		const file = archivePath(SESSION_ID, at);
+		await Bun.write(file, gzipSync("not a session journal\n"));
+		return file;
+	}
+
+	it("resumes no archive for a whole id whose archives hold another session or a longer id", async () => {
+		await archiveSession(LONGER_ID, LATER);
+		await archiveSession(OTHER_ID, EARLIER, { nameId: SESSION_ID });
+		for (const options of [{}, { exactId: true }]) {
+			expect(
+				await resolveResumableSession(SESSION_ID, "/work", undefined, options),
+				JSON.stringify(options),
+			).toBeUndefined();
+		}
+	});
+
+	it("takes an archive holding a whole id past a newer damaged one", async () => {
+		await archiveDamaged(LATER);
+		const holder = await archiveSession(SESSION_ID, EARLIER);
+		const match = await resolveResumableSession(SESSION_ID, "/work");
+		expect([match?.scope, match?.session.path, match?.session.id]).toEqual(["archive", holder, SESSION_ID]);
+	});
+
+	it("hands back a damaged archive named for a whole id when no archive holds it, so opening it reports why", async () => {
+		await archiveSession(OTHER_ID, LATER, { nameId: SESSION_ID });
+		const damaged = await archiveDamaged(EARLIER);
+		for (const options of [{}, { exactId: true }]) {
+			const match = await resolveResumableSession(SESSION_ID, "/work", undefined, options);
+			expect([match?.scope, match?.session.path], JSON.stringify(options)).toEqual(["archive", damaged]);
+		}
+	});
+
+	for (const flag of ["--resume", "--session-id"] as const) {
+		for (const exclusive of [undefined, "1"]) {
+			it(`${flag} opens the older archive holding a whole id past a newer one named for it that holds another session, OMP_SESSION_EXCLUSIVE=${exclusive ?? "(unset)"}`, async () => {
+				// Both archives are named for SESSION_ID; only the older one holds it.
+				const newer = await archiveSession(OTHER_ID, LATER, { nameId: SESSION_ID, cwd: dirs.cwd });
+				await archiveSession(SESSION_ID, EARLIER, { cwd: dirs.cwd });
+				const name = `${EARLIER.toISOString().replace(/[:.]/g, "-")}_${SESSION_ID}.jsonl`;
+				const manager = await withEnv({ OMP_SESSION_EXCLUSIVE: exclusive }, () =>
+					createSessionManager(parseArgs([flag, SESSION_ID]), dirs.cwd, settings()),
+				);
+				try {
+					expect(manager?.getSessionId()).toBe(SESSION_ID);
+					expect(manager?.getSessionFile()).toBe(path.join(getSessionsDir(), "--work--", name));
+				} finally {
+					await manager?.close();
+				}
+				const named = fs
+					.readdirSync(getSessionsDir(), { recursive: true, encoding: "utf8" })
+					.filter(file => file.endsWith(`_${SESSION_ID}.jsonl`));
+				expect(named, "no new session file named for the id").toEqual([path.join("--work--", name)]);
+				expect(fs.existsSync(newer), "the archive holding another session stays archived").toBe(true);
+			});
+		}
+	}
 });

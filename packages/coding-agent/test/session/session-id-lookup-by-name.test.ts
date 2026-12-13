@@ -1,4 +1,7 @@
-/** Whole-id lookups read only that id's named files and files whose names record no id. */
+/**
+ * Whole-id lookups read only that id's named files and files whose names record no id. They refresh a
+ * shared store's index once, or not at all when the caller says the index it holds is fresh.
+ */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
@@ -8,12 +11,15 @@ import {
 	findUnlistedSessionContinuation,
 	resolveExplicitSessionId,
 	resolveResumableSession,
+	resolveResumeTarget,
 } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { computeDefaultSessionDirAsync } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import {
+	defaultSessionStorage,
 	FileSessionStorage,
 	MemorySessionStorage,
 	type SessionStorage,
+	setDefaultSessionStorage,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { getSessionsDir } from "@oh-my-pi/pi-utils";
@@ -37,6 +43,10 @@ type Kind = "file" | "memory" | "sql";
 interface Counted {
 	storage: SessionStorage;
 	reads: string[];
+	/** Calls of `refresh`, which on SQL storage loads the whole index. */
+	refreshes: number;
+	/** Set: each `refresh` fails with it, as on a store that cannot load its index. */
+	refreshFailure?: Error;
 }
 interface StoredSession {
 	id: string;
@@ -56,11 +66,18 @@ afterEach(async () => {
 	await Promise.all(clients.splice(0).map(client => client.end()));
 });
 
-/** Record content reads without changing a storage's private-field receiver. */
+/** Record content reads and `refresh` calls without changing a storage's private-field receiver. */
 function counting(storage: SessionStorage): Counted {
-	const counted: Counted = { storage, reads: [] };
+	const counted: Counted = { storage, reads: [], refreshes: 0 };
 	counted.storage = new Proxy(storage, {
 		get(target, key) {
+			if (key === "refresh") {
+				return async () => {
+					counted.refreshes++;
+					if (counted.refreshFailure) throw counted.refreshFailure;
+					await target.refresh?.();
+				};
+			}
 			const value: unknown = Reflect.get(target, key, target);
 			if (typeof value !== "function") return value;
 			if (typeof key === "string" && Object.hasOwn(CONTENT_READS, key)) {
@@ -137,6 +154,7 @@ async function seed(kind: Kind): Promise<Fixture> {
 		}
 	}
 	counted.reads.length = 0;
+	counted.refreshes = 0;
 	return { counted, cwd, localDir, sessions };
 }
 
@@ -257,6 +275,70 @@ for (const kind of ["file", "memory", "sql"] as const) {
 			expect(fx.counted.reads).toEqual([]);
 			const prefix = await resolveResumableSession(NEW_ID.slice(0, -1), fx.cwd, fx.localDir, fx.counted.storage);
 			expect(prefix?.session.path).toBe(namedForAnother);
+		});
+
+		it("refreshes the index once per lookup, and not at all when told the index is fresh", async () => {
+			const fx = await seed(kind);
+			const { storage } = fx.counted;
+			const existing = fx.sessions[1];
+			const previous = defaultSessionStorage();
+			// `resolveResumeTarget` reads through the default storage.
+			setDefaultSessionStorage(storage);
+			try {
+				expect(
+					await resolveResumableSession(NEW_ID, fx.cwd, undefined, storage, { refresh: false }),
+				).toBeUndefined();
+				const asItStands = await resolveResumableSession(existing.id, fx.cwd, undefined, storage, {
+					exactId: true,
+					refresh: false,
+				});
+				expect(asItStands?.session.path).toBe(existing.file);
+				expect(
+					await findUnlistedSessionContinuation(
+						NEW_ID,
+						fx.cwd,
+						undefined,
+						{ exactId: true, refresh: false },
+						storage,
+					),
+				).toBeUndefined();
+				expect(
+					await resolveResumeTarget(NEW_ID, fx.cwd, undefined, { exactId: true, refresh: false }),
+				).toBeUndefined();
+				expect(
+					await resolveExplicitSessionId(
+						NEW_ID,
+						{ sessionDir: fx.localDir, resume: "global", refresh: false },
+						storage,
+					),
+				).toBe("create");
+				expect(fx.counted.refreshes, "refresh off").toBe(0);
+
+				for (const lookup of [
+					() => resolveResumableSession(NEW_ID, fx.cwd, undefined, storage),
+					() => resolveResumableSession(existing.id, fx.cwd, undefined, storage, { exactId: true }),
+					// The lookup refreshes; the continuation step after it reads the same index.
+					() => resolveResumeTarget(NEW_ID, fx.cwd, undefined, { exactId: true }),
+					() => resolveExplicitSessionId(NEW_ID, { sessionDir: fx.localDir, resume: "global" }, storage),
+				]) {
+					fx.counted.refreshes = 0;
+					await lookup();
+					expect(fx.counted.refreshes, lookup.toString()).toBe(1);
+				}
+			} finally {
+				setDefaultSessionStorage(previous);
+			}
+		});
+
+		it("fails a whole-id lookup whose index refresh fails instead of finding no session", async () => {
+			const fx = await seed(kind);
+			const session = fx.sessions[1];
+			const failure = new Error("the store could not load its index");
+			fx.counted.refreshFailure = failure;
+			// A miss here lets `--session-id` start a second session under an id the store holds.
+			await expect(
+				resolveResumableSession(session.id, fx.cwd, fx.localDir, fx.counted.storage, { exactId: true }),
+			).rejects.toBe(failure);
 		});
 	});
 }
