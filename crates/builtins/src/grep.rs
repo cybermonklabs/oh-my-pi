@@ -3720,9 +3720,9 @@ mod tests {
 	/// Contract: a search with no pattern at all is not reading its own
 	/// output.
 	///
-	/// GNU grep reads a file whose pattern file is empty, reports that no line
-	/// matched, and leaves the file alone: the search selects no record, so it
-	/// writes nothing that could be read back.
+	/// GNU grep answers a search whose pattern file is empty without reading
+	/// input. No line is selected, so it writes nothing that could be read back
+	/// and leaves the output file unchanged.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn a_search_with_no_patterns_is_not_refused_as_the_output_file() {
 		let tree = tempfile::tempdir().unwrap();
@@ -3733,7 +3733,7 @@ mod tests {
 			run_with_stdout_file(&["-f", "patterns", "out.txt"], tree.path(), &path).await;
 		assert_eq!(code, 1, "{err}");
 		assert!(!err.contains("input file is also the output"), "{err}");
-		// The file is read, and left exactly as it was.
+		// The file is left exactly as it was.
 		assert_eq!(std::fs::read(&path).unwrap(), b"needle\n");
 	}
 
@@ -4902,27 +4902,110 @@ mod tests {
 		assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 	}
 
-	/// Controls that deliberately pin the primary matcher's unchanged non-GNU
-	/// answers: `-Eo` without `-w` keeps the first-alternative match (GNU
-	/// prints the longest match), and 248 nested groups keep the primary
-	/// matcher's exit-2 nesting refusal at 250 AST levels (GNU accepts it).
+	/// A required ordinary `-o` auxiliary failure reaches the real caller;
+	/// count-only output needs no longest-match automaton.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn ordinary_longest_matcher_reports_required_auxiliary_failures() {
+		for (mode, pattern) in [("-o", r"[[:alpha:]]\{1,2\}"), ("-Eo", "[[:alpha:]]{1,2}")] {
+			let found = run_with_auxiliary_size_limit(&[mode, pattern], "é\n".as_bytes(), 1 << 10).await;
+			assert_eq!(found, (2, Vec::new(), "grep: longest matcher exceeds size limit of 1024 bytes\n".to_owned()), "{mode}");
+			let count = if mode == "-o" { "-oc" } else { "-Eoc" };
+			let found = run_with_auxiliary_size_limit(&[count, pattern], "é\n".as_bytes(), 1 << 10).await;
+			assert_eq!(found, (0, b"1\n".to_vec(), String::new()), "{count}");
+		}
+	}
+
+	/// An empty pattern file selects no line, with or without case folding,
+	/// without opening an input unless inversion or file listing requires it.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn an_empty_pattern_list_selects_no_line_with_or_without_case() {
+		let tree = tempfile::tempdir().unwrap();
+		std::fs::write(tree.path().join("empty"), "").unwrap();
+		std::fs::write(tree.path().join("t"), "a\nB\n").unwrap();
+		let mut wrong = Vec::new();
+		for locale in ["C", "C.UTF-8"] {
+			for (args, want, status) in [
+				(&["-i", "-f", "empty", "t"][..], "", 1),
+				(&["-c", "-i", "-f", "empty", "t"][..], "", 1),
+				(&["-o", "-i", "-f", "empty", "t"][..], "", 1),
+				(&["-n", "-i", "-f", "empty", "t"][..], "", 1),
+				(&["-c", "-f", "empty", "t"][..], "", 1),
+				(&["-i", "-f", "empty", "t", "nosuch"][..], "", 1),
+				(&["-q", "-L", "-f", "empty", "t", "nosuch"][..], "", 1),
+				(&["-v", "-i", "-f", "empty", "t"][..], "a\nB\n", 0),
+				(&["-L", "-i", "-f", "empty", "t"][..], "t\n", 1),
+			] {
+				let (mut host, capture) = Host::for_test_async("grep", "", tree.path());
+				host.set_test_var("LC_ALL", locale);
+				let code = run_parsed(args, &mut host).await;
+				if (code, capture.out().as_str(), capture.err().as_str()) != (status, want, "") {
+					wrong.push(format!("{locale} grep {args:?}: got ({code}, {:?}, {:?}), want ({status}, {want:?}, \"\")", capture.out(), capture.err()));
+				}
+			}
+		}
+		assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+	}
+
+	/// `-o` prints the longest match at a start even beside an empty match,
+	/// across alternatives, multiple patterns and fixed strings.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn only_matching_prints_the_longest_match_beside_an_empty_one() {
+		let tree = tempfile::tempdir().unwrap();
+		std::fs::write(tree.path().join("t"), "zz\nq\n").unwrap();
+		std::fs::write(tree.path().join("in"), "-5\n-1\nx\nzz\nb\n").unwrap();
+		std::fs::write(tree.path().join("pats"), "zz\n\nb\n").unwrap();
+		let mut wrong = Vec::new();
+		for locale in ["C", "C.UTF-8"] {
+			for (args, stdin, want) in [
+				(&["-o", "-e", "", "-e", "zz", "t"][..], "", "zz\n"),
+				(&["-n", "-o", "-e", "", "-e", "zz", "t"][..], "", "1:zz\n"),
+				(&["-o", "-e", r"q\?", "-e", "zz", "t"][..], "", "zz\nq\n"),
+				(&["-o", "-E", "-e", "()", "-e", "zz", "t"][..], "", "zz\n"),
+				(&["-o", "-e", "x*", "-e", "zz", "t"][..], "", "zz\n"),
+				(&["-o", "-f", "pats", "in"][..], "", "zz\nb\n"),
+				(&["-o", "-e", "x*", "-e", "zz"][..], "xxzz\n", "xx\nzz\n"),
+				(&["-oE", "(|zz)"][..], "zz\n", "zz\n"),
+				(&["-o", r"q\?\|zz"][..], "zz\n", "zz\n"),
+				(&["-oE", "a||b"][..], "ab\n", "a\nb\n"),
+				(&["-oE", "a|ab"][..], "ab\n", "ab\n"),
+				(&["-o", "-e", "a", "-e", "ab"][..], "ab\n", "ab\n"),
+				(&["-oF", "-e", "a", "-e", "ab"][..], "ab\n", "ab\n"),
+				(&["-o", "-e", "ab", "-e", "abc", "-e", "a"][..], "abcd ab\n", "abc\nab\n"),
+				(&["-oi", "-e", "AB", "-e", "abc", "-e", "a"][..], "abcd ab\n", "abc\nab\n"),
+				(&["-oiF", "-e", "A", "-e", "ABC", "-e", "b"][..], "x ab ABC\n", "a\nb\nABC\n"),
+				(&["-oE", "-e", "a|abc", "-e", "b+c", "-e", "x"][..], "abcd ab\n", "abc\na\n"),
+				(&["-o", "-e", r"a\+", "-e", "ba", "-e", "bab", "-e", "b"][..], "aaa bab\n", "aaa\nbab\n"),
+				(&["-ow", "-e", "ab", "-e", "abc", "-e", "a"][..], "abcd ab\n", "ab\n"),
+			] {
+				let (mut host, capture) = Host::for_test_async("grep", stdin, tree.path());
+				host.set_test_var("LC_ALL", locale);
+				let code = run_parsed(args, &mut host).await;
+				if (code, capture.out().as_str(), capture.err().as_str()) != (0, want, "") {
+					wrong.push(format!("{locale} grep {args:?}: got ({code}, {:?}, {:?}), want (0, {want:?}, \"\")", capture.out(), capture.err()));
+				}
+			}
+		}
+		assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+	}
+
+	/// Accepted patterns keep their longest `-o` match at compiler limits.
+	/// The primary matcher's refusal at 248 nested groups is unchanged.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn compiler_limit_controls_keep_primary_answers() {
 		let mut wrong = Vec::new();
 		let long_line = format!("a {}\n", "a".repeat(1000));
-		let plain_long = "a\n".repeat(1001);
 		for (label, pattern, stdin, wanted) in std::iter::once((
 			"size1000".to_owned(),
 			r"a|a \w{1000}".to_owned(),
 			long_line.as_bytes().to_vec(),
-			plain_long.as_bytes().to_vec(),
+			long_line.as_bytes().to_vec(),
 		))
 		.chain((245..=247).map(|depth| {
 			(
 				format!("depth{depth}"),
 				format!("a|{}a-{}", "(".repeat(depth), ")".repeat(depth)),
 				b"a- b\n".to_vec(),
-				b"a\n".to_vec(),
+				b"a-\n".to_vec(),
 			)
 		})) {
 			for locale in ["C", "C.UTF-8"] {
