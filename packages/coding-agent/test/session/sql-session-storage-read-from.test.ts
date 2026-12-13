@@ -440,7 +440,10 @@ for (const { adapter, url } of BACKENDS) {
 			expect(await storage.readTextFrom(path, 3, 2)).toEqual({ text: "ab", size: 6 });
 		}, 60_000);
 
-		it("reads a titled session's window as readText's bytes cut there, where the cut splits a character", async () => {
+		// If this regresses, a page that starts inside the title slot and ends past a character the slot's end splits
+		// is cut from decoded text, whose replacement character takes three of its bytes: the page holds fewer stored
+		// bytes than it counts, and the next page, read from the stored offset where it ends, skips some.
+		it("reads a titled session's window as its stored bytes with the title's slot laid over them, cut there, where the cut splits a character", async () => {
 			await using db = connect();
 			const storage = await db.open();
 			const header = `${JSON.stringify({ type: "session", id: "s", timestamp: "t1", cwd: "/repo" })}\n`;
@@ -453,9 +456,15 @@ for (const { adapter, url } of BACKENDS) {
 				// No slot: the overlay ends inside the "é" at bytes 255-256.
 				{ path: "/sessions/p/split.jsonl", body: `${"a".repeat(255)}é${"b".repeat(40)}\n`, title: "New" },
 			];
+			// The bytes a window is cut from: the slot of the session's title over the stored head, and the stored
+			// bytes past it as they are, a character the slot's end splits included.
+			const texts = new Map<string, Buffer>();
 			for (const { path, body, title } of sessions) {
+				const update = { title, source: "user" as const, updatedAt: "t2" };
 				await storage.writeText(path, body);
-				await storage.updateSessionTitle(path, { title, source: "user", updatedAt: "t2" });
+				await storage.updateSessionTitle(path, update);
+				const slot = Buffer.from(serializeTitleSlot(update));
+				texts.set(path, Buffer.concat([slot, Buffer.from(body).subarray(slot.length)]));
 			}
 
 			// Every window compared at once, so a failure shows each one.
@@ -470,11 +479,11 @@ for (const { adapter, url } of BACKENDS) {
 			] as const) {
 				const { text } = await readSessionTextFrom(storage, path, offset, maxBytes);
 				read.push({ path, offset, maxBytes, text });
-				const whole = Buffer.from(await storage.readText(path));
-				cut.push({ path, offset, maxBytes, text: whole.subarray(offset, offset + maxBytes).toString("utf8") });
+				const titled = texts.get(path) ?? Buffer.alloc(0);
+				cut.push({ path, offset, maxBytes, text: titled.subarray(offset, offset + maxBytes).toString("utf8") });
 			}
 			expect(read).toEqual(cut);
-		});
+		}, 60_000);
 
 		it("reads what another client appended after this store loaded its index, with the size it read", async () => {
 			await using db = connect();

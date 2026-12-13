@@ -102,7 +102,9 @@ return size`;
 // for no key), ARGV[6] the body's byte length, ARGV[7] the new generation's
 // token. Returns {1, size} once swapped; {0, actual} when the size check
 // refuses, and {-1, staged} when the staging key does not hold the body (it
-// expired), both after deleting the staging key.
+// expired), both after deleting the staging key. Redis keeps a failed
+// script's earlier writes, so after those checks all hashes are read before
+// SET or RENAME.
 const WRITE_STAGED_SCRIPT = `-- OMP_WRITE_STAGED
 local expected = ARGV[5]
 if expected ~= "" then
@@ -157,15 +159,20 @@ end`;
 // KEYS[1] is the file key, KEYS[2] the meta hash, KEYS[3] the title hash and
 // KEYS[4] the generation hash; ARGV the line, path, mtime and fresh token.
 // An append creating the key first deletes title metadata left for no body.
-// The APPEND precedes metadata reads and writes: a failure of the meta hash
-// still leaves the appended bytes, as it did before generation tracking.
+// Redis keeps a failed script's earlier writes, so the held token is read
+// before the first write: a generation hash of another type, or a meta hash
+// of another type that the held token reads (it does while the generation
+// hash holds a value for the path), changes nothing. The script runs once for
+// each entry, so it reads no other hash first: a meta hash of another type
+// with no generation value for the path fails the HSET after the APPEND, and
+// the line stays.
 const APPEND_SCRIPT = `-- OMP_APPEND
 ${HELD_TOKEN}
+local token = held_token(KEYS[2], KEYS[4], ARGV[2]) or ARGV[4]
 if redis.call("EXISTS", KEYS[1]) == 0 then
 	redis.call("HDEL", KEYS[3], ARGV[2])
 end
 local size = redis.call("APPEND", KEYS[1], ARGV[1])
-local token = held_token(KEYS[2], KEYS[4], ARGV[2]) or ARGV[4]
 redis.call("HSET", KEYS[2], ARGV[2], ARGV[3])
 redis.call("HSET", KEYS[4], ARGV[2], token .. " " .. ARGV[3])
 return size`;
@@ -321,7 +328,8 @@ return {size, text, title, before, length}`;
 // One window of a chunked read: the key's size, generation and at most
 // READ_WINDOW_BYTES bytes, ending at the first window's size. A generation
 // change, deletion or shortening fails the read. Without a generation token,
-// CHECK_WINDOWS_SCRIPT checks all yielded windows at the end instead.
+// CHECK_WINDOWS_SCRIPT checks all yielded windows and the title at the end
+// instead.
 // KEYS are file, meta, generation and title; ARGV are offset, window size,
 // first window's size ("" initially), and path. The first reply also holds
 // its title metadata, from the same snapshot as the bytes. Each UTF-8 window
@@ -370,16 +378,22 @@ end
 return {size, generation, string.len(text), digest, text, first - start, title}`;
 
 // The check at the end of a chunked read that found no generation, in one
-// script, so it compares one state of the key: 1 when the key holds, from
-// byte ARGV[1] on, the windows the read yielded, given as each one's byte
-// length and SHA-1 in order (ARGV[2], ARGV[3], then the next window's); 0
-// when it does not, or is gone.
+// script, so it compares one state of the key: 1 when its title hash
+// (KEYS[2]) holds for the path ARGV[1] the title metadata the first window
+// read (ARGV[2] "1" and the value ARGV[3]) or none (ARGV[2] "0"), and the key
+// holds, from byte ARGV[4] on, the windows the read yielded, given as each
+// one's byte length and SHA-1 in order (ARGV[5], ARGV[6], then the next
+// window's); 0 when it does not, or is gone.
 const CHECK_WINDOWS_SCRIPT = `-- OMP_CHECK_WINDOWS
 if redis.call("EXISTS", KEYS[1]) == 0 then
 	return 0
 end
-local at = tonumber(ARGV[1])
-for i = 2, #ARGV, 2 do
+local title = redis.call("HGET", KEYS[2], ARGV[1])
+if (title ~= false) ~= (ARGV[2] == "1") or (title and title ~= ARGV[3]) then
+	return 0
+end
+local at = tonumber(ARGV[4])
+for i = 5, #ARGV, 2 do
 	local length = tonumber(ARGV[i])
 	local text = redis.call("GETRANGE", KEYS[1], at, at + length - 1)
 	if string.len(text) ~= length or redis.sha1hex(text) ~= ARGV[i + 1] then
@@ -646,12 +660,12 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 	 * finds a token (this version wrote since) fails it, an earlier version's
 	 * append does not, and once the bytes the read yielded come from more than
 	 * one window, one script at its end (`CHECK_WINDOWS_SCRIPT`) checks that
-	 * the key holds them still, by each window's byte length and SHA-1. That
-	 * check runs when the read ends, and also when its consumer closes it
-	 * before that (a `break` out of its loop), whose `return()` then rejects
-	 * with the conflict; a read that fails runs none. Such a read does not see
-	 * an earlier version's rewrite to more bytes that keeps the windows it
-	 * read.
+	 * the key holds them still, by each window's byte length and SHA-1, with
+	 * the title the first window read. That check runs when the read ends, and
+	 * also when its consumer closes it before that (a `break` out of its loop),
+	 * whose `return()` then rejects with the conflict; a read that fails runs
+	 * none. Such a read does not see an earlier version's rewrite to more bytes
+	 * that keeps the windows it read and the title.
 	 */
 	async *readChunks(
 		path: string,
@@ -659,8 +673,8 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		onTitle?: (title: SessionStorageReadTitle) => void,
 	): AsyncGenerator<Uint8Array> {
 		const key = this.#fileKey(path);
-		// The size and the generation the first window saw.
-		let first: { stop: number; generation: string } | undefined;
+		// The size, the generation and the title hash value the first window saw.
+		let first: { stop: number; generation: string; title: unknown } | undefined;
 		// The end check's arguments: the byte the first window starts at, then each window's byte length and SHA-1.
 		const windows: string[] = [];
 		let failed = false;
@@ -686,8 +700,8 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 				const size = Number(reply[0]);
 				const generation = String(reply[1]);
 				if (first === undefined) {
-					first = { stop: size, generation };
-					onTitle?.(decodeTitleMeta(reply[6]));
+					first = { stop: size, generation, title: reply[6] };
+					onTitle?.(decodeTitleMeta(first.title));
 				} else if (size < first.stop || generation !== first.generation) {
 					// Without a token both windows read UNVERSIONED; the end check decides.
 					throw new SessionReadConflictError(path);
@@ -708,18 +722,28 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		} finally {
 			// Without a token, more than one window: at the read's end, or where its consumer closed it, unless failing.
 			if (!failed && first?.generation === UNVERSIONED && windows.length > 3) {
-				await this.#confirmWindows(path, key, windows);
+				await this.#confirmWindows(path, key, first.title, windows);
 			}
 		}
 	}
 
 	/**
 	 * Fail with {@link SessionReadConflictError} unless `key` still holds the
-	 * windows a {@link readChunks} of `path` yielded: `windows` is the byte the
-	 * first one starts at, then each one's byte length and SHA-1.
+	 * windows a {@link readChunks} of `path` yielded, and the title hash the
+	 * value its first window read (`title`, a string, or none): `windows` is
+	 * the byte the first one starts at, then each one's byte length and SHA-1.
 	 */
-	async #confirmWindows(path: string, key: string, windows: string[]): Promise<void> {
-		const held = await this.#client.send("EVAL", [CHECK_WINDOWS_SCRIPT, "1", key, ...windows]);
+	async #confirmWindows(path: string, key: string, title: unknown, windows: string[]): Promise<void> {
+		const held = await this.#client.send("EVAL", [
+			CHECK_WINDOWS_SCRIPT,
+			"2",
+			key,
+			this.#titleMetaKey(),
+			path,
+			typeof title === "string" ? "1" : "0",
+			typeof title === "string" ? title : "",
+			...windows,
+		]);
 		if (Number(held) !== 1) throw new SessionReadConflictError(path);
 	}
 

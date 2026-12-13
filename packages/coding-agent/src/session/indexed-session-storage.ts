@@ -392,14 +392,14 @@ function normalizeByteLimit(maxBytes: number): number {
 const utf8DecoderKeepingBom = new TextDecoder("utf-8", { ignoreBOM: true });
 
 /**
- * The bytes `[start, end)` of the text {@link IndexedSessionStorage.readText}
- * gives a session titled `title`, from its stored bytes from byte `storedFrom`
- * (`stored`): below {@link SESSION_TITLE_SLOT_BYTES} the title slot's (which
- * stands for the stored head, and for the whole of a shorter body), past it
- * the stored ones. A window across the slot's end takes the bytes after it as
- * readText's text holds them: readText lays the slot over the body's bytes and
- * decodes what follows it on its own (`overlayTitleSlotContent`), so a character
- * the slot's end splits reads there as U+FFFD.
+ * The bytes `[start, end)` of a session titled `title`, from its stored bytes
+ * from byte `storedFrom` (`stored`): below {@link SESSION_TITLE_SLOT_BYTES}
+ * the title slot's (which stands for the stored head, and for the whole of a
+ * shorter body), past it the stored ones as they are. A character the slot's
+ * end splits stays split, where {@link IndexedSessionStorage.readText}'s
+ * decoded text holds a replacement character, so a window ends at the stored
+ * byte the read's size counts and the next window, read from there, skips
+ * nothing.
  */
 function titledWindow(
 	stored: Uint8Array,
@@ -412,8 +412,7 @@ function titledWindow(
 	const slot = Buffer.from(serializeTitleSlot(title), "utf-8");
 	if (start >= slot.length) return stored.subarray(start - storedFrom, end - storedFrom);
 	if (end <= slot.length) return slot.subarray(start, end);
-	const rest = Buffer.from(utf8DecoderKeepingBom.decode(stored.subarray(slot.length - storedFrom)), "utf-8");
-	return Buffer.concat([slot.subarray(start), rest.subarray(0, end - slot.length)]);
+	return Buffer.concat([slot.subarray(start), stored.subarray(slot.length - storedFrom, end - storedFrom)]);
 }
 
 function uniquePaths(paths: readonly string[]): string[] {
@@ -838,11 +837,13 @@ export class IndexedSessionStorage implements SessionStorage {
 	/**
 	 * The text from byte `offset`, at most `maxBytes` of it, and the size the
 	 * read saw: the window {@link byteWindow} cuts from the bytes
-	 * {@link readText} reads, and their size. Both come from the backend's read,
-	 * not this storage's index, so an append another process made since the
-	 * index loaded is read too. The title slot the read's title makes stands for
-	 * the first {@link SESSION_TITLE_SLOT_BYTES} stored bytes, and for the whole
-	 * of a shorter body, so with a title the size is never less than the slot's.
+	 * {@link readText} decodes, the stored ones with the slot of the read's
+	 * title over their head (see `titledWindow`), and their size. Both come
+	 * from the backend's read, not this storage's index, so an append another
+	 * process made since the index loaded is read too. The title slot the
+	 * read's title makes stands for the first {@link SESSION_TITLE_SLOT_BYTES}
+	 * stored bytes, and for the whole of a shorter body, so with a title the
+	 * size is never less than the slot's.
 	 *
 	 * Each read keeps the answers it has always given to whole numbers, and
 	 * makes any other offset or limit whole by {@link byteLimit}'s rule before

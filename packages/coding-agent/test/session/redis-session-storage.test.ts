@@ -17,20 +17,22 @@
  * - `refresh()` re-loads the keyspace, so a peer process's writes become
  *   visible after an explicit re-scan;
  * - a move takes the key's mtime and title with it, `renameNoReplace`
- *   leaves a destination another client set as it was, and a move whose meta
- *   hash key holds another type, or whose title read Redis refuses, fails
- *   before it changes anything;
- * - a full write, a title update or a removal whose hash key holds another
+ *   leaves a destination another client set as it was, and a move whose
+ *   title read Redis refuses fails before it changes anything;
+ * - a full write, whole or staged, a title update, a move, a removal, or an
+ *   append to a session that holds a generation, whose hash key holds another
  *   type fails before it changes anything;
  * - every read takes a session's title metadata in the script that reads its
- *   bytes, so another store's rename or clear shows at once, and a move or a
- *   rewrite carries no earlier title onto the next body;
+ *   bytes, so another store's rename or clear shows at once, a renamed
+ *   session's windows, slices, chunks and lines read as `readText` gives
+ *   them, and a move or a rewrite carries no earlier title onto the next body;
  * - a title update for a session another store removed rejects with `ENOENT`
  *   and stores nothing, and a session an append starts at its path shows no
  *   title;
  * - a chunked read fetches windows of at most 1 MiB that start and end
  *   between characters, and yields one body's bytes or a read conflict when
- *   another client rewrites the session between two windows;
+ *   another client rewrites the session between two windows, or changes the
+ *   title of one an earlier version wrote last;
  * - a full rewrite streams in parts to a staging key of its own and swaps it
  *   in, whether or not the local spool can be used.
  *
@@ -148,6 +150,8 @@ const RACED_REWRITES = {
 interface EarlierVersion {
 	write(path: string, body: string, mtimeMs: string): Promise<void>;
 	append(path: string, line: string, mtimeMs: string): Promise<void>;
+	/** Set `path`'s value in the title hash to `raw` (delete it for null), leaving its bytes, mtime and generation. */
+	setTitle(path: string, raw: string | null): Promise<void>;
 }
 
 /**
@@ -238,6 +242,41 @@ function racedRewriteCases(open: () => Promise<{ storage: RedisSessionStorage }>
 			expect(["old body", "new body", "read conflict"]).toContain(outcome);
 		});
 	}
+
+	// If this regresses, a read of a session an earlier version wrote last ends without a conflict after another
+	// client changed the session's title meanwhile: a resume shows the title the session had before, and does not
+	// read the session again for the one it has now.
+	const changed = JSON.stringify({ title: "Changed", source: "user", updatedAt: "t3" });
+	for (const { change, raw, close } of [
+		{ change: "replaces", raw: changed, close: false },
+		{ change: "deletes", raw: null, close: false },
+		{ change: "replaces", raw: changed, close: true },
+	]) {
+		const where = close ? ", where its consumer closes it after the second" : "";
+		it(`fails a read of a session an earlier version wrote last when another client ${change} its title between two windows${where}`, async () => {
+			const { storage } = await open();
+			const path = "/s/earlier-titled.jsonl";
+			const body = paddedBody("€");
+			await storage.writeText(path, body);
+			await storage.updateSessionTitle(path, { title: "Read", source: "user", updatedAt: "t2" });
+			await earlier.write(path, body, "1");
+
+			const chunks: Uint8Array[] = [];
+			const error = await (async () => {
+				for await (const chunk of storage.readChunks(path)) {
+					chunks.push(chunk);
+					if (chunks.length === 1) await earlier.setTitle(path, raw);
+					// The title slot and the rest of the first window come first, then the second window.
+					if (close && Buffer.concat(chunks).byteLength > MiB) break;
+				}
+			})().then(
+				() => undefined,
+				(err: unknown) => err,
+			);
+
+			expect(error).toBeInstanceOf(SessionReadConflictError);
+		});
+	}
 }
 
 /**
@@ -267,6 +306,156 @@ async function racedRead(
 	const named = Object.entries(bodies).find(([, body]) => body.equals(read));
 	if (named) return named[0];
 	return Object.values(bodies).some(body => body.subarray(0, read.length).equals(read)) ? "a short body" : "a mix";
+}
+
+/** Two stores over one Redis keyspace, and a way to make the first one's next title write fail before it runs. */
+interface TitleRefusingRedis {
+	readonly storage: RedisSessionStorage;
+	readonly peer: RedisSessionStorage;
+	refuseNextTitleWrite(): void;
+}
+
+/** The case of a title write that fails before it runs, on the stores `open` opens, which `cleanup` releases. */
+function failedTitleWriteCase(open: (cleanup: AsyncDisposableStack) => Promise<TitleRefusingRedis>): void {
+	// If this regresses, a title update the server never stored shows on this store (or its time does) until a
+	// refresh, or a later update after a failed one is lost on another store.
+	it("keeps the durable title and time on this store and another when a title write fails before it runs, and a later one wins", async () => {
+		await using cleanup = new AsyncDisposableStack();
+		const { storage, peer, refuseNextTitleWrite } = await open(cleanup);
+		const path = "/s/failed-title.jsonl";
+		const durable: SessionTitleUpdate = { title: "Durable", source: "auto", updatedAt: "t1" };
+		await storage.writeText(path, `${serializeTitleSlot(durable)}${SESSION_HEADER}`);
+		await peer.refresh();
+		const before = storage.statSync(path).mtimeMs;
+
+		refuseNextTitleWrite();
+		await expect(
+			storage.updateSessionTitle(path, { title: "Lost", source: "user", updatedAt: "t2" }),
+		).rejects.toThrow("title write refused before it ran");
+		const afterFailure = {
+			local: await headsOf(storage, path),
+			peer: await headsOf(peer, path),
+			time: storage.statSync(path).mtimeMs,
+		};
+		const later: SessionTitleUpdate = { title: "Later", source: "user", updatedAt: "t3" };
+		await storage.updateSessionTitle(path, later);
+		expect({
+			afterFailure,
+			afterLater: { local: await headsOf(storage, path), peer: await headsOf(peer, path) },
+		}).toEqual({
+			afterFailure: { local: everywhere(slotLine(durable)), peer: everywhere(slotLine(durable)), time: before },
+			afterLater: { local: everywhere(slotLine(later)), peer: everywhere(slotLine(later)) },
+		});
+	}, 30_000);
+}
+
+/**
+ * The titled-window cases on the store `open` opens: windows, slices, chunked reads and line scans of a renamed
+ * session, and of a renamed one whose stored body is empty, as readText gives them, and windows across a character
+ * the title slot's end splits.
+ */
+function titledReadCases(open: () => Promise<RedisSessionStorage>): void {
+	// If this regresses, a tail, a page, a chunked read or a line scan of a renamed Redis session that starts at,
+	// inside or past its title slot shows other bytes or another size than the session's text, or the old title.
+	it("reads a renamed session's windows, slices, chunks and lines as readText gives them, from inside the title slot or past it", async () => {
+		const storage = await open();
+		const path = "/s/titled-windows.jsonl";
+		// Past 2 MiB of four-byte characters: windows of 1 MiB end inside one.
+		const body = `${serializeTitleSlot({ title: "Old", source: "auto", updatedAt: "t1" })}${SESSION_HEADER}${"😀".repeat(600_000)}\ntail\n`;
+		await storage.writeText(path, body);
+		await storage.updateSessionTitle(path, { title: "New", source: "user", updatedAt: "t2" });
+		const whole = Buffer.from(await storage.readText(path));
+		const offsets = [
+			[0, undefined],
+			[0, 0],
+			[0, 40],
+			[20, 30],
+			[100, 0],
+			[200, 100],
+			[255, 1],
+			[256, undefined],
+			[256, 0],
+			[300, 5],
+			[whole.byteLength, 4],
+		] as const;
+		const windows: unknown[] = [];
+		for (const [offset, maxBytes] of offsets) {
+			windows.push({ offset, maxBytes, read: await storage.readTextFrom(path, offset, maxBytes) });
+		}
+		const chunks: Array<{ from: number; equal: boolean }> = [];
+		for (const from of [0, 10, 255, 256, 300, MiB + 1]) {
+			chunks.push({
+				from,
+				equal: Buffer.concat(await Array.fromAsync(storage.readChunks(path, from))).equals(whole.subarray(from)),
+			});
+		}
+		const lines: string[] = [];
+		await storage.scanLines(path, line => {
+			lines.push(line);
+			return false;
+		});
+
+		await storage.writeText("/s/empty-titled.jsonl", "");
+		const emptyTitle = { title: "Titled but empty", source: "user" as const, updatedAt: "t3" };
+		await storage.updateSessionTitle("/s/empty-titled.jsonl", emptyTitle);
+		const slot = serializeTitleSlot(emptyTitle);
+		expect({
+			windows,
+			headSlice: (await storage.readTextSlices(path, 300, 0))[0],
+			suffix: (await storage.readTextSlices(path, 0, 20))[1],
+			chunks,
+			scanned: lines.join("\n") === whole.toString("utf8"),
+			empty: {
+				text: await storage.readText("/s/empty-titled.jsonl"),
+				head: await storage.readTextFrom("/s/empty-titled.jsonl", 100),
+				past: await storage.readTextFrom("/s/empty-titled.jsonl", 256),
+				slices: await storage.readTextSlices("/s/empty-titled.jsonl", 300, 10),
+				chunks: Buffer.concat(await Array.fromAsync(storage.readChunks("/s/empty-titled.jsonl"))).toString("utf8"),
+			},
+		}).toEqual({
+			windows: offsets.map(([offset, maxBytes]) => ({
+				offset,
+				maxBytes,
+				read: {
+					text: whole.subarray(offset, maxBytes === undefined ? undefined : offset + maxBytes).toString("utf8"),
+					size: whole.byteLength,
+				},
+			})),
+			headSlice: whole.subarray(0, 300).toString("utf8"),
+			suffix: whole.subarray(whole.byteLength - 20).toString("utf8"),
+			chunks: chunks.map(({ from }) => ({ from, equal: true })),
+			scanned: true,
+			empty: {
+				text: slot,
+				head: { text: slot.slice(100), size: 256 },
+				past: { text: "", size: 256 },
+				// The suffix is the stored one.
+				slices: [slot, ""],
+				chunks: slot,
+			},
+		});
+	}, 30_000);
+
+	// If this regresses, a page of a renamed Redis session that starts inside the title slot and ends past a
+	// character the slot's end splits holds fewer stored bytes than it counts, so the next page, read from the stored
+	// offset where it ends, skips some.
+	it("reads a window across a character the title slot's end splits as the slot, then the stored bytes as they are", async () => {
+		const storage = await open();
+		const path = "/s/split-titled.jsonl";
+		// No slot stored: the title's slot ends inside the "é" at bytes 255-256.
+		const body = `${"a".repeat(255)}é${"b".repeat(40)}\n`;
+		const title: SessionTitleUpdate = { title: "New", source: "user", updatedAt: "t2" };
+		await storage.writeText(path, body);
+		await storage.updateSessionTitle(path, title);
+		const slot = Buffer.from(serializeTitleSlot(title));
+		const text = Buffer.concat([slot, Buffer.from(body).subarray(slot.length)]);
+
+		// Two pages that meet past the split character, as a tail reader asks for them.
+		expect([await storage.readTextFrom(path, 250, 10), await storage.readTextFrom(path, 260, 8)]).toEqual([
+			{ text: text.subarray(250, 260).toString("utf8"), size: text.byteLength },
+			{ text: text.subarray(260, 268).toString("utf8"), size: text.byteLength },
+		]);
+	}, 30_000);
 }
 
 describe("RedisSessionStorage", () => {
@@ -490,37 +679,14 @@ describe("RedisSessionStorage", () => {
 		);
 	});
 
-	// If this regresses, a title update the server never stored shows on this store (or its time does) until a
-	// refresh, or a later update after a failed one is lost on another store.
-	it("keeps the durable title and time on this store and another when a title write fails before it runs, and a later one wins", async () => {
-		const storage = await RedisSessionStorage.create({ client: redis });
-		const peer = await RedisSessionStorage.create({ client: redis });
-		const path = "/s/failed-title.jsonl";
-		const durable: SessionTitleUpdate = { title: "Durable", source: "auto", updatedAt: "t1" };
-		await storage.writeText(path, `${serializeTitleSlot(durable)}${SESSION_HEADER}`);
-		await peer.refresh();
-		const before = storage.statSync(path).mtimeMs;
-
-		// The title script's first write; the fake fails it before the script changes anything.
-		redis.failNext("hset", new Error("title write refused before it ran"));
-		await expect(
-			storage.updateSessionTitle(path, { title: "Lost", source: "user", updatedAt: "t2" }),
-		).rejects.toThrow("title write refused before it ran");
-		const afterFailure = {
-			local: await headsOf(storage, path),
-			peer: await headsOf(peer, path),
-			time: storage.statSync(path).mtimeMs,
-		};
-		const later: SessionTitleUpdate = { title: "Later", source: "user", updatedAt: "t3" };
-		await storage.updateSessionTitle(path, later);
-		expect({
-			afterFailure,
-			afterLater: { local: await headsOf(storage, path), peer: await headsOf(peer, path) },
-		}).toEqual({
-			afterFailure: { local: everywhere(slotLine(durable)), peer: everywhere(slotLine(durable)), time: before },
-			afterLater: { local: everywhere(slotLine(later)), peer: everywhere(slotLine(later)) },
-		});
-	}, 30_000);
+	failedTitleWriteCase(async () => ({
+		storage: await RedisSessionStorage.create({ client: redis }),
+		peer: await RedisSessionStorage.create({ client: redis }),
+		refuseNextTitleWrite() {
+			// The title script's first write; the fake fails it before the script changes anything.
+			redis.failNext("hset", new Error("title write refused before it ran"));
+		},
+	}));
 
 	it("custom prefix isolates keyspaces", async () => {
 		const storage = await RedisSessionStorage.create({ client: redis, prefix: "proj-a:" });
@@ -602,7 +768,13 @@ describe("RedisSessionStorage", () => {
 			redis.strings.set(fileKey(path), (redis.strings.get(fileKey(path)) ?? "") + line);
 			redis.hashes.get("omp:sessions:meta")?.set(path, mtimeMs);
 		},
+		async setTitle(path, raw) {
+			if (raw === null) redis.hashes.get("omp:sessions:title")?.delete(path);
+			else redis.hashes.get("omp:sessions:title")?.set(path, raw);
+		},
 	});
+
+	titledReadCases(() => RedisSessionStorage.create({ client: redis }));
 });
 
 /** A client of the Redis a case runs on: what the store uses, and the reads and writes a case makes as another client. */
@@ -809,50 +981,94 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 		});
 	}, 30_000);
 
-	// If this regresses, a full write, a title update or a removal whose meta or title hash key another client
-	// replaced with a string makes its first writes before the script fails on that hash: Redis keeps them, so the
-	// session's body or time changes, or its body goes, while the store's index goes back to what it listed before.
+	// If this regresses, a full write (whole or staged), a title update, a move, a removal or an append whose meta,
+	// title or generation hash key another client replaced with a string makes its first writes before the script
+	// fails on that hash: Redis keeps them, so the session's body, time or title changes, moves or goes, while the
+	// store's index goes back to what it listed before.
 	const wrongTypeCases: ReadonlyArray<{
 		operation: string;
-		hash: "meta" | "title";
-		run: (storage: RedisSessionStorage, path: string) => Promise<void>;
+		/** The hash keys the cases replace with a string, one each: every one the script writes. */
+		hashes: ReadonlyArray<"meta" | "title" | "generation">;
+		run: (storage: RedisSessionStorage, path: string, dst: string) => Promise<void>;
 	}> = [
-		{ operation: "a full write", hash: "meta", run: (storage, path) => storage.writeText(path, bodyOf("rewritten")) },
 		{
 			operation: "a full write",
-			hash: "title",
+			hashes: ["meta", "title", "generation"],
 			run: (storage, path) => storage.writeText(path, bodyOf("rewritten")),
 		},
 		{
+			operation: "a staged full write",
+			hashes: ["meta", "title", "generation"],
+			run: (storage, path) => storage.writeLinesAtomic(path, rewriteLines("rewritten")),
+		},
+		{
 			operation: "a title update",
-			hash: "title",
+			hashes: ["meta", "title", "generation"],
 			run: (storage, path) =>
 				storage.updateSessionTitle(path, { title: "Never stored", source: "user", updatedAt: "t2" }),
 		},
-		{ operation: "a removal", hash: "meta", run: (storage, path) => storage.unlink(path) },
+		{
+			operation: "a move to a free path",
+			hashes: ["meta", "title", "generation"],
+			run: (storage, path, dst) => storage.rename(path, dst),
+		},
+		{
+			operation: "a removal",
+			hashes: ["meta", "title", "generation"],
+			run: (storage, path) => storage.unlink(path),
+		},
+		{
+			// The body exists, so the append writes no title. The store's write gave the session a generation, so
+			// the held token reads the meta hash as well as the generation hash.
+			operation: "an append to a session that holds a generation",
+			hashes: ["meta", "generation"],
+			run: async (storage, path) => {
+				const writer = storage.openWriter(path);
+				try {
+					await writer.append("appended\n");
+				} finally {
+					// Closing reports the append's failure again.
+					await writer.close().catch(() => {});
+				}
+			},
+		},
 	];
-	for (const { operation, hash, run } of wrongTypeCases) {
-		const other = hash === "meta" ? "title" : "meta";
-		it(`fails ${operation} whose ${hash} hash key holds a string before it changes anything`, async () => {
-			await using cleanup = new AsyncDisposableStack();
-			const { client, prefix } = open(cleanup);
-			const storage = await RedisSessionStorage.create({ client, prefix });
-			const path = "/s/unchanged.jsonl";
-			await storage.writeText(path, bodyOf("stored"));
-			await client.hset(`${prefix}title`, path, JSON.stringify({ title: "Kept", source: "user", updatedAt: "t1" }));
-			const kept = { ...(await client.hgetall(`${prefix}${other}`)) };
-			const stat = storage.statSync(path);
-			// Another client replaces the hash, and the fields it held, with a string.
-			await client.set(`${prefix}${hash}`, "not a hash");
+	for (const { operation, hashes, run } of wrongTypeCases) {
+		for (const hash of hashes) {
+			it(`fails ${operation} whose ${hash} hash key holds a string before it changes anything`, async () => {
+				await using cleanup = new AsyncDisposableStack();
+				const { client, prefix } = open(cleanup);
+				const storage = await RedisSessionStorage.create({ client, prefix });
+				const path = "/s/unchanged.jsonl";
+				const dst = "/s/moved.jsonl";
+				await storage.writeText(path, bodyOf("stored"));
+				await client.hset(
+					`${prefix}title`,
+					path,
+					JSON.stringify({ title: "Kept", source: "user", updatedAt: "t1" }),
+				);
+				// Another client replaces the hash, and the fields it held, with a string.
+				await client.set(`${prefix}${hash}`, "not a hash");
+				// Both bodies, every hash key the script writes (the string as it is) and the store's index of both paths.
+				const held = async (): Promise<Record<string, unknown>> => {
+					const keys: Record<string, unknown> = {
+						bodies: [await client.get(`${prefix}file:${path}`), await client.get(`${prefix}file:${dst}`)],
+						index: [storage.statSync(path), storage.existsSync(dst)],
+					};
+					for (const name of ["meta", "title", "generation"]) {
+						keys[name] =
+							name === hash
+								? await client.get(`${prefix}${name}`)
+								: { ...(await client.hgetall(`${prefix}${name}`)) };
+					}
+					return keys;
+				};
+				const before = await held();
 
-			await expect(run(storage, path)).rejects.toThrow(/WRONGTYPE/);
-			expect({
-				body: await client.get(`${prefix}file:${path}`),
-				[hash]: await client.get(`${prefix}${hash}`),
-				[other]: { ...(await client.hgetall(`${prefix}${other}`)) },
-				index: storage.statSync(path),
-			}).toEqual({ body: bodyOf("stored"), [hash]: "not a hash", [other]: kept, index: stat });
-		}, 30_000);
+				await expect(run(storage, path, dst)).rejects.toThrow(/WRONGTYPE/);
+				expect(await held()).toEqual(before);
+			}, 30_000);
+		}
 	}
 
 	it("deleteSessionWithArtifacts removes a child key another client set after the refresh", async () => {
@@ -1262,6 +1478,27 @@ describe("RedisSessionStorage titles, moves and removals (fake)", () => {
 describe.skipIf(!REDIS_URL)("RedisSessionStorage titles, moves and removals (Redis server)", () => {
 	scriptCases(cleanup => serverRedis(REDIS_URL ?? "", cleanup));
 
+	failedTitleWriteCase(async cleanup => {
+		const { client, prefix, connect } = serverRedis(REDIS_URL ?? "", cleanup);
+		let refuse = false;
+		const send = client.send.bind(client);
+		// A server has no hook that fails the script's first write, so the client refuses to send the script.
+		client.send = (command, args) => {
+			if (refuse && command === "EVAL" && String(args[0]).startsWith("-- OMP_UPDATE_TITLE")) {
+				refuse = false;
+				return Promise.reject(new Error("title write refused before it ran"));
+			}
+			return send(command, args);
+		};
+		return {
+			storage: await RedisSessionStorage.create({ client, prefix }),
+			peer: await RedisSessionStorage.create({ client: connect(), prefix }),
+			refuseNextTitleWrite() {
+				refuse = true;
+			},
+		};
+	});
+
 	it("lists a parked worker whose init lies past its first MiB without reading its transcript whole", async () => {
 		await using cleanup = new AsyncDisposableStack();
 		const { client, prefix } = serverRedis(REDIS_URL ?? "", cleanup);
@@ -1517,7 +1754,13 @@ describe.skipIf(!REDIS_URL)("RedisSessionStorage titles, moves and removals (Red
 					line,
 					mtimeMs,
 				),
+			setTitle: async (path, raw) => {
+				const key = `${server.prefix}title`;
+				await server.connect().send(raw === null ? "HDEL" : "HSET", raw === null ? [key, path] : [key, path, raw]);
+			},
 		});
+
+		titledReadCases(async () => (await open()).storage);
 
 		// If this regresses, a reader that stops early (a header probe, the Agent Hub roster) keeps
 		// the head of one body and the next window of another without a word.

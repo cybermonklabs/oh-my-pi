@@ -257,18 +257,12 @@ export function createFakeRedis(): FakeRedis {
 			return [1, staged];
 		},
 		"-- OMP_APPEND": ([fileKey, metaKey, titleKey, generationKey], [line, path, mtimeMs, fresh]) => {
+			// As the script, before its first write: a hash of another type it reads fails it with nothing changed.
+			const token = heldToken(metaKey, generationKey, path) ?? fresh;
 			const writes: FakeWrite[] = [];
 			if (!strings.has(fileKey)) writes.push(["hdel", () => deleteField(titleKey, path)]);
-			// The script reads the held token after its APPEND and before it sets the new mtime.
-			let token = fresh;
 			writes.push(
-				[
-					"append",
-					() => {
-						strings.set(fileKey, (strings.get(fileKey) ?? "") + line);
-						token = heldToken(metaKey, generationKey, path) ?? fresh;
-					},
-				],
+				["append", () => strings.set(fileKey, (strings.get(fileKey) ?? "") + line)],
 				["hset", () => setField(metaKey, path, mtimeMs)],
 				["hset", () => setField(generationKey, path, `${token} ${mtimeMs}`)],
 			);
@@ -349,10 +343,16 @@ export function createFakeRedis(): FakeRedis {
 			const digest = generation === UNVERSIONED ? new Bun.CryptoHasher("sha1").update(window).digest("hex") : "";
 			return [bytes.length, generation, window.length, digest, window.toString("utf-8"), from - start, title];
 		},
-		/** 1 when the key holds, from byte `first` on, each window given as its byte length and SHA-1; else 0. */
-		"-- OMP_CHECK_WINDOWS": ([fileKey], [first, ...windows]) => {
+		/**
+		 * 1 when the title hash holds for `path` the title metadata the first window read (`titled` "1" and `title`)
+		 * or none (`titled` "0"), and the key holds, from byte `first` on, each window given as its byte length and
+		 * SHA-1; else 0.
+		 */
+		"-- OMP_CHECK_WINDOWS": ([fileKey, titleKey], [path, titled, title, first, ...windows]) => {
 			const bytes = bytesOf(fileKey);
 			if (!bytes) return 0;
+			const held = readField(titleKey, path);
+			if ((held !== null) !== (titled === "1") || (held !== null && held !== title)) return 0;
 			let at = Number(first);
 			for (let i = 0; i < windows.length; i += 2) {
 				const window = bytes.subarray(at, at + Number(windows[i]));
