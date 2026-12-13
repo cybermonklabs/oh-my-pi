@@ -7957,13 +7957,16 @@ pub fn remove_escapes(pattern: &str) -> String {
 /// pattern it searches a character at a time (`sed 's/[a-z]*/-/g'` on `éa`
 /// prints `-é-`). An atom repeated zero times it drops before it decides.
 ///
-/// An alternation and a repeated group keep a whole-character step, even
-/// where glibc searches them a byte at a time: there the engines' first
-/// match can differ from GNU's longest, and a step of one byte after it would
-/// count matches GNU never reaches (`sed 's/x*\|a/-/4'` on `éa` changes
-/// nothing). So does a back-reference, for the same reason
-/// (`sed -E 's/a?(a*)\1/-/3'` on `aaé` writes `aaé-`): such a pattern runs on
-/// the fancy engine, which steps a whole character, and never comes here.
+/// An alternation and a repeated group are searched as their atoms are: GNU
+/// matches an alternative at a continuation byte too (`sed 's/\xC3\|\xA9//g'`
+/// on `é` writes an empty line), and the byte regex already takes the longest
+/// match at each start (see [`Longest`]).
+///
+/// A back-reference keeps a whole-character step, even where glibc searches
+/// it a byte at a time: such a pattern runs on the fancy engine, which has no
+/// [`Longest`], so its first match can be shorter than GNU's longest and a
+/// step of one byte after it would count matches GNU never reaches
+/// (`sed -E 's/a?(a*)\1/-/3'` on `aaé` writes `aaé-`); it never comes here.
 /// So does a pattern with a character outside ASCII, which the engines read
 /// as one character where GNU in the C locale reads its bytes, so that a
 /// quantifier repeats only the last one (`é\{0\}` is the byte `\303` there);
@@ -7973,7 +7976,7 @@ pub fn remove_escapes(pattern: &str) -> String {
 /// pattern of groups nested 100,000 deep does not overflow the stack.
 pub(crate) fn searched_by_byte(pattern: &str, byte_markers: Option<u32>) -> bool {
 	let is_marker = |c: char| byte_markers.is_some_and(|base| (base..base + 0x80).contains(&u32::from(c)));
-	if has_alternation(pattern) || !pattern.chars().all(|c| c.is_ascii() || is_marker(c)) {
+	if !pattern.chars().all(|c| c.is_ascii() || is_marker(c)) {
 		return false;
 	}
 	let mut chars = pattern.chars().peekable();
@@ -7989,10 +7992,8 @@ pub(crate) fn searched_by_byte(pattern: &str, byte_markers: Option<u32>) -> bool
 				let Some((outer_by_byte, icase)) = outer.pop() else {
 					return by_byte;
 				};
-				// A group with its own repetition keeps the whole-character step;
-				// one repeated zero times is dropped below, as glibc drops it.
-				let repeated = matches!(chars.peek(), Some('*' | '+' | '?' | '{'));
-				let group = by_byte && !icase && !repeated;
+				// A group repeated zero times is dropped below, as glibc drops it.
+				let group = by_byte && !icase;
 				by_byte = outer_by_byte;
 				group
 			},
@@ -8018,26 +8019,6 @@ pub(crate) fn searched_by_byte(pattern: &str, byte_markers: Option<u32>) -> bool
 		};
 		by_byte &= atom || zero_count_follows(&chars);
 	}
-}
-
-/// Whether `pattern`, in the engine's syntax, has an alternation: a `|` that is
-/// neither escaped nor in a bracket expression, where it is a pipe
-/// (`sed 's/[|]*/-/g'` on `é` prints `-\303-\251-`).
-fn has_alternation(pattern: &str) -> bool {
-	let mut chars = pattern.chars().peekable();
-	while let Some(c) = chars.next() {
-		match c {
-			'|' => return true,
-			'\\' => {
-				chars.next();
-			},
-			'[' => {
-				plain_bracket(&mut chars);
-			},
-			_ => {},
-		}
-	}
-	false
 }
 
 /// Whether the bracket expression whose `[` is already read lists ASCII
@@ -8122,14 +8103,21 @@ pub struct Longest {
 
 impl Longest {
 	/// The engine of `pattern`, spelled for `regex::bytes`, or `None` where
-	/// it cannot be built.
+	/// it cannot be built. The lazy DFA of a pattern too large for its default
+	/// cache gets the smallest cache that holds it, so that a byte step finds
+	/// the longest match of a large pattern too.
 	fn new(pattern: &str) -> Option<Box<Self>> {
 		let syntax = syntax::Config::new().utf8(false).nest_limit(NEST_LIMIT);
 		let nfa = thompson::Config::new().utf8(false);
 		let dfa = DFA::builder()
 			.syntax(syntax)
 			.thompson(nfa.clone())
-			.configure(DFA::config().match_kind(MatchKind::All).unicode_word_boundary(true))
+			.configure(
+				DFA::config()
+					.match_kind(MatchKind::All)
+					.unicode_word_boundary(true)
+					.skip_cache_capacity_check(true),
+			)
 			.build(pattern)
 			.ok()?;
 		let pike = PikeVM::builder()
@@ -11831,6 +11819,19 @@ mod tests {
 			.expect("test args parse")
 	}
 
+	/// Runs `sed args` in `dir` on `stdin` under `LC_ALL=locale`.
+	fn run(locale: &str, args: &[&str], stdin: &[u8], dir: &std::path::Path) -> (i32, Vec<u8>, String) {
+		let (mut host, capture) = Host::for_test("sed", stdin.to_vec(), dir);
+		host.set_test_var("LC_ALL", locale);
+		for var in ["LOCPATH", "PATH_LOCALE", "LOCALE_ARCHIVE", "GCONV_PATH"] {
+			if let Ok(value) = std::env::var(var) {
+				host.set_test_var(var, &value);
+			}
+		}
+		let status = Sed { matches: test_matches(args) }.run(&mut host);
+		(status, capture.stdout(), capture.err())
+	}
+
 	#[test]
 	fn test_defaults() {
 		let matches = test_matches(&[]);
@@ -12543,14 +12544,16 @@ mod tests {
 			(&["s/[a-z]*/-/g"], "éa\n", "-é-\n".as_bytes()),
 			(&["s/x*/-/Ig"], "éa\n", "-é-a-\n".as_bytes()),
 			(&[r"s/^\(x\)*\1*/-/g"], "é\n", "-é\n".as_bytes()),
-			// An alternation, a repeated group or a back-reference steps a whole
-			// character: there the engines' first match can differ from GNU's
-			// longest, and a step of one byte would count a match GNU never
-			// reaches.
+			// An alternation and a repeated group are searched a byte at a time,
+			// and the byte regex takes the longest match at each start, so these
+			// reach no fourth match, as in GNU.
 			(&[r"s/x*\|a/-/4;t;s/^/no:/"], "éa\n", "no:éa\n".as_bytes()),
 			(&["-E", "s/a*|b/-/4"], "éb\n", "éb\n".as_bytes()),
 			(&[r"s/ab\|abc\|x*/-/4;t;s/^/no:/"], "éabc\n", "no:éabc\n".as_bytes()),
 			(&[r"s/\(a*\)\(ab\)\{0,1\}/-/4;t;s/^/no:/"], "éaab\n", "no:éaab\n".as_bytes()),
+			// A back-reference steps a whole character: the fancy engine's first
+			// match can be shorter than GNU's longest, and a step of one byte
+			// would count a match GNU never reaches.
 			(&[r"s/\(\)\(x*\|a\)\1/-/4;t;s/^/no:/"], "éa\n", "no:éa\n".as_bytes()),
 		] {
 			let (code, capture) = crate::host::run_util::<Sed>(args, stdin, "/");
@@ -12559,11 +12562,10 @@ mod tests {
 			assert_eq!(capture.err(), "", "{args:?}");
 		}
 		// GNU's output in the locale given: a back-reference steps a whole
-		// character; a `|` in a bracket expression, or BRE's `|`, is a pipe, not
-		// an alternation; a byte a numeric escape names is a byte, searched a
-		// byte at a time; and a character outside ASCII steps a whole character
-		// (in the C locale GNU reads `é` as two bytes, so `é\{0\}` matches
-		// `\303` alone).
+		// character; a `|` in a bracket expression, or BRE's `|`, is a pipe; a
+		// byte a numeric escape names is a byte, searched a byte at a time; and
+		// a character outside ASCII steps a whole character (in the C locale GNU
+		// reads `é` as two bytes, so `é\{0\}` matches `\303` alone).
 		let copied: Vec<(&str, String)> = ["LOCPATH", "PATH_LOCALE", "LOCALE_ARCHIVE", "GCONV_PATH"]
 			.into_iter()
 			.filter_map(|var| std::env::var(var).ok().map(|value| (var, value)))
@@ -12584,6 +12586,51 @@ mod tests {
 			assert_eq!(status, 0, "{locale} {args:?}: {}", capture.err());
 			assert_eq!(capture.stdout(), expected, "{locale} {args:?}");
 		}
+	}
+
+	#[test]
+	fn an_alternation_is_searched_a_byte_at_a_time() {
+		// GNU sed 4.9 searches an alternation of ASCII and byte escapes a byte at
+		// a time in C.UTF-8, as it does a pattern without one: an alternative
+		// matches at a continuation byte, and an empty one inside a character.
+		// The third pattern is too large for the default cache of the lazy DFA
+		// that finds the longest match; GNU finds no fourth match in it, as in
+		// `s/x*\|a/-/4`. Each expectation is GNU's output.
+		let rows: [(&str, &[u8], &[u8]); 3] = [
+			(r"s/\</W/g;s/\xC3\|\xA9//g;s/./Z/g", "é\n".as_bytes(), b"Z\n"),
+			(r"s/a\|a\{0\}/-/2", b"\xc3\xa9\xa9\n", b"\xc3-\xa9\xa9\n"),
+			(r"s/x*\|a\|b\{27000\}c\{27000\}d\{27000\}/-/4", "éa\n".as_bytes(), "éa\n".as_bytes()),
+		];
+		let mut wrong = Vec::new();
+		for (script, stdin, expected) in rows {
+			let ran = run("C.UTF-8", &[script], stdin, std::path::Path::new("/"));
+			if ran != (0, expected.to_vec(), String::new()) {
+				wrong.push(format!("{script:.60}: {ran:?}"));
+			}
+		}
+		assert!(wrong.is_empty(), "GNU's answer differs:\n{}", wrong.join("\n"));
+	}
+
+	#[test]
+	fn a_repeated_group_is_searched_a_byte_at_a_time() {
+		// GNU sed 4.9 searches a repeated group of ASCII and byte escapes a byte
+		// at a time in C.UTF-8, and counts only the longest match at each start:
+		// an empty match falls inside `é`, and a group matches at its
+		// continuation byte. Each expectation is GNU's output.
+		let rows: [(&[&str], &[u8], &[u8]); 4] = [
+			(&[r"s/\(a*\)\(ab\)\{0,1\}/-/3"], "éaab\n".as_bytes(), "é-\n".as_bytes()),
+			(&["-E", "s/(a|b)?|x/-/g"], "éa\n".as_bytes(), b"-\xc3-\xa9-\n"),
+			(&[r"s/\(.x\)*/-/g"], "éa\n".as_bytes(), b"-\xc3-\xa9-a-\n"),
+			(&[r"s/\(\xA9\)\+/-/g"], "é\n".as_bytes(), b"\xc3-\n"),
+		];
+		let mut wrong = Vec::new();
+		for (args, stdin, expected) in rows {
+			let ran = run("C.UTF-8", args, stdin, std::path::Path::new("/"));
+			if ran != (0, expected.to_vec(), String::new()) {
+				wrong.push(format!("{args:?}: {ran:?}"));
+			}
+		}
+		assert!(wrong.is_empty(), "GNU's answer differs:\n{}", wrong.join("\n"));
 	}
 
 	#[test]
@@ -13330,19 +13377,6 @@ mod tests {
 
 	#[test]
 	fn y_reads_its_strings_and_escapes_as_gnu() {
-		/// Runs `sed args` in `dir` on `stdin` under `LC_ALL=locale`.
-		fn run(locale: &str, args: &[&str], stdin: &[u8], dir: &std::path::Path) -> (i32, Vec<u8>, String) {
-			let (mut host, capture) = Host::for_test("sed", stdin.to_vec(), dir);
-			host.set_test_var("LC_ALL", locale);
-			for var in ["LOCPATH", "PATH_LOCALE", "LOCALE_ARCHIVE", "GCONV_PATH"] {
-				if let Ok(value) = std::env::var(var) {
-					host.set_test_var(var, &value);
-				}
-			}
-			let status = Sed { matches: test_matches(args) }.run(&mut host);
-			(status, capture.stdout(), capture.err())
-		}
-
 		// GNU sed 4.9's stdout. In a UTF-8 locale `y` reads characters, and a
 		// byte that starts none as one, and the first target of a character
 		// holds; in the C locale it reads bytes. `\xHH` and `\dNNN` are bytes,

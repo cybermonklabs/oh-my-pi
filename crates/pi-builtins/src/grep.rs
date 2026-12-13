@@ -1020,21 +1020,53 @@ const BACKREF_GROUP: &str = "backref";
 /// back-reference, never as the byte; the byte is there because the syntax
 /// tree repeats an empty group at most once, so that `\1\{2\}` would read as
 /// `\1`.
-fn name_back_references(pattern: &str) -> String {
+///
+/// The returned map gives each original capture's index in the written
+/// pattern, counting each injected capture even where `{0}` removes it.
+/// Escaped characters, bracket members and `(?...)` groups do not capture.
+/// A bracket expression ends where the `regex` crate ends it: a `]` first in
+/// it, also after its `^`, is a member ([`bracket_end`]). Inside it, a
+/// `\1`-`\9`, which only a bracket expression copied as written holds
+/// ([`bre::OpenBracket::Kept`]), is a backslash and a digit, as GNU grep
+/// reads it, and never a group.
+fn name_back_references(pattern: &str) -> (String, Vec<usize>) {
 	use std::fmt::Write as _;
 
 	let mut written = String::with_capacity(pattern.len() + 24);
-	let mut chars = pattern.chars();
+	let mut chars = pattern.chars().peekable();
 	let mut count = 0;
+	let mut capture = 0;
+	let mut brackets = 0;
+	let mut groups = Vec::new();
 	while let Some(c) = chars.next() {
 		if c != '\\' {
+			match c {
+				'[' => {
+					brackets += 1;
+					written.push(c);
+					written.extend(chars.next_if_eq(&'^'));
+					written.extend(chars.next_if_eq(&']'));
+					continue;
+				},
+				']' if brackets > 0 => brackets -= 1,
+				'(' if brackets == 0 && chars.peek() != Some(&'?') => {
+					capture += 1;
+					groups.push(capture);
+				},
+				_ => {},
+			}
 			written.push(c);
 			continue;
 		}
 		match chars.next() {
+			Some(digit @ '1'..='9') if brackets > 0 => {
+				written.push_str(r"\\");
+				written.push(digit);
+			},
 			Some(digit @ '1'..='9') => {
 				let _ = write!(written, r"(?P<{BACKREF_GROUP}{digit}_{count}>\x00)");
 				count += 1;
+				capture += 1;
 			},
 			Some(next) => {
 				written.push(c);
@@ -1043,7 +1075,7 @@ fn name_back_references(pattern: &str) -> String {
 			None => written.push(c),
 		}
 	}
-	written
+	(written, groups)
 }
 
 /// The group number a group named by [`name_back_references`] refers to.
@@ -2821,6 +2853,7 @@ impl Backrefs {
 	/// `-i`, with the automaton's own case folding where `fold`.
 	fn new(
 		patterns: &[String],
+		groups: &[Vec<usize>],
 		word: bool,
 		line: bool,
 		ignore_case: bool,
@@ -2885,14 +2918,14 @@ impl Backrefs {
 		let info = nfa.group_info();
 		let mut targets = vec![None; info.slot_len()];
 		for pid in nfa.patterns() {
-			// The pattern's own groups, by number.
-			let mut groups = Vec::new();
+			// The automaton leaves a back-reference's group that `{0}` repeats
+			// with no name, like an original group, so `groups`
+			// ([`name_back_references`]) tells the two apart.
 			for (index, name) in info.pattern_names(pid).enumerate().skip(1) {
 				let Some(number) = name.and_then(back_reference_number) else {
-					groups.push(index);
 					continue;
 				};
-				let target = number.checked_sub(1).and_then(|number| groups.get(number));
+				let target = number.checked_sub(1).and_then(|number| groups[pid.as_usize()].get(number));
 				match (info.slot(pid, index), target.and_then(|&group| info.slot(pid, group))) {
 					(Some(slot), Some(target)) => targets[slot] = Some(target),
 					_ => return Err(bre::BreError::InvalidBackReference.message().to_owned()),
@@ -3408,10 +3441,11 @@ fn holds_word_assertion(pattern: &str) -> bool {
 /// does with Unicode on where `unicode` (see [`for_locale`]). `Backrefs`
 /// finds the longest match at a start itself.
 ///
-/// In C under `-i`, a back-reference beside a bracket expression gives the
-/// whole search the byte-locale range reading, including its plain siblings.
-/// The mandatory gate is their union, tested on the whole line, not
-/// separately at each match's offset.
+/// In C under `-i`, where a back-reference is beside a range that reads
+/// otherwise in a byte locale, the whole search, plain siblings included,
+/// takes the byte-locale range reading and a mandatory gate: their union,
+/// tested on the whole line, not separately at each match's offset. Without
+/// such a range, plain siblings keep the `regex` crate's search.
 fn split_back_references<'t, P: AsRef<str>>(
 	translated: Vec<P>,
 	texts: &'t [String],
@@ -3423,26 +3457,41 @@ fn split_back_references<'t, P: AsRef<str>>(
 	unicode: bool,
 	c_locale: bool,
 ) -> Result<(Vec<P>, Vec<&'t str>, Option<Backrefs>), String> {
-	let c_ranges = c_locale
+	let reads_ranges = c_locale
 		&& ignore_case
 		&& translated.iter().any(|pattern| has_backreference(pattern.as_ref()))
 		&& translated.iter().any(|pattern| pattern.as_ref().contains('['));
+	// Read each pattern once; only a gate sends plain siblings to `Backrefs`.
+	let mut readings: Vec<(Option<String>, Option<String>)> = if reads_ranges {
+		translated
+			.iter()
+			.map(|pattern| match bre::case_as_glibc_bytes(pattern.as_ref().into()) {
+				(std::borrow::Cow::Owned(read), gate) => (Some(read), gate),
+				(std::borrow::Cow::Borrowed(_), gate) => (None, gate),
+			})
+			.collect()
+	} else {
+		Vec::new()
+	};
+	let c_ranges = readings.iter().any(|(_, gate)| gate.is_some());
 	let plain_capacity = if c_ranges { 0 } else { translated.len() };
 	let mut plain = Vec::with_capacity(plain_capacity);
 	let mut plain_texts = Vec::with_capacity(plain_capacity);
 	let mut written = Vec::new();
+	let mut groups = Vec::new();
 	let mut gates = Vec::new();
-	for (pattern, text) in translated.into_iter().zip(texts) {
+	for (index, (pattern, text)) in translated.into_iter().zip(texts).enumerate() {
 		if c_ranges || has_backreference(pattern.as_ref()) {
-			let (read, gate) = if c_ranges {
-				bre::case_as_glibc_bytes(pattern.as_ref().into())
-			} else {
-				(pattern.as_ref().into(), None)
-			};
+			let (read, gate) = readings
+				.get_mut(index)
+				.map(std::mem::take)
+				.unwrap_or_default();
+			let read = read.as_deref().unwrap_or(pattern.as_ref());
 			gates.push(gate);
 			// Named before the letter classes are written: those hold bracket
 			// expressions of the regex crate's own, which bracket_end does not read.
-			let named = name_back_references(&read);
+			let (named, captures) = name_back_references(read);
+			groups.push(captures);
 			let classes = match letters {
 				Some(glibc) => letters_in_locale(named.into(), glibc, ignore_case),
 				None => named.into(),
@@ -3457,8 +3506,8 @@ fn split_back_references<'t, P: AsRef<str>>(
 		None
 	} else {
 		let fold = ignore_case && stand_ins.is_none();
-		let range_gates = gates.iter().any(Option::is_some).then_some(&gates[..]);
-		Some(Backrefs::new(&written, word, cli.line_regexp, ignore_case, fold, unicode, range_gates)?)
+		let range_gates = c_ranges.then_some(&gates[..]);
+		Some(Backrefs::new(&written, &groups, word, cli.line_regexp, ignore_case, fold, unicode, range_gates)?)
 	};
 	Ok((plain, plain_texts, backrefs))
 }
@@ -3697,13 +3746,11 @@ fn build_matcher(
 	// stand-in for a pattern byte that is not UTF-8 is no such end.
 	let real_ranges_refused = c_utf8 && texts.iter().any(|text| bre::has_raw_backreference(text));
 	let check_brackets = |pattern: &str, stand_ins: Option<&StandIns>| {
-		if real_ranges_refused {
-			bre::check_brackets_with_ranges(pattern, ignore_case, !unicode, |c| {
-				!c.is_ascii() && stand_ins.and_then(|stand_ins| stand_ins.byte(c)).is_none()
-			})
-		} else {
-			bre::check_brackets(pattern, ignore_case, !unicode)
-		}
+		bre::check_brackets(pattern, ignore_case, !unicode, |c| {
+			real_ranges_refused
+				&& !c.is_ascii()
+				&& stand_ins.and_then(|stand_ins| stand_ins.byte(c)).is_none()
+		})
 	};
 	if mode == MatchMode::Default {
 		// BRE is a distinct dialect, not ERE with different escaping: `\+` is
@@ -9393,6 +9440,68 @@ mod tests {
 		}
 	}
 
+	/// A group that `{0}` or `{0,0}` repeats keeps its number, also a
+	/// back-reference and a group that holds one, as GNU grep 3.11 reads a
+	/// BRE and an ERE in C and in C.UTF-8: `\3` of `(a)\1{0}(b)(c)\3` names
+	/// `(c)`, so it matches `abcc` and not `abcb`. The same patterns with
+	/// `{1}` or `*` are controls, and a bracket expression's `[`, `]`, `(`,
+	/// `)` and class name number no group. Failure mode: the automaton holds
+	/// a group that `{0}` repeats as one with no name, which was counted as
+	/// one of the pattern's own, so a later back-reference named the group
+	/// before its own: `(a)\1{0}(b)(c)\3` matched `abcb` and not `abcc`.
+	/// Each expectation is GNU grep 3.11's.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn zero_repeats_do_not_shift_back_reference_targets() {
+		// The BRE, the same ERE, a line, and whether GNU selects it.
+		let rows = [
+			(r"\(a\)\1\{0\}\(b\)\2", r"(a)\1{0}(b)\2", "abb\n", true),
+			(r"\(a\)\1\{0\}\(b\)\(c\)\3", r"(a)\1{0}(b)(c)\3", "abcc\n", true),
+			(r"\(a\)\1\{0\}\(b\)\(c\)\3", r"(a)\1{0}(b)(c)\3", "abcb\n", false),
+			(r"\(a\)\1\{0,0\}\(b\)\2", r"(a)\1{0,0}(b)\2", "abb\n", true),
+			(r"\(a\)\1\{0,0\}\(b\)\(c\)\3", r"(a)\1{0,0}(b)(c)\3", "abcc\n", true),
+			(r"\(a\)\1\{0,0\}\(b\)\(c\)\3", r"(a)\1{0,0}(b)(c)\3", "abcb\n", false),
+			(r"\(a\)\(b\1\)\{0\}\(c\)\3", r"(a)(b\1){0}(c)\3", "acc\n", true),
+			(r"\(a\)\(b\1\)\{0\}\(c\)\(d\)\4", r"(a)(b\1){0}(c)(d)\4", "acdd\n", true),
+			(r"\(a\)\(b\1\)\{0\}\(c\)\(d\)\4", r"(a)(b\1){0}(c)(d)\4", "acdc\n", false),
+			(r"\(a\)\(b\1\)\{0,0\}\(c\)\3", r"(a)(b\1){0,0}(c)\3", "acc\n", true),
+			(r"\(a\)\(b\1\)\{0,0\}\(c\)\(d\)\4", r"(a)(b\1){0,0}(c)(d)\4", "acdd\n", true),
+			(r"\(a\)\(b\1\)\{0,0\}\(c\)\(d\)\4", r"(a)(b\1){0,0}(c)(d)\4", "acdc\n", false),
+			(r"\(a\)\1\{1\}\(b\)\(c\)\3", r"(a)\1{1}(b)(c)\3", "aabcc\n", true),
+			(r"\(a\)\1\{1\}\(b\)\(c\)\3", r"(a)\1{1}(b)(c)\3", "aabcb\n", false),
+			(r"\(a\)\1*\(b\)\(c\)\3", r"(a)\1*(b)(c)\3", "abcc\n", true),
+			(r"\(a\)\1*\(b\)\(c\)\3", r"(a)\1*(b)(c)\3", "abcb\n", false),
+			(r"\(a\)\(b\1\)\{1\}\(c\)\(d\)\4", r"(a)(b\1){1}(c)(d)\4", "abacdd\n", true),
+			(r"\(a\)\(b\1\)\{1\}\(c\)\(d\)\4", r"(a)(b\1){1}(c)(d)\4", "abacdc\n", false),
+			(r"\(a\)\(b\1\)*\(c\)\(d\)\4", r"(a)(b\1)*(c)(d)\4", "acdd\n", true),
+			(r"\(a\)\(b\1\)*\(c\)\(d\)\4", r"(a)(b\1)*(c)(d)\4", "acdc\n", false),
+			// Bracket expressions before the groups.
+			(r"[[]\(a\)\1\(b\)\2", r"[[](a)\1(b)\2", "[aabb\n", true),
+			(r"[[]\(a\)\1\{0\}\(b\)\2", r"[[](a)\1{0}(b)\2", "[abb\n", true),
+			(r"[]()]\(a\)\1", r"[]()](a)\1", "]aa\n", true),
+			(r"[()]\(a\)\1", r"[()](a)\1", "(aa\n", true),
+			(r"[[:alpha:]]\(a\)\1", r"[[:alpha:]](a)\1", "baa\n", true),
+			(r"\[\(a\)\1\(b\)\2", r"\[(a)\1(b)\2", "[aabb\n", true),
+		];
+		let mut wrong = Vec::new();
+		for locale in ["C", "C.UTF-8"] {
+			for (bre, ere, line, selected) in rows {
+				for (option, pattern) in [("-c", bre), ("-Ec", ere)] {
+					let args = [option.as_bytes(), pattern.as_bytes()];
+					let (code, out, err) = run_bytes(&args, line.as_bytes(), locale).await;
+					let (want_code, want_out) = if selected { (0, &b"1\n"[..]) } else { (1, &b"0\n"[..]) };
+					if (code, out.as_slice(), err.as_str()) != (want_code, want_out, "") {
+						wrong.push(format!(
+							"LC_ALL={locale} grep {option} {pattern:?} on {line:?}: {code}, {:?}, {err:?}",
+							out.escape_ascii().to_string()
+						));
+					}
+				}
+			}
+		}
+		assert!(wrong.is_empty(), "{} wrong answers:\n{}", wrong.len(), wrong.join("\n"));
+	}
+
 	/// In a pattern list where some patterns hold a back-reference and some
 	/// do not, `-o` prints at each place the match that starts first, of
 	/// either kind, and the longer one where both start at the same place,
@@ -9813,10 +9922,10 @@ mod tests {
 		let limit = format!("({TRANSLATED_NEST_LIMIT})");
 		let refused = ByteWords::new(&[deep(r"(?-u:\xC3)(?-u:\b{start-half})")], false, false).err();
 		assert!(refused.as_ref().is_some_and(|error| error.contains(&limit)), "{refused:?}");
-		let refused = Backrefs::new(&[deep("a")], false, false, false, false, true, None).err();
+		let refused = Backrefs::new(&[deep("a")], &[Vec::new()], false, false, false, false, true, None).err();
 		assert!(refused.as_ref().is_some_and(|error| error.contains(&limit)), "{refused:?}");
 		let gates = [Some(deep("a"))];
-		let refused = Backrefs::new(&["a".to_owned()], false, false, false, false, true, Some(&gates)).err();
+		let refused = Backrefs::new(&["a".to_owned()], &[Vec::new()], false, false, false, false, true, Some(&gates)).err();
 		assert!(refused.as_ref().is_some_and(|error| error.contains(&limit)), "mandatory gate: {refused:?}");
 	}
 

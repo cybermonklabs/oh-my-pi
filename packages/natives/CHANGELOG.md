@@ -4,6 +4,10 @@
 
 ### Fixed
 
+- Fixed the shell's built-in `grep -i` giving incorrect bracket-range matches beside back-references in the C locale. In C.UTF-8, a non-ASCII range beside a back-reference now reports `Invalid collation character`, with or without `-i`.
+- Fixed the shell's built-in `grep` using the wrong capture for a back-reference after a group or back-reference repeated zero times.
+- Fixed the shell's built-in `grep -E` reading `\1`–`\9` inside a bracket expression as something other than a backslash and a digit in multibyte locales that are not UTF-8 (Shift JIS, BIG5, GB18030) and in non-UTF-8 locales that are not installed.
+- Fixed the shell's built-in `sed` missing byte-oriented alternatives and repeated groups inside a UTF-8 character.
 - On Linux, external shell commands and the programs that shell utilities start (`rsync`'s remote shell and `RSYNC_CONNECT_PROG`, `sort --compress-program`, `rg -z`'s decompressors, `sed`'s `s///e`, the locale query of locale-aware utilities) are preferred over the host when the kernel selects individual processes to kill for lack of memory.
 - Fixed embedded-shell `xargs` and `find -exec ... {} +` failing with "Argument list too long" where the system takes fewer argument bytes than they counted on (GKE Sandbox, whose gVisor can say `ENAMETOOLONG` instead; or, for `find`, exported shell variables its count leaves out): like GNU xargs, they split a refused command line in halves and retry, and one argument too long on its own is still an error (`xargs` status 1, with GNU's `can't call exec() due to argument size restrictions`; `find` status 1)
 - Fixed the embedded shell losing a command's last output on a loaded machine (`status 0`, no output): once a command ended, the run cancelled its output reader after 250 ms of quiet and dropped what the pipe still held. On Linux and macOS, a cancelled reader now reads what the pipe holds before it stops, and the run waits for it

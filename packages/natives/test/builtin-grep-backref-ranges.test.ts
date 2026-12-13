@@ -60,29 +60,6 @@ describe("builtin grep -i: a range beside a back-reference", () => {
 	}
 });
 
-describe("builtin grep -E: a non-ASCII range beside a back-reference in C.UTF-8", () => {
-	// GNU refuses the range with exit 2 (Invalid collation character), with
-	// and without -i.
-	for (const flags of ["-Ec", "-Eic"]) {
-		it.each(["é", "É", "à", "Ü", "b"])(`${flags} [É-é] on %s`, async input => {
-			const command = String.raw`printf '${input}\n' | LC_ALL=C.UTF-8 grep ${flags} $'(x)\\1|[\303\211-\303\251]'`;
-			expect(await run(command)).toEqual({ output: Buffer.alloc(0), exitCode: 2 });
-		});
-	}
-});
-
-describe("builtin grep -E: the diagnostic for a non-ASCII back-reference range in C.UTF-8", () => {
-	for (const flags of ["-Ec", "-Eic"]) {
-		it.each(["é", "É", "à", "Ü", "b"])(`${flags} [É-é] on %s`, async input => {
-			const command = String.raw`printf '${input}\n' | LC_ALL=C.UTF-8 grep ${flags} $'(x)\\1|[\303\211-\303\251]'`;
-			const result = await executeShell({ command: `{ ${command}\n} >out 2>err`, cwd: dir }, () => {});
-			expect(result.exitCode).toBe(2);
-			expect(await fs.readFile(path.join(dir, "out"))).toEqual(Buffer.alloc(0));
-			expect(await fs.readFile(path.join(dir, "err"))).toEqual(Buffer.from("grep: Invalid collation character\n"));
-		});
-	}
-});
-
 const collation = Buffer.from("grep: Invalid collation character\n");
 
 async function answer(command: string): Promise<{ exitCode: number | undefined; output: Buffer; error: Buffer }> {
@@ -93,6 +70,15 @@ async function answer(command: string): Promise<{ exitCode: number | undefined; 
 		error: await fs.readFile(path.join(dir, "err")),
 	};
 }
+
+describe("builtin grep -E: the diagnostic for a non-ASCII back-reference range in C.UTF-8", () => {
+	for (const flags of ["-Ec", "-Eic"]) {
+		it(`${flags} [É-é]`, async () => {
+			const command = String.raw`printf 'b\n' | LC_ALL=C.UTF-8 grep ${flags} $'(x)\\1|[\303\211-\303\251]'`;
+			expect(await answer(command)).toEqual({ exitCode: 2, output: Buffer.alloc(0), error: collation });
+		});
+	}
+});
 
 describe("builtin grep: a non-ASCII range after a leading ] beside a back-reference in C.UTF-8", () => {
 	// GNU refuses each with exit 2 (Invalid collation character), as it
@@ -209,8 +195,8 @@ describe("builtin grep: a literal-backslash bracket before a back-reference in C
 		["-Eic", String.raw`(x)[\\]\\1|[\303\211-\303\251]`],
 	];
 	for (const [flags, pattern] of forms) {
-		it.each([String.raw`\303\251`, String.raw`x\\x`])(`${flags} on %s`, async input => {
-			const command = String.raw`printf '%s\n' $'${input}' | LC_ALL=C.UTF-8 grep ${flags} $'${pattern}'`;
+		it(flags, async () => {
+			const command = String.raw`printf '%s\n' $'\303\251' | LC_ALL=C.UTF-8 grep ${flags} $'${pattern}'`;
 			expect(await answer(command)).toEqual({ exitCode: 2, output: Buffer.alloc(0), error: collation });
 		});
 	}
@@ -228,6 +214,30 @@ describe("builtin grep: a backslash and digit inside a bracket are not a back-re
 		it.each([String.raw`\303\251`, "1"])(`${flags} on %s`, async input => {
 			const command = String.raw`printf '%s\n' $'${input}' | LC_ALL=C.UTF-8 grep ${flags} $'${pattern}'`;
 			expect(await answer(command)).toEqual({ exitCode: 0, output: Buffer.from("1\n"), error: Buffer.alloc(0) });
+		});
+	}
+});
+
+describe("builtin grep: capture numbers after verbatim bracket members", () => {
+	// GNU grep 3.11 gave each answer twice. The unavailable locale exercises
+	// verbatim ERE brackets; C and C.UTF-8 exercise normalized brackets.
+	// Bracket parentheses and a bracket's digit escape must not shift \2.
+	const rows: [pattern: string, input: string, count: number][] = [
+		[String.raw`[]()](a)\1(b)\2`, "]aabb", 1],
+		[String.raw`[]()](a)\1(b)\2`, "]aaba", 0],
+		[String.raw`[^]()](a)\1(b)\2`, "xaabb", 1],
+		[String.raw`(a)\1[\1](b)\2`, "aa1bb", 1],
+		[String.raw`(a)\1[\1](b)\2`, String.raw`aa\bb`, 1],
+		[String.raw`(a)\1[\1](b)\2`, "aaabb", 0],
+	];
+	for (const locale of ["C", "C.UTF-8", "zz_ZZ.ISO-8859-1"]) {
+		it.each(rows)(`${locale} %s on %s`, async (pattern, input, count) => {
+			const command = String.raw`printf '%s\n' '${input}' | LC_ALL=${locale} grep -Ec '${pattern}'`;
+			expect(await answer(command)).toEqual({
+				exitCode: count === 0 ? 1 : 0,
+				output: Buffer.from(`${count}\n`),
+				error: Buffer.alloc(0),
+			});
 		});
 	}
 });

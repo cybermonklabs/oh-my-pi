@@ -1047,8 +1047,8 @@ fn take_bracket_expression(
 	take_bracket_expression_with(chars, mode, |_| false)
 }
 
-/// The same scanner, recording range endpoints according to the caller's
-/// character reading. Ordinary translations need no extra endpoint check.
+/// [`take_bracket_expression`], also setting [`Bracket::non_ascii_range`]
+/// where `non_ascii` holds for an end of a range.
 fn take_bracket_expression_with(
 	chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
 	mode: BracketMode,
@@ -1188,7 +1188,11 @@ pub(crate) fn has_raw_backreference(pattern: &str) -> bool {
 	let mut chars = pattern.chars().peekable();
 	while let Some(c) = chars.next() {
 		match c {
-			'\\' if matches!(chars.next(), Some('1'..='9')) => return true,
+			'\\' => {
+				if matches!(chars.next(), Some('1'..='9')) {
+					return true;
+				}
+			},
 			'[' => {
 				if take_bracket_expression(&mut chars, BracketMode::Verbatim).is_err() {
 					return false;
@@ -1208,17 +1212,12 @@ pub(crate) fn has_raw_backreference(pattern: &str) -> bool {
 /// end"), with only the ASCII letters upper-cased where each byte is a
 /// character (`bytes`). `nl` compiles with glibc's regex alone, which takes
 /// `[:alpha:]` as a list, so the translation does not refuse it.
+///
+/// It also refuses a range with an end `non_ascii` holds (C.UTF-8's "Invalid
+/// collation character"), each bracket expression in turn from the left.
+/// `non_ascii` excludes the stand-ins for pattern bytes which are not UTF-8.
 #[cfg(feature = "util.grep")]
-pub(crate) fn check_brackets(pattern: &str, ignore_case: bool, bytes: bool) -> Result<(), BreError> {
-	check_brackets_with_ranges(pattern, ignore_case, bytes, |_| false)
-}
-
-/// [`check_brackets`], also refusing a range with an end `non_ascii` holds
-/// (C.UTF-8's "Invalid collation character"), each bracket expression in
-/// turn from the left. `non_ascii` excludes the stand-ins for pattern bytes
-/// which are not UTF-8.
-#[cfg(feature = "util.grep")]
-pub(crate) fn check_brackets_with_ranges(
+pub(crate) fn check_brackets(
 	pattern: &str,
 	ignore_case: bool,
 	bytes: bool,
