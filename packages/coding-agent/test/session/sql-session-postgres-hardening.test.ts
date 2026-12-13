@@ -97,12 +97,8 @@ interface FakeServer {
 	sizes?: Record<string, number>;
 }
 
-/** The fake's probe finds none of the opening's conditional parameters, so every opening holds none of them. */
-const NONE: ReadonlySet<string> = new Set();
-/** The opening of a read transaction. */
-const READ_OPENING = pgOpening("read", NONE);
-/** The openings the store may begin a transaction with; each locks `search_path` to `pg_catalog, pg_temp`. */
-const OPENINGS: readonly string[] = [pgOpening("write", NONE), READ_OPENING];
+const READ_OPENING = pgOpening("read");
+const OPENINGS: readonly string[] = [pgOpening("write"), READ_OPENING];
 
 /** The table a relation argument names, from its qualified spelling `"public".<name>`. */
 function tableOf(values: unknown[] | undefined): string {
@@ -620,13 +616,7 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL, on the wire", () => {
 		const record = proxy.recordPostgres();
 		const url = new URL(proxy.urlFor(pgUrl ?? ""));
 		url.pathname = `/${database}`;
-		// The openings the store may send on this server; the probe's holds no conditional statement.
-		const names = new Set(
-			((await admin.unsafe("SELECT name FROM pg_catalog.pg_settings")) as Array<{ name: string }>).map(
-				row => row.name,
-			),
-		);
-		const openings = new Set([pgOpening("write", names), pgOpening("read", names), pgOpening("read", new Set())]);
+		const openings = new Set(OPENINGS);
 		await admin.unsafe(`CREATE DATABASE ${database}`);
 		try {
 			const dsnFile = dir.join("dsn");

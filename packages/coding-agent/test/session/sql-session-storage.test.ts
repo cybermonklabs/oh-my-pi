@@ -913,12 +913,8 @@ interface FakeServer {
 }
 
 const READ_ONLY_READ = "SELECT setting, reset_val FROM pg_settings WHERE name = 'default_transaction_read_only'";
-/** The stub's probe finds none of the opening's conditional parameters, so every opening holds none of them. */
-const NONE: ReadonlySet<string> = new Set();
-/** What every PostgreSQL read transaction sends before its work; the opening locks search_path to pg_catalog. */
-const READ_OPENING = pgOpening("read", NONE);
-/** What every PostgreSQL write transaction sends before its work. */
-const WRITE_OPENING = [pgOpening("write", NONE), READ_ONLY_READ];
+const READ_OPENING = pgOpening("read");
+const WRITE_OPENING = [pgOpening("write"), READ_ONLY_READ];
 /** What every PostgreSQL start-up transaction sends before its work. */
 const START_UP_OPENING = [...WRITE_OPENING, expect.stringMatching(/^SELECT pg_advisory_xact_lock\(\d+\)$/)];
 

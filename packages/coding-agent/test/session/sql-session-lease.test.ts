@@ -11,7 +11,7 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { SessionLeaseLostError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { PG_CONDITIONAL_PARAMETERS, pgOpening } from "@oh-my-pi/pi-coding-agent/session/sql-session-postgres-settings";
+import { pgOpening } from "@oh-my-pi/pi-coding-agent/session/sql-session-postgres-settings";
 import {
 	SESSION_OPEN_CLAIM_WAIT_MS,
 	SqlSessionStorage,
@@ -840,12 +840,6 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				const wire = proxy.recordPostgres();
 				try {
 					await using db = await openLeaseDb(adapter, proxy.urlFor(url ?? ""));
-					// The conditional parameters this server has, read as the store's probe reads them.
-					const placeholders = PG_CONDITIONAL_PARAMETERS.map((_name, index) => `@${index + 1}`).join(", ");
-					const rows = await db.sql(`SELECT name FROM pg_catalog.pg_settings WHERE name IN (${placeholders})`, [
-						...PG_CONDITIONAL_PARAMETERS,
-					]);
-					const present = new Set(rows.map(row => String(row.name)));
 					const heartbeat = new RegExp(
 						`^UPDATE (?:"[^"]+"\\.)?${db.leaseTable} SET heartbeat_at = .* RETURNING session_id$`,
 					);
@@ -874,7 +868,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 						commitIdx === -1 ? undefined : commitIdx + 1,
 					);
 					expect(tx.map(({ protocol, sql }) => ({ protocol, sql }))).toEqual([
-						{ protocol: "query", sql: pgOpening("write", present) },
+						{ protocol: "query", sql: pgOpening("write") },
 						{
 							protocol: "query",
 							sql: "SELECT setting, reset_val FROM pg_settings WHERE name = 'default_transaction_read_only'",
@@ -1568,18 +1562,12 @@ function ownerMadeSchemaClient(adapter: "postgres" | "mysql", sent: string[]): S
 	};
 }
 
-/**
- * The openings of the store's PostgreSQL transactions where the probe finds none of the conditional parameters, as
- * the fake's does: `BEGIN` and `SET LOCAL` of session settings, which any login may run.
- */
-const NON_OWNER_OPENINGS: ReadonlySet<string> = new Set([pgOpening("write", new Set()), pgOpening("read", new Set())]);
+const NON_OWNER_OPENINGS: ReadonlySet<string> = new Set([pgOpening("write"), pgOpening("read")]);
 
 /** What a login that owns none of the tables may run at start-up: no-op creates, reads, and transaction settings. */
 const NON_OWNER_STARTUP: readonly RegExp[] = [
 	/^CREATE TABLE IF NOT EXISTS /,
 	/^COMMIT$/,
-	// PostgreSQL: the probe of the opening's conditional parameters.
-	/^SELECT name FROM pg_catalog\.pg_settings WHERE name IN \(/,
 	/^SELECT setting, reset_val FROM pg_settings WHERE name = 'default_transaction_read_only'$/,
 	/^SELECT pg_advisory_xact_lock\(\d+\)$/,
 	/^SELECT (attname|column_name) AS column_name FROM /,

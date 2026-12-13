@@ -88,6 +88,7 @@
 
 ### Fixed
 
+- Fixed PostgreSQL session writes and heartbeats failing after a server changes which settings the login can see or set, without requiring omp to restart
 - Shared Chromium now stops shortly after its last browser consumer releases it, including failed attaches and cancelled opens, without closing browsers still held by another client.
 - Fixed the browser extension opening multiple connections at startup and reconnecting after saving its browser id, which could make newly opened tabs disappear
 - Fixed tabs missing or remaining listed after an extension reconnect, stale hellos replacing newer tab lists, and interrupted attaches remaining hidden or unattached

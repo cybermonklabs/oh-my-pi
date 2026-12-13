@@ -10,11 +10,7 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import {
-	PG_APPLICATION_NAME,
-	PG_CONDITIONAL_PARAMETERS,
-	PG_OPENING,
 	PG_SESSION_SETTINGS,
-	type PgSessionSetting,
 	type PgSettingKind,
 	pgOpening,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-postgres-settings";
@@ -70,17 +66,6 @@ function placeholder(reason: unknown, name: string): boolean {
 	);
 }
 
-type SetLocalSetting = PgSessionSetting & { readonly kind: Extract<PgSettingKind, { kind: "set-local" }> };
-
-function isSetLocal(entry: PgSessionSetting): entry is SetLocalSetting {
-	return entry.kind.kind === "set-local";
-}
-
-/** The opening statement of a set-local entry. */
-function statementOf(entry: SetLocalSetting): string {
-	return `SET LOCAL ${entry.name} ${entry.kind.value}`;
-}
-
 /** The fields each kind holds, and no other. */
 const KIND_FIELDS: Record<PgSettingKind["kind"], readonly string[]> = {
 	"set-local": ["kind", "value"],
@@ -122,40 +107,6 @@ const FIXED_KINDS: Array<[string, PgSettingKind]> = [
 	["tcp_keepalives_count", EXEMPT],
 	["client_connection_check_interval", EXEMPT],
 ];
-
-/** The opening's statements after `BEGIN` that come first, in this order, before every other set-local entry's. */
-const OPENING_HEAD = [
-	"SET LOCAL application_name = 'omp-session-store'",
-	"SET LOCAL exit_on_error TO DEFAULT",
-	"SET LOCAL statement_timeout TO DEFAULT",
-	"SET LOCAL lock_timeout TO DEFAULT",
-	"SET LOCAL idle_in_transaction_session_timeout TO DEFAULT",
-];
-
-/** The statements of the set-local entries that no supported server lacks, less the head's, in list order. */
-const UNCONDITIONAL_REST = PG_SESSION_SETTINGS.filter(isSetLocal)
-	.filter(entry => entry.conditional === undefined)
-	.map(statementOf)
-	.filter(sql => !OPENING_HEAD.includes(sql));
-
-/**
- * The parameters of the opening's conditional statements, in its order: `transaction_timeout` and
- * `cloudsql_session_read_only`, then every other set-local entry that a supported server may lack, in list order.
- */
-const CONDITIONAL_ORDER = [
-	"transaction_timeout",
-	"cloudsql_session_read_only",
-	...PG_SESSION_SETTINGS.filter(
-		entry =>
-			isSetLocal(entry) &&
-			entry.conditional !== undefined &&
-			entry.name !== "transaction_timeout" &&
-			entry.name !== "cloudsql_session_read_only",
-	).map(entry => entry.name),
-];
-
-/** The statement the opening sends right before `SET LOCAL transaction_timeout TO DEFAULT`. */
-const STOP_TRANSACTION_TIMER = "SET LOCAL transaction_timeout = 0";
 
 describe("PG_SESSION_SETTINGS", () => {
 	describe("the list holds every name of each captured server", () => {
@@ -246,102 +197,13 @@ describe("PG_SESSION_SETTINGS", () => {
 	});
 });
 
-describe("PG_OPENING", () => {
-	it("begins READ COMMITTED READ WRITE, marks the application, keeps exit_on_error off, then resets the timeouts", () => {
-		expect(PG_OPENING.slice(0, OPENING_HEAD.length + 1)).toEqual([
-			{ sql: "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE" },
-			...OPENING_HEAD.map(sql => ({ sql })),
-		]);
-		expect(PG_OPENING[1]?.sql).toBe(`SET LOCAL application_name = '${PG_APPLICATION_NAME}'`);
-	});
-
-	it("holds one statement per set-local entry and no other, two for transaction_timeout (= 0, then TO DEFAULT), each conditional one last with the parameter it needs", () => {
-		const setLocal = PG_SESSION_SETTINGS.filter(isSetLocal);
-		const statements = PG_OPENING.slice(1);
-		// The one statement of no entry: transaction_timeout's `= 0`, which stops a timer the BEGIN started.
-		expect(
-			statements.filter(({ sql }) => sql !== STOP_TRANSACTION_TIMER && !setLocal.some(e => statementOf(e) === sql)),
-		).toEqual([]);
-		expect(statements.filter(({ sql }) => sql.startsWith("SET LOCAL transaction_timeout "))).toEqual([
-			{ sql: STOP_TRANSACTION_TIMER, needs: "transaction_timeout" },
-			{ sql: "SET LOCAL transaction_timeout TO DEFAULT", needs: "transaction_timeout" },
-		]);
-		expect(
-			setLocal
-				.filter(entry => statements.filter(({ sql }) => sql === statementOf(entry)).length !== 1)
-				.map(e => e.name),
-		).toEqual([]);
-		// A statement needs the parameter of its entry exactly when a supported server may lack it.
-		expect(
-			setLocal
-				.filter(entry => {
-					const needs = statements.find(({ sql }) => sql === statementOf(entry))?.needs;
-					return needs !== (entry.conditional === undefined ? undefined : entry.name);
-				})
-				.map(entry => entry.name),
-		).toEqual([]);
-		const firstConditional = PG_OPENING.findIndex(statement => statement.needs !== undefined);
-		const conditional = firstConditional < 0 ? [] : PG_OPENING.slice(firstConditional);
-		expect(conditional.filter(statement => statement.needs === undefined)).toEqual([]);
-		expect(conditional.map(statement => statement.needs)).toEqual(
-			expect.arrayContaining(["transaction_timeout", "cloudsql_session_read_only"]),
-		);
-		// Between the head and the conditional statements: every other set-local entry, in list order.
-		const head = new Set(OPENING_HEAD);
-		expect(PG_OPENING.slice(OPENING_HEAD.length + 1, firstConditional < 0 ? undefined : firstConditional)).toEqual(
-			setLocal
-				.filter(entry => entry.conditional === undefined && !head.has(statementOf(entry)))
-				.map(entry => ({ sql: statementOf(entry) })),
-		);
-	});
-
-	it("PG_CONDITIONAL_PARAMETERS: transaction_timeout, cloudsql_session_read_only, then each other conditional set-local entry in list order", () => {
-		expect(PG_CONDITIONAL_PARAMETERS).toEqual(CONDITIONAL_ORDER);
-	});
-});
-
 describe("pgOpening", () => {
 	const BEGIN_WRITE = "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE";
 	const BEGIN_READ = "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY";
 	const MARK = "SET LOCAL application_name = 'omp-session-store'";
-	/** The write opening on a server that has no conditional parameter. */
-	const NONE = [BEGIN_WRITE, ...OPENING_HEAD, ...UNCONDITIONAL_REST].join("; ");
-	/** A label, the parameters a server has, and the write opening the store must send there. */
-	const cases: Array<[string, ReadonlySet<string>, string]> = [
-		["no conditional parameter", new Set(), NONE],
-		["only names that no conditional statement needs", new Set(["work_mem", "no_such_setting"]), NONE],
-		[
-			"transaction_timeout",
-			new Set(["transaction_timeout"]),
-			`${NONE}; ${STOP_TRANSACTION_TIMER}; SET LOCAL transaction_timeout TO DEFAULT`,
-		],
-		[
-			"restrict_nonsystem_relation_kind and cloudsql_session_read_only",
-			new Set(["restrict_nonsystem_relation_kind", "cloudsql_session_read_only"]),
-			`${NONE}; SET LOCAL cloudsql_session_read_only TO DEFAULT; SET LOCAL restrict_nonsystem_relation_kind TO DEFAULT`,
-		],
-		[
-			"every conditional parameter",
-			new Set(CONDITIONAL_ORDER),
-			[NONE, STOP_TRANSACTION_TIMER, ...CONDITIONAL_ORDER.map(name => `SET LOCAL ${name} TO DEFAULT`)].join("; "),
-		],
-	];
 
 	it("begins READ ONLY for a read and READ WRITE for a write, then marks the application", () => {
-		expect(pgOpening("read", new Set())).toStartWith(`${BEGIN_READ}; ${MARK}; `);
-		expect(pgOpening("write", new Set())).toStartWith(`${BEGIN_WRITE}; ${MARK}; `);
+		expect(pgOpening("read")).toStartWith(`${BEGIN_READ}; ${MARK}; `);
+		expect(pgOpening("write")).toStartWith(`${BEGIN_WRITE}; ${MARK}; `);
 	});
-
-	it("with no conditional parameter, holds no conditional statement and ends with work_mem and role", () => {
-		const opening = pgOpening("write", new Set());
-		expect(CONDITIONAL_ORDER.filter(name => opening.includes(`SET LOCAL ${name} `))).toEqual([]);
-		expect(opening).toEndWith("; SET LOCAL work_mem TO DEFAULT; SET LOCAL role TO DEFAULT");
-	});
-
-	for (const [label, present, write] of cases) {
-		it(`the server having ${label}: the write opening, and the read opening with READ ONLY`, () => {
-			expect(pgOpening("write", present)).toBe(write);
-			expect(pgOpening("read", present)).toBe(`${BEGIN_READ}${write.slice(BEGIN_WRITE.length)}`);
-		});
-	}
 });

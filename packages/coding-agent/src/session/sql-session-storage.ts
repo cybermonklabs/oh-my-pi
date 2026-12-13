@@ -32,7 +32,7 @@ import {
 } from "./session-storage";
 import { eexist, enoent } from "./session-storage-errors";
 import type { SessionTitleUpdate } from "./session-title-slot";
-import { PG_CONDITIONAL_PARAMETERS, PG_REPAIR_RETRIES, pgOpening } from "./sql-session-postgres-settings";
+import { PG_REPAIR_RETRIES, pgOpening } from "./sql-session-postgres-settings";
 
 /**
  * Supported `bun:sql` adapter dialects. `Bun.SQL` reports this string on
@@ -61,8 +61,10 @@ export interface SqlSessionStorageTransaction {
  * transaction that it opens and ends itself, and sends, in order:
  * - the opening: one `unsafe()` call with no values (one simple query), which
  *   begins the transaction (`BEGIN ISOLATION LEVEL READ COMMITTED`, then
- *   `READ WRITE`, or `READ ONLY` for a read) and sets with `SET LOCAL` every
- *   session setting the store's statements depend on (see
+ *   `READ WRITE`, or `READ ONLY` for a read) and sets back every session
+ *   setting the store's statements depend on: with `SET LOCAL`, and the ones
+ *   some supported server lacks with a `set_config` that reads `pg_settings`
+ *   and sets each that it lists and the login may set (see
  *   `sql-session-postgres-settings.ts`);
  * - for a write, the read of `default_transaction_read_only`, and at start-up
  *   the start-up lock;
@@ -1312,21 +1314,6 @@ async function endReadSnapshot(connection: SqlSessionStorageReservedConnection):
 	await connection.release();
 }
 
-/**
- * Which of the opening's conditional parameters ({@link PG_CONDITIONAL_PARAMETERS})
- * this server has: the probe, the store's first PostgreSQL statement, read in
- * a transaction whose opening holds none of the statements that need them.
- */
-const PG_PRESENT_PARAMETERS = statement(
-	"postgres",
-	`SELECT name FROM pg_catalog.pg_settings WHERE name IN (${inList("p", PG_CONDITIONAL_PARAMETERS.length)})`,
-);
-/** The read and the write opening on a server that has the conditional parameters `present` (see {@link pgOpening}). */
-function pgOpenings(present: ReadonlySet<string>): { readonly read: string; readonly write: string } {
-	return { read: pgOpening("read", present), write: pgOpening("write", present) };
-}
-/** The openings until the probe has read which conditional parameters the server has: with none of their statements. */
-const PG_PROBE_OPENINGS = pgOpenings(new Set());
 /**
  * The schema of the store's PostgreSQL tables, which every statement names
  * them with. The opening sets `search_path` to `pg_catalog, pg_temp` (see
@@ -2986,12 +2973,6 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	#maxBlobBytes: Promise<number> | undefined;
 	/** The `maxBlobBytes` option, or {@link MAX_BLOB_BYTES}. */
 	readonly #maxRowBlobBytes: number;
-	/**
-	 * The read and the write opening of every PostgreSQL transaction (see
-	 * {@link #postgres}): without the conditional statements until the probe
-	 * has read at start-up which of them this server takes, then with those.
-	 */
-	#openings = PG_PROBE_OPENINGS;
 	/** The errors {@link #postgres} threw after its last repairless attempt (see {@link repairsSpent}). */
 	readonly #spentRepairs = new WeakSet<object>();
 	/** The blob table's writes and reads; every content write below waits for the blobs queued before it. */
@@ -3077,16 +3058,6 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						`SqlSessionStorage: claiming sessions needs MySQL 8.0 or later, or MariaDB 10.3 or later; this server is ${version || "of an unknown version"}, which bounds no lock wait without session state. Upgrade the server, or open the store without claims.`,
 					);
 				}
-			}
-			if (this.#adapter === "postgres") {
-				// The probe, with no conditional statement in its opening: which of them this server takes. It is
-				// the first statement, so a client without reserve() is refused (see #postgres) before any is sent.
-				const present = (await this.#readOne(
-					"open",
-					PG_PRESENT_PARAMETERS,
-					listValues("p", PG_CONDITIONAL_PARAMETERS),
-				)) as Array<{ name: string }>;
-				this.#openings = pgOpenings(new Set(present.map(row => row.name)));
 			}
 			// One look at the PostgreSQL tables and the server, for a store that
 			// would write there (claims, or makes tables): a server in recovery
@@ -4003,12 +3974,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * setting that another client of a transaction-mode pool left on a server
 	 * connection reaches one. Each attempt:
 	 * 1. `reserve()` a connection.
-	 * 2. The opening of `mode` ({@link #openings}) as one simple query: `BEGIN
+	 * 2. The opening of `mode` ({@link pgOpening}) as one simple query: `BEGIN
 	 *    ISOLATION LEVEL READ COMMITTED`, `READ ONLY` for a read and `READ
 	 *    WRITE` otherwise, then `SET LOCAL` of every session setting the
-	 *    store's statements depend on (see `sql-session-postgres-settings.ts`).
-	 *    `SET LOCAL` ends with the transaction, so the store leaves nothing on
-	 *    the connection either.
+	 *    store's statements depend on, and the reset of those some supported
+	 *    server lacks wherever `pg_settings` lists them in this transaction and
+	 *    the login may set them (see `sql-session-postgres-settings.ts`). Each
+	 *    value ends with the transaction, so the store leaves nothing on the
+	 *    connection either, and no list of those settings outlives it: a
+	 *    repair's attempt reads them anew in its own opening.
 	 * 3. For a write, the read of `setting` and `reset_val` of
 	 *    `default_transaction_read_only` ({@link READ_ONLY_SETTINGS}). A pooled
 	 *    connection can carry another client's session-level
@@ -4054,6 +4028,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 *   {@link PG_REPAIR_WARNING}, and runs the attempt again on a new one, at
 	 *   most {@link PG_REPAIR_RETRIES} times. The last attempt's error is
 	 *   thrown, marked for {@link repairsSpent}.
+	 *   A provider hook can refuse a setting despite `pg_settings` calling it
+	 *   settable. The catalog cannot reveal that refusal, so this bounded
+	 *   repair may still fail.
 	 * - The connection ended after the opening's answer, `COMMIT` included:
 	 *   the store closes it and throws, and runs nothing again, since whether
 	 *   `work` committed is unknown and an append is not idempotent.
@@ -4069,7 +4046,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		mode: "read" | "write" | "start-up",
 		work: (transaction: SqlSessionStorageTransaction) => Promise<T>,
 	): Promise<T> {
-		const opening = mode === "read" ? this.#openings.read : this.#openings.write;
+		const opening = pgOpening(mode === "read" ? "read" : "write");
 		for (let attempt = 1; ; attempt++) {
 			const reserving = this.#client.reserve?.();
 			if (!reserving) throw new Error(PG_NO_RESERVE);

@@ -9,9 +9,8 @@
  * `unsafe()` and `transaction()` refuse and record the call: on PostgreSQL the
  * store sends nothing there. It holds:
  * - the transaction runner's state table, one test per row;
- * - the open (the probe, the openings its answer builds, the schema
- *   statements), the lease's claim, heartbeat, release and fence, and the
- *   client's `reserve()`;
+ * - the schema statements, the lease's claim, heartbeat, release and fence,
+ *   and the client's `reserve()`;
  * - for every operation of the store, that each connection it reserved began
  *   with the opening and ended with COMMIT or ROLLBACK;
  * - on a real server, that a `transaction_timeout` another client left on the
@@ -37,7 +36,7 @@ import type { SessionStorageBackend } from "@oh-my-pi/pi-coding-agent/session/in
 import type { SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { resolveBlobRefsInEntries } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { PG_CONDITIONAL_PARAMETERS, pgOpening } from "@oh-my-pi/pi-coding-agent/session/sql-session-postgres-settings";
+import { pgOpening } from "@oh-my-pi/pi-coding-agent/session/sql-session-postgres-settings";
 import {
 	SqlSessionStorage,
 	type SqlSessionStorageClient,
@@ -105,7 +104,6 @@ const REPAIRLESS_RETRIES = 3;
 const NO_RESERVE =
 	"SqlSessionStorage: a PostgreSQL client must provide reserve(), which Bun.SQL does: the store runs each transaction on one reserved connection";
 
-const PROBE = /^SELECT name FROM pg_catalog\.pg_settings WHERE name\b/;
 const LOOK = /^SELECT pg_catalog\.to_regclass\(\$1\) IS NOT NULL AS session, /;
 const TITLE_UPDATE = /^UPDATE "public"\.omp_session_files SET title = /;
 /** The index load: each session's path, size and time, and no title. */
@@ -226,8 +224,6 @@ interface ConnectionScript {
 
 /** What the fake server holds. */
 interface FakeServer {
-	/** The conditional parameters `pg_settings` has, as the probe reads them. */
-	parameters: string[];
 	/** Whether the store's tables exist; the store's `CREATE TABLE` makes them. */
 	tables: boolean;
 	/** Whether the lease table has its holder index; the store's `CREATE INDEX` makes it. */
@@ -319,14 +315,6 @@ function answer(
 		return blob ? [{ sha256: hash, blob }] : [];
 	});
 
-	if (PROBE.test(sql)) {
-		return reply(
-			bound
-				.flat()
-				.filter(name => server.parameters.includes(String(name)))
-				.map(name => ({ name: String(name) })),
-		);
-	}
 	if (sql === READ_ONLY_SETTINGS) return reply([{ ...server.readOnly }]);
 	if (LOOK.test(sql)) {
 		const there = server.tables;
@@ -616,7 +604,6 @@ const STATE_POLL_MS = 5;
 /** A fake PostgreSQL client; `reserve: false` makes one without `reserve()`. */
 function fakePostgres(server: Partial<FakeServer> = {}, { reserve = true } = {}): FakePostgres {
 	const state: FakeServer = {
-		parameters: [...PG_CONDITIONAL_PARAMETERS],
 		tables: true,
 		holderIndex: true,
 		legacy: false,
@@ -764,10 +751,8 @@ function mentions(calls: unknown[][], text: string): boolean {
 	return calls.some(args => args.some(holds));
 }
 
-const PRESENT: ReadonlySet<string> = new Set(PG_CONDITIONAL_PARAMETERS);
-const WRITE_OPENING = pgOpening("write", PRESENT);
-const READ_OPENING = pgOpening("read", PRESENT);
-const PROBE_OPENING = pgOpening("read", new Set());
+const WRITE_OPENING = pgOpening("write");
+const READ_OPENING = pgOpening("read");
 /** A title update's transaction. */
 const TITLE_TRANSACTION = [WRITE_OPENING, READ_ONLY_SETTINGS, expect.stringMatching(TITLE_UPDATE), "COMMIT"];
 
@@ -1169,31 +1154,6 @@ describe("the transaction runner's state table", () => {
 		);
 	});
 
-	it("14. probing: a probe whose opening is refused, or whose connection ends before the opening's answer, is repairless; one that ends after it is not", async () => {
-		const repairs = watchRepairs();
-		const repaired: Array<[ConnectionScript, string, string]> = [
-			[{ opening: { sqlstate: "42704" } }, "42704", serverMessage("42704", 1)],
-			[{ opening: "ends before its answer" }, CONNECTION_CLOSED, "Connection closed"],
-		];
-		for (const [script, sqlstate, message] of repaired) {
-			const fake = fakePostgres();
-			fake.script(script);
-			await openStore(fake);
-			const [probe, again] = fake.connections;
-			expect(sqls(probe)).toEqual([PROBE_OPENING]);
-			expect(ends(probe)).toEqual({ releases: 0, closes: 1 });
-			expect(sqls(again)).toEqual([PROBE_OPENING, expect.stringMatching(PROBE), "COMMIT"]);
-			expect(repairs().at(-1)).toEqual({ operation: "open", sqlstate, message, attempt: 1 });
-		}
-		expect(repairs()).toHaveLength(2);
-		const ended = fakePostgres();
-		ended.script({ opening: "ends after its answer" });
-		await expect(openStore(ended)).rejects.toMatchObject({ code: CONNECTION_CLOSED });
-		expect(ended.connections.map(sqls)).toEqual([[PROBE_OPENING, expect.stringMatching(PROBE)]]);
-		expect(ended.connections.map(ends)).toEqual([{ releases: 0, closes: 1 }]);
-		expect(repairs()).toHaveLength(2);
-	});
-
 	it("15. reserving, reserve() rejects: the error thrown as it is, nothing closed or released", async () => {
 		const { fake, storage, from } = await openOnFake();
 		const reserved = fake.reserves.length;
@@ -1254,35 +1214,6 @@ describe("the transaction runner's state table", () => {
 });
 
 describe("the open", () => {
-	it("the first reservation is the probe: pgOpening('read', empty), then the pg_settings read of the conditional parameters", async () => {
-		const fake = fakePostgres();
-		await openStore(fake);
-		const [probe] = fake.connections;
-		expect(sqls(probe)).toEqual([PROBE_OPENING, expect.stringMatching(PROBE), "COMMIT"]);
-		expect(probe?.messages[0]?.values).toBeUndefined();
-		expect((probe?.messages[1]?.values ?? []).flat().map(String).sort()).toEqual(
-			[...PG_CONDITIONAL_PARAMETERS].sort(),
-		);
-		expect(ends(probe)).toEqual({ releases: 1, closes: 0 });
-	});
-
-	const reports: Array<[string, string[]]> = [
-		["no conditional parameter", []],
-		["every conditional parameter", [...PG_CONDITIONAL_PARAMETERS]],
-	];
-	for (const [label, parameters] of reports) {
-		it(`after the probe reports ${label}, every opening is pgOpening of what it reported`, async () => {
-			const fake = fakePostgres({ parameters, sessions: new Map([[FILE, 0]]) });
-			const storage = await openStore(fake);
-			await storage.updateSessionTitle(FILE, TITLE);
-			await storage.readText(FILE);
-			const present = new Set(parameters);
-			expect(new Set(fake.connections.slice(1).map(connection => connection.messages[0]?.sql))).toEqual(
-				new Set([pgOpening("read", present), pgOpening("write", present)]),
-			);
-		});
-	}
-
 	it("on a server without tables, sends buildQueries' schema text unchanged, after the opening", async () => {
 		const fake = fakePostgres({ tables: false, holderIndex: false });
 		await openStore(fake, { claims: true });
@@ -1435,11 +1366,20 @@ describe("a read-only default the session keeps", () => {
 });
 
 describe("the client", () => {
-	it("a PostgreSQL client without reserve() is refused at open, before any statement", async () => {
-		const fake = fakePostgres({}, { reserve: false });
-		await expect(SqlSessionStorage.create({ client: fake.client })).rejects.toMatchObject({ message: NO_RESERVE });
-		expect(fake.bare).toEqual([]);
-	});
+	for (const options of [
+		{},
+		{ createTable: false, claims: false },
+		{ createTable: false, claims: true },
+	] satisfies Partial<SqlSessionStorageOptions>[]) {
+		it(`a PostgreSQL client without reserve() is refused before any statement, options ${JSON.stringify(options)}`, async () => {
+			const fake = fakePostgres({}, { reserve: false });
+			await expect(SqlSessionStorage.create({ ...options, client: fake.client })).rejects.toMatchObject({
+				message: NO_RESERVE,
+			});
+			expect(fake.bare).toEqual([]);
+			expect(fake.connections).toEqual([]);
+		});
+	}
 
 	it("a MySQL client without reserve() opens", async () => {
 		const sent: string[] = [];
@@ -1851,14 +1791,12 @@ const OPERATIONS = {
 
 /** Each way a reserved connection of `fake` departs from the runner's shape. */
 function transactionProblems(fake: FakePostgres): string[] {
-	const present = new Set(fake.server.parameters);
-	const openings = [pgOpening("read", present), pgOpening("write", present)];
+	const openings = [READ_OPENING, WRITE_OPENING];
 	const problems: string[] = [];
 	for (const connection of fake.connections) {
-		const [first, second] = connection.messages;
+		const [first] = connection.messages;
 		const last = connection.messages.at(-1);
-		const allowed = second !== undefined && PROBE.test(second.sql) ? [PROBE_OPENING] : openings;
-		if (!first || !allowed.includes(first.sql) || first.values !== undefined) {
+		if (!first || !openings.includes(first.sql) || first.values !== undefined) {
 			problems.push(`connection ${connection.number} opened with ${first?.sql}`);
 		}
 		if (!last || !(last.sql === "COMMIT" || last.sql === "ROLLBACK")) {
@@ -1875,13 +1813,12 @@ function transactionProblems(fake: FakePostgres): string[] {
 
 /** The sites no connection of `fake` opened in the site's mode carried. */
 function missingSites(fake: FakePostgres, sites: Driver["sites"]): string[] {
-	const present = new Set(fake.server.parameters);
 	return sites
 		.filter(
 			([sql, mode]) =>
 				!fake.connections.some(
 					connection =>
-						connection.messages[0]?.sql === pgOpening(mode, present) &&
+						connection.messages[0]?.sql === pgOpening(mode) &&
 						connection.messages.some(message => sql.test(message.sql)),
 				),
 		)

@@ -1392,11 +1392,8 @@ describe("SQL session store under a session setting another client left on Postg
 						CASE_TIMEOUT_MS / 2,
 						"the log read",
 					);
-					const names = needServer().names;
-					const write = pgOpening("write", names);
-					const read = pgOpening("read", names);
-					// The open's first transaction, the probe, sends the read opening with no conditional statement.
-					const verdict = checkServerLog(log, pids, [write, read, pgOpening("read", new Set())], LEFT_MARKER);
+					const openings = [pgOpening("write"), pgOpening("read")];
+					const verdict = checkServerLog(log, pids, openings, LEFT_MARKER);
 					for (const { pid, entry } of verdict.debugPrint) {
 						console.log(`left-setting log-rule accepts debug print lines on ${pid} (${entry})`);
 					}
@@ -1405,7 +1402,7 @@ describe("SQL session store under a session setting another client left on Postg
 						flagged: 0,
 						counts: [],
 					});
-					expect(verdict.openings).toEqual(expect.arrayContaining([write, read]));
+					expect(verdict.openings).toEqual(expect.arrayContaining(openings));
 					const repairless = new Set(
 						[...pids]
 							.filter(([, { entry }]) => entry === REPAIRLESS_THEN_CLEAN_CASE || entry === ONLY_REPAIRLESS_CASE)

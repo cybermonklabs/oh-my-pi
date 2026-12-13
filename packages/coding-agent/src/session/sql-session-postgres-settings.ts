@@ -14,16 +14,20 @@
  * - `set-local`: the opening sends `SET LOCAL <name> <value>`. The transaction
  *   then runs with the store's value, or with `TO DEFAULT` with the value the
  *   login, the database and the server give it, and nothing of it stays on the
- *   connection after the transaction.
+ *   connection after the transaction. An entry some supported server lacks
+ *   (`conditional`) is set `TO DEFAULT` by a `set_config` that reads
+ *   `pg_settings` in the transaction, only where the server lists it and the
+ *   login may set it.
  * - `begin-clause`: the opening's `BEGIN ISOLATION LEVEL READ COMMITTED READ
  *   WRITE` (`READ ONLY` for a read) sets it.
  * - `no-longer-used`: the store depended on it before and does not now.
  * - `exempt`: it cannot change a result, an error or the durability of a store
  *   statement, or it acts only while no transaction of the store runs.
  *
- * The store builds every opening from {@link PG_OPENING} alone, through
- * {@link pgOpening}. This module imports nothing from the store, so a test can
- * copy it into an older checkout of the store.
+ * Every opening the store sends is {@link pgOpening}'s, built once from
+ * {@link PG_OPENING} and {@link PG_CONDITIONAL_PARAMETERS}. This module
+ * imports nothing from the store, so a test can copy it into an older
+ * checkout of the store.
  *
  * The entries are in the order of the lists: PostgreSQL 16's names, then the
  * names Cloud SQL adds, then the names PostgreSQL 18 adds, then `role` and
@@ -50,12 +54,6 @@ export interface PgSessionSetting {
 	 * later", "Cloud SQL only", "PostgreSQL 17 and later", "PostgreSQL 18 and later".
 	 */
 	readonly conditional?: string;
-}
-
-/** One statement of the opening; `needs` names the parameter a server must have for the store to send it. */
-export interface PgOpeningStatement {
-	readonly sql: string;
-	readonly needs?: string;
 }
 
 /** The `application_name` of every store transaction, set by the opening. */
@@ -582,78 +580,99 @@ const OPENING_HEAD = [
 	"idle_in_transaction_session_timeout",
 ];
 
-/** The conditional statements that come first among the conditional ones. */
+/** The conditional parameters that come first among the ones the opening resets. */
 const CONDITIONAL_HEAD = ["transaction_timeout", "cloudsql_session_read_only"];
 
+const SETTABLE =
+	"(s.context = 'user' OR (s.context = 'superuser' AND pg_catalog.has_parameter_privilege(s.name, 'SET')))";
+
 /**
- * The statement the opening sends right before `SET LOCAL transaction_timeout
- * TO DEFAULT`, where the server has the parameter; the transaction still runs
- * with the default. On PostgreSQL 17 and 18, `BEGIN` arms the transaction
- * timer with the session's value (`StartTransaction`,
- * `src/backend/access/transam/xact.c`), which can be one another client left.
- * A `SET LOCAL` in the transaction changes that timer only through the
- * parameter's assign hook (`assign_transaction_timeout`,
+ * The statement the opening sends right before it resets the conditional
+ * parameters; the transaction still runs with the default. On PostgreSQL 17
+ * and 18, `BEGIN` arms the transaction timer with the session's value
+ * (`StartTransaction`, `src/backend/access/transam/xact.c`), which can be one
+ * another client left. A change in the transaction moves that timer only
+ * through the parameter's assign hook (`assign_transaction_timeout`,
  * `src/backend/tcop/postgres.c`): it starts a timer only when none runs, and
  * stops a running one only for a new value of 0 or less. So with a positive
- * default, `TO DEFAULT` alone would leave a shorter timer that another client
+ * default, the reset alone would leave a shorter timer that another client
  * left running, and at its end the server terminates the connection with
- * `25P04`. The value 0 stops that timer; `TO DEFAULT` then starts one with the
- * default.
+ * `25P04`. The value 0 stops that timer; the reset then starts one with the
+ * default. It takes the reset's condition, so it never leaves the transaction
+ * at 0 where the reset does not run.
  */
-const STOP_TRANSACTION_TIMER: PgOpeningStatement = {
-	sql: "SET LOCAL transaction_timeout = 0",
-	needs: "transaction_timeout",
-};
+const STOP_TRANSACTION_TIMER =
+	"SELECT pg_catalog.set_config(s.name, '0', true) FROM pg_catalog.pg_settings s " +
+	`WHERE s.name = 'transaction_timeout' AND ${SETTABLE}`;
 
-function buildOpening(): PgOpeningStatement[] {
-	const statements = new Map<string, PgOpeningStatement>();
+function buildOpening(): { statements: string[]; conditional: string[] } {
+	const statements = new Map<string, string>();
+	const conditional: string[] = [];
 	for (const setting of PG_SESSION_SETTINGS) {
 		if (setting.kind.kind !== "set-local") continue;
-		const sql = `SET LOCAL ${setting.name} ${setting.kind.value}`;
-		statements.set(setting.name, setting.conditional === undefined ? { sql } : { sql, needs: setting.name });
+		if (setting.conditional === undefined) {
+			statements.set(setting.name, `SET LOCAL ${setting.name} ${setting.kind.value}`);
+		} else if (setting.kind.value === "TO DEFAULT") {
+			conditional.push(setting.name);
+		} else {
+			// The opening resets a conditional entry to its reset_val, which is what TO DEFAULT sets and nothing else.
+			throw new Error(`sql-session-postgres-settings: the conditional entry ${setting.name} is not set TO DEFAULT`);
+		}
 	}
-	const take = (name: string): PgOpeningStatement => {
+	const take = (name: string): string => {
 		const statement = statements.get(name);
 		if (!statement) throw new Error(`sql-session-postgres-settings: no set-local entry for ${name}`);
 		statements.delete(name);
 		return statement;
 	};
 	const head = OPENING_HEAD.map(take);
-	const conditionalHead = [STOP_TRANSACTION_TIMER, ...CONDITIONAL_HEAD.map(take)];
-	const rest = [...statements.values()];
-	return [
-		{ sql: `${READ_COMMITTED_BEGIN} READ WRITE` },
-		...head,
-		...rest.filter(statement => statement.needs === undefined),
-		...conditionalHead,
-		...rest.filter(statement => statement.needs !== undefined),
-	];
+	// Last, so the conditional statements after it check the grants of the role TO DEFAULT gives, not of a role
+	// another client left with SET ROLE.
+	const role = take("role");
+	const missing = CONDITIONAL_HEAD.find(name => !conditional.includes(name));
+	if (missing) throw new Error(`sql-session-postgres-settings: no conditional entry for ${missing}`);
+	return {
+		statements: [`${READ_COMMITTED_BEGIN} READ WRITE`, ...head, ...statements.values(), role],
+		conditional: [...CONDITIONAL_HEAD, ...conditional.filter(name => !CONDITIONAL_HEAD.includes(name))],
+	};
 }
 
-/**
- * The write opening's statements in the order the store sends them: `BEGIN`,
- * the `application_name` mark, `exit_on_error`, the three timeouts, every
- * other set-local entry in list order, and last the statements that need a
- * parameter some supported server lacks, each with that parameter:
- * `transaction_timeout`'s two ({@link STOP_TRANSACTION_TIMER}, then `TO
- * DEFAULT`) first.
- */
-export const PG_OPENING: readonly PgOpeningStatement[] = buildOpening();
+const BUILT = buildOpening();
 
-/** The parameters the conditional statements of {@link PG_OPENING} need, each once, in its order; the store's probe reads them. */
-export const PG_CONDITIONAL_PARAMETERS: readonly string[] = [
-	...new Set(PG_OPENING.flatMap(statement => (statement.needs === undefined ? [] : [statement.needs]))),
+/**
+ * The write opening's statements of the set-local entries that every
+ * supported server has, in the order the store sends them: `BEGIN`, the
+ * `application_name` mark, `exit_on_error`, the three timeouts, every other
+ * such entry in list order, and `role` last.
+ */
+export const PG_OPENING: readonly string[] = BUILT.statements;
+
+/**
+ * The set-local entries that some supported server lacks, each set `TO
+ * DEFAULT`, in the order the opening names them: `transaction_timeout` and
+ * `cloudsql_session_read_only`, then the others in list order.
+ */
+export const PG_CONDITIONAL_PARAMETERS: readonly string[] = BUILT.conditional;
+
+const CONDITIONAL_RESET = [
+	STOP_TRANSACTION_TIMER,
+	"SELECT pg_catalog.set_config(s.name, s.reset_val, true) FROM pg_catalog.pg_settings s " +
+		`WHERE s.name IN (${PG_CONDITIONAL_PARAMETERS.map(name => `'${name}'`).join(", ")}) AND ${SETTABLE}`,
 ];
 
-const READ_BEGIN = `${READ_COMMITTED_BEGIN} READ ONLY`;
+const OPENINGS = {
+	write: [...PG_OPENING, ...CONDITIONAL_RESET].join("; "),
+	read: [`${READ_COMMITTED_BEGIN} READ ONLY`, ...PG_OPENING.slice(1), ...CONDITIONAL_RESET].join("; "),
+};
 
 /**
- * The opening the store sends as one simple query: the statements of
- * {@link PG_OPENING} joined with `"; "`, without each statement whose
- * parameter is not in `present`, and with `READ ONLY` for a read.
+ * Catalog visibility and SET privileges can change while the store stays open.
+ * Reading both in each opening avoids retaining a stale allowlist across
+ * transactions, including a repair attempt. The role reset precedes these
+ * checks so a role another client left cannot decide them. A provider hook
+ * can still refuse a setting the catalog calls settable; no catalog read can
+ * detect that case, so bounded repair may fail.
  */
-export function pgOpening(mode: "write" | "read", present: ReadonlySet<string>): string {
-	const statements = PG_OPENING.filter(({ needs }) => needs === undefined || present.has(needs)).map(({ sql }) => sql);
-	if (mode === "read") statements[0] = READ_BEGIN;
-	return statements.join("; ");
+export function pgOpening(mode: "write" | "read"): string {
+	return OPENINGS[mode];
 }
