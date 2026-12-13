@@ -24,6 +24,7 @@ import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-
 import type { ExtensionPathEntry, PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
+import { sumSubagentTreeCost } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime";
 import { AgentIdOwnedError, AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -635,12 +636,18 @@ describe("runSubprocess names the main session of its subagent tree", () => {
 				getSessionId: () => `${ROOT_SESSION_ID}-advisor`,
 				getRootSessionId: () => ROOT_SESSION_ID,
 			}),
+			// A subagent's task tool passes the root its session was spawned with, not its own session id.
+			spawnRootSessionId({
+				taskDepth: 1,
+				getSessionId: () => "child-session",
+				getRootSessionId: () => ROOT_SESSION_ID,
+			}),
 			// A subagent session spawned under none passes none on.
 			spawnRootSessionId({ taskDepth: 1, getSessionId: () => "orphan-session", getRootSessionId: () => undefined }),
 		];
-		expect(passedOn).toEqual([ROOT_SESSION_ID, ROOT_SESSION_ID, undefined]);
+		expect(passedOn).toEqual([ROOT_SESSION_ID, ROOT_SESSION_ID, ROOT_SESSION_ID, undefined]);
 
-		mockCreateAgentSession(options => {
+		const create = mockCreateAgentSession(options => {
 			// The SDK registers the session's agent before the executor records anything on it.
 			AgentRegistry.global().register({
 				id: options.agentId!,
@@ -652,8 +659,15 @@ describe("runSubprocess names the main session of its subagent tree", () => {
 			});
 			return yieldingSession().session;
 		});
-		const unrooted = await runSubprocess(executorOptions({ id: "Unrooted", rootSessionId: passedOn[2] }));
-		expect(unrooted.exitCode).toBe(0);
+		const rooted = await runSubprocess(executorOptions({ id: "Rooted", rootSessionId: passedOn[2] }));
+		const unrooted = await runSubprocess(executorOptions({ id: "Unrooted", rootSessionId: passedOn[3] }));
+		expect([rooted.exitCode, unrooted.exitCode]).toEqual([0, 0]);
+		// Each session holds the root its record names, which its own task tool passes on.
+		const handed = Object.fromEntries(
+			create.mock.calls.map(([options]) => [options?.agentId, options?.rootSessionId]),
+		);
+		expect(handed).toEqual({ Rooted: ROOT_SESSION_ID, Unrooted: undefined });
+		expect(AgentRegistry.global().get("Rooted")?.history?.rootSessionId).toBe(ROOT_SESSION_ID);
 		expect(AgentRegistry.global().get("Unrooted")?.history?.rootSessionId).toBeUndefined();
 	}, 30_000);
 
@@ -749,6 +763,8 @@ describe("runSubprocess names the main session of its subagent tree", () => {
 				},
 			});
 			// A cold revive restores the selector saved in the child's transcript, so the registry must know that model.
+			// It lists it among all its models too: once the registry holds the model, park drops the warm cache's copy
+			// and a warm revive resolves the spawn's model there.
 			const catalogFind = modelRegistry.find.bind(modelRegistry);
 			vi.spyOn(modelRegistry, "find").mockImplementation((provider, id) =>
 				provider === mock.provider && id === mock.id ? mock : catalogFind(provider, id),
@@ -757,6 +773,8 @@ describe("runSubprocess names the main session of its subagent tree", () => {
 			vi.spyOn(modelRegistry, "hasProvider").mockImplementation(
 				provider => provider === mock.provider || catalogHasProvider(provider),
 			);
+			const catalogAll = modelRegistry.getAll.bind(modelRegistry);
+			vi.spyOn(modelRegistry, "getAll").mockImplementation(kind => [mock, ...catalogAll(kind)]);
 			const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
 			vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [mock, ...catalogAvailable(kind)]);
 			const settings = Settings.isolated({
@@ -825,6 +843,29 @@ describe("runSubprocess names the main session of its subagent tree", () => {
 				.list()
 				.find(ref => ref.parentId === "Child");
 		}
+
+		it("hands a warm-revived child its spawn's root, so the grandchild its task tool spawns joins that tree", async () => {
+			// Regression: a parked subagent revived warm passes on no root, so a subagent it spawns names no main
+			// session and leaves that session's subagent tree cost.
+			const run = await spawnAndPark(ROOT_SESSION_ID);
+			try {
+				await run.wake(localSession(await AgentLifecycleManager.global().ensureLive("Child")));
+
+				expect(grandchild()?.history?.rootSessionId).toBe(ROOT_SESSION_ID);
+				// The main session's total, taken by its id alone, as in a run with no session file.
+				expect(
+					sumSubagentTreeCost({
+						refs: AgentRegistry.global().list(),
+						observers: new SessionObserverRegistry(),
+						rootSessionFile: undefined,
+						rootSessionId: ROOT_SESSION_ID,
+						sessionCosts: new WeakMap(),
+					}).cost,
+				).toBeCloseTo(0.5, 10);
+			} finally {
+				run.close();
+			}
+		}, 60_000);
 
 		it("hands a cold-revived child the root its record names, not the live one, so its grandchild joins that tree", async () => {
 			// Regression: a subagent revived from its transcript passes on no root, or the live main session's after a

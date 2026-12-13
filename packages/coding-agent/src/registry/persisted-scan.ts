@@ -592,8 +592,14 @@ export async function scanPersistedSubagents(
 	const vibeOwned = () => (vibeOwnedIds ??= readPersistedVibeChildIds(sessionFile, shouldContinue, storage));
 	const root = sessionFile.slice(0, -6);
 	// The main session a restored agent's record names (`history.rootSessionId`): the one whose tree this restores.
+	// A subagent's own transcript names that subagent's session in its header, which is no main session's.
+	const scanner = options.rootParentId === undefined ? undefined : registry.get(options.rootParentId);
 	let rootSessionId: Promise<string | undefined> | undefined;
-	const readRootSessionId = () => (rootSessionId ??= readSessionHeaderId(sessionFile, storage));
+	const readRootSessionId = () =>
+		(rootSessionId ??=
+			options.rootParentId !== undefined && scanner?.kind !== "main"
+				? Promise.resolve(scanner?.history?.rootSessionId)
+				: readSessionHeaderId(sessionFile, storage));
 	const transcripts: PersistedTranscript[] = [];
 	await registerPersistedSubagentsFromDir(
 		registry,

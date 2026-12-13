@@ -437,6 +437,15 @@ export async function ensurePersistedRoster(
  * misattribute another session's children to `MAIN_AGENT_ID` in a process with
  * several concurrent top-level sessions. Nested grandchildren are unaffected —
  * they already inherit their direct parent's id from the recursive scan.
+ *
+ * Each agent a scan restores records the main session whose tree it joins
+ * (`history.rootSessionId`): the one `sessionFile`'s header names, when that
+ * is a main session's transcript. A scan scoped to a subagent's own transcript
+ * (`rootParentId` names a subagent or advisor) takes the main session that
+ * agent's record names instead, or records none: that header names the
+ * subagent's own session, which is no main session's. A scan scoped to an
+ * agent the registry does not hold records none too, since it cannot tell
+ * which kind of transcript it reads.
  */
 export async function registerPersistedSubagents(
 	registry: AgentRegistryApi,
