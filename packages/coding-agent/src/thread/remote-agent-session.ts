@@ -207,7 +207,7 @@ function emptyPublishedState(): PublishedSessionState {
 }
 
 /** View state of a mirror main has not watched yet. */
-export function emptyViewState(): SessionViewState {
+function emptyViewState(): SessionViewState {
 	return {
 		providerSessionId: "",
 		sessionName: undefined,
