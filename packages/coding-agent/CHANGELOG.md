@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Cancelling an `ssh://` directory listing now stops it at once, even while a background process on the remote keeps its output open
+- Cancelling an `ssh://` directory listing now stops it at once, even while a background process on the remote keeps its output open ([#22802](https://github.com/can1357/oh-my-pi/pull/22802) by [@sjawhar](https://github.com/sjawhar))
 
 ## [18.18.6] - 2026-11-09
 
