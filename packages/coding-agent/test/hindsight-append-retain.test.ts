@@ -1925,6 +1925,8 @@ describe("Hindsight append retain: actions, metadata and cut texts", () => {
 		details: { path: path.join(dir.path(), "src/b.ts"), diff: "+export const b = 1;\n" },
 	});
 	const readC: ToolStep = { id: "call-read-c", name: "read", args: { path: "src/c.ts" }, resultText: "contents of c" };
+	const readD: ToolStep = { id: "call-read-d", name: "read", args: { path: "src/d.ts" }, resultText: "contents of d" };
+	const readE: ToolStep = { id: "call-read-e", name: "read", args: { path: "src/e.ts" }, resultText: "contents of e" };
 	const issue = { text: "ACME-1", type: "issue" };
 	const file = (text: string) => ({ text, type: "file" });
 
@@ -1979,7 +1981,7 @@ describe("Hindsight append retain: actions, metadata and cut texts", () => {
 		expect(sortEntities(next?.entities)).toEqual(sortEntities([issue, file("src/c.ts")]));
 	});
 
-	it("the whole-document replace after a failed append names the issue and only the files of its own window", async () => {
+	it("the whole-document replace after a failed append names the issue, the failed window's files and its own, not a completed window's", async () => {
 		const dir = tempDir();
 		await initGitRepo(dir);
 		const bank = new FakeBank();
@@ -1999,12 +2001,43 @@ describe("Hindsight append retain: actions, metadata and cut texts", () => {
 
 		const after = bank.requests.slice(fromReq);
 		expect(after.map(req => [req.updateMode, sortEntities(req.entities)])).toEqual([
-			["replace", sortEntities([issue, file("src/c.ts")])],
+			["replace", sortEntities([issue, file("src/b.ts"), file("src/c.ts")])],
 		]);
 		expect(messageTexts(after[0]?.content ?? "")).toContain("edit file b");
 	});
 
-	it("a whole-file copy's replace that repairs its parent's document names the issue alone", async () => {
+	it("a completed replace secures every earlier window, so a later replace names only windows lost after it", async () => {
+		const dir = tempDir();
+		await initGitRepo(dir);
+		const bank = new FakeBank();
+		const omp = new Process(newSession(dir), bank, actionsConfig());
+		appendToolTurn(omp, "read file a", "Read a.", [readA]);
+		await omp.endTurn();
+		const failB = bank.next("fail-later");
+		appendToolTurn(omp, "edit file b", "Edited b.", [editB(dir)]);
+		await omp.endTurn();
+		await arrival(failB, "the fail-later append of the edit of b");
+		bank.failOperation(expectUuid(heldRequest(failB).operationId));
+		appendToolTurn(omp, "read file c", "Read c.", [readC]);
+		await omp.endTurn();
+		const failD = bank.next("fail-later");
+		appendToolTurn(omp, "read file d", "Read d.", [readD]);
+		await omp.endTurn();
+		await arrival(failD, "the fail-later append of the read of d");
+		bank.failOperation(expectUuid(heldRequest(failD).operationId));
+
+		const fromReq = bank.requests.length;
+		appendToolTurn(omp, "read file e", "Read e.", [readE]);
+		await omp.endTurn();
+		await omp.exit();
+
+		const after = bank.requests.slice(fromReq);
+		expect(after.map(req => [req.updateMode, sortEntities(req.entities)])).toEqual([
+			["replace", sortEntities([issue, file("src/d.ts"), file("src/e.ts")])],
+		]);
+	});
+
+	it("a whole-file copy's replace that repairs its parent's document names the issue and the failed window's files", async () => {
 		const dir = tempDir();
 		await initGitRepo(dir);
 		const bank = new FakeBank();
@@ -2031,7 +2064,7 @@ describe("Hindsight append retain: actions, metadata and cut texts", () => {
 		const childReqs = bank.requests.slice(fromReq);
 		const repair = childReqs.find(req => req.documentId === parentDocId && req.updateMode === "replace");
 		expect(repair).toBeDefined();
-		expect(repair?.entities).toEqual([issue]);
+		expect(sortEntities(repair?.entities)).toEqual(sortEntities([issue, file("src/b.ts")]));
 		const childWrite = childReqs.find(req => req.documentId !== parentDocId);
 		expect(sortEntities(childWrite?.entities)).toEqual(sortEntities([issue, file("src/c.ts")]));
 	});

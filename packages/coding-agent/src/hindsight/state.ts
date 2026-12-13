@@ -17,12 +17,14 @@ import {
 	appendDocumentId,
 	appendOperationId,
 	appendRequestText,
+	FILE_ENTITY_TYPE,
 	findAppendState,
 	nextAppendWindow,
 	persistAppendClaim,
 	persistAppendMarker,
 	type UnfinishedAppend,
 	unfinishedAppendOf,
+	unsecuredWindowFiles,
 } from "./append-entry";
 import { type BankScope, ensureBankExists, type HindsightBankSet, hindsightRecallScope } from "./bank";
 import {
@@ -1069,9 +1071,13 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				if (state.openOperationIds.length > 0) {
 					const read = await this.#readOperations(state.openOperationIds);
 					if (!this.#ownsSession(sessionManager, ownership)) return;
-					if (read.lost || read.open.length !== state.openOperationIds.length) {
-						state = { ...state, openOperationIds: read.open, replaceNext: state.replaceNext || read.lost };
-						this.#writeAppendState(sessionManager, scope, documentId, state);
+					if (read.lost.length > 0 || read.open.length !== state.openOperationIds.length) {
+						state = {
+							...state,
+							openOperationIds: read.open,
+							replaceNext: state.replaceNext || read.lost.length > 0,
+						};
+						this.#writeAppendState(sessionManager, scope, documentId, state, undefined, read.lost);
 					}
 					if (read.open.length > 0) {
 						this.#holdAppendRetain(forced, ownership);
@@ -1122,7 +1128,8 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				const files = [...new Set(window.flatMap(record => record.files))];
 				const entities: RetainEntity[] = [
 					...this.#keyEntities(storedMetadata),
-					...files.map(file => ({ text: stored(file), type: "file" })),
+					...files.map(file => ({ text: stored(file), type: FILE_ENTITY_TYPE })),
+					...(replace ? unsecuredWindowFiles(entries, scope, documentId) : []),
 				];
 				const data = {
 					version: 1 as const,
@@ -1169,9 +1176,10 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 
 	/**
 	 * Sends `claim` as it was claimed (its joined parts, or for a replace every earlier claim's
-	 * text and its own; its metadata; its own entities), then records the answer in a marker while
+	 * text and its own; its metadata; its entities), then records the answer in a marker while
 	 * the claim is still the newest record of its scope. Hindsight attaches supplied entities to
-	 * each extracted fact, so earlier windows' files must not accumulate on later writes.
+	 * each extracted fact, so earlier windows' files reach a later write only while no completed
+	 * write secured their text ({@link unsecuredWindowFiles}).
 	 * `resend`: the document's open operations, its own included, are read after the answer.
 	 * Undefined when this run must stop, sending or writing nothing more.
 	 */
@@ -1217,10 +1225,12 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				? [...new Set([...prior.openOperationIds, operationId])]
 				: prior.openOperationIds;
 		let replaceNext = outcome === "conflict" || outcome === "no-text" || (prior.replaceNext && !data.replace);
+		let lost: string[] = [];
 		if (resend && open.length > 0) {
 			const read = await this.#readOperations(open);
 			open = read.open;
-			replaceNext ||= read.lost;
+			lost = read.lost;
+			replaceNext ||= lost.length > 0;
 		}
 		if (!this.#mayComplete(sessionManager, ownership, claim.entryId, claim.lastEntryId)) return undefined;
 		persistAppendMarker(sessionManager, {
@@ -1233,6 +1243,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			replaceNext,
 			refused: outcome === "refused",
 			...(outcome === "refused" && data.firstEntryCodes ? { firstEntryCodes: data.firstEntryCodes } : {}),
+			...(lost.length > 0 ? { lostOperationCodes: lost.map(toCodes) } : {}),
 		});
 		return outcome;
 	}
@@ -1285,7 +1296,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			operationCodes: toCodes(operationId),
 			replace: true,
 			parts: [],
-			entities: this.#keyEntities(claim.data.metadata),
+			entities: [...this.#keyEntities(claim.data.metadata), ...unsecuredWindowFiles(entries, scope, documentId)],
 		});
 	}
 
@@ -1306,6 +1317,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		documentId: string,
 		state: AppendDocumentState,
 		lastEntryId?: string,
+		lostOperationIds: readonly string[] = [],
 	): void {
 		const entries = sessionManager.getEntries();
 		if (findUnfinishedRecord(entries, scope)) return;
@@ -1320,13 +1332,14 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			openOperationCodes: state.openOperationIds.map(toCodes),
 			replaceNext: state.replaceNext,
 			refused: false,
+			...(lostOperationIds.length > 0 ? { lostOperationCodes: lostOperationIds.map(toCodes) } : {}),
 		});
 	}
 
-	/** Reads each operation of `ids`: those still open, and whether any ended without its write applied. */
-	async #readOperations(ids: readonly string[]): Promise<{ open: string[]; lost: boolean }> {
+	/** Reads each operation of `ids`: those still open, and those that ended without their write applied. */
+	async #readOperations(ids: readonly string[]): Promise<{ open: string[]; lost: string[] }> {
 		const open: string[] = [];
-		let lost = false;
+		const lost: string[] = [];
 		for (const id of ids) {
 			let status: string | undefined;
 			try {
@@ -1345,7 +1358,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 					? FINAL_OPERATION_STATES[status]
 					: undefined;
 			if (final === undefined) open.push(id);
-			else if (final === "lost") lost = true;
+			else if (final === "lost") lost.push(id);
 		}
 		return { open, lost };
 	}
