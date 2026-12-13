@@ -208,6 +208,7 @@ pub enum Address {
 /// A single part of an RE replacement
 pub enum ReplacementPart {
 	Literal(String),      // Normal text
+	Bytes(Vec<u8>),       // Text that holds a byte of a numeric escape that is no character
 	WholeMatch,           // &
 	Group(u32),           // \1 to \9
 	Case(CaseConversion), // \U, \L, \E, \u, \l (GNU extension)
@@ -383,6 +384,7 @@ impl ReplacementTemplate {
 		for part in &self.parts {
 			match part {
 				ReplacementPart::Literal(s) => case.append(s.as_bytes(), result),
+				ReplacementPart::Bytes(bytes) => case.append(bytes, result),
 				ReplacementPart::WholeMatch => case.append(caps.get(0).unwrap().as_bytes(), result),
 				ReplacementPart::Group(n) => {
 					case.append(caps.get(*n as usize).map_or(&[][..], |m| m.as_bytes()), result);
@@ -399,6 +401,7 @@ impl ReplacementTemplate {
 		for part in &self.parts {
 			match part {
 				ReplacementPart::Literal(s) => case.append(s.as_bytes(), result),
+				ReplacementPart::Bytes(bytes) => case.append(bytes, result),
 				ReplacementPart::WholeMatch => case.append(m.as_bytes(), result),
 				ReplacementPart::Group(_) => panic!("unexpected Regex group replacement"),
 				ReplacementPart::Case(conversion) => case.set(*conversion),
@@ -1493,7 +1496,7 @@ pub fn compile_replacement(
 	posix: bool,
 ) -> SedResult<ReplacementTemplate> {
 	let mut parts = Vec::new();
-	let mut literal = String::new();
+	let mut literal = Vec::new();
 
 	let delimiter = line.current();
 	line.advance();
@@ -1503,7 +1506,7 @@ pub fn compile_replacement(
 			c if c == delimiter => {
 				line.advance(); // skip closing delimiter
 				if !literal.is_empty() {
-					parts.push(ReplacementPart::Literal(literal));
+					parts.push(literal_part(literal));
 				}
 				return Ok(ReplacementTemplate::new(parts));
 			},
@@ -1514,7 +1517,7 @@ pub fn compile_replacement(
 				// An escaped newline continues the replacement on the next line.
 				if line.eol() {
 					if let Some(next_line_string) = lines.next_line()? {
-						literal.push('\n');
+						literal.push(b'\n');
 						*line = ScriptCharProvider::new(&next_line_string);
 						continue;
 					}
@@ -1527,7 +1530,7 @@ pub fn compile_replacement(
 						let ref_num = c.to_digit(10).unwrap();
 
 						if !literal.is_empty() {
-							parts.push(ReplacementPart::Literal(std::mem::take(&mut literal)));
+							parts.push(literal_part(std::mem::take(&mut literal)));
 						}
 						if ref_num == 0 {
 							parts.push(ReplacementPart::WholeMatch);
@@ -1541,21 +1544,21 @@ pub fn compile_replacement(
 					// of the replacement, where a case conversion that a NUL
 					// ended starts again.
 					'\\' | '&' => {
-						literal.push(line.current());
-						parts.push(ReplacementPart::Literal(std::mem::take(&mut literal)));
+						literal.push(line.current() as u8);
+						parts.push(literal_part(std::mem::take(&mut literal)));
 						line.advance();
 					},
 
 					// Literal delimiter
 					v if v == delimiter => {
-						literal.push(line.current());
+						push_char(&mut literal, line.current());
 						line.advance();
 					},
 
 					// Case conversion
 					c @ ('U' | 'L' | 'E' | 'u' | 'l') if !posix => {
 						if !literal.is_empty() {
-							parts.push(ReplacementPart::Literal(std::mem::take(&mut literal)));
+							parts.push(literal_part(std::mem::take(&mut literal)));
 						}
 						parts.push(ReplacementPart::Case(match c {
 							'U' => CaseConversion::Upper,
@@ -1578,16 +1581,22 @@ pub fn compile_replacement(
 							parse_char_escape(line)
 						};
 						if let Some(decoded) = decoded {
-							literal.push(decoded);
+							if numeric {
+								// GNU writes the byte that the escape names;
+								// `\d` and `\o` give their value modulo 256.
+								literal.push(decoded as u8);
+							} else {
+								push_char(&mut literal, decoded);
+							}
 							// GNU reads `\c\\` as one escape, the control character
 							// of `\`, so what follows it is plain text.
 							if control && decoded == '\x1c' && !line.eol() && line.current() == '\\' {
 								line.advance();
 							}
-							// GNU reads a numeric escape that gives `&` or `\` as
-							// `\&` or `\\`, which end a piece.
-							if numeric && matches!(decoded, '&' | '\\') {
-								parts.push(ReplacementPart::Literal(std::mem::take(&mut literal)));
+							// GNU reads a numeric escape whose byte, after the
+							// modulo, is `&` or `\` as `\&` or `\\`, which end a piece.
+							if numeric && matches!(decoded as u8, b'&' | b'\\') {
+								parts.push(literal_part(std::mem::take(&mut literal)));
 							}
 						} else {
 							// GNU drops the backslash of an unknown escape, which
@@ -1595,11 +1604,11 @@ pub fn compile_replacement(
 							// It copies an escaped non-ASCII character as it is.
 							let c = line.current();
 							if c.is_ascii() {
-								literal.push(c);
-								parts.push(ReplacementPart::Literal(std::mem::take(&mut literal)));
+								literal.push(c as u8);
+								parts.push(literal_part(std::mem::take(&mut literal)));
 							} else {
 								if !literal.is_empty() {
-									parts.push(ReplacementPart::Literal(std::mem::take(&mut literal)));
+									parts.push(literal_part(std::mem::take(&mut literal)));
 								}
 								parts.push(ReplacementPart::Unconverted(c));
 							}
@@ -1611,14 +1620,14 @@ pub fn compile_replacement(
 
 			'&' => {
 				if !literal.is_empty() {
-					parts.push(ReplacementPart::Literal(std::mem::take(&mut literal)));
+					parts.push(literal_part(std::mem::take(&mut literal)));
 				}
 				parts.push(ReplacementPart::WholeMatch);
 				line.advance();
 			},
 
 			c => {
-				literal.push(c);
+				push_char(&mut literal, c);
 				line.advance();
 			},
 		}
@@ -1626,6 +1635,20 @@ pub fn compile_replacement(
 
 	// An unescaped newline ends the line before the closing delimiter.
 	compilation_error(lines, line, ERR_UNTERMINATED_S)
+}
+
+/// Append `ch`, as UTF-8, to the bytes of a piece of replacement text.
+fn push_char(bytes: &mut Vec<u8>, ch: char) {
+	bytes.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+}
+
+/// A piece of replacement text. One that holds a byte that a numeric escape
+/// wrote and no character has keeps its bytes.
+fn literal_part(bytes: Vec<u8>) -> ReplacementPart {
+	match String::from_utf8(bytes) {
+		Ok(text) => ReplacementPart::Literal(text),
+		Err(err) => ReplacementPart::Bytes(err.into_bytes()),
+	}
 }
 
 // Handles s
@@ -5573,8 +5596,10 @@ impl ReadLineCursor {
 #[derive(Debug, PartialEq, Eq)]
 pub struct IOChunk<'a> {
 	utf8_valid: Cell<Option<bool>>,
-	/// Whether a byte step or a byte escape changed this pattern space in
-	/// this cycle ([`crate::sed::fast_regex::Regex::reading_as_gnu`]).
+	/// Whether the pattern space now holds text that a substitution inserted
+	/// at an empty match inside a character, the one-byte step GNU takes, so
+	/// that later commands read its bytes
+	/// ([`crate::sed::fast_regex::Regex::reading_as_gnu`]).
 	touched_by_bytes: bool,
 	content:       IOChunkContent<'a>,
 }
@@ -5585,15 +5610,17 @@ impl<'a> IOChunk<'a> {
 		Self { utf8_valid: Cell::new(None), touched_by_bytes: false, content }
 	}
 
-	/// Whether a byte step or a byte escape changed the pattern space in this
-	/// cycle; a new line starts untouched.
+	/// Whether the pattern space now holds text that a substitution inserted
+	/// at an empty match inside a character. A partial or no-op substitution
+	/// keeps the value, a substitution of the whole line sets it anew, and
+	/// `g`, `x`, `z`, `e` and `s///e` clear it; a new line starts without it.
 	pub fn touched_by_bytes(&self) -> bool {
 		self.touched_by_bytes
 	}
 
-	/// Records that a byte step or a byte escape changed the pattern space.
-	pub fn touch_by_bytes(&mut self) {
-		self.touched_by_bytes = true;
+	/// Sets the value that [`Self::touched_by_bytes`] reads.
+	pub fn set_touched_by_bytes(&mut self, touched: bool) {
+		self.touched_by_bytes = touched;
 	}
 
 	/// Clear the object's contents, converting it into Owned if needed.
@@ -5635,9 +5662,11 @@ impl<'a> IOChunk<'a> {
 		}
 	}
 
-	/// Replace the pattern space, reusing an owned buffer when possible.
+	/// Replace the pattern space, reusing an owned buffer when possible; this
+	/// clears [`Self::touched_by_bytes`].
 	pub fn copy_bytes(&mut self, bytes: &[u8], terminated: bool) {
 		self.utf8_valid.set(None);
+		self.touched_by_bytes = false;
 		match &mut self.content {
 			IOChunkContent::Owned { content, terminated: old_terminated, .. } => {
 				content.clear();
@@ -5651,7 +5680,8 @@ impl<'a> IOChunk<'a> {
 		}
 	}
 
-	/// Replace the pattern space with raw bytes.
+	/// Replace the pattern space with raw bytes; this keeps
+	/// [`Self::touched_by_bytes`].
 	pub fn set_bytes(&mut self, content: Vec<u8>, terminated: bool) {
 		self.utf8_valid.set(None);
 		self.content = IOChunkContent::new_owned(content, terminated);
@@ -7784,9 +7814,8 @@ pub fn remove_escapes(pattern: &str) -> String {
 /// the engines read a line that is UTF-8 in a UTF-8 locale, and Oniguruma
 /// reads the other lines a byte at a time. Literal matches need no decoding.
 pub enum Regex {
-	/// A needle of bytes, with each byte escape as its byte, and whether the
-	/// pattern holds a byte escape.
-	Literal(LiteralMatcher, bool),
+	/// A needle of bytes, with each byte escape as its byte.
+	Literal(LiteralMatcher),
 	Unicode(RustRegex, RawRegex),
 	Fancy(FancyRegex, RawRegex),
 }
@@ -7825,8 +7854,9 @@ pub struct RawRegex {
 enum ValidLines {
 	/// None of them.
 	None,
-	/// A line that a byte step or a byte escape changed in this cycle
-	/// ([`IOChunk::touched_by_bytes`]), where GNU's bytes show.
+	/// A line that holds text a substitution inserted at an empty match
+	/// inside a character ([`IOChunk::touched_by_bytes`]), where GNU's bytes
+	/// show.
 	Touched,
 	/// Every line.
 	All,
@@ -7965,7 +7995,7 @@ impl Regex {
 			let pattern = ensure_dotall(pattern);
 			Ok(Self::Unicode(RustRegex::new(&pattern)?, RawRegex::new(pattern)))
 		} else {
-			Ok(Self::Literal(LiteralMatcher::new(pattern), false))
+			Ok(Self::Literal(LiteralMatcher::new(pattern)))
 		}
 	}
 
@@ -7993,22 +8023,22 @@ impl Regex {
 	/// that holds one.
 	///
 	/// Two kinds of pattern keep the engines' reading of a line that is UTF-8
-	/// where no byte step or byte escape changed it in this cycle: in a UTF-8
-	/// locale a pattern with a byte escape and a character outside ASCII,
-	/// which Oniguruma reads as its bytes; in the C locale a pattern whose
-	/// first match the engines take where GNU takes the longest
-	/// ([`first_match_shows`]), or that holds an escape class the translation
-	/// leaves to `main`'s reading ([`holds_engine_escape_class`]), as they do
-	/// on `main`.
+	/// unless the line holds text a substitution inserted inside a character
+	/// ([`IOChunk::touched_by_bytes`]): in a UTF-8 locale a pattern with a
+	/// byte escape and a character outside ASCII, which Oniguruma reads as its
+	/// bytes; in the C locale a pattern whose first match the engines take
+	/// where GNU takes the longest ([`first_match_shows`]), or that holds an
+	/// escape class the translation leaves to `main`'s reading
+	/// ([`holds_engine_escape_class`]), as they do on `main`. A numeric escape
+	/// in a pattern does not mark the line, whether it matched or not.
 	///
 	/// `marked` is the translated pattern with each numeric escape of a byte
 	/// as the engines' escape of that byte ([`escaped_byte`]), if it holds any.
 	pub fn reading_as_gnu(mut self, marked: Option<&str>, utf8: bool) -> Result<Self, Box<dyn Error>> {
 		let raw = match &mut self {
-			Self::Literal(needle, escapes) => {
+			Self::Literal(needle) => {
 				if let Some(marked) = marked {
 					*needle = LiteralMatcher::with_byte_escapes(marked);
-					*escapes = true;
 				}
 				return Ok(self);
 			},
@@ -8056,14 +8086,6 @@ impl Regex {
 		Ok(if read_by_bytes { raw.compiled(chunk.as_bytes()).ok() } else { None })
 	}
 
-	/// Whether the pattern holds a byte escape.
-	pub fn holds_byte_escapes(&self) -> bool {
-		match self {
-			Self::Literal(_, escapes) => *escapes,
-			Self::Unicode(_, raw) | Self::Fancy(_, raw) => raw.marked.is_some(),
-		}
-	}
-
 	/// Check if the regex matches the content of the IOChunk.
 	pub fn is_match(&self, chunk: &IOChunk) -> SedResult<bool> {
 		if let Some((re, _)) = self.raw_for(chunk)? {
@@ -8071,7 +8093,7 @@ impl Regex {
 		}
 
 		match self {
-			Self::Literal(m, _) => Ok(m.is_match(chunk.as_bytes())),
+			Self::Literal(m) => Ok(m.is_match(chunk.as_bytes())),
 			Self::Unicode(re, _) => Ok(re.is_match(chunk.as_str().unwrap())),
 			Self::Fancy(re, _) => Ok(re.is_match(chunk.as_str().unwrap())?),
 		}
@@ -8116,7 +8138,7 @@ impl Regex {
 		}
 
 		match self {
-			Self::Literal(m, _) => {
+			Self::Literal(m) => {
 				for (start, end, text) in m.iter(chunk.as_bytes()) {
 					if visit(Captures::Literal(Match { start, end, text }))?.is_break() {
 						break;
@@ -8165,7 +8187,7 @@ impl Regex {
 		}
 
 		match self {
-			Self::Literal(m, _) => Ok(m.find(bytes)
+			Self::Literal(m) => Ok(m.find(bytes)
 				.map(|(start, end, text)| Captures::Literal(Match { start, end, text }))),
 			Self::Unicode(re, _) => Ok(re.captures(chunk.as_str().unwrap()).map(Captures::Unicode)),
 			Self::Fancy(re, _) => Ok(re.captures(chunk.as_str().unwrap())?.map(Captures::Fancy)),
@@ -8186,7 +8208,7 @@ impl Regex {
 		}
 
 		match self {
-			Self::Literal(m, _) => Ok(m.find(bytes).map(|(start, end, text)| Match { start, end, text })),
+			Self::Literal(m) => Ok(m.find(bytes).map(|(start, end, text)| Match { start, end, text })),
 			Self::Unicode(re, _) => Ok(re.find(chunk.as_str().unwrap())
 				.map(|m| Match { start: m.start(), end: m.end(), text: m.as_str().as_bytes() })),
 			Self::Fancy(re, _) => Ok(re.find(chunk.as_str().unwrap())?
@@ -9587,12 +9609,14 @@ fn substitute(
 	let mut result = Vec::new();
 	let mut last_end = 0;
 	let mut replaced = false;
+	let mut covered = 0;
 	let mut before_match = |result: &mut Vec<u8>, start: usize, end: usize| {
 		if !replaced {
 			result.reserve(text.len());
 			replaced = true;
 		}
 		result.extend_from_slice(&text[last_end..start]);
+		covered += end - start;
 		last_end = end;
 	};
 
@@ -9640,16 +9664,23 @@ fn substitute(
 		return Ok(());
 	}
 	result.extend_from_slice(&text[last_end..]);
-	let changed_by_bytes = (inside_character || regex.holds_byte_escapes()) && result != text;
+	// A replacement of the whole line gives it a value of its own; any other
+	// keeps what an insertion inside a character before it did. `set_bytes`
+	// keeps the flag, which changes only where the line and the value do.
+	let was_touched = pattern.touched_by_bytes();
+	let whole = !text.is_empty() && covered == text.len();
+	let touched = inside_character || (!whole && was_touched);
+	let retouch = touched != was_touched && result != text;
 	pattern.set_bytes(result, pattern.is_terminated());
-	if changed_by_bytes {
-		pattern.touch_by_bytes();
+	if retouch {
+		pattern.set_touched_by_bytes(touched);
 	}
 
 	if sub.execute {
 		let mut shell_out = shell_output(pattern.as_bytes(), host)?;
 		trim_line_end(&mut shell_out, context.separator());
 		pattern.set_bytes(shell_out, pattern.is_terminated());
+		pattern.set_touched_by_bytes(false);
 	}
 
 	if sub.print_flag {
@@ -9886,6 +9917,7 @@ fn process_file(
 						let mut shell_out = shell_output(pattern.as_bytes(), host)?;
 						trim_line_end(&mut shell_out, separator);
 						pattern.set_bytes(shell_out, pattern.is_terminated());
+						pattern.set_touched_by_bytes(false);
 					} else {
 						// Output the command's output before the end-of-cycle print.
 						let shell_out = shell_output(shell_cmd.as_bytes(), host)?;
@@ -10063,6 +10095,8 @@ fn process_file(
 						std::mem::swap(pat_terminated, &mut context.hold.terminated);
 					}
 					std::mem::swap(pat_content, &mut context.hold.content);
+					// The hold space's value replaces it whole.
+					pattern.set_touched_by_bytes(false);
 				},
 				'y' => {
 					let trans = extract_variant!(command, Transliteration);
@@ -12241,6 +12275,22 @@ mod tests {
 			("C", &b"\xf4\x8f\xbe\x80\n"[..], &["s/[\u{10ff80}]/X/"][..], 0, &b"X\x8f\xbe\x80\n"[..]),
 			("C", &b"1\xd9\xa12\n"[..], &[r"s/x*\D*/-/999;s/x*\D*/-/2"][..], 0, &b"1-\xd9\xa12\n"[..]),
 			("C", &b"1\xd9\xa12\n"[..], &[r"s/x*\D*//g;s/x*\D*/-/2"][..], 0, &b"1-\xd9\xa12\n"[..]),
+			("C", &b"\xc3\xa9a\n"[..], &[r"s/\xFF\|a/b/;s/x*\|b/-/4"][..], 0, &b"\xc3\xa9b\n"[..]),
+			("C", &b"\xc3\xa9a\n"[..], &[r"s/a\|\xFF/b/;s/x*\|b/-/4"][..], 0, &b"\xc3\xa9b\n"[..]),
+			("C", &b"\xc3\xa9a\n"[..], &[r"s/\xFF\|^/X/;s/x*\|a/-/5"][..], 0, &b"X\xc3\xa9a\n"[..]),
+			("C", &b"\xc3\xa9a\n"[..], &[r"s/\xC3/X/;s/X/\xC3/;s/x*\|a/-/4"][..], 0, &b"\xc3\xa9a\n"[..]),
+			("C.UTF-8", &b"\xc3\xa9a\n"[..], &[r"s/\xC3/X/;s/X/\xC3/;s/x*\|a/-/4"][..], 0, &b"\xc3\xa9a\n"[..]),
+			("C", &b"\xc3\xa9a\n"[..], &[r"h;s/\xC3/X/;g;s/x*\|a/-/4"][..], 0, &b"\xc3\xa9a\n"[..]),
+			("C", &b"\xc3\xa9a\n"[..], &[r"h;s/\xC3/X/;x;s/x*\|a/-/4"][..], 0, &b"\xc3\xa9a\n"[..]),
+			("C", &b"\xc3\xa9a\n"[..], &[r"s/\xC3/X/;z;s/^/éa/;s/x*\|a/-/4"][..], 0, &b"\xc3\xa9a\n"[..]),
+			("C", &b"\xc3\xa9a\n"[..], &[r"h;s/\xC3/X/;z;g;s/x*\|a/-/4"][..], 0, &b"\xc3\xa9a\n"[..]),
+			("C", &b"\xc3\xa9a\n"[..], &[r"s/\xC3/X/;s/.*/éa/;s/x*\|a/-/4"][..], 0, &b"\xc3\xa9a\n"[..]),
+			("C", &b"\xc3\xa9a\n"[..], &[r"h;s/\xC3/X/;g;s/\x61/b/;s/x*\|b/-/4"][..], 0, &b"\xc3\xa9b\n"[..]),
+			("C", &b"\xc3\xa9a\n"[..], &[r"s/\xC3/X/;z;s/^/éa/;s/\x61/b/;s/x*\|b/-/4"][..], 0, &b"\xc3\xa9b\n"[..]),
+			("C", &b"\xc3\xa9\xffa\n"[..], &["-e", r"s/\xFF/X/;s/.*/printf '\\303\\251a\\n'/", "-e", r"e", "-e", r"s/x*\|a/-/4"][..], 0, &b"\xc3\xa9a\n"[..]),
+			("C", &b"\xc3\xa9\xffa\n"[..], &[r"s/\xFF/X/;s/.*/printf '\\303\\251a\\n'/e;s/x*\|a/-/4"][..], 0, &b"\xc3\xa9a\n"[..]),
+			("C", &b"\xc3\xa9\xffa\n"[..], &[r"s/\xFF/X/;s/.*/éa/;s/x*\|a/-/4"][..], 0, &b"\xc3\xa9a\n"[..]),
+			("C", &b"\xc3\xa9\xc3\xa9a\n"[..], &[r"s/\xFF\|é/E/;s/x*\|a/-/5"][..], 0, &b"E\xc3\xa9a\n"[..]),
 		] {
 			let (mut host, capture) = Host::for_test("sed", stdin, "/");
 			host.set_test_var("LC_ALL", locale);
@@ -12543,6 +12593,34 @@ mod tests {
 			let (code, capture) = crate::host::run_util::<Sed>(&[script], "a\n", "/");
 			let stdout = capture.stdout();
 			assert_eq!((code, stdout.as_slice()), (0, expected), "{script}: {}", capture.err());
+		}
+	}
+
+	#[test]
+	fn a_numeric_escape_in_a_replacement_writes_its_byte() {
+		// Each row is GNU sed 4.9's measured output. `\xC3` writes the byte
+		// `c3`, not the character U+00C3, and `\d` and `\o` give their value
+		// modulo 256. A conversion reads the bytes that follow each other.
+		for (locale, stdin, script, expected) in [
+			("C", &b"a\n"[..], r"s/a/\xC3/", &b"\xc3\n"[..]),
+			("C.UTF-8", &b"a\n"[..], r"s/a/\xC3/", &b"\xc3\n"[..]),
+			("C", &b"a\n"[..], r"s/a/\o303/", &b"\xc3\n"[..]),
+			("C.UTF-8", &b"a\n"[..], r"s/a/\d195/", &b"\xc3\n"[..]),
+			("C", &b"a\n"[..], r"s/a/\xC3\xA9/", &b"\xc3\xa9\n"[..]),
+			("C.UTF-8", &b"a\n"[..], r"s/a/\xC3b/", &b"\xc3b\n"[..]),
+			("C", &b"a\n"[..], r"s/a/\d999/", &b"\xe7\n"[..]),
+			("C.UTF-8", &b"a\n"[..], r"s/a/\o777/", &b"\xff\n"[..]),
+			("C.UTF-8", &b"a\n"[..], r"s/a/\U\xC3\xA9/", &b"\xc3\x89\n"[..]),
+			("C.UTF-8", &b"a\n"[..], r"s/a/\U\xE9b/", &b"\xe9B\n"[..]),
+			("C.UTF-8", &b"a\n"[..], r"s/a/\u\xC3b/", &b"\xc3b\n"[..]),
+			("C.UTF-8", &b"a\n"[..], r"s/a/\Uq\x00\xC3\xA9b/", &b"Q\0\xc3\xa9b\n"[..]),
+			("C", &b"a\n"[..], r"s/a/\Uq\x00\d294b/", &b"Q\0&B\n"[..]),
+			("C.UTF-8", &b"a\n"[..], r"s/a/\Uq\x00\o534b/", &b"Q\0\\B\n"[..]),
+		] {
+			let (mut host, capture) = Host::for_test("sed", stdin, "/");
+			host.set_test_var("LC_ALL", locale);
+			let code = Sed { matches: test_matches(&[script]) }.run(&mut host);
+			assert_eq!((code, capture.stdout().as_slice()), (0, expected), "{locale} {script}: {}", capture.err());
 		}
 	}
 
