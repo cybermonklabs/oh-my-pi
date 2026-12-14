@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed a closed or applied `EditSession` keeping its URL resolver callback alive, which held every session that had used the edit tool in memory until exit (backport of [#22012](https://github.com/can1357/oh-my-pi/pull/22012))
+
 ## [18.18.6] - 2026-11-09
 
 ### Fixed
