@@ -39,6 +39,7 @@ import type {
 import { isUsageLimitOutcome, resolveModelServiceTier, streamSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
+import { supportsRateLimitRetryControl } from "@oh-my-pi/pi-ai/utils/rate-limit-retry";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { extractHttpStatusFromError, logger, prompt } from "@oh-my-pi/pi-utils";
 import type { AdvisorConfig } from "@oh-my-pi/pi-tui/overlays/advisor-config";
@@ -1448,6 +1449,7 @@ export class SessionAdvisors {
 			const baseAdvisorStreamFn = this.#advisorStreamFn ?? streamSimple;
 			const advisorStreamFn: StreamFn = (requestModel, context, streamOptions) => {
 				const takeRateLimit =
+					supportsRateLimitRetryControl(requestModel) &&
 					!advisorRef.rateLimitDebtReplayed &&
 					((advisorRef.rateLimitDebts?.length ?? 0) > 0 ||
 						this.#advisorHasRateLimitFallback(advisorRef, requestModel));
@@ -2145,7 +2147,9 @@ export class SessionAdvisors {
 				(assistantFailure !== undefined && AIError.isContextOverflow(assistantFailure, contextWindow))) &&
 			!AIError.isTextAmbiguousContextOverflow(errorId, assistantFailure, contextWindow);
 		if (overflowVeto) {
-			return false;
+			// The fallback cannot accept the context, but a previous model that
+			// fast-failed a 429 may still be able to serve it with its retries.
+			return this.#replayAdvisorRateLimitDebt(advisor, signal);
 		}
 
 		const accountPolicyDenial = AIError.is(errorId, AIError.Flag.AccountPolicy);
@@ -2203,15 +2207,7 @@ export class SessionAdvisors {
 		// retry, mirroring the primary turn-recovery. Only a wait past
 		// retry.maxDelayMs / an exhausted budget falls through to the runtime.
 		const waitOrDecline = (): Promise<boolean> => {
-			// A failed fallback must not discard the provider retries owed to an
-			// earlier 429. Replay that model once, regardless of its cooldown.
-			const debt = advisor.rateLimitDebts?.shift();
-			if (debt) {
-				signal.throwIfAborted();
-				advisor.rateLimitDebtReplayed = true;
-				this.#setAdvisorModel(advisor, debt.model, debt.thinkingLevel);
-				return Promise.resolve(true);
-			}
+			if (this.#replayAdvisorRateLimitDebt(advisor, signal)) return Promise.resolve(true);
 			return usageLimit || timedRateLimit
 				? this.#waitOutAdvisorProviderBlock(
 						advisor,
@@ -2386,6 +2382,16 @@ export class SessionAdvisors {
 			if (this.#host.modelRegistry.hasConfiguredAuth(entry.candidate)) return true;
 		}
 		return false;
+	}
+
+	/** Replay the next early-refused model without bypassing its provider retries. */
+	#replayAdvisorRateLimitDebt(advisor: ActiveAdvisor, signal: AbortSignal): boolean {
+		const debt = advisor.rateLimitDebts?.shift();
+		if (!debt) return false;
+		signal.throwIfAborted();
+		advisor.rateLimitDebtReplayed = true;
+		this.#setAdvisorModel(advisor, debt.model, debt.thinkingLevel);
+		return true;
 	}
 
 	/**

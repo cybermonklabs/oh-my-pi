@@ -12,6 +12,7 @@
  */
 import type { Api, AuthStorage, Model } from "@oh-my-pi/pi-ai";
 import { createAuthGatewayRouter, serveAuthGatewayStdio } from "@oh-my-pi/pi-ai/auth-gateway";
+import { supportsRateLimitRetryControl } from "@oh-my-pi/pi-ai/utils/rate-limit-retry";
 import { getProjectDir, isRecord, logger, postmortem, VERSION } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../config/model-registry";
 import { formatModelStringWithRouting, normalizeModelPatternList, resolveCliModel } from "../config/model-resolver";
@@ -113,6 +114,7 @@ export function createSelectorRouter(
 			// out unable to serve sends the walk back below.
 			const nextCandidateUsable =
 				walkable &&
+				supportsRateLimitRetryControl(model) &&
 				(tookRateLimitFrom.length > 0 ||
 					candidates.slice(index + 1).some(next => registry.hasConfiguredAuth(next)));
 			response = await send(model, nextCandidateUsable);

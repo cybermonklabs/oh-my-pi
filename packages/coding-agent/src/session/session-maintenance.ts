@@ -67,6 +67,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { supportsRateLimitRetryControl } from "@oh-my-pi/pi-ai/utils/rate-limit-retry";
 import { resolvePromptCacheLookback } from "@oh-my-pi/pi-catalog/compat/prompt-cache-lookback";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
@@ -5935,6 +5936,12 @@ export class SessionMaintenance {
 					// out keyless is skipped above, and the second pass covers it.
 					const nextCandidateUsable =
 						firstPass &&
+						supportsRateLimitRetryControl(candidate) &&
+						// Explicit endpoints and OpenAI native compaction have their own
+						// transports; only Anthropic native compaction uses streamSimple.
+						!(preparation.settings.remoteEnabled !== false && preparation.settings.remoteEndpoint) &&
+						(!shouldUseProviderNativeCompaction(candidate, preparation.settings) ||
+							candidate.api === "anthropic-messages") &&
 						nativeCompactionFailure === undefined &&
 						(walk.some(next => !next.firstPass) ||
 							walk
@@ -6068,6 +6075,20 @@ export class SessionMaintenance {
 								} else {
 									lastError = error;
 								}
+								break;
+							}
+
+							// A previously refused model is owed its provider retries.
+							// Do not wait on this later model before giving it that chance;
+							// retain this model's normal retry policy for its second pass.
+							if (firstPass && walk.some(next => !next.firstPass)) {
+								if (error instanceof NativeCompactionError) {
+									nativeCompactionFailure ??= { error, provider: candidate.provider };
+									lastError = nativeCompactionFailure.error;
+								} else {
+									lastError = error;
+								}
+								walk.push({ candidate, candidateIndex, firstPass: false });
 								break;
 							}
 

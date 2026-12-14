@@ -6,6 +6,7 @@
 
 - Added the `retryRateLimits` stream option: a caller that can send a request to another model sets it to `false`, and the Anthropic Messages, OpenAI chat-completions, OpenAI Responses and Azure OpenAI Responses providers then return an HTTP 429 after one request, with its retry hint in the error, instead of resending it first (up to 10 times on Anthropic Messages)
 - Added `retryRateLimits` to `retryTransientCompletion`'s options (a 429 ends a one-shot after one attempt) and to the auth gateway's route options, which a transport sets per request through `AuthGatewayRouter.route` when it answers a refusal by sending the request to another model
+- Added `supportsRateLimitRetryControl` for callers that need to know whether a model's provider honors the stream option; custom APIs and pi-native gateways are treated as unknown
 
 ## [18.18.4] - 2026-11-09
 

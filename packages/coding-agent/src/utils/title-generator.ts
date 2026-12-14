@@ -15,6 +15,7 @@ import {
 	retryTransientCompletion,
 } from "@oh-my-pi/pi-ai";
 import { StreamMarkupHealing } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
+import { supportsRateLimitRetryControl } from "@oh-my-pi/pi-ai/utils/rate-limit-retry";
 import { writeTerminalSequence } from "@oh-my-pi/pi-tui";
 import { isNativeRendering, onNativeRenderingChange } from "@oh-my-pi/pi-tui/native/state";
 import { theme } from "@oh-my-pi/pi-tui/theme";
@@ -403,7 +404,9 @@ async function generateTitleOnlineWithModels(
 			// A later model with auth configured makes a resend of a rate limit pure
 			// latency: the walk, not the provider, owns the move.
 			const nextModelUsable =
-				firstPass && (walk.some(next => !next.firstPass) || hasUsableTitleModel(walk, step + 1, registry));
+				firstPass &&
+				supportsRateLimitRetryControl(model) &&
+				(walk.some(next => !next.firstPass) || hasUsableTitleModel(walk, step + 1, registry));
 
 			// Title generation is a 3-7 word task, but the ceiling has to survive
 			// backends that ignore `disableReasoning` (see TITLE_MAX_TOKENS above).

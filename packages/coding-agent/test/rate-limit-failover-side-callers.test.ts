@@ -111,7 +111,7 @@ interface Upstream {
 	/** Refuse `model` with a 429; optionally limit its duration and change the retry hint. */
 	refuse(model: string, forMs?: number, retryAfterSeconds?: number): void;
 	/** Answer `model` with the given HTTP error. */
-	deny(model: string, status?: number): void;
+	deny(model: string, status?: number, message?: string, retryAfterSeconds?: number): void;
 	/** Settles once `model` has served a reply. */
 	servedBy(model: string): Promise<void>;
 	/** Filler words after each later served reply's title marker. */
@@ -122,7 +122,7 @@ function startUpstream(): Upstream {
 	let padWords = 0;
 	const requests: Record<string, number> = {};
 	const refusals = new Map<string, { forMs?: number; until?: number; retryAfterSeconds?: number }>();
-	const denied = new Map<string, number>();
+	const denied = new Map<string, { status: number; message?: string; retryAfterSeconds?: number }>();
 	const served = new Map<string, PromiseWithResolvers<void>>();
 	const servedSignal = (model: string) => {
 		let signal = served.get(model);
@@ -143,11 +143,23 @@ function startUpstream(): Upstream {
 				refusal.until ??= Date.now() + refusal.forMs;
 				if (Date.now() >= refusal.until) refusals.delete(body.model);
 			}
-			const denialStatus = denied.get(body.model);
-			if (denialStatus !== undefined) {
+			const denial = denied.get(body.model);
+			if (denial !== undefined) {
 				return Response.json(
-					{ type: "error", error: { type: "permission_error", message: `No access to ${body.model}` } },
-					{ status: denialStatus },
+					{
+						type: "error",
+						error: {
+							type: denial.status === 403 ? "permission_error" : "invalid_request_error",
+							message: denial.message ?? `No access to ${body.model}`,
+						},
+					},
+					{
+						status: denial.status,
+						headers:
+							denial.retryAfterSeconds === undefined
+								? undefined
+								: { "retry-after": String(denial.retryAfterSeconds) },
+					},
 				);
 			}
 			if (refusals.has(body.model)) {
@@ -165,7 +177,8 @@ function startUpstream(): Upstream {
 		origin: server.url.origin,
 		requests,
 		refuse: (model, forMs, retryAfterSeconds) => refusals.set(model, { forMs, retryAfterSeconds }),
-		deny: (model, status = 403) => denied.set(model, status),
+		deny: (model, status = 403, message, retryAfterSeconds) =>
+			denied.set(model, { status, message, retryAfterSeconds }),
 		servedBy: model => servedSignal(model).promise,
 		pad: words => {
 			padWords = words;
@@ -318,6 +331,18 @@ describe("auto-compaction's candidate walk", () => {
 		expect(elapsedMs).toBeLessThan(30_000);
 	});
 
+	it("replays an early-refused model before waiting on a fallback's long usage reset", async () => {
+		const { summary, elapsedMs } = await compactAfterTwoTurns(
+			[A, B],
+			[],
+			{ smol: selector(PROVIDER, B) },
+			SHORT_CAP_MS,
+			{ setup: upstream => upstream.deny(B, 429, "usage limit reached; quota exceeded", 240) },
+		);
+		expect(summary).toContain(`served by ${A}`);
+		expect(elapsedMs).toBeLessThan(60_000);
+	});
+
 	it("costs the refusing candidate one request when the next candidate is usable", async () => {
 		const { summary, refusedRequests } = await compactAfterTwoTurns([A, B], [], { smol: selector(PROVIDER, B) });
 
@@ -446,6 +471,19 @@ describe("the advisor's fallback chain", () => {
 		expect(upstream.requests[B]).toBe(1);
 	});
 
+	it("returns to a rate-limited advisor when its fallback rejects an oversized context", async () => {
+		const upstream = await reviewOneTurn(
+			[MAIN, A, B],
+			[],
+			[selector(PROVIDER, B)],
+			A,
+			SHORT_CAP_MS,
+			undefined,
+			upstream => upstream.deny(B, 400, "prompt is too long: 200001 tokens > 200000 maximum"),
+		);
+		expect(upstream.requests[A]).toBeGreaterThan(1);
+	});
+
 	it("replays a second rate-limited advisor model after the first remains capped", async () => {
 		const upstream = await reviewOneTurn(
 			[MAIN, A, B],
@@ -566,6 +604,7 @@ describe("omp auth-gateway stdio's selector candidates", () => {
 			keylessKey?: string;
 			path?: string;
 			healthyA?: boolean;
+			selector?: string;
 			setup?: (upstream: Upstream) => void;
 		} = {},
 	): Promise<{ upstream: Upstream; status: number; text: string }> {
@@ -586,7 +625,7 @@ describe("omp auth-gateway stdio's selector candidates", () => {
 				method: "POST",
 				headers: { "content-type": "application/json" },
 				body: JSON.stringify({
-					model: selector(PROVIDER, A),
+					model: options.selector ?? selector(PROVIDER, A),
 					max_tokens: 64,
 					...(stream === undefined ? {} : { stream }),
 					...(piNative
@@ -683,9 +722,17 @@ describe("omp auth-gateway stdio's selector candidates", () => {
 		expect(upstream.requests[A]).toBeGreaterThan(1);
 	});
 
+	it("exposes the fallback's unsupported-parameter response as HTTP 400", async () => {
+		const { status } = await ask([A, B], [], false, undefined, {
+			selector: selector(PROVIDER, B),
+			setup: upstream => upstream.deny(B, 400, "Unsupported parameter: max_tokens is not supported with this model"),
+		});
+		expect(status).toBe(400);
+	});
+
 	it("retries the early-limited primary when the fallback answers 400", async () => {
 		const { status, text } = await ask([A, B], [selector(PROVIDER, B)], false, SHORT_CAP_MS, {
-			setup: upstream => upstream.deny(B, 400),
+			setup: upstream => upstream.deny(B, 400, "Unsupported parameter: max_tokens is not supported with this model"),
 		});
 		expect(status).toBe(200);
 		expect(text).toContain(`served by ${A}`);
@@ -697,6 +744,53 @@ describe("omp auth-gateway stdio's selector candidates", () => {
 		});
 		expect(status).toBe(200);
 		expect(text).toContain(`served by ${B}`);
+	});
+
+	it("does not replay Codex after its provider already exhausted its retry budget", async () => {
+		mockSchedulerWaitWithClock();
+		const upstream = startUpstream();
+		const codex = "fixture-codex";
+		const codexModel = "codex-a";
+		upstream.refuse(codexModel);
+		upstream.deny(B);
+		const registry = createRegistry(upstream, [B]);
+		const jwt = `e30.${Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "fixture-account" } })).toString("base64url")}.fixture`;
+		registry.authStorage.keys.setRuntime(codex, jwt);
+		registry.modelRegistry.registerProvider(codex, {
+			api: "openai-codex-responses",
+			baseUrl: upstream.origin,
+			apiKey: jwt,
+			models: [
+				{
+					id: codexModel,
+					name: codexModel,
+					reasoning: true,
+					input: ["text"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: 200_000,
+					maxTokens: 4096,
+					preferWebsockets: false,
+				},
+			],
+		});
+		const settings = Settings.isolated({
+			"retry.fallbackChains": { [selector(codex, codexModel)]: [selector(PROVIDER, B)] },
+		});
+		const router = createSelectorRouter(registry.authStorage, settings, registry.modelRegistry);
+		cleanups.push(() => router.close());
+		await router.route(
+			new Request("http://stdio/v1/pi/stream", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					model: selector(codex, codexModel),
+					stream: false,
+					context: { systemPrompt: [], messages: [{ role: "user", content: "Say hi", timestamp: Date.now() }] },
+				}),
+			}),
+		);
+		expect(upstream.requests[codexModel]).toBe(6);
+		expect(upstream.requests[B]).toBe(1);
 	});
 
 	// Whether a later candidate could take the request is judged without
