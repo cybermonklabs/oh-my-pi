@@ -1165,6 +1165,30 @@ describe("ModelRegistry runtime discovery", () => {
 			});
 		}
 
+		test("a changed extension key cannot reuse the prior key's warm list", async () => {
+			const registry = newRegistry(offline);
+			const first = { ...runtimeProvider(async () => [{ ...runtimeRow, id: "key-a-4172" }]), apiKey: "key-a" };
+			registry.registerProvider("anthropic", first, "ext://same-source");
+			await registry.refreshProvider("anthropic", "online");
+			let calls = 0;
+			const second = {
+				...runtimeProvider(async () => {
+					calls++;
+					return [{ ...runtimeRow, id: "key-b-4172" }];
+				}),
+				apiKey: "key-b",
+			};
+			registry.registerProvider("anthropic", second, "ext://same-source");
+			await registry.refreshProvider("anthropic", "online-if-uncached");
+			expect(calls).toBe(1);
+			expect(registry.find("anthropic", "key-a-4172")).toBeUndefined();
+			expect(registry.find("anthropic", "key-b-4172")).toBeDefined();
+			const restarted = newRegistry(offline);
+			restarted.registerProvider("anthropic", second, "ext://same-source");
+			expect(restarted.find("anthropic", "key-a-4172")).toBeUndefined();
+			expect(restarted.find("anthropic", "key-b-4172")).toBeDefined();
+		});
+
 		test("the extension's discovery still running when it unregisters leaves the vendor's catalog alone", async () => {
 			writeRawModelsJson({ anthropic: { ...credentials } });
 			const started = Promise.withResolvers<void>();

@@ -767,7 +767,7 @@ Extensions can register providers at runtime (`pi.registerProvider(...)`), inclu
 - `fetchDynamicModels` for a credential-aware live roster (cached with a default 24-hour TTL)
 - custom usage reporting and OAuth `modifyModels` projections reapplied after catalog rebuilds
 
-An extension's discovered roster is cached separately for each extension source and endpoint.
+An extension's discovered roster is cached separately for each extension source, endpoint and configured key.
 Replacing the fetcher prevents an earlier fetch from overwriting the replacement's cache.
 
 ## Auth and API key resolution order
