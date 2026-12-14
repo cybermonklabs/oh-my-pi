@@ -339,7 +339,7 @@ function isOfficialOpenAIEndpoint(provider: string, baseUrl: string): boolean {
  * naming no known host, any Azure address — gets the empty turn, both fields
  * `""`: Kimi on Azure AI Foundry accepts it, and copies a `"."` it is given
  * into its next reply. Synthetic reasoning stays allowed there, so the
- * encoder handles such a turn as at a known host but for the filler.
+ * encoder handles such a turn as at Fireworks but for the filler.
  * The provider's bundled base URL does not count: `gen:models` bakes these
  * flags while it rewrites `models.json`, so a provider new to that file would
  * bake differently on its first and second run.
