@@ -4313,11 +4313,11 @@ export class ModelRegistry {
 		this.#applyProviderRegistration(providerName, config, sourceId);
 		if (extensionSupplied && !this.#runtimeModelManagers.has(providerName)) this.#resumeEndpointRosterRefresh();
 		this.#supersedeMovedDiscovery(providerName, owner);
-		// An extension's new fetcher replaces a provider's inferred discovery (a models.yml entry with a
+		// An extension's first fetcher replaces a provider's inferred discovery (a models.yml entry with a
 		// vendor protocol and an address but no list) even at the same endpoint. Re-registering a fetcher
-		// for a provider without one keeps its listed models until the next refresh.
+		// (the previous owner was already an extension) keeps its listed models until the next refresh.
 		const inferredReplaced =
-			owner.manager !== this.#runtimeModelManagers.get(providerName) &&
+			owner.manager === undefined &&
 			this.#runtimeModelManagers.has(providerName) &&
 			this.#discoverableProviders.some(p => p.provider === providerName && p.vendorProtocol) &&
 			!this.#discoverableProviders.some(p => p.provider === providerName && !p.vendorProtocol);

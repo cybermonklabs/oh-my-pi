@@ -1313,5 +1313,26 @@ describe("ModelRegistry runtime discovery", () => {
 			await registry.refreshProvider(NAME, "online", { refreshCommandCredentials: true });
 			expect(registry.find(NAME, "claude-old-endpoint-4172")).toBeUndefined();
 		});
+
+		test("re-registering the same extension fetcher keeps its listed models without a refresh", async () => {
+			writeRawModelsJson({ [NAME]: { api: "anthropic-messages", baseUrl: ROOT, ...credentials } });
+			const registry = newRegistry(routes({ [`${ROOT}*`]: { data: [{ id: "claude-inferred-4172" }] } }));
+			const extension = () => ({
+				baseUrl: ROOT,
+				api: "anthropic-messages" as const,
+				fetchDynamicModels: async () => [{ ...runtimeRow }],
+			});
+			const rows = () =>
+				registry
+					.getAll()
+					.filter(model => model.provider === NAME)
+					.map(model => model.id);
+			registry.registerProvider(NAME, extension(), "ext://same-source");
+			await registry.refreshProvider(NAME, "online");
+			expect(rows()).toEqual([runtimeRow.id]);
+			// Same source and endpoint, a new fetcher closure; the extension runner refreshes nothing after it.
+			registry.registerProvider(NAME, extension(), "ext://same-source");
+			expect(rows()).toEqual([runtimeRow.id]);
+		});
 	});
 });
