@@ -60,7 +60,7 @@ export function selectorCandidates(
 export function createSelectorRouter(
 	storage: AuthStorage,
 	settings: Settings,
-	registry: Pick<ModelRegistry, "getAll" | "getAvailable">,
+	registry: Pick<ModelRegistry, "getAll" | "getAvailable" | "getApiKey">,
 ): { route(req: Request): Promise<Response>; close(): void } {
 	// Candidates are routed by their exact `provider/id[@upstream]`, so the
 	// router only ever resolves a model this process picked for the request.
@@ -86,9 +86,11 @@ export function createSelectorRouter(
 			{ status: 404 },
 		);
 		// A streamed reply's status is 200 before the provider answers, so this
-		// walk can only move on from a request that is not streamed: only those
-		// ask the provider to hand a rate limit back after one request.
-		const walkable = body.stream !== true;
+		// walk can only move on from a request that is not streamed, and only
+		// those ask the provider to hand a rate limit back after one request.
+		// `/v1/pi/stream` always streams; the wire formats stream only when the
+		// body says so.
+		const walkable = body.stream !== true && !new URL(req.url).pathname.endsWith("/v1/pi/stream");
 		for (const [index, model] of candidates.entries()) {
 			const key = formatModelStringWithRouting(model);
 			routed.set(key, model);
@@ -97,12 +99,15 @@ export function createSelectorRouter(
 				headers: req.headers,
 				body: JSON.stringify({ ...body, model: key }),
 			});
-			const hasMoreCandidates = index < candidates.length - 1;
+			// A later candidate is a route only once its credentials resolve: a
+			// keyless one answers 401, which would replace a rate limit the
+			// provider's own retries could still have ridden out.
+			const nextCandidateUsable = walkable && (await hasUsableGatewayCandidate(registry, candidates, index + 1));
 			response = await router.route(
 				attempt,
 				STDIO_PEER,
 				undefined,
-				walkable && hasMoreCandidates ? { retryRateLimits: false } : undefined,
+				nextCandidateUsable ? { retryRateLimits: false } : undefined,
 			);
 			// 400 is the request's own fault and 499 its caller's: another model would fare no better.
 			if (response.status <= 400 || response.status === 499) return response;
@@ -111,6 +116,25 @@ export function createSelectorRouter(
 		return response;
 	};
 	return { route, close: () => router.close() };
+}
+
+/**
+ * Whether a candidate at or after `from` has credentials to send. A lookup that
+ * fails answers `false`: an unknown route is not one to give up retries for.
+ */
+async function hasUsableGatewayCandidate(
+	registry: Pick<ModelRegistry, "getApiKey">,
+	candidates: Model<Api>[],
+	from: number,
+): Promise<boolean> {
+	for (let index = from; index < candidates.length; index++) {
+		try {
+			if (await registry.getApiKey(candidates[index])) return true;
+		} catch {
+			return false;
+		}
+	}
+	return false;
 }
 
 /** Serves the gateway on stdin/stdout until stdin ends, then exits. */

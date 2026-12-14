@@ -400,28 +400,32 @@ describe("omp auth-gateway stdio's selector candidates", () => {
 	async function ask(
 		keyed: string[],
 		chain: string[],
-		stream: boolean,
+		stream: boolean | undefined,
 		refuseAForMs?: number,
+		options: { keyless?: string[]; path?: string } = {},
 	): Promise<{ upstream: Upstream; status: number; text: string }> {
 		mockSchedulerWaitWithClock();
 		const upstream = startUpstream();
 		upstream.refuse(A, refuseAForMs);
-		const registry = createRegistry(upstream, keyed);
+		const registry = createRegistry(upstream, keyed, options.keyless);
 		const settings = Settings.isolated({
 			...RETRY_SETTINGS,
 			"retry.fallbackChains": chain.length > 0 ? { [selector(PROVIDER, A)]: chain } : {},
 		});
 		const router = createSelectorRouter(registry.authStorage, settings, registry.modelRegistry);
 		cleanups.push(() => router.close());
+		const piNative = options.path === "/v1/pi/stream";
 		const response = await router.route(
-			new Request("http://stdio/v1/messages", {
+			new Request(`http://stdio${options.path ?? "/v1/messages"}`, {
 				method: "POST",
 				headers: { "content-type": "application/json" },
 				body: JSON.stringify({
 					model: selector(PROVIDER, A),
 					max_tokens: 64,
-					stream,
-					messages: [{ role: "user", content: "Say hi" }],
+					...(stream === undefined ? {} : { stream }),
+					...(piNative
+						? { context: { systemPrompt: [], messages: [{ role: "user", content: "Say hi" }] } }
+						: { messages: [{ role: "user", content: "Say hi" }] }),
 				}),
 			}),
 		);
@@ -451,6 +455,31 @@ describe("omp auth-gateway stdio's selector candidates", () => {
 
 		expect(status).toBe(200);
 		expect(text).toContain(`served by ${A}`);
+		expect(upstream.requests[A]).toBeGreaterThan(1);
+		expect(upstream.requests[B] ?? 0).toBe(0);
+	});
+
+	// A candidate the gateway would answer 401 for is no route: giving up the
+	// provider's retries for it would replace a rate limit that clears with a
+	// credential error that does not.
+	it("keeps the provider's retries when the only other candidate has no key", async () => {
+		const { upstream, status, text } = await ask([A], [selector(KEYLESS_PROVIDER, B)], false, SHORT_CAP_MS, {
+			keyless: [B],
+		});
+
+		expect(status).toBe(200);
+		expect(text).toContain(`served by ${A}`);
+		expect(upstream.requests[A]).toBeGreaterThan(1);
+	});
+
+	// `/v1/pi/stream` streams whether or not the body says so, so its walk
+	// cannot move on either.
+	it("keeps the provider's retries for a pi-native reply that does not say it streams", async () => {
+		const { upstream, status } = await ask([A, B], [selector(PROVIDER, B)], undefined, SHORT_CAP_MS, {
+			path: "/v1/pi/stream",
+		});
+
+		expect(status).toBe(200);
 		expect(upstream.requests[A]).toBeGreaterThan(1);
 		expect(upstream.requests[B] ?? 0).toBe(0);
 	});

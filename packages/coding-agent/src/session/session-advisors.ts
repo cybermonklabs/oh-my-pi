@@ -2302,9 +2302,15 @@ export class SessionAdvisors {
 		signal?: AbortSignal,
 	): Promise<{ role: string; selector: RetryFallbackSelector; candidate: Model } | undefined> {
 		for (const entry of this.#advisorFallbackCandidates(advisor, currentModel, currentSelector, chainKeys)) {
-			const apiKey = await this.#host.modelRegistry.getApiKey(entry.candidate, advisor.providerSessionId, {
-				signal,
-			});
+			let apiKey: string | undefined;
+			try {
+				apiKey = await this.#host.modelRegistry.getApiKey(entry.candidate, advisor.providerSessionId, { signal });
+			} catch (error) {
+				// The caller still sees the failure; the gate stops counting this
+				// entry as a route until a later walk resolves a key for it.
+				(advisor.retryWalkKeyless ??= new Set()).add(entry.selector.raw);
+				throw error;
+			}
 			if (!apiKey) {
 				(advisor.retryWalkKeyless ??= new Set()).add(entry.selector.raw);
 				continue;
@@ -2317,8 +2323,9 @@ export class SessionAdvisors {
 
 	/**
 	 * Whether a rate limit on the model an advisor request runs on has another
-	 * route now: retries and model fallback are on, `retry.fallbackOn` admits a
-	 * failure that is no usage limit, and the chain holds an entry with auth
+	 * route now: retries and model fallback are on, `retry.fallbackOn` admits
+	 * the switch whichever way the refusal classifies (a 429 can be read as a
+	 * usage limit only once it arrives), and the chain holds an entry with auth
 	 * configured that no walk of this advisor has found keyless. The request
 	 * then asks the provider not to resend a 429, so the refusal reaches
 	 * {@link #recoverAdvisorTurn} after one request. Credentials are not
@@ -2329,6 +2336,7 @@ export class SessionAdvisors {
 		const retrySettings = cfgRetry.get(this.#host.settings);
 		if (!retrySettings.enabled || !retrySettings.modelFallback) return false;
 		if (!retryFallbackAdmits(retrySettings.fallbackOn, false)) return false;
+		if (!retryFallbackAdmits(retrySettings.fallbackOn, true)) return false;
 		const currentSelector = formatRetryFallbackSelector(model, advisor.thinkingLevel);
 		const chainKeys = this.#host.retryFallbackChainKeys(currentSelector, model, {
 			pinnedRole: advisor.retryFallback?.role,

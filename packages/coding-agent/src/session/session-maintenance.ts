@@ -3754,11 +3754,17 @@ export class SessionMaintenance {
 	/**
 	 * Whether a candidate at or after `from` is one a compaction walk could move
 	 * to: the walk skips a candidate whose credentials do not resolve, so that
-	 * is what it asks.
+	 * is what it asks. A lookup that fails answers `false` instead of failing
+	 * the attempt it was asked for: an unknown next candidate is not one to give
+	 * up the provider's retries for.
 	 */
 	async #hasUsableCompactionCandidate(candidates: Model[], from: number): Promise<boolean> {
 		for (let index = from; index < candidates.length; index++) {
-			if (await this.#host.modelRegistry.getApiKey(candidates[index], this.#host.sessionId())) return true;
+			try {
+				if (await this.#host.modelRegistry.getApiKey(candidates[index], this.#host.sessionId())) return true;
+			} catch {
+				return false;
+			}
 		}
 		return false;
 	}
@@ -6021,9 +6027,11 @@ export class SessionMaintenance {
 							// this one re-hits the same cap, so the walk moves on instead
 							// of spending its budget here. The last usable candidate keeps
 							// the retries (and the provider's), so a short per-minute cap
-							// still clears inside the attempt.
+							// still clears inside the attempt. A usage limit keeps the
+							// wait policy below, `retry.waitForUsageReset` included.
 							if (
 								nextCandidateUsable &&
+								!AIError.is(id, AIError.Flag.UsageLimit) &&
 								AIError.status(error instanceof NativeCompactionError ? error.cause : error) === 429
 							) {
 								logger.warn("Auto-compaction rate limited, advancing fallback", {

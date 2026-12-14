@@ -180,7 +180,9 @@ function getTitleModels(registry: ModelRegistry, settings: Settings, currentMode
 
 /**
  * Whether a model at or after `from` is one the title walk could use: it skips
- * a model whose credentials do not resolve, so that is what this asks.
+ * a model whose credentials do not resolve, so that is what this asks. A lookup
+ * that fails answers `false` instead of failing the attempt it was asked for:
+ * an unknown next model is not one to give up the provider's retries for.
  */
 async function hasUsableTitleModel(
 	models: Model<Api>[],
@@ -189,7 +191,11 @@ async function hasUsableTitleModel(
 	sessionId?: string,
 ): Promise<boolean> {
 	for (let index = from; index < models.length; index++) {
-		if (await registry.getApiKey(models[index], sessionId)) return true;
+		try {
+			if (await registry.getApiKey(models[index], sessionId)) return true;
+		} catch {
+			return false;
+		}
 	}
 	return false;
 }
