@@ -728,6 +728,9 @@
 - Under SQL or Redis session storage, a new session that closes while the store is still loading its file, as `omp -p` can right after its reply, now stores its entries instead of closing with none of them written
 - Resuming a session whose branch is empty (moved back to its root) but which holds turns now counts the advisor spend its previous process recorded after this launch loaded the session directory
 - `--resume` and `/resume` with a prefix of a session id no longer open a file named for that id that now holds another session when the store keeps no id table (file storage included); they open the copy that continues the named session, if there is one, as a store with an id table does
+- Session-mode tests wait for a timed-out startup to finish before resetting shared state for the next test.
+- A settings load that was reset while it ran no longer replaces or clears the settings initialized after it.
+- A rate limit (HTTP 429) on a model that has a usable fallback now reaches the fallback chain after one request on Anthropic Messages, OpenAI chat completions (Kimi Code and Synthetic included), OpenAI Responses, Azure OpenAI Responses and GitLab Duo; the provider no longer resends it first, so a refusing primary costs one request instead of about a minute each time the session tries it. A session whose chain has no model it could switch to keeps the provider's retries
 
 ### Security
 
@@ -745,11 +748,6 @@
 - A subagent whose parent subagent already ended still counts as under its ancestors: the end of a `/security` scan ends it, its IRC question to an ancestor reaches that ancestor's running turn instead of waiting for a turn of its own, its revival counts every ancestor toward the task depth limit, its jobs stay in the session's job tree, the header shown while viewing it still lists its ancestors above the ended parent, and one running in a worker thread uses the extensions and tools of its nearest ancestor on the main thread instead of `Main`'s ([#17764](https://github.com/can1357/oh-my-pi/pull/17764) by [@sjawhar](https://github.com/sjawhar))
 - A peer message sent to an isolated subagent while it ran now wakes it only after its parent has applied the changes it made, and releasing a branch-mode isolated subagent whose task branch could not be committed no longer rewrites the patch its error names or tries the commit again when its worktree is unchanged since its run ended; a branch-mode isolated subagent whose run succeeds now writes its root patch (`<id>.patch`) as the run ends, so the Agent Hub shows its patch from then on instead of only once it is released; a background isolated subagent of a session with no session file, whose turn failed, no longer leaves its temporary artifacts directory behind when the release that its run's end left going on ends after its job is gone ([#17764](https://github.com/can1357/oh-my-pi/pull/17764) by [@sjawhar](https://github.com/sjawhar))
 - `omp --restore` no longer keeps every subagent transcript of the session in memory while a subagent it relaunched still runs; on a session with hundreds of subagents that held gigabytes for as long as the relaunched turns ran ([#17764](https://github.com/can1357/oh-my-pi/pull/17764) by [@sjawhar](https://github.com/sjawhar))
-
-### Fixed
-
-- Session-mode tests wait for a timed-out startup to finish before resetting shared state for the next test.
-- A settings load that was reset while it ran no longer replaces or clears the settings initialized after it.
 
 ## [18.18.6] - 2026-11-09
 

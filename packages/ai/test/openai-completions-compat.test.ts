@@ -2220,9 +2220,7 @@ describe("kimi model detection via detectCompat", () => {
 		expect(compat.requiresAssistantContentForToolCalls).toBe(false);
 	});
 
-	// `requiresAssistantContentForToolCalls` keys directly off isKimiModel and
-	// is provider-agnostic, so it's the cleanest signal that the id-pattern
-	// match recognizes every Kimi variant.
+	// Kimi ids match on every provider; Moonshot's own host keeps the "." content placeholder.
 	it.each(["kimi-k2.5", "kimi-k1.5", "kimi-k2-5"])("matches kimi model id: %s", id => {
 		const compat = kimiMoonshotModel(id).compat;
 		expect(compat.requiresAssistantContentForToolCalls).toBe(true);
@@ -2240,6 +2238,150 @@ describe("kimi model detection via detectCompat", () => {
 		} as ModelSpec<"openai-completions">);
 		const compat = model.compat;
 		expect(compat.requiresReasoningContentForToolCalls).toBe(true);
+	});
+
+	// A tool-call turn with no text and no reasoning keeps its "." placeholders at the Kimi hosts omp
+	// knows: a known host's URL other than Azure OpenAI's, or a host the provider lists in
+	// `endpoint-hosts`, bundled rows or not. At any other address (a gateway, any Azure address) it
+	// sends the turn empty, because Kimi there copies the "." into its next reply. OpenCode handles
+	// reasoning server-side and takes no client reasoning_content (#1071).
+	it.each([
+		["a gateway, built-in moonshot", "moonshot", "https://gw.example/v1", "kimi-k3.1-pro", "", ""],
+		[
+			"Azure AI Foundry",
+			"foundry",
+			"https://theorem-dispatch-models.services.ai.azure.com/models",
+			"kimi-k3.1-pro",
+			"",
+			"",
+		],
+		[
+			"Azure AI Foundry's OpenAI v1 route",
+			"foundry",
+			"https://theorem-dispatch-models.services.ai.azure.com/openai/v1",
+			"kimi-k3.1-pro",
+			"",
+			"",
+		],
+		[
+			"an Azure OpenAI resource's OpenAI v1 route",
+			"foundry",
+			"https://theorem-dispatch-models.openai.azure.com/openai/v1",
+			"kimi-k3.1-pro",
+			"",
+			"",
+		],
+		["Moonshot", "moonshot", "https://api.moonshot.ai/v1", "kimi-k3.1-pro", ".", "."],
+		["OpenRouter", "openrouter", "https://openrouter.ai/api/v1", "moonshotai/kimi-k2.6", ".", "."],
+		["OpenCode Go", "opencode-go", "https://opencode.ai/inference/go/v1", "kimi-k2.6", ".", undefined],
+		["Fireworks", "fireworks", "https://api.fireworks.ai/inference/v1", "kimi-k2.6", ".", "."],
+		["a gateway, as deepseek", "deepseek", "https://gw.example/v1", "kimi-k3.1-pro", "", ""],
+		["Moonshot's URL under a custom provider", "my-kimi", "https://api.moonshot.ai/v1", "kimi-k3.1-pro", ".", "."],
+		["Moonshot China, an endpoint-hosts host", "moonshot", "https://api.moonshot.cn/v1", "kimi-k3.1-pro", ".", "."],
+		["Novita, a catalog host with no URL marker", "novita", "https://api.novita.ai/openai/v1", "kimi-k2.6", ".", "."],
+		[
+			"SiliconFlow, an endpoint-hosts host with no bundled rows",
+			"siliconflow",
+			"https://api.siliconflow.com/v1",
+			"moonshotai/Kimi-K2.6",
+			".",
+			".",
+		],
+	])(
+		"sends a bare Kimi tool-call turn at %s with its placeholders",
+		(_name, provider, baseUrl, id, content, reasoning) => {
+			const model = buildModel({
+				...gpt4oMiniSpec,
+				api: "openai-completions",
+				provider,
+				baseUrl,
+				id,
+				reasoning: true,
+			} as ModelSpec<"openai-completions">);
+			const turn: AssistantMessage = {
+				role: "assistant",
+				content: [{ type: "toolCall", id: "call_abc123", name: "read", arguments: { path: "README.md" } }],
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "toolUse",
+				timestamp: 0,
+			};
+			const assistant = toObject(
+				convertMessages(model, { messages: [turn] }, model.compat).find(m => m.role === "assistant"),
+			);
+			expect(assistant?.content).toBe(content);
+			expect(assistant?.reasoning_content).toBe(reasoning);
+		},
+	);
+
+	// After a switch to Kimi, a gateway replays Claude's tool-turn thinking as Fireworks does; only the
+	// "." placeholders differ. Comparing the two keeps the row true whichever way this base replays
+	// foreign thinking.
+	it("replays a tool-call turn to Kimi at a gateway as at Fireworks after a switch from Claude", () => {
+		const replay = (provider: string, baseUrl: string, id: string) => {
+			const model = buildModel({
+				...gpt4oMiniSpec,
+				api: "openai-completions",
+				provider,
+				baseUrl,
+				id,
+				reasoning: true,
+			} as ModelSpec<"openai-completions">);
+			const claudeTurn: AssistantMessage = {
+				role: "assistant",
+				content: [
+					{ type: "thinking", thinking: "Check README.", thinkingSignature: "sig_from_anthropic" },
+					{ type: "toolCall", id: "call_abc123", name: "read", arguments: { path: "README.md" } },
+				],
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: "claude-opus-4-8",
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "toolUse",
+				timestamp: 0,
+			};
+			const messages = convertMessages(
+				model,
+				{
+					messages: [
+						{ role: "user", content: "Summarize", timestamp: 0 },
+						claudeTurn,
+						{
+							role: "toolResult",
+							toolCallId: "call_abc123",
+							toolName: "read",
+							content: [{ type: "text", text: "# Hello" }],
+							isError: false,
+							timestamp: 0,
+						},
+					],
+				},
+				model.compat,
+			);
+			const assistant = toObject(messages.find(m => m.role === "assistant"));
+			return { content: assistant?.content, reasoning: assistant?.reasoning_content };
+		};
+		const withoutDot = (value: unknown) => (value === "." ? "" : value);
+		const fireworks = replay("fireworks", "https://api.fireworks.ai/inference/v1", "kimi-k2.6");
+		const gateway = replay("moonshot", "https://gw.example/v1", "kimi-k3.1-pro");
+		expect([fireworks.content, fireworks.reasoning]).toContain(".");
+		expect(gateway).toEqual({ content: withoutDot(fireworks.content), reasoning: withoutDot(fireworks.reasoning) });
 	});
 });
 

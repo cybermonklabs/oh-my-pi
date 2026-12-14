@@ -39,6 +39,7 @@
 - Added `isAppendOnlyModel()` to identify prefix-bound OpenAI Responses models that use the developer system role.
 - Added `DispatchHold.onDispatch`, called right after a transport puts a request the hold held on the wire (the HTTP fetch, the Responses and Codex websockets, Cursor's HTTP/2 stream, the GitLab Duo workflow socket), so a caller can tell a request that was sent from one whose payload was only built (`onPayload` runs before the hold)
 - Added `StreamOptions.toolFreeTurn`: on Anthropic Messages with `toolChoice: "none"`, the adapter drops `tool_choice` unless the request body as finally shaped (after `onPayload`) declares a tool the provider runs itself (a gateway's own `web_search` while its header is on, a typed server tool, or `mcp_servers`)
+- Added the `retryRateLimits` stream option: a caller that can send a request to another model sets it to `false`, and the Anthropic Messages, OpenAI chat-completions, OpenAI Responses and Azure OpenAI Responses providers then return an HTTP 429 after one request, with its retry hint in the error, instead of resending it first (up to 10 times on Anthropic Messages)
 
 ### Changed
 

@@ -1073,6 +1073,7 @@ const streamOpenAIResponsesOnce = (
 						headers: headersWithTimeout,
 						body: requestParams,
 						signal: guardedRequestSignal,
+						retryRateLimits: options?.retryRateLimits,
 						fetch: wrapFetchForCopilotFallback(
 							wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
 							model.provider === "github-copilot",
@@ -1520,6 +1521,7 @@ const streamOpenAIResponsesOnce = (
 						!requestSignal.aborted &&
 						!abortTracker.wasCallerAbort() &&
 						transientStreamRetryAttempt < OPENAI_RESPONSES_MAX_TRANSIENT_STREAM_RETRIES &&
+						!(options?.retryRateLimits === false && AIError.status(streamFailure) === 429) &&
 						isRetryableOpenAIResponsesStreamFailure(streamFailure);
 					if (!canRetry) {
 						forwardAttemptEvents();
@@ -1918,7 +1920,7 @@ export function buildParams(
 	const canReconstructReasoningReplay =
 		!policy.reasoning.filterReasoningHistory || policy.reasoning.allowsSyntheticReasoningContentForToolCalls;
 	const toolNaming = responsesToolNaming(model);
-	const needsDeveloperRole = policy.messages.systemRole === "developer";
+	const needsDeveloperRole = policy.messages.systemRole === "developer" || model.compat.uncachedInstructions;
 	const namedFunctionTools: Tool[] | undefined = toolNaming ? [] : undefined;
 	const messages = buildResponsesInput({
 		model,
@@ -1955,6 +1957,8 @@ export function buildParams(
 	let systemInstructions: string | undefined;
 	if (systemPrompts.length > 0) {
 		if (needsDeveloperRole) {
+			// Use leading developer items for reasoning models that require them
+			// and for hosts where top-level instructions would miss the cache.
 			// Prepend after building the transcript. A native history snapshot can
 			// replace previously built items, but must not replace these instructions.
 			messages.unshift(

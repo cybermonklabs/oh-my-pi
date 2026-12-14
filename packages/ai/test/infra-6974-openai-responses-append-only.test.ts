@@ -28,6 +28,9 @@ function boundModel(baseUrl: string, supportsDeveloperRole = true): Model<"opena
 		compat: {
 			// The gateway needs an override to send system instructions as a developer item.
 			...(baseUrl === GATEWAY || !supportsDeveloperRole ? { supportsDeveloperRole } : {}),
+			// GPT-6.2's cacheable developer items opt out apart (`uncachedInstructions`), so a row
+			// with the developer role off keeps top-level instructions only with that opt-out.
+			...(supportsDeveloperRole ? {} : { uncachedInstructions: false }),
 			statefulResponses: false,
 		},
 	});

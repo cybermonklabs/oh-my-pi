@@ -824,6 +824,12 @@ export class TurnRecovery {
 	 * Cleared when the saga ends (`resolveRetry()`, `#takeRetrySaga()`) and wherever `#retryAttempt` goes back to 0.
 	 */
 	#continuingCommittedText = false;
+	/**
+	 * Fallback routes (`formatModelStringWithRouting`) whose key a walk of the
+	 * current saga resolved to nothing: {@link hasRateLimitFallback} skips them
+	 * while the saga lasts. Cleared when a saga starts.
+	 */
+	#retryWalkKeyless = new Set<string>();
 	#genericAbortStreak = 0;
 	/**
 	 * Selectors a classifier refusal has already moved off in the current retry saga; see the walk
@@ -3356,6 +3362,41 @@ export class TurnRecovery {
 		);
 	}
 
+	/**
+	 * Whether a rate limit on `model` has another route now: retries and model
+	 * fallback are on, `retry.fallbackOn` admits a failure that is no usage limit,
+	 * the rate limit walks the chain at once (`retry.rateLimitWalksChain`, and a
+	 * context within `retry.rateLimitFallbackMaxContextTokens`: otherwise the turn
+	 * holds the model, see `rateLimitHoldsModel`), and the router would now move a
+	 * run of the requested model off `model` to a
+	 * route whose key a walk of this saga did not find missing: the walk's
+	 * synchronous checks ({@link routeRequest}, `ModelRouter.chooseNow`). The
+	 * session then asks the provider not to resend a 429 itself, so the refusal
+	 * reaches the chain walk after one request.
+	 */
+	hasRateLimitFallback(model: Model): boolean {
+		const retrySettings = cfgRetry.get(this.#host.settings);
+		if (!retrySettings.enabled || !retrySettings.modelFallback || this.#host.modelFallbackDisabled?.()) return false;
+		if (!retryFallbackAdmits(retrySettings.fallbackOn, false)) return false;
+		// A rate limit the turn holds the model on keeps the provider's own resends as its retries.
+		if (!retrySettings.rateLimitWalksChain) return false;
+		if ((this.#host.getContextUsage()?.tokens ?? 0) > retrySettings.rateLimitFallbackMaxContextTokens) return false;
+		const route = formatModelStringWithRouting(model);
+		const request = this.routeRequest(this.#host.requestedModel() ?? model);
+		const answer = this.#host.modelRouter().chooseNow({
+			...request,
+			excludes: candidate => {
+				const candidateRoute = formatModelStringWithRouting(candidate.model);
+				return (
+					candidateRoute === route ||
+					(this.#retryAttempt > 0 && this.#retryWalkKeyless.has(candidateRoute)) ||
+					request.excludes?.(candidate) === true
+				);
+			},
+		});
+		return answer.kind === "model";
+	}
+
 	async #maybeApplyUsageAwareFallback(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean> {
 		if (!cfgRetryUsageAwareFallback.get(this.#host.settings)) return false;
 		const currentModel = this.#host.model();
@@ -3750,6 +3791,13 @@ export class TurnRecovery {
 			if (this.#retryAbortController === controller) this.#retryAbortController = undefined;
 		}
 		if (answer.kind === "aborted" || controller.signal.aborted) return "cancelled";
+		// A route the router passed over for its key alone (`none` names them) is skipped by
+		// `hasRateLimitFallback` for the rest of the saga.
+		if (answer.kind === "none") {
+			for (const candidate of answer.keyless ?? []) {
+				this.#retryWalkKeyless.add(formatModelStringWithRouting(candidate.model));
+			}
+		}
 		const outcome: RouteAfterFailure =
 			answer.kind === "model"
 				? "switch"
@@ -3975,6 +4023,7 @@ export class TurnRecovery {
 		const classifierRefusal = this.isClassifierRefusal(message);
 
 		const generation = this.#host.promptGeneration();
+		if (this.#retryAttempt === 0) this.#retryWalkKeyless.clear();
 		this.#beginRetryAttempt();
 		this.#genericAbortStreak =
 			message.errorMessage !== undefined && Object.hasOwn(GENERIC_ABORT_MESSAGES, message.errorMessage)

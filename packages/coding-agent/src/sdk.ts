@@ -5438,6 +5438,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					forceReasoningOff: externalThinking || streamOptions?.forceReasoningOff,
 					// The warmer's tool-choice rule reads the model the request goes out as in this format.
 					kimiApiFormat: resolveKimiApiFormat(settings, streamOptions?.kimiApiFormat),
+					// With another route for this model, a rate limit reaches turn recovery
+					// after one request instead of the provider resending it.
+					...(session?.hasRateLimitFallback(streamModel) ? { retryRateLimits: false } : {}),
 				};
 				const request = {
 					provider: streamModel.provider,

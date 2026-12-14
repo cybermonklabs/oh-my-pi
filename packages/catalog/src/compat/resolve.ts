@@ -16,7 +16,7 @@
  * fallbacks cover unmatched targets.
  */
 import { Effort, THINKING_EFFORTS } from "../effort";
-import { hostMatchesUrl, modelMatchesHost } from "../hosts";
+import { hostMatchesUrl, KNOWN_HOSTS, type KnownHost, modelMatchesHost } from "../hosts";
 import { withoutUnverifiedThinking } from "../model-thinking";
 import type {
 	Api,
@@ -326,6 +326,36 @@ function isOfficialOpenAIEndpoint(provider: string, baseUrl: string): boolean {
 	return isOpenAIVendorUrl(baseUrl);
 }
 
+/**
+ * Kimi's tool-turn placeholders — `"."` content and `"."` `reasoning_content`
+ * on a tool-call turn that has neither — were added for Kimi on OpenRouter and
+ * OpenCode. They hold at the hosts omp knows: a URL that matches a known host
+ * class other than Azure OpenAI's (a proxy that names such a host in its URL
+ * counts as that host, as everywhere in `hosts.ts`), or an HTTPS host the
+ * provider lists in `endpoint-hosts`. Every other address — a gateway, a proxy
+ * naming no known host, any Azure address — gets the empty turn, both fields
+ * `""`: Kimi on Azure AI Foundry accepts it, and copies a `"."` it is given
+ * into its next reply. Synthetic reasoning stays allowed there, so the
+ * encoder handles such a turn as at Fireworks but for the filler.
+ * The provider's bundled base URL does not count: `gen:models` bakes these
+ * flags while it rewrites `models.json`, so a provider new to that file would
+ * bake differently on its first and second run.
+ */
+function kimiTakesToolTurnPlaceholders(baseUrl: string, axes: ResolvedAxes): boolean {
+	for (const host in KNOWN_HOSTS) {
+		if (host !== "azureOpenAI" && hostMatchesUrl(baseUrl, host as KnownHost)) return true;
+	}
+	// The rule compiler validates `endpoint-hosts` as an array of strings.
+	const declared = axes.catalog.endpointHosts as readonly string[] | undefined;
+	if (!declared) return false;
+	try {
+		const url = new URL(baseUrl);
+		return url.protocol === "https:" && declared.includes(url.hostname);
+	} catch {
+		return false;
+	}
+}
+
 interface OpenAIDetection {
 	facts: IdentityFacts;
 	isZai: boolean;
@@ -342,11 +372,14 @@ interface OpenAIDetection {
 	isLocalOpenAICompatBackend: boolean;
 	isLocalServingBackend: boolean;
 	isOpenRouter: boolean;
+	/** A Kimi model at a host that takes its tool-turn placeholders ({@link kimiTakesToolTurnPlaceholders}). */
+	isKimiPlaceholderHost: boolean;
 }
 
 function detectOpenAI(
 	spec: ModelSpec<"openai-completions" | "openrouter">,
 	facts: IdentityFacts,
+	axes: ResolvedAxes,
 	reasoningCapable: boolean,
 ): OpenAIDetection {
 	const provider = spec.provider;
@@ -379,6 +412,7 @@ function detectOpenAI(
 		isLocalOpenAICompatBackend,
 		isLocalServingBackend: isLocalOpenAICompatBackend || hasLocalLoopbackBaseUrl(baseUrl),
 		isOpenRouter: modelMatchesHost(hostModel, "openrouter"),
+		isKimiPlaceholderHost: facts.is("kimi") && kimiTakesToolTurnPlaceholders(spec.baseUrl, axes),
 	};
 }
 
@@ -552,15 +586,16 @@ function detectOpenAICompat(
 			(d.isOpenRouter && reasoningCapable),
 		requiresReasoningContentForAllAssistantTurns:
 			((isDeepseekFamily && reasoningCapable) || d.isXiaomiMimo) && !d.isOpenRouter,
-		allowsSyntheticReasoningContentForToolCalls: (!isDeepseekFamily || !reasoningCapable) && !d.isXiaomiMimo,
+		allowsSyntheticReasoningContentForToolCalls:
+			facts.is("kimi") || ((!isDeepseekFamily || !reasoningCapable) && !d.isXiaomiMimo),
 		// Keep the typed sparse override key present for DeepSeek proxy replay.
-		syntheticReasoningContentFallback: undefined,
+		syntheticReasoningContentFallback: facts.is("kimi") && !d.isKimiPlaceholderHost ? "" : undefined,
 		replayReasoningContent: d.isLocalOpenAICompatBackend,
 		qwenPreserveThinking:
 			(thinkingFormat === "qwen" || thinkingFormat === "qwen-chat-template") && d.isLocalOpenAICompatBackend,
 		// Template effort support is a reviewed backend × model contract in KDL.
 		qwenTemplateReasoningEffort: false,
-		requiresAssistantContentForToolCalls: facts.is("kimi") || d.isDirectDeepseekReasoning,
+		requiresAssistantContentForToolCalls: facts.is("kimi") ? d.isKimiPlaceholderHost : d.isDirectDeepseekReasoning,
 		cacheControlFormat: d.isOpenRouter && isAnthropicModel ? "anthropic" : undefined,
 		supportsPromptCacheBreakpoints,
 		promptCacheBreakpointTtl: supportsPromptCacheBreakpoints ? "30m" : undefined,
@@ -691,7 +726,7 @@ function resolveOpenAICompletionsPolicy(
 	axes: ResolvedAxes,
 ): ResolvedOpenAICompat {
 	const reasoningCapable = compatReasoning(spec, axes);
-	const d = detectOpenAI(spec, facts, reasoningCapable);
+	const d = detectOpenAI(spec, facts, axes, reasoningCapable);
 	const compat = detectOpenAICompat(spec, d, reasoningCapable);
 	applyWireAxes(compat, axes.wire, "openai-completions");
 	applyCompatOverrides(compat, spec.compat);
@@ -726,6 +761,7 @@ function resolveOpenAIResponsesPolicy(
 		hasLocalLoopbackBaseUrl(baseUrl);
 	const isAnthropicModel = facts.is("anthropic");
 	const isDeepseekFamily = facts.is("deepseek");
+	const isKimiPlaceholderHost = facts.is("kimi") && kimiTakesToolTurnPlaceholders(spec.baseUrl, axes);
 
 	const compat: ResolvedOpenAIResponsesCompat = {
 		supportsDeveloperRole: isAzure || isOpenAIUrl || hostMatchesUrl(baseUrl, "githubCopilot"),
@@ -756,6 +792,7 @@ function resolveOpenAIResponsesPolicy(
 		supportsAllTurnsReasoningContext: false,
 		supportsConfigurationUpdate: false,
 		supportsSteering: false,
+		uncachedInstructions: false,
 		requiresReasoningOffJuiceInstruction: false,
 		stripImageInput: false,
 		reasoningEffortMap: {},
@@ -787,7 +824,7 @@ function resolveOpenAIResponsesPolicy(
 		requiresMistralToolIds: false,
 		requiresToolResultName: false,
 		requiresAssistantAfterToolResult: false,
-		requiresAssistantContentForToolCalls: facts.is("kimi"),
+		requiresAssistantContentForToolCalls: isKimiPlaceholderHost,
 		openRouterRouting: undefined,
 		vercelGatewayRouting: undefined,
 		isOpenRouterHost: isOpenRouter,
@@ -872,6 +909,7 @@ function pickResponsesOnly(compat: ResolvedOpenAIResponsesCompat): ResponsesOnly
 		supportsAllTurnsReasoningContext: compat.supportsAllTurnsReasoningContext,
 		supportsConfigurationUpdate: compat.supportsConfigurationUpdate,
 		supportsSteering: compat.supportsSteering,
+		uncachedInstructions: compat.uncachedInstructions,
 		officialEndpoint: compat.officialEndpoint,
 		harmonyLeakMitigation: compat.harmonyLeakMitigation,
 		cacheControlFormat: compat.cacheControlFormat,

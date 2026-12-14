@@ -3,6 +3,8 @@
 provider "cloudflare-ai-gateway" {
 	default-model "anthropic/claude-opus-5"
 	env "CLOUDFLARE_AI_GATEWAY_API_KEY"
+	// Own host, listed so Kimi keeps its tool-turn placeholders here (README: endpoint-hosts).
+	endpoint-hosts "gateway.ai.cloudflare.com"
 	discovery label="Cloudflare AI Gateway"
 
 	// Static fallback model injected when Cloudflare AI Gateway discovery returns no
