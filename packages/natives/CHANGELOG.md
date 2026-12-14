@@ -33,6 +33,7 @@
 
 ### Fixed
 
+- Fixed a closed or applied `EditSession` keeping its URL resolver callback alive, which held every session that had used the edit tool in memory until exit (backport of [#22012](https://github.com/can1357/oh-my-pi/pull/22012))
 - Fixed built-in `rm -ri` removing a directory without confirmation after a successful empty-directory probe and a later traversal error ([#22560](https://github.com/can1357/oh-my-pi/pull/22560) by [@sjawhar](https://github.com/sjawhar)).
 - `grep` of a file over 4 MiB that a URL scheme serves (such as `pr://…/diff/all`) streams it in 64 KiB reads, as it streams a host file, instead of holding a whole copy of the file for each call.
 - The bash tool's built-in `rsync --timeout=N` no longer skips a keepalive while it waits on a quiet peer on a busy machine. The check after a keepalive was timed from the check that queued it, not from when the keepalive was written, so a keepalive written late left the next check short of half the timeout: that check sent none, the peer heard nothing for about the whole timeout, and the check after it could end the transfer with `[sender] io timeout after N seconds -- exiting` (exit 30). The next check now comes a whole check interval after the keepalive is written, as rsync 3.5.1's does.

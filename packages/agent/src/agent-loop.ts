@@ -1661,6 +1661,22 @@ async function runLoopBody(
 		endAgentStream(stream, newMessages, telemetry, stepCounter.count);
 		return true;
 	};
+	// Streams whose arguments completed, with their call ids, until their calls are over. Keyed by the
+	// receiver: a reply can repeat a wire id (dispatch renames the repeat later), and each receiver is
+	// settled once. Only the tool knows whether its `execute` took over what the stream opened (a
+	// blocked, invalid or skipped call never reaches it, nor does one an approval wrapper denies), so
+	// every one is settled.
+	const endedArgStreams = new Map<AgentToolArgStream, string>();
+	const settleArgStreams = (): void => {
+		for (const [argStream, id] of endedArgStreams) {
+			try {
+				argStream.settle?.();
+			} catch (error) {
+				logger.debug("Tool argument stream settle failed", { toolCallId: id, error });
+			}
+		}
+		endedArgStreams.clear();
+	};
 	try {
 		let messagesToEmit = [...initialMessages];
 		if (isDeadlineExceeded(config.deadline)) {
@@ -1833,6 +1849,8 @@ async function runLoopBody(
 
 			// Inner loop: process tool calls and steering messages
 			while (hasMoreToolCalls || pendingMessages.length > 0 || messagesToEmit.length > 0) {
+				// The previous reply's calls are over, including ones a `continue` left without reaching the settle below.
+				settleArgStreams();
 				if (isDeadlineExceeded(config.deadline)) {
 					await emitRecordOnly(messagesToEmit);
 					endAgentStream(stream, newMessages, telemetry, stepCounter.count);
@@ -2318,6 +2336,7 @@ async function runLoopBody(
 						},
 						toolFreeTurn,
 						toolFreeContinuation,
+						endedArgStreams,
 					);
 					harmonyRetryAttempt = 0;
 					harmonyTruncateResumeCount = 0;
@@ -2616,6 +2635,8 @@ async function runLoopBody(
 						if (turnToolChoice === "none") directiveResolvedForTurn = true;
 					}
 				}
+				// Every call of this reply has its result.
+				settleArgStreams();
 
 				// A tool hook may mark its completed result as terminal (e.g. subagent yield).
 				// Stop before the next provider call without changing external/user abort semantics.
@@ -2752,6 +2773,7 @@ async function runLoopBody(
 
 		endAgentStream(stream, newMessages, telemetry, stepCounter.count);
 	} finally {
+		settleArgStreams();
 		discardAsides(pendingMessages, new Error("Aside message was not committed before the agent loop ended"));
 		if (!preserveSoftRequirementState) {
 			softRequirementState.id = undefined;
@@ -3018,6 +3040,8 @@ async function streamAssistantResponse(
 	 * anyway: it goes out with a hard `tool_choice: none`, which the adapter keeps.
 	 */
 	hardNoneToolChoice = false,
+	/** Gets each argument stream whose arguments completed, with its call id; the caller settles them. */
+	endedArgStreams?: Map<AgentToolArgStream, string>,
 ): Promise<AssistantMessage> {
 	const providerCall = prepared ?? (await prepareProviderCall(context, config, signal));
 	const {
@@ -3479,6 +3503,8 @@ async function streamAssistantResponse(
 						} else if (event.type === "toolcall_end") {
 							const entry = argStreams.get(event.contentIndex);
 							if (entry) {
+								// Recorded first: a receiver whose `end` throws is still settled with its call.
+								endedArgStreams?.set(entry.stream, entry.id);
 								try {
 									entry.stream.end(event.toolCall.arguments);
 								} catch (error) {

@@ -122,6 +122,7 @@
 
 ### Fixed
 
+- Sessions that used the edit tool, subagents included, no longer stay in memory after they end. An edit whose arguments streamed but which never ran (a hook blocked it, its arguments failed to parse, an approval was denied, its reply ended in an error) is released once the call is over, and at the latest with its session (backport of [#22012](https://github.com/can1357/oh-my-pi/pull/22012) by [@H4vC](https://github.com/H4vC))
 - `omp --continue` no longer loads the same session directory twice at startup on SQL storage; recent-session selection still sees other processes' changes. When the store cannot read that directory, `--continue`, auto-resume and RPC `open_session` now report the error instead of starting a new session.
 - An append-only model's stored system prompt blocks now leave memory as soon as a compaction or a tree move off their record takes that record out of the context, or a branch into a new session, a new session or a session switch leaves that record behind, whatever model is selected and with no prune needing to run.
 - A resumed session whose stored system prompt is still waiting to be restored no longer keeps a copy of another build's unused system prompt in memory after a compaction moves that prompt's record out of the context.
