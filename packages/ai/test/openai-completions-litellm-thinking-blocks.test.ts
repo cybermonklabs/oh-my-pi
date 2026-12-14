@@ -143,6 +143,19 @@ describe("openai-completions LiteLLM thinking_blocks", () => {
 		]);
 	});
 
+	it("keeps recovered thinking outside the signed provider block", async () => {
+		const { assistant, replayed } = await roundTrip([
+			{ thinking_blocks: thinking("Signed.", "SIG") },
+			{ content: "<think>Additional.</think>Answer." },
+			toolCallDelta,
+		]);
+		expect(assistant.content.filter(block => block.type === "thinking")).toMatchObject([
+			{ thinking: "Signed.", thinkingSignature: "SIG" },
+			{ thinking: "Additional." },
+		]);
+		expect(replayed.thinking_blocks).toEqual(thinking("Signed.", "SIG"));
+	});
+
 	it("does not replay signatures to a different model", async () => {
 		const { replayed } = await roundTrip(
 			[

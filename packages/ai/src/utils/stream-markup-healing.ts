@@ -32,6 +32,7 @@ export interface StreamMarkupHealingOptions {
 export type StreamMarkupHealingEvent =
 	| { readonly type: "text"; readonly text: string }
 	| { readonly type: "thinking"; readonly thinking: string }
+	| { readonly type: "thinkingEnd" }
 	| { readonly type: "toolCall"; readonly call: HealedToolCall };
 
 /**
@@ -203,8 +204,10 @@ export class StreamMarkupHealing {
 						},
 					});
 					break;
-				case "thinkingStart":
 				case "thinkingEnd":
+					out.push({ type: "thinkingEnd" });
+					break;
+				case "thinkingStart":
 				case "impliedThinkingEnd": // never emitted: the thinking scanner runs without `impliedOpen`
 				case "toolStart":
 				case "toolArgDelta":

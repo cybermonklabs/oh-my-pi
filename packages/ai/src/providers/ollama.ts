@@ -13,6 +13,7 @@ import type {
 	StreamFunction,
 	StreamOptions,
 	TextContent,
+	ThinkingContent,
 	Tool,
 	ToolChoice,
 } from "../types";
@@ -27,6 +28,7 @@ import {
 	getOpenAIStreamIdleTimeoutMs,
 } from "../utils/idle-iterator";
 import { sanitizeSchemaForOllama, toolWireSchema } from "../utils/schema";
+import { StreamingReasoning } from "../utils/streaming-reasoning";
 import {
 	getStreamMarkupHealingPattern,
 	type HealedToolCall,
@@ -477,10 +479,6 @@ const streamOllamaOnce = (
 			? new StreamMarkupHealing({ pattern: streamMarkupHealingPattern })
 			: undefined;
 		let healedToolCallEmitted = false;
-		// Once the provider streams native reasoning (`message.thinking`), drop any
-		// thinking the text-channel healer also recovers so a model that emits both
-		// does not double-count its reasoning.
-		let suppressHealedThinking = false;
 		const endActiveTextBlock = (): void => {
 			if (activeTextIndex === undefined) return;
 			endTextBlock(stream, output, activeTextIndex);
@@ -493,6 +491,7 @@ const streamOllamaOnce = (
 		};
 		const appendVisibleText = (text: string): void => {
 			if (text.length === 0) return;
+			thinkingStream.boundary(text);
 			endActiveThinkingBlock();
 			if (activeTextIndex === undefined) {
 				output.content.push({ type: "text", text: "" });
@@ -511,27 +510,22 @@ const streamOllamaOnce = (
 			}
 			if (!firstTokenTime) firstTokenTime = performance.now();
 		};
-		const appendVisibleThinking = (thinking: string): void => {
-			if (thinking.length === 0) return;
+		const thinkingStream = new StreamingReasoning((thinking, previous) => {
 			endActiveTextBlock();
+			if (!previous) endActiveThinkingBlock();
+			const block: ThinkingContent = previous ?? { type: "thinking", thinking: "" };
 			if (activeThinkingIndex === undefined) {
-				output.content.push({ type: "thinking", thinking: "" });
+				output.content.push(block);
 				activeThinkingIndex = output.content.length - 1;
 				stream.push({ type: "thinking_start", contentIndex: activeThinkingIndex, partial: output });
 			}
-			const block = output.content[activeThinkingIndex];
-			if (block?.type === "thinking") {
-				block.thinking += thinking;
-				stream.push({
-					type: "thinking_delta",
-					contentIndex: activeThinkingIndex,
-					delta: thinking,
-					partial: output,
-				});
-			}
+			block.thinking += thinking;
+			stream.push({ type: "thinking_delta", contentIndex: activeThinkingIndex, delta: thinking, partial: output });
 			if (!firstTokenTime) firstTokenTime = performance.now();
-		};
+			return block;
+		});
 		const emitHealedToolCall = (call: HealedToolCall): void => {
+			thinkingStream.boundary();
 			endActiveThinkingBlock();
 			endActiveTextBlock();
 			const toolCall: InternalToolCallBlock = {
@@ -558,7 +552,9 @@ const streamOllamaOnce = (
 			if (event.type === "text") {
 				appendVisibleText(event.text);
 			} else if (event.type === "thinking") {
-				if (!suppressHealedThinking) appendVisibleThinking(event.thinking);
+				thinkingStream.push("inline", event.thinking);
+			} else if (event.type === "thinkingEnd") {
+				thinkingStream.endInline();
 			} else {
 				emitHealedToolCall(event.call);
 			}
@@ -637,28 +633,7 @@ const streamOllamaOnce = (
 						kind: "runtime",
 					});
 				}
-				if (chunk.message?.thinking) {
-					suppressHealedThinking = true;
-					endActiveTextBlock();
-					if (activeThinkingIndex === undefined) {
-						output.content.push({ type: "thinking", thinking: "" });
-						activeThinkingIndex = output.content.length - 1;
-						stream.push({ type: "thinking_start", contentIndex: activeThinkingIndex, partial: output });
-					}
-					const block = output.content[activeThinkingIndex];
-					if (block?.type === "thinking") {
-						block.thinking += chunk.message.thinking;
-						stream.push({
-							type: "thinking_delta",
-							contentIndex: activeThinkingIndex,
-							delta: chunk.message.thinking,
-							partial: output,
-						});
-					}
-					if (!firstTokenTime) {
-						firstTokenTime = performance.now();
-					}
-				}
+				if (chunk.message?.thinking) thinkingStream.push("reasoning", chunk.message.thinking);
 				const chunkContent = chunk.message?.content;
 				const structuredCalls = chunk.message?.tool_calls?.length ? chunk.message.tool_calls : undefined;
 				if (chunkContent) {
@@ -674,6 +649,7 @@ const streamOllamaOnce = (
 					}
 				}
 				if (structuredCalls) {
+					thinkingStream.boundary();
 					endActiveThinkingBlock();
 					endActiveTextBlock();
 					for (const call of structuredCalls) {

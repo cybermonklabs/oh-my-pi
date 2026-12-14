@@ -14,7 +14,12 @@ import {
 import { renderDemotedThinking } from "../dialect/demotion";
 import * as AIError from "../error";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
-import { isReasoningSourceSignature, MISTRAL_CONTENT_PARTS_SIGNATURE } from "../utils/reasoning-source";
+import {
+	isReasoningSourceSignature,
+	MISTRAL_CONTENT_PARTS_SIGNATURE,
+	type ReasoningField,
+} from "../utils/reasoning-source";
+import { StreamingReasoning } from "../utils/streaming-reasoning";
 import { getKimiCommonHeaders } from "../registry/oauth/kimi";
 import { getEnvApiKey } from "../env-api-key";
 import type {
@@ -122,7 +127,7 @@ import {
 	shouldDropAutoToolChoiceForReasoning,
 	shouldRetryWithoutStrictTools,
 } from "./openai-shared";
-import { completionsSendsOwnThinking, transformMessages } from "./transform-messages";
+import { completionsSendsOwnThinking, toolReasoningPlaceholder, transformMessages } from "./transform-messages";
 import {
 	isOpenAICompletionsVisionSupported,
 	joinTextWithImagePlaceholder,
@@ -1203,18 +1208,14 @@ const streamOpenAICompletionsOnce = (
 				stream.push({ type: "thinking_start", contentIndex: blockIndex(block), partial: output });
 				return block;
 			};
-			const appendThinking = (thinking: string, signature?: string): void => {
-				const block =
-					currentBlock?.type === "thinking" &&
-					(signature === undefined || currentBlock.thinkingSignature === signature)
-						? currentBlock
-						: openThinkingBlock(signature);
-				if (signature !== undefined && !block.thinkingSignature) {
-					block.thinkingSignature = signature;
-				}
+			const thinkingStream = new StreamingReasoning((thinking, previous, source) => {
+				if (!firstTokenTime) firstTokenTime = performance.now();
+				const signature = source === "inline" || source === "details" ? undefined : source;
+				const block = previous && previous === currentBlock ? previous : openThinkingBlock(signature);
 				block.thinking += thinking;
 				stream.push({ type: "thinking_delta", contentIndex: blockIndex(block), delta: thinking, partial: output });
-			};
+				return block;
+			});
 			// LiteLLM `thinking_blocks` entries each carry a text fragment, a
 			// signature fragment, or a whole redacted block. A signature seals its
 			// block, so text arriving after one opens the next block; signature
@@ -1255,10 +1256,12 @@ const streamOpenAICompletionsOnce = (
 					});
 				}
 				if (signature) block.thinkingSignature = (block.thinkingSignature ?? "") + signature;
+				thinkingStream.observeSigned(block);
 			};
 
 			const appendTextDelta = (text: string): void => {
 				if (!text) return;
+				thinkingStream.boundary(text);
 				if (!firstTokenTime) firstTokenTime = performance.now();
 				appendText(text);
 			};
@@ -1269,26 +1272,8 @@ const streamOpenAICompletionsOnce = (
 			// `reasoning_content` snapshot. Without an external tracker the guard
 			// below misses and the snapshot gets re-emitted as a fresh thinking
 			// block after the answer has started.
-			const lastCumulativeReasoningBySignature = new Map<string, string>();
-			const appendThinkingDelta = (
-				thinking: string,
-				signature?: string,
-				source: "delta" | "cumulative" = "delta",
-			): void => {
-				if (!thinking) return;
-				let emittedThinking = thinking;
-				if (source === "cumulative") {
-					const key = signature ?? "";
-					const lastSnapshot = lastCumulativeReasoningBySignature.get(key) ?? "";
-					if (thinking.startsWith(lastSnapshot)) {
-						emittedThinking = thinking.slice(lastSnapshot.length);
-					}
-					lastCumulativeReasoningBySignature.set(key, thinking);
-					if (!emittedThinking) return;
-				}
-				if (!firstTokenTime) firstTokenTime = performance.now();
-				appendThinking(emittedThinking, signature);
-			};
+			const lastCumulativeReasoning: Partial<Record<ReasoningField, string>> = {};
+			const reasoningFields: readonly ReasoningField[] = ["reasoning_content", "reasoning", "reasoning_text"];
 
 			let deepseekStripBuffer = "";
 			const flushDeepseekStripBuffer = (final: boolean): void => {
@@ -1319,9 +1304,9 @@ const streamOpenAICompletionsOnce = (
 				? new StreamMarkupHealing({ pattern: streamMarkupHealingPattern })
 				: undefined;
 			const explicitReasoningDeltasMayBeCumulative = policy.stream.reasoningDeltasMayBeCumulative;
-			let suppressHealedThinking = false;
 			let healedToolCallEmitted = false;
 			const emitHealedToolCall = (call: HealedToolCall): void => {
+				thinkingStream.boundary();
 				finishCurrentBlock(currentBlock);
 				const block: ToolCall & { partialArgs: string } = {
 					type: "toolCall",
@@ -1344,11 +1329,13 @@ const streamOpenAICompletionsOnce = (
 				currentBlock = undefined;
 				healedToolCallEmitted = true;
 			};
-			const emitHealingEvent = (event: StreamMarkupHealingEvent, suppressThinking: boolean): void => {
+			const emitHealingEvent = (event: StreamMarkupHealingEvent): void => {
 				if (event.type === "text") {
 					appendProcessedText(event.text);
 				} else if (event.type === "thinking") {
-					if (!suppressThinking) appendThinkingDelta(event.thinking);
+					thinkingStream.push("inline", event.thinking);
+				} else if (event.type === "thinkingEnd") {
+					thinkingStream.endInline();
 				} else {
 					emitHealedToolCall(event.call);
 				}
@@ -1486,22 +1473,7 @@ const streamOpenAICompletionsOnce = (
 				}
 
 				if (choice.delta) {
-					// Some endpoints return reasoning in reasoning_content (llama.cpp),
-					// or reasoning (other openai compatible endpoints). Use the first
-					// non-empty reasoning field to avoid duplication when a chunk carries
-					// multiple aliases for the same reasoning text.
-					const reasoningFields = ["reasoning_content", "reasoning", "reasoning_text"];
 					const deltaRecord = choice.delta as Record<string, unknown>;
-					let foundReasoningField: string | undefined;
-					let foundReasoningDelta = "";
-					for (const field of reasoningFields) {
-						const reasoningDelta = deltaRecord[field];
-						if (typeof reasoningDelta === "string" && reasoningDelta.length > 0) {
-							foundReasoningField = field;
-							foundReasoningDelta = reasoningDelta;
-							break;
-						}
-					}
 
 					// LiteLLM mirrors Anthropic thinking into both `reasoning_content`
 					// and `thinking_blocks`; only the latter carries the signature, so
@@ -1526,22 +1498,26 @@ const streamOpenAICompletionsOnce = (
 					);
 					if (liteLLMThinkingBlocks) {
 						for (const entry of liteLLMThinkingBlocks) appendLiteLLMThinkingBlock(entry);
-						suppressHealedThinking = true;
-					} else if (foundReasoningField && !hasTypedThinking) {
-						appendThinkingDelta(
-							foundReasoningDelta,
-							foundReasoningField,
-							explicitReasoningDeltasMayBeCumulative ? "cumulative" : "delta",
-						);
-						suppressHealedThinking = true;
+					} else if (!hasTypedThinking) {
+						for (const field of reasoningFields) {
+							const raw = deltaRecord[field];
+							if (typeof raw !== "string" || !raw) continue;
+							let delta = raw;
+							if (explicitReasoningDeltasMayBeCumulative) {
+								const prior = lastCumulativeReasoning[field];
+								if (prior && raw.startsWith(prior)) delta = raw.slice(prior.length);
+								lastCumulativeReasoning[field] = raw;
+							}
+							if (!delta) continue;
+							thinkingStream.push(field, delta);
+						}
 					}
 					if (mistralParts) {
 						for (const part of mistralParts) {
 							if (part?.type === "thinking" && Array.isArray(part.thinking)) {
 								for (const inner of part.thinking as Array<{ type?: unknown; text?: unknown } | null>) {
 									if (inner?.type === "text" && typeof inner.text === "string" && inner.text.length > 0) {
-										appendThinkingDelta(inner.text, MISTRAL_CONTENT_PARTS_SIGNATURE);
-										suppressHealedThinking = true;
+										thinkingStream.push(MISTRAL_CONTENT_PARTS_SIGNATURE, inner.text);
 									}
 								}
 							} else if (part?.type === "text" && typeof part.text === "string") {
@@ -1551,7 +1527,7 @@ const streamOpenAICompletionsOnce = (
 									const events = hasStructuredToolCalls
 										? streamMarkupHealing.feedEventsWithoutCalls(part.text)
 										: streamMarkupHealing.feedEvents(part.text);
-									for (const event of events) emitHealingEvent(event, suppressHealedThinking);
+									for (const event of events) emitHealingEvent(event);
 								} else {
 									appendProcessedText(part.text);
 								}
@@ -1570,7 +1546,7 @@ const streamOpenAICompletionsOnce = (
 								? streamMarkupHealing.feedEventsWithoutCalls(normalizedDeltaText)
 								: streamMarkupHealing.feedEvents(normalizedDeltaText);
 							for (const event of healingEvents) {
-								emitHealingEvent(event, suppressHealedThinking);
+								emitHealingEvent(event);
 							}
 						} else {
 							appendProcessedText(normalizedDeltaText);
@@ -1578,6 +1554,7 @@ const streamOpenAICompletionsOnce = (
 					}
 
 					if (choice?.delta?.tool_calls && choice.delta.tool_calls.length > 0) {
+						thinkingStream.boundary();
 						const toolCalls = choice.delta.tool_calls;
 						// Pure tool-call responses never emit a text/thinking delta, so
 						// without this stamp TTFT stays undefined for every turn that
@@ -1759,7 +1736,7 @@ const streamOpenAICompletionsOnce = (
 
 			if (streamMarkupHealing) {
 				for (const event of streamMarkupHealing.flushEvents()) {
-					emitHealingEvent(event, suppressHealedThinking);
+					emitHealingEvent(event);
 				}
 				flushHealedToolCalls();
 				if (healedToolCallEmitted && output.stopReason === "stop") {
@@ -2423,6 +2400,7 @@ export function convertMessages(
 	compat: ResolvedOpenAICompat,
 ): ChatCompletionMessageParam[] {
 	const params: ChatCompletionMessageParam[] = [];
+	const reasoningPlaceholder = toolReasoningPlaceholder(compat);
 
 	const maxNormalizedToolCallIdLength = compat.requiresMistralToolIds
 		? 9
@@ -2721,14 +2699,6 @@ export function convertMessages(
 			//   2. For providers that require the field but returned no reasoning at all
 			//      (e.g. proxy-stripped reasoning_content), emit an empty string
 			//   3. For providers that accept synthetic placeholders (Kimi, OpenRouter), emit "."
-			// DeepSeek V4 rejects synthetic "." placeholders — it validates the exact value —
-			// so the allowsSyntheticReasoningContentForToolCalls flag controls tier 3.
-			const canUseSyntheticReasoningContent =
-				compat.requiresReasoningContentForToolCalls &&
-				compat.allowsSyntheticReasoningContentForToolCalls &&
-				(compat.thinkingFormat === "openai" ||
-					compat.thinkingFormat === "openrouter" ||
-					compat.thinkingFormat === "zai");
 			// DeepSeek-compatible reasoning models require reasoning_content on all
 			// assistant turns. Providers that allow placeholders only need it on
 			// tool-call turns.
@@ -2779,9 +2749,9 @@ export function convertMessages(
 				hasReasoningField = true;
 			}
 			// Tier 3: For providers that accept synthetic placeholders (Kimi, OpenRouter).
-			if (toolCalls.length > 0 && canUseSyntheticReasoningContent && !hasReasoningField) {
+			if (toolCalls.length > 0 && reasoningPlaceholder && !hasReasoningField) {
 				const reasoningField = compat.reasoningContentField ?? "reasoning_content";
-				assistantMsg[reasoningField] = ".";
+				assistantMsg[reasoningField] = reasoningPlaceholder;
 				hasReasoningField = true;
 			}
 			if (toolCalls.length > 0) {

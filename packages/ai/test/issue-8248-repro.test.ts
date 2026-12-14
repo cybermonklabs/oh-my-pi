@@ -117,6 +117,9 @@ describe("issue #8248: DeepSeek Responses reasoning replay after prewalk/compact
 		// It carries a reasoning_text content part (the field DeepSeek requires).
 		const content = Array.isArray(reasoning[0]!.content) ? (reasoning[0]!.content as ReasoningTextPart[]) : [];
 		expect(content.some(part => part.type === "reasoning_text")).toBe(true);
+		expect(reasoningTextOf(reasoning[0]!)).toBe("Refactor plan for foo.");
+		const visible = input.filter(item => item.type === "message");
+		expect(JSON.stringify(visible)).not.toContain("Refactor plan for foo.");
 	});
 
 	it("carries the actual reasoning text when a same-model thinking block survives replay", async () => {

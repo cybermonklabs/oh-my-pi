@@ -135,6 +135,19 @@ describe("streaming reveal", () => {
 		expect(textAt(display, 1)).toBe("a");
 	});
 
+	it("excludes a Responses reasoning filler but keeps the real thought", () => {
+		const target = makeMessage([
+			{ type: "thinking", thinking: "reasoning unavailable" },
+			{ type: "thinking", thinking: "Check." },
+		]);
+
+		expect(visibleUnits(target, false)).toBe("Check.".length);
+		const display = buildDisplayMessage(target, 1, false);
+
+		expect(thinkingAt(display, 0)).toBe("reasoning unavailable");
+		expect(thinkingAt(display, 1)).toBe("C");
+	});
+
 	it("keeps pure-code thinking visible as an ascii ellipsis", () => {
 		const target = makeMessage([
 			{ type: "thinking", thinking: "```js\nconst x = 1;\n```" },

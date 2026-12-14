@@ -2861,3 +2861,150 @@ describe("Groq Qwen reasoning_effort on the wire", () => {
 		expect(on38?.reasoning_effort).toBe("low");
 	});
 });
+
+describe("foreign thinking replayed after a model switch", () => {
+	const THOUGHT = "Need to read README.md before answering.";
+	const SIGNATURE = "EqQBCkYIBxgCKkDanthropicsig==";
+	const claude = { api: "anthropic-messages", provider: "anthropic", model: "claude-opus-4-7" } as const;
+	const codex = { api: "openai-codex-responses", provider: "openai-codex", model: "gpt-6.3-astra" } as const;
+	const usage = {
+		input: 0,
+		output: 0,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: 0,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	};
+	const target = (provider: string, baseUrl: string, id: string) =>
+		buildModel({
+			id,
+			name: id,
+			api: "openai-completions",
+			provider,
+			baseUrl,
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 262_144,
+			maxTokens: 32_768,
+		} satisfies ModelSpec<"openai-completions">);
+	const fireworksKimi = target("fireworks", "https://api.fireworks.ai/inference/v1", "kimi-k2.6");
+	const gatewayKimi = target("moonshot", "https://gw.example/v1", "kimi-k3.1-pro");
+	const openRouterGpt = target("openrouter", "https://openrouter.ai/api/v1", "openai/gpt-5.4");
+	const openAIGpt = target("openai", "https://api.openai.com/v1", "gpt-5.4");
+
+	async function wireAssistant(
+		model: Model<"openai-completions">,
+		prior: AssistantMessage,
+		next: Context["messages"][number],
+	): Promise<Record<string, unknown>> {
+		const payload = await captureOpenAICompletionsPayload(
+			model,
+			{ messages: [{ role: "user", content: "Summarize the README", timestamp: 0 }, prior, next] },
+			{ reasoning: "high" },
+		);
+		const assistant = getPayloadMessages(payload).find(message => message.role === "assistant");
+		if (!assistant) throw new Error("assistant message missing");
+		return assistant;
+	}
+
+	function toolTurn(
+		model: Model<"openai-completions">,
+		content: AssistantMessage["content"],
+		source: Pick<AssistantMessage, "api" | "provider" | "model"> = claude,
+	): Promise<Record<string, unknown>> {
+		const prior: AssistantMessage = {
+			role: "assistant",
+			content: [
+				...content,
+				{ type: "toolCall", id: "toolu_01README", name: "read", arguments: { path: "README.md" } },
+			],
+			...source,
+			usage,
+			stopReason: "toolUse",
+			timestamp: 1,
+		};
+		return wireAssistant(model, prior, {
+			role: "toolResult",
+			toolCallId: "toolu_01README",
+			toolName: "read",
+			content: [{ type: "text", text: "# Hello" }],
+			isError: false,
+			timestamp: 2,
+		});
+	}
+
+	// Kimi copies visible text into its reply, so Claude's thinking replayed as a
+	// `<think>` block in `content` (with a bare "." in `reasoning_content`) leaks.
+	it.each([
+		["Kimi at Fireworks", fireworksKimi],
+		["Kimi at a gateway", gatewayKimi],
+		["OpenAI on OpenRouter", openRouterGpt],
+	])("replays Claude's signed thinking to %s as tool-call reasoning, not visible text", async (_name, model) => {
+		const wire = await toolTurn(model, [{ type: "thinking", thinking: THOUGHT, thinkingSignature: SIGNATURE }]);
+		expect(wire.reasoning_content).toBe(THOUGHT);
+		expect(String(wire.content ?? "")).not.toContain(THOUGHT);
+		expect(JSON.stringify(wire)).not.toContain(SIGNATURE);
+	});
+
+	it("keeps the visible-text fallback on Chat Completions targets with no tool-call reasoning slot", async () => {
+		const wire = await toolTurn(openAIGpt, [{ type: "thinking", thinking: THOUGHT, thinkingSignature: SIGNATURE }]);
+		expect(wire.content).toBe(renderDemotedThinking(openAIGpt.id, THOUGHT));
+		expect(wire.reasoning_content).toBeUndefined();
+	});
+
+	it("keeps the visible-text fallback on a Kimi turn without a tool call", async () => {
+		const prior: AssistantMessage = {
+			role: "assistant",
+			content: [
+				{ type: "thinking", thinking: THOUGHT, thinkingSignature: SIGNATURE },
+				{ type: "text", text: "Done." },
+			],
+			...claude,
+			usage,
+			stopReason: "stop",
+			timestamp: 1,
+		};
+		const wire = await wireAssistant(fireworksKimi, prior, { role: "user", content: "next", timestamp: 2 });
+		expect(wire.content).toBe(`${renderDemotedThinking(fireworksKimi.id, THOUGHT)}\nDone.`);
+		expect(wire.reasoning_content).toBeUndefined();
+	});
+
+	it("replays another API's readable summaries without the encrypted item or duplicate prose", async () => {
+		const wire = await toolTurn(
+			fireworksKimi,
+			[
+				{ type: "thinking", thinking: "Check the docs.", summary: true },
+				{ type: "text", text: "Reading now." },
+				{ type: "thinking", thinking: "Look in README.", summary: true, thinkingSignature: '{"id":"rs_prev"}' },
+			],
+			codex,
+		);
+		expect(wire.reasoning_content).toBe("Check the docs.\nLook in README.");
+		expect(wire.content).toBe("Reading now.");
+	});
+
+	it("replays another completions model's reasoning in Kimi's own field", async () => {
+		const wire = await toolTurn(
+			fireworksKimi,
+			[{ type: "thinking", thinking: "Check README.", thinkingSignature: "reasoning" }],
+			{
+				api: "openai-completions",
+				provider: "fireworks",
+				model: "deepseek-v4.1-flash",
+			},
+		);
+		expect(wire.reasoning_content).toBe("Check README.");
+		expect(wire.reasoning).toBeUndefined();
+		expect(String(wire.content ?? "")).not.toContain("Check README.");
+	});
+
+	it("keeps Kimi's tool-call placeholder when only opaque reasoning state survives", async () => {
+		const wire = await toolTurn(
+			fireworksKimi,
+			[{ type: "thinking", thinking: "", thinkingSignature: '{"id":"rs_prev","encrypted_content":"opaque"}' }],
+			codex,
+		);
+		expect(wire.reasoning_content).toBe(".");
+	});
+});

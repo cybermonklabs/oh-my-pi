@@ -8,7 +8,16 @@ import {
 import { streamGoogleGeminiCli } from "@oh-my-pi/pi-ai/providers/google-gemini-cli";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { stream } from "@oh-my-pi/pi-ai/stream";
-import type { Context, FetchImpl, Model, TextContent, ThinkingContent, Tool, ToolCall } from "@oh-my-pi/pi-ai/types";
+import type {
+	AssistantMessage,
+	Context,
+	FetchImpl,
+	Model,
+	TextContent,
+	ThinkingContent,
+	Tool,
+	ToolCall,
+} from "@oh-my-pi/pi-ai/types";
 import { getStreamMarkupHealingPattern, StreamMarkupHealing } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
 import { stripDsmlToolMarkup } from "@oh-my-pi/pi-ai/utils/dsml-leak";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
@@ -27,6 +36,8 @@ interface SseChoiceDelta {
 	content?: string;
 	tool_calls?: SseToolCallDelta[];
 	reasoning_content?: string;
+	reasoning?: string;
+	reasoning_text?: string;
 }
 
 interface SseChunk {
@@ -75,6 +86,22 @@ function chunk(model: string, delta: SseChoiceDelta, finish: SseChunk["choices"]
 		created: 0,
 		model,
 		choices: [{ index: 0, delta, finish_reason: finish }],
+	};
+}
+
+function complete(model: Model<"openai-completions">, deltas: SseChoiceDelta[]): Promise<AssistantMessage> {
+	return streamOpenAICompletions(model, baseContext(), {
+		apiKey: "test",
+		fetch: mockFetch([...deltas.map(delta => chunk(model.id, delta)), chunk(model.id, {}, "stop"), "[DONE]"]),
+	}).result();
+}
+
+const contentDeltas = (...contents: string[]): SseChoiceDelta[] => contents.map(content => ({ content }));
+
+function summarize(result: AssistantMessage): { text: string; thinking: string } {
+	return {
+		text: result.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join(""),
+		thinking: result.content.flatMap(block => (block.type === "thinking" ? [block.thinking] : [])).join(""),
 	};
 }
 
@@ -253,31 +280,17 @@ describe("openai-completions leaked thinking healing", () => {
 		expect(text.trim()).toBe("Final answer.");
 	});
 
-	it("keeps healed thinking from duplicating structured reasoning", async () => {
-		const fetchMock = mockFetch([
-			chunk(geminiModel.id, { reasoning_content: "structured reasoning" }),
-			chunk(geminiModel.id, { content: "```thinking\nleaked copy\n```visible" }),
-			chunk(geminiModel.id, {}, "stop"),
-			"[DONE]",
+	it("keeps distinct structured and inline reasoning even when they start alike", async () => {
+		const result = await complete(geminiModel, [
+			{ reasoning_content: "Check the docs." },
+			{ content: "```thinking\nCheck " },
+			{ content: "the code.\n```\nVisible." },
 		]);
-
-		const result = await streamOpenAICompletions(geminiModel, baseContext(), {
-			apiKey: "test",
-			fetch: fetchMock,
-		}).result();
-
-		const text = result.content
-			.filter(b => b.type === "text")
-			.map(b => b.text)
-			.join("");
-		const thinking = result.content
-			.filter((b): b is ThinkingContent => b.type === "thinking")
-			.map(b => b.thinking)
-			.join("");
-
-		expect(thinking).toBe("structured reasoning");
-		expect(thinking).not.toContain("leaked copy");
-		expect(text.trim()).toBe("visible");
+		expect(result.content).toMatchObject([
+			{ type: "thinking", thinking: "Check the docs.", thinkingSignature: "reasoning_content" },
+			{ type: "thinking", thinking: "Check the code.\n" },
+			{ type: "text", text: "\nVisible." },
+		]);
 	});
 });
 
@@ -732,7 +745,7 @@ describe("StreamMarkupHealing thinking pattern", () => {
 		const healing = new StreamMarkupHealing({ pattern: "thinking" });
 		expect(healing.feedEvents("visible <thin")).toEqual([{ type: "text", text: "visible " }]);
 		expect(healing.feedEvents("king>hidden</think")).toEqual([{ type: "thinking", thinking: "hidden" }]);
-		expect(healing.feedEvents("ing> answer")).toEqual([{ type: "text", text: " answer" }]);
+		expect(healing.feedEvents("ing> answer")).toEqual([{ type: "thinkingEnd" }, { type: "text", text: " answer" }]);
 	});
 
 	// Heal input (one or more chunks) through the public entry point, returning the
@@ -1108,25 +1121,93 @@ describe("Kimi K2 leaked markup healing", () => {
 		expect(toolCalls[0].arguments).toEqual({ path: "src/index.ts" });
 	});
 
-	it("does not duplicate leaked Kimi thinking when explicit reasoning is present", async () => {
-		const fetchMock = mockFetch([
-			chunk(model.id, { reasoning_content: "plan", content: "<think>plan</think>answer" }),
-			chunk(model.id, {}, "stop"),
-			"[DONE]",
+	// The bundled OpenRouter entry sends `stream()` to the Responses route; these rows stream Chat Completions.
+	const chatKimi: Model<"openai-completions"> = buildModel({
+		id: "moonshotai/kimi-k2",
+		name: "Kimi K2",
+		api: "openai-completions",
+		provider: "openrouter",
+		baseUrl: "https://openrouter.ai/api/v1",
+		reasoning: true,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 128_000,
+		maxTokens: 8_192,
+	});
+
+	it.each<[string, string[]]>([
+		["explicit opener", ["<thi", "nk>Read ", "first.</think>Answer."]],
+		["template-prefilled opener", ["Read first.</th", "ink>Answer."]],
+	])("recovers thinking after a native dot placeholder (%s)", async (_name, chunks) => {
+		const events = stream(chatKimi, baseContext(), {
+			apiKey: "test",
+			fetch: mockFetch([
+				chunk(chatKimi.id, { reasoning_content: "." }),
+				...contentDeltas(...chunks).map(delta => chunk(chatKimi.id, delta)),
+				chunk(chatKimi.id, {}, "stop"),
+				"[DONE]",
+			]),
+		});
+		let live = "";
+		for await (const event of events) {
+			if (event.type === "thinking_delta") live += event.delta;
+		}
+		expect(live).toBe("Read first.");
+		expect(summarize(await events.result())).toMatchObject({ thinking: live, text: "Answer." });
+	});
+
+	it("preserves a leading dot when the next reasoning delta completes a word", async () => {
+		const result = await complete(chatKimi, [
+			{ reasoning_content: "." },
+			{ reasoning_content: "env is missing." },
+			{ content: "<think>.env is missing.</think>Answer." },
 		]);
+		expect(summarize(result)).toMatchObject({ thinking: ".env is missing.", text: "Answer." });
+	});
 
-		const result = await streamOpenAICompletions(model, baseContext(), { apiKey: "test", fetch: fetchMock }).result();
-		const thinking = result.content
-			.filter((b): b is ThinkingContent => b.type === "thinking")
-			.map(b => b.thinking)
-			.join("");
-		const text = result.content
-			.filter(b => b.type === "text")
-			.map(b => b.text)
-			.join("");
+	it("keeps unmarked content visible after a dot-only reasoning field", async () => {
+		const result = await complete(chatKimi, [{ reasoning_content: ".", content: "Ordinary answer." }]);
+		expect(summarize(result)).toMatchObject({ thinking: "", text: "Ordinary answer." });
+	});
 
-		expect(thinking).toBe("plan");
-		expect(text).toBe("answer");
+	it.each<[string, SseChoiceDelta[]]>([
+		["native first", [{ reasoning_content: "plan" }, ...contentDeltas("<think>\npl", "an\n</think>answer")]],
+		[
+			"inline first",
+			[
+				{ content: "<think>plan</think>" },
+				{ reasoning_content: "pl" },
+				{ reasoning_content: "an", content: "answer" },
+			],
+		],
+		["simultaneous", [{ reasoning_content: "plan", content: "<think>plan</think>answer" }]],
+	])("shows a mirrored Kimi trace once (%s)", async (_name, deltas) => {
+		expect(summarize(await complete(chatKimi, deltas))).toMatchObject({ thinking: "plan", text: "answer" });
+	});
+
+	it("does not mistake whitespace before a mirrored tag for the start of the answer", async () => {
+		const result = await complete(chatKimi, [
+			{ reasoning_content: "Plan." },
+			...contentDeltas("\n", "<think>Plan.</think>Answer."),
+		]);
+		expect(summarize(result)).toMatchObject({ thinking: "Plan.", text: "\nAnswer." });
+	});
+
+	it("hides placeholders without losing a sibling alias or a later inline section", async () => {
+		const result = await complete(chatKimi, [
+			{ reasoning_content: "...", reasoning: "Read.", reasoning_text: "Read." },
+			{ content: "<think>…</think><think>Check.</think>Answer." },
+		]);
+		expect(result.content).toMatchObject([
+			{ type: "thinking", thinking: "Read.", thinkingSignature: "reasoning" },
+			{ type: "thinking", thinking: "Check." },
+			{ type: "text", text: "Answer." },
+		]);
+	});
+
+	it("does not attach a prior inline placeholder to a real section", async () => {
+		const result = await complete(chatKimi, contentDeltas("<think>.", "..</think><think>Verify.</think>Yes."));
+		expect(summarize(result)).toMatchObject({ thinking: "Verify.", text: "Yes." });
 	});
 
 	it("promotes a later healed call even if an earlier chunk had structured tool_calls", async () => {
@@ -1259,6 +1340,25 @@ describe("Ollama provider DSML envelope healing", () => {
 			.join("");
 		expect(text).toBe("Inline `<｜literal｜>` token in prose.");
 		expect(result.stopReason).toBe("stop");
+	});
+
+	it("combines native and inline Ollama thinking without repeating a mirror", async () => {
+		const line = (message: Record<string, string>) => ({
+			model: deepseekCloudModel.id,
+			message: { role: "assistant", ...message },
+			done: false,
+		});
+		const fetchMock = mockNdjsonFetch([
+			line({ thinking: "Plan.", content: "<think>Plan.</think>" }),
+			line({ content: "<think>Check.</think>Done." }),
+			{ model: deepseekCloudModel.id, done: true, done_reason: "stop", prompt_eval_count: 1, eval_count: 1 },
+		]);
+		const result = await stream(deepseekCloudModel, baseContext(), { apiKey: "test-key", fetch: fetchMock }).result();
+		expect(result.content).toMatchObject([
+			{ type: "thinking", thinking: "Plan." },
+			{ type: "thinking", thinking: "Check." },
+			{ type: "text", text: "Done." },
+		]);
 	});
 });
 
