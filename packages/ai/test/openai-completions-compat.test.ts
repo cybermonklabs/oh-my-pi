@@ -2240,16 +2240,33 @@ describe("kimi model detection via detectCompat", () => {
 		expect(compat.requiresReasoningContentForToolCalls).toBe(true);
 	});
 
-	// A tool-call turn with no text and no reasoning: at a Kimi host omp knows it keeps the "."
-	// placeholders those hosts were given them for (OpenRouter, OpenCode); at a gateway or an Azure AI
-	// Foundry address it sends the turn empty, because Kimi there copies the "." into its next reply.
-	// OpenCode handles reasoning server-side and takes no client reasoning_content (#1071).
+	// A tool-call turn with no text and no reasoning keeps its "." placeholders at the Kimi hosts omp
+	// knows: a known host's URL other than Azure OpenAI's, or a host the provider lists in
+	// `endpoint-hosts`, bundled rows or not. At any other address (a gateway, any Azure address) it
+	// sends the turn empty, because Kimi there copies the "." into its next reply. OpenCode handles
+	// reasoning server-side and takes no client reasoning_content (#1071).
 	it.each([
 		["a gateway, built-in moonshot", "moonshot", "https://gw.example/v1", "kimi-k3.1-pro", "", ""],
 		[
 			"Azure AI Foundry",
 			"foundry",
 			"https://theorem-dispatch-models.services.ai.azure.com/models",
+			"kimi-k3.1-pro",
+			"",
+			"",
+		],
+		[
+			"Azure AI Foundry's OpenAI v1 route",
+			"foundry",
+			"https://theorem-dispatch-models.services.ai.azure.com/openai/v1",
+			"kimi-k3.1-pro",
+			"",
+			"",
+		],
+		[
+			"an Azure OpenAI resource's OpenAI v1 route",
+			"foundry",
+			"https://theorem-dispatch-models.openai.azure.com/openai/v1",
 			"kimi-k3.1-pro",
 			"",
 			"",
@@ -2262,6 +2279,14 @@ describe("kimi model detection via detectCompat", () => {
 		["Moonshot's URL under a custom provider", "my-kimi", "https://api.moonshot.ai/v1", "kimi-k3.1-pro", ".", "."],
 		["Moonshot China, an endpoint-hosts host", "moonshot", "https://api.moonshot.cn/v1", "kimi-k3.1-pro", ".", "."],
 		["Novita, a catalog host with no URL marker", "novita", "https://api.novita.ai/openai/v1", "kimi-k2.6", ".", "."],
+		[
+			"SiliconFlow, an endpoint-hosts host with no bundled rows",
+			"siliconflow",
+			"https://api.siliconflow.com/v1",
+			"moonshotai/Kimi-K2.6",
+			".",
+			".",
+		],
 	])(
 		"sends a bare Kimi tool-call turn at %s with its placeholders",
 		(_name, provider, baseUrl, id, content, reasoning) => {
@@ -2294,6 +2319,68 @@ describe("kimi model detection via detectCompat", () => {
 				convertMessages(model, { messages: [turn] }, model.compat).find(m => m.role === "assistant"),
 			);
 			expect(assistant?.content).toBe(content);
+			expect(assistant?.reasoning_content).toBe(reasoning);
+		},
+	);
+
+	// After a switch to Kimi, Claude's tool-turn thinking becomes visible text at a gateway as it does at
+	// Fireworks: this base demotes foreign thinking at every host whose thinking format is not zai, and
+	// a gateway differs only in the "." placeholders.
+	it.each([
+		["a gateway", "moonshot", "https://gw.example/v1", "kimi-k3.1-pro", ""],
+		["Fireworks", "fireworks", "https://api.fireworks.ai/inference/v1", "kimi-k2.6", "."],
+	])(
+		"replays a tool-call turn to Kimi at %s after a switch from Claude",
+		(_name, provider, baseUrl, id, reasoning) => {
+			const model = buildModel({
+				...gpt4oMiniSpec,
+				api: "openai-completions",
+				provider,
+				baseUrl,
+				id,
+				reasoning: true,
+			} as ModelSpec<"openai-completions">);
+			const claudeTurn: AssistantMessage = {
+				role: "assistant",
+				content: [
+					{ type: "thinking", thinking: "Check README.", thinkingSignature: "sig_from_anthropic" },
+					{ type: "toolCall", id: "call_abc123", name: "read", arguments: { path: "README.md" } },
+				],
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: "claude-opus-4-8",
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "toolUse",
+				timestamp: 0,
+			};
+			const assistant = toObject(
+				convertMessages(
+					model,
+					{
+						messages: [
+							{ role: "user", content: "Summarize", timestamp: 0 },
+							claudeTurn,
+							{
+								role: "toolResult",
+								toolCallId: "call_abc123",
+								toolName: "read",
+								content: [{ type: "text", text: "# Hello" }],
+								isError: false,
+								timestamp: 0,
+							},
+						],
+					},
+					model.compat,
+				).find(m => m.role === "assistant"),
+			);
+			expect(assistant?.content).toBe(renderDemotedThinking(model.id, "Check README."));
 			expect(assistant?.reasoning_content).toBe(reasoning);
 		},
 	);

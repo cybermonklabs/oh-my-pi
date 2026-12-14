@@ -11,6 +11,8 @@ const RUNTIME_ONLY_PROVIDERS = new Set([
 	"kimi-search",
 	"ollama",
 	"siliconflow",
+	// Live discovery via siliconflowCnModelManagerOptions; nothing is frozen into the bundle.
+	"siliconflow-cn",
 	"zai-search",
 	"synthetic-search",
 	"llama.cpp",
