@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Changed
+
+- A built-in provider whose `baseUrl` points at a gateway, proxy or mirror now offers the models that endpoint's model list names and omp can run, of every kind, with the endpoint's context window, output cap, input types and reasoning levels where it gives them, instead of the vendor's whole catalog; it keeps the last list through a failed refresh, refreshes it every 30 minutes in a running session, and unlisted catalog models still resolve by exact selector. The vendor's own endpoint is unchanged ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar)).
+- A models.yml entry that sets a vendor protocol (`anthropic-messages`, `openai-responses`, `openai-completions` or `google-generative-ai`) and a `baseUrl`, but no `models` or `discovery`, now lists the models that endpoint's own model list API names and omp can run, as the built-in provider of that protocol does, and refreshes that list every 30 minutes in a running session ([#22819](https://github.com/can1357/oh-my-pi/pull/22819) by [@sjawhar](https://github.com/sjawhar)).
+
 ## [18.18.6] - 2026-11-09
 
 ### Added
