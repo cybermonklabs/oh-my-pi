@@ -1088,4 +1088,72 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(rows).toContain("claude-opus-4-5");
 		});
 	});
+
+	describe("a models.yml vendor-protocol entry an extension lists itself", () => {
+		const ROOT = "https://gateway.example/team/v1";
+		const NAME = "claude-team";
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		const runtimeRow = {
+			id: "runtime-anthropic-4172",
+			name: "Runtime model",
+			reasoning: false,
+			input: ["text" as const],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128_000,
+			maxTokens: 8_192,
+		};
+
+		test("the extension's list takes precedence over the inferred discovery, including its periodic refresh", async () => {
+			writeRawModelsJson({ [NAME]: { api: "anthropic-messages", baseUrl: ROOT, ...credentials } });
+			const fetch = routes({ [`${ROOT}*`]: { data: [{ id: "claude-old-endpoint-4172" }] } });
+			let runtimeCalls = 0;
+			vi.useFakeTimers();
+			try {
+				const registry = newRegistry(fetch);
+				registry.registerProvider(
+					NAME,
+					{
+						baseUrl: ROOT,
+						api: "anthropic-messages",
+						fetchDynamicModels: async () => {
+							runtimeCalls++;
+							return [{ ...runtimeRow }];
+						},
+					},
+					"ext://roster-test",
+				);
+				await registry.refreshProvider(NAME, "online");
+				expect(fetch.to(ROOT)).toHaveLength(0);
+				expect(runtimeCalls).toBe(1);
+				expect(registry.find(NAME, runtimeRow.id)).toBeDefined();
+				expect(registry.find(NAME, "claude-old-endpoint-4172")).toBeUndefined();
+				vi.advanceTimersByTime(30 * 60 * 1000);
+				await registry.awaitBackgroundRefresh();
+				expect(fetch.to(ROOT)).toHaveLength(0);
+				expect(runtimeCalls).toBe(1);
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		test("a forced reload does not hydrate the inferred list over the extension", async () => {
+			writeRawModelsJson({ [NAME]: { api: "anthropic-messages", baseUrl: ROOT, ...credentials } });
+			const fetch = routes({ [`${ROOT}*`]: { data: [{ id: "claude-old-endpoint-4172" }] } });
+			await newRegistry(fetch).refreshProvider(NAME, "online");
+			const registry = newRegistry(offline);
+			registry.registerProvider(
+				NAME,
+				{
+					baseUrl: ROOT,
+					api: "anthropic-messages",
+					fetchDynamicModels: async () => {
+						throw new Error("extension offline");
+					},
+				},
+				"ext://roster-test",
+			);
+			await registry.refreshProvider(NAME, "online", { refreshCommandCredentials: true });
+			expect(registry.find(NAME, "claude-old-endpoint-4172")).toBeUndefined();
+		});
+	});
 });
