@@ -60,13 +60,11 @@ export function selectorCandidates(
 export function createSelectorRouter(
 	storage: AuthStorage,
 	settings: Settings,
-	registry: Pick<ModelRegistry, "getAll" | "getAvailable" | "getApiKey">,
+	registry: Pick<ModelRegistry, "getAll" | "getAvailable" | "hasConfiguredAuth">,
 ): { route(req: Request): Promise<Response>; close(): void } {
 	// Candidates are routed by their exact `provider/id[@upstream]`, so the
 	// router only ever resolves a model this process picked for the request.
 	const routed = new Map<string, Model<Api>>();
-	/** Whether a candidate's credentials resolved, by `provider/id[@upstream]`; read once per process. */
-	const keyed = new Map<string, boolean>();
 	const router = createAuthGatewayRouter({
 		storage,
 		resolveModel: id => routed.get(id),
@@ -95,7 +93,7 @@ export function createSelectorRouter(
 		const walkable = new URL(req.url).pathname.endsWith("/v1/pi/stream")
 			? body.stream === false
 			: body.stream !== true;
-		for (const [index, model] of candidates.entries()) {
+		const send = (model: Model<Api>, takeRateLimit: boolean): Promise<Response> => {
 			const key = formatModelStringWithRouting(model);
 			routed.set(key, model);
 			const attempt = new Request(req.url, {
@@ -103,55 +101,37 @@ export function createSelectorRouter(
 				headers: req.headers,
 				body: JSON.stringify({ ...body, model: key }),
 			});
-			// A later candidate is a route only once its credentials resolve: a
-			// keyless one answers 401, which would replace a rate limit the
-			// provider's own retries could still have ridden out. Each candidate's
-			// answer is kept for this process, so a cold `!command` key runs once
-			// rather than before every request.
+			return router.route(attempt, STDIO_PEER, undefined, takeRateLimit ? { retryRateLimits: false } : undefined);
+		};
+		// The candidate whose rate limit this walk took after one request, while
+		// every candidate tried since has answered that it holds no credential.
+		let tookRateLimitFrom: Model<Api> | undefined;
+		for (const [index, model] of candidates.entries()) {
+			// A later candidate with auth configured could take the request. This
+			// resolves no key (that can run a key command, which would delay a
+			// request the fallback never serves); one that holds no key answers
+			// 401, and the walk then goes back below.
 			const nextCandidateUsable =
-				walkable &&
-				index < candidates.length - 1 &&
-				(await hasUsableGatewayCandidate(registry, candidates, index + 1, keyed));
-			response = await router.route(
-				attempt,
-				STDIO_PEER,
-				undefined,
-				nextCandidateUsable ? { retryRateLimits: false } : undefined,
-			);
+				walkable && candidates.slice(index + 1).some(next => registry.hasConfiguredAuth(next));
+			response = await send(model, nextCandidateUsable);
 			// 400 is the request's own fault and 499 its caller's: another model would fare no better.
 			if (response.status <= 400 || response.status === 499) return response;
-			logger.warn("auth-gateway stdio attempt failed", { selector, model: key, status: response.status });
+			logger.warn("auth-gateway stdio attempt failed", {
+				selector,
+				model: formatModelStringWithRouting(model),
+				status: response.status,
+			});
+			if (response.status === 401) continue;
+			tookRateLimitFrom = nextCandidateUsable && response.status === 429 ? model : undefined;
 		}
+		// Every candidate after the one whose rate limit the walk took early held
+		// no credential, so that model's own retries were the only route left:
+		// send it once more with them, as turn recovery retries a model after a
+		// walk that found no fallback. A short per-minute cap clears inside them.
+		if (tookRateLimitFrom) response = await send(tookRateLimitFrom, false);
 		return response;
 	};
 	return { route, close: () => router.close() };
-}
-
-/**
- * Whether a candidate at or after `from` has credentials to send. A lookup that
- * fails answers `false`: an unknown route is not one to give up retries for.
- */
-async function hasUsableGatewayCandidate(
-	registry: Pick<ModelRegistry, "getApiKey">,
-	candidates: Model<Api>[],
-	from: number,
-	keyed: Map<string, boolean>,
-): Promise<boolean> {
-	for (let index = from; index < candidates.length; index++) {
-		const candidate = candidates[index];
-		const key = formatModelStringWithRouting(candidate);
-		let usable = keyed.get(key);
-		if (usable === undefined) {
-			try {
-				usable = (await registry.getApiKey(candidate)) !== undefined;
-			} catch {
-				usable = false;
-			}
-			keyed.set(key, usable);
-		}
-		if (usable) return true;
-	}
-	return false;
 }
 
 /** Serves the gateway on stdin/stdout until stdin ends, then exits. */

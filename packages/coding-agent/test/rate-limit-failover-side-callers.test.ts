@@ -33,6 +33,7 @@ const KEYLESS_PROVIDER = "ratelimit-keyless";
 const MAIN = "model-main";
 const A = "model-a";
 const B = "model-b";
+const C = "model-c";
 
 /** A refuses this long after its first request, then serves: inside one provider backoff ladder (~45 s). */
 const SHORT_CAP_MS = 20_000;
@@ -167,8 +168,12 @@ interface Registry {
 	root: TempDir;
 }
 
-/** `keyed` models serve under {@link PROVIDER}; `keyless` ones exist under {@link KEYLESS_PROVIDER}. */
-function createRegistry(upstream: Upstream, keyed: string[], keyless: string[] = []): Registry {
+/**
+ * `keyed` models serve under {@link PROVIDER}; `keyless` ones exist under
+ * {@link KEYLESS_PROVIDER}, whose key is `keylessKey` (a command printing
+ * nothing by default).
+ */
+function createRegistry(upstream: Upstream, keyed: string[], keyless: string[] = [], keylessKey = "!false"): Registry {
 	const root = TempDir.createSync("@pi-rate-limit-side-");
 	cleanups.push(() => root.removeSync());
 	const authStorage = createInMemoryAuthStorage();
@@ -195,7 +200,7 @@ function createRegistry(upstream: Upstream, keyed: string[], keyless: string[] =
 	if (keyless.length > 0) {
 		modelRegistry.registerProvider(KEYLESS_PROVIDER, {
 			api: "anthropic-messages",
-			apiKey: "!false",
+			apiKey: keylessKey,
 			baseUrl: upstream.origin,
 			models: keyless.map(modelSpec),
 		});
@@ -307,11 +312,20 @@ describe("the advisor's fallback chain", () => {
 		chain: string[],
 		servingModel: string,
 		refuseAForMs?: number,
+		/** A chain model whose credential lookup throws (an unreachable credential store). */
+		throwingKeyFor?: string,
 	): Promise<Upstream> {
 		mockSchedulerWaitWithClock();
 		const upstream = startUpstream();
 		upstream.refuse(A, refuseAForMs);
 		const registry = createRegistry(upstream, keyed, keyless);
+		if (throwingKeyFor) {
+			const getApiKey = registry.modelRegistry.getApiKey.bind(registry.modelRegistry);
+			vi.spyOn(registry.modelRegistry, "getApiKey").mockImplementation(async (model, ...rest) => {
+				if (model.id === throwingKeyFor) throw new Error("credential store unreachable");
+				return getApiKey(model, ...rest);
+			});
+		}
 		const settings = Settings.isolated({
 			"advisor.syncBacklog": "1",
 			"compaction.enabled": false,
@@ -334,6 +348,22 @@ describe("the advisor's fallback chain", () => {
 		const upstream = await reviewOneTurn([MAIN, A, B], [], [selector(PROVIDER, B)], B);
 
 		expect(upstream.requests[A]).toBe(1);
+	});
+
+	// The walk meets B first, and B's lookup throws: it must still reach C, the
+	// entry the request gate counted when it took A's rate limit after one request.
+	it("reaches a later model when an earlier fallback's credential lookup throws", async () => {
+		const upstream = await reviewOneTurn(
+			[MAIN, A, B, C],
+			[],
+			[selector(PROVIDER, B), selector(PROVIDER, C)],
+			C,
+			undefined,
+			B,
+		);
+
+		expect(upstream.requests[A]).toBe(1);
+		expect(upstream.requests[B] ?? 0).toBe(0);
 	});
 
 	it.each<{ name: string; keyless: string[]; chain: string[] }>([
@@ -402,12 +432,12 @@ describe("omp auth-gateway stdio's selector candidates", () => {
 		chain: string[],
 		stream: boolean | undefined,
 		refuseAForMs?: number,
-		options: { keyless?: string[]; path?: string } = {},
+		options: { keyless?: string[]; keylessKey?: string; path?: string; healthyA?: boolean } = {},
 	): Promise<{ upstream: Upstream; status: number; text: string }> {
 		mockSchedulerWaitWithClock();
 		const upstream = startUpstream();
-		upstream.refuse(A, refuseAForMs);
-		const registry = createRegistry(upstream, keyed, options.keyless);
+		if (!options.healthyA) upstream.refuse(A, refuseAForMs);
+		const registry = createRegistry(upstream, keyed, options.keyless, options.keylessKey);
 		const settings = Settings.isolated({
 			...RETRY_SETTINGS,
 			"retry.fallbackChains": chain.length > 0 ? { [selector(PROVIDER, A)]: chain } : {},
@@ -459,9 +489,9 @@ describe("omp auth-gateway stdio's selector candidates", () => {
 		expect(upstream.requests[B] ?? 0).toBe(0);
 	});
 
-	// A candidate the gateway would answer 401 for is no route: giving up the
-	// provider's retries for it would replace a rate limit that clears with a
-	// credential error that does not.
+	// A candidate the gateway answers 401 for is no route: the walk learns that
+	// when it reaches it, and goes back to the model whose rate limit it took
+	// early, now with the provider's retries, which a short cap clears inside.
 	it("keeps the provider's retries when the only other candidate has no key", async () => {
 		const { upstream, status, text } = await ask([A], [selector(KEYLESS_PROVIDER, B)], false, SHORT_CAP_MS, {
 			keyless: [B],
@@ -472,8 +502,8 @@ describe("omp auth-gateway stdio's selector candidates", () => {
 		expect(upstream.requests[A]).toBeGreaterThan(1);
 	});
 
-	// `/v1/pi/stream` streams whether or not the body says so, so its walk
-	// cannot move on either.
+	// `/v1/pi/stream` streams unless the body says `stream: false`, so with the
+	// flag left out its walk cannot move on either.
 	it("keeps the provider's retries for a pi-native reply that does not say it streams", async () => {
 		const { upstream, status } = await ask([A, B], [selector(PROVIDER, B)], undefined, SHORT_CAP_MS, {
 			path: "/v1/pi/stream",
@@ -482,5 +512,36 @@ describe("omp auth-gateway stdio's selector candidates", () => {
 		expect(status).toBe(200);
 		expect(upstream.requests[A]).toBeGreaterThan(1);
 		expect(upstream.requests[B] ?? 0).toBe(0);
+	});
+
+	// With `stream: false` the pi-native route answers with the error's own
+	// status, so its walk can move on like any request that is not streamed.
+	it("costs the refusing candidate one request for a pi-native reply that says it does not stream", async () => {
+		const { upstream, status, text } = await ask([A, B], [selector(PROVIDER, B)], false, undefined, {
+			path: "/v1/pi/stream",
+		});
+
+		expect(status).toBe(200);
+		expect(text).toContain(`served by ${B}`);
+		expect(upstream.requests[A]).toBe(1);
+	});
+
+	// Whether a later candidate could take the request is judged without
+	// resolving its key: that can run a key command, and a healthy primary
+	// would wait on it for a fallback it never uses.
+	it("sends a healthy primary without running a fallback's key command", async () => {
+		const keyDir = TempDir.createSync("@pi-rate-limit-side-key-");
+		cleanups.push(() => keyDir.removeSync());
+		const ran = keyDir.join("ran");
+		const { upstream, status, text } = await ask([A], [selector(KEYLESS_PROVIDER, B)], false, undefined, {
+			keyless: [B],
+			keylessKey: `!touch ${ran}`,
+			healthyA: true,
+		});
+
+		expect(status).toBe(200);
+		expect(text).toContain(`served by ${A}`);
+		expect(upstream.requests[A]).toBe(1);
+		expect(await Bun.file(ran).exists()).toBe(false);
 	});
 });
