@@ -2,12 +2,10 @@
  * Regression guard for cross-API 3p ↔ 3p thinking-block handling (#3434).
  *
  * Mid-session switches can replay a prior assistant turn whose native reasoning
- * slot was authored by a different provider. Live provider probes showed that
- * unsigned foreign reasoning is only semantically carried by Z.AI-format
- * OpenAI-compatible targets; schema requirements such as
- * `requiresReasoningContentForToolCalls` and local llama.cpp cache-prefix replay
- * do not make the reasoning meaningful. Non-allowlisted targets demote the
- * reasoning into canonical visible text so the next model can still read it.
+ * slot was authored by a different provider. Outside tool-call chains only
+ * Z.AI-format targets carry unsigned foreign thinking natively. Neither a
+ * required tool-call slot nor local cache-prefix replay changes the
+ * visible-text fallback on a plain assistant turn.
  *
  * This file pins the wire output for the canonical scenarios.
  */

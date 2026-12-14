@@ -18,6 +18,7 @@ import {
 	isReasoningSourceSignature,
 	MISTRAL_CONTENT_PARTS_SIGNATURE,
 	type ReasoningField,
+	isReasoningField,
 } from "../utils/reasoning-source";
 import { StreamingReasoning } from "../utils/streaming-reasoning";
 import { getKimiCommonHeaders } from "../registry/oauth/kimi";
@@ -1208,14 +1209,26 @@ const streamOpenAICompletionsOnce = (
 				stream.push({ type: "thinking_start", contentIndex: blockIndex(block), partial: output });
 				return block;
 			};
-			const thinkingStream = new StreamingReasoning((thinking, previous, source) => {
-				if (!firstTokenTime) firstTokenTime = performance.now();
-				const signature = source === "inline" || source === "details" ? undefined : source;
-				const block = previous && previous === currentBlock ? previous : openThinkingBlock(signature);
-				block.thinking += thinking;
-				stream.push({ type: "thinking_delta", contentIndex: blockIndex(block), delta: thinking, partial: output });
-				return block;
-			});
+			const thinkingStream = new StreamingReasoning(
+				(thinking, previous, source) => {
+					if (!firstTokenTime) firstTokenTime = performance.now();
+					const signature = source === "inline" || source === "details" ? undefined : source;
+					const block = previous && previous === currentBlock ? previous : openThinkingBlock(signature);
+					block.thinking += thinking;
+					stream.push({
+						type: "thinking_delta",
+						contentIndex: blockIndex(block),
+						delta: thinking,
+						partial: output,
+					});
+					return block;
+				},
+				{
+					keepNativePlaceholders:
+						policy.compat.requiresReasoningContentForToolCalls &&
+						!policy.compat.allowsSyntheticReasoningContentForToolCalls,
+				},
+			);
 			// LiteLLM `thinking_blocks` entries each carry a text fragment, a
 			// signature fragment, or a whole redacted block. A signature seals its
 			// block, so text arriving after one opens the next block; signature
@@ -1241,7 +1254,12 @@ const streamOpenAICompletionsOnce = (
 				const signature = typeof rawSignature === "string" ? rawSignature : "";
 				if (!thinking && !signature) return;
 				if (!firstTokenTime) firstTokenTime = performance.now();
-				let block = currentBlock === liteLLMThinkingBlock ? liteLLMThinkingBlock : undefined;
+				// A `<think>` section recovered between fragments must not split the
+				// block its signature covers; visible text or a tool call still does.
+				let block =
+					currentBlock === liteLLMThinkingBlock || currentBlock?.type === "thinking"
+						? liteLLMThinkingBlock
+						: undefined;
 				if (!block || (thinking && block.thinkingSignature)) {
 					block = openThinkingBlock();
 					liteLLMThinkingBlock = block;
@@ -2585,6 +2603,13 @@ export function convertMessages(
 			const thinkingBlocks = msg.content.filter(b => b.type === "thinking") as ThinkingContent[];
 			// Filter out empty thinking blocks to avoid API validation errors
 			const nonEmptyThinkingBlocks = thinkingBlocks.filter(b => b.thinking && b.thinking.trim().length > 0);
+			// Exact-replay hosts validate the reasoning field they sent; a block
+			// recovered from inline markup never came from it.
+			const exactReplay =
+				compat.requiresReasoningContentForToolCalls && !compat.allowsSyntheticReasoningContentForToolCalls;
+			const nativeThinkingBlocks = nonEmptyThinkingBlocks.filter(b => isReasoningField(b.thinkingSignature));
+			const replayedThinkingBlocks =
+				exactReplay && nativeThinkingBlocks.length > 0 ? nativeThinkingBlocks : nonEmptyThinkingBlocks;
 			if (compat.mistralReasoningContentParts && nonEmptyThinkingBlocks.length > 0) {
 				// Mistral Medium 3.5 reads thinking from ordered content parts,
 				// not a top-level reasoning_content field. Preserve boundaries
@@ -2615,7 +2640,7 @@ export function convertMessages(
 					// like opencode-kimi-with-thinking and DeepSeek demand the exact
 					// configured `reasoningContentField` instead, so honor that here
 					// rather than echoing the upstream field name.
-					const signature = nonEmptyThinkingBlocks[0].thinkingSignature;
+					const signature = replayedThinkingBlocks[0].thinkingSignature;
 					const wireField =
 						compat.allowsSyntheticReasoningContentForToolCalls &&
 						(signature === "reasoning_content" || signature === "reasoning" || signature === "reasoning_text")
@@ -2624,7 +2649,7 @@ export function convertMessages(
 								? (compat.reasoningContentField ?? "reasoning_content")
 								: undefined;
 					if (wireField) {
-						assistantMsg[wireField] = nonEmptyThinkingBlocks.map(b => b.thinking).join("\n");
+						assistantMsg[wireField] = replayedThinkingBlocks.map(b => b.thinking).join("\n");
 					}
 				} else if (compat.thinkingFormat === "zai" && model.reasoning) {
 					// Z.AI / Zhipu / Moonshot Kimi (native) / Xiaomi MiMo accept
@@ -2664,7 +2689,7 @@ export function convertMessages(
 			}
 
 			if (compat.requiresReasoningContentForToolCalls) {
-				const streamedReasoningField = nonEmptyThinkingBlocks[0]?.thinkingSignature;
+				const streamedReasoningField = replayedThinkingBlocks[0]?.thinkingSignature;
 				const reasoningField =
 					compat.allowsSyntheticReasoningContentForToolCalls &&
 					(streamedReasoningField === "reasoning_content" ||
@@ -2680,8 +2705,8 @@ export function convertMessages(
 						assistantMsg[reasoningField] = reasoning;
 					} else if (reasoningText && reasoningField !== "reasoning_text") {
 						assistantMsg[reasoningField] = reasoningText;
-					} else if (nonEmptyThinkingBlocks.length > 0) {
-						assistantMsg[reasoningField] = nonEmptyThinkingBlocks.map(b => b.thinking).join("\n");
+					} else if (replayedThinkingBlocks.length > 0) {
+						assistantMsg[reasoningField] = replayedThinkingBlocks.map(b => b.thinking).join("\n");
 					}
 				}
 			}
@@ -2724,10 +2749,10 @@ export function convertMessages(
 			) {
 				const allThinkingBlocks = msg.content.filter(b => b.type === "thinking") as ThinkingContent[];
 				if (allThinkingBlocks.length > 0) {
-					const signature = allThinkingBlocks[0].thinkingSignature;
-					if (signature === "reasoning_content" || signature === "reasoning" || signature === "reasoning_text") {
+					const nativeBlocks = allThinkingBlocks.filter(b => isReasoningField(b.thinkingSignature));
+					if (nativeBlocks.length > 0) {
 						const reasoningField = compat.reasoningContentField ?? "reasoning_content";
-						assistantMsg[reasoningField] = allThinkingBlocks.map(b => b.thinking).join("\n");
+						assistantMsg[reasoningField] = nativeBlocks.map(b => b.thinking).join("\n");
 						hasReasoningField = true;
 					}
 				}
