@@ -369,6 +369,28 @@ describe.skipIf(!POSTGRES_URL)("the whole-id lookup by the id table, on PostgreS
 		}
 	});
 
+	it("fails --continue, starting no session, when the store cannot read the session directory", async () => {
+		await using w = await world(home);
+		const stored = await w.store(w.roleDir, fileName(1, Y), sessionText(Y, w.roleCwd));
+		const refresh = spyOn(w.storage, "refresh").mockRejectedValueOnce(
+			new Error("canceling statement due to statement timeout"),
+		);
+		try {
+			await expect(
+				createSessionManager(
+					parseArgs(["--continue"]),
+					w.roleCwd,
+					Settings.isolated({ "marketplace.autoUpdate": "off" }),
+				),
+			).rejects.toThrow("canceling statement due to statement timeout");
+			expect(refresh).toHaveBeenCalledTimes(1);
+		} finally {
+			refresh.mockRestore();
+		}
+		await w.writer.refresh?.({ dirs: [w.roleDir] });
+		expect(w.writer.listFilesSync(w.roleDir, "*.jsonl")).toEqual([stored]);
+	});
+
 	it("restores the advisor costs and seeds the task output ids from the session's own subdirectory alone", async () => {
 		await using w = await world(home);
 		const sessionFile = await w.store(w.roleDir, fileName(1, X), sessionText(X, w.roleCwd));

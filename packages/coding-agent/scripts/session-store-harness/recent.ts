@@ -434,6 +434,8 @@ export async function reclassifyRecentSurfaces(options: {
 	}>
 > {
 	const { state, receipt } = await readFixtureReceipt(options.stateFile);
+	// The receipt is a replay's only binding to the stored fixture, so it must record completed seed steps.
+	if (!receipt.stepsOk) throw new HarnessError("The fixture state does not record completed seed steps");
 	const fixture = recentFixture(state.sessionsRoot);
 	const evidence: SavedFixtureEvidence = {
 		receipt,

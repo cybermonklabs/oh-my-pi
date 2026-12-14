@@ -221,6 +221,14 @@ describe("recent-session whole-command observations", () => {
 			await Bun.write(input, records.map(record => JSON.stringify(record)).join("\n"));
 			const incomplete = await reclassifyRecentSurfaces({ input, stateFile, rawDir: dir, expectation: "optimized" });
 			expect(incomplete[1].assessment.ok).toBe(false);
+			const failedSeed = path.join(dir, "failed-seed-state.json");
+			await Bun.write(
+				failedSeed,
+				JSON.stringify({ ...JSON.parse(await Bun.file(stateFile).text()), steps: [{ step: "fixtures", ok: false }] }),
+			);
+			await expect(
+				reclassifyRecentSurfaces({ input, stateFile: failedSeed, rawDir: dir, expectation: "optimized" }),
+			).rejects.toThrow("The fixture state does not record completed seed steps");
 		} finally {
 			await fs.rm(dir, { recursive: true, force: true });
 		}
