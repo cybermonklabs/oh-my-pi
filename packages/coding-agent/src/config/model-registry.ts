@@ -4313,9 +4313,12 @@ export class ModelRegistry {
 		this.#applyProviderRegistration(providerName, config, sourceId);
 		if (extensionSupplied && !this.#runtimeModelManagers.has(providerName)) this.#resumeEndpointRosterRefresh();
 		this.#supersedeMovedDiscovery(providerName, owner);
-		// An endpoint's list never answers for another endpoint or key: offer the
-		// catalog until the new one answers.
-		if (this.#endpointRosterIdentity(providerName) === endpoint) return;
+		// An extension's new fetcher replaces inferred discovery even at the same endpoint.
+		const inferredReplaced =
+			owner.manager !== this.#runtimeModelManagers.get(providerName) &&
+			this.#runtimeModelManagers.has(providerName) &&
+			!this.#discoverableProviders.some(p => p.provider === providerName && !p.vendorProtocol);
+		if (this.#endpointRosterIdentity(providerName) === endpoint && !inferredReplaced) return;
 		this.#dropDiscoveredRoster(providerName);
 		if (this.#hasFullSnapshot) {
 			const providers = new Set([providerName]);
@@ -4360,6 +4363,11 @@ export class ModelRegistry {
 
 	/** Forgets the provider's discovered roster, so its catalog is offered until its discovery answers again. */
 	#dropDiscoveredRoster(providerName: string): void {
+		if (this.#discoverableProviders.some(p => p.provider === providerName && p.vendorProtocol)) {
+			this.#cachedDiscoverableModels = this.#cachedDiscoverableModels.filter(
+				model => model.provider !== providerName,
+			);
+		}
 		this.#runtimeDiscoveredModels = this.#runtimeDiscoveredModels.filter(model => model.provider !== providerName);
 		this.#runtimeAuthoritativeProviders.delete(providerName);
 		this.#cachedStandardModelsByProvider.delete(providerName);
@@ -4522,11 +4530,9 @@ export class ModelRegistry {
 				providerId: providerName as Parameters<typeof createModelManager>[0]["providerId"],
 				staticModels: [],
 				cacheDbPath: this.#cacheDbPath,
-				// A built-in provider's extension list has a row of its own, apart from the vendor catalog's
-				// (`#resolveStartupModelCacheProviderId` reads it back while the extension is registered).
-				...(STARTUP_MODEL_CACHE_PROVIDER_IDS.includes(providerName) && {
-					cacheProviderId: `${providerName}:runtime-v1:${Bun.hash(providerBaseUrl.trim().replace(/\/+$/, "")).toString(36)}`,
-				}),
+				// A runtime discovery owns its cache by extension source and endpoint.
+				cacheProviderId: `${providerName}:runtime-v2:${Bun.hash(`${sourceId ?? ""}\0${providerBaseUrl.trim().replace(/\/+$/, "")}`).toString(36)}`,
+				shouldWriteCache: () => this.#runtimeModelManagers.get(providerName)?.options === managerOptions,
 				cacheTtlMs: 24 * 60 * 60 * 1000,
 				dynamicModelsAuthoritative: true,
 				fetchDynamicModels: async () => {
