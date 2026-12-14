@@ -10,7 +10,7 @@
  * that fails before its reply starts moves on to the next candidate. Serving
  * ends when stdin does.
  */
-import type { Api, Model } from "@oh-my-pi/pi-ai";
+import type { Api, AuthStorage, Model } from "@oh-my-pi/pi-ai";
 import { createAuthGatewayRouter, serveAuthGatewayStdio } from "@oh-my-pi/pi-ai/auth-gateway";
 import { getProjectDir, isRecord, logger, postmortem, VERSION } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../config/model-registry";
@@ -51,17 +51,17 @@ export function selectorCandidates(
 	return [];
 }
 
-/** Serves the gateway on stdin/stdout until stdin ends, then exits. */
-export async function runAuthGatewayStdio(): Promise<void> {
-	// Claimed before extension discovery so no in-process module can read the protocol's input.
-	const input = claimRpcInput();
-	const cwd = getProjectDir();
-	const settings = await Settings.init({ cwd });
-	const storage = await discoverAuthStorage(undefined, { settings });
-	const registry = new ModelRegistry(storage);
-	await registry.refresh();
-	await loadCliExtensionProviders(registry, settings, cwd);
-
+/**
+ * The stdio gateway's routes: a request whose body names a `model` selector
+ * tries each of its {@link selectorCandidates} in turn, moving on when an
+ * attempt answers with an error status; any other request goes to the routes
+ * as it is.
+ */
+export function createSelectorRouter(
+	storage: AuthStorage,
+	settings: Settings,
+	registry: Pick<ModelRegistry, "getAll" | "getAvailable">,
+): { route(req: Request): Promise<Response>; close(): void } {
 	// Candidates are routed by their exact `provider/id[@upstream]`, so the
 	// router only ever resolves a model this process picked for the request.
 	const routed = new Map<string, Model<Api>>();
@@ -85,7 +85,11 @@ export async function runAuthGatewayStdio(): Promise<void> {
 			{ error: { message: `No available model matches "${selector}"`, type: "invalid_request_error" } },
 			{ status: 404 },
 		);
-		for (const model of candidates) {
+		// A streamed reply's status is 200 before the provider answers, so this
+		// walk can only move on from a request that is not streamed: only those
+		// ask the provider to hand a rate limit back after one request.
+		const walkable = body.stream !== true;
+		for (const [index, model] of candidates.entries()) {
 			const key = formatModelStringWithRouting(model);
 			routed.set(key, model);
 			const attempt = new Request(req.url, {
@@ -93,16 +97,41 @@ export async function runAuthGatewayStdio(): Promise<void> {
 				headers: req.headers,
 				body: JSON.stringify({ ...body, model: key }),
 			});
-			response = await router.route(attempt, STDIO_PEER);
+			const hasMoreCandidates = index < candidates.length - 1;
+			response = await router.route(
+				attempt,
+				STDIO_PEER,
+				undefined,
+				walkable && hasMoreCandidates ? { retryRateLimits: false } : undefined,
+			);
 			// 400 is the request's own fault and 499 its caller's: another model would fare no better.
 			if (response.status <= 400 || response.status === 499) return response;
 			logger.warn("auth-gateway stdio attempt failed", { selector, model: key, status: response.status });
 		}
 		return response;
 	};
+	return { route, close: () => router.close() };
+}
 
+/** Serves the gateway on stdin/stdout until stdin ends, then exits. */
+export async function runAuthGatewayStdio(): Promise<void> {
+	// Claimed before extension discovery so no in-process module can read the protocol's input.
+	const input = claimRpcInput();
+	const cwd = getProjectDir();
+	const settings = await Settings.init({ cwd });
+	const storage = await discoverAuthStorage(undefined, { settings });
+	const registry = new ModelRegistry(storage);
+	await registry.refresh();
+	await loadCliExtensionProviders(registry, settings, cwd);
+
+	const router = createSelectorRouter(storage, settings, registry);
 	try {
-		await serveAuthGatewayStdio({ input, write: line => process.stdout.write(line), route, version: VERSION });
+		await serveAuthGatewayStdio({
+			input,
+			write: line => process.stdout.write(line),
+			route: router.route,
+			version: VERSION,
+		});
 	} finally {
 		router.close();
 		storage.close();

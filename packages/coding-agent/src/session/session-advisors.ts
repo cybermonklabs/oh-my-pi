@@ -351,6 +351,13 @@ interface ActiveAdvisor {
 	retryFallback?: AdvisorRetryFallbackState;
 	retryFallbackPendingSuccess: boolean;
 	/**
+	 * Chain selectors a walk of this advisor resolved no key for. The gate that
+	 * asks the provider not to resend a rate limit skips them, so an entry with
+	 * auth configured but no key to send stops counting as a route after the
+	 * first walk learns it. Cleared with {@link providerWaitRetries}.
+	 */
+	retryWalkKeyless?: Set<string>;
+	/**
 	 * Consecutive provider-block waits (usage limit or timed rate limit), bounded
 	 * by retry.maxRetries. Reset on turn success, abandonment, and conversation
 	 * reset — never on exhaustion of a non-latching rate limit, so the runtime's
@@ -1439,6 +1446,9 @@ export class SessionAdvisors {
 				const options = {
 					...streamOptions,
 					preferWebsockets: streamOptions?.preferWebsockets ?? this.#host.preferWebsockets(requestModel),
+					// With a chain entry this advisor could switch to, a rate limit reaches
+					// #recoverAdvisorTurn after one request instead of the provider resending it.
+					...(this.#advisorHasRateLimitFallback(advisorRef, requestModel) ? { retryRateLimits: false } : {}),
 				};
 				if (requestModel.api === "openai-codex-responses") {
 					return baseAdvisorStreamFn(requestModel, context, {
@@ -2212,6 +2222,60 @@ export class SessionAdvisors {
 			isClassifierRefusal(assistantFailure) &&
 			(advisor.retryFallback === undefined || advisor.retryFallback.originalSelector === currentSelector);
 		if (!primaryRefused) this.#host.noteRetryFallbackCooldown(currentSelector, retryAfterMs, message);
+		const usable = await this.#findUsableAdvisorFallback(advisor, currentModel, currentSelector, chainKeys, signal);
+		if (usable) {
+			const { role, selector, candidate } = usable;
+			signal.throwIfAborted();
+
+			const originalThinkingLevel = advisor.thinkingLevel;
+			// A `:auto` fallback entry follows the primary's resolved effort, like an `auto` advisor.
+			const requestedThinkingLevel =
+				selector.thinkingLevel === AUTO_THINKING
+					? automaticThinkingLevel(candidate, this.#autoAdvisorThinkingLevel())
+					: (selector.thinkingLevel ?? originalThinkingLevel);
+			const nextThinkingLevel = this.#setAdvisorModel(advisor, candidate, requestedThinkingLevel);
+			if (advisor.retryFallback) {
+				advisor.retryFallback.lastAppliedThinkingLevel = nextThinkingLevel;
+				advisor.retryFallback.autoThinking = selector.thinkingLevel === AUTO_THINKING;
+				advisor.retryFallback.pinned ||= primaryRefused;
+			} else {
+				advisor.retryFallback = {
+					role,
+					originalSelector: currentSelector,
+					originalThinkingLevel,
+					lastAppliedThinkingLevel: nextThinkingLevel,
+					autoThinking: selector.thinkingLevel === AUTO_THINKING,
+					pinned: primaryRefused,
+				};
+			}
+			advisor.retryFallbackPendingSuccess = true;
+			this.#host.settings.getStorage()?.recordModelUsage(formatModelStringWithRouting(candidate));
+			await this.#host.emitSessionEvent({
+				type: "retry_fallback_applied",
+				from: currentSelector,
+				to: selector.raw,
+				role,
+				reason: `Advisor request failed: ${message}`,
+			});
+			return true;
+		}
+		return waitOrDecline();
+	}
+
+	/**
+	 * The chain entries `advisor` could switch to from `currentModel`, in order:
+	 * not cooling, resolving to another model, and able to replay this advisor's
+	 * history. {@link #findUsableAdvisorFallback} then asks each for a key;
+	 * {@link #advisorHasRateLimitFallback}, which runs before every advisor
+	 * request, reads the configured auth instead and skips an entry an earlier
+	 * walk found no key for.
+	 */
+	*#advisorFallbackCandidates(
+		advisor: ActiveAdvisor,
+		currentModel: Model,
+		currentSelector: string,
+		chainKeys: string[],
+	): Generator<{ role: string; selector: RetryFallbackSelector; candidate: Model }> {
 		for (const role of chainKeys) {
 			for (const selector of this.#host.findRetryFallbackCandidates(role, currentSelector, currentModel)) {
 				if (this.#host.isRetryFallbackSelectorSuppressed(selector)) continue;
@@ -2219,44 +2283,62 @@ export class SessionAdvisors {
 				const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
 				if (!candidate || modelsAreEqual(candidate, currentModel)) continue;
 				if (!this.#canReplayAdvisorHistory(advisor, candidate)) continue;
-				const apiKey = await this.#host.modelRegistry.getApiKey(candidate, advisor.providerSessionId, { signal });
-				if (!apiKey) continue;
-				signal.throwIfAborted();
-
-				const originalThinkingLevel = advisor.thinkingLevel;
-				// A `:auto` fallback entry follows the primary's resolved effort, like an `auto` advisor.
-				const requestedThinkingLevel =
-					selector.thinkingLevel === AUTO_THINKING
-						? automaticThinkingLevel(candidate, this.#autoAdvisorThinkingLevel())
-						: (selector.thinkingLevel ?? originalThinkingLevel);
-				const nextThinkingLevel = this.#setAdvisorModel(advisor, candidate, requestedThinkingLevel);
-				if (advisor.retryFallback) {
-					advisor.retryFallback.lastAppliedThinkingLevel = nextThinkingLevel;
-					advisor.retryFallback.autoThinking = selector.thinkingLevel === AUTO_THINKING;
-					advisor.retryFallback.pinned ||= primaryRefused;
-				} else {
-					advisor.retryFallback = {
-						role,
-						originalSelector: currentSelector,
-						originalThinkingLevel,
-						lastAppliedThinkingLevel: nextThinkingLevel,
-						autoThinking: selector.thinkingLevel === AUTO_THINKING,
-						pinned: primaryRefused,
-					};
-				}
-				advisor.retryFallbackPendingSuccess = true;
-				this.#host.settings.getStorage()?.recordModelUsage(formatModelStringWithRouting(candidate));
-				await this.#host.emitSessionEvent({
-					type: "retry_fallback_applied",
-					from: currentSelector,
-					to: selector.raw,
-					role,
-					reason: `Advisor request failed: ${message}`,
-				});
-				return true;
+				yield { role, selector, candidate };
 			}
 		}
-		return waitOrDecline();
+	}
+
+	/**
+	 * The first entry of `advisor`'s fallback chain the session can switch to
+	 * now: one {@link #advisorFallbackCandidates} offers whose key resolves. An
+	 * entry that resolves no key is remembered, so the next request does not
+	 * count it as a route.
+	 */
+	async #findUsableAdvisorFallback(
+		advisor: ActiveAdvisor,
+		currentModel: Model,
+		currentSelector: string,
+		chainKeys: string[],
+		signal?: AbortSignal,
+	): Promise<{ role: string; selector: RetryFallbackSelector; candidate: Model } | undefined> {
+		for (const entry of this.#advisorFallbackCandidates(advisor, currentModel, currentSelector, chainKeys)) {
+			const apiKey = await this.#host.modelRegistry.getApiKey(entry.candidate, advisor.providerSessionId, {
+				signal,
+			});
+			if (!apiKey) {
+				(advisor.retryWalkKeyless ??= new Set()).add(entry.selector.raw);
+				continue;
+			}
+			advisor.retryWalkKeyless?.delete(entry.selector.raw);
+			return entry;
+		}
+		return undefined;
+	}
+
+	/**
+	 * Whether a rate limit on the model an advisor request runs on has another
+	 * route now: retries and model fallback are on, `retry.fallbackOn` admits a
+	 * failure that is no usage limit, and the chain holds an entry with auth
+	 * configured that no walk of this advisor has found keyless. The request
+	 * then asks the provider not to resend a 429, so the refusal reaches
+	 * {@link #recoverAdvisorTurn} after one request. Credentials are not
+	 * resolved here: that waits on the provider (an OAuth refresh), and every
+	 * advisor request would wait with it.
+	 */
+	#advisorHasRateLimitFallback(advisor: ActiveAdvisor, model: Model): boolean {
+		const retrySettings = cfgRetry.get(this.#host.settings);
+		if (!retrySettings.enabled || !retrySettings.modelFallback) return false;
+		if (!retryFallbackAdmits(retrySettings.fallbackOn, false)) return false;
+		const currentSelector = formatRetryFallbackSelector(model, advisor.thinkingLevel);
+		const chainKeys = this.#host.retryFallbackChainKeys(currentSelector, model, {
+			pinnedRole: advisor.retryFallback?.role,
+			roleHint: "advisor",
+		});
+		for (const entry of this.#advisorFallbackCandidates(advisor, model, currentSelector, chainKeys)) {
+			if (advisor.retryWalkKeyless?.has(entry.selector.raw)) continue;
+			if (this.#host.modelRegistry.hasConfiguredAuth(entry.candidate)) return true;
+		}
+		return false;
 	}
 
 	/**
@@ -2273,10 +2355,11 @@ export class SessionAdvisors {
 		return true;
 	}
 
-	/** Start the next failing batch with fresh provider-wait and credential-switch budgets. */
+	/** Start the next failing batch with fresh provider-wait, credential-switch and keyless state. */
 	#resetRecoveryBudgets(advisor: ActiveAdvisor): void {
 		advisor.providerWaitRetries = 0;
 		advisor.credentialSwitches = undefined;
+		advisor.retryWalkKeyless = undefined;
 	}
 
 	/**

@@ -1,0 +1,457 @@
+/**
+ * Contract: a caller that walks its own model list on failure does not let the
+ * provider resend a request a rate limit refused while the next model in that
+ * list is usable now. The refusal reaches the caller after one request and the
+ * caller moves on, so a refusing model costs one request instead of the
+ * provider's backoff ladder (up to 11 requests on Anthropic Messages). With no
+ * usable next model the provider keeps its retries, so a short per-minute cap
+ * still clears inside the call.
+ *
+ * Callers: auto-compaction's candidate walk, the advisor's fallback chain, the
+ * title generator's model list and `omp auth-gateway stdio`'s selector
+ * candidates. Each talks HTTP to a local server through the real Anthropic
+ * Messages provider; the provider's and the callers' waits advance a fake clock
+ * instead of sleeping.
+ */
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import type { Model } from "@oh-my-pi/pi-ai";
+import type { AuthStorage } from "@oh-my-pi/pi-ai";
+import { createSelectorRouter } from "@oh-my-pi/pi-coding-agent/cli/auth-gateway-stdio";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { generateSessionTitle } from "@oh-my-pi/pi-coding-agent/utils/title-generator";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
+
+const PROVIDER = "ratelimit-fixture";
+/** An Anthropic Messages provider whose key command fails: auth configured, no key to send. */
+const KEYLESS_PROVIDER = "ratelimit-keyless";
+const MAIN = "model-main";
+const A = "model-a";
+const B = "model-b";
+
+/** A refuses this long after its first request, then serves: inside one provider backoff ladder (~45 s). */
+const SHORT_CAP_MS = 20_000;
+
+const RATE_LIMIT_BODY = JSON.stringify({
+	type: "error",
+	error: {
+		type: "rate_limit_error",
+		message:
+			"This request would exceed your organization's rate limit of 10,000,000 input tokens per minute (org: fixture-org, model: model-a). Reduce the prompt length or the maximum tokens requested, or try again later.",
+	},
+});
+
+/**
+ * `words` distinct words. The session's loop guard stops a reply that repeats
+ * itself, so filler cannot be one word over and over.
+ */
+function filler(request: number, words: number): string {
+	let text = "";
+	for (let index = 0; index < words; index++) text += ` w${request}x${index}`;
+	return text;
+}
+
+/**
+ * A served reply: the model's name in a `<title>` marker (what the title
+ * generator reads), the request's own number (so no two replies are alike),
+ * then `padWords` filler words.
+ */
+function servedReply(model: string, request: number, padWords: number): Response {
+	const events = [
+		{
+			type: "message_start",
+			message: {
+				id: `msg_${model}_${request}`,
+				usage: { input_tokens: 10, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+			},
+		},
+		{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+		{
+			type: "content_block_delta",
+			index: 0,
+			delta: {
+				type: "text_delta",
+				text: `<title>served by ${model}</title> request ${request}.${filler(request, padWords)}`,
+			},
+		},
+		{ type: "content_block_stop", index: 0 },
+		{
+			type: "message_delta",
+			delta: { stop_reason: "end_turn" },
+			usage: { input_tokens: 10, output_tokens: 3, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+		},
+		{ type: "message_stop" },
+	];
+	return new Response(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), {
+		status: 200,
+		headers: { "content-type": "text/event-stream", "request-id": `req_${model}_${request}` },
+	});
+}
+
+const cleanups: Array<() => Promise<void> | void> = [];
+
+afterEach(async () => {
+	try {
+		for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+	} finally {
+		vi.restoreAllMocks();
+	}
+});
+
+interface Upstream {
+	origin: string;
+	/** HTTP requests received, per model id. */
+	requests: Record<string, number>;
+	/** Refuse `model` with a 429 (`retry-after: 2`); with `forMs`, only that long after its next request. */
+	refuse(model: string, forMs?: number): void;
+	/** Settles once `model` has served a reply. */
+	servedBy(model: string): Promise<void>;
+	/** Filler words after each later served reply's title marker. */
+	pad(words: number): void;
+}
+
+function startUpstream(): Upstream {
+	let padWords = 0;
+	const requests: Record<string, number> = {};
+	const refusals = new Map<string, { forMs?: number; until?: number }>();
+	const served = new Map<string, PromiseWithResolvers<void>>();
+	const servedSignal = (model: string) => {
+		let signal = served.get(model);
+		if (!signal) {
+			signal = Promise.withResolvers<void>();
+			served.set(model, signal);
+		}
+		return signal;
+	};
+	const server = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch(request) {
+			const body = (await request.json()) as { model: string };
+			requests[body.model] = (requests[body.model] ?? 0) + 1;
+			const refusal = refusals.get(body.model);
+			if (refusal?.forMs !== undefined) {
+				refusal.until ??= Date.now() + refusal.forMs;
+				if (Date.now() >= refusal.until) refusals.delete(body.model);
+			}
+			if (refusals.has(body.model)) {
+				return new Response(RATE_LIMIT_BODY, {
+					status: 429,
+					headers: { "content-type": "application/json", "retry-after": "2" },
+				});
+			}
+			servedSignal(body.model).resolve();
+			return servedReply(body.model, requests[body.model], padWords);
+		},
+	});
+	cleanups.push(() => server.stop(true));
+	return {
+		origin: server.url.origin,
+		requests,
+		refuse: (model, forMs) => refusals.set(model, { forMs }),
+		servedBy: model => servedSignal(model).promise,
+		pad: words => {
+			padWords = words;
+		},
+	};
+}
+
+interface Registry {
+	modelRegistry: ModelRegistry;
+	authStorage: AuthStorage;
+	root: TempDir;
+}
+
+/** `keyed` models serve under {@link PROVIDER}; `keyless` ones exist under {@link KEYLESS_PROVIDER}. */
+function createRegistry(upstream: Upstream, keyed: string[], keyless: string[] = []): Registry {
+	const root = TempDir.createSync("@pi-rate-limit-side-");
+	cleanups.push(() => root.removeSync());
+	const authStorage = createInMemoryAuthStorage();
+	cleanups.push(() => authStorage.close());
+	authStorage.keys.setRuntime(PROVIDER, "fixture-key");
+	const modelRegistry = new ModelRegistry(authStorage, root.join("models.yml"), {
+		cacheDbPath: root.join("models.db"),
+	});
+	const modelSpec = (id: string) => ({
+		id,
+		name: id,
+		reasoning: false,
+		input: ["text" as const],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 200_000,
+		maxTokens: 4_096,
+	});
+	modelRegistry.registerProvider(PROVIDER, {
+		api: "anthropic-messages",
+		apiKey: "fixture-key",
+		baseUrl: upstream.origin,
+		models: keyed.map(modelSpec),
+	});
+	if (keyless.length > 0) {
+		modelRegistry.registerProvider(KEYLESS_PROVIDER, {
+			api: "anthropic-messages",
+			apiKey: "!false",
+			baseUrl: upstream.origin,
+			models: keyless.map(modelSpec),
+		});
+	}
+	return { modelRegistry, authStorage, root };
+}
+
+async function createSession(registry: Registry, modelId: string, settings: Settings): Promise<AgentSession> {
+	const model = registry.modelRegistry.find(PROVIDER, modelId) as Model | undefined;
+	if (!model) throw new Error(`Expected the fixture model ${modelId}`);
+	const { session } = await createAgentSession({
+		cwd: registry.root.path(),
+		agentDir: registry.root.path(),
+		modelRegistry: registry.modelRegistry,
+		model,
+		sessionManager: SessionManager.inMemory(registry.root.path()),
+		settings,
+		disableExtensionDiscovery: true,
+		skills: [],
+		contextFiles: [],
+		promptTemplates: [],
+		slashCommands: [],
+		enableMCP: false,
+		enableLsp: false,
+		skipPythonPreflight: true,
+		toolNames: [],
+		cacheWarming: false,
+	});
+	cleanups.push(() => session.dispose());
+	return session;
+}
+
+/** The retry settings a Legion session runs with. */
+const RETRY_SETTINGS = { "retry.maxRetries": 3, "retry.maxDelayMs": 310_000 } as const;
+
+function selector(provider: string, id: string): string {
+	return `${provider}/${id}`;
+}
+
+describe("auto-compaction's candidate walk", () => {
+	async function compactAfterTwoTurns(
+		keyed: string[],
+		keyless: string[],
+		roles: Record<string, string>,
+		refuseAForMs?: number,
+	): Promise<{ upstream: Upstream; summary: string | undefined; refusedRequests: number }> {
+		mockSchedulerWaitWithClock();
+		const upstream = startUpstream();
+		const registry = createRegistry(upstream, keyed, keyless);
+		const session = await createSession(
+			registry,
+			A,
+			Settings.isolated({
+				"compaction.enabled": false,
+				"compaction.methodOrder": ["soft"],
+				"compaction.keepRecentTokens": 1_000,
+				"todo.enabled": false,
+				"todo.reminders": false,
+				...RETRY_SETTINGS,
+				modelRoles: roles,
+			}),
+		);
+		// A long first reply and a short second one: the 1,000-token budget keeps
+		// the second turn whole, so the cut lands on its prompt and one compaction
+		// attempt sends one summary request, not a split turn's two.
+		upstream.pad(1_000);
+		await session.prompt("first task");
+		await session.waitForIdle();
+		upstream.pad(0);
+		await session.prompt("second task");
+		await session.waitForIdle();
+		upstream.refuse(A, refuseAForMs);
+		const before = upstream.requests[A] ?? 0;
+		await session.runIdleCompaction();
+		const entry = session.sessionManager.getEntries().findLast(item => item.type === "compaction");
+		return {
+			upstream,
+			summary: entry?.type === "compaction" ? entry.summary : undefined,
+			refusedRequests: (upstream.requests[A] ?? 0) - before,
+		};
+	}
+
+	it("costs the refusing candidate one request when the next candidate is usable", async () => {
+		const { summary, refusedRequests } = await compactAfterTwoTurns([A, B], [], { smol: selector(PROVIDER, B) });
+
+		expect(summary).toContain(`served by ${B}`);
+		expect(summary).not.toContain("split turn");
+		expect(refusedRequests).toBe(1);
+	});
+
+	// A refuses for 20 s of fake time: the provider's retries outlast it, and the
+	// walk's own single-request retries of one candidate (2 s apart) would not.
+	it.each<{ name: string; keyless: string[]; roles: Record<string, string> }>([
+		{ name: "no other candidate", keyless: [], roles: {} },
+		{ name: "a next candidate with no key", keyless: [B], roles: { smol: selector(KEYLESS_PROVIDER, B) } },
+	])("keeps the provider's retries with $name", async ({ keyless, roles }) => {
+		const { upstream, summary, refusedRequests } = await compactAfterTwoTurns([A], keyless, roles, SHORT_CAP_MS);
+
+		expect(summary).toContain(`served by ${A}`);
+		expect(refusedRequests).toBeGreaterThan(1);
+		expect(upstream.requests[B] ?? 0).toBe(0);
+	});
+});
+
+describe("the advisor's fallback chain", () => {
+	async function reviewOneTurn(
+		keyed: string[],
+		keyless: string[],
+		chain: string[],
+		servingModel: string,
+		refuseAForMs?: number,
+	): Promise<Upstream> {
+		mockSchedulerWaitWithClock();
+		const upstream = startUpstream();
+		upstream.refuse(A, refuseAForMs);
+		const registry = createRegistry(upstream, keyed, keyless);
+		const settings = Settings.isolated({
+			"advisor.syncBacklog": "1",
+			"compaction.enabled": false,
+			"todo.enabled": false,
+			"todo.reminders": false,
+			...RETRY_SETTINGS,
+			"retry.fallbackChains": chain.length > 0 ? { [selector(PROVIDER, A)]: chain } : {},
+		});
+		settings.setModelRole("advisor", selector(PROVIDER, A));
+		const session = await createSession(registry, MAIN, settings);
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+		await session.prompt("only task");
+		await session.waitForIdle();
+		// The advisor reviews after the turn, off the prompt's path: its reply is the signal.
+		await upstream.servedBy(servingModel);
+		return upstream;
+	}
+
+	it("costs the refusing advisor model one request when its chain's next model is usable", async () => {
+		const upstream = await reviewOneTurn([MAIN, A, B], [], [selector(PROVIDER, B)], B);
+
+		expect(upstream.requests[A]).toBe(1);
+	});
+
+	it.each<{ name: string; keyless: string[]; chain: string[] }>([
+		{ name: "no chain", keyless: [], chain: [] },
+		{ name: "a chain whose model has no key", keyless: [B], chain: [selector(KEYLESS_PROVIDER, B)] },
+	])("keeps the provider's retries with $name", async ({ keyless, chain }) => {
+		const upstream = await reviewOneTurn([MAIN, A], keyless, chain, A, SHORT_CAP_MS);
+
+		expect(upstream.requests[A]).toBeGreaterThan(1);
+		expect(upstream.requests[B] ?? 0).toBe(0);
+	});
+});
+
+describe("the title generator's model list", () => {
+	async function titleWith(
+		keyed: string[],
+		keyless: string[],
+		roles: Record<string, string>,
+		refuseAForMs?: number,
+	): Promise<{ upstream: Upstream; title: string | null }> {
+		mockSchedulerWaitWithClock();
+		const upstream = startUpstream();
+		upstream.refuse(A, refuseAForMs);
+		const registry = createRegistry(upstream, keyed, keyless);
+		const settings = Settings.isolated({ ...RETRY_SETTINGS, modelRoles: roles });
+		const title = await generateSessionTitle(
+			"Investigate the resolver",
+			registry.modelRegistry,
+			settings,
+			"title-session",
+		);
+		return { upstream, title };
+	}
+
+	it("costs the refusing title model one request when the next title model is usable", async () => {
+		const { upstream, title } = await titleWith([A, B], [], {
+			tiny: selector(PROVIDER, A),
+			commit: selector(PROVIDER, B),
+		});
+
+		expect(title?.toLowerCase()).toContain(B);
+		expect(upstream.requests[A]).toBe(1);
+	});
+
+	// The title generator's own transient retry spaces its three attempts a few
+	// seconds apart: with single requests it would give up inside the 20 s cap.
+	it.each<{ name: string; keyless: string[]; roles: Record<string, string> }>([
+		{ name: "no other title model", keyless: [], roles: { tiny: selector(PROVIDER, A) } },
+		{
+			name: "a next title model with no key",
+			keyless: [B],
+			roles: { tiny: selector(PROVIDER, A), commit: selector(KEYLESS_PROVIDER, B) },
+		},
+	])("keeps the provider's retries with $name", async ({ keyless, roles }) => {
+		const { upstream, title } = await titleWith([A], keyless, roles, SHORT_CAP_MS);
+
+		expect(title?.toLowerCase()).toContain(A);
+		expect(upstream.requests[A]).toBeGreaterThan(1);
+		expect(upstream.requests[B] ?? 0).toBe(0);
+	});
+});
+
+describe("omp auth-gateway stdio's selector candidates", () => {
+	async function ask(
+		keyed: string[],
+		chain: string[],
+		stream: boolean,
+		refuseAForMs?: number,
+	): Promise<{ upstream: Upstream; status: number; text: string }> {
+		mockSchedulerWaitWithClock();
+		const upstream = startUpstream();
+		upstream.refuse(A, refuseAForMs);
+		const registry = createRegistry(upstream, keyed);
+		const settings = Settings.isolated({
+			...RETRY_SETTINGS,
+			"retry.fallbackChains": chain.length > 0 ? { [selector(PROVIDER, A)]: chain } : {},
+		});
+		const router = createSelectorRouter(registry.authStorage, settings, registry.modelRegistry);
+		cleanups.push(() => router.close());
+		const response = await router.route(
+			new Request("http://stdio/v1/messages", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					model: selector(PROVIDER, A),
+					max_tokens: 64,
+					stream,
+					messages: [{ role: "user", content: "Say hi" }],
+				}),
+			}),
+		);
+		return { upstream, status: response.status, text: await response.text() };
+	}
+
+	it("costs the refusing candidate one request when another candidate remains", async () => {
+		const { upstream, status, text } = await ask([A, B], [selector(PROVIDER, B)], false);
+
+		expect(status).toBe(200);
+		expect(text).toContain(`served by ${B}`);
+		expect(upstream.requests[A]).toBe(1);
+	});
+
+	it("keeps the provider's retries with no other candidate", async () => {
+		const { upstream, status, text } = await ask([A], [], false, SHORT_CAP_MS);
+
+		expect(status).toBe(200);
+		expect(text).toContain(`served by ${A}`);
+		expect(upstream.requests[A]).toBeGreaterThan(1);
+	});
+
+	// A streamed reply starts (status 200) before the provider answers, so the
+	// walk cannot move on: the provider keeps its retries even with a chain.
+	it("keeps the provider's retries for a streamed reply, whose walk cannot move on", async () => {
+		const { upstream, status, text } = await ask([A, B], [selector(PROVIDER, B)], true, SHORT_CAP_MS);
+
+		expect(status).toBe(200);
+		expect(text).toContain(`served by ${A}`);
+		expect(upstream.requests[A]).toBeGreaterThan(1);
+		expect(upstream.requests[B] ?? 0).toBe(0);
+	});
+});

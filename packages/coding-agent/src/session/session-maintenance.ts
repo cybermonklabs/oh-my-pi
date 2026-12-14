@@ -3751,6 +3751,18 @@ export class SessionMaintenance {
 		return candidates;
 	}
 
+	/**
+	 * Whether a candidate at or after `from` is one a compaction walk could move
+	 * to: the walk skips a candidate whose credentials do not resolve, so that
+	 * is what it asks.
+	 */
+	async #hasUsableCompactionCandidate(candidates: Model[], from: number): Promise<boolean> {
+		for (let index = from; index < candidates.length; index++) {
+			if (await this.#host.modelRegistry.getApiKey(candidates[index], this.#host.sessionId())) return true;
+		}
+		return false;
+	}
+
 	#buildCompactionAuthError(): Error {
 		const currentModel = this.#model;
 		if (!currentModel) {
@@ -5917,6 +5929,11 @@ export class SessionMaintenance {
 					) {
 						throw nativeCompactionFailure.error;
 					}
+					// A later candidate this walk could use makes a provider resend of a
+					// rate limit pure latency: the walk, not the provider, owns the move.
+					const nextCandidateUsable =
+						nativeCompactionFailure === undefined &&
+						(await this.#hasUsableCompactionCandidate(candidates, candidateIndex + 1));
 
 					let attempt = 0;
 					while (true) {
@@ -5961,6 +5978,7 @@ export class SessionMaintenance {
 									// retry too — the budgets would multiply and each outer
 									// wait would stack on top of an inner backoff.
 									oneshotRetry: false,
+									retryRateLimits: nextCandidateUsable ? false : undefined,
 								},
 							);
 							break;
@@ -5992,6 +6010,27 @@ export class SessionMaintenance {
 									},
 								);
 								if (nativeFailure) {
+									nativeCompactionFailure ??= { error, provider: candidate.provider };
+									lastError = nativeCompactionFailure.error;
+								} else {
+									lastError = error;
+								}
+								break;
+							}
+							// A rate limit the next candidate can take: another request on
+							// this one re-hits the same cap, so the walk moves on instead
+							// of spending its budget here. The last usable candidate keeps
+							// the retries (and the provider's), so a short per-minute cap
+							// still clears inside the attempt.
+							if (
+								nextCandidateUsable &&
+								AIError.status(error instanceof NativeCompactionError ? error.cause : error) === 429
+							) {
+								logger.warn("Auto-compaction rate limited, advancing fallback", {
+									error: message,
+									model: `${candidate.provider}/${candidate.id}`,
+								});
+								if (error instanceof NativeCompactionError) {
 									nativeCompactionFailure ??= { error, provider: candidate.provider };
 									lastError = nativeCompactionFailure.error;
 								} else {

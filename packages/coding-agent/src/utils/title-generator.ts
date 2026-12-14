@@ -179,6 +179,22 @@ function getTitleModels(registry: ModelRegistry, settings: Settings, currentMode
 }
 
 /**
+ * Whether a model at or after `from` is one the title walk could use: it skips
+ * a model whose credentials do not resolve, so that is what this asks.
+ */
+async function hasUsableTitleModel(
+	models: Model<Api>[],
+	from: number,
+	registry: Pick<ModelRegistry, "getApiKey">,
+	sessionId?: string,
+): Promise<boolean> {
+	for (let index = from; index < models.length; index++) {
+		if (await registry.getApiKey(models[index], sessionId)) return true;
+	}
+	return false;
+}
+
+/**
  * Receives each title request the provider billed, for the caller's usage
  * ledger. Must not throw: accounting never fails a title.
  */
@@ -333,7 +349,7 @@ async function generateTitleOnlineWithModels(
 	const systemPrompt = titleSystemPrompt ? [titleSystemPrompt, TITLE_MARKER_INSTRUCTION] : [TITLE_SYSTEM_PROMPT];
 	const userMessage = formatTitleUserMessage(firstMessage);
 
-	for (const model of models) {
+	for (const [index, model] of models.entries()) {
 		const modelName = `${model.provider}/${model.id}`;
 		const modelContext = {
 			titleSessionId: sessionId,
@@ -376,6 +392,10 @@ async function generateTitleOnlineWithModels(
 			// request is already recorded; metadataResolver can then return the correct
 			// account_uuid rather than the snapshot-at-call-site value.
 			const metadata = metadataResolver?.(model.provider);
+			// A later model this walk could use makes a resend of a rate limit pure
+			// latency: the walk skips a model whose credentials do not resolve, so
+			// that is what it asks of the models after this one.
+			const nextModelUsable = await hasUsableTitleModel(models, index + 1, registry, sessionId);
 
 			// Title generation is a 3-7 word task, but the ceiling has to survive
 			// backends that ignore `disableReasoning` (see TITLE_MAX_TOKENS above).
@@ -405,6 +425,7 @@ async function generateTitleOnlineWithModels(
 							temperature: 0,
 							metadata,
 							signal,
+							retryRateLimits: nextModelUsable ? false : undefined,
 						},
 					);
 					// Every attempt that reached the provider was billed, failures included,
@@ -420,7 +441,7 @@ async function generateTitleOnlineWithModels(
 					}
 					return message;
 				},
-				{ signal, provider: model.provider },
+				{ signal, provider: model.provider, retryRateLimits: nextModelUsable ? false : undefined },
 			);
 
 			if (response.stopReason === "aborted" || signal?.aborted) {

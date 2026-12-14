@@ -61,6 +61,15 @@ export interface AuthGatewayRouteOptions {
 	 * lookup below resolves under its {@link AuthGatewayClientScope.credentialSessionId}.
 	 */
 	client?: AuthGatewayClientScope;
+	/**
+	 * `false`: a provider rate limit (HTTP 429) ends this request after one
+	 * attempt, with its retry hint kept in the error (see
+	 * `StreamOptions.retryRateLimits`). Set per request by the transport,
+	 * for a caller that answers an error by sending the request to another
+	 * model; a streamed reply, whose status is already 200 when the refusal
+	 * arrives, leaves it unset.
+	 */
+	retryRateLimits?: boolean;
 }
 
 /** The route options a request's credential lookups read. */

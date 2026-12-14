@@ -467,7 +467,10 @@ describe("title generator", () => {
 
 		expect(title).toBeNull();
 		expect(completeSimpleMock).toHaveBeenCalledTimes(1);
-		expect(apiKeyCalls).toBe(1);
+		// Two credential lookups, one request: the walk resolves the next model's
+		// key before the request, to decide whether a rate limit may be resent,
+		// and the cancellation then stops it before that model is tried.
+		expect(apiKeyCalls).toBe(2);
 	});
 
 	it("uses a reasoning-safe output budget for reasoning models", async () => {
