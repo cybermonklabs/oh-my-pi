@@ -103,8 +103,11 @@ describe("recent-session whole-command observations", () => {
 		expect(covered.ok).toBe(false);
 	});
 
-	it("refuses a missing or invalid seeded session and a directory read that returns another row count", () => {
-		const text = (n: number, header = JSON.stringify({ type: "session", version: 3, id: fixture.ids[n] })) => {
+	it("refuses a missing or invalid seeded session, a selected session with no cwd and a directory read that returns another row count", () => {
+		const text = (
+			n: number,
+			header = JSON.stringify({ type: "session", version: 3, id: fixture.ids[n], cwd: "/work/role" }),
+		) => {
 			const message = JSON.stringify({
 				type: "message",
 				id: "m1",
@@ -127,12 +130,20 @@ describe("recent-session whole-command observations", () => {
 			]),
 		});
 		const valid = stored(fixture.files.map((_, n) => text(n)));
-		expect(assessRecentFixture(fixture, valid.listing, valid.content).violations).toEqual([]);
+		const assessed = assessRecentFixture(fixture, valid.listing, valid.content);
+		expect(assessed.violations).toEqual([]);
+		expect(assessed.selectedCwd).toBe("/work/role");
 		const short = assessRecentFixture(fixture, valid.listing.slice(1), valid.content);
 		expect(short.missing).toEqual([fixture.files[29]]);
 		expect(short.ok).toBe(false);
 		const invalid = stored(fixture.files.map((_, n) => (n === 29 ? text(n, "{not a header") : text(n))));
 		expect(assessRecentFixture(fixture, invalid.listing, invalid.content).ok).toBe(false);
+		const cwdless = stored(
+			fixture.files.map((_, n) =>
+				n === 27 ? text(n, JSON.stringify({ type: "session", version: 3, id: fixture.ids[n] })) : text(n),
+			),
+		);
+		expect(assessRecentFixture(fixture, cwdless.listing, cwdless.content).ok).toBe(false);
 		const rows = observed();
 		rows[0] = statement(rangeSql, [`${fixture.dir}/`, `${fixture.dir}0`], 29);
 		expect(assessRecentSurface("open-session", fixture, answer, rows, "optimized").ok).toBe(false);
@@ -224,7 +235,10 @@ describe("recent-session whole-command observations", () => {
 			const failedSeed = path.join(dir, "failed-seed-state.json");
 			await Bun.write(
 				failedSeed,
-				JSON.stringify({ ...JSON.parse(await Bun.file(stateFile).text()), steps: [{ step: "fixtures", ok: false }] }),
+				JSON.stringify({
+					...JSON.parse(await Bun.file(stateFile).text()),
+					steps: [{ step: "fixtures", ok: false }],
+				}),
 			);
 			await expect(
 				reclassifyRecentSurfaces({ input, stateFile: failedSeed, rawDir: dir, expectation: "optimized" }),

@@ -292,7 +292,7 @@ async function main(argv: string[]): Promise<void> {
 					adminDsn: required(flags, "admin-dsn"),
 					state,
 					receipt,
-					cwd: flags.cwd ?? state.meta.roleCwd,
+					cwd: flags.cwd,
 					serverLog: required(flags, "server-log"),
 					out,
 					timeoutSec: integer(flags, "timeout", 1800),

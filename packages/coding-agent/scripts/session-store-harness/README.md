@@ -210,24 +210,26 @@ keeps the run database and run directory for inspection.
 
 Each surface copies the existing seeded template independently. `--state` is the existing consumer
 fixture receipt, with `sessionsRoot`, `agentDir`, `seededTemplate`, `headRevision`, successful `steps`,
-and the harness `meta` (including `dir`, `home` and `roleCwd`). The command does not seed or change that
+and the harness `meta` (including `dir` and `home`). The command does not seed or change that
 template. Its `--bl-k3--` directory must contain the original 30 session files, ordered by modification
-time, with sessions 29 and 28 empty and session 27 selected. `recentFixture(sessionsRoot)` describes those
-unchanged names. Bind the receipt and template to the same fixture before launching.
+time, with sessions 29 and 28 empty and session 27 selected and recording a cwd.
+`recentFixture(sessionsRoot)` describes those unchanged names. Bind the receipt and template to the same
+fixture before launching.
 
 Run this through the deployment's existing isolated measurement route, after its fixture setup:
 
 ```sh
 bun --preload "$NATIVE_OBSERVER" "$HARNESS/cli.ts" recent \
   --tree "$TREE" --label "$LABEL" --admin-dsn "$ADMIN" \
-  --state "$STATE" --server-log "$LOG" --cwd "$ROLE_CWD" \
+  --state "$STATE" --server-log "$LOG" \
   --expect optimized --out "$OUT"
 ```
 
 `HARNESS` is this directory in the repaired source. `TREE` is the source tree to measure, independently
-of the harness tree. Use the same harness, original fixture receipt, template and launch cwd for the
-frozen source and repaired source, with a different output name for each. `ROLE_CWD` is the original
-surface probe's launch directory; omitting `--cwd` uses `meta.roleCwd`. The normal harness DSN refusals
+of the harness tree. Use the same harness, original fixture receipt and template for the frozen source
+and repaired source, with a different output name for each. Both CLIs start in the cwd session 27's
+header records: RPC `open_session` switches only to a session recorded under the process's cwd, and
+answers `cancelled` from any other. `--cwd` names another start directory. The normal harness DSN refusals
 and fixture lock apply. `--timeout` defaults to 1800 seconds; `--keep` retains the copied databases and
 run directories. Both surfaces are recorded before an assessment failure exits with code 2.
 
@@ -298,13 +300,13 @@ The input must contain one `clause: "continue"` and one `clause: "open-session"`
 `surfaceProxyCounts.total`). The raw window's statement and completion totals must match those original
 proxy totals, and the seeded-directory range completion must return 30 metadata rows. Because saved raw
 evidence holds no session content bytes, `recent-report` binds the original `--state` receipt (`file`,
-`sha256`, `seededTemplate`, `headRevision`, `stepsOk`) under `fixture` and explicitly labels what was
-reobserved (windows, classes, range bounds/rows/completions, content paths) versus not reobserved
-(stored paths, mtimes, headers, and message counts). Without `--raw-dir`, the stored raw paths are used
-as written. With it, only each raw file's basename is resolved under that directory, for collected
-evidence whose original absolute paths no longer exist. The original window and inner-scope flags are
-used unchanged. Both `recent` and `recent-report` refuse to replace their main output file; raw probe
-files are also created exclusively.
+`sha256`, `seededTemplate`, `headRevision`, `stepsOk`) under `fixture`, refuses a receipt whose seed steps
+failed, and explicitly labels what was reobserved (windows, classes, range bounds/rows/completions,
+content paths) versus not reobserved (stored paths, mtimes, headers, and message counts). Without
+`--raw-dir`, the stored raw paths are used as written. With it, only each raw file's basename is resolved
+under that directory, for collected evidence whose original absolute paths no longer exist. The original
+window and inner-scope flags are used unchanged. Both `recent` and `recent-report` refuse to replace their
+main output file; raw probe files are also created exclusively.
 
 For the saved original mvdzh evidence, the corrected rule leaves CLI failing for two reads of `D/`.
 RPC has one seeded-directory read and a separate zero-row advisor-prefix read, so that metadata does

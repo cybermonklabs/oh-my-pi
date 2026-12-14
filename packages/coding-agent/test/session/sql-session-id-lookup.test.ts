@@ -23,11 +23,12 @@ import {
 	resolveResumableSession,
 } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { readTerminalBreadcrumbEntry } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { defaultSessionStorage, setDefaultSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { AgentOutputManager } from "@oh-my-pi/pi-coding-agent/task/output-manager";
 import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
-import { useAgentDir } from "../helpers/settings-test-state";
+import { restoreEnvValue, useAgentDir } from "../helpers/settings-test-state";
 import { type LeaseDb, openLeaseDb } from "./sql-session-lease-fixture";
 import { recordingClient, type SentStatement } from "./sql-statement-recorder";
 
@@ -369,26 +370,35 @@ describe.skipIf(!POSTGRES_URL)("the whole-id lookup by the id table, on PostgreS
 		}
 	});
 
-	it("fails --continue, starting no session, when the store cannot read the session directory", async () => {
+	it("fails --continue, leaving no breadcrumb, when the store cannot read the session directory", async () => {
 		await using w = await world(home);
-		const stored = await w.store(w.roleDir, fileName(1, Y), sessionText(Y, w.roleCwd));
+		await w.store(w.roleDir, fileName(1, Y), sessionText(Y, w.roleCwd));
+		const tmuxPane = process.env.TMUX_PANE;
+		// A terminal id: a session started in place of the failure writes the breadcrumb a later --continue honours.
+		restoreEnvValue("TMUX_PANE", "%continue-store-failure");
 		const refresh = spyOn(w.storage, "refresh").mockRejectedValueOnce(
 			new Error("canceling statement due to statement timeout"),
 		);
+		let manager: SessionManager | undefined;
+		let failure: unknown;
 		try {
-			await expect(
-				createSessionManager(
+			try {
+				manager = await createSessionManager(
 					parseArgs(["--continue"]),
 					w.roleCwd,
 					Settings.isolated({ "marketplace.autoUpdate": "off" }),
-				),
-			).rejects.toThrow("canceling statement due to statement timeout");
+				);
+			} catch (error) {
+				failure = error;
+			}
 			expect(refresh).toHaveBeenCalledTimes(1);
+			expect(await readTerminalBreadcrumbEntry()).toBeNull();
+			expect(String(failure)).toContain("canceling statement due to statement timeout");
 		} finally {
+			await manager?.close();
 			refresh.mockRestore();
+			restoreEnvValue("TMUX_PANE", tmuxPane);
 		}
-		await w.writer.refresh?.({ dirs: [w.roleDir] });
-		expect(w.writer.listFilesSync(w.roleDir, "*.jsonl")).toEqual([stored]);
 	});
 
 	it("restores the advisor costs and seeds the task output ids from the session's own subdirectory alone", async () => {

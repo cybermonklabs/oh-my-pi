@@ -38,7 +38,11 @@ import { logSize, readStatements } from "./statement-log";
 export interface RecentProbeOptions {
 	tree: string;
 	label: string;
-	cwd: string;
+	/**
+	 * The measured children's cwd. By default the cwd session 27 records: RPC `open_session` switches only to a
+	 * session recorded under the process's cwd.
+	 */
+	cwd?: string;
 	adminDsn: string;
 	state: RecentFixtureState;
 	receipt: FixtureReceipt;
@@ -126,12 +130,14 @@ async function probeRecentSurface(
 		const build = { label: options.label, tree: tree.tree, revision: treeRevision(tree.tree) };
 		const fixtureRecord = { database: template, copy: runDb, dir: fixture.dir, receipt: options.receipt };
 		const precondition = await observeRecentFixture(runDsn, fixture);
-		if (!precondition.ok) {
+		const cwd = options.cwd ?? precondition.selectedCwd;
+		if (!precondition.ok || cwd === null) {
 			return {
 				ok: false,
 				record: { clause: operation, build, fixture: fixtureRecord, precondition, launched: false },
 			};
 		}
+		await fs.promises.mkdir(cwd, { recursive: true });
 		await adminClient.unsafe(`ALTER DATABASE ${runDb} SET log_statement = 'all'`);
 		rawFd = fs.openSync(rawProxyStatements, "wx");
 		const raw = rawFd;
@@ -193,7 +199,7 @@ async function probeRecentSurface(
 		let channel: RpcChannel | undefined;
 		let stderr: Promise<string> | undefined;
 		const launch = () => {
-			child = Bun.spawn(argv, { cwd: options.cwd, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+			child = Bun.spawn(argv, { cwd, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
 			stderr = new Response(child.stderr).text();
 			channel = new RpcChannel(child, deadline);
 		};
@@ -346,7 +352,6 @@ export async function runRecentSurfaces(
 	if (!options.receipt.stepsOk) throw new HarnessError("The fixture state does not record completed seed steps");
 	const unlock = lockFixture(options.state.meta);
 	try {
-		await fs.promises.mkdir(options.cwd, { recursive: true });
 		let ok = true;
 		for (const operation of ["continue", "open-session"] as const) {
 			const result = await probeRecentSurface(options, operation);

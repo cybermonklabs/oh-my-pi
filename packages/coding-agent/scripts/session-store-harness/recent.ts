@@ -89,6 +89,7 @@ export interface RecentFixtureFile {
 	storedBytes: number;
 	contiguous: boolean;
 	headerId: string | null;
+	headerCwd: string | null;
 	messages: number;
 	malformedLines: number;
 }
@@ -97,6 +98,8 @@ export interface RecentFixturePrecondition {
 	observed: "the copied run database, before the measured child starts";
 	/** Every file the seeded directory's range holds, newest first by `mtime_ms`. */
 	files: RecentFixtureFile[];
+	/** The cwd session 27's header records, where the measured children start unless `--cwd` names another. */
+	selectedCwd: string | null;
 	missing: string[];
 	unexpected: string[];
 	violations: string[];
@@ -146,6 +149,7 @@ function storedFile(row: StoredFileRow, pieces: readonly StoredContentRow[]): Re
 		storedBytes,
 		contiguous,
 		headerId: header?.type === "session" && typeof header.id === "string" ? header.id : null,
+		headerCwd: header?.type === "session" && typeof header.cwd === "string" ? header.cwd : null,
 		messages,
 		malformedLines,
 	};
@@ -155,7 +159,7 @@ function storedFile(row: StoredFileRow, pieces: readonly StoredContentRow[]): Re
  * The stored fixture the measurement depends on: exactly its 30 files in the
  * seeded directory's range, newest first by strictly decreasing `mtime_ms`,
  * each with contiguous bytes of its `byte_len` and a valid header naming its
- * id; the newest two without a message, and session 27 with one.
+ * id; the newest two without a message, and session 27 with one and a recorded cwd.
  */
 export function assessRecentFixture(
 	fixture: RecentFixture,
@@ -192,10 +196,12 @@ export function assessRecentFixture(
 		if (stored.malformedLines > 0) violations.push(`${name} holds ${stored.malformedLines} malformed lines`);
 		if (n >= 28 && stored.messages !== 0) violations.push(`${name} is not an empty session`);
 		if (n === 27 && stored.messages === 0) violations.push(`${name}, the session to select, holds no message`);
+		if (n === 27 && stored.headerCwd === null) violations.push(`${name}, the session to select, records no cwd`);
 	});
 	return {
 		observed: "the copied run database, before the measured child starts",
 		files,
+		selectedCwd: byPath.get(fixture.selected.path)?.headerCwd ?? null,
 		missing,
 		unexpected,
 		violations,
