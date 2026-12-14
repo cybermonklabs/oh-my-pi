@@ -461,7 +461,7 @@ function readRss(pid: number): number {
 }
 
 /** Newline-delimited JSON frames of an RPC child, with waits that end at a deadline or when the child exits. */
-class RpcChannel {
+export class RpcChannel {
 	readonly frames: Array<Record<string, unknown>> = [];
 	readonly #waiters: Array<{
 		match: (frame: Record<string, unknown>) => boolean;
@@ -806,7 +806,7 @@ function phaseCounts(parts: {
 }
 
 /** Take the fixture's lock file for the length of a start: two starts must not share its HOME. */
-function lockFixture(meta: FixtureMeta): () => void {
+export function lockFixture(meta: FixtureMeta): () => void {
 	const lock = path.join(meta.dir, "run.lock");
 	try {
 		fs.writeFileSync(lock, `${process.pid}\n`, { flag: "wx" });

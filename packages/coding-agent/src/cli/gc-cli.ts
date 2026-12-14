@@ -1003,13 +1003,16 @@ async function runBlobGc(
 		// first: such a store loads only the paths a process asks for, and a
 		// census of those alone would judge unused every blob the others name.
 		// A store whose references a full backfill marked complete names those
-		// blobs in its references table instead, and no transcript is read.
+		// blobs in its references table instead, and no transcript is read; it
+		// takes the whole refresh as well, which reads each row's path, size and
+		// time but no transcript, so no keyed gc judges a blob unused while only
+		// part of the store is loaded.
 		const tier = storage.blobTier;
 		const keyed = storage instanceof FileSessionStorage ? undefined : storage;
 		const marked = keyed !== undefined && !options.backfillRefs && (await tier?.referencesComplete?.()) === true;
+		await keyed?.refresh?.();
 		let backfill: BlobGcResult["backfill"];
 		if (keyed && !marked) {
-			await keyed.refresh?.();
 			const stored = keyed.listAllSync?.();
 			if (stored === undefined) {
 				throw new Error(

@@ -199,6 +199,141 @@ process grows past `--max-rss-mb` (default 2500) or runs past `--timeout` second
 says so. Run one start at a time per fixture: a start takes a lock file in the fixture's directory. `--keep`
 keeps the run database and run directory for inspection.
 
+## Actual recent-session CLI and RPC: `recent`
+
+`recent` measures c-keyed-ops(3) through the product, not by calling its selector:
+
+- `--continue`: the window starts before launching the normal CLI in RPC mode and ends after its
+  `ready` frame and the response to `get_state`.
+- `open_session`: a second normal CLI starts in a separate empty directory. After `ready` and the
+  existing 12-second statistics settle, the window covers the real request through its response.
+
+Each surface copies the existing seeded template independently. `--state` is the existing consumer
+fixture receipt, with `sessionsRoot`, `agentDir`, `seededTemplate`, `headRevision`, successful `steps`,
+and the harness `meta` (including `dir`, `home` and `roleCwd`). The command does not seed or change that
+template. Its `--bl-k3--` directory must contain the original 30 session files, ordered by modification
+time, with sessions 29 and 28 empty and session 27 selected. `recentFixture(sessionsRoot)` describes those
+unchanged names. Bind the receipt and template to the same fixture before launching.
+
+Run this through the deployment's existing isolated measurement route, after its fixture setup:
+
+```sh
+bun --preload "$NATIVE_OBSERVER" "$HARNESS/cli.ts" recent \
+  --tree "$TREE" --label "$LABEL" --admin-dsn "$ADMIN" \
+  --state "$STATE" --server-log "$LOG" --cwd "$ROLE_CWD" \
+  --expect optimized --out "$OUT"
+```
+
+`HARNESS` is this directory in the repaired source. `TREE` is the source tree to measure, independently
+of the harness tree. Use the same harness, original fixture receipt, template and launch cwd for the
+frozen source and repaired source, with a different output name for each. `ROLE_CWD` is the original
+surface probe's launch directory; omitting `--cwd` uses `meta.roleCwd`. The normal harness DSN refusals
+and fixture lock apply. `--timeout` defaults to 1800 seconds; `--keep` retains the copied databases and
+run directories. Both surfaces are recorded before an assessment failure exits with code 2.
+
+The native observer is the existing external route's preload, not a new observer. It must propagate
+itself into `Bun.spawn` children despite `cleanEnv`. Bind the target source archive/seal and its matched
+native path, SHA-256 and version in that route. Verify the two actual `packages/coding-agent/src/cli.ts`
+children, their PIDs and nonempty matched native-load receipts. The harness host need not load a native.
+Do not reuse a verifier's old expectation of nine CLI children and three seance children: this command
+launches only the two recent-session CLI children. `build.revision` uses the existing tree-metadata
+helper; the external source seal, not that short revision, binds edits in a working copy.
+
+### Units and retained costs
+
+Before starting the counting proxy or launching a measured child, `recent` runs an explicit
+precondition phase on a direct connection to the copied run database. It reads the seeded directory's
+rows and each file's row content and ordered parts (`omp_session_files` and `omp_session_files_parts`)
+and verifies that the directory holds the exact 30 fixture paths in strictly decreasing modification-time
+order, each with contiguous bytes matching `byte_len` and a valid session header naming its expected ID,
+with zero messages in sessions 29 and 28 and at least one message in session 27. The observed files are
+retained under `precondition` beside the bound fixture `receipt`, rather than authored constants. If the
+precondition fails, the child is not launched (`launched: false`) and the command fails.
+
+The optimized assertion requires one range read whose **actual lower and upper bounds** are
+`D/` and `D0` (where `D` is the seeded directory), returning **30 metadata rows** in one completion with
+no error; no whole metadata load; no unattributed range read; no other range read whose bounds cover any
+seeded session file; exactly the three distinct candidate **session files** 29, 28 and 27, first read
+newest-first; and the selected session's real ID/path. The RPC response must also report `resumed: true`
+and `cancelled: false`. There is no budget for the number of content SQL statements. Re-reading the
+selected file while opening or claiming it is another statement, not another session file.
+
+`sessionRangeRead` keeps its existing broad meaning. Its count is not a directory-read count.
+`classifySessionRange` adds an independent classification from the statement's bound range:
+`seededDirectory`, the selected session's `__advisor` prefix, `otherRange`, or `unattributedRange`.
+Only a query with exactly one `path >= $n` and one `path < $n` bound (and no `OR`, `BETWEEN`, `LIKE`,
+extra comparison, binary placeholder, or truncated bound) is attributed; ambiguous or multi-bound ranges
+are reported as `unattributedRange` with a `reason` and fail closed in optimized assessment.
+The advisor range ends at the prefix successor (`__advisos`), not the directory's upper bound.
+Zero returned rows do not remove a statement. Other metadata classes remain in `otherMetadata` and
+the unchanged statement summaries.
+
+Each result retains the response, argv, protocol frames, complete raw proxy JSONL (including classes,
+parameters, rows and completions), proxy snapshots, server-log range, scan snapshots/plans, whole-child
+counter dumps and observed selection boundaries/delta. `assessment` reports five directly classified
+scopes: `wholeChild`, `surfaceWindow`, `innerSelection`, `outsideInnerSelection` (inside the surface),
+and `outsideSurfaceWindow`. No launch, opening, advisor or shutdown statement is discarded.
+The initialization proxy snapshot precedes the explicit request-window reset; the final snapshot
+includes shutdown after that reset. The whole-child statement summary comes from the full raw stream,
+not from that final snapshot alone.
+
+`--expect negative` checks the original-base control: the same selected session, but more than three
+distinct content-read files. It does not reinterpret a failed optimized run as a passing negative.
+Choose the expectation explicitly for the bound source before running.
+
+### Reclassify retained raw evidence: `recent-report`
+
+This command needs no source build, PostgreSQL connection or native load. It reads saved operation
+records and their complete raw proxy files, applies the same `assessRecentSurface` API as the live
+probe, and writes a separate result:
+
+```sh
+bun "$HARNESS/cli.ts" recent-report \
+  --input "$SAVED_OPERATIONS" --state "$SAVED_STATE" --raw-dir "$SAVED_RAW_DIR" \
+  --expect optimized --out "$NEW_REPORT"
+```
+
+The input must contain one `clause: "continue"` and one `clause: "open-session"` record, each with
+`response`, `rawProxyStatements` and the original `ops[0].wire` totals (or the live probe's
+`surfaceProxyCounts.total`). The raw window's statement and completion totals must match those original
+proxy totals, and the seeded-directory range completion must return 30 metadata rows. Because saved raw
+evidence holds no session content bytes, `recent-report` binds the original `--state` receipt (`file`,
+`sha256`, `seededTemplate`, `headRevision`, `stepsOk`) under `fixture` and explicitly labels what was
+reobserved (windows, classes, range bounds/rows/completions, content paths) versus not reobserved
+(stored paths, mtimes, headers, and message counts). Without `--raw-dir`, the stored raw paths are used
+as written. With it, only each raw file's basename is resolved under that directory, for collected
+evidence whose original absolute paths no longer exist. The original window and inner-scope flags are
+used unchanged. Both `recent` and `recent-report` refuse to replace their main output file; raw probe
+files are also created exclusively.
+
+For the saved original mvdzh evidence, the corrected rule leaves CLI failing for two reads of `D/`.
+RPC has one seeded-directory read and a separate zero-row advisor-prefix read, so that metadata does
+not fail the corrected rule. The six historical content statements (1, 1 and 4 by file) remain six
+statements over three files, not six sessions. These are the retained observations, not a claim that
+this command has been executed on them. Keep the old failure records and payload unchanged; the new
+report contains each original operation record beside its new assessment and exits 2 if either fails.
+
+### Reader compatibility and focused tests
+
+Existing start/run/report fields and SQL classes are unchanged. `recent` and `recent-report` write
+separate JSONL schemas; do not mix them into `StartResult` input for the existing Markdown `report`.
+Consumers read `assessment.surfaceWindow.seededDirectoryReads` for the directory criterion and
+`partReadFiles`/`partPaths` for session files. `partReadStatements` and the class/completion totals
+keep their SQL-statement units. `RpcChannel` and `lockFixture` are exported within the harness so the
+probe uses the existing protocol and fixture-lock implementations.
+
+The focused behavior tests are in this directory:
+
+```sh
+bun test packages/coding-agent/scripts/session-store-harness/recent.test.ts
+```
+
+They cover duplicate directory reads, neighboring/superset/ambiguous/malformed ranges, advisor-prefix
+attribution, missing or invalid fixture sessions, mis-sized directory row counts, wrong candidate files,
+repeated opening reads, whole metadata loads, retention of out-of-window costs, and saved-record
+reclassification without replacing original evidence or accepting incomplete captures.
+Run them from the repository root through the deployment's verification route.
+
 ## Report: `report`
 
 ```sh
@@ -277,6 +412,10 @@ Run databases (`omp_harness_run_*`, `omp_harness_append_*`) are dropped after ea
 | `classify.ts`              | Statement classes, whose file a read read, and the tallies.                   |
 | `preload.ts`               | The in-memory counters (`bun --preload`).                                     |
 | `report.ts`                | The Markdown report.                                                          |
+| `recent.ts`                | Shared actual-surface assessment and saved raw-input reclassification.        |
+| `recent-probe.ts`          | The two actual recent-session CLI/RPC observations on the existing fixture.   |
+| `recent-preload.ts`        | Inner selection boundaries; these do not replace the command window.          |
+| `recent.test.ts`           | Range/file attribution and whole-command assessment regressions.              |
 | `append-rt.ts`             | Round trips of one append, counted in process.                                |
 
 The tests are `test/session-store-harness-*.test.ts`: the areas (`classify`), the scan check (`scans`; its
