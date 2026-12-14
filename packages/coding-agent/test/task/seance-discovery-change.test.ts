@@ -7,17 +7,26 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
+import { discoverAgents } from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executor from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
+import { __resetDirsFromEnvForTests, setAgentDir } from "@oh-my-pi/pi-utils";
+import { restoreEnvValue } from "../helpers/settings-test-state";
 
 let home: string;
+const envKeys = ["PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
+let savedEnv: Record<string, string | undefined>;
 beforeEach(async () => {
+	savedEnv = Object.fromEntries(envKeys.map(key => [key, process.env[key]]));
 	home = await fs.mkdtemp(path.join(os.tmpdir(), "omp-seance-discovery-"));
 	vi.spyOn(os, "homedir").mockReturnValue(home);
+	setAgentDir(path.join(home, ".omp", "agent"));
 });
 afterEach(async () => {
 	vi.restoreAllMocks();
+	for (const key of envKeys) restoreEnvValue(key, savedEnv[key]);
+	__resetDirsFromEnvForTests();
 	await fs.rm(home, { recursive: true, force: true });
 });
 
@@ -95,6 +104,10 @@ for (const source of ["project", "user"] as const) {
 								tokens: 0,
 								requests: 0,
 							}) as SingleResult,
+					);
+					// The first discovery must see the definition the test removes.
+					expect((await discoverAgents(cwd)).agents.find(agent => agent.name === "seance")?.filePath).toBe(
+						agentFile,
 					);
 					const tool = await TaskTool.create(session);
 					await fs.unlink(agentFile);

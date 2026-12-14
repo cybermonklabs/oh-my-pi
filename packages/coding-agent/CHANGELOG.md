@@ -122,6 +122,7 @@
 
 ### Fixed
 
+- User-level agent and config discovery follows the active agent directory, including `PI_CODING_AGENT_DIR` and `OMP_CONFIG_ROOT`, matching where agents are installed and saved.
 - `omp --continue` no longer loads the same session directory twice at startup on SQL storage; recent-session selection still sees other processes' changes. When the store cannot read that directory, `--continue`, auto-resume and RPC `open_session` now report the error instead of starting a new session.
 - An append-only model's stored system prompt blocks now leave memory as soon as a compaction or a tree move off their record takes that record out of the context, or a branch into a new session, a new session or a session switch leaves that record behind, whatever model is selected and with no prune needing to run.
 - A resumed session whose stored system prompt is still waiting to be restored no longer keeps a copy of another build's unused system prompt in memory after a compaction moves that prompt's record out of the context.
