@@ -357,6 +357,11 @@ interface ActiveAdvisor {
 	 * first walk learns it. Cleared with {@link providerWaitRetries}.
 	 */
 	retryWalkKeyless?: Set<string>;
+	/** Early 429 requests owed provider retries, in their original order. */
+	rateLimitRequest?: { model: Model; thinkingLevel: ThinkingLevel };
+	rateLimitDebts?: Array<{ model: Model; thinkingLevel: ThinkingLevel }>;
+	/** Once debt replay begins, leave provider retries on for the rest of this batch. */
+	rateLimitDebtReplayed?: boolean;
 	/**
 	 * Consecutive provider-block waits (usage limit or timed rate limit), bounded
 	 * by retry.maxRetries. Reset on turn success, abandonment, and conversation
@@ -1442,13 +1447,17 @@ export class SessionAdvisors {
 			});
 			const baseAdvisorStreamFn = this.#advisorStreamFn ?? streamSimple;
 			const advisorStreamFn: StreamFn = (requestModel, context, streamOptions) => {
-				// Read per request so transport setting changes reach existing advisors.
+				const takeRateLimit =
+					!advisorRef.rateLimitDebtReplayed &&
+					((advisorRef.rateLimitDebts?.length ?? 0) > 0 ||
+						this.#advisorHasRateLimitFallback(advisorRef, requestModel));
+				advisorRef.rateLimitRequest = takeRateLimit
+					? { model: requestModel, thinkingLevel: advisorRef.thinkingLevel }
+					: undefined;
 				const options = {
 					...streamOptions,
 					preferWebsockets: streamOptions?.preferWebsockets ?? this.#host.preferWebsockets(requestModel),
-					// With a chain entry this advisor could switch to, a rate limit reaches
-					// #recoverAdvisorTurn after one request instead of the provider resending it.
-					...(this.#advisorHasRateLimitFallback(advisorRef, requestModel) ? { retryRateLimits: false } : {}),
+					...(takeRateLimit ? { retryRateLimits: false } : {}),
 				};
 				if (requestModel.api === "openai-codex-responses") {
 					return baseAdvisorStreamFn(requestModel, context, {
@@ -2042,6 +2051,9 @@ export class SessionAdvisors {
 
 	/** Restore an advisor's configured primary once its fallback cooldown expires. */
 	async #maybeRestoreAdvisorRetryFallbackPrimary(advisor: ActiveAdvisor, signal: AbortSignal): Promise<void> {
+		// A batch replay is intentionally trying a specific owed model; ordinary
+		// cooldown restoration must not replace that model before it is sent.
+		if (advisor.rateLimitDebtReplayed) return;
 		const fallback = advisor.retryFallback;
 		if (!fallback || fallback.pinned || getRetryFallbackRevertPolicy(this.#host.settings) !== "cooldown-expiry") {
 			return;
@@ -2107,6 +2119,15 @@ export class SessionAdvisors {
 		if (assistantFailure?.content.some(block => block.type === "toolCall")) return false;
 
 		const currentModel = advisor.agent.state.model;
+		if (
+			advisor.rateLimitRequest &&
+			modelsAreEqual(advisor.rateLimitRequest.model, currentModel) &&
+			(assistantFailure?.errorStatus ?? AIError.status(error)) === 429
+		) {
+			const debts = (advisor.rateLimitDebts ??= []);
+			if (!debts.some(debt => modelsAreEqual(debt.model, currentModel))) debts.push(advisor.rateLimitRequest);
+		}
+		advisor.rateLimitRequest = undefined;
 		const message = assistantFailure?.errorMessage ?? (error instanceof Error ? error.message : String(error));
 		const errorId = assistantFailure
 			? AIError.classifyMessage({
@@ -2181,8 +2202,17 @@ export class SessionAdvisors {
 		// usable model fallback is not automatically fatal: wait out the block and
 		// retry, mirroring the primary turn-recovery. Only a wait past
 		// retry.maxDelayMs / an exhausted budget falls through to the runtime.
-		const waitOrDecline = (): Promise<boolean> =>
-			usageLimit || timedRateLimit
+		const waitOrDecline = (): Promise<boolean> => {
+			// A failed fallback must not discard the provider retries owed to an
+			// earlier 429. Replay that model once, regardless of its cooldown.
+			const debt = advisor.rateLimitDebts?.shift();
+			if (debt) {
+				signal.throwIfAborted();
+				advisor.rateLimitDebtReplayed = true;
+				this.#setAdvisorModel(advisor, debt.model, debt.thinkingLevel);
+				return Promise.resolve(true);
+			}
+			return usageLimit || timedRateLimit
 				? this.#waitOutAdvisorProviderBlock(
 						advisor,
 						retrySettings,
@@ -2199,6 +2229,9 @@ export class SessionAdvisors {
 						signal,
 					)
 				: Promise.resolve(false);
+		};
+		// During the second pass, never jump back into the original chain.
+		if (advisor.rateLimitDebtReplayed) return waitOrDecline();
 		if (!retrySettings.enabled || !retrySettings.modelFallback) return waitOrDecline();
 		if (!retryFallbackAdmits(retrySettings.fallbackOn, usageLimit)) return waitOrDecline();
 		// Same two-key walk the main loop uses: the chain that owns this advisor's
@@ -2374,6 +2407,9 @@ export class SessionAdvisors {
 		advisor.providerWaitRetries = 0;
 		advisor.credentialSwitches = undefined;
 		advisor.retryWalkKeyless = undefined;
+		advisor.rateLimitRequest = undefined;
+		advisor.rateLimitDebts = undefined;
+		advisor.rateLimitDebtReplayed = undefined;
 	}
 
 	/**

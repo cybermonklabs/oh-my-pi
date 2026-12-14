@@ -402,7 +402,8 @@ async function generateTitleOnlineWithModels(
 			const metadata = metadataResolver?.(model.provider);
 			// A later model with auth configured makes a resend of a rate limit pure
 			// latency: the walk, not the provider, owns the move.
-			const nextModelUsable = firstPass && hasUsableTitleModel(walk, step + 1, registry);
+			const nextModelUsable =
+				firstPass && (walk.some(next => !next.firstPass) || hasUsableTitleModel(walk, step + 1, registry));
 
 			// Title generation is a 3-7 word task, but the ceiling has to survive
 			// backends that ignore `disableReasoning` (see TITLE_MAX_TOKENS above).

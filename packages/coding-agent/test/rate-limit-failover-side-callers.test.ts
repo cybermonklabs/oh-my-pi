@@ -108,10 +108,10 @@ interface Upstream {
 	origin: string;
 	/** HTTP requests received, per model id. */
 	requests: Record<string, number>;
-	/** Refuse `model` with a 429 (`retry-after: 2`); with `forMs`, only that long after its next request. */
-	refuse(model: string, forMs?: number): void;
-	/** Answer `model` with a 403 permission error, which no layer resends. */
-	deny(model: string): void;
+	/** Refuse `model` with a 429; optionally limit its duration and change the retry hint. */
+	refuse(model: string, forMs?: number, retryAfterSeconds?: number): void;
+	/** Answer `model` with the given HTTP error. */
+	deny(model: string, status?: number): void;
 	/** Settles once `model` has served a reply. */
 	servedBy(model: string): Promise<void>;
 	/** Filler words after each later served reply's title marker. */
@@ -121,8 +121,8 @@ interface Upstream {
 function startUpstream(): Upstream {
 	let padWords = 0;
 	const requests: Record<string, number> = {};
-	const refusals = new Map<string, { forMs?: number; until?: number }>();
-	const denied = new Set<string>();
+	const refusals = new Map<string, { forMs?: number; until?: number; retryAfterSeconds?: number }>();
+	const denied = new Map<string, number>();
 	const served = new Map<string, PromiseWithResolvers<void>>();
 	const servedSignal = (model: string) => {
 		let signal = served.get(model);
@@ -143,16 +143,17 @@ function startUpstream(): Upstream {
 				refusal.until ??= Date.now() + refusal.forMs;
 				if (Date.now() >= refusal.until) refusals.delete(body.model);
 			}
-			if (denied.has(body.model)) {
+			const denialStatus = denied.get(body.model);
+			if (denialStatus !== undefined) {
 				return Response.json(
 					{ type: "error", error: { type: "permission_error", message: `No access to ${body.model}` } },
-					{ status: 403 },
+					{ status: denialStatus },
 				);
 			}
 			if (refusals.has(body.model)) {
 				return new Response(RATE_LIMIT_BODY, {
 					status: 429,
-					headers: { "content-type": "application/json", "retry-after": "2" },
+					headers: { "content-type": "application/json", "retry-after": String(refusal?.retryAfterSeconds ?? 2) },
 				});
 			}
 			servedSignal(body.model).resolve();
@@ -163,8 +164,8 @@ function startUpstream(): Upstream {
 	return {
 		origin: server.url.origin,
 		requests,
-		refuse: (model, forMs) => refusals.set(model, { forMs }),
-		deny: model => denied.add(model),
+		refuse: (model, forMs, retryAfterSeconds) => refusals.set(model, { forMs, retryAfterSeconds }),
+		deny: (model, status = 403) => denied.set(model, status),
 		servedBy: model => servedSignal(model).promise,
 		pad: words => {
 			padWords = words;
@@ -256,8 +257,14 @@ describe("auto-compaction's candidate walk", () => {
 		keyless: string[],
 		roles: Record<string, string>,
 		refuseAForMs?: number,
-		options: { keylessKey?: string; healthyA?: boolean; beforeCompaction?: () => Promise<void> } = {},
-	): Promise<{ upstream: Upstream; summary: string | undefined; refusedRequests: number }> {
+		options: {
+			keylessKey?: string;
+			healthyA?: boolean;
+			beforeCompaction?: () => Promise<void>;
+			setup?: (upstream: Upstream) => void;
+			retryAfterSeconds?: number;
+		} = {},
+	): Promise<{ upstream: Upstream; summary: string | undefined; refusedRequests: number; elapsedMs: number }> {
 		mockSchedulerWaitWithClock();
 		const upstream = startUpstream();
 		const registry = createRegistry(upstream, keyed, keyless, options.keylessKey);
@@ -283,17 +290,33 @@ describe("auto-compaction's candidate walk", () => {
 		upstream.pad(0);
 		await session.prompt("second task");
 		await session.waitForIdle();
-		if (!options.healthyA) upstream.refuse(A, refuseAForMs);
+		if (!options.healthyA) upstream.refuse(A, refuseAForMs, options.retryAfterSeconds);
+		options.setup?.(upstream);
 		await options.beforeCompaction?.();
 		const before = upstream.requests[A] ?? 0;
+		const started = Date.now();
 		await session.runIdleCompaction();
+		const elapsedMs = Date.now() - started;
 		const entry = session.sessionManager.getEntries().findLast(item => item.type === "compaction");
 		return {
 			upstream,
 			summary: entry?.type === "compaction" ? entry.summary : undefined,
 			refusedRequests: (upstream.requests[A] ?? 0) - before,
+			elapsedMs,
 		};
 	}
+
+	it("keeps the original retry-delay ceiling when replaying an early-refused compaction model", async () => {
+		const { summary, elapsedMs } = await compactAfterTwoTurns(
+			[A, B],
+			[],
+			{ smol: selector(PROVIDER, B) },
+			undefined,
+			{ retryAfterSeconds: 70, setup: upstream => upstream.deny(B) },
+		);
+		expect(summary).toBeUndefined();
+		expect(elapsedMs).toBeLessThan(30_000);
+	});
 
 	it("costs the refusing candidate one request when the next candidate is usable", async () => {
 		const { summary, refusedRequests } = await compactAfterTwoTurns([A, B], [], { smol: selector(PROVIDER, B) });
@@ -355,10 +378,12 @@ describe("the advisor's fallback chain", () => {
 		refuseAForMs?: number,
 		/** A chain model whose credential lookup throws (an unreachable credential store). */
 		throwingKeyFor?: string,
+		setup?: (upstream: Upstream) => void,
 	): Promise<Upstream> {
 		mockSchedulerWaitWithClock();
 		const upstream = startUpstream();
 		upstream.refuse(A, refuseAForMs);
+		setup?.(upstream);
 		const registry = createRegistry(upstream, keyed, keyless);
 		if (throwingKeyFor) {
 			const getApiKey = registry.modelRegistry.getApiKey.bind(registry.modelRegistry);
@@ -407,6 +432,34 @@ describe("the advisor's fallback chain", () => {
 		expect(upstream.requests[B] ?? 0).toBe(0);
 	});
 
+	it("returns to a rate-limited advisor when its fallback denies access", async () => {
+		const upstream = await reviewOneTurn(
+			[MAIN, A, B],
+			[],
+			[selector(PROVIDER, B)],
+			A,
+			SHORT_CAP_MS,
+			undefined,
+			upstream => upstream.deny(B),
+		);
+		expect(upstream.requests[A]).toBeGreaterThan(1);
+		expect(upstream.requests[B]).toBe(1);
+	});
+
+	it("replays a second rate-limited advisor model after the first remains capped", async () => {
+		const upstream = await reviewOneTurn(
+			[MAIN, A, B],
+			[],
+			[selector(PROVIDER, B)],
+			B,
+			undefined,
+			undefined,
+			upstream => upstream.refuse(B, 60_000),
+		);
+		expect(upstream.requests[A]).toBeGreaterThan(1);
+		expect(upstream.requests[B]).toBeGreaterThan(1);
+	});
+
 	it.each<{ name: string; keyless: string[]; chain: string[] }>([
 		{ name: "no chain", keyless: [], chain: [] },
 		{ name: "a chain whose model has no key", keyless: [B], chain: [selector(KEYLESS_PROVIDER, B)] },
@@ -424,21 +477,35 @@ describe("the title generator's model list", () => {
 		keyless: string[],
 		roles: Record<string, string>,
 		refuseAForMs?: number,
-		options: { keylessKey?: string; healthyA?: boolean } = {},
-	): Promise<{ upstream: Upstream; title: string | null }> {
+		options: { keylessKey?: string; healthyA?: boolean; setup?: (upstream: Upstream) => void } = {},
+	): Promise<{ upstream: Upstream; title: string | null; elapsedMs: number }> {
 		mockSchedulerWaitWithClock();
 		const upstream = startUpstream();
 		if (!options.healthyA) upstream.refuse(A, refuseAForMs);
+		options.setup?.(upstream);
 		const registry = createRegistry(upstream, keyed, keyless, options.keylessKey);
 		const settings = Settings.isolated({ ...RETRY_SETTINGS, modelRoles: roles });
+		const started = Date.now();
 		const title = await generateSessionTitle(
 			"Investigate the resolver",
 			registry.modelRegistry,
 			settings,
 			"title-session",
 		);
-		return { upstream, title };
+		return { upstream, title, elapsedMs: Date.now() - started };
 	}
+
+	it("does not spend a permanently capped fallback's retry budget before replaying the primary", async () => {
+		const { title, elapsedMs } = await titleWith(
+			[A, B],
+			[],
+			{ tiny: selector(PROVIDER, A), commit: selector(PROVIDER, B) },
+			SHORT_CAP_MS,
+			{ setup: upstream => upstream.refuse(B) },
+		);
+		expect(title?.toLowerCase()).toContain(A);
+		expect(elapsedMs).toBeLessThan(45_000);
+	});
 
 	it("costs the refusing title model one request when the next title model is usable", async () => {
 		const { upstream, title } = await titleWith([A, B], [], {
@@ -614,6 +681,22 @@ describe("omp auth-gateway stdio's selector candidates", () => {
 		expect(status).toBe(200);
 		expect(text).toContain(`served by ${A}`);
 		expect(upstream.requests[A]).toBeGreaterThan(1);
+	});
+
+	it("retries the early-limited primary when the fallback answers 400", async () => {
+		const { status, text } = await ask([A, B], [selector(PROVIDER, B)], false, SHORT_CAP_MS, {
+			setup: upstream => upstream.deny(B, 400),
+		});
+		expect(status).toBe(200);
+		expect(text).toContain(`served by ${A}`);
+	});
+
+	it("keeps a recovering fallback's retry budget until after the primary's budget", async () => {
+		const { status, text } = await ask([A, B], [selector(PROVIDER, B)], false, undefined, {
+			setup: upstream => upstream.refuse(B, 60_000),
+		});
+		expect(status).toBe(200);
+		expect(text).toContain(`served by ${B}`);
 	});
 
 	// Whether a later candidate could take the request is judged without

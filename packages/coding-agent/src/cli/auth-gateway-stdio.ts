@@ -112,10 +112,14 @@ export function createSelectorRouter(
 			// request the fallback never serves); a later candidate that turns
 			// out unable to serve sends the walk back below.
 			const nextCandidateUsable =
-				walkable && candidates.slice(index + 1).some(next => registry.hasConfiguredAuth(next));
+				walkable &&
+				(tookRateLimitFrom.length > 0 ||
+					candidates.slice(index + 1).some(next => registry.hasConfiguredAuth(next)));
 			response = await send(model, nextCandidateUsable);
-			// 400 is the request's own fault and 499 its caller's: another model would fare no better.
-			if (answered(response)) return response;
+			// A client cancellation always stops; a 400 may be specific to a
+			// fallback model, so first give any earlier rate-limited model its retry.
+			if (response.status < 400 || response.status === 499) return response;
+			if (response.status === 400) break;
 			logger.warn("auth-gateway stdio attempt failed", {
 				selector,
 				model: formatModelStringWithRouting(model),

@@ -5,7 +5,7 @@
 ### Fixed
 
 - A rate limit (HTTP 429) on a model that has a usable fallback now reaches the fallback chain after one request on Anthropic Messages, OpenAI chat completions (Kimi Code and Synthetic included), OpenAI Responses, Azure OpenAI Responses and GitLab Duo; the provider no longer resends it first, so a refusing primary costs one request instead of about a minute each time the session tries it. A session whose chain has no model it could switch to keeps the provider's retries
-- Auto-compaction's candidate walk, an advisor's fallback chain, session titling's model list and `omp auth-gateway stdio`'s selector candidates also take a rate limit (HTTP 429) after one request while the next model in their own list is usable now, instead of waiting out the provider's resends on a model they are about to leave; auto-compaction moves to that next candidate at once rather than spending its retry budget on a cap the model would re-hit. A walk whose next model is not usable (none left, or no key) keeps the provider's retries, so a short per-minute cap still clears inside the call
+- Auto-compaction, advisors, session titling and `omp auth-gateway stdio` pass a rate limit (HTTP 429) to their model fallback walks after one request when another candidate has auth configured. If no candidate serves, the walk retries models whose rate limits it passed on early with their provider retries enabled. Streamed stdio replies retain provider retries because their response has already started
 
 ## [18.18.6] - 2026-11-09
 

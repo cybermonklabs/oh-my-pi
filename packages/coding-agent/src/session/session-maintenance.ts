@@ -5909,10 +5909,16 @@ export class SessionMaintenance {
 				// after one request (below), now with the provider's retries: a walk
 				// whose later candidates all failed still gives that model the wait a
 				// short per-minute cap clears inside.
-				const walk = candidates.map(candidate => ({ candidate, firstPass: true }));
+				const walk = candidates.map((candidate, candidateIndex) => ({
+					candidate,
+					candidateIndex,
+					firstPass: true,
+				}));
 				for (let step = 0; step < walk.length; step++) {
-					const { candidate, firstPass } = walk[step];
-					const hasMoreCandidates = step < walk.length - 1;
+					const { candidate, candidateIndex, firstPass } = walk[step];
+					// Retry-delay policy belongs to the original candidate order,
+					// not to the temporary entries appended for the second pass.
+					const hasMoreCandidates = candidateIndex < candidates.length - 1;
 					const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
 					if (!apiKey) continue;
 					if (
@@ -5930,9 +5936,10 @@ export class SessionMaintenance {
 					const nextCandidateUsable =
 						firstPass &&
 						nativeCompactionFailure === undefined &&
-						walk
-							.slice(step + 1)
-							.some(next => next.firstPass && this.#host.modelRegistry.hasConfiguredAuth(next.candidate));
+						(walk.some(next => !next.firstPass) ||
+							walk
+								.slice(step + 1)
+								.some(next => next.firstPass && this.#host.modelRegistry.hasConfiguredAuth(next.candidate)));
 
 					let attempt = 0;
 					while (true) {
@@ -6036,7 +6043,7 @@ export class SessionMaintenance {
 								} else {
 									lastError = error;
 								}
-								walk.push({ candidate, firstPass: false });
+								walk.push({ candidate, candidateIndex, firstPass: false });
 								break;
 							}
 
