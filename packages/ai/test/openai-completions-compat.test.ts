@@ -2271,6 +2271,31 @@ describe("kimi model detection via detectCompat", () => {
 			"",
 			"",
 		],
+		// An Azure resource name can carry another host class's marker (Copilot's `copilot-api.`).
+		[
+			"an Azure OpenAI resource named copilot-api",
+			"foundry",
+			"https://copilot-api.openai.azure.com/openai/v1",
+			"kimi-k3.1-pro",
+			"",
+			"",
+		],
+		[
+			"an Azure AI Foundry resource named copilot-api",
+			"foundry",
+			"https://copilot-api.services.ai.azure.com/models",
+			"kimi-k3.1-pro",
+			"",
+			"",
+		],
+		[
+			"a proxy whose path names Fireworks",
+			"my-kimi",
+			"https://gw.example/api.fireworks.ai/inference/v1",
+			"kimi-k2.6",
+			".",
+			".",
+		],
 		["Moonshot", "moonshot", "https://api.moonshot.ai/v1", "kimi-k3.1-pro", ".", "."],
 		["OpenRouter", "openrouter", "https://openrouter.ai/api/v1", "moonshotai/kimi-k2.6", ".", "."],
 		["OpenCode Go", "opencode-go", "https://opencode.ai/inference/go/v1", "kimi-k2.6", ".", undefined],
@@ -2322,6 +2347,47 @@ describe("kimi model detection via detectCompat", () => {
 			expect(assistant?.reasoning_content).toBe(reasoning);
 		},
 	);
+
+	// Kimi under the `deepseek` provider id sends a text-only turn as Kimi at any gateway does, and its
+	// flags say so: no reasoning field is required on turns without tool calls.
+	it("treats Kimi under the deepseek provider at a gateway as Kimi on a text-only turn", () => {
+		const send = (provider: string) => {
+			const model = buildModel({
+				...gpt4oMiniSpec,
+				api: "openai-completions",
+				provider,
+				baseUrl: "https://gw.example/v1",
+				id: "kimi-k3.1-pro",
+				reasoning: true,
+			} as ModelSpec<"openai-completions">);
+			const turn: AssistantMessage = {
+				role: "assistant",
+				content: [{ type: "text", text: "Done." }],
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "stop",
+				timestamp: 0,
+			};
+			return {
+				allTurns: model.compat.requiresReasoningContentForAllAssistantTurns,
+				wire: toObject(
+					convertMessages(model, { messages: [turn] }, model.compat).find(m => m.role === "assistant"),
+				),
+			};
+		};
+		const asDeepseek = send("deepseek");
+		expect(asDeepseek.allTurns).toBe(false);
+		expect(asDeepseek.wire).toEqual(send("moonshot").wire);
+	});
 
 	// After a switch to Kimi, a gateway replays Claude's tool-turn thinking as Fireworks does; only the
 	// "." placeholders differ. Comparing the two keeps the row true whichever way this base replays
