@@ -5,6 +5,7 @@ import * as os from "node:os";
 import { scheduler } from "node:timers/promises";
 import { complete, completeSimple, stream, streamSimple, withAuth } from "@oh-my-pi/pi-ai";
 import { buildAnthropicClientOptions } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { clearGitLabDuoDirectAccessCache } from "@oh-my-pi/pi-ai/providers/gitlab-duo";
 import { AnthropicMessagesClient } from "@oh-my-pi/pi-ai/providers/anthropic-client";
 import type { Api, Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { credentialHeaderValues } from "@oh-my-pi/pi-ai/utils/transport-fetch";
@@ -758,6 +759,68 @@ describe("apiKeyMaxAgeSeconds inside provider retry loops", () => {
 		expect(sent).toEqual([1, 2, 3].map(n => source.token(n)));
 		expect(source.runs()).toBe(3);
 		expect(result.stopReason).toBe("stop");
+	});
+
+	test("GitLab Duo's transport retry, after the first PAT's token expired and its exchange broke, mints from the current PAT with no exchange for the old one", async () => {
+		const modelsPath = path.join(dir, "models.json");
+		await Bun.write(
+			modelsPath,
+			JSON.stringify({
+				providers: {
+					"gitlab-duo": {
+						api: "openai-completions",
+						baseUrl: "https://gitlab.example",
+						apiKey: `!${source.command}`,
+						apiKeyMaxAgeSeconds: 2,
+						models: [{ id: "duo-chat-gpt-5-1", name: "GitLab Duo fixture" }],
+					},
+				},
+			}),
+		);
+		registry = new ModelRegistry(storage, modelsPath);
+		const model = registry.find("gitlab-duo", "duo-chat-gpt-5-1");
+		if (!model) throw new Error("Expected the configured GitLab Duo model");
+		const tokenOf = (pat: string) => ["token", "of", pat].join("-");
+		const exchanges = new Map<string, number>();
+		const log: string[] = [];
+		clearGitLabDuoDirectAccessCache();
+		try {
+			const result = await streamSimple(model, context, {
+				apiKey: registry.resolver(model),
+				fetch: async (input, init) => {
+					const authorization = sentHeaders(input, init).get("authorization") ?? "";
+					const url = new URL(input instanceof Request ? input.url : String(input));
+					if (url.pathname === "/api/v4/ai/third_party_agents/direct_access") {
+						const pat = authorization.replace(/^Bearer /, "");
+						log.push(`exchange ${pat}`);
+						exchanges.set(pat, (exchanges.get(pat) ?? 0) + 1);
+						// The first PAT's exchange is down once its first token has expired; the current PAT's answers.
+						if (pat === source.token(1) && (exchanges.get(pat) ?? 0) > 1) {
+							return new Response("upstream unavailable", { status: 503 });
+						}
+						return Response.json({ token: tokenOf(pat), headers: {} });
+					}
+					log.push(`send ${authorization}`);
+					if (log.filter(entry => entry.startsWith("send ")).length > 1) return okChatCompletionStream();
+					// The first token outlives its 25 minutes, and the PAT its 2 s, before the retry.
+					clocks.monotonicMs += 26 * 60_000;
+					clocks.wallMs += 26 * 60_000;
+					source.emit(source.token(2));
+					return rateLimited();
+				},
+			}).result();
+
+			expect(result.stopReason).toBe("stop");
+			expect(log).toEqual([
+				`exchange ${source.token(1)}`,
+				`send Bearer ${tokenOf(source.token(1))}`,
+				`exchange ${source.token(2)}`,
+				`send Bearer ${tokenOf(source.token(2))}`,
+			]);
+			expect(source.runs()).toBe(2);
+		} finally {
+			clearGitLabDuoDirectAccessCache();
+		}
 	});
 
 	test("without the setting retries keep the first key and do not resolve command headers again", async () => {

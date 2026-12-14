@@ -7,6 +7,7 @@ import {
 	bindSendCredential,
 	type CredentialPatchBuilder,
 	createSendCredentialSource,
+	isCredentialFailure,
 	preparedFetch,
 } from "@oh-my-pi/pi-utils";
 import {
@@ -26,6 +27,7 @@ import {
 	createOpenAIFileClient,
 	openAIFileCredential,
 } from "@oh-my-pi/pi-coding-agent/blob-broker/provider-files-openai";
+import { ProviderFileManager } from "@oh-my-pi/pi-coding-agent/blob-broker/provider-files";
 import { providerFileCachePath } from "@oh-my-pi/pi-coding-agent/blob-broker/service";
 import type { FetchImpl } from "@oh-my-pi/pi-coding-agent/blob-broker/uploader-runtime";
 import { runImagesCommand } from "@oh-my-pi/pi-coding-agent/cli/images-cli";
@@ -334,6 +336,70 @@ describe("command keys for provider-native files", () => {
 		await sdkContext(model, backend);
 		expect(backend.auth).toEqual([expectedAuth(branch, runtime), expectedAuth(branch, runtime)]);
 		expect(source.runs()).toBe(0);
+	});
+
+	/** The image providers of `context`'s blocks, in order; `undefined` for a block left inline. */
+	function blockProviders(context: Context): (string | undefined)[] {
+		const providers: (string | undefined)[] = [];
+		for (const message of context.messages) {
+			if (!Array.isArray(message.content)) continue;
+			for (const block of message.content) {
+				if (block.type === "image") providers.push(block.providerFile?.provider);
+			}
+		}
+		return providers;
+	}
+
+	/** A manager over `fetchImpl` whose credential admits key 1 and rereads with `reread`. */
+	function manager(branch: FileBranch, reread: () => Promise<{ apiKey: string }>, fetchImpl: FetchImpl) {
+		return new ProviderFileManager(
+			new ProviderFileCache(path.join(dir, "manager-files.json"), { saveDebounceMs: 60_000 }),
+			async () => ({ apiKey: token(branch, 1), rereadApiKey: reread }),
+			undefined,
+			fetchImpl,
+		);
+	}
+
+	test("a credential failure in a concurrent upload's preparation rejects decoration instead of falling back to the next image backend", async () => {
+		const branch = branches[0];
+		const model = await configured(branch);
+		const uploads: (string | null)[] = [];
+		let rereads = 0;
+		const failure = await manager(
+			branch,
+			async () => {
+				rereads++;
+				throw new Error("key command timed out");
+			},
+			async (input, init) => {
+				uploads.push(sentHeaders(input, init).get("authorization"));
+				return Response.json({ id: `upload-${uploads.length}`, bytes: 1, status: "processed" });
+			},
+		)
+			.decorateContext(images, model)
+			.catch((error: unknown) => error);
+		expect(isCredentialFailure(failure)).toBe(true);
+		expect((failure as Error).message).toContain("key command timed out");
+		// One upload took the first-send claim; the other resolved, and its reread failed.
+		expect(uploads).toEqual([`Bearer ${token(branch, 1)}`]);
+		expect(rereads).toBe(1);
+	});
+
+	test("an unmarked failure of a concurrent upload still leaves that image to the next image backend", async () => {
+		const branch = branches[0];
+		const model = await configured(branch);
+		const uploads: (string | null)[] = [];
+		const decorated = await manager(
+			branch,
+			async () => ({ apiKey: token(branch, 2) }),
+			async (input, init) => {
+				uploads.push(sentHeaders(input, init).get("authorization"));
+				if (uploads.length === 2) throw new TypeError("fetch failed");
+				return Response.json({ id: `upload-${uploads.length}`, bytes: 1, status: "processed" });
+			},
+		).decorateContext(images, model);
+		expect(uploads).toEqual([`Bearer ${token(branch, 1)}`, `Bearer ${token(branch, 2)}`]);
+		expect(blockProviders(decorated).sort()).toEqual([branch.provider, undefined]);
 	});
 
 	test("purge resolves each entry and skips an old credential hash after the first deletion takes 3 s", async () => {

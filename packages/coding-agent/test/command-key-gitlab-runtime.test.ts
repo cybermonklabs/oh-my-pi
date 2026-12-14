@@ -6,6 +6,7 @@ import { scheduler } from "node:timers/promises";
 import { streamSimple, withAuth } from "@oh-my-pi/pi-ai";
 import { clearGitLabDuoDirectAccessCache } from "@oh-my-pi/pi-ai/providers/gitlab-duo";
 import { type GitLabDuoWorkflowOptions, streamGitLabDuoWorkflow } from "@oh-my-pi/pi-ai/providers/gitlab-duo-workflow";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import type { Api, Context, Model, ProviderSessionState } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { createSendCredentialSource } from "@oh-my-pi/pi-utils";
@@ -919,5 +920,54 @@ describe("GitLab command key runtime consumers", () => {
 		const replaced = await workflow(model, { fetch: breakingFetch("group-page-2") });
 		expect(replaced.stopReason).toBe("error");
 		expect(replaced.errorMessage).toContain("runtime namespace resolution failed");
+	});
+
+	// A goal past the soft byte budget makes the terminal catch relabel a failure as a context overflow.
+	const oversizedGoal: Context = { messages: [{ role: "user", content: "x".repeat(1_200_000), timestamp: 0 }] };
+
+	for (const overflow of [false, true]) {
+		test(`workflow terminal catch${overflow ? " with an oversized goal" : ""}: a credential failure keeps its bit and its own message`, async () => {
+			const server = backend();
+			const model = await configured(
+				"gitlab-duo-agent",
+				"claude_sonnet_4_6_vertex",
+				"gitlab-duo-agent",
+				server.baseUrl,
+			);
+			const result = await workflow(
+				model,
+				{ rootNamespaceId: "42" },
+				overflow ? oversizedGoal : context,
+				failOnce(() => server.wire.some(row => row.kind === "models")),
+			);
+			expect(result.stopReason).toBe("error");
+			expect(result.errorMessage).toContain("key command timed out");
+			expect(result.errorMessage).not.toContain("prompt is too long");
+			expect(AIError.is(result.errorId ?? 0, AIError.Flag.CredentialPreparation)).toBe(true);
+			expect(server.wire.filter(row => row.kind === "socket")).toEqual([]);
+		});
+	}
+
+	test("workflow terminal catch with an oversized goal: an unmarked failure is still reported as the goal overflow", async () => {
+		const server = backend();
+		const model = await configured(
+			"gitlab-duo-agent",
+			"claude_sonnet_4_6_vertex",
+			"gitlab-duo-agent",
+			server.baseUrl,
+		);
+		const result = await workflow(
+			model,
+			{
+				rootNamespaceId: "42",
+				webSocketFactory: () => {
+					throw new Error("socket refused");
+				},
+			},
+			oversizedGoal,
+		);
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toContain("prompt is too long");
+		expect(AIError.is(result.errorId ?? 0, AIError.Flag.CredentialPreparation)).toBe(false);
 	});
 });

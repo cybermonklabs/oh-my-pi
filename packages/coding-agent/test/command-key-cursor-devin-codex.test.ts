@@ -16,6 +16,7 @@ import {
 	type AgentServerMessage,
 	AgentServerMessageSchema,
 	BidiAppendRequestSchema,
+	BidiRequestIdSchema,
 	ConversationStateStructureSchema,
 	HeartbeatUpdateSchema,
 	InteractionUpdateSchema,
@@ -304,23 +305,29 @@ interface CursorHttp1Server {
 }
 
 /**
- * Serves RunSSE and BidiAppend. `holdRun` delays each RunSSE response; with `finishAfterRuns`, the turn
- * ends on the latest RunSSE stream once that many RunSSE requests and a run request append arrived.
+ * Serves RunSSE and BidiAppend. `holdRun` delays each RunSSE response. With `finish`, the server ends a
+ * request's turn on its latest RunSSE stream once `runsPerRequest` RunSSE requests and the run request append
+ * of that request id arrived. Matching by request id matters: a RunSSE the client aborted before it reached
+ * the server must not hold up the turn of the request that replaced it.
  */
-function cursorHttp1Server(options: { holdRun?: Promise<void>; finishAfterRuns?: number } = {}): CursorHttp1Server {
+function cursorHttp1Server(
+	options: { holdRun?: Promise<void>; finish?: boolean; runsPerRequest?: number } = {},
+): CursorHttp1Server {
 	const received: string[] = [];
 	const runs: ReadableStreamDefaultController<Uint8Array>[] = [];
+	const runsByRequest = new Map<string, ReadableStreamDefaultController<Uint8Array>[]>();
+	const runRequested = new Set<string>();
+	const finished = new Set<string>();
 	const waiters: Array<{ predicate: () => boolean; resolve: () => void }> = [];
-	let finished = false;
 	const arrived = (): void => {
-		if (!finished && options.finishAfterRuns !== undefined) {
-			if (runs.length >= options.finishAfterRuns && received.includes("runRequest")) {
-				finished = true;
-				const run = runs.at(-1)!;
-				run.enqueue(textFrame("ok"));
-				run.enqueue(turnEndedFrame());
-				run.close();
-			}
+		for (const requestId of options.finish ? runRequested : []) {
+			const streams = runsByRequest.get(requestId) ?? [];
+			if (finished.has(requestId) || streams.length < (options.runsPerRequest ?? 1)) continue;
+			finished.add(requestId);
+			const run = streams.at(-1)!;
+			run.enqueue(textFrame("ok"));
+			run.enqueue(turnEndedFrame());
+			run.close();
 		}
 		for (const waiter of waiters.filter(each => each.predicate())) {
 			waiters.splice(waiters.indexOf(waiter), 1);
@@ -340,12 +347,14 @@ function cursorHttp1Server(options: { holdRun?: Promise<void>; finishAfterRuns?:
 			if (isRunSse(request.url)) {
 				await options.holdRun;
 				received.push("run");
+				const requestId = fromBinary(BidiRequestIdSchema, body.subarray(5)).requestId;
 				return new Response(
 					new ReadableStream<Uint8Array>({
 						start(controller) {
 							// A keepalive the client ignores, so the response headers go out before the turn's frames.
 							controller.enqueue(heartbeatFrame());
 							runs.push(controller);
+							runsByRequest.set(requestId, [...(runsByRequest.get(requestId) ?? []), controller]);
 							arrived();
 						},
 					}),
@@ -353,7 +362,9 @@ function cursorHttp1Server(options: { holdRun?: Promise<void>; finishAfterRuns?:
 				);
 			}
 			const append = fromBinary(BidiAppendRequestSchema, body);
-			received.push(fromBinary(AgentClientMessageSchema, append.dataBinary).message.case ?? "");
+			const kind = fromBinary(AgentClientMessageSchema, append.dataBinary).message.case ?? "";
+			received.push(kind);
+			if (kind === "runRequest") runRequested.add(append.requestId?.requestId ?? "");
 			arrived();
 			return new Response(null, { headers: { "content-type": "application/proto" } });
 		},
@@ -482,7 +493,7 @@ describe("Cursor HTTP/1 sends through the call's source", () => {
 	});
 
 	test("B1: RunSSE and the first append are both prepared as built; RunSSE sends first with the built key and the append goes round again with the new one", async () => {
-		const server = cursorHttp1Server({ finishAfterRuns: 1 });
+		const server = cursorHttp1Server({ finish: true });
 		const posts = observeCursorPosts(server.url);
 		try {
 			const registry = await keyRegistry(true);
@@ -504,7 +515,7 @@ describe("Cursor HTTP/1 sends through the call's source", () => {
 			if (isRunSse(input)) await Promise.resolve();
 			return prepared(input, init);
 		});
-		const server = cursorHttp1Server({ finishAfterRuns: 1 });
+		const server = cursorHttp1Server({ finish: true });
 		const posts = observeCursorPosts(server.url);
 		try {
 			const registry = await keyRegistry(true);
@@ -541,7 +552,7 @@ describe("Cursor HTTP/1 sends through the call's source", () => {
 			}
 			return prepared(input, init);
 		});
-		const server = cursorHttp1Server({ finishAfterRuns: 1 });
+		const server = cursorHttp1Server({ finish: true });
 		const posts = observeCursorPosts(server.url);
 		try {
 			const registry = await keyRegistry(true);
@@ -575,7 +586,7 @@ describe("Cursor HTTP/1 sends through the call's source", () => {
 			}
 			return prepared(input, init);
 		});
-		const server = cursorHttp1Server({ finishAfterRuns: 1 });
+		const server = cursorHttp1Server({ finish: true });
 		const posts = observeCursorPosts(server.url, (_post, index) => {
 			if (index === 0) inFlight.abort(new Error("append cancelled in flight"));
 		});
@@ -606,7 +617,7 @@ describe("Cursor HTTP/1 sends through the call's source", () => {
 			expire();
 			return prepared(input, init);
 		});
-		const server = cursorHttp1Server({ finishAfterRuns: 2 });
+		const server = cursorHttp1Server({ finish: true, runsPerRequest: 2 });
 		const posts = observeCursorPosts(server.url);
 		try {
 			const registry = await keyRegistry(true);
@@ -766,9 +777,10 @@ describe("Cursor catches a credential preparation failure without another send",
 		const failure = new Error("503 Service Unavailable: key service timeout");
 		for (const marked of [true, false]) {
 			let rejectedAppend = false;
-			const server = cursorHttp1Server({ finishAfterRuns: marked ? 1 : 2 });
+			const server = cursorHttp1Server({ finish: true });
 			const realFetch = globalThis.fetch;
 			const posts: string[] = [];
+			const appendRejected = Promise.withResolvers<void>();
 			const spy = vi.spyOn(globalThis, "fetch").mockImplementation((async (
 				input: string | URL | Request,
 				init?: RequestInit,
@@ -777,7 +789,13 @@ describe("Cursor catches a credential preparation failure without another send",
 				posts.push(cursorPostKind(input, init));
 				if (!marked && !rejectedAppend && !isRunSse(input)) {
 					rejectedAppend = true;
+					appendRejected.resolve();
 					return new Response("unavailable", { status: 503 });
+				}
+				// The first RunSSE leaves only after the failed append aborted it, so it never reaches the server:
+				// a loaded host gives that order too, and the reopen must not depend on that RunSSE.
+				if (!marked && isRunSse(input) && posts.filter(kind => kind === "run").length === 1) {
+					await appendRejected.promise;
 				}
 				return realFetch(input, init);
 			}) as typeof fetch);

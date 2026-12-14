@@ -236,6 +236,81 @@ describe("command keys across Antigravity image sends", () => {
 		});
 	}
 
+	/** Credentials whose project changes with the key, as a command that moves to another account prints them. */
+	function accountCredentials(index: number): string {
+		return JSON.stringify({ token: source.token(index), projectId: `account-project-${index}` });
+	}
+
+	function switchAccount(index: number): void {
+		source.emit(accountCredentials(index));
+		clocks.monotonicMs += 3_000;
+		clocks.wallMs += 3_000;
+	}
+
+	test("generation after the key moves to another account sends its bearer and project on every endpoint fallback, and nothing else in the body changes", async () => {
+		source.emit(accountCredentials(1));
+		const model = await configured();
+		const requests: WireRequest[] = [];
+		await generate(
+			model,
+			capture(requests, (_wire, count) => {
+				if (count === 1) {
+					switchAccount(2);
+					return Response.json({ imageGenerationModelIds: ["advertised-image"] });
+				}
+				return count === 2 ? new Response(null, { status: 503 }) : imageResponse();
+			}),
+		);
+		expect(requests.map(wire => [wire.url, wire.key, wire.body.project])).toEqual([
+			[`${ANTIGRAVITY_PRIMARY_ENDPOINT}${discoveryPath}`, source.token(1), "account-project-1"],
+			[`${ANTIGRAVITY_PRIMARY_ENDPOINT}${generationPath}`, source.token(2), "account-project-2"],
+			[`${configuredEndpoint}${generationPath}`, source.token(2), "account-project-2"],
+		]);
+		for (const wire of requests.slice(1)) {
+			expect(wire.body).toEqual({
+				project: "account-project-2",
+				model: "advertised-image",
+				request: {
+					contents: [{ role: "user", parts: [{ inlineData: request.inputImages?.[0] }, { text: request.prompt }] }],
+					systemInstruction: { parts: [{ text: expect.any(String) }] },
+					generationConfig: {
+						responseModalities: ["IMAGE"],
+						imageConfig: { aspectRatio: "16:9", imageSize: "2K" },
+						candidateCount: 2,
+					},
+					safetySettings: expect.any(Array),
+				},
+				requestId: expect.stringMatching(/^agent-/),
+				userAgent: "antigravity",
+			});
+		}
+		expect(requests[2].body).toEqual(requests[1].body);
+		expect(source.runs()).toBe(2);
+	});
+
+	test("discovery endpoint fallback after the key moves to another account sends that account's project", async () => {
+		source.emit(accountCredentials(1));
+		const model = await configured();
+		const requests: WireRequest[] = [];
+		await generate(
+			model,
+			capture(requests, (wire, count) => {
+				if (count === 1) {
+					switchAccount(2);
+					return new Response(null, { status: 503 });
+				}
+				return wire.url.endsWith(discoveryPath)
+					? Response.json({ imageGenerationModelIds: ["advertised-image"] })
+					: imageResponse();
+			}),
+		);
+		expect(requests.map(wire => [wire.url, wire.key, wire.body])).toEqual([
+			[`${ANTIGRAVITY_PRIMARY_ENDPOINT}${discoveryPath}`, source.token(1), { project: "account-project-1" }],
+			[`${ANTIGRAVITY_SANDBOX_ENDPOINT}${discoveryPath}`, source.token(2), { project: "account-project-2" }],
+			[`${ANTIGRAVITY_SANDBOX_ENDPOINT}${generationPath}`, source.token(2), expect.objectContaining({ project: "account-project-2" })],
+		]);
+	});
+
 	test("unadvertised accounts keep the configured model and endpoint after discovery expires the key", async () => {
 		const model = await configured();
 		const requests: WireRequest[] = [];

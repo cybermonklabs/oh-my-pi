@@ -5,10 +5,16 @@ import {
 } from "@oh-my-pi/pi-catalog/discovery/antigravity";
 import type { Model } from "@oh-my-pi/pi-catalog/types";
 import { getAntigravityHeaders } from "@oh-my-pi/pi-catalog/wire/gemini-headers";
-import { readSseJson } from "@oh-my-pi/pi-utils";
+import {
+	bindSendCredential,
+	type CredentialPatch,
+	createSendCredentialSource,
+	preparedFetch,
+	readSseJson,
+} from "@oh-my-pi/pi-utils";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
-import { errorMessage, ImageApiError, mediaSendFetch, usageFromWire, validateImageInput } from "./shared";
+import { errorMessage, ImageApiError, usageFromWire, validateImageInput } from "./shared";
 import type { GeneratedImage, ImageGenerationOptions, ImageGenerationRequest, ImageGenerationResult } from "./types";
 
 const IMAGE_SYSTEM_INSTRUCTION =
@@ -54,6 +60,15 @@ function requireAntigravityCredentials(raw: string): AntigravityCredentials {
 		throw new AIError.ValidationError("Antigravity image credentials must contain token and projectId");
 	}
 	return credentials;
+}
+
+/**
+ * The fields of an Antigravity request that `raw` sets: its bearer, and the
+ * body `withProject` builds around its project.
+ */
+function antigravityCredential(raw: string, withProject: (projectId: string) => unknown): CredentialPatch {
+	const { accessToken, projectId } = requireAntigravityCredentials(raw);
+	return { headers: { set: { Authorization: `Bearer ${accessToken}` } }, body: JSON.stringify(withProject(projectId)) };
 }
 
 function antigravityEndpoints(model: Model): string[] {
@@ -150,17 +165,22 @@ export async function generateAntigravityImage(
 	options: ImageGenerationOptions,
 ): Promise<ImageGenerationResult> {
 	for (const image of request.inputImages ?? []) validateImageInput(image);
-	const fetchImpl = options.fetch ?? fetch;
+	const fetchImpl = preparedFetch(options.fetch ?? fetch);
 	const response = await withAuth(
 		options.apiKey,
 		async (rawKey, rereadApiKey) => {
 			const credentials = requireAntigravityCredentials(rawKey);
 			// Discovery and generation are sends of one call: they share its source and its first-send claim.
-			const send = mediaSendFetch(fetchImpl, rawKey, rereadApiKey, options.signal, next => ({
-				headers: { set: { Authorization: `Bearer ${requireAntigravityCredentials(next).accessToken}` } },
-			}));
-			const target = await resolveTarget(model, credentials, send, options.signal);
+			const source = createSendCredentialSource({ admitted: rawKey, reread: rereadApiKey, signal: options.signal });
+			// Discovery's body holds only the project, as `fetchAntigravityImageModel` builds it.
+			const discoverySend = bindSendCredential(fetchImpl, source, next =>
+				antigravityCredential(next, project => (project ? { project } : {})),
+			);
+			const target = await resolveTarget(model, credentials, discoverySend, options.signal);
 			const body = buildRequest(request, target.model, credentials.projectId);
+			const send = bindSendCredential(fetchImpl, source, next =>
+				antigravityCredential(next, project => ({ ...body, project })),
+			);
 			let lastError: ImageApiError | undefined;
 			for (let index = 0; index < target.endpoints.length; index++) {
 				const result = await send(`${target.endpoints[index]}/v1internal:streamGenerateContent?alt=sse`, {

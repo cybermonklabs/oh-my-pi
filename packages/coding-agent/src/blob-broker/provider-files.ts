@@ -3,6 +3,7 @@ import type { ApiKeyReread } from "@oh-my-pi/pi-ai/utils/call-key";
 import {
 	bindSendCredential,
 	createSendCredentialSource,
+	isCredentialFailure,
 	logger,
 	preparedFetch,
 	type SendCredentialSource,
@@ -188,6 +189,8 @@ export class ProviderFileManager {
 					const reference = toProviderFileReference(handle);
 					for (const block of group.blocks) referenceByBlock.set(block, reference);
 				} catch (error) {
+					// The next image backend would hide a credential that cannot be prepared, and the provider send needs it too.
+					if (isCredentialFailure(error)) throw error;
 					logger.warn("blob-broker: provider-file upload failed; trying next image backend", {
 						provider: model.provider,
 						error: error instanceof Error ? error.message : String(error),

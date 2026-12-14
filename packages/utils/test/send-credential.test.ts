@@ -91,26 +91,91 @@ describe("send credential through preparedFetch", () => {
 		]);
 	});
 
-	it.each([
-		["first", "second"],
-		["second", "first"],
-	])(
-		"lets the %s of two requests prepared as built go as built and sends the other round again with the resolved key",
-		async (lead, trail) => {
-			const rereads = countingReread([key(2)]);
-			const raw = recordingFetch();
-			const fetch = bindSendCredential(raw.fetch, sourceOf(rereads.reread), apiKeyBuild);
-			const send = (name: string) => fetch(`https://api.example/${name}`, { headers: asBuiltHeaders() });
+	it("lets the first of two requests prepared as built go as built and sends the other round again with the resolved key", async () => {
+		const rereads = countingReread([key(2)]);
+		const raw = recordingFetch();
+		const fetch = bindSendCredential(raw.fetch, sourceOf(rereads.reread), apiKeyBuild);
+		const send = (name: string) => fetch(`https://api.example/${name}`, { headers: asBuiltHeaders() });
 
-			await Promise.all([send(lead), send(trail)]);
+		await Promise.all([send("lead"), send("trail")]);
 
-			expect(raw.sent.map(sent => [sentUrl(sent), sentHeader(sent, "x-api-key")])).toEqual([
-				[`https://api.example/${lead}`, key(1)],
-				[`https://api.example/${trail}`, key(2)],
-			]);
-			expect(rereads.signals).toHaveLength(1);
-		},
-	);
+		expect(raw.sent.map(sent => [sentUrl(sent), sentHeader(sent, "x-api-key")])).toEqual([
+			["https://api.example/lead", key(1)],
+			["https://api.example/trail", key(2)],
+		]);
+		expect(rereads.signals).toHaveLength(1);
+	});
+
+	it("takes the admitted key's patch at the as-built round, so a later send whose old derived credential expired builds only from the resolved key", async () => {
+		const rereads = countingReread([key(2)]);
+		const raw = recordingFetch();
+		const exchangeFailure = new Error("token exchange answered 503");
+		let firstTokenExpired = false;
+		const builds: string[] = [];
+		const fetch = bindSendCredential(raw.fetch, sourceOf(rereads.reread), async apiKey => {
+			builds.push(apiKey);
+			// A build from the admitted key after its derived token expired needs an exchange, and that exchange fails.
+			if (apiKey === key(1) && firstTokenExpired) throw exchangeFailure;
+			return apiKeyBuild(apiKey);
+		});
+
+		await fetch("https://api.example/v1/chat", { headers: asBuiltHeaders() });
+		firstTokenExpired = true;
+		await fetch("https://api.example/v1/chat", { headers: asBuiltHeaders() });
+
+		expect(raw.sent.map(sent => sentHeader(sent, "x-api-key"))).toEqual([key(1), key(2)]);
+		expect(builds).toEqual([key(1), key(2)]);
+		expect(rereads.signals).toHaveLength(1);
+	});
+
+	it("builds the admitted key's patch inside the marking path for a binding whose first round resolves", async () => {
+		const rereads = countingReread([key(2)]);
+		const source = sourceOf(rereads.reread);
+		const exchangeFailure = new Error("token exchange answered 503");
+		await bindSendCredential(recordingFetch().fetch, source, apiKeyBuild)("https://api.example/first", {
+			headers: asBuiltHeaders(),
+		});
+		const raw = recordingFetch();
+		const later = bindSendCredential(raw.fetch, source, apiKey => {
+			if (apiKey === key(1)) throw exchangeFailure;
+			return apiKeyBuild(apiKey);
+		});
+
+		const failure: unknown = await later("https://api.example/later", { headers: asBuiltHeaders() }).catch(
+			error => error,
+		);
+
+		expect(failure).toBe(exchangeFailure);
+		expect(readCredentialFailure(failure)).toEqual({ sendWentOut: true });
+		expect(raw.sent).toHaveLength(0);
+	});
+
+	it("takes an attach's named as-built fields as its snapshot and never builds from the admitted key", async () => {
+		const rereads = countingReread([key(2)]);
+		const source = sourceOf(rereads.reread);
+		const raw = recordingFetch();
+		await bindSendCredential(raw.fetch, source, apiKeyBuild)("https://api.example/first", {
+			headers: asBuiltHeaders(),
+		});
+		const builds: string[] = [];
+		const init = attachSendCredential(
+			{ headers: { "X-Api-Key": key(1), "X-Caller": "c" } },
+			source,
+			(apiKey): CredentialPatch => {
+				builds.push(apiKey);
+				return { headers: { set: { Authorization: `Bearer ${apiKey}` } } };
+			},
+			{ headers: { set: { "X-Api-Key": key(1) } } },
+		);
+
+		await preparedFetch(raw.fetch)("https://api.example/handshake", init);
+
+		expect(builds).toEqual([key(2)]);
+		expect(Object.fromEntries(new Headers(raw.sent[1].init?.headers))).toEqual({
+			authorization: `Bearer ${key(2)}`,
+			"x-caller": "c",
+		});
+	});
 
 	it("lets a request aborted before its send step consume no claim and surface its abort", async () => {
 		const rereads = countingReread([key(2)]);
@@ -202,6 +267,57 @@ describe("send credential through preparedFetch", () => {
 			url: "https://new.example/v1/items?page=2&q=a%20b",
 			method: "POST",
 			headers: { "content-type": "text/plain", "x-api-key": key(2), "x-caller": "c" },
+			body: "payload bytes",
+			redirect: "manual",
+		});
+		expect(sendSignals[1].aborted).toBe(true);
+		await expect(second).rejects.toBe(reason);
+	});
+
+	it("patches a later send's init.headers, which replace a moved Request's own, and keeps the Request's body, method, redirect and signal", async () => {
+		const rereads = countingReread([key(2)]);
+		const seen: Array<Record<string, unknown>> = [];
+		const sendSignals: AbortSignal[] = [];
+		const secondArrived = Promise.withResolvers<void>();
+		const raw: FetchImpl = async (input, init) => {
+			const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+			seen.push({
+				url: request.url,
+				method: request.method,
+				headers: Object.fromEntries(request.headers),
+				body: await request.text(),
+				redirect: request.redirect,
+			});
+			sendSignals.push(request.signal);
+			if (seen.length === 1) return new Response("ok");
+			secondArrived.resolve();
+			const response = Promise.withResolvers<Response>();
+			request.signal.addEventListener("abort", () => response.reject(request.signal.reason), { once: true });
+			return response.promise;
+		};
+		const fetch = bindSendCredential(raw, sourceOf(rereads.reread), apiKey => ({
+			input: apiKey === key(1) ? "https://old.example" : "https://new.example",
+			headers: { set: { "X-Api-Key": apiKey } },
+		}));
+		await fetch("https://old.example/v1/items", { headers: asBuiltHeaders() });
+		const controller = new AbortController();
+		const request = new Request("https://old.example/v1/items?page=2", {
+			method: "POST",
+			headers: { "X-Api-Key": key(1), "X-Request-Only": "r" },
+			body: "payload bytes",
+			redirect: "manual",
+			signal: controller.signal,
+		});
+
+		const second = fetch(request, { headers: { "X-Api-Key": key(1), "X-Init": "i" } });
+		await secondArrived.promise;
+		const reason = new Error("caller cancelled");
+		controller.abort(reason);
+
+		expect(seen[1]).toEqual({
+			url: "https://new.example/v1/items?page=2",
+			method: "POST",
+			headers: { "x-api-key": key(2), "x-init": "i" },
 			body: "payload bytes",
 			redirect: "manual",
 		});
@@ -469,7 +585,7 @@ describe("credential preparation failure mark", () => {
 		expect([mintSend, moveSend].map(readCredentialFailure)).toEqual([{ sendWentOut: true }, { sendWentOut: true }]);
 	});
 
-	it("does not mark a failure of the call's own build or of a physical send", async () => {
+	it("does not mark a failure of a physical send, and marks a failure of the call's own build at the later send that needs it, after the as-built send went out", async () => {
 		const rereads = countingReread([key(2)]);
 		const builtFailure = new Error("as-built build failed");
 		const sendFailure = new TypeError("fetch failed");
@@ -506,7 +622,12 @@ describe("credential preparation failure mark", () => {
 		expect(asBuiltSend).toBe(sendFailure);
 		expect(laterSend).toBe(builtFailure);
 		expect(resolvedSend).toBe(resolvedSendFailure);
-		expect([asBuiltSend, laterSend, resolvedSend].map(isCredentialFailure)).toEqual([false, false, false]);
+		expect(sends).toBe(1);
+		expect([asBuiltSend, laterSend, resolvedSend].map(readCredentialFailure)).toEqual([
+			undefined,
+			{ sendWentOut: true },
+			undefined,
+		]);
 	});
 
 	it("does not mark an abort of the resolution", async () => {

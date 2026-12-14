@@ -439,16 +439,24 @@ export const streamGitLabDuoWorkflow: StreamFunction<"gitlab-duo-agent"> = (
 	stream.push({ type: "start", partial: output });
 	const state: GitLabDuoWorkflowStreamState = { stream, output, started: true };
 
-	void runGitLabDuoWorkflow(model, context, options, state).catch(error => {
-		const errorText = gitLabDuoWorkflowErrorText(error);
-		if (!stream.done) {
+	void runGitLabDuoWorkflow(model, context, options, state).catch(async error => {
+		if (stream.done) return;
+		if (isCredentialFailure(error)) {
+			// The finalized id carries the bit that stops provider-layer retries; an
+			// overflow label would turn the credential failure into a compaction.
+			const result = await AIError.finalize(error, { api: model.api, signal: options.signal });
+			output.stopReason = result.stopReason;
+			output.errorStatus = result.status;
+			output.errorId = result.id;
+			output.errorMessage = result.message;
+		} else {
 			output.stopReason = "error";
 			// A throw (socket reject, abnormal 1006 close, …) on a goal already past the
 			// byte budget is almost certainly the oversized request — surface it as a
 			// context-overflow so the session auto-compacts rather than hard-failing.
-			output.errorMessage = state.goalOverflowMessage ?? errorText;
-			stream.push({ type: "error", reason: "error", error: output });
+			output.errorMessage = state.goalOverflowMessage ?? gitLabDuoWorkflowErrorText(error);
 		}
+		stream.push({ type: "error", reason: output.stopReason, error: output });
 	});
 
 	return stream;

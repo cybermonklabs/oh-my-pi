@@ -651,57 +651,81 @@ describe("apiKeyMaxAgeSeconds at the OpenAI family's final send step", () => {
 	describe("C2/C3: wrapper fallbacks send again below their own fields", () => {
 		const cliIntegrationId = COPILOT_CAPI_IDENTITY_HEADERS["Copilot-Integration-Id"];
 
-		for (const limited of [true, false]) {
-			test(`C2 GitHub Copilot identity fallback after 3 s ${limited ? "sends the new key" : "keeps the first key without the setting"} with the fallback's own Copilot-Integration-Id`, async () => {
-				const model = await configured("openai-completions", {
-					provider: "github-copilot",
-					baseUrl: "https://api.individual.githubcopilot.com",
-					limited,
-				});
-				const sent: Sent[] = [];
-				const result = await streamSimple(model, context, {
-					apiKey: registry.resolver(model),
-					fetch: observer(sent, index => {
-						if (index > 1) return okChatCompletionStream();
-						expire();
-						return Response.json({ error: { message: "integration not allowed" } }, { status: 403 });
-					}),
-				}).result();
-
-				expect(result.stopReason).toBe("stop");
-				expect(sent.map(request => [request.credential, headerValue(request, "Copilot-Integration-Id")])).toEqual([
-					[source.token(1), COPILOT_CHAT_INTEGRATION_ID],
-					[source.token(limited ? 2 : 1), cliIntegrationId],
-				]);
-				expect(source.runs()).toBe(limited ? 2 : 1);
-			});
-
-			test(`C3 compression rejection after 3 s ${limited ? "resends uncompressed with the new key" : "resends uncompressed with the first key without the setting"}`, async () => {
-				const model = await configured("openai-responses", {
-					provider: "github-copilot",
-					baseUrl: "https://api.individual.githubcopilot.com",
-					limited,
-				});
-				const large: Context = { messages: [{ role: "user", content: "x".repeat(4096), timestamp: 0 }] };
-				const sent: Sent[] = [];
-				const result = await streamSimple(model, large, {
-					apiKey: registry.resolver(model),
-					preferWebsockets: false,
-					fetch: observer(sent, index => {
-						if (index > 1) return responses();
-						expire();
-						return Response.json({ error: { message: "invalid_request_body" } }, { status: 400 });
-					}),
-				}).result();
-
-				expect(result.stopReason).toBe("stop");
-				expect(sent.map(request => [request.credential, headerValue(request, "Content-Encoding")])).toEqual([
-					[source.token(1), "zstd"],
-					[source.token(limited ? 2 : 1), undefined],
-				]);
-				expect(source.runs()).toBe(limited ? 2 : 1);
-			});
+		/** A Copilot chat request whose first answer, after 3 s, is a client-identity denial. */
+		async function identityFallback(model: Model<Api>, apiKey: ApiKeyResolver) {
+			const sent: Sent[] = [];
+			const result = await streamSimple(model, context, {
+				apiKey,
+				fetch: observer(sent, index => {
+					if (index > 1) return okChatCompletionStream();
+					expire();
+					return Response.json({ error: { message: "integration not allowed" } }, { status: 403 });
+				}),
+			}).result();
+			expect(result.stopReason).toBe("stop");
+			return sent.map(request => [request.credential, headerValue(request, "Copilot-Integration-Id")]);
 		}
+
+		/** A compressed Copilot Responses request whose first answer, after 3 s, rejects the encoding. */
+		async function compressionFallback(model: Model<Api>, apiKey: ApiKeyResolver) {
+			const large: Context = { messages: [{ role: "user", content: "x".repeat(4096), timestamp: 0 }] };
+			const sent: Sent[] = [];
+			const result = await streamSimple(model, large, {
+				apiKey,
+				preferWebsockets: false,
+				fetch: observer(sent, index => {
+					if (index > 1) return responses();
+					expire();
+					return Response.json({ error: { message: "invalid_request_body" } }, { status: 400 });
+				}),
+			}).result();
+			expect(result.stopReason).toBe("stop");
+			return sent.map(request => [request.credential, headerValue(request, "Content-Encoding")]);
+		}
+
+		const copilot = { provider: "github-copilot", baseUrl: "https://api.individual.githubcopilot.com" };
+
+		test("C2 GitHub Copilot identity fallback after 3 s sends the new key with the fallback's own Copilot-Integration-Id", async () => {
+			const model = await configured("openai-completions", copilot);
+			expect(await identityFallback(model, registry.resolver(model))).toEqual([
+				[source.token(1), COPILOT_CHAT_INTEGRATION_ID],
+				[source.token(2), cliIntegrationId],
+			]);
+			expect(source.runs()).toBe(2);
+		});
+
+		test("C6 C2 without the setting: the identity fallback keeps the first key with one resolution", async () => {
+			const counts = counted(
+				await configured("openai-completions", { ...copilot, limited: false, authHeader: true }),
+			);
+			expect(await identityFallback(counts.model, counts.resolver)).toEqual([
+				[source.token(1), COPILOT_CHAT_INTEGRATION_ID],
+				[source.token(1), cliIntegrationId],
+			]);
+			expect(source.runs()).toBe(1);
+			expect(counts.resolver).toHaveBeenCalledTimes(1);
+			expect(counts.resolveHeaders).toHaveBeenCalledTimes(1);
+		});
+
+		test("C3 compression rejection after 3 s resends uncompressed with the new key", async () => {
+			const model = await configured("openai-responses", copilot);
+			expect(await compressionFallback(model, registry.resolver(model))).toEqual([
+				[source.token(1), "zstd"],
+				[source.token(2), undefined],
+			]);
+			expect(source.runs()).toBe(2);
+		});
+
+		test("C6 C3 without the setting: the uncompressed resend keeps the first key with one resolution", async () => {
+			const counts = counted(await configured("openai-responses", { ...copilot, limited: false, authHeader: true }));
+			expect(await compressionFallback(counts.model, counts.resolver)).toEqual([
+				[source.token(1), "zstd"],
+				[source.token(1), undefined],
+			]);
+			expect(source.runs()).toBe(1);
+			expect(counts.resolver).toHaveBeenCalledTimes(1);
+			expect(counts.resolveHeaders).toHaveBeenCalledTimes(1);
+		});
 	});
 
 	describe("C9: a credential preparation failure at a later send ends the call at each named catch", () => {
