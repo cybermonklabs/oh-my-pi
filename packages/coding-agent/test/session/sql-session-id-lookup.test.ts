@@ -19,15 +19,18 @@ import { createSessionManager } from "@oh-my-pi/pi-coding-agent/main";
 import {
 	findSessionFiles,
 	findUnlistedSessionContinuation,
+	listSessions,
 	resolveResumableSession,
 } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { readTerminalBreadcrumbEntry } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { defaultSessionStorage, setDefaultSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { AgentOutputManager } from "@oh-my-pi/pi-coding-agent/task/output-manager";
 import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
-import { useAgentDir } from "../helpers/settings-test-state";
+import { restoreEnvValue, useAgentDir } from "../helpers/settings-test-state";
 import { type LeaseDb, openLeaseDb } from "./sql-session-lease-fixture";
+import { recordingClient, type SentStatement } from "./sql-statement-recorder";
 
 const POSTGRES_URL = process.env.OMP_TEST_SQL_POSTGRES_URL;
 
@@ -82,10 +85,15 @@ interface World extends AsyncDisposable {
 	dropIdRow(file: string): Promise<void>;
 }
 
-async function world(home: TempDir, options: { claims?: boolean } = {}): Promise<World> {
+async function world(home: TempDir, options: { claims?: boolean; sent?: SentStatement[] } = {}): Promise<World> {
 	const db = await openLeaseDb("postgres", POSTGRES_URL!);
 	// As the CLI opens it: no row loaded until the launch loads its session directory.
-	const storage = await db.open({ claims: options.claims ?? true, load: false });
+	const { sent } = options;
+	const storage = await db.open({
+		claims: options.claims ?? true,
+		load: false,
+		wrap: sent ? client => recordingClient(client, sent) : undefined,
+	});
 	const writer = await db.open({ claims: false });
 	const previous = defaultSessionStorage();
 	setDefaultSessionStorage(storage);
@@ -307,6 +315,89 @@ describe.skipIf(!POSTGRES_URL)("the whole-id lookup by the id table, on PostgreS
 			expect(refresh.mock.calls.filter(([scope]) => scope === undefined)).toEqual([]);
 		} finally {
 			refresh.mockRestore();
+		}
+	});
+
+	it("continues with one fresh directory read after another writer adds, changes and deletes sessions", async () => {
+		const sent: SentStatement[] = [];
+		await using w = await world(home, { sent });
+		const older = await w.store(w.roleDir, fileName(1, Y), sessionText(Y, w.roleCwd));
+		const original = sessionText(W, w.roleCwd);
+		const changed = await w.store(w.roleDir, fileName(2, W), original);
+		const deleted = await w.store(w.roleDir, fileName(3, X), sessionText(X, w.roleCwd));
+		for (const [file, mtime] of [
+			[older, 1_000],
+			[changed, 4_000],
+			[deleted, 5_000],
+		] as const) {
+			await w.db.sql(`UPDATE ${w.db.table} SET mtime_ms = @1 WHERE path = @2`, [mtime, file]);
+		}
+		await listSessions(w.roleDir, w.storage);
+		const before = w.storage.statSync(changed);
+
+		await w.writer.unlink(deleted);
+		await w.writer.writeText(changed, original.replace('"type":"session"', '"type":"invalid"'));
+		const added = await w.store(w.roleDir, fileName(4, Z), sessionText(Z, w.roleCwd));
+		await w.db.sql(`UPDATE ${w.db.table} SET mtime_ms = @1 WHERE path = @2`, [before.mtimeMs, changed]);
+		await w.db.sql(`UPDATE ${w.db.table} SET mtime_ms = @1 WHERE path = @2`, [3_000, added]);
+		sent.length = 0;
+
+		const manager = await createSessionManager(
+			parseArgs(["--continue"]),
+			w.roleCwd,
+			Settings.isolated({ "marketplace.autoUpdate": "off" }),
+		);
+		try {
+			expect(manager?.getSessionFile()).toBe(added);
+			expect(manager?.getSessionId()).toBe(Z);
+			expect(manager?.getEntries().map(entry => entry.id)).toEqual(["00d4u", "00d4a"]);
+			expect(w.storage.statSync(changed).size).toBe(before.size);
+			expect(w.storage.statSync(changed).mtimeMs).toBe(before.mtimeMs);
+			expect(w.storage.listFilesSync(w.roleDir, "*.jsonl").sort()).toEqual([older, changed, added].sort());
+
+			const metadata = sent.filter(({ sql }) => sql.startsWith("SELECT path, mtime_ms, byte_len FROM "));
+			expect(metadata.filter(({ sql }) => !sql.includes(" WHERE "))).toEqual([]);
+			const ranges = metadata.filter(({ sql }) => !sql.includes(" WHERE path IN ("));
+			expect(ranges).toHaveLength(1);
+			expect(ranges[0]?.sql).toContain('path COLLATE "C" >=');
+			expect(ranges[0]?.values).toContain(`${w.roleDir}/`);
+			expect(ranges[0]?.values).toContain(`${w.roleDir}0`);
+			expect(metadata.some(({ sql, values }) => sql.includes(" WHERE path IN (") && values.includes(added))).toBe(
+				true,
+			);
+		} finally {
+			await manager?.close();
+		}
+	});
+
+	it("fails --continue, leaving no breadcrumb, when the store cannot read the session directory", async () => {
+		await using w = await world(home);
+		await w.store(w.roleDir, fileName(1, Y), sessionText(Y, w.roleCwd));
+		const tmuxPane = process.env.TMUX_PANE;
+		// A terminal id: a session started in place of the failure writes the breadcrumb a later --continue honours.
+		restoreEnvValue("TMUX_PANE", "%continue-store-failure");
+		const refresh = spyOn(w.storage, "refresh").mockRejectedValueOnce(
+			new Error("canceling statement due to statement timeout"),
+		);
+		let manager: SessionManager | undefined;
+		let failure: unknown;
+		try {
+			try {
+				manager = await createSessionManager(
+					parseArgs(["--continue"]),
+					w.roleCwd,
+					Settings.isolated({ "marketplace.autoUpdate": "off" }),
+				);
+			} catch (error) {
+				failure = error;
+			}
+			expect(refresh).toHaveBeenCalledTimes(1);
+			expect(await readTerminalBreadcrumbEntry()).toBeNull();
+			expect(String(failure)).toContain("canceling statement due to statement timeout");
+		} finally {
+			await manager?.close();
+			refresh.mockRestore();
+			restoreEnvValue("TMUX_PANE", tmuxPane);
 		}
 	});
 

@@ -1455,6 +1455,9 @@ export async function createSessionManager(
 	} = {},
 ): Promise<SessionManager | undefined> {
 	const storage = defaultSessionStorage();
+	if (parsed.sessionId === undefined && !parsed.fork) {
+		normalizeContinueSessionArgs(parsed);
+	}
 	// `--resume <whole id>` on a store that refreshes a directory and reads its id table in one operation
 	// (`refreshAndFindPathsById`, Redis storage): the lookup refreshes the role's own directory in that operation,
 	// so it reads the store's state once, and nothing loads the directory here.
@@ -1464,9 +1467,10 @@ export async function createSessionManager(
 		typeof parsed.resume === "string" &&
 		WHOLE_SESSION_ID_RE.test(parsed.resume) &&
 		storage.refreshAndFindPathsById !== undefined;
-	// A key-indexed store (`session.storage: sql`) loads no session when it opens: the role's own session directory
-	// (`--session-dir`, or the cwd's), with everything under it, is loaded once here, before any lookup reads it.
-	if (!parsed.noSession && !lookupRefreshes) {
+	const continueOwnsDirectoryLoad =
+		parsed.sessionId === undefined && !parsed.fork && typeof parsed.resume !== "string" && parsed.continue;
+	// Preloading here would duplicate continueRecent's fresh selection read.
+	if (!parsed.noSession && !lookupRefreshes && !continueOwnsDirectoryLoad) {
 		await storage.refresh?.({
 			dirs: [parsed.sessionDir ?? SessionManager.getDefaultSessionDir(cwd)],
 		});
@@ -1517,13 +1521,11 @@ export async function createSessionManager(
 	}
 
 	if (parsed.noSession) {
-		normalizeContinueSessionArgs(parsed);
 		if (options.nativeFlagOwnership !== "preliminary") {
 			validateSessionPersistenceArgs(parsed);
 		}
 		return SessionManager.inMemory();
 	}
-	normalizeContinueSessionArgs(parsed);
 
 	if (typeof parsed.resume === "string") {
 		const sessionArg = parsed.resume;

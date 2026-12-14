@@ -1039,6 +1039,15 @@ async function listSessionDirFiles(
 	// A shared store (`session.storage: sql`) may hold sessions another
 	// process wrote since this one loaded its view of these directories.
 	await storage.refresh?.({ dirs: [sessionDir, ...siblingDirs] });
+	return listLoadedSessionDirFiles(sessionDir, storage, siblingDirs);
+}
+
+/** {@link listSessionDirFiles} over directories the storage has already loaded. */
+async function listLoadedSessionDirFiles(
+	sessionDir: string,
+	storage: SessionStorage,
+	siblingDirs: readonly string[] = [],
+): Promise<string[]> {
 	await recoverOrphanedBackups(sessionDir, storage);
 	return [sessionDir, ...siblingDirs].flatMap(dir => storage.listFilesSync(dir, "*.jsonl"));
 }
@@ -1540,8 +1549,11 @@ async function mostRecentNonEmptySession(
 	storage: SessionStorage,
 	scanned?: Map<string, SessionInfo>,
 ): Promise<SessionInfo | undefined> {
+	// A store that cannot read the directory fails the selection: answering "no session" would start a new
+	// conversation in place of the one `--continue` or `open_session` asked for.
+	await storage.refresh?.({ dirs: [sessionDir] });
 	try {
-		const files = await listSessionDirFiles(sessionDir, storage);
+		const files = await listLoadedSessionDirFiles(sessionDir, storage);
 		// Status comes from the tail lifecycle, not just the head. A reply past
 		// the head window must keep a session from being skipped as empty.
 		for await (const { sessions } of sessionGroups(statNewestFirst(files, storage), storage, true, 0, true)) {

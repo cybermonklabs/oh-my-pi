@@ -99,6 +99,54 @@ export function classifyStatement(sql: string): StatementClass {
 	return /pg_catalog|pg_settings|to_regclass|current_setting/i.test(text) ? "catalog" : "other";
 }
 
+export interface SessionRange {
+	scope: "seededDirectory" | "advisorPrefix" | "otherRange" | "unattributedRange";
+	lower?: string;
+	upper?: string;
+	/** Why an unattributed range's bounds could not be read. */
+	reason?: string;
+}
+
+const PATH_BOUND = String.raw`\bpath\b\s*(?:COLLATE\s+"C"\s*)?`;
+const LOWER_BOUND = new RegExp(String.raw`${PATH_BOUND}>=\s*\$(\d+)`, "gi");
+const UPPER_BOUND = new RegExp(String.raw`${PATH_BOUND}<(?![=>])\s*\$(\d+)`, "gi");
+const OTHER_BOUND = new RegExp(String.raw`${PATH_BOUND}(?:>(?!=)|<=|<>|!=)|\b(?:BETWEEN|LIKE|ILIKE|SIMILAR|OR)\b`, "i");
+/** How the counting proxy marks a bound value it cut. */
+const CUT_VALUE = /…\(\d+ chars\)$/;
+
+/**
+ * A range read's actual bounds, by the bound values of its one `path >= $n`
+ * and one `path < $n`. Any other shape (two ranges, `OR`, `LIKE`, another
+ * comparison) or a binary or cut value is unattributed, never the directory.
+ */
+export function classifySessionRange(
+	sql: string,
+	params: readonly (string | null)[],
+	seededDir: string,
+	selectedFile: string,
+): SessionRange {
+	const lowers = [...sql.matchAll(LOWER_BOUND)];
+	const uppers = [...sql.matchAll(UPPER_BOUND)];
+	if (lowers.length !== 1 || uppers.length !== 1 || OTHER_BOUND.test(sql)) {
+		return { scope: "unattributedRange", reason: "not exactly one `path >= $n` and one `path < $n` bound" };
+	}
+	const lower = params[Number(lowers[0][1]) - 1];
+	const upper = params[Number(uppers[0][1]) - 1];
+	if (
+		typeof lower !== "string" ||
+		typeof upper !== "string" ||
+		[lower, upper].some(value => value.startsWith("<binary ") || CUT_VALUE.test(value))
+	) {
+		return { scope: "unattributedRange", reason: "a bound value is missing, binary or cut" };
+	}
+	const directory = `${path.resolve(seededDir)}/`;
+	const advisor = `${path.resolve(selectedFile).slice(0, -".jsonl".length)}/__advisor`;
+	let scope: SessionRange["scope"] = "otherRange";
+	if (lower === directory && upper === `${directory.slice(0, -1)}0`) scope = "seededDirectory";
+	else if (lower === advisor && upper === `${advisor.slice(0, -1)}s`) scope = "advisorPrefix";
+	return { scope, lower, upper };
+}
+
 /** Rows of `omp_session_files` by whose they are, over every read and by class, and the rows id-table reads returned. */
 export interface RowOwnerSummary {
 	total: Record<RowOwner, number>;

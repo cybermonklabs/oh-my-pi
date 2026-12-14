@@ -5,8 +5,9 @@
  * transcript's, one whose writer wrote its own reference, as Legion's import does, one of a session
  * another process holds while the backfill runs), keeps a local blob file the blob table does not hold,
  * and otherwise deletes what the reading sweep deletes. Without the mark it reads every transcript, as
- * before. SQLite always; PostgreSQL and MySQL when `OMP_TEST_SQL_POSTGRES_URL` and
- * `OMP_TEST_SQL_MYSQL_URL` name throwaway databases.
+ * before. Either way it first loads every stored session's path, size and time once, also into a store
+ * that had loaded only one directory, before it judges a blob unused. SQLite always; PostgreSQL and MySQL
+ * when `OMP_TEST_SQL_POSTGRES_URL` and `OMP_TEST_SQL_MYSQL_URL` name throwaway databases.
  */
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -93,12 +94,22 @@ async function present(file: string): Promise<boolean> {
 	return Bun.file(file).exists();
 }
 
+/** A store's read of every session row's path, size and time: its whole refresh, which reads no transcript. */
+const WHOLE_LOAD = /^SELECT path, mtime_ms, byte_len FROM \S+$/;
+
 /**
  * The store gc resolves for `session.storage: sql`, recording its statements in `sent`; with `claims`, one
- * that claims sessions, as the CLI builds it.
+ * that claims sessions, as the CLI builds it; with `loaded`, one that has loaded only the sessions under that
+ * directory, where it otherwise has loaded every row.
  */
-async function gcStore(db: LeaseDb, sent: SentStatement[], claims = false): Promise<SqlSessionStorage> {
-	const store = await db.open({ claims, wrap: client => recordingClient(client, sent) });
+async function gcStore(
+	db: LeaseDb,
+	sent: SentStatement[],
+	{ claims = false, loaded }: { claims?: boolean; loaded?: string } = {},
+): Promise<SqlSessionStorage> {
+	const store = await db.open({ claims, load: loaded === undefined, wrap: client => recordingClient(client, sent) });
+	if (loaded !== undefined) await store.refresh({ dirs: [loaded] });
+	resolveSpy?.mockRestore();
 	resolveSpy = spyOn(sessionStorageConfig, "resolveSessionStorage").mockResolvedValue(store);
 	return store;
 }
@@ -213,11 +224,73 @@ describe("omp gc --blobs with the references marked complete", () => {
 			expect(await tableHashes(db)).toEqual([]);
 		});
 
+		for (const marked of [true, false]) {
+			test.skipIf(!url)(
+				`${marked ? "a marked" : "an unmarked"} sweep of a store that loaded one directory loads every row first, keeps a blob named outside it and deletes the orphan, on ${adapter}`,
+				async () => {
+					await using db = await openLeaseDb(adapter, url ?? "");
+					const seeder = await gcStore(db, []);
+					const aDir = path.join(getSessionsDir(root), "--scope-a--");
+					const aFile = path.join(aDir, "2026-12-05T00-00-00-000Z_a.jsonl");
+					const bFile = path.join(getSessionsDir(root), "--scope-b--", "2026-12-05T00-00-00-000Z_b.jsonl");
+					await tableBlob(db, "scope-a");
+					await tableBlob(db, "scope-b");
+					await tableBlob(db, "orphan");
+					const local = {
+						a: await localBlob("scope-a"),
+						b: await localBlob("scope-b"),
+						orphan: await localBlob("orphan"),
+					};
+					await seeder.writeText(aFile, transcript("a", `blob:sha256:${hashFor("scope-a")}`));
+					await seeder.writeText(bFile, transcript("b", `blob:sha256:${hashFor("scope-b")}`));
+					await seeder.drain();
+					if (marked) {
+						const backfill = await runGcCommand({ flags: { agentDir: root, blobs: true, backfillRefs: true } });
+						expect(backfill.blobs?.backfill).toEqual({ sessions: 2, marked: true });
+					}
+
+					const sent: SentStatement[] = [];
+					const store = await gcStore(db, sent, { loaded: aDir });
+					// The premise: the store gc receives has loaded directory A and nothing of B.
+					expect({ a: store.isLoaded(aFile), b: store.isLoaded(bFile) }).toEqual({ a: true, b: false });
+					sent.length = 0;
+					const readChunks = spyOn(store, "readChunks");
+					const readText = spyOn(store, "readText");
+					const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+
+					expect(result.blobs?.errors).toEqual([]);
+					expect(result.blobs?.fromReferences).toBe(marked ? true : undefined);
+					// One whole load, before gc's first statement on the blob table or on a transcript's parts.
+					const wholeLoads = sent.flatMap((statement, at) => (WHOLE_LOAD.test(statement.sql) ? [at] : []));
+					const firstDecision = sent.findIndex(
+						({ sql }) => sql.includes(`${db.table}_blobs`) || sql.includes(`${db.table}_parts`),
+					);
+					expect(wholeLoads).toHaveLength(1);
+					expect(firstDecision).toBeGreaterThan(wholeLoads[0]);
+					// That load listed B, which the store had not loaded.
+					expect(store.listAllSync().sort()).toEqual([aFile, bFile].sort());
+					// Marked, gc reads no transcript; unmarked, it reads every stored one, B's too.
+					expect({
+						transcripts: new Set(readChunks.mock.calls.map(call => call[0])),
+						readText: readText.mock.calls.length,
+						partReads: sent.some(({ sql }) => sql.includes(`${db.table}_parts`)),
+					}).toEqual({ transcripts: new Set(marked ? [] : [aFile, bFile]), readText: 0, partReads: !marked });
+					// B's blob stays on disk and in the table; the orphan goes from both.
+					expect({
+						a: await present(local.a),
+						b: await present(local.b),
+						orphan: await present(local.orphan),
+					}).toEqual({ a: true, b: true, orphan: false });
+					expect(await tableHashes(db)).toEqual([hashFor("scope-a"), hashFor("scope-b")].sort());
+				},
+			);
+		}
+
 		test.skipIf(!url || adapter === "sqlite")(
 			`writes the references of a session another process holds, so the marked gc keeps its blob, on ${adapter}`,
 			async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
-				await gcStore(db, [], true);
+				await gcStore(db, [], { claims: true });
 				// A session an older build wrote, with no reference of its blob, held by a live writer elsewhere.
 				const id = "01a1f600-0000-7000-8000-e00000000001";
 				const file = sessionFile(id);

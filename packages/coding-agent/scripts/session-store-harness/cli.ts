@@ -29,6 +29,8 @@ import {
 	treePaths,
 } from "./common";
 import { startCountingProxy } from "./proxy";
+import { type RecentExpectation, readFixtureReceipt, reclassifyRecentSurfaces } from "./recent";
+import { runRecentSurfaces } from "./recent-probe";
 import { report } from "./report";
 import { dropFixture, LATER_SCHEMA, type LaterSchemaPart, seed } from "./seed";
 import { DEFAULT_CASES, runStart, START_CASES, type StartCase, type StartOptions } from "./start";
@@ -40,6 +42,9 @@ const USAGE = `Usage: bun cli.ts <command> [flags]   (see README.md)
             [--max-rss-mb N] [--timeout S] [--keep] [--out FILE]
   run       like start, with --cases a,b,... (default: ${DEFAULT_CASES.join(",")}) in place of --case
   report    --base FILE --head FILE [--out FILE]
+  recent    --tree DIR --label L --admin-dsn DSN --state FILE --server-log FILE --out FILE
+            --expect optimized|negative [--cwd DIR] [--timeout S] [--keep]
+  recent-report --input FILE --state FILE --expect optimized|negative --out FILE [--raw-dir DIR]
   append-rt --tree DIR --admin-dsn DSN [--fixture NAME] [--lines 1,5,50] [--repeats 3] [--cold-wait-ms N]
   proxy     --upstream HOST:PORT [--port N] [--out FILE]
   drop      --admin-dsn DSN (--fixture NAME | --runs)
@@ -65,6 +70,11 @@ const FLAGS = {
 	out: { type: "string" },
 	base: { type: "string" },
 	head: { type: "string" },
+	state: { type: "string" },
+	input: { type: "string" },
+	"raw-dir": { type: "string" },
+	expect: { type: "string" },
+	cwd: { type: "string" },
 	lines: { type: "string" },
 	"cold-wait-ms": { type: "string" },
 	repeats: { type: "string" },
@@ -121,6 +131,12 @@ function caseName(value: string): StartCase {
 	if (!(START_CASES as readonly string[]).includes(value))
 		throw new HarnessError(`unknown case ${value}; cases: ${START_CASES.join(", ")}`);
 	return value as StartCase;
+}
+
+function recentExpectation(flags: Flags): RecentExpectation {
+	const value = required(flags, "expect");
+	if (value !== "optimized" && value !== "negative") throw new HarnessError("--expect takes optimized or negative");
+	return value;
 }
 
 async function appendRoundTrips(flags: Flags): Promise<void> {
@@ -262,6 +278,46 @@ async function main(argv: string[]): Promise<void> {
 		case "run": {
 			const cases = flags.cases ? flags.cases.split(",").map(caseName) : DEFAULT_CASES;
 			for (const name of cases) emit(flags, JSON.stringify(await runStart(startOptions(flags, name))));
+			return;
+		}
+		case "recent": {
+			const { state, receipt } = await readFixtureReceipt(required(flags, "state"));
+			const expectation = recentExpectation(flags);
+			const out = required(flags, "out");
+			fs.writeFileSync(out, "", { flag: "wx" });
+			const ok = await runRecentSurfaces(
+				{
+					tree: required(flags, "tree"),
+					label: required(flags, "label"),
+					adminDsn: required(flags, "admin-dsn"),
+					state,
+					receipt,
+					cwd: flags.cwd,
+					serverLog: required(flags, "server-log"),
+					out,
+					timeoutSec: integer(flags, "timeout", 1800),
+					expectation,
+					keep: flags.keep === true,
+				},
+				record => emit(flags, JSON.stringify(record)),
+			);
+			if (!ok)
+				throw new HarnessError(
+					"The fixture precondition or actual recent-session surface assessment failed; see --out",
+				);
+			return;
+		}
+		case "recent-report": {
+			const results = await reclassifyRecentSurfaces({
+				input: required(flags, "input"),
+				stateFile: required(flags, "state"),
+				rawDir: flags["raw-dir"],
+				expectation: recentExpectation(flags),
+			});
+			fs.writeFileSync(required(flags, "out"), "", { flag: "wx" });
+			for (const result of results) emit(flags, JSON.stringify({ clause: "recent-reclassification", ...result }));
+			if (results.some(result => !result.assessment.ok))
+				throw new HarnessError("The saved recent-session surface assessment failed; see --out");
 			return;
 		}
 		case "report": {
