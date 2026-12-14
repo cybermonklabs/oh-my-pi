@@ -447,6 +447,8 @@ export class ModelRegistry {
 	#initialRefreshWaiters = new Set<() => void>();
 	/** Next refresh of the endpoint rosters (`#scheduleEndpointRosterRefresh`). */
 	#endpointRosterRefreshTimer?: NodeJS.Timeout;
+	/** An online pass has run; a restored endpoint roster can resume periodic refresh. */
+	#onlineDiscoverySeen = false;
 	/** Called after each discovery pass lands; see {@link onDiscoveryLanded}. */
 	readonly #discoveryLandedListeners = new Set<() => void>();
 	/**
@@ -1755,6 +1757,11 @@ export class ModelRegistry {
 	 * answered, the catalog stays as before.
 	 */
 	#takesRosterFromEndpoint(providerId: string): boolean {
+		return this.#atRedirectedEndpoint(providerId) && !this.#runtimeModelManagers.has(providerId);
+	}
+
+	/** Whether the provider points away from its vendor, regardless of who lists its models. */
+	#atRedirectedEndpoint(providerId: string): boolean {
 		if (ENDPOINT_ROSTER_PROVIDER_IDS[providerId] !== true) return false;
 		const runtime = this.#runtimeProviderOverrides.get(providerId);
 		const config = this.#providerOverrides.get(providerId);
@@ -1762,8 +1769,6 @@ export class ModelRegistry {
 		// A pi-native gateway and a `discovery:` entry have their own roster rules.
 		if (!baseUrl || (runtime?.transport ?? config?.transport) === "pi-native") return false;
 		if (this.#discoverableProviders.some(discovery => discovery.provider === providerId)) return false;
-		// So has an extension's own `fetchDynamicModels` (a runtime model manager).
-		if (this.#runtimeModelManagers.has(providerId)) return false;
 		const origin = URL.parse(baseUrl)?.origin;
 		const vendor = vendorOrigins(providerId);
 		return origin !== undefined && vendor.size > 0 && !vendor.has(origin) && !declaresOwnAuthority(providerId);
@@ -1886,6 +1891,11 @@ export class ModelRegistry {
 			}
 		}, ENDPOINT_ROSTER_CACHE_TTL_MS);
 		this.#endpointRosterRefreshTimer.unref();
+	}
+
+	#resumeEndpointRosterRefresh(): void {
+		if (this.#owner || !this.#onlineDiscoverySeen || this.#endpointRosterRefreshTimer) return;
+		this.#scheduleEndpointRosterRefresh();
 	}
 
 	/**
@@ -2481,7 +2491,10 @@ export class ModelRegistry {
 		} finally {
 			// Mirrors follow every discovery-layer change the pass made, including failure states.
 			this.#scheduleMirrorFlush();
-			if (strategy !== "offline") this.#scheduleEndpointRosterRefresh();
+			if (strategy !== "offline") {
+				this.#onlineDiscoverySeen = true;
+				this.#scheduleEndpointRosterRefresh();
+			}
 		}
 	}
 
@@ -4218,6 +4231,7 @@ export class ModelRegistry {
 		}
 		if (cleared) {
 			this.#reloadStaticModels({ force: true, preserveRuntimeDiscovery: true });
+			this.#resumeEndpointRosterRefresh();
 		}
 	}
 
@@ -4243,6 +4257,7 @@ export class ModelRegistry {
 		this.#ensureFullSnapshot();
 		this.#clearRuntimeProviderState(providerName);
 		this.#reloadStaticModels({ force: true, preserveRuntimeDiscovery: true });
+		this.#resumeEndpointRosterRefresh();
 	}
 
 	/**
@@ -4294,7 +4309,9 @@ export class ModelRegistry {
 	#registerProvider(providerName: string, config: ProviderConfigInput, sourceId: string | undefined): void {
 		const endpoint = this.#endpointRosterIdentity(providerName);
 		const owner = this.#discoveryOwner(providerName);
+		const extensionSupplied = this.#runtimeModelManagers.has(providerName);
 		this.#applyProviderRegistration(providerName, config, sourceId);
+		if (extensionSupplied && !this.#runtimeModelManagers.has(providerName)) this.#resumeEndpointRosterRefresh();
 		this.#supersedeMovedDiscovery(providerName, owner);
 		// An endpoint's list never answers for another endpoint or key: offer the
 		// catalog until the new one answers.
@@ -4312,9 +4329,9 @@ export class ModelRegistry {
 		this.#invalidateProviderModelCache(providerName);
 	}
 
-	/** The endpoint and key a provider's roster comes from; undefined while it does not take one from its endpoint. */
+	/** Endpoint and key of a redirected provider, whether its list comes from the vendor manager or an extension. */
 	#endpointRosterIdentity(providerId: string): string | undefined {
-		return this.#takesRosterFromEndpoint(providerId)
+		return this.#atRedirectedEndpoint(providerId)
 			? this.#endpointRosterCacheProviderId(providerId, providerId)
 			: undefined;
 	}
@@ -4323,8 +4340,11 @@ export class ModelRegistry {
 	 * What answers for a provider's roster: its extension's own `fetchDynamicModels` (a runtime model
 	 * manager), else the endpoint and key it takes its roster from, else (undefined) its vendor's catalog.
 	 */
-	#discoveryOwner(providerId: string): unknown {
-		return this.#runtimeModelManagers.get(providerId) ?? this.#endpointRosterIdentity(providerId);
+	#discoveryOwner(providerId: string): { manager: unknown; endpoint: string | undefined } {
+		return {
+			manager: this.#runtimeModelManagers.get(providerId),
+			endpoint: this.#endpointRosterIdentity(providerId),
+		};
 	}
 
 	/**
@@ -4332,8 +4352,9 @@ export class ModelRegistry {
 	 * `before`: a pass still running for the old owner (the built-in manager, an earlier fetcher, an
 	 * endpoint now left) answers for it and lands nothing.
 	 */
-	#supersedeMovedDiscovery(providerId: string, before: unknown): void {
-		if (this.#discoveryOwner(providerId) === before) return;
+	#supersedeMovedDiscovery(providerId: string, before: { manager: unknown; endpoint: string | undefined }): void {
+		const after = this.#discoveryOwner(providerId);
+		if (after.manager === before.manager && after.endpoint === before.endpoint) return;
 		this.#endpointGenerations.set(providerId, (this.#endpointGenerations.get(providerId) ?? 0) + 1);
 	}
 

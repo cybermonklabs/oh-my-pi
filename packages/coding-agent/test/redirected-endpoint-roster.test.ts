@@ -370,6 +370,76 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(offered(restarted, "anthropic")).toEqual(["claude-sonnet-4-5"]);
 		});
 
+		test("an extension moving to another address immediately drops the old address's models", async () => {
+			const extension = (baseUrl: string, id: string) => ({
+				baseUrl,
+				api: "anthropic-messages" as const,
+				...credentials,
+				fetchDynamicModels: async () => [
+					{
+						id,
+						name: id,
+						reasoning: false,
+						input: ["text" as const],
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+						contextWindow: 200_000,
+						maxTokens: 8_192,
+					},
+				],
+			});
+			const registry = newRegistry(listing({}));
+			registry.registerProvider("anthropic", extension(GATEWAY, "claude-extension-a-4172"), "ext://moving");
+			await registry.refreshProvider("anthropic", "online");
+			expect(offered(registry, "anthropic")).toContain("claude-extension-a-4172");
+			registry.registerProvider("anthropic", extension(OTHER_GATEWAY, "claude-extension-b-4172"), "ext://moving");
+			expect(registry.find("anthropic", "claude-extension-a-4172")).toBeUndefined();
+			await registry.refreshProvider("anthropic", "online");
+			expect(offered(registry, "anthropic")).toContain("claude-extension-b-4172");
+			expect(registry.find("anthropic", "claude-extension-a-4172")).toBeUndefined();
+		});
+
+		test("a roster an extension stops supplying rejoins periodic refresh", async () => {
+			writeRawModelsJson({ anthropic: { baseUrl: GATEWAY, ...credentials } });
+			const supplying = {
+				baseUrl: GATEWAY,
+				api: "anthropic-messages" as const,
+				fetchDynamicModels: async () => [
+					{
+						id: "claude-extension-4172",
+						name: "Extension",
+						reasoning: false,
+						input: ["text" as const],
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+						contextWindow: 200_000,
+						maxTokens: 8_192,
+					},
+				],
+			};
+			const handBack = [
+				(registry: ModelRegistry) => registry.clearSourceRegistrations("ext://roster"),
+				(registry: ModelRegistry) => registry.unregisterProvider("anthropic"),
+				(registry: ModelRegistry) =>
+					registry.registerProvider("anthropic", { headers: { "x-team": "b" } }, "ext://headers"),
+			];
+			for (const release of handBack) {
+				const fetch = listing({ [GATEWAY]: ["claude-sonnet-4-5"] });
+				vi.useFakeTimers();
+				try {
+					const registry = newRegistry(fetch);
+					await registry.refreshProvider("anthropic", "online");
+					registry.registerProvider("anthropic", supplying, "ext://roster");
+					await registry.refreshProvider("anthropic", "online");
+					release(registry);
+					const asked = fetch.to(GATEWAY).length;
+					vi.advanceTimersByTime(30 * 60 * 1000);
+					await registry.awaitBackgroundRefresh();
+					expect(fetch.to(GATEWAY).length).toBe(asked + 1);
+				} finally {
+					vi.useRealTimers();
+				}
+			}
+		});
+
 		test("a runtime change of endpoint or key drops the old endpoint's roster at once", async () => {
 			const rotated = { ["api" + "Key"]: "rotated-key" };
 			// Composed lazily, and composed whole by an earlier full read.
