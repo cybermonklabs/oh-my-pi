@@ -449,7 +449,10 @@ export class ModelRegistry {
 	#endpointRosterRefreshTimer?: NodeJS.Timeout;
 	/** Called after each discovery pass lands; see {@link onDiscoveryLanded}. */
 	readonly #discoveryLandedListeners = new Set<() => void>();
-	/** Per provider, how many times its endpoint or key changed (`#registerProvider`); a pass from before lands nothing. */
+	/**
+	 * Per provider, how many times the discovery that answers for its roster changed
+	 * (`#discoveryOwner`); a pass from before lands nothing.
+	 */
 	readonly #endpointGenerations = new Map<string, number>();
 	#credentialScopedCacheHydration?: Promise<void>;
 	#configuredDiscoveryInFlight: Map<
@@ -4276,11 +4279,12 @@ export class ModelRegistry {
 
 	#registerProvider(providerName: string, config: ProviderConfigInput, sourceId: string | undefined): void {
 		const endpoint = this.#endpointRosterIdentity(providerName);
+		const owner = this.#discoveryOwner(providerName);
 		this.#applyProviderRegistration(providerName, config, sourceId);
+		this.#supersedeMovedDiscovery(providerName, owner);
 		// An endpoint's list never answers for another endpoint or key: offer the
 		// catalog until the new one answers.
 		if (this.#endpointRosterIdentity(providerName) === endpoint) return;
-		this.#endpointGenerations.set(providerName, (this.#endpointGenerations.get(providerName) ?? 0) + 1);
 		this.#dropDiscoveredRoster(providerName);
 		if (this.#hasFullSnapshot) {
 			const providers = new Set([providerName]);
@@ -4299,6 +4303,24 @@ export class ModelRegistry {
 		return this.#takesRosterFromEndpoint(providerId)
 			? this.#endpointRosterCacheProviderId(providerId, providerId)
 			: undefined;
+	}
+
+	/**
+	 * What answers for a provider's roster: its extension's own `fetchDynamicModels` (a runtime model
+	 * manager), else the endpoint and key it takes its roster from, else (undefined) its vendor's catalog.
+	 */
+	#discoveryOwner(providerId: string): unknown {
+		return this.#runtimeModelManagers.get(providerId) ?? this.#endpointRosterIdentity(providerId);
+	}
+
+	/**
+	 * Moves `providerId` to a new discovery generation when what answers for its roster is no longer
+	 * `before`: a pass still running for the old owner (the built-in manager, an earlier fetcher, an
+	 * endpoint now left) answers for it and lands nothing.
+	 */
+	#supersedeMovedDiscovery(providerId: string, before: unknown): void {
+		if (this.#discoveryOwner(providerId) === before) return;
+		this.#endpointGenerations.set(providerId, (this.#endpointGenerations.get(providerId) ?? 0) + 1);
 	}
 
 	/** Forgets the provider's discovered roster, so its catalog is offered until its discovery answers again. */

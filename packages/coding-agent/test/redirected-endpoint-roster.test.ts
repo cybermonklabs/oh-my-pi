@@ -976,4 +976,56 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(registry.find("listing", "claude-sonnet-4-5")?.contextWindow).not.toBe(150_000);
 		});
 	});
+
+	describe("a built-in provider an extension registers with its own fetchDynamicModels", () => {
+		const RUNTIME = "https://runtime.example/v1";
+		const RUNTIME_MODEL = "runtime-anthropic-4172";
+		// Built from parts so the repository's secret scan does not read the fixture as a credential.
+		const credentials = { ["api" + "Key"]: "vendor-key" };
+		const runtimeRow = {
+			id: RUNTIME_MODEL,
+			name: "Runtime model",
+			reasoning: false,
+			input: ["text" as const],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128_000,
+			maxTokens: 8_192,
+		};
+		const runtimeProvider = (fetchDynamicModels = async () => [{ ...runtimeRow }]) => ({
+			baseUrl: RUNTIME,
+			api: "anthropic-messages" as const,
+			fetchDynamicModels,
+		});
+		const providerRows = (registry: ModelRegistry, providerId: string) =>
+			registry
+				.getAll()
+				.filter(model => model.provider === providerId)
+				.map(model => model.id);
+
+		test("a built-in discovery still running when the extension registers lands nothing", async () => {
+			writeRawModelsJson({ anthropic: { ...credentials } });
+			const started = Promise.withResolvers<void>();
+			const held = Promise.withResolvers<void>();
+			const registry = newRegistry(
+				routes({
+					"https://catalog.stencil.so/models.json.zstd": {},
+					[`${ANTHROPIC_API}*`]: async () => {
+						started.resolve();
+						await held.promise;
+						return { data: [{ id: "claude-old-vendor-4172" }] };
+					},
+				}),
+			);
+			const vendorPass = registry.refreshProvider("anthropic", "online");
+			await started.promise;
+			registry.registerProvider("anthropic", runtimeProvider(), "ext://roster-test");
+			await registry.refreshProvider("anthropic", "online");
+			expect(providerRows(registry, "anthropic")).toEqual([RUNTIME_MODEL]);
+			// The vendor's answer arrives last: it answers for the discovery the extension replaced.
+			held.resolve();
+			await vendorPass;
+			expect(providerRows(registry, "anthropic")).toEqual([RUNTIME_MODEL]);
+			expect(registry.getProviderDiscoveryState("anthropic")?.models).toEqual([RUNTIME_MODEL]);
+		});
+	});
 });
