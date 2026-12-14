@@ -45,14 +45,14 @@ const textBlockHrefs = new WeakMap<TextContent, { text: string; hrefs: readonly 
  * Each block is lexed once per text revision; transcript rebuilds and the
  * message_end refresh reuse the result.
  */
-function assistantMessageLinkHrefs(message: AssistantMessage): string[] {
+function assistantMessageLinkHrefs(message: AssistantMessage, cacheTextBlocks = true): string[] {
 	const hrefs = new Set<string>();
 	for (const content of message.content) {
 		if (content.type !== "text") continue;
-		let memo = textBlockHrefs.get(content);
+		let memo = cacheTextBlocks ? textBlockHrefs.get(content) : undefined;
 		if (memo?.text !== content.text) {
 			memo = { text: content.text, hrefs: getMarkdownLinkUrls(content.text) };
-			textBlockHrefs.set(content, memo);
+			if (cacheTextBlocks) textBlockHrefs.set(content, memo);
 		}
 		for (const href of memo.hrefs) hrefs.add(href);
 	}
@@ -68,12 +68,13 @@ function assistantMessageLinkHrefs(message: AssistantMessage): string[] {
 export async function refreshAssistantMessageLinkTargets(
 	ctx: AssistantMessageHost,
 	messages: readonly AssistantMessage[],
+	options?: { cacheTextBlocks?: boolean },
 ): Promise<ReadonlyMap<string, string>> {
 	const session: SessionWithMarkdownLinkTargets = ctx.viewSession;
 	const previous = session[kMarkdownLinkTargets] ?? EMPTY_LINK_TARGETS;
 	const hrefs = new Set<string>();
 	for (const message of messages) {
-		for (const href of assistantMessageLinkHrefs(message)) hrefs.add(href);
+		for (const href of assistantMessageLinkHrefs(message, options?.cacheTextBlocks !== false)) hrefs.add(href);
 	}
 	if (hrefs.size === 0) return previous;
 	const resolved = await ctx.resolveAssistantMessageLinkHrefs([...hrefs]);

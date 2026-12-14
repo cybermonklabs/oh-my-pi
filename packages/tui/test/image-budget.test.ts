@@ -4,7 +4,7 @@ import { Container, EXIT_FLUSH_MAX_ROWS, TUI } from "@oh-my-pi/pi-tui";
 import { TranscriptContainer } from "@oh-my-pi/pi-tui/chrome/transcript-container";
 import { Image, ImageBudget } from "@oh-my-pi/pi-tui/components/image";
 import { Text } from "@oh-my-pi/pi-tui/components/text";
-import { COMPOSER_DEFAULTS, Composer } from "@oh-my-pi/pi-tui/prompt/composer";
+import { COMPOSER_DEFAULTS, Composer, type HistoricalReplay } from "@oh-my-pi/pi-tui/prompt/composer";
 import {
 	encodeKittyVirtualPlacement,
 	getKittyGraphics,
@@ -25,6 +25,7 @@ import {
 	wrapTmuxPassthrough,
 } from "@oh-my-pi/pi-tui/terminal-capabilities";
 import { withoutTerminalMultiplexer } from "./helpers/terminal-multiplexer";
+import { SlowOutputTerminal } from "./helpers/slow-output-terminal";
 
 withoutTerminalMultiplexer();
 
@@ -1019,6 +1020,24 @@ describe("TUI inline-image budget", () => {
 		return { composer, transcript };
 	}
 
+	/** Image ids placed in `writes`, in order, and those placed before their data was sent there. */
+	function kittyPlacements(writes: readonly string[]): { placed: number[]; missing: number[] } {
+		const transmitted = new Set<number>();
+		const placed: number[] = [];
+		const missing: number[] = [];
+		for (const match of writes.join("").matchAll(/\x1b_G([^;\x1b]+)(?:;[^\x1b]*)?\x1b\\/g)) {
+			const fields = new Map(match[1]!.split(",").map(field => field.split("=") as [string, string]));
+			const id = Number(fields.get("i"));
+			const action = fields.get("a");
+			if (action === "t" || action === "T") transmitted.add(id);
+			if (action === "p" || action === "T") {
+				placed.push(id);
+				if (!transmitted.has(id)) missing.push(id);
+			}
+		}
+		return { placed, missing };
+	}
+
 	/** A one-cell-wide image `rows` cells tall, counted against `budget`. */
 	function cellImage(budget: ImageBudget, key: string, rows = 1): Image {
 		return new Image(
@@ -1066,6 +1085,133 @@ describe("TUI inline-image budget", () => {
 			expect(viewport.slice(0, 4).some(line => line.includes("after-image"))).toBe(false);
 		} finally {
 			tui.stop();
+			setKittyGraphics(originalGraphics);
+		}
+	});
+
+	it("transmits every Kitty image placed by a historical page after an over-cap retry", () => {
+		const originalGraphics = { ...getKittyGraphics() };
+		setKittyGraphics({ unicodePlaceholders: false });
+		const term = new VirtualTerminal(40, 12);
+		const writes: string[] = [];
+		const realWrite = term.write.bind(term);
+		vi.spyOn(term, "write").mockImplementation((data: string) => {
+			writes.push(data);
+			realWrite(data);
+		});
+		const { composer } = startTranscriptComposer(term);
+		try {
+			composer.ui.setMaxInlineImages(1);
+			const history = new TranscriptContainer();
+			for (let index = 0; index < 3; index++) {
+				history.addChild(cellImage(composer.ui.imageBudget, `history-${index}`, 2));
+			}
+			let sequence = 0;
+			let pending: { id: number; containerId: number } | undefined;
+			composer.setHistoricalReplay({
+				peek: width => {
+					if (pending) {
+						const batch = history.rerenderOfferedBatch(width);
+						return batch ? { id: pending.id, rows: batch.rows } : null;
+					}
+					const batch = history.peekBoundedBatch(width, 128);
+					if (!batch) return null;
+					pending = { id: ++sequence, containerId: batch.id };
+					return { id: pending.id, rows: batch.rows };
+				},
+				acknowledge: id => {
+					if (pending?.id !== id) return;
+					history.acknowledgeFinalizedBatch(pending.containerId);
+					history.discardCommitted();
+					pending = undefined;
+				},
+				dispose: () => {},
+			});
+			composer.ui.requestRender(true, { clearScrollback: true });
+			const placed = new Set<number>();
+			const transmitted = new Set<number>();
+			for (const data of writes) {
+				for (const match of data.matchAll(/\x1b_G([^;\x1b]+)(?:;[^\x1b]*)?\x1b\\/g)) {
+					const fields = new Map(match[1]!.split(",").map(field => field.split("=") as [string, string]));
+					const id = Number(fields.get("i"));
+					const action = fields.get("a");
+					if (action === "t" || action === "T") transmitted.add(id);
+					if (action === "p" || action === "T") placed.add(id);
+				}
+			}
+			expect(placed.size).toBe(1);
+			expect([...placed]).toEqual([...transmitted]);
+			const text = term
+				.getScrollBuffer()
+				.map(row => Bun.stripANSI(row))
+				.join("\n");
+			// The two over-cap images fall back to their text form.
+			expect(text.match(/\[Image: \[image\/png\]/g)).toHaveLength(2);
+		} finally {
+			composer.stop();
+			setKittyGraphics(originalGraphics);
+		}
+	});
+
+	it("sends a Kitty image's data again in the rebuild after a handoff dropped the page carrying it", () => {
+		const originalGraphics = { ...getKittyGraphics() };
+		setKittyGraphics({ unicodePlaceholders: false });
+		const term = new SlowOutputTerminal(40, 12);
+		const { composer } = startTranscriptComposer(term);
+		try {
+			/** A one-page historical prefix holding one image. */
+			const imageHistory = (): HistoricalReplay => {
+				const history = new TranscriptContainer();
+				history.addChild(cellImage(composer.ui.imageBudget, "history-0", 2));
+				let pending: { id: number; containerId: number } | undefined;
+				let sequence = 0;
+				return {
+					peek: width => {
+						if (pending) {
+							const batch = history.rerenderOfferedBatch(width);
+							return batch ? { id: pending.id, rows: batch.rows } : null;
+						}
+						const batch = history.peekBoundedBatch(width, 128);
+						if (!batch) return null;
+						pending = { id: ++sequence, containerId: batch.id };
+						return { id: pending.id, rows: batch.rows };
+					},
+					acknowledge: id => {
+						if (pending?.id !== id) return;
+						history.acknowledgeFinalizedBatch(pending.containerId);
+						history.discardCommitted();
+						pending = undefined;
+					},
+					dispose: () => {},
+				};
+			};
+			// The owner's rebuild: the prefix again, after a scrollback clear.
+			composer.ui.setOutputLostHandler(() => {
+				composer.setHistoricalReplay(imageHistory(), imageHistory);
+				composer.ui.requestRender(true, { clearScrollback: true });
+				return true;
+			});
+			// The terminal stops reading before the page carrying the image is written.
+			term.stall(0);
+			composer.setHistoricalReplay(imageHistory());
+			composer.ui.requestRender(true, { clearScrollback: true });
+			expect(term.queuedOutput).toContain("\x1b_G");
+			composer.ui.stop({ resuming: true });
+			expect(term.discarded).toBeGreaterThan(0);
+			const afterDrop = term.delivered.length;
+			composer.ui.start();
+			composer.ui.requestRender(true);
+			const resumed = term.delivered.slice(afterDrop);
+			const lastClear = resumed.findLastIndex(data => data.includes("\x1b[3J"));
+			expect(lastClear).toBeGreaterThanOrEqual(0);
+			// No image is placed without its data after the drop, and the transcript the last
+			// clear left places the image again with its data.
+			expect([kittyPlacements(resumed).missing, kittyPlacements(resumed.slice(lastClear))]).toEqual([
+				[],
+				{ placed: [expect.any(Number)], missing: [] },
+			]);
+		} finally {
+			composer.stop();
 			setKittyGraphics(originalGraphics);
 		}
 	});

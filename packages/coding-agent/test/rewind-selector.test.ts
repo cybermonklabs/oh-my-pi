@@ -121,6 +121,40 @@ describe("RewindSelectorComponent", () => {
 		resetSettingsForTest();
 	});
 
+	it("releases the oldest displayed component after the fullscreen selector closes", async () => {
+		const selector = makeSelector(() => {}, undefined, longEntriesWithBoundaryTool());
+		selector.handleInput("a");
+		const captureOldest = (): WeakRef<object> => {
+			const page = selector.describeScreen({
+				cols: 120,
+				reduceMotion: false,
+				dark: true,
+				supports: () => true,
+				feature: () => true,
+			});
+			for (const child of page.main) {
+				if (typeof child !== "object" || child === null || !("block" in child)) continue;
+				const block = child.block as { render(width: number): readonly string[] };
+				if (Bun.stripANSI(block.render(120).join("\n")).includes("prompt 0")) return new WeakRef(block);
+			}
+			throw new Error("oldest transcript block was not constructed");
+		};
+		const oldest = captureOldest();
+		expect(oldest.deref()).toBeDefined();
+		const turn = Promise.withResolvers<void>();
+		setImmediate(turn.resolve);
+		await turn.promise;
+		selector.dispose();
+		for (let pass = 0; pass < 5; pass++) {
+			Bun.gc(true);
+			const next = Promise.withResolvers<void>();
+			setImmediate(next.resolve);
+			await next.promise;
+		}
+		expect(oldest.deref()).toBeUndefined();
+		expect(selector.targetCount).toBeGreaterThan(0);
+	});
+
 	it("steps past the startup tail into earlier history without splitting the cutoff tool exchange", () => {
 		const selected: string[] = [];
 		const entries = longEntriesWithBoundaryTool();

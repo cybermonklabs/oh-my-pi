@@ -239,6 +239,8 @@ export interface SessionContext {
 	 * Only populated in transcript mode.
 	 */
 	cacheMissExplainedAt?: boolean[];
+	/** Source entry IDs parallel to messages when requested for a transcript replay. */
+	messageEntryIds?: string[];
 }
 
 /** Lists session model strings to try when restoring, in fallback order. */
@@ -280,6 +282,23 @@ export interface BuildSessionContextOptions {
 	transcript?: boolean;
 	/** In transcript mode, elide entries replaced by the latest compaction. */
 	collapseCompactedHistory?: boolean;
+	/** Include source entry IDs parallel to the transcript messages. */
+	includeTranscriptEntryIds?: boolean;
+	/**
+	 * In a collapsed transcript, render each older compaction inside the kept
+	 * region as its divider, as the full transcript does at the same point. The
+	 * live tail of a full-history display sets it, so the stored history before
+	 * the tail and the tail join into the full transcript.
+	 */
+	keptCompactionDividers?: boolean;
+	/**
+	 * In a collapsed transcript, start the latest compaction's kept region no
+	 * later than this entry when it lies before that compaction, rendering every
+	 * entry from it on as the kept region renders its own. The live tail of a
+	 * full-history display sets it to keep a call whose background job still
+	 * runs out of the stored history.
+	 */
+	liveFromEntryId?: string;
 	/**
 	 * Tool calls the live agent loop is still executing. They count as paired, so a
 	 * mid-turn rebuild keeps the in-flight assistant turn; the loop appends their results.
@@ -306,7 +325,10 @@ export interface BuildSessionContextOptions {
 }
 
 /** Options for `AgentSession.buildTranscriptSessionContext` (via `SessionProviderBoundary`). */
-export interface TranscriptSessionContextOptions extends Pick<BuildSessionContextOptions, "collapseCompactedHistory"> {
+export interface TranscriptSessionContextOptions extends Pick<
+	BuildSessionContextOptions,
+	"collapseCompactedHistory" | "includeTranscriptEntryIds" | "keptCompactionDividers" | "liveFromEntryId"
+> {
 	/**
 	 * Keep the unpaired tool calls of the turn the agent loop is still executing,
 	 * so a mid-turn rebuild keeps them routable. Calls left unpaired by earlier
@@ -450,6 +472,7 @@ export function buildSessionContext(
 	if (resolvedLeafId === null) {
 		return {
 			messages: [],
+			...(options?.includeTranscriptEntryIds ? { messageEntryIds: [] } : {}),
 			thinkingLevel: "off",
 			serviceTier: undefined,
 			models: {},
@@ -466,6 +489,7 @@ export function buildSessionContext(
 	if (!leaf) {
 		return {
 			messages: [],
+			...(options?.includeTranscriptEntryIds ? { messageEntryIds: [] } : {}),
 			thinkingLevel: "off",
 			serviceTier: undefined,
 			models: {},
@@ -551,6 +575,8 @@ export function buildSessionContext(
 	// 3. Emit messages after compaction
 	const messages: AgentMessage[] = [];
 	const cacheMissExplainedAt: boolean[] = [];
+	const messageEntryIds: string[] | undefined =
+		options?.transcript && options.includeTranscriptEntryIds ? [] : undefined;
 	let pendingReset = false;
 	let currentMode = "none";
 	let lastAssistantModel: string | undefined;
@@ -579,8 +605,9 @@ export function buildSessionContext(
 		return cacheMissExplained;
 	};
 
-	const pushMessage = (msg: AgentMessage) => {
+	const pushMessage = (msg: AgentMessage, entryId?: string) => {
 		messages.push(msg);
+		if (messageEntryIds) messageEntryIds.push(entryId ?? "");
 		if (!options?.transcript) return;
 		cacheMissExplainedAt.push(trackMessageCacheState(msg));
 	};
@@ -684,7 +711,7 @@ export function buildSessionContext(
 			} else {
 				keepLeftOutTurns();
 			}
-			pushMessage(message);
+			pushMessage(message, entry.id);
 		} else if (entry.type === "custom_message") {
 			keepLeftOutTurns();
 			if (
@@ -696,53 +723,58 @@ export function buildSessionContext(
 				return;
 			}
 			const message = customMessageEntryMessage(entry);
-			if (message) pushMessage(message);
+			if (message) pushMessage(message, entry.id);
 		} else if (entry.type === "branch_summary" && entry.summary && !rewindSummaryIds.has(entry.id)) {
 			keepLeftOutTurns();
-			pushMessage(createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp));
+			pushMessage(createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp), entry.id);
 		}
+	};
+
+	// One compaction as its display divider; an immediate frame-rescue
+	// replacement is the same compaction point and supersedes its source entry.
+	const pushCompactionDivider = (index: number): void => {
+		const entry = path[index];
+		if (entry?.type !== "compaction") return;
+		const replacement = path[index + 1];
+		if (
+			replacement?.type === "compaction" &&
+			entry.method === "snapcompact" &&
+			replacement.method === "snapcompact" &&
+			replacement.parentId === entry.id &&
+			replacement.firstKeptEntryId === entry.firstKeptEntryId &&
+			replacement.tokensBefore === entry.tokensBefore
+		) {
+			return;
+		}
+		const active = entry.id === compaction?.id;
+		const snapcompactArchive = active ? snapcompact.getPreservedArchive(entry.preserveData) : undefined;
+		pushMessage(
+			createCompactionSummaryMessage(
+				active ? entry.summary : SUPERSEDED_COMPACTION_SUMMARY,
+				entry.tokensBefore,
+				entry.timestamp,
+				{
+					shortSummary: active ? entry.shortSummary : SUPERSEDED_COMPACTION_SHORT_SUMMARY,
+					blocks: snapcompactHistoryBlocksForContext(snapcompactArchive, options),
+					warning: entry.warning,
+					method: entry.method,
+					tokensAfter: entry.tokensAfter,
+				},
+			),
+			entry.id,
+		);
 	};
 
 	if (options?.transcript && !options.collapseCompactedHistory) {
 		// Display transcript: every entry in chronological order. Compactions do
 		// not erase prior history here — each renders inline (as a divider in the
 		// TUI) at the point it fired, with any snapcompact frames re-attached so
-		// the component can report them. An immediate frame-rescue replacement is
-		// the same compaction point and supersedes its source entry below.
+		// the component can report them.
 		for (let index = 0; index < path.length; index++) {
 			const entry = path[index];
 			handleEntryResetTracking(entry);
-			if (entry.type === "compaction") {
-				const replacement = path[index + 1];
-				if (
-					replacement?.type === "compaction" &&
-					entry.method === "snapcompact" &&
-					replacement.method === "snapcompact" &&
-					replacement.parentId === entry.id &&
-					replacement.firstKeptEntryId === entry.firstKeptEntryId &&
-					replacement.tokensBefore === entry.tokensBefore
-				) {
-					continue;
-				}
-				const active = entry.id === compaction?.id;
-				const snapcompactArchive = active ? snapcompact.getPreservedArchive(entry.preserveData) : undefined;
-				pushMessage(
-					createCompactionSummaryMessage(
-						active ? entry.summary : SUPERSEDED_COMPACTION_SUMMARY,
-						entry.tokensBefore,
-						entry.timestamp,
-						{
-							shortSummary: active ? entry.shortSummary : SUPERSEDED_COMPACTION_SHORT_SUMMARY,
-							blocks: snapcompactHistoryBlocksForContext(snapcompactArchive, options),
-							warning: entry.warning,
-							method: entry.method,
-							tokensAfter: entry.tokensAfter,
-						},
-					),
-				);
-			} else {
-				appendMessage(entry);
-			}
+			if (entry.type === "compaction") pushCompactionDivider(index);
+			else appendMessage(entry);
 		}
 	} else if (
 		resetBoundaryIdx >= 0 &&
@@ -851,7 +883,14 @@ export function buildSessionContext(
 				? compactionIdx
 				: compactionKeptStart(path, compaction, compactionIdx)
 			: compactionContextStart(path, compaction, compactionIdx, providerPayload);
-		if (retainedStart < compactionIdx) {
+		// A full-history display keeps a call whose background job still runs in
+		// its live tail: the kept region then starts at that call (`liveFromEntryId`).
+		const liveFromIdx =
+			options?.transcript && options.liveFromEntryId !== undefined
+				? path.findIndex(entry => entry.id === options.liveFromEntryId)
+				: -1;
+		const regionStart = liveFromIdx >= 0 && liveFromIdx < retainedStart ? liveFromIdx : retainedStart;
+		if (regionStart < compactionIdx) {
 			let displayStartIdx = retainedStart;
 			if (options?.transcript) {
 				// `findCutPoint` may leave the collapsed display's kept region
@@ -868,7 +907,8 @@ export function buildSessionContext(
 					}
 				}
 			}
-			for (let i = retainedStart; i < compactionIdx; i++) {
+			if (liveFromIdx >= 0 && liveFromIdx < displayStartIdx) displayStartIdx = liveFromIdx;
+			for (let i = regionStart; i < compactionIdx; i++) {
 				const entry = path[i];
 				if (i < displayStartIdx) {
 					// Hidden assistants still consume pending resets and update the
@@ -878,6 +918,7 @@ export function buildSessionContext(
 					continue;
 				}
 				appendMessage(entry);
+				if (options?.transcript && options.keptCompactionDividers) pushCompactionDivider(i);
 			}
 		}
 
@@ -888,7 +929,7 @@ export function buildSessionContext(
 		// pre-compaction one — is marked as a cache miss.
 		if (options?.transcript) handleEntryResetTracking(compaction);
 		if (options?.transcript) {
-			pushMessage(compactionSummaryMsg);
+			pushMessage(compactionSummaryMsg, compaction.id);
 		}
 
 		// Emit messages after compaction
@@ -1092,6 +1133,7 @@ export function buildSessionContext(
 	return {
 		messages,
 		cacheMissExplainedAt: options?.transcript ? cacheMissExplainedAt : undefined,
+		...(messageEntryIds ? { messageEntryIds } : {}),
 		thinkingLevel,
 		configuredThinkingLevel,
 		serviceTier,

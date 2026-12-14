@@ -1,11 +1,15 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { isTurnStartEntry } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, ImageContent, Usage } from "@oh-my-pi/pi-ai";
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { type Component, Text } from "@oh-my-pi/pi-tui";
 import { RecapNotice } from "@oh-my-pi/pi-tui/chat/recap-notice";
 import { StatusNotice } from "@oh-my-pi/pi-tui/chrome/status-notice";
+import { isNativeRendering } from "@oh-my-pi/pi-tui/native/state";
+import type { HistoricalReplay } from "@oh-my-pi/pi-tui/prompt/composer";
+import type { HistoryBatch } from "@oh-my-pi/pi-tui/tui";
 import { QueuedMessagesBand } from "@oh-my-pi/pi-tui/prompt/queued-messages";
 import { previewLine, TRUNCATE_LENGTHS } from "@oh-my-pi/pi-tui/render/render-utils";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -16,6 +20,7 @@ import { settings } from "../../config/settings";
 import { continuesConversation } from "./conversation-position";
 import { createAdvisorMessageCard } from "@oh-my-pi/pi-tui/chat/advisor-message";
 import { AssistantMessageComponent } from "@oh-my-pi/pi-tui/chat/assistant-message";
+import { isReactionTarget, type ReactionTarget, splitReaction } from "@oh-my-pi/pi-tui/chat/reaction";
 import { readMediaPath } from "@oh-my-pi/pi-tui/native/blobs";
 import { createBackgroundTanDispatchBlock } from "@oh-my-pi/pi-tui/chat/background-tan-message";
 import { BashExecutionComponent } from "@oh-my-pi/pi-tui/chat/bash-execution";
@@ -43,7 +48,7 @@ import {
 import { ReplyWriteComponent, replyDisplayMessage, toolResultReplies } from "@oh-my-pi/pi-tui/chat/reply-write";
 import { SkillMessageComponent } from "@oh-my-pi/pi-tui/chat/skill-message";
 import { StrippedToolCallsPlaceholder } from "@oh-my-pi/pi-tui/chat/stripped-tool-calls-placeholder";
-import { imageContent, textContent } from "@oh-my-pi/pi-tui/chat/transcript-entry";
+import { imageContent, isUserRequestEntry, textContent } from "@oh-my-pi/pi-tui/chat/transcript-entry";
 import { messageBlock, PresentedBlock } from "@oh-my-pi/pi-tui/chat/transcript-presentation";
 import { ToolActivityContainer } from "@oh-my-pi/pi-tui/chrome/tool-activity";
 import {
@@ -86,6 +91,7 @@ import {
 	type SkillPromptDetails,
 } from "../../session/messages";
 import type { SessionContext, StrippedToolCallsMarker } from "../../session/session-context";
+import type { SessionEntry } from "../../session/session-entries";
 import { listSessionRecaps } from "../../session/session-index";
 import { executeBuiltinSlashCommand, lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
@@ -121,6 +127,20 @@ import { cfgReadToolResultPreview } from "../../tools/settings";
 const TRANSCRIPT_RENDER_CHUNK_MESSAGES = 32;
 const TRANSCRIPT_RENDER_CHUNK_MS = 8;
 /**
+ * Rows per historical scrollback page. On the PROXY transcript (1.2M rows)
+ * 512-row pages reach the full scrollback in about 420 s against 677 s for
+ * 128-row pages, with typing echo still under about 270 ms during the replay.
+ */
+const HISTORICAL_BATCH_ROWS = 512;
+/**
+ * Live blocks a historical replay keeps behind an open block (a pending tool
+ * card, an open read group, a waiting poll or todo panel, a prompt a later
+ * reply may react to) before it replaces the settled ones with their rows.
+ * Matches the transcript container's live-block cap. The open block itself
+ * stays live, so the history renders exactly as a synchronous rebuild does.
+ */
+const HISTORICAL_OPEN_BLOCK_LIMIT = 256;
+/**
  * Upper bound on full-transcript replay restarts inside
  * {@link UiHelpers.renderInitialMessages}. Each restart discards the staged
  * tree and replays every message from scratch, so on a large resumed session
@@ -131,6 +151,24 @@ const TRANSCRIPT_RENDER_CHUNK_MS = 8;
  * durable in the session file and reach the display on the next rebuild.
  */
 const TRANSCRIPT_REPLAY_MAX_ATTEMPTS = 5;
+/**
+ * Custom message types {@link UiHelpers.addMessageToChat} wraps in a
+ * {@link PresentedBlock}, so the transcript presenters draw them (see
+ * `TranscriptBlock`'s `message` blocks).
+ */
+const PRESENTED_CUSTOM_TYPES: ReadonlySet<string> = new Set([
+	"async-result",
+	LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE,
+	LAUNCH_COMPLETION_MESSAGE_TYPE,
+	SKILL_PROMPT_MESSAGE_TYPE,
+	"advisor",
+]);
+/**
+ * Stands in for a prompt in the stored history that a reply in the live tail
+ * reacts to: the reply drops its reaction, which the history replay draws on
+ * the prompt.
+ */
+const STORED_PROMPT: Component & ReactionTarget = { render: () => [], invalidate: () => {}, setReaction: () => {} };
 
 function waitForImmediate(): Promise<void> {
 	const { promise, resolve } = Promise.withResolvers<void>();
@@ -241,10 +279,34 @@ export class UiHelpers {
 	#replayTail: Promise<void> = Promise.resolve();
 	/** Bumped by every replay request; a queued or in-flight replay is stale once it moves on. */
 	#replayGeneration = 0;
+	/** First entry of the tail whose earlier prefix the replay factory reads. */
+	#historicalTailId: string | undefined;
+	/** The tail the configured history replay belongs to, to configure it again after a failed rebuild. */
+	#historicalTail: SessionContext | undefined;
+	/**
+	 * Bumped whenever a synchronous rebuild replaces the live tail. A complete
+	 * transcript export joins stored history to the live tail, so a rebuild in
+	 * between (a compaction moves the boundary) invalidates it.
+	 */
+	#liveTailEpoch = 0;
 	/** Requested replays that have not settled yet. */
 	#replaysInFlight = 0;
 	/** `initialChatRendered` to restore when the latest replay ends without committing. */
 	#chatRenderedBeforeReplay = false;
+	/**
+	 * A request stopped a history replay that was still writing, and no replay
+	 * has written the history since: the request that finally settles, the
+	 * newest, restarts it if it fails.
+	 */
+	#historyInterrupted = false;
+	/**
+	 * The replay building a replacement transcript in a detached container, and
+	 * the container the composer still displays meanwhile. A transcript clear
+	 * cancels it and points the chat back at the displayed container.
+	 */
+	#staging: { displayed: TranscriptContainer; cancelled: boolean } | undefined;
+	/** Per live tail: the stored prompt its first reply reacts to, and the reaction ({@link #noteStoredPromptReaction}). */
+	#storedPromptReactions = new WeakMap<SessionContext, { entryId: string; emoji: string }>();
 	/** Bumped by {@link restartTranscriptReplay}; a replay pass that saw it move rebuilds again. */
 	#textRendererSetVersion = 0;
 	/** The text renderer set changed while a replay was in flight; the commit retires stale scrollback. */
@@ -511,6 +573,9 @@ export class UiHelpers {
 		const steps = this.#renderSessionContextSteps(sessionContext, options);
 		let messagesSinceYield = 0;
 		let chunkStartedAt = performance.now();
+		// A cancelled replay writes nothing more: the context it builds into may
+		// already belong to whatever cancelled it.
+		if (options.cancelled?.()) return;
 		while (!steps.next().done) {
 			messagesSinceYield++;
 			if (
@@ -521,15 +586,481 @@ export class UiHelpers {
 			}
 			renderChunk?.();
 			await waitForImmediate();
+			if (options.cancelled?.()) return;
 			messagesSinceYield = 0;
 			chunkStartedAt = performance.now();
+		}
+	}
+
+	/** Reconstruct and retire the prefix independently of the live component tree. */
+	#createHistoricalReplay(
+		tail: SessionContext,
+		generation: number,
+		onFailure?: (error: unknown) => void,
+	): HistoricalReplay {
+		const session = this.ctx.viewSession;
+		const container = new TranscriptContainer();
+		container.setToolActivityVisible(!this.ctx.hideToolActivity);
+		let disposed = false;
+		let steps: Generator<ReadonlySet<Component> | null, void, void> | undefined;
+		let done = false;
+		let sequence = 0;
+		let pending: HistoryBatch | undefined;
+		let pendingContainerId: number | undefined;
+		// Blocks the replayed history may still change, from the latest step.
+		let open: ReadonlySet<Component> | null = null;
+		// The earliest open block: retirement stops there.
+		let barrier: Component | undefined;
+		// Block count at which the settled blocks behind an open one become rows.
+		let freezeAt = HISTORICAL_OPEN_BLOCK_LIMIT;
+
+		const sessionFields = new Map<PropertyKey, unknown>();
+		const historicalSession = new Proxy(session, {
+			get(target, key) {
+				if (key === "isStreaming") return false;
+				if (key === "activeToolExecutionUpdates") return () => [];
+				if (key === "getAsyncJobSnapshot") return () => ({ running: [] });
+				if (sessionFields.has(key)) return sessionFields.get(key);
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+			set(_target, key, value) {
+				sessionFields.set(key, value);
+				return true;
+			},
+		});
+		const fields = new Map<PropertyKey, unknown>([
+			["viewSession", historicalSession],
+			["chatContainer", container],
+			["transcriptMessageComponents", new WeakMap<AgentMessage, Component>()],
+			["pendingTools", new Map<string, ToolExecutionHandle>()],
+			["pendingBashComponents", []],
+			["pendingPythonComponents", []],
+			["lastAssistantUsage", undefined],
+			["servedModelTracker", new ServedModelTracker()],
+			["eventController", undefined],
+		]);
+		const historyCtx = new Proxy(this.ctx, {
+			get(target, key) {
+				if (fields.has(key)) return fields.get(key);
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+			set(target, key, value) {
+				if (fields.has(key)) fields.set(key, value);
+				else Reflect.set(target, key, value, target);
+				return true;
+			},
+		});
+		const helpers = new UiHelpers(historyCtx);
+		// The prompt a reply in the live tail reacts to (a compaction split their turn), and the reaction.
+		let badged: { message: AgentMessage; emoji: string } | undefined;
+		fields.set("addMessageToChat", (message: AgentMessage, options?: AddMessageOptions) => {
+			const added = helpers.addMessageToChat(message, options);
+			if (message === badged?.message) {
+				const prompt = historyCtx.transcriptMessageComponents.get(message);
+				if (isReactionTarget(prompt)) prompt.setReaction(badged.emoji);
+			}
+			historyCtx.transcriptMessageComponents.delete(message);
+			return added;
+		});
+
+		// Where the stored history ends: at the tail's first entry, or, when no
+		// display message follows the latest reset yet, at that reset entry, so a
+		// turn added after it stays in the live tail on every later replay.
+		const firstTailId = tail.messageEntryIds?.[0];
+		const resetId =
+			firstTailId === undefined
+				? session.sessionManager.getBranch?.().findLast(entry => entry.type === "reset_boundary")?.id
+				: undefined;
+		const prefixEnd = (full: SessionContext): number | undefined => {
+			const ids = full.messageEntryIds;
+			if (firstTailId !== undefined) return ids?.indexOf(firstTailId);
+			if (resetId === undefined) return tail.messages.length === 0 ? ids?.length : undefined;
+			const branch = session.sessionManager.getBranch?.() ?? [];
+			const resetAt = branch.findIndex(entry => entry.id === resetId);
+			if (!ids || resetAt < 0) return undefined;
+			const order = new Map(branch.map((entry, index) => [entry.id, index]));
+			const end = ids.findIndex(id => (order.get(id) ?? -1) > resetAt);
+			return end < 0 ? ids.length : end;
+		};
+		let prefix: SessionContext | undefined;
+		const historicalPrefix = (): SessionContext => {
+			if (prefix) return prefix;
+			const full = session.buildTranscriptSessionContext({
+				collapseCompactedHistory: false,
+				includeTranscriptEntryIds: true,
+				keepInFlightToolCalls: session.isStreaming,
+			});
+			const end = prefixEnd(full);
+			if (end === undefined || end < 0)
+				throw new Error("Could not locate the transcript tail in the session history");
+			prefix = {
+				...full,
+				messages: full.messages.slice(0, end),
+				cacheMissExplainedAt: full.cacheMissExplainedAt?.slice(0, end),
+				messageEntryIds: undefined,
+			};
+			const reaction = this.#storedPromptReactions.get(tail);
+			const at = reaction ? (full.messageEntryIds?.indexOf(reaction.entryId) ?? -1) : -1;
+			if (reaction && at >= 0 && at < end) badged = { message: full.messages[at]!, emoji: reaction.emoji };
+			return prefix;
+		};
+		const startSteps = (): Generator<ReadonlySet<Component> | null, void, void> =>
+			(steps ??= helpers.#renderSessionContextSteps(historicalPrefix(), { historical: true }));
+		const fail = (error: unknown): void => {
+			if (disposed) return;
+			done = true;
+			if (onFailure) onFailure(error);
+			else this.ctx.showError(`Could not replay transcript history: ${String(error)}`);
+			this.ctx.ui.requestRender();
+		};
+
+		void (async () => {
+			await waitForImmediate();
+			if (disposed || generation !== this.#replayGeneration || this.ctx.viewSession !== session) return;
+			if (steps) return;
+			await refreshAssistantMessageLinkTargets(
+				historyCtx,
+				historicalPrefix().messages.filter((message): message is AssistantMessage => message.role === "assistant"),
+				{ cacheTextBlocks: false },
+			);
+			if (disposed || generation !== this.#replayGeneration || this.ctx.viewSession !== session) return;
+			startSteps();
+			this.ctx.ui.requestRender();
+		})().catch(fail);
+
+		return {
+			peek: width => {
+				if (disposed) return null;
+				if (pending) {
+					if (pendingContainerId !== undefined) {
+						const batch = container.rerenderOfferedBatch(width);
+						if (batch) pending = { ...pending, rows: batch.rows };
+					}
+					return pending;
+				}
+				const generator = steps;
+				if (!generator) return done ? null : undefined;
+				for (let stepped = false; ; stepped = true) {
+					const batch = container.peekBoundedBatch(width, HISTORICAL_BATCH_ROWS, done ? undefined : barrier);
+					if (batch) {
+						pendingContainerId = batch.id;
+						pending = { id: ++sequence, rows: batch.rows };
+						return pending;
+					}
+					container.discardCommitted();
+					if (done) return container.children.length > 0 ? undefined : null;
+					// The oldest block is preparing its rows (a figure's raster, a chart's
+					// pick) and requests a frame when they land; blocks built behind it
+					// meanwhile would all stay live. When that block is the barrier, the
+					// messages that close it come first.
+					if (container.headIsPreparing(barrier)) return undefined;
+					if (stepped) break;
+					for (let count = 0; count < TRANSCRIPT_RENDER_CHUNK_MESSAGES; count++) {
+						const step = generator.next();
+						if (step.done === true) {
+							done = true;
+							open = null;
+							break;
+						}
+						open = step.value;
+					}
+					const current = open;
+					barrier = current ? container.children.find(child => current.has(child)) : undefined;
+					// An open block keeps every block after it live until later history
+					// closes it; past the limit, the settled ones behind it become rows.
+					if (current && container.children.length >= freezeAt) {
+						container.freezeSettledBehind(current, width);
+						freezeAt = container.children.length + HISTORICAL_OPEN_BLOCK_LIMIT;
+					} else if (container.children.length < HISTORICAL_OPEN_BLOCK_LIMIT) {
+						freezeAt = HISTORICAL_OPEN_BLOCK_LIMIT;
+					}
+				}
+				// Every block of this chunk waits behind an open one: hand the frame
+				// loop an empty page so the next step runs on a later turn.
+				pendingContainerId = undefined;
+				pending = { id: ++sequence, rows: [] };
+				return pending;
+			},
+			acknowledge: id => {
+				if (!pending || pending.id !== id) return;
+				if (pendingContainerId !== undefined) {
+					container.acknowledgeFinalizedBatch(pendingContainerId);
+					container.discardCommitted();
+					pendingContainerId = undefined;
+				}
+				pending = undefined;
+			},
+			dispose: () => {
+				if (disposed) return;
+				disposed = true;
+				steps?.return();
+				steps = undefined;
+				pending = undefined;
+				container.disposeChildren();
+				sessionFields.clear();
+				fields.clear();
+			},
+		};
+	}
+
+	#hasHistoricalPrefix(tail: SessionContext): boolean {
+		if (tail.messages.some(message => message.role === "compactionSummary")) return true;
+		return this.ctx.viewSession.sessionManager.getBranch?.().some(entry => entry.type === "reset_boundary") ?? false;
+	}
+
+	/** Recreate pre-compaction history when a synchronous tail rebuild clears scrollback. */
+	configureHistoricalReplay(tail: SessionContext): void {
+		this.#liveTailEpoch++;
+		if (isNativeRendering() || cfgDisplayCollapseCompacted.get(settings) || !this.#hasHistoricalPrefix(tail)) {
+			this.ctx.composer.setHistoricalReplay(undefined);
+			this.#historicalTailId = undefined;
+			this.#historicalTail = undefined;
+			this.#historyInterrupted = false;
+			return;
+		}
+		this.#historicalTailId = tail.messageEntryIds?.[0];
+		this.#historicalTail = tail;
+		this.#historyInterrupted = false;
+		const generation = this.#replayGeneration;
+		const createReplay = () => this.#createHistoricalReplay(tail, generation);
+		this.ctx.composer.setHistoricalReplay(createReplay(), createReplay);
+		this.ctx.ui.requestRender(true, { clearScrollback: true });
+	}
+
+	/**
+	 * A failed rebuild keeps the transcript it meant to replace: configure that
+	 * transcript's history replay again (the requests stopped it), so the next
+	 * redraw still writes the history before the tail. History a request
+	 * interrupted, this one or one it superseded, starts over after one
+	 * scrollback clear.
+	 */
+	#restoreHistoricalReplay(generation: number): void {
+		const tail = this.#historicalTail;
+		const restart = this.#historyInterrupted;
+		this.#historyInterrupted = false;
+		if (tail === undefined) return;
+		const createReplay = () => this.#createHistoricalReplay(tail, generation);
+		this.ctx.composer?.setHistoricalReplay?.(restart ? createReplay() : undefined, createReplay);
+		if (restart) this.ctx.ui.requestRender(true, { clearScrollback: true });
+	}
+
+	/**
+	 * Where the stored history before `tail` ends on `branch` (exclusive): the
+	 * boundary `#createHistoricalReplay` cuts the prefix at, the tail's first
+	 * entry, or the latest reset when the tail is empty.
+	 */
+	#storedHistoryEnd(tail: SessionContext, branch: readonly SessionEntry[]): number {
+		const firstTailId = tail.messageEntryIds?.[0];
+		if (firstTailId !== undefined) return branch.findIndex(entry => entry.id === firstTailId);
+		const resetAt = branch.findLastIndex(entry => entry.type === "reset_boundary");
+		return resetAt >= 0 ? resetAt : tail.messages.length === 0 ? branch.length : 0;
+	}
+
+	/** Whether an entry of the stored history the configured replay writes matches. */
+	#storedHistoryHas(match: (entry: SessionEntry) => boolean): boolean {
+		const tail = this.#historicalTail;
+		if (tail === undefined) return false;
+		const branch = this.ctx.viewSession.sessionManager.getBranch?.() ?? [];
+		const end = this.#storedHistoryEnd(tail, branch);
+		for (let index = 0; index < end; index++) if (match(branch[index]!)) return true;
+		return false;
+	}
+
+	/**
+	 * Whether the stored history the configured replay writes holds the assistant
+	 * reply sent at `timestamp`. The walk reads only `role` and `timestamp`,
+	 * which cold entries keep in memory.
+	 */
+	storedHistoryHoldsReply(timestamp: number): boolean {
+		return this.#storedHistoryHas(
+			entry =>
+				entry.type === "message" && entry.message.role === "assistant" && entry.message.timestamp === timestamp,
+		);
+	}
+
+	/**
+	 * Whether the stored history the configured replay writes holds a block the
+	 * transcript presenters draw and `ids` names (`TranscriptBlock.id`; any such
+	 * block when `undefined`). The journal holds three kinds: a tool call, found
+	 * by its result's `toolCallId`; a `!`/`$` run; and a custom message of a type
+	 * {@link addMessageToChat} wraps in a presented block
+	 * ({@link PRESENTED_CUSTOM_TYPES}), recorded as a `message` entry or, when
+	 * sent while idle, a `custom_message` entry. The last two are named by their
+	 * decimal timestamp. The walk reads only fields cold entries keep in memory
+	 * (`role`, `toolCallId`, `customType`, the message and entry timestamps), so
+	 * it reads no record back; a custom message not displayed still counts.
+	 */
+	storedHistoryHoldsPresentedBlock(ids?: ReadonlySet<string>): boolean {
+		const named = (timestamp: number) => ids === undefined || ids.has(String(timestamp));
+		return this.#storedHistoryHas(entry => {
+			if (entry.type === "custom_message") {
+				return PRESENTED_CUSTOM_TYPES.has(entry.customType) && named(new Date(entry.timestamp).getTime());
+			}
+			if (entry.type !== "message") return false;
+			const message = entry.message;
+			switch (message.role) {
+				case "toolResult":
+					return ids === undefined || ids.has(message.toolCallId);
+				case "custom":
+				case "hookMessage":
+					return PRESENTED_CUSTOM_TYPES.has(message.customType) && named(message.timestamp);
+				case "bashExecution":
+				case "pythonExecution":
+					return named(message.timestamp);
+				default:
+					return false;
+			}
+		});
+	}
+
+	/**
+	 * Where the turn of the earliest call before `tail`'s first entry whose
+	 * background job still runs starts (its prompt, the boundary the kept region
+	 * trims to; the call's own reply without one), or `undefined`. Outside the
+	 * native view only a `task` call parks for its job ({@link parksAsBackground}),
+	 * so the walk reads back the details of those results alone, and nothing
+	 * while no job runs.
+	 */
+	#earliestRunningJobTurnBehind(tail: SessionContext): string | undefined {
+		const session = this.ctx.viewSession;
+		const running = new Set((session.getAsyncJobSnapshot?.()?.running ?? []).map(job => job.id));
+		const framed = new Set((session.activeToolExecutionUpdates?.() ?? []).map(update => update.toolCallId));
+		if (running.size === 0 && framed.size === 0) return undefined;
+		const branch = session.sessionManager.getBranch?.() ?? [];
+		const end = this.#storedHistoryEnd(tail, branch);
+		let turnStartId: string | undefined;
+		let assistantId: string | undefined;
+		for (let index = 0; index < end; index++) {
+			const entry = branch[index]!;
+			if (isTurnStartEntry(entry) && (entry.type !== "custom_message" || isUserRequestEntry(entry))) {
+				turnStartId = entry.id;
+				assistantId = undefined;
+				continue;
+			}
+			if (entry.type !== "message") continue;
+			const message = entry.message;
+			if (message.role === "assistant") assistantId ??= entry.id;
+			if (message.role !== "toolResult" || message.toolName !== "task" || assistantId === undefined) continue;
+			if (!parksAsBackground(message.toolName, message.details)) continue;
+			const jobId = (message.details as { async?: { jobId?: string } } | undefined)?.async?.jobId;
+			if (framed.has(message.toolCallId) || (jobId !== undefined && running.has(jobId))) {
+				return turnStartId ?? assistantId;
+			}
+		}
+		return undefined;
+	}
+
+	/**
+	 * The transcript the live chat renders. With `showHistory` it is the tail
+	 * after the stored history the replay writes: from the latest compaction's
+	 * kept region, or from the earliest call behind it whose background job
+	 * still runs, so that card stays live and its job's later frames settle it
+	 * in place, as the release kept it parked; once the job has ended, the next
+	 * rebuild puts the call back behind the cut. Without, the collapsed or whole
+	 * transcript as `collapseCompacted` says.
+	 */
+	buildLiveTranscriptContext(
+		showHistory: boolean,
+		options: { collapseCompacted: boolean; keepInFlightToolCalls?: boolean },
+	): SessionContext {
+		const build = (liveFromEntryId?: string) =>
+			this.ctx.viewSession.buildTranscriptSessionContext({
+				collapseCompactedHistory: options.collapseCompacted || showHistory,
+				...(options.keepInFlightToolCalls !== undefined
+					? { keepInFlightToolCalls: options.keepInFlightToolCalls }
+					: {}),
+				...(showHistory
+					? {
+							includeTranscriptEntryIds: true,
+							keptCompactionDividers: true,
+							...(liveFromEntryId !== undefined ? { liveFromEntryId } : {}),
+						}
+					: {}),
+			});
+		const tail = build();
+		if (!showHistory) return tail;
+		const liveFrom = this.#earliestRunningJobTurnBehind(tail);
+		const live = liveFrom === undefined ? tail : build(liveFrom);
+		this.#noteStoredPromptReaction(live);
+		return live;
+	}
+
+	/**
+	 * A compaction that splits a turn can open the live tail with a reply whose
+	 * prompt is in the stored history. The whole transcript draws that reply's
+	 * reaction on the prompt: record the prompt's entry and the emoji, so the
+	 * history replay badges the prompt and the tail's reply drops the emoji. The
+	 * prompt is found walking back from the cut past blocks that take no
+	 * reaction, as {@link AssistantMessageComponent.reactionTargetIn} walks
+	 * components: a user bubble before any reply.
+	 */
+	#noteStoredPromptReaction(tail: SessionContext): void {
+		let reply: AssistantMessage | undefined;
+		for (const message of tail.messages) {
+			if (message.role === "assistant") reply = message;
+			else if (message.role === "user") {
+				if (!message.parentIrc && textContent(message.content)) return;
+				continue;
+			} else if (message.role !== "toolResult" || toolResultReplies(message.details).length === 0) continue;
+			break;
+		}
+		const opening = reply
+			? splitAssistantMessageToolTimeline(reply).beforeTools.content.find(
+					content => content.type === "text" && content.text.length > 0,
+				)
+			: undefined;
+		const emoji = opening?.type === "text" ? splitReaction(opening.text).emoji : undefined;
+		if (emoji === undefined) return;
+		const branch = this.ctx.viewSession.sessionManager.getBranch?.() ?? [];
+		for (let index = this.#storedHistoryEnd(tail, branch) - 1; index >= 0; index--) {
+			const entry = branch[index]!;
+			if (entry.type !== "message") continue;
+			const message = entry.message;
+			if (message.role === "assistant") return;
+			if (message.role === "user" && !message.parentIrc && textContent(message.content)) {
+				this.#storedPromptReactions.set(tail, { entryId: entry.id, emoji });
+				return;
+			}
+		}
+	}
+
+	/**
+	 * Drop the stored-history replay with the transcript it belongs to: a new
+	 * session or a context reset clears scrollback, and the redraw it requests
+	 * must not stream history from before it. The next rebuild configures a
+	 * replay again from the session as it then stands.
+	 */
+	clearHistoricalReplay(): void {
+		this.#replayGeneration++;
+		this.#liveTailEpoch++;
+		this.#historicalTailId = undefined;
+		this.#historicalTail = undefined;
+		this.#historyInterrupted = false;
+		this.ctx.composer.setHistoricalReplay(undefined);
+		// A replay building a replacement transcript stops writing, and the chat
+		// is the displayed container again, so the clear that follows empties
+		// what is on screen; the replay rolls nothing back when it settles.
+		const staging = this.#staging;
+		if (staging) {
+			this.#staging = undefined;
+			staging.cancelled = true;
+			this.ctx.chatContainer = staging.displayed;
+		}
+		// A replay still in flight belonged to the cleared transcript and no
+		// longer commits: nothing it would deliver is pending, so display
+		// messages reach the chat live again.
+		if (this.#replaysInFlight > 0) {
+			this.#chatRenderedBeforeReplay = true;
+			this.ctx.initialChatRendered = true;
 		}
 	}
 
 	*#renderSessionContextSteps(
 		sessionContext: SessionContext,
 		options: RenderSessionContextOptions = {},
-	): Generator<void, void, void> {
+	): Generator<ReadonlySet<Component> | null, void, void> {
 		// Preserved: message_start handler owns this lifecycle (see #783)
 		this.ctx.pendingTools.clear();
 		const activeToolExecutionUpdates = this.ctx.viewSession.activeToolExecutionUpdates?.() ?? [];
@@ -635,8 +1166,37 @@ export class UiHelpers {
 		// (not finalized) so replayed and live frames still route to the card;
 		// the ids are handed back to the controller after the loop (#10447).
 		const backgroundCallIds = new Set<string>();
+		// The blocks later messages can still change or remove; a historical
+		// replay retires only the blocks above the earliest of them. A pending
+		// usage row and a read result without a group append below every block,
+		// so they hold nothing back. The prompt a next reply may react to stays
+		// open until that reply joins, since its reaction badge lands on the prompt.
+		// Its lookup reads only the blocks added since the previous one: a long run
+		// of notices after a prompt would otherwise be walked once per message.
+		let reactionScan: { last: Component | undefined; target: Component | undefined } = {
+			last: undefined,
+			target: undefined,
+		};
+		const historicalOpenBlocks = (): ReadonlySet<Component> | null => {
+			const open = new Set<Component>(this.ctx.pendingTools.values());
+			for (const component of readToolCallAssistantComponents.values()) open.add(component);
+			if (readGroup) open.add(readGroup);
+			if (waitingPoll) open.add(waitingPoll);
+			if (todoSnapshot) open.add(todoSnapshot);
+			const children = this.ctx.chatContainer.children;
+			const seen = reactionScan.last === undefined ? -1 : children.lastIndexOf(reactionScan.last);
+			const added = seen < 0 ? children : children.slice(seen + 1);
+			const decided = added.some(child => child instanceof AssistantMessageComponent || isReactionTarget(child));
+			const target = seen < 0 || decided ? AssistantMessageComponent.reactionTargetIn(added) : reactionScan.target;
+			reactionScan = { last: children.at(-1), target };
+			if (target) open.add(target);
+			return open.size > 0 ? open : null;
+		};
 		const messages = sessionContext.messages;
 		const count = messages.length;
+		// A live tail a compaction split from its prompt: its first reply reacts to
+		// that prompt in the stored history, which draws the badge.
+		let storedPrompt = this.#storedPromptReactions.has(sessionContext) ? STORED_PROMPT : undefined;
 		for (let i = 0; i < count; i++) {
 			// Yield BEFORE each message (except the first) rather than after: the
 			// per-message body has several early `continue` paths (preserved live
@@ -645,7 +1205,10 @@ export class UiHelpers {
 			// such results, so an after-body yield never trips the chunk counter and
 			// the whole batch replays in one event-loop turn. Yielding at the top of
 			// the next iteration is reached no matter how the prior message exited.
-			if (i > 0) yield;
+			if (i > 0) {
+				if (options.historical) delete messages[i - 1];
+				yield options.historical ? historicalOpenBlocks() : null;
+			}
 			const message = messages[i]!;
 			if (message.role !== "toolResult") flushPendingUsage();
 			// Assistant messages need special handling for tool calls
@@ -654,6 +1217,10 @@ export class UiHelpers {
 				this.ctx.addMessageToChat(message, { reuseSettledComponent: options.reuseSettledComponents });
 				const lastChild = this.ctx.chatContainer.children[this.ctx.chatContainer.children.length - 1];
 				const assistantComponent = lastChild instanceof AssistantMessageComponent ? lastChild : undefined;
+				if (storedPrompt) {
+					assistantComponent?.pickReactionTarget([storedPrompt]);
+					storedPrompt = undefined;
+				}
 				if (assistantComponent) {
 					const usage = message.usage;
 					const explained = sessionContext.cacheMissExplainedAt?.[i] ?? false;
@@ -939,6 +1506,7 @@ export class UiHelpers {
 				this.ctx.addMessageToChat(message, { reuseSettledComponent: options.reuseSettledComponents });
 			}
 		}
+		if (options.historical && count > 0) delete messages[count - 1];
 		flushPendingUsage();
 
 		// The trailing read run has no following break to close it; seal so the
@@ -977,7 +1545,8 @@ export class UiHelpers {
 		// (resume, /restart, rebuild) would drop it. Re-show the newest one while the conversation
 		// has not moved since it was recorded and the view still stands at that point.
 		const sessionManager = this.ctx.viewSession.sessionManager;
-		const tip = this.ctx.viewSession.isStreaming ? undefined : sessionManager.getConversationTip();
+		const tip =
+			options.historical || this.ctx.viewSession.isStreaming ? undefined : sessionManager.getConversationTip();
 		if (tip) {
 			const [recap] = listSessionRecaps({ sessionIds: [sessionManager.getSessionId()], limit: 1 });
 			// `createdAt` has second precision; a recap lands at least a second after the turn it follows.
@@ -1036,6 +1605,7 @@ export class UiHelpers {
 	 */
 	truncateTranscriptFromMessage(message: AgentMessage): boolean {
 		if (!this.ctx.initialChatRendered || this.ctx.focusedAgentId || this.ctx.viewSession.isStreaming) return false;
+		if (this.ctx.composer?.hasPendingHistoricalReplay?.()) return false;
 		// In-flight blocks route future events into their components; a rewind
 		// with any of them live takes the full-replay path instead.
 		if (
@@ -1059,9 +1629,16 @@ export class UiHelpers {
 		// Ground truth for the surviving prefix. The cut message still present
 		// means the session was not actually rewound past it — bail before
 		// mutating anything.
-		const context = this.ctx.viewSession.buildTranscriptSessionContext({
-			collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
-		});
+		const collapseCompacted = cfgDisplayCollapseCompacted.get(settings);
+		const showHistory = !collapseCompacted && !isNativeRendering();
+		const context = this.buildLiveTranscriptContext(showHistory, { collapseCompacted });
+		if (
+			showHistory &&
+			this.#historicalTailId !== undefined &&
+			context.messageEntryIds?.[0] !== this.#historicalTailId
+		) {
+			return false;
+		}
 		for (const remaining of context.messages) {
 			if (remaining === message) return false;
 		}
@@ -1101,12 +1678,61 @@ export class UiHelpers {
 	}
 
 	/**
+	 * Render the stored historical prefix on demand, followed by the live tail.
+	 * The prefix ends where the mounted tail starts, the tail the chat was built
+	 * from: a cut computed now could differ (a background job that has ended
+	 * since keeps its turn in the mounted tail until the next rebuild).
+	 */
+	async renderCompleteTranscript(width: number): Promise<readonly string[]> {
+		if (cfgDisplayCollapseCompacted.get(settings) || isNativeRendering()) return this.ctx.chatContainer.render(width);
+		const session = this.ctx.viewSession;
+		if (session.sessionManager.isHistoryLoaded?.() === false) await session.sessionManager.loadHistory?.();
+		const tail = this.#historicalTail;
+		if (tail === undefined || !this.#hasHistoricalPrefix(tail)) return this.ctx.chatContainer.render(width);
+		const generation = this.#replayGeneration;
+		const epoch = this.#liveTailEpoch;
+		let failure: unknown;
+		const replay = this.#createHistoricalReplay(tail, generation, error => {
+			failure = error ?? new Error("History replay failed");
+		});
+		const rows: string[] = [];
+		try {
+			for (;;) {
+				if (this.ctx.viewSession !== session) {
+					throw new Error("The session changed while rendering the transcript");
+				}
+				if (generation !== this.#replayGeneration || epoch !== this.#liveTailEpoch) {
+					throw new Error("The transcript changed while rendering; run the command again");
+				}
+				const batch = replay.peek(width);
+				if (batch === null) {
+					if (failure !== undefined) throw failure;
+					break;
+				}
+				if (batch === undefined) {
+					await waitForImmediate();
+					continue;
+				}
+				rows.push(...batch.rows);
+				replay.acknowledge(batch.id);
+			}
+			return [...rows, ...this.ctx.chatContainer.render(width)];
+		} finally {
+			replay.dispose();
+		}
+	}
+
+	/**
 	 * Rebuild the transcript from the view session. Calls run one at a time; a call
 	 * superseded by a newer one before or during its replay rolls back without
 	 * committing or clearing terminal history, so only the latest request paints.
 	 */
 	renderInitialMessages(options: RenderInitialMessagesOptions = {}): Promise<void> {
 		const generation = ++this.#replayGeneration;
+		// A history replay still writing is interrupted; the newest request
+		// inherits that, also from requests it supersedes.
+		if (this.ctx.composer?.hasPendingHistoricalReplay?.() === true) this.#historyInterrupted = true;
+		this.ctx.composer?.setHistoricalReplay?.(undefined);
 		// Close the display gate at request time, not when the queued replay starts:
 		// a display message persisted in between must reach the chat only through
 		// the replay, never also live (issue #1955).
@@ -1116,8 +1742,12 @@ export class UiHelpers {
 			.then(() => this.#renderInitialMessages(options, generation))
 			.catch((error: unknown) => {
 				// A replay that throws before its rollback (building the transcript context)
-				// must not leave live display closed until some later replay.
-				if (generation === this.#replayGeneration) this.ctx.initialChatRendered = this.#chatRenderedBeforeReplay;
+				// must not leave live display closed until some later replay, nor the kept
+				// transcript without its history.
+				if (generation === this.#replayGeneration) {
+					this.ctx.initialChatRendered = this.#chatRenderedBeforeReplay;
+					this.#restoreHistoricalReplay(generation);
+				}
 				throw error;
 			})
 			.finally(() => {
@@ -1148,11 +1778,17 @@ export class UiHelpers {
 			await this.ctx.viewSession.sessionManager.loadHistory?.();
 			if (generation !== this.#replayGeneration) return;
 		}
-		// Collapsed replay keeps in-flight calls so pending tools remain routable during mid-turn rebuilds.
-		let context = this.ctx.viewSession.buildTranscriptSessionContext({
-			collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
-			keepInFlightToolCalls: this.ctx.viewSession.isStreaming,
-		});
+		let showHistory = false;
+		const buildReplayContext = () => {
+			const collapseCompacted = cfgDisplayCollapseCompacted.get(settings);
+			showHistory = !collapseCompacted && !isNativeRendering() && !options.forceFullHistory;
+			return this.buildLiveTranscriptContext(showHistory, {
+				collapseCompacted,
+				keepInFlightToolCalls: this.ctx.viewSession.isStreaming,
+			});
+		};
+		let contextRendererSetVersion = this.#textRendererSetVersion;
+		let context = buildReplayContext();
 		let replayEntryCount = this.ctx.viewSession.sessionManager.getEntries().length;
 
 		// Build against a detached container. Incremental construction still yields
@@ -1168,9 +1804,12 @@ export class UiHelpers {
 		const previousPendingPythonComponents = this.ctx.pendingPythonComponents;
 		const previousLastAssistantUsage = this.ctx.lastAssistantUsage;
 		const previousServedModelTracker = this.ctx.servedModelTracker;
+		const staging = { displayed: visibleChatContainer, cancelled: false };
 		const renderOptions = {
 			updateFooter: true,
+			cancelled: () => staging.cancelled,
 		};
+		let swapped = false;
 		let committed = false;
 		let replayAttempts = 0;
 		try {
@@ -1182,6 +1821,8 @@ export class UiHelpers {
 			if (generation !== this.#replayGeneration) return;
 
 			this.ctx.chatContainer = stagedChatContainer;
+			this.#staging = staging;
+			swapped = true;
 			this.ctx.transcriptMessageComponents = new WeakMap<AgentMessage, Component>();
 			this.ctx.pendingTools = new Map<string, ToolExecutionHandle>();
 			// Drops deferred bash/python blocks with the old transcript, then repaints
@@ -1192,7 +1833,7 @@ export class UiHelpers {
 			this.ctx.pendingBashComponents = [];
 			this.ctx.pendingPythonComponents = [];
 			while (true) {
-				const passRendererSetVersion = this.#textRendererSetVersion;
+				const passRendererSetVersion = contextRendererSetVersion;
 				if (this.ctx.viewSession.isStreaming) {
 					// Live events mutate the same component maps; keep their replay atomic so
 					// a delta cannot land halfway through rebuilding its pending tool block.
@@ -1221,10 +1862,8 @@ export class UiHelpers {
 				// changed, while the transcript replay yielded. The display callback stayed gated by
 				// initialChatRendered; discard the stale partial tree and replay the current session
 				// once more instead of letting a reentrant synchronous rebuild interleave.
-				context = this.ctx.viewSession.buildTranscriptSessionContext({
-					collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
-					keepInFlightToolCalls: this.ctx.viewSession.isStreaming,
-				});
+				contextRendererSetVersion = this.#textRendererSetVersion;
+				context = buildReplayContext();
 				replayEntryCount = this.ctx.viewSession.sessionManager.getEntries().length;
 				await refreshAssistantMessageLinkTargets(
 					this.ctx,
@@ -1273,25 +1912,41 @@ export class UiHelpers {
 			// text renderer set; retire them as the direct renderer-change rebuild does.
 			const staleRendererRows = this.#textRendererSetChangedDuringReplay && this.#chatRenderedBeforeReplay;
 			this.#textRendererSetChangedDuringReplay = false;
-			if (options.clearTerminalHistory || staleRendererRows) {
+			const replayHistory = showHistory && this.#hasHistoricalPrefix(context);
+			this.#historicalTailId = replayHistory ? context.messageEntryIds?.[0] : undefined;
+			this.#historicalTail = replayHistory ? context : undefined;
+			// The committed transcript replaces whatever history the requests interrupted.
+			this.#historyInterrupted = false;
+			if (replayHistory) {
+				const createReplay = () => this.#createHistoricalReplay(context, generation);
+				this.ctx.composer.setHistoricalReplay(createReplay(), createReplay);
+			}
+			if (options.clearTerminalHistory || staleRendererRows || replayHistory) {
 				this.ctx.ui.requestRender(true, { clearScrollback: true });
 			} else {
 				this.ctx.ui.requestRender();
 			}
 		} finally {
+			if (this.#staging === staging) this.#staging = undefined;
 			if (!committed) {
-				this.ctx.chatContainer = visibleChatContainer;
-				this.ctx.transcriptMessageComponents = previousTranscriptMessageComponents;
-				this.ctx.pendingTools = previousPendingTools;
-				this.ctx.pendingBashComponents = previousPendingBashComponents;
-				this.ctx.pendingPythonComponents = previousPendingPythonComponents;
-				this.ctx.lastAssistantUsage = previousLastAssistantUsage;
-				this.ctx.servedModelTracker = previousServedModelTracker;
+				// Roll back what the staging replaced, unless a transcript clear
+				// cancelled it: that clear owns the chat and its maps from then on.
+				if (swapped && !staging.cancelled) {
+					this.ctx.chatContainer = visibleChatContainer;
+					this.ctx.transcriptMessageComponents = previousTranscriptMessageComponents;
+					this.ctx.pendingTools = previousPendingTools;
+					this.ctx.pendingBashComponents = previousPendingBashComponents;
+					this.ctx.pendingPythonComponents = previousPendingPythonComponents;
+					this.ctx.lastAssistantUsage = previousLastAssistantUsage;
+					this.ctx.servedModelTracker = previousServedModelTracker;
+				}
 				stagedChatContainer.disposeChildren();
 			}
-			// A superseded replay leaves the gate closed for the newer one still queued.
+			// Only the replay that still owns the current generation sets the gate:
+			// one superseded by a newer request leaves it closed for that request,
+			// and one cancelled with its transcript leaves it as the cancel set it.
 			if (committed) this.#chatRenderedBeforeReplay = true;
-			this.ctx.initialChatRendered = generation === this.#replayGeneration && this.#chatRenderedBeforeReplay;
+			if (generation === this.#replayGeneration) this.ctx.initialChatRendered = this.#chatRenderedBeforeReplay;
 		}
 	}
 

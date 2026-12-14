@@ -491,24 +491,28 @@ export class AssistantMessageComponent extends Container {
 	}
 
 	/**
-	 * Choose the block this reply reacts to from the transcript it is about to
-	 * join: the nearest preceding reaction-capable block (the user's bubble),
-	 * looking past turn attachments such as file mentions or injected notices
-	 * but never past an earlier reply — a continuation after tool calls has
-	 * nothing to react to. Call before adding this component. An
+	 * The block a reply joining `transcript` reacts to: the nearest preceding
+	 * reaction-capable block (the user's bubble), looking past turn attachments
+	 * such as file mentions or injected notices but never past an earlier reply
+	 * — a continuation after tool calls has nothing to react to.
+	 */
+	static reactionTargetIn(transcript: readonly Component[]): (Component & ReactionTarget) | undefined {
+		for (let index = transcript.length - 1; index >= 0; index--) {
+			const block = transcript[index]!;
+			if (isReactionTarget(block)) return block;
+			if (block instanceof AssistantMessageComponent) return undefined;
+		}
+		return undefined;
+	}
+
+	/**
+	 * Choose the block this reply reacts to ({@link reactionTargetIn}) from the
+	 * transcript it is about to join. Call before adding this component. An
 	 * already-resolved reaction is re-applied, and a message rendered verbatim
 	 * for lack of a target is re-rendered with its reaction stripped.
 	 */
 	pickReactionTarget(transcript: readonly Component[]): void {
-		this.#reactionTarget = undefined;
-		for (let index = transcript.length - 1; index >= 0; index--) {
-			const block = transcript[index]!;
-			if (isReactionTarget(block)) {
-				this.#reactionTarget = block;
-				break;
-			}
-			if (block instanceof AssistantMessageComponent) break;
-		}
+		this.#reactionTarget = AssistantMessageComponent.reactionTargetIn(transcript);
 		if (this.#reaction !== undefined) this.#reactionTarget?.setReaction(this.#reaction);
 		if (this.#lastMessage && this.#openingText(this.#lastMessage)?.split.emoji !== undefined) {
 			this.updateContent(this.#lastMessage, { transient: this.#lastUpdateTransient });

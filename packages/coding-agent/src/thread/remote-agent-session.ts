@@ -702,6 +702,9 @@ export class RemoteAgentSession implements AgentViewSession {
 		return buildSessionContext(this.#entries, this.#entryIndex.leafId(), this.#entryIndex.entriesById(), {
 			transcript: true,
 			collapseCompactedHistory: options?.collapseCompactedHistory,
+			includeTranscriptEntryIds: options?.includeTranscriptEntryIds,
+			keptCompactionDividers: options?.keptCompactionDividers,
+			liveFromEntryId: options?.liveFromEntryId,
 			inFlightToolCallIds: keepLive ? this.#runToolCallIds : undefined,
 			resolveFrameData: data => lazyImageDataSync(blobs(), data),
 		});
@@ -1127,7 +1130,8 @@ export class RemoteAgentSession implements AgentViewSession {
 	applyEvent(event: AgentSessionEvent): void {
 		if (this.#closed !== undefined) return;
 		this.#trackEvent(event);
-		for (const listener of [...this.#listeners]) {
+		// Snapshot the subscribers so callbacks can add or remove listeners during dispatch.
+		for (const listener of Array.from(this.#listeners)) {
 			try {
 				listener(event);
 			} catch (error) {
@@ -1142,7 +1146,8 @@ export class RemoteAgentSession implements AgentViewSession {
 	/** Bridge only: report a run-state transition to run-state subscribers. */
 	applyRunState(state: SessionRunState): void {
 		if (this.#closed !== undefined) return;
-		for (const listener of [...this.#runStateListeners]) {
+		// Match event delivery: mutations during a callback affect the next dispatch.
+		for (const listener of Array.from(this.#runStateListeners)) {
 			try {
 				listener(state);
 			} catch (error) {
