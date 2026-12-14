@@ -1732,6 +1732,9 @@ export class ModelRegistry {
 	 * credential in; those load only through their model manager.
 	 */
 	#resolveStartupModelCacheProviderId(providerId: string): string {
+		// An extension that lists the provider itself reads the row its runtime model manager writes.
+		const runtimeCacheProviderId = this.#runtimeModelManagers.get(providerId)?.options.cacheProviderId;
+		if (runtimeCacheProviderId) return runtimeCacheProviderId;
 		const baseUrl =
 			this.#runtimeProviderOverrides.get(providerId)?.baseUrl ??
 			this.#providerOverrides.get(providerId)?.baseUrl ??
@@ -4490,6 +4493,11 @@ export class ModelRegistry {
 				providerId: providerName as Parameters<typeof createModelManager>[0]["providerId"],
 				staticModels: [],
 				cacheDbPath: this.#cacheDbPath,
+				// A built-in provider's extension list has a row of its own, apart from the vendor catalog's
+				// (`#resolveStartupModelCacheProviderId` reads it back while the extension is registered).
+				...(STARTUP_MODEL_CACHE_PROVIDER_IDS.includes(providerName) && {
+					cacheProviderId: `${providerName}:runtime-v1:${Bun.hash(providerBaseUrl.trim().replace(/\/+$/, "")).toString(36)}`,
+				}),
 				cacheTtlMs: 24 * 60 * 60 * 1000,
 				dynamicModelsAuthoritative: true,
 				fetchDynamicModels: async () => {

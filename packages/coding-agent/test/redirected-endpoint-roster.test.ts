@@ -1052,5 +1052,40 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(providerRows(registry, "anthropic")).toEqual([RUNTIME_MODEL]);
 			expect(registry.getProviderDiscoveryState("anthropic")?.models).toEqual([RUNTIME_MODEL]);
 		});
+
+		test("the extension's list is cached under its own name: a restart with the extension reads it, one without does not", async () => {
+			const registry = newRegistry(offline);
+			registry.registerProvider("anthropic", runtimeProvider(), "ext://roster-test");
+			await registry.refreshProvider("anthropic", "online");
+			const restarted = newRegistry(offline);
+			restarted.registerProvider("anthropic", runtimeProvider(), "ext://roster-test");
+			expect(restarted.find("anthropic", RUNTIME_MODEL)?.baseUrl).toBe(RUNTIME);
+			// The vendor's own catalog never holds the extension's list.
+			expect(newRegistry(offline).find("anthropic", RUNTIME_MODEL)).toBeUndefined();
+		});
+
+		test("the extension's discovery still running when it unregisters leaves the vendor's catalog alone", async () => {
+			writeRawModelsJson({ anthropic: { ...credentials } });
+			const started = Promise.withResolvers<void>();
+			const held = Promise.withResolvers<void>();
+			const registry = newRegistry(offline);
+			registry.registerProvider(
+				"anthropic",
+				runtimeProvider(async () => {
+					started.resolve();
+					await held.promise;
+					return [{ ...runtimeRow }];
+				}),
+				"ext://roster-test",
+			);
+			const runtimePass = registry.refreshProvider("anthropic", "online");
+			await started.promise;
+			registry.unregisterProvider("anthropic");
+			held.resolve();
+			await runtimePass;
+			const rows = providerRows(registry, "anthropic");
+			expect(rows).not.toContain(RUNTIME_MODEL);
+			expect(rows).toContain("claude-opus-4-5");
+		});
 	});
 });
