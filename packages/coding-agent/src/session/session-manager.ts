@@ -11427,14 +11427,22 @@ export class SessionManager {
 	 * assistant turn keeps its billed usage: session totals and `omp stats`
 	 * count every entry. Its line on disk is the one written when it was
 	 * appended, so the marker also records the turn's `errorMessage`: a retry
-	 * cap sets it on the in-memory message after that append.
+	 * cap sets it on the in-memory message after that append. A caller that
+	 * keeps every part of the turn off the branch (a refused reply's text)
+	 * passes `recordErrorMessage: false`.
 	 */
-	async discardEntryDurably(entryId: string, rowsAfter: readonly SessionEntry[] = []): Promise<void> {
+	async discardEntryDurably(
+		entryId: string,
+		rowsAfter: readonly SessionEntry[] = [],
+		options: { recordErrorMessage?: boolean } = {},
+	): Promise<void> {
 		const entry = this.#index.get(entryId);
 		if (!entry) return;
 		const children = this.#index.childrenOf(entryId);
 		const errorMessage =
-			entry.type === "message" && entry.message.role === "assistant" ? entry.message.errorMessage : undefined;
+			options.recordErrorMessage !== false && entry.type === "message" && entry.message.role === "assistant"
+				? entry.message.errorMessage
+				: undefined;
 		this.branchWithSummary(entry.parentId, "", {
 			kind: DISCARDED_ENTRY_BRANCH_MARKER,
 			discardedEntryId: entryId,

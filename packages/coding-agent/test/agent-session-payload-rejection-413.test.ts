@@ -752,6 +752,29 @@ describe("AgentSession payload-rejection 413 handling", () => {
 		expect(lastActiveMessage?.role === "assistant" && lastActiveMessage.stopReason === "error").toBe(false);
 	});
 
+	it("keeps the blocked payload 413 on the stored branch when a configured method reclaims nothing", async () => {
+		// The recovery compaction moves the stored branch past the written 413 and frees nothing; the dead end then
+		// writes the 413 again where the branch now ends, so the session file shows why the run stopped.
+		await createSession(null, undefined, { extraSettings: { "compaction.methodOrder": ["shake"] } });
+		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
+		vi.spyOn(session.agent, "continue").mockResolvedValue();
+
+		const assistantMsg = payloadRejectionAssistant();
+		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
+		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
+		await session.waitForIdle();
+
+		const blockedOnBranch = session.sessionManager
+			.getBranchView()
+			.filter(
+				entry =>
+					entry.type === "message" &&
+					entry.message.role === "assistant" &&
+					entry.message.errorMessage === assistantMsg.errorMessage,
+			);
+		expect(blockedOnBranch).toHaveLength(1);
+	});
+
 	it("reports a usage-backed payload-shaped dead end as a token-context problem", async () => {
 		await createSession(200_000, undefined, { extraSettings: { "compaction.enabled": false } });
 		const checkSpy = vi.spyOn(SessionMaintenance.prototype, "checkCompaction");

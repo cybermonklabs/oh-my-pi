@@ -326,6 +326,22 @@ function isOfficialOpenAIEndpoint(provider: string, baseUrl: string): boolean {
 	return isOpenAIVendorUrl(baseUrl);
 }
 
+/** Hostname of `baseUrl` without a trailing root dot, and whether it is HTTPS; `undefined` when it does not parse. */
+function parseHost(baseUrl: string | undefined): { hostname: string; https: boolean } | undefined {
+	if (!baseUrl) return undefined;
+	try {
+		const url = new URL(baseUrl);
+		return { hostname: url.hostname.replace(/\.$/, ""), https: url.protocol === "https:" };
+	} catch {
+		return undefined;
+	}
+}
+
+/** Azure's own domain. A resource name under it can carry another host class's URL marker (`copilot-api.`, `dashscope`). */
+function isAzureHostname(hostname: string | undefined): boolean {
+	return hostname === "azure.com" || hostname?.endsWith(".azure.com") === true;
+}
+
 /**
  * Kimi's tool-turn placeholders — `"."` content and `"."` `reasoning_content`
  * on a tool-call turn that has neither — were added for Kimi on OpenRouter and
@@ -342,18 +358,14 @@ function isOfficialOpenAIEndpoint(provider: string, baseUrl: string): boolean {
  * bake differently on its first and second run.
  */
 function kimiTakesToolTurnPlaceholders(baseUrl: string, axes: ResolvedAxes): boolean {
+	const parsed = parseHost(baseUrl);
+	if (isAzureHostname(parsed?.hostname)) return false;
 	for (const host in KNOWN_HOSTS) {
 		if (host !== "azureOpenAI" && hostMatchesUrl(baseUrl, host as KnownHost)) return true;
 	}
 	// The rule compiler validates `endpoint-hosts` as an array of strings.
 	const declared = axes.catalog.endpointHosts as readonly string[] | undefined;
-	if (!declared) return false;
-	try {
-		const url = new URL(baseUrl);
-		return url.protocol === "https:" && declared.includes(url.hostname);
-	} catch {
-		return false;
-	}
+	return parsed?.https === true && declared?.includes(parsed.hostname) === true;
 }
 
 interface OpenAIDetection {
@@ -543,7 +555,8 @@ function detectOpenAICompat(
 					? "qwen-chat-template"
 					: isQwen && (isFireworks || hostMatchesUrl(baseUrl, "venice"))
 						? "openai"
-						: hostMatchesUrl(baseUrl, "alibabaDashscope") || isQwen
+						: (hostMatchesUrl(baseUrl, "alibabaDashscope") && !isAzureHostname(parseHost(baseUrl)?.hostname)) ||
+							  isQwen
 							? "qwen"
 							: "openai";
 
@@ -585,7 +598,7 @@ function detectOpenAICompat(
 			d.isXiaomiMimo ||
 			(d.isOpenRouter && reasoningCapable),
 		requiresReasoningContentForAllAssistantTurns:
-			((isDeepseekFamily && reasoningCapable) || d.isXiaomiMimo) && !d.isOpenRouter,
+			!facts.is("kimi") && ((isDeepseekFamily && reasoningCapable) || d.isXiaomiMimo) && !d.isOpenRouter,
 		allowsSyntheticReasoningContentForToolCalls:
 			facts.is("kimi") || ((!isDeepseekFamily || !reasoningCapable) && !d.isXiaomiMimo),
 		// Keep the typed sparse override key present for DeepSeek proxy replay.
@@ -761,7 +774,6 @@ function resolveOpenAIResponsesPolicy(
 		hasLocalLoopbackBaseUrl(baseUrl);
 	const isAnthropicModel = facts.is("anthropic");
 	const isDeepseekFamily = facts.is("deepseek");
-	const isKimiPlaceholderHost = facts.is("kimi") && kimiTakesToolTurnPlaceholders(spec.baseUrl, axes);
 
 	const compat: ResolvedOpenAIResponsesCompat = {
 		supportsDeveloperRole: isAzure || isOpenAIUrl || hostMatchesUrl(baseUrl, "githubCopilot"),
@@ -824,7 +836,7 @@ function resolveOpenAIResponsesPolicy(
 		requiresMistralToolIds: false,
 		requiresToolResultName: false,
 		requiresAssistantAfterToolResult: false,
-		requiresAssistantContentForToolCalls: isKimiPlaceholderHost,
+		requiresAssistantContentForToolCalls: facts.is("kimi"),
 		openRouterRouting: undefined,
 		vercelGatewayRouting: undefined,
 		isOpenRouterHost: isOpenRouter,

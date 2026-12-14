@@ -1738,6 +1738,14 @@ export class TurnRecovery {
 	}
 
 	/**
+	 * Each failed reply a walk wrote and then dropped ({@link continueOnNextRoute}), with the failure text it wrote. The
+	 * reply is off the branch, where the already-persisted check does not look, and a stop or a failed continuation
+	 * would write it again. Only the walk records here: another path that moves the branch past a written turn and then
+	 * writes it again on purpose (a recovery compaction that freed nothing, before its dead end) still writes it.
+	 */
+	readonly #walkDroppedTurns = new WeakMap<AssistantMessage, string | undefined>();
+
+	/**
 	 * Durably record a terminal empty error turn (`stopReason: "error"` with no
 	 * substantive content) that `#persistSessionMessageIfMissing` skipped, so the
 	 * session JSONL keeps a record of why the run stopped instead of ending at the
@@ -1750,6 +1758,9 @@ export class TurnRecovery {
 	async #persistTerminalEmptyErrorTurn(message: AssistantMessage): Promise<void> {
 		await this.#host.waitForSessionMessagePersistence(message);
 		if (!isEmptyErrorTurn(message)) return;
+		if (this.#walkDroppedTurns.has(message) && this.#walkDroppedTurns.get(message) === message.errorMessage) {
+			return;
+		}
 		if (this.#host.sessionMessageAlreadyPersisted(message)) return;
 		this.#host.appendSessionMessage(message);
 	}
@@ -3088,8 +3099,11 @@ export class TurnRecovery {
 	 * (`cyber_policy`) or the hold then held its call, while the hold closes the route serving it; or the
 	 * process's guard held its call because the route cools (`model-cooldown-guard.ts`). The refusal
 	 * already cooled every OpenAI route ({@link recordCyberPolicyRefusal}), a held call's route already
-	 * cools, and no same-model retry applies to either. The failed reply and the synthetic result of each
-	 * tool call in it leave the context and the stored branch ({@link #dropRefusedTurn}), and the turn goes
+	 * cools, and no same-model retry applies to either. The failed reply goes into the session file, as every failed
+	 * reply the retry path drops does: a hold can end a call whose own requests went out (a provider's resend reads the
+	 * guard too, and a sibling session may cool the route meanwhile), and those requests and their time belong on the
+	 * record. Then the reply and the synthetic result of each tool call in it leave the context and the stored branch
+	 * ({@link #dropRefusedTurn}), and the turn goes
 	 * on in a new run of the retry saga: that run's route hook chooses the next model of the requested
 	 * model's chain that is not cooling, waits for the soonest within `retry.maxDelayMs`, or ends the turn
 	 * with the retryable `model_cooldown` stop past it. False, and the turn ends on the error as before,
@@ -3135,7 +3149,21 @@ export class TurnRecovery {
 			return this.#endCancelledRetry(message, this.#retryCancelStopsTurn);
 		}
 		this.#lastFailureReason = `Request failed: ${message.errorMessage ?? "provider returned an error without details"}`;
-		await this.#dropRefusedTurn(message);
+		try {
+			await this.persistTerminalEmptyErrorTurn(message);
+			await this.#dropRefusedTurn(message);
+			this.#walkDroppedTurns.set(message, message.errorMessage);
+		} catch (error) {
+			// A write that throws (a full disk, an unwritable transcript) leaves open the saga #beginRetryAttempt began,
+			// and nothing else would close it: the prompt would wait for its retry for good.
+			if (this.#retryResolve) {
+				await this.#closeRetrySaga(
+					{ success: false, attempt: this.#retryAttempt, finalError: message.errorMessage },
+					{},
+				);
+			}
+			throw error;
+		}
 		this.#scheduleRetryContinue(message, generation, retryAbortController);
 		return true;
 	}
@@ -3277,7 +3305,10 @@ export class TurnRecovery {
 		const kept = branch
 			.slice(branch.findIndex(entry => entry.id === droppedEntryId) + 1)
 			.filter(entry => entry.type !== "message" || !isRefusedCallResult(entry.message));
-		if (kept.length > 0) this.#host.sessionManager.appendEntryCopies(kept);
+		// The marker moves the branch past the reply on disk, so a reload neither ends on the reply nor loses the rows
+		// after it, which follow the marker as copies. It leaves out the reply's error text, which the stored entry
+		// keeps: no part of the reply stays on the branch.
+		await this.#host.sessionManager.discardEntryDurably(droppedEntryId, kept, { recordErrorMessage: false });
 	}
 
 	/**
