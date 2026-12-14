@@ -417,6 +417,31 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(offered(registry, "anthropic")).toContain("claude-opus-4-5");
 		});
 
+		test("a discovery still in flight when the runtime endpoint is unregistered does not land its list", async () => {
+			writeRawModelsJson({ anthropic: { ...credentials } });
+			const started = Promise.withResolvers<void>();
+			const held = Promise.withResolvers<void>();
+			const registry = newRegistry(
+				routes({
+					"https://catalog.stencil.so/models.json.zstd": {},
+					[`${GATEWAY}*`]: async () => {
+						started.resolve();
+						await held.promise;
+						return { data: [{ id: "claude-old-endpoint-4172" }] };
+					},
+				}),
+			);
+			registry.registerProvider("anthropic", { baseUrl: GATEWAY });
+			const inFlight = registry.refreshProvider("anthropic", "online");
+			await started.promise;
+			// Back at the vendor's endpoint: the gateway's answer is not the vendor's roster.
+			registry.unregisterProvider("anthropic");
+			held.resolve();
+			await inFlight;
+			expect(offered(registry, "anthropic")).not.toContain("claude-old-endpoint-4172");
+			expect(offered(registry, "anthropic")).toContain("claude-opus-4-5");
+		});
+
 		test("an answer that waits for another provider's discovery lands nothing once its endpoint changed", async () => {
 			writeRawModelsJson({
 				anthropic: { baseUrl: GATEWAY, ...credentials },
