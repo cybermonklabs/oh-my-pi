@@ -1,4 +1,4 @@
-import type { AuthStorage, OAuthAccess } from "@oh-my-pi/pi-ai";
+import type { ApiKeyResolver, AuthStorage, OAuthAccess } from "@oh-my-pi/pi-ai";
 import { $env } from "@oh-my-pi/pi-utils";
 
 export const PERPLEXITY_CHAT_BASE_URL = "https://api.perplexity.ai";
@@ -8,6 +8,7 @@ export const OAUTH_EXPIRY_BUFFER_MS = 5 * 60 * 1000;
 export interface ApiConfig {
 	type: "api_key";
 	apiKey: string;
+	resolver?: ApiKeyResolver;
 	useResponses: boolean;
 }
 
@@ -48,8 +49,14 @@ async function getApiConfig(
 	// which rejects it with 401 and masks the real (transport) failure — see #5315.
 	// Skip the direct config in that case; the OAuth ask-endpoint method covers it.
 	if (authStorage.keys.source("perplexity")?.kind === "oauth") return undefined;
-	const apiKey = await authStorage.keys.get("perplexity", sessionId, options);
-	return apiKey ? { type: "api_key", apiKey, useResponses: $env.PI_PERPLEXITY_RESPONSES === "1" } : undefined;
+	const resolved = await authStorage.keys.getWithCredential("perplexity", sessionId, options);
+	if (!resolved?.apiKey) return undefined;
+	return {
+		type: "api_key",
+		apiKey: resolved.apiKey,
+		resolver: resolved.rereadable ? authStorage.keys.resolver("perplexity", { sessionId }) : undefined,
+		useResponses: $env.PI_PERPLEXITY_RESPONSES === "1",
+	};
 }
 
 /**

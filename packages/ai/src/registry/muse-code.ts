@@ -18,6 +18,12 @@ export const museCodeTransport: ProviderTransport = {
 	prepareModelDiscovery: config => {
 		if (!config.apiKey) return { ...config, authenticated: false };
 		const { apiKey } = parseMuseCodeCredential(config.apiKey);
-		return { ...config, apiKey, authenticated: true };
+		const reread = config.rereadApiKey;
+		return {
+			...config,
+			apiKey,
+			...(reread && { rereadApiKey: async () => parseMuseCodeCredential(await reread()).apiKey }),
+			authenticated: true,
+		};
 	},
 };

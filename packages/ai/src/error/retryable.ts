@@ -3,11 +3,13 @@ import { getHeadersFromError, getShouldRetryFromHeaders } from "../utils/retry-a
 import {
 	ALIYUN_MM_GATEWAY_PATTERN,
 	CODEX_HTTP_BODY_READ_ERROR_PATTERN,
+	classify,
+	Flag,
+	is,
 	isCyberPolicyRefusal,
 	isRetryableStreamEnvelopeError,
 	isTransientStreamDropError,
 	isTransientStreamParseError,
-	isUsageLimit,
 	status,
 	TRANSIENT_TRANSPORT_PATTERN,
 } from "./flags";
@@ -49,11 +51,16 @@ function isTransientTransportMessage(message: string): boolean {
  * `false` must not be replayed by provider retry loops.
  * A `cyber_policy` refusal is never retryable, whatever a header says: it judges the request's
  * content, and each copy sent adds a refusal to the organization's record.
+ *
+ * A failure to prepare the call's credential ({@link Flag.CredentialPreparation})
+ * is never retried here, whatever its status or text: the next send needs the
+ * same credential.
  */
 export function isProviderRetryableError(error: unknown): boolean {
 	if (!(error instanceof Error)) return false;
 	if (isCyberPolicyRefusal(error)) return false;
-	if (isUsageLimit(error)) return false;
+	const id = classify(error);
+	if (is(id, Flag.CredentialPreparation) || is(id, Flag.UsageLimit)) return false;
 	const verdict = getShouldRetryFromHeaders(getHeadersFromError(error));
 	if (verdict !== undefined) return verdict;
 	const httpStatus = status(error);

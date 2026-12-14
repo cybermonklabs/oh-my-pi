@@ -1,5 +1,6 @@
 import type { Model } from "@oh-my-pi/pi-ai";
 import { resolveOpenAIVendorBaseUrl } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
+import { type CredentialPatch, isCredentialFailure } from "@oh-my-pi/pi-utils";
 import type { ProviderFileClient, ProviderFileHandle, ProviderFileUploadRequest } from "./provider-file-types";
 import type { FetchImpl } from "./uploader-runtime";
 
@@ -59,6 +60,10 @@ function fileName(request: ProviderFileUploadRequest): string {
 	return preferred && preferred !== "." && preferred !== ".." ? preferred : "image";
 }
 
+export function openAIFileCredential(credential: string): CredentialPatch {
+	return { headers: { set: { Authorization: `Bearer ${credential}` } } };
+}
+
 /**
  * Create an OpenAI Files API client for an official OpenAI Responses model.
  *
@@ -78,6 +83,7 @@ export function createOpenAIFileClient(
 
 	return {
 		provider: "openai",
+		credential: openAIFileCredential,
 		async upload(uploadRequest: ProviderFileUploadRequest): Promise<ProviderFileHandle> {
 			const form = new FormData();
 			form.append("purpose", "vision");
@@ -95,7 +101,8 @@ export function createOpenAIFileClient(
 					body: form,
 					signal: uploadRequest.signal,
 				});
-			} catch {
+			} catch (error) {
+				if (isCredentialFailure(error)) throw error;
 				throw new Error("OpenAI Files API upload request failed");
 			}
 			if (!response.ok) {
@@ -128,14 +135,14 @@ export function createOpenAIFileClient(
 			if (handle.provider !== "openai" || typeof handle.id !== "string" || handle.id.trim().length === 0) {
 				throw new Error("Cannot delete an invalid OpenAI file handle");
 			}
-
 			let response: Response;
 			try {
 				response = await request(`${OPENAI_FILES_URL}/${encodeURIComponent(handle.id)}`, {
 					method: "DELETE",
 					headers: { Authorization: authorization },
 				});
-			} catch {
+			} catch (error) {
+				if (isCredentialFailure(error)) throw error;
 				throw new Error("OpenAI Files API delete request failed");
 			}
 			if (!response.ok) {

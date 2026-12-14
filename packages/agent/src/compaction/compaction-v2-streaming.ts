@@ -15,6 +15,7 @@ import type {
 	Model,
 	ProviderSessionState,
 } from "@oh-my-pi/pi-ai";
+import { NO_AUTH_SENTINEL } from "@oh-my-pi/pi-ai/auth-retry";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { assertModelCallAllowed, guardModelRequest } from "@oh-my-pi/pi-ai/model-call-guard";
 import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/providers/openai-codex-compaction";
@@ -30,10 +31,11 @@ import {
 	resolveOpenAIRequestSetup,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
+import type { ApiKeyReread } from "@oh-my-pi/pi-ai/utils/call-key";
 import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { armPreResponseTimeout } from "@oh-my-pi/pi-ai/utils/idle-iterator";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
-import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
+import { type CallCredential, transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { isBedrockOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
@@ -45,7 +47,20 @@ import {
 	OPENAI_HEADER_VALUES,
 	OPENAI_HEADERS,
 } from "@oh-my-pi/pi-catalog/wire/codex";
-import { $env, isUnexpectedSocketCloseMessage, logger, stringifyJson, toError } from "@oh-my-pi/pi-utils";
+import {
+	$env,
+	bindSendCredential,
+	type CredentialPatch,
+	createSendCredentialSource,
+	isCredentialFailure,
+	isUnexpectedSocketCloseMessage,
+	logger,
+	markSendDelayed,
+	preparedFetch,
+	resolveHeldFirstSend,
+	stringifyJson,
+	toError,
+} from "@oh-my-pi/pi-utils";
 import { appendAzureApiVersion, resolveAzureOpenAiBaseUrl } from "./azure-openai-endpoint";
 import { prepareBedrockCompactionRequest } from "./bedrock";
 
@@ -295,6 +310,8 @@ export function requestCompactionV2Streaming(
 		codexAccessPrograms?: boolean;
 		/** Awaited before each attempt goes out; see `SummaryOptions.beforeDispatch`. */
 		beforeDispatch?: DispatchHold;
+		/** Read the key again for each later send of the call ({@link ApiKeyReread}, from `withAuth`). */
+		rereadApiKey?: ApiKeyReread;
 	},
 ): Promise<CompactionV2Response> {
 	model = withOpenAIVendorBaseUrl(model);
@@ -310,13 +327,21 @@ async function sendCompactionV2Streaming(
 ): Promise<CompactionV2Response> {
 	// The model the guards judge: the caller's, before a Bedrock route swaps in its own.
 	const guardedModel = model;
-	let fetchImpl: FetchImpl = vendorRequestFetch(options?.fetch, isRedirectedOpenAIModel(model), globalThis.fetch);
-	if (isBedrockOpenAIUrl(model.baseUrl)) {
+	const source = createSendCredentialSource({ admitted: apiKey, reread: options?.rereadApiKey, signal });
+	let rawFetch: FetchImpl = vendorRequestFetch(options?.fetch, isRedirectedOpenAIModel(model), globalThis.fetch);
+	let deriveKey = (key: string): string => key;
+	const bedrock = isBedrockOpenAIUrl(model.baseUrl);
+	if (bedrock) {
 		// Bedrock's fetch signs the request on its way to the wire, so an
 		// attempt's send is not one synchronous call: the hold rides into the
 		// transport too, which reads it again where the signed request leaves.
 		const heldFetch = transportFetch(model, options?.fetch, options?.beforeDispatch);
-		({ model, apiKey, fetch: fetchImpl } = await prepareBedrockCompactionRequest(model, apiKey, heldFetch, signal));
+		({
+			model,
+			apiKey,
+			fetch: rawFetch,
+			deriveKey,
+		} = await prepareBedrockCompactionRequest(model, apiKey, heldFetch, signal));
 	}
 	const endpoint = getCompactionV2Endpoint(model);
 	if (!endpoint) {
@@ -340,6 +365,25 @@ async function sendCompactionV2Streaming(
 			}),
 		});
 	}
+	const sendModel = model;
+	// A SigV4-signed Bedrock request carries no key, so nothing of it is the source's to rebuild.
+	const keySource = apiKey === NO_AUTH_SENTINEL ? undefined : source;
+	// With a source every attempt goes out through the call's transport, as Bedrock's already does, the Codex
+	// transport's included: the transport runs the source's entry after its own last wait, so the barrier below
+	// holds and guards each attempt and prepares no credential of its own.
+	if (keySource && !bedrock) rawFetch = transportFetch(sendModel, rawFetch, options?.beforeDispatch);
+	const fetchImpl = bindSendCredential(preparedFetch(rawFetch), keySource, rawKey =>
+		compactionV2Credential(sendModel, deriveKey(rawKey), request, codexMetadata),
+	);
+	const sendCredential: CallCredential | undefined = keySource && {
+		source: keySource,
+		derive: rawKey => ({ apiKey: deriveKey(rawKey), patch: {} }),
+	};
+	// The Codex-transport branch is one of the stacks whose first send, when a hold delayed it, resolves its key
+	// after that hold; this barrier holds that send too, so a park here marks the call's source.
+	const codexTransport = keySource !== undefined && shouldUseCodexProviderTransport(model);
+	if (codexTransport) resolveHeldFirstSend(keySource);
+	const delayObservation = codexTransport ? { onDelayed: () => markSendDelayed(keySource) } : undefined;
 	let lastError: Error | undefined;
 
 	for (let attempt = 0; attempt <= V2_COMPACTION_MAX_RETRIES; attempt++) {
@@ -355,33 +399,43 @@ async function sendCompactionV2Streaming(
 			// stops its clock while it holds and starts it again when it leaves.
 			// The attempt reads the model-call guards in that same step, right
 			// before its fetch, so a refusal recorded during the hold holds it.
-			return await dispatchWhenOpen(options?.beforeDispatch, signal, () => {
-				sent = true;
-				const timeoutSignal = armPreResponseTimeout(signal, options?.timeoutMs ?? V2_COMPACTION_TIMEOUT_MS).signal;
-				return attemptCompactionV2Streaming(
-					endpoint,
-					apiKey,
-					model,
-					guardedModel,
-					request,
-					fetchImpl,
-					timeoutSignal,
-					{
-						codexMetadata,
-						providerSessionState: options?.providerSessionState,
-						codexCompaction: options?.codexCompaction,
-						preferWebsockets: options?.preferWebsockets,
-						codexAccessPrograms: options?.codexAccessPrograms,
-						beforeDispatch: options?.beforeDispatch,
-					},
-				);
-			});
+			return await dispatchWhenOpen(
+				options?.beforeDispatch,
+				signal,
+				() => {
+					sent = true;
+					const timeoutSignal = armPreResponseTimeout(signal, options?.timeoutMs ?? V2_COMPACTION_TIMEOUT_MS).signal;
+					return attemptCompactionV2Streaming(
+						endpoint,
+						apiKey,
+						model,
+						guardedModel,
+						request,
+						fetchImpl,
+						timeoutSignal,
+						{
+							codexMetadata,
+							providerSessionState: options?.providerSessionState,
+							codexCompaction: options?.codexCompaction,
+							preferWebsockets: options?.preferWebsockets,
+							codexAccessPrograms: options?.codexAccessPrograms,
+							beforeDispatch: options?.beforeDispatch,
+							codexFetch: rawFetch,
+							sendCredential,
+						},
+					);
+				},
+				undefined,
+				delayObservation,
+			);
 		} catch (err) {
 			// A hold that failed or was cancelled fails the compaction as itself:
 			// nothing was sent, so there is nothing to retry.
 			if (!sent) throw err;
 			const error = toError(err);
 			if (signal?.aborted) throw error;
+			// The next attempt would need the same credential, whatever the failure's text says.
+			if (isCredentialFailure(err)) throw err;
 
 			if (isRetryableCompactionError(error) && attempt < V2_COMPACTION_MAX_RETRIES) {
 				lastError = error;
@@ -394,7 +448,6 @@ async function sendCompactionV2Streaming(
 				if (signal?.aborted) throw error;
 				continue;
 			}
-
 			throw error;
 		}
 	}
@@ -423,6 +476,9 @@ async function attemptCompactionV2Streaming(
 		preferWebsockets?: boolean;
 		codexAccessPrograms?: boolean;
 		beforeDispatch?: DispatchHold;
+		/** The fetch below the call's binding, which the Codex transport binds with its own builder. */
+		codexFetch: FetchImpl;
+		sendCredential?: CallCredential;
 	},
 ): Promise<CompactionV2Response> {
 	// Faithful to Codex: append the compaction trigger as the final input item
@@ -444,7 +500,8 @@ async function attemptCompactionV2Streaming(
 		const eventStream = await openCodexCompactionEventStream(model, body, {
 			apiKey,
 			signal,
-			fetch: fetchImpl,
+			sendCredential: options.sendCredential,
+			fetch: options.codexFetch,
 			sessionId: request.sessionId,
 			providerSessionState: options.providerSessionState,
 			preferWebsockets: options.preferWebsockets,
@@ -555,6 +612,36 @@ function buildCompactionV2Headers(
 	if (codexMetadata) Object.assign(headers, codexMetadata.headers);
 
 	return headers;
+}
+
+/**
+ * The fields of a V2 compaction request that `apiKey` sets, by name, as
+ * {@link buildCompactionV2Headers} builds them: the key header, and on Codex
+ * the account and residency the key names. A field the key does not give is
+ * removed.
+ */
+function compactionV2Credential(
+	model: Model,
+	apiKey: string,
+	request: CompactionV2Request,
+	codexMetadata: OpenAICodexCompatibilityMetadata | undefined,
+): CredentialPatch {
+	const api = compactionV2Api(model);
+	const owned: string[] = [];
+	if (api === "azure-openai-responses") owned.push("api-key");
+	else owned.push("authorization");
+	if (api === "openai-codex-responses" || model.provider === "openai-codex") {
+		owned.push(OPENAI_HEADERS.ACCOUNT_ID, OPENAI_HEADERS.RESIDENCY);
+	}
+	const built = Object.entries(buildCompactionV2Headers(model, apiKey, request, codexMetadata));
+	const set: Record<string, string> = {};
+	const remove: string[] = [];
+	for (const name of owned) {
+		const field = built.find(([key]) => key.toLowerCase() === name.toLowerCase());
+		if (field) set[field[0]] = field[1];
+		else remove.push(name);
+	}
+	return { headers: { set, remove } };
 }
 
 interface CompactionV2CollectionState {

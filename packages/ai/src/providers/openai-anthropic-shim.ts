@@ -12,6 +12,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { ANTHROPIC_THINKING, mapAnthropicToolChoice } from "../stream";
 import type { Context, Model, ModelSpec, SimpleStreamOptions, ThinkingControlMode } from "../types";
 import { AssistantMessageEventStream } from "../utils/event-stream";
+import { type CallCredential, credentialHeaderValues, mergeCredentialPatches } from "../utils/transport-fetch";
 import { createProviderErrorMessage } from "./error-message";
 import { streamAnthropic, streamOpenAICompletions } from "./register-builtins";
 
@@ -35,6 +36,28 @@ export interface OpenAIAnthropicShimConfig {
 	forwardCacheOptions?: boolean;
 	/** Provider-specific headers (e.g. auth/session) merged ahead of user-supplied headers. */
 	extraHeaders?: () => Record<string, string>;
+}
+
+/**
+ * `credential` with the provenance-marked headers of `model` added to its
+ * fields, for a request that carries that model's own headers under `layered`.
+ */
+function withModelHeaderMarks(
+	credential: CallCredential | undefined,
+	model: Model,
+	layered: Record<string, string>,
+): CallCredential | undefined {
+	if (!credential) return undefined;
+	return {
+		source: credential.source,
+		derive: rawKey => {
+			const derived = credential.derive(rawKey);
+			const values = credentialHeaderValues(model, rawKey, layered);
+			return values
+				? { apiKey: derived.apiKey, patch: mergeCredentialPatches({ headers: { set: values } }, derived.patch) }
+				: derived;
+		},
+	};
 }
 
 /**
@@ -88,8 +111,8 @@ export function streamOpenAIAnthropicShim(
 	config: OpenAIAnthropicShimConfig,
 ): AssistantMessageEventStream {
 	const stream = new AssistantMessageEventStream();
-	// The resolver form of `apiKey` is resolved upstream in `streamSimple`;
-	// this shim only ever receives a static bearer string.
+	// `streamSimple` resolves the resolver form of `apiKey` upstream; this shim
+	// only receives a static bearer string.
 	const apiKey = typeof options?.apiKey === "string" ? options.apiKey : undefined;
 
 	(async () => {
@@ -98,8 +121,14 @@ export function streamOpenAIAnthropicShim(
 				...config.extraHeaders?.(),
 				...options?.headers,
 			};
-
 			const requestModel = openAIAnthropicShimModel(model, options?.format, config, mergedHeaders);
+			// Each inner provider binds its own fields from this credential. A model
+			// the shim builds carries none of the outer model's headers; the outer
+			// model, sent as it is, carries them, so their marks are this call's too.
+			const sendCredential =
+				requestModel === model
+					? withModelHeaderMarks(options?.sendCredential, model, mergedHeaders)
+					: options?.sendCredential;
 			if (requestModel.api === "anthropic-messages") {
 				const reasoningEffort = options?.reasoning;
 				const thinkingEnabled = !!reasoningEffort && model.reasoning && !options?.disableReasoning;
@@ -109,6 +138,7 @@ export function streamOpenAIAnthropicShim(
 
 				const innerStream = streamAnthropic(requestModel, context, {
 					apiKey,
+					sendCredential,
 					temperature: options?.temperature,
 					topP: options?.topP,
 					topK: options?.topK,
@@ -143,6 +173,7 @@ export function streamOpenAIAnthropicShim(
 				const reasoningEffort = options?.reasoning;
 				const innerStream = streamOpenAICompletions(requestModel, context, {
 					apiKey,
+					sendCredential,
 					temperature: options?.temperature,
 					topP: options?.topP,
 					topK: options?.topK,

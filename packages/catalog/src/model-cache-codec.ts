@@ -77,12 +77,13 @@ export function hasModelHeaders(model: Model<Api>): boolean {
  * Project a materialized model to cache-safe metadata.
  *
  * Headers are never persisted: custom/runtime providers may use arbitrary
- * credential header names, so no name-based filter can be complete. All other
- * resolved fields are retained verbatim, including sparse provenance fields,
- * so a compatible cache can be consumed without running `buildModel`.
+ * credential header names, so no name-based filter can be complete. Their
+ * credential descriptors go with them and come back with the restored headers.
+ * All other resolved fields are retained verbatim, including sparse provenance
+ * fields, so a compatible cache can be consumed without running `buildModel`.
  */
 export function toCachedModel<TApi extends Api>(model: Model<TApi>): PersistedModel<TApi> {
-	const { headers: _headers, resolveHeaders: _resolveHeaders, ...rest } = model;
+	const { headers: _headers, resolveHeaders: _resolveHeaders, credentialHeaders: _credentialHeaders, ...rest } = model;
 	return {
 		...rest,
 		supportsComputerUseConfig: model.supportsComputerUseConfig ?? null,

@@ -1,4 +1,4 @@
-import { USER_AGENT, getInstallId } from "@oh-my-pi/pi-utils";
+import { type CredentialPatch, getInstallId, isCredentialFailure, preparedFetch, USER_AGENT } from "@oh-my-pi/pi-utils";
 import { nextSlice, parseJsonBytesInSlices, readJsonInSlices, sliceExpired } from "@oh-my-pi/pi-utils/event-loop-slice";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { toClinePassPublicModelId } from "../cline-pass-model-id";
@@ -29,6 +29,12 @@ import {
 	type OpenAICompatibleModelRecord,
 	withOpenAICompatibleDiscoveryTimeout,
 } from "../discovery/openai-compatible";
+import {
+	bearerCredential,
+	bindDiscoveryCredential,
+	type DiscoveryKeySource,
+	discoverySendCredential,
+} from "../discovery/key-source";
 import { Effort, THINKING_EFFORTS } from "../effort";
 import { FIREWORKS_FAST_SUFFIX, toFireworksPublicModelId } from "../fireworks-model-id";
 import { getBundledModelReferenceIndex } from "../identity/bundled";
@@ -51,7 +57,11 @@ import {
 	runnerApiKind,
 } from "../types";
 import { discoveryFetch, isAnthropicOAuthToken, isRecord, toBoolean, toNumber, toPositiveNumber } from "../utils";
-import { ALIBABA_TOKEN_PLAN_BASE_URL, parseAlibabaTokenPlanCredential } from "../wire/alibaba-token-plan";
+import {
+	ALIBABA_TOKEN_PLAN_BASE_URL,
+	type AlibabaTokenPlanCredential,
+	parseAlibabaTokenPlanCredential,
+} from "../wire/alibaba-token-plan";
 import { normalizeCharmHyperBaseUrl } from "../wire/charm-hyper";
 import { CLINEPASS_API_BASE_URL, clinePassClientHeaders } from "../wire/cline-pass";
 import { CLOUDFLARE_AI_GATEWAY_COMPAT_BASE_URL } from "../wire/cloudflare-ai-gateway";
@@ -64,6 +74,7 @@ import {
 	isPersonalGitHubCopilotBaseUrl,
 	mergeCopilotApiHeaders,
 	parseGitHubCopilotApiKey,
+	type ParsedGitHubCopilotApiKey,
 } from "../wire/github-copilot";
 import {
 	SINGULARITYAPI_DEV_API_BASE_URL,
@@ -474,6 +485,15 @@ function mapAnthropicModelsDev(payload: unknown, baseUrl: string): ModelSpec<"an
 	return models;
 }
 
+/** Anthropic's credential fields from a raw key: an OAuth bearer, else `x-api-key`. */
+function anthropicDiscoveryCredential(apiKey: string): CredentialPatch {
+	return {
+		headers: {
+			set: isAnthropicOAuthToken(apiKey) ? { Authorization: `Bearer ${apiKey}` } : { "x-api-key": apiKey },
+		},
+	};
+}
+
 function buildAnthropicDiscoveryHeaders(apiKey: string, baseUrl: string): Record<string, string> {
 	const oauthToken = isAnthropicOAuthToken(apiKey);
 	const headers: Record<string, string> = {
@@ -789,7 +809,7 @@ function isLikelyNanoGptTextModelId(id: string): boolean {
 }
 
 type SimpleProviderDiscoveryHeaders = Record<string, string> | (() => Record<string, string> | undefined);
-type SimpleProviderConfig = {
+type SimpleProviderConfig = DiscoveryKeySource & {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -847,6 +867,7 @@ function createOpenAICompatibleModelManagerOptions<TApi extends Api>(
 						provider: options.providerId,
 						baseUrl,
 						apiKey,
+						sendCredential: discoverySendCredential(options.config, apiKey),
 						...(options.headers && { headers: resolveSimpleProviderHeaders(options.headers) }),
 						...(filterModel && {
 							filterModel: (entry, model) => filterModel(entry, model, references),
@@ -905,7 +926,12 @@ function createSimpleAnthropicProviderOptions(
 							baseUrl,
 						};
 					},
-					fetch: config?.fetch,
+					fetch: bindDiscoveryCredential(
+						discoveryFetch(config?.fetch),
+						config ?? {},
+						apiKey,
+						anthropicDiscoveryCredential,
+					),
 				}),
 		}),
 	};
@@ -928,7 +954,7 @@ const UMANS_REASONING_EFFORT_BY_LEVEL: Record<string, Effort> = {
 const UMANS_DEFAULT_REASONING_EFFORTS = [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High, Effort.XHigh] as const;
 const UMANS_VIA_HANDOFF_MODEL_IDS = ["umans-glm-5.1", "umans-glm-5.2"] as const;
 
-export interface UmansModelManagerConfig {
+export interface UmansModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -1034,18 +1060,25 @@ function mapUmansModelInfo(
 	};
 }
 
-async function fetchUmansModelsInfo(options: {
-	baseUrl: string;
-	apiKey?: string;
-	fetch?: FetchImpl;
-	references: Map<string, ModelSpec<"anthropic-messages">>;
-}): Promise<ModelSpec<"anthropic-messages">[] | null> {
+async function fetchUmansModelsInfo(
+	options: DiscoveryKeySource & {
+		baseUrl: string;
+		apiKey?: string;
+		fetch?: FetchImpl;
+		references: Map<string, ModelSpec<"anthropic-messages">>;
+	},
+): Promise<ModelSpec<"anthropic-messages">[] | null> {
 	const discoveryBaseUrl = toAnthropicDiscoveryBaseUrl(options.baseUrl);
 	const requestHeaders: Record<string, string> = { Accept: "application/json" };
 	if (options.apiKey) {
 		requestHeaders["x-api-key"] = options.apiKey;
 	}
-	const fetchImpl = discoveryFetch(options.fetch);
+	const fetchImpl = bindDiscoveryCredential(
+		discoveryFetch(options.fetch),
+		options,
+		options.apiKey || undefined,
+		apiKey => ({ headers: { set: { "x-api-key": apiKey } } }),
+	);
 	let payload: unknown;
 	try {
 		const response = await fetchImpl(`${discoveryBaseUrl}${UMANS_MODELS_INFO_PATH}`, {
@@ -1057,6 +1090,7 @@ async function fetchUmansModelsInfo(options: {
 		}
 		payload = await readJsonInSlices(response);
 	} catch (error) {
+		if (isCredentialFailure(error)) throw error;
 		throw new Error("Failed to fetch Umans models info", { cause: error });
 	}
 	if (!isRecord(payload)) {
@@ -1081,7 +1115,14 @@ export function umansModelManagerOptions(config?: UmansModelManagerConfig): Mode
 		providerId: "umans",
 		dynamicModelsAuthoritative: true,
 		dropCachedModelIdsOnStaticMismatch: UMANS_VIA_HANDOFF_MODEL_IDS,
-		fetchDynamicModels: () => fetchUmansModelsInfo({ baseUrl, apiKey, fetch: config?.fetch, references }),
+		fetchDynamicModels: () =>
+			fetchUmansModelsInfo({
+				baseUrl,
+				apiKey,
+				sendCredential: discoverySendCredential(config, apiKey),
+				fetch: config?.fetch,
+				references,
+			}),
 	};
 }
 // ---------------------------------------------------------------------------
@@ -1090,7 +1131,7 @@ export function umansModelManagerOptions(config?: UmansModelManagerConfig): Mode
 
 const OPENAI_API_BASE_URL = "https://api.openai.com/v1";
 
-export interface OpenAIModelManagerConfig {
+export interface OpenAIModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -1195,7 +1236,7 @@ export function projectOpenAIProReasoningAliases(models: readonly ModelSpec<Api>
 
 const GMI_CLOUD_BASE_URL = "https://api.gmi-serving.com/v1";
 
-export interface GmiCloudModelManagerConfig {
+export interface GmiCloudModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -1263,7 +1304,7 @@ export function gmiCloudModelManagerOptions(
 // 2. Groq
 // ---------------------------------------------------------------------------
 
-export interface GroqModelManagerConfig {
+export interface GroqModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -1277,7 +1318,7 @@ export function groqModelManagerOptions(config?: GroqModelManagerConfig): ModelM
 // 3. Cerebras
 // ---------------------------------------------------------------------------
 
-export interface CerebrasModelManagerConfig {
+export interface CerebrasModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -1301,7 +1342,7 @@ export function cerebrasModelManagerOptions(
 // ---------------------------------------------------------------------------
 
 /** SambaNova discovery inputs: `apiKey` enables the live roster; `baseUrl` defaults to SambaNova Cloud. */
-export interface SambaNovaModelManagerConfig {
+export interface SambaNovaModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -1364,6 +1405,7 @@ export function sambanovaModelManagerOptions(
 					provider: "sambanova",
 					baseUrl,
 					apiKey,
+					sendCredential: discoverySendCredential(config, config?.apiKey),
 					filterModel: (_entry, model) => !isExcludedModel("sambanova", model.id),
 					mapModel: (entry, defaults) => ({
 						...defaults,
@@ -1381,7 +1423,7 @@ export function sambanovaModelManagerOptions(
 // 4. Hugging Face
 // ---------------------------------------------------------------------------
 
-export interface HuggingfaceModelManagerConfig {
+export interface HuggingfaceModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -1397,7 +1439,7 @@ export function huggingfaceModelManagerOptions(
 // 4.5 Helmcode
 // ---------------------------------------------------------------------------
 
-export interface HelmcodeModelManagerConfig {
+export interface HelmcodeModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -1472,7 +1514,7 @@ export function helmcodeModelManagerOptions(
 // 5. NVIDIA
 // ---------------------------------------------------------------------------
 
-export interface NvidiaModelManagerConfig {
+export interface NvidiaModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -1489,7 +1531,7 @@ export function nvidiaModelManagerOptions(
 // ---------------------------------------------------------------------------
 
 /** Novita OpenAI-compatible discovery configuration. */
-export interface NovitaModelManagerConfig {
+export interface NovitaModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -1588,7 +1630,7 @@ const DEEPINFRA_MODELS_QUERY = "?filter=with_meta&sort_by=omp";
 const DEEPINFRA_EFFORTS = [Effort.Low, Effort.Medium, Effort.High] as const;
 
 /** DeepInfra OpenAI-compatible discovery configuration. */
-export interface DeepinfraModelManagerConfig {
+export interface DeepinfraModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -1697,17 +1739,24 @@ function mapDeepinfraModel(
  * `sort_by=omp`. Response order is preserved (dedupe keeps the first, i.e.
  * highest-priority, occurrence).
  */
-async function fetchDeepinfraModels(options: {
-	baseUrl: string;
-	apiKey?: string;
-	fetch?: FetchImpl;
-	references: Map<string, ModelSpec<"openai-completions">>;
-}): Promise<ModelSpec<"openai-completions">[] | null> {
+async function fetchDeepinfraModels(
+	options: DiscoveryKeySource & {
+		baseUrl: string;
+		apiKey?: string;
+		fetch?: FetchImpl;
+		references: Map<string, ModelSpec<"openai-completions">>;
+	},
+): Promise<ModelSpec<"openai-completions">[] | null> {
 	const headers: Record<string, string> = { Accept: "application/json" };
 	if (options.apiKey) {
 		headers.Authorization = `Bearer ${options.apiKey}`;
 	}
-	const fetchImpl = discoveryFetch(options.fetch);
+	const fetchImpl = bindDiscoveryCredential(
+		discoveryFetch(options.fetch),
+		options,
+		options.apiKey || undefined,
+		bearerCredential,
+	);
 	let payload: unknown;
 	try {
 		const response = await withOpenAICompatibleDiscoveryTimeout(
@@ -1718,7 +1767,8 @@ async function fetchDeepinfraModels(options: {
 			return null;
 		}
 		payload = await readJsonInSlices(response);
-	} catch {
+	} catch (error) {
+		if (isCredentialFailure(error)) throw error;
 		return null;
 	}
 	if (!isRecord(payload) || !Array.isArray(payload.data)) {
@@ -1756,7 +1806,14 @@ export function deepinfraModelManagerOptions(
 		dynamicModelsAuthoritative: true,
 		// `vision`/`vlm` tags are the whole truth for modality on this host.
 		dynamicInputAuthoritative: true,
-		fetchDynamicModels: () => fetchDeepinfraModels({ baseUrl, apiKey, fetch: config?.fetch, references }),
+		fetchDynamicModels: () =>
+			fetchDeepinfraModels({
+				baseUrl,
+				apiKey,
+				sendCredential: discoverySendCredential(config, apiKey),
+				fetch: config?.fetch,
+				references,
+			}),
 	};
 }
 
@@ -1767,7 +1824,7 @@ export function deepinfraModelManagerOptions(
 export const CORALBRICKS_BASE_URL = "https://inference.coralbricks.ai/v1";
 
 /** CoralBricks OpenAI-compatible discovery configuration. */
-export interface CoralbricksModelManagerConfig {
+export interface CoralbricksModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -1911,6 +1968,7 @@ export function coralbricksModelManagerOptions(
 					provider: "coralbricks",
 					baseUrl,
 					apiKey,
+					sendCredential: discoverySendCredential(config, config?.apiKey),
 					fetch: config?.fetch,
 					mapModel: (entry, defaults) =>
 						mapCoralbricksModel(entry as CoralbricksModelRecord, defaults, references.get(defaults.id)),
@@ -1923,7 +1981,7 @@ export function coralbricksModelManagerOptions(
 // 6. xAI
 // ---------------------------------------------------------------------------
 
-export interface XaiModelManagerConfig {
+export interface XaiModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -1948,7 +2006,7 @@ export function xaiModelManagerOptions(config?: XaiModelManagerConfig): ModelMan
 	};
 }
 
-export interface XaiOAuthModelManagerConfig {
+export interface XaiOAuthModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -2178,7 +2236,7 @@ export function isLikelyAimlApiChatModelId(id: string): boolean {
 	return !isExcludedModel("aimlapi", normalized);
 }
 
-export interface AimlApiModelManagerConfig {
+export interface AimlApiModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -2203,7 +2261,7 @@ export function aimlApiModelManagerOptions(
 // 6.5 DeepSeek
 // ---------------------------------------------------------------------------
 
-export interface DeepSeekModelManagerConfig {
+export interface DeepSeekModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -2219,7 +2277,7 @@ export function deepseekModelManagerOptions(
 // 6.6 SiliconFlow
 // ---------------------------------------------------------------------------
 
-export interface SiliconFlowModelManagerConfig {
+export interface SiliconFlowModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -2304,6 +2362,7 @@ function createSiliconFlowModelManagerOptions(
 					provider: providerId,
 					baseUrl,
 					apiKey,
+					sendCredential: discoverySendCredential(config, config?.apiKey),
 					filterModel: (_entry, model) => isLikelySiliconFlowChatModelId(model.id),
 					mapModel: (entry, defaults) => {
 						const modelsDevReference = modelsDevReferences.get(defaults.id);
@@ -2356,7 +2415,7 @@ export function siliconflowCnModelManagerOptions(
 // 6.7 Zhipu Coding Plan
 // ---------------------------------------------------------------------------
 
-export interface ZhipuCodingPlanModelManagerConfig {
+export interface ZhipuCodingPlanModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -2377,6 +2436,7 @@ export function zhipuCodingPlanModelManagerOptions(
 					provider: "zhipu-coding-plan",
 					baseUrl,
 					apiKey,
+					sendCredential: discoverySendCredential(config, config?.apiKey),
 					mapModel: (
 						_entry: OpenAICompatibleModelRecord,
 						defaults: ModelSpec<"openai-completions">,
@@ -2480,7 +2540,7 @@ export function stripFireworksDeepSeekThinkingToggle(
 	return { ...model, compat: nextCompat };
 }
 
-export interface FireworksModelManagerConfig {
+export interface FireworksModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -2579,16 +2639,18 @@ function mapFireworksControlPlaneModel(
  * on any transport/protocol failure so the model manager keeps the cached or
  * bundled catalog rather than caching a truncated list as authoritative.
  */
-async function fetchFireworksServerlessModels(options: {
-	baseUrl: string;
-	apiKey: string;
-	resolveReference: (publicModelId: string) => ModelSpec<"openai-completions"> | undefined;
-	resolveCost: (publicModelId: string) => ModelSpec<"openai-completions">["cost"] | undefined;
-	fetch?: FetchImpl;
-}): Promise<ModelSpec<"openai-completions">[] | null> {
+async function fetchFireworksServerlessModels(
+	options: DiscoveryKeySource & {
+		baseUrl: string;
+		apiKey: string;
+		resolveReference: (publicModelId: string) => ModelSpec<"openai-completions"> | undefined;
+		resolveCost: (publicModelId: string) => ModelSpec<"openai-completions">["cost"] | undefined;
+		fetch?: FetchImpl;
+	},
+): Promise<ModelSpec<"openai-completions">[] | null> {
 	const listUrl = toFireworksControlPlaneModelsUrl(options.baseUrl, FIREWORKS_CONTROL_PLANE_ACCOUNT);
 	if (!listUrl) return null;
-	const fetchImpl = discoveryFetch(options.fetch);
+	const fetchImpl = bindDiscoveryCredential(discoveryFetch(options.fetch), options, options.apiKey, bearerCredential);
 	const collected = new Map<string, ModelSpec<"openai-completions">>();
 	let pageToken = "";
 	for (let page = 0; page < FIREWORKS_CONTROL_PLANE_MAX_PAGES; page++) {
@@ -2600,9 +2662,13 @@ async function fetchFireworksServerlessModels(options: {
 		try {
 			response = await fetchImpl(url.toString(), {
 				method: "GET",
-				headers: { Accept: "application/json", Authorization: `Bearer ${options.apiKey}` },
+				headers: {
+					Accept: "application/json",
+					Authorization: `Bearer ${options.apiKey}`,
+				},
 			});
-		} catch {
+		} catch (error) {
+			if (isCredentialFailure(error)) throw error;
 			return null;
 		}
 		if (!response.ok) return null;
@@ -2732,6 +2798,7 @@ export function fireworksModelManagerOptions(
 				return fetchFireworksServerlessModels({
 					baseUrl,
 					apiKey,
+					sendCredential: discoverySendCredential(config, config?.apiKey),
 					resolveReference: publicModelId =>
 						modelsDevReferences.get(publicModelId) ?? bundledReferences(publicModelId),
 					resolveCost: publicModelId => fireworksCosts.get(publicModelId),
@@ -3070,7 +3137,7 @@ export function clinePassModelManagerOptions(config?: ModelManagerConfig): Model
 // 7.7 Wafer Serverless
 // ---------------------------------------------------------------------------
 
-export interface WaferModelManagerConfig {
+export interface WaferModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -3221,6 +3288,7 @@ export function waferServerlessModelManagerOptions(
 					provider: providerId,
 					baseUrl,
 					apiKey,
+					sendCredential: discoverySendCredential(config, config?.apiKey),
 					mapModel: (entry, defaults) => mapWaferModel(providerId, baseUrl, entry, defaults),
 					fetch: config?.fetch,
 				}),
@@ -3232,7 +3300,7 @@ export function waferServerlessModelManagerOptions(
 // 7. Mistral
 // ---------------------------------------------------------------------------
 
-export interface MistralModelManagerConfig {
+export interface MistralModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -3307,7 +3375,7 @@ export function mistralModelManagerOptions(
 // 8. OpenCode
 // ---------------------------------------------------------------------------
 
-export interface OpenCodeModelManagerConfig {
+export interface OpenCodeModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -3441,6 +3509,7 @@ function openCodeModelManagerOptions(
 					provider: providerId,
 					baseUrl: discoveryBaseUrl,
 					apiKey,
+					sendCredential: discoverySendCredential(config, config?.apiKey),
 					// Live discovery hits the OpenCode gateway outside any
 					// conversation: attribute with the stable install id
 					// (x-opencode-session required from 09/06) and omp's UA
@@ -3516,7 +3585,7 @@ export function opencodeGoModelManagerOptions(config?: OpenCodeModelManagerConfi
 // 9. Ollama
 // ---------------------------------------------------------------------------
 
-export interface OllamaModelManagerConfig {
+export interface OllamaModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -3537,6 +3606,7 @@ export function ollamaModelManagerOptions(config?: OllamaModelManagerConfig): Mo
 				provider: "ollama",
 				baseUrl,
 				apiKey,
+				sendCredential: discoverySendCredential(config, config?.apiKey),
 				mapModel: (entry, defaults) => {
 					const reference = references.get(defaults.id);
 					if (!reference) {
@@ -3582,7 +3652,7 @@ export function ollamaModelManagerOptions(config?: OllamaModelManagerConfig): Mo
 // 10. OpenRouter
 // ---------------------------------------------------------------------------
 
-export interface OpenRouterModelManagerConfig {
+export interface OpenRouterModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -3635,6 +3705,7 @@ export function openrouterModelManagerOptions(config?: OpenRouterModelManagerCon
 						provider: "openrouter",
 						baseUrl,
 						apiKey,
+						sendCredential: discoverySendCredential(config, config?.apiKey),
 						filterModel: (entry: OpenAICompatibleModelRecord) => {
 							const params = entry.supported_parameters;
 							return Array.isArray(params) && params.includes("tools");
@@ -3686,6 +3757,7 @@ export function openrouterModelManagerOptions(config?: OpenRouterModelManagerCon
 						provider: "openrouter",
 						baseUrl: `${baseUrl}/images`,
 						apiKey,
+						sendCredential: discoverySendCredential(config, config?.apiKey),
 						filterModel: entry => {
 							const architecture = isRecord(entry.architecture) ? entry.architecture : undefined;
 							return (
@@ -3713,6 +3785,7 @@ export function openrouterModelManagerOptions(config?: OpenRouterModelManagerCon
 						provider: "openrouter",
 						baseUrl,
 						apiKey,
+						sendCredential: discoverySendCredential(config, config?.apiKey),
 						query: { output_modalities: "decisions" },
 						filterModel: entry => {
 							const architecture = isRecord(entry.architecture) ? entry.architecture : undefined;
@@ -3749,6 +3822,7 @@ export function openrouterModelManagerOptions(config?: OpenRouterModelManagerCon
 						provider: "openrouter",
 						baseUrl,
 						apiKey,
+						sendCredential: discoverySendCredential(config, config?.apiKey),
 						query: { output_modalities: "rerank" },
 						filterModel: entry => {
 							const architecture = isRecord(entry.architecture) ? entry.architecture : undefined;
@@ -3782,6 +3856,7 @@ export function openrouterModelManagerOptions(config?: OpenRouterModelManagerCon
 						provider: "openrouter",
 						baseUrl: `${baseUrl}/videos`,
 						apiKey,
+						sendCredential: discoverySendCredential(config, config?.apiKey),
 						mapModel: (_entry, defaults): ModelSpec<"openrouter-video"> => ({
 							...defaults,
 							baseUrl,
@@ -3801,6 +3876,7 @@ export function openrouterModelManagerOptions(config?: OpenRouterModelManagerCon
 						provider: "openrouter",
 						baseUrl: `${baseUrl}/embeddings`,
 						apiKey,
+						sendCredential: discoverySendCredential(config, config?.apiKey),
 						mapModel: (entry, defaults): ModelSpec<"openai-embeddings"> => {
 							const pricing = isRecord(entry.pricing) ? entry.pricing : undefined;
 							return {
@@ -3940,7 +4016,7 @@ function getZenMuxCacheWritePrice(pricings: Record<string, unknown> | undefined)
 // 10.5 ZenMux
 // ---------------------------------------------------------------------------
 
-export interface ZenMuxModelManagerConfig {
+export interface ZenMuxModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -3958,6 +4034,7 @@ export function zenmuxModelManagerOptions(config?: ZenMuxModelManagerConfig): Mo
 				provider: "zenmux",
 				baseUrl: openAiBaseUrl,
 				apiKey,
+				sendCredential: discoverySendCredential(config, config?.apiKey),
 				mapModel: (entry, defaults) => {
 					const pricings = isRecord(entry.pricings) ? entry.pricings : undefined;
 					const capabilities = isRecord(entry.capabilities) ? entry.capabilities : undefined;
@@ -3988,7 +4065,7 @@ export function zenmuxModelManagerOptions(config?: ZenMuxModelManagerConfig): Mo
 // 10.6 Kilo Gateway
 // ---------------------------------------------------------------------------
 
-export interface KiloModelManagerConfig {
+export interface KiloModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -4005,6 +4082,7 @@ export function kiloModelManagerOptions(config?: KiloModelManagerConfig): ModelM
 				provider: "kilo",
 				baseUrl,
 				apiKey,
+				sendCredential: discoverySendCredential(config, config?.apiKey),
 				mapModel: (entry, defaults) => ({ ...defaults, cost: perTokenPricingCost(entry.pricing) }),
 				fetch: config?.fetch,
 			}),
@@ -4015,7 +4093,7 @@ export function kiloModelManagerOptions(config?: KiloModelManagerConfig): ModelM
 // Alibaba Coding Plan
 // ---------------------------------------------------------------------------
 
-export interface AlibabaCodingPlanModelManagerConfig {
+export interface AlibabaCodingPlanModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -4044,7 +4122,7 @@ function isAlibabaTokenPlanChatModelId(id: string): boolean {
 	return normalized.length > 0 && !isExcludedModel("alibaba-token-plan", normalized);
 }
 
-export interface AlibabaTokenPlanModelManagerConfig {
+export interface AlibabaTokenPlanModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -4054,23 +4132,31 @@ export function alibabaTokenPlanModelManagerOptions(
 	config?: AlibabaTokenPlanModelManagerConfig,
 ): ModelManagerOptions<"openai-completions"> {
 	const credential = config?.apiKey ? parseAlibabaTokenPlanCredential(config.apiKey) : undefined;
-	const apiKey = credential?.token;
+	const staticModels = seedModels<"openai-completions">("alibaba-token-plan");
 	// A region-locked credential (China/custom) dictates the discovery endpoint:
 	// its key only authenticates against its own region, so fetching /models from
 	// any other base URL would 401 (#6682).
-	const baseUrl = credential?.baseUrl ?? config?.baseUrl ?? ALIBABA_TOKEN_PLAN_BASE_URL;
-	const staticModels = seedModels<"openai-completions">("alibaba-token-plan");
+	const discoveryBaseUrl = (current: AlibabaTokenPlanCredential): string =>
+		current.baseUrl ?? config?.baseUrl ?? ALIBABA_TOKEN_PLAN_BASE_URL;
+	const buildCredential = (raw: string): CredentialPatch => {
+		const current = parseAlibabaTokenPlanCredential(raw);
+		if (!current) throw new Error("Alibaba Token Plan credential is malformed");
+		return {
+			headers: { set: { Authorization: `Bearer ${current.token}` } },
+			input: discoveryBaseUrl(current),
+		};
+	};
 	return {
 		providerId: "alibaba-token-plan",
 		dynamicModelsAuthoritative: true,
 		staticModels,
-		...(apiKey && {
+		...(credential && {
 			fetchDynamicModels: () =>
 				fetchOpenAICompatibleModels({
 					api: "openai-completions",
 					provider: "alibaba-token-plan",
-					baseUrl,
-					apiKey,
+					baseUrl: discoveryBaseUrl(credential),
+					apiKey: credential.token,
 					filterModel: (_entry, model) => isAlibabaTokenPlanChatModelId(model.id),
 					mapModel: (_entry, defaults) => {
 						const reference = staticModels.find(model => model.id === defaults.id);
@@ -4107,7 +4193,12 @@ export function alibabaTokenPlanModelManagerOptions(
 						}
 						return enriched;
 					},
-					fetch: config?.fetch,
+					fetch: bindDiscoveryCredential(
+						discoveryFetch(config?.fetch),
+						config ?? {},
+						config?.apiKey,
+						buildCredential,
+					),
 				}),
 		}),
 	};
@@ -4117,7 +4208,7 @@ export function alibabaTokenPlanModelManagerOptions(
 // 11. Vercel AI Gateway
 // ---------------------------------------------------------------------------
 
-export interface VercelAiGatewayModelManagerConfig {
+export interface VercelAiGatewayModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -4146,6 +4237,7 @@ export function vercelAiGatewayModelManagerOptions(
 				provider: "vercel-ai-gateway",
 				baseUrl: catalogBaseUrl,
 				apiKey,
+				sendCredential: discoverySendCredential(config, config?.apiKey),
 				filterModel: (entry: OpenAICompatibleModelRecord) => {
 					const tags = entry.tags;
 					return Array.isArray(tags) && tags.includes("tool-use");
@@ -4189,7 +4281,7 @@ export function vercelAiGatewayModelManagerOptions(
 // 12. Kimi Code
 // ---------------------------------------------------------------------------
 
-export interface KimiCodeModelManagerConfig {
+export interface KimiCodeModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -4278,6 +4370,7 @@ export function kimiCodeModelManagerOptions(
 					provider: "kimi-code",
 					baseUrl,
 					apiKey,
+					sendCredential: discoverySendCredential(config, config?.apiKey),
 					headers: {
 						"User-Agent": "KimiCLI/1.0",
 						"X-Msh-Platform": "kimi_cli",
@@ -4330,7 +4423,9 @@ export interface LmStudioNativeModelMetadata {
 }
 
 /** Options for LM Studio's optional native metadata probe. */
-export interface LmStudioNativeModelMetadataOptions {
+export interface LmStudioNativeModelMetadataOptions extends DiscoveryKeySource {
+	/** The key `headers` carries as its bearer, from which a reread's later sends rebuild it. */
+	apiKey?: string;
 	headers?: Record<string, string>;
 	signal?: AbortSignal;
 }
@@ -4428,15 +4523,20 @@ export async function fetchLmStudioNativeModelMetadata(
 	options?: LmStudioNativeModelMetadataOptions,
 ): Promise<Map<string, LmStudioNativeModelMetadata> | null> {
 	const nativeBaseUrl = toLmStudioNativeBaseUrl(baseUrl);
+	const send = bindDiscoveryCredential(preparedFetch(fetchImpl), options ?? {}, options?.apiKey, bearerCredential);
 	const fetchJson = async (path: string, signal?: AbortSignal): Promise<unknown> => {
 		try {
-			const response = await fetchImpl(`${nativeBaseUrl}${path}`, {
+			const response = await send(`${nativeBaseUrl}${path}`, {
 				method: "GET",
-				headers: { Accept: "application/json", ...options?.headers },
+				headers: {
+					Accept: "application/json",
+					...options?.headers,
+				},
 				signal,
 			});
 			return response.ok ? await readJsonInSlices(response) : null;
-		} catch {
+		} catch (error) {
+			if (isCredentialFailure(error)) throw error;
 			return null;
 		}
 	};
@@ -4470,7 +4570,7 @@ export async function fetchLmStudioNativeModelMetadata(
 	return withOpenAICompatibleDiscoveryTimeout(LM_STUDIO_NATIVE_METADATA_TIMEOUT_MS, fetchMetadata);
 }
 
-export interface LmStudioModelManagerConfig {
+export interface LmStudioModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -4484,13 +4584,16 @@ export function lmStudioModelManagerOptions(config?: LmStudioModelManagerConfig)
 		providerId: "lm-studio",
 		fetchDynamicModels: async () => {
 			const nativeMetadataPromise = fetchLmStudioNativeModelMetadata(baseUrl, config?.fetch, {
+				apiKey,
 				headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : undefined,
+				sendCredential: discoverySendCredential(config, config?.apiKey),
 			});
 			const models = await fetchOpenAICompatibleModels({
 				api: "openai-completions",
 				provider: "lm-studio",
 				baseUrl,
 				apiKey,
+				sendCredential: discoverySendCredential(config, config?.apiKey),
 				mapModel: (entry, defaults) => {
 					const reference = references.get(defaults.id);
 					return mapWithBundledReference(entry, defaults, reference);
@@ -4527,7 +4630,7 @@ export function lmStudioModelManagerOptions(config?: LmStudioModelManagerConfig)
 // 13. Synthetic
 // ---------------------------------------------------------------------------
 
-export interface SyntheticModelManagerConfig {
+export interface SyntheticModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -4637,6 +4740,7 @@ export function syntheticModelManagerOptions(
 					provider: "synthetic",
 					baseUrl,
 					apiKey,
+					sendCredential: discoverySendCredential(config, config?.apiKey),
 					mapModel: (
 						entry: OpenAICompatibleModelRecord,
 						defaults: ModelSpec<"openai-completions">,
@@ -4728,7 +4832,7 @@ export function syntheticModelManagerOptions(
 // 14. Venice
 // ---------------------------------------------------------------------------
 
-export interface VeniceModelManagerConfig {
+export interface VeniceModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -4753,7 +4857,7 @@ export function veniceModelManagerOptions(
 // 14.5 Baseten
 // ---------------------------------------------------------------------------
 
-export interface BasetenModelManagerConfig {
+export interface BasetenModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -4832,7 +4936,7 @@ export function basetenModelManagerOptions(
 // 15. Together
 // ---------------------------------------------------------------------------
 
-export interface TogetherModelManagerConfig {
+export interface TogetherModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -4890,7 +4994,7 @@ export function inceptionModelManagerOptions(config?: ModelManagerConfig): Model
 // 15.5 CoreWeave Serverless Inference
 // ---------------------------------------------------------------------------
 
-export interface CoreWeaveModelManagerConfig {
+export interface CoreWeaveModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -4989,7 +5093,7 @@ export function bedrockMantleModelManagerOptions(
 	};
 }
 
-export interface MetaModelManagerConfig {
+export interface MetaModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -5056,7 +5160,7 @@ export function museCodeModelManagerOptions(config?: MetaModelManagerConfig): Mo
 // 16. Moonshot
 // ---------------------------------------------------------------------------
 
-export interface MoonshotModelManagerConfig {
+export interface MoonshotModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -5149,7 +5253,7 @@ const SAKANA_FUGU_STATIC_MODEL_BY_ID = new Map(
 );
 const SAKANA_FUGU_STATIC_MODEL_IDS = seedModels<"openai-responses">("sakana").map(model => model.id);
 
-export interface SakanaModelManagerConfig {
+export interface SakanaModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -5170,6 +5274,7 @@ export function sakanaModelManagerOptions(config?: SakanaModelManagerConfig): Mo
 					provider: "sakana",
 					baseUrl,
 					apiKey,
+					sendCredential: discoverySendCredential(config, config?.apiKey),
 					mapModel: (entry, defaults) => {
 						const reference = references.get(defaults.id) ?? SAKANA_FUGU_STATIC_MODEL_BY_ID.get(defaults.id);
 						const model = mapWithBundledReference(entry, defaults, reference);
@@ -5275,7 +5380,7 @@ function mapAiandModel(
 	};
 }
 
-export interface AiandModelManagerConfig {
+export interface AiandModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -5300,6 +5405,7 @@ export function aiandModelManagerOptions(config?: AiandModelManagerConfig): Mode
 					provider: "aiand",
 					baseUrl,
 					apiKey,
+					sendCredential: discoverySendCredential(config, config?.apiKey),
 					mapModel: (entry, defaults) => mapAiandModel(entry, defaults),
 					fetch: config?.fetch,
 				}),
@@ -5324,7 +5430,7 @@ const ABLITERATION_STATIC_MODEL_BY_ID = new Map(
 );
 const ABLITERATION_STATIC_MODEL_IDS = seedModels<"openai-responses">("abliteration").map(model => model.id);
 
-export interface AbliterationModelManagerConfig {
+export interface AbliterationModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -5347,6 +5453,7 @@ export function abliterationModelManagerOptions(
 					provider: "abliteration",
 					baseUrl,
 					apiKey,
+					sendCredential: discoverySendCredential(config, config?.apiKey),
 					mapModel: (entry, defaults) => {
 						const reference = references.get(defaults.id) ?? ABLITERATION_STATIC_MODEL_BY_ID.get(defaults.id);
 						const model = mapWithBundledReference(entry, defaults, reference);
@@ -5367,7 +5474,7 @@ export function abliterationModelManagerOptions(
 
 const YOLO_AUTO_BASE_URL = "https://yolo-auto.com/v1";
 
-export interface YoloAutoModelManagerConfig {
+export interface YoloAutoModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -5472,7 +5579,7 @@ export function yoloAutoModelManagerOptions(
  * fetch overrides. Consumed by {@link stepfunModelManagerOptions}, and exported
  * for extensions and tests that construct the manager directly.
  */
-export interface StepfunModelManagerConfig {
+export interface StepfunModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -5549,7 +5656,7 @@ export function stepfunModelManagerOptions(
 // 17. Qwen Portal
 // ---------------------------------------------------------------------------
 
-export interface QwenPortalModelManagerConfig {
+export interface QwenPortalModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -5565,7 +5672,7 @@ export function qwenPortalModelManagerOptions(
 // 18. Qianfan
 // ---------------------------------------------------------------------------
 
-export interface QianfanModelManagerConfig {
+export interface QianfanModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -5581,7 +5688,7 @@ export function qianfanModelManagerOptions(
 // 19. Cloudflare AI Gateway
 // ---------------------------------------------------------------------------
 
-export interface CloudflareAiGatewayModelManagerConfig {
+export interface CloudflareAiGatewayModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -5605,7 +5712,7 @@ export function cloudflareAiGatewayModelManagerOptions(
 export type XiaomiTokenPlanRegion = "sgp" | "ams" | "cn";
 
 /** Configures Xiaomi standard or regional Token Plan OpenAI-compatible model discovery. */
-export interface XiaomiModelManagerConfig {
+export interface XiaomiModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -5650,6 +5757,7 @@ export function xiaomiModelManagerOptions(
 			provider: providerId,
 			baseUrl: url,
 			apiKey,
+			sendCredential: discoverySendCredential(config, config?.apiKey),
 			filterModel: (_entry, model) => !isExcludedModel(providerId, model.id),
 			mapModel: (entry, defaults) => {
 				const reference = references.get(defaults.id);
@@ -5684,13 +5792,13 @@ export function xiaomiModelManagerOptions(
 // 21. LiteLLM
 // ---------------------------------------------------------------------------
 
-export interface LiteLLMModelManagerConfig {
+export interface LiteLLMModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
 }
 
-export interface FetchLiteLLMRichModelsOptions<TApi extends Api> {
+export interface FetchLiteLLMRichModelsOptions<TApi extends Api> extends DiscoveryKeySource {
 	api: TApi;
 	provider: Provider;
 	baseUrl: string;
@@ -6207,14 +6315,17 @@ async function fetchLiteLLMRichEndpoint<TApi extends Api>(
 	runtimeBaseUrl: string,
 	signal?: AbortSignal,
 ): Promise<LiteLLMRichEndpointResult<TApi> | null> {
-	const fetchImpl = discoveryFetch(options.fetch);
-	const requestHeaders: Record<string, string> = {
+	const fetchImpl = bindDiscoveryCredential(
+		discoveryFetch(options.fetch),
+		options,
+		options.apiKey || undefined,
+		bearerCredential,
+	);
+	const requestHeaders = {
 		Accept: "application/json",
 		...options.headers,
+		...(options.apiKey && { Authorization: `Bearer ${options.apiKey}` }),
 	};
-	if (options.apiKey) {
-		requestHeaders.Authorization = `Bearer ${options.apiKey}`;
-	}
 	const fetchPage = async (
 		page?: number,
 	): Promise<{ payload: unknown; status: number } | { failure: LiteLLMRichEndpointFailure } | null> => {
@@ -6226,6 +6337,7 @@ async function fetchLiteLLMRichEndpoint<TApi extends Api>(
 				signal,
 			});
 		} catch (error) {
+			if (isCredentialFailure(error)) throw error;
 			return { failure: { endpoint, reason: "network-error", error } };
 		}
 		if (!response.ok) {
@@ -6470,6 +6582,7 @@ export function litellmModelManagerOptions(config?: LiteLLMModelManagerConfig): 
 				provider: "litellm",
 				baseUrl,
 				apiKey,
+				sendCredential: discoverySendCredential(config, config?.apiKey),
 				mapModel: (entry, defaults) =>
 					mapLiteLLMOpenAICompatibleModel(entry, defaults, resolveReference(defaults.id)),
 				fetch: config?.fetch,
@@ -6484,6 +6597,7 @@ export function litellmModelManagerOptions(config?: LiteLLMModelManagerConfig): 
 				provider: "litellm",
 				baseUrl,
 				apiKey,
+				sendCredential: discoverySendCredential(config, config?.apiKey),
 				fetch: config?.fetch,
 				referenceResolver: resolveReference,
 				resolveApi: resolveLiteLLMApi,
@@ -6509,7 +6623,7 @@ export function litellmModelManagerOptions(config?: LiteLLMModelManagerConfig): 
 
 const VLLM_DISCOVERY_TIMEOUT_MS = 10_000;
 
-export interface VllmModelManagerConfig {
+export interface VllmModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -6528,6 +6642,7 @@ export function vllmModelManagerOptions(config?: VllmModelManagerConfig): ModelM
 				provider: "vllm",
 				baseUrl,
 				apiKey,
+				sendCredential: discoverySendCredential(config, config?.apiKey),
 				mapModel: (entry, defaults) => {
 					const model = mapWithBundledReference(entry, defaults, references.get(defaults.id));
 					const identity = classifyModel("vllm", model.id, { lenient: true });
@@ -6552,7 +6667,7 @@ export function vllmModelManagerOptions(config?: VllmModelManagerConfig): ModelM
 // 23. NanoGPT
 // ---------------------------------------------------------------------------
 
-export interface NanoGptModelManagerConfig {
+export interface NanoGptModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -6577,6 +6692,7 @@ export function nanoGptModelManagerOptions(
 					provider: "nanogpt",
 					baseUrl,
 					apiKey,
+					sendCredential: discoverySendCredential(config, config?.apiKey),
 					// Only the detailed roster carries per-model pricing, names, and limits.
 					query: { detailed: "true" },
 					mapModel: (entry, defaults) => {
@@ -6622,7 +6738,7 @@ export function nanoGptModelManagerOptions(
 // 24. GitHub Copilot
 // ---------------------------------------------------------------------------
 
-export interface GithubCopilotModelManagerConfig {
+export interface GithubCopilotModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -6817,11 +6933,52 @@ export function githubCopilotModelManagerOptions(config?: GithubCopilotModelMana
 		...(apiKey && {
 			fetchDynamicModels: async () => {
 				const fetchImpl = discoveryFetch(config?.fetch);
-				const requestBaseUrl = isPersonalGitHubCopilotBaseUrl(baseUrl)
-					? ((await withOpenAICompatibleDiscoveryTimeout(DEFAULT_OPENAI_COMPATIBLE_DISCOVERY_TIMEOUT_MS, signal =>
-							discoverGitHubCopilotApiEndpoint(apiKey, fetchImpl, signal),
-						)) ?? baseUrl)
-					: baseUrl;
+				const keySource = config ?? {};
+				const routes = new Map<string, string>();
+				// The base one credential routes to: its own endpoint or enterprise host, or for a
+				// personal account the endpoint GitHub names, which `send` asks once per token.
+				const routeFor = async (credential: ParsedGitHubCopilotApiKey, send: FetchImpl): Promise<string> => {
+					const base = configuredBaseUrl.includes("githubcopilot.com")
+						? (credential.apiEndpoint ??
+							(credential.enterpriseUrl ? getGitHubCopilotBaseUrl(credential.enterpriseUrl) : configuredBaseUrl))
+						: configuredBaseUrl;
+					if (!isPersonalGitHubCopilotBaseUrl(base)) return base;
+					const known = routes.get(credential.accessToken);
+					if (known) return known;
+					// The lookup swallows every failure; a credential preparation failure must still fail the call.
+					let failure: unknown;
+					const observed: FetchImpl = async (input, init) => {
+						try {
+							return await send(input, init);
+						} catch (error) {
+							if (isCredentialFailure(error)) failure = error;
+							throw error;
+						}
+					};
+					const endpoint = await withOpenAICompatibleDiscoveryTimeout(
+						DEFAULT_OPENAI_COMPATIBLE_DISCOVERY_TIMEOUT_MS,
+						signal => discoverGitHubCopilotApiEndpoint(credential.accessToken, observed, signal),
+					);
+					if (failure !== undefined) throw failure;
+					const route = endpoint ?? base;
+					routes.set(credential.accessToken, route);
+					return route;
+				};
+				const requestBaseUrl = await routeFor(
+					parsedApiKey!,
+					bindDiscoveryCredential(fetchImpl, keySource, rawApiKey, raw => ({
+						headers: { set: { Authorization: `token ${parseGitHubCopilotApiKey(raw).accessToken}` } },
+					})),
+				);
+				let currentBaseUrl = requestBaseUrl;
+				const modelsFetch = bindDiscoveryCredential(fetchImpl, keySource, rawApiKey, async raw => {
+					const credential = parseGitHubCopilotApiKey(raw);
+					currentBaseUrl = await routeFor(credential, fetchImpl);
+					return {
+						headers: { set: { Authorization: `Bearer ${credential.accessToken}` } },
+						input: currentBaseUrl,
+					};
+				});
 				const longContextVariants: ModelSpec<Api>[] = [];
 				const models = await fetchOpenAICompatibleModels<Api>({
 					api: "openai-completions",
@@ -6872,7 +7029,7 @@ export function githubCopilotModelManagerOptions(config?: GithubCopilotModelMana
 						const input: ModelSpec<Api>["input"] =
 							supportsVision === true
 								? ["text", "image"]
-								: supportsVision === false || !isPersonalGitHubCopilotBaseUrl(requestBaseUrl)
+								: supportsVision === false || !isPersonalGitHubCopilotBaseUrl(currentBaseUrl)
 									? ["text"]
 									: (reference?.input ?? defaults.input);
 						// With COPILOT_API_HEADERS the served window is the long-context
@@ -6907,7 +7064,7 @@ export function githubCopilotModelManagerOptions(config?: GithubCopilotModelMana
 									...reference,
 									api,
 									provider: "github-copilot",
-									baseUrl: requestBaseUrl,
+									baseUrl: currentBaseUrl,
 									name,
 									input,
 									contextWindow: defaultTierWindow,
@@ -6932,7 +7089,7 @@ export function githubCopilotModelManagerOptions(config?: GithubCopilotModelMana
 							: {
 									...defaults,
 									api,
-									baseUrl: requestBaseUrl,
+									baseUrl: currentBaseUrl,
 									name,
 									input,
 									contextWindow: defaultTierWindow,
@@ -6995,7 +7152,7 @@ export function githubCopilotModelManagerOptions(config?: GithubCopilotModelMana
 						}
 						return base;
 					},
-					fetch: fetchImpl,
+					fetch: modelsFetch,
 				});
 				if (models === null) {
 					return null;
@@ -7020,7 +7177,7 @@ export function githubCopilotModelManagerOptions(config?: GithubCopilotModelMana
 // 24. Anthropic
 // ---------------------------------------------------------------------------
 
-export interface AnthropicModelManagerConfig {
+export interface AnthropicModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -7079,7 +7236,16 @@ export function anthropicModelManagerOptions(
 								baseUrl,
 							};
 						},
-						fetch: withAnthropicVendorTls(discoveryFetch(config?.fetch), "anthropic", requestBaseUrl),
+						fetch: withAnthropicVendorTls(
+							bindDiscoveryCredential(
+								discoveryFetch(config?.fetch),
+								config ?? {},
+								apiKey,
+								anthropicDiscoveryCredential,
+							),
+							"anthropic",
+							requestBaseUrl,
+						),
 					}) ?? null
 				);
 			},
@@ -7895,7 +8061,7 @@ export function modelsDevCatalogFallback(
  * root, the ten GPT ids listed in the `api-routes` table to the Responses
  * endpoint under `/v1`, and every other id to chat completions under `/v1`.
  */
-export interface CommandCodeModelManagerConfig {
+export interface CommandCodeModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -7940,6 +8106,7 @@ export function commandCodeModelManagerOptions(config?: CommandCodeModelManagerC
 				// caller has one so entitled rows resolve identically to
 				// inference. The helper only sends Authorization when set.
 				apiKey: config?.apiKey,
+				sendCredential: discoverySendCredential(config, config?.apiKey),
 				mapModel: (entry, defaults) => {
 					const route = apiRouteFor("commandcode", defaults.id)?.api;
 					const api =
@@ -7992,7 +8159,7 @@ export function commandCodeModelManagerOptions(config?: CommandCodeModelManagerC
  * value that omits the `/v1` surface gains one, so a host-only override
  * behaves like every sibling provider's.
  */
-export interface CharmHyperModelManagerConfig {
+export interface CharmHyperModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -8092,6 +8259,7 @@ export function charmHyperModelManagerOptions(
 				provider: "charm-hyper",
 				baseUrl,
 				apiKey: config?.apiKey,
+				sendCredential: discoverySendCredential(config, config?.apiKey),
 				mapModel: (
 					entry: OpenAICompatibleModelRecord,
 					defaults: ModelSpec<"openai-completions">,
@@ -8131,7 +8299,7 @@ export function charmHyperModelManagerOptions(
 // SingularityAPI
 // ---------------------------------------------------------------------------
 
-export interface SingularityApiModelManagerConfig {
+export interface SingularityApiModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -8235,6 +8403,7 @@ function singularityApiModelManagerOptions(
 					provider: providerId,
 					baseUrl,
 					apiKey,
+					sendCredential: discoverySendCredential(config, config?.apiKey),
 					...(mapModel && { mapModel }),
 					fetch: config?.fetch,
 				}),
@@ -8287,7 +8456,7 @@ export function singularityApiTechModelManagerOptions(
  * fetch overrides. Consumed by {@link scalewayModelManagerOptions}, and
  * exported for extensions and tests that construct the manager directly.
  */
-export interface ScalewayModelManagerConfig {
+export interface ScalewayModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -8324,7 +8493,7 @@ export function scalewayModelManagerOptions(
  * (a self-hosted API root such as `https://host.example.com/api/v1`) and fetch
  * overrides. Consumed by {@link otariModelManagerOptions}.
  */
-export interface OtariModelManagerConfig {
+export interface OtariModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -8353,6 +8522,7 @@ export function otariModelManagerOptions(config?: OtariModelManagerConfig): Mode
 					provider: "otari",
 					baseUrl,
 					apiKey,
+					sendCredential: discoverySendCredential(config, config?.apiKey),
 					filterModel: (entry, model) => {
 						const output = isRecord(entry.architecture) ? entry.architecture.output_modalities : undefined;
 						if (Array.isArray(output) && output.length > 0 && !output.includes("text")) return false;

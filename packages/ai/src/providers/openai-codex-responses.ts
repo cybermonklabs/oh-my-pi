@@ -8,6 +8,7 @@ import {
 	CODEX_CLIENT_VERSION,
 	codexRoutingHint,
 	getCodexAccountId,
+	getCodexResidency,
 	OPENAI_HEADER_VALUES,
 	OPENAI_HEADERS,
 } from "@oh-my-pi/pi-catalog/wire/codex";
@@ -17,11 +18,15 @@ import {
 	asRecord,
 	toError,
 	cloneJsonTree,
+	type CredentialPatchBuilder,
 	fetchWithRetry,
 	getInstallId,
+	hasPreparationList,
+	isCredentialFailure,
 	logger,
 	readSseJson,
 	structuredCloneJSON,
+	resolveHeldFirstSend,
 	USER_AGENT,
 } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
@@ -63,7 +68,7 @@ import {
 	stripOpenAIResponsesComputerLinkedReasoningIdsForReplay,
 } from "../utils";
 import { clearStreamingPartialJson, kStreamingLastParseLen, kStreamingPartialJson } from "../utils/block-symbols";
-import { dispatchWhenOpen } from "../utils/dispatch-hold";
+import { dispatchPreparedWhenOpen } from "../utils/dispatch-hold";
 import { hasVisibleAssistantContent } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { escapeHarmonyControlTokens, isHarmonyDialectModel } from "../utils/harmony-leak";
@@ -78,7 +83,13 @@ import {
 import { getProxyForUrl } from "../utils/proxy";
 import { wrapFetchForRequestCompression } from "../utils/request-compression";
 import { getHeadersFromError, getRetryAfterMsFromHeaders, type HeadersLike } from "../utils/retry-after";
-import { fetchAuthorizedAtWire, type WireAuthorization } from "../utils/transport-fetch";
+import {
+	attachCallCredential,
+	bindCallCredential,
+	type CallCredential,
+	fetchAuthorizedAtWire,
+	type WireAuthorization,
+} from "../utils/transport-fetch";
 import { toWebSocketHeaders, toWebSocketUrl } from "../utils/websocket";
 import { compactGrammarDefinition } from "./grammar";
 import {
@@ -102,7 +113,7 @@ import {
 	toSteerInputItems,
 } from "./openai-codex/live-steering";
 import { CodexApiError } from "./openai-codex/response-handler";
-import { getCodexAttestationHeader } from "./openai-codex-attestation";
+import { attestCodexRequest, codexRequestAccountId, getCodexAttestationHeader } from "./openai-codex-attestation";
 export { createOpenAICodexCompactionRequestContext } from "./openai-codex-compaction";
 import { getOpenAICodexWebSocketEnvValue } from "./openai-codex-transport";
 import { nonFunctionTool, openAIFunctionTools, openAIToolsRequest } from "./openai-tool-strict";
@@ -733,6 +744,37 @@ interface CodexRequestContext {
 	requestMetadata?: CodexRequestMetadata;
 	transformedBody: RequestBody;
 	rawRequestDump: RawHttpRequestDump;
+	/** The call's credential, which each WebSocket handshake prepares. */
+	sendCredential?: CallCredential;
+	/** The fields Codex derives from the key it sends. */
+	credentialPatch: CredentialPatchBuilder;
+	/** The call's fetch, bound to its credential: SSE sends go through it below compression and every resend. */
+	sendFetch: FetchImpl;
+}
+
+/**
+ * The fields Codex sends from a key: the bearer, the ChatGPT account the token names and the residency it
+ * declares (unless the request's own headers name one). `x-api-key` never reaches Codex. The attestation is
+ * minted after this patch, where the request leaves, for the account the patched request names.
+ */
+function codexCredentialPatch(requestHeaders: Record<string, string>): CredentialPatchBuilder {
+	const residencyFromRequest = Object.keys(requestHeaders).some(
+		name => name.toLowerCase() === OPENAI_HEADERS.RESIDENCY,
+	);
+	return apiKey => {
+		const accountId = getCodexAccountId(apiKey);
+		const residency = residencyFromRequest ? undefined : getCodexResidency(apiKey);
+		return {
+			headers: {
+				set: {
+					authorization: `Bearer ${apiKey}`,
+					...(accountId ? { [OPENAI_HEADERS.ACCOUNT_ID]: accountId } : undefined),
+					...(residency ? { [OPENAI_HEADERS.RESIDENCY]: residency } : undefined),
+				},
+				remove: ["x-api-key"],
+			},
+		};
+	};
 }
 
 interface CodexRequestSetup {
@@ -1008,7 +1050,8 @@ interface CodexStreamFailureContext {
 	model: Model<"openai-codex-responses">;
 	output: AssistantMessage;
 	options: OpenAICodexResponsesOptions | undefined;
-	requestContext: CodexRequestContext;
+	/** The failure is reported, never sent again, so it needs no send fields. */
+	requestContext: Omit<CodexRequestContext, "sendCredential" | "credentialPatch" | "sendFetch">;
 	runtime?: CodexStreamRuntime;
 	startTime: number;
 	firstTokenTime?: number;
@@ -1281,6 +1324,7 @@ function createCodexRequestContext(
 	const transportSessionId = normalizeOpenAIPromptCacheKey(options?.sessionId);
 	const codexClientVersion = CODEX_CLIENT_VERSION;
 	const requestHeaders = { ...model.headers, ...options?.headers };
+	const credentialPatch = codexCredentialPatch(requestHeaders);
 	const rawRequestDump: RawHttpRequestDump = {
 		provider: model.provider,
 		api: model.api,
@@ -1355,6 +1399,9 @@ function createCodexRequestContext(
 		codexClientVersion,
 		transformedBody,
 		rawRequestDump,
+		sendCredential: options?.sendCredential,
+		credentialPatch,
+		sendFetch: bindCallCredential(options?.fetch ?? fetch, options?.sendCredential, credentialPatch),
 	};
 }
 
@@ -1538,7 +1585,12 @@ async function openInitialCodexEventStream(
 	try {
 		return await openCodexSseTransport(model, requestContext, requestSetup, options, websocketState, transformedBody);
 	} catch (error) {
-		if (!dropRejectedCodexAccessPrograms(transformedBody, model, requestContext.accountId, error)) throw error;
+		if (
+			isCredentialFailure(error) ||
+			!dropRejectedCodexAccessPrograms(transformedBody, model, requestContext.accountId, error)
+		) {
+			throw error;
+		}
 		return openCodexSseTransport(model, requestContext, requestSetup, options, websocketState, transformedBody);
 	}
 }
@@ -1708,7 +1760,6 @@ async function openCodexWebSocketTransport(
 		requestContext.requestMetadata,
 		requestContext.transformedBody,
 	);
-	const attest = () => getCodexAttestationHeader(requestContext.accountId);
 	// One socket carries one request at a time. While another request on this
 	// session streams over it, reusing, replacing, or closing it would cut that
 	// request off, so this one goes over SSE instead.
@@ -1735,7 +1786,8 @@ async function openCodexWebSocketTransport(
 		model.provider,
 		requestSetup.requestSignal,
 		options?.beforeDispatch,
-		attest,
+		requestContext.sendCredential,
+		requestContext.credentialPatch,
 	);
 	let releaseReservation = websocketConnection.reserveForRequest();
 	try {
@@ -1807,7 +1859,8 @@ async function openCodexWebSocketTransport(
 					model.provider,
 					requestSetup.requestSignal,
 					options?.beforeDispatch,
-					attest,
+					requestContext.sendCredential,
+					requestContext.credentialPatch,
 				);
 				releaseReservation = websocketConnection.reserveForRequest();
 			}
@@ -1930,6 +1983,8 @@ async function openCodexSseTransport(
 	requestBodyForState: RequestBody;
 	transport: CodexTransport;
 }> {
+	// Codex SSE is one of the stacks whose first send, when a hold delayed it, resolves its key after that hold.
+	resolveHeldFirstSend(requestContext.sendCredential?.source);
 	const open = async (wireBody: RequestBody) => {
 		// Keep the 400 dump honest: record the body actually sent on the wire.
 		requestContext.rawRequestDump.body = wireBody;
@@ -1950,10 +2005,7 @@ async function openCodexSseTransport(
 			requestSetup.firstEventTimeoutMs,
 			options?.codexSseMaxAttempts,
 			event => options?.onSseEvent?.(event, model),
-			wrapFetchForRequestCompression(
-				withCodexAttestationAtWire(options?.fetch ?? fetch, requestContext.accountId),
-				model,
-			),
+			wrapFetchForRequestCompression(withCodexAttestationAtWire(requestContext.sendFetch), model),
 		);
 		return requestSetup.wrapCodexSseStream(events, firstEventBudgetLeftMs);
 	};
@@ -2736,6 +2788,8 @@ class CodexStreamProcessor {
 	}
 
 	async #recoverStreamError(error: unknown): Promise<boolean> {
+		// A failure to prepare the call's credential: every recovery would send again with the same credential.
+		if (isCredentialFailure(error)) return false;
 		// An OpenAI `cyber_policy` refusal judges the request's content: no recovery below may send it
 		// again (replay, reconnect, another transport or program), since each copy adds a refusal to the
 		// organization's record.
@@ -3429,7 +3483,6 @@ export async function prewarmOpenAICodexResponses(
 			model.provider,
 			options?.signal,
 			options?.beforeDispatch,
-			() => getCodexAttestationHeader(accountId),
 		);
 	} catch (error) {
 		if (error instanceof CodexWebSocketBusyError) return;
@@ -4080,10 +4133,12 @@ function translateCodexWebSocketError(error: unknown): unknown {
  * Joining a handshake another caller started, or reusing an open socket, opens
  * nothing and is not held.
  *
- * `attest` mints the DeviceCheck attestation the handshake carries. It is
- * minted after the hold has answered, on every round a closed gate sends the
- * connect back to wait, because the token is ephemeral and a pause outlasts
- * any one minted before it. `headers` therefore carry none.
+ * A handshake is a send of the call: the first carries the headers the call
+ * built, a later one, or one a hold delayed past the key's age, the call's key
+ * resolved after the hold. The DeviceCheck attestation is minted after that,
+ * for the account of the key the handshake carries, on every round a closed
+ * gate sends the connect back to wait, because the token is ephemeral and a
+ * pause outlasts any one minted before it. `headers` therefore carry none.
  */
 async function getOrCreateCodexWebSocketConnection(
 	state: CodexWebSocketSessionState,
@@ -4093,10 +4148,13 @@ async function getOrCreateCodexWebSocketConnection(
 	provider: string,
 	signal: AbortSignal | undefined,
 	hold: DispatchHold | undefined,
-	attest: () => Promise<string | undefined>,
+	sendCredential?: CallCredential,
+	credentialPatch?: CredentialPatchBuilder,
 ): Promise<CodexWebSocketConnection> {
 	const proxy = getProxyForUrl(provider, new URL(url));
 	const headerRecord = headersToRecord(headers);
+	const init = attachCallCredential({ headers: headerRecord, signal }, sendCredential, credentialPatch);
+	const listed = hasPreparationList(init);
 	for (let round = 0; ; round += 1) {
 		// Join an in-flight handshake instead of tearing it down: closing a
 		// CONNECTING socket rejects the concurrent caller (prewarm racing the first
@@ -4120,7 +4178,9 @@ async function getOrCreateCodexWebSocketConnection(
 		if (state.connection?.hasActiveRequest()) {
 			throw new CodexWebSocketBusyError("websocket request already in progress");
 		}
-		if (state.connection?.isOpen()) {
+		// A handshake that carries the call's credential list knows the auth it sends only once the list ran
+		// after the hold, so it decides reuse in the barrier's send step, from the headers it prepared.
+		if (!listed && state.connection?.isOpen()) {
 			if (!state.connection.matchesAuth(headerRecord)) {
 				state.connection.close("token-refresh");
 				resetCodexWebSocketAppendState(state);
@@ -4147,15 +4207,27 @@ async function getOrCreateCodexWebSocketConnection(
 		}
 		// After every wait above, so a pause or a cancellation that landed while
 		// this caller waited on someone else's handshake still stops this one.
-		let connectHeaders = headerRecord;
-		const opened = await dispatchWhenOpen<CodexWebSocketConnection | undefined>(
+		const opened = await dispatchPreparedWhenOpen<CodexWebSocketConnection | undefined>(
 			hold,
-			signal,
-			() => {
-				// Another caller may have opened or started a socket during the hold;
-				// join or reuse it rather than tear it down.
+			url,
+			init,
+			(_input, prepared) => {
+				const connectHeaders = prepared?.headers as Record<string, string>;
 				const current = state.connection;
-				if (round < 2 && (current?.isOpen() || current?.isConnecting())) return undefined;
+				if (
+					listed &&
+					current?.isOpen() &&
+					current.matchesAuth(connectHeaders) &&
+					(state.canAppend || current.isBusy() || current.matchesRoutingHint(connectHeaders)) &&
+					current.isHealthyForReuse()
+				) {
+					logger.time("codexWs:reuseOpenSocket");
+					return current;
+				}
+				// Another caller may have opened or started a socket during the hold;
+				// join or reuse it rather than tear it down. An open socket a listed
+				// handshake cannot reuse is replaced below.
+				if (round < 2 && (current?.isConnecting() || (!listed && current?.isOpen()))) return undefined;
 				const connection = new CodexWebSocketConnection(url, connectHeaders, {
 					onHandshakeHeaders: handshakeHeaders => {
 						updateCodexSessionMetadataFromHeaders(turnState, state, handshakeHeaders);
@@ -4173,11 +4245,16 @@ async function getOrCreateCodexWebSocketConnection(
 				logger.time("codexWs:newSocket");
 				return connected;
 			},
-			async () => {
-				const attestation = await attest();
-				connectHeaders = attestation
-					? { ...headerRecord, [OPENAI_HEADERS.ATTESTATION]: attestation }
-					: headerRecord;
+			{
+				authorize: async (_input, prepared) => {
+					const attestation = await getCodexAttestationHeader(codexRequestAccountId(prepared.headers));
+					return attestation
+						? {
+								...prepared,
+								headers: { ...(prepared.headers as Record<string, string>), [OPENAI_HEADERS.ATTESTATION]: attestation },
+							}
+						: prepared;
+				},
 			},
 		);
 		if (opened) return opened;
@@ -4189,17 +4266,11 @@ async function getOrCreateCodexWebSocketConnection(
  * through a transport fetch, inside its dispatch barrier after the holds
  * answer, and again on every round a closed gate sends the request back to
  * wait (see `fetchAuthorizedAtWire`). The token is ephemeral, and a pause
- * outlasts one minted while the request was built.
+ * outlasts one minted while the request was built. It runs after the call's
+ * credential list, so it attests the account of the key the request carries.
  */
-function withCodexAttestationAtWire(fetchImpl: FetchImpl, accountId: string | undefined): FetchImpl {
-	const authorize: WireAuthorization = async init => {
-		const attestation = await getCodexAttestationHeader(accountId);
-		if (!attestation) return init;
-		const headers = new Headers(init.headers);
-		headers.set(OPENAI_HEADERS.ATTESTATION, attestation);
-		return { ...init, headers };
-	};
-	const attested: FetchImpl = (input, init) => fetchAuthorizedAtWire(fetchImpl, input, init ?? {}, authorize);
+function withCodexAttestationAtWire(fetchImpl: FetchImpl): FetchImpl {
+	const attested: FetchImpl = (input, init) => fetchAuthorizedAtWire(fetchImpl, input, init ?? {}, attestCodexRequest);
 	return Object.assign(attested, fetchImpl.preconnect ? { preconnect: fetchImpl.preconnect } : {});
 }
 
@@ -4300,6 +4371,8 @@ async function openCodexSseEventStream(
 		});
 	} catch (error) {
 		clearPreResponseTimeout?.();
+		// The call's credential could not be prepared: no network failure to describe.
+		if (isCredentialFailure(error)) throw error;
 		// Transport rejection after the retry budget: name the host and the cause
 		// instead of surfacing the runtime's bare `getaddrinfo …` text.
 		throw AIError.networkFailureError(error, url);

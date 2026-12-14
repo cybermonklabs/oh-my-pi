@@ -16,17 +16,21 @@ import {
 	$env,
 	$flag,
 	ContainerPath,
+	type CredentialPatchBuilder,
 	cloneJsonTree,
+	isCredentialFailure,
 	isNonNullObject,
 	jsonDeepEquals,
 	logger,
 	type NestedWalk,
 	parseJsonWithRepair,
 	parseStreamingJsonThrottled,
+	preparedFetch,
 	readSseEvents,
 	runNested,
 	stringifyDeepJson,
 	structuredCloneDeep,
+	unboundFetch,
 } from "@oh-my-pi/pi-utils";
 import { NO_AUTH_SENTINEL } from "../auth-retry";
 import { renderDemotedThinking } from "../dialect/demotion";
@@ -118,11 +122,13 @@ import { getHeadersFromError, getRetryAfterMsFromHeaders } from "../utils/retry-
 import { createSdkStreamRequestOptions } from "../utils/sdk-stream-timeout";
 import { notifyRawSseEvent } from "../utils/sse-debug";
 import { isForcedToolChoice } from "../utils/tool-choice";
+import { type CallCredential, callCredentialBuilder } from "../utils/transport-fetch";
 import {
 	AnthropicConnectionTimeoutError,
 	type AnthropicFetchOptions,
 	AnthropicMessagesClient,
 	type AnthropicMessagesClientLike,
+	type AnthropicSendCredential,
 	calculateAnthropicRetryDelayMs,
 } from "./anthropic-client";
 import {
@@ -973,6 +979,12 @@ export type AnthropicClientOptionsArgs = {
 	 * build. `undefined` rereads the cache at dispatch.
 	 */
 	copilotCacheSnapshot?: string | null;
+	/**
+	 * The call's credential: the client's requests carry its entry with this
+	 * branch's credential fields, resolved below every wrapper that can send a
+	 * request again.
+	 */
+	sendCredential?: CallCredential;
 };
 
 export type AnthropicClientOptionsResult = {
@@ -985,6 +997,7 @@ export type AnthropicClientOptionsResult = {
 	defaultHeaders: Record<string, string>;
 	fetch?: FetchImpl;
 	fetchOptions?: AnthropicFetchOptions;
+	credential?: AnthropicSendCredential;
 };
 
 function resolveAnthropicCustomHeaders(
@@ -2382,6 +2395,7 @@ const streamAnthropicOnce = (
 						options?.promptCacheKey,
 					disableStrictTools,
 					dropPromptCacheBetas: dropCacheControl || dropCacheControlOptions,
+					sendCredential: options?.sendCredential,
 				};
 				const created = createClient(model, clientArgs);
 				clientDefaultHeaders = created.defaultHeaders;
@@ -3463,6 +3477,8 @@ const streamAnthropicOnce = (
 					const localAbortReason = activeAbortTracker.getLocalAbortReason();
 					const preserveTransportStatus = transport && AIError.status(streamError) !== undefined;
 					const caughtFailure = preserveTransportStatus ? streamError : (localAbortReason ?? streamError);
+					// The next send would need the same credential, so no recovery below may resend or replace it.
+					if (isCredentialFailure(caughtFailure)) throw caughtFailure;
 					// After replay-unsafe content, an overload inside the message is the
 					// cut stream it reads as (see `createAnthropicSseStreamError`).
 					const streamFailure =
@@ -4225,13 +4241,24 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 	// per request, so the native ceiling can only short-circuit slow-prefill
 	// streams before the configured watchdog gets to govern them.
 	const fetchOptions: AnthropicFetchOptions = { ...tlsFetchOptions, timeout: false };
+	// The client attaches the call's entry to each request, so a header the
+	// request sets itself stays the request's; the final step at the bottom of
+	// the wrappers below runs it for every physical send. A binding a layer
+	// above put on the fetch comes off, so each send carries one entry.
+	const sendFetch = args.sendCredential ? preparedFetch(unboundFetch(args.fetch ?? fetch)) : (args.fetch ?? fetch);
 	// Compression sits beneath the cch rewriter, which must hash the uncompressed
 	// body. Catalog rules scope it to verified hosts (official API, Copilot), so
 	// proxies pass through.
-	const baseFetch = wrapFetchForRequestCompression(args.fetch ?? fetch, model);
+	const baseFetch = wrapFetchForRequestCompression(sendFetch, model);
 	// Only OAuth requests inject the CC billing header; no API-key request can ever
 	// contain it, so there is no need to install the rewriter for those.
 	const cchFetch = oauthToken ? wrapFetchForCch(baseFetch) : baseFetch;
+	// `own` names the fields this branch sets from the key it sends.
+	const credentialOf = (own: CredentialPatchBuilder): AnthropicSendCredential | undefined =>
+		args.sendCredential && {
+			source: args.sendCredential.source,
+			build: callCredentialBuilder(args.sendCredential, own),
+		};
 	if (model.provider === "github-copilot") {
 		const copilotApiKey = parseGitHubCopilotApiKey(apiKey).accessToken;
 		// The GitHub Copilot Anthropic proxy doesn't accept Anthropic beta
@@ -4249,6 +4276,9 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 			model.headers,
 			dynamicHeaders,
 			headers,
+		);
+		const callerAuthorization = [model.headers, dynamicHeaders, headers].some(
+			layer => getHeaderCaseInsensitive(layer, "Authorization") !== undefined,
 		);
 		// Unlike the generic builder below, this branch has no enforced-key
 		// filter: a caller-supplied `anthropic-beta` lands in the default
@@ -4279,6 +4309,12 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 				copilotCacheSnapshot,
 			),
 			fetchOptions,
+			credential: credentialOf(key => ({
+				...(callerAuthorization
+					? {}
+					: { headers: { set: { Authorization: `Bearer ${parseGitHubCopilotApiKey(key).accessToken}` } } }),
+				input: resolveAnthropicBaseUrl(model, key),
+			})),
 		};
 	}
 
@@ -4347,8 +4383,14 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 			defaultHeaders,
 			fetch: cchFetch,
 			fetchOptions,
+			credential: credentialOf(key => ({
+				headers: { set: { "cf-aig-authorization": `Bearer ${key}` }, remove: ["Authorization", "X-Api-Key"] },
+			})),
 		};
 	}
+
+	// A caller's or the model's `X-Api-Key` rides as given; the key is the client's own only without one.
+	const callerApiKey = getHeaderCaseInsensitive(requestModelHeaders, "X-Api-Key") !== undefined;
 
 	// OpenCode Go/Zen and Umans validate Anthropic-compatible API-key auth
 	// through `X-Api-Key`; bearer-only requests reach the endpoint but fail auth
@@ -4366,6 +4408,9 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 			defaultHeaders,
 			fetch: cchFetch,
 			fetchOptions,
+			credential: credentialOf(key => ({
+				headers: { ...(callerApiKey ? {} : { set: { "X-Api-Key": key } }), remove: ["Authorization"] },
+			})),
 		};
 	}
 
@@ -4383,6 +4428,13 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 		!oauthToken &&
 		!model.compat.officialEndpoint &&
 		(typeof authorizationHeader === "string" || apiKey === NO_AUTH_SENTINEL);
+	const official = isOfficialAnthropicApiUrl(baseUrl);
+	const ownsAuthorization =
+		oauthToken ||
+		(!official &&
+			getHeaderCaseInsensitive(requestModelHeaders, "Authorization") === undefined &&
+			apiKey !== NO_AUTH_SENTINEL);
+	const ownsApiKey = !oauthToken && !callerApiKey && (official || !shouldSuppressClientApiKey);
 
 	return {
 		isOAuthToken: oauthToken,
@@ -4394,6 +4446,14 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 		defaultHeaders,
 		fetch: cchFetch,
 		fetchOptions,
+		credential: credentialOf(key => ({
+			headers: {
+				set: {
+					...(ownsAuthorization ? { Authorization: `Bearer ${key}` } : {}),
+					...(ownsApiKey ? { "X-Api-Key": key } : {}),
+				},
+			},
+		})),
 	};
 }
 

@@ -101,12 +101,15 @@ export interface ModelManagerOptions<TApi extends Api = Api, TModelsDevPayload =
 	 */
 	restorableHeaderFallback?: Record<string, string>;
 	/**
-	 * Reconstruct omitted request headers from authoritative local configuration
-	 * when no trusted static source remains. Return undefined to keep the row
-	 * unavailable. This hook must not perform I/O; attach `resolveHeaders` for
-	 * command-backed credentials that must wait until an actual request.
+	 * Reconstruct omitted request headers, and the credential headers among them,
+	 * from authoritative local configuration when no trusted static source remains.
+	 * Return undefined to keep the row unavailable. This hook must not perform I/O;
+	 * attach `resolveHeaders` for command-backed credentials that must wait until an
+	 * actual request.
 	 */
-	restoreCachedHeaders?: (model: Readonly<Model>) => Pick<Model, "headers" | "resolveHeaders"> | undefined;
+	restoreCachedHeaders?: (
+		model: Readonly<Model>,
+	) => Pick<Model, "headers" | "resolveHeaders" | "credentialHeaders"> | undefined;
 	/** Optional dynamic endpoint fetcher. */
 	fetchDynamicModels?: () => Promise<readonly ModelSpec<TApi>[] | null>;
 	/** Optional stencil.so fallback hook. */
@@ -245,7 +248,12 @@ async function restoreCachedModelHeaders<TApi extends Api>(
 			unresolvedModelIds.add(model.id);
 			return model;
 		}
-		return { ...model, headers: staticModel.headers, resolveHeaders: staticModel.resolveHeaders };
+		return {
+			...model,
+			headers: staticModel.headers,
+			resolveHeaders: staticModel.resolveHeaders,
+			credentialHeaders: staticModel.credentialHeaders,
+		};
 	});
 	return { models: restored, unresolvedModelIds };
 }
@@ -843,12 +851,21 @@ function mergeDynamicModel<TApi extends Api>(
 	const existingHeaders = existingModel.resolveHeaders ?? existingModel.headers;
 	const dynamicHeaders = dynamicModel.resolveHeaders ?? dynamicModel.headers;
 	let resolveHeaders = dynamicModel.resolveHeaders ?? existingModel.resolveHeaders;
+	// The descriptors travel with the resolver they describe.
+	let credentialHeaders =
+		resolveHeaders === dynamicModel.resolveHeaders ? dynamicModel.credentialHeaders : existingModel.credentialHeaders;
 	if (resolveHeaders && existingHeaders && dynamicHeaders && existingHeaders !== dynamicHeaders) {
 		resolveHeaders = async signal => {
 			const previous = typeof existingHeaders === "function" ? await existingHeaders(signal) : existingHeaders;
 			const next = typeof dynamicHeaders === "function" ? await dynamicHeaders(signal) : dynamicHeaders;
 			return { ...previous, ...next };
 		};
+		// A dynamic resolver's names are known only when it resolves, so only its own marks stay; a dynamic
+		// record drops the existing marks of the names it sets.
+		if (typeof dynamicHeaders !== "function") {
+			const dynamicNames = new Set(Object.keys(dynamicHeaders).map(name => name.toLowerCase()));
+			credentialHeaders = credentialHeaders?.filter(mark => !dynamicNames.has(mark.name.toLowerCase()));
+		}
 	}
 	// Re-build from spec stage: sparse compat comes from `compatConfig` (the
 	// verbatim override vocabulary), never the resolved `compat` record. The
@@ -891,6 +908,7 @@ function mergeDynamicModel<TApi extends Api>(
 				? { ...existingModel.headers, ...dynamicModel.headers }
 				: existingModel.headers,
 		resolveHeaders,
+		credentialHeaders: resolveHeaders && credentialHeaders?.length ? credentialHeaders : undefined,
 		compat,
 		contextPromotionTarget: dynamicModel.contextPromotionTarget ?? existingModel.contextPromotionTarget,
 	} as ModelSpec<TApi>);

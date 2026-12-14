@@ -27,6 +27,7 @@ import {
 	$env,
 	classifyJsonPrefix,
 	cloneJsonTree,
+	type CredentialPatch,
 	extractHttpStatusFromError,
 	isRecord,
 	logger,
@@ -224,6 +225,12 @@ export interface OpenAIRequestSetup {
 	 * build. `undefined` off the Copilot path (wrapper rereads at dispatch).
 	 */
 	copilotCacheSnapshot: string | null | undefined;
+	/**
+	 * The fields this setup derived from `apiKey`, by name: the bearer it set
+	 * (not a model or caller `Authorization`) and the base URL a structured key
+	 * chose. A later send of the call patches exactly these from a new key.
+	 */
+	credential: CredentialPatch;
 }
 
 function normalizeSakanaRequestBaseUrl(baseUrl: string | undefined): string | undefined {
@@ -279,6 +286,7 @@ export function resolveOpenAIRequestSetup(
 	let copilotCacheKey: string | undefined;
 	let copilotCacheSnapshot: string | null | undefined;
 	let baseUrl = model.baseUrl;
+	let keyRoutedBaseUrl = false;
 	if (model.provider === "moonshot") {
 		// Bundled `moonshot` catalog models hardcode the international endpoint
 		// (`api.moonshot.ai`). MOONSHOT_BASE_URL lets users redirect the provider
@@ -297,11 +305,13 @@ export function resolveOpenAIRequestSetup(
 	}
 	if (model.provider === "xai" || model.provider === "xai-oauth") {
 		baseUrl = resolveXaiBaseUrl(model.provider, baseUrl, rawApiKey);
+		keyRoutedBaseUrl = true;
 	}
 	if (model.provider === "github-copilot") {
 		const copilotApiKey = parseGitHubCopilotApiKey(rawApiKey);
 		apiKey = copilotApiKey.accessToken;
 		const copilotBaseUrl = resolveGitHubCopilotBaseUrl(model.baseUrl, rawApiKey) ?? model.baseUrl;
+		keyRoutedBaseUrl = true;
 		copilotCacheKey = getCopilotIntegrationCacheKey(rawApiKey, copilotBaseUrl);
 		const copilotCached = getCachedCopilotIntegrationId(copilotCacheKey);
 		const copilot = buildCopilotDynamicHeaders({
@@ -331,9 +341,11 @@ export function resolveOpenAIRequestSetup(
 		if (!credential) throw new AIError.ConfigurationError("Invalid QwenCloud Token Plan credential");
 		apiKey = credential.token;
 		if (credential.baseUrl) baseUrl = credential.baseUrl;
+		keyRoutedBaseUrl = true;
 	}
 
 	if (options.alibabaCodingPlanAuth && model.provider === "alibaba-coding-plan") {
+		keyRoutedBaseUrl = true;
 		try {
 			const parsed = JSON.parse(rawApiKey);
 			if (typeof parsed?.token === "string") {
@@ -387,10 +399,22 @@ export function resolveOpenAIRequestSetup(
 	// `headers.x-api-key`) and reject the bogus bearer — mirror the sentinel
 	// guards in google-vertex / amazon-bedrock and send no Authorization here
 	// (#6188). A caller-supplied Authorization in `model.headers` still wins.
-	if (apiKey !== NO_AUTH_SENTINEL) {
-		headers.Authorization ??= `Bearer ${apiKey}`;
+	const credential: CredentialPatch = {};
+	if (apiKey !== NO_AUTH_SENTINEL && headers.Authorization === undefined) {
+		headers.Authorization = `Bearer ${apiKey}`;
+		credential.headers = { set: { Authorization: headers.Authorization } };
 	}
-	return { copilotPremiumRequests, baseUrl, headers, query, requestHeaders, copilotCacheKey, copilotCacheSnapshot };
+	if (keyRoutedBaseUrl && baseUrl) credential.input = baseUrl;
+	return {
+		copilotPremiumRequests,
+		baseUrl,
+		headers,
+		query,
+		requestHeaders,
+		copilotCacheKey,
+		copilotCacheSnapshot,
+		credential,
+	};
 }
 
 export function applyOpenAIServiceTier(

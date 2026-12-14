@@ -14,7 +14,7 @@
  *   captured response body for the strict-tools fallback and the responses
  *   chain-state detectors, which regex over `error.message`.
  */
-import { fetchWithRetry, readSseJsonOrText, type SseEventObserver } from "@oh-my-pi/pi-utils";
+import { fetchWithRetry, isCredentialFailure, readSseJsonOrText, type SseEventObserver } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { OpenAIHttpError } from "../error";
 import { guardedRequestUrl } from "../model-call-guard";
@@ -131,6 +131,8 @@ export async function postOpenAIStream<TEvent>(init: OpenAIStreamRequestInit): P
 			timeout: false,
 		});
 	} catch (error) {
+		// A failure to prepare the call's key is not the provider host's; keep its own text.
+		if (isCredentialFailure(error)) throw error;
 		// Transport rejection after the retry budget: name the host and the cause
 		// instead of surfacing the runtime's bare `getaddrinfo …` text.
 		throw AIError.networkFailureError(error, init.url);

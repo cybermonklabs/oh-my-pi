@@ -2,7 +2,7 @@
 
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
-import { APP_NAME, APP_URL, USER_AGENT } from "@oh-my-pi/pi-utils";
+import { APP_NAME, APP_URL, overlayHeaders, USER_AGENT } from "@oh-my-pi/pi-utils";
 
 /** Options controlling provider and protocol inference headers. */
 export interface InferenceHeaderOptions {
@@ -170,9 +170,11 @@ export function withInferenceUserAgent(
 ): RequestInit | undefined {
 	const sourceHeaders = init?.headers ?? (input instanceof Request ? input.headers : undefined);
 	if (isHeaderRecord(sourceHeaders)) {
-		const headers = { ...sourceHeaders };
-		setHeaderIfAbsent(headers, "User-Agent", USER_AGENT);
-		return { ...init, headers };
+		const hasUserAgent = Object.keys(sourceHeaders).some(name => name.toLowerCase() === "user-agent");
+		return {
+			...init,
+			headers: overlayHeaders(sourceHeaders, hasUserAgent ? undefined : { "User-Agent": USER_AGENT }),
+		};
 	}
 	const headers = new Headers(sourceHeaders);
 	if (headers.has("User-Agent")) return init;

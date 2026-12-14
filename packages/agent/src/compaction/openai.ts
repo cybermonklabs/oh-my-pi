@@ -15,9 +15,10 @@
  *   with `{ summary, shortSummary? }`.
  */
 
+import { NO_AUTH_SENTINEL } from "@oh-my-pi/pi-ai/auth-retry";
 import { attach, create, Flag, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { assertModelCallAllowed, guardModelRequest } from "@oh-my-pi/pi-ai/model-call-guard";
-import { getCodexAttestationHeader } from "@oh-my-pi/pi-ai/providers/openai-codex-attestation";
+import { attestCodexRequest, getCodexAttestationHeader } from "@oh-my-pi/pi-ai/providers/openai-codex-attestation";
 import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/providers/openai-codex-compaction";
 import { applyCodexResponsesLiteShape } from "@oh-my-pi/pi-ai/providers/openai-codex/request-transformer";
 import {
@@ -55,10 +56,11 @@ import {
 	stripOpenAIResponsesOutputOnlyStatusesForReplay,
 	truncateResponseItemId,
 } from "@oh-my-pi/pi-ai/utils";
+import type { ApiKeyReread } from "@oh-my-pi/pi-ai/utils/call-key";
 import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { armPreResponseTimeout } from "@oh-my-pi/pi-ai/utils/idle-iterator";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
-import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
+import { fetchAuthorizedAtWire, transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { isBedrockOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
 import {
@@ -71,8 +73,12 @@ import {
 } from "@oh-my-pi/pi-catalog/wire/codex";
 import {
 	$env,
+	bindSendCredential,
+	type CredentialPatch,
+	createSendCredentialSource,
 	isRecord,
 	logger,
+	preparedFetch,
 	prompt,
 	stringifyDeepJson,
 	stringifyJson,
@@ -935,6 +941,8 @@ export interface OpenAiRemoteCompactionOptions {
 	rewriteOutputs?: boolean;
 	/** Awaited immediately before the request goes out; see `SummaryOptions.beforeDispatch`. */
 	beforeDispatch?: DispatchHold;
+	/** Read the key again for a later send of the call ({@link ApiKeyReread}, from `withAuth`). */
+	rereadApiKey?: ApiKeyReread;
 }
 
 async function sendOpenAiRemoteCompaction(
@@ -947,13 +955,21 @@ async function sendOpenAiRemoteCompaction(
 ): Promise<OpenAiRemoteCompactionResponse> {
 	// The model the guards judge: the caller's, before a Bedrock route swaps in its own.
 	const guardedModel = model;
-	let fetchImpl: FetchImpl = vendorRequestFetch(opts?.fetch, isRedirectedOpenAIModel(model), fetch);
-	if (isBedrockOpenAIUrl(model.baseUrl)) {
+	const source = createSendCredentialSource({ admitted: apiKey, reread: opts?.rereadApiKey, signal });
+	let rawFetch: FetchImpl = vendorRequestFetch(opts?.fetch, isRedirectedOpenAIModel(model), fetch);
+	let deriveKey = (key: string): string => key;
+	const bedrock = isBedrockOpenAIUrl(model.baseUrl);
+	if (bedrock) {
 		// Bedrock's fetch signs the request on its way to the wire, so the send
 		// below is not one synchronous call: the hold rides into the transport
 		// too, which reads it again where the signed request leaves.
 		const heldFetch = transportFetch(model, opts?.fetch, opts?.beforeDispatch);
-		({ model, apiKey, fetch: fetchImpl } = await prepareBedrockCompactionRequest(model, apiKey, heldFetch, signal));
+		({
+			model,
+			apiKey,
+			fetch: rawFetch,
+			deriveKey,
+		} = await prepareBedrockCompactionRequest(model, apiKey, heldFetch, signal));
 	}
 	const endpoint = resolveOpenAiCompactEndpoint(model);
 	const requestModel = resolveOpenAiCompactModel(model);
@@ -1067,6 +1083,19 @@ async function sendOpenAiRemoteCompaction(
 		}
 	}
 
+	const sendModel = model;
+	// A SigV4-signed Bedrock request carries no key, so nothing of it is the source's to rebuild.
+	const keySource = apiKey === NO_AUTH_SENTINEL ? undefined : source;
+	// With a source the request goes out through the call's transport, as Bedrock's already does: the transport
+	// runs the source's entry after its own last wait and then, for Codex, attests the patched request, on every
+	// round. The barrier below then holds and guards the send and prepares no credential of its own, so no key or
+	// attestation is made above the transport's debug and hold waits.
+	const fetchImpl = bindSendCredential(
+		keySource && !bedrock ? transportFetch(sendModel, rawFetch, opts?.beforeDispatch) : preparedFetch(rawFetch),
+		keySource,
+		rawKey => openAiRemoteCompactionCredential(sendModel, deriveKey(rawKey), configuredHeaders),
+	);
+	const attestAtWire = isCodexResponses && keySource !== undefined;
 	// The hold is the last step before the wire — the metadata and Bedrock
 	// signing above both await — and it ends on the caller's signal. The fetch
 	// starts in the same synchronous step as the last read of the hold's probe,
@@ -1090,14 +1119,17 @@ async function sendOpenAiRemoteCompaction(
 		signal,
 		() => {
 			assertModelCallAllowed(guardedModel);
-			return fetchImpl(endpoint, {
+			const init: RequestInit = {
 				method: "POST",
 				headers: wireHeaders,
 				body: stringifyJson(request),
 				signal: armPreResponseTimeout(signal, opts?.timeoutMs ?? REMOTE_COMPACTION_TIMEOUT_MS).signal,
-			});
+			};
+			return attestAtWire
+				? fetchAuthorizedAtWire(fetchImpl, endpoint, init, attestCodexRequest)
+				: fetchImpl(endpoint, init);
 		},
-		isCodexResponses
+		isCodexResponses && !attestAtWire
 			? async () => {
 					const attestation = await getCodexAttestationHeader(codexAccountId);
 					wireHeaders = attestation ? { ...headers, [OPENAI_HEADERS.ATTESTATION]: attestation } : headers;
@@ -1151,6 +1183,37 @@ async function sendOpenAiRemoteCompaction(
 	return { provider: model.provider, replacementHistory, compactionItem };
 }
 
+/** Azure's key header, which carries the key itself rather than a bearer. */
+const AZURE_KEY_HEADER = "api-key";
+
+/**
+ * The fields of a `/responses/compact` request that `apiKey` sets, by name: the
+ * key header unless a configured header replaces it, and on Codex the account
+ * and residency the key names. The attestation is the transport's to add, after
+ * this patch, for the account the patched request names.
+ */
+function openAiRemoteCompactionCredential(
+	model: Model,
+	apiKey: string,
+	configuredHeaders: Record<string, string> | undefined,
+): CredentialPatch {
+	const compactionApi = model.remoteCompaction?.api ?? model.api;
+	const azure = compactionApi === "azure-openai-responses";
+	const keyHeader = azure ? AZURE_KEY_HEADER : "Authorization";
+	const replaced = Object.keys(configuredHeaders ?? {}).some(name => name.toLowerCase() === keyHeader.toLowerCase());
+	const set: Record<string, string> = replaced ? {} : { [keyHeader]: azure ? apiKey : `Bearer ${apiKey}` };
+	if (model.provider !== "openai-codex" && compactionApi !== "openai-codex-responses") return { headers: { set } };
+	const remove: string[] = [];
+	const accountId = getCodexAccountId(apiKey);
+	if (accountId) set[OPENAI_HEADERS.ACCOUNT_ID] = accountId;
+	else remove.push(OPENAI_HEADERS.ACCOUNT_ID);
+	const residency: Record<string, string> = {};
+	applyCodexResidencyHeader(residency, apiKey);
+	if (residency[OPENAI_HEADERS.RESIDENCY]) set[OPENAI_HEADERS.RESIDENCY] = residency[OPENAI_HEADERS.RESIDENCY];
+	else remove.push(OPENAI_HEADERS.RESIDENCY);
+	return { headers: { set, remove } };
+}
+
 /**
  * Generic remote-compaction POST. Two wire shapes are auto-selected by
  * endpoint suffix so a single `compaction.remoteEndpoint` setting can point at
@@ -1181,6 +1244,8 @@ export async function requestRemoteCompaction(
 		apiKey?: string;
 		beforeDispatch?: DispatchHold;
 		onPayload?: SimpleStreamOptions["onPayload"];
+		/** Read the key again for a later send of the call ({@link ApiKeyReread}, from `withAuth`). */
+		rereadApiKey?: ApiKeyReread;
 	},
 ): Promise<RemoteCompactionResponse> {
 	return guardModelRequest(opts.model, () => postRemoteCompaction(endpoint, request, signal, opts));
@@ -1201,6 +1266,8 @@ async function postRemoteCompaction(
 	}
 	const isChatCompletions = /\/chat\/completions\/?$/.test(endpointPath);
 	const headers = new Headers({ "content-type": "application/json" });
+	// The bearer is the key's only on a chat-completions route without a configured `Authorization`.
+	let bearerKey: string | undefined;
 	if (isChatCompletions) {
 		if (opts.apiKey) headers.set("Authorization", `Bearer ${opts.apiKey}`);
 		const resolveHeaders = model.resolveHeaders;
@@ -1212,6 +1279,10 @@ async function postRemoteCompaction(
 		if (configuredHeaders) {
 			for (const name in configuredHeaders) headers.set(name, configuredHeaders[name]!);
 		}
+		const configuredBearer = Object.keys(configuredHeaders ?? {}).some(
+			name => name.toLowerCase() === "authorization",
+		);
+		if (!configuredBearer && opts.apiKey) bearerKey = opts.apiKey;
 	}
 
 	let body: unknown = isChatCompletions
@@ -1228,13 +1299,24 @@ async function postRemoteCompaction(
 	const replacement = await opts.onPayload?.(body, model, signal);
 	if (replacement !== undefined) body = replacement;
 
+	const source =
+		bearerKey === undefined
+			? undefined
+			: createSendCredentialSource({ admitted: bearerKey, reread: opts.rereadApiKey, signal });
+	// With a source the POST goes out through the call's transport, which runs the source's entry after its own
+	// last wait; the barrier below then only holds and guards it.
+	const fetchImpl = bindSendCredential(
+		source ? transportFetch(model, opts.fetch ?? fetch, opts.beforeDispatch) : preparedFetch(opts.fetch ?? fetch),
+		source,
+		key => ({ headers: { set: { Authorization: `Bearer ${key}` } } }),
+	);
 	// Held before the timeout is armed, sent in the same synchronous step as the
 	// last read of the hold's probe, and timed by a pre-response guard a
 	// holding transport stops, like the Responses request above. The model-call
 	// guards are read in that step too.
 	const response = await dispatchWhenOpen(opts.beforeDispatch, signal, () => {
 		assertModelCallAllowed(model);
-		return (opts.fetch ?? fetch)(endpoint, {
+		return fetchImpl(endpoint, {
 			method: "POST",
 			headers,
 			body: stringifyJson(body),

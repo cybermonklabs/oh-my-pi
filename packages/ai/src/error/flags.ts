@@ -1,4 +1,5 @@
 import { isUnexpectedSocketCloseMessage } from "@oh-my-pi/pi-utils/fetch-retry";
+import { isCredentialFailure } from "@oh-my-pi/pi-utils/send-credential";
 import type { Api, AssistantMessage, Usage } from "../types";
 import { AwsCredentialsError } from "./aws";
 import {
@@ -73,6 +74,16 @@ export const Flag = {
 	 * can set it.
 	 */
 	Connection: 0x0000_0400,
+	/**
+	 * Preparing the call's credential from a key it resolved for a send failed
+	 * (`markCredentialFailure` in pi-utils). No provider-layer retry resends
+	 * such a failure; session-level recovery decides by the other kinds.
+	 *
+	 * 0x400 and 0x800 are taken, and 0x200 (512) is inside the raw-status lane:
+	 * a raw 520 or 529 carries it. So `is` and every kind read take a bit below
+	 * {@link Flag.Class} only from a classified id.
+	 */
+	CredentialPreparation: 0x0000_0200,
 	/** HTTP 413 byte/media rejection — token compaction cannot shrink bytes or media budgets (#9235). */
 	PayloadRejected: 0x8000_0000,
 } as const;
@@ -100,6 +111,7 @@ const KIND_MASK =
 	Flag.FastModeUnsupported |
 	Flag.CacheControlUnsupported |
 	Flag.Connection |
+	Flag.CredentialPreparation |
 	Flag.OAuthExpiry;
 
 const RETRIABLE_KINDS =
@@ -527,7 +539,10 @@ export function create(...flags: number[]): number {
 }
 
 export function is(id: number | undefined, flag: Flag): boolean {
-	return ((id ?? 0) & flag) !== 0;
+	const bits = id ?? 0;
+	// Below Flag.Class an unclassified id is a raw HTTP status, not a kind.
+	if (flag < Flag.Class && !isClassified(bits)) return false;
+	return (bits & flag) !== 0;
 }
 
 export function retriable(id: number | undefined, opts?: { replayUnsafe?: boolean }): boolean {
@@ -540,6 +555,11 @@ export function retriable(id: number | undefined, opts?: { replayUnsafe?: boolea
 
 function isClassified(id: number | undefined): boolean {
 	return ((id ?? 0) & Flag.Class) !== 0;
+}
+
+/** The kind bits of `id`: none for an unclassified id, which is a raw HTTP status. */
+function kindsOf(id: number): number {
+	return isClassified(id) ? id & KIND_MASK : 0;
 }
 
 function statusFromId(id: number | undefined): number | undefined {
@@ -905,7 +925,7 @@ function classifyText(
 }
 
 export function classify(error: unknown, api?: Api): number {
-	let kinds = 0;
+	let kinds = isCredentialFailure(error) ? Flag.CredentialPreparation : 0;
 	const seen = new Set<object>();
 	const causeTokenEvidence = hasCauseTokenContextOverflowEvidence(error);
 	let link: unknown = error;
@@ -921,7 +941,7 @@ export function classify(error: unknown, api?: Api): number {
 			seen.add(link);
 
 			if ("errorId" in link && typeof (link as { errorId: unknown }).errorId === "number") {
-				kinds |= (link as { errorId: number }).errorId & KIND_MASK;
+				kinds |= kindsOf((link as { errorId: number }).errorId);
 			}
 			if ("code" in link && typeof link.code === "string") {
 				if (CYBER_POLICY_PATTERN.test(link.code)) {
@@ -1012,7 +1032,7 @@ export function classify(error: unknown, api?: Api): number {
 
 		const linkStatus = status(link);
 		const textId = classifyText(linkMessage, linkStatus ?? governingTerminalStatus, causeTokenEvidence, api);
-		kinds |= textId & KIND_MASK;
+		kinds |= kindsOf(textId);
 		if (isTerminalClientErrorStatus(linkStatus)) governingTerminalStatus = linkStatus;
 
 		link = typeof link === "object" && "cause" in link ? (link as { cause: unknown }).cause : undefined;
@@ -1130,15 +1150,9 @@ export function isFastModeUnsupported(error: unknown): boolean {
  * decidable here (see {@link CACHE_CONTROL_FIELD_PATTERN}); the caller's retry
  * ladder settles it by replaying.
  * Accessor for {@link Flag.CacheControlUnsupported}.
- *
- * Unlike the high-bit accessors this also requires a classified id. The flag
- * sits in the raw-status lane (see {@link Flag.CacheControlUnsupported}), and
- * while no HTTP status reaches 0x800, `is` is a bare bit test — the extra gate
- * keeps a stray non-HTTP status out of the retry path.
  */
 export function isCacheControlUnsupported(error: unknown): boolean {
-	const id = classify(error);
-	return isClassified(id) && is(id, Flag.CacheControlUnsupported);
+	return is(classify(error), Flag.CacheControlUnsupported);
 }
 
 const CLINE_PASS_SURFACE_GATE_PATTERN = /only available via cline product surfaces/i;
@@ -1202,7 +1216,7 @@ export function classifyMessage(message: {
 		message.errorRetryAfterMs,
 	);
 
-	let kinds = ((existingId ?? 0) | textId) & KIND_MASK;
+	let kinds = kindsOf(existingId ?? 0) | kindsOf(textId);
 	// Two-phase finalization: drop stale status-inferred payload bit when final text proves token overflow (#9235).
 	if (
 		currentStatus === 413 &&

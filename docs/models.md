@@ -55,6 +55,7 @@ providers:
       headers:
          X-Team: platform
       authHeader: true
+      apiKeyMaxAgeSeconds: 60 # whole seconds, 1 or more, for a `!command` apiKey only: run it again once its output is this old
       auth: apiKey
       disableStrictTools: false # set true for Anthropic-compatible endpoints that reject the strict field
       discovery:
@@ -379,6 +380,10 @@ a custom non-AWS `baseUrl` needs `remoteCompaction.enabled: true`, and `enabled:
 [compaction](./compaction.md#summary-generation). The separate Anthropic Messages `/anthropic` route has
 its own [setup](./models.md#claude-on-bedrocks-anthropic-messages-api-anthropic).
 
+### Provider value checks
+
+- `apiKeyMaxAgeSeconds` is a whole number of seconds, 1 or more (at most `Number.MAX_SAFE_INTEGER`); `0`, a negative number, a fraction and a string fail validation with the field named
+
 ### Model value checks
 
 - `id` is required and non-empty; optional `name`, model `baseUrl`, `contextPromotionTarget`, and `compactionModel` must also be non-empty
@@ -405,7 +410,29 @@ providers:
          X-Team-Key: "!bw get password omp-team-key"
 ```
 
-Successful command outputs are cached for the process lifetime, and concurrent requests share an in-flight execution. Failures back off for 30 seconds. When a turn's `apiKey` command produces nothing for a provider that requires a key, the turn fails retryably and auto-retry runs the command again once that backoff has passed, up to 3 times per turn (fewer if `retry.maxRetries` is lower); with `retry.maxDelayMs` below 30 seconds the turn ends without retrying. Other requests, such as title or commit-message generation, still fail at once with a missing key. Refresh callers that request `refreshCommandCredentials` (including the model hub's explicit refresh) and 401 credential recovery invalidate the relevant cached API keys and headers; an ordinary catalog refresh does not. Runtime API-key overrides, including `--api-key`, take precedence over configured credentials.
+A successful command output is kept until a 401 or an explicit credential refresh, and concurrent requests share an in-flight execution. Failures back off for 30 seconds. When a turn's `apiKey` command produces nothing for a provider that requires a key, the turn fails retryably and auto-retry runs the command again once that backoff has passed, up to 3 times per turn (fewer if `retry.maxRetries` is lower); with `retry.maxDelayMs` below 30 seconds the turn ends without retrying. Other requests, such as title or commit-message generation, still fail at once with a missing key. Refresh callers that request `refreshCommandCredentials` (including the model hub's explicit refresh) and 401 credential recovery invalidate the relevant cached API keys and headers; an ordinary catalog refresh does not. After a 401 on a model request, the command runs once more and the request is sent once more with the new key; a second 401 goes back to the caller. Runtime API-key overrides, including `--api-key`, take precedence over configured credentials.
+
+A command that prints a short-lived token, such as a cloud identity token or a token file that another process renews, can set `apiKeyMaxAgeSeconds` on its provider to a value below the token's lifetime, so that its output is not used after the token expires:
+
+```yaml
+providers:
+   my-gateway:
+      baseUrl: https://gateway.example.com/v1
+      apiKey: "!gcloud auth print-identity-token --audiences=my-gateway"
+      apiKeyMaxAgeSeconds: 60
+```
+
+With the setting, a resolution reuses the cached output while its age is below the limit. The age counts from the start of the run that printed the output, as the larger of the time on a monotonic clock and on the wall clock, so neither a backward step of the system clock nor a sleep of the host makes an old key look new. The age is checked each time the key is resolved: for each request, for each attempt of the 401 retry, and before each later send of the same request, such as a retry after a 429, a fallback request, or a resend after the provider rejects a compressed body. A later send that waits on `/pause` or another dispatch hold resolves the key after the wait. The first send of a request carries the key resolved for that request, with one exception: on Devin, GitLab Duo, Codex over SSE and remote compaction through the Codex transport, a first send that a dispatch hold delayed resolves the key again after the hold, together with the tokens made from it. Once the age reaches the limit, that resolution runs the command, and any resolution that finds the output too old while the command runs waits for that same run. When a provider with the setting has started or joined a run, a 401 that comes while the run is in flight waits for it instead of starting another run.
+
+With the setting, the `Authorization` header that `authHeader: true` adds, and a header whose configured value is the same `!command` as `apiKey`, carry the same key as the send they go with, unless a header set later, such as one in `modelOverrides` or one passed with the request, replaces them. Other header `!command` values have no age limit.
+
+Providers that use the same `!command` share its cached output and a run in flight, but each applies only its own limit. A provider without the setting never runs the command because the output is old, and counts the 30-second failure backoff on the wall clock alone.
+
+When an age re-run fails or prints nothing, the request sends the last successful output, OMP logs a warning, and the command waits 30 seconds before it runs again, counted on both clocks as the age is. With the setting, if reading the key again or building the request's credential from it fails for a later send of the same request, such as a failed token exchange, the request fails with that error instead of being retried or sent to another endpoint. A 401 runs the command once more and sends the request once more with the new key, through the model registry, `AuthStorage` key resolution and the auth gateway alike; a second 401 goes back to the caller.
+
+With the setting, clients, discovery probes and uploads resolve the key again for each later request or new connection instead of keeping the key they started with. The OpenAI Responses and Codex WebSockets send the key only when they connect, so a request whose key has changed opens a new connection instead of reusing the open one.
+
+`apiKeyMaxAgeSeconds` has no effect when `apiKey` is not a `!command`, when the provider has no `apiKey`, or under a runtime API-key override such as `--api-key`. Providers registered by extensions do not take it. Without the field, a command output is kept as described above.
 
 ## Merge and override order
 

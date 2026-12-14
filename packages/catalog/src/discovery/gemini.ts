@@ -1,9 +1,11 @@
 import { type } from "@oh-my-pi/omptype";
+import { isCredentialFailure } from "@oh-my-pi/pi-utils";
 import { readJsonInSlices } from "@oh-my-pi/pi-utils/event-loop-slice";
 import { getBundledModels } from "../models";
 import { toModelSpec } from "../provider-models/bundled-references";
 import type { FetchImpl, Model, ModelSpec } from "../types";
 import { discoveryFetch } from "../utils";
+import { bindDiscoveryCredential, type DiscoveryKeySource } from "./key-source";
 
 const GOOGLE_GENERATIVE_AI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
 const DEFAULT_PAGE_SIZE = 100;
@@ -56,7 +58,7 @@ const geminiModelListResponseSchema = type({
 /**
  * Configuration for Google Generative AI model discovery.
  */
-export interface GeminiDiscoveryOptions {
+export interface GeminiDiscoveryOptions extends DiscoveryKeySource {
 	/** API key for the Google Generative AI public endpoint. */
 	apiKey: string;
 	/** Optional endpoint override for testing or proxying. */
@@ -84,7 +86,9 @@ export async function fetchGeminiModels(
 		return null;
 	}
 
-	const fetchImpl = discoveryFetch(options.fetch);
+	const fetchImpl = bindDiscoveryCredential(discoveryFetch(options.fetch), options, options.apiKey, apiKey => ({
+		headers: { set: { "x-goog-api-key": apiKey } },
+	}));
 	const baseUrl = normalizeBaseUrl(options.baseUrl);
 	const pageSize = normalizePositiveInt(options.pageSize, DEFAULT_PAGE_SIZE);
 	const maxPages = normalizePositiveInt(options.maxPages, DEFAULT_MAX_PAGES);
@@ -105,7 +109,8 @@ export async function fetchGeminiModels(
 				headers: { "x-goog-api-key": options.apiKey },
 				signal: options.signal,
 			});
-		} catch {
+		} catch (error) {
+			if (isCredentialFailure(error)) throw error;
 			return null;
 		}
 

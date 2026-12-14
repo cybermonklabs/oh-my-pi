@@ -1,10 +1,11 @@
 import { type } from "@oh-my-pi/omptype";
-import type { FetchImpl } from "@oh-my-pi/pi-utils";
+import { type FetchImpl, isCredentialFailure, unboundFetch } from "@oh-my-pi/pi-utils";
 import { readJsonInSlices } from "@oh-my-pi/pi-utils/event-loop-slice";
 import { collapseVariants, type VariantCollapseTable } from "../compat/collapse";
 import type { AntigravityModelWireProfile, ModelSpec } from "../types";
 import { discoveryFetch, toPositiveNumber } from "../utils";
 import { ensureAntigravityVersion, getAntigravityHeaders } from "../wire/gemini-headers";
+import { bearerCredential, bindDiscoveryCredential, type DiscoveryKeySource } from "./key-source";
 
 export const ANTIGRAVITY_PRIMARY_ENDPOINT = "https://daily-cloudcode-pa.googleapis.com";
 export const ANTIGRAVITY_SANDBOX_ENDPOINT = "https://daily-cloudcode-pa.sandbox.googleapis.com";
@@ -153,7 +154,7 @@ const AntigravityDiscoveryApiResponseSchema = type({
 /**
  * Options for fetching Antigravity discovery models.
  */
-export interface FetchAntigravityDiscoveryModelsOptions {
+export interface FetchAntigravityDiscoveryModelsOptions extends DiscoveryKeySource {
 	/** OAuth access token used as `Authorization: Bearer <token>`. */
 	token: string;
 	/** Optional endpoint override. Defaults to Antigravity fallback endpoints. */
@@ -294,10 +295,11 @@ async function fetchAntigravityDiscoveryResponse(
 	options: FetchAntigravityDiscoveryModelsOptions,
 ): Promise<AntigravityDiscoveryResponse | null> {
 	if (options.userAgent === undefined) {
-		await ensureAntigravityVersion(options.fetcher ?? fetch, options.signal);
+		// The version manifest carries no key, so it takes no part in a caller's credential binding.
+		await ensureAntigravityVersion(unboundFetch(options.fetcher ?? fetch), options.signal);
 	}
 
-	const fetcher = discoveryFetch(options.fetcher);
+	const fetcher = bindDiscoveryCredential(discoveryFetch(options.fetcher), options, options.token, bearerCredential);
 	const endpoints = options.endpoint
 		? [trimTrailingSlashes(options.endpoint)]
 		: DEFAULT_ANTIGRAVITY_DISCOVERY_ENDPOINTS.map(trimTrailingSlashes);
@@ -317,7 +319,8 @@ async function fetchAntigravityDiscoveryResponse(
 				body: JSON.stringify(options.projectId ? { project: options.projectId } : {}),
 				signal: options.signal,
 			});
-		} catch {
+		} catch (error) {
+			if (isCredentialFailure(error)) throw error;
 			transientFailure = true;
 			continue;
 		}

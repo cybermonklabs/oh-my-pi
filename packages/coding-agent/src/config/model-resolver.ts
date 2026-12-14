@@ -344,7 +344,9 @@ function resolveBedrockInferenceProfileModelId(
 		contextWindow: null,
 		maxTokens: null,
 		...(template.headers ? { headers: template.headers } : {}),
-		...(template.resolveHeaders ? { resolveHeaders: template.resolveHeaders } : {}),
+		...(template.resolveHeaders
+			? { resolveHeaders: template.resolveHeaders, credentialHeaders: template.credentialHeaders }
+			: {}),
 		...(template.transport !== undefined ? { transport: template.transport } : {}),
 		...(template.guardrailIdentifier !== undefined ? { guardrailIdentifier: template.guardrailIdentifier } : {}),
 		...(template.guardrailVersion !== undefined ? { guardrailVersion: template.guardrailVersion } : {}),

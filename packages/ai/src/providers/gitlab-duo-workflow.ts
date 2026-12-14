@@ -4,6 +4,12 @@ import {
 	discoverGitLabDuoWorkflowRuntimeNamespace,
 	type GitLabDuoWorkflowNamespaceSelection,
 } from "@oh-my-pi/pi-catalog/discovery/gitlab-duo-workflow";
+import {
+	attachSendCredential,
+	currentSendCredential,
+	isCredentialFailure,
+	unboundFetch,
+} from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { assertModelCallAllowed, ModelCallRefusedError } from "../model-call-guard";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
@@ -23,11 +29,11 @@ import type {
 	ToolResultMessage,
 } from "../types";
 import { normalizeSystemPrompts } from "../utils";
-import { dispatchWhenOpen, reportDispatch } from "../utils/dispatch-hold";
+import { dispatchPreparedWhenOpen, dispatchWhenOpen, reportDispatch } from "../utils/dispatch-hold";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { armPreResponseTimeout } from "../utils/idle-iterator";
 import { toolWireSchema } from "../utils/schema/wire";
-import { withoutDispatchHold, withoutDispatchReport } from "../utils/transport-fetch";
+import { bindCallCredential, withoutDispatchHold, withoutDispatchReport } from "../utils/transport-fetch";
 import chatmlHistoryNote from "./gitlab-duo-workflow-chatml-note.md" with { type: "text" };
 import { redactSensitiveCredentials } from "./transform-messages";
 
@@ -379,11 +385,11 @@ export interface GitLabDuoWorkflowActiveSession {
 	workflowId: string;
 	startPayload: GitLabDuoWorkflowStartRequest;
 	ws: GitLabDuoWorkflowWebSocketLike;
-	// Best-effort server-side stop for THIS workflow, captured with its own
-	// fetch/baseUrl/apiKey so `ProviderSessionState.close()` (session reset/dispose)
-	// can stop a workflow the server is still running, even though it holds none of
-	// that context itself. Fire-and-forget; never throws.
-	stop?: () => void;
+	// Best-effort server-side stop for THIS workflow, captured with the fetch, baseUrl
+	// and key of the call that started it, so `ProviderSessionState.close()` (session
+	// reset/dispose) and a later call that resumes the workflow can stop a workflow the
+	// server is still running, as a later send of that call. Never rejects.
+	stop?: () => Promise<void>;
 	pendingActions?: GitLabDuoWorkflowActionDescriptor[];
 	checkpointAgentContentByKey?: Record<string, string>;
 	checkpointAgentContentSignatures?: Record<string, true>;
@@ -913,7 +919,7 @@ function createGitLabDuoWorkflowProviderSessionState(): GitLabDuoWorkflowProvide
 			// is being reset/disposed, so no resume will return the result; without this
 			// PATCH a workflow the server is still running on OMP would be stranded.
 			try {
-				state.active?.stop?.();
+				void state.active?.stop?.();
 			} catch {
 				// Best-effort: never let a stop failure block disposal.
 			}
@@ -1079,6 +1085,8 @@ interface GitLabDuoWorkflowNamespaceSetup {
 	startPayload: GitLabDuoWorkflowStartRequest;
 	webSocketProjectId: string | undefined;
 	workflowConnection: GitLabDuoWorkflowDirectAccessConnection;
+	/** The raw key whose PAT minted `workflowConnection`. */
+	workflowConnectionKey: string;
 	workflowId: string;
 	selectedModelIdentifier: string;
 }
@@ -1092,10 +1100,16 @@ async function runGitLabDuoWorkflow(
 	const apiKey = options.apiKey;
 	if (!apiKey) throw new AIError.MissingApiKeyError("gitlab-duo-agent");
 	const baseUrl = normalizeGitLabBaseUrl(model.baseUrl || DEFAULT_GITLAB_BASE_URL);
+	const credential = options.sendCredential;
 	// Setup REST calls (`/api/graphql`, `/direct_access`, `/workflows`) still wait on the caller's dispatch hold,
 	// but they carry namespace and workflow identifiers rather than the conversation: the model dispatch is
 	// reported only when the WebSocket sends the model frame below (`reportDispatch(options.beforeDispatch)`).
-	const fetchImpl = options.fetch ? withoutDispatchReport(options.fetch) : fetch;
+	// Every REST send carries the call's PAT as `Authorization`, rebuilt from the call's source for each send after the first.
+	const fetchImpl = bindCallCredential(
+		options.fetch ? withoutDispatchReport(options.fetch) : fetch,
+		credential,
+		pat => ({ headers: { set: { Authorization: `Bearer ${pat}` } } }),
+	);
 	const providerSessionState = getGitLabDuoWorkflowProviderSessionState(
 		options.providerSessionState,
 		baseUrl,
@@ -1125,7 +1139,12 @@ async function runGitLabDuoWorkflow(
 		);
 		pendingSession.pendingActions = undefined;
 		const resumeResult = await resumeGitLabDuoWorkflowSocket(
-			{ fetchImpl, baseUrl, apiKey, workflowId: pendingSession.workflowId, state, providerSessionState },
+			{
+				stop: () =>
+					pendingSession.stop?.() ?? stopGitLabDuoWorkflow(fetchImpl, baseUrl, apiKey, pendingSession.workflowId),
+				state,
+				providerSessionState,
+			},
 			() => runGitLabDuoWorkflowSocket(pendingSession.ws, pendingSession.startPayload, state, options, responses),
 		);
 		// A stall on the resumed socket means the server-side turn stopped advancing even
@@ -1141,7 +1160,11 @@ async function runGitLabDuoWorkflow(
 		session.pauseBuffer = [];
 		const sessionWorkflowId = session.workflowId;
 		const resumeResult = await resumeGitLabDuoWorkflowSocket(
-			{ fetchImpl, baseUrl, apiKey, workflowId: sessionWorkflowId, state, providerSessionState },
+			{
+				stop: () => session.stop?.() ?? stopGitLabDuoWorkflow(fetchImpl, baseUrl, apiKey, sessionWorkflowId),
+				state,
+				providerSessionState,
+			},
 			() => runGitLabDuoWorkflowSocket(session.ws, session.startPayload, state, options, undefined, replay),
 		);
 		// As with the action resume, a stall falls through to a fresh-workflow seed
@@ -1175,7 +1198,7 @@ async function runGitLabDuoWorkflow(
 			// Ignore close failures from already-closed sockets.
 		}
 		if (providerSessionState) providerSessionState.active = undefined;
-		await stopGitLabDuoWorkflow(fetchImpl, baseUrl, apiKey, pendingSession.workflowId);
+		await (pendingSession.stop?.() ?? stopGitLabDuoWorkflow(fetchImpl, baseUrl, apiKey, pendingSession.workflowId));
 	}
 	const workflowDefinition = resolveGitLabDuoWorkflowDefinition(options.workflowDefinition);
 	const explicitNamespace = hasGitLabDuoWorkflowExplicitNamespace(options);
@@ -1263,6 +1286,8 @@ async function runGitLabDuoWorkflow(
 					workflowDefinition,
 					options.signal,
 				);
+		// The key that direct_access request carried: the call's newest one once a send resolved.
+		const workflowConnectionKey = (await currentSendCredential(credential?.source)) ?? apiKey;
 		const workflowId =
 			options.workflowId ??
 			(await createGitLabDuoWorkflow(
@@ -1312,6 +1337,7 @@ async function runGitLabDuoWorkflow(
 			startPayload,
 			webSocketProjectId,
 			workflowConnection,
+			workflowConnectionKey,
 			workflowId,
 			selectedModelIdentifier,
 		};
@@ -1325,6 +1351,8 @@ async function runGitLabDuoWorkflow(
 		try {
 			setup = await setupForNamespace(cachedNamespace);
 		} catch (cachedError) {
+			// A credential preparation failure says nothing about the namespace, and rediscovery would need the same credential.
+			if (isCredentialFailure(cachedError)) throw cachedError;
 			// The cached account namespace no longer works (revoked access, deleted
 			// group, membership change). Drop it and re-discover once from scratch.
 			traceGitLabDuoWorkflow("namespace.cache_invalidate", {
@@ -1363,6 +1391,15 @@ async function runGitLabDuoWorkflow(
 	const restProjectId = setup.restProjectId;
 	const webSocketProjectId = setup.webSocketProjectId;
 	let workflowConnection = setup.workflowConnection;
+	// The raw key whose PAT minted `workflowConnection`.
+	let workflowConnectionKey = setup.workflowConnectionKey;
+	// The connection minted from each key this call sent; the admitted key's names the as-built handshake carries.
+	const connections = new Map<string, GitLabDuoWorkflowDirectAccessConnection>([
+		[setup.workflowConnectionKey, setup.workflowConnection],
+	]);
+	if (credential && !connections.has(credential.source.admitted)) {
+		connections.set(credential.source.admitted, setup.workflowConnection);
+	}
 	const selectedModelIdentifier = setup.selectedModelIdentifier;
 	let workflowId = setup.workflowId;
 	let startPayload = setup.startPayload;
@@ -1402,6 +1439,96 @@ async function runGitLabDuoWorkflow(
 			hard: GITLAB_DUO_WORKFLOW_GOAL_HARD_OVERFLOW_BYTES,
 		});
 	}
+	const route: GitLabDuoWorkflowSocketRoute = {
+		projectId: webSocketProjectId,
+		// Pass the resolved namespace/root even when no numeric project id is
+		// available (project path unresolved, or auto-discovery found none): the
+		// REST direct_access/create calls may be namespace- or path-scoped, but the
+		// socket must still route inside the selected namespace. Dropping them with
+		// the project would leave the socket scope-less, free to route or fail outside it.
+		namespaceId: restNamespaceId,
+		rootNamespaceId: restNamespaceId,
+		selectedModelIdentifier,
+		workflowDefinition,
+		originBaseUrl: baseUrl,
+	};
+	// The workflow tokens are minted from a PAT by derived steps of a handshake: after its hold, unheld, with no
+	// entry and no claim of their own.
+	const mintFetch = unboundFetch(withoutDispatchHold(fetchImpl));
+	// The workflow token is derived from the PAT: a handshake whose round reads a PAT that
+	// minted no connection yet mints one from it.
+	const connectionFor = async (rawKey: string): Promise<GitLabDuoWorkflowDirectAccessConnection> => {
+		const known = connections.get(rawKey);
+		if (known) return known;
+		const minted = await requestGitLabDuoWorkflowDirectAccess(
+			mintFetch,
+			baseUrl,
+			credential?.derive(rawKey).apiKey ?? rawKey,
+			setup.rootNamespaceId,
+			restProjectId,
+			workflowDefinition,
+			options.signal,
+		);
+		connections.set(rawKey, minted);
+		return minted;
+	};
+	// Each new handshake is a physical send of the call: the first carries the connection setup minted, a later
+	// one reads the PAT again after its hold and opens with the connection that PAT minted. `run` attaches its
+	// handlers in the same step that creates the socket, so no event is missed.
+	const openSocket = (
+		run: (ws: GitLabDuoWorkflowWebSocketLike) => Promise<GitLabDuoWorkflowSocketResult>,
+	): Promise<GitLabDuoWorkflowSocketResult> => {
+		let handshake = workflowConnection;
+		let handshakeKey = workflowConnectionKey;
+		const headers = gitLabDuoWorkflowSocketHeaders(workflowConnection, route);
+		const init: RequestInit = options.workflowToken
+			? { headers, signal: options.signal }
+			: attachSendCredential({ headers, signal: options.signal }, credential?.source, async rawKey => {
+					handshake = await connectionFor(rawKey);
+					handshakeKey = rawKey;
+					return {};
+				});
+		return dispatchPreparedWhenOpen(
+			options.beforeDispatch,
+			gitLabDuoWorkflowSocketUrl(workflowConnection, route),
+			init,
+			() => {
+				const url = gitLabDuoWorkflowSocketUrl(workflowConnection, route);
+				traceGitLabDuoWorkflow("websocket.create", { url });
+				return run(
+					(options.webSocketFactory ?? defaultGitLabDuoWorkflowWebSocketFactory)(url, {
+						headers: gitLabDuoWorkflowSocketHeaders(workflowConnection, route),
+					}),
+				);
+			},
+			{
+				guard: () => assertModelCallAllowed(model),
+				// The socket authenticates at its handshake with the token GitLab minted for the round's PAT, and
+				// a pause can outlast it. One that has aged out is minted afresh here, after the hold answered and
+				// the call's list chose the PAT, and before the hold's last check, so a pause landing while it is
+				// minted sends the barrier round again.
+				authorize: async (_input, prepared) => {
+					workflowConnection = handshake;
+					workflowConnectionKey = handshakeKey;
+					if (workflowConnection.refreshAt === undefined || Date.now() < workflowConnection.refreshAt) {
+						return prepared;
+					}
+					workflowConnection = await requestGitLabDuoWorkflowDirectAccess(
+						mintFetch,
+						baseUrl,
+						credential?.derive(workflowConnectionKey).apiKey ?? workflowConnectionKey,
+						rootNamespaceId,
+						restProjectId,
+						workflowDefinition,
+						options.signal,
+					);
+					handshake = workflowConnection;
+					connections.set(workflowConnectionKey, workflowConnection);
+					return prepared;
+				},
+			},
+		);
+	};
 	let lastSocketResult: GitLabDuoWorkflowSocketResult = "closed";
 	let timeoutReconnected = false;
 	let stepLimitRestarts = 0;
@@ -1422,62 +1549,20 @@ async function runGitLabDuoWorkflow(
 			// and a fresh workflow after an idle timeout, a step limit, a stall or a generic error. Each reads
 			// the model-call guards in that same step, after the hold, and the socket reads them again in the
 			// step of the goal; a held run throws out of the loop, and the `finally` below stops the workflow.
-			lastSocketResult = await dispatchWhenOpen(
-				options.beforeDispatch,
-				options.signal,
-				() => {
-					assertModelCallAllowed(model);
-					const ws = openGitLabDuoWorkflowSocket(workflowConnection.baseUrl ?? baseUrl, {
-						token: workflowConnection.token,
-						projectId: webSocketProjectId,
-						// Pass the resolved namespace/root even when no numeric project id is
-						// available (project path unresolved, or auto-discovery found none): the
-						// REST direct_access/create calls may be namespace- or path-scoped, but the
-						// socket must still route inside the selected namespace. Dropping them with
-						// the project left the socket scope-less and could route/fail outside it.
-						namespaceId: restNamespaceId,
-						rootNamespaceId: restNamespaceId,
-						selectedModelIdentifier,
-						workflowDefinition,
-						serviceEndpoint: workflowConnection.serviceEndpoint,
-						extraHeaders: workflowConnection.headers,
-						originBaseUrl: baseUrl,
-						webSocketFactory: options.webSocketFactory,
-					});
-					if (providerSessionState) {
-						// Capture the CURRENT workflow id (it is reassigned across timeout/step-limit/
-						// retry restarts) so a later session-dispose stops the right workflow.
-						const stopWorkflowId = workflowId;
-						providerSessionState.active = {
-							workflowId,
-							startPayload,
-							ws,
-							stop: () => {
-								void stopGitLabDuoWorkflow(fetchImpl, baseUrl, apiKey, stopWorkflowId);
-							},
-						};
-					}
-					return runGitLabDuoWorkflowSocket(ws, startPayload, state, options);
-				},
-				// The socket authenticates at its handshake with a token GitLab
-				// minted during setup, and a pause can outlast it. One that has
-				// aged out is minted afresh here, after the hold answered and before
-				// its last check, so a pause landing while it is minted sends the
-				// barrier round again. Minting is the request's own credential
-				// prerequisite and goes out unheld (see `withoutDispatchHold`).
-				async () => {
-					if (workflowConnection.refreshAt === undefined || Date.now() < workflowConnection.refreshAt) return;
-					workflowConnection = await requestGitLabDuoWorkflowDirectAccess(
-						withoutDispatchHold(fetchImpl),
-						baseUrl,
-						apiKey,
-						rootNamespaceId,
-						restProjectId,
-						workflowDefinition,
-						options.signal,
-					);
-				},
-			);
+			lastSocketResult = await openSocket(ws => {
+				if (providerSessionState) {
+					// Capture the CURRENT workflow id (it is reassigned across timeout/step-limit/
+					// retry restarts) so a later session-dispose stops the right workflow.
+					const stopWorkflowId = workflowId;
+					providerSessionState.active = {
+						workflowId,
+						startPayload,
+						ws,
+						stop: () => stopGitLabDuoWorkflow(fetchImpl, baseUrl, apiKey, stopWorkflowId),
+					};
+				}
+				return runGitLabDuoWorkflowSocket(ws, startPayload, state, options);
+			});
 			if (lastSocketResult === "approval") {
 				startPayload = buildGitLabDuoWorkflowApprovalStartRequest(startPayload);
 				state.lastApprovalStatus = undefined;
@@ -1669,7 +1754,9 @@ async function fetchGitLabDuoWorkflowAvailableModels(
 		const payload: unknown = await response.json();
 		const models = getRecord(getRecord(payload, "data"), "aiChatAvailableModels");
 		return parseGitLabAvailableModelsPayload(models);
-	} catch {
+	} catch (error) {
+		// A failure to obtain the call's credential must fail the call, not fall back to defaults.
+		if (isCredentialFailure(error)) throw error;
 		// The REST deadline surfaces as an AbortError/TimeoutError here; matches the
 		// pre-fix transient-network behavior (undefined -> caller falls back to defaults),
 		// so a stalled models fetch degrades rather than hanging the whole stream.
@@ -1716,7 +1803,8 @@ async function resolveGitLabDuoWorkflowNumericProjectId(
 		if (!response.ok) return undefined;
 		const payload: unknown = await response.json();
 		return getRecordString(payload, "id");
-	} catch {
+	} catch (error) {
+		if (isCredentialFailure(error)) throw error;
 		// Timeout / abort behaves like a transient network fault: undefined leaves the
 		// caller to fall back to the workflow's namespace-only routing rather than block
 		// the stream on a hanging project lookup.
@@ -1766,7 +1854,9 @@ async function discoverGitLabDuoWorkflowProject(
 			const id = getRecordString(first, "id");
 			const path = getRecordString(first, "path_with_namespace");
 			if (id && path) return { id, path };
-		} catch {
+		} catch (error) {
+			// The next endpoint would need the same credential.
+			if (isCredentialFailure(error)) throw error;
 			// Timeout/abort on one endpoint: fall through to the next fallback rather than
 			// aborting discovery. Each endpoint gets its own fresh REST budget.
 		}
@@ -1927,6 +2017,9 @@ async function stopGitLabDuoWorkflow(
 	// leave the remote workflow running — and billing — until a human resumes.
 	// The rest of the transport (proxy, CA bundle, User-Agent, PI_REQ_DEBUG)
 	// still applies.
+	//
+	// A later send of the call, the stop reads the call's key again under its
+	// fresh timeout signal.
 	const stopFetch = withoutDispatchHold(fetchImpl);
 	try {
 		await stopFetch(gitLabApiUrl(baseUrl, `/api/v4/ai/duo_workflows/workflows/${encodeURIComponent(workflowId)}`), {
@@ -1994,34 +2087,42 @@ async function ensureGitLabDuoWorkflowSettings(
 		traceGitLabDuoWorkflow("settings.ensure", { status: response.status, ok: response.ok });
 		return response.status < 500;
 	} catch (error) {
+		if (isCredentialFailure(error)) throw error;
 		traceGitLabDuoWorkflow("settings.ensure_error", { error: gitLabDuoWorkflowErrorText(error) });
 		return false;
 	}
 }
 
-function openGitLabDuoWorkflowSocket(
-	baseUrl: string,
-	options: {
-		token: string;
-		projectId?: string;
-		namespaceId?: string;
-		rootNamespaceId?: string;
-		selectedModelIdentifier?: string;
-		originBaseUrl?: string;
-		workflowDefinition?: GitLabDuoWorkflowDefinition;
-		serviceEndpoint?: boolean;
-		extraHeaders?: Record<string, string>;
-		webSocketFactory?: GitLabDuoWorkflowWebSocketFactory;
-	},
-): GitLabDuoWorkflowWebSocketLike {
-	const url = buildGitLabDuoWorkflowWebSocketUrl(baseUrl, options);
-	const headers = buildGitLabDuoWorkflowWebSocketHeaders({
-		...options,
-		baseUrl: normalizeGitLabBaseUrl(options.originBaseUrl ?? baseUrl),
+/** Where a workflow socket routes, apart from the connection direct_access issued. */
+interface GitLabDuoWorkflowSocketRoute {
+	projectId?: string;
+	namespaceId?: string;
+	rootNamespaceId?: string;
+	selectedModelIdentifier?: string;
+	originBaseUrl: string;
+	workflowDefinition?: GitLabDuoWorkflowDefinition;
+}
+
+function gitLabDuoWorkflowSocketUrl(
+	connection: GitLabDuoWorkflowDirectAccessConnection,
+	route: GitLabDuoWorkflowSocketRoute,
+): string {
+	return buildGitLabDuoWorkflowWebSocketUrl(connection.baseUrl ?? route.originBaseUrl, {
+		...route,
+		serviceEndpoint: connection.serviceEndpoint,
 	});
-	const factory = options.webSocketFactory ?? defaultGitLabDuoWorkflowWebSocketFactory;
-	traceGitLabDuoWorkflow("websocket.create", { url });
-	return factory(url, { headers });
+}
+
+function gitLabDuoWorkflowSocketHeaders(
+	connection: GitLabDuoWorkflowDirectAccessConnection,
+	route: GitLabDuoWorkflowSocketRoute,
+): Record<string, string> {
+	return buildGitLabDuoWorkflowWebSocketHeaders({
+		...route,
+		token: connection.token,
+		extraHeaders: connection.headers,
+		baseUrl: normalizeGitLabBaseUrl(route.originBaseUrl),
+	});
 }
 function defaultGitLabDuoWorkflowWebSocketFactory(
 	url: string,
@@ -2781,10 +2882,8 @@ function finalizeGitLabDuoWorkflowResumeResult(
 // so the next turn never resumes a dead socket or strands the workflow.
 async function resumeGitLabDuoWorkflowSocket(
 	args: {
-		fetchImpl: FetchImpl;
-		baseUrl: string;
-		apiKey: string;
-		workflowId: string;
+		/** Stops the resumed workflow through the call that started it. */
+		stop: () => Promise<void>;
 		state: GitLabDuoWorkflowStreamState;
 		providerSessionState: GitLabDuoWorkflowProviderSessionState | undefined;
 	},
@@ -2797,7 +2896,7 @@ async function resumeGitLabDuoWorkflowSocket(
 		if (args.providerSessionState) {
 			args.providerSessionState.active = undefined;
 		}
-		await stopGitLabDuoWorkflow(args.fetchImpl, args.baseUrl, args.apiKey, args.workflowId);
+		await args.stop();
 		throw error;
 	}
 	// A stall on the resumed socket must NOT finalize the stream: the caller re-seeds a
@@ -2806,7 +2905,7 @@ async function resumeGitLabDuoWorkflowSocket(
 	// owns a clean slate, but leave the stream open for the fresh run.
 	if (socketResult === "stalled") {
 		if (args.providerSessionState) args.providerSessionState.active = undefined;
-		await stopGitLabDuoWorkflow(args.fetchImpl, args.baseUrl, args.apiKey, args.workflowId);
+		await args.stop();
 		return socketResult;
 	}
 	finalizeGitLabDuoWorkflowResumeResult(args.state, args.providerSessionState, socketResult);
@@ -2816,7 +2915,7 @@ async function resumeGitLabDuoWorkflowSocket(
 	// workflow `finally` and send the stop PATCH so a half-open/dropped socket after a
 	// tool result never strands the server-side workflow with no local handle left.
 	if (socketResult === "closed" || socketResult === "timeout") {
-		await stopGitLabDuoWorkflow(args.fetchImpl, args.baseUrl, args.apiKey, args.workflowId);
+		await args.stop();
 	}
 	return socketResult;
 }
@@ -3164,6 +3263,8 @@ export async function resolveGitLabDuoWorkflowNamespaceSelection(
 			cwd: options.cwd,
 		});
 	} catch (error) {
+		// The replacement carries no cause, so a credential preparation failure would lose its mark.
+		if (isCredentialFailure(error)) throw error;
 		throw new AIError.ProviderResponseError(
 			`GitLab Duo Workflow runtime namespace resolution failed: ${gitLabDuoWorkflowErrorText(error)}`,
 			{ provider: "gitlab-duo-agent", kind: "runtime" },

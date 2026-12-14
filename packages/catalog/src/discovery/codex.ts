@@ -1,10 +1,12 @@
 import { type } from "@oh-my-pi/omptype";
+import { isCredentialFailure } from "@oh-my-pi/pi-utils";
 import { readJsonInSlices } from "@oh-my-pi/pi-utils/event-loop-slice";
 import { compareRevision, parseRevision } from "../compat/revision";
 import { classifyModel } from "../compat/taxonomy";
 import { getBundledModels } from "../models";
 import type { FetchImpl, ModelSpec } from "../types";
 import { discoveryFetch, parseServiceTierIds } from "../utils";
+import { bearerCredential, bindDiscoveryCredential, type DiscoveryKeySource } from "./key-source";
 import { CODEX_BASE_URL, CODEX_CLIENT_VERSION, OPENAI_HEADER_VALUES, OPENAI_HEADERS } from "../wire/codex";
 
 const DEFAULT_MODEL_LIST_PATHS = ["/codex/models", "/models"] as const;
@@ -88,7 +90,7 @@ interface NormalizedCodexModel {
 /**
  * Fetch options for OpenAI Codex model discovery.
  */
-export interface CodexModelDiscoveryOptions {
+export interface CodexModelDiscoveryOptions extends DiscoveryKeySource {
 	/** OAuth access token used for `Authorization: Bearer ...`. */
 	accessToken: string;
 	/** ChatGPT account id value used for `chatgpt-account-id` header. */
@@ -128,7 +130,12 @@ export interface CodexModelDiscoveryResult {
  * Returns `{ models: [] }` when a route succeeds but yields no usable models.
  */
 export async function fetchCodexModels(options: CodexModelDiscoveryOptions): Promise<CodexModelDiscoveryResult | null> {
-	const fetchFn = discoveryFetch(options.fetchFn);
+	const fetchFn = bindDiscoveryCredential(
+		discoveryFetch(options.fetchFn),
+		options,
+		options.accessToken,
+		bearerCredential,
+	);
 	const baseUrl = normalizeBaseUrl(options.baseUrl);
 	const paths = normalizePaths(options.paths);
 	const clientVersion = normalizeClientVersion(options.clientVersion) ?? CODEX_CLIENT_VERSION;
@@ -144,7 +151,8 @@ export async function fetchCodexModels(options: CodexModelDiscoveryOptions): Pro
 				headers,
 				signal: options.signal,
 			});
-		} catch {
+		} catch (error) {
+			if (isCredentialFailure(error)) throw error;
 			continue;
 		}
 

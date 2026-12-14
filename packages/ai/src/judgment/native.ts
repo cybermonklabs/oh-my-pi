@@ -24,16 +24,24 @@ import { resolveJudgmentQuestionsMax } from "@oh-my-pi/pi-catalog/compat/judgmen
 import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { TYPESAFE_DEFAULT_BASE_URL } from "@oh-my-pi/pi-catalog/discovery";
 import type { Api, FetchImpl } from "@oh-my-pi/pi-catalog/types";
-import { $env, isRecord, parseImageMetadata } from "@oh-my-pi/pi-utils";
+import {
+	$env,
+	attachSendCredential,
+	createSendCredentialSource,
+	isCredentialFailure,
+	isRecord,
+	parseImageMetadata,
+} from "@oh-my-pi/pi-utils";
 import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import { assertModelCallAllowed, guardModelRequest } from "../model-call-guard";
-import { validateImageInput } from "../images/shared";
+import { markedHeaderValues, validateImageInput } from "../images/shared";
 import { withInferenceUserAgent } from "../providers/inference-headers";
 import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "../providers/openai-vendor-model";
 import { redactSensitiveInObject } from "../providers/transform-messages";
 import type { ImageContent, Model, Usage } from "../types";
-import { dispatchWhenOpen } from "../utils/dispatch-hold";
+import type { ApiKeyReread } from "../utils/call-key";
+import { dispatchPreparedWhenOpen } from "../utils/dispatch-hold";
 import { getRetryAfterMsFromHeaders } from "../utils/retry-after";
 import { openaiDecisionsWire } from "./openai-decisions";
 import { openrouterDecisionsWire, referencedImageAssets, typesafeWire, workersAiWire } from "./systemone";
@@ -174,12 +182,16 @@ export interface NativeJudgeConnection {
 	apiKey: ApiKey;
 	/** Static headers attached to judgment requests (e.g. proxy routing, gateway auth). */
 	headers?: Record<string, string>;
+	/** Original header source, so age-limited credentials do not retain a materialized copy. */
+	resolveHeaders?: Model["resolveHeaders"];
 	fetch?: FetchImpl;
 }
 
 export interface NativeJudgeOptions extends NativeJudgeConnection {
 	/** Wire dialect; defaults to TypeSafe's own API. */
 	api?: JudgmentApi;
+	/** The headers the model derives from its key (`Model.credentialHeaders`), rebuilt from each key a later send resolves. */
+	credentialHeaders?: Model["credentialHeaders"];
 	/** Catalog provider reported on results; defaults to {@link TYPESAFE_PROVIDER}. */
 	provider?: string;
 	/** Defaults to {@link typesafeBaseUrl}. */
@@ -343,6 +355,8 @@ export class NativeJudge implements Judge {
 	readonly #wire: JudgmentWire;
 	readonly #apiKey: ApiKey;
 	readonly #headers: Record<string, string> | undefined;
+	readonly #resolveHeaders: Model["resolveHeaders"];
+	readonly #credentialHeaders: Model["credentialHeaders"];
 	readonly #fetch: FetchImpl;
 	readonly #timeoutMs: number;
 	readonly #maxQuestions: number | undefined;
@@ -358,6 +372,8 @@ export class NativeJudge implements Judge {
 		this.baseUrl = (options.baseUrl ?? typesafeBaseUrl()).replace(/\/+$/, "");
 		this.model = options.model ?? typesafeModel();
 		this.#headers = options.headers;
+		this.#resolveHeaders = options.resolveHeaders;
+		this.#credentialHeaders = options.credentialHeaders;
 		this.#fetch = vendorRequestFetch(options.fetch, options.redirected ?? false);
 		this.#timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 		if (options.maxQuestions !== undefined && !(Number.isInteger(options.maxQuestions) && options.maxQuestions > 0)) {
@@ -495,7 +511,7 @@ export class NativeJudge implements Judge {
 		const signal = options?.signal;
 		const payload = await withAuth(
 			this.#apiKey,
-			key => this.#attempt(body, key, signal, requestHeaders, options?.beforeDispatch),
+			(key, reread) => this.#attempt(body, key, signal, requestHeaders, options?.beforeDispatch, reread),
 			{ signal },
 		);
 		const decoded = this.#wire.decode(payload);
@@ -539,15 +555,35 @@ export class NativeJudge implements Judge {
 		signal: AbortSignal | undefined,
 		requestHeaders: Readonly<Record<string, string>> | undefined,
 		hold: JudgeOptions["beforeDispatch"],
+		reread: ApiKeyReread | undefined,
 	): Promise<unknown> {
 		const target = this.#wire.target(this.baseUrl, this.model, key);
+		const modelHeaders = reread && this.#resolveHeaders ? await this.#resolveHeaders(signal) : this.#headers;
 		const headers: Record<string, string> = {
-			...this.#headers,
+			...modelHeaders,
 			...requestHeaders,
 			Authorization: `Bearer ${target.token}`,
 			Accept: "application/json",
 			"Content-Type": "application/json",
 		};
+		// Each key picks its own target: the bearer, and for Workers AI the account in the URL.
+		const source = createSendCredentialSource({ admitted: key, reread, signal });
+		const request = attachSendCredential(
+			withInferenceUserAgent(target.url, { method: "POST", headers, body, signal }),
+			source,
+			next => {
+				const resolved = this.#wire.target(this.baseUrl, this.model, next);
+				return {
+					headers: {
+						set: {
+							...markedHeaderValues({ credentialHeaders: this.#credentialHeaders }, next),
+							Authorization: `Bearer ${resolved.token}`,
+						},
+					},
+					input: resolved.url,
+				};
+			},
+		);
 		for (let attempt = 0; ; attempt++) {
 			signal?.throwIfAborted();
 			const catalogModel = this.#catalogModel;
@@ -556,30 +592,29 @@ export class NativeJudge implements Judge {
 			try {
 				// Each attempt, retries included, holds before its timeout is armed:
 				// the timeout bounds the endpoint, not a caller's hold (`/pause`).
-				// The fetch starts in the same synchronous step as the last read of
-				// the hold's probe, so a gate that closed after the hold answered
-				// still holds the attempt. The model-call guards are read in that
-				// step too, before `sent` is set: each attempt (the first, each retry
-				// after a 408, 429 or 5xx backoff, and each auth-retry key) reads
-				// them after the hold, and a held one sends nothing and is not retried.
-				response = await dispatchWhenOpen(hold, signal, () => {
-					if (catalogModel) assertModelCallAllowed(catalogModel);
-					sent = true;
-					const timeout = AbortSignal.timeout(this.#timeoutMs);
-					return this.#fetch(
-						target.url,
-						withInferenceUserAgent(target.url, {
-							method: "POST",
-							headers,
-							body,
-							signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-						}),
-					);
-				});
+				// The call's key is prepared after the hold, and the fetch starts in
+				// the same synchronous step as the last read of the hold's probe, so
+				// a gate that closed after the hold answered still holds the attempt.
+				// The model-call guards are read in that step too, before `sent` is
+				// set: each attempt (the first, each retry after a 408, 429 or 5xx
+				// backoff, and each auth-retry key) reads them after the hold, and a
+				// held one sends nothing and is not retried.
+				response = await dispatchPreparedWhenOpen(
+					hold,
+					target.url,
+					request,
+					(input, init) => {
+						sent = true;
+						const timeout = AbortSignal.timeout(this.#timeoutMs);
+						return this.#fetch(input, { ...init, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+					},
+					{ guard: catalogModel ? () => assertModelCallAllowed(catalogModel) : undefined },
+				);
 			} catch (error) {
+				// A failure to prepare the call's key is not the endpoint's: a retry would need it too.
 				// A hold that failed or was cancelled fails the judgment as itself:
 				// nothing was sent, so there is nothing to retry.
-				if (!sent || signal?.aborted || attempt + 1 >= MAX_ATTEMPTS) throw error;
+				if (isCredentialFailure(error) || !sent || signal?.aborted || attempt + 1 >= MAX_ATTEMPTS) throw error;
 				await Bun.sleep(backoffMs(attempt, undefined));
 				continue;
 			}
@@ -618,6 +653,7 @@ export function createNativeJudge(model: Model, connection: NativeJudgeConnectio
 		provider: model.provider,
 		model: model.requestModelId ?? model.id,
 		baseUrl: model.baseUrl,
+		credentialHeaders: model.credentialHeaders,
 		maxQuestions: resolveJudgmentQuestionsMax(model),
 		supportsImages: nativeJudgmentSupportsImages(model),
 		imageInput: resolveJudgmentImageInput(model),

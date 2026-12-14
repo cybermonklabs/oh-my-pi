@@ -175,6 +175,8 @@ import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import {
 	$env,
+	type CredentialPatchBuilder,
+	isCredentialFailure,
 	isRecord,
 	logger,
 	parseJsonWithRepair,
@@ -228,14 +230,19 @@ import {
 	kStreamingPartialJson,
 } from "../utils/block-symbols";
 import { deterministicUuid } from "../utils/deterministic-id";
-import { dispatchWhenOpen, reportDispatch } from "../utils/dispatch-hold";
+import { dispatchPreparedWhenOpen, reportDispatch } from "../utils/dispatch-hold";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { armPreResponseTimeout } from "../utils/idle-iterator";
 import { connectProxiedSocket, getProxyForUrl } from "../utils/proxy";
 import { createRequestDebugSession, isRequestDebugEnabled, type RequestDebugResponseLog } from "../utils/request-debug";
 import { waitForRetry } from "../utils/retry-wait";
 import { sanitizeSchemaForCursor, toolWireSchema } from "../utils/schema";
-import { transportFetch } from "../utils/transport-fetch";
+import {
+	attachCallCredential,
+	bindCallCredential,
+	type CallCredential,
+	transportFetch,
+} from "../utils/transport-fetch";
 import { formatConnectEndStreamError, hasRetryableCursorErrorDetail } from "./connect-error-detail";
 import { CONNECT_END_STREAM_FLAG, ConnectFrameDecoder, frameConnectMessage } from "./connect-frame";
 import mcpExternalHandoffMessage from "./cursor-external-tool-handoff.md" with { type: "text" };
@@ -882,6 +889,25 @@ interface CursorHttp1RunTransportOptions {
 	 * stopped answering.
 	 */
 	heldWork?: AssistantMessageEventStream;
+	credential?: CallCredential;
+}
+
+/** Cursor's own credential field: every Run, RunSSE and BidiAppend carries the provider key as its bearer. */
+const cursorCredentialPatch: CredentialPatchBuilder = apiKey => ({
+	headers: { set: { authorization: `Bearer ${apiKey}` } },
+});
+
+/**
+ * The call's credential as Cursor sends it. Cursor builds its headers itself and never sends the model's,
+ * so a later send takes only the provider key the layers above derive, never a model header they mark.
+ */
+function cursorCallCredential(credential: CallCredential | undefined): CallCredential | undefined {
+	return (
+		credential && {
+			source: credential.source,
+			derive: apiKey => ({ apiKey: credential.derive(apiKey).apiKey, patch: {} }),
+		}
+	);
 }
 
 interface CursorPendingAppend {
@@ -913,7 +939,9 @@ function readConnectFrameMessage(frame: Uint8Array): Uint8Array {
 function createHttp1RunTransport(options: CursorHttp1RunTransportOptions): CursorRunTransport {
 	const abortController = new AbortController();
 	const signal = options.signal ? AbortSignal.any([options.signal, abortController.signal]) : abortController.signal;
-	const fetchImpl = options.fetch;
+	// RunSSE, each append and each heartbeat append are physical sends of the call: the first carries the
+	// headers the call built, every later one resolves the call's key at the transport's final step.
+	const fetchImpl = bindCallCredential(options.fetch, cursorCallCredential(options.credential), cursorCredentialPatch);
 	const requestId = create(BidiRequestIdSchema, { requestId: options.requestId });
 	const pendingAppends: CursorPendingAppend[] = [];
 	let appendSeqno = 0n;
@@ -1600,13 +1628,26 @@ function streamCursorWithWireMode(
 				// fallbacks) reads the model-call guards in that same step, after the `onPayload` hooks, the
 				// proxy tunnel and the hold. A held request fails like any other send error and ends with the
 				// output streamed so far.
+				//
+				// Each new Run request is a physical send of the call; a reopen keeps the call's options and source.
+				// Its headers are rebuilt from the call's source after the hold, so a later request carries the key
+				// resolved then.
 				runTransport = await stream.trackLocalWork(
-					dispatchWhenOpen(options?.beforeDispatch, options?.signal, () => {
-						assertModelCallAllowed(model);
-						const opened = wrapHttp2RunTransport(client.request(requestHeaders));
-						reportDispatch(options?.beforeDispatch);
-						return opened;
-					}),
+					dispatchPreparedWhenOpen(
+						options?.beforeDispatch,
+						new URL(requestPath, baseUrl),
+						attachCallCredential(
+							{ headers: requestHeaders, signal: options?.signal },
+							cursorCallCredential(options?.sendCredential),
+							cursorCredentialPatch,
+						),
+						(_input, init) => {
+							const opened = wrapHttp2RunTransport(client.request(init?.headers as Record<string, string>));
+							reportDispatch(options?.beforeDispatch);
+							return opened;
+						},
+						{ guard: () => assertModelCallAllowed(model) },
+					),
 				);
 			} else {
 				// The model-call guards' read before the request is built (see the HTTP/2 branch above). The
@@ -1620,6 +1661,7 @@ function streamCursorWithWireMode(
 					signal: options?.signal,
 					fetch: transportFetch(model, options?.fetch, options?.beforeDispatch),
 					heldWork: stream,
+					credential: options?.sendCredential,
 				});
 			}
 
@@ -2112,7 +2154,10 @@ function streamCursorWithWireMode(
 		} catch (caughtError) {
 			if (relay) clearTimeout(relay.quietTimer);
 			let error = caughtError;
-			const h2Unavailable = transportMode === "http2" && isHttp2Unavailable(error);
+			// A failure to prepare the call's credential says nothing about HTTP/2, the wire model id or the stream,
+			// and every reopen would need the same credential: no HTTP/1 retry, fallback model, reopen or rotation.
+			const credentialFailure = isCredentialFailure(error);
+			const h2Unavailable = !credentialFailure && transportMode === "http2" && isHttp2Unavailable(error);
 			if (h2Unavailable && isHttp2AlpnRejected(error)) http2Unavailable.set(model.baseUrl || CURSOR_API_URL, true);
 			if (
 				h2Unavailable &&
@@ -2167,6 +2212,7 @@ function streamCursorWithWireMode(
 			}
 			if (h2Unavailable) error = mapH2TransportError(error, model.baseUrl || CURSOR_API_URL);
 			const fallbackWireModelId =
+				!credentialFailure &&
 				wireMode === "normalized" &&
 				!sawProgressOrSideEffect &&
 				!options?.signal?.aborted &&
@@ -2225,6 +2271,7 @@ function streamCursorWithWireMode(
 			const repeatedCheckpoint = checkpointHash !== undefined && checkpointHash === retryContext?.checkpointHash;
 			const noProgressResumes = repeatedCheckpoint ? (retryContext?.noProgressResumes ?? 0) + 1 : 0;
 			const canRetryFromCheckpoint =
+				!credentialFailure &&
 				replaySafe &&
 				!options?.signal?.aborted &&
 				retryAttempt < CURSOR_MAX_STREAM_RETRIES &&
@@ -2334,6 +2381,7 @@ function streamCursorWithWireMode(
 			const canRotate = currentRotated === undefined || successfulRotatedConversationIds.has(currentRotated);
 			let rotatedRejection = false;
 			if (
+				!credentialFailure &&
 				conversationId !== undefined &&
 				baseConversationId !== undefined &&
 				usageState !== undefined &&

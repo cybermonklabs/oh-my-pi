@@ -88,14 +88,26 @@ export async function createFetchRequestDebugSession(
 	input: string | URL | Request,
 	init: RequestInit | undefined,
 ): Promise<RequestDebugSession> {
+	return createRequestDebugSession(await snapshotFetchRequest(input, init));
+}
+
+/**
+ * The dump of a fetch-shaped request as it is now, without writing it: a
+ * transport that may still decide not to send this request writes it later
+ * with {@link createRequestDebugSession}.
+ */
+export async function snapshotFetchRequest(
+	input: string | URL | Request,
+	init: RequestInit | undefined,
+): Promise<RequestDebugPayload> {
 	const headers = resolveRequestHeaders(input, init);
 	const body = await snapshotRequestBody(input, init, headers.get("content-type"), headers.get("content-encoding"));
-	return createRequestDebugSession({
+	return {
 		method: resolveRequestMethod(input, init),
 		url: resolveRequestUrl(input),
 		headers,
 		...body,
-	});
+	};
 }
 
 class FileRequestDebugSession implements RequestDebugSession {

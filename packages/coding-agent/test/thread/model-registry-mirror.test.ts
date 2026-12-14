@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -6,10 +6,12 @@ import { type AuthStorage, type Context, type SimpleStreamOptions, streamSimple 
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { ModelRegistry, type ProviderConfigInput } from "../../src/config/model-registry";
+import { clearConfigValueCache } from "../../src/config/resolve-config-value";
 import { authService, prewarmModelRegistryMirror } from "../../src/thread/services/auth";
 import { type FetchSeen, scriptedFetch } from "../fixtures/model-registry-mirror-fetch";
 import type { MirrorProbe, StreamRecord } from "../fixtures/model-registry-mirror-worker";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { type KeySource, keySource, useFakeClocks } from "../helpers/command-key";
 import { type ServiceWorker, startServiceWorker } from "../helpers/service-worker";
 
 const PROVIDER = "unit-runtime-mirror";
@@ -153,6 +155,101 @@ function runtimeConfig(calls: StreamCalls): ProviderConfigInput {
 	};
 }
 
+/** A custom API a models.yml provider can name: it is not a built-in chat API. */
+const AGED_API = "openai-decisions";
+
+/**
+ * A request body that main buffers until `opened` settles; `pulling` runs when main starts to read it,
+ * so the test knows the body is buffering.
+ */
+function gatedBody(text: string, pulling: () => void, opened: Promise<void>): ReadableStream<Uint8Array> {
+	return new ReadableStream<Uint8Array>({
+		async pull(controller) {
+			pulling();
+			await opened;
+			controller.enqueue(new TextEncoder().encode(text));
+			controller.close();
+		},
+	});
+}
+
+/**
+ * A main-only custom stream that sends through the worker's fetch with model headers. Before its
+ * requests it calls `age`. `pair-model` sends two requests whose bodies buffer at once; `cancel-model`
+ * cancels one while its body buffers, then sends the next. The text reports each outcome.
+ */
+function agedKeyStream(age: () => void): NonNullable<ProviderConfigInput["streamSimple"]> {
+	return (model, _context, options?: SimpleStreamOptions) => {
+		const stream = new AssistantMessageEventStream();
+		const fetchImpl = options?.fetch;
+		if (!fetchImpl) throw new Error(`${model.id} needs the worker's fetch`);
+		const send = (pathname: string, init: RequestInit) =>
+			fetchImpl(`https://aged-custom.example.invalid${pathname}`, {
+				method: "POST",
+				headers: model.headers,
+				...init,
+			});
+		void (async () => {
+			age();
+			const opened = Promise.withResolvers<void>();
+			let text: string;
+			if (model.id === "pair-model") {
+				let buffering = 0;
+				const bothBuffering = Promise.withResolvers<void>();
+				const pulling = (): void => {
+					if (++buffering === 2) bothBuffering.resolve();
+				};
+				const responses = Promise.all(
+					["/first", "/second"].map(pathname =>
+						send(pathname, { body: gatedBody(pathname, pulling, opened.promise) }),
+					),
+				);
+				await bothBuffering.promise;
+				opened.resolve();
+				text = (await responses).map(response => response.status).join(",");
+			} else {
+				const controller = new AbortController();
+				const buffering = Promise.withResolvers<void>();
+				const cancelled = send("/cancelled", {
+					body: gatedBody("cancelled", buffering.resolve, opened.promise),
+					signal: controller.signal,
+				});
+				await buffering.promise;
+				controller.abort();
+				opened.resolve();
+				const outcome = await cancelled.then(
+					response => `sent ${response.status}`,
+					(error: unknown) => `rejected ${error instanceof Error ? error.name : String(error)}`,
+				);
+				const next = await send("/next", { body: "next" });
+				text = `${outcome}; next ${next.status}`;
+			}
+			stream.push({
+				type: "done",
+				reason: "stop",
+				message: {
+					role: "assistant",
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+					usage: {
+						input: 0,
+						output: 0,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 0,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					timestamp: 0,
+					content: [{ type: "text", text }],
+					stopReason: "stop",
+				},
+			});
+		})().catch(error => stream.fail(error));
+		return stream;
+	};
+}
+
 describe("worker model registry mirror", () => {
 	let dir = "";
 	let authStorage: AuthStorage;
@@ -177,6 +274,9 @@ describe("worker model registry mirror", () => {
 	afterEach(async () => {
 		await fixture.stop();
 		registry.clearSourceRegistrations([SOURCE, DYNAMIC_SOURCE]);
+		vi.restoreAllMocks();
+		// The outputs a test's key command printed on main are no later test's.
+		clearConfigValueCache();
 		authStorage.close();
 		removeSyncWithRetries(dir);
 	});
@@ -223,6 +323,198 @@ describe("worker model registry mirror", () => {
 		await registry.refresh("offline", { refreshCommandCredentials: true });
 		await flushToMirrors();
 		expect(await workerHeader()).toBe("fresh-header");
+	});
+
+	/**
+	 * Write providers sharing the `!command` key `command`, each with its settings, to main's models.yml,
+	 * and build the worker's mirror of them.
+	 */
+	async function commandKeyProviders(
+		command: string,
+		settingsByProvider: Record<string, Record<string, unknown>>,
+	): Promise<void> {
+		const providers: Record<string, Record<string, unknown>> = {};
+		for (const [provider, settings] of Object.entries(settingsByProvider)) {
+			providers[provider] = {
+				baseUrl: `https://${provider}.example.invalid/v1`,
+				api: "openai-completions",
+				apiKey: `!${command}`,
+				models: [{ id: `${provider}-model`, name: `${provider} model` }],
+				...settings,
+			};
+		}
+		fs.writeFileSync(path.join(dir, "models.yml"), JSON.stringify({ providers }));
+		await registry.refresh("offline");
+		await flushToMirrors();
+		for (const provider of Object.keys(settingsByProvider)) {
+			expect(await probe.find(registry, provider, `${provider}-model`)).toBeDefined();
+		}
+	}
+
+	// Real clocks: the worker's header copy must still run nothing once the worker's own clock passes the limit,
+	// and a spy on this thread's clocks cannot reach the worker thread's.
+	it("a worker's age-limited `!command` key runs again on main once past the limit, and the worker's model marks its Authorization header as derived from that key instead of running the command again for a header copy", async () => {
+		const key = keySource(dir);
+		await commandKeyProviders(key.command, { "aged-key-proxy": { authHeader: true, apiKeyMaxAgeSeconds: 2 } });
+		const mirrored = await probe.find(registry, "aged-key-proxy", "aged-key-proxy-model");
+		expect(JSON.parse(mirrored ?? "{}").credentialHeaders).toEqual([{ name: "Authorization", source: "authHeader" }]);
+		const workerKey = () => probe.apiKey(registry, "aged-key-proxy");
+
+		const startedAt = performance.now();
+		expect(await workerKey()).toBe(key.token(1));
+		expect((await probe.resolveHeaders(registry, "aged-key-proxy", "aged-key-proxy-model"))?.Authorization).toBe(
+			`Bearer ${key.token(1)}`,
+		);
+		const firstDoneAt = performance.now();
+		const firstRuns = key.runs();
+		key.emit(key.token(2));
+
+		await Bun.sleep(Math.max(0, startedAt + 1_000 - performance.now()));
+		expect(await workerKey()).toBe(key.token(1));
+		expect(key.runs()).toBe(firstRuns);
+
+		await Bun.sleep(Math.max(0, firstDoneAt + 3_000 - performance.now()));
+		expect(await workerKey()).toBe(key.token(2));
+		expect(key.runs()).toBe(firstRuns + 1);
+		await probe.resolveHeaders(registry, "aged-key-proxy", "aged-key-proxy-model");
+		expect(key.runs()).toBe(firstRuns + 1);
+	}, 20_000);
+
+	it("a models.yml reload that moves apiKeyMaxAgeSeconds to another provider sharing the key command moves eligibility for the owner's and the worker's key resolutions", async () => {
+		const key = keySource(dir);
+		await commandKeyProviders(key.command, { "alpha-proxy": { apiKeyMaxAgeSeconds: 2 }, "beta-proxy": {} });
+		const clocks = useFakeClocks();
+		const advance = (ms: number): void => {
+			clocks.monotonicMs += ms;
+			clocks.wallMs += ms;
+		};
+		/** The owner's and the worker's resolution of `provider`'s key. */
+		const resolutions = async (provider: string) => {
+			const owner = await registry.getApiKeyWithCredentialForProvider(provider);
+			return {
+				owner: owner && { apiKey: owner.apiKey, rereadable: owner.rereadable === true },
+				worker: await probe.keyResolution(registry, provider),
+			};
+		};
+		const both = (apiKey: string, rereadable: boolean) => ({
+			owner: { apiKey, rereadable },
+			worker: { apiKey, rereadable },
+		});
+
+		expect(await resolutions("beta-proxy")).toEqual(both(key.token(1), false));
+		key.emit(key.token(2));
+		advance(3_000);
+		expect(await resolutions("beta-proxy")).toEqual(both(key.token(1), false));
+		expect(key.runs()).toBe(1);
+		expect(await probe.keyResolution(registry, "alpha-proxy")).toEqual({ apiKey: key.token(2), rereadable: true });
+		expect(key.runs()).toBe(2);
+
+		await commandKeyProviders(key.command, { "alpha-proxy": {}, "beta-proxy": { apiKeyMaxAgeSeconds: 2 } });
+		key.emit(key.token(3));
+		advance(3_000);
+		expect(await resolutions("alpha-proxy")).toEqual(both(key.token(2), false));
+		expect(key.runs()).toBe(2);
+		expect(await probe.keyResolution(registry, "beta-proxy")).toEqual({ apiKey: key.token(3), rereadable: true });
+		expect(await resolutions("beta-proxy")).toEqual(both(key.token(3), true));
+		expect(key.runs()).toBe(3);
+	});
+
+	it("without apiKeyMaxAgeSeconds, main reuses a key output two simulated hours old, posting nothing to the worker, and a worker request crosses the link as before", async () => {
+		const key = keySource(dir);
+		await commandKeyProviders(key.command, { "plain-key-proxy": {} });
+		const workerKey = () => probe.apiKey(registry, "plain-key-proxy");
+		expect(await workerKey()).toBe(key.token(1));
+
+		const clocks = useFakeClocks();
+		const posted = spyOn(fixture.worker, "postMessage");
+		/** Frames main posts to the worker while `request` runs, and what it returned. */
+		const crossing = async <T>(request: () => Promise<T>): Promise<{ frames: number; value: T }> => {
+			const before = posted.mock.calls.length;
+			const value = await request();
+			return { frames: posted.mock.calls.length - before, value };
+		};
+		const first = await crossing(workerKey);
+		key.emit(key.token(2));
+		clocks.monotonicMs += 2 * 60 * 60 * 1_000;
+		clocks.wallMs += 2 * 60 * 60 * 1_000;
+
+		expect(await crossing(() => registry.getApiKeyForProvider("plain-key-proxy"))).toEqual({
+			frames: 0,
+			value: key.token(1),
+		});
+		expect(await crossing(workerKey)).toEqual(first);
+		expect(first.value).toBe(key.token(1));
+		expect(first.frames).toBeGreaterThan(0);
+		expect(key.runs()).toBe(1);
+	});
+
+	/**
+	 * A worker's eligible custom-API provider with a 2 s limit and `authHeader`, whose custom stream runs on
+	 * main ({@link agedKeyStream}). Its `age` call makes the key output 3 s old and gives the command a new
+	 * token; returns the command runs counted then.
+	 */
+	async function agedCustomApiProvider(key: KeySource): Promise<{ runsAtAge: () => number }> {
+		const clocks = useFakeClocks();
+		let runsAtAge = -1;
+		registry.registerProvider(
+			"aged-custom-host",
+			{
+				baseUrl: "https://aged-custom.example.invalid/v1",
+				api: AGED_API,
+				apiKey: ["host", "literal", "key"].join("-"),
+				streamSimple: agedKeyStream(() => {
+					clocks.monotonicMs += 3_000;
+					clocks.wallMs += 3_000;
+					runsAtAge = key.runs();
+					key.emit(key.token(2));
+				}),
+				models: [modelDefinition("host-model")],
+			},
+			SOURCE,
+		);
+		fs.writeFileSync(
+			path.join(dir, "models.yml"),
+			JSON.stringify({
+				providers: {
+					"aged-custom-proxy": {
+						baseUrl: "https://aged-custom.example.invalid/v1",
+						api: AGED_API,
+						apiKey: `!${key.command}`,
+						apiKeyMaxAgeSeconds: 2,
+						authHeader: true,
+						models: [modelDefinition("pair-model"), modelDefinition("cancel-model")],
+					},
+				},
+			}),
+		);
+		await registry.refresh("offline");
+		await flushToMirrors();
+		return { runsAtAge: () => runsAtAge };
+	}
+
+	it("B2: two requests of a worker's custom-API call whose bodies main buffers at once, both prepared as built on the worker before either sends, reach the worker's own fetch once with the as-built key and once, overtaken, with the key resolved on the worker", async () => {
+		const key = keySource(dir);
+		const { runsAtAge } = await agedCustomApiProvider(key);
+
+		const { record, sent } = await probe.streamWithKeyResolver(registry, "aged-custom-proxy", "pair-model", 2);
+
+		expect(record).toMatchObject({ stopReason: "stop", text: "200,200" });
+		expect(sent.map(request => request.authorization).sort()).toEqual([
+			`Bearer ${key.token(1)}`,
+			`Bearer ${key.token(2)}`,
+		]);
+		expect(key.runs()).toBe(runsAtAge() + 1);
+	});
+
+	it("B2: a worker's custom-API request cancelled while main buffers its body still crosses the link, never reaches the worker's own fetch, surfaces the abort and leaves the next request as built", async () => {
+		const key = keySource(dir);
+		const { runsAtAge } = await agedCustomApiProvider(key);
+
+		const { record, sent } = await probe.streamWithKeyResolver(registry, "aged-custom-proxy", "cancel-model");
+
+		expect(record).toMatchObject({ stopReason: "stop", text: "rejected AbortError; next 200" });
+		expect(sent).toEqual([{ path: "/next", authorization: `Bearer ${key.token(1)}` }]);
+		expect(key.runs()).toBe(runsAtAge());
 	});
 
 	function mainProviderModels(provider: string): string {

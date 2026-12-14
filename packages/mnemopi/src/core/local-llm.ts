@@ -12,6 +12,7 @@ import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { guardedRequestUrl, guardModelRequest } from "@oh-my-pi/pi-ai/model-call-guard";
 import { holdBeforeDispatch } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { fetchWithRetry } from "@oh-my-pi/pi-utils";
+import { bindAttemptCredential } from "./call-credential";
 import { configuredModel, configuredRequestError, retryUnlessCyberPolicy } from "./guard-model";
 import { type CompleteOptions, callHostLlm, getHostLlmBackend } from "./llm-backends";
 import { envFlag, envInt, envString } from "../util/env";
@@ -356,7 +357,7 @@ export async function callRemoteLlm(
 			// withAuth re-resolves the key on 401 (force-refresh, then sibling
 			// rotation) when the configured key is a resolver. An empty static key
 			// attempts without an Authorization header (local/proxy setups).
-			const response = await withAuth(llmApiKey(), async key => {
+			const response = await withAuth(llmApiKey(), async (key, reread) => {
 				// The deadline bounds the endpoint, not a wait the host imposes, so
 				// wait the hold out before arming it. This wait does not gate the
 				// send: `fetchImpl` does, reading the hold in the same step as each
@@ -372,7 +373,7 @@ export async function callRemoteLlm(
 					headers,
 					body,
 					signal: AbortSignal.timeout(60000),
-					fetch: fetchImpl,
+					fetch: bindAttemptCredential(fetchImpl, key, reread),
 					shouldRetryResponse: retryUnlessCyberPolicy,
 				});
 				if (res.status === 401) {

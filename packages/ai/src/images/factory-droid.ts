@@ -4,6 +4,7 @@ import { type ApiKey, isApiKeyResolver, resolvedApiKeyBearer, withAuth } from ".
 import type { OAuthRequestIdentity } from "../auth/types";
 import * as AIError from "../error";
 import { factoryDroidImageRoute } from "../providers/factory-droid";
+import { getHeaderCaseInsensitive } from "../utils";
 import { googleStreamChunkError } from "../providers/google-shared";
 import type { GenerateContentResponse } from "../providers/google-types";
 import geminiSystemTemplate from "./factory-droid-gemini-system.md" with { type: "text" };
@@ -12,6 +13,8 @@ import {
 	decodeImageResponse,
 	errorMessage,
 	ImageApiError,
+	markedHeaderValues,
+	mediaSendFetch,
 	modelHeaders,
 	parseImageApiResponse,
 	validateImageInput,
@@ -99,8 +102,18 @@ export async function generateFactoryDroidImage(
 	const auth = trackIdentities(options.apiKey);
 	const result = await withAuth(
 		auth.apiKey,
-		async (token): Promise<ImageGenerationResult & { blockReason?: string }> => {
+		async (token, reread): Promise<ImageGenerationResult & { blockReason?: string }> => {
 			const route = factoryDroidImageRoute(model, token, options.sessionId, auth.identityOf(token));
+			// The account scope of each key picks the route's origin and organization header.
+			const send = mediaSendFetch(fetchImpl, token, reread, options.signal, next => {
+				const scoped = factoryDroidImageRoute(model, next, options.sessionId, auth.identityOf(next));
+				const orgId = getHeaderCaseInsensitive(scoped.headers, "x-factory-org-id");
+				const set = { ...markedHeaderValues(model, next), Authorization: `Bearer ${next}` };
+				return {
+					headers: orgId ? { set: { ...set, "X-Factory-Org-Id": orgId } } : { set, remove: ["X-Factory-Org-Id"] },
+					input: scoped.baseUrl,
+				};
+			});
 			validateReferences(model, request, route.wire === "openai-responses" && inputImages.length > 0);
 			const headers = {
 				...(await modelHeaders(model, options.signal)),
@@ -110,7 +123,7 @@ export async function generateFactoryDroidImage(
 			};
 			const wireModel = model.requestModelId ?? model.id;
 			if (route.wire === "google-generate") {
-				const response = await fetchImpl(`${route.baseUrl}/generate`, {
+				const response = await send(`${route.baseUrl}/generate`, {
 					method: "POST",
 					headers: { ...headers, Accept: "*/*" },
 					body: JSON.stringify({
@@ -187,7 +200,7 @@ export async function generateFactoryDroidImage(
 					input_images: inputImages.map(image => ({ media_type: image.mimeType.toLowerCase(), data: image.data })),
 				}),
 			};
-			const response = await fetchImpl(
+			const response = await send(
 				`${route.baseUrl}${inputImages.length > 0 ? "/images/edits" : "/images/generations"}`,
 				{ method: "POST", headers, body: JSON.stringify(body), signal: options.signal },
 			);

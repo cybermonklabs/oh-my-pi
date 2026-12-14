@@ -28,6 +28,7 @@ import {
 	getOpenAIStreamIdleTimeoutMs,
 } from "../utils/idle-iterator";
 import { sanitizeSchemaForOllama, toolWireSchema } from "../utils/schema";
+import { bindCallCredential } from "../utils/transport-fetch";
 import {
 	getStreamMarkupHealingPattern,
 	type HealedToolCall,
@@ -620,7 +621,11 @@ const streamOllamaOnce = (
 					signal: watchdog.signal,
 					defaultDelayMs: OLLAMA_RETRY_DELAYS_MS,
 					shouldRetryResponse: shouldRetryOllamaResponse,
-					fetch: options.fetch,
+					fetch:
+						options.fetch &&
+						bindCallCredential(options.fetch, options.sendCredential, key => ({
+							headers: { set: { Authorization: `Bearer ${key}` } },
+						})),
 					timeout: false,
 				});
 			} finally {

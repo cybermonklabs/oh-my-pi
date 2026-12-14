@@ -4,16 +4,20 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { completeSimple, type OneshotRetryInfo, retryTransientCompletion, streamSimple } from "@oh-my-pi/pi-ai";
-import { resolveApiKeyOnce, resolvedApiKeyBearer, withAuth } from "@oh-my-pi/pi-ai/auth-retry";
+import { type ApiKeyResolver, resolveApiKeyOnce, resolvedApiKeyBearer, withAuth } from "@oh-my-pi/pi-ai/auth-retry";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import * as awsCredentials from "@oh-my-pi/pi-ai/providers/aws-credentials";
 import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
-import type { Api, Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
+import type { Api, AssistantMessage, Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { SessionAccountPoolScope } from "@oh-my-pi/pi-coding-agent/config/account-pools";
-import { invalidateAllCommandConfigs, resolveConfigValue } from "@oh-my-pi/pi-coding-agent/config/resolve-config-value";
+import {
+	clearConfigValueCache,
+	invalidateAllCommandConfigs,
+	resolveConfigValue,
+} from "@oh-my-pi/pi-coding-agent/config/resolve-config-value";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -22,23 +26,27 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import {
+	type FakeClocks,
+	gatedKeySource,
+	type KeySource,
+	keySource,
+	okChatCompletionStream,
+	okGoogleStream,
+	recordingFetch,
+	rejectingFetch,
+	sentCredential,
+	sentHeaders,
+	shellQuote,
+	trackedTokenCommand,
+	unauthorizedResponse,
+	useFakeClocks,
+} from "./helpers/command-key";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
-
-function shellQuote(value: string): string {
-	return `'${value.replaceAll("'", "'\\''")}'`;
-}
 
 function stdoutCommand(value: string): string {
 	if (process.platform !== "win32") return `printf %s ${shellQuote(value)}`;
 	return `${JSON.stringify(process.execPath)} -e ${JSON.stringify(`process.stdout.write(${JSON.stringify(value)})`)}`;
-}
-
-function trackedTokenCommand(tokenFile: string, counterFile: string): string {
-	if (process.platform !== "win32") {
-		return `IFS= read -r token < ${shellQuote(tokenFile)}; printf 1 >> ${shellQuote(counterFile)}; [ "$token" = FAIL ] && exit 1; printf %s "$token"`;
-	}
-	const script = `const fs=require("node:fs");fs.appendFileSync(${JSON.stringify(counterFile)}, "1");const token=fs.readFileSync(${JSON.stringify(tokenFile)}, "utf8").trim();if(token==="FAIL")process.exit(1);process.stdout.write(token);`;
-	return `${JSON.stringify(process.execPath)} -e ${JSON.stringify(script)}`;
 }
 
 function failedTrackingCommand(counterFile: string): string {
@@ -65,27 +73,6 @@ function slowStdoutCommand(value: string): string {
 	if (process.platform !== "win32") return `sleep 1; printf %s ${shellQuote(value)}`;
 	const script = `setTimeout(() => process.stdout.write(${JSON.stringify(value)}), 1000)`;
 	return `${JSON.stringify(process.execPath)} -e ${JSON.stringify(script)}`;
-}
-
-/** Minimal successful chat-completions SSE stream for the openai-completions provider. */
-function okChatCompletionStream(): Response {
-	const chunks = [
-		JSON.stringify({
-			id: "cmpl",
-			object: "chat.completion.chunk",
-			choices: [{ index: 0, delta: { role: "assistant", content: "ok" }, finish_reason: null }],
-		}),
-		JSON.stringify({
-			id: "cmpl",
-			object: "chat.completion.chunk",
-			choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-		}),
-		"[DONE]",
-	];
-	return new Response(chunks.map(c => `data: ${c}\n\n`).join(""), {
-		status: 200,
-		headers: { "Content-Type": "text/event-stream" },
-	});
 }
 
 /**
@@ -1283,5 +1270,630 @@ describe("ModelRegistry command-resolved models.yml values", () => {
 			{ auth: "Bearer stale-bearer", tenant: "stale-tenant" },
 			{ auth: "Bearer fresh-bearer", tenant: "fresh-tenant" },
 		]);
+	});
+
+	describe("apiKeyMaxAgeSeconds", () => {
+		const context: Context = { systemPrompt: ["s"], messages: [{ role: "user", content: "hi", timestamp: 0 }] };
+		const HOUR_MS = 60 * 60 * 1_000;
+		let clocks: FakeClocks;
+
+		afterEach(() => {
+			vi.restoreAllMocks();
+			// The outputs a test's key command printed are no later test's.
+			clearConfigValueCache();
+		});
+
+		function advanceClocks(ms: number): void {
+			clocks.monotonicMs += ms;
+			clocks.wallMs += ms;
+		}
+
+		function completionsProvider(
+			command: string,
+			settings: Record<string, unknown>,
+			modelId = "acme-model",
+		): Record<string, unknown> {
+			return {
+				baseUrl: "https://acme.example.com/v1",
+				api: "openai-completions",
+				apiKey: `!${command}`,
+				models: [{ id: modelId, name: modelId }],
+				...settings,
+			};
+		}
+
+		async function registryWith(providers: Record<string, Record<string, unknown>>): Promise<ModelRegistry> {
+			await Bun.write(modelsPath, JSON.stringify({ providers }));
+			return new ModelRegistry(authStorage, modelsPath);
+		}
+
+		function requireModel(registry: ModelRegistry, provider: string, modelId = "acme-model"): Model<Api> {
+			const model = registry.find(provider, modelId);
+			if (!model) throw new Error(`Expected ${provider}/${modelId}`);
+			return model;
+		}
+
+		/** One request through `streamSimple`, drained to its final message. */
+		async function send(model: Model<Api>, apiKey: ApiKeyResolver, fetch: FetchImpl): Promise<AssistantMessage> {
+			const handle = streamSimple(model, context, { apiKey, fetch, maxTokens: 16 });
+			for await (const _event of handle) {
+				// drain
+			}
+			return handle.result();
+		}
+
+		test("with a limit of 2 s, a request at 1 s reuses the key output and a request at 3 s runs the command again", async () => {
+			clocks = useFakeClocks();
+			const key = keySource(tempDir);
+			const registry = await registryWith({ acme: completionsProvider(key.command, { apiKeyMaxAgeSeconds: 2 }) });
+			const model = requireModel(registry, "acme");
+			const sent: string[] = [];
+			const fetch = recordingFetch(sent);
+
+			await send(model, registry.resolver(model), fetch);
+			key.emit(key.token(2));
+			advanceClocks(1_000);
+			await send(model, registry.resolver(model), fetch);
+			expect(key.runs()).toBe(1);
+			advanceClocks(2_000);
+			await send(model, registry.resolver(model), fetch);
+
+			expect(sent).toEqual([key.token(1), key.token(1), key.token(2)]);
+			expect(key.runs()).toBe(2);
+		});
+
+		test("with a limit of 2 s, a resolution 1 999 ms after the start of the run that printed the output reuses it, and one at exactly 2 000 ms runs the command again", async () => {
+			clocks = useFakeClocks();
+			const key = gatedKeySource(tempDir);
+			const registry = await registryWith({ acme: completionsProvider(key.command, { apiKeyMaxAgeSeconds: 2 }) });
+			const resolve = () => registry.getApiKeyForProvider("acme");
+
+			// The run takes 500 ms: its output's age counts from the run's start, not from when it printed.
+			key.closeGate();
+			const first = resolve();
+			expect(await key.untilRuns(1, first)).toBe(true);
+			advanceClocks(500);
+			key.openGate();
+			expect(await first).toBe(key.token(1));
+			key.emit(key.token(2));
+			advanceClocks(1_499);
+			expect(await resolve()).toBe(key.token(1));
+			advanceClocks(1);
+			expect(await resolve()).toBe(key.token(2));
+			key.emit(key.token(3));
+			advanceClocks(1_999);
+			expect(await resolve()).toBe(key.token(2));
+			advanceClocks(1);
+			expect(await resolve()).toBe(key.token(3));
+			expect(key.runs()).toBe(3);
+		});
+
+		test("without the setting, a request two simulated hours later reuses the key output, and each request resolves its headers once and sends them as resolved", async () => {
+			clocks = useFakeClocks();
+			const key = keySource(tempDir);
+			const tenant = keySource(tempDir, "tenant");
+			const registry = await registryWith({
+				acme: completionsProvider(key.command, {
+					authHeader: true,
+					headers: { "x-tenant-token": `!${tenant.command}` },
+				}),
+			});
+			const found = requireModel(registry, "acme");
+			const resolveModelHeaders = found.resolveHeaders;
+			if (!resolveModelHeaders) throw new Error("Expected request-time headers for acme");
+			// Each header resolution the requests make, and what it returned.
+			const resolved: Array<Record<string, string> | undefined> = [];
+			const model: Model<Api> = {
+				...found,
+				resolveHeaders: async signal => {
+					const headers = await resolveModelHeaders(signal);
+					resolved.push(headers);
+					return headers;
+				},
+			};
+			const sent: Array<{ authorization: string | null; tenant: string | null }> = [];
+			const fetch: FetchImpl = async (input, init) => {
+				const headers = sentHeaders(input, init);
+				sent.push({ authorization: headers.get("authorization"), tenant: headers.get("x-tenant-token") });
+				return okChatCompletionStream();
+			};
+
+			await send(model, registry.resolver(model), fetch);
+			key.emit(key.token(2));
+			tenant.emit(tenant.token(2));
+			advanceClocks(2 * HOUR_MS);
+			await send(model, registry.resolver(model), fetch);
+
+			const first = { authorization: `Bearer ${key.token(1)}`, tenant: tenant.token(1) };
+			expect(sent).toEqual([first, first]);
+			expect(
+				resolved.map(headers => ({ authorization: headers?.Authorization, tenant: headers?.["x-tenant-token"] })),
+			).toEqual([first, first]);
+			expect([key.runs(), tenant.runs()]).toEqual([1, 1]);
+		});
+
+		test("ten concurrent requests at 3 s with a limit of 2 s run the command once and all send its output", async () => {
+			clocks = useFakeClocks();
+			const key = keySource(tempDir);
+			const registry = await registryWith({ acme: completionsProvider(key.command, { apiKeyMaxAgeSeconds: 2 }) });
+			const model = requireModel(registry, "acme");
+			const sent: string[] = [];
+			const fetch = recordingFetch(sent);
+
+			await send(model, registry.resolver(model), fetch);
+			key.emit(key.token(2));
+			advanceClocks(3_000);
+			await Promise.all(Array.from({ length: 10 }, () => send(model, registry.resolver(model), fetch)));
+
+			expect(sent).toEqual([key.token(1), ...Array.from({ length: 10 }, () => key.token(2))]);
+			expect(key.runs()).toBe(2);
+		});
+
+		/**
+		 * Request A sends the first key and holds its answer. After `startRun`, request B starts a run of
+		 * the key command that waits until A's forced resolution has joined a run or started one, and A's
+		 * 401 comes while B's run waits. Returns whether B started a run, what A and B sent, the key
+		 * command, and how often it ran.
+		 */
+		async function a401WhileARunIsInFlight(
+			settings: Record<string, unknown>,
+			startRun: () => void,
+		): Promise<{ started: boolean; sentA: string[]; sentB: string[]; key: KeySource }> {
+			clocks = useFakeClocks();
+			const key = gatedKeySource(tempDir);
+			const registry = await registryWith({ acme: completionsProvider(key.command, settings) });
+			const model = requireModel(registry, "acme");
+
+			const sentA: string[] = [];
+			const aSent = Promise.withResolvers<void>();
+			const answerA = Promise.withResolvers<void>();
+			const fetchA: FetchImpl = async (input, init) => {
+				sentA.push(sentCredential(input, init));
+				if (sentA.length > 1) return okChatCompletionStream();
+				aSent.resolve();
+				await answerA.promise;
+				return unauthorizedResponse();
+			};
+			const requestA = send(model, registry.resolver(model), fetchA);
+			await aSent.promise;
+
+			key.closeGate();
+			key.emit(key.token(2));
+			startRun();
+			const sentB: string[] = [];
+			const requestB = send(model, registry.resolver(model), recordingFetch(sentB));
+			// A's forced resolution opens the gate once it has joined B's run or started its own.
+			const getWithCredential = authStorage.keys.getWithCredential.bind(authStorage.keys);
+			spyOn(authStorage.keys, "getWithCredential").mockImplementation((provider, sessionId, options) => {
+				const resolved = getWithCredential(provider, sessionId, options);
+				if (options?.forceRefresh) key.openGate();
+				return resolved;
+			});
+			const started = await key.untilRuns(2, requestB);
+			answerA.resolve();
+			const [resultA, resultB] = await Promise.all([requestA, requestB]);
+
+			expect(resultA.stopReason).not.toBe("error");
+			expect(resultB.stopReason).not.toBe("error");
+			return { started, sentA, sentB, key };
+		}
+
+		test("a 401 that comes while an age run is in flight joins that run: one new run, and both requests send its output", async () => {
+			const { started, sentA, sentB, key } = await a401WhileARunIsInFlight({ apiKeyMaxAgeSeconds: 2 }, () =>
+				advanceClocks(3_000),
+			);
+
+			expect(started).toBe(true);
+			expect(sentA).toEqual([key.token(1), key.token(2)]);
+			expect(sentB).toEqual([key.token(2)]);
+			expect(key.runs()).toBe(2);
+		});
+
+		test("without the setting, a 401 that comes while a run is in flight starts its own run, as before", async () => {
+			const { started, sentA, sentB, key } = await a401WhileARunIsInFlight({}, invalidateAllCommandConfigs);
+
+			expect(started).toBe(true);
+			expect(sentA).toEqual([key.token(1), key.token(2)]);
+			expect(sentB).toEqual([key.token(2)]);
+			expect(key.runs()).toBe(3);
+		});
+
+		test("an explicit credential refresh while an age run is in flight keeps that run as the one later requests share", async () => {
+			clocks = useFakeClocks();
+			const key = gatedKeySource(tempDir);
+			const registry = await registryWith({ acme: completionsProvider(key.command, { apiKeyMaxAgeSeconds: 2 }) });
+			const model = requireModel(registry, "acme");
+			const sent: string[] = [];
+			const fetch = recordingFetch(sent);
+			await send(model, registry.resolver(model), fetch);
+
+			key.closeGate();
+			key.emit(key.token(2));
+			advanceClocks(3_000);
+			const requestB = send(model, registry.resolver(model), fetch);
+			const started = await key.untilRuns(2, requestB);
+			await registry.refresh("offline", { refreshCommandCredentials: true });
+			const requestC = send(model, registry.resolver(model), fetch);
+			key.openGate();
+			await Promise.all([requestB, requestC]);
+
+			expect(started).toBe(true);
+			expect(sent).toEqual([key.token(1), key.token(2), key.token(2)]);
+			expect(key.runs()).toBe(2);
+		});
+
+		test("with a limit of 60 s, a wall clock stepped back 30 s each simulated second for 120 s does not lengthen the key's life: the command runs again at 60 s of monotonic time", async () => {
+			clocks = useFakeClocks();
+			const key = keySource(tempDir);
+			const registry = await registryWith({ acme: completionsProvider(key.command, { apiKeyMaxAgeSeconds: 60 }) });
+			const model = requireModel(registry, "acme");
+			const fetch = recordingFetch([]);
+			const runsAt: number[] = [];
+
+			for (let second = 0; second <= 120; second++) {
+				if (second > 0) {
+					clocks.monotonicMs += 1_000;
+					clocks.wallMs -= 30_000;
+				}
+				const before = key.runs();
+				await send(model, registry.resolver(model), fetch);
+				if (key.runs() > before) runsAt.push(second);
+			}
+
+			expect(runsAt).toEqual([0, 60, 120]);
+		});
+
+		test("with a limit of 60 s, a monotonic clock that stands still while the wall clock moves 2 hours (a host's sleep) runs the command again at the next request", async () => {
+			clocks = useFakeClocks();
+			const key = keySource(tempDir);
+			const registry = await registryWith({ acme: completionsProvider(key.command, { apiKeyMaxAgeSeconds: 60 }) });
+			const model = requireModel(registry, "acme");
+			const sent: string[] = [];
+			const fetch = recordingFetch(sent);
+
+			await send(model, registry.resolver(model), fetch);
+			key.emit(key.token(2));
+			clocks.wallMs += 2 * HOUR_MS;
+			await send(model, registry.resolver(model), fetch);
+
+			expect(sent).toEqual([key.token(1), key.token(2)]);
+			expect(key.runs()).toBe(2);
+		});
+
+		test("after the wall clock steps back 30 s while the monotonic clock passes the limit, the request runs the command again, and a 401 on it forces one more run whose output the resend carries", async () => {
+			clocks = useFakeClocks();
+			const key = keySource(tempDir);
+			const registry = await registryWith({ acme: completionsProvider(key.command, { apiKeyMaxAgeSeconds: 60 }) });
+			const model = requireModel(registry, "acme");
+			const sent: string[] = [];
+			await send(model, registry.resolver(model), recordingFetch(sent));
+
+			key.emit(key.token(2));
+			clocks.monotonicMs += 60_000;
+			clocks.wallMs -= 30_000;
+			const resent: string[] = [];
+			const result = await send(
+				model,
+				registry.resolver(model),
+				rejectingFetch(resent, 1, () => key.emit(key.token(3))),
+			);
+
+			expect(result.stopReason).not.toBe("error");
+			expect(sent).toEqual([key.token(1)]);
+			expect(resent).toEqual([key.token(2), key.token(3)]);
+			expect(key.runs()).toBe(3);
+		});
+
+		/** A request at 0 s sends the first output; at 3 s the command fails, and that request sends the first output again. */
+		async function failAnAgeRerun(
+			key: KeySource,
+		): Promise<{ model: Model<Api>; registry: ModelRegistry; sent: string[] }> {
+			const registry = await registryWith({ acme: completionsProvider(key.command, { apiKeyMaxAgeSeconds: 2 }) });
+			const model = requireModel(registry, "acme");
+			const sent: string[] = [];
+			await send(model, registry.resolver(model), recordingFetch(sent));
+			key.emit("FAIL");
+			advanceClocks(3_000);
+			await send(model, registry.resolver(model), recordingFetch(sent));
+			expect(sent).toEqual([key.token(1), key.token(1)]);
+			expect(key.runs()).toBe(2);
+			return { model, registry, sent };
+		}
+
+		test("a failed age re-run sends the last successful output, and the next run waits 30 s on the monotonic clock while the wall clock steps back", async () => {
+			clocks = useFakeClocks();
+			const key = keySource(tempDir);
+			const { model, registry, sent } = await failAnAgeRerun(key);
+
+			key.emit(key.token(2));
+			clocks.wallMs -= HOUR_MS;
+			clocks.monotonicMs += 29_999;
+			await send(model, registry.resolver(model), recordingFetch(sent));
+			expect(key.runs()).toBe(2);
+			clocks.monotonicMs += 1;
+			await send(model, registry.resolver(model), recordingFetch(sent));
+
+			expect(sent).toEqual([key.token(1), key.token(1), key.token(1), key.token(2)]);
+			expect(key.runs()).toBe(3);
+		});
+
+		test("after a failed age re-run, the next run waits 30 s on the wall clock while the monotonic clock stands still", async () => {
+			clocks = useFakeClocks();
+			const key = keySource(tempDir);
+			const { model, registry, sent } = await failAnAgeRerun(key);
+
+			key.emit(key.token(2));
+			clocks.wallMs += 29_999;
+			await send(model, registry.resolver(model), recordingFetch(sent));
+			expect(key.runs()).toBe(2);
+			clocks.wallMs += 1;
+			await send(model, registry.resolver(model), recordingFetch(sent));
+
+			expect(sent).toEqual([key.token(1), key.token(1), key.token(1), key.token(2)]);
+			expect(key.runs()).toBe(3);
+		});
+
+		test("without the setting, a failed run backs off 30 s on the wall clock alone, as before", async () => {
+			clocks = useFakeClocks();
+			const key = keySource(tempDir);
+			key.emit("FAIL");
+			const registry = await registryWith({ acme: completionsProvider(key.command, {}) });
+			const model = requireModel(registry, "acme");
+
+			expect(await registry.getApiKey(model)).toBeUndefined();
+			expect(key.runs()).toBe(1);
+			clocks.monotonicMs += 31_000;
+			await registry.getApiKey(model);
+			expect(key.runs()).toBe(1);
+			clocks.wallMs += 31_000;
+			await registry.getApiKey(model);
+			expect(key.runs()).toBe(2);
+		});
+
+		test("with authHeader: true and a limit of 2 s, a request at 3 s carries the new key in both its key field and its bearer header", async () => {
+			clocks = useFakeClocks();
+			const key = keySource(tempDir);
+			const registry = await registryWith({
+				acme: {
+					baseUrl: "https://acme.example.com/v1beta",
+					api: "google-generative-ai",
+					apiKey: `!${key.command}`,
+					authHeader: true,
+					apiKeyMaxAgeSeconds: 2,
+					models: [{ id: "acme-model", name: "acme-model" }],
+				},
+			});
+			const model = requireModel(registry, "acme");
+			const sent: Array<{ keyField: string | null; bearer: string | null }> = [];
+			const fetch: FetchImpl = async (input, init) => {
+				const headers = sentHeaders(input, init);
+				sent.push({ keyField: headers.get("x-goog-api-key"), bearer: headers.get("authorization") });
+				return okGoogleStream();
+			};
+
+			await send(model, registry.resolver(model), fetch);
+			key.emit(key.token(2));
+			advanceClocks(3_000);
+			const result = await send(model, registry.resolver(model), fetch);
+
+			expect(result.stopReason).not.toBe("error");
+			expect(sent).toEqual([
+				{ keyField: key.token(1), bearer: `Bearer ${key.token(1)}` },
+				{ keyField: key.token(2), bearer: `Bearer ${key.token(2)}` },
+			]);
+			expect(key.runs()).toBe(2);
+		});
+
+		test("providers that share one key command each apply their own limit, not the smallest one", async () => {
+			clocks = useFakeClocks();
+			const key = keySource(tempDir);
+			const registry = await registryWith({
+				alpha: completionsProvider(key.command, { apiKeyMaxAgeSeconds: 2 }, "alpha-model"),
+				beta: completionsProvider(key.command, { apiKeyMaxAgeSeconds: 60 }, "beta-model"),
+			});
+			const model = requireModel(registry, "beta", "beta-model");
+			const sent: string[] = [];
+			const fetch = recordingFetch(sent);
+
+			await send(model, registry.resolver(model), fetch);
+			key.emit(key.token(2));
+			advanceClocks(3_000);
+			await send(model, registry.resolver(model), fetch);
+			expect(key.runs()).toBe(1);
+			expect(await registry.getApiKeyForProvider("alpha")).toBe(key.token(2));
+			await send(model, registry.resolver(model), fetch);
+
+			expect(sent).toEqual([key.token(1), key.token(1), key.token(2)]);
+			expect(key.runs()).toBe(2);
+		});
+
+		/** `alpha` with `alphaSettings` and `beta` with `betaSettings`, sharing the key command of `key`. */
+		function sharedCommandProviders(
+			key: KeySource,
+			alphaSettings: Record<string, unknown>,
+			betaSettings: Record<string, unknown>,
+		): Promise<ModelRegistry> {
+			return registryWith({
+				alpha: completionsProvider(key.command, alphaSettings, "alpha-model"),
+				beta: completionsProvider(key.command, betaSettings, "beta-model"),
+			});
+		}
+
+		test("a provider without the setting that shares an idle provider's key command makes no age run and no rereadable resolution past that provider's limit, and reads the output that provider refreshed with no run of its own", async () => {
+			clocks = useFakeClocks();
+			const key = keySource(tempDir);
+			const registry = await sharedCommandProviders(key, { apiKeyMaxAgeSeconds: 2 }, {});
+			const beta = requireModel(registry, "beta", "beta-model");
+			const sent: string[] = [];
+			const fetch = recordingFetch(sent);
+
+			await send(beta, registry.resolver(beta), fetch);
+			key.emit(key.token(2));
+			advanceClocks(3_000);
+			await send(beta, registry.resolver(beta), fetch);
+			const betaResolution = await registry.getApiKeyWithCredentialForProvider("beta");
+			expect(betaResolution?.apiKey).toBe(key.token(1));
+			expect(betaResolution?.rereadable).toBeUndefined();
+			expect(key.runs()).toBe(1);
+
+			expect(await registry.getApiKeyWithCredentialForProvider("alpha")).toMatchObject({
+				apiKey: key.token(2),
+				rereadable: true,
+			});
+			await send(beta, registry.resolver(beta), fetch);
+
+			expect(sent).toEqual([key.token(1), key.token(1), key.token(2)]);
+			expect(key.runs()).toBe(2);
+		});
+
+		test("a run a provider without the setting started and one with it joined stays the command's run through the first provider's 401: its forced retry joins it, and one run serves both providers and the next cached read", async () => {
+			clocks = useFakeClocks();
+			const key = gatedKeySource(tempDir);
+			const registry = await sharedCommandProviders(key, { apiKeyMaxAgeSeconds: 2 }, {});
+
+			key.closeGate();
+			const betaFirst = registry.getApiKeyForProvider("beta");
+			expect(await key.untilRuns(1, betaFirst)).toBe(true);
+			const alpha = registry.getApiKeyForProvider("alpha");
+			const betaRetry = registry.resolver("beta")({
+				lastChance: false,
+				error: Object.assign(new Error("401 authentication_error"), { status: 401 }),
+				previousKey: "rejected-key",
+			});
+			key.openGate();
+			const [betaFirstKey, alphaKey, betaRetryKey] = await Promise.all([betaFirst, alpha, betaRetry]);
+
+			expect(betaFirstKey).toBe(key.token(1));
+			expect(alphaKey).toBe(key.token(1));
+			expect(betaRetryKey).toMatchObject({ apiKey: key.token(1) });
+			expect(await registry.getApiKeyForProvider("beta")).toBe(key.token(1));
+			expect(key.runs()).toBe(1);
+		});
+
+		test("after a forced run fails and leaves no output, a provider without the setting backs off on the wall clock alone and one with it on the larger of both clocks, though they share the command", async () => {
+			clocks = useFakeClocks();
+			const key = keySource(tempDir);
+			const registry = await sharedCommandProviders(key, { apiKeyMaxAgeSeconds: 60 }, {});
+			expect(await registry.getApiKeyForProvider("beta")).toBe(key.token(1));
+			key.emit("FAIL");
+			const forced = await registry.resolver("beta")({
+				lastChance: false,
+				error: Object.assign(new Error("401 authentication_error"), { status: 401 }),
+				previousKey: key.token(1),
+			});
+			expect(forced).toBeUndefined();
+			expect(key.runs()).toBe(2);
+
+			key.emit(key.token(2));
+			clocks.wallMs -= HOUR_MS;
+			clocks.monotonicMs += 30_000;
+			expect(await registry.getApiKeyForProvider("beta")).toBeUndefined();
+			expect(key.runs()).toBe(2);
+			expect(await registry.getApiKeyForProvider("alpha")).toBe(key.token(2));
+			expect(key.runs()).toBe(3);
+			expect(await registry.getApiKeyForProvider("beta")).toBe(key.token(2));
+			expect(key.runs()).toBe(3);
+		});
+
+		test("with authHeader: true and a limit of 2 s, a model marks the headers its key resolution can rebuild, and not a header an equal literal of a later layer sets", async () => {
+			const key = keySource(tempDir);
+			const registry = await registryWith({
+				acme: {
+					...completionsProvider(key.command, {
+						authHeader: true,
+						apiKeyMaxAgeSeconds: 2,
+						headers: { "x-api-key": `!${key.command}`, "x-tenant": "tenant-literal" },
+					}),
+					models: [
+						{ id: "acme-model", name: "acme-model" },
+						{ id: "literal-model", name: "literal-model", headers: { "x-api-key": key.token(1) } },
+					],
+					modelOverrides: { "literal-model": { headers: { Authorization: `Bearer ${key.token(1)}` } } },
+				},
+			});
+			const marked = requireModel(registry, "acme");
+			const literal = requireModel(registry, "acme", "literal-model");
+
+			expect(marked.credentialHeaders).toEqual([
+				{ name: "x-api-key", source: "apiKeyCommand" },
+				{ name: "Authorization", source: "authHeader" },
+			]);
+			expect(literal.credentialHeaders).toBeUndefined();
+			// Both models send the same values today: only the marks differ.
+			const expected = {
+				"x-api-key": key.token(1),
+				"x-tenant": "tenant-literal",
+				Authorization: `Bearer ${key.token(1)}`,
+			};
+			expect(await registry.resolveModelHeaders(marked)).toEqual(expected);
+			expect(await registry.resolveModelHeaders(literal)).toEqual(expected);
+		});
+
+		test("a built-in provider overriding only baseUrl and apiKey takes the limit", async () => {
+			clocks = useFakeClocks();
+			const key = keySource(tempDir);
+			const registry = await registryWith({
+				anthropic: {
+					baseUrl: "https://anthropic-proxy.example.com/v1",
+					apiKey: `!${key.command}`,
+					apiKeyMaxAgeSeconds: 60,
+				},
+			});
+			expect(registry.getError()).toBeUndefined();
+			const model = registry.getAll().find(candidate => candidate.provider === "anthropic");
+			if (!model) throw new Error("Expected an anthropic model");
+
+			expect(await registry.getApiKey(model)).toBe(key.token(1));
+			key.emit(key.token(2));
+			advanceClocks(59_999);
+			expect(await registry.getApiKey(model)).toBe(key.token(1));
+			advanceClocks(1);
+			expect(await registry.getApiKey(model)).toBe(key.token(2));
+			expect(key.runs()).toBe(2);
+		});
+
+		test("a models.yml reload that drops the setting drops the limit with it", async () => {
+			clocks = useFakeClocks();
+			const key = keySource(tempDir);
+			const registry = await registryWith({ acme: completionsProvider(key.command, { apiKeyMaxAgeSeconds: 2 }) });
+			expect(await registry.getApiKeyForProvider("acme")).toBe(key.token(1));
+			key.emit(key.token(2));
+			advanceClocks(3_000);
+			expect(await registry.getApiKeyForProvider("acme")).toBe(key.token(2));
+
+			await Bun.write(modelsPath, JSON.stringify({ providers: { acme: completionsProvider(key.command, {}) } }));
+			await registry.refresh("offline");
+			key.emit(key.token(3));
+			advanceClocks(3_000);
+
+			expect(await registry.getApiKeyForProvider("acme")).toBe(key.token(2));
+			expect(key.runs()).toBe(2);
+		});
+
+		test("models.yml validation refuses a zero, negative, fractional or string limit, naming the field", async () => {
+			const key = keySource(tempDir);
+			for (const value of [0, -1, 1.5, "60"]) {
+				const registry = await registryWith({
+					acme: completionsProvider(key.command, { apiKeyMaxAgeSeconds: value }),
+				});
+				expect(registry.getError()?.message ?? "").toContain("apiKeyMaxAgeSeconds");
+			}
+		});
+
+		test("migrating models.json to models.yml keeps the limit", async () => {
+			const key = keySource(tempDir);
+			const ymlPath = path.join(tempDir, "models.yml");
+			await Bun.write(
+				modelsPath,
+				JSON.stringify({ providers: { acme: completionsProvider(key.command, { apiKeyMaxAgeSeconds: 60 }) } }),
+			);
+
+			new ModelRegistry(authStorage, ymlPath);
+
+			const migrated = Bun.YAML.parse(await Bun.file(ymlPath).text()) as {
+				providers?: Record<string, { apiKeyMaxAgeSeconds?: unknown }>;
+			};
+			expect(migrated.providers?.acme?.apiKeyMaxAgeSeconds).toBe(60);
+		});
 	});
 });

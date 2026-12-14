@@ -1067,7 +1067,7 @@ async function summarizeConversationWindow(
 		const endpoint = options.remoteEndpoint;
 		const remote = await withAuth(
 			apiKey,
-			key =>
+			(key, rereadApiKey) =>
 				requestRemoteCompaction(
 					endpoint,
 					{ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, prompt: promptText, maxTokens },
@@ -1078,6 +1078,7 @@ async function summarizeConversationWindow(
 						apiKey: key,
 						beforeDispatch: options.beforeDispatch,
 						onPayload: options.onPayload,
+						rereadApiKey,
 					},
 				),
 			{ signal, missingKeyMessage: "Remote compaction credentials unavailable" },
@@ -1348,7 +1349,7 @@ async function generateShortSummary(
 			const endpoint = options.remoteEndpoint;
 			const remote = await withAuth(
 				apiKey,
-				key =>
+				(key, rereadApiKey) =>
 					requestRemoteCompaction(
 						endpoint,
 						{ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, prompt: promptText, maxTokens },
@@ -1359,6 +1360,7 @@ async function generateShortSummary(
 							apiKey: key,
 							beforeDispatch: options?.beforeDispatch,
 							onPayload: options?.onPayload,
+							rereadApiKey,
 						},
 					),
 				{ signal, missingKeyMessage: "Remote compaction credentials unavailable" },
@@ -2147,7 +2149,7 @@ export async function compact(
 					});
 			const remote = await withAuth(
 				apiKey,
-				key =>
+				(key, rereadApiKey) =>
 					requestCompactionV2Streaming(model, key, request, signal, {
 						fetch: summaryOptions.fetch,
 						providerSessionState: summaryOptions.providerSessionState,
@@ -2155,6 +2157,7 @@ export async function compact(
 						codexAccessPrograms: summaryOptions.codexAccessPrograms,
 						codexCompaction: summaryOptions.codexCompaction,
 						beforeDispatch: summaryOptions.beforeDispatch,
+						rereadApiKey,
 					}),
 				{ signal },
 			);
@@ -2208,7 +2211,7 @@ export async function compact(
 		const sendV1 = async (remoteHistory: Array<Record<string, unknown>>, rewriteOutputs: boolean): Promise<void> => {
 			const remote = await withAuth(
 				apiKey,
-				key =>
+				(key, rereadApiKey) =>
 					requestOpenAiRemoteCompaction(
 						model,
 						key,
@@ -2223,6 +2226,7 @@ export async function compact(
 							codexCompaction: summaryOptions.codexCompaction,
 							rewriteOutputs,
 							beforeDispatch: summaryOptions.beforeDispatch,
+							rereadApiKey,
 						},
 					),
 				{ signal },

@@ -8,7 +8,7 @@ import {
 	OPENAI_HEADERS,
 	URL_PATHS,
 } from "@oh-my-pi/pi-catalog/wire/codex";
-import { prompt, readSseJson, USER_AGENT } from "@oh-my-pi/pi-utils";
+import { type CredentialPatch, prompt, readSseJson, USER_AGENT } from "@oh-my-pi/pi-utils";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import { applySessionHeader } from "../providers/inference-headers";
@@ -16,6 +16,8 @@ import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "../providers/o
 import {
 	errorMessage,
 	ImageApiError,
+	markedHeaderValues,
+	mediaSendFetch,
 	modelHeaders,
 	resolveOpenAIImageSize,
 	sniffBase64ImageMimeType,
@@ -68,6 +70,10 @@ function responsesUrl(model: Model<Api>): string {
 		.replace(URL_PATHS.RESPONSES, URL_PATHS.CODEX_RESPONSES);
 }
 
+function isCodexCarrier(carrier: Model<Api>): boolean {
+	return carrier.api === "openai-codex-responses" || carrier.provider === "openai-codex";
+}
+
 async function headers(
 	carrier: Model<Api>,
 	key: string,
@@ -78,7 +84,7 @@ async function headers(
 	result.set("Content-Type", "application/json");
 	result.set("Authorization", `Bearer ${key}`);
 	applySessionHeader(result, carrier.compat, sessionId);
-	if (carrier.api === "openai-codex-responses" || carrier.provider === "openai-codex") {
+	if (isCodexCarrier(carrier)) {
 		const accountId = getCodexAccountId(key);
 		result.delete("x-api-key");
 		if (accountId) result.set(OPENAI_HEADERS.ACCOUNT_ID, accountId);
@@ -91,6 +97,18 @@ async function headers(
 		}
 	}
 	return result;
+}
+
+/** The fields `key` sets on a hosted image request: its bearer and, for a Codex carrier, its account and residency. */
+function hostedCredential(carrier: Model<Api>, key: string): CredentialPatch {
+	const fields = new Headers(markedHeaderValues(carrier, key));
+	fields.set("Authorization", `Bearer ${key}`);
+	if (!isCodexCarrier(carrier)) return { headers: { set: Object.fromEntries(fields) } };
+	fields.delete("x-api-key");
+	const accountId = getCodexAccountId(key);
+	if (accountId) fields.set(OPENAI_HEADERS.ACCOUNT_ID, accountId);
+	applyCodexResidencyHeader(fields, key);
+	return { headers: { set: Object.fromEntries(fields), remove: ["x-api-key"] } };
 }
 
 function collectResponse(response: HostedResponse): ImageGenerationResult {
@@ -204,8 +222,9 @@ export async function generateHostedImage(
 	const fetchImpl = vendorRequestFetch(options.fetch, isRedirectedOpenAIModel(carrier));
 	return withAuth(
 		options.apiKey,
-		async key => {
-			const response = await fetchImpl(responsesUrl(carrier), {
+		async (key, reread) => {
+			const send = mediaSendFetch(fetchImpl, key, reread, options.signal, next => hostedCredential(carrier, next));
+			const response = await send(responsesUrl(carrier), {
 				method: "POST",
 				headers: await headers(carrier, key, options.sessionId, options.signal),
 				body: JSON.stringify(body),

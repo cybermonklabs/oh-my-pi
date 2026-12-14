@@ -21,7 +21,13 @@
  *   with up to 25% jitter).
  */
 import { scheduler } from "node:timers/promises";
-import { stringifyDeepJson } from "@oh-my-pi/pi-utils";
+import {
+	attachSendCredential,
+	type CredentialPatchBuilder,
+	isCredentialFailure,
+	type SendCredentialSource,
+	stringifyDeepJson,
+} from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { AnthropicApiError, AnthropicConnectionError, AnthropicConnectionTimeoutError } from "../error";
 
@@ -102,6 +108,18 @@ export interface AnthropicClientOptions {
 	defaultHeaders?: Record<string, string>;
 	fetch?: FetchImpl;
 	fetchOptions?: AnthropicFetchOptions;
+	/**
+	 * The call's credential. Each request carries its entry, which the final
+	 * step beneath `fetch`'s wrappers resolves for a later send; a header the
+	 * request sets itself stays the request's.
+	 */
+	credential?: AnthropicSendCredential;
+}
+
+/** A call's source with the builder of every credential field the client's requests carry. */
+export interface AnthropicSendCredential {
+	readonly source: SendCredentialSource;
+	readonly build: CredentialPatchBuilder;
 }
 
 function createAbortError(): Error {
@@ -147,6 +165,31 @@ function hasHeaderCaseInsensitive(headers: Record<string, string>, lowerName: st
 		if (key.toLowerCase() === lowerName) return true;
 	}
 	return false;
+}
+
+/** `credential` without the header names `requestHeaders` sets: those stay the caller's on that request. */
+function leavingRequestHeaders(
+	credential: AnthropicSendCredential,
+	requestHeaders: Record<string, string> | undefined,
+): AnthropicSendCredential {
+	const names = new Set(Object.keys(requestHeaders ?? {}).map(name => name.toLowerCase()));
+	if (names.size === 0) return credential;
+	const leaves = (name: string) => !names.has(name.toLowerCase());
+	return {
+		source: credential.source,
+		build: async apiKey => {
+			const patch = await credential.build(apiKey);
+			if (!patch.headers) return patch;
+			const { set, remove } = patch.headers;
+			return {
+				...patch,
+				headers: {
+					set: set && Object.fromEntries(Object.entries(set).filter(([name]) => leaves(name))),
+					remove: remove?.filter(leaves),
+				},
+			};
+		},
+	};
 }
 
 /**
@@ -271,6 +314,7 @@ export class AnthropicHttpClient {
 		const maxRetryDelayMs = options?.maxRetryDelayMs ?? opts.maxRetryDelayMs ?? 60_000;
 		const url = `${this.baseURL}${path}`;
 		const headers = this.#buildHeaders(options?.headers);
+		const credential = opts.credential && leavingRequestHeaders(opts.credential, options?.headers);
 		const body = params === undefined ? undefined : stringifyDeepJson(params, REQUEST_BODY_JSON);
 
 		for (let attempt = 0; ; attempt++) {
@@ -278,9 +322,11 @@ export class AnthropicHttpClient {
 
 			let response: Response;
 			try {
-				response = await this.#fetchOnce(fetchFn, url, method, headers, body, timeoutMs, callerSignal);
+				response = await this.#fetchOnce(fetchFn, url, method, headers, body, timeoutMs, callerSignal, credential);
 			} catch (error) {
 				if (callerSignal?.aborted) throw createAbortError();
+				// A failure to prepare the call's credential says nothing about the connection: a resend would need it too.
+				if (isCredentialFailure(error)) throw error;
 				if (attempt < maxRetries) {
 					await this.#backoff(attempt, undefined, callerSignal);
 					continue;
@@ -317,6 +363,7 @@ export class AnthropicHttpClient {
 		body: string | undefined,
 		timeoutMs: number,
 		callerSignal: AbortSignal | undefined,
+		credential: AnthropicSendCredential | undefined,
 	): Promise<Response> {
 		// A stop-the-clock guard rather than a plain timer: the fetch is the
 		// caller's transport, which parks on its dispatch hold and stops this
@@ -324,13 +371,14 @@ export class AnthropicHttpClient {
 		// leaves, so a `/pause` a human releases never reads as a timeout.
 		const watchdog = armPreResponseTimeout(callerSignal, timeoutMs);
 		try {
-			return await fetchFn(url, {
+			const init: RequestInit = {
 				...this.#options.fetchOptions,
 				method,
 				headers,
 				body,
 				signal: watchdog.signal,
-			});
+			};
+			return await fetchFn(url, credential ? attachSendCredential(init, credential.source, credential.build) : init);
 		} catch (error) {
 			if (watchdog.signal?.aborted && !callerSignal?.aborted) throw new AIError.AnthropicConnectionTimeoutError();
 			throw error;

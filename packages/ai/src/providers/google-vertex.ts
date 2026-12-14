@@ -1,14 +1,20 @@
 import { resolveVertexEndpointHost } from "@oh-my-pi/pi-catalog/hosts";
-import { $env } from "@oh-my-pi/pi-utils";
+import { $env, unboundFetch } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import type { Context, FetchImpl, Model, StreamFunction } from "../types";
 import type { AssistantMessageEventStream } from "../utils/event-stream";
-import { fetchAuthorizedAtWire, type WireAuthorization, withoutDispatchHold } from "../utils/transport-fetch";
+import {
+	bindCallCredential,
+	fetchAuthorizedAtWire,
+	type WireAuthorization,
+	withoutDispatchHold,
+} from "../utils/transport-fetch";
 import { getVertexAccessToken } from "./google-auth";
 import {
 	buildGoogleGenerateContentParams,
 	type GoogleGenAIRequestPlan,
 	type GoogleSharedStreamOptions,
+	googleApiKeyCredential,
 	streamGoogleGenAI,
 } from "./google-shared";
 
@@ -81,7 +87,8 @@ export const streamGoogleVertex: StreamFunction<"google-vertex"> = (
 						...baseHeaders,
 						"x-goog-api-key": apiKey,
 					},
-					fetch: options?.fetch,
+					fetch:
+						options?.fetch && bindCallCredential(options.fetch, options.sendCredential, googleApiKeyCredential),
 				};
 			}
 
@@ -89,10 +96,13 @@ export const streamGoogleVertex: StreamFunction<"google-vertex"> = (
 			const location = resolveLocation(options);
 			const host = resolveVertexEndpointHost(location);
 			const url = `https://${host}/${API_VERSION}/projects/${project}/locations/${location}/publishers/google/models/${model.id}:streamGenerateContent?alt=sse`;
-			const wireFetch = options?.fetch ?? (globalThis.fetch.bind(globalThis) as FetchImpl);
+			// ADC sends a Google access token, which no key source owns.
+			const wireFetch = options?.fetch
+				? unboundFetch(options.fetch)
+				: (globalThis.fetch.bind(globalThis) as FetchImpl);
 			// Token minting is this request's prerequisite, not inference traffic:
 			// it goes out unheld under its own timeouts.
-			const tokenFetch = options?.fetch ? withoutDispatchHold(options.fetch) : undefined;
+			const tokenFetch = options?.fetch ? unboundFetch(withoutDispatchHold(options.fetch)) : undefined;
 			// The token expires, and a dispatch hold a human releases can outlast
 			// it, so it is taken where the request leaves: after the transport's
 			// holds open, and again whenever a gate that closed sends the request

@@ -33,7 +33,18 @@ import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { CompatOf } from "@oh-my-pi/pi-catalog/types";
 import { DEVIN_DEFAULT_BASE_URL, devinCliMetadata } from "@oh-my-pi/pi-catalog/wire/devin";
 import { decodeDevinUnaryMessage } from "@oh-my-pi/pi-catalog/wire/devin-proto";
-import { isRecord, logger, parseStreamingJsonThrottled, sanitizeText } from "@oh-my-pi/pi-utils";
+import {
+	currentSendCredential,
+	isRecord,
+	keyAfterCountedHolds,
+	logger,
+	parseStreamingJsonThrottled,
+	rebindSendCredential,
+	resolveHeldFirstSend,
+	roundKeyOf,
+	sanitizeText,
+	unboundFetch,
+} from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
 
@@ -264,17 +275,30 @@ export const streamDevin: StreamFunction<"devin-agent"> = (
 					watchdog.clear();
 				}
 			};
+			const credential = options?.sendCredential;
+			// The chat is one of the stacks whose first send, when a hold delayed it, resolves its key after that hold.
+			resolveHeldFirstSend(credential?.source);
+			// The chat is the call's physical send. Its key fields live in the body `authorize` builds from its
+			// round's key, so its entry, which replaces the generic one the layers above bound, patches no field.
+			const chatFetch = credential ? rebindSendCredential(fetchImpl, credential.source, () => ({})) : fetchImpl;
+			// GetUserJwt and AssignModel are derived steps of the chat's credential: they carry no entry and take no
+			// claim, so the chat stays the call's first physical send, and a hold that parks one marks the call's source.
+			const derivedFetch = unboundFetch(chatFetch);
 			const heldFetch: FetchImpl = (input, init) =>
-				watchFirstEvent(init?.signal, signal => fetchImpl(input, { ...init, signal }));
+				watchFirstEvent(init?.signal, signal => derivedFetch(input, { ...init, signal }));
+			const currentKey = await currentSendCredential(credential?.source);
+			const apiKey = credential && currentKey !== undefined ? credential.derive(currentKey).apiKey : options?.apiKey;
 			const baseUrl = (model.baseUrl || DEVIN_API_URL).replace(/\/+$/, "");
 			// The session-token exchange is this request's prerequisite, not
 			// inference traffic: it goes out unheld, still under the stream
 			// watchdog's clock.
-			const authFetch = withoutDispatchHold(fetchImpl);
-			const auth = await fetchDevinAuthMetadata(options?.apiKey, baseUrl, authFetch, options?.signal);
+			const authFetch = unboundFetch(withoutDispatchHold(chatFetch));
+			const auth = await fetchDevinAuthMetadata(apiKey, baseUrl, authFetch, options?.signal);
+			// The key the user JWT was minted from.
+			let userJwtKey = apiKey;
 			const chatBaseUrl = auth.baseUrl ?? baseUrl;
 			const turn: DevinTurn = {
-				apiKey: options?.apiKey,
+				apiKey,
 				userJwt: auth.userJwt,
 				cascadeId: options?.conversationId ?? options?.sessionId ?? crypto.randomUUID(),
 				// Foreign ids (cross-model calls and their results alike): Responses
@@ -300,19 +324,32 @@ export const streamDevin: StreamFunction<"devin-agent"> = (
 			// sees every body built. The URL the first exchange named stays: it is
 			// already the request's address.
 			const authorize: WireAuthorization = async wireInit => {
+				// The key rides in the body this step builds, so it is the key of the chat's round: the admitted key
+				// as built, or the one the chat's entry resolved.
+				const roundKey = roundKeyOf(wireInit);
+				if (credential && roundKey !== undefined) turn.apiKey = credential.derive(roundKey).apiKey;
 				// Router models (`adaptive`) are not valid chat model uids: the server
 				// resolves them through AssignModel and expects the returned uid plus
 				// assignment JWT on the chat request that shares the cascade id.
 				let assignment: ModelAssignment | undefined;
 				if (model.compat.modelRouter) {
 					assignment = await assignDevinModel(model, turn, chatBaseUrl, heldFetch, options?.signal);
+					// AssignModel's own request may have parked on a hold while the key aged. The chat then carries
+					// the key resolved after that park, and an assignment obtained with an older key is obtained once
+					// more, unheld, with it.
+					const assignedKey = await keyAfterCountedHolds(wireInit);
+					const key = credential && assignedKey !== undefined ? credential.derive(assignedKey).apiKey : turn.apiKey;
+					if (key !== turn.apiKey) {
+						turn.apiKey = key;
+						assignment = await assignDevinModel(model, turn, chatBaseUrl, authFetch, options?.signal);
+					}
 					output.upstreamModel = assignment.modelUid;
 				}
-				// After the assignment, whose own request may have waited on a hold.
-				if (!devinJwtOutlivesSend(turn.userJwt)) {
-					turn.userJwt = (
-						await fetchDevinAuthMetadata(options?.apiKey, baseUrl, authFetch, options?.signal)
-					).userJwt;
+				// After the assignment, whose own request may have waited on a hold. A JWT minted from another
+				// key than the one the chat sends is minted again from that key.
+				if (turn.apiKey !== userJwtKey || !devinJwtOutlivesSend(turn.userJwt)) {
+					turn.userJwt = (await fetchDevinAuthMetadata(turn.apiKey, baseUrl, authFetch, options?.signal)).userJwt;
+					userJwtKey = turn.apiKey;
 				}
 				const sent = await buildDevinChatBody(model, context, options, turn, assignment);
 				chat.sent = sent;
@@ -332,7 +369,7 @@ export const streamDevin: StreamFunction<"devin-agent"> = (
 
 			const response = await watchFirstEvent(options?.signal, signal =>
 				fetchAuthorizedAtWire(
-					fetchImpl,
+					chatFetch,
 					chatBaseUrl + CHAT_MESSAGE_PATH,
 					{
 						method: "POST",

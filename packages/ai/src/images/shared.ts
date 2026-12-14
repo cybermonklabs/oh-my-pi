@@ -1,7 +1,18 @@
 import type { FetchImpl, Model, Usage } from "@oh-my-pi/pi-catalog/types";
-import { base64ImageDataFailureReason, isRecord, parseImageMetadata, USER_AGENT } from "@oh-my-pi/pi-utils";
+import {
+	base64ImageDataFailureReason,
+	bindSendCredential,
+	type CredentialPatch,
+	type CredentialPatchBuilder,
+	createSendCredentialSource,
+	isRecord,
+	parseImageMetadata,
+	preparedFetch,
+	USER_AGENT,
+} from "@oh-my-pi/pi-utils";
 import type { ApiKey } from "../auth-retry";
 import { withAuth } from "../auth-retry";
+import type { ApiKeyReread } from "../utils/call-key";
 import * as AIError from "../error";
 import type { ImageContent } from "../types";
 import type { GeneratedImage, ImageInput } from "./types";
@@ -41,6 +52,43 @@ export async function modelHeaders(model: Model, signal?: AbortSignal): Promise<
 	return { ...model.headers, ...(await model.resolveHeaders?.(signal)) };
 }
 
+/**
+ * The fetch of one media request's `withAuth` attempt: `fetch` as its final
+ * step, bound to a source admitted with `key` that `reread` reads again, so a
+ * later send of the attempt carries `build`'s fields from a resolved key.
+ * Without a reread it sends each request as given.
+ */
+export function mediaSendFetch(
+	fetch: FetchImpl,
+	key: string,
+	reread: ApiKeyReread | undefined,
+	signal: AbortSignal | undefined,
+	build: CredentialPatchBuilder,
+): FetchImpl {
+	return bindSendCredential(
+		preparedFetch(fetch),
+		createSendCredentialSource({ admitted: key, reread, signal }),
+		build,
+	);
+}
+
+/** A key sent as `Authorization: Bearer <key>`, with the model headers that derive from it. */
+export function bearerCredential(model: Pick<Model, "credentialHeaders"> | undefined, key: string): CredentialPatch {
+	return { headers: { set: { ...markedHeaderValues(model, key), Authorization: `Bearer ${key}` } } };
+}
+
+/** The values `key` gives `model`'s provenance-marked headers: `Bearer <key>` for `authHeader`, the key for `apiKeyCommand`. */
+export function markedHeaderValues(
+	model: Pick<Model, "credentialHeaders"> | undefined,
+	key: string,
+): Record<string, string> {
+	const values: Record<string, string> = {};
+	for (const mark of model?.credentialHeaders ?? []) {
+		values[mark.name] = mark.source === "authHeader" ? `Bearer ${key}` : key;
+	}
+	return values;
+}
+
 export function errorMessage(rawText: string): string {
 	try {
 		const parsed = JSON.parse(rawText) as { detail?: string; error?: { message?: string } };
@@ -73,6 +121,12 @@ export async function parseImageApiResponse(model: Model, response: Response): P
 /** Request URL, or a builder for routes that depend on the bearer (xAI's `XAI_BASE_URL` rule). */
 type ImageRequestUrl = string | ((bearer: string) => string);
 
+/** The bearer and, for a route the bearer selects, the request URL. */
+function imageRequestCredential(model: Model, url: ImageRequestUrl, key: string): CredentialPatch {
+	const credential = bearerCredential(model, key);
+	return typeof url === "string" ? credential : { ...credential, input: url(key) };
+}
+
 export async function postJson(options: {
 	model: Model;
 	url: ImageRequestUrl;
@@ -83,9 +137,12 @@ export async function postJson(options: {
 }): Promise<unknown> {
 	return withAuth(
 		options.apiKey,
-		async key => {
+		async (key, reread) => {
 			const url = typeof options.url === "string" ? options.url : options.url(key);
-			const response = await options.fetch(url, {
+			const send = mediaSendFetch(options.fetch, key, reread, options.signal, next =>
+				imageRequestCredential(options.model, options.url, next),
+			);
+			const response = await send(url, {
 				method: "POST",
 				headers: {
 					...(await modelHeaders(options.model, options.signal)),
@@ -112,9 +169,12 @@ export async function postMultipart(options: {
 }): Promise<unknown> {
 	return withAuth(
 		options.apiKey,
-		async key => {
+		async (key, reread) => {
 			const url = typeof options.url === "string" ? options.url : options.url(key);
-			const response = await options.fetch(url, {
+			const send = mediaSendFetch(options.fetch, key, reread, options.signal, next =>
+				imageRequestCredential(options.model, options.url, next),
+			);
+			const response = await send(url, {
 				method: "POST",
 				headers: {
 					...(await modelHeaders(options.model, options.signal)),

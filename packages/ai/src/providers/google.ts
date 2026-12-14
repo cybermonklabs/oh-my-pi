@@ -1,12 +1,15 @@
 import * as AIError from "../error";
 import { getEnvApiKey } from "../env-api-key";
 import type { Context, Model, StreamFunction } from "../types";
+import { getHeaderCaseInsensitive } from "../utils";
 import type { AssistantMessageEventStream } from "../utils/event-stream";
+import { bindCallCredential } from "../utils/transport-fetch";
 import { applyInferenceHeaders, conversationSessionId } from "./inference-headers";
 import {
 	buildGoogleGenerateContentParams,
 	type GoogleGenAIRequestPlan,
 	type GoogleSharedStreamOptions,
+	googleApiKeyCredential,
 	streamGoogleGenAI,
 } from "./google-shared";
 
@@ -48,7 +51,18 @@ export const streamGoogle: StreamFunction<"google-generative-ai"> = (
 				protocol: "google",
 				sessionId: conversationSessionId(options) ?? options?.promptCacheKey,
 			});
-			return { params, url, headers, fetch: options?.fetch };
+			// A model or caller `x-goog-api-key` replaces the key's header, so the key does not own it.
+			const ownsKeyHeader =
+				getHeaderCaseInsensitive(model.headers, "x-goog-api-key") === undefined &&
+				getHeaderCaseInsensitive(options?.headers, "x-goog-api-key") === undefined;
+			const fetch =
+				options?.fetch &&
+				bindCallCredential(
+					options.fetch,
+					options.sendCredential,
+					ownsKeyHeader ? googleApiKeyCredential : undefined,
+				);
+			return { params, url, headers, fetch };
 		},
 	});
 };

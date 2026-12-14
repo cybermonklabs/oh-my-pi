@@ -32,6 +32,8 @@
 - Added `ptree.spawnToolProcess`, `ptree.exec`'s `toolOomScore` option, and `setToolOomScore`/`toolShellScript` (`@oh-my-pi/pi-utils/oom-score`) to start Linux tool processes with `oom_score_adj` 1000
 - Added `getPrivateTempDir(prefix, uid)` for an account's own directory (`<tmpdir>/<prefix>-<uid>`) under the OS temp dir
 - Added `readFileRange(handle, start, end)`, which reads a byte range of an open file by position, so every read sees the file the handle opened
+- Added `overlayHeaders`, which sets and removes headers by name without changing the container type, and send-credential helpers (`createSendCredentialSource`, `bindSendCredential`, `preparedFetch`, `sendPrepared`, `isCredentialFailure` and related exports): a request's first send carries the key it was built with, each later send carries the key read again just before it goes out, and `fetchWithRetry` does not retry a failure they mark.
+- Added `resolveHeldFirstSend`, `markSendDelayed`, `observesSendDelay`, `markRequestDelayed`, `keyAfterCountedHolds`, `rebindSendCredential` and `underSendCredential` to the send-credential helpers: a dispatch hold that parks a request marks the call's source, a stack under `resolveHeldFirstSend` reads its key again for a first send that a hold delayed, a step that waits at a hold inside its own preparation reads the key once more after it, and a fetch below a binding can be rebuilt without losing the binding. `unboundFetch` of a bound fetch now carries the call's source for those marks.
 
 ### Changed
 

@@ -1562,6 +1562,15 @@ export interface AntigravityModelWireProfile {
 	/** SKU thinking budget (`-1` is dynamic), sent when no level is advertised. */
 	thinkingBudget?: number;
 }
+/**
+ * A request header whose value a provider's API key resolution produces ({@link Model.credentialHeaders}):
+ * `authHeader` is the `Authorization: Bearer <key>` that `authHeader: true` sets, `apiKeyCommand` a header
+ * whose configured value is exactly the provider's API key command, so it carries the key itself.
+ */
+export interface CredentialHeaderSource {
+	name: string;
+	source: "authHeader" | "apiKeyCommand";
+}
 // Model interface for the unified model system
 export interface Model<TApi extends Api = Api> {
 	id: string;
@@ -1768,6 +1777,12 @@ export interface Model<TApi extends Api = Api> {
 	 * whose `headers` is a plain resolved record and whose hook is removed.
 	 */
 	resolveHeaders?: (signal?: AbortSignal) => Promise<Record<string, string> | undefined>;
+	/**
+	 * Header names whose value derives from the provider's API key resolution: plain data with no secret,
+	 * so it crosses structured clone and worker boundaries where `resolveHeaders` is rebound. A request
+	 * whose key resolution may be read again rebuilds these names from the key it sends.
+	 */
+	credentialHeaders?: readonly CredentialHeaderSource[];
 	/**
 	 * Streaming transport override. When `"pi-native"`, `streamSimple` routes
 	 * the request to the model's `baseUrl` via the auth-gateway's

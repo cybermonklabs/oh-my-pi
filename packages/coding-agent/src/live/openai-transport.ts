@@ -9,9 +9,21 @@
  * events and messages differ from Codex's; this transport maps them both ways, so the controller is the
  * same for both routes.
  */
+import { OAuthRefreshUnavailableError } from "@oh-my-pi/pi-ai/error";
+import { createApiKeyReread } from "@oh-my-pi/pi-ai/utils/call-key";
 import { getProxyForUrl } from "@oh-my-pi/pi-ai/utils/proxy";
 import { LiveWebRtcPeer } from "@oh-my-pi/pi-natives";
-import { isRecord, logger, sleepLong, toError } from "@oh-my-pi/pi-utils";
+import {
+	attachSendCredential,
+	type CredentialPatch,
+	createSendCredentialSource,
+	isRecord,
+	logger,
+	type SendCredentialSource,
+	sendPrepared,
+	sleepLong,
+	toError,
+} from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
 import { kNoAuth } from "../config/model-provider-discovery";
 import {
@@ -76,10 +88,19 @@ export interface OpenAILiveRoute {
 	apiKey: string;
 	/** GPT-Live model. */
 	model: string;
+	/**
+	 * The call's credential source, when the provider's key can be read again (a `!command` key with
+	 * `apiKeyMaxAgeSeconds`): the call's first send carries `apiKey`, and each later one resolves the key.
+	 */
+	source?: SendCredentialSource;
 }
 
-/** The model registry calls the route needs. */
-export type OpenAILiveRegistry = Pick<ModelRegistry, "getProviderBaseUrl" | "getApiKeyForProvider">;
+/**
+ * The model registry calls the route needs. A registry that also reports how it resolved the key, and gives
+ * a resolver to read it again, lets a rereadable key's call build its source.
+ */
+export type OpenAILiveRegistry = Pick<ModelRegistry, "getProviderBaseUrl" | "getApiKeyForProvider"> &
+	Partial<Pick<ModelRegistry, "getApiKeyWithCredentialForProvider" | "resolver">>;
 
 /**
  * The route of a GPT-Live call: the `openai` provider's key as omp resolves it for any OpenAI model
@@ -90,14 +111,23 @@ export async function resolveOpenAILiveRoute(
 	registry: OpenAILiveRegistry,
 	sessionId: string,
 ): Promise<OpenAILiveRoute> {
-	const apiKey = await registry.getApiKeyForProvider(OPENAI_PROVIDER, sessionId);
+	const resolved = registry.getApiKeyWithCredentialForProvider
+		? await registry.getApiKeyWithCredentialForProvider(OPENAI_PROVIDER, sessionId).catch((error: unknown) => {
+				// As `getApiKeyForProvider` reads it: an OAuth refresh that cannot serve now is no key.
+				if (error instanceof OAuthRefreshUnavailableError) return undefined;
+				throw error;
+			})
+		: { apiKey: await registry.getApiKeyForProvider(OPENAI_PROVIDER, sessionId) };
+	const apiKey = resolved?.apiKey;
 	if (!apiKey || apiKey === kNoAuth) {
 		throw new Error(
 			"live.provider openai: the openai provider has no key (its apiKey in models.yml, or OPENAI_API_KEY)",
 		);
 	}
 	const baseUrl = registry.getProviderBaseUrl(OPENAI_PROVIDER)?.trim() || DEFAULT_OPENAI_BASE_URL;
-	return { baseUrl, apiKey, model: OPENAI_LIVE_MODEL };
+	const reread =
+		registry.resolver && createApiKeyReread(registry.resolver(OPENAI_PROVIDER, { sessionId }), { ...resolved, apiKey });
+	return { baseUrl, apiKey, model: OPENAI_LIVE_MODEL, source: createSendCredentialSource({ admitted: apiKey, reread }) };
 }
 
 /** Appends `path` to the base URL's path, keeping its query. */
@@ -294,8 +324,9 @@ export class OpenAILiveTransport implements Pick<
 	/** The speaker of the transcript line being said, and its words so far; see {@link #mapEvent}. */
 	#line: { role: "user" | "assistant"; text: string } | undefined;
 	/**
-	 * Removes the key from server text bound for an error or a log; set once the key is resolved. The key
-	 * stays in this closure for the call's life, as it does in the sideband's headers.
+	 * Removes the keys from server text bound for an error or a log; set once the key is resolved. It holds
+	 * every key the call sent, the first one and each its source resolved later, for the call's life, as the
+	 * sideband's headers hold the one they carried.
 	 */
 	#redact: (text: string) => string = text => text;
 
@@ -338,7 +369,17 @@ export class OpenAILiveTransport implements Pick<
 	async #connect(): Promise<void> {
 		// Resolved here, not before the transport exists, so a close while the key resolves stops the call.
 		const route = await resolveOpenAILiveRoute(this.#options.registry, this.#options.sessionId);
-		this.#redact = text => redactKey(text, route.apiKey);
+		const sentKeys = new Set([route.apiKey]);
+		this.#redact = text => {
+			for (const key of sentKeys) text = redactKey(text, key);
+			return text;
+		};
+		// The session request and each sideband attempt are sends of the call: the first carries the route's
+		// key, and a later one the key the call's source resolves for it.
+		const bearer = (key: string): CredentialPatch => {
+			sentKeys.add(key);
+			return { headers: { set: { Authorization: `Bearer ${key}` } } };
+		};
 		if (this.#state !== "connecting") throw new Error("Live transport is closed");
 		let offer = this.#options.sdpOffer;
 		let peer: LiveWebRtcPeer | undefined;
@@ -348,7 +389,7 @@ export class OpenAILiveTransport implements Pick<
 			offer = await peer.createOffer();
 		}
 		if (this.#state !== "connecting") throw new Error("Live transport is closed");
-		const session = await this.#signal(route, offer);
+		const session = await this.#signal(route, bearer, offer);
 		if (peer) {
 			await peer.acceptAnswer(session.answer);
 			peer.setMuted(this.#muted);
@@ -357,7 +398,7 @@ export class OpenAILiveTransport implements Pick<
 			this.#sdpAnswer = session.answer;
 		}
 		if (this.#state !== "connecting") throw new Error("Live transport is closed");
-		await this.#connectSideband(openAILiveAttachUrl(route.baseUrl, session.id), route.apiKey);
+		await this.#connectSideband(openAILiveAttachUrl(route.baseUrl, session.id), route, bearer);
 		if (this.#state !== "connecting") throw new Error("Live transport is closed");
 		this.#state = "connected";
 	}
@@ -386,15 +427,17 @@ export class OpenAILiveTransport implements Pick<
 	 * The session request: the model, the instructions, client delegation and the SDP offer, with the
 	 * provider's key and no other credential. No redirect is followed, so the key stays at the provider's origin.
 	 */
-	async #signal(route: OpenAILiveRoute, offer: string): Promise<{ id: string; answer: string }> {
+	async #signal(
+		route: OpenAILiveRoute,
+		bearer: (key: string) => CredentialPatch,
+		offer: string,
+	): Promise<{ id: string; answer: string }> {
 		const url = new URL(openAILiveSessionsUrl(route.baseUrl));
 		const body = {
 			session: { model: route.model, instructions: this.#options.instructions, delegation: { type: "client" } },
 			transport: { type: "webrtc", sdp: offer },
 		};
-		// The request carries the instructions and the key: read the hold in its step, so a held request is not sent.
-		this.#throwIfHeld();
-		const response = await fetch(url, {
+		const request: BunFetchRequestInit = {
 			method: "POST",
 			headers: {
 				Authorization: `Bearer ${route.apiKey}`,
@@ -406,14 +449,17 @@ export class OpenAILiveTransport implements Pick<
 			proxy: getProxyForUrl(OPENAI_PROVIDER, url),
 			// A stop while the request is out ends it: a session request with no answer would hold the start.
 			signal: this.#requestSignal,
+		};
+		const init = attachSendCredential(request, route.source, bearer);
+		const response = await sendPrepared(url, init, (input, prepared) => {
+			// The request carries the instructions and the key: read the hold in its step, so a held request is not sent.
+			this.#throwIfHeld();
+			return fetch(input, prepared);
 		});
 		// Server text is redacted before it is cut, so a cut cannot leave part of an echoed key behind.
 		if (response.status >= 300 && response.status < 400) {
 			await response.body?.cancel();
-			const location = bounded(
-				redactKey(response.headers.get("location") ?? "nowhere", route.apiKey),
-				MAX_LOCATION_LENGTH,
-			);
+			const location = bounded(this.#redact(response.headers.get("location") ?? "nowhere"), MAX_LOCATION_LENGTH);
 			throw new Error(
 				`GPT-Live session request was redirected (${response.status}) to ${location}; no redirect is followed`,
 			);
@@ -421,7 +467,7 @@ export class OpenAILiveTransport implements Pick<
 		const received = await readBodyCapped(response, MAX_SESSION_RESPONSE_BYTES);
 		const text = received ? new TextDecoder().decode(received.bytes) : "";
 		if (!response.ok) {
-			const reply = redactKey(text.trim().replaceAll(/\s+/g, " "), route.apiKey);
+			const reply = this.#redact(text.trim().replaceAll(/\s+/g, " "));
 			const detail = bounded(reply || response.statusText, MAX_ERROR_BODY_LENGTH);
 			throw new Error(`GPT-Live session failed (${response.status}): ${detail}`);
 		}
@@ -440,11 +486,15 @@ export class OpenAILiveTransport implements Pick<
 		return { id, answer: sdp };
 	}
 
-	async #connectSideband(url: string, apiKey: string): Promise<void> {
+	async #connectSideband(
+		url: string,
+		route: OpenAILiveRoute,
+		bearer: (key: string) => CredentialPatch,
+	): Promise<void> {
 		let failure = new Error("GPT-Live sideband connection failed");
 		for (let attempt = 0; attempt < SIDEBAND_CONNECT_ATTEMPTS; attempt++) {
 			try {
-				await this.#openSideband(url, apiKey);
+				await this.#openSideband(url, route, bearer);
 				return;
 			} catch (cause) {
 				failure = toError(cause);
@@ -456,14 +506,22 @@ export class OpenAILiveTransport implements Pick<
 		throw failure;
 	}
 
-	async #openSideband(url: string, apiKey: string): Promise<void> {
-		const options = {
-			headers: { Authorization: `Bearer ${apiKey}` },
-			proxy: getProxyForUrl(OPENAI_PROVIDER, new URL(url)),
-		} satisfies Bun.WebSocketOptions;
-		// Constructing the socket sends the upgrade, which carries the key: read the hold in its step.
-		this.#throwIfHeld();
-		const socket: Bun.WebSocket = Reflect.construct(WebSocket, [url, options]);
+	async #openSideband(url: string, route: OpenAILiveRoute, bearer: (key: string) => CredentialPatch): Promise<void> {
+		const proxy = getProxyForUrl(OPENAI_PROVIDER, new URL(url));
+		const init = attachSendCredential(
+			{ headers: { Authorization: `Bearer ${route.apiKey}` }, signal: this.#requestSignal },
+			route.source,
+			bearer,
+		);
+		const socket = await sendPrepared(url, init, (_input, prepared): Bun.WebSocket => {
+			// Constructing the socket sends the upgrade, which carries the key: read the hold in its step.
+			this.#throwIfHeld();
+			const options = {
+				headers: prepared.headers as Record<string, string>,
+				proxy,
+			} satisfies Bun.WebSocketOptions;
+			return Reflect.construct(WebSocket, [url, options]);
+		});
 		socket.binaryType = "nodebuffer";
 		const { promise, resolve, reject } = Promise.withResolvers<void>();
 		let opened = false;

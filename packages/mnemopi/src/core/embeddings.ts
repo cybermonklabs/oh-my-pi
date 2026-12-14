@@ -17,6 +17,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import type { EmbeddingModel } from "fastembed";
+import { bindAttemptCredential } from "./call-credential";
 import { loadFastembed, withEmbedSessionBudget } from "./fastembed-runtime";
 import { configuredModel, configuredRequestError, retryUnlessCyberPolicy } from "./guard-model";
 import { fetchBehindHold } from "./remote-dispatch";
@@ -448,7 +449,7 @@ async function embedApiBatch(
 			// rotation) when `apiKey` is a resolver. The 429 backoff stays inside
 			// the attempt via fetchWithRetry. An empty static key attempts without
 			// an Authorization header (local/proxy setups).
-			const response = await withAuth(apiKey, async key => {
+			const response = await withAuth(apiKey, async (key, reread) => {
 				// Held before the deadline is armed, like a remote completion; the
 				// send itself is gated by `fetchImpl`, in the same step as the fetch.
 				await holdBeforeDispatch(hold, signal);
@@ -466,7 +467,7 @@ async function embedApiBatch(
 					signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000),
 					maxAttempts: 3,
 					defaultDelayMs: attempt => 2 ** attempt * 1000,
-					fetch: fetchImpl,
+					fetch: bindAttemptCredential(fetchImpl, key, reread),
 					shouldRetryResponse: retryUnlessCyberPolicy,
 				});
 				if (res.status === 401) {

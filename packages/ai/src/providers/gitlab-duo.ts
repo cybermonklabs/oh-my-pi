@@ -1,11 +1,20 @@
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { apiRouteFor } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { getGitLabDuoModels, resolveGitLabDuoModelIdentity } from "@oh-my-pi/pi-catalog/provider-models";
+import {
+	currentSendCredential,
+	overlayHeaders,
+	resolveHeldFirstSend,
+	roundKeyOf,
+	unboundFetch,
+} from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { ANTHROPIC_THINKING, mapAnthropicToolChoice } from "../stream";
 import type { Api, Context, FetchImpl, Model, ModelSpec, SimpleStreamOptions } from "../types";
+import { getHeaderCaseInsensitive } from "../utils";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import {
+	bindCallCredential,
 	fetchAuthorizedAtWire,
 	type WireAuthorization,
 	withoutDispatchHold,
@@ -32,10 +41,7 @@ interface DirectAccessToken {
 
 const directAccessCache = new Map<string, DirectAccessToken>();
 
-async function getDirectAccessToken(
-	gitlabAccessToken: string,
-	fetchImpl: FetchImpl = fetch,
-): Promise<DirectAccessToken> {
+async function getDirectAccessToken(gitlabAccessToken: string, fetchImpl: FetchImpl): Promise<DirectAccessToken> {
 	const cached = directAccessCache.get(gitlabAccessToken);
 	if (cached && cached.expiresAt > Date.now()) {
 		return cached;
@@ -99,36 +105,43 @@ export function clearGitLabDuoDirectAccessCache(): void {
  * inside its dispatch barrier after the holds answer, and again on every round
  * a closed gate sends the request back to wait (see `fetchAuthorizedAtWire`).
  *
- * The routed provider was built with `initial`, the token in hand when the
+ * The routed provider was built with `initial`, the token `pat` gave when the
  * request started, as its key and with that token's gateway headers. The
  * token expires and a `/pause` lasts as long as a human wants, so at the wire
- * the token is taken from the cache again, minted afresh once it has aged
- * out, and put wherever the provider put `initial`, along with the gateway
- * headers that came with it. A header the caller set itself is left alone.
- * Minting is the request's own credential prerequisite and goes out unheld
- * (see `withoutDispatchHold`).
+ * the token is taken from the cache again for the PAT of the request's round
+ * (the call's source resolves a later send's PAT, and a send a hold delayed),
+ * minted afresh once it has aged out or for a PAT that has none, and set by
+ * name: the bearer where the provider sends the token as its bearer, and the
+ * gateway headers that came with it, removing the ones `initial` had and the
+ * new token has not. A header the caller set itself is left alone, and every
+ * other header keeps its value, casing and place. Minting is the request's own
+ * credential prerequisite: it goes out unheld (see `withoutDispatchHold`),
+ * below the binding of the call's source that `base` may carry.
  */
 function directAccessAtWire(
-	gitlabAccessToken: string,
+	pat: string,
 	initial: DirectAccessToken,
 	options: SimpleStreamOptions,
+	ownsAuthorization: boolean,
+	base: FetchImpl,
 ): FetchImpl {
-	const base = options.fetch ?? fetch;
-	const tokenFetch = withoutDispatchHold(base);
+	const credential = options.sendCredential;
+	const tokenFetch = unboundFetch(withoutDispatchHold(base));
 	const callerHeaders = new Set(Object.keys(options.headers ?? {}).map(name => name.toLowerCase()));
 	const authorize: WireAuthorization = async init => {
-		const current = await getDirectAccessToken(gitlabAccessToken, tokenFetch);
+		const roundKey = roundKeyOf(init);
+		const roundPat = credential && roundKey !== undefined ? credential.derive(roundKey).apiKey : pat;
+		const current = await getDirectAccessToken(roundPat, tokenFetch);
 		if (current === initial) return init;
-		const sent = new Headers(init.headers);
-		const headers = new Headers(sent);
-		for (const [name, value] of sent) {
-			if (value === initial.token) headers.set(name, current.token);
-			else if (value === `Bearer ${initial.token}`) headers.set(name, `Bearer ${current.token}`);
-		}
+		const set: Record<string, string> = ownsAuthorization ? { Authorization: `Bearer ${current.token}` } : {};
 		for (const [name, value] of Object.entries(current.headers)) {
-			if (!callerHeaders.has(name.toLowerCase())) headers.set(name, value);
+			if (!callerHeaders.has(name.toLowerCase())) set[name] = value;
 		}
-		return { ...init, headers };
+		const kept = new Set(Object.keys(current.headers).map(name => name.toLowerCase()));
+		const remove = Object.keys(initial.headers).filter(
+			name => !kept.has(name.toLowerCase()) && !callerHeaders.has(name.toLowerCase()),
+		);
+		return { ...init, headers: overlayHeaders(init.headers, set, remove) };
 	};
 	const authorized: FetchImpl = (input, init) => fetchAuthorizedAtWire(base, input, init ?? {}, authorize);
 	return Object.assign(authorized, base.preconnect ? { preconnect: base.preconnect } : {});
@@ -178,17 +191,30 @@ export function streamGitLabDuo(
 				throw new AIError.ConfigurationError(`Missing GitLab Duo API route for model: ${model.id}`);
 			}
 
-			// The token request waits on the caller's dispatch hold like the request it authorizes, but it carries no
-			// conversation: only the Messages request reports a model dispatch.
-			const directAccess = await getDirectAccessToken(
-				apiKey,
-				options.fetch ? withoutDispatchReport(options.fetch) : undefined,
-			);
+			const credential = options.sendCredential;
+			// GitLab Duo is one of the stacks whose first send, when a hold delayed it, resolves its key after that hold.
+			resolveHeldFirstSend(credential?.source);
+			// The model send's entry carries the call's generic fields; its token is the wire authorizer's to set.
+			const sendFetch = bindCallCredential(options.fetch ?? fetch, credential);
+			// The exchange is a derived step of the routed model send: it carries no entry and takes no claim, so the
+			// model send stays the call's first physical send, and it uses the PAT that send's credential comes from now.
+			// It waits on the caller's dispatch hold like the request it authorizes, and a park there marks the call's
+			// source, but it carries no conversation: only the Messages request reports a model dispatch.
+			const exchangeFetch = unboundFetch(withoutDispatchReport(sendFetch));
+			const currentKey = await currentSendCredential(credential?.source);
+			const exchangePat = credential && currentKey !== undefined ? credential.derive(currentKey).apiKey : apiKey;
+			const directAccess = await getDirectAccessToken(exchangePat, exchangeFetch);
 			const headers = {
 				...directAccess.headers,
 				...options.headers,
 			};
-			const wireFetch = directAccessAtWire(apiKey, directAccess, options);
+			// The routed provider sends the token as its bearer: always on the OAuth Anthropic route, and on the OpenAI
+			// routes only where no model or caller header sets Authorization.
+			const ownsAuthorization =
+				upstreamModel.api === "anthropic-messages" ||
+				(getHeaderCaseInsensitive(model.headers, "Authorization") === undefined &&
+					getHeaderCaseInsensitive(headers, "Authorization") === undefined);
+			const wireFetch = directAccessAtWire(exchangePat, directAccess, options, ownsAuthorization, sendFetch);
 
 			// This wrapper dispatches directly to the routed provider and bypasses
 			// mapOptionsForApi(), so preserve the shared reasoning contracts here as

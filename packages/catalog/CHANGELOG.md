@@ -8,6 +8,7 @@
 - Added `writeModelCacheInSlices` and `fingerprintStaticModelsSteps`, which do the work of `writeModelCache` and `fingerprintStaticModels` in slices that return to the event loop, and `takeModelCacheRowTurn`, which orders one cache row's sliced read-merge-write passes in this process
 - Added `collapseVariantsSteps`, `collapseBuiltVariantsSteps` and `applyCatalogMetricsSteps`: the work of `collapseVariants`, `collapseBuiltVariants` and `applyCatalogMetrics` as steps, one per provider collapsed, logical model rebuilt or model scored
 - Added `readModelCacheSteps`, which reads a provider's cache row in one step and parses it in the next; `readModelCache` runs it to completion
+- Added `Model.credentialHeaders`, which names the request headers built from the provider's API key, and the `rereadApiKey` option of `ModelManagerConfig`: discovery pages, fallback requests and later refreshes read the key again before they send it, and a failure to read it ends that discovery instead of trying the next endpoint.
 
 ### Fixed
 

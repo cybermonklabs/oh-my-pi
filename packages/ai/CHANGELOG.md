@@ -39,6 +39,8 @@
 - Added `isAppendOnlyModel()` to identify prefix-bound OpenAI Responses models that use the developer system role.
 - Added `DispatchHold.onDispatch`, called right after a transport puts a request the hold held on the wire (the HTTP fetch, the Responses and Codex websockets, Cursor's HTTP/2 stream, the GitLab Duo workflow socket), so a caller can tell a request that was sent from one whose payload was only built (`onPayload` runs before the hold)
 - Added `StreamOptions.toolFreeTurn`: on Anthropic Messages with `toolChoice: "none"`, the adapter drops `tool_choice` unless the request body as finally shaped (after `onPayload`) declares a tool the provider runs itself (a gateway's own `web_search` while its header is on, a typed server tool, or `mcp_servers`)
+- Added the `resolve`, `rereadable` and `refresh` options of `KeysApi.setResolver` and `ResolvedApiKey.rereadable`: a key from a config value that `rereadable` accepts is read again after a 401 (a second 401 goes back to the caller) and before each later send of the same request, and a failure to read it or to build the request's credential from it is not retried and carries `Flag.CredentialPreparation`.
+- Added `dispatchPreparedWhenOpen` (`utils/dispatch-hold`): a dispatch barrier that runs a request's credential preparation list after its holds answer and takes the call's first-send claim in its send step; the transport and the other dispatch barriers use it. `dispatchWhenOpen` takes an optional delay observation, and `withoutDispatchHold` and `withoutDispatchReport` keep a call's binding. A message for a credential failure raised before any send of the call carries `credentialUnavailable` (`credentialUnavailableField`).
 
 ### Changed
 

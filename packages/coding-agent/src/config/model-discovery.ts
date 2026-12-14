@@ -25,6 +25,7 @@ import {
 	resolveLiteLLMApi,
 } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import {
+	type CredentialHeaderSource,
 	type KindApiKind,
 	type ModelKind,
 	type ModelSpec,
@@ -37,6 +38,7 @@ import { parseServiceTierIds } from "@oh-my-pi/pi-catalog/utils";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { mapInSlices, nextSlice, readJsonInSlices, sliceExpired } from "@oh-my-pi/pi-utils/event-loop-slice";
 import type { ProviderDiscovery } from "./models-config-schema";
+import { withDiscoveryAuth } from "./model-discovery-auth";
 
 // Default cap on `max_tokens` for auto-discovered models that do not advertise
 // their own output limit (OpenAI-models-list, Ollama, llama.cpp, new-api/
@@ -192,6 +194,8 @@ export interface DiscoveryProviderConfig {
 	api: Api;
 	baseUrl?: string;
 	headers?: Record<string, string>;
+	/** The names of `headers` whose values the provider's key resolution produces. */
+	credentialHeaders?: readonly CredentialHeaderSource[];
 	compat?: ModelSpec<Api>["compat"];
 	remoteCompaction?: RemoteCompactionConfig<Api>;
 	discovery: ProviderDiscovery;
@@ -558,50 +562,59 @@ export async function discoverOllamaModels(
 ): Promise<Model<Api>[]> {
 	const endpoint = normalizeOllamaBaseUrl(providerConfig.baseUrl);
 	const tagsUrl = `${endpoint}/api/tags`;
-	const headers = { ...providerConfig.headers };
 	const customTimeoutMs = providerConfig.discovery.timeoutMs;
-	const payload = await withTimeoutSignal(discoveryProbeTimeoutMs(endpoint, 250, customTimeoutMs), async signal => {
-		const response = await ctx.fetch(tagsUrl, {
-			headers,
-			signal,
-		});
-		if (!response.ok) {
-			throw new DiscoveryHttpError(response.status, tagsUrl);
-		}
-		return (await readJsonInSlices(response)) as { models?: Array<{ name?: string; model?: string }> };
-	});
-	const entries = (payload.models ?? []).flatMap(item => {
-		const id = item.model || item.name;
-		return id ? [{ id, name: item.name || id }] : [];
-	});
-	const metadataById = new Map(
-		await Promise.all(
-			entries.map(
-				async entry =>
-					[
-						entry.id,
-						await discoverOllamaModelMetadata(ctx, endpoint, entry.id, headers, customTimeoutMs),
-					] as const,
-			),
-		),
+	return withDiscoveryAuth(
+		providerConfig,
+		ctx,
+		async (headers, ctx) => {
+			const payload = await withTimeoutSignal(
+				discoveryProbeTimeoutMs(endpoint, 250, customTimeoutMs),
+				async signal => {
+					const response = await ctx.fetch(tagsUrl, {
+						headers,
+						signal,
+					});
+					if (!response.ok) {
+						throw new DiscoveryHttpError(response.status, tagsUrl);
+					}
+					return (await readJsonInSlices(response)) as { models?: Array<{ name?: string; model?: string }> };
+				},
+			);
+			const entries = (payload.models ?? []).flatMap(item => {
+				const id = item.model || item.name;
+				return id ? [{ id, name: item.name || id }] : [];
+			});
+			const metadataById = new Map(
+				await Promise.all(
+					entries.map(
+						async entry =>
+							[
+								entry.id,
+								await discoverOllamaModelMetadata(ctx, endpoint, entry.id, headers, customTimeoutMs),
+							] as const,
+					),
+				),
+			);
+			return mapInSlices(entries, entry => {
+				const metadata = metadataById.get(entry.id);
+				return buildModel({
+					id: entry.id,
+					name: entry.name,
+					api: providerConfig.api,
+					provider: providerConfig.provider,
+					baseUrl: `${endpoint}/v1`,
+					reasoning: metadata?.reasoning ?? false,
+					input: metadata?.input ?? ["text"],
+					imageInputDecoder: "stb",
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: metadata?.contextWindow ?? DISCOVERY_DEFAULT_CONTEXT_WINDOW,
+					maxTokens: Math.min(metadata?.contextWindow ?? Number.POSITIVE_INFINITY, DISCOVERY_DEFAULT_MAX_TOKENS),
+					headers: providerConfig.headers,
+				} as ModelSpec<Api>);
+			});
+		},
+		false,
 	);
-	return mapInSlices(entries, entry => {
-		const metadata = metadataById.get(entry.id);
-		return buildModel({
-			id: entry.id,
-			name: entry.name,
-			api: providerConfig.api,
-			provider: providerConfig.provider,
-			baseUrl: `${endpoint}/v1`,
-			reasoning: metadata?.reasoning ?? false,
-			input: metadata?.input ?? ["text"],
-			imageInputDecoder: "stb",
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: metadata?.contextWindow ?? DISCOVERY_DEFAULT_CONTEXT_WINDOW,
-			maxTokens: Math.min(metadata?.contextWindow ?? Number.POSITIVE_INFINITY, DISCOVERY_DEFAULT_MAX_TOKENS),
-			headers: providerConfig.headers,
-		} as ModelSpec<Api>);
-	});
 }
 
 async function discoverLlamaCppServerMetadata(
@@ -672,7 +685,7 @@ async function discoverLlamaCppModelsAt(
 
 	const baseHeaders: Record<string, string> = { ...providerConfig.headers };
 	const customTimeoutMs = providerConfig.discovery.timeoutMs;
-	const attempt = async (h: Record<string, string>) => {
+	const attempt = async (h: Record<string, string>, ctx: DiscoveryContext) => {
 		const [payload, metadata] = await Promise.all([
 			withTimeoutSignal(discoveryProbeTimeoutMs(baseUrl, 250, customTimeoutMs), async signal => {
 				const response = await ctx.fetch(modelsUrl, {
@@ -688,10 +701,7 @@ async function discoverLlamaCppModelsAt(
 		]);
 		return [payload, metadata] as const;
 	};
-	const apiKey = await ctx.getBearerApiKeyResolver(providerConfig.provider);
-	const [payload, serverMetadata] = apiKey
-		? await withAuth(apiKey, key => attempt({ ...baseHeaders, Authorization: `Bearer ${key}` }))
-		: await attempt(baseHeaders);
+	const [payload, serverMetadata] = await withDiscoveryAuth(providerConfig, ctx, attempt);
 	const models = parseLlamaCppModelList(payload);
 	const discovered: Model<Api>[] = [];
 	for (const item of models) {
@@ -1163,7 +1173,7 @@ export async function discoverOpenAIModelsList(
 		providerConfig.discovery.type === "lm-studio"
 			? discoveryProbeTimeoutMs(baseUrl, 250, providerConfig.discovery.timeoutMs)
 			: (providerConfig.discovery.timeoutMs ?? REMOTE_DISCOVERY_TIMEOUT_MS);
-	const attempt = async (h: Record<string, string>) => {
+	const attempt = async (h: Record<string, string>, ctx: DiscoveryContext) => {
 		const nativeMetadataPromise =
 			providerConfig.discovery.type === "lm-studio"
 				? withTimeoutSignal(timeoutMs, signal =>
@@ -1209,10 +1219,7 @@ export async function discoverOpenAIModelsList(
 		]);
 		return [payload, nativeMetadata] as const;
 	};
-	const apiKey = await ctx.getBearerApiKeyResolver(providerConfig.provider);
-	const [payload, nativeMetadata] = apiKey
-		? await withAuth(apiKey, key => attempt({ ...baseHeaders, Authorization: `Bearer ${key}` }))
-		: await attempt(baseHeaders);
+	const [payload, nativeMetadata] = await withDiscoveryAuth(providerConfig, ctx, attempt);
 	const models = payload.data ?? [];
 	const references = getBundledModelReferenceIndex();
 	const specs: ModelSpec<Api>[] = [];
@@ -1369,7 +1376,7 @@ export async function discoverLiteLLMModels(
 	const resolveReference = (id: string) => resolveModelReference(id, references) as ModelSpec<Api> | undefined;
 	const baseHeaders: Record<string, string> = { ...providerConfig.headers };
 	const timeoutMs = providerConfig.discovery.timeoutMs ?? 10_000;
-	const attempt = async (h: Record<string, string>) => {
+	const attempt = async (h: Record<string, string>, ctx: DiscoveryContext) => {
 		let authError: DiscoveryHttpError | undefined;
 		const authAwareFetch: FetchImpl = async (input, init) => {
 			const response = await ctx.fetch(input, init);
@@ -1395,12 +1402,9 @@ export async function discoverLiteLLMModels(
 		}
 		return models;
 	};
-	const apiKey = await ctx.getBearerApiKeyResolver(providerConfig.provider);
 	let richModels: ModelSpec<Api>[] | null;
 	try {
-		richModels = apiKey
-			? await withAuth(apiKey, key => attempt({ ...baseHeaders, Authorization: `Bearer ${key}` }))
-			: await attempt(baseHeaders);
+		richModels = await withDiscoveryAuth(providerConfig, ctx, attempt);
 	} catch {
 		// The rich-metadata probes failed (auth, timeout, or network). The cheap
 		// `/v1/models` fallback runs under its own independent budget and usually
@@ -1439,7 +1443,7 @@ export async function discoverProxyModels(
 
 	const baseHeaders: Record<string, string> = { ...providerConfig.headers };
 	const timeoutMs = providerConfig.discovery.timeoutMs ?? 10_000;
-	const attempt = async (h: Record<string, string>) =>
+	const attempt = async (h: Record<string, string>, ctx: DiscoveryContext) =>
 		withTimeoutSignal(timeoutMs, async signal => {
 			const res = await ctx.fetch(modelsUrl, {
 				headers: h,
@@ -1463,10 +1467,7 @@ export async function discoverProxyModels(
 				}>;
 			};
 		});
-	const apiKey = await ctx.getBearerApiKeyResolver(providerConfig.provider);
-	const payload = apiKey
-		? await withAuth(apiKey, key => attempt({ ...baseHeaders, Authorization: `Bearer ${key}` }))
-		: await attempt(baseHeaders);
+	const payload = await withDiscoveryAuth(providerConfig, ctx, attempt);
 	const items = payload.data ?? [];
 	const discovered: Model<Api>[] = [];
 	for (const item of items) {

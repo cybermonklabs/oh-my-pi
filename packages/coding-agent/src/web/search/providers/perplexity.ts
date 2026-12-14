@@ -15,14 +15,16 @@ import {
 	type Context,
 	type FetchImpl,
 	type Usage,
+	withAuth,
 	withOAuthAccess,
 } from "@oh-my-pi/pi-ai";
 import { guardModelCall } from "@oh-my-pi/pi-ai/model-call-guard";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import type { CallCredential } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
-import { $env, asRecord, readSseJson, tryParseJson } from "@oh-my-pi/pi-utils";
+import { $env, asRecord, createSendCredentialSource, readSseJson, tryParseJson } from "@oh-my-pi/pi-utils";
 import type { PerplexityRequest, PerplexitySearchResult } from "../../../web/search/types";
 import type { SearchCitation, SearchResponse, SearchSource } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
@@ -501,43 +503,56 @@ async function callPerplexityApi(
 		collectPerplexityMetadata(metadata, event.data);
 	};
 
-	// Direct provider calls (Perplexity's own wire options) pass the process's model-call guard here,
-	// as `stream`/`streamSimple` callers do there.
-	let events: AssistantMessageEventStream;
-	if (config.useResponses) {
-		const model = buildPerplexityResponsesModel(request);
-		events = guardModelCall(model, () =>
-			streamOpenAIResponses(model, context, {
-				apiKey: config.apiKey,
-				maxTokens: request.max_tokens ?? undefined,
-				temperature: request.temperature ?? undefined,
-				signal: requestSignal,
-				fetch: fetchImpl,
-				extraBody: buildPerplexityExtraBody(request),
-				onSseEvent,
-			}),
-		);
-	} else {
-		const model = buildPerplexityCompletionsModel(request);
-		events = guardModelCall(model, () =>
-			streamOpenAICompletions(model, context, {
-				apiKey: config.apiKey,
-				maxTokens: request.max_tokens ?? undefined,
-				temperature: request.temperature ?? undefined,
-				signal: requestSignal,
-				fetch: fetchImpl,
-				onPayload: payload => applyPerplexityExtraBody(payload, request),
-				onSseEvent,
-			}),
-		);
-	}
-	const message = await drainAssistantStream(events);
+	return withAuth(
+		config.resolver ?? config.apiKey,
+		async (apiKey, rereadApiKey) => {
+			const source = createSendCredentialSource({ admitted: apiKey, reread: rereadApiKey, signal: requestSignal });
+			const sendCredential: CallCredential | undefined = source && {
+				source,
+				derive: key => ({ apiKey: key, patch: {} }),
+			};
+			// Direct provider calls (Perplexity's own wire options) pass the process's model-call guard here,
+			// as `stream`/`streamSimple` callers do there.
+			let events: AssistantMessageEventStream;
+			if (config.useResponses) {
+				const model = buildPerplexityResponsesModel(request);
+				events = guardModelCall(model, () =>
+					streamOpenAIResponses(model, context, {
+						apiKey,
+						sendCredential,
+						maxTokens: request.max_tokens ?? undefined,
+						temperature: request.temperature ?? undefined,
+						signal: requestSignal,
+						fetch: fetchImpl,
+						extraBody: buildPerplexityExtraBody(request),
+						onSseEvent,
+					}),
+				);
+			} else {
+				const model = buildPerplexityCompletionsModel(request);
+				events = guardModelCall(model, () =>
+					streamOpenAICompletions(model, context, {
+						apiKey,
+						sendCredential,
+						maxTokens: request.max_tokens ?? undefined,
+						temperature: request.temperature ?? undefined,
+						signal: requestSignal,
+						fetch: fetchImpl,
+						onPayload: payload => applyPerplexityExtraBody(payload, request),
+						onSseEvent,
+					}),
+				);
+			}
+			const message = await drainAssistantStream(events);
 
-	if (message.stopReason === "error" || message.stopReason === "aborted") {
-		throwPerplexityStreamError(message);
-	}
+			if (message.stopReason === "error" || message.stopReason === "aborted") {
+				throwPerplexityStreamError(message);
+			}
 
-	return parseStreamedApiResponse(message, metadata);
+			return parseStreamedApiResponse(message, metadata);
+		},
+		{ signal: requestSignal },
+	);
 }
 
 function oauthSourceKey(url: string): string {

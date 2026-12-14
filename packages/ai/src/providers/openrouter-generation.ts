@@ -1,3 +1,4 @@
+import { isCredentialFailure } from "@oh-my-pi/pi-utils";
 import type { FetchImpl } from "../types";
 import { armPreResponseTimeout } from "../utils/idle-iterator";
 import { getNativeFinishReasonError } from "./native-finish-reason";
@@ -41,7 +42,9 @@ export async function readOpenRouterGenerationError(args: {
 		if (!("native_finish_reason" in data)) return undefined;
 		const error = getNativeFinishReasonError(data.native_finish_reason);
 		return error ? `${error}; response ID: ${args.responseId}` : undefined;
-	} catch {
+	} catch (error) {
+		// The call's key could not be prepared: that ends the call, it is not missing diagnostics.
+		if (isCredentialFailure(error)) throw error;
 		// Unavailable diagnostics do not establish a native generation failure.
 		// Cancellation is checked by the caller.
 		return undefined;

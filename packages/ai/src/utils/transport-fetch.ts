@@ -1,9 +1,21 @@
-import { resolveExtraCa, withExtraCaInit } from "@oh-my-pi/pi-utils";
+import { credentialHeaderValues as markedHeaderValues } from "@oh-my-pi/pi-catalog/discovery/key-source";
+import {
+	attachSendCredential,
+	type CredentialPatch,
+	type CredentialPatchBuilder,
+	hasPreparationList,
+	markFinalStep,
+	rebindSendCredential,
+	resolveExtraCa,
+	type SendCredentialSource,
+	underSendCredential,
+	withExtraCaInit,
+} from "@oh-my-pi/pi-utils";
 import { assertModelCallAllowed } from "../model-call-guard";
 import { coworkFetch } from "../providers/cowork-fetch";
 import { withInferenceUserAgent } from "../providers/inference-headers";
 import type { Api, DispatchHold, FetchImpl, Model, TransportWrapper } from "../types";
-import { dispatchWhenOpen, reportDispatch } from "./dispatch-hold";
+import { dispatchPreparedWhenOpen, reportDispatch } from "./dispatch-hold";
 import { preResponseGuard } from "./idle-iterator";
 import { getProxyForProvider, withProxyInit } from "./proxy";
 import { createFetchRequestDebugSession, isRequestDebugEnabled } from "./request-debug";
@@ -67,6 +79,18 @@ type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: TransportFetchStamp };
  * while a hold that carries a probe reads closed. A hold without one is only
  * awaited. As the POST is handed to `fetchImpl`, in that same step, each hold
  * is told it goes out ({@link DispatchHold.onDispatch}).
+ *
+ * A request whose init carries a credential preparation list (pi-utils
+ * `send-credential`) is the final preparation of a call's send
+ * ({@link dispatchPreparedWhenOpen}). Its list runs after the holds answer,
+ * on every barrier round, before the request's wire authorization, which
+ * reads the prepared request. When the list moved the request to another
+ * host, the proxy is decided again for that host. The send step takes the
+ * call's first-send claim with the send; a round another send of the call
+ * overtook sends nothing and goes round the barrier again, which resolves.
+ * The debug dump shows the request as built, written before the holds as for
+ * any request. A barrier that parks a request carrying an entry or a derived
+ * step's mark carrier marks the call's source before its preparation runs.
  *
  * `wrap` is the caller's `wrapTransport`: a wrapper around the built fetch,
  * for a caller that must *see* each attempt and its response — the only way
@@ -140,17 +164,23 @@ export function transportFetch(
  * let a workflow stop or a token refresh spend the request's budget, or be
  * declined by it; running the factory again would hand this traffic a copy
  * whose state is nobody's. No caller wrapper has a job on cleanup traffic.
+ *
+ * A transport bound to a call's credential source keeps its binding: the
+ * unheld transport is built from the one below the binding, and bound again,
+ * so the stamp caches no call's binding.
  */
 export function withoutDispatchHold(fetchImpl: FetchImpl): FetchImpl {
-	const stamp = (fetchImpl as TransportFetch)[TRANSPORT_FETCH];
-	// A live build never stands in for its own unheld transport, even while it
-	// has no hold: a hold that joins it later would gate the unheld traffic
-	// too, and it runs the caller's wrappers.
-	if (!stamp || (stamp.holds.length === 0 && !stamp.live)) return fetchImpl;
-	// Not live, so a hold given for it later builds another transport instead
-	// of gating this one.
-	stamp.unheld ??= buildTransportFetch(stamp.model, stamp.base, [], [], false);
-	return stamp.unheld;
+	return underSendCredential(fetchImpl, transport => {
+		const stamp = (transport as TransportFetch)[TRANSPORT_FETCH];
+		// A live build never stands in for its own unheld transport, even while it
+		// has no hold: a hold that joins it later would gate the unheld traffic
+		// too, and it runs the caller's wrappers.
+		if (!stamp || (stamp.holds.length === 0 && !stamp.live)) return transport;
+		// Not live, so a hold given for it later builds another transport instead
+		// of gating this one.
+		stamp.unheld ??= buildTransportFetch(stamp.model, stamp.base, [], [], false);
+		return stamp.unheld;
+	});
 }
 
 /**
@@ -159,21 +189,24 @@ export function withoutDispatchHold(fetchImpl: FetchImpl): FetchImpl {
  * Used for held setup traffic (such as GitLab Duo Workflow's `/direct_access`
  * and workflow-creation POSTs) that must pause under a hold yet carries no
  * conversation: the provider reports model dispatch when the model frame
- * itself goes out.
+ * itself goes out. A transport bound to a call's credential source keeps its
+ * binding, put back over the cached unreported transport.
  */
 export function withoutDispatchReport(fetchImpl: FetchImpl): FetchImpl {
-	const stamp = (fetchImpl as TransportFetch)[TRANSPORT_FETCH];
-	if (!stamp) return fetchImpl;
-	if (!stamp.unreported) {
-		const unreported: TransportFetch = (input, init) => {
-			const tagged: TransportRequestInit = { ...init, [SKIP_DISPATCH_REPORT]: true };
-			return fetchImpl(input, tagged);
-		};
-		if (fetchImpl.preconnect) unreported.preconnect = fetchImpl.preconnect;
-		unreported[TRANSPORT_FETCH] = stamp;
-		stamp.unreported = unreported;
-	}
-	return stamp.unreported;
+	return underSendCredential(fetchImpl, transport => {
+		const stamp = (transport as TransportFetch)[TRANSPORT_FETCH];
+		if (!stamp) return transport;
+		if (!stamp.unreported) {
+			const unreported: TransportFetch = (input, init) => {
+				const tagged: TransportRequestInit = { ...init, [SKIP_DISPATCH_REPORT]: true };
+				return transport(input, tagged);
+			};
+			if (transport.preconnect) unreported.preconnect = transport.preconnect;
+			unreported[TRANSPORT_FETCH] = stamp;
+			stamp.unreported = markFinalStep(unreported);
+		}
+		return stamp.unreported;
+	});
 }
 
 /**
@@ -234,6 +267,7 @@ function buildTransportFetch(
 		const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
 		const authorize = (init as TransportRequestInit | undefined)?.[WIRE_AUTHORIZATION];
 		const skipDispatchReport = (init as TransportRequestInit | undefined)?.[SKIP_DISPATCH_REPORT] === true;
+		const listed = hasPreparationList(init);
 		// A pre-response budget bounds the provider's latency, so its clock must
 		// not run while we prepare the request or hold it: a hold a human
 		// releases would otherwise fail the resumed request with `TimeoutError`
@@ -244,44 +278,50 @@ function buildTransportFetch(
 		init = withInferenceUserAgent(input, init);
 		const extraCa = resolveExtraCa();
 		if (extraCa) init = withExtraCaInit(init, extraCa);
+		const unproxied = init;
 		if (proxyUrl) init = withProxyInit(input, init, proxyUrl);
 		const debug = isRequestDebugEnabled() ? await createFetchRequestDebugSession(input, init) : undefined;
-		const prepared = init;
-		let wireInit = init;
 		// The holds' probes are read in the same synchronous step as the call
 		// below, so nothing in this callback may await before `base` runs:
 		// recording the origin and restarting the pre-response clock are both
 		// synchronous.
-		const response = await dispatchWhenOpen(
-			holds,
-			signal,
-			() => {
-				// A request that waited on a hold or on its wire authorization reads the
-				// model-call guards in the step of its send as well: either wait can
-				// outlast the provider's own read. A held request is not sent, and the
-				// fetch rejects with the hold's error. Unheld traffic (a workflow stop,
-				// a cancellation, a token mint) is built with no hold and no
-				// authorization, and goes out.
-				if (method === "POST" && (holds.length > 0 || authorize)) assertModelCallAllowed(model);
-				// Recorded for the request that is now going out, not for one a
-				// hold still gates or an abort cancelled.
-				if (method === "POST") recordDispatchOrigin(model, input);
-				deadline?.resume();
-				// Each hold hears of the request it held going out (`DispatchHold.onDispatch`), and of no request
-				// the step above stopped: nothing between this and the call can still stop it. Told as the
-				// request is handed to the fetch, not once the call returns: a fetch answers asynchronously, and
-				// whatever it runs before it returns (a gateway that answers in the call) is the provider's time,
-				// after the send, not ours.
-				if (method === "POST" && !skipDispatchReport) reportDispatch(holds);
-				return base(input, wireInit);
+		const send = (wireInput: string | URL | Request, wireInit: RequestInit | undefined): Promise<Response> => {
+			// Recorded for the request that is now going out, not for one a
+			// hold still gates or an abort cancelled.
+			if (method === "POST") recordDispatchOrigin(model, wireInput);
+			deadline?.resume();
+			// Each hold hears of the request it held going out (`DispatchHold.onDispatch`), and of no request
+			// the step above stopped: nothing between this and the call can still stop it. Told as the
+			// request is handed to the fetch, not once the call returns: a fetch answers asynchronously, and
+			// whatever it runs before it returns (a gateway that answers in the call) is the provider's time,
+			// after the send, not ours.
+			if (method === "POST" && !skipDispatchReport) reportDispatch(holds);
+			return base(wireInput, wireInit);
+		};
+		const response = await dispatchPreparedWhenOpen(holds, input, init, send, {
+			// A request that waited on a hold, on its wire authorization or on its
+			// credential preparation reads the model-call guards in the step of its
+			// send as well: each wait can outlast the provider's own read. A held
+			// request is not sent, and the fetch rejects with the hold's error.
+			// Unheld traffic (a workflow stop, a cancellation, a token mint) is
+			// built with no hold and no authorization, and goes out.
+			guard: () => {
+				if (method === "POST" && (holds.length > 0 || authorize || listed)) assertModelCallAllowed(model);
 			},
-			// Authorized after the last wait, so what goes out was authorized
-			// for the moment it goes out (see `fetchAuthorizedAtWire`).
-			authorize &&
-				(async () => {
-					wireInit = await authorize(prepared ?? {});
-				}),
-		);
+			// Authorized after the last wait, so what goes out was authorized for the
+			// moment it goes out (see `fetchAuthorizedAtWire`); the credential list
+			// runs before it, so the authorization reads the prepared request.
+			authorize:
+				listed || authorize
+					? async (wireInput, wireInit) => {
+							const routed =
+								listed && proxyUrl && originOf(wireInput) !== originOf(input)
+									? reproxied(wireInput, wireInit, unproxied, proxyUrl)
+									: wireInit;
+							return authorize ? await authorize(routed) : routed;
+						}
+					: undefined,
+		});
 		return debug ? debug.wrapResponse(response) : response;
 	};
 	// Outermost: an attempt the caller's wrapper declines never reaches the
@@ -289,7 +329,7 @@ function buildTransportFetch(
 	const fetch = wraps.reduce<TransportFetch>((wrapped, wrap) => wrap(wrapped), inner);
 	if (base.preconnect) fetch.preconnect = base.preconnect;
 	fetch[TRANSPORT_FETCH] = { model, base, holds, wraps, live };
-	return fetch;
+	return markFinalStep(fetch);
 }
 
 /**
@@ -306,7 +346,7 @@ function layerWrapper(live: TransportFetch, stamp: TransportFetchStamp, wrap: Tr
 		wraps: [...stamp.wraps, wrap],
 		live: true,
 	};
-	return fetch;
+	return markFinalStep(fetch);
 }
 
 const dispatchOrigins = new Map<string, string>();
@@ -316,13 +356,33 @@ function dispatchKey(model: Model<Api>): string {
 	return `${model.provider}\u0000${model.baseUrl}`;
 }
 
-function recordDispatchOrigin(model: Model<Api>, input: string | URL | Request): void {
-	let origin: string;
+function originOf(input: string | URL | Request): string | undefined {
 	try {
-		origin = new URL(input instanceof Request ? input.url : input).origin;
+		return new URL(input instanceof Request ? input.url : input).origin;
 	} catch {
-		return;
+		return undefined;
 	}
+}
+
+/**
+ * `init`, prepared for a host the credential list moved the request to, with
+ * the proxy decided again for that host from the init as it was before the
+ * transport's proxy step. A caller's own proxy or socket stays.
+ */
+function reproxied(
+	input: string | URL | Request,
+	init: RequestInit,
+	unproxied: RequestInit | undefined,
+	proxyUrl: string,
+): RequestInit {
+	if (unproxied && (("unix" in unproxied && unproxied.unix) || ("proxy" in unproxied && unproxied.proxy))) return init;
+	const { proxy: _previousHost, ...undecided } = init as RequestInit & { proxy?: string };
+	return withProxyInit(input, undecided, proxyUrl) ?? undecided;
+}
+
+function recordDispatchOrigin(model: Model<Api>, input: string | URL | Request): void {
+	const origin = originOf(input);
+	if (origin === undefined) return;
 	const key = dispatchKey(model);
 	if (dispatchOrigins.get(key) === origin) return;
 	if (dispatchOrigins.size >= DISPATCH_ORIGIN_CACHE_MAX) dispatchOrigins.clear();
@@ -355,4 +415,101 @@ export function withTransportFetch<
 >(model: Model<Api>, options: T): T {
 	const fetch = transportFetch(model, options.fetch, options.beforeDispatch, options.wrapTransport);
 	return fetch === options.fetch ? options : { ...options, fetch };
+}
+
+/** What the layers above a provider build from one raw key of the call's source. */
+export interface DerivedCredential {
+	/** The key the provider sends: the raw key, or what a registry preparation derives from it. */
+	readonly apiKey: string;
+	/** The fields those layers own, by name: provenance-marked model headers and registry-derived fields. */
+	readonly patch: CredentialPatch;
+}
+
+/**
+ * A call's credential (`StreamOptions.sendCredential`): the source of its
+ * auth attempt and the generic build of the layers above the provider.
+ */
+export interface CallCredential {
+	readonly source: SendCredentialSource;
+	readonly derive: (apiKey: string) => DerivedCredential;
+}
+
+/**
+ * The values `apiKey` gives `model`'s provenance-marked headers, without the
+ * names a caller header sets: the caller's layer replaces the model's.
+ */
+export function credentialHeaderValues(
+	model: Model<Api>,
+	apiKey: string,
+	callerHeaders: Record<string, string> | undefined,
+): Record<string, string> | undefined {
+	const marks = model.credentialHeaders;
+	if (!marks?.length) return undefined;
+	const callerNames = new Set(Object.keys(callerHeaders ?? {}).map(name => name.toLowerCase()));
+	return markedHeaderValues(
+		marks.filter(mark => !callerNames.has(mark.name.toLowerCase())),
+		apiKey,
+	);
+}
+
+/**
+ * `fetch` (the call's transport) bound to the call's source with one builder:
+ * the generic patch of `credential.derive`, then `own`'s patch built from the
+ * key the provider sends. A binding already on `fetch` is replaced, so each
+ * request carries one entry for the source and each later send resolves it
+ * once. Returns `fetch` without a credential: then nothing new runs.
+ */
+export function bindCallCredential(
+	fetch: FetchImpl,
+	credential: CallCredential | undefined,
+	own?: CredentialPatchBuilder,
+): FetchImpl {
+	if (!credential) return fetch;
+	return rebindSendCredential(fetch, credential.source, callCredentialBuilder(credential, own));
+}
+
+/**
+ * The init form of {@link bindCallCredential}, for a physical send that is not
+ * a fetch (a WebSocket handshake): `init` with the call's entry, for the send's
+ * final step to prepare. Returns `init` without a credential.
+ */
+export function attachCallCredential(
+	init: RequestInit,
+	credential: CallCredential | undefined,
+	own?: CredentialPatchBuilder,
+): RequestInit {
+	return credential ? attachSendCredential(init, credential.source, callCredentialBuilder(credential, own)) : init;
+}
+
+/** The call's builder: the generic patch of `credential.derive`, then `own`'s patch built from the key the provider sends. */
+export function callCredentialBuilder(
+	credential: CallCredential,
+	own?: CredentialPatchBuilder,
+): CredentialPatchBuilder {
+	return async rawKey => {
+		const { apiKey, patch } = credential.derive(rawKey);
+		return own ? mergeCredentialPatches(patch, await own(apiKey)) : patch;
+	};
+}
+
+type FieldPatch = CredentialPatch["headers"];
+
+/** `first` then `second`, by name: a name `second` sets or removes takes `second`'s value or removal. */
+export function mergeCredentialPatches(first: CredentialPatch, second: CredentialPatch): CredentialPatch {
+	return {
+		headers: mergeFieldPatches(first.headers, second.headers, name => name.toLowerCase()),
+		query: mergeFieldPatches(first.query, second.query, name => name),
+		input: second.input ?? first.input,
+		body: second.body !== undefined ? second.body : first.body,
+	};
+}
+
+function mergeFieldPatches(first: FieldPatch, second: FieldPatch, fold: (name: string) => string): FieldPatch {
+	if (!first || !second) return first ?? second;
+	const replaced = new Set([...(second.remove ?? []), ...Object.keys(second.set ?? {})].map(fold));
+	const set: Record<string, string> = {};
+	for (const [name, value] of Object.entries(first.set ?? {})) {
+		if (!replaced.has(fold(name))) set[name] = value;
+	}
+	return { set: { ...set, ...second.set }, remove: [...(first.remove ?? []), ...(second.remove ?? [])] };
 }

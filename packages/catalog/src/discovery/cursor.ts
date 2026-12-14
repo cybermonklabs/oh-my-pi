@@ -1,6 +1,6 @@
 import * as http2 from "node:http2";
 import { type } from "@oh-my-pi/omptype";
-import { slugify } from "@oh-my-pi/pi-utils";
+import { type FetchImpl, isCredentialFailure, preparedFetch, slugify } from "@oh-my-pi/pi-utils";
 import { collapseVariants, type EffortVariantFamily, reviewedVariantFamilyId } from "../compat/collapse";
 import { compareRevision, parseRevision } from "../compat/revision";
 import { resolveCatalogAxes, resolveModelPolicy } from "../compat/resolve";
@@ -27,6 +27,7 @@ import {
 	GetUsableModelsResponseSchema,
 } from "./cursor-proto";
 import { create, fromBinary, toBinary, type MessageCodec, type ProtoMessage } from "./protobuf";
+import { bindDiscoveryCredential, type DiscoveryKeySource } from "./key-source";
 
 const DEFAULT_CONTEXT_WINDOW = 200_000;
 const DEFAULT_MAX_TOKENS = 64_000;
@@ -74,7 +75,7 @@ const CursorDecodedResponseSchema = type({
 type CursorModelDetailsValue = typeof CursorModelDetailsSchema.infer;
 
 /** Options for authenticated Cursor model discovery. */
-export interface CursorModelDiscoveryOptions {
+export interface CursorModelDiscoveryOptions extends DiscoveryKeySource {
 	/** Cursor access token used for bearer authentication. */
 	apiKey: string;
 	/** Optional Cursor API base URL override. */
@@ -178,11 +179,16 @@ export async function fetchCursorUsableModels(
 	return richModels.sort((a, b) => a.id.localeCompare(b.id));
 }
 
+function cursorCredential(apiKey: string) {
+	return { headers: { set: { authorization: `Bearer ${apiKey}` } } };
+}
+
 /**
  * One unary RPC under a single deadline. HTTP/1.1 fetch goes first; the
  * HTTP/2 Connect retry runs only after a transport-level failure (h2-only
  * endpoints) and only with the remaining budget. An HTTP response of any
- * status, or a deadline abort, is final.
+ * status, or a deadline abort, is final. A credential preparation failure
+ * says nothing about the endpoint's protocol, so it takes no HTTP/2 retry.
  */
 async function fetchCursorUnary(
 	baseUrl: string,
@@ -193,19 +199,17 @@ async function fetchCursorUnary(
 ): Promise<Uint8Array | null> {
 	const deadline = Date.now() + timeoutMs;
 	const signal = AbortSignal.timeout(timeoutMs);
+	const send = bindDiscoveryCredential(preparedFetch(globalThis.fetch), options, options.apiKey, cursorCredential);
 	let response: Response;
 	try {
-		response = await fetch(new URL(path, baseUrl), {
+		response = await send(new URL(path, baseUrl), {
 			method: "POST",
-			headers: {
-				...cursorClientHeaders(options.apiKey, { clientVersion: options.clientVersion }),
-				"connect-protocol-version": "1",
-				"x-request-id": crypto.randomUUID(),
-			},
+			headers: cursorRequestHeaders(options),
 			body,
 			signal,
 		});
-	} catch {
+	} catch (error) {
+		if (isCredentialFailure(error)) throw error;
 		const remainingMs = deadline - Date.now();
 		if (signal.aborted || remainingMs <= 0) return null;
 		// Older/custom Cursor endpoints may accept only an HTTP/2 Connect request.
@@ -219,48 +223,86 @@ async function fetchCursorUnary(
 	}
 }
 
-/** HTTP/2 transport used by Cursor's unary protobuf RPCs. */
-async function fetchViaHttp2(
-	baseUrl: string,
-	path: string,
-	body: Uint8Array,
-	options: CursorModelDiscoveryOptions,
-	timeoutMs: number,
-): Promise<Uint8Array | null> {
-	const { promise, resolve } = Promise.withResolvers<Uint8Array | null>();
-	const client = http2.connect(baseUrl);
-	let settled = false;
-	const finish = (value: Uint8Array | null): void => {
-		if (settled) return;
-		settled = true;
-		clearTimeout(timer);
-		client.close();
-		resolve(value);
-	};
-	const timer = setTimeout(() => {
-		client.destroy();
-		finish(null);
-	}, timeoutMs);
-
-	client.on("error", () => finish(null));
-	const req = client.request({
-		":method": "POST",
-		":path": path,
-		te: "trailers",
+function cursorRequestHeaders(options: CursorModelDiscoveryOptions): Record<string, string> {
+	return {
 		...cursorClientHeaders(options.apiKey, { clientVersion: options.clientVersion }),
 		"connect-protocol-version": "1",
 		"x-request-id": crypto.randomUUID(),
-	});
-	const chunks: Buffer[] = [];
-	req.on("data", (chunk: Buffer) => chunks.push(chunk));
-	req.on("end", () => finish(new Uint8Array(Buffer.concat(chunks))));
-	req.on("error", () => finish(null));
-	req.on("response", headers => {
-		const status = Number(headers[":status"] ?? 0);
-		if (status < 200 || status >= 300) finish(null);
-	});
-	req.end(Buffer.from(body));
-	return promise;
+	};
+}
+
+/**
+ * HTTP/2 transport used by Cursor's unary protobuf RPCs, through the call's
+ * final preparation, so each new request carries the credential the source
+ * gives it.
+ */
+async function fetchViaHttp2(
+	baseUrl: string,
+	path: string,
+	body: Uint8Array<ArrayBuffer>,
+	options: CursorModelDiscoveryOptions,
+	timeoutMs: number,
+): Promise<Uint8Array | null> {
+	const send = bindDiscoveryCredential(
+		preparedFetch(http2Fetch(timeoutMs)),
+		options,
+		options.apiKey,
+		cursorCredential,
+	);
+	let response: Response;
+	try {
+		response = await send(new URL(path, baseUrl), { method: "POST", headers: cursorRequestHeaders(options), body });
+	} catch (error) {
+		if (isCredentialFailure(error)) throw error;
+		return null;
+	}
+	if (!response.ok) return null;
+	return new Uint8Array(await response.arrayBuffer());
+}
+
+/** One HTTP/2 request per call on its own connection; rejects on a connection, stream or deadline failure. */
+function http2Fetch(timeoutMs: number): FetchImpl {
+	return async (input, init) => {
+		const url = new URL(input instanceof Request ? input.url : String(input));
+		const { promise, resolve, reject } = Promise.withResolvers<Response>();
+		const client = http2.connect(url.origin);
+		let settled = false;
+		const finish = (outcome: () => void): void => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			client.close();
+			outcome();
+		};
+		const fail = (error: unknown): void => finish(() => reject(error));
+		const timer = setTimeout(() => {
+			client.destroy();
+			fail(new Error("Cursor HTTP/2 request timed out"));
+		}, timeoutMs);
+
+		client.on("error", fail);
+		const req = client.request({
+			":method": init?.method ?? "POST",
+			":path": `${url.pathname}${url.search}`,
+			te: "trailers",
+			...Object.fromEntries(new Headers(init?.headers)),
+		});
+		let status = 0;
+		const chunks: Buffer[] = [];
+		req.on("response", headers => {
+			status = Number(headers[":status"] ?? 0);
+		});
+		req.on("data", (chunk: Buffer) => chunks.push(chunk));
+		req.on("end", () =>
+			finish(() =>
+				resolve(new Response(chunks.length > 0 ? Buffer.concat(chunks) : null, { status: status || 502 })),
+			),
+		);
+		req.on("error", fail);
+		const payload = init?.body;
+		req.end(payload instanceof Uint8Array ? Buffer.from(payload) : undefined);
+		return promise;
+	};
 }
 
 function normalizeCustomModelIds(customModelIds: readonly string[] | undefined): string[] {

@@ -24,6 +24,7 @@ import {
 } from "../../utils/idle-iterator";
 import { notifyProviderResponse } from "../../utils/provider-response";
 import { dereferenceJsonSchema, normalizeSchemaForFactoryDroid, toolWireSchema } from "../../utils/schema";
+import { bindCallCredential } from "../../utils/transport-fetch";
 import {
 	extractGoogleErrorMessage,
 	FunctionCallOrder,
@@ -477,7 +478,12 @@ export function streamFactoryDroidGemini(
 				{ once: true },
 			);
 
-			const response = await (options.fetch ?? fetch)(`${options.baseUrl}/generate`, {
+			const ownsAuthorization =
+				!!options.apiKey && !Object.keys(options.headers).some(name => name.toLowerCase() === "authorization");
+			const send = bindCallCredential(options.fetch ?? fetch, options.sendCredential, key =>
+				ownsAuthorization ? { headers: { set: { Authorization: `Bearer ${key}` } } } : {},
+			);
+			const response = await send(`${options.baseUrl}/generate`, {
 				method: "POST",
 				headers: {
 					"Content-Type": "application/json",

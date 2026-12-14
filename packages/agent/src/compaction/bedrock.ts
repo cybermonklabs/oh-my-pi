@@ -7,6 +7,8 @@ export interface BedrockCompactionRequest {
 	model: Model;
 	apiKey: string;
 	fetch: FetchImpl;
+	/** The key the provider's request hook derives from a raw key, as `apiKey` was derived from the call's. */
+	deriveKey: (apiKey: string) => string;
 }
 
 /**
@@ -36,13 +38,16 @@ export async function prepareBedrockCompactionRequest(
 	const baseFetch = transportFetch(resolvedModel, fetch);
 	const provider = getProviderDefinition(resolvedModel.provider);
 	const providerModel = provider?.prepareModel?.(resolvedModel) ?? resolvedModel;
-	const prepared = provider?.prepareRequest?.(providerModel, { apiKey, fetch: baseFetch, signal }) ?? {
-		model: providerModel,
-		options: { apiKey, fetch: baseFetch },
-	};
+	const prepare = (rawKey: string) =>
+		provider?.prepareRequest?.(providerModel, { apiKey: rawKey, fetch: baseFetch, signal }) ?? {
+			model: providerModel,
+			options: { apiKey: rawKey, fetch: baseFetch },
+		};
+	const prepared = prepare(apiKey);
 	return {
 		model: { ...prepared.model, headers: { ...prepared.model.headers, ...prepared.options.headers } },
 		apiKey: prepared.options.apiKey || apiKey,
 		fetch: prepared.options.fetch ?? baseFetch,
+		deriveKey: rawKey => prepare(rawKey).options.apiKey || rawKey,
 	};
 }

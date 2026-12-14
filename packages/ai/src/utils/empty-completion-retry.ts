@@ -74,20 +74,29 @@ export interface ReplaySafeStreamRetryPolicy {
 	maxProviderErrorRetries?: number;
 }
 
+/**
+ * A failed message rebuilt as an error for the retry decision: its text and
+ * status, plus only the message's credential preparation bit. Its other kinds
+ * stay out, so an unmarked message is judged by its text and status alone.
+ */
 class FinalizedProviderStreamError extends Error {
 	readonly status?: number;
 
-	constructor(message: string, status: number | undefined) {
+	constructor(message: string, status: number | undefined, errorId: number | undefined) {
 		super(message);
 		this.name = "FinalizedProviderStreamError";
 		this.status = status;
+		if (AIError.is(errorId, AIError.Flag.CredentialPreparation)) {
+			AIError.attach(this, AIError.create(AIError.Flag.CredentialPreparation));
+		}
 	}
 }
 
 /**
  * Re-issues a fresh provider request only while the current attempt remains
  * replay-safe. Buffered pre-output events from discarded attempts never reach
- * consumers.
+ * consumers. Each replay reuses `options`, so it shares the call's credential
+ * source, and its send resolves the key at the transport's final step.
  */
 export function withReplaySafeStreamRetry<M extends Model<Api>, O extends StreamRetryOptions>(
 	model: M,
@@ -165,7 +174,11 @@ export function withReplaySafeStreamRetry<M extends Model<Api>, O extends Stream
 				failedMessage.errorMessage !== undefined &&
 				providerErrorRetries < (policy.maxProviderErrorRetries ?? 0) &&
 				AIError.isProviderRetryableError(
-					new FinalizedProviderStreamError(failedMessage.errorMessage, failedMessage.errorStatus),
+					new FinalizedProviderStreamError(
+						failedMessage.errorMessage,
+						failedMessage.errorStatus,
+						failedMessage.errorId,
+					),
 				);
 
 			let delayMs: number | undefined;

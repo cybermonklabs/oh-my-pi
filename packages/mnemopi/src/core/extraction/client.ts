@@ -1,5 +1,7 @@
 import { type ApiKey, type FetchImpl, withAuth } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { isCredentialFailure } from "@oh-my-pi/pi-utils";
+import { bindAttemptCredential } from "../call-credential";
 
 import { getDiagnostics } from "./diagnostics";
 import { EXTRACTION_SYSTEM_PROMPT, EXTRACTION_USER_TEMPLATE } from "./prompts";
@@ -72,16 +74,17 @@ export class ExtractionClient {
 
 		for (const model of models) {
 			try {
-				// withAuth re-resolves the key on 401/usage-limit (force-refresh,
-				// then sibling rotation) when `apiKey` is a resolver; the 429
-				// backoff loop stays inside the attempt so rate-limit retries
-				// reuse the already-resolved key.
-				const result = await withAuth(this.apiKey, async key => {
+				// withAuth re-resolves the key on a 401 or usage limit when `apiKey` is a
+				// resolver; the 429 backoff loop stays inside the attempt.
+				const result = await withAuth(this.apiKey, async (key, rereadApiKey) => {
+					const send = bindAttemptCredential(this.fetchImpl, key, rereadApiKey);
 					let rateLimitError: unknown = null;
 					for (let attempt = 0; attempt < 3; attempt += 1) {
 						try {
-							return await this.callApi(model, messages, temperature, maxTokens, key);
+							return await this.callApi(model, messages, temperature, maxTokens, key, send);
 						} catch (exc) {
+							// A failure to obtain the call's credential is not a rate limit: the next attempt needs the same credential.
+							if (isCredentialFailure(exc)) throw exc;
 							const flags = AIError.classify(exc);
 							if (AIError.is(flags, AIError.Flag.UsageLimit) || AIError.is(flags, AIError.Flag.Transient)) {
 								rateLimitError = exc;
@@ -98,6 +101,8 @@ export class ExtractionClient {
 				}
 				return result;
 			} catch (exc) {
+				// Nor does a fallback model need a different one.
+				if (isCredentialFailure(exc)) throw exc;
 				lastError = exc;
 			}
 			await sleep(FALLBACK_MODEL_DELAY_MS);
@@ -113,8 +118,9 @@ export class ExtractionClient {
 		temperature: number,
 		maxTokens: number,
 		apiKey = "",
+		fetchImpl: FetchImpl = this.fetchImpl,
 	): Promise<string> {
-		const response = await this.fetchImpl(`${this.baseUrl}/chat/completions`, {
+		const response = await fetchImpl(`${this.baseUrl}/chat/completions`, {
 			method: "POST",
 			headers: authHeader(apiKey),
 			body: JSON.stringify({ model, messages, temperature, max_tokens: maxTokens }),

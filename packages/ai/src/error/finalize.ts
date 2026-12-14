@@ -1,3 +1,4 @@
+import { readCredentialFailure } from "@oh-my-pi/pi-utils";
 import type { Api, AssistantMessage } from "../types";
 import { callerAbortReason } from "./abort";
 import type { AbortSourceTracker } from "../utils/abort";
@@ -7,6 +8,7 @@ import {
 	type RawHttpRequestDump,
 } from "../utils/http-inspector";
 import { getHeadersFromError, getRetryAfterMsFromHeaders } from "../utils/retry-after";
+import { CredentialUnavailableError } from "./auth";
 import { classify, classifyMessage, isCyberPolicyRefusal, status } from "./flags";
 import { formatDisplayMessage } from "./format";
 
@@ -49,6 +51,30 @@ export interface FinalizeResult {
 	displayMessage?: string;
 	/** Delay the error response's headers asked for, in ms. Stored as `errorRetryAfterMs`. */
 	retryAfterMs?: number;
+	/** Nothing of the call was sent ({@link credentialUnavailableField}). Stored as `credentialUnavailable`. */
+	credentialUnavailable?: true;
+}
+
+/**
+ * `{ credentialUnavailable: true }` for a credential preparation failure
+ * (pi-utils `send-credential`'s mark) of a credential source that produced no
+ * key, a {@link CredentialUnavailableError} in its cause chain, raised before
+ * any physical send of the call went out; `{}` for any other error. That is
+ * the "nothing was sent" the field means: a derived step's send carries no
+ * conversation, and a failure after a send went out leaves the field unset.
+ */
+export function credentialUnavailableField(error: unknown): { credentialUnavailable?: true } {
+	if (readCredentialFailure(error)?.sendWentOut !== false) return {};
+	const seen = new Set<object>();
+	for (
+		let link = error;
+		typeof link === "object" && link !== null && !seen.has(link);
+		link = Reflect.get(link, "cause")
+	) {
+		if (link instanceof CredentialUnavailableError) return { credentialUnavailable: true };
+		seen.add(link);
+	}
+	return {};
 }
 
 /**
@@ -115,6 +141,7 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 		message,
 		...(displayMessage === undefined ? {} : { displayMessage }),
 		...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+		...(aborted ? {} : credentialUnavailableField(error)),
 	};
 }
 
@@ -137,4 +164,6 @@ export function applyFinalizeResult(
 	else output.errorDisplayMessage = display;
 	if (result.retryAfterMs === undefined) delete output.errorRetryAfterMs;
 	else output.errorRetryAfterMs = result.retryAfterMs;
+	if (result.credentialUnavailable) output.credentialUnavailable = true;
+	else delete output.credentialUnavailable;
 }

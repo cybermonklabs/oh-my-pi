@@ -4,6 +4,7 @@ import { type } from "@oh-my-pi/omptype";
 import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { bearerCredential, mediaSendFetch } from "../images/shared";
 import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "../providers/openai-vendor-model";
 import type { EmbeddingRequest, EmbeddingResult } from "./types";
 
@@ -115,8 +116,9 @@ export async function embedOpenAI(
 	};
 	const response = await withAuth(
 		options.apiKey,
-		async key => {
-			const attempt = await fetchImpl(`${model.baseUrl.replace(/\/+$/, "")}/embeddings`, {
+		async (key, reread) => {
+			const send = mediaSendFetch(fetchImpl, key, reread, options.signal, next => bearerCredential(undefined, next));
+			const attempt = await send(`${model.baseUrl.replace(/\/+$/, "")}/embeddings`, {
 				method: "POST",
 				headers: { Authorization: `Bearer ${key}`, Accept: "application/json", "Content-Type": "application/json" },
 				body: JSON.stringify(body),

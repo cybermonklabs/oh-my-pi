@@ -1,5 +1,6 @@
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isCredentialFailure, isRecord, preparedFetch } from "@oh-my-pi/pi-utils";
 import { readJsonInSlices } from "@oh-my-pi/pi-utils/event-loop-slice";
+import { bearerCredential, bindDiscoveryCredential, type DiscoveryKeySource } from "./key-source";
 import {
 	type FactoryDroidRegistryModel,
 	factoryDroidRegionalLimits,
@@ -155,7 +156,7 @@ function isModelAvailable(
 	return true;
 }
 
-export interface FactoryDroidModelDiscoveryOptions extends AccountScope {
+export interface FactoryDroidModelDiscoveryOptions extends AccountScope, DiscoveryKeySource {
 	/** OMP-stored WorkOS access token (from `/login factory-droid`), when present. */
 	apiKey?: string;
 	fetch?: FetchImpl;
@@ -212,7 +213,9 @@ export async function fetchFactoryDroidModels(
 ): Promise<ModelSpec<"factory-droid-agent">[] | null> {
 	const token = options.apiKey?.trim();
 	if (!token) return null;
-	const fetchImpl = options.fetch ?? fetch;
+	const fetchImpl = bindDiscoveryCredential(preparedFetch(options.fetch ?? fetch), options, options.apiKey, apiKey =>
+		bearerCredential(apiKey.trim()),
+	);
 	const headers = { Authorization: `Bearer ${token}`, ...factoryDroidClientHeaders(options.orgId) };
 	const apiBaseUrl = factoryDroidApiBaseUrl(options.region);
 	let flags: Record<string, boolean>;
@@ -223,7 +226,10 @@ export async function fetchFactoryDroidModels(
 	try {
 		const [flagsResponse, settingsResponse] = await Promise.all([
 			fetchImpl(`${apiBaseUrl}/api/feature-flags`, { headers }),
-			fetchImpl(`${apiBaseUrl}/api/organization/managed-settings`, { headers }).catch(() => null),
+			fetchImpl(`${apiBaseUrl}/api/organization/managed-settings`, { headers }).catch(error => {
+				if (isCredentialFailure(error)) throw error;
+				return null;
+			}),
 		]);
 		if (!flagsResponse.ok) return null;
 		const body: unknown = await readJsonInSlices(flagsResponse);
@@ -239,7 +245,8 @@ export async function fetchFactoryDroidModels(
 		policy = readModelPolicy(settings);
 		images = readImageSettings(settings);
 		routing = readProviderRouting(body as Record<string, unknown>);
-	} catch {
+	} catch (error) {
+		if (isCredentialFailure(error)) throw error;
 		return null;
 	}
 	const models = factoryDroidRegistry().flatMap(model => {

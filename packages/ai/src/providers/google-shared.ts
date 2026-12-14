@@ -4,7 +4,7 @@
 
 import { scheduler } from "node:timers/promises";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
-import { readSseJson, type SseEventObserver } from "@oh-my-pi/pi-utils";
+import { type CredentialPatch, readSseJson, type SseEventObserver } from "@oh-my-pi/pi-utils";
 import { renderDemotedThinking } from "../dialect/demotion";
 import { ThinkingFenceStripper } from "../dialect/thinking-fence-strip";
 import * as AIError from "../error";
@@ -1000,6 +1000,10 @@ export function buildGoogleGenerateContentParams<T extends "google-generative-ai
 		contents,
 		config,
 	};
+}
+
+export function googleApiKeyCredential(apiKey: string): CredentialPatch {
+	return { headers: { set: { "x-goog-api-key": apiKey } } };
 }
 
 /**
