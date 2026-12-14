@@ -2220,9 +2220,7 @@ describe("kimi model detection via detectCompat", () => {
 		expect(compat.requiresAssistantContentForToolCalls).toBe(false);
 	});
 
-	// `requiresAssistantContentForToolCalls` keys directly off isKimiModel and
-	// is provider-agnostic, so it's the cleanest signal that the id-pattern
-	// match recognizes every Kimi variant.
+	// Kimi ids match on every provider; Moonshot's own host keeps the "." content placeholder.
 	it.each(["kimi-k2.5", "kimi-k1.5", "kimi-k2-5"])("matches kimi model id: %s", id => {
 		const compat = kimiMoonshotModel(id).compat;
 		expect(compat.requiresAssistantContentForToolCalls).toBe(true);
@@ -2241,6 +2239,64 @@ describe("kimi model detection via detectCompat", () => {
 		const compat = model.compat;
 		expect(compat.requiresReasoningContentForToolCalls).toBe(true);
 	});
+
+	// A tool-call turn with no text and no reasoning: at a Kimi host omp knows it keeps the "."
+	// placeholders those hosts were given them for (OpenRouter, OpenCode); at a gateway or an Azure AI
+	// Foundry address it sends the turn empty, because Kimi there copies the "." into its next reply.
+	// OpenCode handles reasoning server-side and takes no client reasoning_content (#1071).
+	it.each([
+		["a gateway, built-in moonshot", "moonshot", "https://gw.example/v1", "kimi-k3.1-pro", "", ""],
+		[
+			"Azure AI Foundry",
+			"foundry",
+			"https://theorem-dispatch-models.services.ai.azure.com/models",
+			"kimi-k3.1-pro",
+			"",
+			"",
+		],
+		["Moonshot", "moonshot", "https://api.moonshot.ai/v1", "kimi-k3.1-pro", ".", "."],
+		["OpenRouter", "openrouter", "https://openrouter.ai/api/v1", "moonshotai/kimi-k2.6", ".", "."],
+		["OpenCode Go", "opencode-go", "https://opencode.ai/inference/go/v1", "kimi-k2.6", ".", undefined],
+		["Fireworks", "fireworks", "https://api.fireworks.ai/inference/v1", "kimi-k2.6", ".", "."],
+		["a gateway, as deepseek", "deepseek", "https://gw.example/v1", "kimi-k3.1-pro", "", ""],
+		["Moonshot's URL under a custom provider", "my-kimi", "https://api.moonshot.ai/v1", "kimi-k3.1-pro", ".", "."],
+		["Moonshot China, an endpoint-hosts host", "moonshot", "https://api.moonshot.cn/v1", "kimi-k3.1-pro", ".", "."],
+		["Novita, a catalog host with no URL marker", "novita", "https://api.novita.ai/openai/v1", "kimi-k2.6", ".", "."],
+	])(
+		"sends a bare Kimi tool-call turn at %s with its placeholders",
+		(_name, provider, baseUrl, id, content, reasoning) => {
+			const model = buildModel({
+				...gpt4oMiniSpec,
+				api: "openai-completions",
+				provider,
+				baseUrl,
+				id,
+				reasoning: true,
+			} as ModelSpec<"openai-completions">);
+			const turn: AssistantMessage = {
+				role: "assistant",
+				content: [{ type: "toolCall", id: "call_abc123", name: "read", arguments: { path: "README.md" } }],
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "toolUse",
+				timestamp: 0,
+			};
+			const assistant = toObject(
+				convertMessages(model, { messages: [turn] }, model.compat).find(m => m.role === "assistant"),
+			);
+			expect(assistant?.content).toBe(content);
+			expect(assistant?.reasoning_content).toBe(reasoning);
+		},
+	);
 });
 
 describe("NVIDIA NIM DeepSeek special-token stripping", () => {
