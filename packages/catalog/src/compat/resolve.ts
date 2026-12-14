@@ -329,11 +329,12 @@ function isOfficialOpenAIEndpoint(provider: string, baseUrl: string): boolean {
 	}
 }
 
-/** Hostname of `baseUrl` without a trailing root dot; `undefined` when it does not parse. */
-function hostnameOf(baseUrl: string | undefined): string | undefined {
+/** Hostname of `baseUrl` without a trailing root dot, and whether it is HTTPS; `undefined` when it does not parse. */
+function parseHost(baseUrl: string | undefined): { hostname: string; https: boolean } | undefined {
 	if (!baseUrl) return undefined;
 	try {
-		return new URL(baseUrl).hostname.replace(/\.$/, "");
+		const url = new URL(baseUrl);
+		return { hostname: url.hostname.replace(/\.$/, ""), https: url.protocol === "https:" };
 	} catch {
 		return undefined;
 	}
@@ -360,14 +361,14 @@ function isAzureHostname(hostname: string | undefined): boolean {
  * bake differently on its first and second run.
  */
 function kimiTakesToolTurnPlaceholders(baseUrl: string, axes: ResolvedAxes): boolean {
-	const hostname = hostnameOf(baseUrl);
-	if (isAzureHostname(hostname)) return false;
+	const parsed = parseHost(baseUrl);
+	if (isAzureHostname(parsed?.hostname)) return false;
 	for (const host in KNOWN_HOSTS) {
 		if (host !== "azureOpenAI" && hostMatchesUrl(baseUrl, host as KnownHost)) return true;
 	}
 	// The rule compiler validates `endpoint-hosts` as an array of strings.
 	const declared = axes.catalog.endpointHosts as readonly string[] | undefined;
-	return /^https:/i.test(baseUrl) && hostname !== undefined && declared?.includes(hostname) === true;
+	return parsed?.https === true && declared?.includes(parsed.hostname) === true;
 }
 
 interface OpenAIDetection {
@@ -557,7 +558,8 @@ function detectOpenAICompat(
 					? "qwen-chat-template"
 					: isQwen && (isFireworks || hostMatchesUrl(baseUrl, "venice"))
 						? "openai"
-						: (hostMatchesUrl(baseUrl, "alibabaDashscope") && !isAzureHostname(hostnameOf(baseUrl))) || isQwen
+						: (hostMatchesUrl(baseUrl, "alibabaDashscope") && !isAzureHostname(parseHost(baseUrl)?.hostname)) ||
+							  isQwen
 							? "qwen"
 							: "openai";
 

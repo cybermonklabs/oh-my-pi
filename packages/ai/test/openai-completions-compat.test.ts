@@ -2329,6 +2329,14 @@ describe("kimi model detection via detectCompat", () => {
 		["Moonshot China, an endpoint-hosts host", "moonshot", "https://api.moonshot.cn/v1", "kimi-k3.1-pro", ".", "."],
 		["Novita, a catalog host with no URL marker", "novita", "https://api.novita.ai/openai/v1", "kimi-k2.6", ".", "."],
 		[
+			"Novita, with a leading space in the base URL",
+			"novita",
+			" https://api.novita.ai/openai/v1",
+			"kimi-k2.6",
+			".",
+			".",
+		],
+		[
 			"SiliconFlow, an endpoint-hosts host with no bundled rows",
 			"siliconflow",
 			"https://api.siliconflow.com/v1",
