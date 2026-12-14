@@ -1189,6 +1189,18 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(restarted.find("anthropic", "key-b-4172")).toBeDefined();
 		});
 
+		for (const providerId of ["ext-runtime-4172", "anthropic"]) {
+			test(`re-registering the same extension fetcher keeps ${providerId}'s listed models without a refresh`, async () => {
+				const registry = newRegistry(offline);
+				registry.registerProvider(providerId, runtimeProvider(), "ext://same-source");
+				await registry.refreshProvider(providerId, "online");
+				expect(providerRows(registry, providerId)).toEqual([RUNTIME_MODEL]);
+				// Same source and endpoint, a new fetcher closure; the extension runner refreshes nothing after it.
+				registry.registerProvider(providerId, runtimeProvider(), "ext://same-source");
+				expect(providerRows(registry, providerId)).toEqual([RUNTIME_MODEL]);
+			});
+		}
+
 		test("the extension's discovery still running when it unregisters leaves the vendor's catalog alone", async () => {
 			writeRawModelsJson({ anthropic: { ...credentials } });
 			const started = Promise.withResolvers<void>();
