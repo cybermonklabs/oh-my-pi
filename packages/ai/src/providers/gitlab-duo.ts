@@ -1,10 +1,13 @@
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { apiRouteFor } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { getGitLabDuoModels, resolveGitLabDuoModelIdentity } from "@oh-my-pi/pi-catalog/provider-models";
+import { currentSendCredential, unboundFetch } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { ANTHROPIC_THINKING, mapAnthropicToolChoice } from "../stream";
 import type { Api, Context, FetchImpl, Model, ModelSpec, SimpleStreamOptions } from "../types";
+import { getHeaderCaseInsensitive } from "../utils";
 import { AssistantMessageEventStream } from "../utils/event-stream";
+import { bindCallCredential } from "../utils/transport-fetch";
 import { createProviderErrorMessage } from "./error-message";
 import type { OpenAICompletionsOptions } from "./openai-completions";
 import type { OpenAIResponsesOptions } from "./openai-responses";
@@ -26,10 +29,7 @@ interface DirectAccessToken {
 
 const directAccessCache = new Map<string, DirectAccessToken>();
 
-async function getDirectAccessToken(
-	gitlabAccessToken: string,
-	fetchImpl: FetchImpl = fetch,
-): Promise<DirectAccessToken> {
+async function getDirectAccessToken(gitlabAccessToken: string, fetchImpl: FetchImpl): Promise<DirectAccessToken> {
 	const cached = directAccessCache.get(gitlabAccessToken);
 	if (cached && cached.expiresAt > Date.now()) {
 		return cached;
@@ -117,11 +117,40 @@ export function streamGitLabDuo(
 				throw new AIError.ConfigurationError(`Missing GitLab Duo API route for model: ${model.id}`);
 			}
 
-			const directAccess = await getDirectAccessToken(apiKey, options.fetch);
+			const credential = options.sendCredential;
+			const transport = options.fetch ?? fetch;
+			// The exchange is a derived step of the routed model send: it carries no entry and takes no claim, so the
+			// model send stays the call's first physical send, and it uses the PAT that send's credential comes from now.
+			const exchangeFetch = unboundFetch(transport);
+			const currentKey = await currentSendCredential(credential?.source);
+			const directAccess = await getDirectAccessToken(
+				credential && currentKey !== undefined ? credential.derive(currentKey).apiKey : apiKey,
+				exchangeFetch,
+			);
 			const headers = {
 				...directAccess.headers,
 				...options.headers,
 			};
+			// The routed provider sends the token as its bearer: always on the OAuth Anthropic route, and on the OpenAI
+			// routes only where no model or caller header sets Authorization.
+			const ownsAuthorization =
+				route.api === "anthropic-messages" ||
+				(getHeaderCaseInsensitive(model.headers, "Authorization") === undefined &&
+					getHeaderCaseInsensitive(headers, "Authorization") === undefined);
+			// A later model send mints its token from the PAT its own preparation resolved, and sets GitLab's server
+			// headers by name; a caller header of the same name stays the caller's.
+			const sendFetch = credential
+				? bindCallCredential(transport, credential, async pat => {
+						const current = await getDirectAccessToken(pat, exchangeFetch);
+						const set: Record<string, string> = ownsAuthorization
+							? { Authorization: `Bearer ${current.token}` }
+							: {};
+						for (const [name, value] of Object.entries(current.headers)) {
+							if (getHeaderCaseInsensitive(options.headers, name) === undefined) set[name] = value;
+						}
+						return { headers: { set } };
+					})
+				: options.fetch;
 
 			// This wrapper dispatches directly to the routed provider and bypasses
 			// mapOptionsForApi(), so preserve the shared reasoning contracts here as
@@ -167,7 +196,7 @@ export function streamGitLabDuo(
 								onPayload: options.onPayload,
 								onResponse: options.onResponse,
 								onSseEvent: options.onSseEvent,
-								fetch: options.fetch,
+								fetch: sendFetch,
 								thinkingEnabled: Boolean(anthropicReasoningEffort) && model.reasoning,
 								thinkingBudgetTokens: anthropicReasoningEffort
 									? (options.thinkingBudgets?.[anthropicReasoningEffort] ??
@@ -209,7 +238,7 @@ export function streamGitLabDuo(
 									onPayload: options.onPayload,
 									onResponse: options.onResponse,
 									onSseEvent: options.onSseEvent,
-									fetch: options.fetch,
+									fetch: sendFetch,
 									reasoning: reasoningEffort,
 									disableReasoning: options.disableReasoning,
 									forceReasoningOff: options.forceReasoningOff,
@@ -245,7 +274,7 @@ export function streamGitLabDuo(
 									onPayload: options.onPayload,
 									onResponse: options.onResponse,
 									onSseEvent: options.onSseEvent,
-									fetch: options.fetch,
+									fetch: sendFetch,
 									reasoning: reasoningEffort,
 									// OpenAICompletionsOptions carries no forceReasoningOff; fold it
 									// like the azure-openai-responses mapping does.

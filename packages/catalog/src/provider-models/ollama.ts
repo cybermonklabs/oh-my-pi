@@ -1,10 +1,11 @@
-import { fetchWithRetry } from "@oh-my-pi/pi-utils";
+import { fetchWithRetry, isCredentialFailure } from "@oh-my-pi/pi-utils";
 import type { ModelManagerOptions } from "../model-manager";
 import type { FetchImpl, ModelSpec } from "../types";
 import { discoveryFetch } from "../utils";
 import { createBundledReferenceMap, createReferenceResolver } from "./bundled-references";
+import { bearerCredential, bindDiscoveryCredential, type DiscoveryKeySource } from "../discovery/key-source";
 
-export interface OllamaCloudModelManagerConfig {
+export interface OllamaCloudModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -89,7 +90,7 @@ async function fetchShowMetadata(
 	baseUrl: string,
 	apiKey: string,
 	model: string,
-	fetchImpl: FetchImpl = discoveryFetch(),
+	fetchImpl: FetchImpl,
 ): Promise<OllamaShowResponse | undefined> {
 	const response = await fetchImpl(`${baseUrl}/api/show`, {
 		method: "POST",
@@ -120,10 +121,11 @@ export function ollamaCloudModelManagerOptions(
 			if (!apiKey) {
 				return [];
 			}
+			const send = bindDiscoveryCredential(discoveryFetch(config?.fetch), config ?? {}, apiKey, bearerCredential);
 			const response = await fetchWithRetry(`${baseUrl}/api/tags`, {
 				method: "GET",
 				headers: createCloudHeaders(apiKey),
-				fetch: discoveryFetch(config?.fetch),
+				fetch: send,
 				defaultDelayMs: OLLAMA_RETRY_DELAYS_MS,
 			});
 			if (!response.ok) {
@@ -141,8 +143,9 @@ export function ollamaCloudModelManagerOptions(
 					const providerReference = getProviderReferences().get(id);
 					let metadata: OllamaShowResponse | undefined;
 					try {
-						metadata = await fetchShowMetadata(baseUrl, apiKey, id, config?.fetch);
-					} catch {
+						metadata = await fetchShowMetadata(baseUrl, apiKey, id, send);
+					} catch (error) {
+						if (isCredentialFailure(error)) throw error;
 						metadata = undefined;
 					}
 					const capabilities = metadata?.capabilities;

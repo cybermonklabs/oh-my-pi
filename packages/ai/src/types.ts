@@ -37,6 +37,7 @@ import type {
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { Api, FetchImpl, KnownApi, Model, Provider, ThinkingBudgets, Usage } from "@oh-my-pi/pi-catalog/types";
 import type { ApiKey } from "./auth-retry";
+import type { ApiKeyReread } from "./utils/call-key";
 import type { OAuthRequestIdentity } from "./auth/types";
 import type { BedrockOptions } from "./providers/amazon-bedrock";
 import type { AnthropicOptions } from "./providers/anthropic";
@@ -56,6 +57,7 @@ import type { OpenAICompletionsOptions } from "./providers/openai-completions";
 import type { OpenAIResponsesOptions } from "./providers/openai-responses";
 import type { kStreamingPartialJson } from "./utils/block-symbols";
 import type { AssistantMessageEventStream } from "./utils/event-stream";
+import type { CallCredential } from "./utils/transport-fetch";
 
 export type { StopDetails } from "./providers/anthropic-wire";
 export type { AssistantMessageEventStream } from "./utils/event-stream";
@@ -517,6 +519,21 @@ export interface StreamOptions {
 	credentialId?: number;
 	/** @internal Non-secret identity of the bearer serving this attempt; never persisted in history. */
 	oauthIdentity?: OAuthRequestIdentity;
+	/**
+	 * @internal Reads the call's key again, for a key from a rereadable config value
+	 * (`ResolvedApiKey.rereadable`). `stream`, `complete` and `completeSimple` build the
+	 * call's {@link sendCredential} source from it when none is set, so every send of the
+	 * call after its first resolves the key at the transport's final step.
+	 */
+	rereadApiKey?: ApiKeyReread;
+	/**
+	 * @internal The call's credential, set only for a key that can be read again: the
+	 * source of its auth attempt, which every send of the call shares, and the generic
+	 * build of the layers above the provider (provenance-marked model headers, registry
+	 * preparation fields). A provider binds its own builder over `fetch` with
+	 * `bindCallCredential` (`utils/transport-fetch.ts`); each later send then resolves.
+	 */
+	sendCredential?: CallCredential;
 	cacheRetention?: CacheRetention;
 	/**
 	 * Anthropic preserved-thinking behavior when a signed block no longer matches

@@ -1,13 +1,14 @@
-import { type FetchImpl, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
+import { type FetchImpl, preparedFetch, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
 
 export { isRecord } from "@oh-my-pi/pi-utils";
 
 /**
- * Fetch implementation for catalog discovery probes: the caller's override
- * when given, otherwise global fetch wrapped for `NODE_EXTRA_CA_CERTS`.
+ * Fetch implementation for catalog discovery probes: the final step of each
+ * send (`preparedFetch`) over the caller's override when given, otherwise
+ * global fetch wrapped for `NODE_EXTRA_CA_CERTS`.
  */
 export function discoveryFetch(override?: FetchImpl): FetchImpl {
-	return override ?? wrapFetchForExtraCa(fetch);
+	return preparedFetch(override ?? wrapFetchForExtraCa(fetch));
 }
 
 export function toNumber(value: unknown): number | undefined {

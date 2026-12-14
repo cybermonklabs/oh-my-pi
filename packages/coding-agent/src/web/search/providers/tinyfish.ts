@@ -5,6 +5,7 @@
  * SearchResponse shape used by the web search tool.
  */
 import { type ApiKey, type AuthStorage, type FetchImpl, getEnvApiKey, withAuth } from "@oh-my-pi/pi-ai";
+import { bindSendCredential, createSendCredentialSource, preparedFetch } from "@oh-my-pi/pi-utils";
 import type { SearchResponse, SearchSource } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
 import { formatQuery, parseSearchQuery, type QuerySyntax } from "../query";
@@ -173,11 +174,16 @@ export async function searchTinyFish(params: SearchParams): Promise<SearchRespon
 	});
 	const sources = await withAuth(
 		keyOrResolver,
-		async key => {
+		async (key, rereadApiKey) => {
+			const pageFetch = bindSendCredential(
+				preparedFetch(params.fetch ?? fetch),
+				createSendCredentialSource({ admitted: key, reread: rereadApiKey, signal: params.signal }),
+				apiKey => ({ headers: { set: { "X-API-Key": apiKey } } }),
+			);
 			const collected: SearchSource[] = [];
 			const seenUrls = new Set<string>();
 			for (let page = 0; page <= MAX_PAGE && collected.length < numResults; page += 1) {
-				const searchPage = await callTinyFishSearch(key, { ...tinyFishParams, page });
+				const searchPage = await callTinyFishSearch(key, { ...tinyFishParams, page, fetch: pageFetch });
 				if (!Array.isArray(searchPage.results)) {
 					throw new Error("TinyFish Search API returned an unexpected response shape");
 				}

@@ -10,6 +10,7 @@ import {
 } from "@oh-my-pi/pi-ai";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { fetchWithRetry } from "@oh-my-pi/pi-utils";
+import { bindAttemptCredential } from "./call-credential";
 import { type CompleteOptions, callHostLlm, getHostLlmBackend } from "./llm-backends";
 import { envFlag, envInt, envString } from "../util/env";
 import {
@@ -337,7 +338,7 @@ export async function callRemoteLlm(
 		// withAuth re-resolves the key on 401 (force-refresh, then sibling
 		// rotation) when the configured key is a resolver. An empty static key
 		// attempts without an Authorization header (local/proxy setups).
-		const response = await withAuth(llmApiKey(), async key => {
+		const response = await withAuth(llmApiKey(), async (key, reread) => {
 			const headers: Record<string, string> = { "Content-Type": "application/json" };
 			if (key !== "") {
 				headers.Authorization = `Bearer ${key}`;
@@ -347,7 +348,7 @@ export async function callRemoteLlm(
 				headers,
 				body,
 				signal: AbortSignal.timeout(60000),
-				fetch: fetchImpl,
+				fetch: bindAttemptCredential(fetchImpl, key, reread),
 			});
 			if (res.status === 401) {
 				throw new ProviderHttpError("mnemopi remote LLM request unauthorized (401)", 401, { headers: res.headers });

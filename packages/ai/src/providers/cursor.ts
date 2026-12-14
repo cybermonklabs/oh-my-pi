@@ -175,11 +175,15 @@ import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import {
 	$env,
+	type CredentialPatchBuilder,
+	isCredentialFailure,
 	isRecord,
 	logger,
 	parseJsonWithRepair,
 	parseStreamingJsonThrottled,
+	preparedFetch,
 	sanitizeText,
+	sendPrepared,
 } from "@oh-my-pi/pi-utils";
 import { classifyJsonPrefix } from "@oh-my-pi/pi-utils/json-parse";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
@@ -231,6 +235,7 @@ import { connectProxiedSocket, getProxyForUrl, wrapFetchForProxy } from "../util
 import { createRequestDebugSession, isRequestDebugEnabled, type RequestDebugResponseLog } from "../utils/request-debug";
 import { waitForRetry } from "../utils/retry-wait";
 import { sanitizeSchemaForCursor, toolWireSchema } from "../utils/schema";
+import { attachCallCredential, bindCallCredential, type CallCredential } from "../utils/transport-fetch";
 import { formatConnectEndStreamError, hasRetryableCursorErrorDetail } from "./connect-error-detail";
 import { CONNECT_END_STREAM_FLAG, ConnectFrameDecoder, frameConnectMessage } from "./connect-frame";
 import mcpExternalHandoffMessage from "./cursor-external-tool-handoff.md" with { type: "text" };
@@ -850,6 +855,25 @@ interface CursorHttp1RunTransportOptions {
 	headers: Record<string, string>;
 	requestId: string;
 	signal?: AbortSignal;
+	credential?: CallCredential;
+}
+
+/** Cursor's own credential field: every Run, RunSSE and BidiAppend carries the provider key as its bearer. */
+const cursorCredentialPatch: CredentialPatchBuilder = apiKey => ({
+	headers: { set: { authorization: `Bearer ${apiKey}` } },
+});
+
+/**
+ * The call's credential as Cursor sends it. Cursor builds its headers itself and never sends the model's,
+ * so a later send takes only the provider key the layers above derive, never a model header they mark.
+ */
+function cursorCallCredential(credential: CallCredential | undefined): CallCredential | undefined {
+	return (
+		credential && {
+			source: credential.source,
+			derive: apiKey => ({ apiKey: credential.derive(apiKey).apiKey, patch: {} }),
+		}
+	);
 }
 
 interface CursorPendingAppend {
@@ -879,7 +903,13 @@ function readConnectFrameMessage(frame: Uint8Array): Uint8Array {
 function createHttp1RunTransport(options: CursorHttp1RunTransportOptions): CursorRunTransport {
 	const abortController = new AbortController();
 	const signal = options.signal ? AbortSignal.any([options.signal, abortController.signal]) : abortController.signal;
-	const fetchImpl = wrapFetchForProxy(globalThis.fetch, "cursor");
+	// RunSSE, each append and each heartbeat append are physical sends of the call: the first carries the
+	// headers the call built, every later one resolves the call's key at this final step.
+	const fetchImpl = bindCallCredential(
+		preparedFetch(wrapFetchForProxy(globalThis.fetch, "cursor")),
+		cursorCallCredential(options.credential),
+		cursorCredentialPatch,
+	);
 	const requestId = create(BidiRequestIdSchema, { requestId: options.requestId });
 	const pendingAppends: CursorPendingAppend[] = [];
 	let appendSeqno = 0n;
@@ -1526,13 +1556,24 @@ function streamCursorWithWireMode(
 				}
 				h2Client = client;
 				client.on("error", error => settleH2(mapH2TransportError(error, baseUrl)));
-				runTransport = wrapHttp2RunTransport(client.request(requestHeaders));
+				// Each new Run request is a physical send of the call; a reopen keeps the call's options and source.
+				const http2Request = await sendPrepared(
+					new URL(requestPath, baseUrl),
+					attachCallCredential(
+						{ headers: requestHeaders, signal: options?.signal },
+						cursorCallCredential(options?.sendCredential),
+						cursorCredentialPatch,
+					),
+					(_input, init) => client.request(init.headers as Record<string, string>),
+				);
+				runTransport = wrapHttp2RunTransport(http2Request);
 			} else {
 				runTransport = createHttp1RunTransport({
 					baseUrl,
 					headers: requestHeaders,
 					requestId,
 					signal: options?.signal,
+					credential: options?.sendCredential,
 				});
 			}
 
@@ -2016,7 +2057,10 @@ function streamCursorWithWireMode(
 		} catch (caughtError) {
 			if (relay) clearTimeout(relay.quietTimer);
 			let error = caughtError;
-			const h2Unavailable = transportMode === "http2" && isHttp2Unavailable(error);
+			// A failure to prepare the call's credential says nothing about HTTP/2, the wire model id or the stream,
+			// and every reopen would need the same credential: no HTTP/1 retry, fallback model, reopen or rotation.
+			const credentialFailure = isCredentialFailure(error);
+			const h2Unavailable = !credentialFailure && transportMode === "http2" && isHttp2Unavailable(error);
 			if (h2Unavailable && isHttp2AlpnRejected(error)) http2Unavailable.set(model.baseUrl || CURSOR_API_URL, true);
 			if (
 				h2Unavailable &&
@@ -2071,6 +2115,7 @@ function streamCursorWithWireMode(
 			}
 			if (h2Unavailable) error = mapH2TransportError(error, model.baseUrl || CURSOR_API_URL);
 			const fallbackWireModelId =
+				!credentialFailure &&
 				wireMode === "normalized" &&
 				!sawProgressOrSideEffect &&
 				!options?.signal?.aborted &&
@@ -2129,6 +2174,7 @@ function streamCursorWithWireMode(
 			const repeatedCheckpoint = checkpointHash !== undefined && checkpointHash === retryContext?.checkpointHash;
 			const noProgressResumes = repeatedCheckpoint ? (retryContext?.noProgressResumes ?? 0) + 1 : 0;
 			const canRetryFromCheckpoint =
+				!credentialFailure &&
 				replaySafe &&
 				!options?.signal?.aborted &&
 				retryAttempt < CURSOR_MAX_STREAM_RETRIES &&
@@ -2236,6 +2282,7 @@ function streamCursorWithWireMode(
 			const canRotate = currentRotated === undefined || successfulRotatedConversationIds.has(currentRotated);
 			let rotatedRejection = false;
 			if (
+				!credentialFailure &&
 				conversationId !== undefined &&
 				baseConversationId !== undefined &&
 				usageState !== undefined &&

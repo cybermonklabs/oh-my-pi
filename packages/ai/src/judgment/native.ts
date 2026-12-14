@@ -23,13 +23,22 @@ import { resolveJudgmentImageInput, type JudgmentImageInput } from "@oh-my-pi/pi
 import { resolveJudgmentQuestionsMax } from "@oh-my-pi/pi-catalog/compat/judgment-questions";
 import { TYPESAFE_DEFAULT_BASE_URL } from "@oh-my-pi/pi-catalog/discovery";
 import type { Api, FetchImpl } from "@oh-my-pi/pi-catalog/types";
-import { $env, isRecord, parseImageMetadata } from "@oh-my-pi/pi-utils";
+import {
+	$env,
+	bindSendCredential,
+	createSendCredentialSource,
+	isCredentialFailure,
+	isRecord,
+	parseImageMetadata,
+	preparedFetch,
+} from "@oh-my-pi/pi-utils";
 import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
-import { validateImageInput } from "../images/shared";
+import { markedHeaderValues, validateImageInput } from "../images/shared";
 import { withInferenceUserAgent } from "../providers/inference-headers";
 import { redactSensitiveInObject } from "../providers/transform-messages";
 import type { ImageContent, Model, Usage } from "../types";
+import type { ApiKeyReread } from "../utils/call-key";
 import { getRetryAfterMsFromHeaders } from "../utils/retry-after";
 import { openaiDecisionsWire } from "./openai-decisions";
 import { openrouterDecisionsWire, referencedImageAssets, typesafeWire, workersAiWire } from "./systemone";
@@ -170,12 +179,16 @@ export interface NativeJudgeConnection {
 	apiKey: ApiKey;
 	/** Static headers attached to judgment requests (e.g. proxy routing, gateway auth). */
 	headers?: Record<string, string>;
+	/** Original header source, so age-limited credentials do not retain a materialized copy. */
+	resolveHeaders?: Model["resolveHeaders"];
 	fetch?: FetchImpl;
 }
 
 export interface NativeJudgeOptions extends NativeJudgeConnection {
 	/** Wire dialect; defaults to TypeSafe's own API. */
 	api?: JudgmentApi;
+	/** The headers the model derives from its key (`Model.credentialHeaders`), rebuilt from each key a later send resolves. */
+	credentialHeaders?: Model["credentialHeaders"];
 	/** Catalog provider reported on results; defaults to {@link TYPESAFE_PROVIDER}. */
 	provider?: string;
 	/** Defaults to {@link typesafeBaseUrl}. */
@@ -332,6 +345,8 @@ export class NativeJudge implements Judge {
 	readonly #wire: JudgmentWire;
 	readonly #apiKey: ApiKey;
 	readonly #headers: Record<string, string> | undefined;
+	readonly #resolveHeaders: Model["resolveHeaders"];
+	readonly #credentialHeaders: Model["credentialHeaders"];
 	readonly #fetch: FetchImpl;
 	readonly #timeoutMs: number;
 	readonly #maxQuestions: number | undefined;
@@ -346,7 +361,9 @@ export class NativeJudge implements Judge {
 		this.baseUrl = (options.baseUrl ?? typesafeBaseUrl()).replace(/\/+$/, "");
 		this.model = options.model ?? typesafeModel();
 		this.#headers = options.headers;
-		this.#fetch = options.fetch ?? fetch;
+		this.#resolveHeaders = options.resolveHeaders;
+		this.#credentialHeaders = options.credentialHeaders;
+		this.#fetch = preparedFetch(options.fetch ?? fetch);
 		this.#timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 		if (options.maxQuestions !== undefined && !(Number.isInteger(options.maxQuestions) && options.maxQuestions > 0)) {
 			throw new RangeError(`NativeJudge maxQuestions must be a positive integer, got ${options.maxQuestions}`);
@@ -467,7 +484,11 @@ export class NativeJudge implements Judge {
 		const hasImages = (request.images?.length ?? 0) > 0 || Object.keys(options?.imageAssets ?? {}).length > 0;
 		const requestHeaders = hasImages ? this.#wire.imageHeaders : undefined;
 		const signal = options?.signal;
-		const payload = await withAuth(this.#apiKey, key => this.#attempt(body, key, signal, requestHeaders), { signal });
+		const payload = await withAuth(
+			this.#apiKey,
+			(key, reread) => this.#attempt(body, key, signal, requestHeaders, reread),
+			{ signal },
+		);
 		const decoded = this.#wire.decode(payload);
 		if (!decoded) {
 			throw new AIError.ProviderResponseError(`${this.label} returned a malformed judgment response`, {
@@ -508,21 +529,40 @@ export class NativeJudge implements Judge {
 		key: string,
 		signal: AbortSignal | undefined,
 		requestHeaders: Readonly<Record<string, string>> | undefined,
+		reread: ApiKeyReread | undefined,
 	): Promise<unknown> {
 		const target = this.#wire.target(this.baseUrl, this.model, key);
+		const modelHeaders = reread && this.#resolveHeaders ? await this.#resolveHeaders(signal) : this.#headers;
 		const headers: Record<string, string> = {
-			...this.#headers,
+			...modelHeaders,
 			...requestHeaders,
 			Authorization: `Bearer ${target.token}`,
 			Accept: "application/json",
 			"Content-Type": "application/json",
 		};
+		// Each key picks its own target: the bearer, and for Workers AI the account in the URL.
+		const send = bindSendCredential(
+			this.#fetch,
+			createSendCredentialSource({ admitted: key, reread, signal }),
+			next => {
+				const resolved = this.#wire.target(this.baseUrl, this.model, next);
+				return {
+					headers: {
+						set: {
+							...markedHeaderValues({ credentialHeaders: this.#credentialHeaders }, next),
+							Authorization: `Bearer ${resolved.token}`,
+						},
+					},
+					input: resolved.url,
+				};
+			},
+		);
 		for (let attempt = 0; ; attempt++) {
 			signal?.throwIfAborted();
 			const timeout = AbortSignal.timeout(this.#timeoutMs);
 			let response: Response;
 			try {
-				response = await this.#fetch(
+				response = await send(
 					target.url,
 					withInferenceUserAgent(target.url, {
 						method: "POST",
@@ -532,7 +572,7 @@ export class NativeJudge implements Judge {
 					}),
 				);
 			} catch (error) {
-				if (signal?.aborted || attempt + 1 >= MAX_ATTEMPTS) throw error;
+				if (signal?.aborted || isCredentialFailure(error) || attempt + 1 >= MAX_ATTEMPTS) throw error;
 				await Bun.sleep(backoffMs(attempt, undefined));
 				continue;
 			}
@@ -568,6 +608,7 @@ export function createNativeJudge(model: Model, connection: NativeJudgeConnectio
 		provider: model.provider,
 		model: model.requestModelId ?? model.id,
 		baseUrl: model.baseUrl,
+		credentialHeaders: model.credentialHeaders,
 		maxQuestions: resolveJudgmentQuestionsMax(model),
 		supportsImages: nativeJudgmentSupportsImages(model),
 		imageInput: resolveJudgmentImageInput(model),

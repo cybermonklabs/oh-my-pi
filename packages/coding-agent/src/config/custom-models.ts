@@ -77,6 +77,7 @@ export function buildCustomModelOverlay(
 ): CustomModelOverlay | undefined {
 	const api = modelDef.api ?? providerApi;
 	if (!api) return undefined;
+	const resolveHeaders = mergeCustomModelHeaders(providerHeaders, modelDef.headers, authHeader, providerApiKey);
 	return {
 		id: modelDef.id,
 		provider: providerName,
@@ -98,7 +99,8 @@ export function buildCustomModelOverlay(
 		maxTokens: modelDef.maxTokens,
 		omitMaxOutputTokens: modelDef.omitMaxOutputTokens,
 		preferWebsockets: modelDef.preferWebsockets,
-		resolveHeaders: mergeCustomModelHeaders(providerHeaders, modelDef.headers, authHeader, providerApiKey),
+		resolveHeaders,
+		credentialHeaders: resolveHeaders?.credentialHeaders,
 		compat: mergeCompat(providerCompat, modelDef.compat),
 		contextPromotionTarget: modelDef.contextPromotionTarget,
 		compactionModel: modelDef.compactionModel,
@@ -138,6 +140,7 @@ export function finalizeCustomModel(resolvedModel: CustomModelOverlay, options: 
 		maxTokens: resolvedModel.maxTokens ?? reference?.maxTokens ?? (options.useDefaults ? 16384 : null),
 		headers: resolvedModel.headers,
 		resolveHeaders: resolvedModel.resolveHeaders,
+		credentialHeaders: resolvedModel.credentialHeaders,
 		omitMaxOutputTokens: resolvedModel.omitMaxOutputTokens ?? reference?.omitMaxOutputTokens,
 		preferWebsockets: resolvedModel.preferWebsockets,
 		compat: mergeCompat(reference?.compatConfig, resolvedModel.compat),

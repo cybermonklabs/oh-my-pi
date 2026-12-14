@@ -17,6 +17,7 @@ import {
 	factoryDroidWireBaseUrl,
 	resolveFactoryDroidInferenceRegion,
 } from "@oh-my-pi/pi-catalog/wire/factory-droid";
+import type { CredentialPatch } from "@oh-my-pi/pi-utils";
 import { NO_AUTH_SENTINEL } from "../auth-retry";
 import type { OAuthRequestIdentity } from "../auth/types";
 import * as AIError from "../error";
@@ -36,6 +37,7 @@ import type {
 import { deterministicUuid } from "../utils/deterministic-id";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { toolNamesByWire } from "../utils/tool-names";
+import { type CallCredential, mergeCredentialPatches } from "../utils/transport-fetch";
 import { type AnthropicOptions, shouldStripThinkingHistory } from "./anthropic";
 import { createProviderErrorMessage } from "./error-message";
 import droidIdentity from "./factory-droid/droid-identity.md" with { type: "text" };
@@ -350,6 +352,7 @@ type ForwardedOptions = Pick<
 	StreamOptions,
 	| "signal"
 	| "fetch"
+	| "sendCredential"
 	| "credentialId"
 	| "cacheRetention"
 	| "providerSessionState"
@@ -706,6 +709,55 @@ export function isFactoryDroidModel(model: Model<Api>): model is Model<"factory-
 	return model.api === "factory-droid-agent";
 }
 
+/**
+ * The harness token: the OMP-stored WorkOS session from `/login factory-droid`,
+ * which the harness resolves, refreshes and passes as the key. It is the sole
+ * credential path; the no-auth sentinel means no stored credential.
+ */
+function requireHarnessToken(apiKey: string | undefined): string {
+	const token = apiKey?.trim();
+	if (!token || token === NO_AUTH_SENTINEL) {
+		throw new AIError.ConfigurationError(
+			"No Factory Droid credentials found. Run `/login factory-droid` (WorkOS device code).",
+		);
+	}
+	return token;
+}
+
+/**
+ * The call's credential through Factory's routing: the wire sends the harness
+ * token, and the account scope of each key sets a later send's organization
+ * header and origin. A caller's `X-Factory-Org-Id` stays theirs.
+ */
+function scopedCredential(
+	credential: CallCredential | undefined,
+	wire: FactoryDroidWire,
+	scopeOf: (token: string) => AccountScope,
+	callerHeaders: Record<string, string> | undefined,
+): CallCredential | undefined {
+	if (!credential) return undefined;
+	const callerOrg = Object.keys(callerHeaders ?? {}).some(name => name.toLowerCase() === "x-factory-org-id");
+	return {
+		source: credential.source,
+		derive: rawKey => {
+			const derived = credential.derive(rawKey);
+			const token = requireHarnessToken(derived.apiKey);
+			const { orgId, baseUrl } = scopeOf(token);
+			const patch: CredentialPatch = {
+				...(callerOrg
+					? {}
+					: { headers: orgId ? { set: { "X-Factory-Org-Id": orgId } } : { remove: ["X-Factory-Org-Id"] } }),
+				input: baseUrl,
+			};
+			// The Gemini wire sends Factory's headers alone, so the model's marked headers are not on its requests.
+			return {
+				apiKey: token,
+				patch: wire === "google-generate" ? patch : mergeCredentialPatches(derived.patch, patch),
+			};
+		},
+	};
+}
+
 export const streamFactoryDroid: StreamFunction<"factory-droid-agent"> = (
 	model: Model<"factory-droid-agent">,
 	context: Context,
@@ -714,16 +766,8 @@ export const streamFactoryDroid: StreamFunction<"factory-droid-agent"> = (
 	const stream = new AssistantMessageEventStream();
 
 	(async () => {
-		// Sole credential path: the OMP-stored WorkOS session from `/login
-		// factory-droid`, resolved and refreshed by the harness and passed as
-		// apiKey. The no-auth sentinel means no stored credential.
-		const harnessToken = options?.apiKey?.trim();
 		try {
-			if (!harnessToken || harnessToken === NO_AUTH_SENTINEL) {
-				throw new AIError.ConfigurationError(
-					"No Factory Droid credentials found. Run `/login factory-droid` (WorkOS device code).",
-				);
-			}
+			const harnessToken = requireHarnessToken(options?.apiKey);
 			const registry = resolveFactoryDroidPolicy(model);
 			const wire = registry?.wire ?? "openai-completions";
 			const scope = scopeToAccount(model, registry, wire, options?.oauthIdentity, harnessToken);
@@ -749,6 +793,12 @@ export const streamFactoryDroid: StreamFunction<"factory-droid-agent"> = (
 				options,
 				forwarded: {
 					apiKey: harnessToken,
+					sendCredential: scopedCredential(
+						options?.sendCredential,
+						wire,
+						token => scopeToAccount(model, registry, wire, options?.oauthIdentity, token),
+						options?.headers,
+					),
 					signal: options?.signal,
 					fetch: options?.fetch,
 					credentialId: options?.credentialId,

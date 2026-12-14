@@ -1,4 +1,5 @@
 import type { Model } from "@oh-my-pi/pi-ai";
+import { type CredentialPatch, isCredentialFailure, unboundFetch } from "@oh-my-pi/pi-utils";
 import type { ProviderFileClient, ProviderFileHandle, ProviderFileUploadRequest } from "./provider-file-types";
 import type { FetchImpl } from "./uploader-runtime";
 
@@ -74,6 +75,10 @@ function isOfficialGeminiModel(model: Model): boolean {
 	}
 }
 
+export function geminiFileCredential(credential: string): CredentialPatch {
+	return { headers: { set: { "x-goog-api-key": credential } } };
+}
+
 /**
  * Create a native Gemini Files API client for a direct Google Generative AI model.
  * Unsupported model transports return `null` without issuing a network request.
@@ -85,9 +90,13 @@ export function createGeminiProviderFileClient(
 ): ProviderFileClient | null {
 	if (!isOfficialGeminiModel(model)) return null;
 	if (credential.trim().length === 0) throw new Error("Gemini Files API credential is required");
+	// The resumable session URL authorizes the finalize POST, which carries no key, so it
+	// goes below any credential binding: a later send must not gain a key it never had.
+	const finalizeFetch = unboundFetch(fetchImpl);
 
 	return {
 		provider: "google",
+		credential: geminiFileCredential,
 		async upload(request: ProviderFileUploadRequest): Promise<ProviderFileHandle> {
 			const byteLength = request.bytes.byteLength;
 			let startResponse: Response;
@@ -105,7 +114,8 @@ export function createGeminiProviderFileClient(
 					body: JSON.stringify(request.filename ? { file: { display_name: request.filename } } : { file: {} }),
 					signal: request.signal,
 				});
-			} catch {
+			} catch (error) {
+				if (isCredentialFailure(error)) throw error;
 				throw new Error("Gemini Files API upload initialization request failed");
 			}
 			if (!startResponse.ok) {
@@ -118,7 +128,7 @@ export function createGeminiProviderFileClient(
 
 			let finalizeResponse: Response;
 			try {
-				finalizeResponse = await fetchImpl(uploadUrl, {
+				finalizeResponse = await finalizeFetch(uploadUrl, {
 					method: "POST",
 					headers: {
 						"Content-Length": String(byteLength),
@@ -163,7 +173,8 @@ export function createGeminiProviderFileClient(
 					method: "DELETE",
 					headers: { "x-goog-api-key": credential },
 				});
-			} catch {
+			} catch (error) {
+				if (isCredentialFailure(error)) throw error;
 				throw new Error("Gemini Files API delete request failed");
 			}
 			if (!response.ok) throw new Error(`Gemini Files API delete failed with HTTP ${response.status}`);

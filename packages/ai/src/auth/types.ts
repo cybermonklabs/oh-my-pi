@@ -501,6 +501,8 @@ export type AuthApiKeyOptions = {
 	 * bypassing the not-yet-expired short-circuit. Powers step (b) of the
 	 * auth-retry policy ("refresh the SAME account") so a locally-cached token
 	 * that a peer/broker rotated out from under us is replaced before retrying.
+	 * A config key the host marks rereadable is read from its source again
+	 * ({@link ConfigValueResolverOptions.refresh}).
 	 */
 	forceRefresh?: boolean;
 	/** Explicit provider-401 recovery; generic force refreshes leave this unset. */
@@ -515,6 +517,29 @@ export type AuthApiKeyOptions = {
 	/** When false, select as `sessionId` would without recording the choice as that session's sticky credential. */
 	recordAffinity?: boolean;
 };
+
+/**
+ * Hooks installed with the config-value resolver ({@link KeysApi.setResolver}). Each receives a provider's own
+ * config key (its override or fallback) and that provider, so a host can apply per-provider policy to providers
+ * that share one config value.
+ */
+export interface ConfigValueResolverOptions {
+	/** Resolve `provider`'s config key; without it the config-value resolver resolves it. */
+	resolve?: (config: string, provider: string) => Promise<string | undefined>;
+	/**
+	 * Whether `provider`'s resolution of its config key can go stale while a request holds it
+	 * (a `!command` whose output has an age limit for that provider). A key resolved from a
+	 * config key that this accepts carries `ResolvedApiKey.rereadable`.
+	 */
+	rereadable?: (config: string, provider: string) => boolean;
+	/**
+	 * Drop what the host holds of a config key that `rereadable` accepts for `provider`, so
+	 * that resolving it next reads its source again (a `!command` runs again, or the run in
+	 * flight serves it). Called before a forced resolution
+	 * ({@link AuthApiKeyOptions.forceRefresh}, the auth-retry step after a 401) of that key.
+	 */
+	refresh?: (config: string, provider: string) => void;
+}
 
 /**
  * Identity that multi-account discovery records in `Model.accountAccess` and
@@ -1048,16 +1073,19 @@ export interface KeysApi {
 	 * Install the host's async config-value resolver. Coding-agent uses this so
 	 * every stored/config credential reference shares command caching,
 	 * failure backoff, and process hardening even when AuthStorage was created
-	 * independently and later attached to a registry.
+	 * independently and later attached to a registry. `options` replaces the
+	 * hooks installed with the previous resolver.
 	 */
-	setResolver(resolver: (config: string) => Promise<string | undefined>): void;
+	setResolver(resolver: (config: string) => Promise<string | undefined>, options?: ConfigValueResolverOptions): void;
 	/**
 	 * Build an {@link ApiKeyResolver} backed by this storage, implementing the
 	 * central a/b/c auth-retry policy:
 	 *
 	 * - initial (`error: undefined`) → resolve the session credential.
-	 * - step (b) `!lastChance` → force-refresh the SAME session-sticky credential.
-	 * - step (c) `lastChance` → rotate to a sibling and re-resolve, unless quota exhaustion has no sibling.
+	 * - step (b) `!lastChance` → force-refresh the SAME session-sticky credential; a rereadable config key
+	 *   is read from its source again ({@link ConfigValueResolverOptions.refresh}).
+	 * - step (c) `lastChance` → rotate to a sibling and re-resolve, unless quota exhaustion has no sibling,
+	 *   or no sibling took over from a rereadable config key: its 401 recovery ends at step (b).
 	 *
 	 * Used by web-search providers and other consumers that hold an AuthStorage
 	 * directly (no ModelRegistry in scope).

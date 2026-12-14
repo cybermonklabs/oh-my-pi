@@ -1,5 +1,7 @@
+import { isCredentialFailure } from "@oh-my-pi/pi-utils";
 import type { FetchImpl, ModelSpec } from "../types";
 import { discoveryFetch, isRecord } from "../utils";
+import { bearerCredential, bindDiscoveryCredential, type DiscoveryKeySource } from "./key-source";
 
 /** Public TypeSafe API root shared by discovery and judgment requests. */
 export const TYPESAFE_DEFAULT_BASE_URL = "https://api.typesafe.ai";
@@ -12,7 +14,7 @@ export interface TypeSafeModelCard {
 }
 
 /** Credentials and transport overrides for TypeSafe account model discovery. */
-export interface FetchTypeSafeModelsOptions {
+export interface FetchTypeSafeModelsOptions extends DiscoveryKeySource {
 	apiKey: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -73,9 +75,10 @@ export async function fetchTypeSafeModels(
 	const baseUrl = normalizeBaseUrl(options.baseUrl ?? TYPESAFE_DEFAULT_BASE_URL);
 	if (baseUrl === null) return null;
 
+	const send = bindDiscoveryCredential(discoveryFetch(options.fetch), options, options.apiKey, bearerCredential);
 	let response: Response;
 	try {
-		response = await discoveryFetch(options.fetch)(`${baseUrl}/v1/models`, {
+		response = await send(`${baseUrl}/v1/models`, {
 			method: "GET",
 			headers: {
 				Accept: "application/json",
@@ -83,7 +86,8 @@ export async function fetchTypeSafeModels(
 			},
 			signal: options.signal,
 		});
-	} catch {
+	} catch (error) {
+		if (isCredentialFailure(error)) throw error;
 		return null;
 	}
 	if (!response.ok) return null;

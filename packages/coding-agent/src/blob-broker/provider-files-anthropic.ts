@@ -1,6 +1,7 @@
 import type { Model } from "@oh-my-pi/pi-ai";
 import { resolveAnthropicApiVersion } from "@oh-my-pi/pi-catalog/compat/anthropic";
 import { isAnthropicOAuthToken } from "@oh-my-pi/pi-catalog/utils";
+import type { CredentialPatch } from "@oh-my-pi/pi-utils";
 import type { ProviderFileClient, ProviderFileHandle, ProviderFileUploadRequest } from "./provider-file-types";
 import type { FetchImpl } from "./uploader-runtime";
 
@@ -34,6 +35,11 @@ function isOfficialAnthropicBaseUrl(baseUrl: string): boolean {
 
 function authHeaders(credential: string): Readonly<Record<string, string>> {
 	return isAnthropicOAuthToken(credential) ? { Authorization: `Bearer ${credential}` } : { "x-api-key": credential };
+}
+
+/** The Anthropic Files API's credential fields from a raw key: an OAuth bearer, else `x-api-key`. */
+export function anthropicFileCredential(credential: string): CredentialPatch {
+	return { headers: { set: authHeaders(credential) } };
 }
 
 function requestHeaders(credential: string): Readonly<Record<string, string>> {
@@ -106,6 +112,7 @@ export function createAnthropicFileClient(
 
 	return {
 		provider: "anthropic",
+		credential: anthropicFileCredential,
 		async upload(request: ProviderFileUploadRequest): Promise<ProviderFileHandle> {
 			const headers = requestHeaders(credential);
 			const form = new FormData();

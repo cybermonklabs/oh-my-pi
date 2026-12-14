@@ -1,4 +1,5 @@
 import { isUnexpectedSocketCloseMessage } from "@oh-my-pi/pi-utils/fetch-retry";
+import { isCredentialFailure } from "@oh-my-pi/pi-utils/send-credential";
 import type { Api, AssistantMessage, Usage } from "../types";
 import { AwsCredentialsError } from "./aws";
 import {
@@ -51,6 +52,13 @@ export const Flag = {
 	 * status value, so no raw status id can set it.
 	 */
 	CacheControlUnsupported: 0x0000_0800,
+	/**
+	 * Preparing the call's credential from a key it resolved for a send failed
+	 * (`markCredentialFailure` in pi-utils). No provider-layer retry resends
+	 * such a failure; session-level recovery decides by the other kinds.
+	 * Another raw-status-lane bit: 0x400 is 1024, above every status value.
+	 */
+	CredentialPreparation: 0x0000_0400,
 	/** HTTP 413 byte/media rejection — token compaction cannot shrink bytes or media budgets (#9235). */
 	PayloadRejected: 0x8000_0000,
 } as const;
@@ -77,6 +85,7 @@ const KIND_MASK =
 	Flag.Grammar |
 	Flag.FastModeUnsupported |
 	Flag.CacheControlUnsupported |
+	Flag.CredentialPreparation |
 	Flag.OAuthExpiry;
 
 const RETRIABLE_KINDS =
@@ -762,7 +771,7 @@ function classifyText(
 }
 
 export function classify(error: unknown, api?: Api): number {
-	let kinds = 0;
+	let kinds = isCredentialFailure(error) ? Flag.CredentialPreparation : 0;
 	const seen = new Set<object>();
 	const causeTokenEvidence = hasCauseTokenContextOverflowEvidence(error);
 	let link: unknown = error;

@@ -1,13 +1,15 @@
 import { resolveVertexEndpointHost } from "@oh-my-pi/pi-catalog/hosts";
-import { $env } from "@oh-my-pi/pi-utils";
+import { $env, unboundFetch } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import type { Context, Model, StreamFunction } from "../types";
 import type { AssistantMessageEventStream } from "../utils/event-stream";
+import { bindCallCredential } from "../utils/transport-fetch";
 import { getVertexAccessToken } from "./google-auth";
 import {
 	buildGoogleGenerateContentParams,
 	type GoogleGenAIRequestPlan,
 	type GoogleSharedStreamOptions,
+	googleApiKeyCredential,
 	streamGoogleGenAI,
 } from "./google-shared";
 
@@ -80,21 +82,19 @@ export const streamGoogleVertex: StreamFunction<"google-vertex"> = (
 						...baseHeaders,
 						"x-goog-api-key": apiKey,
 					},
-					fetch: options?.fetch,
+					fetch:
+						options?.fetch && bindCallCredential(options.fetch, options.sendCredential, googleApiKeyCredential),
 				};
 			}
 
 			const project = resolveProject(options);
 			const location = resolveLocation(options);
-			const accessToken = await getVertexAccessToken({ signal: options?.signal, fetch: options?.fetch });
+			// ADC sends a Google access token, which no key source owns.
+			const fetch = options?.fetch && unboundFetch(options.fetch);
+			const accessToken = await getVertexAccessToken({ signal: options?.signal, fetch });
 			const host = resolveVertexEndpointHost(location);
 			const url = `https://${host}/${API_VERSION}/projects/${project}/locations/${location}/publishers/google/models/${model.id}:streamGenerateContent?alt=sse`;
-			return {
-				params,
-				url,
-				headers: { ...baseHeaders, Authorization: `Bearer ${accessToken}` },
-				fetch: options?.fetch,
-			};
+			return { params, url, headers: { ...baseHeaders, Authorization: `Bearer ${accessToken}` }, fetch };
 		},
 	});
 };

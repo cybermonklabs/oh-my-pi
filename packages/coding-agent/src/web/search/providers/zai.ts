@@ -5,7 +5,8 @@
  * the unified SearchResponse shape used by the web search tool.
  */
 import { type ApiKey, type AuthStorage, type FetchImpl, getEnvApiKey, withAuth } from "@oh-my-pi/pi-ai";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import type { ApiKeyReread } from "@oh-my-pi/pi-ai/utils/call-key";
+import { bindSendCredential, createSendCredentialSource, isRecord, preparedFetch } from "@oh-my-pi/pi-utils";
 import type { SearchResponse, SearchSource } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
 import { formatQuery, parseSearchQuery, type QuerySyntax } from "../query";
@@ -281,9 +282,13 @@ async function callZaiTool(
 	return toolCall.parsed;
 }
 
-async function callZaiSearch(apiKey: string, params: ZaiSearchParams): Promise<unknown> {
+async function callZaiSearch(apiKey: string, params: ZaiSearchParams, rereadApiKey?: ApiKeyReread): Promise<unknown> {
 	const count = params.num_results ?? DEFAULT_NUM_RESULTS;
-	const fetchImpl = params.fetch ?? fetch;
+	const fetchImpl = bindSendCredential(
+		preparedFetch(params.fetch ?? fetch),
+		createSendCredentialSource({ admitted: apiKey, reread: rereadApiKey, signal: params.signal }),
+		key => ({ headers: { set: { Authorization: `Bearer ${key}` } } }),
+	);
 	const attempts: Record<string, unknown>[] = [
 		{ query: params.query, count },
 		{ search_query: params.query, count },
@@ -415,7 +420,7 @@ export async function searchZai(params: ZaiSearchParams): Promise<SearchResponse
 		sessionId: params.sessionId,
 	});
 
-	const rawResult = await withAuth(keyOrResolver, key => callZaiSearch(key, params), {
+	const rawResult = await withAuth(keyOrResolver, (key, rereadApiKey) => callZaiSearch(key, params, rereadApiKey), {
 		signal: params.signal,
 		missingKeyMessage: "Z.AI credentials not found. Set ZAI_API_KEY or login with 'omp /login zai'.",
 	});

@@ -6,6 +6,7 @@ import type { ResolvedOpenAICompat } from "@oh-my-pi/pi-catalog/types";
 import { clinePassClientHeaders } from "@oh-my-pi/pi-catalog/wire/cline-pass";
 import {
 	$env,
+	isCredentialFailure,
 	logger,
 	parseStreamingJson,
 	parseStreamingJsonThrottled,
@@ -50,6 +51,7 @@ import {
 import { OpenAIHttpError, postOpenAIStream } from "../utils/openai-http";
 import { notifyProviderResponse } from "../utils/provider-response";
 import { wrapFetchForRequestCompression } from "../utils/request-compression";
+import { bindCallCredential } from "../utils/transport-fetch";
 import {
 	adaptSchemaForStrict,
 	findStrictToolSchemaViolation,
@@ -892,6 +894,19 @@ const streamOpenAICompletionsOnce = (
 			const requestTimeoutMs =
 				firstEventTimeoutMs !== undefined && firstEventTimeoutMs > 0 ? firstEventTimeoutMs : undefined;
 			const promptCacheSessionId = getOpenAIPromptCacheKey(options);
+			const requestSetup = (key: string) =>
+				createRequestSetup(
+					model,
+					context,
+					key,
+					options?.headers,
+					options?.initiatorOverride,
+					promptCacheSessionId,
+					options?.sessionId,
+					// The family affinity key rides only an explicit prompt-cache
+					// identity; the sessionId-derived cache-id fallback never does.
+					options?.promptCacheKey ? promptCacheSessionId : undefined,
+				);
 			const {
 				copilotPremiumRequests,
 				baseUrl,
@@ -900,19 +915,13 @@ const streamOpenAICompletionsOnce = (
 				requestHeaders,
 				copilotCacheKey,
 				copilotCacheSnapshot,
-			} = createRequestSetup(
-				model,
-				context,
-				apiKey,
-				options?.headers,
-				options?.initiatorOverride,
-				promptCacheSessionId,
-				options?.sessionId,
-				// The family affinity key rides only an explicit prompt-cache
-				// identity; the sessionId-derived cache-id fallback never does.
-				options?.promptCacheKey ? promptCacheSessionId : undefined,
-			);
+			} = requestSetup(apiKey);
 			const premiumRequestsTotal = copilotPremiumRequests;
+			const sendFetch = bindCallCredential(
+				options?.fetch ?? fetch,
+				options?.sendCredential,
+				key => requestSetup(key).credential,
+			);
 			let appliedStrictTools = false;
 			const requestReasoningEffortFallbacks = new Map<string, OpenAIReasoningEffortFallback>();
 			const attemptedReasoningEffortFallbacks = new Set<string>();
@@ -980,7 +989,7 @@ const streamOpenAICompletionsOnce = (
 						signal: requestSignal,
 						maxAttempts: options?.maxHttpAttempts,
 						fetch: wrapFetchForCopilotFallback(
-							wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
+							wrapFetchForRequestCompression(sendFetch, model),
 							model.provider === "github-copilot",
 							resolveCopilotRequestIdentity(options?.headers),
 							copilotCacheKey,
@@ -1015,6 +1024,7 @@ const streamOpenAICompletionsOnce = (
 			try {
 				openaiStream = await createCompletionsStream();
 			} catch (error) {
+				if (isCredentialFailure(error)) throw error;
 				const capturedErrorResponse = error instanceof OpenAIHttpError ? error.captured : undefined;
 				// A caller disable with a retained effort preference is still an
 				// explicit disable: without this, a fieldless rejection of the

@@ -3,10 +3,12 @@ import { getHeadersFromError, getShouldRetryFromHeaders } from "../utils/retry-a
 import {
 	ALIYUN_MM_GATEWAY_PATTERN,
 	CODEX_HTTP_BODY_READ_ERROR_PATTERN,
+	classify,
+	Flag,
+	is,
 	isRetryableStreamEnvelopeError,
 	isTransientStreamDropError,
 	isTransientStreamParseError,
-	isUsageLimit,
 	status,
 	TRANSIENT_TRANSPORT_PATTERN,
 } from "./flags";
@@ -46,10 +48,15 @@ function isTransientTransportMessage(message: string): boolean {
  * A captured `x-should-retry` response header overrides the status and text
  * heuristics below: a server or gateway that already retried and answered
  * `false` must not be replayed by provider retry loops.
+ *
+ * A failure to prepare the call's credential ({@link Flag.CredentialPreparation})
+ * is never retried here, whatever its status or text: the next send needs the
+ * same credential.
  */
 export function isProviderRetryableError(error: unknown): boolean {
 	if (!(error instanceof Error)) return false;
-	if (isUsageLimit(error)) return false;
+	const id = classify(error);
+	if (is(id, Flag.CredentialPreparation) || is(id, Flag.UsageLimit)) return false;
 	const verdict = getShouldRetryFromHeaders(getHeadersFromError(error));
 	if (verdict !== undefined) return verdict;
 	const httpStatus = status(error);

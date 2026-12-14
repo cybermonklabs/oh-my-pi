@@ -15,7 +15,14 @@
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { mapEffortToAnthropicAdaptiveEffort, requireSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
-import { $flag, fetchWithRetry, logger, parseStreamingJsonThrottled, USER_AGENT } from "@oh-my-pi/pi-utils";
+import {
+	$flag,
+	fetchWithRetry,
+	logger,
+	parseStreamingJsonThrottled,
+	USER_AGENT,
+	unboundFetch,
+} from "@oh-my-pi/pi-utils";
 import { renderDemotedThinking } from "../dialect/demotion";
 import * as AIError from "../error";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
@@ -48,6 +55,7 @@ import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
 import { armPreResponseTimeout, getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/idle-iterator";
 import { toolWireSchema } from "../utils/schema/wire";
+import { bindCallCredential } from "../utils/transport-fetch";
 import { invalidateAwsCredentialCache, resolveAwsCredentials } from "./aws-credentials";
 import { decodeEventStream } from "./aws-eventstream";
 import { signRequest } from "./aws-sigv4";
@@ -164,6 +172,21 @@ export interface BedrockOptions extends StreamOptions {
 
 function resolveBearerToken(options: BedrockOptions): string | undefined {
 	return resolveAwsBearerToken(options.apiKey, options.bearerToken);
+}
+
+/**
+ * `options` whose fetch carries the call's credential for a bearer key: only
+ * `Authorization` comes from the key. SigV4 signs with AWS-chain credentials no
+ * key source owns, so a SigV4 call sends below every binding.
+ */
+function withBedrockSendCredential(options: BedrockOptions): BedrockOptions {
+	if (!options.fetch) return options;
+	const fetch = resolveBearerToken(options)
+		? bindCallCredential(options.fetch, options.sendCredential, key => ({
+				headers: { set: { Authorization: `Bearer ${resolveAwsBearerToken(key, options.bearerToken)}` } },
+			}))
+		: unboundFetch(options.fetch);
+	return { ...options, fetch };
 }
 
 /**
@@ -755,8 +778,9 @@ function createBedrockAnthropicCompactionClient(
 export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 	model: Model<"bedrock-converse-stream">,
 	context: Context,
-	options: BedrockOptions,
+	callOptions: BedrockOptions,
 ): AssistantMessageEventStream => {
+	const options = withBedrockSendCredential(callOptions);
 	if (options.anthropicCompaction !== undefined && supportsBedrockConverseCompaction(model)) {
 		let requestLocation: { region: string; base: URL } | undefined;
 		const getRequestLocation = (): { region: string; base: URL } => {

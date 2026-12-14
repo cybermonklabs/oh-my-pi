@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `resolve`, `rereadable` and `refresh` options of `KeysApi.setResolver` and `ResolvedApiKey.rereadable`: a key from a config value that `rereadable` accepts is read again after a 401 (a second 401 goes back to the caller) and before each later send of the same request, and a failure to read it or to build the request's credential from it is not retried and carries `Flag.CredentialPreparation`.
+
 ## [18.18.4] - 2026-11-09
 
 ### Added

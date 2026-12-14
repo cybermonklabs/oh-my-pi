@@ -9,8 +9,9 @@ import { fetchGeminiCliQuotaModels } from "../discovery/gemini-cli";
 import type { ModelManagerOptions } from "../model-manager";
 import type { FetchImpl, ModelSpec } from "../types";
 import { unionAccountCatalogs } from "./account-access";
+import { type DiscoveryKeySource, discoverySendCredential } from "../discovery/key-source";
 
-export interface GoogleModelManagerConfig {
+export interface GoogleModelManagerConfig extends DiscoveryKeySource {
 	apiKey?: string;
 	fetch?: FetchImpl;
 }
@@ -24,7 +25,7 @@ export interface GoogleVertexModelManagerConfig {
 }
 
 /** One Antigravity OAuth account whose `fetchAvailableModels` roster discovery reads. */
-export interface GoogleAntigravityAccount {
+export interface GoogleAntigravityAccount extends DiscoveryKeySource {
 	/** OAuth access token used for `Authorization: Bearer ...`. */
 	accessToken: string;
 	/**
@@ -54,7 +55,7 @@ export interface GoogleAntigravityModelManagerConfig {
 	fetch?: FetchImpl;
 }
 
-export interface GoogleGeminiCliModelManagerConfig {
+export interface GoogleGeminiCliModelManagerConfig extends DiscoveryKeySource {
 	oauthToken?: string;
 	/** GCP project id required by Workspace/Standard credentials for quota discovery. */
 	projectId?: string;
@@ -84,7 +85,14 @@ export function googleModelManagerOptions(
 		providerId: "google",
 		dropCachedModelIdsOnStaticMismatch: GEMINI_FLASH_CACHE_MIGRATION_MODEL_IDS,
 		...(apiKey
-			? { fetchDynamicModels: () => fetchGeminiModels({ apiKey, fetch: toDiscoveryFetch(config?.fetch) }) }
+			? {
+					fetchDynamicModels: () =>
+						fetchGeminiModels({
+							apiKey,
+							sendCredential: discoverySendCredential(config, apiKey),
+							fetch: toDiscoveryFetch(config?.fetch),
+						}),
+				}
 			: undefined),
 	};
 }
@@ -114,6 +122,7 @@ export function googleAntigravityModelManagerOptions(
 								accountKey: account.accountKey,
 								result: await fetchAntigravityDiscoveryModels({
 									token: account.accessToken,
+									sendCredential: discoverySendCredential(account, account.accessToken),
 									endpoint: config?.endpoint,
 									projectId: account.projectId,
 									fetcher,
@@ -178,6 +187,7 @@ export function googleGeminiCliModelManagerOptions(
 						}
 						const result = await fetchAntigravityDiscoveryModels({
 							token,
+							sendCredential: discoverySendCredential(config, token),
 							projectId: config?.projectId,
 							fetcher,
 							collapseTable,
@@ -187,7 +197,13 @@ export function googleGeminiCliModelManagerOptions(
 						// Standard returns HTTP 403). Fall back to the account's own
 						// retrieveUserQuota list on Cloud Code Assist.
 						if (result === null || result.rejectedStatus !== undefined) {
-							return fetchGeminiCliQuotaModels({ token, projectId: config?.projectId, endpoint, fetcher });
+							return fetchGeminiCliQuotaModels({
+								token,
+								sendCredential: discoverySendCredential(config, token),
+								projectId: config?.projectId,
+								endpoint,
+								fetcher,
+							});
 						}
 						return result.models
 							.filter(m => classifyModel("google-gemini-cli", m.id, { lenient: true }).class === "gemini")

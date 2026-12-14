@@ -1,5 +1,10 @@
 import { describe, expect, it } from "bun:test";
 import { extractRetryHint, fetchWithRetry, isUnexpectedSocketCloseMessage } from "@oh-my-pi/pi-utils/fetch-retry";
+import {
+	bindSendCredential,
+	createSendCredentialSource,
+	isCredentialFailure,
+} from "@oh-my-pi/pi-utils/send-credential";
 
 /** Await a rejection and narrow it to `Error` without asserting a shape. */
 async function rejectionOf(promise: Promise<unknown>): Promise<Error> {
@@ -162,6 +167,51 @@ describe("fetchWithRetry", () => {
 		);
 
 		expect(error.message).toBe("Network error: getaddrinfo ENOTFOUND api.openai.com");
+	});
+
+	it("rethrows a credential preparation failure unchanged after one attempt, and retries a network rejection as before", async () => {
+		const failure = new Error("timeout reading the key: vault unreachable");
+		let keyReads = 0;
+		const source = createSendCredentialSource({
+			admitted: ["key", 1].join("-"),
+			reread: async () => {
+				keyReads++;
+				throw failure;
+			},
+		});
+		let rawSends = 0;
+		const bound = bindSendCredential(
+			async () => {
+				rawSends++;
+				return new Response("ok");
+			},
+			source,
+			apiKey => ({ headers: { set: { "X-Api-Key": apiKey } } }),
+		);
+		// The call's first send takes the claim, so each attempt below resolves the key again.
+		await bound("https://example.invalid/first", { method: "POST" });
+
+		const marked = await rejectionOf(
+			fetchWithRetry("https://example.invalid/later", { fetch: bound, maxAttempts: 3, defaultDelayMs: 0 }),
+		);
+
+		expect(marked).toBe(failure);
+		expect(isCredentialFailure(marked)).toBe(true);
+		expect(rawSends).toBe(1);
+		// One attempt: a second would prepare the key again.
+		expect(keyReads).toBe(1);
+
+		let attempts = 0;
+		const response = await fetchWithRetry("https://example.invalid/network", {
+			fetch: async () => {
+				if (++attempts === 1) throw new TypeError("fetch failed");
+				return new Response("ok");
+			},
+			maxAttempts: 3,
+			defaultDelayMs: 0,
+		});
+		expect(response.status).toBe(200);
+		expect(attempts).toBe(2);
 	});
 });
 

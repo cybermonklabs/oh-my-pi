@@ -19,13 +19,21 @@ export const bedrockMantleTransport: ProviderTransport = {
 			return { ...config, apiKey: undefined, authenticated: false };
 		}
 		const region = resolveAwsRegion();
+		const reread = config.rereadApiKey;
+		const authenticatedFetch = createBedrockMantleAuthenticatedFetch({
+			fetch: config.fetch,
+			providerOptions: { bearerToken, region },
+		});
 		return {
 			authenticated: true,
 			baseUrl: `https://bedrock-mantle.${encodeURIComponent(region)}.api.aws/openai/v1`,
-			fetch: createBedrockMantleAuthenticatedFetch({
-				fetch: config.fetch,
-				providerOptions: { bearerToken, region },
-			}),
+			fetch: reread
+				? async (input, init) =>
+						createBedrockMantleAuthenticatedFetch({
+							fetch: config.fetch,
+							providerOptions: { bearerToken: resolveAwsBearerToken(await reread()), region },
+						})(input, init)
+				: authenticatedFetch,
 		};
 	},
 };

@@ -12,6 +12,7 @@
  * table.
  */
 
+import type { CredentialPatch } from "@oh-my-pi/pi-utils";
 import type { Api, FetchImpl, Model, SimpleStreamOptions, StreamOptions } from "../types";
 import type { OAuthController, OAuthCredentials } from "./oauth/types";
 
@@ -28,6 +29,12 @@ export const AUTHENTICATED_SENTINEL = "<authenticated>";
 export interface PreparedProviderRequest {
 	readonly model: Model<Api>;
 	readonly options: StreamOptions;
+	/**
+	 * The credential fields this preparation derived from `options.apiKey`, by
+	 * name: a later send of the call rebuilds them from its new key. The key it
+	 * derived for the provider is `options.apiKey`.
+	 */
+	readonly credential?: CredentialPatch;
 }
 
 export type ProviderRequestPreparer = (model: Model<Api>, options: StreamOptions) => PreparedProviderRequest;
@@ -36,6 +43,7 @@ export type ProviderSimpleOptionsMapper = (options: SimpleStreamOptions) => Read
 
 export interface ProviderModelDiscoveryConfig {
 	readonly apiKey?: string;
+	readonly rereadApiKey?: () => Promise<string>;
 	readonly baseUrl?: string;
 	readonly fetch?: FetchImpl;
 	readonly authenticated?: boolean;

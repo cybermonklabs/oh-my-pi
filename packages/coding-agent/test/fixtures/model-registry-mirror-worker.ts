@@ -1,7 +1,9 @@
+import { spyOn } from "bun:test";
 import { type MessagePort, parentPort } from "node:worker_threads";
 import { Type } from "@oh-my-pi/omptype/typebox";
 import { type AgentTool, normalizeTools } from "@oh-my-pi/pi-agent-core";
 import { type Api, type Context, type Model, streamSimple } from "@oh-my-pi/pi-ai";
+import * as requestDebug from "@oh-my-pi/pi-ai/utils/request-debug";
 import type { ModelRegistry } from "../../src/config/model-registry";
 import type { WorkerThreadLink } from "../../src/thread/protocol";
 import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
@@ -18,6 +20,12 @@ export interface StreamRecord {
 	fetched: FetchSeen[];
 }
 
+/** What this thread's own fetch saw of one request a stream sent. */
+export interface SentRequest {
+	path: string;
+	authorization: string | null;
+}
+
 /** Worker-side reads and calls on a decoded registry mirror; each crosses to main as an async function. */
 export interface MirrorProbe {
 	/** JSON of the mirror's models of `provider` (functions dropped), in `getAll("all")` order. */
@@ -26,6 +34,11 @@ export interface MirrorProbe {
 	find(registry: ModelRegistry, provider: string, id: string): Promise<string | undefined>;
 	available(registry: ModelRegistry, provider: string, id: string): Promise<boolean>;
 	apiKey(registry: ModelRegistry, provider: string): Promise<string | undefined>;
+	/** The mirror's key resolution for `provider`: the key, and whether a later send of its call may read it again. */
+	keyResolution(
+		registry: ModelRegistry,
+		provider: string,
+	): Promise<{ apiKey: string; rereadable: boolean } | undefined>;
 	/** `hasConfiguredAuth` of `provider/id` on the mirror: the pre-flight every model switch runs. */
 	hasConfiguredAuth(registry: ModelRegistry, provider: string, id: string): Promise<boolean>;
 	/**
@@ -39,6 +52,18 @@ export interface MirrorProbe {
 		abortAfterDeltas?: number,
 		withFetch?: boolean,
 	): Promise<StreamRecord>;
+	/**
+	 * Stream `provider/id` with the registry's key resolver, so the call can read its key again, and with
+	 * this thread's fetch as the `fetch` override; returns the stream's record and each request that fetch got.
+	 * With `holdPrepared`, the transport holds that many requests after their preparation until all of them
+	 * are prepared (see {@link holdPreparedRequests}).
+	 */
+	streamWithKeyResolver(
+		registry: ModelRegistry,
+		provider: string,
+		id: string,
+		holdPrepared?: number,
+	): Promise<{ record: StreamRecord; sent: SentRequest[] }>;
 	/**
 	 * Stream `provider/id` with one tool in the context, built as the agent loop builds it
 	 * from a session tool whose own fields hold class instances (see {@link SessionBoundTool}).
@@ -102,6 +127,38 @@ async function recordStream(
 
 const USER_HI: Context["messages"] = [{ role: "user", content: "hi", timestamp: 0 }];
 
+const discardedDump: requestDebug.RequestDebugSession = {
+	id: 0,
+	requestPath: "",
+	responsePath: "",
+	openResponseLog: async () => ({ write: () => {}, close: async () => {} }),
+	wrapResponse: async response => response,
+};
+
+/**
+ * Hold the first `count` requests this thread's transport prepares until all of them are prepared, so each
+ * is prepared as built before any reaches its send step. The hold is the transport's own wait between its
+ * list run and its send step, the request debug snapshot; the dumps are discarded, not written. Returns
+ * the restore.
+ */
+function holdPreparedRequests(count: number): () => void {
+	const snapshot = requestDebug.snapshotFetchRequest;
+	const allPrepared = Promise.withResolvers<void>();
+	let prepared = 0;
+	const spies = [
+		spyOn(requestDebug, "isRequestDebugEnabled").mockReturnValue(true),
+		spyOn(requestDebug, "snapshotFetchRequest").mockImplementation(async (input, init) => {
+			if (++prepared === count) allPrepared.resolve();
+			await allPrepared.promise;
+			return snapshot(input, init);
+		}),
+		spyOn(requestDebug, "createRequestDebugSession").mockResolvedValue(discardedDump),
+	];
+	return () => {
+		for (const spy of spies) spy.mockRestore();
+	};
+}
+
 const probe: MirrorProbe = {
 	providerModels: async (registry, provider) =>
 		JSON.stringify(registry.getAll("all").filter(model => model.provider === provider)),
@@ -112,6 +169,10 @@ const probe: MirrorProbe = {
 	available: async (registry, provider, id) =>
 		registry.getAvailable("all").some(model => model.provider === provider && model.id === id),
 	apiKey: (registry, provider) => registry.getApiKeyForProvider(provider),
+	keyResolution: async (registry, provider) => {
+		const resolved = await registry.getApiKeyWithCredentialForProvider(provider);
+		return resolved && { apiKey: resolved.apiKey, rereadable: resolved.rereadable === true };
+	},
 	hasConfiguredAuth: async (registry, provider, id) => {
 		const model = registry.find(provider, id);
 		if (!model) throw new Error(`mirror has no ${provider}/${id}`);
@@ -127,6 +188,37 @@ const probe: MirrorProbe = {
 		if (!model) throw new Error(`mirror has no ${provider}/${id}`);
 		const tool = new SessionBoundTool(new ProbeSession());
 		return recordStream(model, { messages: USER_HI, tools: normalizeTools([tool], { injectIntent: false }) });
+	},
+	streamWithKeyResolver: async (registry, provider, id, holdPrepared) => {
+		const model = registry.find(provider, id);
+		if (!model) throw new Error(`mirror has no ${provider}/${id}`);
+		const sent: SentRequest[] = [];
+		const restore = holdPrepared === undefined ? undefined : holdPreparedRequests(holdPrepared);
+		try {
+			const stream = streamSimple(
+				model,
+				{ messages: USER_HI },
+				{
+					apiKey: registry.resolver(model),
+					fetch: async (input, init) => {
+						const url = input instanceof Request ? input.url : String(input);
+						sent.push({
+							path: new URL(url).pathname,
+							authorization: new Headers(init?.headers).get("authorization"),
+						});
+						return new Response("answered");
+					},
+				},
+			);
+			const result = await stream.result();
+			const text = result.content.map(part => (part.type === "text" ? part.text : "")).join("");
+			return {
+				record: { events: [], stopReason: result.stopReason, text, errorMessage: result.errorMessage, fetched: [] },
+				sent,
+			};
+		} finally {
+			restore?.();
+		}
 	},
 	resolveHeaders: async (registry, provider, id) => {
 		const model = registry.find(provider, id);
