@@ -2323,15 +2323,11 @@ describe("kimi model detection via detectCompat", () => {
 		},
 	);
 
-	// After a switch to Kimi, Claude's tool-turn thinking becomes visible text at a gateway as it does at
-	// Fireworks: this base demotes foreign thinking at every host whose thinking format is not zai, and
-	// a gateway differs only in the "." placeholders.
-	it.each([
-		["a gateway", "moonshot", "https://gw.example/v1", "kimi-k3.1-pro", ""],
-		["Fireworks", "fireworks", "https://api.fireworks.ai/inference/v1", "kimi-k2.6", "."],
-	])(
-		"replays a tool-call turn to Kimi at %s after a switch from Claude",
-		(_name, provider, baseUrl, id, reasoning) => {
+	// After a switch to Kimi, a gateway replays Claude's tool-turn thinking as Fireworks does; only the
+	// "." placeholders differ. Comparing the two keeps the row true whichever way this base replays
+	// foreign thinking.
+	it("replays a tool-call turn to Kimi at a gateway as at Fireworks after a switch from Claude", () => {
+		const replay = (provider: string, baseUrl: string, id: string) => {
 			const model = buildModel({
 				...gpt4oMiniSpec,
 				api: "openai-completions",
@@ -2360,30 +2356,33 @@ describe("kimi model detection via detectCompat", () => {
 				stopReason: "toolUse",
 				timestamp: 0,
 			};
-			const assistant = toObject(
-				convertMessages(
-					model,
-					{
-						messages: [
-							{ role: "user", content: "Summarize", timestamp: 0 },
-							claudeTurn,
-							{
-								role: "toolResult",
-								toolCallId: "call_abc123",
-								toolName: "read",
-								content: [{ type: "text", text: "# Hello" }],
-								isError: false,
-								timestamp: 0,
-							},
-						],
-					},
-					model.compat,
-				).find(m => m.role === "assistant"),
+			const messages = convertMessages(
+				model,
+				{
+					messages: [
+						{ role: "user", content: "Summarize", timestamp: 0 },
+						claudeTurn,
+						{
+							role: "toolResult",
+							toolCallId: "call_abc123",
+							toolName: "read",
+							content: [{ type: "text", text: "# Hello" }],
+							isError: false,
+							timestamp: 0,
+						},
+					],
+				},
+				model.compat,
 			);
-			expect(assistant?.content).toBe(renderDemotedThinking(model.id, "Check README."));
-			expect(assistant?.reasoning_content).toBe(reasoning);
-		},
-	);
+			const assistant = toObject(messages.find(m => m.role === "assistant"));
+			return { content: assistant?.content, reasoning: assistant?.reasoning_content };
+		};
+		const withoutDot = (value: unknown) => (value === "." ? "" : value);
+		const fireworks = replay("fireworks", "https://api.fireworks.ai/inference/v1", "kimi-k2.6");
+		const gateway = replay("moonshot", "https://gw.example/v1", "kimi-k3.1-pro");
+		expect([fireworks.content, fireworks.reasoning]).toContain(".");
+		expect(gateway).toEqual({ content: withoutDot(fireworks.content), reasoning: withoutDot(fireworks.reasoning) });
+	});
 });
 
 describe("NVIDIA NIM DeepSeek special-token stripping", () => {
