@@ -7,6 +7,8 @@
 
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { gracefulKillTreeOnce } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
 
 /** The live (not zombie) processes of process group `pgid` and their command names. */
@@ -43,15 +45,25 @@ describe.skipIf(process.platform !== "linux")("gracefulKillTreeOnce", () => {
 		// A stand-in for a hung browser in a group of its own: a helper that, on
 		// TERM, starts a `sleep` and exits, so the sleep outlives it under init,
 		// out of the tree any walk from the root can read.
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-browser-kill-ready-"));
+		const readyFile = path.join(dir, "ready");
 		const browser = Bun.spawn(
-			["sh", "-c", "sh -c 'trap \"sleep 1000 & exit\" TERM; while :; do sleep 0.05; done' & wait"],
+			[
+				"sh",
+				"-c",
+				`sh -c 'trap "sleep 1000 & exit" TERM; : > "$1"; while :; do sleep 0.05; done' sh "$1" & wait`,
+				"sh",
+				readyFile,
+			],
 			{ detached: true, stdin: "ignore", stdout: "ignore", stderr: "ignore" },
 		);
 		const pgid = browser.pid;
 		try {
-			// The helper has set its trap once it runs its first `sleep 0.05`.
-			const ready = await waitFor(() => groupMembers(pgid).some(member => member.comm === "sleep"), 10_000);
+			// The helper writes this only after it has installed its TERM trap.
+			const ready = await waitFor(() => fs.existsSync(readyFile), 10_000);
 			expect(ready).toBe(true);
+			// The leader waits until the kill; if /proc cannot see it, the empty-group check would pass blindly.
+			expect(groupMembers(pgid).some(member => member.pid === pgid)).toBe(true);
 
 			await gracefulKillTreeOnce(browser.pid, 500);
 
@@ -61,6 +73,7 @@ describe.skipIf(process.platform !== "linux")("gracefulKillTreeOnce", () => {
 			try {
 				process.kill(-pgid, "SIGKILL");
 			} catch {}
+			fs.rmSync(dir, { recursive: true, force: true });
 		}
 	});
 });
