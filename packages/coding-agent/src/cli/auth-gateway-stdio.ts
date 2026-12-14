@@ -65,6 +65,8 @@ export function createSelectorRouter(
 	// Candidates are routed by their exact `provider/id[@upstream]`, so the
 	// router only ever resolves a model this process picked for the request.
 	const routed = new Map<string, Model<Api>>();
+	/** Whether a candidate's credentials resolved, by `provider/id[@upstream]`; read once per process. */
+	const keyed = new Map<string, boolean>();
 	const router = createAuthGatewayRouter({
 		storage,
 		resolveModel: id => routed.get(id),
@@ -88,9 +90,11 @@ export function createSelectorRouter(
 		// A streamed reply's status is 200 before the provider answers, so this
 		// walk can only move on from a request that is not streamed, and only
 		// those ask the provider to hand a rate limit back after one request.
-		// `/v1/pi/stream` always streams; the wire formats stream only when the
-		// body says so.
-		const walkable = body.stream !== true && !new URL(req.url).pathname.endsWith("/v1/pi/stream");
+		// `/v1/pi/stream` streams unless the body says `stream: false`; the wire
+		// formats stream only when it says `stream: true`.
+		const walkable = new URL(req.url).pathname.endsWith("/v1/pi/stream")
+			? body.stream === false
+			: body.stream !== true;
 		for (const [index, model] of candidates.entries()) {
 			const key = formatModelStringWithRouting(model);
 			routed.set(key, model);
@@ -101,8 +105,13 @@ export function createSelectorRouter(
 			});
 			// A later candidate is a route only once its credentials resolve: a
 			// keyless one answers 401, which would replace a rate limit the
-			// provider's own retries could still have ridden out.
-			const nextCandidateUsable = walkable && (await hasUsableGatewayCandidate(registry, candidates, index + 1));
+			// provider's own retries could still have ridden out. Each candidate's
+			// answer is kept for this process, so a cold `!command` key runs once
+			// rather than before every request.
+			const nextCandidateUsable =
+				walkable &&
+				index < candidates.length - 1 &&
+				(await hasUsableGatewayCandidate(registry, candidates, index + 1, keyed));
 			response = await router.route(
 				attempt,
 				STDIO_PEER,
@@ -126,13 +135,21 @@ async function hasUsableGatewayCandidate(
 	registry: Pick<ModelRegistry, "getApiKey">,
 	candidates: Model<Api>[],
 	from: number,
+	keyed: Map<string, boolean>,
 ): Promise<boolean> {
 	for (let index = from; index < candidates.length; index++) {
-		try {
-			if (await registry.getApiKey(candidates[index])) return true;
-		} catch {
-			return false;
+		const candidate = candidates[index];
+		const key = formatModelStringWithRouting(candidate);
+		let usable = keyed.get(key);
+		if (usable === undefined) {
+			try {
+				usable = (await registry.getApiKey(candidate)) !== undefined;
+			} catch {
+				usable = false;
+			}
+			keyed.set(key, usable);
 		}
+		if (usable) return true;
 	}
 	return false;
 }

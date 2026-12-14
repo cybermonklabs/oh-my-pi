@@ -2306,10 +2306,16 @@ export class SessionAdvisors {
 			try {
 				apiKey = await this.#host.modelRegistry.getApiKey(entry.candidate, advisor.providerSessionId, { signal });
 			} catch (error) {
-				// The caller still sees the failure; the gate stops counting this
-				// entry as a route until a later walk resolves a key for it.
+				signal?.throwIfAborted();
+				// This entry is no route for now: the gate stops counting it, and
+				// the walk reads the entries after it, which the gate counted too.
 				(advisor.retryWalkKeyless ??= new Set()).add(entry.selector.raw);
-				throw error;
+				logger.debug("advisor fallback credential lookup failed", {
+					advisor: advisor.name,
+					selector: entry.selector.raw,
+					error: error instanceof Error ? error.message : String(error),
+				});
+				continue;
 			}
 			if (!apiKey) {
 				(advisor.retryWalkKeyless ??= new Set()).add(entry.selector.raw);
