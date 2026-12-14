@@ -2,6 +2,7 @@ import type { Api, FetchImpl, Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { type } from "@oh-my-pi/omptype";
 import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { bearerCredential, mediaSendFetch } from "../images/shared";
 import type {
 	VideoAudioReference,
 	VideoContent,
@@ -150,8 +151,9 @@ async function authenticatedFetch(
 	const fetchImpl = options.fetch ?? fetch;
 	return withAuth(
 		options.apiKey,
-		async key => {
-			const response = await fetchImpl(`${videoBaseUrl(model)}${path}`, {
+		async (key, reread) => {
+			const send = mediaSendFetch(fetchImpl, key, reread, options.signal, next => bearerCredential(undefined, next));
+			const response = await send(`${videoBaseUrl(model)}${path}`, {
 				...init,
 				headers: { Authorization: `Bearer ${key}`, Accept: "application/json", ...init?.headers },
 				signal: options.signal,

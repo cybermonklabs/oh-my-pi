@@ -1,4 +1,4 @@
-import { $env } from "@oh-my-pi/pi-utils";
+import { $env, type CredentialPatch } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import type { ProviderTransport } from "./build";
 
@@ -124,12 +124,14 @@ export const snowflakeTransport: ProviderTransport = {
 		const credential = parseSnowflakeCredential(options.apiKey?.trim() || $env.SNOWFLAKE_PAT || "");
 		if (!credential) return { model, options };
 		let baseUrl = model.baseUrl;
+		const credentialPatch: CredentialPatch = {};
 		if (
 			baseUrl === SNOWFLAKE_ACCOUNT_ORIGIN_PLACEHOLDER ||
 			baseUrl.startsWith(`${SNOWFLAKE_ACCOUNT_ORIGIN_PLACEHOLDER}/`)
 		) {
 			const accountUrl = credential.accountUrl ?? normalizeSnowflakeAccountUrl($env.SNOWFLAKE_ACCOUNT ?? "");
 			baseUrl = accountUrl + baseUrl.slice(SNOWFLAKE_ACCOUNT_ORIGIN_PLACEHOLDER.length);
+			credentialPatch.input = baseUrl;
 		} else if (credential.accountUrl) {
 			let origin: string | undefined;
 			try {
@@ -144,6 +146,7 @@ export const snowflakeTransport: ProviderTransport = {
 		return {
 			model: baseUrl === model.baseUrl ? model : { ...model, baseUrl },
 			options: { ...options, apiKey: credential.token },
+			credential: credentialPatch,
 		};
 	},
 };

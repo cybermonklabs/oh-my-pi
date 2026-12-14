@@ -1,9 +1,11 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
+import { isCredentialFailure } from "@oh-my-pi/pi-utils";
 import { seedModels } from "../compat/providers";
 import type { FetchImpl, ModelSpec } from "../types";
 import { discoveryFetch, isRecord } from "../utils";
+import { bearerCredential, bindDiscoveryCredential, type DiscoveryKeySource } from "./key-source";
 
 const GITLAB_DEFAULT_BASE_URL = "https://gitlab.com";
 const GRAPHQL_PATH = "/api/graphql";
@@ -111,7 +113,7 @@ interface GitLabDuoWorkflowNamespaceSelectionWithModels extends GitLabDuoWorkflo
 /**
  * GitLab Duo Workflow model/namespace discovery configuration.
  */
-export interface GitLabDuoWorkflowDiscoveryConfig {
+export interface GitLabDuoWorkflowDiscoveryConfig extends DiscoveryKeySource {
 	apiKey: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
@@ -350,14 +352,15 @@ async function fetchNamespaceOverrideCandidate(
 	if (!restNamespaceId) {
 		return null;
 	}
-	const fetchImpl = discoveryFetch(config.fetch);
+	const fetchImpl = gitLabDiscoveryFetch(config);
 	let response: Response;
 	try {
 		response = await fetchImpl(`${baseUrl}${GROUPS_PATH}/${encodeURIComponent(restNamespaceId)}`, {
 			method: "GET",
 			headers: buildGitLabJsonHeaders(config.apiKey),
 		});
-	} catch {
+	} catch (error) {
+		if (isCredentialFailure(error)) throw error;
 		return null;
 	}
 	if (!response.ok) {
@@ -416,14 +419,15 @@ async function fetchProjectRootNamespaceViaRest(
 	baseUrl: string,
 	projectIdOrPath: string,
 ): Promise<GitLabDuoWorkflowRestProject | null> {
-	const fetchImpl = discoveryFetch(config.fetch);
+	const fetchImpl = gitLabDiscoveryFetch(config);
 	let response: Response;
 	try {
 		response = await fetchImpl(`${baseUrl}${PROJECTS_PATH}/${encodeURIComponent(projectIdOrPath)}`, {
 			method: "GET",
 			headers: buildGitLabJsonHeaders(config.apiKey),
 		});
-	} catch {
+	} catch (error) {
+		if (isCredentialFailure(error)) throw error;
 		return null;
 	}
 	if (!response.ok) {
@@ -459,7 +463,7 @@ async function fetchTopLevelGroupNamespaceCandidates(
 	config: GitLabDuoWorkflowDiscoveryConfig,
 	baseUrl: string,
 ): Promise<GitLabDuoWorkflowCandidate[]> {
-	const fetchImpl = discoveryFetch(config.fetch);
+	const fetchImpl = gitLabDiscoveryFetch(config);
 	const candidates: (GitLabDuoWorkflowCandidate & { preferred: boolean })[] = [];
 	// GitLab paginates `/groups`; a token can belong to more than one page of top-level
 	// groups, and a usable Duo namespace may live on a later page. Follow the keyset/
@@ -480,7 +484,8 @@ async function fetchTopLevelGroupNamespaceCandidates(
 				method: "GET",
 				headers: buildGitLabJsonHeaders(config.apiKey),
 			});
-		} catch {
+		} catch (error) {
+			if (isCredentialFailure(error)) throw error;
 			break;
 		}
 		if (!response.ok) {
@@ -528,7 +533,7 @@ async function postGraphQL(
 	query: string,
 	variables: Record<string, string>,
 ): Promise<unknown | null> {
-	const fetchImpl = discoveryFetch(config.fetch);
+	const fetchImpl = gitLabDiscoveryFetch(config);
 	let response: Response;
 	try {
 		response = await fetchImpl(`${baseUrl}${GRAPHQL_PATH}`, {
@@ -536,7 +541,8 @@ async function postGraphQL(
 			headers: buildGitLabJsonHeaders(config.apiKey),
 			body: JSON.stringify({ query, variables }),
 		});
-	} catch {
+	} catch (error) {
+		if (isCredentialFailure(error)) throw error;
 		return null;
 	}
 	if (!response.ok) {
@@ -686,6 +692,11 @@ function toGraphQLRootNamespaceId(rootNamespaceId: string): string {
 function normalizeGitLabBaseUrl(baseUrl: string | undefined): string {
 	const raw = baseUrl?.trim() || GITLAB_DEFAULT_BASE_URL;
 	return raw.replace(/\/+$/, "") || GITLAB_DEFAULT_BASE_URL;
+}
+
+/** The discovery's fetch, bound to its source, so each send after the first carries the key read again. */
+function gitLabDiscoveryFetch(config: GitLabDuoWorkflowDiscoveryConfig): FetchImpl {
+	return bindDiscoveryCredential(discoveryFetch(config.fetch), config, config.apiKey, bearerCredential);
 }
 
 function buildGitLabJsonHeaders(apiKey: string): Headers {

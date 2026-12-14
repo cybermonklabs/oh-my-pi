@@ -3,6 +3,7 @@ import type { Api, FetchImpl, Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { type } from "@oh-my-pi/omptype";
 import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { bearerCredential, mediaSendFetch } from "../images/shared";
 import type { TranscriptionRequest, TranscriptionResult, TranscriptionSegment, TranscriptionWord } from "./types";
 
 export interface TranscriptionOptions {
@@ -99,8 +100,9 @@ export async function transcribeOpenAI(
 	const fetchImpl = options.fetch ?? fetch;
 	const response = await withAuth(
 		options.apiKey,
-		async key => {
-			const attempt = await fetchImpl(`${model.baseUrl.replace(/\/+$/, "")}/audio/transcriptions`, {
+		async (key, reread) => {
+			const send = mediaSendFetch(fetchImpl, key, reread, options.signal, next => bearerCredential(undefined, next));
+			const attempt = await send(`${model.baseUrl.replace(/\/+$/, "")}/audio/transcriptions`, {
 				method: "POST",
 				headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
 				body: form,

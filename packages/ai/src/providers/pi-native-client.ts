@@ -36,17 +36,20 @@ import {
 	iterateWithIdleTimeout,
 } from "../utils/idle-iterator";
 import { notifyProviderResponse } from "../utils/provider-response";
+import { bindCallCredential } from "../utils/transport-fetch";
 
 /**
  * Fields that must not cross the wire — either non-serializable (functions,
  * `AbortSignal`, the provider-session `Map`) or server-controlled
  * (`apiKey`, which the gateway injects from its own credential store; the
  * client's `apiKey` is the gateway *bearer*, sent in the `Authorization`
- * header rather than the request body).
+ * header rather than the request body, and `sendCredential`, which holds that
+ * bearer's source).
  */
 const NON_WIRE_KEYS = new Set<keyof SimpleStreamOptions>([
 	"signal",
 	"apiKey",
+	"sendCredential",
 	"fetch",
 	"onPayload",
 	"onResponse",
@@ -181,7 +184,16 @@ export function streamPiNative<TApi extends Api>(
 
 		try {
 			const url = resolveStreamUrl(model as Model<Api>);
-			const fetchImpl = options?.fetch ?? globalThis.fetch;
+			// A model `Authorization` replaces the gateway bearer, as `buildHeaders` keeps it.
+			const fetchImpl = options?.fetch
+				? bindCallCredential(
+						options.fetch,
+						options.sendCredential,
+						model.headers?.Authorization === undefined
+							? key => ({ headers: { set: { Authorization: `Bearer ${key}` } } })
+							: undefined,
+					)
+				: globalThis.fetch;
 			const headers = buildHeaders(
 				model as Model<Api>,
 				typeof options?.apiKey === "string" ? options.apiKey : undefined,

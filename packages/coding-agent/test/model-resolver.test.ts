@@ -32,6 +32,7 @@ import {
 	resolveProviderModelReference,
 } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { DEFAULT_MODEL_ROLE_ALIAS, LEGACY_MODEL_ROLE_ALIAS_PREFIX } from "@oh-my-pi/pi-coding-agent/config/model-roles";
+import { createConfigHeaderResolver } from "@oh-my-pi/pi-coding-agent/config/resolve-config-value";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 
 // Mock models for testing
@@ -2043,6 +2044,32 @@ describe("resolveCliModel", () => {
 		// the synthesized ARN model must not borrow that checkpoint policy.
 		expect((templateModel.compat as { promptCacheMode?: string }).promptCacheMode).toBe("explicit");
 		expect((result.model?.compat as { promptCacheMode?: string } | undefined)?.promptCacheMode).toBe("none");
+	});
+
+	test("an ARN model built from a template keeps the credential header marks of the header resolver it copies", () => {
+		const keyCommand = "!printf %s bedrock-key";
+		const resolveHeaders = createConfigHeaderResolver(
+			[{ "x-api-key": keyCommand, "X-Custom-Header": "custom-value" }],
+			{ authHeader: true, apiKeyConfig: keyCommand },
+		);
+		const templateModel = createBedrockDefaultModel({
+			resolveHeaders,
+			credentialHeaders: resolveHeaders?.credentialHeaders,
+		});
+		const profileArn = "arn:aws:bedrock:us-east-2:1234567890:application-inference-profile/company-opus-48";
+
+		const result = resolveCliModel({
+			cliProvider: "amazon-bedrock",
+			cliModel: profileArn,
+			modelRegistry: { getAll: () => [templateModel], getAvailable: () => [templateModel] },
+		});
+
+		expect(result.model?.id).toBe(profileArn);
+		// A later send rebuilds exactly these names from its key; without them it would send the copied values.
+		expect(result.model?.credentialHeaders).toEqual([
+			{ name: "x-api-key", source: "apiKeyCommand" },
+			{ name: "Authorization", source: "authHeader" },
+		]);
 	});
 
 	test("returns a clear error when there are no models", () => {

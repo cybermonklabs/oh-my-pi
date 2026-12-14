@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed V2 compaction retries to resolve age-limited command keys again before each send.
+
 ## [18.18.2] - 2026-11-08
 
 ### Added

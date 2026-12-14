@@ -1,5 +1,12 @@
 import type { Context, ImageContent, Model } from "@oh-my-pi/pi-ai";
-import { logger } from "@oh-my-pi/pi-utils";
+import type { ApiKeyReread } from "@oh-my-pi/pi-ai/utils/call-key";
+import {
+	bindSendCredential,
+	createSendCredentialSource,
+	logger,
+	preparedFetch,
+	type SendCredentialSource,
+} from "@oh-my-pi/pi-utils";
 import { contextHasImages, decorateContextProviderFiles } from "./context-images";
 import {
 	hashProviderFileContent,
@@ -14,12 +21,26 @@ import {
 import { createAnthropicFileClient } from "./provider-files-anthropic";
 import { createGeminiProviderFileClient } from "./provider-files-gemini";
 import { createOpenAIFileClient } from "./provider-files-openai";
+import type { FetchImpl } from "./uploader-runtime";
+
+export interface ProviderFileCredential {
+	apiKey: string;
+	rereadApiKey?: ApiKeyReread;
+}
 
 /** Resolve the current account credential for a model without retaining it. */
-export type ProviderFileCredentialResolver = (model: Model) => Promise<string | undefined>;
+export type ProviderFileCredentialResolver = (model: Model) => Promise<string | ProviderFileCredential | undefined>;
 
-/** Select a provider-native file client for a model and resolved credential. */
-export type ProviderFileClientFactory = (model: Model, credential: string) => ProviderFileClient | null;
+/**
+ * Select a provider-native file client for a model and resolved credential;
+ * `fetch` is the call's final send step, which rebuilds the client's credential
+ * for each send after the first.
+ */
+export type ProviderFileClientFactory = (
+	model: Model,
+	credential: string,
+	fetch: FetchImpl,
+) => ProviderFileClient | null;
 
 const DEFAULT_CLIENT_FACTORIES: readonly ProviderFileClientFactory[] = [
 	createGeminiProviderFileClient,
@@ -86,16 +107,20 @@ export class ProviderFileManager {
 	readonly #cache: ProviderFileCache;
 	readonly #resolveCredential: ProviderFileCredentialResolver;
 	readonly #factories: readonly ProviderFileClientFactory[];
+	readonly #fetch: FetchImpl | undefined;
 	readonly #uploads = new Map<string, Promise<ProviderFileHandle>>();
 
 	constructor(
 		cache: ProviderFileCache,
 		resolveCredential: ProviderFileCredentialResolver,
 		factories: readonly ProviderFileClientFactory[] = DEFAULT_CLIENT_FACTORIES,
+		/** The fetch provider-file clients send through; the global fetch at each call when omitted. */
+		fetch?: FetchImpl,
 	) {
 		this.#cache = cache;
 		this.#resolveCredential = resolveCredential;
 		this.#factories = factories;
+		this.#fetch = fetch;
 	}
 
 	async decorateContext(context: Context, model: Model): Promise<Context> {
@@ -103,9 +128,9 @@ export class ProviderFileManager {
 		const images = imageBlocks(context);
 		if (!images.some(block => !block.url && block.data.length > 0)) return context;
 
-		let credential: string | undefined;
+		let resolved: string | ProviderFileCredential | undefined;
 		try {
-			credential = await this.#resolveCredential(model);
+			resolved = await this.#resolveCredential(model);
 		} catch (error) {
 			logger.warn("blob-broker: provider-file credential resolution failed; trying next image backend", {
 				provider: model.provider,
@@ -113,10 +138,15 @@ export class ProviderFileManager {
 			});
 			return context;
 		}
+		const credential = typeof resolved === "string" ? resolved : resolved?.apiKey;
 		if (!credential) return context;
+		const source =
+			typeof resolved === "object"
+				? createSendCredentialSource({ admitted: credential, reread: resolved.rereadApiKey })
+				: undefined;
 		let client: ProviderFileClient | null;
 		try {
-			client = this.#clientFor(model, credential);
+			client = this.#clientFor(model, credential, source);
 		} catch (error) {
 			logger.warn("blob-broker: provider-file client unavailable; trying next image backend", {
 				provider: model.provider,
@@ -176,7 +206,8 @@ export class ProviderFileManager {
 		if (blocks.length === 0) return;
 		let credential: string | undefined;
 		try {
-			credential = await this.#resolveCredential(model);
+			const resolved = await this.#resolveCredential(model);
+			credential = typeof resolved === "string" ? resolved : resolved?.apiKey;
 		} catch {
 			return;
 		}
@@ -201,9 +232,19 @@ export class ProviderFileManager {
 		this.#cache.save();
 	}
 
-	#clientFor(model: Model, credential: string): ProviderFileClient | null {
+	/**
+	 * The call's one client, over the manager's fetch bound to the call's
+	 * source with the client's own credential fields.
+	 */
+	#clientFor(model: Model, credential: string, source: SendCredentialSource | undefined): ProviderFileClient | null {
+		let client: ProviderFileClient | null = null;
+		const fetch = bindSendCredential(
+			preparedFetch(this.#fetch ?? globalThis.fetch),
+			source,
+			apiKey => client?.credential?.(apiKey) ?? {},
+		);
 		for (const factory of this.#factories) {
-			const client = factory(model, credential);
+			client = factory(model, credential, fetch);
 			if (client) return client;
 		}
 		return null;

@@ -17,11 +17,19 @@ import {
 	withAuth,
 	withOAuthAccess,
 } from "@oh-my-pi/pi-ai";
+import { credentialHeaderValues } from "@oh-my-pi/pi-catalog/discovery/key-source";
 import { clampThinkingLevelForModel, resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
 import { parseCloudflareCredential } from "@oh-my-pi/pi-catalog/wire/cloudflare";
 import { getAntigravityHeaders, getGeminiCliHeaders } from "@oh-my-pi/pi-catalog/wire/gemini-headers";
 import { type ConfiguredThinkingLevel, concreteThinkingLevel, toReasoningEffort } from "@oh-my-pi/pi-tui/thinking";
-import { fetchWithRetry, USER_AGENT } from "@oh-my-pi/pi-utils";
+import {
+	bindSendCredential,
+	type CredentialPatch,
+	createSendCredentialSource,
+	fetchWithRetry,
+	preparedFetch,
+	USER_AGENT,
+} from "@oh-my-pi/pi-utils";
 
 import type { SearchCitation, SearchResponse, SearchSource } from "../types";
 import type { ModelRegistry } from "../../../config/model-registry";
@@ -472,6 +480,32 @@ async function callGeminiSearch(
 	return finalizeGeminiSearchResult(await parseGeminiSearchStream(response.body, model), fetchImpl, signal);
 }
 
+/**
+ * The developer API's credential fields from a raw stored key: the model's
+ * provenance-marked headers, then `x-goog-api-key`, or behind a Cloudflare
+ * gateway the gateway token the key carries.
+ */
+function geminiDeveloperCredential(
+	endpoint: GeminiDeveloperEndpoint,
+	marks: Model<Api>["credentialHeaders"],
+	storedApiKey: string,
+): CredentialPatch {
+	const apiKey = endpoint.isCloudflareGateway ? parseCloudflareCredential(storedApiKey)?.token : storedApiKey;
+	if (!apiKey) {
+		throw new SearchProviderError("gemini", "Selected Gemini credential is empty", 401);
+	}
+	return {
+		headers: {
+			set: {
+				...credentialHeaderValues(marks, storedApiKey),
+				...(endpoint.isCloudflareGateway
+					? { "cf-aig-authorization": `Bearer ${apiKey}` }
+					: { "x-goog-api-key": apiKey }),
+			},
+		},
+	};
+}
+
 async function callGeminiDeveloperSearch(
 	apiKey: string,
 	endpoint: GeminiDeveloperEndpoint,
@@ -483,6 +517,7 @@ async function callGeminiDeveloperSearch(
 	temperature: number | undefined,
 	toolParams: GeminiToolParams,
 	fetchImpl: FetchImpl | undefined,
+	sendFetch: FetchImpl,
 	signal: AbortSignal | undefined,
 	timeoutMs: number | undefined,
 ): Promise<GeminiSearchResult> {
@@ -525,7 +560,7 @@ async function callGeminiDeveloperSearch(
 		},
 		body: JSON.stringify(requestBody),
 		signal: withHardTimeout(signal, timeoutMs),
-		fetch: fetchImpl,
+		fetch: sendFetch,
 		maxAttempts: MAX_RETRIES + 1,
 		defaultDelayMs: attempt => BASE_DELAY_MS * 2 ** attempt,
 		maxDelayMs: RATE_LIMIT_BUDGET_MS,
@@ -612,12 +647,17 @@ export async function searchGemini(params: GeminiSearchParams): Promise<SearchRe
 		const keyOrResolver = params.modelRegistry.resolver(params.model, params.sessionId);
 		result = await withAuth(
 			keyOrResolver,
-			async storedApiKey => {
+			async (storedApiKey, reread) => {
 				const configuredHeaders = await params.modelRegistry.resolveModelHeaders(params.model, params.signal);
 				const apiKey = endpoint.isCloudflareGateway ? parseCloudflareCredential(storedApiKey)?.token : storedApiKey;
 				if (!apiKey) {
 					throw new SearchProviderError("gemini", "Selected Gemini credential is empty", 401);
 				}
+				const sendFetch = bindSendCredential(
+					preparedFetch(params.fetch ?? fetch),
+					createSendCredentialSource({ admitted: storedApiKey, reread, signal: params.signal }),
+					raw => geminiDeveloperCredential(endpoint, params.model.credentialHeaders, raw),
+				);
 				return callGeminiDeveloperSearch(
 					apiKey,
 					endpoint,
@@ -633,6 +673,7 @@ export async function searchGemini(params: GeminiSearchParams): Promise<SearchRe
 						url_context: params.url_context,
 					},
 					params.fetch,
+					sendFetch,
 					params.signal,
 					params.timeoutMs,
 				);

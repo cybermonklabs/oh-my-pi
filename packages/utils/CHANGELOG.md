@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `overlayHeaders`, which sets and removes headers by name without changing the container type, and send-credential helpers (`createSendCredentialSource`, `bindSendCredential`, `preparedFetch`, `sendPrepared`, `isCredentialFailure` and related exports): a request's first send carries the key it was built with, each later send carries the key read again just before it goes out, and `fetchWithRetry` does not retry a failure they mark.
+
 ## [18.18.2] - 2026-11-08
 
 ### Added

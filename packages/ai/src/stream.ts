@@ -13,12 +13,24 @@ import {
 	resolveWireModelId,
 	withoutUnverifiedThinking,
 } from "@oh-my-pi/pi-catalog/model-thinking";
-import { $env, getProviderInFlightRoot, isEnoent, isPidAlive, logger, untilAborted } from "@oh-my-pi/pi-utils";
+import {
+	$env,
+	type CredentialPatch,
+	createSendCredentialSource,
+	getProviderInFlightRoot,
+	isEnoent,
+	isPidAlive,
+	logger,
+	overlayHeaders,
+	untilAborted,
+} from "@oh-my-pi/pi-utils";
 import { getCustomApi } from "./api-registry";
 import {
+	type ApiKeyResolution,
 	createAuthRetryKeyState,
 	isApiKeyResolver,
 	preferAuthRetryError,
+	recordRereadKey,
 	resolvedApiKeyBearer,
 	resolveNextAuthRetryKey,
 } from "./auth-retry";
@@ -62,6 +74,7 @@ import {
 	streamOpenAIResponses,
 } from "./providers/register-builtins";
 import { getProviderDefinition } from "./registry";
+import type { PreparedProviderRequest } from "./registry/types";
 import type {
 	Api,
 	AssistantMessage,
@@ -80,7 +93,14 @@ import { AssistantMessageEventStream } from "./utils/event-stream";
 import { applyGlyphCodec } from "./utils/glyph-codec";
 import { wrapLeakedThinkingStream } from "./utils/leaked-thinking-stream";
 import { withThinkingLoopGuard } from "./utils/thinking-loop";
-import { withTransportFetch } from "./utils/transport-fetch";
+import {
+	bindCallCredential,
+	type CallCredential,
+	credentialHeaderValues,
+	mergeCredentialPatches,
+	withTransportFetch,
+} from "./utils/transport-fetch";
+import { type ApiKeyReread, createApiKeyReread } from "./utils/call-key";
 
 function isGoogleVertexAuthenticatedModel(model: Model<Api>): boolean {
 	return (
@@ -800,9 +820,15 @@ function resolveVertexRequest(input: string | URL | Request): string | URL | Req
 	return rewriteUrl(input);
 }
 
+/**
+ * Run `run` on `model` with its header resolver materialized into headers. With
+ * the call's credential, each provenance-marked header comes from the key the
+ * call was admitted with, as every later send derives it from the key it resolves.
+ */
 function withResolvedModelHeaders<TApi extends Api>(
 	model: Model<TApi>,
 	signal: AbortSignal | undefined,
+	credential: CallCredential | undefined,
 	run: (resolvedModel: Model<TApi>) => AssistantMessageEventStream,
 ): AssistantMessageEventStream {
 	const resolveHeaders = model.resolveHeaders;
@@ -811,9 +837,11 @@ function withResolvedModelHeaders<TApi extends Api>(
 	const outer = new AssistantMessageEventStream();
 	void (async () => {
 		try {
-			const headers = await untilAborted(signal, () => resolveHeaders(signal));
+			const resolved = await untilAborted(signal, () => resolveHeaders(signal));
 			signal?.throwIfAborted();
-			const inner = run({ ...model, resolveHeaders: undefined, headers: headers ? { ...headers } : undefined });
+			const marked = credential && credentialHeaderValues(model, credential.source.admitted, undefined);
+			const headers = resolved && (marked ? overlayHeaders(resolved, marked) : { ...resolved });
+			const inner = run({ ...model, resolveHeaders: undefined, headers });
 			for await (const event of inner) {
 				outer.push(event);
 				if (outer.done) return;
@@ -826,13 +854,78 @@ function withResolvedModelHeaders<TApi extends Api>(
 	return outer;
 }
 
+/** The call's credential for a key `reread` can read again; one per auth attempt. */
+function createCallCredential(
+	apiKey: string | undefined,
+	reread: ApiKeyReread | undefined,
+	signal: AbortSignal | undefined,
+): CallCredential | undefined {
+	const source = apiKey === undefined ? undefined : createSendCredentialSource({ admitted: apiKey, reread, signal });
+	return source && { source, derive: key => ({ apiKey: key, patch: {} }) };
+}
+
+type CallCredentialOptions = Pick<StreamOptions, "rereadApiKey" | "sendCredential" | "signal"> & { apiKey?: unknown };
+
+/**
+ * `options` with the call's credential: a caller of `stream`/`complete` that
+ * passes a reread without one gets it here, once, and every internal retry of
+ * the call that keeps these options shares its source.
+ */
+function withCallCredential<O extends CallCredentialOptions>(options: O): O;
+function withCallCredential<O extends CallCredentialOptions>(options: O | undefined): O | undefined;
+function withCallCredential<O extends CallCredentialOptions>(options: O | undefined): O | undefined {
+	if (!options?.rereadApiKey || options.sendCredential || typeof options.apiKey !== "string") return options;
+	const sendCredential = createCallCredential(options.apiKey, options.rereadApiKey, options.signal);
+	return sendCredential ? { ...options, sendCredential } : options;
+}
+
+/**
+ * The generic build of the layers above the provider for `model`: its
+ * provenance-marked headers that no caller header replaces, from the raw key,
+ * then the fields a registry preparation derives from that key, by name, with
+ * the key the preparation hands the provider.
+ */
+function genericCallCredential(
+	credential: CallCredential | undefined,
+	model: Model<Api>,
+	callerHeaders: Record<string, string> | undefined,
+	prepare?: (apiKey: string) => PreparedProviderRequest,
+): CallCredential | undefined {
+	if (!credential) return undefined;
+	return {
+		source: credential.source,
+		derive: apiKey => {
+			const values = credentialHeaderValues(model, apiKey, callerHeaders);
+			const marked: CredentialPatch = values ? { headers: { set: values } } : {};
+			if (!prepare) return { apiKey, patch: marked };
+			const prepared = prepare(apiKey);
+			return {
+				apiKey: prepared.options.apiKey ?? apiKey,
+				patch: prepared.credential ? mergeCredentialPatches(marked, prepared.credential) : marked,
+			};
+		},
+	};
+}
+
+/** `options` whose transport carries `credential`'s entry, and which hand `credential` to the provider. */
+function withSendCredential<O extends { fetch?: FetchImpl; sendCredential?: CallCredential }>(
+	options: O,
+	credential: CallCredential | undefined,
+): O {
+	if (!credential || !options.fetch) return options;
+	return { ...options, sendCredential: credential, fetch: bindCallCredential(options.fetch, credential) };
+}
+
 export function stream<TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,
-	options?: OptionsForApi<TApi>,
+	callOptions?: OptionsForApi<TApi>,
 ): AssistantMessageEventStream {
+	const options = withCallCredential(callOptions);
 	if (model.resolveHeaders) {
-		return withResolvedModelHeaders(model, options?.signal, resolvedModel => stream(resolvedModel, context, options));
+		return withResolvedModelHeaders(model, options?.signal, options?.sendCredential, resolvedModel =>
+			stream(resolvedModel, context, options),
+		);
 	}
 	if (!model.requiresGlyphTokenization) {
 		return withThinkingLoopGuard(model, options, opts =>
@@ -863,53 +956,57 @@ function streamDispatch<TApi extends Api>(
 		withTransportFetch(model, (options || {}) as StreamOptions),
 	) as OptionsForApi<TApi>;
 	assertExplicitOpenAIResponsesPromptCacheSupport(model, requestOptions);
+	const { sendCredential: credential, headers: callerHeaders } = requestOptions as StreamOptions;
+	// Branches that hand the request on without a registry preparation bind the marked headers alone.
+	const sendOptions = withSendCredential(requestOptions, genericCallCredential(credential, model, callerHeaders));
 
 	// Check custom API registry first (extension-provided APIs like "vertex-claude-api")
 	const customApiProvider = getCustomApi(model.api);
 	if (customApiProvider) {
-		return customApiProvider.stream(model, context, { ...requestOptions, waitForTerminalDrain: limited });
+		return customApiProvider.stream(model, context, { ...sendOptions, waitForTerminalDrain: limited });
 	}
 
 	if (model.provider === "gitlab-duo") {
-		const apiKey = requestOptions.apiKey || getEnvApiKey(model.provider);
+		const apiKey = sendOptions.apiKey || getEnvApiKey(model.provider);
 		if (!apiKey) {
 			throw new AIError.MissingApiKeyError(model.provider);
 		}
 		return streamGitLabDuo(model, context, {
-			...(requestOptions as SimpleStreamOptions),
+			...(sendOptions as SimpleStreamOptions),
 			apiKey,
 			waitForTerminalDrain: limited,
 		});
 	}
 
 	if (model.api === "gitlab-duo-agent") {
-		const apiKey = (requestOptions as StreamOptions | undefined)?.apiKey || getEnvApiKey(model.provider);
+		const apiKey = (sendOptions as StreamOptions | undefined)?.apiKey || getEnvApiKey(model.provider);
 		if (!apiKey) {
 			throw new AIError.MissingApiKeyError(model.provider);
 		}
 		return streamGitLabDuoWorkflow(model as Model<"gitlab-duo-agent">, context, {
-			...(requestOptions as StreamOptions | undefined),
+			...(sendOptions as StreamOptions | undefined),
 			apiKey,
 		} as GitLabDuoWorkflowOptions);
 	}
 
 	// Vertex AI and Bedrock Converse authenticate outside the generic API-key path.
 	if (model.api === "google-vertex") {
-		return streamGoogleVertex(model as Model<"google-vertex">, context, requestOptions as GoogleVertexOptions);
+		return streamGoogleVertex(model as Model<"google-vertex">, context, sendOptions as GoogleVertexOptions);
 	}
 	if (model.api === "bedrock-converse-stream") {
-		return streamBedrock(model as Model<"bedrock-converse-stream">, context, requestOptions as BedrockOptions);
+		return streamBedrock(model as Model<"bedrock-converse-stream">, context, sendOptions as BedrockOptions);
 	}
 	if (model.api === "factory-droid-agent") {
 		return streamFactoryDroid(model as Model<"factory-droid-agent">, context, {
-			...(requestOptions as FactoryDroidOptions),
+			...(sendOptions as FactoryDroidOptions),
 			waitForTerminalDrain: limited,
 		});
 	}
 
 	const providerDefinition = getProviderDefinition(model.provider);
 	const requestModel = providerDefinition?.prepareModel?.(model) ?? model;
-	const prepared = providerDefinition?.prepareRequest?.(requestModel, requestOptions as StreamOptions);
+	const prepare = providerDefinition?.prepareRequest;
+	const prepared = prepare?.(requestModel, requestOptions as StreamOptions);
 	const providerModel = prepared?.model ?? requestModel;
 	const preparedOptions = prepared?.options ?? (requestOptions as StreamOptions);
 	const apiKey = preparedOptions.apiKey || getEnvApiKey(providerModel.provider);
@@ -921,8 +1018,17 @@ function streamDispatch<TApi extends Api>(
 				...preparedOptions,
 				apiKey: "vertex-adc",
 				fetch: createVertexAuthenticatedFetch(preparedOptions),
+				sendCredential: undefined,
 			}
-		: { ...preparedOptions, apiKey };
+		: withSendCredential(
+				{ ...preparedOptions, apiKey },
+				genericCallCredential(
+					credential,
+					requestModel,
+					callerHeaders,
+					prepare && (rawKey => prepare(requestModel, { ...(requestOptions as StreamOptions), apiKey: rawKey })),
+				),
+			);
 
 	const api: Api = providerModel.api;
 	if (api === "openrouter" && $env.PI_OPENROUTER_RESPONSES !== "0") {
@@ -1057,8 +1163,9 @@ async function resolveWithThinkingLoopRetries(
 export async function complete<TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,
-	options?: OptionsForApi<TApi>,
+	callOptions?: OptionsForApi<TApi>,
 ): Promise<AssistantMessage> {
+	const options = withCallCredential(callOptions);
 	return resolveWithThinkingLoopRetries(options?.signal, () => stream(model, context, options));
 }
 
@@ -1233,11 +1340,13 @@ function streamSimpleRequest<TApi extends Api>(
 		const signal = requestOptions?.signal;
 		// One inner attempt against a resolved key, or against the Bedrock AWS
 		// credential chain when its optional resolver has no stored bearer key.
-		// Retryable auth failures are buffered until replay is safe.
+		// Retryable auth failures are buffered until replay is safe. A key from a
+		// rereadable config value comes with its reread: the source of the attempt's credential.
 		const runAttempt = async (
 			apiKey?: string,
 			credentialId?: number,
 			oauthIdentity?: OAuthRequestIdentity,
+			rereadApiKey?: ApiKeyReread,
 		): Promise<AuthRetryFailure | undefined> => {
 			const bufferedEvents: AssistantMessageEvent[] = [];
 			let emittedReplayUnsafeEvent = false;
@@ -1247,7 +1356,13 @@ function streamSimpleRequest<TApi extends Api>(
 			};
 
 			try {
-				const attemptOptions = { ...requestOptions, apiKey, credentialId, oauthIdentity };
+				const attemptOptions = {
+					...requestOptions,
+					apiKey,
+					credentialId,
+					oauthIdentity,
+					sendCredential: createCallCredential(apiKey, rereadApiKey, signal),
+				};
 				const inner = streamSimpleRequest(model, context, attemptOptions);
 				for await (const event of inner) {
 					if (credentialId !== undefined) {
@@ -1316,11 +1431,12 @@ function streamSimpleRequest<TApi extends Api>(
 			let lastKey: string | undefined;
 			let credentialId: number | undefined;
 			let oauthIdentity: OAuthRequestIdentity | undefined;
+			let resolution: ApiKeyResolution;
 			try {
-				const resolved = await apiKeyResolver({ lastChance: false, error: undefined, signal });
-				lastKey = resolvedApiKeyBearer(resolved);
-				credentialId = typeof resolved === "string" ? undefined : resolved?.credentialId;
-				oauthIdentity = typeof resolved === "string" ? undefined : resolved?.oauthIdentity;
+				resolution = await apiKeyResolver({ lastChance: false, error: undefined, signal });
+				lastKey = resolvedApiKeyBearer(resolution);
+				credentialId = typeof resolution === "string" ? undefined : resolution?.credentialId;
+				oauthIdentity = typeof resolution === "string" ? undefined : resolution?.oauthIdentity;
 			} catch (error) {
 				// A thrown resolver is a broker/OAuth/network failure, not a missing
 				// key — surface the cause instead of masking it as "No API key".
@@ -1342,7 +1458,13 @@ function streamSimpleRequest<TApi extends Api>(
 				return;
 			}
 			const retryState = createAuthRetryKeyState(lastKey);
-			let failure = await runAttempt(lastKey, credentialId, oauthIdentity);
+			const onRereadKey = (sent: string): void => recordRereadKey(retryState, sent);
+			let failure = await runAttempt(
+				lastKey,
+				credentialId,
+				oauthIdentity,
+				createApiKeyReread(apiKeyResolver, resolution, signal, onRereadKey),
+			);
 			if (!failure) return;
 			let reportedFailure = failure;
 			while (true) {
@@ -1351,18 +1473,25 @@ function streamSimpleRequest<TApi extends Api>(
 				if (signal?.aborted) break;
 				let nextCredentialId: number | undefined;
 				let nextOAuthIdentity: OAuthRequestIdentity | undefined;
+				let nextResolution: ApiKeyResolution;
 				const nextKey = await resolveNextAuthRetryKey(
 					retryState,
 					apiKeyResolver,
 					failure.error,
 					signal,
 					resolved => {
+						nextResolution = resolved;
 						nextCredentialId = typeof resolved === "string" ? undefined : resolved?.credentialId;
 						nextOAuthIdentity = typeof resolved === "string" ? undefined : resolved?.oauthIdentity;
 					},
 				);
 				if (nextKey === undefined) break;
-				const next = await runAttempt(nextKey, nextCredentialId, nextOAuthIdentity);
+				const next = await runAttempt(
+					nextKey,
+					nextCredentialId,
+					nextOAuthIdentity,
+					createApiKeyReread(apiKeyResolver, nextResolution, signal, onRereadKey),
+				);
 				if (!next) return;
 				reportedFailure =
 					preferAuthRetryError(reportedFailure.error, next.error) === reportedFailure.error
@@ -1376,10 +1505,17 @@ function streamSimpleRequest<TApi extends Api>(
 	}
 
 	if (model.resolveHeaders) {
-		return withResolvedModelHeaders(model, requestOptions.signal, resolvedModel =>
+		return withResolvedModelHeaders(model, requestOptions.signal, requestOptions.sendCredential, resolvedModel =>
 			streamSimpleRequest(resolvedModel, context, requestOptions),
 		);
 	}
+
+	// The branches below that send this model's request bind its marked headers alone; the ones that reach
+	// `streamDispatch` are bound there, with a registry preparation's fields.
+	const sendOptions = withSendCredential(
+		requestOptions,
+		genericCallCredential(requestOptions.sendCredential, model, requestOptions.headers),
+	);
 
 	// Pi-native transport short-circuits the per-provider dispatch entirely:
 	// the gateway resolves provider + credential server-side, so we don't
@@ -1388,7 +1524,7 @@ function streamSimpleRequest<TApi extends Api>(
 	// extension-registered APIs can't accidentally override a configured
 	// pi-native transport.
 	if (model.transport === "pi-native") {
-		return withThinkingLoopGuard(model, requestOptions, opts =>
+		return withThinkingLoopGuard(model, sendOptions, opts =>
 			withProviderInFlightLimit(model, opts, () => {
 				const nativeOptions =
 					model.api === "bedrock-converse-stream"
@@ -1417,7 +1553,7 @@ function streamSimpleRequest<TApi extends Api>(
 	// Check custom API registry (extension-provided APIs)
 	const customApiProvider = getCustomApi(model.api);
 	if (customApiProvider) {
-		return withThinkingLoopGuard(model, requestOptions, opts =>
+		return withThinkingLoopGuard(model, sendOptions, opts =>
 			withProviderInFlightLimit(model, opts, limited =>
 				customApiProvider.streamSimple(model, context, { ...opts, waitForTerminalDrain: limited }),
 			),
@@ -1451,7 +1587,7 @@ function streamSimpleRequest<TApi extends Api>(
 
 	// GitLab Duo - wraps Anthropic/OpenAI behind GitLab AI Gateway direct access tokens
 	if (model.provider === "gitlab-duo") {
-		return withThinkingLoopGuard(model, requestOptions, opts =>
+		return withThinkingLoopGuard(model, sendOptions, opts =>
 			withProviderInFlightLimit(model, opts, limited =>
 				streamGitLabDuo(model, context, {
 					...opts,
@@ -1465,7 +1601,7 @@ function streamSimpleRequest<TApi extends Api>(
 	// GitLab Duo Workflow - IDE workflow protocol + WebSocket action bridge
 	if (model.api === "gitlab-duo-agent") {
 		// Does not route through withProviderInFlightLimit, so heal explicitly.
-		return withThinkingLoopGuard(model, requestOptions, opts => {
+		return withThinkingLoopGuard(model, sendOptions, opts => {
 			opts?.beforeDispatch?.();
 			return healLeakedThinking(
 				model,
@@ -1476,6 +1612,9 @@ function streamSimpleRequest<TApi extends Api>(
 			);
 		});
 	}
+
+	// Kimi Code and Synthetic go through the OpenAI/Anthropic shim, which builds its own model without this
+	// model's headers, so this model's marked headers are not on their requests and get no binding here.
 
 	// Kimi Code - route to dedicated handler that wraps OpenAI or Anthropic API
 	if (model.provider === "kimi-code") {
@@ -1525,7 +1664,7 @@ export async function completeSimple<TApi extends Api>(
 	},
 ): Promise<AssistantMessage> {
 	const { onAttempt, ...streamOptions } = options ?? {};
-	const sessionOptions = withInferenceSessionId(streamOptions);
+	const sessionOptions = withCallCredential(withInferenceSessionId(streamOptions));
 	return resolveWithThinkingLoopRetries(
 		options?.signal,
 		() => streamSimple(model, context, sessionOptions),
@@ -1808,6 +1947,8 @@ function mapOptionsForApi<TApi extends Api>(
 		apiKey: apiKey ?? (typeof options?.apiKey === "string" ? options.apiKey : undefined),
 		credentialId: options?.credentialId,
 		oauthIdentity: options?.oauthIdentity,
+		rereadApiKey: options?.rereadApiKey,
+		sendCredential: options?.sendCredential,
 		cacheRetention: options?.cacheRetention,
 		headers: options?.headers,
 		initiatorOverride: options?.initiatorOverride,

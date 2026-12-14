@@ -7,7 +7,7 @@ import {
 	CLOUDFLARE_AI_GATEWAY_COMPAT_BASE_URL,
 	CLOUDFLARE_AI_GATEWAY_OPENAI_BASE_URL,
 } from "@oh-my-pi/pi-catalog/wire/cloudflare-ai-gateway";
-import { $env } from "@oh-my-pi/pi-utils";
+import { $env, type CredentialPatch } from "@oh-my-pi/pi-utils";
 import { NO_AUTH_SENTINEL } from "../auth-retry";
 import * as AIError from "../error";
 import type { Api, Model } from "../types";
@@ -88,10 +88,12 @@ export const cloudflareAiGatewayTransport: ProviderTransport = {
 		const accountId = credential.accountId ?? $env.CLOUDFLARE_ACCOUNT_ID;
 		const gatewayId = credential.gatewayId ?? $env.CLOUDFLARE_GATEWAY_ID;
 		let baseUrl = model.baseUrl;
+		const credentialPatch: CredentialPatch = {};
 		if (baseUrl.startsWith(CLOUDFLARE_AI_GATEWAY_BASE_URL)) {
 			if (!accountId) throw new AIError.ConfigurationError("Cloudflare account ID is required");
 			if (!gatewayId) throw new AIError.ConfigurationError("Cloudflare AI Gateway ID is required");
 			baseUrl = baseUrl.replace("<account>", accountId).replace("<gateway>", gatewayId);
+			credentialPatch.input = baseUrl;
 		}
 
 		const isAnthropic = model.api === "anthropic-messages";
@@ -102,11 +104,17 @@ export const cloudflareAiGatewayTransport: ProviderTransport = {
 				const normalized = name.toLowerCase();
 				if (normalized === "authorization" || normalized === "x-api-key") delete headers[name];
 			}
-			headers["cf-aig-authorization"] = `Bearer ${credential.token}`;
+			const gatewayAuthorization = `Bearer ${credential.token}`;
+			headers["cf-aig-authorization"] = gatewayAuthorization;
+			credentialPatch.headers = {
+				set: { "cf-aig-authorization": gatewayAuthorization },
+				remove: ["authorization", "x-api-key"],
+			};
 		}
 		return {
 			model: { ...model, baseUrl, headers },
 			options: { ...options, apiKey: isAnthropic ? credential.token : NO_AUTH_SENTINEL },
+			credential: credentialPatch,
 		};
 	},
 };

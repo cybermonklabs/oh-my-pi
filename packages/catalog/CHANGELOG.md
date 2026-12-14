@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `Model.credentialHeaders`, which names the request headers built from the provider's API key, and the `rereadApiKey` option of `ModelManagerConfig`: discovery pages, fallback requests and later refreshes read the key again before they send it, and a failure to read it ends that discovery instead of trying the next endpoint.
+
 ## [18.18.6] - 2026-11-09
 
 ### Fixed

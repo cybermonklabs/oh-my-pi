@@ -4,9 +4,11 @@ import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import {
 	$flag,
 	cloneJsonTree,
+	isCredentialFailure,
 	isUnexpectedSocketCloseMessage,
 	logger,
 	type ServerSentEvent,
+	sendPrepared,
 	structuredCloneJSON,
 } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
@@ -45,6 +47,7 @@ import { getProxyForUrl } from "../utils/proxy";
 import { toolNamesByWire } from "../utils/tool-names";
 import { isOpenAIResponsesProgressEvent } from "../utils/websocket";
 import { wrapFetchForRequestCompression } from "../utils/request-compression";
+import { attachCallCredential, bindCallCredential } from "../utils/transport-fetch";
 import { waitForRetry } from "../utils/retry-wait";
 import {
 	adaptSchemaForStrict,
@@ -316,7 +319,9 @@ export async function pollOpenAIResponsesResultForCompletion(args: {
 					body = decoded as OpenAIResponsesPolledResult;
 				}
 			}
-		} catch {
+		} catch (error) {
+			// The poll's key could not be prepared: no later poll can send either.
+			if (isCredentialFailure(error)) throw error;
 			body = undefined;
 		}
 		if (status === 200) {
@@ -787,19 +792,22 @@ const streamOpenAIResponsesOnce = (
 			const routingSessionId = getOpenAIResponsesRoutingSessionId(options);
 			const promptCacheSessionId = getOpenAIPromptCacheKey(options);
 			const apiKey = options?.apiKey || getEnvApiKey(model.provider) || "";
-			const { headers, copilotPremiumRequests, baseUrl, copilotCacheKey, copilotCacheSnapshot } =
+			const requestSetup = (key: string) =>
 				resolveOpenAIRequestSetup(model, {
-					apiKey,
+					apiKey: key,
 					extraHeaders: options?.headers,
 					initiatorOverride: options?.initiatorOverride,
 					messages: context.messages,
 					sessionId: options?.sessionId ?? routingSessionId,
 					promptCacheSessionId,
-					// The family affinity key rides only an explicit prompt-cache
-					// identity; the sessionId-derived cache-id fallback never does.
+					// Family affinity must not use a session-derived fallback.
 					promptCacheAffinityKey: options?.promptCacheKey ? promptCacheSessionId : undefined,
 				});
+			const { headers, copilotPremiumRequests, baseUrl, copilotCacheKey, copilotCacheSnapshot } =
+				requestSetup(apiKey);
 			const premiumRequestsTotal = copilotPremiumRequests;
+			const ownCredential = (key: string) => requestSetup(key).credential;
+			const sendFetch = bindCallCredential(options?.fetch ?? fetch, options?.sendCredential, ownCredential);
 			const providerSessionState = getOpenAIResponsesProviderSessionState(model, options?.providerSessionState);
 			const resolvedBaseUrl = (baseUrl ?? "https://api.openai.com/v1").replace(/\/+$/, "");
 			const requestUrl = `${resolvedBaseUrl}/responses`;
@@ -814,6 +822,7 @@ const streamOpenAIResponsesOnce = (
 				getOpenAIStreamFirstEventTimeoutMs(idleTimeoutMs, model.compat.streamFirstEventTimeoutMs);
 			const requestTimeoutMs =
 				firstEventTimeoutMs !== undefined && firstEventTimeoutMs > 0 ? firstEventTimeoutMs : undefined;
+			let openWebSocket: (() => Promise<Headers | undefined>) | undefined;
 			if (attemptContext.mode === "websocket") {
 				const endpoint = new URL(requestUrl);
 				const scope = {
@@ -826,13 +835,30 @@ const streamOpenAIResponsesOnce = (
 				} else {
 					transportSessions ??= new OpenAIResponsesTransportSessions();
 					if (providerSessionState) providerSessionState.transports = transportSessions;
-					webSocketLease = transportSessions.acquire({
-						scope,
-						headers,
-						proxy: getProxyForUrl(model.provider, endpoint),
-						connectTimeoutMs: Math.min(30_000, requestTimeoutMs ?? 30_000),
-						retainConnection: routingSessionId !== undefined,
-					});
+					const sessions = transportSessions;
+					const proxy = getProxyForUrl(model.provider, endpoint);
+					// A new handshake is a physical send of the call: its headers are prepared from the
+					// call's source in the step that opens it, and an open connection is reused only
+					// for the same prepared headers.
+					openWebSocket = () =>
+						sendPrepared(
+							requestUrl,
+							attachCallCredential({ headers, signal: requestSignal }, options?.sendCredential, ownCredential),
+							async (_input, init) => {
+								webSocketLease = sessions.acquire({
+									scope,
+									// The credential patch keeps a plain header record a plain record.
+									headers: init.headers as Record<string, string>,
+									proxy,
+									connectTimeoutMs: Math.min(30_000, requestTimeoutMs ?? 30_000),
+									retainConnection: routingSessionId !== undefined,
+								});
+								const connection = webSocketLease.session.connection;
+								const freshHandshake = !connection.isOpen();
+								await connection.connect(requestSignal);
+								return freshHandshake ? connection.handshakeHeaders : undefined;
+							},
+						);
 				}
 			}
 			let useWebSocket = attemptContext.mode === "websocket";
@@ -906,22 +932,22 @@ const streamOpenAIResponsesOnce = (
 			let { builtParams, chained } = await prepareRequest();
 			let activeParams = builtParams.params;
 			let activeTrailingScaffoldingItems = builtParams.trailingScaffoldingItems;
-			if (webSocketLease) {
-				const connection = webSocketLease.session.connection;
-				const freshHandshake = !connection.isOpen();
+			if (openWebSocket) {
 				try {
-					await connection.connect(requestSignal);
-					if (freshHandshake && connection.handshakeHeaders) {
+					const handshakeHeaders = await openWebSocket();
+					if (handshakeHeaders) {
 						await options?.onResponse?.(
 							{
 								status: 101,
-								headers: Object.fromEntries(connection.handshakeHeaders),
+								headers: Object.fromEntries(handshakeHeaders),
 								metadata: { transport: "websocket", phase: "handshake" },
 							},
 							model,
 						);
 					}
 				} catch (error) {
+					// A failure to prepare the handshake's key says nothing about WebSocket support.
+					if (isCredentialFailure(error)) throw error;
 					const upgrade = error instanceof ResponsesWebSocketTransportError ? error : undefined;
 					try {
 						if (!isPreSendTransportFallback(error, requestSignal)) {
@@ -935,8 +961,8 @@ const streamOpenAIResponsesOnce = (
 						}
 						// A definite upgrade rejection proves the endpoint lacks WS; a network
 						// failure or timeout may be a blip, so only repeated ones stick.
-						if (upgrade?.status !== undefined) webSocketLease.markSseOnly();
-						else webSocketLease.recordConnectFailure();
+						if (upgrade?.status !== undefined) webSocketLease?.markSseOnly();
+						else webSocketLease?.recordConnectFailure();
 						attemptContext.mode = "sse";
 						useWebSocket = false;
 						if (providerSessionState && routingSessionId) {
@@ -945,7 +971,7 @@ const streamOpenAIResponsesOnce = (
 							if (isOpenAIResponsesStatefulEnabled(options, model)) chainState = state;
 						}
 					} finally {
-						webSocketLease.release();
+						webSocketLease?.release();
 						webSocketLease = undefined;
 					}
 					// A different transport is a different candidate: rebuild HTTP
@@ -1010,7 +1036,7 @@ const streamOpenAIResponsesOnce = (
 						body: requestParams,
 						signal: requestSignal,
 						fetch: wrapFetchForCopilotFallback(
-							wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
+							wrapFetchForRequestCompression(sendFetch, model),
 							model.provider === "github-copilot",
 							resolveCopilotRequestIdentity(options?.headers),
 							copilotCacheKey,
@@ -1093,6 +1119,7 @@ const streamOpenAIResponsesOnce = (
 							}
 							break;
 						} catch (error) {
+							if (isCredentialFailure(error)) throw error;
 							const capturedErrorResponse = error instanceof OpenAIHttpError ? error.captured : undefined;
 							const reasoningEffortFallback =
 								activeReasoningEffortFallbackKey && activeRequestParams && !requestSignal.aborted
@@ -1270,7 +1297,7 @@ const streamOpenAIResponsesOnce = (
 							responseId: output.responseId,
 							outputTokens: output.usage.output,
 							reasoningTokens: output.usage.reasoningTokens,
-							fetch: options?.fetch,
+							fetch: sendFetch,
 							signal: requestSignal,
 						});
 						if (abortTracker.wasCallerAbort()) throw new AIError.AbortError();
@@ -1288,6 +1315,8 @@ const streamOpenAIResponsesOnce = (
 					forwardAttemptEvents();
 					break;
 				} catch (error) {
+					// The call's key could not be prepared: no resume poll or reopen can send either.
+					if (isCredentialFailure(error)) throw error;
 					const streamFailure = abortTracker.getLocalAbortReason() ?? error;
 					// A socket that died after the server accepted the run may still
 					// finish server-side: adopt the stored result instead of replaying
@@ -1311,7 +1340,7 @@ const streamOpenAIResponsesOnce = (
 					) {
 						const resumedResponse = await pollOpenAIResponsesResultForCompletion({
 							fetchImpl: wrapFetchForCopilotFallback(
-								options?.fetch,
+								sendFetch,
 								model.provider === "github-copilot",
 								resolveCopilotRequestIdentity(options?.headers),
 								copilotCacheKey,

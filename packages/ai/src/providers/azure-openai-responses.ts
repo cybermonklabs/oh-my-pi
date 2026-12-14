@@ -1,4 +1,4 @@
-import { $env, type ServerSentEvent } from "@oh-my-pi/pi-utils";
+import { $env, type CredentialPatch, isCredentialFailure, type ServerSentEvent } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { getEnvApiKey } from "../env-api-key";
 import type {
@@ -23,6 +23,7 @@ import {
 import { OpenAIHttpError, postOpenAIStream } from "../utils/openai-http";
 import { sanitizeSchemaForOpenAIResponses, toolWireSchema } from "../utils/schema";
 import { mapToOpenAIResponsesToolChoice } from "../utils/tool-choice";
+import { bindCallCredential } from "../utils/transport-fetch";
 import { isOpenAIResponsesProgressEvent } from "../utils/websocket";
 import {
 	applyOpenAIReasoningEffortFallback,
@@ -152,6 +153,11 @@ const streamAzureOpenAIResponsesOnce = (
 			);
 			const attemptedReasoningEffortFallbacks = new Set<string>();
 			let openaiStream: AsyncIterable<ResponseStreamEvent>;
+			const sendFetch = bindCallCredential(
+				options?.fetch ?? fetch,
+				options?.sendCredential,
+				key => buildAzureResponsesRequest(model, key, options).credential,
+			);
 			while (true) {
 				let requestTimeout: NodeJS.Timeout | undefined;
 				if (requestTimeoutMs !== undefined) {
@@ -170,7 +176,7 @@ const streamAzureOpenAIResponsesOnce = (
 						headers: headersWithTimeout,
 						body: params,
 						signal: requestSignal,
-						fetch: options?.fetch,
+						fetch: sendFetch,
 						// Transient 408/429/5xx get Retry-After-aware transport retries;
 						// the first-event watchdog aborts `requestSignal`, so retries
 						// cannot extend the caller's deadline.
@@ -179,6 +185,7 @@ const streamAzureOpenAIResponsesOnce = (
 					openaiStream = handle.events;
 					break;
 				} catch (error) {
+					if (isCredentialFailure(error)) throw error;
 					const capturedErrorResponse = error instanceof OpenAIHttpError ? error.captured : undefined;
 					const reasoningEffortFallback: OpenAIReasoningEffortFallback | undefined = !requestSignal.aborted
 						? resolveOpenAIReasoningEffortFallback(error, capturedErrorResponse, params)
@@ -337,7 +344,7 @@ function buildAzureResponsesRequest(
 	model: Model<"azure-openai-responses">,
 	apiKey: string,
 	options?: AzureOpenAIResponsesOptions,
-): { url: string; headers: Record<string, string>; baseUrl: string } {
+): { url: string; headers: Record<string, string>; baseUrl: string; credential: CredentialPatch } {
 	if (!apiKey) {
 		const envKey = $env.AZURE_OPENAI_API_KEY;
 		if (!envKey) {
@@ -353,6 +360,7 @@ function buildAzureResponsesRequest(
 	if (options?.headers) {
 		Object.assign(headers, options.headers);
 	}
+	const keyOwned = !Object.hasOwn(model.headers ?? {}, "api-key") && !Object.hasOwn(options?.headers ?? {}, "api-key");
 
 	const { baseUrl, apiVersion } = resolveAzureConfig(model, options);
 
@@ -360,6 +368,7 @@ function buildAzureResponsesRequest(
 		url: `${baseUrl}/responses?api-version=${encodeURIComponent(apiVersion)}`,
 		headers,
 		baseUrl,
+		credential: keyOwned ? { headers: { set: { "api-key": apiKey } } } : {},
 	};
 }
 

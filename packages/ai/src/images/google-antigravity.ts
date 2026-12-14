@@ -8,7 +8,7 @@ import { getAntigravityHeaders } from "@oh-my-pi/pi-catalog/wire/gemini-headers"
 import { readSseJson } from "@oh-my-pi/pi-utils";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
-import { errorMessage, ImageApiError, usageFromWire, validateImageInput } from "./shared";
+import { errorMessage, ImageApiError, mediaSendFetch, usageFromWire, validateImageInput } from "./shared";
 import type { GeneratedImage, ImageGenerationOptions, ImageGenerationRequest, ImageGenerationResult } from "./types";
 
 const IMAGE_SYSTEM_INSTRUCTION =
@@ -33,16 +33,27 @@ interface AntigravityChunk {
 	};
 }
 
+/**
+ * The credentials in `raw`, or `undefined` when it is not JSON or lacks a field.
+ * Every caller reports either case as invalid credentials, so the parse error is
+ * dropped.
+ */
 export function parseAntigravityCredentials(raw: string): AntigravityCredentials | undefined {
 	try {
 		const parsed = JSON.parse(raw) as { token?: unknown; projectId?: unknown };
 		if (typeof parsed.token === "string" && typeof parsed.projectId === "string") {
 			return { accessToken: parsed.token, projectId: parsed.projectId };
 		}
-	} catch {
-		// Report the same validation error below.
-	}
+	} catch {}
 	return undefined;
+}
+
+function requireAntigravityCredentials(raw: string): AntigravityCredentials {
+	const credentials = parseAntigravityCredentials(raw);
+	if (!credentials) {
+		throw new AIError.ValidationError("Antigravity image credentials must contain token and projectId");
+	}
+	return credentials;
 }
 
 function antigravityEndpoints(model: Model): string[] {
@@ -142,16 +153,17 @@ export async function generateAntigravityImage(
 	const fetchImpl = options.fetch ?? fetch;
 	const response = await withAuth(
 		options.apiKey,
-		async rawKey => {
-			const credentials = parseAntigravityCredentials(rawKey);
-			if (!credentials) {
-				throw new AIError.ValidationError("Antigravity image credentials must contain token and projectId");
-			}
-			const target = await resolveTarget(model, credentials, fetchImpl, options.signal);
+		async (rawKey, rereadApiKey) => {
+			const credentials = requireAntigravityCredentials(rawKey);
+			// Discovery and generation are sends of one call: they share its source and its first-send claim.
+			const send = mediaSendFetch(fetchImpl, rawKey, rereadApiKey, options.signal, next => ({
+				headers: { set: { Authorization: `Bearer ${requireAntigravityCredentials(next).accessToken}` } },
+			}));
+			const target = await resolveTarget(model, credentials, send, options.signal);
 			const body = buildRequest(request, target.model, credentials.projectId);
 			let lastError: ImageApiError | undefined;
 			for (let index = 0; index < target.endpoints.length; index++) {
-				const result = await fetchImpl(`${target.endpoints[index]}/v1internal:streamGenerateContent?alt=sse`, {
+				const result = await send(`${target.endpoints[index]}/v1internal:streamGenerateContent?alt=sse`, {
 					method: "POST",
 					headers: {
 						Authorization: `Bearer ${credentials.accessToken}`,

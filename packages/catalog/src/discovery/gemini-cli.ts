@@ -1,5 +1,5 @@
 import { type } from "@oh-my-pi/omptype";
-import type { FetchImpl } from "@oh-my-pi/pi-utils";
+import { type FetchImpl, isCredentialFailure } from "@oh-my-pi/pi-utils";
 import { collapseVariants, type VariantCollapseTable } from "../compat/collapse";
 import { compareRevision, parseRevision } from "../compat/revision";
 import { classifyModel } from "../compat/taxonomy";
@@ -7,6 +7,7 @@ import { createBundledReferenceMap } from "../provider-models/bundled-references
 import type { ModelSpec } from "../types";
 import { discoveryFetch } from "../utils";
 import { getGeminiCliHeaders } from "../wire/gemini-headers";
+import { bearerCredential, bindDiscoveryCredential, type DiscoveryKeySource } from "./key-source";
 
 const DEFAULT_ENDPOINT = "https://cloudcode-pa.googleapis.com";
 const LOAD_CODE_ASSIST_PATH = "/v1internal:loadCodeAssist";
@@ -52,7 +53,7 @@ const RetrieveUserQuotaResponseSchema = type({
 /**
  * Options for the Gemini CLI quota-based discovery fallback.
  */
-export interface FetchGeminiCliQuotaModelsOptions {
+export interface FetchGeminiCliQuotaModelsOptions extends DiscoveryKeySource {
 	/** OAuth access token sent as `Authorization: Bearer <token>`. */
 	token: string;
 	/** Cloud Code Assist endpoint. Defaults to `https://cloudcode-pa.googleapis.com`. */
@@ -83,7 +84,7 @@ export interface FetchGeminiCliQuotaModelsOptions {
 export async function fetchGeminiCliQuotaModels(
 	options: FetchGeminiCliQuotaModelsOptions,
 ): Promise<ModelSpec<"google-gemini-cli">[] | null> {
-	const fetcher = discoveryFetch(options.fetcher);
+	const fetcher = bindDiscoveryCredential(discoveryFetch(options.fetcher), options, options.token, bearerCredential);
 	const endpoint = (options.endpoint?.trim() || DEFAULT_ENDPOINT).replace(/\/+$/, "");
 	const headers = {
 		Authorization: `Bearer ${options.token}`,
@@ -101,7 +102,8 @@ export async function fetchGeminiCliQuotaModels(
 			body: JSON.stringify(projectId ? { project: projectId } : {}),
 			signal: options.signal,
 		});
-	} catch {
+	} catch (error) {
+		if (isCredentialFailure(error)) throw error;
 		return null;
 	}
 
@@ -181,7 +183,8 @@ async function loadProjectId(
 			}),
 			signal,
 		});
-	} catch {
+	} catch (error) {
+		if (isCredentialFailure(error)) throw error;
 		return undefined;
 	}
 

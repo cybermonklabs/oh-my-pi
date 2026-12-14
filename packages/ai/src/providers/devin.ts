@@ -16,6 +16,7 @@ import {
 	ChatToolDefinitionSchema,
 	CompletionConfigurationSchema,
 	ConversationalPlannerMode,
+	type GetChatMessageRequest,
 	GetChatMessageRequestSchema,
 	GetChatMessageResponseSchema,
 	GetUserJwtRequestSchema,
@@ -31,7 +32,15 @@ import { create, fromBinary, toBinary } from "@oh-my-pi/pi-catalog/discovery/pro
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { DEVIN_DEFAULT_BASE_URL, devinCliMetadata } from "@oh-my-pi/pi-catalog/wire/devin";
 import { decodeDevinUnaryMessage } from "@oh-my-pi/pi-catalog/wire/devin-proto";
-import { isRecord, logger, parseStreamingJsonThrottled, sanitizeText } from "@oh-my-pi/pi-utils";
+import {
+	bindSendCredential,
+	currentSendCredential,
+	isRecord,
+	logger,
+	parseStreamingJsonThrottled,
+	sanitizeText,
+	unboundFetch,
+} from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
 
@@ -239,11 +248,17 @@ export const streamDevin: StreamFunction<"devin-agent"> = (
 
 		try {
 			const fetchImpl = options?.fetch ?? fetch;
+			const credential = options?.sendCredential;
+			// GetUserJwt and AssignModel are derived steps of the chat's credential: they carry no entry and take
+			// no claim, so the chat stays the call's first physical send, and they read the key the chat uses now.
+			const derivedFetch = unboundFetch(fetchImpl);
+			const currentKey = await currentSendCredential(credential?.source);
+			const apiKey = credential && currentKey !== undefined ? credential.derive(currentKey).apiKey : options?.apiKey;
 			const baseUrl = (model.baseUrl || DEVIN_API_URL).replace(/\/+$/, "");
-			const auth = await fetchDevinAuthMetadata(options?.apiKey, baseUrl, fetchImpl, options?.signal);
+			const auth = await fetchDevinAuthMetadata(apiKey, baseUrl, derivedFetch, options?.signal);
 			const chatBaseUrl = auth.baseUrl ?? baseUrl;
 			const turn: DevinTurn = {
-				apiKey: options?.apiKey,
+				apiKey,
 				userJwt: auth.userJwt,
 				cascadeId: options?.conversationId ?? options?.sessionId ?? crypto.randomUUID(),
 				// Foreign ids (cross-model calls and their results alike): Responses
@@ -265,38 +280,69 @@ export const streamDevin: StreamFunction<"devin-agent"> = (
 			// assignment JWT on the chat request that shares the cascade id.
 			let assignment: ModelAssignment | undefined;
 			if (model.compat.modelRouter) {
-				assignment = await assignDevinModel(model, turn, chatBaseUrl, fetchImpl, options?.signal);
+				assignment = await assignDevinModel(model, turn, chatBaseUrl, derivedFetch, options?.signal);
 				output.upstreamModel = assignment.modelUid;
 			}
 			let request = buildDevinChatRequest(model, context, options, turn, assignment);
 			const replacementRequest = await options?.onPayload?.(request, model);
 			if (replacementRequest !== undefined) request = replacementRequest as typeof request;
-			const reqBytes = toBinary(GetChatMessageRequestSchema, request);
-			// A small request goes out plain and without `connect-content-encoding`,
-			// so no server sees an encoding it never has to decode.
-			const compress = reqBytes.byteLength >= MIN_COMPRESSED_BODY_BYTES;
-			const chatBody = compress ? await gzipAsync(reqBytes) : reqBytes;
-			const compressedBytes = compress ? chatBody.byteLength : undefined;
+			const chatBody = await encodeDevinChat(request);
 			logger.debug("devin: sending chat request", {
 				model: model.id,
 				tools: context.tools?.length ?? 0,
-				requestBytes: reqBytes.byteLength,
-				compressedBytes,
+				requestBytes: chatBody.requestBytes,
+				compressedBytes: chatBody.compressedBytes,
 			});
-			const frame = frameConnectMessage(chatBody, compress ? CONNECT_COMPRESSED_FLAG : 0);
 
-			const response = await fetchImpl(chatBaseUrl + CHAT_MESSAGE_PATH, {
+			// The JWTs a key minted, so a later chat that resolves a new key mints them once from it.
+			const minted = new Map<string | undefined, Promise<DevinChatCredential>>([
+				[apiKey, Promise.resolve({ userJwt: auth.userJwt, assignment })],
+			]);
+			const mint = async (key: string): Promise<DevinChatCredential> => {
+				const { userJwt } = await fetchDevinAuthMetadata(key, baseUrl, derivedFetch, options?.signal);
+				return {
+					userJwt,
+					assignment: model.compat.modelRouter
+						? await assignDevinModel(
+								model,
+								{ ...turn, apiKey: key, userJwt },
+								chatBaseUrl,
+								derivedFetch,
+								options?.signal,
+							)
+						: undefined,
+				};
+			};
+			const chatFetch = credential
+				? bindSendCredential(derivedFetch, credential.source, async rawKey => {
+						const key = credential.derive(rawKey).apiKey;
+						let fields = minted.get(key);
+						if (!fields) {
+							fields = mint(key);
+							minted.set(key, fields);
+						}
+						const body = await encodeDevinChat(rekeyDevinChatRequest(request, key, await fields));
+						return {
+							body: body.frame,
+							headers:
+								body.compressedBytes !== undefined
+									? { set: { "connect-content-encoding": "gzip" } }
+									: { remove: ["connect-content-encoding"] },
+						};
+					})
+				: fetchImpl;
+			const response = await chatFetch(chatBaseUrl + CHAT_MESSAGE_PATH, {
 				method: "POST",
 				headers: {
 					"content-type": "application/connect+proto",
 					"connect-protocol-version": "1",
-					...(compress ? { "connect-content-encoding": "gzip" } : {}),
+					...(chatBody.compressedBytes !== undefined ? { "connect-content-encoding": "gzip" } : {}),
 					"accept-encoding": "identity",
 					"user-agent": "connect-go/1.18.1 (go1.26.3)",
 					"connect-accept-encoding": "gzip",
 					...options?.headers,
 				},
-				body: frame,
+				body: chatBody.frame,
 				signal: options?.signal,
 			});
 
@@ -343,8 +389,8 @@ export const streamDevin: StreamFunction<"devin-agent"> = (
 								message: trailerError.message,
 								...(trailerError.detail ? { detail: trailerError.detail } : {}),
 								rawTrailer: trailerError.raw,
-								requestBytes: reqBytes.byteLength,
-								compressedBytes,
+								requestBytes: chatBody.requestBytes,
+								compressedBytes: chatBody.compressedBytes,
 								tools: context.tools?.length ?? 0,
 								messages: context.messages.length,
 								hadOutput: firstTokenTime !== undefined,
@@ -388,8 +434,8 @@ export const streamDevin: StreamFunction<"devin-agent"> = (
 									logger.warn("devin: treating large-history invalid_argument as context overflow", {
 										model: model.id,
 										historyBytes,
-										requestBytes: reqBytes.byteLength,
-										compressedBytes,
+										requestBytes: chatBody.requestBytes,
+										compressedBytes: chatBody.compressedBytes,
 									});
 								}
 							}
@@ -562,6 +608,50 @@ interface DevinTurn {
 	cascadeId: string;
 	/** History already run through {@link transformMessages}, shared by both calls. */
 	messages: Message[];
+}
+
+/** The derived credentials a chat carries for one key. */
+interface DevinChatCredential {
+	userJwt: string;
+	/** A router model's assignment, which AssignModel made with that key. */
+	assignment: ModelAssignment | undefined;
+}
+
+interface DevinChatBody {
+	requestBytes: number;
+	/** Set when the frame carries the request gzipped. */
+	compressedBytes: number | undefined;
+	frame: Uint8Array;
+}
+
+/** A small request goes out plain and without `connect-content-encoding`, so no server sees an encoding it never has to decode. */
+async function encodeDevinChat(request: GetChatMessageRequest): Promise<DevinChatBody> {
+	const requestBytes = toBinary(GetChatMessageRequestSchema, request);
+	const compress = requestBytes.byteLength >= MIN_COMPRESSED_BODY_BYTES;
+	const chatBody = compress ? await gzipAsync(requestBytes) : requestBytes;
+	return {
+		requestBytes: requestBytes.byteLength,
+		compressedBytes: compress ? chatBody.byteLength : undefined,
+		frame: frameConnectMessage(chatBody, compress ? CONNECT_COMPRESSED_FLAG : 0),
+	};
+}
+
+/** `request` carrying `apiKey` and the credentials minted from it; every other field stays as the caller left it. */
+function rekeyDevinChatRequest(
+	request: GetChatMessageRequest,
+	apiKey: string,
+	minted: DevinChatCredential,
+): GetChatMessageRequest {
+	const { assignment } = minted;
+	return create(GetChatMessageRequestSchema, {
+		...request,
+		metadata: create(MetadataSchema, {
+			...request.metadata,
+			apiKey: devinCliMetadata(apiKey).apiKey,
+			userJwt: minted.userJwt,
+		}),
+		...(assignment ? { chatModelUid: assignment.modelUid, modelAssignmentJwt: assignment.assignmentJwt } : undefined),
+	});
 }
 
 async function fetchDevinAuthMetadata(

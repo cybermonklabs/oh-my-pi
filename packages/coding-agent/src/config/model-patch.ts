@@ -7,7 +7,7 @@ import { openrouterDecisionsBaseUrl } from "@oh-my-pi/pi-catalog/provider-models
 import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
 import { apiServesKind, modelKind, type ModelKind, runnerApiKind } from "@oh-my-pi/pi-catalog/types";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import { createConfigHeaderResolver } from "./resolve-config-value";
+import { createConfigHeaderResolver, modelHeaderSource } from "./resolve-config-value";
 import { SPECIAL_MODEL_MANAGER_PROVIDER_IDS } from "./model-provider-discovery";
 import type { ModelOverride } from "./models-config-schema";
 /** Provider override config (baseUrl, headers, apiKey, compat, transport). */
@@ -95,21 +95,19 @@ export function mergeDiscoveredModel<TApi extends Api>(
 ): Model<TApi> {
 	if (existing) {
 		const supportsTools = model.supportsTools ?? existing.supportsTools;
+		const resolveHeaders = createConfigHeaderResolver(
+			[modelHeaderSource(existing), modelHeaderSource(model), providerOverride?.headers],
+			{
+				authHeader: providerOverride?.authHeader,
+				apiKeyConfig: providerOverride?.apiKey,
+			},
+		);
 		const merged = buildModel({
 			...toModelSpec(model),
 			baseUrl: resolveProviderBaseUrl(model.api, model.baseUrl ?? existing.baseUrl, providerOverride),
 			headers: undefined,
-			resolveHeaders: createConfigHeaderResolver(
-				[
-					existing.resolveHeaders ?? existing.headers,
-					model.resolveHeaders ?? model.headers,
-					providerOverride?.headers,
-				],
-				{
-					authHeader: providerOverride?.authHeader,
-					apiKeyConfig: providerOverride?.apiKey,
-				},
-			),
+			resolveHeaders,
+			credentialHeaders: resolveHeaders?.credentialHeaders,
 			transport: providerOverride?.transport ?? existing.transport ?? model.transport,
 			remoteCompaction: mergeProviderRemoteCompactionConfig(
 				mergeRemoteCompactionConfig(existing.remoteCompaction, model.remoteCompaction),
@@ -121,14 +119,16 @@ export function mergeDiscoveredModel<TApi extends Api>(
 		return Bun.deepEquals(merged, model) ? model : merged;
 	}
 	if (providerOverride) {
+		const resolveHeaders = createConfigHeaderResolver([modelHeaderSource(model), providerOverride.headers], {
+			authHeader: providerOverride.authHeader,
+			apiKeyConfig: providerOverride.apiKey,
+		});
 		const merged = buildModel({
 			...toModelSpec(model),
 			baseUrl: resolveProviderBaseUrl(model.api, model.baseUrl, providerOverride),
 			headers: undefined,
-			resolveHeaders: createConfigHeaderResolver([model.resolveHeaders ?? model.headers, providerOverride.headers], {
-				authHeader: providerOverride.authHeader,
-				apiKeyConfig: providerOverride.apiKey,
-			}),
+			resolveHeaders,
+			credentialHeaders: resolveHeaders?.credentialHeaders,
 			...(providerOverride.transport !== undefined ? { transport: providerOverride.transport } : {}),
 			remoteCompaction: mergeProviderRemoteCompactionConfig(
 				model.remoteCompaction,
@@ -263,6 +263,7 @@ export interface ModelPatch {
 	preferWebsockets?: boolean;
 	headers?: Record<string, string>;
 	resolveHeaders?: Model<Api>["resolveHeaders"];
+	credentialHeaders?: Model<Api>["credentialHeaders"];
 	compat?: ModelSpec<Api>["compat"];
 	contextPromotionTarget?: string;
 	compactionModel?: string;
@@ -324,16 +325,16 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 	let compat: ModelSpec<Api>["compat"];
 	if (transport === "merge") {
 		if (patch.headers || patch.resolveHeaders) {
+			const resolveHeaders = createConfigHeaderResolver([modelHeaderSource(base), modelHeaderSource(patch)]);
 			result.headers = undefined;
-			result.resolveHeaders = createConfigHeaderResolver([
-				base.resolveHeaders ?? base.headers,
-				patch.resolveHeaders ?? patch.headers,
-			]);
+			result.resolveHeaders = resolveHeaders;
+			result.credentialHeaders = resolveHeaders?.credentialHeaders;
 		}
 		compat = mergeCompat(base.compatConfig, patch.compat);
 	} else {
 		result.headers = patch.headers;
 		result.resolveHeaders = patch.resolveHeaders;
+		result.credentialHeaders = patch.credentialHeaders;
 		compat = patch.compat;
 		// A same-id definition that omits a lifetime or kind must not carry the
 		// previous route's configuration; buildModel reapplies policy for the new route.

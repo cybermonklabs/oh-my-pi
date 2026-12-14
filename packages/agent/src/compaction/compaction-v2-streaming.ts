@@ -8,6 +8,7 @@
  */
 
 import type { Api, CodexCompactionContext, FetchImpl, Model, ProviderSessionState } from "@oh-my-pi/pi-ai";
+import { NO_AUTH_SENTINEL } from "@oh-my-pi/pi-ai/auth-retry";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/providers/openai-codex-compaction";
 import { applyCodexResponsesLiteShape } from "@oh-my-pi/pi-ai/providers/openai-codex/request-transformer";
@@ -21,7 +22,9 @@ import {
 	parseAzureDeploymentNameMap,
 	resolveOpenAIRequestSetup,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import type { ApiKeyReread } from "@oh-my-pi/pi-ai/utils/call-key";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
+import type { CallCredential } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { isBedrockOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
 import {
@@ -32,7 +35,19 @@ import {
 	OPENAI_HEADER_VALUES,
 	OPENAI_HEADERS,
 } from "@oh-my-pi/pi-catalog/wire/codex";
-import { $env, isUnexpectedSocketCloseMessage, logger, ptree, stringifyJson, toError } from "@oh-my-pi/pi-utils";
+import {
+	$env,
+	bindSendCredential,
+	type CredentialPatch,
+	createSendCredentialSource,
+	isCredentialFailure,
+	isUnexpectedSocketCloseMessage,
+	logger,
+	preparedFetch,
+	ptree,
+	stringifyJson,
+	toError,
+} from "@oh-my-pi/pi-utils";
 import { appendAzureApiVersion, resolveAzureOpenAiBaseUrl } from "./azure-openai-endpoint";
 import { prepareBedrockCompactionRequest } from "./bedrock";
 
@@ -275,14 +290,19 @@ export async function requestCompactionV2Streaming(
 		codexCompaction?: CodexCompactionContext;
 		preferWebsockets?: boolean;
 		codexAccessPrograms?: boolean;
+		/** Read the key again for each later send of the call ({@link ApiKeyReread}, from `withAuth`). */
+		rereadApiKey?: ApiKeyReread;
 	},
 ): Promise<CompactionV2Response> {
-	let fetchImpl: FetchImpl = options?.fetch ?? globalThis.fetch;
+	const source = createSendCredentialSource({ admitted: apiKey, reread: options?.rereadApiKey, signal });
+	let rawFetch: FetchImpl = options?.fetch ?? globalThis.fetch;
+	let deriveKey = (key: string): string => key;
 	if (isBedrockOpenAIUrl(model.baseUrl)) {
 		({
 			model,
 			apiKey,
-			fetch: fetchImpl,
+			fetch: rawFetch,
+			deriveKey,
 		} = await prepareBedrockCompactionRequest(model, apiKey, options?.fetch, signal));
 	}
 	const endpoint = getCompactionV2Endpoint(model);
@@ -307,6 +327,16 @@ export async function requestCompactionV2Streaming(
 			}),
 		});
 	}
+	const sendModel = model;
+	// A SigV4-signed Bedrock request carries no key, so nothing of it is the source's to rebuild.
+	const keySource = apiKey === NO_AUTH_SENTINEL ? undefined : source;
+	const fetchImpl = bindSendCredential(preparedFetch(rawFetch), keySource, rawKey =>
+		compactionV2Credential(sendModel, deriveKey(rawKey), request, codexMetadata),
+	);
+	const sendCredential: CallCredential | undefined = keySource && {
+		source: keySource,
+		derive: rawKey => ({ apiKey: deriveKey(rawKey), patch: {} }),
+	};
 	let lastError: Error | undefined;
 
 	for (let attempt = 0; attempt <= V2_COMPACTION_MAX_RETRIES; attempt++) {
@@ -318,10 +348,14 @@ export async function requestCompactionV2Streaming(
 				codexCompaction: options?.codexCompaction,
 				preferWebsockets: options?.preferWebsockets,
 				codexAccessPrograms: options?.codexAccessPrograms,
+				codexFetch: rawFetch,
+				sendCredential,
 			});
 		} catch (err) {
 			const error = toError(err);
 			if (signal?.aborted) throw error;
+			// The next attempt would need the same credential, whatever the failure's text says.
+			if (isCredentialFailure(err)) throw err;
 
 			if (isRetryableCompactionError(error) && attempt < V2_COMPACTION_MAX_RETRIES) {
 				lastError = error;
@@ -334,7 +368,6 @@ export async function requestCompactionV2Streaming(
 				if (signal?.aborted) throw error;
 				continue;
 			}
-
 			throw error;
 		}
 	}
@@ -355,6 +388,9 @@ async function attemptCompactionV2Streaming(
 		codexCompaction?: CodexCompactionContext;
 		preferWebsockets?: boolean;
 		codexAccessPrograms?: boolean;
+		/** The fetch below the call's binding, which the Codex transport binds with its own builder. */
+		codexFetch: FetchImpl;
+		sendCredential?: CallCredential;
 	},
 ): Promise<CompactionV2Response> {
 	// Faithful to Codex: append the compaction trigger as the final input item
@@ -376,7 +412,8 @@ async function attemptCompactionV2Streaming(
 		const eventStream = await openCodexCompactionEventStream(model, body, {
 			apiKey,
 			signal,
-			fetch: fetchImpl,
+			sendCredential: options.sendCredential,
+			fetch: options.codexFetch,
 			sessionId: request.sessionId,
 			providerSessionState: options.providerSessionState,
 			preferWebsockets: options.preferWebsockets,
@@ -482,6 +519,36 @@ function buildCompactionV2Headers(
 	if (codexMetadata) Object.assign(headers, codexMetadata.headers);
 
 	return headers;
+}
+
+/**
+ * The fields of a V2 compaction request that `apiKey` sets, by name, as
+ * {@link buildCompactionV2Headers} builds them: the key header, and on Codex
+ * the account and residency the key names. A field the key does not give is
+ * removed.
+ */
+function compactionV2Credential(
+	model: Model,
+	apiKey: string,
+	request: CompactionV2Request,
+	codexMetadata: OpenAICodexCompatibilityMetadata | undefined,
+): CredentialPatch {
+	const api = compactionV2Api(model);
+	const owned: string[] = [];
+	if (api === "azure-openai-responses") owned.push("api-key");
+	else owned.push("authorization");
+	if (api === "openai-codex-responses" || model.provider === "openai-codex") {
+		owned.push(OPENAI_HEADERS.ACCOUNT_ID, OPENAI_HEADERS.RESIDENCY);
+	}
+	const built = Object.entries(buildCompactionV2Headers(model, apiKey, request, codexMetadata));
+	const set: Record<string, string> = {};
+	const remove: string[] = [];
+	for (const name of owned) {
+		const field = built.find(([key]) => key.toLowerCase() === name.toLowerCase());
+		if (field) set[field[0]] = field[1];
+		else remove.push(name);
+	}
+	return { headers: { set, remove } };
 }
 
 interface CompactionV2CollectionState {

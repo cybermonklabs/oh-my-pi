@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { OmpErrors, type } from "@oh-my-pi/omptype";
 import type { ProviderFileReference } from "@oh-my-pi/pi-ai";
-import { isEnoent } from "@oh-my-pi/pi-utils";
+import { type CredentialPatchBuilder, isEnoent } from "@oh-my-pi/pi-utils";
 import type { RemoteDeleteAction } from "./publication";
 
 /** Model providers whose official APIs support reusable uploaded-file references. */
@@ -42,6 +42,8 @@ export interface ProviderFileHandle {
 export interface ProviderFileClient {
 	/** Provider implemented by this client. */
 	readonly provider: ProviderFileProvider;
+	/** The credential fields this provider sends from a raw key, by name; a later send of the call rebuilds them. */
+	readonly credential?: CredentialPatchBuilder;
 	/** Upload bytes once and return their durable provider-native handle. */
 	upload(request: ProviderFileUploadRequest): Promise<ProviderFileHandle>;
 	/** Delete a handle previously produced by this provider client. */

@@ -15,6 +15,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import type { EmbeddingModel } from "fastembed";
+import { bindAttemptCredential } from "./call-credential";
 import { loadFastembed, withEmbedSessionBudget } from "./fastembed-runtime";
 import {
 	type EmbeddingOutput,
@@ -428,7 +429,7 @@ async function embedApiBatch(texts: readonly string[]): Promise<EmbeddingMatrix 
 		// rotation) when `apiKey` is a resolver. The 429 backoff stays inside
 		// the attempt via fetchWithRetry. An empty static key attempts without
 		// an Authorization header (local/proxy setups).
-		const response = await withAuth(apiKey, async key => {
+		const response = await withAuth(apiKey, async (key, reread) => {
 			const headers: Record<string, string> = {
 				"Content-Type": "application/json",
 				...getOpenRouterHeaders(),
@@ -443,6 +444,7 @@ async function embedApiBatch(texts: readonly string[]): Promise<EmbeddingMatrix 
 				signal: AbortSignal.timeout(30000),
 				maxAttempts: 3,
 				defaultDelayMs: attempt => 2 ** attempt * 1000,
+				fetch: bindAttemptCredential(fetch, key, reread),
 			});
 			if (res.status === 401) {
 				// Keep the provider's denial text: the log can only show what the error carries.

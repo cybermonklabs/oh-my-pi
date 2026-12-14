@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Memory extraction, embedding and remote completion retries use refreshed credentials when a configured command key reaches its age limit.
+
 ## [18.18.4] - 2026-11-09
 
 ### Fixed

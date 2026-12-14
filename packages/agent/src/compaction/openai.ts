@@ -15,6 +15,7 @@
  *   with `{ summary, shortSummary? }`.
  */
 
+import { NO_AUTH_SENTINEL } from "@oh-my-pi/pi-ai/auth-retry";
 import { attach, create, Flag, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { getCodexAttestationHeader } from "@oh-my-pi/pi-ai/providers/openai-codex-attestation";
 import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/providers/openai-codex-compaction";
@@ -50,6 +51,7 @@ import {
 	stripOpenAIResponsesOutputOnlyStatusesForReplay,
 	truncateResponseItemId,
 } from "@oh-my-pi/pi-ai/utils";
+import type { ApiKeyReread } from "@oh-my-pi/pi-ai/utils/call-key";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { isBedrockOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
 import {
@@ -62,8 +64,12 @@ import {
 } from "@oh-my-pi/pi-catalog/wire/codex";
 import {
 	$env,
+	bindSendCredential,
+	type CredentialPatch,
+	createSendCredentialSource,
 	isRecord,
 	logger,
+	preparedFetch,
 	prompt,
 	ptree,
 	stringifyJson,
@@ -887,11 +893,20 @@ export async function requestOpenAiRemoteCompaction(
 		codexCompaction?: CodexCompactionContext;
 		/** Forwarded to {@link trimRemoteCompactionInputToContextWindow}. */
 		rewriteOutputs?: boolean;
+		/** Read the key again for a later send of the call ({@link ApiKeyReread}, from `withAuth`). */
+		rereadApiKey?: ApiKeyReread;
 	},
 ): Promise<OpenAiRemoteCompactionResponse> {
-	let fetchImpl: FetchImpl = opts?.fetch ?? fetch;
+	const source = createSendCredentialSource({ admitted: apiKey, reread: opts?.rereadApiKey, signal });
+	let rawFetch: FetchImpl = opts?.fetch ?? fetch;
+	let deriveKey = (key: string): string => key;
 	if (isBedrockOpenAIUrl(model.baseUrl)) {
-		({ model, apiKey, fetch: fetchImpl } = await prepareBedrockCompactionRequest(model, apiKey, opts?.fetch, signal));
+		({
+			model,
+			apiKey,
+			fetch: rawFetch,
+			deriveKey,
+		} = await prepareBedrockCompactionRequest(model, apiKey, opts?.fetch, signal));
 	}
 	const endpoint = resolveOpenAiCompactEndpoint(model);
 	const requestModel = resolveOpenAiCompactModel(model);
@@ -1005,6 +1020,12 @@ export async function requestOpenAiRemoteCompaction(
 		}
 	}
 
+	const sendModel = model;
+	const fetchImpl = bindSendCredential(
+		preparedFetch(rawFetch),
+		apiKey === NO_AUTH_SENTINEL ? undefined : source,
+		rawKey => openAiRemoteCompactionCredential(sendModel, deriveKey(rawKey)),
+	);
 	const response = await fetchImpl(endpoint, {
 		method: "POST",
 		headers,
@@ -1058,6 +1079,35 @@ export async function requestOpenAiRemoteCompaction(
 	return { provider: model.provider, replacementHistory, compactionItem };
 }
 
+/** Azure's key header, which carries the key itself rather than a bearer. */
+const AZURE_KEY_HEADER = "api-key";
+
+/**
+ * The fields of a `/responses/compact` request that `apiKey` sets, by name: the
+ * key header unless a model header replaces it, and on Codex the account,
+ * residency and attestation the key names.
+ */
+async function openAiRemoteCompactionCredential(model: Model, apiKey: string): Promise<CredentialPatch> {
+	const compactionApi = model.remoteCompaction?.api ?? model.api;
+	const azure = compactionApi === "azure-openai-responses";
+	const keyHeader = azure ? AZURE_KEY_HEADER : "Authorization";
+	const replaced = Object.keys(model.headers ?? {}).some(name => name.toLowerCase() === keyHeader.toLowerCase());
+	const set: Record<string, string> = replaced ? {} : { [keyHeader]: azure ? apiKey : `Bearer ${apiKey}` };
+	if (model.provider !== "openai-codex" && compactionApi !== "openai-codex-responses") return { headers: { set } };
+	const remove: string[] = [];
+	const accountId = getCodexAccountId(apiKey);
+	if (accountId) set[OPENAI_HEADERS.ACCOUNT_ID] = accountId;
+	else remove.push(OPENAI_HEADERS.ACCOUNT_ID);
+	const residency: Record<string, string> = {};
+	applyCodexResidencyHeader(residency, apiKey);
+	if (residency[OPENAI_HEADERS.RESIDENCY]) set[OPENAI_HEADERS.RESIDENCY] = residency[OPENAI_HEADERS.RESIDENCY];
+	else remove.push(OPENAI_HEADERS.RESIDENCY);
+	const attestation = await getCodexAttestationHeader(accountId);
+	if (attestation) set[OPENAI_HEADERS.ATTESTATION] = attestation;
+	else remove.push(OPENAI_HEADERS.ATTESTATION);
+	return { headers: { set, remove } };
+}
+
 /**
  * Generic remote-compaction POST. Two wire shapes are auto-selected by
  * endpoint suffix so a single `compaction.remoteEndpoint` setting can point at
@@ -1085,6 +1135,8 @@ export async function requestRemoteCompaction(
 		model?: Model;
 		apiKey?: string;
 		onPayload?: SimpleStreamOptions["onPayload"];
+		/** Read the key again for a later send of the call ({@link ApiKeyReread}, from `withAuth`). */
+		rereadApiKey?: ApiKeyReread;
 	},
 ): Promise<RemoteCompactionResponse> {
 	let endpointPath = endpoint;
@@ -1095,6 +1147,8 @@ export async function requestRemoteCompaction(
 	}
 	const isChatCompletions = /\/chat\/completions\/?$/.test(endpointPath);
 	const headers = new Headers({ "content-type": "application/json" });
+	// The bearer is the key's only on a chat-completions route without a configured `Authorization`.
+	let bearerKey: string | undefined;
 	if (isChatCompletions) {
 		if (opts?.apiKey) headers.set("Authorization", `Bearer ${opts.apiKey}`);
 		const model = opts?.model;
@@ -1107,6 +1161,10 @@ export async function requestRemoteCompaction(
 		if (configuredHeaders) {
 			for (const name in configuredHeaders) headers.set(name, configuredHeaders[name]!);
 		}
+		const configuredBearer = Object.keys(configuredHeaders ?? {}).some(
+			name => name.toLowerCase() === "authorization",
+		);
+		if (!configuredBearer && opts?.apiKey) bearerKey = opts.apiKey;
 	}
 
 	let body: unknown = isChatCompletions
@@ -1123,7 +1181,14 @@ export async function requestRemoteCompaction(
 	const replacement = await opts?.onPayload?.(body, opts.model, signal);
 	if (replacement !== undefined) body = replacement;
 
-	const response = await (opts?.fetch ?? fetch)(endpoint, {
+	const fetchImpl = bindSendCredential(
+		preparedFetch(opts?.fetch ?? fetch),
+		bearerKey === undefined
+			? undefined
+			: createSendCredentialSource({ admitted: bearerKey, reread: opts?.rereadApiKey, signal }),
+		key => ({ headers: { set: { Authorization: `Bearer ${key}` } } }),
+	);
+	const response = await fetchImpl(endpoint, {
 		method: "POST",
 		headers,
 		body: stringifyJson(body),

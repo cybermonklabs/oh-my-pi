@@ -1,6 +1,8 @@
 import { type } from "@oh-my-pi/omptype";
+import { isCredentialFailure } from "@oh-my-pi/pi-utils";
 import type { Api, FetchImpl, ModelSpec, Provider } from "../types";
 import { discoveryFetch } from "../utils";
+import { bearerCredential, bindDiscoveryCredential, type DiscoveryKeySource } from "./key-source";
 
 const MODELS_PATH = "/models";
 
@@ -95,7 +97,7 @@ export interface OpenAICompatibleModelMapperContext<TApi extends Api> {
 /**
  * Options for fetching and normalizing OpenAI-compatible `/models` catalogs.
  */
-export interface FetchOpenAICompatibleModelsOptions<TApi extends Api> {
+export interface FetchOpenAICompatibleModelsOptions<TApi extends Api> extends DiscoveryKeySource {
 	/** API type assigned to normalized models. */
 	api: TApi;
 	/** Provider id assigned to normalized models. */
@@ -156,7 +158,12 @@ export async function fetchOpenAICompatibleModels<TApi extends Api>(
 		requestHeaders.Authorization = `Bearer ${options.apiKey}`;
 	}
 
-	const fetchImpl = discoveryFetch(options.fetch);
+	const fetchImpl = bindDiscoveryCredential(
+		discoveryFetch(options.fetch),
+		options,
+		options.apiKey || undefined,
+		bearerCredential,
+	);
 	const query = options.query ? `?${new URLSearchParams(options.query)}` : "";
 	const fetchPayload = async (signal?: AbortSignal): Promise<unknown | null> => {
 		let response: Response;
@@ -166,7 +173,8 @@ export async function fetchOpenAICompatibleModels<TApi extends Api>(
 				headers: requestHeaders,
 				signal,
 			});
-		} catch {
+		} catch (error) {
+			if (isCredentialFailure(error)) throw error;
 			return null;
 		}
 

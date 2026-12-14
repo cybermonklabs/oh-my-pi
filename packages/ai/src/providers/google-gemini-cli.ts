@@ -14,7 +14,13 @@ import {
 	getAntigravityModelWireProfile,
 	getGeminiCliHeaders,
 } from "@oh-my-pi/pi-catalog/wire/gemini-headers";
-import { extractHttpStatusFromError, fetchWithRetry, readSseJson } from "@oh-my-pi/pi-utils";
+import {
+	extractHttpStatusFromError,
+	fetchWithRetry,
+	isCredentialFailure,
+	readSseJson,
+	unboundFetch,
+} from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { oauthAccountKey } from "../auth/types";
 import type {
@@ -30,7 +36,7 @@ import type {
 	ThinkingContent,
 	ToolCall,
 } from "../types";
-import { normalizeSystemPrompts } from "../utils";
+import { getHeaderCaseInsensitive, normalizeSystemPrompts } from "../utils";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { extractGoogleValidationUrl, formatGoogleValidationRequiredMessage } from "../utils/google-validation";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
@@ -39,6 +45,7 @@ import { armPreResponseTimeout, getStreamFirstEventTimeoutMs, iterateWithIdleTim
 // the stream provider trusts the access token threaded through `options.apiKey`.
 import { normalizeSchemaForCCA } from "../utils/schema";
 import { StreamMarkupHealing, type StreamMarkupHealingEvent } from "../utils/stream-markup-healing";
+import { bindCallCredential } from "../utils/transport-fetch";
 import { prepareAnthropicImageContext } from "./anthropic-images";
 import forcedToolDirective from "./google-antigravity-forced-tool.md" with { type: "text" };
 import type { Content, FunctionCallingConfigMode, ThinkingConfig } from "./google-shared";
@@ -605,7 +612,8 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 			}
 			// The backend gates newer models on the client version; a process that
 			// skipped discovery (fresh model cache) must still send the current one.
-			if (isAntigravity) await ensureAntigravityVersion(options?.fetch ?? fetch, options?.signal);
+			// The version probe carries no key, so it takes neither the call's entry nor its claim.
+			if (isAntigravity) await ensureAntigravityVersion(unboundFetch(options?.fetch ?? fetch), options?.signal);
 			// Antigravity mirrors the native Go client: no `Accept`, gzip only, and
 			// no Claude-thinking beta on Claude 5.x (the compat flag scopes it).
 			const requestHeaders = {
@@ -619,6 +627,24 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 					: {}),
 				...options?.headers,
 			};
+			// A caller `Authorization` replaces the parsed bearer, so the key does not own it.
+			const ownsBearer = getHeaderCaseInsensitive(options?.headers, "authorization") === undefined;
+			// Model headers never reach this wire, so neither do the marked names the generic build sets.
+			const unsentModelHeaders = (model.credentialHeaders ?? [])
+				.map(mark => mark.name)
+				.filter(name => getHeaderCaseInsensitive(options?.headers, name) === undefined);
+			const sendFetch =
+				options?.fetch &&
+				bindCallCredential(options.fetch, options.sendCredential, key => {
+					const credentials = parseGeminiCliCredentials(key);
+					return {
+						headers: {
+							set: ownsBearer ? { Authorization: `Bearer ${credentials.accessToken}` } : undefined,
+							remove: unsentModelHeaders,
+						},
+						body: JSON.stringify({ ...requestBody, project: credentials.projectId }),
+					};
+				});
 			const requestBodyJson = JSON.stringify(requestBody);
 			rawRequestDump = {
 				provider: model.provider,
@@ -972,7 +998,7 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 							maxAttempts: isLastEndpoint ? MAX_RETRIES + 1 : 1,
 							defaultDelayMs: attempt => BASE_DELAY_MS * 2 ** attempt,
 							maxDelayMs: options?.maxRetryDelayMs ?? RATE_LIMIT_BUDGET_MS,
-							fetch: options?.fetch,
+							fetch: sendFetch,
 							timeout: false,
 						});
 					} finally {
@@ -1021,7 +1047,7 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 								throw new AIError.ConfigurationError("Missing request URL");
 							}
 
-							currentResponse = await (options?.fetch ?? fetch)(requestUrl, {
+							currentResponse = await (sendFetch ?? fetch)(requestUrl, {
 								method: "POST",
 								headers: requestHeaders,
 								body: requestBodyJson,
@@ -1110,6 +1136,7 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 					}
 					break;
 				} catch (error) {
+					if (isCredentialFailure(error)) throw error;
 					const status = extractHttpStatusFromError(error);
 					if (
 						!isLastEndpoint &&

@@ -1,7 +1,16 @@
 import type { Model } from "@oh-my-pi/pi-catalog/types";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
-import { errorMessage, ImageApiError, imageBaseUrl, modelHeaders, usageFromWire, validateImageInput } from "./shared";
+import {
+	errorMessage,
+	ImageApiError,
+	imageBaseUrl,
+	markedHeaderValues,
+	mediaSendFetch,
+	modelHeaders,
+	usageFromWire,
+	validateImageInput,
+} from "./shared";
 import type { GeneratedImage, ImageGenerationOptions, ImageGenerationRequest, ImageGenerationResult } from "./types";
 
 interface GeminiPart {
@@ -73,8 +82,11 @@ export async function generateGoogleImage(
 	};
 	const response = await withAuth(
 		options.apiKey,
-		async key => {
-			const result = await fetchImpl(
+		async (key, reread) => {
+			const send = mediaSendFetch(fetchImpl, key, reread, options.signal, next => ({
+				headers: { set: { ...markedHeaderValues(model, next), "x-goog-api-key": next } },
+			}));
+			const result = await send(
 				`${imageBaseUrl(model)}/models/${encodeURIComponent(model.requestModelId ?? model.id)}:generateContent`,
 				{
 					method: "POST",

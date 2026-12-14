@@ -3,6 +3,7 @@ import type { Api, Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { USER_AGENT } from "@oh-my-pi/pi-utils";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { bearerCredential, mediaSendFetch } from "../images/shared";
 import { SPEECH_FORMAT_MIME_TYPES, type SpeechFormat, type SpeechOptions, type SpeechResult } from "./types";
 
 const SPEECH_TIMEOUT_MS = 60_000;
@@ -24,9 +25,10 @@ export async function postSpeechRequest(
 	const label = `${model.provider}/${model.id}`;
 	const audio = await withAuth(
 		options.apiKey,
-		async key => {
+		async (key, reread) => {
 			const configuredHeaders = model.resolveHeaders ? await model.resolveHeaders(signal) : model.headers;
-			const response = await fetchImpl(`${model.baseUrl.replace(/\/+$/, "")}${path}`, {
+			const send = mediaSendFetch(fetchImpl, key, reread, signal, next => bearerCredential(model, next));
+			const response = await send(`${model.baseUrl.replace(/\/+$/, "")}${path}`, {
 				method: "POST",
 				headers: {
 					...configuredHeaders,

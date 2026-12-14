@@ -3,7 +3,8 @@ import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { Api, FetchImpl, Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { type ApiKey, NO_AUTH_SENTINEL, withAuth } from "../auth-retry";
 import * as AIError from "../error";
-import { modelHeaders } from "../images/shared";
+import { bearerCredential, markedHeaderValues, mediaSendFetch, modelHeaders } from "../images/shared";
+import { getHeaderCaseInsensitive } from "../utils";
 import { mergeHeaders } from "../providers/anthropic-headers";
 import type { RerankRequest, RerankResult } from "./types";
 
@@ -99,14 +100,21 @@ export async function rerankOpenRouter(
 	const fetchImpl = options.fetch ?? fetch;
 	const response = await withAuth(
 		options.apiKey,
-		async key => {
-			const attempt = await fetchImpl(`${model.baseUrl.replace(/\/+$/, "")}/rerank`, {
+		async (key, reread) => {
+			const configured = await modelHeaders(model, options.signal);
+			const configuredAuthorization = getHeaderCaseInsensitive(configured, "authorization") !== undefined;
+			const send = mediaSendFetch(fetchImpl, key, reread, options.signal, next =>
+				configuredAuthorization || next === NO_AUTH_SENTINEL
+					? { headers: { set: markedHeaderValues(model, next) } }
+					: bearerCredential(model, next),
+			);
+			const attempt = await send(`${model.baseUrl.replace(/\/+$/, "")}/rerank`, {
 				method: "POST",
 				// A configured Authorization (any case) replaces the bearer, and a
 				// keyless provider's sentinel is never sent as one.
 				headers: mergeHeaders(
 					key === NO_AUTH_SENTINEL ? undefined : { Authorization: `Bearer ${key}` },
-					await modelHeaders(model, options.signal),
+					configured,
 					{ Accept: "application/json", "Content-Type": "application/json" },
 				),
 				body,
