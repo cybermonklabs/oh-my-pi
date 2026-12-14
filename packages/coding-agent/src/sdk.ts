@@ -4889,6 +4889,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					...streamOptions,
 					promptCacheKey: streamOptions?.promptCacheKey ?? session?.getPromptCacheKeyForModel(streamModel),
 					forceReasoningOff: externalThinking || streamOptions?.forceReasoningOff,
+					// With another route for this model, a rate limit reaches turn recovery
+					// after one request instead of the provider resending it.
+					...(session?.hasRateLimitFallback(streamModel) ? { retryRateLimits: false } : {}),
 				};
 				// The provider calls `onPayload` as it sends, past any wait for an in-flight
 				// slot: the prompt cache entry's lifetime starts there, not here.

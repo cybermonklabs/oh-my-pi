@@ -1812,6 +1812,7 @@ function mapOptionsForApi<TApi extends Api>(
 		headers: options?.headers,
 		initiatorOverride: options?.initiatorOverride,
 		maxRetryDelayMs: options?.maxRetryDelayMs,
+		retryRateLimits: options?.retryRateLimits,
 		metadata: options?.metadata,
 		loopGuard: options?.loopGuard,
 		taskBudget: options?.taskBudget,

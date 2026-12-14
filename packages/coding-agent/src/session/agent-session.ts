@@ -16366,4 +16366,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	consumeActiveFallbackCreditRedemption(targetModel?: Model): AnthropicFallbackCreditHandle | undefined {
 		return this.#recovery.consumeActiveFallbackCreditRedemption(targetModel);
 	}
+
+	/** Whether a rate limit on `model` has another route now (see {@link TurnRecovery.hasRateLimitFallback}). */
+	hasRateLimitFallback(model: Model): boolean {
+		return this.#recovery.hasRateLimitFallback(model);
+	}
 }

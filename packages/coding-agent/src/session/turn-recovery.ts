@@ -395,6 +395,12 @@ export class TurnRecovery {
 	readonly #unexpectedStopJudgeTimeoutMs: number;
 	#retryAbortController: AbortController | undefined;
 	#retryAttempt = 0;
+	/**
+	 * Fallback candidates (`RetryFallbackSelector.raw`) whose key a walk of the
+	 * current saga resolved to nothing: {@link hasRateLimitFallback} skips them
+	 * while the saga lasts. Cleared when a saga starts.
+	 */
+	#retryWalkKeyless = new Set<string>();
 	#genericAbortStreak = 0;
 	/**
 	 * Selectors a classifier refusal has already moved off in the current retry saga; see the walk
@@ -1986,6 +1992,44 @@ export class TurnRecovery {
 		);
 	}
 
+	/**
+	 * Whether a rate limit on `model` has another route now: retries and model
+	 * fallback are on, `retry.fallbackOn` admits a failure that is no usage limit,
+	 * and a chain candidate after `model` passes the walk's synchronous checks
+	 * ({@link #usableRetryFallbackModel}, and the switch changes the request) and
+	 * is not one whose key a walk of this saga resolved to nothing. The session
+	 * then asks the provider not to resend a 429 itself, so the refusal reaches
+	 * the chain walk after one request.
+	 */
+	hasRateLimitFallback(model: Model): boolean {
+		const retrySettings = cfgRetry.get(this.#host.settings);
+		if (!retrySettings.enabled || !retrySettings.modelFallback || this.#host.modelFallbackDisabled?.()) return false;
+		if (!retryFallbackAdmits(retrySettings.fallbackOn, false)) return false;
+		const selector = formatRetryFallbackSelector(model, this.#host.thinkingLevel());
+		return this.retryFallbackChainKeys(selector, model).some(role =>
+			this.findRetryFallbackCandidates(role, selector, model).some(candidate => {
+				if (this.#retryAttempt > 0 && this.#retryWalkKeyless.has(candidate.raw)) return false;
+				const candidateModel = this.#usableRetryFallbackModel(candidate);
+				return candidateModel !== undefined && !this.#isNoOpRetryFallback(candidateModel, candidate);
+			}),
+		);
+	}
+
+	/**
+	 * The model a fallback candidate resolves to when the session could switch to
+	 * it now: not cooling, auth configured, within the effort ceiling, and its
+	 * window holds the live context (issue #8065).
+	 */
+	#usableRetryFallbackModel(candidate: RetryFallbackSelector): Model | undefined {
+		if (this.isRetryFallbackSelectorSuppressed(candidate)) return undefined;
+		const resolved = resolveModelOverride([candidate.raw], this.#host.modelRegistry, this.#host.settings);
+		const candidateModel = resolved.model ?? this.#host.modelRegistry.find(candidate.provider, candidate.id);
+		if (!candidateModel || !this.#host.modelRegistry.hasConfiguredAuth(candidateModel)) return undefined;
+		const ceiling = this.#host.thinkingLevelCeiling();
+		if (ceiling !== undefined && !modelSupportsEffortCeiling(candidateModel, ceiling)) return undefined;
+		return this.#host.contextFitsModel(candidateModel) ? candidateModel : undefined;
+	}
+
 	async #maybeApplyUsageAwareFallback(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean> {
 		if (!cfgRetryUsageAwareFallback.get(this.#host.settings)) return false;
 		const currentModel = this.#host.model();
@@ -2112,17 +2156,10 @@ export class TurnRecovery {
 		signal: AbortSignal,
 	): Promise<{ role: string; selector: RetryFallbackSelector; apiKey: string } | undefined> {
 		const stale = () => signal.aborted || !modelsAreEqual(this.#host.model(), currentModel);
-		const ceiling = this.#host.thinkingLevelCeiling();
 		for (const role of this.retryFallbackChainKeys(currentSelector, currentModel)) {
 			for (const candidate of this.findRetryFallbackCandidates(role, currentSelector, currentModel)) {
-				if (this.isRetryFallbackSelectorSuppressed(candidate)) continue;
-				const resolved = resolveModelOverride([candidate.raw], this.#host.modelRegistry, this.#host.settings);
-				const candidateModel = resolved.model ?? this.#host.modelRegistry.find(candidate.provider, candidate.id);
-				if (!candidateModel || !this.#host.modelRegistry.hasConfiguredAuth(candidateModel)) continue;
-				if (ceiling !== undefined && !modelSupportsEffortCeiling(candidateModel, ceiling)) continue;
-				// Skip a candidate whose window cannot hold the live context so we
-				// never switch onto an oversized request (issue #8065).
-				if (!this.#host.contextFitsModel(candidateModel)) continue;
+				const candidateModel = this.#usableRetryFallbackModel(candidate);
+				if (!candidateModel) continue;
 				try {
 					const candidateHealth = await this.#host.modelRegistry.authStorage.health.model(
 						candidateModel.provider,
@@ -2423,7 +2460,10 @@ export class TurnRecovery {
 				} catch (error) {
 					if (!(error instanceof AIError.MissingApiKeyError)) throw error;
 				}
-				if (!apiKey) continue;
+				if (!apiKey) {
+					this.#retryWalkKeyless.add(selector.raw);
+					continue;
+				}
 				const previousEditMode = this.#host.resolveActiveEditMode();
 				const previousSystemPrompt = [...this.#host.agent.state.systemPrompt];
 				const previousTools = [...this.#host.agent.state.tools];
@@ -2681,7 +2721,10 @@ export class TurnRecovery {
 		const classifierRefusal = this.isClassifierRefusal(message);
 
 		const generation = this.#host.promptGeneration();
-		if (this.#retryAttempt === 0) this.#genericAbortStreak = 0;
+		if (this.#retryAttempt === 0) {
+			this.#genericAbortStreak = 0;
+			this.#retryWalkKeyless.clear();
+		}
 		this.#retryAttempt++;
 		this.#genericAbortStreak =
 			message.errorMessage !== undefined && Object.hasOwn(GENERIC_ABORT_MESSAGES, message.errorMessage)

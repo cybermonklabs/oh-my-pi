@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A rate limit (HTTP 429) on a model that has a usable fallback now reaches the fallback chain after one request on Anthropic Messages, OpenAI chat completions (Kimi Code and Synthetic included), OpenAI Responses, Azure OpenAI Responses and GitLab Duo; the provider no longer resends it first, so a refusing primary costs one request instead of about a minute each time the session tries it. A session whose chain has no model it could switch to keeps the provider's retries
+
 ## [18.18.6] - 2026-11-09
 
 ### Added

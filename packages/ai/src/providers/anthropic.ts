@@ -3699,9 +3699,13 @@ const streamAnthropicOnce = (
 						firstTokenTime === undefined &&
 						!streamedReplayUnsafeContent &&
 						AIError.isProviderRetryableError(streamFailure);
+					// A caller that can send the request to another model gets a rate
+					// limit after one request: its fallback, not this loop, owns the wait.
+					const rateLimitForCaller = options?.retryRateLimits === false && AIError.status(streamFailure) === 429;
 					if (
 						activeAbortTracker.wasCallerAbort() ||
 						providerRetryAttempt >= PROVIDER_MAX_RETRIES ||
+						rateLimitForCaller ||
 						(!canRetryTransientEnvelopeFailure && !canRetryProviderFailure)
 					) {
 						throw streamFailure;

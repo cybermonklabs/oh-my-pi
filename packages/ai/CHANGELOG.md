@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `retryRateLimits` stream option: a caller that can send a request to another model sets it to `false`, and the Anthropic Messages, OpenAI chat-completions, OpenAI Responses and Azure OpenAI Responses providers then return an HTTP 429 after one request, with its retry hint in the error, instead of resending it first (up to 10 times on Anthropic Messages)
+
 ## [18.18.4] - 2026-11-09
 
 ### Added
