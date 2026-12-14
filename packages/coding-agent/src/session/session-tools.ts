@@ -792,6 +792,7 @@ export class SessionTools {
 			cwd: this.#host.sessionManager.getCwd(),
 			disabledExtensions: cfgDisabledExtensions.get(this.#host.settings),
 			extensionRoots: this.#host.effectiveExtensionRoots(),
+			extensionDirectories: this.#extensionSkillDirectories,
 		});
 		return { discovered, skillsSettings };
 	}
