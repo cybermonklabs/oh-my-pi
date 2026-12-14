@@ -110,6 +110,8 @@ interface Upstream {
 	requests: Record<string, number>;
 	/** Refuse `model` with a 429 (`retry-after: 2`); with `forMs`, only that long after its next request. */
 	refuse(model: string, forMs?: number): void;
+	/** Answer `model` with a 403 permission error, which no layer resends. */
+	deny(model: string): void;
 	/** Settles once `model` has served a reply. */
 	servedBy(model: string): Promise<void>;
 	/** Filler words after each later served reply's title marker. */
@@ -120,6 +122,7 @@ function startUpstream(): Upstream {
 	let padWords = 0;
 	const requests: Record<string, number> = {};
 	const refusals = new Map<string, { forMs?: number; until?: number }>();
+	const denied = new Set<string>();
 	const served = new Map<string, PromiseWithResolvers<void>>();
 	const servedSignal = (model: string) => {
 		let signal = served.get(model);
@@ -140,6 +143,12 @@ function startUpstream(): Upstream {
 				refusal.until ??= Date.now() + refusal.forMs;
 				if (Date.now() >= refusal.until) refusals.delete(body.model);
 			}
+			if (denied.has(body.model)) {
+				return Response.json(
+					{ type: "error", error: { type: "permission_error", message: `No access to ${body.model}` } },
+					{ status: 403 },
+				);
+			}
 			if (refusals.has(body.model)) {
 				return new Response(RATE_LIMIT_BODY, {
 					status: 429,
@@ -155,6 +164,7 @@ function startUpstream(): Upstream {
 		origin: server.url.origin,
 		requests,
 		refuse: (model, forMs) => refusals.set(model, { forMs }),
+		deny: model => denied.add(model),
 		servedBy: model => servedSignal(model).promise,
 		pad: words => {
 			padWords = words;
@@ -246,10 +256,11 @@ describe("auto-compaction's candidate walk", () => {
 		keyless: string[],
 		roles: Record<string, string>,
 		refuseAForMs?: number,
+		options: { keylessKey?: string; healthyA?: boolean; beforeCompaction?: () => Promise<void> } = {},
 	): Promise<{ upstream: Upstream; summary: string | undefined; refusedRequests: number }> {
 		mockSchedulerWaitWithClock();
 		const upstream = startUpstream();
-		const registry = createRegistry(upstream, keyed, keyless);
+		const registry = createRegistry(upstream, keyed, keyless, options.keylessKey);
 		const session = await createSession(
 			registry,
 			A,
@@ -272,7 +283,8 @@ describe("auto-compaction's candidate walk", () => {
 		upstream.pad(0);
 		await session.prompt("second task");
 		await session.waitForIdle();
-		upstream.refuse(A, refuseAForMs);
+		if (!options.healthyA) upstream.refuse(A, refuseAForMs);
+		await options.beforeCompaction?.();
 		const before = upstream.requests[A] ?? 0;
 		await session.runIdleCompaction();
 		const entry = session.sessionManager.getEntries().findLast(item => item.type === "compaction");
@@ -302,6 +314,35 @@ describe("auto-compaction's candidate walk", () => {
 		expect(summary).toContain(`served by ${A}`);
 		expect(refusedRequests).toBeGreaterThan(1);
 		expect(upstream.requests[B] ?? 0).toBe(0);
+	});
+
+	// Whether a later candidate could take the summary is judged without
+	// resolving its key: that can run a key command, and a healthy summarizer
+	// would wait on it for a fallback it never uses.
+	it("summarizes on a healthy model without running a fallback's key command", async () => {
+		const keyDir = TempDir.createSync("@pi-rate-limit-side-key-");
+		cleanups.push(() => keyDir.removeSync());
+		const ran = keyDir.join("ran");
+		const { upstream, summary } = await compactAfterTwoTurns(
+			[A],
+			[B],
+			{ smol: selector(KEYLESS_PROVIDER, B) },
+			undefined,
+			{
+				keylessKey: `!touch ${ran}`,
+				healthyA: true,
+				// Only the compaction is under test: anything earlier that ran the command is forgotten.
+				beforeCompaction: async () => {
+					await Bun.file(ran)
+						.delete()
+						.catch(() => {});
+				},
+			},
+		);
+
+		expect(summary).toContain(`served by ${A}`);
+		expect(upstream.requests[B] ?? 0).toBe(0);
+		expect(await Bun.file(ran).exists()).toBe(false);
 	});
 });
 
@@ -383,11 +424,12 @@ describe("the title generator's model list", () => {
 		keyless: string[],
 		roles: Record<string, string>,
 		refuseAForMs?: number,
+		options: { keylessKey?: string; healthyA?: boolean } = {},
 	): Promise<{ upstream: Upstream; title: string | null }> {
 		mockSchedulerWaitWithClock();
 		const upstream = startUpstream();
-		upstream.refuse(A, refuseAForMs);
-		const registry = createRegistry(upstream, keyed, keyless);
+		if (!options.healthyA) upstream.refuse(A, refuseAForMs);
+		const registry = createRegistry(upstream, keyed, keyless, options.keylessKey);
 		const settings = Settings.isolated({ ...RETRY_SETTINGS, modelRoles: roles });
 		const title = await generateSessionTitle(
 			"Investigate the resolver",
@@ -424,6 +466,26 @@ describe("the title generator's model list", () => {
 		expect(upstream.requests[A]).toBeGreaterThan(1);
 		expect(upstream.requests[B] ?? 0).toBe(0);
 	});
+
+	// Whether a later title model could take the request is judged without
+	// resolving its key: that can run a key command, and a healthy title model
+	// would wait on it for a fallback it never uses.
+	it("titles on a healthy model without running a fallback's key command", async () => {
+		const keyDir = TempDir.createSync("@pi-rate-limit-side-key-");
+		cleanups.push(() => keyDir.removeSync());
+		const ran = keyDir.join("ran");
+		const { upstream, title } = await titleWith(
+			[A],
+			[B],
+			{ tiny: selector(PROVIDER, A), commit: selector(KEYLESS_PROVIDER, B) },
+			undefined,
+			{ keylessKey: `!touch ${ran}`, healthyA: true },
+		);
+
+		expect(title?.toLowerCase()).toContain(A);
+		expect(upstream.requests[A]).toBe(1);
+		expect(await Bun.file(ran).exists()).toBe(false);
+	});
 });
 
 describe("omp auth-gateway stdio's selector candidates", () => {
@@ -432,11 +494,18 @@ describe("omp auth-gateway stdio's selector candidates", () => {
 		chain: string[],
 		stream: boolean | undefined,
 		refuseAForMs?: number,
-		options: { keyless?: string[]; keylessKey?: string; path?: string; healthyA?: boolean } = {},
+		options: {
+			keyless?: string[];
+			keylessKey?: string;
+			path?: string;
+			healthyA?: boolean;
+			setup?: (upstream: Upstream) => void;
+		} = {},
 	): Promise<{ upstream: Upstream; status: number; text: string }> {
 		mockSchedulerWaitWithClock();
 		const upstream = startUpstream();
 		if (!options.healthyA) upstream.refuse(A, refuseAForMs);
+		options.setup?.(upstream);
 		const registry = createRegistry(upstream, keyed, options.keyless, options.keylessKey);
 		const settings = Settings.isolated({
 			...RETRY_SETTINGS,
@@ -524,6 +593,27 @@ describe("omp auth-gateway stdio's selector candidates", () => {
 		expect(status).toBe(200);
 		expect(text).toContain(`served by ${B}`);
 		expect(upstream.requests[A]).toBe(1);
+	});
+
+	// A's rate limit is taken after one request, and no later candidate serves:
+	// B fails for its own reason and C holds no key. A then gets the provider's
+	// retries it gave up, and its short cap clears inside them, as it did before
+	// this walk took rate limits early.
+	it.each<{ name: string; setup: (upstream: Upstream) => void }>([
+		{ name: "is rate limited too", setup: upstream => upstream.refuse(B) },
+		{ name: "refuses access", setup: upstream => upstream.deny(B) },
+	])("returns to the refusing model with its retries when the next candidate $name", async ({ setup }) => {
+		const { upstream, status, text } = await ask(
+			[A, B],
+			[selector(PROVIDER, B), selector(KEYLESS_PROVIDER, C)],
+			false,
+			SHORT_CAP_MS,
+			{ keyless: [C], setup },
+		);
+
+		expect(status).toBe(200);
+		expect(text).toContain(`served by ${A}`);
+		expect(upstream.requests[A]).toBeGreaterThan(1);
 	});
 
 	// Whether a later candidate could take the request is judged without

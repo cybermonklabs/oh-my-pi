@@ -179,25 +179,22 @@ function getTitleModels(registry: ModelRegistry, settings: Settings, currentMode
 }
 
 /**
- * Whether a model at or after `from` is one the title walk could use: it skips
- * a model whose credentials do not resolve, so that is what this asks. A lookup
- * that fails answers `false` instead of failing the attempt it was asked for:
- * an unknown next model is not one to give up the provider's retries for.
+ * Whether a later model in `walk`'s first pass has auth configured, so it could
+ * take a request a rate limit refuses. This resolves no key (that can run a key
+ * command, and the healthy model asked about would wait on it); a model that
+ * turns out keyless is skipped when the walk reaches it, and the walk's second
+ * pass covers that. A registry that cannot answer counts as no.
  */
-async function hasUsableTitleModel(
-	models: Model<Api>[],
+function hasUsableTitleModel(
+	walk: ReadonlyArray<{ model: Model<Api>; firstPass: boolean }>,
 	from: number,
-	registry: Pick<ModelRegistry, "getApiKey">,
-	sessionId?: string,
-): Promise<boolean> {
-	for (let index = from; index < models.length; index++) {
-		try {
-			if (await registry.getApiKey(models[index], sessionId)) return true;
-		} catch {
-			return false;
-		}
+	registry: Pick<ModelRegistry, "hasConfiguredAuth">,
+): boolean {
+	try {
+		return walk.slice(from).some(next => next.firstPass && registry.hasConfiguredAuth(next.model));
+	} catch {
+		return false;
 	}
-	return false;
 }
 
 /**
@@ -355,7 +352,12 @@ async function generateTitleOnlineWithModels(
 	const systemPrompt = titleSystemPrompt ? [titleSystemPrompt, TITLE_MARKER_INSTRUCTION] : [TITLE_SYSTEM_PROMPT];
 	const userMessage = formatTitleUserMessage(firstMessage);
 
-	for (const [index, model] of models.entries()) {
+	// Each model once, then each one whose rate limit the walk took after one
+	// request (below), now with the provider's retries: a walk whose later
+	// models all failed still gives that model the wait a short cap clears inside.
+	const walk = models.map(model => ({ model, firstPass: true }));
+	for (let step = 0; step < walk.length; step++) {
+		const { model, firstPass } = walk[step];
 		const modelName = `${model.provider}/${model.id}`;
 		const modelContext = {
 			titleSessionId: sessionId,
@@ -398,10 +400,9 @@ async function generateTitleOnlineWithModels(
 			// request is already recorded; metadataResolver can then return the correct
 			// account_uuid rather than the snapshot-at-call-site value.
 			const metadata = metadataResolver?.(model.provider);
-			// A later model this walk could use makes a resend of a rate limit pure
-			// latency: the walk skips a model whose credentials do not resolve, so
-			// that is what it asks of the models after this one.
-			const nextModelUsable = await hasUsableTitleModel(models, index + 1, registry, sessionId);
+			// A later model with auth configured makes a resend of a rate limit pure
+			// latency: the walk, not the provider, owns the move.
+			const nextModelUsable = firstPass && hasUsableTitleModel(walk, step + 1, registry);
 
 			// Title generation is a 3-7 word task, but the ceiling has to survive
 			// backends that ignore `disableReasoning` (see TITLE_MAX_TOKENS above).
@@ -466,6 +467,7 @@ async function generateTitleOnlineWithModels(
 					stopReason: response.stopReason,
 					errorMessage: response.errorMessage,
 				});
+				if (nextModelUsable && response.errorStatus === 429) walk.push({ model, firstPass: false });
 				continue;
 			}
 

@@ -3751,24 +3751,6 @@ export class SessionMaintenance {
 		return candidates;
 	}
 
-	/**
-	 * Whether a candidate at or after `from` is one a compaction walk could move
-	 * to: the walk skips a candidate whose credentials do not resolve, so that
-	 * is what it asks. A lookup that fails answers `false` instead of failing
-	 * the attempt it was asked for: an unknown next candidate is not one to give
-	 * up the provider's retries for.
-	 */
-	async #hasUsableCompactionCandidate(candidates: Model[], from: number): Promise<boolean> {
-		for (let index = from; index < candidates.length; index++) {
-			try {
-				if (await this.#host.modelRegistry.getApiKey(candidates[index], this.#host.sessionId())) return true;
-			} catch {
-				return false;
-			}
-		}
-		return false;
-	}
-
 	#buildCompactionAuthError(): Error {
 		const currentModel = this.#model;
 		if (!currentModel) {
@@ -5923,9 +5905,14 @@ export class SessionMaintenance {
 						(reason === "threshold" ? "pre_turn" : reason === "idle" ? "standalone_turn" : "mid_turn"),
 				});
 
-				for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex++) {
-					const candidate = candidates[candidateIndex];
-					const hasMoreCandidates = candidateIndex < candidates.length - 1;
+				// Each candidate once, then each one whose rate limit the walk took
+				// after one request (below), now with the provider's retries: a walk
+				// whose later candidates all failed still gives that model the wait a
+				// short per-minute cap clears inside.
+				const walk = candidates.map(candidate => ({ candidate, firstPass: true }));
+				for (let step = 0; step < walk.length; step++) {
+					const { candidate, firstPass } = walk[step];
+					const hasMoreCandidates = step < walk.length - 1;
 					const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
 					if (!apiKey) continue;
 					if (
@@ -5935,11 +5922,17 @@ export class SessionMaintenance {
 					) {
 						throw nativeCompactionFailure.error;
 					}
-					// A later candidate this walk could use makes a provider resend of a
+					// A later candidate with auth configured makes a provider resend of a
 					// rate limit pure latency: the walk, not the provider, owns the move.
+					// This resolves no key (that can run a key command, which would delay
+					// this request for a candidate that may never serve); one that turns
+					// out keyless is skipped above, and the second pass covers it.
 					const nextCandidateUsable =
+						firstPass &&
 						nativeCompactionFailure === undefined &&
-						(await this.#hasUsableCompactionCandidate(candidates, candidateIndex + 1));
+						walk
+							.slice(step + 1)
+							.some(next => next.firstPass && this.#host.modelRegistry.hasConfiguredAuth(next.candidate));
 
 					let attempt = 0;
 					while (true) {
@@ -6025,10 +6018,9 @@ export class SessionMaintenance {
 							}
 							// A rate limit the next candidate can take: another request on
 							// this one re-hits the same cap, so the walk moves on instead
-							// of spending its budget here. The last usable candidate keeps
-							// the retries (and the provider's), so a short per-minute cap
-							// still clears inside the attempt. A usage limit keeps the
-							// wait policy below, `retry.waitForUsageReset` included.
+							// of spending its budget here, and comes back to this model in
+							// its second pass if no later candidate serves. A usage limit
+							// keeps the wait policy below, `retry.waitForUsageReset` included.
 							if (
 								nextCandidateUsable &&
 								!AIError.is(id, AIError.Flag.UsageLimit) &&
@@ -6044,6 +6036,7 @@ export class SessionMaintenance {
 								} else {
 									lastError = error;
 								}
+								walk.push({ candidate, firstPass: false });
 								break;
 							}
 
