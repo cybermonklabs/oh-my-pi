@@ -39,8 +39,8 @@ export interface RecentProbeOptions {
 	tree: string;
 	label: string;
 	/**
-	 * The measured children's cwd. By default the cwd session 27 records: RPC `open_session` switches only to a
-	 * session recorded under the process's cwd.
+	 * The measured children's cwd. By default the cwd session 27 records: RPC `open_session` refuses to switch to a
+	 * session that records another cwd than the process's.
 	 */
 	cwd?: string;
 	adminDsn: string;
@@ -299,6 +299,7 @@ async function probeRecentSurface(
 				launched: true,
 				database: runDb,
 				argv,
+				cwd,
 				pid: child!.pid,
 				response,
 				ms,

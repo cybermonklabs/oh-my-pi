@@ -205,8 +205,9 @@ keeps the run database and run directory for inspection.
 
 - `--continue`: the window starts before launching the normal CLI in RPC mode and ends after its
   `ready` frame and the response to `get_state`.
-- `open_session`: a second normal CLI starts in a separate empty directory. After `ready` and the
-  existing 12-second statistics settle, the window covers the real request through its response.
+- `open_session`: a second normal CLI starts with an empty `--session-dir`, in the same cwd. After
+  `ready` and the existing 12-second statistics settle, the window covers the real request through its
+  response.
 
 Each surface copies the existing seeded template independently. `--state` is the existing consumer
 fixture receipt, with `sessionsRoot`, `agentDir`, `seededTemplate`, `headRevision`, successful `steps`,
@@ -228,10 +229,10 @@ bun --preload "$NATIVE_OBSERVER" "$HARNESS/cli.ts" recent \
 `HARNESS` is this directory in the repaired source. `TREE` is the source tree to measure, independently
 of the harness tree. Use the same harness, original fixture receipt and template for the frozen source
 and repaired source, with a different output name for each. Both CLIs start in the cwd session 27's
-header records: RPC `open_session` switches only to a session recorded under the process's cwd, and
-answers `cancelled` from any other. `--cwd` names another start directory. The normal harness DSN refusals
-and fixture lock apply. `--timeout` defaults to 1800 seconds; `--keep` retains the copied databases and
-run directories. Both surfaces are recorded before an assessment failure exits with code 2.
+header records: RPC `open_session` answers `cancelled` for a session that records another cwd than the
+process's. `--cwd` names another start directory; each record holds the `cwd` it used. The normal harness
+DSN refusals and fixture lock apply. `--timeout` defaults to 1800 seconds; `--keep` retains the copied
+databases and run directories. Both surfaces are recorded before an assessment failure exits with code 2.
 
 The native observer is the existing external route's preload, not a new observer. It must propagate
 itself into `Bun.spawn` children despite `cleanEnv`. Bind the target source archive/seal and its matched
@@ -248,9 +249,10 @@ precondition phase on a direct connection to the copied run database. It reads t
 rows and each file's row content and ordered parts (`omp_session_files` and `omp_session_files_parts`)
 and verifies that the directory holds the exact 30 fixture paths in strictly decreasing modification-time
 order, each with contiguous bytes matching `byte_len` and a valid session header naming its expected ID,
-with zero messages in sessions 29 and 28 and at least one message in session 27. The observed files are
-retained under `precondition` beside the bound fixture `receipt`, rather than authored constants. If the
-precondition fails, the child is not launched (`launched: false`) and the command fails.
+with zero messages in sessions 29 and 28, at least one message in session 27, and a cwd in session 27's
+header, where the children start. The observed files are retained under `precondition` beside the bound
+fixture `receipt`, rather than authored constants. If the precondition fails, the child is not launched
+(`launched: false`) and the command fails.
 
 The optimized assertion requires one range read whose **actual lower and upper bounds** are
 `D/` and `D0` (where `D` is the seeded directory), returning **30 metadata rows** in one completion with
@@ -331,9 +333,10 @@ bun test packages/coding-agent/scripts/session-store-harness/recent.test.ts
 ```
 
 They cover duplicate directory reads, neighboring/superset/ambiguous/malformed ranges, advisor-prefix
-attribution, missing or invalid fixture sessions, mis-sized directory row counts, wrong candidate files,
-repeated opening reads, whole metadata loads, retention of out-of-window costs, and saved-record
-reclassification without replacing original evidence or accepting incomplete captures.
+attribution, missing or invalid fixture sessions, a selected session with no cwd, mis-sized directory row
+counts, wrong candidate files, repeated opening reads, whole metadata loads, retention of out-of-window
+costs, and saved-record reclassification without replacing original evidence or accepting incomplete
+captures.
 Run them from the repository root through the deployment's verification route.
 
 ## Report: `report`
