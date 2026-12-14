@@ -1754,6 +1754,8 @@ export class ModelRegistry {
 		// A pi-native gateway and a `discovery:` entry have their own roster rules.
 		if (!baseUrl || (runtime?.transport ?? config?.transport) === "pi-native") return false;
 		if (this.#discoverableProviders.some(discovery => discovery.provider === providerId)) return false;
+		// So has an extension's own `fetchDynamicModels` (a runtime model manager).
+		if (this.#runtimeModelManagers.has(providerId)) return false;
 		const origin = URL.parse(baseUrl)?.origin;
 		const vendor = vendorOrigins(providerId);
 		return origin !== undefined && vendor.size > 0 && !vendor.has(origin) && !declaresOwnAuthority(providerId);

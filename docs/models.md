@@ -466,9 +466,10 @@ listed model over the catalog's:
 
 A provider is at another endpoint when the origin of its `baseUrl` (scheme, host and port) is
 not that of its vendor's default discovery address or bundled models. At the vendor's own
-endpoint, and for providers whose catalog entry or discovery already makes discovery
-authoritative (for example `typesafe`), nothing changes. Google's native model list is asked of
-the configured `baseUrl` too.
+endpoint, for providers whose catalog entry or discovery already makes discovery authoritative
+(for example `typesafe`), and for a provider an extension registers with its own
+`fetchDynamicModels`, nothing changes. Google's native model list is asked of the configured
+`baseUrl` too.
 
 A models.yml entry under a name of your own that sets `api` to `anthropic-messages`,
 `openai-responses`, `openai-completions` or `google-generative-ai` and a `baseUrl`, but declares
