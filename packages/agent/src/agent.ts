@@ -1097,6 +1097,14 @@ export class Agent {
 	modelCallScope: object | undefined;
 
 	/**
+	 * Wraps each run this agent makes (`prompt`, `continue`): its model sends, its tool execution and its
+	 * queued-message hooks all run inside `runScope(fn)`, so an async context the owner sets there (a turn's
+	 * refusal scope, say) covers the whole run, also when the run starts inside another context. Unset, a run
+	 * runs in its caller's context.
+	 */
+	runScope: (<T>(fn: () => T) => T) | undefined;
+
+	/**
 	 * Static metadata forwarded to every API request when no resolver is installed
 	 * (e.g. `metadata.user_id` for Anthropic session attribution). Setting this
 	 * clears any installed resolver.
@@ -3091,11 +3099,16 @@ export class Agent {
 		}
 	}
 
-	/** Run `fn` with {@link logContext} on every record it logs, in this agent's {@link modelCallScope}. */
+	/**
+	 * Run `fn` with {@link logContext} on every record it logs, in this agent's {@link modelCallScope}, inside
+	 * {@link runScope}.
+	 */
 	#inLogContext<T>(fn: () => T): T {
-		return runInModelCallScope(this.modelCallScope, () =>
-			this.logContext ? logger.withContext(this.logContext, fn) : fn(),
-		);
+		const run = () =>
+			runInModelCallScope(this.modelCallScope, () =>
+				this.logContext ? logger.withContext(this.logContext, fn) : fn(),
+			);
+		return this.runScope ? this.runScope(run) : run();
 	}
 
 	/**

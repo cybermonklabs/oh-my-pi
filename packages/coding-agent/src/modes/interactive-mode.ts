@@ -6977,9 +6977,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			reviewOwner: object;
 			/**
 			 * The pick's origin: `"outside"` for a person's pick in the review, and for an extension's only
-			 * when it passes `origin: "outside"`. The compaction and the prompt the pick starts carry it, and it
-			 * changes no behaviour: no input ends the session's cyber-policy hold, which ends only at its
-			 * deadline (`retry.cyberPolicyCooldownMs`).
+			 * when it passes `origin: "outside"`. The compaction and prompt the pick starts carry it.
 			 */
 			origin: InputOrigin | undefined;
 		},

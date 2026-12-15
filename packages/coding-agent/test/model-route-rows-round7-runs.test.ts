@@ -23,7 +23,6 @@ import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
-import { CyberPolicyClosure } from "@oh-my-pi/pi-coding-agent/session/cyber-policy-closure";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir, withTimeout } from "@oh-my-pi/pi-utils";
@@ -331,7 +330,6 @@ async function runFallbackTask(): Promise<FallbackTaskRun> {
 				"todo.reminders": false,
 				"advisor.enabled": false,
 			}),
-			cyberPolicyClosure: new CyberPolicyClosure(),
 			sessionFile,
 			structured: false,
 			enableLsp: false,

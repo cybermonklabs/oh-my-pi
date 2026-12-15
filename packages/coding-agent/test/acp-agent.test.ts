@@ -3805,7 +3805,7 @@ describe("ACP agent", () => {
 	});
 
 	// An ACP client's built-in command is input from outside the session: the runtime the ACP agent builds for
-	// it carries `origin: "outside"`, so the client's `/compact` ends a cyber-policy hold as a person's does.
+	// it carries `origin: "outside"`, as a person's `/compact` does.
 	it("runs an ACP client's /compact with the origin of input from outside", async () => {
 		const harness = await createHarness();
 		const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });

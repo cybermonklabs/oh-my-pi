@@ -36,6 +36,7 @@ import {
 import { readResumeIdSet } from "@oh-my-pi/pi-coding-agent/session/resume-record";
 import type { CompactionEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { modelCooldownHoldMessage } from "@oh-my-pi/pi-coding-agent/session/model-cooldown-guard";
 import { decodeReducerState } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { unpackOrigins, usageReducer } from "@oh-my-pi/pi-coding-agent/session/session-usage";
@@ -593,12 +594,12 @@ const REFUSAL_MODELS_YML = `providers:
         maxTokens: 128000
 `;
 
-/** OpenAI's refusal of a request it flags for cybersecurity risk: the turn walks to a route of another family. */
-const CYBER_POLICY: MockResponse = {
-	stopReason: "error",
-	errorMessage:
-		"cyber_policy: This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request.",
-};
+/** A model-cooldown hold of the gateway's OpenAI route: the held turn is dropped and walks to another family. */
+function heldOpenAiReply(route: string, modelRegistry: ModelRegistry): MockResponse {
+	const untilMs = Date.now() + 60_000;
+	modelRegistry.suppressSelector(route, untilMs, "cooldown");
+	return { stopReason: "error", errorMessage: modelCooldownHoldMessage(route, untilMs, "cooldown") };
+}
 
 /** A streamed provider reply of `body`'s frames. */
 function sse(body: string): Response {
@@ -1344,9 +1345,9 @@ describe("release readers after a partial resume", () => {
 			unregisterCustomApis(REFUSAL_MOCK_API);
 		});
 
-		// A refusal walks the turn to a route of another family and drops the refused turn, finding its entry and the
-		// rows after it on the whole stored branch; it reads the history first, as a whole-branch walk met the fence.
-		it("drops the refused turn and walks to the next route as after a full resume", async () => {
+		// A failed request walks the turn to a route of another family and drops the failed turn, finding its entry and
+		// the rows after it on the whole stored branch; it reads the history first, as a whole-branch walk met the fence.
+		it("drops the failed turn and walks to the next route as after a full resume", async () => {
 			using dir = TempDir.createSync("@omp-resume-release-refusal-");
 			await Bun.write(path.join(dir.path(), "models.yml"), REFUSAL_MODELS_YML);
 			const f = await generateCompactedSession(dir.path(), { afterCompaction: appendLastTurn });
@@ -1362,6 +1363,8 @@ describe("release readers after a partial resume", () => {
 			try {
 				const [partial, full] = await onBothManagers(f, async manager => {
 					const requested: string[] = [];
+					// Each run starts with no route cooling: the first request reaches the gateway, which holds it.
+					modelRegistry.clearSuppressedSelectors();
 					const mocks = new Map<string, MockModel>();
 					const mockFor = (model: Model): MockModel => {
 						const route = `${model.provider}/${model.id}`;
@@ -1373,7 +1376,7 @@ describe("release readers after a partial resume", () => {
 								handler: () => {
 									requested.push(route);
 									return model.identity.class === "openai"
-										? CYBER_POLICY
+										? heldOpenAiReply(route, modelRegistry)
 										: { content: ["answered by Claude"] };
 								},
 							});

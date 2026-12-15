@@ -231,7 +231,6 @@ import {
 } from "./session/auth-broker-config";
 import type { AuthStorage } from "./session/auth-storage";
 import { CostCapError, type CostGateApi, guardStreamFn } from "./session/cost-gate";
-import type { CyberPolicyClosureApi } from "./session/cyber-policy-closure";
 import {
 	CREDENTIAL_DISABLED_NOTICE_SOURCE,
 	formatCredentialDisabledNotice,
@@ -285,6 +284,7 @@ import {
 } from "./session/session-tools";
 import { anthropicSlowModeHasNoSiblingHeadroom } from "./session/anthropic-slow-mode";
 import { CacheWarmer } from "./session/cache-warmer";
+import { runInRefusalScope } from "./session/refusal-scope";
 import { createSettingsAwareStreamFn, promptCacheModelKey, resolveKimiApiFormat } from "./session/settings-stream-fn";
 import { SnapcompactInlineTransformer } from "./session/snapcompact-inline";
 import { createSnapcompactSavingsRecorder } from "./session/snapcompact-savings-journal";
@@ -818,8 +818,6 @@ export interface CreateAgentSessionOptions {
 	deadline?: number;
 	/** Cost gate of the parent session tree; without one the session starts its own from `session.warnCost` / `session.maxCost`. */
 	costGate?: CostGateApi;
-	/** Cyber-policy closure of the parent session tree; without one the session owns its own. */
-	cyberPolicyClosure?: CyberPolicyClosureApi;
 
 	/** Custom tools to register (in addition to built-in tools). Accepts both CustomTool and ToolDefinition. */
 	customTools?: (CustomTool | ToolDefinition)[];
@@ -2094,7 +2092,9 @@ export function createAutoLearnCaptureRunner(
 				abortCapture();
 				return;
 			}
-			await captureAgent.prompt(captureMessage);
+			// The capture is one refusal operation, opened fresh here at its entry (`refusal-scope.ts`): every send of
+			// its run reads this one scope, and it never inherits the refusal of the turn that triggered it.
+			await runInRefusalScope(() => captureAgent.prompt(captureMessage));
 		} catch (error) {
 			if (!signal?.aborted) throw error;
 		} finally {
@@ -2952,9 +2952,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			},
 			get costGate() {
 				return currentCostGate();
-			},
-			get cyberPolicyClosure() {
-				return session?.cyberPolicyClosure ?? options.cyberPolicyClosure;
 			},
 			isToolActive: name => activeToolNames.has(name),
 			setActiveToolNames,
@@ -5335,11 +5332,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			options.cacheWarming === false
 				? undefined
 				: new CacheWarmer({
-						stream: (model, context, streamOptions) => primaryStreamFn(model, context, streamOptions),
+						// The warmer fires from a timer: its replay is its own operation, never inheriting the turn's refusal
+						// state (`refusal-scope.ts`).
+						stream: (model, context, streamOptions) =>
+							runInRefusalScope(() => primaryStreamFn(model, context, streamOptions)),
 						getPromptTokens: () => session.lastPromptTokens(),
 						getMode: () => cfgProvidersCacheWarming.get(settings),
 						decide: event => extensionRunner.emitCacheWarmingDecision(event),
-						isRouteClosed: model => session.cyberPolicyClosure.isClosed(model),
 					});
 		const transformToolCallArguments = (args: Record<string, unknown>, toolName: string): Record<string, unknown> => {
 			let result = args;
@@ -5716,7 +5715,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		session = new AgentSession({
 			cacheWarmer,
 			costGate: options.costGate,
-			cyberPolicyClosure: options.cyberPolicyClosure,
 			advisorWatchdogPrompt,
 			advisorContextPrompt,
 			advisorMemoryPrompt,
@@ -6508,6 +6506,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					hideThinkingSummary: agent.hideThinkingSummary,
 					maxRetryDelayMs: agent.maxRetryDelayMs,
 					getToolContext: toolCall => toolContextStore.getContext(toolCall),
+					// The capture's sends read the scope its runner opens for the whole capture (`refusal-scope.ts`).
 					streamFn: primaryStreamFn,
 					transformToolCallArguments,
 					// No fallback resolver: only `learn`/`manage_skill` execute here (the rest are refused

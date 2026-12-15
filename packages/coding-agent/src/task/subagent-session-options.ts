@@ -219,7 +219,6 @@ export interface SubagentLivePolicy {
 /** Session options a subagent build takes from the live process: class `L` of the spawn input inventory. */
 type SubagentLiveOptionKeys =
 	| "costGate"
-	| "cyberPolicyClosure"
 	| "getApiKey"
 	| "oauthAccountPools"
 	| "inheritedSessionAgents"
@@ -575,7 +574,6 @@ export function subagentTelemetryConfig(
 export type SubagentSpawnerLiveInputs = Pick<
 	SubagentRunOptions,
 	| "costGate"
-	| "cyberPolicyClosure"
 	| "getApiKey"
 	| "authStorage"
 	| "modelRegistry"
@@ -603,7 +601,6 @@ export type SubagentSpawnerLiveInputs = Pick<
 /** Live inputs of a subagent build that a spawner's inputs give as they are; see {@link spawnerLiveInputs}. */
 type SpawnerLiveInputKeys =
 	| "costGate"
-	| "cyberPolicyClosure"
 	| "getApiKey"
 	| "inheritedSessionAgents"
 	| "contextFiles"
@@ -632,7 +629,6 @@ export function spawnerLiveInputs(
 ): Pick<SubagentLiveInputs, SpawnerLiveInputKeys> {
 	return {
 		costGate: inputs.costGate,
-		cyberPolicyClosure: inputs.cyberPolicyClosure,
 		getApiKey: inputs.getApiKey,
 		inheritedSessionAgents: inputs.inheritedSessionAgents,
 		contextFiles: inputs.contextFiles,
@@ -734,7 +730,6 @@ function subagentBaseOptions(input: SubagentBuildInput): SubagentBaseOptions {
 		// Set by a cold revive only: the cwd of the session its live inputs came from, where it is not the stored one.
 		secretsProjectDirs: live.secretsProjectDirs,
 		costGate: live.costGate,
-		cyberPolicyClosure: live.cyberPolicyClosure,
 		additionalDirectories: policy.additionalDirectories,
 		authStorage: live.authStorage,
 		modelRegistry: live.modelRegistry,

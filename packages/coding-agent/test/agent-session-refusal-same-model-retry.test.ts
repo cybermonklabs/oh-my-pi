@@ -242,9 +242,10 @@ describe("a classifier refusal is retried on the model that refused it before th
 		expect(session?.model?.id).toBe(firstFallback.id);
 	});
 
-	// Control: an OpenAI `cyber_policy` refusal is not a classifier refusal and is never sent
-	// again to the model it refused; the walk may still give the turn to another family.
-	it("sends an OpenAI cyber_policy refusal once and lets another family take the turn", async () => {
+	// An OpenAI `cyber_policy` refusal is never sent again to an OpenAI route, but the turn still walks the chain to
+	// a non-OpenAI model, which answers. (This harness streams past the process guard, so it shows the chain walk;
+	// the OpenAI-route skip is covered in refusal-scope.test.ts and agent-session-cyber-policy-refusal.test.ts.)
+	it("walks an OpenAI cyber_policy refusal to the Anthropic chain model, which answers", async () => {
 		const result = await run({
 			startModel: firstFallback,
 			respond: model =>
@@ -256,9 +257,8 @@ describe("a classifier refusal is retried on the model that refused it before th
 
 		expect(result.requested).toEqual([selector(firstFallback), selector(primary)]);
 		expect(session?.model?.id).toBe(primary.id);
-		expect(result.last.content).toEqual([{ type: "text", text: "claude answered" }]);
-		// One retry in all, the switch: no same-model retry was even scheduled, whether or not
-		// something below turn recovery would have held its request.
-		expect(result.retryStarts).toHaveLength(1);
+		expect(result.last.stopReason).toBe("stop");
+		expect(result.last.content).toContainEqual({ type: "text", text: "claude answered" });
+		expect(result.fallbacks.map(event => event.to)).toContain(selector(primary));
 	});
 });

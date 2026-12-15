@@ -37,7 +37,6 @@ import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { CyberPolicyClosure } from "@oh-my-pi/pi-coding-agent/session/cyber-policy-closure";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -576,7 +575,7 @@ export async function advisorBatch(live: AgentSession, text: string): Promise<vo
 
 /**
  * Moves the clock to `at` (epoch ms): the system time (`setSystemTime`, which code that keeps its own
- * reference to `Date.now` reads, as the cyber_policy closure does) and `Date.now`, which goes on ticking.
+ * reference to `Date.now` reads) and `Date.now`, which goes on ticking.
  */
 export function clockAt(at: number): void {
 	setSystemTime(new Date(at));
@@ -674,7 +673,6 @@ export async function runTaskSubagent(options: {
 				"advisor.enabled": false,
 				...options.settings,
 			}),
-			cyberPolicyClosure: new CyberPolicyClosure(),
 			sessionFile,
 			structured: false,
 			enableLsp: false,

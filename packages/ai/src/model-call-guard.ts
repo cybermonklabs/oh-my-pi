@@ -143,16 +143,15 @@ export function guardModelCall(
  * GitLab Duo workflow socket run (and again on open, in the same step as its goal) and each tool result it
  * returns on a live socket, each pass of the Anthropic provider's retry loop, and pi-agent's remote
  * compaction. A transport not named here reads them once, when its call starts. A send this read holds
- * still ends the call with an error that carries the hold's reason (for the session's hold, it names
- * `cyber_policy`; GitLab Duo's goal-overflow rewrite leaves it as it is). The held call keeps the output
+ * still ends the call with an error that carries the guard's reason (GitLab Duo's goal-overflow rewrite leaves
+ * it as it is). The held call keeps the output
  * streamed before it, with its open text and thinking blocks closed (a held Cursor retry closes the ones the
  * first request left open; GitLab Duo closes them on every error). A held empty-response resend keeps the
  * answer before the resend: Google and Vertex reset the output only once the resend's response is accepted,
  * so a resend held at the regional URL or at the global URL after a regional 404 keeps that answer's thinking
  * and usage; Gemini CLI resets only after the resend's read, and resends only after an answer with no content
  * and no thinking, so it keeps that answer's usage.
- * {@link guardModelCall} reports that final message to its guards like any other; the guards tell it apart
- * from OpenAI's own refusal and do not record it.
+ * {@link guardModelCall} reports that final message to its guards like any other.
  */
 export function modelCallHoldReason(model: Model<Api>): string | undefined {
 	return guards.size === 0 ? undefined : refusal(applicable(), model);
@@ -174,8 +173,8 @@ export function assertModelCallAllowed(model: Model<Api>): void {
  * The URL of a `fetchWithRetry` request for `model`, read through the guards before every attempt: the
  * first and each retry after a backoff. `fetchWithRetry` resolves the URL outside its retry, so a held
  * attempt throws {@link ModelCallRefusedError} out of it unretried, and it leaves the caller's
- * `networkFailureError` as it is (that wraps only transport failures), so the held call keeps its
- * `cyber_policy` name.
+ * `networkFailureError` as it is (that wraps only transport failures), so the held call keeps the guard's
+ * reason.
  */
 export function guardedRequestUrl<U extends string | URL>(model: Model<Api>, url: U): (attempt: number) => U {
 	return () => {

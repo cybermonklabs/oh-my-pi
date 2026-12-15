@@ -32,8 +32,8 @@ const installed = new WeakMap<ModelRegistry, Map<object, InstalledGuard>>();
  * checkpoint runs before each send, a provider's own resends included, so a call can be held after it sent.
  * A walk-only cooldown (`SelectorCooldown.walkOnly`) refuses none: only the router's choices read it, and the
  * session that asks for the route's model still sends to it. The route is the model's `provider/id` with its
- * `@upstream`. `scope` is the session tree's model-call scope, as `installCyberPolicyGuard` takes it. One
- * guard per registry and scope, however many sessions hold it; returns the release.
+ * `@upstream`. `scope` is the session's model-call scope token. One guard per registry and scope;
+ * returns the release.
  */
 export function installModelCooldownGuard(registry: ModelRegistry, scope: object): () => void {
 	let byScope = installed.get(registry);

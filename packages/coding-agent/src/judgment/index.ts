@@ -64,6 +64,7 @@ import { roleCandidatePool } from "../config/model-roles";
 import type { Settings } from "../config/settings";
 import type { CostGateApi } from "../session/cost-gate";
 import type { SessionManager } from "../session/session-manager";
+import { refusalFilteredCandidates, runInRefusalScope } from "../session/refusal-scope";
 import { getTinyLocalModelSpec } from "../tiny/models";
 import localPromptTemplate from "../prompts/system/judgment-local.md" with { type: "text" };
 import { tinyModelClient } from "../tiny/title-client";
@@ -461,85 +462,94 @@ export class ChainJudge implements Judge {
 		// to an implicit (priority-default or session) candidate.
 		const lastExplicitIndex = candidates.findLastIndex(candidate => candidate.explicit);
 		let timedOutBefore = false;
-		for (const [index, candidate] of candidates.entries()) {
-			if (signal?.aborted) {
-				throw signal.reason instanceof Error ? signal.reason : new AIError.AbortError("judgment aborted");
-			}
-			if (timedOutBefore && !candidate.explicit) continue;
-			const configuredFallbackRemains = index < lastExplicitIndex;
-			const identity = formatModelStringWithRouting(candidate.model);
-			const skippedUntil = rejections.get(identity);
-			if (skippedUntil !== undefined) {
-				if (skippedUntil > Date.now()) {
-					lastUnavailable = `${identity} rejected the account recently`;
-					continue;
-				}
-				rejections.delete(identity);
-			}
-			const timeoutKey = `${this.#deps.sessionId ?? ""}\0${identity}`;
-			if (configuredFallbackRemains && (timeouts.get(timeoutKey) ?? 0) > Date.now()) {
-				lastUnavailable = `${identity} timed out recently`;
-				timedOutBefore = true;
-				continue;
-			}
-			// Outside the candidate's failure handling: a refusal ends the judgment.
-			this.#deps.costGate?.admit();
-			const kind = kindOf(candidate);
-			let timeout: AbortSignal | undefined;
-			try {
-				// Image fitting is local work, not evidence that a provider route has stalled.
-				const prepared = prepare ? await untilAborted(signal, () => prepare(candidate.model, kind)) : undefined;
-				timeout = kind === "native" && configuredFallbackRemains ? AbortSignal.timeout(timeoutMs) : undefined;
-				const candidateSignal = timeout ? (signal ? AbortSignal.any([signal, timeout]) : timeout) : signal;
-				const judge = await untilAborted(candidateSignal, () => this.#createJudge(candidate, candidateSignal));
-				if (!judge) {
-					lastUnavailable = `no API key for ${candidate.model.provider}/${candidate.model.id}`;
-					continue;
-				}
-				if (requiresImages && judge.supportsImages !== true) {
-					unsupportedCandidate = true;
-					lastUnavailable = `${identity} does not support image inputs`;
-					continue;
-				}
-				compatibleCandidate = true;
-				return await untilAborted(candidateSignal, () => run(judge, kind, candidate.model, prepared));
-			} catch (error) {
+		// One judgment is one operation: after OpenAI refuses it with `cyber_policy`, no other OpenAI candidate gets
+		// it (`refusal-scope.ts`).
+		return runInRefusalScope(async () => {
+			for (const [index, candidate] of refusalFilteredCandidates(candidates.entries(), ([, entry]) => entry.model)) {
 				if (signal?.aborted) {
 					throw signal.reason instanceof Error ? signal.reason : new AIError.AbortError("judgment aborted");
 				}
-				const timedOut =
-					timeout !== undefined && (timeout.aborted || (error instanceof Error && error.name === "TimeoutError"));
-				if (!timedOut && isAbortOrTimeout(error)) throw error;
-				const rejected = isAccountRejection(error);
-				if (rejected) rejections.set(identity, Date.now() + CANDIDATE_REJECTION_COOLDOWN_MS);
-				if (timedOut) {
-					timeouts.set(timeoutKey, Date.now() + CANDIDATE_TIMEOUT_COOLDOWN_MS);
-					timedOutBefore = true;
+				if (timedOutBefore && !candidate.explicit) continue;
+				const configuredFallbackRemains = index < lastExplicitIndex;
+				const identity = formatModelStringWithRouting(candidate.model);
+				const skippedUntil = rejections.get(identity);
+				if (skippedUntil !== undefined) {
+					if (skippedUntil > Date.now()) {
+						lastUnavailable = `${identity} rejected the account recently`;
+						continue;
+					}
+					rejections.delete(identity);
 				}
-				lastFailure = error instanceof Error ? error.message : String(error);
-				logger.warn("judgment candidate failed", {
-					candidate: identity,
-					status: AIError.status(error),
-					error: lastFailure,
-					skippedForMs: rejected
-						? CANDIDATE_REJECTION_COOLDOWN_MS
-						: timedOut
-							? CANDIDATE_TIMEOUT_COOLDOWN_MS
-							: undefined,
-				});
+				const timeoutKey = `${this.#deps.sessionId ?? ""}\0${identity}`;
+				if (configuredFallbackRemains && (timeouts.get(timeoutKey) ?? 0) > Date.now()) {
+					lastUnavailable = `${identity} timed out recently`;
+					timedOutBefore = true;
+					continue;
+				}
+				// Outside the candidate's failure handling: a refusal ends the judgment.
+				this.#deps.costGate?.admit();
+				const kind = kindOf(candidate);
+				let timeout: AbortSignal | undefined;
+				try {
+					// Image fitting is local work, not evidence that a provider route has stalled.
+					const prepared = prepare ? await untilAborted(signal, () => prepare(candidate.model, kind)) : undefined;
+					timeout = kind === "native" && configuredFallbackRemains ? AbortSignal.timeout(timeoutMs) : undefined;
+					const candidateSignal = timeout ? (signal ? AbortSignal.any([signal, timeout]) : timeout) : signal;
+					const judge = await untilAborted(candidateSignal, () => this.#createJudge(candidate, candidateSignal));
+					if (!judge) {
+						lastUnavailable = `no API key for ${candidate.model.provider}/${candidate.model.id}`;
+						continue;
+					}
+					if (requiresImages && judge.supportsImages !== true) {
+						unsupportedCandidate = true;
+						lastUnavailable = `${identity} does not support image inputs`;
+						continue;
+					}
+					compatibleCandidate = true;
+					return await untilAborted(candidateSignal, () => run(judge, kind, candidate.model, prepared));
+				} catch (error) {
+					if (signal?.aborted) {
+						throw signal.reason instanceof Error ? signal.reason : new AIError.AbortError("judgment aborted");
+					}
+					const timedOut =
+						timeout !== undefined &&
+						(timeout.aborted || (error instanceof Error && error.name === "TimeoutError"));
+					if (!timedOut && isAbortOrTimeout(error)) throw error;
+					// A `cyber_policy` refusal judges the content, not the account: it records no account-rejection
+					// cooldown (the refusal-scope guard already skips the OpenAI candidates for this judgment).
+					const rejected = isAccountRejection(error) && !AIError.isCyberPolicyRefusal(error);
+					if (rejected) rejections.set(identity, Date.now() + CANDIDATE_REJECTION_COOLDOWN_MS);
+					if (timedOut) {
+						timeouts.set(timeoutKey, Date.now() + CANDIDATE_TIMEOUT_COOLDOWN_MS);
+						timedOutBefore = true;
+					}
+					lastFailure = error instanceof Error ? error.message : String(error);
+					logger.warn("judgment candidate failed", {
+						candidate: identity,
+						status: AIError.status(error),
+						error: lastFailure,
+						skippedForMs: rejected
+							? CANDIDATE_REJECTION_COOLDOWN_MS
+							: timedOut
+								? CANDIDATE_TIMEOUT_COOLDOWN_MS
+								: undefined,
+					});
+				}
 			}
-		}
-		if (requiresImages && !compatibleCandidate && unsupportedCandidate) {
-			throw new Error("judgment: no compatible judge candidate supports images");
-		}
-		if (candidates.length === 0) {
-			if (request && asksForBoxes(request.questions)) {
-				throw new Error("judgment: no judge candidate answers box questions");
+			if (requiresImages && !compatibleCandidate && unsupportedCandidate) {
+				throw new Error("judgment: no compatible judge candidate supports images");
 			}
-			if (requiresImages) throw new Error("judgment: no compatible judge candidate supports images");
-			throw new Error("judgment: no judge model available");
-		}
-		throw new Error(`judgment: every judge candidate failed: ${lastFailure ?? lastUnavailable ?? "unknown error"}`);
+			if (candidates.length === 0) {
+				if (request && asksForBoxes(request.questions)) {
+					throw new Error("judgment: no judge candidate answers box questions");
+				}
+				if (requiresImages) throw new Error("judgment: no compatible judge candidate supports images");
+				throw new Error("judgment: no judge model available");
+			}
+			throw new Error(
+				`judgment: every judge candidate failed: ${lastFailure ?? lastUnavailable ?? "unknown error"}`,
+			);
+		});
 	}
 
 	/** Attribute one attempt: the ledger unless answered wholly from cache, and one telemetry span. */

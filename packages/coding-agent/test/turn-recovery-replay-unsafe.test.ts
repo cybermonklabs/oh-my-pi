@@ -93,6 +93,7 @@ function createHost(
 		model: () => model,
 		requestedModel: () => model,
 		modelRouter: () => router,
+		turnRefusalScope: () => ({ openAiFamilyRefused: false }),
 		contextFitsModel: () => true,
 		getContextUsage: () => undefined,
 		textOutputCommitted: () => options.textOutputCommitted !== false,
@@ -332,6 +333,24 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 				baseUrl: model.baseUrl,
 				modelId: model.id,
 			});
+		} finally {
+			mark.mockRestore();
+		}
+	});
+
+	it("does not mark a usage limit for an error that is also a cyber_policy refusal", async () => {
+		const recovery = new TurnRecovery(createHost(model, modelRegistry));
+		const mark = vi.spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: true });
+		try {
+			// The error is classified both cyber_policy (ContentBlocked) and a quota limit. The refusal takes
+			// precedence: no credential is marked or rotated.
+			const failed: AssistantMessage = {
+				...makeMessage([], model),
+				errorMessage:
+					"cyber_policy: This content was flagged for possible cybersecurity risk. 429 usage_limit_reached: Weekly limit reached, retry-after-ms=1000",
+			};
+			expect(await recovery.recordUsageLimitOutcome(failed)).toBe(false);
+			expect(mark).not.toHaveBeenCalled();
 		} finally {
 			mark.mockRestore();
 		}

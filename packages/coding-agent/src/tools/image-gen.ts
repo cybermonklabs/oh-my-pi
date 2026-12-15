@@ -31,6 +31,7 @@ import { isAuthenticated, type ModelRegistry } from "../config/model-registry";
 import { settings } from "../config/settings";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import imageGenDescription from "../prompts/tools/image-gen.md" with { type: "text" };
+import { newRefusalScope, refusalFilteredCandidates, runInRefusalScope } from "../session/refusal-scope";
 import { resolveConfiguredModelTarget } from "../session/role-models";
 import { resolveReadPath, specialFileKind } from "./path-utils";
 import { pauseHeldFetch } from "./pause-held-fetch";
@@ -277,7 +278,11 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 			const failures: ProviderHttpError[] = [];
 			const skipped: string[] = [];
 			let inputImages: ImageGenerationRequest["inputImages"];
-			for (const model of candidates) {
+			// The candidate walk is one operation (`refusal-scope.ts`): after OpenAI refuses the prompt with
+			// `cyber_policy`, no other OpenAI or unknown-family image route gets it (`generateImage` reports each
+			// outcome to the model-call guards).
+			const refusalScope = newRefusalScope();
+			for (const model of refusalFilteredCandidates(candidates, candidate => candidate, refusalScope)) {
 				if (!isImageGenerationApi(model.api)) {
 					logger.warn("Skipping unsupported image model API", {
 						provider: model.provider,
@@ -340,17 +345,24 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 						}
 					: undefined;
 				try {
-					const result = await generateImage(resolvedModel, request, {
-						apiKey,
-						// A tool already running when `/pause` lands finishes, but its
-						// generation request waits for the resume, and reads the model-call
-						// guards again as it goes out; with no fetch from the caller, the
-						// held fetch is the image client's own default.
-						fetch: pauseHeldFetch(ctx.fetch ?? defaultImageFetch(resolvedModel, resolvedCarrier), resolvedModel),
-						signal: requestSignal,
-						carrier: resolvedCarrier,
-						sessionId,
-					});
+					const result = await runInRefusalScope(
+						() =>
+							generateImage(resolvedModel, request, {
+								apiKey,
+								// A tool already running when `/pause` lands finishes, but its
+								// generation request waits for the resume, and reads the model-call
+								// guards again as it goes out; with no fetch from the caller, the
+								// held fetch is the image client's own default.
+								fetch: pauseHeldFetch(
+									ctx.fetch ?? defaultImageFetch(resolvedModel, resolvedCarrier),
+									resolvedModel,
+								),
+								signal: requestSignal,
+								carrier: resolvedCarrier,
+								sessionId,
+							}),
+						refusalScope,
+					);
 					return buildToolResult(model, result);
 				} catch (error) {
 					if (!(error instanceof ProviderHttpError) || requestSignal?.aborted) throw error;

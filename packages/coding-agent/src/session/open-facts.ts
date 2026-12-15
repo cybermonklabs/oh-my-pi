@@ -30,14 +30,12 @@ import { type SessionTransferDetails, sessionTransferDetails } from "./session-t
 export const MODEL_COOLDOWN_ENTRY_TYPE = "model-cooldown";
 
 export interface ModelCooldownEntryData {
-	/** The cooling route (`provider/id` with its `@upstream`); absent for the cyber_policy hold. */
+	/** The cooling route (`provider/id` with its `@upstream`), if present. */
 	route?: string;
 	untilMs: number;
 	cause?: string;
 	/** Only walks read the route's cooldown (`RouteFailure.walkOnly`); absent for one that holds every request. */
 	walkOnly?: true;
-	/** The session tree's hold on every OpenAI route after OpenAI's refusal, until `untilMs` (the closure names its cause). */
-	openAiHold?: true;
 }
 
 /**

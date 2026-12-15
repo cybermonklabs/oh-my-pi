@@ -2,12 +2,11 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { AuthStorage, type FetchImpl, type Model, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
-import { addModelCallGuard, ModelCallRefusedError, runInModelCallScope } from "@oh-my-pi/pi-ai/model-call-guard";
+import { addModelCallGuard, ModelCallRefusedError } from "@oh-my-pi/pi-ai/model-call-guard";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { serializeCloudflareCredential } from "@oh-my-pi/pi-catalog/wire/cloudflare";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { CyberPolicyClosure, installCyberPolicyGuard } from "@oh-my-pi/pi-coding-agent/session/cyber-policy-closure";
 import { GeminiProvider, searchGemini } from "@oh-my-pi/pi-coding-agent/web/search/providers/gemini";
 
 const SSE_RESPONSE =
@@ -483,11 +482,8 @@ describe("searchGemini tools serialization", () => {
 			}
 		});
 
-		// The search's outcome reaches the guards. The error is an ordinary rejection, not a `cyber_policy`
-		// refusal: this test calls the search outside every session, and a refusal made outside every session
-		// holds every session tree alive in the process, here every tree an earlier test file left open. The test
-		// below covers the refusal as a session's tool meets it; `cyber-policy-closure.test.ts` covers the outside
-		// case in a child process.
+		// The search's outcome reaches the guards: the model-call guard's `settled` callback sees the request's
+		// error, so a provider failure a search meets is reported to whatever guard a caller installed.
 		it("reports the search request's outcome to the guards", async () => {
 			const { model, registry } = searchPath();
 			const outcomes: unknown[] = [];
@@ -518,39 +514,5 @@ describe("searchGemini tools serialization", () => {
 				removeGuard();
 			}
 		});
-	});
-
-	// A session's web search runs as its agent's tool, inside the agent's run and so in its tree's model-call
-	// scope. A `cyber_policy` refusal that search meets holds that tree, and no other tree in the process.
-	it("model-call checkpoint: a refused search inside one session tree's scope holds that tree only", async () => {
-		const mine = new CyberPolicyClosure();
-		const other = new CyberPolicyClosure();
-		const releaseMine = installCyberPolicyGuard(mine);
-		const releaseOther = installCyberPolicyGuard(other);
-		const fetchMock: FetchImpl = () =>
-			Promise.resolve(
-				new Response(
-					JSON.stringify({
-						error: {
-							message: "This content was flagged for possible cybersecurity risk.",
-							type: "invalid_request_error",
-							code: "cyber_policy",
-						},
-					}),
-					{ status: 400 },
-				),
-			);
-		try {
-			const error = await runInModelCallScope(mine, () =>
-				searchGemini({ ...makeParams("refused search", developerModel, apiKeyRegistry), fetch: fetchMock }),
-			).catch((cause: unknown) => cause);
-
-			expect(error).toBeInstanceOf(Error);
-			expect(mine.active).toBe(true);
-			expect(other.active).toBe(false);
-		} finally {
-			releaseMine();
-			releaseOther();
-		}
 	});
 });

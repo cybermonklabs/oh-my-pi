@@ -855,7 +855,6 @@ async function refreshSkillsForAutoload(session: ToolSession, agent: AgentDefini
 export function subagentLiveInputs(session: ToolSession): SubagentSpawnerLiveInputs {
 	return {
 		costGate: session.costGate,
-		cyberPolicyClosure: session.cyberPolicyClosure,
 		getApiKey: session.getApiKey,
 		authStorage: session.authStorage,
 		modelRegistry: session.modelRegistry,

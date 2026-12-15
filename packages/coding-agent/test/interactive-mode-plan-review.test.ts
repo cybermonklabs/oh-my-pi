@@ -371,8 +371,8 @@ describe("InteractiveMode plan review rendering", () => {
 		expect(prompt.mock.calls.find(isPlanApprovedCall)).toBeDefined();
 	});
 
-	// The session's cyber-policy hold ends only on input from outside it. A person's pick in the review is such
-	// input; an extension's answer is so only when the extension says it relays a person's pick (`input.origin`).
+	// A person's pick in the review is input from outside the session; an extension's answer is so only when the
+	// extension says it relays a person's pick (`input.origin`).
 	it.each([
 		["an extension's own approval carries no origin", undefined, undefined],
 		["an approval an extension relays as a person's carries outside", "outside", "outside"],

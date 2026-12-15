@@ -1109,7 +1109,7 @@ describe("BtwController inject", () => {
 
 		expect(controller.handleInject()).toBe(true);
 		// A leading slash stays text: no slash-command or template expansion. A person sends it with the inject
-		// key, so it is input from outside the session: it ends a cyber-policy hold.
+		// key, so it is input from outside the session.
 		expect(session.prompt).toHaveBeenCalledWith(
 			steeringPrompt,
 			expect.objectContaining({ expandPromptTemplates: false, origin: "outside" }),

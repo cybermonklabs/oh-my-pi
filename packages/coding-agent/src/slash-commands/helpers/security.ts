@@ -45,7 +45,6 @@ function coordinatorFor(runtime: SlashCommandRuntime) {
 		sessionId: runtime.session.sessionId,
 		agentId: runtime.session.getAgentId(),
 		asyncJobManager: runtime.session.asyncJobManager,
-		cyberPolicyClosure: runtime.session.cyberPolicyClosure,
 	});
 }
 

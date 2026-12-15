@@ -18,6 +18,8 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/image-gen";
 import { hasFsCode, removeWithRetries, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { addModelCallGuard } from "@oh-my-pi/pi-ai/model-call-guard";
+import { installRefusalGuard } from "@oh-my-pi/pi-coding-agent/session/refusal-scope";
 
 const generatedImagePaths: string[] = [];
 const PNG_DATA = Buffer.from("catalog-image").toString("base64");
@@ -248,6 +250,61 @@ describe("imageGenTool catalog routing", () => {
 		expect(failure.message).toContain("openrouter/second-image image request failed (502)");
 		expect(failure.message).not.toContain("\n");
 		expect(failure.message.length).toBeLessThan(gatewayPage.length / 4);
+	});
+
+	// A refusal-scope walk never meets the send-time guard: after OpenAI refuses the prompt with `cyber_policy`, the
+	// walk drops the next OpenAI image route before trying it and answers on xAI. A probe guard registered before
+	// the refusal guard sees every call that reaches the checkpoint. Control: an ordinary 503 walks both OpenAI routes.
+	it.each([
+		[
+			"a cyber_policy refusal",
+			400,
+			{ error: { code: "cyber_policy", message: "flagged for cybersecurity risk" } },
+			false,
+		],
+		["an ordinary 503 (control)", 503, { error: { message: "upstream unavailable" } }, true],
+	] as const)("after %s the image walk reaches xAI", async (_label, status, body, triesSecondOpenAi) => {
+		const first = catalogModel("openai", "gpt-image-1", "openai-images");
+		const second = catalogModel("openai", "gpt-image-1-mini", "openai-images");
+		const xai = catalogModel("xai", "grok-2-image", "openai-images");
+		expect(first.identity.class).toBe("openai");
+		expect(second.identity.class).toBe("openai");
+		expect(xai.identity.class).not.toBe("openai");
+		const settings = Settings.isolated({
+			modelRoles: { image: "openai/gpt-image-1" },
+			"retry.fallbackChains": { image: ["openai/gpt-image-1-mini", "xai/grok-2-image"] },
+		});
+		const fetchMock: FetchImpl = async input =>
+			input.toString().startsWith("https://xai.example")
+				? imageResponse()
+				: new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+		const attempted: string[] = [];
+		const removeProbe = addModelCallGuard({
+			refuse: model => {
+				attempted.push(model.id);
+				return undefined;
+			},
+		});
+		const releaseGuard = installRefusalGuard();
+		try {
+			const ctx = createContext({ models: [first, second, xai], settings, fetch: fetchMock });
+			const result = await imageGenTool.execute("refusal-walk", { subject: "a lighthouse" }, undefined, ctx);
+			collectPaths(result);
+			expect(result.details?.model).toBe("grok-2-image");
+			// Each send reads the guards more than once (at the call and at the transport): compare the routes reached.
+			expect([...new Set(attempted)]).toEqual(
+				triesSecondOpenAi ? ["gpt-image-1", "gpt-image-1-mini", "grok-2-image"] : ["gpt-image-1", "grok-2-image"],
+			);
+			if (!triesSecondOpenAi) {
+				// The send-time guard (the backstop) is never reached: after the refusal, no call to a skipped-family
+				// route arrives at the checkpoint where the refusal guard would have to refuse it.
+				const afterRefusal = attempted.slice(attempted.lastIndexOf("gpt-image-1") + 1);
+				expect(afterRefusal.filter(id => id.startsWith("gpt-"))).toEqual([]);
+			}
+		} finally {
+			releaseGuard();
+			removeProbe();
+		}
 	});
 
 	it("propagates transport I/O failures without trying the next model", async () => {

@@ -119,7 +119,6 @@ export interface SpawnSpecWake extends Pick<IrcWakeTurnMonitorOptions, StoredWak
  */
 export const SPAWN_LIVE_INPUT_NAMES = [
 	"costGate",
-	"cyberPolicyClosure",
 	"getApiKey",
 	"inheritedSessionAgents",
 	"contextFiles",
@@ -279,7 +278,6 @@ const createAgentSessionOptionClasses: InputClasses<CreateAgentSessionOptions> =
 	providerPromptCacheKeySource: "N",
 	deadline: "N",
 	costGate: "L",
-	cyberPolicyClosure: "L",
 	// Descriptors stored (`ExecutorOptions.customToolDescriptors` carries them into a worker); built over the parent's kernel.
 	customTools: "S+L",
 	extensions: "N",
