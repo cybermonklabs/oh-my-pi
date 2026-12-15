@@ -1443,7 +1443,7 @@ export class ModelRegistry {
 	 * other providers are preserved. No-op when no runtime providers are registered.
 	 *
 	 * Drives the same SQLite model cache as built-in providers, so the default
-	 * `online-if-uncached` strategy fetches at most once per cache TTL (24 h).
+	 * `online-if-uncached` strategy fetches at most once per cache TTL (2 h).
 	 */
 	async refreshRuntimeProviders(strategy: ModelRefreshStrategy = "online-if-uncached"): Promise<void> {
 		if (this.#owner) return this.#owner.refreshRuntimeProviders(strategy);
@@ -3158,7 +3158,7 @@ export class ModelRegistry {
 	): Promise<ConfiguredModelDiscoveryResult> {
 		const cacheProviderId = this.#configuredDiscoveryCacheProviderId(providerConfig);
 		// A vendor-protocol entry's list stands as long as a redirected built-in provider's does.
-		const cacheTtlMs = providerConfig.vendorProtocol ? ENDPOINT_ROSTER_CACHE_TTL_MS : 24 * 60 * 60 * 1000;
+		const cacheTtlMs = providerConfig.vendorProtocol ? ENDPOINT_ROSTER_CACHE_TTL_MS : BUILT_IN_DISCOVERY_CACHE_TTL_MS;
 		const cached = await runInSlices(
 			readModelCacheSteps<Api>(cacheProviderId, cacheTtlMs, Date.now, this.#cacheDbPath),
 		);
@@ -5207,7 +5207,6 @@ export class ModelRegistry {
 				// A runtime discovery owns its cache by extension source, endpoint and configured key.
 				cacheProviderId: `${providerName}:runtime-v3:${Bun.hash(`${sourceId ?? ""}\0${providerBaseUrl.trim().replace(/\/+$/, "")}\0${keyConfig}`).toString(36)}`,
 				shouldWriteCache: () => this.#runtimeModelManagers.get(providerName)?.options === managerOptions,
-				cacheTtlMs: 24 * 60 * 60 * 1000,
 				dynamicModelsAuthoritative: true,
 				fetchDynamicModels: async () => {
 					const apiKey = await this.#peekApiKeyForProvider(providerName);

@@ -61,6 +61,78 @@ function compactionSummary(messages: AgentMessage[]): CompactionSummaryMessage {
 	return summary;
 }
 
+describe("transcript entry identities", () => {
+	it("maps full and collapsed display messages to their source entries", () => {
+		const entries: SessionEntry[] = [
+			{
+				type: "message",
+				id: "old",
+				parentId: null,
+				timestamp,
+				message: { role: "user", content: "older", timestamp: 0 },
+			},
+			{ ...compactedEntries[0], parentId: "old" },
+			...compactedEntries.slice(1),
+		];
+		const full = buildSessionContext(entries, undefined, undefined, {
+			transcript: true,
+			includeTranscriptEntryIds: true,
+		});
+		const collapsed = buildSessionContext(entries, undefined, undefined, {
+			transcript: true,
+			collapseCompactedHistory: true,
+			includeTranscriptEntryIds: true,
+		});
+		expect(full.messageEntryIds).toEqual(["old", "m1", "c1", "m2"]);
+		expect(collapsed.messageEntryIds).toEqual(["m1", "c1", "m2"]);
+	});
+
+	it("renders an older divider inside the kept region where the full transcript does", () => {
+		const user = (id: string, parentId: string | null, text: string, at: number): SessionEntry => ({
+			type: "message",
+			id,
+			parentId,
+			timestamp,
+			message: { role: "user", content: text, timestamp: at },
+		});
+		const compaction = (id: string, parentId: string, firstKeptEntryId: string): SessionEntry => ({
+			type: "compaction",
+			id,
+			parentId,
+			timestamp,
+			summary: `summary ${id}`,
+			firstKeptEntryId,
+			tokensBefore: 100,
+		});
+		// The second compaction keeps an entry from before the first one.
+		const entries: SessionEntry[] = [
+			user("older", null, "older", 0),
+			user("kept", "older", "kept", 1),
+			compaction("c1", "kept", "kept"),
+			user("later", "c1", "later", 2),
+			compaction("c2", "later", "kept"),
+			user("after", "c2", "after", 3),
+		];
+		const full = buildSessionContext(entries, undefined, undefined, {
+			transcript: true,
+			includeTranscriptEntryIds: true,
+		});
+		const tail = buildSessionContext(entries, undefined, undefined, {
+			transcript: true,
+			collapseCompactedHistory: true,
+			includeTranscriptEntryIds: true,
+			keptCompactionDividers: true,
+		});
+		expect(full.messageEntryIds).toEqual(["older", "kept", "c1", "later", "c2", "after"]);
+		// The stored history before the tail and the tail join into the full transcript.
+		const first = tail.messageEntryIds?.[0];
+		expect(tail.messageEntryIds).toEqual(full.messageEntryIds?.slice(full.messageEntryIds.indexOf(first!)));
+		expect(tail.messages.map(message => message.role)).toEqual(
+			full.messages.slice(full.messages.length - tail.messages.length).map(message => message.role),
+		);
+	});
+});
+
 describe("buildSessionContext snapcompact archives", () => {
 	it("omits snapcompact archive blocks from collapsed transcript summaries", () => {
 		const context = buildSessionContext(compactedEntries, undefined, undefined, {

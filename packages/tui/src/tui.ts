@@ -205,6 +205,13 @@ export interface TerminalFrameProvider {
 	beginHistoryFlush?(options?: HistoryFlushOptions): void;
 	/** Ends the flush begun by beginHistoryFlush, so later frames retire by pressure again. */
 	endHistoryFlush?(): void;
+	/**
+	 * Stop writing history still pending (a historical prefix being streamed)
+	 * and say whether there was any. A stop that resumes with start() calls it
+	 * instead of flushing, and start() then asks the owner for a rebuild (see
+	 * {@link TUI.setOutputLostHandler}).
+	 */
+	abandonPendingHistory?(): boolean;
 }
 
 /** How the stop-time history flush writes un-retired rows; what a provider's beginHistoryFlush receives. */
@@ -1134,6 +1141,11 @@ export class TUI extends Container {
 	#appearanceReportUnsubscribe: (() => void) | undefined;
 	#cancelPostmortemRestore?: () => void;
 	#exitFlushProvider: (() => HistoryFlushOptions) | undefined;
+	#outputLostHandler: (() => boolean) | undefined;
+	/** Set by a handoff stop whose output settle did not drain; start() reports it. */
+	#outputLostAtStop = false;
+	/** The owner's rebuild after lost output did not happen: the next redraw that clears scrollback runs it again. */
+	#outputLostRebuildPending = false;
 	/** True between a `deferInput` start() and enableInput(). */
 	#inputDeferred = false;
 	/**
@@ -1556,6 +1568,33 @@ export class TUI extends Container {
 		this.#exitFlushProvider = provider;
 	}
 
+	/**
+	 * Called by start() when the handoff stop before it could not hand over all
+	 * it had written (the output settle dropped queued bytes, or found them
+	 * stuck behind a write the terminal was not reading), or stopped writing
+	 * history still pending. Scrollback and screen may then lack rows (and
+	 * image data) counted as written, so the owner rebuilds the transcript from
+	 * its source after a scrollback clear, whose destructive repaint also sends
+	 * image data again. The handler returns whether it rebuilt; when it did
+	 * not (or threw, which start() never passes on), the next redraw that
+	 * clears scrollback calls it again.
+	 */
+	setOutputLostHandler(handler: (() => boolean) | undefined): void {
+		this.#outputLostHandler = handler;
+	}
+
+	/** Ask the owner to rebuild after lost output; keep the request pending if it does not. */
+	#rebuildAfterLostOutput(): void {
+		let rebuilt = true;
+		try {
+			rebuilt = this.#outputLostHandler?.() ?? true;
+		} catch (error) {
+			rebuilt = false;
+			logger.error("Transcript rebuild after lost terminal output failed", { err: error });
+		}
+		this.#outputLostRebuildPending = !rebuilt;
+	}
+
 	/** Transition mouse reporting, emitting only the sequences a change needs. */
 	#setMouseTracking(state: MouseTrackingState): void {
 		if (state === this.#mouseTracking) return;
@@ -1820,7 +1859,16 @@ export class TUI extends Container {
 				if (!this.#stopped && !this.#nativeLive) this.requestRender(true);
 			}, TUI.#NATIVE_PROBE_HOLD_MS);
 		}
+		const outputLost = this.#outputLostAtStop;
+		this.#outputLostAtStop = false;
+		if (outputLost && TERMINAL.imageProtocol === ImageProtocol.Kitty) {
+			// The terminal may lack image data counted as sent: the frames before the
+			// owner's rebuild render every image again and send its data with it.
+			this.#imageBudget.forgetTransmitted();
+			this.invalidate();
+		}
 		this.requestRender(true, { clearScrollback: options?.clearScrollback === true });
+		if (outputLost) this.#rebuildAfterLostOutput();
 	}
 
 	/** Whether frames go to a Tern Surface Protocol surface instead of the row renderer. */
@@ -2872,6 +2920,12 @@ export class TUI extends Container {
 			this.terminal.write(MOUSE_TRACKING_OFF);
 			this.#mouseTracking = "off";
 		}
+		// History still pending at a handoff (a historical prefix being streamed)
+		// is not written: rendering and queueing the rest of it would hold the
+		// editor or shell back for as long as the whole prefix takes. The replay
+		// stops, the screen is erased below, and the owner rebuilds after start().
+		const historyAbandoned =
+			resuming === true && !nativeWasLive && this.#frameProvider?.abandonPendingHistory?.() === true;
 		if (!skipFlush) {
 			// A latched destructive reset (settled rebuild-mode resize, /clear)
 			// pairs ED3 with a complete-ledger replay. Running that pair during
@@ -2882,14 +2936,19 @@ export class TUI extends Container {
 			this.#clearScrollbackOnNextRender = false;
 			// The native surface already holds the transcript: no row history to retire.
 			// Skip the flush when the backlog could not drain: its rows would only be
-			// discarded, and a handoff stop would mark them committed without their
-			// arriving. They stay un-retired: the next frames after start() retire
-			// them, and at exit they remain in the session file.
-			if (!nativeWasLive && backlogDrained) this.#flushHistoryBeforeStop(flush);
+			// discarded. At exit they remain in the session file; at a handoff the
+			// owner rebuilds the transcript after start().
+			if (!nativeWasLive && backlogDrained && !historyAbandoned) this.#flushHistoryBeforeStop(flush);
 		}
 		// Drain or drop what the flush queued before the handoff writes below, so
 		// the prompt placement and cursor show land after it, not mid-output.
-		this.terminal.settleOutput?.();
+		const flushDrained = this.terminal.settleOutput?.() ?? true;
+		// Output the terminal did not take (dropped, or stuck behind a write it is
+		// not reading) leaves scrollback and screen without rows counted as
+		// written, as does abandoned history: after a handoff, start() asks the
+		// owner for a clean rebuild.
+		const outputLost = resuming === true && !nativeWasLive && (historyAbandoned || !(backlogDrained && flushDrained));
+		if (outputLost) this.#outputLostAtStop = true;
 		// Deliberately leave transmitted images in the terminal's graphics store:
 		// placeholder cells committed to native scrollback render only while their
 		// image data lives, so a delete-by-id here blanks every transcript image
@@ -2913,6 +2972,20 @@ export class TUI extends Container {
 		// be wrong. When that line is inside the viewport the move alone is
 		// enough; when the content already reaches the viewport bottom, one line
 		// feed scrolls so the prompt lands directly below the last visible row.
+		if (outputLost) {
+			// What the screen shows is unknown: it may hold rows whose history never
+			// arrived, and not where the TUI last placed them. Erase all of it,
+			// without the full-screen clear a multiplexer would archive, so neither
+			// the prompt placement nor the program that takes the terminal scrolls
+			// them into scrollback; the rebuild after start() paints the transcript
+			// again.
+			const placements = this.#retireImagePlacements(this.#screenImagePlacements, [], 0, true);
+			this.terminal.write(`${placements}${this.#eraseBelowRow(0, this.terminal.rows)}`);
+			this.#providerViewportTop = 0;
+			this.#previousFrameLength = 0;
+			this.#providerWindow = [];
+			this.#providerPreparedRows = [];
+		}
 		if (this.#previousFrameLength > 0) {
 			// Provider frames anchor the mutable viewport below retained history;
 			// the shell prompt belongs on the first row after that content.
@@ -3098,6 +3171,12 @@ export class TUI extends Container {
 		return true;
 	}
 	#prepareForcedRender(clearScrollback: boolean): void {
+		// A redraw that clears scrollback is where a failed rebuild after lost
+		// output runs again; the handler's own clearing redraw nests here.
+		if (clearScrollback && this.#outputLostRebuildPending) {
+			this.#outputLostRebuildPending = false;
+			this.#rebuildAfterLostOutput();
+		}
 		if (clearScrollback && !this.#clearScrollbackOnNextRender) {
 			this.#frameProvider?.beginHistoryReplay?.();
 		}

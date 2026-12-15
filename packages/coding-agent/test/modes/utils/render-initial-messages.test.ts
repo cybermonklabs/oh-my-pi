@@ -13,10 +13,16 @@
 
 import { afterEach, beforeAll, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { createCompactionSummaryMessage } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, ImageContent, Usage } from "@oh-my-pi/pi-ai";
 import { kStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AssistantMessageComponent } from "@oh-my-pi/pi-tui/chat/assistant-message";
+import { setTableCharts } from "@oh-my-pi/pi-tui/chat/table-chart";
+import { UserMessageComponent } from "@oh-my-pi/pi-tui/chat/user-message";
+import type { HistoricalReplay } from "@oh-my-pi/pi-tui/prompt/composer";
+import { setNativeRendering } from "@oh-my-pi/pi-tui/native/state";
+import { refreshAssistantMessageLinkTargets } from "@oh-my-pi/pi-tui/prompt/interactive-context-helpers";
 import { TranscriptContainer } from "@oh-my-pi/pi-tui/chrome/transcript-container";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import type { InteractiveModeContext, RenderSessionContextOptions } from "@oh-my-pi/pi-coding-agent/modes/types";
@@ -248,6 +254,8 @@ describe("UiHelpers.renderInitialMessages — transcript source", () => {
 		expect(llmContextSpy).not.toHaveBeenCalled();
 		expect(renderSessionContextSpy).toHaveBeenCalledWith(transcript, {
 			updateFooter: true,
+			// A transcript clear (/new) stops the replay through it.
+			cancelled: expect.any(Function),
 		});
 	});
 });
@@ -279,6 +287,870 @@ describe("UiHelpers.renderInitialMessages — queued messages", () => {
 		expect(pending).toContain("steer now");
 		expect(pending).toContain("queued one");
 		expect(pending).toContain("queued two");
+	});
+});
+
+describe("UiHelpers.renderInitialMessages — bounded full transcript", () => {
+	it("bounds history offers for alternating billed assistant turns", async () => {
+		resetSettingsForTest();
+		await Settings.init({ inMemory: true, overrides: { "display.collapseCompacted": false } });
+		const history: AgentMessage[] = [];
+		for (let index = 0; index < 600; index++) {
+			history.push({ role: "user", content: `question ${index}`, timestamp: index * 2 });
+			history.push({
+				role: "assistant",
+				content: [{ type: "text", text: `answer ${index}` }],
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: "claude-sonnet",
+				usage: { ...emptyUsage, input: 1, totalTokens: 1 },
+				stopReason: "stop",
+				timestamp: index * 2 + 1,
+			});
+		}
+		const summary = createCompactionSummaryMessage("summary", 100, new Date(300).toISOString());
+		const full = {
+			...transcriptWith([...history, summary]),
+			messageEntryIds: [...history.map((_, i) => `m${i}`), "c"],
+		};
+		const tail = { ...transcriptWith([summary]), messageEntryIds: ["c"] };
+		const { ctx } = makeRenderCtx(full);
+		Object.defineProperty(ctx, "settings", { value: Settings.isolated({ "display.showTokenUsage": true }) });
+		vi.spyOn(ctx.viewSession, "buildTranscriptSessionContext").mockImplementation(options =>
+			options?.collapseCompactedHistory ? tail : full,
+		);
+		let replay: HistoricalReplay | undefined;
+		Object.defineProperty(ctx, "composer", {
+			value: {
+				setHistoricalReplay: (next: HistoricalReplay) => {
+					replay = next;
+				},
+			},
+		});
+		await new UiHelpers(ctx).renderInitialMessages();
+		await new Promise<void>(resolve => setImmediate(resolve));
+		const offered: number[] = [];
+		while (replay) {
+			const batch = replay.peek(100);
+			if (batch === null) break;
+			if (batch === undefined) throw new Error("historical replay did not initialize");
+			offered.push(batch.rows.length);
+			replay.acknowledge(batch.id);
+		}
+		expect(offered.filter(count => count > 0).length).toBeGreaterThan(1);
+		expect(Math.max(...offered)).toBeLessThanOrEqual(512);
+		replay?.dispose();
+	});
+
+	it("bounds live historical components between writes for billed tool-call turns", async () => {
+		resetSettingsForTest();
+		await Settings.init({ inMemory: true, overrides: { "display.collapseCompacted": false } });
+		const turns = 200;
+		const history: AgentMessage[] = [];
+		for (let index = 0; index < turns; index++) {
+			history.push({
+				role: "assistant",
+				content: [
+					{ type: "text", text: `answer ${index}` },
+					{ type: "toolCall", id: `call-${index}`, name: "bash", arguments: { command: `echo ${index}` } },
+				],
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: "claude-sonnet",
+				usage: { ...emptyUsage, input: 1, output: 1, totalTokens: 2 },
+				stopReason: "toolUse",
+				timestamp: index * 2,
+			});
+			history.push({
+				role: "toolResult",
+				toolCallId: `call-${index}`,
+				toolName: "bash",
+				content: [{ type: "text", text: `out ${index}` }],
+				isError: false,
+				timestamp: index * 2 + 1,
+			});
+		}
+		const summary = createCompactionSummaryMessage("summary", 100, new Date(1000).toISOString());
+		const full = {
+			...transcriptWith([...history, summary]),
+			messageEntryIds: [...history.map((_, i) => `m${i}`), "c"],
+		};
+		const tail = { ...transcriptWith([summary]), messageEntryIds: ["c"] };
+		const { ctx } = makeRenderCtx(full);
+		Object.defineProperty(ctx, "settings", {
+			value: Settings.isolated({ "display.showTokenUsage": true, "terminal.showImages": true }),
+		});
+		vi.spyOn(ctx.viewSession, "buildTranscriptSessionContext").mockImplementation(options =>
+			options?.collapseCompactedHistory ? tail : full,
+		);
+		let replay: HistoricalReplay | undefined;
+		Object.defineProperty(ctx, "composer", {
+			value: {
+				setHistoricalReplay: (next: HistoricalReplay) => {
+					replay = next;
+				},
+			},
+		});
+		const created: WeakRef<Component>[] = [];
+		let recording = false;
+		const addChild = TranscriptContainer.prototype.addChild;
+		TranscriptContainer.prototype.addChild = function (component) {
+			if (recording) created.push(new WeakRef(component));
+			addChild.call(this, component);
+		};
+		const alive = (): number => {
+			Bun.gc(true);
+			return created.reduce((count, ref) => count + (ref.deref() ? 1 : 0), 0);
+		};
+		const rows: string[] = [];
+		let peakAlive = 0;
+		try {
+			await new UiHelpers(ctx).renderInitialMessages();
+			recording = true;
+			await new Promise<void>(resolve => setImmediate(resolve));
+			if (!replay) throw new Error("historical replay missing");
+			for (;;) {
+				const batch = replay.peek(100);
+				if (batch === null) break;
+				if (batch === undefined) throw new Error("historical replay did not initialize");
+				rows.push(...batch.rows);
+				replay.acknowledge(batch.id);
+				peakAlive = Math.max(peakAlive, alive());
+			}
+		} finally {
+			TranscriptContainer.prototype.addChild = addChild;
+			replay?.dispose();
+		}
+		const text = Bun.stripANSI(rows.join("\n"));
+		const answers = Array.from(text.matchAll(/answer (\d+)/g), match => Number(match[1]));
+		expect(answers).toEqual(Array.from({ length: turns }, (_, index) => index));
+		// Each turn builds an assistant block, a tool card and a usage row.
+		expect(created.length).toBeGreaterThanOrEqual(turns * 3);
+		expect(peakAlive).toBeLessThanOrEqual(96);
+	});
+
+	/**
+	 * Replay `history` as the stored prefix before a compaction, the way the
+	 * terminal drains it, and return the rows written plus the most historical
+	 * components alive after any write. A `peek` of `undefined` means a block is
+	 * still preparing its rows; the loop polls as the frame its update requests
+	 * would. `configure` adjusts the host context first; `onWrite` sees the rows
+	 * written so far after each acknowledged page.
+	 */
+	async function drainHistoricalPrefix(
+		history: AgentMessage[],
+		configure?: (ctx: InteractiveModeContext) => void,
+		onWrite?: (rows: readonly string[]) => void,
+	): Promise<{ rows: string[]; peakAlive: number }> {
+		const summary = createCompactionSummaryMessage("summary", 100, new Date(100_000).toISOString());
+		const full = {
+			...transcriptWith([...history, summary]),
+			messageEntryIds: [...history.map((_, i) => `m${i}`), "c"],
+		};
+		const tail = { ...transcriptWith([summary]), messageEntryIds: ["c"] };
+		const { ctx } = makeRenderCtx(full);
+		configure?.(ctx);
+		vi.spyOn(ctx.viewSession, "buildTranscriptSessionContext").mockImplementation(options =>
+			options?.collapseCompactedHistory ? tail : full,
+		);
+		let replay: HistoricalReplay | undefined;
+		Object.defineProperty(ctx, "composer", {
+			value: {
+				setHistoricalReplay: (next: HistoricalReplay) => {
+					replay = next;
+				},
+			},
+		});
+		const created: WeakRef<Component>[] = [];
+		let recording = false;
+		const addChild = TranscriptContainer.prototype.addChild;
+		TranscriptContainer.prototype.addChild = function (component) {
+			if (recording) created.push(new WeakRef(component));
+			addChild.call(this, component);
+		};
+		const rows: string[] = [];
+		let peakAlive = 0;
+		try {
+			await new UiHelpers(ctx).renderInitialMessages();
+			recording = true;
+			await new Promise<void>(resolve => setImmediate(resolve));
+			if (!replay) throw new Error("historical replay missing");
+			const deadline = Date.now() + 10_000;
+			for (;;) {
+				const batch = replay.peek(100);
+				if (batch === null) break;
+				if (batch === undefined) {
+					if (Date.now() > deadline) throw new Error(`historical replay stalled after ${rows.length} rows`);
+					await Bun.sleep(1);
+					continue;
+				}
+				rows.push(...batch.rows);
+				replay.acknowledge(batch.id);
+				onWrite?.(rows);
+				Bun.gc(true);
+				peakAlive = Math.max(
+					peakAlive,
+					created.reduce((count, ref) => count + (ref.deref() ? 1 : 0), 0),
+				);
+			}
+		} finally {
+			TranscriptContainer.prototype.addChild = addChild;
+			replay?.dispose();
+		}
+		return { rows, peakAlive };
+	}
+
+	const laterPrompts = (count: number): AgentMessage[] =>
+		Array.from({ length: count }, (_, index) => ({ role: "user", content: `later ${index}`, timestamp: index + 1 }));
+
+	const assistantText = (text: string, timestamp = 0): AssistantMessage => ({
+		role: "assistant",
+		content: [{ type: "text", text }],
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "claude-sonnet",
+		usage: emptyUsage,
+		stopReason: "stop",
+		timestamp,
+	});
+
+	it("replays history past a table chart that is picked on its first render", async () => {
+		resetSettingsForTest();
+		await Settings.init({ inMemory: true, overrides: { "display.collapseCompacted": false } });
+		setTerminalImageProtocol(ImageProtocol.Kitty);
+		let picks = 0;
+		setTableCharts("smart", async () => {
+			picks++;
+			return null;
+		});
+		try {
+			const table = [
+				"| Category | Before | After |",
+				"|---|---|---|",
+				"| Dead files | 287 | 28 |",
+				"| Orphan modules | 327 | 29 |",
+				"| Package boundaries | 219 | 13 |",
+			].join("\n");
+			const { rows, peakAlive } = await drainHistoricalPrefix([assistantText(table), ...laterPrompts(300)]);
+			const text = Bun.stripANSI(rows.join("\n"));
+			expect(picks).toBe(1);
+			expect(text).toContain("Dead files");
+			expect(Array.from(text.matchAll(/later (\d+)/g), match => Number(match[1]))).toEqual(
+				Array.from({ length: 300 }, (_, index) => index),
+			);
+			expect(peakAlive).toBeLessThanOrEqual(96);
+		} finally {
+			setTableCharts("off");
+		}
+	}, 30_000);
+
+	it("replays history past an SVG figure that rasterizes after its first render", async () => {
+		resetSettingsForTest();
+		await Settings.init({ inMemory: true, overrides: { "display.collapseCompacted": false } });
+		setTerminalImageProtocol(ImageProtocol.Kitty);
+		const svg = [
+			"```svg",
+			'<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><rect width="100" height="100" fill="red"/></svg>',
+			"```",
+		].join("\n");
+		const { rows, peakAlive } = await drainHistoricalPrefix([assistantText(svg), ...laterPrompts(300)]);
+		const text = Bun.stripANSI(rows.join("\n"));
+		expect(rows.some(row => TERMINAL.isImageLine(row))).toBeTrue();
+		expect(Array.from(text.matchAll(/later (\d+)/g), match => Number(match[1]))).toEqual(
+			Array.from({ length: 300 }, (_, index) => index),
+		);
+		expect(peakAlive).toBeLessThanOrEqual(96);
+	}, 30_000);
+
+	it("replays history when the block holding retirement back is still preparing a figure", async () => {
+		resetSettingsForTest();
+		await Settings.init({ inMemory: true, overrides: { "display.collapseCompacted": false } });
+		setTerminalImageProtocol(ImageProtocol.Kitty);
+		setTableCharts("smart", async () => null);
+		try {
+			const svg = [
+				"```svg",
+				'<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><rect width="100" height="100" fill="red"/></svg>',
+				"```",
+			].join("\n");
+			const table = ["| Category | Before | After |", "|---|---|---|", "| Dead files | 287 | 28 |"].join("\n");
+			for (const figure of [svg, table]) {
+				// A reply that issues more reads than one replay chunk holds stays open
+				// until its last read result, past the first chunk.
+				const reads = Array.from({ length: 33 }, (_, index) => ({
+					type: "toolCall" as const,
+					id: `read-${index}`,
+					name: "read",
+					arguments: { path: `file-${index}.ts` },
+				}));
+				const opener: AssistantMessage = {
+					...assistantText(figure),
+					content: [{ type: "text", text: figure }, ...reads],
+					stopReason: "toolUse",
+				};
+				const results: AgentMessage[] = reads.map((call, index) => ({
+					role: "toolResult",
+					toolCallId: call.id,
+					toolName: "read",
+					content: [{ type: "text", text: `result ${index}` }],
+					isError: false,
+					timestamp: index + 2,
+				}));
+				const { rows } = await drainHistoricalPrefix([
+					opener,
+					...results,
+					{ role: "user", content: "AFTER-ALL-READS", timestamp: 100 },
+				]);
+				expect(Bun.stripANSI(rows.join("\n"))).toContain("AFTER-ALL-READS");
+			}
+		} finally {
+			setTableCharts("off");
+		}
+	}, 60_000);
+
+	it("keeps a reply's reaction on the prompt before it at a replay chunk boundary", async () => {
+		resetSettingsForTest();
+		await Settings.init({ inMemory: true, overrides: { "display.collapseCompacted": false } });
+		for (const before of [31, 63]) {
+			const history: AgentMessage[] = [
+				...Array.from({ length: before }, (_, index) => ({
+					role: "user" as const,
+					content: `question ${index}`,
+					timestamp: index,
+				})),
+				{ role: "user", content: "REACTION-TARGET", timestamp: before },
+				assistantText("👍 REACTION-ANSWER", before + 1),
+			];
+			const sync = makeRenderCtx(transcriptWith(history));
+			await new UiHelpers(sync.ctx).renderSessionContext(transcriptWith(history));
+			const blocks = sync.chatContainer.children.map(child =>
+				child
+					.render(100)
+					.map(row => Bun.stripANSI(row))
+					.join("\n"),
+			);
+			const prompt = blocks.find(block => block.includes("REACTION-TARGET"));
+			const reply = blocks.find(block => block.includes("REACTION-ANSWER"));
+			// The synchronous transcript moves the emoji onto the prompt's bubble.
+			expect(prompt).toContain("👍");
+			expect(reply).not.toContain("👍");
+			const { rows } = await drainHistoricalPrefix(history);
+			const text = Bun.stripANSI(rows.join("\n"));
+			expect(text).toContain(prompt!);
+			expect(text).toContain(reply!);
+		}
+	});
+
+	/** The transcript the synchronous rebuild draws for `history`, as plain text. */
+	async function synchronousText(
+		history: AgentMessage[],
+		configure?: (ctx: InteractiveModeContext) => void,
+	): Promise<string> {
+		const sync = makeRenderCtx(transcriptWith(history));
+		configure?.(sync.ctx);
+		await new UiHelpers(sync.ctx).renderSessionContext(transcriptWith(history));
+		return Bun.stripANSI(sync.chatContainer.render(100).join("\n")).trimEnd();
+	}
+
+	const notice = (text: string): AgentMessage =>
+		({ role: "custom", customType: "review-notice", display: true, content: text, timestamp: 0 }) as AgentMessage;
+
+	it("draws history held open past 256 blocks exactly as the synchronous rebuild does", async () => {
+		resetSettingsForTest();
+		await Settings.init({ inMemory: true, overrides: { "display.collapseCompacted": false } });
+		const reads = (count: number): AgentMessage[] =>
+			Array.from({ length: count }, (_, index): AgentMessage[] => [
+				{
+					...assistantText("", index * 2),
+					content: [
+						{ type: "toolCall", id: `read-${index}`, name: "read", arguments: { path: `/work/FILE${index}.ts` } },
+					],
+					stopReason: "toolUse",
+				},
+				{
+					role: "toolResult",
+					toolCallId: `read-${index}`,
+					toolName: "read",
+					content: [{ type: "text", text: `result ${index}` }],
+					isError: false,
+					timestamp: index * 2 + 1,
+				},
+			]).flat();
+		const cases: [string, AgentMessage[]][] = [
+			// One read group spans more blocks than the open-block limit.
+			["256 grouped reads", reads(256)],
+			["300 grouped reads", reads(300)],
+			// The prompt waits for its reply's reaction behind 255 notices.
+			[
+				"reaction after 255 notices",
+				[
+					{ role: "user", content: "REACTION-TARGET", timestamp: 0 },
+					...Array.from({ length: 255 }, (_, index) => notice(`NOTICE${index}`)),
+					assistantText("👍 REACTION-ANSWER"),
+				],
+			],
+		];
+		for (const [name, history] of cases) {
+			const expected = await synchronousText(history);
+			const { rows } = await drainHistoricalPrefix(history);
+			expect({ name, text: Bun.stripANSI(rows.join("\n")).trimEnd() }).toEqual({ name, text: expected });
+		}
+	}, 60_000);
+
+	it("keeps a billed waiting poll whose usage row turned into rows behind it", async () => {
+		resetSettingsForTest();
+		await Settings.init({ inMemory: true, overrides: { "display.collapseCompacted": false } });
+		const waitCall = (id: string, timestamp: number, billed: boolean): AgentMessage => ({
+			...assistantText("", timestamp),
+			content: [{ type: "toolCall", id, name: "wait", arguments: {} }],
+			stopReason: "toolUse",
+			...(billed ? { usage: { ...emptyUsage, input: 1, totalTokens: 1 } } : {}),
+		});
+		const waitResult = (id: string, timestamp: number, job: Record<string, unknown>): AgentMessage =>
+			({
+				role: "toolResult",
+				toolCallId: id,
+				toolName: "wait",
+				content: [{ type: "text", text: "" }],
+				isError: false,
+				timestamp,
+				details: { op: "wait", jobs: [job] },
+			}) as AgentMessage;
+		// The billed poll's usage row sits right below it, so the next poll may not displace it.
+		const history: AgentMessage[] = [
+			waitCall("wait-0", 0, true),
+			waitResult("wait-0", 1, {
+				id: "oldJob",
+				type: "task",
+				status: "running",
+				label: "OLD-POLL",
+				durationMs: 1000,
+			}),
+			...Array.from({ length: 300 }, (_, index) => notice(`NOTICE${index}`)),
+			waitCall("wait-1", 2, false),
+			waitResult("wait-1", 3, {
+				id: "newJob",
+				type: "task",
+				status: "completed",
+				label: "NEW-POLL",
+				durationMs: 2000,
+				preview: "new complete",
+			}),
+		];
+		const configure = (ctx: InteractiveModeContext): void => {
+			Object.defineProperty(ctx, "toolOutputExpanded", { value: true });
+			Object.defineProperty(ctx, "settings", {
+				value: Settings.isolated({ "display.showTokenUsage": true, "terminal.showImages": true }),
+			});
+		};
+		const expected = await synchronousText(history, configure);
+		expect(expected).toContain("OLD-POLL");
+		const { rows } = await drainHistoricalPrefix(history, configure);
+		expect(Bun.stripANSI(rows.join("\n")).trimEnd()).toEqual(expected);
+	}, 60_000);
+
+	it("bounds live components while a tool result arrives 1,000 blocks after its call", async () => {
+		resetSettingsForTest();
+		await Settings.init({ inMemory: true, overrides: { "display.collapseCompacted": false } });
+		const history: AgentMessage[] = [
+			{
+				...assistantText("CALL"),
+				content: [
+					{ type: "text", text: "CALL" },
+					{ type: "toolCall", id: "call-1", name: "bash", arguments: { command: "sleep 60" } },
+				],
+				stopReason: "toolUse",
+			},
+			...Array.from({ length: 1000 }, (_, index) => notice(`NOTICE${index}`)),
+			{
+				role: "toolResult",
+				toolCallId: "call-1",
+				toolName: "bash",
+				content: [{ type: "text", text: "RESULT" }],
+				isError: false,
+				timestamp: 2,
+			},
+		];
+		const expected = await synchronousText(history);
+		const { rows, peakAlive } = await drainHistoricalPrefix(history);
+		expect(Bun.stripANSI(rows.join("\n")).trimEnd()).toEqual(expected);
+		expect(peakAlive).toBeLessThanOrEqual(320);
+	}, 60_000);
+
+	it("frees deferred rows and image blocks once the open block before them is written", async () => {
+		resetSettingsForTest();
+		await Settings.init({ inMemory: true, overrides: { "display.collapseCompacted": false } });
+		setTerminalImageProtocol(ImageProtocol.Iterm2);
+		const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==";
+		// A pending tool card holds 600 notices and 20 image replies behind it until its result.
+		const history: AgentMessage[] = [
+			{
+				...assistantText("CALL"),
+				content: [
+					{ type: "text", text: "CALL" },
+					{ type: "toolCall", id: "call-1", name: "bash", arguments: { command: "sleep 60" } },
+				],
+				stopReason: "toolUse",
+			},
+			...Array.from({ length: 600 }, (_, index) => notice(`NOTICE${index}`)),
+			...Array.from({ length: 20 }, (_, index): AssistantMessage => ({
+				...assistantText(`IMAGE ${index}`),
+				content: [
+					{ type: "image", mimeType: "image/png", data: png },
+					{ type: "text", text: `IMAGE ${index}` },
+				],
+			})),
+			{
+				role: "toolResult",
+				toolCallId: "call-1",
+				toolName: "bash",
+				content: [{ type: "text", text: "RESULT" }],
+				isError: false,
+				timestamp: 2,
+			},
+			...laterPrompts(300),
+		];
+		const deferred: WeakRef<Component>[] = [];
+		const images: WeakRef<Component>[] = [];
+		const freeze = TranscriptContainer.prototype.freezeSettledBehind;
+		const addChild = TranscriptContainer.prototype.addChild;
+		TranscriptContainer.prototype.freezeSettledBehind = function (open, width) {
+			freeze.call(this, open, width);
+			for (const child of this.children) {
+				if (child.constructor.name === "FrozenTranscriptBlock") deferred.push(new WeakRef(child));
+			}
+		};
+		TranscriptContainer.prototype.addChild = function (component) {
+			addChild.call(this, component);
+			if (
+				component instanceof AssistantMessageComponent &&
+				component.render(100).some(row => TERMINAL.isImageLine(row))
+			) {
+				images.push(new WeakRef(component));
+			}
+		};
+		const alive = (refs: WeakRef<Component>[]): number => refs.filter(ref => ref.deref() !== undefined).length;
+		let checked = false;
+		try {
+			const expected = await synchronousText(history);
+			images.length = 0;
+			const { rows } = await drainHistoricalPrefix(history, undefined, written => {
+				if (checked || !Bun.stripANSI(written.join("\n")).includes("later 200")) return;
+				checked = true;
+				Bun.gc(true);
+				expect({ deferred: alive(deferred), images: alive(images) }).toEqual({ deferred: 0, images: 0 });
+			});
+			expect(Bun.stripANSI(rows.join("\n")).trimEnd()).toEqual(expected);
+		} finally {
+			TranscriptContainer.prototype.freezeSettledBehind = freeze;
+			TranscriptContainer.prototype.addChild = addChild;
+		}
+		// While the card was open, the replay kept rows for the notices and the image replies live.
+		expect(deferred.length).toBeGreaterThan(0);
+		expect(images).toHaveLength(20);
+		expect(checked).toBeTrue();
+	}, 60_000);
+
+	it("collects acknowledged historical components before the replay ends", async () => {
+		resetSettingsForTest();
+		await Settings.init({ inMemory: true, overrides: { "display.collapseCompacted": false } });
+		const history: AgentMessage[] = Array.from({ length: 160 }, (_, i) => ({
+			role: "user",
+			content: `historical ${i}`,
+			timestamp: i,
+		}));
+		const summary = createCompactionSummaryMessage("summary", 100, new Date(200).toISOString());
+		const full = {
+			...transcriptWith([...history, summary]),
+			messageEntryIds: [...history.map((_, i) => `m${i}`), "c"],
+		};
+		const tail = { ...transcriptWith([summary]), messageEntryIds: ["c"] };
+		const { ctx } = makeRenderCtx(full);
+		vi.spyOn(ctx.viewSession, "buildTranscriptSessionContext").mockImplementation(options =>
+			options?.collapseCompactedHistory ? tail : full,
+		);
+		let replay: HistoricalReplay | undefined;
+		Object.defineProperty(ctx, "composer", {
+			value: {
+				setHistoricalReplay: (next: HistoricalReplay) => {
+					replay = next;
+				},
+			},
+		});
+		let first: WeakRef<UserMessageComponent> | undefined;
+		const addChild = TranscriptContainer.prototype.addChild;
+		TranscriptContainer.prototype.addChild = function (component) {
+			if (!first && component instanceof UserMessageComponent) first = new WeakRef(component);
+			addChild.call(this, component);
+		};
+		try {
+			await new UiHelpers(ctx).renderInitialMessages();
+			await new Promise<void>(resolve => setImmediate(resolve));
+			if (!replay) throw new Error("historical replay missing");
+			const batch = replay.peek(100);
+			if (!batch || batch.rows.length === 0) throw new Error("expected an initial historical batch");
+			expect(first?.deref()).toBeDefined();
+			replay.acknowledge(batch.id);
+			for (let pass = 0; pass < 5; pass++) {
+				await new Promise<void>(resolve => setImmediate(resolve));
+				Bun.gc(true);
+			}
+			expect(first?.deref()).toBeUndefined();
+			expect(replay.peek(100)).not.toBeNull();
+			expect(history.length).toBe(160);
+		} finally {
+			TranscriptContainer.prototype.addChild = addChild;
+			replay?.dispose();
+		}
+	});
+
+	it("does not duplicate or drop historical text when resized after a partial batch", async () => {
+		resetSettingsForTest();
+		await Settings.init({ inMemory: true, overrides: { "display.collapseCompacted": false } });
+		const tokens = Array.from({ length: 10_000 }, (_, i) => `T${String(i).padStart(5, "0")}`);
+		const history: AgentMessage[] = [
+			{ role: "user", content: tokens.join(" "), timestamp: 1 },
+			...Array.from({ length: 40 }, (_, i): AgentMessage => ({
+				role: "user",
+				content: `next ${i}`,
+				timestamp: i + 2,
+			})),
+		];
+		const summary = createCompactionSummaryMessage("summary", 100, new Date(100).toISOString());
+		const full = {
+			...transcriptWith([...history, summary]),
+			messageEntryIds: [...history.map((_, i) => `m${i}`), "c"],
+		};
+		const tail = { ...transcriptWith([summary]), messageEntryIds: ["c"] };
+		const { ctx } = makeRenderCtx(full);
+		vi.spyOn(ctx.viewSession, "buildTranscriptSessionContext").mockImplementation(options =>
+			options?.collapseCompactedHistory ? tail : full,
+		);
+		let replay: HistoricalReplay | undefined;
+		Object.defineProperty(ctx, "composer", {
+			value: {
+				setHistoricalReplay: (next: HistoricalReplay) => {
+					replay = next;
+				},
+			},
+		});
+		await new UiHelpers(ctx).renderInitialMessages();
+		await new Promise<void>(resolve => setImmediate(resolve));
+		if (!replay) throw new Error("historical replay missing");
+		const first = replay.peek(100);
+		if (!first) throw new Error("expected first historical batch");
+		expect(first.rows).toHaveLength(512);
+		const rows = [...first.rows];
+		replay.acknowledge(first.id);
+		for (;;) {
+			const batch = replay.peek(40);
+			if (batch === null) break;
+			if (!batch) throw new Error("historical replay stalled");
+			rows.push(...batch.rows);
+			replay.acknowledge(batch.id);
+		}
+		replay.dispose();
+		expect(Array.from(Bun.stripANSI(rows.join("\n")).match(/\bT\d{5}\b/g) ?? [])).toEqual(tokens);
+	});
+
+	it("does not populate the global link cache while replaying historical messages", async () => {
+		resetSettingsForTest();
+		await Settings.init({ inMemory: true, overrides: { "display.collapseCompacted": false } });
+		let reads = 0;
+		const message: AssistantMessage = {
+			role: "assistant",
+			content: [
+				{
+					type: "text",
+					get text() {
+						reads++;
+						return "[history](https://example.test/history)";
+					},
+				},
+			],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-sonnet",
+			usage: emptyUsage,
+			stopReason: "stop",
+			timestamp: 1,
+		};
+		const summary = createCompactionSummaryMessage("summary", 100, new Date(2).toISOString());
+		const full = { ...transcriptWith([message, summary]), messageEntryIds: ["m", "c"] };
+		const tail = { ...transcriptWith([summary]), messageEntryIds: ["c"] };
+		const { ctx } = makeRenderCtx(full);
+		vi.spyOn(ctx.viewSession, "buildTranscriptSessionContext").mockImplementation(options =>
+			options?.collapseCompactedHistory ? tail : full,
+		);
+		Object.defineProperty(ctx, "resolveAssistantMessageLinkHrefs", {
+			value: async () => new Map(),
+			configurable: true,
+		});
+		Object.defineProperty(ctx, "showError", { value: vi.fn(), configurable: true });
+		let replay: HistoricalReplay | undefined;
+		Object.defineProperty(ctx, "composer", {
+			value: {
+				setHistoricalReplay: (next: HistoricalReplay) => {
+					replay = next;
+				},
+			},
+		});
+		await new UiHelpers(ctx).renderInitialMessages();
+		await new Promise<void>(resolve => setImmediate(resolve));
+		if (!replay) throw new Error("historical replay missing");
+		for (;;) {
+			const batch = replay.peek(100);
+			if (batch === null) break;
+			if (!batch) throw new Error("historical replay stalled");
+			replay.acknowledge(batch.id);
+		}
+		const before = reads;
+		await refreshAssistantMessageLinkTargets(ctx, [message]);
+		expect(reads - before).toBeGreaterThan(1);
+		replay.dispose();
+	});
+
+	it("releases pre-compaction display components after replay", async () => {
+		resetSettingsForTest();
+		await Settings.init({ inMemory: true, overrides: { "display.collapseCompacted": false } });
+		const history: AgentMessage[] = Array.from({ length: 300 }, (_, index) => ({
+			role: "user",
+			content: `old-message-${index}`,
+			timestamp: index,
+		}));
+		const summary = createCompactionSummaryMessage("summary", 100, new Date(300).toISOString());
+		const live: AgentMessage = { role: "user", content: "live-message", timestamp: 301 };
+		const transcript = {
+			...transcriptWith([...history, summary, live]),
+			messageEntryIds: [...history.map((_, index) => `old-${index}`), "compact", "live"],
+		};
+		const tail = { ...transcriptWith([summary, live]), messageEntryIds: ["compact", "live"] };
+		const { ctx, chatContainer } = makeRenderCtx(transcript);
+		vi.spyOn(ctx.viewSession, "buildTranscriptSessionContext").mockImplementation(options =>
+			options?.collapseCompactedHistory ? tail : transcript,
+		);
+		let replay: HistoricalReplay | undefined;
+		Object.defineProperty(ctx, "composer", {
+			value: {
+				setHistoricalReplay: (next: typeof replay) => {
+					replay = next;
+				},
+			},
+		});
+
+		await new UiHelpers(ctx).renderInitialMessages();
+		const initialized = Promise.withResolvers<void>();
+		setImmediate(initialized.resolve);
+		await initialized.promise;
+		const historyRows: string[] = [];
+		while (replay) {
+			const batch = replay.peek(100);
+			if (batch === null) break;
+			if (batch === undefined) throw new Error("historical replay did not initialize");
+			historyRows.push(...batch.rows);
+			replay.acknowledge(batch.id);
+		}
+		expect(Bun.stripANSI(historyRows.join("\n"))).toContain("old-message-0");
+		replay?.dispose();
+
+		const retained = Bun.stripANSI(chatContainer.render(100).join("\n"));
+		expect(retained).toContain("live-message");
+		expect(retained).not.toContain("old-message-0");
+		expect(chatContainer.children.length).toBeLessThan(100);
+	});
+
+	it("keeps pre-compaction history on a native terminal surface", async () => {
+		resetSettingsForTest();
+		await Settings.init({ inMemory: true, overrides: { "display.collapseCompacted": false } });
+		const old: AgentMessage = { role: "user", content: "NATIVE-OLD", timestamp: 1 };
+		const summary = createCompactionSummaryMessage("summary", 100, new Date(2).toISOString());
+		const full = { ...transcriptWith([old, summary]), messageEntryIds: ["old", "compact"] };
+		const tail = { ...transcriptWith([summary]), messageEntryIds: ["compact"] };
+		const { ctx, chatContainer } = makeRenderCtx(full);
+		vi.spyOn(ctx.viewSession, "buildTranscriptSessionContext").mockImplementation(options =>
+			options?.collapseCompactedHistory ? tail : full,
+		);
+		Object.defineProperty(ctx, "composer", { value: { setHistoricalReplay: () => {} } });
+		setNativeRendering(true);
+		try {
+			await new UiHelpers(ctx).renderInitialMessages();
+			expect(Bun.stripANSI(chatContainer.render(100).join("\n"))).toContain("NATIVE-OLD");
+		} finally {
+			setNativeRendering(false);
+		}
+	});
+
+	it("rebuilds the full history if native rendering starts during a replay", async () => {
+		resetSettingsForTest();
+		await Settings.init({ inMemory: true, overrides: { "display.collapseCompacted": false } });
+		const old: AgentMessage = { role: "user", content: "SWITCHED-OLD", timestamp: 1 };
+		const summary = createCompactionSummaryMessage("summary", 100, new Date(2).toISOString());
+		const full = { ...transcriptWith([old, summary]), messageEntryIds: ["old", "compact"] };
+		const tail = { ...transcriptWith([summary]), messageEntryIds: ["compact"] };
+		const { ctx, chatContainer } = makeRenderCtx(full);
+		vi.spyOn(ctx.viewSession, "buildTranscriptSessionContext").mockImplementation(options =>
+			options?.collapseCompactedHistory ? tail : full,
+		);
+		Object.defineProperty(ctx, "composer", { value: { setHistoricalReplay: () => {} } });
+		const helpers = new UiHelpers(ctx);
+		const render = ctx.renderSessionContextIncrementally;
+		let first = true;
+		ctx.renderSessionContextIncrementally = async (context, options) => {
+			await render(context, options);
+			if (first) {
+				first = false;
+				setNativeRendering(true);
+				helpers.restartTranscriptReplay();
+			}
+		};
+		try {
+			await helpers.renderInitialMessages();
+			expect(Bun.stripANSI(chatContainer.render(100).join("\n"))).toContain("SWITCHED-OLD");
+		} finally {
+			setNativeRendering(false);
+		}
+	});
+
+	it("rebuilds full history if native rendering starts while link targets resolve", async () => {
+		resetSettingsForTest();
+		await Settings.init({ inMemory: true, overrides: { "display.collapseCompacted": false } });
+		const old: AgentMessage = { role: "user", content: "LINK-SWITCH-OLD", timestamp: 1 };
+		const summary = createCompactionSummaryMessage("summary", 100, new Date(2).toISOString());
+		const linked: AssistantMessage = {
+			role: "assistant",
+			content: [{ type: "text", text: "[link](https://example.test)" }],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-sonnet",
+			usage: emptyUsage,
+			stopReason: "stop",
+			timestamp: 3,
+		};
+		const full = { ...transcriptWith([old, summary, linked]), messageEntryIds: ["old", "compact", "linked"] };
+		const tail = { ...transcriptWith([summary, linked]), messageEntryIds: ["compact", "linked"] };
+		const { ctx, chatContainer } = makeRenderCtx(full);
+		vi.spyOn(ctx.viewSession, "buildTranscriptSessionContext").mockImplementation(options =>
+			options?.collapseCompactedHistory ? tail : full,
+		);
+		Object.defineProperty(ctx, "composer", { value: { setHistoricalReplay: () => {} } });
+		const helpers = new UiHelpers(ctx);
+		let first = true;
+		Object.defineProperty(ctx, "resolveAssistantMessageLinkHrefs", {
+			value: async () => {
+				if (first) {
+					first = false;
+					setNativeRendering(true);
+					helpers.restartTranscriptReplay();
+				}
+				return new Map();
+			},
+		});
+		try {
+			await helpers.renderInitialMessages();
+			expect(Bun.stripANSI(chatContainer.render(100).join("\n"))).toContain("LINK-SWITCH-OLD");
+		} finally {
+			setNativeRendering(false);
+		}
 	});
 });
 

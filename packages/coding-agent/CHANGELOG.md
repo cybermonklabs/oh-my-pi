@@ -125,6 +125,9 @@
 ### Fixed
 
 - Sessions that used the edit tool, subagents included, no longer stay in memory after they end. An edit whose arguments streamed but which never ran (a hook blocked it, its arguments failed to parse, an approval was denied, its reply ended in an error) is released once the call is over, and at the latest with its session (backport of [#22012](https://github.com/can1357/oh-my-pi/pull/22012) by [@H4vC](https://github.com/H4vC))
+- With `display.collapseCompacted: false`, ANSI terminals replay older transcript history to scrollback in batches instead of retaining its display components. TSP terminals keep the full transcript tree.
+- `omp render` and debug transcript dumps include pre-compaction messages when full transcript display is selected.
+- An external editor or a suspend no longer waits while older transcript history still being replayed is written to scrollback; after it, and after one whose terminal handoff dropped queued output, the transcript is rebuilt from the session after a scrollback clear, keeping a reply that is still streaming, instead of leaving scrollback with missing or repeated rows and images without their data.
 - `omp --continue` no longer loads the same session directory twice at startup on SQL storage; recent-session selection still sees other processes' changes. When the store cannot read that directory, `--continue`, auto-resume and RPC `open_session` now report the error instead of starting a new session.
 - An append-only model's stored system prompt blocks now leave memory as soon as a compaction or a tree move off their record takes that record out of the context, or a branch into a new session, a new session or a session switch leaves that record behind, whatever model is selected and with no prune needing to run.
 - A resumed session whose stored system prompt is still waiting to be restored no longer keeps a copy of another build's unused system prompt in memory after a compaction moves that prompt's record out of the context.
@@ -735,6 +738,7 @@
 - Session-mode tests wait for a timed-out startup to finish before resetting shared state for the next test.
 - A settings load that was reset while it ran no longer replaces or clears the settings initialized after it.
 - A rate limit (HTTP 429) on a model that has a usable fallback now reaches the fallback chain after one request on Anthropic Messages, OpenAI chat completions (Kimi Code and Synthetic included), OpenAI Responses, Azure OpenAI Responses and GitLab Duo; the provider no longer resends it first, so a refusing primary costs one request instead of about a minute each time the session tries it. A session whose chain has no model it could switch to keeps the provider's retries
+- `models.yml` `discovery:` providers and extension providers now refetch their model list once it is 2 hours old, like built-in providers, so a model they start serving reaches new sessions and the model picker within hours instead of staying hidden for up to a day
 
 ### Security
 

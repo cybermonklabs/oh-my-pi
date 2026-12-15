@@ -1,5 +1,9 @@
 name: Build sami branch
 
+# A dispatch's request_id, which `legion gh` sends and finds this run by after a lost answer; a run
+# of any other start, a push of sami or release-candidate among them, keeps GitHub's own title.
+run-name: ${{ inputs.request_id && format('{0} · {1}', github.workflow, inputs.request_id) || '' }}
+
 # How the release owner cuts a release:
 #   1. Push the composed candidate to release-candidate. That push runs every
 #      job here but publish: bazel_lock (MODULE.bazel.lock against the
@@ -52,6 +56,12 @@ on:
       - sami
       - release-candidate
   workflow_dispatch:
+    inputs:
+      request_id:
+        description: "The id `legion gh` gives a dispatch, which this run's title carries; leave it empty"
+        required: false
+        default: ""
+        type: string
 
 # Each job that needs more than reading the repository says so itself.
 permissions:
