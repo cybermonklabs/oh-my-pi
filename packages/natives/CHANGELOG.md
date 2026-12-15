@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed every process that loads the addon starting about one native thread per CPU in each of three pools on Linux and macOS: the async runtime's scheduler workers, the filesystem walk runtime (`pi-fs-worker`) and the Rayon pool. On a 288-CPU host that was about 870 threads per process, and in a session whose cgroup caps its task count (systemd `TasksMax`) a refused thread start aborted the process. The pools are now capped at 64 scheduler workers, 64 `pi-fs-worker` threads and 16 Rayon threads (`pi-rayon-N`), or the CPU count when that is lower, as Windows already capped them. An explicit `TOKIO_WORKER_THREADS` (both Tokio pools) or `RAYON_NUM_THREADS` still sets the count. If the Rayon pool cannot start its threads, parallel helpers now run sequentially instead of panicking
+
 ## [18.18.6] - 2026-11-09
 
 ### Fixed
