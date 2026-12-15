@@ -17,6 +17,7 @@ import {
 	retryTransientCompletion,
 } from "@oh-my-pi/pi-ai";
 import { StreamMarkupHealing } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
+import { supportsRateLimitRetryControl } from "@oh-my-pi/pi-ai/utils/rate-limit-retry";
 import { getActiveTerminal, writeTerminalSequence } from "@oh-my-pi/pi-tui";
 import { isNativeRendering, onNativeRenderingChange } from "@oh-my-pi/pi-tui/native/state";
 import { theme } from "@oh-my-pi/pi-tui/theme";
@@ -363,7 +364,46 @@ async function generateTitleOnlineWithModels(
 	const systemPrompt = titleSystemPrompt ? [titleSystemPrompt, TITLE_MARKER_INSTRUCTION] : [TITLE_SYSTEM_PROMPT];
 	const userMessage = formatTitleUserMessage(firstMessage);
 
-	for (const model of models) {
+	// Walk the models in order. A model with a usable later model fast-fails its
+	// rate limit and the walk moves on; the last usable model keeps its provider
+	// retries. Credentials resolve once per model, cached here.
+	const resolvedKeys = new Map<number, string | undefined>();
+	const keyFor = async (index: number): Promise<string | undefined> => {
+		if (resolvedKeys.has(index)) return resolvedKeys.get(index);
+		const model = models[index];
+		try {
+			if (credentialSourceSessionId && sessionId && credentialSourceSessionId !== sessionId) {
+				const foregroundCredential = registry.authStorage.oauth
+					.accounts(model.provider, credentialSourceSessionId)
+					.find(account => account.active);
+				if (foregroundCredential) {
+					registry.authStorage.sessions.pin(model.provider, sessionId, foregroundCredential.credentialId);
+				}
+			}
+			const key = await registry.getApiKey(model, sessionId, { signal });
+			signal?.throwIfAborted();
+			resolvedKeys.set(index, key);
+			return key;
+		} catch (error) {
+			signal?.throwIfAborted();
+			logger.debug("title-generator: credential lookup failed", {
+				provider: model.provider,
+				id: model.id,
+				error: String(error),
+			});
+			resolvedKeys.set(index, undefined);
+			return undefined;
+		}
+	};
+	const laterModelUsable = async (from: number): Promise<boolean> => {
+		for (let index = from; index < models.length; index++) {
+			if (await keyFor(index)) return true;
+		}
+		return false;
+	};
+
+	for (let step = 0; step < models.length; step++) {
+		const model = models[step];
 		const modelName = `${model.provider}/${model.id}`;
 		const modelContext = {
 			titleSessionId: sessionId,
@@ -386,15 +426,7 @@ async function generateTitleOnlineWithModels(
 		}
 
 		try {
-			if (credentialSourceSessionId && sessionId && credentialSourceSessionId !== sessionId) {
-				const foregroundCredential = registry.authStorage.oauth
-					.accounts(model.provider, credentialSourceSessionId)
-					.find(account => account.active);
-				if (foregroundCredential) {
-					registry.authStorage.sessions.pin(model.provider, sessionId, foregroundCredential.credentialId);
-				}
-			}
-			const apiKey = await registry.getApiKey(model, sessionId);
+			const apiKey = await keyFor(step);
 			if (!apiKey) {
 				logger.warn("title-generator: no API key", { ...modelContext, reason: "missing-api-key" });
 				continue;
@@ -410,6 +442,10 @@ async function generateTitleOnlineWithModels(
 			// request is already recorded; metadataResolver can then return the correct
 			// account_uuid rather than the snapshot-at-call-site value.
 			const metadata = metadataResolver?.(model.provider);
+			// A later model that can serve makes a resend of a rate limit here pure
+			// latency: fast-fail and move on. The last usable model keeps its retries.
+			const nextModelUsable = supportsRateLimitRetryControl(model) && (await laterModelUsable(step + 1));
+			signal?.throwIfAborted();
 
 			// Title generation is a 3-7 word task, but the ceiling has to survive
 			// backends that ignore `disableReasoning` (see TITLE_MAX_TOKENS above).
@@ -449,6 +485,7 @@ async function generateTitleOnlineWithModels(
 							// transport, where no credential or header await follows.
 							beforeDispatch: agentPauseGate.dispatchHold(signal),
 							signal,
+							retryRateLimits: nextModelUsable ? false : undefined,
 						},
 					);
 					// Every attempt that reached the provider was billed, failures included,
@@ -464,7 +501,7 @@ async function generateTitleOnlineWithModels(
 					}
 					return message;
 				},
-				{ signal, provider: model.provider },
+				{ signal, provider: model.provider, retryRateLimits: nextModelUsable ? false : undefined },
 			);
 
 			if (response.stopReason === "aborted" || signal?.aborted) {

@@ -152,6 +152,24 @@ function deriveSessionId(modelId: string, context: Context, toolsJson = serializ
 	return deterministicUuid(seed);
 }
 
+/**
+ * Session identity a chat request will use for credential selection. This uses
+ * the same wire parsers and derivation as dispatch, so preflight does not
+ * inspect a different credential pool from the actual candidate request.
+ * Non-chat routes have no fast-fail stream option and return undefined.
+ */
+export function gatewayCredentialSessionForRequest(req: Request, body: unknown): string | undefined {
+	const pathname = new URL(req.url).pathname;
+	if (pathname === "/v1/pi/stream") {
+		const parsed = piNative.parseRequest(body, req.headers);
+		return normalizeClientSessionKey(parsed.options.sessionId) ?? deriveSessionId(parsed.modelId, parsed.context);
+	}
+	const format = FORMAT_ROUTES[pathname];
+	if (!format) return undefined;
+	const parsed = format.module.parseRequest(body, req.headers);
+	return normalizeClientSessionKey(parsed.options.promptCacheKey) ?? deriveSessionId(parsed.modelId, parsed.context);
+}
+
 /** `JSON.stringify(context.tools)`, or `undefined` when the request declares none. */
 function serializeTools(context: Context): string | undefined {
 	return context.tools && context.tools.length > 0 ? JSON.stringify(context.tools) : undefined;
@@ -412,6 +430,8 @@ async function handleFormatEndpoint(
 
 	const streamOpts = buildStreamOptions(parsed, model, controller.signal);
 	if (bootOpts.fetch) streamOpts.fetch = bootOpts.fetch;
+	// The transport answers a refusal by sending the request to another model.
+	if (bootOpts.retryRateLimits !== undefined) streamOpts.retryRateLimits = bootOpts.retryRateLimits;
 	// Per-session provider learning (sticky strict-tools / fast-mode / thinking
 	// fallbacks, Codex transport sessions). Owned by this gateway instance: the
 	// map is non-serializable, so no client can supply it and every turn would
@@ -636,6 +656,7 @@ async function handlePiNative(
 	};
 	normalizeGatewayThinking(model, streamOpts);
 	if (bootOpts.fetch) streamOpts.fetch = bootOpts.fetch;
+	if (bootOpts.retryRateLimits !== undefined) streamOpts.retryRateLimits = bootOpts.retryRateLimits;
 	streamOpts.apiKey = buildGatewayApiKeyResolver(
 		bootOpts,
 		model,
@@ -871,14 +892,26 @@ function loggablePath(pathname: string): string {
 	return Object.hasOwn(FORMAT_ROUTES, pathname) || Object.hasOwn(LOGGABLE_PATHS, pathname) ? pathname : "<unrouted>";
 }
 
+/** What a transport decides per request, beyond the request itself and its client. */
+export interface AuthGatewayRequestOptions {
+	/** `false`: a rate limit ends this request after one attempt; see `AuthGatewayRouteOptions.retryRateLimits`. */
+	retryRateLimits?: boolean;
+}
+
 /** The gateway's `/v1/*` routes, for a transport that has already admitted the caller. */
 export interface AuthGatewayRouter {
 	/**
 	 * Answers one request; `peer` names the caller in logs, `client` is the
-	 * scoped client the transport admitted, if any. Never rejects: a crashed
-	 * route answers 500.
+	 * scoped client the transport admitted, if any, and `request` what the
+	 * transport decided for this request alone. Never rejects: a crashed route
+	 * answers 500.
 	 */
-	route(req: Request, peer: string, client?: AuthGatewayClientScope): Promise<Response>;
+	route(
+		req: Request,
+		peer: string,
+		client?: AuthGatewayClientScope,
+		request?: AuthGatewayRequestOptions,
+	): Promise<Response>;
 	/**
 	 * Closes the retained provider session state (Codex WebSockets, GitLab Duo
 	 * workflows), whose sockets and timers would otherwise keep the process alive.
@@ -917,9 +950,16 @@ function scopeRouteOptions(opts: AuthGatewayRouteOptions, client: AuthGatewayCli
  */
 export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): AuthGatewayRouter {
 	const sessionStates = new AuthGatewaySessionStateStore();
-	const route = async (req: Request, peer: string, client?: AuthGatewayClientScope): Promise<Response> => {
+	const route = async (
+		req: Request,
+		peer: string,
+		client?: AuthGatewayClientScope,
+		request?: AuthGatewayRequestOptions,
+	): Promise<Response> => {
 		const pathname = new URL(req.url).pathname;
-		const opts = client ? scopeRouteOptions(hostOpts, client) : hostOpts;
+		const scoped = client ? scopeRouteOptions(hostOpts, client) : hostOpts;
+		const opts =
+			request?.retryRateLimits === undefined ? scoped : { ...scoped, retryRateLimits: request.retryRateLimits };
 		try {
 			// Aggregated usage — backed by AuthStorage's 5-min per-credential cache.
 			// Same shape as the broker's `/v1/usage`, so widget/llm-git speak to either with the

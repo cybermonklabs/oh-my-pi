@@ -735,6 +735,7 @@
 - Session-mode tests wait for a timed-out startup to finish before resetting shared state for the next test.
 - A settings load that was reset while it ran no longer replaces or clears the settings initialized after it.
 - A rate limit (HTTP 429) on a model that has a usable fallback now reaches the fallback chain after one request on Anthropic Messages, OpenAI chat completions (Kimi Code and Synthetic included), OpenAI Responses, Azure OpenAI Responses and GitLab Duo; the provider no longer resends it first, so a refusing primary costs one request instead of about a minute each time the session tries it. A session whose chain has no model it could switch to keeps the provider's retries
+- Auto-compaction, advisors, session titling and `omp auth-gateway stdio` take a rate limit (HTTP 429) after one request and move to the next model in their own list when a later candidate's credentials resolve, on the provider paths that honour the option. The last candidate with no usable successor keeps its full provider retries, so a short per-minute cap still clears inside the call. A streamed stdio reply keeps the provider's retries because its response has already started
 
 ### Security
 

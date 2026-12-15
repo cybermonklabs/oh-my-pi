@@ -42,6 +42,7 @@ import type {
 import { isUsageLimitOutcome, resolveModelServiceTier, streamSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
+import { supportsRateLimitRetryControl } from "@oh-my-pi/pi-ai/utils/rate-limit-retry";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { extractHttpStatusFromError, logger, prompt } from "@oh-my-pi/pi-utils";
 import type { AdvisorConfig } from "@oh-my-pi/pi-tui/overlays/advisor-config";
@@ -1469,11 +1470,20 @@ export class SessionAdvisors {
 				getExecutionOwner: () => advisorAgent,
 			});
 			const baseAdvisorStreamFn = this.#advisorStreamFn ?? streamSimple;
-			const advisorStreamFn: StreamFn = (requestModel, context, streamOptions) => {
+			const advisorStreamFn: StreamFn = async (requestModel, context, streamOptions) => {
+				// A rate limit on a model with a usable next chain entry fast-fails
+				// after one request; recovery then moves forward to that entry
+				// (`#recoverAdvisorTurn`). The look-ahead resolves the next route's key
+				// (`router.choose`), so a chain of only keyless entries leaves the
+				// model's provider retries on.
+				const takeRateLimit =
+					supportsRateLimitRetryControl(requestModel) &&
+					(await this.#advisorHasUsableRouteNow(advisorRef, requestModel, streamOptions?.signal));
 				// Read per request so transport setting changes reach existing advisors.
 				const options = {
 					...streamOptions,
 					preferWebsockets: streamOptions?.preferWebsockets ?? this.#host.preferWebsockets(requestModel),
+					...(takeRateLimit ? { retryRateLimits: false } : {}),
 				};
 				if (requestModel.api === "openai-codex-responses") {
 					return baseAdvisorStreamFn(requestModel, context, {
@@ -2333,6 +2343,32 @@ export class SessionAdvisors {
 		const reason = advisor.routePassReason;
 		advisor.routePassReason = undefined;
 		await this.#host.emitSessionEvent({ type: "retry_fallback_applied", from, to: toRoute, role, reason });
+	}
+
+	/**
+	 * Whether a rate limit on the model an advisor request runs on has another
+	 * route that can serve now: retries and model fallback are on, `retry.fallbackOn`
+	 * admits the switch whichever way the refusal classifies (a 429 reads as a usage
+	 * limit only once it arrives), and the router — resolving the next route's key,
+	 * the same walk {@link #recoverAdvisorTurn} uses to move — would move the batch
+	 * off `model` to a route that serves now. A chain of only keyless entries leaves
+	 * the model's provider retries on. Reads nothing it mutates.
+	 */
+	async #advisorHasUsableRouteNow(advisor: ActiveAdvisor, model: Model, signal?: AbortSignal): Promise<boolean> {
+		const retrySettings = cfgRetry.get(this.#host.settings);
+		if (!retrySettings.enabled || !retrySettings.modelFallback) return false;
+		if (!retryFallbackAdmits(retrySettings.fallbackOn, false)) return false;
+		if (!retryFallbackAdmits(retrySettings.fallbackOn, true)) return false;
+		const currentRoute = formatModelStringWithRouting(model);
+		const next = await this.#host.modelRouter().choose({
+			candidates: this.#advisorRouteCandidates(advisor),
+			excludes: candidate =>
+				formatModelStringWithRouting(candidate.model) === currentRoute ||
+				this.#advisorExcludes(advisor, candidate.model),
+			keySessionId: advisor.providerSessionId,
+			signal,
+		});
+		return next.kind === "model";
 	}
 
 	/**
