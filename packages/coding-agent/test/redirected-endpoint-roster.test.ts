@@ -1334,5 +1334,35 @@ describe("ModelRegistry runtime discovery", () => {
 			registry.registerProvider(NAME, extension(), "ext://same-source");
 			expect(rows()).toEqual([runtimeRow.id]);
 		});
+
+		test("a handoff to another extension source does not bring the warm inferred roster back", async () => {
+			writeRawModelsJson({ [NAME]: { api: "anthropic-messages", baseUrl: ROOT, ...credentials } });
+			await newRegistry(routes({ [`${ROOT}*`]: { data: [{ id: "claude-inferred-4172" }] } })).refreshProvider(
+				NAME,
+				"online",
+			);
+			const registry = newRegistry(offline);
+			registry.registerProvider(
+				NAME,
+				{ baseUrl: ROOT, api: "anthropic-messages", fetchDynamicModels: async () => [{ ...runtimeRow }] },
+				"ext://owner-a",
+			);
+			await registry.refreshProvider(NAME, "online");
+			expect(registry.find(NAME, runtimeRow.id)).toBeDefined();
+			registry.registerProvider(
+				NAME,
+				{
+					baseUrl: ROOT,
+					api: "anthropic-messages",
+					fetchDynamicModels: async () => {
+						throw new Error("extension b offline");
+					},
+				},
+				"ext://owner-b",
+			);
+			expect(registry.find(NAME, "claude-inferred-4172")).toBeUndefined();
+			await registry.refreshProvider(NAME, "online");
+			expect(registry.find(NAME, "claude-inferred-4172")).toBeUndefined();
+		});
 	});
 });
