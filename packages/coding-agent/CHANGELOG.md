@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `models.yml` `discovery:` providers and extension providers now refetch their model list once it is 2 hours old, like built-in providers, so a model they start serving reaches new sessions and the model picker within hours instead of staying hidden for up to a day
+
 ## [18.18.6] - 2026-11-09
 
 ### Added

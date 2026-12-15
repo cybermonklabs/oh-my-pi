@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setSystemTime, test, vi } from "bun:test";
 import * as compatAuth from "@oh-my-pi/pi-catalog/compat/auth";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -346,6 +346,44 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(await registry.refreshIfStale()).toBe(true);
 		expect(registry.find("gateway", "added-model")).toBeDefined();
 		expect(await registry.refreshIfStale()).toBe(false);
+	});
+
+	test("refresh refetches a configured discovery provider once its catalog is past the TTL", async () => {
+		writeRawModelsJson({
+			gw: {
+				baseUrl: "http://127.0.0.1:9988",
+				api: "openai-completions",
+				auth: "none",
+				discovery: { type: "openai-models-list" },
+			},
+		});
+		let served = ["old-model"];
+		let modelListCalls = 0;
+		const fetchMock: FetchImpl = async input => {
+			const url = String(input);
+			if (url === "http://127.0.0.1:9988/v1/models") {
+				modelListCalls++;
+				return Response.json({ data: served.map(id => ({ id })) });
+			}
+			throw new Error(`unexpected fetch ${url}`);
+		};
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+		const startedAt = Date.now();
+		try {
+			setSystemTime(new Date(startedAt));
+			await registry.refresh("online-if-uncached");
+			expect(modelListCalls).toBe(1);
+			expect(registry.find("gw", "old-model")).toBeDefined();
+			expect(registry.find("gw", "new-model")).toBeUndefined();
+
+			served = ["old-model", "new-model"];
+			setSystemTime(new Date(startedAt + 3 * 60 * 60 * 1000));
+			await registry.refresh("online-if-uncached");
+			expect(modelListCalls).toBe(2);
+			expect(registry.find("gw", "new-model")).toBeDefined();
+		} finally {
+			setSystemTime();
+		}
 	});
 
 	test("refreshProvider online refreshes expired anthropic OAuth before model discovery", async () => {
