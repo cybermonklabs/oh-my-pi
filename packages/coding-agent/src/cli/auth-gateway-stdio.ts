@@ -101,6 +101,7 @@ export function createSelectorRouter(
 				method: req.method,
 				headers: req.headers,
 				body: JSON.stringify({ ...body, model: key }),
+				signal: req.signal,
 			});
 			return router.route(attempt, STDIO_PEER, undefined, takeRateLimit ? { retryRateLimits: false } : undefined);
 		};
@@ -113,7 +114,7 @@ export function createSelectorRouter(
 		const keyFor = async (index: number): Promise<string | undefined> => {
 			if (!resolvedKeys.has(index)) {
 				try {
-					resolvedKeys.set(index, await registry.getApiKey(candidates[index]));
+					resolvedKeys.set(index, await registry.getApiKey(candidates[index], undefined, { signal: req.signal }));
 				} catch {
 					resolvedKeys.set(index, undefined);
 				}

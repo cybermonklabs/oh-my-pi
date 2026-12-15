@@ -5914,7 +5914,9 @@ export class SessionMaintenance {
 					if (resolvedKeys.has(index)) return resolvedKeys.get(index);
 					let key: string | undefined;
 					try {
-						key = await this.#host.modelRegistry.getApiKey(candidates[index], this.#host.sessionId());
+						key = await this.#host.modelRegistry.getApiKey(candidates[index], this.#host.sessionId(), {
+							signal: autoCompactionSignal,
+						});
 					} catch (error) {
 						// An unreachable credential store is not a usable candidate; the
 						// walk goes on rather than ending on this model's lookup.

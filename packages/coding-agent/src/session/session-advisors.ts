@@ -352,6 +352,12 @@ interface ActiveAdvisor {
 	retryFallback?: AdvisorRetryFallbackState;
 	retryFallbackPendingSuccess: boolean;
 	/**
+	 * The usable fallback the pre-request gate resolved for a model this request
+	 * runs on. Recovery consumes it so the key command is not run a second time;
+	 * resolved fresh each request and never retained across them.
+	 */
+	preflightFallback?: { model: Model; entry: { role: string; selector: RetryFallbackSelector; candidate: Model } };
+	/**
 	 * Consecutive provider-block waits (usage limit or timed rate limit), bounded
 	 * by retry.maxRetries. Reset on turn success, abandonment, and conversation
 	 * reset — never on exhaustion of a non-latching rate limit, so the runtime's
@@ -2287,6 +2293,14 @@ export class SessionAdvisors {
 		chainKeys: string[],
 		signal?: AbortSignal,
 	): Promise<{ role: string; selector: RetryFallbackSelector; candidate: Model } | undefined> {
+		const cached = advisor.preflightFallback;
+		if (cached && modelsAreEqual(cached.model, currentModel)) {
+			// Reuse the entry the pre-request gate already resolved for this model,
+			// so recovery does not run the key command again (a second run could
+			// throw after the primary has already fast-failed, stranding the turn).
+			advisor.preflightFallback = undefined;
+			return cached.entry;
+		}
 		for (const entry of this.#advisorFallbackCandidates(advisor, currentModel, currentSelector, chainKeys)) {
 			let apiKey: string | undefined;
 			try {
@@ -2302,6 +2316,7 @@ export class SessionAdvisors {
 				continue;
 			}
 			if (!apiKey) continue;
+			advisor.preflightFallback = { model: currentModel, entry };
 			return entry;
 		}
 		return undefined;
@@ -2319,6 +2334,9 @@ export class SessionAdvisors {
 	 * no-usable-next guarantee the control requires.
 	 */
 	async #advisorHasRateLimitFallback(advisor: ActiveAdvisor, model: Model, signal?: AbortSignal): Promise<boolean> {
+		// Resolve fresh each request; the entry is consumed by this request's
+		// recovery and never reused across requests.
+		advisor.preflightFallback = undefined;
 		const retrySettings = cfgRetry.get(this.#host.settings);
 		if (!retrySettings.enabled || !retrySettings.modelFallback) return false;
 		if (!retryFallbackAdmits(retrySettings.fallbackOn, false)) return false;
@@ -2349,6 +2367,7 @@ export class SessionAdvisors {
 	#resetRecoveryBudgets(advisor: ActiveAdvisor): void {
 		advisor.providerWaitRetries = 0;
 		advisor.credentialSwitches = undefined;
+		advisor.preflightFallback = undefined;
 	}
 
 	/**
