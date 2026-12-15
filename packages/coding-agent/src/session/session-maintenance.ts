@@ -4175,6 +4175,10 @@ export class SessionMaintenance {
 
 		const triedRoutes = new Set<string>();
 		let cooling: unknown;
+		// OpenAI's `cyber_policy` refusal of the summary: the walk goes on to a model of another family (the chooser
+		// drops the OpenAI and unknown-family routes once the command's scope has the refusal), and ends with it only
+		// when none is left.
+		let refusal: unknown;
 		// The summary walk reads its command's refusal scope (`refusal-scope.ts`): its route choice drops the OpenAI and
 		// unknown-family routes once the command meets OpenAI's `cyber_policy` refusal.
 		return (async () => {
@@ -4250,11 +4254,16 @@ export class SessionMaintenance {
 						nativeCompactionFailure ??= { error, provider: candidate.provider };
 						continue;
 					}
+					if (AIError.isCyberPolicyRefusal(error)) {
+						refusal ??= error;
+						continue;
+					}
 					throw error;
 				}
 			}
 
 			if (nativeCompactionFailure) throw nativeCompactionFailure.error;
+			if (refusal) throw refusal;
 			// Every route not yet tried cools past the wait bound: the stop that names the soonest and its deadline.
 			if (cooling) throw cooling;
 			throw this.#buildCompactionAuthError();

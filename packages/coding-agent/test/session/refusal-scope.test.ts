@@ -5,7 +5,6 @@ import { createMockModel, type MockModel, type MockResponse, registerMockApi } f
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import {
 	activeRefusalScope,
-	installRefusalGuard,
 	isProviderCyberPolicyRefusal,
 	newRefusalScope,
 	refusalFilteredCandidates,
@@ -16,15 +15,8 @@ import {
 // Rule 1: a scope opens only at an operation's entry point, and an entry point always opens a fresh one, whatever
 // is active where it starts. A helper inside an operation opens none: it reads its caller's scope.
 describe("refusal scope entry points", () => {
-	let release: () => void;
-	beforeEach(() => {
-		registerMockApi("test/refusal-scope-entry");
-		release = installRefusalGuard();
-	});
-	afterEach(() => {
-		release();
-		unregisterCustomApis("test/refusal-scope-entry");
-	});
+	beforeEach(() => registerMockApi("test/refusal-scope-entry"));
+	afterEach(() => unregisterCustomApis("test/refusal-scope-entry"));
 	const entryModel = (id: string, provider: string, answer: MockResponse) =>
 		createMockModel({ provider, id, handler: answer });
 	const refusal: MockResponse = { stopReason: "error", errorMessage: "cyber_policy: flagged for cybersecurity risk" };
@@ -123,15 +115,8 @@ const CYBER_POLICY: MockResponse = {
 const OVERLOADED: MockResponse = { stopReason: "error", errorMessage: "503 Service Unavailable" };
 const CONTEXT = { messages: [{ role: "user" as const, content: "review", timestamp: 0 }] };
 
-let releaseGuard: () => void;
-beforeEach(() => {
-	registerMockApi(MOCK_API_SOURCE);
-	releaseGuard = installRefusalGuard();
-});
-afterEach(() => {
-	releaseGuard();
-	unregisterCustomApis(MOCK_API_SOURCE);
-});
+beforeEach(() => registerMockApi(MOCK_API_SOURCE));
+afterEach(() => unregisterCustomApis(MOCK_API_SOURCE));
 
 function model(provider: string, id: string, expectedClass: string, answer: MockResponse): MockModel {
 	const mock = createMockModel({ provider, id, handler: answer });

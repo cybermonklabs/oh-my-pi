@@ -9,7 +9,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CustomToolContext } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { installRefusalGuard, runInRefusalScope } from "@oh-my-pi/pi-coding-agent/session/refusal-scope";
+import { newRefusalScope, runInRefusalScope } from "@oh-my-pi/pi-coding-agent/session/refusal-scope";
 import { resolveSpeechCandidates, ttsTool } from "@oh-my-pi/pi-coding-agent/tools/tts";
 import { ttsClient } from "@oh-my-pi/pi-coding-agent/tts/tts-client";
 
@@ -189,9 +189,11 @@ describe("tts speech chain execution", () => {
 		expect(localSynthesis).not.toHaveBeenCalled();
 	});
 
-	// The tts tool runs inside its turn's refusal scope: after OpenAI refuses the text with `cyber_policy`, the speech
-	// walk skips the next OpenAI speech model before trying it and synthesizes on xAI.
-	test("skips the next OpenAI speech model after a cyber_policy refusal and synthesizes on xAI", async () => {
+	// A speech request is a refusal operation of its own (`refusal-scope.ts`): after OpenAI refuses the text with
+	// `cyber_policy`, the speech walk skips the next OpenAI speech model before trying it and synthesizes on xAI,
+	// whether or not a caller's scope is active, and a refusal in the caller's operation does not skip its OpenAI
+	// models.
+	async function speechWalk() {
 		// A gateway serving OpenAI's speech models over the OpenAI speech API: their ids place them in OpenAI's family.
 		const modelsYml = path.join(tempDir, "models.yml");
 		fs.writeFileSync(
@@ -243,24 +245,37 @@ describe("tts speech chain execution", () => {
 			}
 			return new Response(new Uint8Array([1, 2, 3]), { status: 200 });
 		};
-		const releaseGuard = installRefusalGuard();
-		try {
-			const result = await runInRefusalScope(() =>
-				ttsTool.execute(
-					"tts-refused",
-					{ text: "Read this aloud", language: "en", output_path: "voice.mp3" },
-					undefined,
-					createContext(settings, registry, tempDir, fetchImpl),
-				),
+		const speak = () =>
+			ttsTool.execute(
+				"tts-refused",
+				{ text: "Read this aloud", language: "en", output_path: "voice.mp3" },
+				undefined,
+				createContext(settings, registry, tempDir, fetchImpl),
 			);
+		return { speak, openAiBodies };
+	}
 
-			expect(result.isError).not.toBe(true);
-			expect(result.details).toMatchObject({ backend: "xai-tts", codec: "mp3" });
-			// One OpenAI request: the refused one. The next OpenAI speech model was never sent the text.
-			expect(openAiBodies).toHaveLength(1);
-		} finally {
-			releaseGuard();
-		}
+	test("skips the next OpenAI speech model after a cyber_policy refusal and synthesizes on xAI", async () => {
+		const { speak, openAiBodies } = await speechWalk();
+
+		const result = await speak();
+
+		expect(result.isError).not.toBe(true);
+		expect(result.details).toMatchObject({ backend: "xai-tts", codec: "mp3" });
+		// One OpenAI request: the refused one. The next OpenAI speech model was never sent the text.
+		expect(openAiBodies).toHaveLength(1);
+	});
+
+	test("a refusal in the caller's operation does not skip the speech request's OpenAI model", async () => {
+		const { speak, openAiBodies } = await speechWalk();
+		const caller = newRefusalScope();
+		caller.openAiFamilyRefused = true;
+
+		const result = await runInRefusalScope(speak, caller);
+
+		expect(result.details).toMatchObject({ backend: "xai-tts", codec: "mp3" });
+		// The speech request opened its own scope: its first OpenAI model was tried (and refused) despite the caller's.
+		expect(openAiBodies).toHaveLength(1);
 	});
 
 	test("advances from a cloud HTTP error to the next local candidate", async () => {

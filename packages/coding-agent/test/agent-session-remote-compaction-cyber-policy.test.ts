@@ -305,6 +305,7 @@ describe("a compaction command with Claude in the chain, after OpenAI refuses it
 		});
 		const turnSends: string[] = [];
 		const sideAttempts: string[] = [];
+		const sideSends: string[] = [];
 		const agent = new Agent({
 			initialState: { model, systemPrompt: ["Test"], tools, messages: [] },
 			streamFn: requestModel =>
@@ -327,9 +328,13 @@ describe("a compaction command with Claude in the chain, after OpenAI refuses it
 			sideStreamFn: (requestModel: Model) => {
 				const route = `${requestModel.provider}/${requestModel.id}`;
 				sideAttempts.push(route);
-				return guardModelCall(requestModel, () =>
-					route === claudeRoute ? answerStream(requestModel, "claude summary") : refusedStream(requestModel),
-				);
+				return guardModelCall(requestModel, () => {
+					// Past the model-call checkpoint: the request really goes out.
+					sideSends.push(route);
+					return route === claudeRoute
+						? answerStream(requestModel, "claude summary")
+						: refusedStream(requestModel);
+				});
 			},
 		});
 		live.subscribe(() => {});
@@ -345,7 +350,7 @@ describe("a compaction command with Claude in the chain, after OpenAI refuses it
 			live.sessionManager.appendMessage(assistant);
 		}
 		session = live;
-		return { live, openaiRoute, claudeRoute, turnSends, sideAttempts };
+		return { live, openaiRoute, claudeRoute, turnSends, sideAttempts, sideSends };
 	}
 
 	function mockRemoteRefusal(requested: string[]) {
@@ -381,6 +386,33 @@ describe("a compaction command with Claude in the chain, after OpenAI refuses it
 		expect(requested.length).toBeGreaterThan(0);
 		expect(sideAttempts).not.toContain(openaiRoute);
 		expect(sideAttempts).toContain(claudeRoute);
+	});
+
+	// The manual summary walk itself walks past a refusal: OpenAI refuses the soft summary, and the walk goes on to
+	// Claude, the other family configured, instead of ending with the refusal. The refusal reaches the walk as the
+	// error it is, never wrapped in a `NativeCompactionError`: the soft method runs with `remoteEnabled: false`
+	// (`resolveMethodSettings`), so it sends no provider-native or remote compaction request. The same fetch that
+	// refuses a remote request in the row above records none here.
+	it("a manual /compact [soft] whose summary OpenAI refuses summarizes on Claude, sending no remote request", async () => {
+		const requested: string[] = [];
+		const { live, claudeRoute, openaiRoute, sideAttempts, sideSends } = await createChainSession(
+			["soft"],
+			undefined,
+			false,
+		);
+		mockRemoteRefusal(requested);
+
+		const result = await live.compact();
+
+		expect(result.summary).toContain("claude summary");
+		expect(requested).toEqual([]);
+		// The OpenAI attempt sends its history and turn-prefix summaries together (in parallel), both before the
+		// refusal arrives; neither is sent again, and every request after them goes to Claude.
+		expect(sideSends.slice(0, 2)).toEqual([openaiRoute, openaiRoute]);
+		expect(sideSends.slice(2).length).toBeGreaterThan(0);
+		expect(sideSends.slice(2).every(route => route === claudeRoute)).toBe(true);
+		// No later OpenAI attempt reached the checkpoint either: the chooser dropped OpenAI after the refusal.
+		expect(sideAttempts.filter(route => route === openaiRoute)).toHaveLength(2);
 	});
 
 	// The handoff chooses its one route from the turn model's own routes, which hold no other family here, so after

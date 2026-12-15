@@ -49,6 +49,7 @@ export function refusalSkipsRoute(model: RouteFamily): boolean {
  * turn's walk across its runs) passes the same `scope` to each.
  */
 export function runInRefusalScope<T>(fn: () => T, scope: RefusalScope = newRefusalScope()): T {
+	ensureRefusalGuard();
 	return storage.run(scope, fn);
 }
 
@@ -121,37 +122,34 @@ export function isProviderCyberPolicyRefusal(outcome: unknown): boolean {
 	return true;
 }
 
-let installed: { refCount: number; remove: () => void } | undefined;
+let guardRegistered = false;
 
 /**
  * Enforces each operation's refusal state at the process's model-call checkpoint (`addModelCallGuard` in
- * pi-ai), which every model call passes. A call outside every operation is never skipped. One guard serves
- * every session of the process; returns the release.
+ * pi-ai), which every model call passes. It acts only inside a scope, and every scope is opened by
+ * {@link runInRefusalScope}, which registers it first: so no entry point (a session, the standalone web-search
+ * CLI, any later one) can run a scope the guard does not enforce, and the process holds exactly one
+ * registration. A call outside every operation is never skipped.
  */
-export function installRefusalGuard(): () => void {
-	if (!installed) {
-		const remove = addModelCallGuard({
-			refuse: model => {
-				const scope = storage.getStore();
-				return scope?.openAiFamilyRefused && refusalSkipsRoute(model) ? refusalScopeMessage(model) : undefined;
-			},
-			// Only a refusal from a route the skip covers arms it: another family's error that names the code does not.
-			settled: (model, outcome) => {
-				const scope = storage.getStore();
-				if (scope && refusalSkipsRoute(model) && isProviderCyberPolicyRefusal(outcome)) {
-					scope.openAiFamilyRefused = true;
-				}
-			},
-		});
-		installed = { refCount: 0, remove };
-	}
-	installed.refCount++;
-	let released = false;
-	return () => {
-		if (released || !installed) return;
-		released = true;
-		if (--installed.refCount > 0) return;
-		installed.remove();
-		installed = undefined;
-	};
+function ensureRefusalGuard(): void {
+	if (guardRegistered) return;
+	guardRegistered = true;
+	addModelCallGuard({
+		refuse: model => {
+			const scope = storage.getStore();
+			return scope?.openAiFamilyRefused && refusalSkipsRoute(model) ? refusalScopeMessage(model) : undefined;
+		},
+		// `settled` runs in the async context of the call it reports (pi-ai invokes it from a continuation the
+		// call registered when it started, or from the call's own `catch`), so a late outcome arms the scope the
+		// call started in, never the scope current when it settles. Only a refusal from a route the skip covers
+		// arms it: another family's error that names the code does not.
+		// The outcome is read first: only OpenAI's own `cyber_policy` refusal concerns the guard, and every other
+		// outcome of every model call in the process passes through here untouched.
+		settled: (model, outcome) => {
+			const scope = storage.getStore();
+			if (scope && isProviderCyberPolicyRefusal(outcome) && refusalSkipsRoute(model)) {
+				scope.openAiFamilyRefused = true;
+			}
+		},
+	});
 }

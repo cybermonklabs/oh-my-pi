@@ -961,6 +961,13 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 		signal?: AbortSignal,
 	) => Promise<AfterToolCallResult | undefined> | AfterToolCallResult | undefined;
 	/**
+	 * Wraps each model send of the loop and each tool execution: the send or the tool runs inside `turnScope(fn)`,
+	 * which the owner reads when that send or tool starts. A host that keeps one async context per turn (a
+	 * turn's refusal scope, say) so gives each turn's sends and tools that turn's context, also when several
+	 * turns run in one run, and work a send or a tool leaves pending stays in the context it started in.
+	 */
+	turnScope?: <T>(fn: () => T) => T;
+	/**
 	 * Opt-in OpenTelemetry instrumentation. Passing `{}` enables the loop's
 	 * GenAI-semantic-convention spans (`invoke_agent`, `chat`, `execute_tool`)
 	 * using the global tracer provider. Leaving this field undefined disables

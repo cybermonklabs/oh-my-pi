@@ -1105,6 +1105,13 @@ export class Agent {
 	runScope: (<T>(fn: () => T) => T) | undefined;
 
 	/**
+	 * Wraps each model send and each tool execution of this agent's runs ({@link AgentLoopConfig.turnScope}),
+	 * read when the send or the tool starts: an owner that keeps one async context per turn gives each turn's
+	 * sends and tools that turn's, also when several turns run in one run. Unset, they run in the run's context.
+	 */
+	turnScope: (<T>(fn: () => T) => T) | undefined;
+
+	/**
 	 * Static metadata forwarded to every API request when no resolver is installed
 	 * (e.g. `metadata.user_id` for Anthropic session attribution). Setting this
 	 * clears any installed resolver.
@@ -3112,6 +3119,28 @@ export class Agent {
 	}
 
 	/**
+	 * Binds everything one turn runs to that turn's context ({@link turnScope}), read when it starts: the loop
+	 * reads `turnScope` for each model send and each tool execution, and the hooks a turn invokes are wrapped
+	 * here. A hook is part of the turn that invoked it, so a model call an extension's `beforeToolCall` makes
+	 * belongs to that turn: a later turn's hook never runs in an earlier turn's context, and a refusal a hook
+	 * meets arms its own turn only. One list, so a new per-turn hook is bound here, not at its call site.
+	 */
+	#bindTurnScope(config: AgentLoopConfig): AgentLoopConfig {
+		if (!this.turnScope) return config;
+		const scope = <T>(fn: () => T): T => (this.turnScope ? this.turnScope(fn) : fn());
+		const { beforeModelCall, beforeToolCall, afterToolCall, onTurnEnd } = config;
+		return {
+			...config,
+			turnScope: scope,
+			beforeModelCall:
+				beforeModelCall && ((context, signal, call) => scope(() => beforeModelCall(context, signal, call))),
+			beforeToolCall: beforeToolCall && ((ctx, signal) => scope(() => beforeToolCall(ctx, signal))),
+			afterToolCall: afterToolCall && ((ctx, signal) => scope(() => afterToolCall(ctx, signal))),
+			onTurnEnd: onTurnEnd && ((messages, signal, context) => scope(() => onTurnEnd(messages, signal, context))),
+		};
+	}
+
+	/**
 	 * Run the agent loop.
 	 * If messages are provided, starts a new conversation turn with those messages.
 	 * Otherwise, continues from existing context.
@@ -3278,7 +3307,7 @@ export class Agent {
 			return withdrawn && messages.length > 0 ? messages.filter(message => !withdrawn.has(message)) : messages;
 		};
 
-		const config: AgentLoopConfig = {
+		const config: AgentLoopConfig = this.#bindTurnScope({
 			...this.#modelRunOptions(model, reasoning),
 			interruptMode: this.#interruptMode,
 			sessionId: this.#sessionId,
@@ -3510,7 +3539,7 @@ export class Agent {
 			// tool calls is attributable to it and to no other agent sharing the
 			// process (see `runInToolCall`).
 			owner: this,
-		};
+		});
 
 		let partial: AgentMessage | null = null;
 		const completedToolCallIds = new Set<string>();

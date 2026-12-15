@@ -6,14 +6,21 @@ import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { type AssistantMessage, type Model, streamSimple } from "@oh-my-pi/pi-ai";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
+import { guardModelCall } from "@oh-my-pi/pi-ai/model-call-guard";
 import { createMockModel, type MockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { modelCooldownHoldMessage } from "@oh-my-pi/pi-coding-agent/session/model-cooldown-guard";
-import { newRefusalScope, runInRefusalScope } from "@oh-my-pi/pi-coding-agent/session/refusal-scope";
+import {
+	activeRefusalScope,
+	newRefusalScope,
+	type RefusalScope,
+	runInRefusalScope,
+} from "@oh-my-pi/pi-coding-agent/session/refusal-scope";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import * as imageVision from "@oh-my-pi/pi-coding-agent/utils/image-vision-fallback";
@@ -713,6 +720,204 @@ describe("AgentSession after a cyber_policy refusal", () => {
 
 			expect(requested).toEqual([selector(openai), selector(openai)]);
 			expect(asked.calls).toHaveLength(1);
+		});
+	});
+
+	// Everything of a turn is that turn's operation: its sends, its tools, and the hooks around them. A hook that
+	// calls a model (an extension's `tool_call` handler) runs in the turn whose tool call it prepares, so a refusal
+	// it meets arms that turn and no later one — also when both turns run inside one prompt.
+	describe("a turn's refusal scope covers its hooks", () => {
+		/**
+		 * One run of two tool-calling turns. The `beforeToolCall` hook and the tool body each ask an OpenAI model
+		 * through the real model-call checkpoint; the hook's first question is refused.
+		 */
+		function twoTurnRunWithHook() {
+			const { openai } = models();
+			const hookModel = createMockModel({
+				provider: "openai",
+				id: "gpt-5.5",
+				handler: { content: ["hook answer"] },
+			});
+			const toolModel = createMockModel({
+				provider: "openai",
+				id: "gpt-5.4-mini",
+				handler: { content: ["tool answer"] },
+			});
+			const probe: AgentTool = {
+				name: "probe",
+				label: "Probe",
+				description: "Asks a model a question",
+				parameters: type({}),
+				execute: async () => {
+					const reply = await streamSimple(toolModel, {
+						messages: [{ role: "user", content: "a tool question", timestamp: 0 }],
+					})
+						.result()
+						.catch(() => undefined);
+					return { content: [{ type: "text", text: reply?.stopReason ?? "skipped" }] };
+				},
+			};
+			// Turn 1 and turn 2 each call the tool; the third response ends the run.
+			const started = startSession({
+				primary: openai,
+				chains: {},
+				tools: [probe],
+				answer: (_model, attempt) =>
+					attempt <= 2
+						? { content: [{ type: "toolCall", id: `call_probe_${attempt}`, name: "probe", arguments: {} }] }
+						: { content: ["done"] },
+			});
+			const hookScopes: Array<RefusalScope | undefined> = [];
+			const sessionHook = started.live.agent.beforeToolCall;
+			started.live.agent.beforeToolCall = async (ctx, signal) => {
+				hookScopes.push(activeRefusalScope());
+				await streamSimple(hookModel, { messages: [{ role: "user", content: "hook question", timestamp: 0 }] })
+					.result()
+					.catch(() => undefined);
+				return sessionHook?.(ctx, signal);
+			};
+			// The hook's question is refused in the first turn only.
+			hookModel.push(CYBER_POLICY);
+			return { ...started, openai, hookModel, toolModel, hookScopes };
+		}
+
+		it("a later turn's hook is not blocked by the refusal an earlier turn's hook met", async () => {
+			const { live, hookModel, hookScopes } = twoTurnRunWithHook();
+
+			await live.prompt("One prompt, two tool-calling turns");
+			await live.waitForIdle();
+
+			// Turn 2's hook ran in turn 2's own object, which no earlier refusal armed, and reached the model.
+			expect(hookScopes).toHaveLength(2);
+			expect(hookScopes[1]).not.toBe(hookScopes[0]);
+			expect(hookScopes[1]?.openAiFamilyRefused).toBe(false);
+			expect(hookModel.calls).toHaveLength(2);
+			expect(lastAssistant(live).stopReason).toBe("stop");
+		});
+
+		it("the refusal a hook meets arms the rest of its own turn", async () => {
+			const { live, toolModel, hookScopes } = twoTurnRunWithHook();
+
+			await live.prompt("One prompt, two tool-calling turns");
+			await live.waitForIdle();
+
+			// Turn 1: the hook's refusal skipped the tool's own OpenAI call, which belongs to the same turn.
+			// Turn 2: a fresh object, so the tool's call goes out.
+			expect(hookScopes[0]?.openAiFamilyRefused).toBe(true);
+			expect(toolModel.calls).toHaveLength(1);
+		});
+	});
+
+	// Each turn is an entry point with its own scope object. A request one turn's tool leaves pending arms, when it
+	// settles, the scope its call started in: never a later turn's.
+	describe("a late refusal from an earlier turn's tool", () => {
+		/**
+		 * `start` begins an OpenAI request and leaves it pending; `settle` ends it with OpenAI's `cyber_policy` refusal
+		 * (as a late answer arrives), waits until the guards have seen it, then makes a fresh OpenAI request.
+		 * `scopes` records the refusal scope each tool ran in.
+		 */
+		function lateRefusalTools() {
+			const { openai } = models();
+			const pending = new AssistantMessageEventStream();
+			let pendingCall: AssistantMessageEventStream | undefined;
+			const asked = createMockModel({ provider: "openai", id: "gpt-5.5", handler: { content: ["fresh answer"] } });
+			const scopes: Array<RefusalScope | undefined> = [];
+			const tool = (name: string, run: () => Promise<string>): AgentTool => ({
+				name,
+				label: name,
+				description: name,
+				parameters: type({}),
+				execute: async () => {
+					scopes.push(activeRefusalScope());
+					return { content: [{ type: "text", text: await run() }] };
+				},
+			});
+			const start = tool("start", async () => {
+				pendingCall = guardModelCall(openai, () => pending);
+				return "started";
+			});
+			const settle = tool("settle", async () => {
+				const failure: AssistantMessage = {
+					role: "assistant",
+					content: [],
+					api: openai.api,
+					provider: openai.provider,
+					model: openai.id,
+					usage: {
+						input: 0,
+						output: 0,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 0,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					stopReason: "error",
+					errorMessage: CYBER_POLICY.errorMessage,
+					timestamp: Date.now(),
+				};
+				pending.push({ type: "error", reason: "error", error: failure });
+				// The guards hear the outcome first: their callback was registered when the call started.
+				await pendingCall?.result();
+				const reply = await streamSimple(asked, {
+					messages: [{ role: "user", content: "a fresh question", timestamp: 0 }],
+				}).result();
+				return reply.stopReason;
+			});
+			return { openai, asked, scopes, start, settle };
+		}
+		const callTool = (name: string): MockResponse => ({
+			content: [{ type: "toolCall", id: `call_${name}`, name, arguments: {} }],
+		});
+
+		it("in a later turn of the same prompt, neither that turn's tool nor the next send is blocked", async () => {
+			const { openai, asked, scopes, start, settle } = lateRefusalTools();
+			const { live, requested } = startSession({
+				primary: openai,
+				chains: {},
+				tools: [start, settle],
+				answer: (_model, attempt) =>
+					attempt === 1 ? callTool("start") : attempt === 2 ? callTool("settle") : { content: ["done"] },
+			});
+
+			await live.prompt("Start, then settle");
+			await live.waitForIdle();
+
+			// The late refusal armed the first turn's scope only: the second turn's tool reached OpenAI, and so did the
+			// third turn's send.
+			expect(asked.calls).toHaveLength(1);
+			expect(requested).toEqual([selector(openai), selector(openai), selector(openai)]);
+			expect(lastAssistant(live).stopReason).toBe("stop");
+			expect(scopes).toHaveLength(2);
+			expect(scopes[0]).toBeDefined();
+			expect(scopes[1]).not.toBe(scopes[0]);
+		});
+
+		it("in the next prompt, neither its tool nor its send is blocked", async () => {
+			const { openai, asked, scopes, start, settle } = lateRefusalTools();
+			const { live, requested } = startSession({
+				primary: openai,
+				chains: {},
+				tools: [start, settle],
+				answer: (_model, attempt) =>
+					attempt === 1
+						? callTool("start")
+						: attempt === 2
+							? { content: ["first done"] }
+							: attempt === 3
+								? callTool("settle")
+								: { content: ["second done"] },
+			});
+
+			await live.prompt("Start a request");
+			await live.waitForIdle();
+			await live.prompt("Settle it, then ask again", OUTSIDE);
+			await live.waitForIdle();
+
+			expect(asked.calls).toHaveLength(1);
+			expect(requested).toEqual([selector(openai), selector(openai), selector(openai), selector(openai)]);
+			expect(lastAssistant(live).stopReason).toBe("stop");
+			expect(scopes).toHaveLength(2);
+			expect(scopes[1]).not.toBe(scopes[0]);
 		});
 	});
 });

@@ -43,11 +43,8 @@ export async function modelHeaders(model: Model, signal?: AbortSignal): Promise<
 
 export function errorMessage(rawText: string): string {
 	try {
-		const parsed = JSON.parse(rawText) as { detail?: string; error?: { message?: string; code?: unknown } };
-		const message = parsed.detail ?? parsed.error?.message ?? rawText;
-		// The provider's code (`cyber_policy`, say) stays in the text, which is how the error is classified.
-		const code = parsed.error?.code;
-		return typeof code === "string" && code.length > 0 && !message.includes(code) ? `${code}: ${message}` : message;
+		const parsed = JSON.parse(rawText) as { detail?: string; error?: { message?: string } };
+		return parsed.detail ?? parsed.error?.message ?? rawText;
 	} catch {
 		return rawText;
 	}
@@ -59,7 +56,8 @@ export async function parseImageApiResponse(model: Model, response: Response): P
 		throw new ImageApiError(
 			`${model.provider}/${model.id} image request failed (${response.status}): ${errorMessage(text)}`,
 			response.status,
-			{ headers: response.headers },
+			// The body's code (`cyber_policy`, say) travels as the error's code, where the shared classifiers read it.
+			{ headers: response.headers, code: AIError.responseErrorCode(text) },
 		);
 	}
 	try {

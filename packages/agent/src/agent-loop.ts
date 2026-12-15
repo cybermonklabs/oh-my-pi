@@ -3053,7 +3053,13 @@ async function streamAssistantResponse(
 		ownedDialect,
 	} = providerCall;
 
-	const streamFunction = streamFn || streamSimple;
+	const baseStreamFunction = streamFn || streamSimple;
+	// Each send runs in the owner's turn context, read when it starts (`AgentLoopConfig.turnScope`).
+	const turnScope = config.turnScope;
+	const streamFunction: StreamFn = turnScope
+		? (sendModel, sendContext, sendOptions) =>
+				turnScope(() => baseStreamFunction(sendModel, sendContext, sendOptions))
+		: baseStreamFunction;
 	const harmonyMitigationEnabled = isHarmonyLeakMitigationTarget(model);
 	const dsmlLeakRecoveryEnabled = isDsmlLeakRecoveryTarget(model);
 	const harmonyAbortController = harmonyMitigationEnabled ? new AbortController() : undefined;
@@ -4780,7 +4786,7 @@ async function executeToolCalls(
 						// it raises) is attributable to this call, under this agent, while
 						// this run of it lasts. A loop with no owner binds nothing: there is
 						// no one to attribute the work to.
-						const running = runToolExecution(execution, () =>
+						const executeInTurn = () =>
 							tool.execute(
 								toolCall.id,
 								executionArgs,
@@ -4799,7 +4805,10 @@ async function executeToolCalls(
 									else stream.push(event);
 								},
 								toolContext,
-							),
+							);
+						// The tool runs in the owner's turn context, read when it starts (`AgentLoopConfig.turnScope`).
+						const running = runToolExecution(execution, () =>
+							config.turnScope ? config.turnScope(executeInTurn) : executeInTurn(),
 						);
 						// Past the deadline the loop stops waiting, whether or not the tool honors its
 						// aborted signal; what the tool returns after that is dropped.

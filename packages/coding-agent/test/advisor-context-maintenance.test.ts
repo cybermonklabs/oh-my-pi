@@ -6,7 +6,6 @@ import { buildOpenAiNativeHistory } from "@oh-my-pi/pi-agent-core/compaction/ope
 import type { AssistantMessage, Model, OpenAIResponsesHistoryPayload } from "@oh-my-pi/pi-ai";
 import { convertAnthropicMessages } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { createMockModel, type MockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
-import { addModelCallGuard } from "@oh-my-pi/pi-ai/model-call-guard";
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -553,13 +552,13 @@ describe("AgentSession advisor context maintenance", () => {
 			initialState: { model: primaryMock, systemPrompt: [], tools: [] },
 			streamFn: primaryMock.stream,
 		});
-		// Registered before the session's refusal guard, this probe sees every call that reaches the checkpoint.
+		// Each compaction attempt the walk makes, recorded before it reaches the model-call checkpoint: a candidate
+		// the walk brought to the checkpoint shows here whether or not the refusal guard then refused it.
 		const attempted: string[] = [];
-		const removeProbe = addModelCallGuard({
-			refuse: model => {
-				attempted.push(model.id);
-				return undefined;
-			},
+		const realCompact = compactionModule.compact;
+		vi.spyOn(compactionModule, "compact").mockImplementation((preparation, model, ...rest) => {
+			attempted.push(model.id);
+			return realCompact(preparation, model, ...rest);
 		});
 		session = new AgentSession({
 			agent,
@@ -586,18 +585,15 @@ describe("AgentSession advisor context maintenance", () => {
 			usageAnchor(advisorMock, Date.now() - 1_000),
 		);
 
-		try {
-			await session.prompt("small current update");
-			await session.waitForIdle();
-		} finally {
-			removeProbe();
-		}
+		await session.prompt("small current update");
+		await session.waitForIdle();
 
 		const compactionCalls = (mock: MockModel) => mock.calls.filter(call => isCompaction(call.context)).length;
 		expect(compactionCalls(advisorMock)).toBe(1);
 		expect(compactionCalls(unknownFallback)).toBe(0);
 		expect(compactionCalls(claudeFallback)).toBeGreaterThan(0);
-		// The walk dropped the skipped-family candidate before trying it: no call to it reached the checkpoint.
+		// The walk dropped the skipped-family candidate before trying it: it attempted no compaction on it.
+		expect(attempted).toContain(advisorMock.id);
 		expect(attempted).not.toContain(unknownFallback.id);
 	});
 

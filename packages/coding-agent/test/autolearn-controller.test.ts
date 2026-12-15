@@ -23,11 +23,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createAutoLearnCaptureRunner } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
-import {
-	installRefusalGuard,
-	newRefusalScope,
-	runInRefusalScope,
-} from "@oh-my-pi/pi-coding-agent/session/refusal-scope";
+import { newRefusalScope, runInRefusalScope } from "@oh-my-pi/pi-coding-agent/session/refusal-scope";
 
 import { cfgAutolearnEnabled } from "@oh-my-pi/pi-coding-agent/autolearn/settings";
 
@@ -829,15 +825,8 @@ describe("auto-learn capture refusal scope", () => {
 		stopReason: "error" as const,
 		errorMessage: "cyber_policy: This content was flagged for possible cybersecurity risk.",
 	};
-	let releaseGuard: () => void;
-	beforeEach(() => {
-		registerMockApi(MOCK_API_SOURCE);
-		releaseGuard = installRefusalGuard();
-	});
-	afterEach(() => {
-		releaseGuard();
-		unregisterCustomApis(MOCK_API_SOURCE);
-	});
+	beforeEach(() => registerMockApi(MOCK_API_SOURCE));
+	afterEach(() => unregisterCustomApis(MOCK_API_SOURCE));
 
 	function captureRun(learnSends: () => Promise<unknown>) {
 		let captureSends = 0;

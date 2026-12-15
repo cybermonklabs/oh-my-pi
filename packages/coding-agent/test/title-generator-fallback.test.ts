@@ -3,7 +3,6 @@ import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { installRefusalGuard } from "@oh-my-pi/pi-coding-agent/session/refusal-scope";
 import { generateSessionTitle } from "@oh-my-pi/pi-coding-agent/utils/title-generator";
 
 /**
@@ -17,16 +16,8 @@ const REFUSAL: MockResponse = {
 	errorMessage: "cyber_policy: This content was flagged for possible cybersecurity risk.",
 };
 
-// A session installs the process's refusal guard; a title runs in a session's process.
-let releaseGuard: (() => void) | undefined;
-beforeEach(() => {
-	registerMockApi(MOCK_API_SOURCE);
-	releaseGuard = installRefusalGuard();
-});
-afterEach(() => {
-	releaseGuard?.();
-	unregisterCustomApis(MOCK_API_SOURCE);
-});
+beforeEach(() => registerMockApi(MOCK_API_SOURCE));
+afterEach(() => unregisterCustomApis(MOCK_API_SOURCE));
 
 function titleModels(answer: (provider: string) => MockResponse) {
 	const asked: string[] = [];

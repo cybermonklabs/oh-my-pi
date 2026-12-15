@@ -1,4 +1,5 @@
 import { type Api, type AuthStorage, type Model, withAuth } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { guardModelRequest } from "@oh-my-pi/pi-ai/model-call-guard";
 import { applySessionHeader } from "@oh-my-pi/pi-ai/providers/inference-headers";
 import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
@@ -59,9 +60,13 @@ function responsesEndpoint(baseUrl: string): string {
 	return `${baseUrl.replace(/\/+$/, "")}/responses`;
 }
 
+/** A machine token (`cyber_policy`, `invalid_request_error`): the only shape of a body's own text a message names. */
+const MACHINE_TOKEN = /^[a-z0-9_.-]{1,64}$/i;
+
 /**
- * Structured fields from an OpenAI error body. The free-form `message` is
- * dropped because OpenAI echoes (masked) API keys in 401 messages.
+ * Structured fields from an OpenAI error body, each named only when it is a plain machine token. The free-form
+ * `message` is dropped because OpenAI echoes (masked) API keys in 401 messages, and a token's shape keeps a
+ * body's text (which the provider writes, not omp) out of a line a person or a model reads.
  */
 function errorDetail(bodyText: string): string {
 	let parsed: unknown;
@@ -74,7 +79,7 @@ function errorDetail(bodyText: string): string {
 	if (!error) return "";
 	const fields = (["type", "code", "param"] as const).flatMap(field => {
 		const value = error[field];
-		return typeof value === "string" && value.trim() ? [`${field}=${value.trim()}`] : [];
+		return typeof value === "string" && MACHINE_TOKEN.test(value.trim()) ? [`${field}=${value.trim()}`] : [];
 	});
 	return fields.length > 0 ? `: ${fields.join(", ")}` : "";
 }
@@ -88,10 +93,28 @@ function httpError(status: number, bodyText: string): SearchProviderError {
 		429: "OpenAI API rate limit reached (429)",
 	};
 	const base = messages[status] ?? `OpenAI Responses API request failed (${status})`;
-	return new SearchProviderError("openai", `${base}${errorDetail(bodyText)}`, status);
+	return new SearchProviderError(
+		"openai",
+		`${base}${errorDetail(bodyText)}`,
+		status,
+		AIError.responseErrorCode(bodyText),
+	);
 }
 
 function readResponse(payload: unknown, modelId: string, resultLimit: number): SearchResponse {
+	// A reply can fail at HTTP 200 (`status: "failed"`, or an `error` object), with or without a code: the one
+	// shared reader decides, so the code (`cyber_policy`, say) reaches the shared classifiers on the error.
+	const failure = AIError.responseFailure(payload);
+	if (failure) {
+		const named = failure.code && MACHINE_TOKEN.test(failure.code) ? `: code=${failure.code}` : "";
+		throw new SearchProviderError(
+			"openai",
+			`OpenAI Responses API returned a failed response${named}`,
+			502,
+			failure.code,
+		);
+	}
+
 	const response = asRecord(payload);
 	if (!response) {
 		throw new SearchProviderError("openai", "OpenAI Responses API returned an invalid response", 502);

@@ -453,7 +453,6 @@ import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "./credential-disabled-notice"
 import { installModelCooldownGuard } from "./model-cooldown-guard";
 import {
 	activeRefusalScope,
-	installRefusalGuard,
 	newRefusalScope,
 	type RefusalScope,
 	runInRefusalScope,
@@ -1462,12 +1461,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#costCapRefusal: CostCapRefusal | undefined;
 	readonly #modelCallScope: object = {};
 	/**
-	 * The refusal state of the agent turn's current operation: one response with its walk, across the runs the
-	 * walk starts, and the tools that response calls. Every run of the agent runs in it (`agent.runScope`), so its
-	 * model sends and its tool execution share it. Reset in place when a turn's answered response and its tools are
-	 * done, when the run ends with no continuation, and when a new prompt starts (`refusal-scope.ts`).
+	 * The refusal scope of the agent turn's current operation: one response with its walk, across the runs the walk
+	 * starts, and the tools that response calls. Each turn is an entry point with its own object: the field is
+	 * replaced, never reset in place, when a turn's answered response and its tools are done, when the run ends with
+	 * no continuation, and when a new prompt starts. A send or a tool reads it when it starts (`agent.turnScope`), so
+	 * a request an earlier turn left pending arms that turn's object when it settles, never this one
+	 * (`refusal-scope.ts`).
 	 */
-	readonly #turnRefusalScope: RefusalScope = newRefusalScope();
+	#turnRefusalScope: RefusalScope = newRefusalScope();
 	/** The session's model router: the agent's route hook asks it once per run (`model-router.ts`). */
 	readonly #router: ModelRouter;
 	/**
@@ -2273,7 +2274,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#recovery.resetForNewPrompt();
 		this.#maintenance.resetForNewPrompt();
 		this.#yieldTerminationPending = false;
-		this.#turnRefusalScope.openAiFamilyRefused = false;
+		this.#turnRefusalScope = newRefusalScope();
 	}
 
 	#acquirePowerAssertion(): void {
@@ -3496,10 +3497,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#ownsCostGate = config.costGate === undefined;
 		this.#costGate = config.costGate ?? this.#createCostGate();
 		this.agent.modelCallScope = this.#modelCallScope;
-		// One turn is one operation (`refusal-scope.ts`): every run of the agent, its model sends and its tool
-		// execution (a tool that asks a model included), runs in the turn's scope. The scope is opened at each run's
-		// entry, so a run started inside another operation (a turn a compaction lets go on) never inherits it.
+		// One turn is one operation (`refusal-scope.ts`). A run opens the current turn's scope at its entry, so a run
+		// started inside another operation (a turn a compaction lets go on) never inherits it; each model send and
+		// each tool execution then opens the turn's scope current when it starts, so a later turn of the same run gets
+		// its own object and work an earlier turn left pending stays in that turn's.
 		this.agent.runScope = fn => runInRefusalScope(fn, this.#turnRefusalScope);
+		this.agent.turnScope = fn => runInRefusalScope(fn, this.#turnRefusalScope);
 		this.#skillDescriptions = config.skillDescriptions ?? new SkillDescriptionCatalog();
 		this.memoryEnabled = config.memoryEnabled ?? true;
 		this.#modelRegistry = config.modelRegistry;
@@ -3919,8 +3922,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.setRawSseEventInterceptor(this.#onSseEvent);
 		this.agent.setOnTurnEnd(async (messages, signal, context) => {
 			// An answered response and the tools it called are done: the turn's operation ends, and the next turn
-			// starts a new one. The hook runs before the next model request, so no later send sees this refusal.
-			this.#turnRefusalScope.openAiFamilyRefused = false;
+			// starts a new one. The hook runs before the next model request, so the next send opens the new object.
+			this.#turnRefusalScope = newRefusalScope();
 			if (signal?.aborted) return;
 			const rewindReport = this.#extractRewindReport(messages);
 			if (rewindReport) {
@@ -4686,8 +4689,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 		// Refuse requests to routes cooling in the shared registry within this session's scope.
 		this.addDisposer(installModelCooldownGuard(this.#modelRegistry, this.#modelCallScope));
-		// Skip the OpenAI routes of an operation OpenAI refused with `cyber_policy` (`refusal-scope.ts`).
-		this.addDisposer(installRefusalGuard());
 		// Restore provider fallback state before conversion, independently of input preparation and recording.
 		this.addDisposer(this.agent.addBeforeModelCallHook(() => this.#providerFallbacks.sync()));
 		this.agent.setRouteHook(
@@ -8836,7 +8837,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#settleStoppedAgentEnd(stopState: AgentRunStopState, end: DeferredAgentEnd, route: StopRoute): Promise<void> {
 		// The run ends with no continuation of its response: the turn's operation ends with it.
-		if (end.generation === this.#promptGeneration) this.#turnRefusalScope.openAiFamilyRefused = false;
+		if (end.generation === this.#promptGeneration) this.#turnRefusalScope = newRefusalScope();
 		// Abort excludes stop hooks. Publish before the prompt unwinds so its flush
 		// can mark this end non-terminal when queued input will resume the run.
 		if (this.#abortInProgress) return this.#runStoppedAgentEnd(stopState, end, route);
