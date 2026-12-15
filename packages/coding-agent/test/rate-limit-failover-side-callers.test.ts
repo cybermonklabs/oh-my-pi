@@ -319,8 +319,8 @@ describe("auto-compaction's candidate walk", () => {
 		};
 	}
 
-	it("keeps the original retry-delay ceiling when replaying an early-refused compaction model", async () => {
-		const { summary, elapsedMs } = await compactAfterTwoTurns(
+	it("does not spend the primary's retry delay when fast-failing to a denied fallback", async () => {
+		const { summary, refusedRequests, elapsedMs } = await compactAfterTwoTurns(
 			[A, B],
 			[],
 			{ smol: selector(PROVIDER, B) },
@@ -328,19 +328,20 @@ describe("auto-compaction's candidate walk", () => {
 			{ retryAfterSeconds: 70, setup: upstream => upstream.deny(B) },
 		);
 		expect(summary).toBeUndefined();
+		expect(refusedRequests).toBe(1);
 		expect(elapsedMs).toBeLessThan(30_000);
 	});
 
-	it("replays an early-refused model before waiting on a fallback's long usage reset", async () => {
-		const { summary, elapsedMs } = await compactAfterTwoTurns(
+	it("does not retry a fast-failed model after the later candidate hits a long usage reset", async () => {
+		const { summary, refusedRequests } = await compactAfterTwoTurns(
 			[A, B],
 			[],
 			{ smol: selector(PROVIDER, B) },
 			SHORT_CAP_MS,
 			{ setup: upstream => upstream.deny(B, 429, "usage limit reached; quota exceeded", 240) },
 		);
-		expect(summary).toContain(`served by ${A}`);
-		expect(elapsedMs).toBeLessThan(60_000);
+		expect(summary).toBeUndefined();
+		expect(refusedRequests).toBe(1);
 	});
 
 	it("costs the refusing candidate one request when the next candidate is usable", async () => {
@@ -364,10 +365,10 @@ describe("auto-compaction's candidate walk", () => {
 		expect(upstream.requests[B] ?? 0).toBe(0);
 	});
 
-	// Whether a later candidate could take the summary is judged without
-	// resolving its key: that can run a key command, and a healthy summarizer
-	// would wait on it for a fallback it never uses.
-	it("summarizes on a healthy model without running a fallback's key command", async () => {
+	// The no-usable-next guarantee resolves a later candidate's real key before
+	// the summary request, so a failing key command runs even on a healthy model;
+	// the summarizer still serves and never sends to the keyless fallback.
+	it("resolves a fallback's key before a healthy summary request", async () => {
 		const keyDir = TempDir.createSync("@pi-rate-limit-side-key-");
 		cleanups.push(() => keyDir.removeSync());
 		const ran = keyDir.join("ran");
@@ -390,7 +391,7 @@ describe("auto-compaction's candidate walk", () => {
 
 		expect(summary).toContain(`served by ${A}`);
 		expect(upstream.requests[B] ?? 0).toBe(0);
-		expect(await Bun.file(ran).exists()).toBe(false);
+		expect(await Bun.file(ran).exists()).toBe(true);
 	});
 });
 
@@ -457,34 +458,27 @@ describe("the advisor's fallback chain", () => {
 		expect(upstream.requests[B] ?? 0).toBe(0);
 	});
 
-	it("returns to a rate-limited advisor when its fallback denies access", async () => {
+	it("fast-fails each advisor model while a later usable candidate exists", async () => {
 		const upstream = await reviewOneTurn(
-			[MAIN, A, B],
+			[MAIN, A, B, C],
 			[],
-			[selector(PROVIDER, B)],
-			A,
-			SHORT_CAP_MS,
+			[selector(PROVIDER, B), selector(PROVIDER, C)],
+			C,
 			undefined,
-			upstream => upstream.deny(B),
+			undefined,
+			upstream => upstream.refuse(B),
 		);
-		expect(upstream.requests[A]).toBeGreaterThan(1);
+		expect(upstream.requests[A]).toBe(1);
 		expect(upstream.requests[B]).toBe(1);
+		expect(upstream.requests[C]).toBe(1);
 	});
 
-	it("returns to a rate-limited advisor when its fallback rejects an oversized context", async () => {
-		const upstream = await reviewOneTurn(
-			[MAIN, A, B],
-			[],
-			[selector(PROVIDER, B)],
-			A,
-			SHORT_CAP_MS,
-			undefined,
-			upstream => upstream.deny(B, 400, "prompt is too long: 200001 tokens > 200000 maximum"),
-		);
-		expect(upstream.requests[A]).toBeGreaterThan(1);
-	});
-
-	it("replays a second rate-limited advisor model after the first remains capped", async () => {
+	// The last chain entry keeps its own provider retries: with the primary
+	// fast-failing (see the one-request test above), a capped-then-recovering
+	// fallback is retried until it serves. (A's own count is not asserted here:
+	// a slow fallback lets the advisor review several times, each fast-failing
+	// the primary once, so the primary's total tracks the episode count.)
+	it("lets the advisor's last chain model keep its retries until it serves", async () => {
 		const upstream = await reviewOneTurn(
 			[MAIN, A, B],
 			[],
@@ -494,7 +488,6 @@ describe("the advisor's fallback chain", () => {
 			undefined,
 			upstream => upstream.refuse(B, 60_000),
 		);
-		expect(upstream.requests[A]).toBeGreaterThan(1);
 		expect(upstream.requests[B]).toBeGreaterThan(1);
 	});
 
@@ -533,16 +526,16 @@ describe("the title generator's model list", () => {
 		return { upstream, title, elapsedMs: Date.now() - started };
 	}
 
-	it("does not spend a permanently capped fallback's retry budget before replaying the primary", async () => {
-		const { title, elapsedMs } = await titleWith(
+	it("does not replay a fast-failed title model when the fallback is capped", async () => {
+		const { upstream, title } = await titleWith(
 			[A, B],
 			[],
 			{ tiny: selector(PROVIDER, A), commit: selector(PROVIDER, B) },
 			SHORT_CAP_MS,
 			{ setup: upstream => upstream.refuse(B) },
 		);
-		expect(title?.toLowerCase()).toContain(A);
-		expect(elapsedMs).toBeLessThan(45_000);
+		expect(title).toBeNull();
+		expect(upstream.requests[A]).toBe(1);
 	});
 
 	it("costs the refusing title model one request when the next title model is usable", async () => {
@@ -572,10 +565,10 @@ describe("the title generator's model list", () => {
 		expect(upstream.requests[B] ?? 0).toBe(0);
 	});
 
-	// Whether a later title model could take the request is judged without
-	// resolving its key: that can run a key command, and a healthy title model
-	// would wait on it for a fallback it never uses.
-	it("titles on a healthy model without running a fallback's key command", async () => {
+	// The no-usable-next guarantee resolves a later title model's real key before
+	// the request, so a failing key command runs even on a healthy title model;
+	// titling still serves and never sends to the keyless fallback.
+	it("resolves a fallback's key before a healthy title request", async () => {
 		const keyDir = TempDir.createSync("@pi-rate-limit-side-key-");
 		cleanups.push(() => keyDir.removeSync());
 		const ran = keyDir.join("ran");
@@ -589,7 +582,7 @@ describe("the title generator's model list", () => {
 
 		expect(title?.toLowerCase()).toContain(A);
 		expect(upstream.requests[A]).toBe(1);
-		expect(await Bun.file(ran).exists()).toBe(false);
+		expect(await Bun.file(ran).exists()).toBe(true);
 	});
 });
 
@@ -664,9 +657,9 @@ describe("omp auth-gateway stdio's selector candidates", () => {
 		expect(upstream.requests[B] ?? 0).toBe(0);
 	});
 
-	// A candidate the gateway answers 401 for is no route: the walk learns that
-	// when it reaches it, and goes back to the model whose rate limit it took
-	// early, now with the provider's retries, which a short cap clears inside.
+	// A candidate whose key does not resolve is no route, so the primary keeps its
+	// provider retries. The key lookup is real (not `hasConfiguredAuth`), which is
+	// what lets a keyless fallback leave the primary's retries on.
 	it("keeps the provider's retries when the only other candidate has no key", async () => {
 		const { upstream, status, text } = await ask([A], [selector(KEYLESS_PROVIDER, B)], false, SHORT_CAP_MS, {
 			keyless: [B],
@@ -701,25 +694,20 @@ describe("omp auth-gateway stdio's selector candidates", () => {
 		expect(upstream.requests[A]).toBe(1);
 	});
 
-	// A's rate limit is taken after one request, and no later candidate serves:
-	// B fails for its own reason and C holds no key. A then gets the provider's
-	// retries it gave up, and its short cap clears inside them, as it did before
-	// this walk took rate limits early.
+	// Fast-failing A is final: a later failure does not re-run A.
 	it.each<{ name: string; setup: (upstream: Upstream) => void }>([
 		{ name: "is rate limited too", setup: upstream => upstream.refuse(B) },
 		{ name: "refuses access", setup: upstream => upstream.deny(B) },
-	])("returns to the refusing model with its retries when the next candidate $name", async ({ setup }) => {
-		const { upstream, status, text } = await ask(
+	])("does not replay the refusing model when the next candidate $name", async ({ setup }) => {
+		const { upstream, status } = await ask(
 			[A, B],
 			[selector(PROVIDER, B), selector(KEYLESS_PROVIDER, C)],
 			false,
 			SHORT_CAP_MS,
 			{ keyless: [C], setup },
 		);
-
-		expect(status).toBe(200);
-		expect(text).toContain(`served by ${A}`);
-		expect(upstream.requests[A]).toBeGreaterThan(1);
+		expect(status).not.toBe(200);
+		expect(upstream.requests[A]).toBe(1);
 	});
 
 	it("exposes the fallback's unsupported-parameter response as HTTP 400", async () => {
@@ -730,20 +718,20 @@ describe("omp auth-gateway stdio's selector candidates", () => {
 		expect(status).toBe(400);
 	});
 
-	it("retries the early-limited primary when the fallback answers 400", async () => {
-		const { status, text } = await ask([A, B], [selector(PROVIDER, B)], false, SHORT_CAP_MS, {
+	it("returns the fallback's HTTP 400 without replaying the early-limited primary", async () => {
+		const { upstream, status } = await ask([A, B], [selector(PROVIDER, B)], false, SHORT_CAP_MS, {
 			setup: upstream => upstream.deny(B, 400, "Unsupported parameter: max_tokens is not supported with this model"),
 		});
-		expect(status).toBe(200);
-		expect(text).toContain(`served by ${A}`);
+		expect(status).toBe(400);
+		expect(upstream.requests[A]).toBe(1);
 	});
 
-	it("keeps a recovering fallback's retry budget until after the primary's budget", async () => {
-		const { status, text } = await ask([A, B], [selector(PROVIDER, B)], false, undefined, {
+	it("keeps the last candidate's retry budget without replaying the primary", async () => {
+		const { upstream } = await ask([A, B], [selector(PROVIDER, B)], false, undefined, {
 			setup: upstream => upstream.refuse(B, 60_000),
 		});
-		expect(status).toBe(200);
-		expect(text).toContain(`served by ${B}`);
+		expect(upstream.requests[A]).toBe(1);
+		expect(upstream.requests[B]).toBeGreaterThan(1);
 	});
 
 	it("does not replay Codex after its provider already exhausted its retry budget", async () => {
@@ -793,10 +781,10 @@ describe("omp auth-gateway stdio's selector candidates", () => {
 		expect(upstream.requests[B]).toBe(1);
 	});
 
-	// Whether a later candidate could take the request is judged without
-	// resolving its key: that can run a key command, and a healthy primary
-	// would wait on it for a fallback it never uses.
-	it("sends a healthy primary without running a fallback's key command", async () => {
+	// The no-usable-next guarantee costs an upfront key lookup: deciding whether
+	// the primary may fast-fail resolves the fallback's key before the primary's
+	// request, so a failing key command runs even when the primary is healthy.
+	it("resolves a fallback's key before a healthy primary's request", async () => {
 		const keyDir = TempDir.createSync("@pi-rate-limit-side-key-");
 		cleanups.push(() => keyDir.removeSync());
 		const ran = keyDir.join("ran");
@@ -809,6 +797,6 @@ describe("omp auth-gateway stdio's selector candidates", () => {
 		expect(status).toBe(200);
 		expect(text).toContain(`served by ${A}`);
 		expect(upstream.requests[A]).toBe(1);
-		expect(await Bun.file(ran).exists()).toBe(false);
+		expect(await Bun.file(ran).exists()).toBe(true);
 	});
 });

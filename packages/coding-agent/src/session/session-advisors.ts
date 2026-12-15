@@ -352,18 +352,6 @@ interface ActiveAdvisor {
 	retryFallback?: AdvisorRetryFallbackState;
 	retryFallbackPendingSuccess: boolean;
 	/**
-	 * Chain selectors a walk of this advisor resolved no key for. The gate that
-	 * asks the provider not to resend a rate limit skips them, so an entry with
-	 * auth configured but no key to send stops counting as a route after the
-	 * first walk learns it. Cleared with {@link providerWaitRetries}.
-	 */
-	retryWalkKeyless?: Set<string>;
-	/** Early 429 requests owed provider retries, in their original order. */
-	rateLimitRequest?: { model: Model; thinkingLevel: ThinkingLevel };
-	rateLimitDebts?: Array<{ model: Model; thinkingLevel: ThinkingLevel }>;
-	/** Once debt replay begins, leave provider retries on for the rest of this batch. */
-	rateLimitDebtReplayed?: boolean;
-	/**
 	 * Consecutive provider-block waits (usage limit or timed rate limit), bounded
 	 * by retry.maxRetries. Reset on turn success, abandonment, and conversation
 	 * reset — never on exhaustion of a non-latching rate limit, so the runtime's
@@ -1447,15 +1435,12 @@ export class SessionAdvisors {
 				mcpResources: this.#advisorMcpResources,
 			});
 			const baseAdvisorStreamFn = this.#advisorStreamFn ?? streamSimple;
-			const advisorStreamFn: StreamFn = (requestModel, context, streamOptions) => {
+			const advisorStreamFn: StreamFn = async (requestModel, context, streamOptions) => {
+				// A rate limit on a model with a usable next chain entry fast-fails
+				// after one request; recovery then moves forward to that entry.
 				const takeRateLimit =
 					supportsRateLimitRetryControl(requestModel) &&
-					!advisorRef.rateLimitDebtReplayed &&
-					((advisorRef.rateLimitDebts?.length ?? 0) > 0 ||
-						this.#advisorHasRateLimitFallback(advisorRef, requestModel));
-				advisorRef.rateLimitRequest = takeRateLimit
-					? { model: requestModel, thinkingLevel: advisorRef.thinkingLevel }
-					: undefined;
+					(await this.#advisorHasRateLimitFallback(advisorRef, requestModel, streamOptions?.signal));
 				const options = {
 					...streamOptions,
 					preferWebsockets: streamOptions?.preferWebsockets ?? this.#host.preferWebsockets(requestModel),
@@ -2053,9 +2038,6 @@ export class SessionAdvisors {
 
 	/** Restore an advisor's configured primary once its fallback cooldown expires. */
 	async #maybeRestoreAdvisorRetryFallbackPrimary(advisor: ActiveAdvisor, signal: AbortSignal): Promise<void> {
-		// A batch replay is intentionally trying a specific owed model; ordinary
-		// cooldown restoration must not replace that model before it is sent.
-		if (advisor.rateLimitDebtReplayed) return;
 		const fallback = advisor.retryFallback;
 		if (!fallback || fallback.pinned || getRetryFallbackRevertPolicy(this.#host.settings) !== "cooldown-expiry") {
 			return;
@@ -2121,15 +2103,6 @@ export class SessionAdvisors {
 		if (assistantFailure?.content.some(block => block.type === "toolCall")) return false;
 
 		const currentModel = advisor.agent.state.model;
-		if (
-			advisor.rateLimitRequest &&
-			modelsAreEqual(advisor.rateLimitRequest.model, currentModel) &&
-			(assistantFailure?.errorStatus ?? AIError.status(error)) === 429
-		) {
-			const debts = (advisor.rateLimitDebts ??= []);
-			if (!debts.some(debt => modelsAreEqual(debt.model, currentModel))) debts.push(advisor.rateLimitRequest);
-		}
-		advisor.rateLimitRequest = undefined;
 		const message = assistantFailure?.errorMessage ?? (error instanceof Error ? error.message : String(error));
 		const errorId = assistantFailure
 			? AIError.classifyMessage({
@@ -2146,11 +2119,9 @@ export class SessionAdvisors {
 			(AIError.is(errorId, AIError.Flag.ContextOverflow) ||
 				(assistantFailure !== undefined && AIError.isContextOverflow(assistantFailure, contextWindow))) &&
 			!AIError.isTextAmbiguousContextOverflow(errorId, assistantFailure, contextWindow);
-		if (overflowVeto) {
-			// The fallback cannot accept the context, but a previous model that
-			// fast-failed a 429 may still be able to serve it with its retries.
-			return this.#replayAdvisorRateLimitDebt(advisor, signal);
-		}
+		// The fallback cannot accept the context; fast-fail-forward does not
+		// resurrect an earlier model, so the batch ends here.
+		if (overflowVeto) return false;
 
 		const accountPolicyDenial = AIError.is(errorId, AIError.Flag.AccountPolicy);
 		if (accountPolicyDenial) {
@@ -2207,7 +2178,6 @@ export class SessionAdvisors {
 		// retry, mirroring the primary turn-recovery. Only a wait past
 		// retry.maxDelayMs / an exhausted budget falls through to the runtime.
 		const waitOrDecline = (): Promise<boolean> => {
-			if (this.#replayAdvisorRateLimitDebt(advisor, signal)) return Promise.resolve(true);
 			return usageLimit || timedRateLimit
 				? this.#waitOutAdvisorProviderBlock(
 						advisor,
@@ -2226,8 +2196,7 @@ export class SessionAdvisors {
 					)
 				: Promise.resolve(false);
 		};
-		// During the second pass, never jump back into the original chain.
-		if (advisor.rateLimitDebtReplayed) return waitOrDecline();
+
 		if (!retrySettings.enabled || !retrySettings.modelFallback) return waitOrDecline();
 		if (!retryFallbackAdmits(retrySettings.fallbackOn, usageLimit)) return waitOrDecline();
 		// Same two-key walk the main loop uses: the chain that owns this advisor's
@@ -2291,14 +2260,7 @@ export class SessionAdvisors {
 		return waitOrDecline();
 	}
 
-	/**
-	 * The chain entries `advisor` could switch to from `currentModel`, in order:
-	 * not cooling, resolving to another model, and able to replay this advisor's
-	 * history. {@link #findUsableAdvisorFallback} then asks each for a key;
-	 * {@link #advisorHasRateLimitFallback}, which runs before every advisor
-	 * request, reads the configured auth instead and skips an entry an earlier
-	 * walk found no key for.
-	 */
+	/** Chain entries after the current model that can replay this advisor's history. */
 	*#advisorFallbackCandidates(
 		advisor: ActiveAdvisor,
 		currentModel: Model,
@@ -2317,12 +2279,7 @@ export class SessionAdvisors {
 		}
 	}
 
-	/**
-	 * The first entry of `advisor`'s fallback chain the session can switch to
-	 * now: one {@link #advisorFallbackCandidates} offers whose key resolves. An
-	 * entry that resolves no key is remembered, so the next request does not
-	 * count it as a route.
-	 */
+	/** The first later chain entry whose credentials resolve. */
 	async #findUsableAdvisorFallback(
 		advisor: ActiveAdvisor,
 		currentModel: Model,
@@ -2336,9 +2293,7 @@ export class SessionAdvisors {
 				apiKey = await this.#host.modelRegistry.getApiKey(entry.candidate, advisor.providerSessionId, { signal });
 			} catch (error) {
 				signal?.throwIfAborted();
-				// This entry is no route for now: the gate stops counting it, and
-				// the walk reads the entries after it, which the gate counted too.
-				(advisor.retryWalkKeyless ??= new Set()).add(entry.selector.raw);
+				// A failed credential lookup cannot serve; continue the walk.
 				logger.debug("advisor fallback credential lookup failed", {
 					advisor: advisor.name,
 					selector: entry.selector.raw,
@@ -2346,11 +2301,7 @@ export class SessionAdvisors {
 				});
 				continue;
 			}
-			if (!apiKey) {
-				(advisor.retryWalkKeyless ??= new Set()).add(entry.selector.raw);
-				continue;
-			}
-			advisor.retryWalkKeyless?.delete(entry.selector.raw);
+			if (!apiKey) continue;
 			return entry;
 		}
 		return undefined;
@@ -2360,14 +2311,14 @@ export class SessionAdvisors {
 	 * Whether a rate limit on the model an advisor request runs on has another
 	 * route now: retries and model fallback are on, `retry.fallbackOn` admits
 	 * the switch whichever way the refusal classifies (a 429 can be read as a
-	 * usage limit only once it arrives), and the chain holds an entry with auth
-	 * configured that no walk of this advisor has found keyless. The request
-	 * then asks the provider not to resend a 429, so the refusal reaches
-	 * {@link #recoverAdvisorTurn} after one request. Credentials are not
-	 * resolved here: that waits on the provider (an OAuth refresh), and every
-	 * advisor request would wait with it.
+	 * usage limit only once it arrives), and the chain holds an entry that
+	 * resolves a key — the same check {@link #recoverAdvisorTurn} uses to move,
+	 * so a chain of only keyless entries leaves the model's provider retries on.
+	 * The key lookup can run a fallback's key command or wait on an OAuth
+	 * refresh, so a healthy model's request waits on it; that is the cost of the
+	 * no-usable-next guarantee the control requires.
 	 */
-	#advisorHasRateLimitFallback(advisor: ActiveAdvisor, model: Model): boolean {
+	async #advisorHasRateLimitFallback(advisor: ActiveAdvisor, model: Model, signal?: AbortSignal): Promise<boolean> {
 		const retrySettings = cfgRetry.get(this.#host.settings);
 		if (!retrySettings.enabled || !retrySettings.modelFallback) return false;
 		if (!retryFallbackAdmits(retrySettings.fallbackOn, false)) return false;
@@ -2377,21 +2328,7 @@ export class SessionAdvisors {
 			pinnedRole: advisor.retryFallback?.role,
 			roleHint: "advisor",
 		});
-		for (const entry of this.#advisorFallbackCandidates(advisor, model, currentSelector, chainKeys)) {
-			if (advisor.retryWalkKeyless?.has(entry.selector.raw)) continue;
-			if (this.#host.modelRegistry.hasConfiguredAuth(entry.candidate)) return true;
-		}
-		return false;
-	}
-
-	/** Replay the next early-refused model without bypassing its provider retries. */
-	#replayAdvisorRateLimitDebt(advisor: ActiveAdvisor, signal: AbortSignal): boolean {
-		const debt = advisor.rateLimitDebts?.shift();
-		if (!debt) return false;
-		signal.throwIfAborted();
-		advisor.rateLimitDebtReplayed = true;
-		this.#setAdvisorModel(advisor, debt.model, debt.thinkingLevel);
-		return true;
+		return (await this.#findUsableAdvisorFallback(advisor, model, currentSelector, chainKeys, signal)) !== undefined;
 	}
 
 	/**
@@ -2408,14 +2345,10 @@ export class SessionAdvisors {
 		return true;
 	}
 
-	/** Start the next failing batch with fresh provider-wait, credential-switch and keyless state. */
+	/** Start the next failing batch with fresh provider-wait and credential-switch budgets. */
 	#resetRecoveryBudgets(advisor: ActiveAdvisor): void {
 		advisor.providerWaitRetries = 0;
 		advisor.credentialSwitches = undefined;
-		advisor.retryWalkKeyless = undefined;
-		advisor.rateLimitRequest = undefined;
-		advisor.rateLimitDebts = undefined;
-		advisor.rateLimitDebtReplayed = undefined;
 	}
 
 	/**

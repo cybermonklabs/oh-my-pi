@@ -180,25 +180,6 @@ function getTitleModels(registry: ModelRegistry, settings: Settings, currentMode
 }
 
 /**
- * Whether a later model in `walk`'s first pass has auth configured, so it could
- * take a request a rate limit refuses. This resolves no key (that can run a key
- * command, and the healthy model asked about would wait on it); a model that
- * turns out keyless is skipped when the walk reaches it, and the walk's second
- * pass covers that. A registry that cannot answer counts as no.
- */
-function hasUsableTitleModel(
-	walk: ReadonlyArray<{ model: Model<Api>; firstPass: boolean }>,
-	from: number,
-	registry: Pick<ModelRegistry, "hasConfiguredAuth">,
-): boolean {
-	try {
-		return walk.slice(from).some(next => next.firstPass && registry.hasConfiguredAuth(next.model));
-	} catch {
-		return false;
-	}
-}
-
-/**
  * Receives each title request the provider billed, for the caller's usage
  * ledger. Must not throw: accounting never fails a title.
  */
@@ -353,12 +334,45 @@ async function generateTitleOnlineWithModels(
 	const systemPrompt = titleSystemPrompt ? [titleSystemPrompt, TITLE_MARKER_INSTRUCTION] : [TITLE_SYSTEM_PROMPT];
 	const userMessage = formatTitleUserMessage(firstMessage);
 
-	// Each model once, then each one whose rate limit the walk took after one
-	// request (below), now with the provider's retries: a walk whose later
-	// models all failed still gives that model the wait a short cap clears inside.
-	const walk = models.map(model => ({ model, firstPass: true }));
-	for (let step = 0; step < walk.length; step++) {
-		const { model, firstPass } = walk[step];
+	// Walk the models in order. A model with a usable later model fast-fails its
+	// rate limit and the walk moves on; the last usable model keeps its provider
+	// retries. Credentials resolve once per model, cached here.
+	const resolvedKeys = new Map<number, string | undefined>();
+	const keyFor = async (index: number): Promise<string | undefined> => {
+		if (resolvedKeys.has(index)) return resolvedKeys.get(index);
+		const model = models[index];
+		try {
+			if (credentialSourceSessionId && sessionId && credentialSourceSessionId !== sessionId) {
+				const foregroundCredential = registry.authStorage.oauth
+					.accounts(model.provider, credentialSourceSessionId)
+					.find(account => account.active);
+				if (foregroundCredential) {
+					registry.authStorage.sessions.pin(model.provider, sessionId, foregroundCredential.credentialId);
+				}
+			}
+			const key = await registry.getApiKey(model, sessionId, { signal });
+			signal?.throwIfAborted();
+			resolvedKeys.set(index, key);
+			return key;
+		} catch (error) {
+			signal?.throwIfAborted();
+			logger.debug("title-generator: credential lookup failed", {
+				provider: model.provider,
+				id: model.id,
+				error: String(error),
+			});
+			resolvedKeys.set(index, undefined);
+			return undefined;
+		}
+	};
+	const laterModelUsable = async (from: number): Promise<boolean> => {
+		for (let index = from; index < models.length; index++) {
+			if (await keyFor(index)) return true;
+		}
+		return false;
+	};
+	for (let step = 0; step < models.length; step++) {
+		const model = models[step];
 		const modelName = `${model.provider}/${model.id}`;
 		const modelContext = {
 			titleSessionId: sessionId,
@@ -377,15 +391,7 @@ async function generateTitleOnlineWithModels(
 		}
 
 		try {
-			if (credentialSourceSessionId && sessionId && credentialSourceSessionId !== sessionId) {
-				const foregroundCredential = registry.authStorage.oauth
-					.accounts(model.provider, credentialSourceSessionId)
-					.find(account => account.active);
-				if (foregroundCredential) {
-					registry.authStorage.sessions.pin(model.provider, sessionId, foregroundCredential.credentialId);
-				}
-			}
-			const apiKey = await registry.getApiKey(model, sessionId);
+			const apiKey = await keyFor(step);
 			if (!apiKey) {
 				logger.warn("title-generator: no API key", { ...modelContext, reason: "missing-api-key" });
 				continue;
@@ -401,12 +407,10 @@ async function generateTitleOnlineWithModels(
 			// request is already recorded; metadataResolver can then return the correct
 			// account_uuid rather than the snapshot-at-call-site value.
 			const metadata = metadataResolver?.(model.provider);
-			// A later model with auth configured makes a resend of a rate limit pure
-			// latency: the walk, not the provider, owns the move.
-			const nextModelUsable =
-				firstPass &&
-				supportsRateLimitRetryControl(model) &&
-				(walk.some(next => !next.firstPass) || hasUsableTitleModel(walk, step + 1, registry));
+			// A later model that can serve makes a resend of a rate limit here pure
+			// latency: fast-fail and move on. The last usable model keeps its retries.
+			const nextModelUsable = supportsRateLimitRetryControl(model) && (await laterModelUsable(step + 1));
+			signal?.throwIfAborted();
 
 			// Title generation is a 3-7 word task, but the ceiling has to survive
 			// backends that ignore `disableReasoning` (see TITLE_MAX_TOKENS above).
@@ -471,7 +475,7 @@ async function generateTitleOnlineWithModels(
 					stopReason: response.stopReason,
 					errorMessage: response.errorMessage,
 				});
-				if (nextModelUsable && response.errorStatus === 429) walk.push({ model, firstPass: false });
+				// Fast-failing this model is final; the walk moves to the next model.
 				continue;
 			}
 

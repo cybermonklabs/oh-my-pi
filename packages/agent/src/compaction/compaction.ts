@@ -1311,13 +1311,15 @@ async function generateShortSummary(
 					promptCacheKey: options?.promptCacheKey,
 					providerSessionState: options?.providerSessionState,
 					codexCompaction: localCodexCompaction(options),
-					retryRateLimits: options?.retryRateLimits,
+					// This optional request never reaches the caller's candidate walk.
 				},
 				{
 					telemetry: options?.telemetry,
 					oneshotKind: "compaction_short_summary",
 					completeImpl: options?.completeImpl,
-					retry: summaryOneshotRetry(options),
+					// Unlike the summary above, a failure here is swallowed and never
+					// reaches the candidate walk, so this request keeps provider retries.
+					retry: options?.oneshotRetry === false ? undefined : (options?.oneshotRetry ?? {}),
 				},
 			);
 			switch (response.stopReason) {

@@ -3156,27 +3156,46 @@ describe("AgentSession retry fallback", () => {
 		});
 		session.setAdvisorEnabled(true);
 
+		// The eligibility lookup now runs pre-request (the retryRateLimits decision
+		// is per-request), so the fallback credential is resolved before the
+		// advisor's primary request rather than during recovery. getApiKey honors
+		// its abort signal in production, so a session transition aborts the
+		// in-flight lookup; this mock models that abort instead of ignoring it.
 		const credentialStarted = Promise.withResolvers<void>();
-		const releaseCredential = Promise.withResolvers<void>();
-		const credentialReturned = Promise.withResolvers<void>();
 		let credentialSignal: AbortSignal | undefined;
+		let credentialAborted = false;
 		vi.spyOn(modelRegistry, "getApiKey").mockImplementation(async (model, _sessionId, options) => {
 			if (model.provider === advisorFallback.provider && model.id === advisorFallback.id) {
 				credentialSignal = options?.signal;
 				credentialStarted.resolve();
-				await releaseCredential.promise;
-				credentialReturned.resolve();
+				const { promise: untilAbort, reject } = Promise.withResolvers<void>();
+				const signal = options?.signal;
+				const onAbort = () => {
+					credentialAborted = true;
+					reject(new DOMException("Aborted", "AbortError"));
+				};
+				if (signal?.aborted) onAbort();
+				else signal?.addEventListener("abort", onAbort, { once: true });
+				await untilAbort;
 			}
 			return `${model.provider}-test-key`;
 		});
 
-		await session.prompt("Trigger advisor fallback");
+		// The advisor's pre-request lookup can keep the prompt in its catch-up
+		// phase. Start the transition while the lookup is blocked, rather than
+		// waiting for the prompt that the transition itself must unblock.
+		const prompt = session.prompt("Trigger advisor fallback");
 		await credentialStarted.promise;
 		await session.newSession();
-		releaseCredential.resolve();
-		await credentialReturned.promise;
+		await prompt;
 		await Bun.sleep(0);
 
+		// The contract: the credential lookup in flight at the session transition
+		// is aborted, and the aborted fallback is never applied — the advisor is
+		// back on its configured primary. Remove the abort propagation and this
+		// fails: `credentialAborted`/`credentialSignal.aborted` stay false and the
+		// advisor lands on the fallback.
+		expect(credentialAborted).toBe(true);
 		expect(credentialSignal?.aborted).toBe(true);
 		expect(session.getAdvisorAgent()?.state.model).toMatchObject({
 			provider: advisorPrimary.provider,

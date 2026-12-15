@@ -5906,21 +5906,39 @@ export class SessionMaintenance {
 						(reason === "threshold" ? "pre_turn" : reason === "idle" ? "standalone_turn" : "mid_turn"),
 				});
 
-				// Each candidate once, then each one whose rate limit the walk took
-				// after one request (below), now with the provider's retries: a walk
-				// whose later candidates all failed still gives that model the wait a
-				// short per-minute cap clears inside.
-				const walk = candidates.map((candidate, candidateIndex) => ({
-					candidate,
-					candidateIndex,
-					firstPass: true,
-				}));
-				for (let step = 0; step < walk.length; step++) {
-					const { candidate, candidateIndex, firstPass } = walk[step];
-					// Retry-delay policy belongs to the original candidate order,
-					// not to the temporary entries appended for the second pass.
+				// Credentials resolve once per candidate, in order: the walk needs the
+				// key to send the request, and the candidate after it needs the same
+				// answer to decide whether a rate limit here can be handed on.
+				const resolvedKeys = new Map<number, string | undefined>();
+				const keyFor = async (index: number): Promise<string | undefined> => {
+					if (resolvedKeys.has(index)) return resolvedKeys.get(index);
+					let key: string | undefined;
+					try {
+						key = await this.#host.modelRegistry.getApiKey(candidates[index], this.#host.sessionId());
+					} catch (error) {
+						// An unreachable credential store is not a usable candidate; the
+						// walk goes on rather than ending on this model's lookup.
+						if (autoCompactionSignal.aborted) throw error;
+						logger.warn("Auto-compaction candidate credential lookup failed", {
+							error: error instanceof Error ? error.message : String(error),
+							model: `${candidates[index].provider}/${candidates[index].id}`,
+						});
+						key = undefined;
+					}
+					resolvedKeys.set(index, key);
+					return key;
+				};
+				/** The first later candidate whose credentials resolve, if any. */
+				const laterCandidateUsable = async (from: number): Promise<boolean> => {
+					for (let next = from; next < candidates.length; next++) {
+						if (await keyFor(next)) return true;
+					}
+					return false;
+				};
+				for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex++) {
+					const candidate = candidates[candidateIndex];
 					const hasMoreCandidates = candidateIndex < candidates.length - 1;
-					const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
+					const apiKey = await keyFor(candidateIndex);
 					if (!apiKey) continue;
 					if (
 						nativeCompactionFailure &&
@@ -5929,13 +5947,12 @@ export class SessionMaintenance {
 					) {
 						throw nativeCompactionFailure.error;
 					}
-					// A later candidate with auth configured makes a provider resend of a
-					// rate limit pure latency: the walk, not the provider, owns the move.
-					// This resolves no key (that can run a key command, which would delay
-					// this request for a candidate that may never serve); one that turns
-					// out keyless is skipped above, and the second pass covers it.
+					// A later candidate that can serve makes a provider resend of a rate
+					// limit here pure latency: fast-fail and move on. The last usable
+					// candidate keeps its provider retries. Usability is the real key
+					// lookup (cached above) because `hasConfiguredAuth` cannot tell a
+					// failing key command from a working one.
 					const nextCandidateUsable =
-						firstPass &&
 						supportsRateLimitRetryControl(candidate) &&
 						// Explicit endpoints and OpenAI native compaction have their own
 						// transports; only Anthropic native compaction uses streamSimple.
@@ -5943,10 +5960,7 @@ export class SessionMaintenance {
 						(!shouldUseProviderNativeCompaction(candidate, preparation.settings) ||
 							candidate.api === "anthropic-messages") &&
 						nativeCompactionFailure === undefined &&
-						(walk.some(next => !next.firstPass) ||
-							walk
-								.slice(step + 1)
-								.some(next => next.firstPass && this.#host.modelRegistry.hasConfiguredAuth(next.candidate)));
+						(await laterCandidateUsable(candidateIndex + 1));
 
 					let attempt = 0;
 					while (true) {
@@ -6030,14 +6044,13 @@ export class SessionMaintenance {
 								}
 								break;
 							}
-							// A rate limit the next candidate can take: another request on
-							// this one re-hits the same cap, so the walk moves on instead
-							// of spending its budget here, and comes back to this model in
-							// its second pass if no later candidate serves. A usage limit
-							// keeps the wait policy below, `retry.waitForUsageReset` included.
+							// The next candidate can take this request, so the provider was
+							// told not to resend a rate limit: a retry here would re-hit the
+							// same cap. Move on; fast-failing this model is final (no second
+							// pass), which is the point — the ladder is the latency we are
+							// removing, and the last usable candidate keeps its full retries.
 							if (
 								nextCandidateUsable &&
-								!AIError.is(id, AIError.Flag.UsageLimit) &&
 								AIError.status(error instanceof NativeCompactionError ? error.cause : error) === 429
 							) {
 								logger.warn("Auto-compaction rate limited, advancing fallback", {
@@ -6050,7 +6063,6 @@ export class SessionMaintenance {
 								} else {
 									lastError = error;
 								}
-								walk.push({ candidate, candidateIndex, firstPass: false });
 								break;
 							}
 
@@ -6075,20 +6087,6 @@ export class SessionMaintenance {
 								} else {
 									lastError = error;
 								}
-								break;
-							}
-
-							// A previously refused model is owed its provider retries.
-							// Do not wait on this later model before giving it that chance;
-							// retain this model's normal retry policy for its second pass.
-							if (firstPass && walk.some(next => !next.firstPass)) {
-								if (error instanceof NativeCompactionError) {
-									nativeCompactionFailure ??= { error, provider: candidate.provider };
-									lastError = nativeCompactionFailure.error;
-								} else {
-									lastError = error;
-								}
-								walk.push({ candidate, candidateIndex, firstPass: false });
 								break;
 							}
 

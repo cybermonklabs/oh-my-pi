@@ -61,7 +61,7 @@ export function selectorCandidates(
 export function createSelectorRouter(
 	storage: AuthStorage,
 	settings: Settings,
-	registry: Pick<ModelRegistry, "getAll" | "getAvailable" | "hasConfiguredAuth">,
+	registry: Pick<ModelRegistry, "getAll" | "getAvailable" | "getApiKey">,
 ): { route(req: Request): Promise<Response>; close(): void } {
 	// Candidates are routed by their exact `provider/id[@upstream]`, so the
 	// router only ever resolves a model this process picked for the request.
@@ -104,43 +104,49 @@ export function createSelectorRouter(
 			});
 			return router.route(attempt, STDIO_PEER, undefined, takeRateLimit ? { retryRateLimits: false } : undefined);
 		};
-		// Candidates whose rate limit this walk took after one request, in order.
-		const tookRateLimitFrom: Model<Api>[] = [];
-		const answered = (reply: Response) => reply.status <= 400 || reply.status === 499;
+		// Credentials resolve once per candidate, cached: a candidate needs its key
+		// to serve, and the candidate before it needs the same answer to decide
+		// whether a rate limit here can be handed on. `hasConfiguredAuth` cannot
+		// stand in — it cannot tell a failing key command from a working one, so
+		// the no-usable-next case would wrongly disable the last candidate's retries.
+		const resolvedKeys = new Map<number, string | undefined>();
+		const keyFor = async (index: number): Promise<string | undefined> => {
+			if (!resolvedKeys.has(index)) {
+				try {
+					resolvedKeys.set(index, await registry.getApiKey(candidates[index]));
+				} catch {
+					resolvedKeys.set(index, undefined);
+				}
+			}
+			return resolvedKeys.get(index);
+		};
+		const laterCandidateUsable = async (from: number): Promise<boolean> => {
+			for (let next = from; next < candidates.length; next++) {
+				if (await keyFor(next)) return true;
+			}
+			return false;
+		};
 		for (const [index, model] of candidates.entries()) {
-			// A later candidate with auth configured could take the request. This
-			// resolves no key (that can run a key command, which would delay a
-			// request the fallback never serves); a later candidate that turns
-			// out unable to serve sends the walk back below.
+			// A later candidate that can serve could take this request, so fast-fail
+			// its rate limit and move on; the last usable candidate keeps its retries.
 			const nextCandidateUsable =
-				walkable &&
-				supportsRateLimitRetryControl(model) &&
-				(tookRateLimitFrom.length > 0 ||
-					candidates.slice(index + 1).some(next => registry.hasConfiguredAuth(next)));
+				walkable && supportsRateLimitRetryControl(model) && (await laterCandidateUsable(index + 1));
 			response = await send(model, nextCandidateUsable);
-			// A client cancellation always stops; a 400 may be specific to a
-			// fallback model, so first give any earlier rate-limited model its retry.
-			if (response.status < 400 || response.status === 499) return response;
-			if (response.status === 400) break;
+			// Success and a client cancellation (499) return the reply as it is. A
+			// 400 is the request's own fault, so no other candidate would fare
+			// better: return it rather than walk on. Fast-failing a model is final
+			// here — there is no second pass, which is the point: the provider
+			// ladder is the latency being removed, and the last candidate still
+			// keeps its full retries.
+			if (response.status < 400 || response.status === 499 || response.status === 400) return response;
 			logger.warn("auth-gateway stdio attempt failed", {
 				selector,
 				model: formatModelStringWithRouting(model),
 				status: response.status,
 			});
-			if (nextCandidateUsable && response.status === 429) tookRateLimitFrom.push(model);
 		}
-		// No candidate served. Each model whose rate limit the walk took early now
-		// gets the provider's retries it gave up, in the same order, before the
-		// walk gives up too, so no request ends worse than with those retries on;
-		// a short per-minute cap clears inside them. Turn recovery likewise
-		// retries a model after a walk that found no fallback. If none serves, the
-		// reply is the walk's last one, as it was before this second pass existed.
-		const walkEnd = response;
-		for (const model of tookRateLimitFrom) {
-			const retried = await send(model, false);
-			if (answered(retried)) return retried;
-		}
-		return walkEnd;
+		// No candidate served: return the last candidate's actual response.
+		return response;
 	};
 	return { route, close: () => router.close() };
 }
