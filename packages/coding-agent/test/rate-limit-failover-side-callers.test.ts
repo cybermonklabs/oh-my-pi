@@ -400,11 +400,14 @@ describe("the advisor's fallback chain", () => {
 		keyed: string[],
 		keyless: string[],
 		chain: string[],
-		servingModel: string,
+		/** The model whose reply ends the review; undefined waits for the advisor to settle instead (nothing serves). */
+		servingModel: string | undefined,
 		refuseAForMs?: number,
 		/** A chain model whose credential lookup throws (an unreachable credential store). */
 		throwingKeyFor?: string,
 		setup?: (upstream: Upstream) => void,
+		/** `retry.fallbackOn`: which class of failure recovery walks the chain for. */
+		fallbackOn?: "any" | "usage-limit" | "except-usage-limit",
 	): Promise<Upstream> {
 		mockSchedulerWaitWithClock();
 		const upstream = startUpstream();
@@ -425,6 +428,7 @@ describe("the advisor's fallback chain", () => {
 			"todo.reminders": false,
 			...RETRY_SETTINGS,
 			"retry.fallbackChains": chain.length > 0 ? { [selector(PROVIDER, A)]: chain } : {},
+			...(fallbackOn ? { "retry.fallbackOn": fallbackOn } : {}),
 		});
 		settings.setModelRole("advisor", selector(PROVIDER, A));
 		const session = await createSession(registry, MAIN, settings);
@@ -432,7 +436,8 @@ describe("the advisor's fallback chain", () => {
 		await session.prompt("only task");
 		await session.waitForIdle();
 		// The advisor reviews after the turn, off the prompt's path: its reply is the signal.
-		await upstream.servedBy(servingModel);
+		if (servingModel) await upstream.servedBy(servingModel);
+		else await session.waitForAdvisorCatchup(15_000, { waitThroughRecovery: true });
 		return upstream;
 	}
 
@@ -502,6 +507,80 @@ describe("the advisor's fallback chain", () => {
 
 		expect(upstream.requests[A]).toBeGreaterThan(1);
 		expect(upstream.requests[B] ?? 0).toBe(0);
+	});
+
+	// The fixture's 429 reads as a usage limit once it arrives. Recovery walks it
+	// under `retry.fallbackOn: "usage-limit"`, so it reaches B after one request.
+	it("hands a 429 recovery admits to the next advisor model after one request", async () => {
+		const upstream = await reviewOneTurn(
+			[MAIN, A, B],
+			[],
+			[selector(PROVIDER, B)],
+			B,
+			undefined,
+			undefined,
+			undefined,
+			"usage-limit",
+		);
+		expect(upstream.requests[A]).toBe(1);
+	});
+
+	// Under `except-usage-limit` recovery does not walk this 429, so the model
+	// keeps its provider retries and serves once its short cap clears.
+	it("keeps the provider's retries for a 429 recovery does not admit", async () => {
+		const upstream = await reviewOneTurn(
+			[MAIN, A, B],
+			[],
+			[selector(PROVIDER, B)],
+			A,
+			SHORT_CAP_MS,
+			undefined,
+			undefined,
+			"except-usage-limit",
+		);
+		expect(upstream.requests[A]).toBeGreaterThan(1);
+		expect(upstream.requests[B] ?? 0).toBe(0);
+	});
+
+	// A 429 recovery does not walk, refused for good: the route goes back to its
+	// provider's retries once and keeps them for the batch, and the batch ends on
+	// the budget it had without the fast-fail (3 failed batches × 11 requests),
+	// plus the one request that fast-failed.
+	it("keeps a persistent 429 recovery does not admit within the batch's failure budget", async () => {
+		const upstream = await reviewOneTurn(
+			[MAIN, A, B],
+			[],
+			[selector(PROVIDER, B)],
+			undefined,
+			undefined,
+			undefined,
+			upstream => upstream.deny(A, 429, "Too many requests"),
+			"usage-limit",
+		);
+		expect(upstream.requests[B] ?? 0).toBe(0);
+		expect(upstream.requests[A]).toBe(34);
+	});
+
+	// Two walked routes have already failed when the third returns a 429 that
+	// recovery does not walk: its replay with the provider's own retries still
+	// runs, because the replay leaves the batch's failure count as it was.
+	it("runs the provider's retries on a third route whose 429 recovery does not admit", async () => {
+		const D = "model-d";
+		const upstream = await reviewOneTurn(
+			[MAIN, A, B, C, D],
+			[],
+			[B, C, D].map(model => selector(PROVIDER, model)),
+			undefined,
+			undefined,
+			undefined,
+			upstream => {
+				upstream.refuse(B);
+				upstream.deny(C, 429, "Too many requests");
+			},
+			"usage-limit",
+		);
+		expect(upstream.requests[C]).toBeGreaterThan(1);
+		expect(upstream.requests[D] ?? 0).toBe(0);
 	});
 });
 
@@ -586,6 +665,69 @@ describe("the title generator's model list", () => {
 		expect(title?.toLowerCase()).toContain(A);
 		expect(upstream.requests[A]).toBe(1);
 		expect(await Bun.file(ran).exists()).toBe(true);
+	});
+
+	// The look-ahead only decides whether A may fast-fail. B's own attempt reads
+	// its key again, so a key that became available after the look-ahead serves.
+	it("reads a title fallback's key again when its own attempt starts", async () => {
+		mockSchedulerWaitWithClock();
+		const upstream = startUpstream();
+		upstream.deny(A, 400, "This model does not support the requested title");
+		const registry = createRegistry(upstream, [A, B]);
+		const getApiKey = registry.modelRegistry.getApiKey.bind(registry.modelRegistry);
+		vi.spyOn(registry.modelRegistry, "getApiKey").mockImplementation(async (model, ...rest) => {
+			if (model.id === B && !upstream.requests[A]) return undefined;
+			return getApiKey(model, ...rest);
+		});
+		const title = await generateSessionTitle(
+			"Investigate the resolver",
+			registry.modelRegistry,
+			Settings.isolated({
+				...RETRY_SETTINGS,
+				modelRoles: { tiny: selector(PROVIDER, A), commit: selector(PROVIDER, B) },
+			}),
+			"title-session",
+		);
+		expect(title).not.toBeNull();
+		expect(title?.toLowerCase()).toContain(B);
+		expect(upstream.requests[A]).toBe(1);
+		expect(upstream.requests[B]).toBe(1);
+	});
+
+	// Each model's look-ahead reads its later models' keys again. A's look-ahead
+	// saw C ready; by B's turn C has lost its key, so B has no usable successor
+	// and keeps its provider retries rather than fast-failing on A's stale answer.
+	it("judges each title model's successors again when its own attempt starts", async () => {
+		mockSchedulerWaitWithClock();
+		const upstream = startUpstream();
+		upstream.refuse(A);
+		upstream.refuse(B, SHORT_CAP_MS);
+		const registry = createRegistry(upstream, [A, B, C]);
+		const getApiKey = registry.modelRegistry.getApiKey.bind(registry.modelRegistry);
+		vi.spyOn(registry.modelRegistry, "getApiKey").mockImplementation(async (model, ...rest) => {
+			const aSent = (upstream.requests[A] ?? 0) > 0;
+			if (model.id === B && !aSent) return undefined;
+			if (model.id === C && aSent) return undefined;
+			return getApiKey(model, ...rest);
+		});
+		const title = await generateSessionTitle(
+			"Investigate the resolver",
+			registry.modelRegistry,
+			Settings.isolated({
+				...RETRY_SETTINGS,
+				modelRoles: {
+					tiny: selector(PROVIDER, A),
+					commit: selector(PROVIDER, B),
+					smol: selector(PROVIDER, C),
+				},
+			}),
+			"title-session",
+		);
+		expect(title).not.toBeNull();
+		expect(title?.toLowerCase()).toContain(B);
+		expect(upstream.requests[A]).toBe(1);
+		expect(upstream.requests[B]).toBeGreaterThan(1);
+		expect(upstream.requests[C] ?? 0).toBe(0);
 	});
 });
 
@@ -909,5 +1051,80 @@ describe("omp auth-gateway stdio's selector candidates", () => {
 		expect(text).toContain(`served by ${A}`);
 		expect(upstream.requests[A]).toBe(1);
 		expect(await Bun.file(ran).exists()).toBe(true);
+	});
+
+	// The gateway refuses a non-chat model on a chat route before it sends, so a
+	// keyed embedding model is no fallback for this request: A keeps its retries.
+	it("keeps the provider's retries when the only other candidate is a keyed non-chat model", async () => {
+		mockSchedulerWaitWithClock();
+		const upstream = startUpstream();
+		upstream.refuse(A, SHORT_CAP_MS);
+		const { modelRegistry, authStorage } = createRegistry(upstream, [A, B]);
+		const asEmbedding = (models: Model[]): Model[] =>
+			models.map(model => (model.id === B ? { ...model, kind: "embedding" as const } : model));
+		const registry = {
+			getAll: () => asEmbedding(modelRegistry.getAll()),
+			getAvailable: () => asEmbedding(modelRegistry.getAvailable()),
+		};
+		const settings = Settings.isolated({
+			...RETRY_SETTINGS,
+			"retry.fallbackChains": { [selector(PROVIDER, A)]: [selector(PROVIDER, B)] },
+		});
+		const router = createSelectorRouter(authStorage, settings, registry);
+		cleanups.push(() => router.close());
+		const response = await router.route(
+			new Request("http://stdio/v1/messages", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					model: selector(PROVIDER, A),
+					max_tokens: 64,
+					stream: false,
+					messages: [{ role: "user", content: "Say hi" }],
+				}),
+			}),
+		);
+		expect(response.status).toBe(200);
+		expect(await response.text()).toContain(`served by ${A}`);
+		expect(upstream.requests[A]).toBeGreaterThan(1);
+		expect(upstream.requests[B] ?? 0).toBe(0);
+	});
+
+	// A non-chat model is refused on a chat route before anything is sent, so
+	// the walk passes over it to the next chat candidate instead of returning
+	// the gateway's refusal.
+	it("walks past a non-chat candidate to the next chat candidate", async () => {
+		mockSchedulerWaitWithClock();
+		const upstream = startUpstream();
+		upstream.refuse(A);
+		const { modelRegistry, authStorage } = createRegistry(upstream, [A, B, C]);
+		const asEmbedding = (models: Model[]): Model[] =>
+			models.map(model => (model.id === B ? { ...model, kind: "embedding" as const } : model));
+		const registry = {
+			getAll: () => asEmbedding(modelRegistry.getAll()),
+			getAvailable: () => asEmbedding(modelRegistry.getAvailable()),
+		};
+		const settings = Settings.isolated({
+			...RETRY_SETTINGS,
+			"retry.fallbackChains": { [selector(PROVIDER, A)]: [selector(PROVIDER, B), selector(PROVIDER, C)] },
+		});
+		const router = createSelectorRouter(authStorage, settings, registry);
+		cleanups.push(() => router.close());
+		const response = await router.route(
+			new Request("http://stdio/v1/messages", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					model: selector(PROVIDER, A),
+					max_tokens: 64,
+					stream: false,
+					messages: [{ role: "user", content: "Say hi" }],
+				}),
+			}),
+		);
+		expect(response.status).toBe(200);
+		expect(await response.text()).toContain(`served by ${C}`);
+		expect(upstream.requests[A]).toBe(1);
+		expect(upstream.requests[B] ?? 0).toBe(0);
 	});
 });

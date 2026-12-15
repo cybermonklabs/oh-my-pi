@@ -62,6 +62,7 @@ import {
 	AdvisorOutputQuarantinedError,
 	AdvisorRuntime,
 	type AdvisorRuntimeStatus,
+	type AdvisorTurnRecovery,
 	type AdvisorSeverity,
 	type AdvisorSyncBacklog,
 	AdvisorTranscriptRecorder,
@@ -379,6 +380,18 @@ interface ActiveAdvisor {
 	routeAutoThinking: boolean;
 	/** Set while a route other than the requested one serves; `served` gates `retry_fallback_succeeded`. */
 	routedFallback: { role: string; served: boolean } | undefined;
+	/**
+	 * The route whose latest request asked the provider to hand a 429 back after one request
+	 * (`retryRateLimits: false`), because another route could take it; undefined when it kept the
+	 * provider's retries. Recovery reads it to judge a 429 by its class ({@link SessionAdvisors}'s
+	 * `#recoverAdvisorTurn`).
+	 */
+	rateLimitFastFailed?: string;
+	/**
+	 * A route whose requests keep the provider's 429 retries for the rest of the batch (cleared with the
+	 * recovery budgets). Set by recovery when a fast-failed 429 is of a class `retry.fallbackOn` does not walk.
+	 */
+	keepRateLimitRetriesFor?: string;
 	/**
 	 * Consecutive provider-block waits (usage limit or timed rate limit), bounded
 	 * by retry.maxRetries. Reset on turn success, abandonment, and conversation
@@ -1472,13 +1485,18 @@ export class SessionAdvisors {
 			const baseAdvisorStreamFn = this.#advisorStreamFn ?? streamSimple;
 			const advisorStreamFn: StreamFn = async (requestModel, context, streamOptions) => {
 				// A rate limit on a model with a usable next chain entry fast-fails
-				// after one request; recovery then moves forward to that entry
+				// after one request; recovery then judges the 429 by its class and
+				// moves forward to that entry when `retry.fallbackOn` walks that class
 				// (`#recoverAdvisorTurn`). The look-ahead resolves the next route's key
 				// (`router.choose`), so a chain of only keyless entries leaves the
-				// model's provider retries on.
+				// model's provider retries on. A route recovery sent back for a class
+				// it does not walk keeps the provider's retries for the rest of the batch.
+				const route = formatModelStringWithRouting(requestModel);
 				const takeRateLimit =
+					advisorRef.keepRateLimitRetriesFor !== route &&
 					supportsRateLimitRetryControl(requestModel) &&
 					(await this.#advisorHasUsableRouteNow(advisorRef, requestModel, streamOptions?.signal));
+				advisorRef.rateLimitFastFailed = takeRateLimit ? route : undefined;
 				// Read per request so transport setting changes reach existing advisors.
 				const options = {
 					...streamOptions,
@@ -2347,18 +2365,18 @@ export class SessionAdvisors {
 
 	/**
 	 * Whether a rate limit on the model an advisor request runs on has another
-	 * route that can serve now: retries and model fallback are on, `retry.fallbackOn`
-	 * admits the switch whichever way the refusal classifies (a 429 reads as a usage
-	 * limit only once it arrives), and the router — resolving the next route's key,
-	 * the same walk {@link #recoverAdvisorTurn} uses to move — would move the batch
-	 * off `model` to a route that serves now. A chain of only keyless entries leaves
-	 * the model's provider retries on. Reads nothing it mutates.
+	 * route that can serve now: retries and model fallback are on, and the router —
+	 * resolving the next route's key, the same walk {@link #recoverAdvisorTurn} uses
+	 * to move — would move the batch off `model` to a route that serves now. A chain
+	 * of only keyless entries leaves the model's provider retries on. Whether
+	 * `retry.fallbackOn` walks the 429 depends on its class (a usage limit or not),
+	 * which only the received 429 tells: recovery judges it there and sends a class
+	 * it does not walk back to the route with the provider's retries. Reads nothing
+	 * it mutates.
 	 */
 	async #advisorHasUsableRouteNow(advisor: ActiveAdvisor, model: Model, signal?: AbortSignal): Promise<boolean> {
 		const retrySettings = cfgRetry.get(this.#host.settings);
 		if (!retrySettings.enabled || !retrySettings.modelFallback) return false;
-		if (!retryFallbackAdmits(retrySettings.fallbackOn, false)) return false;
-		if (!retryFallbackAdmits(retrySettings.fallbackOn, true)) return false;
 		const currentRoute = formatModelStringWithRouting(model);
 		const next = await this.#host.modelRouter().choose({
 			candidates: this.#advisorRouteCandidates(advisor),
@@ -2382,7 +2400,7 @@ export class SessionAdvisors {
 		error: unknown,
 		failedMessages: readonly AgentMessage[],
 		signal: AbortSignal,
-	): Promise<boolean | "switched"> {
+	): Promise<AdvisorTurnRecovery> {
 		if (error instanceof AdvisorOutputQuarantinedError) return false;
 
 		const failedMessage = failedMessages.findLast(
@@ -2435,6 +2453,23 @@ export class SessionAdvisors {
 		const usageLimit =
 			AIError.is(errorId, AIError.Flag.UsageLimit) ||
 			isUsageLimitOutcome(extractHttpStatusFromError(error), message, assistantFailure?.errorRetryAfterMs);
+		// The request fast-failed this 429 because another route could take it. Recovery walks only the class
+		// `retry.fallbackOn` admits; a 429 of the other class goes back to its route with the provider's own
+		// retries, as if it had never fast-failed — before any usage-limit bookkeeping, which those retries would
+		// have come before. The route keeps its retries for the rest of the batch, so this happens once per batch
+		// and route. The replay leaves the batch's failure count as it was (`"replay"`): the resend, which carries
+		// the provider's retries, is the request whose outcome counts, so a route that keeps refusing still ends
+		// the batch, and an earlier walk's failures cannot end it before the promised retries run.
+		const fastFailedRoute = advisor.rateLimitFastFailed;
+		advisor.rateLimitFastFailed = undefined;
+		if (
+			fastFailedRoute === formatModelStringWithRouting(currentModel) &&
+			(assistantFailure?.errorStatus ?? extractHttpStatusFromError(error)) === 429 &&
+			!retryFallbackAdmits(cfgRetry.get(this.#host.settings).fallbackOn, usageLimit)
+		) {
+			advisor.keepRateLimitRetriesFor = fastFailedRoute;
+			return "replay";
+		}
 		let usageRetryAtMs: number | undefined;
 		let usageBlockedUntilMs: number | undefined;
 		let usageRequestedBlockedUntilMs: number | undefined;
@@ -2558,6 +2593,7 @@ export class SessionAdvisors {
 	#resetRecoveryBudgets(advisor: ActiveAdvisor): void {
 		advisor.providerWaitRetries = 0;
 		advisor.credentialSwitches = undefined;
+		advisor.keepRateLimitRetriesFor = undefined;
 		advisor.heldRoutes.clear();
 	}
 

@@ -14,7 +14,7 @@ import type { Api, AuthStorage, Model } from "@oh-my-pi/pi-ai";
 import {
 	createAuthGatewayRouter,
 	gatewayCanServe,
-	gatewayCredentialSessionForRequest,
+	gatewayChatAdmission,
 	serveAuthGatewayStdio,
 } from "@oh-my-pi/pi-ai/auth-gateway";
 import { supportsRateLimitRetryControl } from "@oh-my-pi/pi-ai/utils/rate-limit-retry";
@@ -71,9 +71,10 @@ export function createSelectorRouter(
 	// Candidates are routed by their exact `provider/id[@upstream]`, so the
 	// router only ever resolves a model this process picked for the request.
 	const routed = new Map<string, Model<Api>>();
+	const resolveModel = (id: string): Model<Api> | undefined => routed.get(id);
 	const router = createAuthGatewayRouter({
 		storage,
-		resolveModel: id => routed.get(id),
+		resolveModel,
 		listModels: () => registry.getAvailable(),
 	});
 	const route = async (req: Request): Promise<Response> => {
@@ -110,33 +111,41 @@ export function createSelectorRouter(
 			});
 			return router.route(attempt, STDIO_PEER, undefined, takeRateLimit ? { retryRateLimits: false } : undefined);
 		};
-		// A fallback is eligible only if the gateway itself can resolve its
-		// credential under the exact session it will use for dispatch. The
-		// registry's auth:none sentinel alone does not establish that.
-		const resolvedKeys = new Map<number, boolean>();
-		const keyFor = async (index: number): Promise<boolean> => {
-			if (!resolvedKeys.has(index)) {
-				try {
-					const candidate = candidates[index];
-					const candidateBody = { ...body, model: formatModelStringWithRouting(candidate) };
-					const sessionId = gatewayCredentialSessionForRequest(req, candidateBody);
-					const usable =
-						sessionId !== undefined && (await gatewayCanServe(storage, candidate, sessionId, req.signal));
-					resolvedKeys.set(index, usable);
-				} catch (error) {
-					req.signal.throwIfAborted();
-					resolvedKeys.set(index, false);
-				}
+		// The gateway's own chat admission of each candidate (model resolution and
+		// the non-chat refusal), as dispatch would decide it; undefined when no
+		// chat route takes the request or its body does not parse, where dispatch
+		// answers for itself.
+		const admissions = candidates.map(candidate => {
+			const key = formatModelStringWithRouting(candidate);
+			routed.set(key, candidate);
+			try {
+				return gatewayChatAdmission({ resolveModel }, req, { ...body, model: key });
+			} catch {
+				return undefined;
 			}
-			return resolvedKeys.get(index) ?? false;
-		};
+		});
+		// A later candidate is a fallback only if the gateway would send this
+		// request to it: admitted, with a credential dispatch can resolve under
+		// the session it uses (the registry's auth:none sentinel alone does not
+		// establish that). Each candidate judges the later ones as they are now.
 		const laterCandidateUsable = async (from: number): Promise<boolean> => {
 			for (let next = from; next < candidates.length; next++) {
-				if (await keyFor(next)) return true;
+				const admission = admissions[next];
+				if (!admission || "status" in admission) continue;
+				try {
+					if (await gatewayCanServe(storage, admission.model, admission.sessionId, req.signal)) return true;
+				} catch {
+					req.signal.throwIfAborted();
+				}
 			}
 			return false;
 		};
 		for (const [index, model] of candidates.entries()) {
+			// A fallback the gateway refuses for this request before sending
+			// anything (a non-chat model on a chat route) is no candidate here; the
+			// selected model itself is sent, so its refusal reaches the client.
+			const admission = admissions[index];
+			if (index > 0 && admission && "status" in admission) continue;
 			// A later candidate that can serve could take this request, so fast-fail
 			// its rate limit and move on; the last usable candidate keeps its retries.
 			const nextCandidateUsable =

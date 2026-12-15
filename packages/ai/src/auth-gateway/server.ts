@@ -53,6 +53,7 @@ import {
 	recordGatewayUsage,
 	resolveGatewayAccount,
 	resolveGatewayApiKey,
+	type ModelResolver,
 } from "./dispatch";
 import {
 	captureRequestHeaders,
@@ -152,22 +153,42 @@ function deriveSessionId(modelId: string, context: Context, toolsJson = serializ
 	return deterministicUuid(seed);
 }
 
+/** What a chat route does with a request before it sends anything: the refusal it answers, or the model and credential session it dispatches with. */
+export type GatewayChatAdmission = { status: 400 | 404; message: string } | { model: Model<Api>; sessionId: string };
+
 /**
- * Session identity a chat request will use for credential selection. This uses
- * the same wire parsers and derivation as dispatch, so preflight does not
- * inspect a different credential pool from the actual candidate request.
- * Non-chat routes have no fast-fail stream option and return undefined.
+ * What this gateway's chat route would do with `body` before sending anything: the same wire parse, model
+ * admission ({@link admitChatModel}) and credential session as dispatch. Undefined when no chat route takes the
+ * request (another path, or no `model`). A body the route cannot parse throws the parser's error.
  */
-export function gatewayCredentialSessionForRequest(req: Request, body: unknown): string | undefined {
+export function gatewayChatAdmission(
+	opts: Pick<AuthGatewayRouteOptions, "resolveModel">,
+	req: Request,
+	body: unknown,
+): GatewayChatAdmission | undefined {
 	const pathname = new URL(req.url).pathname;
 	if (pathname === "/v1/pi/stream") {
 		const parsed = piNative.parseRequest(body, req.headers);
-		return normalizeClientSessionKey(parsed.options.sessionId) ?? deriveSessionId(parsed.modelId, parsed.context);
+		const admission = admitChatModel(opts.resolveModel, parsed.modelId);
+		if ("status" in admission) return admission;
+		const sessionId =
+			normalizeClientSessionKey(parsed.options.sessionId) ?? deriveSessionId(parsed.modelId, parsed.context);
+		return { model: admission.model, sessionId };
 	}
 	const format = FORMAT_ROUTES[pathname];
-	if (!format) return undefined;
+	const modelId =
+		typeof body === "object" && body !== null && "model" in body && typeof body.model === "string"
+			? body.model
+			: undefined;
+	if (!format || !modelId) return undefined;
 	const parsed = format.module.parseRequest(body, req.headers);
-	return normalizeClientSessionKey(parsed.options.promptCacheKey) ?? deriveSessionId(parsed.modelId, parsed.context);
+	const admission = admitChatModel(opts.resolveModel, modelId, format.api);
+	if ("status" in admission) return admission;
+	const requestRejection = formatRouteModelRejection(format, parsed, admission.model);
+	if (requestRejection) return { status: 400, message: requestRejection };
+	const sessionId =
+		normalizeClientSessionKey(parsed.options.promptCacheKey) ?? deriveSessionId(parsed.modelId, parsed.context);
+	return { model: admission.model, sessionId };
 }
 
 /** `JSON.stringify(context.tools)`, or `undefined` when the request declares none. */
@@ -322,6 +343,51 @@ function chatRouteRejection(model: Model<Api>): string | undefined {
 	return route && `Model ${model.provider}/${model.id} is a ${kind} model; use ${route}`;
 }
 
+/** A chat route's answer for a requested model id: the model it dispatches to, or the error it answers with. */
+type ChatModelAdmission = { model: Model<Api> } | { status: 400 | 404; message: string };
+
+/**
+ * Which model a chat route admits for `modelId` (resolved for the route's `api`, when it has one), and the
+ * error it answers otherwise: an unknown model is a 404, a non-chat model a 400 naming its own route. The one
+ * check every chat route and the stdio walk ({@link gatewayChatAdmission}) run.
+ */
+function admitChatModel(resolveModel: ModelResolver, modelId: string, api?: Api): ChatModelAdmission {
+	const model = resolveModel(modelId, api === undefined ? undefined : { api });
+	if (!model) return { status: 404, message: `Unknown model: ${modelId}` };
+	const rejection = chatRouteRejection(model);
+	return rejection ? { status: 400, message: rejection } : { model };
+}
+
+/**
+ * What a wire-format route refuses for this parsed request on `model` before sending it: OpenAI image file ids
+ * in tool outputs on the Responses route reach only a Responses-compatible upstream. Dispatch and
+ * {@link gatewayChatAdmission} both run it.
+ */
+function formatRouteModelRejection(
+	route: FormatRoute,
+	parsed: ParsedFormatRequest,
+	model: Model<Api>,
+): string | undefined {
+	const supportsOpenAIImageFileReferences =
+		model.api === "openai-responses" ||
+		model.api === "azure-openai-responses" ||
+		model.api === "openai-codex-responses";
+	if (
+		route.label === "openai-responses" &&
+		!supportsOpenAIImageFileReferences &&
+		parsed.context.messages.some(
+			message =>
+				message.role === "toolResult" &&
+				message.content.some(
+					block => block.type === "image" && block.providerFile?.provider === "openai" && block.providerFile.id,
+				),
+		)
+	) {
+		return "OpenAI image file IDs in tool outputs require a Responses-compatible upstream model";
+	}
+	return undefined;
+}
+
 // (handlePassthrough removed — see note above.)
 
 async function handleFormatEndpoint(
@@ -356,12 +422,11 @@ async function handleFormatEndpoint(
 		return route.module.formatError(400, "invalid_request_error", "Missing top-level `model` field");
 	}
 
-	const model = bootOpts.resolveModel(modelId, { api: route.api });
-	if (!model) {
-		return route.module.formatError(404, "invalid_request_error", `Unknown model: ${modelId}`);
+	const admission = admitChatModel(bootOpts.resolveModel, modelId, route.api);
+	if ("status" in admission) {
+		return route.module.formatError(admission.status, "invalid_request_error", admission.message);
 	}
-	const kindRejection = chatRouteRejection(model);
-	if (kindRejection) return route.module.formatError(400, "invalid_request_error", kindRejection);
+	const { model } = admission;
 	const client = resolveClientIdentity(req.headers);
 
 	// Parse the wire-format request BEFORE resolving the credential so we
@@ -389,27 +454,8 @@ async function handleFormatEndpoint(
 	}
 	if (controller.signal.aborted) return clientClosedResponse(route);
 
-	const supportsOpenAIImageFileReferences =
-		model.api === "openai-responses" ||
-		model.api === "azure-openai-responses" ||
-		model.api === "openai-codex-responses";
-	if (
-		route.label === "openai-responses" &&
-		!supportsOpenAIImageFileReferences &&
-		parsed.context.messages.some(
-			message =>
-				message.role === "toolResult" &&
-				message.content.some(
-					block => block.type === "image" && block.providerFile?.provider === "openai" && block.providerFile.id,
-				),
-		)
-	) {
-		return route.module.formatError(
-			400,
-			"invalid_request_error",
-			"OpenAI image file IDs in tool outputs require a Responses-compatible upstream model",
-		);
-	}
+	const requestRejection = formatRouteModelRejection(route, parsed, model);
+	if (requestRejection) return route.module.formatError(400, "invalid_request_error", requestRejection);
 
 	// Sticky credential id: honour the client's `prompt_cache_key` when
 	// supplied (so external session ids align), otherwise derive from
@@ -611,12 +657,9 @@ async function handlePiNative(
 		return noStoreErrorResponse(400, "invalid_request_error", message);
 	}
 
-	const model = bootOpts.resolveModel(parsed.modelId);
-	if (!model) {
-		return noStoreErrorResponse(404, "invalid_request_error", `Unknown model: ${parsed.modelId}`);
-	}
-	const kindRejection = chatRouteRejection(model);
-	if (kindRejection) return noStoreErrorResponse(400, "invalid_request_error", kindRejection);
+	const admission = admitChatModel(bootOpts.resolveModel, parsed.modelId);
+	if ("status" in admission) return noStoreErrorResponse(admission.status, "invalid_request_error", admission.message);
+	const { model } = admission;
 	const client = resolveClientIdentity(req.headers);
 	// Pi-native already parsed `streamOpts.sessionId` (when set by the
 	// client); fall back to the derived key so credential-stickiness lines

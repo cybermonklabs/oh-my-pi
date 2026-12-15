@@ -366,11 +366,10 @@ async function generateTitleOnlineWithModels(
 
 	// Walk the models in order. A model with a usable later model fast-fails its
 	// rate limit and the walk moves on; the last usable model keeps its provider
-	// retries. Credentials resolve once per model, cached here.
-	const resolvedKeys = new Map<number, string | undefined>();
-	const keyFor = async (index: number): Promise<string | undefined> => {
-		if (resolvedKeys.has(index)) return resolvedKeys.get(index);
-		const model = models[index];
+	// retries. The look-ahead only decides that: each model's own attempt reads
+	// its key again, so a key that became available after the look-ahead (or one
+	// that was revoked since) is judged as it is when the request is sent.
+	const resolveKey = async (model: Model): Promise<string | undefined> => {
 		try {
 			if (credentialSourceSessionId && sessionId && credentialSourceSessionId !== sessionId) {
 				const foregroundCredential = registry.authStorage.oauth
@@ -382,7 +381,6 @@ async function generateTitleOnlineWithModels(
 			}
 			const key = await registry.getApiKey(model, sessionId, { signal });
 			signal?.throwIfAborted();
-			resolvedKeys.set(index, key);
 			return key;
 		} catch (error) {
 			signal?.throwIfAborted();
@@ -391,13 +389,14 @@ async function generateTitleOnlineWithModels(
 				id: model.id,
 				error: String(error),
 			});
-			resolvedKeys.set(index, undefined);
 			return undefined;
 		}
 	};
+	// Each attempt judges its later models as they are now: an answer from an
+	// earlier attempt's look-ahead may have changed since.
 	const laterModelUsable = async (from: number): Promise<boolean> => {
 		for (let index = from; index < models.length; index++) {
-			if (await keyFor(index)) return true;
+			if (await resolveKey(models[index])) return true;
 		}
 		return false;
 	};
@@ -426,7 +425,7 @@ async function generateTitleOnlineWithModels(
 		}
 
 		try {
-			const apiKey = await keyFor(step);
+			const apiKey = await resolveKey(model);
 			if (!apiKey) {
 				logger.warn("title-generator: no API key", { ...modelContext, reason: "missing-api-key" });
 				continue;
