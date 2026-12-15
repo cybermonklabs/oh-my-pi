@@ -152,6 +152,24 @@ function deriveSessionId(modelId: string, context: Context, toolsJson = serializ
 	return deterministicUuid(seed);
 }
 
+/**
+ * Session identity a chat request will use for credential selection. This uses
+ * the same wire parsers and derivation as dispatch, so preflight does not
+ * inspect a different credential pool from the actual candidate request.
+ * Non-chat routes have no fast-fail stream option and return undefined.
+ */
+export function gatewayCredentialSessionForRequest(req: Request, body: unknown): string | undefined {
+	const pathname = new URL(req.url).pathname;
+	if (pathname === "/v1/pi/stream") {
+		const parsed = piNative.parseRequest(body, req.headers);
+		return normalizeClientSessionKey(parsed.options.sessionId) ?? deriveSessionId(parsed.modelId, parsed.context);
+	}
+	const format = FORMAT_ROUTES[pathname];
+	if (!format) return undefined;
+	const parsed = format.module.parseRequest(body, req.headers);
+	return normalizeClientSessionKey(parsed.options.promptCacheKey) ?? deriveSessionId(parsed.modelId, parsed.context);
+}
+
 /** `JSON.stringify(context.tools)`, or `undefined` when the request declares none. */
 function serializeTools(context: Context): string | undefined {
 	return context.tools && context.tools.length > 0 ? JSON.stringify(context.tools) : undefined;

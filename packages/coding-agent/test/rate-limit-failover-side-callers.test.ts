@@ -638,6 +638,114 @@ describe("omp auth-gateway stdio's selector candidates", () => {
 		expect(upstream.requests[A]).toBe(1);
 	});
 
+	it("keeps primary retries when an auth:none fallback cannot be served by the gateway", async () => {
+		mockSchedulerWaitWithClock();
+		const upstream = startUpstream();
+		upstream.refuse(A, SHORT_CAP_MS);
+		const root = TempDir.createSync("@pi-rate-limit-auth-none-");
+		cleanups.push(() => root.removeSync());
+		const storage = createInMemoryAuthStorage();
+		cleanups.push(() => storage.close());
+		storage.keys.setRuntime(PROVIDER, "fixture-key");
+		const configPath = root.join("models.json");
+		const spec = (id: string) => ({
+			id,
+			name: id,
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 200_000,
+			maxTokens: 4_096,
+		});
+		await Bun.write(
+			configPath,
+			JSON.stringify({
+				providers: {
+					[PROVIDER]: {
+						api: "anthropic-messages",
+						baseUrl: upstream.origin,
+						apiKey: "fixture-key",
+						models: [spec(A)],
+					},
+					[KEYLESS_PROVIDER]: {
+						api: "anthropic-messages",
+						baseUrl: upstream.origin,
+						auth: "none",
+						models: [spec(B)],
+					},
+				},
+			}),
+		);
+		const registry = new ModelRegistry(storage, configPath, { cacheDbPath: root.join("models.db") });
+		const fallback = registry.find(KEYLESS_PROVIDER, B);
+		expect(fallback).toBeDefined();
+		// Control: the registry says auth:none is usable, but gateway storage has no credential.
+		expect(await registry.getApiKey(fallback!)).toBeTruthy();
+		expect(await storage.keys.getWithCredential(KEYLESS_PROVIDER)).toBeUndefined();
+		const settings = Settings.isolated({
+			...RETRY_SETTINGS,
+			"retry.fallbackChains": { [selector(PROVIDER, A)]: [selector(KEYLESS_PROVIDER, B)] },
+		});
+		const router = createSelectorRouter(storage, settings, registry);
+		cleanups.push(() => router.close());
+		const response = await router.route(
+			new Request("http://stdio/v1/messages", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					model: selector(PROVIDER, A),
+					max_tokens: 64,
+					stream: false,
+					messages: [{ role: "user", content: "Say hi" }],
+				}),
+			}),
+		);
+		expect(response.status).toBe(200);
+		expect(await response.text()).toContain(`served by ${A}`);
+		expect(upstream.requests[A]).toBeGreaterThan(1);
+		expect(upstream.requests[B] ?? 0).toBe(0);
+	});
+
+	it.each(["/v1/messages", "/v1/pi/stream"])(
+		"uses the dispatch credential session for fallback preflight on %s",
+		async path => {
+			mockSchedulerWaitWithClock();
+			const upstream = startUpstream();
+			upstream.refuse(A);
+			const registry = createRegistry(upstream, [A, B]);
+			const seen: Array<string | undefined> = [];
+			const getKey = registry.authStorage.keys.getWithCredential.bind(registry.authStorage.keys);
+			vi.spyOn(registry.authStorage.keys, "getWithCredential").mockImplementation(
+				async (provider, sessionId, options) => {
+					if (provider === PROVIDER && options?.modelId === B) seen.push(sessionId);
+					return getKey(provider, sessionId, options);
+				},
+			);
+			const settings = Settings.isolated({
+				"retry.fallbackChains": { [selector(PROVIDER, A)]: [selector(PROVIDER, B)] },
+			});
+			const router = createSelectorRouter(registry.authStorage, settings, registry.modelRegistry);
+			cleanups.push(() => router.close());
+			const payload =
+				path === "/v1/pi/stream"
+					? { context: { systemPrompt: [], messages: [{ role: "user", content: "Say hi" }] } }
+					: { max_tokens: 64, messages: [{ role: "user", content: "Say hi" }] };
+			const response = await router.route(
+				new Request(`http://stdio${path}`, {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({ ...payload, model: selector(PROVIDER, A), stream: false }),
+				}),
+			);
+			expect(response.status).toBe(200);
+			expect(await response.text()).toContain(`served by ${B}`);
+			// Control: preflight and actual dispatch both performed a lookup.
+			expect(seen.length).toBeGreaterThanOrEqual(2);
+			expect(seen[0]).toBeTruthy();
+			expect(new Set(seen).size).toBe(1);
+		},
+	);
+
 	it("keeps the provider's retries with no other candidate", async () => {
 		const { upstream, status, text } = await ask([A], [], false, SHORT_CAP_MS);
 

@@ -156,6 +156,22 @@ export async function resolveGatewayApiKey(
 }
 
 /**
+ * Test the same credential decision as a gateway dispatch, without sending
+ * the model request. `sessionId` must be the one that dispatch will use.
+ */
+export async function gatewayCanServe(
+	storage: AuthStorage,
+	model: Model<Api>,
+	sessionId: string,
+	signal: AbortSignal,
+): Promise<boolean> {
+	signal.throwIfAborted();
+	const resolved = await resolveGatewayApiKey({ storage }, model, sessionId, signal, "stdio preflight");
+	signal.throwIfAborted();
+	return !("status" in resolved);
+}
+
+/**
  * Hook fired by a pi-ai client when the upstream request fails in a way
  * that's rotatable — today that's HTTP 401 (credential is bad) and
  * usage-limit phrasing matched by {@link isUsageLimitError} (Codex's

@@ -11,7 +11,12 @@
  * ends when stdin does.
  */
 import type { Api, AuthStorage, Model } from "@oh-my-pi/pi-ai";
-import { createAuthGatewayRouter, serveAuthGatewayStdio } from "@oh-my-pi/pi-ai/auth-gateway";
+import {
+	createAuthGatewayRouter,
+	gatewayCanServe,
+	gatewayCredentialSessionForRequest,
+	serveAuthGatewayStdio,
+} from "@oh-my-pi/pi-ai/auth-gateway";
 import { supportsRateLimitRetryControl } from "@oh-my-pi/pi-ai/utils/rate-limit-retry";
 import { getProjectDir, isRecord, logger, postmortem, VERSION } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../config/model-registry";
@@ -61,7 +66,7 @@ export function selectorCandidates(
 export function createSelectorRouter(
 	storage: AuthStorage,
 	settings: Settings,
-	registry: Pick<ModelRegistry, "getAll" | "getAvailable" | "getApiKey">,
+	registry: Pick<ModelRegistry, "getAll" | "getAvailable">,
 ): { route(req: Request): Promise<Response>; close(): void } {
 	// Candidates are routed by their exact `provider/id[@upstream]`, so the
 	// router only ever resolves a model this process picked for the request.
@@ -105,21 +110,25 @@ export function createSelectorRouter(
 			});
 			return router.route(attempt, STDIO_PEER, undefined, takeRateLimit ? { retryRateLimits: false } : undefined);
 		};
-		// Credentials resolve once per candidate, cached: a candidate needs its key
-		// to serve, and the candidate before it needs the same answer to decide
-		// whether a rate limit here can be handed on. `hasConfiguredAuth` cannot
-		// stand in — it cannot tell a failing key command from a working one, so
-		// the no-usable-next case would wrongly disable the last candidate's retries.
-		const resolvedKeys = new Map<number, string | undefined>();
-		const keyFor = async (index: number): Promise<string | undefined> => {
+		// A fallback is eligible only if the gateway itself can resolve its
+		// credential under the exact session it will use for dispatch. The
+		// registry's auth:none sentinel alone does not establish that.
+		const resolvedKeys = new Map<number, boolean>();
+		const keyFor = async (index: number): Promise<boolean> => {
 			if (!resolvedKeys.has(index)) {
 				try {
-					resolvedKeys.set(index, await registry.getApiKey(candidates[index], undefined, { signal: req.signal }));
-				} catch {
-					resolvedKeys.set(index, undefined);
+					const candidate = candidates[index];
+					const candidateBody = { ...body, model: formatModelStringWithRouting(candidate) };
+					const sessionId = gatewayCredentialSessionForRequest(req, candidateBody);
+					const usable =
+						sessionId !== undefined && (await gatewayCanServe(storage, candidate, sessionId, req.signal));
+					resolvedKeys.set(index, usable);
+				} catch (error) {
+					req.signal.throwIfAborted();
+					resolvedKeys.set(index, false);
 				}
 			}
-			return resolvedKeys.get(index);
+			return resolvedKeys.get(index) ?? false;
 		};
 		const laterCandidateUsable = async (from: number): Promise<boolean> => {
 			for (let next = from; next < candidates.length; next++) {
