@@ -71,8 +71,12 @@ impl Tty {
 	/// The editing terminal: job control's SHTTY; `None` without one (not
 	/// interactive on a terminal: no line editor).
 	pub fn open(k: &Kernel) -> Option<Self> {
-		let file = jobctl::shtty_file(k)?;
-		Some(Self {
+		jobctl::shtty_file(k).map(Self::on)
+	}
+
+	/// The editing terminal on `file`, in no mode of the editor's yet.
+	pub(super) fn on(file: FdRef) -> Self {
+		Self {
 			file,
 			out: Vec::new(),
 			unsettled: crate::bash::Unsettled::default(),
@@ -81,7 +85,7 @@ impl Tty {
 			fetch: false,
 			size: (80, 24),
 			caps: None,
-		})
+		}
 	}
 
 	/// zsh `zsetterm`: the shell's normal modes, sanitized (canonical
