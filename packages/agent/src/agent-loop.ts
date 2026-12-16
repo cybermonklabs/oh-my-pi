@@ -705,7 +705,7 @@ export function agentLoop(
 	signal?: AbortSignal,
 	streamFn?: StreamFn,
 ): EventStream<AgentEvent, AgentMessage[]> {
-	const stream = createAgentStream();
+	const { stream, config: runConfig } = openLoopRun(config);
 
 	(async () => {
 		try {
@@ -720,7 +720,7 @@ export function agentLoop(
 
 			stream.push({ type: "agent_start" });
 
-			await runLoop(currentContext, newMessages, config, signal, stream, streamFn, prompts);
+			await runLoop(currentContext, newMessages, runConfig, signal, stream, streamFn, prompts);
 		} catch (err) {
 			stream.fail(err);
 		}
@@ -777,7 +777,7 @@ export function agentLoopContinue(
 		throw new Error("Cannot continue from message role: assistant");
 	}
 
-	const stream = createAgentStream();
+	const { stream, config: runConfig } = openLoopRun(config);
 
 	(async () => {
 		try {
@@ -796,7 +796,7 @@ export function agentLoopContinue(
 					: { type: "agent_start" },
 			);
 
-			await runLoop(currentContext, newMessages, config, signal, stream, streamFn);
+			await runLoop(currentContext, newMessages, runConfig, signal, stream, streamFn);
 		} catch (err) {
 			stream.fail(err);
 		}
@@ -1163,40 +1163,61 @@ type LoopCallback = (this: unknown, ...args: unknown[]) => unknown;
 /**
  * The loop's view of its config: every function the config holds, whatever its name and wherever it is set (an own
  * field, an inherited method, one the owner sets or replaces while the loop runs), is read through this view as a
- * wrapper that runs it inside the config's current {@link AgentLoopConfig.turnScope}, read when it is called, with
- * the receiver its caller used (the config itself for a call through the view). So every per-turn callback (context
- * sync and transforms, the before-model-call hooks, the tool hooks, the turn-end hook, the queue polls, any added
- * later) runs in the context of the turn that invoked it, as the turn's model sends and tool executions do. Other
- * fields and `turnScope` itself read through unchanged, and writes go to the config. The caller's object is never
- * changed: its functions stay the same values, and a frozen config works.
+ * proxy of that function. Calling it runs the function inside the config's current
+ * {@link AgentLoopConfig.turnScope}, read when it is called (with the config as its receiver, so a `turnScope` that
+ * is a method works), and with the receiver its caller used (the config itself for a call through the view). So
+ * every per-turn callback (context sync and transforms, the before-model-call hooks, the tool hooks, the turn-end
+ * hook, the queue polls, any added later) runs in the context of the turn that invoked it, as the turn's model sends
+ * and tool executions do. Anything else read on the function (a dispatch hold's `isClosed`, its `name`, a custom
+ * field) is the function's own, live. `turnScope` itself is read as a proxy that calls it with the config as its
+ * receiver. Other fields read through unchanged, and writes go to the config. The caller's object is never changed
+ * by the loop: its functions stay the same values, and a frozen config works.
  */
 export function bindTurnScope(config: AgentLoopConfig): AgentLoopConfig {
-	// One wrapper per function, so repeated reads of one callback return one value.
-	const wrappers = new WeakMap<LoopCallback, LoopCallback>();
+	// One proxy per function and role, so repeated reads of one callback return one value.
+	const callbacks = new WeakMap<LoopCallback, LoopCallback>();
+	const turnScopes = new WeakMap<LoopCallback, LoopCallback>();
+	// A call through the view is a call on the config; any other receiver the caller chose is kept.
+	const receiverOf = (thisArg: unknown): unknown => (thisArg === view ? config : thisArg);
 	const read = (key: PropertyKey): unknown => {
 		const value: unknown = Reflect.get(config, key);
-		if (typeof value !== "function" || key === "turnScope") return value;
-		const callback = value as LoopCallback;
-		let wrapper = wrappers.get(callback);
-		if (!wrapper) {
-			wrapper = function (this: unknown, ...args: unknown[]): unknown {
-				const receiver = this === view ? config : this;
-				const turnScope = config.turnScope;
-				return turnScope
-					? turnScope(() => Reflect.apply(callback, receiver, args))
-					: Reflect.apply(callback, receiver, args);
-			};
-			wrappers.set(callback, wrapper);
+		if (typeof value !== "function") return value;
+		const fn = value as LoopCallback;
+		if (key === "turnScope") {
+			let proxy = turnScopes.get(fn);
+			if (!proxy) {
+				// The loop also calls `turnScope` detached; it is the config's, so it runs with the config.
+				proxy = new Proxy(fn, {
+					apply: (target, thisArg, args) => Reflect.apply(target, receiverOf(thisArg) ?? config, args),
+				});
+				turnScopes.set(fn, proxy);
+			}
+			return proxy;
 		}
-		return wrapper;
+		let proxy = callbacks.get(fn);
+		if (!proxy) {
+			proxy = new Proxy(fn, {
+				apply: (target, thisArg, args) => {
+					const run = () => Reflect.apply(target, receiverOf(thisArg), args);
+					const turnScope: unknown = Reflect.get(config, "turnScope");
+					return typeof turnScope === "function" ? Reflect.apply(turnScope, config, [run]) : run();
+				},
+			});
+			callbacks.set(fn, proxy);
+		}
+		return proxy;
 	};
 	// The proxy's own target is an empty object, so a frozen config's fixed properties bind none of its answers.
+	// Every trap answers from the config and keeps the proxy invariants: the view reports each property configurable
+	// (its target holds none), so it refuses a non-configurable definition and becoming non-extensible before
+	// touching the config.
 	const view: AgentLoopConfig = new Proxy(Object.create(null) as AgentLoopConfig, {
 		get: (_target, key) => read(key),
 		set: (_target, key, value) => Reflect.set(config, key, value),
 		has: (_target, key) => Reflect.has(config, key),
 		deleteProperty: (_target, key) => Reflect.deleteProperty(config, key),
-		defineProperty: (_target, key, descriptor) => Reflect.defineProperty(config, key, descriptor),
+		defineProperty: (_target, key, descriptor) =>
+			descriptor.configurable === false ? false : Reflect.defineProperty(config, key, descriptor),
 		ownKeys: () => Reflect.ownKeys(config),
 		getOwnPropertyDescriptor: (_target, key) => {
 			const descriptor = Reflect.getOwnPropertyDescriptor(config, key);
@@ -1206,59 +1227,85 @@ export function bindTurnScope(config: AgentLoopConfig): AgentLoopConfig {
 				: { ...descriptor, configurable: true };
 		},
 		getPrototypeOf: () => Reflect.getPrototypeOf(config),
+		setPrototypeOf: (_target, prototype) => Reflect.setPrototypeOf(config, prototype),
+		preventExtensions: () => false,
 	});
 	return view;
 }
 
-/** Runs a function in the async context an event of the loop was emitted in ({@link eventTurnContext}). */
+/** Runs a function in the async context an event of the loop is delivered in ({@link eventTurnContext}). */
 export type TurnContextRunner = <R>(fn: () => R) => R;
 
-/** The turn context each event the loop emitted was emitted in, when the config has a `turnScope`. */
+/** The turn context each event the loop emitted is delivered in, when the config has a `turnScope`. */
 const eventTurnContexts = new WeakMap<AgentEvent, TurnContextRunner>();
 
+/** Each run's base context: the one its entry point was called in, keyed by the run's view ({@link openLoopRun}). */
+const runBaseContexts = new WeakMap<AgentLoopConfig, TurnContextRunner>();
+
 /**
- * The async context `event` was emitted in, captured when the loop emitted it: the turn's context
- * ({@link AgentLoopConfig.turnScope}, read at that moment) for an event of the loop itself, and the tool's own
- * context for a tool's update. A consumer delivers the event there, so a listener runs in the turn that emitted
- * the event even when the owner has moved on to the next turn by the time it is delivered (an owner's turn-end hook
- * runs as soon as `turn_end` is emitted, before any consumer sees it). Undefined for an event the loop did not
- * emit, or one of a loop whose config has no `turnScope`.
+ * The context a turn's work is delivered in, read now: the run's base context (the one its entry point was called
+ * in, outside any chat or tool span and any tool execution) with only the config's current `turnScope` applied
+ * inside it. Nothing of the place it is read from comes with it. Undefined without a `turnScope`.
+ */
+function captureTurnContext(config: AgentLoopConfig): TurnContextRunner | undefined {
+	const turnScope = config.turnScope;
+	if (!turnScope) return undefined;
+	const capture = () => turnScope(() => AsyncLocalStorage.snapshot());
+	const base = runBaseContexts.get(config);
+	return base ? base(capture) : capture();
+}
+
+/**
+ * The async context `event` is delivered in, captured when the loop emitted it: the run's base context with the
+ * turn's scope ({@link AgentLoopConfig.turnScope}) applied inside it, read at that moment for an event of the loop
+ * itself, and when the tool started for a tool's update. Nothing of the place it was pushed from comes with it (a
+ * chat or tool span, the tool's own execution), so a listener runs as the Agent's consumer, in the turn that
+ * emitted the event, even when the owner has moved on to the next turn by the time it is delivered (an owner's
+ * turn-end hook runs as soon as `turn_end` is emitted, before any consumer sees it). Undefined for an event the
+ * loop did not emit, or one of a loop whose config has no `turnScope`.
  */
 export function eventTurnContext(event: AgentEvent): TurnContextRunner | undefined {
 	return eventTurnContexts.get(event);
 }
 
-/** Records, for each event pushed to `stream`, the turn context it was pushed in, read from `config` at push time. */
-function recordEventTurnContexts(stream: EventStream<AgentEvent, AgentMessage[]>, config: AgentLoopConfig): void {
+/**
+ * Opens one run of the loop: its event stream and its turn-scoped view of `config` ({@link bindTurnScope}), with
+ * the run's base context (the one this is called in) and the stream recording, for each event pushed, the context
+ * it is delivered in, read at push time ({@link eventTurnContext}). Both entry points open the run before they push
+ * anything, `agent_start` included.
+ */
+function openLoopRun(config: AgentLoopConfig): {
+	stream: EventStream<AgentEvent, AgentMessage[]>;
+	config: AgentLoopConfig;
+} {
+	const stream = createAgentStream();
+	const view = bindTurnScope(config);
+	runBaseContexts.set(view, AsyncLocalStorage.snapshot());
 	const push = stream.push.bind(stream);
 	stream.push = event => {
-		const turnScope = config.turnScope;
-		if (turnScope && !eventTurnContexts.has(event)) {
-			eventTurnContexts.set(
-				event,
-				turnScope(() => AsyncLocalStorage.snapshot()),
-			);
+		if (!eventTurnContexts.has(event)) {
+			const context = captureTurnContext(view);
+			if (context) eventTurnContexts.set(event, context);
 		}
 		push(event);
 	};
+	return { stream, config: view };
 }
 
 /**
- * Main loop logic shared by agentLoop and agentLoopContinue. The loop reads `config` through its turn-scoped view
- * ({@link bindTurnScope}) for the whole run, and each event it emits carries the turn context it was emitted in
- * ({@link eventTurnContext}).
+ * Main loop logic shared by agentLoop and agentLoopContinue. `config` is the run's turn-scoped view
+ * ({@link openLoopRun}), read for the whole run, and each event the loop emits carries the turn context it was
+ * emitted in ({@link eventTurnContext}).
  */
 async function runLoop(
 	currentContext: AgentContext,
 	newMessages: AgentMessage[],
-	unboundConfig: AgentLoopConfig,
+	config: AgentLoopConfig,
 	signal: AbortSignal | undefined,
 	stream: EventStream<AgentEvent, AgentMessage[]>,
 	streamFn?: StreamFn,
 	initialMessages: AgentMessage[] = [],
 ): Promise<void> {
-	const config = bindTurnScope(unboundConfig);
-	recordEventTurnContexts(stream, config);
 	const telemetry = resolveTelemetry(config.telemetry, config.sessionId);
 	const invokeAgentSpan = startInvokeAgentSpan(telemetry, config.model);
 	const stepCounter = { count: 0 };
@@ -3658,14 +3705,20 @@ async function streamAssistantResponse(
 									const toolCall = event.partial.content[event.contentIndex];
 									if (toolCall?.type === "toolCall") {
 										const tool = context.tools?.find(candidate => candidate.name === toolCall.name);
+										// A stream session's callbacks are this turn's speculative work: they run in
+										// the context of the turn whose request opened the coordinator.
 										try {
-											const session = await tool?.speculation?.stream?.open({
-												coordinator: speculationCoordinator,
-												parentToolCallId: toolCall.id,
-											});
+											const session = await speculationCoordinator.runInRequestContext(() =>
+												tool?.speculation?.stream?.open({
+													coordinator: speculationCoordinator,
+													parentToolCallId: toolCall.id,
+												}),
+											);
 											if (session) {
 												if (!speculationCoordinator.registerStreamSession(toolCall.id, session)) {
-													await session.discard("stream speculation coordinator rejected session");
+													await speculationCoordinator.runInRequestContext(() =>
+														session.discard("stream speculation coordinator rejected session"),
+													);
 												}
 											}
 										} catch {
@@ -3680,9 +3733,10 @@ async function streamAssistantResponse(
 									const toolCall = event.partial.content[event.contentIndex];
 									if (toolCall?.type === "toolCall") {
 										try {
-											await speculationCoordinator
-												?.streamSession(toolCall.id)
-												?.update(toolCall, getStreamingPartialJson(toolCall));
+											const session = speculationCoordinator?.streamSession(toolCall.id);
+											await speculationCoordinator?.runInRequestContext(() =>
+												session?.update(toolCall, getStreamingPartialJson(toolCall)),
+											);
 										} catch {
 											await speculationCoordinator?.discardStreamSession(
 												toolCall.id,
@@ -3695,13 +3749,15 @@ async function streamAssistantResponse(
 									completedToolCallIds.add(event.toolCall.id);
 									const session = speculationCoordinator?.streamSession(event.toolCall.id);
 									try {
-										await session?.finalize({
-											toolCall: event.toolCall,
-											args:
-												event.toolCall.arguments && typeof event.toolCall.arguments === "object"
-													? (event.toolCall.arguments as Record<string, unknown>)
-													: {},
-										});
+										await speculationCoordinator?.runInRequestContext(() =>
+											session?.finalize({
+												toolCall: event.toolCall,
+												args:
+													event.toolCall.arguments && typeof event.toolCall.arguments === "object"
+														? (event.toolCall.arguments as Record<string, unknown>)
+														: {},
+											}),
+										);
 									} catch {
 										await speculationCoordinator?.discardStreamSession(
 											event.toolCall.id,
@@ -4872,6 +4928,11 @@ async function executeToolCalls(
 						if (abortBeforeToolExecution()) return;
 						executionStarted = true;
 						deadline?.start();
+						// Every update the tool sends is delivered in the context captured once as it starts: the
+						// run's base context with the turn's scope, not the tool's own execution, so a listener is
+						// never part of the tool call. It belongs to the turn that started the tool, whoever calls
+						// `onUpdate` and whenever, also once that turn, or the whole run, is over.
+						const startedIn = captureTurnContext(config);
 						// Bind this execution to the async context: work it starts (a dialog
 						// it raises) is attributable to this call, under this agent, while
 						// this run of it lasts. A loop with no owner binds nothing: there is
@@ -4891,9 +4952,7 @@ async function executeToolCalls(
 										args: executionArgs,
 										partialResult: coerceToolResult(partialResult).result,
 									};
-									// An update belongs to the turn that started the tool, also one that arrives once
-									// that turn, or the whole run, is over: it carries the tool's own context.
-									if (config.turnScope) eventTurnContexts.set(event, AsyncLocalStorage.snapshot());
+									if (startedIn) eventTurnContexts.set(event, startedIn);
 									if (stream.done) config.onDetachedToolUpdate?.(event);
 									else stream.push(event);
 								},

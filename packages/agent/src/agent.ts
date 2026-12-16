@@ -1107,9 +1107,10 @@ export class Agent {
 
 	/**
 	 * Wraps everything a turn of this agent's runs does ({@link AgentLoopConfig.turnScope}): each model send, each
-	 * tool execution and every loop callback, read when each starts, and each event, delivered in the context the
-	 * loop emitted it in (`turn_end` in the turn that ended, though the owner's turn-end hook has moved on by then;
-	 * `agent_end` in the context current when the run ended; a tool's update after the run in its tool's turn). An
+	 * tool execution and every loop callback, read when each starts, and each event, delivered in the run's context
+	 * with only the turn's scope the loop read when it emitted the event (`turn_end` in the turn that ended, though
+	 * the owner's turn-end hook has moved on by then; `agent_end` in the context current when the run ended; a tool's
+	 * update in the turn that started the tool), never inside the tool's execution or a span it was pushed from. An
 	 * owner that keeps one async context per turn gives each turn's work that turn's, also when several turns run in
 	 * one run. Unset, they run in the run's context.
 	 */
@@ -3776,10 +3777,11 @@ export class Agent {
 	}
 
 	/**
-	 * Delivers `e` to the listeners. An event the loop emitted is delivered in the turn context it was emitted in
-	 * (`agent-loop.ts eventTurnContext`), whatever turn the owner is in by now: a listener that calls a model is
-	 * part of the turn that emitted the event (its `turn_end` included, after which the owner has already moved on),
-	 * and a tool's update after the run is part of the tool's turn. Any other event (this agent's own error path,
+	 * Delivers `e` to the listeners. An event the loop emitted is delivered in the context the loop recorded for it
+	 * (`agent-loop.ts eventTurnContext`: the run's base context with the turn's scope it read then), whatever turn the
+	 * owner is in by now and never inside a tool's execution: a listener that calls a model is part of the turn that
+	 * emitted the event (its `turn_end` included, after which the owner has already moved on), and a tool's update
+	 * after the run is part of the tool's turn. Any other event (this agent's own error path,
 	 * one an outside caller emits) is delivered in the owner's current turn context ({@link turnScope}).
 	 */
 	#emit(e: AgentEvent, emittedIn = eventTurnContext(e)) {

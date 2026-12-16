@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as path from "node:path";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { validateAgentToolArguments } from "./tool-arguments";
@@ -246,10 +247,26 @@ export class SpeculativeOperationCoordinator {
 		return this.#running > 0;
 	}
 
+	/**
+	 * Runs `fn` in the context of the turn whose request opened this coordinator, captured when it opened
+	 * (`AgentLoopConfig.turnScope`): every candidate it admits was requested by that response, so the tool's
+	 * speculative work and every tool and host callback for it run in that turn's context, wherever they are started
+	 * from. Without a `turnScope`, `fn` runs in its caller's context.
+	 */
+	readonly #inRequest: <T>(fn: () => T) => T;
+
 	constructor(
 		readonly config: SpeculativeToolExecutionConfig,
 		readonly environment?: CoordinatorEnvironment,
-	) {}
+	) {
+		const turnScope = environment?.loopConfig.turnScope;
+		this.#inRequest = turnScope ? turnScope(() => AsyncLocalStorage.snapshot()) : fn => fn();
+	}
+
+	/** Runs `fn` (a stream session's callback, say) in the requesting turn's context ({@link #inRequest}). */
+	runInRequestContext<T>(fn: () => T): T {
+		return this.#inRequest(fn);
+	}
 
 	get maxInFlight(): number {
 		const configured = this.config.maxInFlight;
@@ -284,7 +301,7 @@ export class SpeculativeOperationCoordinator {
 		if (!session) return;
 		this.#streamSessions.delete(toolCallId);
 		try {
-			await session.discard(reason);
+			await this.#inRequest(() => session.discard(reason));
 		} catch {
 			// Stream-session cleanup cannot alter ordinary dispatch.
 		}
@@ -403,12 +420,12 @@ export class SpeculativeOperationCoordinator {
 		candidate.rejectOutcome(new Error(reason));
 		const context = this.#createContext(candidate);
 		try {
-			await candidate.policy.discard?.({ ...context, reason });
+			await this.#inRequest(() => candidate.policy.discard?.({ ...context, reason }));
 		} catch {
 			// A policy discard hook cannot change the architectural call.
 		}
 		try {
-			await this.config.host?.discard?.({ ...context, reason });
+			await this.#inRequest(() => this.config.host?.discard?.({ ...context, reason }));
 		} catch {
 			// A host discard hook cannot change the architectural call.
 		}
@@ -431,7 +448,7 @@ export class SpeculativeOperationCoordinator {
 		await Promise.all([
 			...[...this.#streamSessions.values()].map(async session => {
 				try {
-					await session.discard(reason);
+					await this.#inRequest(() => session.discard(reason));
 				} catch {
 					// Stream-session cleanup cannot alter ordinary dispatch.
 				}
@@ -533,7 +550,7 @@ export class SpeculativeOperationCoordinator {
 		const authorize = this.config.host?.authorizeLaunch;
 		if (!authorize) return { allowed: false, reason: "host does not authorize speculative launches" };
 		try {
-			return await authorize.call(this.config.host, context);
+			return await this.#inRequest(() => authorize.call(this.config.host, context));
 		} catch {
 			return { allowed: false, reason: "host launch authorization failed" };
 		}
@@ -620,7 +637,7 @@ export class SpeculativeOperationCoordinator {
 	): Promise<SpeculativeRawOutcome | undefined> {
 		const candidate = this.#candidates.get(toolCall.id);
 		if (candidate?.source !== "direct") return undefined;
-		return this.#commitCandidate(candidate, tool, toolCall, args);
+		return this.#inRequest(() => this.#commitCandidate(candidate, tool, toolCall, args));
 	}
 
 	admitFinalized(
@@ -629,33 +646,42 @@ export class SpeculativeOperationCoordinator {
 		loopConfig: AgentLoopConfig,
 		signal: AbortSignal | undefined,
 	): void {
-		this.#admission = this.#admission.then(async () => {
-			if (this.#directBarrier) {
-				this.ineligible(toolCall, "preceding speculation barrier");
-				return;
-			}
-			const tool = context.tools?.find(value => value.name === toolCall.name);
-			if (!tool) {
-				this.#directBarrier = true;
-				this.ineligible(toolCall, "tool is not speculation-safe");
-				return;
-			}
-			const candidate = await this.#prepareCandidate(
-				{
-					candidateId: toolCall.id,
-					dependencies: emptyDependencies,
-					toolCall,
-					tool,
-					source: "direct",
-				},
-				{ context, loopConfig, signal },
-			);
-			if (!candidate) {
-				this.#directBarrier = true;
-				return;
-			}
-			this.#insertCandidate(candidate);
-		});
+		this.#admission = this.#admission.then(() =>
+			this.#inRequest(() => this.#admitFinalizedInRequest(context, toolCall, loopConfig, signal)),
+		);
+	}
+
+	async #admitFinalizedInRequest(
+		context: AgentContext,
+		toolCall: AgentToolCall,
+		loopConfig: AgentLoopConfig,
+		signal: AbortSignal | undefined,
+	): Promise<void> {
+		if (this.#directBarrier) {
+			this.ineligible(toolCall, "preceding speculation barrier");
+			return;
+		}
+		const tool = context.tools?.find(value => value.name === toolCall.name);
+		if (!tool) {
+			this.#directBarrier = true;
+			this.ineligible(toolCall, "tool is not speculation-safe");
+			return;
+		}
+		const candidate = await this.#prepareCandidate(
+			{
+				candidateId: toolCall.id,
+				dependencies: emptyDependencies,
+				toolCall,
+				tool,
+				source: "direct",
+			},
+			{ context, loopConfig, signal },
+		);
+		if (!candidate) {
+			this.#directBarrier = true;
+			return;
+		}
+		this.#insertCandidate(candidate);
 	}
 
 	async admit(definition: SpeculativeChildDefinition): Promise<SpeculativeChildHandle | undefined> {
@@ -670,20 +696,26 @@ export class SpeculativeOperationCoordinator {
 			return undefined;
 		}
 		let handle: SpeculativeChildHandle | undefined;
-		this.#admission = this.#admission.then(async () => {
-			const candidate = await this.#prepareCandidate(definition, environment);
-			if (!candidate) return;
-			this.#insertCandidate(candidate);
-			handle = {
-				candidateId: candidate.candidateId,
-				fingerprint: candidate.fingerprint,
-				effect: candidate.effect,
-				outcome: candidate.outcome,
-				commit: async actualArgs =>
-					(await this.#commitCandidate(candidate, candidate.tool, candidate.toolCall, actualArgs))?.result,
-				discard: reason => this.#discardCandidate(candidate, "discarded", reason),
-			};
-		});
+		this.#admission = this.#admission.then(() =>
+			this.#inRequest(async () => {
+				const candidate = await this.#prepareCandidate(definition, environment);
+				if (!candidate) return;
+				this.#insertCandidate(candidate);
+				handle = {
+					candidateId: candidate.candidateId,
+					fingerprint: candidate.fingerprint,
+					effect: candidate.effect,
+					outcome: candidate.outcome,
+					commit: async actualArgs =>
+						(
+							await this.#inRequest(() =>
+								this.#commitCandidate(candidate, candidate.tool, candidate.toolCall, actualArgs),
+							)
+						)?.result,
+					discard: reason => this.#inRequest(() => this.#discardCandidate(candidate, "discarded", reason)),
+				};
+			}),
+		);
 		await this.#admission;
 		return handle;
 	}
@@ -912,7 +944,7 @@ export class SpeculativeOperationCoordinator {
 			args: candidate.executionArgs,
 			effect: candidate.effect,
 		};
-		void (async () => {
+		void this.#inRequest(async () => {
 			try {
 				// Content evidence is captured here — immediately before execution —
 				// rather than at admission: for hook-deferred candidates this runs
@@ -963,6 +995,6 @@ export class SpeculativeOperationCoordinator {
 				this.#drain();
 				if (this.#running === 0) this.onIdle?.();
 			}
-		})();
+		});
 	}
 }
