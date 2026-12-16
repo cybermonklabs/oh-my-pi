@@ -2825,15 +2825,16 @@ export class ModelRegistry {
 				let managerOptions = descriptor.createModelManagerOptions(preparedConfig);
 				const fetchVendorModels = managerOptions.fetchDynamicModels;
 				// A built-in generated provider redirected away from its own catalog
-				// endpoint (a vendor pointed at a proxy) filters its discovered roster
-				// to the families it owns and caches under an endpoint-scoped id, so a
-				// proxy's aggregate list cannot pollute the vendor namespace. Only a
-				// manager that sets no cacheProviderId of its own is rescoped here:
-				// a provider that pins its own namespace (an aggregator, a local
-				// server) keeps its full roster and its own cache id.
+				// endpoint (a vendor pointed at a proxy) caches under the endpoint-scoped
+				// id the startup read names (`#resolveStartupModelCacheProviderId`),
+				// whether its rows come from a dynamic fetch or only from the shared
+				// catalog, and filters its discovered roster to the families it owns, so
+				// a proxy's aggregate list cannot pollute the vendor namespace. Only a
+				// manager that sets no cacheProviderId of its own is rescoped here: a
+				// provider that pins its own namespace (an aggregator, a local server)
+				// keeps its full roster and its own cache id.
 				const isRedirectedBuiltIn =
 					providerBaseUrl !== undefined &&
-					fetchVendorModels !== undefined &&
 					managerOptions.cacheProviderId === undefined &&
 					isGeneratedProvider(descriptor.providerId) &&
 					!isProviderCatalogEndpointUrl(descriptor.providerId, providerBaseUrl);
@@ -2841,10 +2842,12 @@ export class ModelRegistry {
 					managerOptions = {
 						...managerOptions,
 						cacheProviderId: resolveModelCacheProviderId(descriptor.providerId, { baseUrl: providerBaseUrl }),
-						fetchDynamicModels: async () => {
-							const models = await fetchVendorModels();
-							return models && models.filter(model => providerOwnsModelId(descriptor.providerId, model.id));
-						},
+						...(fetchVendorModels && {
+							fetchDynamicModels: async () => {
+								const models = await fetchVendorModels();
+								return models && models.filter(model => providerOwnsModelId(descriptor.providerId, model.id));
+							},
+						}),
 					};
 				}
 				const modelsDev = managerOptions.modelsDev

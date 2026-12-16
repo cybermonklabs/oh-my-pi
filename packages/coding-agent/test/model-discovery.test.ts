@@ -12,7 +12,7 @@ import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-comple
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { readModelCache, writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { fingerprintStaticModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import {
@@ -900,6 +900,30 @@ describe("ModelRegistry runtime discovery", () => {
 		// The bare-id cache holds the foreign row, but startup must not read it
 		// because the entry's cache namespace is endpoint-scoped.
 		expect(registry.find("anthropic", "openai/gpt-6-astra")).toBeUndefined();
+	});
+
+	test("a redirected built-in without a model list caches where the startup read looks", async () => {
+		// Z.AI's manager has no model list of its own; its discovery reads only the shared
+		// catalog. Redirected, it must write the endpoint-scoped namespace a restart reads,
+		// not the vendor's.
+		const gateway = "https://gateway.example/v1";
+		expect(resolveModelCacheProviderId("zai", { baseUrl: gateway })).not.toBe("zai");
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({ zai: { baseUrl: gateway, ...credentials } });
+		const fetch: FetchImpl = async input => {
+			const url = new URL(String(input));
+			if (url.host === "catalog.stencil.so") return Response.json({});
+			throw new Error(`Unexpected discovery host: ${url.host}`);
+		};
+
+		await new ModelRegistry(authStorage, modelsJsonPath, { fetch }).refreshProvider("zai", "online");
+		// The vendor's namespace stays as it was.
+		expect(readModelCache("zai", 24 * 60 * 60 * 1000, Date.now, cacheDbPath)).toBeFalsy();
+
+		// A restart reads the rows discovery wrote.
+		const restarted = new ModelRegistry(authStorage, modelsJsonPath, { fetch });
+		restarted.getAll();
+		expect(restarted.getProviderDiscoveryState("zai")?.models.length).toBeGreaterThan(0);
 	});
 
 	test("a redirected provider that pins its own cache id keeps its full roster", async () => {
