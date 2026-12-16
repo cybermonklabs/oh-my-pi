@@ -2183,9 +2183,6 @@ fn an_interactive_jobs_l_shows_each_process_of_a_job_as_it_is() -> io::Result<()
 /// a bash 5.3 or later ([`real_bash_golden`]). The `^Z` is typed once the
 /// job runs in the terminal's foreground group, so it stops the job only if
 /// `fg` gave the job the terminal ([`pty_support::Pty::wait_job_running`]).
-/// Where that group cannot be read (gVisor answers `TIOCGPGRP` on the
-/// master with `ENOTTY`), the test sends the `TSTP` to the job's group
-/// itself ([`pty_support::Pty::signal_job`]), which does not check that.
 #[test]
 fn an_interactive_bg_runs_each_process_of_a_stopped_job_again() -> io::Result<()> {
 	let want = format!("[1]+ PID {:<27}/bin/sleep 30\n     PID {:<25}| read x &\n", "Running", "");
@@ -2207,11 +2204,8 @@ fn an_interactive_bg_runs_each_process_of_a_stopped_job_again() -> io::Result<()
 		shell.wait_screen(TIMEOUT, |s| prompts(s.contents().as_str()) == 2)?;
 		shell.write("fg\r")?;
 		shell.wait_screen(TIMEOUT, |s| s.contents().ends_with("/bin/sleep 30 | read x"))?;
-		if shell.wait_job_running(&["sleep"], TIMEOUT)? {
-			shell.write("\x1a")?;
-		} else {
-			shell.signal_job(&["sleep"], libc::SIGTSTP, TIMEOUT)?;
-		}
+		shell.wait_job_running(&["sleep"], TIMEOUT)?;
+		shell.write("\x1a")?;
 		shell.wait_screen(TIMEOUT, |s| prompts(s.contents().as_str()) == 3)?;
 		shell.write("bg\r")?;
 		shell.wait_screen(TIMEOUT, |s| prompts(s.contents().as_str()) == 4)?;
@@ -2300,9 +2294,8 @@ fn job_row(row: &str) -> String {
 /// a newline first for a stop): how the job ended, never read from its
 /// status alone, so a job that exited with 137 is `Exit 137`, and only a
 /// signal seen to end it is named (`Killed`). Five shells: `^Z` stops a
-/// foreground program (typed once the job holds the terminal; where the
-/// terminal's group cannot be read, the `TSTP` goes to the job's group,
-/// [`pty_support::Pty::signal_job`]); a background program exits with 137
+/// foreground program (typed once the job holds the terminal,
+/// [`pty_support::Pty::wait_job_running`]); a background program exits with 137
 /// once the file `$F` exists; `kill -KILL` ends a background program; two
 /// background programs end before the same prompt (each notice keeps the
 /// job's mark, `[1]-` and `[2]+`); a job started in `$F.d` ends after
@@ -2393,17 +2386,15 @@ fn an_interactive_bash_announces_a_job_as_jobs_lists_it() -> io::Result<()> {
 			let prompts = |screen: &str| screen.lines().filter(|row| row.starts_with("P$")).count();
 			shell.wait_screen(TIMEOUT, |s| prompts(s.contents().as_str()) == 1)?;
 			shell.write(format!("{first}\r"))?;
-			let mut at = 2;
-			if let Some(next) = next {
+			let at = if let Some(next) = next {
 				shell.wait_screen(TIMEOUT, |s| prompts(s.contents().as_str()) == 2)?;
 				fs::write(&file, "")?;
 				shell.write(format!("{next}\r"))?;
-				at = 3;
-			} else if shell.wait_job_running(&["sleep"], TIMEOUT)? {
-				shell.write("\x1a")?;
+				3
 			} else {
-				shell.signal_job(&["sleep"], libc::SIGTSTP, TIMEOUT)?;
-			}
+				ctrl_z(&mut shell)?;
+				2
+			};
 			shell.wait_screen(TIMEOUT, |s| prompts(s.contents().as_str()) == at)?;
 			let screen = shell.screen().contents();
 			let typed = format!("P$ {first}");
@@ -2420,16 +2411,11 @@ fn an_interactive_bash_announces_a_job_as_jobs_lists_it() -> io::Result<()> {
 	Ok(())
 }
 
-/// `^Z` for the foreground job running `/bin/sleep`: typed once the job holds
-/// the terminal ([`pty_support::Pty::wait_job_running`]), else (where the
-/// terminal's group cannot be read) `TSTP` to the job's group
-/// ([`pty_support::Pty::signal_job`]).
+/// `^Z` for the foreground job running `/bin/sleep`, typed once the job holds
+/// the terminal ([`pty_support::Pty::wait_job_running`]).
 fn ctrl_z(shell: &mut pty_support::Pty) -> io::Result<()> {
-	if shell.wait_job_running(&["sleep"], TIMEOUT)? {
-		shell.write("\x1a")
-	} else {
-		shell.signal_job(&["sleep"], libc::SIGTSTP, TIMEOUT)
-	}
+	shell.wait_job_running(&["sleep"], TIMEOUT)?;
+	shell.write("\x1a")
 }
 
 /// Two more notices of an interactive bash

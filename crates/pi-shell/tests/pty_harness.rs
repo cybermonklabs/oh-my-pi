@@ -277,3 +277,43 @@ fn a_resize_while_the_shell_waits_for_a_child_is_seen_by_both() -> io::Result<()
 	assert_eq!(obash, zsh);
 	Ok(())
 }
+
+/// The harness reads the terminal's foreground process group while a job
+/// holds it, on each Linux kernel the checks run on: a key that signals a
+/// job ([`Pty::wait_job_running`]) is typed on that fact. Linux answers
+/// `TIOCGPGRP` on the master to whoever holds it; gVisor answers it only on
+/// the caller's own controlling terminal and gives the master `ENOTTY`
+/// (`ThreadGroup::ForegroundProcessGroup`,
+/// `pkg/sentry/kernel/thread_group.go`), so the harness reads the same fact
+/// from the `tpgid` field of the session leader's `/proc/PID/stat`. Each
+/// reading is checked on its own against the group of the job's `sleep`
+/// (its `/proc` entry's process group): the `/proc` one on every kernel,
+/// the master's where it answers, so a wrong field fails on a host whose
+/// master answers too. Measured for one pty with a foreground `sleep`: on
+/// the runner's kernel both readings are the job's group; under runsc
+/// release-20261116.0 (systrap), as root and as uid 1000, the master gives
+/// `ENOTTY` (errno 25) and `tpgid` is the job's group.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_terminals_foreground_group_is_read_while_a_job_holds_it() -> io::Result<()> {
+	let mut pty = Spawn::zsh().args(["-f", "-i"]).env("PS1", "").spawn()?;
+	pty.wait_raw(TIMEOUT)?;
+	pty.write("sleep 100\r")?;
+	pty.wait_job_running(&["sleep"], TIMEOUT)?;
+	let job = proc::session_members(pty.pid())?
+		.into_iter()
+		.find(|p| p.name == "sleep" && p.state != proc::ProcState::Zombie)
+		.expect("the job's `sleep` in the terminal's session")
+		.pgid;
+	assert_ne!(job, pty.pid(), "the job runs in the shell's own group");
+	assert_eq!(
+		pty.foreground_group_of_the_session_leader(),
+		Some(job),
+		"the session leader's tpgid is not the job's group"
+	);
+	if let Some(on_the_master) = pty.foreground_group_on_the_master()? {
+		assert_eq!(on_the_master, job, "the master's foreground group is not the job's group");
+	}
+	pty.write("\x03")?;
+	Ok(())
+}
