@@ -440,8 +440,8 @@ mirror) takes that endpoint's model list as its roster:
   needs a catalog row or a runner before it is offered.
 - An unlisted catalog model still resolves by its exact selector, so a person can still name it
   and a saved session still resumes on it; the endpoint answers the request.
-- For a listed model of a provider named after the table, each field below that the endpoint
-  gives wins over the catalog, and a field it omits keeps the catalog's value:
+- For a listed model, each field below that the endpoint gives wins over the catalog, and a field
+  it omits keeps the catalog's value:
 
   | Field          | Read from                                                                                                          |
   | -------------- | ------------------------------------------------------------------------------------------------------------------ |
@@ -454,12 +454,14 @@ mirror) takes that endpoint's model list as its roster:
   The wire protocol stays the provider's own. Anthropic and Gemini models keep the catalog's
   thinking mode and take only the endpoint's effort levels.
 
-  The providers this applies to are `alibaba-coding-plan`, `anthropic`, `cerebras`, `deepseek`,
-  `google`, `groq`, `huggingface`, `meta`, `mistral`, `moonshot`, `nvidia`, `openai`, `qianfan`,
-  `qwen-portal`, `together`, `venice`, `xai` and `xai-oauth`. Every other provider that takes its
-  roster from such an endpoint (for example `openrouter`, `kilo`, `zenmux`, `fireworks`, `ollama`,
-  `google-vertex`) reads its own list fields rather than the table, and its row replaces the
-  catalog's input types and reasoning outright, also where the endpoint omits them.
+  The table applies to every built-in provider that takes its roster from such an endpoint. A
+  provider whose list names a field its own way reads that name too, ahead of the table's:
+  vLLM's `max_model_len`; NanoGPT's `max_output_tokens`; Vercel AI Gateway's `context_window`,
+  `max_tokens` and `tags` (a row without the `reasoning` or `vision` tag does not reason or take
+  images); ZenMux's `capabilities.reasoning`; OpenRouter's `architecture.modality`; Wafer's
+  `wafer` envelope; Fireworks' `contextLength` and `supportsImageInput`; and the context length
+  and capabilities that Ollama's and Ollama Cloud's `/api/show` report. A listed model offered as
+  an image, embedding, rerank or judge model does not reason.
 
 - The roster is cached per endpoint and configured key, so it never answers for the vendor or
   for another endpoint. A first start with no cache and no answer offers the catalog. Once the

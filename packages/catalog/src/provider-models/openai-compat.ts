@@ -73,7 +73,13 @@ import {
 	normalizeSingularityApiBaseUrl,
 } from "../wire/singularityapi";
 import { isXiaomiTokenPlanKey } from "../wire/xiaomi-token-plan";
-import { DESCRIBED_ENDPOINT_ROWS, mapOpenRouterThinking, withEndpointDescription } from "./advertised-reasoning";
+import {
+	DESCRIBED_ENDPOINT_ROWS,
+	mapOpenRouterThinking,
+	type OwnFields,
+	withEndpointDescription,
+	withTaskEndpointDescription,
+} from "./advertised-reasoning";
 import { advertisedOutputKind } from "./advertised-task";
 import { createBundledReferenceMap, createReferenceResolver, toModelSpec } from "./bundled-references";
 import { getDefaultModelDiscoveryBaseUrl, resolveModelCacheProviderId } from "./cache-provider-id";
@@ -616,6 +622,7 @@ async function fetchOllamaNativeModels(
 	baseUrl: string,
 	resolveMetadata: (modelId: string) => Promise<OllamaResolvedMetadata>,
 	fetchImpl: FetchImpl = discoveryFetch(),
+	redirected = false,
 ): Promise<ModelSpec<"openai-responses">[] | null> {
 	const nativeBaseUrl = toOllamaNativeBaseUrl(baseUrl);
 	let response: Response;
@@ -637,7 +644,7 @@ async function fetchOllamaNativeModels(
 			const id = entry.model ?? entry.name;
 			if (!id) return null;
 			const metadata = await resolveMetadata(id);
-			return {
+			const row: ModelSpec<"openai-responses"> = {
 				id,
 				name: entry.name ?? id,
 				api: "openai-responses",
@@ -649,6 +656,7 @@ async function fetchOllamaNativeModels(
 				contextWindow: metadata.contextWindow,
 				maxTokens: metadata.maxTokens,
 			};
+			return redirected ? withEndpointDescription(entry, row, metadata.own) : row;
 		}),
 	);
 	const models: ModelSpec<"openai-responses">[] = resolved.filter(
@@ -672,6 +680,8 @@ interface OllamaResolvedMetadata {
 	capabilities?: string[];
 	reasoning?: boolean;
 	input?: ("text" | "image")[];
+	/** What `/api/show` stated, without the fallbacks above. */
+	own: OwnFields;
 }
 
 interface OllamaShowMetadata {
@@ -760,12 +770,17 @@ function createOllamaMetadataResolver(
 			const metadata = await fetchOllamaShowMetadata(nativeBaseUrl, modelId, fetchImpl);
 			if (!metadata) {
 				cache.delete(modelId);
-				return { contextWindow: OLLAMA_FALLBACK_CONTEXT_WINDOW, maxTokens: OLLAMA_DEFAULT_MAX_TOKENS };
+				return { contextWindow: OLLAMA_FALLBACK_CONTEXT_WINDOW, maxTokens: OLLAMA_DEFAULT_MAX_TOKENS, own: {} };
 			}
 			return {
 				...metadata,
 				contextWindow: metadata.contextWindow ?? OLLAMA_FALLBACK_CONTEXT_WINDOW,
 				maxTokens: metadata.maxTokens ?? OLLAMA_DEFAULT_MAX_TOKENS,
+				own: {
+					...(metadata.contextWindow !== undefined && { contextWindow: metadata.contextWindow }),
+					...(metadata.reasoning !== undefined && { reasoning: metadata.reasoning }),
+					...(metadata.input !== undefined && { input: metadata.input }),
+				},
 			};
 		})();
 		cache.set(modelId, pending);
@@ -866,14 +881,7 @@ function createOpenAICompatibleModelManagerOptions<TApi extends Api>(
 		const task = advertisedTask(entry);
 		if (!task) return withEndpointDescription(entry, row);
 		const { thinking: _thinking, ...untasked } = row;
-		const tasked = withEndpointDescription(entry, {
-			...untasked,
-			...task,
-			reasoning: false,
-			supportsTools: false,
-		} as ModelSpec<TApi>);
-		// A row that names a task does not reason, whatever the catalog says of its id.
-		return { ...tasked, endpointDescription: { ...tasked.endpointDescription, reasoning: false } };
+		return withTaskEndpointDescription(entry, { ...untasked, ...task, supportsTools: false } as ModelSpec<TApi>);
 	};
 	return {
 		providerId: options.providerId,
@@ -931,8 +939,10 @@ function createSimpleAnthropicProviderOptions(
 	const baseUrl = normalizeAnthropicBaseUrl(config?.baseUrl, defaultBaseUrlFallback);
 	const discoveryBaseUrl = toAnthropicDiscoveryBaseUrl(baseUrl);
 	const references = createBundledReferenceMap<"anthropic-messages">(providerId);
+	const redirected = config?.redirected === true;
 	return {
 		providerId,
+		...(redirected && DESCRIBED_ENDPOINT_ROWS),
 		...(apiKey && {
 			fetchDynamicModels: () =>
 				fetchOpenAICompatibleModels({
@@ -943,11 +953,8 @@ function createSimpleAnthropicProviderOptions(
 					mapModel: (entry, defaults) => {
 						const reference = references.get(defaults.id);
 						const model = mapWithBundledReference(entry, defaults, reference);
-						return {
-							...model,
-							name: toModelName(entry.display_name, model.name),
-							baseUrl,
-						};
+						const row = { ...model, name: toModelName(entry.display_name, model.name), baseUrl };
+						return redirected ? withEndpointDescription(entry, row) : row;
 					},
 					fetch: config?.fetch,
 				}),
@@ -2525,6 +2532,8 @@ export interface FireworksModelManagerConfig {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
+	/** See `ModelManagerConfig.redirected`. */
+	redirected?: boolean;
 }
 
 const FIREWORKS_CONTROL_PLANE_ACCOUNT = "fireworks";
@@ -2614,6 +2623,16 @@ function mapFireworksControlPlaneModel(
 	return stripFireworksDeepSeekThinkingToggle(model, publicModelId);
 }
 
+/** What a control-plane record states under its own names (`withEndpointDescription`). */
+function fireworksOwnFields(record: FireworksControlPlaneModel): OwnFields {
+	const contextWindow = toPositiveNumber(record.contextLength, null);
+	const supportsImage = toBoolean(record.supportsImageInput);
+	return {
+		...(contextWindow !== null && { contextWindow }),
+		...(supportsImage !== undefined && { input: supportsImage ? ["text", "image"] : ["text"] }),
+	};
+}
+
 /**
  * Discover Fireworks serverless models via the control-plane `List Models`
  * API (`supports_serverless=true`), paginating the full catalog. Returns null
@@ -2626,6 +2645,8 @@ async function fetchFireworksServerlessModels(options: {
 	resolveReference: (publicModelId: string) => ModelSpec<"openai-completions"> | undefined;
 	resolveCost: (publicModelId: string) => ModelSpec<"openai-completions">["cost"] | undefined;
 	fetch?: FetchImpl;
+	/** The list is another endpoint's: each row records what it states. */
+	redirected?: boolean;
 }): Promise<ModelSpec<"openai-completions">[] | null> {
 	const listUrl = toFireworksControlPlaneModelsUrl(options.baseUrl, FIREWORKS_CONTROL_PLANE_ACCOUNT);
 	if (!listUrl) return null;
@@ -2664,15 +2685,16 @@ async function fetchFireworksServerlessModels(options: {
 			if (!wireName) continue;
 			const publicModelId = toFireworksPublicModelId(wireName);
 			if (!publicModelId) continue;
+			const model = mapFireworksControlPlaneModel(
+				record,
+				publicModelId,
+				options.resolveReference(publicModelId),
+				options.baseUrl,
+				options.resolveCost(publicModelId),
+			);
 			collected.set(
 				publicModelId,
-				mapFireworksControlPlaneModel(
-					record,
-					publicModelId,
-					options.resolveReference(publicModelId),
-					options.baseUrl,
-					options.resolveCost(publicModelId),
-				),
+				options.redirected ? withEndpointDescription(entry, model, fireworksOwnFields(record)) : model,
 			);
 		}
 		const next = typeof payload.nextPageToken === "string" ? payload.nextPageToken : "";
@@ -2763,6 +2785,7 @@ export function fireworksModelManagerOptions(
 	);
 	return {
 		providerId: "fireworks",
+		...(config?.redirected && DESCRIBED_ENDPOINT_ROWS),
 		...(apiKey && {
 			fetchDynamicModels: async () => {
 				// Both loaders share one in-flight models.dev request.
@@ -2777,6 +2800,7 @@ export function fireworksModelManagerOptions(
 						modelsDevReferences.get(publicModelId) ?? bundledReferences(publicModelId),
 					resolveCost: publicModelId => fireworksCosts.get(publicModelId),
 					fetch: config?.fetch,
+					redirected: config?.redirected,
 				});
 			},
 		}),
@@ -3115,6 +3139,8 @@ export interface WaferModelManagerConfig {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
+	/** See `ModelManagerConfig.redirected`. */
+	redirected?: boolean;
 }
 
 const WAFER_DEFAULT_BASE_URL = "https://pass.wafer.ai/v1";
@@ -3181,16 +3207,35 @@ export function resolveWaferServerlessThinkingFormat(
 	return isGlmReasoningIdentity("wafer-serverless", modelId, "4.5") || identity.class === "kimi" ? "zai" : undefined;
 }
 
+/** What a Wafer row states in its `wafer` envelope (`withEndpointDescription`). */
+function waferOwnFields(entry: OpenAICompatibleModelRecord): OwnFields {
+	const wafer = readWaferRecord(entry);
+	const contextWindow = toPositiveNumber(wafer?.context_length, toPositiveNumber(entry.max_model_len, null));
+	const reasoning = toBoolean(wafer?.capabilities?.reasoning);
+	const vision = toBoolean(wafer?.capabilities?.vision);
+	return {
+		...(contextWindow !== null && { contextWindow }),
+		...(reasoning !== undefined && { reasoning }),
+		...(vision !== undefined && { input: vision ? ["text", "image"] : ["text"] }),
+	};
+}
+
+/**
+ * `catalog` is the catalog's row at another endpoint: a capability the envelope
+ * leaves out keeps its value there, so the reasoning wire compat derived below
+ * matches the reasoning the row ends up with.
+ */
 function mapWaferModel(
 	providerId: "wafer-serverless",
 	baseUrl: string,
 	entry: OpenAICompatibleModelRecord,
 	defaults: ModelSpec<"openai-completions">,
+	catalog?: ModelSpec<"openai-completions">,
 ): ModelSpec<"openai-completions"> {
 	const wafer = readWaferRecord(entry);
 	const capabilities = wafer?.capabilities ?? {};
-	const reasoning = capabilities.reasoning === true;
-	const vision = capabilities.vision === true;
+	const reasoning = toBoolean(capabilities.reasoning) ?? catalog?.reasoning ?? false;
+	const vision = toBoolean(capabilities.vision) ?? catalog?.input.includes("image") ?? false;
 	const supportsTools = toBoolean(capabilities.tools) === false ? false : undefined;
 	const contextWindow = toPositiveNumber(
 		wafer?.context_length,
@@ -3253,8 +3298,10 @@ export function waferServerlessModelManagerOptions(
 	const apiKey = config?.apiKey;
 	const baseUrl = config?.baseUrl ?? WAFER_DEFAULT_BASE_URL;
 	const providerId = "wafer-serverless" as const;
+	const catalog = config?.redirected ? createBundledReferenceMap<"openai-completions">(providerId) : undefined;
 	return {
 		providerId,
+		...(catalog && DESCRIBED_ENDPOINT_ROWS),
 		...(apiKey && {
 			fetchDynamicModels: () =>
 				fetchOpenAICompatibleModels({
@@ -3262,7 +3309,11 @@ export function waferServerlessModelManagerOptions(
 					provider: providerId,
 					baseUrl,
 					apiKey,
-					mapModel: (entry, defaults) => mapWaferModel(providerId, baseUrl, entry, defaults),
+					mapModel: (entry, defaults) => {
+						if (!catalog) return mapWaferModel(providerId, baseUrl, entry, defaults);
+						const row = mapWaferModel(providerId, baseUrl, entry, defaults, catalog.get(defaults.id));
+						return withEndpointDescription(entry, row, waferOwnFields(entry));
+					},
 					fetch: config?.fetch,
 				}),
 		}),
@@ -3561,6 +3612,8 @@ export interface OllamaModelManagerConfig {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
+	/** See `ModelManagerConfig.redirected`. */
+	redirected?: boolean;
 }
 
 export function ollamaModelManagerOptions(config?: OllamaModelManagerConfig): ModelManagerOptions<"openai-responses"> {
@@ -3569,16 +3622,21 @@ export function ollamaModelManagerOptions(config?: OllamaModelManagerConfig): Mo
 	const nativeBaseUrl = toOllamaNativeBaseUrl(baseUrl);
 	const references = createBundledReferenceMap<"openai-responses">("ollama" as Parameters<typeof getBundledModels>[0]);
 	const resolveMetadata = createOllamaMetadataResolver(nativeBaseUrl, config?.fetch);
+	const redirected = config?.redirected === true;
 	return {
 		providerId: "ollama",
+		...(redirected && DESCRIBED_ENDPOINT_ROWS),
 		cacheProviderId: resolveModelCacheProviderId("ollama", { baseUrl }),
 		fetchDynamicModels: async () => {
+			// The rows another endpoint listed, by id, for the description each gets once /api/show answers.
+			const listed = new Map<string, OpenAICompatibleModelRecord>();
 			const openAiCompatible = await fetchOpenAICompatibleModels({
 				api: "openai-responses",
 				provider: "ollama",
 				baseUrl,
 				apiKey,
 				mapModel: (entry, defaults) => {
+					if (redirected) listed.set(defaults.id, entry);
 					const reference = references.get(defaults.id);
 					if (!reference) {
 						return {
@@ -3593,10 +3651,13 @@ export function ollamaModelManagerOptions(config?: OllamaModelManagerConfig): Mo
 				fetch: config?.fetch,
 			});
 			if (openAiCompatible && openAiCompatible.length > 0) {
-				await Promise.all(
+				return Promise.all(
 					openAiCompatible.map(async model => {
 						const metadata = await resolveMetadata(model.id);
-						model.contextWindow = metadata.contextWindow;
+						// At another endpoint the row keeps its own window where /api/show is silent.
+						if (!redirected || metadata.own.contextWindow !== undefined) {
+							model.contextWindow = metadata.contextWindow;
+						}
 						if (metadata.reasoning !== undefined) {
 							model.reasoning = metadata.reasoning;
 							// The effort ladder is rule-owned (`providers/ollama.kdl`);
@@ -3606,11 +3667,11 @@ export function ollamaModelManagerOptions(config?: OllamaModelManagerConfig): Mo
 						if (metadata.input) {
 							model.input = metadata.input;
 						}
+						return redirected ? withEndpointDescription(listed.get(model.id) ?? {}, model, metadata.own) : model;
 					}),
 				);
-				return openAiCompatible;
 			}
-			const nativeFallback = await fetchOllamaNativeModels(baseUrl, resolveMetadata, config?.fetch);
+			const nativeFallback = await fetchOllamaNativeModels(baseUrl, resolveMetadata, config?.fetch, redirected);
 			if (nativeFallback && nativeFallback.length > 0) {
 				return nativeFallback;
 			}
@@ -3627,6 +3688,19 @@ export interface OpenRouterModelManagerConfig {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
+	/** See `ModelManagerConfig.redirected`. */
+	redirected?: boolean;
+}
+
+/**
+ * The input a chat row's modality summary (`text+image->text`) states when it
+ * lists no `input_modalities`, as OpenRouter's chat mapper reads it
+ * (`withEndpointDescription`).
+ */
+function openRouterOwnFields(architecture: Record<string, unknown> | undefined): OwnFields {
+	if (Array.isArray(architecture?.input_modalities) || typeof architecture?.modality !== "string") return {};
+	const [inputs = ""] = architecture.modality.split("->");
+	return { input: inputs.includes("image") ? ["text", "image"] : ["text"] };
 }
 
 /**
@@ -3643,8 +3717,13 @@ export function openrouterModelManagerOptions(config?: OpenRouterModelManagerCon
 	const baseUrl = (config?.baseUrl ?? "https://openrouter.ai/api/v1").replace(/\/+$/g, "");
 	const decisionsBaseUrl = openrouterDecisionsBaseUrl(baseUrl);
 	const references = createBundledReferenceMap<"openrouter">("openrouter");
+	const redirected = config?.redirected === true;
+	// At another endpoint each row records what it states; a runner row records that it does not reason.
+	const describeTask = <TApi extends Api>(entry: OpenAICompatibleModelRecord, row: ModelSpec<TApi>) =>
+		redirected ? withTaskEndpointDescription(entry, row) : row;
 	return {
 		providerId: "openrouter",
+		...(redirected && DESCRIBED_ENDPOINT_ROWS),
 		// Older builds cached OpenRouter discovery rows as `api: "openai-completions"`.
 		// Namespace the refreshed pseudo-API cache separately so those rows cannot
 		// override bundled `api: "openrouter"` models during online-if-uncached startup.
@@ -3683,7 +3762,7 @@ export function openrouterModelManagerOptions(config?: OpenRouterModelManagerCon
 
 							const supportsToolChoice = params.includes("tool_choice");
 
-							return {
+							const row: ModelSpec<"openrouter"> = {
 								...baseModel,
 								reasoning: params.includes("reasoning"),
 								...(thinking !== undefined ? { thinking } : {}),
@@ -3700,6 +3779,7 @@ export function openrouterModelManagerOptions(config?: OpenRouterModelManagerCon
 									compat: { ...baseModel.compat, supportsToolChoice: false },
 								}),
 							};
+							return redirected ? withEndpointDescription(entry, row, openRouterOwnFields(architecture)) : row;
 						},
 						fetch: config?.fetch,
 					}),
@@ -3715,17 +3795,18 @@ export function openrouterModelManagerOptions(config?: OpenRouterModelManagerCon
 								architecture.output_modalities.includes("image")
 							);
 						},
-						mapModel: (_entry, defaults): ModelSpec<"openrouter-images"> => ({
-							...defaults,
-							baseUrl,
-							kind: "image",
-							reasoning: false,
-							input: ["text", "image"],
-							supportsTools: false,
-							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-							contextWindow: null,
-							maxTokens: null,
-						}),
+						mapModel: (entry, defaults): ModelSpec<"openrouter-images"> =>
+							describeTask(entry, {
+								...defaults,
+								baseUrl,
+								kind: "image",
+								reasoning: false,
+								input: ["text", "image"],
+								supportsTools: false,
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+								contextWindow: null,
+								maxTokens: null,
+							}),
 						fetch: config?.fetch,
 					}),
 					// Decision models (`text->decisions`) are absent from the default roster
@@ -3746,7 +3827,7 @@ export function openrouterModelManagerOptions(config?: OpenRouterModelManagerCon
 						mapModel: (entry, defaults): ModelSpec<"openrouter-decisions"> => {
 							const pricing = isRecord(entry.pricing) ? entry.pricing : undefined;
 							const topProvider = isRecord(entry.top_provider) ? entry.top_provider : undefined;
-							return {
+							return describeTask(entry, {
 								...defaults,
 								baseUrl: decisionsBaseUrl,
 								kind: "judge",
@@ -3762,7 +3843,7 @@ export function openrouterModelManagerOptions(config?: OpenRouterModelManagerCon
 								// Some rows (e.g. respan/span-01) advertise `0` for unknown limits.
 								contextWindow: toPositiveNumber(entry.context_length, null),
 								maxTokens: toPositiveNumber(topProvider?.max_completion_tokens, null),
-							};
+							});
 						},
 						fetch: config?.fetch,
 					}),
@@ -3782,7 +3863,7 @@ export function openrouterModelManagerOptions(config?: OpenRouterModelManagerCon
 						mapModel: (entry, defaults): ModelSpec<"openrouter-rerank"> => {
 							const architecture = isRecord(entry.architecture) ? entry.architecture : undefined;
 							const topProvider = isRecord(entry.top_provider) ? entry.top_provider : undefined;
-							return {
+							return describeTask(entry, {
 								...defaults,
 								baseUrl,
 								kind: "rerank",
@@ -3795,7 +3876,7 @@ export function openrouterModelManagerOptions(config?: OpenRouterModelManagerCon
 								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 								contextWindow: toPositiveNumber(entry.context_length, null),
 								maxTokens: toPositiveNumber(topProvider?.max_completion_tokens, null),
-							};
+							});
 						},
 						fetch: config?.fetch,
 					}),
@@ -3804,18 +3885,19 @@ export function openrouterModelManagerOptions(config?: OpenRouterModelManagerCon
 						provider: "openrouter",
 						baseUrl: `${baseUrl}/videos`,
 						apiKey,
-						mapModel: (_entry, defaults): ModelSpec<"openrouter-video"> => ({
-							...defaults,
-							baseUrl,
-							kind: "video",
-							reasoning: false,
-							input: ["text", "image"],
-							supportsTools: false,
-							// OpenRouter bills video by output second/SKU; ModelCost has no duration axis.
-							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-							contextWindow: null,
-							maxTokens: null,
-						}),
+						mapModel: (entry, defaults): ModelSpec<"openrouter-video"> =>
+							describeTask(entry, {
+								...defaults,
+								baseUrl,
+								kind: "video",
+								reasoning: false,
+								input: ["text", "image"],
+								supportsTools: false,
+								// OpenRouter bills video by output second/SKU; ModelCost has no duration axis.
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+								contextWindow: null,
+								maxTokens: null,
+							}),
 						fetch: config?.fetch,
 					}),
 					fetchOpenAICompatibleModels({
@@ -3825,7 +3907,7 @@ export function openrouterModelManagerOptions(config?: OpenRouterModelManagerCon
 						apiKey,
 						mapModel: (entry, defaults): ModelSpec<"openai-embeddings"> => {
 							const pricing = isRecord(entry.pricing) ? entry.pricing : undefined;
-							return {
+							return describeTask(entry, {
 								...defaults,
 								baseUrl,
 								kind: "embedding",
@@ -3840,7 +3922,7 @@ export function openrouterModelManagerOptions(config?: OpenRouterModelManagerCon
 								},
 								contextWindow: toPositiveNumber(entry.context_length, null),
 								maxTokens: null,
-							};
+							});
 						},
 						fetch: config?.fetch,
 					}),
@@ -3966,14 +4048,18 @@ export interface ZenMuxModelManagerConfig {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
+	/** See `ModelManagerConfig.redirected`. */
+	redirected?: boolean;
 }
 
 export function zenmuxModelManagerOptions(config?: ZenMuxModelManagerConfig): ModelManagerOptions<Api> {
 	const apiKey = config?.apiKey;
 	const openAiBaseUrl = normalizeZenMuxOpenAiBaseUrl(config?.baseUrl);
 	const anthropicBaseUrl = toZenMuxAnthropicBaseUrl(openAiBaseUrl);
+	const redirected = config?.redirected === true;
 	return {
 		providerId: "zenmux",
+		...(redirected && DESCRIBED_ENDPOINT_ROWS),
 		fetchDynamicModels: () =>
 			fetchOpenAICompatibleModels<Api>({
 				api: "openai-completions",
@@ -3984,7 +4070,7 @@ export function zenmuxModelManagerOptions(config?: ZenMuxModelManagerConfig): Mo
 					const pricings = isRecord(entry.pricings) ? entry.pricings : undefined;
 					const capabilities = isRecord(entry.capabilities) ? entry.capabilities : undefined;
 					const isAnthropicModel = isZenMuxAnthropicModel(entry, defaults.id);
-					return {
+					const row: ModelSpec<Api> = {
 						...defaults,
 						name: toModelName(entry.display_name, defaults.name),
 						api: isAnthropicModel ? "anthropic-messages" : "openai-completions",
@@ -4000,6 +4086,9 @@ export function zenmuxModelManagerOptions(config?: ZenMuxModelManagerConfig): Mo
 						contextWindow: toPositiveNumber(entry.context_length, defaults.contextWindow),
 						maxTokens: toPositiveNumber(entry.max_completion_tokens, defaults.maxTokens),
 					};
+					if (!redirected) return row;
+					const reasoning = toBoolean(capabilities?.reasoning);
+					return withEndpointDescription(entry, row, reasoning === undefined ? {} : { reasoning });
 				},
 				fetch: config?.fetch,
 			}),
@@ -4014,20 +4103,27 @@ export interface KiloModelManagerConfig {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
+	/** See `ModelManagerConfig.redirected`. */
+	redirected?: boolean;
 }
 
 export function kiloModelManagerOptions(config?: KiloModelManagerConfig): ModelManagerOptions<"openai-completions"> {
 	const apiKey = config?.apiKey;
 	const baseUrl = config?.baseUrl ?? "https://api.kilo.ai/api/gateway";
+	const redirected = config?.redirected === true;
 	return {
 		providerId: "kilo",
+		...(redirected && DESCRIBED_ENDPOINT_ROWS),
 		fetchDynamicModels: () =>
 			fetchOpenAICompatibleModels({
 				api: "openai-completions",
 				provider: "kilo",
 				baseUrl,
 				apiKey,
-				mapModel: (entry, defaults) => ({ ...defaults, cost: perTokenPricingCost(entry.pricing) }),
+				mapModel: (entry, defaults) => {
+					const row = { ...defaults, cost: perTokenPricingCost(entry.pricing) };
+					return redirected ? withEndpointDescription(entry, row) : row;
+				},
 				fetch: config?.fetch,
 			}),
 	};
@@ -4143,6 +4239,8 @@ export interface VercelAiGatewayModelManagerConfig {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
+	/** See `ModelManagerConfig.redirected`. */
+	redirected?: boolean;
 }
 
 function normalizeVercelAiGatewayBaseUrls(rawBaseUrl: string | undefined): { baseUrl: string; catalogBaseUrl: string } {
@@ -4160,8 +4258,10 @@ export function vercelAiGatewayModelManagerOptions(
 ): ModelManagerOptions<"anthropic-messages"> {
 	const apiKey = config?.apiKey;
 	const { baseUrl, catalogBaseUrl } = normalizeVercelAiGatewayBaseUrls(config?.baseUrl);
+	const redirected = config?.redirected === true;
 	return {
 		providerId: "vercel-ai-gateway",
+		...(redirected && DESCRIBED_ENDPOINT_ROWS),
 		fetchDynamicModels: () =>
 			fetchOpenAICompatibleModels({
 				api: "anthropic-messages",
@@ -4186,11 +4286,14 @@ export function vercelAiGatewayModelManagerOptions(
 							? Math.min(reportedMaxTokens, 131_072)
 							: reportedMaxTokens;
 
-					return {
+					const reasoning = tags.includes("reasoning");
+					const input: ("text" | "image")[] = tags.includes("vision") ? ["text", "image"] : ["text"];
+					const contextWindow = toPositiveNumber(entry.context_window, null);
+					const row: ModelSpec<"anthropic-messages"> = {
 						...defaults,
 						baseUrl,
-						reasoning: tags.includes("reasoning"),
-						input: tags.includes("vision") ? ["text", "image"] : ["text"],
+						reasoning,
+						input,
 						cost: {
 							input: (toNumber(pricing?.input) ?? 0) * 1_000_000,
 							output: (toNumber(pricing?.output) ?? 0) * 1_000_000,
@@ -4201,6 +4304,14 @@ export function vercelAiGatewayModelManagerOptions(
 							typeof entry.context_window === "number" ? entry.context_window : defaults.contextWindow,
 						maxTokens,
 					};
+					if (!redirected) return row;
+					// The filter keeps only rows with a tag list, and a tag list names every capability.
+					return withEndpointDescription(entry, row, {
+						reasoning,
+						input,
+						...(contextWindow !== null && { contextWindow }),
+						...(typeof maxTokens === "number" && maxTokens > 0 && { maxTokens }),
+					});
 				},
 				fetch: config?.fetch,
 			}),
@@ -5607,6 +5718,8 @@ export interface CloudflareAiGatewayModelManagerConfig {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
+	/** See `ModelManagerConfig.redirected`. */
+	redirected?: boolean;
 }
 
 export function cloudflareAiGatewayModelManagerOptions(
@@ -5633,6 +5746,8 @@ export interface XiaomiModelManagerConfig {
 	fetch?: FetchImpl;
 	providerId?: Provider;
 	tokenPlanRegion?: XiaomiTokenPlanRegion;
+	/** See `ModelManagerConfig.redirected`. */
+	redirected?: boolean;
 }
 
 const XIAOMI_TOKEN_PLAN_BASE_URLS: Record<XiaomiTokenPlanRegion, string> = {
@@ -5659,9 +5774,12 @@ export function xiaomiModelManagerOptions(
 	const XIAOMI_STANDARD_BASE_URL = "https://api.xiaomimimo.com/v1";
 	const isTokenPlanProvider = config?.tokenPlanRegion !== undefined || providerId.startsWith("xiaomi-token-plan-");
 	const isTokenPlanKey = isTokenPlanProvider || (apiKey !== undefined && isXiaomiTokenPlanKey(apiKey));
+	const redirected = config?.redirected === true;
 	// Token-plan keys always use a TP cluster; config?.baseUrl (from catalog)
-	// would incorrectly pin to the standard endpoint (api.xiaomimimo.com).
-	const baseUrl = isTokenPlanKey ? tokenPlanBaseUrls[0] : (config?.baseUrl ?? XIAOMI_STANDARD_BASE_URL);
+	// would incorrectly pin to the standard endpoint (api.xiaomimimo.com). Another
+	// endpoint (`redirected`) is asked at its own address, for any key.
+	const asksTokenPlanClusters = isTokenPlanKey && !redirected;
+	const baseUrl = asksTokenPlanClusters ? tokenPlanBaseUrls[0] : (config?.baseUrl ?? XIAOMI_STANDARD_BASE_URL);
 	const references = createBundledReferenceMap<"openai-completions">("xiaomi");
 	for (const seed of seedModels<"openai-completions">(providerId)) {
 		references.set(seed.id, seed);
@@ -5676,21 +5794,23 @@ export function xiaomiModelManagerOptions(
 			mapModel: (entry, defaults) => {
 				const reference = references.get(defaults.id);
 				const model = mapWithBundledReference(entry, defaults, reference);
-				return {
+				const row: ModelSpec<"openai-completions"> = {
 					...model,
 					api: "openai-completions",
 					provider: providerId,
 					baseUrl: defaults.baseUrl,
 					name: toModelName(entry.display_name, model.name),
 				};
+				return redirected ? withEndpointDescription(entry, row) : row;
 			},
 			fetch: config?.fetch,
 		});
 	return {
 		providerId,
+		...(redirected && DESCRIBED_ENDPOINT_ROWS),
 		...(apiKey && {
 			fetchDynamicModels: async () => {
-				if (!isTokenPlanKey) {
+				if (!asksTokenPlanClusters) {
 					return fetchModels(baseUrl);
 				}
 				for (const url of tokenPlanBaseUrls) {
@@ -6534,14 +6654,18 @@ export interface VllmModelManagerConfig {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
+	/** See `ModelManagerConfig.redirected`. */
+	redirected?: boolean;
 }
 
 export function vllmModelManagerOptions(config?: VllmModelManagerConfig): ModelManagerOptions<"openai-completions"> {
 	const apiKey = config?.apiKey;
 	const baseUrl = config?.baseUrl ?? getDefaultModelDiscoveryBaseUrl("vllm")!;
 	const references = createBundledReferenceMap<"openai-completions">("vllm" as Parameters<typeof getBundledModels>[0]);
+	const redirected = config?.redirected === true;
 	return {
 		providerId: "vllm",
+		...(redirected && DESCRIBED_ENDPOINT_ROWS),
 		cacheProviderId: resolveModelCacheProviderId("vllm", { baseUrl }),
 		fetchDynamicModels: () =>
 			fetchOpenAICompatibleModels({
@@ -6552,9 +6676,10 @@ export function vllmModelManagerOptions(config?: VllmModelManagerConfig): ModelM
 				mapModel: (entry, defaults) => {
 					const model = mapWithBundledReference(entry, defaults, references.get(defaults.id));
 					const identity = classifyModel("vllm", model.id, { lenient: true });
-					return {
+					const maxModelLen = toPositiveNumber(entry.max_model_len, null);
+					const row: ModelSpec<"openai-completions"> = {
 						...model,
-						contextWindow: toPositiveNumber(entry.max_model_len, model.contextWindow),
+						contextWindow: maxModelLen ?? model.contextWindow,
 						// vLLM's /v1/models reports no reasoning capability. Qwen 3.8+
 						// open weights always think (the template cannot disable it), so
 						// light up the effort dial; buildModel derives the template
@@ -6562,6 +6687,8 @@ export function vllmModelManagerOptions(config?: VllmModelManagerConfig): ModelM
 						reasoning:
 							model.reasoning || (identity.class === "qwen" && revisionAtLeast(identity.revision, "3.8")),
 					};
+					if (!redirected) return row;
+					return withEndpointDescription(entry, row, maxModelLen === null ? {} : { contextWindow: maxModelLen });
 				},
 				fetch: config?.fetch,
 				timeoutMs: VLLM_DISCOVERY_TIMEOUT_MS,
@@ -6577,6 +6704,8 @@ export interface NanoGptModelManagerConfig {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
+	/** See `ModelManagerConfig.redirected`. */
+	redirected?: boolean;
 }
 
 export function nanoGptModelManagerOptions(
@@ -6587,8 +6716,10 @@ export function nanoGptModelManagerOptions(
 	const resolveReference = createReferenceResolver(() =>
 		createBundledReferenceMap<"openai-completions">("nanogpt" as Parameters<typeof getBundledModels>[0]),
 	);
+	const redirected = config?.redirected === true;
 	return {
 		providerId: "nanogpt",
+		...(redirected && DESCRIBED_ENDPOINT_ROWS),
 		...(apiKey && {
 			fetchDynamicModels: async () => {
 				// Track base IDs that have :thinking variants so we can mark them reasoning-capable.
@@ -6603,18 +6734,18 @@ export function nanoGptModelManagerOptions(
 					mapModel: (entry, defaults) => {
 						const reference = resolveReference(defaults.id);
 						// The detailed roster names its output cap `max_output_tokens`.
-						const maxOutputTokens = entry.max_output_tokens ?? entry.max_completion_tokens;
-						const mapped = mapWithBundledReference(
-							{ ...entry, max_completion_tokens: maxOutputTokens },
-							defaults,
-							reference,
-						);
-						return {
+						const listed = {
+							...entry,
+							max_completion_tokens: entry.max_output_tokens ?? entry.max_completion_tokens,
+						};
+						const mapped = mapWithBundledReference(listed, defaults, reference);
+						const row: ModelSpec<"openai-completions"> = {
 							...mapped,
 							api: "openai-completions",
 							provider: "nanogpt",
 							cost: { ...mapped.cost, ...nanoGptPricingCost(entry.pricing, mapped.cost) },
 						};
+						return redirected ? withEndpointDescription(listed, row) : row;
 					},
 					filterModel: (_entry, model) => {
 						const match = NANO_GPT_THINKING_SUFFIX_RE.exec(model.id);

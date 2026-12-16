@@ -3271,9 +3271,10 @@ export class ModelRegistry {
 				// A redirected endpoint's model list is the roster: a successful fetch
 				// prunes the bundled slice to what it listed, of every kind, in its own
 				// namespace, and what it says about a listed model replaces the catalog's.
-				// A manager that records each row's description (`"described"`) keeps the
-				// catalog's value for a field the endpoint omits, the shared catalog's
-				// included; any other manager's rows replace the catalog's outright.
+				// Every built-in manager that lists models records each row's description
+				// there (`"described"`), so a field the endpoint omits keeps the catalog's
+				// value, the shared catalog's included; the rows of any other manager
+				// replace the catalog's outright.
 				if (!redirected) {
 					options.push(withModelsDev);
 					continue;

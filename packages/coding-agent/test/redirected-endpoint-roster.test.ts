@@ -1190,6 +1190,311 @@ describe("ModelRegistry runtime discovery", () => {
 				});
 			});
 
+			describe("a provider whose own mapper reads its list, one row per mapper", () => {
+				const STENCIL = "https://catalog.stencil.so/models.json.zstd";
+				/** `providerId` at the gateway, after one online refresh against `table`. */
+				const atGateway = async (providerId: string, table: Record<string, Route>) => {
+					writeRawModelsJson({ [providerId]: { baseUrl: GATEWAY, ...credentials } });
+					const registry = newRegistry(routes({ [STENCIL]: {}, ...table }));
+					await registry.refreshProvider(providerId, "online");
+					return registry;
+				};
+				/** What a "stated" row below says: smaller limits, text only, no reasoning. */
+				const stated = {
+					contextWindow: 100_000,
+					maxTokens: 5_000,
+					input: ["text"] satisfies Model["input"],
+					reasoning: false,
+					efforts: undefined,
+					mode: undefined,
+				};
+
+				test("Kilo, whose mapper reads only prices", async () => {
+					const registry = await atGateway("kilo", {
+						[`${GATEWAY}*`]: {
+							data: [
+								{
+									id: "amazon/nova-2-lite-v1",
+									context_length: 100_000,
+									top_provider: { max_completion_tokens: 5_000 },
+									architecture: { input_modalities: ["text"] },
+									supported_parameters: ["tools"],
+								},
+								{ id: "anthropic/claude-3.7-sonnet" },
+							],
+						},
+					});
+					expect(described(registry, "kilo", "amazon/nova-2-lite-v1")).toEqual(stated);
+					expect(described(registry, "kilo", "anthropic/claude-3.7-sonnet")).toEqual(
+						catalog("kilo", "anthropic/claude-3.7-sonnet"),
+					);
+				});
+
+				test("OpenRouter, whose chat mapper reads supported_parameters and architecture", async () => {
+					const registry = await atGateway("openrouter", {
+						[`${GATEWAY}/models`]: {
+							data: [
+								// States reasoning through `supported_parameters`, and nothing of input.
+								{ id: "amazon/nova-2-lite-v1", supported_parameters: ["tools", "reasoning"] },
+								// States its input through the modality summary.
+								{
+									id: "anthropic/claude-3.7-sonnet",
+									context_length: 100_000,
+									top_provider: { max_completion_tokens: 5_000 },
+									supported_parameters: ["tools"],
+									architecture: { modality: "text->text" },
+								},
+							],
+						},
+						// An image runner listed under the id of a catalog chat model that reasons.
+						[`${GATEWAY}/images/models`]: {
+							data: [
+								{ id: "anthropic/claude-3.7-sonnet:thinking", architecture: { output_modalities: ["image"] } },
+							],
+						},
+					});
+					expect(described(registry, "openrouter", "amazon/nova-2-lite-v1")).toEqual(
+						catalog("openrouter", "amazon/nova-2-lite-v1"),
+					);
+					expect(described(registry, "openrouter", "anthropic/claude-3.7-sonnet")).toEqual(stated);
+					const runner = registry.find("openrouter", "anthropic/claude-3.7-sonnet:thinking");
+					expect([runner && modelKind(runner), runner?.reasoning]).toEqual(["image", false]);
+				});
+
+				test("ZenMux, whose mapper reads capabilities.reasoning and a top-level input_modalities", async () => {
+					const registry = await atGateway("zenmux", {
+						[`${GATEWAY}*`]: {
+							data: [
+								{
+									id: "anthropic/claude-opus-4.5",
+									context_length: 100_000,
+									max_completion_tokens: 5_000,
+									input_modalities: ["text"],
+									capabilities: { reasoning: false },
+								},
+								{ id: "anthropic/claude-3.7-sonnet" },
+							],
+						},
+					});
+					expect(described(registry, "zenmux", "anthropic/claude-opus-4.5")).toEqual(stated);
+					expect(described(registry, "zenmux", "anthropic/claude-3.7-sonnet")).toEqual(
+						catalog("zenmux", "anthropic/claude-3.7-sonnet"),
+					);
+				});
+
+				test("vLLM, whose mapper reads max_model_len and gives Qwen 3.8 reasoning by its id", async () => {
+					// vLLM bundles no rows, so what the endpoint states is all there is to read.
+					const registry = await atGateway("vllm", {
+						[`${GATEWAY}*`]: {
+							data: [
+								{
+									id: "Qwen/Qwen3.8-32B",
+									max_model_len: 100_000,
+									max_completion_tokens: 5_000,
+									architecture: { input_modalities: ["text", "image"] },
+									supports_reasoning: false,
+								},
+								// Its own `max_model_len` outranks the table's `context_length`.
+								{ id: "Qwen/Qwen3.8-27B", context_length: 32_768, max_model_len: 65_536 },
+							],
+						},
+					});
+					expect(described(registry, "vllm", "Qwen/Qwen3.8-32B")).toEqual({ ...stated, input: ["text", "image"] });
+					expect(described(registry, "vllm", "Qwen/Qwen3.8-27B")).toMatchObject({
+						contextWindow: 65_536,
+						reasoning: true,
+					});
+				});
+
+				test("Ollama, whose list its native /api/show fills in", async () => {
+					const show: Route = ({ body }) =>
+						body?.model === "qwen3-vl:8b"
+							? {
+									capabilities: ["completion", "vision", "thinking"],
+									model_info: { "qwen3vl.context_length": 262_144 },
+								}
+							: new Response("", { status: 404 });
+					const registry = await atGateway("ollama", {
+						// A gateway in front of Ollama describes one row itself and has no /api/show for it.
+						[`${GATEWAY}/models`]: {
+							data: [
+								{
+									id: "gemma4:31b",
+									context_length: 100_000,
+									max_completion_tokens: 5_000,
+									architecture: { input_modalities: ["text", "image"] },
+									supports_reasoning: false,
+								},
+								{ id: "qwen3-vl:8b" },
+							],
+						},
+						"https://gateway.example/api/show": show,
+					});
+					expect(described(registry, "ollama", "gemma4:31b")).toEqual({ ...stated, input: ["text", "image"] });
+					expect(described(registry, "ollama", "qwen3-vl:8b")).toMatchObject({
+						contextWindow: 262_144,
+						input: ["text", "image"],
+						reasoning: true,
+					});
+				});
+
+				test("Ollama Cloud, whose rows come from /api/tags and /api/show", async () => {
+					const show: Route = ({ body }) =>
+						body?.model === "kimi-k2.6"
+							? { capabilities: ["completion"], model_info: { "kimi.context_length": 100_000 } }
+							: new Response("", { status: 404 });
+					const registry = await atGateway("ollama-cloud", {
+						[`${GATEWAY}/api/tags`]: { models: [{ model: "gemini-3-flash-preview" }, { model: "kimi-k2.6" }] },
+						[`${GATEWAY}/api/show`]: show,
+					});
+					// /api/show says nothing of Gemini 3 Flash: the catalog's limits stay.
+					expect(described(registry, "ollama-cloud", "gemini-3-flash-preview")).toEqual(
+						catalog("ollama-cloud", "gemini-3-flash-preview"),
+					);
+					expect(described(registry, "ollama-cloud", "kimi-k2.6")).toMatchObject({
+						contextWindow: 100_000,
+						input: ["text"],
+						reasoning: false,
+					});
+				});
+
+				test("Fireworks, whose control-plane mapper reads contextLength and supportsImageInput", async () => {
+					const record = (id: string, extra: Json = {}) => ({
+						name: `accounts/fireworks/models/${id}`,
+						supportsServerless: true,
+						state: "READY",
+						...extra,
+					});
+					const registry = await atGateway("fireworks", {
+						"https://gateway.example/v1/accounts/fireworks/models*": {
+							models: [
+								record("kimi-k2.6", { contextLength: 100_000, supportsImageInput: false }),
+								record("glm-5.3-flash"),
+							],
+						},
+					});
+					expect(described(registry, "fireworks", "kimi-k2.6")).toEqual({
+						...catalog("fireworks", "kimi-k2.6"),
+						contextWindow: 100_000,
+						input: ["text"],
+					});
+					expect(described(registry, "fireworks", "glm-5.3-flash")).toEqual(catalog("fireworks", "glm-5.3-flash"));
+				});
+
+				test("Vercel AI Gateway, whose mapper reads tags, context_window and max_tokens", async () => {
+					const registry = await atGateway("vercel-ai-gateway", {
+						[`${GATEWAY}*`]: {
+							data: [
+								// The table's own names and an effort ladder, beside the tags.
+								{
+									id: "anthropic/claude-fable-5",
+									tags: ["tool-use", "reasoning", "vision"],
+									context_length: 100_000,
+									reasoning: { supported_efforts: ["low", "high"] },
+								},
+								{
+									id: "anthropic/claude-haiku-4.5",
+									tags: ["tool-use"],
+									context_window: 100_000,
+									max_tokens: 5_000,
+								},
+							],
+						},
+					});
+					expect(described(registry, "vercel-ai-gateway", "anthropic/claude-fable-5")).toEqual({
+						...catalog("vercel-ai-gateway", "anthropic/claude-fable-5"),
+						contextWindow: 100_000,
+						maxTokens: 100_000,
+						efforts: [Effort.Low, Effort.High],
+					});
+					expect(described(registry, "vercel-ai-gateway", "anthropic/claude-haiku-4.5")).toEqual(stated);
+				});
+
+				test("Cloudflare AI Gateway, on the Anthropic-shaped list mapper", async () => {
+					const registry = await atGateway("cloudflare-ai-gateway", {
+						[`${GATEWAY}*`]: {
+							data: [
+								{
+									id: "alibaba/qwen3.7-plus",
+									max_input_tokens: 100_000,
+									max_tokens: 5_000,
+									architecture: { input_modalities: ["text"] },
+									supported_parameters: ["tools"],
+								},
+								{ id: "alibaba/qwen3.8-max" },
+							],
+						},
+					});
+					expect(described(registry, "cloudflare-ai-gateway", "alibaba/qwen3.7-plus")).toEqual(stated);
+					expect(described(registry, "cloudflare-ai-gateway", "alibaba/qwen3.8-max")).toEqual(
+						catalog("cloudflare-ai-gateway", "alibaba/qwen3.8-max"),
+					);
+				});
+
+				test("Xiaomi and its Token Plan regions", async () => {
+					const rows = {
+						data: [
+							{
+								id: "mimo-v2.5",
+								context_length: 100_000,
+								max_completion_tokens: 5_000,
+								architecture: { input_modalities: ["text"] },
+								supports_reasoning: false,
+							},
+							{ id: "mimo-v2.6-flash" },
+						],
+					};
+					for (const providerId of ["xiaomi", "xiaomi-token-plan-sgp"]) {
+						const registry = await atGateway(providerId, { [`${GATEWAY}*`]: rows });
+						expect(offered(registry, providerId)).toEqual(["mimo-v2.5", "mimo-v2.6-flash"]);
+						expect(described(registry, providerId, "mimo-v2.5")).toEqual(stated);
+						expect(described(registry, providerId, "mimo-v2.6-flash")).toEqual(
+							catalog(providerId, "mimo-v2.6-flash"),
+						);
+					}
+				});
+
+				test("NanoGPT, whose detailed roster names its output cap max_output_tokens", async () => {
+					const registry = await atGateway("nanogpt", {
+						[`${GATEWAY}*`]: {
+							data: [
+								{
+									id: "Gemma-4-26B-A4B-MeroMero",
+									context_length: 100_000,
+									max_output_tokens: 5_000,
+									architecture: { input_modalities: ["text"] },
+									supports_reasoning: false,
+								},
+								{ id: "Gemma-4-31B-Claude-4.6-Opus-Reasoning-Distilled" },
+							],
+						},
+					});
+					expect(described(registry, "nanogpt", "Gemma-4-26B-A4B-MeroMero")).toEqual(stated);
+					expect(described(registry, "nanogpt", "Gemma-4-31B-Claude-4.6-Opus-Reasoning-Distilled")).toEqual(
+						catalog("nanogpt", "Gemma-4-31B-Claude-4.6-Opus-Reasoning-Distilled"),
+					);
+				});
+
+				test("Wafer Serverless, whose mapper reads the row's wafer envelope", async () => {
+					const registry = await atGateway("wafer-serverless", {
+						[`${GATEWAY}*`]: {
+							data: [
+								{
+									id: "Kimi-K3",
+									max_completion_tokens: 5_000,
+									wafer: { capabilities: { reasoning: false, vision: false }, context_length: 100_000 },
+								},
+								{ id: "Kimi-K2.6" },
+							],
+						},
+					});
+					expect(described(registry, "wafer-serverless", "Kimi-K3")).toEqual(stated);
+					expect(described(registry, "wafer-serverless", "Kimi-K2.6")).toEqual(
+						catalog("wafer-serverless", "Kimi-K2.6"),
+					);
+				});
+			});
+
 			test("native Gemini rows", async () => {
 				const methods = ["generateContent"];
 				writeRawModelsJson({ google: { baseUrl: GATEWAY, ...credentials } });
