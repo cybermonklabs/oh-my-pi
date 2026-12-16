@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- A release build can name itself: `OMP_BUILD_VERSION` (a leading `v` dropped) is compiled into the binary, and `omp --version` prints it, e.g. `omp/18.18.6-sami.20261215-204018`. Without it, `--version` prints the package version as before; the running environment cannot change a compiled binary's value.
+
 ## [18.18.6] - 2026-11-09
 
 ### Added

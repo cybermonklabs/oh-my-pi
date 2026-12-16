@@ -34,6 +34,15 @@ export const MAIN_CONFIG_FILENAMES = ["config.yml", "config.yaml"] as const;
 /** Version (e.g. "1.0.0") */
 export const VERSION: string = version;
 
+/**
+ * The version a build names itself by (`omp --version`): the stamp its build sets in
+ * `PI_BUILD_VERSION` (a fork's release tag, e.g. "18.18.6-sami.20261215-204018"), else VERSION.
+ * Compiled binaries take the stamp at compile time (scripts/compile-binary.ts), so the running
+ * environment cannot change it there. VERSION stays the package version for update checks and
+ * the User-Agent.
+ */
+export const BUILD_VERSION: string = process.env.PI_BUILD_VERSION?.trim() || VERSION;
+
 /** Default User-Agent header string (e.g. "omp/17.2.12") */
 export const USER_AGENT = `omp/${VERSION}`;
 
