@@ -1104,6 +1104,25 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(restored.find("claude", "claude-haiku-5-5")?.contextWindow).toBe(90_000);
 		});
 
+		test("a removed override gives back the endpoint's own value after an offline restart", async () => {
+			const claude = { api: "anthropic-messages", baseUrl: `${ROOT}/claude`, ...credentials };
+			writeRawModelsJson({
+				claude: { ...claude, modelOverrides: { "claude-haiku-5-5": { contextWindow: 50_000 } } },
+			});
+			const fetch = routes({
+				[`${ROOT}/claude/v1/models`]: {
+					data: [{ id: "claude-haiku-5-5", max_input_tokens: 90_000, max_tokens: 900 }],
+				},
+			});
+			const registry = newRegistry(fetch);
+			await registry.refreshProvider("claude", "online");
+			const overridden = registry.find("claude", "claude-haiku-5-5");
+			expect([overridden?.contextWindow, overridden?.maxTokens]).toEqual([50_000, 900]);
+			rewriteModelsJson({ claude });
+			const restored = newRegistry(offline).find("claude", "claude-haiku-5-5");
+			expect([restored?.contextWindow, restored?.maxTokens]).toEqual([90_000, 900]);
+		});
+
 		test("a vendor-protocol entry's cached list is asked again after thirty minutes", async () => {
 			writeRawModelsJson({
 				"claude-team": { api: "anthropic-messages", baseUrl: `${ROOT}/claude`, ...credentials },
