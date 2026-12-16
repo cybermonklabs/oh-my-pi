@@ -100,11 +100,13 @@ describe("RefusalWalk", () => {
 		expect(walk.skips(codex)).toBe(false);
 	});
 
-	// A call a model-call guard held sent nothing: no provider judged the content, whatever the guard's reason says.
+	// A call a model-call guard held sent nothing: no provider judged the content, even when the guard's reason
+	// carries the refusal code. The same text from a provider is the refusal, so these rows can fail.
+	const HELD_REASON = "held after an earlier failure (code=cyber_policy)";
 	it("drops nothing after a call a model-call guard held", () => {
 		const walk = new RefusalWalk();
-		const held = new ModelCallRefusedError(openai, "held: cyber_policy");
-		expect(AIError.isCyberPolicyRefusal(held)).toBe(true);
+		expect(AIError.isCyberPolicyRefusal(new Error(HELD_REASON))).toBe(true);
+		const held = new ModelCallRefusedError(openai, HELD_REASON);
 		expect(walk.note(openai, held)).toBe(false);
 		expect(walk.skips(codex)).toBe(false);
 	});
@@ -112,9 +114,9 @@ describe("RefusalWalk", () => {
 	// The same hold, wrapped as a native compaction failure's cause: still nothing was sent.
 	it("drops nothing after a held call wrapped in a native compaction failure", () => {
 		const walk = new RefusalWalk();
-		const wrapped = new NativeCompactionError(new ModelCallRefusedError(openai, "held: cyber_policy"));
-		expect(AIError.isCyberPolicyRefusal(wrapped)).toBe(true);
+		const wrapped = new NativeCompactionError(new ModelCallRefusedError(openai, HELD_REASON));
 		expect(walk.note(openai, wrapped)).toBe(false);
+		expect(walk.note(openai, new NativeCompactionError(new Error(HELD_REASON)))).toBe(true);
 	});
 
 	// A provider's refusal wrapped as a native compaction failure's cause is the refusal.

@@ -28,7 +28,15 @@ export interface GatewayErrorClassification {
  *     all require boundaries so they don't collide with provider field names.
  */
 export function classifyGatewayError(err: unknown): GatewayErrorClassification {
-	const message = err instanceof Error ? err.message : String(err);
+	// A failed reply (an assistant message) is classified as itself, so a held call's reply stays one.
+	const message =
+		err instanceof Error
+			? err.message
+			: typeof err === "object" &&
+				  err !== null &&
+				  typeof (err as { errorMessage?: unknown }).errorMessage === "string"
+				? (err as { errorMessage: string }).errorMessage
+				: String(err);
 
 	// 0. A content refusal, read before any status.
 	if (isCyberPolicyRefusal(err)) {

@@ -64,7 +64,8 @@ export function selectorCandidates(
  * tries each of its {@link selectorCandidates} in turn, moving on when an
  * attempt answers with an error status; any other request goes to the routes
  * as it is. After OpenAI refuses the request with `cyber_policy`, its walk
- * sends it to no other OpenAI or unknown-family model (`refusal-walk.ts`); each
+ * sends it to no other OpenAI or unknown-family model (`refusal-walk.ts`), and
+ * the refusal is the answer unless a later model serves the request; each
  * request walks on its own.
  */
 export function createSelectorRouter(
@@ -131,29 +132,26 @@ export function createSelectorRouter(
 				return undefined;
 			}
 		});
-		// Whether the gateway would send this request to the candidate at
-		// `index`: admitted, with a credential dispatch can resolve under the
-		// session it uses (the registry's auth:none sentinel alone does not
-		// establish that). Judged as things are now.
-		const candidateCanServe = async (index: number): Promise<boolean> => {
-			const admission = admissions[index];
-			if (!admission || "status" in admission) return false;
-			try {
-				return await gatewayCanServe(storage, admission.model, admission.sessionId, req.signal);
-			} catch {
-				req.signal.throwIfAborted();
-				return false;
-			}
-		};
 		// A later candidate is a fallback only if the gateway would send this
-		// request to it and this request's walk does not skip it after a refusal.
-		// Each candidate judges the later ones as they are now.
+		// request to it: admitted, with a credential dispatch can resolve under
+		// the session it uses (the registry's auth:none sentinel alone does not
+		// establish that), and not skipped by this request's walk after a
+		// refusal. Each candidate judges the later ones as they are now.
 		const laterCandidateUsable = async (from: number): Promise<boolean> => {
 			for (let next = from; next < candidates.length; next++) {
-				if (!walk.skips(candidates[next]) && (await candidateCanServe(next))) return true;
+				if (walk.skips(candidates[next])) continue;
+				const admission = admissions[next];
+				if (!admission || "status" in admission) continue;
+				try {
+					if (await gatewayCanServe(storage, admission.model, admission.sessionId, req.signal)) return true;
+				} catch {
+					req.signal.throwIfAborted();
+				}
 			}
 			return false;
 		};
+		// OpenAI's refusal of this request, once a candidate returned it.
+		let refusal: Response | undefined;
 		for (const [index, model] of candidates.entries()) {
 			if (walk.skips(model)) continue;
 			// A fallback the gateway refuses for this request before sending
@@ -161,10 +159,6 @@ export function createSelectorRouter(
 			// selected model itself is sent, so its refusal reaches the client.
 			const admission = admissions[index];
 			if (index > 0 && admission && "status" in admission) continue;
-			// After the refusal, a candidate the gateway cannot send to is no
-			// answer to the refused request: it is passed over, so the refusal
-			// stays what the client gets when no other candidate serves.
-			if (walk.refused && !(await candidateCanServe(index))) continue;
 			// A later candidate that can serve could take this request, so fast-fail
 			// its rate limit and move on; the last usable candidate keeps its retries.
 			const nextCandidateUsable =
@@ -179,19 +173,27 @@ export function createSelectorRouter(
 				walk.note(model, { code: AIError.responseErrorCode(await response.clone().text()) })
 			) {
 				logger.warn("auth-gateway stdio attempt refused", { selector, model: key, status: response.status });
+				refusal ??= response;
 				continue;
 			}
 			// Success and a client cancellation (499) return the reply as it is. A
 			// 400 is the request's own fault, so no other candidate would fare
-			// better: return it rather than walk on. Fast-failing a model is final
-			// here — there is no second pass, which is the point: the provider
-			// ladder is the latency being removed, and the last candidate still
-			// keeps its full retries.
-			if (response.status < 400 || response.status === 499 || response.status === 400) return response;
+			// better: the walk ends with it. Fast-failing a model is final here —
+			// there is no second pass, which is the point: the provider ladder is
+			// the latency being removed, and the last candidate still keeps its
+			// full retries.
+			if (response.status < 400 || response.status === 499) return response;
+			// After the refusal, a later candidate that answers with an error (its
+			// own 400, a rate limit, a 5xx, a credential it has not got) answers
+			// nothing: the client gets the refusal, which no retry cures, rather
+			// than the fallback's failure, which invites a retry that sends the
+			// refused content to OpenAI again.
+			if (response.status === 400) return refusal ?? response;
 			logger.warn("auth-gateway stdio attempt failed", { selector, model: key, status: response.status });
 		}
-		// No candidate served: return the last candidate's actual response.
-		return response;
+		// No candidate served: the refusal when OpenAI refused the request, else
+		// the last candidate's actual response.
+		return refusal ?? response;
 	};
 	return { route, close: () => router.close() };
 }

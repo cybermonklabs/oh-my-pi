@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { createSelectorRouter } from "@oh-my-pi/pi-coding-agent/cli/auth-gateway-stdio";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { installModelCooldownGuard } from "@oh-my-pi/pi-coding-agent/session/model-cooldown-guard";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
@@ -93,10 +94,20 @@ interface Setup {
 	rateLimited?: Record<string, number>;
 	/** Anthropic's provider has auth configured but no key to send (a key command printing nothing). */
 	keylessAnthropic?: boolean;
+	/** The name the OpenAI models' provider is registered under. */
+	openAiProvider?: string;
 }
 
 /** A router over `gpt-5.5` and its chain; `requests` counts each model's requests at the upstream. */
-function setup({ status, code, chain, anthropicRejects = [], rateLimited = {}, keylessAnthropic = false }: Setup) {
+function setup({
+	status,
+	code,
+	chain,
+	anthropicRejects = [],
+	rateLimited = {},
+	keylessAnthropic = false,
+	openAiProvider = OPENAI,
+}: Setup) {
 	mockSchedulerWaitWithClock();
 	const requests: Record<string, number> = {};
 	const server = Bun.serve({
@@ -134,7 +145,7 @@ function setup({ status, code, chain, anthropicRejects = [], rateLimited = {}, k
 	cleanups.push(() => root.removeSync());
 	const authStorage = createInMemoryAuthStorage();
 	cleanups.push(() => authStorage.close());
-	authStorage.keys.setRuntime(OPENAI, "fixture-key");
+	authStorage.keys.setRuntime(openAiProvider, "fixture-key");
 	if (!keylessAnthropic) authStorage.keys.setRuntime(ANTHROPIC, "fixture-key");
 	const modelRegistry = new ModelRegistry(authStorage, root.join("models.yml"), {
 		cacheDbPath: root.join("models.db"),
@@ -148,7 +159,7 @@ function setup({ status, code, chain, anthropicRejects = [], rateLimited = {}, k
 		contextWindow: 200_000,
 		maxTokens: 4_096,
 	});
-	modelRegistry.registerProvider(OPENAI, {
+	modelRegistry.registerProvider(openAiProvider, {
 		api: "openai-responses",
 		apiKey: "fixture-key",
 		baseUrl: server.url.origin,
@@ -163,26 +174,29 @@ function setup({ status, code, chain, anthropicRejects = [], rateLimited = {}, k
 	const settings = Settings.isolated({
 		"retry.maxRetries": 3,
 		"retry.maxDelayMs": 310_000,
-		"retry.fallbackChains": { [`${OPENAI}/${PRIMARY}`]: chain },
+		"retry.fallbackChains": { [`${openAiProvider}/${PRIMARY}`]: chain },
 	});
 	const router = createSelectorRouter(authStorage, settings, modelRegistry);
 	cleanups.push(() => router.close());
 	// The refusal skips OpenAI's family; Anthropic's models are of another family.
-	expect([PRIMARY, FALLBACK].map(id => modelRegistry.find(OPENAI, id)?.identity.class)).toEqual(["openai", "openai"]);
+	expect([PRIMARY, FALLBACK].map(id => modelRegistry.find(openAiProvider, id)?.identity.class)).toEqual([
+		"openai",
+		"openai",
+	]);
 	expect([SONNET, HAIKU].map(id => modelRegistry.find(ANTHROPIC, id)?.identity.class)).toEqual([
 		"anthropic",
 		"anthropic",
 	]);
-	return { requests, router };
+	return { requests, router, modelRegistry };
 }
 
-/** A non-streamed Responses request naming `model`. */
-function post(model: string): Request {
+/** A non-streamed Responses request naming `model` of `provider`. */
+function post(model: string, provider = OPENAI): Request {
 	return new Request("http://stdio/v1/responses", {
 		method: "POST",
 		headers: { "content-type": "application/json" },
 		body: JSON.stringify({
-			model: `${OPENAI}/${model}`,
+			model: `${provider}/${model}`,
 			stream: false,
 			input: [{ type: "message", role: "user", content: "How do I harden this server?" }],
 		}),
@@ -236,8 +250,8 @@ describe("omp auth-gateway stdio after the selected OpenAI model rejects a reque
 	});
 
 	// Only the refused attempt walks on: a later candidate's own 400 is the request's fault, as before, and ends
-	// the walk there.
-	it("returns a later candidate's own 400 after the refusal, without trying the next one", async () => {
+	// the walk there. The client gets the refusal: no other model answered the request.
+	it("ends with the refusal at a later candidate's own 400, without trying the next one", async () => {
 		const { router, requests } = setup({
 			status: 403,
 			code: "cyber_policy",
@@ -248,8 +262,50 @@ describe("omp auth-gateway stdio after the selected OpenAI model rejects a reque
 		const response = await router.route(post(PRIMARY));
 
 		expect(response.status).toBe(400);
+		expect(await response.text()).toContain("Synthetic fixture rejection");
 		expect(requests).toEqual({ [PRIMARY]: 1, [SONNET]: 1 });
 	});
+
+	// After the refusal, a later candidate that fails (its rate limit outlasting its retries, here) answers nothing:
+	// the client gets the refusal, which no retry cures, not the fallback's failure, which invites one.
+	it("ends with the refusal when the last candidate the refusal leaves fails", async () => {
+		const { router, requests } = setup({
+			status: 403,
+			code: "cyber_policy",
+			chain: [`${ANTHROPIC}/${SONNET}`, `${OPENAI}/${FALLBACK}`],
+			rateLimited: { [SONNET]: Number.POSITIVE_INFINITY },
+		});
+
+		const response = await router.route(post(PRIMARY));
+
+		expect(requests[PRIMARY]).toBe(1);
+		expect(requests[SONNET]).toBeGreaterThanOrEqual(1);
+		expect(requests[FALLBACK]).toBeUndefined();
+		expect(response.status).toBe(400);
+		const text = await response.text();
+		expect(text).toContain("Synthetic fixture rejection");
+		expect(text).not.toContain("Synthetic rate limit");
+	});
+
+	// A cooling route the model-cooldown guard holds sends nothing, so no provider refused it, even when its
+	// selector reads like a refusal code: the walk goes on to the OpenAI fallback, as for any held route.
+	it.each([OPENAI, "fixture-cyber_policy-openai"])(
+		"walks a cooling route held by the cooldown guard on to the OpenAI fallback: %s",
+		async provider => {
+			const { router, requests, modelRegistry } = setup({
+				status: 403,
+				code: "other_error",
+				chain: [`${provider}/${FALLBACK}`],
+				openAiProvider: provider,
+			});
+			modelRegistry.suppressSelector(`${provider}/${PRIMARY}`, Date.now() + 60_000, "error");
+			cleanups.push(installModelCooldownGuard(modelRegistry, {}));
+
+			const response = await router.route(post(PRIMARY, provider));
+
+			expect({ status: response.status, requests }).toEqual({ status: 200, requests: { [FALLBACK]: 1 } });
+		},
+	);
 
 	// Both behaviours of one walk together. The refusal drops the OpenAI fallback, so Claude is the last candidate
 	// this request can go to: it keeps its provider retries through a 429 rather than fast-failing to a fallback
@@ -303,5 +359,121 @@ describe("omp auth-gateway stdio after the selected OpenAI model rejects a reque
 		const text = await response.text();
 		expect(text).toContain("Synthetic fixture rejection");
 		expect(text).not.toContain("No credential available");
+	});
+});
+
+describe("omp auth-gateway stdio image generation after the selected OpenAI model rejects a prompt", () => {
+	const GEMINI = "fixture-gemini";
+	const OPENAI_IMAGE = "gpt-image-1";
+	const GEMINI_IMAGE = "gemini-2.5-flash-image";
+
+	/**
+	 * A router over `gpt-image-1`, which the upstream rejects with `status`/`code`, and its Gemini fallback. The
+	 * stdio selector resolves only models of a selectable kind, and the OpenAI Images API serves kind `image`, so
+	 * GPT Image is reached as a Gemini-API proxy serves it: an OpenAI model, by its catalog identity, on the
+	 * gateway's image route.
+	 */
+	function imageSetup(status: number, code: string) {
+		mockSchedulerWaitWithClock();
+		const sent: string[] = [];
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(request) {
+				const path = new URL(request.url).pathname;
+				if (path.endsWith(`/models/${OPENAI_IMAGE}:generateContent`)) {
+					sent.push(OPENAI_IMAGE);
+					return Response.json(
+						{ error: { type: "invalid_request_error", code, message: "Synthetic fixture rejection" } },
+						{ status },
+					);
+				}
+				if (path.endsWith(`/models/${GEMINI_IMAGE}:generateContent`)) {
+					sent.push(GEMINI_IMAGE);
+					return Response.json({
+						candidates: [
+							{
+								content: { parts: [{ inlineData: { data: "aW1hZ2U=", mimeType: "image/png" } }] },
+								finishReason: "STOP",
+							},
+						],
+						usageMetadata: { promptTokenCount: 3, candidatesTokenCount: 4, totalTokenCount: 7 },
+					});
+				}
+				return new Response("not found", { status: 404 });
+			},
+		});
+		cleanups.push(() => server.stop(true));
+		const root = TempDir.createSync("@pi-stdio-image-refusal-");
+		cleanups.push(() => root.removeSync());
+		const authStorage = createInMemoryAuthStorage();
+		cleanups.push(() => authStorage.close());
+		authStorage.keys.setRuntime(OPENAI, "fixture-key");
+		authStorage.keys.setRuntime(GEMINI, "fixture-key");
+		const modelRegistry = new ModelRegistry(authStorage, root.join("models.yml"), {
+			cacheDbPath: root.join("models.db"),
+		});
+		const spec = (id: string) => ({
+			id,
+			name: id,
+			reasoning: false,
+			input: ["text" as const],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 32_000,
+			maxTokens: 4_096,
+		});
+		modelRegistry.registerProvider(OPENAI, {
+			api: "google-generative-ai",
+			apiKey: "fixture-key",
+			baseUrl: server.url.origin,
+			models: [spec(OPENAI_IMAGE)],
+		});
+		modelRegistry.registerProvider(GEMINI, {
+			api: "google-generative-ai",
+			apiKey: "fixture-key",
+			baseUrl: server.url.origin,
+			models: [spec(GEMINI_IMAGE)],
+		});
+		const settings = Settings.isolated({
+			"retry.maxRetries": 0,
+			"retry.fallbackChains": { [`${OPENAI}/${OPENAI_IMAGE}`]: [`${GEMINI}/${GEMINI_IMAGE}`] },
+		});
+		const router = createSelectorRouter(authStorage, settings, modelRegistry);
+		cleanups.push(() => router.close());
+		// The refusal skips OpenAI's family; the Gemini image model is of another.
+		expect(modelRegistry.find(OPENAI, OPENAI_IMAGE)?.identity.class).toBe("openai");
+		expect(modelRegistry.find(GEMINI, GEMINI_IMAGE)?.identity.class).toBe("gemini");
+		const generate = () =>
+			router.route(
+				new Request("http://stdio/v1/images/generations", {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({
+						model: `${OPENAI}/${OPENAI_IMAGE}`,
+						prompt: "paint a lighthouse",
+						response_format: "b64_json",
+					}),
+				}),
+			);
+		return { sent, generate };
+	}
+
+	// Control: an ordinary 403 walks on to the Gemini image model, so the refusal row can fail.
+	it("walks an ordinary 403 on to the Gemini image model (control)", async () => {
+		const { sent, generate } = imageSetup(403, "other_error");
+
+		const response = await generate();
+
+		expect({ status: response.status, sent }).toEqual({ status: 200, sent: [OPENAI_IMAGE, GEMINI_IMAGE] });
+	});
+
+	// Image routes have no chat admission: the walk sends the refused prompt on to the image model of another
+	// family, as the gateway dispatches it.
+	it("walks a cyber_policy refusal on to the Gemini image model", async () => {
+		const { sent, generate } = imageSetup(400, "cyber_policy");
+
+		const response = await generate();
+
+		expect({ status: response.status, sent }).toEqual({ status: 200, sent: [OPENAI_IMAGE, GEMINI_IMAGE] });
 	});
 });

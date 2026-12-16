@@ -27,7 +27,6 @@ import {
 } from "@oh-my-pi/pi-ai";
 import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { ModelCallRefusedError } from "@oh-my-pi/pi-ai/model-call-guard";
 import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/providers/openai-codex-compaction";
 import type { OpenAICodexCompactionBody } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import type { InputItem as CodexInputItem } from "@oh-my-pi/pi-ai/providers/openai-codex/request-transformer";
@@ -1842,14 +1841,6 @@ function selectNativeCompactionError(previousError: unknown, nextError: unknown)
 }
 
 /**
- * Whether `err` is OpenAI's own `cyber_policy` refusal of a request that went out. A call a model-call guard held
- * sent nothing, whatever its reason names, so it is none.
- */
-function isProviderRefusal(err: unknown): boolean {
-	return !(err instanceof ModelCallRefusedError) && AIError.isCyberPolicyRefusal(err);
-}
-
-/**
  * User-facing placeholder summary for a provider-native remote compaction.
  *
  * `inputTokens` is the compaction request's provider-reported input usage
@@ -2022,7 +2013,7 @@ export async function compact(
 				signal?.aborted ||
 				!canCompactBeforeTail ||
 				// OpenAI's `cyber_policy` refusal ends the request it answers, whatever else its text reads as.
-				isProviderRefusal(err) ||
+				AIError.isCyberPolicyRefusal(err) ||
 				!AIError.is(AIError.classify(err), AIError.Flag.ContextOverflow)
 			) {
 				throw err;
@@ -2208,7 +2199,7 @@ export async function compact(
 				// OpenAI's `cyber_policy` refusal ends the request it answers: the same history goes over no other
 				// protocol, to no configured summary endpoint and to no local summary. The caller's own walk reads
 				// the refusal as this failure's cause.
-				if (isProviderRefusal(err)) throw new NativeCompactionError(err);
+				if (AIError.isCyberPolicyRefusal(err)) throw new NativeCompactionError(err);
 				nativeCompactionError = selectNativeCompactionError(nativeCompactionError, err);
 				// Claim the V1 fallback only when the V1 block below will run.
 				logger.warn(
@@ -2289,7 +2280,7 @@ export async function compact(
 				// summarization" and keep compaction running on an aborted signal.
 				if (signal?.aborted) throw err;
 				// As for V2: a refusal ends the request, before any other send.
-				if (isProviderRefusal(err)) throw new NativeCompactionError(err);
+				if (AIError.isCyberPolicyRefusal(err)) throw new NativeCompactionError(err);
 				nativeCompactionError = selectNativeCompactionError(nativeCompactionError, err);
 				logger.warn("OpenAI remote compaction failed", {
 					error: err instanceof Error ? err.message : String(err),

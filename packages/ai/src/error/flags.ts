@@ -262,10 +262,15 @@ const EMPTY_RESPONSE_PATTERN = /\bthought-only response without final output\b/i
 const MALFORMED_RESPONSE_FINISH_PATTERN = /\bfinish reason:\s*MALFORMED_RESPONSE\b/i;
 const CONTENT_FILTER_PATTERN = /\b(?:incomplete:\s*)?content_filter\b/i;
 /**
- * OpenAI's refusal of content it flags for cybersecurity risk: the `cyber_policy` code, and the sentences
- * its message carries when a body or event arrives without that code.
+ * OpenAI's refusal of content it flags for cybersecurity risk, as text carries it: the `cyber_policy` code in a code
+ * position (`code=cyber_policy`, a body's `"code": "cyber_policy"`), or a sentence OpenAI's message carries when a
+ * body or event arrives without that code. The bare word anywhere else (a provider name, a model id, a guard's
+ * reason) is no refusal.
  */
-const CYBER_POLICY_PATTERN = /\bcyber_policy\b|trusted access for cyber|\bflagged for possible cybersecurity risk\b/i;
+const CYBER_POLICY_PATTERN =
+	/\bcode\b["']?\s*[:=]\s*["']?cyber_policy\b|trusted access for cyber|\bflagged for possible cybersecurity risk\b/i;
+/** OpenAI's refusal as a structured `code` field carries it. */
+const CYBER_POLICY_CODE = /^cyber_policy$/i;
 export const ANTHROPIC_ACCOUNT_POLICY_PATTERN =
 	/\b(?:oauth_not_allowed_for_organization|permission_error)\b|\bOAuth authentication is currently not allowed for this organization\b/i;
 
@@ -924,7 +929,7 @@ export function classify(error: unknown, api?: Api): number {
 				kinds |= (link as { errorId: number }).errorId & KIND_MASK;
 			}
 			if ("code" in link && typeof link.code === "string") {
-				if (CYBER_POLICY_PATTERN.test(link.code)) {
+				if (CYBER_POLICY_CODE.test(link.code)) {
 					kinds |= Flag.ContentBlocked;
 				} else if (ANTHROPIC_ACCOUNT_POLICY_PATTERN.test(link.code)) {
 					kinds |= Flag.AccountPolicy;
@@ -1018,6 +1023,8 @@ export function classify(error: unknown, api?: Api): number {
 		link = typeof link === "object" && "cause" in link ? (link as { cause: unknown }).cause : undefined;
 	}
 
+	// A held call sent nothing, so no provider judged its content, whatever its reason's text reads as.
+	if (isHeldModelCall(error)) kinds &= ~Flag.ContentBlocked;
 	return kinds !== 0 ? create(withoutContradictedConnection(kinds, status(error))) : (status(error) ?? 0);
 }
 
@@ -1037,18 +1044,49 @@ export function isAccountPolicyError(error: unknown, api?: Api): boolean {
 }
 
 /**
+ * The failures of model calls a model-call guard held (`model-call-guard.ts`): each `ModelCallRefusedError`, and the
+ * failed reply a held stream ends with. Kept by identity, so a failure's own object carries the fact, never its text.
+ */
+const heldModelCalls = new WeakSet<object>();
+
+/** Records `failure` as the failure of a model call a guard held: no request went out for it. */
+export function markHeldModelCall(failure: object): void {
+	heldModelCalls.add(failure);
+}
+
+/**
+ * Whether `error`, or a cause it wraps (a native compaction failure's, say), is the failure of a model call a guard
+ * held ({@link markHeldModelCall}). No request went out, so no provider judged it.
+ */
+export function isHeldModelCall(error: unknown): boolean {
+	const seen = new Set<object>();
+	let link: unknown = error;
+	while (link !== null && typeof link === "object" && !seen.has(link)) {
+		if (heldModelCalls.has(link)) return true;
+		seen.add(link);
+		link = "cause" in link ? link.cause : undefined;
+	}
+	return false;
+}
+
+/**
  * Whether `error` (an error, its causes, an assistant message or a message string) is OpenAI's
  * `cyber_policy` refusal. No credential, route or retry cures it, and every copy sent again adds a
  * refusal to the organization's record, so a caller ends the model call instead of sending it again.
+ *
+ * It is read from the error's code: a `code` field, the code in a code position of the text, or OpenAI's own
+ * sentence for it ({@link CYBER_POLICY_PATTERN}); never from the word in a provider name, a model id or a reason. A
+ * call a model-call guard held ({@link isHeldModelCall}) is no refusal, whatever its reason carries.
  */
 export function isCyberPolicyRefusal(error: unknown): boolean {
+	if (isHeldModelCall(error)) return false;
 	const seen = new Set<object>();
 	let link: unknown = error;
 	while (link !== undefined && link !== null) {
 		if (typeof link === "string") return CYBER_POLICY_PATTERN.test(link);
 		if (typeof link !== "object" || seen.has(link)) return false;
 		seen.add(link);
-		if ("code" in link && typeof link.code === "string" && CYBER_POLICY_PATTERN.test(link.code)) return true;
+		if ("code" in link && typeof link.code === "string" && CYBER_POLICY_CODE.test(link.code)) return true;
 		if (
 			"errorMessage" in link &&
 			typeof link.errorMessage === "string" &&
@@ -1218,6 +1256,8 @@ export function classifyMessage(message: {
 		// auto-retry would loop. Strip Transient so the recovery message surfaces immediately.
 		kinds &= ~Flag.Transient;
 	}
+	// A held call sent nothing, so no provider judged its content, whatever its reason's text reads as.
+	if (isHeldModelCall(message)) kinds &= ~Flag.ContentBlocked;
 	kinds = withoutContradictedConnection(kinds, currentStatus);
 	const id = kinds !== 0 ? create(kinds) : (statusFromId(textId) ?? statusFromId(existingId) ?? currentStatus ?? 0);
 

@@ -1,12 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { addModelCallGuard, ModelCallRefusedError, runInModelCallScope, streamSimple } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { embed } from "@oh-my-pi/pi-ai/embeddings";
 import { rerank } from "@oh-my-pi/pi-ai/rerank";
 import { synthesizeSpeech } from "@oh-my-pi/pi-ai/speech";
 import { submitVideo } from "@oh-my-pi/pi-ai/video";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
-import type { Api, Context, Model } from "@oh-my-pi/pi-ai/types";
+import type { Api, AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai/types";
 
 /**
  * The process-wide model-call checkpoint: a registered guard sees every call before its request is
@@ -83,6 +84,79 @@ describe("model-call guard", () => {
 
 		expect(error).toBeInstanceOf(ModelCallRefusedError);
 		expect((error as Error).message).toBe("held: cyber_policy");
+	});
+
+	// A refusal is read from the error's code: a `code` field, the code in a code position of the text
+	// (`code=cyber_policy`, a body's `"code": "cyber_policy"`), or OpenAI's own sentence for it. The same word in a
+	// provider name, a model id or a guard's reason is no refusal.
+	describe("a cyber_policy refusal is read from the error's code", () => {
+		it.each([
+			["a provider name", "fixture-cyber_policy-openai/gpt-5.5 failed with HTTP 503"],
+			["a model id", "openai/gpt-5.5-cyber_policy failed with HTTP 503"],
+			["a guard's reason", "held: cyber_policy"],
+		])("not from the word in %s", (_where, text) => {
+			expect(AIError.isCyberPolicyRefusal(text)).toBe(false);
+			expect(AIError.isCyberPolicyRefusal(new Error(text))).toBe(false);
+			expect(AIError.isCyberPolicyRefusal({ stopReason: "error", errorMessage: text })).toBe(false);
+			expect(AIError.classifyGatewayError(new Error(text)).message).not.toContain("(code=cyber_policy)");
+		});
+
+		// Control: the code in each code position, and OpenAI's sentence, are refusals, so the rows above can fail.
+		it.each([
+			["a code field", Object.assign(new Error("Request rejected"), { code: "cyber_policy" })],
+			["the code in the text", new Error("400 Request rejected (code=cyber_policy)")],
+			["a body's code", new Error('400 {"error":{"type":"invalid_request_error","code":"cyber_policy"}}')],
+			["OpenAI's sentence", new Error("This content was flagged for possible cybersecurity risk.")],
+		])("from %s (control)", (_where, error) => {
+			expect(AIError.isCyberPolicyRefusal(error)).toBe(true);
+		});
+	});
+
+	// A held call sent nothing, so no provider judged it: it is no refusal even when the guard's reason carries the
+	// code in a code position (a reason quoting an earlier failure, say).
+	describe("a held call is no provider refusal, whatever its reason carries", () => {
+		const reason = "held after an earlier failure (code=cyber_policy)";
+
+		it("for the failure a held stream ends with, which the gateway answers as an ordinary failure", async () => {
+			const model = createMockModel({ id: "gpt-5.5", handler: { content: ["hi"] } });
+			removals.push(addModelCallGuard({ refuse: () => reason }));
+
+			const held = await streamSimple(model, context).result();
+
+			expect(model.calls).toHaveLength(0);
+			expect(AIError.isCyberPolicyRefusal(held)).toBe(false);
+			expect(AIError.classifyGatewayError(held)).toEqual({ status: 502, type: "upstream_error", message: reason });
+		});
+
+		it("for a held request-style call, plain or wrapped as a cause", () => {
+			const model = createMockModel({ id: "gpt-5.5" });
+			const held = new ModelCallRefusedError(model, reason);
+
+			expect(AIError.isCyberPolicyRefusal(held)).toBe(false);
+			expect(AIError.isCyberPolicyRefusal(new Error("native compaction failed", { cause: held }))).toBe(false);
+			expect(AIError.classifyGatewayError(held).type).toBe("upstream_error");
+		});
+
+		it("for a provider's failure built from a held call", async () => {
+			const model = createMockModel({ id: "gpt-5.5" });
+			const output = { role: "assistant", stopReason: "stop" } as AssistantMessage;
+
+			AIError.applyFinalizeResult(output, await AIError.finalize(new ModelCallRefusedError(model, reason)));
+
+			expect(output.errorMessage).toBe(reason);
+			expect(AIError.isCyberPolicyRefusal(output)).toBe(false);
+		});
+
+		// Control: the same text from a provider is a refusal, so the rows above can fail.
+		it("while the same text from a provider is a refusal (control)", async () => {
+			const model = createMockModel({ id: "gpt-5.5", handler: { stopReason: "error", errorMessage: reason } });
+
+			const failed = await streamSimple(model, context).result();
+
+			expect(model.calls).toHaveLength(1);
+			expect(AIError.isCyberPolicyRefusal(failed)).toBe(true);
+			expect(AIError.isCyberPolicyRefusal(new Error(reason))).toBe(true);
+		});
 	});
 
 	// Embeddings, rerank and video submission carry text that can be drawn from a conversation or written by a

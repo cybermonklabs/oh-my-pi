@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { markHeldModelCall } from "./error/flags";
 import type { Api, AssistantMessage, Model, Usage } from "./types";
 import { AssistantMessageEventStream } from "./utils/event-stream";
 
@@ -23,7 +24,10 @@ export interface ModelCallGuard {
 	settled?(model: Model<Api>, outcome: unknown): void;
 }
 
-/** A model call a {@link ModelCallGuard} held: no request was sent. Its message is the guard's reason. */
+/**
+ * A model call a {@link ModelCallGuard} held: no request was sent. Its message is the guard's reason; it is never a
+ * provider's refusal, whatever that reason says (`isHeldModelCall`).
+ */
 export class ModelCallRefusedError extends Error {
 	readonly provider: string;
 	readonly model: string;
@@ -33,6 +37,7 @@ export class ModelCallRefusedError extends Error {
 		this.name = "ModelCallRefusedError";
 		this.provider = model.provider;
 		this.model = model.id;
+		markHeldModelCall(this);
 	}
 }
 
@@ -90,7 +95,7 @@ function emptyUsage(): Usage {
 	};
 }
 
-/** A call a guard held: no request, one error naming the guard's reason. */
+/** A call a guard held: no request, one error naming the guard's reason, marked held (`isHeldModelCall`). */
 function refusedCall(model: Model<Api>, reason: string): AssistantMessageEventStream {
 	const events = new AssistantMessageEventStream();
 	const failure: AssistantMessage = {
@@ -105,6 +110,7 @@ function refusedCall(model: Model<Api>, reason: string): AssistantMessageEventSt
 		timestamp: Date.now(),
 	};
 	events.push({ type: "start", partial: failure });
+	markHeldModelCall(failure);
 	events.push({ type: "error", reason: "error", error: failure });
 	return events;
 }
