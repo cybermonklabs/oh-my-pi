@@ -35,25 +35,29 @@
  * pidfd, its stat and environ are read after that, and each that holds the marker is killed through
  * its pidfd and waited on, round after round until a round finds none. An error other than a vanished
  * process, or a process still running, fails the teardown. Controls check the sampler's and the
- * teardown's rules on stand-ins before the run. Only after a teardown that saw each process exit does
- * the test print its one `result` line, JSON with every figure of the verdict and each process counted
- * at the deciding sample and at the baseline (pid, start time, role and memory), and then its PASS or
- * FAIL line.
+ * teardown's rules on stand-ins before the run. Only after a teardown that saw each process exit, and
+ * the removal of the run's home, does the test print its one `result` line, JSON with every figure of
+ * the verdict and each process counted at the deciding sample and at the baseline (pid, start time,
+ * role and memory), and then its PASS or FAIL line.
  *
  * Gated by `PI_TEST_SUBAGENT_MEMORY_HELPERS=<count>`, the number of helpers: a `PI_TEST_` name, which a
  * test preload that clears the other `PI_` names keeps. At 100 the growth must stay within 4 GiB, and
- * the test prints PASS or FAIL. Any other count prints the figures and no verdict, and so does a host
- * with no smaps_rollup, where Pss may not divide shared pages (gVisor's equals Rss).
+ * the test prints PASS or FAIL. Any other count prints the figures and no verdict, under a title that
+ * says so. At 100 on a host with no /proc/self/smaps_rollup, where Pss may not divide shared pages
+ * (gVisor's equals Rss), the test is skipped before it starts, and prints why.
  *
  *   PI_TEST_SUBAGENT_MEMORY_HELPERS=100 bun test test/subagent-memory.integration.test.ts
  */
 import { describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { readLines, TempDir } from "@oh-my-pi/pi-utils";
+import { quotePosixArgument } from "@oh-my-pi/pi-coding-agent/utils/shell-quote";
+import { $which, hasFsCode, isEnoent, readLines, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 
 const HELPERS_SETTING = Bun.env.PI_TEST_SUBAGENT_MEMORY_HELPERS;
 const VERDICT_HELPERS = 100;
+/** Without it Pss may not divide shared pages, so a run of `VERDICT_HELPERS` could give no verdict. */
+const HAS_ROLLUP = await Bun.file("/proc/self/smaps_rollup").exists();
 const BOUND_BYTES = 4 * 1024 ** 3;
 const BASH_CALLS = 20;
 const PAYLOAD_BYTES = 40 * 1024;
@@ -91,8 +95,17 @@ const KERNEL_PID = new RegExp(`${EVAL_OUTPUT} pid=(\\d+)`);
 const GiB = 1024 ** 3;
 const gib = (bytes: number): string => `${(bytes / GiB).toFixed(2)} GiB`;
 const log = (line: string): void => console.log(`subagent memory: ${line}`);
-const within = (promise: Promise<unknown>, ms: number): Promise<boolean> =>
-	Promise.race([promise.then(() => true), Bun.sleep(ms).then(() => false)]);
+/** Whether `promise` resolves within `ms`; a rejection within them passes through. */
+async function within(promise: Promise<unknown>, ms: number): Promise<boolean> {
+	const timedOut = new Error(`not settled in ${ms} ms`);
+	try {
+		await withTimeout(promise, ms, timedOut);
+		return true;
+	} catch (err) {
+		if (err === timedOut) return false;
+		throw err;
+	}
+}
 
 type Block = { type: "text"; text: string } | { type: "tool_use"; name: string; input: Record<string, unknown> };
 type Message = { role?: string; content?: unknown };
@@ -225,7 +238,7 @@ class Stub {
 
 	/** Fails when the payload cannot be read, so that a short output is a failed call. */
 	#bashCommand(helper: number, call: number): string {
-		return `cat ${this.#payloadPath} && echo "${bashMarker(helper, call)}"`;
+		return `cat ${quotePosixArgument(this.#payloadPath)} && echo "${bashMarker(helper, call)}"`;
 	}
 
 	#taskCall(): Block {
@@ -404,8 +417,7 @@ async function procRead(pid: number, file: string): Promise<Read<string>> {
 		}
 		return await fs.readFile(`/proc/${pid}/${file}`, "utf8");
 	} catch (err) {
-		const code = (err as NodeJS.ErrnoException).code;
-		if (code === "ENOENT" || code === "ESRCH") return GONE;
+		if (isEnoent(err) || hasFsCode(err, "ESRCH")) return GONE;
 		throw err;
 	}
 }
@@ -518,7 +530,7 @@ async function markedProcesses(marker: string, born: number): Promise<Map<number
  * owner of /proc/<pid>) is passed over before it is opened or read, ENOENT and ESRCH mean it has
  * vanished, and any other error is reported. Each other pid is opened as a pidfd first, and its stat and
  * environ are read after that, so they are the pidfd's process's while it lives; the signal goes through
- * the pidfd.
+ * the pidfd. Both stay bytes: a process name, which the stat holds, need not be UTF-8.
  *
  * First, each recorded `[pid, start time]`, a process once read as ours: `gone` (vanished, or a zombie),
  * `replaced` (another start time: not signalled), `refused` (no marker: not signalled), `killed`, or
@@ -529,14 +541,15 @@ async function markedProcesses(marker: string, born: number): Promise<Map<number
  * its kills, bounded, and rounds repeat until one finds no marked process, so that one born after a
  * round's listing is found by the next. An error (EACCES, EIO, a refused signal, a process still
  * running at the bound) is reported. It skips its own pid and those of `exclude`. For controls:
- * `vanish`, pids it kills and waits on after the first listing, before their reads; `pause` seconds
- * between that listing and its reads; and `inject`, `[pid, "uid" | "stat" | "environ" | "signal"]`
- * pairs, each an owner read as another user, or a read failing as EACCES, or a refused signal.
+ * `vanish`, pids it kills and waits on after the first listing, before their reads; `handshake`,
+ * `[listed, ready]`, two paths: once that listing is done it creates `listed`, then waits for `ready`
+ * to exist before its reads, an error at the bound; and `inject`, `[pid, "uid" | "stat" | "environ" |
+ * "signal"]` pairs, each an owner read as another user, or a read failing as EACCES, or a refused signal.
  */
 const PIDFD_SWEEP = [
 	"import errno, json, os, select, signal, sys, time",
-	"marker, records, born, exclude, timeout, pause, vanish, inject = json.loads(sys.argv[1])",
-	"marker = marker.encode()",
+	"marker, records, born, exclude, timeout, handshake, vanish, inject = json.loads(sys.argv[1])",
+	"marker = os.fsencode(marker)",
 	"exclude = set(exclude) | {os.getpid()}",
 	"inject = {(pid, what) for pid, what in inject}",
 	"uid = os.getuid()",
@@ -553,8 +566,8 @@ const PIDFD_SWEEP = [
 	"    with open(f'/proc/{pid}/{what}', 'rb') as f:",
 	"        return f.read()",
 	"def stat(pid):",
-	"    text = read(pid, 'stat').decode()",
-	"    fields = text[text.rindex(')') + 2:].split(' ')",
+	"    data = read(pid, 'stat')",
+	"    fields = data[data.rindex(b')') + 2:].split(b' ')",
 	"    return fields[0], int(fields[19])",
 	"def kill(fd, pid, start, table):",
 	"    done.add((pid, start))",
@@ -590,7 +603,7 @@ const PIDFD_SWEEP = [
 	"        state, start = stat(pid)",
 	"        if start != start0:",
 	"            recorded[pid] = 'replaced'",
-	"        elif state in ('Z', 'X'):",
+	"        elif state in (b'Z', b'X'):",
 	"            recorded[pid] = 'gone'",
 	"        else:",
 	"            env = read(pid, 'environ')",
@@ -619,7 +632,13 @@ const PIDFD_SWEEP = [
 	"            signal.pidfd_send_signal(fd, signal.SIGKILL)",
 	"            select.select([fd], [], [], timeout)",
 	"            os.close(fd)",
-	"        time.sleep(pause)",
+	"        if handshake:",
+	"            listed, ready = handshake",
+	"            open(listed, 'w').close()",
+	"            while not os.path.exists(ready) and time.monotonic() < deadline:",
+	"                time.sleep(0.01)",
+	"            if not os.path.exists(ready):",
+	"                errors.append(f'{ready} did not appear by the bound')",
 	"    found = 0",
 	"    for name in names:",
 	"        if not name.isdigit() or int(name) in exclude or int(name) in failed:",
@@ -637,7 +656,7 @@ const PIDFD_SWEEP = [
 	"        kept = False",
 	"        try:",
 	"            state, start = stat(pid)",
-	"            if start >= born and state not in ('Z', 'X') and (pid, start) not in done:",
+	"            if start >= born and state not in (b'Z', b'X') and (pid, start) not in done:",
 	"                if marker in read(pid, 'environ').split(b'\\0'):",
 	"                    found += 1",
 	"                    kept = kill(fd, pid, start, swept)",
@@ -691,13 +710,13 @@ async function endMarked(
 	python: string,
 	options: {
 		exclude?: number[];
-		pause?: number;
+		handshake?: [string, string];
 		vanish?: number[];
 		inject?: Array<[number, "uid" | "stat" | "environ" | "signal"]>;
 	} = {},
 ): Promise<Sweep> {
-	const { exclude = [], pause = 0, vanish = [], inject = [] } = options;
-	const input = [marker, [...owned], born, exclude, EXIT_WAIT_MS / 1000, pause, vanish, inject];
+	const { exclude = [], handshake = null, vanish = [], inject = [] } = options;
+	const input = [marker, [...owned], born, exclude, EXIT_WAIT_MS / 1000, handshake, vanish, inject];
 	const helper = Bun.spawn([python, "-c", PIDFD_SWEEP, JSON.stringify(input)], {
 		stdin: "ignore",
 		stdout: "pipe",
@@ -1135,7 +1154,8 @@ async function alive(pid: number, start: number): Promise<boolean> {
  * own start time, a pid reused by a process without the marker (refused); and one that has exited
  * (gone). Not recorded, so found by the sweep alone: one marked, which must be killed; one that exits
  * after the first listing, before its reads, which must add nothing and no error; one that keeps
- * starting marked children, so that some are born after a listing and must be found by a later round;
+ * starting marked children and, once the first listing is done, starts one more and says that it runs
+ * before the sweep reads on, so that one is born after a listing and must be found by a later round;
  * and one marked whose child lacks the marker, which must be left running. An unmarked one whose
  * arguments name the marked dir must be left running too, and no marked process may remain. Then, on
  * three recorded marked ones that the sweep is told to skip, an injected EACCES on a stat and on an
@@ -1144,7 +1164,8 @@ async function alive(pid: number, start: number): Promise<boolean> {
  * user, a recorded marked one must fail the teardown as unresolved, and an unrecorded one be passed over
  * with no error, each before an EACCES injected on its stat and environ is reached, and both be left
  * running. Whatever fails, a last sweep ends each marked process left, the spawner's children too, and
- * then, once every stand-in has ended, the unmarked child must end on its own within `EXIT_WAIT_MS`.
+ * then, once every stand-in has ended, the unmarked child is released and must end within
+ * `EXIT_WAIT_MS`; unreleased, it ends at its own limit, whatever the sweep did.
  */
 async function checkTeardown(python: string, dir: string): Promise<string> {
 	const markedDir = path.join(dir, "marked");
@@ -1157,24 +1178,33 @@ async function checkTeardown(python: string, dir: string): Promise<string> {
 	await Bun.write(sleeper, "import time\ntime.sleep(60)\n");
 	await Bun.write(naming, "import time\ntime.sleep(60)\n");
 	// Bounded, so that it cannot outlive a control that fails before its end: it stops once its parent is gone.
+	// A child it starts once `.listed` exists, which the sweep creates after its first listing, is born after
+	// that listing; `.spawned` says that such a child runs, and the sweep reads on only once it exists.
 	await Bun.write(
 		spawner,
 		[
 			"import os, subprocess, time",
 			"p, end = os.getppid(), time.monotonic() + 60",
+			"listed, spawned = __file__ + '.listed', __file__ + '.spawned'",
 			"while os.getppid() == p and time.monotonic() < end:",
+			"    after = os.path.exists(listed)",
 			"    subprocess.Popen(['sleep', '30'])",
+			"    if after and not os.path.exists(spawned):",
+			"        open(spawned, 'w').close()",
 			"    time.sleep(0.02)",
 			"",
 		].join("\n"),
 	);
+	// Its child reads nothing of its parent, so the sweep's order cannot strand it: it waits for `.release`,
+	// which the control's cleanup writes, or for a limit of its own.
+	const release = `${parent}.release`;
 	await Bun.write(
 		parent,
 		[
 			"import os, subprocess, sys, time",
 			"env = {key: value for key, value in os.environ.items() if key != 'TMPDIR'}",
-			"child = 'import os, time\\np = os.getppid()\\nwhile os.getppid() == p:\\n    time.sleep(0.1)\\ntime.sleep(3)'",
-			"subprocess.Popen([sys.executable, '-c', child], env=env)",
+			"child = 'import os, sys, time\\nend = time.monotonic() + 60\\nwhile not os.path.exists(sys.argv[1]) and time.monotonic() < end:\\n    time.sleep(0.1)'",
+			"subprocess.Popen([sys.executable, '-c', child, __file__ + '.release'], env=env)",
 			"time.sleep(60)",
 			"",
 		].join("\n"),
@@ -1183,10 +1213,11 @@ async function checkTeardown(python: string, dir: string): Promise<string> {
 	const unmarked: Array<[number, number]> = [];
 	// Registered first, so run last, after its parent's end.
 	standIns.defer(async () => {
+		await Bun.write(release, "");
 		const deadline = Date.now() + EXIT_WAIT_MS;
 		for (const [pid, start] of unmarked) {
 			while (await alive(pid, start)) {
-				if (Date.now() > deadline) throw new Error(`the teardown's control: unmarked ${pid} outlived its parent`);
+				if (Date.now() > deadline) throw new Error(`the teardown's control: unmarked ${pid} outlived its release`);
 				await Bun.sleep(100);
 			}
 		}
@@ -1219,7 +1250,7 @@ async function checkTeardown(python: string, dir: string): Promise<string> {
 		marker,
 		born,
 		python,
-		{ pause: 0.3, vanish: [vanishing.pid] },
+		{ handshake: [`${spawner}.listed`, `${spawner}.spawned`], vanish: [vanishing.pid] },
 	);
 	const wrong = (what: string): Error => new Error(`the teardown's control: ${what}`);
 	for (const [proc, want] of [
@@ -1471,10 +1502,13 @@ interface Result {
  * disposal that fails throws, so a result comes only after a verified teardown.
  */
 async function measure(helpers: number): Promise<Result> {
-	const python = Bun.which("python3");
+	const python = $which("python3");
 	if (!python) throw new Error("the controls and the teardown need python3 on PATH");
 	await using cleanup = new AsyncDisposableStack();
-	const home = cleanup.use(TempDir.createSync("@omp-subagent-memory-")).path();
+	// Not `cleanup.use`: its `Symbol.asyncDispose` swallows a removal that fails.
+	const homeDir = TempDir.createSync("@omp-subagent-memory-");
+	cleanup.defer(() => homeDir.remove());
+	const home = homeDir.path();
 	const agentDir = path.join(home, ".omp/agent");
 	const cwd = path.join(home, "work");
 	const tmp = path.join(home, "tmp");
@@ -1634,15 +1668,14 @@ async function measure(helpers: number): Promise<Result> {
 		return undefined;
 	};
 
-	const start = await Promise.race([
-		ready.promise.then(() => "ready"),
-		child.exited.then(() => "exited"),
-		Bun.sleep(READY_TIMEOUT_MS).then(() => "no ready frame"),
-	]);
+	const start = await withTimeout(
+		Promise.race([ready.promise.then(() => "ready"), child.exited.then(() => "exited")]),
+		READY_TIMEOUT_MS,
+		`no ready frame in ${READY_TIMEOUT_MS / 1000} s`,
+	);
 	if (start === "exited") {
 		throw new Error(`the CLI exited (${child.exitCode}) before its ready frame: ${await stderr}`);
 	}
-	if (start !== "ready") throw new Error(`no ready frame in ${READY_TIMEOUT_MS / 1000} s`);
 	await Bun.sleep(SETTLE_MS);
 	const figures = (s: Sample): string =>
 		`parent ${MEASURE}=${sum(s, "measured", "parent")} kernels ${MEASURE}=${sum(s, "measured", "kernel")} ` +
@@ -1774,10 +1807,20 @@ async function measure(helpers: number): Promise<Result> {
 }
 
 describe.skipIf(HELPERS_SETTING === undefined)("subagent memory", () => {
-	test(
-		"the run's processes grow by at most 4 GiB with 100 helpers on the main thread",
+	const helpers = Number(HELPERS_SETTING);
+	const judged = helpers === VERDICT_HELPERS;
+	const unmeasurable = judged && !HAS_ROLLUP;
+	if (unmeasurable) {
+		log(
+			`skipped: no /proc/self/smaps_rollup, so ${MEASURE} may not divide the kernels' shared pages and ` +
+				`${VERDICT_HELPERS} helpers could give no verdict`,
+		);
+	}
+	test.skipIf(unmeasurable)(
+		Number.isSafeInteger(helpers) && !judged
+			? `the run's processes measured with ${helpers} helpers on the main thread, with no verdict`
+			: "the run's processes grow by at most 4 GiB with 100 helpers on the main thread",
 		async () => {
-			const helpers = Number(HELPERS_SETTING);
 			if (!Number.isSafeInteger(helpers) || helpers < 1) {
 				throw new Error(
 					`PI_TEST_SUBAGENT_MEMORY_HELPERS must be a positive integer, not ${JSON.stringify(HELPERS_SETTING)}`,
@@ -1785,13 +1828,12 @@ describe.skipIf(HELPERS_SETTING === undefined)("subagent memory", () => {
 			}
 			const result = await measure(helpers);
 			log(`result ${JSON.stringify(result)}`);
-			if (result.verdict === null) {
-				log(
-					helpers !== VERDICT_HELPERS
-						? `no verdict: the ${gib(BOUND_BYTES)} bound is for ${VERDICT_HELPERS} helpers, not ${helpers}`
-						: `no verdict: no /proc/<pid>/smaps_rollup, so ${MEASURE} may not divide the kernels' shared pages`,
-				);
+			if (!judged) {
+				log(`no verdict: the ${gib(BOUND_BYTES)} bound is for ${VERDICT_HELPERS} helpers, not ${helpers}`);
 				return;
+			}
+			if (result.verdict === null) {
+				throw new Error("no verdict: a sample read /proc/<pid>/smaps, not the smaps_rollup that /proc/self has");
 			}
 			const cmp = result.verdict === "PASS" ? "<=" : ">";
 			log(
