@@ -1202,6 +1202,31 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(restored.find("claude", "claude-haiku-5-5")?.contextWindow).toBe(90_000);
 		});
 
+		test("a vendor-protocol entry's cached list belongs to its configured headers too", async () => {
+			const pbc = { api: "openai-responses", baseUrl: `${ROOT}/pbc/v1`, ...credentials };
+			const tagged = { ...pbc, headers: { "x-litellm-tags": "account:b" } };
+			// The endpoint lists by the account tag the request carries, if any.
+			const byAccount = routes({
+				[`${ROOT}/pbc/v1/models`]: call => ({
+					data: [{ id: `gpt-${call.headers.get("x-litellm-tags")?.replace("account:", "") ?? "untagged"}-4172` }],
+				}),
+			});
+			writeRawModelsJson({ pbc });
+			const first = newRegistry(byAccount);
+			await first.refreshProvider("pbc", "online");
+			// Only a header changes, then every request fails, so only a cached list could be offered.
+			// (A header-bearing entry's rows are never restored at all, #5780: the change to watch is to one.)
+			rewriteModelsJson({ pbc: tagged });
+			const withHeader = listed(newRegistry(offline), "pbc");
+			rewriteModelsJson({ pbc });
+			const restored = listed(newRegistry(offline), "pbc");
+			expect({ listed: listed(first, "pbc"), withHeader, restored }).toEqual({
+				listed: ["gpt-untagged-4172"],
+				withHeader: [],
+				restored: ["gpt-untagged-4172"],
+			});
+		});
+
 		test("a removed override gives back the endpoint's own value after an offline restart", async () => {
 			const claude = { api: "anthropic-messages", baseUrl: `${ROOT}/claude`, ...credentials };
 			writeRawModelsJson({

@@ -1791,20 +1791,33 @@ export class ModelRegistry {
 				this.#providerOverrides.get(providerId)?.baseUrl ??
 				"",
 			providerId,
+			undefined,
 		);
 	}
 
 	/**
 	 * `<namespace>:<tag>:<scope hash>`: the cache namespace of the list one endpoint
-	 * gives `providerId`'s configured key (a literal, env name or `!command`, never
-	 * resolved, so startup can name it without running a command).
+	 * gives `providerId`'s configured key and the headers its list request sends
+	 * (an endpoint may list by one, such as an account tag). Both as configured: a
+	 * literal, env name or `!command`, never resolved, so startup can name it
+	 * without running a command and the cache holds no resolved value.
 	 */
-	#endpointScopedCacheProviderId(namespace: string, tag: string, baseUrl: string, providerId: string): string {
+	#endpointScopedCacheProviderId(
+		namespace: string,
+		tag: string,
+		baseUrl: string,
+		providerId: string,
+		headers: Record<string, string> | undefined,
+	): string {
 		const apiKey =
 			this.#runtimeProviderApiKeys.get(providerId)?.keyConfig ??
 			this.#providerOverrides.get(providerId)?.apiKey ??
 			"";
-		return `${namespace}:${tag}:${Bun.hash(`${apiKey}\u0000${baseUrl.trim().replace(/\/+$/, "")}`).toString(36)}`;
+		let scope = `${apiKey}\u0000${baseUrl.trim().replace(/\/+$/, "")}`;
+		// Header names are case-insensitive; with none the scope stays the one written before headers counted.
+		const named = Object.entries(headers ?? {}).map(([name, value]) => [name.toLowerCase(), value] as const);
+		if (named.length > 0) scope += `\u0000${JSON.stringify(named.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))}`;
+		return `${namespace}:${tag}:${Bun.hash(scope).toString(36)}`;
 	}
 
 	/**
@@ -2725,13 +2738,14 @@ export class ModelRegistry {
 					? `${providerConfig.provider}:openai-models-list-bare-${this.advertisedReasoningCacheSuffix(providerConfig)}`
 					: `${providerConfig.provider}:openai-models-list-${this.advertisedReasoningCacheSuffix(providerConfig)}`;
 			// A vendor-protocol entry's list is one endpoint's answer, in its protocol's
-			// shape, to its configured key: another of any of these never reads it.
+			// shape, to its configured key and headers: another of any of these never reads it.
 			return providerConfig.vendorProtocol
 				? this.#endpointScopedCacheProviderId(
 						namespace,
 						`vendor-${providerConfig.vendorProtocol}-v1`,
 						providerConfig.baseUrl ?? "",
 						providerConfig.provider,
+						providerConfig.headers,
 					)
 				: namespace;
 		}
