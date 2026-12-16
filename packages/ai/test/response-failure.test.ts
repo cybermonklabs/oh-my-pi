@@ -2,7 +2,9 @@ import { describe, expect, it } from "bun:test";
 import { responseErrorCode, responseErrorDetail, responseFailure } from "@oh-my-pi/pi-ai/error/http-body";
 import { embedOpenAI } from "@oh-my-pi/pi-ai/embeddings/openai-embeddings";
 import { isCyberPolicyRefusal } from "@oh-my-pi/pi-ai/error";
+import { throwOpenAIResponsesEventError } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { postSpeechRequest } from "@oh-my-pi/pi-ai/speech/transport";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
 /**
@@ -137,5 +139,44 @@ describe("the reason and code of a failed provider response body", () => {
 		}).catch((caught: unknown) => caught);
 		expect((error as Error).message).not.toContain("cyber_policy");
 		expect(isCyberPolicyRefusal(error)).toBe(true);
+	});
+});
+
+// A Responses stream that fails (`response.failed`, or an `error` event) names the code only as its text's leading
+// word, which no classifier reads: the thrown error carries the code as its `code` field, so a refusal whose message
+// is not OpenAI's sentence is still recognized.
+describe("a Responses stream failure's code", () => {
+	const failure = (event: unknown): unknown => {
+		try {
+			throwOpenAIResponsesEventError(
+				event as Parameters<typeof throwOpenAIResponsesEventError>[0],
+				{} as AssistantMessage,
+				"openai",
+			);
+		} catch (error) {
+			return error;
+		}
+		throw new Error("no error thrown");
+	};
+
+	it.each([
+		[
+			"a response.failed event",
+			{ type: "response.failed", response: { error: { code: "cyber_policy", message: "Request rejected." } } },
+		],
+		["an error event", { type: "error", code: "cyber_policy", message: "Request rejected." }],
+	])("is the thrown error's code for %s", (_name, event) => {
+		const error = failure(event);
+		expect((error as { code?: string }).code).toBe("cyber_policy");
+		expect(isCyberPolicyRefusal(error)).toBe(true);
+	});
+
+	// Control: another code is no refusal.
+	it("names another code too, which is no refusal (control)", () => {
+		const error = failure({
+			type: "response.failed",
+			response: { error: { code: "server_error", message: "boom" } },
+		});
+		expect(isCyberPolicyRefusal(error)).toBe(false);
 	});
 });

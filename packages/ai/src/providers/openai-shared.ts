@@ -4619,9 +4619,11 @@ export function throwOpenAIResponsesEventError(
 		const error = isRecord(envelope.error) ? envelope.error : envelope;
 		const inBand = AIError.createInBandProviderError(event);
 		if (inBand) throw inBand;
+		// The code rides as the error's `code` field, where the shared classifiers read it; the text's leading
+		// `Error Code <code>:` is display only.
 		throw new AIError.ProviderResponseError(
 			`Error Code ${error.code ?? "unknown"}: ${error.message ?? "no message"}`,
-			{ provider, kind: "output" },
+			{ provider, kind: "output", code: typeof error.code === "string" ? error.code : undefined },
 		);
 	}
 	const response = isRecord(envelope.response) ? envelope.response : undefined;
@@ -4644,5 +4646,9 @@ export function throwOpenAIResponsesEventError(
 				  statusDetails.reason.length > 0
 				? `status_details: ${statusDetails.reason}`
 				: "Unknown error (no error details in response)";
-	throw new AIError.ProviderResponseError(message, { provider, kind: "output" });
+	throw new AIError.ProviderResponseError(message, {
+		provider,
+		kind: "output",
+		code: typeof error?.code === "string" ? error.code : undefined,
+	});
 }
