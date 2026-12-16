@@ -1,0 +1,14 @@
+# Trimmed from .github/workflows/platform-checks-platform.yml at a333e1818160321392becb98db856a5b7c25536e: each job's name, needs, uses, if, a call's with.job and strategy.matrix.
+jobs:
+  build:
+    name: build ${{ matrix.tree }}
+    strategy:
+      matrix:
+        include: ${{ fromJSON(inputs.builds) }}
+  legs:
+    name: test ${{ matrix.tree }} ${{ matrix.who }} ${{ matrix.leg }}
+    needs: build
+    if: ${{ !cancelled() }}
+    strategy:
+      matrix:
+        include: ${{ fromJSON(inputs.legs) }}

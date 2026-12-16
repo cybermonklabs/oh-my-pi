@@ -1,0 +1,8 @@
+# Trimmed from .github/workflows/sami-rust-test.yml at 0069aa569ab6b7a30ac89bcebd2da5ad1fc5e8b0: each job's name, needs, uses, if, a call's with.job and strategy.matrix.
+jobs:
+  rust_test:
+    name: Rust tests (bazel)
+    if: inputs.job == 'linux'
+  rust_test_macos:
+    name: Rust tests (bazel, macOS-only tests)
+    if: inputs.job == 'macos'

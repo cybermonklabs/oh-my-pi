@@ -1,0 +1,1212 @@
+{
+ "153665135643": {
+  "index": 0,
+  "job": "sami-checks.yml:plan",
+  "matrix": null,
+  "total": 1
+ },
+ "153665855086": {
+  "index": 0,
+  "job": "sami-checks.yml:platforms>platform-checks.yml:plan",
+  "matrix": null,
+  "total": 1
+ },
+ "153666131627": {
+  "index": 0,
+  "job": "sami-checks.yml:platforms>platform-checks.yml:macos>platform-checks-platform.yml:build",
+  "matrix": {
+   "platform": "macos",
+   "tree": "head"
+  },
+  "total": 1
+ },
+ "153694797980": {
+  "index": 0,
+  "job": "sami-checks.yml:platforms>platform-checks.yml:report",
+  "matrix": null,
+  "total": 1
+ },
+ "153695826496": {
+  "index": 0,
+  "job": "sami-checks.yml:summary",
+  "matrix": null,
+  "total": 1
+ },
+ "153722146386": {
+  "index": 0,
+  "job": "sami-build.yml:carry",
+  "matrix": null,
+  "total": 1
+ },
+ "153722147181": {
+  "index": 0,
+  "job": "sami-build.yml:bazel_lock",
+  "matrix": null,
+  "total": 1
+ },
+ "153722147840": {
+  "index": 0,
+  "job": "sami-checks.yml:plan",
+  "matrix": null,
+  "total": 1
+ },
+ "153722149476": {
+  "index": 0,
+  "job": "sami-build.yml:publish",
+  "matrix": null,
+  "total": 1
+ },
+ "153722679643": {
+  "index": 0,
+  "job": "sami-build.yml:bazel_lock_commit",
+  "matrix": null,
+  "total": 1
+ },
+ "153723229506": {
+  "index": 0,
+  "job": "sami-checks.yml:rustfmt",
+  "matrix": null,
+  "total": 1
+ },
+ "153723229642": {
+  "index": 0,
+  "job": "sami-checks.yml:build",
+  "matrix": null,
+  "total": 1
+ },
+ "153723229654": {
+  "index": 0,
+  "job": "sami-checks.yml:seed-linux",
+  "matrix": null,
+  "total": 1
+ },
+ "153723229655": {
+  "index": 0,
+  "job": "sami-checks.yml:clippy",
+  "matrix": null,
+  "total": 1
+ },
+ "153723229700": {
+  "index": 0,
+  "job": "sami-checks.yml:membench",
+  "matrix": null,
+  "total": 1
+ },
+ "153723229740": {
+  "index": 0,
+  "job": "sami-checks.yml:bazel-lock",
+  "matrix": null,
+  "total": 1
+ },
+ "153723229758": {
+  "index": 0,
+  "job": "sami-checks.yml:skip-forms",
+  "matrix": null,
+  "total": 1
+ },
+ "153723229785": {
+  "index": 0,
+  "job": "sami-checks.yml:natives",
+  "matrix": null,
+  "total": 1
+ },
+ "153723229966": {
+  "index": 0,
+  "job": "sami-checks.yml:checkts",
+  "matrix": null,
+  "total": 1
+ },
+ "153723229970": {
+  "index": 0,
+  "job": "sami-checks.yml:docs",
+  "matrix": null,
+  "total": 1
+ },
+ "153723229985": {
+  "index": 0,
+  "job": "sami-checks.yml:changelog",
+  "matrix": null,
+  "total": 1
+ },
+ "153723229989": {
+  "index": 0,
+  "job": "sami-checks.yml:seed-macos",
+  "matrix": null,
+  "total": 1
+ },
+ "153723230131": {
+  "index": 0,
+  "job": "sami-checks.yml:tools",
+  "matrix": null,
+  "total": 1
+ },
+ "153723231440": {
+  "index": 0,
+  "job": "sami-checks.yml:platforms>platform-checks.yml:plan",
+  "matrix": null,
+  "total": 1
+ },
+ "153723719849": {
+  "index": 0,
+  "job": "sami-build.yml:version",
+  "matrix": null,
+  "total": 1
+ },
+ "153724989099": {
+  "index": 0,
+  "job": "sami-build.yml:release_binary",
+  "matrix": {
+   "native_targets": "darwin-arm64",
+   "runner": "macos-15",
+   "target": "darwin-arm64"
+  },
+  "total": 2
+ },
+ "153724989108": {
+  "index": 1,
+  "job": "sami-build.yml:release_binary",
+  "matrix": null,
+  "total": 2
+ },
+ "153725178706": {
+  "index": 0,
+  "job": "sami-checks.yml:platforms>platform-checks.yml:macos>platform-checks-platform.yml:build",
+  "matrix": {
+   "platform": "macos",
+   "tree": "head"
+  },
+  "total": 1
+ },
+ "153725178829": {
+  "index": 0,
+  "job": "sami-checks.yml:platforms>platform-checks.yml:windows>platform-checks-platform.yml:build",
+  "matrix": {
+   "platform": "windows",
+   "tree": "head"
+  },
+  "total": 1
+ },
+ "153725181579": {
+  "index": 0,
+  "job": "sami-checks.yml:platforms>platform-checks.yml:ubuntu",
+  "matrix": null,
+  "total": 1
+ },
+ "153725182779": {
+  "index": 0,
+  "job": "sami-checks.yml:platforms>platform-checks.yml:controls",
+  "matrix": null,
+  "total": 1
+ },
+ "153726290569": {
+  "index": 0,
+  "job": "sami-checks.yml:plan",
+  "matrix": null,
+  "total": 1
+ },
+ "153728347345": {
+  "index": 0,
+  "job": "sami-checks.yml:platforms>platform-checks.yml:plan",
+  "matrix": null,
+  "total": 1
+ },
+ "153728349427": {
+  "index": 0,
+  "job": "sami-checks.yml:checkts",
+  "matrix": null,
+  "total": 1
+ },
+ "153728349718": {
+  "index": 0,
+  "job": "sami-checks.yml:clippy",
+  "matrix": null,
+  "total": 1
+ },
+ "153728350308": {
+  "index": 0,
+  "job": "sami-checks.yml:skip-forms",
+  "matrix": null,
+  "total": 1
+ },
+ "153728350436": {
+  "index": 0,
+  "job": "sami-checks.yml:bazel-lock",
+  "matrix": null,
+  "total": 1
+ },
+ "153728350451": {
+  "index": 0,
+  "job": "sami-checks.yml:membench",
+  "matrix": null,
+  "total": 1
+ },
+ "153728350492": {
+  "index": 0,
+  "job": "sami-checks.yml:seed-macos",
+  "matrix": null,
+  "total": 1
+ },
+ "153728350497": {
+  "index": 0,
+  "job": "sami-checks.yml:builtins-lint",
+  "matrix": null,
+  "total": 1
+ },
+ "153728350641": {
+  "index": 0,
+  "job": "sami-checks.yml:tools",
+  "matrix": null,
+  "total": 1
+ },
+ "153728350681": {
+  "index": 0,
+  "job": "sami-checks.yml:build",
+  "matrix": null,
+  "total": 1
+ },
+ "153728350831": {
+  "index": 0,
+  "job": "sami-checks.yml:docs",
+  "matrix": null,
+  "total": 1
+ },
+ "153728350914": {
+  "index": 0,
+  "job": "sami-checks.yml:natives",
+  "matrix": null,
+  "total": 1
+ },
+ "153728350923": {
+  "index": 0,
+  "job": "sami-checks.yml:seed-linux",
+  "matrix": null,
+  "total": 1
+ },
+ "153728351535": {
+  "index": 0,
+  "job": "sami-checks.yml:changelog",
+  "matrix": null,
+  "total": 1
+ },
+ "153728351610": {
+  "index": 0,
+  "job": "sami-checks.yml:rustfmt",
+  "matrix": null,
+  "total": 1
+ },
+ "153728352067": {
+  "index": 0,
+  "job": "sami-checks.yml:rust-test-cold>sami-rust-test.yml:rust_test",
+  "matrix": null,
+  "total": 1
+ },
+ "153728352466": {
+  "index": 0,
+  "job": "sami-checks.yml:ts-small",
+  "matrix": null,
+  "total": 1
+ },
+ "153728352818": {
+  "index": 0,
+  "job": "sami-checks.yml:ts-ca",
+  "matrix": null,
+  "total": 1
+ },
+ "153728353076": {
+  "index": 0,
+  "job": "sami-checks.yml:rust-test>sami-rust-test.yml:rust_test",
+  "matrix": null,
+  "total": 1
+ },
+ "153728353680": {
+  "index": 0,
+  "job": "sami-checks.yml:rust-test-macos>sami-rust-test.yml:rust_test_macos",
+  "matrix": null,
+  "total": 1
+ },
+ "153728353913": {
+  "index": 0,
+  "job": "sami-checks.yml:workspace",
+  "matrix": null,
+  "total": 1
+ },
+ "153728354465": {
+  "index": 0,
+  "job": "sami-checks.yml:gvisor>sami-checks-gvisor.yml:gvisor",
+  "matrix": {
+   "name": "gv-set-uid1000-1",
+   "part": "set",
+   "shard": 1,
+   "who": "uid1000"
+  },
+  "total": 1
+ },
+ "153728354673": {
+  "index": 0,
+  "job": "sami-checks.yml:set",
+  "matrix": {
+   "name": "set-runner-1",
+   "shard": 1,
+   "who": "runner"
+  },
+  "total": 1
+ },
+ "153728354689": {
+  "index": 0,
+  "job": "sami-checks.yml:builtins",
+  "matrix": null,
+  "total": 1
+ },
+ "153728355586": {
+  "index": 0,
+  "job": "sami-checks.yml:rust-test-compare",
+  "matrix": null,
+  "total": 1
+ },
+ "153728356071": {
+  "index": 0,
+  "job": "sami-checks.yml:rust-test-drift",
+  "matrix": null,
+  "total": 1
+ },
+ "153732046604": {
+  "index": 0,
+  "job": "sami-checks.yml:platforms>platform-checks.yml:macos>platform-checks-platform.yml:build",
+  "matrix": {
+   "platform": "macos",
+   "tree": "head"
+  },
+  "total": 1
+ },
+ "153732049156": {
+  "index": 0,
+  "job": "sami-checks.yml:platforms>platform-checks.yml:ubuntu",
+  "matrix": null,
+  "total": 1
+ },
+ "153732049238": {
+  "index": 0,
+  "job": "sami-checks.yml:platforms>platform-checks.yml:controls",
+  "matrix": null,
+  "total": 1
+ },
+ "153732050054": {
+  "index": 0,
+  "job": "sami-checks.yml:platforms>platform-checks.yml:windows",
+  "matrix": null,
+  "total": 1
+ },
+ "153736325618": {
+  "index": 0,
+  "job": "sami-checks.yml:ts-small",
+  "matrix": null,
+  "total": 1
+ },
+ "153736325654": {
+  "index": 0,
+  "job": "sami-checks.yml:subagent-memory",
+  "matrix": null,
+  "total": 1
+ },
+ "153736326138": {
+  "index": 9,
+  "job": "sami-checks.yml:ts-ca",
+  "matrix": {
+   "name": "ts-ca-9",
+   "shard": 9
+  },
+  "total": 10
+ },
+ "153736326214": {
+  "index": 1,
+  "job": "sami-checks.yml:ts-ca",
+  "matrix": {
+   "name": "ts-ca-10",
+   "shard": 10
+  },
+  "total": 10
+ },
+ "153736326241": {
+  "index": 8,
+  "job": "sami-checks.yml:ts-ca",
+  "matrix": {
+   "name": "ts-ca-8",
+   "shard": 8
+  },
+  "total": 10
+ },
+ "153736326262": {
+  "index": 2,
+  "job": "sami-checks.yml:ts-ca",
+  "matrix": {
+   "name": "ts-ca-2",
+   "shard": 2
+  },
+  "total": 10
+ },
+ "153736326273": {
+  "index": 6,
+  "job": "sami-checks.yml:ts-ca",
+  "matrix": {
+   "name": "ts-ca-6",
+   "shard": 6
+  },
+  "total": 10
+ },
+ "153736326313": {
+  "index": 3,
+  "job": "sami-checks.yml:ts-ca",
+  "matrix": {
+   "name": "ts-ca-3",
+   "shard": 3
+  },
+  "total": 10
+ },
+ "153736326334": {
+  "index": 0,
+  "job": "sami-checks.yml:ts-ca",
+  "matrix": {
+   "name": "ts-ca-1",
+   "shard": 1
+  },
+  "total": 10
+ },
+ "153736326374": {
+  "index": 4,
+  "job": "sami-checks.yml:ts-ca",
+  "matrix": {
+   "name": "ts-ca-4",
+   "shard": 4
+  },
+  "total": 10
+ },
+ "153736326437": {
+  "index": 5,
+  "job": "sami-checks.yml:ts-ca",
+  "matrix": {
+   "name": "ts-ca-5",
+   "shard": 5
+  },
+  "total": 10
+ },
+ "153736326586": {
+  "index": 7,
+  "job": "sami-checks.yml:ts-ca",
+  "matrix": {
+   "name": "ts-ca-7",
+   "shard": 7
+  },
+  "total": 10
+ },
+ "153736329908": {
+  "index": 0,
+  "job": "sami-checks.yml:rust-test-cold>sami-rust-test.yml:rust_test",
+  "matrix": null,
+  "total": 1
+ },
+ "153738824037": {
+  "index": 1,
+  "job": "sami-checks.yml:platforms>platform-checks.yml:windows>platform-checks-platform.yml:legs",
+  "matrix": {
+   "leg": 2,
+   "platform": "windows",
+   "tree": "head",
+   "who": "user"
+  },
+  "total": 3
+ },
+ "153738824062": {
+  "index": 2,
+  "job": "sami-checks.yml:platforms>platform-checks.yml:windows>platform-checks-platform.yml:legs",
+  "matrix": {
+   "leg": 3,
+   "platform": "windows",
+   "tree": "head",
+   "who": "user"
+  },
+  "total": 3
+ },
+ "153738824262": {
+  "index": 0,
+  "job": "sami-checks.yml:platforms>platform-checks.yml:windows>platform-checks-platform.yml:legs",
+  "matrix": {
+   "leg": 1,
+   "platform": "windows",
+   "tree": "head",
+   "who": "user"
+  },
+  "total": 3
+ },
+ "153739345456": {
+  "index": 0,
+  "job": "sami-checks.yml:platforms>platform-checks.yml:macos>platform-checks-platform.yml:legs",
+  "matrix": {
+   "leg": 1,
+   "platform": "macos",
+   "tree": "head",
+   "who": "user"
+  },
+  "total": 3
+ },
+ "153739345520": {
+  "index": 2,
+  "job": "sami-checks.yml:platforms>platform-checks.yml:macos>platform-checks-platform.yml:legs",
+  "matrix": {
+   "leg": 3,
+   "platform": "macos",
+   "tree": "head",
+   "who": "user"
+  },
+  "total": 3
+ },
+ "153739345528": {
+  "index": 1,
+  "job": "sami-checks.yml:platforms>platform-checks.yml:macos>platform-checks-platform.yml:legs",
+  "matrix": {
+   "leg": 2,
+   "platform": "macos",
+   "tree": "head",
+   "who": "user"
+  },
+  "total": 3
+ },
+ "153740214501": {
+  "index": 0,
+  "job": "sami-checks.yml:rust-test>sami-rust-test.yml:rust_test",
+  "matrix": null,
+  "total": 1
+ },
+ "153740217633": {
+  "index": 0,
+  "job": "sami-checks.yml:rust-test>sami-rust-test.yml:rust_test_macos",
+  "matrix": null,
+  "total": 1
+ },
+ "153740617057": {
+  "index": 1,
+  "job": "sami-checks.yml:builtins",
+  "matrix": {
+   "name": "builtins-runner",
+   "who": "runner"
+  },
+  "total": 2
+ },
+ "153740617193": {
+  "index": 0,
+  "job": "sami-checks.yml:builtins",
+  "matrix": {
+   "name": "builtins-root",
+   "who": "root"
+  },
+  "total": 2
+ },
+ "153740617210": {
+  "index": 0,
+  "job": "sami-checks.yml:workspace",
+  "matrix": {
+   "name": "workspace-root-1",
+   "part": 1,
+   "who": "root"
+  },
+  "total": 4
+ },
+ "153740617248": {
+  "index": 1,
+  "job": "sami-checks.yml:workspace",
+  "matrix": {
+   "name": "workspace-root-2",
+   "part": 2,
+   "who": "root"
+  },
+  "total": 4
+ },
+ "153740617353": {
+  "index": 2,
+  "job": "sami-checks.yml:workspace",
+  "matrix": {
+   "name": "workspace-runner-1",
+   "part": 1,
+   "who": "runner"
+  },
+  "total": 4
+ },
+ "153740617363": {
+  "index": 3,
+  "job": "sami-checks.yml:workspace",
+  "matrix": {
+   "name": "workspace-runner-2",
+   "part": 2,
+   "who": "runner"
+  },
+  "total": 4
+ },
+ "153740617413": {
+  "index": 6,
+  "job": "sami-checks.yml:set",
+  "matrix": {
+   "name": "set-runner-3",
+   "shard": 3,
+   "who": "runner"
+  },
+  "total": 8
+ },
+ "153740617511": {
+  "index": 5,
+  "job": "sami-checks.yml:set",
+  "matrix": {
+   "name": "set-runner-2",
+   "shard": 2,
+   "who": "runner"
+  },
+  "total": 8
+ },
+ "153740617522": {
+  "index": 7,
+  "job": "sami-checks.yml:set",
+  "matrix": {
+   "name": "set-runner-4",
+   "shard": 4,
+   "who": "runner"
+  },
+  "total": 8
+ },
+ "153740617565": {
+  "index": 1,
+  "job": "sami-checks.yml:set",
+  "matrix": {
+   "name": "set-root-2",
+   "shard": 2,
+   "who": "root"
+  },
+  "total": 8
+ },
+ "153740617641": {
+  "index": 2,
+  "job": "sami-checks.yml:set",
+  "matrix": {
+   "name": "set-root-3",
+   "shard": 3,
+   "who": "root"
+  },
+  "total": 8
+ },
+ "153740617644": {
+  "index": 0,
+  "job": "sami-checks.yml:set",
+  "matrix": {
+   "name": "set-root-1",
+   "shard": 1,
+   "who": "root"
+  },
+  "total": 8
+ },
+ "153740617742": {
+  "index": 3,
+  "job": "sami-checks.yml:set",
+  "matrix": {
+   "name": "set-root-4",
+   "shard": 4,
+   "who": "root"
+  },
+  "total": 8
+ },
+ "153740617840": {
+  "index": 4,
+  "job": "sami-checks.yml:set",
+  "matrix": {
+   "name": "set-runner-1",
+   "shard": 1,
+   "who": "runner"
+  },
+  "total": 8
+ },
+ "153740617984": {
+  "index": 7,
+  "job": "sami-checks.yml:gvisor>sami-checks-gvisor.yml:gvisor",
+  "matrix": {
+   "name": "gv-set-uid1000-2"
+  },
+  "total": 10
+ },
+ "153740617995": {
+  "index": 2,
+  "job": "sami-checks.yml:gvisor>sami-checks-gvisor.yml:gvisor",
+  "matrix": {
+   "name": "gv-set-root-1"
+  },
+  "total": 10
+ },
+ "153740618019": {
+  "index": 5,
+  "job": "sami-checks.yml:gvisor>sami-checks-gvisor.yml:gvisor",
+  "matrix": {
+   "name": "gv-set-root-4"
+  },
+  "total": 10
+ },
+ "153740618033": {
+  "index": 4,
+  "job": "sami-checks.yml:gvisor>sami-checks-gvisor.yml:gvisor",
+  "matrix": {
+   "name": "gv-set-root-3"
+  },
+  "total": 10
+ },
+ "153740618038": {
+  "index": 1,
+  "job": "sami-checks.yml:gvisor>sami-checks-gvisor.yml:gvisor",
+  "matrix": {
+   "name": "gv-builtins-uid1000"
+  },
+  "total": 10
+ },
+ "153740618041": {
+  "index": 9,
+  "job": "sami-checks.yml:gvisor>sami-checks-gvisor.yml:gvisor",
+  "matrix": {
+   "name": "gv-set-uid1000-4"
+  },
+  "total": 10
+ },
+ "153740618047": {
+  "index": 8,
+  "job": "sami-checks.yml:gvisor>sami-checks-gvisor.yml:gvisor",
+  "matrix": {
+   "name": "gv-set-uid1000-3"
+  },
+  "total": 10
+ },
+ "153740618083": {
+  "index": 0,
+  "job": "sami-checks.yml:gvisor>sami-checks-gvisor.yml:gvisor",
+  "matrix": {
+   "name": "gv-builtins-root"
+  },
+  "total": 10
+ },
+ "153740618130": {
+  "index": 6,
+  "job": "sami-checks.yml:gvisor>sami-checks-gvisor.yml:gvisor",
+  "matrix": {
+   "name": "gv-set-uid1000-1"
+  },
+  "total": 10
+ },
+ "153740618162": {
+  "index": 3,
+  "job": "sami-checks.yml:gvisor>sami-checks-gvisor.yml:gvisor",
+  "matrix": {
+   "name": "gv-set-root-2"
+  },
+  "total": 10
+ },
+ "153741351499": {
+  "index": 0,
+  "job": "sami-checks.yml:plan",
+  "matrix": null,
+  "total": 1
+ },
+ "153742081163": {
+  "index": 0,
+  "job": "sami-checks.yml:platforms>platform-checks.yml:plan",
+  "matrix": null,
+  "total": 1
+ },
+ "153742082997": {
+  "index": 0,
+  "job": "sami-checks.yml:natives",
+  "matrix": null,
+  "total": 1
+ },
+ "153742083829": {
+  "index": 0,
+  "job": "sami-checks.yml:tools",
+  "matrix": null,
+  "total": 1
+ },
+ "153742083971": {
+  "index": 0,
+  "job": "sami-checks.yml:membench",
+  "matrix": null,
+  "total": 1
+ },
+ "153742084069": {
+  "index": 0,
+  "job": "sami-checks.yml:bazel-lock",
+  "matrix": null,
+  "total": 1
+ },
+ "153742084076": {
+  "index": 0,
+  "job": "sami-checks.yml:skip-forms",
+  "matrix": null,
+  "total": 1
+ },
+ "153742084128": {
+  "index": 0,
+  "job": "sami-checks.yml:seed-linux",
+  "matrix": null,
+  "total": 1
+ },
+ "153742084150": {
+  "index": 0,
+  "job": "sami-checks.yml:docs",
+  "matrix": null,
+  "total": 1
+ },
+ "153742084200": {
+  "index": 0,
+  "job": "sami-checks.yml:build",
+  "matrix": null,
+  "total": 1
+ },
+ "153742084657": {
+  "index": 0,
+  "job": "sami-checks.yml:changelog",
+  "matrix": null,
+  "total": 1
+ },
+ "153742084686": {
+  "index": 0,
+  "job": "sami-checks.yml:builtins-lint",
+  "matrix": null,
+  "total": 1
+ },
+ "153742084991": {
+  "index": 0,
+  "job": "sami-checks.yml:checkts",
+  "matrix": null,
+  "total": 1
+ },
+ "153742085023": {
+  "index": 0,
+  "job": "sami-checks.yml:rust-test-cold>sami-rust-test.yml:rust_test",
+  "matrix": null,
+  "total": 1
+ },
+ "153742085099": {
+  "index": 0,
+  "job": "sami-checks.yml:ts-small",
+  "matrix": null,
+  "total": 1
+ },
+ "153742085243": {
+  "index": 0,
+  "job": "sami-checks.yml:clippy",
+  "matrix": null,
+  "total": 1
+ },
+ "153742085316": {
+  "index": 0,
+  "job": "sami-checks.yml:rustfmt",
+  "matrix": null,
+  "total": 1
+ },
+ "153742085560": {
+  "index": 0,
+  "job": "sami-checks.yml:seed-macos",
+  "matrix": null,
+  "total": 1
+ },
+ "153742086472": {
+  "index": 0,
+  "job": "sami-checks.yml:set",
+  "matrix": null,
+  "total": 1
+ },
+ "153742086803": {
+  "index": 0,
+  "job": "sami-checks.yml:rust-test>sami-rust-test.yml:rust_test",
+  "matrix": null,
+  "total": 1
+ },
+ "153742086930": {
+  "index": 0,
+  "job": "sami-checks.yml:builtins",
+  "matrix": null,
+  "total": 1
+ },
+ "153742086985": {
+  "index": 0,
+  "job": "sami-checks.yml:ts-ca",
+  "matrix": null,
+  "total": 1
+ },
+ "153742087404": {
+  "index": 0,
+  "job": "sami-checks.yml:gvisor>sami-checks-gvisor.yml:gvisor",
+  "matrix": null,
+  "total": 1
+ },
+ "153742087559": {
+  "index": 0,
+  "job": "sami-checks.yml:rust-test-compare",
+  "matrix": null,
+  "total": 1
+ },
+ "153742087672": {
+  "index": 0,
+  "job": "sami-checks.yml:rust-test-macos>sami-rust-test.yml:rust_test_macos",
+  "matrix": null,
+  "total": 1
+ },
+ "153742088652": {
+  "index": 0,
+  "job": "sami-checks.yml:rust-test-drift",
+  "matrix": null,
+  "total": 1
+ },
+ "153742088933": {
+  "index": 0,
+  "job": "sami-checks.yml:workspace",
+  "matrix": null,
+  "total": 1
+ },
+ "153742684571": {
+  "index": 0,
+  "job": "sami-checks.yml:platforms>platform-checks.yml:macos>platform-checks-platform.yml:build",
+  "matrix": {
+   "platform": "macos",
+   "tree": "head"
+  },
+  "total": 1
+ },
+ "153742687614": {
+  "index": 0,
+  "job": "sami-checks.yml:platforms>platform-checks.yml:windows",
+  "matrix": null,
+  "total": 1
+ },
+ "153742687617": {
+  "index": 0,
+  "job": "sami-checks.yml:platforms>platform-checks.yml:ubuntu",
+  "matrix": null,
+  "total": 1
+ },
+ "153742687928": {
+  "index": 0,
+  "job": "sami-checks.yml:platforms>platform-checks.yml:controls",
+  "matrix": null,
+  "total": 1
+ },
+ "153743336340": {
+  "index": 0,
+  "job": "sami-build.yml:release_cache_prune",
+  "matrix": null,
+  "total": 1
+ },
+ "153743340136": {
+  "index": 0,
+  "job": "sami-build.yml:attest",
+  "matrix": null,
+  "total": 1
+ },
+ "153749928633": {
+  "index": 0,
+  "job": "sami-checks.yml:rust-test-macos>sami-rust-test.yml:rust_test_macos",
+  "matrix": null,
+  "total": 1
+ },
+ "153749932901": {
+  "index": 0,
+  "job": "sami-checks.yml:rust-test-macos>sami-rust-test.yml:rust_test",
+  "matrix": null,
+  "total": 1
+ },
+ "153754787479": {
+  "index": 1,
+  "job": "sami-checks.yml:platforms>platform-checks.yml:macos>platform-checks-platform.yml:legs",
+  "matrix": {
+   "leg": 2,
+   "platform": "macos",
+   "tree": "head",
+   "who": "user"
+  },
+  "total": 3
+ },
+ "153754787481": {
+  "index": 0,
+  "job": "sami-checks.yml:platforms>platform-checks.yml:macos>platform-checks-platform.yml:legs",
+  "matrix": {
+   "leg": 1,
+   "platform": "macos",
+   "tree": "head",
+   "who": "user"
+  },
+  "total": 3
+ },
+ "153754787534": {
+  "index": 2,
+  "job": "sami-checks.yml:platforms>platform-checks.yml:macos>platform-checks-platform.yml:legs",
+  "matrix": {
+   "leg": 3,
+   "platform": "macos",
+   "tree": "head",
+   "who": "user"
+  },
+  "total": 3
+ },
+ "153755267593": {
+  "index": 1,
+  "job": "sami-checks.yml:platforms>platform-checks.yml:macos>platform-checks-platform.yml:legs",
+  "matrix": {
+   "leg": 2,
+   "platform": "macos",
+   "tree": "head",
+   "who": "user"
+  },
+  "total": 3
+ },
+ "153755267628": {
+  "index": 2,
+  "job": "sami-checks.yml:platforms>platform-checks.yml:macos>platform-checks-platform.yml:legs",
+  "matrix": {
+   "leg": 3,
+   "platform": "macos",
+   "tree": "head",
+   "who": "user"
+  },
+  "total": 3
+ },
+ "153755267729": {
+  "index": 0,
+  "job": "sami-checks.yml:platforms>platform-checks.yml:macos>platform-checks-platform.yml:legs",
+  "matrix": {
+   "leg": 1,
+   "platform": "macos",
+   "tree": "head",
+   "who": "user"
+  },
+  "total": 3
+ },
+ "153756561864": {
+  "index": 0,
+  "job": "sami-checks.yml:platforms>platform-checks.yml:report",
+  "matrix": null,
+  "total": 1
+ },
+ "153756565426": {
+  "index": 0,
+  "job": "sami-checks.yml:platforms>platform-checks.yml:cache-prune",
+  "matrix": null,
+  "total": 1
+ },
+ "153756890204": {
+  "index": 0,
+  "job": "sami-checks.yml:summary",
+  "matrix": null,
+  "total": 1
+ },
+ "153764129912": {
+  "index": 0,
+  "job": "sami-checks.yml:platforms>platform-checks.yml:report",
+  "matrix": null,
+  "total": 1
+ },
+ "153764133566": {
+  "index": 0,
+  "job": "sami-checks.yml:platforms>platform-checks.yml:cache-prune",
+  "matrix": null,
+  "total": 1
+ },
+ "153766085239": {
+  "index": 0,
+  "job": "sami-checks.yml:platforms>platform-checks.yml:report",
+  "matrix": null,
+  "total": 1
+ },
+ "153766089077": {
+  "index": 0,
+  "job": "sami-checks.yml:platforms>platform-checks.yml:cache-prune",
+  "matrix": null,
+  "total": 1
+ },
+ "153766294915": {
+  "index": 0,
+  "job": "sami-checks.yml:summary",
+  "matrix": null,
+  "total": 1
+ },
+ "153780163455": {
+  "index": 0,
+  "job": "sami-checks.yml:rust-test-drift",
+  "matrix": null,
+  "total": 1
+ },
+ "153780167669": {
+  "index": 0,
+  "job": "sami-checks.yml:rust-test-compare",
+  "matrix": null,
+  "total": 1
+ },
+ "153780489210": {
+  "index": 0,
+  "job": "sami-checks.yml:summary",
+  "matrix": null,
+  "total": 1
+ },
+ "155451780978": {
+  "index": 0,
+  "job": "sami-checks.yml:plan",
+  "matrix": null,
+  "total": 1
+ },
+ "155454858293": {
+  "index": 0,
+  "job": "sami-checks.yml:tools",
+  "matrix": null,
+  "total": 1
+ },
+ "155454858559": {
+  "index": 0,
+  "job": "sami-checks.yml:build",
+  "matrix": null,
+  "total": 1
+ },
+ "155474601433": {
+  "index": 1,
+  "job": "sami-checks.yml:builtins",
+  "matrix": {
+   "name": "builtins-root",
+   "who": "root"
+  },
+  "total": 2
+ },
+ "155474601452": {
+  "index": 0,
+  "job": "sami-checks.yml:builtins",
+  "matrix": {
+   "name": "builtins-runner",
+   "who": "runner"
+  },
+  "total": 2
+ },
+ "155474601526": {
+  "index": 1,
+  "job": "sami-checks.yml:gvisor>sami-checks-gvisor.yml:gvisor",
+  "matrix": {
+   "name": "gv-builtins-root",
+   "part": "builtins",
+   "shard": 0,
+   "who": "root"
+  },
+  "total": 2
+ },
+ "155474601616": {
+  "index": 0,
+  "job": "sami-checks.yml:gvisor>sami-checks-gvisor.yml:gvisor",
+  "matrix": {
+   "name": "gv-builtins-uid1000",
+   "part": "builtins",
+   "shard": 0,
+   "who": "uid1000"
+  },
+  "total": 2
+ },
+ "155479903868": {
+  "index": 0,
+  "job": "sami-checks.yml:summary",
+  "matrix": null,
+  "total": 1
+ }
+}

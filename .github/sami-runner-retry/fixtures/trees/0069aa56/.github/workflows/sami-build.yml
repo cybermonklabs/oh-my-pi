@@ -1,0 +1,42 @@
+# Trimmed from .github/workflows/sami-build.yml at 0069aa569ab6b7a30ac89bcebd2da5ad1fc5e8b0: each job's name, needs, uses, if, a call's with.job and strategy.matrix.
+jobs:
+  bazel_lock:
+    name: MODULE.bazel.lock is current for the candidate
+    if: ${{ github.ref != 'refs/heads/sami' }}
+  bazel_lock_commit:
+    name: Offer the candidate with its lock regenerated
+    needs: bazel_lock
+    if: ${{ needs.bazel_lock.outputs.lock == 'regenerated' }}
+  carry:
+    name: Carries the previous release
+    if: ${{ github.ref != 'refs/heads/sami' }}
+  version:
+    name: Compute version
+    needs: carry
+    if: ${{ github.ref != 'refs/heads/sami' }}
+  release_binary:
+    needs:
+      - version
+      - bazel_lock
+    if: ${{ !cancelled() && github.ref != 'refs/heads/sami' && needs.version.result == 'success' && needs.bazel_lock.outputs.lock != 'regenerated' }}
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: linux-x64
+            native_targets: linux-x64-baseline linux-x64-modern
+          - runner: macos-15
+            target: darwin-arm64
+            native_targets: darwin-arm64
+  attest:
+    name: Attest the release archives and notes
+    needs:
+      - carry
+      - release_binary
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/release-candidate' }}
+  release_cache_prune:
+    name: Keep one release build cache per target
+    needs: release_binary
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/release-candidate' }}
+  publish:
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/sami' }}

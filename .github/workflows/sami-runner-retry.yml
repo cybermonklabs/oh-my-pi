@@ -1,0 +1,207 @@
+# sami runner retry: reruns the failed jobs of a sami checks or Build sami branch run, once, when at least one
+# job lost its hosted runner (GitHub's check-run annotation "The job was not acquired by Runner of type hosted
+# even after multiple attempts", which it writes while arm64 macOS capacity is short) and the rerun cannot hide
+# a fault: rerun-failed-jobs runs the failed and cancelled jobs again, and the jobs that need them, so a fault in
+# any other job is read again by attempt 2's judges, and each job it runs again lost its runner, ran nothing,
+# passed (a job that passes as a job whatever its tests did, by the summary's verdict of its rows), or failed
+# only for want of a lost job's output by that job's contract (the summary's exit 2, the platform report's exit
+# beside it, a test leg's missing archive). Any other failure, a real test failure among them, keeps the run as
+# it is. A summary that did not run while another job ran makes the decision unknown: "the summary did not run,
+# so the run's faults cannot be read"; a person reruns such a run by hand, after reading it.
+# .github/sami-runner-retry/runner_retry.py decides; its docstring says how.
+#
+# Where it lives. GitHub starts a workflow_run or schedule workflow only from the copy of the file on the
+# repository's default branch, main, whatever branch the watched run is on. So this file, the decider and
+# its selftest (.github/workflows/sami-runner-retry-selftest.yml) live on main, which is otherwise a mirror
+# of upstream; the sami branch carries none of them, and the decider that runs is main's own copy.
+#
+# Jobs and tokens. The workflow grants nothing; each job declares what it uses, and none has a secret.
+# - decide (actions: read, checks: read, contents: read): checks out main's decider (the commit GitHub gives
+#   a workflow_run event: main's head) and the watched run's workflow files at its commit, which yq reads as
+#   data; nothing of that commit runs. It reads the attempt's jobs and their check-run annotations (the
+#   summary's verdict notice among them), and no artifact or log. Its output `decision` is rerun, none or
+#   unknown (the job fails).
+# - rerun (actions: write): needs decide, and runs only when it says rerun and the event's run_attempt is
+#   1. It checks out nothing and runs no script: a `gh api` read that the run is still "<attempt>
+#   completed", then POST actions/runs/{id}/rerun-failed-jobs, with the run's id and attempt from
+#   github.event.workflow_run, then the notice the sweep reads, then a read that the run is at attempt 2.
+#   When the first read fails it posts nothing, and its warning says so in the form the sweep reads.
+#   The worst a broken decider can do is one rerun-failed-jobs of an attempt-1 run.
+# - sweep (actions: read, checks: read, contents: read): hourly, and on a dispatch; see "Attempt 2". It
+#   only reads.
+#
+# Once per run. Only attempt 1 is rerun. The concurrency group queues two completions of one run, and the
+# rerun job reads the run's attempt and status again first, so a run a person (or an earlier delivery of
+# the event) already reran is not rerun again. GitHub's API has no compare-and-set here: rerun-failed-jobs
+# takes a run id and no expected attempt. GitHub refuses it while the run is queued or in progress (403
+# "This workflow is already running", as cli/cli#9221 and apache/tvm#12847 record; its docs do not say so),
+# so a second rerun needs another actor's attempt 2 to start and end between this job's read and its POST.
+# That race cannot be closed here; it can only be seen: the job reads the run immediately before its POST
+# and again after it, and fails with an error naming the run and the attempt it reads when that is any
+# attempt but 2, or naming the run when that read fails (it reads every 5 seconds for 30 seconds while it
+# still reads attempt 1).
+# rerun-failed-jobs reruns the failed jobs and the jobs that need them; decide reads each of those.
+#
+# Attempt 2. GitHub creates no workflow run for most events the GITHUB_TOKEN causes (docs, "Triggering a
+# workflow from a workflow"), so the completion of the attempt the rerun job asks for may never start this
+# workflow. The sweep therefore tracks each run the rerun job asked to rerun, by its id: the run name below
+# says which run and attempt each run of this workflow was for, and the rerun job's notice
+# "rerun-failed-jobs requested for run <id> attempt 1", in any attempt of that run, says it posted. For each,
+# the sweep reads attempt 2 of that run directly, whatever later attempts did, and reports one whose jobs
+# lost their runners again, that no earlier sweep reported, and whose run has not passed since: an error
+# annotation, a step-summary row and a "runner retry reported run <id> attempt 2" line each, written as it is
+# found, and the sweep's run fails. A later sweep reads those lines in the logs of the earlier sweep jobs
+# that failed, in every attempt of every sweep run, so each loss is reported once; a sweep job that was
+# cancelled or timed out reported nothing anyone was told of (a job past its timeout-minutes ends cancelled,
+# not failed: docs, "jobs.<job_id>.timeout-minutes", and job 139030907457 of kirodotdev/KiroCrew, which hit
+# its 10 minutes). Every request it makes shares one deadline, 8 minutes after its job's first step starts
+# (that step records the time, before the checkout; SWEEP_READ_SECONDS), and is given the time left as its
+# timeout, so its reads end by then. The clock starts at the job's first step, not at the runner's
+# initialization: GitHub's setup of the job before that step is not counted, and comes out of the 2 minutes
+# the job keeps of its 10, beside writing its reports (no run has measured that setup). A loss it found by the
+# deadline is reported, and what it did not read is UNKNOWN (its run fails, and a later sweep reads it again).
+# A listing GitHub answers in full with no run is a true zero
+# (listed: 0, and the sweep passes); one it refuses, or answers in part, is UNKNOWN. GitHub notifies a failed
+# scheduled run to the person who last changed its cron (docs, "Events that trigger workflows", schedule).
+# Nothing is rerun. runner_retry.py's SWEEP_WINDOW_HOURS says how far back it reads.
+name: sami runner retry
+# runner_retry.py's RETRY_TITLE reads this name; change both together.
+run-name: >-
+  ${{ github.event_name == 'workflow_run'
+  && format('runner retry of run {0} attempt {1} ({2})', github.event.workflow_run.id,
+  github.event.workflow_run.run_attempt, github.event.workflow_run.conclusion)
+  || format('runner retry sweep ({0})', github.event_name) }}
+
+on:
+  workflow_run:
+    workflows: ["sami checks", "Build sami branch"]
+    types: [completed]
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: sami-runner-retry-${{ github.event.workflow_run.id || 'sweep' }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  decide:
+    name: decide
+    if: >-
+      ${{ github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'success'
+      && github.event.workflow_run.run_attempt == 1
+      && github.event.workflow_run.head_repository.full_name == github.repository }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+    outputs:
+      decision: ${{ steps.decide.outputs.decision }}
+    steps:
+      - name: The decider, main's copy
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tool
+          persist-credentials: false
+          sparse-checkout: .github/sami-runner-retry
+      - name: The run's workflow files, at its commit (data only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          path: run-tree
+          persist-credentials: false
+          sparse-checkout: .github/workflows
+      - name: Decide
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RR_TREE: ${{ github.workspace }}/run-tree
+        run: python3 tool/.github/sami-runner-retry/runner_retry.py decide
+
+  rerun:
+    name: rerun the jobs that lost their runner
+    needs: decide
+    if: ${{ needs.decide.outputs.decision == 'rerun' && github.event.workflow_run.run_attempt == 1 }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Rerun the failed jobs, once
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RR_RUN: ${{ github.event.workflow_run.id }}
+          RR_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          RR_URL: ${{ github.event.workflow_run.html_url }}
+        # runner_retry.py's selftest runs this step with a fake gh ("The rerun job's own step").
+        run: |
+          read_run() { gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RR_RUN" --jq '"\(.run_attempt) \(.status)"'; }
+          # The read that gates the POST, just before it. When it fails, no POST is made, and the warning
+          # says so in the form the sweep reads (runner_retry.py, NOT_RERUN).
+          if ! now="$(read_run)"; then
+            echo "::warning title=runner retry::run $RR_RUN is at attempt and status 'unread: the read before the POST failed', not '$RR_ATTEMPT completed': not rerun"
+            echo "Not rerun: run $RR_RUN ($RR_URL) could not be read before the POST, so nothing was posted." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          if [ "$now" != "$RR_ATTEMPT completed" ]; then
+            echo "::warning title=runner retry::run $RR_RUN is at attempt and status '$now', not '$RR_ATTEMPT completed': not rerun"
+            echo "Not rerun: run $RR_RUN ($RR_URL) is at attempt and status '$now', not '$RR_ATTEMPT completed'." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$RR_RUN/rerun-failed-jobs"
+          # The sweep tracks the run by this notice (runner_retry.py, REQUESTED), and the warnings above, which
+          # posted nothing, as NOT_RERUN.
+          echo "::notice title=runner retry::rerun-failed-jobs requested for run $RR_RUN attempt $RR_ATTEMPT"
+          # No compare-and-set: another actor may have advanced the run between the read and the POST. Read it
+          # at 0, 5, ... 30 seconds after the POST while it still reads this attempt.
+          want=$((RR_ATTEMPT + 1))
+          for i in 0 1 2 3 4 5 6; do
+            [ "$i" = 0 ] || sleep 5
+            if ! after="$(read_run)"; then
+              echo "::error title=runner retry::run $RR_RUN could not be read after this job's rerun-failed-jobs: UNKNOWN which attempt the POST made (attempt $want is what it should make)"
+              echo "Rerun requested for run $RR_RUN ($RR_URL), but it could not be read after it: UNKNOWN which attempt it made." >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+            [ "${after%% *}" != "$RR_ATTEMPT" ] && break
+          done
+          if [ "${after%% *}" != "$want" ]; then
+            echo "::error title=runner retry::run $RR_RUN is at attempt ${after%% *} (status ${after#* }) after this job's rerun-failed-jobs, not attempt $want: another actor advanced it, or GitHub did not take the rerun"
+            echo "Rerun requested for run $RR_RUN ($RR_URL), but it is at attempt ${after%% *} (status ${after#* }) after it, not attempt $want." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          {
+            echo "Rerun requested: run $RR_RUN ($RR_URL), from attempt $RR_ATTEMPT; it is at attempt and status '$after'."
+            echo "If attempt $want loses runners again, it is left alone, and this workflow's hourly sweep reports it (a failed sweep run)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  sweep:
+    name: report retries that lost runners again
+    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+    steps:
+      # The sweep's deadline counts from here (runner_retry.py job_started), not from the runner's initialization:
+      # the checkout and Python's start come out of it; GitHub's setup of the job before this step comes out of
+      # the reserve (SWEEP_RESERVE_SECONDS).
+      - name: The job's start
+        run: echo "RR_STARTED=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/sami-runner-retry
+      - name: Sweep
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/sami-runner-retry/runner_retry.py sweep

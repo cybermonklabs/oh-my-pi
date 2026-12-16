@@ -1,0 +1,404 @@
+﻿2026-12-16T20:17:55.8774635Z Current runner version: '2.338.2'
+2026-12-16T20:17:55.8813025Z ##[group]Runner Image Provisioner
+2026-12-16T20:17:55.8814478Z Hosted Compute Agent
+2026-12-16T20:17:55.8815539Z Version: 20261111.635
+2026-12-16T20:17:55.8816645Z Commit: b8a594ea514ff44cadb5342986c68b1eac6e22ed
+2026-12-16T20:17:55.8818104Z Build Date: 2026-11-11T01:49:01Z
+2026-12-16T20:17:55.8819591Z Worker ID: {d50a39ba-57e6-46aa-b694-f5daa9c7d6bc}
+2026-12-16T20:17:55.8820954Z Region: eastus2
+2026-12-16T20:17:55.8822085Z Cloud: Azure
+2026-12-16T20:17:55.8823081Z ##[endgroup]
+2026-12-16T20:17:55.8825473Z ##[group]Operating System
+2026-12-16T20:17:55.8826594Z Ubuntu
+2026-12-16T20:17:55.8827524Z 24.04.5
+2026-12-16T20:17:55.8828590Z LTS
+2026-12-16T20:17:55.8829784Z ##[endgroup]
+2026-12-16T20:17:55.8830879Z ##[group]Runner Image
+2026-12-16T20:17:55.8831950Z Image: ubuntu-24.04
+2026-12-16T20:17:55.8833088Z Version: 20261129.29.1
+2026-12-16T20:17:55.8835330Z Included Software: https://github.com/actions/runner-images/blob/ubuntu24/20261129.29/images/ubuntu/Ubuntu2404-Readme.md
+2026-12-16T20:17:55.8838333Z Image Release: https://github.com/actions/runner-images/releases/tag/ubuntu24%2F20261129.29
+2026-12-16T20:17:55.8840501Z ##[endgroup]
+2026-12-16T20:17:55.8842630Z ##[group]GITHUB_TOKEN Permissions
+2026-12-16T20:17:55.8845733Z Contents: read
+2026-12-16T20:17:55.8846753Z Metadata: read
+2026-12-16T20:17:55.8847952Z ##[endgroup]
+2026-12-16T20:17:55.8851189Z Secret source: Actions
+2026-12-16T20:17:55.8852834Z Cache mode: none
+2026-12-16T20:17:55.8854429Z Prepare workflow directory
+2026-12-16T20:17:55.9642411Z Prepare all required actions
+2026-12-16T20:17:55.9716834Z Getting action download info
+2026-12-16T20:17:56.3010270Z Download action repository 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1' (SHA:3d3c42e5aac5ba805825da76410c181273ba90b1)
+2026-12-16T20:17:56.4863803Z Download action repository 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333' (SHA:9000827ccba6bdab643e8b6fd33ac0654aef8333)
+2026-12-16T20:17:56.6996828Z Download action repository 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9' (SHA:cf430e030ddbb5b0abf93d22962f4752f3646cd9)
+2026-12-16T20:17:56.8807900Z Uses: cybermonklabs/oh-my-pi/.github/workflows/platform-checks.yml@refs/heads/fix/sami-checks-macos (0069aa569ab6b7a30ac89bcebd2da5ad1fc5e8b0)
+2026-12-16T20:17:56.8813594Z ##[group] Inputs
+2026-12-16T20:17:56.8814266Z   head: 0069aa569ab6b7a30ac89bcebd2da5ad1fc5e8b0
+2026-12-16T20:17:56.8814922Z   base: 
+2026-12-16T20:17:56.8815361Z   plant: 
+2026-12-16T20:17:56.8815818Z   platforms: macos
+2026-12-16T20:17:56.8816331Z   crates: pi-shell
+2026-12-16T20:17:56.8816818Z   filter: all()
+2026-12-16T20:17:56.8817305Z   repeat: 1
+2026-12-16T20:17:56.8817754Z   legs: 1
+2026-12-16T20:17:56.8818211Z   retries: 1
+2026-12-16T20:17:56.8819086Z   flaky_passes: false
+2026-12-16T20:17:56.8819832Z   timeout_minutes: 10
+2026-12-16T20:17:56.8820332Z   partitions: 3
+2026-12-16T20:17:56.8820813Z   as_root: false
+2026-12-16T20:17:56.8821340Z   keep_success_output: false
+2026-12-16T20:17:56.8821960Z   skip_bash_install: false
+2026-12-16T20:17:56.8822484Z   request_id: 
+2026-12-16T20:17:56.8823024Z   commit: 0069aa569ab6b7a30ac89bcebd2da5ad1fc5e8b0
+2026-12-16T20:17:56.8823686Z   rows: macos
+2026-12-16T20:17:56.8824140Z   seed: auto
+2026-12-16T20:17:56.8824619Z   previous: 49711649884
+2026-12-16T20:17:56.8825144Z ##[endgroup]
+2026-12-16T20:17:56.8825638Z Complete job name: platforms / report
+2026-12-16T20:17:56.9679058Z ##[group]Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+2026-12-16T20:17:56.9680398Z with:
+2026-12-16T20:17:56.9680904Z   persist-credentials: false
+2026-12-16T20:17:56.9681503Z   repository: cybermonklabs/oh-my-pi
+2026-12-16T20:17:56.9685626Z   token: ***
+2026-12-16T20:17:56.9686101Z   ssh-strict: true
+2026-12-16T20:17:56.9686656Z   ssh-user: git
+2026-12-16T20:17:56.9687128Z   clean: true
+2026-12-16T20:17:56.9687603Z   sparse-checkout-cone-mode: true
+2026-12-16T20:17:56.9688275Z   fetch-depth: 1
+2026-12-16T20:17:56.9688749Z   fetch-tags: false
+2026-12-16T20:17:56.9689661Z   show-progress: true
+2026-12-16T20:17:56.9690147Z   lfs: false
+2026-12-16T20:17:56.9690589Z   submodules: false
+2026-12-16T20:17:56.9691070Z   set-safe-directory: true
+2026-12-16T20:17:56.9691624Z   allow-unsafe-pr-checkout: false
+2026-12-16T20:17:56.9692502Z env:
+2026-12-16T20:17:56.9692972Z   CARGO_TERM_COLOR: never
+2026-12-16T20:17:56.9693503Z   CARGO_INCREMENTAL: 0
+2026-12-16T20:17:56.9694050Z   NEXTEST_VERSION: 0.9.151
+2026-12-16T20:17:56.9694641Z   PC_HEAD: 0069aa569ab6b7a30ac89bcebd2da5ad1fc5e8b0
+2026-12-16T20:17:56.9695282Z   PC_BASE: 
+2026-12-16T20:17:56.9695724Z   PC_PLANT: 
+2026-12-16T20:17:56.9696175Z   PC_PLATFORMS: macos
+2026-12-16T20:17:56.9696669Z   PC_CRATES: pi-shell
+2026-12-16T20:17:56.9697152Z   PC_FILTER: all()
+2026-12-16T20:17:56.9697615Z   PC_REPEAT: 1
+2026-12-16T20:17:56.9698058Z   PC_LEGS: 1
+2026-12-16T20:17:56.9698794Z   PC_PARTITIONS: 3
+2026-12-16T20:17:56.9699686Z   PC_RETRIES: 1
+2026-12-16T20:17:56.9700290Z   PC_FLAKY_PASSES: false
+2026-12-16T20:17:56.9700852Z   PC_TIMEOUT_MINUTES: 10
+2026-12-16T20:17:56.9701346Z   PC_AS_ROOT: false
+2026-12-16T20:17:56.9701891Z ##[endgroup]
+2026-12-16T20:17:57.3152658Z Syncing repository: cybermonklabs/oh-my-pi
+2026-12-16T20:17:57.3155409Z ##[group]Getting Git version info
+2026-12-16T20:17:57.3156261Z Working directory is '/home/runner/work/oh-my-pi/oh-my-pi'
+2026-12-16T20:17:57.3158029Z [command]/usr/bin/git version
+2026-12-16T20:17:57.3292678Z git version 2.56.1
+2026-12-16T20:17:57.3317547Z ##[endgroup]
+2026-12-16T20:17:57.3329143Z Temporarily overriding HOME='/home/runner/work/_temp/2e6c3f76-8ba5-4893-a873-1a7741b82cb7' before making global git config changes
+2026-12-16T20:17:57.3332343Z Adding repository directory to the temporary git global config as a safe directory
+2026-12-16T20:17:57.3336479Z [command]/usr/bin/git config --global --add safe.directory /home/runner/work/oh-my-pi/oh-my-pi
+2026-12-16T20:17:57.3395770Z Deleting the contents of '/home/runner/work/oh-my-pi/oh-my-pi'
+2026-12-16T20:17:57.3399698Z ##[group]Determining repository object format
+2026-12-16T20:17:57.3401865Z ##[endgroup]
+2026-12-16T20:17:57.3403520Z ##[group]Initializing the repository
+2026-12-16T20:17:57.3406357Z [command]/usr/bin/git init /home/runner/work/oh-my-pi/oh-my-pi
+2026-12-16T20:17:57.3579611Z hint: Using 'master' as the name for the initial branch. This default branch name
+2026-12-16T20:17:57.3611339Z hint: will change to "main" in Git 3.0. To configure the initial branch name
+2026-12-16T20:17:57.3614292Z hint: to use in all of your new repositories, which will suppress this warning,
+2026-12-16T20:17:57.3616374Z hint: call:
+2026-12-16T20:17:57.3617436Z hint:
+2026-12-16T20:17:57.3618806Z hint: 	git config --global init.defaultBranch <name>
+2026-12-16T20:17:57.3620347Z hint:
+2026-12-16T20:17:57.3621568Z hint: Names commonly chosen instead of 'master' are 'main', 'trunk' and
+2026-12-16T20:17:57.3623360Z hint: 'development'. The just-created branch can be renamed via this command:
+2026-12-16T20:17:57.3624401Z hint:
+2026-12-16T20:17:57.3624931Z hint: 	git branch -m <name>
+2026-12-16T20:17:57.3625841Z hint:
+2026-12-16T20:17:57.3626703Z hint: Disable this message with "git config set advice.defaultBranchName false"
+2026-12-16T20:17:57.3628080Z Initialized empty Git repository in /home/runner/work/oh-my-pi/oh-my-pi/.git/
+2026-12-16T20:17:57.3630853Z [command]/usr/bin/git remote add origin https://github.com/cybermonklabs/oh-my-pi
+2026-12-16T20:17:57.3703091Z ##[endgroup]
+2026-12-16T20:17:57.3705050Z ##[group]Disabling automatic garbage collection
+2026-12-16T20:17:57.3706877Z [command]/usr/bin/git config --local gc.auto 0
+2026-12-16T20:17:57.3734412Z ##[endgroup]
+2026-12-16T20:17:57.3736006Z ##[group]Setting up auth
+2026-12-16T20:17:57.3767586Z Removing SSH command configuration
+2026-12-16T20:17:57.3769451Z [command]/usr/bin/git config --local --name-only --get-regexp core\.sshCommand
+2026-12-16T20:17:57.3794281Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+2026-12-16T20:17:57.4239864Z Removing HTTP extra header
+2026-12-16T20:17:57.4246058Z [command]/usr/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+2026-12-16T20:17:57.4297303Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+2026-12-16T20:17:57.4540298Z Removing includeIf entries pointing to credentials config files
+2026-12-16T20:17:57.4546263Z [command]/usr/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+2026-12-16T20:17:57.4593251Z [command]/usr/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+2026-12-16T20:17:57.4850100Z [command]/usr/bin/git config --file /home/runner/work/_temp/git-credentials-c6767a92-c2a1-4592-a139-f15cf1bfde4d.config http.https://github.com/.extraheader AUTHORIZATION: basic ***
+2026-12-16T20:17:57.4908018Z [command]/usr/bin/git config --local includeIf.gitdir:/home/runner/work/oh-my-pi/oh-my-pi/.git.path /home/runner/work/_temp/git-credentials-c6767a92-c2a1-4592-a139-f15cf1bfde4d.config
+2026-12-16T20:17:57.4957118Z [command]/usr/bin/git config --local includeIf.gitdir:/home/runner/work/oh-my-pi/oh-my-pi/.git/worktrees/*.path /home/runner/work/_temp/git-credentials-c6767a92-c2a1-4592-a139-f15cf1bfde4d.config
+2026-12-16T20:17:57.5004822Z [command]/usr/bin/git config --local includeIf.gitdir:/github/workspace/.git.path /github/runner_temp/git-credentials-c6767a92-c2a1-4592-a139-f15cf1bfde4d.config
+2026-12-16T20:17:57.5052362Z [command]/usr/bin/git config --local includeIf.gitdir:/github/workspace/.git/worktrees/*.path /github/runner_temp/git-credentials-c6767a92-c2a1-4592-a139-f15cf1bfde4d.config
+2026-12-16T20:17:57.5095017Z ##[endgroup]
+2026-12-16T20:17:57.5096634Z ##[group]Fetching the repository
+2026-12-16T20:17:57.5104435Z [command]/usr/bin/git -c protocol.version=2 fetch --no-tags --prune --no-recurse-submodules --depth=1 origin +0069aa569ab6b7a30ac89bcebd2da5ad1fc5e8b0:refs/remotes/origin/fix/sami-checks-macos
+2026-12-16T20:18:03.8913597Z From https://github.com/cybermonklabs/oh-my-pi
+2026-12-16T20:18:03.8914837Z  * [new ref]         0069aa569ab6b7a30ac89bcebd2da5ad1fc5e8b0 -> origin/fix/sami-checks-macos
+2026-12-16T20:18:03.8925269Z [command]/usr/bin/git branch --list --remote origin/fix/sami-checks-macos
+2026-12-16T20:18:03.8975782Z   origin/fix/sami-checks-macos
+2026-12-16T20:18:03.8986354Z [command]/usr/bin/git rev-parse refs/remotes/origin/fix/sami-checks-macos
+2026-12-16T20:18:03.9023811Z 0069aa569ab6b7a30ac89bcebd2da5ad1fc5e8b0
+2026-12-16T20:18:03.9120731Z ##[endgroup]
+2026-12-16T20:18:03.9121590Z ##[group]Determining the checkout info
+2026-12-16T20:18:03.9122475Z ##[endgroup]
+2026-12-16T20:18:03.9123007Z [command]/usr/bin/git sparse-checkout disable
+2026-12-16T20:18:03.9124807Z [command]/usr/bin/git config --local --unset-all extensions.worktreeConfig
+2026-12-16T20:18:03.9154459Z ##[group]Checking out the ref
+2026-12-16T20:18:03.9159113Z [command]/usr/bin/git checkout --progress --force -B fix/sami-checks-macos refs/remotes/origin/fix/sami-checks-macos
+2026-12-16T20:18:04.9351787Z Updating files:  69% (8211/11781)
+2026-12-16T20:18:04.9514974Z Updating files:  70% (8247/11781)
+2026-12-16T20:18:04.9622007Z Updating files:  71% (8365/11781)
+2026-12-16T20:18:04.9737018Z Updating files:  72% (8483/11781)
+2026-12-16T20:18:04.9826341Z Updating files:  73% (8601/11781)
+2026-12-16T20:18:04.9947905Z Updating files:  74% (8718/11781)
+2026-12-16T20:18:05.0051770Z Updating files:  75% (8836/11781)
+2026-12-16T20:18:05.0164169Z Updating files:  76% (8954/11781)
+2026-12-16T20:18:05.0257672Z Updating files:  77% (9072/11781)
+2026-12-16T20:18:05.0346724Z Updating files:  78% (9190/11781)
+2026-12-16T20:18:05.0425717Z Updating files:  79% (9307/11781)
+2026-12-16T20:18:05.0521355Z Updating files:  80% (9425/11781)
+2026-12-16T20:18:05.0618535Z Updating files:  81% (9543/11781)
+2026-12-16T20:18:05.0698974Z Updating files:  82% (9661/11781)
+2026-12-16T20:18:05.0760383Z Updating files:  83% (9779/11781)
+2026-12-16T20:18:05.0824183Z Updating files:  84% (9897/11781)
+2026-12-16T20:18:05.0912388Z Updating files:  85% (10014/11781)
+2026-12-16T20:18:05.1000854Z Updating files:  86% (10132/11781)
+2026-12-16T20:18:05.1123944Z Updating files:  87% (10250/11781)
+2026-12-16T20:18:05.1228943Z Updating files:  88% (10368/11781)
+2026-12-16T20:18:05.1362350Z Updating files:  89% (10486/11781)
+2026-12-16T20:18:05.1475497Z Updating files:  90% (10603/11781)
+2026-12-16T20:18:05.1581863Z Updating files:  91% (10721/11781)
+2026-12-16T20:18:05.1672319Z Updating files:  92% (10839/11781)
+2026-12-16T20:18:05.1760586Z Updating files:  93% (10957/11781)
+2026-12-16T20:18:05.1854151Z Updating files:  94% (11075/11781)
+2026-12-16T20:18:05.1950067Z Updating files:  95% (11192/11781)
+2026-12-16T20:18:05.2021072Z Updating files:  96% (11310/11781)
+2026-12-16T20:18:05.2136934Z Updating files:  97% (11428/11781)
+2026-12-16T20:18:05.2221379Z Updating files:  98% (11546/11781)
+2026-12-16T20:18:05.2441580Z Updating files:  99% (11664/11781)
+2026-12-16T20:18:05.2442111Z Updating files: 100% (11781/11781)
+2026-12-16T20:18:05.2442486Z Updating files: 100% (11781/11781), done.
+2026-12-16T20:18:05.2563711Z Switched to a new branch 'fix/sami-checks-macos'
+2026-12-16T20:18:05.2572823Z branch 'fix/sami-checks-macos' set up to track 'origin/fix/sami-checks-macos'.
+2026-12-16T20:18:05.2603611Z ##[endgroup]
+2026-12-16T20:18:05.2686977Z [command]/usr/bin/git log -1 --format=%H
+2026-12-16T20:18:05.2725854Z 0069aa569ab6b7a30ac89bcebd2da5ad1fc5e8b0
+2026-12-16T20:18:05.2735515Z ##[group]Removing auth
+2026-12-16T20:18:05.2736054Z Removing SSH command configuration
+2026-12-16T20:18:05.2740808Z [command]/usr/bin/git config --local --name-only --get-regexp core\.sshCommand
+2026-12-16T20:18:05.2791404Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+2026-12-16T20:18:05.3055872Z Removing HTTP extra header
+2026-12-16T20:18:05.3060252Z [command]/usr/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+2026-12-16T20:18:05.3105486Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+2026-12-16T20:18:05.3361249Z Removing includeIf entries pointing to credentials config files
+2026-12-16T20:18:05.3366110Z [command]/usr/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+2026-12-16T20:18:05.3407030Z includeif.gitdir:/home/runner/work/oh-my-pi/oh-my-pi/.git.path
+2026-12-16T20:18:05.3407912Z includeif.gitdir:/home/runner/work/oh-my-pi/oh-my-pi/.git/worktrees/*.path
+2026-12-16T20:18:05.3408659Z includeif.gitdir:/github/workspace/.git.path
+2026-12-16T20:18:05.3409466Z includeif.gitdir:/github/workspace/.git/worktrees/*.path
+2026-12-16T20:18:05.3416137Z [command]/usr/bin/git config --local --get-all includeif.gitdir:/home/runner/work/oh-my-pi/oh-my-pi/.git.path
+2026-12-16T20:18:05.3453920Z /home/runner/work/_temp/git-credentials-c6767a92-c2a1-4592-a139-f15cf1bfde4d.config
+2026-12-16T20:18:05.3466209Z [command]/usr/bin/git config --local --unset includeif.gitdir:/home/runner/work/oh-my-pi/oh-my-pi/.git.path \/home\/runner\/work\/_temp\/git\-credentials\-c6767a92\-c2a1\-4592\-a139\-f15cf1bfde4d\.config
+2026-12-16T20:18:05.3512921Z [command]/usr/bin/git config --local --get-all includeif.gitdir:/home/runner/work/oh-my-pi/oh-my-pi/.git/worktrees/*.path
+2026-12-16T20:18:05.3551854Z /home/runner/work/_temp/git-credentials-c6767a92-c2a1-4592-a139-f15cf1bfde4d.config
+2026-12-16T20:18:05.3562225Z [command]/usr/bin/git config --local --unset includeif.gitdir:/home/runner/work/oh-my-pi/oh-my-pi/.git/worktrees/*.path \/home\/runner\/work\/_temp\/git\-credentials\-c6767a92\-c2a1\-4592\-a139\-f15cf1bfde4d\.config
+2026-12-16T20:18:05.3607787Z [command]/usr/bin/git config --local --get-all includeif.gitdir:/github/workspace/.git.path
+2026-12-16T20:18:05.3644427Z /github/runner_temp/git-credentials-c6767a92-c2a1-4592-a139-f15cf1bfde4d.config
+2026-12-16T20:18:05.3652246Z [command]/usr/bin/git config --local --unset includeif.gitdir:/github/workspace/.git.path \/github\/runner_temp\/git\-credentials\-c6767a92\-c2a1\-4592\-a139\-f15cf1bfde4d\.config
+2026-12-16T20:18:05.3700267Z [command]/usr/bin/git config --local --get-all includeif.gitdir:/github/workspace/.git/worktrees/*.path
+2026-12-16T20:18:05.3737444Z /github/runner_temp/git-credentials-c6767a92-c2a1-4592-a139-f15cf1bfde4d.config
+2026-12-16T20:18:05.3747195Z [command]/usr/bin/git config --local --unset includeif.gitdir:/github/workspace/.git/worktrees/*.path \/github\/runner_temp\/git\-credentials\-c6767a92\-c2a1\-4592\-a139\-f15cf1bfde4d\.config
+2026-12-16T20:18:05.3797841Z [command]/usr/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+2026-12-16T20:18:05.4063685Z Removing credentials config '/home/runner/work/_temp/git-credentials-c6767a92-c2a1-4592-a139-f15cf1bfde4d.config'
+2026-12-16T20:18:05.4073648Z ##[endgroup]
+2026-12-16T20:18:05.4330505Z ##[group]Run actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+2026-12-16T20:18:05.4330951Z with:
+2026-12-16T20:18:05.4331157Z   pattern: pc-results-*
+2026-12-16T20:18:05.4331390Z   merge-multiple: true
+2026-12-16T20:18:05.4331630Z   path: /home/runner/work/_temp/results
+2026-12-16T20:18:05.4331927Z   repository: cybermonklabs/oh-my-pi
+2026-12-16T20:18:05.4332189Z   run-id: 49883823365
+2026-12-16T20:18:05.4332409Z   skip-decompress: false
+2026-12-16T20:18:05.4332646Z   digest-mismatch: error
+2026-12-16T20:18:05.4332862Z env:
+2026-12-16T20:18:05.4333057Z   CARGO_TERM_COLOR: never
+2026-12-16T20:18:05.4333298Z   CARGO_INCREMENTAL: 0
+2026-12-16T20:18:05.4333519Z   NEXTEST_VERSION: 0.9.151
+2026-12-16T20:18:05.4333797Z   PC_HEAD: 0069aa569ab6b7a30ac89bcebd2da5ad1fc5e8b0
+2026-12-16T20:18:05.4334120Z   PC_BASE: 
+2026-12-16T20:18:05.4334308Z   PC_PLANT: 
+2026-12-16T20:18:05.4334505Z   PC_PLATFORMS: macos
+2026-12-16T20:18:05.4334720Z   PC_CRATES: pi-shell
+2026-12-16T20:18:05.4334962Z   PC_FILTER: all()
+2026-12-16T20:18:05.4335166Z   PC_REPEAT: 1
+2026-12-16T20:18:05.4335352Z   PC_LEGS: 1
+2026-12-16T20:18:05.4335541Z   PC_PARTITIONS: 3
+2026-12-16T20:18:05.4335739Z   PC_RETRIES: 1
+2026-12-16T20:18:05.4335939Z   PC_FLAKY_PASSES: false
+2026-12-16T20:18:05.4336165Z   PC_TIMEOUT_MINUTES: 10
+2026-12-16T20:18:05.4336383Z   PC_AS_ROOT: false
+2026-12-16T20:18:05.4336584Z ##[endgroup]
+2026-12-16T20:18:05.7081134Z Found 3 artifact(s)
+2026-12-16T20:18:05.7107825Z Filtering artifacts by pattern 'pc-results-*'
+2026-12-16T20:18:05.7115614Z Preparing to download the following artifacts:
+2026-12-16T20:18:05.7116661Z - pc-results-macos-head-user-2 (ID: 17044092174, Size: 132995, Expected Digest: sha256:877a88d3ce3ee3e792a21f55dfa24b35f94230c04a76742e3fdaaa034ec99f4f)
+2026-12-16T20:18:05.9142563Z Redirecting to blob download url: https://productionresultssa15.blob.core.windows.net/actions-results/31198090-f0f7-4d75-9982-057bdf17eec2/workflow-job-run-a7ebb6ee-9fdf-50f4-90cb-2c4d50dc3b96/artifacts/bab8482cebd80b155ba0e56297209c7ec7d25865123f95d4408f3b778257e238.zip
+2026-12-16T20:18:05.9145080Z Starting download of artifact to: /home/runner/work/_temp/results
+2026-12-16T20:18:05.9444067Z (node:2525) [DEP0005] DeprecationWarning: Buffer() is deprecated due to security and usability issues. Please use the Buffer.alloc(), Buffer.allocUnsafe(), or Buffer.from() methods instead.
+2026-12-16T20:18:05.9445854Z (Use `node --trace-deprecation ...` to show where the warning was created)
+2026-12-16T20:18:05.9595495Z SHA256 digest of downloaded artifact is 877a88d3ce3ee3e792a21f55dfa24b35f94230c04a76742e3fdaaa034ec99f4f
+2026-12-16T20:18:05.9596464Z Artifact download completed successfully.
+2026-12-16T20:18:05.9596980Z Total of 1 artifact(s) downloaded
+2026-12-16T20:18:05.9600979Z Download artifact has finished successfully
+2026-12-16T20:18:05.9765204Z ##[group]Run actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+2026-12-16T20:18:05.9765644Z with:
+2026-12-16T20:18:05.9765875Z   pattern: pc-build-*
+2026-12-16T20:18:05.9766108Z   merge-multiple: true
+2026-12-16T20:18:05.9766357Z   path: /home/runner/work/_temp/builds
+2026-12-16T20:18:05.9766657Z   repository: cybermonklabs/oh-my-pi
+2026-12-16T20:18:05.9766922Z   run-id: 49883823365
+2026-12-16T20:18:05.9767144Z   skip-decompress: false
+2026-12-16T20:18:05.9767390Z   digest-mismatch: error
+2026-12-16T20:18:05.9767604Z env:
+2026-12-16T20:18:05.9767798Z   CARGO_TERM_COLOR: never
+2026-12-16T20:18:05.9768029Z   CARGO_INCREMENTAL: 0
+2026-12-16T20:18:05.9768252Z   NEXTEST_VERSION: 0.9.151
+2026-12-16T20:18:05.9768535Z   PC_HEAD: 0069aa569ab6b7a30ac89bcebd2da5ad1fc5e8b0
+2026-12-16T20:18:05.9768839Z   PC_BASE: 
+2026-12-16T20:18:05.9769029Z   PC_PLANT: 
+2026-12-16T20:18:05.9769429Z   PC_PLATFORMS: macos
+2026-12-16T20:18:05.9769661Z   PC_CRATES: pi-shell
+2026-12-16T20:18:05.9769919Z   PC_FILTER: all()
+2026-12-16T20:18:05.9770127Z   PC_REPEAT: 1
+2026-12-16T20:18:05.9770326Z   PC_LEGS: 1
+2026-12-16T20:18:05.9770519Z   PC_PARTITIONS: 3
+2026-12-16T20:18:05.9770725Z   PC_RETRIES: 1
+2026-12-16T20:18:05.9770945Z   PC_FLAKY_PASSES: false
+2026-12-16T20:18:05.9771184Z   PC_TIMEOUT_MINUTES: 10
+2026-12-16T20:18:05.9771409Z   PC_AS_ROOT: false
+2026-12-16T20:18:05.9771620Z ##[endgroup]
+2026-12-16T20:18:06.2608395Z Found 3 artifact(s)
+2026-12-16T20:18:06.2609368Z Filtering artifacts by pattern 'pc-build-*'
+2026-12-16T20:18:06.2631144Z Preparing to download the following artifacts:
+2026-12-16T20:18:06.2632383Z - pc-build-macos-head (ID: 17044192155, Size: 9295, Expected Digest: sha256:04893e7732fb227a2ef1120ad915c7eda30d62a1d4c4015c9c2ead053006c7c4)
+2026-12-16T20:18:06.4792142Z Redirecting to blob download url: https://productionresultssa15.blob.core.windows.net/actions-results/31198090-f0f7-4d75-9982-057bdf17eec2/workflow-job-run-c1b98661-eac0-5231-832b-f7c46b0a3ad8/artifacts/fa4f0011f69e8f57fca8f86991b4ef32c3a58e953da1e6cfb4bf7db6b0f7aed4.zip
+2026-12-16T20:18:06.4794680Z Starting download of artifact to: /home/runner/work/_temp/builds
+2026-12-16T20:18:06.5069828Z (node:2537) [DEP0005] DeprecationWarning: Buffer() is deprecated due to security and usability issues. Please use the Buffer.alloc(), Buffer.allocUnsafe(), or Buffer.from() methods instead.
+2026-12-16T20:18:06.5071601Z (Use `node --trace-deprecation ...` to show where the warning was created)
+2026-12-16T20:18:06.5131960Z SHA256 digest of downloaded artifact is 04893e7732fb227a2ef1120ad915c7eda30d62a1d4c4015c9c2ead053006c7c4
+2026-12-16T20:18:06.5132937Z Artifact download completed successfully.
+2026-12-16T20:18:06.5133339Z Total of 1 artifact(s) downloaded
+2026-12-16T20:18:06.5137094Z Download artifact has finished successfully
+2026-12-16T20:18:06.5272838Z ##[group]Run python3 .github/platform-checks/pc.py report "$RUNNER_TEMP/results" "$RUNNER_TEMP/builds" "$RUNNER_TEMP/report/pc-report" >> "$GITHUB_STEP_SUMMARY"
+2026-12-16T20:18:06.5274072Z [36;1mpython3 .github/platform-checks/pc.py report "$RUNNER_TEMP/results" "$RUNNER_TEMP/builds" "$RUNNER_TEMP/report/pc-report" >> "$GITHUB_STEP_SUMMARY"[0m
+2026-12-16T20:18:06.5323172Z shell: /usr/bin/bash --noprofile --norc -e -o pipefail {0}
+2026-12-16T20:18:06.5323567Z env:
+2026-12-16T20:18:06.5323808Z   CARGO_TERM_COLOR: never
+2026-12-16T20:18:06.5324091Z   CARGO_INCREMENTAL: 0
+2026-12-16T20:18:06.5324363Z   NEXTEST_VERSION: 0.9.151
+2026-12-16T20:18:06.5324689Z   PC_HEAD: 0069aa569ab6b7a30ac89bcebd2da5ad1fc5e8b0
+2026-12-16T20:18:06.5325025Z   PC_BASE: 
+2026-12-16T20:18:06.5325255Z   PC_PLANT: 
+2026-12-16T20:18:06.5325492Z   PC_PLATFORMS: macos
+2026-12-16T20:18:06.5325752Z   PC_CRATES: pi-shell
+2026-12-16T20:18:06.5326004Z   PC_FILTER: all()
+2026-12-16T20:18:06.5326240Z   PC_REPEAT: 1
+2026-12-16T20:18:06.5326515Z   PC_LEGS: 1
+2026-12-16T20:18:06.5326748Z   PC_PARTITIONS: 3
+2026-12-16T20:18:06.5326984Z   PC_RETRIES: 1
+2026-12-16T20:18:06.5327230Z   PC_FLAKY_PASSES: false
+2026-12-16T20:18:06.5327744Z   PC_TIMEOUT_MINUTES: 10
+2026-12-16T20:18:06.5328003Z   PC_AS_ROOT: false
+2026-12-16T20:18:06.5329531Z   PC_LEGS_JSON: [{"platform":"macos","runner":"macos-15","tree":"head","build":"head","who":"user","leg":1,"offset":0,"count":1,"partition":1,"partitions":3},{"platform":"macos","runner":"macos-15","tree":"head","build":"head","who":"user","leg":2,"offset":0,"count":1,"partition":2,"partitions":3},{"platform":"macos","runner":"macos-15","tree":"head","build":"head","who":"user","leg":3,"offset":0,"count":1,"partition":3,"partitions":3}]
+2026-12-16T20:18:06.5331084Z   PC_BUILDS_JSON: [{"platform":"macos","runner":"macos-15","tree":"head"}]
+2026-12-16T20:18:06.5331846Z   PC_PLANT_TREE: 
+2026-12-16T20:18:06.5332253Z ##[endgroup]
+2026-12-16T20:18:06.5990477Z ##[error]Process completed with exit code 1.
+2026-12-16T20:18:06.6054248Z ##[group]Run python3 .github/platform-checks/pc.py scan "$RUNNER_TEMP/report"
+2026-12-16T20:18:06.6054855Z [36;1mpython3 .github/platform-checks/pc.py scan "$RUNNER_TEMP/report"[0m
+2026-12-16T20:18:06.6098811Z shell: /usr/bin/bash --noprofile --norc -e -o pipefail {0}
+2026-12-16T20:18:06.6099180Z env:
+2026-12-16T20:18:06.6099646Z   CARGO_TERM_COLOR: never
+2026-12-16T20:18:06.6099900Z   CARGO_INCREMENTAL: 0
+2026-12-16T20:18:06.6100138Z   NEXTEST_VERSION: 0.9.151
+2026-12-16T20:18:06.6100428Z   PC_HEAD: 0069aa569ab6b7a30ac89bcebd2da5ad1fc5e8b0
+2026-12-16T20:18:06.6100748Z   PC_BASE: 
+2026-12-16T20:18:06.6100947Z   PC_PLANT: 
+2026-12-16T20:18:06.6101155Z   PC_PLATFORMS: macos
+2026-12-16T20:18:06.6101394Z   PC_CRATES: pi-shell
+2026-12-16T20:18:06.6101618Z   PC_FILTER: all()
+2026-12-16T20:18:06.6101835Z   PC_REPEAT: 1
+2026-12-16T20:18:06.6102038Z   PC_LEGS: 1
+2026-12-16T20:18:06.6102241Z   PC_PARTITIONS: 3
+2026-12-16T20:18:06.6102452Z   PC_RETRIES: 1
+2026-12-16T20:18:06.6102710Z   PC_FLAKY_PASSES: false
+2026-12-16T20:18:06.6102954Z   PC_TIMEOUT_MINUTES: 10
+2026-12-16T20:18:06.6103180Z   PC_AS_ROOT: false
+2026-12-16T20:18:06.6105961Z   PC_SCAN_TOKEN: ***
+2026-12-16T20:18:06.6106222Z ##[endgroup]
+2026-12-16T20:18:06.6629723Z SCAN CONTROL ok: 12 patterns and the token literal found their planted canaries
+2026-12-16T20:18:06.6630412Z SCAN clean: 3 files, 12 patterns, 3 literal values
+2026-12-16T20:18:06.6775799Z ##[group]Run actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+2026-12-16T20:18:06.6776243Z with:
+2026-12-16T20:18:06.6776459Z   name: pc-report
+2026-12-16T20:18:06.6776704Z   path: /home/runner/work/_temp/report/
+2026-12-16T20:18:06.6776999Z   retention-days: 30
+2026-12-16T20:18:06.6777238Z   if-no-files-found: warn
+2026-12-16T20:18:06.6777483Z   compression-level: 6
+2026-12-16T20:18:06.6777719Z   overwrite: false
+2026-12-16T20:18:06.6777948Z   include-hidden-files: false
+2026-12-16T20:18:06.6778198Z   archive: true
+2026-12-16T20:18:06.6778408Z env:
+2026-12-16T20:18:06.6778611Z   CARGO_TERM_COLOR: never
+2026-12-16T20:18:06.6778853Z   CARGO_INCREMENTAL: 0
+2026-12-16T20:18:06.6779091Z   NEXTEST_VERSION: 0.9.151
+2026-12-16T20:18:06.6779523Z   PC_HEAD: 0069aa569ab6b7a30ac89bcebd2da5ad1fc5e8b0
+2026-12-16T20:18:06.6779860Z   PC_BASE: 
+2026-12-16T20:18:06.6780056Z   PC_PLANT: 
+2026-12-16T20:18:06.6780263Z   PC_PLATFORMS: macos
+2026-12-16T20:18:06.6780521Z   PC_CRATES: pi-shell
+2026-12-16T20:18:06.6780753Z   PC_FILTER: all()
+2026-12-16T20:18:06.6780967Z   PC_REPEAT: 1
+2026-12-16T20:18:06.6781175Z   PC_LEGS: 1
+2026-12-16T20:18:06.6781375Z   PC_PARTITIONS: 3
+2026-12-16T20:18:06.6781589Z   PC_RETRIES: 1
+2026-12-16T20:18:06.6781807Z   PC_FLAKY_PASSES: false
+2026-12-16T20:18:06.6782052Z   PC_TIMEOUT_MINUTES: 10
+2026-12-16T20:18:06.6782281Z   PC_AS_ROOT: false
+2026-12-16T20:18:06.6782498Z ##[endgroup]
+2026-12-16T20:18:06.8298616Z With the provided path, there will be 3 files uploaded
+2026-12-16T20:18:06.8300747Z Artifact name is valid!
+2026-12-16T20:18:06.8301625Z Root directory input is valid!
+2026-12-16T20:18:07.0385525Z Uploading artifact: pc-report.zip
+2026-12-16T20:18:07.0428141Z Beginning upload of artifact content to blob storage
+2026-12-16T20:18:07.1110630Z Uploaded bytes 1168
+2026-12-16T20:18:07.1227236Z Finished uploading artifact content to blob storage!
+2026-12-16T20:18:07.1228475Z SHA256 digest of uploaded artifact is e40f7bbf912fbc380c25eb8f51c29b5aadd0d5b9ac2e7ab0d606cbd87e8753a4
+2026-12-16T20:18:07.1229790Z Finalizing artifact upload
+2026-12-16T20:18:07.4594584Z Artifact pc-report successfully finalized. Artifact ID 17044043040
+2026-12-16T20:18:07.4595364Z Artifact pc-report has been successfully uploaded! Final size is 1168 bytes. Artifact ID is 17044043040
+2026-12-16T20:18:07.4598847Z Artifact download URL: https://github.com/cybermonklabs/oh-my-pi/actions/runs/49883823365/artifacts/17044043040
+2026-12-16T20:18:07.4792135Z Post job cleanup.
+2026-12-16T20:18:07.5689975Z [command]/usr/bin/git version
+2026-12-16T20:18:07.5739104Z git version 2.56.1
+2026-12-16T20:18:07.5780825Z Temporarily overriding HOME='/home/runner/work/_temp/3601ba11-1660-4055-9d78-bdc0b289bfa5' before making global git config changes
+2026-12-16T20:18:07.5782411Z Adding repository directory to the temporary git global config as a safe directory
+2026-12-16T20:18:07.5787080Z [command]/usr/bin/git config --global --add safe.directory /home/runner/work/oh-my-pi/oh-my-pi
+2026-12-16T20:18:07.5867967Z Removing SSH command configuration
+2026-12-16T20:18:07.5877277Z [command]/usr/bin/git config --local --name-only --get-regexp core\.sshCommand
+2026-12-16T20:18:07.5925529Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+2026-12-16T20:18:07.6280978Z Removing HTTP extra header
+2026-12-16T20:18:07.6288625Z [command]/usr/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+2026-12-16T20:18:07.6335953Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+2026-12-16T20:18:07.6636818Z Removing includeIf entries pointing to credentials config files
+2026-12-16T20:18:07.6645787Z [command]/usr/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+2026-12-16T20:18:07.6718311Z [command]/usr/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+2026-12-16T20:18:07.7137199Z Cleaning up orphan processes

@@ -1,0 +1,7 @@
+# Trimmed from .github/workflows/sami-checks-gvisor.yml at a333e1818160321392becb98db856a5b7c25536e: each job's name, needs, uses, if, a call's with.job and strategy.matrix.
+jobs:
+  gvisor:
+    name: ${{ matrix.name }}
+    strategy:
+      matrix:
+        include: ${{ fromJSON(inputs.matrix) }}

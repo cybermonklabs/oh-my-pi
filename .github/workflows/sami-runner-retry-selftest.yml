@@ -1,0 +1,40 @@
+# The selftest of sami-runner-retry.yml's decider and sweep (.github/sami-runner-retry/runner_retry.py)
+# against recorded API answers and workflow files, and of that workflow's rerun step with a fake gh, on each
+# change to them: in a pull request into main and on the push to main. Those files live only on main
+# (sami-runner-retry.yml, "Where it lives").
+name: sami runner retry selftest
+
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - .github/sami-runner-retry/**
+      - .github/workflows/sami-runner-retry.yml
+      - .github/workflows/sami-runner-retry-selftest.yml
+  pull_request:
+    branches: [main]
+    paths: *paths
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sami-runner-retry-selftest-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  selftest:
+    name: runner retry selftest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # .github/workflows: the selftest runs sami-runner-retry.yml's rerun step.
+          sparse-checkout: |
+            .github/sami-runner-retry
+            .github/workflows
+      # mikefarah's yq v4 and python3 come with the ubuntu-24.04 image.
+      - name: Selftest
+        run: python3 .github/sami-runner-retry/runner_retry.py selftest

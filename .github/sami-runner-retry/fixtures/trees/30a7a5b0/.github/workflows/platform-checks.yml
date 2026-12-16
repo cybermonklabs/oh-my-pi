@@ -1,0 +1,39 @@
+# Trimmed from .github/workflows/platform-checks.yml at 30a7a5b0ded2d0e92580a9964591793eea3a55df (sami's fix/sami-checks-job-identity): each job's name, needs, uses, if, a call's with.job and strategy.matrix.
+jobs:
+  plan:
+    name: plan
+  controls:
+    name: controls on real nextest output
+    needs: plan
+    if: github.event_name == 'push' && inputs.head == ''
+  macos:
+    name: macos
+    needs: plan
+    uses: ./.github/workflows/platform-checks-platform.yml
+    if: inputs.head != '' && needs.plan.outputs.legs_macos != '[]'
+  windows:
+    name: windows
+    needs: plan
+    uses: ./.github/workflows/platform-checks-platform.yml
+    if: inputs.head != '' && needs.plan.outputs.legs_windows != '[]'
+  ubuntu:
+    name: ubuntu
+    needs: plan
+    uses: ./.github/workflows/platform-checks-platform.yml
+    if: inputs.head != '' && needs.plan.outputs.legs_ubuntu != '[]'
+  report:
+    name: report
+    needs:
+      - plan
+      - macos
+      - windows
+      - ubuntu
+    if: ${{ always() && inputs.head != '' && needs.plan.result == 'success' }}
+  cache-prune:
+    name: keep one cargo cache per platform
+    needs:
+      - plan
+      - macos
+      - windows
+      - ubuntu
+    if: ${{ always() && inputs.head != '' && needs.plan.result == 'success' && needs.plan.outputs.called == 'false' }}

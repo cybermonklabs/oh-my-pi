@@ -1,0 +1,192 @@
+# Trimmed from .github/workflows/sami-checks.yml at 30a7a5b0ded2d0e92580a9964591793eea3a55df (sami's fix/sami-checks-job-identity): each job's name, needs, uses, if, a call's with.job and strategy.matrix.
+jobs:
+  plan:
+    name: plan
+  tools:
+    name: reference tools
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'tools')
+  build:
+    name: build the tests
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'build')
+  natives:
+    name: build the host addon
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'natives')
+  set:
+    name: pi-shell set ${{ matrix.who }} ${{ matrix.shard }}
+    needs:
+      - plan
+      - tools
+      - build
+    if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'set') && needs.build.outputs.archive == 'success' }}
+    strategy:
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.set) }}
+  builtins:
+    name: pi-builtins ${{ matrix.who }}
+    needs:
+      - plan
+      - tools
+      - build
+    if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'builtins') && needs.build.outputs.archive == 'success' }}
+    strategy:
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.builtins) }}
+  workspace:
+    name: workspace ${{ matrix.who }} ${{ matrix.part }}
+    needs:
+      - plan
+      - tools
+      - build
+    if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'workspace') && needs.build.outputs.archive == 'success' }}
+    strategy:
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.workspace) }}
+  ts-small:
+    name: TypeScript suites
+    needs:
+      - plan
+      - natives
+    if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'ts-small') && needs.natives.result == 'success' }}
+  ts-ca:
+    name: coding-agent ${{ matrix.shard }}
+    needs:
+      - plan
+      - natives
+    if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'ts-ca') && needs.natives.result == 'success' }}
+    strategy:
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.ts) }}
+  checkts:
+    name: check:ts
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'checkts')
+  seed-linux:
+    name: build seed (Linux)
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'seed-linux') && needs.plan.outputs.seed == 'build' }}
+  seed-macos:
+    name: build seed (macOS)
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'seed-macos') && needs.plan.outputs.seed == 'build' }}
+  rust-test:
+    name: rust tests
+    needs:
+      - plan
+      - natives
+      - seed-linux
+    uses: ./.github/workflows/sami-rust-test.yml
+    if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'rust-test') }}
+    with:
+      job: linux
+  rust-test-macos:
+    name: rust tests macOS
+    needs:
+      - plan
+      - build
+      - seed-macos
+    uses: ./.github/workflows/sami-rust-test.yml
+    if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'rust-test-macos') && needs.build.outputs.listings == 'success' }}
+    with:
+      job: macos
+  rust-test-drift:
+    name: rust test listings, early against Bazel's
+    needs:
+      - plan
+      - build
+      - rust-test
+    if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'rust-test-drift') }}
+  rust-test-cold:
+    name: rust tests, the cold control
+    needs:
+      - plan
+      - natives
+    uses: ./.github/workflows/sami-rust-test.yml
+    if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'rust-test-cold') && needs.plan.outputs.seed_control == 'true' }}
+    with:
+      job: linux
+  rust-test-compare:
+    name: rust test results, seeded against cold
+    needs:
+      - plan
+      - rust-test
+      - rust-test-cold
+    if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'rust-test-compare') && needs.plan.outputs.seed_control == 'true' }}
+  platforms:
+    name: platforms
+    needs: plan
+    uses: ./.github/workflows/platform-checks.yml
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'platforms')
+  clippy:
+    name: clippy
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'clippy')
+  gvisor:
+    name: gVisor
+    needs:
+      - plan
+      - tools
+      - build
+    uses: ./.github/workflows/sami-checks-gvisor.yml
+    if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'gvisor') && needs.build.outputs.archive == 'success' }}
+  summary:
+    name: summary
+    needs:
+      - plan
+      - tools
+      - build
+      - natives
+      - set
+      - builtins
+      - workspace
+      - ts-small
+      - ts-ca
+      - checkts
+      - skip-forms
+      - platforms
+      - clippy
+      - gvisor
+      - docs
+      - changelog
+      - rustfmt
+      - membench
+      - builtins-lint
+      - bazel-lock
+      - seed-linux
+      - seed-macos
+      - rust-test
+      - rust-test-macos
+      - rust-test-drift
+      - rust-test-cold
+      - rust-test-compare
+    if: ${{ always() && needs.plan.result == 'success' }}
+  skip-forms:
+    name: skip prints the summary reads
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'skip-forms')
+  docs:
+    name: rustdoc intra-doc links
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'docs')
+  changelog:
+    name: CHANGELOG format
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'changelog')
+  rustfmt:
+    name: rustfmt
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'rustfmt')
+  membench:
+    name: pi-shell memory bench
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'membench')
+  builtins-lint:
+    name: pi-builtins lint
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'builtins-lint')
+  bazel-lock:
+    name: MODULE.bazel.lock
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'bazel-lock')

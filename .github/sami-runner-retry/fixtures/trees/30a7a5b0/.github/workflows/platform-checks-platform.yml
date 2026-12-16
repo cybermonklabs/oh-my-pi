@@ -1,0 +1,14 @@
+# Trimmed from .github/workflows/platform-checks-platform.yml at 30a7a5b0ded2d0e92580a9964591793eea3a55df (sami's fix/sami-checks-job-identity): each job's name, needs, uses, if, a call's with.job and strategy.matrix.
+jobs:
+  build:
+    name: build ${{ matrix.tree }}
+    strategy:
+      matrix:
+        include: ${{ fromJSON(inputs.builds) }}
+  legs:
+    name: test ${{ matrix.tree }} ${{ matrix.who }} ${{ matrix.leg }}
+    needs: build
+    if: ${{ !cancelled() }}
+    strategy:
+      matrix:
+        include: ${{ fromJSON(inputs.legs) }}
