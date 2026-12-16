@@ -5,6 +5,7 @@
 ### Fixed
 
 - Built-in provider discovery now uses its configured endpoint, keeps proxy model lists within the provider's own model families, and isolates those cached lists from the vendor endpoint; a model listed under the provider's own prefix (`anthropic/claude-opus-5-5`) appears under its bare id, sent under the listed id
+- Discovered models are sent only under ids the endpoint lists: an effort variant or an alias's target goes out bare when it is listed bare and under the provider's prefix when it is listed only that way; an effort route to an id the endpoint does not list is dropped, and an alias whose target it does not list is not offered
 
 ## [18.18.6] - 2026-11-09
 

@@ -568,30 +568,38 @@ describe("ModelRegistry runtime discovery", () => {
 			listing: "DeepInfra's TTS runner under the provider's prefix",
 			provider: "deepinfra",
 			id: "hexgrad/Kokoro-82M",
-			listed: "deepinfra/hexgrad/Kokoro-82M",
+			listed: ["deepinfra/hexgrad/Kokoro-82M"],
 			wire: "deepinfra/hexgrad/Kokoro-82M",
 		},
 		{
 			listing: "DeepInfra's TTS runner bare",
 			provider: "deepinfra",
 			id: "hexgrad/Kokoro-82M",
-			listed: "hexgrad/Kokoro-82M",
+			listed: ["hexgrad/Kokoro-82M"],
 			wire: "hexgrad/Kokoro-82M",
 		},
 		{
-			// An authored alias sends another id; under the prefix it sends that id under the prefix.
+			// An authored alias sends another id; the gateway lists both under the prefix.
 			listing: "OpenAI's decisions alias under the provider's prefix",
 			provider: "openai",
 			id: "gpt-6-luna-decisions",
-			listed: "openai/gpt-6-luna-decisions",
+			listed: ["openai/gpt-6-luna-decisions", "openai/gpt-6-luna"],
+			wire: "openai/gpt-6-luna",
+		},
+		{
+			// The judge is listed bare and its target only under the prefix: it is sent as listed.
+			listing: "OpenAI's decisions alias bare, its target only under the provider's prefix",
+			provider: "openai",
+			id: "gpt-6-luna-decisions",
+			listed: ["gpt-6-luna-decisions", "openai/gpt-6-luna"],
 			wire: "openai/gpt-6-luna",
 		},
 	])(
 		"keeps an authored runner, $listing, and sends it as the gateway lists it",
 		async ({ provider, id, listed, wire }) => {
 			// An authored runner (its own speech route, an alias) is not replaced by a chat
-			// listing of its id, but it goes out under the prefix the gateway listed it by,
-			// once: a restart that merges the cached row again does not add it twice.
+			// listing of its id, but it goes out under the id the gateway listed its wire id
+			// by, once: a restart that merges the cached row again does not add it twice.
 			const bundled = getBundledModel(provider, id);
 			expect(bundled).toBeDefined();
 			const credentials = { ["api" + "Key"]: "gateway-key" };
@@ -604,7 +612,9 @@ describe("ModelRegistry runtime discovery", () => {
 						const url = new URL(String(input));
 						if (url.host === "catalog.stencil.so") return Response.json({}, { status: catalogStatus });
 						if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
-						return Response.json({ data: [{ id: listed, metadata: { tags: ["chat"] } }] });
+						return Response.json({
+							data: listed.map(listedId => ({ id: listedId, metadata: { tags: ["chat"] } })),
+						});
 					},
 				});
 
@@ -636,8 +646,8 @@ describe("ModelRegistry runtime discovery", () => {
 	}
 
 	test("sends an authored chat alias listed under the provider's prefix to its target under that prefix", async () => {
-		// `gpt-5.6-sol-pro` is GPT-5.6 Sol asked for pro reasoning: a gateway naming the
-		// alias under `openai/` serves its target under that prefix, still in pro mode.
+		// `gpt-5.6-sol-pro` is GPT-5.6 Sol asked for pro reasoning: a gateway listing the
+		// alias and its target under `openai/` serves the target under that prefix, still in pro mode.
 		expect(getBundledModel("openai", "gpt-5.6-sol-pro")?.requestModelId).toBe("gpt-5.6-sol");
 		const credentials = { ["api" + "Key"]: "gateway-key" };
 		writeRawModelsJson({
@@ -648,7 +658,7 @@ describe("ModelRegistry runtime discovery", () => {
 				const url = new URL(String(input));
 				if (url.host === "catalog.stencil.so") return Response.json({});
 				if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
-				return Response.json({ data: [{ id: "openai/gpt-5.6-sol-pro" }] });
+				return Response.json({ data: [{ id: "openai/gpt-5.6-sol-pro" }, { id: "openai/gpt-5.6-sol" }] });
 			},
 		});
 
@@ -660,13 +670,44 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(await sentWireModel(model)).toBe("openai/gpt-5.6-sol");
 	});
 
-	test("routes a prefixed-only listing's efforts to ids under the same prefix", async () => {
-		// The bundled row routes thinking efforts to the `-thinking` variant by bare
-		// id; a gateway that lists the model only under `aimlapi/` names that
-		// variant the same way, so every routed request keeps the listing's prefix.
+	test.each([
+		{
+			variant: "listed under the same prefix",
+			siblingListed: true,
+			high: "aimlapi/baidu/ernie-4-5-21b-a3b-thinking",
+		},
+		{ variant: "not listed", siblingListed: false, high: undefined },
+	])("routes a prefixed-only listing's efforts to a variant $variant", async ({ siblingListed, high }) => {
+		// The bundled row routes thinking efforts to the `-thinking` variant by bare id. A
+		// gateway listing both under `aimlapi/` routes them to the variant under that
+		// prefix; a gateway listing only the base drops the routes it does not list.
 		const listed = "aimlapi/baidu/ernie-4-5-21b-a3b";
 		const bundled = getBundledModel("aimlapi", "baidu/ernie-4-5-21b-a3b");
 		expect(bundled?.thinking?.effortRouting?.off).toBe("baidu/ernie-4-5-21b-a3b");
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({
+			aimlapi: { baseUrl: "https://gateway.example/v1", ...credentials },
+		});
+		const data = siblingListed ? [{ id: listed }, { id: `${listed}-thinking` }] : [{ id: listed }];
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async input => {
+				const url = new URL(String(input));
+				if (url.host === "catalog.stencil.so") return Response.json({});
+				if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+				return Response.json({ data });
+			},
+		});
+
+		await registry.refreshProvider("aimlapi", "online");
+		const model = registry.find("aimlapi", "baidu/ernie-4-5-21b-a3b");
+		expect(model?.requestModelId).toBe(listed);
+		expect(model?.thinking?.effortRouting?.off).toBe(listed);
+		expect(model?.thinking?.effortRouting?.high).toBe(high);
+	});
+
+	test("sends a bare listing's effort variant listed only under the prefix under that id", async () => {
+		// The base is listed bare and its thinking variant only as `aimlapi/...-thinking`:
+		// a high-effort request goes to the id the gateway listed, not the bare variant.
 		const credentials = { ["api" + "Key"]: "gateway-key" };
 		writeRawModelsJson({
 			aimlapi: { baseUrl: "https://gateway.example/v1", ...credentials },
@@ -676,15 +717,17 @@ describe("ModelRegistry runtime discovery", () => {
 				const url = new URL(String(input));
 				if (url.host === "catalog.stencil.so") return Response.json({});
 				if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
-				return Response.json({ data: [{ id: listed }] });
+				return Response.json({
+					data: [{ id: "baidu/ernie-4-5-21b-a3b" }, { id: "aimlapi/baidu/ernie-4-5-21b-a3b-thinking" }],
+				});
 			},
 		});
 
 		await registry.refreshProvider("aimlapi", "online");
 		const model = registry.find("aimlapi", "baidu/ernie-4-5-21b-a3b");
-		expect(model?.requestModelId).toBe(listed);
-		expect(model?.thinking?.effortRouting?.off).toBe(listed);
-		expect(model?.thinking?.effortRouting?.high).toBe(`${listed}-thinking`);
+		if (!model) throw new Error("the base is not offered");
+		expect(await sentWireModel(model, Effort.High)).toBe("aimlapi/baidu/ernie-4-5-21b-a3b-thinking");
+		expect(await sentWireModel(model)).toBe("baidu/ernie-4-5-21b-a3b");
 	});
 
 	test.each([
