@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { NativeCompactionError } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { ModelCallRefusedError } from "@oh-my-pi/pi-ai/model-call-guard";
@@ -106,6 +107,21 @@ describe("RefusalWalk", () => {
 		expect(AIError.isCyberPolicyRefusal(held)).toBe(true);
 		expect(walk.note(openai, held)).toBe(false);
 		expect(walk.skips(codex)).toBe(false);
+	});
+
+	// The same hold, wrapped as a native compaction failure's cause: still nothing was sent.
+	it("drops nothing after a held call wrapped in a native compaction failure", () => {
+		const walk = new RefusalWalk();
+		const wrapped = new NativeCompactionError(new ModelCallRefusedError(openai, "held: cyber_policy"));
+		expect(AIError.isCyberPolicyRefusal(wrapped)).toBe(true);
+		expect(walk.note(openai, wrapped)).toBe(false);
+	});
+
+	// A provider's refusal wrapped as a native compaction failure's cause is the refusal.
+	it("reads a provider refusal wrapped in a native compaction failure", () => {
+		const walk = new RefusalWalk();
+		expect(walk.note(openai, new NativeCompactionError(REFUSAL))).toBe(true);
+		expect(walk.skips(codex)).toBe(true);
 	});
 
 	// Each request walks with its own object: a refusal in one walk drops nothing from another, and a later

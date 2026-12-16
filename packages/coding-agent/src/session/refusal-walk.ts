@@ -20,6 +20,18 @@ export function refusalSkipsRoute(model: RouteFamily): boolean {
 	return modelKind(model) !== "search" && model.api !== "local-inference";
 }
 
+/** Whether `outcome`, or a cause it wraps (a native compaction failure's, say), is a call a model-call guard held. */
+function heldByGuard(outcome: unknown): boolean {
+	const seen = new Set<object>();
+	let link: unknown = outcome;
+	while (link !== null && typeof link === "object" && !seen.has(link)) {
+		if (link instanceof ModelCallRefusedError) return true;
+		seen.add(link);
+		link = "cause" in link ? link.cause : undefined;
+	}
+	return false;
+}
+
 /**
  * One request's candidate walk after OpenAI's `cyber_policy` refusal. The refusal ends the attempt it answers; the
  * same request's walk then skips the remaining OpenAI and unknown-family candidates ({@link refusalSkipsRoute}) and
@@ -41,7 +53,7 @@ export class RefusalWalk {
 	 * sent nothing, so no provider judged it, whatever the guard's reason says.
 	 */
 	note(model: RouteFamily, outcome: unknown): boolean {
-		if (outcome instanceof ModelCallRefusedError) return false;
+		if (heldByGuard(outcome)) return false;
 		if (!refusalSkipsRoute(model) || !AIError.isCyberPolicyRefusal(outcome)) return false;
 		this.#refused = true;
 		return true;

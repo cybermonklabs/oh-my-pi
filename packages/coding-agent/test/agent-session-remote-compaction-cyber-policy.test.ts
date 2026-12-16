@@ -72,30 +72,38 @@ describe("a compaction command after OpenAI refuses its remote compaction with c
 		methodOrder: string[],
 		sideSends: string[],
 		refusal: (model: Model) => AssistantMessageEventStream = model => refusedStream(model),
+		secondOpenAiInChain = false,
 	) {
-		const model = getTestModel(
-			"openai",
-			candidate =>
-				candidate.api === "openai-responses" &&
-				candidate.input.includes("text") &&
-				(candidate.contextWindow ?? 0) > 0 &&
-				compactionModule.shouldUseProviderNativeCompaction(candidate, {
-					remoteEnabled: true,
-					remoteStreamingV2Enabled: true,
-				}),
-		);
+		const nativeCapable = (candidate: Model) =>
+			candidate.api === "openai-responses" &&
+			candidate.input.includes("text") &&
+			(candidate.contextWindow ?? 0) > 0 &&
+			compactionModule.shouldUseProviderNativeCompaction(candidate, {
+				remoteEnabled: true,
+				remoteStreamingV2Enabled: true,
+			});
+		const model = getTestModel("openai", nativeCapable);
+		// A second OpenAI model the remote method can also compact on, after the first in the turn's chain.
+		const second = getTestModel("openai", candidate => candidate.id !== model.id && nativeCapable(candidate));
 		const settings = Settings.isolated({
 			"compaction.autoContinue": false,
 			"compaction.keepRecentTokens": 1,
 			"compaction.methodOrder": methodOrder,
 			"contextPromotion.enabled": false,
+			...(secondOpenAiInChain
+				? {
+						"retry.fallbackChains": {
+							[`${model.provider}/${model.id}`]: [`${second.provider}/${second.id}`],
+						},
+					}
+				: {}),
 		});
 		const agent = new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } });
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 		authStorage.keys.setRuntime(model.provider, "openai-token");
 		const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
 		vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
-		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([model]);
+		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue(secondOpenAiInChain ? [model, second] : [model]);
 		const live = new AgentSession({
 			agent,
 			sessionManager: SessionManager.inMemory(),
@@ -189,6 +197,46 @@ describe("a compaction command after OpenAI refuses its remote compaction with c
 		// One soft attempt sends its summaries together; none is sent again.
 		expect(sideSends.length).toBeGreaterThan(0);
 		expect(sideSends.length).toBeLessThanOrEqual(2);
+	});
+
+	// The remote method's own walk after OpenAI refuses its request: the refused history goes to no other OpenAI
+	// route of that walk, though one can compact remotely too.
+	it("a manual /compact [remote] sends a refused remote request to no second OpenAI route", async () => {
+		const sideSends: string[] = [];
+		const requested: string[] = [];
+		const live = await createSession(["remote"], sideSends, undefined, true);
+		mockRemoteRefusal(requested);
+
+		await live.compact().catch(() => {});
+
+		expect(requested).toHaveLength(1);
+	});
+
+	// A refusal can come with a 403, which reads as an authorization failure too: it is still the refusal, so the
+	// summary walk sends the history to no second OpenAI model, and the user is told of the refusal.
+	it("a manual /compact [soft] refused at 403 sends the summary to no second OpenAI model", async () => {
+		const sideSends: string[] = [];
+		const live = await createSession(
+			["soft"],
+			sideSends,
+			model => {
+				const events = refusedStream(
+					model,
+					`403 {"error":{"message":"${SENTENCE}","type":"invalid_request_error","code":"cyber_policy"}}`,
+				);
+				return events;
+			},
+			true,
+		);
+
+		const error = await live.compact().then(
+			() => undefined,
+			(caught: unknown) => caught,
+		);
+
+		expect(sideSends.length).toBeGreaterThan(0);
+		expect(new Set(sideSends).size).toBe(1);
+		expect(String(error)).toContain("cyber_policy");
 	});
 });
 

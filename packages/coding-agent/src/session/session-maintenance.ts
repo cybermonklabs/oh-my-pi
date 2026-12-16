@@ -4201,13 +4201,16 @@ export class SessionMaintenance {
 					},
 				);
 			} catch (error) {
+				// OpenAI's refusal (also one wrapped in a native failure, or one at a 401/403) skips this walk's other
+				// OpenAI and unknown-family routes, so the refused history is not sent again.
+				const refused = walk.note(candidate, error);
 				const id = AIError.classify(error instanceof NativeCompactionError ? error.cause : error, candidate.api);
-				if (AIError.is(id, AIError.Flag.AuthFailed)) continue;
+				if (AIError.is(id, AIError.Flag.AuthFailed) && !refused) continue;
 				if (error instanceof NativeCompactionError) {
 					nativeCompactionFailure ??= { error, provider: candidate.provider };
 					continue;
 				}
-				if (walk.note(candidate, error)) {
+				if (refused) {
 					refusal ??= error;
 					continue;
 				}

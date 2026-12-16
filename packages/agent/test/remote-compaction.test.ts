@@ -2865,6 +2865,42 @@ describe("compact() remote compaction failure handling", () => {
 		expect(claimedV1).toBe(ranV1);
 	});
 
+	// OpenAI's `cyber_policy` refusal ends the request it answers: the same history is not sent again over the other
+	// protocol (V1), to a configured summary endpoint, or to a local summary. The refusal reaches the caller as the
+	// native failure's cause, so the caller's own walk decides where the compaction goes next.
+	test.each([
+		{ label: "with no summary endpoint", remoteEndpoint: undefined },
+		{ label: "with a configured summary endpoint", remoteEndpoint: "http://summary.test/v1/chat/completions" },
+	])("sends a cyber_policy refusal of the V2 request nowhere else ($label)", async ({ remoteEndpoint }) => {
+		const completeSpy = vi.spyOn(ai, "completeSimple").mockResolvedValue(localSummaryMessage("local summary"));
+		const preparation = makePreparation();
+		preparation.settings = { ...preparation.settings, remoteEndpoint, remoteStreamingV2Enabled: true };
+		const model = makeOpenAiModel({ remoteCompaction: { enabled: true, v2StreamingEnabled: true } });
+		const requestedUrls: string[] = [];
+		const fetchMock: FetchImpl = async input => {
+			requestedUrls.push(String(input));
+			return Response.json(
+				{
+					error: {
+						type: "invalid_request_error",
+						code: "cyber_policy",
+						message: "This content was flagged for possible cybersecurity risk.",
+					},
+				},
+				{ status: 400, statusText: "Bad Request" },
+			);
+		};
+
+		const error = await compact(preparation, model, "test-key", undefined, undefined, { fetch: fetchMock }).catch(
+			(caught: unknown) => caught,
+		);
+
+		expect(requestedUrls.map(url => new URL(url).pathname)).toEqual(["/v1/responses"]);
+		expect(error).toBeInstanceOf(NativeCompactionError);
+		expect(AIError.isCyberPolicyRefusal(error)).toBe(true);
+		expect(completeSpy).not.toHaveBeenCalled();
+	});
+
 	test("streams V2 compaction before V1 when both settings and model opt in", async () => {
 		const completeSpy = vi.spyOn(ai, "completeSimple").mockResolvedValue(localSummaryMessage("local summary"));
 		const compactionItem = { type: "compaction", encrypted_content: "enc_v2" };
