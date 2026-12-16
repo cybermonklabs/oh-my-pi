@@ -3132,6 +3132,24 @@ describe("ModelRegistry", () => {
 			expect(model?.requestMetadata).toEqual({ team: "growth", environment: "prod" });
 		});
 
+		test("a configured limit survives the guardrail fields' rebuild", () => {
+			// The catalog patches this row's output to 8,000.
+			const registry = readonlyRegistry({
+				providers: {
+					"amazon-bedrock": {
+						guardrailIdentifier: "arn:aws:bedrock:eu-west-2:123456789012:guardrail/abcd1234",
+						modelOverrides: { "qwen.qwen3-next-80b-a3b": { contextWindow: 100_000, maxTokens: 4_000 } },
+					},
+				},
+			});
+			const model = registry.find("amazon-bedrock", "qwen.qwen3-next-80b-a3b");
+			expect([model?.guardrailIdentifier, model?.contextWindow, model?.maxTokens]).toEqual([
+				"arn:aws:bedrock:eu-west-2:123456789012:guardrail/abcd1234",
+				100_000,
+				4_000,
+			]);
+		});
+
 		test("guardrail fields are absent on built-in bedrock models without override", () => {
 			const models = getModelsForProvider(sharedBuiltin, "amazon-bedrock");
 			expect(models.length).toBeGreaterThan(0);

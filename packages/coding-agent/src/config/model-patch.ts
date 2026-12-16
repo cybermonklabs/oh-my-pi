@@ -389,6 +389,21 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 }
 
 /**
+ * Rebuilds the built `model` from `spec`, a change the catalog does not read (its
+ * transport, its Bedrock request fields). Its window, output, input and price already
+ * hold registry policy, the endpoint's description and configured overrides; a fresh
+ * build would put the catalog's corrections back over them.
+ */
+export function rebuildKeepingCapacity(model: Model<Api>, spec: ModelSpec<Api>): Model<Api> {
+	const built = buildModel(spec);
+	built.contextWindow = model.contextWindow;
+	built.maxTokens = model.maxTokens;
+	built.input = model.input;
+	built.cost = model.cost;
+	return built;
+}
+
+/**
  * The explicit `kind` of a `modelOverrides` entry that the api `model` ends up
  * on does not serve. Config validation only sees apis named in models.yml;
  * built-in, discovered, and `kind-apis` rows are checked here, against their

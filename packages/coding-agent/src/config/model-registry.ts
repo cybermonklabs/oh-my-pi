@@ -106,6 +106,7 @@ import {
 	resolveProviderBaseUrl,
 	type ProviderOverride,
 	providersWithAuthoritativeProjectCatalog,
+	rebuildKeepingCapacity,
 	unservedOverrideKind,
 } from "./model-patch";
 import {
@@ -3430,7 +3431,7 @@ export class ModelRegistry {
 			"baseUrl" | "baseUrlApis" | "headers" | "authHeader" | "apiKey" | "remoteCompaction" | "transport"
 		>,
 	): Model<Api> {
-		return buildModel(this.#applyProviderTransportOverride(toModelSpec(model), override));
+		return rebuildKeepingCapacity(model, this.#applyProviderTransportOverride(toModelSpec(model), override));
 	}
 
 	#applyProviderBedrockOverrides(models: Model<Api>[]): Model<Api>[] {
@@ -3447,7 +3448,7 @@ export class ModelRegistry {
 			) {
 				return model;
 			}
-			return buildModel({ ...toModelSpec(model), ...bedrockFields } as ModelSpec<Api>);
+			return rebuildKeepingCapacity(model, { ...toModelSpec(model), ...bedrockFields } as ModelSpec<Api>);
 		});
 	}
 

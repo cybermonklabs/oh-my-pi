@@ -1221,6 +1221,48 @@ describe("ModelRegistry runtime discovery", () => {
 			expect([restored?.contextWindow, restored?.maxTokens]).toEqual([90_000, 900]);
 		});
 
+		test("a configured limit and input survive a runtime registration at the same endpoint", async () => {
+			const anthropic = { baseUrl: `${ROOT}/anthropic`, ...credentials };
+			const haikuOverride = { contextWindow: 50_000, maxTokens: 500, input: ["text"] };
+			writeRawModelsJson({ anthropic: { ...anthropic, modelOverrides: { "claude-haiku-5-5": haikuOverride } } });
+			// The catalog pins Haiku 5.5 at 1,000,000/128,000 with images; the endpoint says 90,000/900 with images.
+			const fetch = routes({
+				[`${ROOT}/anthropic/v1/models*`]: {
+					data: [
+						{
+							id: "claude-haiku-5-5",
+							max_input_tokens: 90_000,
+							max_tokens: 900,
+							input_modalities: ["text", "image"],
+						},
+					],
+				},
+			});
+			const haiku = (registry: ModelRegistry) => {
+				const model = registry.find("anthropic", "claude-haiku-5-5");
+				return [model?.contextWindow, model?.maxTokens, model?.input];
+			};
+			const configured = [50_000, 500, ["text" as const]];
+			// Composed lazily, and composed whole by an earlier full read; a transport alone, and one with headers.
+			for (const fullSnapshot of [false, true]) {
+				for (const registration of [{ baseUrl: anthropic.baseUrl }, { headers: { "x-team": "b" } }]) {
+					const registry = newRegistry(fetch);
+					if (fullSnapshot) registry.getAll();
+					await registry.refreshProvider("anthropic", "online");
+					const seen = [haiku(registry)];
+					registry.registerProvider("anthropic", registration);
+					seen.push(haiku(registry));
+					await registry.refreshProvider("anthropic", "online");
+					seen.push(haiku(registry));
+					expect({ fullSnapshot, registration, seen }).toEqual({
+						fullSnapshot,
+						registration,
+						seen: [configured, configured, configured],
+					});
+				}
+			}
+		});
+
 		test("a vendor-protocol entry's cached list is asked again after thirty minutes", async () => {
 			writeRawModelsJson({
 				"claude-team": { api: "anthropic-messages", baseUrl: `${ROOT}/claude`, ...credentials },
