@@ -95,6 +95,7 @@ step whose job did not run reads NOT RUN, which is no gap.
 import fnmatch
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -754,6 +755,16 @@ def nextest_attempts(flaky, rerun, out):
     return ["fail"] * rerun
 
 
+def case_seconds(text):
+    """A JUnit `time` as seconds, or 0.0 when it gives none: absent, not a number, not finite or
+    below 0. A time is a timing only, so one no one can read never stops a row."""
+    try:
+        t = float(text or 0)
+    except ValueError:
+        return 0.0
+    return t if math.isfinite(t) and t >= 0 else 0.0
+
+
 def junit_cases(path):
     """(full name, kind, seconds, output, (retries, first failure, nextest's retry elements)) of
     each <testcase> once. bun nests a <testsuite> per describe block, so walking every suite's
@@ -773,7 +784,7 @@ def junit_cases(path):
             p = parent.get(case)
             cls = p.get("name", "") if p is not None and p.tag == "testsuite" else ""
         full = f"{cls}::{name}" if cls and not name.startswith(cls) else name
-        t = float(case.get("time") or 0)
+        t = case_seconds(case.get("time"))
         failed = [e for e in case if e.tag in ("failure", "error")]
         flaky = [e for e in case if e.tag in ("flakyFailure", "flakyError")]
         rerun = [e for e in case if e.tag in ("rerunFailure", "rerunError")] if failed else []
@@ -1311,15 +1322,13 @@ def platform_results(pc_dir, commit):
             return f"the head's test build failed (exit {kv['exit']})"
         return ""
 
-    out = []
-    for p in PLATFORMS:
+    def row(p):
         key = lambda row: (row.get("platform"), row.get("tree"), row.get("user")) == (p, "head", "user")
         lines = [v.get("verdict", "") for v in verdicts if key(v)]
         if len(lines) != 1:
             bf = build_failure(p)
-            out.append(result(p, unit, "runner", "UNKNOWN", "-", 0, note=f"the platform checks' report gives {len(lines)} verdicts "
-                              f"for the head on {p}, not 1" + (f"; {bf}" if bf else "")))
-            continue
+            return result(p, unit, "runner", "UNKNOWN", "-", 0, note=f"the platform checks' report gives {len(lines)} verdicts "
+                          f"for the head on {p}, not 1" + (f"; {bf}" if bf else ""))
         line = lines[0]
         mine = [t for t in tests if key(t)]
         # A failure is named as the JUnit report names the test (binary::test), so the known-failure
@@ -1350,7 +1359,10 @@ def platform_results(pc_dir, commit):
                 retries.setdefault(c[0], []).extend(
                     {"outcome": o, "ran": 1, "of": of, "shape": f"nextest's own retry {i} of {len(outcomes)}",
                      "scope": "own-process", "first_failure": first} for i, o in enumerate(outcomes, 1))
-        secs = max((int(kv.get("run_seconds") or 0) for kv, _ in legs.get(p, ())), default=0)
+        # A run_seconds that is no short whole number (a record the platform report read as malformed)
+        # is no timing: the row keeps the report's verdict.
+        secs = max((int(kv["run_seconds"]) for kv, _ in legs.get(p, ())
+                    if re.fullmatch(r"[0-9]{1,9}", kv.get("run_seconds", ""))), default=0)
         exit_code = ",".join(kv.get("run_exit", "?") for kv, _ in legs.get(p, ())) or "-"
         ign = re.search(r"\bignored=(\d+)", line)
         status = {"PASS": "PASS", "FAIL": "FAIL", "TIMEOUT": "FAIL", "FLAKY": "FAIL"}.get(line.split(" ", 1)[0], "UNKNOWN")
@@ -1361,9 +1373,19 @@ def platform_results(pc_dir, commit):
             status, note = "UNKNOWN", "a flaky case has no recorded retry: " + ", ".join(sorted(set(unrecorded))[:12])
         if status == "UNKNOWN" and build_failure(p):
             note += "; " + build_failure(p)
-        out.append(result(p, unit, "runner", status, exit_code, secs, len(mine) - len(bad), len(bad),
-                          int(ign.group(1)) if ign else 0, bad, times, note,
-                          retries={f: retries[f] for f in bad if retries.get(f)}))
+        return result(p, unit, "runner", status, exit_code, secs, len(mine) - len(bad), len(bad),
+                      int(ign.group(1)) if ign else 0, bad, times, note,
+                      retries={f: retries[f] for f in bad if retries.get(f)})
+
+    out = []
+    for p in PLATFORMS:
+        # A fault reading one platform's unit leaves that row UNKNOWN, naming it, and every other row
+        # written: a summary with no row file at all would lose the rows that read fine.
+        try:
+            out.append(row(p))
+        except Exception as err:
+            out.append(result(p, unit, "runner", "UNKNOWN", "-", 0,
+                              note=f"this platform's results could not be read: {type(err).__name__}: {err}"[:300]))
     return out
 
 
@@ -3222,6 +3244,44 @@ def selftest():
     pc_report("d" * 40, [("macos", "TIMEOUT (1 past the time bound: pi-shell a::y) run=2 ignored=1")])
     check("platform report of another commit", {r["status"] for r in platform_results(pc, commit)}, {"UNKNOWN"})
     check("no platform report", {r["status"] for r in platform_results(os.path.join(d, "nopc"), commit)}, {"UNKNOWN"})
+    # A leg whose meta.env the platform report read as malformed: the report's UNKNOWN stands. Timing
+    # no one can read (a run_seconds that is no short whole number, a JUnit time that is no number)
+    # is no timing, and an error reading one platform's unit leaves that row UNKNOWN and every other
+    # row written.
+    pc_report(commit, [("macos", "UNKNOWN (no test list: no archive, the list failed, or the leg did not run) run=? ignored=? "
+                                 "(leg 1: its meta.env is malformed: line 6: the value of run_seconds is not printable ASCII)")])
+    junit_ok = junit_cases
+
+    def junit_boom(path):
+        raise RuntimeError("boom")
+
+    for what, seconds, junit, reader, secs in (("a run_seconds with a tab", "1\t2", None, junit_ok, 0.0),
+                                               ("a run_seconds of 4301 digits", "9" * 4301, None, junit_ok, 0.0),
+                                               ("a run_seconds of 310 digits", "9" * 310, None, junit_ok, 0.0),
+                                               ("a JUnit time that is no number", "7", "oops", junit_ok, 7.0),
+                                               ("an error reading the unit", "7", None, junit_boom, 0.0)):
+        write("pc/pc-results-macos-head-user-1/meta.env",
+              f"platform=macos\ntree=head\nwho=user\nleg=1\nrun_exit=0\nrun_seconds={seconds}\n")
+        jx = os.path.join(pc, "pc-results-macos-head-user-1", "junit.xml")
+        if junit is None:
+            if os.path.exists(jx):
+                os.remove(jx)
+        else:
+            write("pc/pc-results-macos-head-user-1/junit.xml", '<testsuites><testsuite name="pi-shell">'
+                  f'<testcase name="a::x" classname="pi-shell" time="{junit}"/></testsuite></testsuites>')
+        globals()["junit_cases"] = reader
+        try:
+            rows_got = {r["row"]: r for r in platform_results(pc, commit)}
+            # The macOS note: the report's own UNKNOWN line, or for a fault, the fault named.
+            said = ("RuntimeError: boom" in rows_got["macos"]["note"] if reader is junit_boom
+                    else rows_got["macos"]["note"].startswith("UNKNOWN (no test list"))
+            got = {p: (r["status"], r["seconds"]) + ((said,) if p == "macos" else ()) for p, r in rows_got.items()}
+        except Exception as err:  # the check is that nothing escapes; name whatever did
+            got = {"error": repr(err)[:200]}
+        finally:
+            globals()["junit_cases"] = junit_ok
+        check(f"platform rows with {what}: the report's UNKNOWN stands, its note says why, and every row is written",
+              got, {"macos": ("UNKNOWN", secs, True), "windows": ("UNKNOWN", 0.0)})
 
     # The rustfmt row: one workspace's `cargo fmt --all --check -v`, in the shape cargo prints it (the
     # target roots, the rustfmt command, then `Diff in` and the lines of each place).
