@@ -1338,21 +1338,23 @@ describe("createAgentSession defaultInactive tool activation", () => {
 	it("releases a timed-out activation so later lifecycle registrations can proceed", async () => {
 		const tempDir = makeTempDir();
 		const registrationExtension: ExtensionFactory = pi => {
-			for (const name of ["stalled_registration_tool", "recovered_registration_tool"]) {
-				pi.on("session_start", async () => {
-					await Promise.resolve();
-					pi.registerTool({
-						name,
-						label: name,
-						description: `${name} lifecycle tool.`,
-						parameters: type({}),
-						loadMode: "essential",
-						async execute() {
-							return { content: [{ type: "text", text: name }] };
-						},
-					});
+			const names = ["stalled_registration_tool", "recovered_registration_tool"];
+			// One tool per emission, registered synchronously so the stalled tool is
+			// always inside the 10ms handler's scope.
+			pi.on("session_start", () => {
+				const name = names.shift();
+				if (!name) return;
+				pi.registerTool({
+					name,
+					label: name,
+					description: `${name} lifecycle tool.`,
+					parameters: type({}),
+					loadMode: "essential",
+					async execute() {
+						return { content: [{ type: "text", text: name }] };
+					},
 				});
-			}
+			});
 		};
 		const { session } = await createAgentSession({
 			...baseOptions(tempDir),
@@ -1361,28 +1363,33 @@ describe("createAgentSession defaultInactive tool activation", () => {
 
 		try {
 			const originalSetPresentation = session.setActiveToolPresentation.bind(session);
+			let stalledActivationSignal: AbortSignal | undefined;
 			vi.spyOn(session, "setActiveToolPresentation")
-				.mockImplementationOnce((_toolNames, _mountedToolNames, _forcePromptRefresh, signal) =>
-					untilAborted(signal, Promise.withResolvers<void>().promise),
-				)
+				.mockImplementationOnce((_toolNames, _mountedToolNames, _forcePromptRefresh, signal) => {
+					stalledActivationSignal = signal;
+					return untilAborted(signal, Promise.withResolvers<void>().promise);
+				})
 				.mockImplementation(originalSetPresentation);
 			const runner = session.extensionRunner;
 			if (!runner) throw new Error("expected extension runner");
 			const errors: string[] = [];
 			const unsubscribe = runner.onError(error => {
 				errors.push(error.error);
-				// The 10ms budget exists only to reap the stalled first handler
-				// quickly; handlers run sequentially and the budget is read per
-				// handler, so restoring it here keeps machine load from timing out
-				// the genuine recovery registration too (flaked in full-suite runs).
-				testSetExtensionHandlerTimeoutMs(EXTENSION_HANDLER_TIMEOUT_MS);
 			});
+			// The runner reads the budget once per emission, so only the stalled
+			// emission runs under 10ms; the recovering registration is a later
+			// emission under the default budget, and does not race the 10ms window.
 			testSetExtensionHandlerTimeoutMs(10);
-
+			await runner.emit({ type: "session_start" });
+			// The stalled activation is released by the handler timeout itself, not
+			// later by some other budget.
+			expect(stalledActivationSignal?.aborted).toBe(true);
+			testSetExtensionHandlerTimeoutMs(EXTENSION_HANDLER_TIMEOUT_MS);
 			await runner.emit({ type: "session_start" });
 			unsubscribe();
 
-			expect(errors).toContain("handler timed out after 10ms");
+			// The stalled handler is reaped, and only it.
+			expect(errors.filter(error => error.includes("timed out"))).toEqual(["handler timed out after 10ms"]);
 			expect(session.getToolByName("stalled_registration_tool")).toBeUndefined();
 			expect(session.getToolByName("recovered_registration_tool")?.label).toBe("recovered_registration_tool");
 			expect(session.getEnabledToolNames()).toContain("recovered_registration_tool");
