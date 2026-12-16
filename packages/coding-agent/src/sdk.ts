@@ -3081,6 +3081,7 @@ async function createAgentSessionScoped(
 				return session ? session.prewalkOwnsTodo : prewalk !== undefined || deferredPrewalk !== undefined;
 			},
 			taskDepth: options.taskDepth ?? 0,
+			subagent: isSubagentSession,
 			tanFork: options.tanFork === true,
 			getSessionFile: () => sessionManager.getSessionFile() ?? null,
 			sessionManager,

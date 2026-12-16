@@ -685,6 +685,36 @@ describe("skill:// and rule:// lists a top-level session publishes", () => {
 		expect(seen.after).toMatch(/^# host-reloaded/);
 	});
 
+	it("checks a subagent's managed-skill names against the starting parent's skills while the parent's factory runs", async () => {
+		await open("host");
+		const results: Record<string, { isError?: boolean; text: string }> = {};
+		const factory: ExtensionFactory = async () => {
+			const child = await open("child", {
+				parentTaskPrefix: "Outer",
+				settings: Settings.isolated({ "autolearn.enabled": true }),
+				toolNames: ["manage_skill"],
+			});
+			const tool = child.getToolByName("manage_skill");
+			if (!tool) throw new Error("Missing manage_skill");
+			for (const name of ["outer-skill", "host-skill"]) {
+				const result = await tool.execute(name, {
+					action: "create",
+					name,
+					description: `When to use ${name}.`,
+					body: `# ${name}`,
+				});
+				const text = result.content.map(part => (part.type === "text" ? part.text : "")).join("");
+				results[name] = { isError: result.isError, text };
+			}
+		};
+
+		await open("outer", { extensions: [factory] });
+
+		// The parent's authored `outer-skill` would shadow a managed copy; only the previous session has `host-skill`.
+		expect(results["outer-skill"]?.isError).toBe(true);
+		expect(results["host-skill"]?.text).toContain('Created managed skill "host-skill"');
+	});
+
 	it("hands the lists back when a session started inside another session's factory fails", async () => {
 		await open("host");
 		const refuse = () => {
