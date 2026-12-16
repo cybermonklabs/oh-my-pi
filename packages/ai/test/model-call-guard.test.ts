@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { addModelCallGuard, ModelCallRefusedError, runInModelCallScope, streamSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import { registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import { assertModelCallAllowed } from "@oh-my-pi/pi-ai/model-call-guard";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { embed } from "@oh-my-pi/pi-ai/embeddings";
 import { rerank } from "@oh-my-pi/pi-ai/rerank";
 import { synthesizeSpeech } from "@oh-my-pi/pi-ai/speech";
@@ -145,6 +147,65 @@ describe("model-call guard", () => {
 
 			expect(output.errorMessage).toBe(reason);
 			expect(AIError.isCyberPolicyRefusal(output)).toBe(false);
+		});
+
+		// A transport that reads the guards at its own send and builds its failed reply itself (not through
+		// `finalize`): the reply the call ends with is still the held one, so no provider path has to carry the mark.
+		it.each([
+			["a hold read at the transport's own send", true],
+			["a failure of the transport's own, with the same text (control)", false],
+		])("for a reply a transport builds itself after %s", async (_name, holdAtSend) => {
+			const api = "test-model-call-guard-own-reply" as Api;
+			const model = { api, provider: "own-reply", id: "gpt-5.5" } as Model<Api>;
+			// The guard holds only the transport's own read, so the call reaches the transport.
+			let atSend = false;
+			removals.push(addModelCallGuard({ refuse: () => (holdAtSend && atSend ? reason : undefined) }));
+			let sent = 0;
+			registerCustomApi(
+				api,
+				() => {
+					const events = new AssistantMessageEventStream();
+					void (async () => {
+						await Promise.resolve();
+						let text = reason;
+						try {
+							atSend = true;
+							assertModelCallAllowed(model);
+							sent++;
+						} catch (error) {
+							text = (error as Error).message;
+						}
+						const failure = {
+							role: "assistant",
+							content: [],
+							api,
+							provider: model.provider,
+							model: model.id,
+							usage: {
+								input: 0,
+								output: 0,
+								cacheRead: 0,
+								cacheWrite: 0,
+								totalTokens: 0,
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+							},
+							stopReason: "error",
+							errorMessage: text,
+							timestamp: 0,
+						} satisfies AssistantMessage;
+						events.push({ type: "error", reason: "error", error: failure });
+					})();
+					return events;
+				},
+				MOCK_API_SOURCE,
+			);
+
+			const reply = await streamSimple(model, context).result();
+
+			expect(sent).toBe(holdAtSend ? 0 : 1);
+			expect(reply.errorMessage).toBe(reason);
+			expect(AIError.isHeldModelCall(reply)).toBe(holdAtSend);
+			expect(AIError.isCyberPolicyRefusal(reply)).toBe(!holdAtSend);
 		});
 
 		// Control: the same text from a provider is a refusal, so the rows above can fail.

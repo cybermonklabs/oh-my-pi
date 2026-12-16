@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { responseErrorCode, responseErrorDetail, responseFailure } from "@oh-my-pi/pi-ai/error/http-body";
 import { embedOpenAI } from "@oh-my-pi/pi-ai/embeddings/openai-embeddings";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { isCyberPolicyRefusal } from "@oh-my-pi/pi-ai/error";
 import { throwOpenAIResponsesEventError } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { postSpeechRequest } from "@oh-my-pi/pi-ai/speech/transport";
@@ -169,6 +170,21 @@ describe("a Responses stream failure's code", () => {
 		const error = failure(event);
 		expect((error as { code?: string }).code).toBe("cyber_policy");
 		expect(isCyberPolicyRefusal(error)).toBe(true);
+	});
+
+	// A statusless failure whose detail reads as a throttle takes the in-band branch: the refusal keeps its code there
+	// too, and the classified id says no retry (no retry cures a refusal). The same detail with another code stays a
+	// retryable non-refusal.
+	it.each([
+		["cyber_policy", true],
+		["server_error", false],
+	])("is kept on the in-band branch for %s", (code, refusal) => {
+		const error = failure({
+			type: "response.failed",
+			response: { error: { code, message: "Service temporarily unavailable." } },
+		});
+		expect(isCyberPolicyRefusal(error)).toBe(refusal);
+		expect(AIError.retriable(AIError.classify(error))).toBe(!refusal);
 	});
 
 	// Control: another code is no refusal.

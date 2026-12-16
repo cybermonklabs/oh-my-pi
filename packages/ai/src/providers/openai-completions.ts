@@ -789,7 +789,8 @@ function createOpenAICompletionsStreamError(chunk: unknown, provider: string): E
 		parseOpenAICompletionsErrorStatus(codeValue) ??
 		(type ? OPENAI_COMPLETIONS_ERROR_STATUS_BY_TYPE[type.toUpperCase()] : undefined);
 	if (status === undefined) {
-		return new AIError.ProviderResponseError(detail, { provider, kind: "runtime" });
+		// The code rides as the error's `code` field, where the shared classifiers read it.
+		return new AIError.ProviderResponseError(detail, { provider, kind: "runtime", code: parsed.code });
 	}
 	return new AIError.ProviderHttpError(`${status} ${detail}`, status, { code: parsed.code });
 }

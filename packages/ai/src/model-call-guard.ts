@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { markHeldModelCall } from "./error/flags";
+import { markHeldModelCall, runModelCall } from "./error/flags";
 import type { Api, AssistantMessage, Model, Usage } from "./types";
 import { AssistantMessageEventStream } from "./utils/event-stream";
 
@@ -117,17 +117,19 @@ function refusedCall(model: Model<Api>, reason: string): AssistantMessageEventSt
 
 /**
  * Runs the streaming `call` unless a guard that sees it holds `model`, and reports the call's final
- * message to those guards before the caller's consumer sees the final event.
+ * message to those guards before the caller's consumer sees the final event. The call runs in its own
+ * model-call scope (`runModelCall`): a guard that holds it at a later read (a transport's send) marks
+ * the failed reply it ends with as held, whichever transport builds that reply.
  */
 export function guardModelCall(
 	model: Model<Api>,
 	call: () => AssistantMessageEventStream,
 ): AssistantMessageEventStream {
-	if (guards.size === 0) return call();
+	if (guards.size === 0) return runModelCall(call);
 	const entries = applicable();
 	const reason = refusal(entries, model);
 	if (reason !== undefined) return refusedCall(model, reason);
-	const events = call();
+	const events = runModelCall(call);
 	events.result().then(
 		message => report(entries, model, message),
 		error => report(entries, model, error),

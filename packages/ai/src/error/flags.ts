@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { isUnexpectedSocketCloseMessage } from "@oh-my-pi/pi-utils/fetch-retry";
 import type { Api, AssistantMessage, Usage } from "../types";
 import { AwsCredentialsError } from "./aws";
@@ -1045,13 +1046,35 @@ export function isAccountPolicyError(error: unknown, api?: Api): boolean {
 
 /**
  * The failures of model calls a model-call guard held (`model-call-guard.ts`): each `ModelCallRefusedError`, and the
- * failed reply a held stream ends with. Kept by identity, so a failure's own object carries the fact, never its text.
+ * failed reply a held call ends with. Kept by identity, so a failure's own object carries the fact, never its text.
  */
 const heldModelCalls = new WeakSet<object>();
+
+/** One streaming model call, across its awaits and timers: whether a guard held it. */
+const modelCallScope = new AsyncLocalStorage<{ held: boolean }>();
+
+/**
+ * Runs one streaming model call (`guardModelCall`): a guard's hold met anywhere inside it marks the failed reply the
+ * call ends with ({@link markReplyOfHeldModelCall}), whichever transport builds that reply.
+ */
+export function runModelCall<T>(fn: () => T): T {
+	return modelCallScope.run({ held: false }, fn);
+}
 
 /** Records `failure` as the failure of a model call a guard held: no request went out for it. */
 export function markHeldModelCall(failure: object): void {
 	heldModelCalls.add(failure);
+	const call = modelCallScope.getStore();
+	if (call) call.held = true;
+}
+
+/**
+ * Marks `reply`, the failed reply a model call ends with, as held when a guard held that call: a held send ends the
+ * call, so its failure is the hold's, though a transport built the reply from the hold's error itself. The assistant
+ * event stream calls it for every failed reply.
+ */
+export function markReplyOfHeldModelCall(reply: object): void {
+	if (modelCallScope.getStore()?.held) heldModelCalls.add(reply);
 }
 
 /**

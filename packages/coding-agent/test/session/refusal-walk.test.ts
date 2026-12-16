@@ -74,9 +74,12 @@ describe("RefusalWalk", () => {
 		expect(walk.refused).toBe(true);
 	});
 
+	// A provider's failed reply carries the code in a code position (`finalize` adds `(code=cyber_policy)` when its
+	// text leaves the code out); the bare word alone is no refusal.
 	it("reads the refusal from a failed reply as well as from a thrown error", () => {
 		const walk = new RefusalWalk();
-		expect(walk.note(openai, failedMessage("cyber_policy: flagged"))).toBe(true);
+		expect(walk.note(openai, failedMessage("cyber_policy: flagged"))).toBe(false);
+		expect(walk.note(openai, failedMessage("cyber_policy: flagged (code=cyber_policy)"))).toBe(true);
 		expect(walk.skips(codex)).toBe(true);
 		expect(walk.skips(claude)).toBe(false);
 	});

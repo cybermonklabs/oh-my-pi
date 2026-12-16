@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { streamSimple } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { isContextOverflow } from "@oh-my-pi/pi-ai/error";
 import { addModelCallGuard } from "@oh-my-pi/pi-ai/model-call-guard";
 import {
@@ -2097,10 +2098,13 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 				expect(stops).toHaveLength(1);
 				expect(result.stopReason).toBe("error");
 				expect(result.errorMessage).toContain("held: cyber_policy");
+				// The reply this provider builds from the hold is the held call's: no provider refused it.
+				expect(AIError.isHeldModelCall(result)).toBe(true);
 			} else {
 				expect(sent).toHaveLength(1);
 				expect(JSON.parse(sent[0] ?? "{}")).toHaveProperty("startRequest");
 				expect(result.stopReason).not.toBe("error");
+				expect(AIError.isHeldModelCall(result)).toBe(false);
 			}
 		} finally {
 			removeGuard();

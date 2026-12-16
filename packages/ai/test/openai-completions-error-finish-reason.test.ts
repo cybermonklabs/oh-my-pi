@@ -360,6 +360,30 @@ describe("in-band SSE error envelope", () => {
 		expect(result.errorMessage).toContain("rate limit exceeded");
 	}, 10_000);
 
+	// A statusless in-band error whose code is OpenAI's refusal: the reply carries the code where the classifier
+	// reads it, though its text names it only as a leading word. Another code stays no refusal.
+	it.each([
+		["cyber_policy", true],
+		["other_error", false],
+	])(
+		"keeps the code of a statusless in-band error: %s",
+		async (code, refusal) => {
+			const fetchMock = createSseFetch([
+				{ error: { message: `${code}: Request rejected.`, type: "invalid_request", code } },
+				"[DONE]",
+			]);
+
+			const result = await streamOpenAICompletions(completionsModel, baseContext(), {
+				apiKey: "test-key",
+				fetch: fetchMock,
+			}).result();
+
+			expect(result.stopReason).toBe("error");
+			expect(AIError.isCyberPolicyRefusal(result)).toBe(refusal);
+		},
+		10_000,
+	);
+
 	it("surfaces a flat message-only error carried inside a successful HTTP stream", async () => {
 		const fetchMock = createSseFetch([{ message: "provider temporarily unavailable" }, "[DONE]"]);
 
