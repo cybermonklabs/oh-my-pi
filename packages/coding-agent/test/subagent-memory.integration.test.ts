@@ -1137,12 +1137,13 @@ async function alive(pid: number, start: number): Promise<boolean> {
  * starting marked children, so that some are born after a listing and must be found by a later round;
  * and one marked whose child lacks the marker, which must be left running. An unmarked one whose
  * arguments name the marked dir must be left running too, and no marked process may remain. Then, on
- * three recorded marked ones, an injected EACCES on a stat and on an environ, and a refused signal, must
- * each fail the teardown. And with their owners read as another user, a recorded marked one must fail
- * the teardown as unresolved, and an unrecorded one be passed over with no error, each before an EACCES
- * injected on its stat and environ is reached, and both be left running. Whatever fails, a last sweep
- * ends each marked process left, the spawner's children too, and then, once every stand-in has ended,
- * the unmarked child must end on its own within `EXIT_WAIT_MS`.
+ * three recorded marked ones that the sweep is told to skip, an injected EACCES on a stat and on an
+ * environ, and a refused signal, must each fail the teardown as recorded; and on three unrecorded marked
+ * ones, the same three faults must each fail it from the sweep. And with their owners read as another
+ * user, a recorded marked one must fail the teardown as unresolved, and an unrecorded one be passed over
+ * with no error, each before an EACCES injected on its stat and environ is reached, and both be left
+ * running. Whatever fails, a last sweep ends each marked process left, the spawner's children too, and
+ * then, once every stand-in has ended, the unmarked child must end on its own within `EXIT_WAIT_MS`.
  */
 async function checkTeardown(python: string, dir: string): Promise<string> {
 	const markedDir = path.join(dir, "marked");
@@ -1154,9 +1155,17 @@ async function checkTeardown(python: string, dir: string): Promise<string> {
 	const naming = path.join(markedDir, "inspect.py");
 	await Bun.write(sleeper, "import time\ntime.sleep(60)\n");
 	await Bun.write(naming, "import time\ntime.sleep(60)\n");
+	// Bounded, so that it cannot outlive a control that fails before its end: it stops once its parent is gone.
 	await Bun.write(
 		spawner,
-		"import subprocess, time\nwhile True:\n    subprocess.Popen(['sleep', '30'])\n    time.sleep(0.02)\n",
+		[
+			"import os, subprocess, time",
+			"p, end = os.getppid(), time.monotonic() + 60",
+			"while os.getppid() == p and time.monotonic() < end:",
+			"    subprocess.Popen(['sleep', '30'])",
+			"    time.sleep(0.02)",
+			"",
+		].join("\n"),
 	);
 	await Bun.write(
 		parent,
@@ -1240,20 +1249,38 @@ async function checkTeardown(python: string, dir: string): Promise<string> {
 	]) {
 		if (!(await alive(pid, start))) throw wrong(`unmarked ${pid} did not survive the sweep`);
 	}
+	const faults = (procs: Child[]): Array<[number, "stat" | "environ" | "signal"]> => [
+		[procs[0].pid, "stat"],
+		[procs[1].pid, "environ"],
+		[procs[2].pid, "signal"],
+	];
 	const failing = await spawnStandIns(standIns, python, [sleeper, sleeper, sleeper], marked);
 	const failingStarts = await startsOf(failing);
 	const blocked = await endMarked(failingStarts, marker, Math.min(...failingStarts.values()), python, {
-		inject: [
-			[failing[0].pid, "stat"],
-			[failing[1].pid, "environ"],
-			[failing[2].pid, "signal"],
-		],
+		exclude: failing.map(proc => proc.pid),
+		inject: faults(failing),
 	}).then(
 		() => undefined,
 		(err: Error) => err.message,
 	);
-	if (!blocked || failing.some(proc => !blocked.includes(String(proc.pid)))) {
+	if (!blocked || failing.some(proc => !blocked.includes(`${proc.pid} (error: `))) {
 		throw wrong(`injected errors on recorded processes did not each fail the teardown: ${blocked ?? "it passed"}`);
+	}
+	const unrecorded = await spawnStandIns(standIns, python, [sleeper, sleeper, sleeper], marked);
+	const unrecordedStarts = await startsOf(unrecorded);
+	const swept = await endMarked(new Map(), marker, Math.min(...unrecordedStarts.values()), python, {
+		inject: faults(unrecorded),
+	}).then(
+		() => undefined,
+		(err: Error) => err.message,
+	);
+	const sweepFailures = [
+		`${unrecorded[0].pid}: [Errno 13] injected on /proc/${unrecorded[0].pid}/stat`,
+		`${unrecorded[1].pid}: [Errno 13] injected on /proc/${unrecorded[1].pid}/environ`,
+		`${unrecorded[2].pid} (error: pidfd_send_signal: `,
+	];
+	if (!swept || sweepFailures.some(failure => !swept.includes(failure))) {
+		throw wrong(`injected errors on unrecorded processes did not each fail the sweep: ${swept ?? "it passed"}`);
 	}
 	const gated = await spawnStandIns(standIns, python, [sleeper, sleeper], marked);
 	const gatedStarts = await startsOf(gated);
@@ -1277,6 +1304,7 @@ async function checkTeardown(python: string, dir: string): Promise<string> {
 		!gate?.includes(`${recordedGated.pid} (error: another user owns it now`) ||
 		gate.includes("injected") ||
 		gate.includes(`${sweptGated.pid} (`) ||
+		gate.includes(`${sweptGated.pid}: `) ||
 		gatedLeft.includes(false)
 	) {
 		throw wrong(
@@ -1289,8 +1317,8 @@ async function checkTeardown(python: string, dir: string): Promise<string> {
 		`rounds finding ${sweep.found.join(", ")}: ${found.pid}, ${spawning.pid}, ${parentOfUnmarked.pid} and ` +
 		`${children.length} children of the spawner; nothing for ${vanishing.pid}, exited after the first listing; ` +
 		`left running: ${unmarkedChild} (unmarked child), ${namer.pid} (names the dir); recorded with injected ` +
-		`errors: ${blocked}; owners read as another user, both left running and neither read: ${gate}, and ` +
-		`unrecorded ${sweptGated.pid} passed over with no error`
+		`errors: ${blocked}; unrecorded with injected errors: ${swept}; owners read as another user, both left ` +
+		`running and neither read: ${gate}, and unrecorded ${sweptGated.pid} passed over with no error`
 	);
 }
 
@@ -1343,6 +1371,8 @@ async function checkEndChild(python: string, runner: string): Promise<string> {
 async function checkControls(dir: string, python: string): Promise<string[]> {
 	const runner = path.join(dir, `${KERNEL_MARK}-control`, "runner-control.py");
 	await Bun.write(runner, "import time\ntime.sleep(60)\n");
+	// The controls' marked stand-ins carry this marker; printed so that a sweep of the printed markers covers them.
+	log(`run marker TMPDIR=${path.join(dir, "marked")}`);
 	return [
 		await checkSampler(dir, python, runner, path.join(dir, "marked")),
 		await checkTeardown(python, dir),
