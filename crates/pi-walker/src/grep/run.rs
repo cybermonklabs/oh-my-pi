@@ -183,6 +183,7 @@ async fn file_root<M: Matcher + Sync>(
 	sink: Option<&mpsc::Sender<Vec<Match>>>,
 	types: Option<&TypeFilter>,
 	halt: &AtomicBool,
+	scoped: Option<&walk::Stop>,
 ) -> Result<GrepResult, GrepError> {
 	if let Some(types) = types {
 		let name = pi_vfs::file_name(root);
@@ -236,7 +237,8 @@ async fn file_root<M: Matcher + Sync>(
 			.scan(search.matcher, search.multiline, search.spans, &buf, &params, &mut matches)
 			.map_err(|err| GrepError::Search(err.to_string()))?,
 		Haystack::Stream(mut file) => {
-			let streamed = stream_file(search.matcher, &mut file, &params, &mut matches, halt).await;
+			let streamed =
+				stream_file(search.matcher, &mut file, &params, &mut matches, halt, scoped).await;
 			streamed.map_err(|err| {
 				GrepError::Search(format!(
 					"{err} (a line longer than {} MiB cannot be searched; use read for this file)",
@@ -293,9 +295,10 @@ async fn stream_file<M: Matcher + Sync>(
 	params: &ScanParams,
 	matches: &mut Vec<Match>,
 	halt: &AtomicBool,
+	scoped: Option<&walk::Stop>,
 ) -> io::Result<ScanOutcome> {
 	if let Some(reader) = file.native_reader() {
-		return scan_reader(matcher, Halting { reader, halt }, params, matches);
+		return scan_reader(matcher, Halting { reader, halt, scoped }, params, matches);
 	}
 	let mut buf = Vec::new();
 	file.read_into(&mut buf, u64::MAX).await?;
@@ -304,15 +307,18 @@ async fn stream_file<M: Matcher + Sync>(
 		.map_err(|err| io::Error::other(err.to_string()))
 }
 
-/// A reader that fails once the search is halted.
+/// A reader that fails once the search is halted or its scope is stopped.
+/// The search's own task reads synchronously, so a scope stop set from the
+/// caller's runtime is the one that reaches it before the file ends.
 struct Halting<'a, R> {
 	reader: R,
 	halt:   &'a AtomicBool,
+	scoped: Option<&'a walk::Stop>,
 }
 
 impl<R: io::Read> io::Read for Halting<'_, R> {
 	fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-		if self.halt.load(Ordering::Relaxed) {
+		if self.halt.load(Ordering::Relaxed) || self.scoped.is_some_and(walk::Stop::stopped) {
 			return Err(io::Error::other("grep stopped"));
 		}
 		self.reader.read(buf)
@@ -513,6 +519,8 @@ impl Drop for HaltOnDrop {
 /// Everything a search task needs, owned so tasks can be spawned.
 struct Shared {
 	engine:    Arc<Engine>,
+	/// The [`walk::Stop::scope`] the search started under; read, never set.
+	scoped:    Option<walk::Stop>,
 	multiline: bool,
 	spans:     bool,
 	mode:      Mode,
@@ -534,7 +542,7 @@ impl Shared {
 	}
 
 	fn halted(&self) -> bool {
-		self.halt.load(Ordering::Relaxed)
+		self.halt.load(Ordering::Relaxed) || self.scoped.as_ref().is_some_and(walk::Stop::stopped)
 	}
 }
 
@@ -631,6 +639,7 @@ pub async fn grep(fs: &Fs, root: &Path, mut opts: GrepOptions) -> Result<GrepRes
 	let _halt = HaltOnDrop(halt.clone());
 	let shared = Arc::new(Shared {
 		engine: opts.engine.clone(),
+		scoped: walk::Stop::scoped(),
 		multiline: opts.multiline,
 		spans: opts.engine.spans_lines(),
 		mode: opts.mode,
@@ -654,7 +663,8 @@ pub async fn grep(fs: &Fs, root: &Path, mut opts: GrepOptions) -> Result<GrepRes
 				&task.opts,
 				sink.as_ref(),
 				task.filter.types.as_ref(),
-				&task.halt
+				&task.halt,
+				task.scoped.as_ref()
 			)
 			.await)
 		});

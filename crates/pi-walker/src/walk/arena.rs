@@ -8,7 +8,7 @@
 use std::{mem::MaybeUninit, ptr::NonNull};
 
 /// Size of a fresh chunk; longer paths get a chunk of their own.
-const CHUNK: usize = 32 << 10;
+pub(super) const CHUNK: usize = 32 << 10;
 
 /// A byte string stored in an [`Arena`].
 #[derive(Clone, Copy, Debug)]
@@ -85,6 +85,14 @@ impl std::fmt::Debug for Arena {
 		f.debug_struct("Arena")
 			.field("chunks", &self.chunks.len())
 			.finish()
+	}
+}
+
+#[cfg(test)]
+impl Arena {
+	/// Chunks this arena holds.
+	pub(super) fn chunks(&self) -> usize {
+		self.chunks.len()
 	}
 }
 

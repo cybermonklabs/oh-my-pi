@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed timed-out or aborted `glob`, `grep`, `fuzzyFind`, `astGrep` and `astEdit` calls continuing to walk the tree in the background when their walks occupied every filesystem worker, pinning CPUs, holding the path of every entry walked, and stalling every later filesystem call in the process. A walk now gives up its worker once per coop budget of directories, ends at its next directory once its call is cancelled, and keeps in memory only the paths it returns or still has to walk
+
 ## [18.18.6] - 2026-11-09
 
 ### Fixed

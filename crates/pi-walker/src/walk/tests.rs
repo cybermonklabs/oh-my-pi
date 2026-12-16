@@ -1205,6 +1205,149 @@ async fn tree_over_a_provider_spells_urls_and_raw_names() {
 	]);
 }
 
+/// A collect holds memory for the entries it keeps, not for every entry it
+/// walks past: a glob for one name over a large tree held a path per entry
+/// walked until the walk ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn collect_holds_no_path_the_filter_rejects() {
+	// Rejected paths that would fill two arena chunks if held.
+	let filler = "x".repeat(200);
+	let names: Vec<String> = (0..2 * arena::CHUNK / filler.len())
+		.map(|n| format!("d/{n}{filler}"))
+		.collect();
+	let mut specs: Vec<&str> = names.iter().map(String::as_str).collect();
+	specs.push("d/needle");
+	let tmp = make_tree("rejected-paths", &specs);
+	let got = collect(&Fs::native(), tmp.path(), &Options::default(), true, |_, entry| {
+		if entry.path.ends_with(b"needle") {
+			Action::Continue
+		} else {
+			Action::Skip
+		}
+	})
+	.await
+	.expect("collect");
+	assert_eq!(got.iter().map(|entry| lossy(&entry)).collect::<Vec<_>>(), ["d/needle"]);
+	#[expect(
+		clippy::used_underscore_binding,
+		reason = "the arenas are held only to own the paths; the test measures them"
+	)]
+	let most = got._arenas.iter().map(Arena::chunks).max();
+	assert!(most <= Some(1), "an arena holds {most:?} chunks: rejected paths were kept");
+}
+
+/// A walk whose driving task is aborted stops soon after, also when its
+/// workers share the runtime's only thread. Native listings never suspend
+/// and the job queue hands over work without waiting, so a worker that never
+/// yielded held the thread until the walk ran out of directories, and the
+/// abort (a native call's timeout) landed only then.
+#[test]
+fn an_aborted_walk_stops_on_a_busy_runtime() {
+	// The worker takes remote work, the abort among it, every 4 polls; a
+	// walker that yields spends at most one coop budget per poll. Tokio's
+	// own interval adapts (up to 127 polls), which would make the bound
+	// this test can check depend on timing.
+	let runtime = tokio::runtime::Builder::new_multi_thread()
+		.worker_threads(1)
+		.global_queue_interval(4)
+		.enable_all()
+		.build()
+		.expect("runtime");
+	// Four directories below the root, each with 1,000 directories holding
+	// one file. A file is visited only when its own directory is listed, one
+	// listing per coop budget unit, so the files count listings.
+	let names: Vec<String> = (0..4)
+		.flat_map(|top| (0..1000).map(move |leaf| format!("{top}/{leaf}/f")))
+		.collect();
+	let specs: Vec<&str> = names.iter().map(String::as_str).collect();
+	let tmp = make_tree("aborted-busy", &specs);
+	let files = names.len();
+	let visits = Arc::new(AtomicUsize::new(0));
+	let files_seen = Arc::new(AtomicUsize::new(0));
+	let (counted, counted_files) = (Arc::clone(&visits), Arc::clone(&files_seen));
+	// The first visit (of the root's listing) holds the worker until the
+	// abort is issued, so the test does not race the walk.
+	let handshake = Arc::new(std::sync::Barrier::new(2));
+	let held = Arc::clone(&handshake);
+	let root = tmp.path().to_path_buf();
+	let walk = runtime.spawn(async move {
+		collect(&Fs::native(), &root, &Options::default(), false, move |_, entry| {
+			if counted.fetch_add(1, Ordering::Relaxed) == 0 {
+				held.wait();
+				held.wait();
+			}
+			if entry.file_type == FileType::File {
+				counted_files.fetch_add(1, Ordering::Relaxed);
+			}
+			Action::Skip
+		})
+		.await
+	});
+	handshake.wait();
+	walk.abort();
+	handshake.wait();
+	let _ = runtime.block_on(walk);
+	let seen = files_seen.load(Ordering::Relaxed);
+	assert!(
+		seen < files / 2,
+		"the walk listed {seen} of {files} leaf directories after its task was aborted, so a \
+		 timed-out native call's walk runs on over the whole tree"
+	);
+}
+
+/// A walk started under [`Stop::scope`] ends on that flag, set by something
+/// that neither drives nor drops the walk, and a walk ending on its own does
+/// not set it for the others in the scope.
+///
+/// This is how a native call's cancellation reaches its walks: the caller's
+/// aborts land only when a filesystem worker next polls the aborted task, and
+/// a worker blocked in slow listings may not do so for long.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scope_stop_ends_walks_started_under_it() {
+	let names: Vec<String> = (0..512).map(|index| format!("f{index}")).collect();
+	let specs: Vec<&str> = names.iter().map(String::as_str).collect();
+	let tmp = make_tree("scope-stop", &specs);
+	let root = tmp.path().to_path_buf();
+
+	let scope = Stop::new();
+	let flag = scope.clone();
+	let (finished, stopped) = scope
+		.clone()
+		.scope(async move {
+			// Ends on its own: the scope must still be clear afterwards.
+			let finished = Arc::new(AtomicUsize::new(0));
+			let counted = Arc::clone(&finished);
+			collect(&Fs::native(), &root, &Options::default(), false, move |_, _| {
+				counted.fetch_add(1, Ordering::AcqRel);
+				Action::Stop
+			})
+			.await
+			.expect("collect");
+			assert!(!flag.stopped(), "a walk ending set the scope flag every other walk reads");
+
+			// The scope flag set partway, by neither the visitor's verdict nor
+			// this walk's own halt.
+			let stopped = Arc::new(AtomicUsize::new(0));
+			let counted = Arc::clone(&stopped);
+			collect(&Fs::native(), &root, &Options::default(), false, move |_, _| {
+				if counted.fetch_add(1, Ordering::AcqRel) == 0 {
+					flag.stop();
+				}
+				Action::Skip
+			})
+			.await
+			.expect("collect");
+			(finished.load(Ordering::Acquire), stopped.load(Ordering::Acquire))
+		})
+		.await;
+	assert_eq!(finished, 1, "a visitor's stop did not end its own walk");
+	assert_eq!(
+		stopped, 1,
+		"the walk examined further entries after its scope's flag was set, so cancelling a native \
+		 call leaves its walks running"
+	);
+}
+
 /// A walk ends on the flag its caller holds, not only on one of its own.
 ///
 /// The record loop reads [`Stop`] where it reads the walk's own halt — before
