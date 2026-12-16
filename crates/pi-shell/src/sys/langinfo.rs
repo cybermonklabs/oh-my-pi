@@ -81,6 +81,38 @@ impl Collator {
 	}
 }
 
+/// Whether locale `name` collates as bytes with no locale object: `C`,
+/// `POSIX` and their UTF-8 variants (`C.UTF-8`: code point order, which is
+/// byte order for UTF-8), an empty name, or one holding a NUL.
+#[cfg_attr(
+	not(any(
+		target_vendor = "apple",
+		all(target_os = "linux", any(target_env = "gnu", target_env = "musl")),
+		windows
+	)),
+	expect(dead_code, reason = "no locale objects on this target")
+)]
+fn byte_order(name: &[u8]) -> bool {
+	let (lang, codeset) = name.split_at(name.iter().position(|&c| c == b'.').unwrap_or(name.len()));
+	let utf8 = codeset.is_empty()
+		|| codeset.eq_ignore_ascii_case(b".UTF-8")
+		|| codeset.eq_ignore_ascii_case(b".utf8");
+	(matches!(lang, b"" | b"C" | b"POSIX") && utf8) || name.contains(&0)
+}
+
+/// `s` up to its first NUL byte.
+#[cfg_attr(
+	not(any(
+		target_vendor = "apple",
+		all(target_os = "linux", any(target_env = "gnu", target_env = "musl")),
+		windows
+	)),
+	expect(dead_code, reason = "no locale objects on this target")
+)]
+fn c_prefix(s: &[u8]) -> &[u8] {
+	s.iter().position(|&c| c == 0).map_or(s, |n| &s[..n])
+}
+
 /// What [`strptime`] made of its input.
 pub enum Parse {
 	/// The fields and the number of input bytes used.
@@ -106,7 +138,7 @@ mod native {
 	use core::ffi::{CStr, c_char, c_int};
 	use std::ffi::CString;
 
-	use super::{Category, Parse, Tm};
+	use super::{Category, Parse, Tm, c_prefix};
 
 	unsafe extern "C" {
 		fn nl_langinfo_l(item: libc::nl_item, loc: libc::locale_t) -> *mut c_char;
@@ -137,12 +169,7 @@ mod native {
 
 	impl Coll {
 		pub fn new(name: &[u8]) -> Option<Self> {
-			let (lang, codeset) =
-				name.split_at(name.iter().position(|&c| c == b'.').unwrap_or(name.len()));
-			let utf8 = codeset.is_empty()
-				|| codeset.eq_ignore_ascii_case(b".UTF-8")
-				|| codeset.eq_ignore_ascii_case(b".utf8");
-			if (matches!(lang, b"" | b"C" | b"POSIX") && utf8) || name.contains(&0) {
+			if super::byte_order(name) {
 				return None;
 			}
 			let c = CString::new(name).ok()?;
@@ -291,11 +318,6 @@ mod native {
 		Some(unsafe { CStr::from_ptr(p) }.to_bytes().to_vec())
 	}
 
-	/// `s` up to its first NUL byte.
-	fn c_prefix(s: &[u8]) -> &[u8] {
-		s.iter().position(|&c| c == 0).map_or(s, |n| &s[..n])
-	}
-
 	pub fn strptime(locale: &[u8], fmt: &[u8], input: &[u8]) -> Option<Parse> {
 		let loc = Loc::new(libc::LC_TIME_MASK, locale)?;
 		let f = CString::new(c_prefix(fmt)).ok()?;
@@ -374,11 +396,15 @@ mod native {
 	all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
 )))]
 mod native {
+	#[cfg(windows)]
+	pub use super::ucrt::Coll;
 	use super::{Category, Tm};
 
 	/// No locale objects here: strings compare as bytes.
+	#[cfg(not(windows))]
 	pub struct Coll;
 
+	#[cfg(not(windows))]
 	impl Coll {
 		pub const fn new(_name: &[u8]) -> Option<Self> {
 			None
@@ -403,5 +429,66 @@ mod native {
 	#[expect(clippy::missing_const_for_fn, reason = "same shape as the libc-backed `strptime`")]
 	pub fn strptime(_locale: &[u8], _fmt: &[u8], _input: &[u8]) -> Option<super::Parse> {
 		None
+	}
+}
+
+/// The Universal C Runtime's locale objects on Windows (`_create_locale`,
+/// `_strxfrm_l`), for [`Collator`]: the C library zsh would sort with there.
+#[cfg(windows)]
+mod ucrt {
+	use core::ffi::{c_char, c_int, c_void};
+	use std::ffi::CString;
+
+	unsafe extern "C" {
+		fn _create_locale(category: c_int, locale: *const c_char) -> *mut c_void;
+		fn _free_locale(locale: *mut c_void);
+		fn _strxfrm_l(dst: *mut c_char, src: *const c_char, n: usize, locale: *mut c_void) -> usize;
+	}
+
+	/// `LC_COLLATE` of the Universal C Runtime's `<locale.h>`.
+	const LC_COLLATE: c_int = 1;
+
+	/// What `_strxfrm_l` returns for a string it cannot transform.
+	const XFRM_ERROR: usize = i32::MAX as usize;
+
+	/// A `_create_locale(LC_COLLATE, …)` object, freed on drop.
+	pub struct Coll(*mut c_void);
+
+	impl Coll {
+		pub fn new(name: &[u8]) -> Option<Self> {
+			if super::byte_order(name) {
+				return None;
+			}
+			let c = CString::new(name).ok()?;
+			// SAFETY: `c` is a valid C string.
+			let loc = unsafe { _create_locale(LC_COLLATE, c.as_ptr()) };
+			// Never wrap a null pointer: `Coll` frees it on drop.
+			if loc.is_null() { None } else { Some(Self(loc)) }
+		}
+
+		pub fn key(&self, s: &[u8]) -> Vec<u8> {
+			let s = super::c_prefix(s);
+			let Ok(c) = CString::new(s) else {
+				return s.to_vec();
+			};
+			// SAFETY: a null destination of size 0 asks for the length; `c`
+			// is a valid C string, the locale object live.
+			let n = unsafe { _strxfrm_l(core::ptr::null_mut(), c.as_ptr(), 0, self.0) };
+			if n == XFRM_ERROR {
+				return s.to_vec();
+			}
+			let mut buf = vec![0u8; n + 1];
+			// SAFETY: `buf` holds `n + 1` bytes, room for the key and its NUL.
+			unsafe { _strxfrm_l(buf.as_mut_ptr().cast(), c.as_ptr(), n + 1, self.0) };
+			buf.truncate(n);
+			buf
+		}
+	}
+
+	impl Drop for Coll {
+		fn drop(&mut self) {
+			// SAFETY: made by `_create_locale`, freed once.
+			unsafe { _free_locale(self.0) };
+		}
 	}
 }
