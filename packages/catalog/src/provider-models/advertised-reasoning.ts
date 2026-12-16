@@ -280,6 +280,19 @@ function reasoningObjectLadder(entry: Record<string, unknown>): AdvertisedReason
 }
 
 /**
+ * What a list states of one row under field names of its own rather than the
+ * table's {@link withEndpointDescription} reads (vLLM's `max_model_len`,
+ * Vercel's `tags`, Ollama's `/api/show`). A field given here outranks the
+ * table's reading of that row; a field left out leaves it.
+ */
+export interface OwnFields {
+	contextWindow?: number;
+	maxTokens?: number;
+	input?: ("text" | "image")[];
+	reasoning?: boolean;
+}
+
+/**
  * Lay the endpoint's own description of one listed row over the catalog row
  * `spec` starts from, field by field: a field the row omits keeps the catalog's
  * value. For a built-in provider at an endpoint that is not its vendor's (a
@@ -293,6 +306,9 @@ function reasoningObjectLadder(entry: Record<string, unknown>): AdvertisedReason
  * - effort levels: the row's ladder ({@link extractAdvertisedReasoning}, else the
  *   `reasoning.supported_efforts` object {@link mapOpenRouterThinking} reads)
  *
+ * `own` gives what the provider's list states under its own field names; it
+ * outranks the table for each field it gives.
+ *
  * The limits, input types and a stated lack of reasoning are also kept as
  * `endpointDescription`, which `buildModel` lays over catalog corrections on
  * every rebuild. A stated lack of reasoning lives only there, wire flags
@@ -302,30 +318,37 @@ function reasoningObjectLadder(entry: Record<string, unknown>): AdvertisedReason
 export function withEndpointDescription<TApi extends Api>(
 	entry: Record<string, unknown>,
 	spec: ModelSpec<TApi>,
+	own: OwnFields = {},
 ): ModelSpec<TApi> {
 	const topProvider = isRecord(entry.top_provider) ? entry.top_provider : undefined;
 	const architecture = isRecord(entry.architecture) ? entry.architecture : undefined;
 	const modalities = architecture?.input_modalities ?? entry.input_modalities;
 	const parameters = Array.isArray(entry.supported_parameters) ? entry.supported_parameters : undefined;
 	const reasons =
-		typeof entry.supports_reasoning === "boolean" ? entry.supports_reasoning : parameters?.includes("reasoning");
+		own.reasoning ??
+		(typeof entry.supports_reasoning === "boolean" ? entry.supports_reasoning : parameters?.includes("reasoning"));
 	const advertised: AdvertisedReasoning | undefined =
 		reasons === false ? { kind: "none" } : (extractAdvertisedReasoning(entry) ?? reasoningObjectLadder(entry));
-	const listedWindow = toPositiveNumber(
-		entry.context_length,
-		toPositiveNumber(entry.max_input_tokens, toPositiveNumber(entry.inputTokenLimit, null)),
-	);
-	const listedOutput = toPositiveNumber(
-		entry.max_completion_tokens,
+	const listedWindow =
+		own.contextWindow ??
 		toPositiveNumber(
-			topProvider?.max_completion_tokens,
-			toPositiveNumber(entry.max_tokens, toPositiveNumber(entry.outputTokenLimit, null)),
-		),
-	);
+			entry.context_length,
+			toPositiveNumber(entry.max_input_tokens, toPositiveNumber(entry.inputTokenLimit, null)),
+		);
+	const listedOutput =
+		own.maxTokens ??
+		toPositiveNumber(
+			entry.max_completion_tokens,
+			toPositiveNumber(
+				topProvider?.max_completion_tokens,
+				toPositiveNumber(entry.max_tokens, toPositiveNumber(entry.outputTokenLimit, null)),
+			),
+		);
+	const listedInput = own.input ?? (Array.isArray(modalities) ? toInputCapabilities(modalities) : undefined);
 	const described: EndpointDescription = {
 		...(listedWindow !== null && { contextWindow: listedWindow }),
 		...(listedOutput !== null && { maxTokens: listedOutput }),
-		...(Array.isArray(modalities) && { input: toInputCapabilities(modalities) }),
+		...(listedInput !== undefined && { input: listedInput }),
 		...(advertised?.kind === "none" && { reasoning: false as const }),
 	};
 	const contextWindow = listedWindow ?? spec.contextWindow;
@@ -346,12 +369,26 @@ export function withEndpointDescription<TApi extends Api>(
 }
 
 /**
+ * {@link withEndpointDescription} for a row that names a task (an image,
+ * embedding or rerank runner): such a row does not reason, whatever the catalog
+ * says of its id, and its description records that, so the catalog's reasoning
+ * cannot come back in the merge.
+ */
+export function withTaskEndpointDescription<TApi extends Api>(
+	entry: Record<string, unknown>,
+	spec: ModelSpec<TApi>,
+): ModelSpec<TApi> {
+	const described = withEndpointDescription(entry, { ...spec, reasoning: false });
+	return { ...described, endpointDescription: { ...described.endpointDescription, reasoning: false } };
+}
+
+/**
  * Merge authority for a model manager whose rows at a redirected endpoint all
  * pass through {@link withEndpointDescription}: what a row's endpoint stated
- * replaces the catalog's, and a field it omitted keeps the catalog's. A manager
- * that does not record its rows' descriptions keeps the authoritative merge:
- * its rows replace the catalog's input and reasoning outright, also where the
- * endpoint omitted them.
+ * replaces the catalog's, and a field it omitted keeps the catalog's. Every
+ * built-in manager the registry can redirect declares it there when it lists
+ * models; the registry gives any other redirected manager the authoritative
+ * merge, whose rows replace the catalog's input and reasoning outright.
  */
 export const DESCRIBED_ENDPOINT_ROWS = {
 	dynamicInputAuthoritative: "described",

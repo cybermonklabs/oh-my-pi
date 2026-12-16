@@ -9,6 +9,11 @@
 - Added `collapseVariantsSteps`, `collapseBuiltVariantsSteps` and `applyCatalogMetricsSteps`: the work of `collapseVariants`, `collapseBuiltVariants` and `applyCatalogMetrics` as steps, one per provider collapsed, logical model rebuilt or model scored
 - Added `readModelCacheSteps`, which reads a provider's cache row in one step and parses it in the next; `readModelCache` runs it to completion
 - `ModelManagerOptions.dynamicInputAuthoritative` and `dynamicReasoningAuthoritative` accept `"described"`: a dynamic row's input and a lack of reasoning replace the fallback only where the row's `endpointDescription` states them, and otherwise merge additively. `DESCRIBED_ENDPOINT_ROWS` sets both, for a manager whose redirected rows all record their description
+- `withEndpointDescription` takes what a list states under its own field names (`OwnFields`), ahead of the table's names, and `withTaskEndpointDescription` describes a row that names a task as one that does not reason
+
+### Changed
+
+- At a redirected endpoint (`ModelManagerConfig.redirected`) the OpenRouter, Kilo, ZenMux, Vercel AI Gateway, Cloudflare AI Gateway, Xiaomi, vLLM, Ollama, Ollama Cloud, Fireworks, NanoGPT and Wafer Serverless managers record what each listed row states and declare `DESCRIBED_ENDPOINT_ROWS`, so a field the endpoint omits keeps the catalog's value; a Xiaomi Token Plan provider there lists that endpoint instead of its Token Plan clusters
 
 ### Fixed
 

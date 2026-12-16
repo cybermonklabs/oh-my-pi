@@ -3,12 +3,15 @@ import { readJsonInSlices } from "@oh-my-pi/pi-utils/event-loop-slice";
 import type { ModelManagerOptions } from "../model-manager";
 import type { FetchImpl, ModelSpec } from "../types";
 import { discoveryFetch } from "../utils";
+import { DESCRIBED_ENDPOINT_ROWS, type OwnFields, withEndpointDescription } from "./advertised-reasoning";
 import { createBundledReferenceMap, createReferenceResolver } from "./bundled-references";
 
 export interface OllamaCloudModelManagerConfig {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
+	/** See `ModelManagerConfig.redirected`. */
+	redirected?: boolean;
 }
 
 type OllamaTagEntry = {
@@ -115,8 +118,10 @@ export function ollamaCloudModelManagerOptions(
 	const getProviderReferences = () =>
 		(providerReferences ??= createBundledReferenceMap<"ollama-chat">("ollama-cloud"));
 	const resolveReference = createReferenceResolver(getProviderReferences);
+	const redirected = config?.redirected === true;
 	return {
 		providerId: "ollama-cloud",
+		...(redirected && DESCRIBED_ENDPOINT_ROWS),
 		fetchDynamicModels: async () => {
 			if (!apiKey) {
 				return [];
@@ -152,7 +157,9 @@ export function ollamaCloudModelManagerOptions(
 					// cap. DeepSeek V4 Pro/Flash deployments enforce a 65536 output ceiling
 					// (ollama/ollama#16890, #7266); every other id keeps the trusted
 					// reference limit, falling back to the historical safe cap otherwise.
-					const contextWindow = discoveredContextWindow ?? 128000;
+					// At another endpoint a window `/api/show` leaves out keeps the catalog's.
+					const catalogWindow = redirected ? (reference?.contextWindow ?? undefined) : undefined;
+					const contextWindow = discoveredContextWindow ?? catalogWindow ?? 128000;
 					const reasoning = capabilities ? capabilities.includes("thinking") : (reference?.reasoning ?? false);
 					// `/api/show` reports only a boolean `thinking` capability, never a
 					// tier vocabulary, so the effort ladder is left to the compat rules
@@ -170,7 +177,7 @@ export function ollamaCloudModelManagerOptions(
 							: (["text"] as Array<"text">)
 						: ((reference?.input as Array<"text" | "image"> | undefined) ?? (["text"] as Array<"text">));
 					const resolvedName = entry.name && entry.name !== id ? entry.name : (reference?.name ?? id);
-					return {
+					const row: ModelSpec<"ollama-chat"> = {
 						id,
 						name: resolvedName,
 						api: "ollama-chat" as const,
@@ -183,11 +190,17 @@ export function ollamaCloudModelManagerOptions(
 						contextWindow,
 						maxTokens: isOllamaCloudOutputCapped(id)
 							? Math.min(contextWindow, OLLAMA_CLOUD_MAX_OUTPUT_TOKENS)
-							: discoveredContextWindow !== null && discoveredContextWindow !== undefined
+							: discoveredContextWindow !== undefined || catalogWindow !== undefined
 								? (providerReference?.maxTokens ?? Math.min(contextWindow, 8192))
 								: Math.min(contextWindow, 8192),
 						omitMaxOutputTokens: true,
 					};
+					if (!redirected) return row;
+					const own: OwnFields = {
+						...(discoveredContextWindow !== undefined && { contextWindow: discoveredContextWindow }),
+						...(capabilities && { reasoning, input }),
+					};
+					return withEndpointDescription(entry, row, own);
 				}),
 			);
 			return models
