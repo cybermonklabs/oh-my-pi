@@ -251,6 +251,12 @@ jobs:
             fi
             echo "$prefix/bin" >> "$GITHUB_PATH"
             echo "PI_TEST_REAL_BASH=$prefix/bin/bash" >> "$GITHUB_ENV"
+            # The image keeps /cores, where macOS writes every core (kern.corefile
+            # /cores/core.%P), as root's own (0755), so no other user's process
+            # can dump one and pi-shell's core tests see none. A core goes to the
+            # dying process's directory instead, as Linux's default core_pattern
+            # puts it; only a process that raised its core size limit dumps one.
+            sudo sysctl -w kern.corefile=core.%P > /dev/null
             ;;
           esac
           {
@@ -262,6 +268,7 @@ jobs:
             echo "bash=$(bash --version | head -n 1)"
             echo "bash_path=$(command -v bash)"
             echo "cpus=$(getconf _NPROCESSORS_ONLN 2> /dev/null || echo "${NUMBER_OF_PROCESSORS:-?}")"
+            if [ "$RUNNER_OS" = macOS ]; then echo "kern.corefile=$(sysctl -n kern.corefile)"; fi
           } | tee "$PC/results/host.env"
       - name: Tests
         run: bash .github/platform-checks/leg.sh
