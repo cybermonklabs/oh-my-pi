@@ -857,6 +857,7 @@ impl Shell {
 			taking_in: Vec::new(),
 			fresh: Vec::new(),
 			ops: 0,
+			chld_in: Vec::new(),
 		};
 		let mut report = RestoreReport::default();
 		let mut restored = false;

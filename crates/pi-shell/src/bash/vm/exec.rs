@@ -134,6 +134,22 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 				})
 			});
 			if let Some(sig) = pending {
+				// bash reaps every child that ended before it runs the `CHLD`
+				// trap (`waitchld`, then `queue_sigchld_trap`) and drops only one
+				// that ends while the trap runs (`super::owe_chld`). This shell
+				// learns of an exit as the vproc waiting for it polls: before the
+				// first run owed, every other vproc gets its turn and takes in
+				// the exits already there (`Kernel::ask_chld`). Without it, a
+				// trap whose output waits for a writer thread (every pipe on
+				// macOS) saw the rest of a killed pipeline reaped while it ran.
+				if sig == crate::bash::signal::Signal::Chld
+					&& vp.mode.dialect() == Dialect::Bash
+					&& !k.chld_taken.contains(&vp.vpid)
+				{
+					k.ask_chld(vp.vpid);
+					let at = k.ctl.wakes();
+					return park(k, cx, vp, WaitKey::Signal, at);
+				}
 				vp.pending_traps = vp.pending_traps.without(sig);
 				// One run per finished child (bash `run_sigchld_trap`): the next
 				// waits until this one is done. zsh's run is its job's.
@@ -141,6 +157,9 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 					vp.jobs.chld = vp.jobs.chld.saturating_sub(1);
 					if vp.jobs.chld > 0 {
 						vp.pending_traps = vp.pending_traps.with(sig);
+					} else if !k.chld_taken.is_empty() {
+						// The last run owed starts: the next one asks again.
+						k.chld_taken.retain(|&v| v != vp.vpid);
 					}
 					if let Some(z) = vp.zsh.as_mut() {
 						z.chld_own = z.chld_jobs.pop_front();

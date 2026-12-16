@@ -484,6 +484,11 @@ pub struct Shell {
 	/// Ops run since this shell was made or restored, over every step
 	/// ([`Self::ops`]). Live only: not imaged.
 	ops:       u64,
+	/// The take-ins of vprocs about to start their bash `CHLD` trap
+	/// ([`Kernel::chld_asked`]), as [`Self::taking_in`] for builtins. Not
+	/// imaged: a restored vproc asks again, and the answer only lets its
+	/// trap start.
+	chld_in:   Vec<TakeIn>,
 }
 
 /// One builtin's ask to take in the exits already available
@@ -501,6 +506,67 @@ pub(super) struct TakeIn {
 	/// and once more the parent of each of them that ended since (it takes
 	/// that end in).
 	owed:  Vec<Vpid>,
+}
+
+/// One step of the take-ins `takes` of the askers `asked`
+/// ([`Shell::take_in_exits`]): `ran` had its turn; an asker gone asks no
+/// more; each new asker starts a take-in, owed one turn by every other
+/// vproc with work, but for its own jobs that had no turn yet (`fresh`);
+/// each take-in no vproc owes a turn any more is answered, its asker moved
+/// from `asked` to `answers`. Whether parked vprocs must poll again (a
+/// take-in started, or one was answered).
+fn take_in_step(
+	procs: &[Box<Vproc>],
+	fresh: &[Vpid],
+	ran: Vpid,
+	asked: &mut Vec<Vpid>,
+	takes: &mut Vec<TakeIn>,
+	answers: &mut Vec<Vpid>,
+) -> bool {
+	for t in takes.iter_mut() {
+		t.owed.retain(|&v| v != ran);
+	}
+	asked.retain(|&v| procs.iter().any(|p| p.vpid == v));
+	takes.retain(|t| asked.contains(&t.asker));
+	let mut wake = false;
+	for &asker in asked.iter() {
+		if takes.iter().any(|t| t.asker == asker) {
+			continue;
+		}
+		let seen: Vec<Vpid> = procs
+			.iter()
+			.filter(|p| {
+				p.vpid != asker
+					&& p.has_work()
+					&& !p.stopped
+					&& !(p.parent == Some(asker) && fresh.contains(&p.vpid))
+			})
+			.map(|p| p.vpid)
+			.collect();
+		takes.push(TakeIn { asker, owed: seen.clone(), seen });
+		wake = true;
+	}
+	let mut answered = Vec::new();
+	takes.retain(|t| {
+		let owing = t.owed.iter().any(|&v| {
+			procs
+				.iter()
+				.any(|p| p.vpid == v && p.has_work() && !p.stopped)
+		});
+		if !owing {
+			answered.push(t.asker);
+		}
+		owing
+	});
+	if answered.is_empty() {
+		return wake;
+	}
+	asked.retain(|v| !answered.contains(v));
+	answers.retain(|&v| procs.iter().any(|p| p.vpid == v));
+	// Each asker answered is one still here: its take-in is one of
+	// `asked`, which keeps only those.
+	answers.extend(answered);
+	true
 }
 
 /// The shell's `$SECONDS` clock as `MiscKey::StartNs` keeps it: the start
@@ -813,6 +879,15 @@ pub struct Kernel {
 	/// Vprocs whose ask the scheduler answered: their builtin, run again,
 	/// reports now ([`Kernel::exits_taken`]). Imaged.
 	pub exits_taken:        Vec<Vpid>,
+	/// Vprocs about to start their bash `CHLD` trap that asked first to take
+	/// in the exits already available, as a builtin does
+	/// ([`Kernel::ask_chld`], `Shell::take_in_exits`). Not imaged: a
+	/// restored vproc asks again.
+	pub chld_asked:         Vec<Vpid>,
+	/// Vprocs whose `CHLD` take-in was answered: the trap runs they owe
+	/// start now, and the answer stays until the last of them started. Not
+	/// imaged.
+	pub chld_taken:         Vec<Vpid>,
 	/// Jobs `disown` dropped before the scheduler adopted them: their
 	/// record names no parent (`Shell::adopt`, [`Kernel::disown`]). Empty
 	/// between turns; not imaged.
@@ -1001,6 +1076,8 @@ impl Kernel {
 			pid_owners: Vec::new(),
 			exits_asked: Vec::new(),
 			exits_taken: Vec::new(),
+			chld_asked: Vec::new(),
+			chld_taken: Vec::new(),
 			disowned: Vec::new(),
 			math_opts: None,
 			deferrals: Vec::new(),
@@ -1036,6 +1113,17 @@ impl Kernel {
 	pub fn ask_exits(&mut self, vpid: Vpid) {
 		if !self.exits_asked.contains(&vpid) {
 			self.exits_asked.push(vpid);
+		}
+	}
+
+	/// `vpid` is about to start its bash `CHLD` trap: the scheduler first
+	/// takes in the exits already available ([`Kernel::chld_asked`]), as
+	/// bash's `waitchld` reaps every child that ended before it runs the
+	/// trap, so each of them owes its run ([`owe_chld`] drops one reaped
+	/// while the trap runs).
+	pub fn ask_chld(&mut self, vpid: Vpid) {
+		if !self.chld_asked.contains(&vpid) {
+			self.chld_asked.push(vpid);
 		}
 	}
 
@@ -2494,6 +2582,7 @@ impl Shell {
 			taking_in: Vec::new(),
 			fresh: Vec::new(),
 			ops: 0,
+			chld_in: Vec::new(),
 		})
 	}
 
@@ -2778,7 +2867,11 @@ impl Shell {
 				self.decide_waited_bangs(ran, used);
 			}
 			self.job_events(cx);
-			if !self.k.exits_asked.is_empty() || !self.taking_in.is_empty() {
+			if !self.k.exits_asked.is_empty()
+				|| !self.taking_in.is_empty()
+				|| !self.k.chld_asked.is_empty()
+				|| !self.chld_in.is_empty()
+			{
 				self.take_in_exits(ran);
 			}
 		}
@@ -2934,68 +3027,32 @@ impl Shell {
 	/// no signal trap starts in the asker (`exec::run_slice`): its command
 	/// still runs, with its redirections, and the trap runs once that
 	/// command is over, as bash runs a trap between commands.
+	///
+	/// A vproc about to start its bash `CHLD` trap asks the same way
+	/// ([`Kernel::ask_chld`], answered into [`Kernel::chld_taken`]), in a
+	/// list of its own that no snapshot keeps ([`Self::chld_in`]).
 	fn take_in_exits(&mut self, ran: Vpid) {
-		for t in &mut self.taking_in {
-			t.owed.retain(|&v| v != ran);
-		}
-		let procs = &self.procs;
-		self
-			.k
-			.exits_asked
-			.retain(|&v| procs.iter().any(|p| p.vpid == v));
-		let asking = &self.k.exits_asked;
-		self.taking_in.retain(|t| asking.contains(&t.asker));
-		let mut asked = false;
-		for &asker in &self.k.exits_asked {
-			if self.taking_in.iter().any(|t| t.asker == asker) {
-				continue;
-			}
-			let seen: Vec<Vpid> = self
-				.procs
-				.iter()
-				.filter(|p| {
-					p.vpid != asker
-						&& p.has_work()
-						&& !p.stopped
-						&& !(p.parent == Some(asker) && self.fresh.contains(&p.vpid))
-				})
-				.map(|p| p.vpid)
-				.collect();
-			self
-				.taking_in
-				.push(TakeIn { asker, owed: seen.clone(), seen });
-			asked = true;
-		}
-		if asked {
-			// Parked vprocs poll again: each owed one is runnable.
+		let builtins = take_in_step(
+			&self.procs,
+			&self.fresh,
+			ran,
+			&mut self.k.exits_asked,
+			&mut self.taking_in,
+			&mut self.k.exits_taken,
+		);
+		let chld = take_in_step(
+			&self.procs,
+			&self.fresh,
+			ran,
+			&mut self.k.chld_asked,
+			&mut self.chld_in,
+			&mut self.k.chld_taken,
+		);
+		if builtins || chld {
+			// Parked vprocs poll again: each owed one is runnable, and each
+			// asker answered runs again.
 			self.k.ctl.notify();
 		}
-		let mut answered = Vec::new();
-		let procs = &self.procs;
-		self.taking_in.retain(|t| {
-			let owing = t.owed.iter().any(|&v| {
-				procs
-					.iter()
-					.any(|p| p.vpid == v && p.has_work() && !p.stopped)
-			});
-			if !owing {
-				answered.push(t.asker);
-			}
-			owing
-		});
-		if answered.is_empty() {
-			return;
-		}
-		self.k.exits_asked.retain(|v| !answered.contains(v));
-		self
-			.k
-			.exits_taken
-			.retain(|&v| self.procs.iter().any(|p| p.vpid == v));
-		// Each asker answered is one still here: its take-in is one of
-		// `exits_asked`, which keeps only those.
-		self.k.exits_taken.extend(answered);
-		// The askers are parked: they run again.
-		self.k.ctl.notify();
 	}
 
 	/// Vproc `vpid`, a child of `parent`, ended: a take-in that saw it owes
@@ -3006,7 +3063,7 @@ impl Shell {
 		let Some(parent) = parent else {
 			return;
 		};
-		for t in &mut self.taking_in {
+		for t in self.taking_in.iter_mut().chain(&mut self.chld_in) {
 			t.owed.retain(|&v| v != vpid);
 			if t.seen.contains(&vpid) && parent != t.asker && !t.owed.contains(&parent) {
 				t.owed.push(parent);

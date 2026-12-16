@@ -2565,7 +2565,12 @@ fn a_subshells_notice_names_the_pid_the_shell_shows_for_it() {
 /// input to its end instead), and `kill %1` ends every process at once: bash
 /// reaps them together. That kill is `TERM`, which gets no notice: after
 /// `kill -KILL %1` the point of the notice is a race in bash (its trap run,
-/// `wait`), where obash reaps the job at once.
+/// `wait`), where obash reaps the job at once. "Together" is bash's own
+/// timing: bash on macOS sometimes reaps a stage `kill %1` ended only while
+/// its trap runs, and drops its run (the macOS row of sami-checks run
+/// 49761507979: Homebrew bash 5.3 printed one `chld` for the two-stage row,
+/// two on the retry). bash's side of those rows runs until it prints the
+/// golden, at most 5 times; obash's side runs once and must print it.
 #[test]
 fn bash_runs_the_chld_trap_for_each_process_of_a_pipeline_job() {
 	use stage::{E0, PF, R0};
@@ -2657,10 +2662,28 @@ fn bash_runs_the_chld_trap_for_each_process_of_a_pipeline_job() {
 			wrong.push(format!("{script:?}\n  got:  {got:?}\n  want: {out:?}"));
 		}
 		if let Some(bash) = real_bash_golden() {
-			let theirs = run(bash.as_os_str(), "bash").unwrap_or_else(|out| {
-				panic!("{script:?}: bash still ran after {EVENT_LIMIT:?}: {out:?}")
-			});
-			assert_eq!(masked_stages(&ours), masked_stages(&theirs), "{script:?}");
+			let raced = script.contains("kill -TERM %1");
+			let mut tries = 0;
+			let theirs = loop {
+				tries += 1;
+				let theirs = Run::script(bash.as_os_str(), "bash", &script)
+					.env("F", dir.path().join(format!("{n}.bash.{tries}")))
+					.spawn()
+					.ended_within(EVENT_LIMIT)
+					.unwrap_or_else(|out| {
+						panic!("{script:?}: bash still ran after {EVENT_LIMIT:?}: {out:?}")
+					});
+				let golden = String::from_utf8_lossy(&mask_stage_pids(&mask_pids(&theirs.stdout)))
+					== out.as_str();
+				if !raced || tries == 5 || golden {
+					break theirs;
+				}
+			};
+			assert_eq!(
+				masked_stages(&ours),
+				masked_stages(&theirs),
+				"{script:?} ({tries} runs of bash)"
+			);
 		}
 	}
 	assert!(wrong.is_empty(), "{} of the cases differ:\n{}", wrong.len(), wrong.join("\n"));
