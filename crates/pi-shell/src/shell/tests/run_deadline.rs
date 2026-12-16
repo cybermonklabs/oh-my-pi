@@ -130,19 +130,28 @@ async fn streams_with_a_slow_consumer_past_the_deadline_keep_the_status_and_ever
 /// Past the deadline, a consumer that takes nothing ends the drain after
 /// `DRAIN_STALL`: the run reports the command's status and that the output
 /// it did not take was dropped.
-#[tokio::test(start_paused = true)]
+///
+/// The clock runs here, where the tests above pause it: the command's
+/// output goes through the descriptor's writer thread on macOS (and on
+/// Linux for a pipe whose private description cannot be opened), a thread
+/// the paused clock does not wait for, so the runtime moved its clock to
+/// the deadline while the line was still on its way and the run read as
+/// timed out instead (macOS, platform checks of run 49786447340: `(None,
+/// true, false, false)`; the same failure in 10 of 10 runs on Linux with
+/// that route forced). Its times are therefore the machine's: the command
+/// has `DEADLINE` to run, and the run ends once the drain has stalled,
+/// which a loaded machine reaches late but never early.
+#[tokio::test]
 async fn past_the_deadline_a_consumer_that_takes_nothing_ends_the_drain_after_drain_stall() {
 	let (tx, rx) = flume::bounded::<String>(0);
 	let started = time::Instant::now();
-	// The runtime's clock moves only to timers: with no bound on the drain
-	// this one would be the next, and the test fails instead of waiting.
 	let shell = Shell::new(None);
 	let run = shell.run(
 		ShellRunOptions { command: "echo one".into(), ..Default::default() },
 		Some(tx),
 		deadline(),
 	);
-	let result = time::timeout(Duration::from_secs(60), run)
+	let result = time::timeout(DEADLINE + DRAIN_STALL + Duration::from_secs(60), run)
 		.await
 		.expect("the drain ended past the deadline")
 		.expect("run");
@@ -151,10 +160,7 @@ async fn past_the_deadline_a_consumer_that_takes_nothing_ends_the_drain_after_dr
 		(result.exit_code, result.timed_out, result.cancelled, result.output_dropped),
 		(Some(0), false, false, true)
 	);
-	assert!(
-		ran >= DEADLINE + DRAIN_STALL && ran < DEADLINE + DRAIN_STALL + Duration::from_millis(250),
-		"the run ended after {ran:?}"
-	);
+	assert!(ran >= DEADLINE + DRAIN_STALL, "the run ended after {ran:?}, before the stall");
 	assert!(rx.try_recv().is_err(), "the chunk nobody took is dropped");
 }
 
