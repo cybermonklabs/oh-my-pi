@@ -1547,6 +1547,11 @@ export async function buildSessionOptions(
 		if (matchedAfterMissingRolePattern) {
 			// Extensions may register an earlier configured role candidate.
 			options.modelPattern = parsed.model;
+		} else if (resolved.refusedSwap) {
+			// The selector matched another provider's model that has no credentials yet;
+			// an extension may still supply them, and the post-extension resolution
+			// refuses the swap again if it does not.
+			options.modelPattern = parsed.model;
 		} else if (resolved.error) {
 			if (
 				parsed.provider &&

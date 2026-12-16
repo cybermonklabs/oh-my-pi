@@ -81,7 +81,9 @@ import {
 	resolveConfiguredModelPatterns,
 	resolveModelRoleValue,
 	resolveSessionModelSelector,
+	refusedSwapNote,
 	sessionModelDiscoveryProviders,
+	swapsToUncredentialedProvider,
 } from "./config/model-resolver";
 import { formatModelSelectorValue, parseModelString } from "@oh-my-pi/pi-tui/overlays/model-selector";
 import { loadPromptTemplates as loadPromptTemplatesInternal, type PromptTemplate } from "./config/prompt-templates";
@@ -2193,6 +2195,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// timeout per candidate (observed as a hang in `restoreSessionModel`). The real
 	// key is resolved lazily per request via ModelRegistry.resolver.
 	const hasModelAuth = (candidate: Model): boolean => modelRegistry.hasConfiguredAuth(candidate);
+	const swapCredentials = {
+		model: hasModelAuth,
+		name: (name: string): boolean => modelRegistry.hasConfiguredProviderNameAuth(name),
+	};
 
 	// Load and create secret obfuscator early so resumed session state and prompt warnings
 	// reflect actual loaded secrets, not just the setting toggle. Reassigned when
@@ -3323,10 +3329,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				: allEnabledModels;
 			let usageFallbackTriggered = false;
 			let usageFallbackReason: { from: string; reason: string } | undefined;
+			let refusedSwap: Model | undefined;
 			for (let patternIndex = 0; patternIndex < expandedModelPatterns.length; patternIndex += 1) {
 				const { pattern, retryFallback } = expandedModelPatterns[patternIndex];
 				const primary = parseModelPattern(pattern, resolutionModels, matchPreferences);
 				if (!primary.model || (retryFallback && !hasModelAuth(primary.model))) continue;
+				// `resolutionModels` falls back to every enabled model so a requested model
+				// without a key is still the requested one; another provider's flat id is not.
+				if (swapsToUncredentialedProvider(pattern, primary.model, swapCredentials)) {
+					refusedSwap ??= primary.model;
+					continue;
+				}
 				let hasUsageFallbackCandidate = false;
 				for (
 					let candidateIndex = patternIndex + 1;
@@ -3443,7 +3456,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					const fallbackSelectors: string[] = [];
 					for (const fallbackEntry of expandedModelPatterns.slice(patternIndex + 1)) {
 						const fallback = parseModelPattern(fallbackEntry.pattern, resolutionModels, matchPreferences);
-						if (!fallback.model) continue;
+						if (
+							!fallback.model ||
+							swapsToUncredentialedProvider(fallbackEntry.pattern, fallback.model, swapCredentials)
+						) {
+							continue;
+						}
 						const fallbackSelector = formatModelSelectorValue(
 							formatModelStringWithRouting(fallback.model),
 							fallback.thinkingLevel,
@@ -3494,7 +3512,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// hint `resolveCliModel` gives before the selector was deferred here.
 				const hint =
 					deferredModelPatterns.length === 1 ? providerModelHint(deferredModelPatterns[0], allEnabledModels) : "";
-				modelFallbackMessage = `Model ${requested} not found${hint ? `.${hint}` : ""}`;
+				// Say which model the pattern matched on another provider, so a user who
+				// meant it can name it outright.
+				const refused = refusedSwap ? refusedSwapNote(refusedSwap) : "";
+				modelFallbackMessage = `Model ${requested} not found${refused}${hint ? `.${hint}` : ""}`;
 			}
 		}
 

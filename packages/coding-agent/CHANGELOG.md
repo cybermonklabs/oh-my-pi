@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `--model provider/id`, a role set to one, or a subagent's `model:` naming one, for a provider you can use that lacks the id, now fails as not found and names the other provider's same-named model it matched, instead of starting on that model when its provider has no credentials and answering from a fallback model
+
 ## [18.18.6] - 2026-11-09
 
 ### Added

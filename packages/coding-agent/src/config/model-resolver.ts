@@ -570,7 +570,8 @@ export interface ModelMatchPreferences {
 }
 
 export type ModelLookupRegistry = Pick<ModelRegistry, "getAvailable">;
-type CliModelRegistry = Pick<ModelRegistry, "getAll" | "getAvailable"> & Partial<Pick<ModelRegistry, "hasProvider">>;
+type CliModelRegistry = Pick<ModelRegistry, "getAll" | "getAvailable"> &
+	Partial<Pick<ModelRegistry, "hasProvider" | "hasConfiguredAuth" | "hasConfiguredProviderNameAuth">>;
 type InitialModelRegistry = Pick<ModelRegistry, "getAvailable" | "find" | "hasConcreteAuth">;
 type RestorableModelRegistry = Pick<ModelRegistry, "getAvailable" | "find" | "getApiKey" | "hasConcreteAuth">;
 
@@ -766,6 +767,86 @@ function isProviderLockedCrossMatch(pattern: string, matchedModel: Model<Api>): 
 	// not evaporate on either variance (catalog provider keys are lowercase;
 	// model ids may not be).
 	return getBundledModels(provider as GeneratedProvider).some(m => revisionSpellingKey(m.id) === modelId);
+}
+
+/** The two credential questions a provider swap is judged by. */
+export interface SwapCredentials {
+	/** Whether the matched model can be called: its exact provider, env aliases included. */
+	model: (model: Model<Api>) => boolean;
+	/** Whether the provider a person typed, in any case, has credentials, whatever it lists. */
+	name: (name: string) => boolean;
+}
+
+/**
+ * Whether `model` answers a provider-qualified `selector` from another
+ * provider that has no credentials, while the provider the selector names has
+ * credentials. Such a match is another provider's flat id (Kilo's
+ * `openai/gpt-6.3-astra` for a gateway-backed `openai` that lacks
+ * `gpt-6.3-astra`): starting on it would answer a request for the named
+ * provider from one the user did not name and cannot use, so a caller that
+ * matched against models without credentials too treats the selector as not
+ * found. A flat id on a provider with credentials (`openai/gpt-oss-120b` on a
+ * keyed OpenRouter) is not a swap, nor is a literal id of a provider with no
+ * bundled catalog: a models.yml provider whose id the user wrote is stated
+ * intent (#8800). Providers are the same only by exact id: a models.yml
+ * `OpenRouter` and the bundled `openrouter` are two providers, so the matched
+ * provider is judged by its exact registered id, and only the typed name is
+ * matched in any case for its credentials.
+ */
+export function swapsToUncredentialedProvider(
+	selector: string,
+	model: Model<Api>,
+	credentials: SwapCredentials,
+): boolean {
+	const slashIdx = selector.indexOf("/");
+	if (slashIdx <= 0) return false;
+	const named = selector.slice(0, slashIdx);
+	if (model.provider === named) return false;
+	if (getBundledModels(model.provider.toLowerCase() as GeneratedProvider).length === 0) return false;
+	return !credentials.model(model) && credentials.name(named);
+}
+
+/** The clause a "not found" message adds for a match {@link swapsToUncredentialedProvider} refused. */
+export function refusedSwapNote(model: Model<Api>): string {
+	return ` (${formatModelString(model)} matched, but ${model.provider} has no credentials; add them, then select it by that name)`;
+}
+
+/**
+ * Resolve the first of `patterns` that matches in `models` and that `accept`
+ * (when given) takes; patterns are already expanded, never role names.
+ */
+function resolveExpandedModelPatterns(
+	patterns: readonly string[],
+	models: Model<Api>[],
+	options?: { settings?: Settings; matchPreferences?: ModelMatchPreferences },
+	accept?: (model: Model<Api>, pattern: string) => boolean,
+): ResolvedModelRoleValue {
+	let warning: string | undefined;
+	const matchPreferences = mergeModelMatchPreferences(options?.settings, options?.matchPreferences);
+	// Build the O(n) preference context (model-order map over all available
+	// models) once and reuse it across every fallback pattern instead of
+	// rebuilding it per pattern inside parseModelPattern.
+	const preferenceContext = buildPreferenceContext(models, matchPreferences);
+	for (const [patternIndex, pattern] of patterns.entries()) {
+		const resolved = matchPatternWithContext(pattern, models, preferenceContext);
+		if (resolved.model && (accept === undefined || accept(resolved.model, pattern))) {
+			return {
+				model: resolved.model,
+				matchedPatternIndex: patternIndex,
+				thinkingLevel: resolved.explicitThinkingLevel
+					? resolved.thinkingLevel === AUTO_THINKING
+						? AUTO_THINKING
+						: (resolveThinkingLevelForModel(resolved.model, resolved.thinkingLevel) ?? resolved.thinkingLevel)
+					: resolved.thinkingLevel,
+				explicitThinkingLevel: resolved.explicitThinkingLevel,
+				warning: resolved.warning,
+			};
+		}
+		if (!warning && resolved.warning) {
+			warning = resolved.warning;
+		}
+	}
+	return { model: undefined, thinkingLevel: undefined, explicitThinkingLevel: false, warning };
 }
 
 /**
@@ -1513,33 +1594,7 @@ export function resolveModelRoleValue(
 		return { model: undefined, thinkingLevel: undefined, explicitThinkingLevel: false, warning: undefined };
 	}
 
-	let warning: string | undefined;
-	const matchPreferences = mergeModelMatchPreferences(options?.settings, options?.matchPreferences);
-	// Build the O(n) preference context (model-order map over all available
-	// models) once and reuse it across every fallback pattern instead of
-	// rebuilding it per pattern inside parseModelPattern.
-	const preferenceContext = buildPreferenceContext(availableModels, matchPreferences);
-	for (const [patternIndex, effectivePattern] of effectivePatterns.entries()) {
-		const resolved = matchPatternWithContext(effectivePattern, availableModels, preferenceContext);
-		if (resolved.model) {
-			return {
-				model: resolved.model,
-				matchedPatternIndex: patternIndex,
-				thinkingLevel: resolved.explicitThinkingLevel
-					? resolved.thinkingLevel === AUTO_THINKING
-						? AUTO_THINKING
-						: (resolveThinkingLevelForModel(resolved.model, resolved.thinkingLevel) ?? resolved.thinkingLevel)
-					: resolved.thinkingLevel,
-				explicitThinkingLevel: resolved.explicitThinkingLevel,
-				warning: resolved.warning,
-			};
-		}
-		if (!warning && resolved.warning) {
-			warning = resolved.warning;
-		}
-	}
-
-	return { model: undefined, thinkingLevel: undefined, explicitThinkingLevel: false, warning };
+	return resolveExpandedModelPatterns(effectivePatterns, availableModels, options);
 }
 
 interface ExplicitThinkingSelectorOptions {
@@ -2186,6 +2241,14 @@ export interface ResolveCliModelResult {
 	 * instead of deferring it to a later resolution pass.
 	 */
 	disabledProvider?: string;
+	/**
+	 * The model a provider-qualified selector matched on another provider
+	 * without credentials, refused as a provider swap ({@link swapsToUncredentialedProvider}).
+	 * Set only alongside `error`. A caller that runs before extensions load can
+	 * defer the selector instead of failing, and one that handles credentials
+	 * itself (`omp bench`) can still start from it.
+	 */
+	refusedSwap?: { model: Model<Api>; thinkingLevel: ConfiguredThinkingLevel | undefined };
 }
 
 /** Inputs accepted by {@link resolveCliModel}. */
@@ -2200,12 +2263,16 @@ interface CliModelOptions {
 }
 
 /**
- * Catalog a CLI selector may bind to: the full set plus the preferred
- * (authenticated, or `--models`-scoped) subset.
+ * Catalog a CLI selector may bind to: the full set, the preferred
+ * (authenticated, or `--models`-scoped) subset, the authenticated set
+ * whatever the scope (`usable`, a role's second tier), and the credential
+ * checks a provider swap is judged by ({@link SwapCredentials}).
  */
 interface CliModelScope {
 	all: Model<Api>[];
 	available: Model<Api>[];
+	usable: Model<Api>[];
+	credentials: SwapCredentials;
 }
 
 /**
@@ -2230,17 +2297,49 @@ export function resolveCliModel(options: CliModelOptions): ResolveCliModelResult
 	}
 
 	const scoped = { ...options, cliModel };
+	const usable = modelRegistry.getAvailable();
 	const scope: CliModelScope = {
 		all: modelRegistry.getAll(),
-		available: preferredModels ?? modelRegistry.getAvailable(),
+		available: preferredModels ?? usable,
+		usable,
+		credentials: {
+			model: model =>
+				modelRegistry.hasConfiguredAuth?.(model) ?? usable.some(candidate => candidate.provider === model.provider),
+			name: name =>
+				modelRegistry.hasConfiguredProviderNameAuth?.(name) ??
+				usable.some(candidate => candidate.provider.toLowerCase() === name.toLowerCase()),
+		},
 	};
+	// A provider-qualified selector that resolved onto another provider's flat id
+	// without credentials (any path: exact, fuzzy, a provider whose roster is
+	// empty) is refused, as a role's catalog tier is. `--provider` names the
+	// provider outright, so it is never a swap.
+	const refuseSwap = (result: ResolveCliModelResult): ResolveCliModelResult =>
+		!result.model ||
+		cliProvider ||
+		result.configuredPatterns ||
+		!swapsToUncredentialedProvider(cliModel.trim(), result.model, scope.credentials)
+			? result
+			: {
+					model: undefined,
+					selector: undefined,
+					thinkingLevel: undefined,
+					warning: result.warning,
+					error: `Model "${cliModel.trim()}" not found${refusedSwapNote(result.model)}. Run "omp models" to see available models.`,
+					refusedSwap: { model: result.model, thinkingLevel: result.thinkingLevel },
+				};
 	const disabled = disabledProviderIds(settings);
-	if (disabled.size === 0) return resolveCliModelInScope(scoped, scope);
+	if (disabled.size === 0) return refuseSwap(resolveCliModelInScope(scoped, scope));
 
-	const enabled = resolveCliModelInScope(scoped, {
-		all: scope.all.filter(model => !disabled.has(model.provider)),
-		available: scope.available.filter(model => !disabled.has(model.provider)),
-	});
+	const usableEnabled = scope.usable.filter(model => !disabled.has(model.provider));
+	const enabled = refuseSwap(
+		resolveCliModelInScope(scoped, {
+			all: scope.all.filter(model => !disabled.has(model.provider)),
+			available: preferredModels ? preferredModels.filter(model => !disabled.has(model.provider)) : usableEnabled,
+			usable: usableEnabled,
+			credentials: scope.credentials,
+		}),
+	);
 	if (enabled.model) return enabled;
 
 	// Nothing enabled matched. An explicit `--provider` names its target
@@ -2248,7 +2347,7 @@ export function resolveCliModel(options: CliModelOptions): ResolveCliModelResult
 	// aiming at, so the refusal names the provider instead of reading as a typo.
 	const blocked = cliProvider
 		? scope.all.find(model => model.provider.toLowerCase() === cliProvider.toLowerCase())?.provider
-		: resolveCliModelInScope(scoped, scope).model?.provider;
+		: refuseSwap(resolveCliModelInScope(scoped, scope)).model?.provider;
 	if (blocked === undefined || !disabled.has(blocked)) return enabled;
 	return {
 		model: undefined,
@@ -2349,16 +2448,27 @@ function resolveCliModelInScope(
 			);
 			const configuredRole = getModelRoleAlias(roleAlias, settings);
 			configuredPatterns = resolveConfiguredModelPatterns([roleSelector], settings);
-			const availableResolved = resolveModelRoleValue(roleSelector, availableModels, {
-				settings,
-				matchPreferences: preferences,
-			});
-			const resolved = availableResolved.model
-				? availableResolved
-				: resolveModelRoleValue(roleSelector, allModels, {
-						settings,
-						matchPreferences: preferences,
-					});
+			const matchOptions = { settings, matchPreferences: preferences };
+			// Prefer the session's `--models` scope, then the models with credentials,
+			// then the whole catalog. In the catalog a pattern must not land on another
+			// provider's flat id (`swapsToUncredentialedProvider`); a later pattern still may.
+			let resolved = resolveModelRoleValue(roleSelector, availableModels, matchOptions);
+			if (!resolved.model && scope.usable !== availableModels) {
+				resolved = resolveModelRoleValue(roleSelector, scope.usable, matchOptions);
+			}
+			let refusedSwap: Model<Api> | undefined;
+			if (!resolved.model) {
+				resolved = resolveExpandedModelPatterns(
+					configuredPatterns ?? [],
+					allModels,
+					matchOptions,
+					(model, pattern) => {
+						if (!swapsToUncredentialedProvider(pattern, model, scope.credentials)) return true;
+						refusedSwap ??= model;
+						return false;
+					},
+				);
+			}
 			if (resolved.model) {
 				return {
 					model: resolved.model,
@@ -2379,7 +2489,7 @@ function resolveCliModelInScope(
 					selector: undefined,
 					thinkingLevel: undefined,
 					warning: resolved.warning,
-					error: `Model "${trimmedModel}" not found. Run "omp models" to see available models.`,
+					error: `Model "${trimmedModel}" not found${refusedSwap ? refusedSwapNote(refusedSwap) : ""}. Run "omp models" to see available models.`,
 				};
 			}
 		}
