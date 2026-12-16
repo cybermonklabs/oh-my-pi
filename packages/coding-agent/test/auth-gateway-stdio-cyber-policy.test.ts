@@ -1,5 +1,5 @@
 /**
- * `omp auth-gateway stdio`: each routed request is one operation (`refusal-scope.ts`). After OpenAI refuses the
+ * `omp auth-gateway stdio`: each routed request walks its candidates on its own (`refusal-walk.ts`). After OpenAI refuses the
  * request with `cyber_policy`, its walk sends it to no other OpenAI model and goes on to a model of another family
  * if the chain has one, else it ends with the refusal; an ordinary rejection walks on as before, and the next
  * request reaches the model it names. Only the upstream is a fixture (a local server); synthetic refusals only.

@@ -243,8 +243,8 @@ describe("a classifier refusal is retried on the model that refused it before th
 	});
 
 	// An OpenAI `cyber_policy` refusal is never sent again to an OpenAI route, but the turn still walks the chain to
-	// a non-OpenAI model, which answers. (This harness streams past the process guard, so it shows the chain walk;
-	// the OpenAI-route skip is covered in refusal-scope.test.ts and agent-session-cyber-policy-refusal.test.ts.)
+	// a non-OpenAI model, which answers. (The turn walk's OpenAI-route skip is covered in refusal-walk.test.ts and
+	// agent-session-cyber-policy-refusal.test.ts.)
 	it("walks an OpenAI cyber_policy refusal to the Anthropic chain model, which answers", async () => {
 		const result = await run({
 			startModel: firstFallback,

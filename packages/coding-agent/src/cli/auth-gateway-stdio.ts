@@ -12,12 +12,13 @@
  */
 import type { Api, AuthStorage, Model } from "@oh-my-pi/pi-ai";
 import { createAuthGatewayRouter, serveAuthGatewayStdio } from "@oh-my-pi/pi-ai/auth-gateway";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getProjectDir, isRecord, logger, postmortem, VERSION } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../config/model-registry";
 import { formatModelStringWithRouting, normalizeModelPatternList, resolveCliModel } from "../config/model-resolver";
 import { Settings } from "../config/settings";
 import { claimRpcInput } from "../modes/rpc/rpc-input";
-import { newRefusalScope, refusalFilteredCandidates, runInRefusalScope } from "../session/refusal-scope";
+import { RefusalWalk } from "../session/refusal-walk";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
 import { expandOnlineTinyModelFallbacks } from "../tiny/online-candidates";
 
@@ -55,9 +56,8 @@ export function selectorCandidates(
 /**
  * The stdio gateway's routes: a request whose body names a `model` selector tries each of its
  * {@link selectorCandidates} in turn, moving on when an attempt answers with an error status; any other request
- * goes to the routes as it is. Each such request is one operation (`refusal-scope.ts`): after OpenAI refuses it
- * with `cyber_policy`, its walk sends it to no other OpenAI or unknown-family model, and the next request starts
- * fresh.
+ * goes to the routes as it is. After OpenAI refuses the request with `cyber_policy`, its walk sends it to no other
+ * OpenAI or unknown-family model (`refusal-walk.ts`); each request walks on its own.
  */
 export function createSelectorRouter(
 	storage: AuthStorage,
@@ -87,32 +87,30 @@ export function createSelectorRouter(
 			{ error: { message: `No available model matches "${selector}"`, type: "invalid_request_error" } },
 			{ status: 404 },
 		);
-		// The request's whole walk is one operation with a fresh scope: the model-call guard arms it when OpenAI
-		// refuses an attempt, and the shared filter then drops the later OpenAI and unknown-family candidates.
-		const scope = newRefusalScope();
-		return runInRefusalScope(async () => {
-			for (const model of refusalFilteredCandidates(candidates, candidate => candidate, scope)) {
-				const key = formatModelStringWithRouting(model);
-				routed.set(key, model);
-				const attempt = new Request(req.url, {
-					method: req.method,
-					headers: req.headers,
-					body: JSON.stringify({ ...body, model: key }),
-				});
-				const refusedBefore = scope.openAiFamilyRefused;
-				response = await router.route(attempt, STDIO_PEER);
-				// This attempt was OpenAI's refusal (the gateway answers it with a 400): the walk goes on to a model
-				// of another family, and ends with the refusal when none is left.
-				if (!refusedBefore && scope.openAiFamilyRefused) {
-					logger.warn("auth-gateway stdio attempt refused", { selector, model: key, status: response.status });
-					continue;
-				}
-				// 400 is the request's own fault and 499 its caller's: another model would fare no better.
-				if (response.status <= 400 || response.status === 499) return response;
-				logger.warn("auth-gateway stdio attempt failed", { selector, model: key, status: response.status });
+		const walk = new RefusalWalk();
+		for (const model of walk.candidates(candidates, candidate => candidate)) {
+			const key = formatModelStringWithRouting(model);
+			routed.set(key, model);
+			const attempt = new Request(req.url, {
+				method: req.method,
+				headers: req.headers,
+				body: JSON.stringify({ ...body, model: key }),
+			});
+			response = await router.route(attempt, STDIO_PEER);
+			// OpenAI's refusal, which the gateway answers with a 400 naming `cyber_policy`, ends this attempt: the
+			// walk goes on to a model of another family, and ends with the refusal when none is left.
+			if (
+				response.status >= 400 &&
+				walk.note(model, { code: AIError.responseErrorCode(await response.clone().text()) })
+			) {
+				logger.warn("auth-gateway stdio attempt refused", { selector, model: key, status: response.status });
+				continue;
 			}
-			return response;
-		}, scope);
+			// 400 is the request's own fault and 499 its caller's: another model would fare no better.
+			if (response.status <= 400 || response.status === 499) return response;
+			logger.warn("auth-gateway stdio attempt failed", { selector, model: key, status: response.status });
+		}
+		return response;
 	};
 	return { route, close: () => router.close() };
 }

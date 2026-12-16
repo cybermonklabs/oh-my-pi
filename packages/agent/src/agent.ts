@@ -45,7 +45,6 @@ import {
 	agentLoop,
 	agentLoopContinue,
 	createSyntheticToolResultMessage,
-	eventTurnContext,
 	normalizeMessagesForProvider,
 	normalizeTools,
 	resolveOwnedDialectFromEnv,
@@ -1096,25 +1095,6 @@ export class Agent {
 	 * process's model-call guards registered for it see those calls. The owning session sets it.
 	 */
 	modelCallScope: object | undefined;
-
-	/**
-	 * Wraps each run this agent makes (`prompt`, `continue`): its model sends, its tool execution and its
-	 * queued-message hooks all run inside `runScope(fn)`, so an async context the owner sets there (a turn's
-	 * refusal scope, say) covers the whole run, also when the run starts inside another context. Unset, a run
-	 * runs in its caller's context.
-	 */
-	runScope: (<T>(fn: () => T) => T) | undefined;
-
-	/**
-	 * Wraps everything a turn of this agent's runs does ({@link AgentLoopConfig.turnScope}): each model send, each
-	 * tool execution and every loop callback, read when each starts, and each event, delivered in the run's context
-	 * with only the turn's scope the loop read when it emitted the event (`turn_end` in the turn that ended, though
-	 * the owner's turn-end hook has moved on by then; `agent_end` in the context current when the run ended; a tool's
-	 * update in the turn that started the tool), never inside the tool's execution or a span it was pushed from. An
-	 * owner that keeps one async context per turn gives each turn's work that turn's, also when several turns run in
-	 * one run. Unset, they run in the run's context.
-	 */
-	turnScope: (<T>(fn: () => T) => T) | undefined;
 
 	/**
 	 * Static metadata forwarded to every API request when no resolver is installed
@@ -3111,16 +3091,11 @@ export class Agent {
 		}
 	}
 
-	/**
-	 * Run `fn` with {@link logContext} on every record it logs, in this agent's {@link modelCallScope}, inside
-	 * {@link runScope}.
-	 */
+	/** Run `fn` with {@link logContext} on every record it logs, in this agent's {@link modelCallScope}. */
 	#inLogContext<T>(fn: () => T): T {
-		const run = () =>
-			runInModelCallScope(this.modelCallScope, () =>
-				this.logContext ? logger.withContext(this.logContext, fn) : fn(),
-			);
-		return this.runScope ? this.runScope(run) : run();
+		return runInModelCallScope(this.modelCallScope, () =>
+			this.logContext ? logger.withContext(this.logContext, fn) : fn(),
+		);
 	}
 
 	/**
@@ -3522,8 +3497,6 @@ export class Agent {
 			// tool calls is attributable to it and to no other agent sharing the
 			// process (see `runInToolCall`).
 			owner: this,
-			// Every callback above runs in the owner's turn context, read when it starts (`agent-loop.ts bindTurnScope`).
-			turnScope: this.turnScope ? fn => (this.turnScope ? this.turnScope(fn) : fn()) : undefined,
 		};
 
 		let partial: AgentMessage | null = null;
@@ -3537,8 +3510,6 @@ export class Agent {
 				: agentLoopContinue(context, config, loopSignal, this.streamFn);
 
 			for await (let event of stream) {
-				// Read before the event is replaced below: the turn context the loop emitted it in.
-				const emittedIn = eventTurnContext(event);
 				if (this.#abortController !== loopAbortController) return;
 				// Withdrawn input the loop already holds for this run never reaches the transcript.
 				if (event.type === "message_start" || event.type === "message_end") {
@@ -3603,7 +3574,7 @@ export class Agent {
 				}
 
 				// Emit to listeners
-				this.#emit(event, emittedIn);
+				this.#emit(event);
 			}
 
 			// Handle any remaining partial message
@@ -3776,21 +3747,7 @@ export class Agent {
 		}
 	}
 
-	/**
-	 * Delivers `e` to the listeners. An event the loop emitted is delivered in the context the loop recorded for it
-	 * (`agent-loop.ts eventTurnContext`: the run's base context with the turn's scope it read then), whatever turn the
-	 * owner is in by now and never inside a tool's execution: a listener that calls a model is part of the turn that
-	 * emitted the event (its `turn_end` included, after which the owner has already moved on), and a tool's update
-	 * after the run is part of the tool's turn. Any other event (this agent's own error path,
-	 * one an outside caller emits) is delivered in the owner's current turn context ({@link turnScope}).
-	 */
-	#emit(e: AgentEvent, emittedIn = eventTurnContext(e)) {
-		const deliverIn = emittedIn ?? this.turnScope;
-		if (deliverIn) deliverIn(() => this.#deliver(e));
-		else this.#deliver(e);
-	}
-
-	#deliver(e: AgentEvent) {
+	#emit(e: AgentEvent) {
 		for (const listener of this.#listeners) {
 			try {
 				const result = listener(e) as unknown;

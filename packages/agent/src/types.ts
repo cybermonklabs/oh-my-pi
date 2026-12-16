@@ -961,21 +961,6 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 		signal?: AbortSignal,
 	) => Promise<AfterToolCallResult | undefined> | AfterToolCallResult | undefined;
 	/**
-	 * Wraps everything a turn runs: each model send of the loop, each tool execution, the speculative tool work the
-	 * turn's response requests (with the host's callbacks for it), and every callback of this config, whatever its
-	 * name (the loop reads the config through {@link bindTurnScope}'s view, which never changes the config itself and
-	 * keeps each function's own properties, a dispatch hold's `isClosed` included). Each runs inside `turnScope(fn)`,
-	 * which the owner reads when it starts, called with the config as its receiver. Each event the loop emits,
-	 * `agent_start` included, carries the context it is delivered in ({@link eventTurnContext}): the run's base
-	 * context (the one the loop was entered in) with only `turnScope` applied inside it, read when the event was
-	 * emitted (for a tool's update, when the tool started, whoever sends it), never the chat or tool span or the
-	 * tool execution it was pushed from; so a consumer delivers it in its turn even after the owner moved on. A host
-	 * that keeps one async context per turn (a turn's refusal scope, say) so gives each
-	 * turn's work that turn's context, also when several turns run in one run, and work a send, a tool or a hook
-	 * leaves pending stays in the context it started in.
-	 */
-	turnScope?: <T>(fn: () => T) => T;
-	/**
 	 * Opt-in OpenTelemetry instrumentation. Passing `{}` enables the loop's
 	 * GenAI-semantic-convention spans (`invoke_agent`, `chat`, `execute_tool`)
 	 * using the global tracer provider. Leaving this field undefined disables

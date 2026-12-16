@@ -451,13 +451,7 @@ import { promptCacheEntryLapsed } from "./prompt-cache-entry";
 import { COST_GATE_NOTICE_SOURCE, CostCapError, type CostCapRefusal, CostGate, type CostGateApi } from "./cost-gate";
 import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "./credential-disabled-notice";
 import { installModelCooldownGuard } from "./model-cooldown-guard";
-import {
-	activeRefusalScope,
-	newRefusalScope,
-	type RefusalScope,
-	runInRefusalScope,
-	runOutsideRefusalScope,
-} from "./refusal-scope";
+import { RefusalWalk } from "./refusal-walk";
 import {
 	keylessServing,
 	ModelCooldownError,
@@ -1459,16 +1453,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** False for a subagent, whose gate belongs to its session tree's root. */
 	readonly #ownsCostGate: boolean;
 	#costCapRefusal: CostCapRefusal | undefined;
-	readonly #modelCallScope: object = {};
 	/**
-	 * The refusal scope of the agent turn's current operation: one response with its walk, across the runs the walk
-	 * starts, and the tools that response calls. Each turn is an entry point with its own object: the field is
-	 * replaced, never reset in place, when a turn's answered response and its tools are done, when the run ends with
-	 * no continuation, and when a new prompt starts. A send or a tool reads it when it starts (`agent.turnScope`), so
-	 * a request an earlier turn left pending arms that turn's object when it settles, never this one
-	 * (`refusal-scope.ts`).
+	 * This session's model-call scope token: the agent's runs, its advisors' runs and the session's own work enter
+	 * it, so the process's model-cooldown guard keys their calls on this session (`model-cooldown-guard.ts`).
 	 */
-	#turnRefusalScope: RefusalScope = newRefusalScope();
+	readonly #modelCallScope: object = {};
 	/** The session's model router: the agent's route hook asks it once per run (`model-router.ts`). */
 	readonly #router: ModelRouter;
 	/**
@@ -2274,7 +2263,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#recovery.resetForNewPrompt();
 		this.#maintenance.resetForNewPrompt();
 		this.#yieldTerminationPending = false;
-		this.#turnRefusalScope = newRefusalScope();
 	}
 
 	#acquirePowerAssertion(): void {
@@ -3497,12 +3485,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#ownsCostGate = config.costGate === undefined;
 		this.#costGate = config.costGate ?? this.#createCostGate();
 		this.agent.modelCallScope = this.#modelCallScope;
-		// One turn is one operation (`refusal-scope.ts`). A run opens the current turn's scope at its entry, so a run
-		// started inside another operation (a turn a compaction lets go on) never inherits it; each model send and
-		// each tool execution then opens the turn's scope current when it starts, so a later turn of the same run gets
-		// its own object and work an earlier turn left pending stays in that turn's.
-		this.agent.runScope = fn => runInRefusalScope(fn, this.#turnRefusalScope);
-		this.agent.turnScope = fn => runInRefusalScope(fn, this.#turnRefusalScope);
 		this.#skillDescriptions = config.skillDescriptions ?? new SkillDescriptionCatalog();
 		this.memoryEnabled = config.memoryEnabled ?? true;
 		this.#modelRegistry = config.modelRegistry;
@@ -3724,7 +3706,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			hasUsageFallbackConfirmer: () => this.#usageFallbackConfirmer !== undefined,
 			requestedModel: () => this.#requestedModel,
 			modelRouter: () => this.#router,
-			turnRefusalScope: () => this.#turnRefusalScope,
 			isDisposed: () => this.#isDisposed,
 			isStreaming: () => this.isStreaming,
 			isCompacting: () => this.isCompacting,
@@ -3875,8 +3856,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			const disposed = this.#disposeAbortController.signal;
 			const lifetime = options?.signal ? AbortSignal.any([options.signal, disposed]) : disposed;
-			// A side request opens no refusal scope: it is a step of the operation that makes it (a compaction
-			// command's handoff, `/btw`, a branch summary, each an entry point of its own), whose scope it reads.
 			return sideStreamFn(model, context, {
 				...options,
 				// The main loop's thinking budgets and Kimi Code API format, read per request as the session's primary
@@ -3921,9 +3900,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.setProviderResponseInterceptor(this.#onResponse);
 		this.agent.setRawSseEventInterceptor(this.#onSseEvent);
 		this.agent.setOnTurnEnd(async (messages, signal, context) => {
-			// An answered response and the tools it called are done: the turn's operation ends, and the next turn
-			// starts a new one. The hook runs before the next model request, so the next send opens the new object.
-			this.#turnRefusalScope = newRefusalScope();
 			if (signal?.aborted) return;
 			const rewindReport = this.#extractRewindReport(messages);
 			if (rewindReport) {
@@ -4460,9 +4436,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			modelRegistry: this.#modelRegistry,
 			extensionRunner: this.#extensionRunner,
 			sideStreamFn: this.#sideStreamFn,
-			chooseSideRoute: (models, signal, tried) => this.#chooseSideRoute(models, signal, tried),
-			sideRouteServes: async (models, signal, tried) =>
-				(await this.#router.choose({ ...this.#sideRouteRequest(models, tried), signal })).kind === "model",
+			chooseSideRoute: (models, signal, tried, walk) => this.#chooseSideRoute(models, signal, tried, walk),
+			sideRouteServes: async (models, signal, tried, walk) =>
+				(await this.#router.choose({ ...this.#sideRouteRequest(models, tried, walk), signal })).kind === "model",
 			// Every model a run of this session may be served by: the chain-wide compaction reads it.
 			routeReaders: () => {
 				const requested = this.#requestedModel ?? this.model;
@@ -5453,9 +5429,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		models: readonly Model[],
 		signal?: AbortSignal,
 		tried: ReadonlySet<string> = new Set(),
+		walk: RefusalWalk = new RefusalWalk(),
 	): Promise<Model | undefined> {
 		for (;;) {
-			const answer = await this.#router.choose({ ...this.#sideRouteRequest(models, tried), signal });
+			const answer = await this.#router.choose({ ...this.#sideRouteRequest(models, tried, walk), signal });
 			switch (answer.kind) {
 				case "model":
 					return answer.candidate.model;
@@ -5474,15 +5451,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * What the router is asked for a side request meant for `models`: the candidates of each model's run request
 	 * (`TurnRecovery.routeRequest`) after those of the models before it, a route once, each candidate judged by
-	 * the request of the model that listed it; a route of `tried` is passed over.
+	 * the request of the model that listed it; a route of `tried` is passed over, and so is a route the side
+	 * request's own walk skips after OpenAI refused it (`walk`, `refusal-walk.ts`).
 	 */
 	#sideRouteRequest(
 		models: readonly Model[],
 		tried: ReadonlySet<string>,
+		walk: RefusalWalk = new RefusalWalk(),
 	): Omit<RouteRequest<RouteCandidate>, "signal"> {
-		// The refusal of the operation running where the side request chooses (a compaction command's), not the turn's.
-		const refusal = activeRefusalScope();
-		const requests = models.map(model => this.#recovery.routeRequest(model, undefined, refusal));
+		const requests = models.map(model => this.#recovery.routeRequest(model, undefined, walk));
 		const listedBy = new Map<RouteCandidate, (typeof requests)[number]>();
 		const routes = new Set<string>();
 		for (const request of requests) {
@@ -7030,7 +7007,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			for (const block of event.message.content) {
 				if (block.type === "toolCall") this.#runToolCallIds.add(block.id);
 			}
-			// The turn's operation ends after its tools run, at the turn's end (`setOnTurnEnd` above).
 			this.#cacheWarmer?.onResponse(event.message);
 			const deferred = this.#deferredTitle;
 			if (deferred && !deferred.replied) {
@@ -7886,9 +7862,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): void {
 		const delayMs = options?.delayMs ?? 0;
 		const signal = this.#postPromptTasksAbortController.signal;
-		// A scheduled task is detached from the operation that scheduled it (a compaction command's continuation, an
-		// auto-continue, a queued drain): it starts with no refusal scope (`refusal-scope.ts`).
-		const scheduled = runOutsideRefusalScope(async () => {
+		const scheduled = (async () => {
 			if (delayMs > 0) {
 				try {
 					await scheduler.wait(delayMs, { signal });
@@ -7906,7 +7880,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return;
 			}
 			await task(signal);
-		});
+		})();
 		this.#trackPostPromptTask(scheduled);
 	}
 
@@ -8836,8 +8810,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#settleStoppedAgentEnd(stopState: AgentRunStopState, end: DeferredAgentEnd, route: StopRoute): Promise<void> {
-		// The run ends with no continuation of its response: the turn's operation ends with it.
-		if (end.generation === this.#promptGeneration) this.#turnRefusalScope = newRefusalScope();
 		// Abort excludes stop hooks. Publish before the prompt unwinds so its flush
 		// can mark this end non-terminal when queued input will resume the run.
 		if (this.#abortInProgress) return this.#runStoppedAgentEnd(stopState, end, route);
@@ -18606,8 +18578,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async handoff(customInstructions?: string, options?: SessionHandoffOptions): Promise<HandoffResult | undefined> {
 		return this.#inLogContext(async () => {
 			await this.applyPendingPrompt("stored prompt handoff");
-			// A handoff is an operation of its own (`refusal-scope.ts`); its side request reads this scope.
-			return runInRefusalScope(() => this.#maintenance.handoff(customInstructions, options));
+			return this.#maintenance.handoff(customInstructions, options);
 		});
 	}
 
@@ -19457,8 +19428,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult> {
 		// Public and called directly (`/btw`, `/omfg`, an extension's context): its model calls are this
 		// session's, in its model-call scope, so the process's guards key them on this session.
-		// A `/btw` turn is an operation of its own (`refusal-scope.ts`); its side request reads this scope.
-		return this.#inLogContext(() => runInRefusalScope(() => this.#runEphemeralTurn(args)));
+		return this.#inLogContext(() => this.#runEphemeralTurn(args));
 	}
 
 	async #runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult> {
@@ -20976,8 +20946,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<NavigateTreeResult> {
 		// Public and called by hosts directly (ACP, RPC, an extension's context): its branch summary is this
 		// session's model call, in its model-call scope, so the process's guards key it on this session.
-		// A branch summary is an operation of its own (`refusal-scope.ts`); its side request reads this scope.
-		return this.#inLogContext(() => runInRefusalScope(() => this.#navigateTreeInScope(targetId, options)));
+		return this.#inLogContext(() => this.#navigateTreeInScope(targetId, options));
 	}
 
 	async #navigateTreeInScope(

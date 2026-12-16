@@ -120,13 +120,7 @@ import {
 	type RouteFailure,
 	type RouteRequest,
 } from "./model-router";
-import {
-	newRefusalScope,
-	type RefusalScope,
-	refusalFilteredCandidates,
-	runInRefusalScope,
-	skipsForRefusal,
-} from "./refusal-scope";
+import { RefusalWalk } from "./refusal-walk";
 import { getOpenAiRemoteCompactionPayload } from "./session-context";
 import { formatSessionDumpText } from "./session-dump-format";
 import type { CompactionEntry, SessionEntry } from "./session-entries";
@@ -369,11 +363,11 @@ interface ActiveAdvisor {
 	 */
 	heldRoutes: Set<string>;
 	/**
-	 * The refusal state of the advisor's current batch (`refusal-scope.ts`): after OpenAI refuses the batch with
-	 * `cyber_policy`, its route hook skips the batch's remaining OpenAI and unknown-family routes. Replaced when
-	 * the batch is served or dropped (`#resetRecoveryBudgets`).
+	 * The current batch's request walk (`refusal-walk.ts`): after OpenAI refuses the batch with `cyber_policy`, its
+	 * route hook skips the batch's remaining OpenAI and unknown-family routes. Replaced when the batch is served or
+	 * dropped (`#resetRecoveryBudgets`).
 	 */
-	refusalScope: RefusalScope;
+	refusalWalk: RefusalWalk;
 	/** Why the hook passed over the routes before the one it chose: the route change's reason. */
 	routePassReason: string | undefined;
 	/** The effort the route a hook switched away from ran at: the route change names it (`from`). */
@@ -1557,10 +1551,6 @@ export class SessionAdvisors {
 			advisorAgent.setDisableReasoning(shouldDisableReasoning(advisorThinkingLevel));
 			// An advisor's runs are this tree's model calls: in its scope, as the primary agent's are.
 			advisorAgent.modelCallScope = this.#host.agent.modelCallScope;
-			// A batch is a refusal operation of its own (`refusal-scope.ts`): the advisor's whole run, its sends and its
-			// tools, runs in the batch's scope. The drain starts inside the primary's turn-end hook, so without this the
-			// advisor's tools would read, and arm, the primary turn's scope.
-			advisorAgent.runScope = fn => runInRefusalScope(fn, advisorRef.refusalScope);
 			advisorAgent.setModelResolver(model => this.#host.modelRegistry.fitContextWindow(model, this.#host.settings));
 			let advisorLoopGuardStopped = false;
 			// The advisor's own loop needs the same repeated-tool-call bound the
@@ -1745,7 +1735,7 @@ export class SessionAdvisors {
 				requested: { model: advisorModel, thinkingLevel: advisorThinkingLevel, autoThinking: advisorAutoThinking },
 				refusedRoutes: new Set(),
 				heldRoutes: new Set(),
-				refusalScope: newRefusalScope(),
+				refusalWalk: new RefusalWalk(),
 				routePassReason: undefined,
 				routeFromLevel: undefined,
 				batchTokens: undefined,
@@ -2147,9 +2137,7 @@ export class SessionAdvisors {
 	 */
 	#advisorExcludes(advisor: ActiveAdvisor, model: Model): boolean {
 		const route = formatModelStringWithRouting(model);
-		// The batch's own scope, not `activeRefusalScope()`: this runs both inside the batch (its route hook) and
-		// before it (pre-selection), where the active scope is the main turn's or none.
-		if (skipsForRefusal(model, advisor.refusalScope)) return true;
+		if (advisor.refusalWalk.skips(model)) return true;
 		return advisor.refusedRoutes.has(route) || advisor.heldRoutes.has(route);
 	}
 
@@ -2409,8 +2397,10 @@ export class SessionAdvisors {
 			assistantFailure?.errorRetryAfterMs,
 		);
 		// A `cyber_policy` refusal judges the batch, not the account or the route: it marks no usage limit and cools no
-		// route, so nothing outlives its batch (`refusal-scope.ts` skips the batch's OpenAI routes).
+		// route, so nothing outlives the batch; the batch's own walk skips its OpenAI routes (`refusal-walk.ts`).
 		const cyberPolicyRefusal = AIError.isCyberPolicyRefusal(assistantFailure) || AIError.isCyberPolicyRefusal(error);
+		if (cyberPolicyRefusal)
+			advisor.refusalWalk.note(currentModel, AIError.isCyberPolicyRefusal(error) ? error : assistantFailure);
 		const usageLimit =
 			!cyberPolicyRefusal &&
 			(AIError.is(errorId, AIError.Flag.UsageLimit) ||
@@ -2539,8 +2529,8 @@ export class SessionAdvisors {
 		advisor.providerWaitRetries = 0;
 		advisor.credentialSwitches = undefined;
 		advisor.heldRoutes.clear();
-		// A served or dropped batch ends its operation; the next batch starts a fresh refusal state.
-		advisor.refusalScope = newRefusalScope();
+		// A served or dropped batch ends its request; the next batch walks with nothing skipped.
+		advisor.refusalWalk = new RefusalWalk();
 	}
 
 	/**
@@ -2782,11 +2772,10 @@ export class SessionAdvisors {
 			reason: "context_limit",
 			phase: "pre_turn",
 		});
-		// The candidate walk is one operation of its own (it runs before the advisor's prompt, outside the advisor
-		// stream's scope): after OpenAI refuses the advisor history with `cyber_policy`, no other OpenAI or
-		// unknown-family candidate gets it (`refusal-scope.ts`).
-		const refusalScope = newRefusalScope();
-		for (const candidate of refusalFilteredCandidates(candidates, model => model, refusalScope)) {
+		// After OpenAI refuses the advisor history with `cyber_policy`, this compaction's walk skips its other OpenAI
+		// and unknown-family candidates (`refusal-walk.ts`).
+		const walk = new RefusalWalk();
+		for (const candidate of walk.candidates(candidates, model => model)) {
 			const apiKey = await this.#host.modelRegistry.getApiKey(candidate, advisorProviderSessionId, { signal });
 			if (!apiKey) continue;
 			if (
@@ -2813,40 +2802,37 @@ export class SessionAdvisors {
 				? buildSessionMetadata(advisorProviderSessionId, candidate.provider, this.#host.modelRegistry.authStorage)
 				: undefined;
 			try {
-				compactResult = await runInRefusalScope(
-					() =>
-						compact(
-							candidatePreparation,
-							candidate,
-							this.#host.modelRegistry.resolver(candidate, advisorProviderSessionId),
-							undefined,
-							signal,
-							{
-								thinkingLevel: advisorCompactionThinkingLevel,
-								convertToLlm: messages => this.#host.convertToLlmForSideRequest(messages),
-								isUserAuthored: isUserAuthoredMessage,
-								telemetry,
-								tools: agent.state.tools,
-								// The advisor's own live prompt, so a provider-native compaction
-								// re-issues the advisor's request shape and reads its cached prefix.
-								remoteSystemPrompt: agent.state.systemPrompt,
-								sessionId: advisorProviderSessionId,
-								promptCacheKey: advisorProviderSessionId,
-								metadata: advisorMetadata,
-								providerSessionState: this.#host.providerSessionState,
-								preferWebsockets: this.#host.preferWebsockets(candidate),
-								codexAccessPrograms: cfgProvidersOpenaiCodexDaybreak.get(this.#host.settings),
-								codexCompaction,
-								// The advisor's loop holds its own turns at `/pause`, but this
-								// one-shot bypasses it: hold every request the pass sends.
-								beforeDispatch: agentPauseGate.dispatchHold(signal),
-							},
-						),
-					refusalScope,
+				compactResult = await compact(
+					candidatePreparation,
+					candidate,
+					this.#host.modelRegistry.resolver(candidate, advisorProviderSessionId),
+					undefined,
+					signal,
+					{
+						thinkingLevel: advisorCompactionThinkingLevel,
+						convertToLlm: messages => this.#host.convertToLlmForSideRequest(messages),
+						isUserAuthored: isUserAuthoredMessage,
+						telemetry,
+						tools: agent.state.tools,
+						// The advisor's own live prompt, so a provider-native compaction
+						// re-issues the advisor's request shape and reads its cached prefix.
+						remoteSystemPrompt: agent.state.systemPrompt,
+						sessionId: advisorProviderSessionId,
+						promptCacheKey: advisorProviderSessionId,
+						metadata: advisorMetadata,
+						providerSessionState: this.#host.providerSessionState,
+						preferWebsockets: this.#host.preferWebsockets(candidate),
+						codexAccessPrograms: cfgProvidersOpenaiCodexDaybreak.get(this.#host.settings),
+						codexCompaction,
+						// The advisor's loop holds its own turns at `/pause`, but this
+						// one-shot bypasses it: hold every request the pass sends.
+						beforeDispatch: agentPauseGate.dispatchHold(signal),
+					},
 				);
 				break;
 			} catch (error) {
 				if (signal.aborted) throw error;
+				walk.note(candidate, error);
 				const id = AIError.classify(error, candidate.api);
 				if (error instanceof NativeCompactionError && !AIError.is(id, AIError.Flag.AuthFailed)) {
 					nativeCompactionFailure ??= { error, provider: candidate.provider };

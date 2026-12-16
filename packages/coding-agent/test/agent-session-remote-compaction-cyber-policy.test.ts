@@ -17,15 +17,15 @@ import { getTestModel } from "./helpers/model-fixtures";
 import { assistantMsg, userMsg } from "./utilities";
 
 /**
- * A compaction command is one operation (`refusal-scope.ts`): when OpenAI refuses its first method (remote
- * compaction) with `cyber_policy`, the methods it falls back to (soft, handoff) send the same history to no
- * OpenAI route. Synthetic refusals only: the remote request answers from a mock fetch, and every side request
- * (the soft summary, the handoff) passes the real model-call checkpoint, so a call the guard skips never reaches
- * the counted inner function.
+ * A `cyber_policy` refusal ends the one request it answers (`refusal-walk.ts`). A compaction method the command
+ * falls back to after OpenAI refused its remote compaction (soft, handoff) sends a new request, which goes to the
+ * model it asks for, OpenAI included; only that request's own walk skips OpenAI after OpenAI refuses it. Synthetic
+ * refusals only: the remote request answers from a mock fetch, and every side request (the soft summary, the
+ * handoff) passes the real model-call checkpoint.
  */
 const SENTENCE = "This content was flagged for possible cybersecurity risk.";
 
-function refusedStream(model: Model): AssistantMessageEventStream {
+function refusedStream(model: Model, errorMessage = `cyber_policy: ${SENTENCE}`): AssistantMessageEventStream {
 	const events = new AssistantMessageEventStream();
 	const failure: AssistantMessage = {
 		role: "assistant",
@@ -42,7 +42,7 @@ function refusedStream(model: Model): AssistantMessageEventStream {
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 		},
 		stopReason: "error",
-		errorMessage: `cyber_policy: ${SENTENCE}`,
+		errorMessage,
 		timestamp: Date.now(),
 	};
 	events.push({ type: "start", partial: failure });
@@ -68,7 +68,11 @@ describe("a compaction command after OpenAI refuses its remote compaction with c
 		tempDir.removeSync();
 	});
 
-	async function createSession(methodOrder: string[], sideSends: string[]) {
+	async function createSession(
+		methodOrder: string[],
+		sideSends: string[],
+		refusal: (model: Model) => AssistantMessageEventStream = model => refusedStream(model),
+	) {
 		const model = getTestModel(
 			"openai",
 			candidate =>
@@ -100,7 +104,7 @@ describe("a compaction command after OpenAI refuses its remote compaction with c
 			sideStreamFn: (requestModel: Model) =>
 				guardModelCall(requestModel, () => {
 					sideSends.push(`${requestModel.provider}/${requestModel.id}`);
-					return refusedStream(requestModel);
+					return refusal(requestModel);
 				}),
 		});
 		live.subscribe(() => {});
@@ -138,7 +142,8 @@ describe("a compaction command after OpenAI refuses its remote compaction with c
 		);
 	}
 
-	it("a manual /compact [remote, soft] sends the soft summary to no OpenAI route", async () => {
+	// The next method is a request of its own: it goes to OpenAI after the remote method's refusal.
+	it("a manual /compact [remote, soft] sends the soft summary to OpenAI after the remote refusal", async () => {
 		const sideSends: string[] = [];
 		const requested: string[] = [];
 		const live = await createSession(["remote", "soft"], sideSends);
@@ -147,32 +152,43 @@ describe("a compaction command after OpenAI refuses its remote compaction with c
 		await live.compact().catch(() => {});
 
 		expect(requested.length).toBeGreaterThan(0);
-		expect(sideSends).toEqual([]);
+		expect(sideSends.length).toBeGreaterThan(0);
 	});
 
 	it.each([
 		["remote", "soft"],
 		["remote", "handoff"],
-	])("an automatic (idle) compaction [%s, %s] sends the next method to no OpenAI route", async (first, second) => {
+	])(
+		"an automatic (idle) compaction [%s, %s] sends the next method to OpenAI after the remote refusal",
+		async (first, second) => {
+			const sideSends: string[] = [];
+			const requested: string[] = [];
+			const live = await createSession([first, second], sideSends);
+			mockRemoteRefusal(requested);
+
+			await live.runIdleCompaction().catch(() => {});
+
+			expect(requested.length).toBeGreaterThan(0);
+			expect(sideSends.length).toBeGreaterThan(0);
+		},
+	);
+
+	// A gateway can relay OpenAI's refusal as a 5xx. The summary's walk still reads it as the refusal: the summary
+	// request is not sent again on its route, though a plain 503 would be retried there.
+	it("an automatic (idle) compaction [soft] does not resend a summary OpenAI refused behind a 503", async () => {
 		const sideSends: string[] = [];
-		const requested: string[] = [];
-		const live = await createSession([first, second], sideSends);
-		mockRemoteRefusal(requested);
+		const live = await createSession(["soft"], sideSends, model =>
+			refusedStream(
+				model,
+				`503 Service Unavailable: upstream error {"code":"cyber_policy","message":"${SENTENCE}"}`,
+			),
+		);
 
 		await live.runIdleCompaction().catch(() => {});
 
-		expect(requested.length).toBeGreaterThan(0);
-		expect(sideSends).toEqual([]);
-	});
-
-	// Control: with no refusal before it, the soft method's summary requests reach OpenAI, so the rows above can fail.
-	it("a manual /compact [soft] alone sends its summary requests to OpenAI (control)", async () => {
-		const sideSends: string[] = [];
-		const live = await createSession(["soft"], sideSends);
-
-		await live.compact().catch(() => {});
-
+		// One soft attempt sends its summaries together; none is sent again.
 		expect(sideSends.length).toBeGreaterThan(0);
+		expect(sideSends.length).toBeLessThanOrEqual(2);
 	});
 });
 
@@ -252,10 +268,10 @@ function overflowStream(model: Model): AssistantMessageEventStream {
 }
 
 /**
- * The same command with Claude after the OpenAI model in its chain. A summary walk, the handoff's route choice and
- * the turn the command lets go on never meet the send-time guard: the route choice drops the OpenAI routes the
- * command's refusal skips, and the next turn is an operation of its own. `sideAttempts` records every side request
- * before the guard, so an OpenAI route the choice failed to drop shows there.
+ * The same command with Claude after the OpenAI model in its chain. Each summary walk and the handoff's route
+ * choice is a request of its own: it starts at OpenAI, and only its own walk passes OpenAI over after OpenAI
+ * refuses it. `sideAttempts` records every side request before the model-call checkpoint, `sideSends` each one that
+ * went out.
  */
 describe("a compaction command with Claude in the chain, after OpenAI refuses its remote compaction", () => {
 	let tempDir: TempDir;
@@ -371,21 +387,24 @@ describe("a compaction command with Claude in the chain, after OpenAI refuses it
 		);
 	}
 
-	it("a manual /compact [remote, soft] summarizes on Claude, with no OpenAI side request", async () => {
+	// The soft summary is a new request: it goes to OpenAI after the remote refusal, OpenAI refuses it too, and its
+	// own walk summarizes on Claude.
+	it("a manual /compact [remote, soft] sends the soft summary to OpenAI, whose refusal walks it to Claude", async () => {
 		const requested: string[] = [];
 		// No turn chain: a chain holding another family compacts locally and never tries the remote method.
-		const { live, claudeRoute, openaiRoute, sideAttempts } = await createChainSession(
+		const { live, claudeRoute, openaiRoute, sideSends } = await createChainSession(
 			["remote", "soft"],
 			undefined,
 			false,
 		);
 		mockRemoteRefusal(requested);
 
-		await live.compact();
+		const result = await live.compact();
 
 		expect(requested.length).toBeGreaterThan(0);
-		expect(sideAttempts).not.toContain(openaiRoute);
-		expect(sideAttempts).toContain(claudeRoute);
+		expect(result.summary).toContain("claude summary");
+		expect(sideSends).toContain(openaiRoute);
+		expect(sideSends).toContain(claudeRoute);
 	});
 
 	// The manual summary walk itself walks past a refusal: OpenAI refuses the soft summary, and the walk goes on to
@@ -415,18 +434,17 @@ describe("a compaction command with Claude in the chain, after OpenAI refuses it
 		expect(sideAttempts.filter(route => route === openaiRoute)).toHaveLength(2);
 	});
 
-	// The handoff chooses its one route from the turn model's own routes, which hold no other family here, so after
-	// the remote refusal the choice drops OpenAI and the handoff ends with the refusal, sending nothing.
-	it("an idle compaction [remote, handoff] chooses no OpenAI route for the handoff after the remote refusal", async () => {
+	// The handoff is a new request: after the remote refusal it chooses the turn model's own OpenAI route and sends;
+	// OpenAI refuses it, and with no route of another family left in its walk the handoff ends with that refusal.
+	it("an idle compaction [remote, handoff] sends the handoff to OpenAI once after the remote refusal", async () => {
 		const requested: string[] = [];
-		const { live, openaiRoute, sideAttempts } = await createChainSession(["remote", "handoff"], undefined, false);
+		const { live, openaiRoute, sideSends } = await createChainSession(["remote", "handoff"], undefined, false);
 		mockRemoteRefusal(requested);
 
 		await live.runIdleCompaction().catch(() => {});
 
 		expect(requested.length).toBeGreaterThan(0);
-		expect(sideAttempts).not.toContain(openaiRoute);
-		expect(sideAttempts).toEqual([]);
+		expect(sideSends).toEqual([openaiRoute]);
 	});
 
 	it("the turn an overflow compaction lets go on reaches OpenAI after the compaction's remote refusal", async () => {
@@ -445,8 +463,8 @@ describe("a compaction command with Claude in the chain, after OpenAI refuses it
 		expect(turnSends).toEqual([openaiRoute, openaiRoute]);
 	});
 
-	// The continued turn is an operation of its own, and its tools are part of it: a tool that asks OpenAI (the read
-	// tool's image question, the edit tool's auto-repair) reaches it after the compaction's remote refusal.
+	// The continued turn is a request of its own, and so is each model call its tools make: a tool that asks OpenAI
+	// (the read tool's image question, the edit tool's auto-repair) reaches it after the compaction's remote refusal.
 	it("a tool of the turn an overflow compaction lets go on reaches OpenAI after the compaction's remote refusal", async () => {
 		const requested: string[] = [];
 		let toolAsked = 0;
@@ -480,8 +498,9 @@ describe("a compaction command with Claude in the chain, after OpenAI refuses it
 		expect(turnSends).toEqual([openaiRoute, openaiRoute, openaiRoute]);
 		expect(toolAsked).toBe(1);
 	});
-	// A speculative pre-compaction is an operation of its own: OpenAI's `cyber_policy` refusal of its remote
-	// compaction is not cached as a failed native speculation, so the next compaction command tries remote again.
+
+	// A speculative pre-compaction's refusal is not cached as a failed native speculation: the next compaction
+	// command is a new request and tries remote again.
 	it("a later compaction command tries remote again after OpenAI refused a speculative remote compaction", async () => {
 		const requested: string[] = [];
 		const { live } = await createChainSession(

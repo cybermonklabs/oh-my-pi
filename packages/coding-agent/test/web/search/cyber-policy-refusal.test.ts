@@ -16,8 +16,8 @@ import { SearchProviderError } from "@oh-my-pi/pi-coding-agent/web/search/types"
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
 
 /**
- * A web search is one refusal operation (`refusal-scope.ts`): after OpenAI refuses the query with `cyber_policy`,
- * the walk sends it to no other OpenAI model. These rows run the standalone search (`runSearchQuery`, as the
+ * A web search request walks its candidates on its own (`refusal-walk.ts`): after OpenAI refuses the query with
+ * `cyber_policy`, the walk sends it to no other OpenAI model. These rows run the standalone search (`runSearchQuery`, as the
  * web-search CLI does) with no AgentSession, through the real OpenAI grounded-search provider; only the network is
  * a fixture. Synthetic refusals only.
  */

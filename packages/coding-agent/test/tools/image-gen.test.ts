@@ -250,10 +250,9 @@ describe("imageGenTool catalog routing", () => {
 		expect(failure.message.length).toBeLessThan(gatewayPage.length / 4);
 	});
 
-	// A refusal-scope walk never meets the send-time guard: after OpenAI refuses the prompt with `cyber_policy`, the
-	// walk drops the next OpenAI image route before trying it and answers on xAI. A call the walk brought to the
-	// guard would end the walk with the guard's skip (the tool fails), so reaching xAI shows the guard never acted.
-	// Control: an ordinary 503 walks both OpenAI routes.
+	// After OpenAI refuses the prompt with `cyber_policy`, the image request's own walk drops the next OpenAI image
+	// route before trying it and answers on xAI (`refusal-walk.ts`). Control: an ordinary 503 walks both OpenAI
+	// routes.
 	it.each([
 		[
 			"a cyber_policy refusal",

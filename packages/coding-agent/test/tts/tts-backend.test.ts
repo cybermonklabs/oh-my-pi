@@ -9,7 +9,6 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CustomToolContext } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { newRefusalScope, runInRefusalScope } from "@oh-my-pi/pi-coding-agent/session/refusal-scope";
 import { resolveSpeechCandidates, ttsTool } from "@oh-my-pi/pi-coding-agent/tools/tts";
 import { ttsClient } from "@oh-my-pi/pi-coding-agent/tts/tts-client";
 
@@ -189,10 +188,8 @@ describe("tts speech chain execution", () => {
 		expect(localSynthesis).not.toHaveBeenCalled();
 	});
 
-	// A speech request is a refusal operation of its own (`refusal-scope.ts`): after OpenAI refuses the text with
-	// `cyber_policy`, the speech walk skips the next OpenAI speech model before trying it and synthesizes on xAI,
-	// whether or not a caller's scope is active, and a refusal in the caller's operation does not skip its OpenAI
-	// models.
+	// After OpenAI refuses the text with `cyber_policy`, this speech request's walk skips its next OpenAI speech model
+	// before trying it and synthesizes on xAI (`refusal-walk.ts`); the next speech request starts with nothing skipped.
 	async function speechWalk() {
 		// A gateway serving OpenAI's speech models over the OpenAI speech API: their ids place them in OpenAI's family.
 		const modelsYml = path.join(tempDir, "models.yml");
@@ -266,16 +263,15 @@ describe("tts speech chain execution", () => {
 		expect(openAiBodies).toHaveLength(1);
 	});
 
-	test("a refusal in the caller's operation does not skip the speech request's OpenAI model", async () => {
+	test("the next speech request reaches its OpenAI model again", async () => {
 		const { speak, openAiBodies } = await speechWalk();
-		const caller = newRefusalScope();
-		caller.openAiFamilyRefused = true;
 
-		const result = await runInRefusalScope(speak, caller);
+		await speak();
+		const result = await speak();
 
 		expect(result.details).toMatchObject({ backend: "xai-tts", codec: "mp3" });
-		// The speech request opened its own scope: its first OpenAI model was tried (and refused) despite the caller's.
-		expect(openAiBodies).toHaveLength(1);
+		// Each request tried its first OpenAI model once (and was refused): nothing of the first walk was kept.
+		expect(openAiBodies).toHaveLength(2);
 	});
 
 	test("advances from a cloud HTTP error to the next local candidate", async () => {

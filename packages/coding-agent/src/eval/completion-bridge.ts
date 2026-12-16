@@ -51,7 +51,7 @@ import type { JsStatusEvent } from "./js/shared/types";
 
 import { cfgDisabledProviders } from "../config/model-settings";
 import { cfgRetry } from "../session/settings";
-import { refusalFilteredCandidates, runInRefusalScope } from "../session/refusal-scope";
+import { RefusalWalk } from "../session/refusal-walk";
 
 /** Synthetic bridge name reserved for the `completion()` helper across both runtimes. */
 export const EVAL_COMPLETION_BRIDGE_NAME = "__completion__";
@@ -369,10 +369,11 @@ async function executeCompletion(
 	let retriesUsed = 0;
 	let completed = false;
 	let attempt: CompletionAttempt | undefined;
-	// One completion() call is one operation: after OpenAI refuses it with `cyber_policy`, no other OpenAI candidate
-	// gets it (`refusal-scope.ts`).
-	await runInRefusalScope(async () => {
-		for (const [index, candidate] of refusalFilteredCandidates(candidates.entries(), ([, entry]) => entry.model)) {
+	// After OpenAI refuses the completion with `cyber_policy`, this request's walk skips its other OpenAI and
+	// unknown-family candidates (`refusal-walk.ts`); with none of another family left, the refusal is the result.
+	const walk = new RefusalWalk();
+	{
+		for (const [index, candidate] of walk.candidates(candidates.entries(), ([, entry]) => entry.model)) {
 			if (index > 0 && retriesUsed >= maxRetries) break;
 			model = candidate.model;
 			// The session's cost cap covers completions a cell makes, attempt by attempt.
@@ -417,6 +418,7 @@ async function executeCompletion(
 				);
 				session.costGate?.record(response.usage.cost.total);
 			} catch (error) {
+				walk.note(candidate.model, error);
 				failAttempt(attempt, error, signal);
 				lastError = error;
 				if (signal.aborted || index === candidates.length - 1) throw error;
@@ -427,6 +429,7 @@ async function executeCompletion(
 				throw new ToolError("completion() request aborted.");
 			}
 			if (response.stopReason === "error") {
+				walk.note(candidate.model, response);
 				lastError = new ToolError(errorDisplayText(response) ?? "completion() request failed.");
 				failAttempt(attempt, lastError, signal);
 				if (!signal.aborted && index < candidates.length - 1) continue;
@@ -435,7 +438,7 @@ async function executeCompletion(
 			completed = true;
 			break;
 		}
-	});
+	}
 	if (!completed || !response || !model || !attempt) {
 		if (lastError instanceof Error) throw lastError;
 		throw new ToolError("completion() request failed.");

@@ -93,7 +93,6 @@ function createHost(
 		model: () => model,
 		requestedModel: () => model,
 		modelRouter: () => router,
-		turnRefusalScope: () => ({ openAiFamilyRefused: false }),
 		contextFitsModel: () => true,
 		getContextUsage: () => undefined,
 		textOutputCommitted: () => options.textOutputCommitted !== false,

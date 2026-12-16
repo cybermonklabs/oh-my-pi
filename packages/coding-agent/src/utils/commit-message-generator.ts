@@ -12,7 +12,7 @@ import type { ModelRegistry } from "../config/model-registry";
 import { getModelMatchPreferences, resolveModelRoleValue } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import commitSystemPrompt from "../prompts/system/commit-message-system.md" with { type: "text" };
-import { newRefusalScope, refusalFilteredCandidates, runInRefusalScope } from "../session/refusal-scope";
+import { RefusalWalk } from "../session/refusal-walk";
 import { concreteThinkingLevel, toReasoningEffort } from "@oh-my-pi/pi-tui/thinking";
 
 const COMMIT_SYSTEM_PROMPT = prompt.render(commitSystemPrompt);
@@ -100,42 +100,39 @@ export async function generateCommitMessage(
 		return null;
 	}
 	const userMessage = `<diff>\n${truncatedDiff}\n</diff>`;
-	// The candidate loop is one operation: after OpenAI refuses the diff with `cyber_policy`, no other OpenAI candidate
-	// gets it (`refusal-scope.ts`).
-	const refusalScope = newRefusalScope();
+	// After OpenAI refuses the diff with `cyber_policy`, this request's walk skips its other OpenAI and unknown-family
+	// candidates (`refusal-walk.ts`).
+	const walk = new RefusalWalk();
 
-	for (const candidate of refusalFilteredCandidates(candidates, entry => entry.model, refusalScope)) {
+	for (const candidate of walk.candidates(candidates, entry => entry.model)) {
 		const apiKey = await registry.getApiKey(candidate.model, sessionId);
 		if (!apiKey) continue;
 
 		try {
 			const maxTokens = COMMIT_MAX_TOKENS;
-			const response = await runInRefusalScope(
+			const response = await retryTransientCompletion(
 				() =>
-					retryTransientCompletion(
-						() =>
-							completeSimple(
-								candidate.model,
-								{
-									systemPrompt: [COMMIT_SYSTEM_PROMPT],
-									messages: [{ role: "user", content: userMessage, timestamp: Date.now() }],
-								},
-								{
-									apiKey: registry.resolver(candidate.model, sessionId),
-									sessionId,
-									maxTokens,
-									reasoning: toReasoningEffort(candidate.thinkingLevel),
-									// An isolated task commits from beside the agent loop, so
-									// `/pause` holds the request here.
-									beforeDispatch: agentPauseGate.dispatchHold(),
-								},
-							),
-						{ provider: candidate.model.provider },
+					completeSimple(
+						candidate.model,
+						{
+							systemPrompt: [COMMIT_SYSTEM_PROMPT],
+							messages: [{ role: "user", content: userMessage, timestamp: Date.now() }],
+						},
+						{
+							apiKey: registry.resolver(candidate.model, sessionId),
+							sessionId,
+							maxTokens,
+							reasoning: toReasoningEffort(candidate.thinkingLevel),
+							// An isolated task commits from beside the agent loop, so
+							// `/pause` holds the request here.
+							beforeDispatch: agentPauseGate.dispatchHold(),
+						},
 					),
-				refusalScope,
+				{ provider: candidate.model.provider },
 			);
 
 			if (response.stopReason === "error") {
+				walk.note(candidate.model, response);
 				logger.debug("commit-msg-generator: error", { model: candidate.model.id, error: response.errorMessage });
 				continue;
 			}
@@ -153,6 +150,7 @@ export async function generateCommitMessage(
 			logger.debug("commit-msg-generator: generated", { model: candidate.model.id, msg });
 			return msg;
 		} catch (err) {
+			walk.note(candidate.model, err);
 			logger.debug("commit-msg-generator: error", {
 				model: candidate.model.id,
 				error: err instanceof Error ? err.message : String(err),
