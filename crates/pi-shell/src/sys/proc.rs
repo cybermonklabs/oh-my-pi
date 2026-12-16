@@ -755,6 +755,70 @@ mod tests {
 		let status = child.wait().unwrap();
 		assert!(!status.success());
 	}
+
+	/// Kills the process it holds when dropped, if that still runs: a
+	/// fixture process the test cannot reap, even when the test fails.
+	#[cfg(target_os = "linux")]
+	struct Stray(ProcInfo);
+
+	#[cfg(target_os = "linux")]
+	impl Drop for Stray {
+		fn drop(&mut self) {
+			let _ = signal_pinned(&self.0, Signal::Kill);
+		}
+	}
+
+	/// The race of a session sweep ([`kill_session`]: a scan of the process
+	/// table, then a signal to each live member it read), in its order: the
+	/// scan reads the session's leader running; the leader then exits, and
+	/// its parent reaps it while another process of the session runs on, so
+	/// its pid still names the session and its group, but no process; then
+	/// the signals go out. The leader is passed over as exited, and the
+	/// member is still killed. `pidfd_open` of that pid fails with `EINVAL`
+	/// before Linux 6.16 and with `ESRCH` from 6.16 on.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_session_kill_passes_over_a_leader_reaped_after_the_scan() {
+		use std::{
+			io::BufRead as _,
+			os::unix::process::CommandExt as _,
+			process::{Command, Stdio},
+		};
+		let sleep = crate::testkit::child::on_path("sleep");
+		let lifetime = crate::testkit::child::LIFETIME.as_secs();
+		let mut leader = Command::new("/bin/sh");
+		leader
+			.args(["-c", &format!("{sleep} {lifetime} & echo $!; wait")])
+			.stdout(Stdio::piped());
+		crate::testkit::child::dies_with_this_process(&mut leader);
+		// SAFETY: setsid is async-signal-safe.
+		unsafe {
+			leader.pre_exec(|| {
+				libc::setsid();
+				Ok(())
+			});
+		}
+		let mut leader = leader.spawn().unwrap();
+		let sid = leader.id() as i32;
+		let mut line = String::new();
+		std::io::BufReader::new(leader.stdout.take().unwrap())
+			.read_line(&mut line)
+			.unwrap();
+		let member = Stray(info(line.trim().parse().unwrap()).expect("the member runs"));
+		let scanned = session_members(sid).unwrap();
+		let mut read: Vec<i32> = scanned.iter().map(|p| p.pid).collect();
+		read.sort_unstable();
+		let mut both = [sid, member.0.pid];
+		both.sort_unstable();
+		assert_eq!(read, both, "the scan reads the leader and the member: {scanned:?}");
+		leader.kill().unwrap();
+		leader.wait().unwrap();
+		assert!(info(sid).is_none(), "the leader is reaped");
+		assert_eq!(info(member.0.pid).map(|p| p.sid), Some(sid), "the member's session");
+		let sent = signal_all(scanned, Signal::Kill).expect("the reaped leader is passed over");
+		let sent: Vec<i32> = sent.iter().map(|p| p.pid).collect();
+		assert_eq!(sent, [member.0.pid], "the member alone is signalled");
+	}
 }
 
 /// Test support for checks that need a process short of descriptors: each
