@@ -1499,8 +1499,11 @@ export class SessionAdvisors {
 				// (`router.choose`), so a chain of only keyless entries leaves the
 				// model's provider retries on. A route recovery sent back for a class
 				// it does not walk keeps the provider's retries for the rest of the batch.
+				// A request whose move would end the batch (its third failed request)
+				// keeps them too: the successor would never be sent.
 				const route = formatModelStringWithRouting(requestModel);
 				const takeRateLimit =
+					advisorRef.runtime.canMoveFailingBatch &&
 					advisorRef.keepRateLimitRetriesFor !== route &&
 					supportsRateLimitRetryControl(requestModel) &&
 					(await this.#advisorHasUsableRouteNow(advisorRef, requestModel, streamOptions?.signal));

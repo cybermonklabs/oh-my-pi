@@ -108,6 +108,8 @@ interface Upstream {
 	origin: string;
 	/** HTTP requests received, per model id. */
 	requests: Record<string, number>;
+	/** Replies served, per model id. */
+	servedReplies: Record<string, number>;
 	/** Refuse `model` with a 429; optionally limit its duration and change the retry hint. */
 	refuse(model: string, forMs?: number, retryAfterSeconds?: number): void;
 	/** Answer `model` with the given HTTP error. */
@@ -121,6 +123,7 @@ interface Upstream {
 function startUpstream(): Upstream {
 	let padWords = 0;
 	const requests: Record<string, number> = {};
+	const servedReplies: Record<string, number> = {};
 	const refusals = new Map<string, { forMs?: number; until?: number; retryAfterSeconds?: number }>();
 	const denied = new Map<string, { status: number; message?: string; retryAfterSeconds?: number }>();
 	const served = new Map<string, PromiseWithResolvers<void>>();
@@ -168,6 +171,7 @@ function startUpstream(): Upstream {
 					headers: { "content-type": "application/json", "retry-after": String(refusal?.retryAfterSeconds ?? 2) },
 				});
 			}
+			servedReplies[body.model] = (servedReplies[body.model] ?? 0) + 1;
 			servedSignal(body.model).resolve();
 			return servedReply(body.model, requests[body.model], padWords);
 		},
@@ -176,6 +180,7 @@ function startUpstream(): Upstream {
 	return {
 		origin: server.url.origin,
 		requests,
+		servedReplies,
 		refuse: (model, forMs, retryAfterSeconds) => refusals.set(model, { forMs, retryAfterSeconds }),
 		deny: (model, status = 403, message, retryAfterSeconds) =>
 			denied.set(model, { status, message, retryAfterSeconds }),
@@ -435,9 +440,16 @@ describe("the advisor's fallback chain", () => {
 		expect(session.setAdvisorEnabled(true)).toBe(true);
 		await session.prompt("only task");
 		await session.waitForIdle();
-		// The advisor reviews after the turn, off the prompt's path: its reply is the signal.
-		if (servingModel) await upstream.servedBy(servingModel);
-		else await session.waitForAdvisorCatchup(15_000, { waitThroughRecovery: true });
+		// The advisor reviews after the turn, off the prompt's path: its reply is
+		// the signal. A review that is dropped instead ends the catchup wait at its
+		// deadline, and this assertion reports that rather than the test timing out.
+		const settled = session.waitForAdvisorCatchup(15_000, { waitThroughRecovery: true });
+		if (servingModel) {
+			await Promise.race([upstream.servedBy(servingModel), settled]);
+			expect(upstream.servedReplies[servingModel] ?? 0).toBeGreaterThan(0);
+		} else {
+			await settled;
+		}
 		return upstream;
 	}
 
@@ -561,27 +573,52 @@ describe("the advisor's fallback chain", () => {
 		expect(upstream.requests[A]).toBe(34);
 	});
 
-	// Two walked routes have already failed when the third returns a 429 that
-	// recovery does not walk: its replay with the provider's own retries still
-	// runs, because the replay leaves the batch's failure count as it was.
-	it("runs the provider's retries on a third route whose 429 recovery does not admit", async () => {
+	// One walked route has already failed when the second returns a 429 that
+	// recovery does not walk: it was fast-failed (the batch could still move),
+	// so its replay with the provider's own retries runs, and the replay leaves
+	// the batch's failure count as it was. B therefore gets its one fast-failed
+	// request and the batch's two remaining attempts, each a full provider
+	// ladder of 11 sends: 23. A reset count would give it a third, 34. The last
+	// chain route is never sent.
+	it("runs the provider's retries on a later route whose 429 recovery does not admit", async () => {
+		const upstream = await reviewOneTurn(
+			[MAIN, A, B, C],
+			[],
+			[B, C].map(model => selector(PROVIDER, model)),
+			undefined,
+			undefined,
+			undefined,
+			upstream => upstream.deny(B, 429, "Too many requests"),
+			"usage-limit",
+		);
+		expect(upstream.requests[A]).toBe(1);
+		expect(upstream.requests[B]).toBe(23);
+		expect(upstream.requests[C] ?? 0).toBe(0);
+	}, 30_000);
+
+	// A and B each move the batch on after one request, which spends two of its
+	// three failed requests. A move from C would end the batch before D is sent,
+	// so C keeps the provider's retries: they outlast its short cap and C serves
+	// the review. Without that rule C fast-fails once and the review is dropped.
+	it("keeps the provider's retries when moving on would end the batch", async () => {
 		const D = "model-d";
 		const upstream = await reviewOneTurn(
 			[MAIN, A, B, C, D],
 			[],
 			[B, C, D].map(model => selector(PROVIDER, model)),
-			undefined,
+			C,
 			undefined,
 			undefined,
 			upstream => {
 				upstream.refuse(B);
-				upstream.deny(C, 429, "Too many requests");
+				upstream.refuse(C, SHORT_CAP_MS);
 			},
-			"usage-limit",
 		);
-		expect(upstream.requests[C]).toBeGreaterThan(1);
+		expect(upstream.requests[A]).toBe(1);
+		expect(upstream.requests[B]).toBe(1);
+		expect(upstream.requests[C] ?? 0).toBeGreaterThan(1);
 		expect(upstream.requests[D] ?? 0).toBe(0);
-	});
+	}, 30_000);
 });
 
 describe("the title generator's model list", () => {

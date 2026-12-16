@@ -389,6 +389,16 @@ export class AdvisorRuntime {
 		this.#includeThinking = this.#configuredIncludeThinking;
 	}
 
+	/**
+	 * Whether a failure of the batch's next request could still route it around
+	 * the failed route: once two of its requests have failed, the next failure
+	 * ends the batch, a route change included (see
+	 * {@link AdvisorRuntimeHost.onTurnError}).
+	 */
+	get canMoveFailingBatch(): boolean {
+		return this.#consecutiveFailures < 2;
+	}
+
 	get backlog(): number {
 		return this.#backlog;
 	}
