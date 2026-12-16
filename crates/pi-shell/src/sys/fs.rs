@@ -93,6 +93,10 @@ pub struct StdFile {
 	/// Test only: runs after the readiness check and before the read.
 	#[cfg(all(test, unix))]
 	before_read:    Option<TestHook>,
+	/// Test only: runs just before a key read opens the terminal's private
+	/// description.
+	#[cfg(all(test, target_os = "linux"))]
+	before_reopen:  Option<TestHook>,
 	file:           fs::File,
 	kind:           FileKind,
 	/// Access mode of the open file description (`O_ACCMODE` bits of
@@ -642,15 +646,14 @@ fn hung_up(fd: &fs::File) -> bool {
 #[cfg(target_os = "linux")]
 #[derive(Debug, Default)]
 enum PrivateReader {
-	/// Not opened yet: opened at the first key read of the terminal that is
-	/// not hung up.
+	/// Not opened yet: opened at the first key read of the terminal.
 	#[default]
 	Unopened,
 	/// Open, non-blocking ([`private_nonblocking_reader`]).
 	Open(fs::File),
 	/// Refused or failed (a device the kernel resolves at each open, another
-	/// user's terminal, no procfs link): the key reads read the shared
-	/// description, as the other reads do.
+	/// user's terminal, no procfs link), or the terminal is hung up: the key
+	/// reads read the shared description, as the other reads do.
 	Failed,
 }
 
@@ -740,6 +743,8 @@ impl StdFile {
 			before_write: None,
 			#[cfg(all(test, unix))]
 			before_read: None,
+			#[cfg(all(test, target_os = "linux"))]
+			before_reopen: None,
 			#[cfg(unix)]
 			access,
 			null,
@@ -784,6 +789,14 @@ impl StdFile {
 	#[cfg(all(test, target_os = "linux"))]
 	pub(crate) fn set_before_read(&mut self, hook: impl FnMut() + Send + 'static) {
 		self.before_read = Some(TestHook(Box::new(hook)));
+	}
+
+	/// Test only: run `hook` just before a key read opens the terminal's
+	/// private description ([`Self::poll_private_read`]): where a revocation
+	/// (`TIOCVHANGUP`) can come.
+	#[cfg(all(test, target_os = "linux"))]
+	pub(crate) fn set_before_reopen(&mut self, hook: impl FnMut() + Send + 'static) {
+		self.before_reopen = Some(TestHook(Box::new(hook)));
 	}
 
 	/// Whether writes go through a private non-blocking description.
@@ -952,14 +965,19 @@ impl StdFile {
 			return None;
 		}
 		if matches!(self.private_reader, PrivateReader::Unopened) {
-			// A hung-up terminal reads end of file at once on the shared
-			// description; opened again it would be a live one, whose reads
-			// wait for keys typed after the hang-up.
-			if hung_up(&self.file) {
-				return None;
+			#[cfg(test)]
+			if let Some(hook) = self.before_reopen.as_mut() {
+				(hook.0)();
 			}
-			self.private_reader = private_nonblocking_reader(&self.file)
-				.map_or(PrivateReader::Failed, PrivateReader::Open);
+			// Opened first, then checked: a hang-up before the open shows on
+			// the shared description, and one after it reaches the private one
+			// too. A hung-up terminal reads end of file at once on the shared
+			// description; a private one opened after the hang-up is live, and
+			// its reads would take keys typed after it.
+			self.private_reader = match private_nonblocking_reader(&self.file) {
+				Ok(reader) if !hung_up(&self.file) => PrivateReader::Open(reader),
+				_ => PrivateReader::Failed,
+			};
 		}
 		let PrivateReader::Open(reader) = &self.private_reader else {
 			return None;
@@ -970,8 +988,12 @@ impl StdFile {
 		}
 		Some(match self.ready(cx, crate::sys::ready::READ) {
 			Poll::Pending => Poll::Pending,
-			// Hung up since: the shared description reads its end at once.
-			Poll::Ready(Ok(())) if hung_up(&self.file) => Poll::Ready(self.file.read(buf)),
+			// Hung up since: the shared description reads its end at once, and
+			// so does every later key read.
+			Poll::Ready(Ok(())) if hung_up(&self.file) => {
+				self.private_reader = PrivateReader::Failed;
+				Poll::Ready(self.file.read(buf))
+			},
 			Poll::Ready(Ok(())) => {
 				// Typed again since: read at the next poll.
 				cx.waker().wake_by_ref();
@@ -4573,7 +4595,9 @@ mod tests {
 		/// the user may (`CAP_SYS_ADMIN` on Linux), with `stolen` typed after:
 		/// the read is end of file. Else hung up by the close of its other
 		/// side: end of file on Linux, while gVisor (no `TIOCVHANGUP`) reports
-		/// no hang-up and nothing to read, so the key read is `Pending`.
+		/// no hang-up and nothing to read, so the key read is `Pending`. On
+		/// Linux the close is measured once the terminal reports it (`POLLHUP`):
+		/// a child that another test spawns can hold the master a while.
 		#[cfg(target_os = "linux")]
 		#[test]
 		fn a_key_read_of_a_hung_up_terminal_reads_what_its_description_reads() {
@@ -4587,11 +4611,24 @@ mod tests {
 			let probe = tty.file.try_clone().unwrap();
 			let fd = probe.as_raw_fd();
 			// SAFETY: `TIOCVHANGUP` takes no argument.
-			let revoked = unsafe { libc::ioctl(fd, libc::TIOCVHANGUP, 0) } == 0;
-			let master = if revoked {
+			let revoke = unsafe { libc::ioctl(fd, libc::TIOCVHANGUP, 0) };
+			let refused = io::Error::last_os_error().raw_os_error();
+			let master = if revoke == 0 {
 				Some(master)
 			} else {
 				drop(master);
+				// gVisor, which has no `TIOCVHANGUP` (`ENOTTY`), reports no
+				// hang-up for the close.
+				if refused != Some(libc::ENOTTY) {
+					let deadline = Instant::now() + Duration::from_secs(10);
+					while !hung_up(&probe) {
+						assert!(
+							Instant::now() < deadline,
+							"DEADLINE: no hang-up within 10 s of the master's close"
+						);
+						thread::sleep(Duration::from_millis(5));
+					}
+				}
 				None
 			};
 			// What the description's own read gives: `Ok(n)` or the errno.
@@ -4639,6 +4676,74 @@ mod tests {
 				thread::sleep(Duration::from_millis(50));
 				matches("revoked, `stolen` typed after");
 			}
+		}
+
+		/// A key read of a terminal revoked just before it opens the private
+		/// description (between its hang-up check and the open, where the
+		/// check came first) reads end of file, as the revoked description
+		/// does, and goes on reading it: not `stolen` or `later`, typed after
+		/// the revocation, which a description opened after it would read.
+		/// Revoked (`TIOCVHANGUP`) from [`StdFile::set_before_reopen`] where the
+		/// user may (`CAP_SYS_ADMIN` on Linux: the root rows); where it is
+		/// refused (other users; gVisor, which has none) no revocation comes
+		/// and the key reads read `x` and `later`.
+		#[cfg(target_os = "linux")]
+		#[test]
+		fn a_key_read_of_a_terminal_revoked_as_it_opens_reads_end_of_file() {
+			use std::os::fd::AsRawFd;
+
+			let (master, slave, _) = crate::sys::tty::open_pty(None).unwrap();
+			let mut master = fs::File::from(master);
+			let mut tty = StdFile::new(fs::File::from(slave));
+			assert_eq!(tty.kind(), FileKind::Tty);
+			let fd = tty.file.try_clone().unwrap();
+			let revoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+			let mut typist = master.try_clone().unwrap();
+			tty.set_before_reopen({
+				let revoked = Arc::clone(&revoked);
+				move || {
+					// SAFETY: `TIOCVHANGUP` takes no argument.
+					if unsafe { libc::ioctl(fd.as_raw_fd(), libc::TIOCVHANGUP, 0) } == 0 {
+						revoked.store(true, std::sync::atomic::Ordering::SeqCst);
+						typist.write_all(b"stolen\n").unwrap();
+						thread::sleep(Duration::from_millis(50));
+					}
+				}
+			});
+			master.write_all(b"x\n").unwrap();
+			let deadline = Instant::now() + Duration::from_secs(10);
+			while !crate::sys::ready::now(tty.file.as_raw_fd(), crate::sys::ready::READ).unwrap() {
+				assert!(
+					Instant::now() < deadline,
+					"DEADLINE: the line typed was not there within 10 s"
+				);
+				thread::sleep(Duration::from_millis(1));
+			}
+			let flag = Arc::new(Flag::default());
+			let waker = Waker::from(Arc::clone(&flag));
+			let mut cx = Context::from_waker(&waker);
+			let mut buf = [0u8; 64];
+			let mut read = |what: &str| -> Vec<u8> {
+				let n = read_ready(&mut cx, &flag, |cx| tty.poll_read_key(cx, &mut buf))
+					.unwrap_or_else(|| panic!("{what}: the key read never returned within 10 s"))
+					.unwrap_or_else(|e| panic!("{what}: {e}"));
+				buf[..n].to_vec()
+			};
+			let first = read("the first key read");
+			let revoked = revoked.load(std::sync::atomic::Ordering::SeqCst);
+			master.write_all(b"later\n").unwrap();
+			thread::sleep(Duration::from_millis(50));
+			let second = read("the next key read");
+			let (want_first, want_second): (&[u8], &[u8]) = if revoked {
+				(b"", b"")
+			} else {
+				(b"x\n", b"later\n")
+			};
+			assert_eq!(
+				(String::from_utf8_lossy(&first), String::from_utf8_lossy(&second)),
+				(String::from_utf8_lossy(want_first), String::from_utf8_lossy(want_second)),
+				"revoked as the key read opened its description: {revoked}"
+			);
 		}
 
 		/// Run test `name` (a `module_path!()` path) of this binary again, in a
