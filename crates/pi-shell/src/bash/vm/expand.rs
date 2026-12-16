@@ -1070,8 +1070,10 @@ impl<'e, 'c> Expander<'e, 'c> {
 	}
 
 	/// The directory of tilde-prefix `~user`: `$HOME` (the user database
-	/// when unset), `$PWD`, `$OLDPWD` or the current user's home; `None`
-	/// leaves the prefix literal.
+	/// when unset), `$PWD`, `$OLDPWD`, a directory stack entry, or the user's
+	/// home from the password database (bash's `tilde_expand_word`,
+	/// `getpwnam`; zsh's lookup, which knows only the current user on a host
+	/// without a database); `None` leaves the prefix literal.
 	fn tilde(&mut self, user: &[u8]) -> X<Option<BString>> {
 		let var: &[u8] = match user {
 			b"" => b"HOME",
@@ -1088,10 +1090,7 @@ impl<'e, 'c> Expander<'e, 'c> {
 			{
 				return Ok(super::builtins::dirstack::tilde(self.k, self.cx.store, self.vp, user)?);
 			},
-			_ => {
-				let me = self.cx.host.user();
-				return Ok((user == me.name.as_slice()).then_some(me.home));
-			},
+			_ => return super::zsh::nameddir::user_home(self, user),
 		};
 		let v = state::lookup(&self.k.root, self.cx.store, self.vp, var)?
 			.and_then(|v| v.as_scalar().map(BString::from));

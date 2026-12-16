@@ -279,6 +279,35 @@ fn links_a_readline_library(path: &std::path::Path) -> bool {
 			})
 }
 
+/// `~user` is that user's home from the password database, in bash
+/// (`tilde_expand_word`, `getpwnam`) as in zsh, and an unknown user's stays
+/// as written: obash's bash left every other user's `~root` as written (seen
+/// on macOS, where the stand-in database's check ran it).
+#[test]
+fn a_tilde_with_another_users_name_is_that_users_home() {
+	// SAFETY: getpwnam returns null or an entry in static storage, read
+	// before any other call can replace it.
+	let root_home = unsafe {
+		let pw = libc::getpwnam(c"root".as_ptr());
+		if pw.is_null() {
+			zsh_oracle::uncompared("no password database entry for root");
+			return;
+		}
+		CStr::from_ptr((*pw).pw_dir).to_string_lossy().into_owned()
+	};
+	let script = "echo ~root ~root/x ~no-such-user-pi/x";
+	let ours = Run::script(env!("CARGO_BIN_EXE_obash"), "bash", script).go();
+	assert_eq!(
+		(String::from_utf8_lossy(&ours.stdout).into_owned(), ours.code),
+		(format!("{root_home} {root_home}/x ~no-such-user-pi/x\n"), Some(0)),
+		"{}",
+		String::from_utf8_lossy(&ours.stderr)
+	);
+	if let Some(bash) = real_bash() {
+		assert_eq!(ours, Run::script(&bash, "bash", script).go());
+	}
+}
+
 /// How the test runs a shell as uid 54321, which has no password database
 /// entry.
 enum AsUid {
