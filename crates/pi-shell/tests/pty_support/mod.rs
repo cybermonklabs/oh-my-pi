@@ -683,7 +683,7 @@ impl Pty {
 		let deadline = Instant::now() + timeout;
 		loop {
 			self.pump()?;
-			if unread(&term)? == 0 {
+			if keys_unread(&term)? == Some(0) {
 				break;
 			}
 			if Instant::now() >= deadline {
@@ -721,7 +721,7 @@ impl Pty {
 		let term = self.open_tty()?;
 		loop {
 			self.pump()?;
-			if unread(&term)? == 0 {
+			if keys_unread(&term)? == Some(0) {
 				break;
 			}
 			if Instant::now() >= deadline {
@@ -1468,7 +1468,18 @@ pub fn differential(
 	Ok((obash, zsh))
 }
 
-/// Bytes typed on terminal `tty` that no reader has taken yet.
+/// Bytes typed on terminal `tty` that no reader has taken yet; `None`
+/// while the kernel would retype them for the count (the caller waits and
+/// asks again).
+///
+/// A BSD kernel (macOS) sets `PENDIN` when `ICANON` comes back on, which
+/// a shell does between the lines of an unfinished command, and the next
+/// count of the input runs `ttypend` first (`FIONREAD` and a poll both go
+/// through `ttnread`): it feeds the keys still unread through the line
+/// discipline again, which echoes them while `ECHO` is on. The count
+/// would print the keys it measures, so it is not asked there; the flag
+/// goes once the shell reads or leaves canonical mode. Linux never sets
+/// `PENDIN` and retypes nothing.
 ///
 /// On Linux a write to the pty's other side reaches the terminal's input
 /// queue through a kernel worker, later: `FIONREAD` counts only what
@@ -1479,7 +1490,20 @@ pub fn differential(
 /// bytes) the count after it includes what was written before. It is not a
 /// fence in general: a worker stopped for a full queue goes on later.
 /// Elsewhere the poll changes nothing.
-fn unread(tty: &fs::File) -> io::Result<usize> {
+///
+/// # Errors
+///
+/// When the terminal's modes or its count cannot be read.
+pub fn keys_unread(tty: &fs::File) -> io::Result<Option<usize>> {
+	let mut modes = std::mem::MaybeUninit::<libc::termios>::zeroed();
+	// SAFETY: tcgetattr writes one termios through the valid pointer.
+	if unsafe { libc::tcgetattr(tty.as_raw_fd(), modes.as_mut_ptr()) } == -1 {
+		return Err(io::Error::last_os_error());
+	}
+	// SAFETY: tcgetattr succeeded.
+	if unsafe { modes.assume_init() }.c_lflag & libc::PENDIN != 0 {
+		return Ok(None);
+	}
 	let mut fd = libc::pollfd { fd: tty.as_raw_fd(), events: libc::POLLIN, revents: 0 };
 	// SAFETY: one valid pollfd, no wait.
 	if unsafe { libc::poll(&raw mut fd, 1, 0) } == -1 {
@@ -1492,7 +1516,7 @@ fn unread(tty: &fs::File) -> io::Result<usize> {
 	if unsafe { libc::ioctl(tty.as_raw_fd(), fionread, &raw mut n) } == -1 {
 		return Err(io::Error::last_os_error());
 	}
-	Ok(usize::try_from(n).unwrap_or(0))
+	Ok(Some(usize::try_from(n).unwrap_or(0)))
 }
 
 /// The terminal side of a fresh pty, for tests that need a bare one.

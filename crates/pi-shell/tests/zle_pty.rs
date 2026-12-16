@@ -350,6 +350,84 @@ fn keys_typed_ahead_of_a_running_line() {
 	same("bindkey '^X' accept-line\n", |pty| type_ahead(pty, "echo one\x18echo two\r"));
 }
 
+/// The wait for the shell to read the keys typed ahead
+/// ([`Pty::zle_sync`]) asks the terminal how many it still holds, and must
+/// not ask while the kernel would retype them: a BSD kernel (macOS) sets
+/// `PENDIN` when `ICANON` comes back on, which the shell does between the
+/// lines of an unfinished command, and the next count of the input
+/// (`FIONREAD` or a poll, both `ttnread`) first runs `ttypend`, which
+/// feeds the waiting keys through the line discipline again and echoes
+/// them. The instrument then prints what it measures: obash's screen in
+/// `keys_typed_ahead_of_a_running_line` showed the lines still unread
+/// ("b\"", "fi") before their prompts, 2 of 4 runs on macOS (platform
+/// checks run 49794152051); the count comes while the terminal is
+/// canonical in 63 of 63 calls of that test on Linux, whose kernel does
+/// not retype.
+#[test]
+fn the_typed_ahead_wait_does_not_count_while_the_kernel_would_retype() {
+	use std::{
+		io::{Read as _, Write as _},
+		os::fd::AsRawFd,
+	};
+
+	let (master, slave) = pty_support::open_pty(24, 80).expect("a pty");
+	let mut master = std::fs::File::from(master);
+	let tty = std::fs::File::from(slave);
+	let modes = |tty: &std::fs::File| {
+		let mut t = std::mem::MaybeUninit::<libc::termios>::zeroed();
+		// SAFETY: tcgetattr writes one termios through the valid pointer.
+		assert_eq!(unsafe { libc::tcgetattr(tty.as_raw_fd(), t.as_mut_ptr()) }, 0);
+		// SAFETY: tcgetattr succeeded.
+		unsafe { t.assume_init() }
+	};
+	let set = |tty: &std::fs::File, t: &libc::termios| {
+		// SAFETY: a valid termios of this terminal.
+		let rc = unsafe { libc::tcsetattr(tty.as_raw_fd(), libc::TCSANOW, std::ptr::from_ref(t)) };
+		assert_eq!(rc, 0);
+	};
+	// The editor's modes: the keys typed next wait unread and unechoed.
+	let mut t = modes(&tty);
+	t.c_lflag &= !(libc::ICANON | libc::ECHO);
+	set(&tty, &t);
+	assert_eq!(pty_support::keys_unread(&tty).expect("the count"), Some(0), "no keys typed yet");
+	master.write_all(b"fi\r").expect("type ahead");
+	// The keys are in the terminal's input queue before the modes change:
+	// input the kernel takes in after it would be echoed as it arrives.
+	let landed = std::time::Instant::now();
+	while pty_support::keys_unread(&tty).expect("the count") != Some(3) {
+		assert!(landed.elapsed() < TIMEOUT, "the keys never reached the terminal");
+		std::thread::sleep(std::time::Duration::from_millis(5));
+	}
+	// The shell's modes between the lines of an unfinished command; the
+	// kernel sets `PENDIN` here (macOS; Linux keeps the bit and retypes
+	// nothing), so the test sets it where the kernel does not.
+	t.c_lflag |= libc::ICANON | libc::ECHO | libc::PENDIN;
+	set(&tty, &t);
+	assert_eq!(
+		pty_support::keys_unread(&tty).expect("the count"),
+		None,
+		"the count was asked while the kernel would retype the input"
+	);
+	// SAFETY: a valid pollfd; the master is open for the call.
+	let out = {
+		let mut p = libc::pollfd { fd: master.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+		// SAFETY: one valid pollfd, a bounded wait.
+		assert!(unsafe { libc::poll(&raw mut p, 1, 200) } >= 0);
+		let mut buf = [0u8; 64];
+		if p.revents & libc::POLLIN == 0 {
+			Vec::new()
+		} else {
+			let n = master.read(&mut buf).unwrap_or(0);
+			buf[..n].to_vec()
+		}
+	};
+	assert!(out.is_empty(), "the terminal echoed the keys the count measured: {out:?}");
+	// Back in the editor's modes the keys are still there, and counted.
+	t.c_lflag &= !(libc::ICANON | libc::ECHO | libc::PENDIN);
+	set(&tty, &t);
+	assert_eq!(pty_support::keys_unread(&tty).expect("the count"), Some(3), "the keys typed ahead");
+}
+
 /// The same keys a key at a time, 60 ms apart ([`Pty::type_keys`]): the
 /// keys after the accepting key reach the terminal while the accepted line
 /// may still run, in the shell's modes or in the next editor's.
