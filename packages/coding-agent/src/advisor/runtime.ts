@@ -1541,11 +1541,14 @@ export class AdvisorRuntime {
 						// refused again, so it goes straight to the model fallback. A
 						// cyber-policy refusal is never resent to the model that refused it,
 						// stripped or not: each copy adds a refusal to the organization's record.
+						const cyberPolicyRefusal = AIError.isCyberPolicyRefusal(terminalFailure ?? err);
 						const strippingChangesBatch =
-							!AIError.isCyberPolicyRefusal(terminalFailure ?? err) &&
+							!cyberPolicyRefusal &&
 							this.#includeThinking &&
 							this.#renderPreparedDelta(preparedMessages, wip, false) !== renderBatch();
-						this.#includeThinking = false;
+						// A classifier refusal strips the primary's reasoning from later batches too. A cyber-policy
+						// refusal ends only the batch it answers: later batches keep what they carry.
+						if (!cyberPolicyRefusal) this.#includeThinking = false;
 						if (strippingChangesBatch) {
 							// Do NOT advance #seenContext here: the requeued batch is
 							// re-deduped by #prepareBatch on the next drain, so a mutation

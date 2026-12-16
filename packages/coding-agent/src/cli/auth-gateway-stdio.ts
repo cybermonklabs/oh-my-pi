@@ -131,21 +131,26 @@ export function createSelectorRouter(
 				return undefined;
 			}
 		});
+		// Whether the gateway would send this request to the candidate at
+		// `index`: admitted, with a credential dispatch can resolve under the
+		// session it uses (the registry's auth:none sentinel alone does not
+		// establish that). Judged as things are now.
+		const candidateCanServe = async (index: number): Promise<boolean> => {
+			const admission = admissions[index];
+			if (!admission || "status" in admission) return false;
+			try {
+				return await gatewayCanServe(storage, admission.model, admission.sessionId, req.signal);
+			} catch {
+				req.signal.throwIfAborted();
+				return false;
+			}
+		};
 		// A later candidate is a fallback only if the gateway would send this
-		// request to it: admitted, with a credential dispatch can resolve under
-		// the session it uses (the registry's auth:none sentinel alone does not
-		// establish that), and not skipped by this request's walk after a
-		// refusal. Each candidate judges the later ones as they are now.
+		// request to it and this request's walk does not skip it after a refusal.
+		// Each candidate judges the later ones as they are now.
 		const laterCandidateUsable = async (from: number): Promise<boolean> => {
 			for (let next = from; next < candidates.length; next++) {
-				if (walk.skips(candidates[next])) continue;
-				const admission = admissions[next];
-				if (!admission || "status" in admission) continue;
-				try {
-					if (await gatewayCanServe(storage, admission.model, admission.sessionId, req.signal)) return true;
-				} catch {
-					req.signal.throwIfAborted();
-				}
+				if (!walk.skips(candidates[next]) && (await candidateCanServe(next))) return true;
 			}
 			return false;
 		};
@@ -156,6 +161,10 @@ export function createSelectorRouter(
 			// selected model itself is sent, so its refusal reaches the client.
 			const admission = admissions[index];
 			if (index > 0 && admission && "status" in admission) continue;
+			// After the refusal, a candidate the gateway cannot send to is no
+			// answer to the refused request: it is passed over, so the refusal
+			// stays what the client gets when no other candidate serves.
+			if (walk.refused && !(await candidateCanServe(index))) continue;
 			// A later candidate that can serve could take this request, so fast-fail
 			// its rate limit and move on; the last usable candidate keeps its retries.
 			const nextCandidateUsable =

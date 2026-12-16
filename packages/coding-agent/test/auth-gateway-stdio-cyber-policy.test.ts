@@ -91,10 +91,12 @@ interface Setup {
 	anthropicRejects?: string[];
 	/** Anthropic models the upstream answers with HTTP 429 this many times (`Infinity`: always) before serving. */
 	rateLimited?: Record<string, number>;
+	/** Anthropic's provider has auth configured but no key to send (a key command printing nothing). */
+	keylessAnthropic?: boolean;
 }
 
 /** A router over `gpt-5.5` and its chain; `requests` counts each model's requests at the upstream. */
-function setup({ status, code, chain, anthropicRejects = [], rateLimited = {} }: Setup) {
+function setup({ status, code, chain, anthropicRejects = [], rateLimited = {}, keylessAnthropic = false }: Setup) {
 	mockSchedulerWaitWithClock();
 	const requests: Record<string, number> = {};
 	const server = Bun.serve({
@@ -133,7 +135,7 @@ function setup({ status, code, chain, anthropicRejects = [], rateLimited = {} }:
 	const authStorage = createInMemoryAuthStorage();
 	cleanups.push(() => authStorage.close());
 	authStorage.keys.setRuntime(OPENAI, "fixture-key");
-	authStorage.keys.setRuntime(ANTHROPIC, "fixture-key");
+	if (!keylessAnthropic) authStorage.keys.setRuntime(ANTHROPIC, "fixture-key");
 	const modelRegistry = new ModelRegistry(authStorage, root.join("models.yml"), {
 		cacheDbPath: root.join("models.db"),
 	});
@@ -154,7 +156,7 @@ function setup({ status, code, chain, anthropicRejects = [], rateLimited = {} }:
 	});
 	modelRegistry.registerProvider(ANTHROPIC, {
 		api: "anthropic-messages",
-		apiKey: "fixture-key",
+		apiKey: keylessAnthropic ? "!false" : "fixture-key",
 		baseUrl: server.url.origin,
 		models: [spec(SONNET), spec(HAIKU)],
 	});
@@ -282,5 +284,24 @@ describe("omp auth-gateway stdio after the selected OpenAI model rejects a reque
 		expect(response.status).toBe(200);
 		expect(await response.text()).toContain(`served by ${HAIKU}`);
 		expect(requests).toEqual({ [PRIMARY]: 1, [SONNET]: 1, [HAIKU]: 1 });
+	});
+
+	// A fallback the gateway cannot send to (no credential) answers before any request goes out: it is no answer
+	// to the refused request, so the client gets the refusal, not the fallback's credential error.
+	it("returns the refusal when the only other-family fallback has no credential", async () => {
+		const { router, requests } = setup({
+			status: 403,
+			code: "cyber_policy",
+			chain: [`${ANTHROPIC}/${SONNET}`, `${OPENAI}/${FALLBACK}`],
+			keylessAnthropic: true,
+		});
+
+		const response = await router.route(post(PRIMARY));
+
+		expect(requests).toEqual({ [PRIMARY]: 1 });
+		expect(response.status).toBe(400);
+		const text = await response.text();
+		expect(text).toContain("Synthetic fixture rejection");
+		expect(text).not.toContain("No credential available");
 	});
 });
