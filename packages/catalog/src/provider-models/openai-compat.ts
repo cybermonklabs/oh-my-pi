@@ -50,7 +50,15 @@ import {
 	type TokenCost,
 	runnerApiKind,
 } from "../types";
-import { discoveryFetch, isAnthropicOAuthToken, isRecord, toBoolean, toNumber, toPositiveNumber } from "../utils";
+import {
+	discoveryFetch,
+	isAnthropicOAuthToken,
+	isRecord,
+	toBoolean,
+	toInputCapabilities,
+	toNumber,
+	toPositiveNumber,
+} from "../utils";
 import { ALIBABA_TOKEN_PLAN_BASE_URL, parseAlibabaTokenPlanCredential } from "../wire/alibaba-token-plan";
 import { normalizeCharmHyperBaseUrl } from "../wire/charm-hyper";
 import { CLINEPASS_API_BASE_URL, clinePassClientHeaders } from "../wire/cline-pass";
@@ -128,14 +136,6 @@ function toModelName(value: unknown, fallback: string): string {
 	}
 	const trimmed = value.trim();
 	return trimmed.length > 0 ? trimmed : fallback;
-}
-
-function toInputCapabilities(value: unknown): ("text" | "image")[] {
-	if (!Array.isArray(value)) {
-		return ["text"];
-	}
-	const supportsImage = value.some(item => item === "image");
-	return supportsImage ? ["text", "image"] : ["text"];
 }
 
 /**

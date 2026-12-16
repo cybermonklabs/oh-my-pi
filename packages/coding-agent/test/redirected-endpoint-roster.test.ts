@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, setSystemTime, test, vi } from
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { FetchImpl, Model } from "@oh-my-pi/pi-ai";
+import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai";
+import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import * as compatProviders from "@oh-my-pi/pi-catalog/compat/providers";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { readModelCache, writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
@@ -10,8 +11,9 @@ import { getBundledModel, getBundledModels, isGeneratedProvider } from "@oh-my-p
 import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models";
 import { type ModelKind, modelKind, type ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { resetSettingsForTest } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { cfgExtendedContext } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 
 type Json = Record<string, unknown>;
@@ -1023,6 +1025,225 @@ describe("ModelRegistry runtime discovery", () => {
 			const registry = newRegistry(fetch);
 			await registry.refreshProvider("capped", "online");
 			expect(registry.find("capped", "gpt-5")?.maxTokens).toBe(1_000);
+		});
+
+		test("a configured window below the listed output caps the output", async () => {
+			const overrides = { "claude-haiku-5-5": { contextWindow: 500 } };
+			writeRawModelsJson({
+				claude: { api: "anthropic-messages", baseUrl: `${ROOT}/claude`, ...credentials, modelOverrides: overrides },
+				anthropic: { baseUrl: `${ROOT}/anthropic`, ...credentials, modelOverrides: overrides },
+			});
+			const haikuRow = { id: "claude-haiku-5-5", max_input_tokens: 4_096, max_tokens: 900 };
+			const fetch = routes({
+				[`${ROOT}/claude/v1/models`]: { data: [haikuRow] },
+				[`${ROOT}/anthropic/v1/models*`]: { data: [haikuRow] },
+			});
+			const limits = (registry: ModelRegistry) =>
+				["claude", "anthropic"].map(provider => {
+					const model = registry.find(provider, "claude-haiku-5-5");
+					return [model?.contextWindow, model?.maxTokens];
+				});
+			const registry = newRegistry(fetch);
+			await registry.refreshProvider("claude", "online");
+			await registry.refreshProvider("anthropic", "online");
+			const expected = [
+				[500, 500],
+				[500, 500],
+			];
+			expect(limits(registry)).toEqual(expected);
+			expect(limits(newRegistry(offline))).toEqual(expected);
+		});
+
+		test("the output cap follows every window a price tier or a scope selects, and comes back with the wider one", async () => {
+			writeRawModelsJson({ openai: { baseUrl: `${ROOT}/openai/v1`, ...credentials } });
+			const fetch = routes({
+				[`${ROOT}/openai/v1/models*`]: {
+					data: [{ id: "gpt-5.6", context_length: 300_000, max_completion_tokens: 290_000 }],
+				},
+			});
+			const testSettings = Settings.isolated();
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch, settings: testSettings });
+			await registry.refreshProvider("openai", "online");
+			// The standard price tier ends at 272,000 input tokens.
+			const standard = registry.find("openai", "gpt-5.6");
+			if (!standard) throw new Error("Expected the listed gpt-5.6 row");
+			const fittedUp = registry.fitContextWindow(standard, Settings.isolated({ extendedContext: true }));
+			cfgExtendedContext.set(testSettings, true);
+			expect(cfgExtendedContext.get(testSettings)).toBe(true);
+			await registry.reapplyModelPolicies();
+			const extended = registry.find("openai", "gpt-5.6");
+			if (!extended) throw new Error("Expected the listed gpt-5.6 row");
+			const fittedDown = registry.fitContextWindow(extended, Settings.isolated({ extendedContext: false }));
+			expect(
+				[standard, fittedUp, extended, fittedDown].map(model => [model.contextWindow, model.maxTokens]),
+			).toEqual([
+				[272_000, 272_000],
+				[300_000, 290_000],
+				[300_000, 290_000],
+				[272_000, 272_000],
+			]);
+		});
+
+		test("a listed pro alias that does not reason sends no reasoning mode", async () => {
+			writeRawModelsJson({ openai: { baseUrl: `${ROOT}/openai/v1`, ...credentials } });
+			const fetch = routes({
+				[`${ROOT}/openai/v1/models*`]: { data: [{ id: "gpt-5.6-sol-pro", supports_reasoning: false }] },
+			});
+			const registry = newRegistry(fetch);
+			await registry.refreshProvider("openai", "online");
+			const model = registry.find("openai", "gpt-5.6-sol-pro") as Model<"openai-responses"> | undefined;
+			if (!model) throw new Error("Expected the listed gpt-5.6-sol-pro row");
+			const context: Context = { messages: [{ role: "user", content: "hello", timestamp: 0 }] };
+			expect([model.reasoning, buildParams(model, context, undefined, undefined).params.reasoning]).toEqual([
+				false,
+				undefined,
+			]);
+		});
+
+		test("a configured reasoning: true on a row its endpoint says does not reason reaches the request", async () => {
+			const listing = routes({
+				[`${ROOT}/openai/v1/models*`]: { data: [{ id: "gpt-5.6", supports_reasoning: false }] },
+			});
+			const context: Context = { messages: [{ role: "user", content: "hello", timestamp: 0 }] };
+			const sent = async (openai: Record<string, unknown>) => {
+				rewriteModelsJson({ openai: { baseUrl: `${ROOT}/openai/v1`, ...credentials, ...openai } });
+				const registry = newRegistry(listing);
+				await registry.refreshProvider("openai", "online");
+				const model = registry.find("openai", "gpt-5.6") as Model<"openai-responses"> | undefined;
+				if (!model) throw new Error("Expected the listed gpt-5.6 row");
+				return [
+					model.reasoning,
+					buildParams(model, context, { reasoning: Effort.High }, undefined).params.reasoning,
+				];
+			};
+			writeRawModelsJson({});
+			expect([await sent({}), await sent({ modelOverrides: { "gpt-5.6": { reasoning: true } } })]).toEqual([
+				[false, undefined],
+				[true, { effort: "high", summary: "auto" }],
+			]);
+		});
+
+		test("the endpoint's description outranks the catalog's corrections, also after a restart", async () => {
+			// The catalog pins Haiku 5.5 and GPT-5.4 at 1,000,000/128,000 with images (and Haiku's
+			// reasoning) for vendor lists that say nothing; this endpoint says otherwise.
+			writeRawModelsJson({
+				claude: { api: "anthropic-messages", baseUrl: `${ROOT}/claude`, ...credentials },
+				gpt: { api: "openai-responses", baseUrl: `${ROOT}/gpt/v1`, ...credentials },
+				anthropic: { baseUrl: `${ROOT}/anthropic`, ...credentials },
+				openai: { baseUrl: `${ROOT}/openai/v1`, ...credentials },
+			});
+			const haikuRow = {
+				id: "claude-haiku-5-5",
+				max_input_tokens: 90_000,
+				max_tokens: 900,
+				input_modalities: ["text"],
+				supports_reasoning: false,
+			};
+			const gptRow = { id: "gpt-5.4", context_length: 200_000 };
+			const fetch = routes({
+				[`${ROOT}/claude/v1/models`]: { data: [haikuRow] },
+				[`${ROOT}/anthropic/v1/models*`]: { data: [haikuRow] },
+				[`${ROOT}/gpt/v1/models`]: { data: [gptRow] },
+				[`${ROOT}/openai/v1/models*`]: { data: [gptRow] },
+			});
+			const haiku = (registry: ModelRegistry, provider: string) => {
+				const model = registry.find(provider, "claude-haiku-5-5");
+				return (
+					model && {
+						contextWindow: model.contextWindow,
+						maxTokens: model.maxTokens,
+						input: model.input,
+						reasoning: model.reasoning,
+						thinking: model.thinking,
+					}
+				);
+			};
+			const described = (registry: ModelRegistry) => ({
+				claude: haiku(registry, "claude"),
+				anthropic: haiku(registry, "anthropic"),
+				gpt: registry.find("gpt", "gpt-5.4")?.contextWindow,
+				openai: registry.find("openai", "gpt-5.4")?.contextWindow,
+			});
+			const endpointHaiku = {
+				contextWindow: 90_000,
+				maxTokens: 900,
+				input: ["text" as const],
+				reasoning: false,
+				thinking: undefined,
+			};
+			const expected = { claude: endpointHaiku, anthropic: endpointHaiku, gpt: 200_000, openai: 200_000 };
+			const registry = newRegistry(fetch);
+			for (const provider of ["claude", "gpt", "anthropic", "openai"]) {
+				await registry.refreshProvider(provider, "online");
+			}
+			expect(described(registry)).toEqual(expected);
+			// A restart rebuilds the cached rows.
+			expect(described(newRegistry(offline))).toEqual(expected);
+		});
+
+		test("a vendor-protocol entry's cached list belongs to its protocol, endpoint and key", async () => {
+			const claude = { api: "anthropic-messages", baseUrl: `${ROOT}/a`, ...credentials };
+			const team = { api: "openai-responses", baseUrl: `${ROOT}/t/v1`, ...credentials };
+			writeRawModelsJson({ claude, team });
+			const haikuRow = {
+				id: "claude-haiku-5-5",
+				max_input_tokens: 90_000,
+				max_tokens: 900,
+				input_modalities: ["text"],
+				supports_reasoning: false,
+			};
+			const listing = routes({
+				[`${ROOT}/a/v1/models`]: { data: [haikuRow] },
+				[`${ROOT}/t/v1/models`]: { data: [{ id: "gpt-endpoint-t-4172" }] },
+			});
+			const first = newRegistry(listing);
+			await first.refreshProvider("claude", "online");
+			await first.refreshProvider("team", "online");
+			// Every request fails from here on, so only a cached list could be offered.
+			const offeredAfter: Array<readonly [string, string[], string[]]> = [];
+			for (const [change, name, changed] of [
+				["endpoint", "claude", { claude: { ...claude, baseUrl: `${ROOT}/b` }, team }],
+				["key", "claude", { claude: { ...claude, ["api" + "Key"]: "other-key" }, team }],
+				["protocol", "team", { claude, team: { ...team, api: "google-generative-ai" } }],
+			] as const) {
+				rewriteModelsJson(changed);
+				const registry = newRegistry(offline);
+				const atStart = listed(registry, name);
+				await registry.refreshProvider(name, "online");
+				offeredAfter.push([change, atStart, listed(registry, name)]);
+			}
+			expect(offeredAfter).toEqual([
+				["endpoint", [], []],
+				["key", [], []],
+				["protocol", [], []],
+			]);
+			// The entries as they were still read their own lists, as their endpoints described them.
+			rewriteModelsJson({ claude, team });
+			const restored = newRegistry(offline);
+			expect([listed(restored, "claude"), listed(restored, "team")]).toEqual([
+				["claude-haiku-5-5"],
+				["gpt-endpoint-t-4172"],
+			]);
+			expect(restored.find("claude", "claude-haiku-5-5")?.contextWindow).toBe(90_000);
+		});
+
+		test("a removed override gives back the endpoint's own value after an offline restart", async () => {
+			const claude = { api: "anthropic-messages", baseUrl: `${ROOT}/claude`, ...credentials };
+			writeRawModelsJson({
+				claude: { ...claude, modelOverrides: { "claude-haiku-5-5": { contextWindow: 50_000 } } },
+			});
+			const fetch = routes({
+				[`${ROOT}/claude/v1/models`]: {
+					data: [{ id: "claude-haiku-5-5", max_input_tokens: 90_000, max_tokens: 900 }],
+				},
+			});
+			const registry = newRegistry(fetch);
+			await registry.refreshProvider("claude", "online");
+			const overridden = registry.find("claude", "claude-haiku-5-5");
+			expect([overridden?.contextWindow, overridden?.maxTokens]).toEqual([50_000, 900]);
+			rewriteModelsJson({ claude });
+			const restored = newRegistry(offline).find("claude", "claude-haiku-5-5");
+			expect([restored?.contextWindow, restored?.maxTokens]).toEqual([90_000, 900]);
 		});
 
 		test("a vendor-protocol entry's cached list is asked again after thirty minutes", async () => {
