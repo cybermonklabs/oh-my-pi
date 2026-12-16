@@ -3,7 +3,11 @@ import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { $ } from "bun";
 import { resolveCrossBuild } from "../packages/coding-agent/scripts/build-binary";
-import { buildVersionDefine, compileCodingAgent, releaseBuildVersion } from "../packages/coding-agent/scripts/compile-binary";
+import {
+	buildVersionDefine,
+	compileCodingAgent,
+	releaseBuildVersion,
+} from "../packages/coding-agent/scripts/compile-binary";
 
 const repoRoot = path.join(import.meta.dir, "..");
 
@@ -104,7 +108,10 @@ describe("build version stamp", () => {
 	it("compiles the stamp in, so the running environment cannot change it", async () => {
 		using temp = TempDir.createSync("@omp-build-version-");
 		const outfile = await compileProbe(temp, "18.18.6-sami.20261215-204018");
-		const result = await $`${outfile}`.env({ ...process.env, PI_BUILD_VERSION: "spoofed" }).quiet().nothrow();
+		const result = await $`${outfile}`
+			.env({ ...process.env, PI_BUILD_VERSION: "spoofed" })
+			.quiet()
+			.nothrow();
 		expect(result.exitCode).toBe(0);
 		expect(result.text().trim()).toBe('"18.18.6-sami.20261215-204018"');
 	}, 30_000);
@@ -112,7 +119,10 @@ describe("build version stamp", () => {
 	it("compiles an empty stamp into an unstamped build, so the environment cannot set one", async () => {
 		using temp = TempDir.createSync("@omp-build-version-");
 		const outfile = await compileProbe(temp, undefined);
-		const result = await $`${outfile}`.env({ ...process.env, PI_BUILD_VERSION: "spoofed" }).quiet().nothrow();
+		const result = await $`${outfile}`
+			.env({ ...process.env, PI_BUILD_VERSION: "spoofed" })
+			.quiet()
+			.nothrow();
 		expect(result.exitCode).toBe(0);
 		expect(result.text().trim()).toBe('""');
 	}, 30_000);
