@@ -2731,17 +2731,44 @@ pub unsafe fn prefer_oom_kill() {
 #[cfg(all(test, target_os = "linux"))]
 const ALONE: &str = "OMP_BUILTINS_TEST_ALONE";
 
+/// Set in the process [`alone`] starts, to the file where its test says it
+/// skipped ([`say_skip`]).
+#[cfg(all(test, target_os = "linux"))]
+const ALONE_SKIPS: &str = "OMP_BUILTINS_TEST_ALONE_SKIPS";
+
 /// How long a test run alone ([`alone`]) may take before it is killed.
 #[cfg(all(test, target_os = "linux"))]
 const ALONE_FOR: Duration = Duration::from_secs(120);
+
+/// Says that the running test checked nothing, and why: `skipping: <why>`
+/// in its record, and, in a process [`alone`] started, in the file the test
+/// that started it reads back, which says it in its own record. libtest
+/// keeps a passing test's output to itself, so a skip said only there would
+/// reach no reader, and the summary would read a check that could not fail
+/// as a pass. Only this call says a skip there: the other output of the
+/// body stays in its process, whatever its words.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn say_skip(why: &str) {
+	use std::io::Write as _;
+
+	eprintln!("skipping: {why}");
+	if let Some(path) = std::env::var_os(ALONE_SKIPS) {
+		let mut skips = std::fs::OpenOptions::new()
+			.append(true)
+			.open(&path)
+			.unwrap_or_else(|e| panic!("open {path:?}, the file alone named: {e}"));
+		writeln!(skips, "{}", why.replace('\n', " ")).unwrap();
+	}
+}
 
 /// Run test `name` of module `module` (its `module_path!()`) again, alone,
 /// in a process of its own whose environment adds `env`, and fail where it
 /// fails there; true in that process, where the caller runs the test's
 /// body. A change of the process's state there (its OOM adjustment, its
 /// `PATH`) reaches no other test: under libtest (`cargo test`, Bazel) the
-/// tests share their process. The process is killed and reaped where it
-/// outlasts [`ALONE_FOR`], and ends with this one.
+/// tests share their process. A skip the body says there ([`say_skip`]) is
+/// said here too. The process is killed and reaped where it outlasts
+/// [`ALONE_FOR`], and ends with this one.
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) fn alone(module: &str, name: &str, env: &[(&str, &std::ffi::OsStr)]) -> bool {
 	use std::{
@@ -2755,11 +2782,15 @@ pub(crate) fn alone(module: &str, name: &str, env: &[(&str, &std::ffi::OsStr)]) 
 	}
 	// The test's path below the crate.
 	let module = module.split_once("::").map_or("", |(_, below)| below);
+	let skips = tempfile::NamedTempFile::new().unwrap();
 	let mut command = Command::new(std::env::current_exe().unwrap());
 	command
 		.arg("--exact")
 		.arg(format!("{module}::{name}"))
+		// The test may be one that runs only in a child process (#[ignore]).
+		.arg("--include-ignored")
 		.env(ALONE, "1")
+		.env(ALONE_SKIPS, skips.path())
 		.envs(env.iter().copied())
 		.stdin(Stdio::null())
 		.stdout(Stdio::piped())
@@ -2810,32 +2841,59 @@ pub(crate) fn alone(module: &str, name: &str, env: &[(&str, &std::ffi::OsStr)]) 
 	let status = status.unwrap_or_else(|| panic!("the test alone ran past {ALONE_FOR:?}: {said}"));
 	assert!(status.success(), "the test alone failed: {said}");
 	assert!(said.contains("1 passed"), "the process ran no test: {said}");
+	// The body's skip is this test's skip: say it here, in this test's
+	// record.
+	for why in std::fs::read_to_string(skips.path()).unwrap().lines() {
+		eprintln!("skipping: {why}");
+	}
 	false
 }
 
 /// For test `name` of module `module` (its `module_path!()`): its OOM
 /// adjustment in a process of its own ([`alone`]), lowered there below 1000
-/// where it was 1000; `None` in the process that ran it there, and where
-/// the kernel keeps it at 1000 (a privileged writer set that as the
-/// minimum), so a test that reads 1000 in a child cannot tell whether the
-/// child's spawn set it. A test that a tool process of this build runs (a
+/// where it was 1000 ([`lowered_score`]); `None` in the process that ran it
+/// there, and where that gives no baseline, where the test skips and says
+/// why ([`say_skip`]). A test that a tool process of this build runs (a
 /// bash tool command) starts at 1000; the value of the test runner itself
 /// never changes.
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) fn below_tool_score(module: &str, name: &str) -> Option<String> {
+	below_tool_score_at(module, name, std::path::Path::new("/proc/self/oom_score_adj"))
+}
+
+/// [`below_tool_score`], with the OOM adjustment read from `score`.
+#[cfg(all(test, target_os = "linux"))]
+fn below_tool_score_at(module: &str, name: &str, score: &std::path::Path) -> Option<String> {
 	if !alone(module, name, &[]) {
 		return None;
 	}
-	let score = "/proc/self/oom_score_adj";
-	if std::fs::read_to_string(score).ok()?.trim() == "1000" {
+	match lowered_score(score) {
+		Ok(baseline) => Some(baseline),
+		Err(why) => {
+			say_skip(&why);
+			None
+		},
+	}
+}
+
+/// The OOM adjustment in `score`, lowered from 1000 to 999 where it was
+/// 1000, as read back; `Err` with the reason to skip where it stays at 1000
+/// (the kernel keeps it there: a privileged writer set that as the
+/// minimum), so a test that reads 1000 in a child cannot tell whether the
+/// child's spawn set it, and where the file cannot be read.
+#[cfg(all(test, target_os = "linux"))]
+fn lowered_score(score: &std::path::Path) -> Result<String, String> {
+	let read = || {
+		std::fs::read_to_string(score).map_err(|e| format!("the OOM adjustment in {score:?} cannot be read: {e}"))
+	};
+	if read()?.trim() == "1000" {
 		let _ = std::fs::write(score, "999");
 	}
-	let baseline = std::fs::read_to_string(score).ok()?;
+	let baseline = read()?;
 	if baseline.trim() == "1000" {
-		eprintln!("skipping: this process's OOM adjustment cannot go below 1000");
-		return None;
+		return Err("this process's OOM adjustment cannot go below 1000".to_owned());
 	}
-	Some(baseline)
+	Ok(baseline)
 }
 
 impl ChildEnv {
@@ -4111,6 +4169,145 @@ mod testing {
 		file
 	}
 
+	/// The fixture of [`a_skip_in_the_process_run_alone_is_said_by_its_test`]:
+	/// a test whose body, run alone, prints an ordinary line that starts
+	/// like a skip, and then skips.
+	#[cfg(target_os = "linux")]
+	#[test]
+	#[ignore = "run as a child process by a_skip_in_the_process_run_alone_is_said_by_its_test"]
+	fn a_body_that_skips_alone() {
+		if !super::alone(module_path!(), "a_body_that_skips_alone", &[]) {
+			return;
+		}
+		println!("skipped: this line is the body's own output, not a skip");
+		println!("skipping: this line is the body's own output, not a skip");
+		super::say_skip("this fixture's body checks no property");
+	}
+
+	/// Failure mode: a test whose body skips in the process
+	/// [`super::alone`] ran it in passes in silence, so its row reads a
+	/// check that could not fail as a pass; or the body's ordinary output
+	/// reaches the test's record, where a line that starts like a skip
+	/// reads as one. The fixture ([`a_body_that_skips_alone`]) runs as its
+	/// own test, which runs its body alone, as any test does.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_skip_in_the_process_run_alone_is_said_by_its_test() {
+		let output = std::process::Command::new(std::env::current_exe().unwrap())
+			.args(["--ignored", "--exact", "host::testing::a_body_that_skips_alone", "--show-output"])
+			.env_remove(super::ALONE)
+			.env_remove(super::ALONE_SKIPS)
+			.stdin(std::process::Stdio::null())
+			.output()
+			.unwrap();
+		let said = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+		assert!(output.status.success() && said.contains("1 passed"), "the fixture did not pass: {said}");
+		assert!(
+			said.lines().any(|line| line == "skipping: this fixture's body checks no property"),
+			"the skip of the process run alone is not in its test's record: {said}"
+		);
+		assert!(!said.contains("the body's own output"), "the body's own output reached its test's record: {said}");
+	}
+
+	/// The fixture of [`a_score_that_cannot_be_read_is_said_by_its_test`]: a
+	/// score test whose OOM adjustment, run alone, cannot be read.
+	#[cfg(target_os = "linux")]
+	#[test]
+	#[ignore = "run as a child process by a_score_that_cannot_be_read_is_said_by_its_test"]
+	fn a_body_whose_score_cannot_be_read() {
+		let missing = std::path::Path::new("/proc/self/no_oom_score_adj");
+		let baseline = super::below_tool_score_at(module_path!(), "a_body_whose_score_cannot_be_read", missing);
+		assert_eq!(baseline, None, "a baseline was taken from a file that does not exist");
+	}
+
+	/// Failure mode: an OOM adjustment that cannot be read gives no
+	/// baseline and the score tests return in silence, a check that could
+	/// not fail read as a pass, where they must skip and say why in their
+	/// own record. The fixture ([`a_body_whose_score_cannot_be_read`]) runs
+	/// as its own test, which runs its body alone, as the score tests do.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_score_that_cannot_be_read_is_said_by_its_test() {
+		let output = std::process::Command::new(std::env::current_exe().unwrap())
+			.args(["--ignored", "--exact", "host::testing::a_body_whose_score_cannot_be_read", "--show-output"])
+			.env_remove(super::ALONE)
+			.env_remove(super::ALONE_SKIPS)
+			.stdin(std::process::Stdio::null())
+			.output()
+			.unwrap();
+		let said = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+		assert!(output.status.success() && said.contains("1 passed"), "the fixture did not pass: {said}");
+		assert!(
+			said.lines().any(|line| line.starts_with("skipping: the OOM adjustment in") && line.contains("cannot be read")),
+			"the unreadable score is not said in its test's record: {said}"
+		);
+	}
+
+	/// A file that reads what it was given and refuses every writer, root
+	/// included: a memfd sealed against writes, opened again by its path
+	/// below `/proc/self/fd`. It stands for a `/proc/<pid>/oom_score_adj`
+	/// the kernel keeps at 1000 (a minimum a privileged writer set), which
+	/// a file of mode 0444 does not: root writes that one.
+	#[cfg(target_os = "linux")]
+	struct SealedScore(std::fs::File);
+
+	#[cfg(target_os = "linux")]
+	impl SealedScore {
+		/// A sealed file holding `text`.
+		fn new(text: &[u8]) -> Self {
+			use std::{io::Write as _, os::fd::FromRawFd as _};
+
+			// SAFETY: a static C name; the call returns an owned fd or -1.
+			let fd = unsafe { libc::memfd_create(c"oom_score_adj".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+			assert!(fd >= 0, "memfd_create: {}", io::Error::last_os_error());
+			// SAFETY: the fd is fresh from memfd_create and nothing else owns it.
+			let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+			file.write_all(text).unwrap();
+			let seals = libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+			// SAFETY: F_ADD_SEALS takes an int argument and the fd is open.
+			let sealed = unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&file), libc::F_ADD_SEALS, seals) };
+			assert_eq!(sealed, 0, "F_ADD_SEALS: {}", io::Error::last_os_error());
+			Self(file)
+		}
+
+		/// The path that opens the file again: its read gives the text, and
+		/// every write through it is refused.
+		fn path(&self) -> PathBuf {
+			PathBuf::from(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&self.0)))
+		}
+	}
+
+	/// Failure mode: an OOM adjustment that cannot be lowered from 1000
+	/// passes as a baseline, and the score tests then pass where a child
+	/// only inherits the 1000 its host has. A sealed file stands for the
+	/// refused write, so the rule is checked as every user, root included.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_score_that_stays_at_1000_is_no_baseline() {
+		let score = SealedScore::new(b"1000\n");
+		let why = super::lowered_score(&score.path()).expect_err("a baseline of 1000 was taken");
+		assert!(why.contains("cannot go below 1000"), "the reason names another fault: {why}");
+		assert_eq!(
+			std::fs::read_to_string(score.path()).unwrap(),
+			"1000\n",
+			"the seal let the write through, so the file stands for no refusal"
+		);
+	}
+
+	/// Failure mode: [`super::lowered_score`] takes no baseline where the
+	/// value can be lowered, so every test that needs one skips on a host
+	/// that could run it. The control of
+	/// [`a_score_that_stays_at_1000_is_no_baseline`] and
+	/// [`a_score_that_cannot_be_read_is_said_by_its_test`].
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_score_that_can_be_lowered_is_the_baseline() {
+		let dir = tempfile::tempdir().unwrap();
+		let score = dir.path().join("oom_score_adj");
+		std::fs::write(&score, "1000\n").unwrap();
+		assert_eq!(super::lowered_score(&score).unwrap().trim(), "999");
+	}
+
 	/// Failure mode: a program a builtin starts, its child included, keeps
 	/// Oh My Pi's OOM adjustment, so the kernel, picking one process to kill
 	/// for lack of memory, may kill Oh My Pi in its place; or the spawn
@@ -4204,7 +4401,7 @@ mod testing {
 		// SAFETY: as above.
 		unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 1 as libc::c_ulong) };
 		if !refused {
-			eprintln!("skipping: a process that is not dumpable still writes its own OOM adjustment here");
+			super::say_skip("a process that is not dumpable still writes its own OOM adjustment here");
 			return;
 		}
 		let output = output.unwrap();
