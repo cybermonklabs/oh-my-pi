@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Added
+
+- `grep.maxColumns` sets how many bytes of each matched line `grep` shows (512 by default); at `0`, a matched line up to 47,104 bytes comes back whole and a longer one comes back windowed around its match, while context lines keep the 512-byte cut
+
+### Fixed
+
+- `edit` no longer accepts an anchor on a `grep` row the result cap left out, including a row of a pattern that spans lines, nor on a line that only the text of a `grep` continuation line or an `ast_grep` capture line names (such as `7: value`), nor on a line `ast_grep` printed only part of; after a restart its check for possibly cut lines also follows a `grep.maxColumns` below 512
+- `grep` names a line cut in its column notice only when the result shows that line
+- A multi-file `grep` whose matches span lines names in its per-file cap notice only files whose section the 50 KB result cap kept whole
+- With `tools.artifactSpillThreshold` below 50 KB, `grep` caps its own result at that threshold instead of having it spilled after its rows were recorded as seen
+- In a session, `ast_grep` caps a result past `tools.artifactSpillThreshold` itself, saves the full text as an artifact the notice links (`Read artifact://N for full output`), and records as seen only the rows its view shows; before, the spill cut its rows after they were recorded as seen
+- `grep`'s byte-cap notice no longer ends with a `Use :N to continue` read selector, which named a line of no file
+
 ## [18.18.6] - 2026-11-09
 
 ### Added

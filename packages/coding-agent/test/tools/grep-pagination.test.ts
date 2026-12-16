@@ -128,6 +128,48 @@ describe("grep file pagination", () => {
 		expect(text).toContain(`More than 20 matches in ${whole.map(name => `${name}.txt`).join(", ")};`);
 	});
 
+	it("names only capped files whose section survives the byte cap when matches span lines", async () => {
+		// Each match is one row of two lines just under the 512-byte column, so about four files fit.
+		const filler = "x".repeat(480);
+		const names = Array.from({ length: 25 }, (_, index) => `f${String(index).padStart(2, "0")}`);
+		for (const name of names) {
+			await Bun.write(
+				path.join(cwd, `${name}.txt`),
+				// A `sep` line between blocks keeps each match its own row; adjacent matches merge into one.
+				Array.from(
+					{ length: 21 },
+					(_, index) => `needle ${name} ${index}\ntail-${name}-${index}-${filler}\nsep`,
+				).join("\n"),
+			);
+		}
+		const result = await newTool({ context: 0 }).execute("wide-blocks", {
+			pattern: "needle \\S+ \\d+\\ntail-",
+			path: ".",
+		});
+		const text = textOf(result);
+		expect(result.details?.truncation?.truncated).toBe(true);
+		// A file's section is whole when the last line of its 20th match is still in the text.
+		const whole = names.filter(name => text.includes(`tail-${name}-19-`));
+		expect(whole.length).toBeGreaterThan(0);
+		expect(whole.length).toBeLessThan(5);
+		expect(text).toContain(`More than 20 matches in ${whole.map(name => `${name}.txt`).join(", ")};`);
+	});
+
+	it("names every capped file when matches span lines and nothing cuts the result", async () => {
+		for (const name of ["a", "b"]) {
+			await Bun.write(
+				path.join(cwd, `${name}.txt`),
+				Array.from({ length: 21 }, (_, index) => `needle ${name} ${index}\ntail-${name}-${index}\nsep`).join("\n"),
+			);
+		}
+		const result = await newTool({ context: 0 }).execute("uncut-blocks", {
+			pattern: "needle \\S+ \\d+\\ntail-",
+			path: ".",
+		});
+		expect(result.details?.truncation?.truncated).not.toBe(true);
+		expect(textOf(result)).toContain("More than 20 matches in a.txt, b.txt;");
+	});
+
 	it("names only capped files the result renders in full", async () => {
 		for (const name of ["a.txt", "b.txt"]) {
 			await Bun.write(path.join(cwd, name), Array.from({ length: 30 }, (_, index) => `needle ${index}`).join("\n"));

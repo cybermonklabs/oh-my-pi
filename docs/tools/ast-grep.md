@@ -50,6 +50,8 @@ Pattern grammar and language support exposed to the model:
    - an optional `meta: NAME=value, …` line per match when ast-grep captured metavariables.
 - If no matches are found, text is `No matches found` or `No matches found. Parse issues mean the query may be mis-scoped; narrow \`path\` before concluding absence.` plus formatted parse issues.
 - If the wrapper truncates visible results, the text ends with `Result limit reached; narrow path or use skip to page through results.`
+- In a session whose spill applies, a text past `tools.artifactSpillThreshold` stops there (`truncateHead()`, room kept for the limit and parse notices after the cut). The full text is saved with `sessionManager.saveArtifact()` and the `meta.truncation` notice links it (`Read artifact://N for full output`), with no `:N` selector, so the spill never cuts out rows already recorded as seen and the whole result stays readable.
+- For `edit`, a printed line counts as seen only when it is the whole source line of the tagged snapshot (`EditStore.byHashText()`): a match inside a longer line prints only part of it. Seen lines come from each row's own line number, never from the output text, so a capture line such as `7: x` after `meta:` counts as nothing.
 - `details` includes counts and metadata, not full match payloads:
    - `matchCount`, `fileCount`, `filesSearched`, `limitReached`
    - optional `parseErrors`, `parseErrorsTotal`, `scopePath`, `searchPath`, `cwd`, `files`, `fileMatches`, `displayContent`, `meta`
@@ -101,6 +103,7 @@ Pattern grammar and language support exposed to the model:
 - Wrapper-visible result cap: `DEFAULT_AST_LIMIT = 50` in `packages/coding-agent/src/tools/ast-grep.ts`.
    - Single-target calls rely on the native default limit of 50 in `crates/pi-natives/src/ast.rs`.
    - Multi-target calls fetch `skip + 50 + 1` matches per target, then re-page after global sort.
+- Text cap: `tools.artifactSpillThreshold` bytes, only where the session's spill applies (`toolContext.sessionManager`); the full text is then saved as an artifact. None otherwise.
 - Native `limit` is clamped to at least `1`; omitted `offset` defaults to `0` in `crates/pi-natives/src/ast.rs`.
 - Parse issues are rendered with at most `PARSE_ERRORS_LIMIT = 20` lines in `packages/tui/src/render/render-utils.ts`; `capParseErrors()` also caps `details.parseErrors` to those 20 unique entries, with `details.parseErrorsTotal` holding the pre-cap deduplicated total.
 - Directory scans use `include_hidden: true`, `use_gitignore: true`, and skip `node_modules` unless the glob text explicitly mentions `node_modules` in `crates/pi-natives/src/ast.rs`.

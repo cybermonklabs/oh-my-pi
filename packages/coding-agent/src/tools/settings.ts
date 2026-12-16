@@ -524,6 +524,27 @@ export const cfgGrepContextAfter = register({
 	},
 });
 
+export const cfgGrepMaxColumns = register({
+	id: "grep.maxColumns",
+	type: "number",
+	default: 512,
+	ui: {
+		tab: "tools",
+		group: "Grep & Browser",
+		label: "Grep Max Columns",
+		description:
+			"Per-line byte cap for grep match lines: a wider one shows a window around its match. Context lines keep at most 512 bytes. 0 cuts only match lines over 47,104 bytes, the most one grep result line can hold.",
+		options: [
+			{ value: "0", label: "Off", description: "Cut only match lines over 47,104 bytes" },
+			{ value: "256", label: "256", description: "Tight" },
+			{ value: "512", label: "512", description: "Default" },
+			{ value: "1024", label: "1024" },
+			{ value: "2048", label: "2048" },
+			{ value: "4096", label: "4096", description: "Loose" },
+		],
+	},
+});
+
 export const cfgAstGrepEnabled = register({
 	id: "astGrep.enabled",
 	type: "boolean",

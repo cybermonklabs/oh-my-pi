@@ -20,6 +20,10 @@ import { getEditStore } from "@oh-my-pi/pi-coding-agent/edit/store";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
+import { AstGrepTool } from "@oh-my-pi/pi-coding-agent/tools/ast-grep";
+import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
 import { cfgReadSummarizeEnabled, cfgToolsOutputMaxColumns } from "@oh-my-pi/pi-coding-agent/tools/settings";
@@ -35,8 +39,8 @@ function textOutput(result: AgentToolResult<unknown>): string {
 		.join("\n");
 }
 
-function createSession(cwd: string): ToolSession {
-	const settings = Settings.isolated();
+function createSession(cwd: string, overrides: Record<string, unknown> = {}): ToolSession {
+	const settings = Settings.isolated(overrides);
 	cfgToolsOutputMaxColumns.set(settings, COLUMN_CAP);
 	cfgReadSummarizeEnabled.set(settings, false);
 	return {
@@ -276,6 +280,528 @@ describe("read tool column truncation vs hashline snapshot", () => {
 			input: `[${filePath}#${tag}]\nPUT 1.=1:\n+NOTE: cut\n`,
 		});
 		expect(textOutput(result)).toContain("grep-wide.txt:1:raw");
+		expect(await fs.readFile(filePath, "utf8")).toBe(original);
+	});
+
+	it("treats a grep match line shown whole at grep.maxColumns 0 as seen whole", async () => {
+		const filePath = path.join(tmpDir, "grep-whole.txt");
+		const longLine = `note: ${"abcdefghij".repeat(80)} END-OF-LINE-TAIL`;
+		await fs.writeFile(filePath, `${longLine}\n`);
+		const session = createSession(tmpDir, { "grep.maxColumns": 0 });
+		const grepText = textOutput(
+			await new GrepTool(session).execute("grep-whole", {
+				pattern: "note:",
+				path: filePath,
+			}),
+		);
+		expect(grepText).toContain("END-OF-LINE-TAIL");
+		const tag = getEditStore(session).headHash(filePath);
+		expect(tag).not.toBeNull();
+		await new EditTool(session, "hashline").execute("edit-grep-whole", {
+			input: `[${filePath}#${tag}]\nPUT 1.=1:\n+NOTE: whole\n`,
+		});
+		expect(await fs.readFile(filePath, "utf8")).toBe("NOTE: whole\n");
+	});
+
+	/** Greps `pattern` in a file of `lines` under `overrides`, then tries `PUT n.=n` on each of `edits`. */
+	async function grepThenEdit(
+		name: string,
+		lines: string[],
+		pattern: string,
+		overrides: Record<string, unknown>,
+		edits: number[],
+	): Promise<{ grepText: string; filePath: string; replies: string[] }> {
+		const filePath = path.join(tmpDir, name);
+		await fs.writeFile(filePath, `${lines.join("\n")}\n`);
+		const session = createSession(tmpDir, overrides);
+		const grepText = textOutput(await new GrepTool(session).execute(`grep-${name}`, { pattern, path: filePath }));
+		const replies: string[] = [];
+		for (const line of edits) {
+			const tag = getEditStore(session).headHash(filePath);
+			expect(tag).not.toBeNull();
+			const result = await new EditTool(session, "hashline").execute(`edit-${name}-${line}`, {
+				input: `[${filePath}#${tag}]\nPUT ${line}.=${line}:\n+EDITED ${line}\n`,
+			});
+			replies.push(textOutput(result));
+		}
+		return { grepText, filePath, replies };
+	}
+
+	it("does not treat a grep match line the 50 KB result cap left out as seen", async () => {
+		const first = `note: ${"abcdefghij".repeat(3000)} FIRST-LINE-END`;
+		const second = `note: ${"abcdefghij".repeat(3000)} END-OF-LINE-TAIL`;
+		const { grepText, filePath, replies } = await grepThenEdit(
+			"grep-capped.txt",
+			[first, second],
+			"note:",
+			{ "grep.maxColumns": 0, "grep.contextBefore": 0, "grep.contextAfter": 0 },
+			[2, 1],
+		);
+		expect(grepText).toContain("FIRST-LINE-END");
+		expect(grepText).not.toContain("END-OF-LINE-TAIL");
+		expect(replies[0]).not.toContain("EDITED 2");
+		expect(await fs.readFile(filePath, "utf8")).toBe(`EDITED 1\n${second}\n`);
+	});
+
+	it("treats every block of a pattern that spans lines as seen when nothing cuts the result", async () => {
+		const lines = ["sep", "BEGIN a", "END", "sep", "BEGIN b", "END", "sep"];
+		const { filePath } = await grepThenEdit(
+			"grep-blocks-uncut.txt",
+			lines,
+			"BEGIN.*\\nEND",
+			{ "grep.contextBefore": 0, "grep.contextAfter": 0 },
+			[5],
+		);
+		expect(await fs.readFile(filePath, "utf8")).toBe(`${lines.with(4, "EDITED 5").join("\n")}\n`);
+	});
+
+	// A match of a pattern that spans lines is one row of several lines; the cap counts lines.
+	for (const [label, pattern] of [
+		["a pattern that spans lines", "BEGIN.*\\nEND"],
+		["a one-line pattern (control)", "^BEGIN"],
+	] as const) {
+		it(`does not treat a block the 50 KB cap left out as seen at grep.maxColumns 0, for ${label}`, async () => {
+			const lines = [
+				"sep",
+				`BEGIN${"y".repeat(30_000)}`,
+				"END",
+				"sep",
+				`BEGIN${"z".repeat(30_000)}TAIL`,
+				"END",
+				"sep",
+			];
+			const { grepText, filePath } = await grepThenEdit(
+				`grep-block-${label.length}.txt`,
+				lines,
+				pattern,
+				{ "grep.maxColumns": 0, "grep.contextBefore": 0, "grep.contextAfter": 0 },
+				[5],
+			);
+			expect(grepText).not.toContain("TAIL");
+			expect(await fs.readFile(filePath, "utf8")).toBe(`${lines.join("\n")}\n`);
+		});
+
+		it(`does not treat a block the 50 KB cap left out as seen at the default cap, for ${label}`, async () => {
+			const lines = Array.from({ length: 150 }, (_, index) => [
+				`BEGIN-${index} ${"q".repeat(400)}`,
+				"END",
+				"sep",
+			]).flat();
+			const { grepText, filePath } = await grepThenEdit(
+				`grep-blocks-${label.length}.txt`,
+				lines,
+				pattern === "^BEGIN" ? "^BEGIN-" : "BEGIN-\\d+ .*\\nEND",
+				{ "grep.contextBefore": 0, "grep.contextAfter": 0 },
+				[448],
+			);
+			expect(grepText).not.toContain("BEGIN-149 ");
+			expect(await fs.readFile(filePath, "utf8")).toBe(`${lines.join("\n")}\n`);
+		});
+	}
+
+	it("treats a whole context line ending in `...` as seen at grep.maxColumns 0", async () => {
+		const dotted = `note: ${"abcdefghij".repeat(40)}...`;
+		expect(Buffer.byteLength(dotted)).toBeLessThan(512 - 6);
+		const { grepText, filePath } = await grepThenEdit(
+			"grep-dotted.txt",
+			[dotted, "needle"],
+			"^needle$",
+			{ "grep.maxColumns": 0, "grep.contextBefore": 1, "grep.contextAfter": 0 },
+			[1],
+		);
+		expect(grepText).toContain(dotted);
+		expect(await fs.readFile(filePath, "utf8")).toBe("EDITED 1\nneedle\n");
+	});
+
+	it("does not treat a context line over 512 bytes as seen at grep.maxColumns 0", async () => {
+		const line = `note: ${"abcdefghij".repeat(80)} END-OF-LINE-TAIL`;
+		const original = `${line}\nneedle\n`;
+		const { grepText, filePath } = await grepThenEdit(
+			"grep-long-context.txt",
+			[line, "needle"],
+			"^needle$",
+			{ "grep.maxColumns": 0, "grep.contextBefore": 1, "grep.contextAfter": 0 },
+			[1],
+		);
+		expect(grepText).not.toContain("END-OF-LINE-TAIL");
+		expect(await fs.readFile(filePath, "utf8")).toBe(original);
+	});
+
+	// A continuation line of a match that spans lines has no gutter, so text such as `7: value`
+	// in it must not count as a displayed line 7; the line after it is the control.
+	for (const [label, line] of [
+		["the line its text names", 7],
+		["another unshown line (control)", 8],
+	] as const) {
+		it(`does not treat ${label} as seen from a continuation line`, async () => {
+			const lines = ["sep", "BEGIN", "7: value", "sep", "sep", "sep", "line seven", "line eight", "sep"];
+			const { filePath } = await grepThenEdit(
+				`grep-continuation-${line}.txt`,
+				lines,
+				"BEGIN\\n7:",
+				{ "grep.contextBefore": 0, "grep.contextAfter": 0 },
+				[line],
+			);
+			expect(await fs.readFile(filePath, "utf8")).toBe(`${lines.join("\n")}\n`);
+		});
+
+		it(`does not treat ${label} as seen from the continuation line of a block the cap dropped, at 0`, async () => {
+			const target = line + 2;
+			const lines = [
+				"sep",
+				`BEGIN ${"y".repeat(30_000)}`,
+				"END",
+				"sep",
+				`BEGIN ${"z".repeat(30_000)}`,
+				"9: prefix-like",
+				"sep",
+				"sep",
+				"line nine",
+				"line ten",
+				"sep",
+			];
+			const { filePath } = await grepThenEdit(
+				`grep-dropped-continuation-${target}.txt`,
+				lines,
+				"BEGIN.*\\n\\S+",
+				{ "grep.maxColumns": 0, "grep.contextBefore": 0, "grep.contextAfter": 0 },
+				[target],
+			);
+			expect(await fs.readFile(filePath, "utf8")).toBe(`${lines.join("\n")}\n`);
+		});
+	}
+
+	// An ast_grep capture that spans lines is printed as written after `meta:`, so its lines have
+	// no gutter: a capture line `7: x,` must not count as a displayed line 7.
+	for (const [label, line] of [
+		["the line a capture line names", 7],
+		["another unshown line (control)", 8],
+	] as const) {
+		it(`does not treat ${label} as seen from an ast_grep capture that spans lines`, async () => {
+			const filePath = path.join(tmpDir, `capture-${line}.ts`);
+			const lines = [
+				"call({",
+				"7: x,",
+				"});",
+				"const a = 1;",
+				"const b = 2;",
+				"const c = 3;",
+				"const seven = 7;",
+				"const eight = 8;",
+				"const nine = 9;",
+			];
+			const original = `${lines.join("\n")}\n`;
+			await fs.writeFile(filePath, original);
+			const session = createSession(tmpDir);
+			const astText = textOutput(
+				await new AstGrepTool(session).execute("ast-capture", { pat: "call($A)", path: filePath }),
+			);
+			expect(astText).toContain("\n7: x,");
+			const tag = getEditStore(session).headHash(filePath);
+			expect(tag).not.toBeNull();
+			await new EditTool(session, "hashline").execute(`edit-capture-${line}`, {
+				input: `[${filePath}#${tag}]\nPUT ${line}.=${line}:\n+EDITED\n`,
+			});
+			expect(await fs.readFile(filePath, "utf8")).toBe(original);
+		});
+	}
+
+	/** Runs ast_grep `foo($A)` over a file of `lines`, then tries `PUT n.=n` on each of `edits`. */
+	async function astGrepThenEdit(
+		name: string,
+		lines: string[],
+		edits: number[],
+	): Promise<{ astText: string; filePath: string; original: string }> {
+		const filePath = path.join(tmpDir, name);
+		const original = `${lines.join("\n")}\n`;
+		await fs.writeFile(filePath, original);
+		const session = createSession(tmpDir);
+		const astText = textOutput(
+			await new AstGrepTool(session).execute(`ast-${name}`, { pat: "foo($A)", path: filePath }),
+		);
+		for (const line of edits) {
+			const tag = getEditStore(session).headHash(filePath);
+			expect(tag).not.toBeNull();
+			await new EditTool(session, "hashline").execute(`edit-${name}-${line}`, {
+				input: `[${filePath}#${tag}]\nPUT ${line}.=${line}:\n+EDITED ${line}\n`,
+			});
+		}
+		return { astText, filePath, original };
+	}
+
+	const astLines = [
+		"const keep = 1; const x = foo(1); // TAIL-NOT-SHOWN",
+		"const a = 2;",
+		"const b = 3;",
+		"foo(2)",
+		"const c = 4;",
+	];
+
+	// ast_grep prints a match's own text, so a match inside a longer line shows only part of it.
+	for (const [label, line] of [
+		["a line ast_grep printed only part of", 1],
+		["a line ast_grep did not print (control)", 3],
+	] as const) {
+		it(`does not treat ${label} as seen`, async () => {
+			const { astText, filePath, original } = await astGrepThenEdit(`ast-partial-${line}.ts`, astLines, [line]);
+			expect(astText).toContain("foo(1)");
+			expect(astText).not.toContain("TAIL-NOT-SHOWN");
+			expect(await fs.readFile(filePath, "utf8")).toBe(original);
+		});
+	}
+
+	it("treats a line an ast_grep match printed whole as seen", async () => {
+		const { filePath } = await astGrepThenEdit("ast-whole.ts", astLines, [4]);
+		expect(await fs.readFile(filePath, "utf8")).toBe(`${astLines.with(3, "EDITED 4").join("\n")}\n`);
+	});
+
+	// The seen lines belong to the snapshot the tag names, so whether a line was printed whole is
+	// judged against that snapshot's text, not the file as it is a moment later.
+	it("judges an ast_grep line whole against the tagged snapshot, not the file changed after it", async () => {
+		const filePath = path.join(tmpDir, "ast-changed.ts");
+		await fs.writeFile(filePath, "foo(1); // TAIL-IN-SNAPSHOT\nconst a = 2;\n");
+		const session = createSession(tmpDir);
+		const store = getEditStore(session);
+		const recordSnapshotFile = store.recordSnapshotFile.bind(store);
+		store.recordSnapshotFile = (snapshotPath: string) => {
+			const tag = recordSnapshotFile(snapshotPath);
+			// After the tag, the file's line 1 becomes exactly the text ast_grep printed.
+			if (snapshotPath === filePath) require("node:fs").writeFileSync(filePath, "foo(1)\nconst a = 2;\n");
+			return tag;
+		};
+		const astText = textOutput(
+			await new AstGrepTool(session).execute("ast-changed", { pat: "foo($A)", path: filePath }),
+		);
+		expect(astText).toContain("foo(1)");
+		const tag = store.headHash(filePath);
+		expect(tag).not.toBeNull();
+		expect(store.byHashText(filePath, tag!)).toContain("TAIL-IN-SNAPSHOT");
+		expect(store.seenLines(filePath, tag!) ?? []).not.toContain(1);
+	});
+
+	/** Runs ast_grep through the meta-notice wrapper in a session whose spill applies. */
+	async function astGrepInSession(
+		session: ToolSession,
+		params: { pat: string; path: string },
+	): Promise<{ result: AgentToolResult<unknown>; artifactText: (id: string) => Promise<string | null> }> {
+		const manager = SessionManager.create(tmpDir, tmpDir);
+		try {
+			const context = { sessionManager: manager, settings: session.settings } as unknown as AgentToolContext;
+			const result = await wrapToolWithMetaNotice(new AstGrepTool(session)).execute(
+				"ast-session",
+				params,
+				undefined,
+				undefined,
+				context,
+			);
+			const artifacts = new Map<string, string | null>();
+			for (const match of textOutput(result).matchAll(/artifact:\/\/(\w+)/g)) {
+				const id = match[1]!;
+				const artifactPath = await manager.getArtifactPath(id);
+				artifacts.set(id, artifactPath ? await fs.readFile(artifactPath, "utf8") : manager.getArtifactContent(id));
+			}
+			return { result, artifactText: async id => artifacts.get(id) ?? null };
+		} finally {
+			await manager.close();
+		}
+	}
+
+	async function editLine(session: ToolSession, filePath: string, line: number): Promise<void> {
+		const tag = getEditStore(session).headHash(filePath);
+		await new EditTool(session, "hashline").execute(`edit-${path.basename(filePath)}-${line}`, {
+			input: `[${filePath}#${tag}]\nPUT ${line}.=${line}:\n+EDITED ${line}\n`,
+		});
+	}
+
+	it("caps a long ast_grep result in a session, links its full text as an artifact, and does not treat unshown rows as seen", async () => {
+		const filePath = path.join(tmpDir, "ast-artifact.ts");
+		// 50 matches of 1.5 KB, each printed twice (the match and its capture): past the default 50 KB threshold.
+		const lines = Array.from(
+			{ length: 50 },
+			(_, index) => `foo("${String(index).padStart(2, "0")}${"x".repeat(1_500)}")`,
+		);
+		const original = `${lines.join("\n")}\n`;
+		await fs.writeFile(filePath, original);
+		const session = createSession(tmpDir);
+		const { result, artifactText } = await astGrepInSession(session, { pat: "foo($A)", path: filePath });
+
+		const text = textOutput(result);
+		const artifact = /Read artifact:\/\/(\w+) for full output/.exec(text);
+		expect(artifact).not.toBeNull();
+		expect(text).not.toContain("to continue");
+		expect(text).not.toContain('foo("45');
+		const full = await artifactText(artifact![1]!);
+		for (const line of lines) expect(full).toContain(line);
+		await editLine(session, filePath, 46);
+		expect(await fs.readFile(filePath, "utf8")).toBe(original);
+		// A row the capped view shows is still seen.
+		await editLine(session, filePath, 2);
+		expect(await fs.readFile(filePath, "utf8")).toBe(`${lines.with(1, "EDITED 2").join("\n")}\n`);
+	});
+
+	// With every printed line partial, the only seen entry is the one no edit can anchor: an empty
+	// seen set would mean no restriction at all. Each edit is one the edit tool would otherwise
+	// apply (a function's boundary rows are refused on their own, so lines 1 and 3 are statements).
+	for (const [name, original, line] of [
+		["indented-call", "function f() {\n\tfoo(1);\n}\n", 2],
+		["statements-1", "const a = 1;\n\tfoo(1);\nconst b = 2;\n", 1],
+		["statements-3", "const a = 1;\n\tfoo(1);\nconst b = 2;\n", 3],
+	] as const) {
+		it(`does not treat line ${line} as seen when every line ast_grep printed is partial (${name})`, async () => {
+			const filePath = path.join(tmpDir, `ast-all-partial-${name}.ts`);
+			await fs.writeFile(filePath, original);
+			const session = createSession(tmpDir);
+			const astText = textOutput(
+				await new AstGrepTool(session).execute("ast-all-partial", { pat: "foo($A)", path: filePath }),
+			);
+			expect(astText).toContain("foo(1)");
+			await editLine(session, filePath, line);
+			expect(await fs.readFile(filePath, "utf8")).toBe(original);
+		});
+	}
+
+	// The limit notice after the matches counts against the threshold too: without room for it, a
+	// result just under the threshold would pass it with the notice, and the spill would cut rows
+	// already recorded as seen.
+	it("keeps room for its closing notes under the threshold, so the spill never cuts rows ast_grep recorded", async () => {
+		const filePath = path.join(tmpDir, "ast-notes.ts");
+		const lines = Array.from({ length: 60 }, (_, index) => `foo(${index})`);
+		const original = `${lines.join("\n")}\n`;
+		await fs.writeFile(filePath, original);
+		const note = "\n\nResult limit reached; narrow path or use skip to page through results.";
+		const uncapped = textOutput(
+			await new AstGrepTool(createSession(tmpDir)).execute("ast-notes", { pat: "foo($A)", path: filePath }),
+		);
+		expect(uncapped.endsWith(note)).toBe(true);
+		// A threshold between the matches alone and the matches with the note.
+		const bodyBytes = Buffer.byteLength(uncapped) - Buffer.byteLength(note);
+		const session = createSession(tmpDir, {
+			"tools.artifactSpillThreshold": (bodyBytes + 30) / 1024,
+			"tools.artifactHeadBytes": 0,
+			"tools.artifactTailBytes": 0.5,
+		});
+		const { result } = await astGrepInSession(session, { pat: "foo($A)", path: filePath });
+		const text = textOutput(result);
+		const hidden = [1, 25, 50].filter(line => !text.includes(`foo(${line - 1})\n`));
+		expect(hidden.length).toBeGreaterThan(0);
+		for (const line of hidden) {
+			await editLine(session, filePath, line);
+			expect(await fs.readFile(filePath, "utf8")).toBe(original);
+		}
+	});
+
+	it("does not treat a row the spill threshold would cut as seen: grep caps its result there", async () => {
+		const filePath = path.join(tmpDir, "grep-spill.txt");
+		const lines = Array.from({ length: 100 }, (_, index) => `needle ${index} ${"x".repeat(400)}`);
+		const original = `${lines.join("\n")}\n`;
+		await fs.writeFile(filePath, original);
+		const settings = {
+			"tools.artifactSpillThreshold": 10,
+			"tools.artifactHeadBytes": 2,
+			"tools.artifactTailBytes": 2,
+		};
+		const session = createSession(tmpDir, { ...settings, "grep.contextBefore": 0, "grep.contextAfter": 0 });
+		const manager = SessionManager.create(tmpDir, tmpDir);
+		try {
+			const context = { sessionManager: manager, settings: session.settings } as unknown as AgentToolContext;
+			const result = await wrapToolWithMetaNotice(new GrepTool(session)).execute(
+				"grep-spill",
+				{ pattern: "needle", path: filePath },
+				undefined,
+				undefined,
+				context,
+			);
+			expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
+			expect(textOutput(result)).not.toContain("needle 50 ");
+			const tag = getEditStore(session).headHash(filePath);
+			await new EditTool(session, "hashline").execute("edit-grep-spill", {
+				input: `[${filePath}#${tag}]\nPUT 51.=51:\n+EDITED 51\n`,
+			});
+			expect(await fs.readFile(filePath, "utf8")).toBe(original);
+		} finally {
+			await manager.close();
+		}
+	});
+
+	it("does not treat a context line grep cut at a low grep.maxColumns as seen", async () => {
+		const line = `note: ${"abcdefghij".repeat(30)} END-OF-LINE-TAIL`;
+		const original = `${line}\nneedle\n`;
+		const { grepText, filePath, replies } = await grepThenEdit(
+			"grep-cut-context.txt",
+			[line, "needle"],
+			"^needle$",
+			{ "grep.maxColumns": 100, "grep.contextBefore": 1, "grep.contextAfter": 0 },
+			[1],
+		);
+		expect(grepText).not.toContain("END-OF-LINE-TAIL");
+		expect(replies[0]).not.toContain("EDITED 1");
+		expect(await fs.readFile(filePath, "utf8")).toBe(original);
+	});
+
+	// A new session holds no read of the file, so only the display caps say which
+	// lines can have been shown cut.
+	async function editAfterRestart(
+		name: string,
+		line: string,
+		caps: { grep: number; read: number },
+	): Promise<{ original: string; replyText: string; filePath: string }> {
+		const filePath = path.join(tmpDir, name);
+		const original = `${line}\n`;
+		await fs.writeFile(filePath, original);
+		const open = (): ToolSession => {
+			const session = createSession(tmpDir, { "grep.maxColumns": caps.grep });
+			cfgToolsOutputMaxColumns.set(session.settings, caps.read);
+			return session;
+		};
+		const before = open();
+		await new GrepTool(before).execute("grep-before-restart", { pattern: "note:", path: filePath });
+		const tag = getEditStore(before).headHash(filePath);
+		expect(tag).not.toBeNull();
+		const result = await new EditTool(open(), "hashline").execute("edit-after-restart", {
+			input: `[${filePath}#${tag}]\nPUT 1.=1:\n+NOTE: edited\n`,
+		});
+		return { original, replyText: textOutput(result), filePath };
+	}
+
+	it("after a restart, rejects an anchor on a line wider than a grep.maxColumns below 512", async () => {
+		const line = `note: ${"abcdefghij".repeat(30)} END-OF-LINE-TAIL`;
+		expect(Buffer.byteLength(line)).toBeGreaterThan(100);
+		expect(Buffer.byteLength(line)).toBeLessThan(512);
+		const { original, replyText, filePath } = await editAfterRestart("grep-narrow.txt", line, {
+			grep: 100,
+			read: 768,
+		});
+		expect(replyText).toContain("grep-narrow.txt:1:raw");
+		expect(await fs.readFile(filePath, "utf8")).toBe(original);
+	});
+
+	it("after a restart, keeps 512 as the ceiling when no cap in force is lower", async () => {
+		const line = `note: ${"abcdefghij".repeat(60)} END-OF-LINE-TAIL`;
+		expect(Buffer.byteLength(line)).toBeGreaterThan(512);
+		const { original, replyText, filePath } = await editAfterRestart("grep-ceiling.txt", line, {
+			grep: 0,
+			read: 100_000,
+		});
+		expect(replyText).toContain("grep-ceiling.txt:1:raw");
+		expect(await fs.readFile(filePath, "utf8")).toBe(original);
+	});
+
+	it("after a restart, follows a read cap below 512 when grep sets none", async () => {
+		const line = `note: ${"abcdefghij".repeat(30)} END-OF-LINE-TAIL`;
+		expect(Buffer.byteLength(line)).toBeGreaterThan(100);
+		expect(Buffer.byteLength(line)).toBeLessThan(512);
+		const { original, replyText, filePath } = await editAfterRestart("grep-read-cap.txt", line, {
+			grep: 0,
+			read: 100,
+		});
+		expect(replyText).toContain("grep-read-cap.txt:1:raw");
+		expect(await fs.readFile(filePath, "utf8")).toBe(original);
+	});
+
+	it("after a restart with no column cap at all, still rejects an anchor on a line wider than 512", async () => {
+		const line = `note: ${"abcdefghij".repeat(80)} END-OF-LINE-TAIL`;
+		const { original, replyText, filePath } = await editAfterRestart("grep-nocap.txt", line, { grep: 0, read: 0 });
+		expect(replyText).toContain("grep-nocap.txt:1:raw");
 		expect(await fs.readFile(filePath, "utf8")).toBe(original);
 	});
 
