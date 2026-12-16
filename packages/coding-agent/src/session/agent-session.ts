@@ -1570,6 +1570,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		sessionTitle: lookupSessionTitle,
 	};
 	#agentKind: "main" | "sub" = "main";
+	/** Hands the process-wide skill and rule lists back when this session fails closed ({@link AgentSessionConfig}). */
+	readonly #releaseProcessSnapshots: (() => void) | undefined;
 	#scoutAllowedBySpawnPolicy = true;
 	#providerSessionId: string | undefined;
 	#freshProviderSessionId: string | undefined;
@@ -3312,7 +3314,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			modelRegistry: this.#modelRegistry,
 			extensionRunner: () => this.#extensionRunner,
 			clientBridge: () => this.#clientBridge,
-			agentKind: () => this.#agentKind,
+			publishSkills: config.publishSkills,
 			isDisposed: () => this.#isDisposed,
 			mcpStartupMount: toolName => this.#mcpStartupMount?.(toolName) === true,
 			isStreaming: () => this.isStreaming,
@@ -3465,6 +3467,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#agentId = config.agentId;
 		this.#agentRegistry = config.agentRegistry;
 		this.#agentKind = config.agentKind ?? "main";
+		this.#releaseProcessSnapshots = config.releaseProcessSnapshots;
 		// A subagent's streamed text reaches no output sink until the run settles
 		// (the parent sees only the yield), so a failed turn's partial prose is
 		// replay-safe and transient provider errors after it stay retryable —
@@ -17693,7 +17696,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					rollbackFailure = `cwd rollback failed: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`;
 				}
 				if (rollbackFailure) {
-					this.beginDispose();
+					try {
+						this.beginDispose();
+					} finally {
+						// Its owner may never tear it down, so the lists it published go back to the previous holder now,
+						// also when a disposer threw after `beginDispose` marked it disposed.
+						if (this.#isDisposed) this.#releaseProcessSnapshots?.();
+					}
 					// The session fails closed and the process lives on: give up every claim on the outgoing session
 					// (the one the rollback restored above, wherever a switch started since holds it), so another
 					// process can claim the session now, not only once this one is torn down.

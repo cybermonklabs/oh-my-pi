@@ -105,7 +105,7 @@ describe("switchSession failure keeps the current session's lease", () => {
 	async function createOwnedSession(
 		cwd: string,
 		sessionDir: string,
-		options?: { allowSessionModelFallback?: boolean },
+		options?: { allowSessionModelFallback?: boolean; releaseProcessSnapshots?: () => void },
 	): Promise<AgentSession> {
 		const agent = new Agent({
 			streamFn: () => {
@@ -433,7 +433,10 @@ describe("switchSession failure keeps the current session's lease", () => {
 		const otherCwd = path.join(temp.path(), "project-b");
 		await fsp.mkdir(cwd, { recursive: true });
 		await fsp.mkdir(otherCwd, { recursive: true });
-		const session = await createOwnedSession(cwd, path.join(temp.path(), "sessions"));
+		let processSnapshotReleases = 0;
+		const session = await createOwnedSession(cwd, path.join(temp.path(), "sessions"), {
+			releaseProcessSnapshots: () => processSnapshotReleases++,
+		});
 		const currentId = session.sessionId;
 		const currentFile = session.sessionFile!;
 		const ownedBefore = isSessionLeaseHeld(currentId);
@@ -462,6 +465,7 @@ describe("switchSession failure keeps the current session's lease", () => {
 			cwdChanges,
 			failedClosed: /settings reload failed.*cwd restore denied.*process may remain in/.test(errorMessage ?? ""),
 			disposed: session.isDisposed,
+			processSnapshotReleases,
 			ownedBefore,
 			ownedAfter: isSessionLeaseHeld(currentId),
 			otherProcessClaim: await probeOtherProcessClaim(temp, currentId, currentFile),
@@ -469,9 +473,46 @@ describe("switchSession failure keeps the current session's lease", () => {
 			cwdChanges: 2,
 			failedClosed: true,
 			disposed: true,
+			processSnapshotReleases: 1,
 			ownedBefore: true,
 			ownedAfter: false,
 			otherProcessClaim: "claimed",
+		});
+	});
+
+	it("hands the process snapshots back when a disposer throws as a failed switch fails closed", async () => {
+		const temp = TempDir.createSync("omp-switch-snapshots-disposer-");
+		temps.push(temp);
+		const cwd = path.join(temp.path(), "project-a");
+		const otherCwd = path.join(temp.path(), "project-b");
+		await fsp.mkdir(cwd, { recursive: true });
+		await fsp.mkdir(otherCwd, { recursive: true });
+		let processSnapshotReleases = 0;
+		const session = await createOwnedSession(cwd, path.join(temp.path(), "sessions"), {
+			releaseProcessSnapshots: () => processSnapshotReleases++,
+		});
+		session.addDisposer(() => {
+			throw new Error("disposer failed");
+		});
+		const target = await storeTargetSession(otherCwd, path.join(temp.path(), "other-sessions"));
+		const failures = ["settings reload failed", "cwd restore denied"];
+		let errorMessage: string | undefined;
+		try {
+			await session.switchSession(target.file, {
+				onCwdChange: async () => {
+					const failure = failures.shift();
+					if (failure) throw new Error(failure);
+					return true;
+				},
+			});
+		} catch (error) {
+			errorMessage = error instanceof Error ? error.message : String(error);
+		}
+
+		expect({ errorMessage, disposed: session.isDisposed, processSnapshotReleases }).toEqual({
+			errorMessage: "disposer failed",
+			disposed: true,
+			processSnapshotReleases: 1,
 		});
 	});
 
