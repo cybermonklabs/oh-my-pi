@@ -4119,6 +4119,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			extensionRunner: () => this.#extensionRunner,
 			clientBridge: () => this.#clientBridge,
 			agentKind: () => this.#agentKind,
+			processSnapshots: config.processSnapshots,
 			isDisposed: () => this.#isDisposed,
 			isStreaming: () => this.isStreaming,
 			steeringArrivalSignal: () => this.#steeringArrivalSignal(),

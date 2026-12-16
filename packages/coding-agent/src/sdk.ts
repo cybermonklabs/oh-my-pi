@@ -57,13 +57,7 @@ import { AutoLearnController, buildAutoLearnInstructions } from "./autolearn/con
 import { createAutoresearchExtension } from "./autoresearch";
 import { autoresearchControlReducer } from "./autoresearch/state";
 import { loadCapability, reset as resetCapabilities } from "./capability";
-import {
-	MAIN_AGENT_RULE_NAME,
-	type Rule,
-	ruleCapability,
-	setActiveRules,
-	SUB_AGENT_RULE_NAME,
-} from "./capability/rule";
+import { MAIN_AGENT_RULE_NAME, type Rule, ruleCapability, SUB_AGENT_RULE_NAME } from "./capability/rule";
 import { bucketRules } from "./capability/rule-buckets";
 import type { EffectiveExtensionRoots } from "./capability/types";
 import { type OAuthAccountPools, SessionAccountPoolScope } from "./config/account-pools";
@@ -160,11 +154,10 @@ import {
 	loadSkills as loadSkillsInternal,
 	type Skill,
 	type SkillWarning,
-	setActiveSkills,
 } from "./extensibility/skills";
 import { type FileSlashCommand, loadSlashCommands as loadSlashCommandsInternal } from "./extensibility/slash-commands";
 import type { HindsightSessionStateApi } from "./hindsight/state";
-import { LocalProtocolHandler, type LocalProtocolOptions, outRepliesActive } from "./internal-urls";
+import { type LocalProtocolOptions, outRepliesActive } from "./internal-urls";
 import { stripXdUrlPrefix } from "@oh-my-pi/pi-tui/tools/xd-url";
 import { holdSharedLsp } from "./lsp/client";
 import { LSP_STARTUP_EVENT_CHANNEL, type LspStartupEvent } from "./lsp/startup-events";
@@ -223,6 +216,7 @@ import {
 	type Prewalk,
 } from "./session/agent-session";
 import type { AgentSessionDisposeOptions } from "./session/agent-session-types";
+import { holdProcessSnapshots, type ProcessSnapshotHold } from "./session/process-snapshots";
 import {
 	createAuthStorageSettingsSync,
 	discoverAuthStorage as discoverAuthStorageFromConfig,
@@ -978,8 +972,10 @@ export interface CreateAgentSessionOptions {
 	requireYieldTool?: boolean;
 	/**
 	 * Whether this top-level session takes over, until disposed, the process-global state that
-	 * follows one settings instance: setting effects and capability provider toggles. Helper
-	 * sessions a host session spawns on its behalf (security scan, agent-spec generation) pass
+	 * follows one settings instance (setting effects and capability provider toggles) and, once it
+	 * holds its agent id, the snapshots callers that name no session read: the skills and rules
+	 * `skill://` and `rule://` fall back to and its `localProtocolOptions` as the `local://` override.
+	 * Helper sessions a host session spawns on its behalf (security scan, agent-spec generation) pass
 	 * `false`. Subagents (`parentTaskPrefix`/`taskDepth`) never bind. Default: true.
 	 */
 	bindProcessState?: boolean;
@@ -2845,6 +2841,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let session!: AgentSession;
 	let hasSession = false;
 	let hasRegistered = false;
+	/** This session's hold on the process-wide `skill://`/`rule://` snapshots and `local://` override, once taken. */
+	let processSnapshots: ProcessSnapshotHold | undefined;
 	// The session tree shares one cost gate: a subagent is given its parent's; a root
 	// session owns one that follows its session file. Read it per request, so a request
 	// lands on the gate of the session file it was sent for.
@@ -3175,8 +3173,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		toolSession.getAdvertisedEvalPreludes = () => session?.getAdvertisedEvalPreludes() ?? getEvalPreludes();
 
 		// Wire process-wide internal URL singletons owned by their real classes.
-		// Top-level sessions install the active skill and rule snapshots once they
-		// hold their agent id (after the registration below); subagents inherit them.
+		// A top-level session that binds process state publishes its skill and rule
+		// snapshots and its `local://` mapping once it holds its agent id (after the
+		// registration below); subagents inherit them.
 		// Artifact and agent-output URLs resolve via `AgentRegistry.global()` —
 		// the protocol handlers walk each ref's `sessionManager.getArtifactsDir()`,
 		// which collapses to the parent's dir for subagents (they adopt the
@@ -3187,9 +3186,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getArtifactsDir,
 			getSessionId: () => sessionManager.getSessionId?.() ?? null,
 		};
-		if (options.localProtocolOptions && !options.parentTaskPrefix) {
-			LocalProtocolHandler.setOverride(options.localProtocolOptions);
-		}
 		toolSession.getArtifactsDir = getArtifactsDir;
 		toolSession.localProtocolOptions = localProtocolOptions;
 		toolSession.agentOutputManager = new AgentOutputManager(getArtifactsDir, {
@@ -3328,11 +3324,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				initialMcpManagerTools.push(...loadedMcpTools);
 			}
 		}
-		// Only top-level sessions own the global MCPManager. Subagents already
-		// receive the parent's manager via `options.mcpManager`, and reassigning
-		// the singleton to the same value is a no-op — keep the gate explicit
-		// to mirror the AsyncJobManager ownership rule.
-		if (mcpManager instanceof MCPManager && !options.parentTaskPrefix) MCPManager.setInstance(mcpManager);
+		// A top-level session's own manager becomes the process-global MCPManager through its snapshot hold below,
+		// from the moment it holds its agent id until it ends. Subagents receive the parent's manager via
+		// `options.mcpManager` and never publish one.
 
 		const builtInToolNames = [...toolRegistry.keys()];
 		const inlineExtensions: ExtensionFactory[] = [];
@@ -3344,8 +3338,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// Forwarding the parent's `LoadedCustomTool[]` directly would route tool
 			// execution back through the parent — wrong for isolated tasks and for
 			// pending-action queueing.
+			// Factories run before this session holds its id, so the process-global `local://` mapping and MCP
+			// manager still name another session: hand them this session's.
 			const customToolsLoadResult = await logger.time("loadCustomTools", () =>
-				loadCustomTools(customToolPaths, cwd, builtInToolNames, action => queueResolveHandler(toolSession, action)),
+				loadCustomTools(
+					customToolPaths,
+					cwd,
+					builtInToolNames,
+					action => queueResolveHandler(toolSession, action),
+					{
+						localProtocolOptions,
+						mcpManager,
+					},
+				),
 			);
 			for (const { path, error } of customToolsLoadResult.errors) {
 				logger.error("Custom tool load failed", { path, error });
@@ -4692,9 +4697,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// the read tool rejects and hand children the stale set.
 				toolSession.rules = ruleItems;
 				toolSession.activeRules = nextActiveRules;
-				if (!options.parentTaskPrefix) {
-					setActiveRules(nextActiveRules);
-				}
+				processSnapshots?.setRules(nextActiveRules);
 			}
 			const memoryBackend = restrictToolNames ? undefined : await resolveMemoryBackend(settings);
 			const backendInstructions = memoryBackend
@@ -5076,16 +5079,23 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// constructed and attached. Startup failure therefore leaves it revivable.
 		hasRegistered = options.expectedAgentRef === undefined || options.expectedAgentRef === null;
 
-		// Only a top-level session that holds its id installs the process-wide snapshots `skill://` and `rule://`
-		// read. A startup refused its id above, such as one that outlived its caller while another session took
-		// `Main`, leaves the live session's snapshots in place.
-		if (!options.parentTaskPrefix) {
-			setActiveSkills(skills);
-			// Include TTSR rules so `rule://<name>` can resolve them too. They are
-			// registered with the manager and bucketed out before rulebook/always,
-			// so without this a TTSR-only rule (e.g. a triggered builtin) is not
-			// addressable and `rule://` reports "Available: none".
-			setActiveRules([...rulebookRules, ...alwaysApplyRules, ...ttsrManager.getRules()]);
+		// Only a top-level session that binds process state and holds its id publishes the state callers that name
+		// no session read: the skills `skill://` and the rules `rule://` fall back to, its `local://` mapping, and
+		// the MCP manager `MCPManager.instance()` names. A startup refused its id above, such as one that outlived
+		// its caller while another session took `Main`, publishes nothing; a startup that fails later and the
+		// session's end hand them back.
+		// The startup-failure path below and the dispose wrapper release the hold.
+		if (bindsProcessState) {
+			processSnapshots = holdProcessSnapshots({
+				skills,
+				// Include TTSR rules so `rule://<name>` can resolve them too. They are
+				// registered with the manager and bucketed out before rulebook/always,
+				// so without this a TTSR-only rule (e.g. a triggered builtin) is not
+				// addressable and `rule://` reports "Available: none".
+				rules: [...rulebookRules, ...alwaysApplyRules, ...ttsrManager.getRules()],
+				localProtocolOptions: options.localProtocolOptions,
+				mcpManager: mcpManager instanceof MCPManager ? mcpManager : undefined,
+			});
 		}
 
 		// Partition the initial enabled set for the xd:// transport. Tool instances
@@ -5844,6 +5854,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			obfuscator,
 			agentId: resolvedAgentId,
 			agentKind,
+			processSnapshots,
 			agentRegistry,
 			providerSessionId: options.providerSessionId,
 			accountPoolScope,
@@ -6261,6 +6272,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					} catch (error) {
 						logger.warn("Session dispose: beginDispose failed", { error: String(error) });
 					}
+					// Hand the process snapshots back before the teardown below disconnects this session's own MCP
+					// manager (`AgentSession.dispose`): a caller that names no session must not reach it in between.
+					processSnapshots?.release();
 					// Subagent disposal must NOT touch the global lifecycle.
 					if (agentKind === "main") {
 						const vibeRegistry = VibeSessionRegistry.global();
@@ -6708,6 +6722,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			subagentEventBus,
 		};
 	} catch (error) {
+		// A failed start hands the process snapshots back before its teardown disconnects its own MCP manager.
+		processSnapshots?.release();
 		try {
 			if (hasSession) {
 				// A failed start ends the session, not the process ({@link AgentSessionDisposeOptions.ownedJobsEnd}).

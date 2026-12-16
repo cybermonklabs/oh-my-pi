@@ -419,6 +419,14 @@ export class MCPManager implements MCPManagerApi {
 	}
 
 	/**
+	 * The instance installed in this thread, ignoring a worker's routed global ({@link installGlobal}): what a
+	 * holder of the process state saved before it installed its own and puts back when it ends.
+	 */
+	static installedInstance(): MCPManager | undefined {
+		return MCPManager.#instance;
+	}
+
+	/**
 	 * Install or clear a loader that creates the process-global instance on first {@link load}, so a
 	 * one-shot host (`omp read`) starts MCP servers only when a request actually reaches them.
 	 */

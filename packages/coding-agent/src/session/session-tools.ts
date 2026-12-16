@@ -47,13 +47,11 @@ import { type EvalPreludeDefinition, evalPreludeSummary } from "../eval/preludes
 import { isEvalBridgeToolCallable } from "../eval/tool-bridge-policy";
 import { ExtensionToolWrapper } from "../extensibility/extensions/wrapper";
 import {
-	getActiveSkills,
 	type LoadSkillsResult,
 	loadSkills,
 	loadSkillsFromDir,
 	type Skill,
 	type SkillWarning,
-	setActiveSkills,
 } from "../extensibility/skills";
 import { type LocalProtocolOptions } from "../internal-urls";
 import { stripXdUrlPrefix, XD_URL_PREFIX } from "@oh-my-pi/pi-tui/tools/xd-url";
@@ -154,6 +152,7 @@ import {
 	type SessionReducer,
 	type SessionReducerWindowPlan,
 } from "./session-reducers";
+import type { ProcessSnapshotHold } from "./process-snapshots";
 import type { SessionManager, SessionReducerBranchSnapshot } from "./session-manager";
 import { SessionHistoryNotLoadedError } from "./session-history-error";
 import {
@@ -196,6 +195,11 @@ export interface SessionToolsHost {
 	extensionRunner(): ExtensionRunner | undefined;
 	clientBridge(): ClientBridge | undefined;
 	agentKind(): "main" | "sub";
+	/**
+	 * The session's hold on the process-wide `skill://` snapshot, which its later skill lists go to; absent when it
+	 * publishes none (a subagent, a helper session).
+	 */
+	readonly processSnapshots?: ProcessSnapshotHold;
 	isDisposed(): boolean;
 	isStreaming(): boolean;
 	/**
@@ -2687,9 +2691,7 @@ export class SessionTools {
 			}
 			this.#skills = [...skills];
 			this.#promptSkills = this.#skills;
-			if (this.#host.agentKind() === "main") {
-				setActiveSkills(this.#skills);
-			}
+			this.#host.processSnapshots?.setSkills(this.#skills);
 			await this.refreshBaseSystemPrompt();
 			this.#host.notifyCommandMetadataChanged();
 		});
@@ -2720,8 +2722,8 @@ export class SessionTools {
 	/**
 	 * Discovers this session's skills again and adopts them when they differ from the list (a skill
 	 * added, or one removed, which a stale-skill miss joining this pass must see gone); otherwise the
-	 * list, the prompt and the process snapshot stay as they were. The process snapshot follows only
-	 * while it is this session's list, so another session's stays published.
+	 * list, the prompt and the process snapshot stay as they were. The new list goes to the session's
+	 * process-snapshot hold, published only while that hold is the newest, so another session's stays.
 	 */
 	#adoptNewSkills(): Promise<readonly Skill[]> {
 		return this.runToolRegistryMutation(async () => {
@@ -2735,11 +2737,10 @@ export class SessionTools {
 			) {
 				return this.#skills;
 			}
-			const published = getActiveSkills() === this.#skills;
 			this.#skills = discovered.skills;
 			this.#skillWarnings = discovered.warnings;
 			this.#skillsSettings = skillsSettings;
-			if (published) setActiveSkills(this.#skills);
+			this.#host.processSnapshots?.setSkills(this.#skills);
 			await this.refreshBaseSystemPrompt();
 			this.#host.notifyCommandMetadataChanged();
 			return this.#skills;
@@ -6086,9 +6087,7 @@ export class SessionTools {
 		this.#skillWarnings = discovered.warnings;
 		this.#skillsSettings = skillsSettings;
 
-		if (this.#host.agentKind() === "main") {
-			setActiveSkills(this.#skills);
-		}
+		this.#host.processSnapshots?.setSkills(this.#skills);
 	}
 
 	/**
@@ -6395,9 +6394,7 @@ export class SessionTools {
 		}
 		this.#skillWarnings = discovered.warnings;
 		this.#skillsSettings = skillsSettings;
-		if (this.#host.agentKind() === "main") {
-			setActiveSkills(this.#skills);
-		}
+		this.#host.processSnapshots?.setSkills(this.#skills);
 	}
 
 	/** Selects enabled tools, ignoring names absent from the registry. */

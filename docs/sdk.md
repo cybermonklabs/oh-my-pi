@@ -434,6 +434,8 @@ These are optional for normal single-agent embedding.
 
 Process-wide state that follows one settings instance — setting effects (theme, request limits, the fallback credential-redaction switch) and discovery provider toggles — is held by every top-level session on its own `settings` until it is disposed. With several live sessions the newest holder drives it, and disposing a session hands it back to the previous holder. Sessions with `parentTaskPrefix`/`taskDepth` or `bindProcessState: false` never take it. Independently of the holder, each session's own provider requests redact credential-shaped tokens per that session's `secrets.enabled`.
 
+The snapshots callers that name no session read — the skills `skill://` and the rules `rule://` fall back to (the TUI's `skill://` completion, a worker thread's rules), the `localProtocolOptions` you pass as the process `local://` override, and the session's MCP manager as `MCPManager.instance()` — follow the same holder rule, from the moment a top-level session holds its agent id: the newest live session that binds process state publishes them, a later skill rediscovery or prompt rebuild of an older session does not take them back, and disposing a session (or a startup that fails after taking its id) hands them back to the previous holder, or to what the process had before. A session without `localProtocolOptions` or without an MCP manager leaves that one to the newest session that has it. Sessions with `parentTaskPrefix`/`taskDepth` or `bindProcessState: false` never publish them.
+
 ## `createAgentSession()` return value
 
 ```ts

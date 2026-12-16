@@ -54,6 +54,7 @@ import type { CodexAutoRedeemCoordinator } from "./codex-auto-reset";
 import type { LivePromptBuild } from "./session-entries";
 import type { SettingsGatedToolDelta, SystemPromptRebuilder } from "./session-tools";
 import type { CostGateApi } from "./cost-gate";
+import type { ProcessSnapshotHold } from "./process-snapshots";
 import type { SessionManager } from "./session-manager";
 import type { CustomMessage } from "./messages";
 import type { ModelCandidates } from "./retry-fallback-chains";
@@ -472,6 +473,11 @@ export interface AgentSessionConfig {
 	agentId?: string;
 	/** Whether this is a top-level or subagent session. */
 	agentKind?: "main" | "sub";
+	/**
+	 * This top-level session's hold on the process-wide `skill://`/`rule://` snapshots, which its later skill lists
+	 * go to; absent for a session that does not publish them (a subagent, a helper session, one not yet holding its id).
+	 */
+	processSnapshots?: ProcessSnapshotHold;
 	/** Registry whose awaits table records this agent blocked on the user while a dialog waits for their answer. */
 	agentRegistry?: AgentRegistryApi;
 	/** Provider-facing session ID override. */
