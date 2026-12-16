@@ -26,6 +26,8 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { gateStoredPromptApply, watchPromptAdmission } from "./helpers/maintenance-guard";
+import { rejectionMessage } from "./helpers/rejection";
 
 import {
 	cfgCompactionAutoContinue,
@@ -210,6 +212,158 @@ describe.each([false, true])("AgentSession compaction cancellation source (exper
 		gate.resolve();
 		await compaction;
 		await promptPromise;
+		expect(agentPrompt).toHaveBeenCalledTimes(1);
+	});
+
+	it("reports compacting from the compact() call on, so a prompt sent in the same tick parks", async () => {
+		// An RPC client or an extension can send a prompt right after it calls compact(), before the pass's
+		// first await settles: the session already reports the compaction, and the prompt waits for it.
+		const started = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		session = await createSession("park", started.resolve, gate.promise);
+		const agentPrompt = vi.spyOn(session.agent, "prompt").mockImplementation(async () => {});
+		const admission = watchPromptAdmission();
+
+		const compaction = session.compact();
+		expect(session.isCompacting).toBe(true);
+		const promptPromise = session.prompt("normal prompt");
+		await admission.entered;
+		await started.promise;
+		expect(admission.settled).toBe(false);
+		expect(agentPrompt).not.toHaveBeenCalled();
+
+		gate.resolve();
+		await compaction;
+		await promptPromise;
+		expect(agentPrompt).toHaveBeenCalledTimes(1);
+	});
+
+	it("holds manual compaction's guard while it applies the stored prompt", async () => {
+		// A resumed session's stored-prompt apply reads byte ranges from disk: a prompt or a handoff sent while it
+		// reads meets the compaction instead of running beside it.
+		session = await createSession("park");
+		const order: string[] = [];
+		const apply = gateStoredPromptApply(session, order);
+		const agentPrompt = vi.spyOn(session.agent, "prompt").mockImplementation(async () => {});
+
+		const compaction = session.compact();
+		await apply.applying;
+		expect(session.isCompacting).toBe(true);
+		const admission = watchPromptAdmission();
+		const promptPromise = session.prompt("normal prompt");
+		const handoff = rejectionMessage(session.handoff());
+		await admission.entered;
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(admission.settled).toBe(false);
+
+		apply.release();
+		await compaction;
+		await promptPromise;
+		expect(await handoff).toBe("Compaction already in progress");
+		// The compaction applies the stored prompt before it compacts; the refused handoff applies none.
+		expect(order.slice(0, 2)).toEqual(["apply stored prompt compact", "applied"]);
+		expect(order).not.toContain("apply stored prompt handoff");
+		expect(agentPrompt).toHaveBeenCalledTimes(1);
+	});
+
+	it("ends a manual compaction cancelled while it applies the stored prompt without aborting the agent", async () => {
+		// The TUI's Esc cancels active context maintenance (`abortCompaction`) while the session reports compacting.
+		session = await createSession("park");
+		const apply = gateStoredPromptApply(session);
+		const abort = vi.spyOn(session, "abort");
+
+		const cancellation = cancellationFrom(session.compact());
+		await apply.applying;
+		session.abortCompaction("cancelled while the stored prompt was read");
+		apply.release();
+
+		const error = await cancellation;
+		expect(error.cause).toBe("cancelled while the stored prompt was read");
+		// The pass ends before it disconnects from the agent and aborts the session's run.
+		expect(abort).not.toHaveBeenCalled();
+		expect(session.isCompacting).toBe(false);
+		expect(session.sessionManager.getBranch().some(entry => entry.type === "compaction")).toBe(false);
+	});
+
+	it("ends a manual compaction cancelled while it reads the older entries as a cancellation, without aborting the agent", async () => {
+		// A second /compact right after a first one has nothing to compact: a cancel during its read of a resumed
+		// session's older entries must still end it as a cancellation, not as that refusal.
+		session = await createSession("park");
+		await session.compact();
+		const manager = session.sessionManager;
+		const compactionsBefore = manager.getBranch().filter(entry => entry.type === "compaction").length;
+		// The session as a resume reads it from its newest compaction on: its older entries wait for `loadHistory`.
+		const reading = Promise.withResolvers<void>();
+		const readGate = Promise.withResolvers<void>();
+		let loaded = false;
+		vi.spyOn(manager, "isHistoryLoaded").mockImplementation(() => loaded);
+		vi.spyOn(manager, "loadHistory").mockImplementation(async () => {
+			reading.resolve();
+			await readGate.promise;
+			loaded = true;
+		});
+		const abort = vi.spyOn(session, "abort");
+
+		const cancellation = cancellationFrom(session.compact());
+		await reading.promise;
+		session.abortCompaction("cancelled while the older entries were read");
+		readGate.resolve();
+
+		const error = await cancellation;
+		expect(error.cause).toBe("cancelled while the older entries were read");
+		// The pass ends before it disconnects from the agent and aborts the session's run.
+		expect(abort).not.toHaveBeenCalled();
+		expect(session.isCompacting).toBe(false);
+		expect(manager.getBranch().filter(entry => entry.type === "compaction")).toHaveLength(compactionsBefore);
+	});
+
+	it("releases the session when a cancelled compaction's onError throws, so the next prompt runs", async () => {
+		// An extension's `ctx.compact({ onError })` whose callback throws: the cancel still releases the session.
+		session = await createSession("park");
+		const apply = gateStoredPromptApply(session);
+		const agentPrompt = vi.spyOn(session.agent, "prompt").mockImplementation(async () => {});
+		const onError = vi.fn((_error: Error) => {
+			throw new Error("callback threw");
+		});
+
+		const compaction = rejectionMessage(session.compact(undefined, { onError }));
+		await apply.applying;
+		session.abortCompaction("cancelled while the stored prompt was read");
+		apply.release();
+
+		expect(await compaction).toBe("callback threw");
+		expect(onError.mock.calls[0]?.[0]).toBeInstanceOf(CompactionCancelledError);
+		expect(session.isCompacting).toBe(false);
+		await session.prompt("after the cancelled compaction");
+		expect(agentPrompt).toHaveBeenCalledTimes(1);
+	});
+
+	it("reports a failed read of the older entries to onError and releases the session when onError throws", async () => {
+		// A resumed session whose older entries cannot be read: the compaction's onError hears the failure, as it does
+		// for every other failure, and a callback that throws keeps no hold on the session.
+		session = await createSession("park");
+		const manager = session.sessionManager;
+		const isHistoryLoaded = manager.isHistoryLoaded.bind(manager);
+		let readFails = true;
+		vi.spyOn(manager, "isHistoryLoaded").mockImplementation(() => !readFails && isHistoryLoaded());
+		vi.spyOn(manager, "loadHistory").mockImplementation(async () => {
+			readFails = false;
+			throw new Error("older entries unreadable");
+		});
+		const agentPrompt = vi.spyOn(session.agent, "prompt").mockImplementation(async () => {});
+		const abort = vi.spyOn(session, "abort");
+		const onError = vi.fn((_error: Error) => {
+			throw new Error("callback threw");
+		});
+
+		expect(await rejectionMessage(session.compact(undefined, { onError }))).toBe("callback threw");
+		expect(onError).toHaveBeenCalledTimes(1);
+		expect(onError.mock.calls[0]?.[0]?.message).toBe("older entries unreadable");
+		// The read runs before the pass touches the agent.
+		expect(abort).not.toHaveBeenCalled();
+		expect(session.isCompacting).toBe(false);
+		await session.prompt("after the failed compaction");
 		expect(agentPrompt).toHaveBeenCalledTimes(1);
 	});
 

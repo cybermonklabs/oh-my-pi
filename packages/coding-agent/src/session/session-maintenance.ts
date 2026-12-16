@@ -142,6 +142,7 @@ import {
 } from "./session-context";
 import { type CompactionEntry, entriesAfterLatestReset, type SessionEntry } from "./session-entries";
 import type { SessionContextBuildOptions, SessionManager } from "./session-manager";
+import { throwIfHandoffAborted } from "./session-handoff";
 import type { ContextAnswer, ContextAnswerReader } from "./session-stats";
 import type { ShakeMode, ShakeResult } from "./shake-types";
 import { resolveSpeculationLeadTokens, SPECULATION_LEAD_MIN_TOKENS } from "./speculation-lead";
@@ -680,6 +681,8 @@ export interface SessionMaintenanceHost {
 		reason?: string;
 		preserveCompaction?: boolean;
 	}): Promise<void>;
+	/** Apply the prompt the session restored at open (`AgentSession.applyPendingPrompt`) before a request sends it. */
+	applyPendingPrompt(label: string): Promise<void>;
 	abortHandoff(): void;
 }
 
@@ -705,6 +708,14 @@ function archiveReader(model: Model): ArchiveReader {
  */
 function mayHoldArchive(message: CompactionSummaryMessage): boolean {
 	return message.method === undefined || message.method === "snapcompact";
+}
+
+/**
+ * End a manual compaction as a cancellation, carrying the cancel's reason, once `signal` is aborted: a cancel that
+ * lands before the summary request ends the pass as one, never as a refusal the pass decides after it.
+ */
+function throwIfCompactionCancelled(signal: AbortSignal): void {
+	if (signal.aborted) throw new CompactionCancelledError(undefined, { cause: signal.reason });
 }
 
 type AutoCompactionReason = "overflow" | "threshold" | "idle" | "incomplete";
@@ -752,8 +763,13 @@ export class SessionMaintenance {
 	#compactionAbortController: AbortController | undefined;
 	/** Resolves after an active manual compaction has reconnected the agent subscription. */
 	#manualCompactionCleanup: Promise<void> | undefined;
-	/** Resolves after a manual handoff commits or fails; blocks prompts and idle turn starters while its history snapshot is pending. */
+	/**
+	 * Resolves after a manual handoff commits or fails; blocks prompts and idle turn starters from the handoff's call
+	 * on, through its stored-prompt apply, older-entry read and generation.
+	 */
 	#handoffCleanup: Promise<void> | undefined;
+	/** Cancels the manual handoff in progress before its generation starts ({@link abortManualHandoff}). */
+	#handoffAbortController: AbortController | undefined;
 	/** Resolves after an idle pass finishes rewriting history; holds new prompt setup outside that pass. */
 	#idleCompactionCleanup: Promise<void> | undefined;
 	/** Dispatches holding an unreleased claim from {@link waitForMaintenanceCleanup}/{@link claimPendingResume}; any one may supersede the interrupted-turn resume. */
@@ -1652,6 +1668,29 @@ export class SessionMaintenance {
 		if (ownsCompactionController) {
 			this.#compactionAbortController = compactionAbortController;
 			this.#manualCompactionCleanup = manualCompactionCleanup?.promise;
+			// The pass holds the session from its call on, so a prompt parks and a handoff or another compaction
+			// refuses while the summary request's prompt, the one restored at open, is applied and while a session read
+			// from its newest compaction on reads the entries before the cut, which the summary reads. Both run
+			// before the pass disconnects from the agent and aborts its run: a failure of either, and a cancel that
+			// came during either, end the pass there.
+			try {
+				await this.#host.applyPendingPrompt("stored prompt compact");
+				throwIfCompactionCancelled(compactionAbortController.signal);
+				if (!this.#host.sessionManager.isHistoryLoaded()) await this.#host.sessionManager.loadHistory();
+				throwIfCompactionCancelled(compactionAbortController.signal);
+			} catch (error) {
+				if (this.#compactionAbortController === compactionAbortController) {
+					this.#compactionAbortController = undefined;
+				}
+				if (this.#manualCompactionCleanup === manualCompactionCleanup?.promise) {
+					this.#manualCompactionCleanup = undefined;
+				}
+				manualCompactionCleanup?.resolve();
+				// Every failure reaches onError, as on the main path; the session is released first, so a callback
+				// that throws keeps no hold on it.
+				options?.onError?.(toError(error));
+				throw error;
+			}
 			// A resume still withheld from an earlier pass belongs to this pass now:
 			// the earlier pass's abort already bumped the generation it captured, so
 			// re-decide with this pass's generation instead of stranding the turn.
@@ -1685,6 +1724,8 @@ export class SessionMaintenance {
 					false,
 				);
 			}
+			// A cancel during the abort or the start event's delivery ends the pass before it decides any refusal below.
+			throwIfCompactionCancelled(compactionAbortController.signal);
 			const activeModel = this.#model;
 			if (!activeModel) {
 				throw new Error("No model selected");
@@ -1781,6 +1822,8 @@ export class SessionMaintenance {
 			if (!this.#host.sessionManager.isHistoryLoaded()) {
 				await this.#host.sessionManager.loadHistory();
 			}
+			// A cancel during that read ends the pass before it decides there is nothing to compact.
+			throwIfCompactionCancelled(compactionAbortController.signal);
 			const pathEntries = this.#host.sessionManager.getBranch();
 			const preparation = prepareCompaction(pathEntries, effectiveSettings, activeModel, this.#tokenizer);
 			if (!preparation) {
@@ -1822,6 +1865,8 @@ export class SessionMaintenance {
 				compactionAbortController.signal,
 			);
 			if (compactionPrep.kind !== "fromHook") methodAttempted = true;
+			// A cancel during the hooks ends the pass before a snapcompact blocker below refuses it.
+			throwIfCompactionCancelled(compactionAbortController.signal);
 
 			// Focus instructions require an LLM summary, so the preference resolver
 			// only selects snapcompact for an undirected manual compaction.
@@ -1892,6 +1937,8 @@ export class SessionMaintenance {
 						0,
 					);
 					snapcompactResult = rendered.result;
+					// A cancel during the render ends the pass before a blocker below refuses its archive.
+					throwIfCompactionCancelled(compactionAbortController.signal);
 					const framePayloadBytes = rendered.framePayloadBytes;
 					const frameByteBudget = snapcompact.frameDataBytesBudget(this.#model);
 					if (framePayloadBytes > frameByteBudget) {
@@ -2148,6 +2195,8 @@ export class SessionMaintenance {
 		onCommitted: () => void,
 	): Promise<CompactionResult> {
 		if (!this.#host.sessionManager.isHistoryLoaded()) await this.#host.sessionManager.loadHistory();
+		// A cancel during that read ends the rollover before it decides there is nothing to compact.
+		throwIfCompactionCancelled(signalController.signal);
 		const entries = this.#host.sessionManager.getBranch();
 		const settings = this.#compactionSettings;
 		const preparation = prepareCompaction(entries, settings, model, this.#tokenizer);
@@ -2605,34 +2654,45 @@ export class SessionMaintenance {
 	 * entry on the current session — the document becomes the summary and recent
 	 * history is kept per `compaction.keepRecentTokens`. Unlike `/compact`, the
 	 * live agent is not aborted; generation reads a snapshot of the live
-	 * messages through the cache-friendly side-request pipeline. Prompts wait
-	 * until the commit or failure completes.
+	 * messages through the cache-friendly side-request pipeline. The handoff
+	 * holds the session from its call on: prompts wait, and another handoff or
+	 * compaction refuses, through the stored-prompt apply and the read of older
+	 * entries as through generation, until the commit or failure completes.
 	 */
 	async handoff(customInstructions?: string, options?: SessionHandoffOptions): Promise<HandoffResult | undefined> {
 		if (this.isCompacting) throw new Error("Compaction already in progress");
 		this.cancelSpeculation();
 		const model = this.#model;
 		if (!model) throw new Error("No model selected for handoff");
-		// The handoff reads the whole branch: a session read from its newest compaction on reads the entries before
-		// the cut first, or the read meets its fence.
-		if (!this.#host.sessionManager.isHistoryLoaded()) {
-			await this.#host.sessionManager.loadHistory();
-			if (this.isCompacting) throw new Error("Compaction already in progress");
-		}
-		const entries = this.#host.sessionManager.getBranch();
-		const messageCount = entries.filter(e => e.type === "message").length;
-		if (messageCount < 2) throw new Error("Nothing to hand off (no messages yet)");
-		const compactionSettings = this.#compactionSettings;
-		const preparation = prepareCompaction(
-			entries,
-			resolveMethodSettings(compactionSettings, "handoff"),
-			model,
-			this.#tokenizer,
-		);
-		if (!preparation) throw new Error("Nothing to hand off (already compacted)");
 		const cleanup = Promise.withResolvers<void>();
+		const abortController = new AbortController();
 		this.#handoffCleanup = cleanup.promise;
+		this.#handoffAbortController = abortController;
 		try {
+			// The document request sends the session's prompt: the one restored at open is applied first.
+			await this.#host.applyPendingPrompt("stored prompt handoff");
+			// A cancel that came during the apply ends the handoff before it reads the older entries.
+			throwIfHandoffAborted(abortController.signal);
+			// The handoff reads the whole branch: a session read from its newest compaction on reads the entries before
+			// the cut first, or the read meets its fence.
+			if (!this.#host.sessionManager.isHistoryLoaded()) await this.#host.sessionManager.loadHistory();
+			// A cancel that came during that read ends the handoff here; from generation on, generation takes it.
+			throwIfHandoffAborted(abortController.signal);
+			// An automatic pass a run started during those reads (its overflow recovery) keeps the session.
+			if (this.#autoCompactionAbortController || this.#compactionAbortController) {
+				throw new Error("Compaction already in progress");
+			}
+			const entries = this.#host.sessionManager.getBranch();
+			const messageCount = entries.filter(e => e.type === "message").length;
+			if (messageCount < 2) throw new Error("Nothing to hand off (no messages yet)");
+			const compactionSettings = this.#compactionSettings;
+			const preparation = prepareCompaction(
+				entries,
+				resolveMethodSettings(compactionSettings, "handoff"),
+				model,
+				this.#tokenizer,
+			);
+			if (!preparation) throw new Error("Nothing to hand off (already compacted)");
 			const result = await this.#host.generateHandoffDocument(customInstructions, options);
 			if (!result) return undefined;
 			const { summary, details } = handoffSummaryFromDocument(result.document, preparation);
@@ -2650,9 +2710,19 @@ export class SessionMaintenance {
 			});
 			return result;
 		} finally {
+			if (this.#handoffAbortController === abortController) this.#handoffAbortController = undefined;
 			this.#handoffCleanup = undefined;
 			cleanup.resolve();
 		}
+	}
+
+	/**
+	 * Cancel the manual handoff in progress before it generates its document (while it applies the stored prompt or
+	 * reads older entries). `reason` is taken as `SessionHandoff.abortHandoff` takes it, which cancels generation: an
+	 * error surfaces as it is, none surfaces as `Handoff cancelled`.
+	 */
+	abortManualHandoff(reason?: Error): void {
+		this.#handoffAbortController?.abort(reason);
 	}
 
 	/**
@@ -5421,14 +5491,16 @@ export class SessionMaintenance {
 	/**
 	 * Whether `message` may replay reasoning: its summary declares `¶think:` scopes, or the archive behind it
 	 * keeps them ({@link snapcompact.archiveIncludesThinking}). Decided once per message; a summary no archive
-	 * backs is looked up again only once the branch changes.
+	 * backs is looked up again only once the branch changes. The lookup reads `getLoadedBranch()`, the manager's
+	 * branch memo: never fenced, so a session read from its newest compaction on loads no older history, and the
+	 * same array until the branch changes, which marks the branch. `getBranchFromCut()` copies on every call.
 	 */
 	#mayReplayThinking(message: CompactionSummaryMessage): boolean {
 		if (snapcompact.summaryIncludesThinking(message.summary)) return true;
 		if (!mayHoldArchive(message)) return false;
 		const known = this.#replaysThinking.get(message);
 		if (typeof known === "boolean") return known;
-		const branch = this.#host.sessionManager.getBranchFromCut();
+		const branch = this.#host.sessionManager.getLoadedBranch();
 		if (known === branch) return false;
 		const entry = this.#archiveEntry(message, branch);
 		const archive = entry && snapcompact.getPreservedArchive(entry.preserveData);
@@ -5479,11 +5551,13 @@ export class SessionMaintenance {
 	#archiveEntry(message: CompactionSummaryMessage, entries: readonly SessionEntry[]): CompactionEntry | undefined {
 		const cached = this.#summaryEntries.get(message);
 		if (cached) return cached;
+		// The timestamp first: it is in memory on every entry, while a cold compaction entry's `summary` is read
+		// back from the cold-entry store, so an older compaction is read only when its time matches.
 		const entry = entries.findLast(
 			(entry): entry is CompactionEntry =>
 				entry.type === "compaction" &&
-				entry.summary === message.summary &&
 				new Date(entry.timestamp).getTime() === message.timestamp &&
+				entry.summary === message.summary &&
 				snapcompact.getPreservedArchive(entry.preserveData) !== undefined,
 		);
 		if (entry) this.#summaryEntries.set(message, entry);
@@ -5496,7 +5570,7 @@ export class SessionMaintenance {
 		model: Model,
 		reader: ArchiveReader,
 	): Promise<CompactionSummaryMessage> {
-		const entry = this.#archiveEntry(message, this.#host.sessionManager.getBranchFromCut());
+		const entry = this.#archiveEntry(message, this.#host.sessionManager.getLoadedBranch());
 		let view: snapcompact.ArchiveView | undefined;
 		if (entry) {
 			view = reader.withoutFrames

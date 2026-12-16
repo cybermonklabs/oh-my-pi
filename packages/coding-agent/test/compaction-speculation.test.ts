@@ -167,6 +167,7 @@ describe("async speculative compaction", () => {
 			parseRetryAfterMsFromError: () => undefined,
 			setModelTemporary: async () => {},
 			abort: async () => {},
+			applyPendingPrompt: async () => {},
 			abortHandoff: () => {},
 			// No route cools here: a summary request's route is the first model it names that was not tried.
 			chooseSideRoute: async (models: readonly Model[], _signal: AbortSignal, tried: ReadonlySet<string>) =>

@@ -19,7 +19,11 @@ function createHandoffFileName(date = new Date()): string {
 	return `handoff-${fileTimestamp}.md`;
 }
 
-function throwIfHandoffAborted(signal: AbortSignal): void {
+/**
+ * Throw for an aborted handoff: `Handoff cancelled` for a person's cancel (no reason), else the reason the
+ * harness gave. Generation checks its own signal; `SessionMaintenance.handoff` checks a cancel before generation.
+ */
+export function throwIfHandoffAborted(signal: AbortSignal): void {
 	if (!signal.aborted) return;
 	const reason = signal.reason;
 	if (reason instanceof DOMException && reason.name === "AbortError") {

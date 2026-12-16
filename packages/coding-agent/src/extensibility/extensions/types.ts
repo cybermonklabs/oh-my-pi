@@ -2751,7 +2751,7 @@ export interface ExtensionRuntime extends ExtensionRuntimeState, ExtensionAction
 export interface Extension {
 	path: string;
 	resolvedPath: string;
-	/** Hash of the module bytes when imported, kept when a prepared factory is rebound. */
+	/** Hash of the entry source the load's graph walk read, kept when a prepared factory is rebound. */
 	moduleHash?: string;
 	/** Reducers declared by this factory, used to admit its open-time hooks before any runs. */
 	sessionReducerIds?: Set<string>;

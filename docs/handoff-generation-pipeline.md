@@ -34,10 +34,10 @@ Does not cover:
 
 1. `/handoff` is declared in the builtin slash-command registry with optional inline hint `[focus instructions]`.
 2. The registry's TUI handler clears the editor and calls `handleHandoffCommand(customInstructions?)`.
-3. `CommandController.handleHandoffCommand` refuses while the current response is streaming or context compaction is active, then counts `type === "message"` entries in the session journal.
+3. `CommandController.handleHandoffCommand` refuses while the current response is streaming or context compaction is active, then counts `type === "message"` entries in the session journal. A session read from its newest compaction on is not counted there: its older entries are read inside `session.handoff()`, which holds the session from its call on, so Esc cancels that read too.
 4. If the count is `< 2`, it warns `Nothing to hand off (no messages yet)` and returns.
 
-The same minimum-content guard exists inside `SessionMaintenance.handoff()` and throws if violated. RPC separately refuses a handoff while streaming. Direct SDK callers must avoid invoking the session method during an active response.
+The same minimum-content guard exists inside `SessionMaintenance.handoff()` and throws if violated; for a session read from its newest compaction on it is the only one. `/compact` counts the same way, and `session.compact()` reads such a session's older entries inside its own guard. RPC separately refuses a handoff while streaming. Direct SDK callers must avoid invoking the session method during an active response.
 
 ## End-to-end lifecycle
 
@@ -46,6 +46,8 @@ The same minimum-content guard exists inside `SessionMaintenance.handoff()` and 
 `AgentSession.handoff()` delegates to `SessionMaintenance.handoff(customInstructions?, options?)`:
 
 - Throws `Compaction already in progress` while manual or automatic maintenance is active, and cancels any background speculative compaction.
+- Holds the session from the call on, before its first await: `isCompacting` reports true, a prompt waits, and another handoff or compaction refuses (see below).
+- Applies the prompt the session restored at open (`applyPendingPrompt("stored prompt handoff")`) and, for a session read from its newest compaction on, reads the entries before the cut.
 - Reads the current branch, validates at least two message entries, and runs `prepareCompaction(...)` with the handoff method settings to compute `firstKeptEntryId` and `tokensBefore`; an empty preparation (e.g. right after a compaction) throws `Nothing to hand off (already compacted)`.
 
 ### 2) Generate the document
@@ -97,6 +99,7 @@ An explicit user cancellation throws `Error("Handoff cancelled")`. Harness-initi
 - `completeSimple(...)` receives the abort signal
 - direct `abortHandoff()` or an unreasoned caller signal is normalized to `Error("Handoff cancelled")`
 - harness abort reasons and provider failures (including provider `AbortError`s) surface verbatim
+- a cancel that arrives before generation starts, while the handoff applies the stored prompt or reads older entries (`AgentSession.abortHandoff()`, which `abortCompaction()` and `abort()` call), ends the handoff there with the same error, and no request is sent
 
 `SessionHandoff.generateDocument()` always clears the abort controller in `finally`.
 
@@ -112,7 +115,7 @@ If text was generated and not aborted, `SessionMaintenance.handoff()` commits th
 
 The session id, session file, transcript scrollback, and provider prompt-cache key are all unchanged. Recent history from `firstKeptEntryId` onward is kept verbatim, exactly like every other compaction method; only the summarized prefix is replaced by the document.
 
-From the start of generation until the commit or a failure, a prompt waits (`waitForMaintenanceCleanup`), and so do the idle turn starters that read `waitForContextReplacement`: an extension message that asks for a turn (`triggerTurn`) or an aside, an IRC wake, and a background job's delivery. The turn each one starts sends the compacted conversation. A run that already streams when the handoff commits keeps sending the history it started with until it ends; the TUI and RPC refuse a handoff while a response streams.
+From the `session.handoff()` call until the commit or a failure, the stored-prompt apply and the older-entry read included, a prompt waits (`waitForMaintenanceCleanup`), and so do the idle turn starters that read `waitForContextReplacement`: an extension message that asks for a turn (`triggerTurn`) or an aside, an IRC wake, and a background job's delivery. The turn each one starts sends the compacted conversation. A run that already streams when the handoff commits keeps sending the history it started with until it ends; the TUI and RPC refuse a handoff while a response streams.
 
 On LLM conversion, `method: "handoff"` selects `packages/agent/src/compaction/prompts/handoff-summary-context.md` instead of the generic compaction wrapper. This identifies the document as a prior agent instance's working context rather than fresh user instructions.
 

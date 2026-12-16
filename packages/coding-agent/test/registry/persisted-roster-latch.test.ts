@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { ensurePersistedRoster } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -124,6 +124,33 @@ function spyOnStatFault(childFile: string, code: string, armed: () => boolean = 
 		return realStatSync.call(this, target);
 	});
 	return faults;
+}
+
+/**
+ * Answer the roots' parent-transcript checks in the order `order` lists them.
+ * Root resolution asks the session storage whether `<root dir>.jsonl` exists
+ * before it latches the root; here each root's check is answered only after
+ * the check of the root before it in `order`. Resolves once the last root's
+ * answer has arrived.
+ */
+function answerParentChecksInOrder(order: readonly string[]): Promise<void> {
+	const answered = order.map(() => Promise.withResolvers<void>());
+	const position = new Map(order.map((root, index) => [`${path.dirname(root)}.jsonl`, index]));
+	const realExists = FileSessionStorage.prototype.exists;
+	vi.spyOn(FileSessionStorage.prototype, "exists").mockImplementation(async function (
+		this: FileSessionStorage,
+		target: string,
+	) {
+		const index = position.get(target);
+		if (index === undefined) return realExists.call(this, target);
+		await answered[index - 1]?.promise;
+		try {
+			return await realExists.call(this, target);
+		} finally {
+			answered[index].resolve();
+		}
+	});
+	return answered[answered.length - 1].promise;
 }
 
 afterEach(() => {
@@ -322,6 +349,9 @@ describe("persisted roster latch semantics", () => {
 		});
 		const scans: string[] = [];
 		recordScans(scans);
+		// Scans queue in the order the roots resolve: A's resolves first, so A's
+		// scan is first in the queue.
+		answerParentChecksInOrder([rootA, rootB]);
 		const registry = new AgentRegistry();
 		const pA = ensurePersistedRoster(registry, rootA);
 		const pB = ensurePersistedRoster(registry, rootB);
@@ -340,6 +370,193 @@ describe("persisted roster latch semantics", () => {
 		expect(countScans(scans, scanDir(rootB))).toBe(1);
 	}, 10_000);
 
+	// When a call returns, its own root's names point at its own transcripts,
+	// whichever root's lookup answers first: a call returns once its own scan
+	// has run, before the next queued scan can bind anything. Which root holds
+	// a shared name after both calls follows the order the lookups answered,
+	// and the other root's latch no longer holds, so its next call scans again.
+	for (const aHint of ["a/main.jsonl", "a/main/Lead/Sub.jsonl"]) {
+		for (const firstResolved of ["A", "B"] as const) {
+			it(`returns each call with its own shared names (A asked first via ${aHint}, ${firstResolved}'s root resolved first)`, async () => {
+				using tempDir = TempDir.createSync("@omp-roster-own-names-");
+				const dir = tempDir.path();
+				const at = (file: string) => path.join(dir, file);
+				const files: Record<string, string> = {
+					"a/main.jsonl": `${sessionHeader("a")}\n`,
+					"a/main/Lead.jsonl": `${sessionHeader("lead")}\n${sessionInitRecord()}\n`,
+					"a/main/Lead/Sub.jsonl": `${sessionHeader("sub")}\n${sessionInitRecord()}\n`,
+					"a/main/Worker.jsonl": `${sessionHeader("worker-a")}\n${sessionInitRecord()}\n`,
+					"a/main/__advisor.jsonl": `${sessionHeader("advisor-a")}\n`,
+					"b/main.jsonl": `${sessionHeader("b")}\n`,
+					"b/main/Worker.jsonl": `${sessionHeader("worker-b")}\n${sessionInitRecord()}\n`,
+					"b/main/__advisor.jsonl": `${sessionHeader("advisor-b")}\n`,
+				};
+				for (const [file, text] of Object.entries(files)) await Bun.write(at(file), text);
+				const rootA = at("a/main.jsonl");
+				const rootB = at("b/main.jsonl");
+				// A deep hint climbs through the transcripts above it; the last
+				// check of each lookup, for `<root dir>.jsonl`, answers in this order.
+				answerParentChecksInOrder(firstResolved === "A" ? [rootA, rootB] : [rootB, rootA]);
+				const registry = new AgentRegistry();
+				const advisorId = `${MAIN_AGENT_ID}/advisor`;
+				const sharedNames = () => [registry.get("Worker")?.sessionFile, registry.get(advisorId)?.sessionFile];
+				const [seenByA, seenByB] = await Promise.all([
+					ensurePersistedRoster(registry, at(aHint)).then(root => ({ root, names: sharedNames() })),
+					ensurePersistedRoster(registry, rootB).then(root => ({ root, names: sharedNames() })),
+				]);
+				expect(seenByA).toEqual({ root: rootA, names: [at("a/main/Worker.jsonl"), at("a/main/__advisor.jsonl")] });
+				expect(seenByB).toEqual({ root: rootB, names: [at("b/main/Worker.jsonl"), at("b/main/__advisor.jsonl")] });
+			}, 10_000);
+		}
+	}
+
+	it("answers a warm root without waiting on an earlier call's root lookup", async () => {
+		using tempDir = TempDir.createSync("@omp-roster-warm-root-");
+		const dir = tempDir.path();
+		const rootA = path.join(dir, "a", "main.jsonl");
+		const rootB = path.join(dir, "b", "main.jsonl");
+		await Bun.write(rootA, `${sessionHeader("a")}\n`);
+		await Bun.write(rootB, `${sessionHeader("b")}\n`);
+		const registry = new AgentRegistry();
+		await ensurePersistedRoster(registry, rootB);
+		// A's root lookup stalls until the test releases it; B's lookup answers
+		// at once, and B's roster is already latched.
+		const parentOfA = `${path.dirname(rootA)}.jsonl`;
+		const parentOfB = `${path.dirname(rootB)}.jsonl`;
+		const releaseA = Promise.withResolvers<void>();
+		const bAnswered = Promise.withResolvers<void>();
+		const realExists = FileSessionStorage.prototype.exists;
+		vi.spyOn(FileSessionStorage.prototype, "exists").mockImplementation(async function (
+			this: FileSessionStorage,
+			target: string,
+		) {
+			if (target === parentOfA) await releaseA.promise;
+			const found = await realExists.call(this, target);
+			if (target === parentOfB) bAnswered.resolve();
+			return found;
+		});
+		const scans: string[] = [];
+		recordScans(scans);
+		const events: string[] = [];
+		const cold = ensurePersistedRoster(registry, rootA);
+		const warm = ensurePersistedRoster(registry, rootB).then(root => {
+			events.push("B answered");
+			return root;
+		});
+		// One event-loop turn, no delay: a call that does not wait on A's lookup
+		// answers in the microtasks that follow its own lookup.
+		await bAnswered.promise;
+		await Bun.sleep(0);
+		events.push("A released");
+		releaseA.resolve();
+		expect(await warm).toBe(rootB);
+		expect(await cold).toBe(rootA);
+		expect(events).toEqual(["B answered", "A released"]);
+		// B answered from its latch: no second scan.
+		expect(countScans(scans, scanDir(rootB))).toBe(0);
+		expect(countScans(scans, scanDir(rootA))).toBe(1);
+	});
+
+	it("joins an in-flight scan without waiting on an earlier call's root lookup", async () => {
+		using tempDir = TempDir.createSync("@omp-roster-join-in-flight-");
+		const dir = tempDir.path();
+		const rootA = path.join(dir, "a", "main.jsonl");
+		const rootB = path.join(dir, "b", "main.jsonl");
+		await Bun.write(rootA, `${sessionHeader("a")}\n`);
+		await Bun.write(rootB, `${sessionHeader("b")}\n`);
+		// A's root lookup stalls until the test releases it; B's lookups answer
+		// at once, and B's scan holds at its directory read.
+		const parentOfA = `${path.dirname(rootA)}.jsonl`;
+		const parentOfB = `${path.dirname(rootB)}.jsonl`;
+		const releaseA = Promise.withResolvers<void>();
+		const secondBAnswered = Promise.withResolvers<void>();
+		let bAnswers = 0;
+		const realExists = FileSessionStorage.prototype.exists;
+		vi.spyOn(FileSessionStorage.prototype, "exists").mockImplementation(async function (
+			this: FileSessionStorage,
+			target: string,
+		) {
+			if (target === parentOfA) await releaseA.promise;
+			const found = await realExists.call(this, target);
+			if (target === parentOfB && ++bAnswers === 2) secondBAnswered.resolve();
+			return found;
+		});
+		const bScanHeld = Promise.withResolvers<void>();
+		const scanHold = Promise.withResolvers<void>();
+		const realReaddir = fs.promises.readdir;
+		vi.spyOn(fs.promises, "readdir").mockImplementation((async (...args: Parameters<typeof fs.promises.readdir>) => {
+			if (String(args[0]) === scanDir(rootB)) {
+				bScanHeld.resolve();
+				await scanHold.promise;
+			}
+			return realReaddir(...args);
+		}) as typeof fs.promises.readdir);
+		const scans: string[] = [];
+		recordScans(scans);
+		const registry = new AgentRegistry();
+		const events: string[] = [];
+		// B's first call latches B and starts its scan, and A's call comes next
+		// and stalls; once B's scan is in flight, B's second call finds it.
+		const firstB = ensurePersistedRoster(registry, rootB);
+		const cold = ensurePersistedRoster(registry, rootA);
+		await bScanHeld.promise;
+		const joined = ensurePersistedRoster(registry, rootB).then(root => {
+			events.push("second B answered");
+			return root;
+		});
+		// One event-loop turn, no delay, after each step: the calls that do not
+		// wait on A's lookup move on in the microtasks that follow it.
+		await secondBAnswered.promise;
+		await Bun.sleep(0);
+		scanHold.resolve();
+		expect(await firstB).toBe(rootB);
+		await Bun.sleep(0);
+		events.push("A released");
+		releaseA.resolve();
+		expect(await joined).toBe(rootB);
+		expect(await cold).toBe(rootA);
+		expect(events).toEqual(["second B answered", "A released"]);
+		// The second B call joined the first one's scan.
+		expect(countScans(scans, scanDir(rootB))).toBe(1);
+	});
+
+	it("scans a new root while an earlier call's root lookup stays stalled", async () => {
+		using tempDir = TempDir.createSync("@omp-roster-stalled-lookup-");
+		const dir = tempDir.path();
+		const rootA = path.join(dir, "a", "main.jsonl");
+		const rootB = path.join(dir, "b", "main.jsonl");
+		const childB = path.join(dir, "b", "main", "Worker.jsonl");
+		await Bun.write(rootA, `${sessionHeader("a")}\n`);
+		await Bun.write(rootB, `${sessionHeader("b")}\n`);
+		await Bun.write(childB, `${sessionHeader("worker")}\n${sessionInitRecord()}\n`);
+		// A's root lookup does not answer until the end of the test.
+		const parentOfA = `${path.dirname(rootA)}.jsonl`;
+		const releaseA = Promise.withResolvers<void>();
+		const realExists = FileSessionStorage.prototype.exists;
+		vi.spyOn(FileSessionStorage.prototype, "exists").mockImplementation(async function (
+			this: FileSessionStorage,
+			target: string,
+		) {
+			if (target === parentOfA) await releaseA.promise;
+			return realExists.call(this, target);
+		});
+		const scans: string[] = [];
+		recordScans(scans);
+		const registry = new AgentRegistry();
+		const stalled = ensurePersistedRoster(registry, rootA);
+		try {
+			// B is a new root on healthy storage: it is latched, scanned and
+			// answered while A's lookup is still out.
+			expect(await ensurePersistedRoster(registry, rootB)).toBe(rootB);
+			expect(countScans(scans, scanDir(rootB))).toBe(1);
+			expect(registry.get("Worker")?.sessionFile).toBe(childB);
+			expect(countScans(scans, scanDir(rootA))).toBe(0);
+		} finally {
+			releaseA.resolve();
+		}
+		expect(await stalled).toBe(rootA);
+	}, 10_000);
+
 	it("keeps the scan queue moving after a failed root scan", async () => {
 		using tempDir = TempDir.createSync("@omp-roster-queue-failure-");
 		const dir = tempDir.path();
@@ -354,6 +571,9 @@ describe("persisted roster latch semantics", () => {
 		const statFault = spyOnStatFault(childA, "EACCES");
 		const scans: string[] = [];
 		recordScans(scans);
+		// Scans queue in the order the roots resolve: A's resolves first, so A's
+		// failing scan is first in the queue.
+		answerParentChecksInOrder([rootA, rootB]);
 		const registry = new AgentRegistry();
 		const [ra, rb] = await Promise.all([
 			ensurePersistedRoster(registry, rootA),
@@ -382,11 +602,38 @@ describe("persisted roster latch semantics", () => {
 		recordScans(scans);
 		const registry = new AgentRegistry();
 		const roots = Array.from({ length: rootCount }, (_, index) => rootFor(index));
-		// The first root's scan streams slowly, so every latch is inserted
-		// (unsettled) before the first scan settles: the bound overflow at the
-		// 33rd insertion can only prune settled entries — there are none yet.
-		await Promise.all(roots.map(root => Bun.write(root, root === roots[0] ? slowTranscript() : "")));
-		const resolved = await Promise.all(roots.map(root => ensurePersistedRoster(registry, root)));
+		await Promise.all(roots.map(root => Bun.write(root, "")));
+		// The storage resolves the roots in reverse call order (root 32 first,
+		// root 0 last), so the latches are inserted in that order too: eviction
+		// age must still follow the order the calls were made in.
+		const lastRootResolved = answerParentChecksInOrder([...roots].reverse());
+		// Every scan holds at its directory read until every call has latched its
+		// root: the first scan waits there and the rest queue behind it, so every
+		// latch is inserted (unsettled) before any scan settles. The bound
+		// overflow at the 33rd insertion can only prune settled entries — there
+		// are none yet.
+		const rootScanDirs = new Set(roots.map(scanDir));
+		const scanHold = Promise.withResolvers<void>();
+		let holding = true;
+		let heldReads = 0;
+		const realReaddir = fs.promises.readdir;
+		vi.spyOn(fs.promises, "readdir").mockImplementation((async (...args: Parameters<typeof fs.promises.readdir>) => {
+			if (holding && rootScanDirs.has(String(args[0]))) {
+				heldReads++;
+				await scanHold.promise;
+			}
+			return realReaddir(...args);
+		}) as typeof fs.promises.readdir);
+		const calls = Promise.all(roots.map(root => ensurePersistedRoster(registry, root)));
+		// One event-loop turn, no delay: each call latches its root in the
+		// microtasks that follow its own answer, and root 0's is the last one.
+		await lastRootResolved;
+		await Bun.sleep(0);
+		holding = false;
+		scanHold.resolve();
+		const resolved = await calls;
+		// The hold is on the scan path: exactly the first scan reached it.
+		expect(heldReads).toBe(1);
 		for (const root of resolved) expect(root).toBeDefined();
 		// All 33 scans were queued or in flight when the 33rd latch was inserted;
 		// none was evicted, so root 0's settled latch still dedupes a repeat.

@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import { CompactionCancelledError, type CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
+import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { getThemeByName, setThemeInstance, type Theme, theme } from "@oh-my-pi/pi-tui/theme";
@@ -22,7 +23,10 @@ import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
  * in-memory Container instances and a session stub whose `compact()` outcome we
  * drive.
  */
-function buildCtx(compact: InteractiveModeContext["session"]["compact"]) {
+function buildCtx(
+	compact: InteractiveModeContext["session"]["compact"],
+	overrides: { session?: object; sessionManager?: object } = {},
+) {
 	const chatContainer = new Container();
 	const statusContainer = new Container();
 	// Pre-existing transcript content. The regression we defend leaked an extra
@@ -44,9 +48,12 @@ function buildCtx(compact: InteractiveModeContext["session"]["compact"]) {
 		chatContainer,
 		statusContainer,
 		ui: { requestRender: vi.fn(), requestComponentRender: vi.fn() },
-		session: { compact },
+		session: overrides.session ?? { compact },
 		// handleCompactCommand compacts only a session with at least two messages.
-		sessionManager: { isHistoryLoaded: () => true, getEntries: () => [{ type: "message" }, { type: "message" }] },
+		sessionManager: overrides.sessionManager ?? {
+			isHistoryLoaded: () => true,
+			getEntries: () => [{ type: "message" }, { type: "message" }],
+		},
 		rebuildChatFromMessages,
 		statusLine: { invalidate: vi.fn() },
 		updateEditorTopBorder: vi.fn(),
@@ -166,6 +173,62 @@ describe("executeCompaction UI lifecycle", () => {
 			await new CommandController(buildCtx(none).ctx).executeCompaction({}, false);
 			expect(originOf(none)).toBeUndefined();
 		});
+	});
+
+	it("hands a partially loaded session to the guarded compaction at once, so Esc during its read of older entries cancels", async () => {
+		// A session read from its newest compaction on: its older entries are read inside `session.compact()`, which
+		// reports compacting from the call on, and a cancel that came during the read ends it as a cancellation.
+		const read = Promise.withResolvers<void>();
+		const reading = Promise.withResolvers<void>();
+		let loaded = false;
+		const sessionManager = {
+			isHistoryLoaded: () => loaded,
+			loadHistory: vi.fn(async () => {
+				reading.resolve();
+				await read.promise;
+				loaded = true;
+			}),
+			getEntries: () => {
+				if (!loaded) throw new SessionHistoryNotLoadedError("list the session's entries");
+				return [{ type: "message" }, { type: "message" }];
+			},
+		};
+		let compacting = false;
+		let cancelled = false;
+		const session = {
+			get isCompacting() {
+				return compacting;
+			},
+			abortCompaction: () => {
+				if (compacting) cancelled = true;
+			},
+			compact: vi.fn(async (): Promise<CompactionResult<unknown>> => {
+				compacting = true;
+				try {
+					if (!sessionManager.isHistoryLoaded()) await sessionManager.loadHistory();
+					if (cancelled) throw new CompactionCancelledError();
+					return { summary: "", firstKeptEntryId: "", tokensBefore: 0 };
+				} finally {
+					compacting = false;
+				}
+			}),
+		};
+		const { ctx, showError } = buildCtx(session.compact, { session, sessionManager });
+		// Esc as InputController dispatches it: it cancels context maintenance while the session reports compacting.
+		const escape = () => {
+			if (session.isCompacting) session.abortCompaction();
+		};
+
+		const outcome = new CommandController(ctx).handleCompactCommand(undefined, undefined, undefined, {
+			origin: "outside",
+		});
+		await reading.promise;
+		escape();
+		read.resolve();
+
+		expect(await outcome).toBe("cancelled");
+		expect(session.compact).toHaveBeenCalledTimes(1);
+		expect(showError).toHaveBeenCalledWith("Compaction cancelled");
 	});
 });
 

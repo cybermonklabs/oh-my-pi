@@ -675,9 +675,9 @@ async function readPersistedVibeChildIds(
 
 /**
  * Upper bound on remembered roster latches. Once the bound is reached, only
- * settled entries are forgotten (oldest first), so an in-flight scan is never
- * evicted and a root whose latch was pruned is simply re-scanned on its next
- * ensure call.
+ * settled entries are forgotten (those of the oldest calls first), so an
+ * in-flight scan is never evicted and a root whose latch was pruned is simply
+ * re-scanned on its next ensure call.
  */
 const MAX_PERSISTED_ROSTER_LATCHES = 32;
 
@@ -694,11 +694,22 @@ const kPersistedRosterLatches = Symbol("persistedRosterLatches");
  */
 const kPersistedRosterScanTail = Symbol("persistedRosterScanTail");
 
+/**
+ * Order of `ensurePersistedRoster` calls: each call takes the next number when
+ * it starts, before its root lookup. Lookups answer in any order, and no call
+ * waits on another's, so latches are inserted in the order the lookups answer;
+ * eviction goes by this number instead, so the bound forgets the settled
+ * latches of the oldest calls first.
+ */
+let persistedRosterCallSeq = 0;
+
 interface PersistedRosterLatch {
 	/** Settles when the root's roster scan finishes (success or logged failure). */
 	pending: Promise<void>;
 	/** True once `pending` has settled; only settled latches are evictable. */
 	settled: boolean;
+	/** The `persistedRosterCallSeq` of the call that inserted this latch: its age for eviction. */
+	seq: number;
 	/**
 	 * Narrowest root-ownership token: every (id → sessionFile) pair this root's
 	 * scan restored as a parked ref — registered fresh, replaced from another
@@ -803,16 +814,20 @@ export function isCurrentSessionRosterRef(
  * registry identity/session: a shared id another root's scan replaced (or a
  * released ref) invalidates the latch, so returning to this root re-scans
  * through the tail and restores its own transcripts instead of leaving the
- * other root's refs in this roster. The latch
- * cache is bounded by forgetting settled roots oldest-first, so a switch back
- * to an old root re-scans only once its latch was pruned. IO failure degrades
- * roster counts, never task startup, and remains retryable.
+ * other root's refs in this roster. No call waits on another call's root
+ * lookup, so latches are inserted and scans queued in the order the lookups
+ * answer. The latch cache is bounded by forgetting the settled roots of the
+ * oldest calls first (each call's `persistedRosterCallSeq`, taken before its
+ * lookup), so a switch back to an old root re-scans only once its latch was
+ * pruned. IO failure degrades roster counts, never task startup, and remains
+ * retryable.
  */
 export async function ensurePersistedRoster(
 	registry: AgentRegistryApi,
 	sessionFileHint?: string | null,
 	storage: SessionStorage = defaultSessionStorage(),
 ): Promise<string | undefined> {
+	const seq = ++persistedRosterCallSeq;
 	let root: string | undefined;
 	try {
 		root = await resolveRootSessionFile(registry, storage, sessionFileHint);
@@ -858,13 +873,15 @@ export async function ensurePersistedRoster(
 			return root;
 		}
 	}
-	// Forget settled latches oldest-first once the bound is reached, so a
-	// process that visits many roots doesn't accumulate one entry per root.
-	// In-flight scans are never evicted: their latch is the single-flight guard.
+	// Forget settled latches once the bound is reached, those of the oldest
+	// calls first, so a process that visits many roots doesn't accumulate one
+	// entry per root. In-flight scans are never evicted: their latch is the
+	// single-flight guard.
 	if (latches.size >= MAX_PERSISTED_ROSTER_LATCHES) {
-		for (const [latchedRoot, latch] of latches) {
+		const settled = [...latches].filter(([, latch]) => latch.settled).sort(([, a], [, b]) => a.seq - b.seq);
+		for (const [latchedRoot] of settled) {
 			if (latches.size < MAX_PERSISTED_ROSTER_LATCHES) break;
-			if (latch.settled) latches.delete(latchedRoot);
+			latches.delete(latchedRoot);
 		}
 	}
 	// Chain the scan body behind any other root's in-flight scan (same-root
@@ -874,6 +891,7 @@ export async function ensurePersistedRoster(
 	const latch: PersistedRosterLatch = {
 		pending: undefined!,
 		settled: false,
+		seq,
 		owned: new Map(),
 		suppressed: new Map(),
 	};

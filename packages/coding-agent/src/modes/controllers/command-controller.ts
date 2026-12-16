@@ -2125,20 +2125,15 @@ export class CommandController {
 	}
 
 	/**
-	 * The session's `message` entries, as `/compact` and `/handoff` count them before they refuse a session with fewer
-	 * than two. A session read from its newest compaction on reads the entries before the cut first
-	 * (`SessionManager.loadHistory`): a promise of the count then, undefined, with the error shown, when that read fails.
+	 * Whether `/compact` and `/handoff` refuse the session up front for holding fewer than two `message` entries. A
+	 * session read from its newest compaction on is not counted here: a read of its older entries here would run before
+	 * the session's compaction or handoff holds the session, where Esc cannot cancel it. That operation reads them
+	 * inside its guard and refuses a session with nothing to compact or hand off itself.
 	 */
-	#messageCountForCommand(): number | Promise<number | undefined> {
+	#holdsTooFewMessages(): boolean {
 		const sessionManager = this.ctx.sessionManager;
-		const countMessages = () => sessionManager.getEntries().filter(entry => entry.type === "message").length;
-		if (sessionManager.isHistoryLoaded()) return countMessages();
-		return sessionManager.loadHistory().then(countMessages, (error: unknown) => {
-			this.ctx.showError(
-				`Failed to read the session's older entries: ${error instanceof Error ? error.message : String(error)}`,
-			);
-			return undefined;
-		});
+		if (!sessionManager.isHistoryLoaded()) return false;
+		return sessionManager.getEntries().filter(entry => entry.type === "message").length < 2;
 	}
 
 	async handleCompactCommand(
@@ -2147,11 +2142,7 @@ export class CommandController {
 		beforeFlush?: (outcome: CompactionOutcome) => void | Promise<void>,
 		options?: Pick<CompactOptions, "internalGuidance" | "readerModel" | "origin">,
 	): Promise<CompactionOutcome> {
-		const counted = this.#messageCountForCommand();
-		const messageCount = typeof counted === "number" ? counted : await counted;
-		if (messageCount === undefined) return "failed";
-
-		if (messageCount < 2) {
+		if (this.#holdsTooFewMessages()) {
 			this.ctx.showWarning("Nothing to compact (no messages yet)");
 			return "ok";
 		}
@@ -2399,11 +2390,7 @@ export class CommandController {
 			return;
 		}
 
-		const counted = this.#messageCountForCommand();
-		const messageCount = typeof counted === "number" ? counted : await counted;
-		if (messageCount === undefined) return;
-
-		if (messageCount < 2) {
+		if (this.#holdsTooFewMessages()) {
 			this.ctx.showWarning("Nothing to hand off (no messages yet)");
 			return;
 		}

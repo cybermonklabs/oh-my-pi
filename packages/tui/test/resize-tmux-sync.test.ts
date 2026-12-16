@@ -419,7 +419,8 @@ describe("tmux synchronized rebuild", () => {
 		expect(provider.resetCount).toBe(0);
 	});
 
-	// Requires tmux with application-side DEC 2026 support (e.g. next-3.9).
+	// Requires tmux with application-side DEC 2026 support (tmux 3.8 answers DECRQM
+	// `?2026`; tmux 3.4 does not, and the second case below then fails at its check).
 	// PI_TEST_TMUX_SYNC=1 bun test packages/tui/test/resize-tmux-sync.test.ts
 	// A detached capture-pane alone cannot catch intermediate frames: attach a
 	// real PTY client and inspect everything tmux actually sends it during replay.
@@ -501,6 +502,22 @@ describe("tmux synchronized rebuild", () => {
 				await $`${tmux} ${args} set-option -g status off`.quiet();
 				await $`${tmux} ${args} set-option -g history-limit 20000`.quiet();
 				await $`${tmux} ${args} split-window -h -l 49 -t probe:0.0 ${process.execPath} ${path.join(import.meta.dir, "fixtures/tmux-slow-output.ts")} ${directory}`.quiet();
+				// The rig tells the TUI the pane supports DEC 2026, so the tmux under test
+				// must: the fixture asks it with DECRQM, as the TUI does, before a client
+				// attaches. On a tmux without it every frame reaches the client, which the
+				// assertions below would report as the TUI's fault.
+				const decrqmDeadline = performance.now() + 5000;
+				while (!(await Bun.file(`${directory}/decrqm`).exists())) {
+					if (performance.now() > decrqmDeadline) throw new Error("tmux pane never ran its DECRQM probe");
+					await Bun.sleep(20);
+				}
+				const decrqm = await Bun.file(`${directory}/decrqm`).text();
+				if (!/\x1b\[\?2026;[12]\$y/.test(decrqm)) {
+					const version = (await $`${tmux} -V`.quiet().text()).trim();
+					throw new Error(
+						`PI_TEST_TMUX_SYNC requires tmux with DEC 2026 synchronized output: ${tmux} (${version}) answered DECRQM ?2026 with ${JSON.stringify(decrqm)}`,
+					);
+				}
 				const attached = client.startArgv(
 					{
 						application: tmux,

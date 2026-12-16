@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTes
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
+import { getActiveRules } from "@oh-my-pi/pi-coding-agent/capability/rule";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as discovery from "@oh-my-pi/pi-coding-agent/discovery";
@@ -764,6 +765,7 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 				const next = await createSession(() => {});
 				const nextSettings = Settings.instance;
 				const nextWrite = process.stdout.write;
+				const nextRules = getActiveRules();
 
 				gate.resolve();
 				await ending;
@@ -772,8 +774,9 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 				expect(process.stdout.write).toBe(nextWrite);
 				expect(AgentRegistry.global().get(MAIN_AGENT_ID)?.session).toBe(next.session);
 				expect(next.session.isDisposed).toBe(false);
-				// skill:// reads the skills the live top-level session published, and the async job pointer names the
-				// first live root: a late startup takes neither from the next fixture's session.
+				// skill:// and rule:// read the snapshots the live top-level session published, and the async job
+				// pointer names the first live root: a late startup takes none of them from the next fixture's session.
+				expect(getActiveRules()).toBe(nextRules);
 				expect(getActiveSkills()).toBe(next.session.skills);
 				expect(next.session.asyncJobManager).toBe(AsyncJobManager.instance());
 				await next.session.prompt("use the next fixture's model");

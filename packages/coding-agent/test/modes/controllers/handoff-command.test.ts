@@ -2,6 +2,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { getThemeByName, setThemeInstance } from "@oh-my-pi/pi-tui/theme";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 
 const keybindings = { getKeys: () => ["escape"] };
 
@@ -18,6 +19,64 @@ function createContainer() {
 			this.children = [];
 		},
 	};
+}
+
+/**
+ * The session-manager surface `/handoff` reads: two `message` entries, held at once, or, as after a resume read the
+ * session from its newest compaction on (`loaded: false`), only once `loadHistory` has read the older entries;
+ * `getEntries` meets the history fence until then, as `SessionManager`'s does. `reading` resolves when a read starts;
+ * the read ends when `readGate` resolves.
+ */
+function createSessionManager(options: { loaded?: boolean; loadError?: Error; readGate?: Promise<void> } = {}) {
+	let loaded = options.loaded ?? true;
+	const reading = Promise.withResolvers<void>();
+	return {
+		reading: reading.promise,
+		isHistoryLoaded: () => loaded,
+		loadHistory: vi.fn(async () => {
+			reading.resolve();
+			await options.readGate;
+			if (options.loadError) throw options.loadError;
+			loaded = true;
+		}),
+		getEntries: () => {
+			if (!loaded) throw new SessionHistoryNotLoadedError("list the session's entries");
+			return [{ type: "message" }, { type: "message" }];
+		},
+	};
+}
+
+/**
+ * A session whose `handoff()` acts as `AgentSession.handoff` does on a session read from its newest compaction on: it
+ * reports compacting from the call on, reads the older entries inside that guard, and ends as `Handoff cancelled`
+ * when a cancel (`abortCompaction`, which Esc calls while the session reports compacting) came meanwhile.
+ */
+function createGuardedSession(sessionManager: { isHistoryLoaded(): boolean; loadHistory(): Promise<void> }) {
+	let handingOff = false;
+	let cancelled = false;
+	const session = {
+		isStreaming: false,
+		committed: 0,
+		get isCompacting() {
+			return handingOff;
+		},
+		abortCompaction: vi.fn(() => {
+			if (handingOff) cancelled = true;
+		}),
+		abortHandoff: vi.fn(),
+		handoff: vi.fn(async () => {
+			handingOff = true;
+			try {
+				if (!sessionManager.isHistoryLoaded()) await sessionManager.loadHistory();
+				if (cancelled) throw new Error("Handoff cancelled");
+				session.committed++;
+				return { document: "## Goal\nContinue" };
+			} finally {
+				handingOff = false;
+			}
+		}),
+	};
+	return session;
 }
 
 describe("/handoff command", () => {
@@ -45,9 +104,7 @@ describe("/handoff command", () => {
 		});
 		const requestRender = vi.fn();
 		const ctx = {
-			sessionManager: {
-				getEntries: () => [{ type: "message" }, { type: "message" }],
-			},
+			sessionManager: createSessionManager(),
 			session: {
 				handoff: vi.fn(async () => {
 					isGeneratingHandoff = true;
@@ -99,9 +156,7 @@ describe("/handoff command", () => {
 		const lateWorkingLoader = { stop: vi.fn() };
 		let loadingAnimation: { stop: () => void } | undefined;
 		const ctx = {
-			sessionManager: {
-				getEntries: () => [{ type: "message" }, { type: "message" }],
-			},
+			sessionManager: createSessionManager(),
 			session: {
 				isStreaming: false,
 				handoff: vi.fn(async () => ({ document: "## Goal\nContinue" })),
@@ -151,9 +206,7 @@ describe("/handoff command", () => {
 		let isStreaming = false;
 		let loaderAtEnsureCall: { stop: () => void } | undefined | "unset" = "unset";
 		const ctx = {
-			sessionManager: {
-				getEntries: () => [{ type: "message" }, { type: "message" }],
-			},
+			sessionManager: createSessionManager(),
 			session: {
 				get isStreaming() {
 					return isStreaming;
@@ -215,9 +268,7 @@ describe("/handoff command", () => {
 		let activeRetryLoader: { stop: () => void } | undefined;
 		const ensureLoadingAnimation = vi.fn();
 		const ctx = {
-			sessionManager: {
-				getEntries: () => [{ type: "message" }, { type: "message" }],
-			},
+			sessionManager: createSessionManager(),
 			session: {
 				get isStreaming() {
 					return isStreaming;
@@ -272,9 +323,7 @@ describe("/handoff command", () => {
 		const showError = vi.fn();
 		const statusContainer = createContainer();
 		const ctx = {
-			sessionManager: {
-				getEntries: () => [{ type: "message" }, { type: "message" }],
-			},
+			sessionManager: createSessionManager(),
 			session: {
 				handoff: vi.fn(async () => {
 					throw providerError;
@@ -300,6 +349,76 @@ describe("/handoff command", () => {
 		expect(showError).toHaveBeenCalledWith("Handoff failed: Deepseek stream stalled");
 	});
 
+	it("hands a partially loaded session to the guarded handoff at once, so Esc during its read of older entries cancels", async () => {
+		const read = Promise.withResolvers<void>();
+		const sessionManager = createSessionManager({ loaded: false, readGate: read.promise });
+		const session = createGuardedSession(sessionManager);
+		const showError = vi.fn();
+		const statusContainer = createContainer();
+		const ctx = {
+			sessionManager,
+			session,
+			loadingAnimation: undefined,
+			statusContainer,
+			keybindings,
+			ui: { requestRender: vi.fn(), requestComponentRender: vi.fn() },
+			// Esc as InputController dispatches it: it cancels context maintenance while the session reports compacting.
+			editor: {
+				onEscape: () => {
+					if (session.isCompacting) session.abortCompaction();
+				},
+			},
+			clearTransientSessionUi: vi.fn(),
+			renderInitialMessages: vi.fn(async () => undefined),
+			statusLine: { invalidate: vi.fn() },
+			updateEditorBorderColor: vi.fn(),
+			reloadTodos: vi.fn(async () => undefined),
+			present: vi.fn(),
+			flushCompactionQueue: vi.fn(async () => undefined),
+			showError,
+			showStatus: vi.fn(),
+			showWarning: vi.fn(),
+		} as unknown as InteractiveModeContext;
+
+		const command = new CommandController(ctx).handleHandoffCommand("focus on tests");
+		await sessionManager.reading;
+		ctx.editor.onEscape?.();
+		read.resolve();
+		await command;
+
+		expect(session.handoff).toHaveBeenCalledWith("focus on tests", { origin: "outside" });
+		expect(session.committed).toBe(0);
+		expect(showError).toHaveBeenCalledWith("Handoff cancelled");
+		expect(ctx.showWarning).not.toHaveBeenCalled();
+		expect(statusContainer.children).toHaveLength(0);
+	});
+
+	it("reports the guarded handoff's failed read of a partially loaded session's older entries", async () => {
+		const sessionManager = createSessionManager({ loaded: false, loadError: new Error("disk unavailable") });
+		const session = createGuardedSession(sessionManager);
+		const showError = vi.fn();
+		const statusContainer = createContainer();
+		const ctx = {
+			sessionManager,
+			session,
+			loadingAnimation: undefined,
+			statusContainer,
+			keybindings,
+			ui: { requestRender: vi.fn(), requestComponentRender: vi.fn() },
+			flushCompactionQueue: vi.fn(async () => undefined),
+			showError,
+			showStatus: vi.fn(),
+			showWarning: vi.fn(),
+		} as unknown as InteractiveModeContext;
+
+		await new CommandController(ctx).handleHandoffCommand();
+
+		expect(session.committed).toBe(0);
+		expect(showError).toHaveBeenCalledTimes(1);
+		expect(showError).toHaveBeenCalledWith("Handoff failed: disk unavailable");
+		expect(statusContainer.children).toHaveLength(0);
+	});
+
 	it("refuses to hand off while a response is streaming", async () => {
 		// Bug: /handoff dispatches before the streaming-queue branch, so without a
 		// guard it resets the agent mid-turn and the live stream keeps emitting into
@@ -308,9 +427,7 @@ describe("/handoff command", () => {
 		const showWarning = vi.fn();
 		const statusContainer = createContainer();
 		const ctx = {
-			sessionManager: {
-				getEntries: () => [{ type: "message" }, { type: "message" }],
-			},
+			sessionManager: createSessionManager(),
 			session: { isStreaming: true, handoff },
 			loadingAnimation: undefined,
 			statusContainer,
@@ -338,9 +455,7 @@ describe("/handoff command", () => {
 		});
 		const showWarning = vi.fn();
 		const ctx = {
-			sessionManager: {
-				getEntries: () => [{ type: "message" }, { type: "message" }],
-			},
+			sessionManager: createSessionManager(),
 			session: { isStreaming: false, isCompacting: true, handoff },
 			loadingAnimation: undefined,
 			autoCompactionLoader,

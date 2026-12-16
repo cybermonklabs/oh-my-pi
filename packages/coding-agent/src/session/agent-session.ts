@@ -4617,6 +4617,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#models.setModelTemporary(model, thinkingLevel, options, "automatic"),
 			continueInNewRun: source => this.#continueInNewRun(source),
 			abort: options => this.abort(options),
+			applyPendingPrompt: label => this.applyPendingPrompt(label),
 			abortHandoff: () => this.abortHandoff(),
 		};
 		this.#maintenance = new SessionMaintenance(maintenanceHost);
@@ -11491,10 +11492,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Compact the active session history. */
 	async compact(customInstructions?: string, options?: CompactOptions): Promise<CompactionResult> {
-		return this.#inLogContext(async () => {
-			await this.applyPendingPrompt("stored prompt compact");
-			return this.#maintenance.compact(customInstructions, options);
-		});
+		// The pass applies the stored prompt inside its guard (`SessionMaintenance.compact`).
+		return this.#inLogContext(() => this.#maintenance.compact(customInstructions, options));
 	}
 
 	/** Cancel active manual, automatic, and handoff maintenance, preserving an optional source reason. */
@@ -17783,7 +17782,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#scheduledHiddenNextTurnGeneration = undefined;
 			// Abort the handoff first so generic compaction cancellation cannot replace
 			// the harness reason with an unreasoned "Handoff cancelled".
-			this.#handoff.abortHandoff(new Error(options?.reason ?? "Handoff aborted by session"));
+			this.abortHandoff(new Error(options?.reason ?? "Handoff aborted by session"));
 			let manualCompactionCleanup: Promise<void> | undefined;
 			if (options?.preserveCompaction) {
 				// Manual `/compact` installed its own #compactionAbortController before
@@ -18580,10 +18579,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Cancel in-progress handoff generation.
+	 * Cancel the handoff in progress: its generation, or a manual handoff that has not started generating yet.
+	 * `reason` surfaces as the handoff's error; without one it reports `Handoff cancelled`.
 	 */
-	abortHandoff(): void {
-		this.#handoff.abortHandoff();
+	abortHandoff(reason?: Error): void {
+		this.#handoff.abortHandoff(reason);
+		// A manual handoff that has not started generating yet is cancelled before it does.
+		this.#maintenance.abortManualHandoff(reason);
 	}
 
 	/**
@@ -18603,11 +18605,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * @returns The handoff document text, or undefined if cancelled/failed
 	 */
 	async handoff(customInstructions?: string, options?: SessionHandoffOptions): Promise<HandoffResult | undefined> {
-		return this.#inLogContext(async () => {
-			await this.applyPendingPrompt("stored prompt handoff");
-			// A handoff is an operation of its own (`refusal-scope.ts`); its side request reads this scope.
-			return runInRefusalScope(() => this.#maintenance.handoff(customInstructions, options));
-		});
+		// A handoff is an operation of its own (`refusal-scope.ts`); its side request reads this scope. It applies the
+		// stored prompt inside its guard (`SessionMaintenance.handoff`).
+		return this.#inLogContext(() => runInRefusalScope(() => this.#maintenance.handoff(customInstructions, options)));
 	}
 
 	#isTerminalYieldToolResult(event: { toolName: string; isError?: boolean; result?: { details?: unknown } }): boolean {
@@ -20144,7 +20144,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						}),
 				},
 			});
-			await this.sessionManager.withHistory(() => this.sessionManager.buildSessionContext());
 			this.#bash.markSessionTransition(bashTransition);
 			const newCwd = this.sessionManager.getCwd();
 			const recordedCwd = this.sessionManager.getRecordedCwd() ?? previousSessionState.cwd;
@@ -20176,7 +20175,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#syncAgentSessionId(undefined, false);
 			this.#memory.rekeyForCurrentSessionId();
 
-			let sessionContext = this.buildDisplaySessionContext();
+			// A target read from its newest compaction on reads the entries before the cut only when a context built
+			// for the model that reads it needs them: these builds are the reads that can ask for them.
+			let sessionContext = await this.sessionManager.withHistory(() => this.buildDisplaySessionContext());
 			// Resolve the target's model before announcing the switch, so an
 			// unrestorable one rolls back before any hook sees the target session.
 			const targetModelStrings = getRestorableSessionModels(
@@ -20234,9 +20235,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (
 				targetModel &&
 				(frameDataBytesBudget(targetModel) !== frameDataBytesBudget(this.model) ||
-					this.#providerBoundary.readsOtherCompaction(targetModel, this.model))
+					(await this.sessionManager.withHistory(() =>
+						this.#providerBoundary.readsOtherCompaction(targetModel, this.model),
+					)))
 			) {
-				sessionContext = this.buildDisplaySessionContext(targetModel);
+				sessionContext = await this.sessionManager.withHistory(() => this.buildDisplaySessionContext(targetModel));
 			}
 			const didReloadConversationChange =
 				previousSessionContext !== undefined &&
