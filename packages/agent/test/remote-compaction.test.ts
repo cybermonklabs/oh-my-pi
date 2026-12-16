@@ -26,6 +26,7 @@ import {
 import * as ai from "@oh-my-pi/pi-ai";
 import { NO_AUTH_SENTINEL } from "@oh-my-pi/pi-ai/auth-retry";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { addModelCallGuard } from "@oh-my-pi/pi-ai/model-call-guard";
 import { clearAwsCredentialCache } from "@oh-my-pi/pi-ai/providers/aws-credentials";
 import { buildTransformedCodexRequestBody } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { getOpenAICodexTransportDetails } from "@oh-my-pi/pi-ai/providers/openai-codex-state";
@@ -2899,6 +2900,31 @@ describe("compact() remote compaction failure handling", () => {
 		expect(error).toBeInstanceOf(NativeCompactionError);
 		expect(AIError.isCyberPolicyRefusal(error)).toBe(true);
 		expect(completeSpy).not.toHaveBeenCalled();
+	});
+
+	// A call a model-call guard held sent nothing, whatever its reason names: compact() goes on as for any native
+	// failure (V1 after V2), and only a provider's own refusal ends it.
+	test("treats a held V2 call whose reason names cyber_policy as no refusal", async () => {
+		const preparation = makePreparation();
+		preparation.settings = { ...preparation.settings, remoteStreamingV2Enabled: true };
+		const model = makeOpenAiModel({ remoteCompaction: { enabled: true, v2StreamingEnabled: true } });
+		let held = 0;
+		const removeGuard = addModelCallGuard({
+			refuse: () => (held++ === 0 ? "held: cyber_policy" : undefined),
+		});
+		const requestedUrls: string[] = [];
+		const fetchMock: FetchImpl = async input => {
+			requestedUrls.push(String(input));
+			return Response.json({ output: [{ type: "compaction", encrypted_content: "enc-v1" }] });
+		};
+		try {
+			await compact(preparation, model, "test-key", undefined, undefined, { fetch: fetchMock });
+		} finally {
+			removeGuard();
+		}
+
+		expect(held).toBeGreaterThan(0);
+		expect(requestedUrls.map(url => new URL(url).pathname)).toEqual(["/v1/responses/compact"]);
 	});
 
 	test("streams V2 compaction before V1 when both settings and model opt in", async () => {
