@@ -16,7 +16,7 @@ import type { AgentSession, AsyncJobTree } from "@oh-my-pi/pi-coding-agent/sessi
 import type { SessionDumpArchive } from "@oh-my-pi/pi-coding-agent/session/session-dump-format";
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
-import { getProjectDir, removeWithRetries, setProjectDir } from "@oh-my-pi/pi-utils";
+import { getProjectDir, removeWithRetries, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 
 import { cfgBrowserEnabled, cfgBrowserHeadless } from "@oh-my-pi/pi-coding-agent/tools/browser/settings";
@@ -304,6 +304,36 @@ describe("ACP builtin slash commands", () => {
 			"Extended context is off.",
 		]);
 	});
+
+	it.each([
+		{ overlayYaml: "extendedContext: true\n", cmd: "/extended-context off", effective: true, state: "on" },
+		// A `null` unsets the value, so the default decides it, yet the overlay still blocks the global write.
+		{ overlayYaml: "extendedContext: null\n", cmd: "/extended-context on", effective: false, state: "off" },
+	])(
+		"names the overlay that keeps extended context $state after $cmd",
+		async ({ overlayYaml, cmd, effective, state }) => {
+			using tempDir = TempDir.createSync("@pi-extended-context-overlay-");
+			const overlay = tempDir.join("overlay.yml");
+			await Bun.write(overlay, overlayYaml);
+			// Ambient overlays would join the layers under test.
+			const previousConfigFiles = process.env.PI_CONFIG_FILES;
+			delete process.env.PI_CONFIG_FILES;
+			try {
+				const { output, runtime } = createRuntime();
+				runtime.settings = await Settings.loadReadOnly({
+					agentDir: tempDir.join("agent"),
+					cwd: tempDir.path(),
+					configFiles: [overlay],
+				});
+				expect(await executeAcpBuiltinSlashCommand(cmd, runtime)).toEqual({ consumed: true });
+				expect(cfgExtendedContext.get(runtime.settings)).toBe(effective);
+				expect(output).toEqual([`Extended context stays ${state}: the --config overlay overrides it.`]);
+			} finally {
+				if (previousConfigFiles === undefined) delete process.env.PI_CONFIG_FILES;
+				else process.env.PI_CONFIG_FILES = previousConfigFiles;
+			}
+		},
+	);
 
 	it("forces a tool and returns remaining prompt text", async () => {
 		const { output, runtime } = createRuntime();
