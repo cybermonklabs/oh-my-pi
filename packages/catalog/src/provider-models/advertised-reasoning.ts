@@ -233,7 +233,7 @@ function stripBorrowedEffortCompat(spec: ModelSpec<Api>): OpenAICompat {
  * a model the deployment cannot reason with must not receive
  * `reasoning_effort`.
  */
-function withoutReasoning(spec: ModelSpec<Api>, keepsWireMode: boolean): ModelSpec<Api> {
+export function withoutReasoning(spec: ModelSpec<Api>, keepsWireMode: boolean): ModelSpec<Api> {
 	if (keepsWireMode) return { ...spec, reasoning: false, thinking: undefined };
 	return {
 		...spec,
@@ -294,7 +294,9 @@ function reasoningObjectLadder(entry: Record<string, unknown>): AdvertisedReason
  *
  * The limits, input types and a stated lack of reasoning are also kept as
  * `endpointDescription`, which `buildModel` lays over catalog corrections on
- * every rebuild.
+ * every rebuild. A stated lack of reasoning lives only there, wire flags
+ * included ({@link withoutReasoning}), so a configured `reasoning` that
+ * removes it from the description gives the row its catalog dial back.
  */
 export function withEndpointDescription<TApi extends Api>(
 	entry: Record<string, unknown>,
@@ -337,6 +339,7 @@ export function withEndpointDescription<TApi extends Api>(
 		// A row that says it reasons without naming a ladder keeps the catalog's dial.
 		...(advertised === undefined && reasons === true && { reasoning: true }),
 	};
+	if (advertised?.kind === "none") return { ...limited, reasoning: false, thinking: undefined };
 	const keepsWireMode = spec.api === "anthropic-messages" || spec.api === "google-generative-ai";
 	return withAdvertisedEfforts(limited as ModelSpec<Api>, advertised, keepsWireMode) as ModelSpec<TApi>;
 }

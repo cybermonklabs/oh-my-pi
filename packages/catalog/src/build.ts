@@ -20,6 +20,7 @@ import {
 	NO_RECURRING_TARIFF,
 	parseDatedCostCards,
 } from "./pricing";
+import { withoutReasoning } from "./provider-models/advertised-reasoning";
 import {
 	type AntigravityModelWireProfile,
 	type Api,
@@ -536,7 +537,17 @@ export function nextBuildPriceChange(cost: ModelCost, now: number): number {
  * custom, and override specs.
  */
 export function buildModel<TApi extends Api>(spec: ModelSpec<TApi>): Model<TApi> {
-	const policy = resolveModelPolicy(spec);
+	// An endpoint's stated lack of reasoning sets the wire flags as well as the
+	// surface (applyEndpointDescription), on every build: kept out of the spec's
+	// own compat, it leaves with the description when a configured `reasoning` removes it.
+	const policy = resolveModelPolicy(
+		spec.endpointDescription?.reasoning === false
+			? (withoutReasoning(
+					spec,
+					spec.api === "anthropic-messages" || spec.api === "google-generative-ai",
+				) as ModelSpec<TApi>)
+			: spec,
+	);
 	const supportsComputerUseConfig = explicitComputerUseConfig(spec);
 	const model: Model<TApi> = {
 		...spec,

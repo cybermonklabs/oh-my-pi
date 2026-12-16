@@ -1075,6 +1075,29 @@ describe("ModelRegistry runtime discovery", () => {
 			]);
 		});
 
+		test("a configured reasoning: true on a row its endpoint says does not reason reaches the request", async () => {
+			const listing = routes({
+				[`${ROOT}/openai/v1/models*`]: { data: [{ id: "gpt-5.6", supports_reasoning: false }] },
+			});
+			const context: Context = { messages: [{ role: "user", content: "hello", timestamp: 0 }] };
+			const sent = async (openai: Record<string, unknown>) => {
+				rewriteModelsJson({ openai: { baseUrl: `${ROOT}/openai/v1`, ...credentials, ...openai } });
+				const registry = newRegistry(listing);
+				await registry.refreshProvider("openai", "online");
+				const model = registry.find("openai", "gpt-5.6") as Model<"openai-responses"> | undefined;
+				if (!model) throw new Error("Expected the listed gpt-5.6 row");
+				return [
+					model.reasoning,
+					buildParams(model, context, { reasoning: Effort.High }, undefined).params.reasoning,
+				];
+			};
+			writeRawModelsJson({});
+			expect([await sent({}), await sent({ modelOverrides: { "gpt-5.6": { reasoning: true } } })]).toEqual([
+				[false, undefined],
+				[true, { effort: "high", summary: "auto" }],
+			]);
+		});
+
 		test("the endpoint's description outranks the catalog's corrections, also after a restart", async () => {
 			// The catalog pins Haiku 5.5 and GPT-5.4 at 1,000,000/128,000 with images (and Haiku's
 			// reasoning) for vendor lists that say nothing; this endpoint says otherwise.
