@@ -503,6 +503,32 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(bare.find(provider, id)?.input).toEqual(model?.input);
 	});
 
+	test("offers an unbundled OpenAI model a gateway lists only under `openai/`, sent under that id", async () => {
+		// A LiteLLM gateway lists GPT-6.3 Astra only as `openai/gpt-6.3-astra`. The catalog
+		// does not bundle it, so the family check and the OpenAI id filter read its bare id.
+		expect(getBundledModel("openai", "gpt-6.3-astra")).toBeUndefined();
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({
+			openai: { baseUrl: "https://gateway.example/v1", ...credentials },
+		});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async input => {
+				const url = new URL(String(input));
+				if (url.host === "catalog.stencil.so") return Response.json({});
+				if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+				return Response.json({ data: [{ id: "openai/gpt-6.3-astra" }] });
+			},
+		});
+
+		await registry.refreshProvider("openai", "online");
+		const model = registry.find("openai", "gpt-6.3-astra");
+		expect(model?.api).toBe("openai-responses");
+		expect(model?.requestModelId).toBe("openai/gpt-6.3-astra");
+		expect(registry.find("openai", "openai/gpt-6.3-astra")).toBeUndefined();
+		if (!model) throw new Error("gpt-6.3-astra is not offered");
+		expect(await sentWireModel(model)).toBe("openai/gpt-6.3-astra");
+	});
+
 	test.each([
 		{ listing: "under the provider's prefix", prefix: "moonshot/" },
 		{ listing: "bare", prefix: "" },
