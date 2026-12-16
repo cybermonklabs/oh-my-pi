@@ -14,6 +14,16 @@ export function isListedUnderOwnPrefix(spec: WireIdentity): boolean {
 	return spec.requestModelId === `${spec.provider}/${spec.id}`;
 }
 
+/**
+ * Whether `spec` is sent under its provider's own prefix while its public id carries
+ * none: its listing's id, or the target of an authored alias listed under that prefix
+ * (`openai/gpt-5.6-sol-pro` sends `openai/gpt-5.6-sol`). No catalog row is sent that way.
+ */
+export function isSentUnderOwnPrefix(spec: WireIdentity): boolean {
+	const prefix = `${spec.provider}/`;
+	return spec.requestModelId?.startsWith(prefix) === true && !spec.id.startsWith(prefix);
+}
+
 /** `wireId` under `prefix`, once: a wire id already sent under it stays as it is. */
 export function underPrefix(wireId: string, prefix: string): string {
 	return wireId.startsWith(prefix) ? wireId : `${prefix}${wireId}`;

@@ -1,7 +1,7 @@
 import { getBundledModel, getBundledModels, isGeneratedProvider } from "../models";
 import { toModelSpec } from "../provider-models/bundled-references";
 import type { Api, ModelSpec } from "../types";
-import { prefixedEffortRouting } from "./listed-wire-id";
+import { prefixedEffortRouting, underPrefix } from "./listed-wire-id";
 
 /** Whether a generated provider's bundled catalog names its models under its own prefix. */
 const ownPrefixedCatalogs = new Map<string, boolean>();
@@ -30,21 +30,23 @@ export function bareListingId(provider: string, listedId: string): string | unde
  * A row mapped from its bare listing, sent under the id the listing gave. Its
  * routed effort variants are the provider's models too, listed under the same
  * prefix; a row without thinking metadata takes the bundled routing the model
- * manager would otherwise merge in under the bare ids.
+ * manager would otherwise merge in under the bare ids. An authored alias
+ * (`gpt-5.6-sol-pro`, sent as `gpt-5.6-sol`) keeps its target, under the prefix.
  */
 function asListedUnderPrefix<TApi extends Api>(
 	provider: string,
 	model: ModelSpec<TApi>,
 	listedId: string,
 ): ModelSpec<TApi> {
+	const prefix = `${provider}/`;
 	const bundled = isGeneratedProvider(provider) ? getBundledModel<TApi>(provider, model.id) : undefined;
 	const thinking = "thinking" in model ? model.thinking : bundled && toModelSpec(bundled).thinking;
 	const routing = thinking?.effortRouting;
+	const target = "requestModelId" in model ? model.requestModelId : bundled?.requestModelId;
 	return {
 		...model,
-		requestModelId: listedId,
-		...(thinking &&
-			routing && { thinking: { ...thinking, effortRouting: prefixedEffortRouting(routing, `${provider}/`) } }),
+		requestModelId: target !== undefined && target !== model.id ? underPrefix(target, prefix) : listedId,
+		...(thinking && routing && { thinking: { ...thinking, effortRouting: prefixedEffortRouting(routing, prefix) } }),
 	};
 }
 

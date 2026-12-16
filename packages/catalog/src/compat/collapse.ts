@@ -35,7 +35,7 @@
  * generator, and the model-manager merge point.
  */
 import { buildModel } from "../build";
-import { isListedUnderOwnPrefix } from "../discovery/listed-wire-id";
+import { isListedUnderOwnPrefix, isSentUnderOwnPrefix } from "../discovery/listed-wire-id";
 import { Effort, THINKING_EFFORTS } from "../effort";
 import type { AntigravityModelWireProfile, Api, Model, ModelSpec, Provider, ThinkingConfig } from "../types";
 import { resolveModelPolicy } from "./resolve";
@@ -845,9 +845,9 @@ function reconcileCursorMaxMode<TSpec extends VariantSpecLike>(spec: TSpec, memb
 	};
 }
 
-/** The id a family member is sent under: its listed id when discovery listed it under its provider's prefix. */
+/** The id a family member is sent under: its wire id when discovery listed it under its provider's prefix. */
 function memberWireId(spec: VariantSpecLike | undefined, id: string): string {
-	return spec !== undefined && isListedUnderOwnPrefix(spec) ? (spec.requestModelId ?? id) : id;
+	return spec !== undefined && isSentUnderOwnPrefix(spec) ? (spec.requestModelId ?? id) : id;
 }
 
 /**

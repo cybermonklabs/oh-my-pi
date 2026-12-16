@@ -23,7 +23,7 @@ import {
 	type OpenAICompatibleModelRecord,
 	withOpenAICompatibleDiscoveryTimeout,
 } from "../discovery/openai-compatible";
-import { isListedUnderOwnPrefix } from "../discovery/listed-wire-id";
+import { isListedUnderOwnPrefix, isSentUnderOwnPrefix } from "../discovery/listed-wire-id";
 import { ListingRoster } from "../discovery/own-prefix";
 import { Effort, THINKING_EFFORTS } from "../effort";
 import { FIREWORKS_FAST_SUFFIX, toFireworksPublicModelId } from "../fireworks-model-id";
@@ -2075,7 +2075,7 @@ function applyXAIOAuthCuration(dynamic: readonly ModelSpec<"openai-responses">[]
 	// effort routes; when the template was listed under the provider's prefix, the injected
 	// id is sent the same way.
 	if (template) {
-		const templateListedUnderPrefix = isListedUnderOwnPrefix(template);
+		const templateListedUnderPrefix = isSentUnderOwnPrefix(template);
 		for (const curated of curatedModels) {
 			if (!byId.has(curated.id)) {
 				const base: ModelSpec<"openai-responses"> = {

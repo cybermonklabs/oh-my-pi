@@ -592,6 +592,47 @@ describe("ModelRegistry runtime discovery", () => {
 		},
 	);
 
+	/** The `model` field of the first request `model` sends; the request is answered with an error. */
+	async function sentWireModel(model: Model, reasoning?: Effort): Promise<unknown> {
+		const sent: unknown[] = [];
+		const fetch: FetchImpl = async (_input, init) => {
+			const body: unknown = JSON.parse(String(init?.body));
+			sent.push(body && typeof body === "object" && "model" in body ? body.model : undefined);
+			return Response.json({ error: { message: "captured" } }, { status: 400 });
+		};
+		await streamSimple(
+			model,
+			{ messages: [{ role: "user", content: "hi", timestamp: 0 }] },
+			{ apiKey: "gateway-key", fetch, ...(reasoning ? { reasoning } : {}) },
+		).result();
+		return sent[0];
+	}
+
+	test("sends an authored chat alias listed under the provider's prefix to its target under that prefix", async () => {
+		// `gpt-5.6-sol-pro` is GPT-5.6 Sol asked for pro reasoning: a gateway naming the
+		// alias under `openai/` serves its target under that prefix, still in pro mode.
+		expect(getBundledModel("openai", "gpt-5.6-sol-pro")?.requestModelId).toBe("gpt-5.6-sol");
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({
+			openai: { baseUrl: "https://gateway.example/v1", ...credentials },
+		});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async input => {
+				const url = new URL(String(input));
+				if (url.host === "catalog.stencil.so") return Response.json({});
+				if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+				return Response.json({ data: [{ id: "openai/gpt-5.6-sol-pro" }] });
+			},
+		});
+
+		await registry.refreshProvider("openai", "online");
+		const model = registry.find("openai", "gpt-5.6-sol-pro");
+		expect(model?.requestModelId).toBe("openai/gpt-5.6-sol");
+		expect(model?.reasoningMode).toBe("pro");
+		if (!model) throw new Error("the alias is not offered");
+		expect(await sentWireModel(model)).toBe("openai/gpt-5.6-sol");
+	});
+
 	test("routes a prefixed-only listing's efforts to ids under the same prefix", async () => {
 		// The bundled row routes thinking efforts to the `-thinking` variant by bare
 		// id; a gateway that lists the model only under `aimlapi/` names that

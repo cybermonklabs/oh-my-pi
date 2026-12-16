@@ -2,7 +2,7 @@ import { type } from "@oh-my-pi/omptype";
 import { logger, VERSION } from "@oh-my-pi/pi-utils";
 import { buildModel } from "./build";
 import { collapseBuiltVariants } from "./compat/collapse";
-import { isListedUnderOwnPrefix, prefixedEffortRouting, underPrefix } from "./discovery/listed-wire-id";
+import { isSentUnderOwnPrefix, prefixedEffortRouting, underPrefix } from "./discovery/listed-wire-id";
 import { applyCatalogMetrics, CatalogMetricsIndex } from "./identity/metrics";
 import { readModelCache, writeModelCache } from "./model-cache";
 import { type GeneratedProvider, getBundledModels } from "./models";
@@ -640,7 +640,7 @@ function mergeDynamicModels<TApi extends Api>(
 			// The runner keeps its route and fields, but the endpoint listed the model under
 			// its provider's own prefix, so the runner is sent under that prefix too.
 			// A cached runner already sent that way (its own id or an alias's) stays as it is.
-			if (isListedUnderOwnPrefix(dynamicModel)) {
+			if (isSentUnderOwnPrefix(dynamicModel)) {
 				const prefix = `${existingModel.provider}/`;
 				if (!(existingModel.requestModelId ?? existingModel.id).startsWith(prefix)) {
 					merged.set(dynamicModel.id, sentUnderOwnPrefix(existingModel));
