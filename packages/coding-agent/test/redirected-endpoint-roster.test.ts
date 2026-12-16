@@ -1473,6 +1473,37 @@ describe("ModelRegistry runtime discovery", () => {
 			});
 		});
 
+		test("a vendor-protocol entry's headers and key follow a redirect at its endpoint's origin and never leave it", async () => {
+			const entry = (name: string) => ({
+				api: "anthropic-messages",
+				baseUrl: `${ROOT}/${name}`,
+				...credentials,
+				headers: { "x-litellm-tags": `account:${name}` },
+			});
+			writeRawModelsJson({ same: entry("same"), away: entry("away") });
+			const ELSEWHERE = "https://elsewhere.example";
+			const movedTo = (location: string) => () => new Response(null, { status: 307, headers: { location } });
+			const fetch = routes({
+				[`${ROOT}/same/v1/models`]: movedTo(`${ROOT}/moved/v1/models`),
+				[`${ROOT}/moved/v1/models`]: { data: [{ id: "claude-moved-4172" }] },
+				[`${ROOT}/away/v1/models`]: movedTo(`${ELSEWHERE}/v1/models`),
+				[`${ELSEWHERE}*`]: { data: [{ id: "claude-elsewhere-4172" }] },
+			});
+			const registry = newRegistry(followingRedirects(fetch));
+			await registry.refreshProvider("same", "online");
+			await registry.refreshProvider("away", "online");
+			const carried = (prefix: string) =>
+				fetch.to(prefix).map(call => [call.headers.get("x-litellm-tags"), call.headers.get("x-api-key")]);
+			expect({
+				same: { listed: listed(registry, "same"), hops: carried(`${ROOT}/moved/`) },
+				away: { listed: listed(registry, "away"), hops: carried(ELSEWHERE) },
+			}).toEqual({
+				same: { listed: ["claude-moved-4172"], hops: [["account:same", "gateway-key"]] },
+				// The entry's tag and key never reach another origin: the hop is refused.
+				away: { listed: [], hops: [] },
+			});
+		});
+
 		test("a removed override gives back the endpoint's own value after an offline restart", async () => {
 			const claude = { api: "anthropic-messages", baseUrl: `${ROOT}/claude`, ...credentials };
 			writeRawModelsJson({

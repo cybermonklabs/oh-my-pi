@@ -2849,7 +2849,10 @@ export class ModelRegistry {
 				const resolvedHeaders = await resolveConfigHeaders(providerConfig.headers);
 				const requestConfig = { ...providerConfig, headers: resolvedHeaders };
 				// The cache keeps the endpoint's own rows; user overrides apply to what is served.
-				const models = await discoverModelsByProviderType(requestConfig, this.#discoveryContext());
+				const models = await discoverModelsByProviderType(
+					requestConfig,
+					this.#discoveryContext(providerConfig.baseUrl),
+				);
 				this.#lastDiscoveryWarnings.delete(providerId);
 				return models.map(toModelSpec);
 			} catch (error) {
@@ -2917,9 +2920,10 @@ export class ModelRegistry {
 		};
 	}
 
-	#discoveryContext(): DiscoveryContext {
+	/** `baseUrl`: the configured endpoint whose requests carry an entry's headers and key, and only to its origin. */
+	#discoveryContext(baseUrl: string | undefined): DiscoveryContext {
 		return {
-			fetch: this.#fetch,
+			fetch: baseUrl ? endpointFetch(this.#fetch, baseUrl) : this.#fetch,
 			getBearerApiKeyResolver: async provider => {
 				const apiKey = await this.getApiKeyForProvider(provider);
 				if (!isDiscoveryBearerApiKey(apiKey)) {
