@@ -651,11 +651,11 @@ pub struct Kernel {
 	/// shell's. The next free vpid, peeked, not taken; set only for the
 	/// pass, which restores it; not imaged.
 	pub redirs_child_pid:   Option<Vpid>,
-	/// The arithmetic results a builtin's argument evaluates while
-	/// [`builtins::Ctx::arith_once`] runs ([`expand::arith_value`]): taken
-	/// in order on a run again after a later argument's `$(…)` or a probe,
-	/// logged on the first run. Set only during that call; not imaged (the
-	/// replay log holds the results).
+	/// The arithmetic results a builtin's argument evaluates from
+	/// [`builtins::Ctx::arith_argument`] to [`builtins::Ctx::arith_end`]
+	/// ([`expand::arith_value`]): taken in order on a run again after a
+	/// later argument's `$(…)` or a probe, logged on the first run. Set only
+	/// during that argument; not imaged (the replay log holds the results).
 	pub arith_replay:       Option<ArithReplay>,
 	/// Startup files (`path`, contents) the root vproc sources when its
 	/// first run starts ([`ShellInit::startup`]); not imaged (the first run
