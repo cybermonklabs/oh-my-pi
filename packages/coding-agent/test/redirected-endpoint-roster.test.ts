@@ -1058,6 +1058,52 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(described(newRegistry(offline))).toEqual(expected);
 		});
 
+		test("a vendor-protocol entry's cached list belongs to its protocol, endpoint and key", async () => {
+			const claude = { api: "anthropic-messages", baseUrl: `${ROOT}/a`, ...credentials };
+			const team = { api: "openai-responses", baseUrl: `${ROOT}/t/v1`, ...credentials };
+			writeRawModelsJson({ claude, team });
+			const haikuRow = {
+				id: "claude-haiku-5-5",
+				max_input_tokens: 90_000,
+				max_tokens: 900,
+				input_modalities: ["text"],
+				supports_reasoning: false,
+			};
+			const listing = routes({
+				[`${ROOT}/a/v1/models`]: { data: [haikuRow] },
+				[`${ROOT}/t/v1/models`]: { data: [{ id: "gpt-endpoint-t-4172" }] },
+			});
+			const first = newRegistry(listing);
+			await first.refreshProvider("claude", "online");
+			await first.refreshProvider("team", "online");
+			// Every request fails from here on, so only a cached list could be offered.
+			const offeredAfter: Array<readonly [string, string[], string[]]> = [];
+			for (const [change, name, changed] of [
+				["endpoint", "claude", { claude: { ...claude, baseUrl: `${ROOT}/b` }, team }],
+				["key", "claude", { claude: { ...claude, ["api" + "Key"]: "other-key" }, team }],
+				["protocol", "team", { claude, team: { ...team, api: "google-generative-ai" } }],
+			] as const) {
+				rewriteModelsJson(changed);
+				const registry = newRegistry(offline);
+				const atStart = listed(registry, name);
+				await registry.refreshProvider(name, "online");
+				offeredAfter.push([change, atStart, listed(registry, name)]);
+			}
+			expect(offeredAfter).toEqual([
+				["endpoint", [], []],
+				["key", [], []],
+				["protocol", [], []],
+			]);
+			// The entries as they were still read their own lists, as their endpoints described them.
+			rewriteModelsJson({ claude, team });
+			const restored = newRegistry(offline);
+			expect([listed(restored, "claude"), listed(restored, "team")]).toEqual([
+				["claude-haiku-5-5"],
+				["gpt-endpoint-t-4172"],
+			]);
+			expect(restored.find("claude", "claude-haiku-5-5")?.contextWindow).toBe(90_000);
+		});
+
 		test("a vendor-protocol entry's cached list is asked again after thirty minutes", async () => {
 			writeRawModelsJson({
 				"claude-team": { api: "anthropic-messages", baseUrl: `${ROOT}/claude`, ...credentials },
