@@ -30,6 +30,10 @@ mod unix;
 #[cfg(windows)]
 mod windows;
 
+/// Errno-style name for a raw OS error (`ENOENT`), as error messages print it
+/// (pty.rs's `search_path`, Unix only).
+#[cfg(unix)]
+pub(crate) use platform::os_error_code;
 #[cfg(unix)]
 use unix as platform;
 #[cfg(windows)]

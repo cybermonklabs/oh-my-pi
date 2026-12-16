@@ -33,6 +33,7 @@
 
 ### Fixed
 
+- A PTY program that cannot be started (a `#!` interpreter that is missing, a loader that fails) now fails its `PtySession` start with the error of its exec, such as `Failed to spawn PTY command: /path/zsh: No such file or directory (os error 2)`. Before, the spawn closed every descriptor above stdio before exec, also the one that reports a failed exec, so the forked copy of the host aborted: it printed the host's crash report, reported exit 1, and where core dumps are on it wrote a core of the host's memory and waited for that dump to end, past the session's timeout on a slow core handler. Descriptors above stdio are now marked close-on-exec instead, so the program still inherits none of them.
 - Fixed a closed or applied `EditSession` keeping its URL resolver callback alive, which held every session that had used the edit tool in memory until exit (backport of [#22012](https://github.com/can1357/oh-my-pi/pull/22012))
 - Fixed built-in `rm -ri` removing a directory without confirmation after a successful empty-directory probe and a later traversal error ([#22560](https://github.com/can1357/oh-my-pi/pull/22560) by [@sjawhar](https://github.com/sjawhar)).
 - `grep` of a file over 4 MiB that a URL scheme serves (such as `pr://…/diff/all`) streams it in 64 KiB reads, as it streams a host file, instead of holding a whole copy of the file for each call.

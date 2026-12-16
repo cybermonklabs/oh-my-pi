@@ -958,6 +958,112 @@ try {
 			expect((await run).cancelled).toBeTrue();
 		});
 
+		// Failure mode: a program that cannot exec (a `#!` script whose interpreter is missing) is reported as a
+		// run that exited 1. The forked child that was to exec it, with no way left to report the failed exec,
+		// aborts: as a copy of this process it runs this process's crash handler, whose report ("Bun has crashed")
+		// lands in the terminal, and dumps this process's memory where core dumps are on, the run lasting as long
+		// as the dump. Needs this PR's rust; PR CI loads the published natives leaf.
+		it.skipIf(process.platform === "win32" || process.env.GITHUB_EVENT_NAME === "pull_request")(
+			"fails the spawn of a program that cannot exec with the error of its exec",
+			async () => {
+				const program = path.join(testDir, "pty-missing-interpreter");
+				await fs.writeFile(program, "#!/nonexistent/interpreter\n", { mode: 0o700 });
+				let terminal = "";
+				const outcome = await new PtySession()
+					.startArgv({ application: program, args: [], cwd: testDir, timeoutMs: 10_000 }, (error, chunk) => {
+						if (!error) terminal += chunk;
+					})
+					.then(
+						result => `ran: ${JSON.stringify(result)}`,
+						(error: Error) => error.message,
+					);
+				expect(outcome).toStartWith(`Failed to spawn PTY command: ${program}: `);
+				expect(outcome).toEndWith("(os error 2)");
+				expect(terminal).toBe("");
+			},
+		);
+
+		// Failure mode: the program inherits a descriptor this process holds without close-on-exec (one a launcher
+		// left open to it), so a pipe or socket stays open for as long as the program runs. Needs this PR's rust;
+		// PR CI loads the published natives leaf.
+		it.skipIf(process.platform !== "linux" || process.env.GITHUB_EVENT_NAME === "pull_request")(
+			"starts the program with none of this process's descriptors above stdio",
+			async () => {
+				const script = path.join(testDir, "pty-inherited-descriptor.mjs");
+				await fs.writeFile(
+					script,
+					`import { PtySession } from ${JSON.stringify(addonUrl)};\n` +
+						`const check = "if [ -e /proc/self/fd/3 ]; then echo inherited; else echo closed; fi";\n` +
+						`let terminal = "";\n` +
+						`const result = await new PtySession().startArgv(\n` +
+						`\t{ application: "/bin/sh", args: ["-c", check], timeoutMs: 10_000 },\n` +
+						`\t(error, chunk) => { if (!error) terminal += chunk; },\n` +
+						`);\n` +
+						`process.stdout.write(JSON.stringify({ exitCode: result.exitCode, terminal: terminal.trim() }));\n`,
+				);
+				// The script's process holds it as descriptor 3, without close-on-exec.
+				const held = await fs.open(path.join(testDir, "file1.ts"), "r");
+				try {
+					const child = spawn(process.execPath, [script], { stdio: ["ignore", "pipe", "ignore", held.fd] });
+					const { stdout } = child;
+					if (!stdout) throw new Error("spawn gave the script no stdout pipe");
+					let out = "";
+					stdout.on("data", chunk => {
+						out += chunk;
+					});
+					const closed = Promise.withResolvers<number | null>();
+					child.on("close", code => closed.resolve(code));
+					const exitCode = await closed.promise;
+					expect({ exitCode, out }).toEqual({
+						exitCode: 0,
+						out: JSON.stringify({ exitCode: 0, terminal: "closed" }),
+					});
+				} finally {
+					await held.close();
+				}
+			},
+		);
+
+		// Failure mode: the program is looked up otherwise than portable-pty's `CommandBuilder` looked it up: a
+		// relative name with a slash (`bin/check`), which it searched for under each `PATH` entry as any name
+		// without a leading `./` or `../`, is no longer found; a program that is missing, a directory or not
+		// executable fails with another message.
+		it.skipIf(process.platform === "win32")("finds and refuses a program as portable-pty did", async () => {
+			const root = path.join(testDir, "pty-path-root");
+			await fs.mkdir(path.join(root, "bin"), { recursive: true });
+			await fs.writeFile(path.join(root, "bin", "check"), '#!/bin/sh\necho "checked $1"\n', { mode: 0o755 });
+			await fs.writeFile(path.join(root, "bin", "plain"), "not executable\n", { mode: 0o644 });
+			const outcome = (application: string, args: string[] = []) => {
+				let terminal = "";
+				return new PtySession()
+					.startArgv(
+						{ application, args, cwd: testDir, env: { PATH: root }, timeoutMs: 10_000 },
+						(error, chunk) => {
+							if (!error) terminal += chunk;
+						},
+					)
+					.then(
+						result => `ran: ${result.exitCode} ${terminal.trim()}`,
+						(error: Error) => error.message,
+					);
+			};
+			const refused = "Failed to spawn PTY command: Unable to spawn";
+			expect(await outcome("bin/check", ["it"])).toBe("ran: 0 checked it");
+			const missing = path.join(root, "missing");
+			expect(await outcome(missing)).toBe(
+				`${refused} ${missing} because it doesn't exist on the filesystem (ENOENT: No such file or directory)`,
+			);
+			expect(await outcome(path.join(root, "bin"))).toBe(
+				`${refused} ${path.join(root, "bin")} because it is a directory`,
+			);
+			expect(await outcome("./pty-path-root/bin/plain")).toBe(
+				`${refused} ${testDir}/./pty-path-root/bin/plain because it is not executable`,
+			);
+			expect(await outcome("nowhere")).toBe(
+				`${refused} nowhere because:\nNo viable candidates found in PATH ${JSON.stringify(root)}`,
+			);
+		});
+
 		// Needs this PR's rust; PR CI loads the published natives leaf.
 		it.skipIf(process.env.GITHUB_EVENT_NAME === "pull_request")(
 			"keeps a fast PTY child blocked while onChunk is stalled and still delivers every byte",
