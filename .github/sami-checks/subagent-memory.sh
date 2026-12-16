@@ -2,9 +2,10 @@
 # The subagent memory row: Oh My Pi's memory test of 100 task subagents at once, all on the main
 # thread, each holding the Python kernel its first eval started
 # (packages/coding-agent/test/subagent-memory.integration.test.ts), in the tree after `bun install`
-# with the natives job's addon. One `bun test` of that file with PI_SUBAGENT_MEMORY_HELPERS=100, as
-# ts.sh runs one: env -i with bun on PATH and a fresh HOME, stdin /dev/null, under a time bound. The
-# test gives itself its own timeout, which bun's default does not cut short. One unit; sc.py
+# with the natives job's addon. One `bun test` of that file with PI_TEST_SUBAGENT_MEMORY_HELPERS=100
+# (a PI_TEST_ name, which the test preload that bun reads there keeps), as ts.sh runs one: env -i
+# with bun on PATH and a fresh HOME, stdin /dev/null, under a time bound. The test gives itself its
+# own timeout, which bun's default does not cut short. One unit; sc.py
 # subagent-memory judges the test's result record itself, with bun's exit and summary and this
 # script's sweep of the run's processes, which runs before the result is written.
 # SC_SUBAGENT_MEMORY_PLANT (parent, kernel, rss or other) first puts one of the test's controls in the
@@ -142,7 +143,7 @@ s=$(date +%s)
 # background, so that a trap runs while it runs. TMPDIR puts the test's own home, and so its CLI's and
 # kernels', under the run's home.
 (cd "$SC_TREE/packages/coding-agent" && exec timeout -k 10 2400 env -i PATH="$(dirname "$bun"):/usr/bin:/bin" HOME="$home" \
-	TMPDIR="$home" PI_SUBAGENT_MEMORY_HELPERS=100 "$bun" test "./${unit#packages/coding-agent/}" < /dev/null) \
+	TMPDIR="$home" PI_TEST_SUBAGENT_MEMORY_HELPERS=100 "$bun" test "./${unit#packages/coding-agent/}" < /dev/null) \
 	> "$logs/subagent-memory.log" 2>&1 &
 run=$!
 wait "$run"

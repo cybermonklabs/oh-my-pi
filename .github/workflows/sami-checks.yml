@@ -113,7 +113,7 @@
 #   - subagent-memory: Oh My Pi's memory test of 100 task subagents at once, all on the main thread,
 #     each holding the Python kernel its first eval started and the output of 20 bash calls of 40 KiB
 #     (packages/coding-agent/test/subagent-memory.integration.test.ts), run once by `bun test` with
-#     PI_SUBAGENT_MEMORY_HELPERS=100 against the natives job's addon (.github/sami-checks/
+#     PI_TEST_SUBAGENT_MEMORY_HELPERS=100 against the natives job's addon (.github/sami-checks/
 #     subagent-memory.sh). Once every helper waits with its whole bash output, the test reads the
 #     Pss of every process whose environment holds the run's TMPDIR (the parent, its 100 kernels and
 #     any other, such as a daemon the CLI started) over the same sum with the parent ready and idle,
@@ -123,12 +123,13 @@
 #     helpers and kernels, at least 20 bash calls of 40 KiB and 3 samples at the barrier,
 #     smaps_rollup read, its growth recomputed from the processes it lists against 4 GiB) with bun's
 #     exit and finished summary of one test: FAIL when the growth passed 4 GiB and the bound's
-#     assertion is the test's only error; UNKNOWN when there is no such record (no complete
-#     measurement at the barrier, or a failed teardown), another metric, a record that disagrees
-#     with its lists, a record, exit, summary or error that disagree, or the time bound or a signal
-#     ended it. Before the result is written, the script sweeps the run's processes (each whose
-#     environment holds the run's TMPDIR as one entry, ended through a pidfd); a sweep that fails
-#     reads UNKNOWN and fails the job. The summary lists the lines the test printed after its run.
+#     assertion is the test's only error; UNKNOWN when the test skipped itself (its gate did not
+#     reach it, which the note names), when there is no such record (no complete measurement at the
+#     barrier, or a failed teardown), another metric, a record that disagrees with its lists, a
+#     record, exit, summary or error that disagree, or the time bound or a signal ended it. Before
+#     the result is written, the script sweeps the run's processes (each whose environment holds
+#     the run's TMPDIR as one entry, ended through a pidfd); a sweep that fails reads UNKNOWN and
+#     fails the job. The summary lists the lines the test printed after its run.
 #     Its four controls are no `plant`: with SC_SUBAGENT_MEMORY_PLANT set, the script first puts one
 #     in the tree (sc.py subagent-memory-plant): 45 MiB more in the parent for each helper's session,
 #     45 MiB more in each kernel, or a process with the run's marker that is no kernel and holds

@@ -3901,8 +3901,17 @@ def selftest():
           sm(sm_pass + sm_skipped, 0)[:3],
           ("UNKNOWN", [], "PASS by the record, but bun's exit 0 and summary (1 test(s) across 1 file(s); 0 pass, 1 skip, "
                           "0 fail) are not exit 0 with one test in one file, 1 pass, 0 fail and no skip or todo"))
-    check("subagent-memory: the test skipped, no record", sm(sm_skipped, 0)[:3],
-          ("UNKNOWN", [], "exit 0, and the test printed 0 result records, not one"))
+    sm_gate = f"the test was skipped: {SUBAGENT_MEMORY_GATE} did not reach it (bun: "
+    check("subagent-memory: the test skipped, no record: UNKNOWN, the gate named", sm(sm_skipped, 0)[:3],
+          ("UNKNOWN", [], sm_gate + "0 pass, 1 skip, 0 fail)"))
+    # What bun printed for a run whose test preload cleared the gate: the test skipped itself.
+    sm_candidate = ["(skip) subagent memory > the run's processes grow by at most 4 GiB with 100 helpers on the main "
+                    "thread", " 0 pass", " 1 skip", " 0 fail", "Ran 1 test across 1 file. [51.00ms]"]
+    check("subagent-memory: a candidate's run that skipped the test", sm(sm_candidate, 0)[:3],
+          ("UNKNOWN", [], sm_gate + "0 pass, 1 skip, 0 fail)"))
+    check("subagent-memory: bun's `Ran 0 tests` and no record",
+          sm([" 0 pass", " 0 fail", "Ran 0 tests across 1 file. [5.00ms]"], 0)[:3],
+          ("UNKNOWN", [], sm_gate + "0 tests; 0 pass, 0 fail)"))
     check("subagent-memory: a FAIL record with exit 1 and no summary from bun", sm(sm_fail, 1)[:3],
           ("UNKNOWN", [], "FAIL by the record, with exit 1, but bun printed no finished summary (one `Ran N tests "
                           "across M files.` line): error: expect(received).toBeLessThanOrEqual(expected)"))
@@ -6418,7 +6427,7 @@ def parse_membench(unit, out, err, exit_code, secs, build_exit, build_log, row="
 
 # The subagent memory row (subagent-memory.sh): Oh My Pi's memory test of 100 task subagents on the
 # main thread, each holding the Python kernel its first eval started, run once by `bun test` with
-# PI_SUBAGENT_MEMORY_HELPERS=100. The test prints its figures on lines that start
+# SUBAGENT_MEMORY_GATE=100. The test prints its figures on lines that start
 # SUBAGENT_MEMORY_PREFIX: one for each sample while the helpers run (`t=`), one for each sample once
 # every helper waits at the barrier, then the run's own (its workload, its baseline, its deciding
 # sample). Only once its teardown has seen every process of the run exit does it print its result
@@ -6426,6 +6435,9 @@ def parse_membench(unit, out, err, exit_code, secs, build_exit, build_log, row="
 # process it counted at the deciding sample and at the baseline), and then its own PASS or FAIL line,
 # which the reader does not trust.
 SUBAGENT_MEMORY_UNIT = "packages/coding-agent/test/subagent-memory.integration.test.ts"
+# The test's gate: without it the test skips itself. A PI_TEST_ name, which the repository's test
+# preload (scripts/test-env.ts) keeps while it clears the other PI_ names.
+SUBAGENT_MEMORY_GATE = "PI_TEST_SUBAGENT_MEMORY_HELPERS"
 SUBAGENT_MEMORY_PREFIX = "subagent memory: "
 SUBAGENT_MEMORY_RESULT = SUBAGENT_MEMORY_PREFIX + "result "
 # The row's measurement: what a result record must hold to be judged.
@@ -6488,12 +6500,13 @@ def parse_subagent_memory(unit, log, exit_code, secs, sweep_exit, sweep_log, row
     finished summary of one test in one file with `1 pass`, `0 fail` and no skip or todo; FAIL needs exit
     1, `0 pass`, `1 fail` and the bound's assertion as the test's only error. Both need the sweep's exit
     0: a process of the run that the sweep could not end, or any other error of it, leaves no verdict.
-    Anything else is UNKNOWN, why named: no log; the time bound or a signal; no record or two (the test
-    stopped before a complete measurement at the barrier or a verified teardown, or did not run); a
-    record of another metric (the rss control) or that breaks another of those rules (another count of
-    helpers, or a host without smaps_rollup, gives no verdict); a record that disagrees with its lists or
-    whose lists are not two samples of one run; an exit or summary that disagrees; another error beside
-    a FAIL record; or a failed sweep."""
+    Anything else is UNKNOWN, why named: no log; the time bound or a signal; a test that skipped itself
+    (no record, and bun's summary with a skip or no test: SUBAGENT_MEMORY_GATE did not reach it); no
+    record or two (the test stopped before a complete measurement at the barrier or a verified teardown,
+    or did not run); a record of another metric (the rss control) or that breaks another of those rules
+    (another count of helpers, or a host without smaps_rollup, gives no verdict); a record that disagrees
+    with its lists or whose lists are not two samples of one run; an exit or summary that disagrees;
+    another error beside a FAIL record; or a failed sweep."""
     shown = []
 
     def r(status, failures=(), note=""):
@@ -6515,6 +6528,12 @@ def parse_subagent_memory(unit, log, exit_code, secs, sweep_exit, sweep_log, row
     if stopped(exit_code):
         return r("UNKNOWN", note=f"exit {exit_code}: the time bound or a signal ended the test")
     records = [line[len(SUBAGENT_MEMORY_RESULT):] for line in printed if line.startswith(SUBAGENT_MEMORY_RESULT)]
+    summary = bun_summary(printed)
+    if not records and summary is not None and (summary[0] == 0 or summary[2].get("skip", 0) > 0):
+        tests, _, counts = summary
+        counted = ", ".join(f"{n} {k}" for k, n in counts.items())
+        return r("UNKNOWN", note=f"the test was skipped: {SUBAGENT_MEMORY_GATE} did not reach it (bun: "
+                 + ("0 tests; " if tests == 0 else "") + f"{counted})")
     if len(records) != 1:
         return r("UNKNOWN", note=f"exit {exit_code}, and the test printed {len(records)} result records, not one"
                  + (f": {error}" if error else ""))
@@ -6595,7 +6614,6 @@ def parse_subagent_memory(unit, log, exit_code, secs, sweep_exit, sweep_log, row
     verdict = "FAIL" if over else "PASS"
     if rec.get("verdict") != verdict:
         return r("UNKNOWN", note=f"the result record's verdict is {rec.get('verdict')!r} with {said}")
-    summary = bun_summary(printed)
     if summary is None:
         return r("UNKNOWN", note=f"{verdict} by the record, with exit {exit_code}, but bun printed no finished "
                  "summary (one `Ran N tests across M files.` line)" + (f": {error}" if error else ""))
