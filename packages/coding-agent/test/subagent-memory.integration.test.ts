@@ -40,18 +40,19 @@
  * at the deciding sample and at the baseline (pid, start time, role and memory), and then its PASS or
  * FAIL line.
  *
- * Gated by `PI_SUBAGENT_MEMORY_HELPERS=<count>`, the number of helpers. At 100 the growth must stay
- * within 4 GiB, and the test prints PASS or FAIL. Any other count prints the figures and no verdict,
- * and so does a host with no smaps_rollup, where Pss may not divide shared pages (gVisor's equals Rss).
+ * Gated by `PI_TEST_SUBAGENT_MEMORY_HELPERS=<count>`, the number of helpers: a `PI_TEST_` name, which a
+ * test preload that clears the other `PI_` names keeps. At 100 the growth must stay within 4 GiB, and
+ * the test prints PASS or FAIL. Any other count prints the figures and no verdict, and so does a host
+ * with no smaps_rollup, where Pss may not divide shared pages (gVisor's equals Rss).
  *
- *   PI_SUBAGENT_MEMORY_HELPERS=100 bun test test/subagent-memory.integration.test.ts
+ *   PI_TEST_SUBAGENT_MEMORY_HELPERS=100 bun test test/subagent-memory.integration.test.ts
  */
 import { describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { readLines, TempDir } from "@oh-my-pi/pi-utils";
 
-const HELPERS_SETTING = Bun.env.PI_SUBAGENT_MEMORY_HELPERS;
+const HELPERS_SETTING = Bun.env.PI_TEST_SUBAGENT_MEMORY_HELPERS;
 const VERDICT_HELPERS = 100;
 const BOUND_BYTES = 4 * 1024 ** 3;
 const BASH_CALLS = 20;
@@ -1779,7 +1780,7 @@ describe.skipIf(HELPERS_SETTING === undefined)("subagent memory", () => {
 			const helpers = Number(HELPERS_SETTING);
 			if (!Number.isSafeInteger(helpers) || helpers < 1) {
 				throw new Error(
-					`PI_SUBAGENT_MEMORY_HELPERS must be a positive integer, not ${JSON.stringify(HELPERS_SETTING)}`,
+					`PI_TEST_SUBAGENT_MEMORY_HELPERS must be a positive integer, not ${JSON.stringify(HELPERS_SETTING)}`,
 				);
 			}
 			const result = await measure(helpers);
