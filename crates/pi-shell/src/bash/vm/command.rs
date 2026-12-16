@@ -5582,7 +5582,7 @@ fn await_(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) ->
 		None => st(vp).status,
 	};
 	if reaped {
-		super::owe_chld(k, cx, vp, None);
+		super::owe_chld(k, cx, vp, super::ChldOf::Itself);
 	}
 	// Tested first: a function call's wait holds none, and the assignment
 	// would call the drop glue anyway.

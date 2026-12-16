@@ -324,6 +324,18 @@ impl Run {
 			.expect("start the shell");
 		Started { child, group: self.group, _link_dir: link_dir }
 	}
+
+	/// [`Self::spawn`] with its standard output on `stdout` (a pipe the
+	/// caller holds the other end of) and its standard error piped.
+	pub fn spawn_writing_to(&self, stdout: impl Into<Stdio>) -> Started {
+		let (mut cmd, link_dir) = self.command();
+		let child = cmd
+			.stdout(stdout)
+			.stderr(Stdio::piped())
+			.spawn()
+			.expect("start the shell");
+		Started { child, group: self.group, _link_dir: link_dir }
+	}
 }
 
 /// A shell [`Run::spawn`] started, still running.

@@ -3265,13 +3265,18 @@ impl Shell {
 		if self.procs[i].mode.dialect() == crate::bash::ids::Dialect::Zsh {
 			owed = 1;
 		}
+		let of = if background {
+			ChldOf::Job(Some(vpid))
+		} else {
+			ChldOf::Itself
+		};
 		for _ in 0..owed {
-			owe_chld(&mut self.k, cx, &mut self.procs[i], background.then_some(vpid));
+			owe_chld(&mut self.k, cx, &mut self.procs[i], of);
 		}
 		// A process of a pipeline job, reaped by the job's vproc: bash's
 		// parent of the job reaps it (zsh owes none for it, [`owe_chld`]).
 		if let Some(s) = owner {
-			owe_chld(&mut self.k, cx, &mut self.procs[s], None);
+			owe_chld(&mut self.k, cx, &mut self.procs[s], ChldOf::Job(None));
 		}
 	}
 
@@ -4470,30 +4475,68 @@ pub fn imported_function(k: &Kernel, name: &[u8], value: &[u8]) -> Option<Record
 	})
 }
 
+/// Which child of a vproc a run of its `CHLD` trap is owed for
+/// ([`owe_chld`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChldOf {
+	/// One it waited for itself: a program it ran, a subshell, a
+	/// substitution.
+	Itself,
+	/// A process of one of its background jobs: the job's whole command
+	/// (`Some`, the job zsh runs the trap for), or one process of a pipeline
+	/// job, which the job's vproc reaped (`None`).
+	Job(Option<Vpid>),
+}
+
 /// A child of `p` finished: if `p` traps `SIGCHLD`, it owes one more run of
 /// the trap (bash's `waitchld` counts the children it reaped and runs the
 /// trap that many times). Called by the scheduler for child vprocs, for each
 /// process of one of `p`'s pipeline jobs as the job's vproc reaps it
-/// ([`Shell::reaped`]), and by `Exec` for externals `p` ran itself; `job`:
-/// the child was this one of `p`'s background jobs. zsh (`update_job`) runs
-/// the trap (a `trap` action or the `TRAPCHLD` function) only for those, not
-/// for the foreground job, one run per job ([`proc::VprocZsh::chld_jobs`]).
-/// A child reaped while the `CHLD` trap runs owes none: bash queues the trap
-/// and then drops it (`run_pending_traps` finds the trap's slot busy and
-/// warns `bad value in trap_list[17]`), and zsh 5.9 runs it once too, even
-/// for a job the trap's `wait` waited for, or one of its own children (a
-/// `$( )`, a program).
-pub fn owe_chld(k: &mut Kernel, cx: &mut Cx<'_>, p: &mut Vproc, job: Option<Vpid>) {
+/// ([`Shell::reaped`]), and by `Exec` for externals `p` ran itself; `of`
+/// says which ([`ChldOf`]). zsh (`update_job`) runs the trap (a `trap`
+/// action or the `TRAPCHLD` function) only for background jobs, not for the
+/// foreground job, one run per job ([`proc::VprocZsh::chld_jobs`]).
+///
+/// A child that ends while the `CHLD` trap runs:
+/// - bash owes a run for it, whatever the trap waits in (its write to a full
+///   pipe, a `read`): a trap `wait` started (`run_sigchld_trap` from
+///   `waitchld`, with `SIGCHLD` blocked) leaves it to be reaped once it has
+///   returned, and one the check between commands started (`run_pending_traps`)
+///   leaves the run its handler queued to the next check. None for a child the
+///   trap waited for itself (a `$( )`, a `<( )`, a program): a trap `wait`
+///   started queues that run and then drops it (`run_pending_traps` finds the
+///   trap's slot busy and warns `bad value in trap_list[17]`). One the check
+///   between commands started keeps that run in bash; obash drops it there too,
+///   a case no test measures.
+/// - zsh 5.9 owes none, even for a job the trap's `wait` waited for, or one of
+///   its own children, but for a job that ends while the trap's write waits
+///   ([`Vproc::held_write`], which no wake clears): every one of them, also
+///   several the scheduler reaps before the trap runs again.
+///
+/// `process_signals`'
+/// `a_chld_trap_runs_again_for_children_that_end_while_it_runs`
+/// and `bash_runs_chld_traps_for_jobs_keeps_bang_and_ignores_quit_after_trap_reset`
+/// hold these.
+pub fn owe_chld(k: &mut Kernel, cx: &mut Cx<'_>, p: &mut Vproc, of: ChldOf) {
 	let zsh = p.mode.dialect() == crate::bash::ids::Dialect::Zsh;
+	let job = match of {
+		ChldOf::Job(job) => job,
+		ChldOf::Itself => None,
+	};
 	if zsh && job.is_none() {
 		return;
 	}
 	let chld = crate::bash::store::TrapKey::Signal(Signal::Chld);
-	if p.trap_frames != 0
+	let dropped_in_the_trap = if zsh {
+		!p.held_write
+	} else {
+		of == ChldOf::Itself
+	};
+	if dropped_in_the_trap
+		&& p.trap_frames != 0
 		&& p.frames.iter().any(|f| {
 			matches!(f.kind, FrameKind::Script { what: ScriptKind::Trap { key, .. }, .. } if key == chld)
-		})
-	{
+		}) {
 		return;
 	}
 	let key = crate::bash::store::Key::Trap(crate::bash::store::TrapKey::Signal(Signal::Chld));
@@ -5054,6 +5097,7 @@ impl Vproc {
 			locale_gen: None,
 			out: VecDeque::new(),
 			blocked: None,
+			held_write: false,
 			pending_traps: crate::bash::signal::SigSet::EMPTY,
 			stopped: false,
 			transient,

@@ -1312,13 +1312,17 @@ fn park(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, key: WaitKey, at: u64) 
 	if vp.blocked.as_ref().is_none_or(|b| b.key != key) {
 		k.emit(cx, (vp.vpid, vp.mode), vp.runs.front(), EventData::Blocked { key: &key });
 	}
+	vp.held_write = matches!(key, WaitKey::Write { .. });
 	vp.blocked = Some(super::proc::Blocked { key, at });
 }
 
 /// Clear the park of `vp` (emitting `Unblocked`). After every op: the
-/// common case, a vproc that was not parked, is one inlined test.
+/// common case, a vproc that was not parked, is one inlined test. Its
+/// held write ([`Vproc::held_write`]) has gone on, also when a wake cleared
+/// `blocked` first.
 #[inline]
 fn unblock(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) {
+	vp.held_write = false;
 	if vp.blocked.is_some() {
 		unpark(k, cx, vp);
 	}

@@ -2700,6 +2700,221 @@ fn bash_runs_the_chld_trap_for_each_process_of_a_pipeline_job() {
 	assert!(wrong.is_empty(), "{} of the cases differ:\n{}", wrong.len(), wrong.join("\n"));
 }
 
+
+/// A `CHLD` trap that runs while other children of the shell end runs again
+/// for them. bash 5.3.20 does whatever the trap waits in, a write to a full
+/// pipe or a `read`: a trap `wait` started (`run_sigchld_trap` from
+/// `waitchld`, with `SIGCHLD` blocked) leaves them to be reaped once it has
+/// returned, and one the shell's check between commands started
+/// (`run_pending_traps`, `SIG_INPROGRESS`) leaves the runs its handler
+/// queued to the next check. zsh 5.9 runs it again for a job that ended
+/// while the trap's write was blocked, and not for one that ended while the
+/// trap read. The run bash drops is for a child the trap waits for itself
+/// ([`bash_runs_chld_traps_for_jobs_keeps_bang_and_ignores_quit_after_trap_reset`]).
+///
+/// Each row is gated, not timed ([`trap_running_run`]); its golden was
+/// measured so on Linux, and is compared live with a bash 5.3 or later
+/// ([`real_bash_golden`]) and a zsh 5.9.
+#[test]
+fn a_chld_trap_runs_again_for_children_that_end_while_it_runs() {
+	let gated = |n: &str| {
+		format!(
+			"/bin/sh -c 'exec 3<\"$F.gate\"; echo $$ >\"$F.{n}\"; read x <&3; : >\"$F.{n}.done\"'"
+		)
+	};
+	let first = "/bin/sh -c 'exec 3<\"$F.first\"; echo $$ >\"$F.a\"; read x <&3'";
+	let (b, c) = (gated("b"), gated("c"));
+	let jobs = format!("{b} & {c} & {first} & wait; echo end");
+	let job = format!("{b} | {c} & {first} & wait; echo end");
+	let busy =
+		format!("{b} & {c} & {first} & until [ -e \"$F.end\" ]; do :; done; :; x=$(:); echo end");
+	let write = |print: &str| format!("trap '{print} >>\"$F.t\"; {print} chld' CHLD; ");
+	let read =
+		|print: &str| format!("trap '{print} >>\"$F.t\"; read -r x <\"$F.go\"; {print} chld' CHLD; ");
+	let three = "chld\nchld\nchld\nend\n";
+	let rows: [(&'static str, String, &str); 7] = [
+		("bash", format!("{}{jobs}", write("echo")), three),
+		("bash", format!("{}{job}", write("echo")), three),
+		("bash", format!("{}{jobs}", read("echo")), three),
+		// The trap's own first run, the two the check after it keeps, and
+		// the substitution's.
+		("bash", format!("{}{busy}", read("echo")), "chld\nchld\nchld\nchld\nend\n"),
+		("zsh", format!("{}{jobs}", write("print")), three),
+		// One run for the job of two processes.
+		("zsh", format!("{}{job}", write("print")), "chld\nchld\nend\n"),
+		("zsh", format!("{}{jobs}", read("print")), "chld\nend\n"),
+	];
+	let bash = real_bash_golden();
+	let zsh = zsh_oracle::version_is_5_9().then(zsh_oracle::path);
+	let obash = OsStr::new(env!("CARGO_BIN_EXE_obash"));
+	let mut wrong = Vec::new();
+	for (name, script, want) in &rows {
+		let real = if *name == "zsh" {
+			zsh.clone()
+		} else {
+			bash.clone()
+		};
+		let shells = std::iter::once(("obash", obash.to_owned()))
+			.chain(real.map(|path| ("the real shell", path.into_os_string())));
+		for (who, shell) in shells {
+			match trap_running_run(&shell, name, script) {
+				Ok(got) if got == *want => {},
+				Ok(got) => {
+					wrong
+						.push(format!("{who} as {name}: {script:?}\n  got:  {got:?}\n  want: {want:?}"));
+				},
+				Err(why) => wrong.push(format!("{who} as {name}: {script:?}\n  {why}")),
+			}
+		}
+	}
+	assert!(wrong.is_empty(), "{} of the runs differ:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// A run of a row of
+/// [`a_chld_trap_runs_again_for_children_that_end_while_it_runs`]: `script`
+/// run by `shell` as `name`, with its standard output on a pipe this test
+/// filled, so the trap's `chld` waits until the test reads; what it printed,
+/// or why the run failed. The steps, each a fact the test waits for rather
+/// than a time: `B` and `C` (`$F.b`, `$F.c`) and the first child `A`
+/// (`$F.a`) hold the FIFOs `$F.gate` and `$F.first` open; the first one goes,
+/// `A` ends, and the trap marks `$F.t` and blocks (its write, or its `read`
+/// of the FIFO `$F.go`); once the shell and all below it are blocked
+/// ([`quiet_below`]), the gate goes and `B` and `C` end (`$F.b.done`,
+/// `$F.c.done`); once all are blocked again, by then each shell has taken
+/// in their ends or left them for later, the test makes `$F.end`, gives
+/// `$F.go` its lines and reads the output to its end.
+fn trap_running_run(shell: &OsStr, name: &'static str, script: &str) -> Result<String, String> {
+	use std::{io::Read as _, os::fd::AsRawFd as _};
+	let dir = tempfile::tempdir().expect("a directory for the marks");
+	let f = dir.path().join("f");
+	let at = |ext: &str| {
+		let mut path = f.clone().into_os_string();
+		path.push(ext);
+		std::path::PathBuf::from(path)
+	};
+	// Opened for reading and writing, so that neither this open nor the
+	// children's waits for the other end, and dropping it gives them the end
+	// of the file.
+	let fifo = |ext: &str| {
+		let path = CString::new(at(ext).into_os_string().into_vec()).expect("a path with no NUL");
+		// SAFETY: a NUL-terminated path that lives across the call.
+		assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0, "make the FIFO {ext}");
+		fs::OpenOptions::new()
+			.read(true)
+			.write(true)
+			.open(at(ext))
+			.expect("open the FIFO")
+	};
+	let (first, gate, mut go) = (fifo(".first"), fifo(".gate"), fifo(".go"));
+	let (mut out, filled) = io::pipe().expect("a pipe for the output");
+	let fd = filled.as_raw_fd();
+	// SAFETY: fcntl on a descriptor this test owns.
+	let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+	// SAFETY: as above.
+	assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) }, 0);
+	let mut filler = &filled;
+	while filler.write(&[b'.'; 512]).is_ok() {}
+	// SAFETY: as above; the shell gets the pipe blocking, as a pipe is.
+	assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFL, flags) }, 0);
+	let mut started = Run::script(shell, name, script)
+		.env("F", &f)
+		.spawn_writing_to(filled);
+	let pid = libc::pid_t::try_from(started.child.id()).expect("a pid");
+	let marked = |ext: &str| fs::metadata(at(ext)).is_ok_and(|m| m.len() > 0);
+	let deadline = Instant::now() + EVENT_LIMIT;
+	let steps = || -> Result<(), String> {
+		let mut until = |what: &str, done: &dyn Fn() -> bool| {
+			while !done() {
+				if let Ok(Some(status)) = started.child.try_wait() {
+					return Err(format!("the shell ended ({status}) before {what}"));
+				}
+				if Instant::now() >= deadline {
+					return Err(format!("no {what} after {EVENT_LIMIT:?}"));
+				}
+				std::thread::sleep(Duration::from_millis(5));
+			}
+			Ok(())
+		};
+		until("children holding their FIFOs", &|| marked(".a") && marked(".b") && marked(".c"))?;
+		drop(first);
+		until("trap run", &|| marked(".t"))?;
+		quiet_below(pid);
+		drop(gate);
+		until("ends of B and C", &|| at(".b.done").exists() && at(".c.done").exists())?;
+		quiet_below(pid);
+		fs::write(at(".end"), "").expect("make $F.end");
+		go.write_all(&b"go\n".repeat(8))
+			.expect("give the trap its lines");
+		Ok(())
+	};
+	let stepped = steps();
+	if stepped.is_err() {
+		let _ = started.child.kill();
+	}
+	// Read only now: a read before the steps are done would make room in the
+	// pipe, and the trap's write would not wait.
+	let reader = std::thread::spawn(move || {
+		let mut text = Vec::new();
+		let _ = out.read_to_end(&mut text);
+		text
+	});
+	let ended = started.ended_within(EVENT_LIMIT);
+	let text = reader.join().expect("the reader");
+	let printed = String::from_utf8_lossy(&text).replace('.', "");
+	stepped?;
+	match ended {
+		Ok(o) if o.stderr.is_empty() && o.end() == Some(Exit(0)) => Ok(printed),
+		Ok(o) => Err(format!("it printed {printed:?} and ended {o:?}")),
+		Err(o) => Err(format!("still running after {EVENT_LIMIT:?}, killed: {printed:?} {o:?}")),
+	}
+}
+
+/// Wait until process `pid` and every process below it is blocked, stopped
+/// or a zombie, each of its threads: on Linux every task's state in
+/// `/proc`, where [`pty_support::wait_blocked`] reads the main thread's
+/// alone (obash's helper threads take the ends of its children), and on
+/// macOS that wait, which counts every running thread. Bounded by
+/// [`EVENT_LIMIT`]: then it fails, naming the threads still running.
+fn quiet_below(pid: libc::pid_t) {
+	#[cfg(target_os = "linux")]
+	{
+		/// The running threads (state `R` or `D`) of `pid` and of the
+		/// processes below it, into `out`.
+		fn running(pid: libc::pid_t, out: &mut Vec<String>) {
+			let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
+				return;
+			};
+			for task in tasks.flatten() {
+				if let Ok(stat) = fs::read_to_string(task.path().join("stat"))
+					&& let Some(close) = stat.rfind(')')
+					&& matches!(stat[close + 1..].split_whitespace().next(), Some("R" | "D"))
+				{
+					out.push(stat.clone());
+				}
+				for kid in fs::read_to_string(task.path().join("children"))
+					.unwrap_or_default()
+					.split_whitespace()
+					.filter_map(|kid| kid.parse().ok())
+				{
+					running(kid, out);
+				}
+			}
+		}
+		let deadline = Instant::now() + EVENT_LIMIT;
+		loop {
+			let mut out = Vec::new();
+			running(pid, &mut out);
+			if out.is_empty() {
+				return;
+			}
+			assert!(Instant::now() < deadline, "after {EVENT_LIMIT:?}, still running: {out:?}");
+			std::thread::sleep(Duration::from_millis(5));
+		}
+	}
+	#[cfg(not(target_os = "linux"))]
+	pty_support::wait_blocked(pid);
+}
+
 /// The pids a notice of `script` (two processes that write their own pids
 /// to `$F.1` and `$F.2`) names on its lines are those of the processes, as
 /// bash's are (checked live with a bash 5.3 or later, [`real_bash_golden`]):

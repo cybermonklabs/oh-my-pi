@@ -1083,6 +1083,8 @@ impl Shell {
 				};
 				super::proc::Blocked { key, at: if exact { at } else { u64::MAX } }
 			});
+			vp.held_write =
+				matches!(blocked, Some(super::proc::Blocked { key: WaitKey::Write { .. }, .. }));
 			vp.blocked = blocked;
 			for r in p.runs {
 				vp.runs.push_back(Run {

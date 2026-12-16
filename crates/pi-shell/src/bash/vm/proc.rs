@@ -46,6 +46,14 @@ pub struct Vproc {
 	/// Diagnostics waiting to be written to their fds.
 	pub out:           VecDeque<PendingWrite>,
 	pub blocked:       Option<Blocked>,
+	/// Parked on a write ([`crate::bash::event::WaitKey::Write`]) that has
+	/// not gone on yet: set as the vproc parks on one and cleared as it parks
+	/// on anything else or goes on past the op or flush that parked
+	/// (`exec`'s `park` and `unblock`), but not by a wake, which clears
+	/// `blocked` while the write still waits: zsh's `CHLD` trap that waits so
+	/// owes a run for every job that ends meanwhile ([`super::owe_chld`]).
+	/// Never serialized: a restored vproc takes it from its restored park.
+	pub held_write:    bool,
 	/// Signal traps deferred until the foreground command completes.
 	pub pending_traps: SigSet,
 	/// Stopped by a virtual `STOP` (job control).
