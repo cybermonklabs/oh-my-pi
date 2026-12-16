@@ -60,6 +60,7 @@ import type { PersistentThinking } from "./persistent-thinking";
 import type { SettingsGatedToolDelta, SkillVisibilitySnapshot, SystemPromptRebuilder } from "./session-tools";
 import type { AdvisorToolFactory } from "./session-advisors";
 import type { CostGateApi } from "./cost-gate";
+import type { ProcessSnapshotHold } from "./process-snapshots";
 import type { SessionManager } from "./session-manager";
 
 /** Maximum time the interactive shutdown path waits for memory-backend writes (Mnemopi consolidation, Hindsight's last retain). */
@@ -441,6 +442,11 @@ export interface AgentSessionConfig {
 	agentId?: string;
 	/** Whether this is a top-level or subagent session. */
 	agentKind?: "main" | "sub";
+	/**
+	 * This session's hold on the process-wide `skill://` and `rule://` lists, which its later skill lists go to; absent
+	 * for a session created with `parentTaskPrefix`.
+	 */
+	processSnapshots?: ProcessSnapshotHold;
 	/** Registry whose awaits table records this agent blocked on the user while a dialog waits for their answer. */
 	agentRegistry?: AgentRegistryApi;
 	/** Provider-facing session ID override. */

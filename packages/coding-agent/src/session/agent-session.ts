@@ -3310,7 +3310,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			modelRegistry: this.#modelRegistry,
 			extensionRunner: () => this.#extensionRunner,
 			clientBridge: () => this.#clientBridge,
-			agentKind: () => this.#agentKind,
+			processSnapshots: config.processSnapshots,
 			isDisposed: () => this.#isDisposed,
 			mcpStartupMount: toolName => this.#mcpStartupMount?.(toolName) === true,
 			isStreaming: () => this.isStreaming,
