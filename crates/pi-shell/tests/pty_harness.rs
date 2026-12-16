@@ -287,12 +287,14 @@ fn a_resize_while_the_shell_waits_for_a_child_is_seen_by_both() -> io::Result<()
 /// `pkg/sentry/kernel/thread_group.go`), so the harness reads the same fact
 /// from the `tpgid` field of the session leader's `/proc/PID/stat`. Each
 /// reading is checked on its own against the group of the job's `sleep`
-/// (its `/proc` entry's process group): the `/proc` one on every kernel,
-/// the master's where it answers, so a wrong field fails on a host whose
-/// master answers too. Measured for one pty with a foreground `sleep`: on
-/// the runner's kernel both readings are the job's group; under runsc
-/// release-20261116.0 (systrap), as root and as uid 1000, the master gives
-/// `ENOTTY` (errno 25) and `tpgid` is the job's group.
+/// (its `/proc` entry's process group): the `/proc` one on every Linux
+/// kernel (the test is Linux only; macOS's reading is the master's, which
+/// the job-control tests use there), the master's where it answers, so a
+/// wrong field fails on a host whose master answers too. Measured for one
+/// pty with a foreground `sleep`: on the runner's kernel both readings are
+/// the job's group; under runsc release-20261116.0 (systrap), as root and
+/// as uid 1000, the master gives `ENOTTY` (errno 25) and `tpgid` is the
+/// job's group.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_terminals_foreground_group_is_read_while_a_job_holds_it() -> io::Result<()> {

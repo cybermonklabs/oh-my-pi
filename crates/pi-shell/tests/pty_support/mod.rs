@@ -833,21 +833,6 @@ impl Pty {
 		Ok(())
 	}
 
-	/// Send `signal` to the terminal's foreground process group (what the
-	/// line discipline does for `^C`, `^\`, `^Z` with `ISIG`).
-	///
-	/// # Errors
-	///
-	/// When the group cannot be read or signalled.
-	pub fn signal_foreground(&self, signal: i32) -> io::Result<()> {
-		let pgid = tty::foreground(self.master.as_raw_fd())?;
-		// SAFETY: kill takes integer ids.
-		if unsafe { libc::kill(-pgid, signal) } == -1 {
-			return Err(io::Error::last_os_error());
-		}
-		Ok(())
-	}
-
 	/// The terminal's foreground process group read from the shell, the
 	/// session leader, alone ([`controlling_foreground_group`]: the `tpgid`
 	/// of its `/proc/PID/stat`); `None` where it gives none (off Linux, or
