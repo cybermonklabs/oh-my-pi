@@ -426,8 +426,7 @@ the discovered rows, so explicit user configuration remains effective.
 ### A built-in provider at another endpoint
 
 A built-in provider whose `baseUrl` points somewhere other than its vendor (a gateway, proxy or
-mirror) takes that endpoint's model list as its roster, and the endpoint's description of each
-listed model over the catalog's:
+mirror) takes that endpoint's model list as its roster:
 
 - When the endpoint's model list answers, its ids are what the provider offers, of every kind
   (chat, embedding, image, speech, judge): the endpoint's list is the authority for every kind it
@@ -442,8 +441,8 @@ listed model over the catalog's:
   needs a catalog row or a runner before it is offered.
 - An unlisted catalog model still resolves by its exact selector, so a person can still name it
   and a saved session still resumes on it; the endpoint answers the request.
-- For a listed model, each field below that the endpoint gives wins over the catalog; a field it
-  omits keeps the catalog's value:
+- For a listed model of a provider named after the table, each field below that the endpoint
+  gives wins over the catalog, and a field it omits keeps the catalog's value:
 
   | Field          | Read from                                                                                                          |
   | -------------- | ------------------------------------------------------------------------------------------------------------------ |
@@ -455,6 +454,13 @@ listed model over the catalog's:
 
   The wire protocol stays the provider's own. Anthropic and Gemini models keep the catalog's
   thinking mode and take only the endpoint's effort levels.
+
+  The providers this applies to are `alibaba-coding-plan`, `anthropic`, `cerebras`, `deepseek`,
+  `google`, `groq`, `huggingface`, `meta`, `mistral`, `moonshot`, `nvidia`, `openai`, `qianfan`,
+  `qwen-portal`, `together`, `venice`, `xai` and `xai-oauth`. Every other provider that takes its
+  roster from such an endpoint (for example `openrouter`, `kilo`, `zenmux`, `fireworks`, `ollama`,
+  `google-vertex`) reads its own list fields rather than the table, and its row replaces the
+  catalog's input types and reasoning outright, also where the endpoint omits them.
 
 - The roster is cached per endpoint and configured key, so it never answers for the vendor or
   for another endpoint. A first start with no cache and no answer offers the catalog. Once the

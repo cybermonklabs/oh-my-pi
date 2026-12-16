@@ -9,6 +9,7 @@ import { fetchGeminiCliQuotaModels } from "../discovery/gemini-cli";
 import type { ModelManagerOptions } from "../model-manager";
 import type { FetchImpl, ModelSpec } from "../types";
 import { unionAccountCatalogs } from "./account-access";
+import { DESCRIBED_ENDPOINT_ROWS } from "./advertised-reasoning";
 
 export interface GoogleModelManagerConfig {
 	apiKey?: string;
@@ -88,6 +89,7 @@ export function googleModelManagerOptions(
 	const redirected = config?.redirected;
 	return {
 		providerId: "google",
+		...(redirected && DESCRIBED_ENDPOINT_ROWS),
 		dropCachedModelIdsOnStaticMismatch: GEMINI_FLASH_CACHE_MIGRATION_MODEL_IDS,
 		...(apiKey
 			? {

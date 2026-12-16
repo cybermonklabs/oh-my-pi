@@ -64,10 +64,21 @@ export interface ModelManagerOptions<TApi extends Api = Api, TModelsDevPayload =
 	 * image support instead of OR-merging it back. Declared by providers whose
 	 * capability flags are authoritative and whose endpoints reject
 	 * unsupported content (`github-copilot`, `deepinfra`, `coralbricks`).
+	 *
+	 * `"described"`: a row's input replaces the fallback only where the row's
+	 * `endpointDescription` names it; where it does not, the fallback's image
+	 * support merges in additively. For a manager whose rows at a redirected
+	 * endpoint all record their description (`DESCRIBED_ENDPOINT_ROWS`).
 	 */
-	dynamicInputAuthoritative?: boolean;
-	/** When true, live reasoning capability replaces the fallback, including an explicit false. */
-	dynamicReasoningAuthoritative?: boolean;
+	dynamicInputAuthoritative?: DynamicFieldAuthority;
+	/**
+	 * When true, live reasoning capability replaces the fallback, including an explicit false.
+	 *
+	 * `"described"`: only a lack of reasoning the row's `endpointDescription`
+	 * states replaces the fallback; otherwise reasoning merges additively, as
+	 * with `false`.
+	 */
+	dynamicReasoningAuthoritative?: DynamicFieldAuthority;
 	/**
 	 * When true, a live per-million price replaces the fallback even when it is
 	 * an explicit `0` (a free model or a dropped cache-write charge). Without it,
@@ -744,12 +755,19 @@ function* catalogMetricsSteps<TApi extends Api>(
 }
 
 /**
+ * Whether a dynamic-row field replaces the fallback: never (`false`, merged
+ * additively), always (`true`), or where the row's endpoint described it
+ * (`"described"`).
+ */
+export type DynamicFieldAuthority = boolean | "described";
+
+/**
  * Which dynamic-row fields replace the existing row outright instead of
  * merging additively. Set per provider by `ModelManagerOptions`.
  */
 interface DynamicMergeAuthority {
-	readonly input: boolean;
-	readonly reasoning: boolean;
+	readonly input: DynamicFieldAuthority;
+	readonly reasoning: DynamicFieldAuthority;
 	readonly cost: boolean;
 	/** Static display names by id that override dynamic rows (`keepStaticNames`). */
 	readonly staticNames: ReadonlyMap<string, string> | undefined;
@@ -879,14 +897,24 @@ function mergeDynamicModel<TApi extends Api>(
 	// bundled reference's image support and the agent would go on sending
 	// images to a now text-only route.
 	const endpointChanged = existingModel.baseUrl !== dynamicModel.baseUrl;
-	const dynamicInputAuthoritative = endpointChanged || authority.input;
-	const supportsImage = dynamicInputAuthoritative
-		? dynamicModel.input.includes("image")
-		: existingModel.input.includes("image") || dynamicModel.input.includes("image");
+	const describedInput = dynamicModel.endpointDescription?.input;
+	const supportsImage =
+		authority.input === "described"
+			? describedInput !== undefined
+				? describedInput.includes("image")
+				: existingModel.input.includes("image") || dynamicModel.input.includes("image")
+			: endpointChanged || authority.input
+				? dynamicModel.input.includes("image")
+				: existingModel.input.includes("image") || dynamicModel.input.includes("image");
 	// Providers with authoritative reasoning metadata must not regain a
 	// stale bundled dial after explicitly reporting no reasoning. Others
 	// retain the additive fallback for discovery that omits capabilities.
-	const reasoning = authority.reasoning ? dynamicModel.reasoning : existingModel.reasoning || dynamicModel.reasoning;
+	const reasoning =
+		authority.reasoning === "described"
+			? dynamicModel.endpointDescription?.reasoning !== false && (existingModel.reasoning || dynamicModel.reasoning)
+			: authority.reasoning
+				? dynamicModel.reasoning
+				: existingModel.reasoning || dynamicModel.reasoning;
 	const longContextCost = dynamicModel.cost.longContext ?? existingModel.cost.longContext;
 	const timeBasedCost = dynamicModel.cost.timeBased ?? existingModel.cost.timeBased;
 	const existingHeaders = existingModel.resolveHeaders ?? existingModel.headers;

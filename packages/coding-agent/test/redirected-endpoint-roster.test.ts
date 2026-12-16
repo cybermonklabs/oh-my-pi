@@ -216,6 +216,76 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(registry.find("anthropic", "claude-opus-4-5")).toBeDefined();
 		});
 
+		test("a listed id the endpoint describes no further keeps the shared catalog's reasoning and input", async () => {
+			// The bundled catalog has no `gpt-6.3-astra`; the shared catalog does. The
+			// gateway's row names limits only: it neither claims nor denies reasoning.
+			expect(getBundledModel("openai", "gpt-6.3-astra" as never)).toBeUndefined();
+			writeRawModelsJson({ openai: { baseUrl: GATEWAY, ...credentials } });
+			const registry = newRegistry(
+				routes({
+					"https://catalog.stencil.so/models.json.zstd": {
+						openai: {
+							models: {
+								"gpt-6.3-astra": {
+									id: "gpt-6.3-astra",
+									name: "GPT-6.3 Astra",
+									reasoning: true,
+									tool_call: true,
+									modalities: { input: ["text", "image"], output: ["text"] },
+									limit: { context: 1_050_000, input: 922_000, output: 128_000 },
+									cost: { input: 8, output: 40, cache_read: 0.4 },
+								},
+							},
+						},
+					},
+					[`${GATEWAY}*`]: {
+						data: [
+							{ id: "gpt-6.3-astra", mode: "chat", context_length: 922_000, max_completion_tokens: 128_000 },
+						],
+					},
+				}),
+			);
+			await registry.refreshProvider("openai", "online");
+			const model = registry.find("openai", "gpt-6.3-astra") as Model<"openai-responses"> | undefined;
+			if (!model) throw new Error("Expected the listed gpt-6.3-astra row");
+			const context: Context = { messages: [{ role: "user", content: "hello", timestamp: 0 }] };
+			expect([
+				model.reasoning,
+				model.input,
+				model.contextWindow,
+				buildParams(model, context, { reasoning: Effort.High }, undefined).params.reasoning,
+			]).toEqual([true, ["text", "image"], 922_000, { effort: "high", summary: "auto" }]);
+		});
+
+		test("what a gateway states about an OpenRouter row still replaces the catalog's", async () => {
+			// OpenRouter's mapper reads `supported_parameters` and `architecture` itself and
+			// records no endpoint description; the gateway's word must still win over the
+			// bundled row's reasoning and image input.
+			const bundled = getBundledModel("openrouter", "amazon/nova-2-lite-v1" as never);
+			expect([bundled?.reasoning, bundled?.input]).toEqual([true, ["text", "image"]]);
+			writeRawModelsJson({ openrouter: { baseUrl: GATEWAY, ...credentials } });
+			const registry = newRegistry(
+				routes({
+					"https://catalog.stencil.so/models.json.zstd": {},
+					[`${GATEWAY}*`]: {
+						data: [
+							{
+								id: "amazon/nova-2-lite-v1",
+								name: "Nova 2 Lite",
+								context_length: 300_000,
+								supported_parameters: ["tools", "tool_choice"],
+								architecture: { input_modalities: ["text"], output_modalities: ["text"] },
+							},
+						],
+					},
+				}),
+			);
+			await registry.refreshProvider("openrouter", "online");
+			const model = registry.find("openrouter", "amazon/nova-2-lite-v1");
+			if (!model) throw new Error("Expected the listed amazon/nova-2-lite-v1 row");
+			expect([model.reasoning, model.input]).toEqual([false, ["text"]]);
+		});
+
 		describe("offers only the models its endpoint lists, of every kind", () => {
 			/** The ids of `kind` the provider offers. */
 			const offeredOfKind = (registry: ModelRegistry, providerId: string, kind: ModelKind) =>
@@ -289,6 +359,31 @@ describe("ModelRegistry runtime discovery", () => {
 				expect(offeredOfKind(registry, "openai", "embedding")).toEqual(["text-embedding-gateway-4172"]);
 				expect(offeredOfKind(registry, "openai", "image")).toEqual(["gpt-gateway-image-4172"]);
 				expect(offeredOfKind(registry, "openai", "chat")).toEqual(["gpt-5"]);
+			});
+
+			test("a listed catalog chat id that advertises a task output does not reason", async () => {
+				// The catalog's `gpt-5` reasons; a gateway row advertising image output is an image runner.
+				expect(getBundledModel("openai", "gpt-5")?.reasoning).toBe(true);
+				const imageRow = async (overrides: Record<string, unknown>) => {
+					writeRawModelsJson({ openai: { baseUrl: GATEWAY, ...credentials, ...overrides } });
+					const registry = newRegistry(
+						routes({
+							"https://catalog.stencil.so/models.json.zstd": {},
+							[`${GATEWAY}*`]: { data: [{ id: "gpt-5", architecture: { output_modalities: ["image"] } }] },
+						}),
+					);
+					await registry.refreshProvider("openai", "online");
+					const model = registry.getAvailable("image").find(row => row.provider === "openai");
+					return [model?.id, model?.reasoning];
+				};
+				expect([
+					await imageRow({}),
+					// A configured `reasoning` still outranks what the endpoint said.
+					await imageRow({ modelOverrides: { "gpt-5": { reasoning: true } } }),
+				]).toEqual([
+					["gpt-5", false],
+					["gpt-5", true],
+				]);
 			});
 
 			test("a listed Google catalog model that does not generate content stays offered", async () => {
