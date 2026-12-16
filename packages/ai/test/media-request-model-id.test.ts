@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { embedOpenAI } from "@oh-my-pi/pi-ai/embeddings/openai-embeddings";
+import { streamOllama } from "@oh-my-pi/pi-ai/providers/ollama";
 import { synthesizeOpenAiSpeech } from "@oh-my-pi/pi-ai/speech/openai-speech";
 import { transcribeOpenAI } from "@oh-my-pi/pi-ai/transcription/openai-transcriptions";
 import type { Api, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
@@ -84,5 +85,34 @@ describe("media requests send the wire model id", () => {
 		const request = { input: "hi", encodingFormat: "float" as const };
 		const send = (fetch: FetchImpl) => embedOpenAI(model as never, request, { apiKey: "k", fetch });
 		expect(await sentModel(send, vectors)).toBe(wire);
+	});
+
+	it.each([
+		{
+			name: "the id its endpoint listed",
+			requestModelId: "ollama-cloud/gpt-oss:120b",
+			wire: "ollama-cloud/gpt-oss:120b",
+		},
+		{ name: "its own id when it carries no wire id", requestModelId: undefined, wire: "gpt-oss:120b" },
+	])("Ollama chat sends $name", async ({ requestModelId, wire }) => {
+		const model = testModel("ollama-chat", "ollama-cloud", "gpt-oss:120b", {
+			baseUrl: "https://gateway.example",
+			...(requestModelId ? { requestModelId } : {}),
+		});
+		const sent: unknown[] = [];
+		const controller = new AbortController();
+		const context = { messages: [{ role: "user" as const, content: "hi", timestamp: 0 }] };
+		await streamOllama(model, context, {
+			apiKey: "k",
+			signal: controller.signal,
+			// The payload is read and the request aborted before it is sent.
+			onPayload: payload => {
+				sent.push(payload && typeof payload === "object" && "model" in payload ? payload.model : undefined);
+				controller.abort();
+				return undefined;
+			},
+			fetch: async () => Response.json({ error: "the request was not aborted" }, { status: 400 }),
+		}).result();
+		expect(sent).toEqual([wire]);
 	});
 });
