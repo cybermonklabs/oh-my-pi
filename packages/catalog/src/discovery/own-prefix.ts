@@ -83,7 +83,32 @@ export class ListingRoster<TApi extends Api> {
 		this.#rows.set(row.id, row);
 	}
 
+	/**
+	 * The rows kept, each prefixed listing's other wire ids (its routed effort variants,
+	 * an alias's target) reconciled with the listings kept: a sibling the endpoint lists
+	 * bare is sent bare. Only a sibling it does not list keeps the prefix inferred from
+	 * the row's own listing.
+	 */
 	rows(): ModelSpec<TApi>[] {
-		return Array.from(this.#rows.values());
+		return Array.from(this.#rows.values(), row => (this.#prefixed.has(row.id) ? this.#withListedSiblings(row) : row));
+	}
+
+	/** `wireId` as the endpoint lists it, when the roster kept a bare listing of it. */
+	#listedWireId(wireId: string): string {
+		const prefix = `${this.provider}/`;
+		const siblingId = wireId.startsWith(prefix) ? wireId.slice(prefix.length) : wireId;
+		return this.#rows.has(siblingId) && !this.#prefixed.has(siblingId) ? siblingId : wireId;
+	}
+
+	#withListedSiblings(row: ModelSpec<TApi>): ModelSpec<TApi> {
+		const routing = row.thinking?.effortRouting;
+		const listedRouting =
+			routing &&
+			Object.fromEntries(Object.entries(routing).map(([effort, wireId]) => [effort, this.#listedWireId(wireId)]));
+		return {
+			...row,
+			requestModelId: row.requestModelId && this.#listedWireId(row.requestModelId),
+			...(row.thinking && listedRouting && { thinking: { ...row.thinking, effortRouting: listedRouting } }),
+		};
 	}
 }

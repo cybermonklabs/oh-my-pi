@@ -660,6 +660,49 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(model?.thinking?.effortRouting?.high).toBe(`${listed}-thinking`);
 	});
 
+	test.each([
+		{
+			// The base is listed under `aimlapi/`, its thinking variant bare: a high-effort
+			// request goes to the variant as listed, not to an unlisted prefixed id.
+			sibling: "an effort variant",
+			provider: "aimlapi",
+			id: "baidu/ernie-4-5-21b-a3b",
+			listing: ["aimlapi/baidu/ernie-4-5-21b-a3b", "baidu/ernie-4-5-21b-a3b-thinking"],
+			reasoning: Effort.High,
+			wire: "baidu/ernie-4-5-21b-a3b-thinking",
+		},
+		{
+			// The pro alias is listed under `openai/`, its target bare: the alias is sent to the target as listed.
+			sibling: "an alias's target",
+			provider: "openai",
+			id: "gpt-5.6-sol-pro",
+			listing: ["openai/gpt-5.6-sol-pro", "gpt-5.6-sol"],
+			reasoning: undefined,
+			wire: "gpt-5.6-sol",
+		},
+	])(
+		"sends a prefixed listing's sibling, $sibling, as the endpoint lists it",
+		async ({ provider, id, listing, reasoning, wire }) => {
+			const credentials = { ["api" + "Key"]: "gateway-key" };
+			writeRawModelsJson({
+				[provider]: { baseUrl: "https://gateway.example/v1", ...credentials },
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+				fetch: async input => {
+					const url = new URL(String(input));
+					if (url.host === "catalog.stencil.so") return Response.json({});
+					if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+					return Response.json({ data: listing.map(listed => ({ id: listed })) });
+				},
+			});
+
+			await registry.refreshProvider(provider, "online");
+			const model = registry.find(provider, id);
+			if (!model) throw new Error(`${provider}/${id} is not offered`);
+			expect(await sentWireModel(model, reasoning)).toBe(wire);
+		},
+	);
+
 	test("keeps a provider's own-prefixed ids when its catalog names them that way", async () => {
 		// NVIDIA's catalog ids carry `nvidia/` themselves, so a redirected roster
 		// listing them is not a doubled selector and keeps the id it listed.
