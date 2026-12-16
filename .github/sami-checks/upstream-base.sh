@@ -1,6 +1,6 @@
 # shellcheck shell=bash
-# The tree's upstream base, for the rows that read a finding upstream's own (KNOWN) when the same
-# check fails at that base on the lines the fork left as they are: rustfmt.sh and builtins-lint.sh.
+# The tree's upstream base, for the rustfmt row (rustfmt.sh), which reads a place upstream's own
+# (KNOWN) when the same check fails at that base on the lines the fork left as they are.
 # Sourced; it runs nothing by itself. sc.py read_fork_diff and base_line read what fork_diff writes.
 sc_upstream=https://github.com/can1357/oh-my-pi.git
 
@@ -24,7 +24,7 @@ upstream_base() {
 }
 
 # fork_diff <tree> <base> <out> <setup log> <file>...: the fork's changes from BASE to TREE as
-# checked (its working tree: a plant and a lift are in it) in each FILE, one section a file: a
+# checked (its working tree: a plant is in it) in each FILE, one section a file: a
 # `### <file>` line (the path as given, relative to TREE), then the hunk headers of `git diff -U0`
 # of that file, with a literal pathspec (git would quote a path with other than ASCII in it). A
 # file with no hunk is one the fork left as it is. Returns non-zero, with OUT removed, when a diff
