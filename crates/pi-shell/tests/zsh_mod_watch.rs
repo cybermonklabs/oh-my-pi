@@ -202,57 +202,79 @@ fn on_this_machine(shell: &Path) -> Command {
 	cmd
 }
 
-/// The user of the first session in the machine's login database (`who`),
-/// or why there is none.
+/// The machine's login database as `who` lists it, and its file's
+/// modification time: two readings that differ saw a login or a logout.
 #[cfg(target_os = "macos")]
-fn a_session() -> Result<String, String> {
+fn database() -> Result<(String, Option<std::time::SystemTime>), String> {
 	let out = command("/usr/bin/who")
 		.output()
 		.map_err(|err| format!("`who` could not start here ({err})"))?;
-	String::from_utf8_lossy(&out.stdout)
-		.split_whitespace()
-		.next()
-		.map(str::to_owned)
-		.ok_or_else(|| "the machine's login database holds no session".to_owned())
+	let changed = std::fs::metadata("/var/run/utmpx")
+		.and_then(|m| m.modified())
+		.ok();
+	Ok((String::from_utf8_lossy(&out.stdout).into_owned(), changed))
 }
 
-/// macOS: the machine's own sessions, read by both shells at once, which
-/// the scripts of the Linux test compare where a session's user is in
-/// obash's output (an empty database would compare equal too).
+/// macOS: the machine's own sessions, which the scripts of the Linux test
+/// compare where a session's user is in obash's output (an empty database
+/// would compare equal too). obash and the real zsh read the database one
+/// after the other, between two readings of it: where a login or logout
+/// came between those, both shells may be right and differ, so the script
+/// runs again, at most three times, and the test says so if the database
+/// never held still.
 #[cfg(target_os = "macos")]
 #[test]
 fn zsh_mod_watch_log_matches_zsh() {
 	if !zsh_oracle::exists() {
 		return;
 	}
-	let user = match a_session() {
-		Ok(user) => user,
-		Err(why) => {
-			zsh_oracle::uncompared(&format!("{why}, so no `log` of a login database was compared"));
-			return;
-		},
+	let scripts = |user: &str| {
+		[
+			(
+				"zmodload zsh/watch; log; echo $?; watch=(all); log; echo $?".to_owned(),
+				format!("{user} has logged on "),
+			),
+			(
+				"zmodload zsh/watch; watch=(all); WATCHFMT='%n|%a|%l|%m|%M|%T|%t|%W|%D|%w|%D{%Y \
+				 %H:%M:%S}|%(m.remote.local)|%F{red}%f'; log"
+					.to_owned(),
+				format!("{user}|logged on|"),
+			),
+			(
+				format!(
+					"zmodload zsh/watch; watch=(notme); log; watch=({user}); log; watch=(nosuchuser); \
+					 log; print end"
+				),
+				"end".to_owned(),
+			),
+		]
 	};
-	let same = |script: &str, sees: &str| {
-		let ours = run(on_this_machine(Path::new(env!("CARGO_BIN_EXE_obash"))), script);
-		assert!(ours.0.contains(sees), "{script}: no {sees:?} in {ours:?}");
-		assert_eq!(ours, run(on_this_machine(&zsh_oracle::path()), script), "{script}");
-	};
-	same(
-		"zmodload zsh/watch; log; echo $?; watch=(all); log; echo $?",
-		&format!("{user} has logged on "),
-	);
-	same(
-		"zmodload zsh/watch; watch=(all); WATCHFMT='%n|%a|%l|%m|%M|%T|%t|%W|%D|%w|%D{%Y \
-		 %H:%M:%S}|%(m.remote.local)|%F{red}%f'; log",
-		&format!("{user}|logged on|"),
-	);
-	same(
-		&format!(
-			"zmodload zsh/watch; watch=(notme); log; watch=({user}); log; watch=(nosuchuser); log; \
-			 print end"
-		),
-		"end",
-	);
+	'script: for i in 0..3 {
+		for _ in 0..3 {
+			let before = database().unwrap_or_else(|why| panic!("{why}"));
+			let Some(user) = before.0.split_whitespace().next().map(str::to_owned) else {
+				zsh_oracle::uncompared(
+					"the machine's login database holds no session, so no `log` of a login database \
+					 was compared",
+				);
+				return;
+			};
+			let (script, sees) = &scripts(&user)[i];
+			let ours = run(on_this_machine(Path::new(env!("CARGO_BIN_EXE_obash"))), script);
+			let want = run(on_this_machine(&zsh_oracle::path()), script);
+			if database().ok().as_ref() != Some(&before) {
+				continue;
+			}
+			assert!(ours.0.contains(sees.as_str()), "{script}: no {sees:?} in {ours:?}");
+			assert_eq!(ours, want, "{script}");
+			continue 'script;
+		}
+		zsh_oracle::uncompared(
+			"the machine's login database changed during each of three runs of a script, so its \
+			 `log` was not compared",
+		);
+		return;
+	}
 }
 
 /// The fixture is glibc's utmpx layout on Linux, and macOS reads its own
