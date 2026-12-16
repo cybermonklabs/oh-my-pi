@@ -153,7 +153,7 @@ export interface SessionToolsHost {
 	clientBridge(): ClientBridge | undefined;
 	/**
 	 * The session's hold on the process-wide `skill://` list, which its later skill lists go to; absent for a session
-	 * created with `parentTaskPrefix`.
+	 * created with `bindProcessState: false`, `parentTaskPrefix` or `taskDepth`.
 	 */
 	readonly processSnapshots?: ProcessSnapshotHold;
 	isDisposed(): boolean;

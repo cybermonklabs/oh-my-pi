@@ -21,6 +21,7 @@
 - `/reload` reloads skills and custom commands in print mode; previously it did nothing there.
 - A session that fails to start before it takes its agent id, such as a resume whose saved model cannot be restored, no longer replaces the skills and rules that `skill://` and `rule://` serve for the session already running in that process.
 - When a session ends, or fails to start after it took its agent id, `skill://` and `rule://` serve the skills and rules of the session that held them before, instead of the ended session's. An older session's skill reload or prompt rebuild no longer takes them from a newer session.
+- A helper session that omp starts for the current session (a `/security` scan or `security_scan` call, the agents hub's agent generator) no longer replaces the skills and rules that `skill://` and `rule://` serve for the current session: not when it starts, and not when its prompt is rebuilt or its skills reload.
 
 ## [19.7.0] - 2026-12-15
 

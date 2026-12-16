@@ -444,7 +444,7 @@ export interface AgentSessionConfig {
 	agentKind?: "main" | "sub";
 	/**
 	 * This session's hold on the process-wide `skill://` and `rule://` lists, which its later skill lists go to; absent
-	 * for a session created with `parentTaskPrefix`.
+	 * for a session created with `bindProcessState: false`, `parentTaskPrefix` or `taskDepth`.
 	 */
 	processSnapshots?: ProcessSnapshotHold;
 	/** Registry whose awaits table records this agent blocked on the user while a dialog waits for their answer. */

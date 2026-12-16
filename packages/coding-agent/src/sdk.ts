@@ -1069,7 +1069,8 @@ export interface CreateAgentSessionOptions {
 	requireYieldTool?: boolean;
 	/**
 	 * Whether this top-level session takes over, until disposed, the process-global state that
-	 * follows one settings instance: setting effects and capability provider toggles. Helper
+	 * follows one settings instance (setting effects and capability provider toggles) and, once it
+	 * holds its agent id, the skills and rules `skill://` and `rule://` fall back to. Helper
 	 * sessions a host session spawns on its behalf (security scan, agent-spec generation) pass
 	 * `false`. Subagents (`parentTaskPrefix`/`taskDepth`) never bind. Default: true.
 	 */
@@ -5281,7 +5282,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 		// Installed only once this session holds its id, so a startup that fails or is refused before here leaves
 		// the current lists in place. Subagents inherit their parent's lists.
-		if (!options.parentTaskPrefix) {
+		if (bindsProcessState) {
 			processSnapshots = holdProcessSnapshots({
 				skills,
 				// Include TTSR rules so `rule://<name>` can resolve them too. They are
