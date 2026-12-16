@@ -14,9 +14,13 @@
 //! descriptor's flags stay untouched, since externals inherit them. A write
 //! goes through a private non-blocking description of the pipe (Linux,
 //! reopened through `/proc/self/fd`), or else to a writer thread of the
-//! descriptor's own ([`BlockingWriter`]). On Windows every write that is not
-//! to a regular file goes to such a writer thread too; Windows reads of pipes
-//! and consoles still block (anonymous pipes cannot be polled).
+//! descriptor's own ([`BlockingWriter`]). A key read of a terminal (the line
+//! editor's, `File::poll_read_key`) that readiness let through goes through
+//! a private non-blocking description of the terminal (Linux, reopened the
+//! same way): a `^C` can drop the input readiness saw.
+//! On Windows every write that is not to a regular file goes to such a writer
+//! thread too; Windows reads of pipes and consoles still block (anonymous
+//! pipes cannot be polled).
 //!
 //! Windows specifics: `test -x` holds for directories, files with a
 //! `PATHEXT` extension and files starting with `#!`; process substitution
@@ -78,9 +82,17 @@ pub struct StdFile {
 	/// write end. Externals keep the blocking description they inherited.
 	#[cfg(target_os = "linux")]
 	private_writer: Option<fs::File>,
+	/// Linux only: a terminal's own non-blocking open file description, for
+	/// its key reads ([`StdFile::poll_private_read`]). Externals keep the
+	/// blocking description they inherited.
+	#[cfg(target_os = "linux")]
+	private_reader: PrivateReader,
 	/// Test only: runs after the readiness check and before the write.
 	#[cfg(all(test, unix))]
 	before_write:   Option<TestHook>,
+	/// Test only: runs after the readiness check and before the read.
+	#[cfg(all(test, unix))]
+	before_read:    Option<TestHook>,
 	file:           fs::File,
 	kind:           FileKind,
 	/// Access mode of the open file description (`O_ACCMODE` bits of
@@ -509,6 +521,50 @@ pub(crate) mod test_probe {
 		let r = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
 		assert_eq!(r, 0, "F_SETFL: {}", std::io::Error::last_os_error());
 	}
+
+	/// Drop the input terminal `fd` holds, as the terminal does as it sends
+	/// `INT` for a `^C` (`ISIG` without `NOFLSH`): `tcflush(TCIFLUSH)`.
+	pub(crate) fn flush_input(fd: &impl AsRawFd) {
+		// SAFETY: `tcflush` on a valid descriptor.
+		let r = unsafe { libc::tcflush(fd.as_raw_fd(), libc::TCIFLUSH) };
+		assert_eq!(r, 0, "tcflush: {}", std::io::Error::last_os_error());
+	}
+
+	/// Types its keys into a pty's other side unless stopped in time: it
+	/// ends a read that waits in the kernel for a key, so the test that
+	/// started the read fails on what it read instead of hanging.
+	pub(crate) struct Watchdog {
+		stop:   Option<std::sync::mpsc::Sender<()>>,
+		thread: Option<std::thread::JoinHandle<bool>>,
+	}
+
+	impl Watchdog {
+		/// Type `keys` into `master` once `limit` has passed.
+		pub(crate) fn type_after(
+			mut master: std::fs::File,
+			keys: &'static [u8],
+			limit: std::time::Duration,
+		) -> Self {
+			use std::io::Write as _;
+
+			let (stop, stopped) = std::sync::mpsc::channel::<()>();
+			let thread = std::thread::spawn(move || {
+				let late =
+					stopped.recv_timeout(limit) == Err(std::sync::mpsc::RecvTimeoutError::Timeout);
+				if late {
+					master.write_all(keys).unwrap();
+				}
+				late
+			});
+			Self { stop: Some(stop), thread: Some(thread) }
+		}
+
+		/// Stop it: whether it had typed.
+		pub(crate) fn stop(mut self) -> bool {
+			drop(self.stop.take());
+			self.thread.take().is_some_and(|t| t.join().unwrap())
+		}
+	}
 }
 
 /// Reopen a Linux pipe through procfs, producing a distinct non-blocking open
@@ -521,6 +577,92 @@ fn private_nonblocking_writer(file: &fs::File) -> io::Result<fs::File> {
 		.write(true)
 		.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOCTTY)
 		.open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+/// Reopen a Linux terminal through procfs for reading, producing a distinct
+/// non-blocking open file description of the same terminal, as
+/// [`private_nonblocking_writer`] does for a pipe: the magic link opens the
+/// description's own dentry, so a pty of another devpts instance with the
+/// same device number is no risk. Refused for the devices whose number
+/// names no one terminal, which the kernel resolves at each open (Linux and
+/// gVisor alike): `/dev/console` (5, 1) and `/dev/tty0` (4, 0) to the
+/// console of the moment, `/dev/ptmx` (5, 2) to a new pty (a pty's master
+/// side has this device; `TIOCGPTN` does not tell, as gVisor answers it on
+/// the terminal side too, and Linux's `tty_reopen` refuses only a legacy
+/// master), and `/dev/tty` (5, 0) to the opener's controlling terminal of
+/// the moment, unless `file`'s terminal is that one (`tcgetsid` answers only
+/// for the caller's controlling terminal). gVisor gives a `/dev/tty`
+/// descriptor its terminal's device number, not (5, 0), so there the
+/// description opened again must have `file`'s device number: a `/dev/tty`
+/// that resolved to another terminal has another (on Linux it is always the
+/// same, the magic link's own dentry).
+#[cfg(target_os = "linux")]
+fn private_nonblocking_reader(file: &fs::File) -> io::Result<fs::File> {
+	use std::os::{
+		fd::AsRawFd,
+		unix::fs::{MetadataExt, OpenOptionsExt},
+	};
+
+	let fd = file.as_raw_fd();
+	let rdev = file.metadata()?.rdev();
+	let own_tty = || {
+		// SAFETY: `tcgetsid` and `getsid` take a descriptor and a pid.
+		let (session, mine) = unsafe { (libc::tcgetsid(fd), libc::getsid(0)) };
+		session != -1 && session == mine
+	};
+	let resolved = [(5, 1), (5, 2), (4, 0)].map(|(major, minor)| libc::makedev(major, minor));
+	if resolved.contains(&rdev) || (rdev == libc::makedev(5, 0) && !own_tty()) {
+		return Err(io::Error::from(io::ErrorKind::Unsupported));
+	}
+	let reader = OpenOptions::new()
+		.read(true)
+		.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOCTTY)
+		.open(format!("/proc/self/fd/{fd}"))?;
+	if reader.metadata()?.rdev() != rdev {
+		return Err(io::Error::other("the terminal opened again is another terminal"));
+	}
+	Ok(reader)
+}
+
+/// Whether terminal `fd` is hung up: revoked, or its other side closed
+/// (`POLLHUP` or `POLLERR`). Its reads end at once (end of file, `EIO`); a
+/// description opened again since would be a live one.
+#[cfg(target_os = "linux")]
+fn hung_up(fd: &fs::File) -> bool {
+	use std::os::fd::AsRawFd;
+
+	let mut p = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+	// SAFETY: one `pollfd`, valid for the call; a zero timeout.
+	let n = unsafe { libc::poll(&raw mut p, 1, 0) };
+	n == 1 && p.revents & (libc::POLLHUP | libc::POLLERR) != 0
+}
+
+/// A terminal's own description for its key reads
+/// ([`StdFile::private_reader`]).
+#[cfg(target_os = "linux")]
+#[derive(Debug, Default)]
+enum PrivateReader {
+	/// Not opened yet: opened at the first key read of the terminal that is
+	/// not hung up.
+	#[default]
+	Unopened,
+	/// Open, non-blocking ([`private_nonblocking_reader`]).
+	Open(fs::File),
+	/// Refused or failed (a device the kernel resolves at each open, another
+	/// user's terminal, no procfs link): the key reads read the shared
+	/// description, as the other reads do.
+	Failed,
+}
+
+/// One read, again on `EINTR`.
+#[cfg(target_os = "linux")]
+fn read_once(mut file: &fs::File, buf: &mut [u8]) -> io::Result<usize> {
+	loop {
+		match file.read(buf) {
+			Err(e) if e.kind() == io::ErrorKind::Interrupted => {},
+			result => return result,
+		}
+	}
 }
 
 /// One write, again on `EINTR`.
@@ -592,8 +734,12 @@ impl StdFile {
 			spare: None,
 			#[cfg(target_os = "linux")]
 			private_writer,
+			#[cfg(target_os = "linux")]
+			private_reader: PrivateReader::Unopened,
 			#[cfg(all(test, unix))]
 			before_write: None,
+			#[cfg(all(test, unix))]
+			before_read: None,
 			#[cfg(unix)]
 			access,
 			null,
@@ -630,6 +776,14 @@ impl StdFile {
 	#[cfg(all(test, target_os = "linux"))]
 	pub(crate) fn set_before_write(&mut self, hook: impl FnMut() + Send + 'static) {
 		self.before_write = Some(TestHook(Box::new(hook)));
+	}
+
+	/// Test only: run `hook` in every read that waits for readiness, after
+	/// the readiness check and before the `read(2)`: where a signal that
+	/// makes a terminal drop its input (`^C`) can come.
+	#[cfg(all(test, target_os = "linux"))]
+	pub(crate) fn set_before_read(&mut self, hook: impl FnMut() + Send + 'static) {
+		self.before_read = Some(TestHook(Box::new(hook)));
 	}
 
 	/// Whether writes go through a private non-blocking description.
@@ -776,6 +930,55 @@ impl StdFile {
 			Some(writer) => writer.poll_write(cx, buf),
 			None => Poll::Ready(Err(io::Error::other("no writer thread"))),
 		}
+	}
+
+	/// A key read of a terminal readiness let through, on its private
+	/// non-blocking description: `None` for any other read (not a terminal,
+	/// no room to read into, or a terminal not reopened). The terminal drops
+	/// its input as it sends `INT` for a `^C` (`ISIG` without `NOFLSH`), which
+	/// can come between the poll and the read: a blocking read then waits in
+	/// the kernel for the next key, and the line editor takes it into the
+	/// line the `INT` abandons. This one is `Pending` instead, so the shell
+	/// takes the `INT` at its next step. The line editor's modes (`VMIN` 1,
+	/// `VTIME` 0) make it read what a blocking read would; other reads keep
+	/// the blocking read, which honours `VMIN` and `VTIME`.
+	#[cfg(target_os = "linux")]
+	fn poll_private_read(
+		&mut self,
+		cx: &Context<'_>,
+		buf: &mut [u8],
+	) -> Option<Poll<io::Result<usize>>> {
+		if self.kind != FileKind::Tty || buf.is_empty() {
+			return None;
+		}
+		if matches!(self.private_reader, PrivateReader::Unopened) {
+			// A hung-up terminal reads end of file at once on the shared
+			// description; opened again it would be a live one, whose reads
+			// wait for keys typed after the hang-up.
+			if hung_up(&self.file) {
+				return None;
+			}
+			self.private_reader = private_nonblocking_reader(&self.file)
+				.map_or(PrivateReader::Failed, PrivateReader::Open);
+		}
+		let PrivateReader::Open(reader) = &self.private_reader else {
+			return None;
+		};
+		match read_once(reader, buf) {
+			Err(e) if e.kind() == io::ErrorKind::WouldBlock => {},
+			done => return Some(Poll::Ready(done)),
+		}
+		Some(match self.ready(cx, crate::sys::ready::READ) {
+			Poll::Pending => Poll::Pending,
+			// Hung up since: the shared description reads its end at once.
+			Poll::Ready(Ok(())) if hung_up(&self.file) => Poll::Ready(self.file.read(buf)),
+			Poll::Ready(Ok(())) => {
+				// Typed again since: read at the next poll.
+				cx.waker().wake_by_ref();
+				Poll::Pending
+			},
+			Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+		})
 	}
 
 	/// Test only: whether this file's writer thread, if it has one, writes
@@ -1007,8 +1210,16 @@ pub fn std_stream(fd: StdFd) -> Option<Box<dyn File>> {
 		.map(|h| Box::new(StdFile::new(fs::File::from(h))) as Box<dyn File>)
 }
 
-impl File for StdFile {
-	fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+impl StdFile {
+	/// [`File::poll_read`], or [`File::poll_read_key`] when `key`.
+	fn poll_read_as(
+		&mut self,
+		cx: &Context<'_>,
+		buf: &mut [u8],
+		key: bool,
+	) -> Poll<io::Result<usize>> {
+		#[cfg(not(target_os = "linux"))]
+		let _ = key;
 		if let Some(ahead) = self.ahead.get_mut() {
 			return Poll::Ready(ahead.read(&mut self.file, buf));
 		}
@@ -1017,7 +1228,17 @@ impl File for StdFile {
 			if let Err(e) = std::task::ready!(self.ready(cx, crate::sys::ready::READ)) {
 				return Poll::Ready(Err(e));
 			}
-			// Readable (or hung up): this read returns without waiting.
+			#[cfg(test)]
+			if let Some(hook) = self.before_read.as_mut() {
+				(hook.0)();
+			}
+			#[cfg(target_os = "linux")]
+			if key && let Some(read) = self.poll_private_read(cx, buf) {
+				return read;
+			}
+			// Readable (or hung up): this read returns without waiting, unless
+			// what was there went first (a terminal drops its input for a `^C`;
+			// a key read does not wait then, [`Self::poll_private_read`]).
 			return Poll::Ready(self.file.read(buf));
 		}
 		#[cfg(windows)]
@@ -1027,6 +1248,16 @@ impl File for StdFile {
 		#[cfg(not(unix))]
 		let _ = cx;
 		Poll::Ready(self.file.read(buf))
+	}
+}
+
+impl File for StdFile {
+	fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+		self.poll_read_as(cx, buf, false)
+	}
+
+	fn poll_read_key(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+		self.poll_read_as(cx, buf, true)
 	}
 
 	/// A plain write: a chunk handed to the writer thread is the write's
@@ -4047,6 +4278,435 @@ mod tests {
 						write = tty.poll_write(&mut cx, b"out\n");
 					},
 				}
+			}
+		}
+
+		/// A key read whose input the terminal drops after the poll found it:
+		/// a `^C` makes the terminal drop its input as it sends `INT` (`ISIG`
+		/// without `NOFLSH`), and it can come between the poll and the
+		/// `read(2)`. The read is `Pending`, so the shell takes the `INT` at
+		/// its next step; a read that waits in the kernel takes the next key
+		/// typed into the line the `INT` abandons. A watchdog types `w` after
+		/// 5 s to end such a wait. The terminal's own open file description
+		/// keeps its flags: externals inherit it.
+		#[cfg(target_os = "linux")]
+		#[test]
+		fn a_key_read_whose_input_is_dropped_after_the_poll_is_pending() {
+			use std::os::fd::AsRawFd;
+
+			use crate::sys::test_probe;
+
+			let (master, slave, _) = crate::sys::tty::open_pty(None).unwrap();
+			let mut master = fs::File::from(master);
+			let slave = fs::File::from(slave);
+			let term = slave.try_clone().unwrap();
+			let mut tty = StdFile::new(slave);
+			assert_eq!(tty.kind(), FileKind::Tty);
+			let mut armed = true;
+			tty.set_before_read(move || {
+				if std::mem::take(&mut armed) {
+					test_probe::flush_input(&term);
+				}
+			});
+			master.write_all(b"x\n").unwrap();
+			let deadline = Instant::now() + Duration::from_secs(10);
+			while !crate::sys::ready::now(tty.file.as_raw_fd(), crate::sys::ready::READ).unwrap() {
+				assert!(
+					Instant::now() < deadline,
+					"DEADLINE: the line typed was not there within 10 s"
+				);
+				thread::sleep(Duration::from_millis(1));
+			}
+			let flag = Arc::new(Flag::default());
+			let waker = Waker::from(Arc::clone(&flag));
+			let mut cx = Context::from_waker(&waker);
+			let mut buf = [0u8; 64];
+			let watchdog = test_probe::Watchdog::type_after(
+				master.try_clone().unwrap(),
+				b"w\n",
+				Duration::from_secs(5),
+			);
+			let read = tty.poll_read_key(&mut cx, &mut buf);
+			let typed = watchdog.stop();
+			assert!(
+				!typed && read.is_pending(),
+				"the read waited in the kernel once the terminal dropped its input: it gave {read:?}, \
+				 after the watchdog typed: {typed}"
+			);
+			// SAFETY: F_GETFL only reads the flags of this live descriptor.
+			let flags = unsafe { libc::fcntl(tty.file.as_raw_fd(), libc::F_GETFL) };
+			assert_eq!(flags & libc::O_NONBLOCK, 0, "the terminal's own description stays blocking");
+			master.write_all(b"y\n").unwrap();
+			flag.wait("terminal reader woken by the next line");
+			let Poll::Ready(Ok(n)) = tty.poll_read_key(&mut cx, &mut buf) else {
+				panic!("the next line is there");
+			};
+			assert_eq!(&buf[..n], b"y\n");
+		}
+
+		/// A pty's master side is a terminal too, whose device is `/dev/ptmx`:
+		/// opening it again makes a new pty. A key read of it must take what
+		/// its terminal side wrote, on the master the shell holds.
+		#[cfg(target_os = "linux")]
+		#[test]
+		fn a_pty_masters_key_read_takes_what_its_terminal_side_wrote() {
+			let (master, slave, _) = crate::sys::tty::open_pty(None).unwrap();
+			let mut slave = fs::File::from(slave);
+			let mut master = StdFile::new(fs::File::from(master));
+			assert_eq!(master.kind(), FileKind::Tty);
+			slave.write_all(b"out\n").unwrap();
+			let flag = Arc::new(Flag::default());
+			let waker = Waker::from(Arc::clone(&flag));
+			let mut cx = Context::from_waker(&waker);
+			let mut buf = [0u8; 64];
+			let n = read_ready(&mut cx, &flag, |cx| master.poll_read_key(cx, &mut buf))
+				.expect("the master never read what its terminal side wrote within 10 s");
+			assert_eq!(&buf[..n.unwrap()], b"out\r\n");
+		}
+
+		/// A terminal read other than a key read returns what a blocking
+		/// read of the terminal returns, in each of its modes. With `VMIN` 4
+		/// and an inter-byte `VTIME` of 2 s, `A` typed and `BCD` 500 ms after
+		/// the read starts, Linux's blocking read waits and returns `ABCD`
+		/// (a non-blocking read returns `A`; gVisor's blocking read returns
+		/// `A` too, as it keeps no `VMIN`). The same typing on a second pty,
+		/// read with a plain blocking `read(2)`, says what to expect. The
+		/// typist starts its 500 ms as each read starts: just before the
+		/// plain read, and from [`StdFile::set_before_read`] for this one.
+		#[cfg(target_os = "linux")]
+		#[test]
+		fn a_terminal_read_returns_what_a_blocking_read_returns() {
+			use std::os::fd::AsRawFd;
+
+			use crate::bash::TermFlag;
+
+			// A pty in the modes above with `A` typed, its terminal side, the
+			// sender that starts the typist, and the typist, which types `BCD`
+			// 500 ms after it is started.
+			let typed = || {
+				let (master, slave, _) = crate::sys::tty::open_pty(None).unwrap();
+				let mut master = fs::File::from(master);
+				let slave = fs::File::from(slave);
+				let mut modes = crate::sys::tty::attrs(slave.as_raw_fd()).unwrap();
+				modes.set(TermFlag::Icanon, false);
+				modes.set(TermFlag::Echo, false);
+				modes.min = 4;
+				modes.time = 20;
+				crate::sys::tty::set_attrs(slave.as_raw_fd(), &modes, crate::bash::SetWhen::Now)
+					.unwrap();
+				master.write_all(b"A").unwrap();
+				let deadline = Instant::now() + Duration::from_secs(10);
+				while !crate::sys::ready::now(slave.as_raw_fd(), crate::sys::ready::READ).unwrap() {
+					assert!(Instant::now() < deadline, "DEADLINE: `A` was not there within 10 s");
+					thread::sleep(Duration::from_millis(1));
+				}
+				let (start, started) = std::sync::mpsc::channel::<()>();
+				let typist = thread::spawn(move || {
+					started.recv().unwrap();
+					thread::sleep(Duration::from_millis(500));
+					master.write_all(b"BCD").unwrap();
+					master
+				});
+				(slave, start, typist)
+			};
+			let (mut plain, start, typist) = typed();
+			let mut buf = [0u8; 64];
+			start.send(()).unwrap();
+			let n = plain.read(&mut buf).unwrap();
+			let want = buf[..n].to_vec();
+			drop(typist.join().unwrap());
+			let (slave, start, typist) = typed();
+			let mut tty = StdFile::new(slave);
+			tty.set_before_read(move || {
+				let _ = start.send(());
+			});
+			let flag = Arc::new(Flag::default());
+			let waker = Waker::from(Arc::clone(&flag));
+			let mut cx = Context::from_waker(&waker);
+			let n = read_ready(&mut cx, &flag, |cx| tty.poll_read(cx, &mut buf))
+				.expect("the read never returned within 10 s");
+			drop(typist.join().unwrap());
+			assert_eq!(
+				String::from_utf8_lossy(&buf[..n.unwrap()]),
+				String::from_utf8_lossy(&want),
+				"the terminal read and a blocking read differ"
+			);
+		}
+
+		/// A descriptor opened as `/dev/tty` names its opener's controlling
+		/// terminal at that open; opening its procfs link again resolves
+		/// `/dev/tty` anew, to the reader's controlling terminal now. A key
+		/// read of it reads the terminal it polled. Two sessions, each a run
+		/// of this test binary ([`in_session`]): the first has pty A as its
+		/// controlling terminal and opens `/dev/tty`; the second inherits that
+		/// descriptor and has pty B. A line is typed on each.
+		#[cfg(target_os = "linux")]
+		#[test]
+		fn a_key_read_of_dev_tty_reads_the_terminal_it_polled() {
+			use std::os::fd::{AsRawFd, FromRawFd};
+
+			const ROLE: &str = "PI_SHELL_TEST_DEV_TTY_ROLE";
+			const NAME: &str =
+				concat!(module_path!(), "::a_key_read_of_dev_tty_reads_the_terminal_it_polled");
+			let var = |name: &str| std::env::var(name).unwrap();
+			match std::env::var(ROLE).as_deref() {
+				Ok("first") => {
+					let _a = make_controlling(&var("PTY_A"));
+					let tty = fs::OpenOptions::new().read(true).open("/dev/tty").unwrap();
+					// SAFETY: F_SETFD on a live descriptor: inherited by the second.
+					assert_eq!(unsafe { libc::fcntl(tty.as_raw_fd(), libc::F_SETFD, 0) }, 0);
+					in_session(NAME, &[
+						(ROLE, "second".to_owned()),
+						("PTY_B", var("PTY_B")),
+						("DEV_TTY_FD", tty.as_raw_fd().to_string()),
+					]);
+				},
+				Ok("second") => {
+					let _b = make_controlling(&var("PTY_B"));
+					let fd: libc::c_int = var("DEV_TTY_FD").parse().unwrap();
+					// SAFETY: the first session left this descriptor open for us.
+					let mut tty = StdFile::new(unsafe { fs::File::from_raw_fd(fd) });
+					assert_eq!(tty.kind(), FileKind::Tty);
+					let flag = Arc::new(Flag::default());
+					let waker = Waker::from(Arc::clone(&flag));
+					let mut cx = Context::from_waker(&waker);
+					let mut buf = [0u8; 64];
+					let n = read_ready(&mut cx, &flag, |cx| tty.poll_read_key(cx, &mut buf))
+						.expect("the key read never returned within 10 s");
+					assert_eq!(&buf[..n.unwrap()], b"A\n", "the key read read another terminal");
+				},
+				_ => {
+					let (master_a, slave_a, name_a) = crate::sys::tty::open_pty(None).unwrap();
+					let (master_b, slave_b, name_b) = crate::sys::tty::open_pty(None).unwrap();
+					let (mut master_a, mut master_b) =
+						(fs::File::from(master_a), fs::File::from(master_b));
+					master_a.write_all(b"A\n").unwrap();
+					master_b.write_all(b"B\n").unwrap();
+					in_session(NAME, &[
+						(ROLE, "first".to_owned()),
+						("PTY_A", name_a.to_string()),
+						("PTY_B", name_b.to_string()),
+					]);
+					drop((master_a, master_b, slave_a, slave_b));
+				},
+			}
+		}
+
+		/// A key read of `/dev/tty` that is the reader's own controlling
+		/// terminal (the shell's terminal where neither standard input nor
+		/// standard output is one, `sys::tty::open_controlling`): a `^C` between
+		/// the poll and the read drops the key, and the key read is `Pending`,
+		/// not a wait in the kernel (a watchdog types `w` after 5 s to end
+		/// such a wait). In a session of its own ([`in_session`]) whose
+		/// controlling terminal is the pty.
+		#[cfg(target_os = "linux")]
+		#[test]
+		fn a_key_read_of_its_own_dev_tty_whose_input_is_dropped_is_pending() {
+			use std::os::fd::{AsRawFd, FromRawFd};
+
+			use crate::sys::test_probe;
+
+			const ROLE: &str = "PI_SHELL_TEST_OWN_DEV_TTY";
+			const NAME: &str = concat!(
+				module_path!(),
+				"::a_key_read_of_its_own_dev_tty_whose_input_is_dropped_is_pending"
+			);
+			let var = |name: &str| std::env::var(name).unwrap();
+			if std::env::var_os(ROLE).is_none() {
+				let (master, slave, name) = crate::sys::tty::open_pty(None).unwrap();
+				let master = fs::File::from(master);
+				// SAFETY: F_SETFD on a live descriptor: inherited by the session.
+				assert_eq!(unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFD, 0) }, 0);
+				in_session(NAME, &[
+					(ROLE, "1".to_owned()),
+					("PTY", name.to_string()),
+					("PTY_MASTER_FD", master.as_raw_fd().to_string()),
+				]);
+				drop((master, slave));
+				return;
+			}
+			let term = make_controlling(&var("PTY"));
+			let fd: libc::c_int = var("PTY_MASTER_FD").parse().unwrap();
+			// SAFETY: the parent left the master open for this session.
+			let mut master = unsafe { fs::File::from_raw_fd(fd) };
+			let mut tty = StdFile::new(fs::OpenOptions::new().read(true).open("/dev/tty").unwrap());
+			assert_eq!(tty.kind(), FileKind::Tty);
+			let mut armed = true;
+			tty.set_before_read(move || {
+				if std::mem::take(&mut armed) {
+					test_probe::flush_input(&term);
+				}
+			});
+			master.write_all(b"x\n").unwrap();
+			let deadline = Instant::now() + Duration::from_secs(10);
+			while !crate::sys::ready::now(tty.file.as_raw_fd(), crate::sys::ready::READ).unwrap() {
+				assert!(
+					Instant::now() < deadline,
+					"DEADLINE: the line typed was not there within 10 s"
+				);
+				thread::sleep(Duration::from_millis(1));
+			}
+			let flag = Arc::new(Flag::default());
+			let waker = Waker::from(Arc::clone(&flag));
+			let mut cx = Context::from_waker(&waker);
+			let mut buf = [0u8; 64];
+			let watchdog = test_probe::Watchdog::type_after(
+				master.try_clone().unwrap(),
+				b"w\n",
+				Duration::from_secs(5),
+			);
+			let read = tty.poll_read_key(&mut cx, &mut buf);
+			let typed = watchdog.stop();
+			assert!(
+				!typed && read.is_pending(),
+				"the key read of /dev/tty waited in the kernel once the terminal dropped its input: \
+				 it gave {read:?}, after the watchdog typed: {typed}"
+			);
+		}
+
+		/// A key read of a terminal hung up before its first key reads what a
+		/// read of its own description reads, which a non-blocking `read(2)`
+		/// of it says (it takes no byte: a hung-up description has none to
+		/// give). A revoked description polls ready forever, and opening it
+		/// again makes a live description, whose read would wait, and take
+		/// keys typed after the revocation. Revoked with `TIOCVHANGUP` where
+		/// the user may (`CAP_SYS_ADMIN` on Linux), with `stolen` typed after:
+		/// the read is end of file. Else hung up by the close of its other
+		/// side: end of file on Linux, while gVisor (no `TIOCVHANGUP`) reports
+		/// no hang-up and nothing to read, so the key read is `Pending`.
+		#[cfg(target_os = "linux")]
+		#[test]
+		fn a_key_read_of_a_hung_up_terminal_reads_what_its_description_reads() {
+			use std::os::fd::AsRawFd;
+
+			let (master, slave, _) = crate::sys::tty::open_pty(None).unwrap();
+			let master = fs::File::from(master);
+			let mut tty = StdFile::new(fs::File::from(slave));
+			assert_eq!(tty.kind(), FileKind::Tty);
+			// The description itself, for its own reads.
+			let probe = tty.file.try_clone().unwrap();
+			let fd = probe.as_raw_fd();
+			// SAFETY: `TIOCVHANGUP` takes no argument.
+			let revoked = unsafe { libc::ioctl(fd, libc::TIOCVHANGUP, 0) } == 0;
+			let master = if revoked {
+				Some(master)
+			} else {
+				drop(master);
+				None
+			};
+			// What the description's own read gives: `Ok(n)` or the errno.
+			let kernel = || -> Result<usize, i32> {
+				// SAFETY: F_GETFL and F_SETFL on this live descriptor.
+				let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+				assert_ne!(flags, -1);
+				// SAFETY: as above.
+				assert_ne!(unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) }, -1);
+				let mut byte = [0u8; 1];
+				let read = (&probe).read(&mut byte);
+				// SAFETY: as above.
+				assert_ne!(unsafe { libc::fcntl(fd, libc::F_SETFL, flags) }, -1);
+				read.map_err(|e| e.raw_os_error().unwrap())
+			};
+			let flag = Arc::new(Flag::default());
+			let waker = Waker::from(Arc::clone(&flag));
+			let mut cx = Context::from_waker(&waker);
+			let mut buf = [0u8; 64];
+			let mut matches = |what: &str| {
+				let want = kernel();
+				assert!(
+					matches!(want, Ok(0) | Err(libc::EIO | libc::EAGAIN)),
+					"{what}: the description's own read gave {want:?}"
+				);
+				for _ in 0..20 {
+					match (tty.poll_read_key(&mut cx, &mut buf), want) {
+						(Poll::Pending, _) => {
+							flag.wait_for(Duration::from_millis(10));
+						},
+						(Poll::Ready(Ok(0)), Ok(0)) => return,
+						(Poll::Ready(Err(e)), Err(errno))
+							if errno != libc::EAGAIN && e.raw_os_error() == Some(errno) =>
+						{
+							return;
+						},
+						(got, _) => panic!("{what}: the key read gave {got:?}, its description {want:?}"),
+					}
+				}
+				assert_eq!(want, Err(libc::EAGAIN), "{what}: the key read stayed Pending for 20 polls");
+			};
+			matches("hung up, nothing typed");
+			if let Some(mut master) = master {
+				master.write_all(b"stolen\n").unwrap();
+				thread::sleep(Duration::from_millis(50));
+				matches("revoked, `stolen` typed after");
+			}
+		}
+
+		/// Run test `name` (a `module_path!()` path) of this binary again, in a
+		/// session of its own (`setsid`), with `envs`; assert it passed.
+		#[cfg(target_os = "linux")]
+		fn in_session(name: &str, envs: &[(&str, String)]) {
+			use std::os::unix::process::CommandExt;
+
+			let name = name.split_once("::").map_or(name, |(_, rest)| rest);
+			let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+			cmd.args([name, "--exact", "--nocapture", "--test-threads=1"]);
+			for (k, v) in envs {
+				cmd.env(k, v);
+			}
+			// SAFETY: `setsid` is async-signal-safe and touches no memory.
+			unsafe {
+				cmd.pre_exec(|| {
+					if libc::setsid() == -1 {
+						return Err(io::Error::last_os_error());
+					}
+					Ok(())
+				});
+			}
+			let out = cmd.output().unwrap();
+			let stdout = String::from_utf8_lossy(&out.stdout);
+			assert!(
+				out.status.success() && stdout.contains("1 passed"),
+				"the run of {name} in a session of its own failed ({}):\n{stdout}\n{}",
+				out.status,
+				String::from_utf8_lossy(&out.stderr)
+			);
+		}
+
+		/// Make the terminal at `path` this session's controlling terminal:
+		/// the terminal, opened.
+		#[cfg(target_os = "linux")]
+		fn make_controlling(path: &str) -> fs::File {
+			use std::os::fd::AsRawFd;
+
+			let term = fs::OpenOptions::new()
+				.read(true)
+				.write(true)
+				.custom_flags(libc::O_NOCTTY)
+				.open(path)
+				.unwrap();
+			// SAFETY: `TIOCSCTTY` takes an int argument, 0 here.
+			let r = unsafe { libc::ioctl(term.as_raw_fd(), libc::TIOCSCTTY, 0) };
+			assert_eq!(r, 0, "TIOCSCTTY {path}: {}", io::Error::last_os_error());
+			term
+		}
+
+		/// Poll `read` until it is `Ready`, waiting on `flag` between polls;
+		/// `None` after 10 s.
+		#[cfg(target_os = "linux")]
+		fn read_ready(
+			cx: &mut Context<'_>,
+			flag: &Flag,
+			mut read: impl FnMut(&mut Context<'_>) -> Poll<io::Result<usize>>,
+		) -> Option<io::Result<usize>> {
+			let deadline = Instant::now() + Duration::from_secs(10);
+			loop {
+				if let Poll::Ready(r) = read(cx) {
+					return Some(r);
+				}
+				if Instant::now() >= deadline {
+					return None;
+				}
+				flag.wait_for(Duration::from_millis(100));
 			}
 		}
 

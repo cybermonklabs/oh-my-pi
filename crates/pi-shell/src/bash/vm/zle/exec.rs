@@ -2120,4 +2120,41 @@ mod tests {
 		assert_eq!(rig.step_key(base), Some(self_insert()));
 		assert_eq!(rig.held(), 0);
 	}
+
+	/// A `^C` that comes after the key read found a key ready and before it
+	/// took it: the terminal drops the key as it sends `INT`. The read does
+	/// not wait in the kernel for the next key (a watchdog types `w` after
+	/// 5 s to end such a wait); the editor parks, and the key typed after
+	/// the `INT` waits for the next editor.
+	#[test]
+	fn an_int_that_drops_the_key_found_ready_parks_the_key_read() {
+		let mut rig = Rig::new(|file, ctl, root, term| {
+			let term = term.try_clone().unwrap();
+			let mut armed = true;
+			file.set_before_read(move || {
+				if std::mem::take(&mut armed) {
+					test_probe::flush_input(&term);
+					ctl.signal(SigTarget::Group(root), Signal::Int);
+				}
+			});
+		});
+		rig.type_keys(b"x");
+		let base = rig.push_key(KeyMode::Cmd);
+		let watchdog = test_probe::Watchdog::type_after(
+			rig.master.try_clone().unwrap(),
+			b"w",
+			Duration::from_secs(5),
+		);
+		let got = rig.step_key(base);
+		let typed = watchdog.stop();
+		assert!(
+			!typed && got.is_none(),
+			"the key read waited in the kernel once the terminal dropped the key: it gave {got:?}, \
+			 after the watchdog typed: {typed}"
+		);
+		assert_eq!(rig.held(), 0);
+		rig.type_keys(b"y");
+		assert_eq!(rig.step_key(base), None, "a key typed after the INT was read");
+		assert_eq!(rig.held(), 1, "the key typed after the INT waits for the next editor");
+	}
 }
