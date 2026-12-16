@@ -86,7 +86,8 @@ class WorkerJobFeed {
 		const { process, widgetInputs } = this.#inputs;
 		if (!widgetInputs) return { pids: process ? [...process.pids()] : undefined };
 		const sources: JobFeedSource[] = [];
-		for (const source of widgetInputs.sources()) {
+		const offered = widgetInputs.sources();
+		for (const source of offered) {
 			const known = this.#offsets.get(source.id);
 			const reset = known !== undefined && known.source !== source;
 			const from = known && !reset ? known.end : 0;
@@ -101,7 +102,23 @@ class WorkerJobFeed {
 				...(reset ? { reset: true } : {}),
 			});
 		}
-		return { pids: process ? [...process.pids()] : undefined, brief: widgetInputs.brief(), sources };
+		// A source no longer offered never comes back (a child job the root evicted): forget it here, where
+		// its entry holds the source and all of its text, and tell main to drop its copy.
+		let gone: string[] | undefined;
+		if (this.#offsets.size > offered.length) {
+			const ids = new Set(offered.map(source => source.id));
+			for (const id of this.#offsets.keys()) {
+				if (ids.has(id)) continue;
+				this.#offsets.delete(id);
+				(gone ??= []).push(id);
+			}
+		}
+		return {
+			pids: process ? [...process.pids()] : undefined,
+			brief: widgetInputs.brief(),
+			sources,
+			...(gone ? { gone } : {}),
+		};
 	}
 }
 

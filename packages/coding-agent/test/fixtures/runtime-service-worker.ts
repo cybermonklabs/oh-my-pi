@@ -27,6 +27,8 @@ const port = parentPort;
 if (!port) throw new Error("fixture must run in a worker");
 
 interface Body {
+	/** The sources the job's widget inputs offer now; `dropSources` empties it, as an evicted child job does. */
+	offered?: TextTap[];
 	finish: PromiseWithResolvers<string | AsyncJobRunResult>;
 	signal?: AbortSignal;
 	report?: (text: string, assignment?: string) => Promise<void>;
@@ -68,6 +70,7 @@ function registerBody(jobs: AsyncJobManagerApi, ownerId: string, withInputs: boo
 	const entry: Body = { finish: Promise.withResolvers() };
 	const tap = withInputs ? new TextTap("out", "fixture output") : undefined;
 	entry.tap = tap;
+	entry.offered = tap ? [tap] : [];
 	const id = jobs.register(
 		"bash",
 		"fixture job",
@@ -90,7 +93,7 @@ function registerBody(jobs: AsyncJobManagerApi, ownerId: string, withInputs: boo
 				? {
 						process: { command: "fixture --run", cwd: "/fixture", pids: () => [4242] },
 						widgetInputs: {
-							sources: () => [tap],
+							sources: () => entry.offered ?? [],
 							brief: () => ({ kind: "bash" as const, command: "fixture --run" }),
 						},
 					}
@@ -115,6 +118,9 @@ const probe: RuntimeProbe = async (op, ...args) => {
 			return true;
 		case "append":
 			body(args[0]).tap?.append(String(args[1]));
+			return true;
+		case "dropSources":
+			body(args[0]).offered = [];
 			return true;
 		case "abortState": {
 			const signal = body(args[0]).signal;

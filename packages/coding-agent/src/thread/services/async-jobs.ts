@@ -104,6 +104,7 @@ class JobFeedMirror implements JobWidgetInputs {
 	apply(delta: JobFeedDelta, final = false): void {
 		if (delta.pids) this.pids = delta.pids;
 		if (delta.brief) this.#brief = delta.brief;
+		for (const id of delta.gone ?? []) this.#sources.delete(id);
 		for (const source of delta.sources ?? []) {
 			let mirror = this.#sources.get(source.id);
 			if (!mirror || source.reset) {

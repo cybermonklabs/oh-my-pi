@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed a background job's live widget keeping the output of every job it ever read: a long `task` job's widget kept each finished child job's output (up to 256 Ki characters per job) after the job list dropped it, also for a subagent on a worker thread, and any line, key or capture a widget kept kept the whole text it was read with
+
 ## [18.18.6] - 2026-11-09
 
 ### Added

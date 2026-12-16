@@ -1,3 +1,4 @@
+import { heapStats } from "bun:jsc";
 import { describe, expect, it } from "bun:test";
 import type { JobWidgetBlock, JobWidgetView } from "@oh-my-pi/pi-tui/tools/job-widget";
 import {
@@ -8,6 +9,7 @@ import {
 	type JobWidgetViewContext,
 	validateJobWidgetSpec,
 } from "../../src/job-widgets";
+import { RATE_WINDOW_MS } from "../../src/job-widgets/runtime";
 
 /** A source whose retained text and dropped prefix the test controls. */
 class ScriptedSource implements JobTextSource {
@@ -437,6 +439,106 @@ describe("job widget derivation", () => {
 			["build", "neutral"],
 			["skip", "muted"],
 		]);
+	});
+
+	// A task job offers the sources of the jobs its subagent started only while those jobs exist; once the
+	// job manager evicts one, its source never comes back. A long task would otherwise keep the retained text
+	// of every job it ever started, through the source's reader or through any string cut from it that the
+	// runtime keeps: sample lines, a series' latest line and capture, a key.
+	it("lets go of a source the job no longer offers and keeps only copies of what it read from it", async () => {
+		const collect = async (): Promise<void> => {
+			Bun.gc(true);
+			const next = Promise.withResolvers<void>();
+			setImmediate(next.resolve);
+			await next.promise;
+		};
+		const spec = validSpec({
+			title: "children",
+			rules: [
+				{
+					from: "bg_*",
+					match: String.raw`^child (?P<child>\d+) line (?P<n>\d+) (?P<tail>y+)$`,
+					key: "child",
+					text: "tail",
+				},
+			],
+			blocks: [{ kind: "grid", field: "tail", label: "children", tones: { y: "success" } }],
+		});
+		const runtime = new JobWidgetRuntime(spec, START, () => START);
+		const out = new ScriptedSource("out");
+		out.append("task line\n");
+		runtime.ingest([out], false);
+		await collect();
+		const heapBefore = heapStats().heapSize;
+		// WeakRefs only: no strong reference to a child source outlives this function. 100 sources of 1,000
+		// lines hold about 14 MB of text.
+		const children = ((): WeakRef<object>[] => {
+			const sources = Array.from({ length: 100 }, (_, i) => {
+				const source = new ScriptedSource(`bg_${i}:out`);
+				source.append(Array.from({ length: 1000 }, (_, n) => `child ${i} line ${n} ${"y".repeat(120)}\n`).join(""));
+				return source;
+			});
+			runtime.ingest([out, ...sources], false);
+			return sources.map(source => new WeakRef(source));
+		})();
+		runtime.ingest([out], false);
+		// JSC scans the stack conservatively, so a stale pointer can keep any one source alive through every
+		// collection. A runtime that kept its readers keeps all of them, so count the survivors.
+		let alive = children.length;
+		for (let pass = 0; pass < 10 && alive > 2; pass++) {
+			await collect();
+			alive = children.filter(ref => ref.deref() !== undefined).length;
+		}
+		await collect();
+		expect(alive).toBeLessThanOrEqual(2);
+		// What stays is a key and a series (latest line and capture) per child, a few KB in all. Any of them
+		// still a view of the text it was cut from would keep that child's whole 140 KB.
+		expect(heapStats().heapSize - heapBefore).toBeLessThan(3 * 1024 * 1024);
+		expect(runtime.totalLines).toBe(1 + 100 * 1000);
+		// The spec read the children: one key per child, so a key cut from a child's text would keep it too.
+		expect(runtime.lastMatchAt).toBe(START);
+	});
+
+	it("counts a gone source's recent lines in lines/s and keeps its last line as the stage", () => {
+		let now = START;
+		const runtime = new JobWidgetRuntime(undefined, START, () => now);
+		const view = () => runtime.view({ label: "bench job", lineStage: true, authoring: false });
+		const rate = () => block(view(), "stat").items.find(item => item.label === "lines/s")?.text;
+		const out = new ScriptedSource("out");
+		const pipe = new ScriptedSource("pipe:1");
+		out.append("own line\n");
+		pipe.append("pipe line\n");
+		runtime.ingest([out, pipe], false);
+		expect(rate()).toBe("2");
+		expect(view().stage).toBe("pipe line");
+
+		// The pipe is gone 250 ms later with no new output: its line still counts in the window, and a pipe's
+		// line still wins the stage, until it ages out.
+		now += 250;
+		runtime.ingest([out], false);
+		expect(rate()).toBe("2");
+		expect(view().stage).toBe("pipe line");
+		now += RATE_WINDOW_MS;
+		runtime.ingest([out], false);
+		expect(rate()).toBe("0");
+		expect(runtime.totalLines).toBe(2);
+	});
+
+	// Every source one refresh reads shares its time, so ties are the rule: the later-made source wins,
+	// whether or not the other one is still offered.
+	it("keeps the stage among equally recent pipes when either one is gone", () => {
+		for (const keep of ["pipe:1", "pipe:2"]) {
+			const runtime = new JobWidgetRuntime(undefined, START, () => START);
+			const stage = () => runtime.view({ label: "bench job", lineStage: true, authoring: false }).stage;
+			const first = new ScriptedSource("pipe:1");
+			const second = new ScriptedSource("pipe:2");
+			first.append("first pipe line\n");
+			second.append("second pipe line\n");
+			runtime.ingest([first, second], false);
+			expect(stage()).toBe("second pipe line");
+			runtime.ingest([keep === "pipe:1" ? first : second], false);
+			expect(stage()).toBe("second pipe line");
+		}
 	});
 });
 

@@ -241,6 +241,29 @@ describe("runtime thread services: async jobs", () => {
 		expect(job.process?.pids()).toEqual([]);
 	});
 
+	it("drops a mirrored source once the worker's job no longer offers it", async () => {
+		const manager = newManager();
+		const probe = await startWorker();
+		const id = await jobId(probe, manager, "Worker", true);
+		const job = manager.getJob(id);
+		const inputs = job?.widgetInputs;
+		if (!job || !inputs) throw new Error("worker job has no mirrored widget inputs");
+		await probe("append", id, "child output\n");
+		inputs.sources();
+		await probe("noop");
+		expect(inputs.sources().map(source => source.id)).toEqual(["out"]);
+
+		// The worker's job stops offering the source, as a task job does once the root evicts a child job;
+		// main must drop its copy of the text so the widget lets go of it too.
+		await probe("dropSources", id);
+		inputs.sources();
+		await probe("noop");
+		expect(inputs.sources()).toEqual([]);
+
+		await probe("finish", id, "done");
+		await job.promise;
+	});
+
 	it("dead-letters a dead worker's owned deliveries instead of calling its closed sink", async () => {
 		const manager = newManager();
 		const probe = await startWorker();
