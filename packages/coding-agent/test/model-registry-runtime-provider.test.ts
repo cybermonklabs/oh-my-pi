@@ -1187,6 +1187,62 @@ describe("ModelRegistry runtime provider registration", () => {
 		expect(ids()).toHaveLength(2);
 	});
 
+	test("an oauth.modifyModels hook keeps the configured limits and input of the rows it hands back", async () => {
+		fs.writeFileSync(
+			modelsJsonPath,
+			JSON.stringify({
+				providers: {
+					anthropic: {
+						modelOverrides: { "claude-haiku-5-5": { contextWindow: 50_000, maxTokens: 500, input: ["text"] } },
+					},
+				},
+			}),
+		);
+		await authStorage.credentials.set("anthropic", {
+			type: "oauth",
+			access: "access-token",
+			refresh: "refresh-token",
+			expires: Date.now() + 60_000,
+		});
+		registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: offlineFetch });
+		// The catalog pins Haiku 5.5 at 1,000,000/128,000 with images; the extension declares 90,000/900 with images.
+		registry.registerProvider(
+			"anthropic",
+			{
+				api: "anthropic-messages",
+				baseUrl: "https://example.invalid/",
+				models: [
+					{
+						...baseModel,
+						id: "claude-haiku-5-5",
+						name: "Claude Haiku 5.5",
+						input: ["text", "image"],
+						contextWindow: 90_000,
+						maxTokens: 900,
+					},
+				],
+				oauth: {
+					name: "Handing-back OAuth",
+					login: async () => ({ access: "a", refresh: "r", expires: Date.now() + 60_000 }),
+					refreshToken: async credentials => credentials,
+					getApiKey: credentials => credentials.access,
+					modifyModels: models => models,
+				},
+			},
+			"ext://oauth",
+		);
+		const limits = () => {
+			const model = registry.find("anthropic", "claude-haiku-5-5");
+			return [model?.contextWindow, model?.maxTokens, model?.input];
+		};
+		const registered = limits();
+		await registry.refresh("offline");
+		expect([registered, limits()]).toEqual([
+			[50_000, 500, ["text"]],
+			[50_000, 500, ["text"]],
+		]);
+	});
+
 	test("a non-idempotent modifyModels does not compound when another provider registers", async () => {
 		// The SDK and CLI loaders drain pending registrations one at a time, so an
 		// earlier provider's projection is still in #models when the next arrives.

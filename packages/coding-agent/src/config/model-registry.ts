@@ -1541,11 +1541,11 @@ export class ModelRegistry {
 					// override `toModelSpec` would drop while reading the absent
 					// `compatConfig`; built rows keep resolving from that field
 					// instead of feeding the resolved view back in as an override.
-					return buildModel(
-						withHeaders.identity === undefined
-							? (withHeaders as ModelSpec<Api>)
-							: toModelSpec(withHeaders as Model<Api>),
-					);
+					if (withHeaders.identity === undefined) return buildModel(withHeaders as ModelSpec<Api>);
+					// A built row keeps the window, output, input and price it carries: the configured
+					// overrides it was handed with, or the hook's own; the catalog's corrections do not
+					// come back over them.
+					return rebuildKeepingCapacity(withHeaders as Model<Api>, toModelSpec(withHeaders as Model<Api>));
 				});
 			} catch (error) {
 				this.#warnModelModifierFailure(providerName, error instanceof Error ? error.message : String(error));
@@ -4597,20 +4597,11 @@ export class ModelRegistry {
 			// Update the unprojected snapshot, then rerun every whole-catalog
 			// projection exactly once. Incremental projection is not safe because one
 			// provider's hook may inspect or suppress another provider's models.
-			// Refresh projections re-add this provider's runtime overlays to the base.
+			// The snapshot is projected as a refresh projects it, re-adding this
+			// provider's runtime overlays to the base, so its configured overrides
+			// apply from the moment it registers.
 			this.#baseModels = this.#baseModels.filter(model => model.provider !== providerName);
-			const nextModels = this.#unprojectedModels.filter(model => model.provider !== providerName);
-			for (const overlay of newOverlays) {
-				nextModels.push(finalizeCustomModel(overlay, { useDefaults: true }));
-			}
-			const runtimeTransportOverride = this.#runtimeProviderOverrides.get(providerName);
-			const nextModelsWithTransport = runtimeTransportOverride
-				? nextModels.map(model => {
-						if (model.provider !== providerName) return model;
-						return this.#applyProviderTransportOverrideToModel(model, runtimeTransportOverride);
-					})
-				: nextModels;
-			this.#unprojectedModels = this.#applyProviderBedrockOverrides(nextModelsWithTransport);
+			this.#unprojectedModels = this.#projectBaseModels(this.#baseModels);
 
 			this.#models = this.#finalizeModels(this.#applyRuntimeModelModifiers(this.#unprojectedModels));
 			this.#invalidateProviderModelCache(providerName);

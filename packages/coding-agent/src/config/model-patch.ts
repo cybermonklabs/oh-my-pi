@@ -389,10 +389,11 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 }
 
 /**
- * Rebuilds the built `model` from `spec`, a change the catalog does not read (its
- * transport, its Bedrock request fields). Its window, output, input and price already
- * hold registry policy, the endpoint's description and configured overrides; a fresh
- * build would put the catalog's corrections back over them.
+ * Rebuilds the built `model` from `spec`: a change the catalog does not read (its
+ * transport, its Bedrock request fields), or a built row an extension's
+ * `modifyModels` hands back. Its window, output, input and price already hold
+ * registry policy, the endpoint's description and configured overrides (or the
+ * hook's own values); a fresh build would put the catalog's corrections back over them.
  */
 export function rebuildKeepingCapacity(model: Model<Api>, spec: ModelSpec<Api>): Model<Api> {
 	const built = buildModel(spec);
