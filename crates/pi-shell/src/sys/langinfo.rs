@@ -83,7 +83,10 @@ impl Collator {
 
 /// Whether locale `name` collates as bytes with no locale object: `C`,
 /// `POSIX` and their UTF-8 variants (`C.UTF-8`: code point order, which is
-/// byte order for UTF-8), an empty name, or one holding a NUL.
+/// byte order for UTF-8), an empty name, or one holding a NUL; and, but on
+/// Windows, a name of a code page alone (`.UTF-8`), which a POSIX C library
+/// has no locale for. The Universal C Runtime's `.UTF8` is the user's
+/// default locale in that code page.
 #[cfg_attr(
 	not(any(
 		target_vendor = "apple",
@@ -93,11 +96,21 @@ impl Collator {
 	expect(dead_code, reason = "no locale objects on this target")
 )]
 fn byte_order(name: &[u8]) -> bool {
+	byte_order_on(name, cfg!(windows))
+}
+
+/// [`byte_order`] on Windows or elsewhere.
+fn byte_order_on(name: &[u8], windows: bool) -> bool {
 	let (lang, codeset) = name.split_at(name.iter().position(|&c| c == b'.').unwrap_or(name.len()));
 	let utf8 = codeset.is_empty()
 		|| codeset.eq_ignore_ascii_case(b".UTF-8")
 		|| codeset.eq_ignore_ascii_case(b".utf8");
-	(matches!(lang, b"" | b"C" | b"POSIX") && utf8) || name.contains(&0)
+	let bytes = match lang {
+		b"C" | b"POSIX" => utf8,
+		b"" => codeset.is_empty() || (utf8 && !windows),
+		_ => false,
+	};
+	bytes || name.contains(&0)
 }
 
 /// `s` up to its first NUL byte.
@@ -479,7 +492,12 @@ mod ucrt {
 			}
 			let mut buf = vec![0u8; n + 1];
 			// SAFETY: `buf` holds `n + 1` bytes, room for the key and its NUL.
-			unsafe { _strxfrm_l(buf.as_mut_ptr().cast(), c.as_ptr(), n + 1, self.0) };
+			let wrote = unsafe { _strxfrm_l(buf.as_mut_ptr().cast(), c.as_ptr(), n + 1, self.0) };
+			// A key it did not write whole would compare as zero bytes: compare
+			// the string's bytes then, as without a locale.
+			if wrote != n {
+				return s.to_vec();
+			}
 			buf.truncate(n);
 			buf
 		}
@@ -490,5 +508,40 @@ mod ucrt {
 			// SAFETY: made by `_create_locale`, freed once.
 			unsafe { _free_locale(self.0) };
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::byte_order_on;
+
+	/// The names that collate as bytes: `C`, `POSIX` and their UTF-8 forms,
+	/// and an empty name, everywhere; a name of a code page alone (`.UTF8`)
+	/// is one on a POSIX C library, which has no such locale, and on Windows
+	/// is the user's default locale in that code page (the Universal C
+	/// Runtime's; platform checks run 49818971819 collate `.UTF8` as `a B`,
+	/// `C` as `B a`).
+	#[test]
+	fn the_names_that_collate_as_bytes() {
+		for windows in [false, true] {
+			for name in [&b""[..], b"C", b"POSIX", b"C.UTF-8", b"C.utf8", b"POSIX.UTF-8", b"en\0US"] {
+				assert!(
+					byte_order_on(name, windows),
+					"{:?} on windows={windows}",
+					String::from_utf8_lossy(name)
+				);
+			}
+			for name in [&b"en_US.UTF-8"[..], b"en_US", b"de_DE.ISO8859-1"] {
+				assert!(
+					!byte_order_on(name, windows),
+					"{:?} on windows={windows}",
+					String::from_utf8_lossy(name)
+				);
+			}
+		}
+		assert!(byte_order_on(b".UTF8", false));
+		assert!(!byte_order_on(b".UTF8", true));
+		assert!(!byte_order_on(b".UTF-8", true));
+		assert!(!byte_order_on(b".1252", true));
 	}
 }

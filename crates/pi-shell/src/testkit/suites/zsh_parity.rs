@@ -835,11 +835,28 @@ fn expandmb_sorting_follows_lc_collate() {
 	// byte order everywhere, and glibc's and macOS's put `oracle_ob.py`
 	// before `oracle.py` where the Universal C Runtime (Windows) puts `.`
 	// before `_` (its `_strcoll_l` and `_strxfrm_l` agree, platform checks
-	// run 49818971819). Hosts without that locale sort bytewise.
-	if crate::sys::langinfo::Collator::new(b"en_US.UTF-8").is_none() {
-		eprintln!("skipped: no en_US.UTF-8 collator on this host");
+	// run 49818971819). Whether the host has the locale is asked apart from
+	// obash: `locale -a` (glibc lists `en_US.utf8`, macOS `en_US.UTF-8`),
+	// and every supported Windows' C runtime has it (the same run). Where
+	// the host has it, obash must find its collator; where not, the test
+	// says so.
+	let host_has_it = cfg!(windows)
+		|| std::process::Command::new("locale")
+			.arg("-a")
+			.output()
+			.is_ok_and(|o| {
+				String::from_utf8_lossy(&o.stdout)
+					.lines()
+					.any(|l| matches!(l, "en_US.utf8" | "en_US.UTF-8"))
+			});
+	if !host_has_it {
+		eprintln!("skipped: no en_US.UTF-8 locale on this host");
 		return;
 	}
+	assert!(
+		crate::sys::langinfo::Collator::new(b"en_US.UTF-8").is_some(),
+		"the host has en_US.UTF-8, and obash found no collator for it"
+	);
 	let (first, second) = if cfg!(windows) {
 		("oracle.py", "oracle_ob.py")
 	} else {
