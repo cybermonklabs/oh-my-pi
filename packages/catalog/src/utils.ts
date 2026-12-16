@@ -40,6 +40,11 @@ export function toBoolean(value: unknown): boolean | undefined {
 	return typeof value === "boolean" ? value : undefined;
 }
 
+/** A listed input-modality array as a model's input types: text, with image when listed. */
+export function toInputCapabilities(value: unknown): ("text" | "image")[] {
+	return Array.isArray(value) && value.includes("image") ? ["text", "image"] : ["text"];
+}
+
 /**
  * Service-tier ids from a discovery row's `service_tiers` array, deduplicated
  * in advertisement order. Entries may be codex-rs `{ id, name, description }`

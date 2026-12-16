@@ -303,6 +303,18 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 	}
 	if (patch.contextWindow !== undefined) result.contextWindow = patch.contextWindow;
 	if (patch.maxTokens !== undefined) result.maxTokens = patch.maxTokens;
+	if (result.endpointDescription) {
+		// A configured limit, input or reasoning outranks what the endpoint said, on later rebuilds too.
+		const { contextWindow, maxTokens, input, reasoning } = result.endpointDescription;
+		const described = {
+			...(patch.contextWindow === undefined && contextWindow !== undefined && { contextWindow }),
+			...(patch.maxTokens === undefined && maxTokens !== undefined && { maxTokens }),
+			...(patch.input === undefined && input !== undefined && { input }),
+			...(patch.reasoning === undefined && patch.thinking === undefined && reasoning !== undefined && { reasoning }),
+		};
+		if (Object.keys(described).length > 0) result.endpointDescription = described;
+		else delete result.endpointDescription;
+	}
 	if (patch.omitMaxOutputTokens !== undefined) result.omitMaxOutputTokens = patch.omitMaxOutputTokens;
 	if (patch.preferWebsockets !== undefined) result.preferWebsockets = patch.preferWebsockets;
 	if (patch.contextPromotionTarget !== undefined) result.contextPromotionTarget = patch.contextPromotionTarget;

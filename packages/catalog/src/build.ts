@@ -24,6 +24,7 @@ import {
 	type AntigravityModelWireProfile,
 	type Api,
 	type EffectiveTokenCost,
+	type EndpointDescription,
 	MODEL_KINDS,
 	type Model,
 	type ModelAccountAccess,
@@ -364,6 +365,25 @@ export function applyCatalogCorrections(
 }
 
 /**
+ * Lay what the model's own endpoint said (`Model.endpointDescription`) over the
+ * corrected row: a correction fills what a vendor's list omits, and this
+ * endpoint said it. An output cap past the window cannot be served.
+ */
+function applyEndpointDescription(model: Model<Api>, described: EndpointDescription | undefined): void {
+	if (described === undefined) return;
+	if (described.contextWindow !== undefined) model.contextWindow = described.contextWindow;
+	if (described.maxTokens !== undefined) model.maxTokens = described.maxTokens;
+	if (model.contextWindow !== null && model.maxTokens !== null && model.maxTokens > model.contextWindow) {
+		model.maxTokens = model.contextWindow;
+	}
+	if (described.input !== undefined) model.input = described.input;
+	if (described.reasoning === false) {
+		model.reasoning = false;
+		model.thinking = undefined;
+	}
+}
+
+/**
  * Lower discovered Antigravity per-SKU output caps to the host's
  * `max-tokens-ceiling`. The transport sends a profile's `maxOutputTokens`
  * verbatim, so a roster value above the ceiling (Claude 4.x advertises 65,536;
@@ -537,6 +557,7 @@ export function buildModel<TApi extends Api>(spec: ModelSpec<TApi>): Model<TApi>
 	};
 	applyCatalogAssignments(model, policy.catalog);
 	applyCatalogCorrections(model, policy.catalog);
+	applyEndpointDescription(model, spec.endpointDescription);
 	capAntigravityWireProfiles(model, policy.catalog.maxTokensCeiling);
 	// Configured kinds and lifetimes replace catalog values rather than merging with them.
 	if (spec.kindConfig !== undefined) model.kind = spec.kindConfig;
