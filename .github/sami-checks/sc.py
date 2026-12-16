@@ -53,6 +53,14 @@
   sc.py bazel-lock LOG EXIT SECS TREE      `bun scripts/gen-bazel-lock.ts --check` in TREE: whether MODULE.bazel.lock is current,
                                            and when Bazel names a file of the tree that changed, each file the lock's record
                                            of differs from (bazel-lock.sh)
+  sc.py subagent-memory UNIT LOG EXIT SECS SWEEP_EXIT SWEEP_LOG
+                                           one run of Oh My Pi's subagent memory test: its result record, bun's exit and
+                                           summary, the sweep of its processes, and the lines the test printed after its
+                                           run (subagent-memory.sh)
+  sc.py subagent-memory-plant WHAT TREE    one of the subagent memory test's controls in TREE, WHAT parent (45 MiB more in the
+                                           parent for each helper's session), kernel (45 MiB more in each helper's kernel),
+                                           rss (the growth read as a sum of resident sizes) or other (a process with the
+                                           run's marker that is no kernel and holds 4.5 GiB); none is a dispatch's plant
   sc.py previous-report OUT                the previous cut's sc-report (results.json, verdict.json) into OUT, beside
                                            about.json naming its run, or why none could be read: the summary's
                                            SC_PREVIOUS, which it compares this run's failures with (first seen at this cut)
@@ -68,7 +76,8 @@ whose exit is neither 0 nor 101 or whose control was not caught, a clippy run th
 every unit of its crate (each such unit is named; a finding it did read still fails it), a
 platform the platform report
 gives no verdict for, a memory bench that did not build, did not end on its own or printed no
-target line, and a unit the plan expects that no job reported, or that two jobs reported,
+target line, a subagent memory test that printed no result record of the row's measurement or
+whose record, exit and bun's summary disagree, and a unit the plan expects that no job reported, or that two jobs reported,
 are UNKNOWN, and so is every row they belong to unless another unit of it failed (a fault outranks
 a unit that could not be read). A test that passed after printing a skip marker
 compared nothing: it is counted apart, named, and its unit is UNKNOWN, unless each of its skip
@@ -209,6 +218,8 @@ ROWS = (
      "added)", "builtins-lint"),
     ("MODULE.bazel.lock current for the tree (gen-bazel-lock --check; failed: Bazel names a file of the tree that changed)",
      "bazel-lock"),
+    ("Oh My Pi subagent memory: 100 helpers on the main thread, each with its Python kernel (failed: the parent and its kernels "
+     "grew more than 4 GiB)", "subagent-memory"),
 )
 # The Rust tests (sami-rust-test.yml) report no test units here: each of its two jobs is a row of
 # its own, read from the job's conclusion, which sami-checks.yml passes as SC_RUST_TESTS. The
@@ -284,7 +295,7 @@ def all_job_names():
     # skip_bash_install), whose check must then stop the legs, so the macOS row reads UNKNOWN.
     names += ["ts-small", "checkts", "skip-forms", "platforms", "clippy", "macos-bash"]
     names += [m["name"] for m in gvisor_matrix()]
-    names += ["docs", "changelog", "rustfmt", "membench", "builtins-lint", "bazel-lock"]
+    names += ["docs", "changelog", "rustfmt", "membench", "builtins-lint", "bazel-lock", "subagent-memory"]
     return names
 
 
@@ -319,6 +330,7 @@ def row_work():
         "membench": one("membench"),
         "builtins-lint": one("builtins-lint"),
         "bazel-lock": one("bazel-lock"),
+        "subagent-memory": one("subagent-memory"),
         # rust-test-drift's result is part of this row, and so is the seed's control: the cold run
         # of the same commit (rust-test-cold) and the comparison of the two (rust-test-compare).
         "rust_test": one("rust-test") | one("rust-test-drift") | one("rust-test-cold") | one("rust-test-compare"),
@@ -1437,6 +1449,7 @@ def expected_units(build_dir):
     for u in BUILTINS_LINT_UNITS:
         exp.append(("builtins-lint", u, "runner"))
     exp.append(("bazel-lock", BAZEL_LOCK_UNIT, "runner"))
+    exp.append(("subagent-memory", SUBAGENT_MEMORY_UNIT, "runner"))
     return exp, notes
 
 
@@ -3802,6 +3815,266 @@ def selftest():
           "/t/release/deps/memory-1")
     check("membench: no executable of that bench", bench_executable(write("mb.json", art("fork", "bench", "/t/fork"))), None)
 
+    # The subagent memory row: parse_subagent_memory on what `bun test` of the test prints. A record lists
+    # the processes its figures come from: the parent (which carries the resident sizes' excess over Pss)
+    # and the kernels at the deciding sample, an other process when `others` is given, and the parent alone
+    # at the baseline; EDIT then changes the record.
+    def sm_record(edit=None, **changed):
+        rec = {"metric": "Pss", "helpers": 100, "bash_calls": 20, "payload_bytes": 40960, "baseline": 412345678,
+               "parent": 2000000000, "kernels": 1500000000, "others": 0, "growth": 3087654322, "bound": 4294967296,
+               "barrier_samples": 3, "kernel_count": 100, "smaps_rollup": True, "verdict": "PASS"}
+        rec.update(changed)
+
+        def whole(key, otherwise):
+            return rec[key] if isinstance(rec.get(key), int) and not isinstance(rec.get(key), bool) else otherwise
+
+        parent, kernels, others = whole("parent", 2000000000), whole("kernels", 1500000000), whole("others", 0)
+        baseline, count = whole("baseline", 412345678), whole("kernel_count", 100)
+        rec.setdefault("pss_growth", parent + kernels + others - baseline)
+        rec.setdefault("rss_growth", rec["pss_growth"] + 1012345678)
+        excess = whole("rss_growth", 0) - whole("pss_growth", 0)
+
+        def entry(pid, role, figure, rss=None, **more):
+            return {"pid": pid, "start": 5000 + pid, "role": role, "measured": figure, "pss": figure,
+                    "rss": figure if rss is None else rss, **more}
+
+        each = kernels // count
+        rec["processes"] = ([entry(100, "parent", parent, parent + excess)]
+                            + [entry(200 + i, "kernel", each + (kernels - each * count if i == 0 else 0)) for i in range(count)]
+                            + ([entry(900, "other", others, command="bun src/cli.ts __omp_worker_daemon")] if others else []))
+        rec["baseline_processes"] = [entry(100, "parent", baseline)]
+        if edit:
+            edit(rec)
+        return SUBAGENT_MEMORY_RESULT + json.dumps(rec)
+
+    sm_sample = ("subagent memory: t=40s active=100 kernels=100 waiting=12 growth=2900000000 parent Pss=1900000000 "
+                 "kernels Pss=1412345678")
+    sm_run = ["subagent memory: barrier sample 1: t=96s waiting=100 kernels=100, the same pids and start times as the "
+              "first; growth=3087654322 parent Pss=2000000000 kernels Pss=1500000000; Pss growth 3087654322, "
+              "resident-sum growth 4100000000",
+              "subagent memory: 100 helpers, each one Python eval then 20 bash calls of 40960 bytes, all on the main "
+              "thread; Pss from /proc/<pid>/smaps_rollup",
+              "subagent memory: baseline 412345678 bytes: the smallest of 10 samples of the parent ready and idle"]
+    sm_pass = sm_run + [sm_record(), "subagent memory: PASS: growth 2.88 GiB <= 4.00 GiB (3087654322 <= 4294967296 bytes)"]
+    sm_over = dict(parent=3647345678, growth=4735000000, pss_growth=4735000000, rss_growth=5800000000, verdict="FAIL")
+    sm_fail = sm_run + [sm_record(**sm_over),
+                        "subagent memory: FAIL: growth 4.41 GiB > 4.00 GiB (4735000000 > 4294967296 bytes)",
+                        "error: expect(received).toBeLessThanOrEqual(expected)"]
+    sm_passed = [" 1 pass", " 0 fail", " 1 expect() calls", "Ran 1 test across 1 file. [96.50s]"]
+    sm_failed = [" 0 pass", " 1 fail", " 1 expect() calls", "Ran 1 test across 1 file. [96.50s]"]
+    sm_skipped = [" 0 pass", " 1 skip", " 0 fail", "Ran 1 test across 1 file. [11.00ms]"]
+    sm_of = ("the Pss of the parent, its 100 kernels and 0 other process(es) with the run's marker at the largest of 3 "
+             "barrier samples less that of the 1 at the baseline; the sum of resident sizes grew")
+
+    def sm(printed, ex, sweep=("0", None)):
+        log = write("sm.log", "".join(f"{line}\n" for line in printed)) if printed is not None else os.path.join(d, "absent-sm.log")
+        sweep_log = write("sm-sweep.log", sweep[1]) if sweep[1] is not None else os.path.join(d, "absent-sm-sweep.log")
+        r = parse_subagent_memory(SUBAGENT_MEMORY_UNIT, log, str(ex), 96, sweep[0], sweep_log)
+        return r["status"], r["failures"], r["note"], r["bench_lines"]
+
+    sm_swept = ("SUBAGENT-MEMORY sweep: markers TMPDIR=/h; rounds finding 1, 0; 1 ended\n"
+                "SUBAGENT-MEMORY sweep: error: 4242: [Errno 13] Permission denied\n")
+    check("subagent-memory: a PASS record whose sweep failed: UNKNOWN, the sweep's error named",
+          sm(sm_pass + sm_passed, 0, ("1", sm_swept))[:3],
+          ("UNKNOWN", [], "the sweep of the run's processes failed (exit 1): SUBAGENT-MEMORY sweep: error: 4242: "
+                          "[Errno 13] Permission denied"))
+    check("subagent-memory: a FAIL record whose sweep failed", sm(sm_fail + sm_failed, 1, ("1", sm_swept))[0], "UNKNOWN")
+    check("subagent-memory: a sweep that failed with no log", sm(sm_pass + sm_passed, 0, ("2", None))[:3],
+          ("UNKNOWN", [], "the sweep of the run's processes failed (exit 2): no log of the sweep"))
+    check("subagent-memory: a PASS record and a sweep that ended what was left",
+          sm(sm_pass + sm_passed, 0, ("0", "SUBAGENT-MEMORY sweep: markers TMPDIR=/h; rounds finding 2, 0; 2 ended\n"))[0],
+          "PASS")
+
+    check("subagent-memory: its record under the bound with exit 0 and bun's summary of 1 pass: PASS, the run's lines "
+          "kept and the samples not",
+          sm([sm_sample] + sm_pass + sm_passed, 0),
+          ("PASS", [], f"growth 2.88 GiB <= 4.00 GiB (3087654322 <= 4294967296 bytes), {sm_of} 4100000000 bytes", sm_pass))
+    check("subagent-memory: its record over the bound with exit 1 and bun's summary of 1 fail: FAIL, the growth named",
+          sm(sm_fail + sm_failed, 1)[:3],
+          ("FAIL", [f"growth 4.41 GiB > 4.00 GiB (4735000000 > 4294967296 bytes), {sm_of} 5800000000 bytes"], "exit 1"))
+    sm_at_bound = 2000000000 + 4294967296 - 3087654322
+    check("subagent-memory: a growth of exactly 4 GiB passes",
+          sm([sm_record(parent=sm_at_bound, growth=4294967296)] + sm_passed, 0)[0], "PASS")
+    check("subagent-memory: a growth of 4 GiB and one byte fails",
+          sm([sm_record(parent=sm_at_bound + 1, growth=4294967297, verdict="FAIL"), sm_fail[-1]] + sm_failed, 1)[0], "FAIL")
+    check("subagent-memory: a PASS record with its test skipped (0 pass, 1 skip) and exit 0",
+          sm(sm_pass + sm_skipped, 0)[:3],
+          ("UNKNOWN", [], "PASS by the record, but bun's exit 0 and summary (1 test(s) across 1 file(s); 0 pass, 1 skip, "
+                          "0 fail) are not exit 0 with one test in one file, 1 pass, 0 fail and no skip or todo"))
+    sm_gate = f"the test was skipped: {SUBAGENT_MEMORY_GATE} did not reach it (bun: "
+    check("subagent-memory: the test skipped, no record: UNKNOWN, the gate named", sm(sm_skipped, 0)[:3],
+          ("UNKNOWN", [], sm_gate + "0 pass, 1 skip, 0 fail)"))
+    # What bun printed for a run whose test preload cleared the gate: the test skipped itself.
+    sm_candidate = ["(skip) subagent memory > the run's processes grow by at most 4 GiB with 100 helpers on the main "
+                    "thread", " 0 pass", " 1 skip", " 0 fail", "Ran 1 test across 1 file. [51.00ms]"]
+    check("subagent-memory: a candidate's run that skipped the test", sm(sm_candidate, 0)[:3],
+          ("UNKNOWN", [], sm_gate + "0 pass, 1 skip, 0 fail)"))
+    # What bun printed for a run at 100 helpers on a host without smaps_rollup (gVisor): the test skipped
+    # itself before it ran, and said why.
+    sm_rollup_why = ("no /proc/self/smaps_rollup, so Pss may not divide the kernels' shared pages and 100 helpers "
+                     "could give no verdict")
+    sm_no_rollup = ["bun test v1.4.4 (38afee6c8)", "", "test/subagent-memory.integration.test.ts:",
+                    SUBAGENT_MEMORY_SKIPPED + sm_rollup_why] + sm_candidate
+    check("subagent-memory: the test skipped on a host without smaps_rollup: UNKNOWN, that named and not the gate",
+          sm(sm_no_rollup, 0)[:3],
+          ("UNKNOWN", [], f"the test was skipped: {sm_rollup_why} (bun: 0 pass, 1 skip, 0 fail)"))
+    check("subagent-memory: bun's `Ran 0 tests` and no record",
+          sm([" 0 pass", " 0 fail", "Ran 0 tests across 1 file. [5.00ms]"], 0)[:3],
+          ("UNKNOWN", [], sm_gate + "0 tests; 0 pass, 0 fail)"))
+    check("subagent-memory: a FAIL record with exit 1 and no summary from bun", sm(sm_fail, 1)[:3],
+          ("UNKNOWN", [], "FAIL by the record, with exit 1, but bun printed no finished summary (one `Ran N tests "
+                          "across M files.` line): error: expect(received).toBeLessThanOrEqual(expected)"))
+    check("subagent-memory: a PASS record and exit 0 with bun's `Ran 0 tests`",
+          sm(sm_pass + [" 0 pass", " 0 fail", "Ran 0 tests across 1 file. [5.00ms]"], 0)[0], "UNKNOWN")
+    check("subagent-memory: a PASS record and exit 0 with no summary from bun", sm(sm_pass, 0)[0], "UNKNOWN")
+    check("subagent-memory: a PASS record and bun's summary of two tests",
+          sm(sm_pass + [" 2 pass", " 0 fail", "Ran 2 tests across 1 file. [96.50s]"], 0)[0], "UNKNOWN")
+    check("subagent-memory: a PASS record with a todo", sm(sm_pass + [" 1 pass", " 1 todo"] + sm_passed[1:], 0)[0], "UNKNOWN")
+    check("subagent-memory: a PASS record with exit 1", sm(sm_pass + sm_failed, 1)[0], "UNKNOWN")
+    check("subagent-memory: a FAIL record with exit 0", sm(sm_fail + sm_passed, 0)[0], "UNKNOWN")
+    # The rss control's record carries the metric its plant writes, so the reader rejects it, over the bound or not.
+    sm_planted = re.search(r'MEASURE = "(\w+)"', SUBAGENT_MEMORY_PLANTS["rss"][2]).group(1)
+    check("subagent-memory: the rss control's record, over the bound by the sum of resident sizes and under it by Pss: "
+          "UNKNOWN, the metric named",
+          sm([sm_record(metric=sm_planted, parent=3647345678, growth=4735000000, pss_growth=3087654322,
+                        rss_growth=4735000000, verdict="FAIL")]
+             + sm_failed, 1)[:3],
+          ("UNKNOWN", [], "the result's metric is 'Rss', not 'Pss' (growth 4735000000, pss_growth 3087654322, "
+                          "rss_growth 4735000000, bound 4294967296)"))
+    check("subagent-memory: the rss control's record under the bound",
+          sm([sm_record(metric=sm_planted)] + sm_passed, 0)[0], "UNKNOWN")
+    for changed, why in ((dict(helpers=10, kernel_count=10, verdict=None),
+                          "helpers 10, not 100; kernel_count 10, not 100; verdict None, not PASS or FAIL"),
+                         (dict(kernel_count=99), "kernel_count 99, not 100"),
+                         (dict(barrier_samples=2), "barrier_samples 2, under 3"),
+                         (dict(bash_calls=19), "bash_calls 19, under 20"),
+                         (dict(payload_bytes=1024), "payload_bytes 1024, not 40960"),
+                         (dict(bound=4294967297), "bound 4294967297, not 4294967296")):
+        check(f"subagent-memory: a record with {changed}", sm([sm_record(**changed)] + sm_passed, 0)[:3],
+              ("UNKNOWN", [], f"the result record is not the row's measurement: {why}"))
+    check("subagent-memory: 30 bash calls of 40 KiB is the row's measurement",
+          sm([sm_record(bash_calls=30)] + sm_passed, 0)[0], "PASS")
+    sm_disagree = "the result record disagrees with the processes it lists (the deciding sample's less the baseline's): "
+    check("subagent-memory: a growth that is not the listed processes' sum less the baseline's",
+          sm([sm_record(growth=1)] + sm_passed, 0)[:3], ("UNKNOWN", [], sm_disagree + "growth 1, not 3087654322"))
+
+    def sm_bump(rec):
+        rec["processes"][1]["measured"] += 1
+        rec["processes"][1]["pss"] += 1
+
+    check("subagent-memory: a kernel listed with a byte more than the record's figures",
+          sm([sm_record(edit=sm_bump)] + sm_passed, 0)[:3],
+          ("UNKNOWN", [], sm_disagree + "growth 3087654322, not 3087654323; kernels 1500000000, not 1500000001; "
+                          "pss_growth 3087654322, not 3087654323"))
+    sm_daemon = dict(others=600000000, growth=3687654322)
+    check("subagent-memory: an other process with the run's marker counts in the growth",
+          sm([sm_record(**sm_daemon)] + sm_passed, 0)[:3],
+          ("PASS", [], "growth 3.43 GiB <= 4.00 GiB (3687654322 <= 4294967296 bytes), the Pss of the parent, its 100 "
+                       "kernels and 1 other process(es) with the run's marker at the largest of 3 barrier samples less "
+                       "that of the 1 at the baseline; the sum of resident sizes grew 4700000000 bytes"))
+    check("subagent-memory: a record that leaves out of its list the other process its figures count",
+          sm([sm_record(edit=lambda rec: rec["processes"].pop(), **sm_daemon)] + sm_passed, 0)[:3],
+          ("UNKNOWN", [], sm_disagree + "growth 3687654322, not 3087654322; others 600000000, not 0; "
+                          "pss_growth 3687654322, not 3087654322; rss_growth 4700000000, not 4100000000"))
+    sm_other = sm([sm_record(others=4831838208, growth=3087654322 + 4831838208, verdict="FAIL"), sm_fail[-1]]
+                  + sm_failed, 1)
+    check("subagent-memory: the other control's record, 4.5 GiB in a marked process that is no kernel: FAIL",
+          (sm_other[0], "growth 7.38 GiB > 4.00 GiB" in sm_other[1][0], "1 other process(es)" in sm_other[1][0]),
+          ("FAIL", True, True))
+    sm_unlisted = ("is no list of counted processes, each with a whole pid, start, measured, pss and rss and a role of "
+                   "parent, kernel or other")
+    sm_unlike = "the result record's processes are not two samples of one run: "
+    for edit, why in ((lambda rec: rec.pop("processes"), f"the result record's processes {sm_unlisted}"),
+                      (lambda rec: rec["processes"][-1].update(role="daemon"), f"the result record's processes {sm_unlisted}"),
+                      (lambda rec: rec["baseline_processes"][0].update(pss=True),
+                       f"the result record's baseline_processes {sm_unlisted}"),
+                      (lambda rec: rec["processes"][1].update(role="parent"), sm_unlike + "processes has 2 parents, not one"),
+                      (lambda rec: rec["processes"].append(dict(rec["processes"][1])),
+                       sm_unlike + "processes counts a pid twice"),
+                      (lambda rec: [e.update(pid=200) for e in rec["processes"] if e["role"] == "kernel"],
+                       sm_unlike + "processes counts a pid twice"),
+                      (lambda rec: rec["processes"][0].update(measured=1), sm_unlike + "processes has a figure that is not its Pss"),
+                      (lambda rec: rec["baseline_processes"].append(
+                          {"pid": 200, "start": 5200, "role": "kernel", "measured": 1, "pss": 1, "rss": 1}),
+                       sm_unlike + "baseline_processes counts a kernel"),
+                      (lambda rec: rec["baseline_processes"][0].update(start=1),
+                       sm_unlike + "the baseline's parent (pid, start) (100, 1) is not the deciding sample's (100, 5100)"),
+                      (lambda rec: rec["baseline_processes"][0].update(pid=101),
+                       sm_unlike + "the baseline's parent (pid, start) (101, 5100) is not the deciding sample's (100, 5100)")):
+        check(f"subagent-memory: a record whose lists break a rule: {why}", sm([sm_record(edit=edit)] + sm_passed, 0)[:3],
+              ("UNKNOWN", [], why))
+    check("subagent-memory: a PASS verdict on a growth over the bound",
+          sm([sm_record(parent=3647345678, growth=4735000000)] + sm_passed, 0)[0], "UNKNOWN")
+    check("subagent-memory: no verdict at 100 helpers (no smaps_rollup)",
+          sm([sm_record(verdict=None, smaps_rollup=False)] + sm_passed, 0)[:3],
+          ("UNKNOWN", [], "the result record is not the row's measurement: smaps_rollup False, not true; verdict None, "
+                          "not PASS or FAIL"))
+    check("subagent-memory: a PASS record without smaps_rollup, which the test never writes",
+          sm([sm_record(smaps_rollup=False)] + sm_passed, 0)[:3],
+          ("UNKNOWN", [], "the result record is not the row's measurement: smaps_rollup False, not true"))
+    check("subagent-memory: a record with no smaps_rollup", sm([sm_record(smaps_rollup=None)] + sm_passed, 0)[0], "UNKNOWN")
+    check("subagent-memory: a figure as text", sm([sm_record(baseline="412345678")] + sm_passed, 0)[:3],
+          ("UNKNOWN", [], "the result record has no whole number for baseline"))
+    check("subagent-memory: a count as true", sm([sm_record(barrier_samples=True)] + sm_passed, 0)[0], "UNKNOWN")
+    check("subagent-memory: a record that is no object", sm([SUBAGENT_MEMORY_RESULT + "[1, 2]"] + sm_passed, 0)[:3],
+          ("UNKNOWN", [], "the test's result record is no JSON object"))
+    check("subagent-memory: a record that is no JSON", sm([SUBAGENT_MEMORY_RESULT + "{"] + sm_passed, 0)[0], "UNKNOWN")
+    check("subagent-memory: two records", sm(sm_pass + [sm_record()] + sm_passed, 0)[0], "UNKNOWN")
+    sm_none = "error: barrier sample 2: kernel 4242 has exited"
+    check("subagent-memory: no complete measurement at the barrier: UNKNOWN, the test's error named",
+          sm([sm_run[0], sm_none] + sm_failed, 1)[:3],
+          ("UNKNOWN", [], f"exit 1, and the test printed 0 result records, not one: {sm_none}"))
+    # The test prints its record only after a verified teardown, so a teardown that fails leaves none.
+    sm_teardown = "error: kernel(s) 4242 did not exit"
+    check("subagent-memory: a teardown that failed: UNKNOWN, its error named",
+          sm(sm_run + [sm_teardown] + sm_failed, 1)[:3],
+          ("UNKNOWN", [], f"exit 1, and the test printed 0 result records, not one: {sm_teardown}"))
+    check("subagent-memory: a record over the bound whose test failed in its teardown: UNKNOWN, not FAIL",
+          sm(sm_run + [sm_record(**sm_over), sm_teardown] + sm_failed, 1)[:3],
+          ("UNKNOWN", [], f"FAIL by the record, but the test's errors are not the bound's assertion alone: {sm_teardown}"))
+    check("subagent-memory: a record over the bound with the bound's assertion and another error",
+          sm(sm_fail + [sm_teardown] + sm_failed, 1)[0], "UNKNOWN")
+    check("subagent-memory: the time bound", sm(sm_pass, 124)[:3],
+          ("UNKNOWN", [], "exit 124: the time bound or a signal ended the test"))
+    check("subagent-memory: no log", sm(None, 0)[:3], ("UNKNOWN", [], "no log of the test's run"))
+    # Its controls: each lands after its anchor at the anchor's indent, or (rss) in the anchor's place.
+    smtree = os.path.join(d, "sm-tree")
+    sm_growth_of = "\tconst growthOf = (s: Sample): number => measured(s) - baseline;"
+    for what, body in (("parent", "\t\tlet a;\n\t\t\tsessionCreatedAt = performance.now();\n\t\t\tb();\n"),
+                       ("kernel", '"""doc"""\n\nfrom __future__ import annotations\n\nimport ast\n'),
+                       ("rss", 'const BOUND = 1;\nconst MEASURE = "Pss";\nconst MODEL = "m";\n'),
+                       ("other", f"\tconst baseline = measured(base);\n{sm_growth_of}\n\n\tchild.stdin.write(prompt);\n")):
+        p = os.path.join(smtree, SUBAGENT_MEMORY_PLANTS[what][0])
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        open(p, "w").write(body)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            cmd_subagent_memory_plant(what, smtree)
+        check(f"the subagent memory control {what}: where it lands",
+              (open(p).read().split("\n")[1:4], buf.getvalue().split(": ")[1]),
+              {"parent": (["\t\t\tsessionCreatedAt = performance.now();", "\t\t\t" + SUBAGENT_MEMORY_PLANTS["parent"][2], "\t\t\tb();"],
+                          f"{SUBAGENT_MEMORY_PLANTS['parent'][0]}:3"),
+               "kernel": (["", "from __future__ import annotations", SUBAGENT_MEMORY_PLANTS["kernel"][2]],
+                          f"{SUBAGENT_MEMORY_PLANTS['kernel'][0]}:4"),
+               "rss": (['const MEASURE = "Rss";', 'const MODEL = "m";', ""], f"{SUBAGENT_MEMORY_UNIT}:2"),
+               "other": ([sm_growth_of, "\t" + SUBAGENT_MEMORY_PLANTS["other"][2], ""], f"{SUBAGENT_MEMORY_UNIT}:3")}[what])
+    check("the subagent memory control kernel is Python", compile(SUBAGENT_MEMORY_PLANTS["kernel"][2], "runner.py", "exec") is not None, True)
+    sm_program = re.search(r'"-c", "(.*?)"\]', SUBAGENT_MEMORY_PLANTS["other"][2]).group(1).replace("\\n", "\n")
+    check("the subagent memory control other: a Python process with the run's marker that fills and keeps 4.5 GiB",
+          (compile(sm_program, "other.py", "exec") is not None, "b'x' * (4608 << 20)" in sm_program,
+           4608 << 20 == 4.5 * 1024 ** 3, "TMPDIR: tmp }" in SUBAGENT_MEMORY_PLANTS["other"][2]),
+          (True, True, True, True))
+    for what, tree, said in (("rss", smtree, f"`{SUBAGENT_MEMORY_PLANTS['rss'][1]}`"), ("both", smtree, "'both'"),
+                             ("parent", os.path.join(d, "sm-empty-tree"), f"{SUBAGENT_MEMORY_PLANTS['parent'][0]} for")):
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                cmd_subagent_memory_plant(what, tree)
+            stopped_plant = None
+        except SystemExit as e:
+            stopped_plant = str(e.code)
+        check(f"the subagent memory control {what} with no place for it, no such control or no such file, stops",
+              stopped_plant is not None and said in stopped_plant, True)
+
     # The bazel-lock row: parse_bazel_lock on what gen-bazel-lock.ts --check prints, against a tree whose
     # MODULE.bazel.lock records three Cargo files, an environment variable and a repository mapping. The
     # stale line's words are Bazel 9.2.0's (SingleExtensionEvalFunction, RepoRecordedInput), as Job
@@ -4835,7 +5108,8 @@ def selftest():
             ("windows", "windows", ["platforms"]),
             ("rustfmt", "rustfmt", ["rustfmt"]),
             ("membench", "membench", ["membench"]),
-            ("bazel-lock", "bazel-lock", ["bazel-lock"])):
+            ("bazel-lock", "bazel-lock", ["bazel-lock"]),
+            ("subagent-memory", "subagent-memory", ["natives", "subagent-memory"])):
         r = plan_out(rows=rows)
         check(f"plan: rows={rows} runs its rows and the jobs they need, and no other",
               (r.get("rows"), json.loads(r.get("jobs", "null"))) if isinstance(r, dict) else r, (want_rows, want_jobs))
@@ -4858,8 +5132,9 @@ def selftest():
         check(f"plan: rows={rows} with silent={silent!r} plant={plant!r}",
               (r.get("silent"), r.get("plant")) if isinstance(r, dict) else "does not run" in r and repr(silent or plant) in r,
               (silent, plant) if ok else True)
-    check("docs, changelog, rustfmt, membench, builtins-lint and bazel-lock are job names silent takes",
-          {"docs", "changelog", "rustfmt", "membench", "builtins-lint", "bazel-lock"} <= set(all_job_names()), True)
+    check("docs, changelog, rustfmt, membench, builtins-lint, bazel-lock and subagent-memory are job names silent takes",
+          {"docs", "changelog", "rustfmt", "membench", "builtins-lint", "bazel-lock", "subagent-memory"}
+          <= set(all_job_names()), True)
     # Each plant lands where the job's tool reads it.
     ptree = os.path.join(d, "ptree")
     for what, body in (("docs", "//! pi-shell\n#![allow(x)]\nmod a;\npub mod bash;\npub mod b;\n"),
@@ -6019,7 +6294,13 @@ def selftest():
           "2 UNKNOWN, a fault outranking a row that could not be read, 2 for a summary that stopped), the known and flaky "
           "entries, skip-forms and skip-lines with their controls, the gVisor rows and their known skips, the "
           "docs and changelog rows with their planted controls, the builtins-lint row's lift, readers, sorting "
-          "and plant, the bazel-lock row's reading of Bazel and its plant, the Rust tests' rows from their jobs' "
+          "and plant, the bazel-lock row's reading of Bazel and its plant, the subagent memory row's reading of "
+          "the test's result record, its growth recomputed from the processes it lists (an other process counted, "
+          "a record that disagrees with its lists or whose lists are not two samples of one run rejected), bun's "
+          "summary and the script's sweep (the rss control's metric, a record without smaps_rollup, a teardown "
+          "error beside a FAIL record and a failed sweep rejected; a skip for want of smaps_rollup named apart from "
+          "the unset gate) and its four controls, "
+          "the Rust tests' rows from their jobs' "
           "conclusions, the row selection (its jobs from the workflow's needs, the cut's every row, a control "
           "on a row that does not run), the summary's NOT RUN rows and verdict line, its first-seen comparison "
           "with the previous cut's report (a new finding listed, one at both cuts not, UNKNOWN for a report that "
@@ -6152,6 +6433,242 @@ def parse_membench(unit, out, err, exit_code, secs, build_exit, build_log, row="
         failures = misses or [f"exit {exit_code}: {why or 'no error line'}"]
         return r("FAIL", len(passes), failures, note=counted + (f" ({why})" if exit_code != "0" and why else ""))
     return r("PASS", len(passes), note=counted)
+
+
+# The subagent memory row (subagent-memory.sh): Oh My Pi's memory test of 100 task subagents on the
+# main thread, each holding the Python kernel its first eval started, run once by `bun test` with
+# SUBAGENT_MEMORY_GATE=100. The test prints its figures on lines that start
+# SUBAGENT_MEMORY_PREFIX: one for each sample while the helpers run (`t=`), one for each sample once
+# every helper waits at the barrier, then the run's own (its workload, its baseline, its deciding
+# sample). Only once its teardown has seen every process of the run exit does it print its result
+# record (SUBAGENT_MEMORY_RESULT and one JSON object holding every figure of the verdict and each
+# process it counted at the deciding sample and at the baseline), and then its own PASS or FAIL line,
+# which the reader does not trust.
+SUBAGENT_MEMORY_UNIT = "packages/coding-agent/test/subagent-memory.integration.test.ts"
+# The test's gate: without it the test skips itself. A PI_TEST_ name, which the repository's test
+# preload (scripts/test-env.ts) keeps while it clears the other PI_ names.
+SUBAGENT_MEMORY_GATE = "PI_TEST_SUBAGENT_MEMORY_HELPERS"
+SUBAGENT_MEMORY_PREFIX = "subagent memory: "
+SUBAGENT_MEMORY_RESULT = SUBAGENT_MEMORY_PREFIX + "result "
+# What the test prints, then its reason, when it skips itself on a host that cannot give a verdict
+# (100 helpers without /proc/self/smaps_rollup), rather than for want of the gate.
+SUBAGENT_MEMORY_SKIPPED = SUBAGENT_MEMORY_PREFIX + "skipped: "
+# The row's measurement: what a result record must hold to be judged.
+SUBAGENT_MEMORY_HELPERS = 100
+SUBAGENT_MEMORY_BASH_CALLS = 20
+SUBAGENT_MEMORY_PAYLOAD_BYTES = 40 * 1024
+SUBAGENT_MEMORY_BARRIER_SAMPLES = 3
+SUBAGENT_MEMORY_BOUND = 4 * 1024 ** 3
+SUBAGENT_MEMORY_FIELDS = ("helpers", "bash_calls", "payload_bytes", "baseline", "parent", "kernels", "others", "growth",
+                          "bound", "barrier_samples", "kernel_count")
+# The one error a FAIL may carry: the test's assertion of the bound, after its result record.
+SUBAGENT_MEMORY_BOUND_ERROR = "error: expect(received).toBeLessThanOrEqual(expected)"
+# The test's controls (subagent-memory-plant): (file, anchor, text). The text goes in after the first
+# line that holds the anchor, at that line's indent, or, for rss, takes the anchor's place in it. other
+# starts, once the baseline is taken, a process with the run's marker that is no kernel and holds 4.5 GiB.
+SUBAGENT_MEMORY_PLANTS = {
+    "parent": ("packages/coding-agent/src/task/executor.ts", "sessionCreatedAt = performance.now();",
+               "((globalThis as { subagentMemoryPlant?: Buffer[] }).subagentMemoryPlant ??= [])"
+               ".push(Buffer.alloc(45 * 1024 * 1024, 1));"),
+    "kernel": ("packages/coding-agent/src/eval/py/runner.py", "from __future__ import annotations",
+               '_subagent_memory_plant = b"\\x01" * (45 * 1024 * 1024)'),
+    "rss": (SUBAGENT_MEMORY_UNIT, 'const MEASURE = "Pss";', 'const MEASURE = "Rss";'),
+    "other": (SUBAGENT_MEMORY_UNIT, "const growthOf = ",
+              'Bun.spawn([python, "-c", "import time\\ndata = b\'x\' * (4608 << 20)\\ntime.sleep(3600)"], '
+              '{ env: { ...process.env, TMPDIR: tmp }, stdin: "ignore", stdout: "ignore", stderr: "ignore" });'),
+}
+SUBAGENT_MEMORY_ROLES = ("parent", "kernel", "other")
+
+
+def bun_summary(printed):
+    """bun test's summary in PRINTED: (tests, files, {word: count}) from its one `Ran N tests across M
+    files.` line and the count lines just above it (`1 pass`, `0 fail`, `1 skip`, ...), or None when
+    there is not exactly one such line, as when bun did not finish."""
+    ran = [i for i, line in enumerate(printed) if re.match(r"^Ran \d+ tests? across \d+ files?\.", line)]
+    if len(ran) != 1:
+        return None
+    tests, files = (int(n) for n in re.findall(r"\d+", printed[ran[0]])[:2])
+    start = ran[0]
+    while start > 0 and re.match(r"^\s*\d+ \S", printed[start - 1]):
+        start -= 1
+    counts = {m.group(2): int(m.group(1))
+              for m in (re.match(r"^\s*(\d+) (\S.*?)\s*$", line) for line in printed[start:ran[0]])}
+    return tests, files, counts
+
+
+def parse_subagent_memory(unit, log, exit_code, secs, sweep_exit, sweep_log, row="subagent-memory"):
+    """One `bun test` of the subagent memory test (LOG, its stdout and stderr), then the script's sweep
+    of the run's processes (SWEEP_EXIT, and SWEEP_LOG, what it printed). The lines the test printed
+    after its run (each SUBAGENT_MEMORY_PREFIX line but the samples while the helpers run) are kept as
+    bench_lines, which the summary lists. The verdict is the reader's own, from the test's one result
+    record: metric Pss, the row's workload (100 helpers, at least 20 bash calls of 40 KiB each), 100
+    kernels, at least 3 barrier samples, the bound 4 GiB, smaps_rollup true, a verdict of PASS or FAIL,
+    and the processes it counted at the deciding sample and at the baseline, each with its pid, start
+    time, role (parent, kernel or other: any other process with the run's marker) and memory. The
+    growth is the reader's sum over the deciding sample's processes less the sum over the baseline's;
+    the record's growth, baseline, parent, kernels, others, kernel count and Pss and resident-sum growths
+    must each equal what those lists give, the lists two samples of one run (one parent in each, the same
+    pid and start time in both, no pid twice in either, each figure its Pss, no kernel at the baseline).
+    At most the bound passes, and the record's verdict must agree. PASS also needs bun's exit 0 and its
+    finished summary of one test in one file with `1 pass`, `0 fail` and no skip or todo; FAIL needs exit
+    1, `0 pass`, `1 fail` and the bound's assertion as the test's only error. Both need the sweep's exit
+    0: a process of the run that the sweep could not end, or any other error of it, leaves no verdict.
+    Anything else is UNKNOWN, why named: no log; the time bound or a signal; a test that skipped itself
+    (no record, and bun's summary with a skip or no test: for the reason its SUBAGENT_MEMORY_SKIPPED line
+    names, a host without smaps_rollup, or else SUBAGENT_MEMORY_GATE did not reach it); no
+    record or two (the test stopped before a complete measurement at the barrier or a verified teardown,
+    or did not run); a record of another metric (the rss control) or that breaks another of those rules
+    (another count of helpers, or a host without smaps_rollup, gives no verdict); a record that disagrees
+    with its lists or whose lists are not two samples of one run; an exit or summary that disagrees;
+    another error beside a FAIL record; or a failed sweep."""
+    shown = []
+
+    def r(status, failures=(), note=""):
+        res = result(row, unit, "runner", status, exit_code, secs, int(status == "PASS"), len(failures),
+                     failures=failures, note=note)
+        res["bench_lines"] = list(shown)
+        return res
+
+    printed = read_lines(log)
+    if printed is None:
+        return r("UNKNOWN", note="no log of the test's run")
+    shown = [line.replace("`", "'") for line in printed
+             if line.startswith(SUBAGENT_MEMORY_PREFIX) and not line.startswith(SUBAGENT_MEMORY_PREFIX + "t=")]
+    if sweep_exit != "0":
+        said = [line.strip() for line in read_lines(sweep_log) or () if line.strip()]
+        why = next((line for line in said if "error:" in line), said[-1] if said else "no log of the sweep")
+        return r("UNKNOWN", note=f"the sweep of the run's processes failed (exit {sweep_exit}): {why[:300]}")
+    error = next((line.strip() for line in printed if line.lstrip().startswith("error:")), "")[:300]
+    if stopped(exit_code):
+        return r("UNKNOWN", note=f"exit {exit_code}: the time bound or a signal ended the test")
+    records = [line[len(SUBAGENT_MEMORY_RESULT):] for line in printed if line.startswith(SUBAGENT_MEMORY_RESULT)]
+    summary = bun_summary(printed)
+    if not records and summary is not None and (summary[0] == 0 or summary[2].get("skip", 0) > 0):
+        tests, _, counts = summary
+        counted = ", ".join(f"{n} {k}" for k, n in counts.items())
+        why = next((line[len(SUBAGENT_MEMORY_SKIPPED):] for line in printed if line.startswith(SUBAGENT_MEMORY_SKIPPED)),
+                   f"{SUBAGENT_MEMORY_GATE} did not reach it")
+        return r("UNKNOWN", note=f"the test was skipped: {why} (bun: " + ("0 tests; " if tests == 0 else "") + f"{counted})")
+    if len(records) != 1:
+        return r("UNKNOWN", note=f"exit {exit_code}, and the test printed {len(records)} result records, not one"
+                 + (f": {error}" if error else ""))
+    try:
+        rec = json.loads(records[0])
+    except ValueError:
+        rec = None
+    if not isinstance(rec, dict):
+        return r("UNKNOWN", note="the test's result record is no JSON object")
+    if rec.get("metric") != "Pss":
+        figures = ", ".join(f"{k} {rec[k]}" for k in ("growth", "pss_growth", "rss_growth", "bound") if k in rec)
+        return r("UNKNOWN", note=f"the result's metric is {rec.get('metric')!r}, not 'Pss'"
+                 + (f" ({figures})" if figures else ""))
+    lacking = [k for k in SUBAGENT_MEMORY_FIELDS if not (isinstance(rec.get(k), int) and not isinstance(rec.get(k), bool))]
+    if lacking:
+        return r("UNKNOWN", note="the result record has no whole number for " + ", ".join(lacking))
+    broken = [f"{k} {rec.get(k)}, {why}" for k, ok, why in (
+        ("helpers", rec["helpers"] == SUBAGENT_MEMORY_HELPERS, f"not {SUBAGENT_MEMORY_HELPERS}"),
+        ("bash_calls", rec["bash_calls"] >= SUBAGENT_MEMORY_BASH_CALLS, f"under {SUBAGENT_MEMORY_BASH_CALLS}"),
+        ("payload_bytes", rec["payload_bytes"] == SUBAGENT_MEMORY_PAYLOAD_BYTES, f"not {SUBAGENT_MEMORY_PAYLOAD_BYTES}"),
+        ("kernel_count", rec["kernel_count"] == SUBAGENT_MEMORY_HELPERS, f"not {SUBAGENT_MEMORY_HELPERS}"),
+        ("barrier_samples", rec["barrier_samples"] >= SUBAGENT_MEMORY_BARRIER_SAMPLES,
+         f"under {SUBAGENT_MEMORY_BARRIER_SAMPLES}"),
+        ("bound", rec["bound"] == SUBAGENT_MEMORY_BOUND, f"not {SUBAGENT_MEMORY_BOUND}"),
+        ("smaps_rollup", rec.get("smaps_rollup") is True, "not true"),
+        ("verdict", rec.get("verdict") in ("PASS", "FAIL"), "not PASS or FAIL")) if not ok]
+    if broken:
+        return r("UNKNOWN", note="the result record is not the row's measurement: " + "; ".join(broken))
+    lists = {}
+    for key in ("processes", "baseline_processes"):
+        entries = rec.get(key)
+        if not isinstance(entries, list) or not all(
+                isinstance(e, dict) and e.get("role") in SUBAGENT_MEMORY_ROLES
+                and all(isinstance(e.get(k), int) and not isinstance(e.get(k), bool)
+                        for k in ("pid", "start", "measured", "pss", "rss")) for e in entries):
+            return r("UNKNOWN", note=f"the result record's {key} is no list of counted processes, each with a whole "
+                     "pid, start, measured, pss and rss and a role of parent, kernel or other")
+        lists[key] = entries
+    procs, base = lists["processes"], lists["baseline_processes"]
+    unlike = []
+    for key, entries in lists.items():
+        parents = sum(e["role"] == "parent" for e in entries)
+        if parents != 1:
+            unlike.append(f"{key} has {parents} parents, not one")
+        if len({e["pid"] for e in entries}) != len(entries):
+            unlike.append(f"{key} counts a pid twice")
+        if any(e["measured"] != e["pss"] for e in entries):
+            unlike.append(f"{key} has a figure that is not its Pss")
+    if any(e["role"] == "kernel" for e in base):
+        unlike.append("baseline_processes counts a kernel")
+    parent_of = {key: [(e["pid"], e["start"]) for e in entries if e["role"] == "parent"] for key, entries in lists.items()}
+    if not unlike and parent_of["processes"] != parent_of["baseline_processes"]:
+        unlike.append(f"the baseline's parent (pid, start) {parent_of['baseline_processes'][0]} is not the deciding "
+                      f"sample's {parent_of['processes'][0]}")
+    if unlike:
+        return r("UNKNOWN", note="the result record's processes are not two samples of one run: " + "; ".join(unlike))
+
+    def total(entries, field="measured", role=None):
+        return sum(e[field] for e in entries if role is None or e["role"] == role)
+
+    growth = total(procs) - total(base)
+    listed = {"growth": growth, "baseline": total(base), "parent": total(procs, role="parent"),
+              "kernels": total(procs, role="kernel"), "others": total(procs, role="other"),
+              "kernel_count": sum(e["role"] == "kernel" for e in procs),
+              "pss_growth": total(procs, "pss") - total(base, "pss"),
+              "rss_growth": total(procs, "rss") - total(base, "rss")}
+    disagree = [f"{k} {rec.get(k)}, not {v}" for k, v in listed.items() if rec.get(k) != v]
+    if disagree:
+        return r("UNKNOWN", note="the result record disagrees with the processes it lists (the deciding sample's "
+                 "less the baseline's): " + "; ".join(disagree))
+    over = growth > SUBAGENT_MEMORY_BOUND
+    cmp = ">" if over else "<="
+    said = (f"growth {growth / 1024 ** 3:.2f} GiB {cmp} 4.00 GiB ({growth} {cmp} {SUBAGENT_MEMORY_BOUND} bytes), "
+            f"the Pss of the parent, its {listed['kernel_count']} kernels and "
+            f"{sum(e['role'] == 'other' for e in procs)} other process(es) with the run's marker at the largest of "
+            f"{rec['barrier_samples']} barrier samples less that of the {len(base)} at the baseline; the sum of "
+            f"resident sizes grew {listed['rss_growth']} bytes")
+    verdict = "FAIL" if over else "PASS"
+    if rec.get("verdict") != verdict:
+        return r("UNKNOWN", note=f"the result record's verdict is {rec.get('verdict')!r} with {said}")
+    if summary is None:
+        return r("UNKNOWN", note=f"{verdict} by the record, with exit {exit_code}, but bun printed no finished "
+                 "summary (one `Ran N tests across M files.` line)" + (f": {error}" if error else ""))
+    tests, files, counts = summary
+    want = ("1", 0, 1) if over else ("0", 1, 0)
+    if (exit_code, tests, files, counts.get("pass"), counts.get("fail"), counts.get("skip", 0),
+            counts.get("todo", 0)) != (want[0], 1, 1, want[1], want[2], 0, 0):
+        counted = ", ".join(f"{n} {k}" for k, n in counts.items())
+        return r("UNKNOWN", note=f"{verdict} by the record, but bun's exit {exit_code} and summary ({tests} test(s) "
+                 f"across {files} file(s); {counted}) are not exit {want[0]} with one test in one file, "
+                 f"{want[1]} pass, {want[2]} fail and no skip or todo")
+    if over:
+        errors = [line.strip() for line in printed if line.lstrip().startswith("error:")]
+        if errors != [SUBAGENT_MEMORY_BOUND_ERROR]:
+            return r("UNKNOWN", note="FAIL by the record, but the test's errors are not the bound's assertion alone: "
+                     + ("; ".join(errors)[:300] or "no error line"))
+        return r("FAIL", [said], note=f"exit {exit_code}")
+    return r("PASS", note=said)
+
+
+def cmd_subagent_memory_plant(what, tree):
+    """Puts one of the subagent memory test's controls (SUBAGENT_MEMORY_PLANTS) in TREE and prints where."""
+    if what not in SUBAGENT_MEMORY_PLANTS:
+        sys.exit(f"::error::no subagent memory control '{what}' (one of {', '.join(SUBAGENT_MEMORY_PLANTS)})")
+    path, anchor, text = SUBAGENT_MEMORY_PLANTS[what]
+    p = os.path.join(tree, path)
+    try:
+        lines = open(p, encoding="utf-8").read().split("\n")
+    except OSError as e:
+        sys.exit(f"::error::{path} for the subagent memory control '{what}': {e.strerror}")
+    at = next((i for i, line in enumerate(lines) if anchor in line), None)
+    if at is None:
+        sys.exit(f"::error::{path} has no line holding `{anchor}` for the subagent memory control '{what}'")
+    if what == "rss":
+        lines[at] = lines[at].replace(anchor, text)
+    else:
+        at += 1
+        lines.insert(at, lines[at - 1][:len(lines[at - 1]) - len(lines[at - 1].lstrip())] + text)
+    open(p, "w", encoding="utf-8").write("\n".join(lines))
+    print(f"PLANT subagent-memory {what}: {path}:{at + 1}: {text}")
 
 
 def parse_docs(unit, stream, log, exit_code, secs, row="docs"):
@@ -7253,6 +7770,10 @@ def main(argv):
         cmd_plant(*a)
     elif c == "bazel-lock":
         print(json.dumps(parse_bazel_lock(*a)))
+    elif c == "subagent-memory":
+        print(json.dumps(parse_subagent_memory(*a)))
+    elif c == "subagent-memory-plant":
+        cmd_subagent_memory_plant(*a)
     elif c == "previous-report":
         previous_report(*a)
     elif c == "rust-findings":
