@@ -2216,11 +2216,11 @@ impl FileHandle for BytesHandle {
 	}
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn utilities_read_provider_files() {
+/// A session in the current directory whose filesystem serves [`Notes`].
+fn notes_session() -> Session {
 	let vfs = VfsFs::new(pi_vfs::Fs::new(Arc::new(Notes)), tokio::runtime::Handle::current());
 	let cwd = std::env::current_dir().unwrap();
-	let mut s = Session::new(SessionConfig {
+	Session::new(SessionConfig {
 		env:             env_with(&[]),
 		cwd:             BString::from(cwd.as_os_str().as_bytes()),
 		fs:              Box::new(vfs.clone()),
@@ -2229,9 +2229,34 @@ async fn utilities_read_provider_files() {
 		output_decoding: None,
 		term_grace:      crate::host::TERM_GRACE,
 	})
-	.unwrap();
+	.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn utilities_read_provider_files() {
+	let mut s = notes_session();
 	assert_eq!(out(&mut s, "sort mem://notes").await, "apple\npear\n");
 	assert_eq!(out(&mut s, "head -n1 mem://notes").await, "pear\n");
 	assert_eq!(out(&mut s, "cat mem://notes | sort | head -n1").await, "apple\n");
 	assert_eq!(out(&mut s, "x=$(sort mem://notes); echo \"[$x]\"").await, "[apple\npear]\n");
+}
+
+/// zsh's `sysseek` on a provider file that cannot take the seek (`-w end`:
+/// the provider's length is not the shell's to know) fails with status 2
+/// and records `ESPIPE`, so `syserror` prints the host's text for it
+/// (`Illegal seek`), as for a pipe, not errno 0's (`Success`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sysseek_on_an_unseekable_provider_file_records_espipe() {
+	let mut s = notes_session();
+	let ran = run(
+		&mut s,
+		"emulate zsh -c 'zmodload zsh/system; exec 3< mem://notes; sysseek -u 3 -w end 0; echo $?; \
+		 syserror'",
+	)
+	.await;
+	let espipe = crate::bash::diag::strerror(&io::Error::from_raw_os_error(libc::ESPIPE));
+	assert_eq!(
+		(ran.status, ran.stdout.as_str(), ran.stderr.as_str()),
+		(0, "2\n", format!("{espipe}\n").as_str())
+	);
 }

@@ -4898,6 +4898,17 @@ fn builtin_zsh_stop(
 	flow
 }
 
+/// A command name the engine runs as a path rather than looking up: it has
+/// a `/`, or, on Windows, a `\`. As upstream main has it
+/// (`crates/shell/src/bash/vm/command.rs`). Without it `exec
+/// 'C:\…\sh.exe'` — what the extras hand over for `find -exec sh …` —
+/// searched `$PATH` for that whole spelling and reported `not found`.
+fn names_path(k: &Kernel, name: &[u8]) -> bool {
+	name.contains(&b'/')
+		|| (k.engine.config().platform == crate::bash::ids::Platform::Windows
+			&& name.contains(&b'\\'))
+}
+
 /// `exec [-cl] [-a name] [command [arg …]]`: without a command its
 /// redirections stay in effect; with one, the command (an external, found
 /// on `PATH`) replaces the shell, which exits with its status.
@@ -4981,7 +4992,7 @@ fn exec_builtin(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line: u32) -> O
 		// (then the shell exits); only `posixbuiltins` limits it to
 		// externals.
 		None
-	} else if name.contains(&b'/') {
+	} else if names_path(k, &name) {
 		Some(Target::External(absolute(&vp.cwd, &name)))
 	} else {
 		Some(Target::Search)

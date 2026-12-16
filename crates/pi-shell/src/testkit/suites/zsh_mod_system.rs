@@ -97,6 +97,43 @@ fn zsh_mod_system_syserror() {
 	assert_eq!(st, 0);
 }
 
+/// `syserror` (the recorded errno) after a write to a pipe whose reader has
+/// gone: `EPIPE`, not 0.
+#[test]
+fn zsh_mod_system_syswrite_to_a_closed_pipe_is_epipe() {
+	let (out, err, st) = zsh(
+		"zmodload zsh/system; { syswrite x; echo \"st=$?\" >&2; syserror; syserror -e v; echo \
+		 \"[$v]\" >&2; } | :",
+	);
+	assert_eq!(out, "");
+	assert_eq!(err, "st=2\nBroken pipe\n[Broken pipe]\n");
+	assert_eq!(st, 0);
+}
+
+/// `syserror` prints glibc's texts on glibc Linux and, from its own table,
+/// on Windows: a number the table has always had, one it once lacked
+/// (`EIO`, `EPIPE`), and one outside it. Elsewhere `syserror` prints the
+/// host libc's own texts: musl's `EIO` is `I/O error`, and macOS's 41 is
+/// `EPROTOTYPE`.
+#[test]
+#[cfg_attr(
+	not(any(windows, all(target_os = "linux", target_env = "gnu"))),
+	ignore = "`strerror` texts are glibc's"
+)]
+fn zsh_mod_system_syserror_texts_match_glibc() {
+	let (out, err, st) = zsh(
+		"zmodload zsh/system; syserror ENOENT; syserror EIO; syserror 32; syserror ELOOP; syserror \
+		 41; syserror ENOTRECOVERABLE; syserror 134; syserror 0",
+	);
+	assert_eq!(out, "");
+	assert_eq!(
+		err,
+		"No such file or directory\nInput/output error\nBroken pipe\nToo many levels of symbolic \
+		 links\nUnknown error 41\nState not recoverable\nUnknown error 134\nSuccess\n"
+	);
+	assert_eq!(st, 0);
+}
+
 #[test]
 fn zsh_mod_system_sysread_from_pipes() {
 	let (out, err, st) = zsh(

@@ -520,10 +520,10 @@ impl Lookup {
 	/// applied to the utility's `PATH`.
 	fn find(&self, changes: &[EnvChange], name: &OsStr, cwd: &Path) -> io::Result<PathBuf> {
 		if has_separator(name) {
-			return match executable(&cwd.join(name)) {
-				Some(true) => Ok(cwd.join(name)),
-				Some(false) => Err(io::ErrorKind::PermissionDenied.into()),
-				None => Err(io::ErrorKind::NotFound.into()),
+			return match candidate(&cwd.join(name)) {
+				Candidate::Exec(path) => Ok(path),
+				Candidate::Denied => Err(io::ErrorKind::PermissionDenied.into()),
+				Candidate::Missing => Err(io::ErrorKind::NotFound.into()),
 			};
 		}
 		let path = changes
@@ -537,11 +537,10 @@ impl Lookup {
 			.unwrap_or(DEFAULT_PATH);
 		let mut denied = false;
 		for dir in std::env::split_paths(OsStr::new(path)) {
-			let candidate = cwd.join(dir).join(name);
-			match executable(&candidate) {
-				Some(true) => return Ok(candidate),
-				Some(false) => denied = true,
-				None => {},
+			match candidate(&cwd.join(dir).join(name)) {
+				Candidate::Exec(path) => return Ok(path),
+				Candidate::Denied => denied = true,
+				Candidate::Missing => {},
 			}
 		}
 		let kind = if denied {
@@ -598,20 +597,52 @@ fn has_separator(name: &OsStr) -> bool {
 	bytes.contains(&b'/') || (cfg!(windows) && bytes.contains(&b'\\'))
 }
 
-/// `Some(true)` for an executable file at `path`, `Some(false)` for a file
-/// that is not executable, `None` for nothing (or a directory).
-#[cfg(unix)]
-fn executable(path: &Path) -> Option<bool> {
-	use std::os::unix::fs::PermissionsExt as _;
-	let meta = std::fs::metadata(path)
-		.ok()
-		.filter(std::fs::Metadata::is_file)?;
-	Some(meta.permissions().mode() & 0o111 != 0)
+/// What a looked-up path runs.
+enum Candidate {
+	/// The file that runs, at the spelling that exists: off Unix that is
+	/// the name `.exe` completes (`tool` is `tool.exe`), which the caller
+	/// must run, since the shell runs a path with a separator as written.
+	Exec(PathBuf),
+	/// A file that exists and cannot be executed.
+	#[cfg_attr(not(unix), expect(dead_code, reason = "only Unix has execute bits"))]
+	Denied,
+	/// Nothing (or a directory).
+	Missing,
 }
 
+/// What the file at `path` is ([`Candidate`]).
+#[cfg(unix)]
+fn candidate(path: &Path) -> Candidate {
+	use std::os::unix::fs::PermissionsExt as _;
+	let Some(meta) = std::fs::metadata(path)
+		.ok()
+		.filter(std::fs::Metadata::is_file)
+	else {
+		return Candidate::Missing;
+	};
+	if meta.permissions().mode() & 0o111 == 0 {
+		return Candidate::Denied;
+	}
+	Candidate::Exec(path.to_path_buf())
+}
+
+/// Off Unix there is no execute bit: the file itself runs, else the file
+/// with `.exe` appended, as a shell's `PATHEXT` search appends it (so
+/// `python3.11` finds `python3.11.exe`, not `python3.exe`, which
+/// `Path::with_extension` would name). As upstream main has it
+/// (`crates/shell/src/tools/extra.rs`).
 #[cfg(not(unix))]
-fn executable(path: &Path) -> Option<bool> {
-	(path.is_file() || path.with_extension("exe").is_file()).then_some(true)
+fn candidate(path: &Path) -> Candidate {
+	if path.is_file() {
+		return Candidate::Exec(path.to_path_buf());
+	}
+	let mut exe = path.as_os_str().to_owned();
+	exe.push(".exe");
+	let exe = PathBuf::from(exe);
+	if exe.is_file() {
+		return Candidate::Exec(exe);
+	}
+	Candidate::Missing
 }
 
 #[cfg(test)]
@@ -632,5 +663,33 @@ mod tests {
 		assert!(!is_name("1x"));
 		assert!(!is_name("a-b"));
 		assert!(!is_name(""));
+	}
+
+	/// The lookup reports the file that runs, not the name it was asked
+	/// for: off Unix `tool` is `tool.exe`, and the shell runs a path with a
+	/// separator as written, so `<dir>/tool` would run nothing. Nothing and
+	/// a directory are missing; on Unix a file without an execute bit is
+	/// refused (off Unix there is no execute bit to read).
+	#[test]
+	fn a_lookup_reports_the_file_that_runs() {
+		let root = tempfile::tempdir().expect("tempdir");
+		let dir = root.path();
+		let tool = dir.join(if cfg!(windows) { "tool.exe" } else { "tool" });
+		std::fs::write(&tool, b"#!/bin/sh\n").expect("tool");
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::PermissionsExt as _;
+			std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755))
+				.expect("executable");
+		}
+		let found = candidate(&dir.join("tool"));
+		assert!(matches!(&found, Candidate::Exec(path) if *path == tool), "{}", tool.display());
+		assert!(matches!(candidate(&dir.join("missing")), Candidate::Missing));
+		assert!(matches!(candidate(dir), Candidate::Missing), "a directory runs nothing");
+		#[cfg(unix)]
+		{
+			std::fs::write(dir.join("notes.txt"), b"plain\n").expect("notes.txt");
+			assert!(matches!(candidate(&dir.join("notes.txt")), Candidate::Denied));
+		}
 	}
 }

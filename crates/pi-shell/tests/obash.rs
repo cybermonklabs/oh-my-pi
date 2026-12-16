@@ -192,20 +192,31 @@ show "$1"
 /// descriptor afterwards (a group's stdin, `<&3`) starts right after the
 /// lines `read` consumed, and a `read` after the external goes on from where
 /// the external stopped.
+///
+/// The externals are obash itself (`$2`), the one program every platform
+/// this runs on has at a path the test knows: `/usr/bin/true`, `/usr/bin/wc`
+/// and `/usr/bin/tr` are Unix's. Each count is still the first stage of a
+/// pipeline, so the descriptor goes to an external pipeline stage, not only
+/// to a lone external.
 #[test]
 fn externals_start_where_read_stopped() {
 	let dir = tempfile::tempdir().unwrap();
 	let file = dir.path().join("lines");
 	let text: String = (1..=5000).map(|i| format!("line {i}\n")).collect();
 	fs::write(&file, text).unwrap();
-	let script = r#"{ read -r a; /usr/bin/true; read -r b; /usr/bin/wc -l | /usr/bin/tr -d ' '; } < "$1"
+	let script = r#"{ read -r a; "$2" -c ':'; read -r b; "$2" -c 'wc -l' | "$2" -c "tr -d ' '"; } < "$1"
 exec 3< "$1"
 read -r -u3 x
-/usr/bin/wc -l <&3 | /usr/bin/tr -d ' '
+"$2" -c 'wc -l' <&3 | "$2" -c "tr -d ' '"
 read -r -u3 y || echo eof
 echo "$a|$b|$x"
 "#;
-	let out = output(obash().args(["-c", script, "sh"]).arg(&file));
+	let out = output(
+		obash()
+			.args(["-c", script, "sh"])
+			.arg(&file)
+			.arg(obash_support::obash_path()),
+	);
 	assert_eq!(String::from_utf8_lossy(&out.stdout), "4998\n4999\neof\nline 1|line 2|line 1\n");
 }
 

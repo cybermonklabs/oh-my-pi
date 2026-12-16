@@ -190,7 +190,7 @@ impl File for PipeReader {
 	}
 
 	fn seek(&mut self, _pos: SeekFrom) -> io::Result<u64> {
-		Err(io::Error::from_raw_os_error(29))
+		Err(espipe())
 	}
 
 	fn kind(&self) -> FileKind {
@@ -236,7 +236,7 @@ impl File for PipeWriter {
 	}
 
 	fn seek(&mut self, _pos: SeekFrom) -> io::Result<u64> {
-		Err(io::Error::from_raw_os_error(29))
+		Err(espipe())
 	}
 
 	fn kind(&self) -> FileKind {
@@ -613,7 +613,7 @@ impl File for Capture {
 	}
 
 	fn seek(&mut self, _pos: SeekFrom) -> io::Result<u64> {
-		Err(io::Error::from_raw_os_error(29))
+		Err(espipe())
 	}
 
 	fn kind(&self) -> FileKind {
@@ -627,6 +627,16 @@ impl File for Capture {
 	fn dup(&self) -> io::Result<Box<dyn File>> {
 		Ok(Box::new(self.clone()))
 	}
+}
+
+/// `ESPIPE`: a pipe cannot seek. Off Unix a raw error number is a host
+/// (Win32) code, whose 29 is another error altogether, so the kind carries
+/// it there (`fsprobe::errno_of` reads it back as `ESPIPE`).
+fn espipe() -> io::Error {
+	#[cfg(unix)]
+	return io::Error::from_raw_os_error(29);
+	#[cfg(not(unix))]
+	return io::Error::from(io::ErrorKind::NotSeekable);
 }
 
 #[cfg(test)]
