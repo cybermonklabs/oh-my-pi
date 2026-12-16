@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, setSystemTime, test, vi } from
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { FetchImpl, Model } from "@oh-my-pi/pi-ai";
+import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai";
+import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import * as compatProviders from "@oh-my-pi/pi-catalog/compat/providers";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { readModelCache, writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
@@ -1055,6 +1056,22 @@ describe("ModelRegistry runtime discovery", () => {
 				[300_000, 290_000],
 				[300_000, 290_000],
 				[272_000, 272_000],
+			]);
+		});
+
+		test("a listed pro alias that does not reason sends no reasoning mode", async () => {
+			writeRawModelsJson({ openai: { baseUrl: `${ROOT}/openai/v1`, ...credentials } });
+			const fetch = routes({
+				[`${ROOT}/openai/v1/models*`]: { data: [{ id: "gpt-5.6-sol-pro", supports_reasoning: false }] },
+			});
+			const registry = newRegistry(fetch);
+			await registry.refreshProvider("openai", "online");
+			const model = registry.find("openai", "gpt-5.6-sol-pro") as Model<"openai-responses"> | undefined;
+			if (!model) throw new Error("Expected the listed gpt-5.6-sol-pro row");
+			const context: Context = { messages: [{ role: "user", content: "hello", timestamp: 0 }] };
+			expect([model.reasoning, buildParams(model, context, undefined, undefined).params.reasoning]).toEqual([
+				false,
+				undefined,
 			]);
 		});
 
