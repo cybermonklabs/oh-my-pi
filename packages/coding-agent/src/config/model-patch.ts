@@ -373,9 +373,13 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 		built.thinking = prefixBinding ? { prefixBinding, ...patch.thinking } : patch.thinking;
 	}
 	// Capacity already includes registry policy and runtime metadata; rebuilding
-	// compat must not replace it with the catalog's baseline limits.
+	// compat must not replace it with the catalog's baseline limits. An output cap
+	// past the window cannot be served: a narrower window caps it, and a wider one
+	// gives back the output the endpoint listed.
 	built.contextWindow = result.contextWindow;
-	built.maxTokens = result.maxTokens;
+	const output = patch.maxTokens ?? result.endpointDescription?.maxTokens ?? result.maxTokens;
+	built.maxTokens =
+		output !== null && result.contextWindow !== null && output > result.contextWindow ? result.contextWindow : output;
 	// Explicit input and cost patches outrank catalog corrections.
 	if (patch.input !== undefined) built.input = patch.input;
 	// Patches never change model identity. Preserve already-resolved pricing,
