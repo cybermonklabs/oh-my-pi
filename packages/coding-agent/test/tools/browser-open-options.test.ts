@@ -64,9 +64,21 @@ describe("browser open options CDP helpers", () => {
 			{ ignoreHttpsErrors: true, allowFileAccess: true },
 		);
 		expect(args).toContain("--hide-scrollbars");
-		expect(args).toContain("--enable-features=WebMCPTesting,DevToolsWebMCPSupport");
 		expect(args).toContain("--ignore-certificate-errors");
 		expect(args).toContain("--allow-file-access-from-files");
+	});
+
+	it("enables the Chrome feature that gives a page document.modelContext, not only the testing one", () => {
+		// Chrome exposes WebMCP behind its own `WebMCP` feature; `WebMCPTesting` only implied it up to
+		// Chrome 156 (runtime_enabled_features.json5: WebMCP implied_by WebMCPTesting), and Chrome 157
+		// and newer dropped that implication, so a browser started with the testing feature alone gets
+		// no `document.modelContext`. `WebMCPTesting` stays for Chrome 156 and older.
+		const features = buildHeadlessLaunchArgs({ width: 800, height: 600 }).flatMap(arg =>
+			arg.startsWith("--enable-features=") ? arg.slice("--enable-features=".length).split(",") : [],
+		);
+		expect(features).toContain("WebMCP");
+		expect(features).toContain("WebMCPTesting");
+		expect(features).toContain("DevToolsWebMCPSupport");
 	});
 
 	it("rejects ignore_https_errors and a downloads folder on the relay before opening a tab", async () => {
