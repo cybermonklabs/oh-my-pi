@@ -327,9 +327,9 @@ describe("ModelRegistry runtime discovery", () => {
 
 	test("keeps the bundled catalog row when a gateway lists only the prefixed id", async () => {
 		// The gateway serves a Claude model only under the `anthropic/` prefix.
-		// The manager maps that prefixed id with its id for a name and text-only
-		// input, so a stripped row would override the bundled catalog row and
-		// take image input away. The bundled row's name and input must survive.
+		// Discovery maps that listing as the bare listing of the bundled model, so
+		// the row keeps the bundled name and image input, and it is sent under the
+		// id the gateway listed: the bare id is one the gateway does not serve.
 		const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
 		expect(bundled).toBeDefined();
 		expect(bundled?.input).toContain("image");
@@ -353,6 +353,7 @@ describe("ModelRegistry runtime discovery", () => {
 		const model = registry.find("anthropic", "claude-sonnet-4-5");
 		expect(model?.name).toBe(bundled?.name);
 		expect(model?.input).toEqual(bundled?.input);
+		expect(model?.requestModelId).toBe("anthropic/claude-sonnet-4-5");
 		expect(registry.find("anthropic", "anthropic/claude-sonnet-4-5")).toBeUndefined();
 	});
 
@@ -779,9 +780,9 @@ describe("ModelRegistry runtime discovery", () => {
 
 	test("drops the prefixed duplicate so the bundled row's image input wins", async () => {
 		// The gateway lists a catalog model both bare and under the `anthropic/`
-		// prefix. Dropping the prefixed duplicate (not the bare row) keeps the
-		// bundled row's image input; keeping the stripped prefixed row would make
-		// the model text-only.
+		// prefix, the prefixed id first. Discovery keeps the bare listing in either
+		// order, so no doubled selector appears and the row keeps the bundled row's
+		// image input.
 		const bundled = getBundledModel("anthropic", "claude-opus-5-5");
 		expect(bundled).toBeDefined();
 		expect(bundled?.input).toContain("image");
