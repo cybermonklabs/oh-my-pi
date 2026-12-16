@@ -2,6 +2,7 @@
  * Agent loop that works with AgentMessage throughout.
  * Transforms to Message[] only at the LLM call boundary.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
 	type AssistantMessage,
 	type AssistantMessageEvent,
@@ -1157,32 +1158,95 @@ function extractIntent(args: Record<string, unknown>): { intent?: string; stripp
 	return { intent: trimmed.length > 0 ? trimmed : undefined, strippedArgs };
 }
 
-/** Configs {@link bindTurnScope} already bound: a host that runs one config twice is not bound twice. */
-const turnBoundConfigs = new WeakSet<AgentLoopConfig>();
+type LoopCallback = (this: unknown, ...args: unknown[]) => unknown;
 
 /**
- * Binds every callback of the loop's config to the turn it runs in ({@link AgentLoopConfig.turnScope}), read when
- * the callback starts. Each function the config holds is wrapped, whatever its name, so every per-turn callback
- * (context sync and transforms, the before-model-call hooks, the tool hooks, the turn-end hook, the queue polls and
- * any added later) runs in the context of the turn that invoked it, as the turn's model sends and tool executions
- * do. A hook that calls a model is then part of that turn: a later turn's never runs in an earlier turn's context.
- * The config is bound in place, once: its owner's callbacks write the run's fields to that same object.
+ * The loop's view of its config: every function the config holds, whatever its name and wherever it is set (an own
+ * field, an inherited method, one the owner sets or replaces while the loop runs), is read through this view as a
+ * wrapper that runs it inside the config's current {@link AgentLoopConfig.turnScope}, read when it is called, with
+ * the receiver its caller used (the config itself for a call through the view). So every per-turn callback (context
+ * sync and transforms, the before-model-call hooks, the tool hooks, the turn-end hook, the queue polls, any added
+ * later) runs in the context of the turn that invoked it, as the turn's model sends and tool executions do. Other
+ * fields and `turnScope` itself read through unchanged, and writes go to the config. The caller's object is never
+ * changed: its functions stay the same values, and a frozen config works.
  */
 export function bindTurnScope(config: AgentLoopConfig): AgentLoopConfig {
-	const turnScope = config.turnScope;
-	if (!turnScope || turnBoundConfigs.has(config)) return config;
-	turnBoundConfigs.add(config);
-	const fields = config as unknown as Record<string, unknown>;
-	for (const [key, value] of Object.entries(config)) {
-		if (typeof value !== "function" || key === "turnScope") continue;
-		fields[key] = (...args: unknown[]) => turnScope(() => Reflect.apply(value, config, args));
-	}
-	return config;
+	// One wrapper per function, so repeated reads of one callback return one value.
+	const wrappers = new WeakMap<LoopCallback, LoopCallback>();
+	const read = (key: PropertyKey): unknown => {
+		const value: unknown = Reflect.get(config, key);
+		if (typeof value !== "function" || key === "turnScope") return value;
+		const callback = value as LoopCallback;
+		let wrapper = wrappers.get(callback);
+		if (!wrapper) {
+			wrapper = function (this: unknown, ...args: unknown[]): unknown {
+				const receiver = this === view ? config : this;
+				const turnScope = config.turnScope;
+				return turnScope
+					? turnScope(() => Reflect.apply(callback, receiver, args))
+					: Reflect.apply(callback, receiver, args);
+			};
+			wrappers.set(callback, wrapper);
+		}
+		return wrapper;
+	};
+	// The proxy's own target is an empty object, so a frozen config's fixed properties bind none of its answers.
+	const view: AgentLoopConfig = new Proxy(Object.create(null) as AgentLoopConfig, {
+		get: (_target, key) => read(key),
+		set: (_target, key, value) => Reflect.set(config, key, value),
+		has: (_target, key) => Reflect.has(config, key),
+		deleteProperty: (_target, key) => Reflect.deleteProperty(config, key),
+		defineProperty: (_target, key, descriptor) => Reflect.defineProperty(config, key, descriptor),
+		ownKeys: () => Reflect.ownKeys(config),
+		getOwnPropertyDescriptor: (_target, key) => {
+			const descriptor = Reflect.getOwnPropertyDescriptor(config, key);
+			if (!descriptor) return undefined;
+			return "value" in descriptor
+				? { ...descriptor, value: read(key), configurable: true }
+				: { ...descriptor, configurable: true };
+		},
+		getPrototypeOf: () => Reflect.getPrototypeOf(config),
+	});
+	return view;
+}
+
+/** Runs a function in the async context an event of the loop was emitted in ({@link eventTurnContext}). */
+export type TurnContextRunner = <R>(fn: () => R) => R;
+
+/** The turn context each event the loop emitted was emitted in, when the config has a `turnScope`. */
+const eventTurnContexts = new WeakMap<AgentEvent, TurnContextRunner>();
+
+/**
+ * The async context `event` was emitted in, captured when the loop emitted it: the turn's context
+ * ({@link AgentLoopConfig.turnScope}, read at that moment) for an event of the loop itself, and the tool's own
+ * context for a tool's update. A consumer delivers the event there, so a listener runs in the turn that emitted
+ * the event even when the owner has moved on to the next turn by the time it is delivered (an owner's turn-end hook
+ * runs as soon as `turn_end` is emitted, before any consumer sees it). Undefined for an event the loop did not
+ * emit, or one of a loop whose config has no `turnScope`.
+ */
+export function eventTurnContext(event: AgentEvent): TurnContextRunner | undefined {
+	return eventTurnContexts.get(event);
+}
+
+/** Records, for each event pushed to `stream`, the turn context it was pushed in, read from `config` at push time. */
+function recordEventTurnContexts(stream: EventStream<AgentEvent, AgentMessage[]>, config: AgentLoopConfig): void {
+	const push = stream.push.bind(stream);
+	stream.push = event => {
+		const turnScope = config.turnScope;
+		if (turnScope && !eventTurnContexts.has(event)) {
+			eventTurnContexts.set(
+				event,
+				turnScope(() => AsyncLocalStorage.snapshot()),
+			);
+		}
+		push(event);
+	};
 }
 
 /**
- * Main loop logic shared by agentLoop and agentLoopContinue, with `config`'s callbacks bound to its turns'
- * context ({@link bindTurnScope}).
+ * Main loop logic shared by agentLoop and agentLoopContinue. The loop reads `config` through its turn-scoped view
+ * ({@link bindTurnScope}) for the whole run, and each event it emits carries the turn context it was emitted in
+ * ({@link eventTurnContext}).
  */
 async function runLoop(
 	currentContext: AgentContext,
@@ -1194,6 +1258,7 @@ async function runLoop(
 	initialMessages: AgentMessage[] = [],
 ): Promise<void> {
 	const config = bindTurnScope(unboundConfig);
+	recordEventTurnContexts(stream, config);
 	const telemetry = resolveTelemetry(config.telemetry, config.sessionId);
 	const invokeAgentSpan = startInvokeAgentSpan(telemetry, config.model);
 	const stepCounter = { count: 0 };
@@ -4826,6 +4891,9 @@ async function executeToolCalls(
 										args: executionArgs,
 										partialResult: coerceToolResult(partialResult).result,
 									};
+									// An update belongs to the turn that started the tool, also one that arrives once
+									// that turn, or the whole run, is over: it carries the tool's own context.
+									if (config.turnScope) eventTurnContexts.set(event, AsyncLocalStorage.snapshot());
 									if (stream.done) config.onDetachedToolUpdate?.(event);
 									else stream.push(event);
 								},

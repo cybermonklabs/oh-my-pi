@@ -14,7 +14,10 @@ export interface GatewayErrorClassification {
  *  0. OpenAI's `cyber_policy` refusal (the shared classifier, which reads the
  *     error's code, its causes and its text) is the request's own error, 400,
  *     whatever status it came with: no credential, route or retry cures it, so
- *     it is never an auth failure or a 5xx a client would send again.
+ *     it is never an auth failure or a 5xx a client would send again. Its
+ *     message names the code (`(code=cyber_policy)`, as the chat path's error
+ *     text does) when the provider's wording leaves it out, so a client behind
+ *     the gateway recognizes the refusal from the body of any route.
  *  1. Honour an explicit numeric `status` property on the thrown error.
  *  2. Parse a status code embedded in the message string. Provider errors
  *     virtually always carry one (`Google API error (400): …`, `HTTP 429`,
@@ -28,7 +31,10 @@ export function classifyGatewayError(err: unknown): GatewayErrorClassification {
 	const message = err instanceof Error ? err.message : String(err);
 
 	// 0. A content refusal, read before any status.
-	if (isCyberPolicyRefusal(err)) return { status: 400, type: "invalid_request_error", message };
+	if (isCyberPolicyRefusal(err)) {
+		const named = isCyberPolicyRefusal(message) ? message : `${message} (code=cyber_policy)`;
+		return { status: 400, type: "invalid_request_error", message: named };
+	}
 
 	// 1. Custom pi-ai errors may attach a numeric `status` property.
 	const statusProp =

@@ -60,13 +60,22 @@ function responsesEndpoint(baseUrl: string): string {
 	return `${baseUrl.replace(/\/+$/, "")}/responses`;
 }
 
-/** A machine token (`cyber_policy`, `invalid_request_error`): the only shape of a body's own text a message names. */
-const MACHINE_TOKEN = /^[a-z0-9_.-]{1,64}$/i;
+/**
+ * The `type`, `code` and `param` values of an OpenAI error body that an HTTP error's message names: the ones this
+ * provider knows. Any other value, whatever its shape (a credential or a private id can look like a machine
+ * token), stays out of the message; the body's code stays on the error's `code` field.
+ */
+const KNOWN_ERROR_VALUES: Readonly<Record<string, true>> = {
+	invalid_request_error: true,
+	invalid_api_key: true,
+	cyber_policy: true,
+};
 
 /**
- * Structured fields from an OpenAI error body, each named only when it is a plain machine token. The free-form
- * `message` is dropped because OpenAI echoes (masked) API keys in 401 messages, and a token's shape keeps a
- * body's text (which the provider writes, not omp) out of a line a person or a model reads.
+ * Structured fields from an OpenAI error body, each named only when its value is one this provider knows
+ * ({@link KNOWN_ERROR_VALUES}). The free-form `message` is dropped because OpenAI echoes (masked) API keys in 401
+ * messages; the body is the provider's text, not omp's, so nothing else of it reaches a line a person or a model
+ * reads.
  */
 function errorDetail(bodyText: string): string {
 	let parsed: unknown;
@@ -79,7 +88,7 @@ function errorDetail(bodyText: string): string {
 	if (!error) return "";
 	const fields = (["type", "code", "param"] as const).flatMap(field => {
 		const value = error[field];
-		return typeof value === "string" && MACHINE_TOKEN.test(value.trim()) ? [`${field}=${value.trim()}`] : [];
+		return typeof value === "string" && Object.hasOwn(KNOWN_ERROR_VALUES, value) ? [`${field}=${value}`] : [];
 	});
 	return fields.length > 0 ? `: ${fields.join(", ")}` : "";
 }

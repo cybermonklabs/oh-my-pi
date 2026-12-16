@@ -1,8 +1,8 @@
 /**
  * `omp auth-gateway stdio`: each routed request is one operation (`refusal-scope.ts`). After OpenAI refuses the
- * request with `cyber_policy`, its walk sends it to no other OpenAI model; an ordinary rejection walks on as
- * before, and the next request reaches the model it names. Only the upstream is a fixture (a local server);
- * synthetic refusals only.
+ * request with `cyber_policy`, its walk sends it to no other OpenAI model and goes on to a model of another family
+ * if the chain has one, else it ends with the refusal; an ordinary rejection walks on as before, and the next
+ * request reaches the model it names. Only the upstream is a fixture (a local server); synthetic refusals only.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { createSelectorRouter } from "@oh-my-pi/pi-coding-agent/cli/auth-gateway-stdio";
@@ -13,8 +13,11 @@ import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 
 const OPENAI = "fixture-openai";
+const ANTHROPIC = "fixture-anthropic";
 const PRIMARY = "gpt-5.5";
 const FALLBACK = "gpt-5.4";
+const SONNET = "claude-sonnet-4-5";
+const HAIKU = "claude-haiku-4-5";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
@@ -25,11 +28,71 @@ afterEach(async () => {
 	}
 });
 
-/**
- * A router over two OpenAI models, `gpt-5.5` then its fallback `gpt-5.4`. The upstream rejects every request to
- * `gpt-5.5` with HTTP 403 and the given error code, and serves `gpt-5.4`; `requests` counts each model's requests.
- */
-function setup(code: string) {
+/** One answered OpenAI Responses reply (an empty one would be retried as empty). */
+function openAiAnswer(): Response {
+	const item = { type: "message", id: "msg_fixture", role: "assistant" };
+	const events = [
+		{ type: "response.output_item.added", output_index: 0, item: { ...item, status: "in_progress", content: [] } },
+		{ type: "response.output_text.delta", output_index: 0, item_id: item.id, delta: "Served" },
+		{
+			type: "response.output_item.done",
+			output_index: 0,
+			item: { ...item, status: "completed", content: [{ type: "output_text", text: "Served" }] },
+		},
+		{
+			type: "response.completed",
+			response: {
+				id: "resp_fixture",
+				status: "completed",
+				usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+			},
+		},
+	];
+	return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+		headers: { "content-type": "text/event-stream" },
+	});
+}
+
+/** One answered Anthropic Messages reply from `model`. */
+function anthropicAnswer(model: string): Response {
+	const usage = { input_tokens: 10, output_tokens: 3, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
+	const events = [
+		{
+			type: "message_start",
+			message: {
+				id: `msg_${model}`,
+				type: "message",
+				role: "assistant",
+				model,
+				content: [],
+				stop_reason: null,
+				stop_sequence: null,
+				usage: { ...usage, output_tokens: 0 },
+			},
+		},
+		{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+		{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: `served by ${model}` } },
+		{ type: "content_block_stop", index: 0 },
+		{ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage },
+		{ type: "message_stop" },
+	];
+	return new Response(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), {
+		headers: { "content-type": "text/event-stream" },
+	});
+}
+
+interface Setup {
+	/** The status and error code the upstream rejects every request to `gpt-5.5` with. */
+	status: number;
+	code: string;
+	/** `gpt-5.5`'s fallback chain. */
+	chain: string[];
+	/** Anthropic models the upstream rejects with HTTP 400 (the request's own fault), instead of answering. */
+	anthropicRejects?: string[];
+}
+
+/** A router over `gpt-5.5` and its chain; `requests` counts each model's requests at the upstream. */
+function setup({ status, code, chain, anthropicRejects = [] }: Setup) {
 	mockSchedulerWaitWithClock();
 	const requests: Record<string, number> = {};
 	const server = Bun.serve({
@@ -41,35 +104,19 @@ function setup(code: string) {
 			if (body.model === PRIMARY) {
 				return Response.json(
 					{ error: { type: "invalid_request_error", code, message: "Synthetic fixture rejection" } },
-					{ status: 403 },
+					{ status },
 				);
 			}
-			// One answered reply (an empty one would be retried as empty).
-			const item = { type: "message", id: "msg_fixture", role: "assistant" };
-			const events = [
-				{
-					type: "response.output_item.added",
-					output_index: 0,
-					item: { ...item, status: "in_progress", content: [] },
-				},
-				{ type: "response.output_text.delta", output_index: 0, item_id: item.id, delta: "Served" },
-				{
-					type: "response.output_item.done",
-					output_index: 0,
-					item: { ...item, status: "completed", content: [{ type: "output_text", text: "Served" }] },
-				},
-				{
-					type: "response.completed",
-					response: {
-						id: "resp_fixture",
-						status: "completed",
-						usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
-					},
-				},
-			];
-			return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""), {
-				headers: { "content-type": "text/event-stream" },
-			});
+			if (new URL(request.url).pathname.endsWith("/messages")) {
+				if (anthropicRejects.includes(body.model)) {
+					return Response.json(
+						{ type: "error", error: { type: "invalid_request_error", message: "Synthetic bad request" } },
+						{ status: 400 },
+					);
+				}
+				return anthropicAnswer(body.model);
+			}
+			return openAiAnswer();
 		},
 	});
 	cleanups.push(() => server.stop(true));
@@ -78,6 +125,7 @@ function setup(code: string) {
 	const authStorage = createInMemoryAuthStorage();
 	cleanups.push(() => authStorage.close());
 	authStorage.keys.setRuntime(OPENAI, "fixture-key");
+	authStorage.keys.setRuntime(ANTHROPIC, "fixture-key");
 	const modelRegistry = new ModelRegistry(authStorage, root.join("models.yml"), {
 		cacheDbPath: root.join("models.db"),
 	});
@@ -96,15 +144,25 @@ function setup(code: string) {
 		baseUrl: server.url.origin,
 		models: [spec(PRIMARY), spec(FALLBACK)],
 	});
+	modelRegistry.registerProvider(ANTHROPIC, {
+		api: "anthropic-messages",
+		apiKey: "fixture-key",
+		baseUrl: server.url.origin,
+		models: [spec(SONNET), spec(HAIKU)],
+	});
 	const settings = Settings.isolated({
 		"retry.maxRetries": 3,
 		"retry.maxDelayMs": 310_000,
-		"retry.fallbackChains": { [`${OPENAI}/${PRIMARY}`]: [`${OPENAI}/${FALLBACK}`] },
+		"retry.fallbackChains": { [`${OPENAI}/${PRIMARY}`]: chain },
 	});
 	const router = createSelectorRouter(authStorage, settings, modelRegistry);
 	cleanups.push(() => router.close());
-	// Both models are of OpenAI's family, so a refusal from the first skips the second.
+	// The refusal skips OpenAI's family; Anthropic's models are of another family.
 	expect([PRIMARY, FALLBACK].map(id => modelRegistry.find(OPENAI, id)?.identity.class)).toEqual(["openai", "openai"]);
+	expect([SONNET, HAIKU].map(id => modelRegistry.find(ANTHROPIC, id)?.identity.class)).toEqual([
+		"anthropic",
+		"anthropic",
+	]);
 	return { requests, router };
 }
 
@@ -121,10 +179,13 @@ function post(model: string): Request {
 	});
 }
 
-describe("omp auth-gateway stdio after an HTTP 403 from the selected OpenAI model", () => {
-	// Control: an ordinary 403 walks on to the fallback, so the refusal row can fail.
+describe("omp auth-gateway stdio after the selected OpenAI model rejects a request", () => {
+	const openAiChain = [`${OPENAI}/${FALLBACK}`];
+	const anthropicChain = [`${ANTHROPIC}/${SONNET}`];
+
+	// Control: an ordinary 403 walks on to the fallback, so the refusal rows can fail.
 	it("walks an ordinary 403 on to the fallback OpenAI model (control)", async () => {
-		const { router, requests } = setup("other_error");
+		const { router, requests } = setup({ status: 403, code: "other_error", chain: openAiChain });
 
 		const response = await router.route(post(PRIMARY));
 
@@ -133,11 +194,11 @@ describe("omp auth-gateway stdio after an HTTP 403 from the selected OpenAI mode
 	});
 
 	it("sends a cyber_policy refusal to no other OpenAI model, and the next request reaches its model", async () => {
-		const { router, requests } = setup("cyber_policy");
+		const { router, requests } = setup({ status: 403, code: "cyber_policy", chain: openAiChain });
 
 		const refused = await router.route(post(PRIMARY));
 
-		// The refused request ends with the refusal: it is not sent again to the fallback OpenAI model.
+		// The chain holds no other family: the request ends with the refusal, sent once.
 		expect(requests).toEqual({ [PRIMARY]: 1 });
 
 		// The next request is an operation of its own: it reaches the model it names.
@@ -145,8 +206,38 @@ describe("omp auth-gateway stdio after an HTTP 403 from the selected OpenAI mode
 		expect(next.status).toBe(200);
 		expect(requests).toEqual({ [PRIMARY]: 1, [FALLBACK]: 1 });
 
-		// The caller is told it is the content's refusal, which no retry cures: not a 5xx it would send again.
+		// The caller is told it is the content's refusal, which no retry cures: not a 5xx it would send again. It is
+		// OpenAI's own refusal: the walk dropped the fallback before trying it, so the send-time guard never had to
+		// skip it (its skip would be the last answer otherwise).
 		expect(refused.status).toBe(400);
-		expect(await refused.text()).toContain("cyber_policy");
+		const text = await refused.text();
+		expect(text).toContain("Synthetic fixture rejection");
+		expect(text).not.toContain("it is not sent to");
+	});
+
+	it.each([400, 403])("walks a cyber_policy refusal at HTTP %d on to a model of another family", async status => {
+		const { router, requests } = setup({ status, code: "cyber_policy", chain: anthropicChain });
+
+		const response = await router.route(post(PRIMARY));
+
+		expect(response.status).toBe(200);
+		expect(await response.text()).toContain(`served by ${SONNET}`);
+		expect(requests).toEqual({ [PRIMARY]: 1, [SONNET]: 1 });
+	});
+
+	// Only the refused attempt walks on: a later candidate's own 400 is the request's fault, as before, and ends
+	// the walk there.
+	it("returns a later candidate's own 400 after the refusal, without trying the next one", async () => {
+		const { router, requests } = setup({
+			status: 403,
+			code: "cyber_policy",
+			chain: [`${ANTHROPIC}/${SONNET}`, `${ANTHROPIC}/${HAIKU}`],
+			anthropicRejects: [SONNET],
+		});
+
+		const response = await router.route(post(PRIMARY));
+
+		expect(response.status).toBe(400);
+		expect(requests).toEqual({ [PRIMARY]: 1, [SONNET]: 1 });
 	});
 });

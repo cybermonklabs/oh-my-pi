@@ -45,6 +45,7 @@ import {
 	agentLoop,
 	agentLoopContinue,
 	createSyntheticToolResultMessage,
+	eventTurnContext,
 	normalizeMessagesForProvider,
 	normalizeTools,
 	resolveOwnedDialectFromEnv,
@@ -1106,9 +1107,11 @@ export class Agent {
 
 	/**
 	 * Wraps everything a turn of this agent's runs does ({@link AgentLoopConfig.turnScope}): each model send, each
-	 * tool execution, every loop callback and the delivery of every event, read when each starts. An owner that
-	 * keeps one async context per turn gives each turn's work that turn's, also when several turns run in one run.
-	 * Unset, they run in the run's context.
+	 * tool execution and every loop callback, read when each starts, and each event, delivered in the context the
+	 * loop emitted it in (`turn_end` in the turn that ended, though the owner's turn-end hook has moved on by then;
+	 * `agent_end` in the context current when the run ended; a tool's update after the run in its tool's turn). An
+	 * owner that keeps one async context per turn gives each turn's work that turn's, also when several turns run in
+	 * one run. Unset, they run in the run's context.
 	 */
 	turnScope: (<T>(fn: () => T) => T) | undefined;
 
@@ -3533,6 +3536,8 @@ export class Agent {
 				: agentLoopContinue(context, config, loopSignal, this.streamFn);
 
 			for await (let event of stream) {
+				// Read before the event is replaced below: the turn context the loop emitted it in.
+				const emittedIn = eventTurnContext(event);
 				if (this.#abortController !== loopAbortController) return;
 				// Withdrawn input the loop already holds for this run never reaches the transcript.
 				if (event.type === "message_start" || event.type === "message_end") {
@@ -3597,7 +3602,7 @@ export class Agent {
 				}
 
 				// Emit to listeners
-				this.#emit(event);
+				this.#emit(event, emittedIn);
 			}
 
 			// Handle any remaining partial message
@@ -3770,10 +3775,16 @@ export class Agent {
 		}
 	}
 
-	#emit(e: AgentEvent) {
-		// An event is delivered in the owner's turn context ({@link turnScope}), read when it is emitted, as the
-		// turn's callbacks run: a listener that calls a model is part of the turn that emitted the event.
-		if (this.turnScope) this.turnScope(() => this.#deliver(e));
+	/**
+	 * Delivers `e` to the listeners. An event the loop emitted is delivered in the turn context it was emitted in
+	 * (`agent-loop.ts eventTurnContext`), whatever turn the owner is in by now: a listener that calls a model is
+	 * part of the turn that emitted the event (its `turn_end` included, after which the owner has already moved on),
+	 * and a tool's update after the run is part of the tool's turn. Any other event (this agent's own error path,
+	 * one an outside caller emits) is delivered in the owner's current turn context ({@link turnScope}).
+	 */
+	#emit(e: AgentEvent, emittedIn = eventTurnContext(e)) {
+		const deliverIn = emittedIn ?? this.turnScope;
+		if (deliverIn) deliverIn(() => this.#deliver(e));
 		else this.#deliver(e);
 	}
 

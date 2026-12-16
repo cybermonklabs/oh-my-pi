@@ -133,4 +133,13 @@ describe("auth-gateway classifyGatewayError", () => {
 			});
 		}
 	});
+
+	// Every gateway route returns the classified message, so it names the refusal's code when the provider's own
+	// text leaves it out, and keeps a text that already names it as it is.
+	it("names the cyber_policy code in the message only when the provider's text does not", () => {
+		const coded = Object.assign(new Error("Request rejected."), { status: 403, code: "cyber_policy" });
+		expect(classifyGatewayError(coded).message).toBe("Request rejected. (code=cyber_policy)");
+		const named = new Error("400 This content was flagged for possible cybersecurity risk.");
+		expect(classifyGatewayError(named).message).toBe(named.message);
+	});
 });

@@ -17,7 +17,7 @@ import { ModelRegistry } from "../config/model-registry";
 import { formatModelStringWithRouting, normalizeModelPatternList, resolveCliModel } from "../config/model-resolver";
 import { Settings } from "../config/settings";
 import { claimRpcInput } from "../modes/rpc/rpc-input";
-import { refusalFilteredCandidates, runInRefusalScope } from "../session/refusal-scope";
+import { newRefusalScope, refusalFilteredCandidates, runInRefusalScope } from "../session/refusal-scope";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
 import { expandOnlineTinyModelFallbacks } from "../tiny/online-candidates";
 
@@ -89,8 +89,9 @@ export function createSelectorRouter(
 		);
 		// The request's whole walk is one operation with a fresh scope: the model-call guard arms it when OpenAI
 		// refuses an attempt, and the shared filter then drops the later OpenAI and unknown-family candidates.
+		const scope = newRefusalScope();
 		return runInRefusalScope(async () => {
-			for (const model of refusalFilteredCandidates(candidates, candidate => candidate)) {
+			for (const model of refusalFilteredCandidates(candidates, candidate => candidate, scope)) {
 				const key = formatModelStringWithRouting(model);
 				routed.set(key, model);
 				const attempt = new Request(req.url, {
@@ -98,13 +99,20 @@ export function createSelectorRouter(
 					headers: req.headers,
 					body: JSON.stringify({ ...body, model: key }),
 				});
+				const refusedBefore = scope.openAiFamilyRefused;
 				response = await router.route(attempt, STDIO_PEER);
+				// This attempt was OpenAI's refusal (the gateway answers it with a 400): the walk goes on to a model
+				// of another family, and ends with the refusal when none is left.
+				if (!refusedBefore && scope.openAiFamilyRefused) {
+					logger.warn("auth-gateway stdio attempt refused", { selector, model: key, status: response.status });
+					continue;
+				}
 				// 400 is the request's own fault and 499 its caller's: another model would fare no better.
 				if (response.status <= 400 || response.status === 499) return response;
 				logger.warn("auth-gateway stdio attempt failed", { selector, model: key, status: response.status });
 			}
 			return response;
-		});
+		}, scope);
 	};
 	return { route, close: () => router.close() };
 }

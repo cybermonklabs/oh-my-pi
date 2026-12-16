@@ -270,6 +270,35 @@ describe("the failure an OpenAI grounded search raises", () => {
 		expect(failure).toBeInstanceOf(SearchProviderError);
 		expect((failure as SearchProviderError).code).toBeUndefined();
 	});
+
+	// An HTTP error's message names its body's `type`, `code` and `param` only when each is a value this provider
+	// knows; any other value (a credential or a private id can look like a machine token) stays out of it, and the
+	// code stays on the error's `code` field.
+	it("keeps unknown type, code and param values of an HTTP error out of the message", async () => {
+		const failure = await searchOpenAIResponses(
+			params(() =>
+				Response.json(
+					{ error: { type: "org-secret_type", code: "sk-test_abc123", param: "acct_private_42", message: "x" } },
+					{ status: 400 },
+				),
+			),
+		).catch((error: unknown) => error);
+
+		expect(failure).toBeInstanceOf(SearchProviderError);
+		const raised = failure as SearchProviderError;
+		expect(raised.code).toBe("sk-test_abc123");
+		expect(raised.message).toBe("OpenAI Responses API rejected the request (400)");
+	});
+
+	it("names known type and code values of an HTTP error, the refusal's code included", async () => {
+		const failure = await searchOpenAIResponses(
+			params(() => Response.json({ error: REFUSAL }, { status: 400 })),
+		).catch((error: unknown) => error);
+
+		expect((failure as SearchProviderError).message).toBe(
+			"OpenAI Responses API rejected the request (400): type=invalid_request_error, code=cyber_policy",
+		);
+	});
 });
 
 /**

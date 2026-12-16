@@ -962,10 +962,12 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	) => Promise<AfterToolCallResult | undefined> | AfterToolCallResult | undefined;
 	/**
 	 * Wraps everything a turn runs: each model send of the loop, each tool execution, and every callback of this
-	 * config, whatever its name ({@link bindTurnScope} binds them once when the loop starts). Each runs inside
-	 * `turnScope(fn)`, which the owner reads when it starts. A host that keeps one async context per turn (a turn's
-	 * refusal scope, say) so gives each turn's work that turn's context, also when several turns run in one run, and
-	 * work a send, a tool or a hook leaves pending stays in the context it started in.
+	 * config, whatever its name (the loop reads the config through {@link bindTurnScope}'s view, which never changes
+	 * the config itself). Each runs inside `turnScope(fn)`, which the owner reads when it starts. Each event the loop
+	 * emits carries the context `turnScope` gave when it was emitted ({@link eventTurnContext}; a tool's update, its
+	 * tool's), so a consumer delivers it there even after the owner moved on. A host that keeps one async context per
+	 * turn (a turn's refusal scope, say) so gives each turn's work that turn's context, also when several turns run
+	 * in one run, and work a send, a tool or a hook leaves pending stays in the context it started in.
 	 */
 	turnScope?: <T>(fn: () => T) => T;
 	/**

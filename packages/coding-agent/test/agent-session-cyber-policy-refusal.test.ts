@@ -806,6 +806,48 @@ describe("AgentSession after a cyber_policy refusal", () => {
 			expect(hookScopes[0]?.openAiFamilyRefused).toBe(true);
 			expect(toolModel.calls).toHaveLength(1);
 		});
+
+		// An event a turn emits is part of that turn: a `turn_end` listener (an extension's `turn_end` handler)
+		// that asks OpenAI and is refused arms the turn that ended, never the next one, though the session moves on
+		// to the next turn's object before the listener runs.
+		it("a turn_end listener's refusal does not block the next turn's request", async () => {
+			const { openai } = models();
+			const listenerModel = createMockModel({ provider: "openai", id: "gpt-5.5", handler: CYBER_POLICY });
+			const noop: AgentTool = {
+				name: "noop",
+				label: "Noop",
+				description: "Does nothing",
+				parameters: type({}),
+				execute: async () => ({ content: [{ type: "text", text: "ok" }] }),
+			};
+			const { live, requested } = startSession({
+				primary: openai,
+				chains: {},
+				tools: [noop],
+				answer: (_model, attempt) =>
+					attempt === 1
+						? { content: [{ type: "toolCall", id: "call_noop", name: "noop", arguments: {} }] }
+						: { content: ["done"] },
+			});
+			const turnEndScopes: Array<RefusalScope | undefined> = [];
+			live.agent.subscribe(event => {
+				if (event.type !== "turn_end" || turnEndScopes.length > 0) return;
+				turnEndScopes.push(activeRefusalScope());
+				void streamSimple(listenerModel, {
+					messages: [{ role: "user", content: "listener question", timestamp: 0 }],
+				})
+					.result()
+					.catch(() => undefined);
+			});
+
+			await live.prompt("One tool turn, then an answer");
+			await live.waitForIdle();
+
+			expect(listenerModel.calls).toHaveLength(1);
+			expect(turnEndScopes[0]?.openAiFamilyRefused).toBe(true);
+			expect(requested).toEqual([selector(openai), selector(openai)]);
+			expect(lastAssistant(live).stopReason).toBe("stop");
+		});
 	});
 
 	// Each turn is an entry point with its own scope object. A request one turn's tool leaves pending arms, when it
