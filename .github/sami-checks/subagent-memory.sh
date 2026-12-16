@@ -38,22 +38,23 @@ stop() {
 }
 # Ends what is left of the run, by the test's own teardown's rules: a process is the run's when its
 # environment holds an entry equal, byte for byte, to TMPDIR=<this home> (bun's) or to a run marker the
-# test printed (its CLI's and kernels'); no HOME and no command line count. Each process of this user
-# is opened as a pidfd, and its stat and environ are read after that; one born before the run is passed
-# over before its environ is read, and each marked one is killed through its pidfd and waited on, round
-# after round until a round finds none. Any error but a vanished process (ENOENT, ESRCH), and any
-# process still running at the bound, fails the sweep (exit 1).
+# test printed under this home (its CLI's, kernels' and controls'); no HOME and no command line count.
+# Each process of this user is opened as a pidfd, and its stat and environ are read after that; one born
+# before the run is passed over before its environ is read, and each marked one is killed through its
+# pidfd and waited on, round after round until a round finds none. Any error but a vanished process
+# (ENOENT, ESRCH), and any process still running at the bound, fails the sweep (exit 1). It counts as
+# done only once it has run to its end, so that a signal during it leaves the EXIT trap to sweep again.
 sweep() {
-	swept=1
 	python3 - "$home" "$born" "$logs/subagent-memory.log" >"$logs/subagent-memory-sweep.log" 2>&1 <<'EOF'
 import errno, os, re, select, signal, sys, time
 home, born, log = sys.argv[1], int(sys.argv[2]), sys.argv[3]
-markers = {f'TMPDIR={home}'.encode()}
+home_marker = f'TMPDIR={home}'.encode()
+markers = {home_marker}
 try:
     with open(log, 'rb') as f:
         for line in f:
             m = re.match(rb'subagent memory: run marker (TMPDIR=[^\n]*)\n?$', line)
-            if m:
+            if m and m.group(1).startswith(home_marker + b'/'):
                 markers.add(m.group(1))
 except OSError:
     pass
@@ -121,6 +122,7 @@ for problem in problems:
 sys.exit(1 if problems else 0)
 EOF
 	local status=$?
+	swept=1
 	cat "$logs/subagent-memory-sweep.log"
 	return "$status"
 }
