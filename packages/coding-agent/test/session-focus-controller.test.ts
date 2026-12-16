@@ -7,7 +7,7 @@ import {
 	pickRecentFocusableAgentId,
 	SessionFocusController,
 } from "@oh-my-pi/pi-coding-agent/modes/controllers/session-focus-controller";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import type { InteractiveModeContext, RenderInitialMessagesOptions } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID, type AgentRef } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -89,7 +89,10 @@ interface Harness {
 }
 
 function makeHarness(
-	options: { renderInitialMessages?: () => void | Promise<void>; mainSession?: AgentSession } = {},
+	options: {
+		renderInitialMessages?: (options?: RenderInitialMessagesOptions) => void | Promise<void>;
+		mainSession?: AgentSession;
+	} = {},
 ): Harness {
 	const main = makeSessionStub();
 	const mainSession = options.mainSession ?? main.session;
@@ -136,9 +139,9 @@ function makeHarness(
 			// Mirror interactive-mode.ts: focus teardown disposes the pending block.
 			pendingMessagesContainer.disposeChildren();
 		},
-		renderInitialMessages: async () => {
+		renderInitialMessages: async (renderOptions?: RenderInitialMessagesOptions) => {
 			renderInitialMessages++;
-			await options.renderInitialMessages?.();
+			await options.renderInitialMessages?.(renderOptions);
 		},
 		reloadTodos: async (source?: AgentSession) => {
 			reloadTodoSessions.push(source ?? mainSession);
@@ -223,6 +226,63 @@ describe("SessionFocusController", () => {
 	beforeAll(async () => {
 		// updatePendingMessagesDisplay renders through the global theme singleton.
 		await initTheme(false);
+	});
+
+	it("does not redraw a queued message already in pre-compaction history", async () => {
+		const manager = SessionManager.inMemory();
+		const historic = { role: "user" as const, content: "old prompt", timestamp: 12345 };
+		manager.appendMessage(historic);
+		manager.appendMessage({
+			role: "toolResult",
+			toolCallId: "old-call",
+			toolName: "bash",
+			content: [{ type: "text", text: "done" }],
+			isError: false,
+			timestamp: 12346,
+		});
+		manager.appendCompaction("summary", undefined, "", 100);
+		manager.appendMessage({ role: "user", content: "live tail", timestamp: 12347 });
+		const worker = makeSessionStub();
+		Object.assign(worker.session, {
+			sessionManager: manager,
+			buildTranscriptSessionContext: (options?: {
+				collapseCompactedHistory?: boolean;
+				includeTranscriptEntryIds?: boolean;
+			}) => manager.buildSessionContext({ transcript: true, ...options }),
+		});
+		let queued: Promise<void> | undefined;
+		let queuedTool: Promise<void> | undefined;
+		const toolStart = { type: "tool_execution_start", toolCallId: "old-call", toolName: "bash", args: {} };
+		const h = makeHarness({
+			renderInitialMessages: options => {
+				queued = worker.emit({ type: "message_end", message: { ...historic } });
+				queuedTool = worker.emit(toolStart);
+				options?.onCommit?.(
+					manager.buildSessionContext({
+						transcript: true,
+						collapseCompactedHistory: true,
+						includeTranscriptEntryIds: true,
+					}),
+				);
+			},
+		});
+		let chain = Promise.resolve();
+		h.ctx.eventController.runSerialized = run => {
+			const next = chain.then(run);
+			chain = next.catch(() => {});
+			return next;
+		};
+		registerSub(h.registry, "Worker", worker.session, MAIN_AGENT_ID);
+
+		await h.controller.focusAgent("Worker");
+		await queued;
+		await queuedTool;
+		expect(h.handledEvents).not.toContainEqual(toolStart);
+		expect(h.handledEvents).not.toContainEqual({ type: "message_end", message: historic });
+		await worker.emit({ type: "message_end", message: { ...historic } });
+		expect(h.handledEvents).toContainEqual({ type: "message_end", message: historic });
+		await worker.emit(toolStart);
+		expect(h.handledEvents).toContainEqual(toolStart);
 	});
 
 	it("focusAgent retargets subscription, transcript anchors, and status line onto the worker session", async () => {
@@ -847,6 +907,40 @@ describe("SessionFocusController", () => {
 		await h.main.emit(mainEvent);
 		expect(h.handledEvents).toContainEqual(mainEvent);
 		expect(h.controller.focusedAgentId).toBeUndefined();
+	});
+
+	it("stops buffering main-session events once its recovery replay fails", async () => {
+		let firstReplay = true;
+		const h = makeHarness({
+			renderInitialMessages: () => {
+				if (firstReplay) {
+					firstReplay = false;
+					throw new Error("worker replay failed");
+				}
+				throw new Error("main replay failed");
+			},
+		});
+		const worker = makeSessionStub();
+		registerSub(h.registry, "Worker", worker.session, MAIN_AGENT_ID);
+		await h.controller.focusAgent("Worker").catch(() => {});
+		const emitted: WeakRef<object>[] = [];
+		const emit = async (index: number): Promise<void> => {
+			const event = {
+				type: "message_start",
+				message: { role: "user", content: `AFTER-${index}`, timestamp: index },
+			};
+			emitted.push(new WeakRef(event));
+			await h.main.emit(event);
+		};
+		for (let index = 0; index < 1_000; index++) await emit(index);
+		expect(h.handledEvents).toHaveLength(1_000);
+		// Once handled, an event is not kept for a rebuild that is over: one per event would keep
+		// all 1,000. The few that stay are the dispatch chain's last ones and stale words Bun's
+		// conservative collector still finds (scattered indices, their count set by heap layout,
+		// not by how many events ran).
+		h.handledEvents.length = 0;
+		Bun.gc(true);
+		expect(emitted.filter(ref => ref.deref() !== undefined).length).toBeLessThanOrEqual(20);
 	});
 
 	it("does not overwrite a newer focus while recovering the main attachment", async () => {

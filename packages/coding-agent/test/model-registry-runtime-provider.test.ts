@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setSystemTime, test, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -197,6 +197,33 @@ describe("ModelRegistry runtime provider registration", () => {
 
 		expect(registry.find("my-gateway", "mismatched")).toBeUndefined();
 		expect(registry.find("my-gateway", "gpt-image-2")).toMatchObject({ kind: "image" });
+	});
+
+	test("refreshRuntimeProviders refetches an extension catalog once it is past the TTL", async () => {
+		const served = ["old-model"];
+		registry.registerProvider(
+			"ttl-gateway",
+			{
+				baseUrl: "https://ttl-gateway.example.com/v1",
+				api: "openai-completions",
+				fetchDynamicModels: async () => served.map(id => ({ ...baseModel, id })),
+			},
+			"ext://runtime",
+		);
+		const startedAt = Date.now();
+		try {
+			setSystemTime(new Date(startedAt));
+			await registry.refreshRuntimeProviders();
+			served.push("new-model");
+			await registry.refreshRuntimeProviders();
+			expect(registry.find("ttl-gateway", "new-model")).toBeUndefined();
+
+			setSystemTime(new Date(startedAt + 3 * 60 * 60 * 1000));
+			await registry.refreshRuntimeProviders();
+			expect(registry.find("ttl-gateway", "new-model")).toBeDefined();
+		} finally {
+			setSystemTime();
+		}
 	});
 
 	test("registerProvider rebuilds inferred computer capability after OpenAI runtime reroutes", async () => {

@@ -499,8 +499,14 @@ where
 ///
 /// Never dropped: dropping a runtime from inside another one panics, and this
 /// lives as long as the addon.
+///
+/// At most [`FS_RUNTIME_WORKER_THREADS_CAP`] workers, not Tokio's one per CPU:
+/// on a 288-CPU host that default alone put 288 threads in every process. An
+/// explicit `TOKIO_WORKER_THREADS` still sets the count
+/// ([`crate::pool_threads`]).
 static FS_RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
 	tokio::runtime::Builder::new_multi_thread()
+		.worker_threads(crate::pool_threads("TOKIO_WORKER_THREADS", FS_RUNTIME_WORKER_THREADS_CAP))
 		// A distinct name so these threads are tellable apart from the
 		// scheduler's in `/proc/<pid>/task/*/comm` when a stall is diagnosed.
 		.thread_name("pi-fs-worker")
@@ -509,6 +515,13 @@ static FS_RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
 		.expect("filesystem runtime")
 });
 
+/// A walk runs `PI_WALK_WORKERS` directory tasks (8 by default; the variable
+/// can raise it), and native grep searches files on those same tasks. Each task
+/// in a synchronous filesystem call holds a worker, so about 8 walks parked on
+/// slow storage at once take all 64 and later walks queue until their I/O
+/// returns. An idle worker costs a parked thread.
+const FS_RUNTIME_WORKER_THREADS_CAP: usize = 64;
+
 /// Drive the work future until it settles or its caller cancels.
 ///
 /// The work and everything it spawns run on [`FS_RUNTIME`], not on the
@@ -516,9 +529,9 @@ static FS_RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
 /// `grep`, `fuzzy_find`, `ast_grep`, `ast_edit`) end in synchronous syscalls —
 /// `getdents64` for a directory listing, `statx` for an entry — and an
 /// uncached inode parks the calling thread in uninterruptible IO for as long
-/// as the device takes. The scheduler pool has one worker per CPU and is
-/// shared with `shell.run`, so enough simultaneous walks there leave no worker
-/// to poll anything else and every native call in the process stops.
+/// as the device takes. The scheduler pool (64 workers at most outside Windows)
+/// is shared with `shell.run`, so enough simultaneous walks there leave no
+/// worker to poll anything else and every native call in the process stops.
 async fn run_filesystem_future<T, F, Fut>(
 	tag: &'static str,
 	cancel_token: CancelToken,
@@ -533,10 +546,18 @@ where
 	let cancellation = CancellationToken::new();
 	let _cancel_on_exit = cancellation.clone().drop_guard();
 	let fs = fs.with_cancellation(cancellation.clone());
+	// Set from this frame, on the caller's runtime, when it returns or is
+	// dropped. The aborts below land only when an `FS_RUNTIME` worker next
+	// polls the aborted task, which workers blocked in slow listings may not
+	// do for long, so the walks ran on after their callers had timed out.
+	// Every walk the work starts reads this flag at its next directory
+	// instead.
+	let stop = pi_walker::walk::Stop::new();
+	let _stop_on_exit = stop.clone().on_drop();
 	let spawned = FS_RUNTIME.spawn(async move {
 		let _guard = profile_region(tag);
 		let _work = native_work();
-		let mut work = pin!(work(fs));
+		let mut work = pin!(stop.scope(work(fs)));
 		let scoped = future::poll_fn(|cx| {
 			crate::crash_handler::blocking_task_panic_scope(|| work.as_mut().poll(cx))
 		});
@@ -555,9 +576,10 @@ where
 			Err(err) => Err(Error::from_reason(format!("native task `{tag}` failed: {err}"))),
 		}),
 		_ = cancel_token.wait() => {
-			// Stop the walk two ways: the provider's cancellation ends the work
-			// in flight, and aborting the task drops the future at its next
-			// yield so nothing runs on unobserved.
+			// Stop the walk three ways: the scope stop (set as this returns)
+			// halts the walkers, the provider's cancellation ends the work in
+			// flight, and aborting the task drops the future at its next yield
+			// so nothing runs on unobserved.
 			cancellation.cancel();
 			worker.abort();
 			None

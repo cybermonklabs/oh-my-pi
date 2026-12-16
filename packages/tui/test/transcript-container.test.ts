@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, it } from "bun:test";
+import { beforeAll, describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { AssistantMessageComponent } from "@oh-my-pi/pi-tui/chat/assistant-message";
 import { UserMessageComponent } from "@oh-my-pi/pi-tui/chat/user-message";
@@ -7,7 +7,9 @@ import {
 	type TranscriptStableRow,
 	trimBlankEdges,
 } from "@oh-my-pi/pi-tui/chrome/transcript-container";
+import { createUsageRowBlock } from "@oh-my-pi/pi-tui/overlays/usage-row";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { renderKittyPlaceholderLines } from "@oh-my-pi/pi-tui/kitty-graphics";
 import { type Component, ImageProtocol, setTerminalImageProtocol, TERMINAL } from "@oh-my-pi/pi-tui";
 
 class Block implements Component {
@@ -216,6 +218,485 @@ describe("TranscriptContainer row split", () => {
 			],
 			true,
 		);
+
+	it("keeps an indivisible inline image on its own page through an unacknowledged resize", () => {
+		const previous = TERMINAL.imageProtocol;
+		setTerminalImageProtocol(ImageProtocol.Iterm2);
+		try {
+			const transcript = new TranscriptContainer();
+			transcript.addChild(imageBlock());
+			const first = transcript.peekBoundedBatch(80, 3)!;
+			expect(first.rows).toEqual(["above 1", "above 2"]);
+			transcript.acknowledgeFinalizedBatch(first.id);
+			const image = transcript.peekBoundedBatch(80, 3)!;
+			expect(image.rows).toEqual(imageBlock().render().slice(2, 6));
+			const resized = transcript.rerenderOfferedBatch(40)!;
+			expect(resized.id).toBe(image.id);
+			expect(resized.rows).toEqual(image.rows);
+			transcript.acknowledgeFinalizedBatch(resized.id);
+			expect(transcript.peekBoundedBatch(40, 3)?.rows).toContain("below 1");
+		} finally {
+			setTerminalImageProtocol(previous);
+		}
+	});
+
+	for (const [name, rows] of [
+		["style", ["\x1b[31mred-a", "red-b", "red-end\x1b[39m"]],
+		["hyperlink", ["\x1b]8;;https://example.test\x07link-a", "link-b", "link-end\x1b]8;;\x07"]],
+	] as const) {
+		it(`keeps a ${name} span on one page through an unacknowledged resize`, () => {
+			const transcript = new TranscriptContainer();
+			transcript.addChild(new Block(["before", ...rows, "after"], true));
+			const first = transcript.peekBoundedBatch(80, 2)!;
+			expect(first.rows).toEqual(["before"]);
+			transcript.acknowledgeFinalizedBatch(first.id);
+			const span = transcript.peekBoundedBatch(80, 2)!;
+			expect(span.rows).toEqual(rows);
+			const resized = transcript.rerenderOfferedBatch(40)!;
+			expect(resized.id).toBe(span.id);
+			expect(resized.rows).toEqual(rows);
+			transcript.acknowledgeFinalizedBatch(resized.id);
+			expect(transcript.peekBoundedBatch(40, 2)?.rows).toContain("after");
+		});
+	}
+
+	it("still splits independently closed styled rows at the page limit", () => {
+		const rows = ["before", "\x1b[31mred\x1b[39m", "\x1b[32mgreen\x1b[39m", "after"];
+		const transcript = new TranscriptContainer();
+		transcript.addChild(new Block(rows, true));
+		const first = transcript.peekBoundedBatch(80, 2)!;
+		expect(first.rows).toEqual(rows.slice(0, 2));
+		transcript.acknowledgeFinalizedBatch(first.id);
+		expect(transcript.peekBoundedBatch(80, 2)?.rows).toEqual(rows.slice(2, 4));
+	});
+
+	it("bounds rows that independently reassert their inherited foreground style", () => {
+		const rows = Array.from({ length: 10 }, (_, index) => `\x1b[31mred-${index}`);
+		rows.push("\x1b[39mafter");
+		const transcript = new TranscriptContainer();
+		transcript.addChild(new Block(rows, true));
+		const first = transcript.peekBoundedBatch(80, 2)!;
+		expect(first.rows).toEqual(rows.slice(0, 2));
+		transcript.acknowledgeFinalizedBatch(first.id);
+		expect(transcript.peekBoundedBatch(80, 2)?.rows).toEqual(rows.slice(2, 4));
+	});
+
+	it("bounds plain rows containing the state-probe marker", () => {
+		const transcript = new TranscriptContainer();
+		transcript.addChild(new Block(["first\u0001", "second", "third", "fourth"], true));
+		const first = transcript.peekBoundedBatch(80, 2)!;
+		expect(first.rows.length).toBeLessThanOrEqual(2);
+		transcript.acknowledgeFinalizedBatch(first.id);
+		expect(transcript.peekBoundedBatch(80, 2)?.rows.join("\n")).toContain("third");
+	});
+
+	it("keeps an underline-color span intact when the next row only reasserts underline", () => {
+		const rows = ["before", "\x1b[4;58;5;196mred-a", "\x1b[4mred-b", "red-c\x1b[0m", "after"];
+		const transcript = new TranscriptContainer();
+		transcript.addChild(new Block(rows, true));
+		const first = transcript.peekBoundedBatch(80, 2)!;
+		expect(first.rows).toEqual(["before"]);
+		transcript.acknowledgeFinalizedBatch(first.id);
+		const span = transcript.peekBoundedBatch(80, 2)!;
+		expect(span.rows).toEqual(rows.slice(1, 4));
+		expect(transcript.rerenderOfferedBatch(40)?.rows).toEqual(span.rows);
+	});
+
+	for (const [name, open, close] of [
+		["style", "\x1b[31m", "\x1b[39m"],
+		["hyperlink", "\x1b]8;;https://example.test\x07", "\x1b]8;;\x07"],
+	] as const) {
+		it(`preserves ${name} content when an unacknowledged page must rewrap`, () => {
+			const tokens = Array.from({ length: 36 }, (_, index) => `word${index}`);
+			const transcript = new TranscriptContainer();
+			transcript.addChild(
+				new Block(
+					["before", `${open}${tokens.slice(0, 18).join(" ")}`, `${tokens.slice(18).join(" ")}${close}`, "after"],
+					true,
+				),
+			);
+			const first = transcript.peekBoundedBatch(80, 2)!;
+			expect(first.rows).toEqual(["before"]);
+			transcript.acknowledgeFinalizedBatch(first.id);
+			const offer = transcript.peekBoundedBatch(80, 2)!;
+			const resized = transcript.rerenderOfferedBatch(20)!;
+			expect(resized.id).toBe(offer.id);
+			const rows = [...resized.rows];
+			transcript.acknowledgeFinalizedBatch(resized.id);
+			for (;;) {
+				const batch = transcript.peekBoundedBatch(20, 2);
+				if (!batch) break;
+				rows.push(...batch.rows);
+				transcript.acknowledgeFinalizedBatch(batch.id);
+			}
+			expect(Array.from(Bun.stripANSI(rows.join("\n")).match(/word\d+/g) ?? [])).toEqual(tokens);
+			if (name === "hyperlink") {
+				const joined = rows.join("\n");
+				expect(joined.match(/\x1b\]8;;https:\/\/example\.test\x07/g)?.length).toBe(
+					joined.match(/\x1b\]8;;\x07/g)?.length,
+				);
+			}
+		});
+	}
+
+	it("preserves an inline image when another row forces an unacknowledged page to rewrap", () => {
+		const previous = TERMINAL.imageProtocol;
+		setTerminalImageProtocol(ImageProtocol.Iterm2);
+		try {
+			const source = imageBlock().render();
+			const transcript = new TranscriptContainer();
+			transcript.addChild(
+				new Block([...source.slice(0, 6), "a long description that needs wrapping", ...source.slice(6)], true),
+			);
+			const first = transcript.peekBoundedBatch(80, 3)!;
+			expect(first.rows).toEqual(source.slice(0, 2));
+			transcript.acknowledgeFinalizedBatch(first.id);
+			const image = transcript.peekBoundedBatch(80, 3)!;
+			const resized = transcript.rerenderOfferedBatch(12)!;
+			expect(resized.id).toBe(image.id);
+			expect(resized.rows).toEqual(source.slice(2, 6));
+		} finally {
+			setTerminalImageProtocol(previous);
+		}
+	});
+
+	it("continues a paged block exactly when its images change between pages", () => {
+		const previous = TERMINAL.imageProtocol;
+		try {
+			const tails = Array.from({ length: 40 }, (_, index) => `TAIL${index}`);
+			// A cell-size change resizes an image, and the image budget can demote one
+			// to its text fallback (same height) or promote it back; text keeps its rows.
+			// `styled`: a surrounding background leads every row. `boxed`: a Box pads
+			// and colors the rows that are not image lines. `afterBlank`: a prose row
+			// blank but for a reset and padding comes right before the image.
+			type ImageForm = {
+				height: number;
+				fallback?: true;
+				id?: number;
+				styled?: true;
+				boxed?: true;
+				afterBlank?: true;
+			};
+			const imageRows = (protocol: ImageProtocol, form: ImageForm): string[] => {
+				const { height, fallback, id = 7, styled } = form;
+				if (fallback) {
+					return [
+						...Array.from({ length: height - 1 }, () => "\x1b[0m"),
+						"\x1b[2m[Image: [image/png] 10x40]\x1b[22m",
+					];
+				}
+				// Kitty Unicode placeholders draw one image line per row; the placement
+				// command leads the first, and every row carries the image id in its color.
+				if (protocol === ImageProtocol.Kitty) {
+					const rows = renderKittyPlaceholderLines({ imageId: id, placementId: id, columns: 10, rows: height });
+					return styled ? rows.map(row => `\x1b[48;5;236m${row}`) : rows;
+				}
+				return [
+					...Array.from({ length: height - 1 }, () => "\x1b[0m"),
+					`\x1b7\x1b[${height - 1}A\x1b]1337;File=inline=1;width=10;height=${height}:A${id}\x07\x1b8`,
+				];
+			};
+			const boxedRows = (protocol: ImageProtocol, form: ImageForm): string[] =>
+				imageRows(protocol, form).map(row =>
+					form.boxed && !TERMINAL.isImageLine(row) ? `\x1b[44m${row}${" ".repeat(8)}\x1b[49m` : row,
+				);
+			const rowsWith = (protocol: ImageProtocol, images: ImageForm[]): string[] => [
+				"above",
+				...images.flatMap(image => [...(image.afterBlank ? ["\x1b[0m    "] : []), ...boxedRows(protocol, image)]),
+				...tails.flatMap(tail => [tail, ""]),
+			];
+			const cases: [ImageProtocol, ImageForm[], ImageForm[]][] = [ImageProtocol.Iterm2, ImageProtocol.Kitty].flatMap(
+				(protocol): [ImageProtocol, ImageForm[], ImageForm[]][] => [
+					[protocol, [{ height: 4 }], [{ height: 8 }]],
+					[protocol, [{ height: 4 }], [{ height: 2 }]],
+					[protocol, [{ height: 2 }], [{ height: 1 }]],
+					// A boxed image, demoted.
+					[protocol, [{ height: 2, boxed: true }], [{ height: 2, fallback: true, boxed: true }]],
+					// A one-row image after a reset-bearing prose blank, demoted.
+					[protocol, [{ height: 1, afterBlank: true }], [{ height: 1, fallback: true, afterBlank: true }]],
+					[protocol, [{ height: 4 }], [{ height: 4, fallback: true }]],
+					[protocol, [{ height: 4, fallback: true }], [{ height: 4 }]],
+					// Two adjacent images, the first demoted.
+					[
+						protocol,
+						[
+							{ height: 4, id: 1 },
+							{ height: 4, id: 2 },
+						],
+						[
+							{ height: 4, fallback: true },
+							{ height: 4, id: 2 },
+						],
+					],
+					// A styled image, resized.
+					[protocol, [{ height: 2, styled: true }], [{ height: 1, styled: true }]],
+					// The same image drawn twice in a row, both demoted.
+					[
+						protocol,
+						[
+							{ height: 2, id: 5 },
+							{ height: 2, id: 5 },
+						],
+						[
+							{ height: 2, fallback: true },
+							{ height: 2, fallback: true },
+						],
+					],
+				],
+			);
+			for (const [protocol, before, after] of cases) {
+				setTerminalImageProtocol(protocol);
+				const transcript = new TranscriptContainer();
+				const block = new Block(rowsWith(protocol, before), true);
+				transcript.addChild(block);
+				const first = transcript.peekBoundedBatch(80, 16)!;
+				const rows = [...first.rows];
+				transcript.acknowledgeFinalizedBatch(first.id);
+				block.finalize(rowsWith(protocol, after));
+				transcript.invalidate();
+				for (;;) {
+					const batch = transcript.peekBoundedBatch(80, 16);
+					if (!batch) break;
+					rows.push(...batch.rows);
+					transcript.acknowledgeFinalizedBatch(batch.id);
+					transcript.discardCommitted();
+				}
+				const markers = Array.from(Bun.stripANSI(rows.join("\n")).match(/TAIL\d+/g) ?? []);
+				expect({ protocol, before, after, markers }).toEqual({ protocol, before, after, markers: tails });
+				expect(transcript.children).toHaveLength(0);
+			}
+		} finally {
+			setTerminalImageProtocol(previous);
+		}
+	});
+
+	it("pages an image's whole fallback together so a promotion repeats no reserved row", () => {
+		const previous = TERMINAL.imageProtocol;
+		setTerminalImageProtocol(ImageProtocol.Iterm2);
+		try {
+			const lead = Array.from({ length: 14 }, (_, index) => `LEAD${index}`);
+			const tails = Array.from({ length: 30 }, (_, index) => `TAIL${index}`);
+			// A 16-row page would end inside the fallback's reserved rows; a tall
+			// terminal can draw an image taller than a 128-row page.
+			for (const height of [4, 150]) {
+				const reserved = Array.from({ length: height - 1 }, () => "\x1b[0m");
+				const fallback = [...reserved, "\x1b[2m[Image: [image/png] 10x40]\x1b[22m"];
+				const graphic = [
+					...reserved,
+					`\x1b7\x1b[${height - 1}A\x1b]1337;File=inline=1;width=10;height=${height}:AAAA\x07\x1b8`,
+				];
+				const drain = (later: string[]): string[] => {
+					const transcript = new TranscriptContainer();
+					const block = new Block([...lead, ...fallback, ...tails], true);
+					transcript.addChild(block);
+					const first = transcript.peekBoundedBatch(80, 16)!;
+					const rows = [...first.rows];
+					transcript.acknowledgeFinalizedBatch(first.id);
+					block.finalize([...lead, ...later, ...tails]);
+					transcript.invalidate();
+					for (;;) {
+						const batch = transcript.peekBoundedBatch(80, 16);
+						if (!batch) break;
+						rows.push(...batch.rows);
+						transcript.acknowledgeFinalizedBatch(batch.id);
+						transcript.discardCommitted();
+					}
+					return rows;
+				};
+				// Same height before and after, so the promoted image writes as many rows as the fallback.
+				const unchanged = drain(fallback);
+				const promoted = drain(graphic);
+				expect({ height, rows: promoted.length }).toEqual({ height, rows: unchanged.length });
+				expect(Array.from(Bun.stripANSI(promoted.join("\n")).match(/(?:LEAD|TAIL)\d+/g) ?? [])).toEqual([
+					...lead,
+					...tails,
+				]);
+			}
+		} finally {
+			setTerminalImageProtocol(previous);
+		}
+	});
+
+	it("bounds pages of blank prose above a line shaped like an image fallback", () => {
+		const transcript = new TranscriptContainer();
+		const rows = ["LEAD", ...Array.from({ length: 300 }, () => ""), "[Image: literal documentation]", "AFTER"];
+		transcript.addChild(new Block(rows, true));
+		const pages: number[] = [];
+		for (;;) {
+			const batch = transcript.peekBoundedBatch(80, 128);
+			if (!batch) break;
+			pages.push(batch.rows.length);
+			transcript.acknowledgeFinalizedBatch(batch.id);
+			transcript.discardCommitted();
+		}
+		// An image is never taller than a page, so at most one page of blank rows rides with the line.
+		expect(Math.max(...pages)).toBeLessThanOrEqual(129);
+		expect(pages.reduce((sum, count) => sum + count, 0)).toBeGreaterThanOrEqual(rows.length);
+	});
+
+	it("pages a tall static text block with work linear in its height", () => {
+		const work = (height: number): { renders: number; scanned: number; rows: number } => {
+			const transcript = new TranscriptContainer();
+			const block = new CountingBlock(Array.from({ length: height }, (_, index) => `ROW${index}`));
+			transcript.addChild(block);
+			// Every row the pager analyses for page boundaries passes through this check.
+			const imageLine = vi.spyOn(TERMINAL, "isImageLine");
+			let rows = 0;
+			try {
+				for (;;) {
+					const batch = transcript.peekBoundedBatch(80, 128);
+					if (!batch) break;
+					rows += batch.rows.length;
+					transcript.acknowledgeFinalizedBatch(batch.id);
+					transcript.discardCommitted();
+				}
+				return { renders: block.renders, scanned: imageLine.mock.calls.length, rows };
+			} finally {
+				imageLine.mockRestore();
+			}
+		};
+		const small = work(2048);
+		const large = work(16_384);
+		expect(small.rows).toBeGreaterThanOrEqual(2048);
+		expect(large.rows).toBeGreaterThanOrEqual(16_384);
+		// The block's rows cannot change, so paging does not render it again per page.
+		expect(large.renders).toBeLessThanOrEqual(small.renders);
+		// Eight times the height: linear analysis is about eight times, per-page rescans about sixty-four.
+		expect(large.scanned).toBeLessThanOrEqual(small.scanned * 10);
+	});
+
+	it("renders each block about once while paging it into history", () => {
+		const transcript = new TranscriptContainer();
+		const blocks = Array.from(
+			{ length: 60 },
+			(_, index) => new CountingBlock([`B${index}-a`, `B${index}-b`, `B${index}-c`]),
+		);
+		for (const block of blocks) transcript.addChild(block);
+		let pages = 0;
+		const rows: string[] = [];
+		for (;;) {
+			const batch = transcript.peekBoundedBatch(80, 16);
+			if (!batch) break;
+			pages++;
+			rows.push(...batch.rows);
+			transcript.acknowledgeFinalizedBatch(batch.id);
+			transcript.discardCommitted();
+		}
+		expect(rows.filter(row => /^B\d+-a$/.test(row))).toHaveLength(60);
+		// One render per block, plus at most one more per page for the block that
+		// did not fit and opens the next page.
+		const renders = blocks.reduce((sum, block) => sum + block.renders, 0);
+		expect({ withinBound: renders <= blocks.length + pages, renders, pages }).toMatchObject({ withinBound: true });
+	});
+
+	it("pages independent adjacent images within the page size", () => {
+		const previous = TERMINAL.imageProtocol;
+		try {
+			for (const protocol of [ImageProtocol.Iterm2, ImageProtocol.Kitty]) {
+				setTerminalImageProtocol(protocol);
+				// An assistant message can draw several images with no row between them.
+				const images = Array.from({ length: 130 }, (_, index) =>
+					protocol === ImageProtocol.Kitty
+						? renderKittyPlaceholderLines({
+								imageId: index + 1,
+								placementId: index + 1,
+								columns: 10,
+								rows: 1,
+							})[0]!
+						: `\x1b7\x1b]1337;File=inline=1;width=10;height=1:A${index}\x07\x1b8`,
+				);
+				const transcript = new TranscriptContainer();
+				transcript.addChild(new Block([...images, "AFTER"], true));
+				const pages: string[][] = [];
+				for (;;) {
+					const batch = transcript.peekBoundedBatch(80, 128);
+					if (!batch) break;
+					pages.push([...batch.rows]);
+					transcript.acknowledgeFinalizedBatch(batch.id);
+					transcript.discardCommitted();
+				}
+				const written = pages.flat();
+				expect({
+					protocol,
+					largest: Math.max(...pages.map(page => page.length)) <= 128,
+					images: written.filter(row => TERMINAL.isImageLine(row)).length,
+				}).toEqual({ protocol, largest: true, images: 130 });
+			}
+		} finally {
+			setTerminalImageProtocol(previous);
+		}
+	});
+
+	it("keeps a block live when its first render starts work it then waits on", () => {
+		/** Finalized, but its first render starts work and shows a placeholder until it lands. */
+		class LateBlock implements Component {
+			pending = false;
+			done = false;
+			disposed = false;
+			render(): readonly string[] {
+				if (this.done) return ["FINAL"];
+				this.pending = true;
+				return ["PLACEHOLDER"];
+			}
+			invalidate(): void {}
+			isTranscriptBlockFinalized(): boolean {
+				return true;
+			}
+			isTranscriptBlockPending(): boolean {
+				return this.pending;
+			}
+			dispose(): void {
+				this.disposed = true;
+			}
+		}
+		const transcript = new TranscriptContainer();
+		const late = new LateBlock();
+		transcript.addChild(new Block(["BEFORE"], true));
+		transcript.addChild(late);
+		transcript.addChild(new Block(["AFTER"], true));
+		const drain = (): string[] => {
+			const rows: string[] = [];
+			for (;;) {
+				const batch = transcript.peekBoundedBatch(80, 128);
+				if (!batch) break;
+				rows.push(...batch.rows);
+				transcript.acknowledgeFinalizedBatch(batch.id);
+				transcript.discardCommitted();
+			}
+			return rows;
+		};
+		const first = drain();
+		expect(late.disposed).toBeFalse();
+		// The work lands; the block asks for a frame.
+		late.done = true;
+		late.pending = false;
+		transcript.invalidate();
+		const text = Bun.stripANSI([...first, ...drain()].join("\n"));
+		expect(text).not.toContain("PLACEHOLDER");
+		expect(text.match(/BEFORE|FINAL|AFTER/g)).toEqual(["BEFORE", "FINAL", "AFTER"]);
+	});
+
+	it("keeps a usage row identifiable when blocks behind an open one turn into rows", async () => {
+		await initTheme(false);
+		const transcript = new TranscriptContainer();
+		const poll = new Block(["poll"], true);
+		transcript.addChild(poll);
+		transcript.addChild(
+			createUsageRowBlock({
+				input: 1,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 1,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			}),
+		);
+		transcript.addChild(new Block(["after"], true));
+		// A poll followed by its turn's usage row cannot be displaced.
+		expect(transcript.canDisplaceBlock(poll)).toBeFalse();
+		transcript.freezeSettledBehind(new Set([poll]), 80);
+		expect(transcript.canDisplaceBlock(poll)).toBeFalse();
+	});
 
 	for (const [protocol, committed] of [
 		// iTerm2 cannot draw part of an image, so it goes to scrollback whole.
@@ -765,6 +1246,24 @@ describe("TranscriptContainer", () => {
 		expect(transcript.renderViewport(80, 2, frame)).toEqual(["first", "second"]);
 		expect(transcript.canAdmit(2)).toBe(false);
 		expect(transcript.renderViewport(80, 1, frame)).toEqual(["1 more transcript blocks active"]);
+	});
+	it("clips a live tail held back from retirement to its newest rows at full height", () => {
+		const transcript = new TranscriptContainer();
+		const blocks = Array.from(
+			{ length: 200 },
+			(_, index) => new CountingBlock([`T${index}-a`, `T${index}-b`, `T${index}-c`]),
+		);
+		for (const block of blocks) transcript.addChild(block);
+		// A historical prefix is still being written above these blocks, so none can retire.
+		transcript.clipOverflow = true;
+		let rows: readonly string[] = [];
+		for (let tick = 0; tick < 10; tick++) rows = transcript.renderViewport(80, 20, { tick, now: tick * 33 });
+		expect(rows).toEqual(
+			[195, 196, 197, 198, 199].flatMap(index => ["", `T${index}-a`, `T${index}-b`, `T${index}-c`]),
+		);
+		// Each frame renders the blocks it shows, not one row of every block that cannot retire.
+		const renders = blocks.reduce((sum, block) => sum + block.renders, 0);
+		expect(renders).toBeLessThanOrEqual(10 * 6);
 	});
 	it("does not report settled resume backlog as active", () => {
 		const transcript = new TranscriptContainer();

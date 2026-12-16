@@ -147,11 +147,17 @@ export interface RenderSessionContextOptions {
 	reuseSettledComponents?: boolean;
 	/** Tool calls whose existing live component remains the sole render owner across a rebuild. */
 	preservedLiveToolCallIds?: ReadonlySet<string>;
+	/** Replaying a detached historical prefix; do not attach the live session recap. */
+	historical?: boolean;
+	/** An incremental render stops at its next chunk once this returns true: its replay was cancelled. */
+	cancelled?: () => boolean;
 }
 
 export interface RenderInitialMessagesOptions {
 	preserveExistingChat?: boolean;
 	clearTerminalHistory?: boolean;
+	/** Build the whole configured transcript for a non-interactive export. */
+	forceFullHistory?: boolean;
 	/**
 	 * Called synchronously, once, with the session context the committed transcript was built from.
 	 * Not called when a newer replay supersedes this one.
@@ -185,7 +191,7 @@ export interface AgentHubOpenOptions {
 export interface InteractiveModeContext {
 	// UI access
 	ui: TUI;
-	readonly composer: Pick<Composer, "setRunActive">;
+	readonly composer: Pick<Composer, "setRunActive" | "setHistoricalReplay" | "hasPendingHistoricalReplay">;
 	chatContainer: TranscriptContainer;
 	/** `!`/`$` runs started while the agent streams, until {@link flushPendingBashComponents} moves them into the transcript. */
 	pendingShellContainer: Container;
@@ -282,6 +288,12 @@ export interface InteractiveModeContext {
 	 * scrollback rebuilds the scrollback once for the batch, since a plain terminal cannot repaint them.
 	 */
 	redrawTranscriptBlocks(blocks: readonly Component[], redraw: (block: Component) => boolean): void;
+	/**
+	 * Whether the stored history the transcript replay writes to scrollback holds the assistant
+	 * reply sent at `timestamp`. The replay releases those replies' components once their rows
+	 * are written, so a redraw cannot find them among the transcript's blocks.
+	 */
+	storedHistoryHoldsReply(timestamp: number): boolean;
 	/**
 	 * Ask the extension transcript presenters again for every block (only the parts `ids` selects,
 	 * when given) and redraw those whose display changed.
@@ -563,6 +575,7 @@ export interface InteractiveModeContext {
 		renderChunk?: () => void,
 	): Promise<void>;
 	renderInitialMessages(options?: RenderInitialMessagesOptions): Promise<void>;
+	renderCompleteTranscript(width: number): Promise<readonly string[]>;
 	/**
 	 * In-place transcript rewind: drop the rendered components at/after
 	 * `message` when none of their rows reached native scrollback. Returns

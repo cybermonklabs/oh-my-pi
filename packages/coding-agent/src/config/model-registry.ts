@@ -1443,7 +1443,7 @@ export class ModelRegistry {
 	 * other providers are preserved. No-op when no runtime providers are registered.
 	 *
 	 * Drives the same SQLite model cache as built-in providers, so the default
-	 * `online-if-uncached` strategy fetches at most once per cache TTL (24 h).
+	 * `online-if-uncached` strategy fetches at most once per cache TTL (2 h).
 	 */
 	async refreshRuntimeProviders(strategy: ModelRefreshStrategy = "online-if-uncached"): Promise<void> {
 		if (this.#owner) return this.#owner.refreshRuntimeProviders(strategy);
@@ -2010,12 +2010,27 @@ export class ModelRegistry {
 	 * of every kind.
 	 */
 	#endpointRosterCacheProviderId(providerId: string, namespace: string): string {
-		const config = this.#providerOverrides.get(providerId);
-		const baseUrl = (this.#runtimeProviderOverrides.get(providerId)?.baseUrl ?? config?.baseUrl ?? "")
-			.trim()
-			.replace(/\/+$/, "");
-		const apiKey = this.#runtimeProviderApiKeys.get(providerId)?.keyConfig ?? config?.apiKey ?? "";
-		return `${namespace}:endpoint-v2:${Bun.hash(`${apiKey}\u0000${baseUrl}`).toString(36)}`;
+		return this.#endpointScopedCacheProviderId(
+			namespace,
+			"endpoint-v2",
+			this.#runtimeProviderOverrides.get(providerId)?.baseUrl ??
+				this.#providerOverrides.get(providerId)?.baseUrl ??
+				"",
+			providerId,
+		);
+	}
+
+	/**
+	 * `<namespace>:<tag>:<scope hash>`: the cache namespace of the list one endpoint
+	 * gives `providerId`'s configured key (a literal, env name or `!command`, never
+	 * resolved, so startup can name it without running a command).
+	 */
+	#endpointScopedCacheProviderId(namespace: string, tag: string, baseUrl: string, providerId: string): string {
+		const apiKey =
+			this.#runtimeProviderApiKeys.get(providerId)?.keyConfig ??
+			this.#providerOverrides.get(providerId)?.apiKey ??
+			"";
+		return `${namespace}:${tag}:${Bun.hash(`${apiKey}\u0000${baseUrl.trim().replace(/\/+$/, "")}`).toString(36)}`;
 	}
 
 	/**
@@ -3124,9 +3139,20 @@ export class ModelRegistry {
 			// `injectV1: false` additionally splits off its own namespace: rows
 			// cached from the `/v1`-injected URL can hold a different (smaller)
 			// model set and must never satisfy a bare provider's cache read.
-			return providerConfig.discovery.injectV1 === false
-				? `${providerConfig.provider}:openai-models-list-bare-${this.advertisedReasoningCacheSuffix(providerConfig)}`
-				: `${providerConfig.provider}:openai-models-list-${this.advertisedReasoningCacheSuffix(providerConfig)}`;
+			const namespace =
+				providerConfig.discovery.injectV1 === false
+					? `${providerConfig.provider}:openai-models-list-bare-${this.advertisedReasoningCacheSuffix(providerConfig)}`
+					: `${providerConfig.provider}:openai-models-list-${this.advertisedReasoningCacheSuffix(providerConfig)}`;
+			// A vendor-protocol entry's list is one endpoint's answer, in its protocol's
+			// shape, to its configured key: another of any of these never reads it.
+			return providerConfig.vendorProtocol
+				? this.#endpointScopedCacheProviderId(
+						namespace,
+						`vendor-${providerConfig.vendorProtocol}-v1`,
+						providerConfig.baseUrl ?? "",
+						providerConfig.provider,
+					)
+				: namespace;
 		}
 		if (providerConfig.discovery.type === "proxy") {
 			// proxy-v2 invalidates rows cached before a proxy row's advertised
@@ -3158,7 +3184,7 @@ export class ModelRegistry {
 	): Promise<ConfiguredModelDiscoveryResult> {
 		const cacheProviderId = this.#configuredDiscoveryCacheProviderId(providerConfig);
 		// A vendor-protocol entry's list stands as long as a redirected built-in provider's does.
-		const cacheTtlMs = providerConfig.vendorProtocol ? ENDPOINT_ROSTER_CACHE_TTL_MS : 24 * 60 * 60 * 1000;
+		const cacheTtlMs = providerConfig.vendorProtocol ? ENDPOINT_ROSTER_CACHE_TTL_MS : BUILT_IN_DISCOVERY_CACHE_TTL_MS;
 		const cached = await runInSlices(
 			readModelCacheSteps<Api>(cacheProviderId, cacheTtlMs, Date.now, this.#cacheDbPath),
 		);
@@ -3197,10 +3223,8 @@ export class ModelRegistry {
 			try {
 				const resolvedHeaders = await resolveConfigHeaders(providerConfig.headers);
 				const requestConfig = { ...providerConfig, headers: resolvedHeaders };
-				const models = this.#applyProviderModelOverrides(
-					providerId,
-					await discoverModelsByProviderType(requestConfig, this.#discoveryContext()),
-				);
+				// The cache keeps the endpoint's own rows; user overrides apply to what is served.
+				const models = await discoverModelsByProviderType(requestConfig, this.#discoveryContext());
 				this.#lastDiscoveryWarnings.delete(providerId);
 				return models.map(toModelSpec);
 			} catch (error) {
@@ -5207,7 +5231,6 @@ export class ModelRegistry {
 				// A runtime discovery owns its cache by extension source, endpoint and configured key.
 				cacheProviderId: `${providerName}:runtime-v3:${Bun.hash(`${sourceId ?? ""}\0${providerBaseUrl.trim().replace(/\/+$/, "")}\0${keyConfig}`).toString(36)}`,
 				shouldWriteCache: () => this.#runtimeModelManagers.get(providerName)?.options === managerOptions,
-				cacheTtlMs: 24 * 60 * 60 * 1000,
 				dynamicModelsAuthoritative: true,
 				fetchDynamicModels: async () => {
 					const apiKey = await this.#peekApiKeyForProvider(providerName);

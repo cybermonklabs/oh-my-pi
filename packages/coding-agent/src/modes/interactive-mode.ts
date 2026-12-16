@@ -2223,12 +2223,31 @@ export class InteractiveMode implements InteractiveModeContext {
 		// pickable here: re-run the renderers reading `getLinkClicksAvailable()`.
 		this.#eventBusUnsubscribers.push(
 			onNativeRenderingChange(() => {
+				if (this.isInitialized && !cfgDisplayCollapseCompacted.get(settings)) {
+					// The native view keeps the whole document, the ANSI view only the live tail
+					// after the history it writes to scrollback: rebuild for the new view. A
+					// reply still streaming stays mounted, so its later deltas reach the screen;
+					// with none, the incremental replay keeps input responsive while it builds.
+					if (!this.#uiHelpers.restartTranscriptReplay() && this.initialChatRendered) {
+						if (this.viewSession.isStreaming) this.#rebuildTranscriptKeepingLive();
+						else
+							void this.renderInitialMessages({ clearTerminalHistory: true }).catch(error =>
+								this.showError(String(error)),
+							);
+					}
+				}
 				if ((this.viewSession.extensionRunner?.getLinkSchemes().length ?? 0) > 0) this.#redrawExtensionLinks();
 			}),
 		);
 		// Every exiting stop (quit, Ctrl+D, a postmortem restore other than a
 		// signal) flushes on this session's condition.
 		this.ui.setExitFlushProvider(() => this.#exitFlush());
+		// A handoff (external editor, suspend) whose stop dropped queued output, or
+		// stopped the history replay, leaves scrollback without rows the TUI counted
+		// as written: rebuild the transcript. It runs inside TUI.start(), whose
+		// callers (an editor's finally, the SIGCONT handler) do not catch: a failure
+		// is reported and the TUI retries at the next redraw that clears scrollback.
+		this.ui.setOutputLostHandler(() => !this.initialChatRendered || this.#rebuildTranscriptKeepingLive());
 		this.chatContainer = new TranscriptContainer();
 		this.pendingShellContainer = new AnchoredLiveContainer();
 		this.pendingMessagesContainer = new AnchoredLiveContainer();
@@ -4780,6 +4799,15 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	refreshTranscriptPresentation(ids?: ReadonlySet<string>): void {
 		const refresh = (block: Component) => isTranscriptPresentable(block) && block.refreshTranscriptPresentation(ids);
+		// A named block in the stored history has no component (the replay released
+		// it once its rows were written): writing that history again asks the
+		// presenters for it. Live blocks are asked now; the rebuild redraws them.
+		if (this.#uiHelpers.storedHistoryHoldsPresentedBlock(ids)) {
+			for (const block of this.chatContainer.children) refresh(block);
+			for (const block of this.pendingShellContainer.children) refresh(block);
+			this.rebuildTranscriptScrollback();
+			return;
+		}
 		this.redrawTranscriptBlocks(this.chatContainer.children, refresh);
 		// `!`/`$` runs queued while the agent streams wait outside the transcript, always live.
 		let pendingChanged = false;
@@ -5075,13 +5103,13 @@ export class InteractiveMode implements InteractiveModeContext {
 				}
 			}
 		}
+		// Native terminals keep their semantic document; ANSI terminals replay
+		// earlier history separately from the live tail. Read before clearing: a
+		// read that fails leaves the current tree on screen.
+		const collapseCompacted = cfgDisplayCollapseCompacted.get(settings);
+		const showHistory = !collapseCompacted && !isNativeRendering();
+		const context = this.#uiHelpers.buildLiveTranscriptContext(showHistory, { collapseCompacted });
 		this.chatContainer.clear();
-		// Live display collapses to the compacted transcript tail unless the
-		// user opted into the full inline history; export/resume callers choose
-		// their own mode.
-		const context = this.viewSession.buildTranscriptSessionContext({
-			collapseCompactedHistory: cfgDisplayCollapseCompacted.get(settings),
-		});
 		const preservedLiveToolCallIds = new Set<string>();
 		// A preserved pending-tool component whose result has already landed in
 		// the replayed transcript is re-rendered by `renderSessionContext` itself
@@ -5171,6 +5199,28 @@ export class InteractiveMode implements InteractiveModeContext {
 		// signature is cleared by `EventController`, so this replay is a no-op
 		// post-streaming and cannot duplicate.
 		this.#replayOptimisticUserMessage();
+		this.#uiHelpers.configureHistoricalReplay(context);
+	}
+
+	/**
+	 * Rebuild the transcript from the session after a scrollback clear, keeping a
+	 * reply still streaming, and its pending tool calls, mounted, so later deltas
+	 * reach the screen. Returns false, with the error shown, when the session
+	 * could not be read: the tree on screen then stays.
+	 */
+	#rebuildTranscriptKeepingLive(): boolean {
+		try {
+			this.rebuildChatFromMessages();
+		} catch (error) {
+			this.showError(`Could not rebuild the transcript: ${error instanceof Error ? error.message : String(error)}`);
+			return false;
+		}
+		this.ui.requestRender(true, { clearScrollback: true });
+		return true;
+	}
+
+	storedHistoryHoldsReply(timestamp: number): boolean {
+		return this.#uiHelpers.storedHistoryHoldsReply(timestamp);
 	}
 
 	#replayOptimisticUserMessage(): void {
@@ -9004,6 +9054,10 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	resetTranscript(): void {
+		// The stored history it replays belongs to the transcript cleared below; a
+		// replay building a replacement in a detached container stops first, so the
+		// clear empties the container on screen.
+		this.#uiHelpers.clearHistoricalReplay();
 		this.transcriptMessageComponents = new WeakMap<AgentMessage, Component>();
 		this.chatContainer.dispose();
 		this.chatContainer.clear();
@@ -9330,6 +9384,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.noteDisplayableThinkingContent(message);
 		}
 		await this.#uiHelpers.renderSessionContextIncrementally(sessionContext, options, renderChunk);
+	}
+
+	renderCompleteTranscript(width: number): Promise<readonly string[]> {
+		return this.#uiHelpers.renderCompleteTranscript(width);
 	}
 
 	async renderInitialMessages(options?: RenderInitialMessagesOptions): Promise<void> {

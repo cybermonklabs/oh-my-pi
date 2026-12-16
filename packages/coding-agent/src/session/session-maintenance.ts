@@ -81,6 +81,7 @@ import {
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { isReplyLeftOut, markReplyLeftOut, type ReplyLeftOutCarrier } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { getHeadersFromError, getRetryAfterMsFromHeaders } from "@oh-my-pi/pi-ai/utils/retry-after";
+import { supportsRateLimitRetryControl } from "@oh-my-pi/pi-ai/utils/rate-limit-retry";
 import { resolvePromptCacheLookback } from "@oh-my-pi/pi-catalog/compat/prompt-cache-lookback";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
@@ -6399,6 +6400,22 @@ export class SessionMaintenance {
 					) {
 						throw nativeCompactionFailure.error;
 					}
+					// A later candidate that can serve makes a provider resend of a rate
+					// limit on a plain summarization request pure latency: fast-fail and
+					// move on. The last usable candidate keeps its retries. Usability is
+					// the router's own key-resolving look-ahead (`sideRouteServes`), not
+					// `hasConfiguredAuth`, which cannot tell a failing key command from a
+					// working one. A route this summary's walk skips after a refusal is no
+					// later candidate either. A provider-native request (a remote endpoint,
+					// or live provider-native compaction) is left out: it keeps its provider
+					// retries, because its walk can only continue on a same-provider
+					// native route, which this chain-expanded look-ahead does not model —
+					// fast-failing it would strand compaction on a non-native next route.
+					const nextCandidateUsable =
+						supportsRateLimitRetryControl(candidate) &&
+						!(method === "remote" && !!effectiveSettings.remoteEndpoint) &&
+						!shouldUseProviderNativeCompaction(candidate, preparation.settings) &&
+						(await this.#host.sideRouteServes(candidates, autoCompactionSignal, triedRoutes, walk));
 
 					let attempt = 0;
 					while (true) {
@@ -6446,6 +6463,7 @@ export class SessionMaintenance {
 									// retry too — the budgets would multiply and each outer
 									// wait would stack on top of an inner backoff.
 									oneshotRetry: false,
+									retryRateLimits: nextCandidateUsable ? false : undefined,
 									// Same side-stream transport as #compactWithFallbackModel: routes the summary
 									// request through the session's cooldown check, pause gate and concurrency cap.
 									completeImpl: this.#completeOnSideStream,
@@ -6490,6 +6508,21 @@ export class SessionMaintenance {
 								} else {
 									lastError = error;
 								}
+								break;
+							}
+							// The next candidate can take this request, so the provider was
+							// told not to resend a rate limit: a retry here would re-hit the
+							// same cap. Move on; fast-failing this model is final (no second
+							// pass), which is the point — the ladder is the latency we are
+							// removing, and the last usable candidate keeps its full retries.
+							// Only plain summarization reaches here (native is left out of the
+							// fast-fail gate), so the error is never a NativeCompactionError.
+							if (nextCandidateUsable && AIError.status(error) === 429) {
+								logger.warn("Auto-compaction rate limited, advancing fallback", {
+									error: message,
+									model: `${candidate.provider}/${candidate.id}`,
+								});
+								lastError = error;
 								break;
 							}
 

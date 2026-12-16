@@ -89,10 +89,12 @@ interface Setup {
 	chain: string[];
 	/** Anthropic models the upstream rejects with HTTP 400 (the request's own fault), instead of answering. */
 	anthropicRejects?: string[];
+	/** Anthropic models the upstream answers with HTTP 429 this many times (`Infinity`: always) before serving. */
+	rateLimited?: Record<string, number>;
 }
 
 /** A router over `gpt-5.5` and its chain; `requests` counts each model's requests at the upstream. */
-function setup({ status, code, chain, anthropicRejects = [] }: Setup) {
+function setup({ status, code, chain, anthropicRejects = [], rateLimited = {} }: Setup) {
 	mockSchedulerWaitWithClock();
 	const requests: Record<string, number> = {};
 	const server = Bun.serve({
@@ -108,6 +110,12 @@ function setup({ status, code, chain, anthropicRejects = [] }: Setup) {
 				);
 			}
 			if (new URL(request.url).pathname.endsWith("/messages")) {
+				if ((rateLimited[body.model] ?? 0) >= requests[body.model]) {
+					return Response.json(
+						{ type: "error", error: { type: "rate_limit_error", message: "Synthetic rate limit" } },
+						{ status: 429, headers: { "retry-after": "2" } },
+					);
+				}
 				if (anthropicRejects.includes(body.model)) {
 					return Response.json(
 						{ type: "error", error: { type: "invalid_request_error", message: "Synthetic bad request" } },
@@ -239,5 +247,40 @@ describe("omp auth-gateway stdio after the selected OpenAI model rejects a reque
 
 		expect(response.status).toBe(400);
 		expect(requests).toEqual({ [PRIMARY]: 1, [SONNET]: 1 });
+	});
+
+	// Both behaviours of one walk together. The refusal drops the OpenAI fallback, so Claude is the last candidate
+	// this request can go to: it keeps its provider retries through a 429 rather than fast-failing to a fallback
+	// the walk will not send to. The 429 fast-fail's look-ahead reads the same walk's refusal.
+	it("lets the last candidate the refusal leaves keep its retries through a 429", async () => {
+		const { router, requests } = setup({
+			status: 403,
+			code: "cyber_policy",
+			chain: [`${ANTHROPIC}/${SONNET}`, `${OPENAI}/${FALLBACK}`],
+			rateLimited: { [SONNET]: 1 },
+		});
+
+		const response = await router.route(post(PRIMARY));
+
+		expect(response.status).toBe(200);
+		expect(await response.text()).toContain(`served by ${SONNET}`);
+		expect(requests).toEqual({ [PRIMARY]: 1, [SONNET]: 2 });
+	});
+
+	// And the 429 fast-fail still runs inside a refused request's walk: Claude, with another Claude model after it,
+	// hands its rate limit on after one request.
+	it("fast-fails a candidate's 429 to a later usable one after the refusal", async () => {
+		const { router, requests } = setup({
+			status: 403,
+			code: "cyber_policy",
+			chain: [`${ANTHROPIC}/${SONNET}`, `${ANTHROPIC}/${HAIKU}`],
+			rateLimited: { [SONNET]: Number.POSITIVE_INFINITY },
+		});
+
+		const response = await router.route(post(PRIMARY));
+
+		expect(response.status).toBe(200);
+		expect(await response.text()).toContain(`served by ${HAIKU}`);
+		expect(requests).toEqual({ [PRIMARY]: 1, [SONNET]: 1, [HAIKU]: 1 });
 	});
 });

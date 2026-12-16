@@ -1,7 +1,7 @@
 import { resolveModelPolicy } from "../compat/resolve";
 import { Effort, THINKING_EFFORTS } from "../effort";
-import type { Api, ModelSpec, OpenAICompat, ThinkingConfig } from "../types";
-import { isRecord, toPositiveNumber } from "../utils";
+import type { Api, EndpointDescription, ModelSpec, OpenAICompat, ThinkingConfig } from "../types";
+import { isRecord, toInputCapabilities, toPositiveNumber } from "../utils";
 
 /**
  * Reasoning tiers omp can send as `reasoning_effort` on OpenAI-compatible
@@ -233,7 +233,7 @@ function stripBorrowedEffortCompat(spec: ModelSpec<Api>): OpenAICompat {
  * a model the deployment cannot reason with must not receive
  * `reasoning_effort`.
  */
-function withoutReasoning(spec: ModelSpec<Api>, keepsWireMode: boolean): ModelSpec<Api> {
+export function withoutReasoning(spec: ModelSpec<Api>, keepsWireMode: boolean): ModelSpec<Api> {
 	if (keepsWireMode) return { ...spec, reasoning: false, thinking: undefined };
 	return {
 		...spec,
@@ -284,12 +284,19 @@ function reasoningObjectLadder(entry: Record<string, unknown>): AdvertisedReason
  * value. For a built-in provider at an endpoint that is not its vendor's (a
  * gateway names these fields as OpenRouter, Anthropic and LiteLLM do):
  *
- * - context window: `context_length`, else `max_input_tokens`
- * - maximum output: `max_completion_tokens`, else `top_provider.max_completion_tokens`, else `max_tokens`
+ * - context window: `context_length`, else `max_input_tokens`, else Gemini's `inputTokenLimit`
+ * - maximum output: `max_completion_tokens`, else `top_provider.max_completion_tokens`, else `max_tokens`,
+ *   else Gemini's `outputTokenLimit`
  * - input types: `architecture.input_modalities`, else `input_modalities`
  * - reasoning: `supports_reasoning`, else whether `supported_parameters` lists `reasoning`
  * - effort levels: the row's ladder ({@link extractAdvertisedReasoning}, else the
  *   `reasoning.supported_efforts` object {@link mapOpenRouterThinking} reads)
+ *
+ * The limits, input types and a stated lack of reasoning are also kept as
+ * `endpointDescription`, which `buildModel` lays over catalog corrections on
+ * every rebuild. A stated lack of reasoning lives only there, wire flags
+ * included ({@link withoutReasoning}), so a configured `reasoning` that
+ * removes it from the description gives the row its catalog dial back.
  */
 export function withEndpointDescription<TApi extends Api>(
 	entry: Record<string, unknown>,
@@ -303,25 +310,36 @@ export function withEndpointDescription<TApi extends Api>(
 		typeof entry.supports_reasoning === "boolean" ? entry.supports_reasoning : parameters?.includes("reasoning");
 	const advertised: AdvertisedReasoning | undefined =
 		reasons === false ? { kind: "none" } : (extractAdvertisedReasoning(entry) ?? reasoningObjectLadder(entry));
-	const contextWindow = toPositiveNumber(
+	const listedWindow = toPositiveNumber(
 		entry.context_length,
-		toPositiveNumber(entry.max_input_tokens, spec.contextWindow),
+		toPositiveNumber(entry.max_input_tokens, toPositiveNumber(entry.inputTokenLimit, null)),
 	);
-	const maxTokens = toPositiveNumber(
+	const listedOutput = toPositiveNumber(
 		entry.max_completion_tokens,
-		toPositiveNumber(topProvider?.max_completion_tokens, toPositiveNumber(entry.max_tokens, spec.maxTokens)),
+		toPositiveNumber(
+			topProvider?.max_completion_tokens,
+			toPositiveNumber(entry.max_tokens, toPositiveNumber(entry.outputTokenLimit, null)),
+		),
 	);
+	const described: EndpointDescription = {
+		...(listedWindow !== null && { contextWindow: listedWindow }),
+		...(listedOutput !== null && { maxTokens: listedOutput }),
+		...(Array.isArray(modalities) && { input: toInputCapabilities(modalities) }),
+		...(advertised?.kind === "none" && { reasoning: false as const }),
+	};
+	const contextWindow = listedWindow ?? spec.contextWindow;
+	const maxTokens = listedOutput ?? spec.maxTokens;
 	const limited: ModelSpec<TApi> = {
 		...spec,
 		contextWindow,
 		// An output cap past the window cannot be served.
 		maxTokens: contextWindow !== null && maxTokens !== null && maxTokens > contextWindow ? contextWindow : maxTokens,
-		...(Array.isArray(modalities) && {
-			input: modalities.includes("image") ? (["text", "image"] as const) : (["text"] as const),
-		}),
+		...(described.input !== undefined && { input: described.input }),
+		...(Object.keys(described).length > 0 && { endpointDescription: described }),
 		// A row that says it reasons without naming a ladder keeps the catalog's dial.
 		...(advertised === undefined && reasons === true && { reasoning: true }),
 	};
+	if (advertised?.kind === "none") return { ...limited, reasoning: false, thinking: undefined };
 	const keepsWireMode = spec.api === "anthropic-messages" || spec.api === "google-generative-ai";
 	return withAdvertisedEfforts(limited as ModelSpec<Api>, advertised, keepsWireMode) as ModelSpec<TApi>;
 }

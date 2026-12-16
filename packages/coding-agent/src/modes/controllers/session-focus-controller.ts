@@ -240,10 +240,14 @@ export class SessionFocusController {
 			// Events are numbered as they arrive and queued behind the rebuild, which is queued in
 			// this same tick: no handler runs in the middle of it, and it drops each event its own
 			// reads of `target` already show, so nothing is drawn twice or into a replaced chat.
+			// They are buffered for the rebuild to read only while it runs.
 			let arrivals = 0;
+			const duringRebuild: AgentSessionEvent[] = [];
+			let rebuilding = true;
 			let shown: ShownByRebuild | undefined;
 			this.ctx.unsubscribe = target.subscribe(event => {
 				const arrival = ++arrivals;
+				if (rebuilding) duringRebuild.push(event);
 				const streamMessage = target.agent.state.streamMessage;
 				return this.#runSerialized(generation, async () => {
 					if (shown?.(event, arrival)) return;
@@ -277,9 +281,20 @@ export class SessionFocusController {
 			});
 			let restored: Promise<void> | undefined;
 			await this.#runSerialized(generation, async () => {
-				const rebuilt = await this.#rebuild(target, generation, () => arrivals, restoreAssistant);
-				shown = rebuilt?.shown;
-				restored = rebuilt?.restored;
+				try {
+					const rebuilt = await this.#rebuild(
+						target,
+						generation,
+						() => arrivals,
+						() => duringRebuild,
+						restoreAssistant,
+					);
+					shown = rebuilt?.shown;
+					restored = rebuilt?.restored;
+				} finally {
+					rebuilding = false;
+					duringRebuild.length = 0;
+				}
 			});
 			await restored;
 			if (generation !== this.#attachGeneration) return;
@@ -332,6 +347,7 @@ export class SessionFocusController {
 		target: AgentViewSession,
 		generation: number,
 		arrivals: () => number,
+		bufferedEvents: () => readonly AgentSessionEvent[],
 		restoreAssistant: (message: AssistantMessage) => Promise<void>,
 	): Promise<{ shown: ShownByRebuild; restored: Promise<void> } | undefined> {
 		// A tool result emitted while nothing listened must be in the transcript rebuilt below.
@@ -348,6 +364,8 @@ export class SessionFocusController {
 		if (generation !== this.#attachGeneration) return undefined;
 		const replayed = new Map<unknown, AgentMessage[]>();
 		const resultTools = new Set<string>();
+		const historicalReplayed = new Map<unknown, AgentMessage[]>();
+		const historicalResultTools = new Set<string>();
 		await this.ctx.renderInitialMessages({
 			clearTerminalHistory: true,
 			onCommit: context => {
@@ -357,6 +375,41 @@ export class SessionFocusController {
 					if (colliding) colliding.push(message);
 					else replayed.set(key, [message]);
 					if (message.role === "toolResult") resultTools.add(message.toolCallId);
+				}
+				if (!context.messageEntryIds) return;
+				const candidates = new Map<unknown, AgentMessage[]>();
+				const pendingTools = new Set<string>();
+				for (const event of bufferedEvents()) {
+					if (event.type === "message_start" || event.type === "message_update" || event.type === "message_end") {
+						if (replayedIncludes(replayed, event.message)) continue;
+						const key = transcriptKey(event.message);
+						const group = candidates.get(key);
+						if (group) group.push(event.message);
+						else candidates.set(key, [event.message]);
+					} else if (event.type === "tool_execution_start" && !resultTools.has(event.toolCallId)) {
+						pendingTools.add(event.toolCallId);
+					}
+				}
+				if (candidates.size === 0 && pendingTools.size === 0) return;
+				const full = target.buildTranscriptSessionContext({
+					collapseCompactedHistory: false,
+					includeTranscriptEntryIds: true,
+					keepInFlightToolCalls: target.isStreaming,
+				});
+				const firstTailId = context.messageEntryIds[0];
+				const end = firstTailId ? full.messageEntryIds?.indexOf(firstTailId) : full.messages.length;
+				if (end === undefined || end < 0) throw new Error("Could not locate focused transcript tail");
+				for (let index = 0; index < end; index++) {
+					const message = full.messages[index]!;
+					if (replayedIncludes(candidates, message)) {
+						const key = transcriptKey(message);
+						const group = historicalReplayed.get(key);
+						if (group) group.push(message);
+						else historicalReplayed.set(key, [message]);
+					}
+					if (message.role === "toolResult" && pendingTools.has(message.toolCallId)) {
+						historicalResultTools.add(message.toolCallId);
+					}
 				}
 			},
 		});
@@ -369,10 +422,15 @@ export class SessionFocusController {
 		const live = target.agent.state.streamMessage;
 		const running = target.activeToolExecutionUpdates();
 		const restored = this.#runSerialized(generation, async () => {
-			if (live?.role === "assistant") await restoreAssistant(live);
-			for (const event of running) {
-				if (generation !== this.#attachGeneration) return;
-				await this.ctx.eventController.handleEvent(event);
+			try {
+				if (live?.role === "assistant") await restoreAssistant(live);
+				for (const event of running) {
+					if (generation !== this.#attachGeneration) return;
+					await this.ctx.eventController.handleEvent(event);
+				}
+			} finally {
+				historicalReplayed.clear();
+				historicalResultTools.clear();
 			}
 		});
 		const shown: ShownByRebuild = (event, arrival) => {
@@ -384,7 +442,10 @@ export class SessionFocusController {
 					// The replay drew this call with its result. Its updates and end still count (a
 					// detached task's persisted result says "running" and its job keeps reporting), as
 					// does a later retry of the same call id.
-					return arrival <= liveRead && resultTools.has(event.toolCallId);
+					return (
+						arrival <= liveRead &&
+						(resultTools.has(event.toolCallId) || historicalResultTools.has(event.toolCallId))
+					);
 				case "tool_execution_update":
 					// `running` holds each running tool's newest update.
 					return arrival <= liveRead;
@@ -395,6 +456,7 @@ export class SessionFocusController {
 					// is `live`, drawn by the restore; one that ended by then is drawn by its own end.
 					return (
 						replayedIncludes(replayed, event.message) ||
+						(arrival <= liveRead && replayedIncludes(historicalReplayed, event.message)) ||
 						(event.message.role === "assistant" && event.type !== "message_end" && arrival <= liveRead)
 					);
 				default:
