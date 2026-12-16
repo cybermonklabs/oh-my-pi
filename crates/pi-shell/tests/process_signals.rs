@@ -899,6 +899,15 @@ fn notice_pid(out: &[u8]) -> Option<u64> {
 /// the gVisor defect of google/gvisor#17983 (a signal sent to a process in
 /// `execve` is dropped; filed for `SIGSTOP`). Compare them live again once
 /// gVisor fixes it.
+///
+/// Each row writes its output to a regular file, which every platform
+/// writes at once, and prints it at its end: nothing the shell writes
+/// between `&` and `kill` lets the job run first, so a row tests that the
+/// signal is held before the job runs, not which of two racing processes
+/// writes first. Written to a pipe, that is a race in bash too: on a socket
+/// (the route obash takes for every pipe on macOS, where its write of the
+/// shell's `+ kill -KILL %1` lets the job run) bash 5.3 printed the job's
+/// `+ f` in 2 of 10 runs of the function form.
 #[test]
 fn bash_reports_a_job_killed_before_its_program_fails_to_start() {
 	let dir = tempfile::tempdir().expect("a directory for the scripts");
@@ -911,7 +920,9 @@ fn bash_reports_a_job_killed_before_its_program_fails_to_start() {
 	let bash = real_bash_golden();
 	let mut wrong = Vec::new();
 	let mut check = |script: &str, want: &dyn Fn(&str) -> String, group: bool, live: bool| {
-		let script = format!("exec 2>&1; {script}");
+		let log = dir.path().join("row.log").display().to_string();
+		let script =
+			format!("exec 3>&1 >'{log}' 2>&1; {script}; {{ set +x; }} 2>/dev/null; cat '{log}' >&3");
 		fs::write(&path, format!("{script}\n")).expect("write the script");
 		let runs = [
 			(
