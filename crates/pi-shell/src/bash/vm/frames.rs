@@ -856,6 +856,7 @@ impl Shell {
 			orphans: Vec::new(),
 			taking_in: Vec::new(),
 			fresh: Vec::new(),
+			ops: 0,
 		};
 		let mut report = RestoreReport::default();
 		let mut restored = false;

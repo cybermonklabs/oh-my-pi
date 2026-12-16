@@ -240,6 +240,50 @@ fn an_exit_trap_survives_exec_with_its_terminating_signals() {
 	assert!(num(&line, "restored") > 0, "{line:?}");
 }
 
+/// The injector counts ops across the shell's steps: a step that ends
+/// because the shell waits for its own output to be out (a descriptor
+/// written through a writer thread: a socket here; on macOS every pipe)
+/// does not start the count of K ops again. The script writes at every
+/// command, so with the count started again at each wait no snapshot ever
+/// landed (macOS: `snapshots=0` for
+/// [`an_exit_trap_survives_exec_with_its_terminating_signals`]).
+#[test]
+fn the_count_of_ops_goes_on_across_waits_for_output() {
+	use std::io::Read as _;
+	let dir = tempfile::tempdir().unwrap();
+	let stats_path = dir.path().join("stats");
+	let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+	let mut cmd = obash_support::obash();
+	cmd.args([
+		"--fault=1:3",
+		"--fault-mode=exec",
+		"-c",
+		"trap 'echo x' EXIT; echo a; echo b; echo c; echo d; echo e",
+	])
+	.env("PI_SHELL_FAULT_STATS", &stats_path)
+	.stdout(std::os::fd::OwnedFd::from(theirs.try_clone().unwrap()))
+	.stderr(std::os::fd::OwnedFd::from(theirs));
+	let child = cmd.spawn().unwrap();
+	// The command's copies of the socket close here, so the read below
+	// ends once obash's do.
+	drop(cmd);
+	let reader = std::thread::spawn(move || {
+		let mut out = Vec::new();
+		(&ours).read_to_end(&mut out).unwrap();
+		out
+	});
+	let status = obash_support::finish(child, obash_support::LIMIT).status;
+	let out = reader.join().unwrap();
+	assert_eq!(
+		(String::from_utf8_lossy(&out), status.code()),
+		("a\nb\nc\nd\ne\nx\n".into(), Some(0))
+	);
+	let lines = stats(&stats_path);
+	assert_eq!(lines.len(), 1, "one stats line per process: {lines:?}");
+	assert!(num(&lines[0], "restored") > 0, "{:?}", lines[0]);
+	assert_eq!(num(&lines[0], "restored"), num(&lines[0], "snapshots"), "{:?}", lines[0]);
+}
+
 /// obash forwards caught OS signals to the engine between steps; the step
 /// that reaps `/bin/kill` must not run `echo after` before the USR1 the
 /// child sent is delivered (the exit hands it over first). Lost about one

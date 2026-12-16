@@ -481,6 +481,9 @@ pub struct Shell {
 	/// the asker's own such jobs a turn ([`Self::take_in_exits`]). Imaged
 	/// with [`Self::taking_in`].
 	fresh:     Vec<Vpid>,
+	/// Ops run since this shell was made or restored, over every step
+	/// ([`Self::ops`]). Live only: not imaged.
+	ops:       u64,
 }
 
 /// One builtin's ask to take in the exits already available
@@ -2490,6 +2493,7 @@ impl Shell {
 			orphans: Vec::new(),
 			taking_in: Vec::new(),
 			fresh: Vec::new(),
+			ops: 0,
 		})
 	}
 
@@ -2682,6 +2686,14 @@ impl Shell {
 		}
 	}
 
+	/// Ops run since this shell was made or restored, over every step: a
+	/// host that acts at every K ops ([`Budget::max_ops`] is per step) counts
+	/// on across the steps that end before their budget, as one ends when
+	/// every vproc parks (on a writer thread's settle, a child, input).
+	pub const fn ops(&self) -> u64 {
+		self.ops
+	}
+
 	/// Run up to `budget` of work; see [`Step`]. Before it returns, the
 	/// store holds every change the step made (`Kernel::sync_root` writes
 	/// the root vproc's in-place fields).
@@ -2754,6 +2766,7 @@ impl Shell {
 			let before = ops;
 			exec::run_slice(&mut self.k, &mut self.procs[i], cx, slice, &mut ops);
 			let used = ops - before;
+			self.ops += u64::from(used);
 			let p = &self.procs[i];
 			let ran = p.vpid;
 			self.fresh.retain(|&v| v != ran);
