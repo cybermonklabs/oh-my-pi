@@ -49,7 +49,7 @@ sweep() {
 	python3 - "$home" "$born" "$logs/subagent-memory.log" >"$logs/subagent-memory-sweep.log" 2>&1 <<'EOF'
 import errno, os, re, select, signal, sys, time
 home, born, log = sys.argv[1], int(sys.argv[2]), sys.argv[3]
-home_marker = f'TMPDIR={home}'.encode()
+home_marker = b'TMPDIR=' + os.fsencode(home)
 markers = {home_marker}
 try:
     with open(log, 'rb') as f:
@@ -85,10 +85,11 @@ while True:
             continue
         kept = False
         try:
-            text = read(pid, 'stat').decode()
-            fields = text[text.rindex(')') + 2:].split(' ')
+            # Bytes: a process name, which the stat holds, need not be UTF-8.
+            data = read(pid, 'stat')
+            fields = data[data.rindex(b')') + 2:].split(b' ')
             start = int(fields[19])
-            if start >= born and fields[0] not in ('Z', 'X') and (pid, start) not in done:
+            if start >= born and fields[0] not in (b'Z', b'X') and (pid, start) not in done:
                 if markers & set(read(pid, 'environ').split(b'\0')):
                     found += 1
                     done.add((pid, start))

@@ -3909,6 +3909,15 @@ def selftest():
                     "thread", " 0 pass", " 1 skip", " 0 fail", "Ran 1 test across 1 file. [51.00ms]"]
     check("subagent-memory: a candidate's run that skipped the test", sm(sm_candidate, 0)[:3],
           ("UNKNOWN", [], sm_gate + "0 pass, 1 skip, 0 fail)"))
+    # What bun printed for a run at 100 helpers on a host without smaps_rollup (gVisor): the test skipped
+    # itself before it ran, and said why.
+    sm_rollup_why = ("no /proc/self/smaps_rollup, so Pss may not divide the kernels' shared pages and 100 helpers "
+                     "could give no verdict")
+    sm_no_rollup = ["bun test v1.4.4 (38afee6c8)", "", "test/subagent-memory.integration.test.ts:",
+                    SUBAGENT_MEMORY_SKIPPED + sm_rollup_why] + sm_candidate
+    check("subagent-memory: the test skipped on a host without smaps_rollup: UNKNOWN, that named and not the gate",
+          sm(sm_no_rollup, 0)[:3],
+          ("UNKNOWN", [], f"the test was skipped: {sm_rollup_why} (bun: 0 pass, 1 skip, 0 fail)"))
     check("subagent-memory: bun's `Ran 0 tests` and no record",
           sm([" 0 pass", " 0 fail", "Ran 0 tests across 1 file. [5.00ms]"], 0)[:3],
           ("UNKNOWN", [], sm_gate + "0 tests; 0 pass, 0 fail)"))
@@ -6289,7 +6298,8 @@ def selftest():
           "the test's result record, its growth recomputed from the processes it lists (an other process counted, "
           "a record that disagrees with its lists or whose lists are not two samples of one run rejected), bun's "
           "summary and the script's sweep (the rss control's metric, a record without smaps_rollup, a teardown "
-          "error beside a FAIL record and a failed sweep rejected) and its four controls, "
+          "error beside a FAIL record and a failed sweep rejected; a skip for want of smaps_rollup named apart from "
+          "the unset gate) and its four controls, "
           "the Rust tests' rows from their jobs' "
           "conclusions, the row selection (its jobs from the workflow's needs, the cut's every row, a control "
           "on a row that does not run), the summary's NOT RUN rows and verdict line, its first-seen comparison "
@@ -6440,6 +6450,9 @@ SUBAGENT_MEMORY_UNIT = "packages/coding-agent/test/subagent-memory.integration.t
 SUBAGENT_MEMORY_GATE = "PI_TEST_SUBAGENT_MEMORY_HELPERS"
 SUBAGENT_MEMORY_PREFIX = "subagent memory: "
 SUBAGENT_MEMORY_RESULT = SUBAGENT_MEMORY_PREFIX + "result "
+# What the test prints, then its reason, when it skips itself on a host that cannot give a verdict
+# (100 helpers without /proc/self/smaps_rollup), rather than for want of the gate.
+SUBAGENT_MEMORY_SKIPPED = SUBAGENT_MEMORY_PREFIX + "skipped: "
 # The row's measurement: what a result record must hold to be judged.
 SUBAGENT_MEMORY_HELPERS = 100
 SUBAGENT_MEMORY_BASH_CALLS = 20
@@ -6501,7 +6514,8 @@ def parse_subagent_memory(unit, log, exit_code, secs, sweep_exit, sweep_log, row
     1, `0 pass`, `1 fail` and the bound's assertion as the test's only error. Both need the sweep's exit
     0: a process of the run that the sweep could not end, or any other error of it, leaves no verdict.
     Anything else is UNKNOWN, why named: no log; the time bound or a signal; a test that skipped itself
-    (no record, and bun's summary with a skip or no test: SUBAGENT_MEMORY_GATE did not reach it); no
+    (no record, and bun's summary with a skip or no test: for the reason its SUBAGENT_MEMORY_SKIPPED line
+    names, a host without smaps_rollup, or else SUBAGENT_MEMORY_GATE did not reach it); no
     record or two (the test stopped before a complete measurement at the barrier or a verified teardown,
     or did not run); a record of another metric (the rss control) or that breaks another of those rules
     (another count of helpers, or a host without smaps_rollup, gives no verdict); a record that disagrees
@@ -6532,8 +6546,9 @@ def parse_subagent_memory(unit, log, exit_code, secs, sweep_exit, sweep_log, row
     if not records and summary is not None and (summary[0] == 0 or summary[2].get("skip", 0) > 0):
         tests, _, counts = summary
         counted = ", ".join(f"{n} {k}" for k, n in counts.items())
-        return r("UNKNOWN", note=f"the test was skipped: {SUBAGENT_MEMORY_GATE} did not reach it (bun: "
-                 + ("0 tests; " if tests == 0 else "") + f"{counted})")
+        why = next((line[len(SUBAGENT_MEMORY_SKIPPED):] for line in printed if line.startswith(SUBAGENT_MEMORY_SKIPPED)),
+                   f"{SUBAGENT_MEMORY_GATE} did not reach it")
+        return r("UNKNOWN", note=f"the test was skipped: {why} (bun: " + ("0 tests; " if tests == 0 else "") + f"{counted})")
     if len(records) != 1:
         return r("UNKNOWN", note=f"exit {exit_code}, and the test printed {len(records)} result records, not one"
                  + (f": {error}" if error else ""))
