@@ -1,21 +1,28 @@
 /**
- * The skill and rule lists of a top-level session that is still starting. A session publishes its lists for callers
- * that name no session only once it holds its agent id (`holdProcessSnapshots`); its own extension and custom-tool
- * factories run before that. While one of those factory calls runs ({@link openStartupFactory} inside a
- * {@link beginStartupSnapshots} loading), `skill://` and `rule://` without a context resolve against the starting
- * session's lists, while no session that took the process-wide lists since the loading began holds them. The
- * process-wide lists themselves are untouched. Module evaluation is outside the scope: Bun does not carry an
- * `AsyncLocalStorage` store into a module that `import()` evaluates.
+ * The skill and rule lists, `local://` mapping and MCP manager of a top-level session that is still starting. A session
+ * publishes these for callers that name no session only once it holds its agent id (`holdProcessSnapshots`); its own
+ * extension and custom-tool factories run before that. While one of those factory calls runs ({@link openStartupFactory}
+ * inside a {@link beginStartupSnapshots} loading), `skill://` and `rule://` without a context resolve against the
+ * starting session's lists, while no session that took the process-wide lists since the loading began holds them; and
+ * `local://` without a context and `MCPManager.instance()` give its mapping and manager, each while no session that
+ * took that one since holds it. The process-wide values themselves are untouched. Module evaluation is outside the
+ * scope: Bun does not carry an `AsyncLocalStorage` store into a module that `import()` evaluates.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Rule } from "../capability/rule";
 import type { Skill } from "../extensibility/skills";
-import { isProcessSnapshotHeldSince, processSnapshotHoldMark } from "./process-snapshots";
+import type { LocalProtocolOptions } from "../internal-urls/local-protocol";
+import type { MCPManager } from "../mcp/manager";
+import { isProcessSnapshotHeldSince, isProcessSnapshotPublishable, processSnapshotHoldMark } from "./process-snapshots";
 
-/** The lists a starting session's own factories read. */
+/** What a starting session's own factories read. */
 export interface StartupSnapshots {
 	readonly skills: readonly Skill[];
 	readonly rules: readonly Rule[];
+	/** The `local://` mapping the session publishes once it holds its agent id; undefined leaves the published one. */
+	readonly localProtocolOptions?: LocalProtocolOptions;
+	/** The MCP manager the session publishes once it holds its agent id; undefined leaves the published one. */
+	readonly mcpManager?: MCPManager;
 }
 
 /** One session's startup, shared by its factory calls and those of the subagents they create. */
@@ -137,8 +144,32 @@ export function withoutStartupSnapshots<T>(start: () => T): T {
  * starting session published its lists before its factories ran and the newer session published over them. Once that
  * session ends, the factories read the starting session's lists again.
  */
-export function startupSnapshots(): StartupSnapshots | undefined {
+export function startupSnapshots(): Pick<StartupSnapshots, "skills" | "rules"> | undefined {
 	const scope = startupScope.getStore();
 	const startup = scope?.active ? scope.startup : undefined;
 	return startup && !startup.ended && !isProcessSnapshotHeldSince(startup.mark) ? scope?.lists : undefined;
+}
+
+/**
+ * The starting session's `local://` mapping, on the terms of {@link startupSnapshots} applied to the mapping alone, and
+ * only while it may still be published.
+ */
+export function startupLocalProtocolOptions(): LocalProtocolOptions | undefined {
+	return startupValue("localProtocolOptions");
+}
+
+/**
+ * The starting session's MCP manager, on the terms of {@link startupSnapshots} applied to the manager alone, and only
+ * while it may still be published: not once its owner withdrew it to disconnect it.
+ */
+export function startupMcpManager(): MCPManager | undefined {
+	return startupValue("mcpManager");
+}
+
+function startupValue<K extends "localProtocolOptions" | "mcpManager">(value: K): StartupSnapshots[K] {
+	const scope = startupScope.getStore();
+	const startup = scope?.active ? scope.startup : undefined;
+	if (!startup || startup.ended || isProcessSnapshotHeldSince(startup.mark, value)) return undefined;
+	const candidate = scope?.lists?.[value];
+	return candidate && isProcessSnapshotPublishable(value, candidate) ? candidate : undefined;
 }

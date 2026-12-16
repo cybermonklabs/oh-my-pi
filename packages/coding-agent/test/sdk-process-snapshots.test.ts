@@ -12,10 +12,16 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { type ExtensionFactory, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { resetActiveSkillsForTests, type Skill, setActiveSkills } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
+import {
+	LocalProtocolHandler,
+	type LocalProtocolOptions,
+} from "@oh-my-pi/pi-coding-agent/internal-urls/local-protocol";
 import { RuleProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/rule-protocol";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls/router";
 import { SkillProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/skill-protocol";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import * as mcp from "@oh-my-pi/pi-coding-agent/mcp";
+import { type MCPLoadResult, MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -61,6 +67,37 @@ async function unscoped(): Promise<Completions> {
 	};
 }
 
+/** A `local://` mapping whose session id is `name`, so a case reads which mapping a caller resolves. */
+function localOptions(name: string): LocalProtocolOptions {
+	return { getArtifactsDir: () => `/artifacts/${name}`, getSessionId: () => name };
+}
+
+const mcpNames = new WeakMap<object, string>();
+function mcpManager(name: string): MCPManager {
+	const manager = new MCPManager(`/mcp/${name}`);
+	mcpNames.set(manager, name);
+	return manager;
+}
+
+/** Session options that bring a `local://` mapping and an MCP manager made for `name`. */
+function handles(name: string): Partial<CreateAgentSessionOptions> {
+	return { localProtocolOptions: localOptions(name), mcpManager: mcpManager(name), enableMCP: true };
+}
+
+interface Handles {
+	local: string | null;
+	mcp: string | null;
+}
+
+/** The `local://` mapping and MCP manager of a caller that names no session, such as a TUI hyperlink or `mcp://`. */
+function unscopedHandles(): Handles {
+	const manager = MCPManager.instance();
+	return {
+		local: LocalProtocolHandler.resolveOptions()?.getSessionId?.() ?? null,
+		mcp: manager ? (mcpNames.get(manager) ?? "unnamed") : null,
+	};
+}
+
 describe("skill:// and rule:// lists a top-level session publishes", () => {
 	const tempDirs: string[] = [];
 	const live: AgentSession[] = [];
@@ -98,6 +135,7 @@ describe("skill:// and rule:// lists a top-level session publishes", () => {
 		delete process.env.CLAUDE_CONFIG_DIR;
 		setActiveSkills([skill("before")]);
 		setActiveRules([rule("before")]);
+		LocalProtocolHandler.setOverride(localOptions("before"));
 	});
 
 	afterEach(async () => {
@@ -115,6 +153,8 @@ describe("skill:// and rule:// lists a top-level session publishes", () => {
 			resetProcessSnapshotsForTests();
 			resetActiveSkillsForTests();
 			resetActiveRulesForTests();
+			LocalProtocolHandler.resetOverrideForTests();
+			MCPManager.resetForTests();
 			for (const tempDir of tempDirs.splice(0)) removeSyncWithRetries(tempDir);
 		}
 	});
@@ -167,24 +207,46 @@ describe("skill:// and rule:// lists a top-level session publishes", () => {
 				},
 			}),
 		},
-	])("keeps the live session's lists when a later startup $failure", async ({ error, options }) => {
-		await open("host");
+		{
+			failure: "is refused its agent id",
+			error: 'Agent "late" is already owned by another session generation.',
+			options: (): Partial<CreateAgentSessionOptions> => {
+				// A revival whose parked generation another registration replaced.
+				const agentRegistry = new AgentRegistry();
+				const parked = { id: "late", displayName: "late", kind: "main", session: null, status: "parked" } as const;
+				const expectedAgentRef = agentRegistry.register(parked);
+				agentRegistry.register(parked);
+				return { agentRegistry, expectedAgentRef };
+			},
+		},
+	])(
+		"keeps the live session's lists, local:// mapping and MCP manager when a later startup $failure",
+		async ({ error, options }) => {
+			await open("host", handles("host"));
+			const seenWhileStarting: Handles[] = [];
+			const record: ExtensionFactory = () => void seenWhileStarting.push(unscopedHandles());
 
-		await expect(open("late", options())).rejects.toThrow(error);
+			await expect(open("late", { ...handles("late"), ...options(), extensions: [record] })).rejects.toThrow(error);
 
-		expect(await unscoped()).toEqual({ skills: ["host-skill"], rules: ["host-rule"] });
-	});
+			expect(seenWhileStarting).toEqual([{ local: "late", mcp: "late" }]);
+			expect(await unscoped()).toEqual({ skills: ["host-skill"], rules: ["host-rule"] });
+			expect(unscopedHandles()).toEqual({ local: "host", mcp: "host" });
+		},
+	);
 
-	it("hands the lists back to the earlier session when the newer one ends", async () => {
-		const first = await open("first");
-		const second = await open("second");
+	it("hands the lists, local:// mapping and MCP manager back to the earlier session when the newer one ends", async () => {
+		const first = await open("first", handles("first"));
+		const second = await open("second", handles("second"));
 		expect(await unscoped()).toEqual({ skills: ["second-skill"], rules: ["second-rule"] });
+		expect(unscopedHandles()).toEqual({ local: "second", mcp: "second" });
 
 		await end(second);
 		expect(await unscoped()).toEqual({ skills: ["first-skill"], rules: ["first-rule"] });
+		expect(unscopedHandles()).toEqual({ local: "first", mcp: "first" });
 
 		await end(first);
 		expect(await unscoped()).toEqual(before);
+		expect(unscopedHandles()).toEqual({ local: "before", mcp: null });
 	});
 
 	it("lets the only session's shutdown hooks resolve its own rules", async () => {
@@ -293,19 +355,22 @@ describe("skill:// and rule:// lists a top-level session publishes", () => {
 		expect((await unscoped()).skills).toEqual(["first-reloaded"]);
 	});
 
-	it("keeps a rule list set outside the sessions when the session that held the lists ends", async () => {
-		// A worker thread mirrors its host's rules with `setActiveRules` while a session there holds the lists.
-		const session = await open("worker");
+	it("keeps a rule list and a local:// override set outside the sessions when the session that held them ends", async () => {
+		// A worker thread mirrors its host's rules with `setActiveRules` while a session there holds the lists; a host
+		// installs its own `local://` override.
+		const session = await open("worker", handles("worker"));
 		setActiveRules([rule("mirrored")]);
+		LocalProtocolHandler.setOverride(localOptions("direct"));
 
 		await end(session);
 
 		expect(await unscoped()).toEqual({ skills: ["before"], rules: ["mirrored"] });
+		expect(unscopedHandles().local).toBe("direct");
 	});
 
-	it("lets a starting session's own extension factory resolve its lists while another session holds them", async () => {
-		await open("host");
-		const seen: { rule?: string; skills?: string[] } = {};
+	it("lets a starting session's own extension factory resolve its lists, local:// mapping and MCP manager while another session holds them", async () => {
+		await open("host", handles("host"));
+		const seen: { rule?: string; skills?: string[]; handles?: Handles } = {};
 		// An SDK extension factory runs before its session holds its agent id, and names no session.
 		const factory: ExtensionFactory = async () => {
 			seen.rule = await InternalUrlRouter.instance()
@@ -315,11 +380,16 @@ describe("skill:// and rule:// lists a top-level session publishes", () => {
 					(error: Error) => error.message,
 				);
 			seen.skills = (await new SkillProtocolHandler().complete()).map(entry => entry.value);
+			seen.handles = unscopedHandles();
 		};
 
-		await open("starting", { extensions: [factory] });
+		await open("starting", { ...handles("starting"), extensions: [factory] });
 
-		expect(seen).toEqual({ rule: "# starting-rule", skills: ["starting-skill"] });
+		expect(seen).toEqual({
+			rule: "# starting-rule",
+			skills: ["starting-skill"],
+			handles: { local: "starting", mcp: "starting" },
+		});
 	});
 
 	it("lets a session started inside another session's factory read its own lists once it holds them", async () => {
@@ -520,19 +590,22 @@ describe("skill:// and rule:// lists a top-level session publishes", () => {
 		});
 	});
 
-	it("gives a starting session's later factories the lists of a session an earlier factory left running", async () => {
-		await open("host");
+	it("gives a starting session's later factories the lists of a session an earlier factory left running, and whichever of its local:// mapping and MCP manager it brought", async () => {
+		await open("host", handles("host"));
 		let seen: string | undefined;
+		let seenHandles: Handles | undefined;
 		const first: ExtensionFactory = async () => {
-			await open("inner");
+			await open("inner", { localProtocolOptions: localOptions("inner") });
 		};
 		const second: ExtensionFactory = async () => {
 			seen = await resolveRule("inner-rule");
+			seenHandles = unscopedHandles();
 		};
 
-		await open("outer", { extensions: [first, second] });
+		await open("outer", { ...handles("outer"), extensions: [first, second] });
 
 		expect(seen).toBe("# inner-rule");
+		expect(seenHandles).toEqual({ local: "inner", mcp: "outer" });
 	});
 
 	/** Loads `factory` the way a session loads an extension after its startup (a cwd change, a deferred extension). */
@@ -750,13 +823,15 @@ describe("skill:// and rule:// lists a top-level session publishes", () => {
 		expect(await lookup).toEqual({ skills: ["host-skill"], rules: ["host-rule"] });
 	});
 
-	it("keeps the host's lists while a helper session that binds no process state runs", async () => {
-		await open("host");
+	it("keeps the host's lists, local:// mapping and MCP manager while a helper session that binds no process state runs", async () => {
+		await open("host", handles("host"));
 		const fromHost = { skills: ["host-skill"], rules: ["host-rule"] };
+		const hostHandles = { local: "host", mcp: "host" };
 		// The agents hub's agent generator brings an empty skill list; a `/security` scan discovers its own.
-		const generator = await open("generator", { bindProcessState: false, skills: [] });
-		const scan = await open("scan", { bindProcessState: false, skills: undefined });
+		const generator = await open("generator", { ...handles("generator"), bindProcessState: false, skills: [] });
+		const scan = await open("scan", { ...handles("scan"), bindProcessState: false, skills: undefined });
 		expect(await unscoped()).toEqual(fromHost);
+		expect(unscopedHandles()).toEqual(hostHandles);
 
 		await scan.proposeHeadRefresh();
 		await scan.refreshSkills();
@@ -765,5 +840,154 @@ describe("skill:// and rule:// lists a top-level session publishes", () => {
 		await end(generator);
 		await end(scan);
 		expect(await unscoped()).toEqual(fromHost);
+		expect(unscopedHandles()).toEqual(hostHandles);
+	});
+
+	it("keeps the local:// mapping and MCP manager each with the newest live session that supplies it", async () => {
+		// The first session supplies neither; the host installs its own override while only the lists are held.
+		await open("lists");
+		LocalProtocolHandler.setOverride(localOptions("direct"));
+		const first = await open("first", handles("first"));
+		const second = await open("second", { localProtocolOptions: localOptions("second") });
+		expect(unscopedHandles()).toEqual({ local: "second", mcp: "first" });
+
+		await end(first);
+		expect(unscopedHandles()).toEqual({ local: "second", mcp: null });
+
+		await end(second);
+		expect(unscopedHandles()).toEqual({ local: "direct", mcp: null });
+	});
+
+	it("keeps the local:// mapping and MCP manager for the ending session's shutdown hooks, but hands its MCP manager back before it disconnects", async () => {
+		await open("first", handles("first"));
+		// The second session discovers its manager, so it owns it and its teardown disconnects it.
+		const owned = mcpManager("second");
+		spyOn(mcp, "discoverAndLoadMCPTools").mockResolvedValue({
+			manager: owned,
+			tools: [],
+			errors: [],
+			connectedServers: [],
+			exaApiKeys: [],
+		});
+		const seen: { shutdown?: Handles; disconnect?: Handles } = {};
+		const second = await open("second", {
+			enableMCP: true,
+			localProtocolOptions: localOptions("second"),
+			extensions: [
+				api => {
+					api.on("session_shutdown", async () => {
+						seen.shutdown = unscopedHandles();
+					});
+				},
+			],
+		});
+		expect(unscopedHandles()).toEqual({ local: "second", mcp: "second" });
+		spyOn(owned, "disconnectAll").mockImplementation(async () => {
+			seen.disconnect = unscopedHandles();
+		});
+
+		await end(second);
+
+		expect(seen).toEqual({
+			shutdown: { local: "second", mcp: "second" },
+			disconnect: { local: "second", mcp: "first" },
+		});
+		expect(unscopedHandles()).toEqual({ local: "first", mcp: "first" });
+	});
+
+	it("hands its MCP manager back before discovery that settles during its shutdown hooks disconnects it", async () => {
+		await open("first", handles("first"));
+		const discovery = Promise.withResolvers<MCPLoadResult>();
+		spyOn(MCPManager.prototype, "discoverAndConnect").mockReturnValue(discovery.promise);
+		const hookEntered = Promise.withResolvers<void>();
+		const hookRelease = Promise.withResolvers<void>();
+		const disconnected = Promise.withResolvers<void>();
+		const seenAtDisconnect: (string | null)[] = [];
+		spyOn(MCPManager.prototype, "disconnectAll").mockImplementation(async () => {
+			seenAtDisconnect.push(unscopedHandles().mcp);
+			disconnected.resolve();
+		});
+		// With a UI, the session discovers its servers after it starts, on a manager it owns.
+		const second = await open("second", {
+			enableMCP: true,
+			hasUI: true,
+			extensions: [
+				api => {
+					api.on("session_shutdown", async () => {
+						hookEntered.resolve();
+						await hookRelease.promise;
+					});
+				},
+			],
+		});
+		expect(unscopedHandles().mcp).toBe("unnamed");
+
+		const ending = end(second);
+		await hookEntered.promise;
+		discovery.resolve({ tools: [], errors: new Map(), connectedServers: [], exaApiKeys: [] });
+		await disconnected.promise;
+		hookRelease.resolve();
+		await ending;
+
+		expect(seenAtDisconnect.length).toBeGreaterThan(0);
+		expect(seenAtDisconnect).toEqual(seenAtDisconnect.map(() => "first"));
+		expect(unscopedHandles()).toEqual({ local: "first", mcp: "first" });
+	});
+
+	/** Starts a host with its own MCP manager, then an owner whose discovery gives it `owned`. */
+	async function openHostAndOwner(owned: MCPManager): Promise<{ host: unknown; owner: AgentSession }> {
+		const host = handles("host");
+		await open("host", host);
+		spyOn(mcp, "discoverAndLoadMCPTools").mockResolvedValue({
+			manager: owned,
+			tools: [],
+			errors: [],
+			connectedServers: [],
+			exaApiKeys: [],
+		});
+		return { host: host.mcpManager, owner: await open("owner", { enableMCP: true }) };
+	}
+
+	it("takes its MCP manager away from a session that reused it, before and after it disconnects", async () => {
+		const owned = mcpManager("owner");
+		const { host, owner } = await openHostAndOwner(owned);
+		// A newer session reuses the owner's manager instead of discovering its own.
+		await open("borrower", { enableMCP: true, mcpManager: owned });
+		expect(unscopedHandles().mcp).toBe("owner");
+		let seenAtDisconnect: string | null | undefined;
+		spyOn(owned, "disconnectAll").mockImplementation(async () => {
+			seenAtDisconnect = unscopedHandles().mcp;
+		});
+
+		await end(owner);
+
+		expect(seenAtDisconnect).toBe("host");
+		expect(unscopedHandles().mcp).toBe("host");
+		expect(await MCPManager.load()).toBe(host);
+	});
+
+	it("does not let a session still starting with a reused MCP manager publish it once its owner withdrew it", async () => {
+		const owned = mcpManager("owner");
+		const { host, owner } = await openHostAndOwner(owned);
+		spyOn(owned, "disconnectAll").mockResolvedValue();
+		const paused = Promise.withResolvers<void>();
+		const resume = Promise.withResolvers<void>();
+		const seen: { beforeOwnerEnds?: string | null; afterOwnerEnds?: string | null } = {};
+		const pause: ExtensionFactory = async () => {
+			seen.beforeOwnerEnds = unscopedHandles().mcp;
+			paused.resolve();
+			await resume.promise;
+			seen.afterOwnerEnds = unscopedHandles().mcp;
+		};
+		const borrowing = open("borrower", { enableMCP: true, mcpManager: owned, extensions: [pause] });
+		await paused.promise;
+
+		await end(owner);
+		resume.resolve();
+		await borrowing;
+
+		expect(seen).toEqual({ beforeOwnerEnds: "owner", afterOwnerEnds: "host" });
+		expect(unscopedHandles().mcp).toBe("host");
+		expect(await MCPManager.load()).toBe(host);
 	});
 });

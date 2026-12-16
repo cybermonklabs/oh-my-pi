@@ -172,7 +172,7 @@ import {
 } from "./extensibility/skills";
 import { type FileSlashCommand, loadSlashCommands as loadSlashCommandsInternal } from "./extensibility/slash-commands";
 import type { HindsightSessionStateApi } from "./hindsight/state";
-import { LocalProtocolHandler, type LocalProtocolOptions } from "./internal-urls";
+import type { LocalProtocolOptions } from "./internal-urls";
 import { onJudgeRejection } from "./judgment";
 import { holdSharedLsp } from "./lsp/client";
 import { trackPerfSession } from "./perf/sampler";
@@ -233,7 +233,7 @@ import {
 	type Prewalk,
 } from "./session/agent-session";
 import type { AgentSessionDisposeOptions } from "./session/agent-session-types";
-import { holdProcessSnapshots, type ProcessSnapshotHold } from "./session/process-snapshots";
+import { holdProcessSnapshots, mcpManagerInstance, type ProcessSnapshotHold } from "./session/process-snapshots";
 import {
 	beginStartupSnapshots,
 	inheritStartupSnapshots,
@@ -3304,9 +3304,6 @@ async function createAgentSessionScoped(
 			getArtifactsDir,
 			getSessionId: () => sessionManager.getSessionId?.() ?? null,
 		};
-		if (options.localProtocolOptions && !options.parentTaskPrefix) {
-			LocalProtocolHandler.setOverride(options.localProtocolOptions);
-		}
 		toolSession.getArtifactsDir = getArtifactsDir;
 		toolSession.localProtocolOptions = localProtocolOptions;
 		toolSession.agentOutputManager = new AgentOutputManager(getArtifactsDir, {
@@ -3366,6 +3363,11 @@ async function createAgentSessionScoped(
 		if (mcpManager) mcpManager = scopeMCPManager(mcpManager, mcpServers);
 		/** Manager this session created by running discovery (it owns its callbacks); unset when reused. */
 		let ownedMcpManager: MCPManager | undefined;
+		/** Every disconnect of the owned manager: withdraws it from the process first, also where a session reused it. */
+		const disconnectOwnedMcp = async (manager: MCPManager): Promise<void> => {
+			mcpManagerInstance.withdraw(manager);
+			await manager.disconnectAll();
+		};
 		toolSession.mcpManager = mcpManager;
 		toolSession.mcpToolScope = options.mcpToolScope;
 		toolSession.mcpServers = mcpServers;
@@ -3427,7 +3429,7 @@ async function createAgentSessionScoped(
 							// Don't resurrect tools on a disposed session, and don't leak the
 							// server leases the connect just took.
 							if (liveSession.isDisposed) {
-								await deferredMCPManager.disconnectAll();
+								await disconnectOwnedMcp(deferredMCPManager);
 								return;
 							}
 							applyMCPEnvironment(mcpResult);
@@ -3462,7 +3464,7 @@ async function createAgentSessionScoped(
 				// Its servers hold host leases from here on; a startup that fails before a
 				// session owns the manager must give them back.
 				startupCleanup.defer(() => {
-					void discoveredMCPManager.disconnectAll().catch(() => {});
+					void disconnectOwnedMcp(discoveredMCPManager).catch(() => {});
 				});
 				ownedMcpManager = discoveredMCPManager;
 				mcpManager = discoveredMCPManager;
@@ -3484,23 +3486,23 @@ async function createAgentSessionScoped(
 				initialMcpManagerTools.push(...loadedMcpTools);
 			}
 		}
-		// Only top-level sessions own the global MCPManager. Subagents already
-		// receive the parent's manager via `options.mcpManager`, and reassigning
-		// the singleton to the same value is a no-op — keep the gate explicit
-		// to mirror the AsyncJobManager ownership rule.
-		if (mcpManager instanceof MCPManager && !options.parentTaskPrefix) MCPManager.setInstance(mcpManager);
+		// Only an unscoped manager can stand for the process: subagents receive the parent's manager via
+		// `options.mcpManager`, and a scoped view serves only this session's servers.
+		const processMcpManager = mcpManager instanceof MCPManager ? mcpManager : undefined;
 
 		const builtInToolNames = [...toolRegistry.keys()];
-		// A top-level session publishes its skills and rules only once it holds its agent id (below). Its own extension
-		// and custom-tool factories run before that, so while each of them runs it reads the session's lists
-		// (session/startup-snapshots); the loaders and every other caller keep reading the published ones. Subagents
-		// keep reading their parent's lists: the published ones, or a starting parent's when its factory created them,
-		// until that parent's startup ends.
+		// A top-level session publishes its skills, rules, `local://` mapping and MCP manager only once it holds its
+		// agent id (below). Its own extension and custom-tool factories run before that, so while each of them runs it
+		// reads the session's own (session/startup-snapshots); the loaders and every other caller keep reading the
+		// published ones. Subagents keep reading their parent's: the published ones, or a starting parent's when its
+		// factory created them, until that parent's startup ends.
 		ownStartupLoading = isSubagentSession
 			? undefined
 			: beginStartupSnapshots({
 					skills,
 					rules: [...rulebookRules, ...alwaysApplyRules, ...ttsrManager.getRules()],
+					localProtocolOptions: options.localProtocolOptions,
+					mcpManager: processMcpManager,
 				});
 		const startupLoading = ownStartupLoading ?? parentStartupLoading;
 		const loadWithOwnLists = <T>(load: () => Promise<T>): Promise<T> =>
@@ -5321,7 +5323,8 @@ async function createAgentSessionScoped(
 		hasRegistered = options.expectedAgentRef === undefined || options.expectedAgentRef === null;
 
 		// Installed only once this session holds its id, so a startup that fails or is refused before here leaves
-		// the current lists in place. Subagents and helper sessions leave their host's lists in place.
+		// the current lists, `local://` override and MCP manager in place. Subagents and helper sessions leave their
+		// host's in place.
 		if (bindsProcessState) {
 			processSnapshots = holdProcessSnapshots({
 				skills,
@@ -5330,6 +5333,8 @@ async function createAgentSessionScoped(
 				// so without this a TTSR-only rule (e.g. a triggered builtin) is not
 				// addressable and `rule://` reports "Available: none".
 				rules: [...rulebookRules, ...alwaysApplyRules, ...ttsrManager.getRules()],
+				localProtocolOptions: options.localProtocolOptions,
+				mcpManager: processMcpManager,
 			});
 		}
 		// From here the session's lists are published or never will be: its startup lists end, for the factories of
@@ -6126,7 +6131,7 @@ async function createAgentSessionScoped(
 							extensionRoots: buildSessionExtensionRoots(),
 						});
 						if (session.isDisposed) {
-							await owningMcpManager.disconnectAll();
+							await disconnectOwnedMcp(owningMcpManager);
 							return undefined;
 						}
 						applyMCPEnvironment(result);
@@ -6278,7 +6283,7 @@ async function createAgentSessionScoped(
 			setMcpServerInstructionsSource: source => {
 				hostMcpServerInstructions = source;
 			},
-			disconnectOwnedMcpManager: ownedMcpManager ? () => ownedMcpManager.disconnectAll() : undefined,
+			disconnectOwnedMcpManager: ownedMcpManager ? () => disconnectOwnedMcp(ownedMcpManager) : undefined,
 			reloadOwnedMcpServers,
 			ttsrManager,
 			secrets,
@@ -6840,7 +6845,8 @@ async function createAgentSessionScoped(
 					}
 					await originalDispose(disposeOptions);
 				} finally {
-					// After the session's own teardown, so its `session_shutdown` hooks still resolve its lists. A disposal
+					// After the session's own teardown, so its `session_shutdown` hooks still resolve its lists and its
+					// `local://` mapping; its owned MCP manager went back just before it disconnected. A disposal
 					// `beginDispose` refused leaves the session live, holding them.
 					if (session.isDisposed) processSnapshots?.release();
 					// The tiny-model client is a process singleton shared by every session.
@@ -7291,7 +7297,7 @@ async function createAgentSessionScoped(
 			session,
 			extensionsResult,
 			setToolUIContext,
-			mcpManager: ownedMcpManager ?? (mcpManager instanceof MCPManager ? mcpManager : undefined),
+			mcpManager: ownedMcpManager ?? processMcpManager,
 			modelFallbackMessage,
 			lspServers,
 			startBackgroundModelDiscovery: startRuntimeDiscovery,

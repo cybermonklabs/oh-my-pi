@@ -10,6 +10,8 @@ import type { EffectiveExtensionRoots, SourceMeta } from "../capability/types";
 import { invalidateCommandConfig, isCommandConfigValue, resolveConfigValue } from "../config/resolve-config-value";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import type { AuthStorage } from "../session/auth-storage";
+import { mcpManagerInstance } from "../session/process-snapshots";
+import { startupMcpManager } from "../session/startup-snapshots";
 import {
 	buildServerSpec,
 	connectToServer,
@@ -403,7 +405,6 @@ export interface MCPManagerGlobal {
  * Manages connections to MCP servers and provides tools to the agent.
  */
 export class MCPManager implements MCPManagerApi {
-	static #instance: MCPManager | undefined;
 	static #deferred: (() => Promise<MCPManager>) | undefined;
 	static #deferredLoad: Promise<MCPManager> | undefined;
 	static #global: MCPManagerGlobal | undefined;
@@ -416,15 +417,20 @@ export class MCPManager implements MCPManagerApi {
 		MCPManager.#global = global;
 	}
 
-	/** Process-global instance shared by internal URL protocol handlers and tools. */
+	/**
+	 * Process-global instance shared by internal URL protocol handlers and tools. While a top-level session's own
+	 * extension and custom-tool factories load, that session's manager (session/startup-snapshots).
+	 */
 	static instance(): MCPManagerApi | undefined {
+		const starting = startupMcpManager();
+		if (starting) return starting;
 		if (MCPManager.#global) return MCPManager.#global.instance();
-		return MCPManager.#instance;
+		return mcpManagerInstance.get();
 	}
 
 	/** Install or clear the process-global instance. */
 	static setInstance(value: MCPManager | undefined): void {
-		MCPManager.#instance = value;
+		mcpManagerInstance.set(value);
 	}
 
 	/**
@@ -438,19 +444,23 @@ export class MCPManager implements MCPManagerApi {
 
 	/** Whether {@link load} can yield an instance: one is installed or a deferred loader is set. */
 	static available(): boolean {
+		if (startupMcpManager()) return true;
 		if (MCPManager.#global) return MCPManager.#global.available();
-		return MCPManager.#instance !== undefined || MCPManager.#deferred !== undefined;
+		return mcpManagerInstance.get() !== undefined || MCPManager.#deferred !== undefined;
 	}
 
 	/** The process-global instance, running the deferred loader once if none is installed yet. */
 	static async load(): Promise<MCPManagerApi | undefined> {
+		const starting = startupMcpManager();
+		if (starting) return starting;
 		if (MCPManager.#global) return MCPManager.#global.load();
-		if (MCPManager.#instance) return MCPManager.#instance;
+		const installed = mcpManagerInstance.get();
+		if (installed) return installed;
 		if (!MCPManager.#deferred) return undefined;
 		if (!MCPManager.#deferredLoad) {
 			const pending = MCPManager.#deferred().then(manager => {
 				// A loader cleared or replaced mid-load must not install its manager.
-				if (MCPManager.#deferredLoad === pending) MCPManager.#instance = manager;
+				if (MCPManager.#deferredLoad === pending) mcpManagerInstance.set(manager);
 				return manager;
 			});
 			MCPManager.#deferredLoad = pending;
@@ -460,7 +470,7 @@ export class MCPManager implements MCPManagerApi {
 
 	/** Reset the process-global instance and any deferred loader. Test-only. */
 	static resetForTests(): void {
-		MCPManager.#instance = undefined;
+		mcpManagerInstance.set(undefined);
 		MCPManager.setDeferredInstance(undefined);
 	}
 

@@ -158,6 +158,21 @@ describe("McpProtocolHandler", () => {
 		expect(resource.notes).toEqual(["MCP server: my-server"]);
 	});
 
+	it("reads through the calling session's own MCP manager before the process's", async () => {
+		const docAt = (server: string, text: string) =>
+			createMockManager({
+				servers: [server],
+				resources: new Map([[server, catalog(["test://doc"])]]),
+				readResult: { contents: [{ uri: "test://doc", text }] },
+			});
+		const caller = new ReadTool({ ...createToolSession(), mcpManager: docAt("caller-server", "the caller's") });
+		expect(readText(await caller.execute("own-only", { path: "mcp://test://doc" }))).toContain("the caller's");
+
+		MCPManager.setInstance(docAt("process-server", "the process's"));
+		expect(readText(await caller.execute("own-first", { path: "mcp://test://doc" }))).toContain("the caller's");
+		expect(readText(await read("mcp://test://doc"))).toContain("the process's");
+	});
+
 	it("cancels a resource read the server never answers", async () => {
 		const resources = new Map<string, Catalog>();
 		resources.set("slow", catalog(["test://slow"]));
@@ -594,6 +609,15 @@ describe("skill:// falls back to an MCP resource with the same URI", () => {
 		const resource = await router.resolve(skillUri, { skills });
 		expect(resource.content).toBe("local copy");
 		expect(resource.notes ?? []).not.toContain("MCP server: figma");
+	});
+
+	it("serves an unknown skill from the calling session's own MCP manager before the process's", async () => {
+		const caller = new ReadTool({ ...createToolSession(), mcpManager: figmaManager("caller copy") });
+		expect(readText(await caller.execute("own-only", { path: skillUri }))).toContain("caller copy");
+
+		MCPManager.setInstance(figmaManager("process copy"));
+		expect(readText(await caller.execute("own-first", { path: skillUri }))).toContain("caller copy");
+		expect(readText(await read(skillUri))).toContain("process copy");
 	});
 
 	it("reports Unknown skill to local-file actions without contacting MCP", async () => {

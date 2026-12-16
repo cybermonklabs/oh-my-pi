@@ -416,6 +416,8 @@ Process-wide state that follows one settings instance — setting effects (theme
 
 When a caller names no session (the TUI's `skill://` completion, a worker thread's rules), `skill://` and `rule://` fall back to process-wide lists. The same sessions hold those lists the same way, from the moment a session holds its agent id: the newest live session publishes them, an older session's skill reload or prompt rebuild does not take them back, and disposing a session, or a startup that fails after it took its id, hands them back to the previous holder. Before that moment, while each of a top-level session's own extension and custom-tool factories runs, `skill://` and `rule://` without a context resolve against the session's own lists, unless a session started since then holds the process-wide lists.
 
+The `localProtocolOptions` you pass become the process `local://` override (a TUI hyperlink reads it), and the session's MCP manager becomes `MCPManager.instance()` (`mcp://` without a session, a revived subagent and a vibe worker fall back to it), on the same terms as the lists, each held only by the sessions that bring one. A session that disconnects the MCP manager it created first takes it away from `MCPManager.instance()` for good, also where another session reused it or is still starting with it; its `local://` mapping goes back with the lists, after its `session_shutdown` hooks. Before the session holds its agent id, its own extension and custom-tool factories read its mapping and manager the way they read its lists. `mcp://` and an unknown `skill://` read the calling session's own MCP manager first.
+
 ## `createAgentSession()` return value
 
 ```ts

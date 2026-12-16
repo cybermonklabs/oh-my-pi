@@ -4,6 +4,8 @@ import { isEnoent } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import localDoc from "../prompts/internal-urls/local.md" with { type: "text" };
 import { AgentRegistry } from "../registry/agent-registry";
+import { localProtocolOverride } from "../session/process-snapshots";
+import { startupLocalProtocolOptions } from "../session/startup-snapshots";
 import {
 	buildDirectoryResource,
 	containedRealPath,
@@ -443,21 +445,20 @@ export class LocalProtocolHandler implements ProtocolHandler {
 		write: { via: "file", payload: "text", scope: "sandbox", tier: () => "read" },
 	};
 
-	static #override: LocalProtocolOptions | undefined;
-
 	/**
 	 * Install a process-global override that wins over the AgentRegistry-based
-	 * derivation. Used by top-level SDK consumers that wire
-	 * `localProtocolOptions` on `createAgentSession`; subagents keep their
-	 * inherited mapping session-bound.
+	 * derivation. A top-level SDK consumer's `localProtocolOptions` on
+	 * `createAgentSession` is installed through the session's process-snapshot
+	 * hold from the moment the session holds its agent id until it ends;
+	 * subagents keep their inherited mapping session-bound.
 	 */
 	static setOverride(value: LocalProtocolOptions | undefined): void {
-		LocalProtocolHandler.#override = value;
+		localProtocolOverride.set(value);
 	}
 
 	/** Reset the process-global override. Test-only. */
 	static resetOverrideForTests(): void {
-		LocalProtocolHandler.#override = undefined;
+		localProtocolOverride.set(undefined);
 	}
 
 	/**
@@ -473,7 +474,9 @@ export class LocalProtocolHandler implements ProtocolHandler {
 	 * 2. Explicit process-global override installed via {@link setOverride}
 	 *    (used by SDK consumers with a custom artifacts/session-id mapping and
 	 *    by code paths that do not have a calling session, e.g. TUI hyperlink
-	 *    resolution).
+	 *    resolution). While a top-level session's own extension and
+	 *    custom-tool factories load, that session's `localProtocolOptions`
+	 *    take this place (session/startup-snapshots).
 	 * 3. The first `main`-kind session in `AgentRegistry.global()`. Its
 	 *    `SessionManager` supplies both `getArtifactsDir` and `getSessionId`.
 	 *    Last-resort fallback — every caller that has a session reference
@@ -483,7 +486,7 @@ export class LocalProtocolHandler implements ProtocolHandler {
 	static resolveOptions(context?: ResolveContext): LocalProtocolOptions | undefined {
 		const fromContext = context?.localProtocolOptions;
 		if (fromContext) return fromContext;
-		const override = LocalProtocolHandler.#override;
+		const override = startupLocalProtocolOptions() ?? localProtocolOverride.get();
 		if (override) return override;
 		const main = AgentRegistry.global()
 			.list()

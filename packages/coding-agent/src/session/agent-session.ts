@@ -1570,7 +1570,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		sessionTitle: lookupSessionTitle,
 	};
 	#agentKind: "main" | "sub" = "main";
-	/** Hands the process-wide skill and rule lists back when this session fails closed ({@link AgentSessionConfig}). */
+	/** Hands the process-wide state this session published back when it fails closed ({@link AgentSessionConfig}). */
 	readonly #releaseProcessSnapshots: (() => void) | undefined;
 	#scoutAllowedBySpawnPolicy = true;
 	#providerSessionId: string | undefined;
@@ -17699,7 +17699,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					try {
 						this.beginDispose();
 					} finally {
-						// Its owner may never tear it down, so the lists it published go back to the previous holder now,
+						// Its owner may never tear it down, so the state it published goes back to the previous holder now,
 						// also when a disposer threw after `beginDispose` marked it disposed.
 						if (this.#isDisposed) this.#releaseProcessSnapshots?.();
 					}
