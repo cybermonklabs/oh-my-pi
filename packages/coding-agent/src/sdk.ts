@@ -90,6 +90,7 @@ import {
 	resolveModelRoleValue,
 	resolveSessionModelSelector,
 	sessionModelDiscoveryProviders,
+	swapsToUncredentialedProvider,
 } from "./config/model-resolver";
 import { formatModelSelectorValue, parseModelString } from "@oh-my-pi/pi-tui/overlays/model-selector";
 import { loadPromptTemplates as loadPromptTemplatesInternal, type PromptTemplate } from "./config/prompt-templates";
@@ -2512,6 +2513,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// timeout per candidate (observed as a hang in `restoreSessionModel`). The real
 	// key is resolved lazily per request via ModelRegistry.resolver.
 	const hasModelAuth = (candidate: Model): boolean => modelRegistry.hasConfiguredAuth(candidate);
+	const swapCredentials = {
+		model: hasModelAuth,
+		name: (name: string): boolean => modelRegistry.hasConfiguredProviderNameAuth(name),
+	};
 
 	// Load and create secret obfuscator early so resumed session state and prompt warnings
 	// reflect actual loaded secrets, not just the setting toggle. Reassigned when
@@ -3722,6 +3727,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					: parseModelPattern(pattern, allEnabledModels, matchPreferences);
 			};
 			const heldToNamedModels = options.exclusiveRetryFallbackRole !== undefined;
+			let refusedSwap: Model | undefined;
 			for (let patternIndex = 0; patternIndex < expandedModelPatterns.length; patternIndex += 1) {
 				const { pattern, retryFallback } = expandedModelPatterns[patternIndex];
 				const primary = parsePattern(pattern);
@@ -3730,6 +3736,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// model are its candidates (`TurnRecovery.routeCandidates`), and the first run's route hook
 				// chooses among them, so startup never fails for a candidate that cannot serve.
 				if (!primary.model) continue;
+				// `parsePattern` falls back to every enabled model so a requested model without a key is still
+				// the requested one; another provider's flat id is not.
+				if (swapsToUncredentialedProvider(pattern, primary.model, swapCredentials)) {
+					refusedSwap ??= primary.model;
+					continue;
+				}
 				let selectedThinkingLevel = primary.thinkingLevel;
 				let selectedExplicitThinkingLevel = primary.explicitThinkingLevel;
 				// A chain entry without its own `:level` suffix inherits the
@@ -3747,7 +3759,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const fallbackSelectors: string[] = [];
 				for (const fallbackEntry of expandedModelPatterns.slice(patternIndex + 1)) {
 					const fallback = parsePattern(fallbackEntry.pattern);
-					if (!fallback.model) continue;
+					if (
+						!fallback.model ||
+						swapsToUncredentialedProvider(fallbackEntry.pattern, fallback.model, swapCredentials)
+					) {
+						continue;
+					}
 					const fallbackSelector = formatModelSelectorValue(
 						formatModelStringWithRouting(fallback.model),
 						fallback.thinkingLevel,
@@ -3808,7 +3825,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				);
 			}
 			if (!model) {
-				modelFallbackMessage = modelNotFoundMessage(deferredModelPatterns, allEnabledModels);
+				// A pattern refused as another provider's flat id is named in the message (`refusedSwapNote`).
+				modelFallbackMessage = modelNotFoundMessage(deferredModelPatterns, allEnabledModels, refusedSwap);
 			}
 		}
 

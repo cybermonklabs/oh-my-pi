@@ -7,6 +7,7 @@ import type { Api, AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, type MockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -25,6 +26,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
 import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { withoutAmbientCredentials } from "./helpers/ambient-credentials";
 import { createSessionDefaults } from "./helpers/session-defaults";
 
 import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
@@ -1239,5 +1241,40 @@ describe("subagent runtime fallback on a real provider error", () => {
 		expect(target.calls.length).toBeGreaterThan(0);
 		expect(result.exitCode).toBe(0);
 		expect(result.resolvedModel).toBe(OTHER);
+	});
+
+	it("fails a subagent whose provider-qualified model its usable provider lacks, naming the refused match", async () => {
+		// `openai` has a key and no `<x>`; bundled providers with no key list the flat
+		// id `openai/<x>`. The child must not start there, and the parent must learn why.
+		const flat = getBundledModels("kilo").find(
+			candidate => candidate.id.startsWith("openai/") && !getBundledModel("openai", candidate.id.slice(7) as never),
+		);
+		if (!flat) throw new Error("Expected a bundled kilo row named openai/<id> that openai lacks");
+		await withoutAmbientCredentials(async () => {
+			const authStorage = createInMemoryAuthStorage();
+			try {
+				authStorage.keys.setRuntime("openai", "test-key");
+				const modelRegistry = new ModelRegistry(authStorage);
+				expect([...new Set(modelRegistry.getAvailable().map(model => model.provider))]).toEqual(["openai"]);
+				const result = await runSubprocess({
+					cwd: path.join(root, "home", "work"),
+					agent: { name: "worker", description: "test", systemPrompt: "test", tools: ["read"], source: "bundled" },
+					task: "work",
+					index: 0,
+					id: "RefusedSwap",
+					modelOverride: [flat.id],
+					authStorage,
+					modelRegistry,
+					settings: Settings.isolated({ "task.agentIdleTtlMs": 0, "advisor.enabled": false }),
+					enableLsp: false,
+					enableMCP: false,
+					enableIrc: false,
+				});
+				expect(result.exitCode).not.toBe(0);
+				expect(result.error).toContain(`"${flat.id}" not found (`);
+			} finally {
+				authStorage.close();
+			}
+		});
 	});
 });

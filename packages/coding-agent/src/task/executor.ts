@@ -5046,6 +5046,8 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			// Writes the revival contract with the prompt the session sent; set once the session exists.
 			let persistSessionInit: ((started: AgentSession) => void) | undefined;
 			let spawnSystemPrompt: readonly string[] = [];
+			// The SDK's reason a deferred model resolution left the session on no model; set once the session exists.
+			let modelFallbackMessage: string | undefined;
 			const launch: SubagentLaunchInputs = {
 				settings: subagentSettings,
 				workPoolYieldItems: options.workPoolYieldItems ?? [],
@@ -5074,7 +5076,8 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 						void disposal.catch(() => {});
 					}
 				},
-				created: created => {
+				created: (created, fallbackMessage) => {
+					modelFallbackMessage = fallbackMessage;
 					if (preparedSession) untrackedSession = created;
 					// Stash the sibling family candidate once the child session exists,
 					// independent of its initial model, so a later model change (retry
@@ -5276,6 +5279,10 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			while (pendingExtensionMessages.length > 0) {
 				await awaitAbortable(Promise.all(pendingExtensionMessages.splice(0)));
 			}
+			// A subagent whose model the SDK refused or could not find, and that no
+			// `session_start` handler gave one, fails with the SDK's reason instead of the
+			// first prompt's generic "No model selected" advice to log in.
+			if (!session.model && modelFallbackMessage) throw new Error(modelFallbackMessage);
 
 			unsubscribe = monitor.attach(session);
 

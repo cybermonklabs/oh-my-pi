@@ -15,6 +15,7 @@ import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-age
 import {
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
+	resolveCliModel,
 	resolveModelScope,
 } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -44,6 +45,7 @@ import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
+import { withoutAmbientCredentials } from "./helpers/ambient-credentials";
 
 import {
 	cfgCompactionModelThresholds,
@@ -612,6 +614,311 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		} finally {
 			await session.dispose();
 		}
+	});
+
+	test("a provider-qualified pattern its usable provider lacks does not start on another provider's flat id", async () => {
+		// `openai` has a key but no `<x>`; a bundled provider with no key lists the
+		// flat id `openai/<x>`. Starting there would answer a request for openai from
+		// a provider the user did not name and cannot use, so the pattern is not found.
+		const flat = getBundledModels("kilo").find(
+			model => model.id.startsWith("openai/") && !getBundledModel("openai", model.id.slice(7) as never),
+		);
+		if (!flat) throw new Error("Expected a bundled kilo row named openai/<id> that openai lacks");
+		// Only `openai` may be usable: a keyed provider that carries the same flat id
+		// (an `OPENROUTER_API_KEY` in the developer's shell) is a legitimate match.
+		await withoutAmbientCredentials(async () => {
+			const authStorage = createInMemoryAuthStorage();
+			authStoragesToClose.push(authStorage);
+			authStorage.keys.setRuntime("openai", "openai-key");
+			const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"), {
+				fetch: async () => new Response("", { status: 404 }),
+			});
+			expect([...new Set(modelRegistry.getAvailable().map(model => model.provider))]).toEqual(["openai"]);
+
+			const { session, modelFallbackMessage } = await createAgentSession({
+				cwd: tempDir,
+				agentDir: tempDir,
+				authStorage,
+				modelRegistry,
+				settings: Settings.isolated({}),
+				sessionManager: SessionManager.inMemory(),
+				disableExtensionDiscovery: true,
+				extensions: [],
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				enableMCP: false,
+				enableLsp: false,
+				skipPythonPreflight: true,
+				rules: [],
+				preloadedCustomToolPaths: [],
+				toolNames: ["read"],
+				modelPattern: flat.id,
+			});
+
+			try {
+				expect([session.model?.provider, modelFallbackMessage]).toEqual([
+					undefined,
+					expect.stringContaining(`"${flat.id}" not found (`),
+				]);
+				expect(modelFallbackMessage).toMatch(
+					/matched, but \S+ has no credentials; add them, then select it by that name\)/,
+				);
+			} finally {
+				await session.dispose();
+			}
+		});
+	});
+
+	describe("a deferred pattern's provider swap", () => {
+		const flat = getBundledModels("kilo").find(
+			model => model.id.startsWith("openai/") && !getBundledModel("openai", model.id.slice(7) as never),
+		);
+		if (!flat) throw new Error("Expected a bundled kilo row named openai/<id> that openai lacks");
+		const bare = flat.id.slice("openai/".length);
+		/** A real registry with `openai` keyed (unless `keyOpenai` is false) and `modelsYml` written. */
+		const registryWith = (authStorage: AuthStorage, options: { modelsYml?: string; keyOpenai?: boolean }) => {
+			if (options.keyOpenai !== false) authStorage.keys.setRuntime("openai", "openai-key");
+			const modelsPath = path.join(tempDir, "models.yml");
+			if (options.modelsYml) fs.writeFileSync(modelsPath, options.modelsYml);
+			else fs.rmSync(modelsPath, { force: true });
+			return new ModelRegistry(authStorage, modelsPath, { fetch: async () => new Response("", { status: 404 }) });
+		};
+		/** The provider a session started for `modelPattern` lands on. */
+		const startOn = (
+			adjust: (registry: ModelRegistry) => void,
+			modelPattern = flat.id,
+			options: { modelsYml?: string; keyOpenai?: boolean } = {},
+		) =>
+			withoutAmbientCredentials(async () => {
+				const authStorage = createInMemoryAuthStorage();
+				authStoragesToClose.push(authStorage);
+				const modelRegistry = registryWith(authStorage, options);
+				adjust(modelRegistry);
+				const { session } = await createAgentSession({
+					cwd: tempDir,
+					agentDir: tempDir,
+					authStorage,
+					modelRegistry,
+					settings: Settings.isolated({}),
+					sessionManager: SessionManager.inMemory(),
+					disableExtensionDiscovery: true,
+					extensions: [],
+					skills: [],
+					contextFiles: [],
+					promptTemplates: [],
+					slashCommands: [],
+					enableMCP: false,
+					enableLsp: false,
+					skipPythonPreflight: true,
+					rules: [],
+					preloadedCustomToolPaths: [],
+					toolNames: ["read"],
+					modelPattern,
+				});
+				try {
+					return session.model?.provider;
+				} finally {
+					await session.dispose();
+					vi.restoreAllMocks();
+				}
+			});
+		/** The provider a `@review` role set to `selector` resolves to through `resolveCliModel`. */
+		const roleOn = (selector: string, options: { modelsYml?: string; keyOpenai?: boolean }) =>
+			withoutAmbientCredentials(() => {
+				const authStorage = createInMemoryAuthStorage();
+				authStoragesToClose.push(authStorage);
+				const modelRegistry = registryWith(authStorage, options);
+				return resolveCliModel({
+					cliModel: "@review",
+					modelRegistry,
+					settings: Settings.isolated({ modelRoles: { review: selector } }),
+				}).model?.provider;
+			});
+		const customProvider = (name: string, models: string) =>
+			[
+				"providers:",
+				`  ${name}:`,
+				"    api: openai-completions",
+				"    baseUrl: http://127.0.0.1:1/v1",
+				'    apiKey: "custom-key"',
+				models,
+			].join("\n");
+		const oneModelYml =
+			"    models:\n      - id: gateway-only\n        name: Gateway Only\n        contextWindow: 128000\n        maxTokens: 4096";
+		const emptyRosterYml = "    discovery:\n      type: openai-models-list";
+		const dropOpenai = (registry: ModelRegistry) => {
+			const listed = registry.getAvailable.bind(registry);
+			const all = registry.getAll.bind(registry);
+			vi.spyOn(registry, "getAvailable").mockImplementation(kind =>
+				listed(kind).filter(model => model.provider !== "openai"),
+			);
+			vi.spyOn(registry, "getAll").mockImplementation(kind =>
+				all(kind).filter(model => model.provider !== "openai"),
+			);
+		};
+
+		test("is refused while the named provider's endpoint lists nothing yet", async () => {
+			// `openai` has a key whether it keeps catalog rows or drops out of the catalog.
+			const listsNothing = await startOn(registry => {
+				const listed = registry.getAvailable.bind(registry);
+				vi.spyOn(registry, "getAvailable").mockImplementation(kind =>
+					listed(kind).filter(model => model.provider !== "openai"),
+				);
+			});
+			expect([listsNothing, await startOn(dropOpenai)]).toEqual([undefined, undefined]);
+		});
+
+		test("is refused when the named provider is typed in another case", async () => {
+			expect(await startOn(dropOpenai, `OpenAI/${bare}`)).toBeUndefined();
+		});
+
+		test("is no swap when the aggregator borrows credentials through an env alias", async () => {
+			const aggregatorAliasKeyed = await startOn(registry => {
+				const own = registry.hasConfiguredProviderAuth.bind(registry);
+				vi.spyOn(registry, "hasConfiguredProviderAuth").mockImplementation(
+					provider => provider !== "openai" || own(provider),
+				);
+			});
+			expect(getBundledModel(aggregatorAliasKeyed as never, flat.id as never)?.id).toBe(flat.id);
+		});
+
+		test("counts a keyed models.yml provider with models, typed in either case", async () => {
+			const modelsYml = customProvider("OpenAI", oneModelYml);
+			expect([
+				await startOn(() => {}, `OpenAI/${bare}`, { modelsYml, keyOpenai: false }),
+				await startOn(() => {}, `openai/${bare}`, { modelsYml, keyOpenai: false }),
+			]).toEqual([undefined, undefined]);
+		});
+
+		test("counts a keyed models.yml provider whose endpoint lists nothing, typed in either case", async () => {
+			const modelsYml = customProvider("OpenAI", emptyRosterYml);
+			expect([
+				await startOn(() => {}, `OpenAI/${bare}`, { modelsYml, keyOpenai: false }),
+				await startOn(() => {}, `openai/${bare}`, { modelsYml, keyOpenai: false }),
+			]).toEqual([undefined, undefined]);
+		});
+
+		test("judges the matched provider by its exact id, on the SDK and on a role", async () => {
+			// A keyed models.yml `OpenRouter` is not the bundled unkeyed `openrouter`: its key
+			// neither unlocks the bundled copy nor makes `OpenRouter/<id>` name it.
+			const modelsYml = customProvider("OpenRouter", oneModelYml);
+			expect([
+				await startOn(() => {}, flat.id, { modelsYml }),
+				await startOn(() => {}, `OpenRouter/${flat.id}`, { modelsYml }),
+				await roleOn(flat.id, { modelsYml }),
+				await roleOn(`OpenRouter/${flat.id}`, { modelsYml }),
+			]).toEqual([undefined, undefined, undefined, undefined]);
+		});
+	});
+
+	test("asks every registered spelling of a typed provider name for credentials", () => {
+		// Two discovery providers that differ only in case, each with an empty roster;
+		// only `GW` holds a key. Registration order must not decide the answer.
+		const keyed = (order: string[]) => {
+			const authStorage = createInMemoryAuthStorage();
+			authStoragesToClose.push(authStorage);
+			authStorage.keys.setRuntime("GW", "gw-key");
+			const modelsPath = path.join(tempDir, "models.yml");
+			fs.writeFileSync(
+				modelsPath,
+				[
+					"providers:",
+					...order.flatMap(name => [
+						`  ${name}:`,
+						"    api: openai-completions",
+						"    baseUrl: http://127.0.0.1:1/v1",
+						"    discovery:",
+						"      type: openai-models-list",
+					]),
+				].join("\n"),
+			);
+			const modelRegistry = new ModelRegistry(authStorage, modelsPath, {
+				fetch: async () => new Response("", { status: 404 }),
+			});
+			return [
+				modelRegistry.hasConfiguredProviderAuth("gw"),
+				...["gw", "GW", "Gw"].map(name => modelRegistry.hasConfiguredProviderNameAuth(name)),
+			];
+		};
+		// The same with two extension providers registered at runtime.
+		const runtimeKeyed = (order: string[]) => {
+			const authStorage = createInMemoryAuthStorage();
+			authStoragesToClose.push(authStorage);
+			authStorage.keys.setRuntime("GW", "gw-key");
+			const modelsPath = path.join(tempDir, "models.yml");
+			fs.rmSync(modelsPath, { force: true });
+			const modelRegistry = new ModelRegistry(authStorage, modelsPath, {
+				fetch: async () => new Response("", { status: 404 }),
+			});
+			for (const name of order) {
+				modelRegistry.registerProvider(name, {
+					baseUrl: "http://127.0.0.1:1/v1",
+					api: "openai-completions",
+					fetchDynamicModels: async () => [],
+				});
+			}
+			return [
+				modelRegistry.hasConfiguredProviderAuth("gw"),
+				...["gw", "GW", "Gw"].map(name => modelRegistry.hasConfiguredProviderNameAuth(name)),
+			];
+		};
+		expect([
+			keyed(["gw", "GW"]),
+			keyed(["GW", "gw"]),
+			runtimeKeyed(["gw", "GW"]),
+			runtimeKeyed(["GW", "gw"]),
+		]).toEqual([
+			[false, true, true, true],
+			[false, true, true, true],
+			[false, true, true, true],
+			[false, true, true, true],
+		]);
+	});
+
+	test("a subagent's retry chain leaves out a later pattern its usable provider lacks", async () => {
+		const flat = getBundledModels("kilo").find(
+			model => model.id.startsWith("openai/") && !getBundledModel("openai", model.id.slice(7) as never),
+		);
+		if (!flat) throw new Error("Expected a bundled kilo row named openai/<id> that openai lacks");
+		await withoutAmbientCredentials(async () => {
+			const authStorage = createInMemoryAuthStorage();
+			authStoragesToClose.push(authStorage);
+			authStorage.keys.setRuntime("openai", "openai-key");
+			const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"), {
+				fetch: async () => new Response("", { status: 404 }),
+			});
+			const settings = Settings.isolated({});
+			const { session } = await createAgentSession({
+				cwd: tempDir,
+				agentDir: tempDir,
+				authStorage,
+				modelRegistry,
+				settings,
+				sessionManager: SessionManager.inMemory(),
+				disableExtensionDiscovery: true,
+				extensions: [],
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				enableMCP: false,
+				enableLsp: false,
+				skipPythonPreflight: true,
+				rules: [],
+				preloadedCustomToolPaths: [],
+				toolNames: ["read"],
+				modelPattern: ["anthropic/claude-sonnet-4-5", flat.id],
+				modelPatternFallbackRole: "subagent:probe",
+			});
+			try {
+				expect(session.model?.provider).toBe("anthropic");
+				expect(cfgRetryFallbackChains.get(settings)["subagent:probe"] ?? []).toEqual([]);
+			} finally {
+				await session.dispose();
+			}
+		});
 	});
 
 	test("rehydrates credential-scoped caches after credentials change", async () => {

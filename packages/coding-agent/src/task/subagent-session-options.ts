@@ -324,8 +324,12 @@ export interface SubagentLaunchInputs {
 	settle<T>(step: Promise<T>): Promise<T>;
 	/** Takes a session creation the launch stopped waiting for, so the session it yields is disposed. */
 	abandon(creation: Promise<CreateAgentSessionResult>): void;
-	/** The launch's own steps once the session exists, before the shared steps after its creation. */
-	created(session: AgentSession): void;
+	/**
+	 * The launch's own steps once the session exists, before the shared steps after its creation, with the
+	 * SDK's model notice (`CreateAgentSessionResult.modelFallbackMessage`): why it started on no model, or on
+	 * another model than the one asked for.
+	 */
+	created(session: AgentSession, modelFallbackMessage: string | undefined): void;
 	/** The launch's own steps after the todo strip, before the extensions start. */
 	beforeExtensions(session: AgentSession): Promise<void>;
 	/** Takes an extension send the launch waits for before its first prompt. */
@@ -385,6 +389,7 @@ export async function buildSubagentSession(input: SubagentBuildInput): Promise<A
 	let mcpFollower: MCPToolFollower | undefined;
 	let creation: Promise<CreateAgentSessionResult> | undefined;
 	let session: AgentSession;
+	let modelFallbackMessage: string | undefined;
 	try {
 		settings =
 			launch?.settings ??
@@ -465,7 +470,7 @@ export async function buildSubagentSession(input: SubagentBuildInput): Promise<A
 			// live texts of the instruction sections that prompt's notices tell, as a `/tan` clone reads its parent's.
 			livePromptBuild: revive?.heldInit?.livePromptBuild,
 		});
-		({ session } = await settle(creation));
+		({ session, modelFallbackMessage } = await settle(creation));
 	} catch (error) {
 		mcpFollower?.dispose();
 		if (creation) launch?.abandon(creation);
@@ -476,7 +481,7 @@ export async function buildSubagentSession(input: SubagentBuildInput): Promise<A
 		throw error;
 	}
 	mcpFollower?.bind(session);
-	launch?.created(session);
+	launch?.created(session, modelFallbackMessage);
 	// Run-state notifications precede deferrable wire-level `agent_end`, so an adopted
 	// keep-alive lifecycle cannot get stuck during prompt unwind.
 	AgentRegistry.global().syncSessionStatus(id, session);

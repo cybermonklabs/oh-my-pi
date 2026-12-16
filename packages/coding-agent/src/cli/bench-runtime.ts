@@ -40,6 +40,8 @@ export interface BenchModelRegistry {
 	getApiKey(model: Model<Api>, sessionId?: string): Promise<string | undefined>;
 	resolver(model: ApiKeyResolverModel, sessionId?: string): ApiKeyResolver;
 	hasConfiguredAuth?(model: Model<Api>): boolean;
+	/** Provider-name form of `hasConfiguredAuth` (any case); the selector resolver asks it about the provider a selector names. */
+	hasConfiguredProviderNameAuth?(name: string): boolean;
 	/**
 	 * Discovery-backed providers the catalog may still need to fetch
 	 * (models.yml discovery, ollama, llama.cpp, lm-studio). Absent on
@@ -176,10 +178,13 @@ export async function resolveBenchTargets(
 			settings,
 			preferences,
 		});
-		if (result.error) return `${selector}: ${result.error}`;
-		if (!result.model) return `${selector}: model not found`;
+		// Bench handles credentials itself (`resolveAuthenticatedAlternative`), so a
+		// match the resolver refused as a provider swap is still its first pick,
+		// with the selector's thinking level.
+		const picked = result.model ? { model: result.model, thinkingLevel: result.thinkingLevel } : result.refusedSwap;
+		if (!picked) return `${selector}: ${result.error ?? "model not found"}`;
 		if (result.warning) warn(selector, "resolver", result.warning);
-		let model = result.model;
+		let model = picked.model;
 		const authSelector = result.configuredPatterns?.[result.configuredPatternIndex ?? 0] ?? selector;
 		const authenticated = resolveAuthenticatedAlternative(
 			authSelector,
@@ -198,7 +203,7 @@ export async function resolveBenchTargets(
 		return {
 			selector,
 			model,
-			thinking: resolveThinkingLevelForModel(model, concreteThinkingLevel(result.thinkingLevel)),
+			thinking: resolveThinkingLevelForModel(model, concreteThinkingLevel(picked.thinkingLevel)),
 		};
 	};
 	let outcomes = resolvePass();

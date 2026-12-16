@@ -1,14 +1,15 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type {
-	Api,
-	ApiKeyResolver,
-	AssistantMessage,
-	AssistantMessageEvent,
-	AssistantMessageEventStream,
-	Model,
-	SimpleStreamOptions,
+import {
+	type Api,
+	type ApiKeyResolver,
+	type AssistantMessage,
+	type AssistantMessageEvent,
+	type AssistantMessageEventStream,
+	Effort,
+	type Model,
+	type SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
@@ -236,6 +237,41 @@ describe("bench discovery fallback", () => {
 
 		expect(pinned.model.provider).toBe("groq");
 		expect(stderr).toEqual([]);
+	});
+
+	it("still redirects a selector whose first pick the resolver refused as a provider swap, at its thinking level", async () => {
+		// `openai` has credentials but lacks the id; the first catalog pick is an
+		// unkeyed aggregator copy, which bench moves to the keyed aggregator's copy.
+		const reasoning = (provider: string, id: string) =>
+			buildModel({
+				...fakeModel(provider, id),
+				reasoning: true,
+				thinking: { mode: "effort", efforts: [Effort.Low, Effort.Medium, Effort.High] },
+			} as ModelSpec<"openai-completions">);
+		const models: Model<Api>[] = [
+			fakeModel("openai", "gpt-4o"),
+			reasoning("openrouter", "openai/gpt-unbundled-9"),
+			reasoning("kilo", "openai/gpt-unbundled-9"),
+		];
+		const keyed: Record<string, true> = { openai: true, kilo: true };
+		const stderr: string[] = [];
+		const registry: BenchModelRegistry = {
+			getAll: () => models,
+			getAvailable: () => models.filter(model => keyed[model.provider] === true),
+			hasConfiguredAuth: model => keyed[model.provider] === true,
+			hasConfiguredProviderNameAuth: provider => keyed[provider] === true,
+			getApiKey: async model => (keyed[model.provider] === true ? "sk-test" : undefined),
+			resolver: () => (() => Promise.resolve("sk-test")) as unknown as ApiKeyResolver,
+			getDiscoverableProviders: () => [],
+			refresh: async () => {},
+		};
+
+		const [target] = await resolveBenchTargets(["openai/gpt-unbundled-9:high"], registry, undefined, text =>
+			stderr.push(text),
+		);
+
+		expect([target.model.provider, target.thinking]).toEqual(["kilo", Effort.High]);
+		expect(stderr.filter(text => text.includes("no credentials for")).length).toBe(1);
 	});
 });
 
