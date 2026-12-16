@@ -249,13 +249,14 @@ fn a_uid_without_a_password_entry_has_each_shells_defaults() {
 			String::from_utf8_lossy(&ours.stderr)
 		);
 		if let Some(real) = real(shell) {
-			// Homebrew's bash (the macOS legs') is built
-			// `--with-installed-readline`: there the tilde library is that
-			// readline's, whose own `sh_get_home_dir` (`lib/readline/shell.c`)
-			// has no home for a uid without an entry and expands `~` to
-			// nothing. bash's own gives `/` (above), as a bash built with its
-			// bundled readline prints, so `~` is left out of that comparison.
-			let script = if shell == "bash" && matches!(as_uid, AsUid::Root(_)) {
+			// A bash built `--with-installed-readline` (Homebrew's, the macOS
+			// legs') takes its tilde library from that readline, whose own
+			// `sh_get_home_dir` (`lib/readline/shell.c`) has no home for a uid
+			// without an entry and expands `~` to nothing. bash's own gives
+			// `/` (above), as a bash with its bundled readline prints, so `~`
+			// is left out of the comparison with a bash linked to a
+			// readline library of its own (`otool -L`), and only there.
+			let script = if shell == "bash" && links_a_readline_library(&real) {
 				BASH_USER_BUT_TILDE
 			} else {
 				script
@@ -265,6 +266,19 @@ fn a_uid_without_a_password_entry_has_each_shells_defaults() {
 	}
 }
 
+/// Whether the program at `path` is linked to a readline library of its own
+/// (macOS: `otool -L` lists `libreadline`). False where `otool` cannot say.
+fn links_a_readline_library(path: &std::path::Path) -> bool {
+	cfg!(target_os = "macos")
+		&& Command::new("otool")
+			.arg("-L")
+			.arg(path)
+			.output()
+			.is_ok_and(|out| {
+				out.status.success() && String::from_utf8_lossy(&out.stdout).contains("libreadline")
+			})
+}
+
 /// How the test runs a shell as uid 54321, which has no password database
 /// entry.
 enum AsUid {
@@ -272,9 +286,10 @@ enum AsUid {
 	/// (`unshare --map-user`).
 	Namespace,
 	/// macOS, which has no user namespaces: root runs the shell as the uid
-	/// (`sudo -n chroot -u`), obash from a copy in this directory, which the
-	/// uid can reach (a home under `/Users` is not open to other users). The
-	/// macOS legs' user may use `sudo` without a password.
+	/// (`sudo -n chroot -u`), obash and the real shell from copies in this
+	/// directory, which the uid can reach (a home under `/Users` is not open
+	/// to other users). The macOS legs' user may use `sudo` without a
+	/// password.
 	Root(tempfile::TempDir),
 }
 
@@ -333,9 +348,26 @@ impl AsUid {
 		let Self::Root(dir) = self else {
 			return without_home(&NAMESPACE, program.unwrap_or(obash), name, script);
 		};
-		// The shell's name is its file's: obash's links are named so. `env
-		// -i` drops what `sudo` sets (`USER`, `LOGNAME`, `SUDO_*`, `HOME`).
-		let shell = program.map_or_else(|| dir.path().join(name), std::path::Path::to_owned);
+		// The shell's name is its file's: obash's links are named so, and so
+		// is the real shell's copy (`real/<name>`). `env -i` drops what
+		// `sudo` sets (`USER`, `LOGNAME`, `SUDO_*`, `HOME`).
+		let shell = match program {
+			None => dir.path().join(name),
+			Some(real) => {
+				let copy = dir.path().join("real").join(name);
+				if !copy.exists() {
+					let open = |path: &std::path::Path| {
+						fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+					};
+					fs::create_dir_all(dir.path().join("real"))
+						.and_then(|()| open(&dir.path().join("real")))
+						.and_then(|()| fs::copy(real, &copy))
+						.and_then(|_| open(&copy))
+						.unwrap_or_else(|e| panic!("a copy of {} the uid can run: {e}", real.display()));
+				}
+				copy
+			},
+		};
 		let flags: &[&str] = if name == "zsh" {
 			&["-f", "-c"]
 		} else {
@@ -508,10 +540,11 @@ type LoginRun = Box<dyn Fn(&OsStr) -> Outcome>;
 /// has no namespaces and whose database is the directory service's: a
 /// library built here (`cc`) and loaded into the shell
 /// (`DYLD_INSERT_LIBRARIES`; neither obash nor Homebrew's bash is a protected
-/// program) gives each entry `getpwuid`, `getpwnam` and their `_r` forms
-/// return the home ([`PW_INTERPOSER`]); `/etc/profile` is the machine's,
-/// which prints nothing. `None`, the test reported uncompared, where neither
-/// can be made.
+/// program) gives the entry of the shell's own user, and no other, the home
+/// ([`PW_INTERPOSER`]); `/etc/profile` is the machine's, which prints
+/// nothing. Before the case, obash under the library must still name root's
+/// own home for `~root`, or a shell that looked up the wrong account would
+/// pass. `None`, the test reported uncompared, where neither can be made.
 fn password_database_home(dir: &std::path::Path, home: &std::path::Path) -> Option<LoginRun> {
 	if cfg!(target_os = "macos") {
 		let (src, lib) = (dir.join("pw.c"), dir.join("pw.dylib"));
@@ -528,15 +561,29 @@ fn password_database_home(dir: &std::path::Path, home: &std::path::Path) -> Opti
 			return None;
 		}
 		let home = home.to_owned();
-		return Some(Box::new(move |program: &OsStr| {
-			Run::new(program, "bash", &["-l", "-c", "echo body"])
+		let run = move |program: &OsStr, args: &[&str]| {
+			Run::new(program, "bash", args)
 				.env("DYLD_INSERT_LIBRARIES", &lib)
 				.env("PI_TEST_PW_HOME", &home)
 				.env_remove("HOME")
 				.env_remove("BASH_ENV")
 				.env_remove("ENV")
 				.go()
-		}));
+		};
+		// SAFETY: getpwnam returns null or an entry in static storage, read
+		// before any other call can replace it.
+		let root_home = unsafe {
+			let pw = libc::getpwnam(c"root".as_ptr());
+			assert!(!pw.is_null(), "no password database entry for root");
+			CStr::from_ptr((*pw).pw_dir).to_string_lossy().into_owned()
+		};
+		let root = run(OsStr::new(env!("CARGO_BIN_EXE_obash")), &["-c", "echo ~root"]);
+		assert_eq!(
+			String::from_utf8_lossy(&root.stdout),
+			format!("{root_home}\n"),
+			"the stand-in password database gives another user's entry the test's home: {root:?}"
+		);
+		return Some(Box::new(move |program: &OsStr| run(program, &["-l", "-c", "echo body"])));
 	}
 	const MOUNT: &str = "mount --bind \"$PI_TEST_PASSWD\" /etc/passwd && mount --bind \
 	                     \"$PI_TEST_PROFILE\" /etc/profile && exec \"$0\" \"$@\"";
@@ -571,17 +618,19 @@ fn password_database_home(dir: &std::path::Path, home: &std::path::Path) -> Opti
 	}))
 }
 
-/// macOS's stand-in password database ([`password_database_home`]): every
-/// entry the C library's lookups return has `$PI_TEST_PW_HOME` for its home
-/// (dyld's `__interpose`, which leaves the library's own calls to the real
-/// functions). The library takes `DYLD_INSERT_LIBRARIES` out of the
+/// macOS's stand-in password database ([`password_database_home`]): the
+/// entry of the process's own user (`getuid`) that the C library's lookups
+/// return has `$PI_TEST_PW_HOME` for its home, and every other entry its
+/// own (dyld's `__interpose`, which leaves the library's own calls to the
+/// real functions). The library takes `DYLD_INSERT_LIBRARIES` out of the
 /// environment as it loads, so the shell passes it to no program it runs
 /// (`/etc/profile`'s `path_helper`, an arm64e program, cannot load it).
 const PW_INTERPOSER: &str = r#"#include <pwd.h>
 #include <stdlib.h>
+#include <unistd.h>
 static struct passwd *home(struct passwd *pw) {
 	const char *h = getenv("PI_TEST_PW_HOME");
-	if (pw && h) pw->pw_dir = (char *)h;
+	if (pw && h && pw->pw_uid == getuid()) pw->pw_dir = (char *)h;
 	return pw;
 }
 static struct passwd *by_uid(uid_t u) { return home(getpwuid(u)); }
