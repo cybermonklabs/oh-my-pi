@@ -52,7 +52,7 @@ import { describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { quotePosixArgument } from "@oh-my-pi/pi-coding-agent/utils/shell-quote";
-import { $which, hasFsCode, isEnoent, readLines, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { $which, formatBytes, hasFsCode, isEnoent, readLines, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 
 const HELPERS_SETTING = Bun.env.PI_TEST_SUBAGENT_MEMORY_HELPERS;
 const VERDICT_HELPERS = 100;
@@ -92,8 +92,6 @@ const MODEL = "stub-model";
 const EVAL_OUTPUT = "kernel up";
 const KERNEL_PID = new RegExp(`${EVAL_OUTPUT} pid=(\\d+)`);
 
-const GiB = 1024 ** 3;
-const gib = (bytes: number): string => `${(bytes / GiB).toFixed(2)} GiB`;
 const log = (line: string): void => console.log(`subagent memory: ${line}`);
 /** Whether `promise` resolves within `ms`; a rejection within them passes through. */
 async function within(promise: Promise<unknown>, ms: number): Promise<boolean> {
@@ -814,12 +812,14 @@ interface Sample extends Reading {
  * unreadable parent; a pid that is no live kernel of this user under the parent, lacks the marker or
  * has no reading; a marked process with no valid reading; a kernel that, once every read is done, has
  * exited or is another process (another start time); or a /proc read that failed other than for a
- * process that vanished (`procRead`). An other process that has vanished by its reads, or has exited
- * once every read is done, is left out, since it holds no memory. A process once read as ours (the
- * parent, a kernel, an other process once its marker is read) that reads as another user's later in the
- * sample is no exit: the sample is rejected, and nothing more of it is read. `onStep` runs at each step
- * of a kernel's or an other process's reads: once listed (an other process), once its memory is read,
- * once its command line is read (an other process); only the sampler's control passes it.
+ * process that vanished (`procRead`). An other process that has vanished or become a zombie by its
+ * memory read, or has exited once every read is done, is left out, since it holds no memory; a kernel
+ * that has done the same rejects the sample. A process once read as ours (the parent, a kernel, an
+ * other process once its marker is read) that reads as another user's later in the sample is no exit:
+ * the sample is rejected, and nothing more of it is read. `onStep` runs at each step of a kernel's or
+ * an other process's reads: before its memory is read (once listed, or for a kernel once its checks
+ * pass), once its memory is read, once its command line is read (an other process); only the sampler's
+ * control passes it.
  */
 async function sample(
 	parentPid: number,
@@ -859,6 +859,7 @@ async function readSample(
 		if (!(await descends(stat, parentPid))) return `pid ${pid} is no descendant of the parent`;
 		if (!(await runsRunner(pid, tmp))) return `pid ${pid} does not run the runner script`;
 		if (!(await hasMarker(pid, marker))) return `pid ${pid} lacks the run's marker ${marker} in its environment`;
+		await onStep?.(pid, "listed");
 		const read = await readMemory(pid);
 		if (typeof read !== "object") return `kernel ${pid}: ${readFailure(read)}`;
 		kernels.set(pid, stat.start);
@@ -872,7 +873,13 @@ async function readSample(
 		const read = await readMemory(pid);
 		if (read === FOREIGN) return `marked process ${pid} became another user's before its memory was read`;
 		if (read === GONE) continue;
-		if (typeof read === "string") return `marked process ${pid}: ${read}`;
+		if (typeof read === "string") {
+			// An exited process that its parent has not reaped lingers as a zombie, whose smaps reads empty.
+			const now = await identity(pid, start);
+			if (now === "gone") continue;
+			if (now === "foreign") return `marked process ${pid} became another user's before its memory was read`;
+			return `marked process ${pid}: ${read}`;
+		}
 		await onStep?.(pid, "memory");
 		const cmdline = await procRead(pid, "cmdline");
 		if (cmdline === FOREIGN) return `marked process ${pid} became another user's before its command line was read`;
@@ -990,8 +997,11 @@ async function startsOf(procs: Child[]): Promise<Map<number, number>> {
  * rejected, and so it is with the first kernel's owner read as another user once the second's memory is
  * read. With the first kernel killed after its read, during the read of the second, the sample is
  * rejected; with the first dead before the sample, so is that one; and one without the marker is
- * rejected. Returns what the readings said; throws when the sampler accepts a sample it must not or
- * miscounts.
+ * rejected. Then, on marked children of a stand-in that never reaps them, each exiting once told to:
+ * an EACCES injected on the holder's smaps and smaps_rollup rejects the sample; an other process that
+ * becomes a zombie once listed, before its memory is read, is left out of a sample that passes; and a
+ * kernel that does so once its checks pass rejects the sample. Returns what the readings said; throws
+ * when the sampler accepts a sample it must not or miscounts.
  */
 async function checkSampler(tmp: string, python: string, runner: string, markedDir: string): Promise<string> {
 	const marker = `TMPDIR=${markedDir}`;
@@ -1091,8 +1101,8 @@ async function checkSampler(tmp: string, python: string, runner: string, markedD
 		}
 		turned.push(`after ${trigger === held.pid ? "its" : `kernel ${trigger}'s`} ${when} step (${read})`);
 	}
-	const cut = await sample(process.pid, pids, tmp, marker, born, async pid => {
-		if (pid !== pids[1]) return;
+	const cut = await sample(process.pid, pids, tmp, marker, born, async (pid, step) => {
+		if (pid !== pids[1] || step !== "memory") return;
 		procs[0].kill("SIGKILL");
 		await procs[0].exited;
 	});
@@ -1107,6 +1117,87 @@ async function checkSampler(tmp: string, python: string, runner: string, markedD
 	if (typeof unmarked !== "string") {
 		throw new Error(`the sampler's control: a sample counted stand-in kernel ${bare.pid}, which lacks the marker`);
 	}
+	const unreadable = await withFaults([`${held.pid}/smaps_rollup`, `${held.pid}/smaps`], () =>
+		sample(process.pid, [], tmp, marker, born),
+	);
+	if (typeof unreadable !== "string" || !unreadable.includes("EACCES")) {
+		throw new Error(
+			`the sampler's control: with EACCES injected on the memory files of other process ${held.pid}, a sample ` +
+				`read ${typeof unreadable === "string" ? unreadable : `${others(unreadable).length} other process(es)`}`,
+		);
+	}
+	const exiting = path.join(tmp, "exiting.py");
+	await Bun.write(
+		exiting,
+		[
+			"import os, subprocess, sys, time",
+			"wait = 'import os, sys, time\\nend = time.monotonic() + 60\\nwhile not os.path.exists(sys.argv[1]) and time.monotonic() < end:\\n    time.sleep(0.01)'",
+			"other = subprocess.Popen([sys.executable, '-c', wait, __file__ + '.other'])",
+			`kernel = subprocess.Popen([sys.executable, '-c', wait, __file__ + '.kernel', ${JSON.stringify(runner)}])`,
+			"open(__file__ + '.tmp', 'w').write(f'{other.pid} {kernel.pid}')",
+			"os.replace(__file__ + '.tmp', __file__ + '.pids')",
+			"time.sleep(60)",
+			"",
+		].join("\n"),
+	);
+	const [reaper] = await spawnStandIns(standIns, python, [exiting], marked);
+	// Run before the stand-ins' ends, which were registered first: its children exit, so none outlives it.
+	standIns.defer(async () => {
+		await Bun.write(`${exiting}.other`, "");
+		await Bun.write(`${exiting}.kernel`, "");
+	});
+	let children: number[] = [];
+	const childrenBy = Date.now() + EXIT_WAIT_MS;
+	while (children.length !== 2) {
+		if (Date.now() > childrenBy) throw new Error(`the sampler's control: stand-in ${reaper.pid} started no children`);
+		await Bun.sleep(50);
+		try {
+			children = (await Bun.file(`${exiting}.pids`).text()).split(" ").map(Number);
+		} catch (err) {
+			if (!isEnoent(err)) throw err;
+		}
+	}
+	const [otherChild, kernelChild] = children;
+	const zombie = async (pid: number): Promise<boolean> => {
+		const stat = await procStat(pid);
+		return typeof stat === "object" && stat.state === "Z";
+	};
+	/** Before `pid`'s memory is read, tells it to exit, then waits until it is a zombie. */
+	const exitBeforeRead =
+		(pid: number, told: string) =>
+		async (at: number, step: Step): Promise<void> => {
+			if (at !== pid || step !== "listed") return;
+			await Bun.write(told, "");
+			const by = Date.now() + EXIT_WAIT_MS;
+			while (!(await zombie(pid)) && Date.now() < by) await Bun.sleep(10);
+		};
+	const omitted = await sample(process.pid, [], tmp, marker, born, exitBeforeRead(otherChild, `${exiting}.other`));
+	if (
+		!(await zombie(otherChild)) ||
+		typeof omitted === "string" ||
+		others(omitted).some(p => p.pid === otherChild) ||
+		!others(omitted).some(p => p.pid === reaper.pid)
+	) {
+		throw new Error(
+			`the sampler's control: other process ${otherChild}, a zombie before its memory read, was not left out of a ` +
+				`sample that counts its parent ${reaper.pid}: ` +
+				(typeof omitted === "string" ? omitted : `others ${others(omitted).map(p => p.pid)}`),
+		);
+	}
+	const exited = await sample(
+		process.pid,
+		[kernelChild],
+		tmp,
+		marker,
+		born,
+		exitBeforeRead(kernelChild, `${exiting}.kernel`),
+	);
+	if (!(await zombie(kernelChild)) || typeof exited !== "string" || !exited.startsWith(`kernel ${kernelChild}: `)) {
+		throw new Error(
+			`the sampler's control: kernel ${kernelChild}, a zombie before its memory read, did not reject the sample: ` +
+				(typeof exited === "string" ? exited : `${exited.kernels.size} kernel(s) read`),
+		);
+	}
 	return (
 		`2 live stand-in kernels read as 2 and no other process; a marked stand-in holding ${OTHER_CONTROL_BYTES} ` +
 		`bytes counted as other (pid ${other.pid}, ${MEASURE} ${other.memory.measured}), the sum growing ${added} ` +
@@ -1114,7 +1205,9 @@ async function checkSampler(tmp: string, python: string, runner: string, markedD
 		`${faulted.join("; ")}; its owner read as another user, it is passed over before its reads; an owner ` +
 		`read as another user once counted rejects the sample: ${turned.join("; ")}; one kernel killed after its ` +
 		`read rejects the sample (${cut}); one dead before rejects it (${dead}); one without the marker rejects it ` +
-		`(${unmarked})`
+		`(${unmarked}); EACCES injected on an other's memory files rejects it (${unreadable}); an other process ` +
+		`that became a zombie before its memory read is left out (${otherChild}), and a kernel that did so ` +
+		`rejects the sample (${exited})`
 	);
 }
 
@@ -1771,7 +1864,7 @@ async function measure(helpers: number): Promise<Result> {
 	}
 	log(
 		`deciding sample t=${deciding.atS}s, the largest growth of ${barrier.length} barrier samples: ` +
-			`${deciding.kernels.size} kernels, ${figures(deciding)}, growth ${growth} bytes (${gib(growth)}); Pss ` +
+			`${deciding.kernels.size} kernels, ${figures(deciding)}, growth ${growth} bytes (${formatBytes(growth)}); Pss ` +
 			`grew ${pssGrowth} bytes and the sum of resident sizes ${rssGrowth} bytes`,
 	);
 	const entries = (s: Sample): Entry[] =>
@@ -1829,7 +1922,7 @@ describe.skipIf(HELPERS_SETTING === undefined)("subagent memory", () => {
 			const result = await measure(helpers);
 			log(`result ${JSON.stringify(result)}`);
 			if (!judged) {
-				log(`no verdict: the ${gib(BOUND_BYTES)} bound is for ${VERDICT_HELPERS} helpers, not ${helpers}`);
+				log(`no verdict: the ${formatBytes(BOUND_BYTES)} bound is for ${VERDICT_HELPERS} helpers, not ${helpers}`);
 				return;
 			}
 			if (result.verdict === null) {
@@ -1837,7 +1930,7 @@ describe.skipIf(HELPERS_SETTING === undefined)("subagent memory", () => {
 			}
 			const cmp = result.verdict === "PASS" ? "<=" : ">";
 			log(
-				`${result.verdict}: growth ${gib(result.growth)} ${cmp} ${gib(BOUND_BYTES)} ` +
+				`${result.verdict}: growth ${formatBytes(result.growth)} ${cmp} ${formatBytes(BOUND_BYTES)} ` +
 					`(${result.growth} ${cmp} ${BOUND_BYTES} bytes)`,
 			);
 			expect(result.growth).toBeLessThanOrEqual(BOUND_BYTES);
