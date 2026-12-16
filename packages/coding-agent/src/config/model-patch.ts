@@ -398,7 +398,11 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 export function rebuildKeepingCapacity(model: Model<Api>, spec: ModelSpec<Api>): Model<Api> {
 	const built = buildModel(spec);
 	built.contextWindow = model.contextWindow;
-	built.maxTokens = model.maxTokens;
+	// An output cap past the window cannot be served, whatever the row it came with said.
+	built.maxTokens =
+		model.maxTokens !== null && model.contextWindow !== null && model.maxTokens > model.contextWindow
+			? model.contextWindow
+			: model.maxTokens;
 	built.input = model.input;
 	built.cost = model.cost;
 	return built;

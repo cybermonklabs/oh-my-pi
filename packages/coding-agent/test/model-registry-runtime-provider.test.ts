@@ -1243,6 +1243,38 @@ describe("ModelRegistry runtime provider registration", () => {
 		]);
 	});
 
+	test("a row an oauth.modifyModels hook narrows never outputs past its window", async () => {
+		await authStorage.credentials.set("narrowing-provider", {
+			type: "oauth",
+			access: "access-token",
+			refresh: "refresh-token",
+			expires: Date.now() + 60_000,
+		});
+		registry.registerProvider(
+			"narrowing-provider",
+			{
+				api: "custom-narrowing-api",
+				baseUrl: "https://example.invalid/",
+				streamSimple,
+				models: [{ ...baseModel, contextWindow: 90_000, maxTokens: 4_000 }],
+				oauth: {
+					name: "Narrowing OAuth",
+					login: async () => ({ access: "a", refresh: "r", expires: Date.now() + 60_000 }),
+					refreshToken: async credentials => credentials,
+					getApiKey: credentials => credentials.access,
+					// The hook hands back its built row with a 1,000-token window and the 4,000-token output.
+					modifyModels: models =>
+						models.map(model =>
+							model.provider === "narrowing-provider" ? { ...model, contextWindow: 1_000 } : model,
+						),
+				},
+			},
+			"ext://oauth",
+		);
+		const model = registry.find("narrowing-provider", baseModel.id);
+		expect([model?.contextWindow, model?.maxTokens]).toEqual([1_000, 1_000]);
+	});
+
 	test("a non-idempotent modifyModels does not compound when another provider registers", async () => {
 		// The SDK and CLI loaders drain pending registrations one at a time, so an
 		// earlier provider's projection is still in #models when the next arrives.
