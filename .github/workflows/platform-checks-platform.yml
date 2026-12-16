@@ -256,6 +256,8 @@ jobs:
             # can dump one and pi-shell's core tests see none. A core goes to the
             # dying process's directory instead, as Linux's default core_pattern
             # puts it; only a process that raised its core size limit dumps one.
+            # The step after the tests puts the image's setting back.
+            echo "PC_COREFILE_WAS=$(sysctl -n kern.corefile)" >> "$GITHUB_ENV"
             sudo sysctl -w kern.corefile=core.%P > /dev/null
             ;;
           esac
@@ -272,6 +274,11 @@ jobs:
           } | tee "$PC/results/host.env"
       - name: Tests
         run: bash .github/platform-checks/leg.sh
+      - name: Core file name back (macOS)
+        if: always() && env.PC_COREFILE_WAS != ''
+        run: |
+          sudo sysctl -w kern.corefile="$PC_COREFILE_WAS" > /dev/null
+          echo "kern.corefile=$(sysctl -n kern.corefile)"
       - name: Scan the results
         id: scan
         if: always()
