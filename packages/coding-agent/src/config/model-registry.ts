@@ -66,6 +66,7 @@ import {
 	normalizeSuppressedSelector,
 	resolveModelOverrideWithAliases,
 } from "./custom-models";
+import { endpointFetch } from "./endpoint-fetch";
 import {
 	createConfigHeaderResolver,
 	invalidateAllCommandConfigs,
@@ -1308,6 +1309,9 @@ export class ModelRegistry {
 				keylessProviders: new Set(this.#keylessProviders),
 			};
 		}
+		// What answers for each configured provider's roster before the reload: a pass still out for
+		// an endpoint, key or header the new config moved away from lands nothing.
+		const ownersBefore = new Map([...this.#providerOverrides.keys()].map(id => [id, this.#discoveryOwner(id)]));
 		this.#modelsConfigFile.invalidate();
 		this.#customProviderApiKeys.clear();
 		this.#keylessProviders.clear();
@@ -1326,6 +1330,15 @@ export class ModelRegistry {
 		this.#configError = undefined;
 		this.#providerDiscoveryStates.clear();
 		this.#loadModels();
+		for (const providerId of new Set([...ownersBefore.keys(), ...this.#providerOverrides.keys()])) {
+			this.#supersedeMovedDiscovery(
+				providerId,
+				ownersBefore.get(providerId) ?? {
+					manager: this.#runtimeModelManagers.get(providerId),
+					endpoint: undefined,
+				},
+			);
+		}
 		if (!preservedRuntimeState) return;
 
 		const preservedProviderIds = preservedRuntimeState.runtimeProviderIds;
@@ -1779,11 +1792,16 @@ export class ModelRegistry {
 	 * Cache namespace of a provider that takes its roster from its endpoint. Its
 	 * discovery is authoritative, so a fresh roster answers for the whole cache
 	 * lifetime without a new request; the namespace therefore follows the
-	 * endpoint and its configured key and never answers for the vendor or for
-	 * another endpoint. `v2`: a stored list holds only what the endpoint listed,
-	 * of every kind.
+	 * endpoint, its configured key and the headers its list request sends, and
+	 * never answers for the vendor or for another endpoint, key or header (an
+	 * account tag). `v2`: a stored list holds only what the endpoint listed, of
+	 * every kind.
 	 */
-	#endpointRosterCacheProviderId(providerId: string, namespace: string): string {
+	#endpointRosterCacheProviderId(
+		providerId: string,
+		namespace: string,
+		headers = this.#configuredProviderHeaders(providerId),
+	): string {
 		return this.#endpointScopedCacheProviderId(
 			namespace,
 			"endpoint-v2",
@@ -1791,8 +1809,24 @@ export class ModelRegistry {
 				this.#providerOverrides.get(providerId)?.baseUrl ??
 				"",
 			providerId,
-			undefined,
+			headers,
 		);
+	}
+
+	/**
+	 * The headers a provider's entries give each of its requests, as configured (a
+	 * literal, env name or `!command`, never resolved): models config's, then a
+	 * runtime registration's, which wins, by lowercased name.
+	 */
+	#configuredProviderHeaders(providerId: string): Record<string, string> | undefined {
+		let merged: Record<string, string> | undefined;
+		for (const headers of [
+			this.#providerOverrides.get(providerId)?.headers,
+			this.#runtimeProviderOverrides.get(providerId)?.headers,
+		]) {
+			for (const name in headers) (merged ??= {})[name.toLowerCase()] = headers[name];
+		}
+		return merged;
 	}
 
 	/**
@@ -3187,10 +3221,23 @@ export class ModelRegistry {
 					credential => credential.access === apiKey,
 				);
 				const redirected = this.#takesRosterFromEndpoint(descriptor.providerId);
+				const baseUrl = this.#descriptorBaseUrl(descriptor.providerId);
+				// A redirected endpoint may list by a configured header (an account tag). This pass sends
+				// the headers its cache namespace names, resolved at its first request to that endpoint,
+				// where a `!command` value runs as any request header's does: once, then from its cache.
+				const endpointHeaders = redirected ? this.#configuredProviderHeaders(descriptor.providerId) : undefined;
+				let resolvedHeaders: Promise<Record<string, string> | undefined> | undefined;
 				const discoveryConfig = {
 					apiKey: isDiscoveryBearerApiKey(apiKey) ? apiKey : undefined,
-					baseUrl: this.#descriptorBaseUrl(descriptor.providerId),
-					fetch: this.#fetch,
+					baseUrl,
+					fetch:
+						redirected && baseUrl
+							? endpointFetch(
+									this.#fetch,
+									baseUrl,
+									() => (resolvedHeaders ??= resolveConfigHeaders(endpointHeaders)),
+								)
+							: this.#fetch,
 					region: identity?.region,
 					inferenceRegion: identity?.inferenceRegion,
 					orgId: identity?.orgId,
@@ -3215,6 +3262,7 @@ export class ModelRegistry {
 								cacheProviderId: this.#endpointRosterCacheProviderId(
 									descriptor.providerId,
 									withModelsDev.cacheProviderId ?? descriptor.providerId,
+									endpointHeaders,
 								),
 								dynamicModelsAuthoritative:
 									withModelsDev.dynamicModelsAuthoritative || withModelsDev.fetchDynamicModels !== undefined,

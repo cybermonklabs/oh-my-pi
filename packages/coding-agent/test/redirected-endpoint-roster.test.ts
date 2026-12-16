@@ -46,6 +46,27 @@ function routes(table: Record<string, Route>): RoutedFetch {
 	return Object.assign(fetchImpl, { calls, to });
 }
 
+/**
+ * `fetch` following redirects as Bun's does unless the request asks otherwise: each hop is
+ * sent again with the request's headers, except Authorization on another origin.
+ */
+function followingRedirects(fetch: RoutedFetch): FetchImpl {
+	return async (input, init) => {
+		if (init?.redirect === "manual" || init?.redirect === "error") return fetch(input, init);
+		let url = String(input);
+		const headers = new Headers(init?.headers);
+		for (let hop = 0; hop <= 20; hop++) {
+			const response = await fetch(url, { ...init, headers });
+			const location = response.status >= 300 && response.status < 400 ? response.headers.get("location") : null;
+			if (location === null) return response;
+			const next = new URL(location, url);
+			if (next.origin !== new URL(url).origin) headers.delete("authorization");
+			url = next.href;
+		}
+		throw new Error("redirect loop");
+	};
+}
+
 const offline: FetchImpl = async input => {
 	throw new Error(`Unexpected fetch: ${String(input)}`);
 };
@@ -157,6 +178,231 @@ describe("ModelRegistry runtime discovery", () => {
 			// A listed id the endpoint describes no further keeps the catalog's metadata.
 			const listed = redirected.find("anthropic", "claude-sonnet-4-5");
 			expect(listed?.contextWindow).toBe(getBundledModel("anthropic", "claude-sonnet-4-5")?.contextWindow);
+		});
+
+		test("an entry's headers reach its list request", async () => {
+			const at = (path: string) => `https://gateway.example/${path}`;
+			const tag = (account: string) => ({ headers: { "x-litellm-tags": `account:${account}` } });
+			writeRawModelsJson({
+				anthropic: { baseUrl: at("anthropic"), ...credentials, ...tag("a") },
+				openai: { baseUrl: at("openai/v1"), ...credentials, ...tag("o") },
+				google: { baseUrl: at("google/v1beta"), ...credentials, ...tag("g") },
+				moonshot: { baseUrl: at("moonshot/v1"), ...credentials, ...tag("m") },
+			});
+			const fetch = routes({
+				"https://catalog.stencil.so/models.json.zstd": {},
+				[at("anthropic/v1/models*")]: { data: [{ id: "claude-sonnet-4-5" }] },
+				[at("openai/v1/models*")]: { data: [{ id: "gpt-5" }] },
+				[at("google/v1beta/models*")]: {
+					models: [{ name: "models/gemini-2.5-pro", supportedGenerationMethods: ["generateContent"] }],
+				},
+				[at("moonshot/v1/models*")]: { data: [{ id: "kimi-k2.5" }] },
+			});
+			const registry = newRegistry(fetch);
+			const sent: Array<readonly [string, number, string | null]> = [];
+			for (const [provider, list] of [
+				["anthropic", at("anthropic/v1/models")],
+				["openai", at("openai/v1/models")],
+				["google", at("google/v1beta/models")],
+				["moonshot", at("moonshot/v1/models")],
+			] as const) {
+				await registry.refreshProvider(provider, "online");
+				const calls = fetch.to(list);
+				sent.push([provider, calls.length, calls[0]?.headers.get("x-litellm-tags") ?? null]);
+			}
+			expect(sent).toEqual([
+				["anthropic", 1, "account:a"],
+				["openai", 1, "account:o"],
+				["google", 1, "account:g"],
+				["moonshot", 1, "account:m"],
+			]);
+			// A request to anywhere but the configured endpoint never carries them.
+			const elsewhere = fetch.calls.filter(call => !call.url.startsWith("https://gateway.example/"));
+			expect(elsewhere.length).toBeGreaterThan(0);
+			expect(elsewhere.filter(call => call.headers.has("x-litellm-tags"))).toEqual([]);
+		});
+
+		test("an entry's headers scope its cached roster and its discovery in flight", async () => {
+			const tagged = (account: string) => ({
+				anthropic: { baseUrl: GATEWAY, ...credentials, headers: { "x-litellm-tags": `account:${account}` } },
+			});
+			// The endpoint lists by the account tag the request carries; `gate` holds the next list request.
+			let gate: { started: PromiseWithResolvers<void>; held: PromiseWithResolvers<void> } | undefined;
+			const hold = () => {
+				gate = { started: Promise.withResolvers<void>(), held: Promise.withResolvers<void>() };
+				return gate;
+			};
+			const byAccount = routes({
+				"https://catalog.stencil.so/models.json.zstd": {},
+				[`${GATEWAY}*`]: async call => {
+					const account = call.headers.get("x-litellm-tags")?.replace("account:", "") ?? "untagged";
+					const held = gate;
+					gate = undefined;
+					held?.started.resolve();
+					await held?.held.promise;
+					return { data: [{ id: `claude-${account}-only-4172` }] };
+				},
+			});
+			const holdsA = (registry: ModelRegistry) => offered(registry, "anthropic").includes("claude-a-only-4172");
+
+			// An offline restart with only the tag changed reads no other tag's list; changed back, its own.
+			writeRawModelsJson(tagged("a"));
+			const first = newRegistry(byAccount);
+			await first.refreshProvider("anthropic", "online");
+			rewriteModelsJson(tagged("b"));
+			const switchedHoldsA = holdsA(newRegistry(offline));
+			rewriteModelsJson(tagged("a"));
+			const restored = offered(newRegistry(offline), "anthropic");
+
+			// A runtime registration moves the tag while account a's request is out.
+			const registered = newRegistry(byAccount);
+			const registeredGate = hold();
+			const registeredPass = registered.refreshProvider("anthropic", "online");
+			await registeredGate.started.promise;
+			registered.registerProvider("anthropic", { headers: { "x-litellm-tags": "account:b" } });
+			registeredGate.held.resolve();
+			await registeredPass;
+			const registeredHoldsA = holdsA(registered);
+			await registered.refreshProvider("anthropic", "online");
+			const registeredRelisted = offered(registered, "anthropic");
+
+			// Models config moves it while account a's request is out, and account b's answer lands first.
+			const reloaded = newRegistry(byAccount);
+			const reloadedGate = hold();
+			const reloadedPass = reloaded.refreshProvider("anthropic", "online");
+			await reloadedGate.started.promise;
+			rewriteModelsJson(tagged("b"));
+			await reloaded.refreshProvider("anthropic", "online");
+			reloadedGate.held.resolve();
+			await reloadedPass;
+			const reloadedRoster = offered(reloaded, "anthropic");
+
+			expect({
+				listed: offered(first, "anthropic"),
+				switchedHoldsA,
+				restored,
+				registeredHoldsA,
+				registeredRelisted,
+				reloadedRoster,
+			}).toEqual({
+				listed: ["claude-a-only-4172"],
+				switchedHoldsA: false,
+				restored: ["claude-a-only-4172"],
+				registeredHoldsA: false,
+				registeredRelisted: ["claude-b-only-4172"],
+				reloadedRoster: ["claude-b-only-4172"],
+			});
+		});
+
+		test("an entry's headers follow a redirect at its endpoint's origin and never leave it", async () => {
+			writeRawModelsJson({
+				anthropic: { baseUrl: GATEWAY, ...credentials, headers: { "x-litellm-tags": "account:a" } },
+			});
+			const ELSEWHERE = "https://elsewhere.example";
+			const MOVED = "https://gateway.example/moved";
+			const movedTo = (location: string) => () => new Response(null, { status: 307, headers: { location } });
+			const sameOrigin = routes({
+				"https://catalog.stencil.so/models.json.zstd": {},
+				[`${GATEWAY}*`]: movedTo(`${MOVED}/v1/models`),
+				[`${MOVED}*`]: { data: [{ id: "claude-moved-4172" }] },
+			});
+			const crossOrigin = routes({
+				"https://catalog.stencil.so/models.json.zstd": {},
+				[`${GATEWAY}*`]: movedTo(`${ELSEWHERE}/v1/models`),
+				[`${ELSEWHERE}*`]: { data: [{ id: "claude-elsewhere-4172" }] },
+			});
+			const atSameOrigin = newRegistry(followingRedirects(sameOrigin));
+			await atSameOrigin.refreshProvider("anthropic", "online");
+			const atCrossOrigin = newRegistry(followingRedirects(crossOrigin));
+			await atCrossOrigin.refreshProvider("anthropic", "online");
+			const hops = sameOrigin
+				.to(MOVED)
+				.map(call => [call.headers.get("x-litellm-tags"), call.headers.get("x-api-key")]);
+			expect({
+				sameOrigin: { offered: offered(atSameOrigin, "anthropic"), hops },
+				crossOrigin: {
+					offersElsewhere: offered(atCrossOrigin, "anthropic").includes("claude-elsewhere-4172"),
+					elsewhereAsked: crossOrigin.to(ELSEWHERE).length,
+				},
+			}).toEqual({
+				sameOrigin: { offered: ["claude-moved-4172"], hops: [["account:a", "gateway-key"]] },
+				// The endpoint's tag and key never reach another origin: the hop is refused.
+				crossOrigin: { offersElsewhere: false, elsewhereAsked: 0 },
+			});
+		});
+
+		test("the shared catalog keeps its conditional request and never carries an entry's headers", async () => {
+			writeRawModelsJson({
+				anthropic: { baseUrl: GATEWAY, ...credentials, headers: { "x-litellm-tags": "account:a" } },
+			});
+			const fetch = routes({
+				"https://catalog.stencil.so/models.json.zstd": call =>
+					call.headers.get("if-none-match") === '"version-1"'
+						? new Response(null, { status: 304 })
+						: new Response("{}", { headers: { etag: '"version-1"' } }),
+				[`${GATEWAY}*`]: { data: [{ id: "claude-sonnet-4-5" }] },
+			});
+			const registry = newRegistry(fetch);
+			await registry.refreshProvider("anthropic", "online");
+			await registry.refreshProvider("anthropic", "online");
+			expect({
+				lists: fetch.to(GATEWAY).map(call => call.headers.get("x-litellm-tags")),
+				catalog: fetch
+					.to("https://catalog.stencil.so/")
+					.map(call => [call.headers.get("if-none-match"), call.headers.get("x-litellm-tags")]),
+			}).toEqual({
+				lists: ["account:a", "account:a"],
+				catalog: [
+					[null, null],
+					['"version-1"', null],
+				],
+			});
+		});
+
+		test("a header command runs as a configured entry's does: once, at a list request, then from its cache until an explicit refresh", async () => {
+			const command = (name: string) => {
+				const value = path.join(tempDir, `${name}.txt`);
+				const counter = path.join(tempDir, `${name}.count`);
+				fs.writeFileSync(value, `account:${name}-1`);
+				fs.writeFileSync(counter, "");
+				return {
+					header: `!IFS= read -r t < '${value}'; printf 1 >> '${counter}'; printf %s "$t"`,
+					rotate: () => fs.writeFileSync(value, `account:${name}-2`),
+					runs: () => fs.readFileSync(counter, "utf8").length,
+				};
+			};
+			const builtIn = command("builtin");
+			const entry = command("entry");
+			writeRawModelsJson({
+				anthropic: { baseUrl: GATEWAY, ...credentials, headers: { "x-litellm-tags": builtIn.header } },
+				pbc: {
+					api: "openai-responses",
+					baseUrl: OTHER_GATEWAY,
+					...credentials,
+					headers: { "x-litellm-tags": entry.header },
+				},
+			});
+			const fetch = listing({ [GATEWAY]: ["claude-sonnet-4-5"], [OTHER_GATEWAY]: ["gpt-5"] });
+			const registry = newRegistry(fetch);
+			const lastTag = (prefix: string) => fetch.to(prefix).at(-1)?.headers.get("x-litellm-tags") ?? null;
+			const pass = async (options?: { refreshCommandCredentials: boolean }) => {
+				await registry.refreshProvider("anthropic", "online", options);
+				await registry.refreshProvider("pbc", "online", options);
+				return [lastTag(GATEWAY), builtIn.runs(), lastTag(OTHER_GATEWAY), entry.runs()];
+			};
+			// Building the registry and reading its catalog run neither.
+			const atStart = [offered(registry, "anthropic").length > 0, builtIn.runs(), entry.runs()];
+			const first = await pass();
+			builtIn.rotate();
+			entry.rotate();
+			const passive = await pass();
+			const explicit = await pass({ refreshCommandCredentials: true });
+			expect({ atStart, first, passive, explicit }).toEqual({
+				atStart: [true, 0, 0],
+				first: ["account:builtin-1", 1, "account:entry-1", 1],
+				passive: ["account:builtin-1", 1, "account:entry-1", 1],
+				explicit: ["account:builtin-2", 2, "account:entry-2", 2],
+			});
 		});
 
 		test("a model declared under the provider stays offered though its endpoint did not list it", async () => {

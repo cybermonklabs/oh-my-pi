@@ -157,6 +157,23 @@ function getCatalogSession(fetchImpl: FetchImpl | undefined): CatalogSession {
 	return created;
 }
 
+const kSharedFetch = Symbol("catalog.sharedFetch");
+
+/**
+ * `endpointFetch`, a fetch made from `sharedFetch` for one endpoint's own
+ * requests (one that adds that endpoint's headers), marked so that the shared
+ * models catalog never goes through it: catalog requests, and the session state
+ * keyed by fetch identity, use `sharedFetch`.
+ */
+export function withSharedFetch(endpointFetch: FetchImpl, sharedFetch: FetchImpl): FetchImpl {
+	return Object.assign(endpointFetch, { [kSharedFetch]: sharedFetch });
+}
+
+/** The fetch catalog traffic uses for `fetchImpl`: the shared fetch it was made from, if any. */
+function catalogFetch(fetchImpl: FetchImpl | undefined): FetchImpl | undefined {
+	return (fetchImpl as { [kSharedFetch]?: FetchImpl } | undefined)?.[kSharedFetch] ?? fetchImpl;
+}
+
 function waitForCatalogRequest<T>(request: Promise<T>, signal?: AbortSignal): Promise<T> {
 	if (!signal) return request;
 	if (signal.aborted) return Promise.reject(signal.reason);
@@ -184,14 +201,16 @@ const CATALOG_USER_AGENT = USER_AGENT;
  * need best-effort metadata.
  */
 export function fetchWellKnownModels(fetchImpl?: FetchImpl, signal?: AbortSignal): Promise<unknown> {
-	const session = getCatalogSession(fetchImpl);
-	return fetchRevalidatedWellKnownModels(fetchImpl, signal).catch(error => {
+	const shared = catalogFetch(fetchImpl);
+	const session = getCatalogSession(shared);
+	return fetchRevalidatedWellKnownModels(shared, signal).catch(error => {
 		if (session.hasPayload) return session.payload;
 		throw error;
 	});
 }
 
-function fetchRevalidatedWellKnownModels(fetchImpl?: FetchImpl, signal?: AbortSignal): Promise<unknown> {
+function fetchRevalidatedWellKnownModels(endpointOrShared?: FetchImpl, signal?: AbortSignal): Promise<unknown> {
+	const fetchImpl = catalogFetch(endpointOrShared);
 	const session = getCatalogSession(fetchImpl);
 	if (!session.inflight) {
 		session.inflight = withOpenAICompatibleDiscoveryTimeout(
