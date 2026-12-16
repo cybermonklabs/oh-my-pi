@@ -72,6 +72,7 @@ import {
 	invalidateAllCommandConfigs,
 	invalidateCommandConfig,
 	isCommandConfigValue,
+	peekConfigValue,
 	resolveConfigHeaders,
 	resolveConfigValue,
 } from "./resolve-config-value";
@@ -458,6 +459,9 @@ export class ModelRegistry {
 	 * (`#discoveryOwner`); a pass from before lands nothing.
 	 */
 	readonly #endpointGenerations = new Map<string, number>();
+	// The cache namespace a redirected endpoint's pass was built from: its answer lands only while
+	// the provider's endpoint, key and header values still name that namespace.
+	readonly #endpointPassNamespaces = new WeakMap<ModelManagerOptions<Api>, string>();
 	#credentialScopedCacheHydration?: Promise<void>;
 	#configuredDiscoveryInFlight: Map<
 		DiscoveryProviderConfig,
@@ -595,6 +599,8 @@ export class ModelRegistry {
 		this.#owner?.invalidateCommandConfigs(provider);
 		this.#invalidateLocalProviderCommandConfigs(provider);
 		this.#recordMirrorChange({ kind: "invalidateCommands", provider });
+		// Its command values run again: a pass still out with their old output lands nothing.
+		this.#endpointGenerations.set(provider, (this.#endpointGenerations.get(provider) ?? 0) + 1);
 	}
 
 	/** Drop only this process's cached results for `provider`'s command-backed values. */
@@ -651,6 +657,10 @@ export class ModelRegistry {
 		this.#owner?.invalidateCommandConfigs();
 		invalidateAllCommandConfigs();
 		this.#recordMirrorChange({ kind: "invalidateCommands", provider: undefined });
+		// Every command value runs again: a pass still out with an old output lands nothing.
+		for (const provider of this.#endpointRosterProviders()) {
+			this.#endpointGenerations.set(provider, (this.#endpointGenerations.get(provider) ?? 0) + 1);
+		}
 	}
 
 	/**
@@ -1847,11 +1857,14 @@ export class ModelRegistry {
 			this.#runtimeProviderApiKeys.get(providerId)?.keyConfig ??
 			this.#providerOverrides.get(providerId)?.apiKey ??
 			"";
-		let scope = `${apiKey}\u0000${baseUrl.trim().replace(/\/+$/, "")}`;
-		// Header names are case-insensitive; with none the scope stays the one written before headers counted.
-		const named = Object.entries(headers ?? {}).map(([name, value]) => [name.toLowerCase(), value] as const);
+		// The values a request sends, where they need no command: an env name's value, else the
+		// literal; a `!command` as configured. A digest only, so the cache name holds no value.
+		let scope = `${peekConfigValue(apiKey)}\u0000${baseUrl.trim().replace(/\/+$/, "")}`;
+		const named = Object.entries(headers ?? {}).map(
+			([name, value]) => [name.toLowerCase(), peekConfigValue(value)] as const,
+		);
 		if (named.length > 0) scope += `\u0000${JSON.stringify(named.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))}`;
-		return `${namespace}:${tag}:${Bun.hash(scope).toString(36)}`;
+		return `${namespace}:${tag}:${new Bun.CryptoHasher("sha256").update(scope).digest("hex").slice(0, 32)}`;
 	}
 
 	/**
@@ -3259,25 +3272,24 @@ export class ModelRegistry {
 				// prunes the bundled slice to what it listed, of every kind, in its own
 				// namespace, and its description of a listed model (input, reasoning)
 				// replaces the catalog's instead of merging into it.
-				options.push(
-					redirected
-						? {
-								...withModelsDev,
-								cacheProviderId: this.#endpointRosterCacheProviderId(
-									descriptor.providerId,
-									withModelsDev.cacheProviderId ?? descriptor.providerId,
-									endpointHeaders,
-								),
-								dynamicModelsAuthoritative:
-									withModelsDev.dynamicModelsAuthoritative || withModelsDev.fetchDynamicModels !== undefined,
-								dynamicInputAuthoritative: true,
-								dynamicReasoningAuthoritative: true,
-								retainedRowsAuthoritative: true,
-								dynamicKindsAuthoritative: true,
-								cacheTtlMs: ENDPOINT_ROSTER_CACHE_TTL_MS,
-							}
-						: withModelsDev,
-				);
+				if (!redirected) {
+					options.push(withModelsDev);
+					continue;
+				}
+				const namespace = withModelsDev.cacheProviderId ?? descriptor.providerId;
+				const endpointOptions: ModelManagerOptions<Api> = {
+					...withModelsDev,
+					cacheProviderId: this.#endpointRosterCacheProviderId(descriptor.providerId, namespace, endpointHeaders),
+					dynamicModelsAuthoritative:
+						withModelsDev.dynamicModelsAuthoritative || withModelsDev.fetchDynamicModels !== undefined,
+					dynamicInputAuthoritative: true,
+					dynamicReasoningAuthoritative: true,
+					retainedRowsAuthoritative: true,
+					dynamicKindsAuthoritative: true,
+					cacheTtlMs: ENDPOINT_ROSTER_CACHE_TTL_MS,
+				};
+				this.#endpointPassNamespaces.set(endpointOptions, namespace);
+				options.push(endpointOptions);
 			}
 		}
 
@@ -3328,8 +3340,13 @@ export class ModelRegistry {
 		strategy: ModelRefreshStrategy,
 		generation: number,
 	): Promise<BuiltInDiscoveryResult> {
-		// The provider moved to another endpoint or key while this pass ran: its answer is the old endpoint's.
-		const superseded = () => (this.#endpointGenerations.get(options.providerId) ?? 0) !== generation;
+		// The provider moved to another endpoint, key or header value while this pass ran (or its
+		// command values ran again): its answer is the old one's.
+		const namespace = this.#endpointPassNamespaces.get(options);
+		const superseded = () =>
+			(this.#endpointGenerations.get(options.providerId) ?? 0) !== generation ||
+			(namespace !== undefined &&
+				this.#endpointRosterCacheProviderId(options.providerId, namespace) !== options.cacheProviderId);
 		const nothing: BuiltInDiscoveryResult = {
 			models: [],
 			authoritativeProviders: new Set(),

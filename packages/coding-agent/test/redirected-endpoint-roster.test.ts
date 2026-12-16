@@ -294,6 +294,126 @@ describe("ModelRegistry runtime discovery", () => {
 			});
 		});
 
+		describe("an entry's effective header and key values", () => {
+			/** A list route naming the tag it got; `hold()` holds the next request until released. */
+			const holdingRoute = () => {
+				let gate: { started: PromiseWithResolvers<void>; held: PromiseWithResolvers<void> } | undefined;
+				const fetch = routes({
+					"https://catalog.stencil.so/models.json.zstd": {},
+					[`${GATEWAY}*`]: async call => {
+						const tag = call.headers.get("x-litellm-tags")?.replace("account:", "") ?? "untagged";
+						const held = gate;
+						gate = undefined;
+						held?.started.resolve();
+						await held?.held.promise;
+						return { data: [{ id: `claude-${tag}-only-4172` }] };
+					},
+				});
+				const hold = () => {
+					gate = { started: Promise.withResolvers<void>(), held: Promise.withResolvers<void>() };
+					return gate;
+				};
+				return { fetch, hold };
+			};
+
+			test("an env-backed header or key scopes the cached roster by its value", async () => {
+				const TAG = "ROUTING_TAG_4172";
+				const KEY = "ROUTING_KEY_4172";
+				writeRawModelsJson({
+					anthropic: { baseUrl: GATEWAY, ["api" + "Key"]: KEY, headers: { "x-litellm-tags": TAG } },
+				});
+				const fetch = routes({
+					"https://catalog.stencil.so/models.json.zstd": {},
+					[`${GATEWAY}*`]: call => ({
+						data: [
+							{
+								id: `claude-${call.headers.get("x-litellm-tags")?.replace("account:", "")}-${call.headers.get("x-api-key")}-4172`,
+							},
+						],
+					}),
+				});
+				const offeredWith = async (tag: string, key: string, strategy: "online" | "online-if-uncached") => {
+					Bun.env[TAG] = tag;
+					Bun.env[KEY] = key;
+					const registry = newRegistry(fetch);
+					await registry.refreshProvider("anthropic", strategy);
+					return offered(registry, "anthropic");
+				};
+				try {
+					const listed = await offeredWith("account:a", "key-a", "online");
+					const askedBefore = fetch.to(GATEWAY).length;
+					// Only a variable's value changes: the old value's warm list is not read.
+					const tagChanged = await offeredWith("account:b", "key-a", "online-if-uncached");
+					const keyChanged = await offeredWith("account:a", "key-b", "online-if-uncached");
+					const askedForChanges = fetch.to(GATEWAY).length - askedBefore;
+					// The old values again read their own warm list, without asking.
+					const restored = await offeredWith("account:a", "key-a", "online-if-uncached");
+					const askedToRestore = fetch.to(GATEWAY).length - askedBefore - askedForChanges;
+					expect({ listed, tagChanged, keyChanged, askedForChanges, restored, askedToRestore }).toEqual({
+						listed: ["claude-a-key-a-4172"],
+						tagChanged: ["claude-b-key-a-4172"],
+						keyChanged: ["claude-a-key-b-4172"],
+						askedForChanges: 2,
+						restored: ["claude-a-key-a-4172"],
+						askedToRestore: 0,
+					});
+				} finally {
+					delete Bun.env[TAG];
+					delete Bun.env[KEY];
+				}
+			});
+
+			test("an answer for an env value the entry has moved from lands nothing", async () => {
+				const TAG = "ROUTING_TAG_IN_FLIGHT_4172";
+				writeRawModelsJson({ anthropic: { baseUrl: GATEWAY, ...credentials, headers: { "x-litellm-tags": TAG } } });
+				const { fetch, hold } = holdingRoute();
+				try {
+					Bun.env[TAG] = "account:a";
+					const registry = newRegistry(fetch);
+					const gateA = hold();
+					const passA = registry.refreshProvider("anthropic", "online");
+					await gateA.started.promise;
+					Bun.env[TAG] = "account:b";
+					await registry.refreshProvider("anthropic", "online");
+					const listedB = offered(registry, "anthropic");
+					gateA.held.resolve();
+					await passA;
+					expect({ listedB, afterA: offered(registry, "anthropic") }).toEqual({
+						listedB: ["claude-b-only-4172"],
+						afterA: ["claude-b-only-4172"],
+					});
+				} finally {
+					delete Bun.env[TAG];
+				}
+			});
+
+			test("a pass still out when an explicit refresh runs the header command again lands nothing", async () => {
+				const value = path.join(tempDir, "tag.txt");
+				fs.writeFileSync(value, "account:a");
+				writeRawModelsJson({
+					anthropic: {
+						baseUrl: GATEWAY,
+						...credentials,
+						headers: { "x-litellm-tags": `!IFS= read -r t < '${value}'; printf %s "$t"` },
+					},
+				});
+				const { fetch, hold } = holdingRoute();
+				const registry = newRegistry(fetch);
+				const gateA = hold();
+				const passA = registry.refreshProvider("anthropic", "online");
+				await gateA.started.promise;
+				fs.writeFileSync(value, "account:b");
+				await registry.refreshProvider("anthropic", "online", { refreshCommandCredentials: true });
+				const listedB = offered(registry, "anthropic");
+				gateA.held.resolve();
+				await passA;
+				expect({ listedB, afterA: offered(registry, "anthropic") }).toEqual({
+					listedB: ["claude-b-only-4172"],
+					afterA: ["claude-b-only-4172"],
+				});
+			});
+		});
+
 		test("an entry's headers follow a redirect at its endpoint's origin and never leave it", async () => {
 			writeRawModelsJson({
 				anthropic: { baseUrl: GATEWAY, ...credentials, headers: { "x-litellm-tags": "account:a" } },

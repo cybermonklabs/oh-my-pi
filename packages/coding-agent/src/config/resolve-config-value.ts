@@ -108,6 +108,16 @@ export async function resolveConfigValue(valueConfig: string): Promise<string | 
 }
 
 /**
+ * A configuration value as a request sends it, where knowing that runs no
+ * command: an env name's current value, else the literal. A `!command` value is
+ * returned as configured, since its output exists only once it runs.
+ */
+export function peekConfigValue(valueConfig: string): string {
+	if (isCommandConfigValue(valueConfig)) return valueConfig;
+	return $envExact(valueConfig) || valueConfig;
+}
+
+/**
  * Run one command-backed value with isolated stdio and a bounded process tree.
  * POSIX uses an absolute shell, a detached process group, and Linux subreaper
  * supervision so descendants cannot survive timeout. Windows runs the command
