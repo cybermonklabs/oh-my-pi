@@ -364,10 +364,83 @@ fn processes(group: libc::pid_t) -> String {
 	}
 }
 
-/// Elsewhere: no `/proc` to read.
-#[cfg(not(target_os = "linux"))]
+/// macOS, which has no `/proc`: the same from `ps` (each process's state,
+/// parent, wait channel and command line) and `lsof` (its fds).
+#[cfg(target_os = "macos")]
 fn processes(group: libc::pid_t) -> String {
-	format!("UNKNOWN: no /proc here to list group {group}")
+	use std::fmt::Write as _;
+
+	let ps = match Command::new("/bin/ps")
+		.args(["-A", "-o", "pid=,pgid=,ppid=,stat=,wchan=,command="])
+		.output()
+	{
+		Ok(out) if out.status.success() => out,
+		other => return format!("UNKNOWN: ps could not list group {group}: {other:?}"),
+	};
+	let mut out = String::new();
+	for line in String::from_utf8_lossy(&ps.stdout).lines() {
+		let mut f = line.split_whitespace();
+		let (Some(pid), Some(pgid), Some(ppid), Some(stat), Some(wchan)) =
+			(f.next(), f.next(), f.next(), f.next(), f.next())
+		else {
+			continue;
+		};
+		if pgid.parse::<libc::pid_t>().ok() != Some(group) {
+			continue;
+		}
+		let cmd = f.collect::<Vec<_>>().join(" ");
+		let _ = writeln!(out, "  pid {pid} state {stat} ppid {ppid} wchan {wchan} cmd {cmd}");
+		match Command::new("/usr/sbin/lsof")
+			.args(["-n", "-P", "-a", "-d", "0-1023", "-p", pid])
+			.output()
+		{
+			Ok(fds) => {
+				for fd in String::from_utf8_lossy(&fds.stdout).lines().skip(1) {
+					let _ = writeln!(out, "    {fd}");
+				}
+			},
+			Err(e) => {
+				let _ = writeln!(out, "    fds UNKNOWN ({e})");
+			},
+		}
+	}
+	if out.is_empty() {
+		format!("UNKNOWN: no process of group {group} in ps")
+	} else {
+		out
+	}
+}
+
+/// Elsewhere: no `/proc` and no reader of this one's.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn processes(group: libc::pid_t) -> String {
+	format!("UNKNOWN: no process list here for group {group}")
+}
+
+/// The list of a process group that holds a process names it, with its
+/// command, and is no `UNKNOWN`: the list a hang prints (macOS printed
+/// `UNKNOWN: no /proc here to list group …`, which reads as a skip, in
+/// sami-checks run 49895517972).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn the_process_list_of_a_group_names_its_processes() {
+	use std::os::unix::process::CommandExt as _;
+
+	let mut child = Command::new("/bin/sleep")
+		.arg("30")
+		.process_group(0)
+		.spawn()
+		.expect("start sleep");
+	let pid = libc::pid_t::try_from(child.id()).expect("a pid");
+	let list = processes(pid);
+	let _ = child.kill();
+	let _ = child.wait();
+	assert!(
+		!list.starts_with("UNKNOWN")
+			&& list.contains(&format!("pid {pid} "))
+			&& list.contains("sleep"),
+		"{list}"
+	);
 }
 
 /// How a run of a row failed.
