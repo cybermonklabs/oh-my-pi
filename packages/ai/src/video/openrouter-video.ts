@@ -39,22 +39,7 @@ function videoBaseUrl(model: Model<Api>): string {
 }
 
 async function responseError(response: Response, model: Model<Api>): Promise<VideoApiError> {
-	const text = await response.text();
-	let detail = text;
-	let code: string | undefined;
-	try {
-		const parsed: unknown = JSON.parse(text);
-		if (parsed && typeof parsed === "object" && "error" in parsed) {
-			const error = parsed.error;
-			if (typeof error === "string") detail = error;
-			else if (error && typeof error === "object") {
-				const envelope = error as { message?: unknown; code?: unknown; type?: unknown };
-				if (typeof envelope.message === "string") detail = envelope.message;
-				if (typeof envelope.code === "string") code = envelope.code;
-				else if (typeof envelope.type === "string") code = envelope.type;
-			}
-		}
-	} catch {}
+	const { detail, code } = AIError.responseErrorDetail(await response.text());
 	return new VideoApiError(
 		`${model.provider}/${model.id} video API error (${response.status}): ${detail || response.statusText}`,
 		response.status,

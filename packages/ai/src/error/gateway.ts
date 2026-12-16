@@ -1,4 +1,4 @@
-import { isUsageLimit } from "./flags";
+import { isCyberPolicyRefusal, isUsageLimit } from "./flags";
 
 /** A gateway-facing classification of an arbitrary upstream/internal error. */
 export interface GatewayErrorClassification {
@@ -11,6 +11,10 @@ export interface GatewayErrorClassification {
  * Classify an upstream / gateway-internal error into a status code and a
  * format-neutral type. The order is intentional:
  *
+ *  0. OpenAI's `cyber_policy` refusal (the shared classifier, which reads the
+ *     error's code, its causes and its text) is the request's own error, 400,
+ *     whatever status it came with: no credential, route or retry cures it, so
+ *     it is never an auth failure or a 5xx a client would send again.
  *  1. Honour an explicit numeric `status` property on the thrown error.
  *  2. Parse a status code embedded in the message string. Provider errors
  *     virtually always carry one (`Google API error (400): …`, `HTTP 429`,
@@ -22,6 +26,9 @@ export interface GatewayErrorClassification {
  */
 export function classifyGatewayError(err: unknown): GatewayErrorClassification {
 	const message = err instanceof Error ? err.message : String(err);
+
+	// 0. A content refusal, read before any status.
+	if (isCyberPolicyRefusal(err)) return { status: 400, type: "invalid_request_error", message };
 
 	// 1. Custom pi-ai errors may attach a numeric `status` property.
 	const statusProp =

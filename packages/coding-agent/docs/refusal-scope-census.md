@@ -22,12 +22,19 @@ search engine (kind `search`) and an on-device model (api `local-inference`) are
 but never reach OpenAI, so they are not skipped. Two rules hold it together.
 
 A refusal is recognized by the shared classifiers (`isCyberPolicyRefusal`, `classify`), which read an error's
-`code`. Every provider path that turns a response into an error decides through one shared reader,
-`responseFailure` (`pi-ai/error/http-body.ts`, with `responseErrorCode` for its code alone), whatever the HTTP
-status: a reply that failed at HTTP 200 (`status: "failed"`, or an `error` object) is a failure with or without
-a code, and the code is the error's (`error.code`), else the body's own (`code`). Image requests
-(`pi-ai/images/shared.ts`) and OpenAI grounded web search (`web/search/providers/openai.ts`) read it, and a
-search failure names a body's text in its message only when it is a plain machine token.
+`code`, its causes and its text. A provider error built from a response body takes its code from one shared reader,
+`responseFailure` (`pi-ai/error/http-body.ts`; `responseErrorCode` for the code alone, `responseErrorDetail` for
+a one-line reason and code), whatever the HTTP status: a reply that failed at HTTP 200 (`status: "failed"`, or an
+`error` object) is a failure with or without a code; the code is `cyber_policy` when the error's message is
+OpenAI's refusal sentence, else the error's (`error.code`), else the body's own (`code`). The message itself never
+leaves the reader. Every image client (`pi-ai/images/shared.ts imageResponseError`, and the hosted path's HTTP 200
+and stream failures), the embeddings, rerank, transcription, video and speech clients, OpenAI grounded web search
+(`web/search/providers/openai.ts`) and every search engine's status classification
+(`web/search/providers/utils.ts classifyProviderHttpError`, whose message drops the body) carry that code on the
+error; an error that keeps the whole body in its text (a search engine's own HTTP error, the native judge) is read
+from that text. A search failure names a body's code in its message only as the local label of a code the
+provider knows (`cyber_policy`); the search summary (`formatSearchProviderFailure`) and the gateway's status
+(`classifyGatewayError`: 400, never 401/403 or a 5xx a client would send again) read a refusal before any status.
 
 ## Rule 1 — scopes open only at entry points, always fresh
 
@@ -41,7 +48,7 @@ a compaction's continuation, an auto-continue, a queued drain) starts with no sc
 
 | Entry point                                                                                        | Where it opens its scope                                                                                                                                                                                                                                          |
 | -------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Agent turn (its response, its fallback walk across runs, the tools its response calls, the hooks around them, the blob-broker image retries) | `Agent.runScope` and `Agent.turnScope`, set by `AgentSession` to `runInRefusalScope(fn, #turnRefusalScope)`: a run opens the current turn's scope at its entry, and everything one turn runs opens the turn's scope current when it starts — each model send, each tool execution (the read tool's image question, the edit tool's auto-repair, any tool that calls a model) and the hooks a turn invokes (`beforeModelCall`, `beforeToolCall`, `afterToolCall`, `onTurnEnd`), bound in one place (`Agent.#bindTurnScope`). Each turn has its own object: the field is replaced at a new prompt, after each answered turn's tools (`setOnTurnEnd`) and when a run ends with no continuation, so work an earlier turn left pending arms that turn's object, never a later one |
+| Agent turn (its response, its fallback walk across runs, the tools its response calls, the hooks around them, the events it emits, the blob-broker image retries) | `Agent.runScope` and `Agent.turnScope`, set by `AgentSession` to `runInRefusalScope(fn, #turnRefusalScope)`: a run opens the current turn's scope at its entry, and everything one turn runs opens the turn's scope current when it starts — each model send, each tool execution (the read tool's image question, the edit tool's auto-repair, any tool that calls a model), every loop callback whatever its name (`agent-loop.ts bindTurnScope` binds the whole config once: context sync and transforms, the before-model-call hooks an extension adds, the tool hooks, the turn-end hook, the queue polls) and the delivery of every event the turn emits (`Agent.#emit`). Each turn has its own object: the field is replaced at a new prompt, after each answered turn's tools (`setOnTurnEnd`) and when a run ends with no continuation, so work an earlier turn left pending arms that turn's object, never a later one |
 | Title                                                                                              | `utils/title-generator.ts generateTitleOnlineWithModels`, one scope for the walk                                                                                                                                                                                  |
 | Memory completion                                                                                  | `mnemopi/backend.ts complete()`, one scope for the walk                                                                                                                                                                                                           |
 | Judgment                                                                                           | `judgment/index.ts`, around the candidate walk                                                                                                                                                                                                                    |
@@ -56,6 +63,7 @@ a compaction's continuation, an auto-continue, a queued drain) starts with no sc
 | Cache warmer (one warm request per timer firing)                                                   | `sdk.ts` `CacheWarmer.stream`                                                                                                                                                                                                                                     |
 | Auto-learn capture (the whole capture run, every send of it)                                       | `sdk.ts createAutoLearnCaptureRunner`, around `captureAgent.prompt`; the capture agent's `streamFn` opens none and reads it                                                                                                                                       |
 | `/btw` turn, branch summary, standalone handoff                                                    | `AgentSession.runEphemeralTurn`, `navigateTree`, `handoff`                                                                                                                                                                                                        |
+| `omp auth-gateway stdio` request naming a model selector                                           | `cli/auth-gateway-stdio.ts createSelectorRouter`, one fresh scope per routed request, around its candidate walk                                                                                                                                                   |
 
 Helpers that read, never open: each compaction method and its summary walk (`#compactWithFallbackModel`, the
 automatic summary loop), the turn's retry and fallback runs, a tool that calls a model (it reads its turn's scope),
@@ -69,7 +77,8 @@ operation's refusal skips before it is tried, checked at each step so a refusal 
 OpenAI and unknown-family candidates:
 
 - `refusalFilteredCandidates(candidates, modelOf, scope?)` — the for-of walks: title, memory, judgment, eval,
-  web search, commit message, image request, speech request, advisor overflow compaction.
+  web search, commit message, image request, speech request, advisor overflow compaction, the stdio gateway's
+  selector walk.
 - `skipsForRefusal(model, scope?)` — the route choices: the turn's walk (`TurnRecovery.routeRequest` with the
   turn's scope), every side route (`AgentSession.#sideRouteRequest` passes the active scope, so a compaction
   command's summary walks and its handoff choose with the command's refusal, never the turn's), and the advisor
@@ -99,8 +108,11 @@ it never tries the remote method.
 - No judgment account rejection: `isAccountRejection(error) && !isCyberPolicyRefusal(error)`.
 - No cached native-compaction failure: a speculative pre-compaction's `cyber_policy` refusal is not stored in
   `#failedNativeSpeculation`, so a later command tries its remote method again.
-- Image requests and OpenAI grounded web search carry the body's error code (`responseErrorCode`), so a
-  `cyber_policy` refusal there is recognized and arms the walk's scope, also one returned at HTTP 200.
+- A provider error built from a response body carries the refusal: the body's code through the shared reader
+  above (image, embeddings, rerank, transcription, video and speech clients, grounded search, the search engines'
+  status classification), or the whole body in its text where the error keeps it (a search engine's own HTTP
+  error, the native judge), which the shared classifier reads. So a `cyber_policy` refusal is recognized and arms
+  the walk's scope, also one returned at HTTP 200 or named only by its sentence.
 
 ## Deliberately not wrapped
 

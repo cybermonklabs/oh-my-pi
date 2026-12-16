@@ -8,7 +8,7 @@ import { getAntigravityHeaders } from "@oh-my-pi/pi-catalog/wire/gemini-headers"
 import { readSseJson } from "@oh-my-pi/pi-utils";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
-import { errorMessage, ImageApiError, usageFromWire, validateImageInput } from "./shared";
+import { imageResponseError, type ImageApiError, usageFromWire, validateImageInput } from "./shared";
 import type { GeneratedImage, ImageGenerationOptions, ImageGenerationRequest, ImageGenerationResult } from "./types";
 
 const IMAGE_SYSTEM_INSTRUCTION =
@@ -162,11 +162,10 @@ export async function generateAntigravityImage(
 					signal: options.signal,
 				});
 				if (result.ok) return result;
-				const text = await result.text();
-				lastError = new ImageApiError(
-					`${model.provider}/${model.id} image request failed (${result.status}): ${errorMessage(text)}`,
-					result.status,
-					{ headers: result.headers },
+				lastError = imageResponseError(
+					`${model.provider}/${model.id} image request failed`,
+					result,
+					await result.text(),
 				);
 				const retryable = result.status === 429 || result.status >= 500;
 				if (!retryable || index === target.endpoints.length - 1) throw lastError;

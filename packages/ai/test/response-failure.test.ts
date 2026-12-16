@@ -1,5 +1,9 @@
 import { describe, expect, it } from "bun:test";
-import { responseErrorCode, responseFailure } from "@oh-my-pi/pi-ai/error/http-body";
+import { responseErrorCode, responseErrorDetail, responseFailure } from "@oh-my-pi/pi-ai/error/http-body";
+import { embedOpenAI } from "@oh-my-pi/pi-ai/embeddings/openai-embeddings";
+import { isCyberPolicyRefusal } from "@oh-my-pi/pi-ai/error";
+import { postSpeechRequest } from "@oh-my-pi/pi-ai/speech/transport";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
 /**
  * One reader decides whether a provider response body is a failure and which machine code it carries, so no
@@ -33,5 +37,105 @@ describe("the shared reader of a provider response body", () => {
 	it("reads a raw JSON body, and nothing from text that is not JSON", () => {
 		expect(responseErrorCode('{"error":{"code":null},"code":"cyber_policy"}')).toBe("cyber_policy");
 		expect(responseFailure("not json")).toBeUndefined();
+	});
+
+	// OpenAI can send its refusal with the sentence alone: the shared message classifier reads it, and the code
+	// the body carries is `cyber_policy`, so no path has to carry the provider's message to recognize it.
+	it("reads OpenAI's refusal sentence with no code as cyber_policy", () => {
+		const error = {
+			type: "invalid_request_error",
+			message: "This content was flagged for possible cybersecurity risk.",
+		};
+		expect(responseFailure({ error })).toEqual({ code: "cyber_policy" });
+		expect(responseFailure({ id: "resp", status: "failed", output: [], error })).toEqual({ code: "cyber_policy" });
+		expect(responseErrorCode(JSON.stringify({ error }))).toBe("cyber_policy");
+	});
+
+	it("keeps an ordinary message's failure without a code", () => {
+		expect(responseFailure({ error: { type: "server_error", message: "upstream unavailable" } })).toEqual({
+			code: undefined,
+		});
+	});
+});
+
+// The one-line reason and code a provider error built from a failed response body carries: the code through the
+// shared reader, so every such error names OpenAI's refusal `cyber_policy`, also when only its sentence says so.
+describe("the reason and code of a failed provider response body", () => {
+	const SENTENCE = "This content was flagged for possible cybersecurity risk.";
+
+	it("names OpenAI's refusal cyber_policy, from its code or its sentence alone", () => {
+		expect(
+			responseErrorDetail(JSON.stringify({ error: { code: "cyber_policy", message: "Request rejected." } })),
+		).toEqual({
+			detail: "Request rejected.",
+			code: "cyber_policy",
+		});
+		expect(
+			responseErrorDetail(JSON.stringify({ error: { type: "invalid_request_error", message: SENTENCE } })),
+		).toEqual({
+			detail: SENTENCE,
+			code: "cyber_policy",
+		});
+	});
+
+	it("keeps the error's code, else a numeric code, else its type, and the whole text when it is not JSON", () => {
+		expect(responseErrorDetail('{"error":{"code":"insufficient_quota","message":"m"}}').code).toBe(
+			"insufficient_quota",
+		);
+		expect(responseErrorDetail('{"error":{"code":402,"message":"m"}}').code).toBe("402");
+		expect(responseErrorDetail('{"error":{"type":"server_error","message":"m"}}').code).toBe("server_error");
+		expect(responseErrorDetail("Bad Gateway")).toEqual({ detail: "Bad Gateway", code: undefined });
+		expect(responseErrorDetail('{"error":"Not found"}')).toEqual({ detail: "Not found", code: undefined });
+	});
+
+	it("gives an embeddings error OpenAI's refusal code when only the sentence names it", async () => {
+		const model = buildModel({
+			id: "text-embedding-3-small",
+			name: "text-embedding-3-small",
+			provider: "openai",
+			api: "openai-embeddings",
+			kind: "embedding",
+			baseUrl: "https://openai.test/v1",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 8192,
+			maxTokens: 0,
+		});
+		const error = await embedOpenAI(
+			model,
+			{ input: ["a question"], encodingFormat: "float" },
+			{
+				apiKey: "k",
+				fetch: async () =>
+					Response.json({ error: { type: "invalid_request_error", message: SENTENCE } }, { status: 400 }),
+			},
+		).catch((caught: unknown) => caught);
+		expect((error as { code?: string }).code).toBe("cyber_policy");
+	});
+
+	// A speech error shows at most 300 characters of the body; the code travels on the error, so a refusal whose
+	// code comes after a long message is still recognized.
+	it("gives a speech error the body's code past the text it shows", async () => {
+		const model = buildModel({
+			id: "gpt-4o-mini-tts",
+			name: "gpt-4o-mini-tts",
+			provider: "openai",
+			api: "openai-speech",
+			kind: "tts",
+			baseUrl: "https://openai.test/v1",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 4096,
+			maxTokens: 4096,
+		});
+		const body = { error: { message: "Request rejected. ".repeat(30), code: "cyber_policy" } };
+		const error = await postSpeechRequest(model, "/audio/speech", { input: "say it" }, "mp3", {
+			apiKey: "k",
+			fetch: async () => Response.json(body, { status: 400 }),
+		}).catch((caught: unknown) => caught);
+		expect((error as Error).message).not.toContain("cyber_policy");
+		expect(isCyberPolicyRefusal(error)).toBe(true);
 	});
 });

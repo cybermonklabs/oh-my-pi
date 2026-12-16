@@ -50,16 +50,30 @@ export function errorMessage(rawText: string): string {
 	}
 }
 
+/**
+ * The error a failed image response raises, for every image client: `<label> (<status>): <reason>`, and the
+ * body's code read through the shared reader (`responseFailure`) on the error, where the shared classifiers read
+ * it, so a `cyber_policy` refusal is recognized whatever message comes with it.
+ */
+export function imageResponseError(label: string, response: Response, text: string): ImageApiError {
+	return new ImageApiError(`${label} (${response.status}): ${errorMessage(text)}`, response.status, {
+		headers: response.headers,
+		code: AIError.responseErrorCode(text),
+	});
+}
+
+/**
+ * The error a reply that failed without an error status raises (a failed HTTP 200 body, a failed stream event),
+ * or undefined when `body` is no failure: its code read through the shared reader, as {@link imageResponseError}.
+ */
+export function imageFailureError(body: unknown, message: string): AIError.ProviderResponseError | undefined {
+	const failure = AIError.responseFailure(body);
+	return failure ? new AIError.ProviderResponseError(message, { code: failure.code }) : undefined;
+}
+
 export async function parseImageApiResponse(model: Model, response: Response): Promise<unknown> {
 	const text = await response.text();
-	if (!response.ok) {
-		throw new ImageApiError(
-			`${model.provider}/${model.id} image request failed (${response.status}): ${errorMessage(text)}`,
-			response.status,
-			// The body's code (`cyber_policy`, say) travels as the error's code, where the shared classifiers read it.
-			{ headers: response.headers, code: AIError.responseErrorCode(text) },
-		);
-	}
+	if (!response.ok) throw imageResponseError(`${model.provider}/${model.id} image request failed`, response, text);
 	try {
 		return JSON.parse(text) as unknown;
 	} catch (cause) {
@@ -133,12 +147,7 @@ export async function postMultipart(options: {
 
 async function imageFromUrl(url: string, fetch: FetchImpl, signal?: AbortSignal): Promise<GeneratedImage> {
 	const response = await fetch(url, { signal });
-	if (!response.ok) {
-		const text = await response.text();
-		throw new ImageApiError(`Image download failed (${response.status}): ${text}`, response.status, {
-			headers: response.headers,
-		});
-	}
+	if (!response.ok) throw imageResponseError("Image download failed", response, await response.text());
 	const mimeType = response.headers.get("content-type")?.split(";")[0];
 	if (!mimeType?.startsWith("image/")) {
 		throw new AIError.ProviderResponseError(`Image URL returned unsupported content type: ${mimeType ?? "missing"}`, {

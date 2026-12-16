@@ -21,6 +21,8 @@ export type ProviderResponseErrorKind =
 export interface ProviderResponseErrorOptions {
 	provider?: string;
 	kind?: ProviderResponseErrorKind;
+	/** The failed reply's machine code (`responseFailure`), where the shared classifiers read it. */
+	code?: string;
 	cause?: unknown;
 }
 
@@ -32,12 +34,14 @@ export interface ProviderResponseErrorOptions {
 export class ProviderResponseError extends Error {
 	readonly provider: string | undefined;
 	readonly kind: ProviderResponseErrorKind;
+	readonly code: string | undefined;
 
 	constructor(message: string, options: ProviderResponseErrorOptions = {}) {
 		super(message, options.cause === undefined ? undefined : { cause: options.cause });
 		this.name = "ProviderResponseError";
 		this.provider = options.provider;
 		this.kind = options.kind ?? "output";
+		this.code = options.code;
 		// A safety filter block is terminal and intentionally non-retryable.
 		if (this.kind === "content-blocked") attach(this, create(Flag.ContentBlocked));
 		// A logically empty completed output needs a session-level reminder that

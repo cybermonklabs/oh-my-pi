@@ -84,6 +84,15 @@ function errorDetail(bodyText: string): string {
 	return fields.length > 0 ? `: ${fields.join(", ")}` : "";
 }
 
+/**
+ * The codes of a failed reply this provider knows, each with the label its message shows. A code not listed here
+ * (whatever its shape: a credential or a private id can look like a machine token) stays on the error's `code`
+ * field, where the shared classifiers read it, and the message gets fixed text.
+ */
+const FAILED_RESPONSE_LABELS: Readonly<Record<string, string>> = {
+	cyber_policy: "refused under OpenAI's cybersecurity policy (cyber_policy)",
+};
+
 function httpError(status: number, bodyText: string): SearchProviderError {
 	const messages: Record<number, string> = {
 		400: "OpenAI Responses API rejected the request (400)",
@@ -106,7 +115,11 @@ function readResponse(payload: unknown, modelId: string, resultLimit: number): S
 	// shared reader decides, so the code (`cyber_policy`, say) reaches the shared classifiers on the error.
 	const failure = AIError.responseFailure(payload);
 	if (failure) {
-		const named = failure.code && MACHINE_TOKEN.test(failure.code) ? `: code=${failure.code}` : "";
+		const label =
+			failure.code && Object.hasOwn(FAILED_RESPONSE_LABELS, failure.code)
+				? FAILED_RESPONSE_LABELS[failure.code]
+				: undefined;
+		const named = label ? `: ${label}` : "";
 		throw new SearchProviderError(
 			"openai",
 			`OpenAI Responses API returned a failed response${named}`,

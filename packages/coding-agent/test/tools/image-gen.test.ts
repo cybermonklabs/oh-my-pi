@@ -295,6 +295,40 @@ describe("imageGenTool catalog routing", () => {
 		);
 	});
 
+	// The hosted Responses path (an OpenAI image model behind a chat carrier) carries the refusal's code too, also
+	// when its message does not name it: the walk drops the next OpenAI image route and answers on xAI.
+	it("after a cyber_policy refusal on the hosted path the image walk reaches xAI", async () => {
+		const first = catalogModel("openai", "gpt-image-1", "openai-responses");
+		const second = catalogModel("openai", "gpt-image-1-mini", "openai-responses");
+		const xai = catalogModel("xai", "grok-2-image", "openai-images");
+		const carrier = catalogModel("openai", "gpt-5.5", "openai-responses", "chat");
+		const settings = Settings.isolated({
+			modelRoles: { image: "openai/gpt-image-1" },
+			"retry.fallbackChains": { image: ["openai/gpt-image-1-mini", "xai/grok-2-image"] },
+		});
+		const sent: string[] = [];
+		const fetchMock: FetchImpl = async (input, init) => {
+			const requestBody = (typeof init?.body === "string" ? JSON.parse(init.body) : {}) as {
+				model?: string;
+				tools?: Array<{ model?: string }>;
+			};
+			sent.push(requestBody.tools?.[0]?.model ?? requestBody.model ?? input.toString());
+			return input.toString().startsWith("https://xai.example")
+				? imageResponse()
+				: Response.json({ error: { code: "cyber_policy", message: "Request rejected." } }, { status: 400 });
+		};
+		const ctx = createContext({
+			models: [first, second, xai, carrier],
+			settings,
+			fetch: fetchMock,
+			activeModel: carrier,
+		});
+		const result = await imageGenTool.execute("hosted-refusal-walk", { subject: "a lighthouse" }, undefined, ctx);
+		collectPaths(result);
+		expect(result.details?.model).toBe("grok-2-image");
+		expect(sent).toEqual(["gpt-image-1", "grok-2-image"]);
+	});
+
 	it("propagates transport I/O failures without trying the next model", async () => {
 		const first = catalogModel("deepinfra", "first-image", "openai-images");
 		const second = catalogModel("openrouter", "second-image", "openrouter-images");

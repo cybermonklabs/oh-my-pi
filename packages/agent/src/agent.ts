@@ -1105,9 +1105,10 @@ export class Agent {
 	runScope: (<T>(fn: () => T) => T) | undefined;
 
 	/**
-	 * Wraps each model send and each tool execution of this agent's runs ({@link AgentLoopConfig.turnScope}),
-	 * read when the send or the tool starts: an owner that keeps one async context per turn gives each turn's
-	 * sends and tools that turn's, also when several turns run in one run. Unset, they run in the run's context.
+	 * Wraps everything a turn of this agent's runs does ({@link AgentLoopConfig.turnScope}): each model send, each
+	 * tool execution, every loop callback and the delivery of every event, read when each starts. An owner that
+	 * keeps one async context per turn gives each turn's work that turn's, also when several turns run in one run.
+	 * Unset, they run in the run's context.
 	 */
 	turnScope: (<T>(fn: () => T) => T) | undefined;
 
@@ -3119,28 +3120,6 @@ export class Agent {
 	}
 
 	/**
-	 * Binds everything one turn runs to that turn's context ({@link turnScope}), read when it starts: the loop
-	 * reads `turnScope` for each model send and each tool execution, and the hooks a turn invokes are wrapped
-	 * here. A hook is part of the turn that invoked it, so a model call an extension's `beforeToolCall` makes
-	 * belongs to that turn: a later turn's hook never runs in an earlier turn's context, and a refusal a hook
-	 * meets arms its own turn only. One list, so a new per-turn hook is bound here, not at its call site.
-	 */
-	#bindTurnScope(config: AgentLoopConfig): AgentLoopConfig {
-		if (!this.turnScope) return config;
-		const scope = <T>(fn: () => T): T => (this.turnScope ? this.turnScope(fn) : fn());
-		const { beforeModelCall, beforeToolCall, afterToolCall, onTurnEnd } = config;
-		return {
-			...config,
-			turnScope: scope,
-			beforeModelCall:
-				beforeModelCall && ((context, signal, call) => scope(() => beforeModelCall(context, signal, call))),
-			beforeToolCall: beforeToolCall && ((ctx, signal) => scope(() => beforeToolCall(ctx, signal))),
-			afterToolCall: afterToolCall && ((ctx, signal) => scope(() => afterToolCall(ctx, signal))),
-			onTurnEnd: onTurnEnd && ((messages, signal, context) => scope(() => onTurnEnd(messages, signal, context))),
-		};
-	}
-
-	/**
 	 * Run the agent loop.
 	 * If messages are provided, starts a new conversation turn with those messages.
 	 * Otherwise, continues from existing context.
@@ -3307,7 +3286,7 @@ export class Agent {
 			return withdrawn && messages.length > 0 ? messages.filter(message => !withdrawn.has(message)) : messages;
 		};
 
-		const config: AgentLoopConfig = this.#bindTurnScope({
+		const config: AgentLoopConfig = {
 			...this.#modelRunOptions(model, reasoning),
 			interruptMode: this.#interruptMode,
 			sessionId: this.#sessionId,
@@ -3539,7 +3518,9 @@ export class Agent {
 			// tool calls is attributable to it and to no other agent sharing the
 			// process (see `runInToolCall`).
 			owner: this,
-		});
+			// Every callback above runs in the owner's turn context, read when it starts (`agent-loop.ts bindTurnScope`).
+			turnScope: this.turnScope ? fn => (this.turnScope ? this.turnScope(fn) : fn()) : undefined,
+		};
 
 		let partial: AgentMessage | null = null;
 		const completedToolCallIds = new Set<string>();
@@ -3790,6 +3771,13 @@ export class Agent {
 	}
 
 	#emit(e: AgentEvent) {
+		// An event is delivered in the owner's turn context ({@link turnScope}), read when it is emitted, as the
+		// turn's callbacks run: a listener that calls a model is part of the turn that emitted the event.
+		if (this.turnScope) this.turnScope(() => this.#deliver(e));
+		else this.#deliver(e);
+	}
+
+	#deliver(e: AgentEvent) {
 		for (const listener of this.#listeners) {
 			try {
 				const result = listener(e) as unknown;

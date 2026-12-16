@@ -1157,18 +1157,43 @@ function extractIntent(args: Record<string, unknown>): { intent?: string; stripp
 	return { intent: trimmed.length > 0 ? trimmed : undefined, strippedArgs };
 }
 
+/** Configs {@link bindTurnScope} already bound: a host that runs one config twice is not bound twice. */
+const turnBoundConfigs = new WeakSet<AgentLoopConfig>();
+
 /**
- * Main loop logic shared by agentLoop and agentLoopContinue.
+ * Binds every callback of the loop's config to the turn it runs in ({@link AgentLoopConfig.turnScope}), read when
+ * the callback starts. Each function the config holds is wrapped, whatever its name, so every per-turn callback
+ * (context sync and transforms, the before-model-call hooks, the tool hooks, the turn-end hook, the queue polls and
+ * any added later) runs in the context of the turn that invoked it, as the turn's model sends and tool executions
+ * do. A hook that calls a model is then part of that turn: a later turn's never runs in an earlier turn's context.
+ * The config is bound in place, once: its owner's callbacks write the run's fields to that same object.
+ */
+export function bindTurnScope(config: AgentLoopConfig): AgentLoopConfig {
+	const turnScope = config.turnScope;
+	if (!turnScope || turnBoundConfigs.has(config)) return config;
+	turnBoundConfigs.add(config);
+	const fields = config as unknown as Record<string, unknown>;
+	for (const [key, value] of Object.entries(config)) {
+		if (typeof value !== "function" || key === "turnScope") continue;
+		fields[key] = (...args: unknown[]) => turnScope(() => Reflect.apply(value, config, args));
+	}
+	return config;
+}
+
+/**
+ * Main loop logic shared by agentLoop and agentLoopContinue, with `config`'s callbacks bound to its turns'
+ * context ({@link bindTurnScope}).
  */
 async function runLoop(
 	currentContext: AgentContext,
 	newMessages: AgentMessage[],
-	config: AgentLoopConfig,
+	unboundConfig: AgentLoopConfig,
 	signal: AbortSignal | undefined,
 	stream: EventStream<AgentEvent, AgentMessage[]>,
 	streamFn?: StreamFn,
 	initialMessages: AgentMessage[] = [],
 ): Promise<void> {
+	const config = bindTurnScope(unboundConfig);
 	const telemetry = resolveTelemetry(config.telemetry, config.sessionId);
 	const invokeAgentSpan = startInvokeAgentSpan(telemetry, config.model);
 	const stepCounter = { count: 0 };

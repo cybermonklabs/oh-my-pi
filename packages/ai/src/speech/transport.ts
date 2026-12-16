@@ -42,9 +42,8 @@ export async function postSpeechRequest(
 				throw new SpeechApiError(
 					`${label} speech API failed (${response.status}): ${detail.slice(0, 300)}`,
 					response.status,
-					{
-						headers: response.headers,
-					},
+					// The body's code (`cyber_policy`, say) travels on the error, also when the text above is cut.
+					{ headers: response.headers, code: AIError.responseErrorCode(detail) },
 				);
 			}
 			return new Uint8Array(await response.arrayBuffer());

@@ -10,13 +10,14 @@
  * that fails before its reply starts moves on to the next candidate. Serving
  * ends when stdin does.
  */
-import type { Api, Model } from "@oh-my-pi/pi-ai";
+import type { Api, AuthStorage, Model } from "@oh-my-pi/pi-ai";
 import { createAuthGatewayRouter, serveAuthGatewayStdio } from "@oh-my-pi/pi-ai/auth-gateway";
 import { getProjectDir, isRecord, logger, postmortem, VERSION } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../config/model-registry";
 import { formatModelStringWithRouting, normalizeModelPatternList, resolveCliModel } from "../config/model-resolver";
 import { Settings } from "../config/settings";
 import { claimRpcInput } from "../modes/rpc/rpc-input";
+import { refusalFilteredCandidates, runInRefusalScope } from "../session/refusal-scope";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
 import { expandOnlineTinyModelFallbacks } from "../tiny/online-candidates";
 
@@ -51,17 +52,18 @@ export function selectorCandidates(
 	return [];
 }
 
-/** Serves the gateway on stdin/stdout until stdin ends, then exits. */
-export async function runAuthGatewayStdio(): Promise<void> {
-	// Claimed before extension discovery so no in-process module can read the protocol's input.
-	const input = claimRpcInput();
-	const cwd = getProjectDir();
-	const settings = await Settings.init({ cwd });
-	const storage = await discoverAuthStorage(undefined, { settings });
-	const registry = new ModelRegistry(storage);
-	await registry.refresh();
-	await loadCliExtensionProviders(registry, settings, cwd);
-
+/**
+ * The stdio gateway's routes: a request whose body names a `model` selector tries each of its
+ * {@link selectorCandidates} in turn, moving on when an attempt answers with an error status; any other request
+ * goes to the routes as it is. Each such request is one operation (`refusal-scope.ts`): after OpenAI refuses it
+ * with `cyber_policy`, its walk sends it to no other OpenAI or unknown-family model, and the next request starts
+ * fresh.
+ */
+export function createSelectorRouter(
+	storage: AuthStorage,
+	settings: Settings,
+	registry: Pick<ModelRegistry, "getAll" | "getAvailable">,
+): { route(req: Request): Promise<Response>; close(): void } {
 	// Candidates are routed by their exact `provider/id[@upstream]`, so the
 	// router only ever resolves a model this process picked for the request.
 	const routed = new Map<string, Model<Api>>();
@@ -85,26 +87,44 @@ export async function runAuthGatewayStdio(): Promise<void> {
 			{ error: { message: `No available model matches "${selector}"`, type: "invalid_request_error" } },
 			{ status: 404 },
 		);
-		for (const model of candidates) {
-			const key = formatModelStringWithRouting(model);
-			routed.set(key, model);
-			const attempt = new Request(req.url, {
-				method: req.method,
-				headers: req.headers,
-				body: JSON.stringify({ ...body, model: key }),
-			});
-			response = await router.route(attempt, STDIO_PEER);
-			// 400 is the request's own fault and 499 its caller's: another model would fare no better.
-			if (response.status <= 400 || response.status === 499) return response;
-			logger.warn("auth-gateway stdio attempt failed", { selector, model: key, status: response.status });
-		}
-		return response;
+		// The request's whole walk is one operation with a fresh scope: the model-call guard arms it when OpenAI
+		// refuses an attempt, and the shared filter then drops the later OpenAI and unknown-family candidates.
+		return runInRefusalScope(async () => {
+			for (const model of refusalFilteredCandidates(candidates, candidate => candidate)) {
+				const key = formatModelStringWithRouting(model);
+				routed.set(key, model);
+				const attempt = new Request(req.url, {
+					method: req.method,
+					headers: req.headers,
+					body: JSON.stringify({ ...body, model: key }),
+				});
+				response = await router.route(attempt, STDIO_PEER);
+				// 400 is the request's own fault and 499 its caller's: another model would fare no better.
+				if (response.status <= 400 || response.status === 499) return response;
+				logger.warn("auth-gateway stdio attempt failed", { selector, model: key, status: response.status });
+			}
+			return response;
+		});
 	};
+	return { route, close: () => router.close() };
+}
+
+/** Serves the gateway on stdin/stdout until stdin ends, then exits. */
+export async function runAuthGatewayStdio(): Promise<void> {
+	// Claimed before extension discovery so no in-process module can read the protocol's input.
+	const input = claimRpcInput();
+	const cwd = getProjectDir();
+	const settings = await Settings.init({ cwd });
+	const storage = await discoverAuthStorage(undefined, { settings });
+	const registry = new ModelRegistry(storage);
+	await registry.refresh();
+	await loadCliExtensionProviders(registry, settings, cwd);
+	const { route, close } = createSelectorRouter(storage, settings, registry);
 
 	try {
 		await serveAuthGatewayStdio({ input, write: line => process.stdout.write(line), route, version: VERSION });
 	} finally {
-		router.close();
+		close();
 		storage.close();
 	}
 	// Idle provider sockets and settings timers would otherwise keep the process alive past stdin's end.

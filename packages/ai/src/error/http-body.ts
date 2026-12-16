@@ -1,4 +1,5 @@
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { isCyberPolicyRefusal } from "./flags";
 
 /** A provider HTTP error message whose whole body is one JSON object. */
 export interface HttpErrorBody {
@@ -63,7 +64,9 @@ function usableCode(value: unknown): string | undefined {
  * (`status: "failed"`, or an `error` object) is one, with or without a code. `body` is the raw response text or
  * its parsed JSON. Every provider path that turns a response into an error decides here, so none reads the body
  * its own way: the code is the error's (`error.code`), else the body's own (`code`), and the error carries it on
- * so the shared classifiers (`isCyberPolicyRefusal`, `classify`) see it, `cyber_policy` included.
+ * so the shared classifiers (`isCyberPolicyRefusal`, `classify`) see it, `cyber_policy` included. OpenAI can name
+ * its refusal by its sentence alone: the error's message is read by the shared message classifier, and a refusal
+ * is `cyber_policy` whatever other code the body names. The message itself never leaves this reader.
  */
 export function responseFailure(body: unknown): ResponseFailure | undefined {
 	let parsed: unknown = body;
@@ -76,7 +79,11 @@ export function responseFailure(body: unknown): ResponseFailure | undefined {
 	}
 	if (!isRecord(parsed)) return undefined;
 	const error = parsed.error;
-	const code = (isRecord(error) ? usableCode(error.code) : undefined) ?? usableCode(parsed.code);
+	const message = isRecord(error) ? error.message : error;
+	const refused = typeof message === "string" && isCyberPolicyRefusal(message);
+	const code = refused
+		? "cyber_policy"
+		: ((isRecord(error) ? usableCode(error.code) : undefined) ?? usableCode(parsed.code));
 	const failed = parsed.status === "failed" || (error !== undefined && error !== null);
 	return failed || code ? { code } : undefined;
 }
@@ -84,4 +91,27 @@ export function responseFailure(body: unknown): ResponseFailure | undefined {
 /** The machine code of a failed provider response body ({@link responseFailure}), for callers that need only it. */
 export function responseErrorCode(body: unknown): string | undefined {
 	return responseFailure(body)?.code;
+}
+
+/**
+ * A failed provider response body's one-line reason and code, for the error a client builds from it: the reason is
+ * the error's `message`, or the error itself when it is a string, else the whole text; the code is the shared
+ * reader's ({@link responseErrorCode}, so OpenAI's refusal is `cyber_policy` whenever its code or its sentence says
+ * so), else a numeric `error.code`, else the error's `type`.
+ */
+export function responseErrorDetail(text: string): { detail: string; code: string | undefined } {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(text);
+	} catch {
+		return { detail: text, code: undefined };
+	}
+	const error = isRecord(parsed) ? parsed.error : undefined;
+	const envelope = isRecord(error) ? error : undefined;
+	const detail = typeof error === "string" ? error : typeof envelope?.message === "string" ? envelope.message : text;
+	const code =
+		responseErrorCode(parsed) ??
+		(typeof envelope?.code === "number" ? String(envelope.code) : undefined) ??
+		(typeof envelope?.type === "string" ? envelope.type : undefined);
+	return { detail, code };
 }

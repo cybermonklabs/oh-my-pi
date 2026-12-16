@@ -919,5 +919,66 @@ describe("AgentSession after a cyber_policy refusal", () => {
 			expect(scopes).toHaveLength(2);
 			expect(scopes[1]).not.toBe(scopes[0]);
 		});
+
+		// Everything a turn runs is that turn's operation, a hook added with `addBeforeModelCallHook` included (it runs
+		// before each model call: an extension's handler, the session's own preparation). The late refusal arms the
+		// first turn's object; the third turn's hook runs in its own object and its OpenAI call goes out.
+		it("a before-model-call hook of a later turn of the same prompt is not blocked by the late refusal", async () => {
+			const { openai, start, settle } = lateRefusalTools();
+			const hookModel = createMockModel({
+				provider: "openai",
+				id: "gpt-5.4-mini",
+				handler: { content: ["hook answer"] },
+			});
+			const { live } = startSession({
+				primary: openai,
+				chains: {},
+				tools: [start, settle],
+				answer: (_model, attempt) =>
+					attempt === 1 ? callTool("start") : attempt === 2 ? callTool("settle") : { content: ["done"] },
+			});
+			const hookScopes: Array<RefusalScope | undefined> = [];
+			live.agent.addBeforeModelCallHook(async () => {
+				hookScopes.push(activeRefusalScope());
+				await streamSimple(hookModel, { messages: [{ role: "user", content: "hook question", timestamp: 0 }] })
+					.result()
+					.catch(() => undefined);
+			});
+
+			await live.prompt("Start, then settle");
+			await live.waitForIdle();
+
+			expect(hookScopes).toHaveLength(3);
+			expect(new Set(hookScopes).size).toBe(3);
+			expect(hookScopes[0]?.openAiFamilyRefused).toBe(true);
+			expect(hookScopes[2]?.openAiFamilyRefused).toBe(false);
+			expect(hookModel.calls).toHaveLength(3);
+			expect(lastAssistant(live).stopReason).toBe("stop");
+		});
+
+		// An event a turn emits is delivered in that turn's object: an extension's `tool_result` or `turn_end`
+		// handler that calls a model is part of the turn too.
+		it("an event subscriber of a later turn of the same prompt runs in that turn's object", async () => {
+			const { openai, start, settle } = lateRefusalTools();
+			const { live } = startSession({
+				primary: openai,
+				chains: {},
+				tools: [start, settle],
+				answer: (_model, attempt) =>
+					attempt === 1 ? callTool("start") : attempt === 2 ? callTool("settle") : { content: ["done"] },
+			});
+			const toolEndScopes: Array<RefusalScope | undefined> = [];
+			live.agent.subscribe(event => {
+				if (event.type === "tool_execution_end") toolEndScopes.push(activeRefusalScope());
+			});
+
+			await live.prompt("Start, then settle");
+			await live.waitForIdle();
+
+			// One event per tool, each delivered in its own turn's object; the late refusal armed only the first.
+			expect(toolEndScopes).toHaveLength(2);
+			expect(toolEndScopes[1]).not.toBe(toolEndScopes[0]);
+			expect(toolEndScopes[1]?.openAiFamilyRefused).toBe(false);
+		});
 	});
 });
