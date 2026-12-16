@@ -385,57 +385,116 @@ fn parked_waiters_report_each_external_its_own_exit() {
 /// For test `name` (its path below this module): its OOM adjustment in a
 /// process of its own ([`alone`]), lowered there below 1000
 /// ([`lowered_score`]); `None` in the process that ran it there, which
-/// returns, and where the value stays at 1000, where the test skips. A test
-/// that a tool process of this build runs (a bash tool command) starts at
-/// 1000 already, so a child reading 1000 would not show that its own spawn
-/// set it; the value of the test runner itself never changes.
+/// returns, and where the value stays at 1000, where the test skips and
+/// says so. A test that a tool process of this build runs (a bash tool
+/// command) starts at 1000 already, so a child reading 1000 would not show
+/// that its own spawn set it; the value of the test runner itself never
+/// changes.
 #[cfg(target_os = "linux")]
 fn below_tool_score(name: &str) -> Option<String> {
 	if !alone(name) {
 		return None;
 	}
-	lowered_score(std::path::Path::new("/proc/self/oom_score_adj"))
+	match lowered_score(std::path::Path::new("/proc/self/oom_score_adj")) {
+		Ok(baseline) => Some(baseline),
+		Err(why) => {
+			eprintln!("skipping: {why}");
+			None
+		},
+	}
 }
 
 /// The OOM adjustment in `score`, lowered from 1000 to 999 where it was
-/// 1000, as read back; `None`, saying the test skips, where it stays at
-/// 1000 (the kernel refuses 999 below a minimum a privileged writer set):
-/// a test reading 1000 in a child could not tell then whether the child's
-/// spawn set it.
+/// 1000, as read back; `Err` with the reason to skip where it stays at
+/// 1000 (the kernel refuses 999 below a minimum a privileged writer set)
+/// or where the file cannot be read: a test reading 1000 in a child could
+/// not tell then whether the child's spawn set it. The caller that skips
+/// prints the reason, so the test of this rule
+/// ([`a_score_that_stays_at_1000_is_no_baseline`]), which checks it and
+/// passes, says no skip of its own.
 #[cfg(target_os = "linux")]
-fn lowered_score(score: &std::path::Path) -> Option<String> {
-	if std::fs::read_to_string(score).ok()?.trim() == "1000" {
+fn lowered_score(score: &std::path::Path) -> Result<String, String> {
+	let read = || {
+		std::fs::read_to_string(score)
+			.map_err(|e| format!("the OOM adjustment in {score:?} cannot be read: {e}"))
+	};
+	if read()?.trim() == "1000" {
 		let _ = std::fs::write(score, "999");
 	}
-	let baseline = std::fs::read_to_string(score).ok()?;
+	let baseline = read()?;
 	if baseline.trim() == "1000" {
-		eprintln!(
-			"skipping: the baseline OOM adjustment in {score:?} stays at 1000, so a child reading \
-			 1000 would not show that its spawn set it"
-		);
-		return None;
+		return Err(format!(
+			"the baseline OOM adjustment in {score:?} stays at 1000, so a child reading 1000 would \
+			 not show that its spawn set it"
+		));
 	}
-	Some(baseline)
+	Ok(baseline)
+}
+
+/// A file that reads what it was given and refuses every writer, root
+/// included: a memfd sealed against writes, opened again by its path below
+/// `/proc/self/fd`. It stands for a `/proc/<pid>/oom_score_adj` the kernel
+/// keeps at 1000 (a minimum a privileged writer set), which a file of mode
+/// 0444 does not: root writes that one.
+#[cfg(target_os = "linux")]
+struct SealedScore(std::fs::File);
+
+#[cfg(target_os = "linux")]
+impl SealedScore {
+	/// A sealed file holding `text`.
+	fn new(text: &[u8]) -> Self {
+		use std::{io::Write as _, os::fd::FromRawFd as _};
+
+		// SAFETY: a static C name; the call returns an owned fd or -1.
+		let fd = unsafe {
+			libc::memfd_create(c"oom_score_adj".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING)
+		};
+		assert!(fd >= 0, "memfd_create: {}", io::Error::last_os_error());
+		// SAFETY: the fd is fresh from memfd_create and nothing else owns it.
+		let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+		file.write_all(text).unwrap();
+		let seals = libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+		// SAFETY: F_ADD_SEALS takes an int argument and the fd is open.
+		let sealed = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) };
+		assert_eq!(sealed, 0, "F_ADD_SEALS: {}", io::Error::last_os_error());
+		Self(file)
+	}
+
+	/// The path that opens the file again: its read gives the text, and
+	/// every write through it is refused.
+	fn path(&self) -> std::path::PathBuf {
+		std::path::PathBuf::from(format!("/proc/self/fd/{}", self.0.as_raw_fd()))
+	}
 }
 
 /// Failure mode: an OOM adjustment that cannot be lowered from 1000 passes
 /// as a baseline, and the score tests then pass where a child only inherits
-/// the 1000 its host has. A read-only file stands for the refused write.
+/// the 1000 its host has. A sealed file stands for the refused write, so
+/// the rule is checked as every user, root included.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_score_that_stays_at_1000_is_no_baseline() {
-	use std::os::unix::fs::PermissionsExt;
+	let score = SealedScore::new(b"1000\n");
+	let why = lowered_score(&score.path()).expect_err("a baseline of 1000 was taken");
+	assert!(why.contains("stays at 1000"), "the reason names another fault: {why}");
+	assert_eq!(
+		std::fs::read_to_string(score.path()).unwrap(),
+		"1000\n",
+		"the seal let the write through, so the file stands for no refusal"
+	);
+}
 
-	// SAFETY: no arguments.
-	if unsafe { libc::geteuid() } == 0 {
-		eprintln!("skipping: root writes a read-only file");
-		return;
-	}
+/// Failure mode: [`lowered_score`] takes no baseline where the value can be
+/// lowered, so every test that needs one skips on a host that could run it.
+/// The control of [`a_score_that_stays_at_1000_is_no_baseline`]: a refusal
+/// is read as one only while a lowering is read as a baseline.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_score_that_can_be_lowered_is_the_baseline() {
 	let dir = tempfile::tempdir().unwrap();
 	let score = dir.path().join("oom_score_adj");
 	std::fs::write(&score, "1000\n").unwrap();
-	std::fs::set_permissions(&score, std::fs::Permissions::from_mode(0o444)).unwrap();
-	assert_eq!(lowered_score(&score), None, "a baseline of 1000 was taken");
+	assert_eq!(lowered_score(&score).unwrap().trim(), "999");
 }
 
 /// Test `name`'s check that a spawn (with `redirs`) gives the program and
