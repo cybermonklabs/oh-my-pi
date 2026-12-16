@@ -774,8 +774,9 @@ mod tests {
 	/// its parent reaps it while another process of the session runs on, so
 	/// its pid still names the session and its group, but no process; then
 	/// the signals go out. The leader is passed over as exited, and the
-	/// member is still killed. `pidfd_open` of that pid fails with `EINVAL`
-	/// before Linux 6.16 and with `ESRCH` from 6.16 on.
+	/// member is still killed. The leader goes first, so a sweep that stopped
+	/// at it would leave the member unsignalled. `pidfd_open` of that pid
+	/// fails with `EINVAL` before Linux 6.16 and with `ESRCH` from 6.16 on.
 	#[cfg(target_os = "linux")]
 	#[test]
 	fn a_session_kill_passes_over_a_leader_reaped_after_the_scan() {
@@ -805,12 +806,15 @@ mod tests {
 			.read_line(&mut line)
 			.unwrap();
 		let member = Stray(info(line.trim().parse().unwrap()).expect("the member runs"));
-		let scanned = session_members(sid).unwrap();
-		let mut read: Vec<i32> = scanned.iter().map(|p| p.pid).collect();
-		read.sort_unstable();
-		let mut both = [sid, member.0.pid];
-		both.sort_unstable();
-		assert_eq!(read, both, "the scan reads the leader and the member: {scanned:?}");
+		let mut scanned = session_members(sid).unwrap();
+		// The leader first, whatever order the scan read them in.
+		scanned.sort_by_key(|p| p.pid != sid);
+		let read: Vec<i32> = scanned.iter().map(|p| p.pid).collect();
+		assert_eq!(
+			read,
+			[sid, member.0.pid],
+			"the scan reads the leader and the member: {scanned:?}"
+		);
 		leader.kill().unwrap();
 		leader.wait().unwrap();
 		assert!(info(sid).is_none(), "the leader is reaped");
