@@ -354,9 +354,11 @@ fn a_local_stays_declared_but_unset() {
 /// A trap's `BASH_TRAPSIG` is bash's variable set for the trap, its old
 /// value put back after it (trap.c): `unset` in the trap leaves it unset
 /// until the trap ends, in a nested trap too, and the value from before
-/// comes back. bash 5.2.21 has no `BASH_TRAPSIG`.
+/// comes back: the signal's number on this platform (`USR2` is 12 on Linux,
+/// 31 on macOS). bash 5.2.21 has no `BASH_TRAPSIG`.
 #[test]
 fn bash_trapsig_stays_unset_until_the_trap_ends() {
+	let nested = format!("in[]\nout[{}]\n", libc::SIGUSR2);
 	assert_rows(&[
 		(
 			"a global",
@@ -369,7 +371,7 @@ fn bash_trapsig_stays_unset_until_the_trap_ends() {
 			"nested",
 			"trap 'unset BASH_TRAPSIG; echo \"in[$BASH_TRAPSIG]\"' USR1; trap 'kill -USR1 $$; echo \
 			 \"out[$BASH_TRAPSIG]\"' USR2; kill -USR2 $$",
-			"in[]\nout[12]\n",
+			&nested,
 			0,
 		),
 	]);
