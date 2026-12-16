@@ -73,7 +73,7 @@ import {
 	normalizeSingularityApiBaseUrl,
 } from "../wire/singularityapi";
 import { isXiaomiTokenPlanKey } from "../wire/xiaomi-token-plan";
-import { mapOpenRouterThinking, withEndpointDescription } from "./advertised-reasoning";
+import { DESCRIBED_ENDPOINT_ROWS, mapOpenRouterThinking, withEndpointDescription } from "./advertised-reasoning";
 import { advertisedOutputKind } from "./advertised-task";
 import { createBundledReferenceMap, createReferenceResolver, toModelSpec } from "./bundled-references";
 import { getDefaultModelDiscoveryBaseUrl, resolveModelCacheProviderId } from "./cache-provider-id";
@@ -866,13 +866,20 @@ function createOpenAICompatibleModelManagerOptions<TApi extends Api>(
 		const task = advertisedTask(entry);
 		if (!task) return withEndpointDescription(entry, row);
 		const { thinking: _thinking, ...untasked } = row;
-		const tasked = { ...untasked, ...task, reasoning: false, supportsTools: false } as ModelSpec<TApi>;
-		return withEndpointDescription(entry, tasked);
+		const tasked = withEndpointDescription(entry, {
+			...untasked,
+			...task,
+			reasoning: false,
+			supportsTools: false,
+		} as ModelSpec<TApi>);
+		// A row that names a task does not reason, whatever the catalog says of its id.
+		return { ...tasked, endpointDescription: { ...tasked.endpointDescription, reasoning: false } };
 	};
 	return {
 		providerId: options.providerId,
 		...(options.cacheProviderId && { cacheProviderId: options.cacheProviderId }),
 		...(options.dynamicModelsAuthoritative && { dynamicModelsAuthoritative: true }),
+		...(redirected && DESCRIBED_ENDPOINT_ROWS),
 		...(options.dropCachedModelIdsOnStaticMismatch && {
 			dropCachedModelIdsOnStaticMismatch: options.dropCachedModelIdsOnStaticMismatch,
 		}),
@@ -7054,6 +7061,7 @@ export function anthropicModelManagerOptions(
 	const discoveryBaseUrl = toAnthropicDiscoveryBaseUrl(baseUrl);
 	return {
 		providerId: "anthropic",
+		...(config?.redirected && DESCRIBED_ENDPOINT_ROWS),
 		modelsDev: {
 			fetch: () => fetchRevalidatedWellKnownModelsWithTimeout(config?.fetch),
 			map: payload => mapAnthropicModelsDev(payload, baseUrl),

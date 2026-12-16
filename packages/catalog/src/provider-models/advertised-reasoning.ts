@@ -1,5 +1,6 @@
 import { resolveModelPolicy } from "../compat/resolve";
 import { Effort, THINKING_EFFORTS } from "../effort";
+import type { ModelManagerOptions } from "../model-manager";
 import type { Api, EndpointDescription, ModelSpec, OpenAICompat, ThinkingConfig } from "../types";
 import { isRecord, toInputCapabilities, toPositiveNumber } from "../utils";
 
@@ -343,3 +344,16 @@ export function withEndpointDescription<TApi extends Api>(
 	const keepsWireMode = spec.api === "anthropic-messages" || spec.api === "google-generative-ai";
 	return withAdvertisedEfforts(limited as ModelSpec<Api>, advertised, keepsWireMode) as ModelSpec<TApi>;
 }
+
+/**
+ * Merge authority for a model manager whose rows at a redirected endpoint all
+ * pass through {@link withEndpointDescription}: what a row's endpoint stated
+ * replaces the catalog's, and a field it omitted keeps the catalog's. A manager
+ * that does not record its rows' descriptions keeps the authoritative merge:
+ * its rows replace the catalog's input and reasoning outright, also where the
+ * endpoint omitted them.
+ */
+export const DESCRIBED_ENDPOINT_ROWS = {
+	dynamicInputAuthoritative: "described",
+	dynamicReasoningAuthoritative: "described",
+} as const satisfies Pick<ModelManagerOptions<Api>, "dynamicInputAuthoritative" | "dynamicReasoningAuthoritative">;

@@ -3270,8 +3270,10 @@ export class ModelRegistry {
 				const withModelsDev = modelsDev ? { ...managerOptions, modelsDev } : managerOptions;
 				// A redirected endpoint's model list is the roster: a successful fetch
 				// prunes the bundled slice to what it listed, of every kind, in its own
-				// namespace, and its description of a listed model (input, reasoning)
-				// replaces the catalog's instead of merging into it.
+				// namespace, and what it says about a listed model replaces the catalog's.
+				// A manager that records each row's description (`"described"`) keeps the
+				// catalog's value for a field the endpoint omits, the shared catalog's
+				// included; any other manager's rows replace the catalog's outright.
 				if (!redirected) {
 					options.push(withModelsDev);
 					continue;
@@ -3282,8 +3284,9 @@ export class ModelRegistry {
 					cacheProviderId: this.#endpointRosterCacheProviderId(descriptor.providerId, namespace, endpointHeaders),
 					dynamicModelsAuthoritative:
 						withModelsDev.dynamicModelsAuthoritative || withModelsDev.fetchDynamicModels !== undefined,
-					dynamicInputAuthoritative: true,
-					dynamicReasoningAuthoritative: true,
+					dynamicInputAuthoritative: withModelsDev.dynamicInputAuthoritative === "described" ? "described" : true,
+					dynamicReasoningAuthoritative:
+						withModelsDev.dynamicReasoningAuthoritative === "described" ? "described" : true,
 					retainedRowsAuthoritative: true,
 					dynamicKindsAuthoritative: true,
 					cacheTtlMs: ENDPOINT_ROSTER_CACHE_TTL_MS,

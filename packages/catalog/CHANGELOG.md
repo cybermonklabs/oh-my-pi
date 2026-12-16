@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `ModelManagerOptions.dynamicInputAuthoritative` and `dynamicReasoningAuthoritative` accept `"described"`: a dynamic row's input and a lack of reasoning replace the fallback only where the row's `endpointDescription` states them, and otherwise merge additively. `DESCRIBED_ENDPOINT_ROWS` sets both, for a manager whose redirected rows all record their description
+
 ## [18.18.6] - 2026-11-09
 
 ### Fixed
