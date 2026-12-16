@@ -249,12 +249,15 @@ def proc_table():
     for e in entries:
         if e.isdigit():
             try:
-                with open(f"/proc/{e}/stat") as f:
+                # Bytes: a process's name (comm) is any bytes, a space, a ")" or no UTF-8 among
+                # them (pi-builtins' proc_snapshot tests start `p\377q`). The fields after it
+                # start after its last ")".
+                with open(f"/proc/{e}/stat", "rb") as f:
                     s = f.read()
             except OSError:
                 continue
-            rest = s[s.rfind(")") + 2:].split()
-            table[int(e)] = (int(rest[1]), int(rest[2]), rest[0])
+            rest = s[s.rfind(b")") + 2:].split()
+            table[int(e)] = (int(rest[1]), int(rest[2]), rest[0].decode("ascii", "replace"))
     return table
 
 

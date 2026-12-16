@@ -29,6 +29,250 @@ if "--config" in argv:
 runner = os.path.abspath(argv[0]) if argv else os.path.join(here, "..", "libtest-bound.py")
 fake = os.path.join(here, "fake-libtest.py")
 JSON = ["-Z", "unstable-options", "--format", "json"]
+ODD = b"p) q\xff"  # fake-libtest.py's process name: a space, a ")" and a byte that is no UTF-8
+
+# The runner with hooks a case sets in the environment, so that a case observes a point of the
+# runner's run, not a guess about it:
+#   HOOK_WATCH_PIDS, HOOK_WATCH_FILE: at the entry of the runner's first stop() (not the guard's),
+#     the file gets "alive <pid> <comm in hex>" when the process the fake noted in its pids file as
+#     "odd <pid> <comm in hex>" lives (no zombie) with that comm, else "not-alive <pid> <comm in hex
+#     or -> <state, or -, or the reading that failed>". While that stop() runs, the hook records
+#     each os.kill() and os.killpg() it calls, and whether the call succeeded; just before each
+#     call aimed at that process (its pid or its group, as read at the entry) it reads the
+#     process's state, and only its state: the name is read once, at the entry. Once stop()
+#     returns, the hook waits up to 5 s for that process to be gone
+#     (none, or a zombie) and for how it ended: its exit status as the fake, its parent, read it
+#     ("odd-status <pid> <status>" in the pids file), or as the hook's own waitid() read it once
+#     the process became the runner's child (on Linux the hook makes the runner a subreaper at the
+#     entry, so the process becomes its child when the fake ends first). A call counts only if it
+#     succeeded and the process was alive, no zombie, just before it: the kernel reports success
+#     for a signal to a zombie, so a matching signal alone does not show who sent it. The file then
+#     gets "not-killed <pid> <each call> dead-before-first-call:<state>" when the process was a
+#     zombie or gone before the first call aimed at it (someone else ended it); "unjudged <pid>
+#     could not read the child's status: subreaper refused" on Linux where prctl failed and no
+#     status was read; "killed <pid>" when the process died of a signal that a call which counts
+#     sent. Where no status could be read and the system has no subreaper (macOS: the fake ended
+#     first, or its Python has no os.waitid), it gets "killed-unread <pid>" if a call that counts
+#     sent SIGKILL, the signal the runner sends: another signal (SIGIO, which macOS ignores) plus
+#     an outside kill would read as the runner's otherwise.
+#     Else it gets "not-killed <pid> <each call> ended:<signal:N, exit:N or unread>": a call that
+#     failed (ESRCH, the process already reaped), a signal that does not kill, or a process that
+#     ended for any other reason (an outside signal) reads "not-killed". Each call reads
+#     "pid:<pid>" or "group:<group>", then ":<signal>:<ok or errno>:<state just before, or ->".
+#     Then "gone <pid>" when that process is gone within the 5 s, else "running <pid> <state, or
+#     the reading that failed>".
+#     hooked-runner.py RUNNER RUNNER-ARGUMENTS...
+HOOKED_RUNNER = """\
+import errno, importlib.util, os, signal, subprocess, sys, threading, time
+spec = importlib.util.spec_from_file_location("libtest_bound", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+env, me = os.environ, os.getpid()
+# The real calls: the hook wraps os.kill and os.killpg while the runner's stop() runs, and its own
+# readings (process()) go around the wrapper.
+real_kill, real_killpg = os.kill, os.killpg
+
+
+def process(pid, name=True):
+    # (its state, its comm in hex) as /proc, or ps where there is no /proc (macOS), shows pid; None
+    # where no process has it. The comm is read as fake-libtest.py's comm_of() reads it, and only
+    # with name: else it reads "-", so a failed name reading cannot fail a state reading. A zombie
+    # reads ("Z", "-"): its name is not read. A ps that hangs past 30 s, exits nonzero or prints no
+    # state is a reading that failed, ("ps-timed-out" or "ps-failed", "-"), never absence: no
+    # process has pid only where ps prints no state and kill(pid, 0) then finds no pid either.
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            stat = f.read()
+        comm = b""
+        if name:
+            with open(f"/proc/{pid}/comm", "rb") as f:
+                comm = f.read().rstrip(b"\\n")
+        return stat[stat.rfind(b")") + 2:][:1].decode("ascii", "replace"), comm.hex() if name else "-"
+    except FileNotFoundError:
+        if os.path.isdir("/proc"):
+            return None
+    except OSError:
+        return None
+
+    def ps(field):
+        # Its output, or None where ps exited nonzero or printed nothing.
+        p = subprocess.run(["ps", "-o", f"{field}=", "-p", str(pid)], stdin=subprocess.DEVNULL,
+                           capture_output=True, timeout=30)
+        out = p.stdout.strip(b" \\n")
+        return out if p.returncode == 0 and out else None
+
+    try:
+        state = ps("stat")
+        if state is None:
+            try:
+                real_kill(pid, 0)
+            except ProcessLookupError:
+                return None
+            except OSError:
+                pass
+            return "ps-failed", "-"
+        if state[:1] == b"Z":
+            return "Z", "-"
+        comm = ps("ucomm") if name else b""
+    except subprocess.TimeoutExpired:
+        return "ps-timed-out", "-"
+    except (OSError, subprocess.SubprocessError):
+        return "ps-failed", "-"
+    if comm is None:
+        return "ps-failed", "-"
+    return state[:1].decode("ascii", "replace"), comm.hex() if name else "-"
+
+
+def noted(path):
+    try:
+        for line in open(path):
+            f = line.split()
+            if len(f) == 3 and f[0] == "odd" and f[1].isdigit():
+                return int(f[1]), f[2]
+    except OSError:
+        pass
+    return None, None
+
+
+def subreaper():
+    # Linux only: the runner becomes the parent of each orphan below it (PR_SET_CHILD_SUBREAPER), so
+    # the hook's waitid() reads how the process ended when the fake, its parent, ends first. False
+    # where prctl fails.
+    try:
+        import ctypes
+        return ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) == 0
+    except (OSError, AttributeError):
+        return False
+
+
+def reap(pid, out, done):
+    # Once pid is this process's child (it was reparented here) and has ended, reaps it and appends
+    # ("signal", N) or ("exit", N) to out.
+    while not done.is_set():
+        try:
+            r = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG)
+        except ChildProcessError:
+            r = None
+        except OSError:
+            return
+        if r is not None:
+            out.append(("signal" if r.si_code in (os.CLD_KILLED, os.CLD_DUMPED) else "exit", r.si_status))
+            return
+        time.sleep(0.005)
+
+
+def ended(pid, reaped):
+    # How pid ended, ("signal", N) or ("exit", N): as the hook's waitid() read it, or as the fake (its
+    # parent) noted it, "odd-status <pid> <status as Popen gives it, -N for signal N>"; None unread.
+    if reaped:
+        return reaped[0]
+    try:
+        for line in open(env["HOOK_WATCH_PIDS"]):
+            f = line.split()
+            if len(f) == 3 and f[0] == "odd-status" and f[1] == str(pid):
+                code = int(f[2])
+                return ("signal", -code) if code < 0 else ("exit", code)
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+if env.get("HOOK_WATCH_FILE"):
+    real_stop, first_stop = mod.stop, [1]
+
+    def stop(*args, **kwargs):
+        if not first_stop or os.getpid() != me:
+            return real_stop(*args, **kwargs)
+        first_stop.clear()
+        pid, comm = noted(env["HOOK_WATCH_PIDS"])
+        seen = process(pid) if pid else None
+        try:
+            group = os.getpgid(pid) if pid else None
+        except OSError:
+            group = None
+        reaped, done = [], threading.Event()
+        # Linux has a subreaper; a refused one leaves the status unread when the fake ends first.
+        linux = sys.platform.startswith("linux")
+        reaping = bool(pid) and linux and subreaper()
+        if reaping:
+            threading.Thread(target=reap, args=(pid, reaped, done), daemon=True).start()
+        with open(env["HOOK_WATCH_FILE"], "a") as f:
+            if seen is not None and seen[0] not in ("", "Z", "X") and seen[1] == comm:
+                f.write(f"alive {pid} {comm}\\n")
+            else:
+                f.write(f"not-alive {pid} {seen[1] if seen else '-'} {seen[0] if seen else '-'}\\n")
+        # Each signal the runner's stop() sends, as (pid, None, signal, error, before) or (None,
+        # group, signal, error, before), error None where the call succeeded: os.kill() with a pid
+        # below -1 signals that group. Before is the process's state read just before a call aimed
+        # at it (its pid or its group): a state letter, "none" (no process has the pid), or the
+        # reading that failed; None for a call aimed elsewhere, which is not read.
+        sent = []
+
+        def aimed(p, g):
+            return bool(pid) and (p == pid or (group is not None and g == group))
+
+        def call(real, target, sig, *a):
+            before = None
+            if aimed(*target):
+                now = process(pid, name=False)
+                before = now[0] if now else "none"
+            try:
+                r = real(*a)
+            except OSError as e:
+                sent.append((*target, sig, errno.errorcode.get(e.errno, str(e.errno)), before))
+                raise
+            sent.append((*target, sig, None, before))
+            return r
+
+        def kill(p, sig):
+            return call(real_kill, (p, None) if p > 0 else (None, -p), sig, p, sig)
+
+        def killpg(g, sig):
+            return call(real_killpg, (None, g), sig, g, sig)
+
+        try:
+            os.kill, os.killpg = kill, killpg
+            return real_stop(*args, **kwargs)
+        finally:
+            os.kill, os.killpg = real_kill, real_killpg
+            # The calls aimed at that pid or its group. A call counts only if it succeeded and the
+            # process was alive, no zombie, just before it: the kernel reports success for a signal
+            # sent to a zombie, whoever killed it. The signals of the calls that count.
+            aims = [c for c in sent if aimed(c[0], c[1])]
+            sigs = {sig for p, g, sig, err, before in aims
+                    if err is None and before is not None and len(before) == 1 and before not in "ZX"}
+            end, gone_at, seen, death = time.monotonic() + 5, None, None, None
+            while pid:
+                seen, death = process(pid, name=False), ended(pid, reaped)
+                if seen is None or seen[0] in ("Z", "X"):
+                    gone_at = gone_at or time.monotonic()
+                    # Without a subreaper the fake notes the status before it ends or never.
+                    if death or (not reaping and time.monotonic() > gone_at + 0.5):
+                        break
+                if time.monotonic() > end:
+                    break
+                time.sleep(0.02)
+            done.set()
+            calls = ",".join((f"pid:{p}" if p else f"group:{g}") + f":{sig}:{err or 'ok'}:{before or '-'}"
+                             for p, g, sig, err, before in sent) or "none"
+            with open(env["HOOK_WATCH_FILE"], "a") as f:
+                if aims and aims[0][4] in ("Z", "X", "none"):
+                    # Dead before the runner's first call aimed at it: someone else ended it.
+                    f.write(f"not-killed {pid} {calls} dead-before-first-call:{aims[0][4]}\\n")
+                elif death is None and pid and linux and not reaping:
+                    f.write(f"unjudged {pid} could not read the child's status: subreaper refused\\n")
+                elif death and death[0] == "signal" and death[1] in sigs:
+                    f.write(f"killed {pid}\\n")
+                elif death is None and not reaping and signal.SIGKILL in sigs:
+                    f.write(f"killed-unread {pid}\\n")
+                else:
+                    f.write(f"not-killed {pid} {calls} ended:{':'.join(map(str, death)) if death else 'unread'}\\n")
+                f.write(f"gone {pid}\\n" if pid and (seen is None or seen[0] in ("Z", "X"))
+                        else f"running {pid} {seen[0] if seen else '-'}\\n")
+
+    mod.stop = stop
+sys.exit(mod.main(sys.argv[2:]))
+"""
 
 
 def config(default, slow4):
@@ -78,11 +322,14 @@ def env_for(spec, log, env_extra=None):
     return dict(env, FAKE_SPEC=spec, FAKE_LOG=log, **(env_extra or {}))
 
 
-def run(td, tests, args, cfg="nextest.toml", runner_on=True, extra=None, timeout=40, env_extra=None, stdin_closed=False):
+def run(td, tests, args, cfg="nextest.toml", runner_on=True, extra=None, timeout=40, env_extra=None, stdin_closed=False,
+        wrap=None):
+    """The fake under the runner (or under WRAP, the runner's place taken by a command that runs it)."""
     spec, log = write_spec(td, tests, extra)
     cmd = [fake, *args]
     if runner_on:
-        cmd = [sys.executable, runner, "--nextest-config", os.path.join(td, cfg), "--package", "pkg", "--", *cmd]
+        cmd = [sys.executable, *(wrap or [runner]), "--nextest-config", os.path.join(td, cfg), "--package", "pkg",
+               "--", *cmd]
     t0 = time.monotonic()
     try:
         p = subprocess.run(cmd, env=env_for(spec, log, env_extra), capture_output=True, timeout=timeout,
@@ -120,8 +367,24 @@ def pid_of(path, what):
     return None
 
 
+def odd_of(path):
+    """(pid, comm in hex or "-") of the process the fake named ODD, from the "odd" line of its pids
+    file, written once that process lived; None if there is none."""
+    try:
+        for line in open(path):
+            f = line.split()
+            if len(f) == 3 and f[0] == "odd" and f[1].isdigit():
+                return int(f[1]), f[2]
+    except OSError:
+        pass
+    return None
+
+
 def gone(pid):
-    """Whether pid names no live process: none, or a zombie its new parent has not reaped yet."""
+    """Whether pid names no live process: none, or a zombie its new parent has not reaped yet, as
+    /proc shows it, or ps where there is no /proc (macOS). A reading that fails is not gone: as in
+    the hook's process(), a ps that exits nonzero or prints no state is a failed reading, whatever
+    it printed, and is gone only where kill(pid, 0) then finds no pid either."""
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -129,12 +392,29 @@ def gone(pid):
     except PermissionError:
         return False
     try:
-        with open(f"/proc/{pid}/stat") as f:
-            return f.read().rsplit(")", 1)[1].split()[0] == "Z"
+        # Bytes: a process's name (comm) is any bytes, a ")" or no UTF-8 among them.
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            return f.read().rsplit(b")", 1)[1].split()[0] == b"Z"
     except FileNotFoundError:
-        return os.path.isdir("/proc")
+        if os.path.isdir("/proc"):
+            return True
     except OSError:
         return False
+    try:
+        p = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    state = p.stdout.strip()
+    if p.returncode == 0 and state:
+        return state[:1] == "Z"
+    try:
+        os.kill(pid, 0)  # ps failed: gone only if the pid is gone now too
+    except ProcessLookupError:
+        return True
+    except OSError:
+        pass
+    return False
 
 
 def wait_gone(pids, secs=3.0):
@@ -195,6 +475,9 @@ def main():
             with open(os.path.join(td, name), "w") as f:
                 f.write(config(d, s4))
         base = {f"m::t{i}": "pass" for i in range(8)}
+        hooked = [os.path.join(td, "hooked-runner.py"), runner]
+        with open(hooked[0], "w") as f:
+            f.write(HOOKED_RUNNER)
 
         # No stall: the binary's own run, byte for byte but its timings (one thread: a fixed order).
         t = {**base, "m::bad": "fail"}
@@ -387,6 +670,63 @@ def main():
         stopped = all(pids.values()) and wait_gone(list(pids.values()))
         left = clean_up(list(pids.values()))
         case("descendants-stopped", code == 101 and stopped, f"exit {code}, pids {pids}, left running {left}")
+
+        # A process named with a space, a ")" and a byte that is no UTF-8 (pi-builtins'
+        # proc_snapshot tests start `p\377q`), in the binary's process group, as /proc/PID/stat
+        # holds it: the runner reads the process table at the bound all the same, fails the hung
+        # test by name, saying its silence bound (2 s in nextest.toml) fired, and stops that process
+        # with the binary. No clock of the whole call is asserted (a loaded machine is slow to start
+        # and list); run()'s timeout stops a runner that never ends. "Stopped" checks something only
+        # if the process lived until the stop, and the runner stopped it: the hooked runner reads,
+        # as stop() begins, that the process the fake noted lives with the comm the fake noted;
+        # records each signal the runner's stop() sent to that pid or its process group, whether
+        # the call succeeded and the process's state just before it; and, once stop() returns,
+        # reads that it is gone and that it died of a signal such a call sent, by its exit status
+        # (HOOK_WATCH_FILE). A call counts only where the process was alive, no zombie, just before
+        # it, and a process already dead before the first call aimed at it fails the case: someone
+        # else ended it. A stop that sent it no signal, or only calls that failed or a signal it did
+        # not die of, fails the case, whatever else ended it. Only where no subreaper reads the
+        # status (not Linux) and the fake did not note it (it ended first, or its Python, macOS's
+        # before 3.13, has no os.waitid) is a call that counts, with SIGKILL, the signal the runner
+        # sends, the evidence; the case then says the status was unread. An outside SIGKILL sent
+        # from a few milliseconds before the hook's reading of the state until the runner's own
+        # call reads as the runner's kill (the commit body says why that stays).
+        # On Linux, where prctl refuses the subreaper and no status was read, the
+        # case fails and says so, without judging the stop. Its name must be ODD where /proc is
+        # read, else (macOS's ps) that of the link or of sleep.
+        pf, wf = os.path.join(td, "pids-odd"), os.path.join(td, "watch-odd")
+        code, out, err, secs, _ = run(td, {**base, "m::odd": "namehang"}, [*JSON, "--test-threads", "1"],
+                                      extra={"pids_file": pf}, wrap=hooked,
+                                      env_extra={"HOOK_WATCH_PIDS": pf, "HOOK_WATCH_FILE": wf})
+        evs = events(out)
+        res, (add_up, _) = results(evs), adds_up(evs)
+        named = [e.get("stdout", "") for e in evs if e.get("name") == "m::odd" and e.get("event") == "failed"]
+        why = named[0] if named else ""
+        bound_fired = (why.startswith("libtest-bound:") and "had reported no test for" in why
+                       and "(this one's is 2 s," in why)
+        odd, binary = odd_of(pf), pid_of(pf, "binary")
+        named_odd = bool(odd) and (odd[1] == ODD.hex() if os.path.isdir("/proc")
+                                   else odd[1] in (ODD.hex(), b"p) q".hex(), b"sleep".hex()))
+        try:
+            watched = open(wf).read().splitlines()
+        except OSError:
+            watched = []
+        killed = ("killed",) if sys.platform.startswith("linux") else ("killed", "killed-unread")
+        at_stop = bool(odd) and any(watched == [f"alive {odd[0]} {odd[1]}", f"{k} {odd[0]}", f"gone {odd[0]}"]
+                                    for k in killed)
+        stopped = bool(odd and binary) and wait_gone([binary, odd[0]])
+        left = clean_up([binary, odd[0] if odd else None])
+        unjudged = next((w.split(" ", 2)[2] for w in watched if w.startswith("unjudged ")), None)
+        unread = (("the macOS limit: no subreaper, and the fake's Python has no os.waitid (macOS before Python 3.13), "
+                   "so no status is read at all" if odd and has_line(pf, f"odd-status-unread {odd[0]} no-os.waitid")
+                   else "the macOS limit: no subreaper, and the fake ended before it noted the status")
+                  if any(w.startswith("killed-unread ") for w in watched) else None)
+        note = (f"not judged: {unjudged}; " if unjudged else "") + (f"status unread ({unread}); " if unread else "")
+        case("odd-process-name", code == 101 and res.get("m::odd") == ["failed"] and bound_fired and add_up
+             and named_odd and at_stop and stopped,
+             f"{note}exit {code}, m::odd {res.get('m::odd')}, silence bound fired {bound_fired}, counts add up "
+             f"{add_up}, comm {odd[1] if odd else None}, at the stop {watched}, stopped {stopped}, left running "
+             f"{left}, {secs:.1f} s, stderr {err.strip()[-100:]!r}")
 
         # SIGKILL to the caller's process group (`timeout -k`, Bazel after SIGTERM's grace) reaches
         # the runner but no process in the binary's group: the guard stops the binary and its

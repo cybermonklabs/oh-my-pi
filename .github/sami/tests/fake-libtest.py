@@ -7,22 +7,34 @@ FAKE_SPEC names a JSON file: {"tests": {name: behaviour}, "segv_after": n?, "pla
 "orphan" (passes, leaving a child that holds stdout open for 30 s), "split" (passes; a child's bytes
 cut its result event in two on stdout, as a child writing to the same pipe can), "spawnhang"
 (starts a `sleep 300` in a session of its own and, through a shell that exits at once, a
-`sleep 300` left in the binary's process group, then never ends). It reads the options libtest
-reads (--list --format terse, --exact, --skip, --ignored, --include-ignored, --test-threads N,
--Z unstable-options, --format json, --logfile PATH, filters), writes the events libtest writes, one
-line per result to the logfile, and exits 0, or 101 when a test failed. With segv_after it dies
-of SIGSEGV when it would start test number n. Each run appends its arguments to FAKE_LOG. With
-pids_file, a run (not a --list) appends "binary <its pid>" to it, spawnhang "child <pid>" and
-"orphan <pid>" as it starts each, and a test that never ends "running <its name>" once libtest's
-started event for it is on stdout.
+`sleep 300` left in the binary's process group, then never ends), "namehang" (starts a
+`sleep 300` in the binary's process group whose name, the kernel's comm, is ODD, then never ends).
+It reads the options libtest reads (--list --format terse, --exact, --skip, --ignored,
+--include-ignored, --test-threads N, -Z unstable-options, --format json, --logfile PATH, filters),
+writes the events libtest writes, one line per result to the logfile, and exits 0, or 101 when a
+test failed. With segv_after it dies of SIGSEGV when it would start test number n. Each run appends
+its arguments to FAKE_LOG. With pids_file, a run (not a --list) appends "binary <its pid>" to it,
+spawnhang "child <pid>" and "orphan <pid>" as it starts each, namehang "odd <pid> <its comm in hex>"
+once its process lives (or "odd-ended <pid> <its exit status>" if it ended by then), before
+libtest's started event for the test (the runner's silence bound counts from that event), then
+"odd-status <pid> <its exit status, -N for signal N>" when that process ends while the fake lives
+(the fake, its parent, reaps it at once), or at once "odd-status-unread <pid> no-os.waitid" where
+its Python has no os.waitid (macOS before Python 3.13: no status is read at all), and a test that
+never ends "running <its name>" once libtest's started event for it is on stdout.
 """
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+
+# A process name as /proc/PID/stat holds it: a space, a ")" and a byte that is no UTF-8, as
+# pi-builtins' proc_snapshot tests name theirs (`p\377q`).
+ODD = b"p) q\xff"
 
 spec = json.load(open(os.environ["FAKE_SPEC"]))
 tests = spec["tests"]
@@ -91,6 +103,72 @@ def note(line):
             f.write(line + "\n")
 
 
+def comm_of(pid):
+    """pid's name (comm) as bytes, from /proc, or from ps where there is no /proc (macOS); None
+    where neither reads it."""
+    try:
+        with open(f"/proc/{pid}/comm", "rb") as f:
+            return f.read().rstrip(b"\n")
+    except OSError:
+        if os.path.isdir("/proc"):
+            return None
+    try:
+        out = subprocess.run(["ps", "-o", "ucomm=", "-p", str(pid)], stdin=subprocess.DEVNULL,
+                             capture_output=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.rstrip(b" \n") or None
+
+
+def odd_child():
+    """`sleep 300` in the binary's process group, named ODD: Linux names a process after the last
+    part of the path exec ran, here a link of that name (argv stays `sleep 300`). Where the file
+    system refuses that name (APFS takes only UTF-8), the link is `p) q`. Once exec has run and its
+    name reads as the link's or sleep's (or 2 s have passed), notes "odd <pid> <its comm in hex, or
+    ->" and returns the child if it lives, else notes "odd-ended <pid> <its exit status>". A thread
+    waits for the live child to end and notes "odd-status <pid> <its exit status>" before it reaps
+    it: the selftest's hook reads from it which signal ended the child, and a fake killed between
+    the two leaves the child for a subreaper to read. Without os.waitid (macOS's Python before
+    3.13) it notes "odd-status-unread <pid> no-os.waitid" instead and starts no thread: the child
+    stays a zombie until the fake ends."""
+    d = os.fsencode(tempfile.mkdtemp(prefix="fake-libtest."))
+    sleep = os.fsencode(shutil.which("sleep"))
+    link = os.path.join(d, ODD)
+    try:
+        os.symlink(sleep, link)
+    except OSError:
+        link = os.path.join(d, b"p) q")
+        os.symlink(sleep, link)
+    try:
+        child = subprocess.Popen(["sleep", "300"], executable=link, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    finally:
+        os.unlink(link)
+        os.rmdir(d)
+    for _ in range(40):
+        comm = comm_of(child.pid)
+        if comm in (os.path.basename(link), b"sleep"):
+            break
+        time.sleep(0.05)
+    if child.poll() is None:
+        note(f"odd {child.pid} {comm.hex() if comm else '-'}")
+
+        if not hasattr(os, "waitid"):
+            note(f"odd-status-unread {child.pid} no-os.waitid")
+            return child
+
+        def status():
+            r = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+            killed = r.si_code in (os.CLD_KILLED, os.CLD_DUMPED)
+            note(f"odd-status {child.pid} {-r.si_status if killed else r.si_status}")
+            child.wait()
+
+        threading.Thread(target=status, daemon=True).start()
+        return child
+    note(f"odd-ended {child.pid} {child.returncode}")
+    return None
+
+
 note(f"binary {os.getpid()}")
 emit({"type": "suite", "event": "started", "test_count": len(names)})
 results = {"ok": 0, "failed": 0, "ignored": 0}
@@ -115,7 +193,7 @@ def run(name):
     t0 = time.monotonic()
     if b == "ignored" and "--ignored" not in flags and "--include-ignored" not in flags:
         return result(name, "ignored", t0)
-    if b in ("hang", "lockhang", "spawnhang"):
+    if b in ("hang", "lockhang", "spawnhang", "namehang"):
         if b == "lockhang":
             lock.acquire()
         if b == "spawnhang":
@@ -146,6 +224,12 @@ for n, name in enumerate(names):
         os.kill(os.getpid(), signal.SIGSEGV)
     if spec.get("plain_lines"):
         write("a child's line\n")
+    # namehang's process is running and noted before libtest's started event for its test, from
+    # which the runner's silence bound counts. Every other test starts its processes after that
+    # event, as a test does: spawnhang's child, in a session of its own, started before a write
+    # that finds the runner gone would outlive the binary that this write then ends.
+    if tests[name] == "namehang":
+        odd_child()
     emit({"type": "test", "event": "started", "name": name})
     t = threading.Thread(target=run, args=(name,), daemon=True)
     t.start()
