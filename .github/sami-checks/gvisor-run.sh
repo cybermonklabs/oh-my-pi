@@ -37,6 +37,36 @@ esac
 home=/scratch/home-$who tmp=/scratch/tmp-$who fold=/scratch/fold/tmp-$who
 mkdir -p "$home" "$tmp"
 [ "$who" = uid1000 ] && chown 1000:1000 "$home" "$tmp"
+# Every directory of the build's path searchable by any uid, as host.sh makes it on a host row's
+# runner: a test that starts the shell inside a user namespace (process_shell, zsh_mod_watch) maps
+# one uid there, so a directory of another uid's is read as another's whatever the caller is outside,
+# and only its "other" permissions count. The image's /home/runner is 0750 (useradd's HOME_MODE in
+# login.defs), and the build sits below it, so the root row's shells died of EACCES: "exec:
+# .../target/debug/obash: Permission denied", exit 126 (run 49711649884, gv-set-root). Measured under
+# runsc 20261116.0 as root: a 0755 program below a 0750 directory of uid 1000's runs plainly and
+# fails in `unshare --user --map-root-user` and in `--map-user=54321`; at 0751 both run.
+for d in "$CARGO_TARGET_DIR" "$SC_TREE"; do
+	while [ "$d" != / ]; do
+		# A read-only mount (the archive's) refuses the change; its own mode is checked below.
+		chmod o+x "$d" 2> /dev/null || true
+		d=$(dirname "$d")
+	done
+done
+shut=()
+for d in "$CARGO_TARGET_DIR" "$SC_TREE"; do
+	while [ "$d" != / ]; do
+		case " ${shut[*]-} " in
+			*" $d ("*) ;;
+			*) [ "$(($(stat -c %a "$d") & 1))" = 1 ] || shut+=("$d ($(stat -c '%a %u:%g' "$d"))") ;;
+		esac
+		d=$(dirname "$d")
+	done
+done
+if [ "${#shut[@]}" -gt 0 ]; then
+	echo "::error title=gVisor job::the build's path is not searchable by every uid, so a test that starts the shell in a user namespace cannot reach it: ${shut[*]}"
+	exit 1
+fi
+echo "PATH $who: every directory of $CARGO_TARGET_DIR and $SC_TREE is searchable by any uid"
 # The sticky-directory FIFO (host.sh's): mode 0666, uid 65534, in a 1777 directory of root's. The
 # test that opens it reads fs.protected_fifos first, which gVisor does not have, so it checks nothing
 # here (known-failures.txt lists its skip for the gVisor rows).
