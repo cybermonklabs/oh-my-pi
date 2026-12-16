@@ -29,14 +29,21 @@ export interface ProcessSnapshotHold {
 	readonly release: () => void;
 }
 
-const holds: ProcessSnapshots[] = [];
+/** One outstanding hold's lists, and its number: how many holds had been taken when it was. */
+interface Held extends ProcessSnapshots {
+	readonly number: number;
+}
+
+const holds: Held[] = [];
+/** How many holds have been taken so far, outstanding or not. */
+let taken = 0;
 /** What the process published before the first outstanding hold; published again once the last is released. */
 let unheld: ProcessSnapshots | undefined;
 
 /** Publishes `snapshots` until the returned hold is released (see the module comment for the stacking). */
 export function holdProcessSnapshots(snapshots: ProcessSnapshots): ProcessSnapshotHold {
 	if (holds.length === 0) unheld = { skills: getActiveSkills(), rules: getActiveRules() };
-	const hold: ProcessSnapshots = { ...snapshots };
+	const hold: Held = { ...snapshots, number: ++taken };
 	holds.push(hold);
 	publish();
 	return {
@@ -56,6 +63,16 @@ export function holdProcessSnapshots(snapshots: ProcessSnapshots): ProcessSnapsh
 			if (holds.length === 0) unheld = undefined;
 		},
 	};
+}
+
+/** How many holds have been taken so far: a mark to pass to {@link isProcessSnapshotHeldSince}. */
+export function processSnapshotHoldMark(): number {
+	return taken;
+}
+
+/** Whether a hold taken after `mark` ({@link processSnapshotHoldMark}) is still outstanding. */
+export function isProcessSnapshotHeldSince(mark: number): boolean {
+	return (holds.at(-1)?.number ?? 0) > mark;
 }
 
 function publish(released?: ProcessSnapshots): void {

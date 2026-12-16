@@ -27,6 +27,7 @@ import type { ExecOptions } from "../../exec/exec";
 import { execCommand } from "../../exec/exec";
 import { getCodingAgentApi } from "../host-api";
 import type { SendUserMessageOptions } from "../../session/agent-session";
+import { openStartupFactory } from "../../session/startup-snapshots";
 import type { CustomMessagePayload } from "../../session/messages";
 import type { FileDeleteFallbackHandler, FileWriteFallbackHandler } from "../../tools/file-write-fallback";
 import { isFilesystemSourcePath } from "../../tools/path-utils";
@@ -519,8 +520,10 @@ async function runExtensionFactory(
 ): Promise<void> {
 	const providerRegistrationCheckpoint = [...runtime.pendingProviderRegistrations];
 
+	const startup = openStartupFactory();
 	try {
-		await factory(api);
+		// Awaited inside the scope, so work the returned promise does when it is awaited reads the starting lists too.
+		await startup.run(async () => await factory(api));
 	} catch (error) {
 		runtime.pendingProviderRegistrations.splice(
 			0,
@@ -528,6 +531,8 @@ async function runExtensionFactory(
 			...providerRegistrationCheckpoint,
 		);
 		throw error;
+	} finally {
+		startup.end();
 	}
 }
 

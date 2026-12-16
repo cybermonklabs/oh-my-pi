@@ -2,9 +2,15 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as vm from "node:vm";
+import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { reset as resetCapabilities } from "@oh-my-pi/pi-coding-agent/capability";
 import { type Rule, resetActiveRulesForTests, setActiveRules } from "@oh-my-pi/pi-coding-agent/capability/rule";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { type ExtensionFactory, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { resetActiveSkillsForTests, type Skill, setActiveSkills } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { RuleProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/rule-protocol";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls/router";
@@ -16,6 +22,7 @@ import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { __saveDirsForTests, removeSyncWithRetries, Snowflake, setAgentDir } from "@oh-my-pi/pi-utils";
 import { bareSessionOptions } from "./helpers/sdk-bare-session";
 
@@ -39,8 +46,14 @@ function rule(name: string): Rule {
 	};
 }
 
+/** What `skill://` and `rule://` complete for a caller that names no session. */
+interface Completions {
+	skills: string[];
+	rules: string[];
+}
+
 /** The `skill://` and `rule://` completions of a caller that names no session, such as the TUI's autocomplete. */
-async function unscoped() {
+async function unscoped(): Promise<Completions> {
 	return {
 		skills: (await new SkillProtocolHandler().complete()).map(entry => entry.value),
 		rules: (await new RuleProtocolHandler().complete()).map(entry => entry.value),
@@ -58,10 +71,13 @@ describe("skill:// and rule:// lists a top-level session publishes", () => {
 
 	beforeAll(async () => {
 		authStorage = await AuthStorage.create(":memory:");
+		authStorage.keys.setRuntime("mock", "test-key");
 		modelRegistry = new ModelRegistry(authStorage);
+		registerMockApi("test/sdk-process-snapshots");
 	});
 
 	afterAll(() => {
+		unregisterCustomApis("test/sdk-process-snapshots");
 		authStorage.close();
 	});
 
@@ -281,5 +297,422 @@ describe("skill:// and rule:// lists a top-level session publishes", () => {
 		await end(session);
 
 		expect(await unscoped()).toEqual({ skills: ["before"], rules: ["mirrored"] });
+	});
+
+	it("lets a starting session's own extension factory resolve its lists while another session holds them", async () => {
+		await open("host");
+		const seen: { rule?: string; skills?: string[] } = {};
+		// An SDK extension factory runs before its session holds its agent id, and names no session.
+		const factory: ExtensionFactory = async () => {
+			seen.rule = await InternalUrlRouter.instance()
+				.resolve("rule://starting-rule")
+				.then(
+					resource => String(resource.content),
+					(error: Error) => error.message,
+				);
+			seen.skills = (await new SkillProtocolHandler().complete()).map(entry => entry.value);
+		};
+
+		await open("starting", { extensions: [factory] });
+
+		expect(seen).toEqual({ rule: "# starting-rule", skills: ["starting-skill"] });
+	});
+
+	it("lets a session started inside another session's factory read its own lists once it holds them", async () => {
+		await open("host");
+		let seenByInnerPrompt: Promise<Completions> | undefined;
+		const factory: ExtensionFactory = async () => {
+			await open("inner", {
+				// The initial build runs after the inner session holds its lists.
+				systemPrompt: defaultPrompt => {
+					seenByInnerPrompt ??= unscoped();
+					return defaultPrompt;
+				},
+			});
+		};
+
+		await open("outer", { extensions: [factory] });
+
+		expect(await seenByInnerPrompt).toEqual({ skills: ["inner-skill"], rules: ["inner-rule"] });
+	});
+
+	it("does not keep a starting session's lists for work a file extension leaves running while the next loads", async () => {
+		await open("host");
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), `pi-sdk-snapshots-ext-${Snowflake.next()}-`));
+		tempDirs.push(dir);
+		// The first extension leaves a lookup waiting; the second releases it and waits for it while it loads.
+		const probe: { gate: PromiseWithResolvers<void>; unscoped: typeof unscoped; lookup?: Promise<Completions> } = {
+			gate: Promise.withResolvers<void>(),
+			unscoped,
+		};
+		const first = path.join(dir, "first.js");
+		const second = path.join(dir, "second.js");
+		fs.writeFileSync(
+			first,
+			"export default function () { const p = globalThis.__snapshotsProbe; p.lookup = p.gate.promise.then(p.unscoped); }\n",
+		);
+		fs.writeFileSync(
+			second,
+			"export default async function () { const p = globalThis.__snapshotsProbe; p.gate.resolve(); await p.lookup; }\n",
+		);
+		Object.assign(globalThis, { __snapshotsProbe: probe });
+		try {
+			await open("starting", { additionalExtensionPaths: [first, second] });
+
+			expect(await probe.lookup).toEqual({ skills: ["host-skill"], rules: ["host-rule"] });
+		} finally {
+			Reflect.deleteProperty(globalThis, "__snapshotsProbe");
+		}
+	});
+
+	it("keeps a starting session's lists for the work a factory's promise does when the loader awaits it", async () => {
+		await open("host");
+		let lookup: Promise<string> | undefined;
+		class Lazy extends Promise<void> {
+			// oxlint-disable-next-line unicorn/no-thenable -- a `Promise` subclass whose `then()` does work is the case under test
+			override then<A = void, B = never>(
+				onFulfilled?: ((value: void) => A | PromiseLike<A>) | null,
+				onRejected?: ((reason: unknown) => B | PromiseLike<B>) | null,
+			): Promise<A | B> {
+				lookup ??= resolveRule("starting-rule");
+				return super.then(onFulfilled, onRejected);
+			}
+		}
+
+		await open("starting", { extensions: [() => Lazy.resolve()] });
+
+		expect(await lookup).toBe("# starting-rule");
+	});
+
+	it("keeps a starting session's lists for the work a custom tool factory's promise does when the loader awaits it", async () => {
+		await open("host");
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), `pi-sdk-snapshots-lazy-${Snowflake.next()}-`));
+		tempDirs.push(dir);
+		const probe: { unscoped: typeof unscoped; lookup?: Promise<Completions> } = { unscoped };
+		const tool = path.join(dir, "lazy-tool.js");
+		fs.writeFileSync(
+			tool,
+			[
+				"export default function () {",
+				"\tconst p = globalThis.__snapshotsProbe;",
+				"\tclass Lazy extends Promise {",
+				"\t\tthen(onFulfilled, onRejected) { p.lookup ??= p.unscoped(); return super.then(onFulfilled, onRejected); }",
+				"\t}",
+				'\treturn Lazy.resolve({ name: "lazy_probe", description: "probe", parameters: { type: "object", properties: {} }, execute: async () => ({ content: [] }) });',
+				"}",
+				"",
+			].join("\n"),
+		);
+		Object.assign(globalThis, { __snapshotsProbe: probe });
+		try {
+			await open("starting", { preloadedCustomToolPaths: [{ path: tool }] });
+
+			expect(await probe.lookup).toEqual({ skills: ["starting-skill"], rules: ["starting-rule"] });
+		} finally {
+			Reflect.deleteProperty(globalThis, "__snapshotsProbe");
+		}
+	});
+
+	it("keeps a starting session's lists for a factory from another realm until the loader has awaited it", async () => {
+		await open("host");
+		const probe: { unscoped: typeof unscoped; seen?: Completions } = { unscoped };
+		// `node:vm` gives the factory, and the promise it returns, another realm's `Promise`.
+		const makeFactory = vm.runInNewContext(
+			"(probe) => async () => { await null; probe.seen = await probe.unscoped(); }",
+		) as (target: typeof probe) => ExtensionFactory;
+
+		await open("starting", { extensions: [makeFactory(probe)] });
+
+		expect(probe.seen).toEqual({ skills: ["starting-skill"], rules: ["starting-rule"] });
+	});
+
+	/** What resolving `rule://<name>` without a context gives: the rule's content, or the error message. */
+	const resolveRule = (name: string): Promise<string> =>
+		InternalUrlRouter.instance()
+			.resolve(`rule://${name}`)
+			.then(
+				resource => String(resource.content),
+				(error: Error) => error.message,
+			);
+
+	it("lets a session that an outer factory starts and disposes run its shutdown hooks on its own lists", async () => {
+		await open("host");
+		let seenByInnerShutdown: string | undefined;
+		let seenByOuterAfter: string | undefined;
+		const factory: ExtensionFactory = async () => {
+			const inner = await open("inner", {
+				extensions: [
+					api => {
+						api.on("session_shutdown", async () => {
+							seenByInnerShutdown = await resolveRule("inner-rule");
+						});
+					},
+				],
+			});
+			await end(inner);
+			seenByOuterAfter = await resolveRule("outer-rule");
+		};
+
+		await open("outer", { extensions: [factory] });
+
+		expect(seenByInnerShutdown).toBe("# inner-rule");
+		expect(seenByOuterAfter).toBe("# outer-rule");
+	});
+
+	it("runs the hooks, tools and commands of a session an outer factory drives on that session's lists", async () => {
+		await open("host");
+		const seen: {
+			hook?: string;
+			tool?: string;
+			command?: string;
+			outerWhileInner?: string;
+			outerAfter?: string;
+		} = {};
+		const factory: ExtensionFactory = async () => {
+			const inner = await open("inner", {
+				model: createMockModel({ handler: { content: ["done"] } }),
+				toolNames: ["inner_probe"],
+				extensions: [
+					api => {
+						api.on("before_agent_start", async () => {
+							seen.hook = await resolveRule("inner-rule");
+						});
+						api.registerTool({
+							name: "inner_probe",
+							label: "Inner probe",
+							description: "Resolves the inner rule.",
+							parameters: api.typebox.Type.Object({}),
+							execute: async () => {
+								seen.tool = await resolveRule("inner-rule");
+								return { content: [{ type: "text", text: seen.tool }] };
+							},
+						});
+						api.registerCommand("inner-probe", {
+							handler: async () => {
+								seen.command = await resolveRule("inner-rule");
+							},
+						});
+					},
+				],
+			});
+			await inner.prompt("read the rule");
+			await inner.getToolByName("inner_probe")?.execute("probe", {});
+			await inner.prompt("/inner-probe");
+			// As on `main`, where the outer session published its lists before its factories ran and the inner session
+			// published over them, the outer factory reads the inner session's lists while that session holds them.
+			seen.outerWhileInner = await resolveRule("outer-rule");
+			await end(inner);
+			seen.outerAfter = await resolveRule("outer-rule");
+		};
+
+		await open("outer", { extensions: [factory] });
+
+		expect(seen).toEqual({
+			hook: "# inner-rule",
+			tool: "# inner-rule",
+			command: "# inner-rule",
+			outerWhileInner: "Unknown rule: outer-rule\nAvailable: inner-rule",
+			outerAfter: "# outer-rule",
+		});
+	});
+
+	it("gives a starting session's later factories the lists of a session an earlier factory left running", async () => {
+		await open("host");
+		let seen: string | undefined;
+		const first: ExtensionFactory = async () => {
+			await open("inner");
+		};
+		const second: ExtensionFactory = async () => {
+			seen = await resolveRule("inner-rule");
+		};
+
+		await open("outer", { extensions: [first, second] });
+
+		expect(seen).toBe("# inner-rule");
+	});
+
+	/** Loads `factory` the way a session loads an extension after its startup (a cwd change, a deferred extension). */
+	const loadLater = (factory: ExtensionFactory): Promise<unknown> =>
+		loadExtensionFromFactory(factory, process.cwd(), new EventBus(), new ExtensionRuntime(), "<later>");
+
+	it("gives a factory loaded inside another session's factory the newest session's lists", async () => {
+		await open("host");
+		let seen: string | undefined;
+		const factory: ExtensionFactory = async () => {
+			await open("inner");
+			await loadLater(async () => {
+				seen = await resolveRule("inner-rule");
+			});
+		};
+
+		await open("outer", { extensions: [factory] });
+
+		expect(seen).toBe("# inner-rule");
+	});
+
+	it("does not give a starting session's lists to a factory that work its factory left running loads later", async () => {
+		await open("host");
+		const later = Promise.withResolvers<void>();
+		let lookup: Promise<Completions> | undefined;
+		const factory: ExtensionFactory = () => {
+			lookup = later.promise.then(async () => {
+				let seen: Completions | undefined;
+				await loadLater(async () => {
+					seen = await unscoped();
+				});
+				return seen!;
+			});
+		};
+		const refuse = () => {
+			throw new Error("prompt refused");
+		};
+
+		await expect(open("failed", { extensions: [factory], systemPrompt: refuse })).rejects.toThrow("prompt refused");
+		later.resolve();
+
+		expect(await lookup).toEqual({ skills: ["host-skill"], rules: ["host-rule"] });
+	});
+
+	it("does not show an outer factory's lists to the options of a session it starts", async () => {
+		await open("host");
+		let seenByRoots: Promise<Completions> | undefined;
+		const factory: ExtensionFactory = async () => {
+			await open("inner", {
+				extensionRoots: () => {
+					seenByRoots ??= unscoped();
+					return { explicit: [], mode: "explicit-only", configured: [], configuredLevel: "user" };
+				},
+			});
+		};
+
+		await open("outer", { extensions: [factory] });
+
+		expect(await seenByRoots).toEqual({ skills: ["host-skill"], rules: ["host-rule"] });
+	});
+
+	it("does not show a starting session's lists to a custom tool read after its factory returns", async () => {
+		await open("host");
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), `pi-sdk-snapshots-tool-${Snowflake.next()}-`));
+		tempDirs.push(dir);
+		const probe: { unscoped: typeof unscoped; lookup?: Promise<Completions> } = { unscoped };
+		const tool = path.join(dir, "probe-tool.js");
+		// The loader reads `description` to validate the tool, after the factory has returned.
+		fs.writeFileSync(
+			tool,
+			[
+				"export default function () {",
+				"\tconst p = globalThis.__snapshotsProbe;",
+				"\treturn {",
+				'\t\tname: "snapshots_probe",',
+				'\t\tget description() { p.lookup ??= p.unscoped(); return "probe"; },',
+				'\t\tparameters: { type: "object", properties: {} },',
+				"\t\texecute: async () => ({ content: [] }),",
+				"\t};",
+				"}",
+				"",
+			].join("\n"),
+		);
+		Object.assign(globalThis, { __snapshotsProbe: probe });
+		try {
+			await open("starting", { preloadedCustomToolPaths: [{ path: tool }] });
+
+			expect(await probe.lookup).toEqual({ skills: ["host-skill"], rules: ["host-rule"] });
+		} finally {
+			Reflect.deleteProperty(globalThis, "__snapshotsProbe");
+		}
+	});
+
+	it("gives a subagent's factories its parent's lists, also when it has a depth and no task prefix", async () => {
+		await open("host");
+		let seen: Promise<Completions> | undefined;
+		const factory: ExtensionFactory = () => {
+			seen = unscoped();
+		};
+
+		await open("child", { taskDepth: 1, extensions: [factory] });
+
+		expect(await seen).toEqual({ skills: ["host-skill"], rules: ["host-rule"] });
+	});
+
+	it("gives a subagent that a starting session's factory starts the starting session's lists in its own factories", async () => {
+		await open("host");
+		let seen: string | undefined;
+		const childFactory: ExtensionFactory = async () => {
+			seen = await resolveRule("outer-rule");
+		};
+		const factory: ExtensionFactory = async () => {
+			await open("child", { parentTaskPrefix: "Outer", extensions: [childFactory] });
+		};
+
+		await open("outer", { extensions: [factory] });
+
+		expect(seen).toBe("# outer-rule");
+	});
+
+	it("stops giving a parent's lists to its subagent's factories once the parent's startup has ended", async () => {
+		// Discovered rules, so the host's prompt rebuild finds a rule written after it started.
+		const host = await open("host", { rules: undefined });
+		const seen: { before?: string; after?: string } = {};
+		const paused = Promise.withResolvers<void>();
+		const resume = Promise.withResolvers<void>();
+		let childStart: Promise<AgentSession> | undefined;
+		const childFactory: ExtensionFactory = async () => {
+			seen.before = await resolveRule("outer-rule");
+			paused.resolve();
+			await resume.promise;
+			seen.after = await resolveRule("host-reloaded");
+		};
+		// The parent's factory starts the child without waiting for the child's own factory to finish.
+		const factory: ExtensionFactory = async () => {
+			childStart = open("child", { parentTaskPrefix: "Outer", extensions: [childFactory] });
+			await paused.promise;
+		};
+		const refuse = () => {
+			throw new Error("prompt refused");
+		};
+
+		await expect(open("outer", { extensions: [factory], systemPrompt: refuse })).rejects.toThrow("prompt refused");
+		const rulesDir = path.join(host.sessionManager.getCwd(), ".omp", "rules");
+		fs.mkdirSync(rulesDir, { recursive: true });
+		fs.writeFileSync(path.join(rulesDir, "host-reloaded.md"), "---\ndescription: reloaded\n---\n# host-reloaded\n");
+		// Discovery caches what it read; `/clear` and `/new` reset it the same way before their rebuild.
+		resetCapabilities();
+		await host.proposeHeadRefresh();
+		resume.resolve();
+		await childStart;
+
+		expect(seen.before).toBe("# outer-rule");
+		expect(seen.after).toMatch(/^# host-reloaded/);
+	});
+
+	it("hands the lists back when a session started inside another session's factory fails", async () => {
+		await open("host");
+		const refuse = () => {
+			throw new Error("inner prompt refused");
+		};
+		const factory: ExtensionFactory = async () => {
+			await open("inner", { systemPrompt: refuse });
+		};
+
+		await expect(open("outer", { extensions: [factory] })).rejects.toThrow("inner prompt refused");
+
+		expect(await unscoped()).toEqual({ skills: ["host-skill"], rules: ["host-rule"] });
+	});
+
+	it("does not keep a starting session's lists for work its factory leaves running", async () => {
+		await open("host");
+		const later = Promise.withResolvers<void>();
+		let lookup: Promise<Completions> | undefined;
+		const factory: ExtensionFactory = () => {
+			lookup = later.promise.then(unscoped);
+		};
+		const refuse = () => {
+			throw new Error("prompt refused");
+		};
+
+		await expect(open("failed", { extensions: [factory], systemPrompt: refuse })).rejects.toThrow("prompt refused");
+		later.resolve();
+
+		expect(await lookup).toEqual({ skills: ["host-skill"], rules: ["host-rule"] });
 	});
 });

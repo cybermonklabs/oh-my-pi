@@ -234,6 +234,13 @@ import {
 } from "./session/agent-session";
 import type { AgentSessionDisposeOptions } from "./session/agent-session-types";
 import { holdProcessSnapshots, type ProcessSnapshotHold } from "./session/process-snapshots";
+import {
+	beginStartupSnapshots,
+	inheritStartupSnapshots,
+	type SessionStartupLoading,
+	type StartupLoading,
+	withoutStartupSnapshots,
+} from "./session/startup-snapshots";
 import { isLegacyImageDescription } from "./session/queued-messages";
 import type { AdvisorToolFactory } from "./session/session-advisors";
 import {
@@ -2122,14 +2129,23 @@ export function createAutoLearnCaptureRunner(
  * ```
  */
 export async function createAgentSession(options: CreateAgentSessionOptions = {}): Promise<CreateAgentSessionResult> {
-	registerLocalInferenceApi();
-	const extensionRoots = options.extensionRoots?.();
-	const explicit = extensionRoots?.explicit ?? options.additionalExtensionPaths ?? [];
-	const mode = extensionRoots?.mode ?? (options.disableExtensionDiscovery ? "explicit-only" : "merge");
-	return await withOmpExtensionRootScope(explicit, mode, () => createAgentSessionScoped(options));
+	// A subagent that a starting session's factory creates reads that session's lists in its own factories.
+	const parentStartupLoading = inheritStartupSnapshots();
+	// A session created inside another session's factory must not read that session's startup lists otherwise, not even
+	// in the option callbacks it invokes here.
+	return await withoutStartupSnapshots(() => {
+		registerLocalInferenceApi();
+		const extensionRoots = options.extensionRoots?.();
+		const explicit = extensionRoots?.explicit ?? options.additionalExtensionPaths ?? [];
+		const mode = extensionRoots?.mode ?? (options.disableExtensionDiscovery ? "explicit-only" : "merge");
+		return withOmpExtensionRootScope(explicit, mode, () => createAgentSessionScoped(options, parentStartupLoading));
+	});
 }
 
-async function createAgentSessionScoped(options: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> {
+async function createAgentSessionScoped(
+	options: CreateAgentSessionOptions,
+	parentStartupLoading: StartupLoading | undefined,
+): Promise<CreateAgentSessionResult> {
 	if (
 		(options.systemPromptTemplate !== undefined || options.promptFiles?.systemPromptTemplateFile !== undefined) &&
 		(options.customSystemPrompt !== undefined || options.promptFiles?.systemPromptFile !== undefined)
@@ -2851,6 +2867,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let hasSession = false;
 	let hasRegistered = false;
 	let processSnapshots: ProcessSnapshotHold | undefined;
+	let ownStartupLoading: SessionStartupLoading | undefined;
 	const restrictToolNames = options.restrictToolNames === true;
 	// Unrestricted sessions always admit extension tools; restricted ones only on opt-in.
 	const allowRestrictedExtensionTools = restrictToolNames && options.allowRestrictedExtensionTools === true;
@@ -3472,6 +3489,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		if (mcpManager instanceof MCPManager && !options.parentTaskPrefix) MCPManager.setInstance(mcpManager);
 
 		const builtInToolNames = [...toolRegistry.keys()];
+		// A top-level session publishes its skills and rules only once it holds its agent id (below). Its own extension
+		// and custom-tool factories run before that, so while each of them runs it reads the session's lists
+		// (session/startup-snapshots); the loaders and every other caller keep reading the published ones. Subagents
+		// keep reading their parent's lists: the published ones, or a starting parent's when its factory created them,
+		// until that parent's startup ends.
+		ownStartupLoading = isSubagentSession
+			? undefined
+			: beginStartupSnapshots({
+					skills,
+					rules: [...rulebookRules, ...alwaysApplyRules, ...ttsrManager.getRules()],
+				});
+		const startupLoading = ownStartupLoading ?? parentStartupLoading;
+		const loadWithOwnLists = <T>(load: () => Promise<T>): Promise<T> =>
+			startupLoading ? startupLoading.run(load) : load();
 		let customToolPaths: ToolPathWithSource[] = [];
 		const inlineExtensions: ExtensionFactory[] = [];
 		/** The startup cwd's file custom tools; loaded below as that cwd's custom-tool generation. */
@@ -3486,8 +3517,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// pending-action queueing.
 			customToolPaths = await (customToolPathsPromise ?? Promise.resolve<ToolPathWithSource[]>([]));
 			if (customToolPaths.length > 0) await hydrateFullStartupModelCaches();
-			const customToolsLoadResult = await logger.time("loadCustomTools", () =>
-				loadCustomTools(customToolPaths, cwd, builtInToolNames, action => queueResolveHandler(toolSession, action)),
+			const customToolsLoadResult = await loadWithOwnLists(() =>
+				logger.time("loadCustomTools", () =>
+					loadCustomTools(customToolPaths, cwd, builtInToolNames, action =>
+						queueResolveHandler(toolSession, action),
+					),
+				),
 			);
 			for (const { path, error } of customToolsLoadResult.errors) {
 				logger.error("Custom tool load failed", { path, error });
@@ -3541,19 +3576,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			extensionPaths = preparedExtensions
 				.filter(prepared => isFilesystemSourcePath(prepared.resolvedPath))
 				.map(prepared => prepared.path);
-			extensionsResult = await logger.time(
-				"bindPreparedExtensions",
-				bindPreparedExtensions,
-				preparedExtensions,
-				cwd,
-				eventBus,
+			extensionsResult = await loadWithOwnLists(() =>
+				logger.time("bindPreparedExtensions", bindPreparedExtensions, preparedExtensions, cwd, eventBus),
 			);
 			for (const { path, error } of extensionsResult.errors) {
 				logger.error("Failed to bind extension", { path, error });
 			}
 		} else if (options.preloadedExtensionPaths) {
 			extensionPaths = options.preloadedExtensionPaths;
-			extensionsResult = await logger.time("loadExtensions", loadExtensions, extensionPaths, cwd, eventBus);
+			extensionsResult = await loadWithOwnLists(() =>
+				logger.time("loadExtensions", loadExtensions, extensionPaths, cwd, eventBus),
+			);
 			for (const { path, error } of extensionsResult.errors) {
 				logger.error("Failed to load extension", { path, error });
 			}
@@ -3561,7 +3594,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			extensionPaths = await logger.time("discoverSessionExtensionPaths", () =>
 				discoverSessionExtensionPaths(options, cwd, settings),
 			);
-			extensionsResult = await logger.time("loadExtensions", loadExtensions, extensionPaths, cwd, eventBus);
+			extensionsResult = await loadWithOwnLists(() =>
+				logger.time("loadExtensions", loadExtensions, extensionPaths, cwd, eventBus),
+			);
 			for (const { path, error } of extensionsResult.errors) {
 				logger.error("Failed to load extension", { path, error });
 			}
@@ -3591,7 +3626,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			for (let i = 0; i < inlineExtensions.length; i++) {
 				const factory = inlineExtensions[i];
 				const sourceId = `<inline-${nextInlineExtensionIndex++}>`;
-				const loaded = await loadExtensionFromFactory(factory, cwd, eventBus, extensionsResult.runtime, sourceId);
+				const loaded = await loadWithOwnLists(() =>
+					loadExtensionFromFactory(factory, cwd, eventBus, extensionsResult.runtime, sourceId),
+				);
 				extensionsResult.extensions.push(loaded);
 				if (i < rebindableInlineExtensionCount) {
 					extensionsResult.preparedExtensions ??= [];
@@ -3614,12 +3651,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		if (!restrictToolNames) {
 			const scopeKey = path.resolve(cwd);
 			const extension = customToolsFactory
-				? await loadExtensionFromFactory(
-						customToolsFactory,
-						cwd,
-						eventBus,
-						extensionsResult.runtime,
-						customToolsSourceId(scopeKey),
+				? await loadWithOwnLists(() =>
+						loadExtensionFromFactory(
+							customToolsFactory,
+							cwd,
+							eventBus,
+							extensionsResult.runtime,
+							customToolsSourceId(scopeKey),
+						),
 					)
 				: undefined;
 			if (extension) extensionsResult.extensions.push(extension);
@@ -5291,6 +5330,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				rules: [...rulebookRules, ...alwaysApplyRules, ...ttsrManager.getRules()],
 			});
 		}
+		// From here the session's lists are published or never will be: its startup lists end, for the factories of
+		// subagents its factories created too.
+		ownStartupLoading?.end();
 
 		// `mcp.evalNamespaces`: with `eval` top-level, MCP tools present only as eval
 		// namespace methods (same rule as `SessionTools` applies on every later change).
@@ -7265,6 +7307,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			subagentEventBus,
 		};
 	} catch (error) {
+		ownStartupLoading?.end();
 		// Released here rather than through `startupCleanup`: a constructed session after its own teardown, so its
 		// `session_shutdown` hooks still resolve its lists; otherwise at once, before the cleanup below awaits.
 		if (!hasSession) processSnapshots?.release();
