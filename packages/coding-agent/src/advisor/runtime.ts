@@ -1680,6 +1680,16 @@ export class AdvisorRuntime {
 							this.#consecutiveFailures = 0;
 							this.#clearSeenContext();
 							this.#noteDroppedBacklog(err);
+							// The batch is gone, so its turns leave the backlog with it, as they
+							// do at the drop below: a waiter for the advisor to catch up settles
+							// instead of running to its deadline. The callbacks above run the
+							// host's code, which can reset the runtime and queue a replacement
+							// turn, so the epoch is read again here, where the loop's tail reads
+							// it, rather than relying on the check before them.
+							if (this.#epoch === epoch) {
+								this.#backlog = Math.max(0, this.#backlog - finalTurns);
+								this.#notifyWaiters();
+							}
 							continue;
 						}
 						this.#failureNotified = false;

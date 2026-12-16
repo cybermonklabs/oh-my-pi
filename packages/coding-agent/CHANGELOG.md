@@ -124,6 +124,7 @@
 
 ### Fixed
 
+- An advisor batch dropped after three failed requests, where the host had routed each one to another model, no longer keeps its turns in the advisor's backlog: `waitForAdvisorCatchup` settles when the advisor gives up instead of running to its deadline. A batch the advisor is still working on keeps its turns, as before
 - Sessions that used the edit tool, subagents included, no longer stay in memory after they end. An edit whose arguments streamed but which never ran (a hook blocked it, its arguments failed to parse, an approval was denied, its reply ended in an error) is released once the call is over, and at the latest with its session (backport of [#22012](https://github.com/can1357/oh-my-pi/pull/22012) by [@H4vC](https://github.com/H4vC))
 - With `display.collapseCompacted: false`, ANSI terminals replay older transcript history to scrollback in batches instead of retaining its display components. TSP terminals keep the full transcript tree.
 - `omp render` and debug transcript dumps include pre-compaction messages when full transcript display is selected.
