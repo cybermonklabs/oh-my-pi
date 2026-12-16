@@ -238,7 +238,8 @@ function shadowingLayer(
 	value: unknown,
 	above: readonly SettingProvenance[],
 ): SettingProvenance | undefined {
-	const owner = setting.provenance(settings);
+	const provenance = setting.provenance(settings);
+	const owner = provenance === "default" ? (settings.globalShadowedBy(setting) ?? provenance) : provenance;
 	if (!above.includes(owner)) return undefined;
 	const effective = setting.get(settings);
 	if (!isRecord(value) || !isRecord(effective)) {

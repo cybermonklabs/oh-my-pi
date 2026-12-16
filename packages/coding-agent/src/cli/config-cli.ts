@@ -365,9 +365,10 @@ function globalValue(setting: AnySetting): unknown {
 	return value;
 }
 
-/** Where the effective value comes from when it is not the global config (or the default), if anywhere. */
+/** The environment variable or the layer above the global config (a `null` there included) that decides the value, if any. */
 function shadowingSource(setting: AnySetting): { json: Record<string, string>; message: string } | undefined {
-	const provenance = setting.provenance(settings);
+	const effective = setting.provenance(settings);
+	const provenance = effective === "default" ? (settings.globalShadowedBy(setting) ?? effective) : effective;
 	switch (provenance) {
 		case "global":
 		case "default":

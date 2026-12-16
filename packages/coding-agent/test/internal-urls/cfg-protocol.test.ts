@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import * as path from "node:path";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	type CfgAppliedChange,
@@ -233,6 +235,40 @@ describe("CfgProtocolHandler", () => {
 		await write("cfg://modelRoles/save", '{"smol":"anthropic/next"}', settings);
 		expect(asked[2]?.shadowedBy).toBeUndefined();
 		expect(cfgModelRoles.get(settings)).toMatchObject({ default: "anthropic/project", smol: "anthropic/next" });
+	});
+
+	it.each([
+		{ name: "value", overlay: "advisor:\n  enabled: null\n" },
+		// A `null` on the group unsets every setting in it, above a project value.
+		{ name: "value under a null group", overlay: "advisor: null\n", project: "advisor:\n  enabled: true\n" },
+	])("names the overlay that keeps a saved $name from taking effect", async ({ overlay, project }) => {
+		await using dir = TempDir.createSync("@omp-cfg-null-overlay-");
+		const cwd = path.join(dir.path(), "project");
+		const overlayPath = path.join(dir.path(), "overlay.yml");
+		await Bun.write(overlayPath, overlay);
+		if (project) await Bun.write(path.join(cwd, ".omp", "config.yml"), project);
+		// Ambient overlays would join the layers under test.
+		const previousConfigFiles = process.env.PI_CONFIG_FILES;
+		delete process.env.PI_CONFIG_FILES;
+		const settings = await Settings.loadIsolated({
+			cwd,
+			agentDir: path.join(dir.path(), "agent"),
+			configFiles: [overlayPath],
+		}).finally(() => {
+			if (previousConfigFiles === undefined) delete process.env.PI_CONFIG_FILES;
+			else process.env.PI_CONFIG_FILES = previousConfigFiles;
+		});
+		const asked: CfgChangeRequest[] = [];
+		setCfgApprovalHost({
+			approve: async request => (asked.push(request), "once"),
+			applied: () => {},
+			persistentSettings: settings,
+		});
+
+		const shadowed = await write("cfg://advisor/enabled/save", "true", settings);
+		expect(asked[0]?.shadowedBy).toContain("--config overlay");
+		expect(shadowed.details?.cfg?.effective).toBe("false");
+		expect(cfgAdvisorEnabled.get(settings)).toBe(false);
 	});
 
 	it("persists /save writes to the host settings and mirrors them into a separate session instance", async () => {
