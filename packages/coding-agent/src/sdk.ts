@@ -73,7 +73,6 @@ import { ModelRegistry } from "./config/model-registry";
 import {
 	disabledProviderIds,
 	enabledProviderModels,
-	type FallbackChainSource,
 	filterAvailableModelsByEnabledPatterns,
 	formatModelString,
 	formatModelStringWithRouting,
@@ -262,12 +261,14 @@ import {
 	areCandidatesOf,
 	configuredRetryFallbackChainKey,
 	expandDefaultRetryFallbackChains,
+	type FallbackChainProvenance,
 	findRetryFallbackCandidates,
 	findRetryFallbackChainCandidates,
 	installRetryFallbackRole,
 	isRetryFallbackModelKey,
 	type ModelCandidates,
 	type RetryFallbackResolutionContext,
+	quotableFallbackChainSource,
 	resolveRetryFallbackChainKey,
 } from "./session/retry-fallback-chains";
 import { resolveRetiredSessionModel, retiredSessionModelMigrationProviders } from "./session/retired-session-model";
@@ -3616,15 +3617,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			};
 			/**
 			 * A pattern of the deferred selection: one the session was given, or a candidate of a fallback chain
-			 * (`retryFallback`), with the part of the chain that asked for it (`via`).
+			 * (`retryFallback`), with the part of the chain that asked for it (`via`, raw configuration text).
 			 */
 			type DeferredPattern = {
 				pattern: string;
 				retryFallback: InitialRetryFallbackState | undefined;
-				via?: FallbackChainSource;
+				via?: FallbackChainProvenance;
 			};
 			/**
-			 * The candidates of `chainKey`'s chain after `selector`. A candidate's `via` names its entry as configured,
+			 * The candidates of `chainKey`'s chain after `selector`. A candidate's `via` is its entry as configured,
 			 * under the key it is written under (a role that takes the `default` chain writes its entries there), or,
 			 * for the primary of a role key's chain, the role's own model. The primary of a model or wildcard key's
 			 * chain is the model the session was given, and has none.
@@ -3644,7 +3645,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					retryFallback,
 					via:
 						entry !== undefined
-							? { kind: "entry", key, entry, expanded: candidate.raw }
+							? { kind: "entry", key, entry: entry.text, position: entry.position, expanded: candidate.raw }
 							: isRetryFallbackModelKey(chainKey)
 								? undefined
 								: { kind: "role", role: chainKey, selector: candidate.raw },
@@ -3769,9 +3770,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				if (!primary.model) continue;
 				// `parsePattern` falls back to every enabled model so a requested model without a key is still
 				// the requested one; another provider's flat id is not. A fallback chain's candidate carries the
-				// part of the chain that asked for it (`via`), which the notice names.
+				// part of the chain that asked for it (`via`); the notice names only what of it may be quoted.
 				if (swapsToUncredentialedProvider(pattern, primary.model, swapCredentials)) {
-					refusedSwap ??= { model: primary.model, via };
+					refusedSwap ??= {
+						model: primary.model,
+						via: via && quotableFallbackChainSource(via, primary.model, deferredModelPatterns),
+					};
 					continue;
 				}
 				let selectedThinkingLevel = primary.thinkingLevel;

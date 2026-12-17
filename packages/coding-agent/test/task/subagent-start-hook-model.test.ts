@@ -276,3 +276,74 @@ it("names a wildcard chain entry as configured, with the model it expanded to", 
 	expect(result.exitCode).not.toBe(0);
 	expect(result.error).toContain(`(fallback chain entry "openai/*" (${flat}) of "${requested}" matched `);
 }, 30_000);
+
+// Synthetic secrets in configuration the refusal message reads: an API-key shape (also a valid `@upstream` slug),
+// a URL with credentials in it, and a role name with a key's shape.
+const KEY_CANARY = "sk-proj-canaryAbCdEf0123456789abcdefABCDEF";
+const URL_CANARY = "urlcanaryS3cr3t";
+const SECRET_URL = `https://user:${URL_CANARY}@host.example/v1`;
+const ROLE_CANARY = "sk-proj-rolecanary0123456789ABCDEFabcdef";
+
+function expectNoCanary(error: string | undefined): void {
+	for (const canary of [KEY_CANARY, URL_CANARY, "host.example", ROLE_CANARY]) {
+		expect(error).not.toContain(canary);
+	}
+}
+
+it("names a chain entry by its position when a key sits in a suffix the resolver discarded", async () => {
+	const flat = flatOpenaiId();
+	const { result } = await runKeyedOpenai({
+		modelOverride: [UNRESOLVED],
+		settings: { "retry.fallbackChains": { [UNRESOLVED]: [`${flat}:${KEY_CANARY}`] } },
+	});
+	expect(result.exitCode).not.toBe(0);
+	expect(result.error).toContain(`(fallback chain entry 1 of "${UNRESOLVED}" matched `);
+	expectNoCanary(result.error);
+}, 30_000);
+
+it("redacts a key in a chain entry's valid routing suffix", async () => {
+	const flat = flatOpenaiId();
+	const { result } = await runKeyedOpenai({
+		modelOverride: [UNRESOLVED],
+		settings: { "retry.fallbackChains": { [UNRESOLVED]: [`${flat}@${KEY_CANARY}`] } },
+	});
+	expect(result.exitCode).not.toBe(0);
+	expect(result.error).toContain(`(fallback chain entry "${flat}@[redacted]" of "${UNRESOLVED}" matched `);
+	expectNoCanary(result.error);
+}, 30_000);
+
+it("names a chain entry by its position when it holds a URL with credentials", async () => {
+	const flat = flatOpenaiId();
+	const { result } = await runKeyedOpenai({
+		modelOverride: [UNRESOLVED],
+		settings: { "retry.fallbackChains": { [UNRESOLVED]: [`${flat}:${SECRET_URL}`] } },
+	});
+	expect(result.exitCode).not.toBe(0);
+	expect(result.error).toContain(`(fallback chain entry 1 of "${UNRESOLVED}" matched `);
+	expectNoCanary(result.error);
+}, 30_000);
+
+it("names a role but not its model when the model holds a URL with credentials", async () => {
+	const { result } = await runKeyedOpenai({
+		modelOverride: [UNRESOLVED],
+		settings: {
+			modelRoles: { default: `${flatOpenaiId()}:${SECRET_URL}` },
+			"retry.fallbackChains": { default: ["openai/gpt-planted-unserved-7"] },
+		},
+	});
+	expect(result.exitCode).not.toBe(0);
+	expect(result.error).toContain('(model role "default" matched ');
+	expectNoCanary(result.error);
+}, 30_000);
+
+it("does not name a chain key the requested model does not already name", async () => {
+	// The chain is found through its role's assigned model, so its key is configuration text the message lacks.
+	const flat = flatOpenaiId();
+	const { result } = await runKeyedOpenai({
+		modelOverride: [UNRESOLVED],
+		settings: { modelRoles: { [ROLE_CANARY]: UNRESOLVED }, "retry.fallbackChains": { [ROLE_CANARY]: [flat] } },
+	});
+	expect(result.exitCode).not.toBe(0);
+	expect(result.error).toContain(`(fallback chain entry "${flat}" of a chain whose key is not shown matched `);
+	expectNoCanary(result.error);
+}, 30_000);

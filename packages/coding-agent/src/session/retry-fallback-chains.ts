@@ -6,8 +6,10 @@ import {
 	formatModelSelectorValue,
 	MAX_THINKING_SUFFIX_OPTIONS,
 	parseModelString,
+	splitThinkingSuffix,
+	splitUpstreamRouting,
 } from "@oh-my-pi/pi-tui/overlays/model-selector";
-import { formatModelString, formatModelStringWithRouting } from "../config/model-resolver";
+import { type FallbackChainSource, formatModelString, formatModelStringWithRouting } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import {
 	AUTO_THINKING,
@@ -17,7 +19,8 @@ import {
 	resolveThinkingLevelForModel,
 } from "@oh-my-pi/pi-tui/thinking";
 import { resolveConfiguredModelPatterns, resolveModelRoleValue } from "../config/model-resolver";
-import { getRoleInfo, isKindRole } from "../config/model-roles";
+import { getRoleInfo, isKindRole, MODEL_ROLE_IDS } from "../config/model-roles";
+import { hasCredentialShape } from "../secrets/patterns";
 import { MODEL_CANDIDATES_ENTRY_TYPE, type SessionEntry } from "./session-entries";
 import { cfgRetryFallbackChains, type RetrySettings } from "./settings";
 
@@ -695,12 +698,13 @@ export function parseRetryFallbackChainEntry(
 
 /**
  * A candidate of an effective fallback chain, with where it came from: `entry` is the `retry.fallbackChains` entry as
- * configured (a wildcard before its expansion into `selector`), and undefined for the chain's primary: the key's own
- * model, a role key's model (`modelRoles.<role>`), or the current model.
+ * configured (`text`, a wildcard before its expansion into `selector`, and its 1-based `position` in the chain), and
+ * undefined for the chain's primary: the key's own model, a role key's model (`modelRoles.<role>`), or the current
+ * model.
  */
 export interface RetryFallbackChainCandidate {
 	selector: RetryFallbackSelector;
-	entry: string | undefined;
+	entry: { text: string; position: number } | undefined;
 }
 
 /** Builds a fallback chain beginning with its effective primary selector. */
@@ -741,11 +745,13 @@ function getRetryFallbackEffectiveChain(
 			return [];
 		}
 	}
+	let position = 0;
 	for (const entry of context.chains[chainKey] ?? []) {
+		position += 1;
 		const parsed = parseRetryFallbackChainEntry(context, entry, parsedCurrent);
 		if (!parsed || seen.has(parsed.raw)) continue;
 		seen.add(parsed.raw);
-		chain.push({ selector: parsed, entry });
+		chain.push({ selector: parsed, entry: { text: entry, position } });
 	}
 	return chain;
 }
@@ -814,6 +820,91 @@ export function findRetryFallbackChainCandidates(
 		return options?.wrapAround ? [...candidatesAfter, ...chain.slice(0, baseIndex)] : candidatesAfter;
 	}
 	return chain;
+}
+
+/**
+ * Where in a fallback chain a candidate came from, as configured: an entry of `retry.fallbackChains[key]` (its text,
+ * its 1-based position, and the selector a wildcard expanded to), or the model of a role whose chain it heads. This
+ * is raw configuration text, which can hold a secret (a URL, a key in a suffix the resolver discarded or in an
+ * `@upstream` route); a message prints it only through {@link quotableFallbackChainSource}.
+ */
+export type FallbackChainProvenance =
+	| { kind: "entry"; key: string; entry: string; position: number; expanded: string }
+	| { kind: "role"; role: string; selector: string };
+
+/**
+ * The spelling a message may print for a configured `selector` that matched `model`, else undefined: only the
+ * `provider/id` that is the matched model's own catalog id (`model.id` for another provider's flat id, else
+ * `provider/id`), a thinking level the parser accepted, and an `@upstream` route with a credential-shaped route
+ * redacted. A suffix the resolver discarded, a URL, or other text it did not match leaves the selector unprinted.
+ */
+function quotableSelector(selector: string, model: Model): string | undefined {
+	const trimmed = selector.trim();
+	const catalogIds = [model.id, formatModelString(model)];
+	if (catalogIds.includes(trimmed)) return trimmed;
+	const parsed = parseModelString(trimmed, MAX_THINKING_SUFFIX_OPTIONS);
+	if (!parsed) return undefined;
+	const named = `${parsed.provider}/${parsed.id}`;
+	const routing = splitUpstreamRouting(named);
+	const base = routing?.base ?? named;
+	if (!catalogIds.includes(base)) return undefined;
+	const route = routing ? `@${hasCredentialShape(routing.upstream) ? "[redacted]" : routing.upstream}` : "";
+	return formatModelSelectorValue(`${base}${route}`, parsed.thinkingLevel);
+}
+
+/**
+ * A chain key or role name a message may print, else undefined: `default` and the built-in roles, or a key whose text
+ * the requested patterns (which the message prints already) hold: a role they name (`@role` or `role`), a model key
+ * equal to one of them but for a thinking suffix, a wildcard key whose prefix one of them starts with. Any other role
+ * name is configuration text.
+ */
+function quotableChainKey(key: string, requested: readonly string[]): string | undefined {
+	if (key === "default" || MODEL_ROLE_IDS.some(role => role === key)) return key;
+	const patterns = requested.flatMap(pattern => pattern.split(",").map(selector => selector.trim()));
+	const bases = patterns.map(pattern => splitThinkingSuffix(pattern, -1, MAX_THINKING_SUFFIX_OPTIONS).base);
+	if (isRetryFallbackWildcardKey(key)) {
+		const prefix = key.slice(0, -1);
+		return patterns.some(pattern => pattern.startsWith(prefix)) ? key : undefined;
+	}
+	if (isRetryFallbackModelKey(key)) {
+		return bases.includes(splitThinkingSuffix(key, -1, MAX_THINKING_SUFFIX_OPTIONS).base) ? key : undefined;
+	}
+	return bases.some(base => base === key || base === `@${key}`) ? key : undefined;
+}
+
+/**
+ * What a not-found message may print of `provenance` for a refused match on `model`, given the patterns the session
+ * was given (`requested`, which the message prints already): an entry by its quotable spelling, else its position,
+ * and its chain's key only when that is quotable; a role only when its name is, and its model only when that is.
+ * A wildcard entry is spelled only when its expansion is quotable and starts with the wildcard's prefix.
+ */
+export function quotableFallbackChainSource(
+	provenance: FallbackChainProvenance,
+	model: Model,
+	requested: readonly string[],
+): FallbackChainSource {
+	if (provenance.kind === "role") {
+		return {
+			kind: "role",
+			role: quotableChainKey(provenance.role, requested),
+			model: quotableSelector(provenance.selector, model),
+		};
+	}
+	const key = quotableChainKey(provenance.key, requested);
+	const entry = provenance.entry.trim();
+	if (!isRetryFallbackWildcardKey(entry)) {
+		const spelling = quotableSelector(entry, model);
+		return { kind: "entry", key, spelling, expansion: undefined, position: provenance.position };
+	}
+	const expansion = quotableSelector(provenance.expanded, model);
+	const spelled = expansion !== undefined && expansion.startsWith(entry.slice(0, -1));
+	return {
+		kind: "entry",
+		key,
+		spelling: spelled ? entry : undefined,
+		expansion: spelled ? expansion : undefined,
+		position: provenance.position,
+	};
 }
 
 /** Outcome of {@link resolveUnavailableModelReplacement} when the requested model's own chain owns it. */

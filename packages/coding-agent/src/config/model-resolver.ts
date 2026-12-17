@@ -833,13 +833,20 @@ export function swapsToUncredentialedProvider(
 }
 
 /**
- * The part of a fallback chain that asked for a match: an entry of `retry.fallbackChains["<key>"]`, as configured
- * (`expanded` is the model it named, which differs from `entry` for a wildcard), or the model of a role whose chain
- * it heads (`modelRoles.<role>`).
+ * The part of a fallback chain that asked for a refused match, as a message may print it: an entry of
+ * `retry.fallbackChains["<key>"]` by its spelling (a wildcard with its expansion) or else its 1-based position, or
+ * the model of a role whose chain it heads (`modelRoles.<role>`). Each string is undefined where configuration text
+ * may not be quoted; `quotableFallbackChainSource` (session/retry-fallback-chains) builds every value of this type.
  */
 export type FallbackChainSource =
-	| { kind: "entry"; key: string; entry: string; expanded: string }
-	| { kind: "role"; role: string; selector: string };
+	| {
+			kind: "entry";
+			key: string | undefined;
+			spelling: string | undefined;
+			expansion: string | undefined;
+			position: number;
+	  }
+	| { kind: "role"; role: string | undefined; model: string | undefined };
 
 /** A match {@link swapsToUncredentialedProvider} refused; `via` is set when a fallback chain asked for it. */
 export interface RefusedMatch {
@@ -849,9 +856,16 @@ export interface RefusedMatch {
 
 /** How a not-found message names the part of a fallback chain that asked for a match. */
 function describeFallbackChainSource(via: FallbackChainSource): string {
-	if (via.kind === "role") return `model role "${via.role}" ("${via.selector}")`;
-	const expansion = via.expanded === via.entry ? "" : ` (${via.expanded})`;
-	return `fallback chain entry "${via.entry}"${expansion} of "${via.key}"`;
+	if (via.kind === "role") {
+		const model = via.model === undefined ? "" : ` ("${via.model}")`;
+		return via.role === undefined ? `the model of a role not shown${model}` : `model role "${via.role}"${model}`;
+	}
+	const entry =
+		via.spelling === undefined
+			? `${via.position}`
+			: `"${via.spelling}"${via.expansion === undefined ? "" : ` (${via.expansion})`}`;
+	const key = via.key === undefined ? "a chain whose key is not shown" : `"${via.key}"`;
+	return `fallback chain entry ${entry} of ${key}`;
 }
 
 /**
