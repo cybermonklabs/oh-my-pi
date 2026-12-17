@@ -1175,6 +1175,49 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(modelsCalls).toBe(0);
 	});
 
+	test.each([
+		{ provider: "commandcode", listing: ["glm-5"], judges: [] },
+		{ provider: "opencode-zen", listing: ["glm-5"], judges: [] },
+		{
+			provider: "commandcode",
+			listing: ["glm-5", "typesafe/jev"],
+			judges: [{ id: "typesafe/jev", wire: "typesafe/jev" }],
+		},
+		{ provider: "opencode-zen", listing: ["glm-5", "jev-1.13"], judges: [{ id: "jev-1.13", wire: "jev-1.13" }] },
+	])(
+		"offers $provider's seed judges at a proxy listing $listing only as listed",
+		async ({ provider, listing, judges }) => {
+			// An authored seed (Command Code's typesafe/jev, OpenCode Zen's jev-1.13 and jev-1.13-free)
+			// is a bundled judge row. A proxy serves it only when it lists it, so neither the bundled
+			// row nor the model manager's merge may offer an unlisted one there.
+			writeRawModelsJson({ [provider]: { baseUrl: "https://gateway.example/v1", ["api" + "Key"]: "gateway-key" } });
+			const fetch: FetchImpl = async input => {
+				const url = new URL(String(input));
+				if (url.host === "catalog.stencil.so") return Response.json({}, { status: 503 });
+				if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+				return Response.json({ data: listing.map(id => ({ id })) });
+			};
+			const offeredJudges = (registry: ModelRegistry): readonly { id: string; wire: string }[] =>
+				registry
+					.getAvailable("judge")
+					.filter(model => model.provider === provider)
+					.map(model => ({ id: model.id, wire: model.requestModelId ?? model.id }));
+
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch });
+			await registry.refreshProvider(provider, "online");
+			expect(registry.find(provider, "glm-5")).toBeDefined();
+			expect(offeredJudges(registry)).toEqual(judges);
+
+			// Command Code's cached roster is read back at startup: a restart offers the same judges.
+			if (provider === "commandcode") {
+				const offline: FetchImpl = async input => {
+					throw new Error(`Unexpected request: ${String(input)}`);
+				};
+				expect(offeredJudges(new ModelRegistry(authStorage, modelsJsonPath, { fetch: offline }))).toEqual(judges);
+			}
+		},
+	);
+
 	test("a non-generated provider at a custom endpoint keeps its discovered model", async () => {
 		// lm-studio is not a generated provider, so the redirect filter must skip
 		// it (the isGeneratedProvider gate). Removing the gate filters its roster

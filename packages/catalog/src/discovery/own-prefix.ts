@@ -1,4 +1,5 @@
 import { isProviderCatalogEndpointUrl } from "../compat/catalog-endpoint";
+import { seedModels } from "../compat/providers";
 import { getBundledModel, getBundledModels, isGeneratedProvider } from "../models";
 import { toModelSpec } from "../provider-models/bundled-references";
 import type { Api, ModelSpec, ThinkingConfig } from "../types";
@@ -26,6 +27,27 @@ export function bareListingId(provider: string, listedId: string): string | unde
 		ownPrefixedCatalogs.set(provider, ownPrefixed);
 	}
 	return ownPrefixed ? undefined : listedId.slice(prefix.length);
+}
+
+/** These managers use seedsServedAt to reconcile authored seeds with their endpoint's listing. */
+const listedSeedProviders: Record<string, true> = {
+	openai: true,
+	commandcode: true,
+	"opencode-zen": true,
+	"opencode-go": true,
+};
+const seedIdSets = new Map<string, ReadonlySet<string>>();
+
+/** Seed rows that only the endpoint (not the bundle or the shared catalog) may offer. */
+export function listedOnlySeedIds(provider: string, baseUrl: string | undefined): ReadonlySet<string> | undefined {
+	if (listedSeedProviders[provider] !== true) return undefined;
+	if (baseUrl === undefined || isProviderCatalogEndpointUrl(provider, baseUrl)) return undefined;
+	let ids = seedIdSets.get(provider);
+	if (ids === undefined) {
+		ids = new Set(seedModels(provider).map(seed => seed.id));
+		seedIdSets.set(provider, ids);
+	}
+	return ids.size === 0 ? undefined : ids;
 }
 
 /**

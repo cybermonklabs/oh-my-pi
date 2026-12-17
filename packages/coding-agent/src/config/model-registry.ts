@@ -26,11 +26,13 @@ import {
 	clampsContextOverride,
 	resolveMaxContextWindow,
 } from "@oh-my-pi/pi-catalog/compat/context-window";
+import { listedOnlySeedIds } from "@oh-my-pi/pi-catalog/discovery/own-prefix";
 import { applyCatalogMetrics, CatalogMetricsIndex, catalogMetricsOf } from "@oh-my-pi/pi-catalog/identity/metrics";
 import { getModelCacheWriteStats, readModelCache, retainModelCacheConnection } from "@oh-my-pi/pi-catalog/model-cache";
 import {
 	createModelManager,
 	fingerprintStaticModels,
+	listedModelCacheTag,
 	type ModelManagerOptions,
 	type ModelRefreshStrategy,
 } from "@oh-my-pi/pi-catalog/model-manager";
@@ -1567,8 +1569,13 @@ export class ModelRegistry {
 	#loadBuiltInModels(overrides: Map<string, ProviderOverride>, providerFilter?: ReadonlySet<string>): Model<Api>[] {
 		return getBundledProviders().flatMap(provider => {
 			if (providerFilter && !providerFilter.has(provider)) return [];
-			const models = getBundledModels(provider as Parameters<typeof getBundledModels>[0]) as Model<Api>[];
+			let models = getBundledModels(provider as Parameters<typeof getBundledModels>[0]) as Model<Api>[];
 			const providerOverride = overrides.get(provider);
+			const listedOnly = listedOnlySeedIds(
+				provider,
+				this.#runtimeProviderOverrides.get(provider)?.baseUrl ?? providerOverride?.baseUrl,
+			);
+			if (listedOnly) models = models.filter(model => !listedOnly.has(model.id));
 
 			return models.map(m => {
 				if (!providerOverride) return m;
@@ -1715,6 +1722,9 @@ export class ModelRegistry {
 				omittedHeaderIds.size > 0 || sharedCatalogProvider
 					? (getBundledModels(providerId as Parameters<typeof getBundledModels>[0]) as Model<Api>[])
 					: undefined;
+			const listedOnly = listedOnlySeedIds(providerId, this.#descriptorBaseUrl(providerId));
+			const listingTag = listedModelCacheTag(listedOnly);
+			const legacySeedIds = cache.staticFingerprint.endsWith(listingTag) ? undefined : listedOnly;
 			// Every shared-catalog manager layers the catalog additively
 			// (`#collectBuiltInModelManagerOptions`), authoritative or not.
 			const bundledFingerprint = bundledModels
@@ -1726,16 +1736,19 @@ export class ModelRegistry {
 			// A matching cache may contain provider-endpoint overrides. Strip
 			// same-id rows only across a bundled-catalog upgrade, where the
 			// additive shared catalog must not replace the new bundled metadata.
-			const additiveCacheStaticMismatch =
-				additiveSharedCatalogProvider &&
+			const cacheMatchesBundledFingerprint =
 				bundledFingerprint !== undefined &&
-				cache.staticFingerprint !== bundledFingerprint &&
-				!cache.staticFingerprint.startsWith(`${bundledFingerprint}:drop:`);
+				(cache.staticFingerprint === bundledFingerprint ||
+					cache.staticFingerprint === bundledFingerprint + listingTag ||
+					cache.staticFingerprint.startsWith(`${bundledFingerprint}:drop:`));
+			const additiveCacheStaticMismatch =
+				additiveSharedCatalogProvider && bundledFingerprint !== undefined && !cacheMatchesBundledFingerprint;
 			const bundledById = bundledModels
 				? new Map(bundledModels.map(bundledModel => [bundledModel.id, bundledModel]))
 				: undefined;
 			const models: Model<Api>[] = [];
 			for (const cachedModel of cache.models) {
+				if (legacySeedIds?.has(cachedModel.id)) continue;
 				// Shared catalog rows can be projected under another provider id.
 				// That changes policy inputs, so only this projection is rebuilt;
 				// same-provider materialized cache rows stay on the zero-build path.
@@ -1777,10 +1790,6 @@ export class ModelRegistry {
 			const cachedModels = this.#applyHardcodedModelPolicies(resolved);
 			modelsByProvider.set(providerId, cachedModels);
 			if (sharedCatalogProvider) {
-				const cacheMatchesBundledFingerprint =
-					bundledFingerprint !== undefined &&
-					(cache.staticFingerprint === bundledFingerprint ||
-						cache.staticFingerprint.startsWith(`${bundledFingerprint}:drop:`));
 				const cachedSnapshotMatchesBundled =
 					bundledModels !== undefined &&
 					fingerprintStaticModels(cache.models) === fingerprintStaticModels(bundledModels);

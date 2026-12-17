@@ -86,6 +86,13 @@ export interface ModelManagerOptions<TApi extends Api = Api, TModelsDevPayload =
 	/** Cached model ids whose presence forces refresh when the static or migration-policy fingerprint changes. */
 	dropCachedModelIdsOnStaticMismatch?: readonly string[];
 	/**
+	 * Ids offered only when the endpoint lists them: the provider's authored seed rows at an
+	 * endpoint redirected away from its own (`listedOnlySeedIds`). After the static, cache and
+	 * dynamic merge such a row stays only when this cycle's listing holds it or, with no
+	 * successful fetch, the cached snapshot does; the static catalog alone never keeps it.
+	 */
+	listedOnlyModelIds?: ReadonlySet<string>;
+	/**
 	 * Trusted, provider-wide request headers that can be safely re-derived at
 	 * cache-read time. The cache never persists their values. Models whose live
 	 * headers matched this record at write time can survive offline reads without
@@ -262,6 +269,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 			: undefined;
 	const cache = readModelCache<TApi>(cacheProviderId, ttlMs, now, dbPath);
 	const dynamicModelsAuthoritative = options.dynamicModelsAuthoritative ?? false;
+	const listingTag = listedModelCacheTag(options.listedOnlyModelIds);
 	const isAuthoritativeDynamicCache = dynamicModelsAuthoritative && (cache?.payloadAuthoritative ?? false);
 	const restoredCache = restoreCachedModelHeaders(
 		cache?.models ?? [],
@@ -272,7 +280,12 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 		restorableHeaderFallback,
 		options.restoreCachedHeaders,
 	);
-	const usableCachedModels = restoredCache.models.filter(model => !restoredCache.unresolvedModelIds.has(model.id));
+	const cacheProvesListings = !!cache?.staticFingerprint.endsWith(listingTag);
+	const usableCachedModels = restoredCache.models.filter(
+		model =>
+			!restoredCache.unresolvedModelIds.has(model.id) &&
+			(cacheProvesListings || !options.listedOnlyModelIds?.has(model.id)),
+	);
 	const cacheHasUnresolvedHeaders = restoredCache.unresolvedModelIds.size > 0;
 	const mergeAuthority: DynamicMergeAuthority = {
 		input: options.dynamicInputAuthoritative ?? false,
@@ -290,9 +303,9 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	// Endpoint-migration policy is cache identity: adding an id must invalidate
 	// matching-static-catalog caches written by the prior resolver.
 	const staticFingerprint =
-		cacheDropIds && cacheDropIds.length > 0
+		(cacheDropIds && cacheDropIds.length > 0
 			? `${staticCatalogFingerprint}:drop:${Bun.hash(cacheDropIds.join("\0")).toString(36)}`
-			: staticCatalogFingerprint;
+			: staticCatalogFingerprint) + listingTag;
 	const cacheFingerprintMatches = cache?.staticFingerprint === staticFingerprint && staticFingerprint.length > 0;
 	// A matching cache was written against this static catalog under the same
 	// additive policy, so its same-id rows are live discovery merged over the
@@ -404,12 +417,19 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 		fetchedDynamicModels?.explicitKindModels,
 		true,
 	);
+	// A listed-only row (a seed at a redirected endpoint) stays only when this cycle's listing,
+	// or with no successful fetch the cache, holds it; a static or shared-catalog row does not.
+	const offeredModels = withoutUnlistedModels(
+		mergedModels,
+		dynamicFetchSucceeded ? dynamicModels : preparedCacheModels,
+		options.listedOnlyModelIds,
+	);
 	const models = collapseBuiltVariants(
 		authoritativeDynamicFetchSucceeded
-			? retainModelIds(mergedModels, dynamicModels)
+			? retainModelIds(offeredModels, dynamicModels)
 			: !dynamicFetchSucceeded && isAuthoritativeDynamicCache && usableCachedModels.length > 0
-				? retainModelIds(mergedModels, usableCachedModels)
-				: mergedModels,
+				? retainModelIds(offeredModels, usableCachedModels)
+				: offeredModels,
 	);
 	const resolutionAuthoritative = !hasRemoteFetcher || remoteResolutionComplete || shouldUseFreshCacheAsAuthoritative;
 	const remoteUpdatedAt = anyRemoteFetchSucceeded ? now() : undefined;
@@ -448,8 +468,11 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				restorableHeaderFallback,
 				options.restoreCachedHeaders,
 			);
+			const latestProvesListings = (latestCache ?? cache)?.staticFingerprint.endsWith(listingTag);
 			const latestUsableCacheModels = latestRestoredCache.models.filter(
-				model => !latestRestoredCache.unresolvedModelIds.has(model.id),
+				model =>
+					!latestRestoredCache.unresolvedModelIds.has(model.id) &&
+					(latestProvesListings || !options.listedOnlyModelIds?.has(model.id)),
 			);
 			const preparedLatestCacheModels = prepareCacheModelsForStaticMismatch(
 				latestUsableCacheModels,
@@ -468,10 +491,15 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				modelsDevModels,
 				mergeAuthority,
 			);
+			const offeredFallbackModels = withoutUnlistedModels(
+				mergedFallbackModels,
+				preparedLatestCacheModels,
+				options.listedOnlyModelIds,
+			);
 			const fallbackSnapshotModels = collapseBuiltVariants(
 				isAuthoritativeDynamicCache && latestUsableCacheModels.length > 0
-					? retainModelIds(mergedFallbackModels, latestUsableCacheModels)
-					: mergedFallbackModels,
+					? retainModelIds(offeredFallbackModels, latestUsableCacheModels)
+					: offeredFallbackModels,
 			);
 			if (
 				latestRestoredCache.unresolvedModelIds.size === 0 &&
@@ -706,6 +734,25 @@ function retainModelIds<TApi extends Api>(
 	if (models.length === 0) return [];
 	const retainedIds = new Set(retainedModels.map(model => model.id));
 	return models.filter(model => modelKind(model) !== "chat" || retainedIds.has(model.id));
+}
+
+/**
+ * `models` without each row `listedOnlyIds` names that `listedModels`, the endpoint's
+ * listing or the cached snapshot of one, does not hold.
+ */
+function withoutUnlistedModels<TApi extends Api>(
+	models: readonly Model<TApi>[],
+	listedModels: readonly Model<TApi>[],
+	listedOnlyIds: ReadonlySet<string> | undefined,
+): readonly Model<TApi>[] {
+	if (!listedOnlyIds || models.length === 0) return models;
+	const listedIds = new Set(listedModels.map(model => model.id));
+	return models.filter(model => !listedOnlyIds.has(model.id) || listedIds.has(model.id));
+}
+
+/** Older snapshots may contain these rows from the bundle rather than the listing. */
+export function listedModelCacheTag(ids: ReadonlySet<string> | undefined): string {
+	return ids?.size ? `:listed:${Bun.hash([...ids].join("\0")).toString(36)}` : "";
 }
 
 const MODEL_CACHE_FINGERPRINT_VERSION = `merge-v5:${VERSION}`;

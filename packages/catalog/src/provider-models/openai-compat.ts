@@ -24,7 +24,7 @@ import {
 	withOpenAICompatibleDiscoveryTimeout,
 } from "../discovery/openai-compatible";
 import { isListedUnderOwnPrefix, isSentUnderOwnPrefix } from "../discovery/listed-wire-id";
-import { ListingRoster, seedsServedAt } from "../discovery/own-prefix";
+import { ListingRoster, listedOnlySeedIds, seedsServedAt } from "../discovery/own-prefix";
 import { Effort, THINKING_EFFORTS } from "../effort";
 import { FIREWORKS_FAST_SUFFIX, toFireworksPublicModelId } from "../fireworks-model-id";
 import { getBundledModelReferenceIndex } from "../identity/bundled";
@@ -1105,9 +1105,11 @@ export function openaiModelManagerOptions(config?: OpenAIModelManagerConfig): Mo
 		mapModel: mapWithBundledReference,
 	});
 	const fetchDiscovered = options.fetchDynamicModels;
-	if (!fetchDiscovered) return options;
+	const listedOnlyModelIds = listedOnlySeedIds("openai", config?.baseUrl);
+	if (!fetchDiscovered) return { ...options, listedOnlyModelIds };
 	return {
 		...options,
+		listedOnlyModelIds,
 		fetchDynamicModels: async () => appendUnbundledSeedModels("openai", config?.baseUrl, await fetchDiscovered()),
 	};
 }
@@ -3417,6 +3419,8 @@ function openCodeModelManagerOptions(
 		providerId,
 		cacheProviderId: resolveModelCacheProviderId(providerId, { apiKey, baseUrl: discoveryBaseUrl }),
 		dynamicModelsAuthoritative: true,
+		// A proxy serves only the seeds it lists: a bundled seed row alone is not offered there.
+		listedOnlyModelIds: listedOnlySeedIds(providerId, config?.baseUrl),
 		// Per-id route pins and capability migrations are cache identity:
 		// without this, rows cached before a correction keep the stale route or
 		// thinking surface until TTL expiry (#8957, #9960, #10543).
@@ -7948,6 +7952,8 @@ export function commandCodeModelManagerOptions(config?: CommandCodeModelManagerC
 			baseUrl: config?.baseUrl,
 		}),
 		dynamicModelsAuthoritative: true,
+		// A proxy serves only the seeds it lists: a bundled seed row alone is not offered there.
+		listedOnlyModelIds: listedOnlySeedIds("commandcode", config?.baseUrl),
 		fetchDynamicModels: async () => {
 			const discovered = await fetchOpenAICompatibleModels<Api>({
 				api: "openai-completions",
