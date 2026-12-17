@@ -520,9 +520,15 @@ function mapWithBundledReference<TApi extends Api>(
 	}
 	// Generic `/models` rows describe the chat roster. Do not make a bundled
 	// runner kind look endpoint-authored merely because its metadata is reused.
-	const { kind: _inheritedKind, ...chatReference } = reference;
+	// Another provider's row lends its metadata but not its wire ids: its alias
+	// target and routed effort ids (Cursor's `gpt-5.6-sol-none-fast`) name models
+	// on that provider's endpoint, not ones this endpoint listed.
+	const { kind: _inheritedKind, requestModelId, thinking, ...chatReference } = reference;
+	const borrowed = reference.provider !== defaults.provider;
 	return {
 		...chatReference,
+		...(!borrowed && requestModelId !== undefined && { requestModelId }),
+		...(thinking && { thinking: borrowed ? withoutEffortRouting(thinking) : thinking }),
 		id: defaults.id,
 		name,
 		api: defaults.api,
@@ -531,6 +537,12 @@ function mapWithBundledReference<TApi extends Api>(
 		contextWindow: toPositiveNumber(entry.context_length, reference.contextWindow),
 		maxTokens: toPositiveNumber(entry.max_completion_tokens, reference.maxTokens),
 	};
+}
+
+/** `thinking` without its routed effort ids. */
+function withoutEffortRouting(thinking: ThinkingConfig): ThinkingConfig {
+	const { effortRouting: _routing, ...unrouted } = thinking;
+	return unrouted;
 }
 
 /**

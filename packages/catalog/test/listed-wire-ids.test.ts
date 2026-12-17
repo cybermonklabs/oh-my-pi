@@ -15,7 +15,9 @@ import { describe, expect, test } from "bun:test";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import {
 	aimlApiModelManagerOptions,
+	nanoGptModelManagerOptions,
 	openaiModelManagerOptions,
+	yoloAutoModelManagerOptions,
 } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import type { FetchImpl, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 
@@ -217,4 +219,21 @@ describe("discovery sends only ids the endpoint listed", () => {
 			await checkCase(makeCase(family, rowForm, siblingForm, seed));
 		},
 	);
+});
+
+describe("a bundled reference from another provider lends no wire ids", () => {
+	test.each([
+		{ provider: "yolo-auto", options: yoloAutoModelManagerOptions },
+		{ provider: "nanogpt", options: nanoGptModelManagerOptions },
+	])("$provider offers a listed id it borrows Cursor's row for, sent as listed", async ({ provider, options }) => {
+		// Cursor's row sends `gpt-5.6-sol-fast` as `gpt-5.6-sol-none-fast` and routes efforts to
+		// its own wire ids; those belong to Cursor's endpoint, not to this one's listing.
+		expect(getBundledModel("cursor", "gpt-5.6-sol-fast")?.requestModelId).toBe("gpt-5.6-sol-none-fast");
+		expect(getBundledModel(provider, "gpt-5.6-sol-fast")).toBeUndefined();
+		const fetch: FetchImpl = async () => Response.json({ data: [{ id: "gpt-5.6-sol-fast" }] });
+		const rows = (await options({ apiKey: "k", fetch }).fetchDynamicModels?.()) ?? [];
+		const row = rows.find(candidate => candidate.id === "gpt-5.6-sol-fast");
+		expect(row && (row.requestModelId ?? row.id)).toBe("gpt-5.6-sol-fast");
+		expect(row?.thinking?.effortRouting).toBeUndefined();
+	});
 });
