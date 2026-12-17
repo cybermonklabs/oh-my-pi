@@ -1241,8 +1241,6 @@ export function projectOpenAIProReasoningAliases(models: readonly ModelSpec<Api>
 // 1b. GMI Cloud
 // ---------------------------------------------------------------------------
 
-const GMI_CLOUD_BASE_URL = "https://api.gmi-serving.com/v1";
-
 export interface GmiCloudModelManagerConfig {
 	apiKey?: string;
 	baseUrl?: string;
@@ -1299,8 +1297,8 @@ export function gmiCloudModelManagerOptions(
 	return createOpenAICompatibleModelManagerOptions({
 		api: "openai-completions",
 		providerId: "gmi-cloud",
-		defaultBaseUrl: GMI_CLOUD_BASE_URL,
-		cacheProviderId: resolveModelCacheProviderId("gmi-cloud"),
+		defaultBaseUrl: getDefaultModelDiscoveryBaseUrl("gmi-cloud")!,
+		cacheProviderId: resolveModelCacheProviderId("gmi-cloud", { baseUrl: config?.baseUrl }),
 		config,
 		requireApiKey: true,
 		mapModel: mapGmiCloudModel,
@@ -5053,7 +5051,8 @@ export function coreWeaveModelManagerOptions(
 	return createOpenAICompatibleModelManagerOptions({
 		api: "openai-completions",
 		providerId: "coreweave",
-		defaultBaseUrl: "https://api.inference.wandb.ai/v1",
+		defaultBaseUrl: getDefaultModelDiscoveryBaseUrl("coreweave")!,
+		cacheProviderId: resolveModelCacheProviderId("coreweave", { baseUrl: config?.baseUrl }),
 		config,
 		headers: () => coreWeaveProjectHeaders(Bun.env),
 		requireApiKey: true,

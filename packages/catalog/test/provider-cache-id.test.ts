@@ -17,6 +17,8 @@ test("lightweight cache resolver matches scoped descriptor inputs", () => {
 		{ providerId: "opencode-go", baseUrl: "https://opencode.example/go" },
 		{ providerId: "opencode-zen", baseUrl: "https://opencode.example/zen/v1/" },
 		{ providerId: "vllm", baseUrl: "http://vllm.example:8000/v1" },
+		{ providerId: "coreweave", baseUrl: "https://gateway.example/v1" },
+		{ providerId: "gmi-cloud", baseUrl: "https://gateway.example/v1/" },
 	] as const;
 	for (const { providerId, baseUrl } of cases) {
 		const descriptor = PROVIDER_DESCRIPTORS.find(candidate => candidate.providerId === providerId);
@@ -64,9 +66,14 @@ test("Muse Code cache scope changes with subscription credentials and endpoints"
 });
 
 test("canonical-reference consumers invalidate pre-isolation cache rows", () => {
-	for (const providerId of ["gmi-cloud", "siliconflow", "siliconflow-cn"]) {
+	for (const providerId of ["siliconflow", "siliconflow-cn"]) {
 		expect(resolveModelCacheProviderId(providerId)).toBe(`${providerId}:models-v1`);
 	}
+	// GMI Cloud's namespace follows its endpoint, and reads neither earlier namespace.
+	const gmi = resolveModelCacheProviderId("gmi-cloud");
+	expect(["gmi-cloud", "gmi-cloud:models-v1"]).not.toContain(gmi);
+	expect(resolveModelCacheProviderId("gmi-cloud", { baseUrl: "https://api.gmi-serving.com/v1/" })).toBe(gmi);
+	expect(resolveModelCacheProviderId("gmi-cloud", { baseUrl: "https://gateway.example/v1" })).not.toBe(gmi);
 });
 
 test("ollama cache scope preserves reverse-proxy path prefixes", () => {
