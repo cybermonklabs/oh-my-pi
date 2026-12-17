@@ -3275,8 +3275,6 @@ describe("--verify-compose removes only its own rerun worktree", () => {
 				archiveRepo: FORK_REPO,
 				rerunToken: path.basename(taken.run),
 			}).catch((error: unknown) => error);
-			process.env.TMPDIR = callerTmp;
-
 			expect({ canary: await Bun.file(taken.canary).exists() }).toEqual({ canary: true });
 			expect(await Bun.file(taken.canary).text()).toBe("untracked\n");
 			expect(await Bun.file(path.join(taken.run, RERUN_MARKER)).text()).toBe(taken.marker ?? "");
@@ -3288,7 +3286,10 @@ describe("--verify-compose removes only its own rerun worktree", () => {
 				],
 			});
 		} finally {
-			process.env.TMPDIR = callerTmp;
+			// TMPDIR as the test found it. Unset in CI (ts.sh runs `bun test` under env -i), where assigning undefined
+			// would set the string "undefined", the directory every later test's mkdtemp then looks for.
+			if (callerTmp === undefined) delete process.env.TMPDIR;
+			else process.env.TMPDIR = callerTmp;
 			await removeWorktreesUnder(repoRoot, root);
 			for (const directory of [tmp, repoRoot]) await fs.rm(directory, { recursive: true, force: true });
 		}
