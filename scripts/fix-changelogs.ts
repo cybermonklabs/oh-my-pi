@@ -1,9 +1,13 @@
 #!/usr/bin/env bun
 
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import { $, Glob } from "bun";
 
 const CHANGELOG_GLOB = "packages/*/CHANGELOG.md";
+/** {@link CHANGELOG_GLOB} as a pattern for the paths git lists. */
+const CHANGELOG_PATH_PATTERN = /^packages\/[^/]+\/CHANGELOG\.md$/;
 const ORDERED_SECTION_TITLES = ["Breaking Changes", "Added", "Changed", "Fixed", "Removed"] as const;
 const CHANGELOG_BASELINE_REF = "refs/clog";
 const CHANGELOG_BASELINE_NAME = "clog";
@@ -86,18 +90,30 @@ export interface ReleaseOptions {
 	date?: string;
 	/** The edits the release owner gives (`--edit`), the only way a changed released bullet moves. */
 	edits?: GivenEdit[];
+	/** The changelogs moved since the release (`--renamed`): each published path with the tree's path that releases it. */
+	renames?: GivenRename[];
 }
 
 /**
  * `--edit <changelog> <released category> <released text> <tree category> <tree text>`: in that one changelog, the
  * released bullet of that category and whole text became the `[Unreleased]` bullet of the other category and whole
- * text. Each side must name exactly one occurrence. A category is a `### ` heading's title, `""` above the first.
+ * text. The tree side must name exactly one occurrence; identical released copies are one bullet to it, so it pairs
+ * the first left unmatched. A category is a `### ` heading's title, `""` above the first.
  */
 export interface GivenEdit {
 	path: string;
 	fromCategory: string;
 	from: string;
 	toCategory: string;
+	to: string;
+}
+
+/**
+ * `--renamed <released changelog> <tree changelog>`: the published commit's changelog at `from` is the tree's at `to`,
+ * so `--release` reads the bullets it released at `from` and moves them in `to`.
+ */
+export interface GivenRename {
+	from: string;
 	to: string;
 }
 
@@ -148,6 +164,7 @@ interface CliOptions {
 	releasedAt?: string;
 	releasedOn?: string;
 	edits: GivenEdit[];
+	renames: GivenRename[];
 	verifyCompose?: string;
 }
 
@@ -971,7 +988,7 @@ export interface ReleasedChangelogContent {
 	editedItems: EditedItem[];
 	/** One entry for each released bullet no `[Unreleased]` bullet matched and no `--edit` paired. */
 	missingItems: CategorizedText[];
-	/** Each given edit that names no single occurrence, with the reason; it paired nothing. */
+	/** Each given edit that pairs nothing, with the reason: no released bullet left, or not exactly one tree bullet. */
 	refusedEdits: { edit: GivenEdit; reason: string }[];
 }
 
@@ -979,9 +996,10 @@ export interface ReleasedChangelogContent {
  * Move the `[Unreleased]` bullets that match `releasedItems` (category and whole text, as a multiset) into a new
  * `## [title] - date` section: each released bullet takes one matching bullet, in file order, to the same place
  * (above the first category heading, or under the same category). Then each of `givenEdits` (this changelog's
- * `--edit`s, in order) pairs the one released bullet still unmatched of its released category and text with the one
- * `[Unreleased]` bullet still untaken of its tree category and text, which moves, under its own category; an edit
- * that finds zero or more than one on either side pairs nothing and is refused. Bullets nothing takes stay in
+ * `--edit`s, in order) pairs the first released bullet still unmatched of its released category and text (identical
+ * copies, so which one is no choice) with the one `[Unreleased]` bullet still untaken of its tree category and text,
+ * which moves, under its own category; an edit that finds no released bullet, or zero or more than one tree bullet,
+ * pairs nothing and is refused. A released copy no edit pairs stays missing. Bullets nothing takes stay in
  * `[Unreleased]`. `missingItems` holds each released bullet that took nothing; the content is unchanged when nothing
  * moved. Throws when the changelog already has a `[title]` section: that release's bullets left `[Unreleased]` before.
  */
@@ -1011,23 +1029,19 @@ export function releaseChangelogContent(
 	const editedItems: EditedItem[] = [];
 	const refusedEdits: { edit: GivenEdit; reason: string }[] = [];
 	for (const edit of givenEdits) {
-		const froms = missingItems.filter(
+		const from = missingItems.find(
 			released => released.category === edit.fromCategory && released.text === edit.from,
 		);
 		const tos = items.filter(
 			entry => !chosen.has(entry) && entry.category === edit.toCategory && entry.text === edit.to,
 		);
-		const [from] = froms;
 		const [to] = tos;
-		if (froms.length !== 1 || tos.length !== 1 || !from || !to) {
-			const reason =
-				froms.length === 0
-					? `no released bullet of that category and text is left unmatched in ${edit.path}`
-					: froms.length > 1
-						? `${froms.length} released bullets of that category and text are left unmatched in ${edit.path}; it must name exactly one`
-						: tos.length === 0
-							? `no [Unreleased] bullet of that category and text is left to take in ${edit.path}`
-							: `${tos.length} [Unreleased] bullets of that category and text are left to take in ${edit.path}; it must name exactly one`;
+		if (!from || tos.length !== 1 || !to) {
+			const reason = !from
+				? `no released bullet of that category and text is left unmatched in ${edit.path}`
+				: tos.length === 0
+					? `no [Unreleased] bullet of that category and text is left to take in ${edit.path}`
+					: `${tos.length} [Unreleased] bullets of that category and text are left to take in ${edit.path}; it must name exactly one`;
 			refusedEdits.push({ edit, reason });
 			continue;
 		}
@@ -1313,13 +1327,21 @@ async function changelogDiff(repoRoot: string, since: string, paths: readonly st
 	return git(["diff", "--unified=0", "--no-color", "--no-ext-diff", since, "--", ...paths], repoRoot);
 }
 
+/** The date of a version's `-sami.YYYYMMDD-HHMMSS` stamp, `YYYY-MM-DD`; undefined for a version without one. */
+function stampDate(version: string): string | undefined {
+	const stamp = version.match(/-sami\.(\d{4})(\d{2})(\d{2})-\d{6}$/);
+	return stamp ? `${stamp[1]}-${stamp[2]}-${stamp[3]}` : undefined;
+}
+
+/** A commit's commit date in UTC, `YYYY-MM-DD`. */
+async function commitUtcDate(repoRoot: string, commit: string): Promise<string> {
+	const committed = (await git(["show", "-s", "--format=%cI", commit], repoRoot)).trim();
+	return new Date(committed).toISOString().slice(0, 10);
+}
+
 /** The release's section date: the given one, else the version's sami stamp, else the commit's UTC commit date. */
 async function releaseDate(repoRoot: string, release: ReleaseOptions): Promise<string> {
-	if (release.date) return release.date;
-	const stamp = release.version.match(/-sami\.(\d{4})(\d{2})(\d{2})-\d{6}$/);
-	if (stamp) return `${stamp[1]}-${stamp[2]}-${stamp[3]}`;
-	const committed = (await git(["show", "-s", "--format=%cI", release.commit], repoRoot)).trim();
-	return new Date(committed).toISOString().slice(0, 10);
+	return release.date ?? stampDate(release.version) ?? (await commitUtcDate(repoRoot, release.commit));
 }
 
 /**
@@ -1332,6 +1354,103 @@ function refuseCarriageReturn(changelogPath: string, content: string): void {
 		`${changelogPath}: holds a CR byte (CRLF line endings?). The fixer reads and writes LF-only changelogs and does ` +
 			"not rewrite this one: convert it to LF in a commit of its own, then run again. Nothing was written.",
 	);
+}
+
+/** The published commit's changelog a tree changelog releases: its path there (its own, or a `--renamed` source) and content. */
+interface ReleasedChangelog {
+	path: string;
+	content: string;
+}
+
+/**
+ * Match the published commit's package changelogs with the tree's (`treePaths`): each by its own path, or by a
+ * `--renamed` from its published path to its path in the tree. `problems` names each `--renamed` that names no moved
+ * changelog, and each published changelog whose `[Unreleased]` holds bullets and that the tree has under neither: a
+ * deleted changelog would lose those published bullets, and a moved one needs its `--renamed`.
+ */
+async function releasedChangelogs(
+	repoRoot: string,
+	commit: string,
+	treePaths: readonly string[],
+	renames: readonly GivenRename[],
+): Promise<{ byTreePath: Map<string, ReleasedChangelog>; problems: string[] }> {
+	const short = commit.slice(0, 12);
+	const releasedPaths = (await git(["ls-tree", "-r", "--name-only", commit, "--", "packages"], repoRoot))
+		.split("\n")
+		.filter(candidate => CHANGELOG_PATH_PATTERN.test(candidate));
+	const problems: string[] = [];
+	const sourceByTreePath = new Map<string, string>();
+	for (const { from, to } of renames) {
+		const problem = !releasedPaths.includes(from)
+			? `${from} is not a changelog of ${short}`
+			: treePaths.includes(from)
+				? `${from} is still a changelog of this tree`
+				: !treePaths.includes(to)
+					? `${to} is not a changelog of this tree`
+					: releasedPaths.includes(to)
+						? `${to} is a changelog of ${short} too`
+						: sourceByTreePath.has(to) || [...sourceByTreePath.values()].includes(from)
+							? "another --renamed names one of its changelogs"
+							: undefined;
+		if (problem === undefined) sourceByTreePath.set(to, from);
+		else problems.push(`--renamed ${from} ${to}: ${problem}`);
+	}
+	const byTreePath = new Map<string, ReleasedChangelog>();
+	for (const treePath of treePaths) {
+		const source = sourceByTreePath.get(treePath) ?? (releasedPaths.includes(treePath) ? treePath : undefined);
+		if (source === undefined) continue;
+		byTreePath.set(treePath, { path: source, content: await git(["show", `${commit}:${source}`], repoRoot) });
+	}
+	const accounted = new Set([...byTreePath.values()].map(released => released.path));
+	for (const releasedPath of releasedPaths.filter(candidate => !accounted.has(candidate))) {
+		const pending = unreleasedItems(await git(["show", `${commit}:${releasedPath}`], repoRoot)).length;
+		if (pending === 0) continue;
+		problems.push(
+			`${releasedPath}: ${short}'s [Unreleased] holds ${pending} bullet(s), and this tree has no such changelog. A ` +
+				`deleted changelog stops the compose; for a moved one, give --renamed ${releasedPath} <its path in this tree>.`,
+		);
+	}
+	return { byTreePath, problems };
+}
+
+/**
+ * `git diff --unified=0` from `released` (the published commit's changelog) to the tree's at `treePath`, and how to
+ * name that diff: `git diff <commit> -- <path>` for one path, a `--no-index` diff of the two files for a moved one.
+ */
+async function releasedFileDiff(
+	repoRoot: string,
+	commit: string,
+	released: ReleasedChangelog,
+	treePath: string,
+): Promise<{ text: string; name: string }> {
+	const short = commit.slice(0, 12);
+	if (released.path === treePath) {
+		return {
+			text:
+				(await gitMaybe(
+					["diff", "--unified=0", "--no-color", "--no-ext-diff", commit, "--", treePath],
+					repoRoot,
+				)) ?? "",
+			name: `git diff ${short} -- ${treePath}`,
+		};
+	}
+	const directory = await fs.mkdtemp(path.join(os.tmpdir(), "fix-changelogs-"));
+	try {
+		const releasedFile = path.join(directory, "released.md");
+		await Bun.write(releasedFile, released.content);
+		const result =
+			await $`git -c core.fsmonitor=false diff --no-index --unified=0 --no-color --no-ext-diff -- ${releasedFile} ${path.join(repoRoot, treePath)}`
+				.cwd(repoRoot)
+				.quiet()
+				.nothrow();
+		// --no-index exits 1 when the two files differ.
+		return {
+			text: result.exitCode <= 1 ? result.text() : "",
+			name: `the diff of ${short}:${released.path} and ${treePath}`,
+		};
+	} finally {
+		await fs.rm(directory, { recursive: true, force: true });
+	}
 }
 
 export async function runChangelogFixer(options: RunChangelogFixerOptions = {}): Promise<RunChangelogFixerResult> {
@@ -1349,6 +1468,7 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 	let releaseSummary: ReleaseSummary | undefined;
 	const missingReleasedItems: string[] = [];
 	const refusedEdits: string[] = [];
+	let releasedFiles: { byTreePath: Map<string, ReleasedChangelog>; problems: string[] } | undefined;
 	if (options.release) {
 		const commit = (
 			await gitMaybe(["rev-parse", "--verify", "--quiet", `${options.release.commit}^{commit}`], repoRoot)
@@ -1360,6 +1480,7 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 			commit,
 			files: [],
 		};
+		releasedFiles = await releasedChangelogs(repoRoot, commit, paths, options.release.renames ?? []);
 	}
 	for (const edit of options.release?.edits ?? []) {
 		if (!paths.includes(edit.path)) {
@@ -1389,19 +1510,12 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 		let newSectionTitle: string | undefined;
 		if (releaseSummary) {
 			const { commit, title } = releaseSummary;
-			// The file as the published release left it; a file it did not have released nothing.
-			const releasedContent = await gitMaybe(["show", `${commit}:${changelogPath}`], repoRoot);
-			const diff =
-				releasedContent === undefined
-					? undefined
-					: readReleasedItemDiff(
-							(await gitMaybe(
-								["diff", "--unified=0", "--no-color", "--no-ext-diff", commit, "--", changelogPath],
-								repoRoot,
-							)) ?? "",
-							releasedContent,
-							rawContent,
-						);
+			// The file as the published release left it, at its path then; a file it did not have released nothing.
+			const releasedFile = releasedFiles?.byTreePath.get(changelogPath);
+			const releasedContent = releasedFile?.content;
+			const diff = releasedFile && (await releasedFileDiff(repoRoot, commit, releasedFile, changelogPath));
+			const hints =
+				releasedFile && diff ? readReleasedItemDiff(diff.text, releasedFile.content, rawContent) : undefined;
 			let released: ReleasedChangelogContent;
 			try {
 				released = releaseChangelogContent(
@@ -1419,16 +1533,14 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 			for (const { edit, reason } of released.refusedEdits) refusedEdits.push(`${editArguments(edit)}: ${reason}`);
 			for (const item of released.missingItems) {
 				const key = categorizedKey(item);
-				const hunks = diff?.hunks.get(key) ?? [];
+				const hunks = hints?.hunks.get(key) ?? [];
 				missingReleasedItems.push(
 					[
 						`${changelogPath}: ${item.text.replaceAll("\n", "\n    ")}`,
 						`    (${item.category === "" ? "above the first category heading" : `under ### ${item.category}`})`,
-						hunks.length === 0
-							? `    (no hunk of git diff ${commit.slice(0, 12)} -- ${changelogPath} changes it)`
-							: `    git diff ${commit.slice(0, 12)} -- ${changelogPath}:`,
+						hunks.length === 0 ? `    (no hunk of ${diff?.name} changes it)` : `    ${diff?.name}:`,
 						...hunks.flatMap(hunk => hunk.split("\n").map(line => `      ${line}`)),
-						...(diff?.suggestions.get(key) ?? []).flatMap(suggestion => [
+						...(hints?.suggestions.get(key) ?? []).flatMap(suggestion => [
 							`    suggested, word overlap ${suggestion.score.toFixed(2)} (check the member's own diff first):`,
 							`      ${editArguments({ path: changelogPath, fromCategory: item.category, from: item.text, toCategory: suggestion.category, to: suggestion.text })}`,
 						]),
@@ -1496,7 +1608,8 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 		writes.push({ absolutePath, content: finalContent });
 	}
 
-	if (releaseSummary && (missingReleasedItems.length > 0 || refusedEdits.length > 0)) {
+	const missingChangelogs = releasedFiles?.problems ?? [];
+	if (releaseSummary && (missingReleasedItems.length > 0 || refusedEdits.length > 0 || missingChangelogs.length > 0)) {
 		const { title, commit } = releaseSummary;
 		throw new Error(
 			[
@@ -1507,6 +1620,7 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 							...missingReleasedItems.map(item => `  ${item}`),
 						]),
 				...refusedEdits,
+				...missingChangelogs,
 				"Nothing was written.",
 			].join("\n"),
 		);
@@ -1662,27 +1776,31 @@ async function lastCommitBeforeCollapse(
 }
 
 /**
- * What is wrong with the sections a compose added to `changelogPath` (`added`, kept or archived). With
- * `releaseTitle` (`--release`), the only new section allowed is `## [<releaseTitle>] - <date>`. Without it (the
- * backfill), each must be `## [<version>-sami.<stamp>] - <the stamp's date>` for a `v<title>` tag of this clone,
- * and hold no bullet text more times than that tag's own `[Unreleased]` did.
+ * What is wrong with the headings of the sections a compose added to `changelogPath` (`added`, kept or archived).
+ * With `release` (`--release`), the only new section allowed is `## [<title>] - <date>`, the date one of
+ * `release.dates`. Without it (the backfill), each must be `## [<version>-sami.<stamp>] - <the stamp's date>` for a
+ * `v<title>` tag of this clone; {@link placementProblems} checks what each holds.
  */
 async function newSectionProblems(
 	repoRoot: string,
 	changelogPath: string,
 	added: readonly RawSection[],
-	releaseTitle: string | undefined,
+	release: { title: string; dates: readonly string[] } | undefined,
 ): Promise<string[]> {
 	const problems: string[] = [];
 	const seen = new Set<string>();
-	for (const { title, heading, text } of added) {
+	for (const { title, heading } of added) {
 		const name = `new section [${title}]`;
 		if (seen.has(title)) problems.push(`${name}: there is more than one`);
 		seen.add(title);
-		if (releaseTitle !== undefined) {
-			if (title !== releaseTitle || !/^## \[[^\]]+\] - \d{4}-\d{2}-\d{2}$/.test(heading)) {
+		if (release !== undefined) {
+			if (title !== release.title) {
 				problems.push(
-					`${name}: with --release, the only new section is "## [${releaseTitle}] - <date>", not "${heading}"`,
+					`${name}: with --release, the only new section is "## [${release.title}] - <date>", not "${heading}"`,
+				);
+			} else if (!release.dates.some(date => heading === `## [${title}] - ${date}`)) {
+				problems.push(
+					`${name}: heading "${heading}", not "## [${title}] - <date>" with <date> ${release.dates.join(" or ")} (the version's stamp date or the released commit's UTC commit date)`,
 				);
 			}
 			continue;
@@ -1692,27 +1810,75 @@ async function newSectionProblems(
 			problems.push(`${name}: not a <version>-sami.<YYYYMMDD-HHMMSS> title, so no sami tag placed it`);
 			continue;
 		}
-		const tagged = await gitMaybe(["show", `refs/tags/v${title}:${changelogPath}`], repoRoot);
-		if (tagged === undefined) {
+		if ((await gitMaybe(["cat-file", "-e", `refs/tags/v${title}:${changelogPath}`], repoRoot)) === undefined) {
 			problems.push(`${name}: no tag v${title} here (with ${changelogPath}), so the backfill did not place it`);
 			continue;
 		}
 		const expectedHeading = `## [${title}] - ${stamp[1]}-${stamp[2]}-${stamp[3]}`;
 		if (heading !== expectedHeading) problems.push(`${name}: heading "${heading}", not "${expectedHeading}"`);
-		const carried = new Map<string, number>();
-		for (const entry of unreleasedItems(tagged)) carried.set(entry.text, (carried.get(entry.text) ?? 0) + 1);
-		const held = new Map<string, number>();
-		for (const entry of sectionItems(parseChangelog(text).sections[0])) {
-			held.set(entry.text, (held.get(entry.text) ?? 0) + 1);
-		}
-		for (const [bullet, count] of held) {
-			if (count > (carried.get(bullet) ?? 0)) {
-				problems.push(
-					`${name} holds ${bullet} ${count} time(s); v${title}'s [Unreleased] held it ${carried.get(bullet) ?? 0}`,
-				);
-			}
+	}
+	return problems;
+}
+
+/** How many bullets of each whole text (any category) the given section texts hold. */
+function textCounts(texts: readonly string[]): Map<string, number> {
+	const counts = new Map<string, number>();
+	for (const text of texts) {
+		for (const section of parseChangelog(text).sections) {
+			for (const entry of sectionItems(section)) counts.set(entry.text, (counts.get(entry.text) ?? 0) + 1);
 		}
 	}
+	return counts;
+}
+
+/**
+ * The backfill's placement, checked: for each text of the merge's `[Unreleased]` (`atMerge`, c copies) and each sami
+ * tag in stamp order, that tag's section holds min(c, the most copies any tag up to it carried) minus what the tags
+ * before it hold, and `[Unreleased]` keeps c minus min(c, the most any tag carried). `carried(index)` is tag
+ * `index`'s `[Unreleased]` counts by text; `held` maps each new section's title (kept or archived) to its counts by
+ * text, and `unreleased` is the tree's `[Unreleased]`. One line per section and text that differs.
+ */
+function placementProblems(
+	atMerge: ReadonlyMap<string, number>,
+	tags: readonly SamiTag[],
+	carried: (index: number) => ReadonlyMap<string, number> | undefined,
+	held: ReadonlyMap<string, ReadonlyMap<string, number>>,
+	unreleased: ReadonlyMap<string, number>,
+): string[] {
+	const expected = new Map<string, Map<string, number>>();
+	const left = new Map<string, number>();
+	for (const [text, copies] of atMerge) {
+		let most = 0;
+		let placed = 0;
+		for (const [index, { title }] of tags.entries()) {
+			most = Math.max(most, carried(index)?.get(text) ?? 0);
+			const upTo = Math.min(copies, most);
+			if (upTo > placed) {
+				const counts = expected.get(title) ?? new Map<string, number>();
+				expected.set(title, counts.set(text, upTo - placed));
+				placed = upTo;
+			}
+		}
+		if (copies > placed) left.set(text, copies - placed);
+	}
+	const problems: string[] = [];
+	const compare = (
+		title: string,
+		have: ReadonlyMap<string, number>,
+		want: ReadonlyMap<string, number>,
+		verb: string,
+	) => {
+		for (const text of [...new Set([...have.keys(), ...want.keys()])].sort()) {
+			if ((have.get(text) ?? 0) === (want.get(text) ?? 0)) continue;
+			problems.push(
+				`[${title}] holds ${text} ${have.get(text) ?? 0} time(s); the earliest sami tag that carried each copy ${verb} ${want.get(text) ?? 0} there`,
+			);
+		}
+	};
+	for (const title of new Set([...expected.keys(), ...held.keys()])) {
+		compare(title, held.get(title) ?? new Map(), expected.get(title) ?? new Map(), "puts");
+	}
+	compare("Unreleased", unreleased, left, "leaves");
 	return problems;
 }
 
@@ -1720,15 +1886,20 @@ async function newSectionProblems(
  * Compare the tree (the working tree, committed or not) with `merge`, the release merge before the CHANGELOG step
  * (`--backfill-sami-sections` and its collapse, or `--release` and its collapse). It passes only when: no file but
  * a package `CHANGELOG.md` changed; no changelog holds a CR byte, and each changed one is laid out exactly as the
- * fixer writes it; each keeps its text above the first release heading byte for byte; `[Unreleased]` stays, first;
- * each section of the merge other than `[Unreleased]` is in the tree byte for byte, in the merge's order, or, when
- * the footer changed, byte for byte in the new footer's target and not in the tree; a new footer links
- * {@link FORK_ARCHIVE_REPO} at the last commit to change the file before the collapse, archives at least one section,
- * and its target ends in the merge's footer (the chain of archives holds); each new section is one the step may add
- * ({@link newSectionProblems}); the merge's `[Unreleased]` bullets equal, as a multiset of (category, whole text),
- * the bullets of the tree's `[Unreleased]` and of every new section, kept or archived; each file is at most
- * {@link MAX_CHANGELOG_BYTES}; and, with `release`, the release's section holds exactly its commit's `[Unreleased]`
- * bullets with each of the release's `--edit`s applied, as a multiset of (category, whole text).
+ * fixer writes it, in the tree and at the merge, so that the bytes between sections are the same too; each keeps its
+ * text above the first release heading byte for byte; exactly one `[Unreleased]` stays; the sections are in the
+ * fixer's order (`[Unreleased]`, then newest first); each section of the merge other than `[Unreleased]` is in the
+ * tree byte for byte, in the merge's order, or, when the footer changed, byte for byte in the new footer's target and
+ * not in the tree; a new footer links {@link FORK_ARCHIVE_REPO} at the last commit to change the file before the
+ * collapse, archives at least one section, and its target ends in the merge's footer (the chain of archives holds);
+ * each new section has a heading the step may write ({@link newSectionProblems}); the merge's `[Unreleased]` bullets
+ * equal, as a multiset of (category, whole text), the bullets of the tree's `[Unreleased]` and of every new section,
+ * kept or archived; each file is at most {@link MAX_CHANGELOG_BYTES}. Without `release` (the backfill), each new
+ * section and `[Unreleased]` hold what the earliest sami tag rule gives them ({@link placementProblems}). With
+ * `release`, every changelog of the released commit whose `[Unreleased]` holds bullets is in the tree, at its path or
+ * a `--renamed` one ({@link releasedChangelogs}); `--release` on the merge's file, with the same `--edit`s, refuses
+ * nothing ({@link releaseChangelogContent}: a released bullet no match or edit pairs, an edit that pairs nothing); and
+ * the release's section holds exactly the bullets it moves there, as a multiset of (category, whole text).
  */
 export async function verifyCompose(options: {
 	repoRoot?: string;
@@ -1738,23 +1909,23 @@ export async function verifyCompose(options: {
 	const repoRoot = await resolveRepoRoot(options.repoRoot);
 	const merge = (await gitMaybe(["rev-parse", "--verify", "--quiet", `${options.merge}^{commit}`], repoRoot))?.trim();
 	if (!merge) throw new Error(`--verify-compose ${options.merge}: not a commit in ${repoRoot}`);
-	const releasedAt = options.release
-		? (await gitMaybe(["rev-parse", "--verify", "--quiet", `${options.release.commit}^{commit}`], repoRoot))?.trim()
+	const release = options.release;
+	const releasedAt = release
+		? (await gitMaybe(["rev-parse", "--verify", "--quiet", `${release.commit}^{commit}`], repoRoot))?.trim()
 		: undefined;
-	if (options.release && !releasedAt) {
-		throw new Error(`--released-at ${options.release.commit}: not a commit in ${repoRoot}`);
+	if (release && !releasedAt) {
+		throw new Error(`--released-at ${release.commit}: not a commit in ${repoRoot}`);
 	}
-	const releaseTitle = options.release?.version.replace(/^v/, "");
+	const releaseTitle = release?.version.replace(/^v/, "");
 	const problems: string[] = [];
-	const changelogPattern = /^packages\/[^/]+\/CHANGELOG\.md$/;
 	for (const changed of (await git(["diff", "--name-only", "--no-renames", merge], repoRoot)).split("\n")) {
-		if (changed !== "" && !changelogPattern.test(changed)) {
+		if (changed !== "" && !CHANGELOG_PATH_PATTERN.test(changed)) {
 			problems.push(`${changed}: changed, and is not a package CHANGELOG.md`);
 		}
 	}
 	const mergePaths = (await git(["ls-tree", "-r", "--name-only", merge, "--", "packages"], repoRoot))
 		.split("\n")
-		.filter(changelogPath => changelogPattern.test(changelogPath));
+		.filter(changelogPath => CHANGELOG_PATH_PATTERN.test(changelogPath));
 	const treePaths = await changelogPaths(repoRoot);
 	for (const changelogPath of mergePaths.filter(candidate => !treePaths.includes(candidate))) {
 		problems.push(`${changelogPath}: in the merge, not in the tree`);
@@ -1762,9 +1933,31 @@ export async function verifyCompose(options: {
 	for (const changelogPath of treePaths.filter(candidate => !mergePaths.includes(candidate))) {
 		problems.push(`${changelogPath}: in the tree, not in the merge`);
 	}
-	for (const edit of options.release?.edits ?? []) {
+	for (const edit of release?.edits ?? []) {
 		if (!treePaths.includes(edit.path)) problems.push(`${editArguments(edit)}: not a changelog of the tree`);
 	}
+	const releasedFiles =
+		release && releasedAt
+			? await releasedChangelogs(repoRoot, releasedAt, treePaths, release.renames ?? [])
+			: undefined;
+	problems.push(...(releasedFiles?.problems ?? []));
+	// --released-on is not taken here: the heading is the version's stamp date or the released commit's date.
+	const releaseHeading =
+		release && releasedAt && releaseTitle !== undefined
+			? {
+					title: releaseTitle,
+					dates: [
+						...new Set(
+							[stampDate(release.version), await commitUtcDate(repoRoot, releasedAt)].filter(
+								(date): date is string => date !== undefined,
+							),
+						),
+					],
+				}
+			: undefined;
+	// The backfill's rule needs each sami tag's [Unreleased]; --release adds one section it checks bullet by bullet.
+	const tags = release ? [] : await samiTags(repoRoot);
+	const countsAt = await samiTagCounts(repoRoot, tags, treePaths);
 
 	const files: ComposeFileSummary[] = [];
 	for (const changelogPath of treePaths.filter(candidate => mergePaths.includes(candidate))) {
@@ -1786,14 +1979,34 @@ export async function verifyCompose(options: {
 				"not laid out as the fixer writes a changelog: the text above the first heading, each section and the archive footer, joined by one empty line, ending in one newline",
 			);
 		}
+		if (
+			treeRaw !== mergeRaw &&
+			(!mergeDocument.canonical ||
+				mergeRaw !==
+					(mergeFile.archiveLink ? appendArchiveFooter(mergeFile.body, mergeFile.archiveLink) : mergeFile.body))
+		) {
+			problem(
+				"the merge's file is not laid out as the fixer writes a changelog, so the step rewrote bytes between its sections or around its footer; lay it out in a commit of its own before the compose",
+			);
+		}
 		if (treeDocument.prefix !== mergeDocument.prefix) {
 			problem("the text above the first release heading differs from the merge's");
 		}
-		const treeUnreleased = treeDocument.sections.findIndex(section => section.title === "Unreleased");
-		if (treeUnreleased === -1 && mergeDocument.sections.some(section => section.title === "Unreleased")) {
+		const titles = treeDocument.sections.map(section => section.title);
+		const unreleasedSections = titles.filter(title => title === "Unreleased").length;
+		if (unreleasedSections === 0 && mergeDocument.sections.some(section => section.title === "Unreleased")) {
 			problem("[Unreleased] is in the merge, not in the tree");
-		} else if (treeUnreleased > 0) problem("[Unreleased] is not the first section");
-		const treeTitles = new Set(treeDocument.sections.map(section => section.title));
+		} else if (unreleasedSections > 1) problem(`${unreleasedSections} [Unreleased] sections, not one`);
+		const fixerOrder = [
+			...titles.filter(title => title === "Unreleased"),
+			...titles.filter(title => title !== "Unreleased").sort(compareVersionTitlesDesc),
+		];
+		if (fixerOrder.join("\0") !== titles.join("\0")) {
+			problem(
+				`the sections are not in the fixer's order ([Unreleased], then newest first): ${titles.map(title => `[${title}]`).join(", ")}`,
+			);
+		}
+		const treeTitles = new Set(titles);
 
 		// The sections the new footer replaces: its target's released sections the tree no longer has.
 		let archived: RawSection[] = [];
@@ -1873,17 +2086,28 @@ export async function verifyCompose(options: {
 			repoRoot,
 			changelogPath,
 			[...treeLeft, ...archivedLeft],
-			releaseTitle,
+			releaseHeading,
 		)) {
 			problem(text);
 		}
+		const unreleasedTexts = (document: { sections: readonly RawSection[] }) =>
+			document.sections.filter(section => section.title === "Unreleased").map(section => section.text);
+		if (!release) {
+			const held = new Map<string, Map<string, number>>();
+			for (const section of [...treeLeft, ...archivedLeft]) held.set(section.title, textCounts([section.text]));
+			for (const text of placementProblems(
+				textCounts(unreleasedTexts(mergeDocument)),
+				tags,
+				index => countsAt(index, changelogPath)?.byText,
+				held,
+				textCounts(unreleasedTexts(treeDocument)),
+			)) {
+				problem(text);
+			}
+		}
 
-		const mergeUnreleased = sectionTextCounts(
-			mergeDocument.sections.filter(section => section.title === "Unreleased").map(section => section.text),
-		);
-		const unreleased = sectionTextCounts(
-			treeDocument.sections.filter(section => section.title === "Unreleased").map(section => section.text),
-		);
+		const mergeUnreleased = sectionTextCounts(unreleasedTexts(mergeDocument));
+		const unreleased = sectionTextCounts(unreleasedTexts(treeDocument));
 		const keptNew = sectionTextCounts(treeLeft.map(section => section.text));
 		const archivedNew = sectionTextCounts(archivedLeft.map(section => section.text));
 		const after = new Map(unreleased);
@@ -1896,20 +2120,33 @@ export async function verifyCompose(options: {
 			}
 		}
 
-		if (options.release && releasedAt && releaseTitle !== undefined) {
-			// The release's section must hold its commit's [Unreleased], each --edit's released bullet replaced by its tree bullet.
-			const expected = new Map<string, number>();
-			const add = (category: string, text: string, count: number) => {
-				const key = `(${category}) ${text}`;
-				expected.set(key, (expected.get(key) ?? 0) + count);
-			};
-			const releasedRaw = await gitMaybe(["show", `${releasedAt}:${changelogPath}`], repoRoot);
-			for (const { category, text } of releasedRaw === undefined ? [] : unreleasedItems(releasedRaw))
-				add(category, text, 1);
-			for (const edit of options.release.edits ?? []) {
-				if (edit.path !== changelogPath) continue;
-				add(edit.fromCategory, edit.from, -1);
-				add(edit.toCategory, edit.to, 1);
+		if (release && releasedAt && releaseTitle !== undefined) {
+			// --release on the merge's file with the same --edits: what it refuses, and the section it makes.
+			const releasedFile = releasedFiles?.byTreePath.get(changelogPath);
+			const releasedItems = releasedFile
+				? unreleasedItems(releasedFile.content).map(({ category, text }) => ({ category, text }))
+				: [];
+			let expected = new Map<string, number>();
+			try {
+				const simulated = releaseChangelogContent(
+					mergeFile.body,
+					releasedItems,
+					releaseTitle,
+					releaseHeading?.dates[0] ?? "",
+					(release.edits ?? []).filter(edit => edit.path === changelogPath),
+				);
+				for (const { edit, reason } of simulated.refusedEdits) problem(`${editArguments(edit)}: ${reason}`);
+				for (const { category, text } of simulated.missingItems) {
+					problem(
+						`${releasedAt.slice(0, 12)}'s [Unreleased] bullet (${category}) ${text} is not in the merge's [Unreleased] with that category and text, and no --edit pairs it: --release refuses it`,
+					);
+				}
+				const section = parseChangelog(simulated.content).sections.find(
+					candidate => candidate.title === releaseTitle,
+				);
+				if (section) expected = addSectionItemCounts(section, expected);
+			} catch (error) {
+				problem(`--release on the merge's file: ${error instanceof Error ? error.message : String(error)}`);
 			}
 			const section = [...treeLeft, ...archivedLeft].find(candidate => candidate.title === releaseTitle);
 			const held = section ? sectionTextCounts([section.text]) : new Map<string, number>();
@@ -1963,6 +2200,70 @@ async function readBlobs(repoRoot: string, blobs: readonly string[]): Promise<Ma
 	return contents;
 }
 
+/** A `v<title>` sami tag: `title` is `<version>-sami.<YYYYMMDD-HHMMSS>`, `date` its stamp's day, `stamp` its digits. */
+interface SamiTag {
+	tag: string;
+	title: string;
+	date: string;
+	stamp: string;
+}
+
+/** The clone's sami tags, oldest stamp first (two of one stamp by name): the order the backfill gives out copies in. */
+async function samiTags(repoRoot: string): Promise<SamiTag[]> {
+	return (await git(["tag", "-l", "v*-sami.*"], repoRoot))
+		.split("\n")
+		.flatMap(line => {
+			const tag = line.trim();
+			const match = tag.match(SAMI_TAG_PATTERN);
+			if (!match) return [];
+			const [, title = "", year, month, day, time] = match;
+			return [{ tag, title, date: `${year}-${month}-${day}`, stamp: `${year}${month}${day}${time}` }];
+		})
+		.sort((left, right) => left.stamp.localeCompare(right.stamp) || left.tag.localeCompare(right.tag));
+}
+
+/** A changelog's `[Unreleased]` bullets, counted by whole text and by (category, whole text). */
+interface UnreleasedCounts {
+	byText: Map<string, number>;
+	byCategory: Map<string, number>;
+}
+
+/**
+ * Each tag's `[Unreleased]` counts of each changelog of `paths`, read with one `git ls-tree` per tag and one
+ * `git cat-file --batch`: `(index, path)` gives tag `index`'s, undefined when that tag has no such file.
+ */
+async function samiTagCounts(
+	repoRoot: string,
+	tags: readonly SamiTag[],
+	paths: readonly string[],
+): Promise<(index: number, changelogPath: string) => UnreleasedCounts | undefined> {
+	const blobsByTag: Map<string, string>[] = [];
+	for (const { tag } of paths.length === 0 ? [] : tags) {
+		const blobs = new Map<string, string>();
+		for (const line of (await git(["ls-tree", tag, "--", ...paths], repoRoot)).split("\n")) {
+			const match = line.match(/^\d+ blob ([0-9a-f]+)\t(.+)$/);
+			if (match?.[1] && match[2]) blobs.set(match[2], match[1]);
+		}
+		blobsByTag.push(blobs);
+	}
+	const countsByBlob = new Map<string, UnreleasedCounts>();
+	for (const [blob, content] of await readBlobs(repoRoot, [
+		...new Set(blobsByTag.flatMap(blobs => [...blobs.values()])),
+	])) {
+		const byText = new Map<string, number>();
+		const byCategory = new Map<string, number>();
+		for (const entry of unreleasedItems(content)) {
+			byText.set(entry.text, (byText.get(entry.text) ?? 0) + 1);
+			byCategory.set(categorizedKey(entry), (byCategory.get(categorizedKey(entry)) ?? 0) + 1);
+		}
+		countsByBlob.set(blob, { byText, byCategory });
+	}
+	return (index, changelogPath) => {
+		const blob = blobsByTag[index]?.get(changelogPath);
+		return blob === undefined ? undefined : countsByBlob.get(blob);
+	};
+}
+
 /**
  * Split each changelog's `[Unreleased]` into sami sections, once, before `--release` takes over: each bullet
  * moves into `## [<version>-sami.<stamp>] - <date>`, named for the earliest `v<version>-sami.<YYYYMMDD-HHMMSS>`
@@ -1984,25 +2285,16 @@ export async function runSamiSectionBackfill(
 ): Promise<SamiBackfillResult> {
 	const repoRoot = await resolveRepoRoot(options.repoRoot);
 	const paths = await changelogPaths(repoRoot);
-	const tags = (await git(["tag", "-l", "v*-sami.*"], repoRoot))
-		.split("\n")
-		.flatMap(line => {
-			const tag = line.trim();
-			const match = tag.match(SAMI_TAG_PATTERN);
-			if (!match) return [];
-			const [, title = "", year, month, day, time] = match;
-			return [{ tag, title, date: `${year}-${month}-${day}`, stamp: `${year}${month}${day}${time}` }];
-		})
-		.sort((left, right) => left.stamp.localeCompare(right.stamp) || left.tag.localeCompare(right.tag));
+	const tags = await samiTags(repoRoot);
 	if (options.tagsRemote !== undefined) {
-		// A tag's commit: the peeled object of an annotated tag, the object itself of a lightweight one.
-		const localTargets = new Map<string, string>();
-		for (const line of (
-			await git(["for-each-ref", "--format=%(refname:strip=2) %(objectname) %(*objectname)", "refs/tags/"], repoRoot)
-		).split("\n")) {
-			const [name = "", object = "", peeled = ""] = line.split(" ");
-			if (SAMI_TAG_PATTERN.test(name)) localTargets.set(name, peeled || object);
-		}
+		// A tag's commit, peeled through every annotated tag between (`^{commit}`), as ls-remote's `^{}` line is.
+		const peeled =
+			tags.length === 0
+				? []
+				: (await git(["rev-parse", ...tags.map(({ tag }) => `refs/tags/${tag}^{commit}`)], repoRoot))
+						.trim()
+						.split("\n");
+		const localTargets = new Map(tags.map(({ tag }, index) => [tag, peeled[index] ?? ""]));
 		const remoteTargets = new Map<string, string>();
 		for (const line of (await git(["ls-remote", "--tags", options.tagsRemote], repoRoot)).split("\n")) {
 			const [object = "", ref = ""] = line.split("\t");
@@ -2034,28 +2326,7 @@ export async function runSamiSectionBackfill(
 	if (tags.length === 0)
 		throw new Error(`no v<version>-sami.<YYYYMMDD-HHMMSS> tag in ${repoRoot}: fetch the tags first`);
 	if (paths.length === 0) throw new Error(`no ${CHANGELOG_GLOB} in ${repoRoot}`);
-	// Each tag's blob of each changelog, then each distinct blob's [Unreleased] counts by text and by (category, text).
-	const blobsByTag: Map<string, string>[] = [];
-	for (const { tag } of tags) {
-		const blobs = new Map<string, string>();
-		for (const line of (await git(["ls-tree", tag, "--", ...paths], repoRoot)).split("\n")) {
-			const match = line.match(/^\d+ blob ([0-9a-f]+)\t(.+)$/);
-			if (match?.[1] && match[2]) blobs.set(match[2], match[1]);
-		}
-		blobsByTag.push(blobs);
-	}
-	const countsByBlob = new Map<string, { byText: Map<string, number>; byCategory: Map<string, number> }>();
-	for (const [blob, content] of await readBlobs(repoRoot, [
-		...new Set(blobsByTag.flatMap(blobs => [...blobs.values()])),
-	])) {
-		const byText = new Map<string, number>();
-		const byCategory = new Map<string, number>();
-		for (const entry of unreleasedItems(content)) {
-			byText.set(entry.text, (byText.get(entry.text) ?? 0) + 1);
-			byCategory.set(categorizedKey(entry), (byCategory.get(categorizedKey(entry)) ?? 0) + 1);
-		}
-		countsByBlob.set(blob, { byText, byCategory });
-	}
+	const countsAt = await samiTagCounts(repoRoot, tags, paths);
 
 	const files: SamiBackfillFile[] = [];
 	const writes: { absolutePath: string; content: string }[] = [];
@@ -2080,9 +2351,8 @@ export async function runSamiSectionBackfill(
 		}
 		for (const [text, copies] of copiesByText) {
 			const unplaced = [...copies];
-			for (let tagIndex = 0; tagIndex < blobsByTag.length && unplaced.length > 0; tagIndex++) {
-				const blob = blobsByTag[tagIndex]?.get(changelogPath);
-				const counts = blob === undefined ? undefined : countsByBlob.get(blob);
+			for (let tagIndex = 0; tagIndex < tags.length && unplaced.length > 0; tagIndex++) {
+				const counts = countsAt(tagIndex, changelogPath);
 				// The copies up to the n-th this tag carried go to it, past those an earlier tag took.
 				const places = Math.min(counts?.byText.get(text) ?? 0, copies.length) - (copies.length - unplaced.length);
 				if (!counts || places <= 0) continue;
@@ -2163,7 +2433,15 @@ async function dirtyChangelogs(repoRoot: string): Promise<string[]> {
 }
 
 function parseCliArgs(args: readonly string[]): CliOptions {
-	const options: CliOptions = { mode: "write", recover: false, pin: false, help: false, backfill: false, edits: [] };
+	const options: CliOptions = {
+		mode: "write",
+		recover: false,
+		pin: false,
+		help: false,
+		backfill: false,
+		edits: [],
+		renames: [],
+	};
 	for (let index = 0; index < args.length; index++) {
 		const arg = args[index];
 		switch (arg) {
@@ -2216,6 +2494,13 @@ function parseCliArgs(args: readonly string[]): CliOptions {
 				index += 5;
 				break;
 			}
+			case "--renamed": {
+				const [from, to] = args.slice(index + 1, index + 3);
+				if (!from || !to) throw new Error("--renamed requires two values: <released changelog> <tree changelog>");
+				options.renames.push({ from, to });
+				index += 2;
+				break;
+			}
 			case "--release":
 			case "--released-at":
 			case "--released-on": {
@@ -2250,6 +2535,9 @@ function parseCliArgs(args: readonly string[]): CliOptions {
 	if (options.edits.length > 0 && options.release === undefined) {
 		throw new Error("--edit needs --release");
 	}
+	if (options.renames.length > 0 && options.release === undefined) {
+		throw new Error("--renamed needs --release");
+	}
 	if (options.tagsRemote !== undefined && !options.backfill) {
 		throw new Error("--tags-remote needs --backfill-sami-sections");
 	}
@@ -2272,7 +2560,9 @@ function parseCliArgs(args: readonly string[]): CliOptions {
 			options.releasedOn !== undefined ||
 			options.mode !== "write")
 	) {
-		throw new Error("--verify-compose combines only with --release, --released-at, --edit and --repo-root");
+		throw new Error(
+			"--verify-compose combines only with --release, --released-at, --edit, --renamed and --repo-root",
+		);
 	}
 	return options;
 }
@@ -2282,10 +2572,11 @@ function usage(): string {
 		"Usage: bun scripts/fix-changelogs.ts [--dry-run|--check] [--since <tag>] [--recover] [--pin]",
 		"       bun scripts/fix-changelogs.ts --release <version> --released-at <commit> [--released-on <date>]",
 		"                                     [--edit <changelog> <released category> <released text>",
-		"                                             <tree category> <tree text>]... [--dry-run|--check]",
+		"                                             <tree category> <tree text>]...",
+		"                                     [--renamed <released changelog> <tree changelog>]... [--dry-run|--check]",
 		"       bun scripts/fix-changelogs.ts --backfill-sami-sections [--tags-remote <remote>] [--dry-run]",
 		"       bun scripts/fix-changelogs.ts --verify-compose <merge> [--release <version> --released-at <commit>",
-		"                                     [--edit ...]...]",
+		"                                     [--edit ...]... [--renamed ...]...]",
 		"",
 		"Moves changelog items added since the baseline from released sections into [Unreleased],",
 		"drops [Unreleased] items that already appear verbatim in a released section, removes",
@@ -2305,7 +2596,8 @@ function usage(): string {
 		"items copied forward by past bad releases are pruned even if the current file no longer",
 		"contains a matching released copy. After committing a recovery, run --pin to mark it.",
 		"",
-		`With --pin, move the '${CHANGELOG_BASELINE_NAME}' baseline ref to HEAD and exit without fixing.`,
+		`With --pin, move the '${CHANGELOG_BASELINE_NAME}' baseline ref to HEAD and exit without fixing; it reads`,
+		"no changelog.",
 		"",
 		"With --release, after the fixes above and before the collapse, each changelog's [Unreleased]",
 		"bullets that <commit>'s own [Unreleased] holds (same category, whole item text, counted as a",
@@ -2316,9 +2608,11 @@ function usage(): string {
 		"bullet, the one sharing most words is printed with its score as a suggested --edit: only a",
 		"suggestion, as a deletion beside a near-copy addition makes the same hunk as an edit. A changed",
 		"bullet moves only under an --edit the release owner gives after checking the member's own diff;",
-		"each --edit names one changelog, and must match exactly one released bullet left unmatched and",
-		"one [Unreleased] bullet left untaken there, else it is refused. A changelog that already has a",
-		"[<version>] section is refused. The collapse keeps the new section, and refuses to archive a",
+		"each --edit names one changelog, and must match a released bullet left unmatched (of identical",
+		"copies, the first) and exactly one [Unreleased] bullet left untaken there, else it is refused.",
+		"Every changelog of <commit> whose [Unreleased] holds bullets must be in the tree: at its own",
+		"path, or at the path a --renamed gives; a deleted one is refused. A changelog that already has",
+		"a [<version>] section is refused. The collapse keeps the new section, and refuses to archive a",
 		"section the last commit touching the file does not hold with exactly the same bullets.",
 		"",
 		"With --backfill-sami-sections (once, before the first --release), each [Unreleased] bullet",
@@ -2328,20 +2622,27 @@ function usage(): string {
 		"others stay. It refuses a changelog that has a sami section, checks that every file keeps the",
 		"same bullets before writing, and does not collapse: commit its output, then run without flags.",
 		"",
-		"Every mode refuses a changelog with a CR byte rather than rewrite its line endings.",
+		"Every mode that reads changelogs refuses one with a CR byte rather than rewrite its line endings.",
 		"",
 		"With --verify-compose <merge>, compare the tree with the release merge before the CHANGELOG",
 		"step and exit 1 on any difference: a changed file other than a package CHANGELOG.md; a CR byte,",
-		"or a changed changelog not laid out as the fixer writes one; a changed text above the first",
-		"release heading; no [Unreleased], or not first; a section of the merge neither kept byte for",
-		"byte, in the merge's order, nor archived byte for byte by a new footer; a new footer that does",
-		`not link ${FORK_ARCHIVE_REPO} at the last commit before the tree to change the file, archives`,
-		"nothing, or whose commit does not carry the merge's footer; a new section other than the",
-		"--release version's, or (without --release) one no local sami tag of that name placed, or that",
-		"holds a bullet text more often than its tag's [Unreleased] did; [Unreleased] at the merge not",
-		"equal to [Unreleased] plus every new section, kept or archived (category and text, as a",
-		"multiset); a file over the ceiling; with --release, a release section that does not hold",
-		"exactly <commit>'s [Unreleased] with the given --edits applied (category and text, as a multiset).",
+		"or a changed changelog not laid out as the fixer writes one, in the tree or at the merge (so",
+		"the bytes between sections are the merge's too); a changed text above the first release",
+		"heading; not exactly one [Unreleased]; sections not in the fixer's order ([Unreleased], then",
+		"newest first); a section of the merge neither kept byte for byte, in the merge's order, nor",
+		"archived byte for byte by a new footer; a new footer that does not link",
+		`${FORK_ARCHIVE_REPO} at the last commit before the tree to change the file, archives nothing,`,
+		"or whose commit does not carry the merge's footer; [Unreleased] at the merge not equal to",
+		"[Unreleased] plus every new section, kept or archived (category and text, as a multiset); a",
+		"file over the ceiling. Without --release (the backfill): a new section no local sami tag of",
+		"that name placed, or with another date than its stamp's; for each text, a section or",
+		"[Unreleased] holding another count than the earliest-tag rule gives (copies at the merge c:",
+		"each tag in stamp order gets min(c, the most any tag up to it carried) minus what earlier tags",
+		"got, [Unreleased] the rest). With --release: a new section other than '## [<version>] - <date>',",
+		"<date> the version's stamp date or <commit>'s UTC commit date; a changelog of <commit> with",
+		"[Unreleased] bullets the tree lacks (--renamed as for --release); anything --release refuses on",
+		"the merge's file with the same --edits; a release section that does not hold exactly what",
+		"--release moves there (category and text, as a multiset).",
 		"",
 		"Options:",
 		"  --dry-run          Print what would change without writing files.",
@@ -2357,9 +2658,13 @@ function usage(): string {
 		"  --edit <changelog> <released category> <released text> <tree category> <tree text>",
 		"                          In <changelog> only, the released bullet of that ### category and whole",
 		"                          text became the [Unreleased] bullet of the other category and text; '' is",
-		"                          the category above the first heading (repeatable; each must name one of each).",
+		"                          the category above the first heading (repeatable; the tree side must be",
+		"                          one bullet; of identical released copies the first left is paired).",
+		"  --renamed <released changelog> <tree changelog>",
+		"                          <commit>'s changelog at the first path is the tree's at the second: its",
+		"                          released bullets move there (repeatable).",
 		"  --tags-remote <remote>  Refuse the backfill unless this clone's sami tags are exactly <remote>'s,",
-		"                          by name and commit (an annotated tag's peeled commit).",
+		"                          by name and commit (a tag's commit, peeled through every annotated tag).",
 		"  --verify-compose <merge>  Compare the tree with <merge> as above; exit 1 on any difference.",
 	].join("\n");
 }
@@ -2478,6 +2783,7 @@ async function main(): Promise<void> {
 						commit: cliOptions.releasedAt,
 						date: cliOptions.releasedOn,
 						edits: cliOptions.edits,
+						renames: cliOptions.renames,
 					}
 				: undefined;
 		if (cliOptions.verifyCompose !== undefined) {
