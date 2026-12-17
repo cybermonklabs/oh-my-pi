@@ -49,6 +49,10 @@ export function getDefaultModelDiscoveryBaseUrl(providerId: string): string | un
 	switch (providerId) {
 		case "charm-hyper":
 			return CHARM_HYPER_API_BASE_URL;
+		case "coreweave":
+			return "https://api.inference.wandb.ai/v1";
+		case "gmi-cloud":
+			return "https://api.gmi-serving.com/v1";
 		case "kimi-code":
 			return "https://api.kimi.com/coding/v1";
 		case "meta":
@@ -197,7 +201,16 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 			const scope = `${options.apiKey ?? ""}\u0000${baseUrl}`;
 			return `litellm:scoped-v1:${Bun.hash(scope).toString(36)}`;
 		}
-		case "gmi-cloud":
+		case "coreweave":
+		case "gmi-cloud": {
+			// Discovery is authoritative, so a warm cache answers for its whole TTL
+			// without asking: the namespace follows the configured endpoint, or a
+			// gateway's list would stand in for the vendor's after `baseUrl` moves.
+			// endpoint-v1 also leaves the unscoped `coreweave` and
+			// `gmi-cloud:models-v1` rows unread.
+			const baseUrl = (options.baseUrl ?? getDefaultModelDiscoveryBaseUrl(providerId)!).trim().replace(/\/+$/, "");
+			return `${providerId}:endpoint-v1:${Bun.hash(baseUrl).toString(36)}`;
+		}
 		case "siliconflow":
 		case "siliconflow-cn":
 			// models-v1 moves rows enriched before cross-provider reference

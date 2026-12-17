@@ -689,13 +689,19 @@ describe("ModelRegistry runtime discovery", () => {
 
 		// Their catalog entries make discovery authoritative (`dynamic-models-authoritative`), which keeps
 		// them out of the redirected roster pass; their own managers must prune to what is listed.
-		for (const { providerId, vendor, listed } of [
+		for (const { providerId, vendor, listed, vendorListed } of [
 			{
 				providerId: "coreweave",
 				vendor: "https://api.inference.wandb.ai/v1",
 				listed: getBundledModelSlice("coreweave")[0]!.id,
+				vendorListed: getBundledModelSlice("coreweave")[1]!.id,
 			},
-			{ providerId: "gmi-cloud", vendor: "https://api.gmi-serving.com/v1", listed: "zai-org/GLM-5.2" },
+			{
+				providerId: "gmi-cloud",
+				vendor: "https://api.gmi-serving.com/v1",
+				listed: "zai-org/GLM-5.2",
+				vendorListed: "deepseek-ai/DeepSeek-V4-Flash",
+			},
 		]) {
 			test(`${providerId}, whose catalog entry makes discovery authoritative, offers only what its endpoint lists`, async () => {
 				expect(getBundledModelSlice(providerId).some(model => model.id !== listed)).toBe(true);
@@ -705,6 +711,16 @@ describe("ModelRegistry runtime discovery", () => {
 					await registry.refreshProvider(providerId, "online");
 					expect([baseUrl, offered(registry, providerId)]).toEqual([baseUrl, [listed]]);
 				}
+			});
+
+			test(`${providerId}'s cached list belongs to its endpoint: a restart at the vendor's endpoint asks it`, async () => {
+				writeRawModelsJson({ [providerId]: { baseUrl: GATEWAY, ...credentials } });
+				await newRegistry(listing({ [GATEWAY]: [listed] })).refreshProvider(providerId, "online");
+				rewriteModelsJson({ [providerId]: { baseUrl: vendor, ...credentials } });
+				const fetch = listing({ [vendor]: [vendorListed] });
+				const moved = newRegistry(fetch);
+				await moved.refreshProvider(providerId, "online-if-uncached");
+				expect([fetch.to(vendor).length > 0, offered(moved, providerId)]).toEqual([true, [vendorListed]]);
 			});
 		}
 

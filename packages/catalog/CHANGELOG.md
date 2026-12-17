@@ -25,7 +25,7 @@
 - Model cache commits no longer wait for an fsync on the main thread: the cache now uses WAL's `synchronous = NORMAL`, as omp's other regenerable caches do
 - Concurrent refreshes of one provider read, merge and write its cache row one at a time, in the order their fetches resolved, each from the row the earlier ones left, as they did before the work was sliced; a slow refresh can no longer write an older catalog over a newer one or drop rows another refresh fetched
 - GPT-6.2 and later models with revisions below 10 now resolve as prefix-bound on every host for `openai-responses`, `openai-codex-responses`, and `azure-openai-responses`. Other APIs, such as Bedrock Converse, keep their existing prefix-binding value.
-- The CoreWeave and GMI Cloud managers declare `dynamicModelsAuthoritative`, as their catalog entries do, so a successful listing prunes the bundled models it does not name
+- The CoreWeave and GMI Cloud managers declare `dynamicModelsAuthoritative`, as their catalog entries do, so a successful listing prunes the bundled models it does not name; their cache namespaces follow the configured endpoint
 
 ## [18.18.6] - 2026-11-09
 
