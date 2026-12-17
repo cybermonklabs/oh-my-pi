@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 
+import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -120,12 +121,24 @@ export interface EditedItem {
 	toCategory: string;
 }
 
+/** A line of [Unreleased] that belongs to no bullet (a paragraph, a note), which `--release` and the backfill leave there. */
+export interface LeftParagraph {
+	/** The `###` category it stands under; `""` above the first. */
+	category: string;
+	text: string;
+	/** Its category holds no bullet after the step: every bullet beside it moved. */
+	bulletless: boolean;
+}
+
 export interface ReleaseSummary {
 	title: string;
 	date: string;
 	commit: string;
-	/** Every changelog with the number of bullets moved into the release's section (0 included), edited ones among them. */
-	files: { path: string; movedItems: number; editedItems: EditedItem[] }[];
+	/**
+	 * Every changelog with the number of bullets moved into the release's section (0 included), edited ones among them,
+	 * and, where bullets moved, each paragraph left in [Unreleased].
+	 */
+	files: { path: string; movedItems: number; editedItems: EditedItem[]; leftParagraphs: LeftParagraph[] }[];
 }
 
 export interface RunChangelogFixerOptions {
@@ -179,6 +192,8 @@ export interface SamiBackfillFile {
 	sections: { title: string; items: number }[];
 	/** Every bullet `[Unreleased]` still holds, one entry each: no sami release carried its text (that copy of it). */
 	leftItems: string[];
+	/** Where bullets moved, each paragraph left in [Unreleased]. */
+	leftParagraphs: LeftParagraph[];
 }
 
 export interface SamiBackfillResult {
@@ -1622,6 +1637,7 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 				path: changelogPath,
 				movedItems: released.movedItems,
 				editedItems: released.editedItems,
+				leftParagraphs: released.movedItems > 0 ? unreleasedParagraphs(released.content) : [],
 			});
 			if (released.movedItems > 0) newSectionTitle = title;
 			body = released.content;
@@ -1816,6 +1832,16 @@ function linesOfNoBullet(lines: readonly NumberedLine[]): NumberedLine[] {
 	return lines.filter(line => line.text.trim() !== "" && !inBullets.has(line.lineNumber));
 }
 
+/** Each line of `body`'s [Unreleased] that belongs to no bullet ({@link linesOfNoBullet}), where it stands. */
+function unreleasedParagraphs(body: string): LeftParagraph[] {
+	const unreleased = parseChangelog(body).sections.find(section => section.title === "Unreleased");
+	if (!unreleased) return [];
+	return sectionBlocks(unreleased).flatMap(([category, lines]) => {
+		const bulletless = parseItems(lines).length === 0;
+		return linesOfNoBullet(lines).map(line => ({ category, text: line.text, bulletless }));
+	});
+}
+
 /**
  * The lines of the given section texts that belong to no bullet ({@link linesOfNoBullet}: above a block's first
  * bullet, between bullets or after the last), counted by category and text ({@link categorizedKey}).
@@ -1885,6 +1911,8 @@ export interface ComposeVerification {
 	commit: string;
 	/** Every difference from what a compose's CHANGELOG step may do; empty when the tree passes. */
 	problems: string[];
+	/** What the release owner should see and that is no difference: a killed run's worktree a lock keeps. */
+	notes: string[];
 	files: ComposeFileSummary[];
 }
 
@@ -1942,41 +1970,76 @@ function firstDifference(expected: string, actual: string): string {
 	].join("\n");
 }
 
-/** The name of each rerun's worktree, before the pid of the process that made it: {@link pruneKilledReruns} reads it. */
-const RERUN_WORKTREE_PREFIX = "fix-changelogs-verify-";
+/**
+ * Each rerun's worktree is `<os.tmpdir()>/RERUN_ROOT_NAME/<token>/worktree`, and beside it the marker
+ * `<token>/RERUN_MARKER`, `{"pid": <pid>, "token": "<token>"}`, which the run writes before it adds the worktree and
+ * touches every {@link RERUN_MARKER_REFRESH_MS} while it runs ({@link keepMarkerFresh}): {@link removeAbandonedReruns}
+ * takes a rerun as gone only by its marker's age, since a run in another pid namespace has a pid that names nothing here.
+ */
+const RERUN_ROOT_NAME = "fix-changelogs-verify";
+const RERUN_MARKER = "fix-changelogs-verify.json";
+const RERUN_MARKER_REFRESH_MS = 10_000;
+/** A marker untouched this long is a killed run's: a verify takes minutes, and touches it every 10 s. */
+const RERUN_MARKER_STALE_MS = 60 * 60 * 1000;
 
-/** Whether process `pid` runs (here, or under another user: EPERM). */
-function processRuns(pid: number): boolean {
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch (error) {
-		return (error as NodeJS.ErrnoException).code === "EPERM";
-	}
+/** Touch `marker` every `everyMs` until the returned function is called; a marker gone meanwhile stays gone. */
+export function keepMarkerFresh(marker: string, everyMs: number): () => void {
+	const timer = setInterval(() => {
+		const now = new Date();
+		fs.utimes(marker, now, now).catch(() => {});
+	}, everyMs);
+	timer.unref();
+	return () => clearInterval(timer);
 }
 
 /**
- * Remove the rerun worktrees of `commonDir`'s repository that a verifier which no longer runs left (a SIGKILL skips
- * {@link reproductionProblems}' cleanup): each registration named {@link RERUN_WORKTREE_PREFIX}`<pid>-` whose
- * process is gone, with its directory when that is named so too. `git worktree prune` would also drop other
- * worktrees whose directory is missing, so this removes only its own, as prune does: the registration directory.
+ * Remove each rerun worktree of the repository a killed verify left (a SIGKILL skips {@link reproductionProblems}'
+ * cleanup), and only one the verifier made: registered at `root/<token>/worktree` (`root` resolved, as git lists
+ * paths), with the marker `root/<token>/`{@link RERUN_MARKER} a regular file naming that token, untouched for
+ * {@link RERUN_MARKER_STALE_MS}. A locked worktree stays (`git worktree list` shows `locked`), and is returned as a
+ * note with the command that removes it; the agent git shim locks every `worktree add`, so a killed run's tree stays
+ * there. Removal goes through `git worktree remove` (one --force: git still refuses a lock), then the marker and the
+ * empty `<token>` directory. Nothing else is deleted, and no `git worktree prune` runs.
  */
-async function pruneKilledReruns(commonDir: string): Promise<void> {
-	const registrations = path.join(commonDir, "worktrees");
-	const names = await fs.readdir(registrations).catch(() => [] as string[]);
-	for (const name of names) {
-		const pid = Number(name.slice(RERUN_WORKTREE_PREFIX.length).match(/^(\d+)-/)?.[1]);
-		if (!name.startsWith(RERUN_WORKTREE_PREFIX) || !Number.isSafeInteger(pid) || pid <= 0 || processRuns(pid)) {
+async function removeAbandonedReruns(
+	commonDir: string,
+	repository: readonly string[],
+	env: GitEnv,
+	root: string,
+): Promise<string[]> {
+	const notes: string[] = [];
+	// `--porcelain -z`: each field ends in NUL, each worktree's fields in a second NUL.
+	const listing = await git([...repository, "worktree", "list", "--porcelain", "-z"], commonDir, env);
+	for (const record of listing.split("\0\0")) {
+		const fields = record.split("\0");
+		const worktree = fields.find(field => field.startsWith("worktree "))?.slice("worktree ".length);
+		if (worktree === undefined) continue;
+		const run = path.dirname(worktree);
+		const token = path.basename(run);
+		if (path.dirname(run) !== root || path.basename(worktree) !== "worktree" || !/^[0-9a-f]{32}$/.test(token)) {
 			continue;
 		}
-		const registration = path.join(registrations, name);
-		const gitFile = (await fs.readFile(path.join(registration, "gitdir"), "utf8").catch(() => "")).trim();
-		const worktree = path.dirname(gitFile);
-		if (gitFile !== "" && path.basename(worktree).startsWith(`${RERUN_WORKTREE_PREFIX}${pid}-`)) {
-			await fs.rm(worktree, { recursive: true, force: true });
+		const marker = path.join(run, RERUN_MARKER);
+		const stat = await fs.lstat(marker).catch(() => undefined);
+		if (!stat?.isFile() || Date.now() - stat.mtimeMs <= RERUN_MARKER_STALE_MS) continue;
+		const written = (await Bun.file(marker)
+			.json()
+			.catch(() => undefined)) as { token?: unknown } | undefined;
+		if (written?.token !== token) continue;
+		const lock = fields.find(field => field === "locked" || field.startsWith("locked "));
+		if (lock !== undefined) {
+			notes.push(
+				`A killed verify's rerun worktree is ${lock}, so it stays: ${worktree}. Remove it with git worktree remove --force --force ${worktree}, then delete ${run}.`,
+			);
+			continue;
 		}
-		await fs.rm(registration, { recursive: true, force: true });
+		if ((await gitMaybe([...repository, "worktree", "remove", "--force", worktree], commonDir, env)) === undefined) {
+			continue;
+		}
+		await fs.rm(marker, { force: true });
+		await fs.rmdir(run).catch(() => {});
 	}
+	return notes;
 }
 
 /**
@@ -1989,7 +2052,8 @@ async function pruneKilledReruns(commonDir: string): Promise<void> {
  * collapse runs at the commit of its output, as the release owner makes it: the newest commit from the merge to
  * `commit` whose tree is the merge's with the backfill's changelogs, so that the collapse links that commit, as it
  * did. One problem per changelog that differs, with its first differing lines; or the step's refusal; or no commit
- * of the backfill's output.
+ * of the backfill's output. The worktree goes in a directory of its own under the verifier's root, with a marker
+ * ({@link RERUN_ROOT_NAME}), after {@link removeAbandonedReruns}, whose notes go in `notes`.
  */
 async function reproductionProblems(
 	repoRoot: string,
@@ -1998,14 +2062,23 @@ async function reproductionProblems(
 	step: ComposeStep,
 	treePaths: readonly string[],
 	options: { maxBytes?: number; archiveRepo?: string },
+	notes: string[],
 ): Promise<string[]> {
 	const where = `${stepLabel(step)}, on the merge in a temporary worktree`;
 	const commonDir = (await git(["rev-parse", "--path-format=absolute", "--git-common-dir"], repoRoot)).trim();
 	const local = new Set((await git(["rev-parse", "--local-env-vars"], repoRoot)).split("\n").filter(Boolean));
 	const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !local.has(name)));
 	const repository = ["--git-dir", commonDir];
-	await pruneKilledReruns(commonDir);
-	const worktree = await fs.mkdtemp(path.join(os.tmpdir(), `${RERUN_WORKTREE_PREFIX}${process.pid}-`));
+	await fs.mkdir(path.join(os.tmpdir(), RERUN_ROOT_NAME), { recursive: true });
+	const root = await fs.realpath(path.join(os.tmpdir(), RERUN_ROOT_NAME));
+	notes.push(...(await removeAbandonedReruns(commonDir, repository, env, root)));
+	const token = crypto.randomBytes(16).toString("hex");
+	const run = path.join(root, token);
+	await fs.mkdir(run);
+	const marker = path.join(run, RERUN_MARKER);
+	await fs.writeFile(marker, JSON.stringify({ pid: process.pid, token }), { flag: "wx" });
+	const stopRefresh = keepMarkerFresh(marker, RERUN_MARKER_REFRESH_MS);
+	const worktree = path.join(run, "worktree");
 	rerunGitEnvs.set(worktree, env);
 	try {
 		await git(
@@ -2059,9 +2132,14 @@ async function reproductionProblems(
 		}
 		return problems;
 	} finally {
-		await gitMaybe([...repository, "worktree", "remove", "--force", worktree], commonDir, env);
+		stopRefresh();
+		const removed = await gitMaybe([...repository, "worktree", "remove", "--force", worktree], commonDir, env);
 		rerunGitEnvs.delete(worktree);
-		await fs.rm(worktree, { recursive: true, force: true });
+		// The marker goes with the worktree; a worktree git would not remove keeps it, for a later verify to read.
+		if (removed !== undefined || !(await fs.exists(worktree))) {
+			await fs.rm(marker, { force: true });
+			await fs.rmdir(run).catch(() => {});
+		}
 	}
 }
 
@@ -2221,8 +2299,11 @@ function placementProblems(
 }
 
 /**
- * Each path where the checkout differs from `commit`: the index, the working tree, an untracked file. Read with the
- * caller's environment (its index, also an alternate one) and no optional lock, so that nothing is written.
+ * Each path where the checkout differs from `commit`: the index, the working tree, an untracked file, read with the
+ * caller's environment (its index, also an alternate one) and no optional lock, so that nothing is written. Then each
+ * package changelog the fixer can find, on disk ({@link changelogPaths}: ignored files too) or in `commit`, read and
+ * compared with `commit` byte for byte, so that no index flag (assume-unchanged, skip-worktree) hides one: on disk and
+ * not in `commit`, in `commit` and not on disk, not a regular file, or other bytes.
  */
 async function checkoutProblems(repoRoot: string, commit: string): Promise<string[]> {
 	const env = { ...process.env, GIT_OPTIONAL_LOCKS: "0" };
@@ -2230,13 +2311,33 @@ async function checkoutProblems(repoRoot: string, commit: string): Promise<strin
 		(await git(args, repoRoot, env)).split("\0").filter(entry => entry !== "");
 	const diff = ["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z"];
 	const checked = `the commit checked (${commit.slice(0, 12)}); commit the step's output, then check that commit`;
-	return [
-		...(await list([...diff, "--cached", commit, "--"])).map(file => `${file}: the index differs from ${checked}`),
-		...(await list([...diff, commit, "--"])).map(file => `${file}: the working tree differs from ${checked}`),
-		...(await list(["ls-files", "-z", "--others", "--exclude-standard"])).map(
-			file => `${file}: untracked, and not in ${checked}`,
-		),
+	const index = await list([...diff, "--cached", commit, "--"]);
+	const working = await list([...diff, commit, "--"]);
+	const untracked = await list(["ls-files", "-z", "--others", "--exclude-standard"]);
+	const problems = [
+		...index.map(file => `${file}: the index differs from ${checked}`),
+		...working.map(file => `${file}: the working tree differs from ${checked}`),
+		...untracked.map(file => `${file}: untracked, and not in ${checked}`),
 	];
+	const named = new Set([...index, ...working, ...untracked]);
+	const inCommit = new Set(await changelogPathsAt(repoRoot, commit));
+	for (const changelogPath of [...new Set([...(await changelogPaths(repoRoot)), ...inCommit])].sort()) {
+		if (named.has(changelogPath)) continue;
+		const file = path.join(repoRoot, changelogPath);
+		const stat = await fs.lstat(file).catch(() => undefined);
+		if (stat === undefined) {
+			problems.push(`${changelogPath}: not on disk, and in ${checked}`);
+		} else if (!inCommit.has(changelogPath)) {
+			problems.push(`${changelogPath}: on disk, and not in ${checked}`);
+		} else if (!stat.isFile()) {
+			problems.push(`${changelogPath}: on disk, not a regular file; the fixer reads and writes regular files`);
+		} else if (
+			!(await fs.readFile(file)).equals(await gitBytes(["cat-file", "blob", `${commit}:${changelogPath}`], repoRoot))
+		) {
+			problems.push(`${changelogPath}: on disk, its bytes differ from ${checked}`);
+		}
+	}
+	return problems;
 }
 
 /**
@@ -2256,10 +2357,12 @@ async function resolvedStep(repoRoot: string, step: ComposeStep, releasedAt: str
 /**
  * Check `commit` (default HEAD), the compose as it ships, read from git's objects, against `merge`, the release merge
  * before the CHANGELOG step, and the step (`step`, with the release owner's own arguments). The checkout must be
- * `commit`: an index, a working tree or an untracked file that differs is a problem ({@link checkoutProblems}).
- * First, by rerunning: the step runs on the merge in a temporary worktree ({@link reproductionProblems}), and each
- * package changelog of `commit` must be its output byte for byte. Then, so that a wrong fixer is caught too, by
- * independent checks: no file but a package `CHANGELOG.md` changed (paths read NUL-delimited); with `--release`, the
+ * `commit`: an index, a working tree or an untracked file that differs is a problem, and so is a package changelog
+ * on disk whose bytes are not `commit`'s ({@link checkoutProblems}). First, by rerunning: the step runs on the merge
+ * in a temporary worktree ({@link reproductionProblems}), and each package changelog of `commit` must be its output
+ * byte for byte. Then, so that a wrong fixer is caught too, by independent checks: no file but a package
+ * `CHANGELOG.md` changed (paths read NUL-delimited), and no file's mode; each changelog a 100644 blob, the regular
+ * file the fixer writes (the rerun compares bytes only); with `--release`, the
  * release's `v<title>` tag is on the released commit; no changelog holds a CR byte, and each changed one is laid out
  * as the fixer writes it; exactly one `[Unreleased]`, and the fixer's section order; a new footer links
  * {@link FORK_ARCHIVE_REPO} at the last commit to change the file before the collapse, archives at least one section,
@@ -2306,10 +2409,30 @@ export async function verifyCompose(options: {
 		const tagProblem = await releaseTagProblem(repoRoot, releaseTitle, releasedAt);
 		if (tagProblem) problems.push(`--release ${release.version}: ${tagProblem}`);
 	}
-	const changedPaths = await git(["diff", "-z", "--name-only", "--no-renames", merge, commit, "--"], repoRoot);
-	for (const changed of changedPaths.split("\0")) {
-		if (changed !== "" && !CHANGELOG_PATH_PATTERN.test(changed)) {
+	// `--raw -z`: per change, ":<merge mode> <commit mode> <object> <object> <status>" and the path, each NUL-ended.
+	const changes = (
+		await git(["diff", "--raw", "-z", "--no-renames", "--no-abbrev", merge, commit, "--"], repoRoot)
+	).split("\0");
+	for (let index = 0; index + 1 < changes.length; index += 2) {
+		const [mergeMode = "", commitMode = ""] = (changes[index] ?? "").slice(1).split(" ");
+		const changed = changes[index + 1] ?? "";
+		if (!CHANGELOG_PATH_PATTERN.test(changed)) {
 			problems.push(`${changed}: changed, and is not a package CHANGELOG.md`);
+		}
+		if (mergeMode !== "000000" && commitMode !== "000000" && mergeMode !== commitMode) {
+			problems.push(
+				`${changed}: mode ${mergeMode} at the merge, ${commitMode} in the commit checked; the step changes no file's mode`,
+			);
+		}
+	}
+	// The rerun compares bytes only; the fixer's output is a regular file, so every changelog must be a 100644 blob.
+	for (const entry of (await git(["ls-tree", "-r", "-z", commit, "--", "packages"], repoRoot)).split("\0")) {
+		const [mode = "", type = ""] = entry.slice(0, entry.indexOf("\t")).split(" ");
+		const changelogPath = entry.slice(entry.indexOf("\t") + 1);
+		if (CHANGELOG_PATH_PATTERN.test(changelogPath) && (mode !== "100644" || type !== "blob")) {
+			problems.push(
+				`${changelogPath}: a ${mode} ${type} in the commit checked, not the regular file (100644 blob) the fixer writes`,
+			);
 		}
 	}
 	const mergePaths = await changelogPathsAt(repoRoot, merge);
@@ -2320,7 +2443,8 @@ export async function verifyCompose(options: {
 	for (const changelogPath of treePaths.filter(candidate => !mergePaths.includes(candidate))) {
 		problems.push(`${changelogPath}: in the tree, not in the merge`);
 	}
-	problems.push(...(await reproductionProblems(repoRoot, merge, commit, step, treePaths, options)));
+	const notes: string[] = [];
+	problems.push(...(await reproductionProblems(repoRoot, merge, commit, step, treePaths, options, notes)));
 	for (const edit of release?.edits ?? []) {
 		if (!treePaths.includes(edit.path)) problems.push(`${editArguments(edit)}: not a changelog of the tree`);
 	}
@@ -2592,7 +2716,7 @@ export async function verifyCompose(options: {
 			bytes,
 		});
 	}
-	return { merge, commit, problems, files };
+	return { merge, commit, problems, notes, files };
 }
 
 const SAMI_TAG_PATTERN = /^v(\d+\.\d+\.\d+-sami\.(\d{4})(\d{2})(\d{2})-(\d{6}))$/;
@@ -2835,6 +2959,7 @@ export async function runSamiSectionBackfill(
 				.sort(([left], [right]) => right - left)
 				.map(([, section]) => ({ title: section.title, items: sectionItems(section).length })),
 			leftItems: sectionItems(unreleased).map(entry => entry.text),
+			leftParagraphs: placedItems > 0 ? unreleasedParagraphs(renderChangelog(document)) : [],
 		});
 	}
 
@@ -2852,7 +2977,37 @@ async function dirtyChangelogs(repoRoot: string): Promise<string[]> {
 		.filter(entry => entry.length > 0);
 }
 
+/** The fixer's options. An option's value that is one of them is missing: `--commit --layout-only` has no commit. */
+const CLI_OPTION_NAMES = new Set([
+	"--dry-run",
+	"--check",
+	"--recover",
+	"--pin",
+	"--backfill-sami-sections",
+	"--plain",
+	"--layout-only",
+	"--since",
+	"--repo-root",
+	"--tags-remote",
+	"--verify-compose",
+	"--commit",
+	"--max-bytes",
+	"--edit",
+	"--renamed",
+	"--release",
+	"--released-at",
+	"--released-on",
+	"-h",
+	"--help",
+]);
+
 function parseCliArgs(args: readonly string[]): CliOptions {
+	/** `args[index]`, an option's value; `message` when it is missing: absent, empty (unless `mayBeEmpty`), or an option. */
+	const value = (index: number, message: string, mayBeEmpty = false): string => {
+		const given = args[index];
+		if (given === undefined || (given === "" && !mayBeEmpty) || CLI_OPTION_NAMES.has(given)) throw new Error(message);
+		return given;
+	};
 	const options: CliOptions = {
 		mode: "write",
 		recover: false,
@@ -2888,67 +3043,55 @@ function parseCliArgs(args: readonly string[]): CliOptions {
 			case "--layout-only":
 				options.layoutOnly = true;
 				break;
-			case "--since": {
-				const value = args[index + 1];
-				if (!value) throw new Error("--since requires a tag or commit");
-				options.since = value;
-				index++;
+			case "--since":
+				options.since = value(++index, "--since requires a tag or commit");
 				break;
-			}
-			case "--repo-root": {
-				const value = args[index + 1];
-				if (!value) throw new Error("--repo-root requires a path");
-				options.repoRoot = value;
-				index++;
+			case "--repo-root":
+				options.repoRoot = value(++index, "--repo-root requires a path");
 				break;
-			}
 			case "--tags-remote":
-			case "--verify-compose":
-			case "--commit": {
-				const value = args[index + 1];
-				if (!value) throw new Error(`${arg} requires a ${arg === "--tags-remote" ? "remote" : "commit"}`);
-				if (arg === "--tags-remote") options.tagsRemote = value;
-				else if (arg === "--commit") options.commit = value;
-				else options.verifyCompose = value;
-				index++;
+				options.tagsRemote = value(++index, "--tags-remote requires a remote");
 				break;
-			}
+			case "--verify-compose":
+				options.verifyCompose = value(++index, "--verify-compose requires a commit");
+				break;
+			case "--commit":
+				options.commit = value(++index, "--commit requires a commit");
+				break;
 			case "--max-bytes": {
-				const value = args[index + 1];
-				if (!value || !/^[1-9]\d*$/.test(value)) throw new Error("--max-bytes requires a positive whole number");
-				options.maxBytes = Number(value);
-				index++;
+				const bytes = value(++index, "--max-bytes requires a positive whole number");
+				if (!/^[1-9]\d*$/.test(bytes)) throw new Error("--max-bytes requires a positive whole number");
+				options.maxBytes = Number(bytes);
 				break;
 			}
 			case "--edit": {
-				const [changelogPath, fromCategory, from, toCategory, to] = args.slice(index + 1, index + 6);
-				if (!changelogPath || fromCategory === undefined || !from || toCategory === undefined || !to) {
-					throw new Error(
-						"--edit requires five values: <changelog> <released category> <released text> <tree category> <tree text> (a category is '' above the first ### heading)",
-					);
-				}
-				options.edits.push({ path: changelogPath, fromCategory, from, toCategory, to });
+				const message =
+					"--edit requires five values: <changelog> <released category> <released text> <tree category> <tree text> (a category is '' above the first ### heading)";
+				options.edits.push({
+					path: value(index + 1, message),
+					fromCategory: value(index + 2, message, true),
+					from: value(index + 3, message),
+					toCategory: value(index + 4, message, true),
+					to: value(index + 5, message),
+				});
 				index += 5;
 				break;
 			}
 			case "--renamed": {
-				const [from, to] = args.slice(index + 1, index + 3);
-				if (!from || !to) throw new Error("--renamed requires two values: <released changelog> <tree changelog>");
-				options.renames.push({ from, to });
+				const message = "--renamed requires two values: <released changelog> <tree changelog>";
+				options.renames.push({ from: value(index + 1, message), to: value(index + 2, message) });
 				index += 2;
 				break;
 			}
 			case "--release":
-			case "--released-at":
-			case "--released-on": {
-				const value = args[index + 1];
-				if (!value) throw new Error(`${arg} requires a value`);
-				if (arg === "--release") options.release = value;
-				else if (arg === "--released-at") options.releasedAt = value;
-				else options.releasedOn = value;
-				index++;
+				options.release = value(++index, "--release requires a version");
 				break;
-			}
+			case "--released-at":
+				options.releasedAt = value(++index, "--released-at requires a commit");
+				break;
+			case "--released-on":
+				options.releasedOn = value(++index, "--released-on requires a date");
+				break;
 			case "-h":
 			case "--help":
 				options.help = true;
@@ -3030,18 +3173,23 @@ const VERIFY_COMPOSE_FORMS = [
 	"and checks [--commit <commit>] (default HEAD), the compose as it ships, with the step's [--max-bytes <n>].",
 ].join("\n");
 
+/** The command lines the fixer takes: the head of {@link usage}, printed after each refusal of its arguments too. */
+const USAGE_SYNOPSIS = [
+	"Usage: bun scripts/fix-changelogs.ts [--dry-run|--check] [--since <tag>] [--recover] [--pin] [--max-bytes <n>]",
+	"       bun scripts/fix-changelogs.ts --release <version> --released-at <commit> [--released-on <date>]",
+	"                                     [--edit <changelog> <released category> <released text>",
+	"                                             <tree category> <tree text>]...",
+	"                                     [--renamed <released changelog> <tree changelog>]... [--dry-run|--check]",
+	"       bun scripts/fix-changelogs.ts --backfill-sami-sections [--tags-remote <remote>] [--dry-run]",
+	"       bun scripts/fix-changelogs.ts --verify-compose <merge> <the step> [--commit <commit>] [--max-bytes <n>]",
+	"                                     (the step: --plain [--layout-only], --backfill-sami-sections",
+	"                                     [--tags-remote <remote>], or --release <version> --released-at <commit>",
+	"                                     [--edit ...]... [--renamed ...]...)",
+].join("\n");
+
 function usage(): string {
 	return [
-		"Usage: bun scripts/fix-changelogs.ts [--dry-run|--check] [--since <tag>] [--recover] [--pin] [--max-bytes <n>]",
-		"       bun scripts/fix-changelogs.ts --release <version> --released-at <commit> [--released-on <date>]",
-		"                                     [--edit <changelog> <released category> <released text>",
-		"                                             <tree category> <tree text>]...",
-		"                                     [--renamed <released changelog> <tree changelog>]... [--dry-run|--check]",
-		"       bun scripts/fix-changelogs.ts --backfill-sami-sections [--tags-remote <remote>] [--dry-run]",
-		"       bun scripts/fix-changelogs.ts --verify-compose <merge> <the step> [--commit <commit>] [--max-bytes <n>]",
-		"                                     (the step: --plain [--layout-only], --backfill-sami-sections",
-		"                                     [--tags-remote <remote>], or --release <version> --released-at <commit>",
-		"                                     [--edit ...]... [--renamed ...]...)",
+		USAGE_SYNOPSIS,
 		"",
 		"Moves changelog items added since the baseline from released sections into [Unreleased],",
 		"drops [Unreleased] items that already appear verbatim in a released section, removes",
@@ -3080,6 +3228,8 @@ function usage(): string {
 		"a [<version>] section is refused, and so is a clone without the published release's tag",
 		"(v<version>, on <commit>): fetch the tags first. The collapse keeps the new section, and refuses",
 		"to archive a section the last commit touching the file does not hold with exactly the same bullets.",
+		"A line of [Unreleased] that is no bullet's text (a paragraph after a blank line, unindented) stays",
+		"there; --release and the backfill print each one left in a file whose bullets moved.",
 		"",
 		"With --backfill-sami-sections (once, before the first --release), each [Unreleased] bullet",
 		"moves into a section named for the earliest v<version>-sami.<YYYYMMDD-HHMMSS> tag whose own",
@@ -3092,7 +3242,9 @@ function usage(): string {
 		"",
 		"With --verify-compose <merge>, check <commit> (--commit, default HEAD: the compose as it ships,",
 		"read from git's objects) against the release merge before the CHANGELOG step, and exit 1 on any",
-		"difference; a checkout (index, working tree or untracked file) that differs from <commit> is one.",
+		"difference; a checkout that differs from <commit> is one: an index, a working tree or an untracked",
+		"file, and each package CHANGELOG.md the fixer can find on disk (ignored ones too) or in <commit>,",
+		"read and compared byte for byte, whatever git's index flags (assume-unchanged, skip-worktree) say.",
 		"It takes the step as the release owner ran it, with the same OMP_REPO and --max-bytes: --plain",
 		"(the plain run: a collapse alone), --plain --layout-only (the layout commit before a compose),",
 		"--backfill-sami-sections [--tags-remote <remote>] (then the backfill's commit and the plain run's",
@@ -3101,11 +3253,14 @@ function usage(): string {
 		"at <merge> whose git sees none of the caller's GIT_DIR, GIT_INDEX_FILE and the like, the fixer's",
 		"own code, and each package CHANGELOG.md of <commit> must equal its output byte for byte (the",
 		"backfill's collapse runs at the commit from <merge> to <commit> that holds exactly the backfill's",
-		"output); it prints the first differing lines of each file that differs. A rerun's worktree a",
-		"killed run left is removed at the next one. Then, to catch a wrong fixer, independent checks: a",
-		"changed file other than a package CHANGELOG.md; a CR byte, or a changed changelog not laid out as",
-		"the fixer writes one; not exactly one [Unreleased], first; sections not in the fixer's order; a",
-		"new footer that does not link",
+		"output); it prints the first differing lines of each file that differs. The worktree is",
+		"$TMPDIR/fix-changelogs-verify/<token>/worktree, beside a marker the run writes and touches while it",
+		"runs; a later verify removes one whose marker names its token and is an hour old (a killed run's),",
+		"with git worktree remove, and leaves a locked one, printing how to remove it. Then, to catch a",
+		"wrong fixer, independent checks: a changed file other than a package CHANGELOG.md; a file whose",
+		"mode changed, or a changelog that is not a 100644 blob (the fixer writes a regular file); a CR",
+		"byte, or a changed changelog not laid out as the fixer writes one; not exactly one [Unreleased],",
+		"first; sections not in the fixer's order; a new footer that does not link",
 		`${FORK_ARCHIVE_REPO} at the last commit before the collapse to change the file, archives nothing or`,
 		"a section newer than one the tree keeps, or whose commit does not carry the merge's footer; a",
 		"file over the ceiling (with --plain --layout-only: and larger than at the merge, as the plain run",
@@ -3158,6 +3313,15 @@ function usage(): string {
 	].join("\n");
 }
 
+/** A line `--release` or the backfill left in a file's [Unreleased] that belongs to no bullet, with where it stands. */
+function printLeftParagraphs(paragraphs: readonly LeftParagraph[]): void {
+	for (const { category, text, bulletless } of paragraphs) {
+		const where = category === "" ? "above the first category heading" : `under ### ${category}`;
+		const alone = !bulletless ? "" : category === "" ? ", with no bullet left there" : ", which holds no bullet now";
+		console.log(`    left in [Unreleased], no bullet's text, ${where}${alone}: ${JSON.stringify(text)}`);
+	}
+}
+
 function printSummary(result: RunChangelogFixerResult, mode: CliOptions["mode"]): void {
 	const suffix = mode === "write" ? "" : ` (${mode}, not written)`;
 	if (result.release) {
@@ -3166,6 +3330,7 @@ function printSummary(result: RunChangelogFixerResult, mode: CliOptions["mode"])
 		for (const file of files) {
 			if (file.editedItems.length === 0) {
 				console.log(`  ${file.path}: ${file.movedItems} bullet(s) moved`);
+				printLeftParagraphs(file.leftParagraphs);
 				continue;
 			}
 			console.log(
@@ -3179,6 +3344,7 @@ function printSummary(result: RunChangelogFixerResult, mode: CliOptions["mode"])
 				}
 				console.log("    (paired by --edit)");
 			}
+			printLeftParagraphs(file.leftParagraphs);
 		}
 	}
 	if (result.changedFiles.length === 0) {
@@ -3211,6 +3377,7 @@ function printBackfillSummary(result: SamiBackfillResult, mode: CliOptions["mode
 			`  ${file.path}: ${file.placedItems} bullet(s) into ${file.sections.length} section(s), ${left} left in [Unreleased]${left > 0 ? ":" : ""}`,
 		);
 		for (const item of file.leftItems) console.log(`    ${item.split("\n")[0]}`);
+		printLeftParagraphs(file.leftParagraphs);
 	}
 }
 
@@ -3229,6 +3396,7 @@ function printComposeVerification(result: ComposeVerification): void {
 						`${counts.newSections} new section(s); footer ${footer}; ${size}`,
 		);
 	}
+	for (const note of result.notes) console.log(note);
 	if (result.problems.length === 0) {
 		console.log("No difference from what the CHANGELOG step may change.");
 		return;
@@ -3243,6 +3411,7 @@ async function main(): Promise<void> {
 		cliOptions = parseCliArgs(process.argv.slice(2));
 	} catch (error) {
 		console.error(error instanceof Error ? error.message : String(error));
+		console.error(`\n${USAGE_SYNOPSIS}\nRun with --help for every option.`);
 		process.exit(2);
 	}
 	try {
