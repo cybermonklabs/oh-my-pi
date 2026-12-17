@@ -220,8 +220,9 @@ fn database() -> Result<(String, Option<std::time::SystemTime>), String> {
 /// would compare equal too). obash and the real zsh read the database one
 /// after the other, between two readings of it: where a login or logout
 /// came between those, both shells may be right and differ, so the script
-/// runs again, at most three times, and the test says so if the database
-/// never held still.
+/// runs again, at most three times. A reading that fails, or a database
+/// that never held still, is a broken fixture and fails the test; only a
+/// machine whose database holds no session compares nothing, and says so.
 #[cfg(target_os = "macos")]
 #[test]
 fn zsh_mod_watch_log_matches_zsh() {
@@ -262,18 +263,16 @@ fn zsh_mod_watch_log_matches_zsh() {
 			let (script, sees) = &scripts(&user)[i];
 			let ours = run(on_this_machine(Path::new(env!("CARGO_BIN_EXE_obash"))), script);
 			let want = run(on_this_machine(&zsh_oracle::path()), script);
-			if database().ok().as_ref() != Some(&before) {
+			let after = database()
+				.unwrap_or_else(|why| panic!("the second reading of the login database: {why}"));
+			if after != before {
 				continue;
 			}
 			assert!(ours.0.contains(sees.as_str()), "{script}: no {sees:?} in {ours:?}");
 			assert_eq!(ours, want, "{script}");
 			continue 'script;
 		}
-		zsh_oracle::uncompared(
-			"the machine's login database changed during each of three runs of a script, so its \
-			 `log` was not compared",
-		);
-		return;
+		panic!("the machine's login database changed during each of three runs of script {i}");
 	}
 }
 

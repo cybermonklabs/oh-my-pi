@@ -420,12 +420,18 @@ fn processes(group: libc::pid_t) -> String {
 #[cfg(target_os = "macos")]
 const LISTING: Duration = Duration::from_secs(5);
 
-/// The stdout of `cmd` if it exits with success by `deadline`; else why
-/// not (killed at the deadline).
-#[cfg(target_os = "macos")]
+/// The stdout of `cmd` if it exits with success and its stdout closes by
+/// `deadline`; else why not. A command not started by the deadline is not
+/// started; one still running at it is killed; one whose stdout a
+/// descendant still holds open at it is left to that descendant, its
+/// reader with it.
+#[cfg(unix)]
 fn output_by(cmd: &mut Command, deadline: std::time::Instant) -> Result<String, String> {
-	use std::io::Read as _;
+	use std::{io::Read as _, sync::mpsc, time::Instant};
 
+	if Instant::now() >= deadline {
+		return Err("not started: the listing's deadline has passed".to_owned());
+	}
 	let mut child = cmd
 		.stdin(Stdio::null())
 		.stdout(Stdio::piped())
@@ -433,24 +439,16 @@ fn output_by(cmd: &mut Command, deadline: std::time::Instant) -> Result<String, 
 		.spawn()
 		.map_err(|e| format!("could not start: {e}"))?;
 	let mut stdout = child.stdout.take().expect("stdout is piped");
-	let reader = std::thread::spawn(move || {
+	let (sent, text) = mpsc::channel();
+	std::thread::spawn(move || {
 		let mut text = Vec::new();
 		let _ = stdout.read_to_end(&mut text);
-		text
+		let _ = sent.send(text);
 	});
-	loop {
+	let status = loop {
 		match child.try_wait() {
-			Ok(Some(status)) => {
-				let text = reader.join().unwrap_or_default();
-				return if status.success() {
-					Ok(String::from_utf8_lossy(&text).into_owned())
-				} else {
-					Err(format!("ended {status}"))
-				};
-			},
-			Ok(None) if std::time::Instant::now() < deadline => {
-				std::thread::sleep(Duration::from_millis(10));
-			},
+			Ok(Some(status)) => break status,
+			Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
 			Ok(None) => {
 				let _ = child.kill();
 				let _ = child.wait();
@@ -458,6 +456,14 @@ fn output_by(cmd: &mut Command, deadline: std::time::Instant) -> Result<String, 
 			},
 			Err(e) => return Err(format!("could not wait: {e}")),
 		}
+	};
+	let text = text
+		.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+		.map_err(|_| "its stdout still open at the listing's deadline".to_owned())?;
+	if status.success() {
+		Ok(String::from_utf8_lossy(&text).into_owned())
+	} else {
+		Err(format!("ended {status}"))
 	}
 }
 
@@ -495,6 +501,36 @@ fn the_process_list_of_a_group_names_its_processes() {
 			.any(|l| l.trim_start().starts_with("UNKNOWN")),
 		"{list}{gone}"
 	);
+}
+
+/// [`output_by`] keeps its deadline: a command that runs past it, and one
+/// that ends while a descendant still holds its stdout open, are each
+/// reported within a short slack of the deadline; one that ends in time
+/// gives its stdout.
+#[test]
+fn the_listing_keeps_its_deadline() {
+	use std::time::Instant;
+
+	let slack = Duration::from_millis(500);
+	for (what, script) in
+		[("runs past it", "sleep 5"), ("leaves stdout open", "sleep 5 & echo started")]
+	{
+		let start = Instant::now();
+		let deadline = start + Duration::from_millis(300);
+		let got = output_by(Command::new("/bin/sh").args(["-c", script]), deadline);
+		let took = start.elapsed();
+		assert!(
+			got.is_err() && took < Duration::from_millis(300) + slack,
+			"{what}: {got:?} after {took:?}"
+		);
+	}
+	let got = output_by(
+		Command::new("/bin/sh").args(["-c", "echo listed"]),
+		Instant::now() + Duration::from_secs(5),
+	);
+	assert_eq!(got, Ok("listed\n".to_owned()));
+	let got = output_by(&mut Command::new("/bin/echo"), Instant::now());
+	assert!(got.is_err(), "a command started after the deadline: {got:?}");
 }
 
 /// How a run of a row failed.
