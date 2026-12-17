@@ -745,4 +745,14 @@ fn the_guards_around_the_move_hold() {
 			0,
 		),
 	]);
+	// Linux has a device every write to fails (`ENOSPC`), where macOS has
+	// none: the row above fails the write with `EBADF` on both.
+	if cfg!(target_os = "linux") {
+		assert_rows(&[(
+			"full device",
+			"time ( echo in ) > /dev/full; echo \"s=$?\"",
+			"SH: echo: write error: No space left on device\nreport\ns=1\n",
+			0,
+		)]);
+	}
 }

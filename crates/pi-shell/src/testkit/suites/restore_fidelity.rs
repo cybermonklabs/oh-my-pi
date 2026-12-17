@@ -128,10 +128,13 @@ fn an_asynchronous_commands_ignored_signals_survive_a_snapshot() {
 /// takes in a background job's end loses its redirection across a snapshot,
 /// at the base too). Goldens: bash 5.3.20, whose killed job's status is the
 /// C library's `strsignal` text (glibc's `Terminated`, Darwin's
-/// `Terminated: 15`).
+/// `Terminated: 15`; Windows has none, and obash prints glibc's there).
 #[test]
 fn a_frozen_foreground_job_survives_a_snapshot() {
-	let terminated = Signal::Term.description(EngineConfig::default().platform);
+	#[cfg(unix)]
+	let terminated = super::strsignal(libc::SIGTERM);
+	#[cfg(not(unix))]
+	let terminated = "Terminated";
 	let killed = format!("[1]   {terminated:<27}( kill -TERM $BASHPID )\n");
 	let rows: [(&[u8], &[u8]); 3] = [
 		(
