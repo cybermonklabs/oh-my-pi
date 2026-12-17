@@ -2,8 +2,9 @@ import { afterEach, beforeEach, describe, expect, setSystemTime, test, vi } from
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai";
+import type { Api, Context, FetchImpl, Model } from "@oh-my-pi/pi-ai";
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import * as compatProviders from "@oh-my-pi/pi-catalog/compat/providers";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { readModelCache, writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
@@ -1287,11 +1288,14 @@ describe("ModelRegistry runtime discovery", () => {
 				expect(explicit.find("google", "gemini-2.5-pro")?.thinking?.requiresEffort).toBe(false);
 			});
 
-			test("an effort ladder keeps a lock the catalog row carries when the row does not speak about it", async () => {
-				// OpenRouter's `openai/gpt-5` is locked on its catalog row itself, not by a rule.
-				expect(getBundledModel("openrouter", "openai/gpt-5" as never)?.thinking?.requiresEffort).toBe(true);
+			describe("an OpenRouter gateway's effort ladder", () => {
+				// Each test starts in a fresh directory, so its first config is a first write.
 				let written = false;
-				const lockAt = async (row: Json) => {
+				beforeEach(() => {
+					written = false;
+				});
+				/** The `openrouter` row `id` at a gateway whose chat list holds one row built from `row`. */
+				const listedAt = async (id: string, row: Json) => {
 					const config = { openrouter: { baseUrl: GATEWAY, ...credentials } };
 					if (written) rewriteModelsJson(config);
 					else writeRawModelsJson(config);
@@ -1303,8 +1307,8 @@ describe("ModelRegistry runtime discovery", () => {
 							[`${GATEWAY}/models`]: {
 								data: [
 									{
-										id: "openai/gpt-5",
-										name: "GPT-5",
+										id,
+										name: id,
 										context_length: 400_000,
 										supported_parameters: ["reasoning", "tools"],
 										architecture: { input_modalities: ["text", "image"], output_modalities: ["text"] },
@@ -1315,17 +1319,68 @@ describe("ModelRegistry runtime discovery", () => {
 						}),
 					);
 					await registry.refreshProvider("openrouter", "online");
-					return registry.find("openrouter", "openai/gpt-5")?.thinking?.requiresEffort;
+					return registry.find("openrouter", id);
 				};
-				expect([
-					await lockAt({ supported_reasoning_levels: ["low", "high"] }),
-					await lockAt({ reasoning: { supported_efforts: ["low", "high"] } }),
-					await lockAt({ reasoning: { supported_efforts: ["low", "high"], mandatory: false } }),
-					// The endpoint's own word on the lock still wins: an explicit `reasoning_required`,
-					// or a listed `none`, which says thinking may stop.
-					await lockAt({ supported_reasoning_levels: ["low", "high"], reasoning_required: false }),
-					await lockAt({ supported_reasoning_levels: ["none", "low", "high"] }),
-				]).toEqual([true, true, true, false, undefined]);
+				const lockAt = async (row: Json, id = "openai/gpt-5") =>
+					(await listedAt(id, row))?.thinking?.requiresEffort;
+
+				test("keeps a lock the catalog row carries when the row does not speak about it", async () => {
+					// `openai/gpt-5` is locked on its catalog row itself: built without that field, it has no lock.
+					const bundled = getBundledModel("openrouter", "openai/gpt-5" as never);
+					expect(bundled?.thinking?.requiresEffort).toBe(true);
+					const { requiresEffort: _lock, ...unlocked } = bundled?.thinking ?? { mode: "effort" as const };
+					expect(buildModel({ ...bundled, thinking: unlocked } as ModelSpec<Api>).thinking?.requiresEffort).toBe(
+						undefined,
+					);
+					expect([
+						await lockAt({ supported_reasoning_levels: ["low", "high"] }),
+						await lockAt({ reasoning: { supported_efforts: ["low", "high"] } }),
+						await lockAt({ reasoning: { supported_efforts: ["low", "high"], mandatory: false } }),
+						// The endpoint's own word on the lock still wins.
+						await lockAt({ supported_reasoning_levels: ["low", "high"], reasoning_required: false }),
+					]).toEqual([true, true, true, false]);
+				});
+
+				test("a listed `none` unlocks a model wherever the catalog keeps its lock", async () => {
+					// `google/gemini-2.5-pro` is locked by a catalog rule, `openai/gpt-5` on its row.
+					const ruleLocked = getBundledModel("openrouter", "google/gemini-2.5-pro" as never);
+					expect(ruleLocked?.thinking?.requiresEffort).toBe(true);
+					const none = { supported_reasoning_levels: ["none", "low", "high"] };
+					expect([
+						await lockAt(none),
+						await lockAt(none, "google/gemini-2.5-pro"),
+						// An explicit lock outranks the listed `none`.
+						await lockAt({ ...none, reasoning_required: true }),
+					]).toEqual([false, false, true]);
+				});
+
+				test("reads the `reasoning` object whole and keeps the catalog's default when it names none", async () => {
+					const catalogDefault = getBundledModel("openrouter", "openai/gpt-5" as never)?.thinking?.defaultLevel;
+					expect(catalogDefault).toBe(Effort.Medium);
+					const efforts = [Effort.Low, Effort.Medium, Effort.High];
+					const thinkingAt = async (row: Json): Promise<unknown[]> => {
+						const thinking = (await listedAt("openai/gpt-5", row))?.thinking;
+						return [thinking?.efforts, thinking?.defaultLevel];
+					};
+					expect([
+						// An object without a default keeps the catalog's, as a flat ladder does.
+						await thinkingAt({ reasoning: { supported_efforts: efforts } }),
+						// A metadata object, even an empty one, hides the top-level object.
+						await thinkingAt({
+							metadata: { reasoning: {} },
+							reasoning: { supported_efforts: ["low", "high"] },
+						}),
+						// The top-level object's default does not leak beside a metadata object.
+						await thinkingAt({
+							metadata: { reasoning: { supported_efforts: efforts } },
+							reasoning: { supported_efforts: efforts, default_effort: "high" },
+						}),
+					]).toEqual([
+						[efforts, Effort.Medium],
+						[getBundledModel("openrouter", "openai/gpt-5" as never)?.thinking?.efforts, Effort.Medium],
+						[efforts, Effort.Medium],
+					]);
+				});
 			});
 
 			test("an effort ladder keeps its alias map, and a nested ladder is read", async () => {

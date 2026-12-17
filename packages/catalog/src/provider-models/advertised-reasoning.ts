@@ -265,8 +265,10 @@ export function withoutReasoning(spec: ModelSpec<Api>, keepsWireMode: boolean): 
  * when that is an object, else the top-level `reasoning`. `mandatory` is a
  * ladder's own flag, so it locks only when true: an explicit
  * `reasoning_required` is the endpoint's word on the lock and outranks it. With
- * neither, the ladder states no lock, and the model manager's `"described"`
- * merge keeps the catalog's.
+ * neither, the ladder states no lock; {@link withEndpointDescription} then
+ * reads a listed `none` on a row outside the Anthropic Messages and Gemini APIs
+ * as an unlocked model, and otherwise the model manager's `"described"` merge
+ * keeps the catalog's lock.
  */
 function reasoningObjectLadder(entry: Record<string, unknown>): AdvertisedReasoning | undefined {
 	const metadata = isRecord(entry.metadata) ? entry.metadata : undefined;
@@ -331,12 +333,13 @@ export interface OwnFields {
  *   it there, else at the top level. Either ladder also takes
  *   `reasoning_effort_map` (requested to served aliases) and
  *   `reasoning_required` (the effort lock, which outranks `mandatory: true`).
- *   With neither, the row states no lock and the model manager's `"described"`
- *   merge keeps the catalog's; on an OpenAI-shaped row a listed `none` becomes
- *   the thinking-off value, and the catalog row's own lock is not kept. A
- *   default must be on the ladder: else the catalog's default if it is on it,
- *   else the lowest tier. The ladder is read past the row's `reasoning: false`,
- *   so a stated `own.reasoning` of true keeps it.
+ *   With neither `reasoning_required` nor `mandatory: true`, a row outside the
+ *   Anthropic Messages and Gemini APIs that lists `none` sends it as the
+ *   thinking-off value and is unlocked, whatever lock the catalog keeps; any
+ *   other row states no lock, and the model manager's `"described"` merge keeps
+ *   the catalog's. A default must be on the ladder: else the catalog's default
+ *   if it is on it, else the lowest tier. The ladder is read past the row's
+ *   `reasoning: false`, so a stated `own.reasoning` of true keeps it.
  *
  * `own` gives what the provider's list states under its own field names; it
  * outranks the table for each field it gives.
@@ -405,7 +408,17 @@ export function withEndpointDescription<TApi extends Api>(
 	};
 	if (advertised?.kind === "none") return { ...limited, reasoning: false, thinking: undefined };
 	const keepsWireMode = spec.api === "anthropic-messages" || spec.api === "google-generative-ai";
-	return withAdvertisedEfforts(limited as ModelSpec<Api>, advertised, keepsWireMode) as ModelSpec<TApi>;
+	// A listed `none` is the endpoint's word that thinking may stop, so on a row
+	// that sends it as the off-switch it states the lock as off, whatever lock the
+	// catalog keeps; `reasoning_required` or `mandatory: true` still outrank it.
+	const stated =
+		advertised?.kind === "ladder" &&
+		advertised.acceptsNone &&
+		advertised.requiresEffort === undefined &&
+		!keepsWireMode
+			? { ...advertised, requiresEffort: false }
+			: advertised;
+	return withAdvertisedEfforts(limited as ModelSpec<Api>, stated, keepsWireMode) as ModelSpec<TApi>;
 }
 
 /**

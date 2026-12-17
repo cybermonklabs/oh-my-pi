@@ -453,19 +453,20 @@ this list:
   | Reasoning      | a `reasoning: false` on the row (under `metadata` when the row puts `reasoning` there, else top level), else `supports_reasoning`, else whether `supported_parameters` lists `reasoning` |
   | Effort levels  | the row's effort ladder, unless the model does not reason (below)                                                                                                                        |
 
-  The wire protocol stays the provider's own. Anthropic and Gemini models keep the catalog's
-  thinking mode and take only the endpoint's effort levels.
+  The wire protocol stays the provider's own. A model the provider serves over the Anthropic
+  Messages or Gemini API keeps the catalog's thinking mode and takes only the endpoint's effort
+  levels.
 
   The effort ladder is `supported_reasoning_levels` (strings or `{ effort }` records) with
   `default_reasoning_level`, else the `reasoning` object's `supported_efforts` with `default_effort`
   and `mandatory`. The object is read whole: `metadata.reasoning` when that is an object, else the
   top-level `reasoning`. Every other field is read under `metadata` when the row puts it there,
   else at the top level. Either ladder also takes `reasoning_effort_map` (requested to served
-  aliases) and `reasoning_required`, the effort lock, which outranks `mandatory: true`; with
-  neither, the catalog's lock stays. On models other than Anthropic and Gemini ones, a listed
-  `none` becomes the thinking-off value, and the catalog row's own lock is not kept. A default
-  must be on the ladder; else the catalog's default is used if it is on the ladder, else the
-  lowest tier.
+  aliases) and `reasoning_required`, the effort lock, which outranks `mandatory: true`. With
+  neither `reasoning_required` nor `mandatory: true`, a model served over any other API that lists
+  `none` sends it as the thinking-off value and is unlocked, whatever lock the catalog keeps; any
+  other model keeps the catalog's lock. A default must be on the ladder; else the catalog's
+  default is used if it is on the ladder, else the lowest tier.
 
   The table applies to every built-in provider that takes its roster from such an endpoint. A
   provider whose list names a field its own way reads that name too, ahead of the table's:
