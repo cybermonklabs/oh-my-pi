@@ -76,6 +76,24 @@ export interface ChangedChangelogSummary extends FixCounters {
 	collapsedReleases: number;
 }
 
+/** A published release whose bullets `--release` moves out of `[Unreleased]` into a section of its own. */
+export interface ReleaseOptions {
+	/** The release's version; a leading `v` is dropped from the section title. */
+	version: string;
+	/** The published release's commit: its own `[Unreleased]` lists the bullets the release carried. */
+	commit: string;
+	/** Section date, `YYYY-MM-DD`; defaults to the version's `-sami.YYYYMMDD-HHMMSS` stamp, else the commit's UTC commit date. */
+	date?: string;
+}
+
+export interface ReleaseSummary {
+	title: string;
+	date: string;
+	commit: string;
+	/** Every changelog with the number of bullets moved into the release's section (0 included). */
+	files: { path: string; movedItems: number }[];
+}
+
 export interface RunChangelogFixerOptions {
 	repoRoot?: string;
 	since?: string;
@@ -83,11 +101,13 @@ export interface RunChangelogFixerOptions {
 	recover?: boolean;
 	/** Size ceiling override in bytes; defaults to {@link MAX_CHANGELOG_BYTES}. */
 	maxBytes?: number;
+	release?: ReleaseOptions;
 }
 
 export interface RunChangelogFixerResult {
 	since: string;
 	changedFiles: ChangedChangelogSummary[];
+	release?: ReleaseSummary;
 }
 
 interface CliOptions {
@@ -97,6 +117,9 @@ interface CliOptions {
 	recover: boolean;
 	pin: boolean;
 	help: boolean;
+	release?: string;
+	releasedAt?: string;
+	releasedOn?: string;
 }
 
 interface HistoricalReleaseRecovery {
@@ -442,9 +465,13 @@ function sectionHasContent(section: ReleaseSection): boolean {
 	return section.subsections.some(subsection => trimBlankLines(numberedText(subsection.lines)).length > 0);
 }
 
+/**
+ * Newest first by every run of digits in the title, so a fork build such as `18.18.6-sami.20261216-034156`
+ * sorts above the `18.18.6` it builds on and below `18.18.7`, and two builds of one day sort by their time.
+ */
 function compareVersionTitlesDesc(left: string, right: string): number {
-	const leftParts = left.split(".").map(part => Number.parseInt(part, 10));
-	const rightParts = right.split(".").map(part => Number.parseInt(part, 10));
+	const leftParts = (left.match(/\d+/g) ?? []).map(Number);
+	const rightParts = (right.match(/\d+/g) ?? []).map(Number);
 	const limit = Math.max(leftParts.length, rightParts.length);
 	for (let index = 0; index < limit; index++) {
 		const difference = (rightParts[index] ?? 0) - (leftParts[index] ?? 0);
@@ -676,6 +703,71 @@ export function fixChangelogContent(
 		removedEmptyHeadings,
 		droppedReleasedDuplicates,
 	};
+}
+
+/** Item texts of `content`'s `[Unreleased]`, one per item, in file order. */
+function unreleasedItemKeys(content: string): string[] {
+	const unreleased = parseChangelog(splitArchiveFooter(content).body).sections.find(
+		section => section.title === "Unreleased",
+	);
+	return (unreleased?.subsections ?? []).flatMap(subsection =>
+		parseItems(subsection.lines).map(item => itemTextKey(item.lines)),
+	);
+}
+
+export interface ReleasedChangelogContent {
+	content: string;
+	movedItems: number;
+	/** One entry for each released item text no `[Unreleased]` item matched. */
+	missingItemKeys: string[];
+}
+
+/**
+ * Move the `[Unreleased]` items whose texts match `releasedItemKeys`, as a multiset, into a new
+ * `## [title] - date` section: each released key takes one matching item, in file order, under the same
+ * category heading. Items no key takes stay in `[Unreleased]`. `missingItemKeys` holds one entry for each
+ * released key no item matched; the content is unchanged when nothing moved.
+ */
+export function releaseChangelogContent(
+	content: string,
+	releasedItemKeys: readonly string[],
+	title: string,
+	date: string,
+): ReleasedChangelogContent {
+	const wanted = new Map<string, number>();
+	for (const key of releasedItemKeys) wanted.set(key, (wanted.get(key) ?? 0) + 1);
+
+	const document = parseChangelog(content);
+	const unreleased = document.sections.find(section => section.title === "Unreleased");
+	const release: ReleaseSection = { heading: `## [${title}] - ${date}`, title, leadingLines: [], subsections: [] };
+	let movedItems = 0;
+	for (const subsection of unreleased?.subsections ?? []) {
+		const moved = parseItems(subsection.lines).filter(item => {
+			const key = itemTextKey(item.lines);
+			const remaining = wanted.get(key) ?? 0;
+			if (remaining === 0) return false;
+			wanted.set(key, remaining - 1);
+			return true;
+		});
+		if (moved.length === 0) continue;
+		const linesToRemove = lineRangeSet(moved);
+		subsection.lines = subsection.lines.filter(line => !linesToRemove.has(line.lineNumber));
+		const target = getOrCreateSubsection(release, subsection.title);
+		for (const item of moved) appendSubsectionLines(target, item.lines);
+		movedItems += moved.length;
+	}
+
+	const missingItemKeys = [...wanted].flatMap(([key, count]) => Array.from({ length: count }, () => key));
+	if (!unreleased || movedItems === 0) return { content, movedItems, missingItemKeys };
+	if (document.sections.some(section => section.title === title)) {
+		throw new Error(`a [${title}] section already exists`);
+	}
+
+	normalizeSection(unreleased);
+	normalizeSection(release);
+	document.sections.splice(document.sections.indexOf(unreleased) + 1, 0, release);
+	sortReleaseSections(document);
+	return { content: renderChangelog(document), movedItems, missingItemKeys };
 }
 
 function hunkKey(hunk: HunkRef): string {
@@ -932,6 +1024,15 @@ async function changelogDiff(repoRoot: string, since: string, paths: readonly st
 	return git(["diff", "--unified=0", "--no-color", "--no-ext-diff", since, "--", ...paths], repoRoot);
 }
 
+/** The release's section date: the given one, else the version's sami stamp, else the commit's UTC commit date. */
+async function releaseDate(repoRoot: string, release: ReleaseOptions): Promise<string> {
+	if (release.date) return release.date;
+	const stamp = release.version.match(/-sami\.(\d{4})(\d{2})(\d{2})-\d{6}$/);
+	if (stamp) return `${stamp[1]}-${stamp[2]}-${stamp[3]}`;
+	const committed = (await git(["show", "-s", "--format=%cI", release.commit], repoRoot)).trim();
+	return new Date(committed).toISOString().slice(0, 10);
+}
+
 export async function runChangelogFixer(options: RunChangelogFixerOptions = {}): Promise<RunChangelogFixerResult> {
 	const repoRoot = await resolveRepoRoot(options.repoRoot);
 	const since = await resolveSince(repoRoot, options.since);
@@ -943,6 +1044,21 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 		? await collectHistoricalReleaseRecovery(repoRoot, paths)
 		: new Map<string, HistoricalReleaseRecovery>();
 	const changedFiles: ChangedChangelogSummary[] = [];
+	const writes: { absolutePath: string; content: string }[] = [];
+	let releaseSummary: ReleaseSummary | undefined;
+	const missingReleasedItems: string[] = [];
+	if (options.release) {
+		const commit = (
+			await gitMaybe(["rev-parse", "--verify", "--quiet", `${options.release.commit}^{commit}`], repoRoot)
+		)?.trim();
+		if (!commit) throw new Error(`--released-at ${options.release.commit}: not a commit in ${repoRoot}`);
+		releaseSummary = {
+			title: options.release.version.replace(/^v/, ""),
+			date: await releaseDate(repoRoot, options.release),
+			commit,
+			files: [],
+		};
+	}
 
 	for (const changelogPath of paths) {
 		const absolutePath = path.join(repoRoot, changelogPath);
@@ -960,6 +1076,25 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 		);
 
 		let body = result.content;
+		if (releaseSummary) {
+			// The file as the published release left it; a file it did not have released nothing.
+			const releasedContent = await gitMaybe(["show", `${releaseSummary.commit}:${changelogPath}`], repoRoot);
+			let released: ReleasedChangelogContent;
+			try {
+				released = releaseChangelogContent(
+					body,
+					releasedContent === undefined ? [] : unreleasedItemKeys(releasedContent),
+					releaseSummary.title,
+					releaseSummary.date,
+				);
+			} catch (error) {
+				throw new Error(`${changelogPath}: ${error instanceof Error ? error.message : String(error)}`);
+			}
+			for (const key of released.missingItemKeys)
+				missingReleasedItems.push(`${changelogPath}: ${key.split("\n")[0]}`);
+			releaseSummary.files.push({ path: changelogPath, movedItems: released.movedItems });
+			body = released.content;
+		}
 		let archiveLink = existingArchiveLink;
 		let collapsedReleases = 0;
 		const maxBytes = options.maxBytes ?? MAX_CHANGELOG_BYTES;
@@ -997,12 +1132,22 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 			collapsedReleases,
 		});
 
-		if (options.write !== false) {
-			await Bun.write(absolutePath, finalContent);
-		}
+		writes.push({ absolutePath, content: finalContent });
 	}
 
-	return { since, changedFiles };
+	if (releaseSummary && missingReleasedItems.length > 0) {
+		throw new Error(
+			[
+				`--release ${releaseSummary.title}: ${missingReleasedItems.length} bullet(s) of ${releaseSummary.commit.slice(0, 12)}'s [Unreleased] are not in this tree's [Unreleased]; nothing was written:`,
+				...missingReleasedItems.map(item => `  ${item}`),
+			].join("\n"),
+		);
+	}
+	if (options.write !== false) {
+		for (const { absolutePath, content } of writes) await Bun.write(absolutePath, content);
+	}
+
+	return { since, changedFiles, release: releaseSummary };
 }
 
 async function dirtyChangelogs(repoRoot: string): Promise<string[]> {
@@ -1045,6 +1190,17 @@ function parseCliArgs(args: readonly string[]): CliOptions {
 				index++;
 				break;
 			}
+			case "--release":
+			case "--released-at":
+			case "--released-on": {
+				const value = args[index + 1];
+				if (!value) throw new Error(`${arg} requires a value`);
+				if (arg === "--release") options.release = value;
+				else if (arg === "--released-at") options.releasedAt = value;
+				else options.releasedOn = value;
+				index++;
+				break;
+			}
 			case "-h":
 			case "--help":
 				options.help = true;
@@ -1053,12 +1209,25 @@ function parseCliArgs(args: readonly string[]): CliOptions {
 				throw new Error(`Unknown argument: ${arg}`);
 		}
 	}
+	if ((options.release === undefined) !== (options.releasedAt === undefined)) {
+		throw new Error("--release and --released-at go together");
+	}
+	if (options.releasedOn !== undefined && options.release === undefined) {
+		throw new Error("--released-on needs --release");
+	}
+	if (options.releasedOn !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(options.releasedOn)) {
+		throw new Error(`--released-on ${options.releasedOn}: expected YYYY-MM-DD`);
+	}
+	if (options.release !== undefined && (options.recover || options.pin)) {
+		throw new Error("--release does not combine with --recover or --pin");
+	}
 	return options;
 }
 
 function usage(): string {
 	return [
 		"Usage: bun scripts/fix-changelogs.ts [--dry-run|--check] [--since <tag>] [--recover] [--pin]",
+		"       bun scripts/fix-changelogs.ts --release <version> --released-at <commit> [--released-on <date>] [--dry-run|--check]",
 		"",
 		"Moves changelog items added since the baseline from released sections into [Unreleased],",
 		"drops [Unreleased] items that already appear verbatim in a released section, removes",
@@ -1080,6 +1249,11 @@ function usage(): string {
 		"",
 		`With --pin, move the '${CHANGELOG_BASELINE_NAME}' baseline ref to HEAD and exit without fixing.`,
 		"",
+		"With --release, after the fixes above and before the collapse, each changelog's [Unreleased]",
+		"bullets that <commit>'s own [Unreleased] holds (whole item text, counted as a multiset) move",
+		"into a new '## [<version>] - <date>' section; the other bullets stay in [Unreleased]. If any",
+		"of <commit>'s bullets is not in this tree's [Unreleased], it names each and writes nothing.",
+		"",
 		"Options:",
 		"  --dry-run          Print what would change without writing files.",
 		"  --check            Exit 1 if any changelog would change.",
@@ -1087,11 +1261,20 @@ function usage(): string {
 		"  --recover          Rebuild against historically released bullets from the baseline forward.",
 		`  --pin              Move the '${CHANGELOG_BASELINE_NAME}' baseline ref to HEAD, then exit.`,
 		"  --repo-root <dir>  Run against an explicit repository root.",
+		"  --release <version>     Version of the published release (a leading 'v' is dropped).",
+		"  --released-at <commit>  The published release's commit.",
+		"  --released-on <date>    Section date, YYYY-MM-DD. Default: the version's -sami.YYYYMMDD-HHMMSS",
+		"                          stamp, else the commit's commit date in UTC.",
 	].join("\n");
 }
 
 function printSummary(result: RunChangelogFixerResult, mode: CliOptions["mode"]): void {
 	const suffix = mode === "write" ? "" : ` (${mode}, not written)`;
+	if (result.release) {
+		const { title, date, commit, files } = result.release;
+		console.log(`Released ${title} (${date}): the bullets of ${commit.slice(0, 12)}'s [Unreleased]${suffix}:`);
+		for (const file of files) console.log(`  ${file.path}: ${file.movedItems} bullet(s) moved`);
+	}
 	if (result.changedFiles.length === 0) {
 		console.log(`Changelogs already clean since ${result.since}.`);
 		return;
@@ -1141,6 +1324,10 @@ async function main(): Promise<void> {
 			since: cliOptions.since,
 			write: cliOptions.mode === "write",
 			recover: cliOptions.recover,
+			release:
+				cliOptions.release !== undefined && cliOptions.releasedAt !== undefined
+					? { version: cliOptions.release, commit: cliOptions.releasedAt, date: cliOptions.releasedOn }
+					: undefined,
 		});
 		printSummary(result, cliOptions.mode);
 		if (cliOptions.recover && cliOptions.mode === "write" && result.changedFiles.length > 0) {

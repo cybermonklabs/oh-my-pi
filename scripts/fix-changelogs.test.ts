@@ -7,6 +7,8 @@ import {
 	collapseChangelogTail,
 	collectPromotableAddedItemLines,
 	fixChangelogContent,
+	parseChangelog,
+	parseItems,
 	runChangelogFixer,
 	splitArchiveFooter,
 } from "./fix-changelogs";
@@ -589,5 +591,311 @@ describe("runChangelogFixer release floor", () => {
 		} finally {
 			await fs.rm(repoRoot, { recursive: true, force: true });
 		}
+	});
+});
+
+/** A git runner for a fixture repository with a fixed identity and no user config. */
+function fixtureGit(repoRoot: string, env: Record<string, string> = {}) {
+	return (...args: string[]) =>
+		$`git ${args}`
+			.cwd(repoRoot)
+			.quiet()
+			.env({
+				...process.env,
+				GIT_CONFIG_GLOBAL: "/dev/null",
+				GIT_CONFIG_SYSTEM: "/dev/null",
+				GIT_AUTHOR_NAME: "t",
+				GIT_AUTHOR_EMAIL: "t@t",
+				GIT_COMMITTER_NAME: "t",
+				GIT_COMMITTER_EMAIL: "t@t",
+				...env,
+			});
+}
+
+const FOO = "packages/foo/CHANGELOG.md";
+const BAR = "packages/bar/CHANGELOG.md";
+
+/** `[Unreleased]` with the given category blocks, then the released 1.0.0 section. */
+function fooChangelog(...categories: [title: string, bullets: string[]][]): string {
+	const blocks = categories.flatMap(([title, bullets]) => [`### ${title}`, "", ...bullets, ""]);
+	return [
+		"# Changelog",
+		"",
+		"## [Unreleased]",
+		"",
+		...blocks,
+		"## [1.0.0] - 2025-01-01",
+		"",
+		"### Fixed",
+		"",
+		"- Old.",
+		"",
+	].join("\n");
+}
+
+function barChangelog(...bullets: string[]): string {
+	const body = bullets.length > 0 ? ["### Fixed", "", ...bullets, ""] : [];
+	return ["# Changelog", "", "## [Unreleased]", "", ...body].join("\n").replace(/\n+$/, "\n");
+}
+
+/**
+ * v1.0.0 (both [Unreleased] empty), then the released commit (returned), then the candidate. The released
+ * commit's foo [Unreleased] holds `- A.`, a two-line `- B.` and `- Dup.` twice; bar's holds `- C.`.
+ */
+async function releaseRepo(candidate: { foo: string; bar: string }): Promise<{ repoRoot: string; released: string }> {
+	const repoRoot = await fs.mkdtemp(path.join(os.tmpdir(), "clog-release-"));
+	const git = fixtureGit(repoRoot, { GIT_COMMITTER_DATE: "2026-01-05T23:30:00-05:00" });
+	await git("init", "-b", "main");
+	await Bun.write(path.join(repoRoot, FOO), fooChangelog());
+	await Bun.write(path.join(repoRoot, BAR), barChangelog());
+	await git("add", "-A");
+	await git("commit", "-m", "1.0.0");
+	await git("tag", "v1.0.0");
+	await Bun.write(
+		path.join(repoRoot, FOO),
+		fooChangelog(["Added", ["- A.", "- Dup.", "- Dup."]], ["Fixed", ["- B.", "  second line of B."]]),
+	);
+	await Bun.write(path.join(repoRoot, BAR), barChangelog("- C."));
+	await git("add", "-A");
+	await git("commit", "-m", "released");
+	const released = (await git("rev-parse", "HEAD")).text().trim();
+	await Bun.write(path.join(repoRoot, FOO), candidate.foo);
+	await Bun.write(path.join(repoRoot, BAR), candidate.bar);
+	await git("add", "-A");
+	await git("commit", "--allow-empty", "-m", "candidate");
+	return { repoRoot, released };
+}
+
+/** The candidate: the released bullets plus `- New.` (Added) and `- Newer fix.` (Fixed) from later members. */
+const CANDIDATE = {
+	foo: fooChangelog(
+		["Added", ["- A.", "- Dup.", "- New.", "- Dup."]],
+		["Fixed", ["- B.", "  second line of B.", "- Newer fix."]],
+	),
+	bar: barChangelog("- C."),
+};
+
+async function runRelease(repoRoot: string, ...args: string[]) {
+	const result =
+		await $`${process.execPath} ${path.join(import.meta.dir, "fix-changelogs.ts")} --repo-root ${repoRoot} ${args}`
+			.quiet()
+			.nothrow();
+	return { exitCode: result.exitCode, stdout: result.stdout.toString(), stderr: result.stderr.toString() };
+}
+
+/**
+ * Every bullet of a changelog as a sorted list of item texts: each section in the file, then each section
+ * that only the archive link's target still holds, following that file's own link in turn (what a
+ * collapse archived).
+ */
+async function bulletsThroughArchive(repoRoot: string, changelogPath: string, content: string): Promise<string[]> {
+	const bullets: string[] = [];
+	const seen = new Set<string>();
+	let current: string | undefined = content;
+	while (current !== undefined) {
+		const { body, archiveLink } = splitArchiveFooter(current);
+		for (const section of parseChangelog(body).sections) {
+			if (seen.has(section.title)) continue;
+			seen.add(section.title);
+			for (const subsection of section.subsections) {
+				for (const item of parseItems(subsection.lines)) bullets.push(item.lines.join("\n"));
+			}
+		}
+		const commit = archiveLink?.match(/\/blob\/([0-9a-f]{40})\//)?.[1];
+		current = commit ? (await fixtureGit(repoRoot)("show", `${commit}:${changelogPath}`)).text() : undefined;
+	}
+	return bullets.sort();
+}
+
+/** CANDIDATE's foo once the released commit's bullets moved out of [Unreleased]. */
+const RELEASED_FOO = [
+	"# Changelog",
+	"",
+	"## [Unreleased]",
+	"",
+	"### Added",
+	"",
+	"- New.",
+	"",
+	"### Fixed",
+	"",
+	"- Newer fix.",
+	"",
+	"## [1.1.0-sami.20260106-043000] - 2026-01-06",
+	"",
+	"### Added",
+	"",
+	"- A.",
+	"- Dup.",
+	"- Dup.",
+	"",
+	"### Fixed",
+	"",
+	"- B.",
+	"  second line of B.",
+	"",
+	"## [1.0.0] - 2025-01-01",
+	"",
+	"### Fixed",
+	"",
+	"- Old.",
+	"",
+].join("\n");
+
+describe("fix-changelogs --release", () => {
+	const version = "v1.1.0-sami.20260106-043000";
+
+	it("moves exactly the released commit's [Unreleased] bullets into the release's section", async () => {
+		const { repoRoot, released } = await releaseRepo(CANDIDATE);
+		try {
+			const run = await runRelease(repoRoot, "--release", version, "--released-at", released);
+
+			expect(run.exitCode).toBe(0);
+			expect(await Bun.file(path.join(repoRoot, FOO)).text()).toBe(RELEASED_FOO);
+			expect(await Bun.file(path.join(repoRoot, BAR)).text()).toBe(
+				[
+					"# Changelog",
+					"",
+					"## [Unreleased]",
+					"",
+					"## [1.1.0-sami.20260106-043000] - 2026-01-06",
+					"",
+					"### Fixed",
+					"",
+					"- C.",
+					"",
+				].join("\n"),
+			);
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("prints the number of bullets moved for each changelog", async () => {
+		const { repoRoot, released } = await releaseRepo(CANDIDATE);
+		try {
+			const run = await runRelease(repoRoot, "--release", version, "--released-at", released);
+
+			expect(run.stdout).toContain(`  ${BAR}: 1 bullet(s) moved`);
+			expect(run.stdout).toContain(`  ${FOO}: 4 bullet(s) moved`);
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("refuses, naming the file and bullet, when a released bullet is missing from the candidate's [Unreleased]", async () => {
+		// A later member reworded B and dropped one copy of Dup.
+		const candidate = {
+			foo: fooChangelog(["Added", ["- A.", "- Dup.", "- New."]], ["Fixed", ["- B, reworded.", "- Newer fix."]]),
+			bar: barChangelog("- C."),
+		};
+		const { repoRoot, released } = await releaseRepo(candidate);
+		try {
+			const run = await runRelease(repoRoot, "--release", version, "--released-at", released);
+
+			expect(run.exitCode).not.toBe(0);
+			expect(run.stderr).toContain(`${FOO}: - B.`);
+			expect(run.stderr).toContain(`${FOO}: - Dup.`);
+			expect(run.stderr).not.toContain("- A.");
+			// Nothing is written, not even the changelog that could be released.
+			expect(await Bun.file(path.join(repoRoot, FOO)).text()).toBe(candidate.foo);
+			expect(await Bun.file(path.join(repoRoot, BAR)).text()).toBe(candidate.bar);
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("names the section for --released-on when given", async () => {
+		const { repoRoot, released } = await releaseRepo(CANDIDATE);
+		try {
+			await runRelease(repoRoot, "--release", version, "--released-at", released, "--released-on", "2026-02-03");
+
+			expect(await Bun.file(path.join(repoRoot, BAR)).text()).toContain(
+				"## [1.1.0-sami.20260106-043000] - 2026-02-03\n",
+			);
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("dates a version without a sami stamp by the released commit's UTC commit date", async () => {
+		const { repoRoot, released } = await releaseRepo(CANDIDATE);
+		try {
+			await runRelease(repoRoot, "--release", "1.1.0", "--released-at", released);
+
+			// Committed 2026-01-05T23:30:00-05:00, which is 2026-01-06 in UTC.
+			expect(await Bun.file(path.join(repoRoot, BAR)).text()).toContain("## [1.1.0] - 2026-01-06\n");
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps every bullet through a collapse, counting archived sections through the archive link", async () => {
+		// The archived section must outweigh the footer for a collapse to shrink the file.
+		const old = `- Old. ${"x".repeat(400)}`;
+		const { repoRoot, released } = await releaseRepo({ ...CANDIDATE, foo: CANDIDATE.foo.replace("- Old.", old) });
+		try {
+			const before = await Bun.file(path.join(repoRoot, FOO)).text();
+			const head = (await fixtureGit(repoRoot)("rev-parse", "HEAD")).text().trim();
+			const repo = process.env.OMP_REPO ?? process.env.GITHUB_REPOSITORY ?? "can1357/oh-my-pi";
+			const link = `Older entries are archived in [${FOO}@${head.slice(0, 12)}](https://github.com/${repo}/blob/${head}/${FOO}).`;
+			// Budget for everything but the 1.0.0 section, which the collapse archives.
+			const maxBytes = RELEASED_FOO.indexOf("\n\n## [1.0.0]") + 1 + Buffer.byteLength(`\n${link}\n`, "utf8");
+			const result = await runChangelogFixer({ repoRoot, maxBytes, release: { version, commit: released } });
+			const after = await Bun.file(path.join(repoRoot, FOO)).text();
+
+			expect(result.changedFiles.find(file => file.path === FOO)?.collapsedReleases).toBe(1);
+			expect(after).not.toContain("## [1.0.0]");
+			expect(await bulletsThroughArchive(repoRoot, FOO, after)).toEqual(
+				await bulletsThroughArchive(repoRoot, FOO, before),
+			);
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("changes nothing without --release", async () => {
+		const { repoRoot } = await releaseRepo(CANDIDATE);
+		try {
+			const run = await runRelease(repoRoot, "--check");
+
+			expect(run.stdout).toContain("Changelogs already clean");
+			expect(run.exitCode).toBe(0);
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("release section order", () => {
+	it("orders two sami releases of one day by their time stamp", () => {
+		const content = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"## [1.1.0-sami.20260106-010000] - 2026-01-06",
+			"",
+			"### Fixed",
+			"",
+			"- Earlier.",
+			"",
+			"## [1.1.0-sami.20260106-090000] - 2026-01-06",
+			"",
+			"### Fixed",
+			"",
+			"- Later.",
+			"",
+			"## [1.1.0] - 2026-01-05",
+			"",
+			"### Fixed",
+			"",
+			"- Upstream.",
+			"",
+		].join("\n");
+
+		const sections = parseChangelog(fixChangelogContent(content, new Set()).content).sections.map(s => s.title);
+
+		expect(sections).toEqual(["Unreleased", "1.1.0-sami.20260106-090000", "1.1.0-sami.20260106-010000", "1.1.0"]);
 	});
 });
