@@ -862,6 +862,64 @@ mod reader_queue_tests {
 	}
 }
 
+#[cfg(all(test, unix))]
+mod exec_failure_tests {
+	//! A program the kernel cannot start (an executable script whose `#!`
+	//! interpreter is missing) fails its PTY spawn with the exec error, as a
+	//! plain `std::process::Command` spawn does. It is not reported as a child
+	//! that ran: the forked child must not abort (`fatal runtime error`, a
+	//! SIGABRT and, where cores go to a handler, a dump of a process this size
+	//! before its exit is seen) because the descriptor std reports the exec
+	//! error on was closed before the exec.
+
+	use std::os::unix::fs::PermissionsExt;
+
+	use super::*;
+
+	#[test]
+	fn a_program_that_cannot_exec_fails_its_spawn_with_the_exec_error() {
+		let dir = std::env::temp_dir().join(format!("pi-natives-pty-exec-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).expect("temp dir");
+		let script = dir.join("shell");
+		std::fs::write(&script, "#!/nonexistent/interpreter\n").expect("script");
+		std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+		let expected = std::process::Command::new(&script)
+			.spawn()
+			.expect_err("std spawned a program whose interpreter is missing")
+			.to_string();
+
+		// `run_pty_sync` spawns its pump and cancel forwarder on the ambient
+		// Tokio runtime.
+		let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+		let _runtime = runtime.enter();
+		let (tx, rx) = flume::unbounded();
+		let config = PtyRunConfig {
+			command: PtyCommand::Argv {
+				application: script.to_string_lossy().into_owned(),
+				args:        vec!["-c".to_string(), "true".to_string()],
+			},
+			cwd:     None,
+			env:     None,
+			cols:    80,
+			rows:    24,
+		};
+		let outcome =
+			run_pty_sync(config, None, None, tx, rx, task::CancelToken::new(Some(30_000), None));
+		let _ = std::fs::remove_dir_all(&dir);
+		match outcome {
+			Ok(result) => panic!(
+				"a program that cannot exec ran: exit {:?}, cancelled {}, timed out {}",
+				result.exit_code, result.cancelled, result.timed_out
+			),
+			Err(err) => assert!(
+				err.reason.contains(&expected),
+				"the spawn failed with {:?}, not the exec error {expected:?}",
+				err.reason
+			),
+		}
+	}
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod zombie_repro_tests {
 	//! Reproduces the leaked-zombie race fixed above: a PTY session cancelled

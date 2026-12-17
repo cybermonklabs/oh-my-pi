@@ -32,6 +32,8 @@ const VENDORED_FORK_EXCLUDES = [
 	"jaq-core",
 	"--exclude",
 	"napi",
+	"--exclude",
+	"portable-pty",
 ] as const satisfies readonly string[];
 // grep-searcher's upstream ripgrep code predates the workspace clippy policy, but
 // the fork's own `search_push` (src/searcher/push.rs, see its README.md) carries

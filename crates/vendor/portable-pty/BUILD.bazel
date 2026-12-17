@@ -1,0 +1,23 @@
+load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+# Vendored fork (see README.md), a workspace member so Bazel treats it as
+# first-party like the other crates/vendor copies. No features: cargo resolves
+# none for pi-natives, its only user.
+rust_library(
+    name = "portable-pty",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
+    crate_name = "portable_pty",
+    edition = "2018",
+    tags = [
+        "noclippy",
+        "norustfmt",
+    ],
+    version = "0.9.0",
+    deps = all_crate_deps(normal = True),
+)
