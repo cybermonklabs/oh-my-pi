@@ -9,7 +9,7 @@
 ### Fixed
 
 - When an extension moves a built-in provider after a lookup or discovery, the registry drops the old endpoint's models. It uses the new endpoint's cached models, or the bundled catalog if none are cached, without waiting for a refresh.
-- A configured `reasoning` or `thinking` override can enable reasoning on a listed base model even when the endpoint omits its bundled effort variants.
+- A configured `reasoning` or `thinking` override can enable reasoning on a listed base model even when the endpoint omits its bundled effort variants. A provider's configured `trustExplicitThinkingOnly` restriction still applies.
 - A blank base URL on a built-in provider no longer replaces its normal request URLs or points discovery at a different cache.
 
 ## [18.18.6] - 2026-11-09

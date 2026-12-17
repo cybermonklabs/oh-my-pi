@@ -287,18 +287,14 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 		result.kind = patch.kind;
 		result.kindConfig = patch.kind;
 	}
-	let inheritedCompat = base.compatConfig;
-	// Discovery disables derived thinking when no effort route is listed. An explicit
-	// capability patch replaces that verdict; unrelated patches must keep it.
-	if (
-		(patch.reasoning !== undefined || patch.thinking !== undefined) &&
-		inheritedCompat &&
-		"trustExplicitThinkingOnly" in inheritedCompat &&
-		inheritedCompat.trustExplicitThinkingOnly
-	) {
-		const { trustExplicitThinkingOnly: _, ...rest } = inheritedCompat;
-		inheritedCompat = rest;
-		if (patch.thinking !== undefined && patch.reasoning === undefined) result.reasoning = true;
+	// A configured capability that enables reasoning (`reasoning: true`, or `thinking` without
+	// `reasoning`) replaces discovery's verdict that the endpoint lists none of the row's effort
+	// routes. A `trustExplicitThinkingOnly` that the provider config or the catalog set is not
+	// that verdict: it stays in the merged compat.
+	const enablesReasoning = patch.reasoning === true || (patch.reasoning === undefined && patch.thinking !== undefined);
+	if (base.effortsUnlisted && enablesReasoning) {
+		delete result.effortsUnlisted;
+		result.reasoning = true;
 	}
 	if (patch.reasoning !== undefined) {
 		result.reasoning = patch.reasoning;
@@ -344,7 +340,7 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 				patch.resolveHeaders ?? patch.headers,
 			]);
 		}
-		compat = mergeCompat(inheritedCompat, patch.compat);
+		compat = mergeCompat(base.compatConfig, patch.compat);
 	} else {
 		result.headers = patch.headers;
 		result.resolveHeaders = patch.resolveHeaders;

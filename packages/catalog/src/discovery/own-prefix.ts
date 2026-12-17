@@ -174,31 +174,27 @@ export class ListingRoster<TApi extends Api> {
 		return {
 			...row,
 			...(requestModelId !== row.requestModelId && { requestModelId }),
-			...(thinking && routingChanged && withListedEfforts(row, thinking, routing, listedRouting)),
+			...(thinking && routingChanged && withListedEfforts(thinking, routing, listedRouting)),
 		};
 	}
 }
 
 /**
- * The thinking fields of `row` once its effort routes became `listed`: an effort whose
+ * The thinking fields of a row once its effort routes became `listed`: an effort whose
  * route was dropped is no longer offered, and a row left with none does not reason. Such
- * a row trusts only its own thinking, so the model manager neither regrows a dial for it
- * nor takes the catalog's reasoning back.
+ * a row carries `effortsUnlisted`, so the model manager neither regrows a dial for it nor
+ * takes the catalog's reasoning back, while a configured capability can still replace it.
  */
-function withListedEfforts<TApi extends Api>(
-	row: ModelSpec<TApi>,
+function withListedEfforts(
 	thinking: ThinkingConfig,
 	routing: EffortRouting,
 	listed: EffortRouting | undefined,
-): Partial<ModelSpec<TApi>> {
+): Partial<Pick<ModelSpec, "reasoning" | "thinking" | "effortsUnlisted">> {
 	const dropped = new Set(
 		Object.keys(routing).filter(effort => listed?.[effort as keyof EffortRouting] === undefined),
 	);
 	const efforts = thinking.efforts.filter(effort => !dropped.has(effort));
-	if (efforts.length === 0) {
-		const compat = { ...row.compat, trustExplicitThinkingOnly: true } as ModelSpec<TApi>["compat"];
-		return { reasoning: false, thinking: undefined, compat };
-	}
+	if (efforts.length === 0) return { reasoning: false, thinking: undefined, effortsUnlisted: true };
 	const { defaultLevel, ...rest } = thinking;
 	return {
 		thinking: {

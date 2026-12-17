@@ -463,7 +463,8 @@ A proxy can serve an authored seed such as the Decisions judge by listing its re
 
 If discovery removes all routed efforts, the base model offers no reasoning by default. A
 `modelOverrides` entry can still enable reasoning or set `thinking` for that model. Use this
-when the listed base model itself accepts reasoning requests.
+when the listed base model itself accepts reasoning requests. A configured
+`compat.trustExplicitThinkingOnly` still applies: enabling `reasoning` alone does not add effort levels.
 
 ## Provider and model identity
 

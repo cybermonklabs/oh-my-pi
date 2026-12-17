@@ -808,9 +808,10 @@ function mergeDynamicModel<TApi extends Api>(
 	// `thinking: undefined` to JSON, so the spread alone would.
 	const liveCompat = dynamicModel.compatConfig;
 	const trustsOwnThinking =
-		liveCompat !== undefined &&
-		"trustExplicitThinkingOnly" in liveCompat &&
-		liveCompat.trustExplicitThinkingOnly === true;
+		dynamicModel.effortsUnlisted === true ||
+		(liveCompat !== undefined &&
+			"trustExplicitThinkingOnly" in liveCompat &&
+			liveCompat.trustExplicitThinkingOnly === true);
 	// Providers with authoritative reasoning metadata, and a row that trusts only its
 	// own thinking, must not regain a stale bundled dial after explicitly reporting no
 	// reasoning. Others retain the additive fallback for discovery that omits capabilities.

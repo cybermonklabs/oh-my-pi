@@ -844,6 +844,92 @@ describe("ModelRegistry runtime discovery", () => {
 		},
 	);
 
+	test.each([
+		{
+			patch: "reasoning",
+			row: "whose effort variants the gateway does not list",
+			listed: "baidu/ernie-4-5-21b-a3b",
+			override: { reasoning: true },
+			efforts: [],
+		},
+		{
+			patch: "thinking",
+			row: "whose effort variants the gateway does not list",
+			listed: "baidu/ernie-4-5-21b-a3b",
+			override: { thinking: { mode: "effort", efforts: ["low", "medium", "high"] } },
+			efforts: [Effort.Low, Effort.Medium, Effort.High],
+		},
+		{
+			patch: "reasoning",
+			row: "with no effort variants",
+			listed: "Qwen/Qwen2.5-7B-Instruct-Turbo",
+			override: { reasoning: true },
+			efforts: [],
+		},
+	])(
+		"a configured $patch override keeps the provider's trustExplicitThinkingOnly on a row $row",
+		async ({ listed, override, efforts }) => {
+			// The provider's compat says to trust only configured thinking. A model override lifts
+			// only discovery's verdict that no effort route is listed: the row reasons as configured,
+			// the provider's restriction stays, and no effort is derived beyond what is configured.
+			const credentials = { ["api" + "Key"]: "gateway-key" };
+			writeRawModelsJson({
+				aimlapi: {
+					baseUrl: "https://gateway.example/v1",
+					...credentials,
+					compat: { trustExplicitThinkingOnly: true },
+					modelOverrides: { [listed]: override },
+				},
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+				fetch: async input => {
+					const url = new URL(String(input));
+					if (url.host === "catalog.stencil.so") return Response.json({});
+					if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+					return Response.json({ data: [{ id: listed }] });
+				},
+			});
+
+			await registry.refreshProvider("aimlapi", "online");
+			const model = registry.find("aimlapi", listed);
+			if (!model) throw new Error("the listed model is not offered");
+			expect(model.reasoning).toBe(true);
+			expect((model.compatConfig as OpenAICompat | undefined)?.trustExplicitThinkingOnly).toBe(true);
+			expect(model.thinking?.efforts ?? []).toEqual(efforts);
+		},
+	);
+
+	test("a configured reasoning override keeps the trustExplicitThinkingOnly of a CoralBricks listing", async () => {
+		// CoralBricks declares the row does not reason, so the catalog keeps only explicit
+		// thinking for it. That is not discovery's no-listed-effort verdict: a configured
+		// `reasoning: true` turns reasoning on but derives no effort.
+		const listed = "deepseek-v4.1-flash-fast";
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({
+			coralbricks: {
+				baseUrl: "https://gateway.example/v1",
+				...credentials,
+				modelOverrides: { [listed]: { reasoning: true } },
+			},
+		});
+		const declared = { supports_chat: true, supports_image_input: false, supports_reasoning: false };
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async input => {
+				const url = new URL(String(input));
+				if (url.host === "catalog.stencil.so") return Response.json({});
+				if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+				return Response.json({ data: [{ id: listed, ...declared }] });
+			},
+		});
+
+		await registry.refreshProvider("coralbricks", "online");
+		const model = registry.find("coralbricks", listed);
+		if (!model) throw new Error("the listed model is not offered");
+		expect(model.reasoning).toBe(true);
+		expect((model.compatConfig as OpenAICompat | undefined)?.trustExplicitThinkingOnly).toBe(true);
+		expect(model.thinking?.efforts ?? []).toEqual([]);
+	});
+
 	test("sends a bare listing's effort variant listed only under the prefix under that id", async () => {
 		// The base is listed bare and its thinking variant only as `aimlapi/...-thinking`:
 		// a high-effort request goes to the id the gateway listed, not the bare variant.

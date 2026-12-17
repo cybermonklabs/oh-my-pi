@@ -1823,6 +1823,14 @@ export interface Model<TApi extends Api = Api> {
 	isRecommended?: boolean;
 	/** Canonical thinking capability metadata for this model. */
 	thinking?: ThinkingConfig;
+	/**
+	 * Discovery's verdict that the endpoint lists none of the ids this row routes its efforts
+	 * to, so the row offers no reasoning: neither the compat engine nor the model manager
+	 * restores a dial for it. A configured `reasoning: true` or `thinking` patch replaces
+	 * this verdict. It is separate from `compat.trustExplicitThinkingOnly`, which a provider
+	 * or the catalog sets and which such a patch keeps.
+	 */
+	effortsUnlisted?: boolean;
 	/** Intelligence score delivered by the model catalog. */
 	int?: number | null;
 	/** Catalog-estimated output speed in tokens per second. */
