@@ -27,30 +27,23 @@ describe("/changelog", () => {
 	it("shows the recent default, one release for bare last, and N releases for last N", async () => {
 		const all = await parseChangelog(getChangelogPath());
 		expect(all.length).toBeGreaterThan(RECENT_CHANGELOG_ENTRY_LIMIT);
+		// Each release's own heading: a fork release's carries a suffix after its version
+		// (`## [18.18.6-sami.20261216-034156]`), so it is not rebuilt from major.minor.patch.
+		const headings = all.map(entry => versionHeadings(entry.content)[0]);
 
 		const recent = acpRuntime();
 		await executeAcpBuiltinSlashCommand("/changelog", recent.runtime);
 		expect(versionHeadings(recent.chunks.join("\n"))).toEqual(
-			all
-				.slice(0, RECENT_CHANGELOG_ENTRY_LIMIT)
-				.map(entry => `## [${entry.major}.${entry.minor}.${entry.patch}]`)
-				.reverse(),
+			headings.slice(0, RECENT_CHANGELOG_ENTRY_LIMIT).reverse(),
 		);
 
 		const last = acpRuntime();
 		await executeAcpBuiltinSlashCommand("/changelog last", last.runtime);
-		expect(versionHeadings(last.chunks.join("\n"))).toEqual([
-			`## [${all[0]!.major}.${all[0]!.minor}.${all[0]!.patch}]`,
-		]);
+		expect(versionHeadings(last.chunks.join("\n"))).toEqual([headings[0]]);
 
 		const lastTwo = acpRuntime();
 		await executeAcpBuiltinSlashCommand("/changelog last 2", lastTwo.runtime);
-		expect(versionHeadings(lastTwo.chunks.join("\n"))).toEqual(
-			all
-				.slice(0, 2)
-				.map(entry => `## [${entry.major}.${entry.minor}.${entry.patch}]`)
-				.reverse(),
-		);
+		expect(versionHeadings(lastTwo.chunks.join("\n"))).toEqual(headings.slice(0, 2).reverse());
 
 		const full = acpRuntime();
 		await executeAcpBuiltinSlashCommand("/changelog full", full.runtime);

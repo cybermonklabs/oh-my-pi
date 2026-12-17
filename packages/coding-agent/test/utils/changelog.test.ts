@@ -269,19 +269,30 @@ describe("parseChangelog", () => {
 	test("reads current source release data and filters versions newer than the previous release", async () => {
 		const entries = await parseChangelog(undefined);
 		const latest = entries[0];
-		const previous = entries[1];
 
 		// A release with no user-facing coding-agent changes gets no changelog
 		// section (scripts/release.ts skips empty [Unreleased]), so the newest
 		// section may lag VERSION — but it must never be ahead of it.
 		expect(latest).toBeDefined();
 		const latestVersion = `${latest?.major}.${latest?.minor}.${latest?.patch}`;
-		expect(latest?.content).toContain(`## [${latestVersion}]`);
+		// A fork release's heading carries a suffix after the version it builds on:
+		// `## [18.18.6-sami.20261216-034156] - 2026-12-16` reads as 18.18.6.
+		expect(latest?.content).toMatch(new RegExp(`^## \\[${latestVersion.replaceAll(".", "\\.")}[\\]-]`));
 		expect(getNewEntries(entries, VERSION)).toEqual([]);
-		expect(previous).toBeDefined();
 
-		const previousVersion = `${previous?.major}.${previous?.minor}.${previous?.patch}`;
-		expect(getNewEntries(entries, previousVersion)).toEqual([latest]);
+		// Every release of the latest version, and no other, is newer than any lower version. Fork
+		// releases share the version they build on, so the live file may hold no release of a lower one.
+		const sameVersion = entries.filter(entry => `${entry.major}.${entry.minor}.${entry.patch}` === latestVersion);
+		expect(entries.slice(0, sameVersion.length)).toEqual(sameVersion);
+		const { major, minor, patch } = latest!;
+		const top = Number.MAX_SAFE_INTEGER;
+		const below =
+			patch > 0
+				? `${major}.${minor}.${patch - 1}`
+				: minor > 0
+					? `${major}.${minor - 1}.${top}`
+					: `${major - 1}.${top}.${top}`;
+		expect(getNewEntries(entries, below)).toEqual(sameVersion);
 	});
 });
 
