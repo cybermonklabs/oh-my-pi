@@ -135,20 +135,22 @@ function scopeToAccount(
 	identity: OAuthRequestIdentity | undefined,
 	token: string,
 ): AccountScope {
+	// A blank configured root is no override, and a trailing slash would double the separator.
+	const configured = model.baseUrl?.trim().replace(/\/+$/, "") || undefined;
 	if (!identity) {
 		return {
 			model,
 			upstream: requireUpstream(defaultUpstream(model, registry)),
 			orgId: factoryDroidOrgIdFromToken(token) ?? model.factoryDroidOrgId,
-			baseUrl: model.baseUrl || factoryDroidWireBaseUrl(wire, undefined),
+			baseUrl: configured ?? factoryDroidWireBaseUrl(wire, undefined),
 		};
 	}
 	// Custom gateways keep their URL; Factory's own hosts follow residency.
 	const defaultEndpoint =
-		!model.baseUrl ||
-		model.baseUrl === factoryDroidWireBaseUrl(wire, "global") ||
-		model.baseUrl === factoryDroidWireBaseUrl(wire, "eu");
-	const baseUrl = defaultEndpoint ? factoryDroidWireBaseUrl(wire, identity.region) : model.baseUrl;
+		configured === undefined ||
+		configured === factoryDroidWireBaseUrl(wire, "global") ||
+		configured === factoryDroidWireBaseUrl(wire, "eu");
+	const baseUrl = defaultEndpoint ? factoryDroidWireBaseUrl(wire, identity.region) : configured;
 	if (!registry) {
 		return { model, upstream: requireUpstream(defaultUpstream(model, registry)), orgId: identity.orgId, baseUrl };
 	}

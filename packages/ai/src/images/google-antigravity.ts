@@ -46,8 +46,10 @@ export function parseAntigravityCredentials(raw: string): AntigravityCredentials
 }
 
 function antigravityEndpoints(model: Model): string[] {
-	const configured = model.baseUrl.replace(/\/+$/, "");
-	return [...new Set([configured, ANTIGRAVITY_PRIMARY_ENDPOINT, ANTIGRAVITY_SANDBOX_ENDPOINT])];
+	// A blank configured endpoint is no endpoint: the vendor's are tried instead of a relative URL.
+	const configured = model.baseUrl.trim().replace(/\/+$/, "");
+	const endpoints = configured ? [configured] : [];
+	return [...new Set([...endpoints, ANTIGRAVITY_PRIMARY_ENDPOINT, ANTIGRAVITY_SANDBOX_ENDPOINT])];
 }
 
 async function resolveTarget(
