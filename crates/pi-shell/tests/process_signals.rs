@@ -888,7 +888,10 @@ fn notice_pid(out: &[u8]) -> Option<u64> {
 /// before it opens the file, as bash's child does: no file is left. And a
 /// job stopped before it decided, then continued, runs its command then,
 /// as bash's child does once continued: the error line, status 127. Each
-/// form runs as a `-c` string and in a script file, against its golden.
+/// form runs as a `-c` string and in a script file, against its golden. The
+/// stop/continue row without `set -m` prints the same whatever bash's
+/// timing (the job is continued before it can run, and `wait %1` reports
+/// its end), so it is also compared live with bash 5.3.20, each form once.
 ///
 /// The first form, the function forms, the stopped ones and the notice's
 /// pid are compared live with bash 5.3.20 (pids masked) through gated twins,
@@ -924,24 +927,37 @@ fn bash_reports_a_job_killed_before_its_program_fails_to_start() {
 	let obash = env!("CARGO_BIN_EXE_obash");
 	let bash = real_bash_golden();
 	let mut wrong = Vec::new();
-	let mut check = |script: &str, want: &dyn Fn(&str) -> String, group: bool| {
+	let mut check = |script: &str, want: &dyn Fn(&str) -> String, group: bool, live: bool| {
 		let log = dir.path().join("row.log").display().to_string();
 		let script =
 			format!("exec 3>&1 >'{log}' 2>&1; {script}; {{ set +x; }} 2>/dev/null; cat '{log}' >&3");
 		fs::write(&path, format!("{script}\n")).expect("write the script");
-		for (name, ours) in [
-			("bash", Run::script(obash, "bash", &script)),
-			(file.as_str(), Run::new(obash, "bash", &[&path])),
-		] {
-			let ours = if group { ours.own_group() } else { ours };
-			let ours = ours.go();
-			let got = (
-				String::from_utf8_lossy(&mask_stage_pids(&mask_pids(&ours.stdout))).into_owned(),
-				ours.end(),
-			);
-			let out = want(name);
-			if got != (out.clone(), Some(Exit(0))) {
-				wrong.push(format!("{name}: {script:?}\n  got:  {got:?}\n  want: {out:?}"));
+		let theirs = |run: fn(&OsStr, &str, &Path) -> Run| {
+			bash
+				.as_ref()
+				.filter(|_| live)
+				.map(|b| ("the real bash", run(b.as_os_str(), &script, &path)))
+		};
+		let runs = [
+			("bash", Run::script(obash, "bash", &script), theirs(|b, s, _| Run::script(b, "bash", s))),
+			(
+				file.as_str(),
+				Run::new(obash, "bash", &[&path]),
+				theirs(|b, _, p| Run::new(b, "bash", &[p])),
+			),
+		];
+		for (name, ours, theirs) in runs {
+			for (who, run) in std::iter::once(("obash", ours)).chain(theirs) {
+				let run = if group { run.own_group() } else { run };
+				let got = run.go();
+				let got = (
+					String::from_utf8_lossy(&mask_stage_pids(&mask_pids(&got.stdout))).into_owned(),
+					got.end(),
+				);
+				let out = want(name);
+				if got != (out.clone(), Some(Exit(0))) {
+					wrong.push(format!("{who}, {name}: {script:?}\n  got:  {got:?}\n  want: {out:?}"));
+				}
 			}
 		}
 	};
@@ -959,13 +975,14 @@ fn bash_reports_a_job_killed_before_its_program_fails_to_start() {
 	];
 	for cmd in forms {
 		let script = format!("{cmd} & kill -KILL %1; echo \"st=$?\"; wait; echo \"w=$?\"");
-		check(&script, &|name| killed(name, cmd), false);
+		check(&script, &|name| killed(name, cmd), false, false);
 	}
 	let k = desc(libc::SIGKILL);
 	let stages = [(k.as_str(), "nosuchcmd"), (k.as_str(), "nosuch2")];
 	check(
 		"nosuchcmd | nosuch2 & kill -KILL %1; echo \"st=$?\"; wait; echo \"w=$?\"",
 		&|name| format!("st=0\n{}w=0\n", job_notice(name, 1, &stages, "")),
+		false,
 		false,
 	);
 	// A redirection the job's program would have opened: no file is left.
@@ -977,6 +994,7 @@ fn bash_reports_a_job_killed_before_its_program_fails_to_start() {
 		),
 		&|name| format!("{}out=absent\n", killed(name, &format!("/bin/true > {out}"))),
 		false,
+		false,
 	);
 	// Under `set -x` the job's trace line goes with it: it never traced.
 	check(
@@ -986,6 +1004,7 @@ fn bash_reports_a_job_killed_before_its_program_fails_to_start() {
 			let notice = notice.lines().nth(1).expect("the notice line");
 			format!("+ kill -KILL %1\n+ echo st=0\nst=0\n+ wait\n{notice}\n+ echo w=0\nw=0\n")
 		},
+		false,
 		false,
 	);
 	// A function job traces its call in an op before the one that takes the
@@ -999,6 +1018,7 @@ fn bash_reports_a_job_killed_before_its_program_fails_to_start() {
 		"f() { nosuchcmd; }; set -x; f & kill -KILL %1; echo \"st=$?\"; wait; echo \"w=$?\"",
 		&|name| killed_with_xtrace(name, "f"),
 		false,
+		false,
 	);
 	let functions = [("", "(( 1 ))"), ("", "case x in x) ;; esac"), ("g() { (( 1 )); }; ", "g")];
 	for (before, body) in functions {
@@ -1009,6 +1029,7 @@ fn bash_reports_a_job_killed_before_its_program_fails_to_start() {
 			),
 			&|name| killed_with_xtrace(name, "f"),
 			false,
+			false,
 		);
 	}
 	// A job's command substitution takes the signal before it traces.
@@ -1017,16 +1038,18 @@ fn bash_reports_a_job_killed_before_its_program_fails_to_start() {
 			&format!("set -x; {cmd} & kill -KILL %1; echo \"st=$?\"; wait; echo \"w=$?\""),
 			&|name| killed_with_xtrace(name, cmd),
 			false,
+			false,
 		);
 	}
 	let not_found = |name: &str| format!("{name}: line 1: nosuchcmd: command not found\nw=127\n");
 	let stop_cont = "nosuchcmd & kill -STOP %1; kill -CONT %1; wait %1; echo \"w=$?\"";
-	check(stop_cont, &not_found, false);
+	check(stop_cont, &not_found, false, true);
 	check(
 		"set -m; nosuchcmd & kill -STOP %1; /bin/sleep 0.3; jobs; kill -CONT %1; wait %1; echo \
 		 \"w=$?\"",
 		&|name| format!("[1]+  {:<27}nosuchcmd\n{}", "Stopped", not_found(name)),
 		true,
+		false,
 	);
 	// Its notice names `$!`.
 	let script = "exec 2>&1; nosuchcmd & kill -KILL %1; echo \"bang=$!\"; wait";
