@@ -202,33 +202,56 @@ fn on_this_machine(shell: &Path) -> Command {
 	cmd
 }
 
-/// The machine's login database: the sessions `who` lists, the sessions
-/// obash's own `log` lists (`zsh/watch` over `getutxent`), and the
-/// database file's modification time. Two readings that differ saw a login
-/// or a logout. A `who` that cannot start or does not end with success, or
-/// a file whose metadata cannot be read, read nothing: Apple's `who` drops
-/// an entry whose `/dev/<line>` it cannot stat, where obash keeps every
-/// `USER_PROCESS` entry, so neither reading alone shows an empty database.
+/// The machine's login database: the users of its sessions as `who -q`
+/// lists them, the sessions obash's own `log` lists (`zsh/watch` over
+/// `getutxent`), and the database file's modification time. Two readings
+/// that differ saw a login or a logout. `who -q` lists every
+/// `USER_PROCESS` entry, as obash reads them, where plain `who` drops one
+/// whose `/dev/<line>` it cannot stat (`shell_cmds` `who.c`: `quick` against
+/// `ttystat`). A `who -q` that cannot start, does not end with success or
+/// does not count its users (`# users = N`), an obash `log` that does not
+/// end with success and nothing on stderr, or a file whose metadata cannot
+/// be read, read nothing: an error, never an empty database.
 #[cfg(target_os = "macos")]
-fn database() -> Result<(String, String, std::time::SystemTime), String> {
+fn database() -> Result<(Vec<String>, String, std::time::SystemTime), String> {
 	let out = command("/usr/bin/who")
+		.arg("-q")
 		.output()
-		.map_err(|err| format!("`who` could not start here ({err})"))?;
+		.map_err(|err| format!("`who -q` could not start here ({err})"))?;
+	let text = String::from_utf8_lossy(&out.stdout);
 	if !out.status.success() {
 		return Err(format!(
-			"`who` ended {}: {}",
+			"`who -q` ended {}: {}",
 			out.status,
 			String::from_utf8_lossy(&out.stderr).trim()
 		));
 	}
-	let ours = run(
+	let users: Vec<String> = text
+		.lines()
+		.filter(|l| !l.starts_with('#'))
+		.flat_map(str::split_whitespace)
+		.map(str::to_owned)
+		.collect();
+	if !text
+		.lines()
+		.any(|l| l == format!("# users = {}", users.len()))
+	{
+		return Err(format!(
+			"`who -q` does not count the {} user(s) it lists: {text:?}",
+			users.len()
+		));
+	}
+	let (logged, stderr, code) = run(
 		on_this_machine(Path::new(env!("CARGO_BIN_EXE_obash"))),
 		"zmodload zsh/watch; watch=(all); log",
 	);
+	if code != 0 || !stderr.is_empty() {
+		return Err(format!("obash's `log` ended {code}: {stderr:?}"));
+	}
 	let changed = std::fs::metadata("/var/run/utmpx")
 		.and_then(|m| m.modified())
 		.map_err(|err| format!("/var/run/utmpx could not be read ({err})"))?;
-	Ok((String::from_utf8_lossy(&out.stdout).into_owned(), ours.0, changed))
+	Ok((users, logged, changed))
 }
 
 /// macOS: the machine's own sessions, which the scripts of the Linux test
@@ -269,12 +292,12 @@ fn zsh_mod_watch_log_matches_zsh() {
 	'script: for i in 0..3 {
 		for _ in 0..3 {
 			let before = database().unwrap_or_else(|why| panic!("{why}"));
-			let (listed, logged) = (&before.0, &before.1);
-			let Some(user) = listed.split_whitespace().next().map(str::to_owned) else {
+			let (users, logged) = (&before.0, &before.1);
+			let Some(user) = users.first().cloned() else {
 				// Only where obash sees no session either is the database empty.
 				assert!(
 					logged.trim().is_empty(),
-					"`who` lists no session where obash's own `log` lists: {logged:?}"
+					"`who -q` lists no session where obash's own `log` lists: {logged:?}"
 				);
 				zsh_oracle::uncompared(
 					"the machine's login database holds no session, so no `log` of a login database \
