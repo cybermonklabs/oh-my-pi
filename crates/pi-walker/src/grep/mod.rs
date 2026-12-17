@@ -94,6 +94,26 @@ pub struct Match {
 	pub column:    Option<u32>,
 	/// The file's match count ([`Mode::Count`] only).
 	pub count:     Option<u64>,
+	/// The file this entry came from as the search opened it; `None` from
+	/// [`search`].
+	pub version:   Option<FileVersion>,
+}
+
+/// A file's identity and change stamp ([`crate::fs::Stamp`]) and byte size,
+/// taken from the open file. Two equal versions name the same file with no
+/// change between them that its timestamps record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileVersion {
+	/// Device, inode, mtime and ctime.
+	pub stamp: crate::fs::Stamp,
+	/// Byte size.
+	pub size:  u64,
+}
+
+impl From<crate::fs::FileInfo> for FileVersion {
+	fn from(info: crate::fs::FileInfo) -> Self {
+		Self { stamp: info.stamp, size: info.size }
+	}
 }
 
 /// Options of an in-memory [`search`].

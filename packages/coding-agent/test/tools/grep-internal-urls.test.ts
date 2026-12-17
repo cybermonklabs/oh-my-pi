@@ -535,12 +535,12 @@ describe("GrepTool internal URL resolution", () => {
 		LocalProtocolHandler.setOverride({ getArtifactsDir: () => artifactsDir, getSessionId: () => "session" });
 		const session = createSession({ hasEditTool: true });
 		const store = getEditStore(session);
-		const recordSnapshotFile = store.recordSnapshotFile.bind(store);
+		const record = store.recordSnapshotFileWithStamp.bind(store);
 		let mints = 0;
-		const spy = vi.spyOn(store, "recordSnapshotFile").mockImplementation((snapshotPath, seenLines) => {
-			const tag = recordSnapshotFile(snapshotPath, seenLines);
+		const spy = vi.spyOn(store, "recordSnapshotFileWithStamp").mockImplementation(snapshotPath => {
+			const recorded = record(snapshotPath);
 			if (++mints === 1) writeFileSync(hostPath, "keep\nneedle new\nkeep\n");
-			return tag;
+			return recorded;
 		});
 		const text = getResultText(
 			await new GrepTool(session).execute("aliases", { pattern: "^needle", path: `${hostPath};local://plan.md` }),

@@ -225,6 +225,13 @@ export declare class EditStore {
    * unreadable or larger than 4 MiB.
    */
   recordSnapshotFile(absolutePath: string, seenLines?: Array<number> | undefined | null): string | null
+  /**
+   * [`Self::record_snapshot_file`] that also returns the file as the read
+   * left it (`dev:ino:size:mtimeNs:ctimeNs`, grep's match `stamp` form; null
+   * where the platform reports no file identity). Null when the file is
+   * unreadable or larger than 4 MiB.
+   */
+  recordSnapshotFileWithStamp(absolutePath: string): RecordedFile | null
   /** Merge displayed lines into the snapshot tagged `tag`. */
   recordSeenLines(absolutePath: string, tag: string, lines: Array<number>): void
   /**
@@ -2327,6 +2334,11 @@ export interface GrepMatch {
   column?: number
   /** Per-file match count (count mode only). */
   matchCount?: number
+  /**
+   * The file the match was read from, as the search opened it:
+   * `dev:ino:size:mtimeNs:ctimeNs` ([`file_version_stamp`]).
+   */
+  stamp?: string
 }
 
 /** Options for searching files on disk. */
@@ -3409,6 +3421,17 @@ export declare function readImageFromClipboard(): Promise<ClipboardImage | undef
  * Returns an error if clipboard access fails.
  */
 export declare function readTextFromClipboard(): Promise<string | undefined | null>
+
+/** A file snapshot recorded from disk, and the file as its read left it. */
+export interface RecordedFile {
+  /** 4-hex tag of the recorded text. */
+  tag: string
+  /**
+   * `dev:ino:size:mtimeNs:ctimeNs` after the read; null where the platform
+   * reports no file identity.
+   */
+  stamp?: string
+}
 
 /**
  * Render Mermaid diagram text (flowchart, state, sequence, class, ER, or

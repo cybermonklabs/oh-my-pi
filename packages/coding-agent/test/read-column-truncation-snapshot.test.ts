@@ -11,7 +11,6 @@
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import * as fs from "node:fs/promises";
-import { unlinkSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
@@ -1125,6 +1124,36 @@ describe("read tool column truncation vs hashline snapshot", () => {
 			expect(await fs.readFile(filePath, "utf8")).toBe("keep\nEDITED\nkeep\n");
 		});
 
+		// A second grep of the unchanged file reuses the first tag without reading the file again (the
+		// stamp cache); the version that tag's read left still matches the new search's read.
+		it("trusts an unchanged file on a repeated grep without copying its snapshot", async () => {
+			const filePath = path.join(tmpDir, "race-old-repeated.txt");
+			await fs.writeFile(filePath, "keep\nneedle old\nkeep\n");
+			await ageAll([filePath, tmpDir], 200);
+			const session = createSession(tmpDir, { "grep.contextBefore": 0, "grep.contextAfter": 0 });
+			const store = getEditStore(session);
+			await new GrepTool(session).execute("grep-race-first", { pattern: "^needle", path: filePath });
+			const record = vi.spyOn(store, "recordSnapshotFileWithStamp");
+			const byHashText = vi.spyOn(store, "byHashText");
+			await new GrepTool(session).execute("grep-race-again", { pattern: "^needle", path: filePath });
+			expect(record).not.toHaveBeenCalled();
+			expect(byHashText).not.toHaveBeenCalled();
+		});
+
+		// The same holds for a file found by a directory search, which opens it relative to the
+		// listed directory rather than by path.
+		it("trusts an unchanged file found by a directory search without copying its snapshot", async () => {
+			const dir = path.join(tmpDir, "race-dir-trusted");
+			await fs.mkdir(dir);
+			const filePath = path.join(dir, "f.txt");
+			await fs.writeFile(filePath, "keep\nneedle old\nkeep\n");
+			await ageAll([filePath, dir, tmpDir], 200);
+			const session = createSession(tmpDir, { "grep.contextBefore": 0, "grep.contextAfter": 0 });
+			const byHashText = vi.spyOn(getEditStore(session), "byHashText");
+			await new GrepTool(session).execute("grep-race-dir-trusted", { pattern: "^needle", path: dir });
+			expect(byHashText).not.toHaveBeenCalled();
+		});
+
 		// The changes below happen in real time, after a clock set 1 ms past the window: each one's
 		// change time is real "now", after the search start, while every file's mtime is old. The
 		// pause lets the real clock pass the search start even on a file system with coarse stamps.
@@ -1226,30 +1255,154 @@ describe("read tool column truncation vs hashline snapshot", () => {
 			expect(await fs.readFile(filePath, "utf8")).toBe("keep\nneedle new\nkeep\n");
 		});
 
-		// A path grep cannot stat after the tag is compared, never trusted. A dangling symlink fails its
-		// stat while no directory on its path changes: the target is removed from another directory.
-		it("compares a file whose stat fails after the tag", async () => {
-			const targetDir = path.join(tmpDir, "race-target");
-			await fs.mkdir(targetDir);
-			const targetPath = path.join(targetDir, "f.txt");
-			const linkPath = path.join(tmpDir, "race-dangling.txt");
-			await fs.writeFile(targetPath, "keep\nneedle old\nkeep\n");
-			await fs.symlink(targetPath, linkPath);
-			await ageAll([targetPath, targetDir, linkPath, tmpDir], 200);
+		// An explicit file path whose higher ancestor is renamed aside and a replacement put in its
+		// place: every directory next to the file is old, only the file it names is another.
+		it("checks a file named by an explicit path whose higher ancestor is replaced during the search", async () => {
+			const current = path.join(tmpDir, "race-current");
+			const next = path.join(tmpDir, "race-current-next");
+			await fs.mkdir(path.join(current, "middle"), { recursive: true });
+			await fs.mkdir(path.join(next, "middle"), { recursive: true });
+			const filePath = path.join(current, "middle", "file.txt");
+			const nextFile = path.join(next, "middle", "file.txt");
+			await fs.writeFile(filePath, "keep\nneedle old\nkeep\n");
+			await fs.writeFile(nextFile, "keep\nneedle new\nkeep\n");
+			await ageAll([current, next, path.dirname(filePath), path.dirname(nextFile), filePath, nextFile, tmpDir], 1);
+			const { session, grepText } = await grepWhileChanging(filePath, async () => {
+				await settle();
+				await fs.rename(current, `${current}-old`);
+				await fs.rename(next, current);
+			});
+			expect(grepText).toContain("needle old");
+			await editLine2(session, filePath);
+			expect(await fs.readFile(filePath, "utf8")).toBe("keep\nneedle new\nkeep\n");
+		});
+
+		// The same inode rewritten in place during the search, with the session's clock ahead of the
+		// file system's (one whose clock lags): the write's ctime reads older than the search start,
+		// so only the file's own version, taken by the search and by the tag, can tell.
+		it("checks a file rewritten in place during the search when its stamps read older than the search", async () => {
+			const filePath = path.join(tmpDir, "race-in-place.txt");
+			await fs.writeFile(filePath, "keep\nneedle old\nkeep\n");
+			const { ino } = await fs.stat(filePath);
+			await ageAll([filePath, tmpDir], 200);
+			const { session, grepText } = await grepWhileChanging(filePath, () =>
+				fs.writeFile(filePath, "keep\nneedle new\nkeep\n"),
+			);
+			expect((await fs.stat(filePath)).ino).toBe(ino);
+			expect(grepText).toContain("needle old");
+			await editLine2(session, filePath);
+			expect(await fs.readFile(filePath, "utf8")).toBe("keep\nneedle new\nkeep\n");
+		});
+
+		// A tag whose read reports no file version (a platform without file identity) is compared,
+		// never trusted, even for a file older than the window.
+		it("compares a file whose tag's read reports no version", async () => {
+			const filePath = path.join(tmpDir, "race-no-version.txt");
+			await fs.writeFile(filePath, "keep\nneedle old\nkeep\n");
+			await ageAll([filePath, tmpDir], 200);
 			const session = createSession(tmpDir, { "grep.contextBefore": 0, "grep.contextAfter": 0 });
 			const store = getEditStore(session);
-			const recordSnapshotFile = store.recordSnapshotFile.bind(store);
-			vi.spyOn(store, "recordSnapshotFile").mockImplementation((...args) => {
-				const tag = recordSnapshotFile(...args);
-				unlinkSync(targetPath);
-				return tag;
+			const record = store.recordSnapshotFileWithStamp.bind(store);
+			vi.spyOn(store, "recordSnapshotFileWithStamp").mockImplementation(absolutePath => {
+				const recorded = record(absolutePath);
+				return recorded && { tag: recorded.tag, stamp: undefined };
 			});
 			const byHashText = vi.spyOn(store, "byHashText");
-			const grepText = textOutput(
-				await new GrepTool(session).execute("grep-race-dangling", { pattern: "^needle", path: linkPath }),
-			);
-			expect(grepText).toContain("needle old");
+			await new GrepTool(session).execute("grep-race-no-version", { pattern: "^needle", path: filePath });
 			expect(byHashText).toHaveBeenCalled();
+		});
+
+		// No false refusal: a file left unchanged after a write 1 s before the search is inside the
+		// window, so its rows are compared, match, and stay editable.
+		it("keeps editable a file written 1 s before the search and left unchanged", async () => {
+			const filePath = path.join(tmpDir, "race-recent-unchanged.txt");
+			await fs.writeFile(filePath, "keep\nneedle old\nkeep\n");
+			const { ctimeMs } = await fs.stat(filePath);
+			setSystemTime(new Date(Math.ceil(ctimeMs) + 1_000));
+			const { session } = await grepWhileChanging(filePath);
+			await editLine2(session, filePath);
+			expect(await fs.readFile(filePath, "utf8")).toBe("keep\nEDITED\nkeep\n");
+		});
+
+		it("checks a file an old file is renamed over during the search", async () => {
+			const filePath = path.join(tmpDir, "race-renamed-over.txt");
+			const oldFile = path.join(tmpDir, "race-renamed-over.next");
+			await fs.writeFile(filePath, "keep\nneedle old\nkeep\n");
+			await fs.writeFile(oldFile, "keep\nneedle new\nkeep\n");
+			await ageAll([filePath, oldFile, tmpDir], 1);
+			const { session, grepText } = await grepWhileChanging(filePath, async () => {
+				await settle();
+				await fs.rename(oldFile, filePath);
+			});
+			expect(grepText).toContain("needle old");
+			await editLine2(session, filePath);
+			expect(await fs.readFile(filePath, "utf8")).toBe("keep\nneedle new\nkeep\n");
+		});
+
+		it("checks a file named by an explicit path whose own directory is swapped during the search", async () => {
+			const dir = path.join(tmpDir, "race-own-dir");
+			const next = path.join(tmpDir, "race-own-dir-next");
+			await fs.mkdir(dir);
+			await fs.mkdir(next);
+			const filePath = path.join(dir, "f.txt");
+			await fs.writeFile(filePath, "keep\nneedle old\nkeep\n");
+			await fs.writeFile(path.join(next, "f.txt"), "keep\nneedle new\nkeep\n");
+			await ageAll([dir, next, filePath, path.join(next, "f.txt"), tmpDir], 1);
+			const { session, grepText } = await grepWhileChanging(filePath, async () => {
+				await settle();
+				await fs.rename(dir, `${dir}-old`);
+				await fs.rename(next, dir);
+			});
+			expect(grepText).toContain("needle old");
+			await editLine2(session, filePath);
+			expect(await fs.readFile(filePath, "utf8")).toBe("keep\nneedle new\nkeep\n");
+		});
+
+		it("checks a file whose grandparent is swapped during a directory search above it", async () => {
+			const top = path.join(tmpDir, "race-top");
+			const grandparent = path.join(top, "gp");
+			const next = path.join(top, "gp-next");
+			await fs.mkdir(path.join(grandparent, "parent"), { recursive: true });
+			await fs.mkdir(path.join(next, "parent"), { recursive: true });
+			const filePath = path.join(grandparent, "parent", "f.txt");
+			const nextFile = path.join(next, "parent", "f.txt");
+			await fs.writeFile(filePath, "keep\nneedle old\nkeep\n");
+			await fs.writeFile(nextFile, "keep\nneedle new\nkeep\n");
+			await ageAll(
+				[top, grandparent, next, path.dirname(filePath), path.dirname(nextFile), filePath, nextFile, tmpDir],
+				1,
+			);
+			const { session, grepText } = await grepWhileChanging(top, async () => {
+				await settle();
+				await fs.rename(grandparent, `${grandparent}-old`);
+				await fs.rename(next, grandparent);
+			});
+			expect(grepText).toContain("needle old");
+			await editLine2(session, filePath);
+			expect(await fs.readFile(filePath, "utf8")).toBe("keep\nneedle new\nkeep\n");
+		});
+
+		it("checks a file under a directory symlink when a directory above its target is swapped", async () => {
+			const up = path.join(tmpDir, "race-up");
+			const next = path.join(tmpDir, "race-up-next");
+			const link = path.join(tmpDir, "race-up-link");
+			await fs.mkdir(path.join(up, "real"), { recursive: true });
+			await fs.mkdir(path.join(next, "real"), { recursive: true });
+			const realFile = path.join(up, "real", "f.txt");
+			const nextFile = path.join(next, "real", "f.txt");
+			await fs.writeFile(realFile, "keep\nneedle old\nkeep\n");
+			await fs.writeFile(nextFile, "keep\nneedle new\nkeep\n");
+			await fs.symlink(path.join(up, "real"), link);
+			await ageAll([up, next, link, path.dirname(realFile), path.dirname(nextFile), realFile, nextFile, tmpDir], 1);
+			const filePath = path.join(link, "f.txt");
+			const { session, grepText } = await grepWhileChanging(link, async () => {
+				await settle();
+				await fs.rename(up, `${up}-old`);
+				await fs.rename(next, up);
+			});
+			expect(grepText).toContain("needle old");
+			await editLine2(session, filePath);
+			expect(await fs.readFile(filePath, "utf8")).toBe("keep\nneedle new\nkeep\n");
 		});
 
 		// The racy window exists: a file last changed less than RACY_STAMP_WINDOW_MS before the search

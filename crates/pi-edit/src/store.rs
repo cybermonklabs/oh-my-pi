@@ -10,6 +10,23 @@ use parking_lot::Mutex;
 use regex::Regex;
 use xxhash_rust::{xxh32::Xxh32, xxh64::xxh64};
 
+/// A file's version in grep's terms ([`pi_walker::grep::FileVersion`]), from
+/// its metadata.
+#[cfg(unix)]
+fn file_version(meta: &std::fs::Metadata) -> pi_walker::grep::FileVersion {
+	use std::os::unix::fs::MetadataExt;
+	let nanos = |secs: i64, nsec: i64| secs.saturating_mul(1_000_000_000).saturating_add(nsec);
+	pi_walker::grep::FileVersion {
+		stamp: pi_walker::fs::Stamp {
+			dev:   meta.dev(),
+			ino:   meta.ino(),
+			mtime: nanos(meta.mtime(), meta.mtime_nsec()),
+			ctime: nanos(meta.ctime(), meta.ctime_nsec()),
+		},
+		size:  meta.size(),
+	}
+}
+
 /// Retained path count before LRU eviction.
 pub const DEFAULT_MAX_PATHS: usize = 256;
 /// Full-file versions retained per path.
@@ -255,17 +272,41 @@ impl EditStore {
 
 	/// Read, normalize, and record a file if it is readable and at most 4 MiB.
 	pub fn record_file(&self, absolute: &Path, seen_lines: Option<&[u32]>) -> Option<String> {
-		if std::fs::metadata(absolute).ok()?.len() > MAX_SNAPSHOT_FILE_BYTES {
+		self
+			.record_file_versioned(absolute, seen_lines)
+			.map(|(tag, _)| tag)
+	}
+
+	/// [`Self::record_file`], also returning the file as the read left it:
+	/// its version from the open file after the read, so a write during the
+	/// read shows in it. `None` where the platform reports no file identity.
+	pub fn record_file_versioned(
+		&self,
+		absolute: &Path,
+		seen_lines: Option<&[u32]>,
+	) -> Option<(String, Option<pi_walker::grep::FileVersion>)> {
+		use std::io::Read;
+		let mut file = std::fs::File::open(absolute).ok()?;
+		let len = file.metadata().ok()?.len();
+		if len > MAX_SNAPSHOT_FILE_BYTES {
 			return None;
 		}
-		let raw = std::fs::read_to_string(absolute).ok()?;
+		// Sized up front as `std::fs::read_to_string` does: a growing buffer
+		// copies a large file several times over.
+		let mut raw = String::with_capacity(len as usize + 1);
+		file.read_to_string(&mut raw).ok()?;
 		if raw.len() as u64 > MAX_SNAPSHOT_FILE_BYTES {
 			return None;
 		}
+		#[cfg(unix)]
+		let version = file.metadata().ok().map(|meta| file_version(&meta));
+		// No file identity off Unix: grep compares rows instead of trusting them.
+		#[cfg(not(unix))]
+		let version = None;
 		let (_, without_bom) = crate::text::strip_bom(&raw);
 		let normalized = crate::text::normalize_to_lf(without_bom);
 		let key = crate::path_policy::canonical_key(absolute);
-		Some(self.record(&key, &normalized, seen_lines))
+		Some((self.record(&key, &normalized, seen_lines), version))
 	}
 
 	/// Union displayed lines into the most recent version matching a tag.
@@ -486,6 +527,46 @@ mod tests {
 		assert_eq!(file_hash("a \n b\t\r\nc"), "80BA");
 		assert_eq!(file_hash("hello\n"), "5BF9");
 		assert_eq!(file_hash(""), "5D05");
+	}
+
+	/// The version native grep reports for a match and the one a file
+	/// snapshot's read reports agree for an unchanged file, whether grep
+	/// opened it as the root or found it in a directory, and differ after a
+	/// write in place: grep trusts rows unread only when the two are equal.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn record_file_versioned_reports_the_version_grep_reads() {
+		let dir = tempfile::tempdir().expect("temp dir");
+		let path = dir.path().join("a.txt");
+		std::fs::write(&path, "keep\nneedle\n").expect("write");
+		let engine =
+			Arc::new(pi_walker::grep::Engine::compile("needle", false, false).expect("pattern"));
+		let grep_version = |root: PathBuf| {
+			let engine = Arc::clone(&engine);
+			async move {
+				let result = pi_walker::grep::grep(
+					&pi_walker::Fs::native(),
+					&root,
+					pi_walker::grep::GrepOptions::new(engine),
+				)
+				.await
+				.expect("grep");
+				result.matches[0]
+					.version
+					.expect("a match carries its file's version")
+			}
+		};
+		let store = EditStore::default();
+		let (_, recorded) = store.record_file_versioned(&path, None).expect("recorded");
+		let recorded = recorded.expect("a version on unix");
+		assert_eq!(grep_version(path.clone()).await, recorded);
+		assert_eq!(grep_version(dir.path().to_owned()).await, recorded);
+		std::fs::write(&path, "keep\nneedle!\n").expect("rewrite");
+		let (_, rewritten) = store
+			.record_file_versioned(&path, None)
+			.expect("recorded again");
+		assert_ne!(rewritten.expect("a version on unix"), recorded);
+		assert_eq!(grep_version(path).await, rewritten.expect("a version on unix"));
 	}
 
 	/// Hashes a normalized copy — the reference `file_hash` must stay

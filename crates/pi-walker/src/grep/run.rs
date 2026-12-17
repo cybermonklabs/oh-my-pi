@@ -21,7 +21,7 @@ use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
 use super::{
-	Engine, GrepError, GrepOptions, GrepResult, MAX_FILE_BYTES, Match, Mode,
+	Engine, FileVersion, GrepError, GrepOptions, GrepResult, MAX_FILE_BYTES, Match, Mode,
 	scan::{STREAM_LINE_LIMIT, ScanOutcome, ScanParams, Scanner, scan_reader},
 	types::TypeFilter,
 };
@@ -122,6 +122,14 @@ fn attach(path: String, matches: impl Iterator<Item = Match>, out: &mut Vec<Matc
 	}
 }
 
+/// Marks `matches` as read from the file `info` describes.
+fn stamp(matches: &mut [Match], info: FileInfo) {
+	let version = Some(FileVersion::from(info));
+	for m in matches {
+		m.version = version;
+	}
+}
+
 /// The entry a matching file contributes outside content mode.
 fn file_entry(mode: Mode, path: String, count: u64) -> Match {
 	Match {
@@ -133,6 +141,7 @@ fn file_entry(mode: Mode, path: String, count: u64) -> Match {
 		truncated: false,
 		column: None,
 		count: (mode == Mode::Count).then_some(count),
+		version: None,
 	}
 }
 
@@ -191,7 +200,7 @@ async fn file_root<M: Matcher + Sync>(
 		}
 	}
 	let skipped = GrepResult { skipped_oversized: 1, ..GrepResult::default() };
-	let Ok((mut file, info)) = session.open_file(root).await else {
+	let Ok((mut file, mut info)) = session.open_file(root).await else {
 		return Ok(GrepResult::default());
 	};
 	let mut buf = Vec::new();
@@ -215,7 +224,10 @@ async fn file_root<M: Matcher + Sync>(
 			Haystack::Bytes
 		} else {
 			match session.open_file(root).await {
-				Ok((file, _)) => Haystack::Stream(file),
+				Ok((file, reopened)) => {
+					info = reopened;
+					Haystack::Stream(file)
+				},
 				Err(_) => return Ok(skipped),
 			}
 		}
@@ -248,6 +260,7 @@ async fn file_root<M: Matcher + Sync>(
 	if outcome.count == 0 {
 		return Ok(GrepResult { files_searched: 1, ..GrepResult::default() });
 	}
+	stamp(&mut matches, info);
 	let path = root.to_string_lossy().into_owned();
 	let (total, limit_reached) = if fast {
 		(1, false)
@@ -370,6 +383,7 @@ async fn search_candidate<M: Matcher + Sync>(
 	if outcome.count == 0 {
 		return Outcome::Searched(None);
 	}
+	stamp(&mut matches, info);
 	let hit = FileHit {
 		path: String::from_utf8_lossy(rel).into_owned(),
 		matches,
@@ -828,6 +842,7 @@ async fn search_directory<M: Matcher + Sync>(
 		let mut matches = Vec::new();
 		let outcome = search.scan(&mut scratch.scanner, &scratch.buf, &mut matches);
 		if outcome.count > 0 {
+			stamp(&mut matches, info);
 			found.hits.push(FileHit {
 				path: String::from_utf8_lossy(&candidate.rel).into_owned(),
 				matches,

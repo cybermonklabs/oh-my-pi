@@ -1,5 +1,5 @@
 import type { GrepToolDetails } from "@oh-my-pi/pi-tui/tools/grep";
-import { lstat, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
@@ -380,6 +380,7 @@ const HEADER_SUFFIX_RE = /\s+\([^)]*\)\s*$/;
  * Stat identity a recorded snapshot tag was minted under. `ctime` moves on
  * every content write (it cannot be set by `utimes`), so an unchanged stamp
  * plus an unchanged store head means re-recording would read identical bytes.
+ * `version` is the file as that read left it (the native stamp).
  */
 interface SnapshotStamp {
 	readonly size: bigint;
@@ -387,21 +388,26 @@ interface SnapshotStamp {
 	readonly ctimeNs: bigint;
 	readonly ino: bigint;
 	readonly tag: string;
+	readonly version: string | null;
 }
 
 const SNAPSHOT_STAMP_MAX = 256;
 const snapshotStampsByStore = new WeakMap<EditStore, LRUCache<string, SnapshotStamp>>();
 
 /**
- * Whole-file snapshot tags for `snapshotPaths`, in order (null = unreadable or
- * over the snapshot cap). Files whose stat identity is unchanged since this
- * store last recorded them, and whose recorded head still carries that tag,
- * skip the native re-read: recording identical text again would only refresh
- * recency, which `headHash` does too. Stats run concurrently and BEFORE the
- * read, so a write racing the read invalidates the stamp instead of pinning a
- * stale tag.
+ * Whole-file snapshot tags for `snapshotPaths`, in order, each with the file's
+ * version (`dev:ino:size:mtimeNs:ctimeNs`) as the read that minted it left it
+ * (null = unreadable or over the snapshot cap). Files whose stat identity is
+ * unchanged since this store last recorded them, and whose recorded head still
+ * carries that tag, skip the native re-read: recording identical text again
+ * would only refresh recency, which `headHash` does too. Stats run
+ * concurrently and BEFORE the read, so a write racing the read invalidates the
+ * stamp instead of pinning a stale tag.
  */
-async function recordSnapshotTags(store: EditStore, snapshotPaths: readonly string[]): Promise<(string | null)[]> {
+async function recordSnapshotTags(
+	store: EditStore,
+	snapshotPaths: readonly string[],
+): Promise<({ tag: string; stamp: string | null } | null)[]> {
 	const stamps = snapshotStampsByStore.get(store) ?? new LRUCache<string, SnapshotStamp>({ max: SNAPSHOT_STAMP_MAX });
 	snapshotStampsByStore.set(store, stamps);
 	const stats = await Promise.all(snapshotPaths.map(filePath => stat(filePath, { bigint: true }).catch(() => null)));
@@ -409,7 +415,8 @@ async function recordSnapshotTags(store: EditStore, snapshotPaths: readonly stri
 		const st = stats[index];
 		if (!st) {
 			stamps.delete(filePath);
-			return store.recordSnapshotFile(filePath);
+			const recorded = store.recordSnapshotFileWithStamp(filePath);
+			return recorded ? { tag: recorded.tag, stamp: recorded.stamp ?? null } : null;
 		}
 		const prior = stamps.get(filePath);
 		if (
@@ -420,79 +427,51 @@ async function recordSnapshotTags(store: EditStore, snapshotPaths: readonly stri
 			prior.ino === st.ino &&
 			store.headHash(filePath) === prior.tag
 		) {
-			return prior.tag;
+			return { tag: prior.tag, stamp: prior.version };
 		}
-		const tag = store.recordSnapshotFile(filePath);
+		const recorded = store.recordSnapshotFileWithStamp(filePath);
 		const changedNs = st.mtimeNs > st.ctimeNs ? st.mtimeNs : st.ctimeNs;
-		if (tag && BigInt(Date.now() - RACY_STAMP_WINDOW_MS) * 1_000_000n >= changedNs) {
-			stamps.set(filePath, { size: st.size, mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs, ino: st.ino, tag });
+		if (recorded && BigInt(Date.now() - RACY_STAMP_WINDOW_MS) * 1_000_000n >= changedNs) {
+			stamps.set(filePath, {
+				size: st.size,
+				mtimeNs: st.mtimeNs,
+				ctimeNs: st.ctimeNs,
+				ino: st.ino,
+				tag: recorded.tag,
+				version: recorded.stamp ?? null,
+			});
 		} else {
 			stamps.delete(filePath);
 		}
-		return tag;
+		return recorded ? { tag: recorded.tag, stamp: recorded.stamp ?? null } : null;
 	});
 }
 
 /**
- * Latest change time (ns) of what `target` names: its own mtime and ctime (`lstat`), and through a
- * symlink those of what it points at too. Undefined when either cannot be read.
+ * Whether grep may record a file's rows as seen on its version alone: every row came from one read
+ * of the file (`readStamps`, each match's native `stamp`) whose version equals the one the tag's
+ * read left (`tagStamp`), and that version last changed (the later of mtime and ctime) before
+ * `sinceNs`. Equal versions name the same file (device and inode) with no change its timestamps
+ * record between the two reads, so the rows were read from the text the tag names, whatever the
+ * path did in between; the window rules out a change inside one timestamp granule. Anything else,
+ * a missing stamp included, has its rows compared with the snapshot instead.
  */
-async function pathChangeNs(target: string): Promise<bigint | undefined> {
-	const own = await lstat(target, { bigint: true }).catch(() => null);
-	if (!own) return undefined;
-	let latest = own.mtimeNs > own.ctimeNs ? own.mtimeNs : own.ctimeNs;
-	if (own.isSymbolicLink()) {
-		const pointed = await stat(target, { bigint: true }).catch(() => null);
-		if (!pointed) return undefined;
-		if (pointed.mtimeNs > latest) latest = pointed.mtimeNs;
-		if (pointed.ctimeNs > latest) latest = pointed.ctimeNs;
-	}
-	return latest;
-}
-
-/**
- * The files of `filePaths` whose path may no longer name the text a search that started at `sinceNs`
- * read: the file, its symlink (retargeted), or a directory from the file's own up to the widest search
- * root holding it (renamed into place, or a directory symlink retargeted or its target renamed) changed
- * at or after `sinceNs`, or could not be stat'ed. A file under no root walks its own directory only.
- * A rename moves the ctime of the entry it moves, and a ctime, unlike an mtime, cannot be set back.
- */
-async function filesChangedSince(
-	filePaths: readonly string[],
-	searchRoots: readonly string[],
+function sameVersionSince(
+	readStamps: Iterable<string | null | undefined>,
+	tagStamp: string | null | undefined,
 	sinceNs: bigint,
-): Promise<Set<string>> {
-	const changeNsByPath = new Map<string, Promise<bigint | undefined>>();
-	const changeNs = (target: string): Promise<bigint | undefined> => {
-		let pending = changeNsByPath.get(target);
-		if (!pending) {
-			pending = pathChangeNs(target);
-			changeNsByPath.set(target, pending);
-		}
-		return pending;
-	};
-	const changed = new Set<string>();
-	await Promise.all(
-		filePaths.map(async filePath => {
-			const dir = path.dirname(filePath);
-			let root = dir;
-			for (const candidate of searchRoots) {
-				const relative = path.relative(candidate, dir);
-				const holds =
-					relative === "" ||
-					(relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
-				if (holds && candidate.length < root.length) root = candidate;
-			}
-			const targets = [filePath];
-			for (let current = dir; ; current = path.dirname(current)) {
-				targets.push(current);
-				if (current === root || path.dirname(current) === current) break;
-			}
-			const times = await Promise.all(targets.map(changeNs));
-			if (times.some(ns => ns === undefined || ns >= sinceNs)) changed.add(filePath);
-		}),
-	);
-	return changed;
+): boolean {
+	if (!tagStamp) return false;
+	let any = false;
+	for (const readStamp of readStamps) {
+		if (readStamp !== tagStamp) return false;
+		any = true;
+	}
+	if (!any) return false;
+	const [, , , mtimeNs, ctimeNs] = tagStamp.split(":");
+	if (mtimeNs === undefined || ctimeNs === undefined) return false;
+	const latest = BigInt(mtimeNs) > BigInt(ctimeNs) ? BigInt(mtimeNs) : BigInt(ctimeNs);
+	return latest < sinceNs;
 }
 
 /**
@@ -1346,7 +1325,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					}
 				}
 				const displayLines: string[] = [];
-				const hashContexts = new Map<string, { tag: string; path: string }>();
+				const hashContexts = new Map<string, { tag: string; path: string; stamp: string | null }>();
 				if (baseDisplayMode.hashLines) {
 					const candidates = fileList.filter(relativePath => !archiveDisplaySet.has(relativePath));
 					// Immutable schemes get no host file; mutable URLs (`local://`) bind to their backing file.
@@ -1368,7 +1347,13 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					);
 					for (let index = 0; index < editable.length; index++) {
 						const tag = tags[index];
-						if (tag) hashContexts.set(editable[index].relativePath, { tag, path: editable[index].snapshotPath });
+						if (tag) {
+							hashContexts.set(editable[index].relativePath, {
+								tag: tag.tag,
+								path: editable[index].snapshotPath,
+								stamp: tag.stamp,
+							});
+						}
 					}
 				}
 				// Each tagged snapshot's lines, copied out of the store (byHashText copies the whole text) at
@@ -1390,7 +1375,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				// its cut does not raise the column notice.
 				const renderedFiles: Array<{
 					relativePath: string;
-					hashContext: { tag: string; path: string } | undefined;
+					hashContext: { tag: string; path: string; stamp: string | null } | undefined;
 					rowLines: Array<number | undefined>;
 					rowTexts: Array<string | undefined>;
 					cutLines: Set<number> | undefined;
@@ -1535,23 +1520,6 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					if (Buffer.byteLength(suffix) <= reserved) break;
 				}
 				const keptPhysical = truncation.truncated ? (truncation.outputLines ?? 0) : physicalLines;
-				// grep printed each row from its search, but minted the tag from a later read of the path. A
-				// path whose file, link and directories up to the search root all last changed before the
-				// search start (less the racy window) names the text both reads saw; any other tagged file
-				// has each row it would record as seen compared with its snapshot line first.
-				const searchRoots = (multiTargets?.map(target => target.basePath) ?? exactFilePaths ?? [searchPath])
-					.filter(base => !router.canHandle(base))
-					.map(base => path.resolve(this.session.cwd, base));
-				const taggedFiles = new Map<string, string>();
-				for (const { relativePath, hashContext } of renderedFiles) {
-					if (hashContext) taggedFiles.set(relativePath, hashContext.path);
-				}
-				const changedPaths = await filesChangedSince([...taggedFiles.values()], searchRoots, searchStartNs);
-				const changedSinceSearch = new Set(
-					[...taggedFiles]
-						.filter(([, filePath]) => changedPaths.has(filePath))
-						.map(([relativePath]) => relativePath),
-				);
 				// Native grep prints a line trimmed of trailing Unicode white space (Rust's `trim_end`), with a
 				// byte-order mark on line 1 that the snapshot drops; a row spanning lines is checked by its
 				// first line, the only one it records as seen.
@@ -1589,7 +1557,13 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					// must not count as line 7.
 					const seenLines: number[] = [];
 					let anyUnseen = false;
-					const checkRows = changedSinceSearch.has(relativePath);
+					// grep printed each row from its search, but minted the tag from a later read of the path:
+					// rows are trusted on the file's version alone only when the two reads saw one version.
+					const checkRows = !sameVersionSince(
+						(matchesByFile.get(relativePath) ?? []).map(match => match.stamp),
+						hashContext.stamp,
+						searchStartNs,
+					);
 					for (let index = 0; index < rowLines.length; index++) {
 						const lineNumber = rowLines[index];
 						if (lineNumber === undefined) continue;
