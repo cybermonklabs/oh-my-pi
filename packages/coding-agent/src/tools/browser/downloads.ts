@@ -6,6 +6,7 @@ import type { Browser, CDPSession, Page } from "puppeteer-core";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { replaceFileAcrossDevices, replaceFileAtomically } from "../../utils/atomic-file";
 import { devtoolsFrameId } from "./frames";
+import { createBrowserSession } from "./launch";
 
 /** Completed download metadata returned by tab download helpers. */
 export interface BrowserDownload {
@@ -181,7 +182,7 @@ export class DownloadManager {
 	}
 
 	async #attach(): Promise<void> {
-		const session = await this.#browser.target().createCDPSession();
+		const session = await createBrowserSession(this.#browser);
 		this.#subscribe(session, "Browser");
 		this.#session = session;
 	}

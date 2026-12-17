@@ -124,6 +124,7 @@
 
 ### Fixed
 
+- Fixed browser tab opens and download waits failing with `No target with given id found` on a Chromium that another omp tab (or a tab worker replaced during a slow start) had just disconnected from: the browser-level session they opened went through puppeteer's `Browser#target()`, which can name another client's browser target; the tab worker now sends those commands on its root connection, and opens its download and user-agent sessions on its own browser target
 - Sessions that used the edit tool, subagents included, no longer stay in memory after they end. An edit whose arguments streamed but which never ran (a hook blocked it, its arguments failed to parse, an approval was denied, its reply ended in an error) is released once the call is over, and at the latest with its session (backport of [#22012](https://github.com/can1357/oh-my-pi/pull/22012) by [@H4vC](https://github.com/H4vC))
 - With `display.collapseCompacted: false`, ANSI terminals replay older transcript history to scrollback in batches instead of retaining its display components. TSP terminals keep the full transcript tree.
 - `omp render` and debug transcript dumps include pre-compaction messages when full transcript display is selected.
